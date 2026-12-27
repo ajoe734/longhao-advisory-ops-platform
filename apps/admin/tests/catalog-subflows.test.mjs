@@ -225,6 +225,7 @@ test("UC-02-B-E02 an undecided plan keeps the change out, and new recommendation
   await ui.open("model-a", 1);
   assert.match(text(ui.state("new-subscriptions-limited")), /暫停新訂閱.*待人工評估.*沒有終止全部契約/);
 
+  await recheckAfterPause(ui, 2);
   // Approving the new version ends that pause, so it also has to say which services reopen.
   await ui.as("compliance");
   await ui.choose("model-a", "核定此版本", 2);
@@ -391,4 +392,259 @@ test("unknown result: an unsent-looking draft stays blocked until the original a
   await ui.click("以原鍵重送");
   await until(() => !ui.state("unknown") && ui.rows().length === 2);
   assert.equal(await ui.server.run('result = len(h.list_staff().json()["items"])'), 2);
+});
+
+const stopAdvice = {
+  new_subscriptions: "pause", existing_services: "stop_new_advice", follow_up_owner: "合成主管",
+  contract_basis_ref: plan.contract_basis_ref, notification_plan_ref: plan.notification_plan_ref,
+};
+
+async function reviewCopy(ui, number, snapshot = 1) {
+  const count = ui.rows().length;
+  await ui.as("product");
+  await ui.open("model-a", snapshot);
+  await ui.click("建立說明新版", ui.details);
+  await ui.set(ui.revision, { version: "copy-v" + number, text: "只修正錯字第 " + number + " 版" });
+  await ui.click("存成新版草稿", ui.revision);
+  await until(() => ui.rows().length === count + 1 && text(ui.details()).includes("copy-v" + number));
+  await decide(ui, "model-a", "送出上架審查", {}, snapshot);
+  await ui.as("research");
+  await decide(ui, "model-a", "研究核對完成", {}, snapshot);
+  await ui.as("compliance");
+}
+
+test("lineage: a quarantined source blocks approval of a copy until v3 is verified and acknowledged", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await decide(ui, "model-a", "評估暫停影響", stopAdvice);
+  await ui.server.run(`bad = cases._snapshot("model-a", source_version=2)
+del bad["display_rights"]
+assert h.ingest(bad).status_code == 202`);
+  await ui.reload();
+  assert.match(text(ui.row("model-a", 2)), /missing_display_rights/);
+  await reviewCopy(ui, 2);
+  const sent = ui.server.posts("/reviews").length;
+  if (ui.button("核定此版本", ui.row("model-a", 1))) {
+    // Reproduce the original leak all the way through the real sync-check route.
+    await decide(ui, "model-a", "核定此版本", {}, 1);
+    await ui.server.run('h.sync.result = "accepted"');
+    await ui.open("model-a", 1);
+    await ui.click("查原目錄同步", ui.details);
+    await until(() => text(ui.details()).includes("會員可見"));
+  }
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+  assert.equal(ui.server.posts("/reviews").length, sent);
+  await ui.open("model-a", 1);
+  assert.match(text(ui.details()), /來源隔離.*v2.*展示權利.*不能核定/);
+  await ui.click("查看上架審查", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.review()), /來源隔離.*v2.*展示權利.*不能核定/);
+  assert.ok(!ui.state("approvable") && !ui.button("選擇核定此版本", ui.review()));
+  assert.ok(ui.button("選擇退回修正", ui.review()));
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+
+  await ui.server.run('source("model-a", 3)');
+  await ui.as("product");
+  await decide(ui, "model-a", "送出上架審查", {}, 3);
+  await ui.as("research");
+  await decide(ui, "model-a", "研究核對完成", {}, 3);
+  await ui.as("compliance");
+  assert.ok(!ui.button("核定此版本", ui.row("model-a", 1)));
+  await decide(ui, "model-a", "核定此版本", { resume_existing: "resume_verified", ["service:" + id(1)]: "resume" }, 3);
+  await ui.open("model-a", 3);
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => /結果未知/.test(text(ui.state("sync-unknown"))));
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+  await ui.server.run('h.sync.result = "accepted"');
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => text(ui.details()).includes("對外目錄已接收；會員可見"));
+  assert.match(text(ui.details()), /既有服務：依核定範圍續行/);
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 3, "description-v3"]]);
+  const resumes = await ui.server.run('result = payloads("portfolio.catalog_resumed")');
+  assert.deepEqual(resumes.map(r => [r.resumed_service_refs, r.replay_stale_signals]), [[[id(1)], false]]);
+});
+
+async function recheckAfterPause(ui, version) {
+  await ui.as("compliance");
+  assert.ok(!ui.button("核定此版本", ui.row("model-a", version)));
+  await ui.open("model-a", version);
+  assert.match(text(ui.state("pending-review")), /研究主管.*重新核對/);
+  await ui.click("查看上架審查", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.review()), /暫停後.*研究主管.*重新核對/);
+  assert.ok(!ui.state("approvable") && !ui.button("選擇核定此版本", ui.review()));
+  assert.ok(ui.button("選擇退回修正", ui.review()));
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+  await ui.as("research");
+  await decide(ui, "model-a", "研究核對完成", { note: "暫停後重新核對風險、來源與展示權利" }, version);
+  assert.equal(body(ui.server.posts("/reviews").at(-1)).action, "research_verified");
+}
+
+test("lineage: pre-pause research on a copy must be repeated before reopening", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await reviewCopy(ui, 2);
+  await ui.as("supervisor");
+  const listed = () => ui.rows().find(row => /model-a/.test(text(row)) && /已核准上架/.test(text(row)));
+  await ui.click("評估暫停影響", listed);
+  await ui.set(ui.review, stopAdvice);
+  await confirmed(ui, "確認限制範圍");
+  await recheckAfterPause(ui, 1);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+  await ui.as("compliance");
+  await decide(ui, "model-a", "核定此版本", { resume_existing: "resume_verified", ["service:" + id(1)]: "resume" });
+  const [resume] = await ui.server.run('result = payloads("portfolio.catalog_resumed")');
+  const checks = await ui.server.run('result = payloads("portfolio.catalog_research_verified")');
+  assert.equal(checks.filter(row => row.portfolio_ref === "model-a").length, 3);
+  assert.deepEqual(resume.resumed_service_refs, [id(1)]);
+  await ui.server.run('h.sync.result = "accepted"');
+  await ui.open("model-a");
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => text(ui.details()).includes("會員可見"));
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 1, "copy-v2"]]);
+});
+
+for (const stop of ["none", "pause", "request_changes"]) {
+  test(`lineage: a scheduled baseline sets the earliest approval time for a correction in Taipei (${stop})`, async t => {
+    const ui = await mount(t, { prepare: affected + riskier });
+    await decide(ui, "model-a", "送出上架審查", {}, 2);
+    await ui.as("research");
+    await decide(ui, "model-a", "研究核對完成", {}, 2);
+    await ui.as("compliance");
+    const start = "2099-01-02T09:11";
+    await decide(ui, "model-a", "核定此版本", { ...plan, effective_at: start }, 2);
+    assert.match(text(ui.row("model-a", 2)), /尚未生效/);
+    if (stop !== "none") {
+      await ui.as("supervisor");
+      if (stop === "pause") await decide(ui, "model-a", "評估暫停影響", stopAdvice, 2);
+      else await decide(ui, "model-a", "退回修正", { note: "風險揭露修字" }, 2);
+      assert.deepEqual(await ui.server.run("result = public()"), []);
+    }
+    await reviewCopy(ui, 3, 2);
+    await ui.choose("model-a", "核定此版本", 2);
+    const earliest = new Date("2099-01-02T01:11:00Z").toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+    assert.ok(text(ui.review()).includes("最早為 " + earliest));
+    const before = ui.server.posts("/reviews").length;
+    for (const effective_at of ["", "2099-01-02T09:10"]) {
+      await ui.set(ui.review, { effective_at });
+      await ui.click("確認核定此版本", ui.review);
+      assert.match(text(ui.state("invalid")), /不得早於前一版的生效時間/);
+      assert.equal(ui.server.posts("/reviews").length, before);
+    }
+    const later = stop === "request_changes";
+    await ui.set(ui.review, { effective_at: later ? "2099-01-02T09:12" : start });
+    await confirmed(ui, "確認核定此版本");
+    assert.equal(body(ui.server.posts("/reviews").at(-1)).effective_at,
+      later ? "2099-01-02T01:12:00.000Z" : "2099-01-02T01:11:00.000Z");
+    if (stop === "none") assert.match(text(ui.row("model-a", 1)), /已核准上架/);
+    else assert.deepEqual(await ui.server.run("result = public()"), []);
+    assert.equal((await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")')).length, 1);
+  });
+}
+
+test("lineage: zero active services can release the pause without restarting ended contracts", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await decide(ui, "model-a", "評估暫停影響", stopAdvice);
+  await ui.server.run('links("model-a", ("member_unsubscribed", 1), ("contract_terminated", 4))');
+  await reviewCopy(ui, 2);
+  await ui.choose("model-a", "核定此版本");
+  await until(() => /既有服務 0 件/.test(text(ui.review())));
+  assert.match(text(ui.review()), /停止特定新建議.*後續責任人 合成主管/);
+  assert.match(text(ui.review()), /已終止或退訂 2 件/);
+  const scope = ui.review().querySelector('[name="resume_existing"]');
+  assert.ok(scope, "verified zero is a known impact and permits a scope decision");
+  assert.equal(scope.value, "", "preserve the original restriction by default");
+  await ui.set(ui.review, { resume_existing: "resume_verified" });
+  assert.equal(ui.review().querySelector('[name^="service:"]'), null);
+  await confirmed(ui, "確認核定此版本");
+
+  const command = body(ui.server.posts("/reviews").at(-1));
+  assert.deepEqual(command.resume_scope, {
+    new_subscriptions: "resume", existing_services: "resume_verified", replay_stale_signals: false,
+  });
+  assert.deepEqual(command.resumed_service_refs, []);
+  assert.deepEqual(command.excluded_service_refs, []);
+  const events = await ui.server.run('result = payloads("portfolio.catalog_resumed")');
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].resumed_service_refs, []);
+  assert.deepEqual(events[0].non_resumable_services.map(s => [s.service_ref, s.reason, s.resumable]),
+    [[id(1), "member_unsubscribed", false], [id(4), "contract_terminated", false]]);
+  await ui.open("model-a");
+  assert.match(text(ui.details()), /新訂閱：開放.*既有服務：依核定範圍續行/);
+  assert.doesNotMatch(text(ui.details()), /後續責任人 合成主管/);
+});
+
+test("lineage: two copy approvals preserve stopped advice and the responsible person on both screens", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await decide(ui, "model-a", "評估暫停影響", stopAdvice);
+  const observed = [];
+  for (const number of [2, 3]) {
+    await reviewCopy(ui, number);
+    await ui.choose("model-a", "核定此版本");
+    if (number === 2) await until(() => ui.review().querySelector('[name="resume_existing"]'));
+    observed.push(text(ui.review()));
+    await confirmed(ui, "確認核定此版本");
+    assert.equal(body(ui.server.posts("/reviews").at(-1)).resume_scope, undefined);
+    await ui.open("model-a");
+    observed.push(text(ui.details()));
+  }
+  const resumes = await ui.server.run('result = payloads("portfolio.catalog_resumed")');
+  assert.deepEqual(resumes.map(r => [r.resume_scope.existing_services, r.resumed_service_refs]), [["keep_paused", []]]);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")'), []);
+  assert.deepEqual(observed.map(screen => screen.match(/既有服務：(停止特定新建議|依核定範圍續行)/)?.[1]),
+    Array(4).fill("停止特定新建議"));
+  for (const screen of observed) assert.match(screen, /後續責任人 合成主管/);
+  await ui.open("model-b");
+  assert.match(text(ui.details()), /既有服務：依核定範圍續行/);
+  assert.doesNotMatch(text(ui.details()), /合成主管/);
+});
+
+test("lineage: quarantine arriving in an open approval refreshes the original review without retry", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await decide(ui, "model-a", "評估暫停影響", stopAdvice);
+  await reviewCopy(ui, 2);
+  await ui.choose("model-a", "核定此版本");
+  await until(() => ui.review().querySelector('[name="resume_existing"]'));
+  await ui.server.run('source("model-a", 2, evidence=False)');
+  await ui.click("確認核定此版本", ui.review);
+  await until(() => /catalog_snapshot_quarantined/.test(ui.screen()));
+  await until(ui.review);
+  assert.ok(!ui.button("核定此版本", ui.row("model-a", 1)));
+  assert.match(text(ui.review()), /來源隔離.*v2.*不能核定/);
+  assert.equal(ui.server.posts("/reviews").filter(call => body(call).action === "compliance_approved").length, 1);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+});
+
+test("lineage: correcting a material approval retains its plan and creates no second reassessment", async t => {
+  const ui = await mount(t, { prepare: affected + riskier });
+  await decide(ui, "model-a", "送出上架審查", {}, 2);
+  await ui.as("research");
+  await decide(ui, "model-a", "研究核對完成", {}, 2);
+  await ui.as("compliance");
+  await decide(ui, "model-a", "核定此版本", plan, 2);
+  await reviewCopy(ui, 3, 2);
+  await ui.choose("model-a", "核定此版本", 2);
+  const reviewed = text(ui.review());
+  await confirmed(ui, "確認核定此版本");
+  await ui.open("model-a", 2);
+  assert.match(text(ui.details()), /既有服務：待人工評估/);
+  assert.match(reviewed, /既有服務：待人工評估/);
+  const work = await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")');
+  assert.deepEqual(work.map(r => [r.affected_service_refs, r.affected_application_refs]), [[[id(1)], [id(2)]]]);
+});
+
+test("lineage: a pause during an open approval refreshes the same draft without retry", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await reviewCopy(ui, 2);
+  await ui.choose("model-a", "核定此版本");
+  await ui.server.run(`prior = next(r for r in h.list_staff().json()["items"]
+             if r["portfolio_ref"] == "model-a" and r["listing_state"] == "approved")
+assert h.review(prior["id"], prior["version"], cases.SUPERVISOR, "pause").status_code == 200`);
+  await ui.click("確認核定此版本", ui.review);
+  await until(() => /catalog_resume_conditions_unmet/.test(ui.screen()));
+  await until(() => /暫停後須由研究主管重新核對/.test(text(ui.review())));
+  assert.ok(!ui.button("核定此版本", ui.row("model-a")));
+  assert.ok(ui.button("選擇退回修正", ui.review()));
+  assert.equal(ui.server.posts("/reviews").filter(call => body(call).action === "compliance_approved").length, 1);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
 });

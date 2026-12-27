@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { isReview, materialUrl, reviewOf } from "./ux5-usage-review-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -15,6 +16,7 @@ const revision = {
   revision: 1, revision_sha256: "a".repeat(64), state: "submitted", title: "合成素材",
   created_by: "maker", purpose: "event", audience: "members", channel: "event", source_ref: "event-1",
   content: "合成內文", content_evidence: evidence(0), service_scope: "existing_services", decisions: [],
+  valid_from: "2025-01-01T00:00:00Z", valid_until: "2099-12-31T00:00:00Z",
 };
 async function until(check) {
   for (let i = 0; i < 150; i++) {
@@ -59,7 +61,11 @@ async function mount(t, action = revise) {
       return new Response(null, { status: 503 });
     }
     const actor = identities.find(row => row.authorization === init.headers.get("Authorization"));
-    const route = url.replace("/api/v1/compliance/materials", "");
+    const route = materialUrl(url).replace("/api/v1/compliance/materials", "");
+    if (isReview(url)) {
+      const next = reviewOf(rows[route.slice(1)], route.slice(1));
+      return typeof next === "number" ? new Response(null, { status: next }) : Response.json(next, { headers: { "X-Actor-Id": actor.actor_id, "X-Tenant-Id": tenant } });
+    }
     reads.push([actor.key, route]);
     const result = route ? rows[route.slice(1)] : { items, next_cursor: null };
     if (typeof result === "number") return new Response(null, { status: result });
@@ -120,6 +126,8 @@ test("取消保留目前素材與全部輸入，確認只還原理由，手動�
   assert.equal(ui.prompts.length, 3);
   assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [4, 0, 0]);
   ui.edit("evidence", "新證據");
+  ui.edit("finding_0_location", "第 1 段");
+  ui.edit("finding_0_comment", "合成要求");
   ui.field("reason").form.requestSubmit();
   await until(() => ui.find('[data-state="unknown"]'));
   assert.deepEqual([ui.posts.length, ui.uploads.length], [1, 1]);
@@ -255,7 +263,8 @@ test("新增成功後取消自動切換，留在原補正版且不重送", async
   const ui = await mount(t);
   ui.edit("content", "留在 A");
   const creator = "20000000-0000-4000-8000-000000000000";
-  const first = { ...revision, title: "新增 C", state: "draft", created_by: creator, content_evidence: evidence(1) };
+  const first = { ...revision, title: "新增 C", state: "draft", created_by: creator, content_evidence: evidence(1),
+    valid_from: "2025-12-31T16:00:00.000Z", valid_until: "2099-12-30T16:00:00.000Z" };
   ui.created = { ...ui.rows.A, id: "C", created_by: creator, version: 1, versions: [first] };
   const button = label => [...ui.window.document.querySelectorAll("button")].find(b => b.textContent === label);
   button("新增素材").click();
@@ -264,6 +273,8 @@ test("新增成功後取消自動切換，留在原補正版且不重送", async
   for (const name of ["title", "purpose", "audience", "channel", "service_scope", "source_ref", "content"]) {
     form.elements.namedItem(name).value = first[name];
   }
+  form.elements.namedItem("valid_from").value = "2026-01-01T00:00";
+  form.elements.namedItem("valid_until").value = "2099-12-31T00:00";
   ui.leave = false;
   form.requestSubmit();
   await until(() => ui.prompts.length === 1 && ui.reads.length >= 3 && button("新增素材"));
@@ -278,6 +289,7 @@ test("使用紀錄保留位置並清空證據，返回時不觸發上傳", async
   const row = ui.rows.B;
   row.effective_revision = 1;
   row.versions[0].state = "approved";
+  row.approval_period = "in_period";
   row.allowed_actions = ["record_compliance_material_use"];
   await ui.open("B");
   ui.edit("placement", "活動 B");

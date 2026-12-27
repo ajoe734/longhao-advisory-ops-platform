@@ -77,6 +77,11 @@ def load_bus_state(config: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def persist_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
+    """Write mid-sync progress; the poll clock moves only when the sync ends."""
+    write_json(config_path(config, "github_bus_state"), state)
+
+
 def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     pruned_tasks: dict[str, Any] = {}
     for task_id, entry in (state.get("tasks") or {}).items():
@@ -86,6 +91,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("ops_issue"),
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
+                entry.get("full_check"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -94,7 +100,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     state["processed_review_ids"] = state.get("processed_review_ids", [])[-MAX_PROCESSED_IDS:]
     state["processed_comment_ids"] = state.get("processed_comment_ids", [])[-MAX_PROCESSED_IDS:]
     state["processed_webhook_deliveries"] = state.get("processed_webhook_deliveries", [])[-MAX_PROCESSED_IDS:]
-    write_json(config_path(config, "github_bus_state"), state)
+    persist_bus_state(config, state)
 
 
 def trim_text(value: str | None, limit: int = 400) -> str:
@@ -593,11 +599,15 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         ):
             return False
         observation = candidate_pr_observation(repo, int(task_pr["number"]))
+        if not isinstance(observation.get("isDraft"), bool):
+            return False
+        if observation.get("headRefOid") != candidate_sha:
+            return invalidate_approved_candidate_on_head_change(
+                config, bus_state, task, int(task_pr["number"]), observation
+            )
         if (
             observation.get("state") != "OPEN"
-            or observation.get("headRefOid") != candidate_sha
             or observation.get("headRefName") != candidate_branch
-            or not isinstance(observation.get("isDraft"), bool)
         ):
             return False
         # Cache equality is not freshness: observe on every tick, including
@@ -712,8 +722,18 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         else:
             found = find_existing_pr(repo, branch, base)
             if found:
-                number = int(found["number"])
+                raw_number = found.get("number")
+                if isinstance(raw_number, bool) or not isinstance(raw_number, int) or raw_number <= 0:
+                    return False
+                number = int(raw_number)
                 if str(found.get("headRefOid") or "") != candidate_sha:
+                    return invalidate_approved_candidate_on_head_change(
+                        config, bus_state, task, number, found
+                    )
+                if (
+                    ("headRefName" in found and str(found.get("headRefName") or "").strip() != branch)
+                    or ("state" in found and str(found.get("state") or "").upper() != "OPEN")
+                ):
                     return False
                 run_gh(["pr", "edit", str(number), "--repo", repo, "--title", title, "--body-file", str(body_file)])
                 pr = {"number": number, "url": found.get("url"), "title": title, "headRefName": branch}
@@ -730,7 +750,18 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     if pr.get("number"):
         sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         observation = candidate_pr_observation(repo, int(pr["number"]))
-        if observation.get("isDraft"):
+        if not isinstance(observation.get("isDraft"), bool):
+            return False
+        if "headRefOid" in observation and str(observation.get("headRefOid") or "").strip() != candidate_sha:
+            return invalidate_approved_candidate_on_head_change(
+                config, bus_state, task, int(pr["number"]), observation
+            )
+        if (
+            ("state" in observation and str(observation.get("state") or "").upper() != "OPEN")
+            or ("headRefName" in observation and str(observation.get("headRefName") or "").strip() != branch)
+        ):
+            return False
+        if observation["isDraft"]:
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
 
     entry["review_pr"] = {
@@ -800,18 +831,23 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             data["workflowRunLookupFailed"] = True
             return data
         try:
-            payload = gh_json([
-                "api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100",
-                "--paginate", "--slurp",
-            ])
-            pages = payload if isinstance(payload, list) else [payload]
-            if not pages or any(not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) for page in pages):
-                raise GitHubBusError("GitHub did not return workflow run metadata")
-            data["workflowRuns"] = [run for page in pages for run in page["workflow_runs"]]
+            data["workflowRuns"] = workflow_runs_for_head(repo, head)
         except GitHubBusError:
             # Missing provenance cannot prove either supersession or a pass.
             data["workflowRunLookupFailed"] = True
     return data
+
+
+def _api_rows(path: str, key: str) -> list[dict[str, Any]]:
+    payload = gh_json(["api", path, "--paginate", "--slurp"])
+    pages = payload if isinstance(payload, list) else [payload]
+    if not pages or any(not isinstance(page, dict) or not isinstance(page.get(key), list) for page in pages):
+        raise GitHubBusError(f"GitHub did not return {key}")
+    return [row for page in pages for row in page[key]]
+
+
+def workflow_runs_for_head(repo: str, head: str) -> list[dict[str, Any]]:
+    return _api_rows(f"repos/{repo}/actions/runs?head_sha={head}&per_page=100", "workflow_runs")
 
 
 def action_run_id(check: dict[str, Any]) -> int | None:
@@ -820,6 +856,43 @@ def action_run_id(check: dict[str, Any]) -> int | None:
         str(check.get("detailsUrl") or ""),
     )
     return int(match.group(1)) if match else None
+
+
+def _workflow_run_order_key(run: dict[str, Any]) -> tuple[datetime, int, int]:
+    """Order workflow runs by the start time of their latest attempt."""
+    created = _parse_iso(run.get("created_at"))
+    if created is None:
+        raise ValueError("Incomplete workflow run")
+    raw_id = run.get("id")
+    if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+        raise ValueError("Invalid workflow run identity")
+    raw_attempt = run.get("run_attempt")
+    if raw_attempt is None:
+        attempt = 1
+    elif isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt < 1:
+        raise ValueError("Invalid workflow run attempt")
+    else:
+        attempt = raw_attempt
+    raw_started = run.get("run_started_at")
+    started = _parse_iso(raw_started) if raw_started is not None and raw_started != "" else None
+    if raw_started is not None and raw_started != "" and started is None:
+        raise ValueError("Invalid workflow run_started_at")
+    raw_updated = run.get("updated_at")
+    updated = _parse_iso(raw_updated) if raw_updated is not None and raw_updated != "" else None
+    if raw_updated is not None and raw_updated != "" and updated is None:
+        raise ValueError("Invalid workflow updated_at")
+    if attempt > 1:
+        if str(run.get("status") or "").lower() != "completed":
+            effective_at = max(ts for ts in (created, started, updated) if ts is not None)
+        elif started is not None and started > created:
+            effective_at = started
+        elif updated is not None and updated > created:
+            effective_at = updated
+        else:
+            effective_at = started or created
+    else:
+        effective_at = max(created, started) if started is not None else created
+    return (effective_at, attempt, raw_id)
 
 
 def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list[dict[str, Any]]]:
@@ -857,7 +930,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
         context = (run["workflow_id"], run["event"], run["head_branch"], tuple(sorted(pr["number"] for pr in prs)))
         contexts[run_id] = context
         previous = latest.get(context)
-        if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
+        if previous is None or _workflow_run_order_key(run) > _workflow_run_order_key(previous):
             latest[context] = run
     # A rerun may have been created before any of its CheckRuns appear.
     # Include equivalent newer runs from the head-specific API response too.
@@ -872,7 +945,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
             raise ValueError("Incomplete newer workflow context")
         context = (run.get("workflow_id"), run.get("event"), run.get("head_branch"), tuple(sorted(pr["number"] for pr in prs)))
         previous = latest.get(context)
-        if previous is not None and (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
+        if previous is not None and _workflow_run_order_key(run) > _workflow_run_order_key(previous):
             latest[context] = run
     retained = [
         check for check in checks
@@ -906,10 +979,13 @@ def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list
 
 
 def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
-    """Map GitHub's check rollup to the small lifecycle vocabulary."""
-    if str(observation.get("state") or "").upper() == "MERGED":
-        return "success", ""
-    if str(observation.get("state") or "").upper() != "OPEN":
+    """Summarise the checks GitHub shows for this head. Never merge evidence.
+
+    A rollup cannot say which jobs should have been there, and it counts
+    SKIPPED and NEUTRAL as harmless. `candidate_check_status` decides whether
+    the required full check passed.
+    """
+    if str(observation.get("state") or "").upper() not in {"OPEN", "MERGED"}:
         return "closed", ""
     if str(observation.get("mergeStateStatus") or "").upper() == "DIRTY":
         return "merge_conflict", ""
@@ -942,6 +1018,212 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     return ("running" if pending else "success"), details_url
 
 
+FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required", "startup_failure"})
+# Finished jobs never change within one run attempt, so later polls reuse them.
+_FINISHED_RUN_JOBS: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+MAX_FINISHED_RUN_JOBS = 500
+
+
+def load_ci_check_policy() -> dict[str, Any]:
+    """Read the version-controlled list of quick and required full-check jobs."""
+    path = SOURCE_ROOT / "config" / "ci-check-policy.json"
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise GitHubBusError(f"Cannot read CI check policy {path}: {exc}") from exc
+    names = [policy.get(key) if isinstance(policy, dict) else None for key in ("quick_checks", "full_checks")]
+    if (
+        any(not isinstance(rows, list) or not rows for rows in names)
+        or any(not isinstance(name, str) or not name.strip() for rows in names for name in rows)
+        or len(set(names[0] + names[1])) != len(names[0] + names[1])
+        or not re.fullmatch(r"[.]github/workflows/[A-Za-z0-9_.-]+[.]ya?ml", str(policy.get("workflow") or ""))
+    ):
+        raise GitHubBusError(f"Invalid CI check policy {path}")
+    return policy
+
+
+def workflow_run_jobs(repo: str, run: dict[str, Any], observation: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the jobs of the latest attempt of one workflow run.
+
+    A finished run is read from the jobs API once per attempt. For an unfinished
+    run the rollup already in hand shows an early failure without another call.
+    """
+    if run.get("status") != "completed":
+        checks = [
+            check for check in observation.get("statusCheckRollup") or []
+            if isinstance(check, dict) and action_run_id(check) == run["id"]
+        ]
+        return [
+            {
+                "name": check.get("name"),
+                "status": str(check.get("status") or "").lower(),
+                "conclusion": str(check.get("conclusion") or "").lower() or None,
+                "head_sha": run["head_sha"],
+                "html_url": check.get("detailsUrl"),
+            }
+            for check in latest_check_runs(checks)
+        ]
+    key = (repo, run["id"], int(run.get("run_attempt") or 1))
+    if key not in _FINISHED_RUN_JOBS:
+        jobs = _api_rows(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", "jobs")
+        if any(not isinstance(job, dict) for job in jobs):
+            raise GitHubBusError(f"GitHub returned invalid jobs for run {run['id']}")
+        if any(job.get("status") != "completed" for job in jobs):
+            return jobs
+        while len(_FINISHED_RUN_JOBS) >= MAX_FINISHED_RUN_JOBS:
+            _FINISHED_RUN_JOBS.pop(next(iter(_FINISHED_RUN_JOBS)))
+        _FINISHED_RUN_JOBS[key] = jobs
+    return _FINISHED_RUN_JOBS[key]
+
+
+def _named_jobs_state(
+    run: dict[str, Any], jobs: list[dict[str, Any]], required: list[str], head: str
+) -> tuple[str, str, str]:
+    """Judge one run against the jobs it must contain: (state, detail, url)."""
+    url = str(run.get("html_url") or "")
+    for job in jobs:
+        if job.get("conclusion") in FAILED_CONCLUSIONS:
+            return "failure", f"{job.get('name')}={job['conclusion']}", str(job.get("html_url") or url)
+    conclusion = str(run.get("conclusion") or "")
+    if run.get("status") != "completed" or any(job.get("status") != "completed" for job in jobs):
+        return "running", "", url
+    if conclusion in FAILED_CONCLUSIONS:
+        return "failure", f"run={conclusion}", url
+    if conclusion == "cancelled" or any(job.get("conclusion") == "cancelled" for job in jobs):
+        return "cancelled", f"run {run['id']} was cancelled", url
+    problems = []
+    for name in required:
+        rows = [job for job in jobs if job.get("name") == name]
+        found = sorted({str(job.get("conclusion")) for job in rows}) or ["missing"]
+        if found != ["success"]:
+            problems.append(f"{name}={'/'.join(found)}")
+        elif any(job.get("head_sha") != head for job in rows):
+            problems.append(f"{name}=other head SHA")
+    if conclusion != "success":
+        problems.append(f"run={conclusion or 'unknown'}")
+    return ("incomplete", ", ".join(problems), url) if problems else ("success", "", url)
+
+
+def candidate_check_evidence(
+    repo: str, observation: dict[str, Any], policy: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any], set[int]]:
+    """Read the quick and the full check of this exact PR head from GitHub Actions.
+
+    Returns (quick, full, IDs of this workflow's runs). The newest run that says
+    something decides: a cancelled or incomplete full run neither hides an older
+    complete one nor counts as a pass.
+    """
+    head = str(observation.get("headRefOid") or "")
+    unknown = {"status": "unknown", "url": "", "detail": "GitHub Actions evidence unavailable"}
+    if not re.fullmatch(r"[0-9a-f]{40}", head) or observation.get("workflowRunLookupFailed"):
+        return dict(unknown), dict(unknown), set()
+    try:
+        rows = observation["workflowRuns"] if "workflowRuns" in observation else workflow_runs_for_head(repo, head)
+        by_id: dict[int, dict[str, Any]] = {}
+        for run in rows:
+            if str(run.get("path") or "").split("@")[0] != policy["workflow"]:
+                continue
+            if isinstance(run.get("id"), bool) or not isinstance(run.get("id"), int):
+                raise ValueError("Invalid workflow run identity")
+            if run["id"] in by_id and by_id[run["id"]] != run:
+                raise ValueError("Conflicting workflow run snapshots")
+            if run.get("head_sha") != head or run.get("head_branch") != observation.get("headRefName"):
+                continue
+            if _parse_iso(run.get("created_at")) is None or not run.get("event"):
+                raise ValueError("Incomplete workflow run")
+            by_id[run["id"]] = run
+        runs = sorted(by_id.values(), key=_workflow_run_order_key, reverse=True)
+        quick: dict[str, Any] = {"status": "not_run", "url": "", "detail": ""}
+        full: dict[str, Any] | None = None
+        fallback: dict[str, Any] = {"status": "not_started", "url": "", "detail": ""}
+        for run in runs:
+            if full is not None and (run["event"] != "pull_request" or quick["status"] != "not_run"):
+                continue
+            jobs = workflow_run_jobs(repo, run, observation)
+            if run["event"] == "pull_request":
+                quick_jobs = [job for job in jobs if job.get("name") in policy["quick_checks"]]
+                if quick_jobs and quick["status"] == "not_run":
+                    # The run's own conclusion also covers jobs outside the quick check.
+                    state, detail, url = _named_jobs_state(
+                        {**run, "conclusion": "cancelled" if run.get("conclusion") == "cancelled" else "success"},
+                        quick_jobs, policy["quick_checks"], head)
+                    quick = {"status": state, "url": url, "detail": detail}
+                full_jobs_ran = any(
+                    job.get("name") in policy["full_checks"] and job.get("conclusion") != "skipped" for job in jobs)
+                quick_failed = any(job.get("conclusion") in FAILED_CONCLUSIONS for job in quick_jobs)
+                if not full_jobs_ran and quick_jobs and (
+                    quick_failed or run.get("conclusion") not in FAILED_CONCLUSIONS
+                ):
+                    continue  # A quick-only run says nothing about the full check.
+            if full is not None:
+                continue
+            state, detail, url = _named_jobs_state(run, jobs, policy["full_checks"], head)
+            found = {"status": state, "url": url, "detail": detail, "event": run["event"], "run_id": run["id"]}
+            if state in {"cancelled", "incomplete"}:
+                fallback = found if fallback["status"] == "not_started" else fallback
+            else:
+                full = found
+    except (GitHubBusError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        unknown["detail"] = trim_text(f"GitHub Actions evidence unavailable: {exc}", 300)
+        return dict(unknown), dict(unknown), set()
+    full = full or fallback
+    full["dispatched"] = [run for run in runs if run["event"] == "workflow_dispatch"]
+    return quick, full, set(by_id)
+
+
+def candidate_check_status(repo: str, observation: dict[str, Any]) -> dict[str, Any]:
+    """Decide the candidate's CI state; only a complete same-SHA full check is `success`.
+
+    `queued` means nothing failed and nothing is running, but the full check has
+    not passed yet: the candidate can be reviewed, not merged.
+    """
+    not_read = {"status": "", "url": "", "detail": ""}
+    result = {"ci_status": "closed", "ci_run_url": "", "detail": "", "quick": not_read, "full": not_read}
+    state = str(observation.get("state") or "").upper()
+    if state not in {"OPEN", "MERGED"}:
+        return result
+    if state == "OPEN" and str(observation.get("mergeStateStatus") or "").upper() == "DIRTY":
+        return {**result, "ci_status": "merge_conflict"}
+    try:
+        quick, full, own_runs = candidate_check_evidence(repo, observation, load_ci_check_policy())
+    except GitHubBusError as exc:
+        quick, full, own_runs = {**not_read, "status": "unknown"}, {
+            **not_read, "status": "unknown", "detail": str(exc)}, set()
+    result.update(quick=quick, full=full)
+
+    def outcome(ci_status: str, source: dict[str, Any]) -> dict[str, Any]:
+        return {**result, "ci_status": ci_status, "ci_run_url": source["url"], "detail": source["detail"]}
+
+    if state == "MERGED":
+        # Nobody can repair a merged candidate. Without its own complete check it
+        # stays unproven for a person to judge.
+        return outcome({"success": "success", "running": "running", "unknown": "running"}.get(full["status"], "queued"), full)
+    if full["status"] == "unknown":
+        return outcome("running", full)
+    # Other workflows on this head keep their existing rule.
+    others = {**observation, "statusCheckRollup": [
+        check for check in observation.get("statusCheckRollup") or []
+        if not isinstance(check, dict) or action_run_id(check) not in own_runs
+    ]}
+    if "workflowRuns" in observation:
+        others["workflowRuns"] = [run for run in observation["workflowRuns"] if run.get("id") not in own_runs]
+    other_status, other_url = candidate_ci_status(others) if others["statusCheckRollup"] else ("success", "")
+    other = {"url": other_url, "detail": "another workflow on this head"}
+    if other_status == "failure":
+        return outcome("failure", other)
+    if full["status"] == "failure" or (full["status"] == "incomplete" and full["event"] != "pull_request"):
+        # Starting the same workflow again would omit the same jobs.
+        return outcome("failure", full)
+    if full["status"] == "success":
+        return outcome("success", full) if other_status == "success" else outcome("running", other)
+    if quick["status"] == "failure":
+        return outcome("failure", quick)
+    for source, status in ((full, full["status"]), (quick, quick["status"]), (other, other_status)):
+        if status in {"running", "queued"}:
+            return outcome("running", source)
+    return outcome("queued", {"url": full["url"] or quick["url"], "detail": full["detail"]})
+
+
 def candidate_pr_for_task(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -967,16 +1249,146 @@ def candidate_pr_for_task(
     if not branch or branch == "not_applicable":
         return None
     found = find_existing_pr(repo, branch, default_branch(config))
-    if not found or not found.get("number") or str(found.get("headRefOid") or "") != candidate_sha:
+    if not found:
+        return None
+    raw_number = found.get("number")
+    if isinstance(raw_number, bool) or not isinstance(raw_number, int) or raw_number <= 0:
+        return None
+    number = int(raw_number)
+    if str(found.get("headRefOid") or "") != candidate_sha:
+        invalidate_approved_candidate_on_head_change(
+            config, bus_state, task, number, found
+        )
+        return None
+    if (
+        ("headRefName" in found and str(found.get("headRefName") or "").strip() != branch)
+        or ("state" in found and str(found.get("state") or "").upper() != "OPEN")
+    ):
         return None
     entry["review_pr"] = {
-        "number": found["number"],
+        "number": number,
         "url": found.get("url"),
         "branch": branch,
         "head_sha": candidate_sha,
         "state": "open",
     }
-    return int(found["number"])
+    return number
+
+
+def approved_candidate_still_current(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    ci_statuses: set[str] | frozenset[str] | None = None,
+    full_check_statuses: set[str] | frozenset[str] | None = None,
+) -> tuple[bool, str]:
+    """Re-read the board to verify an approved candidate is still current."""
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    candidate_generation = str(task.get("candidate_generation") or "").strip()
+    candidate_branch = str(task.get("candidate_branch") or "").strip()
+    if not (config.get("paths") or {}).get("status_file"):
+        if (
+            not candidate_sha
+            or task.get("status") != "integrating"
+            or str(task.get("reviewed_sha") or "").strip() != candidate_sha
+        ):
+            return False, f"Candidate {candidate_sha[:12]} is not an approved integrating candidate; stopping."
+        return True, ""
+    if not candidate_sha:
+        return False, "Candidate SHA is missing; stopping."
+    try:
+        fresh_status = load_status(config)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return False, f"Cannot re-read task board for candidate {candidate_sha[:12]}: {exc}"
+    if not isinstance(fresh_status, dict):
+        return False, f"Task board returned invalid state for candidate {candidate_sha[:12]}; stopping."
+    fresh_task = next(
+        (row for row in fresh_status.get("tasks", []) if row.get("id") == task.get("id")),
+        None,
+    )
+    if (
+        not isinstance(fresh_task, dict)
+        or fresh_task.get("status") != "integrating"
+        or str(fresh_task.get("candidate_sha") or "").strip() != candidate_sha
+        or str(fresh_task.get("reviewed_sha") or "").strip() != candidate_sha
+        or str(fresh_task.get("candidate_generation") or "").strip() != candidate_generation
+        or str(fresh_task.get("candidate_branch") or "").strip() != candidate_branch
+        or (
+            ci_statuses is not None
+            and (
+                str(fresh_task.get("ci_sha") or "") != candidate_sha
+                or str(fresh_task.get("ci_status") or "") not in ci_statuses
+            )
+        )
+        or (
+            full_check_statuses is not None
+            and str(fresh_task.get("full_check_status") or "") not in full_check_statuses
+        )
+    ):
+        return False, f"Candidate {candidate_sha[:12]} approval, generation, or CI changed on the board; stopping."
+    return True, ""
+
+
+_HEAD_INVALIDATION_SEQ = 0
+
+
+def trusted_new_candidate_head(task: dict[str, Any], observation: dict[str, Any]) -> str:
+    """Return the observed PR head SHA if it is a trustworthy same-branch head change."""
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    head_sha = str(observation.get("headRefOid") or "").strip()
+    branch = str(task.get("candidate_branch") or "").strip()
+    obs_branch = str(observation.get("headRefName") or "").strip()
+    obs_state = str(observation.get("state") or "").upper()
+    if (
+        candidate_sha
+        and head_sha != candidate_sha
+        and bool(re.fullmatch(r"[0-9a-f]{40}", head_sha))
+        and obs_state in {"OPEN", "MERGED"}
+        and bool(branch)
+        and branch != "not_applicable"
+        and obs_branch == branch
+        and ("isDraft" not in observation or isinstance(observation.get("isDraft"), bool))
+    ):
+        return head_sha
+    return ""
+
+
+def invalidate_approved_candidate_on_head_change(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    number: int,
+    observation: dict[str, Any],
+) -> bool:
+    """Invalidate the exact approved generation when its PR branch moves to a trustworthy new head."""
+    global _HEAD_INVALIDATION_SEQ
+    head_sha = trusted_new_candidate_head(task, observation)
+    if not head_sha:
+        return False
+    still_current, _ = approved_candidate_still_current(config, task)
+    if not still_current:
+        return False
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    candidate_generation = str(task.get("candidate_generation") or "").strip()
+    extra_env = {"CANDIDATE_HEAD_SHA": head_sha}
+    if candidate_generation:
+        extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
+    run_ai_status(
+        config,
+        "reconcile-candidate",
+        str(task["id"]),
+        (
+            f"PR #{number} head moved from approved candidate {candidate_sha[:12]} "
+            f"to {head_sha[:12]}; previous review and CI evidence were invalidated."
+        ),
+        actor="Supervisor",
+        extra_env=extra_env,
+    )
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    entry.pop("candidate_head_mismatch", None)
+    entry["review_pr"] = None
+    _HEAD_INVALIDATION_SEQ += 1
+    return True
 
 
 def reconcile_candidate_lifecycle(
@@ -996,18 +1408,31 @@ def reconcile_candidate_lifecycle(
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if not candidate_sha or candidate_sha == "not_applicable":
             continue
+        before_invalidation = _HEAD_INVALIDATION_SEQ
         number = candidate_pr_for_task(config, bus_state, repo, task)
         if not number:
+            if _HEAD_INVALIDATION_SEQ != before_invalidation:
+                changed = True
             continue
         observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
         if head_sha != candidate_sha:
+            entry = task_bus_entry(bus_state, str(task["id"]))
+            if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
+                # Approved candidate moved to a trustworthy new commit on its PR branch:
+                # invalidate old approval and checks and return to owner without adopting
+                # the new head as a handed-off candidate.
+                changed = True
+                continue
+            if task.get("reviewed_sha") == candidate_sha and trusted_new_candidate_head(task, observation):
+                # The board already moved past that approved generation; do not record a
+                # stale mismatch against the superseded generation.
+                continue
             # A PR branch remains mutable after handoff.  Its next ordinary
             # push is an owner checkpoint, not a new candidate: candidate
             # lineage changes only through a fresh handoff transaction.
             # Otherwise a WIP anchor can silently replace a reviewed SHA and
             # cause CI or auto-merge to describe the wrong commit.
-            entry = task_bus_entry(bus_state, str(task["id"]))
             mismatch = {"candidate_sha": candidate_sha, "head_sha": head_sha, "pr": number}
             if entry.get("candidate_head_mismatch") != mismatch:
                 entry["candidate_head_mismatch"] = mismatch
@@ -1028,17 +1453,57 @@ def reconcile_candidate_lifecycle(
             continue
         # The head matches the handoff again: the drift marker, if any, is stale.
         task_bus_entry(bus_state, str(task["id"])).pop("candidate_head_mismatch", None)
-        ci_status, ci_run_url = candidate_ci_status(observation)
+        checks = candidate_check_status(repo, observation)
+        ci_status, ci_run_url = checks["ci_status"], checks["ci_run_url"]
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        changed = record_full_check_run(config, entry, task, checks["full"]) or changed
+        full_check_status = checks["full"]["status"]
+        if full_check_status in RETRYABLE_FULL_CHECKS and open_full_check_request(entry, task):
+            full_check_status = "requested"
         merge = observation.get("mergeCommit") or {}
         merge_sha = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
+        message = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
+        if checks["quick"]["status"]:
+            message += f" Quick check: {checks['quick']['status']}; full check: {full_check_status}."
+        if checks["detail"]:
+            message += f" {trim_text(checks['detail'], 600)}"
+        newly_unverified = False
+        if merge_sha and ci_status == "queued":
+            # Merged by somebody else. Never infer a pass from the merge itself.
+            unverified = {"candidate_sha": candidate_sha, "merge_sha": merge_sha, "full_check": full_check_status}
+            message += (
+                f" PR #{number} was merged as {merge_sha[:12]} without a passing full check of the same SHA."
+                " The merge is not recorded; a person must decide."
+            )
+            newly_unverified = entry.get("merged_without_full_check") != unverified
+            if newly_unverified:
+                entry["merged_without_full_check"] = unverified
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_merged_without_full_check",
+                        "task_id": task.get("id"),
+                        **unverified,
+                        "message": message,
+                        "github_pr": number,
+                    },
+                )
+        if ci_status != "success":
+            merge_sha = ""
         env = {
             "CANDIDATE_HEAD_SHA": head_sha,
             "CANDIDATE_CI_STATUS": ci_status,
             "CANDIDATE_BRANCH": str(observation.get("headRefName") or task.get("candidate_branch") or ""),
             "PR_URL": str(observation.get("url") or ""),
             "CI_RUN_URL": ci_run_url,
+            "CANDIDATE_QUICK_CHECK_STATUS": checks["quick"]["status"],
+            "CANDIDATE_FULL_CHECK_STATUS": full_check_status,
+            "CANDIDATE_FULL_CHECK_URL": checks["full"]["url"],
             "MERGE_SHA": merge_sha,
         }
+        candidate_generation = str(task.get("candidate_generation") or "").strip()
+        if candidate_generation:
+            env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
         # Polling is intentionally frequent. Do not turn an unchanged GitHub
         # observation into a second state transaction or another worker wakeup.
         observed_fields = {
@@ -1047,22 +1512,25 @@ def reconcile_candidate_lifecycle(
             "candidate_branch": env["CANDIDATE_BRANCH"],
             "pr_url": env["PR_URL"],
             "ci_run_url": ci_run_url,
+            "quick_check_status": checks["quick"]["status"],
+            "full_check_status": full_check_status,
+            "full_check_run_url": checks["full"]["url"],
             "merge_sha": merge_sha,
         }
-        if candidate_sha == head_sha and all(
+        # An empty value is never written to the board, so it is not a difference.
+        if not newly_unverified and all(
             str(task.get(field) or "") == value
-            for field, value in observed_fields.items()
+            for field, value in observed_fields.items() if value
         ):
             continue
         run_ai_status(
             config,
             "reconcile-candidate",
             str(task["id"]),
-            f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}.",
+            message,
             actor="Supervisor",
             extra_env=env,
         )
-        entry = task_bus_entry(bus_state, str(task["id"]))
         entry["review_pr"] = {
             "number": number,
             "url": observation.get("url"),
@@ -1070,6 +1538,353 @@ def reconcile_candidate_lifecycle(
             "head_sha": head_sha,
             "state": str(observation.get("state") or "").lower(),
         }
+        changed = True
+    return changed
+
+
+RETRYABLE_FULL_CHECKS = frozenset({"not_started", "cancelled", "incomplete"})
+FULL_CHECK_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    # How long a requested run may take to appear for this SHA.
+    "run_appear_timeout_seconds": 300,
+    "max_attempts": 6,
+    "retry_backoff_seconds": [60, 120, 300, 600, 1800],
+}
+
+
+def _normalize_full_check_sha_record(raw: Any) -> dict[str, Any]:
+    item = raw if isinstance(raw, dict) else {}
+    existing = item.get("requests")
+    requests = [row for row in existing if isinstance(row, dict)] if isinstance(existing, list) else []
+    prior_run_ids = sorted(set(item.get("prior_run_ids") or []))
+    normalized: dict[str, Any] = {
+        "candidate_generation": str(item.get("candidate_generation") or ""),
+        "requests": requests,
+    }
+    if prior_run_ids:
+        normalized["prior_run_ids"] = prior_run_ids
+    return normalized
+
+
+def _full_check_sha_record(
+    entry: dict[str, Any], task: dict[str, Any], *, create: bool = True
+) -> dict[str, Any] | None:
+    candidate_sha = str(task.get("candidate_sha") or "")
+    candidate_generation = str(task.get("candidate_generation") or "")
+    record = entry.get("full_check")
+    by_sha: dict[str, dict[str, Any]] = {}
+    if isinstance(record, dict):
+        raw_by_sha = record.get("by_sha")
+        if isinstance(raw_by_sha, dict):
+            for sha, item in raw_by_sha.items():
+                if sha:
+                    by_sha[str(sha)] = _normalize_full_check_sha_record(item)
+        top_sha = str(record.get("candidate_sha") or "")
+        if top_sha and top_sha not in by_sha:
+            legacy = _normalize_full_check_sha_record(record)
+            if legacy["requests"] or legacy.get("prior_run_ids"):
+                by_sha[top_sha] = legacy
+    sha_record = by_sha.get(candidate_sha) if candidate_sha else None
+    if sha_record is not None:
+        if sha_record.get("candidate_generation") != candidate_generation:
+            existing = sha_record["requests"]
+            pending = [row for row in existing if not row.get("ended_at")]
+            prior_run_ids = sorted(
+                {row["run_id"] for row in existing if row.get("run_id") and row.get("ended_at")}
+                | set(sha_record.get("prior_run_ids") or [])
+            )
+            sha_record = {
+                "candidate_generation": candidate_generation,
+                "requests": pending,
+                **({"prior_run_ids": prior_run_ids} if prior_run_ids else {}),
+            }
+            by_sha[candidate_sha] = sha_record
+    elif create and candidate_sha:
+        sha_record = {
+            "candidate_generation": candidate_generation,
+            "requests": [],
+        }
+        by_sha[candidate_sha] = sha_record
+    for sha in list(by_sha):
+        if sha != candidate_sha:
+            item = by_sha[sha]
+            if not item["requests"] and not item.get("prior_run_ids"):
+                del by_sha[sha]
+    if sha_record is not None or by_sha or isinstance(record, dict):
+        view: dict[str, Any] = {
+            "candidate_sha": candidate_sha,
+            "candidate_generation": candidate_generation,
+            "requests": sha_record["requests"] if sha_record is not None else [],
+        }
+        if sha_record is not None and sha_record.get("prior_run_ids"):
+            view["prior_run_ids"] = sha_record["prior_run_ids"]
+        if by_sha:
+            view["by_sha"] = by_sha
+        entry["full_check"] = view
+    return sha_record
+
+
+def full_check_requests(entry: dict[str, Any], task: dict[str, Any]) -> list[dict[str, Any]]:
+    """The recorded requests for this SHA, keeping open requests per SHA across switches and re-handoffs."""
+    sha_record = _full_check_sha_record(entry, task, create=True)
+    return sha_record["requests"] if sha_record is not None else []
+
+
+def open_full_check_request(entry: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
+    """The last request for this SHA, unless it already ended without a usable result."""
+    if not entry.get("full_check"):
+        return None
+    sha_record = _full_check_sha_record(entry, task, create=False)
+    requests = sha_record["requests"] if sha_record is not None else []
+    return requests[-1] if requests and not requests[-1].get("ended_at") else None
+
+
+def record_full_check_run(
+    config: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], full: dict[str, Any]
+) -> bool:
+    """Bind the open request to the run GitHub created for this SHA, and keep its result."""
+    request = open_full_check_request(entry, task)
+    if request is None:
+        return False
+    if full.get("status") == "unknown" or "dispatched" not in full:
+        return False
+    used = (
+        {row.get("run_id") for row in entry["full_check"]["requests"] if row.get("run_id") is not None}
+        | set(entry["full_check"].get("prior_run_ids") or [])
+        | set(request.get("seen_run_ids") or [])
+    )
+    earliest = _parse_iso(request["requested_at"]) - timedelta(minutes=1)
+    for run in full.get("dispatched") or []:  # newest first; each has this head SHA
+        bound = run["id"] == request.get("run_id")
+        if not bound and (request.get("run_id") or run["id"] in used or _parse_iso(run["created_at"]) < earliest):
+            continue
+        was_missing = bool(request.pop("missing_since", None))
+        conclusion = str(run.get("conclusion") or "") if run.get("status") == "completed" else ""
+        if bound and request.get("conclusion") == conclusion:
+            return was_missing
+        request.update(run_id=run["id"], run_url=run.get("html_url"), conclusion=conclusion)
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_full_check_observed",
+                "task_id": task.get("id"),
+                "candidate_sha": run["head_sha"],
+                "run_id": run["id"],
+                "message": f"Full check run {run['id']} for {run['head_sha'][:12]}: {conclusion or run.get('status')}.",
+                "github_url": run.get("html_url"),
+            },
+        )
+        return True
+    if request.get("run_id") and not request.get("conclusion") and not request.get("missing_since"):
+        request["missing_since"] = utc_now()
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_full_check_missing",
+                "task_id": task.get("id"),
+                "candidate_sha": str(task.get("candidate_sha") or ""),
+                "run_id": request["run_id"],
+                "message": (
+                    f"Bound full check run {request['run_id']} for "
+                    f"{str(task.get('candidate_sha') or '')[:12]} is missing from GitHub Actions."
+                ),
+            },
+        )
+        return True
+    return False
+
+
+def request_full_checks(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    repo: str,
+) -> bool:
+    """Start the full check once for each approved SHA that has none yet.
+
+    The request is on disk before GitHub is asked, so a crash or a timed-out
+    call is looked up by SHA first and never repeated blindly. A run that never
+    appears, is cancelled or cannot be started is retried with a recorded
+    reason, and after `max_attempts` the task leaves `integrating`.
+    """
+    settings = {**FULL_CHECK_DEFAULTS, **((config.get("github_bus", {}) or {}).get("full_check") or {})}
+    if not settings["enabled"]:
+        return False
+    changed = False
+    for task in status.get("tasks", []):
+        candidate_sha = str(task.get("candidate_sha") or "")
+        if (
+            task.get("status") != "integrating"
+            or task.get("mutates_canonical") is False
+            or not candidate_sha
+            or task.get("reviewed_sha") != candidate_sha
+            or task.get("ci_sha") != candidate_sha
+            or task.get("ci_status") not in {"queued", "running"}
+            or task.get("full_check_status") not in {*RETRYABLE_FULL_CHECKS, "requested"}
+        ):
+            continue
+        before_invalidation = _HEAD_INVALIDATION_SEQ
+        number = candidate_pr_for_task(config, bus_state, repo, task)
+        if not number:
+            if _HEAD_INVALIDATION_SEQ != before_invalidation:
+                changed = True
+            continue
+        log = {"task_id": task.get("id"), "candidate_sha": candidate_sha, "github_pr": number}
+        try:
+            # The board row is a moment old: decide on what GitHub says now.
+            observation = candidate_pr_observation(repo, number)
+        except GitHubBusError as exc:
+            write_activity_log(config, {
+                **log, "type": "candidate_full_check_deferred",
+                "message": trim_text(f"Cannot verify PR head: {exc}", 600),
+            })
+            continue
+        branch = str(task.get("candidate_branch") or "")
+        head_sha = str(observation.get("headRefOid") or "").strip()
+        if head_sha != candidate_sha:
+            if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
+                changed = True
+            continue
+        if (
+            str(observation.get("state") or "").upper() != "OPEN"
+            or not branch
+            or observation.get("headRefName") != branch
+        ):
+            continue
+        checks = candidate_check_status(repo, observation)
+        full = checks["full"]
+        if (
+            checks["ci_status"] not in {"queued", "running"}
+            or full["status"] not in RETRYABLE_FULL_CHECKS
+            or checks["quick"]["status"] == "running"
+        ):
+            continue
+        # Re-read the board after GitHub queries so a withdrawn approval or
+        # generation change neither consumes retry budget nor dispatches a run.
+        still_current, stale_reason = approved_candidate_still_current(
+            config,
+            task,
+            ci_statuses={"queued", "running"},
+            full_check_statuses={*RETRYABLE_FULL_CHECKS, "requested"},
+        )
+        if not still_current:
+            write_activity_log(
+                config,
+                {
+                    **log,
+                    "type": "candidate_full_check_deferred",
+                    "message": trim_text(stale_reason, 600),
+                },
+            )
+            continue
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        requests = full_check_requests(entry, task)
+        now = _iso_now_dt()
+        reason = f"approved; {full['detail']}" if full["detail"] else "approved"
+        if requests:
+            last = requests[-1]
+            if not last.get("ended_at"):
+                changed = record_full_check_run(config, entry, task, full) or changed
+                waited = (now - _parse_iso(last["requested_at"])).total_seconds()
+                if last.get("run_id"):
+                    if not last.get("conclusion"):
+                        if not last.get("missing_since"):
+                            continue
+                        missing_for = (now - _parse_iso(last["missing_since"])).total_seconds()
+                        if missing_for < settings["run_appear_timeout_seconds"]:
+                            continue
+                        ended = f"bound run {last['run_id']} disappeared from GitHub Actions for {int(missing_for)}s"
+                    else:
+                        ended = f"run {last['run_id']} ended {last['conclusion']}"
+                elif last["outcome"] == "failed":
+                    ended = f"GitHub refused the request: {last['error']}"
+                elif waited < settings["run_appear_timeout_seconds"]:
+                    continue
+                else:
+                    ended = f"no run for this SHA appeared within {int(waited)}s"
+                last.update(ended_at=utc_now(), ended_reason=ended)
+                write_activity_log(config, {
+                    **log, "type": "candidate_full_check_ended",
+                    "message": f"Full check request {len(requests)} for {candidate_sha[:12]}: {ended}.",
+                })
+                changed = True
+            reason = f"retry: {last['ended_reason']}"
+            if len(requests) >= settings["max_attempts"]:
+                message = (
+                    f"Full check of approved candidate {candidate_sha[:12]} did not run after {len(requests)} "
+                    f"requests; last: {last['ended_reason']}. This is not a test failure. Resolve the cause, "
+                    "then hand off again."
+                )
+                write_activity_log(config, {**log, "type": "candidate_full_check_exhausted", "message": message})
+                extra_env = {
+                    "CANDIDATE_HEAD_SHA": candidate_sha,
+                    "CANDIDATE_BRANCH": branch,
+                    "CANDIDATE_CI_STATUS": "failure",
+                    "CANDIDATE_FULL_CHECK_STATUS": full["status"],
+                }
+                candidate_generation = str(task.get("candidate_generation") or "").strip()
+                if candidate_generation:
+                    extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
+                run_ai_status(
+                    config, "reconcile-candidate", str(task["id"]), trim_text(message, 1500), actor="Supervisor",
+                    extra_env=extra_env,
+                )
+                changed = True
+                continue
+            backoff = settings["retry_backoff_seconds"]
+            delay = backoff[min(len(requests), len(backoff)) - 1]
+            if (now - _parse_iso(last["ended_at"])).total_seconds() < delay:
+                continue
+        seen_run_ids = sorted(
+            {run["id"] for run in (full.get("dispatched") or []) if run.get("id") is not None}
+        )
+        request = {
+            "requested_at": utc_now(),
+            "reason": reason,
+            "outcome": "unconfirmed",
+            **({"seen_run_ids": seen_run_ids} if seen_run_ids else {}),
+        }
+        requests.append(request)
+        persist_bus_state(config, bus_state)
+        workflow = load_ci_check_policy()["workflow"].rsplit("/", 1)[-1]
+        # Approval can be withdrawn while the dispatch intent is written.
+        # Nothing has been sent yet, so undo only this attempt on a stale read.
+        still_current, stale_reason = approved_candidate_still_current(
+            config,
+            task,
+            ci_statuses={"queued", "running"},
+            full_check_statuses={*RETRYABLE_FULL_CHECKS, "requested"},
+        )
+        if not still_current:
+            requests.pop()
+            if not requests and not entry["full_check"].get("prior_run_ids"):
+                by_sha = entry["full_check"].get("by_sha")
+                if isinstance(by_sha, dict):
+                    by_sha.pop(candidate_sha, None)
+                    if not by_sha:
+                        entry["full_check"].pop("by_sha", None)
+            persist_bus_state(config, bus_state)
+            write_activity_log(config, {
+                **log, "type": "candidate_full_check_deferred", "message": trim_text(stale_reason, 600),
+            })
+            changed = True
+            continue
+        try:
+            run_gh(["api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow}/dispatches",
+                    "-f", f"ref={branch}"])
+            request["outcome"] = "accepted"
+        except GitHubBusOffline as exc:
+            # GitHub may have accepted it. Look for the run before asking again.
+            request["error"] = trim_text(str(exc), 300)
+        except GitHubBusError as exc:
+            request.update(outcome="failed", error=trim_text(str(exc), 300))
+        persist_bus_state(config, bus_state)
+        write_activity_log(config, {
+            **log, "type": "candidate_full_check_requested", "attempt": len(requests), "outcome": request["outcome"],
+            "message": trim_text(
+                f"Full check request {len(requests)} for {candidate_sha[:12]} on {branch}: "
+                f"{request['outcome']} ({reason}). {request.get('error', '')}", 600),
+        })
         changed = True
     return changed
 
@@ -1092,38 +1907,81 @@ def request_candidate_auto_merge(
             continue
         if task.get("ci_sha") != candidate_sha or task.get("ci_status") != "success":
             continue
+        before_invalidation = _HEAD_INVALIDATION_SEQ
         number = candidate_pr_for_task(config, bus_state, repo, task)
         if not number:
+            if _HEAD_INVALIDATION_SEQ != before_invalidation:
+                changed = True
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         if entry.get("auto_merge_candidate_sha") == candidate_sha:
             continue
-        try:
-            observation = candidate_pr_observation(repo, number)
-        except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": trim_text(f"Cannot verify PR head: {exc}", 600),
-                    "github_pr": number,
-                },
-            )
+        retry_at = _parse_iso(entry.get("auto_merge_retry_at"))
+        if retry_at and entry.get("auto_merge_retry_sha") == candidate_sha and _iso_now_dt() < retry_at:
             continue
-        if str(observation.get("headRefOid") or "") != candidate_sha:
+
+        def defer(message: str) -> None:
+            if entry.get("auto_merge_deferred") == message:
+                return
+            entry["auto_merge_deferred"] = message
             write_activity_log(
                 config,
                 {
                     "type": "candidate_auto_merge_deferred",
                     "task_id": task.get("id"),
-                    "message": (
-                        f"PR #{number} head no longer matches reviewed candidate "
-                        f"{candidate_sha[:12]}; awaiting a fresh handoff."
-                    ),
+                    "message": message,
                     "github_pr": number,
                 },
             )
+
+        def live_check_ok() -> bool:
+            nonlocal changed
+            try:
+                observation = candidate_pr_observation(repo, number)
+            except GitHubBusError as exc:
+                defer(trim_text(f"Cannot verify PR head: {exc}", 600))
+                return False
+            head_sha = str(observation.get("headRefOid") or "").strip()
+            if head_sha != candidate_sha:
+                if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
+                    changed = True
+                    defer(
+                        f"PR #{number} head moved from approved candidate {candidate_sha[:12]} "
+                        f"to {head_sha[:12]}; previous review and CI evidence were invalidated."
+                    )
+                    return False
+                defer(
+                    f"PR #{number} head no longer matches reviewed candidate "
+                    f"{candidate_sha[:12]}; awaiting a fresh handoff."
+                )
+                return False
+            # The board's `success` is a moment old and may predate a rerun. Read
+            # the required full check of this SHA again before the merge.
+            checks = candidate_check_status(repo, observation)
+            if (
+                str(observation.get("state") or "").upper() != "OPEN"
+                or checks["ci_status"] != "success"
+                or checks["full"]["status"] != "success"
+            ):
+                defer(trim_text(
+                    f"PR #{number} is not mergeable now: ci={checks['ci_status']} "
+                    f"full check={checks['full']['status'] or '-'} {checks['detail']}", 600))
+                return False
+            return True
+
+        def board_still_mergeable() -> bool:
+            still_current, stale_reason = approved_candidate_still_current(
+                config,
+                task,
+                ci_statuses={"success"},
+                full_check_statuses={"success"},
+            )
+            if not still_current:
+                defer(trim_text(stale_reason, 600))
+                return False
+            return True
+
+        if not live_check_ok():
             continue
         # Everything above establishes that the candidate was green on its own
         # head. This asks the question those gates cannot: is it still green on
@@ -1143,26 +2001,33 @@ def request_candidate_auto_merge(
                 )
             continue
         entry.pop("premerge_blocked_sha", None)
-        try:
-            run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash"])
-        except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": trim_text(str(exc), 600),
-                    "github_pr": number,
-                },
-            )
+        # Re-read the board, then live GitHub checks, then the board again right
+        # before merge because approval or CI may change during either check.
+        if not board_still_mergeable():
             continue
+        if not live_check_ok():
+            continue
+        if not board_still_mergeable():
+            continue
+        try:
+            # Merge this SHA or nothing. A deferred `--auto` merge would also
+            # accept whatever is pushed to the branch later.
+            run_gh(["pr", "merge", str(number), "--repo", repo, "--squash", "--match-head-commit", candidate_sha])
+        except GitHubBusError as exc:
+            wait = int((config.get("github_bus", {}) or {}).get("offline_backoff_seconds", 300))
+            entry["auto_merge_retry_sha"] = candidate_sha
+            entry["auto_merge_retry_at"] = (_iso_now_dt() + timedelta(seconds=wait)).isoformat()
+            defer(trim_text(str(exc), 600))
+            continue
+        for key in ("auto_merge_deferred", "auto_merge_retry_at", "auto_merge_retry_sha"):
+            entry.pop(key, None)
         entry["auto_merge_candidate_sha"] = candidate_sha
         write_activity_log(
             config,
             {
                 "type": "candidate_auto_merge_requested",
                 "task_id": task.get("id"),
-                "message": f"Requested auto-merge for reviewed, same-SHA candidate {candidate_sha[:12]}.",
+                "message": f"Merged reviewed candidate {candidate_sha[:12]} after its same-SHA full check passed.",
                 "github_pr": number,
             },
         )
@@ -1714,6 +2579,8 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         changed = poll_pr_reviews(config, bus_state, status, repo) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
+        status = load_status(config)
+        changed = request_full_checks(config, bus_state, status, repo) or changed
         status = load_status(config)
         changed = request_candidate_auto_merge(config, bus_state, status, repo) or changed
         status = load_status(config)

@@ -32,34 +32,38 @@ def _last_review(record: PortfolioCatalogRecord, action: str) -> CatalogReview |
     return next((review for review in reversed(record.reviews) if review.action == action), None)
 
 
+def _after_pause(moment: datetime, pause: CatalogReview | None) -> bool:
+    return pause is not None and moment > pause.decided_at
+
+
+def reopening_reviews(
+    paused: PortfolioCatalogRecord, successor: PortfolioCatalogRecord,
+) -> tuple[CatalogReview, CatalogReview] | None:
+    """Research must cover this exact successor and follow the active pause."""
+    pause = _last_review(paused, "pause")
+    research = _last_review(successor, "research_verified")
+    if not pause or not research or research.role != "research_supervisor" or not _after_pause(research.decided_at, pause):
+        return None
+    return pause, research
+
+
 def project_resume_readiness(
     paused: PortfolioCatalogRecord, approval: PortfolioCatalogRecord | None,
-    latest_usable: PortfolioCatalogRecord, latest_received: PortfolioCatalogRecord,
-    newer_quarantine: PortfolioCatalogRecord | None, service_impact: dict[str, Any], *,
+    latest_usable: PortfolioCatalogRecord, quarantined: PortfolioCatalogRecord | None,
+    service_impact: dict[str, Any], *,
     source_order: Callable[[PortfolioCatalogRecord], Any],
 ) -> dict[str, Any]:
     """Judge each condition as satisfied, unmet or unknown.
 
-    ``approval`` is the latest approved revision, ``latest_usable`` the newest
-    unquarantined one and ``latest_received`` the last receipt of this model.
-    ``newer_quarantine`` is the newest quarantined revision above ``latest_usable``.
+    ``quarantined`` is the same unresolved source that blocks listing approval.
+    A late older receipt blocks recovery without replacing a newer usable case.
     """
     pause = _last_review(paused, "pause")
-    paused_at = pause.decided_at if pause else None
-
-    def after_pause(moment: datetime) -> bool:
-        return paused_at is not None and moment > paused_at
 
     newer = source_order(latest_usable) > source_order(paused)
-    # A newer quarantined revision stays open whatever arrives after it. An older
-    # one only counts as the last receipt, and not if it was known before the pause.
-    quarantined = newer_quarantine
-    if quarantined is None and latest_received.integrity_codes and (
-        paused_at is None or latest_received.received_at >= paused_at
-    ):
-        quarantined = latest_received
-    # The revision staff must work on; the paused one when nothing replaced it.
-    candidate = newer_quarantine or (quarantined if quarantined and not newer else latest_usable)
+    candidate = latest_usable
+    if quarantined and (not newer or source_order(quarantined) > source_order(latest_usable)):
+        candidate = quarantined
     conditions: list[dict[str, Any]] = []
 
     def add(
@@ -89,7 +93,7 @@ def project_resume_readiness(
 
     if quarantined:
         add("source_recovery", "unmet", _QUARANTINED, quarantined, role="product_operator")
-    elif after_pause(latest_usable.received_at):
+    elif _after_pause(latest_usable.received_at, pause):
         add("source_recovery", "satisfied", None, latest_usable)
     else:
         add("source_recovery", "unknown", "no_source_after_pause", latest_usable, role="product_operator")
@@ -105,7 +109,7 @@ def project_resume_readiness(
             refused[action] = (f"revision_{candidate.state}", review)
         elif review is None:
             refused[action] = ("no_review_after_pause", None)
-        elif not after_pause(review.decided_at):
+        elif not _after_pause(review.decided_at, pause):
             refused[action] = ("review_predates_pause", review)
         else:
             reviews[action] = review
@@ -120,7 +124,7 @@ def project_resume_readiness(
         risk_status, risk_reason = "unknown", "no_approved_baseline"
     elif current_level != approved_level:
         risk_status, risk_reason = "unmet", "risk_level_changed"
-    elif not after_pause(candidate.received_at):
+    elif not _after_pause(candidate.received_at, pause):
         risk_status, risk_reason = "unknown", "no_source_after_pause"
     add(
         "risk_level", risk_status, risk_reason, candidate, review=research,

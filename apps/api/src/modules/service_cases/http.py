@@ -55,8 +55,17 @@ def _request_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 _UNSET = object()
 _REVIEW_COMMANDS = {"receive_annual_review_due", "update_annual_review"}
+# Commands on one case that all take (context, case_id, body, version, key).
+_CASE_COMMANDS = {
+    "update_annual_review", "save_case_progress", "return_service_case", "link_original_case", "request_case_research",
+}
+_ACTIVITY_COMMANDS = {"record_activity_attendance", "cancel_service_activity"}
 _IDEMPOTENT_OPERATIONS = {
     *_REVIEW_COMMANDS,
+    *_CASE_COMMANDS,
+    *_ACTIVITY_COMMANDS,
+    "correct_fulfillment_time",
+    "create_service_activity",
     "create_service_case",
     "record_service_fulfillment",
     "add_case_interaction",
@@ -94,7 +103,7 @@ class M13Controller:
         headers = _request_headers(headers or {})
         correlation_id = headers.get("x-correlation-id") or new_id()
         response_headers = {"X-Correlation-Id": correlation_id}
-        if operation_id in {"get_service_costs", "get_annual_review", *_REVIEW_COMMANDS}:
+        if operation_id in {"get_service_costs", "get_annual_review", "list_service_schedule", *_REVIEW_COMMANDS}:
             response_headers["Cache-Control"] = "private, no-store"
         started = perf_counter()
         try:
@@ -159,23 +168,45 @@ class M13Controller:
         correlation_id: str,
         raw_body: bytes = b"",
     ) -> ServiceResponse:
-        # Module-only read. The evidence revision is independent of the case ETag.
+        # The evidence revision is independent of the case ETag.
         if operation_id == "get_service_costs":
             return self.service.get_service_costs(
                 context, path.get("case_id", ""), revision=query.get("revision"), correlation_id=correlation_id,
             )
         key = headers["idempotency-key"]
         version = self._if_match(headers.get("if-match"))
-        # Internal dispatch only. No public grants or uncatalogued FastAPI routes.
+        # Internal relay only. It has no public route or grant.
         if operation_id == "receive_annual_review_due":
             return self.service.receive_annual_review_due(
                 context, body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
             )
         if operation_id == "get_annual_review":
             return self.service.get_annual_review(context, path.get("case_id", ""), correlation_id=correlation_id)
-        if operation_id == "update_annual_review":
-            return self.service.update_annual_review(
+        if operation_id in _CASE_COMMANDS:
+            return getattr(self.service, operation_id)(
                 context, path.get("case_id", ""), body, expected_version=version,
+                idempotency_key=key, correlation_id=correlation_id,
+            )
+        if operation_id == "correct_fulfillment_time":
+            return self.service.correct_fulfillment_time(
+                context, path.get("case_id", ""), path.get("fulfillment_id", ""), body, expected_version=version,
+                idempotency_key=key, correlation_id=correlation_id,
+            )
+        if operation_id == "list_service_schedule":
+            return self.service.list_service_schedule(
+                context, view=query.get("view"), cursor=query.get("cursor"), limit=self._limit(query.get("limit")),
+                correlation_id=correlation_id,
+            )
+        if operation_id == "create_service_activity":
+            return self.service.create_service_activity(context, body, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "list_service_activities":
+            return self.service.list_service_activities(
+                context, cursor=query.get("cursor"), limit=self._limit(query.get("limit")),
+                as_of=self._as_of(query.get("as_of")), correlation_id=correlation_id,
+            )
+        if operation_id in _ACTIVITY_COMMANDS:
+            return getattr(self.service, operation_id)(
+                context, path.get("activity_id", ""), body, expected_version=version,
                 idempotency_key=key, correlation_id=correlation_id,
             )
         if operation_id == "create_service_case":
@@ -301,6 +332,19 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/service-responses/{response_id}", "get_service_response"),
     ("POST", "/webhooks/service-response-receipts", "receive_service_response_receipt"),
     ("POST", "/service-response-drafts/{draft_id}/approval", "approve_service_response_draft"),
+    ("GET", "/service-schedule", "list_service_schedule"),
+    ("GET", "/service-cases/{case_id}/annual-review", "get_annual_review"),
+    ("POST", "/service-cases/{case_id}/annual-review", "update_annual_review"),
+    ("POST", "/service-cases/{case_id}/progress", "save_case_progress"),
+    ("POST", "/service-cases/{case_id}/returns", "return_service_case"),
+    ("POST", "/service-cases/{case_id}/original-case", "link_original_case"),
+    ("POST", "/service-cases/{case_id}/research-requests", "request_case_research"),
+    ("POST", "/service-cases/{case_id}/fulfillments/{fulfillment_id}/corrections", "correct_fulfillment_time"),
+    ("GET", "/service-cases/{case_id}/costs", "get_service_costs"),
+    ("GET", "/service-activities", "list_service_activities"),
+    ("POST", "/service-activities", "create_service_activity"),
+    ("POST", "/service-activities/{activity_id}/attendance", "record_activity_attendance"),
+    ("POST", "/service-activities/{activity_id}/cancellation", "cancel_service_activity"),
 )
 _JSON_OPERATIONS = frozenset(operation for method, _, operation in ROUTES if method == "POST") | _REVIEW_COMMANDS
 

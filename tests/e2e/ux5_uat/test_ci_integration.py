@@ -1,6 +1,7 @@
 """Exercise ci.yml's actual UX5 commands offline, without starting any listener."""
 import ast
 from importlib import import_module
+import json
 import os
 import pathlib
 import re
@@ -91,6 +92,31 @@ def test_admin_dependencies_precede_module_pytest():
     # qa runs in the same step. It checks more when apps/admin/dist exists, so no build comes first.
     assert steps[modules]["run"].splitlines()[-1] == "python scripts/run_module_tests.py qa"
     assert install < guard < modules < build
+
+
+def check_names(jobs):
+    """Name each check as GitHub does: matrix values follow the job name in brackets."""
+    for job, body in jobs.items():
+        matrix = body.get("strategy", {}).get("matrix", {})
+        assert set(matrix) <= {"include"} and "name" not in body, f"{job}: teach check_names this form"
+        for row in matrix.get("include", [None]):
+            yield job if row is None else f"{job} ({', '.join(row.values())})"
+
+
+def test_the_merge_gate_lists_exactly_the_full_check_jobs():
+    # The dispatcher merges only when each listed job passed for the approved SHA. A job added
+    # or renamed here and not in the list would run without anybody waiting for it.
+    policy = json.loads((receipt.ROOT / "config/ci-check-policy.json").read_text())
+    assert policy["workflow"] == ".github/workflows/ci.yml"
+    names = list(check_names(CI["jobs"]))
+    assert len(names) == len(set(names))
+    assert sorted(set(names) - set(policy["quick_checks"])) == sorted(policy["full_checks"])
+    for change in ("added", "renamed"):
+        jobs = dict(CI["jobs"])
+        if change == "renamed":
+            jobs.pop("ux5-uat")
+        jobs["new-job"] = {}
+        assert sorted(set(check_names(jobs)) - set(policy["quick_checks"])) != sorted(policy["full_checks"])
 
 
 def test_only_a_newer_push_to_the_same_pull_request_cancels_a_run():

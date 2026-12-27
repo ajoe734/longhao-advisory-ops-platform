@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from itertools import islice
@@ -41,17 +42,52 @@ def wire_time(value: datetime | None = None) -> str:
     return (value or utc_now()).isoformat().replace("+00:00", "Z")
 
 
-def _observable(row: dict, record: dict, actor: Principal, occurred_utc: datetime) -> bool:
-    # Preserve the M14 classification boundary even when the principal has
-    # several roles. UC-20 approves identified internal evidence only.
+def _in_scope(row: dict, record: dict, actor: Principal, occurred_utc: datetime) -> bool:
     return (
         row["tenant_id"] == str(actor.tenant_id)
-        and row["classification"] == "internal"
-        and row["action"] != "restricted"
         and any(row["aggregate_type"] == scoped["aggregate_type"] and row["aggregate_id"] == scoped["aggregate_id"]
                 for scoped in record["scopes"])
         and record["period_start"] <= occurred_utc.date().isoformat() < record["period_end"]
     )
+
+
+def _is_read(action: str) -> bool:
+    verb = action.rsplit(".", 1)[-1].split("_", 1)[0]
+    return verb in {"get", "list", "read", "view", "query", "search", "download"}
+
+
+@dataclass(frozen=True)
+class _Recheck:
+    reviewer_id: str
+    submitted: datetime
+    as_of: datetime
+    sources: tuple[dict, ...]
+    gap_subjects: frozenset[tuple[str, str]]
+    originals: frozenset[str]
+
+    def matches(self, row: dict, occurred: datetime) -> bool:
+        if occurred <= self.submitted or row["id"] in self.originals:
+            return False
+        reading = _is_read(row["action"])
+        actor = row["actor_id"]
+        if (actor and actor.lower() == self.reviewer_id) or (reading and not actor):
+            return False
+        if self.gap_subjects:
+            # Without a sampled operation there is no basis for matching a new case.
+            return not reading and (row["aggregate_type"], row["aggregate_id"]) in self.gap_subjects
+        for source in self.sources:
+            if source["aggregate_type"] != row["aggregate_type"]:
+                continue
+            if reading != _is_read(source["action"]) or (reading and source["action"] != row["action"]):
+                continue
+            if source["aggregate_id"] == row["aggregate_id"]:
+                return True
+            # A new case must repeat the sampled operation. Never extend an
+            # in-plan restricted grant to another subject.
+            if (source["classification"] == row["classification"] == "internal"
+                    and source["action"] == row["action"]):
+                return True
+        return False
 
 
 @lru_cache(maxsize=1)
@@ -82,20 +118,30 @@ def _invalid_page() -> PlatformError:
     return PlatformError(409, "AUDIT_POPULATION_INVALID_PAGE")
 
 
-def _context(actor: Principal) -> ActorContext:
-    return ActorContext(str(actor.tenant_id), str(actor.actor_id), actor.roles, purpose="internal_audit")
+def _context(actor: Principal, *, allow_restricted: bool = False) -> ActorContext:
+    roles = actor.roles | {"compliance_supervisor"} if allow_restricted else actor.roles
+    purpose = "internal_audit_restricted" if allow_restricted else "internal_audit"
+    return ActorContext(str(actor.tenant_id), str(actor.actor_id), roles, purpose=purpose)
+
+
+def _restricted_granted(plan: dict, actor: Principal) -> bool:
+    from .access_request import restricted_granted
+
+    return restricted_granted(plan, actor)
 
 
 class M14AuditEvidence:
     def __init__(self, world=None, *, source=None):
         self.service = world.service("M14", "service") if world else source
 
-    def _page(self, actor: Principal, cursor: str | None, limit: int, as_of: datetime, correlation_id: str) -> dict:
+    def _page(self, actor: Principal, cursor: str | None, limit: int, as_of: datetime, correlation_id: str,
+              *, allow_restricted: bool = False) -> dict:
         if self.service is None:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True)
         try:
             result = self.service.list_audit_events(
-                _context(actor), cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id,
+                _context(actor, allow_restricted=allow_restricted),
+                cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id,
             )
             # Only a successful list_audit_events receipt authorizes use of its body.
             status = getattr(result, "status", None)
@@ -115,11 +161,14 @@ class M14AuditEvidence:
         except OSError as error:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True) from error
 
-    def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str) -> Iterator[dict]:
+    def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str,
+              *, limitations: set[str] | None = None,
+              recheck: _Recheck | None = None) -> Iterator[dict]:
         approved_scope(plan)
-        as_of = datetime.fromisoformat(plan["approval"]["at"])
+        as_of = recheck.as_of if recheck else datetime.fromisoformat(plan["approval"]["at"])
+        allow_restricted = _restricted_granted(plan, actor)
         while True:
-            batch = self._page(actor, cursor, 200, as_of, correlation_id)
+            batch = self._page(actor, cursor, 200, as_of, correlation_id, allow_restricted=allow_restricted)
             rows = batch["items"]
             next_cursor = batch["next_cursor"]
             if datetime.fromisoformat(batch["as_of"]) != as_of:
@@ -139,8 +188,19 @@ class M14AuditEvidence:
                 if occurred_utc > as_of or type(row["version"]) is not int:
                     raise _invalid_page()
                 previous = identifier
-                if _observable(row, plan, actor, occurred_utc):
+                if row["tenant_id"] != str(actor.tenant_id):
+                    continue
+                if recheck:
+                    if not recheck.matches(row, occurred_utc):
+                        continue
+                elif not _in_scope(row, plan, actor, occurred_utc):
+                    continue
+                restricted = row["classification"] == "aml_restricted"
+                if row["action"] != "restricted" and (row["classification"] == "internal"
+                                                     or (restricted and allow_restricted)):
                     visible.append(row)
+                elif limitations is not None and restricted:
+                    limitations.add("restricted_aml")
             if next_cursor is not None and (not rows or next_cursor != previous):
                 raise _invalid_page()
             for row in visible:
@@ -151,8 +211,46 @@ class M14AuditEvidence:
                 return
             cursor = next_cursor
 
-    def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str) -> dict:
-        visible = list(islice(self._rows(actor, plan, cursor, correlation_id), limit + 1))
+    @staticmethod
+    def _recheck_scope(actor: Principal, plan: dict, finding: dict) -> _Recheck:
+        latest = finding["submissions"][-1]
+        submitted = datetime.fromisoformat(latest["at"])
+        now = utc_now()
+        start, end = latest.get("control_period_start"), latest.get("control_period_end")
+        if not (start and end and finding["created_at"][:10] <= start <= end <= latest["at"][:10]):
+            raise PlatformError(409, "AUDIT_OPERATING_PROOF_REQUIRED", "請退回補正缺失建立後的實際控制運作期間。")
+        paper = next(item for item in plan["workpapers"] if item["id"] == finding["workpaper_id"])
+        sources = tuple(item["source"] for item in plan["samples"] if item["id"] in paper["sample_ids"])
+        gap = not paper["sample_ids"] and paper.get("missing_evidence")
+        subjects = frozenset((s["aggregate_type"], s["aggregate_id"]) for s in plan["scopes"] if gap)
+        originals = frozenset(key for item in plan["samples"] for key in (item["id"], item["source"]["id"]))
+        return _Recheck(str(actor.actor_id), submitted, now, sources, subjects, originals)
+
+    def recheck(self, actor: Principal, plan: dict, finding: dict, ids: list[str], correlation_id: str) -> list[dict]:
+        """Capture fresh M14 originals under the independent reviewer's own access."""
+        scope = self._recheck_scope(actor, plan, finding)
+        snapshots = {}
+        for row in self._rows(actor, plan, None, correlation_id, recheck=scope):
+            if row["id"] not in ids:
+                continue
+            snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
+            snapshots[row["id"]] = {"snapshot": snapshot, "source_sha256": digest(snapshot),
+                                    "captured_at": wire_time(scope.as_of), "captured_by": str(actor.actor_id)}
+        if set(ids) != snapshots.keys():
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點的事件，排除複查員本人產生的事件。無樣本缺件底稿只接受核定主體的非讀取事件。有樣本時限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。")
+        return [snapshots[key] for key in ids]
+
+    def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str,
+             *, restricted_review: dict | None = None) -> dict:
+        if restricted_review is None:
+            rows = self._rows(actor, plan, cursor, correlation_id)
+        else:
+            if not _restricted_granted(plan, actor):
+                raise PlatformError(409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
+            scope = self._recheck_scope(actor, plan, restricted_review)
+            candidates = self._rows(actor, plan, cursor, correlation_id, recheck=scope)
+            rows = (row for row in candidates if row["classification"] == "aml_restricted")
+        visible = list(islice(rows, limit + 1))
         # A continuation token references only a row the caller is allowed to see.
         return {
             "items": [{field: row[field] for field in _SAFE_FIELDS} for row in visible[:limit]],
@@ -175,7 +273,8 @@ class M14AuditEvidence:
         manifest = []
         covered = set()
         original = None
-        for row in self._rows(actor, plan, None, correlation_id):
+        limitations = set()
+        for row in self._rows(actor, plan, None, correlation_id, limitations=limitations):
             snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
             manifest.append({
                 "id": row["id"], "version": row["version"], "outcome": row["outcome"],
@@ -187,14 +286,18 @@ class M14AuditEvidence:
         if source_id is not None and original is None:
             raise PlatformError(404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
 
+        if limitations:
+            raise PlatformError(409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
+
         # The v4 reader has no authoritative all-outcome declaration. Its originals
         # remain readable, but a page, total_estimate or local digest cannot attest them.
         declare = getattr(self.service, "audit_population_manifest", None)
         if declare is None:
             return original, None
+        allow_restricted = _restricted_granted(plan, actor)
         try:
             proof = declare(
-                _context(actor), scope=deepcopy(approved_scope(plan)),
+                _context(actor, allow_restricted=allow_restricted), scope=deepcopy(approved_scope(plan)),
                 as_of=datetime.fromisoformat(plan["approval"]["at"]), correlation_id=correlation_id,
             )
         except DomainError as error:

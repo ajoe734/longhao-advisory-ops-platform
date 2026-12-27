@@ -27,6 +27,7 @@ from modules.legendflow_delivery.ports import (
     IntegrationKey,
     PublicationSnapshot,
     RecipientSnapshot,
+    SendJournal,
     VerifiedChannelProof,
 )
 from modules.legendflow_delivery.repository import InMemoryRepository
@@ -68,6 +69,13 @@ class FixedClock:
         self.value += timedelta(seconds=seconds)
 
 
+@pytest.fixture(autouse=True)
+def isolated_journal(tmp_path, monkeypatch):
+    # Each test has an independent fake provider with the same synthetic keys.
+    # The workers within a test, including spawned processes, share one volume.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "delivery-state"))
+
+
 @pytest.fixture
 def m09():
     repository = InMemoryRepository()
@@ -97,6 +105,8 @@ def m09():
         report_access=report_access, channel_proof=channel_proof, channel_send=channel_send,
         integration_keys=integration_keys, hmac_key=HMAC_KEY, clock=clock,
     )
+    # Recovery probes explicitly exercise the shared disk journal across processes.
+    service.send_journal = SendJournal()
     return {
         "service": service,
         "repository": repository,

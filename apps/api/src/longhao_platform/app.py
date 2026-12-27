@@ -14,6 +14,8 @@ from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import PlatformError, Principal, Request
 from longhao_platform.work_items import DEFAULT_SOURCES, WorkItemSource, register_work_item_source
 from modules.compliance.gate import CompanyApprovalPort, ServiceCapabilityGate
+from modules.compliance.handoffs import HandoffPort
+from modules.compliance.usage_review import UsageSourcePort
 from modules.people.integration import PeopleAuthenticator, build_people, register_shell_source
 
 
@@ -33,6 +35,17 @@ class SyntheticAuthenticator:
     """Exact local markers; claims are never decoded from arbitrary bearer text."""
 
     _principals = {persona.authorization: persona.principal() for persona in PERSONAS}
+
+    def __init__(self):
+        # The complete appointment, including tenant and current roles, must match.
+        # Keep Principal unchanged for consumers with strict identity contracts.
+        self._catalog_grants = {
+            persona.principal(): frozenset({"catalog:service_impact:read"})
+            for persona in PERSONAS if persona.catalog_impact
+        }
+
+    def catalog_scopes(self, principal: Principal) -> frozenset[str]:
+        return self._catalog_grants.get(principal, frozenset())
 
     @staticmethod
     def tenant_id() -> UUID:
@@ -63,12 +76,18 @@ class ModuleStatus:
 class PlatformRuntime:
     """Composition surface used by M01-M14 ``plugin.register(runtime)`` hooks."""
 
+    # UC-18 read-back of what a channel actually shows. Trusted hosts supply it once.
+    compliance_usage_source: UsageSourcePort | None = None
+
     def __init__(
         self, config: PlatformConfig, catalog: EventCatalog, authenticator: Authenticator,
         *, company_approvals: CompanyApprovalPort | None = None,
+        compliance_usage_source: UsageSourcePort | None = None,
+        compliance_handoffs: HandoffPort | None = None,
     ):
         self.config = config
         self.catalog = catalog
+        self._catalog_external_sync = None
         # Keep the verified issuer adapter separate from the policy-resolved
         # principal. People changes take effect for every normal HTTP request,
         # while development identity discovery still reports the issuer's fixed
@@ -77,6 +96,9 @@ class PlatformRuntime:
         self.people = build_people(self)
         self.authenticator = PeopleAuthenticator(authenticator, self.people) if self.people is not None else authenticator
         self.service_capabilities = ServiceCapabilityGate(company_approvals)
+        self.compliance_handoffs = compliance_handoffs
+        if compliance_usage_source is not None:
+            self.compliance_usage_source = compliance_usage_source
         self.store = InMemoryAtomicStore(catalog)
         self.commands = CommandBus(self.store)
         self.events = EventDispatcher(self.store, catalog)
@@ -94,6 +116,8 @@ class PlatformRuntime:
         authenticator: Authenticator | None = None,
         discover_modules: bool = True,
         company_approvals: CompanyApprovalPort | None = None,
+        compliance_usage_source: UsageSourcePort | None = None,
+        compliance_handoffs: HandoffPort | None = None,
     ) -> "PlatformRuntime":
         config = config or PlatformConfig.from_env()
         if authenticator is None:
@@ -101,7 +125,8 @@ class PlatformRuntime:
                 raise PlatformError(500, "PRODUCTION_AUTHENTICATOR_REQUIRED")
             authenticator = SyntheticAuthenticator()
         runtime = cls(config, EventCatalog.load(config.event_registry_path), authenticator,
-                      company_approvals=company_approvals)
+                      company_approvals=company_approvals, compliance_usage_source=compliance_usage_source,
+                      compliance_handoffs=compliance_handoffs)
         if discover_modules:
             runtime.discover_modules()
             from modules.audit.http import register as register_audit
@@ -114,9 +139,34 @@ class PlatformRuntime:
             register_compliance(runtime)
         return runtime
 
+    def catalog_scopes(self, principal: Principal) -> frozenset[str]:
+        """Ask the trusted issuer about the appointment resolved by People on this request."""
+        lookup = getattr(self.base_authenticator, "catalog_scopes", None)
+        if not callable(lookup) or not principal.enabled or principal.actor_type != "human":
+            return frozenset()
+        grants = lookup(principal)
+        return grants if isinstance(grants, frozenset) else frozenset()
+
+    @property
+    def catalog_external_sync(self):
+        return self._catalog_external_sync
+
+    @catalog_external_sync.setter
+    def catalog_external_sync(self, port):
+        """Configured hosts inject a verified, read-only receipt adapter before discovery."""
+        from modules.decision.composition import require_trusted
+
+        if self.config.synthetic_providers:
+            raise RuntimeError("synthetic M05 cannot use configured catalogue adapters")
+        require_trusted(port, "read")
+        self._catalog_external_sync = port
+
     def include_router(self, router: Any) -> None:
         if router in self.routers:
             raise PlatformError(500, "DUPLICATE_ROUTER")
+        bind = getattr(router, "bind_runtime", None)
+        if bind is not None:
+            bind(self)
         self.routers.append(router)
 
     def register_work_item_source(self, source: WorkItemSource) -> None:
@@ -163,6 +213,10 @@ class PlatformRuntime:
             except Exception:
                 statuses.append(ModuleStatus(module_id, slug, title, "broken", "MODULE_REGISTRATION_FAILED"))
         self.module_statuses = statuses
+        if self.config.synthetic_providers:
+            from longhao_platform.synthetic_projections import bind_catalog_matching
+
+            bind_catalog_matching(self)
         for status in statuses:
             source = DEFAULT_SOURCES.get(status.module_id)
             if (status.status == "loaded" and source is not None

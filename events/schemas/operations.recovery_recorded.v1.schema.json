@@ -94,7 +94,9 @@
             "signature",
             "delivery",
             "refund",
-            "payment"
+            "payment",
+            "publication",
+            "legendflow_sync"
           ]
         },
         "action": {

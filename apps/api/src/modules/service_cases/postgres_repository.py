@@ -22,6 +22,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .activities import ServiceActivity
 from .annual_review import AnnualReview
 from .domain import (
     AuditEvent,
@@ -47,7 +48,10 @@ from .domain import (
 from .fulfillment import FulfillmentRecord
 from .ports import FinanceCosts
 from .repository import Scope, StoredInboxReceipt, StoreState, T
-from .storage_codec import decode_annual_review, decode_error, decode_finance_costs, encode_annual_review, encode_error, encode_finance_costs
+from .storage_codec import (
+    decode_annual_review, decode_error, decode_finance_costs, decode_participants, decode_research_request,
+    encode_annual_review, encode_error, encode_finance_costs, encode_participants, encode_research_request,
+)
 
 
 def _require(condition: Any) -> None:
@@ -130,11 +134,12 @@ class PostgresRepository:
             "support.response_receipt", "support.case_resolution", "support.webhook_nonce",
             "support.annual_review_case_index", "support.fulfillment", "support.cost_snapshot",
             "support.cost_source_head", "support.cost_membership", "support.cost_finance_watermark",
-            "support.job", "support.audit_link",
+            "support.job", "support.audit_link", "support.service_activity",
             "core.outbox", "core.inbox", "core.idempotency_record",
         )
         mutable = [
             "support.case_file", "support.response_draft", "support.response_dispatch", "support.job",
+            "support.service_activity",
             "support.cost_source_head", "support.cost_membership", "support.cost_finance_watermark",
             "core.inbox", "core.outbox",
         ]
@@ -155,6 +160,11 @@ class PostgresRepository:
         db.execute("SELECT snapshot FROM support.cost_snapshot LIMIT 0")
         db.execute("SELECT kind, source, digest FROM support.cost_source_head LIMIT 0")
         db.execute("SELECT kind, payload FROM support.job LIMIT 0")
+        db.execute("SELECT delivery_id, joined_to_case_id, activity_id, research_request FROM support.case_file LIMIT 0")
+        db.execute("SELECT next_step, restricted FROM support.sla_event LIMIT 0")
+        db.execute("SELECT work_source_id, corrects_id FROM support.fulfillment LIMIT 0")
+        db.execute("SELECT publication_id FROM support.response_draft LIMIT 0")
+        db.execute("SELECT participants FROM support.service_activity LIMIT 0")
 
     def atomic(self, callback: Callable[[StoreState], T], *, scope: Scope) -> T:
         return self._run(callback, scope, write=True)
@@ -226,6 +236,7 @@ class _Unit:
         state = StoreState()
         self.load_cases(state)
         self.load_annual_review_index(state)
+        self.load_activities(state)
         self.load_interactions(state)
         self.load_fulfillments(state)
         self.load_cost_snapshots(state)
@@ -251,6 +262,7 @@ class _Unit:
             row["assignee_id"] = row.pop("owner_actor_id")
             row["prior_assignees"] = set(row["prior_assignees"])
             row["annual_review"] = decode_annual_review(row["annual_review"])
+            row["research_request"] = decode_research_request(row["research_request"])
             case = ServiceCase(**_values(ServiceCase, row))
             state.cases[self.tenant, case.id] = case
             state.case_number_index[self.tenant, case.case_number] = case.id
@@ -259,6 +271,12 @@ class _Unit:
         for row in self.rows("SELECT * FROM support.annual_review_case_index WHERE tenant_id=%s"):
             key = (self.tenant, row["contract_id"], row["obligation_id"], row["cycle_id"])
             state.annual_review_cases[key] = row["case_id"]
+
+    def load_activities(self, state: StoreState) -> None:
+        for row in self.rows("SELECT * FROM support.service_activity WHERE tenant_id=%s"):
+            row["participants"] = decode_participants(row["participants"])
+            activity = ServiceActivity(**_values(ServiceActivity, row))
+            state.activities[self.tenant, activity.id] = activity
 
     def load_interactions(self, state: StoreState) -> None:
         for row in self.rows("SELECT * FROM support.interaction WHERE tenant_id=%s"):
@@ -381,6 +399,7 @@ class _Unit:
     # ---- flush --------------------------------------------------------------
 
     def flush(self, before: StoreState, state: StoreState) -> None:
+        self.save_activities(before, state)
         self.save_cases(before, state)
         self.save_annual_review_index(before, state)
         self.save_interactions(before, state)
@@ -409,10 +428,21 @@ class _Unit:
             data["owner_actor_id"] = data.pop("assignee_id")
             data["prior_assignees"] = Jsonb(sorted(data["prior_assignees"]))
             data["annual_review"] = Jsonb(encode_annual_review(case.annual_review)) if case.annual_review else None
+            data["research_request"] = Jsonb(encode_research_request(case.research_request)) if case.research_request else None
             if old:
                 self.update_cas("support.case_file", {"tenant_id": self.tenant, "id": case.id}, old.version, **data)
             else:
                 self.insert("support.case_file", tenant_id=case.tenant_id, id=case.id, created_at=case.created_at, **data)
+
+    def save_activities(self, before: StoreState, state: StoreState) -> None:
+        for old, activity in _changed(before.activities, state.activities):
+            data = {k: v for k, v in asdict(activity).items() if k not in {"tenant_id", "id", "version", "created_at"}}
+            data["participants"] = Jsonb(encode_participants(activity.participants))
+            if old:
+                self.update_cas("support.service_activity", {"tenant_id": self.tenant, "id": activity.id}, old.version, **data)
+            else:
+                self.insert("support.service_activity", tenant_id=activity.tenant_id, id=activity.id,
+                            created_at=activity.created_at, **data)
 
     def save_annual_review_index(self, before: StoreState, state: StoreState) -> None:
         for key, case_id in state.annual_review_cases.items():

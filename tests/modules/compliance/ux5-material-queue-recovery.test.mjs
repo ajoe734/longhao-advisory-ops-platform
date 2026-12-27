@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { isReview, materialUrl, reviewOf } from "./ux5-usage-review-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM, VirtualConsole } = createRequire(new URL("package.json", admin))("jsdom");
@@ -18,7 +19,7 @@ const row = { id: "30000000-0000-4000-8000-000000000001", title: "合成素材",
 const page = { items: [row], next_cursor: null };
 const first = { ...page, next_cursor: "page+two/=" };
 const nextUrl = materials + "?cursor=page%2Btwo%2F%3D";
-const firstLabel = "合成素材 · v2 · 草稿 · 可用 v1";
+const firstLabel = "合成素材 · v2 · 草稿 · 核准 v1 · 有效期待核對";
 
 function mount(t, ...responses) {
   const errors = [], reads = [], writes = [];
@@ -42,8 +43,12 @@ function mount(t, ...responses) {
     }
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M14", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor] });
-    reads.push(url);
     if (init.headers.get("Authorization") !== actor.authorization) return new Response(null, { status: 403 });
+    if (isReview(url)) {
+      const next = reviewOf(details.get(materialUrl(url)), materialUrl(url).split("/").at(-1));
+      return typeof next === "number" ? new Response(null, { status: next }) : Response.json(next, { headers: { "X-Actor-Id": actor.actor_id, "X-Tenant-Id": tenant } });
+    }
+    reads.push(url);
     const next = details.has(url) ? details.get(url) : responses.shift();
     if (typeof next === "number") return new Response(null, { status: next });
     return Response.json(next, { headers: { "X-Actor-Id": actor.actor_id, "X-Tenant-Id": tenant } });

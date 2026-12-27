@@ -163,5 +163,174 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
   assert.deepEqual(result.resumed_service_refs, [id(3)]);
   assert.deepEqual(result.withheld_delivery_refs, [id(5)]);
   assert.equal(result.replay_stale_signals, false);
+
+  // Revisit the synced model from A. Copies share a snapshot version and are listed newest first.
+  const revision = panel("revision");
+  const latest = version => row("model-a", version).first();
+  async function stopAdvice(version) {
+    await open("product");
+    await click(latest(version), "評估暫停影響");
+    await read(review, id(6));
+    await field(review, "new_subscriptions").selectOption("pause");
+    await field(review, "existing_services").selectOption("stop_new_advice");
+    await field(review, "contract_basis_ref").fill("synthetic://basis");
+    await field(review, "notification_plan_ref").fill("synthetic://notice");
+    await field(review, "follow_up_owner").fill("合成主管");
+    await click(review, "確認限制範圍");
+    await read(latest(version), "已暫停");
+  }
+  async function toCompliance(target, copy) {
+    await click(target, "核對詳情");
+    await click(details, "建立說明新版");
+    await field(revision, "version").fill(copy);
+    await field(revision, "text").fill("合成說明修字 " + copy);
+    await click(revision, "存成新版草稿");
+    await read(details, copy);
+    await decide(target, "送出上架審查", "待研究核對");
+    await open("research");
+    await decide(target, "研究核對完成", "待法遵核准");
+    await open("compliance");
+    await read(target, "待法遵核准");
+  }
+
+  await server.run('links("model-a", ("active_service", 6), ("contract_terminated", 7))');
+  await stopAdvice(1);
+  await server.run(`bad = cases._snapshot("model-a", source_version=2)
+del bad["display_rights"]
+assert h.ingest(bad).status_code == 202
+h.sync.result = None`);
+  await click(page.locator(".catalog-header"), "重新載入");
+  await read(row("model-a", 2), "missing_display_rights");
+  await toCompliance(latest(1), "quarantined-copy");
+  assert.equal(await button(latest(1), "核定此版本").count(), 0);
+  await click(latest(1), "核對詳情");
+  await read(details, "展示權利依據缺漏");
+  await capture("S02.1-quarantined", details);
+  await click(details, "查看上架審查");
+  await read(review, "未補證前不能核定或恢復服務");
+  assert.equal(await button(review, "選擇核定此版本").count(), 0);
+  assert.equal(await button(review, "選擇退回修正").count(), 1);
+  await capture("S02.2-quarantined", review);
+  assert.deepEqual(await server.run("result = public()"), []);
+
+  await server.run('source("model-a", 3)');
+  await open("product");
+  await decide(latest(3), "送出上架審查", "待研究核對");
+  await open("research");
+  await decide(latest(3), "研究核對完成", "待法遵核准");
+  await open("compliance");
+  await click(latest(3), "核定此版本");
+  await field(review, "resume_existing").selectOption("resume_verified");
+  await field(review, "service:" + id(6)).selectOption("resume");
+  await click(review, "確認核定此版本");
+  await read(latest(3), "已核准上架");
+  await click(latest(3), "核對詳情");
+  await click(details, "查原目錄同步");
+  await read(details, "結果未知，對外目錄尚無回執");
+  assert.deepEqual(await server.run("result = public()"), []);
+  await server.run('h.sync.result = "accepted"');
+  await click(details, "查原目錄同步");
+  await read(details, "對外目錄已接收；會員可見");
+  await capture("S02.1-repaired", details);
+  assert.deepEqual(await server.run("result = public()"), [["model-a", 3, "description-v3"]]);
+
+  await stopAdvice(3);
+  for (const round of [1, 2]) {
+    if (round === 2) await open("product");
+    await toCompliance(latest(3), "correction-" + round);
+    await click(latest(3), "核定此版本");
+    await read(review, "既有服務：停止特定新建議；後續責任人 合成主管");
+    if (round === 1) await field(review, "resume_existing").waitFor();
+    await capture("S02.2-copy-" + round, review);
+    await click(review, "確認核定此版本");
+    await read(latest(3), "已核准上架");
+    await click(latest(3), "核對詳情");
+    await read(details, "既有服務：停止特定新建議；後續責任人 合成主管");
+    await capture("S02.1-copy-" + round, details);
+  }
+  const reopened = await server.run('result = [p for p in payloads("portfolio.catalog_resumed") if p["portfolio_ref"] == "model-a"]');
+  assert.deepEqual(reopened.map(p => [p.resume_scope.existing_services, p.resumed_service_refs]),
+    [["resume_verified", [id(6)]], ["keep_paused", []]]);
+
+  // All contracts end during the pause. A scheduled release must not reopen any contract.
+  await stopAdvice(3);
+  await server.run('links("model-a", ("member_unsubscribed", 6), ("contract_terminated", 7))');
+  await toCompliance(latest(3), "release-ended");
+  await click(latest(3), "核定此版本");
+  await read(review, "既有服務 0 件");
+  await field(review, "resume_existing").selectOption("resume_verified");
+  assert.equal(await review.locator('[name^="service:"]').count(), 0);
+  const start = "2099-01-02T09:11";
+  await field(review, "effective_at").fill(start);
+  await capture("S02.2-no-active-services", review);
+  await click(review, "確認核定此版本");
+  await read(latest(3), "尚未生效");
+  const release = await server.run('result = payloads("portfolio.catalog_resumed")[-1]');
+  assert.equal(release.resume_scope.existing_services, "resume_verified");
+  assert.deepEqual(release.resumed_service_refs, []);
+  assert.deepEqual(release.non_resumable_services.map(s => s.service_ref), [id(6), id(7)]);
+  assert.equal(Date.parse(release.effective_at), Date.parse(start + "+08:00"));
+
+  await open("product");
+  await toCompliance(latest(3), "scheduled-copy");
+  await click(latest(3), "核定此版本");
+  const sent = server.posts("/reviews").length;
+  await click(review, "確認核定此版本");
+  await read(review, "不得早於前一版的生效時間");
+  assert.equal(server.posts("/reviews").length, sent);
+  await capture("S02.2-scheduled-correction", review);
+  await field(review, "effective_at").fill(start);
+  await click(review, "確認核定此版本");
+  await read(latest(3), "尚未生效");
+  await click(latest(3), "核對詳情");
+  await read(details, "既有服務：停止特定新建議；後續責任人 合成主管");
+  // Returning a scheduled version stops it now and keeps the original time floor.
+  await open("supervisor");
+  await click(latest(3), "退回修正");
+  await field(review, "note").fill("補正說明文字");
+  await click(review, "確認退回修正");
+  await read(latest(3), "已退修");
+  await open("product");
+  await toCompliance(latest(3), "returned-schedule-copy");
+  await click(latest(3), "核定此版本");
+  await read(review, "最早為");
+  const beforeEarly = server.posts("/reviews").length;
+  await click(review, "確認核定此版本");
+  await read(review, "不得早於前一版的生效時間");
+  assert.equal(server.posts("/reviews").length, beforeEarly);
+  await capture("S02.2-returned-schedule", review);
+
+  // A pause after research invalidates the waiting copy on model B.
+  await open("product");
+  const draft = risk.first();
+  await toCompliance(draft, "pre-pause-copy");
+  await open("supervisor");
+  const prior = risk.nth(1);
+  await click(prior, "評估暫停影響");
+  await read(review, id(1));
+  await field(review, "new_subscriptions").selectOption("pause");
+  await field(review, "existing_services").selectOption("manual_review");
+  await click(review, "確認限制範圍");
+  await read(prior, "已暫停");
+  await open("compliance");
+  await click(draft, "核對詳情");
+  await read(details, "暫停後須重新核對");
+  await capture("S02.1-recheck", details);
+  await click(details, "查看上架審查");
+  await read(review, "暫停後須由研究主管重新核對");
+  assert.equal(await button(draft, "核定此版本").count(), 0);
+  assert.equal(await button(review, "選擇核定此版本").count(), 0);
+  assert.equal(await button(review, "選擇退回修正").count(), 1);
+  await capture("S02.2-recheck", review);
+  await open("research");
+  await click(draft, "研究核對完成");
+  await click(review, "確認研究核對完成");
+  await button(draft, "研究核對完成").waitFor({ state: "hidden" });
+  await open("compliance");
+  await click(draft, "核定此版本");
+  await field(review, "resume_existing").waitFor();
+  await click(review, "確認核定此版本");
+  await read(draft, "已核准上架");
+  assert.deepEqual(await server.run('result = payloads("portfolio.catalog_reassessment_required")'), handoffs);
   assert.deepEqual(failures, []);
 });

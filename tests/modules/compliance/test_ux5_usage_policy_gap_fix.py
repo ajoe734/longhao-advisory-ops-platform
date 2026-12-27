@@ -74,6 +74,7 @@ def _proposal(client, document: str, *, actor: str = REVIEWER, filing: bool = Tr
         "filing_receipt_asset_id": (
             asset(client, f"合成申報回執 {document} {tag}", actor)["asset_id"] if filing else None
         ),
+        "transition": {"existing_contracts": "合成過渡：舊約沿用原版。", "in_flight_cases": "合成過渡：依送件時版本。"},
     }
     body.update(overrides)
     return body
@@ -140,7 +141,7 @@ def _cited_revisions(material_view: dict) -> dict[str, int]:
     return {ref["document"]: ref["revision"] for ref in material_view["uses"][-1]["policy_versions"]}
 
 
-def test_missing_filing_receipt_blocks_approval_and_activation_until_supplemented(platform, schemas):
+def test_an_approval_without_its_filing_receipt_waits_until_supplemented(platform, schemas):
     client, runtime = platform
     *ready_docs, last_doc = ALL_DOCUMENTS
     board = _enact_docs(client, runtime, schemas, ready_docs)
@@ -161,69 +162,60 @@ def test_missing_filing_receipt_blocks_approval_and_activation_until_supplemente
     assert submitted_row["filing_receipt"] is None
     assert submitted_row["effective_at"] is None
 
-    # Approving without filing_receipt must fail with zero side effects and keep rules unapplied.
-    approve_attempt = _decision_body(client, submitted_row, last_doc, "approve")
-    before_fail = _counts(runtime)
-    problem(
-        write(client, "/policies/decisions", approve_attempt, SUPERVISOR, version=board["version"]),
-        409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING",
-    )
-    assert _delta(runtime, before_fail) == (0, 0, 0, 0)
-    reloaded = _board(client, schemas)
-    assert reloaded["version"] == board["version"]
-    assert reloaded["lines"] == board["lines"]
-    current_row = versions(reloaded, last_doc)[-1]
-    assert current_row["state"] == "submitted"
-    assert current_row["decision"] is None
-    assert current_row["effective_at"] is None
-    assert USE not in read(client, mat_path, MARKETING).json()["allowed_actions"]
-    problem(
-        write(client, f"{mat_path}/uses", use(client, mat_row), MARKETING, version=mat["version"]),
-        409, "COMPLIANCE_POLICY_REVIEW_REQUIRED",
-    )
-    assert _gates_closed(client)
-
-    # Returning the incomplete submission succeeds cleanly with exactly one audit/receipt/event.
-    return_body = _decision_body(client, submitted_row, last_doc, "return", reason="合成缺申報回執退回補正")
-    before_ret = _counts(runtime)
+    # Approving without filing_receipt records the decision, but the rules stay unapplied.
+    approve_body = _decision_body(client, submitted_row, last_doc, "approve")
+    before = _counts(runtime)
     board = checked(
-        write(client, "/policies/decisions", return_body, SUPERVISOR, version=board["version"]),
+        write(client, "/policies/decisions", approve_body, SUPERVISOR, version=board["version"]),
         200, schemas, "CompliancePolicyBoard",
     )
-    assert _delta(runtime, before_ret) == (1, 1, 1, 0)
-    returned_row = versions(board, last_doc)[-1]
-    assert returned_row["state"] == "returned"
-    assert returned_row["effective_at"] is None
+    assert _delta(runtime, before) == (1, 1, 1, 0)
+    pending = versions(board, last_doc)[-1]
+    assert (pending["state"], pending["effective_at"]) == ("pending_effective", None)
+    assert [(row["document"], row["code"]) for row in board["open_items"]] == [(last_doc, "filing_receipt")]
 
-    # Supplementing v2 with complete distinct evidence allows approval and activation (still TBD gate).
-    complete_proposal = _proposal(client, last_doc, filing=True)
-    before_v2 = _counts(runtime)
-    board = checked(
-        write(client, "/policies/versions", complete_proposal, REVIEWER, version=board["version"]),
-        201, schemas, "CompliancePolicyBoard",
-    )
-    assert _delta(runtime, before_v2) == (1, 1, 1, 0)
-    v2 = versions(board, last_doc)[-1]
-    assert v2["revision"] == 2 and v2["filing_receipt"] is not None
+    def still_blocked():
+        assert USE not in read(client, mat_path, MARKETING).json()["allowed_actions"]
+        problem(
+            write(client, f"{mat_path}/uses", use(client, mat_row), MARKETING, version=mat["version"]),
+            409, "COMPLIANCE_POLICY_REVIEW_REQUIRED",
+        )
+        assert _gates_closed(client)
 
-    approve_v2 = _decision_body(client, v2, last_doc, "approve")
-    before_app = _counts(runtime)
-    board = checked(
-        write(client, "/policies/decisions", approve_v2, SUPERVISOR, version=board["version"]),
-        200, schemas, "CompliancePolicyBoard",
-    )
-    assert _delta(runtime, before_app) == (1, 1, 1, 0)
-    approved_v2 = versions(board, last_doc)[-1]
-    assert approved_v2["state"] == "approved"
-    assert approved_v2["effective_at"] == approved_v2["decision"]["at"]
-    assert versions(board, last_doc)[0] == returned_row
+    def activation() -> dict:
+        return {"service_scope": SCOPE, "document": last_doc, **target(pending), "reason": "合成生效查核",
+                "evidence_asset_id": asset(client, f"合成生效查核 {uuid4()}", SUPERVISOR)["asset_id"]}
+
+    still_blocked()
+    before = _counts(runtime)
+    problem(write(client, "/policies/activations", activation(), SUPERVISOR, version=board["version"]),
+            409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
+    # Neither an existing attachment nor an empty supplement can stand for the receipt.
+    supplement = {"service_scope": SCOPE, "document": last_doc, **target(pending), "note": "合成申報回執補件",
+                  "training_asset_id": None, "filing_receipt_asset_id": incomplete_proposal["training_asset_id"]}
+    problem(write(client, "/policies/supplements", supplement, REVIEWER, version=board["version"]),
+            422, "COMPLIANCE_POLICY_EVIDENCE_REUSED")
+    problem(write(client, "/policies/supplements", {**supplement, "filing_receipt_asset_id": None}, REVIEWER,
+                  version=board["version"]), 422, "COMPLIANCE_POLICY_EVIDENCE_REQUIRED")
+    assert _delta(runtime, before) == (0, 0, 0, 0)
+
+    supplement["filing_receipt_asset_id"] = asset(client, f"合成申報回執 {uuid4()}", REVIEWER)["asset_id"]
+    board = checked(write(client, "/policies/supplements", supplement, REVIEWER, version=board["version"]),
+                    200, schemas, "CompliancePolicyBoard")
+    assert board["open_items"] == [] and versions(board, last_doc)[-1]["state"] == "pending_effective"
+    still_blocked()
+    board = checked(write(client, "/policies/activations", activation(), SUPERVISOR, version=board["version"]),
+                    200, schemas, "CompliancePolicyBoard")
+    active = versions(board, last_doc)[-1]
+    assert active["state"] == "approved" and active["effective_at"] == active["activation"]["at"]
+    assert active["decision"] == pending["decision"] and active["filing_receipt"] is None
 
     assert USE in read(client, mat_path, MARKETING).json()["allowed_actions"]
     used = checked(
         write(client, f"{mat_path}/uses", use(client, mat_row), MARKETING, version=mat["version"]),
         201, schemas, "ComplianceMaterial",
     )
-    assert _cited_revisions(used) == {**dict.fromkeys(ready_docs, 1), last_doc: 2}
+    assert _cited_revisions(used) == dict.fromkeys(ALL_DOCUMENTS, 1)
     assert _gates_closed(client)
 
 
@@ -323,17 +315,7 @@ def test_incomplete_revision_preserves_prior_effective_policy_and_exposure_histo
     contract_v2 = versions(board, "contract")[-1]
     assert versions(board, "contract")[0] == contract_v1
 
-    # Approval of incomplete v2 fails; v1 stays approved and unmutated; use #2 still cites v1.
-    before_bad = _counts(runtime)
-    problem(
-        write(
-            client, "/policies/decisions",
-            _decision_body(client, contract_v2, "contract", "approve"),
-            SUPERVISOR, version=board["version"],
-        ),
-        409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING",
-    )
-    assert _delta(runtime, before_bad) == (0, 0, 0, 0)
+    # An undecided v2 changes nothing: v1 stays approved and use #2 still cites it.
     assert versions(_board(client, schemas), "contract")[0] == contract_v1
     assert versions(_board(client, schemas), "contract")[0]["state"] == "approved"
 
@@ -467,11 +449,12 @@ def test_unauthorized_roles_stale_version_and_idempotent_replay(platform, schema
     )
     assert _delta(runtime, before_stale) == (0, 0, 0, 0)
 
-    # Same key rejected on missing receipt can be retried cleanly once returning the incomplete version.
+    # A key whose command was refused can be used again, here to return the incomplete version.
     ret_key = str(uuid4())
+    reused = _decision_body(client, row, doc, "approve", evidence_asset_id=prop_body["document_asset_id"])
     problem(
-        write(client, "/policies/decisions", _decision_body(client, row, doc, "approve"), SUPERVISOR, version=board["version"], key=ret_key),
-        409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING",
+        write(client, "/policies/decisions", reused, SUPERVISOR, version=board["version"], key=ret_key),
+        409, "COMPLIANCE_REVIEW_EVIDENCE_REUSED",
     )
     ret_body = _decision_body(client, row, doc, "return", reason="合成退回")
     ret_resp = write(client, "/policies/decisions", ret_body, SUPERVISOR, version=board["version"], key=ret_key)
@@ -562,6 +545,7 @@ def test_records_committed_before_the_rule_stay_verifiable_but_no_longer_apply(p
     with monkeypatch.context() as patch:
         patch.setattr(policy, "distinct_evidence", lambda *_: True, raising=False)
         patch.setattr(policy, "prerequisites_complete", lambda _: True, raising=False)
+        patch.setattr(policy, "missing_prerequisites", lambda _: [])
         no_receipt = _proposal(client, first, filing=False)
         board = commit(PROPOSE, "/policies/versions", no_receipt, REVIEWER, 201)
         commit(POLICY_DECIDE, "/policies/decisions",

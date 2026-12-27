@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, type FormEvent } from "react";
 import { StatePanel } from "../../shell/states";
-import { changedFields, changeLabels, isPending, reviewingRole, revisionLabel, riskLabels, roleLabels } from "./modelStatus";
-import { actionLabel, formatTime, listingLabel } from "./PortfolioSourceDetails";
+import { changedFields, changeLabels, isPending, reviewingRole, revisionLabel, riskLabels, roleLabels, serviceStatus } from "./modelStatus";
+import { actionLabel, formatTime, listingLabel, SourceChangeNotice } from "./PortfolioSourceDetails";
 import { initialFields, needsImpact, readDecision, ReviewDecisionFields, type Subject } from "./ReviewDecision";
 import { ImpactSummary, useServiceImpact } from "./serviceImpact";
 import type { CatalogListRow, PortfolioCatalogRecord, ReviewAction, ReviewDraft } from "./types";
@@ -34,8 +34,9 @@ function Differences({ record, baseline }: Subject) {
 }
 
 /** S02.2. Without ``action`` it is the review summary. The service decides who may do what. */
-export function CatalogReviewConfirmation({ record, baseline, action, initialDraft, isCurrent, onChoose, onCancel, onConfirm }: Subject & {
+export function CatalogReviewConfirmation({ record, records, baseline, action, initialDraft, isCurrent, onChoose, onCancel, onConfirm }: Subject & {
   record: CatalogListRow;
+  records: PortfolioCatalogRecord[];
   action?: ReviewAction;
   initialDraft?: ReviewDraft;
   isCurrent: () => boolean;
@@ -65,7 +66,8 @@ export function CatalogReviewConfirmation({ record, baseline, action, initialDra
     else onConfirm(draft);
   }
 
-  const role = reviewingRole(record);
+  const role = reviewingRole(record, baseline);
+  const recheck = record.listing_state === "pending_compliance" && role === "research_supervisor";
   const waiting = role ? roleLabels[role] : undefined;
   const forward = record.allowed_actions.some(item => item !== "request_changes" && item !== "pause");
   return <section className="panel worklist-state work-item catalog-review" aria-labelledby="catalog-review-title">
@@ -79,14 +81,14 @@ export function CatalogReviewConfirmation({ record, baseline, action, initialDra
       <div><dt>說明版本</dt><dd>{record.description_version}</dd></div>
       <div><dt>風險揭露版本</dt><dd>{record.risk_disclosure_version}</dd></div>
       <div><dt>目前狀態</dt><dd>{listingLabel(record)}</dd></div>
+      <div><dt>目前新訂閱／既有交付狀態</dt><dd>{serviceStatus(record)}</dd></div>
       <div><dt>預定動作</dt><dd>{action ? actionLabel(action) : "尚未選擇"}</dd></div>
       <div><dt>生效時間</dt><dd>{record.effective_at ? formatTime(record.effective_at) : "待核定"}</dd></div>
       <div><dt>期限</dt><dd>依核定時限（待核定）</dd></div>
     </dl>
     {record.source_change
-      ? <div role="alert" data-state="source-changed" className="catalog-boundary"><strong>送審後來源已變更</strong>
-        <p>{revisionLabel(record.source_change)} 於 {formatTime(record.source_change.received_at)} 收件。
-          本版只能退回或限制，不能核定。請關閉後改審較新版本，原審查理由保留。</p></div>
+      ? <SourceChangeNotice record={record} records={records} />
+      : recheck ? <p role="status">暫停後須由研究主管重新核對本版來源、風險與展示權利，法遵才能核定。原限制仍有效。</p>
       : !action && isPending(record) && (forward
         ? <p role="status" data-state="approvable"><strong>可審查</strong>，請核對差異與影響後決定。</p>
         : <StatePanel kind="denied" title="權限不足，只顯示審查摘要"

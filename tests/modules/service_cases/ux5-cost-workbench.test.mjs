@@ -33,6 +33,7 @@ const { ServiceWorkspaceCaseScreen } = await import(pathToFileURL(join(outDir, "
 const caseId = crypto.randomUUID();
 const customerId = crypto.randomUUID();
 const occurred = "2026-12-01T01:00:00Z";
+const taipei = at => new Intl.DateTimeFormat("zh-TW", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Taipei" }).format(new Date(at)) + "（臺北）";
 const item = {
   fulfillment_id: crypto.randomUUID(), version: 1, contract_id: crypto.randomUUID(),
   contract_service_id: crypto.randomUUID(), entitlement_id: crypto.randomUUID(), performed_by: crypto.randomUUID(),
@@ -120,7 +121,7 @@ async function mount(t, readCost, { hasWork = true, linked = true, readCase } = 
       const items = resource === "fulfillments" && hasWork ? [{
         id: item.fulfillment_id, contract_id: item.contract_id, contract_service_id: item.contract_service_id,
         performed_by: item.performed_by, occurred_at: occurred, minutes_spent: 30, outcome: "request_addressed",
-        outcome_summary: "合成服務紀錄", publication_id: null, report_version_id: null,
+        outcome_summary: "合成服務紀錄", publication_id: null, report_version_id: null, allowed_actions: [],
       }] : [];
       return Response.json({ items, next_cursor: null, as_of: occurred });
     }
@@ -155,8 +156,8 @@ test("work tab reads current cost and original finance evidence on demand", asyn
   const text = panel().textContent;
   for (const value of ["當前版本", "實際成本", actual.total, actual.currency, "財會版本 7", actual.revision,
     item.fulfillment_id, item.performed_by, item.contract_service_id, item.entitlement_id, "30 分鐘", item.labor,
-    item.rate.source_id, item.rate.per_minute, item.rate.valid_from, item.rate.valid_until, "1 / 3",
-    item.contract_id, item.occurred_at, item.recorded_at, "版本 2", "版本 3", actual.method,
+    item.rate.source_id, item.rate.per_minute, taipei(item.rate.valid_from), taipei(item.rate.valid_until), "1 / 3",
+    item.contract_id, taipei(item.occurred_at), taipei(item.recorded_at), "版本 2", "版本 3", actual.method,
     "synthetic-activity", "synthetic-expense", "basis-v5", "30.030003", "10.010001", "c".repeat(64)]) {
     assert.ok(text.includes(value), `Missing ${value}`);
   }

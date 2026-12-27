@@ -1,6 +1,6 @@
 import React, { useState, useSyncExternalStore } from "react";
 import { FetchM13Api, M13ApiError } from "./api";
-import { idempotencyKey } from "../../shell/runtime";
+import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
@@ -61,11 +61,16 @@ export async function getCaseWithClosure(fetcher: typeof fetch, id: string) {
 function closureMessage(item: ServiceCase, closure: Closure) {
   if (item.state === "resolved" || item.state === "closed") return "本案已結案。";
   switch (closure.block) {
-    case "refund_ownership_mismatch": return "退款歸屬待查，請財會核對原案、客戶、契約與原款。";
+    case "refund_ownership_mismatch": return item.linked_contract_id
+      ? "退款歸屬待查，請財會核對原案、客戶、契約與原款。"
+      : "退款歸屬待查，本案尚未連結原契約。請先在「儲存處理」補連原契約與原付款。";
     case "refund_outcome_pending": return item.linked_refund_id
       ? "仍待退款結果，請財會查明已連結的原退款。"
       : "仍待退款結果，請財會核對並連結原退款。";
     case "technical_result_pending": return "仍待技術結果，請資訊人員確認原修復任務。";
+    case "payment_outcome_pending": return "仍待查明原付款結果，請財會查原筆，勿請客戶再付一次。";
+    case "research_pending": return "已送研究確認，正式研究發布並說明後才能結案。";
+    case "returned_work_pending": return "覆核者已退回，請先補正缺漏並儲存處理。";
     case "response_outcome_unknown": return "回覆結果未知，請查原筆發送紀錄，勿重送。";
     case "notice_required": return "尚無本輪通知證據，請查原筆回執或請客服核實電話、現場聯繫。";
   }
@@ -156,7 +161,10 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
             technical_result_pending: "請資訊人員核對原修復任務結果後重讀原案。",
             response_outcome_unknown: "回覆結果未知，請查原筆發送紀錄，勿重送。",
             refund_outcome_pending: "請財會查明原退款結果後重讀原案。",
-            refund_ownership_mismatch: "請財會核對退款歸屬後重讀原案。",
+            payment_outcome_pending: "請財會查明原付款結果後重讀原案。",
+            research_pending: "正式研究尚未發布，請先完成研究確認。",
+            returned_work_pending: "請先補正覆核者指出的缺漏並儲存處理。",
+            refund_ownership_mismatch: "請先補連原契約與原付款；仍不符時請財會核對退款歸屬。",
           };
           setError(guidance[failure.problem.code] ?? failure.problem.detail);
         }
@@ -192,11 +200,11 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
   return <section className="m13-stack" aria-label="結案與重開">
     <p>案件版本 v{item.version}</p>
     {message && <p role="status">{message}</p>}
-    {notice && <p>本輪通知・{labels[notice.state]}・{notice.at}・滿意度未知</p>}
+    {notice && <p>本輪通知・{labels[notice.state]}・{taipeiTime(notice.at)}・滿意度未知</p>}
     {error && <p role="alert">{error}</p>}
     {attempt && <aside role="alert">
       <strong>{attempt.phase === "sending" ? "送出中" : attempt.phase === "conflict" ? "版本衝突" : "結果未知"}</strong>
-      <p>原請求 {attempt.key}・{attempt.started}・v{attempt.version}</p>
+      <p>原請求 {attempt.key}・{taipeiTime(attempt.started)}・v{attempt.version}</p>
       {attempt.phase !== "sending" && <button disabled={reading} onClick={() => void compare(attempt)}>查詢原案並比較</button>}
       {compared && <>
         <p>原案 v{attempt.version}（{states[attempt.state]}）→ 目前 v{compared.value.version}（{states[compared.value.state]}）</p>
@@ -291,7 +299,7 @@ export function CaseDetail({
       <ol className="m13-timeline">
         {model.interactions.items.map(interaction => (
           <li key={interaction.id} data-direction={"direction" in interaction ? interaction.direction : "customer-visible"}>
-            <span role="status">{interaction.channel} · {"direction" in interaction ? interaction.direction : "客戶可見"} · {interaction.occurred_at}</span>
+            <span role="status">{interaction.channel} · {"direction" in interaction ? interaction.direction : "客戶可見"} · {taipeiTime(interaction.occurred_at)}</span>
             <p>{"direction" in interaction && interaction.direction === "internal" ? `內部筆記：${interaction.summary}` : interaction.summary}</p>
           </li>
         ))}
@@ -318,7 +326,7 @@ function TimelinePager<T>({ label, page, pageNumber, onNextPage, onPreviousPage 
   onPreviousPage: (() => void) | null;
 }) {
   return <nav aria-label={`${label}分頁`}>
-    <p role="status">第 {pageNumber} 頁；資料快照：{page.as_of}{page.total_estimate != null ? `；共 ${page.total_estimate} 筆` : ""}</p>
+    <p role="status">第 {pageNumber} 頁；資料快照：{taipeiTime(page.as_of)}{page.total_estimate != null ? `；共 ${page.total_estimate} 筆` : ""}</p>
     <button disabled={!onPreviousPage} onClick={() => onPreviousPage?.()}>上一頁</button>
     <button disabled={!page.next_cursor} onClick={() => page.next_cursor && onNextPage(page.next_cursor, page.as_of)}>下一頁</button>
   </nav>;
@@ -326,10 +334,10 @@ function TimelinePager<T>({ label, page, pageNumber, onNextPage, onPreviousPage 
 
 function ResponseTimelineEntry({ entry }: { entry: CaseResponseTimelineItem }) {
   if ("record_type" in entry) {
-    if (entry.record_type === "draft" && entry.draft) return <li><span role="status">{entry.occurred_at} · 回覆草稿</span><p>狀態：{entry.draft.state}</p></li>;
-    if (entry.record_type === "approval" && entry.approval) return <li><span role="status">{entry.occurred_at} · 草稿核定</span><p>{entry.approval.decision} · {entry.approval.approval_mode}</p></li>;
-    if (entry.response) return <li><span role="status">{entry.occurred_at} · {entry.response.channel} 回覆</span><p>送達狀態：{entry.response.state}{entry.response.sent_at ? `；已送出 ${entry.response.sent_at}` : ""}{entry.response.delivered_at ? `；已送達 ${entry.response.delivered_at}` : ""}</p></li>;
-    return <li><span role="status">{entry.occurred_at} · 回覆流程紀錄</span></li>;
+    if (entry.record_type === "draft" && entry.draft) return <li><span role="status">{taipeiTime(entry.occurred_at)} · 回覆草稿</span><p>狀態：{entry.draft.state}</p></li>;
+    if (entry.record_type === "approval" && entry.approval) return <li><span role="status">{taipeiTime(entry.occurred_at)} · 草稿核定</span><p>{entry.approval.decision} · {entry.approval.approval_mode}</p></li>;
+    if (entry.response) return <li><span role="status">{taipeiTime(entry.occurred_at)} · {entry.response.channel} 回覆</span><p>送達狀態：{entry.response.state}{entry.response.sent_at ? `；已送出 ${taipeiTime(entry.response.sent_at)}` : ""}{entry.response.delivered_at ? `；已送達 ${taipeiTime(entry.response.delivered_at)}` : ""}</p></li>;
+    return <li><span role="status">{taipeiTime(entry.occurred_at)} · 回覆流程紀錄</span></li>;
   }
-  return <li><span role="status">{entry.occurred_at} · {entry.channel} 回覆 {entry.state}</span><p>{entry.text}</p></li>;
+  return <li><span role="status">{taipeiTime(entry.occurred_at)} · {entry.channel} 回覆 {entry.state}</span><p>{entry.text}</p></li>;
 }

@@ -1,0 +1,101 @@
+name: M04 review origin proposal PG16 verification
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - "database/proposals/M04/003_review_origin.sql"
+      - "database/proposals/M04/003_review_origin_test.sql"
+      - "database/proposals/M04/003_review_origin.md"
+      - "tools/m04-review-origin-pg16/**"
+      - ".github/workflows/m04-review-origin-pg16.yml"
+      - "database/migrations/**"
+      - "database/seeds/001_synthetic.sql"
+      - "database/tests/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  m04-review-origin-pg16:
+    # Disposable synthetic PostgreSQL 16 verification for the M04 review-origin proposal.
+    # Same-repo PRs only; zero secrets; never connects to production or external databases.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-disposable-only
+          POSTGRES_DB: longhao_m04_proposal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d longhao_m04_proposal_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Disposable CI credentials for an empty synthetic container only.
+      LONGHAO_TEST_DATABASE_URL: postgresql://postgres:ci-disposable-only@localhost:5432/longhao_m04_proposal_test
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check out candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm exact candidate checkout SHA
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "candidate_sha=$CANDIDATE_SHA actual_checkout=$actual"
+          test "$actual" = "$CANDIDATE_SHA"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Run offline runner and receipt regression tests
+        run: python -B -m unittest -v tools/m04-review-origin-pg16/test_runner.py
+
+      - name: Execute 8-stage disposable PostgreSQL 16 verification
+        id: run-pg16
+        run: |
+          python -B tools/m04-review-origin-pg16/run.py run \
+            --dsn-env LONGHAO_TEST_DATABASE_URL \
+            --expected-sha "$CANDIDATE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --out-dir "$RUNNER_TEMP/m04-review-origin-pg16"
+
+      - name: Verify receipt and log integrity
+        if: ${{ always() && (steps.run-pg16.outcome == 'success' || steps.run-pg16.outcome == 'failure') }}
+        run: |
+          set -o pipefail
+          python -B tools/m04-review-origin-pg16/run.py verify \
+            --evidence-dir "$RUNNER_TEMP/m04-review-origin-pg16" \
+            --expected-sha "$CANDIDATE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload PG16 verification receipt and full logs
+        if: ${{ always() && (steps.run-pg16.outcome == 'success' || steps.run-pg16.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: m04-review-origin-pg16-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+          path: |
+            ${{ runner.temp }}/m04-review-origin-pg16/receipt.json
+            ${{ runner.temp }}/m04-review-origin-pg16/commands.log

@@ -167,3 +167,94 @@ python3 -m pytest -q -p no:cacheprovider --tb=short "$L"/test_ux5_{restore_deliv
 ```
 
 3aae0fe6 的 M09 全量按上文命令加獨立 XDG_RUNTIME_DIR 重跑，380 過、零略過、退出 0，耗時 436.30 秒。僅有 Starlette 測試客戶端棄用警告。git diff --check 及 git apply --check 通過。待同候選 CI、Antigravity2 獨審及合併，母卡外部驗收未動。
+
+## UX5-DELIVERY-DEV-18 回填
+
+原卡 UX5-DELIVERY，基準 origin/dev 11b71a98245df5eada29bdf0d4fb805ab79a22a2，分支 codex2/ux5-delivery-dev-18。程式版 4f7c2654bd049344f21ca0585fd4b4a8608b9c9f，補跨租戶測試與操作說明至 db629080bbc108e7ed49a06e3c33fa80fcaa0d23。含本證據的候選由 PR head 及 handoff 完整 SHA 指定。核對 git diff --name-only 11b71a98 HEAD 與 git diff --exit-code db629080 HEAD -- . ':!tests/modules/legendflow_delivery/ux5-remaining-delivery-flows.md'。沿上文 #134 至 #608、DEV-15 十三案、DEV-16 及 DEV-17 退修對照，依本卡 inventory、project/ux-v5-workpackets/UX5-DELIVERY.md、flow-acceptance.json、screen-acceptance.json 及 docs/ux-v5/text/{UC_08,S08_1,S08_2}.txt 更新。以下「已符」只涵蓋所述工程行為，尚無正式驗收 SHA。
+
+|UC-08|已符部分及回歸|尚缺與接回|
+|---|---|---|
+|A-N01|W01／02，受眾及權益快照、唯一私人收件者、核定版本、送前重驗及分開回執。G2 銷售僅見指定會員逐版回報，unknown 保留未知。|G1 正式研究分類與簽署權威由 RESEARCH 接回。G2 CRM 指派、採用及 S00.2、共用宿主待接。|
+|A-E01|終止僅停該人，暫停再啟用仍重查原件、用途及時效。|G4a 正式復權事件與 UC-04 由 SUBSCRIPTION 接回。|
+|A-E02|撤回用途或改 Profile 停私人建議，保留原簽版，受阻不發送。|S09.2／S10.1 新判斷及跨模組畫面待驗。|
+|B-N01|W03 原鍵補查、確定失敗才重驅、清單重讀。G3 限主管授權版本，G18 空白、重建及回滾測試見日誌證據。|主管入口、原篩選及正式通路查回待整合驗收。|
+|B-E01|G4b／c，過期移除動作，禁由命令重送，不可讀阻擋。|轉研究重審動線待驗。|
+|B-E02|已送未讀仍成功，無補送權。|實際通路讀取能力未驗。|
+|C-N01|W04，G5／6，依發布件篩選受影響者，未送停止，結果未知只查，通知另建原件關聯。|RESEARCH 新版再簽與正式通知索引及組裝。|
+|C-E01|未簽與同簽章替換均擋，失敗僅重驅該人該通知，保留版本衝突。|S07.1 退回補正、核決與回原件待正式接線。|
+|C-E02|撤回留史，無直接復活動作，再發布要新決策。|正式新版鏈及外部舊 URL 待驗。|
+|C-E03|G7，終止不給新訊號，必要通知僅原本人，晚到回執去重。|PG notice.sql 與正式通知文案、回執契約。|
+|D-N01|G8，原件精確版本、摘要、會員權益及可讀性，內部只查不發票，修復再查同版。|G1 及 S21.2 修復接線，不能以新版本替換。|
+|D-E01|G9，終止後留存交付證據，僅本人可辨識自身歷史。下載維持 403。|具名歷史閱讀與保存政策未核定。|
+|D-E02|私人投組、補充、未指派分析師及跨戶隔離，拒絕時不簽票。|實機權限變更及外部會員端待驗。|
+
+### 本輪新增發現與退修追溯
+
+- 87524f8c 上 test_ux5_remaining_delivery_flows.py 新增四案先跑退出 1，4 敗。G2 缺 report_version_id，G3 下一頁對縮小後的授權仍回傳已移除版本，G8 不符發布或會員仍查報告兩次，G9 權益已終止但投影尚未收到事件時本人只見一般拒絕。service.py 的 list_deliveries 共用 matches 過濾明細與查核，逐頁依 HistoryAuthority 重新比對，sales 只顯示獲授權的版本與採納，主管不能忽略指定版本。request_member_report_access 只有本租戶本人既有受理、送出或送達證據才提示歷史。持續 403 report_access_not_entitled，不簽票。修後合跑 73 過。
+- #608 CI 160582791159、供應者偽造逾時與 F1 至 F4 由 restore_delivery、remaining_delivery_flows、journal_loss 重驗。保留最後確切拒絕代次、回執否決、撤回前查原件、不可讀日誌、交易回滾及舊參照相容性。原稿與第二次查詢退修的基準、呼叫數及恢復操作見 [G18](ux5-journal-recovery.md)。160582791478 與 F4 清單沿用已發布無篩選欄位、會員拒讀碼，提案 DOM 同時斷言 customer_id 及 publication_id。
+- [remaining-contract](../../../database/proposals/ux-v5/delivery/remaining-contract.md) 及同名 patch 由 steward 接回。已更新工作台主管角色提案、查詢 DOM 及可重跑 PG 還原。現役 shared、API、事件及 PG migration 均未改。補丁僅在暫存副本套用，通知索引未部署。真實通路 NOT_CONNECTED。
+
+### S08.1、S08.2 與共同狀態
+
+核對 DeliveryMonitor、RedriveReconciliation、CorrectionWorkspace、PublicationMonitor 及 screens/research.tsx。S08.1 有發布、會員、通路、逐筆權益與原交付、四段結果、停止原因及原交易查詢。全部成功不需人工結案，部分未知查原筆，權益不符重驗，報告不可讀阻擋。仍須在正式畫面核對標的／方向／條件、權益時點、應收與排除分母、送前限制及失敗重試預覽，不能用可見列合計代替。S08.2 有處置類型、原因、新舊關聯、撤回及原版查核。修訂待簽、撤回完成、通知部分失敗與舊連結權益不足分開。仍須串接緊急停止及影響預覽、研究退回再簽、核准通知文字、附件對外範圍及舊連結策略。
+
+|共同狀態|S08.1 操作核對點|S08.2 操作核對點|
+|---|---|---|
+|初次載入|清單載入中不可提交|原件待讀不可處置|
+|真正空清單|清除篩選、原件不存在|無受影響者與查詢失敗分開|
+|載入失敗|重讀、舊資料禁變更|保留草稿，原版重查|
+|必填／跨欄錯誤|原因、原件及重試條件|理由、替換版與新簽章|
+|權限不足|隱藏命令、重新授權|禁止撤回、代客簽票|
+|他人已修改|412 後重讀原筆|衝突後重新選版|
+|外部處理中|阻擋連點，202 不解鎖|處理中互斥、修訂待簽|
+|結果未知|僅查原鍵|分開查通知回執|
+|退回補正|無效或過期轉重審|回研究修訂，不沿用原簽章|
+|恢復完成|重讀逐筆結果|原版修復重查，通知逐人恢復|
+|不採用／撤回／終止|不採用不等於未讀，終止停新訊號|撤回留史，保留必要通知證據|
+
+以上為核對點。候選工程證據是合成 DOM 及後端測試，非逐格實機通過。原稿 e6860703a5c3fa1743d0031928b95c8d03653df6 為設計參照。此版 1440×900 jsdom 不量測佈局，未取得同版 Chromium 或 Windows Edge 畫面原件。VM 禁止啟動預覽與瀏覽器服務。母卡仍須實機核對 1280、1440、1600 寬度、繁中、焦點、鍵盤、截圖、送出請求、清單重讀及回原件。
+
+### DEV-18 執行記錄
+
+使用專案 venv，PYTHONPATH=.:apps/api/src，LONGHAO_DECISION_SQLITE_PATH=:memory:，每組獨立 mktemp -d 設為 XDG_RUNTIME_DIR、XDG_STATE_HOME，pytest 均使用 python -B -m pytest -p no:cacheprovider -q --tb=short。L=tests/modules/legendflow_delivery。下列組別重疊，不加總，未選與略過分列。
+
+|執行版及命令（pytest 只列參數）|結果與限制|
+|---|---|
+|11b71a98 → e75cadf6 → 4f7c2654，附件三探針|原件、兩個重送、202、順序與併發重啟見 [G18](ux5-journal-recovery.md)。各腳本自身斷言退出 0。|
+|4f7c2654，$L/test_ux5_{journal_loss,restore_delivery,remaining_delivery_flows,partial_recovery,redrive_preflight}.py|82 過，退出 0。新增跨租戶用例後 db629080 同內容另跑前三檔 66 過，退出 0，兩租戶同通路鍵各查 1 送 1。|
+|4f7c2654，tests/modules/recovery/test_ux5_resolution.py tests/modules/recovery/probe_ux5_open_gaps.py -k 'looking_up_an_accepted or test_g18'|2 過，31 未選，退出 0。|
+|4f7c2654，tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage|1 過，48 未選，退出 0。|
+|87524f8c 工作期間及 bdbe90c1，依上文 awk 原樣抽出 DEV-15 的 test_gaps.py 後以 --import-mode=importlib --rootdir=. 執行|兩次各 5 過 6 敗，退出 1。G4b、G4c、G5、G6、G7 過。G1 缺 M07 授權，G2、G3 正式宿主未注入，G4a 未提供逕行復權動作，G8、G9 仍為既有 403。舊探針預期與權責差異沿上表，未改斷言。|
+|4f7c2654，remaining-contract.md 可拋棄 PG 指令|4 過，退出 0。舊通知提案一案與新增原 schema 三案。M09Host 使用原角色，分別在排隊前、排隊後備份，空白卷、同鍵新 ID、雙重遺失後受控重建各 3 查 3 送。|
+|e75cadf6，cd apps/admin 後 npm run build 及 node --test ../../tests/modules/{legendflow_delivery,publication}/*.test.mjs|59 過，零略過，退出 0。現役 UI 至候選無變更。|
+|bb9fbdf1 加候選 patch，remaining-contract.md 暫存重產與 DOM 命令|git apply --check、建置與產生器退出 0，555 schemas、268 paths、295 operations、74 events、295 fixtures。更正 12 過，1440×900 查核 1 過，零略過，退出 0。建置仍有大分塊提示。|
+|e75cadf6 與 bdbe90c1，$L/test_ux5_{host_composition,persistent_composition,postgres_recovery,postgres_repository}.py -rs|PG 各 174 過，零略過，退出 0，後者 622.93 秒。兩輪均使用隔離 pgserver 及模組 fixture，非正式環境。|
+|e75cadf6 起跑，$L -rs 並以 --ignore 排除上列四個 PG 檔|非 PG 227 過，零略過，退出 0，1300.91 秒。開發期間長測，不當成末版全量。後續修改的程式及測試按上述 82、66 項重跑。|
+|bdbe90c1，tests/e2e/ux5_uat/test_delivery.py tests/e2e/ux5_uat/test_runner.py::test_all_selected_share_member_fixture -x|離線 83 過，零略過，退出 0。未呼叫真實服務。|
+
+Python 警告為 FastAPI／Starlette 相依棄用提醒。未啟動產品、預覽或 Docker Compose。現有 apps/admin/node_modules 連結不納入提交。原 OPS、供應者與母卡候選未改。
+
+- operational_acceptance_sha 由 UX5-DELIVERY 在正式合併版收證。交 OPS 依 G18 手冊在隔離環境驗證還原、外部副作用與原件。子卡不代填。
+- ux_v5_acceptance_report 由母卡整合 RESEARCH、SUBSCRIPTION、CRM、共用 host 與 SQL、歷史政策、通路契約、實機原件及 E2E-02／04／07，分列本次舊探針失敗及未驗條件。請 Claude 依同一候選一次列全問題與同類反例。獨審、必要 CI、合併與正式驗收均待原流程登錄。
+
+## DEV-18 首輪獨審退修核對
+
+Claude 退回 PR #635 的 26b6b90c2cc990013dfe13abf8217c5733cf8d38。基準 origin/dev 11b71a98245df5eada29bdf0d4fb805ab79a22a2。下列實作最末版為 d48e1b7dd9f25ca43ae9eb18459e6a3ad2bd5bff，之後補操作文件與結果。沿用上節 venv、環境及 pytest 前綴，均為隔離合成資料。結果按實際執行版本分列，組別重疊不加總。
+
+|項目|重現與修改|重跑命令與結果|
+|---|---|---|
+|F1 首次升級|26b6b90c 的舊卷無切換介面。以 SendJournal.reserve("legacy","old","key") 建一列後在拋棄卷移除 provider_guard，qa/test_ux_v4_delivery.py 1 敗 1 過，退出 1，正常卷 2 過。be0c6632 在 ports.py 加 restrictions、cutover 與記憶體日誌，service.py 僅合成組合使用記憶體。conftest.py 的復原 fixture 明定使用磁碟。|$L/test_ux5_journal_loss.py -k 'upgrade or offline_cutover' 4 過 26 未選，退出 0。舊表有、無紀錄、漏列、錯摘要、未啟用隔離、舊鍵原 ID 與換 ID、核准後新發布均驗。另按 [OPS 操作](ux5-journal-recovery.md) 實跑合成清冊，兩項限制轉只查，再轉空 tuple，舊鍵拒絕、新鍵可 claim，退出 0。|
+|F2 主管授權撤至零|be0c6632 在清單縮空後仍回下一頁一筆。672c7408 於 HistoryGrant 新增 all_publications，list_deliveries 僅承認明示全範圍且未混用逐版清單的主管授權。sales 不得使用。|$L/test_ux5_remaining_delivery_flows.py -k history 4 過 9 未選，退出 0。空清單游標頁及首頁均零，混用或撤權拒絕。正式 HistoryAuthority 仍待接線。|
+|F3 受理參照|be0c6632 的空白、整數、201 字元、缺值皆誤記 accepted。與 F2 合跑 -k 'authority_limits or invalid_send_reference' 共 6 敗 36 未選，退出 1，含 sales 尚無新欄位一案。d48e1b7d 的 process_job 與 _lookup 共用 _valid_outcome，先寫禁送，無效參照不綁定。|$L/test_ux5_restore_delivery.py -k 'invalid_send_reference or immediate_lookup' 6 過 23 未選，退出 0。無效回覆維持 unknown，還原後原鍵確認真參照，查 2 送 1。|
+|F4 原 OPS 探針|26b6b90c 同卷兩次，第一次通過，第二次 accepted 為零而失敗。相同合成鍵不能跨獨立測試共用日誌。|d48e1b7d 依 OPS 操作每輪獨立 XDG_STATE_HOME，tests/modules/recovery/probe_ux5_open_gaps.py -k test_g18 連兩輪各 1 過 3 未選，退出 0。|
+|F5 併發與重啟|舊附件斷言未處理 worker_lease_lost，Claude 於 26b6b90c 四輪三敗。新探針以原腳本副本對照每個程序的真實 fake 呼叫及原件。|d48e1b7d 初測四輪 Python 皆退出 0，三輪失去租約，重啟累計查 1 送 1，另一輪查 2 送 1。初次 jq 摘要欄位錯誤退出 5，改讀 observations 後原四份 JSON 均讀回，退出 0。下列另列修正版命令整組重跑。|
+
+以下在 d48e1b7d 執行，另註者除外。
+
+- 依 F5 修正版命令重跑四輪，退出 0。順序每輪 8 程序查 7 送 1，併發含重啟每輪 3 程序，第 1、4 輪失去租約查 1 送 1，第 2、3 輪查 2 送 1。每輪原鍵、唯一收據、受理參照、卷身分與重啟結果均通過。
+- $L/test_ux5_{journal_loss,restore_delivery,remaining_delivery_flows,partial_recovery,redrive_preflight}.py -rs 89 過零略過，退出 0。含事件入口、回滾、異鍵、跨租戶與通路、還原和重建。
+- 舊卷 qa/test_ux_v4_delivery.py 2 過，退出 0。remaining-contract.md 可拋棄 PG 測試 4 過，退出 0。git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch 通過。僅有 SQLite 受控切換，無現役 PG migration、UI 或 API 契約變更。
+- $L/test_{contract_worker_http,platform_integration,security_automation,uat,ui_contract,ux5_common_report_access,ux5_delivery_subflow_behavior,ux5_report_eligibility}.py -rs 156 過零略過，退出 0。與上列五檔共覆蓋本模組非 PG 13 檔 245 案。
+- $L/test_ux5_{host_composition,persistent_composition,postgres_recovery,postgres_repository}.py -rs 174 過零略過，退出 0，568.79 秒。隔離 pgserver、正式 schema 及 repository，供應者為合成替身。
+- F1 的 be0c6632db358fc5fb524af12f893aa6d568791a 啟動舊卷四檔 qa/test_ux_v4_delivery.py qa/test_cross_module_runtime.py qa/test_synthetic_world.py tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py，共 40 過、22 個既有 product_gap 預期失敗、零非預期失敗、零略過，退出 0。此組在 F2、F3 開發期間執行，末版另重跑上述 v4 兩案。
+- 退修前 26b6b90c 的 PR 6 項 CI 均成功。新候選需另收同版 CI、Claude 獨審、合併與母卡正式驗收。未重跑實機瀏覽器，畫面沿上節分版證據。真實通路、跨機持久卷、舊件清冊與核准、歷史閱讀政策、G1 至 G9 宿主接線依上表保留。大量受眾的逐筆 SQLite 預留延遲尚未做容量評估。

@@ -21,7 +21,13 @@ function authorized(body: Record<string, unknown>, etag: string | null): Authori
   // The grant's revision is the single source of truth; the header must echo the same value.
   if (etag !== `"${revision}"`) return null;
   if (result == null || typeof result !== "object" || Array.isArray(result)) return null;
+  const saved = body.saved_choice;
+  const version = body.saved_version;
+  if (version !== undefined && (typeof version !== "number" || !Number.isInteger(version) || version < 0)) return null;
+  if (saved != null && (!version || !["trial", "original", "proposal"].includes(String(saved)))) return null;
   return {
+    ...(version !== undefined ? { savedVersion: version,
+      savedChoice: saved === "original" ? "保留原方案" : saved === "proposal" ? "提案" : saved === "trial" ? "僅試算" : undefined } : {}),
     kind: "authorized", caseId: case_id, identityScope: identity_scope, revision,
     sourceVersion: source_version ?? null, result,
   };
@@ -55,9 +61,28 @@ export function createAssessmentHostRead(fetcher: typeof fetch): Read {
       headers: { "If-Match": `"${scope.revision}"` }, signal,
     });
     if (!response.ok) {
+      if (response.status === 403 && (await response.json().catch(() => null))?.code === "ASSESSMENT_PURPOSE_RESTRICTED") {
+        return { kind: "restricted" };
+      }
       return { kind: DENIED_STATUSES.has(response.status) ? "denied" : "failed" };
     }
     const value = await response.json().catch(() => null);
     return envelope(value, response.headers.get("ETag"), scope.revision);
+  };
+}
+
+export function createAssessmentSave(fetcher: typeof fetch): NonNullable<AssessmentHost["save"]> {
+  return async (scope, choice, key, version) => {
+    if (!validId(scope.caseId) || !Number.isInteger(version) || version < 0) throw Error("invalid assessment");
+    const response = await fetcher(`/api/v1/pricing/opportunities/${scope.caseId}/assessment`, {
+      method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { "If-Match": `"${scope.revision}"`, "Idempotency-Key": key, "Content-Type": "application/json" },
+      body: JSON.stringify({ choice, version: String(version) }),
+    });
+    if (!response.ok) throw Object.assign(Error("assessment unavailable"), {status: response.status});
+    const result = await response.json();
+    if (response.status !== 200 || !["true", "false"].includes(response.headers.get("Idempotency-Replayed") ?? "")
+      || result.version !== version + 1 || result.choice !== choice) throw Error("invalid assessment receipt");
+    return result.version;
   };
 }
