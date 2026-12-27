@@ -188,3 +188,12 @@ rm -f "$TMP_IDX" /tmp/ux5-member-repro
 2. **外部邊界**：未修改 Pantheon、LegendFlow 或 Agora/Servant；所有外部 provider（對帳單、外部參照、交付回執、基準、身分）皆為合成 adapter，mock 通過不等於供應商契約通過。LLM 不簽署研究、不行使發布權限。
 3. **VM 瀏覽器限制**：本 VM 禁止啟動 `pnpm dev`、`pnpm exec playwright`、`playwright test`、`docker compose`。S09.1–S10.2 之 **1440×900 繁中實機瀏覽器截圖與視覺驗收**列為環境限制，保留予母卡 `UX5-MEMBER`；已以真實 FastAPI HTTP JSON 驅動真實 `App` + JSDOM（1440×900 viewport、繁體中文、`design/tokens.json` CSS 變數稽核）完成離線驗證（`142 passed, 0 failed, 0 skipped`）。
 4. **母卡義務保留**：`UX5-MEMBER` 對 `UX5-RESEARCH` 相依、`operational_acceptance_sha`、`ux_v5_acceptance_report` 完整保留。
+
+## 第四輪定位（原候選 1991af155d17ecdc8fd81f29e0731f8b0bd77715）
+
+Claude 原件位於 .artifacts/ux5-member-dev-13-review-1991af15。組裝複本重放 test_zz_probe.py、test_zz_probe2.py、zz.test.mjs。先界定修正範圍。
+
+- A 決策 _view 在衝突中消耗命令查核。B 已投影決策缺 M08 與 M07 即時複核，影響會員與客服。
+- C/D 差異案須固定原來源及提報時已知最新版，重新核對當下授權。E 新矛盾覆蓋舊核定，原 JSONB 需保留歷程。
+- F/J mismatch 須保持原請求，pending 不得結算。G 刪除以本人契約清冊核權。K/L 事件身分及契約人員結案須可追溯。
+- H Profile 變更後仍計入 1/1。M 工作區 active 更新與顧問權限不一致。I 本機禁止瀏覽器，需 Supervisor 指派 hosted 取證。
