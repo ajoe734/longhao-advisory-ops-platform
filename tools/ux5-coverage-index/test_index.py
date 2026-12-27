@@ -213,6 +213,21 @@ def test_ledger_completeness_and_probe_registry():
             assert row["side_effect_verification"]["full_acceptance_verified"] is False
 
 
+def test_reproducible_commands_use_valid_run_ids():
+    import re
+
+    rows, _, _ = bi.load_ledger(ROOT)
+    assert len(rows) == 355
+    for cid, meta in rows.items():
+        cmd = bi.reproducible_command_for(cid, meta["kind"])
+        match = re.search(r"--run-id\s+(\S+)", cmd)
+        assert match is not None, f"missing --run-id for {cid}: {cmd}"
+        run_id = match.group(1)
+        assert bi.RUN_ID_RE.fullmatch(run_id), f"invalid --run-id {run_id!r} for {cid}"
+        assert "." not in run_id
+    assert "--run-id ux5-s00-1-01" in bi.reproducible_command_for("S00.1", "screen")
+
+
 def test_positive_import_and_multi_version_run_separation(mini_repo, tmp_path):
     repo, sha1, sha2 = mini_repo["repo"], mini_repo["sha1"], mini_repo["sha2"]
     e1 = _make_s00_receipt(repo, tmp_path / "r1", product_sha=sha1, tool_sha=sha1, run_id="run-v1-pos", channel="chrome", negative=False)
@@ -234,6 +249,20 @@ def test_positive_import_and_multi_version_run_separation(mini_repo, tmp_path):
     assert len(s00["observations"]) == 3
     assert all(o["partial_only"] is True for o in s00["observations"])
     assert s00["acceptance_status"] == "NOT_RUN"
+    assert s00["formal_entry"] == receipt_mod.PROBES["S00.1"].entry
+    assert s00["executed_count"] == 3
+    assert s00["skipped_count"] == 0
+    assert s00["observed_product_shas"] == sorted([sha1, sha2])
+    assert s00["observed_tool_shas"] == sorted([sha1, sha2])
+    assert s00["evidence_locations"] == [e1["source_ref"], e2["source_ref"], e3["source_ref"]]
+
+    unmapped = next(c for c in index["cases"] if c["case_id"] == "UX5-UC-01-A-N01")
+    assert unmapped["formal_entry"] is None
+    assert unmapped["executed_count"] == 0
+    assert unmapped["skipped_count"] == 0
+    assert unmapped["observed_product_shas"] == []
+    assert unmapped["observed_tool_shas"] == []
+    assert unmapped["evidence_locations"] == []
 
     assert index["acceptance_gate"]["operational_acceptance_sha"] is None
     assert index["acceptance_gate"]["ux_v5_acceptance_report"] is None
@@ -362,7 +391,18 @@ def test_reject_tampered_digest_or_missing_artifact(mini_repo, tmp_path, fault):
         bi.build_index([e], repo_root=repo)
 
 
-@pytest.mark.parametrize("fault", ["skipped_case", "pass_not_executed", "browser_skip_marker", "mixed_effects_run_id", "fake_full_coverage", "fake_acceptance_pass"])
+@pytest.mark.parametrize("fault", [
+    "skipped_case",
+    "skipped_counted_as_pass",
+    "not_run_with_executed_1",
+    "pass_not_executed",
+    "browser_skip_marker",
+    "mixed_effects_run_id",
+    "mixed_case_run_id",
+    "mixed_browser_run_id",
+    "fake_full_coverage",
+    "fake_acceptance_pass",
+])
 def test_reject_skipped_mixed_and_fake_pass(mini_repo, tmp_path, fault):
     repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
     e = _make_s00_receipt(repo, tmp_path / fault, product_sha=sha1, tool_sha=sha1, run_id=f"bad-{fault}")
@@ -371,6 +411,15 @@ def test_reject_skipped_mixed_and_fake_pass(mini_repo, tmp_path, fault):
     s00 = next(c for c in data["cases"] if c["case_id"] == "S00.1")
     if fault == "skipped_case":
         s00["skipped"] = 1
+        e = _rehash(e, data)
+    elif fault == "skipped_counted_as_pass":
+        s00["result"] = "PASS"
+        s00["executed"] = 1
+        s00["skipped"] = 1
+        e = _rehash(e, data)
+    elif fault == "not_run_with_executed_1":
+        other = next(c for c in data["cases"] if c["result"] == "NOT_RUN")
+        other["executed"] = 1
         e = _rehash(e, data)
     elif fault == "pass_not_executed":
         s00["executed"] = 0
@@ -385,6 +434,14 @@ def test_reject_skipped_mixed_and_fake_pass(mini_repo, tmp_path, fault):
         ef = json.loads(ep.read_text())
         ef["binding"]["run_id"] = "other-run"
         _write_json(ep, ef)
+    elif fault == "mixed_case_run_id":
+        s00["run_id"] = "other-run"
+        e = _rehash(e, data)
+    elif fault == "mixed_browser_run_id":
+        bp = folder / "browser.json"
+        b = json.loads(bp.read_text())
+        b["binding"]["run_id"] = "other-run"
+        _write_json(bp, b)
     elif fault == "fake_full_coverage":
         data["coverage"] = "FULL"
         e = _rehash(e, data)
@@ -422,9 +479,14 @@ def test_reject_workflow_summary_totals_and_non_official_receipt(mini_repo, tmp_
 
 
 def test_validate_index_rejects_tampered_saved_index(mini_repo, tmp_path):
-    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
-    e = _make_s00_receipt(repo, tmp_path / "ok", product_sha=sha1, tool_sha=sha1, run_id="ok-run")
-    base = bi.build_index([e], repo_root=repo)
+    repo, sha1, sha2 = mini_repo["repo"], mini_repo["sha1"], mini_repo["sha2"]
+    e1 = _make_s00_receipt(repo, tmp_path / "ok1", product_sha=sha1, tool_sha=sha1, run_id="ok-run")
+    e2 = _make_s00_receipt(repo, tmp_path / "ok2", product_sha=sha2, tool_sha=sha2, run_id="ok-run-v2")
+    base = bi.build_index(
+        [e1, e2],
+        excluded_sources=[{"source_ref": "synthetic://excluded", "kind": "test", "reason": "not official"}],
+        repo_root=repo,
+    )
 
     # Mutate operational_acceptance_sha
     bad1 = copy.deepcopy(base)
@@ -456,6 +518,138 @@ def test_validate_index_rejects_tampered_saved_index(mini_repo, tmp_path):
     bad5["cases"].pop()
     with pytest.raises(ValueError, match="355"):
         bi.validate_index(bad5, repo_root=repo)
+
+    # Stitch a sha2 run into by_product_sha[sha1]
+    bad6 = copy.deepcopy(base)
+    bad6["by_product_sha"][sha1]["run_ids"].append("ok-run-v2")
+    bad6["by_product_sha"][sha1]["runs"].append(copy.deepcopy(bad6["by_product_sha"][sha2]["runs"][0]))
+    with pytest.raises(ValueError, match="run_count|run_ids"):
+        bi.validate_index(bad6, repo_root=repo)
+
+    # Cross-case observation attachment (S00.1 run attached to S02.1)
+    bad7 = copy.deepcopy(base)
+    s00_obs = next(c for c in bad7["cases"] if c["case_id"] == "S00.1")["observations"][0]
+    s02 = next(c for c in bad7["cases"] if c["case_id"] == "S02.1")
+    s02["observations"] = [copy.deepcopy(s00_obs)]
+    with pytest.raises(ValueError, match="not selected in run"):
+        bi.validate_index(bad7, repo_root=repo)
+
+    # Empty evidence_files on a PASS observation
+    bad8 = copy.deepcopy(base)
+    s00_obs = next(c for c in bad8["cases"] if c["case_id"] == "S00.1")["observations"][0]
+    s00_obs["evidence_files"] = {}
+    with pytest.raises(ValueError, match="missing evidence_files"):
+        bi.validate_index(bad8, repo_root=repo)
+
+    # Excluded non-official source flipped to imported=True
+    bad9 = copy.deepcopy(base)
+    bad9["excluded_non_official_sources"][0]["imported"] = True
+    with pytest.raises(ValueError, match="imported=false"):
+        bi.validate_index(bad9, repo_root=repo)
+
+    # Mutated executed_count / skipped_count
+    bad10 = copy.deepcopy(base)
+    s00 = next(c for c in bad10["cases"] if c["case_id"] == "S00.1")
+    s00["executed_count"] = 99
+    with pytest.raises(ValueError, match="executed_count"):
+        bi.validate_index(bad10, repo_root=repo)
+
+    bad11 = copy.deepcopy(base)
+    s00 = next(c for c in bad11["cases"] if c["case_id"] == "S00.1")
+    s00["skipped_count"] = 1
+    with pytest.raises(ValueError, match="skipped_count"):
+        bi.validate_index(bad11, repo_root=repo)
+
+
+def test_official_blocked_receipt_on_unmapped_case(mini_repo, tmp_path):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    folder = tmp_path / "blocked-unmapped"
+    folder.mkdir(parents=True, exist_ok=True)
+    raw_sources = {name: (repo / "project/reviews/2026-12-15-ux5" / name).read_bytes() for name in receipt_mod.SOURCES}
+    rows = receipt_mod.ledger(raw_sources)
+    fixture_bytes = subprocess.check_output(["git", "show", f"{sha1}:{receipt_mod.FIXTURE}"], cwd=repo)
+    selected = ["UX5-UC-01-A-N01"]
+    binding = {
+        "product_sha": sha1,
+        "tool_sha": sha1,
+        "run_id": "run-unmapped-blocked",
+        "tenant_id": receipt_mod.TENANT,
+        "channel": "chrome",
+        "negative": False,
+        "fixture_sha256": _sha256(fixture_bytes),
+        "design_sha": receipt_mod.DESIGN,
+        "source_sha256": {k: _sha256(v) for k, v in raw_sources.items()},
+        "provider_mode": "synthetic",
+        "persistence_mode": "memory",
+        "selected": selected,
+    }
+    report = receipt_mod.report(folder, binding, rows, selected, {})
+    digest = _write_json(folder / "receipt.json", report)
+    entry = {
+        "label": "blocked-unmapped",
+        "source_ref": "synthetic://test/run-unmapped-blocked",
+        "folder": str(folder),
+        "product_sha": sha1,
+        "tool_sha": sha1,
+        "run_id": "run-unmapped-blocked",
+        "channel": "chrome",
+        "negative": False,
+        "selected": selected,
+        "receipt_sha256": digest,
+    }
+    index = bi.build_index([entry], repo_root=repo, base_sha=sha1)
+    assert bi.validate_index(index, repo_root=repo)["valid"] is True
+    case = next(c for c in index["cases"] if c["case_id"] == "UX5-UC-01-A-N01")
+    assert case["acceptance_status"] == "NOT_RUN"
+    assert case["executed_count"] == 0
+    assert len(case["observations"]) == 1
+    assert case["observations"][0]["result"] == "BLOCKED"
+    assert case["observations"][0]["executed"] == 0
+
+    tampered = copy.deepcopy(index)
+    tampered_case = next(c for c in tampered["cases"] if c["case_id"] == "UX5-UC-01-A-N01")
+    tampered_case["observations"][0]["result"] = "PASS"
+    tampered_case["observations"][0]["executed"] = 1
+    with pytest.raises(ValueError, match="unmapped case"):
+        bi.validate_index(tampered, repo_root=repo)
+
+
+def test_cli_build_with_base_sha_verify_and_render(mini_repo, tmp_path):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    e = _make_s00_receipt(repo, tmp_path / "cli-run", product_sha=sha1, tool_sha=sha1, run_id="cli-s00-01")
+    manifest = tmp_path / "manifest.json"
+    _write_json(manifest, {"receipts": [e], "excluded_non_official_sources": []})
+    out_path = tmp_path / "out-index.json"
+
+    # Build using mini_repo via Python subprocess (since build_index defaults repo_root=ROOT).
+    build_code = (
+        "import json, sys; from pathlib import Path; "
+        f"sys.path.insert(0, {str(HERE)!r}); import build_index as bi; "
+        f"m = json.loads(Path({str(manifest)!r}).read_text()); "
+        f"idx = bi.build_index(m['receipts'], repo_root=Path({str(repo)!r}), base_sha={sha1!r}); "
+        f"Path({str(out_path)!r}).write_text(json.dumps(idx, ensure_ascii=False))"
+    )
+    built = subprocess.run([sys.executable, "-c", build_code], capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    saved = json.loads(out_path.read_text(encoding="utf-8"))
+    assert saved["index_base_sha"] == sha1
+
+    ver = subprocess.run(
+        [sys.executable, str(BUILD_INDEX_PATH), "--verify-index", str(out_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert ver.returncode == 0, ver.stderr
+    assert json.loads(ver.stdout)["valid"] is True
+
+    ren = subprocess.run(
+        [sys.executable, str(BUILD_INDEX_PATH), "--render-markdown", str(out_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert ren.returncode == 0, ren.stderr
+    assert "### 1. 已匯入並經官方 `receipt.py` 核實之收據" in ren.stdout
+    assert "cli-s00-01" in ren.stdout
 
 
 def test_cli_verify_and_reject_invalid_index(tmp_path):

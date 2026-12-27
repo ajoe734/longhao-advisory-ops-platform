@@ -232,19 +232,18 @@ PROBE_ASSERTION_SPECS: dict[str, dict[str, Any]] = {
     "S14.2": {
         "verifier_symbol": "tests/e2e/ux5_uat/receipt.py::service_evidence",
         "verified_assertions": [
-            "1280/1440/1600x900 service-agent reads support queue, opens v2/v3 cases across work and history tabs via Enter",
-            "Reload retains v3 route and refreshes case details with strong ETag; accepted remains unconfirmed delivery",
-            "Switch to sales receives 403 forbidden across queue and case tabs with cleared view",
+            "1280/1440/1600x900 read-only probe (4a331bb4, f4e9c65b, 423b9079): service-agent reads support queue, opens v2/v3 cases across work and history tabs via Enter, reloads v3 route with strong ETag, and sales receives 403 forbidden with cleared view",
+            "1440px service_flow (f4e9c65b onward; tightened in 423b9079 with SERVICE_PATHS, version, and timezone checks): 26 UI stage screenshots covering schedule/case/close/reopen/activity states",
+            "service_flow verifies 13 SERVICE_WRITES including update_annual_review idempotent replay, 412 stale-version conflict on save_case_progress, fulfillment time correction, resolve/reopen, activity attendance, and 4 injected network faults (SERVICE_FAULTS)",
         ],
         "side_effect_controls": [
-            "write_requests == 0, external_requests == 0 (for read-only probe)",
-            "M13 store unchanged aside from expected successful read audits",
-            "platform counters unchanged",
+            "Read-only 3-width phase: write_requests == 0, external_requests == 0; M13 store unchanged aside from expected successful read audits; platform counters unchanged",
+            "1440px service_flow phase (f4e9c65b onward): external_requests == 0; update_annual_review replay does not duplicate write or prompt again; 412 stale conflict on save_case_progress preserves prior state",
         ],
         "unverified_scope": [
-            "S14.1/S14.3 full modes, UC-14-A..E complete lifecycle and cross-department handoff",
+            "Full 3-width (1280/1440/1600) coverage of S14.1/S14.3 modes, all 11 common states, and complete UC-14-A..E cross-department lifecycle",
             "Service fulfillment/cost rate approval and real customer messaging",
-            "Note: later tool_sha revisions (e.g. 423b9079/#652) extend service_evidence with SERVICE_FLOW checks; each receipt is bound to its own tool_sha",
+            "Each receipt is bound to its own tool_sha: 4a331bb4 covers read-only 3-width probe only; f4e9c65b adds 1440px service_flow; 423b9079 tightens SERVICE_PATHS/version/timezone checks",
         ],
     },
     "S15.1": {
@@ -687,6 +686,9 @@ def _validate_receipt_prechecks(
                 f"unknown, truncated, or prefix-confused case_id in receipt: {cid!r}")
         require(cid not in seen_ids, f"duplicate case_id in receipt: {cid}")
         seen_ids.add(cid)
+        for id_field in ("product_sha", "tool_sha", "run_id"):
+            require(row.get(id_field) == entry[id_field],
+                    f"case {cid} {id_field} mismatch: row={row.get(id_field)!r} caller={entry[id_field]!r}")
         skipped = row.get("skipped")
         executed = row.get("executed")
         require(is_exact_int(skipped) and skipped == 0,
@@ -696,11 +698,19 @@ def _validate_receipt_prechecks(
         result = row.get("result")
         require(result in ALLOWED_OBSERVATION_RESULTS,
                 f"case {cid} has invalid result={result!r}")
-        if result == "PASS":
-            require(executed == 1, f"case {cid} marked PASS with executed={executed}")
-        if result == "FAIL":
-            require(executed == 1, f"case {cid} marked FAIL with executed={executed}")
+        if result in ("PASS", "FAIL"):
+            require(executed == 1, f"case {cid} marked {result} with executed={executed}")
+        if result in ("NOT_RUN", "BLOCKED"):
+            require(executed == 0, f"case {cid} marked {result} with executed={executed}")
     require(seen_ids == set(ledger_rows.keys()), "receipt case_id set does not match official 355-row ledger")
+
+    totals = recorded.get("totals")
+    require(isinstance(totals, dict) and set(totals.keys()) == set(ALLOWED_OBSERVATION_RESULTS),
+            f"receipt totals must be an object with keys {ALLOWED_OBSERVATION_RESULTS}")
+    require(all(is_exact_int(v) and v >= 0 for v in totals.values()),
+            "receipt totals values must be non-negative exact integers")
+    require(sum(totals.values()) == EXPECTED_COUNTS["total"],
+            f"receipt totals sum must equal {EXPECTED_COUNTS['total']}, got {sum(totals.values())}")
     return recorded
 
 
@@ -930,16 +940,17 @@ def evaluate_same_version_acceptance(runs: list[dict[str, Any]], target_sha: str
 
 
 def reproducible_command_for(case_id: str, kind: str, product_sha: str = "<INTEGRATED_DEV_SHA>") -> str:
+    slug = case_id.lower().replace(".", "-")
     if kind in ("normal", "exception", "journey"):
         return (
-            f"python3 tests/e2e/ux5_uat/run.py artifacts/ux5-{case_id.lower()} "
+            f"python3 tests/e2e/ux5_uat/run.py artifacts/ux5-{slug} "
             f"--product-sha {product_sha} --tool-sha {product_sha} "
-            f"--run-id ux5-{case_id.lower()}-01 --case {case_id}"
+            f"--run-id ux5-{slug}-01 --case {case_id}"
         )
     return (
-        f"python3 tests/e2e/ux5_uat/run.py artifacts/ux5-{case_id.lower()} "
+        f"python3 tests/e2e/ux5_uat/run.py artifacts/ux5-{slug} "
         f"--product-sha {product_sha} --tool-sha {product_sha} "
-        f"--run-id ux5-{case_id.lower()}-01 --case {case_id} --channel chrome"
+        f"--run-id ux5-{slug}-01 --case {case_id} --channel chrome"
     )
 
 
@@ -948,12 +959,17 @@ def build_index(
     *,
     excluded_sources: list[dict[str, Any]] | None = None,
     repo_root: Path = ROOT,
+    base_sha: str | None = None,
     operational_acceptance_sha: str | None = None,
     generated_at_utc: str | None = None,
 ) -> dict[str, Any]:
     ledger_rows, source_hashes, design_sha = load_ledger(repo_root)
     parent_deps = load_parent_dependencies()
-    base_sha = git_cmd(repo_root, "rev-parse", "HEAD").decode("utf-8").strip()
+    resolved_base_sha = (
+        verify_git_commit(repo_root, base_sha, "index_base_sha")
+        if base_sha is not None
+        else git_cmd(repo_root, "rev-parse", "HEAD").decode("utf-8").strip()
+    )
 
     seen_labels: set[str] = set()
     seen_run_ids: set[str] = set()
@@ -1138,6 +1154,12 @@ def build_index(
                 "flow_detail": meta.get("flow_detail"),
                 "screen_requirements": meta.get("screen_requirements"),
                 "journey_detail": meta.get("journey_detail"),
+                "formal_entry": meta["registered_probe"]["entry"] if meta["registered_probe"] else None,
+                "executed_count": sum(o["executed"] for o in obs),
+                "skipped_count": sum(o["skipped"] for o in obs),
+                "observed_product_shas": sorted({o["product_sha"] for o in obs}),
+                "observed_tool_shas": sorted({o["tool_sha"] for o in obs}),
+                "evidence_locations": [o["source_ref"] for o in obs],
                 "observations": obs,
                 "acceptance_status": "NOT_RUN",
                 "gap": {
@@ -1167,7 +1189,7 @@ def build_index(
         "schema": INDEX_SCHEMA,
         "generated_at_utc": timestamp,
         "index_tool_path": "tools/ux5-coverage-index/build_index.py",
-        "index_base_sha": base_sha,
+        "index_base_sha": resolved_base_sha,
         "design_sha": design_sha,
         "ledger_source_sha256": source_hashes,
         "ledger_counts": {
@@ -1222,6 +1244,8 @@ def validate_index(index: dict[str, Any], *, repo_root: Path = ROOT) -> dict[str
 
     require(isinstance(index, dict), "index root must be an object")
     require(index.get("schema") == INDEX_SCHEMA, f"invalid schema: {index.get('schema')!r}")
+    require(bool(FULL_SHA_RE.fullmatch(str(index.get("index_base_sha", "")))),
+            f"invalid index_base_sha: {index.get('index_base_sha')!r}")
     require(index.get("design_sha") == design_sha, f"design_sha mismatch: {index.get('design_sha')!r}")
     require(index.get("ledger_source_sha256") == source_hashes, "ledger_source_sha256 mismatch with current repo sources")
     require(index.get("ledger_counts") == EXPECTED_COUNTS, f"ledger_counts mismatch: {index.get('ledger_counts')!r}")
@@ -1240,6 +1264,12 @@ def validate_index(index: dict[str, Any], *, repo_root: Path = ROOT) -> dict[str
     require(gate.get("same_version_same_run_full_acceptance") is False,
             "same_version_same_run_full_acceptance must be false")
 
+    excluded_list = index.get("excluded_non_official_sources", [])
+    require(isinstance(excluded_list, list), "excluded_non_official_sources must be a list")
+    for ex_item in excluded_list:
+        require(isinstance(ex_item, dict) and ex_item.get("imported") is False,
+                f"excluded non-official source must have imported=false: {ex_item!r}")
+
     runs = index.get("runs")
     require(isinstance(runs, list), "runs must be a list")
     run_map: dict[str, dict[str, Any]] = {}
@@ -1253,6 +1283,16 @@ def validate_index(index: dict[str, Any], *, repo_root: Path = ROOT) -> dict[str
         require(is_exact_int(run.get("skipped_total")) and run.get("skipped_total") == 0, "run contains skipped cases")
         require(is_exact_int(run.get("executed_total")) and run.get("executed_total") >= 0, "invalid executed_total")
         require(run.get("channel") in ALLOWED_CHANNELS, f"invalid channel: {run.get('channel')!r}")
+        validate_exact_selected_ids(run.get("selected"), ledger_rows)
+        totals = run.get("totals")
+        require(isinstance(totals, dict) and set(totals.keys()) == set(ALLOWED_OBSERVATION_RESULTS),
+                f"invalid run totals keys: {totals!r}")
+        require(all(is_exact_int(v) and v >= 0 for v in totals.values()),
+                f"invalid run totals values: {totals!r}")
+        require(sum(totals.values()) == EXPECTED_COUNTS["total"],
+                f"run totals sum must equal {EXPECTED_COUNTS['total']}")
+        require(run["executed_total"] == totals["PASS"] + totals["FAIL"],
+                "run executed_total does not match PASS + FAIL totals")
         rid = run.get("run_id")
         require(isinstance(rid, str) and rid not in run_map, f"duplicate or invalid run_id: {rid!r}")
         run_map[rid] = run
@@ -1262,9 +1302,24 @@ def validate_index(index: dict[str, Any], *, repo_root: Path = ROOT) -> dict[str
     expected_shas = sorted({r["product_sha"] for r in runs})
     require(sorted(by_sha.keys()) == expected_shas, "by_product_sha keys do not match runs")
     for psha, bucket in by_sha.items():
+        require(isinstance(bucket, dict), f"{psha}: bucket must be an object")
+        require(bucket.get("product_sha") == psha, f"{psha}: bucket product_sha mismatch")
         require(bucket.get("same_run_complete") is False, f"{psha}: same_run_complete must be false")
         require(bucket.get("can_stitch_runs_for_acceptance") is False,
                 f"{psha}: can_stitch_runs_for_acceptance must be false")
+        expected_runs = [r for r in runs if r["product_sha"] == psha]
+        expected_ids = [r["run_id"] for r in expected_runs]
+        require(bucket.get("run_count") == len(expected_ids), f"{psha}: run_count mismatch")
+        require(bucket.get("run_ids") == expected_ids, f"{psha}: run_ids mismatch")
+        bucket_runs = bucket.get("runs")
+        require(isinstance(bucket_runs, list) and [r.get("run_id") for r in bucket_runs] == expected_ids,
+                f"{psha}: bucket runs list mismatch")
+        for br in bucket_runs:
+            parent_run = run_map[br["run_id"]]
+            require(br.get("tool_sha") == parent_run["tool_sha"], f"{psha}: bucket run tool_sha mismatch")
+            require(br.get("channel") == parent_run["channel"], f"{psha}: bucket run channel mismatch")
+            require(br.get("receipt_sha256") == parent_run["receipt_sha256"], f"{psha}: bucket run digest mismatch")
+            require(br.get("selected") == parent_run["selected"], f"{psha}: bucket run selected mismatch")
 
     cases = index.get("cases")
     require(isinstance(cases, list) and len(cases) == EXPECTED_COUNTS["total"],
@@ -1277,20 +1332,59 @@ def validate_index(index: dict[str, Any], *, repo_root: Path = ROOT) -> dict[str
         require(cid not in seen_ids, f"duplicate case_id in index: {cid}")
         seen_ids.add(cid)
         require(row.get("acceptance_status") == "NOT_RUN", f"{cid}: acceptance_status must be NOT_RUN")
+        expected_entry = ledger_rows[cid]["registered_probe"]["entry"] if ledger_rows[cid]["registered_probe"] else None
+        require(row.get("formal_entry") == expected_entry, f"{cid}: formal_entry mismatch")
+        obs_list = row.get("observations")
+        require(isinstance(obs_list, list), f"{cid}: observations must be a list")
         if ledger_rows[cid]["registered_probe"] is None:
             require(row.get("registered_probe") is None, f"{cid}: unexpected registered_probe")
-            require(row.get("observations") == [], f"{cid}: unmapped case cannot have verified observations")
-        for obs in row.get("observations", []):
+            for obs in obs_list:
+                require(
+                    isinstance(obs, dict)
+                    and obs.get("result") == "BLOCKED"
+                    and is_exact_int(obs.get("executed"))
+                    and obs.get("executed") == 0
+                    and obs.get("run_id") in run_map
+                    and cid in run_map[obs["run_id"]]["selected"],
+                    f"{cid}: unmapped case cannot have non-BLOCKED or forged observations",
+                )
+        seen_obs_runs: set[str] = set()
+        for obs in obs_list:
+            require(isinstance(obs, dict), f"{cid}: observation must be an object")
             require(obs.get("partial_only") is True, f"{cid}: observation must stay partial_only=True")
             require(is_exact_int(obs.get("skipped")) and obs.get("skipped") == 0, f"{cid}: skipped observation rejected")
-            require(obs.get("run_id") in run_map, f"{cid}: observation references unknown run_id {obs.get('run_id')!r}")
-            parent_run = run_map[obs["run_id"]]
+            obs_rid = obs.get("run_id")
+            require(obs_rid in run_map, f"{cid}: observation references unknown run_id {obs_rid!r}")
+            require(obs_rid not in seen_obs_runs, f"{cid}: duplicate observation for run_id {obs_rid!r}")
+            seen_obs_runs.add(obs_rid)
+            parent_run = run_map[obs_rid]
+            require(cid in parent_run["selected"], f"{cid}: observation not selected in run {obs_rid!r}")
             require(obs.get("product_sha") == parent_run["product_sha"], f"{cid}: observation product_sha mismatch")
             require(obs.get("tool_sha") == parent_run["tool_sha"], f"{cid}: observation tool_sha mismatch")
+            require(obs.get("channel") == parent_run["channel"], f"{cid}: observation channel mismatch")
+            require(obs.get("negative") == parent_run["negative"], f"{cid}: observation negative flag mismatch")
             require(obs.get("receipt_sha256") == parent_run["receipt_sha256"], f"{cid}: observation digest mismatch")
+            ev_files = obs.get("evidence_files")
+            require(isinstance(ev_files, dict), f"{cid}: observation evidence_files must be an object")
+            require(all(isinstance(k, str) and bool(k) and isinstance(v, str) and bool(SHA256_RE.fullmatch(v))
+                        for k, v in ev_files.items()),
+                    f"{cid}: observation evidence_files must map names to SHA-256 digests")
             require(obs.get("result") in ALLOWED_OBSERVATION_RESULTS, f"{cid}: invalid observation result")
             if obs["result"] in ("PASS", "FAIL"):
                 require(is_exact_int(obs.get("executed")) and obs["executed"] == 1, f"{cid}: invalid executed count")
+                require(len(ev_files) > 0, f"{cid}: {obs['result']} observation missing evidence_files")
+            if obs["result"] in ("BLOCKED", "NOT_RUN"):
+                require(is_exact_int(obs.get("executed")) and obs["executed"] == 0, f"{cid}: invalid executed count")
+        require(is_exact_int(row.get("executed_count")) and row.get("executed_count") == sum(o["executed"] for o in obs_list),
+                f"{cid}: executed_count mismatch")
+        require(is_exact_int(row.get("skipped_count")) and row.get("skipped_count") == 0,
+                f"{cid}: skipped_count mismatch")
+        require(row.get("observed_product_shas") == sorted({o["product_sha"] for o in obs_list}),
+                f"{cid}: observed_product_shas mismatch")
+        require(row.get("observed_tool_shas") == sorted({o["tool_sha"] for o in obs_list}),
+                f"{cid}: observed_tool_shas mismatch")
+        require(row.get("evidence_locations") == [o["source_ref"] for o in obs_list],
+                f"{cid}: evidence_locations mismatch")
     require(seen_ids == set(ledger_rows.keys()), "index case_id set does not match official 355-row ledger")
 
     return {
@@ -1434,6 +1528,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, help="Output path for coverage-index.json")
     parser.add_argument("--verify-index", type=Path, help="Validate an existing coverage-index.json")
     parser.add_argument("--render-markdown", type=Path, help="Render Markdown tables from an existing coverage-index.json")
+    parser.add_argument("--base-sha", default=None,
+                        help="Optional full 40-char base commit SHA recorded as index_base_sha (defaults to HEAD)")
     parser.add_argument("--operational-acceptance-sha", default=None,
                         help="Optional acceptance SHA (rejected unless single full verified run matches)")
     args = parser.parse_args()
@@ -1464,6 +1560,7 @@ def main() -> int:
         index = build_index(
             receipts,
             excluded_sources=excluded,
+            base_sha=args.base_sha,
             operational_acceptance_sha=args.operational_acceptance_sha,
         )
         validate_index(index)

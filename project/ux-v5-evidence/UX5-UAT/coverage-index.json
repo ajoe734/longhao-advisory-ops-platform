@@ -1,6 +1,6 @@
 {
   "schema": "UX5-COVERAGE-INDEX/1",
-  "generated_at_utc": "2026-12-27T08:04:05Z",
+  "generated_at_utc": "2026-12-27T08:28:18Z",
   "index_tool_path": "tools/ux5-coverage-index/build_index.py",
   "index_base_sha": "423b9079a68d6175e3a73fc34d47acb5d93732ae",
   "design_sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
@@ -2219,6 +2219,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2302,6 +2308,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2385,6 +2397,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2469,6 +2487,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2552,6 +2576,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2635,6 +2665,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2727,6 +2763,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2817,6 +2859,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2907,6 +2955,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -2999,6 +3053,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3089,6 +3149,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3179,6 +3245,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3271,6 +3343,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3361,6 +3439,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3451,6 +3535,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3535,6 +3625,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3618,6 +3714,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3701,6 +3803,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3793,6 +3901,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3883,6 +3997,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -3973,6 +4093,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4065,6 +4191,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4155,6 +4287,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4245,6 +4383,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4329,6 +4473,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4412,6 +4562,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4495,6 +4651,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4587,6 +4749,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4677,6 +4845,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4767,6 +4941,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4859,6 +5039,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -4949,6 +5135,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5039,6 +5231,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5131,6 +5329,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5221,6 +5425,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5311,6 +5521,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5403,6 +5619,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5493,6 +5715,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5583,6 +5811,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5675,6 +5909,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5765,6 +6005,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5855,6 +6101,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -5945,6 +6197,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6029,6 +6287,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6112,6 +6376,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6196,6 +6466,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6279,6 +6555,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6363,6 +6645,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6446,6 +6734,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6530,6 +6824,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6613,6 +6913,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6697,6 +7003,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6780,6 +7092,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6872,6 +7190,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -6962,6 +7286,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7052,6 +7382,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7144,6 +7480,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7234,6 +7576,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7324,6 +7672,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7408,6 +7762,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7491,6 +7851,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7583,6 +7949,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7673,6 +8045,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7757,6 +8135,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7840,6 +8224,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -7924,6 +8314,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8007,6 +8403,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8091,6 +8493,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8174,6 +8582,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8266,6 +8680,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8356,6 +8776,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8446,6 +8872,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8530,6 +8962,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8613,6 +9051,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8696,6 +9140,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8788,6 +9238,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8878,6 +9334,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -8968,6 +9430,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9058,6 +9526,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9150,6 +9624,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9240,6 +9720,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9330,6 +9816,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9422,6 +9914,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9512,6 +10010,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9602,6 +10106,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9694,6 +10204,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9784,6 +10300,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9874,6 +10396,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -9966,6 +10494,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10056,6 +10590,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10146,6 +10686,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10238,6 +10784,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10328,6 +10880,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10418,6 +10976,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10510,6 +11074,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10600,6 +11170,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10690,6 +11266,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10780,6 +11362,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10872,6 +11460,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -10962,6 +11556,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11052,6 +11652,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11142,6 +11748,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11234,6 +11846,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11324,6 +11942,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11414,6 +12038,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11506,6 +12136,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11596,6 +12232,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11686,6 +12328,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11776,6 +12424,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11868,6 +12522,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -11958,6 +12618,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12048,6 +12714,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12138,6 +12810,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12230,6 +12908,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12320,6 +13004,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12410,6 +13100,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12500,6 +13196,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12592,6 +13294,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12682,6 +13390,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12772,6 +13486,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12862,6 +13582,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -12962,6 +13688,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13059,6 +13791,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13156,6 +13894,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13253,6 +13997,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13350,6 +14100,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13442,6 +14198,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13532,6 +14294,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13622,6 +14390,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13712,6 +14486,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13804,6 +14584,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13894,6 +14680,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -13984,6 +14776,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14074,6 +14872,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14166,6 +14970,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14256,6 +15066,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14346,6 +15162,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14436,6 +15258,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14528,6 +15356,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14618,6 +15452,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14708,6 +15548,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14798,6 +15644,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14890,6 +15742,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -14980,6 +15838,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15070,6 +15934,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15160,6 +16030,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15268,6 +16144,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15372,6 +16254,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15476,6 +16364,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15580,6 +16474,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15684,6 +16584,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15788,6 +16694,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15880,6 +16792,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -15970,6 +16888,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16060,6 +16984,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16150,6 +17080,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16242,6 +17178,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16332,6 +17274,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16422,6 +17370,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16512,6 +17466,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16604,6 +17564,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16694,6 +17660,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16784,6 +17756,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16874,6 +17852,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -16974,6 +17958,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17071,6 +18061,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17168,6 +18164,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17265,6 +18267,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17357,6 +18365,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17447,6 +18461,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17537,6 +18557,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17627,6 +18653,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17719,6 +18751,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17809,6 +18847,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17899,6 +18943,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -17989,6 +19039,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18081,6 +19137,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18171,6 +19233,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18261,6 +19329,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18351,6 +19425,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18443,6 +19523,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18533,6 +19619,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18623,6 +19715,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18713,6 +19811,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18813,6 +19917,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -18910,6 +20020,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19007,6 +20123,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19104,6 +20226,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19204,6 +20332,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19301,6 +20435,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19398,6 +20538,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19495,6 +20641,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19579,6 +20731,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19663,6 +20821,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19747,6 +20911,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19832,6 +21002,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -19916,6 +21092,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20000,6 +21182,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20085,6 +21273,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20169,6 +21363,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20253,6 +21453,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20338,6 +21544,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20422,6 +21634,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20506,6 +21724,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20590,6 +21814,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20675,6 +21905,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20759,6 +21995,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20843,6 +22085,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -20928,6 +22176,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21012,6 +22266,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21096,6 +22356,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21189,6 +22455,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21280,6 +22552,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21371,6 +22649,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21462,6 +22746,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21555,6 +22845,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21645,6 +22941,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21735,6 +23037,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21825,6 +23133,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21909,6 +23223,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -21992,6 +23312,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -22075,6 +23401,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -22181,6 +23513,19 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": "/admin/?as=finance-operator#/finance/refunds/:id",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-msedge-52059164556-1/capture"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-refund-chrome-52059164556-1",
@@ -22394,6 +23739,19 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": "/admin/?as=finance-operator#/finance/refunds/:id",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-msedge-52059164556-1/capture"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-refund-chrome-52059164556-1",
@@ -22590,6 +23948,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -22674,6 +24038,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -22757,6 +24127,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -22840,6 +24216,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -22924,6 +24306,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23007,6 +24395,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23090,6 +24484,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23174,6 +24574,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23257,6 +24663,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23340,6 +24752,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23424,6 +24842,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23507,6 +24931,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23590,6 +25020,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23674,6 +25110,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23757,6 +25199,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23840,6 +25288,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -23924,6 +25378,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24007,6 +25467,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24090,6 +25556,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24174,6 +25646,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24257,6 +25735,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24340,6 +25824,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24424,6 +25914,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24507,6 +26003,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24590,6 +26092,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24674,6 +26182,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24757,6 +26271,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24840,6 +26360,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -24924,6 +26450,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25007,6 +26539,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25090,6 +26628,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25174,6 +26718,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25258,6 +26808,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25342,6 +26898,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25427,6 +26989,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25511,6 +27079,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25595,6 +27169,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25680,6 +27260,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25764,6 +27350,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25848,6 +27440,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -25933,6 +27531,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26016,6 +27620,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26099,6 +27709,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26183,6 +27799,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26266,6 +27888,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26349,6 +27977,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26433,6 +28067,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26516,6 +28156,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26599,6 +28245,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26683,6 +28335,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26766,6 +28424,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26849,6 +28513,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -26933,6 +28603,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27016,6 +28692,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27099,6 +28781,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27183,6 +28871,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27266,6 +28960,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27349,6 +29049,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27433,6 +29139,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27516,6 +29228,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27599,6 +29317,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27691,6 +29415,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27781,6 +29511,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27871,6 +29607,12 @@
       },
       "screen_requirements": null,
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -27987,6 +29729,19 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=service-agent#/work",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/pair/positive",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/pair/negative"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-pair-positive",
@@ -28056,7 +29811,7 @@
           "missing_full_11_common_states_and_all_actions_verification",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s00.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s00.1-01 --case S00.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s00-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s00-1-01 --case S00.1 --channel chrome"
       }
     },
     {
@@ -28160,6 +29915,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=cms-operator#/customers/:id",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-diagnostics-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S00.2-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-diagnostics-chrome-52059164556-1",
@@ -28246,7 +30016,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s00.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s00.2-01 --case S00.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s00-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s00-2-01 --case S00.2 --channel chrome"
       }
     },
     {
@@ -28328,6 +30098,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -28345,7 +30121,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s01.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s01.1-01 --case S01.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s01-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s01-1-01 --case S01.1 --channel chrome"
       }
     },
     {
@@ -28427,6 +30203,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -28444,7 +30226,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s01.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s01.2-01 --case S01.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s01-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s01-2-01 --case S01.2 --channel chrome"
       }
     },
     {
@@ -28546,6 +30328,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=product-operator#/catalog",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/catalog",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S02.1-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-catalog",
@@ -28644,7 +30441,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s02.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s02.1-01 --case S02.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s02-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s02-1-01 --case S02.1 --channel chrome"
       }
     },
     {
@@ -28723,6 +30520,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -28740,7 +30543,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s02.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s02.2-01 --case S02.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s02-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s02-2-01 --case S02.2 --channel chrome"
       }
     },
     {
@@ -28842,6 +30645,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=suitability-reviewer#/suitability/assessments/:id",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/matching",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S03.1-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-matching",
@@ -28928,7 +30746,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s03.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s03.1-01 --case S03.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s03-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s03-1-01 --case S03.1 --channel chrome"
       }
     },
     {
@@ -29007,6 +30825,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29024,7 +30848,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s03.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s03.2-01 --case S03.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s03-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s03-2-01 --case S03.2 --channel chrome"
       }
     },
     {
@@ -29107,6 +30931,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29124,7 +30954,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s04.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s04.1-01 --case S04.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s04-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s04-1-01 --case S04.1 --channel chrome"
       }
     },
     {
@@ -29206,6 +31036,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29223,7 +31059,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s04.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s04.2-01 --case S04.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s04-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s04-2-01 --case S04.2 --channel chrome"
       }
     },
     {
@@ -29305,6 +31141,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29322,7 +31164,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s04.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s04.3-01 --case S04.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s04-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s04-3-01 --case S04.3 --channel chrome"
       }
     },
     {
@@ -29402,6 +31244,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29419,7 +31267,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s05.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s05.1-01 --case S05.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s05-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s05-1-01 --case S05.1 --channel chrome"
       }
     },
     {
@@ -29499,6 +31347,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29516,7 +31370,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s05.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s05.2-01 --case S05.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s05-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s05-2-01 --case S05.2 --channel chrome"
       }
     },
     {
@@ -29598,6 +31452,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29615,7 +31475,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s06.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s06.1-01 --case S06.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s06-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s06-1-01 --case S06.1 --channel chrome"
       }
     },
     {
@@ -29696,6 +31556,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29713,7 +31579,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s06.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s06.2-01 --case S06.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s06-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s06-2-01 --case S06.2 --channel chrome"
       }
     },
     {
@@ -29816,6 +31682,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=analyst-signer#/report-versions/:id/sign",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-diagnostics-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S07.1-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-diagnostics-chrome-52059164556-1",
@@ -29890,7 +31771,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s07.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s07.1-01 --case S07.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s07-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s07-1-01 --case S07.1 --channel chrome"
       }
     },
     {
@@ -29976,6 +31857,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -29993,7 +31880,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s07.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s07.2-01 --case S07.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s07-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s07-2-01 --case S07.2 --channel chrome"
       }
     },
     {
@@ -30096,6 +31983,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=service-agent#/publications/synthetic-id",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/delivery",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S08.1-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-delivery",
@@ -30194,7 +32096,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s08.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s08.1-01 --case S08.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s08-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s08-1-01 --case S08.1 --channel chrome"
       }
     },
     {
@@ -30274,6 +32176,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -30291,7 +32199,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s08.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s08.2-01 --case S08.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s08-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s08-2-01 --case S08.2 --channel chrome"
       }
     },
     {
@@ -30394,6 +32302,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=member-b#/entitlements",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/member",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S09.1-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-member",
@@ -30480,7 +32403,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s09.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s09.1-01 --case S09.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s09-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s09-1-01 --case S09.1 --channel chrome"
       }
     },
     {
@@ -30570,6 +32493,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -30587,7 +32516,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s09.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s09.2-01 --case S09.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s09-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s09-2-01 --case S09.2 --channel chrome"
       }
     },
     {
@@ -30667,6 +32596,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -30684,7 +32619,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s10.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s10.1-01 --case S10.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s10-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s10-1-01 --case S10.1 --channel chrome"
       }
     },
     {
@@ -30764,6 +32699,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -30781,7 +32722,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s10.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s10.2-01 --case S10.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s10-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s10-2-01 --case S10.2 --channel chrome"
       }
     },
     {
@@ -30862,6 +32803,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -30879,7 +32826,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s11.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s11.1-01 --case S11.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s11-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s11-1-01 --case S11.1 --channel chrome"
       }
     },
     {
@@ -30965,6 +32912,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -30982,7 +32935,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s11.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s11.2-01 --case S11.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s11-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s11-2-01 --case S11.2 --channel chrome"
       }
     },
     {
@@ -31062,6 +33015,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31079,7 +33038,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s11.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s11.3-01 --case S11.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s11-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s11-3-01 --case S11.3 --channel chrome"
       }
     },
     {
@@ -31168,6 +33127,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31185,7 +33150,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s12.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s12.1-01 --case S12.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s12-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s12-1-01 --case S12.1 --channel chrome"
       }
     },
     {
@@ -31275,6 +33240,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31292,7 +33263,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s12.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s12.2-01 --case S12.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s12-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s12-2-01 --case S12.2 --channel chrome"
       }
     },
     {
@@ -31376,6 +33347,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31393,7 +33370,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s12.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s12.3-01 --case S12.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s12-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s12-3-01 --case S12.3 --channel chrome"
       }
     },
     {
@@ -31482,6 +33459,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31499,7 +33482,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s12.4 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s12.4-01 --case S12.4 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s12-4 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s12-4-01 --case S12.4 --channel chrome"
       }
     },
     {
@@ -31580,6 +33563,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31597,7 +33586,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s13.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s13.1-01 --case S13.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s13-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s13-1-01 --case S13.1 --channel chrome"
       }
     },
     {
@@ -31678,6 +33667,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31695,7 +33690,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s13.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s13.2-01 --case S13.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s13-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s13-2-01 --case S13.2 --channel chrome"
       }
     },
     {
@@ -31781,6 +33776,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31798,7 +33799,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s13.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s13.3-01 --case S13.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s13-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s13-3-01 --case S13.3 --channel chrome"
       }
     },
     {
@@ -31884,6 +33885,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -31901,7 +33908,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s14.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s14.1-01 --case S14.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s14-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s14-1-01 --case S14.1 --channel chrome"
       }
     },
     {
@@ -31922,28 +33929,26 @@
         "partial_only": true
       },
       "verified_assertions": [
-        "1280/1440/1600x900 service-agent reads support queue, opens v2/v3 cases across work and history tabs via Enter",
-        "Reload retains v3 route and refreshes case details with strong ETag; accepted remains unconfirmed delivery",
-        "Switch to sales receives 403 forbidden across queue and case tabs with cleared view"
+        "1280/1440/1600x900 read-only probe (4a331bb4, f4e9c65b, 423b9079): service-agent reads support queue, opens v2/v3 cases across work and history tabs via Enter, reloads v3 route with strong ETag, and sales receives 403 forbidden with cleared view",
+        "1440px service_flow (f4e9c65b onward; tightened in 423b9079 with SERVICE_PATHS, version, and timezone checks): 26 UI stage screenshots covering schedule/case/close/reopen/activity states",
+        "service_flow verifies 13 SERVICE_WRITES including update_annual_review idempotent replay, 412 stale-version conflict on save_case_progress, fulfillment time correction, resolve/reopen, activity attendance, and 4 injected network faults (SERVICE_FAULTS)"
       ],
       "side_effect_controls": [
-        "write_requests == 0, external_requests == 0 (for read-only probe)",
-        "M13 store unchanged aside from expected successful read audits",
-        "platform counters unchanged"
+        "Read-only 3-width phase: write_requests == 0, external_requests == 0; M13 store unchanged aside from expected successful read audits; platform counters unchanged",
+        "1440px service_flow phase (f4e9c65b onward): external_requests == 0; update_annual_review replay does not duplicate write or prompt again; 412 stale conflict on save_case_progress preserves prior state"
       ],
       "side_effect_verification": {
         "status": "partial_probe_controls_defined",
         "controls": [
-          "write_requests == 0, external_requests == 0 (for read-only probe)",
-          "M13 store unchanged aside from expected successful read audits",
-          "platform counters unchanged"
+          "Read-only 3-width phase: write_requests == 0, external_requests == 0; M13 store unchanged aside from expected successful read audits; platform counters unchanged",
+          "1440px service_flow phase (f4e9c65b onward): external_requests == 0; update_annual_review replay does not duplicate write or prompt again; 412 stale conflict on save_case_progress preserves prior state"
         ],
         "full_acceptance_verified": false
       },
       "unverified_scope": [
-        "S14.1/S14.3 full modes, UC-14-A..E complete lifecycle and cross-department handoff",
+        "Full 3-width (1280/1440/1600) coverage of S14.1/S14.3 modes, all 11 common states, and complete UC-14-A..E cross-department lifecycle",
         "Service fulfillment/cost rate approval and real customer messaging",
-        "Note: later tool_sha revisions (e.g. 423b9079/#652) extend service_evidence with SERVICE_FLOW checks; each receipt is bound to its own tool_sha"
+        "Each receipt is bound to its own tool_sha: 4a331bb4 covers read-only 3-width probe only; f4e9c65b adds 1440px service_flow; 423b9079 tightens SERVICE_PATHS/version/timezone checks"
       ],
       "flow_detail": null,
       "screen_requirements": {
@@ -32010,6 +34015,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=service-agent#/support",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/service",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S14.2-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-service",
@@ -32128,7 +34148,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s14.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s14.2-01 --case S14.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s14-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s14-2-01 --case S14.2 --channel chrome"
       }
     },
     {
@@ -32214,6 +34234,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -32231,7 +34257,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s14.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s14.3-01 --case S14.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s14-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s14-3-01 --case S14.3 --channel chrome"
       }
     },
     {
@@ -32335,6 +34361,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=finance-operator#/finance/reconciliation",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-diagnostics-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S15.1-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-diagnostics-chrome-52059164556-1",
@@ -32428,7 +34469,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15.1-01 --case S15.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15-1-01 --case S15.1 --channel chrome"
       }
     },
     {
@@ -32532,6 +34573,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=finance-operator#/finance/revenue",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-diagnostics-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S15.2-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-diagnostics-chrome-52059164556-1",
@@ -32625,7 +34681,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15.2-01 --case S15.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15-2-01 --case S15.2 --channel chrome"
       }
     },
     {
@@ -32711,6 +34767,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -32729,7 +34791,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15.3-01 --case S15.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15-3-01 --case S15.3 --channel chrome"
       }
     },
     {
@@ -32814,6 +34876,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -32832,7 +34900,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15.4 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15.4-01 --case S15.4 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15-4 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15-4-01 --case S15.4 --channel chrome"
       }
     },
     {
@@ -32917,6 +34985,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -32935,7 +35009,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15.5 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15.5-01 --case S15.5 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s15-5 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s15-5-01 --case S15.5 --channel chrome"
       }
     },
     {
@@ -33022,6 +35096,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -33039,7 +35119,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s16.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s16.1-01 --case S16.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s16-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s16-1-01 --case S16.1 --channel chrome"
       }
     },
     {
@@ -33148,6 +35228,20 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=finance-operator#/finance/refunds/:id",
+      "executed_count": 3,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/refund",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-msedge-52059164556-1/capture"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-refund",
@@ -33269,7 +35363,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s16.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s16.2-01 --case S16.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s16-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s16-2-01 --case S16.2 --channel chrome"
       }
     },
     {
@@ -33349,6 +35443,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -33366,7 +35466,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s16.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s16.3-01 --case S16.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s16-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s16-3-01 --case S16.3 --channel chrome"
       }
     },
     {
@@ -33446,6 +35546,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -33463,7 +35569,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s17.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s17.1-01 --case S17.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s17-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s17-1-01 --case S17.1 --channel chrome"
       }
     },
     {
@@ -33543,6 +35649,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -33560,7 +35672,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s17.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s17.2-01 --case S17.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s17-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s17-2-01 --case S17.2 --channel chrome"
       }
     },
     {
@@ -33667,6 +35779,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=aml-officer#/aml/cases/:id",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-diagnostics-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S17.3-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-diagnostics-chrome-52059164556-1",
@@ -33753,7 +35880,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s17.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s17.3-01 --case S17.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s17-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s17-3-01 --case S17.3 --channel chrome"
       }
     },
     {
@@ -33837,6 +35964,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -33854,7 +35987,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s18.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s18.1-01 --case S18.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s18-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s18-1-01 --case S18.1 --channel chrome"
       }
     },
     {
@@ -33933,6 +36066,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -33950,7 +36089,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s18.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s18.2-01 --case S18.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s18-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s18-2-01 --case S18.2 --channel chrome"
       }
     },
     {
@@ -34049,6 +36188,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=compliance-reviewer#/compliance",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-diagnostics-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S18.3-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-diagnostics-chrome-52059164556-1",
@@ -34135,7 +36289,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s18.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s18.3-01 --case S18.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s18-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s18-3-01 --case S18.3 --channel chrome"
       }
     },
     {
@@ -34237,6 +36391,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=hr-supervisor#/admin/access",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/people",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S19.1-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-people",
@@ -34329,7 +36498,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s19.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s19.1-01 --case S19.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s19-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s19-1-01 --case S19.1 --channel chrome"
       }
     },
     {
@@ -34407,6 +36576,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -34424,7 +36599,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s19.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s19.2-01 --case S19.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s19-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s19-2-01 --case S19.2 --channel chrome"
       }
     },
     {
@@ -34508,6 +36683,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -34525,7 +36706,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s19.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s19.3-01 --case S19.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s19-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s19-3-01 --case S19.3 --channel chrome"
       }
     },
     {
@@ -34624,6 +36805,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=internal-auditor#/audit/evidence",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/audit",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S20.1-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-audit",
@@ -34699,7 +36895,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s20.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s20.1-01 --case S20.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s20-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s20-1-01 --case S20.1 --channel chrome"
       }
     },
     {
@@ -34777,6 +36973,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -34795,7 +36997,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s20.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s20.2-01 --case S20.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s20-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s20-2-01 --case S20.2 --channel chrome"
       }
     },
     {
@@ -34878,6 +37080,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -34896,7 +37104,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s20.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s20.3-01 --case S20.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s20-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s20-3-01 --case S20.3 --channel chrome"
       }
     },
     {
@@ -34980,6 +37188,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -34997,7 +37211,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s21.1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s21.1-01 --case S21.1 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s21-1 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s21-1-01 --case S21.1 --channel chrome"
       }
     },
     {
@@ -35102,6 +37316,20 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=finance-operator#/operations/jobs",
+      "executed_count": 3,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/pair/recovery",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-msedge-52059164556-1/capture"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-pair-recovery",
@@ -35241,7 +37469,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s21.2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s21.2-01 --case S21.2 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s21-2 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s21-2-01 --case S21.2 --channel chrome"
       }
     },
     {
@@ -35325,6 +37553,12 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -35342,7 +37576,7 @@
           "missing_chrome_3width_observation",
           "missing_msedge_3width_observation"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s21.3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s21.3-01 --case S21.3 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s21-3 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s21-3-01 --case S21.3 --channel chrome"
       }
     },
     {
@@ -35446,6 +37680,21 @@
         ]
       },
       "journey_detail": null,
+      "formal_entry": "/admin/?as=finance-operator#/crm/funnel",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "4a331bb430843fbc0e629914972c15072fe8a8a7",
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-uat-52059164556-1/analytics",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/51761435621/artifacts/ux5-uat-edge-S21.4-51761435621-1/evidence"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-analytics",
@@ -35536,7 +37785,7 @@
           "missing_same_integrated_sha_same_run_full_acceptance",
           "missing_full_11_common_states_and_all_actions_verification"
         ],
-        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s21.4 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s21.4-01 --case S21.4 --channel chrome"
+        "reproducible_command": "python3 tests/e2e/ux5_uat/run.py artifacts/ux5-s21-4 --product-sha <INTEGRATED_DEV_SHA> --tool-sha <INTEGRATED_DEV_SHA> --run-id ux5-s21-4-01 --case S21.4 --channel chrome"
       }
     },
     {
@@ -35585,6 +37834,12 @@
           "UX5-UAT-PREP"
         ]
       },
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -35661,6 +37916,12 @@
           "UX5-UAT-PREP"
         ]
       },
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -35739,6 +38000,12 @@
           "UX5-UAT-PREP"
         ]
       },
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -35813,6 +38080,12 @@
           "UX5-UAT-PREP"
         ]
       },
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -35902,6 +38175,19 @@
           "UX5-UAT-PREP"
         ]
       },
+      "formal_entry": "/admin/?as=finance-operator#/finance/refunds/:id",
+      "executed_count": 2,
+      "skipped_count": 0,
+      "observed_product_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "observed_tool_shas": [
+        "f4e9c65b9276114610fdd530649828cb6e0994ac"
+      ],
+      "evidence_locations": [
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-chrome-52059164556-1/capture",
+        "gh-actions://ajoe734/longhao-advisory-ops-platform/runs/52059164556/artifacts/ux5-refund-msedge-52059164556-1/capture"
+      ],
       "observations": [
         {
           "label": "ci-52059164556-ux5-refund-chrome-52059164556-1",
@@ -36088,6 +38374,12 @@
           "UX5-UAT-PREP"
         ]
       },
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {
@@ -36175,6 +38467,12 @@
           "UX5-UAT-PREP"
         ]
       },
+      "formal_entry": null,
+      "executed_count": 0,
+      "skipped_count": 0,
+      "observed_product_shas": [],
+      "observed_tool_shas": [],
+      "evidence_locations": [],
       "observations": [],
       "acceptance_status": "NOT_RUN",
       "gap": {

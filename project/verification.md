@@ -62,7 +62,7 @@
 
 ## UX5 全範圍證據索引與驗收缺口對照（UX5-UAT-DEV-24）
 
-基準 `dev`：`423b9079a68d6175e3a73fc34d47acb5d93732ae`（PR #650 合併版）。設計原稿固定：`e6860703a5c3fa1743d0031928b95c8d03653df6`。本節由 [tools/ux5-coverage-index/build_index.py](../tools/ux5-coverage-index/build_index.py) 與 [coverage-index.json](ux-v5-evidence/UX5-UAT/coverage-index.json) 確定性產生，接回母卡 [UX5-UAT](ux-v5-workpackets/UX5-UAT.md)（W01–W05）。
+基準 `dev`：`423b9079a68d6175e3a73fc34d47acb5d93732ae`（PR #650 合併版；另核最新 `origin/dev` 為 `4723f80c3efa1f89bf23beaeefb47e339814cb12`，含 `#654 UX5-CATALOG` 與 `#647 UX5-AUDIT-DEV-22` 獨立 `tools/ux5-audit-browser/` schema，均未更動 `tests/e2e/ux5_uat/receipt.py` 或新增同範圍覆蓋率索引）。設計原稿固定：`e6860703a5c3fa1743d0031928b95c8d03653df6`。本節由 [tools/ux5-coverage-index/build_index.py](../tools/ux5-coverage-index/build_index.py) 與 [coverage-index.json](ux-v5-evidence/UX5-UAT/coverage-index.json) 確定性產生，接回母卡 [UX5-UAT](ux-v5-workpackets/UX5-UAT.md)（W01–W05）。
 
 ### 四方分離狀態總覽
 
@@ -297,14 +297,14 @@
 | 控制面向 | 目前可由官方 `receipt.py` 核實的局部原件 | 副作用計數斷言 | 尚未覆蓋的正式入口／缺口 |
 | --- | --- | --- | --- |
 | **結果未知查原筆** | `S16.2`（`refund_evidence`）、`S21.2`（`recovery_evidence`） | `submit_calls 1 -> 1`、`write_requests == 0`、`external_requests == 0` | 簽署、付款、權益同步與網站通知之 UI 跨重啟查原筆（`E2E-07`） |
-| **重送／重播冪等** | `UX5-UC-16-C-N01`、`UX5-UC-16-C-E01`、`E2E-05`（`validate_settlement`） | 首次回調 `journals +1, outbox +1`；重播 `duplicate` 新增 0 筆分錄與 0 筆 outbox；追調重播回同一 ID | 多契約、預收未賺收入、稅額與拒付抵扣之完整帳務鏈 |
-| **版本衝突（If-Match／412）** | `S03.1`（`matching_evidence`）、`validate_return`（`UX5-UC-16-C-N01`） | 過期 If-Match 回 `412 stale_version`，保留原狀態且不產生重複簽署／出款／交付／開通 | 其餘 43 個無探測畫面與 UI 版次差異比較草稿保留 |
+| **重送／重播冪等** | `UX5-UC-16-C-N01`、`UX5-UC-16-C-E01`、`E2E-05`（`validate_settlement`）、`S14.2` at `f4e9c65b` Chrome（`service_evidence` + `service_flow`） | 首次回調 `journals +1, outbox +1`；重播 `duplicate` 新增 0 筆分錄與 0 筆 outbox；追調重播回同一 ID；`S14.2` `service_flow` 驗證 `update_annual_review` 冪等重播不重複寫入、`external_requests == 0` | 多契約、預收未賺收入、稅額與拒付抵扣之完整帳務鏈；`S14.2` 僅 `f4e9c65b` Chrome 含 1440px `service_flow`（`4a331bb4` Edge 為唯讀 3 寬） |
+| **版本衝突（If-Match／412）** | `S03.1`（`matching_evidence`）、`validate_return`（`UX5-UC-16-C-N01`）、`S14.2` at `f4e9c65b` Chrome（`service_evidence` + `service_flow`） | 過期 If-Match 回 `412 stale_version`，保留原狀態且不產生重複簽署／出款／交付／開通；`S14.2` `service_flow` 驗證 `save_case_progress` 版本衝突回 `412` 並保留原狀態 | 其餘 43 個無探測畫面與 UI 版次差異比較草稿保留 |
 | **權限不足與租戶隔離（403／404）** | `S00.2`、`S02.1`、`S03.1`、`S08.1`、`S09.1`、`S14.2`、`S15.1`、`S15.2`、`S16.2`、`S17.3`、`S18.3`、`S19.1`、`S21.4` | 未授權角色回 403 且畫面清除資料；跨租戶回 404；讀取路徑無新增寫入 | 完整匯出／下載隔離、離職撤權即時生效與其他 43 個畫面 |
 
 ### 7. 平行分工與母卡保留邊界
 
 - **`UX5-LEDGER`**：財務產品與共享整合測資修正（`S15.*`、`UC-15-*`）。
-- **`UX5-AUDIT-DEV-22`**：UC-20 固定產品版（`230d4d6cb833e9ed94761f77fda6626f56f34b09`）雙瀏覽器十二列收證（`S20.*`、`UC-20-*`）。
+- **`UX5-AUDIT-DEV-22`**：UC-20 固定產品版（`230d4d6cb833e9ed94761f77fda6626f56f34b09`）雙瀏覽器十二列收證（`S20.*`、`UC-20-*`；`#647` 已併入 `origin/dev` `4723f80c`，使用獨立 `tools/ux5-audit-browser/` schema，不覆蓋 `tests/e2e/ux5_uat/receipt.py`）。
 - **`UX5-UAT`**：保留原卡 23 項 `depends_on` 與兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）。
 - **已排除來源**：`.artifacts/ux5-profile-dev-14-590-1227/51880396998-1/receipt.json` 實測回報 `unsupported or non-official receipt schema: 'UX5-Profile-Windows/1'`，未匯入；PR #650 / run `52059164556` 之 workflow 綠燈、pytest 與 Node/DOM 總數不換算為產品通過；先前 DEV-23 run `51757558363` 的 `S20.1` 關閉逾時（exit 2、`BLOCKED`）保留獨立，不與 `51761435621` 拼接。
 
@@ -312,9 +312,9 @@
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| 逐項輸出 89 正常、199 例外、60 畫面、7 E2E（共 355 列） | `tools/ux5-coverage-index/build_index.py::load_ledger` 沿用 `tests/e2e/ux5_uat/receipt.py::ledger` | 新增工具；355 列（89/199/60/7）完整輸出並通過 `--verify-index` | `build_index.py --verify-index project/ux-v5-evidence/UX5-UAT/coverage-index.json`，exit 0 | 335 列尚無官方註冊探測，維持 `NOT_RUN` |
-| 完整 SHA、工具版本、入口、斷言、原件與實跑／略過數 | `build_index.py::PROBE_ASSERTION_SPECS` 與 `verify_and_import_receipt` | 29 筆真實 CI 收據（`f4e9c65b` 15 筆 + `4a331bb4` 14 筆）各於對應 `tool_sha` 暫存 checkout 實跑 `receipt.py` 驗證通過 | `build_index.py --manifest ... --output project/ux-v5-evidence/UX5-UAT/coverage-index.json`，exit 0 | 皆為合成資料局部探測，不含真供應商與 DB 持久層 |
-| 負向拒絕（缺列／重複／錯 SHA／改摘要／截短 ID／前綴混淆／略過／缺原件／混輪／假 PASS／非官方 schema） | `tools/ux5-coverage-index/test_index.py` | 實跑全部負向案例均拒絕（另實測本地 `UX5-Profile-Windows/1` 收據遭拒） | `pytest -q tools/ux5-coverage-index/test_index.py --tb=short`（38 passed, 0 failed, 0 skipped, exit 0） | 完整 CI 與 Codex 獨審待候選流程完成 |
+| 逐項輸出 89 正常、199 例外、60 畫面、7 E2E（共 355 列） | `tools/ux5-coverage-index/build_index.py::load_ledger` 沿用 `tests/e2e/ux5_uat/receipt.py::ledger` | 新增工具；355 列（89/199/60/7）完整輸出並含案例級 `formal_entry`/`executed_count`/`skipped_count`/`observed_*_shas`/`evidence_locations` 與符合 `RUN_ID_RE` 之 `reproducible_command` | `build_index.py --verify-index project/ux-v5-evidence/UX5-UAT/coverage-index.json`，exit 0；`scripts/validate_docs.py` PASS | 335 列尚無官方註冊探測，維持 `NOT_RUN` |
+| 完整 SHA、工具版本、入口、斷言、原件與實跑／略過數 | `build_index.py::PROBE_ASSERTION_SPECS`（含 `S14.2` 3 寬唯讀與 1440px `service_flow` 26 截圖／13 寫入／4 故障注入）與 `verify_and_import_receipt` | 29 筆真實 CI 收據（`f4e9c65b` 15 筆 + `4a331bb4` 14 筆）重新下載並於對應 `tool_sha` 暫存 checkout 實跑 `receipt.py` 驗證通過 | `build_index.py --manifest ... --base-sha 423b9079a68d6175e3a73fc34d47acb5d93732ae --output project/ux-v5-evidence/UX5-UAT/coverage-index.json`，exit 0 | 皆為合成資料局部探測，不含真供應商與 DB 持久層 |
+| 負向拒絕（缺列／重複／錯 SHA／改摘要／截短 ID／前綴混淆／略過／缺原件／混輪／跨案掛接／假 PASS／非官方 schema） | `tools/ux5-coverage-index/test_index.py` 與強化後之 `_validate_receipt_prechecks`／`validate_index` | 實跑全部正向與負向案例（含 `by_product_sha` 跨版拼接、跨案掛接、空白 `evidence_files`、`skipped_counted_as_pass`、`NOT_RUN` 誤計 `executed=1`、合法未映射 `BLOCKED` 收據與 CLI `--base-sha`/`--verify-index`/`--render-markdown`） | `pytest -q tools/ux5-coverage-index/test_index.py --tb=short`（45 passed, 0 failed, 0 skipped, exit 0） | 完整 CI 與 Codex 獨審待候選流程完成 |
 | 不同版本與輪次分離、不可拼成同版驗收 | `build_index.py::evaluate_same_version_acceptance`、`by_product_sha` | `f4e9c65b` 與 `4a331bb4` 分列，`same_run_complete=false`、`can_stitch_runs_for_acceptance=false` | `coverage-index.json` 與本節 §1 | 同版同輪 355 列完整驗收須等母卡前置全部收斂 |
 | 保留母卡相依與正式驗收、缺件指派責任卡 | `build_index.py::load_parent_dependencies`、`delegated_cards_for` | 23 項 `depends_on` 完整保留，`operational_acceptance_sha=null`、`ux_v5_acceptance_report=null` | `coverage-index.json` 與本節 §3–§7 | 不代行母卡外部驗收、不關原卡 |
 | 同版必要 CI 與 Codex 獨立審查 | 候選分支 `antigravity2/ux5-uat-dev-24` | 待 PR 建立與交接 | 待 GitHub Actions 與 Codex 獨審紀錄 | 尚未合併 |

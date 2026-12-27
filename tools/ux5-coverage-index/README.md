@@ -20,9 +20,10 @@
 ```bash
 VENV_PY=.venv/bin/python
 
-# 1. 從 manifest 匯入真實可讀原件並產生 coverage-index.json
+# 1. 從 manifest 匯入真實可讀原件並產生 coverage-index.json（可選擇以 --base-sha 固定基準 commit）
 "$VENV_PY" tools/ux5-coverage-index/build_index.py \
   --manifest path/to/evidence-manifest.json \
+  --base-sha 423b9079a68d6175e3a73fc34d47acb5d93732ae \
   --output project/ux-v5-evidence/UX5-UAT/coverage-index.json
 
 # 2. 驗證已保存之 coverage-index.json（不變量、355 列完整性、防混版／防假 PASS）
@@ -69,6 +70,9 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: \
 ```
 
 - `source_ref` 必須可攜，禁止保存本機 `/home/...` 使用者目錄路徑。
+- `--base-sha` 可指定完整 40 碼小寫基準 commit SHA 寫入 `index_base_sha`（預設 `HEAD`），避免重建索引時混入任務分支的中間 commit SHA。
+- 355 筆案例皆明列 `formal_entry`、`executed_count`、`skipped_count`、`observed_product_shas`、`observed_tool_shas` 與 `evidence_locations`；未映射案例允許登錄官方 `receipt.py` 核實的 `BLOCKED`（`executed=0`），但任何 `PASS`／`FAIL` 或偽造觀測一律拒絕。
+- 可重現命令（`reproducible_command`）會將案例 ID 的 `.` 轉為 `-`（例如 `S00.1` → `--run-id ux5-s00-1-01`），符合 `receipt.py` 的 `RUN_ID_RE` 規範。
 - 歷史 `tool_sha`（如 `f4e9c65b...` 與 `4a331bb4...`）一律在暫存 worktree checkout 執行 `receipt.py`，不會切換活躍工作樹 HEAD。
 
 ## 強制拒絕條件（負向邊界）
