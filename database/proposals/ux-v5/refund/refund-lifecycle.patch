@@ -516,7 +516,7 @@ index 68c7e7bd7d2ec8d52aaf87bdc5b01bf1aec47c85..a55c88699b17010b8debc593b1af388b
              source = DEFAULT_SOURCES.get(status.module_id)
              if (status.status == "loaded" and source is not None
 diff --git a/apps/api/src/longhao_platform/synthetic_projections.py b/apps/api/src/longhao_platform/synthetic_projections.py
-index da5d1b47cbab0cc27c434f819b220dd5c058e947..7ef697dab8fda23a252e2f29baf401d5f38c42bf 100644
+index da5d1b47cbab0cc27c434f819b220dd5c058e947..f284ff9e1db0e908d5bf80706ea81a6f28b509a9 100644
 --- a/apps/api/src/longhao_platform/synthetic_projections.py
 +++ b/apps/api/src/longhao_platform/synthetic_projections.py
 @@ -394,7 +394,7 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
@@ -528,33 +528,44 @@ index da5d1b47cbab0cc27c434f819b220dd5c058e947..7ef697dab8fda23a252e2f29baf401d5
 
      commission_basis = world.service("M12", "revenue")
      if commission_basis is not None:
-@@ -413,16 +413,28 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
+@@ -413,16 +413,41 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
          return
      def fully_returned(state):
          payment = state.payments.get((world.tenant_id, refund.original_payment_id))
 -        if payment is not None and refunded_on_payment(state, payment) >= payment.amount:
 -            return payment
 -        return None
--
++        if payment is None or refunded_on_payment(state, payment) < payment.amount:
++            return None
+
 -    payment = _read(world, "M14", fully_returned)
 -    if (payment is not None and payment.application_id
 -            and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id):
 -        payments.set_condition(world.tenant_id, payment.application_id, None)
 -    if payment is not None:
 -        payments.clear_periods(world.tenant_id, payment.id)
-+        if payment is None or refunded_on_payment(state, payment) < payment.amount:
-+            return None
-+        # A different receipt may have lost a dispute since service was activated.
++        def needs_replacement(ref: str | None) -> bool:
++            current = state.payments.get((world.tenant_id, ref)) if ref else None
++            if current is None or current.invoice_id != payment.invoice_id:
++                return False
++            return (current.id == payment.id or capture_rank(current) is None
++                    or refunded_on_payment(state, current) >= current.amount)
++
 +        linked = payment.application_id and payments.condition_ref(world.tenant_id, payment.application_id)
-+        current = state.payments.get((world.tenant_id, linked)) if linked else None
-+        rebind = linked == payment.id or (current is not None and (
-+            capture_rank(current) is None or refunded_on_payment(state, current) >= current.amount))
-+        return payment, rebind, retained_invoice_payment(state, refund) if rebind else None
++        rebind = needs_replacement(linked)
++        # Renewal lines were validated on receipt. Only transfer existing bindings:
++        # a pending dispute preserves service but cannot activate a new period.
++        invoice = state.invoices.get((world.tenant_id, payment.invoice_id))
++        periods = [line.contract_service_id for line in invoice.lines
++                   if needs_replacement(payments.period_ref(world.tenant_id, line.contract_service_id))] if invoice else []
++        if not rebind and not periods:
++            return None
++        return payment, rebind, periods, retained_invoice_payment(state, refund)
 +
 +    returned = _read(world, "M14", fully_returned)
 +    if returned is None:
 +        return
-+    payment, rebind, retained = returned
++    payment, rebind, periods, retained = returned
 +    if payment.application_id and rebind:
 +        replacement = None
 +        subscriptions = world.service("M02", "subscriptions")
@@ -563,11 +574,12 @@ index da5d1b47cbab0cc27c434f819b220dd5c058e947..7ef697dab8fda23a252e2f29baf401d5
 +                    world.tenant_id, payment.application_id, retained.id, preserving_service=True))):
 +            replacement = retained.id
 +        payments.set_condition(world.tenant_id, payment.application_id, replacement)
-+    payments.clear_periods(world.tenant_id, payment.id)
++    for service_id in periods:
++        payments.set_period(world.tenant_id, service_id, retained.id if retained else None)
 
 
  # ------------------------------------------------- research -> publication
-@@ -920,6 +932,38 @@ class _CatalogMatchingInputs:
+@@ -920,6 +945,38 @@ class _CatalogMatchingInputs:
          return replace(inputs, listings=tuple(updated(item) for item in inputs.listings))
 
 
@@ -781,6 +793,32 @@ index 17d4fcda94b7cd60e736f9484540f5f21b1754ed..36678e6fe6944ae083ac38af35943393
                  checked_at=checked_at,
                  version_changed=version_changed,
                  policy_status="TBD",
+diff --git a/apps/api/src/modules/contracts_entitlements/ports.py b/apps/api/src/modules/contracts_entitlements/ports.py
+index 86f96c6b7178fdca13a6417dc371771387545a9e..f25e55941e97bbb5c2b1aa8f6e6b37f918d53a62 100644
+--- a/apps/api/src/modules/contracts_entitlements/ports.py
++++ b/apps/api/src/modules/contracts_entitlements/ports.py
+@@ -261,15 +261,16 @@ class FakePaymentDirectory:
+     def received_refs(self, tenant_id: str, application_id: str) -> tuple[str, ...]:
+         return self._received.get((tenant_id, application_id), ())
+
+-    def set_period(self, tenant_id: str, contract_service_id: str, payment_id: str) -> None:
+-        self._periods[(tenant_id, contract_service_id)] = payment_id
++    def set_period(self, tenant_id: str, contract_service_id: str, payment_id: str | None) -> None:
++        key = (tenant_id, contract_service_id)
++        if payment_id is None:
++            self._periods.pop(key, None)
++        else:
++            self._periods[key] = payment_id
+
+     def period_ref(self, tenant_id: str, contract_service_id: str) -> str | None:
+         return self._periods.get((tenant_id, contract_service_id))
+
+-    def clear_periods(self, tenant_id: str, payment_id: str) -> None:
+-        self._periods = {key: ref for key, ref in self._periods.items() if key[0] != tenant_id or ref != payment_id}
+-
+     def required(self, tenant_id: str, payment_condition_version: str) -> bool:
+         return (tenant_id, payment_condition_version) not in self.not_required
+
 diff --git a/apps/api/src/modules/contracts_entitlements/service.py b/apps/api/src/modules/contracts_entitlements/service.py
 index f19d2a18b611e799d892bd14c931be3d67b61473..ed919a811071c83c3b03dadcd7febc3a613221bc 100644
 --- a/apps/api/src/modules/contracts_entitlements/service.py
@@ -3706,6 +3744,117 @@ index 0000000000000000000000000000000000000000..19182981ada5b531e7c31bf019821875
 +    assert datetime.fromisoformat(supplement["reply_due_at"]) == datetime.fromisoformat(body["reply_due_at"])
 +    assert desk.notify(payment, "disputed", body=body)[1].body["status"] == "duplicate"
 +    assert disputes(desk) == [case]
+diff --git a/tests/modules/refund/test_rev7b9_regression.py b/tests/modules/refund/test_rev7b9_regression.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c80c3029e75edffe3215d0a986e42eb02e51067
+--- /dev/null
++++ b/tests/modules/refund/test_rev7b9_regression.py
+@@ -0,0 +1,105 @@
++"""UC-16 renewal regressions from review 7b9e1792."""
++from datetime import timedelta
++
++import pytest
++from tests.modules.refund.test_rev682_regression import TAX, lose, pay
++from tests.modules.refund.test_ux5_refund_subflow_behavior import (  # noqa: F401
++    MAKER, TAX_CODE, TAX_MAPPING_VERSION, advance_clock, desk, harness, iso, money, tax_split)
++
++
++def renewal(desk, deal, charges=1):
++    rows = [r for r in desk.harness.m02_state().contract_services.values() if r.contract_id == deal["contract_id"]]
++    [first] = rows
++    desk.call("contract-operator", "POST", f"/contracts/{deal['contract_id']}/amendments", {
++        "amendment_type": "renewal", "new_package_version_id": desk.harness.model_package_id,
++        "service_selections": [first.features_snapshot], "effective_at": iso(first.ends_at)},
++        etag=desk.contract(deal).etag, expect=(201,))
++    nxt = next(r for r in desk.harness.m02_state().contract_services.values()
++               if r.contract_id == deal["contract_id"] and r.predecessor_service_id)
++    untaxed, tax = tax_split("1200.00")
++    inv = desk.call(MAKER, "POST", "/finance/invoices", {
++        "customer_id": deal["customer_id"], "contract_id": deal["contract_id"], "invoice_type": "service",
++        "invoice_date": desk.now.date().isoformat(), "due_date": (desk.now + timedelta(days=14)).date().isoformat(),
++        "lines": [{"contract_service_id": nxt.id, "service_code": nxt.service_code,
++                   "service_period_start": iso(nxt.starts_at)[:10], "service_period_end": iso(nxt.ends_at)[:10], "quantity": 1,
++                   "untaxed_service_amount": money(untaxed), "tax_amount": money(tax),
++                   "tax_code": TAX_CODE, "tax_mapping_version": TAX_MAPPING_VERSION}]}).body
++    pays = [desk.call(MAKER, "POST", "/finance/payment-intents", {
++        "application_id": deal["application_id"], "invoice_id": inv["id"], "amount": money(1200),
++        "method": "card", "return_route": "application_progress"}).body["id"] for _ in range(charges)]
++    for row in pays:
++        assert desk.notify(row, "paid")[1].body["status"] == "accepted"
++    return {**deal, "invoice_id": inv["id"], "invoice_line_id": inv["lines"][0]["invoice_line_id"], "payments": pays, "payment_id": pays[0]}, first, nxt
++
++
++def seen(desk, deal, first, nxt):
++    port, t = desk.world.service("M02", "payments"), desk.world.tenant_id
++    ent = {r.contract_service_id: r.status for r in desk.harness.m02_state().entitlements.values() if r.contract_id == deal["contract_id"]}
++    return ent.get(first.id), port.condition_ref(t, deal["application_id"]), ent.get(nxt.id), port.period_ref(t, nxt.id)
++
++
++@pytest.mark.parametrize("lost", [False, True])
++def test_t1_refunding_a_renewal_leaves_the_first_period(desk, lost):
++    deal = desk.second()
++    ren, first, nxt = renewal(desk, deal)
++    if lost:
++        lose(desk, deal["payment_id"])
++    before = seen(desk, deal, first, nxt)
++    pay(desk, ren, ren["payment_id"], 1200, "n1", tax=TAX)
++    after = seen(desk, deal, first, nxt)
++    assert after[:2] == before[:2] == ("active", deal["payment_id"])
++
++
++def test_t1_first_period_still_has_a_good_duplicate(desk):
++    deal = desk.second(charges=2)
++    ren, first, nxt = renewal(desk, deal)
++    before = seen(desk, deal, first, nxt)
++    lose(desk, before[1])
++    pay(desk, ren, ren["payment_id"], 1200, "n2", tax=TAX)
++    after = seen(desk, deal, first, nxt)
++    assert after[:2] == before[:2] and after[0] == "active" and after[1] in deal["payments"]
++
++
++@pytest.mark.parametrize("lost", [False, True])
++@pytest.mark.parametrize("which", [0, 1])
++def test_t2_duplicate_renewal_receipt(desk, which, lost):
++    deal = desk.second()
++    ren, first, nxt = renewal(desk, deal, charges=2)
++    if lost:
++        lose(desk, deal["payment_id"])
++    before = seen(desk, deal, first, nxt)
++    pay(desk, ren, ren["payments"][which], 1200, "n3", tax=TAX, reason_code="duplicate_charge")
++    after = seen(desk, deal, first, nxt)
++    assert after[:2] == before[:2]
++    assert after[3] == ren["payments"][1 - which]
++
++
++@pytest.mark.parametrize("which", [0, 1])
++def test_t2_the_renewed_period_starts_on_the_kept_receipt(desk, monkeypatch, which):
++    deal = desk.second()
++    ren, first, nxt = renewal(desk, deal, charges=2)
++    kept = ren["payments"][1 - which]
++    pay(desk, ren, ren["payments"][which], 1200, "n4", tax=TAX, reason_code="duplicate_charge")
++    advance_clock(monkeypatch, desk.harness, nxt.starts_at + timedelta(seconds=1))
++    desk.world.tick()
++    after = seen(desk, deal, first, nxt)
++    assert after[2:] == ("active", kept)
++
++
++def test_t2_lost_bound_renewal_receipt_then_the_good_one_is_returned(desk):
++    deal = desk.second()
++    ren, first, nxt = renewal(desk, deal, charges=2)
++    bound = seen(desk, deal, first, nxt)[3]
++    lose(desk, bound)
++    pay(desk, ren, next(p for p in ren["payments"] if p != bound), 1200, "n5", tax=TAX)
++    after = seen(desk, deal, first, nxt)
++    assert after[3] is None and after[0] == "active"
++
++
++def test_t2_an_open_dispute_on_the_kept_renewal_receipt_preserves_it(desk):
++    deal = desk.second()
++    ren, first, nxt = renewal(desk, deal, charges=2)
++    kept, bound = ren["payments"]
++    desk.notify(kept, "disputed")
++    pay(desk, ren, bound, 1200, "n6", tax=TAX)
++    assert seen(desk, deal, first, nxt)[3] == kept
 diff --git a/tests/modules/refund/test_rev808_regression.py b/tests/modules/refund/test_rev808_regression.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..edeb7da674a57ecf859d99c062944adf730ac7a4
