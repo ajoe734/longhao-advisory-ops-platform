@@ -422,3 +422,27 @@ python3 scripts/validate_contracts.py
 M02 的 Contract.termination_effective_at 為可空 datetime。terminate_contract 登記日期，_land_termination 保留日期並改為 terminated。CRM 的 SyntheticSourceInputs.renewal 原本只看後繼契約狀態，導致 S11.1 的 _renewal_fact_checks 與 S11.2 的 _outreach_exclusion 均誤認已續約。依 UC-11-D 步驟 1 與 UC-11-F 權益未更新例外，在選取 successor 前以原權益 valid_until 排除未接續者。同租戶、客戶、前約、服務及原本的付款、聯絡、派案規則均保留。
 
 測試用 follow_on 在 M02 寫入 accepted、effective_at 為空的同服務後繼契約，未走完整簽約。終止使用 contract-operator 經 POST /contracts/{id}/termination，M02、M10、M14 同步推時並執行 world.tick()。沿用 K 節環境與 run_cases，加入 -p no:cacheprovider。
+
+產品修正為 53d207bd3894cd41cfef9fdcea691eaeaf8206d6。首測 M1 六過、兩項已付案例失敗。追查 current_service_active 發現付款重評時原權益已 suspended，故 f68186ad420542a731e271207c20ac41f7403b00 沿用 L2 的合成 clearance 效期設定，讓原權益維持至期末。以下用相同測試比對，舊版完整匯出以免 qa/conftest.py 載入目前工作樹。
+
+```bash
+old=$(mktemp -d)
+git archive af04ec3f068d885ae7ef11ab72e84ce97b5dde3f | tar -x -C "$old"
+git show f68186ad:qa/test_ux_v5_opportunity.py > "$old/qa/test_ux_v5_opportunity.py"
+(cd "$old" && run_cases qa/test_ux_v5_opportunity.py -k test_m1)
+run_cases qa/test_ux_v5_opportunity.py -k 'test_m1 or test_l'
+run_cases qa/test_ux_v5_opportunity.py -k 'test_j1 or test_j2'
+run_cases qa/test_ux_v5_opportunity.py -k 'test_k_automatic and (none or successor or terminated)'
+run_cases qa/test_ux_v5_opportunity.py -k 'test_k and not (test_k_automatic and (none or successor or terminated))'
+run_cases qa/test_ux_v5_opportunity.py -k 'not (test_m1 or test_l or test_j1 or test_j2 or test_k or h1 or h2 or g3)'
+run_cases qa/test_ux_v5_opportunity.py -k 'h1 or h2 or g3'
+```
+
+| 驗收項 | 重現與回歸證據 |
+| --- | --- |
+| af04ec3f → f68186ad | 舊版退出 1，8 failed、95 deselected。六組仍回傳被取消的 ID，原案仍受 already_renewed 限制，另簽一份仍指向排序較前的取消契約。新版 M1 八項與 L 系列十三項合跑退出 0，21 passed、82 deselected。 |
+| S11.1 登記、執行、到期後 | 提前 15 天與恰於期末終止，均驗證原事件、新事件的續約資料一致及重跑不增歷程。自動無付款與已付款在期末前均為 automatic_renewal，跨期分別為 prior_service_inactive 與 paid_pending_activation，皆交契約營運。人工有同意只派一次，期內新事件連回原案，過期新事件為 prior_service_inactive，原派案保留。 |
+| S11.2 與另一份後繼契約 | 已確認需求的原案在立即取消後解除限制，recommend 回 200。另簽有效契約時維持 already_renewed，successor_contract_id 指向新約，即使已取消者排序在前。 |
+| 相鄰回歸 | 上方新版六組互斥篩選依序 21、12、12、21、25、12 passed，共 103 項，退出碼均 0，無 skip。第二、三組於 53d207bd 執行，其餘於 f68186ad 執行。TestClient 有 httpx 棄用警告。 |
+| S11 與相容性 | 53d207bd 啟動 `node --test apps/admin/tests/source-opportunity.test.mjs`，14 passed、0 skipped，含權限、未知結果與恢復。`python3 scripts/validate_contracts.py` 通過 321 operations、634 schemas、76 events、584 正例、597 負例。兩者退出 0。僅改 apps/api/src/modules/crm/synthetic_sources.py、qa/test_ux_v5_opportunity.py 與本表，無 M02、M14、UI、API、事件、資料表、遷移或正式設定變更。 |
+| 候選與未驗 | codex2/ux5-opportunity，dev merge base 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599，完整候選 SHA 見 PR #619 與 handoff。operational_acceptance_sha、ux_v5_acceptance_report 待合併後驗收。VM 禁起服務，未跑 1440×900 瀏覽器、PG、完整 CI 或外部整合。正式政策仍待核定。 |
