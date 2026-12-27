@@ -1,4 +1,4 @@
-"""UC-14 synthetic registration. Cost permission is granted in domain context only."""
+"""UC-14 synthetic registration. Only the service supervisor's own role carries cost permission."""
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
@@ -37,7 +37,8 @@ def test_register_exposes_the_injected_synthetic_source(environment):
     assert isinstance(service.finance_costs, plugin.SyntheticFinanceCosts)
     assert service.finance_costs is world.service("M13", "finance_costs")
     assert service.finance_costs.is_fake is True
-    assert all("cost" not in route.path for router in runtime.routers for route in router.routes)
+    costs = [(route.path, route.methods) for router in runtime.routers for route in router.routes if "cost" in route.path]
+    assert costs == [("/service-cases/{case_id}/costs", {"GET"})]  # Read only. No route can register a cost.
 
 
 def test_disabled_synthetic_providers_do_not_create_a_source():
@@ -117,8 +118,9 @@ def recorded_work(runtime):
     service = world.service("M13", "service")
     performer = staff_context(runtime, "service-agent")
     supervisor = staff_context(runtime, "service-supervisor")
-    assert "service_cost:read" not in supervisor.scopes
-    reader = replace(supervisor, scopes=frozenset({"service_cost:read"}))
+    assert not performer.scopes
+    assert supervisor.scopes == {"service_cost:read"}
+    reader = supervisor
     case = create_case(
         service, performer, "synthetic-cost-case", customer_id=profile["customer_id"], category="contract",
         service_origin="contract_service", contract_id=profile["contract_id"],

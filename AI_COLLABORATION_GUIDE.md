@@ -98,9 +98,13 @@ reviewer 唯讀核對候選。這些要求是既有流程的工作規則，不�
 
 - owner 核對本機完整 SHA、已推送遠端分支與 PR head 一致後，才以既有 `handoff`
   鎖候選。候選交審後保持不變；後續修正須走原退修／新候選流程，保留發布歷史。
-- 已啟動且屬本輪必要檢查的結果須讀完再交接；由 handoff 才觸發的 hosted CI
-  可列 pending，由原 GitHub bus 收錄結果，不建立相互等待的前置條件。
-  CI 與 reviewer 最終結論須對應該候選；merge SHA 另記，不能冒充 candidate SHA。
+- 本機窄範圍檢查與 PR 的快速檢查通過即可 `handoff`。完整檢查在獨立審查核准後，
+  才由 GitHub bus 對同一個 SHA 啟動一次。owner 不得等完整檢查才交接，reviewer
+  不得以完整檢查尚未執行為由退回或暫停審查，否則兩邊會互等。
+- 看板的 `quick_check_status` 與 `full_check_status` 分開顯示兩種檢查。只有完整檢查的
+  必要工作在同一個 SHA 全部成功，`ci_status` 才會是 `success`，才會合併。高風險改動
+  可先用 `workflow_dispatch` 對候選分支手動跑完整檢查，通過後直接採用。
+- CI 與 reviewer 最終結論須對應該候選；merge SHA 另記，不能冒充 candidate SHA。
 - reviewer 逐項核對實際差異與證據，包含前輪已修項的回歸，並對新候選重新確認
   finding 是否仍存在。任務摘要、worker 終端 SUCCESS、commit 數量或舊 SHA 的綠燈
   都不是完成證據。報告任務則核對指定絕對路徑、內容 hash 及 handoff generation，
@@ -174,7 +178,12 @@ because its specifications and task packets are already accepted.
   `CANDIDATE_BRANCH` and PR reference to `handoff`.
 - Commit body trailers: `LLM-Agent: <lane>`, `Task-ID: <task-id>`, `Reviewer: <reviewer>`.
 - The reviewer approves that exact `REVIEWED_SHA` without editing the candidate.
-- The GitHub bus records matching candidate CI and merge. Never call `done` directly.
+- Hand off once the quick check passes. After approval the GitHub bus runs the full check for
+  that SHA, merges when every required job passed, and records CI and merge. Never call `done`
+  directly.
+- A PR without a board task never gets that automatic run. Before merging it, start `ci.yml` with
+  `workflow_dispatch` on its branch and confirm that every job in `config/ci-check-policy.json`
+  passed for the PR's exact head SHA. Green quick checks are not enough.
 
 ## 6. Status Commands
 
@@ -184,6 +193,6 @@ python3 tools/development-orchestrator/bin/ai_status.py prompt
 AI_NAME="$TASK_OWNER" "$STATUS_CLI" start "$TASK_ID" "Current repair unit"
 AI_NAME="$TASK_OWNER" "$STATUS_CLI" progress "$TASK_ID" "Verified finding and remaining work"
 AI_NAME="$TASK_OWNER" CANDIDATE_SHA="$FULL_SHA" CANDIDATE_BRANCH="$PUSHED_BRANCH" PR_URL="$PR_URL" \
-  "$STATUS_CLI" handoff "$TASK_ID" "$TASK_REVIEWER" "Evidence artifact; pending hosted checks"
+  "$STATUS_CLI" handoff "$TASK_ID" "$TASK_REVIEWER" "Evidence artifact; quick check passed"
 AI_NAME="$TASK_REVIEWER" REVIEWED_SHA="$FULL_SHA" "$STATUS_CLI" approve "$TASK_ID" "Same-SHA review evidence"
 ```

@@ -108,7 +108,7 @@ def test_all_object_commands_return_contract_problems_without_writes(m13, agent)
             request = operation["requestBody"]
             ref = request["content"]["application/json"]["schema"]["$ref"]
             assert request["required"] and spec["components"]["schemas"][ref.split("/")[-1]]["type"] == "object"
-            url = "/api/v1" + path.format(case_id=case["id"], draft_id=uuid4())
+            url = "/api/v1" + path.format(case_id=case["id"], draft_id=uuid4(), fulfillment_id=uuid4(), activity_id=uuid4())
             for raw, status, code in [(b"{", 400, "invalid_json"), (b"null", 422, "validation_failed")]:
                 assert str(status) in operation["responses"]
                 response = client.post(url, content=raw, headers={"If-Match": '"1"'})
