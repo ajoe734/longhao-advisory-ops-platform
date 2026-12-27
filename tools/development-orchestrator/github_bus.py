@@ -11,7 +11,8 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from common import parse_iso_utc as _parse_iso
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import quote
 
 from common import (
     ROOT,
@@ -970,6 +971,87 @@ def _successful_pr_jobs(repo: str, observation: dict[str, Any], run: dict[str, A
     return set(expected)
 
 
+class _MergedRunSource(NamedTuple):
+    run: dict[str, Any]
+    number: int
+
+
+def _own_run_number(observation: dict[str, Any], run: dict[str, Any]) -> int:
+    source = observation.get("_verified_merged_source")
+    if isinstance(source, _MergedRunSource) and source.run is run and run.get("pull_requests") == []:
+        return source.number
+    return _run_pr_number(run)
+
+
+def _merged_source(
+    config: dict[str, Any], repo: str, entry: dict[str, Any], task: dict[str, Any],
+    observation: dict[str, Any],
+) -> dict[str, Any]:
+    """Recheck a deleted PR link only after this bus has merged the reviewed head.
+
+    Keep the original API rows unchanged. A same-SHA rollup is commit-wide, so it
+    cannot bind a run to a PR on its own. Require both the retained run URLs and
+    a single historical PR for this exact source repository and branch.
+    """
+    if observation.get("state") != "MERGED" or task.get("status") != "integrating":
+        return observation
+    try:
+        project, number = _pr_identity(observation)
+        sha, branch = observation["headRefOid"], observation["headRefName"]
+        merge = observation["mergeCommit"]["oid"]
+        handoff = task["candidate_review_handoff"]
+        if (project != repo or not branch or not re.fullmatch(r"[0-9a-f]{40}", sha)
+                or not re.fullmatch(r"[0-9a-f]{40}", merge) or merge == sha
+                or observation.get("isDraft") is not False or task.get("merge_sha")
+                or observation["url"] != task["pr_url"] or observation["url"] != entry["review_pr"]["url"]
+                or entry["review_pr"]["number"] != number
+                or not task["candidate_generation"] or handoff["candidate_generation"] != task["candidate_generation"]
+                or not (sha == task["candidate_sha"] == task["reviewed_sha"] == task["ci_sha"]
+                        == handoff["candidate_sha"] == entry["auto_merge_candidate_sha"] == entry["review_pr"]["head_sha"])
+                or not (branch == task["candidate_branch"] == handoff["candidate_branch"] == entry["review_pr"]["branch"])):
+            return observation
+
+        policy = load_ci_check_policy()
+        runs = _runs_by_id(observation["workflowRuns"])
+        # A new workflow may already be queued or failed before its first
+        # CheckRun appears. Do not restore missing provenance on a partial rollup.
+        linked = {action_run_id(row) for row in observation["statusCheckRollup"]}
+        if any(run_id not in linked or row.get("head_sha") != sha or row.get("status") != "completed"
+               or row.get("conclusion") != "success" for run_id, row in runs.items()):
+            return observation
+        own = [run for run in runs.values()
+               if run.get("event") == "pull_request" and run.get("head_branch") == branch
+               and run.get("head_sha") == sha and run.get("path") == policy["workflow"]]
+        if len(own) != 1 or own[0].get("pull_requests") != []:
+            return observation
+        run = own[0]
+        # The retained URLs identify a run, not the attempt of a rerun.
+        if (type(run.get("run_attempt")) is not int or run["run_attempt"] != 1
+                or not (run["html_url"] == task["full_check_run_url"] == task["ci_run_url"])
+                or run["repository"]["full_name"] != repo or run["head_repository"]["full_name"] != repo
+                or not set(policy["full_checks"]) <= _successful_pr_jobs(repo, observation, run)):
+            return observation
+
+        head = quote(f"{repo.split('/')[0]}:{branch}", safe="")
+        pages = gh_json(["api", f"repos/{repo}/pulls?state=all&head={head}&per_page=100", "--paginate", "--slurp"])
+        if not isinstance(pages, list) or len(pages) != 1 or not isinstance(pages[0], list) or len(pages[0]) != 1:
+            return observation
+        pr = pages[0][0]
+        created, merged = _parse_iso(pr["created_at"]), _parse_iso(pr["merged_at"])
+        started, updated = _parse_iso(run["created_at"]), _parse_iso(run["updated_at"])
+        if (type(pr["number"]) is not int or pr["number"] != number or pr["html_url"] != observation["url"]
+                or pr["state"] != "closed" or pr["draft"] is not False or pr["merge_commit_sha"] != merge
+                or pr["head"]["sha"] != sha or pr["head"]["ref"] != branch
+                or pr["base"]["ref"] != default_branch(config)
+                or not (pr["head"]["repo"]["full_name"] == repo == pr["base"]["repo"]["full_name"])
+                or None in (created, started, updated, merged) or not created <= started <= updated <= merged):
+            return observation
+        return dict(observation, _verified_merged_source=_MergedRunSource(run, number))
+    except (GitHubBusError, GitHubBusOffline, KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        # Preserve the normal unknown result on incomplete or unavailable evidence.
+        return observation
+
+
 def _verify_duplicate_pr_runs(
     observation: dict[str, Any], latest: dict[int, dict[str, Any]], foreign: set[int], full: dict[str, Any] | None
 ) -> None:
@@ -980,7 +1062,7 @@ def _verify_duplicate_pr_runs(
         _, full, _ = candidate_check_evidence(repo, observation, load_ci_check_policy())
     own = latest.get(full.get("run_id"))
     if (full["status"] != "success" or not own or own["head_branch"] != observation.get("headRefName")
-            or _run_pr_number(own) != number):
+            or _own_run_number(observation, own) != number):
         raise ValueError("Missing current PR full check")
     names = _successful_pr_jobs(repo, observation, own)
     for run_id in foreign:
@@ -1019,7 +1101,7 @@ def latest_workflow_checks(
         if run.get("head_branch") != observation.get("headRefName"):
             foreign.add(run_id)
         elif run.get("event") == "pull_request" and observation.get("url"):
-            if _run_pr_number(run) != _pr_identity(observation)[1]:
+            if _own_run_number(observation, run) != _pr_identity(observation)[1]:
                 raise ValueError("Workflow run belongs to another PR")
         context = _workflow_context(run)
         previous = latest.get(context)
@@ -1229,7 +1311,7 @@ def candidate_check_evidence(
                 continue
             if not run.get("head_branch") or not run.get("event"):
                 raise ValueError("Incomplete workflow run")
-            if run["event"] == "pull_request" and _pr_identity(observation) != (repo, _run_pr_number(run)):
+            if run["event"] == "pull_request" and _pr_identity(observation) != (repo, _own_run_number(observation, run)):
                 raise ValueError("Workflow run belongs to another PR")
             by_id[run["id"]] = run
         runs = sorted(by_id.values(), key=_workflow_run_order_key, reverse=True)
@@ -1547,10 +1629,11 @@ def reconcile_candidate_lifecycle(
                 changed = True
             continue
         # The head matches the handoff again: the drift marker, if any, is stale.
-        task_bus_entry(bus_state, str(task["id"])).pop("candidate_head_mismatch", None)
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        entry.pop("candidate_head_mismatch", None)
+        observation = _merged_source(config, repo, entry, task, observation)
         checks = candidate_check_status(repo, observation)
         ci_status, ci_run_url = checks["ci_status"], checks["ci_run_url"]
-        entry = task_bus_entry(bus_state, str(task["id"]))
         changed = record_full_check_run(config, entry, task, checks["full"]) or changed
         full_check_status = checks["full"]["status"]
         if full_check_status in RETRYABLE_FULL_CHECKS and open_full_check_request(entry, task):
