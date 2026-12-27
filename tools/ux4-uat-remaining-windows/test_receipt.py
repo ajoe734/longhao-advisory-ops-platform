@@ -87,6 +87,22 @@ def _sample_value_for_id_key(key: str) -> object:
         return "00000000-0000-4000-8000-000000000004"
     if key == "settlement_import_id":
         return "00000000-0000-4000-8000-000000000006"
+    if key == "eligible_model":
+        return "低風險模型"
+    if key == "excluded_model":
+        return "跨境模型"
+    if key == "needs_review_model":
+        return "待確認模型"
+    if key == "kpi_refund_source_id":
+        return "00000000-0000-4000-8000-000000000007"
+    if key == "decision_event_id":
+        return "00000000-0000-4000-8000-000000000008"
+    if key == "receipt_id":
+        return "00000000-0000-4000-8000-000000000009"
+    if key == "approved_run_id":
+        return "00000000-0000-4000-8000-0000000000aa"
+    if key == "rule_version":
+        return "v1"
     return sample_uuid
 
 
@@ -185,6 +201,8 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "uc15_original_source": "差異 " + str(original_ids.get("reconciliation_id")),
         "uc15_returned_evidence": "覆核證據 " + str(original_ids.get("review_evidence_id")),
         "uc15_returned_recorded": "狀態 resolved · 覆核人 " + str(original_ids.get("checker_id")) if item_id == "F08" else "狀態 investigating · 覆核人 尚未覆核",
+        "F08_trace_recognition_run": str(original_ids.get("revenue_run_id")),
+        "uc15_trace_recognition_run": str(original_ids.get("revenue_run_id")),
         "F14_response_draft": "草稿 " + str(original_ids.get("response_draft_id")),
         "F08_revenue_visible": "批次 " + str(original_ids.get("revenue_run_id")),
         "uc15_revenue_run_posted": "批次 " + str(original_ids.get("revenue_run_id")),
@@ -192,6 +210,14 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "uc15_accounting_export_id": f"{original_ids.get('export_id')} · prepared · 2 筆",
         "uc15_accounting_export_balanced": str(original_ids.get("export_balanced_totals")),
         "uc15_accounting_export_sha": str(original_ids.get("export_sha256")),
+        "uc15_unmatched_source_id": "差異 " + str(original_ids.get("reconciliation_id")),
+        "uc16_payment_visible": f"{original_ids.get('payment_id')} · paid · 36000 TWD",
+        "uc16_contract_visible": str(original_ids.get("contract_id")),
+        "upgrade_contract_href": f"#/contracts/{original_ids.get('contract_id')}",
+        "F03_eligible_visible": f"{original_ids.get('eligible_model')} · 符合資格 · 符合目前規則",
+        "F03_exclusion_visible": f"{original_ids.get('excluded_model')} · 已排除 · 市場受限制",
+        "F03_needs_review_visible": f"{original_ids.get('needs_review_model')} · 需釐清 · 固定方案或上架版本待確認",
+        "x8_same_lookup_key": str(original_ids.get("lookup_key_sha256")),
         "F20_original": str(original_ids.get("unknown_delivery")),
         "x6_original_id": str(original_ids.get("signature_id")),
         "x6_reviewer_original_id": str(original_ids.get("signature_id")),
@@ -203,12 +229,152 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "forms_format_input_kept": "bad-contract",
         "forms_cross_field_input_kept": "100",
     }
+    labels.update({
+        "uc15_f21_reconciliation_detail_visible": "對帳自動匹配率來源紀錄",
+        "F03_visible": "適合度詳情",
+        "f03_suitability_detail": "適合度詳情",
+        "legendflow_sync": f"synthetic-legendflow:{original_ids.get('application_id')}",
+        "model_decision_inbox_visible": str(original_ids.get("decision_event_id")),
+        "model_version_visible": str(original_ids.get("report_version_id")),
+        "model_bundle_visible": str(original_ids.get("bundle_manifest_sha256")),
+        "model_publication_visible": str(original_ids.get("publication_id")),
+        "model_delivery_visible": str(original_ids.get("delivery_id")),
+        "customer_360_visible": str(original_ids.get("customer_id")),
+        "standard_customer": str(original_ids.get("customer_id")),
+        "fulfillment_35_min": "35 分鐘",
+        "fulfillment_contract_service": str(original_ids.get("contract_service_id")),
+        "cost_unavailable_no_invented_rate": "不可計算",
+        "standard_cost_drill_visible": "每戶服務成本來源紀錄",
+        "advisor_sees_portfolio": str(original_ids.get("portfolio_ref")),
+        "supervisor_sees_portfolio": str(original_ids.get("portfolio_ref")),
+        "private_auth_history_visible": f"版本 {original_ids.get('authorization_version')}",
+        "private_adoption_not_execution": "執行狀態未知",
+        "member_a_isolated": "目前沒有可檢視的親帶契約",
+        "private_version_visible": str(original_ids.get("report_version_id")),
+        "private_bundle_visible": str(original_ids.get("bundle_manifest_sha256")),
+        "private_delivery_visible": f"發布 {original_ids.get('publication_id')} 交付 {original_ids.get('delivery_id')}",
+        "worklist_s01_visible": "S01",
+        "sales_opportunity_visible": "業務機會",
+        "sales_opportunity_converted": "已轉換",
+        "funnel_screening_visible": "篩選品質",
+        "sales_economics_visible": "三條服務鏈的收入與成本",
+        "flow_control_payment": str(original_ids.get("payment_id")),
+        "flow_control_economics": "三條服務鏈的收入與成本",
+        "flow_control_refund": str(original_ids.get("journal_id")),
+        "flow_control_commission_trace": "原獎金批次與退款調整",
+        "flow_control_aml_case": "案件",
+        "flow_control_sales_neutral_aml": "申請檢核狀態",
+        "flow_control_material_visible": "v2",
+        "flow_control_people_visible": "人員資格與權限",
+        "flow_control_recovery_visible": "結果",
+        "F05_visible": str(original_ids.get("review_case_id")),
+        "f05_diff_visible": "版本比較",
+        "F07_visible": "績效",
+        "F08_visible": "PSP 與銀行差異",
+        "F09_sales_queue_denied": "無權限",
+        "F10_new_app_progress_visible": "訂閱進度",
+        "F10_receipts_visible": "LegendFlow 同步",
+        "F11_visible": str(original_ids.get("model_delivery")),
+        "F11_unknown_notice": "結果未明，僅查詢原交付，不重送。",
+        "F14_visible": "客服",
+        "F14_handoff_visible": "獨立法遵／申訴",
+        "F15_visible": "退款工作佇列",
+        "F17_policy_heading": "制度版本與公司核定",
+        "F19_visible": "人員資格與權限",
+        "handoff_unauthorized_denied": "forbidden",
+        "handoff_complaint_section": "原案件交接",
+        "handoff_complaint_queue": "獨立法遵／申訴",
+        "audit_plans_heading": "年度／專案稽核",
+        "receipts_audit_events_visible": "稽核事件",
+        "uc20_plan_selected": "證據包封存",
+        "uc20_remediation_submitted": "已提交改善證據",
+        "uc20_reviewer_workspace": "年度／專案稽核",
+        "uc17_referral_received": "已收件。",
+        "uc17_edd_recorded": "uc17_edd_review",
+        "uc17_sales_denied_case": "無權限檢視此資料",
+        "uc17_escalate_recorded": "uc17_escalate_for_return",
+        "uc17_return_reason_visible": "uc17_supervisor_return_info",
+        "uc17_re_escalate_recorded": "uc17_re_escalate",
+        "uc17_neutral_status_only": "申請檢核狀態",
+        "uc19_people_visible": "人員資格與權限",
+        "uc19_review_due_visible": "複核期限",
+        "uc19_hr_people_visible": "人員資格與權限",
+        "uc19_recuse_recorded": "迴避已記錄。",
+        "uc19_reassign_recorded": "改派已記錄。",
+        "uc19_compliance_supervisor_view": "人員資格與權限",
+        "uc19_hr_supervisor_view": "人員資格與權限",
+        "aml_restricted_heading": "AML/CFT 受限工作區",
+        "sales_neutral_panel": "申請檢核狀態",
+        "x1_model_delivery_visible": str(original_ids.get("delivery_id")),
+        "x1_multi_recipient_deliveries_visible": "00000000-0000-4000-8000-000000000098",
+        "x1_multi_recipient_content_match": str(original_ids.get("content_sha256", ""))[:12],
+        "x1_distinct_acceptance_ids": "00000000-0000-4000-8000-000000000097",
+        "x1_delivery_not_presumed": str(original_ids.get("delivery_id")),
+        "x2_member_a_empty": "目前沒有可檢視的親帶契約",
+        "x2_member_b_has_contract": str(original_ids.get("contract_id")),
+        "x2_withdrawal_confirmed": "已撤回資料授權。",
+        "x2_advisor_revoked": "目前沒有可檢視的親帶契約",
+        "x2_supervisor_revoked": "待會員確認資料用途",
+        "x3_assessment_visible": "適合度詳情",
+        "x6_revoked_alert": "找不到原業務物件",
+        "x6_kpi_denied": "目前身分無權查看此資料。",
+        "x6_reviewer_sees_pending": str(original_ids.get("signature_id")),
+        "x7_delivery_visible": str(original_ids.get("model_delivery")),
+        "x8_pending_unknown": "外部結果未知，待查原單",
+        "x8_confirmed_single_journal": str(original_ids.get("journal_id")),
+        "x8_single_submission_after_replay": str(original_ids.get("receipt_id")),
+        "x9_officer_sees_case": str(original_ids.get("aml_case_id")),
+        "x9_supervisor_sees_case": str(original_ids.get("aml_case_id")),
+        "x9_sales_denied_aml_case": "無權限檢視此資料",
+        "x9_sales_neutral_panel": "申請檢核狀態",
+        "uc16_service_line_visible": f"{original_ids.get('invoice_line_id')} 34285.71 TWD",
+        "uc21_still_unknown_not_failed": f"結果未知 {original_ids.get('unknown_delivery')}",
+        "uc21_kpi_refund_source_visible": f"M14 refund_unknown {original_ids.get('kpi_refund_source_id')}",
+    })
     if item_id == "UC-21.normal":
         exact["snapshot"] = "指標口徑 " + str(original_ids["metric_version"])
     if item_id == "F21":
-        exact.update({"source route": "#/finance/reconciliation", "destination heading": "財務對帳",
-                      "snapshot": f"Asia/Taipei · 指標口徑 {original_ids['metric_version']}",
-                      "source version": f"來源 · {original_ids['source_version']}"})
+        spec = ro.KPI_SPECS["automatic_reconciliation_rate"]
+        exact.update({
+            "source route": "#/finance/reconciliation",
+            "destination heading": "財務對帳",
+            "snapshot": f"Asia/Taipei · 指標口徑 {original_ids['metric_version']}",
+            "source version": f"{spec['source']} · {original_ids['source_version']}",
+            "metric": "50%",
+            "denominator": f"分母：{spec['denominator_label']} 2 · 觀測 1 · 待結果 0",
+            "drill heading": f"{spec['title']}來源紀錄",
+        })
+    if item_id.startswith("KPI-"):
+        metric_id = item_id[4:]
+        spec = ro.KPI_SPECS[metric_id]
+        unit = spec["unit"]
+        is_unavail = metric_id == "service_cost_per_customer"
+        metric_val = "不可計算" if is_unavail else ("50%" if unit == "ratio" else ("1.25 分鐘" if unit == "minutes" else "100 元"))
+        comp_val = "不可計算" if is_unavail else "完整"
+        denom_val = f"分母：{spec['denominator_label']} {'—' if is_unavail else '2'} · 觀測 1 · 待結果 0"
+        exact.update({
+            "metric": metric_val,
+            "completeness": comp_val,
+            "denominator": denom_val,
+            "source version": f"{spec['source']} · {original_ids['source_version']}",
+            "drill heading": f"{spec['title']}來源紀錄",
+            "destination heading": str(spec["destination"] or "財務對帳"),
+            "return to F21": "#/crm/funnel",
+        })
+    if item_id == "flow-sales" and chk == "sales_cohort_version":
+        val = f"方案・{original_ids['rule_version']}・2026-12"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+    if item_id == "X7" and chk == "x7_revoke_effective":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "已撤除 or 已撤回 or revoked", "actual": "已撤除單戶權益"}
+    if item_id == "X7" and chk == "x7_member_a_denied":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "無權限 or 找不到 or 查無", "actual": "無權限檢視此交付"}
+    if item_id == "UC-21.recovered" and chk == "uc21_recoverable_succeeded_state":
+        rid = str(original_ids["recoverable_delivery"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "已成功 or 供應商已回報成功", "actual": f"訊號投遞 · 已成功 · 原物件 ID {rid}"}
+    if item_id == "midnight" and chk == "cost:sum":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 900.01, "actual": 900.01}
+    if item_id == "midnight" and chk == "revenue:posted:3:total":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "104000", "actual": "104000"}
     if chk in labels and chk not in exact:
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {labels[chk]}", "actual": labels[chk]}
     if chk in exact:
@@ -415,8 +581,15 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(before_version=4, version=5)
     elif item_id == "UC-20.recovered":
         original_ids.update(before_version=5, after_remediation_version=6, after_review_version=7, version=8)
-    elif item_id in ("UC-21.exception", "UC-21.recovered"):
-        original_ids.update(before_version=1, recovery_version=2)
+    elif item_id == "UC-21.entry":
+        original_ids["unknown_delivery"] = "00000000-0000-4000-8000-000000000002"
+    elif item_id == "UC-21.normal":
+        original_ids["kpi_refund_source_id"] = "00000000-0000-4000-8000-000000000001"
+        original_ids["unknown_delivery"] = "00000000-0000-4000-8000-000000000002"
+    elif item_id == "UC-21.exception":
+        original_ids.update(before_version=1, recovery_version=2, unknown_delivery="00000000-0000-4000-8000-000000000002")
+    elif item_id == "UC-21.recovered":
+        original_ids.update(before_version=1, recovery_version=2, kpi_refund_source_id="00000000-0000-4000-8000-000000000001", recoverable_delivery="00000000-0000-4000-8000-000000000007")
     elif item_id == "F10":
         original_ids.update(before_version=1, application_version=2)
     elif item_id == "F14":
@@ -1208,7 +1381,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("UC-19.recovered", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").__setitem__("role", "hr-supervisor"), "role=compliance-supervisor"),
             ("UC-20.normal", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_evidence_pack_sha").update(expected="includes SHA-256", actual="SHA-256"), "must verify"),
             ("UC-20.recovered", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_board_report_sha").update(expected="includes 報告 SHA-256", actual="報告 SHA-256"), "must verify"),
-            ("midnight", lambda it: next(a for a in it["assertions"] if a["check"] == "midnight:midnight:total").update(expected=999, actual=999), "must equal midnight total"),
+            ("midnight", lambda it: next(a for a in it["assertions"] if a["check"] == "midnight:midnight:total").update(expected=999, actual=999), "midnight total must equal 109200"),
         ]
         for iid, mut, err in uc_cases:
             with self.subTest(case=f"{iid}_{err}"):
@@ -1289,15 +1462,15 @@ class RemainingReceiptTests(unittest.TestCase):
 
         if path:
             # Historical R3 artifact 17936393794 has the pre-fix UC-16.exception
-            # role race, literal SHA-256 checks on UC-20, and R4/R5 missing DOM checks.
-            with self.assertRaisesRegex(ValueError, "reordered HTTP responses"):
+            # role race, literal SHA-256 checks on UC-20, and R4/R5/PR625 missing DOM checks.
+            with self.assertRaisesRegex(ValueError, "reordered HTTP responses|missing or ambiguous DOM check"):
                 validate(original)
             # Isolate the earlier DOM regression on an in-memory fixture only.
             fixture = deepcopy(original)
             for item in fixture["items"]:
                 for position, row in enumerate(item["http_responses"], 1):
                     row["sequence"] = position
-            with self.assertRaisesRegex(ValueError, "KPI-service_cost_per_customer.*cohort summary|UC-16.exception|UC-20|F01"):
+            with self.assertRaisesRegex(ValueError, "KPI-|UC-16.exception|UC-20|F01"):
                 validate(fixture)
             item_ok = next(i for i in fixture["items"] if i["id"] == "UC-15.normal")
             # R5 also rejects the historical R3 trace_version == entity_id collision;
@@ -2212,6 +2385,140 @@ class RemainingReceiptTests(unittest.TestCase):
                         a["actual"] = "M14 settlement_import 00000000-0000-4000-8000-0000000000ff · 1"
             with self.assertRaises(ValueError):
                 ro._validate_item(_item(_wrong_settlement), expected_ids, images, None, {})
+
+    def test_all_89_items_reject_every_required_dom_check_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "rem"
+            root.mkdir(parents=True)
+            base, _, _ = _build_bundle(root, "remaining-all")
+            expected_ids = set(ro.SCOPES["remaining-all"])
+            images = base["images"]
+            total_checked = 0
+            for item_id in ro.SCOPES["remaining-all"]:
+                orig_item = next(x for x in base["items"] if x["id"] == item_id)
+                ro._validate_item(deepcopy(orig_item), expected_ids, images, None, {})
+                for chk in ro.ITEM_CONTRACTS[item_id]["required_dom_checks"]:
+                    matches = [idx for idx, a in enumerate(orig_item["assertions"]) if a["kind"] == "dom" and a["check"] == chk]
+                    self.assertEqual(len(matches), 1, f"{item_id}: expected exactly 1 DOM assertion for {chk}")
+                    orig_act = orig_item["assertions"][matches[0]]["actual"]
+                    if isinstance(orig_act, bool):
+                        mut_vals = [not orig_act]
+                    elif isinstance(orig_act, int):
+                        mut_vals = [999999 if orig_act != 999999 else 888888]
+                    elif isinstance(orig_act, float):
+                        mut_vals = [999999.5]
+                    elif isinstance(orig_act, dict):
+                        mut_vals = [{"sha256": "0" * 64, "bytes": 0}]
+                    else:
+                        mut_vals = ["BOGUS_MUTATED_VALUE_XYZ_999", "疑似洗錢 命中"]
+                    for mut_val in mut_vals:
+                        bad_item = deepcopy(orig_item)
+                        bad_item["assertions"][matches[0]]["expected"] = mut_val
+                        bad_item["assertions"][matches[0]]["actual"] = mut_val
+                        with self.assertRaises(ValueError, msg=f"{item_id}.{chk} accepted mutated expected=actual={mut_val!r}"):
+                            ro._validate_item(bad_item, expected_ids, images, None, {})
+                    total_checked += 1
+            self.assertGreater(total_checked, 300)
+
+    def test_pr625_findings_1_to_4_regressions_and_rejects_a8570091(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "rem"
+            root.mkdir(parents=True)
+            base, _, _ = _build_bundle(root, "remaining-all")
+            expected_ids = set(ro.SCOPES["remaining-all"])
+            images = base["images"]
+
+            # Finding 1: F08 revenue_run_id must match UC-15.recovered and never match midnight.approved_run_id
+            bad_mid = deepcopy(base)
+            mid_id = next(x for x in bad_mid["items"] if x["id"] == "midnight")["original_ids"]["approved_run_id"]
+            f08 = next(x for x in bad_mid["items"] if x["id"] == "F08")
+            f08["original_ids"]["revenue_run_id"] = mid_id
+            for a in f08["assertions"]:
+                if a["check"] == "F08_revenue_visible":
+                    a["expected"] = a["actual"] = f"批次 {mid_id}"
+                elif a["check"] == "F08_trace_recognition_run":
+                    a["expected"] = a["actual"] = mid_id
+            for h in f08["http_responses"]:
+                if h["path"].startswith("/api/v1/finance/revenue-runs/"):
+                    h["path"] = f"/api/v1/finance/revenue-runs/{mid_id}"
+            with self.assertRaisesRegex(ValueError, "revenue_run_id"):
+                ro.validate_operations_data(
+                    bad_mid, expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=120, runner_sha=RUNNER_SHA,
+                )
+
+            # Finding 2a: UC-15.exception heading only or 9999 TWD rejected
+            bad_exc = deepcopy(next(x for x in base["items"] if x["id"] == "UC-15.exception"))
+            next(a for a in bad_exc["assertions"] if a["check"] == "uc15_unmatched_discrepancy").update(actual="差異")
+            with self.assertRaises(ValueError):
+                ro._validate_item(bad_exc, expected_ids, images, None, {})
+            bad_exc2 = deepcopy(next(x for x in base["items"] if x["id"] == "UC-15.exception"))
+            next(a for a in bad_exc2["assertions"] if a["check"] == "uc15_unmatched_discrepancy").update(actual="unmatched_settlement · 0 TWD · 9999 TWD · open")
+            with self.assertRaises(ValueError):
+                ro._validate_item(bad_exc2, expected_ids, images, None, {})
+
+            # Finding 2b: F03 duplicate model or wrong status rejected
+            bad_f03 = deepcopy(next(x for x in base["items"] if x["id"] == "F03"))
+            next(a for a in bad_f03["assertions"] if a["check"] == "F03_needs_review_visible").update(
+                expected="待確認模型 · 符合資格 · 符合目前規則", actual="待確認模型 · 符合資格 · 符合目前規則",
+            )
+            with self.assertRaises(ValueError):
+                ro._validate_item(bad_f03, expected_ids, images, None, {})
+
+            # Finding 2c: flow-model upgrade_effective not started or missing decision detail GET rejected
+            bad_fm = deepcopy(next(x for x in base["items"] if x["id"] == "flow-model"))
+            next(a for a in bad_fm["assertions"] if a["check"] == "upgrade_effective").update(
+                expected="契約生效 尚未開始", actual="契約生效 尚未開始",
+            )
+            with self.assertRaises(ValueError):
+                ro._validate_item(bad_fm, expected_ids, images, None, {})
+            bad_fm2 = deepcopy(next(x for x in base["items"] if x["id"] == "flow-model"))
+            bad_fm2["http_responses"] = [h for h in bad_fm2["http_responses"] if not h["path"].startswith("/api/v1/decision-cases/")]
+            with self.assertRaises(ValueError):
+                ro._validate_item(bad_fm2, expected_ids, images, None, {})
+
+            # Finding 2d: UC-16.entry missing service line & UC-21.recovered colliding refund ID rejected
+            bad_16 = deepcopy(next(x for x in base["items"] if x["id"] == "UC-16.entry"))
+            next(a for a in bad_16["assertions"] if a["check"] == "uc16_service_line_visible").update(actual="missing")
+            with self.assertRaises(ValueError):
+                ro._validate_item(bad_16, expected_ids, images, None, {})
+            bad_21 = deepcopy(next(x for x in base["items"] if x["id"] == "UC-21.recovered"))
+            bad_21["original_ids"]["kpi_refund_source_id"] = bad_21["original_ids"]["recoverable_delivery"]
+            with self.assertRaises(ValueError):
+                ro._validate_item(bad_21, expected_ids, images, None, {})
+
+            # Finding 3: UC-17.recovered neutral status with AML hit marker rejected
+            bad_17 = deepcopy(next(x for x in base["items"] if x["id"] == "UC-17.recovered"))
+            next(a for a in bad_17["assertions"] if a["check"] == "uc17_neutral_status_only").update(
+                expected="申請檢核狀態 疑似洗錢 命中", actual="申請檢核狀態 疑似洗錢 命中",
+            )
+            with self.assertRaises(ValueError):
+                ro._validate_item(bad_17, expected_ids, images, None, {})
+
+            # Finding 4: UC-15.recovered mutated recognition_id rejected via handoff
+            bad_rec = deepcopy(base)
+            next(x for x in bad_rec["items"] if x["id"] == "UC-15.recovered")["original_ids"]["recognition_id"] = "11111111-2222-3333-4444-555555555555"
+            with self.assertRaisesRegex(ValueError, "recognition_id"):
+                ro.validate_operations_data(
+                    bad_rec, expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=120, runner_sha=RUNNER_SHA,
+                )
+
+        # Reject historical a8570091 artifact if cached locally
+        a857_path = Path("/tmp/ux4-dev9-antigravity-a8570091/rem/evidence/operations.json")
+        if a857_path.exists():
+            a857_ops = json.loads(a857_path.read_text(encoding="utf-8"))
+            with self.assertRaises(ValueError):
+                ro.validate_operations_data(
+                    a857_ops,
+                    expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=120,
+                    runner_sha="a85700919c8aac0dc1518b9589859e2e9f8946c0",
+                )
 
 
 if __name__ == "__main__":

@@ -29,9 +29,12 @@ import {
   parseCostHeadings,
   parseMidnightPeriod,
   parseRevenueRunSummary,
+  selectRecognitionRunFromTrace,
   selectTargetRevenueRun,
   selectPeriodCloseForRun,
   formatBalancedTotals,
+  MATCHING_STATE_LABELS,
+  MATCHING_REASON_LABELS,
   dispatchItem,
   unknownRefundEvidence,
   runRemainingItems,
@@ -1913,4 +1916,347 @@ test("UC-15.recovered helpers select exact posted revenue run, linked period clo
     () => formatBalancedTotals({ debit_total: { amount: "0", currency: "TWD" }, credit_total: { amount: "0", currency: "TWD" } }),
     /invalid debit\/credit amounts/,
   );
+});
+
+test("selectRecognitionRunFromTrace binds exact recognition_id and run_id from payment trace", () => {
+  const recId = "76e44b2b-3cce-4665-9a57-460120233d3b";
+  const runId = "7b09b4be-342f-4c1d-82e9-9744cd0b38e4";
+  const otherRec = "11111111-2222-3333-4444-555555555555";
+  const otherRun = "31be0703-80e6-4e34-b58a-5eaea1db7d1d";
+  const trace = {
+    recognitions: [
+      { recognition_id: otherRec, run_id: otherRun, period_start: "2026-12-24", period_end: "2026-12-26" },
+      { recognition_id: recId, run_id: runId, period_start: "2026-12-01", period_end: "2027-01-01" },
+    ],
+  };
+  assert.equal(selectRecognitionRunFromTrace(trace, recId).run_id, runId);
+  assert.throws(() => selectRecognitionRunFromTrace(trace, "99999999-2222-3333-4444-555555555555"), /expected exactly 1 recognition/);
+  assert.throws(() => selectRecognitionRunFromTrace({ recognitions: [{ recognition_id: recId, run_id: "bad-id" }] }, recId), /invalid run_id/);
+  assert.throws(() => selectRecognitionRunFromTrace({ recognitions: [trace.recognitions[1], trace.recognitions[1]] }, recId), /expected exactly 1 recognition/);
+  assert.equal(MATCHING_STATE_LABELS.eligible, "符合資格");
+  assert.equal(MATCHING_REASON_LABELS.fixed_offer_unavailable, "固定方案或上架版本待確認");
+});
+
+test("dispatchItem for UC-15.exception rejects wrong amounts, resolved state, and heading-only fallback", async () => {
+  const mkCtx = ({ apiItems, domRows, sourceItem }) => {
+    const mkTextLoc = value => ({
+      waitFor: async () => {},
+      innerText: async () => value,
+      count: async () => 1,
+      first: function () { return this; },
+    });
+    const tableRows = {
+      first: () => ({ waitFor: async () => { if (!domRows.length) throw new Error("empty"); } }),
+      count: async () => domRows.length,
+      nth: i => ({
+        locator: () => ({
+          nth: j => mkTextLoc(domRows[i][j]),
+        }),
+        getByRole: () => ({
+          click: async () => {},
+        }),
+      }),
+    };
+    const sourceSection = {
+      locator: sel => mkTextLoc(sel === "h3" ? `差異 ${sourceItem.id}` : `狀態 ${sourceItem.state} · 覆核人 尚未覆核`),
+    };
+    const ctx = {
+      item: { id: "UC-15.exception", assertions: [], original_ids: {}, roles_used: [], ui_interactions: [], http_responses: [] },
+      records: { standard: {}, finance: { settlement_import_id: "s-1" } },
+      page: {
+        locator: sel => {
+          if (sel === "table.m14-table-scroll tbody tr") return tableRows;
+          if (sel === "section[aria-label='差異原始證據']") return sourceSection;
+          return mkTextLoc("差異");
+        },
+        waitForResponse: async pred => {
+          if (pred({ request: () => ({ method: () => "GET", headers: () => ({ authorization: "Bearer synthetic-finance-operator" }) }), url: () => "http://127.0.0.1:8000/api/v1/finance/reconciliation-items" })) {
+            return { status: () => 200, json: async () => ({ items: apiItems }), headers: () => ({}) };
+          }
+          return {
+            status: () => 200,
+            json: async () => ({ item: sourceItem }),
+            headers: () => ({ etag: '"1"' }),
+          };
+        },
+        waitForFunction: async () => {},
+      },
+      visit: async () => {},
+      before: async () => {},
+      after: async () => {},
+      interact: () => {},
+      ensureVisibleInViewport: async () => {},
+      check: (name, ok, expected, actual, kind = "dom") => {
+        ctx.item.assertions.push({ check: name, kind, passed: Boolean(ok), expected, actual });
+        assert.ok(ok, `${name}: expected=${expected} actual=${actual}`);
+      },
+    };
+    return ctx;
+  };
+  const validItem = {
+    id: "8dafb703-4632-4f80-bc0d-a1cfe0ad9e43",
+    difference_type: "unmatched_settlement",
+    expected_amount: { amount: "0", currency: "TWD" },
+    actual_amount: { amount: "1200", currency: "TWD" },
+    state: "open",
+    version: 1,
+  };
+  const okCtx = mkCtx({ apiItems: [validItem], domRows: [["unmatched_settlement", "0 TWD", "1200 TWD", "open"]], sourceItem: validItem });
+  await dispatchItem(okCtx);
+  assert.equal(okCtx.item.original_ids.reconciliation_id, validItem.id);
+  assert.equal(okCtx.item.original_ids.settlement_import_id, undefined);
+
+  const badAmount = { ...validItem, actual_amount: { amount: "9999", currency: "TWD" } };
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ apiItems: [badAmount], domRows: [["unmatched_settlement", "0 TWD", "9999 TWD", "open"]], sourceItem: badAmount })),
+    /expected exactly 1 open unmatched_settlement 0\/1200 TWD/,
+  );
+
+  const badState = { ...validItem, state: "resolved" };
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ apiItems: [badState], domRows: [["unmatched_settlement", "0 TWD", "1200 TWD", "resolved"]], sourceItem: badState })),
+    /expected exactly 1 open unmatched_settlement 0\/1200 TWD/,
+  );
+
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ apiItems: [validItem], domRows: [["timing", "0 TWD", "500 TWD", "open"]], sourceItem: validItem })),
+    /missing visible row unmatched_settlement 0 TWD \/ 1200 TWD \/ open/,
+  );
+});
+
+test("dispatchItem for F03 checks current comparison table rows rather than history", async () => {
+  const mkCtx = (apiCandidates, domRows) => {
+    const mkTextLoc = val => ({ waitFor: async () => {}, innerText: async () => val });
+    const compareRows = {
+      first: () => ({ waitFor: async () => {} }),
+      count: async () => domRows.length,
+      nth: i => ({
+        locator: () => ({
+          nth: j => j === 0
+            ? { locator: () => mkTextLoc(domRows[i][0]) }
+            : mkTextLoc(domRows[i][1]),
+        }),
+      }),
+    };
+    const compareTable = { locator: () => compareRows };
+    const matchingSection = {
+      getByLabel: () => ({ waitFor: async () => {}, fill: async () => {}, focus: async () => {} }),
+      getByRole: () => ({ click: async () => {} }),
+      locator: sel => sel === "table" ? { filter: () => compareTable } : mkTextLoc("歷次評估 需釐清 符合資格"),
+    };
+    const ctx = {
+      item: { id: "F03", assertions: [], original_ids: {}, roles_used: [], ui_interactions: [] },
+      records: { standard: { customer_id: "c-1" }, upgrade: { assessment: "a-1" } },
+      page: {
+        locator: sel => sel === "section[aria-labelledby='matching-title']" ? matchingSection : mkTextLoc("適合度詳情"),
+        keyboard: { press: async () => {} },
+        waitForResponse: async () => ({
+          status: () => 200,
+          json: async () => ({ evaluation_version: 7, candidates: apiCandidates }),
+        }),
+        waitForFunction: async () => {},
+      },
+      visit: async () => {},
+      before: async () => {},
+      after: async () => {},
+      interact: () => {},
+      ensureVisibleInViewport: async () => {},
+      check: (name, ok, expected, actual, kind = "dom") => {
+        ctx.item.assertions.push({ check: name, kind, passed: Boolean(ok), expected, actual });
+        assert.ok(ok, `${name}: expected=${expected} actual=${actual}`);
+      },
+    };
+    return ctx;
+  };
+  const candidates = [
+    { name: "低風險模型", state: "eligible", reason: "meets_versioned_rules" },
+    { name: "待確認模型", state: "needs_review", reason: "fixed_offer_unavailable" },
+    { name: "跨境模型", state: "excluded", reason: "market_restricted" },
+  ];
+  const okCtx = mkCtx(candidates, [
+    ["低風險模型", "符合資格 · 符合目前規則"],
+    ["待確認模型", "需釐清 · 固定方案或上架版本待確認"],
+    ["跨境模型", "已排除 · 市場受限制"],
+  ]);
+  await dispatchItem(okCtx);
+  assert.equal(okCtx.item.original_ids.needs_review_model, "待確認模型");
+
+  // Mutating current pending row to 符合資格 must fail even though history text still mentions 需釐清
+  await assert.rejects(
+    () => dispatchItem(mkCtx(candidates, [
+      ["低風險模型", "符合資格 · 符合目前規則"],
+      ["待確認模型", "符合資格 · 符合目前規則"],
+      ["跨境模型", "已排除 · 市場受限制"],
+    ])),
+    /status\/reason mismatch/,
+  );
+});
+
+test("dispatchItem for flow-model verifies contract state value and decision event detail", async () => {
+  const contractId = "ed7242ed-face-467f-850b-979ea94c1213";
+  const decisionId = "bcb5eb70-fd67-42d3-957e-aab81e6e327e";
+  const eventId = "3ac6bdcb-08cc-4e3e-9099-940e6ff49be0";
+  const mkCtx = ({ contractLabel, decisionEventId }) => {
+    const mkTextLoc = val => ({ waitFor: async () => {}, innerText: async () => val, first: function () { return this; } });
+    const contractLink = {
+      waitFor: async () => {},
+      innerText: async () => contractLabel,
+      getAttribute: async () => `#/contracts/${contractId}`,
+    };
+    const ctx = {
+      item: { id: "flow-model", assertions: [], original_ids: {}, roles_used: [], ui_interactions: [] },
+      records: {
+        standard: { customer_id: "cust-1" },
+        upgrade: { assessment: "ass-1", application_id: "app-1", contract_id: contractId, payment: "pay-1", signature: "sig-1" },
+        model: { decision: decisionId, event: eventId, version: "ver-1", bundle: "b".repeat(64), report_sha256: "r".repeat(64), signature: "sig-m", signed_sha256: "s".repeat(64), publication: "pub-1", audience: "aud-1", snapshot_sha256: "p".repeat(64), delivery: "del-1", receipt: "rec-1", content: "c".repeat(64) },
+      },
+      page: {
+        locator: sel => {
+          if (sel === "#main dt") return { filter: () => ({ locator: () => ({ locator: () => ({ first: () => contractLink }) }) }) };
+          if (sel === "#main .m03-panel") return { first: () => mkTextLoc("") };
+          if (sel === "#main button[aria-pressed]") return { first: () => ({ count: async () => 0 }) };
+          if (sel === ".decision-detail") return mkTextLoc(decisionEventId);
+          return mkTextLoc(`適合度詳情 synthetic-legendflow:app-1 ${eventId} ver-1 ${"b".repeat(64)} ${"r".repeat(64)} pub-1 del-1 cust-1`);
+        },
+        getByRole: (_role, opts) => ({
+          waitFor: async () => {},
+          click: async () => {},
+          count: async () => opts?.name === eventId ? 1 : 0,
+        }),
+        waitForResponse: async pred => {
+          const url = path => ({ request: () => ({ method: () => "GET", headers: () => ({ authorization: "Bearer synthetic-test" }) }), url: () => `http://127.0.0.1:8000${path}` });
+          if (pred(url("/api/v1/suitability-assessments/ass-1"))) return { status: () => 200, json: async () => ({}) };
+          if (pred(url("/api/v1/subscriptions/applications/app-1"))) return { status: () => 200, json: async () => ({ contract_state: "effective", contract_id: contractId, payment: { id: "pay-1" }, customer_signature: { id: "sig-1" }, evaluation_version: 2, application_version: 6 }) };
+          if (pred(url(`/api/v1/decision-cases/${decisionId}`))) return { status: () => 200, json: async () => ({ id: decisionId, event: { event_id: decisionEventId } }) };
+          if (pred(url("/api/v1/report-versions/ver-1"))) return { status: () => 200, json: async () => ({ version_number: 2, signature_id: "sig-m", signed_file_sha256: "s".repeat(64) }) };
+          if (pred(url("/api/v1/publications/pub-1"))) return { status: () => 200, json: async () => ({ signature_id: "sig-m", audience_snapshot_id: "aud-1", audience: { snapshot_sha256: "p".repeat(64) } }) };
+          if (pred(url("/api/v1/deliveries"))) return { status: () => 200, json: async () => ({ items: [{ id: "del-1", content_sha256: "c".repeat(64) }] }) };
+          return { status: () => 200, json: async () => ({ customer: { version: 12 } }) };
+        },
+        waitForFunction: async () => {},
+      },
+      visit: async () => {},
+      before: async () => {},
+      after: async () => {},
+      extra: async () => {},
+      interact: () => {},
+      ensureVisibleInViewport: async () => {},
+      check: (name, ok, expected, actual, kind = "dom") => {
+        ctx.item.assertions.push({ check: name, kind, passed: Boolean(ok), expected, actual });
+        assert.ok(ok, `${name}: expected=${expected} actual=${actual}`);
+      },
+    };
+    return ctx;
+  };
+
+  const okCtx = mkCtx({ contractLabel: "已生效", decisionEventId: eventId });
+  await dispatchItem(okCtx);
+  assert.equal(okCtx.item.original_ids.decision_event_id, eventId);
+
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ contractLabel: "尚未開始", decisionEventId: eventId })),
+    /upgrade_effective: expected=已生效 actual=尚未開始/,
+  );
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ contractLabel: "已生效", decisionEventId: "other-event" })),
+    /decision event ID mismatch/,
+  );
+});
+
+test("dispatchItem for F08 queries trace run_id rather than first posted revenue run", async () => {
+  const traceRecId = "76e44b2b-3cce-4665-9a57-460120233d3b";
+  const traceRunId = "7b09b4be-342f-4c1d-82e9-9744cd0b38e4";
+  const midnightRunId = "31be0703-80e6-4e34-b58a-5eaea1db7d1d";
+  const reconId = "8dafb703-4632-4f80-bc0d-a1cfe0ad9e43";
+  const evId = "d875bbef-e98e-5373-a88b-b4224e4adef8";
+  const filledRuns = [];
+  const mkTextLoc = val => ({ waitFor: async () => {}, innerText: async () => val, first: function () { return this; } });
+  const ctx = {
+    item: { id: "F08", assertions: [], original_ids: {}, roles_used: [], ui_interactions: [], http_responses: [] },
+    records: {
+      standard: { payment_id: "9d248766-9e0e-4b72-95e7-cd1422aa5996" },
+      finance: { recognition: traceRecId, settlement_import_id: "4c4b5143-7d0f-4281-b091-bcab8ef8941a" },
+    },
+    page: {
+      getByLabel: label => ({
+        fill: async v => { if (label === "認列批次 ID") filledRuns.push(v); },
+        locator: () => ({ getByRole: () => ({ click: async () => {} }) }),
+      }),
+      locator: sel => {
+        if (sel === "section[aria-label='原付款及履約'] table") {
+          return { filter: () => ({ locator: () => ({ filter: () => ({ locator: () => ({ nth: () => mkTextLoc(traceRunId) }) }) }) }) };
+        }
+        if (sel === "section[aria-label='原付款及履約'] details") {
+          return { filter: () => ({ first: () => ({ locator: sel2 => sel2 === "summary" ? { click: async () => {} } : { filter: () => ({ waitFor: async () => {}, locator: () => mkTextLoc("36000 TWD ／ 720 TWD ／ 35280 TWD") }) } }) }) };
+        }
+        if (sel === "section.panel") {
+          return {
+            filter: () => ({
+              getByLabel: () => ({ fill: async v => { filledRuns.push(v); } }),
+              getByRole: (role, opts) => role === "heading" ? mkTextLoc(opts.name) : { click: async () => {} },
+            }),
+          };
+        }
+        if (sel === "table.m14-table-scroll tbody tr") {
+          return { count: async () => 1, nth: () => ({ getByRole: () => ({ click: async () => {} }) }) };
+        }
+        if (sel === "section[aria-label='差異原始證據']") {
+          return {
+            locator: () => ({ selectOption: async () => {}, fill: async () => {} }),
+            getByLabel: () => ({ selectOption: async () => {}, fill: async () => {} }),
+            getByRole: () => ({ click: async () => {} }),
+            getByText: s => mkTextLoc(s),
+          };
+        }
+        return mkTextLoc("PSP 與銀行差異");
+      },
+      waitForResponse: async pred => {
+        const hit = (path, method = "GET", role = "finance-operator") => ({
+          request: () => ({ method: () => method, headers: () => ({ authorization: `Bearer synthetic-${role}` }) }),
+          url: () => `http://127.0.0.1:8000${path}`,
+        });
+        if (pred(hit("/api/v1/finance/payments/9d248766-9e0e-4b72-95e7-cd1422aa5996/trace"))) {
+          return { status: () => 200, json: async () => ({ invoice: { version: 1 }, recognitions: [{ recognition_id: traceRecId, run_id: traceRunId, period_start: "2026-12-01", period_end: "2027-01-01" }] }) };
+        }
+        if (pred(hit("/api/v1/finance/reconciliation-items", "GET", "finance-checker"))) {
+          return { status: () => 200, json: async () => ({ items: [{ id: reconId, difference_type: "unmatched_settlement", state: "investigating" }] }) };
+        }
+        if (pred(hit(`/api/v1/finance/reconciliation-items/${reconId}/source`, "GET", "finance-checker"))) {
+          return {
+            status: () => 200,
+            headers: () => ({ etag: '"3"' }),
+            json: async () => ({ item: { id: reconId, version: 3, state: "resolved", resolved_by: "checker-1" }, statement_line: { import_id: "4c4b5143-7d0f-4281-b091-bcab8ef8941a" }, resolution_evidence_asset_id: evId }),
+          };
+        }
+        if (pred(hit(`/api/v1/finance/reconciliation-items/${reconId}/resolution`, "POST", "finance-checker"))) {
+          return {
+            status: () => 200,
+            headers: () => ({ etag: '"3"' }),
+            json: async () => ({ id: reconId, version: 3, state: "resolved", resolved_by: "checker-1" }),
+          };
+        }
+        if (pred(hit("/api/v1/finance/revenue-runs"))) {
+          return { status: () => 200, json: async () => ({ items: [{ id: midnightRunId, state: "posted" }, { id: traceRunId, state: "posted" }] }) };
+        }
+        return { status: () => 200, json: async () => ({ id: traceRunId, state: "posted", version: 2 }) };
+      },
+      waitForFunction: async () => {},
+    },
+    visit: async () => {},
+    before: async () => {},
+    after: async () => {},
+    extra: async () => {},
+    interact: () => {},
+    ensureVisibleInViewport: async () => {},
+    check: (name, ok, expected, actual, kind = "dom") => {
+      ctx.item.assertions.push({ check: name, kind, passed: Boolean(ok), expected, actual });
+      assert.ok(ok, `${name}: expected=${expected} actual=${actual}`);
+    },
+    setNotRun: () => {},
+  };
+  await dispatchItem(ctx);
+  assert.deepEqual(filledRuns, [traceRunId]);
+  assert.equal(ctx.item.original_ids.revenue_run_id, traceRunId);
+  assert.notEqual(ctx.item.original_ids.revenue_run_id, midnightRunId);
+  assert.equal(ctx.item.original_ids.recognition_id, traceRecId);
 });

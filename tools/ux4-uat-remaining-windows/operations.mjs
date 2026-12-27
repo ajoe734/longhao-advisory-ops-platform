@@ -1347,21 +1347,29 @@ async function runFlowModel(ctx) {
     () => ctx.page.getByRole("button", { name: "重新查詢" }).click(),
   );
   ctx.interact("click", "重新查詢");
-  await textIncludes(ctx, "upgrade_effective", ctx.page.locator("#main"), "生效");
+  const contractDd = ctx.page.locator("#main dt").filter({ hasText: /^契約生效$/ }).locator("xpath=following-sibling::dd[1]");
+  const contractLink = contractDd.locator("a").first();
+  await textEq(ctx, "upgrade_effective", contractLink, "已生效");
+  same(ctx, "upgrade_contract_href", await contractLink.getAttribute("href"), `#/contracts/${upgrade.contract_id}`, "dom");
   await textIncludes(ctx, "legendflow_sync", ctx.page.locator("#main"), `synthetic-legendflow:${upgrade.application_id}`);
   same(ctx, "model_upgrade_contract_state", appData?.contract_state, "effective", "data");
+  same(ctx, "model_upgrade_contract_id", appData?.contract_id, upgrade.contract_id, "data");
   same(ctx, "model_upgrade_payment_id", appData?.payment?.id, upgrade.payment, "data");
   same(ctx, "model_upgrade_signature_id", appData?.customer_signature?.id, upgrade.signature, "data");
 
   await ctx.visit("research-supervisor", "/research/candidates/decision-inbox");
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "model_decision_inbox_visible", ctx.page.locator("#main"), "決策");
-  const refreshInbox = ctx.page.getByRole("button", { name: /重新整理|查詢/ }).first();
-  if (await refreshInbox.count() > 0) {
-    await refreshInbox.click();
-    ctx.interact("click", "重新整理決策收件匣");
-    await waitNotLoading(ctx.page);
-  }
+  const eventBtn = ctx.page.getByRole("button", { name: model.event, exact: true });
+  await eventBtn.waitFor({ state: "visible" });
+  const decisionDetail = await observeJson(
+    ctx,
+    `/api/v1/decision-cases/${model.decision}`,
+    () => eventBtn.click(),
+  );
+  ctx.interact("click", "開啟模型決策事件", model.event);
+  assert.equal(decisionDetail?.id, model.decision, "flow-model decision ID mismatch");
+  assert.equal(decisionDetail?.event?.event_id, model.event, "flow-model decision event ID mismatch");
+  await textIncludes(ctx, "model_decision_inbox_visible", ctx.page.locator(".decision-detail"), model.event);
 
   const versionData = await observeJson(
     ctx,
@@ -1418,6 +1426,7 @@ async function runFlowModel(ctx) {
     application_id: upgrade.application_id,
     contract_id: upgrade.contract_id,
     decision_id: model.decision,
+    decision_event_id: model.event,
     report_version_id: model.version,
     report_version_number: versionData.version_number,
     signature_id: model.signature,
@@ -1554,7 +1563,7 @@ async function runFlowPrivate(ctx) {
   if (await authHist.count() > 0) {
     await authHist.locator("summary").click();
     ctx.interact("click", "展開授權履歷");
-    await textIncludes(ctx, "private_auth_history_visible", authHist, "版本");
+    await textIncludes(ctx, "private_auth_history_visible", authHist, `版本 ${authVersion}`);
   }
   const reportHist = ctx.page.locator("details").filter({ hasText: "回報歷史" }).first();
   if (await reportHist.count() > 0) {
@@ -1599,6 +1608,7 @@ async function runFlowPrivate(ctx) {
     decision_id: priv.decision,
     report_version_id: priv.version,
     report_version_number: privVerData.version_number,
+    bundle_manifest_sha256: priv.bundle,
     signature_id: priv.signature,
     publication_id: priv.publication,
     delivery_id: priv.delivery,
@@ -2074,6 +2084,7 @@ async function runScreen(ctx) {
         `/api/v1/suitability-assessments/${upgrade.assessment}`,
         () => ctx.visit("suitability-reviewer", `/suitability/assessments/${upgrade.assessment}`),
       );
+      void assess;
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "F03_visible", ctx.page.locator("#main"), "適合度詳情");
@@ -2092,14 +2103,45 @@ async function runScreen(ctx) {
       await customerInput.focus();
       await ctx.page.keyboard.press("Tab");
       ctx.interact("keyboard", "F03 鍵盤篩選切換", "Tab");
-      await textIncludes(ctx, "F03_eligible_visible", matchingSection, "符合資格");
-      await textIncludes(ctx, "F03_exclusion_visible", matchingSection, "已排除");
-      await textIncludes(ctx, "F03_needs_review_visible", matchingSection, "需釐清");
+      const compareTable = matchingSection.locator("table").filter({ has: matchingSection.locator("caption", { hasText: "模型組合比較" }) });
+      const compareRows = compareTable.locator("tbody tr");
+      await compareRows.first().waitFor({ state: "visible" });
+      const rowCount = await compareRows.count();
+      const candidates = Array.isArray(matchView?.candidates) ? matchView.candidates : [];
+      assert.equal(rowCount, candidates.length, `F03 candidate row count mismatch: DOM=${rowCount} API=${candidates.length}`);
+      const observedRows = [];
+      for (let i = 0; i < rowCount; i++) {
+        const tr = compareRows.nth(i);
+        const name = normalizeText(await tr.locator("td").nth(0).locator("strong").innerText());
+        const statusReason = normalizeText(await tr.locator("td").nth(2).innerText());
+        const cand = candidates[i];
+        const expectedStatus = MATCHING_STATE_LABELS[cand.state] ?? cand.state;
+        const expectedReason = MATCHING_REASON_LABELS[cand.reason] ?? cand.reason;
+        assert.equal(name, cand.name, `F03 row[${i}] model name mismatch: ${name} !== ${cand.name}`);
+        assert.equal(
+          statusReason,
+          `${expectedStatus} · ${expectedReason}`,
+          `F03 row[${i}] (${name}) status/reason mismatch: ${statusReason}`,
+        );
+        observedRows.push({ cand, name, statusReason, expectedStatus, expectedReason });
+      }
+      const elig = observedRows.find(r => r.cand.state === "eligible");
+      const excl = observedRows.find(r => r.cand.state === "excluded");
+      const rev = observedRows.find(r => r.cand.state === "needs_review");
+      assert.ok(elig && excl && rev, "F03 missing one of eligible / excluded / needs_review rows in current comparison table");
+      assert.equal(new Set([elig.name, excl.name, rev.name]).size, 3, "F03 state rows must belong to distinct models");
+      same(ctx, "F03_eligible_visible", `${elig.name} · ${elig.statusReason}`, `${elig.cand.name} · 符合資格 · ${elig.expectedReason}`, "dom");
+      same(ctx, "F03_exclusion_visible", `${excl.name} · ${excl.statusReason}`, `${excl.cand.name} · 已排除 · ${excl.expectedReason}`, "dom");
+      same(ctx, "F03_needs_review_visible", `${rev.name} · ${rev.statusReason}`, `${rev.cand.name} · 需釐清 · ${rev.expectedReason}`, "dom");
+      await ctx.ensureVisibleInViewport(compareTable, "F03 模型組合比較", "center");
       await ctx.after();
       ctx.item.original_ids = {
         assessment_id: upgrade.assessment,
         customer_id: standard.customer_id,
         evaluation_version: matchView.evaluation_version,
+        eligible_model: elig.name,
+        excluded_model: excl.name,
+        needs_review_model: rev.name,
       };
       break;
     }
@@ -2408,6 +2450,12 @@ async function runScreen(ctx) {
         () => lookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click(),
       );
       ctx.interact("click", "查詢");
+      const rec = selectRecognitionRunFromTrace(trace, finance.recognition);
+      const recTable = ctx.page.locator("section[aria-label='原付款及履約'] table").filter({ hasText: "原收入認列" });
+      const recRunCell = recTable.locator("tbody tr").filter({ hasText: `${rec.period_start} 至 ${rec.period_end}` }).locator("td").nth(1);
+      await textEq(ctx, "F08_trace_recognition_run", recRunCell, rec.run_id);
+      await ctx.ensureVisibleInViewport(recRunCell, "F08 trace recognition run", "center");
+      await ctx.extra("trace-recognition");
       await textIncludes(ctx, "F08_visible", ctx.page.locator("#main"), "PSP 與銀行差異");
       const settlement = ctx.page.locator("section[aria-label='原付款及履約'] details").filter({ hasText: "清算" }).first();
       await settlement.locator("summary").click();
@@ -2419,19 +2467,22 @@ async function runScreen(ctx) {
       if (approved) await ctx.extra("check-resolution");
       const reconList = await observeJson(ctx, "/api/v1/finance/revenue-runs", () => ctx.visit("finance-operator", "/finance/revenue"));
       await waitNotLoading(ctx.page);
-      const posted = reconList.items.find(row => row.state === "posted");
-      assert.ok(posted?.id);
+      const posted = (reconList.items || []).find(row => row.id === rec.run_id && row.state === "posted");
+      assert.ok(posted?.id, `F08 missing posted revenue run ${rec.run_id} from payment trace`);
       const panel = ctx.page.locator("section.panel").filter({ has: ctx.page.getByLabel("認列批次 ID") });
       await panel.getByLabel("認列批次 ID").fill(posted.id);
       const detail = await observeJson(ctx, `/api/v1/finance/revenue-runs/${posted.id}`,
         () => panel.getByRole("button", { name: "查詢", exact: true }).click());
       ctx.interact("click", "查詢已過帳批次", posted.id);
+      assert.equal(detail.id, rec.run_id);
       assert.equal(detail.state, "posted");
-      await textEq(ctx, "F08_revenue_visible", panel.getByRole("heading", { name: `批次 ${posted.id}`, exact: true }), `批次 ${posted.id}`);
+      const revHeading = panel.getByRole("heading", { name: `批次 ${posted.id}`, exact: true });
+      await textEq(ctx, "F08_revenue_visible", revHeading, `批次 ${posted.id}`);
+      await ctx.ensureVisibleInViewport(revHeading, "F08 revenue run heading", "center");
       await ctx.after();
       ctx.item.original_ids = {
         ...ctx.item.original_ids, payment_id: standard.payment_id,
-        settlement_import_id: finance.settlement_import_id,
+        recognition_id: rec.recognition_id,
         invoice_version: trace?.invoice?.version ?? null,
         revenue_run_id: posted.id, revenue_run_version: detail.version,
       };
@@ -4412,6 +4463,53 @@ async function runInteraction(ctx) {
 // ---------------------------------------------------------------------------
 // 7. UC-15..UC-21 (35 items)
 // ---------------------------------------------------------------------------
+export const MATCHING_STATE_LABELS = Object.freeze({
+  eligible: "符合資格",
+  needs_review: "需釐清",
+  no_match: "無匹配",
+  excluded: "已排除",
+});
+
+export const MATCHING_REASON_LABELS = Object.freeze({
+  evaluation_pending: "尚未評估",
+  evaluation_stale: "來源已更新，請重新評估",
+  profile_incomplete: "適合度尚未確認或缺少授權的屬性",
+  profile_expired_or_incomplete: "投資屬性已到期或資料不足",
+  suitability_denied: "適合度未通過，停止推薦",
+  source_unavailable: "型錄或固定方案來源暫不可用",
+  ambiguous_listing: "型錄存在衝突版本",
+  listing_unavailable: "型錄未開放新訂閱",
+  risk_snapshot_unavailable: "風險資料不足或已到期",
+  market_restricted: "市場受限制",
+  risk_outside_profile: "超出有效風險範圍",
+  fixed_offer_unavailable: "固定方案或上架版本待確認",
+  qualification_required: "尚未具備方案資格",
+  service_not_assessed: "適合度尚未涵蓋該服務",
+  meets_versioned_rules: "符合目前規則",
+  eligible_listings: "已有符合資格的既有模型組合",
+  clarification_required: "請釐清缺件，補齊後重新評估",
+  no_eligible_listing: "目前沒有可推薦的組合",
+});
+
+export function selectRecognitionRunFromTrace(trace, expectedRecognitionId = null) {
+  const rows = Array.isArray(trace?.recognitions) ? trace.recognitions : [];
+  const valid = rows.filter(
+    r => r && typeof r.recognition_id === "string" && typeof r.run_id === "string",
+  );
+  const matched = expectedRecognitionId
+    ? valid.filter(r => r.recognition_id === expectedRecognitionId)
+    : valid;
+  assert.equal(
+    matched.length,
+    1,
+    `expected exactly 1 recognition in payment trace${expectedRecognitionId ? ` for ${expectedRecognitionId}` : ""}, got ${matched.length}`,
+  );
+  const rec = matched[0];
+  assert.ok(UUID_RE.test(rec.recognition_id), `invalid recognition_id in payment trace: ${rec.recognition_id}`);
+  assert.ok(UUID_RE.test(rec.run_id), `invalid run_id in payment trace: ${rec.run_id}`);
+  return rec;
+}
+
 export function selectTargetRevenueRun(runs, period) {
   const list = Array.isArray(runs) ? runs : [];
   const posted = list.filter(r => r && r.state === "posted" && typeof r.id === "string" && r.id.trim() !== "");
@@ -4536,7 +4634,6 @@ async function runUc15(ctx) {
       await ctx.after();
       ctx.item.original_ids = {
         payment_id: standard.payment_id,
-        settlement_import_id: finance.settlement_import_id,
         invoice_version: trace?.invoice?.version ?? null,
       };
       break;
@@ -4545,26 +4642,60 @@ async function runUc15(ctx) {
       const reconList = await observeJson(ctx, "/api/v1/finance/reconciliation-items", () => ctx.visit("finance-operator", "/finance/reconciliation"));
       await waitNotLoading(ctx.page);
       await ctx.before();
-      const row = ctx.page.locator("table.m14-table-scroll tbody tr").filter({ hasText: "1200" }).first();
-      let reconVer = null;
-      let reconId = null;
-      if (await row.count() > 0) {
-        const src = await observeJsonWithEtag(ctx, /\/api\/v1\/finance\/reconciliation-items\/[^/]+\/source$/, () => row.getByRole("button", { name: "查看來源" }).click());
-        reconVer = src.etagVersion ?? src.body?.item?.version ?? null;
-        reconId = src.body?.item?.id ?? null;
-        ctx.interact("click", "查看來源");
-        await waitNotLoading(ctx.page);
-      } else {
-        const src = await observeJsonWithEtag(ctx, /\/api\/v1\/finance\/reconciliation-items\/[^/]+\/source$/, () => ctx.page.locator("table.m14-table-scroll tbody tr button").first().click());
-        reconVer = src.etagVersion ?? src.body?.item?.version ?? null;
-        reconId = src.body?.item?.id ?? null;
-        ctx.interact("click", "查看差異來源");
-        await waitNotLoading(ctx.page);
+      const matchedApi = (Array.isArray(reconList?.items) ? reconList.items : []).filter(
+        r => r
+          && r.difference_type === "unmatched_settlement"
+          && r.expected_amount?.amount === "0"
+          && r.expected_amount?.currency === "TWD"
+          && r.actual_amount?.amount === "1200"
+          && r.actual_amount?.currency === "TWD"
+          && r.state === "open",
+      );
+      assert.equal(
+        matchedApi.length,
+        1,
+        `UC-15.exception expected exactly 1 open unmatched_settlement 0/1200 TWD item, got ${matchedApi.length}`,
+      );
+      const tableRows = ctx.page.locator("table.m14-table-scroll tbody tr");
+      await tableRows.first().waitFor({ state: "visible" });
+      const rowCount = await tableRows.count();
+      let matchedRow = null;
+      let matchedText = null;
+      for (let i = 0; i < rowCount; i++) {
+        const candidate = tableRows.nth(i);
+        const c0 = normalizeText(await candidate.locator("td").nth(0).innerText());
+        const c1 = normalizeText(await candidate.locator("td").nth(1).innerText());
+        const c2 = normalizeText(await candidate.locator("td").nth(2).innerText());
+        const c3 = normalizeText(await candidate.locator("td").nth(3).innerText());
+        if (c0 === "unmatched_settlement" && c1 === "0 TWD" && c2 === "1200 TWD" && c3 === "open") {
+          assert.equal(matchedRow, null, "UC-15.exception found multiple matching unmatched_settlement 1200 TWD rows");
+          matchedRow = candidate;
+          matchedText = [c0, c1, c2, c3].join(" · ");
+        }
       }
-      await textIncludes(ctx, "uc15_unmatched_discrepancy", ctx.page.locator("#main"), "差異");
+      assert.ok(matchedRow !== null, "UC-15.exception missing visible row unmatched_settlement 0 TWD / 1200 TWD / open (no fallback allowed)");
+      same(ctx, "uc15_unmatched_discrepancy", matchedText, "unmatched_settlement · 0 TWD · 1200 TWD · open", "dom");
+      const src = await observeJsonWithEtag(
+        ctx,
+        /\/api\/v1\/finance\/reconciliation-items\/[^/]+\/source$/,
+        () => matchedRow.getByRole("button", { name: "查看來源" }).click(),
+      );
+      ctx.interact("click", "查看來源", matchedApi[0].id);
+      await waitNotLoading(ctx.page);
+      const reconItem = src.body?.item;
+      assert.equal(reconItem?.id, matchedApi[0].id, "UC-15.exception source item ID mismatch");
+      assert.equal(reconItem?.difference_type, "unmatched_settlement", "UC-15.exception source difference_type mismatch");
+      assert.equal(reconItem?.expected_amount?.amount, "0", "UC-15.exception source expected_amount mismatch");
+      assert.equal(reconItem?.actual_amount?.amount, "1200", "UC-15.exception source actual_amount mismatch");
+      assert.equal(reconItem?.state, "open", "UC-15.exception source state mismatch");
+      const reconId = reconItem.id;
+      const reconVer = src.etagVersion ?? reconItem.version ?? null;
+      const sourceSection = ctx.page.locator("section[aria-label='差異原始證據']");
+      await textEq(ctx, "uc15_unmatched_source_id", sourceSection.locator("h3"), `差異 ${reconId}`);
+      await textEq(ctx, "uc15_unmatched_source_state", sourceSection.locator("p").first(), "狀態 open · 覆核人 尚未覆核");
+      await ctx.ensureVisibleInViewport(sourceSection, "UC-15.exception source detail", "center");
       await ctx.after();
       ctx.item.original_ids = {
-        settlement_import_id: finance.settlement_import_id,
         reconciliation_id: reconId,
         reconciliation_version: reconVer,
       };
@@ -4574,11 +4705,31 @@ async function runUc15(ctx) {
       await returnReconciliation(ctx);
       break;
     case "UC-15.recovered": {
+      // 0) Observe exact recognition_id and run_id from payment trace
+      await ctx.visit("finance-operator", "/finance/reconciliation");
+      await waitNotLoading(ctx.page);
+      await ctx.before();
+      const traceLookup = ctx.page.getByLabel("原付款 ID");
+      await traceLookup.fill(standard.payment_id);
+      ctx.interact("fill", "原付款 ID", standard.payment_id);
+      const trace = await observeJson(
+        ctx,
+        `/api/v1/finance/payments/${standard.payment_id}/trace`,
+        () => traceLookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click(),
+      );
+      ctx.interact("click", "查詢原付款追溯認列");
+      const rec = selectRecognitionRunFromTrace(trace, finance.recognition);
+      const recTable = ctx.page.locator("section[aria-label='原付款及履約'] table").filter({ hasText: "原收入認列" });
+      const recRunCell = recTable.locator("tbody tr").filter({ hasText: `${rec.period_start} 至 ${rec.period_end}` }).locator("td").nth(1);
+      await textEq(ctx, "uc15_trace_recognition_run", recRunCell, rec.run_id);
+      await ctx.ensureVisibleInViewport(recRunCell, "UC-15.recovered trace recognition", "center");
+      await ctx.extra("trace-recognition");
+
       // 1) Check exact seeded posted revenue run (認列) via the ID lookup form
       const runsList = await observeJson(ctx, "/api/v1/finance/revenue-runs", () => ctx.visit("finance-operator", "/finance/revenue"));
       await waitNotLoading(ctx.page);
-      await ctx.before();
       const postedRun = selectTargetRevenueRun(runsList?.items || [], finance.period);
+      assert.equal(postedRun.id, rec.run_id, `UC-15.recovered revenue run ${postedRun.id} disagrees with payment trace run ${rec.run_id}`);
       const revSection = ctx.page.locator("section.panel").filter({ has: ctx.page.getByRole("heading", { name: "期間收入認列", exact: true }) });
       const runLookup = revSection.getByLabel("認列批次 ID");
       await runLookup.waitFor({ state: "visible" });
@@ -4594,10 +4745,11 @@ async function runUc15(ctx) {
       assert.equal(runDetail?.state, "posted", `UC-15.recovered expected posted revenue run, got ${runDetail?.state}`);
       assert.ok(Number.isSafeInteger(runDetail?.version) && runDetail.version > 0, `UC-15.recovered invalid revenue run version: ${runDetail?.version}`);
       assert.ok(/^[0-9a-f]{64}$/.test(String(runDetail?.calculation_manifest_sha256 ?? "")), "UC-15.recovered missing/invalid calculation_manifest_sha256");
+      const revHeading = revSection.getByRole("heading", { name: `批次 ${postedRun.id}`, exact: true });
       await textEq(
         ctx,
         "uc15_revenue_run_posted",
-        revSection.getByRole("heading", { name: `批次 ${postedRun.id}`, exact: true }),
+        revHeading,
         `批次 ${postedRun.id}`,
       );
       await textEq(
@@ -4606,6 +4758,8 @@ async function runUc15(ctx) {
         revSection.locator("code").first(),
         runDetail.calculation_manifest_sha256,
       );
+      await ctx.ensureVisibleInViewport(revHeading, "UC-15.recovered revenue run", "center");
+      await ctx.extra("revenue-run");
 
       // 2) Check exact linked period close & balanced accounting export (結帳)
       const [closes, exportsList] = await Promise.all([
@@ -4628,6 +4782,8 @@ async function runUc15(ctx) {
         closeRowText,
         "dom",
       );
+      await ctx.ensureVisibleInViewport(closeRow, "UC-15.recovered period close", "center");
+      await ctx.extra("period-close");
       const expPanel = ctx.page.locator("section.panel").filter({ has: ctx.page.getByRole("heading", { name: "會計匯出與外部回執", exact: true }) });
       const expLookup = expPanel.getByLabel("會計匯出 ID");
       await expLookup.waitFor({ state: "visible" });
@@ -4662,6 +4818,8 @@ async function runUc15(ctx) {
         expPanel.locator("dl code").first(),
         exportDetail.export_sha256,
       );
+      await ctx.ensureVisibleInViewport(expPanel.locator("dl").first(), "UC-15.recovered accounting export", "center");
+      await ctx.extra("accounting-export");
 
       // 3) Check F21 metric detail (明細) and bind exact settlement_import_id
       const initial = await visitF21(ctx, "finance-operator", "/crm/funnel");
@@ -4675,11 +4833,14 @@ async function runUc15(ctx) {
         () => recRow.getByRole("button", { name: /查看.*來源/ }).click(),
       );
       ctx.interact("click", "下鑽對帳自動匹配率明細");
-      await textIncludes(ctx, "uc15_f21_reconciliation_detail_visible", ctx.page.locator(".analytics-drill"), "對帳自動匹配率來源紀錄");
-      await textIncludes(ctx, "uc15_f21_settlement_source_visible", ctx.page.locator(".analytics-drill"), finance.settlement_import_id);
+      const drillPanel = ctx.page.locator(".analytics-drill");
+      await textIncludes(ctx, "uc15_f21_reconciliation_detail_visible", drillPanel, "對帳自動匹配率來源紀錄");
+      await textIncludes(ctx, "uc15_f21_settlement_source_visible", drillPanel, finance.settlement_import_id);
+      await ctx.ensureVisibleInViewport(drillPanel, "UC-15.recovered F21 drill", "center");
       await ctx.after();
       ctx.item.original_ids = {
-        recognition_id: finance.recognition,
+        payment_id: standard.payment_id,
+        recognition_id: rec.recognition_id,
         settlement_import_id: finance.settlement_import_id,
         revenue_run_id: postedRun.id,
         revenue_run_version: runDetail.version,
@@ -4725,10 +4886,34 @@ async function runUc16(ctx) {
         lookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click(),
       );
       ctx.interact("click", "查詢原付款");
-      await textIncludes(ctx, "uc16_payment_visible", ctx.page.locator("#main"), standard.payment_id);
+      assert.equal(trace?.invoice?.contract_id, standard.contract_id, "UC-16.entry trace contract_id mismatch");
+      assert.ok(
+        Array.isArray(trace?.invoice?.lines)
+          && trace.invoice.lines.some(l => l.invoice_line_id === standard.invoice_line_id && l.contract_service_id === standard.contract_service_id),
+        "UC-16.entry trace invoice line/service mismatch",
+      );
+      const traceSection = ctx.page.locator("section[aria-label='原付款及履約']");
+      same(ctx, "uc16_payment_visible", await readDlValue(traceSection, "原付款／狀態"), `${standard.payment_id} · paid · 36000 TWD`, "dom");
+      same(ctx, "uc16_contract_visible", await readDlValue(traceSection, "原契約"), standard.contract_id, "dom");
+      const invDetails = traceSection.locator("details").filter({ hasText: "原發票明細" }).first();
+      await invDetails.locator("summary").click();
+      ctx.interact("click", "展開原發票明細");
+      const invRow = invDetails.locator("tbody tr").filter({ hasText: standard.invoice_line_id }).first();
+      await invRow.waitFor({ state: "visible" });
+      const invRowText = normalizeText(await invRow.innerText());
+      ctx.check(
+        "uc16_service_line_visible",
+        containsField(invRowText, standard.invoice_line_id) && containsField(invRowText, "34285.71 TWD"),
+        `includes ${standard.invoice_line_id}`,
+        invRowText,
+        "dom",
+      );
+      await ctx.ensureVisibleInViewport(traceSection, "UC-16.entry trace detail", "center");
       await ctx.after();
       ctx.item.original_ids = {
         payment_id: standard.payment_id,
+        contract_id: standard.contract_id,
+        invoice_line_id: standard.invoice_line_id,
         invoice_version: trace?.invoice?.version ?? null,
       };
       break;
@@ -5918,19 +6103,27 @@ async function runUc20(ctx) {
 }
 
 async function recoveryMetric(ctx) {
+  const expectedRefundId = ctx.records.finance.refund_id;
   const initial = await visitF21(ctx, "finance-operator", "/crm/funnel");
   await waitNotLoading(ctx.page);
   const { data: metricsData } = await applyKpiPeriod(ctx, initial, { captureBefore: false });
   const kpiRow = ctx.page.locator(".analytics > .analytics-table tbody tr").filter({ has: ctx.page.getByText("Unknown 未解時間", { exact: true }) }).first();
   await kpiRow.waitFor({ state: "visible" });
-  await observeJson(
+  const drillData = await observeJson(
     ctx,
     `${metricsPath}/unknown_resolution_time/records`,
     () => kpiRow.getByRole("button", { name: /查看.*來源/ }).click(),
   );
   ctx.interact("click", "下鑽 Unknown 未解時間 KPI 回執");
-  await textIncludes(ctx, "uc21_kpi_unknown_resolution_receipt", ctx.page.locator(".analytics-drill"), "Unknown 未解時間來源紀錄");
-  return metricsData.metric_version;
+  const hasRefundSource = (Array.isArray(drillData?.records) ? drillData.records : []).some(
+    rec => Array.isArray(rec?.sources) && rec.sources.some(s => s.module === "M14" && s.resource === "refund_unknown" && s.id === expectedRefundId),
+  );
+  assert.ok(hasRefundSource, `recoveryMetric missing M14 refund_unknown source for ${expectedRefundId}`);
+  const drillPanel = ctx.page.locator(".analytics-drill");
+  await textIncludes(ctx, "uc21_kpi_unknown_resolution_receipt", drillPanel, "Unknown 未解時間來源紀錄");
+  await textIncludes(ctx, "uc21_kpi_refund_source_visible", drillPanel, `M14 refund_unknown ${expectedRefundId}`);
+  await ctx.ensureVisibleInViewport(drillPanel, "Unknown 未解時間來源紀錄", "center");
+  return { metricVersion: metricsData.metric_version, kpiRefundSourceId: expectedRefundId };
 }
 
 async function runUc21(ctx) {
@@ -5975,11 +6168,13 @@ async function runUc21(ctx) {
       await ctx.page.locator(".recovery-detail .recovery-facts").waitFor({ state: "visible" });
       same(ctx, "uc21_original_delivery_matches", await readDlValue(ctx.page.locator(".recovery-detail .recovery-facts"), "原物件 ID"), recovery.unknown[0]);
       await ctx.extra("delivery");
-      const metricVersion = await recoveryMetric(ctx);
+      const { metricVersion, kpiRefundSourceId } = await recoveryMetric(ctx);
       await ctx.after();
       ctx.item.original_ids = {
         unknown_delivery: recovery.unknown[0],
-        recovery_version: detailRes.etagVersion ?? detailRes.body?.version ?? null, metric_version: metricVersion,
+        recovery_version: detailRes.etagVersion ?? detailRes.body?.version ?? null,
+        metric_version: metricVersion,
+        kpi_refund_source_id: kpiRefundSourceId,
       };
       break;
     }
@@ -6125,13 +6320,14 @@ async function runUc21(ctx) {
       same(ctx, "uc21_live_access_denied_zero_rows", await ctx.page.locator(".recovery-scroll tbody tr").count(), 0, "dom");
 
       // 4) KPI receipt drill on F21
-      const metricVersion = await recoveryMetric(ctx);
+      const { metricVersion, kpiRefundSourceId } = await recoveryMetric(ctx);
       await ctx.after();
       ctx.item.original_ids = {
         recoverable_delivery: recovery.recoverable,
         before_version: beforeVer,
         recovery_version: acted.etagVersion ?? acted.body?.version ?? null,
         metric_version: metricVersion,
+        kpi_refund_source_id: kpiRefundSourceId,
       };
       break;
     }

@@ -1021,21 +1021,22 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role="suitability-reviewer"),
         _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="application_id", role="member-a"),
         _rule("GET", r"^/api/v1/decision-cases$", (200,), role="research-supervisor"),
+        _rule("GET", r"^/api/v1/decision-cases/([^/]+)$", (200,), bind_id_key="decision_id", role="research-supervisor"),
         _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id", role="analyst"),
         _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), bind_id_key="publication_id", role="service-agent"),
         _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
         _rule("GET", r"^/api/v1/customers/([^/]+)/360$", (200,), bind_id_key="customer_id", role="cms-operator"),
     ]
     contracts["flow-model"]["required_dom_checks"] = (
-        "f03_suitability_detail", "upgrade_effective", "legendflow_sync",
+        "f03_suitability_detail", "upgrade_effective", "upgrade_contract_href", "legendflow_sync",
         "model_decision_inbox_visible", "model_version_visible", "model_bundle_visible",
         "model_publication_visible", "model_delivery_visible", "customer_360_visible",
     )
     contracts["flow-model"]["required_original_id_keys"] = (
         "customer_id", "customer_version", "assessment_id", "application_id",
-        "contract_id", "decision_id", "report_version_id", "report_version_number",
-        "signature_id", "bundle_manifest_sha256", "publication_id", "delivery_id",
-        "content_sha256", "evaluation_version", "application_version",
+        "contract_id", "decision_id", "decision_event_id", "report_version_id", "report_version_number",
+        "bundle_manifest_sha256", "publication_id", "delivery_id",
+        "evaluation_version", "application_version",
     )
     contracts["flow-standard"]["required_roles"] = {"cms-operator", "analyst-signer", "service-supervisor"}
     contracts["flow-standard"]["required_http"] = [
@@ -1072,8 +1073,8 @@ def _build_item_contracts(
     )
     contracts["flow-private"]["required_original_id_keys"] = (
         "contract_id", "portfolio_ref", "authorization_id", "authorization_version",
-        "workspace_version", "decision_id", "report_version_id", "report_version_number",
-        "signature_id", "publication_id", "delivery_id", "content_sha256",
+        "workspace_version", "report_version_id", "report_version_number",
+        "bundle_manifest_sha256", "publication_id", "delivery_id",
     )
     contracts["flow-sales"]["required_roles"] = {"sales-supervisor", "sales", "finance-operator"}
     contracts["flow-sales"]["required_http"] = [
@@ -1311,7 +1312,7 @@ def _build_item_contracts(
                 "f05_signed_version", "f05_signed_bundle", "f05_signed_report"),
         "F06": ("F06_visible", "F06_consent", "F06_before", "F06_claimed"),
         "F07": ("F07_visible", "F07_cohort", "F07_sample"),
-        "F08": ("F08_visible", "F08_trace_amounts", "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence", "F08_revenue_visible"),
+        "F08": ("F08_visible", "F08_trace_recognition_run", "F08_trace_amounts", "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence", "F08_revenue_visible"),
         "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied", "F09_capacity", "F09_sales_cannot_order", "F09_no_disabled_purchase"),
         "F10": ("F10_error_preserved", "F10_input_kept", "F10_new_app_progress_visible", "F10_withdrawn_visible", "F10_visible", "F10_receipts_visible"),
         "F11": ("F11_visible", "F11_unknown_notice", "F11_delivered_id", "F11_delivered",
@@ -1335,7 +1336,7 @@ def _build_item_contracts(
                 "draft_sha256", "approval_id", "complaint_id", "assignee_id", "before_version", "complaint_version"),
         "F02": ("catalog_id", "isolated_id", "version", "F02_v1_sha256", "F02_v2_sha256", "F02_v1_disclosure",
                 "F02_v2_disclosure", *(action + suffix for action, _ in CATALOG_REVIEWS for suffix in ("_version", "_evidence_id"))),
-        "F03": ("assessment_id", "customer_id", "evaluation_version"),
+        "F03": ("assessment_id", "customer_id", "evaluation_version", "eligible_model", "excluded_model", "needs_review_model"),
         "F04": ("conflict_decision", "return_decision", "version", "conflict_sha256", "event_id", "before_pct",
                 "after_pct", "analyst_id", "review_case_id", "reopen_version", "supplement_version", "assign_research_version"),
         "F05": ("review_case_id", "uploaded_version_id", "report_version_number", "source_download_sha256", "review_version", "upload_version", "professional_version",
@@ -1343,7 +1344,7 @@ def _build_item_contracts(
                 "draft_signature_id", "draft_signed_sha256"),
         "F06": ("opportunity_id", "rule_version", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"),
         "F07": ("sales_s01", "rule_version", "offer", "month", "sample", "denominator"),
-        "F08": ("reconciliation_id", "review_evidence_id", "settlement_import_id", "checker_id", "before_version", "reconciliation_version", "payment_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
+        "F08": ("reconciliation_id", "review_evidence_id", "checker_id", "before_version", "reconciliation_version", "payment_id", "recognition_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
         "F09": ("models", "matching_version"),
         "F10": ("application_id", "withdrawn_application_id", "contract_id", "before_version", "application_version", "matching_version", "handoff_id"),
         "F11": ("model_delivery", "private_delivery", "unknown_delivery", "delivery_version", "publication_id",
@@ -1352,7 +1353,7 @@ def _build_item_contracts(
         "F13": ("customer_id", "contract_id", "customer_version"),
         "F14": ("evidence_id", "source_id", "response_draft_id", "draft_version", "after_note_version", "support_case_id", "complaint_id", "before_version", "case_version"),
         "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "invoice_version", "refund_version", "preview_sha256", "invoice_line_id", "recognition_id"),
-        "F16": ("referred_payment_id", "aml_case_id", "aml_version", "neutral_export_sha256"),
+        "F16": ("referred_payment_id", "aml_case_id", "aml_version"),
         "F17": ("material_id", "policy_version", "policy_revision_sha256", "material_version", "use_id",
                 "policy_revision", "policy_maker", "policy_checker", "policy_returned_at"),
         "F18": ("audit_plan_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256"),
@@ -1404,7 +1405,7 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/customers/([^/]+)/entitlements$", (200,), bind_id_key="customer_id", role="contract-operator"),
     ]
     contracts["X4"]["required_dom_checks"] = ("x4_rejected_status", "x4_original_effective", "x4_service", "x4_right", "x4_decision", "x4_not_terminated")
-    contracts["X4"]["required_original_id_keys"] = ("rejected_application_id", "original_contract_id", "application_version", "contract_version", "customer_id", "entitlement_id", "entitlement_version", "decision_id")
+    contracts["X4"]["required_original_id_keys"] = ("rejected_application_id", "original_contract_id", "application_version", "contract_version", "customer_id", "entitlement_version", "decision_id")
     contracts["X5"]["required_roles"] = {"analyst", "analyst-reviewer", "service-agent", "delivery-operator"}
     contracts["X5"]["required_http"] = [
         _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
@@ -1488,7 +1489,7 @@ def _build_item_contracts(
         "x8_confirmed_single_journal", "x8_single_submission_after_replay",
         "x8_single_posting_after_replay",
     )
-    contracts["X8"]["required_original_id_keys"] = ("before_version", "pending_refund_id", "confirmed_refund_id", "journal_id", "lookup_key_sha256", "refund_version")
+    contracts["X8"]["required_original_id_keys"] = ("before_version", "pending_refund_id", "confirmed_refund_id", "journal_id", "receipt_id", "lookup_key_sha256", "refund_version")
     contracts["X9"]["required_roles"] = {"aml-officer", "aml-supervisor", "sales"}
     contracts["X9"]["required_http"] = [
         _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
@@ -1534,7 +1535,7 @@ def _build_item_contracts(
     contracts["UC-15.normal"]["required_dom_checks"] = ("uc15_gross_36000", "uc15_fee_720", "uc15_net_35280")
     contracts["UC-15.normal"]["required_original_id_keys"] = ("payment_id", "invoice_version")
     contracts["UC-15.exception"]["required_http"] = [_rule("GET", r"^/api/v1/finance/reconciliation-items/([^/]+)/source$", (200,), bind_id_key="reconciliation_id", role="finance-operator")]
-    contracts["UC-15.exception"]["required_dom_checks"] = ("uc15_unmatched_discrepancy",)
+    contracts["UC-15.exception"]["required_dom_checks"] = ("uc15_unmatched_discrepancy", "uc15_unmatched_source_id", "uc15_unmatched_source_state")
     contracts["UC-15.exception"]["required_original_id_keys"] = ("reconciliation_id", "reconciliation_version")
     contracts["UC-15.return"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/reconciliation-items/([^/]+)/source$", (200,), bind_id_key="reconciliation_id", role="finance-checker"),
@@ -1544,9 +1545,10 @@ def _build_item_contracts(
         "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence",
     )
     contracts["UC-15.return"]["required_original_id_keys"] = (
-        "reconciliation_id", "before_version", "reconciliation_version", "review_evidence_id", "settlement_import_id",
+        "reconciliation_id", "before_version", "reconciliation_version", "review_evidence_id",
     )
     contracts["UC-15.recovered"]["required_http"] = [
+        _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/revenue-runs/([^/]+)$", (200,), bind_id_key="revenue_run_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/period-closes$", (200,), role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/accounting-exports$", (200,), role="finance-operator"),
@@ -1555,6 +1557,7 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/analytics/metrics/automatic_reconciliation_rate/records$", (200,), role="finance-operator"),
     ]
     contracts["UC-15.recovered"]["required_dom_checks"] = (
+        "uc15_trace_recognition_run",
         "uc15_revenue_run_posted",
         "uc15_revenue_run_manifest_sha",
         "uc15_period_close_visible",
@@ -1565,6 +1568,7 @@ def _build_item_contracts(
         "uc15_f21_settlement_source_visible",
     )
     contracts["UC-15.recovered"]["required_original_id_keys"] = (
+        "payment_id",
         "recognition_id",
         "settlement_import_id",
         "revenue_run_id",
@@ -1577,8 +1581,8 @@ def _build_item_contracts(
     )
 
     contracts["UC-16.entry"]["required_http"] = [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator")]
-    contracts["UC-16.entry"]["required_dom_checks"] = ("uc16_payment_visible",)
-    contracts["UC-16.entry"]["required_original_id_keys"] = ("payment_id", "invoice_version")
+    contracts["UC-16.entry"]["required_dom_checks"] = ("uc16_payment_visible", "uc16_contract_visible", "uc16_service_line_visible")
+    contracts["UC-16.entry"]["required_original_id_keys"] = ("payment_id", "contract_id", "invoice_line_id", "invoice_version")
     contracts["UC-16.normal"]["required_roles"] = {"finance-operator", "finance-checker"}
     contracts["UC-16.normal"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
@@ -1604,7 +1608,7 @@ def _build_item_contracts(
     contracts["UC-16.return"]["required_original_id_keys"] = ("refund_id", "lookup_key_sha256", "before_version", "after_query_version", "recovery_version")
     contracts["UC-16.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator")]
     contracts["UC-16.recovered"]["required_dom_checks"] = ("uc16_journal_visible", "uc16_receipt_visible", "uc16_single_journal_entry")
-    contracts["UC-16.recovered"]["required_original_id_keys"] = ("refund_id", "journal_id", "refund_version")
+    contracts["UC-16.recovered"]["required_original_id_keys"] = ("refund_id", "journal_id", "receipt_id", "refund_version")
 
     contracts["UC-17.entry"]["required_roles"] = {"finance-operator", "aml-officer"}
     contracts["UC-17.entry"]["required_http"] = [
@@ -1779,8 +1783,8 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
         _rule("GET", r"^/api/v1/analytics/metrics/unknown_resolution_time/records$", (200,), role="finance-operator"),
     ]
-    contracts["UC-21.normal"]["required_dom_checks"] = ("uc21_original_delivery_matches", "snapshot", "uc21_kpi_unknown_resolution_receipt")
-    contracts["UC-21.normal"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version", "metric_version")
+    contracts["UC-21.normal"]["required_dom_checks"] = ("uc21_original_delivery_matches", "snapshot", "uc21_kpi_unknown_resolution_receipt", "uc21_kpi_refund_source_visible")
+    contracts["UC-21.normal"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version", "metric_version", "kpi_refund_source_id")
     contracts["UC-21.exception"]["required_http"] = [
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), if_match_from_id_key="before_version", bind_id_key="unknown_delivery", role="delivery-operator", body_fields={"action": "query_original"}),
     ]
@@ -1800,10 +1804,10 @@ def _build_item_contracts(
         "uc21_return_same_row", "uc21_return_focus_visible", "uc21_return_scroll_restored",
         "uc21_recoverable_original_id", "uc21_recoverable_succeeded_state",
         "uc21_recoverable_original_id_after", "uc21_absent_from_unknown_queue",
-        "uc21_live_access_denied_zero_rows", "uc21_kpi_unknown_resolution_receipt",
+        "uc21_live_access_denied_zero_rows", "uc21_kpi_unknown_resolution_receipt", "uc21_kpi_refund_source_visible",
     )
     contracts["UC-21.recovered"]["required_original_id_keys"] = (
-        "recoverable_delivery", "before_version", "recovery_version", "metric_version",
+        "recoverable_delivery", "before_version", "recovery_version", "metric_version", "kpi_refund_source_id",
     )
 
     # Build scenario-based approved expected-4xx allowlist (never trust resp.expected alone)
@@ -2303,6 +2307,10 @@ EXACT_DOM_FIELDS = {
     "x5_scope_pending_visible": "發布範圍待整合驗證，此版可編修及覆核。",
     "x5_current_version": "v2",
     "x5_freeze_label": "凍結此版本",
+    "x6_version_denied": "無權限或版本不存在。",
+    "uc15_unmatched_discrepancy": "unmatched_settlement · 0 TWD · 1200 TWD · open",
+    "uc15_unmatched_source_state": "狀態 open · 覆核人 尚未覆核",
+    "upgrade_effective": "已生效",
     "uc18_returned_state": "最新版 v1 · 退回補正 · 目前可用版 無",
     "uc18_v2_submitted": "最新版 v2 · 待法遵覆核 · 目前可用版 無",
     "uc20_finding_returned": "UX4 合成缺失項目 · 中 · 退回補正",
@@ -2330,6 +2338,175 @@ EXACT_DOM_FIELDS = {
     "forms_corrected_preview_receipt": "退款 100 TWD",
     "F10_input_kept": "bad-contract",
 }
+
+MATCHING_REASON_LABELS: frozenset[str] = frozenset((
+    "尚未評估",
+    "來源已更新，請重新評估",
+    "適合度尚未確認或缺少授權的屬性",
+    "投資屬性已到期或資料不足",
+    "適合度未通過，停止推薦",
+    "型錄或固定方案來源暫不可用",
+    "型錄存在衝突版本",
+    "型錄未開放新訂閱",
+    "風險資料不足或已到期",
+    "市場受限制",
+    "超出有效風險範圍",
+    "固定方案或上架版本待確認",
+    "尚未具備方案資格",
+    "適合度尚未涵蓋該服務",
+    "符合目前規則",
+    "已有符合資格的既有模型組合",
+    "請釐清缺件，補齊後重新評估",
+    "目前沒有可推薦的組合",
+))
+
+FORBIDDEN_NEUTRAL_AML_MARKERS: tuple[str, ...] = (
+    "疑似洗錢",
+    "命中",
+    "受限工作區",
+    "AML/CFT 受限",
+    "uc17_supervisor_return_info",
+    "uc17_re_escalate",
+)
+
+KPI_DESTINATION_HEADINGS: frozenset[str] = frozenset((
+    "通路交付",
+    "財務對帳",
+    "退款核決",
+    "業務機會",
+    "客服一案到底",
+))
+
+KPI_COMPLETENESS_LABELS: frozenset[str] = frozenset((
+    "完整",
+    "含未完成樣本",
+    "不可計算",
+    "依分層呈現",
+))
+
+KPI_SPECS: dict[str, dict[str, str | None]] = {
+    "eligible_match_rate": {"title": "合資格匹配率", "source": "匹配完成評估", "denominator_label": "完成有效評估會員", "unit": "ratio", "destination": None},
+    "recommendation_acceptance_rate": {"title": "推薦接受率", "source": "匹配建議與實際訂閱", "denominator_label": "有效推薦組合", "unit": "ratio", "destination": None},
+    "signal_processing_time": {"title": "訊號處理時間", "source": "Decision Event／分析師確認或簽署", "denominator_label": "已處理事件", "unit": "minutes", "destination": None},
+    "research_basis_completeness": {"title": "研究依據完整率", "source": "正式對客決策與研究版本", "denominator_label": "正式對客決策", "unit": "ratio", "destination": None},
+    "valid_delivery_rate": {"title": "有效交付率", "source": "M08 受眾快照／M09 權益核對與交付回執", "denominator_label": "各發布應交付會員次數", "unit": "ratio", "destination": "通路交付"},
+    "same_source_upgrade_rate": {"title": "同來源升級率", "source": "M10 已成熟來源指派", "denominator_label": "成熟有效指派", "unit": "ratio", "destination": None},
+    "rule_conversion_rate": {"title": "規則整體成功率", "source": "M10 版本化有效候選", "denominator_label": "成熟有效候選", "unit": "ratio", "destination": None},
+    "renewal_rate": {"title": "到期 cohort 續約率", "source": "M02 可續約契約／M10 已成立續約", "denominator_label": "到期且可續約客戶", "unit": "ratio", "destination": None},
+    "automatic_reconciliation_rate": {"title": "對帳自動匹配率", "source": "M14 結算匯入匹配結果", "denominator_label": "已處理的待對帳交易", "unit": "ratio", "destination": "財務對帳"},
+    "refund_completion_time": {"title": "退款完成時間", "source": "M14 退款請求／外部確認", "denominator_label": "有成功回執的退款", "unit": "minutes", "destination": "退款核決"},
+    "service_cost_per_customer": {"title": "每戶服務成本", "source": "M13 履約／服務成本與期間有效服務戶", "denominator_label": "各服務鏈的同期有效服務戶", "unit": "TWD", "destination": "客服一案到底"},
+    "audit_evidence_time": {"title": "查核取證時間", "source": "稽核範圍與證據包就緒紀錄", "denominator_label": "完成取證案件", "unit": "minutes", "destination": None},
+    "unknown_resolution_time": {"title": "Unknown 未解時間", "source": "M07 簽署、M09 交付、M14 退款／原筆一致性核對", "denominator_label": "查明且完成核對案件", "unit": "minutes", "destination": None},
+}
+
+
+def _validate_kpi_dom_checks(
+    item_id: str,
+    metric_id: str,
+    original_ids: dict[str, object],
+    get_dom,
+    require_exact_str,
+    *,
+    is_f21: bool = False,
+) -> None:
+    spec = KPI_SPECS.get(metric_id)
+    require(spec is not None, f"{item_id}: unknown KPI metric_id {metric_id!r}")
+    assert spec is not None
+    title = str(spec["title"])
+    source = str(spec["source"])
+    denom_label = str(spec["denominator_label"])
+    unit = str(spec["unit"])
+    pinned_dest = spec["destination"]
+
+    require_exact_str("source version", f"{source} · {original_ids['source_version']}")
+
+    drill_row = get_dom("drill heading")
+    drill_val = str(drill_row["actual"])
+    drill_prefix = f"{title}來源紀錄"
+    require(
+        drill_row["expected"] == drill_val
+        and (drill_val == drill_prefix or (drill_val.startswith(drill_prefix + " · ") and len(drill_val) > len(drill_prefix) + 3)),
+        f"{item_id}: 'drill heading' must match {drill_prefix!r} (optionally ' · <group>'), got {drill_row!r}",
+    )
+
+    denom_row = get_dom("denominator")
+    denom_val = str(denom_row["actual"])
+    denom_re = re.compile(
+        rf"^分母：{re.escape(denom_label)} (—|[\d,]+(?:\.\d+)?) · 觀測 (\d+) · 待結果 (\d+)$"
+    )
+    denom_m = denom_re.fullmatch(denom_val)
+    require(
+        denom_row["expected"] == denom_val and denom_m is not None,
+        f"{item_id}: 'denominator' must match label {denom_label!r}, got {denom_row!r}",
+    )
+    assert denom_m is not None
+    denom_num_raw = denom_m.group(1)
+    pending_count = int(denom_m.group(3))
+
+    metric_row = get_dom("metric")
+    metric_val = str(metric_row["actual"])
+    require(metric_row["expected"] == metric_val, f"{item_id}: 'metric' expected/actual mismatch: {metric_row!r}")
+
+    unit_patterns = {
+        "ratio": r"^\d+(?:\.\d{1,2})?%$",
+        "minutes": r"^[\d,]+(?:\.\d{1,6})? 分鐘$",
+        "TWD": r"^[\d,]+(?:\.\d{1,6})? 元$",
+    }
+    if not is_f21:
+        comp_row = get_dom("completeness")
+        comp_val = str(comp_row["actual"])
+        require(
+            comp_row["expected"] == comp_val and comp_val in KPI_COMPLETENESS_LABELS,
+            f"{item_id}: 'completeness' must be valid KPI completeness label, got {comp_row!r}",
+        )
+        if comp_val in ("不可計算", "依分層呈現"):
+            require(metric_val == comp_val, f"{item_id}: 'metric' must equal {comp_val!r} when completeness is {comp_val!r}, got {metric_val!r}")
+        else:
+            require(
+                re.fullmatch(unit_patterns[unit], metric_val) is not None,
+                f"{item_id}: 'metric' {metric_val!r} does not match unit {unit!r}",
+            )
+            require(denom_num_raw != "—" and float(denom_num_raw.replace(",", "")) > 0, f"{item_id}: numeric completeness requires positive denominator, got {denom_num_raw!r}")
+            if comp_val == "完整":
+                require(pending_count == 0, f"{item_id}: completeness '完整' requires 待結果 0, got {pending_count}")
+            elif comp_val == "含未完成樣本":
+                require(pending_count >= 1, f"{item_id}: completeness '含未完成樣本' requires 待結果 >= 1, got {pending_count}")
+        if metric_id == "service_cost_per_customer":
+            require(
+                comp_val == "不可計算" and metric_val == "不可計算",
+                f"{item_id}: pinned M service_cost_per_customer must remain '不可計算', got metric={metric_val!r} completeness={comp_val!r}",
+            )
+        dest_row = get_dom("destination heading")
+        dest_val = str(dest_row["actual"])
+        if pinned_dest is not None:
+            require(
+                dest_row["expected"] == pinned_dest and dest_val == pinned_dest,
+                f"{item_id}: 'destination heading' must equal {pinned_dest!r}, got {dest_row!r}",
+            )
+        else:
+            require(
+                dest_row["expected"] == dest_val and dest_val in KPI_DESTINATION_HEADINGS,
+                f"{item_id}: 'destination heading' must be a known destination heading, got {dest_row!r}",
+            )
+    else:
+        require(
+            re.fullmatch(unit_patterns[unit], metric_val) is not None,
+            f"{item_id}: 'metric' {metric_val!r} does not match unit {unit!r}",
+        )
+        require(denom_num_raw != "—" and float(denom_num_raw.replace(",", "")) > 0, f"{item_id}: F21 denominator must be positive, got {denom_num_raw!r}")
+        require_exact_str("destination heading", str(pinned_dest))
+
+    require_exact_str("return to F21", "#/crm/funnel")
+
+
+def _validate_neutral_aml_dom(item_id: str, row: dict[str, object], forbidden_ids: tuple[str, ...]) -> None:
+    actual = str(row["actual"])
+    for marker in FORBIDDEN_NEUTRAL_AML_MARKERS:
+        require(marker not in actual, f"{item_id}: neutral AML DOM {row['check']!r} leaked restricted marker {marker!r}")
+    for fid in forbidden_ids:
+        if fid:
+            require(fid not in actual, f"{item_id}: neutral AML DOM {row['check']!r} leaked restricted ID {fid!r}")
 
 
 def _validate_business_dom_values(
@@ -2362,7 +2539,9 @@ def _validate_business_dom_values(
         if name in EXACT_DOM_FIELDS:
             require_exact_str(name, EXACT_DOM_FIELDS[name])
 
-    if item_id == "X5":
+    if item_id.startswith("KPI-"):
+        _validate_kpi_dom_checks(item_id, item_id[4:], original_ids, get_dom, require_exact_str)
+    elif item_id == "X5":
         require_contains("x5_control_publication", str(original_ids["publication_id"]))
         require_contains("x5_control_delivery", str(original_ids["delivery_id"]))
         require_contains("x5_draft_visible", str(original_ids["review_case_id"]))
@@ -2373,8 +2552,73 @@ def _validate_business_dom_values(
         require_contains("forms_missing_recognition", "earned_reversal_amount requires recognition_id")
         require_exact_str("forms_cross_field_input_kept", "100")
         require_contains("forms_f15_visible", "依原發票試算退款")
+    elif item_id == "handoff":
+        require_contains("handoff_unauthorized_denied", "forbidden")
+        require_contains("handoff_complaint_section", "原案件交接")
+        require_contains("handoff_complaint_queue", "獨立法遵／申訴")
     elif item_id == "UC-15.entry":
         require_contains("uc15_contract_link_visible", str(original_ids["contract_id"]))
+    elif item_id == "UC-15.exception":
+        require_exact_str("uc15_unmatched_source_id", f"差異 {original_ids['reconciliation_id']}")
+    elif item_id == "UC-15.recovered":
+        require_exact_str("uc15_trace_recognition_run", str(original_ids["revenue_run_id"]))
+        require_contains("uc15_f21_reconciliation_detail_visible", "對帳自動匹配率來源紀錄")
+    elif item_id == "UC-16.entry":
+        require_exact_str("uc16_payment_visible", f"{original_ids['payment_id']} · paid · 36000 TWD")
+        require_exact_str("uc16_contract_visible", str(original_ids["contract_id"]))
+        require_contains("uc16_service_line_visible", str(original_ids["invoice_line_id"]))
+        require_contains("uc16_service_line_visible", "34285.71 TWD")
+    elif item_id == "flow-model":
+        require_contains("f03_suitability_detail", "適合度詳情")
+        require_exact_str("upgrade_contract_href", f"#/contracts/{original_ids['contract_id']}")
+        require_contains("legendflow_sync", f"synthetic-legendflow:{original_ids['application_id']}")
+        require_contains("model_decision_inbox_visible", str(original_ids["decision_event_id"]))
+        require_contains("model_version_visible", str(original_ids["report_version_id"]))
+        require_contains("model_bundle_visible", str(original_ids["bundle_manifest_sha256"]))
+        require_contains("model_publication_visible", str(original_ids["publication_id"]))
+        require_contains("model_delivery_visible", str(original_ids["delivery_id"]))
+        require_contains("customer_360_visible", str(original_ids["customer_id"]))
+    elif item_id == "flow-standard":
+        require_contains("standard_customer", str(original_ids["customer_id"]))
+        require_contains("fulfillment_35_min", "35 分鐘")
+        require_contains("fulfillment_contract_service", str(original_ids["contract_service_id"]))
+        require_contains("cost_unavailable_no_invented_rate", "不可計算")
+        require_contains("standard_cost_drill_visible", "每戶服務成本來源紀錄")
+    elif item_id == "flow-private":
+        require_contains("advisor_sees_portfolio", str(original_ids["portfolio_ref"]))
+        require_contains("supervisor_sees_portfolio", str(original_ids["portfolio_ref"]))
+        require_contains("private_auth_history_visible", f"版本 {original_ids['authorization_version']}")
+        require_contains("private_adoption_not_execution", "執行狀態未知")
+        require_contains("member_a_isolated", "目前沒有可檢視的親帶契約")
+        require_contains("private_version_visible", str(original_ids["report_version_id"]))
+        require_contains("private_bundle_visible", str(original_ids["bundle_manifest_sha256"]))
+        require_contains("private_delivery_visible", str(original_ids["delivery_id"]))
+        require_contains("private_delivery_visible", str(original_ids["publication_id"]))
+    elif item_id == "flow-sales":
+        require_contains("worklist_s01_visible", "S01")
+        require_contains("sales_opportunity_visible", "業務機會")
+        require_contains("sales_opportunity_converted", "已轉換")
+        require_contains("funnel_screening_visible", "篩選品質")
+        require_contains("sales_economics_visible", "三條服務鏈的收入與成本")
+        cohort_row = get_dom("sales_cohort_version")
+        cohort_val = str(cohort_row["actual"])
+        rv = str(original_ids["rule_version"])
+        require(
+            cohort_row["expected"] == cohort_val
+            and re.fullmatch(rf".+・{re.escape(rv)}・\d{{4}}-\d{{2}}", cohort_val) is not None,
+            f"flow-sales: sales_cohort_version must match '<offer>・{rv}・YYYY-MM', got {cohort_row!r}",
+        )
+    elif item_id == "flow-control":
+        require_contains("flow_control_payment", str(original_ids["payment_id"]))
+        require_contains("flow_control_economics", "三條服務鏈的收入與成本")
+        require_contains("flow_control_refund", str(original_ids["journal_id"]))
+        require_contains("flow_control_commission_trace", "原獎金批次與退款調整")
+        require_contains("flow_control_aml_case", "案件")
+        require_contains("flow_control_sales_neutral_aml", "申請檢核狀態")
+        _validate_neutral_aml_dom(item_id, get_dom("flow_control_sales_neutral_aml"), (str(original_ids.get("referred_payment_id", "")),))
+        require_contains("flow_control_material_visible", "v2")
+        require_contains("flow_control_people_visible", "人員資格與權限")
+        require_contains("flow_control_recovery_visible", "結果")
     elif item_id == "F01":
         require_contains("F01_visible", "我的工作")
         require_exact_str("F01_draft", "草稿 " + str(original_ids["draft_id"]))
@@ -2385,6 +2629,23 @@ def _validate_business_dom_values(
             require_exact_str(prefix + "_disclosure", str(original_ids[prefix + "_disclosure"]))
         require(original_ids["catalog_id"] != original_ids["isolated_id"] and
                 original_ids["F02_v1_sha256"] != original_ids["F02_v2_sha256"], "F02: indistinguishable snapshots")
+    elif item_id == "F03":
+        require_contains("F03_visible", "適合度詳情")
+        models = [str(original_ids[k]) for k in ("eligible_model", "excluded_model", "needs_review_model")]
+        require(len(set(models)) == 3 and all(m.strip() for m in models), "F03: models must be 3 distinct non-empty names")
+        for chk, key, state_lbl in (
+            ("F03_eligible_visible", "eligible_model", "符合資格"),
+            ("F03_exclusion_visible", "excluded_model", "已排除"),
+            ("F03_needs_review_visible", "needs_review_model", "需釐清"),
+        ):
+            row = get_dom(chk)
+            val = str(row["actual"])
+            prefix = f"{original_ids[key]} · {state_lbl} · "
+            reason = val[len(prefix):] if val.startswith(prefix) else ""
+            require(
+                row["expected"] == val and val.startswith(prefix) and reason in MATCHING_REASON_LABELS,
+                f"F03: {chk!r} must match '<model> · {state_lbl} · <reason>' for {original_ids[key]!r}, got {row!r}",
+            )
     elif item_id == "F04":
         require_contains("F04_visible", "異 hash 隔離中")
         require_exact_str("F04_source", str(original_ids["conflict_sha256"]))
@@ -2393,6 +2654,8 @@ def _validate_business_dom_values(
         require_exact_str("F04_assigned", "已指派分析師 " + str(original_ids["analyst_id"]))
         require(original_ids["conflict_decision"] != original_ids["return_decision"], "F04: wrong decision")
     elif item_id == "F05":
+        require_contains("F05_visible", str(original_ids["review_case_id"]))
+        require_contains("f05_diff_visible", "版本比較")
         require_contains("f05_signed_version", str(original_ids["report_version_id"]))
         require_contains("f05_signed_bundle", str(original_ids["bundle_manifest_sha256"]))
         require_contains("f05_signed_report", str(original_ids["report_sha256"]))
@@ -2405,13 +2668,20 @@ def _validate_business_dom_values(
         require_exact_str("F06_consent", str(original_ids["consent_evidence_id"])[:8])
         require_exact_str("F06_claimed", str(original_ids["owner_id"])[:8] + "…")
     elif item_id == "F07":
+        require_contains("F07_visible", "績效")
         sample, denominator = original_ids["sample"], original_ids["denominator"]
         require(all(type(v) is int and v > 0 for v in (sample, denominator)), "F07: invalid mature cohort")
         require_exact_str("F07_cohort", f"{original_ids['offer']}・{original_ids['rule_version']}・{original_ids['month']}")
         require_exact_str("F07_sample", f"{sample}／{denominator}")
     elif item_id == "F08":
+        require_contains("F08_visible", "PSP 與銀行差異")
+        require_exact_str("F08_trace_recognition_run", str(original_ids["revenue_run_id"]))
         require_exact_str("F08_revenue_visible", "批次 " + str(original_ids["revenue_run_id"]))
+    elif item_id == "F09":
+        require_contains("F09_sales_queue_denied", "無權限")
     elif item_id == "F11":
+        require_contains("F11_visible", str(original_ids["model_delivery"]))
+        require_contains("F11_unknown_notice", "結果未明，僅查詢原交付，不重送。")
         for state, key in (("delivered", "model_delivery"), ("accepted", "private_delivery"), ("unknown", "unknown_delivery")):
             require_contains("F11_" + state, "目前狀態：" + state)
             require_contains("F11_" + state + "_id", str(original_ids[key]))
@@ -2434,14 +2704,83 @@ def _validate_business_dom_values(
             count = get_dom("F13_rows_" + key)["actual"]
             require(type(count) is int and count > 0, f"F13: missing {key} records")
             require_exact_str("F13_summary_" + key, f"查看實際摘要（{count}）")
+    elif item_id == "X1":
+        deliv_id = str(original_ids["delivery_id"])
+        require_contains("x1_model_delivery_visible", deliv_id)
+        multi_row = get_dom("x1_multi_recipient_deliveries_visible")
+        multi_exp = str(multi_row["expected"])
+        multi_act = str(multi_row["actual"])
+        second_id = multi_exp[9:] if multi_exp.startswith("includes ") else ""
+        require(
+            second_id != "" and second_id != deliv_id and _contains_field(multi_act, second_id),
+            f"X1: x1_multi_recipient_deliveries_visible must verify distinct second delivery ID, got {multi_row!r}",
+        )
+        require_contains("x1_multi_recipient_content_match", str(original_ids["content_sha256"])[:12])
+        acc_row = get_dom("x1_distinct_acceptance_ids")
+        acc_exp = str(acc_row["expected"])
+        acc_id = acc_exp[9:] if acc_exp.startswith("includes ") else ""
+        require(
+            acc_id != "" and _contains_field(str(acc_row["actual"]), acc_id),
+            f"X1: x1_distinct_acceptance_ids must verify acceptance ID, got {acc_row!r}",
+        )
+        require_contains("x1_delivery_not_presumed", deliv_id)
+    elif item_id == "X2":
+        require_contains("x2_member_a_empty", "目前沒有可檢視的親帶契約")
+        require_contains("x2_member_b_has_contract", str(original_ids["contract_id"]))
+        require_contains("x2_withdrawal_confirmed", "已撤回資料授權。")
+        require_contains("x2_advisor_revoked", "目前沒有可檢視的親帶契約")
+        require_contains("x2_supervisor_revoked", "待會員確認資料用途")
+    elif item_id == "X3":
+        require_contains("x3_assessment_visible", "適合度詳情")
     elif item_id == "X4":
         require_exact_str("x4_decision", str(original_ids["decision_id"]))
+    elif item_id == "X7":
+        require_contains("x7_delivery_visible", str(original_ids["model_delivery"]))
+        rev_row = get_dom("x7_revoke_effective")
+        require(
+            rev_row["expected"] == "已撤除 or 已撤回 or revoked"
+            and re.search(r"已撤除|已撤回|撤銷|revoked", str(rev_row["actual"]), re.IGNORECASE) is not None,
+            f"X7: x7_revoke_effective must show revocation status, got {rev_row!r}",
+        )
+        den_row = get_dom("x7_member_a_denied")
+        require(
+            den_row["expected"] == "無權限 or 找不到 or 查無"
+            and re.search(r"無權限|找不到|不存在|查無|denied|403|404", str(den_row["actual"]), re.IGNORECASE) is not None
+            and str(original_ids["model_delivery"]) not in str(den_row["actual"]),
+            f"X7: x7_member_a_denied must show denial without leaking delivery ID, got {den_row!r}",
+        )
+    elif item_id == "X8":
+        lk = str(original_ids["lookup_key_sha256"])
+        require(HEX64.fullmatch(lk) is not None, "X8: lookup_key_sha256 must be 64-hex")
+        require_exact_str("x8_same_lookup_key", lk)
+        require_contains("x8_pending_unknown", "外部結果未知，待查原單")
+        require_contains("x8_confirmed_single_journal", str(original_ids["journal_id"]))
+        require_contains("x8_single_submission_after_replay", str(original_ids["receipt_id"]))
+    elif item_id == "X9":
+        case_id = str(original_ids["aml_case_id"])
+        require_contains("x9_officer_sees_case", case_id)
+        require_contains("x9_supervisor_sees_case", case_id)
+        require_contains("x9_sales_denied_aml_case", "無權限檢視此資料")
+        require_contains("x9_sales_neutral_panel", "申請檢核狀態")
+        _validate_neutral_aml_dom(item_id, get_dom("x9_sales_neutral_panel"), (case_id, str(original_ids.get("payment_id", ""))))
+        cn_row = get_dom("x9_cross_tenant_not_found")
+        require(
+            cn_row["expected"] == "找不到 or 不存在 or 無權限"
+            and re.search(r"找不到|不存在|查無|無權限|not found", str(cn_row["actual"]), re.IGNORECASE) is not None
+            and case_id not in str(cn_row["actual"]),
+            f"X9: x9_cross_tenant_not_found must verify not-found without leaking case_id, got {cn_row!r}",
+        )
     elif item_id == "F15":
+        require_contains("F15_visible", "退款工作佇列")
         require_contains("F15_journal_visible", str(original_ids["journal_id"]))
     elif item_id == "F16":
+        require_contains("aml_restricted_heading", "AML/CFT 受限工作區")
         require_contains("F16_payment", str(original_ids["referred_payment_id"]))
         require_contains("F16_supervisor_case", str(original_ids["aml_case_id"]))
+        require_contains("sales_neutral_panel", "申請檢核狀態")
+        _validate_neutral_aml_dom(item_id, get_dom("sales_neutral_panel"), (str(original_ids["aml_case_id"]), str(original_ids["referred_payment_id"])))
     elif item_id == "F17":
+        require_contains("F17_policy_heading", "制度版本與公司核定")
         require_exact_str("F17_reviewed_policy", str(original_ids["policy_revision_sha256"]))
         maker, checker = original_ids["policy_maker"], original_ids["policy_checker"]
         revision, at = original_ids["policy_revision"], original_ids["policy_returned_at"]
@@ -2451,37 +2790,64 @@ def _validate_business_dom_values(
         require_exact_str("F17_maker", f"v{revision} · 退回補正 · 提案人 {maker}")
         require_exact_str("F17_checker", f"退修 · {at} · {checker}")
     elif item_id == "F18":
+        require_contains("audit_plans_heading", "年度／專案稽核")
         require_contains("F18_event", str(original_ids["event_id"]))
         for name in ("F18_report", "F18_reviewed_report"):
             require_contains(name, str(original_ids["report_sha256"]))
     elif item_id == "F19":
+        require_contains("F19_visible", "人員資格與權限")
         require_exact_str("F19_person", f"人員 ID {original_ids['staff_id']}・版本 {original_ids['people_version']}")
         require_contains("F19_approved", "個人交易申報・已核准・")
         require_contains("F19_change", str(original_ids["change_id"]))
+    elif item_id == "UC-17.entry":
+        require_contains("uc17_referral_received", "已收件。")
+        require_contains("uc17_case_links_payment", str(original_ids["payment_id"]))
+    elif item_id == "UC-17.normal":
+        require_contains("uc17_edd_recorded", "uc17_edd_review")
+    elif item_id == "UC-17.exception":
+        require_contains("uc17_sales_denied_case", "無權限檢視此資料")
+        _validate_neutral_aml_dom(item_id, get_dom("uc17_sales_denied_case"), (str(original_ids["aml_case_id"]),))
+    elif item_id == "UC-17.return":
+        require_contains("uc17_escalate_recorded", "uc17_escalate_for_return")
+        require_contains("uc17_return_reason_visible", "uc17_supervisor_return_info")
+    elif item_id == "UC-17.recovered":
+        require_contains("uc17_re_escalate_recorded", "uc17_re_escalate")
+        require_contains("uc17_neutral_status_only", "申請檢核狀態")
+        _validate_neutral_aml_dom(item_id, get_dom("uc17_neutral_status_only"), (str(original_ids["aml_case_id"]), str(original_ids["payment_id"])))
+    elif item_id == "UC-19.entry":
+        require_contains("uc19_people_visible", "人員資格與權限")
+        require_contains("uc19_review_due_visible", "複核期限")
     elif item_id == "UC-19.exception":
+        require_contains("uc19_hr_people_visible", "人員資格與權限")
         require_contains("uc19_self_pending", "個人交易申報・待覆核・")
         require_exact_str("uc19_blocked_title", str(original_ids["work_title"]))
         block = str(original_ids["signing_block"])
         require(block in SIGNING_BLOCKS, "UC-19.exception: unrelated signing block")
         require_contains("uc19_signing_block", "本人簽署狀態：" + SIGNING_BLOCKS[block])
     elif item_id == "UC-19.return":
+        require_contains("uc19_recuse_recorded", "迴避已記錄。")
+        require_contains("uc19_reassign_recorded", "改派已記錄。")
         require_contains("uc19_reassigned_assignee_visible", str(original_ids["reassigned_staff_id"]))
     elif item_id == "F14":
+        require_contains("F14_visible", "客服")
+        require_contains("F14_handoff_visible", "獨立法遵／申訴")
         require_exact_str("F14_response_draft", "草稿 " + str(original_ids["response_draft_id"]))
     elif item_id == "F21":
-        require(original_ids["metric"] == "automatic_reconciliation_rate", "F21: incorrect metric")
+        _validate_kpi_dom_checks(item_id, str(original_ids["metric"]), original_ids, get_dom, require_exact_str, is_f21=True)
         require_exact_str("source route", "#/finance/reconciliation")
-        require_exact_str("destination heading", "財務對帳")
-        require_exact_str("return to F21", "#/crm/funnel")
         require_contains("snapshot", "Asia/Taipei")
         require_contains("snapshot", str(original_ids["metric_version"]))
-        require_contains("source version", str(original_ids["source_version"]))
     elif item_id == "F20":
         require_exact_str("F20_original", str(original_ids["unknown_delivery"]))
     elif item_id == "X6":
-        for check in ("x6_original_id", "x6_reviewer_original_id"):
-            require_exact_str(check, str(original_ids["signature_id"]))
+        require_contains("x6_revoked_alert", "找不到原業務物件")
+        require_contains("x6_kpi_denied", "目前身分無權查看此資料。")
+        require_exact_str("x6_original_id", str(original_ids["signature_id"]))
+        require_exact_str("x6_reviewer_original_id", str(original_ids["signature_id"]))
+        require_contains("x6_reviewer_sees_pending", str(original_ids["signature_id"]))
     elif item_id == "F10":
+        require_contains("F10_new_app_progress_visible", "訂閱進度")
+        require_contains("F10_receipts_visible", "LegendFlow 同步")
         require_contains("F10_visible", str(original_ids["application_id"]))
     elif item_id == "UC-18.exception":
         require_exact_str("uc18_pending_sha", str(original_ids["revision_sha256"]))
@@ -2505,10 +2871,7 @@ def _validate_business_dom_values(
         require_exact_str("uc16_same_lookup_key_after_handoff", lk)
     elif item_id == "UC-16.recovered":
         require_contains("uc16_journal_visible", str(original_ids["journal_id"]))
-        if original_ids.get("receipt_id"):
-            require_contains("uc16_receipt_visible", str(original_ids["receipt_id"]))
-    elif item_id == "UC-17.entry":
-        require_contains("uc17_case_links_payment", str(original_ids["payment_id"]))
+        require_contains("uc16_receipt_visible", str(original_ids["receipt_id"]))
     elif item_id == "UC-18.return":
         v2_row = get_dom("uc18_v2_visible")
         require(
@@ -2517,13 +2880,25 @@ def _validate_business_dom_values(
             f"UC-18.return: 'uc18_v2_visible' must match exact token 'v2' (not 'v20'), got {v2_row!r}",
         )
     elif item_id == "UC-19.recovered":
+        require_contains("uc19_compliance_supervisor_view", "人員資格與權限")
+        require_contains("uc19_hr_supervisor_view", "人員資格與權限")
         require_contains("uc19_independent_approved", "個人交易申報・已核准・")
         require_contains("uc19_hr_sees_approved", "個人交易申報・已核准・")
+    elif item_id == "UC-20.entry":
+        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_contains("uc20_plan_selected", "證據包封存")
     elif item_id == "UC-20.normal":
+        require_contains("audit_plans_heading", "年度／專案稽核")
         pack_sha = str(original_ids["evidence_pack_sha256"])
         require(HEX64.fullmatch(pack_sha) is not None, "UC-20.normal: evidence_pack_sha256 must be 64-hex")
         require_contains("uc20_evidence_pack_sha", pack_sha)
+    elif item_id == "UC-20.exception":
+        require_contains("uc20_remediation_submitted", "已提交改善證據")
+    elif item_id == "UC-20.return":
+        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_contains("uc20_reviewer_workspace", "年度／專案稽核")
     elif item_id == "UC-20.recovered":
+        require_contains("audit_plans_heading", "年度／專案稽核")
         report_sha = str(original_ids["report_sha256"])
         require(HEX64.fullmatch(report_sha) is not None, "UC-20.recovered: report_sha256 must be 64-hex")
         require_contains("uc20_board_report_sha", report_sha)
@@ -2535,13 +2910,34 @@ def _validate_business_dom_values(
         require_exact_str("uc21_original_delivery_matches", str(original_ids["unknown_delivery"]))
         require_contains("snapshot", "指標口徑 " + str(original_ids["metric_version"]))
         require_contains("uc21_kpi_unknown_resolution_receipt", "Unknown 未解時間來源紀錄")
+        refund_src = str(original_ids["kpi_refund_source_id"])
+        require(refund_src != str(original_ids["unknown_delivery"]), "UC-21.normal: kpi_refund_source_id must differ from unknown_delivery")
+        require_contains("uc21_kpi_refund_source_visible", f"M14 refund_unknown {refund_src}")
+    elif item_id == "UC-21.exception":
+        require_contains("uc21_still_unknown_not_failed", "結果未知")
+        require_contains("uc21_still_unknown_not_failed", str(original_ids["unknown_delivery"]))
     elif item_id == "UC-21.return":
         require_exact_str("uc21_refund_id_preserved", str(original_ids["refund_id"]))
     elif item_id == "UC-21.recovered":
         rec_id = str(original_ids["recoverable_delivery"])
         require_exact_str("uc21_recoverable_original_id", rec_id)
         require_exact_str("uc21_recoverable_original_id_after", rec_id)
+        succ_row = get_dom("uc21_recoverable_succeeded_state")
+        succ_act = str(succ_row["actual"])
+        require(
+            succ_row["expected"] == "已成功 or 供應商已回報成功"
+            and ("已成功" in succ_act or "供應商已回報成功" in succ_act)
+            and _contains_field(succ_act, rec_id)
+            and "結果未知" not in succ_act,
+            f"UC-21.recovered: uc21_recoverable_succeeded_state must verify succeeded state for {rec_id!r}, got {succ_row!r}",
+        )
+        require_contains("uc21_kpi_unknown_resolution_receipt", "Unknown 未解時間來源紀錄")
+        refund_src = str(original_ids["kpi_refund_source_id"])
+        require(refund_src != rec_id, "UC-21.recovered: kpi_refund_source_id must differ from recoverable_delivery")
+        require_contains("uc21_kpi_refund_source_visible", f"M14 refund_unknown {refund_src}")
     elif item_id == "receipts":
+        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_contains("receipts_audit_events_visible", "稽核事件")
         require_contains("receipts_outbox", str(original_ids["outbox_event_id"]))
         require_contains("receipts_publication_visible", str(original_ids["publication_id"]))
         require_contains("receipts_model_version", str(original_ids["report_version_id"]))
@@ -2557,12 +2953,13 @@ def _validate_business_dom_values(
         before = get_dom("midnight:before:total")["actual"]
         after = get_dom("midnight:after:total")["actual"]
         total = get_dom("midnight:midnight:total")["actual"]
-        require(
-            isinstance(before, (int, float)) and isinstance(after, (int, float)) and isinstance(total, (int, float))
-            and not isinstance(before, bool) and not isinstance(after, bool) and not isinstance(total, bool)
-            and abs((float(before) + float(after)) - float(total)) <= 1e-6,
-            f"midnight: before ({before!r}) + after ({after!r}) must equal midnight total ({total!r})",
-        )
+        require(before == 1200 and get_dom("midnight:before:total")["expected"] == 1200, f"midnight: before total must equal 1200, got {before!r}")
+        require(after == 108000 and get_dom("midnight:after:total")["expected"] == 108000, f"midnight: after total must equal 108000, got {after!r}")
+        require(total == 109200 and get_dom("midnight:midnight:total")["expected"] == 109200, f"midnight: midnight total must equal 109200, got {total!r}")
+        cost_row = get_dom("cost:sum")
+        require(cost_row["expected"] == 900.01 and cost_row["actual"] == 900.01, f"midnight: cost:sum must equal 900.01, got {cost_row!r}")
+        rev_row = get_dom("revenue:posted:3:total")
+        require(rev_row["expected"] == "104000" and rev_row["actual"] == "104000", f"midnight: revenue:posted:3:total must equal '104000', got {rev_row!r}")
         for zcheck in ("midnight:before:zone", "midnight:after:zone", "midnight:midnight:zone"):
             zrows = [a for a in assertions if a["kind"] == "dom" and a["check"] == zcheck]
             if zrows:
@@ -2946,10 +3343,26 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
     link("flow-private", "F12", "contract_id", "portfolio_ref", "workspace_version", "authorization_version")
     link("flow-private", "X2", "contract_id", "authorization_id", workspace_version="before_version")
     link("F01", "F14", "support_case_id", "complaint_id")
-    link("flow-model", "F05", "report_version_id", "signature_id", "bundle_manifest_sha256")
+    link("flow-model", "F05", "report_version_id", "bundle_manifest_sha256")
     link("flow-standard", "F13", "customer_id", "contract_id", "customer_version")
     link("F13", "X4", "customer_id", contract_id="original_contract_id")
     link("forms", "F15", "payment_id", "invoice_line_id", "invoice_version", "recognition_id")
+    link("F08", "UC-15.recovered", "payment_id", "recognition_id", "revenue_run_id")
+    link("forms", "UC-15.recovered", "payment_id", "recognition_id")
+    link("UC-15.recovered", "F15", "payment_id", "recognition_id")
+    link("UC-16.entry", "F15", "payment_id", "invoice_line_id", "invoice_version")
+    link("UC-21.normal", "UC-16.recovered", kpi_refund_source_id="refund_id")
+    link("UC-21.recovered", "UC-16.recovered", kpi_refund_source_id="refund_id")
+    if "midnight" in observed and "F08" in observed:
+        require(
+            observed["F08"]["revenue_run_id"] != observed["midnight"]["approved_run_id"],
+            "F08: revenue_run_id must not equal midnight approved_run_id",
+        )
+    if "midnight" in observed and "UC-15.recovered" in observed:
+        require(
+            observed["UC-15.recovered"]["revenue_run_id"] != observed["midnight"]["approved_run_id"],
+            "UC-15.recovered: revenue_run_id must not equal midnight approved_run_id",
+        )
     link("UC-16.return", "UC-21.return", "refund_id", "recovery_version")
     link("UC-16.normal", "F15", refund_id="pending_id")
     link("UC-16.recovered", "F15", "refund_id", "refund_version", "journal_id")
