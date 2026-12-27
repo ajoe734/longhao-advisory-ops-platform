@@ -1,3 +1,341 @@
+diff --git a/api/openapi.yaml b/api/openapi.yaml
+index c6bc1751d35a8495fe576503bcb9616e343929bd..56f1ebfa87e1787f9f726e4f808372994a2d43d5 100644
+--- a/api/openapi.yaml
++++ b/api/openapi.yaml
+@@ -32392,6 +32392,7 @@ components:
+       type: object
+       additionalProperties: false
+       properties:
++        reply_due_at: *id017
+         event_id: *id001
+         provider_transaction_ref:
+           type: string
+@@ -32708,6 +32709,8 @@ components:
+       type: object
+       additionalProperties: false
+       properties:
++        revision_of: *id001
++        revision_version: *id018
+         customer_id: *id001
+         contract_id: *id001
+         original_payment_id: *id001
+@@ -32744,6 +32747,10 @@ components:
+       type: object
+       additionalProperties: false
+       properties:
++        revision_of: {anyOf: [*id001, {type: 'null'}]}
++        retained_payment_id: {anyOf: [*id001, {type: 'null'}]}
++        refund_route: {type: string, enum: [original_payment]}
++        returned_reason: {type: [string, 'null'], maxLength: 80}
+         id: *id001
+         tenant_id: *id001
+         version: *id018
+@@ -38374,6 +38381,19 @@ components:
+       type: object
+       additionalProperties: false
+       properties:
++        revision_of: {anyOf: [*id001, {type: 'null'}]}
++        retained_payment_id: {anyOf: [*id001, {type: 'null'}]}
++        revision_version: {anyOf: [*id018, {type: 'null'}]}
++        service_periods:
++          type: array
++          items:
++            type: object
++            additionalProperties: false
++            properties:
++              invoice_line_ref: *id001
++              served_days: {type: integer, minimum: 0}
++              unserved_days: {type: integer, minimum: 0}
++            required: [invoice_line_ref, served_days, unserved_days]
+         customer_id: *id001
+         contract_id: *id001
+         original_payment_id: *id001
+diff --git a/apps/admin/src/features/finance/RefundDraft.tsx b/apps/admin/src/features/finance/RefundDraft.tsx
+index 905ba30c659864b9302a027c2343e6db0a84dc14..16965e66a851baadb99ab1d84f9e283481953b19 100644
+--- a/apps/admin/src/features/finance/RefundDraft.tsx
++++ b/apps/admin/src/features/finance/RefundDraft.tsx
+@@ -35,7 +35,7 @@ function denied(failure: unknown) {
+   return failure instanceof M14ApiError && [401, 403].includes(failure.problem.status);
+ }
+ 
+-export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payment: PaymentTrace }) {
++export function RefundDraft({ fetcher, payment, previous }: { fetcher: typeof fetch; payment: PaymentTrace; previous?: Refund }) {
+   const invoice = payment.invoice;
+   const [allocations, setAllocations] = useState(() => [allocationInput()]);
+   const [preview, setPreview] = useState<{
+@@ -136,6 +136,7 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
+       const currency = payment.original_payment.currency;
+       const amount = (value: string) => ({ amount: value, currency });
+       const body = {
++        ...(previous ? { revision_of: previous.id, revision_version: previous.version } : {}),
+         customer_id: invoice.customer_id,
+         contract_id: invoice.contract_id,
+         original_payment_id: payment.payment_id,
+@@ -205,6 +206,8 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
+ 
+   return <section className="panel">
+     <h2>依原發票試算退款</h2>
++    <p>款項僅退回原付款。替代受款未開放。</p>
++    {previous && <p>修正原案 {previous.id} · 第 {previous.version} 版，修正後須再次獨立覆核。</p>}
+     <PaymentDetails trace={payment} />
+     <ActionError error={error} />
+     {submission.kind === "blocked" && <p role="alert">無法安全保存或讀取送核紀錄。請重新查詢原付款，確認原案前請勿再送。</p>}
+@@ -269,6 +272,9 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
+     {preview && submission.kind === "editing" && <section aria-label="退款試算結果">
+       <p>退款 {money(preview.value.requested_amount)} · 可退餘額 {money(preview.value.available_payment_amount)}</p>
+       <p>政策 {preview.value.calculation_policy_version} · 正式核定 {preview.value.policy_status}</p>
++      {preview.value.service_periods?.map(row => <p key={row.invoice_line_ref}>
++        {row.invoice_line_ref} · 已履約 {row.served_days} 天 ／ 未履約 {row.unserved_days} 天</p>)}
++      {preview.value.retained_payment_id && <p>保留付款 {preview.value.retained_payment_id}，原服務繼續。</p>}
+       <AllocationTable rows={preview.value.allocations} />
+       <p>核對上方契約、原付款與分配後送核。獨立覆核前不會出款或入帳。</p>
+       <button type="button" disabled={busy} onClick={submit}>送交獨立覆核</button>
+diff --git a/apps/admin/src/features/finance/api.ts b/apps/admin/src/features/finance/api.ts
+index 9a4e485eebab4104e8d1ca60c5b6d8e831e5bbcc..450e5b88b0d1ea5da6d20438b3c6d9b730ceaaa4 100644
+--- a/apps/admin/src/features/finance/api.ts
++++ b/apps/admin/src/features/finance/api.ts
+@@ -62,6 +62,8 @@ export interface ReconciliationSource {
+ }
+ 
+ export interface RefundPreview {
++  retained_payment_id?: string | null;
++  service_periods?: {invoice_line_ref: string; served_days: number; unserved_days: number}[];
+   original_payment_id: string;
+   requested_amount: Money;
+   available_payment_amount: Money;
+diff --git a/apps/admin/src/features/finance_control/RefundApproval.tsx b/apps/admin/src/features/finance_control/RefundApproval.tsx
+index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a84a1d2f7b0cd5494b9788a7fac668be34005b3d 100644
+--- a/apps/admin/src/features/finance_control/RefundApproval.tsx
++++ b/apps/admin/src/features/finance_control/RefundApproval.tsx
+@@ -1,16 +1,25 @@
+-import React, { FormEvent, useState } from "react";
++import { type FormEvent, useRef, useState } from "react";
+ import type { Refund, ViewState } from "./types";
+ import { isAllowed } from "./viewState";
+ 
+-export function RefundApproval({
++export function RefundApproval(props: Parameters<typeof Review>[0]) {
++  const row = "value" in props.state && props.state.value;
++  return <Review key={row ? row.id + ":" + row.version : props.state.kind} {...props} />;
++}
++
++function Review({
+   state,
+   onDecision,
+   onReload,
+ }: {
+   state: ViewState<Refund>;
+-  onDecision: (decision: "approve" | "reject" | "request_changes", reasonCode: string) => void;
++  onDecision: (decision: "approve" | "reject" | "request_changes", reasonCode: string, evidence: string) => Promise<void>;
+   onReload: () => void;
+ }) {
++  const [evidence, setEvidence] = useState("");
++  const pending = useRef(false);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState(false);
+   const [reasonCode, setReasonCode] = useState("");
+   if (state.kind === "loading") return <p role="status">退款核准頁載入中…</p>;
+   if (state.kind === "denied") return <p role="alert">無權限查看此退款，或退款不存在。</p>;
+@@ -18,11 +27,19 @@ export function RefundApproval({
+   if (state.kind === "empty") return <p>{state.message}</p>;
+   if (state.kind === "processing") return <p role="status">退款處理中，收據：{state.receiptId}</p>;
+   const refund = state.value;
+-  const allowed = isAllowed(refund.allowed_actions, "approve_refund");
++  const allowed = state.kind === "ready" && !busy && isAllowed(refund.allowed_actions, "approve_refund");
+   const needsReconciliation = refund.state === "reconciliation_required";
+   const submit = (decision: "approve" | "reject" | "request_changes") => (event: FormEvent) => {
+     event.preventDefault();
+-    if (reasonCode.trim()) onDecision(decision, reasonCode.trim());
++    if (!allowed || pending.current || !reasonCode.trim() || !evidence.trim()) return;
++    pending.current = true;
++    setBusy(true);
++    setError(false);
++    void onDecision(decision, reasonCode.trim(), evidence.trim()).catch(() => {
++      pending.current = false;
++      setBusy(false);
++      setError(true);
++    });
+   };
+   return (
+     <section className="m14-panel" aria-labelledby="refund-title">
+@@ -62,13 +79,16 @@ export function RefundApproval({
+           ))}
+         </tbody>
+       </table>
+-      <form>
++      {error && <p role="alert">覆核未確認，請重載原案確認最新版本。</p>}
++      <form onSubmit={event => event.preventDefault()}>
+         <label>
+           核准理由
+           <input required maxLength={80} value={reasonCode} onChange={event => setReasonCode(event.target.value)} />
+         </label>
+-        <button disabled={!allowed || !reasonCode.trim()} onClick={submit("approve")}>核准退款</button>
+-        <button disabled={!allowed || !reasonCode.trim()} onClick={submit("reject")}>拒絕</button>
++        <label>覆核證據 ID <input name="evidence" required value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
++        <button disabled={!allowed || !reasonCode.trim() || !evidence.trim()} onClick={submit("request_changes")}>退回重算</button>
++        <button disabled={!allowed || !reasonCode.trim() || !evidence.trim()} onClick={submit("approve")}>核准退款</button>
++        <button disabled={!allowed || !reasonCode.trim() || !evidence.trim()} onClick={submit("reject")}>拒絕</button>
+         {!allowed && <p>不同製作人且具 finance_checker 權限時才可核准；受限服務要等核准後才可執行。</p>}
+       </form>
+     </section>
+diff --git a/apps/admin/src/features/finance_control/types.ts b/apps/admin/src/features/finance_control/types.ts
+index a8b35e6efa56cd21d9b547071a4225692ec46bc2..fa9be68fa69a7b130ff7bb0123465ea64279e23a 100644
+--- a/apps/admin/src/features/finance_control/types.ts
++++ b/apps/admin/src/features/finance_control/types.ts
+@@ -84,6 +84,10 @@ export interface RefundAllocation {
+ }
+ 
+ export interface Refund {
++  revision_of?: string | null;
++  returned_reason?: string | null;
++  retained_payment_id?: string | null;
++  refund_route?: "original_payment";
+   id: string;
+   tenant_id: string;
+   version: number;
+diff --git a/apps/admin/src/screens/finance.tsx b/apps/admin/src/screens/finance.tsx
+index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..c9c24c2bd41cfa861ec7dad13e65d3e30c123ec0 100644
+--- a/apps/admin/src/screens/finance.tsx
++++ b/apps/admin/src/screens/finance.tsx
+@@ -9,6 +9,7 @@ import type { AccountingExport, Page, ReconciliationItem, Refund, RevenueRun } f
+ import {
+   financeRequest, type CommissionRefundTrace, type PaymentTrace, type PeriodClose, type ReconciliationSource, type RefundImpact,
+ } from "../features/finance/api";
++import { RefundApproval } from "../features/finance_control/RefundApproval";
+ import { RefundDraft } from "../features/finance/RefundDraft";
+ import { AllocationTable, money, PaymentDetails, StatementDetails } from "../features/finance/TraceDetails";
+ 
+@@ -181,6 +182,9 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
+   const { record, error, reload } = useFinanceRecord<RefundImpact | Refund>(fetcher, trace ? path + "/impact" : path);
+   const impact = record && "refund" in record.value ? record.value : null;
+   const refund = record && ("refund" in record.value ? record.value.refund : record.value);
++  const [revise, setRevise] = useState(false);
++  const { record: source, error: sourceError } = useFinanceRecord<PaymentTrace>(fetcher,
++    revise && refund?.allowed_actions.includes("revise_refund") ? "/finance/payments/" + refund.original_payment_id + "/trace" : null);
+   const needsLookup = refund && ["submitted", "reconciliation_required", "failed"].includes(refund.state);
+   return <section className="panel">
+     <h2>退款 {id}</h2>
+@@ -195,6 +199,21 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
+         <dt>原付款</dt><dd>{refund.original_payment_id}</dd>
+         <dt>外部退款編號／確認時間</dt><dd>{refund.provider_refund_ref ?? "—"} ／ {refund.confirmed_at ?? "待確認"}</dd>
+       </dl>
++      <p>契約 {refund.contract_id} · 契約終止與出款進度分開處理。受款限原付款。</p>
++      {refund.returned_reason && <p>退回原因 {refund.returned_reason}</p>}
++      {refund.revision_of && <a href={"#/finance/refunds/" + refund.revision_of}>前一版 {refund.revision_of}</a>}
++      {refund.retained_payment_id && <p>保留付款 {refund.retained_payment_id}</p>}
++      {refund.allowed_actions.includes("revise_refund") && <button onClick={() => setRevise(true)}>修正原案</button>}
++      <ActionError error={sourceError} />
++      {source && source.value.payment_id === refund.original_payment_id && refund.allowed_actions.includes("revise_refund") &&
++        <RefundDraft fetcher={fetcher} payment={source.value} previous={refund} />}
++      {record?.etag && refund.state === "approval_pending" && refund.allowed_actions.includes("approve_refund") &&
++        <RefundApproval state={{kind: "ready", value: refund}} onReload={reload}
++          onDecision={async (decision, reason, evidence) => {
++            await financeRequest(fetcher, path + "/approval", { key: idempotencyKey("approve_refund"), etag: record.etag,
++              body: {decision, reason_code: reason, evidence_asset_ids: [evidence]} });
++            reload();
++          }} />}
+       {refund.state === "submitted" && <StatePanel kind="pending" request={refund.provider_refund_ref ?? id}
+         owner={refund.prepared_by} sent="未提供" last="未提供" next="等待 PSP 回執或重查原單" query={reload} />}
+       {refund.state === "reconciliation_required" && <StatePanel kind="unknown" request={refund.provider_refund_ref ?? id}
+@@ -258,12 +277,40 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
+   </section>;
+ }
+ 
++interface Dispute {
++  payment_id: string; notice_id: string; version: number; reply_due_at: string | null;
++  state: "open" | "answered" | "won" | "lost"; notice_evidence_id: string; can_reply: boolean;
++  reply: {asset_ids: string[]} | null;
++}
++
++function DisputeQueue({ fetcher }: {fetcher: typeof fetch}) {
++  const path = "/finance/disputes";
++  const { record, error, reload } = useFinanceRecord<{items: Dispute[]}>(fetcher, path);
++  const labels = {open: "待處理", answered: "已記錄回覆，待結果", won: "申覆成功", lost: "拒付成立，鎖定退款"};
++  return <section className="panel">
++    <h2>拒付與退款核對</h2>
++    <button onClick={reload}>重查拒付</button>
++    <ActionError error={error} />
++    {record?.value.items.map(row => <article key={row.notice_id}>
++      <h3>原付款 {row.payment_id}</h3>
++      <p>{labels[row.state]} · 回覆期限 {row.reply_due_at ?? "待確認"} · 通知證據 {row.notice_evidence_id}</p>
++      {row.reply && <p>回覆證據 {row.reply.asset_ids.join("、")}</p>}
++      {row.can_reply && <FinanceCommandForm label="記錄拒付回覆" run={async data => {
++        await financeRequest(fetcher, path + "/" + row.payment_id, {key: idempotencyKey("record_dispute"),
++          etag: '"' + row.version + '"', body: {action: "reply", notice_id: row.notice_id, evidence_asset_ids: [data.get("asset")]}});
++        reload();
++      }}><label>回覆證據 ID <input name="asset" required /></label></FinanceCommandForm>}
++    </article>)}
++  </section>;
++}
++
+ export function FinanceRefundScreen({ fetcher, identity, path, template }: ScreenProps) {
+   const id = routeParam(path, template);
+   const financeRole = !identity || identity.roles.some(role => role === "finance_operator" || role === "finance_checker");
+   if (id) return <><FinanceWorkspaceNavigation current="refunds" /><RefundDetails key={id} fetcher={fetcher} id={id} trace={financeRole} /></>;
+   return <>
+     <FinanceWorkspaceNavigation current="refunds" />
++    {financeRole && <DisputeQueue fetcher={fetcher} />}
+     <IdLookup label="退款 ID" base="/finance/refunds" />
+     {(!identity || identity.roles.includes("finance_operator")) && <PaymentLookup fetcher={fetcher} draft />}
+     {financeRole && <section className="panel">
+diff --git a/apps/admin/src/screens/operations.tsx b/apps/admin/src/screens/operations.tsx
+index 5cdf4cc8314e3ba6253aa43da75cc66b51eb657c..c2ca98db9191134b6e2675c138373aa00a4d7ff9 100644
+--- a/apps/admin/src/screens/operations.tsx
++++ b/apps/admin/src/screens/operations.tsx
+@@ -19,8 +19,8 @@ import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commi
+ import { getCaseWithClosure } from "../features/service_cases/CaseDetail";
+ import { AppealRefundPanel, CaseDetail, FetchM13Api, M13ApiError, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
+ import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceCase, ServiceResponse, ViewState as M13View } from "../features/service_cases/types";
+-import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RefundApproval, RefundList, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
+-import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, Refund, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
++import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
++import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
+ import { addDays, attachSyntheticEvidence, fetchDevIdentities, idempotencyKey, navigate, routeParam, useViewState, type DevIdentity } from "../shell/runtime";
+ import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination } from "./common";
+ 
+@@ -430,42 +430,6 @@ export function ReconciliationScreen({ fetcher, identity }: ScreenProps) {
+   return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><FinanceWorkbench state={state} onResolve={resolve} onReload={reload} /></>;
+ }
+ 
+-export function RefundScreen({ path, template, fetcher, identity }: ScreenProps) {
+-  const id = routeParam(path, template);
+-  const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
+-  const [error, setError] = useState<string | null>(null);
+-  const refundPagination = useCursorPagination();
+-  const [list, reloadList] = useViewState<M14View<M14Page<Refund>>>(
+-    () => api.listRefunds({ limit: 50, cursor: refundPagination.cursor, asOf: refundPagination.asOf }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+-      : { kind: "empty" as const, message: "目前沒有退款案件。" }).catch((failure) => m14Failed<M14Page<Refund>>(failure)),
+-    { kind: "loading" }, [api, refundPagination.cursor, refundPagination.asOf],
+-  );
+-  const [state, reload] = useViewState<M14View<Refund>>(
+-    () => id ? api.getRefund(id).then((result) => ({ kind: "ready" as const, value: result.value }))
+-      .catch((failure) => m14Failed<Refund>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
+-    { kind: "loading" }, [api, id],
+-  );
+-  const decide = async (decision: "approve" | "reject" | "request_changes", reasonCode: string) => {
+-    if (!id) return;
+-    try {
+-      const current = await api.getRefund(id);
+-      await api.approveRefund(id, current.etag, { decision, reason_code: reasonCode }, idempotencyKey("approve_refund"));
+-      setError(null);
+-      refundPagination.reset();
+-      reloadList();
+-      reload();
+-    } catch (failure) { setError(describe(failure)); }
+-  };
+-  return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><RefundList
+-    state={list}
+-    onOpen={(refundId) => navigate(`/finance/refunds/${refundId}`)}
+-    onReload={reloadList}
+-    pageNumber={refundPagination.pageNumber}
+-    onNextPage={refundPagination.next}
+-    onPreviousPage={refundPagination.canGoPrevious ? refundPagination.previous : null}
+-  />{id && <RefundApproval state={state} onDecision={decide} onReload={reload} />}</>;
+-}
+-
+ export function RevenueScreen({ fetcher }: ScreenProps) {
+   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
+   const revenuePagination = useCursorPagination();
 diff --git a/apps/api/src/longhao_platform/app.py b/apps/api/src/longhao_platform/app.py
 index 68c7e7bd7d2ec8d52aaf87bdc5b01bf1aec47c85..a55c88699b17010b8debc593b1af388b2171918f 100644
 --- a/apps/api/src/longhao_platform/app.py
@@ -1136,7 +1474,7 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..30b0f003d443ec5783cab912e4ba0639
      for item in allocations:
 diff --git a/qa/test_ux_v5_refund.py b/qa/test_ux_v5_refund.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c26b2fa43a9ed9dcf179f220d4c8edd220893d78
+index 0000000000000000000000000000000000000000..9678347d9b3dc98bc8a55ff74a99dd5ed3b4aad5
 --- /dev/null
 +++ b/qa/test_ux_v5_refund.py
 @@ -0,0 +1,441 @@
@@ -1174,7 +1512,7 @@ index 0000000000000000000000000000000000000000..c26b2fa43a9ed9dcf179f220d4c8edd2
 +    context = ActorContext(desk.world.tenant_id, str(provider.id), provider.roles, principal_type="service")
 +    payment_service = desk.harness.service("M14", "service")
 +    notice = {
-+        "event_id": str(uuid4()), "provider_transaction_ref": f"ptx-{payment}",
++        "event_id": str(uuid4()), "provider_transaction_ref": desk.trace(payment)["provider_transaction_ref"],
 +        "payment_intent_id": payment, "status": "disputed", "provider_occurred_at": iso(desk.now),
 +        "amount": money(desk.harness.m14_state().payments[desk.world.tenant_id, payment].amount),
 +        "evidence_asset_id": desk.evidence("payment notice"),
@@ -1581,6 +1919,22 @@ index 0000000000000000000000000000000000000000..c26b2fa43a9ed9dcf179f220d4c8edd2
 +    assert seen[1][0] == {"expected_clearance_id": seen[0][1], "expected_clearance_version": seen[0][2]}
 +    assert seen[0][1] and seen[0][2] > 0
 +    flow.check_private(refused, approved, blocked)
+diff --git a/tests/diagnostics/ux5-refund-approval-inflight.test.mjs b/tests/diagnostics/ux5-refund-approval-inflight.test.mjs
+index 53860a7557375147f1f4037049bdd627c874e4bc..f83442906fe95642f35f93f3137f8d143510e010 100644
+--- a/tests/diagnostics/ux5-refund-approval-inflight.test.mjs
++++ b/tests/diagnostics/ux5-refund-approval-inflight.test.mjs
+@@ -82,6 +82,11 @@ function mount(t) {
+       input.dispatchEvent(new window.Event("input", { bubbles: true }));
+     });
+     assert.equal(input.value, reason);
++    const evidence = document.querySelector("form input[name=evidence]");
++    act(() => {
++      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(evidence, uuid(78));
++      evidence.dispatchEvent(new window.Event("input", { bubbles: true }));
++    });
+   }
+   function open(refund) {
+     render({ kind: "ready", value: refund });
 diff --git a/tests/modules/aml_cft/test_ux5_persistence_recovery.py b/tests/modules/aml_cft/test_ux5_persistence_recovery.py
 index 4b6da8107f296feedef3e3c0f3ef2510e39591d1..9c1c94206d98aba294d5a8e89174d8f9c0336a41 100644
 --- a/tests/modules/aml_cft/test_ux5_persistence_recovery.py
