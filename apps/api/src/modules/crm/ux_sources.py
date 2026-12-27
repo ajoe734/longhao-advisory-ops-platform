@@ -818,7 +818,9 @@ class SourceCrmService(CrmService):
     def _pending(self, state, tenant, source, now):
         # Retain the exact event across upstream feed rotation and lost responses.
         pending = {row.signal.id: row.signal for row in self._source_rows(state, tenant, source)
-                   if row.waiting}
+                   if row.waiting or (source == "S05" and row.reason in {"automatic_renewal", "already_renewed"}
+                                      and row.signal.service_ends_at and row.evaluated_at < row.signal.service_ends_at <= now
+                                      and (row.facts or {}).get("renewal", {}).get("payment") == "settled")}
         for row in self._source_provider().signals(tenant, source):
             if row.source != source or row.occurred_at > now:
                 continue
@@ -910,7 +912,7 @@ class SourceCrmService(CrmService):
         facts, renewal = self._live_facts(tenant, signal, offer, now)
         if source == "S05":
             # Contract operations and finance act on these whether or not sales may contact the customer.
-            self._renewal_fact_checks(check, signal, renewal)
+            self._renewal_fact_checks(check, signal, renewal, now)
         checks.append(("contact_basis", self._contact_basis_reason(state, tenant, signal)))
         checks.append(("contact_limits", self._contact_limit_reason(state, tenant, signal, now)))
         check("suitability", not signal.eligible or (source in UPGRADE_SOURCES and not self._upgrade_suitability(
@@ -975,9 +977,14 @@ class SourceCrmService(CrmService):
         return window is None or demand.recorded_at >= signal.occurred_at - timedelta(days=window)
 
     @staticmethod
-    def _renewal_fact_checks(check, signal, facts):
+    def _renewal_fact_checks(check, signal, facts, now):
         check("contract_dates", facts is not None and not same_day(signal.service_ends_at, facts.ends_at), "contract_dates_conflict")
         payment = facts.payment_blocker if facts else None
+        if facts and not facts.termination_registered:
+            route = facts.settled_route(now, retention=bool(signal.demand and signal.demand.kind in RETENTION_KINDS))
+            # Normal automatic renewals still go through the usual contact and mode checks.
+            if route and route != "automatic_renewal":
+                payment = route
         check("renewal_payment", payment is not None, payment)
         check("renewal_notice", facts is not None and facts.termination_registered, "non_renewal_registered")
 

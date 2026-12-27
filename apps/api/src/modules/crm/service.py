@@ -913,7 +913,7 @@ class CrmService:
         if self.source_inputs is None:
             return False
         facts = self.source_inputs.renewal(contract.tenant_id, contract.contract_id, None, now)
-        return facts is not None and facts.offer_blocker() is not None
+        return facts is not None and facts.offer_blocker(now) is not None
 
     @staticmethod
     def _renewal_case(
@@ -1284,6 +1284,10 @@ class CrmService:
             facts = self.source_inputs.renewal(tenant, signal.current_contract_id, signal.current_entitlement_id, now)
             if facts and not same_day(assignment.service_ends_at, facts.ends_at):
                 return "contract_dates_conflict"
+            retention = bool(signal.demand and signal.demand.kind in RETENTION_KINDS)
+            blocker = facts.offer_blocker(now, retention=retention) if facts else None
+            if facts and (facts.payment == "settled" or facts.successor_contract_id):
+                return blocker
             rule = state.source_rules.get((tenant, "S05", assignment.rule_number))
             if (assignment.corrections and rule and rule.settings.renewal_window_days
                     and assignment.service_ends_at > now + timedelta(days=rule.settings.renewal_window_days)):
@@ -1292,8 +1296,7 @@ class CrmService:
                 return "outside_renewal_window"
             if not facts or not self.source_inputs.current_service_active(tenant, signal, now):
                 return "prior_service_inactive"
-            retention = bool(signal.demand and signal.demand.kind in RETENTION_KINDS)
-            return facts.offer_blocker(retention=retention) or reason
+            return blocker or reason
         return reason
 
     def _has_contact_basis(self, state: StoreState, tenant: str, customer_id: str, kind: str, service_code: str) -> bool:

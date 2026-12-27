@@ -49,7 +49,7 @@ SOURCE_FIELDS = {
 
 # These outcomes wait for a fact owned elsewhere. The same event is evaluated again.
 WAITING_REASONS = frozenset({
-    "data_required", "contract_dates_conflict", "payment_result_unknown", "payment_obstacle",
+    "data_required", "contract_dates_conflict", "payment_result_unknown", "payment_obstacle", "paid_pending_activation",
     "capacity_insufficient", "capacity_unknown", "contact_cooldown", "data_use_not_approved",
 })
 # The event belongs to a case already on file, open or finished. It opens nothing and is listed there.
@@ -67,7 +67,7 @@ REASON_HANDLERS = {
     "need_reconfirmation_required": "sales", "duplicate_open_opportunity": "sales",
     "data_required": "customer", "not_suitable": "suitability",
     "contract_dates_conflict": "contract_operations", "prior_service_mismatch": "contract_operations",
-    "prior_service_inactive": "contract_operations",
+    "prior_service_inactive": "contract_operations", "paid_pending_activation": "contract_operations",
     "payment_result_unknown": "finance", "payment_obstacle": "finance",
     "capacity_insufficient": "service_supervisor", "capacity_unknown": "service_supervisor",
     "offer_unavailable": "sales_supervisor",
@@ -155,15 +155,32 @@ class RenewalFacts:
     # without changing the effective end of the paid service.
     termination_registered: bool = False
 
+    activation_missing: bool = False
+
     @property
     def payment_blocker(self) -> str | None:
         return {"unknown": "payment_result_unknown", "failed": "payment_obstacle"}.get(self.payment)
 
-    def offer_blocker(self, *, retention: bool = False) -> str | None:
+    def settled_route(self, now: datetime, *, retention: bool) -> str | None:
+        if self.payment != "settled":
+            return None
+        if retention:
+            return "renewal_closed_service_issue"
+        if self.activation_missing:
+            return "paid_pending_activation"
+        if self.successor_contract_id:
+            return "already_renewed"
+        if self.mode == "automatic" and now < self.ends_at:
+            return "automatic_renewal"
+        return "paid_pending_activation"
+
+    def offer_blocker(self, now: datetime, *, retention: bool = False) -> str | None:
         if self.payment_blocker:
             return self.payment_blocker
         if self.termination_registered:
             return "non_renewal_registered"
+        if route := self.settled_route(now, retention=retention):
+            return route
         if self.successor_contract_id:
             return "already_renewed"
         if self.mode == "automatic" and not retention:
