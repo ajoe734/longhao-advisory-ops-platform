@@ -448,6 +448,7 @@ class SourceCrmService(CrmService):
                 assignment.transfers += ({"from": opportunity.owner_actor_id, "to": target, "reason": command["reason"],
                                           "actor_id": context.actor_id, "at": wire_time(now)},)
                 opportunity.owner_actor_id = target
+                opportunity.owner_since = now
                 for item in state.work_items.values():
                     if item.tenant_id == context.tenant_id and item.opportunity_id == opportunity.id and item.status in WORK_ITEM_OPEN_DB_STATUSES:
                         item.owner_actor_id = target

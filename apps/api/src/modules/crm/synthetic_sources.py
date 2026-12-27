@@ -464,6 +464,9 @@ class SyntheticSourceInputs:
         return self._read("M11", read)
 
     def transaction_at(self, tenant_id, conversion, service_code, at):
+        application = self._read("M01", lambda state: state.applications.get((tenant_id, conversion.application_id)))
+        if not application or application.customer_id != conversion.customer_id:
+            return None
         payment = self._read("M14", lambda state: state.payments.get((tenant_id, conversion.finance_transaction_ref)))
         if not (payment and payment.status == "paid" and payment.customer_id == conversion.customer_id
                 and payment.application_id == conversion.application_id and payment.paid_at and payment.paid_at <= at):

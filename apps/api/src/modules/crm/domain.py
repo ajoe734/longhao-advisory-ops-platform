@@ -261,6 +261,7 @@ class Opportunity:
     converted_at: datetime | None = None
     source_pool_entry_id: str | None = None
     claim_assignment_id: str | None = None
+    owner_since: datetime | None = None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
@@ -307,6 +308,7 @@ class SalesActivity:
     late_entry_approved_by: str | None = None
     late_entry_approved_at: datetime | None = None
     promise_review: str | None = None
+    owner_since: datetime | None = None
 
     def attribution_review_reason(self) -> str | None:
         if self.qualifies_for_claim:

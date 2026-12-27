@@ -427,7 +427,7 @@ def _handover_after_meeting(service, actors, evidence, customer_id, kind):
     def handover(state):
         row = state.opportunities[actors.tenant_id, opp["id"]]
         row.owner_actor_id = actors.sales_id
-        row.updated_at = _now()
+        row.updated_at = row.owner_since = _now()
         row.version += 1
 
     service.repository.atomic(handover)

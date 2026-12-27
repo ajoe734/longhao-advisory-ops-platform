@@ -331,6 +331,9 @@ class CrmService:
                 customer_response_evidence_id=customer_response_evidence_id,
                 needs_summary=needs_summary,
                 late_entry=late_entry, promise_review=review,
+                # Freeze the authorized owner's interval before any later handover.
+                owner_since=(opportunity.owner_since or opportunity.created_at)
+                if opportunity.owner_actor_id == context.actor_id else None,
             )
             state.activities[(context.tenant_id, activity.id)] = activity
             worklist = self._worklist_for_kind(opportunity.kind)
@@ -681,14 +684,15 @@ class CrmService:
                 and activity.opportunity_id == conversion.opportunity_id
                 and activity.qualifies_for_claim
                 and (approved_salesperson_id is None or activity.actor_id == approved_salesperson_id)
+                and activity.owner_since is not None
+                and opportunity.created_at <= activity.owner_since <= activity.occurred_at <= activity.created_at
                 and activity.occurred_at < boundary_at
                 and (upstream_tx_at is None or activity.created_at <= upstream_tx_at or activity.late_entry_approved_at is not None)
             ]
             if approved_salesperson_id is not None and not qualifying_ids:
-                error = ValidationError(
+                raise ValidationError(
                     "no cited activity has sufficient two-way evidence for sales attribution", code="evidence_insufficient"
                 )
-                return _Outcome({}, error.status, "conversion", conversion.id, conversion.version, error)
             if not assignment and not transaction:
                 raise ConflictError("confirmed matching application, service and payment required", code="conversion_not_effective")
             conversion.decision_status = "approved"
