@@ -631,3 +631,20 @@ test("lineage: correcting a material approval retains its plan and creates no se
   const work = await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")');
   assert.deepEqual(work.map(r => [r.affected_service_refs, r.affected_application_refs]), [[[id(1)], [id(2)]]]);
 });
+
+test("lineage: a pause during an open approval refreshes the same draft without retry", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await reviewCopy(ui, 2);
+  await ui.choose("model-a", "核定此版本");
+  await ui.server.run(`prior = next(r for r in h.list_staff().json()["items"]
+             if r["portfolio_ref"] == "model-a" and r["listing_state"] == "approved")
+assert h.review(prior["id"], prior["version"], cases.SUPERVISOR, "pause").status_code == 200`);
+  await ui.click("確認核定此版本", ui.review);
+  await until(() => /catalog_resume_conditions_unmet/.test(ui.screen()));
+  await until(() => /暫停後須由研究主管重新核對/.test(text(ui.review())));
+  assert.ok(!ui.button("核定此版本", ui.row("model-a")));
+  assert.ok(ui.button("選擇退回修正", ui.review()));
+  assert.equal(ui.server.posts("/reviews").filter(call => body(call).action === "compliance_approved").length, 1);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+});
