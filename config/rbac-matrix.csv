@@ -319,6 +319,8 @@ M07,query_original_signature,POST,/report-versions/{report_version_id}/signature
 M07,request_signing_batch,POST,/signing-batches,analyst_signer,tenant_and_scope,qualified signer + exact version of every item + explicit intent + idempotency
 M07,find_signing_batch,GET,/signing-batches/by-request/{request_key},analyst_signer,tenant_and_scope,the signer who sent this request key
 M07,get_signing_batch,GET,/signing-batches/{signing_batch_id},analyst_signer|compliance_reviewer,tenant_and_scope,original signer or compliance reviewer
+M03,list_portfolio_matching_overdue_notices,GET,/customers/{customer_id}/portfolio-matching/overdue-notices,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display
+M03,list_member_portfolio_matching_overdue_notices,GET,/member/portfolio-matching/overdue-notices,member,self,verified member identity + linked customer + model_signal_subscription.customer_display
 M13,list_service_schedule,GET,/service-schedule,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
 M13,get_annual_review,GET,/service-cases/{case_id}/annual-review,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
 M13,update_annual_review,POST,/service-cases/{case_id}/annual-review,service_agent|service_supervisor,tenant_and_scope,tenant + current obligation + qualified adviser + open slot
