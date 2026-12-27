@@ -1701,3 +1701,38 @@ subscription_tests tests/modules/finance_control/test_m14_contract_worker_http.p
 - `bbb108102a90fadd940fbdf7e79d95ddc3be4f8c` 另匯出隔離副本，按上節套用四份已提交補丁，再驗 F-E04、H2、J1 共 4 過、122 未選，CRM 事件消費 4 過、17 未選。這些改動未進入責任卡前，原分支兩項跨卡失敗仍列缺件。完整模組 CI 未跑。
 - VM 限制下未啟動產品、預覽、Chrome 或 PG 服務。Windows、PG16、同版 hosted Chrome 1440×900 與 1280×800、正式外部供應商均未驗。服務容量來源、期限、查詢間隔、對客文案仍為 TBD。
 - 等 Supervisor 排定共享產物的接合順序及其他卡接回後，普通合併並重驗，再以 codex2/ux5-subscription 的遠端與 PR 完整同版 SHA 交 Antigravity2 一輪列全缺口。尚未指定 review candidate。operational_acceptance_sha 和 ux_v5_acceptance_report 均待實際合併版重跑及獨審，未登錄。
+
+### 11.30 UC-04-B 補正回覆遺失與跨卡整合重驗
+
+基準 dev `9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6`。測試修正前 `617f39f3a1ae584fbef4ebdaed00d2c9789b2651`，修正後 `a6af6cd5eb908cf2cb72f011736dfb48b0b2d310`。沿用 §11.29 Python 環境及 subscription_tests。未改產品、HTTP 契約、DB 或畫面。
+
+- `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 的 ReturnCase.accept 會經 HTTP 推進 worker。`workers/tasks/contracts_entitlements/tasks.py` 的 lease_jobs 在 next_attempt_at 到時即可取件。未固定時鐘時，測試若在裝上第二次送件計數前跨過兩秒，未登錄分支只觀測到一次送件。下列 probe 只延遲承接操作，沿用正式 worker、M01 handler 和原合成斷線。舊版退出 1，False 敗、True 過。新版退出 0，2 過，兩次均 89 未選及一個 TestClient 棄用警告。
+- 已接回並移除 handoff/clock.patch。LEDGER 本機 908b7abb 同檔修改位於 import 和 UC-04-D，本次只改 UC-04-B。固定 M02 及申辦讀取時間，核對重試前一微秒仍待查、到點先查原件、已登錄不重送、未登錄只補送一次，再輪詢仍只有各一份原件與工作。
+- `subscription_tests tests/modules/contracts_entitlements tests/modules/subscriptions` 退出 0，83 過，一個警告。`subscription_tests tests/modules/crm/test_crm_contract_worker_http.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k 'consumer or test_gap_f_e04'` 退出 1，3 過、2 敗、36 未選。第 256 行仍預期 22 種事件而 registry 為 23，第 618 行仍斷言不含 auto_renew。兩檔均在範圍外。剩餘 attribution、finance、trace 三份補丁 `git apply --check tests/modules/contracts_entitlements/handoff/*.patch` 退出 0，尚未整合。未將副本結果計入本分支。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 - <<'PY'
+import time, pytest, yaml
+yaml.SafeLoader=yaml.CSafeLoader
+class Delay:
+    def pytest_collection_modifyitems(self, items):
+        case=items[0].module.ReturnCase
+        accept=case.accept
+        def delayed(*a,**kw):
+            time.sleep(2.5)
+            return accept(*a,**kw)
+        case.accept=delayed
+raise SystemExit(pytest.main(['-q','--tb=short','tests/modules/ux5_subscription/test_ux5_subflow_behavior.py','-k','n01_an_unknown_result'],plugins=[Delay()]))
+PY
+```
+
+#### 共享檔接合預演
+
+以 a6af6cd5 分別對下列 ref 跑 `git merge-tree --write-tree HEAD "$ref"`，兩次退出 1。取首行 tree 以 `git archive "$tree" | tar -x -C "$dir"` 匯出不同空目錄。僅在各副本跑 `python3 api/build_contracts.py`、`python3 scripts/check_contract_generator_parity.py`、`python3 scripts/validate_contracts.py`。qa/test-catalog.json 唯一衝突是 module_case_count，保留兩邊所有 tests，核對 id 集合等於兩個原版聯集且無重複，以總數減 14 個 E2E 更新計數，跑 `PYTHONPATH=.:apps/api/src python3 -m pytest -q qa/test_catalog_counts.py --tb=line`。兩副本以上四命令各退出 0。
+
+| 比對分支與 SHA | 衝突 | 契約驗證 | 目錄 |
+| --- | --- | --- | --- |
+| 本機 LEDGER 908b7abb1b9e5f0036371c9291839bb0133dad75 | api/schema-index.json、qa/test-catalog.json | 359 操作、703 schemas、83 事件、656 正例、669 反例 | 246 + 14，13 過 |
+| RESEARCH 0606ab5957c3b5bd863f676fbd3ca65fa142ca88 | 同上及 api/openapi.yaml | 336 操作、655 schemas、77 事件、610 正例、618 反例 | 244 + 14，13 過 |
+
+LEDGER 遠端 e28a71a2 仍有 §11.29 三檔衝突。908b7abb 與 0606ab59 彼此另有 api/build_contracts.py 和 config/rbac-matrix.csv 衝突，兩兩副本不能證明三方整合。請 Supervisor 協調兩卡先整合 generator 和 RBAC，再由本卡併入 dev 重建。未動其他工作樹。尚無新 PR 或候選。operational_acceptance_sha、ux_v5_acceptance_report 仍待同版合併後驗收。PG16、Windows、瀏覽器、完整 CI 與供應商未驗，政策待定同 §11.29。
