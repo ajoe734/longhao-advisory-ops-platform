@@ -617,3 +617,65 @@ def test_verified_reopening_and_new_plan_after_copy(assembled):
     assert handoff["affected_service_refs"] == [SERVICE] and handoff["affected_application_refs"] == [APPLICATION]
     resumed, = a.events("portfolio.catalog_resumed")
     assert resumed["resumed_service_refs"] == [SERVICE]
+
+
+@pytest.mark.parametrize("kind", ["copy", "source"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "verified"])
+def test_pre_pause_research_cannot_reopen_a_listing(assembled, kind, explicit):
+    a = assembled
+    first = a.advance(a.receive())
+    pending = (copy_for_approval(a, first, 2) if kind == "copy"
+               else a.advance(a.receive(2, risk="high"), STEPS[:2]))
+    paused = stop_advice(a, first)
+    readiness = a.bound(paused, "resume-readiness").json()
+    research, = [row for row in readiness["conditions"] if row["condition"] == "research_review"]
+    assert (research["status"], research["reason"]) == ("unmet", "review_predates_pause")
+    assert research["review"]["id"] == pending["reviews"][-1]["id"]
+
+    def approve(draft):
+        impact = a.impact(draft)
+        fields = treatment(impact) if kind == "source" else {"service_impact_sha256": impact["preview_sha256"]}
+        if explicit:
+            fields.update(resume_scope={"new_subscriptions": "resume", "existing_services": "resume_verified",
+                                        "replay_stale_signals": False}, resumed_service_refs=[SERVICE])
+        return a.review(draft, *STEPS[2], **fields)
+
+    before = a.repository.snapshot()
+    refused = approve(pending)
+    assert (refused.status_code, refused.json().get("code")) == (409, "catalog_resume_conditions_unmet")
+    assert a.repository.snapshot() == before and not a.public()
+    assert a.events("portfolio.catalog_resumed") == []
+    detail = a.call(STAFF[2], "GET", f"{BASE}/{pending['id']}").json()
+    assert detail["allowed_actions"] == ["request_changes", "pause"]
+    assert detail["service_restriction"] == paused["service_restriction"]
+    for path in (BASE, f"{BASE}/{pending['id']}/history"):
+        rows = a.call(STAFF[2], "GET", path).json()["items"]
+        assert next(row for row in rows if row["id"] == pending["id"]) == detail
+    assert a.review(pending, STAFF[2], "research_verified").status_code == 403
+    assert a.review(pending, *STEPS[2]).status_code == 409
+    if not explicit:
+        returned = a.review(pending, STAFF[2], "request_changes", note="請重新確認暫停後的風險")
+        assert returned.status_code == 200 and returned.json()["listing_state"] == "changes_requested"
+        assert not a.public() and not a.events("portfolio.catalog_resumed")
+        return
+
+    actions = a.call(STAFF[1], "GET", f"{BASE}/{pending['id']}").json()["allowed_actions"]
+    assert "research_verified" in actions
+    reviewed = a.advance(pending, STEPS[1:2])
+    assert reviewed["reviews"][:-1] == pending["reviews"]
+    assert a.review(reviewed, *STEPS[1]).status_code == 409
+    assert a.review(pending, *STEPS[2]).status_code == 412
+    assert not a.public()
+    if kind == "source":
+        missing_plan = a.review(reviewed, *STEPS[2])
+        assert missing_plan.json()["code"] == "catalog_treatment_plan_required"
+    approved = approve(reviewed)
+    assert approved.status_code == 200, approved.text
+    assert not a.public()
+    a.accept(approved.json())
+    assert a.public() == {MODEL: pending["snapshot_version"]}
+    resumed, = a.events("portfolio.catalog_resumed")
+    assert resumed["research_review_id"] == reviewed["reviews"][-1]["id"]
+    assert resumed["pause_review_id"] == paused["reviews"][-1]["id"]
+    assert resumed["resumed_service_refs"] == [SERVICE]
+    assert len(a.events("portfolio.catalog_reassessment_required")) == int(kind == "source")
