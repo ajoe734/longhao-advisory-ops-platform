@@ -25,6 +25,10 @@ class Receipt(unittest.TestCase):
         self.tool = "a"*40
         self.binding = dict(product=audit.PRODUCT, tool=self.tool, channel="chrome", run_id="123-1",
                             tenant_id=audit.TENANT)
+        self.origin = "http://127.0.0.1:12345"
+        scope = dict(period_start="2026-01-01", period_end="2026-01-02", scopes=[{"aggregate_type": "example"}])
+        self.world = dict(binding=self.binding.copy(), scope=scope, plans={}, originals=[
+            dict(id=k, outcome=v) for k, v in zip(["one", "two", "three"], ["success", "failed", "denied"])])
         self.checks = []
         for width in audit.WIDTHS:
             file = f"{width}-0.png"
@@ -32,20 +36,35 @@ class Receipt(unittest.TestCase):
             (self.folder / file).write_bytes(data)
             shot = dict(visible=True, viewport=[width, 900], actual="母體筆數不足以按規則抽樣", file=file, sha256=hashlib.sha256(data).hexdigest(),
                         box=dict(x=20, y=20, width=400, height=30))
-            steps = [dict(action="create", status=201), dict(action="approve", status=200),
-                     dict(action="initial", status=200, ids=["one", "two"]),
-                     dict(action="reject", status=409, source_id="one", code="AUDIT_POPULATION_INSUFFICIENT"),
-                     dict(action="unchanged", status=200, version=2)]
-            body = dict(legal_entity="L", sampling_method="S", resources="R", schedule="T", exclusion_reason="N")
-            writes = [dict(key="k1", body=json.dumps(body), status=201),
-                      dict(key="k2", body='{"note":"ok"}', status=200, match='"1"'),
-                      dict(key="k3", body='{"source_event_id":"one"}', status=409, match='"2"')]
-            self.checks.append(dict(width=width, height=900, id=audit.PILOT, brand="Google Chrome",
+            title = f"合成抽樣 123-1 {width}"
+            plan_id = str(width)
+            self.world["plans"][plan_id] = dict(title=title, tenant_id=audit.TENANT, lead_id=audit.LEAD,
+                reviewer_id=audit.REVIEWER, approval=dict(actor_id=audit.REVIEWER),
+                version=2, samples=[], evidence_pack=None)
+            lead = "internal-auditor"
+            steps = [dict(action="create", status=201, actor=lead, expected_version=0, version=1),
+                     dict(action="approve", status=200, actor="audit-reviewer", expected_version=1, version=2),
+                     dict(action="initial", status=200, actor=lead, ids=["one", "two"]),
+                     dict(action="reject", status=409, actor=lead, expected_version=2, source_id="one",
+                          message=audit.GAP, code="AUDIT_POPULATION_INSUFFICIENT"),
+                     dict(action="unchanged", status=200, actor=lead, version=2, samples=[], evidence_pack=None)]
+            body = dict(**scope, title=title, kind="annual", reviewer_id=audit.REVIEWER, legal_entity="L",
+                        sampling_method="S", resources="R", schedule="T", exclusion_reason="N")
+            api = self.origin + "/api/v1/audit/plans"
+            base = api + "/" + plan_id
+            writes = [dict(key="k1", url=api, body=json.dumps(body), status=201),
+                      dict(key="k2", url=base+"/approval", body='{"note":"合成核定"}', status=200, match='"1"'),
+                      dict(key="k3", url=base+"/samples", body=json.dumps(dict(source_event_id="one",
+                           collection_minutes=10, selection_reason="合成選樣")), status=409, match='"2"')]
+            self.checks.append(dict(width=width, plan_id=plan_id, height=900, id=audit.PILOT, brand="Google Chrome",
                                     version="123.0", locale="zh-TW", timezone="Asia/Taipei", shots=[shot],
                                     steps=steps, writes=writes, result="passed"))
 
     def verify(self):
-        data = json.dumps(dict(binding=self.binding, checks=self.checks)).encode()
+        world = json.dumps(self.world).encode()
+        (self.folder / "audit-world.json").write_bytes(world)
+        data = json.dumps(dict(binding=self.binding, checks=self.checks, origin=self.origin, platform="linux",
+                               headed=False, os_version="6", world_sha256=hashlib.sha256(world).hexdigest())).encode()
         (self.folder / "receipt.json").write_bytes(data)
         audit.verify(self.folder, "chrome", "123-1", self.tool, hashlib.sha256(data).hexdigest())
 
@@ -70,6 +89,20 @@ class Receipt(unittest.TestCase):
         self.checks.append(check)
         with self.assertRaises(ValueError):
             self.verify()
+
+    def test_cross_run_and_command_mutations(self):
+        check = self.checks[1]
+        for row, key, bad in [(check, "plan_id", "unrelated"), (check, "version", "other"),
+                              (self.world["binding"], "run_id", "other"),
+                              (self.world["plans"]["1440"], "samples", ["unexpected"]),
+                              (check["writes"][1], "body", '{"note":"unrelated"}'),
+                              (check["writes"][2], "url", self.origin + "/wrong"),
+                              (check["steps"][1], "actor", "internal-auditor")]:
+            with self.subTest(key=key):
+                old, row[key] = row[key], bad
+                with self.assertRaises(ValueError):
+                    self.verify()
+                row[key] = old
 
     def test_wrong_width(self):
         with self.assertRaises(ValueError):
