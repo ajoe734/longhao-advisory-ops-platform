@@ -265,7 +265,9 @@ def test_reviewed_but_not_accepted(harness):
     old = case.others()
     before = case.recorded()
     pause(catalog, original, new_subscriptions="stop", existing_services="keep_active")
-    assert not terms._eligible_after_review(record)
+    # Exercise the actual acceptance and re-signature commands even if the
+    # advisory eligibility read disagrees with the final contract guard.
+    eligible_after_pause = terms._eligible_after_review(record)
     assert case.accept(expect=409).body["code"] == "subscription_terms_unavailable"
     assert case.recorded() == before and not case.contracts()
     case.send(correction_items=["contract_terms"])
@@ -274,6 +276,7 @@ def test_reviewed_but_not_accepted(harness):
     response = h.start_signature("member-a", case.customer, case.id, h.model_package_id, h.model_package_sha256, expect=(409,))
     assert response.body["code"] == "subscription_terms_unavailable"
     assert sessions == h.m02_state().sessions and case.others() == old and not case.contracts()
+    assert not eligible_after_pause
 
 
 def test_revised_draft_cannot_replay_stale_terms(harness):
