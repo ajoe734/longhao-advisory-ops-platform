@@ -1286,7 +1286,7 @@ class CrmService:
                 return "contract_dates_conflict"
             retention = bool(signal.demand and signal.demand.kind in RETENTION_KINDS)
             blocker = facts.offer_blocker(now, retention=retention) if facts else None
-            if facts and (facts.payment == "settled" or facts.successor_contract_id):
+            if facts and (facts.termination_registered or facts.payment == "settled" or facts.successor_contract_id):
                 return blocker
             rule = state.source_rules.get((tenant, "S05", assignment.rule_number))
             if (assignment.corrections and rule and rule.settings.renewal_window_days

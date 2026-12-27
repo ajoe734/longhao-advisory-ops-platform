@@ -251,21 +251,27 @@ class SyntheticSourceInputs:
             # An upgrade also names the contract before it. Only the same service continues this one.
             successor = next((key for (tenant, key), later in sorted(state.contracts.items())
                               if tenant == tenant_id and later.preceding_contract_id == contract_id
-                              and later.customer_id == row.customer_id and later.status in {"accepted", "effective"}
+                              and later.customer_id == row.customer_id
+                              and later.status in {"accepted", "effective", "terminated", "expired"}
                               and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
-            extensions = {period.id: period.ends_at for (tenant, _), period in state.contract_services.items()
+            extensions = {period.id for (tenant, _), period in state.contract_services.items()
                           if tenant == tenant_id and self._continues(period, row)}
             contract = state.contracts.get((tenant_id, contract_id))
-            stopping = bool(contract and contract.termination_effective_at and not contract.terminated_at)
-            active = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
-                      if tenant == tenant_id and item.contract_service_id in extensions
-                      and item.status == "active" and item.valid_from <= at < item.valid_until}
-            return row, bool(service and service.auto_renew), successor, extensions, stopping, active
+            # A notice belongs to the ending term even after the worker revokes its rights.
+            stopping = bool(contract and contract.termination_effective_at
+                            and contract.termination_effective_at <= row.valid_until)
+            # M02 sets payment_condition_ref only on activation and retains it on
+            # revocation. A revoked right alone may never have been activated.
+            activated = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
+                         if tenant == tenant_id and item.contract_service_id in extensions
+                         and item.feature_code == row.feature_code
+                         and (item.status == "active" or item.payment_condition_ref)}
+            return row, bool(service and service.auto_renew), successor, extensions, stopping, activated
 
         found = self._read("M02", read)
         if not found:
             return None
-        entitlement, automatic, successor, extensions, stopping, active = found
+        entitlement, automatic, successor, extensions, stopping, activated = found
 
         def payments(state):
             rows = []
@@ -299,8 +305,8 @@ class SyntheticSourceInputs:
             receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
             if receipt:
                 return RenewalFacts(entitlement.valid_until, mode, "settled", receipt, contract_id, stopping,
-                                    activation_missing=(entitlement.valid_until <= at < extensions[period_id]
-                                                        and period_id not in active))
+                                    activation_missing=(entitlement.valid_until <= at
+                                                        and period_id not in activated))
         paid_rows = [row for row in rows if row[2] == "paid"]
         failed_rows = [row for row in rows if row[2] == "failed"]
         # For an outstanding balance, finance needs the failed attempt if one exists.

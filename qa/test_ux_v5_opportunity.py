@@ -231,7 +231,7 @@ def test_d_step1_a_terminated_contract_opens_no_renewal(s, contract, monkeypatch
     at(s, ends - timedelta(days=30))
     feed(s, monkeypatch, signal)
     row = one(s, contract, "S05", customer)
-    assert (row["reason"], row["opportunity_id"]) == ("prior_service_inactive", None) and not opportunities(s, customer)
+    assert (row["reason"], row["opportunity_id"]) == ("non_renewal_registered", None) and not opportunities(s, customer)
 
 
 @pytest.mark.parametrize("level, source", [("online", "S03"), ("standard", "S04")])
@@ -565,7 +565,7 @@ def amend_renewal(s, member, contract):
 ])
 def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assisted, automatic, late):
     member = enrol(s, monkeypatch, "standard")
-    cid, customer = member["contract_id"], member["customer_id"]
+    customer = member["customer_id"]
     contract, items = originals(s, member)
 
     def advance(moment):
