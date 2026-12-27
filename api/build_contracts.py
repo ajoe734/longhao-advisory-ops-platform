@@ -1555,7 +1555,7 @@ add('CompanyCapabilityEvidence',{'service_scope':compliance_service,'allowed':B,
 S['GateSnapshot']['properties']['company_capability'] = ref('CompanyCapabilityEvidence')
 add('ComplianceServiceGates',{'items':arr(ref('ComplianceServiceGate'),2,2)})
 add('CompliancePolicyOpenItem',{**policy_target,'revision':POS,'responsible_role':compliance_text(100),
-    'code':enum('transition','training_evidence','filing_receipt','effective_from',*('impact:'+area for area in S['ComplianceImpact']['properties']['area']['enum']))})
+    'code':enum('change_source','transition','training_evidence','filing_receipt','effective_from',*('impact:'+area for area in S['ComplianceImpact']['properties']['area']['enum']))})
 add('CompliancePolicyBoard',{'version':POS,'lines':compliance_history('CompliancePolicyLine'),
     'service_gates':ref('ComplianceServiceGates'),'allowed_actions':arr(string(maxlen=100),0,4),
     'owned_documents':arr(compliance_document,0,4),'open_items':compliance_history('CompliancePolicyOpenItem')})

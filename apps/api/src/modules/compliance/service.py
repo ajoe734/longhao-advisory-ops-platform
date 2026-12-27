@@ -871,12 +871,13 @@ class ComplianceService:
         ):
             actions.append(POLICY_DECIDE)
         waiting = [(line, line["versions"][-1]) for line in state["lines"]
-                   if line["versions"] and line["versions"][-1]["state"] == "pending_effective"]
+                   if line["versions"] and line["versions"][-1]["state"] == "pending_effective"
+                   and not policy.assessment_gaps(line["versions"], line["versions"][-1])]
         if any(line["document"] in owned and policy.missing_prerequisites(row) for line, row in waiting):
             actions.append(SUPPLEMENT)
         now = utc_now()
         if REVIEW & actor.roles and any(
-            not policy.missing_change_source(row) and policy.prerequisites_complete(row)
+            policy.prerequisites_complete(row)
             and policy.due(row, now) and str(actor.actor_id) not in _preparers(row)
             for _line, row in waiting
         ):
@@ -1213,7 +1214,9 @@ class ComplianceService:
         versions = line["versions"]
         if versions and versions[-1]["state"] == "submitted":
             raise PlatformError(409, "COMPLIANCE_REVIEW_IN_PROGRESS")
-        if policy.missing_change_source(body):
+        # Keep accepting the legacy text-only proposal for review and return.
+        # Do not synthesize optional fields: the receipt binds the original payload.
+        if policy.missing_change_source(body) and any(name in body for name in ("applies", "impacts", "effective_from")):
             raise PlatformError(422, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
         areas = [item["area"] for item in body.get("impacts", ())]
         if len(areas) != len(set(areas)):
@@ -1236,6 +1239,16 @@ class ComplianceService:
         versions.append(row)
         return self._policy_result(state, cmd, actor, row, "propose")
 
+    @staticmethod
+    def _require_assessment(versions: list[dict], row: dict) -> None:
+        gaps = policy.assessment_gaps(versions, row)
+        if "change_source" in gaps:
+            raise PlatformError(409, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
+        if "transition" in gaps:
+            raise PlatformError(409, "COMPLIANCE_POLICY_TRANSITION_REQUIRED")
+        if gaps:
+            raise PlatformError(409, "COMPLIANCE_POLICY_IMPACT_INCOMPLETE")
+
     def _policy_decide(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         if state is None:
             raise PlatformError(404, "COMPLIANCE_REVISION_NOT_FOUND")
@@ -1246,13 +1259,7 @@ class ComplianceService:
             raise PlatformError(409, "COMPLIANCE_SUBMITTED_VERSION_REQUIRED")
         decision = cmd.payload["decision"]
         if decision == "approve":
-            if policy.missing_change_source(row):
-                raise PlatformError(409, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
-            # A missing transition is a fault of the assessment. It goes back to its author.
-            gaps = policy.assessment_gaps(versions, row)
-            if gaps:
-                raise PlatformError(409, "COMPLIANCE_POLICY_TRANSITION_REQUIRED" if "transition" in gaps
-                                    else "COMPLIANCE_POLICY_IMPACT_INCOMPLETE")
+            self._require_assessment(versions, row)
             if not policy.distinct_evidence(*policy.attachments(row)):
                 raise PlatformError(409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
         at = _at()
@@ -1291,7 +1298,8 @@ class ComplianceService:
         """Supply what the approval is waiting for. The approved revision itself stays as decided."""
         body = cmd.payload
         self._require_preparer(actor, body["document"])
-        _versions, row = self._pending(state, cmd)
+        versions, row = self._pending(state, cmd)
+        self._require_assessment(versions, row)
         supplied = {
             "training_evidence": self._optional_evidence(actor, body["training_asset_id"]),
             "filing_receipt": self._optional_evidence(actor, body["filing_receipt_asset_id"]),
@@ -1310,8 +1318,7 @@ class ComplianceService:
         versions, row = self._pending(state, cmd)
         if str(actor.actor_id) in _preparers(row):
             raise PlatformError(403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED")
-        if policy.missing_change_source(row):
-            raise PlatformError(409, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
+        self._require_assessment(versions, row)
         if not policy.prerequisites_complete(row):
             raise PlatformError(409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
         if not policy.due(row, utc_now()):
