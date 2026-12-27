@@ -93,6 +93,12 @@ jobs:
         run: |
           npm install --ignore-scripts --no-package-lock --no-audit --no-fund
           npm run build
+      - name: Verify Traditional Chinese fonts for Chrome screenshots
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-cjk
+          fc-list :lang=zh-tw family | grep -F "Noto Sans CJK TC"
       - name: Collect
         run: |
           set -o pipefail

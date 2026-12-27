@@ -51,3 +51,11 @@
 |---|---|---|
 |C-E01 退回後重讀被錯判|audit.mjs 的 fieldwork 以 audit-reviewer 送獨立複查並重讀，之後才切責任單位。31b360a9 的 verify_scenario.read 對所有 GET 固定要求主查。b917e142 的 verify_read 按動作核對原角色|test_return_readback_actor 接受複查員 returned 和主查 reload，對調即拒絕。實機仍須比對同輪 steps|
 |S20.3 再發截圖來自退回計畫仍通過|31b360a9 的 results 混用 field 與 normal 兩計畫。將 1600 寬的已結案後再發移到 field 並重算 rows，原 test_matrix 增補此例後退出 1。b917e142 分別綁定 S20.2、S20.3 各狀態的計畫|在工具目錄執行 python3 -B -m unittest -v test_receipt，8 項通過，退出 0。仍須獨審原圖確認文字及所在畫面|
+|紀錄表 S20.3 開頭的備註被誤當清單|e17f5d97 的 manifest 讀所有同前綴行，造成 IndexError。049a126f 的 parse_manifest 僅讀指定表頭下的清單並核對順序與欄數|test_manifest_table 拒絕缺列與重複列，允許表外紀錄。Python 9 項通過|
+|圓角徽章誤判遮擋|兩瀏覽器三寬度皆有 target obscured。audit.css 的 999px 圓角使外框角落命中背景。a4a97291 的 inspectTarget 對徽章以 Range 逐行檢查文字，仍檢查整個元素入鏡|test_audit.mjs 的 rounded status badges 在舊 inspectTarget 重現，修正後 Node 3 項通過，遮住左中右仍拒絕|
+|Chrome 中文缺字|Chrome 的 UC-20-A-E01-1280-failure.png 顯示方框，無法核對文字。沿用 ci.yml 的 fonts-noto-cjk 及 fc-list 檢查|須以新版原件重驗，舊版畫面不得認列|
+
+52052785987 attempt 1 兩工作均失敗。以 read_bound、screenshot 和 results 核對產品、工具、同輪世界、十二列、三寬度和所有已產生 PNG 的摘要與尺寸。
+
+- Chrome 17955015192，收據 SHA256 a91acea5f842771c6e1b2cb2ce2173e6116170e714501089e9685618e8f41197。3 張斷言圖及 9 張失敗圖。A-N01、A-E01、B-E02、S20.1、S20.2 失敗，其他七列未執行。A-E01 停在計畫待核定。
+- Windows Edge 17953673043，收據 SHA256 521f1d5168a99f514ba42d72b70026c33ca088c9b8bf2d91b50007872447b61a。21 張斷言圖及 9 張失敗圖。B-E02 收據通過，A-N01、A-E01、B-E01、S20.1、S20.2 失敗，其他六列未執行。三寬均回 AUDIT_POPULATION_OUTCOME_GAP，1280 原圖 UC-20-A-E01-1280-1.png 顯示缺 failed，失敗圖顯示母體不全。尚未補足封存，不能認列 A-E01。
