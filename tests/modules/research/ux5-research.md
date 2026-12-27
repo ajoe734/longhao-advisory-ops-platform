@@ -484,3 +484,33 @@ node --test --test-concurrency=1 apps/admin/tests/research-revision-validation.m
 - `apps/admin/tests/research-layout.test.mjs` 的 1440×900 與 1280×800 Chrome 實跑（本 VM 禁跑 Playwright/Chrome，須由新候選 hosted CI `ux5-uat` 執行並確認 0 skipped）。
 - 完整 33 模組 hosted CI、`database-runtime-and-isolation`（PG16 zero-skip）、`ux5-browser-evidence`。
 - 真實 Windows 瀏覽器驗收與合併後 `operational_acceptance_sha`、`ux_v5_acceptance_report`。
+
+### #609 完整檢查退回後的跨模組重現與修正邊界
+
+基線 `origin/dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` 已在候選
+`bfbc0361b3a775b5fa6f165b7f766cb887a4f48d` 歷史內（左右差異 0/48）。
+[完整檢查 52131478795](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52131478795/job/161199262422)
+失敗。本機在該候選以合成身分、正式 ASGI 路由及既有 fixture 重現，原檔 5 failed、1 warning，exit 1。
+
+```bash
+python3 -m pytest -q --tb=short \
+  qa/test_ux_v4_recovery.py::test_member_signature_rechecks_binding_grants_and_transfer \
+  qa/test_ux_v5_foundation.py::test_research_assignment_tracks_authorized_case_and_reassignment \
+  qa/test_ux_v5_foundation.py::test_research_quarantine_recheck_preserves_authorized_assignment \
+  tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering
+```
+
+下表供各檔案維護者套用。以 pytest collection hook 在記憶體替換這四個測試函式的輸入與斷言，
+保留服務、路由、授權及資料投影。三個檔案均在本卡寫入範圍外，未改動原檔。
+套用後用上方命令驗證。
+
+| 觸發情境 | 原始碼依據與失敗 | 試驗的修正與預期 |
+| --- | --- | --- |
+| 會員簽署恢復後改派 | `qa/test_ux_v4_recovery.py:437` 預期 200，但 `research/eligibility.py::denial` 要求現職 analyst | 首次指派驗 409 與 `body["code"] == "RESEARCH_DUTY_INACTIVE"`。呼叫 `transfer(seed, "analyst-2", ["analyst", "analyst_signer"])`，以原 ETag、新冪等鍵重試得 200。保留改派後 compliance、reviewer 無權恢復、查詢次數及版本斷言。 |
+| 改派前後與拒絕後的清單 | `qa/test_ux_v5_foundation.py:434` 假設同事看得到承辦人，拒絕後取列遇 StopIteration。`agora_review/service.py::list_review_cases` 只列一般分析師自己的案件和未指派案件 | 兩輪都驗證同事可讀該候選的 assigned 詳情但不能開對話。工作清單中同事只見 waiting_person、覆核資訊未提供，無 review_case_id 或 assigned_to_other，拒絕後整列消失。本人維持 in_progress。analyst-reviewer 可見指派與 assigned_to_other，未拒絕時 ready_for_decision，拒絕後 waiting_person。 |
+| 隔離與解除 | `qa/test_ux_v5_foundation.py:698` 對同事讀取不存在的 review_case_id。`longhao_platform/work_items.py::_research_candidate_items` 只關聯授權清單中的雙向匹配案件 | 兩輪均驗本人及覆核員的指派、狀態與原因。同事仍見候選隔離或 accepted，無覆核狀態、承辦人識別碼、review_case_id 或 assigned_to_other。 |
+| 共用 CRM 歷史快照 | `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1396` 缺聯絡時間，`crm/ux_sources.py::_record_contact` 回 422 | interested 補 `contacted_at=iso(t_int)`、`channel="phone"`、`need_summary="合成需求"`。deferred 補 `next_step_due_at=iso(t_def + timedelta(days=7))`。保留所有歷史快照與重排斷言。 |
+
+同 SHA 記憶體試驗 5 passed、1 Starlette 棄用警告，exit 0（30.27s）。這只驗證修正方向。
+尚待 Supervisor 協調維護者落盤與重跑 CI。此輪僅補證據，無契約、migration 或正式設定變更。
+本機未啟動瀏覽器或資料庫。`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 仍待合併與環境驗收。
