@@ -3,7 +3,7 @@ import { useDraft } from "../../shell/drafts";
 import { addDays, idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
 import { M13ApiError } from "../service_cases/api";
-import { CASE_STATE, CHANNELS, DECISION, DELIVERY, DIRECTION, RESPONSE_CHANNELS } from "../service_cases/labels";
+import { CASE_STATE, CHANNELS, DECISION, DELIVERY, DIRECTION, RESPONSE_CHANNELS, problemText } from "../service_cases/labels";
 import type { ServiceResponse } from "../service_cases/types";
 import { ServiceWorkspaceApi, type PagePosition, type ServiceWorkspaceCase } from "./api";
 import { CaseContext, citable, queueLabel, restrictedHandoff, type CaseAction } from "./CaseContext";
@@ -219,7 +219,7 @@ function toUtc(local: string) { return new Date(local).toISOString(); }
 
 function readable(error: unknown, interrupted = "作業失敗，請重試。") {
   if (error instanceof M13ApiError && error.problem.status === 412) return "案件已更新，請核對新版本後再送出。";
-  if (error instanceof M13ApiError) return `${interrupted}追蹤編號 ${error.problem.correlation_id}`;
+  if (error instanceof M13ApiError) return problemText(error.problem, interrupted);
   // The browser words a lost connection or a cut-off body in its own language.
   if (error instanceof TypeError || error instanceof SyntaxError) return interrupted;
   return error instanceof Error && error.message ? error.message : interrupted;

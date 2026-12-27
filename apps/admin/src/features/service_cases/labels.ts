@@ -1,5 +1,5 @@
 import type {
-  ApprovalDecision, ApprovalMode, CaseCategory, CasePriority, CaseState, DispatchState, DraftState, IntakeChannel, InteractionDirection,
+  ApiProblem, ApprovalDecision, ApprovalMode, CaseCategory, CasePriority, CaseState, DispatchState, DraftState, IntakeChannel, InteractionDirection,
   ServiceResponse,
 } from "./types";
 
@@ -65,4 +65,10 @@ const REASONS: Record<string, string> = {
 /** Hand-over and assignment reasons are typed by a person, so an unlisted reason is shown as written. */
 export function reasonText(code: string): string {
   return (Object.hasOwn(REASONS, code) && REASONS[code]) || code;
+}
+
+/** Retain actionable Chinese explanations, but never substitute a raw server code. */
+export function problemText(problem: ApiProblem, fallback: string): string {
+  if (/\p{Script=Han}/u.test(problem.detail)) return problem.detail;
+  return problem.correlation_id ? `${fallback}追蹤編號 ${problem.correlation_id}` : fallback;
 }

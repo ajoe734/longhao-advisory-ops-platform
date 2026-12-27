@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { M13ApiError } from "../service_cases/api";
+import { problemText } from "../service_cases/labels";
 import type { ServiceWorkspaceApi } from "./api";
 
 type Request = Readonly<{ label: string; path: string; body: object; etag?: string; key: string; sent: string }>;
@@ -33,7 +34,7 @@ const REFUSED: Record<string, string> = {
 
 export function refusal(error: M13ApiError) {
   if (error.problem.status === 412) return "資料已由他人更新，請重讀後核對再送出。";
-  return REFUSED[error.problem.code] ?? `作業遭拒，請核對資料與權限。追蹤編號 ${error.problem.correlation_id}`;
+  return REFUSED[error.problem.code] ?? problemText(error.problem, "作業遭拒，請核對資料與權限。");
 }
 
 /** One command at a time. An unanswered request can only be repeated unchanged, never replaced by a new one. */

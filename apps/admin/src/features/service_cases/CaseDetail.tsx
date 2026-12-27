@@ -3,7 +3,7 @@ import { FetchM13Api, M13ApiError } from "./api";
 import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import {
   APPROVAL_MODE, CASE_STATE, CHANNELS, DECISION, DELIVERY, DIRECTION, DRAFT_STATE, PRIORITY, REOPEN_REASON_CODES, RESOLUTION_CODES,
-  RESPONSE_CHANNELS,
+  RESPONSE_CHANNELS, problemText,
 } from "./labels";
 import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
@@ -150,7 +150,7 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
             returned_work_pending: "請先補正覆核者指出的缺漏並儲存處理。",
             refund_ownership_mismatch: "請先補連原契約與原付款；仍不符時請財會核對退款歸屬。",
           };
-          setError(guidance[failure.problem.code] ?? `請核對案件與證據後再試。追蹤編號 ${failure.problem.correlation_id}`);
+          setError(guidance[failure.problem.code] ?? problemText(failure.problem, "請核對案件與證據後再試。"));
         }
       } else {
         save(fetcher, id, { ...original, phase: "unknown" });
@@ -176,7 +176,7 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
     } finally { setReading(false); }
   }
   const notice = closure.notice;
-  const labels: Record<string, string> = { offline: "線下通知已核實", sent: "已送出", delivered: "已送達", read: "已讀" };
+  const labels: Record<string, string> = { offline: "線下通知已核實", sent: DELIVERY.sent, delivered: DELIVERY.delivered, read: "已讀" };
   return <section className="m13-stack" aria-label="結案與重開">
     <p>案件版本 v{item.version}</p>
     {message && <p role="status">{message}</p>}
