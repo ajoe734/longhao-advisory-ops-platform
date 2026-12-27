@@ -60,6 +60,43 @@ git write-tree
 |C-E02 / S16.3 G21|reply_due_at 不支援，422|通知保存期限，測回讀、到期、無政策與角色拒絕。|
 |C-E02 / S16.3 G22|無路由及工作項|同租戶清單、通知證據、回覆證據、結果歷程，依權限與期限顯示動作。|
 
+## 682de1ca 獨審退修與重跑
+
+PR #660 前一候選 `682de1ca39f3b18ca037c688369d8a81033f91ae`，獨審原件 `.artifacts/ux5-refund-dev-5-review-682de1ca/{README.md,test_rev682_regression.py}`。先在原樹 `081fa493` 重現 6 fail、1 pass，exit 1。F2／F3 連續退修定位到兩處對「全退」和「有效收款」的不同判斷。修補限於原付款累計、保留來源、通知保存與核准出款鎖，不改單筆拒付損失政策。
+
+修補錨點 `6d4c54f60b67801d02b2fa1e64083c3addfd0a80`，固定基準同上。完整重建 tree `239c71e6edbcbee39d4cd04a26a57e0c9d900384`，43 檔，補丁 SHA-256 `d3b3c067faf8af014649b7c233731e6c4532bcd28a609329b4946e1dede21506`。後續說明文件不影響重建內容。外層候選 SHA 見同版 handoff。
+
+|觸發與接回點|前版 HTTP 重現|本版斷言|
+|---|---|---|
+|R1／G9–10，M14 traceability.capture_rank、retained_capture，M02 matches_payment|A 已 lost，退 B 後仍 active、預收 1142.86。三筆時轉接到 lost|只剩 lost 時為 eligible、0。未決對照仍 active、1142.86。三筆先選 paid，排除 lost 並優先於 open，再退最後有效款後為 eligible、0。|
+|R2／G9–11，M14 retained_invoice_payment、service._retained_capture|100＋1100 分退後兩種順序預收皆 0，退服務綁定款時變 eligible|早、晚款各測一般與 duplicate_charge 尾款。以最後確認時間及每行累計未稅與稅額核對。另一筆仍 paid、active、1142.86，認列總額不變且無例外。|
+|R3／G17–19，receive_payment_webhook、record_dispute、_verify_terms|先拒付再 paid，拒付清單空、可出款|pending、authorized 各測一案，拒付當下可見原事件且不提前入帳。paid 後可製單，核准 409，假通路提交 0。|
+|R4／G21–22，receive_payment_webhook|後續期限較晚，通知當成重複且證據消失|保留原期限，supplements 另存事件、證據及新期限。同一事件重送回 duplicate，工作項不變。|
+
+重跑用上方「來源與再現」命令，另以以下方式核對原探針。只覆蓋暫存副本中的測試。新版補丁內同名檔擴充至 11 案，正常重建直接執行即可。
+
+```bash
+out=$(mktemp -d)
+git clone --shared --quiet --no-checkout . "$out/prior"
+git -C "$out/prior" checkout --quiet --detach 682de1ca39f3b18ca037c688369d8a81033f91ae
+t=tests/modules/refund
+python3 "$out/prior/$t/refund_candidate.py" --output "$out/old"
+python3 "$t/refund_candidate.py" --output "$out/new"
+R="$(git rev-parse --path-format=absolute --git-common-dir)/../.artifacts/ux5-refund-dev-5-review-682de1ca"
+for tree in old new; do
+  cp "$R/test_rev682_regression.py" "$out/$tree/$t/"
+  (cd "$out/$tree" && PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short "$t/test_rev682_regression.py")
+done
+```
+
+### 239c71e6 實測
+
+- 原探針 7 pass。舊版同時用一般 pytest 及下述加速方式重現，新版用加速方式。重建檢查 1 pass，`git diff --cached --check`、`git diff --exit-code`、`git write-tree` 核對成功。
+- 非 PG 長測沿用下節的 CSafeLoader 及停用外掛自動載入。退款模組 `pytest --collect-only -q tests/modules/refund` 收集 72 個不同 node ID，以 `split -n r/4` 輪分後分程序執行。第一輪一組的「payment route」因空格拆詞未收集，exit 4。改用 `mapfile -t ids < "$file"` 及 `pytest -q --tb=short "${ids[@]}"` 重跑該組。四組依次 18、17、18、18 pass，共 71 pass、1 strict xfail（G2），含 F1–F7 及本輪 11 案。M14 70 pass、M04 付款資格 53 pass。
+- `refund_candidate.py --postgres` 於隔離資料庫重跑 M04 8 pass、31 deselected，LEDGER 實驗 1 pass，驗證上述正式 repository 的故障回滾、重啟、兩程序互斥。沿用 lifecycle.sql 與 dispute JSON，未新增遷移。S16 DOM 3 pass、舊前端 23 pass、admin tsc 通過。重建樹 `python3 scripts/validate_contracts.py` 通過 14 模組、321 操作、627 schemas、76 事件、584 正例與 597 反例。`python3 api/build_contracts.py` 重建後無差異。
+- 依 `refund_candidate.py --test` 的 QA 參數與下節第一條跨模組命令，退款 QA 24 pass、3 deselected，跨模組 20 pass、179 deselected。上述成功組別均 exit 0、0 skip。舊版反例與拆詞錯誤另列。原始輸出位於暫存目錄 `/tmp/orch-d3d4482582/tmp.3fJ0hoFPfW` 的 before、original.log、parta{a,c,d}.log、rerunab.log、fin.log、aml.log、qa.log、cross.log、pg.log、dom.log、node.log、tsc.log、contracts.log、build.log、replay.log。以本頁版本與命令為可重建證據。
+- 本輪未改 UI、共用 API 或核心遷移。下方驗收邊界仍適用。分支工作流未設獨立 quick-checks，依 candidate-lifecycle.md 以本機檢查交審，完整 CI 仍須對應新 SHA。
+
 ## 261c5338 獨審退修與重跑
 
 來源為 PR #660 的 `261c5338996ef716b95de27edd7eb099a75fc73c`、`.artifacts/ux5-refund-dev-5-review-261c5338/README.md`、同目錄三份 test_rev 探針。該版退款模組實測 43 pass、1 strict xfail，42 是更早版本。修補錨點 `b253a3dfa59956bb8bcba98565c9d06c363cdfce`，42 檔，重建 tree `081fa4935a9405f134f721c61c4670060ca501f1`，補丁 SHA-256 `436ddb70343f7840d8b9ff12a47f655de643c4e851bb5ef2ef0dcd832c723827`。S16.3 DOM 斷言在 `efe7fca79cfcddb68916633feff0e9c6995c06c7`。兩者後續文件提交不變更重建內容。
