@@ -6,6 +6,25 @@
 
 測試代號：**S** 是 [test_ux5_subflow_behavior.py](../ux5_ledger/test_ux5_subflow_behavior.py)，**Q** 是 [test_ux_v5_ledger.py](../../../qa/test_ux_v5_ledger.py)，**D** 是 [expenditure.test.mjs](../../../apps/admin/tests/expenditure.test.mjs)，**P** 是 [test_ux5_spending_postgres.py](test_ux5_spending_postgres.py)。Q 的 UC-15-C、E、F 案例也在 P 以 PostgreSQL 重跑。
 
+## PR #665 第二輪完整檢查失敗定位（2026-12-27）
+
+Antigravity 複審通過的 `e5ce2ebc25372f4ebb2bb04b52c110e1c08bed42` 在 [完整檢查 52104246986](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52104246986/job/161112123423) 只有 contracts-and-documentation 失敗。模組測試中 finance 94、finance_control 80、payables 123、ux5_ledger 49、qa 630 皆通過。analytics 379 通過、13 預期失敗、1 失敗。
+
+| 項目 | 原始碼與觸發條件 | 實測與修正邊界 | 未驗項 |
+| --- | --- | --- | --- |
+| G6/G9 歷史快照 | `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1396,1404` 經 Seeder.call 送 record_outcome 到 M10。#619 在 `apps/api/src/modules/crm/ux_sources.py:_record_contact` 要求 interested 提供聯絡時間、管道及需求，deferred 提供未來聯絡時間 | 原案退出 1，第一筆 422 contacted_at。僅在暫存副本補齊兩筆合成輸入後退出 0，1 過、44 未選。保留三次命令、歷史快照與冪等排序斷言，未修改 Seeder、CRM、契約或 migration | 測試檔在本卡寫入範圍外，待 Supervisor 協調。副本通過不代表候選已修復 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 原候選完整檢查未過 | 本次僅定位 CI，未重新驗收畫面或 PG | 兩項仍待驗收流程提供 |
+
+共同基點 `9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6`。對 `origin/dev`（`b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`）比對上述測試與 CRM 檔案，git diff --exit-code 退出 0。於候選根目錄分別執行原案及探針。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/analytics/test_ux5_remaining_product_gaps.py -k g6_g9_historical --tb=short
+export PYTHONPATH=.:apps/api/src
+probe=$(mktemp -d)
+sed '1396s/"call back"}/"call back", "contacted_at": iso(t_int), "channel": "phone", "need_summary": "詢問服務內容"}/;1404s/"next week"}/"next week", "next_step_due_at": iso(t_def + timedelta(days=7))}/' tests/modules/analytics/test_ux5_remaining_product_gaps.py > "$probe/test_probe.py"
+python3 -m pytest -q "$probe/test_probe.py" -k g6_g9_historical --tb=short
+```
+
 ## PR #665 首輪退修複驗（2026-12-27）
 
 [Antigravity 退修原文](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/665#issuecomment-8119376604) 的候選為 `47f269f87b19efbbdc9067bf7fb76c2dd2c86e2d`。與 dev 的共同基點為 `9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6`。保留既有分支歷史。修正依序為 `0c122b7ff583b9c4c245e295c763c39636d72a57`（支出）、`a24a07d16a1cb8b63c6c7972bae3e88266484bdc`（財控）、`d64810bf13b954bb9bbceb0dfaec1ec0241040a7`（畫面）。交接提交只更新本表，候選完整 SHA 以同一 PR head 與看板 handoff 為準。
