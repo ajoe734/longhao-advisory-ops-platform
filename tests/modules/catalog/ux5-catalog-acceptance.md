@@ -1184,3 +1184,53 @@ catalog_pytest "$sales" qa/test_ux_v4_matching.py "$sf" qa/test_ux_v5_catalog.py
 # C · 7923ec19，5 過 9 未選，退出 0。四例與 B 重疊
 catalog_pytest "$sales" -k 'returned_application or checkout_checks_every_selected_version' -vv
 ```
+
+### 補件校驗與隔離接合
+
+原分支在 `81385aaf` 的 M03 與 `911cf34c` 同為 `f00697fa`，M02 與 `522bcad6` 同為 `6c140945`。
+在本機補件目錄 `.artifacts/ux5-merge-1227-16/catalog` 執行 `sha256sum -c SHA256SUMS` 全數相符。用 `git apply --check` 確認適用後，僅納入下表前兩檔。未使用舊合併補件。
+
+| 補件 | SHA-256 | 接合後的 Git blob |
+| --- | --- | --- |
+| `for-matching-911cf34c.patch` | `23204c8809d032cce2d35f14cee26f0b60c5e56f719573f54dd4365248bde3f7` | `6fe889300f1c6585a8ea388166c4e11efa48d06a` |
+| `subscriptions.patch` | `99851b176d2bbf8b5cee876fa8db157700494935ef05b046ed7737f42e75c4c2` | `19d8112790836370bd8cd148af934126a23cb874` |
+| `for-subscriptions-f26c8a12.patch`（只在臨時索引核對） | `cded6d1f59115de3c3fd4671b4bcf06942609ca7cab6adfc6e4eee65bc96677d` | `aeb1f9c207ec9afdc6b4a99fc64d550bf327a330` |
+
+**隔離結果單列**　以 `af7cef76` 加上 M02 相依的七檔產生樹 `605b1f42d6af213c56715e9931cdbe0bfa1f35e5`，原停售 13 項與非 M05 收據 1 項通過，7 未選，退出 0。未計入正式分支，也不代表 SUBSCRIPTION 整卡可合併。
+
+無策略的 `git merge-tree --write-tree af7cef76 f26c8a12` 退出 1。四處檔案衝突分別在共用投影、契約 domain、契約 service 與 UC-04 子流程測試。隔離時保留本卡的投影、測試與逐服務判斷，另取對方契約 domain 的 `Entitlement.for_read` 供延後終止的查詢使用。未改兩邊工作樹或分支指標，這些衝突仍需由 SUBSCRIPTION 復工時正式接合。兩個停售服務檔無文字衝突。
+
+M02 的 `subscriptions/service.py` 原差異與接合後差異均為 211 行新增、82 行刪除。原始 `--full-index` 差異 SHA-256 為 `bf6182c86a973f6cf04d31471864137e623d8d587e339707f6a8a3537b3755b4`。下方兩次比對增刪行的 SHA-256 均為 `0fb530afa984094fa47468841df8a5bb692c288c6a40dd1da452e1287f59da2e`。
+
+在有上述 Git 物件及補件的主機，設定 `P` 為補件目錄、`PYTHON` 為專案直譯器的絕對路徑，沿用前述 `sales`。重跑不需要切換分支。
+
+```bash
+set -eu
+v=af7cef76d64f417c2b9496697251a60aeba86fc2
+f=f26c8a12fbdc89ecb78e62deb4fa9794ec079f37
+s=apps/api/src/modules/subscriptions/service.py
+tmp=$(mktemp -d)
+(cd "$P" && sha256sum -c --quiet SHA256SUMS)
+git diff --full-index "$v^" "$f" -- "$s" > "$tmp/f26-subscription-original.patch"
+sha256sum "$tmp/f26-subscription-original.patch"
+a=$(git merge-tree --write-tree -Xours "$v" "$f")
+b=$(git merge-tree --write-tree -Xtheirs "$v" "$f")
+(
+  export GIT_INDEX_FILE="$tmp/index"
+  git read-tree "$f"
+  git apply --cached --check "$P/for-subscriptions-f26c8a12.patch"
+  git apply --cached "$P/for-subscriptions-f26c8a12.patch"
+  test "$(git rev-parse ":$s")" = "$(git rev-parse "$a:$s")"
+  git read-tree "$v"
+  git restore --staged --source="$a" -- api/openapi.yaml \
+    apps/api/src/modules/{subscriptions,contracts_entitlements}/{service,http}.py \
+    workers/tasks/contracts_entitlements/tasks.py
+  git restore --staged --source="$b" -- apps/api/src/modules/contracts_entitlements/domain.py
+  git write-tree
+  git diff --cached --numstat "$v" -- "$s"
+  git diff --cached "$v" -- "$s" | grep '^[+-]' | sha256sum
+  git diff 522bcad6 "$f" -- "$s" | grep '^[+-]' | sha256sum
+  git checkout-index --all --prefix="$tmp/tree/"
+)
+(cd "$tmp/tree" && PYTHON="$PYTHON" bash "$P/test.sh" "$sales" qa/test_ux_v4_matching.py -k 'sales or decline_survives')
+```
