@@ -685,29 +685,44 @@ def staff(role):
 
 
 @pytest.mark.parametrize("outcome", ["accepted", "timeout"])
-def test_g_e02_a_restored_delivery_is_checked_with_the_provider_and_never_sent_again(pg, outcome):
+def test_g_e02_a_restored_delivery_is_checked_with_the_provider_and_never_sent_again(pg, outcome, tmp_path, monkeypatch):
+    # Both databases share the journal for this provider only. The next test
+    # uses a different fake with the same synthetic publication and recipient.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     channel = FakeChannelSendPort()
+    channel.send = Mock(wraps=channel.send)
+    channel.lookup = Mock(wraps=channel.lookup)
     key = f"{m09.PUBLICATION_X}:{m09.RECIPIENT_A1}:legendflow"
     if outcome == "timeout":
         channel.queue(key, SendOutcome("timeout"))
     live = m09._host(pg.dsn, channel_send=channel)
     live.service(environment="test").dispatch_publication(m09.TENANT, m09.PUBLICATION_X, correlation_id=str(uuid4()))
     live.dispatch_worker(environment="test").run_once("before-backup", m09.TENANT)
+    channel.send.assert_called_once()
+    assert channel.send.call_args.args[2] == key
     if outcome == "timeout":
+        channel.lookup.assert_called_once_with("legendflow", key)
         # The provider had accepted the message although the caller only saw a timeout.
         channel.seed_accepted(key, f"synthetic-{key}")
-
+    else:
+        channel.lookup.assert_not_called()
+    channel.lookup.reset_mock()
     dsn, admin = copied(pg)
     before = delivery_rows(pg.superuser_dsn)
     assert delivery_rows(admin) == before and len(before["message"]) == 1
-    channel.send = Mock(side_effect=AssertionError("sent again after the restore"))
+    channel.send.side_effect = AssertionError("sent again after the restore")
+    monkeypatch.setenv("LONGHAO_DELIVERY_LOOKUP_ONLY", "1")
     restored = m09._host(dsn, channel_send=channel)
     service = restored.service(environment="test")
     summary = service.dispatch_publication(m09.TENANT, m09.PUBLICATION_X, correlation_id=str(uuid4()))
     assert (summary.created, summary.skipped_existing) == (0, 1)
     restored.clock.advance(30)
     restored.dispatch_worker(environment="test").run_once("after-restore", m09.TENANT)
-    channel.send.assert_not_called()
+    channel.send.assert_called_once()
+    if outcome == "timeout":
+        channel.lookup.assert_called_once_with("legendflow", key)
+    else:
+        channel.lookup.assert_not_called()
 
     message, = service.list_deliveries(staff("delivery_operator")).data["items"]
     assert message["state"] in ("accepted", "sent")
