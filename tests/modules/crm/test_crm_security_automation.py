@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from test_crm_contract_worker_http import confirmed_transaction
 from envelope import on_file
 
 from modules.crm.automation import CrmAutomationService, LocalContactDraftAssistant
@@ -371,7 +372,7 @@ def test_claim_conversion_on_a_terminal_opportunity_is_rejected(service, actors,
     )
     first_claim = service.claim_conversion(
         actors.sales(), opp.data["id"], {
-            "application_id": _uuid(), "contract_id": _uuid(), "finance_transaction_ref": _uuid(),
+            **confirmed_transaction(service, actors, opp.data["customer_id"]),
             "sales_activity_ids": [activity.data["id"]], "conversion_type": "renewal",
             "claimed_salesperson_id": actors.sales_id, "reason_code": "x",
         }, expected_version=2, idempotency_key="terminal-claim-first-claim-00000001",

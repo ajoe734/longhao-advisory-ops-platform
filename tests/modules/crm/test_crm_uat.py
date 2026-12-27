@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 
+from test_crm_contract_worker_http import confirmed_transaction
 from envelope import make_envelope, on_file
 
 from modules.crm.domain import ActorContext, ConflictError, ValidationError
@@ -102,7 +103,7 @@ def test_uat_002_self_service_renewal_is_not_sales_conversion(service, actors, e
     )
     claim = service.claim_conversion(
         actors.sales(), opp_id, {
-            "application_id": _uuid(), "contract_id": _uuid(), "finance_transaction_ref": _uuid(),
+            **confirmed_transaction(service, actors, customer_id),
             "sales_activity_ids": [activity.data["id"]], "conversion_type": "renewal",
             "claimed_salesperson_id": actors.sales_id, "reason_code": "auto_renew",
         }, expected_version=_opportunity_version(service, actors, opp_id), idempotency_key="uat002-claim-00000001",
@@ -128,7 +129,7 @@ def test_uat_003_sales_assisted_conversion_requires_prior_activity_and_transacti
         evidence.register(actors.tenant_id, asset)
     activity = service.record_sales_activity(
         actors.sales(), opp_id, {
-            "activity_type": "meeting", "occurred_at": _iso(_now() - timedelta(days=1)),
+            "activity_type": "meeting", "occurred_at": _iso(_now()),
             "customer_response_evidence_id": ev_response, "activity_evidence_asset_id": ev_activity,
             "needs_summary": "customer wants to upgrade", "next_action": "send proposal",
             "next_action_due_at": _iso(_now() + timedelta(days=2)), "outcome": "proposal_requested",
@@ -138,7 +139,7 @@ def test_uat_003_sales_assisted_conversion_requires_prior_activity_and_transacti
 
     claim = service.claim_conversion(
         actors.sales(), opp_id, {
-            "application_id": _uuid(), "contract_id": _uuid(), "finance_transaction_ref": _uuid(),
+            **confirmed_transaction(service, actors, customer_id),
             "sales_activity_ids": [activity.data["id"]], "conversion_type": "upgrade",
             "claimed_salesperson_id": actors.sales_id, "reason_code": "closed_upgrade",
         }, expected_version=_opportunity_version(service, actors, opp_id), idempotency_key="uat003-claim-00000001",
@@ -409,6 +410,30 @@ def test_uat_007_upgrade_requires_suitability(consumer, service, actors):
 # ---- UAT-M10-008: 四種owner不互相覆寫 -------------------------------------
 
 
+def _handover_after_meeting(service, actors, evidence, customer_id, kind):
+    opp = service.create_opportunity(actors.sales_2(), {
+        "customer_id": on_file(service, actors, customer_id), "type": kind, "service_code": "advisory-basic",
+        "reason_code": "signup_followup", "owner_id": actors.sales_id_2, "due_at": _iso(_now() + timedelta(days=5)),
+    }, idempotency_key=f"uat-first-owner-{_uuid()}").data
+    asset = _uuid()
+    evidence.register(actors.tenant_id, asset)
+    meeting = service.record_sales_activity(actors.sales_2(), opp["id"], {
+        "activity_type": "meeting", "occurred_at": _iso(_now()), "customer_response_evidence_id": asset,
+        "activity_evidence_asset_id": asset, "needs_summary": "plan selection", "next_action": "follow up",
+        "next_action_due_at": _iso(_now() + timedelta(days=1)), "outcome": "proposal_requested",
+    }, expected_version=1, idempotency_key=f"uat-meeting-{_uuid()}")
+
+    # Seed the subsequent manual handover. The transfer command covers source cases only.
+    def handover(state):
+        row = state.opportunities[actors.tenant_id, opp["id"]]
+        row.owner_actor_id = actors.sales_id
+        row.updated_at = _now()
+        row.version += 1
+
+    service.repository.atomic(handover)
+    return opp["id"], meeting.data["id"]
+
+
 def test_uat_008_four_owner_types_are_independent(consumer, service, actors, evidence):
     """REQ-M10-008: original source, maintenance owner, opportunity owner and
     the decided transaction owner are four separate dimensions; approving a
@@ -430,12 +455,7 @@ def test_uat_008_four_owner_types_are_independent(consumer, service, actors, evi
     )
     consumer.consume(ownership_event)
 
-    # The opportunity owner (not the eventually-approved salesperson) does
-    # the actual recorded work and submits the claim; the supervisor then
-    # hands final transaction credit to a different person (e.g. a
-    # documented handoff) -- demonstrating claimed_salesperson_id,
-    # owner_actor_id and sales_actor_id are three independent fields.
-    opp_id = _create_opportunity_for(service, actors, customer_id, "upgrade")
+    opp_id, prior_id = _handover_after_meeting(service, actors, evidence, customer_id, "upgrade")
     ev = _uuid()
     evidence.register(actors.tenant_id, ev)
     activity = service.record_sales_activity(
@@ -443,12 +463,12 @@ def test_uat_008_four_owner_types_are_independent(consumer, service, actors, evi
             "activity_type": "meeting", "occurred_at": _iso(_now()), "customer_response_evidence_id": ev,
             "activity_evidence_asset_id": ev, "needs_summary": "closed deal", "next_action": "none",
             "next_action_due_at": _iso(_now() + timedelta(days=1)), "outcome": "converted",
-        }, expected_version=1, idempotency_key="uat008-activity-00000001",
+        }, expected_version=_opportunity_version(service, actors, opp_id), idempotency_key="uat008-activity-00000001",
     )
     claim = service.claim_conversion(
         actors.sales(), opp_id, {
-            "application_id": _uuid(), "contract_id": _uuid(), "finance_transaction_ref": _uuid(),
-            "sales_activity_ids": [activity.data["id"]], "conversion_type": "upgrade",
+            **confirmed_transaction(service, actors, customer_id),
+            "sales_activity_ids": [activity.data["id"], prior_id], "conversion_type": "upgrade",
             "claimed_salesperson_id": opportunity_owner, "reason_code": "closed",
         }, expected_version=_opportunity_version(service, actors, opp_id), idempotency_key="uat008-claim-00000001",
     )
@@ -482,7 +502,7 @@ def _snapshot(service):
 
 def test_uat_009_disputed_claims_never_double_pay(service, actors, evidence):
     customer_id = _uuid()
-    opp_id = _create_opportunity_for(service, actors, customer_id, "renewal")
+    opp_id, prior_id = _handover_after_meeting(service, actors, evidence, customer_id, "renewal")
     ev = _uuid()
     evidence.register(actors.tenant_id, ev)
     activity = service.record_sales_activity(
@@ -490,20 +510,21 @@ def test_uat_009_disputed_claims_never_double_pay(service, actors, evidence):
             "activity_type": "completed_call", "occurred_at": _iso(_now()), "customer_response_evidence_id": ev,
             "activity_evidence_asset_id": ev, "needs_summary": "x", "next_action": "y",
             "next_action_due_at": _iso(_now() + timedelta(days=1)), "outcome": "converted",
-        }, expected_version=1, idempotency_key="uat009-activity-00000001",
+        }, expected_version=_opportunity_version(service, actors, opp_id), idempotency_key="uat009-activity-00000001",
     )
-    contract_service_id = _uuid()
+    refs = confirmed_transaction(service, actors, customer_id)
+    contract_service_id = refs["contract_id"]
     claim_a = service.claim_conversion(
         actors.sales(), opp_id, {
-            "application_id": _uuid(), "contract_id": contract_service_id, "finance_transaction_ref": _uuid(),
+            **refs,
             "sales_activity_ids": [activity.data["id"]], "conversion_type": "renewal",
             "claimed_salesperson_id": actors.sales_id, "reason_code": "x",
         }, expected_version=_opportunity_version(service, actors, opp_id), idempotency_key="uat009-claim-a-00000001",
     )
     claim_b = service.claim_conversion(
         actors.sales_2(), opp_id, {
-            "application_id": _uuid(), "contract_id": contract_service_id, "finance_transaction_ref": _uuid(),
-            "sales_activity_ids": [activity.data["id"]], "conversion_type": "renewal",
+            **refs,
+            "sales_activity_ids": [prior_id], "conversion_type": "renewal",
             "claimed_salesperson_id": actors.sales_id_2, "reason_code": "x",
         }, expected_version=_opportunity_version(service, actors, opp_id), idempotency_key="uat009-claim-b-00000001",
     )
@@ -543,14 +564,14 @@ def test_uat_010_late_entry_activity_cannot_backdate_attribution(service, actors
     evidence.register(actors.tenant_id, ev)
     first_activity = service.record_sales_activity(
         actors.sales(), opp_id, {
-            "activity_type": "completed_call", "occurred_at": _iso(_now() - timedelta(days=2)), "customer_response_evidence_id": ev,
+            "activity_type": "completed_call", "occurred_at": _iso(_now()), "customer_response_evidence_id": ev,
             "activity_evidence_asset_id": ev, "needs_summary": "x", "next_action": "y",
             "next_action_due_at": _iso(_now() + timedelta(days=1)), "outcome": "converted",
         }, expected_version=1, idempotency_key="uat010-activity-00000001",
     )
     claim = service.claim_conversion(
         actors.sales(), opp_id, {
-            "application_id": _uuid(), "contract_id": _uuid(), "finance_transaction_ref": _uuid(),
+            **confirmed_transaction(service, actors, customer_id),
             "sales_activity_ids": [first_activity.data["id"]], "conversion_type": "renewal",
             "claimed_salesperson_id": actors.sales_id, "reason_code": "x",
         }, expected_version=_opportunity_version(service, actors, opp_id), idempotency_key="uat010-claim-00000001",

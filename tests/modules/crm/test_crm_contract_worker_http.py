@@ -289,18 +289,21 @@ def test_outbox_publisher_resolves_unknown_result_via_lookup(repository, service
     assert result.dead_lettered == 0
 
 
-def _confirmed_transaction(service, actors, claim_id):
+def confirmed_transaction(service, actors, customer_id, *, at=None):
+    """Synthetic confirmed payment for one customer, application and contract service."""
     from types import SimpleNamespace
 
-    row = service.repository.snapshot().conversions[actors.tenant_id, claim_id]
-    confirmed = (actors.tenant_id, row.application_id, row.contract_service_id, row.finance_transaction_ref)
-    at = _now()
+    refs = {"application_id": _uuid(), "contract_id": _uuid(), "finance_transaction_ref": _uuid()}
+    confirmed = (actors.tenant_id, customer_id, refs["application_id"], refs["contract_id"], refs["finance_transaction_ref"])
+    at = at or _now()
 
     def transaction_at(tenant, conversion, code, now):
-        actual = (tenant, conversion.application_id, conversion.contract_service_id, conversion.finance_transaction_ref)
+        actual = (tenant, conversion.customer_id, conversion.application_id, conversion.contract_service_id,
+                  conversion.finance_transaction_ref)
         return (at, at) if actual == confirmed and code == "advisory-basic" and at <= now else None
 
     service.source_inputs = SimpleNamespace(transaction_at=transaction_at, departed=lambda tenant, actor, at: False)
+    return refs
 
 
 def test_refund_confirmed_reverses_an_approved_conversion(consumer, service, actors, evidence):
@@ -319,15 +322,15 @@ def test_refund_confirmed_reverses_an_approved_conversion(consumer, service, act
             "next_action_due_at": _iso(_now() + timedelta(days=1)), "outcome": "converted",
         }, expected_version=1, idempotency_key="refund-activity-00000001",
     )
-    contract_service_id = _uuid()
+    refs = confirmed_transaction(service, actors, opp.data["customer_id"])
+    contract_service_id = refs["contract_id"]
     claim = service.claim_conversion(
         actors.sales(), opp.data["id"], {
-            "application_id": _uuid(), "contract_id": contract_service_id, "finance_transaction_ref": _uuid(),
+            **refs,
             "sales_activity_ids": [activity.data["id"]], "conversion_type": "renewal",
             "claimed_salesperson_id": actors.sales_id, "reason_code": "x",
         }, expected_version=2, idempotency_key="refund-claim-00000001",
     )
-    _confirmed_transaction(service, actors, claim.data["id"])
     decision = service.decide_conversion(
         actors.supervisor(), claim.data["id"], {
             "decision": "approve", "reason_code": "x", "approved_salesperson_id": actors.sales_id,
@@ -340,7 +343,7 @@ def test_refund_confirmed_reverses_an_approved_conversion(consumer, service, act
     refund_envelope = make_envelope(
         event_type="finance.refund_confirmed", tenant_id=actors.tenant_id, producer="M14", aggregate_type="refund",
         aggregate_id=_uuid(),
-        payload={"refund_id": _uuid(), "contract_id": contract_service_id, "original_payment_id": _uuid(), "allocation_snapshot_id": _uuid(), "confirmed_at": _iso(_now())},
+        payload={"refund_id": _uuid(), "contract_id": contract_service_id, "original_payment_id": refs["finance_transaction_ref"], "allocation_snapshot_id": _uuid(), "confirmed_at": _iso(_now())},
     )
     result = consumer.consume(refund_envelope)
     assert result.status == "applied"
@@ -453,7 +456,7 @@ def test_converted_opportunity_completes_its_follow_up_item(service, actors, evi
     for asset in (notes, reply, causality):
         evidence.register(actors.tenant_id, asset)
     activity = service.record_sales_activity(actors.sales(), opportunity["id"], {
-        "activity_type": "meeting", "occurred_at": at(-timedelta(hours=2)), "customer_response_evidence_id": reply,
+        "activity_type": "meeting", "occurred_at": at(timedelta()), "customer_response_evidence_id": reply,
         "activity_evidence_asset_id": notes, "needs_summary": "wants the annual plan", "next_action": "help apply",
         "next_action_due_at": at(timedelta(days=1)), "outcome": "proposal_requested",
     }, expected_version=1, idempotency_key=f"conv-item-act-{uuid4()}").data
@@ -461,11 +464,10 @@ def test_converted_opportunity_completes_its_follow_up_item(service, actors, evi
 
     version = service.get_opportunity(actors.sales(), opportunity["id"]).data["version"]
     claim = service.claim_conversion(actors.sales(), opportunity["id"], {
-        "application_id": str(uuid4()), "contract_id": str(uuid4()), "finance_transaction_ref": str(uuid4()),
+        **confirmed_transaction(service, actors, customer_id),
         "sales_activity_ids": [activity["id"]], "conversion_type": "new_subscription",
         "claimed_salesperson_id": actors.sales_id, "reason_code": "closed",
     }, expected_version=version, idempotency_key=f"conv-item-claim-{uuid4()}").data
-    _confirmed_transaction(service, actors, claim["id"])
     service.decide_conversion(actors.supervisor(), claim["id"], {
         "decision": "approve", "reason_code": "evidence_sufficient", "approved_salesperson_id": actors.sales_id,
         "qualifying_activity_ids": [activity["id"]], "causality_evidence_asset_id": causality,
