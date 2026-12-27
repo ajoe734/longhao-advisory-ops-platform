@@ -28,10 +28,12 @@ const events: Record<string, string> = {
 const settled: SignatureOutcomeState[] = ["failed", "cancelled", "not_found", "expired", "mismatch"];
 
 /** S07.2. Three separate facts, the original request and whoever has to act. There is no publish button. */
-export function SigningOutcome({ api, reportVersionId, revision, onRetry, onRefresh }: {
+export function SigningOutcome({ api, reportVersionId, revision, onState, onRetry, onRefresh }: {
   api: FetchM07Api; reportVersionId: string;
   /** Raised by the page for every refresh. The outcome is read again with each new value. */
   revision: number;
+  /** The state on the page, and null while there is none, so the page can compare it with the batch. */
+  onState: (state: SignatureOutcomeState | null) => void;
   /** Back to S07.1. Offered only once the original is known not to have been signed. */
   onRetry: () => void;
   /** The only way to read again, so this outcome, the version and the batch are never refreshed apart. */
@@ -40,6 +42,10 @@ export function SigningOutcome({ api, reportVersionId, revision, onRetry, onRefr
   const [state] = useViewState<ViewState<SigningOutcomeModel>>(
     () => api.getSigningOutcome(reportVersionId).then((value) => ({ kind: "ready" as const, value }))
       .catch((failure) => failedState<SigningOutcomeModel>(failure)), { kind: "loading" }, [api, reportVersionId, revision]);
+  useEffect(() => {
+    onState(state.kind === "ready" ? state.value.signature.state : null);
+    return () => onState(null);
+  }, [state, onState]);
   const [querying, setQuerying] = useState(false);
   const [message, setMessage] = useState("");
   // An unanswered query keeps its key, so asking again reads the same receipt.

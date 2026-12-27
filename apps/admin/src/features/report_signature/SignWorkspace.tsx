@@ -7,11 +7,12 @@ import { SignatureConfirmation, type SigningCredential } from "./SignatureConfir
 import { signatureStates, SigningOutcome } from "./SigningOutcome";
 import { BatchList, SigningPackage, exclusionLabels, type Selection } from "./SigningPackage";
 import { querySigningQualification, type SigningQualification } from "./signingQualification";
-import type { ReportVersion, SigningBatch, SigningCandidate, SigningPackage as Package, ViewState } from "./types";
+import type { ReportVersion, SignatureOutcomeState, SigningBatch, SigningCandidate, SigningPackage as Package, ViewState } from "./types";
 import { failedState } from "./viewState";
 
 type SignPage = { view: ViewState<ReportVersion>; reviewed?: Versioned<ReportVersion>; outcomeOnly?: boolean };
 type Preview = { value: Package; others: SigningCandidate[] };
+type BatchReading = "current" | "reading" | "failed";
 type SigningCheck = SigningQualification | { kind: "none" } | { kind: "loading" };
 
 // Once a version has been sent, the page shows what became of it (S07.2) instead of the confirmation (S07.1).
@@ -43,7 +44,9 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   const [outcome, setOutcome] = useState(false);
   const [outcomeRevision, setOutcomeRevision] = useState(0);
   const [batch, setBatch] = useState<SigningBatch | null>(null);
-  const [batchStale, setBatchStale] = useState(false);
+  const [batchReading, setBatchReading] = useState<BatchReading>("current");
+  // The signature state S07.2 shows now, or null while it is read again or not on the page.
+  const [signature, setSignature] = useState<SignatureOutcomeState | null>(null);
   const store = useMemo(() => batchStore(id), [id]);
   const [lostBatch, setLostBatch] = useState(() => store.read());
   const [{ view, reviewed, outcomeOnly }, reread, setPage] = useViewState<SignPage>(
@@ -62,6 +65,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   const versionRead = useRef(0);
   const batchRead = useRef(0);
   const batchId = useRef<string | null>(null);
+  const confirmedDifference = useRef("");
   useLayoutEffect(() => {
     setCheck({ kind: "none" });
     setPending(false);
@@ -78,14 +82,15 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     batchRead.current++;
     batchId.current = next.id;
     setBatch(next);
-    setBatchStale(false);
+    setBatchReading("current");
   };
   /** Read the same batch again by its id. This never sends anything. */
   const refreshBatch = () => {
     if (!batchId.current) return;
     const turn = ++batchRead.current;
+    setBatchReading("reading");
     api.getSigningBatch(batchId.current).then((next) => { if (turn === batchRead.current) showBatch(next); },
-      () => { if (turn === batchRead.current) setBatchStale(true); });
+      () => { if (turn === batchRead.current) setBatchReading("failed"); });
   };
   const reload = () => {
     versionRead.current++;
@@ -106,6 +111,24 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       if (turn === versionRead.current) setPage({ view: { kind: "ready", value: result.value }, reviewed: result });
     }).catch(() => undefined);
   };
+
+  /** A receipt is only what was true when it was written, so the batch is read by its new id at once. */
+  const openBatch = (next: SigningBatch) => {
+    showBatch(next);
+    // The result is shown before anyone confirms again. An item that was never sent has none.
+    if (stateIn(next, id) !== "not_sent") setOutcome(true);
+    reload();
+  };
+  // The outcome and the batch are two reads, and an answer from the provider can land between them. When they differ,
+  // both are read once more. The same difference again is real: the report was signed again on its own, or revoked.
+  useEffect(() => {
+    const row = batch && stateIn(batch, id);
+    if (batchReading !== "current" || !signature || !row || row === signature) return;
+    const difference = [batch.id, row, signature].join(" ");
+    if (confirmedDifference.current === difference) return;
+    confirmedDifference.current = difference;
+    refresh();
+  }, [batch, batchReading, signature]);
 
   const approved = check.kind === "qualified" ? check : null;
   const deadline = approved && reviewed
@@ -193,7 +216,9 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         report_content_sha256: value.report_content_sha256, bundle_manifest_sha256: value.bundle_manifest_sha256,
         credential_id: approved.credentialId, required_review_ids: value.required_review_ids, signing_intent_confirmed: true,
       }, idempotencyKey("request_analyst_signature"));
-      if (current === attempt.current) reload();
+      if (current !== attempt.current) return;
+      setOutcome(true); // Also when the provider has already refused it and the version is ready to sign again.
+      reload();
     } catch (failure) {
       if (current !== attempt.current) return;
       drop();
@@ -227,8 +252,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       }, key);
       store.write(null);
       if (current !== attempt.current) return;
-      reload();
-      showBatch(sent);
+      openBatch(sent);
     } catch (failure) {
       const refused = failure instanceof M07ApiError && failure.problem.status >= 400 && failure.problem.status < 500 && failure.problem.status !== 408;
       if (refused) store.write(null);
@@ -263,8 +287,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       if (current !== attempt.current) return;
       store.write(null);
       setLostBatch(null);
-      reload();
-      showBatch(found);
+      openBatch(found);
     } catch (failure) {
       if (current !== attempt.current) return;
       setPending(false);
@@ -312,14 +335,14 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     <>
       <RecoveryLink kind="signature" roles={identity?.roles} />
       {view.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(view.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
-      {batch && <BatchResult batch={batch} current={id} stale={batchStale} onReload={sent ? refresh : refreshBatch} />}
+      {batch && <BatchResult batch={batch} current={id} reading={batchReading} onReload={sent ? refresh : refreshBatch} />}
       {sent ? <>
         {lostBatch && <section className="panel" role="status">
           <p>批次簽署結果待查，請依原批次鍵找回完整清單，不會重新送出簽署。</p>
           <button type="button" disabled={pending} onClick={() => void findBatch()}>查詢原批次</button>
         </section>}
         <ActionError error={error} />
-        <SigningOutcome api={api} reportVersionId={id} revision={outcomeRevision} onRefresh={refresh} onRetry={() => { setOutcome(false); reload(); }} />
+        <SigningOutcome api={api} reportVersionId={id} revision={outcomeRevision} onState={setSignature} onRefresh={refresh} onRetry={() => { setOutcome(false); reload(); }} />
         {/* The exact package that was sent. Its button stays off. */}
         {!outcomeOnly && <SignatureConfirmation state={view} signer={signer} onConfirmSign={() => undefined} onReload={reload} />}
       </> : <>
@@ -345,18 +368,22 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         {view.kind === "ready" && !pending && !unknown && !lostBatch && <p className="m07-actions">
           <button type="button" onClick={() => navigate(research)}>返回研究修改</button>
           <button type="button" onClick={() => navigate(research)}>取消</button>
-          <button type="button" onClick={() => setOutcome(true)}>檢視先前簽署紀錄</button>
+          <button type="button" onClick={refresh}>檢視先前簽署紀錄</button>
         </p>}
       </>}
     </>
   );
 }
 
+const stateIn = (batch: SigningBatch, id: string) => batch.items.find((row) => row.report_version_id === id)?.state;
+
 /** What became of every item of the batch just confirmed. */
-function BatchResult({ batch, current, stale, onReload }: { batch: SigningBatch; current: string; stale: boolean; onReload: () => void }) {
+function BatchResult({ batch, current, reading, onReload }: { batch: SigningBatch; current: string; reading: BatchReading; onReload: () => void }) {
   return <section className="m07-outcome" aria-labelledby="batch-result-title">
     <h2 id="batch-result-title">本次批次（{batch.items.length} 件）</h2>
-    {stale && <p role="alert">批次結果更新失敗，以下是先前的結果。<button type="button" onClick={onReload}>重新載入批次</button></p>}
+    {reading !== "current" && <p role={reading === "failed" ? "alert" : "status"}>
+      {reading === "failed" ? "批次結果更新失敗，以下是先前的結果。" : "正在更新批次結果，以下是先前的結果。"}
+      <button type="button" onClick={onReload}>重新載入批次</button></p>}
     <ul>{batch.items.map((row) => <li key={row.report_version_id}>
       {row.report_version_id === current ? row.title : <a href={`#/report-versions/${row.report_version_id}/sign`}>{row.title}</a>}
       {row.decision_scope && ` · ${row.decision_scope.portfolio_ref}`}：{row.state === "not_sent" ? "本批未送出，請開啟此項查看目前狀態" : signatureStates[row.state]}</li>)}</ul>

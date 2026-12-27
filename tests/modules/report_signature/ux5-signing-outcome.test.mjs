@@ -301,6 +301,7 @@ test("UC-07-D reloading the outcome reads the same batch again and sends nothing
 test("UC-07-D an older batch answer never replaces a newer one", async t => {
   const server = await sentBatch(t);
   const replies = [];
+  server.outcome = () => outcome(server.row, { state: "verified", can_query: false, evidence });
   server.readBatch = () => new Promise(done => replies.push(done));
   await click(button("重新載入結果"));
   await click(button("重新載入結果"));
@@ -324,6 +325,7 @@ test("S07.2 an older version answer never replaces a newer one", async t => {
   const replies = [], sent = server.row, reopened = { ...main, version: 6 };
   const shown = () => document.querySelector("#sign-blocked").textContent;
   const before = shown();
+  server.outcome = () => outcome(server.row, { state: "failed", can_query: false, can_retry: true });
   server.readBatch = () => Response.json(settledBatch("failed", "waiting"));
   server.readVersion = () => new Promise(done => replies.push(done));
   await click(button("重新載入結果"));
@@ -493,6 +495,132 @@ for (const late of [() => problem(409, "signature_already_settled"), () => Respo
     assert.deepEqual(batchRows(), ["明確失敗", "簽署處理中"]);
   });
 }
+
+/** Both ways a batch id first reaches the page: the reply to the confirmation, or the lookup after that reply was lost. */
+async function receive(t, entry, reply) {
+  const server = await mount(t, { others: [second] });
+  const receipt = status => () => { reply(server); return Response.json(accepted([main, second]), { status }); };
+  if (entry === "sent") server.batch = receipt(202);
+  else server.find = receipt(200);
+  await click(button("查詢本人簽署資格"));
+  await click(boxes()[0]);
+  await click(consent());
+  await click(button("確認簽署"));
+  if (entry === "found") await click(button("查詢原批次"));
+  return server;
+}
+const stillWaiting = server => {
+  server.row = { ...main, version: 5, state: "signature_pending", allowed_actions: [] };
+  server.outcome = () => outcome(server.row, { state: "waiting" });
+  server.readBatch = () => Response.json(settledBatch("waiting", "waiting"));
+};
+const results = [["verified", /簽署成功，已核驗/, ["簽署成功，已核驗", "明確失敗"]], ["failed", /明確失敗/, ["明確失敗", "簽署處理中"]]];
+
+for (const entry of ["sent", "found"]) for (const [state, text, rows] of results) {
+  test(`UC-07-D a ${entry} batch already ${state} before the first read opens on its result`, async t => {
+    const server = await receive(t, entry, now => settle(now, state));
+    assert.match(fact("signature"), text);
+    assert.deepEqual(batchRows(), rows);
+    assert.doesNotMatch(page(), /以下是先前的結果/);
+    onlyBatchPosted(server);
+    if (state === "verified") return;
+    await click(button("返回簽署重試"));
+    assert.deepEqual(batchRows(), rows);
+    assert.ok(button("確認簽署").disabled, "the package is read and confirmed again");
+    await click(button("檢視先前簽署紀錄"));
+    assert.match(fact("signature"), text);
+    onlyBatchPosted(server);
+  });
+
+  test(`UC-07-D a ${entry} batch whose first read fails is marked as earlier until it is ${state}`, async t => {
+    const server = await receive(t, entry, now => { settle(now, state); now.readBatch = () => problem(503, "UNAVAILABLE"); });
+    assert.match(fact("signature"), text);
+    assert.deepEqual(batchRows(), ["簽署處理中", "簽署處理中"]);
+    assert.match(page(), /批次結果更新失敗，以下是先前的結果/);
+    settle(server, state);
+    await click(button("重新載入批次"));
+    assert.deepEqual(batchRows(), rows);
+    assert.doesNotMatch(page(), /以下是先前的結果/);
+    onlyBatchPosted(server);
+  });
+
+  for (const first of ["batch", "outcome"]) test(`UC-07-D a ${state} answer landing after the ${first} of a ${entry} batch was read reaches both`, async t => {
+    let landed = false;
+    const server = await receive(t, entry, now => {
+      stillWaiting(now);
+      const [read, reply] = first === "batch" ? ["readBatch", now.readBatch()] : ["readOutcome", Response.json(now.outcome())];
+      now[read] = () => { landed = true; settle(now, state); return reply; };
+    });
+    assert.ok(landed);
+    assert.match(fact("signature"), text);
+    assert.deepEqual(batchRows(), rows);
+    onlyBatchPosted(server);
+  });
+}
+
+test("UC-07-D the receipt is marked as earlier while the batch is being read", async t => {
+  let answer;
+  const server = await receive(t, "sent", now => { settle(now, "verified"); now.readBatch = () => new Promise(done => { answer = done; }); });
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  assert.deepEqual(batchRows(), ["簽署處理中", "簽署處理中"]);
+  assert.match(page(), /正在更新批次結果，以下是先前的結果/);
+  await act(async () => { answer(Response.json(settledBatch("verified", "failed"))); await new Promise(done => setTimeout(done)); });
+  assert.deepEqual(batchRows(), ["簽署成功，已核驗", "明確失敗"]);
+  assert.doesNotMatch(page(), /以下是先前的結果/);
+  onlyBatchPosted(server);
+});
+
+test("UC-07-D opening the earlier record reads the batch again", async t => {
+  const server = await sentBatch(t);
+  settle(server, "failed");
+  await click(button("重新載入結果"));
+  await click(button("返回簽署重試"));
+  server.readBatch = () => Response.json(settledBatch("failed", "verified"));
+  await click(button("檢視先前簽署紀錄"));
+  assert.match(fact("signature"), /明確失敗/);
+  assert.deepEqual(batchRows(), ["明確失敗", "簽署成功，已核驗"]);
+  onlyBatchPosted(server);
+});
+
+test("UC-07-D a main report the batch did not send stays on S07.1", async t => {
+  const value = settledBatch("not_sent", "waiting");
+  const server = await mount(t, { others: [second], batch: () => Response.json(value, { status: 202 }), readBatch: () => Response.json(value) });
+  await click(button("查詢本人簽署資格"));
+  await click(boxes()[0]);
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.match(batchRows()[0], /本批未送出/);
+  assert.ok(!document.querySelector("#outcome-title") && !button("查詢本人簽署資格").disabled);
+  onlyBatchPosted(server);
+});
+
+test("UC-07-D a difference that is real is read again once and then left alone", async t => {
+  const server = await sentBatch(t);
+  let reads = 0;
+  server.row = { ...server.row, version: 6, state: "signed" };
+  server.outcome = () => outcome(server.row, { state: "revoked", can_query: false, evidence });
+  server.readBatch = () => { reads++; return Response.json(settledBatch("verified", "failed")); };
+  await click(button("重新載入結果"));
+  await click(button("重新載入結果"));
+  assert.equal(reads, 3);
+  assert.match(fact("signature"), /簽章已撤銷/);
+  assert.deepEqual(batchRows(), ["簽署成功，已核驗", "明確失敗"]);
+  onlyBatchPosted(server);
+});
+
+test("S07.2 a single request refused before the first read opens on its result", async t => {
+  const server = await mount(t);
+  server.sign = () => { settle(server, "failed");
+    return Response.json({ id: id(32), tenant_id: main.tenant_id, version: 1, created_at: at, updated_at: at, purpose: "analyst_report", subject_id: main.id,
+      expires_at: until, provider_session_ref: "synthetic", redirect_url: "https://provider.invalid/", status: "pending", allowed_actions: [],
+    }, { status: 202, headers: { ETag: '"1"', "Idempotency-Replayed": "false" } }); };
+  await click(button("查詢本人簽署資格"));
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.match(fact("signature"), /明確失敗/);
+  assert.ok(button("返回簽署重試"));
+  assert.equal(server.posts.length, 1);
+});
 
 test("a batch that never arrived is confirmed absent before it can be sent again", async t => {
   const server = await mount(t, { others: [second], batch: () => { throw new TypeError("offline"); } });
