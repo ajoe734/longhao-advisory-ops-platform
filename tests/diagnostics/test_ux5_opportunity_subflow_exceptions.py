@@ -3,7 +3,7 @@
 ``test_ok_*`` asserts behaviour that meets the work packet. ``test_gap_*`` pins
 a defect that exists today: a pass there means the gap is REPRODUCED, never that
 the design is met. UX5-OPPORTUNITY fixed the CRM gaps and turned their tests into
-``test_ok_*``. The remaining gaps belong to M01, M02, M13 and M14. The companion
+``test_ok_*``. The remaining gaps belong to M01, M02 and M14. The companion
 report lists every old and new assertion.
 
 Only the upstream signal feed, the clock and the external providers are
@@ -36,6 +36,10 @@ from modules.crm.synthetic_sources import OFFERS
 from qa.test_ux_v4_crm import actor_for, call, case_path, confirm_need, generate, reassess
 from qa.test_ux_v4_service import handoff, open_case, verified_call
 from tests.modules.crm.termination import termination_request
+from tests.modules.service_cases.test_ux5_annual_review import Availability
+from tests.modules.service_cases.test_ux5_crm_annual_lifecycle import (
+    delivered_invitation, diagnostic, effects, original,  # noqa: F401
+)
 from tests.modules.pricing.test_ux5_plan_versions import TERMS, bases, decide, draft, reading, submit
 
 
@@ -404,11 +408,36 @@ def test_ok_d_e02_a_declined_renewal_is_not_offered_again_this_period(s, monkeyp
     assert originals(s, member) == before and len(opportunities(s, customer)) == 1
 
 
-def test_gap_d_e03_annual_review_reschedule_has_no_published_route(s):
-    # The M13 rule itself is met and tested, see the report. GAP: staff cannot reach it in S14.1.
-    controller_only = {"receive_annual_review_due", "get_annual_review", "update_annual_review"}
-    assert {"list_service_cases", "record_service_fulfillment"} <= published(s)
-    assert not published(s) & controller_only
+def test_ok_d_e03_unanswered_review_is_rescheduled_on_the_same_case(original):
+    s, service, agent, analyst, case, now, _, replays = original
+    before = effects(s)
+    path = f"/service-cases/{case}/annual-review"
+    initial = s.call("service-agent", "GET", path).body
+    first, second = (now + timedelta(days=n) for n in (2, 3))
+    service.review_availability = Availability()
+    for slot in (first, second):
+        service.review_availability.slots.add((agent.tenant_id, case, analyst.actor_id, slot))
+
+    def update(action, **fields):
+        version = s.call("service-agent", "GET", f"/service-cases/{case}").etag
+        return s.call("service-agent", "POST", path, {"action": action, **fields}, etag=version).body
+
+    booked = update("scheduled", appointment_at=iso(first))
+    proof = delivered_invitation(s, service, agent, case, now, booked["version"])
+    service._clock = lambda: now + timedelta(days=1)
+    assert update("no_response", notice_id=proof)["case_state"] == "waiting_customer"
+    revised = update("rescheduled", appointment_at=iso(second), reason="未回覆，改用備選時段")
+    assert revised == s.call("service-agent", "GET", path).body
+    for field in ("case_id", "obligation_id", "cycle_id", "initial_due_at"):
+        assert revised[field] == initial[field]
+    assert [step["action"] for step in revised["history"]] == ["scheduled", "no_response", "rescheduled"]
+    for replay in replays:
+        replay()
+    crm, cases, *financial = effects(s)
+    assert cases.annual_review_cases == before[1].annual_review_cases and len(cases.cases) == 1
+    assert not cases.fulfillments and not cases.cost_snapshots
+    assert crm.opportunities == before[0].opportunities and not crm.conversions
+    assert financial == list(before[2:])
 
 
 # ---- UC-11-E -----------------------------------------------------------------
