@@ -2099,3 +2099,32 @@ git archive "$tree" | tar -xC "$d"
 ```
 
 Python 3.12.3。基準先加測試實跑 1 敗 92 未選，退出 1，實得 rejected 與後筆案號，預期 approval_pending 與前筆案號。修後定向 3 過 90 未選，相關回歸 17 過 76 未選。dev 合成樹 2a7cbc3209448e09c4ac54c929c264071fc589fc 定向 3 過 90 未選。三次退出 0，各次均無略過，有一項 httpx 棄用警告。未含 #665，§11.34–36 跨卡補丁與 G14 未結。operational_acceptance_sha、ux_v5_acceptance_report 待候選、完整 CI、PG16、Windows 與 1440×900 瀏覽器驗收。
+
+### 11.39 UC-04-D-E02 原退款案號與查閱權限
+
+分支起點 2917d6d6ba35d228e7a3a34c5c5f6ae524d6ec7b，修正 a38691f546be3ab630c6f8d5d6b92ed16935b91c，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480，共同基準 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6。
+
+| 項目 | 依據與修改 | 結果與限制 |
+| --- | --- | --- |
+| S04.1、S04.3 連到無權查閱的退款 | UI-29 的 screens/finance.tsx FinanceRefundScreen → RefundDetails → M14 get_refund。config/rbac-matrix.csv 與 finance_control/service.py 一致。apps/admin/src/features/subscriptions/refund.ts 的 canReadRefund 取人工角色 finance_operator、finance_checker、service_agent。ProgressPanel.tsx 的 EndedNotice 及 screens/onboarding.tsx 的 ContractScreen → ContractCase → features/contracts_entitlements/ContractChangePanel.tsx 依權限呈現原案連結，其餘保留案號與時間線。會員也不提供退款清單入口。 | apps/admin/tests/subscription-change.test.mjs 實際元件與合成 HTTP 回覆。舊版 2 過 2 敗，退出 1，會員及一般契約人員得到財務 href。修後 8 過，含客服、財務及覆核角色的原案恢復，無寫入。兩組畫面回歸 99 過，型別檢查通過，dev 合成樹 7e3b1490015c6fb68859c4fcb1dd5ccfcd80ba4a 定向 8 過。修後均退出 0，無略過。未改伺服器授權、契約、事件或 migration。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | §11.34–38 依賴仍在，#665 尚未合併，UX5-ATTRIBUTION-DEV-16 已 in_progress | 未鎖候選。JSDOM 未涵蓋實際瀏覽器與後端聯測，正式 PG16、Windows、1440×900、完整 CI 與合併後驗收待辦。 |
+
+Node v22.23.5，在修正提交從工作樹根目錄執行。匯出目錄只使用現有管理端依賴。
+
+```bash
+f=apps/admin/tests/subscription-change.test.mjs
+pattern='original refund navigation|recover the original refund'
+old=$(mktemp -d)
+git archive HEAD^ apps/admin | tar -xC "$old"
+cp "$f" "$old/$f"
+ln -s "$(realpath apps/admin/node_modules)" "$old/apps/admin/node_modules"
+node --test --test-name-pattern='original refund navigation' "$old/$f"
+node --test --test-name-pattern="$pattern" "$f"
+(cd apps/admin && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false)
+tree=$(git merge-tree --write-tree HEAD b922c77ee17be4fad2eca39dbaf1cd60c9a6e480)
+d=$(mktemp -d)
+git archive "$tree" apps/admin | tar -xC "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+node --test --test-name-pattern="$pattern" "$d/$f"
+```
