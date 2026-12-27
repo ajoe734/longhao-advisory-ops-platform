@@ -1636,3 +1636,21 @@ test("UC-11 F-E04 an ambiguous acknowledgement cannot release the contract lock"
   assert.match(drawer(ui), new RegExp(ui.posts[0].key));
   assert.equal(ui.posts.length, 1);
 });
+
+for (const [identity, linked] of [
+  [{ ...staff, roles: ["company_acceptor"] }, false],
+  [{ ...staff, roles: ["cms_operator"] }, false],
+  [{ ...staff, roles: ["contract_operator"] }, true],
+  [member, true],
+]) {
+  test("S04.1 contract navigation for " + identity.roles[0], async t => {
+    const original = uuid(41), parallel = uuid(42);
+    const ui = openCase(t, { identity, value: { ...active, preceding_contract_id: original,
+      other_contracts: [{ contract_id: parallel, state: "effective", service_codes: ["research"], ends_at: at }] } });
+    await ui.waitFor(original);
+    assert.ok(ui.text().includes(parallel));
+    const links = [...ui.document.querySelectorAll('a[href^="#/contracts/"]')].map(a => a.getAttribute("href"));
+    assert.deepEqual(links.sort(), linked ? [original, parallel, contractId].map(id => "#/contracts/" + id).sort() : []);
+    assert.deepEqual(ui.posts, []);
+  });
+}

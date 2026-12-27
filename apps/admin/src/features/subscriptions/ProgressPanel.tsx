@@ -137,6 +137,10 @@ function ActivationNotice({ progress, member }: { progress: Progress; member: bo
 
 type Row = { name: string; state: ReactNode; basis: ReactNode; owner: string; next?: ReactNode; blocking?: boolean };
 
+function canReadContract(member: boolean, roles: readonly string[]) {
+  return member || roles.includes("contract_operator");
+}
+
 function conditions(progress: Progress, member: boolean, roles: readonly string[]): Row[] {
   const { customer_signature: signature, checks, payment, entitlement, legendflow } = progress;
   const ended = ["closed", "revoked", "expired"].includes(entitlement.state);
@@ -164,7 +168,7 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
     { name: "公司承接", state: label(progress.company_acceptance), owner: "公司授權承接人", basis: "公司承接決定，與客戶簽署分開記錄",
       blocking: !ended && !accepted, next: accepted || ended ? undefined : progress.company_acceptance === "changes_requested"
         ? "依補正項目修正後重新判斷" : "條件具備後由授權承接人決定" },
-    { name: "契約生效", owner: "契約營運", state: progress.contract_id && (member || roles.includes("contract_operator"))
+    { name: "契約生效", owner: "契約營運", state: progress.contract_id && (canReadContract(member, roles))
         ? <a href={"#/contracts/" + progress.contract_id}>{contract}</a> : contract,
       basis: <>{progress.effective_at ? <>生效 {taipei(progress.effective_at)}</> : "依核定契約條件計算"}
         {period && <>・服務 {taipei(period.starts_at)} 至 {taipei(period.ends_at)}</>}</>,
@@ -224,7 +228,7 @@ function CaseSummary({ progress, member, roles }: { progress: Progress; member: 
       </section>}
     {others && <section aria-label="同客戶其他有效契約">
       <h3>同客戶其他有效契約</h3>
-      {others.length ? <ul>{others.map(row => <li key={row.contract_id}>{member || roles.includes("contract_operator")
+      {others.length ? <ul>{others.map(row => <li key={row.contract_id}>{canReadContract(member, roles)
         ? <a href={"#/contracts/" + row.contract_id}>{row.contract_id}</a> : row.contract_id}・
         {row.service_codes.join("、")}・至 {taipei(row.ends_at)}</li>)}</ul> : <p>目前沒有其他有效契約。</p>}
       <p>本申辦的承接、補正、不承接或終止都不改變上列契約。</p>
@@ -311,7 +315,8 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
         {progress.billing_interval && "／" + (intervals[progress.billing_interval] ?? progress.billing_interval)}（依客戶確認版本）</dd>
       {!!progress.evaluation_version && <><dt>匹配評估版本</dt><dd>{progress.evaluation_version}（承接時再次驗證）</dd></>}
       {progress.shared_model_ref && <><dt>共用模型</dt><dd>{progress.shared_model_ref}</dd></>}
-      {progress.preceding_contract_id && <><dt>原契約</dt><dd><a href={"#/contracts/" + progress.preceding_contract_id}>{progress.preceding_contract_id}</a></dd></>}
+      {progress.preceding_contract_id && <><dt>原契約</dt><dd>{canReadContract(member, roles)
+        ? <a href={"#/contracts/" + progress.preceding_contract_id}>{progress.preceding_contract_id}</a> : progress.preceding_contract_id}</dd></>}
     </dl>
     <table className="case-matrix">
       <caption>條件矩陣：正常條件自動推進，只有真正阻塞需要處理</caption>
