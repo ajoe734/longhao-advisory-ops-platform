@@ -1,0 +1,138 @@
+// Isolated, listener-free S16 screen checks. DOM assertions do not certify browser layout.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../../../", import.meta.url));
+const tmp = mkdtempSync(join(tmpdir(), "refund-screen-"));
+after(() => rmSync(tmp, {recursive: true, force: true}));
+const admin = join(tmp, "apps/admin");
+const require = createRequire(join(root, "apps/admin/package.json"));
+const { JSDOM } = require("jsdom");
+const { build } = require("vite");
+// Browser CI has a shallow clone. Use only the admin subtree and verify each
+// proposed output blob. The full-tree rebuild is checked separately by Python.
+const git = (...args) => execFileSync("git", ["-C", root, ...args]);
+const patch = join(root, "database/proposals/ux-v5/refund/refund-lifecycle.patch");
+execFileSync("tar", ["-x", "-C", tmp], {
+  input: execFileSync("git", ["-C", root, "archive", "HEAD", "apps/admin"], {maxBuffer: 64 << 20}),
+});
+execFileSync("git", ["apply", "--include=apps/admin/**", "--whitespace=error", patch], {cwd: tmp});
+const {readFileSync} = await import("node:fs");
+const files = [...readFileSync(patch, "utf8").matchAll(/^index \w+\.\.(\w+) \d+\n--- a\/apps\/admin\/.+\n\+\+\+ b\/(.+)$/gm)];
+assert.ok(files.length > 0);
+for (const [, hash, file] of files) assert.equal(git("hash-object", join(tmp, file)).toString().trim(), hash);
+symlinkSync(join(root, "apps/admin/node_modules"), join(admin, "node_modules"), "dir");
+writeFileSync(join(admin, "probe.tsx"), `
+  import { createRoot } from "react-dom/client";
+  import { FinanceRefundScreen } from "./src/screens/finance";
+  const root = createRoot(document.getElementById("root")!);
+  window.show = props => root.render(<FinanceRefundScreen key={props.path} {...props}/>);
+`);
+const [bundle] = await build({
+  root: admin, logLevel: "error", define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  build: { write: false, lib: {entry: "probe.tsx", formats: ["iife"], name: "RefundScreen"} },
+});
+const script = bundle.output.find(chunk => chunk.isEntry).code;
+const id = "00000000-0000-4000-8000-000000000021";
+const money = {amount:"100", currency:"TWD"};
+const source = {payment_id:id, settlements:[], recognitions:[], original_payment:money,
+  invoice:{id, customer_id:id, contract_id:id, total_amount:money, lines:[{invoice_line_id:id}]}};
+const draft = {id, original_payment_id:id, version:3, requested_amount:money, allocations:[],
+  state:"approval_pending", allowed_actions:["approve_refund"]};
+
+function screen(t, role, respond, detail = false) {
+  const {window} = new JSDOM('<main id="root"></main>', {
+    url:"https://example.invalid/admin/", runScripts:"outside-only", pretendToBeVisual:true,
+  });
+  t.after(() => window.close());
+  Object.defineProperties(window, {innerWidth:{value:1440}, innerHeight:{value:900}});
+  window.Headers = Headers;
+  window.eval(script);
+  const calls = [];
+  const fetcher = async (url, init) => {
+    const call = {url, method:init.method, headers:init.headers, body:init.body && JSON.parse(init.body)};
+    calls.push(call);
+    return Response.json(respond(call), {headers:{ETag:'"3"', "X-Refund-Intent-Scope":"a".repeat(64)}});
+  };
+  const path = "/finance/refunds";
+  window.show({fetcher, identity:{roles:[role]}, path:detail ? path+"/"+id : path, template:path+"/:id"});
+  const doc = window.document;
+  const find = selector => doc.querySelector(selector);
+  const button = label => [...doc.querySelectorAll("button")].find(b => b.textContent === label);
+  async function until(condition) {
+    for (let n=0; n<300; n++) {
+      if (condition()) return;
+      await delay(10);
+    }
+    assert.fail(doc.body.textContent);
+  }
+  function fill(input, value) {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, value);
+    input.dispatchEvent(new window.Event("input", {bubbles:true}));
+  }
+  return {calls, find, button, until, fill, doc};
+}
+
+test("S16.1 maker selects a receipt, checker cannot start a draft", async t => {
+  const respond = c => c.url.endsWith("/trace") ? source : {items:[]};
+  const maker = screen(t, "finance_operator", respond);
+  await maker.until(() => maker.find(".lookup input[name=id]"));
+  maker.fill(maker.find(".lookup input[name=id]"), id);
+  maker.find(".lookup button").click();
+  await maker.until(() => maker.button("試算"));
+  assert.match(maker.doc.body.textContent, /替代受款未開放/);
+  const checker = screen(t, "finance_checker", respond);
+  await checker.until(() => checker.button("重查拒付"));
+  assert.equal(checker.find(".lookup input[name=id]"), null);
+});
+
+test("S16.2 displayed version and evidence are submitted once, unknown is read-only", async t => {
+  let state = draft;
+  const ui = screen(t, "finance_checker", c => {
+    if (c.method === "POST") state = {...draft, state:"reconciliation_required", allowed_actions:[]};
+    return {refund:state, source, approval_evidence_asset_ids:[]};
+  }, true);
+  await ui.until(() => ui.button("核准退款"));
+  ui.fill(ui.find("form input"), "checked");
+  assert.ok(ui.button("核准退款").disabled);
+  ui.fill(ui.find("input[name=evidence]"), id);
+  ui.button("核准退款").click();
+  ui.button("拒絕")?.click();
+  await ui.until(() => ui.doc.body.textContent.includes("外部結果未知"));
+  ui.button("重查進度").click();
+  await ui.until(() => ui.calls.length >= 4);
+  assert.equal(ui.button("核准退款"), undefined);
+  const posts = ui.calls.filter(c => c.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "/api/v1/finance/refunds/"+id+"/approval");
+  assert.equal(posts[0].headers.get("If-Match"), '"3"');
+  assert.ok(posts[0].headers.get("Idempotency-Key"));
+  assert.deepEqual(posts[0].body, {decision:"approve", reason_code:"checked", evidence_asset_ids:[id]});
+});
+
+test("S16.3 reply is bound to notice and version, restricted users have no reply action", async t => {
+  const row = {payment_id:id, notice_id:id, version:3, state:"open", notice_evidence_id:id};
+  for (const can_reply of [false,true]) {
+    const ui = screen(t, can_reply ? "finance_checker" : "finance_operator", c =>
+      ({items:c.url.endsWith("/disputes") ? [{...row,can_reply}] : []}));
+    await ui.until(() => ui.doc.body.textContent.includes("通知證據"));
+    if (!can_reply) {
+      assert.equal(ui.button("記錄拒付回覆"), undefined);
+      continue;
+    }
+    ui.fill(ui.find("input[name=asset]"), id);
+    ui.button("記錄拒付回覆").click();
+    await ui.until(() => ui.calls.some(c => c.method === "POST"));
+    const post = ui.calls.find(c => c.method === "POST");
+    assert.equal(post.url, "/api/v1/finance/disputes/"+id);
+    assert.equal(post.headers.get("If-Match"), '"3"');
+    assert.deepEqual(post.body, {action:"reply", notice_id:id, evidence_asset_ids:[id]});
+  }
+});
