@@ -77,12 +77,15 @@ export type CatalogView = keyof typeof catalogViews;
 
 function inView(row: PortfolioCatalogRecord, view: CatalogView) {
   const limit = row.service_restriction;
+  // The backend still names the pause while this revision's resume is scheduled.
+  const paused = row.listing_state === "paused" || (row.listing_state === "approved" &&
+    limit && limit.new_subscriptions !== "open" && row.reviews?.some(r => r.id === limit.review_id && r.action === "pause"));
   switch (view) {
     case "all": return true;
     case "pending": return isPending(row);
     case "open": return isPublished(row) && (!limit || limit.new_subscriptions === "open");
-    case "existing": return row.listing_state === "paused" && limit?.existing_services === "keep_active";
-    case "paused": return row.listing_state === "paused";
+    case "existing": return paused && limit?.existing_services === "keep_active";
+    case "paused": return paused;
   }
 }
 

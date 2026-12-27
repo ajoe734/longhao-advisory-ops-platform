@@ -256,6 +256,9 @@ def evaluate_resume_command(
     if links_row["status"] != "satisfied":
         blockers.append(("service_links", links_row["reason"]))
 
+    # The pause takes effect immediately, but a scheduled approval still sets
+    # the earliest possible resumption. Validate the evidence at that instant.
+    effective_at = max(now, paused.effective_at() or now)
     freshness_details = by_condition["data_freshness"]["details"]
     if not data_freshness_decision_ref:
         blockers.append(("data_freshness", "pending_approval"))
@@ -271,6 +274,8 @@ def evaluate_resume_command(
             blockers.append(("data_freshness", "source_freshness_expired"))
         elif source_freshness_valid_until <= latest_source_time:
             blockers.append(("data_freshness", "source_freshness_window_invalid"))
+        elif source_freshness_valid_until <= effective_at:
+            blockers.append(("data_freshness", "source_freshness_not_valid_at_resume"))
 
     if not display_rights_decision_ref:
         blockers.append(("display_rights", "pending_approval"))
@@ -284,6 +289,7 @@ def evaluate_resume_command(
     return {
         "ok": not blockers,
         "blockers": blockers,
+        "effective_at": effective_at,
         "restored_state": restored_state,
         "pause_review": pause_row["review"],
         "research_review": research_row["review"],

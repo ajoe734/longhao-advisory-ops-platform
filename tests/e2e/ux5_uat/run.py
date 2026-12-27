@@ -1184,7 +1184,7 @@ class ServiceFlow:
 
     def evidence(self):
         """What the modules stored, read from their repositories rather than from any screen or response."""
-        reviews, cases = {}, {}
+        reviews, cases, time_records = {}, {}, []
         for name, seed in self.seeds.items():
             receipt.require(not seed.world.failures, "synthetic flow relay failed")
             state = seed.world.modules["M13"].repository.snapshot()
@@ -1204,13 +1204,15 @@ class ServiceFlow:
                     resolutions=[r.resolution_code for r in state.case_resolutions.values() if r.case_id == case.id],
                     minutes=[[f.minutes_spent, f.source_minutes, f.correction_reason] for f in state.fulfillments.values()
                              if f.case_id == case.id])
+            # Which stored entry each correction replaces. The receipt checks the correction's path against it.
+            time_records = [[f.id, f.corrects_id] for f in state.fulfillments.values() if f.case_id == self.ids[name]["done"]]
             activity, = (row for row in state.activities.values() if row.id == self.ids[name]["activity"])
             person, = activity.participants
             refund = seed.world.modules["M14"].repository.snapshot().refunds[receipt.TENANT, self.ids[name]["refund_id"]]
             cases["activity"] = dict(attendance=person.attendance, follow_up=person.follow_up, revisions=len(person.revisions),
                                      sales_unchanged=self.sales_effects(seed) == self.sales[name])
             cases["refund"]["refund"] = refund.status
-        return dict(ids=self.ids, http=self.http, reviews=reviews, cases=cases)
+        return dict(ids=self.ids, http=self.http, reviews=reviews, cases=cases, time_records=time_records)
 
 
 class ServiceWorld:
