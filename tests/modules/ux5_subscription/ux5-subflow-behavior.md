@@ -2385,3 +2385,35 @@ subscription_tests tests/modules/ux5_subscription/test_ux5_subflow_behavior.py t
 ```
 
 正式 CRM 歸屬測試整檔 22 過，退出 0。上述各組無跳過，各有一項 httpx 棄用警告。operational_acceptance_sha 與 ux_v5_acceptance_report 尚待跨卡接回、trace.patch、契約與案例聯集、PR 快檢及獨審、完整 CI、合併後 PG16、Windows 與 1440×900 繁中瀏覽器驗收。合成測試不代表外部提供者已通過。
+
+### 11.48 S04.1 重查資料損壞後仍阻擋舊版草稿
+
+Owner 自查。共同基底 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480，前版 c13bc48cf81a24648779f81c34ab19514407bcc5，修正 55efb234df41bcb66a7d3cb7f780b58b3ceaf1d2。Node v22.23.5、Vite 記憶體建置、JSDOM 掛載正式 ProgressPanel，僅以合成回應取代 HTTP。沿用 api/build_contracts.py 的 SubscriptionProgress，無 API、事件、RBAC、資料庫或 migration 異動。
+
+| 觸發情境 | 原始碼與結果 | 驗證界線 |
+|---|---|---|
+| 已讀承接 v3，下一次缺 checks 或 JSON 截斷，再收到草稿 v2 | apps/admin/src/features/subscriptions/ProgressPanel.tsx 原先清空最後成功紀錄，v2 再開放客簽及放棄。修正後同來源保留時間與版本，拒絕 v2，只能重查，v4 可恢復 | screens/subscriptions.tsx 的身分與案件隔離、拒絕和查無資料分流仍有回歸 |
+| 回應含空模型列、字串補正清單、非字串權益 ID、字串 can_revise 或缺 service_codes | 同檔 matchesApplication 在 LoadedProgress 掛載前擋下。前版三例拋出 TypeError，另兩例顯示操作。修後五例均可重查，無寫入 | 僅檢查本輪所涉欄位，未宣稱完整 schema 驗證 |
+| 純文字 HTTP 403 | apps/admin/src/features/subscriptions/api.ts 的 request 原先遺失狀態。查詢保留拒絕狀態並清空摘要，命令沿用原錯誤流程 | 回歸逐筆檢查同案 GET，無寫入標頭或 body |
+| operational_acceptance_sha、ux_v5_acceptance_report | §11.47 的跨卡接回仍待 Supervisor 協調。trace.patch 在修正版 git apply --check 退出 0，尚未套用 | 未鎖候選。完整 CI、PG16、Windows、1440×900 繁中實機及合併驗收待驗。未呼叫外部提供者 |
+
+在修正版根目錄執行。前版定向 8 敗退出 1，修正版 tsc 退出 0、三檔 143 過退出 0，dev 合成樹 8719fc9cff6e48e8b294401018e0d0b5ffd7f286 單檔 21 過退出 0，均無跳過。
+
+```bash
+set -eo pipefail
+f=tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs
+for rev in c13bc48c $(git merge-tree --write-tree 55efb234 b922c77e); do
+  d=$(mktemp -d)
+  git archive "$rev" apps/admin | tar -xC "$d"
+  mkdir -p "$d/$(dirname "$f")"
+  cp "$f" "$d/$f"
+  ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+  if [ "$rev" = c13bc48c ]; then
+    node --test --test-name-pattern='refresh with' "$d/$f" || echo "exit=$?"
+  else
+    node --test "$d/$f"
+  fi
+done
+git apply --check tests/modules/contracts_entitlements/handoff/trace.patch
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-{change,states}.test.mjs "../../$f")
+```
