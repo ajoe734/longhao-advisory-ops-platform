@@ -544,6 +544,22 @@ def test_g2_failed_signup_attempt_does_not_block_renewal(s, monkeypatch, automat
             payment_result(s, intent, "failed")
 
 
+def amend_renewal(s, member, contract):
+    cid = member["contract_id"]
+    repo = s.world.modules["M02"].repository
+    state = repo.snapshot()
+    original = state.contract_services[s.world.tenant_id, member["contract_service_id"]]
+    etag = call(s, "contract-operator", "GET", f"/contracts/{cid}").etag
+    call(s, "member-a", "POST", f"/contracts/{cid}/amendments", {
+        "amendment_type": "renewal", "new_package_version_id": state.contracts[s.world.tenant_id, cid].package_version_id,
+        "service_selections": [original.features_snapshot], "effective_at": iso(original.ends_at),
+    }, etag, expect=(201,))
+    period, = [x for x in repo.snapshot().contract_services.values() if x.predecessor_service_id == original.id]
+    line, = contract["services"]
+    invoice = renewal_invoice(s, member, {"services": [dict(line, contract_service_id=period.id)]})
+    return period, invoice
+
+
 @pytest.mark.parametrize("assisted,automatic,late", [
     (True, False, False), (False, False, False), (False, True, False), (False, True, True),
 ])
@@ -585,16 +601,7 @@ def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assist
 
     advance(s.now + timedelta(hours=1))
     repo = s.world.modules["M02"].repository
-    state = repo.snapshot()
-    original = state.contract_services[s.world.tenant_id, member["contract_service_id"]]
-    etag = call(s, "contract-operator", "GET", f"/contracts/{cid}").etag
-    call(s, "member-a", "POST", f"/contracts/{cid}/amendments", {
-        "amendment_type": "renewal", "new_package_version_id": state.contracts[s.world.tenant_id, cid].package_version_id,
-        "service_selections": [original.features_snapshot], "effective_at": iso(original.ends_at),
-    }, etag, expect=(201,))
-    period, = [x for x in repo.snapshot().contract_services.values() if x.predecessor_service_id == original.id]
-    line, = contract["services"]
-    invoice = renewal_invoice(s, member, {"services": [dict(line, contract_service_id=period.id)]})
+    period, invoice = amend_renewal(s, member, contract)
     if late:
         advance(period.starts_at + timedelta(hours=1))
         missing, = generate(s, "S05").body["decisions"]
@@ -928,3 +935,132 @@ def test_k_manual_expiry_is_not_an_automatic_charge_exception(s, contract, monke
     new = one(s, contract, "S05", customer)
     assert new["reason"] == first["reason"] == "contact_consent_required"
     assert not opportunities(s, customer)
+
+
+def renewal_cycle(s, monkeypatch, automatic=True, consent=True):
+    member = enrol(s, monkeypatch, "standard")
+    contract, rights = originals(s, member)
+    end = ends_at(rights)
+    if automatic:
+        s.world.modules["M02"].repository.atomic(
+            lambda state: setattr(state.contract_services[s.world.tenant_id, member["contract_service_id"]], "auto_renew", True))
+
+    def advance(moment):
+        s.now = moment
+        for module in ("M02", "M10", "M14"):
+            monkeypatch.setattr(s.service(module, "service"), "_clock", lambda: moment)
+        monkeypatch.setattr("modules.subscriptions.service.utc_now", lambda: moment)
+        s.world.tick()
+
+    advance(end - timedelta(days=20))
+    event, = native(s, "S05", member["customer_id"])
+    event = replace(event, consent_granted=consent)
+    feed(s, monkeypatch, event)
+    first, = generate(s, "S05").body["decisions"]
+    return member, contract, end, event, first, advance
+
+
+def register_stop(s, customer, cid, when):
+    path = f"/contracts/{cid}"
+    current = call(s, "contract-operator", "GET", path)
+    notice = termination_request(s, customer, cid, requested_at=iso(s.now), effective_at=iso(when),
+                                 reason_code="customer_request", refund_evaluation_required=False)
+    assert call(s, "contract-operator", "POST", path + "/termination", notice, current.etag).status == 200
+
+
+def cycle_rows(s, customer):
+    rows = call(s, SUPERVISOR, "GET", "/crm/sources/S05").body["decisions"]
+    return {row["signal_id"]: row for row in rows if row["customer_id"] == customer}
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize("consent", [True, False])
+@pytest.mark.parametrize("early", [True, False])
+def test_l1_stop_survives_worker(s, monkeypatch, automatic, consent, early):
+    member, _, end, event, first, advance = renewal_cycle(s, monkeypatch, automatic, consent)
+    cid, customer = member["contract_id"], member["customer_id"]
+    assigned = consent and not automatic
+    if assigned:
+        seller, path, current = opened(s, first)
+        confirm_need(s, seller, path, current.etag)
+    when = end - timedelta(days=5 if early else 0)
+    register_stop(s, customer, cid, when)
+    stable = {}
+    for moment in (s.now, when + timedelta(hours=1), end + timedelta(days=3)):
+        advance(moment)
+        landed = s.world.modules["M02"].repository.snapshot().contracts[s.world.tenant_id, cid]
+        assert landed.status == ("terminated" if moment >= when else "effective")
+        fresh = replace(event, id=str(uuid4()), occurred_at=min(moment, end - timedelta(days=1)))
+        feed(s, monkeypatch, fresh)
+        generate(s, "S05")
+        rows = cycle_rows(s, customer)
+        assert fresh.id in rows and event.id in rows
+        for key, row in rows.items():
+            if assigned and key == event.id:
+                case = call(s, seller, "GET", path)
+                assert case.body["outreach_exclusion"] == "non_renewal_registered"
+                blocked = call(s, seller, "POST", path, {"action": "recommend"}, case.etag, expect=(409,))
+                assert blocked.body["code"] == "non_renewal_registered"
+            else:
+                assert (row["reason"], row["handler"]) == ("non_renewal_registered", "contract_operations")
+                assert row["renewal"] == rows[fresh.id]["renewal"]
+            assert row == stable.setdefault(key, row)
+        assert not generate(s, "S05").body["decisions"]
+        assert cycle_rows(s, customer) == stable
+        assert len(opportunities(s, customer)) == int(assigned)
+
+
+@pytest.mark.parametrize("kind", ["successor", "paid_successor", "amendment"])
+def test_l2_next_term_stop_preserves_completed_renewal(s, monkeypatch, kind):
+    member, contract, end, event, first, advance = renewal_cycle(s, monkeypatch)
+    assert first["reason"] == "automatic_renewal"
+    cid, customer = member["contract_id"], member["customer_id"]
+    repo = s.world.modules["M02"].repository
+    if kind == "amendment":
+        key = (s.world.tenant_id, member["application_id"])
+        clearance = s.service("M02", "service").clearance.current(*key)
+        s.service("M02", "gates").set_clearance(*key, replace(clearance, expires_at=end + timedelta(days=60)))
+        period, invoice = amend_renewal(s, member, contract)
+    else:
+        cid = follow_on(s, member)
+        if kind == "paid_successor":
+            invoice = renewal_invoice(s, member, contract)
+    if kind != "successor":
+        intent = payment_intent(s, member, invoice)
+        assert payment_result(s, intent, "paid")["status"] == "accepted"
+    s.world.tick()
+    advance(end + timedelta(hours=1))
+    if kind == "amendment":
+        right, = [r for r in repo.snapshot().entitlements.values() if r.contract_service_id == period.id]
+        assert right.status == "active"
+    generate(s, "S05")
+    renewed = cycle_rows(s, customer)[event.id]
+    assert renewed["reason"] == "already_renewed"
+    when = end + timedelta(days=30)
+    register_stop(s, customer, cid, when)
+    observed = []
+    for moment in (s.now, when + timedelta(hours=1)):
+        advance(moment)
+        assert repo.snapshot().contracts[s.world.tenant_id, cid].status == (
+            "terminated" if moment >= when else "effective")
+        generate(s, "S05")
+        observed.append(cycle_rows(s, customer)[event.id])
+    if kind == "amendment":
+        assert repo.snapshot().entitlements[s.world.tenant_id, right.id].status == "revoked"
+    assert [row["reason"] for row in observed] == ["already_renewed"] * 2
+    assert observed == [renewed, renewed]
+    assert not opportunities(s, customer)
+
+
+@pytest.mark.parametrize("paid", [True, False])
+def test_l_control_no_continuation(s, monkeypatch, paid):
+    member, contract, end, event, _, advance = renewal_cycle(s, monkeypatch)
+    if paid:
+        intent = payment_intent(s, member, renewal_invoice(s, member, contract))
+        assert payment_result(s, intent, "paid")["status"] == "accepted"
+    advance(end + timedelta(hours=1))
+    generate(s, "S05")
+    row = cycle_rows(s, member["customer_id"])[event.id]
+    assert row["reason"] == ("paid_pending_activation" if paid else "prior_service_inactive")
+    assert row["handler"] == "contract_operations"
+    assert not opportunities(s, member["customer_id"])
