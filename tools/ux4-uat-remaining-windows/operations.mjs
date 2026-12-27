@@ -925,6 +925,11 @@ async function observeJson(ctx, path, trigger, query = null, status = 200, metho
   return status === 200 || status === 201 || status === 202 ? response.json() : null;
 }
 
+async function readJsonResponse(response) {
+  const type = (response.headers()["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+  return type === "application/json" || type === "application/problem+json" ? response.json() : null;
+}
+
 async function waitApiPost(ctx, pathOrRegex, trigger) {
   const matches = res => {
     if (res.request().method() !== "POST") return false;
@@ -935,8 +940,7 @@ async function waitApiPost(ctx, pathOrRegex, trigger) {
   const label = `POST ${new URL(response.url()).pathname}`;
   const status = response.status();
   ctx.check(label, status >= 200 && status < 300, "2xx", status, "http");
-  const ct = response.headers()["content-type"] || "";
-  return ct.includes("application/json") ? response.json() : null;
+  return readJsonResponse(response);
 }
 
 async function waitTextInMain(ctx, label, needle, timeout = 15000) {
@@ -995,8 +999,7 @@ async function waitApiPostWithEtag(ctx, pathOrRegex, trigger, expectedStatus = n
   } else {
     ctx.check(label, status >= 200 && status < 300, "2xx", status, "http");
   }
-  const ct = response.headers()["content-type"] || "";
-  const body = ct.includes("application/json") ? await response.json() : null;
+  const body = await readJsonResponse(response);
   const etagVersion = parseIntHeader(response.headers()["etag"]);
   return { body, etagVersion, status };
 }
@@ -4669,7 +4672,7 @@ async function openMaterial(ctx, role, materialId) {
   return result;
 }
 
-async function submitMaterialUse(ctx, material, status) {
+export async function submitMaterialUse(ctx, material, status) {
   const button = ctx.page.getByRole("button", { name: "記錄 v2 合成使用", exact: true });
   const form = ctx.page.locator("form").filter({ has: button });
   await form.locator("input[name='placement']").fill("uc18-placement-1");

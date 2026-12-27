@@ -7,6 +7,7 @@ import {
   checkDraftIsolation,
   closedPolicyScopes,
   materialUseProof,
+  submitMaterialUse,
   EXECUTION_ORDER,
   EXPECTED_PRODUCT_SHA,
   EXPECTED_TOOL_SHA,
@@ -1620,4 +1621,34 @@ test("UC-18 use proof binds the independent decision, approved revision and sing
     mutate(wrong);
     assert.throws(() => materialUseProof(wrong));
   }
+});
+
+test("UC-18 reuses evidence via the form and reads M's application/problem+json rejection", async () => {
+  const path = "/api/v1/compliance/materials/example/uses";
+  const body = { code: "COMPLIANCE_USE_EVIDENCE_REUSED" };
+  const fields = {};
+  let clicked = false;
+  const ctx = {
+    page: {
+      getByRole: () => ({ click: async () => { clicked = true; } }),
+      locator: () => ({ filter: () => ({
+        locator: selector => ({ fill: async value => { fields[selector] = value; } }),
+      }) }),
+      waitForResponse: async matches => {
+        const response = {
+          request: () => ({ method: () => "POST" }), url: () => "http://localhost" + path,
+          headers: () => ({ "content-type": "application/problem+json" }), status: () => 409,
+          json: async () => body,
+        };
+        assert.ok(matches(response));
+        return response;
+      },
+    },
+    check: (label, ok) => assert.ok(ok, label),
+    expectHttpStatus: (...args) => assert.deepEqual(args, ["POST", path, 409]),
+    interact: () => {},
+  };
+  assert.deepEqual(await submitMaterialUse(ctx, "example", 409), body);
+  assert.equal(clicked, true);
+  assert.equal(fields["textarea[name='evidence']"], "合成使用回執證據");
 });
