@@ -3,17 +3,19 @@ from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID, uuid4
 
+import pytest
+
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso
 from modules.catalog.service_impact import ServiceLink
 from qa.test_ux_v4_catalog import catalog_snapshot
 from qa.test_ux_v4_matching import matching_snapshot
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, pay, platform, prepare_catalog  # noqa: F401
-from qa.test_ux_v5_catalog import Assembled, BASE, MODEL, binding, pause
+from qa.test_ux_v5_catalog import Assembled, BASE, MODEL, STEPS, binding, copy_for_approval, pause
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import RevisionCase, harness  # noqa: F401
 
 
-def _prepare_catalog_checkout(platform):
+def _prepare_catalog_checkout(platform, *, include_model=True, include_other=False):
     s, _, _, customer = platform
     prepare_catalog(platform)
     services = s.world.modules["M05"].services
@@ -35,13 +37,55 @@ def _prepare_catalog_checkout(platform):
     path = "/member/portfolio-matching"
     view = s.call("member-a", "GET", path)
     key = {"Idempotency-Key": f"choose-{uuid4()}"}
-    request = {"action": "select", "portfolio_refs": [MODEL]}
+    refs = [MODEL] if include_model else []
+    if include_other:
+        refs.append(inputs.listings[1].portfolio_ref)
+    request = {"action": "select", "portfolio_refs": refs}
     choice = s.call("member-a", "POST", path + "/selection", request, etag=view.etag, headers=key).body
     handoff = choice["handoff_id"]
     m03 = s.service("M03", "matching")
     assert m03.subscription_input(tenant, subject, handoff) is not None
 
     return catalog, original, view, key, request, handoff, inputs.listings[1].portfolio_ref
+
+
+@pytest.mark.parametrize("change", ["pause", "description", "source", "unrelated"])
+def test_checkout_checks_every_selected_version_without_reassessing(platform, change):
+    s, _, _, customer = platform
+    catalog, original, _, _, _, handoff, other = _prepare_catalog_checkout(
+        platform, include_model=change != "unrelated", include_other=True,
+    )
+    before = matching_snapshot(s.world, customer)
+    applications = s.world.modules["M01"].repository.snapshot().applications
+    subscriptions = s.service("M02", "subscriptions")
+    requests = dict(subscriptions.requests)
+    if change == "description":
+        updated = catalog.advance(copy_for_approval(catalog, original, 2), steps=STEPS[2:])
+        assert (updated["snapshot_version"], updated["description_version"]) == (1, "copy-v2")
+    elif change == "source":
+        data = catalog_snapshot(str(uuid4()), source_version=2, label="平衡模型（新名稱）")
+        data["client_description"] = catalog_snapshot(str(uuid4()), source_version=1)["client_description"]
+        received = catalog.call("pantheon", "POST", "/api/v1/catalog/intake", json=data)
+        assert received.status_code == 202
+        updated = catalog.advance(received.json())
+        assert updated["change_classification"] == "description_correction"
+        assert (updated["snapshot_version"], updated["description_version"]) == (2, "description-v1")
+    else:
+        pause(catalog, original)
+        assert MODEL not in catalog.public()
+    assert not catalog.events("portfolio.catalog_reassessment_required")
+    result = s.call("member-a", "POST", APPLICATIONS, {
+        "plan_id": "model_signal", "preceding_contract_id": customer["contract_id"], "handoff_id": handoff,
+    }, expect=(201, 409))
+    if change == "unrelated":
+        assert result.status == 201
+        assert [row["portfolio_ref"] for row in result.body["portfolios"]] == [other]
+    else:
+        assert result.status == 409 and result.body["code"] == "match_handoff_unavailable"
+        assert s.world.modules["M01"].repository.snapshot().applications == applications
+        assert subscriptions.requests == requests
+    s.world.tick()
+    assert matching_snapshot(s.world, customer) == before
 
 
 def test_catalog_pause_prevents_new_subscription_after_selection(platform):
