@@ -19,8 +19,12 @@ from .service import (
     REPORT_ADOPTION,
     REPORT_DISCREPANCY,
     REQUEST_DATA_UPDATE,
+    REQUEST_PRIVACY_DELETION,
     REQUEST_REFERENCE,
+    RESOLVE_DATA_UPDATE,
+    RESOLVE_DISCREPANCY,
     SET_AUTHORIZATION,
+    SUPPLEMENT_DATA_UPDATE,
     MemberPortfolioService,
 )
 
@@ -41,6 +45,7 @@ class AuthorizationRequest(CommandBody):
 class SourceRequest(CommandBody):
     source_snapshot_id: UUID
     advisor_id: UUID
+    conflict_resolution_reason: Annotated[str, Field(min_length=1, max_length=500)] | None = None
 
 
 class ReferenceRequestBody(CommandBody):
@@ -56,9 +61,31 @@ class DataUpdateRequestBody(CommandBody):
     source_snapshot_id: UUID | None = None
 
 
+class DataUpdateSupplementBody(CommandBody):
+    note: Annotated[str, Field(min_length=1, max_length=500)]
+    source_snapshot_id: UUID | None = None
+
+
+class DataUpdateResolveBody(CommandBody):
+    resolution_note: Annotated[str, Field(min_length=1, max_length=500)]
+    resolved_source_snapshot_id: UUID | None = None
+
+
 class DiscrepancyRequestBody(CommandBody):
     reason: Annotated[str, Field(min_length=1, max_length=500)]
     evidence_ref: Annotated[str, Field(max_length=256)] | None = None
+    evidence_version: Annotated[int, Field(ge=1)] | None = None
+
+
+class DiscrepancyResolveBody(CommandBody):
+    resolution: Literal["resolved_corrected", "resolved_no_change"]
+    resolution_note: Annotated[str, Field(min_length=1, max_length=500)]
+    corrected_evidence_version: Annotated[int, Field(ge=2)] | None = None
+
+
+class PrivacyDeletionRequestBody(CommandBody):
+    kind: Literal["delete"]
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
 
 
 class AdoptionRequest(CommandBody):
@@ -133,6 +160,10 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
     async def set_authorization(request: Request, contract_id: str):
         return await command_for(request, SET_AUTHORIZATION, contract_id, AuthorizationRequest)
 
+    @router.post("/{contract_id}/privacy-requests", operation_id=REQUEST_PRIVACY_DELETION)
+    async def request_privacy_deletion(request: Request, contract_id: str):
+        return await command_for(request, REQUEST_PRIVACY_DELETION, contract_id, PrivacyDeletionRequestBody)
+
     @router.post("/{contract_id}/portfolio", operation_id=BIND_SOURCE)
     async def bind_source(request: Request, contract_id: str):
         return await command_for(request, BIND_SOURCE, contract_id, SourceRequest)
@@ -160,6 +191,20 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
     async def request_data_update(request: Request, contract_id: str):
         return await command_for(request, REQUEST_DATA_UPDATE, contract_id, DataUpdateRequestBody)
 
+    @router.post("/{contract_id}/data-requests/{request_id}/supplement", operation_id=SUPPLEMENT_DATA_UPDATE)
+    async def supplement_data_update(request: Request, contract_id: str, request_id: str):
+        return await command_for(
+            request, SUPPLEMENT_DATA_UPDATE, contract_id, DataUpdateSupplementBody,
+            request_id=str(require_uuid(request_id, "request_id")),
+        )
+
+    @router.post("/{contract_id}/data-requests/{request_id}/resolve", operation_id=RESOLVE_DATA_UPDATE)
+    async def resolve_data_update(request: Request, contract_id: str, request_id: str):
+        return await command_for(
+            request, RESOLVE_DATA_UPDATE, contract_id, DataUpdateResolveBody,
+            request_id=str(require_uuid(request_id, "request_id")),
+        )
+
     @router.get("/{contract_id}/discrepancies", operation_id="list_member_execution_discrepancies")
     def list_discrepancies(request: Request, contract_id: str):
         return service.list_discrepancies(principal_for(request), require_uuid(contract_id, "contract_id"))
@@ -169,6 +214,13 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
         return await command_for(
             request, REPORT_DISCREPANCY, contract_id, DiscrepancyRequestBody,
             decision_id=str(require_uuid(decision_id, "decision_id")),
+        )
+
+    @router.post("/{contract_id}/discrepancies/{discrepancy_id}/resolve", operation_id=RESOLVE_DISCREPANCY)
+    async def resolve_discrepancy(request: Request, contract_id: str, discrepancy_id: str):
+        return await command_for(
+            request, RESOLVE_DISCREPANCY, contract_id, DiscrepancyResolveBody,
+            discrepancy_id=str(require_uuid(discrepancy_id, "discrepancy_id")),
         )
 
     @router.post("/{contract_id}/decisions/{decision_id}/adoption-reports", operation_id=REPORT_ADOPTION)

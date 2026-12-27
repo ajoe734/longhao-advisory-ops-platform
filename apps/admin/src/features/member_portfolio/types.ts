@@ -48,6 +48,7 @@ export interface PortfolioReference {
   source_valid_until: string;
   source_sha256: string;
   investment_condition_ref: string;
+  holdings_digest?: string | null;
   bound_at: string;
 }
 
@@ -69,13 +70,15 @@ export interface SourceConflict {
   source_as_of: string;
   source_snapshot_ids: string[];
   resolved_at: string | null;
+  resolved_by?: string;
   resolved_by_snapshot_id?: string;
+  resolution_reason?: string;
 }
 
 export interface FreshSourceNotice {
-  source_snapshot_id: string;
+  source_snapshot_id?: string;
   source_kind: "member_self_report" | "authorized_member_snapshot";
-  source_ref: string;
+  source_ref?: string;
   observed_at: string;
   valid_until: string;
   usable: false;
@@ -90,7 +93,11 @@ export interface DataUpdateRequest {
   source_snapshot_id?: string | null;
   requested_by: string;
   requested_at: string;
-  status: string;
+  status: "requested" | "supplemented" | "resolved" | string;
+  supplement_note?: string;
+  supplemented_at?: string;
+  resolution_note?: string;
+  resolved_at?: string;
 }
 
 export interface DiscrepancyReport {
@@ -99,9 +106,13 @@ export interface DiscrepancyReport {
   decision_id: string;
   reason: string;
   evidence_ref?: string | null;
+  evidence_version?: number | null;
   reported_by: string;
   reported_at: string;
-  status: string;
+  status: "open" | "resolved_corrected" | "resolved_no_change" | string;
+  resolution_note?: string;
+  corrected_evidence_version?: number | null;
+  resolved_at?: string;
 }
 
 export interface DecisionReference {
@@ -132,7 +143,7 @@ export interface AdoptionReport {
 }
 
 export interface Workspace extends WorkspaceSummary {
-  policy_status: "TBD";
+  policy_status: "TBD" | "approved";
   policy_version: string;
   policy_sha256: string;
   policy_text: string;
@@ -176,7 +187,7 @@ export interface BenchmarkReference {
   period_start: string | null;
   period_end: string | null;
   return_bps: number | null;
-  policy_status: "TBD";
+  policy_status: "TBD" | "approved";
 }
 
 // `execution_view.project` on the API side. Self-report fields and
@@ -206,14 +217,16 @@ export interface ExecutionOutcomeView {
   correction_reason: ExecutionCorrection | null;
   evidence_ref: string | null;
   member_return_bps?: number | null;
-  return_method_status?: "TBD" | null;
+  return_method_status?: "TBD" | "approved" | null;
   model_reference?: BenchmarkReference | null;
   pool_reference?: BenchmarkReference | null;
   original_version?: number | null;
   original_net_profit_minor?: number | null;
+  original_currency?: "TWD" | null;
   original_period_start?: string | null;
   original_period_end?: string | null;
   previous_net_profit_minor?: number | null;
+  previous_currency?: "TWD" | null;
   previous_period_start?: string | null;
   previous_period_end?: string | null;
 }

@@ -11,6 +11,7 @@ from longhao_platform.synthetic_world import SyntheticWorld
 
 from .ports import (
     ADVISOR,
+    BenchmarkReference,
     DeliveryStageSnapshot,
     ExecutionAccess,
     ExecutionPurpose,
@@ -304,3 +305,48 @@ class SyntheticExecutionEvidenceAdapter:
     def revisions(self, access: ExecutionAccess) -> tuple[ExecutionRevision, ...]:
         with self._lock:
             return self._revisions.get(access.source_id, ())
+
+
+class SyntheticBenchmarkReferenceAdapter:
+    """Explicit test/dev BenchmarkReferencePort adapter for G17 comparison metadata.
+
+    Returns ``(None, None)`` unless explicitly registered by a test harness or
+    dev fixture, so unseeded benchmarks stay unknown and never fabricate rates.
+    """
+
+    is_fake = True
+
+    def __init__(self, world: SyntheticWorld | None = None) -> None:
+        self.world = world
+        self._lock = RLock()
+        self._by_decision: dict[tuple[UUID, UUID], tuple[BenchmarkReference | None, BenchmarkReference | None]] = {}
+        self._by_portfolio: dict[tuple[UUID, UUID], tuple[BenchmarkReference | None, BenchmarkReference | None]] = {}
+
+    def register(
+        self,
+        tenant_id: UUID,
+        member_portfolio_ref: UUID,
+        *,
+        model_reference: BenchmarkReference | None = None,
+        pool_reference: BenchmarkReference | None = None,
+        decision_id: UUID | None = None,
+    ) -> None:
+        with self._lock:
+            pair = (model_reference, pool_reference)
+            if decision_id is not None:
+                self._by_decision[(tenant_id, decision_id)] = pair
+            else:
+                self._by_portfolio[(tenant_id, member_portfolio_ref)] = pair
+
+    def references_for(
+        self,
+        target: ExecutionTarget,
+        period_start: datetime | None,
+        period_end: datetime | None,
+    ) -> tuple[BenchmarkReference | None, BenchmarkReference | None]:
+        tenant_id = target.binding.tenant_id
+        with self._lock:
+            found = self._by_decision.get((tenant_id, target.decision.id))
+            if found is not None:
+                return found
+            return self._by_portfolio.get((tenant_id, target.binding.member_portfolio_ref), (None, None))

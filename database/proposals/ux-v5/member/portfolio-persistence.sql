@@ -103,6 +103,30 @@ CREATE TABLE contract.member_portfolio_discrepancy (
   FOREIGN KEY (tenant_id, contract_id) REFERENCES contract.member_portfolio_workspace (tenant_id, contract_id)
 );
 
+-- G10: 會員明示刪除資料權利請求（僅追加，區隔拒絕／撤回／明示刪除）。
+CREATE TABLE contract.member_portfolio_privacy_request (
+  tenant_id uuid NOT NULL,
+  contract_id uuid NOT NULL,
+  workspace_version integer NOT NULL CHECK (workspace_version > 0),
+  request_id uuid NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('delete', 'stop_use')),
+  payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
+  requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, contract_id, workspace_version),
+  FOREIGN KEY (tenant_id, contract_id) REFERENCES contract.member_portfolio_workspace (tenant_id, contract_id)
+);
+
+-- G9: 契約側剩餘可履行服務評估待辦（消費者持久化，僅追加，依 review_id 去重）。
+CREATE TABLE contract.member_portfolio_remaining_review (
+  tenant_id uuid NOT NULL,
+  review_id text NOT NULL CHECK (char_length(review_id) BETWEEN 1 AND 200),
+  contract_id uuid NOT NULL,
+  authorization_version integer NOT NULL CHECK (authorization_version >= 0),
+  payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, review_id)
+);
+
 DO $member_dev13_rls$
 DECLARE
   relation text;
@@ -111,7 +135,9 @@ BEGIN
     'member_portfolio_agent_claim',
     'member_portfolio_reference_request',
     'member_portfolio_data_request',
-    'member_portfolio_discrepancy'
+    'member_portfolio_discrepancy',
+    'member_portfolio_privacy_request',
+    'member_portfolio_remaining_review'
   ]
   LOOP
     EXECUTE format('ALTER TABLE contract.%I ENABLE ROW LEVEL SECURITY', relation);
@@ -132,6 +158,10 @@ CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON contract.member_portfolio_da
   FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON contract.member_portfolio_discrepancy
   FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON contract.member_portfolio_privacy_request
+  FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON contract.member_portfolio_remaining_review
+  FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 
 -- 4. 外鍵索引 ------------------------------------------------------------------
 CREATE INDEX ix_member_portfolio_workspace_customer
@@ -150,6 +180,10 @@ CREATE INDEX ix_member_portfolio_agent_claim_customer
   ON contract.member_portfolio_agent_claim (tenant_id, customer_id);
 CREATE INDEX ix_member_portfolio_reference_request_req
   ON contract.member_portfolio_reference_request (tenant_id, request_id);
+CREATE INDEX ix_member_portfolio_privacy_request_req
+  ON contract.member_portfolio_privacy_request (tenant_id, request_id);
+CREATE INDEX ix_member_portfolio_remaining_review_contract
+  ON contract.member_portfolio_remaining_review (tenant_id, contract_id);
 
 -- 5. 模組權限 ------------------------------------------------------------------
 -- 0004 的 GRANT ... ON ALL TABLES 不涵蓋之後才建立的表。歷史表只能追加；
@@ -157,7 +191,8 @@ CREATE INDEX ix_member_portfolio_reference_request_req
 GRANT SELECT ON contract.member_portfolio_workspace, contract.member_portfolio_authorization,
   contract.member_portfolio_source_revision, contract.member_portfolio_adoption_report,
   contract.member_portfolio_agent_claim, contract.member_portfolio_reference_request,
-  contract.member_portfolio_data_request, contract.member_portfolio_discrepancy TO longhao_m02;
+  contract.member_portfolio_data_request, contract.member_portfolio_discrepancy,
+  contract.member_portfolio_privacy_request, contract.member_portfolio_remaining_review TO longhao_m02;
 GRANT INSERT (tenant_id, contract_id, customer_id, member_portfolio_ref, advisor_id,
     current_analysis_grant_id, profile_version, source_snapshot, source_conflict),
   UPDATE (member_portfolio_ref, advisor_id, current_analysis_grant_id, profile_version, source_snapshot, source_conflict)
@@ -165,6 +200,7 @@ GRANT INSERT (tenant_id, contract_id, customer_id, member_portfolio_ref, advisor
 GRANT INSERT ON contract.member_portfolio_authorization, contract.member_portfolio_source_revision,
   contract.member_portfolio_adoption_report, contract.member_portfolio_agent_claim,
   contract.member_portfolio_reference_request, contract.member_portfolio_data_request,
-  contract.member_portfolio_discrepancy TO longhao_m02;
+  contract.member_portfolio_discrepancy, contract.member_portfolio_privacy_request,
+  contract.member_portfolio_remaining_review TO longhao_m02;
 
 COMMIT;

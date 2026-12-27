@@ -25,7 +25,7 @@ from longhao_platform.store import (
     AUDIT_CLASSIFICATIONS, IDEMPOTENCY_PATTERN, Handler, _clone_json, _rfc3339, _sha256, command_fingerprint,
 )
 from longhao_platform.types import (
-    AggregateRecord, Command, CommandResult, HandlerResult, PlatformError, Principal, utc_now,
+    AggregateRecord, Command, CommandResult, DomainEvent, HandlerResult, PlatformError, Principal, utc_now,
 )
 from modules.audit.repository import AuditChain
 
@@ -39,6 +39,7 @@ HISTORY_KEYS = (
     "reference_requests",
     "data_requests",
     "discrepancies",
+    "privacy_requests",
 )
 
 
@@ -96,7 +97,7 @@ class PostgresRepository:
                 db.execute("SET LOCAL ROLE longhao_m02")
                 db.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
                 if not db.execute("""
-                    SELECT count(*) = 12 AND bool_and(relforcerowsecurity AND row_security_active(oid)) AS ok
+                    SELECT count(*) = 14 AND bool_and(relforcerowsecurity AND row_security_active(oid)) AS ok
                     FROM pg_class WHERE oid IN (
                         'contract.contract'::regclass, 'contract.member_portfolio_workspace'::regclass,
                         'contract.member_portfolio_authorization'::regclass,
@@ -106,6 +107,8 @@ class PostgresRepository:
                         'contract.member_portfolio_reference_request'::regclass,
                         'contract.member_portfolio_data_request'::regclass,
                         'contract.member_portfolio_discrepancy'::regclass,
+                        'contract.member_portfolio_privacy_request'::regclass,
+                        'contract.member_portfolio_remaining_review'::regclass,
                         'core.idempotency_record'::regclass, 'core.audit_event'::regclass, 'core.outbox'::regclass)
                 """).fetchone()["ok"]:
                     raise _unavailable(retryable=False)
@@ -158,6 +161,10 @@ class PostgresRepository:
             SELECT payload, workspace_version FROM contract.member_portfolio_discrepancy
             WHERE tenant_id=%s AND contract_id=%s ORDER BY workspace_version
         """, key).fetchall()
+        privacy_requests = db.execute("""
+            SELECT payload, workspace_version FROM contract.member_portfolio_privacy_request
+            WHERE tenant_id=%s AND contract_id=%s ORDER BY workspace_version
+        """, key).fetchall()
         state = {
             "authorizations": [{
                 "id": str(row["id"]), "version": row["authorization_version"], "scopes": row["scopes"],
@@ -182,12 +189,13 @@ class PostgresRepository:
             "reference_requests": [row["payload"] for row in ref_requests],
             "data_requests": [row["payload"] for row in data_requests],
             "discrepancies": [row["payload"] for row in discrepancies],
+            "privacy_requests": [row["payload"] for row in privacy_requests],
             "source_conflict": head["source_conflict"],
         }
         # Every version appended exactly one history row. A gap, a hidden row or a head
         # that is not the latest source must never be served as the current authority.
         versions = sorted(row["workspace_version"] for row in (
-            *grants, *sources, *reports, *ref_requests, *data_requests, *discrepancies,
+            *grants, *sources, *reports, *ref_requests, *data_requests, *discrepancies, *privacy_requests,
         ))
         current = state["source_history"][-1] if sources else None
         if (versions != list(range(1, head["version"] + 1)) or state["portfolio"] != current
@@ -273,10 +281,120 @@ class PostgresRepository:
         for row in after["discrepancies"][len(before["discrepancies"]):]:
             _insert(db, "contract.member_portfolio_discrepancy", **key,
                     discrepancy_id=row["id"], payload=Jsonb(row), reported_at=row["reported_at"])
+        for row in after["privacy_requests"][len(before["privacy_requests"]):]:
+            _insert(db, "contract.member_portfolio_privacy_request", **key,
+                    request_id=row["id"], kind=row["kind"], payload=Jsonb(row), requested_at=row["requested_at"])
         # A field these tables cannot hold must fail the command now instead of
         # disappearing at the next restart.
         if self._state(db, tenant, contract_id) != (after, version):
             raise PlatformError(500, "INVALID_HANDLER_RESULT")
+
+    def outbox(self, tenant_id: UUID | None = None) -> tuple[DomainEvent, ...]:
+        """Read M02 member portfolio outbox events for a tenant (worker restart recovery)."""
+        if tenant_id is None:
+            raise PlatformError(400, "TENANT_REQUIRED", "PostgreSQL outbox read requires tenant_id.")
+        with self._connection(tenant_id, write=False) as db:
+            rows = db.execute("""
+                SELECT tenant_id, event_id, event_type, schema_version, producer, aggregate_type,
+                       aggregate_id, aggregate_version, sequence_no, idempotency_key, classification,
+                       payload_sha256, payload, correlation_id, causation_id, occurred_at, emitted_at,
+                       status, attempt_count, last_error_code
+                FROM core.outbox
+                WHERE tenant_id=%s AND producer=%s AND aggregate_type=%s
+                ORDER BY created_at, sequence_no
+            """, (tenant_id, PRODUCER, AGGREGATE)).fetchall()
+        return tuple(
+            DomainEvent(
+                tenant_id=UUID(str(row["tenant_id"])),
+                event_id=UUID(str(row["event_id"])),
+                event_type=row["event_type"],
+                schema_version=row["schema_version"],
+                producer=row["producer"],
+                aggregate_type=row["aggregate_type"],
+                aggregate_id=UUID(str(row["aggregate_id"])),
+                aggregate_version=row["aggregate_version"],
+                sequence_no=row["sequence_no"],
+                idempotency_key=row["idempotency_key"],
+                classification=row["classification"],
+                payload_sha256=row["payload_sha256"],
+                payload=_clone_json(row["payload"]),
+                correlation_id=UUID(str(row["correlation_id"])),
+                causation_id=UUID(str(row["causation_id"])) if row["causation_id"] else None,
+                occurred_at=row["occurred_at"],
+                emitted_at=row["emitted_at"],
+                status=row["status"],
+                attempt_count=row["attempt_count"],
+                last_error_code=row["last_error_code"],
+            )
+            for row in rows
+        )
+
+    # -- durable consumer inbox & remaining-service reviews ----------------------
+
+    def lookup_inbox(self, tenant_id: UUID, consumer: str, producer: str, event_id: UUID) -> tuple[str, str] | None:
+        with self._connection(tenant_id, write=False) as db:
+            row = db.execute("""
+                SELECT payload_sha256, result_code FROM core.inbox
+                WHERE tenant_id=%s AND consumer=%s AND producer=%s AND event_id=%s
+            """, (tenant_id, consumer, producer, event_id)).fetchone()
+        if row is None:
+            return None
+        return str(row["payload_sha256"]), str(row["result_code"] or "")
+
+    def record_inbox(
+        self,
+        tenant_id: UUID,
+        consumer: str,
+        producer: str,
+        event_id: UUID,
+        *,
+        payload_sha256: str,
+        event_type: str,
+        schema_version: str,
+        aggregate_type: str,
+        aggregate_id: UUID,
+        aggregate_version: int,
+        sequence_no: int,
+        result_code: str,
+    ) -> None:
+        now = utc_now()
+        with self._connection(tenant_id, write=True) as db:
+            db.execute("""
+                INSERT INTO core.inbox (
+                    tenant_id, status, consumer, producer, event_id, payload_sha256, event_type,
+                    schema_version, aggregate_type, aggregate_id, aggregate_version, sequence_no,
+                    received_at, applied_at, result_code
+                ) VALUES (%s, 'applied', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, consumer, producer, event_id) DO NOTHING
+            """, (
+                tenant_id, consumer, producer, event_id, payload_sha256, event_type,
+                schema_version, aggregate_type, aggregate_id, aggregate_version, sequence_no,
+                now, now, result_code,
+            ))
+
+    def save_remaining_review(
+        self,
+        tenant_id: UUID,
+        review_id: str,
+        contract_id: UUID,
+        authorization_version: int,
+        payload: Mapping[str, Any],
+    ) -> None:
+        with self._connection(tenant_id, write=True) as db:
+            db.execute("""
+                INSERT INTO contract.member_portfolio_remaining_review (
+                    tenant_id, review_id, contract_id, authorization_version, payload
+                ) VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, review_id) DO NOTHING
+            """, (tenant_id, review_id, contract_id, authorization_version, Jsonb(dict(payload))))
+
+    def list_remaining_reviews(self, tenant_id: UUID) -> list[dict[str, Any]]:
+        with self._connection(tenant_id, write=False) as db:
+            rows = db.execute("""
+                SELECT payload FROM contract.member_portfolio_remaining_review
+                WHERE tenant_id=%s ORDER BY recorded_at, review_id
+            """, (tenant_id,)).fetchall()
+        return [_clone_json(row["payload"]) for row in rows]
 
     def aggregate(self, tenant_id: UUID, aggregate_type: str, aggregate_id: UUID) -> AggregateRecord | None:
         if aggregate_type != AGGREGATE:

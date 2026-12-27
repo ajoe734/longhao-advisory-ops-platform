@@ -113,17 +113,19 @@ def project(decision_id: UUID, outcome: ExecutionOutcome) -> dict[str, Any]:
         "previous_version": version - 1 if version and version > 1 else None,
         "correction_reason": _correction_kind(outcome.revisions) if current else None,
         "evidence_ref": current.evidence.evidence_sha256 if current else None,
-        # G17: member return rate beside separate model / pool references (policy TBD).
+        # G17: member return rate beside separate model / pool references (policy status reflects approval).
         "member_return_bps": current.member_return_bps if current else None,
-        "return_method_status": "TBD" if current else None,
+        "return_method_status": current.return_method_status if current else None,
         "model_reference": _benchmark(outcome.model_reference) if current else None,
         "pool_reference": _benchmark(outcome.pool_reference) if current else None,
-        # G19: keep original and previous figures beside the corrected version even if period changed.
+        # G19: keep original and previous figures (with their own currencies) beside the corrected version.
         "original_version": original.evidence.version if original else None,
         "original_net_profit_minor": original.net_profit_minor if original else None,
+        "original_currency": original_period.currency if original_period and original_period.currency in _LEGAL_CURRENCY_CODES else None,
         "original_period_start": _iso(original_period.start) if original_period else None,
         "original_period_end": _iso(original_period.end) if original_period else None,
         "previous_net_profit_minor": previous.net_profit_minor if previous else None,
+        "previous_currency": previous_period.currency if previous_period and previous_period.currency in _LEGAL_CURRENCY_CODES else None,
         "previous_period_start": _iso(previous_period.start) if previous_period else None,
         "previous_period_end": _iso(previous_period.end) if previous_period else None,
     }

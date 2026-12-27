@@ -10,15 +10,18 @@ from longhao_platform.types import Command, PlatformError, Principal
 from modules.member_portfolio.ports import SUPERVISOR
 from modules.member_portfolio.service import (
     AGGREGATE,
+    ANALYSIS,
     RECONCILE_REFERENCE,
     MemberPortfolioService,
+    parse_time,
 )
 
 
 class MemberReferenceReconcileWorker:
     """Queries ONLY the original pending external reference request (G21).
 
-    Never issues a second creation request; safe to re-run after restarts.
+    Never issues a second creation request; safe to re-run after restarts and
+    across concurrent workers on both in-memory and PostgreSQL stores.
     """
 
     def __init__(
@@ -37,8 +40,6 @@ class MemberReferenceReconcileWorker:
         if SUPERVISOR not in self.supervisor.roles or not self.supervisor.enabled:
             return 0
         settled = 0
-        # Discover candidate workspaces from outbox events instead of scanning eligibility contracts,
-        # so withdrawal ticks never touch service eligibility or Profile reads.
         contract_ids: dict[UUID, None] = {}
         for event in self.service.runtime.store.outbox(self.tenant_id):
             if event.aggregate_type == AGGREGATE and event.event_type == "member_portfolio.changed":
@@ -66,9 +67,12 @@ class MemberReferenceReconcileWorker:
 
 
 class MemberSourceFreshnessWorker:
-    """Detects expired or conflicting sources and notifies downstream listeners (G7/G8).
+    """Detects expired, withdrawn, or conflicting sources and notifies downstream listeners (G7/G8).
 
-    Idempotent and read-only on member workspaces; never re-sends old advice.
+    Discovers candidate workspaces from outbox events and checks purely local
+    restrictions first so withdrawal ticks never trigger service eligibility or
+    Profile reads. Idempotent and read-only on member workspaces; never re-sends
+    old advice.
     """
 
     def __init__(
@@ -87,17 +91,36 @@ class MemberSourceFreshnessWorker:
         if self._on_restricted is None:
             return 0
         notified = 0
-        for contract in self.service.eligibility.contracts(self.tenant_id):
-            version, state = self.service._read(self.tenant_id, contract.contract_id)
-            profile = self.service.eligibility.profile_version(self.tenant_id, contract.customer_id)
-            status = self.service._status(contract, state, profile)
-            key = (self.tenant_id, contract.contract_id)
+        now = datetime.now(timezone.utc)
+        contract_ids: dict[UUID, None] = {}
+        for event in self.service.runtime.store.outbox(self.tenant_id):
+            if event.aggregate_type == AGGREGATE and event.event_type == "member_portfolio.changed":
+                contract_ids.setdefault(event.aggregate_id, None)
+        for contract_id in contract_ids:
+            version, state = self.service._read(self.tenant_id, contract_id)
+            auth = self.service._authorization(state)
+            portfolio = state.get("portfolio")
+            if auth is None or ANALYSIS not in (auth.get("scopes") or ()):
+                status = "authorization_required"
+            elif self.service._active_conflict(state) is not None:
+                status = "source_conflict"
+            elif portfolio is not None and (
+                parse_time(portfolio["source_valid_until"]) <= now
+                or self.service._freshness_exceeded(parse_time(portfolio["source_as_of"]), now)
+            ):
+                status = "source_stale"
+            else:
+                contract = self.service.eligibility.contract(self.tenant_id, contract_id)
+                if contract is None:
+                    continue
+                profile = self.service.eligibility.profile_version(self.tenant_id, contract.customer_id)
+                status = self.service._status(contract, state, profile)
+            key = (self.tenant_id, contract_id)
             if status in {"source_stale", "source_conflict", "authorization_required", "service_inactive"}:
                 marker = (status, version)
                 if self._reported.get(key) != marker:
                     self._reported[key] = marker
-                    if self._on_restricted is not None:
-                        self._on_restricted(self.tenant_id, contract.contract_id, status)
+                    self._on_restricted(self.tenant_id, contract_id, status)
                     notified += 1
             elif status == "active":
                 self._reported.pop(key, None)

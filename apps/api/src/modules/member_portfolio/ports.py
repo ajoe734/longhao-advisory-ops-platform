@@ -16,15 +16,17 @@ class MemberPortfolioPolicy:
 
     Business thresholds, freshness windows, commercial-use policies, and return
     calculation methods remain unapproved (`TBD`) until signed off by named
-    governance owners.
+    governance owners. Commercial workspace consent is mandatory and never
+    configurable off.
     """
 
-    policy_status: Literal["TBD"] = "TBD"
+    policy_status: Literal["TBD", "approved"] = "TBD"
     version: str = "synthetic-member-portfolio-v1"
     freshness_window_seconds: int | None = None
-    require_commercial_workspace_scope: bool = True
     return_method: str = "period_return_dietz_v1"
     return_policy_approved: bool = False
+    commercial_analysis_roles: frozenset[str] = frozenset({SUPERVISOR, ADVISOR})
+    conflict_resolution_roles: frozenset[str] = frozenset({SUPERVISOR})
 
 
 @dataclass(frozen=True)
