@@ -43,6 +43,8 @@ NON_QUALIFYING_SIGNALS = (
 EXPECTED_COUNTS = {"normal": 89, "exception": 199, "screen": 60, "journey": 7, "total": 355}
 ALLOWED_CHANNELS = ("chrome", "msedge")
 ALLOWED_OBSERVATION_RESULTS = ("PASS", "FAIL", "BLOCKED", "NOT_RUN")
+PROBE_WIDTHS = (1280, 1440, 1600)
+NEGATIVE_COUNT_REASON = "completed-count"
 SIDE_EFFECT_CATEGORIES = ("signing", "payout", "delivery", "activation")
 REFUND_CASE_SCOPES = {
     "UX5-UC-16-C-N01": "partial_confirmed_refund",
@@ -121,6 +123,7 @@ EXPECTED_OBS_KEYS = {
     "observed_http_statuses",
     "observed_assertions",
     "observed_side_effect_controls",
+    "width_results",
 }
 EXPECTED_PARALLEL_DELEGATION = {
     "UX5-LEDGER": "財務產品與共享整合測資修正（S15.*、UC-15-*）",
@@ -232,11 +235,11 @@ PROBE_ASSERTION_SPECS: dict[str, dict[str, Any]] = {
             "skip/skipped marker absent in trace and checks",
         ],
         "negative_assertions": [
-            "1280x900 zh-TW Asia/Taipei negative probe intentionally expects 13 instead of 12 (completed-count FAIL)",
+            "{widths} zh-TW Asia/Taipei negative probe intentionally expects 13 instead of 12 (completed-count FAIL)",
         ],
         "negative_side_effect_controls": [
-            "write_requests == 0 at 1280x900",
-            "before == after for ids, outbox, relayed_events at 1280x900",
+            "write_requests == 0 at {widths}",
+            "before == after for ids, outbox, relayed_events at {widths}",
             "skip/skipped marker absent in trace and checks",
         ],
         "unverified_scope": [
@@ -1433,11 +1436,14 @@ def _public_registered_probe(meta: dict[str, Any]) -> dict[str, Any] | None:
     return {k: v for k, v in rp.items() if k != "__probe_meta__"}
 
 
-def _classify_observation(result: str, negative: bool, executed: int) -> tuple[str, bool]:
+def _classify_observation(result: str, negative: bool, executed: int, reason: str | None) -> tuple[str, bool]:
     if result == "PASS" and not negative and executed == 1:
         return "partial_pass", True
     if result == "FAIL" and negative and executed == 1:
-        return "negative_expected_fail", True
+        # receipt.py proves the 13-vs-12 count and zero writes only for completed-count.
+        if reason == NEGATIVE_COUNT_REASON:
+            return "negative_expected_fail", True
+        return "negative_unexpected_fail", True
     if result == "FAIL" and not negative and executed == 1:
         return "partial_fail", True
     if result == "BLOCKED" and executed == 0:
@@ -1451,6 +1457,8 @@ def _observation_profile_and_assertions(
     result: str,
     negative: bool,
     executed: int,
+    reason: str | None,
+    width_results: list[dict[str, Any]] | None,
     evidence_files: dict[str, str],
     tool_sha: str,
     repo_root: Path | None = None,
@@ -1466,18 +1474,21 @@ def _observation_profile_and_assertions(
             "partially_observed_common_states": [],
             "four_side_effect_categories": _empty_four_categories(),
         }
-    if negative:
+    if negative and reason == NEGATIVE_COUNT_REASON:
+        widths = "/".join(str(entry["width"]) for entry in width_results or []) + "x900"
         return {
-            "probe_revision_profile": "negative_1280_only",
+            "probe_revision_profile": "negative_completed_count",
             "observed_http_statuses": [],
-            "observed_assertions": list(spec.get("negative_assertions", [])),
-            "observed_side_effect_controls": list(spec.get("negative_side_effect_controls", [])),
+            "observed_assertions": [text.format(widths=widths) for text in spec["negative_assertions"]],
+            "observed_side_effect_controls": [
+                text.format(widths=widths) for text in spec["negative_side_effect_controls"]
+            ],
             "partially_observed_common_states": [],
             "four_side_effect_categories": _empty_four_categories(),
         }
     if result == "FAIL":
         return {
-            "probe_revision_profile": "failed_probe",
+            "probe_revision_profile": "negative_failed_before_count" if negative else "failed_probe",
             "observed_http_statuses": [],
             "observed_assertions": [],
             "observed_side_effect_controls": [],
@@ -1526,12 +1537,74 @@ def _execution_env_for_source_ref(source_ref: str) -> str:
     return "synthetic_local"
 
 
-def _widths_covered_by_obs(case_id: str, obs: dict[str, Any]) -> list[int]:
-    if obs["executed"] == 0 or obs["result"] in ("BLOCKED", "NOT_RUN"):
+def _width_results(raw_trace: bytes, case_id: str, *, result: str, reason: str | None) -> list[dict[str, Any]]:
+    """Read what an official trace says about each width, without crediting what receipt.py did not verify."""
+    checks = decode_strict_json(raw_trace)["checks"]
+    # A stalled or timed-out width stops receipt.py before it verifies the other widths.
+    stopped = any(check.get("result") == "FAIL" and "failure" in check for check in checks)
+    entries = []
+    for check in checks:
+        status, failures = "UNVERIFIED", []
+        if case_id == "S00.1":
+            # browser.mjs keeps one reason for the whole run, not a result per width.
+            if result == "PASS":
+                status = "PASS"
+            elif reason == NEGATIVE_COUNT_REASON:
+                status, failures = "FAIL", [NEGATIVE_COUNT_REASON]
+        elif check["result"] == "FAIL" and "failure" in check:
+            if result == "BLOCKED":
+                status, failures = "INTERRUPTED", [f"{check['failure']} after {len(check['steps'])} steps"]
+            else:
+                status, failures = "FAIL", [f"{check['stage']} {check['failure']}"]
+        elif not stopped:
+            status, failures = check["result"], list(check.get("failures") or [])
+        entries.append({"width": check["width"], "result": status, "failures": failures})
+    return entries
+
+
+def _import_width_results(folder: Path, meta: dict[str, Any], case_row: dict[str, Any]) -> list[dict[str, Any]] | None:
+    if meta["kind"] != "screen":
+        return None
+    if not case_row["evidence"]:
         return []
-    if obs["negative"] and case_id == "S00.1":
-        return [1280]
-    return [1280, 1440, 1600]
+    name = f"{meta['registered_probe']['__probe_meta__']['evidence_stem']}.json"
+    raw = (folder / name).read_bytes()
+    require(sha256_bytes(raw) == case_row["evidence"][name], f"{case_row['case_id']}: {name} changed after verification")
+    return _width_results(raw, case_row["case_id"], result=case_row["result"], reason=case_row["reason"])
+
+
+def _captured_widths(obs: dict[str, Any]) -> list[int]:
+    """Widths in the trace that also have a screenshot whose size receipt.py checked."""
+    return [
+        entry["width"]
+        for entry in obs["width_results"] or []
+        if any(name.endswith(f"-{entry['width']}.png") for name in obs["evidence_files"])
+    ]
+
+
+def _widths_covered_by_obs(obs: dict[str, Any]) -> list[int]:
+    return _captured_widths(obs) if obs["executed"] == 1 else []
+
+
+def _width_shortfall_notes(obs: dict[str, Any]) -> list[str]:
+    """Say, per run, which widths have no executed observation and why."""
+    recorded = {entry["width"]: entry for entry in obs["width_results"] or []}
+    covered = _widths_covered_by_obs(obs)
+    notes = []
+    for width in PROBE_WIDTHS:
+        if width in covered:
+            continue
+        entry = recorded.get(width)
+        if entry is None:
+            cause = f"trace 未到達（{obs['reason']}）"
+        elif entry["result"] == "INTERRUPTED":
+            cause = f"受阻中斷（{'、'.join(entry['failures'])}）"
+        elif obs["executed"] == 0:
+            cause = "該輪受阻，正式校驗器未核實此寬度"
+        else:
+            cause = f"無該寬度畫面原件（{'、'.join(entry['failures']) or obs['reason']}）"
+        notes.append(f"{width}px 於 {obs['run_id']}：{cause}，不計為已驗")
+    return notes
 
 
 def validate_exact_selected_ids(selected: Any, ledger_rows: dict[str, dict[str, Any]]) -> list[str]:
@@ -1780,6 +1853,11 @@ def verify_and_import_receipt(
     skipped_total = sum(row["skipped"] for row in verified["cases"])
     require(skipped_total == 0, f"verified receipt unexpectedly contains skipped={skipped_total}")
 
+    selected_set = set(selected)
+    for row in verified["cases"]:
+        if row["case_id"] in selected_set:
+            row["width_results"] = _import_width_results(folder, ledger_rows[row["case_id"]], row)
+
     binding = verified["binding"]
     return {
         "label": label,
@@ -1975,7 +2053,8 @@ def _build_screen_gap_detail(cid: str, meta: dict[str, Any], obs: list[dict[str,
     widths_map: dict[str, list[dict[str, Any]]] = {"1280": [], "1440": [], "1600": []}
     for o in obs:
         env = _execution_env_for_source_ref(o["source_ref"])
-        for w in _widths_covered_by_obs(cid, o):
+        by_width = {entry["width"]: entry for entry in o["width_results"] or []}
+        for w in _widths_covered_by_obs(o):
             widths_map[str(w)].append(
                 {
                     "product_sha": o["product_sha"],
@@ -1984,6 +2063,8 @@ def _build_screen_gap_detail(cid: str, meta: dict[str, Any], obs: list[dict[str,
                     "channel": o["channel"],
                     "execution_env": env,
                     "result": o["result"],
+                    "width_result": by_width[w]["result"],
+                    "width_failures": list(by_width[w]["failures"]),
                     "negative": o["negative"],
                     "probe_revision_profile": o["probe_revision_profile"],
                 }
@@ -1992,6 +2073,8 @@ def _build_screen_gap_detail(cid: str, meta: dict[str, Any], obs: list[dict[str,
         f"{w}px 尚缺完整 11 共用狀態與全互動模式驗證"
         for w in ("1280", "1440", "1600")
     ]
+    for o in obs:
+        missing_width_notes.extend(_width_shortfall_notes(o))
     if cid == "S14.2" and any(
         o["probe_revision_profile"] in (
             "read_only_3width_plus_service_flow_1440",
@@ -2019,6 +2102,8 @@ def _build_screen_gap_detail(cid: str, meta: dict[str, Any], obs: list[dict[str,
             result=o["result"],
             negative=o["negative"],
             executed=o["executed"],
+            reason=o["reason"],
+            width_results=o["width_results"],
             evidence_files=o["evidence_files"],
             tool_sha=o["tool_sha"],
             recorded_profile=o["probe_revision_profile"],
@@ -2119,6 +2204,7 @@ def _build_case_record(
         "pass": sum(1 for o in obs if o["observation_kind"] == "partial_pass"),
         "fail": sum(1 for o in obs if o["observation_kind"] == "partial_fail"),
         "negative_fail": sum(1 for o in obs if o["observation_kind"] == "negative_expected_fail"),
+        "negative_unexpected_fail": sum(1 for o in obs if o["observation_kind"] == "negative_unexpected_fail"),
         "blocked": sum(1 for o in obs if o["observation_kind"] == "blocked_zero_executed"),
     }
     has_verified_partial_obs = obs_counts["pass"] > 0
@@ -2134,6 +2220,9 @@ def _build_case_record(
     negative_fail_reasons = [
         f"{o['run_id']}: {o['reason']}" for o in obs if o["observation_kind"] == "negative_expected_fail"
     ]
+    negative_unexpected_fail_reasons = [
+        f"{o['run_id']}: {o['reason']}" for o in obs if o["observation_kind"] == "negative_unexpected_fail"
+    ]
 
     gap_reasons: list[str] = []
     if not has_probe:
@@ -2146,6 +2235,8 @@ def _build_case_record(
         gap_reasons.append("observed_probe_failed")
     if obs_counts["negative_fail"] > 0 and not has_verified_partial_obs:
         gap_reasons.append("negative_probe_only_no_positive_observation")
+    if obs_counts["negative_unexpected_fail"] > 0:
+        gap_reasons.append("negative_probe_failed_before_count_assertion")
     if has_verified_partial_obs:
         gap_reasons.append("partial_probe_only_not_full_acceptance")
     gap_reasons.append("missing_same_integrated_sha_same_run_full_acceptance")
@@ -2205,6 +2296,8 @@ def _build_case_record(
             result=o["result"],
             negative=o["negative"],
             executed=o["executed"],
+            reason=o["reason"],
+            width_results=o["width_results"],
             evidence_files=o["evidence_files"],
             tool_sha=o["tool_sha"],
             recorded_profile=o["probe_revision_profile"],
@@ -2215,7 +2308,7 @@ def _build_case_record(
 
     if executed_obs:
         side_effect_verification: dict[str, Any] = {
-            "status": "partial_probe_observed",
+            "status": "partial_probe_observed" if side_effect_controls else "unverified",
             "by_observation": [
                 {
                     "run_id": o["run_id"],
@@ -2277,6 +2370,7 @@ def _build_case_record(
             "blocked_reasons": blocked_reasons,
             "fail_reasons": fail_reasons,
             "negative_fail_reasons": negative_fail_reasons,
+            "negative_unexpected_fail_reasons": negative_unexpected_fail_reasons,
             "gap_reasons": gap_reasons,
             "reproducible_command": reproducible_command_for(cid, kind),
         },
@@ -2292,6 +2386,7 @@ def _build_gap_summary(cases_out: list[dict[str, Any]]) -> dict[str, Any]:
             "with_verified_partial_observation": 0,
             "with_fail_observation": 0,
             "with_negative_observation": 0,
+            "with_unexpected_negative_failure": 0,
             "with_blocked_observation": 0,
             "open_gaps": 0,
         }
@@ -2319,6 +2414,7 @@ def _build_gap_summary(cases_out: list[dict[str, Any]]) -> dict[str, Any]:
         has_pass = oc["pass"] > 0
         has_fail = oc["fail"] > 0
         has_neg = oc["negative_fail"] > 0
+        has_unexpected = oc["negative_unexpected_fail"] > 0
         has_blk = oc["blocked"] > 0
 
         for owner in c["owner_tasks"]:
@@ -2332,6 +2428,8 @@ def _build_gap_summary(cases_out: list[dict[str, Any]]) -> dict[str, Any]:
                 tstat["with_fail_observation"] += 1
             if has_neg:
                 tstat["with_negative_observation"] += 1
+            if has_unexpected:
+                tstat["with_unexpected_negative_failure"] += 1
             if has_blk:
                 tstat["with_blocked_observation"] += 1
             tstat["open_gaps"] += 1
@@ -2353,7 +2451,7 @@ def _build_gap_summary(cases_out: list[dict[str, Any]]) -> dict[str, Any]:
                 screen_summary["with_split_sha_chrome_and_hosted_edge_only"] += 1
             if c["screen_gap_detail"]["keyboard"]["observed_keyboard_actions"]:
                 screen_summary["with_partial_keyboard_assertion"] += 1
-            if has_fail or has_neg:
+            if has_fail or has_neg or has_unexpected:
                 screen_summary["with_fail_or_negative_obs"] += 1
             if has_blk:
                 screen_summary["with_blocked_obs"] += 1
@@ -2371,6 +2469,7 @@ def _build_gap_summary(cases_out: list[dict[str, Any]]) -> dict[str, Any]:
                     "verified_partial_observation_count": oc["pass"],
                     "fail_observation_count": oc["fail"],
                     "negative_observation_count": oc["negative_fail"],
+                    "unexpected_negative_failure_count": oc["negative_unexpected_fail"],
                     "blocked_observation_count": oc["blocked"],
                     "distinct_product_shas": list(c["observed_product_shas"]),
                     "acceptance_status": "NOT_RUN",
@@ -2385,6 +2484,9 @@ def _build_gap_summary(cases_out: list[dict[str, Any]]) -> dict[str, Any]:
         "cases_with_verified_partial_observation": sum(1 for c in cases_out if c["observation_counts"]["pass"] > 0),
         "cases_with_fail_observation": sum(1 for c in cases_out if c["observation_counts"]["fail"] > 0),
         "cases_with_negative_observation": sum(1 for c in cases_out if c["observation_counts"]["negative_fail"] > 0),
+        "cases_with_unexpected_negative_failure": sum(
+            1 for c in cases_out if c["observation_counts"]["negative_unexpected_fail"] > 0
+        ),
         "cases_with_blocked_observation": sum(1 for c in cases_out if c["observation_counts"]["blocked"] > 0),
         "cases_with_any_observation_record": sum(1 for c in cases_out if len(c["observations"]) > 0),
         "cases_without_any_observation": sum(1 for c in cases_out if len(c["observations"]) == 0),
@@ -2409,12 +2511,16 @@ def _make_observation(
     executed = case_row["executed"]
     skipped = case_row["skipped"]
     ev_files = dict(case_row["evidence"])
-    obs_kind, partial_only = _classify_observation(result, run["negative"], executed)
+    reason = case_row["reason"]
+    width_results = case_row["width_results"]
+    obs_kind, partial_only = _classify_observation(result, run["negative"], executed, reason)
     detail = _observation_profile_and_assertions(
         cid,
         result=result,
         negative=run["negative"],
         executed=executed,
+        reason=reason,
+        width_results=width_results,
         evidence_files=ev_files,
         tool_sha=run["tool_sha"],
         repo_root=repo_root,
@@ -2435,7 +2541,7 @@ def _make_observation(
         "result": result,
         "executed": executed,
         "skipped": skipped,
-        "reason": case_row["reason"],
+        "reason": reason,
         "evidence_files": ev_files,
         "observation_kind": obs_kind,
         "partial_only": partial_only,
@@ -2443,6 +2549,7 @@ def _make_observation(
         "observed_http_statuses": detail["observed_http_statuses"],
         "observed_assertions": detail["observed_assertions"],
         "observed_side_effect_controls": detail["observed_side_effect_controls"],
+        "width_results": width_results,
     }
 
 
@@ -2555,7 +2662,66 @@ def build_index(
     }
 
 
-def _validate_obs_matches_case_probe(cid: str, meta: dict[str, Any], obs: dict[str, Any]) -> None:
+def _validate_width_results(cid: str, meta: dict[str, Any], obs: dict[str, Any]) -> None:
+    """Check per-width results against the result, reason and evidence names receipt.py reported."""
+    entries = obs["width_results"]
+    if meta["kind"] != "screen":
+        require(entries is None, f"{cid}: width_results only applies to screens")
+        return
+    require(
+        isinstance(entries, list)
+        and all(
+            isinstance(e, dict)
+            and set(e) == {"width", "result", "failures"}
+            and is_exact_int(e["width"])
+            and isinstance(e["failures"], list)
+            and all(isinstance(f, str) and f for f in e["failures"])
+            and (e["result"] in ("FAIL", "INTERRUPTED")) == bool(e["failures"])
+            for e in entries
+        )
+        and [e["width"] for e in entries] == list(PROBE_WIDTHS[:len(entries)]),
+        f"{cid}: invalid width_results",
+    )
+    statuses = {e["result"] for e in entries}
+    if not obs["evidence_files"]:
+        require(entries == [], f"{cid}: width_results without evidence_files")
+    elif obs["result"] == "PASS":
+        require(len(entries) == len(PROBE_WIDTHS) and statuses == {"PASS"}, f"{cid}: PASS width_results are incomplete")
+    elif cid == "S00.1":
+        if obs["reason"] == NEGATIVE_COUNT_REASON:
+            require(obs["negative"] and bool(entries) and all(e["failures"] == [NEGATIVE_COUNT_REASON] for e in entries),
+                    f"{cid}: completed-count width_results mismatch")
+        else:
+            require(statuses <= {"UNVERIFIED"}, f"{cid}: width_results claim more than an interrupted trace")
+    else:
+        # receipt.py joins the same per-width failures into the case reason.
+        failed = "INTERRUPTED" if obs["result"] == "BLOCKED" else "FAIL"
+        require(statuses <= {"PASS", "UNVERIFIED", failed}, f"{cid}: width_results status mismatch")
+        joined = ", ".join(f"{e['width']} {f}" for e in entries for f in e["failures"])
+        flow_only = cid == "S14.2" and statuses == {"PASS"} and str(obs["reason"]).startswith("1440 flow ")
+        require(flow_only or bool(joined) and obs["reason"] == joined, f"{cid}: reason does not match width_results")
+
+
+def _validate_blocked_probe(cid: str, obs: dict[str, Any], run: dict[str, Any]) -> None:
+    """receipt.py blocks a registered probe for a run problem, or for an interrupted S15.2 with its originals."""
+    ev_files = obs["evidence_files"]
+    if run["problem"] is not None:
+        require(obs["reason"] == run["problem"], f"{cid}: BLOCKED reason does not match the run problem")
+        require(ev_files == {}, f"{cid}: BLOCKED by a run problem cannot claim evidence_files")
+        return
+    require(cid == "S15.2" and not obs["negative"], f"{cid}: BLOCKED observation without a run problem")
+    interrupted = [e["width"] for e in obs["width_results"] or [] if e["result"] == "INTERRUPTED"]
+    require(
+        bool(interrupted)
+        and set(ev_files)
+        == {"revenue.json", "revenue-world.json", *(f"revenue-failure-{width}.png" for width in interrupted)},
+        f"{cid}: interrupted BLOCKED evidence_files mismatch",
+    )
+
+
+def _validate_obs_matches_case_probe(
+    cid: str, meta: dict[str, Any], obs: dict[str, Any], run: dict[str, Any]
+) -> None:
     """Prevent same-run cross-case misattribution using receipt.py's probe registry."""
     rp = meta["registered_probe"]
     ev_files = obs["evidence_files"]
@@ -2569,6 +2735,15 @@ def _validate_obs_matches_case_probe(cid: str, meta: dict[str, Any], obs: dict[s
         return
 
     if cid in REFUND_CASE_SCOPES:
+        if not {"S16.2", "S21.2"} <= set(run["selected"]):
+            # Without both screens receipt.py never binds the chain and leaves the case unmapped.
+            require(
+                obs["result"] == "BLOCKED" and obs["test_id"] is None and obs["entry"] is None
+                and obs["scope"] == "unmapped" and ev_files == {},
+                f"{cid}: refund case without both screens must be an unmapped BLOCKED",
+            )
+            return
+        require(obs["result"] in ("PASS", "BLOCKED"), f"{cid}: refund chain cannot be {obs['result']}")
         require(obs["test_id"] == "run.py::settle_refund", f"{cid}: refund chain test_id mismatch")
         if obs["result"] == "PASS":
             require(obs["scope"] == REFUND_CASE_SCOPES[cid], f"{cid}: refund chain scope mismatch: {obs['scope']!r}")
@@ -2583,6 +2758,8 @@ def _validate_obs_matches_case_probe(cid: str, meta: dict[str, Any], obs: dict[s
             )
         elif obs["result"] == "BLOCKED":
             require(obs["scope"] == "partial_refund_chain", f"{cid}: refund chain BLOCKED scope mismatch")
+            require(obs["entry"] == rp["entry"], f"{cid}: refund chain BLOCKED entry mismatch")
+            require(run["problem"] in (None, obs["reason"]), f"{cid}: BLOCKED reason does not match the run problem")
             require(ev_files == {}, f"{cid}: refund chain BLOCKED cannot claim evidence_files")
         return
 
@@ -2590,7 +2767,10 @@ def _validate_obs_matches_case_probe(cid: str, meta: dict[str, Any], obs: dict[s
     require(obs["test_id"] == rp["test_id"], f"{cid}: observation test_id mismatch (cross-case misattribution?)")
     require(obs["entry"] == rp["entry"], f"{cid}: observation entry mismatch (cross-case misattribution?)")
     require(obs["scope"] == rp["scope"], f"{cid}: observation scope mismatch (cross-case misattribution?)")
-    if obs["result"] in ("PASS", "FAIL"):
+    if obs["result"] == "BLOCKED":
+        _validate_blocked_probe(cid, obs, run)
+    else:
+        require(run["problem"] is None, f"{cid}: {obs['result']} observation in a run that reported a problem")
         required_json = f"{probe_meta['evidence_stem']}.json"
         require(required_json in ev_files, f"{cid}: observation missing required probe trace {required_json}")
         if probe_meta["world"]:
@@ -2600,8 +2780,10 @@ def _validate_obs_matches_case_probe(cid: str, meta: dict[str, Any], obs: dict[s
                 else f"{probe_meta['command']}-world.json"
             )
             require(world_json in ev_files, f"{cid}: observation missing required world file {world_json}")
-    elif obs["result"] == "BLOCKED":
-        require(ev_files == {}, f"{cid}: BLOCKED observation cannot claim evidence_files")
+        if cid == "S00.1":
+            captures = {f"{stem}-{e['width']}.{ext}" for e in obs["width_results"] or []
+                        for stem, ext in (("work", "png"), ("effects", "json"))}
+            require(set(ev_files) == {required_json, *captures}, f"{cid}: evidence_files do not match width_results")
 
 
 def validate_index(
@@ -2798,8 +2980,12 @@ def validate_index(
             else:
                 require(obs["executed"] == 0, f"{cid}: BLOCKED observation must have executed=0")
             if parent_run["negative"]:
-                require(obs["result"] == "FAIL", f"{cid}: negative run observation must be FAIL, got {obs['result']!r}")
-            obs_kind, expected_partial = _classify_observation(obs["result"], obs["negative"], obs["executed"])
+                require(obs["result"] in ("FAIL", "BLOCKED"), f"{cid}: negative run observation cannot be {obs['result']}")
+            require(obs["reason"] is None or isinstance(obs["reason"], str) and bool(obs["reason"].strip()),
+                    f"{cid}: invalid reason")
+            obs_kind, expected_partial = _classify_observation(
+                obs["result"], obs["negative"], obs["executed"], obs["reason"]
+            )
             require(obs["observation_kind"] == obs_kind, f"{cid}: observation_kind mismatch")
             require(obs["partial_only"] is expected_partial, f"{cid}: partial_only mismatch")
 
@@ -2815,13 +3001,16 @@ def validate_index(
             if obs["result"] in ("PASS", "FAIL"):
                 require(len(ev_files) > 0, f"{cid}: {obs['result']} observation missing evidence_files")
 
-            _validate_obs_matches_case_probe(cid, ledger_rows[cid], obs)
+            _validate_obs_matches_case_probe(cid, ledger_rows[cid], obs, parent_run)
+            _validate_width_results(cid, ledger_rows[cid], obs)
 
             expected_detail = _observation_profile_and_assertions(
                 cid,
                 result=obs["result"],
                 negative=obs["negative"],
                 executed=obs["executed"],
+                reason=obs["reason"],
+                width_results=obs["width_results"],
                 evidence_files=ev_files,
                 tool_sha=obs["tool_sha"],
                 repo_root=repo_root,
@@ -2955,6 +3144,8 @@ def _format_obs_cell(observations: list[dict[str, Any]]) -> str:
         )
         if obs["result"] in ("BLOCKED", "FAIL") and obs.get("reason"):
             base += f" [{obs['reason']}]"
+        if obs["observation_kind"] == "negative_unexpected_fail":
+            base += "（負例非預期失敗，未達計數斷言）"
         parts.append(base)
     return "<br>".join(parts)
 
@@ -2968,7 +3159,9 @@ def _format_screen_gap_cell(case: dict[str, Any]) -> str:
     if case["registered_probe"] is None:
         parts.append("無註冊瀏覽器探測（1280/1440/1600 均未測）")
     elif case["observation_counts"]["pass"] == 0:
-        parts.append("已註冊探測但無 PASS 觀測（1280/1440/1600 未完成）")
+        reached = sorted({w for o in case["observations"] for w in _captured_widths(o)})
+        reached_text = "/".join(map(str, reached)) or "無"
+        parts.append(f"已註冊探測但無 PASS 觀測（有畫面原件的寬度：{reached_text}；三寬均未通過）")
     else:
         if case["case_id"] == "S14.2" and any(
             o["probe_revision_profile"] in (

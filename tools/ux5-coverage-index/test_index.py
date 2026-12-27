@@ -272,7 +272,7 @@ def test_positive_import_and_multi_version_run_separation(mini_repo, tmp_path):
     s00 = _case(index, "S00.1")
     assert len(s00["observations"]) == 3
     assert all(o["partial_only"] is True for o in s00["observations"])
-    assert s00["observation_counts"] == {"total": 3, "pass": 2, "fail": 0, "negative_fail": 1, "blocked": 0}
+    assert s00["observation_counts"] == {"total": 3, "pass": 2, "fail": 0, "negative_fail": 1, "negative_unexpected_fail": 0, "blocked": 0}
     assert s00["acceptance_status"] == "NOT_RUN"
     assert s00["formal_entry"] == receipt_mod.PROBES["S00.1"].entry
     assert s00["executed_count"] == 3
@@ -599,7 +599,7 @@ def test_codex2_six_tamper_and_cross_case_regressions_on_saved_index():
     mut_a = copy.deepcopy(orig)
     s00_neg = next(o for o in _case(mut_a, "S00.1")["observations"] if o["negative"])
     s00_neg["result"] = "PASS"
-    with pytest.raises(ValueError, match="negative run observation must be FAIL"):
+    with pytest.raises(ValueError, match="negative run observation cannot be PASS"):
         bi.validate_index(mut_a)
 
     # (a2) Also reject flipping negative run itself to PARTIAL/PASS.
@@ -880,7 +880,7 @@ def test_fail_and_negative_obs_separated_from_verified_partial(mini_repo, tmp_pa
     assert "partial_probe_only_not_full_acceptance" not in s00_n["gap"]["gap_reasons"]
     assert "negative_probe_only_no_positive_observation" in s00_n["gap"]["gap_reasons"]
     assert s00_n["verified_assertions"] == []
-    assert s00_n["observations"][0]["probe_revision_profile"] == "negative_1280_only"
+    assert s00_n["observations"][0]["probe_revision_profile"] == "negative_completed_count"
     assert s00_n["gap"]["negative_fail_reasons"] == ["run-s00-neg: completed-count"]
 
 
@@ -1065,3 +1065,248 @@ def test_cli_verify_and_reject_invalid_index(tmp_path):
         text=True,
     )
     assert bad.returncode == 2
+
+
+def _resign(repo: Path, entry: dict, selected: list[str], commands: dict, problem: str | None = None, **binding_changes) -> dict:
+    """Rebuild receipt.json from the folder's raw files with the official receipt.report."""
+    folder = Path(entry["folder"])
+    raw_sources = {name: (repo / "project/reviews/2026-12-15-ux5" / name).read_bytes() for name in receipt_mod.SOURCES}
+    rows = receipt_mod.ledger(raw_sources)
+    binding = dict(json.loads((folder / "receipt.json").read_text())["binding"], selected=selected, **binding_changes)
+    report = receipt_mod.report(folder, binding, rows, selected, commands, problem)
+    return dict(_rehash(entry, report), selected=selected)
+
+
+def _workbench_failure(repo: Path, folder: Path, sha: str, *, negative: bool, reached: int) -> dict:
+    """S00.1 run interrupted by workbench-interaction after `reached` recorded widths."""
+    run_id = f"wb-{'neg' if negative else 'pos'}-{reached}"
+    entry = _make_s00_receipt(repo, folder, product_sha=sha, tool_sha=sha, run_id=run_id)
+    binding = dict(json.loads((folder / "receipt.json").read_text())["binding"], negative=negative)
+    trace = json.loads((folder / "browser.json").read_text())
+    trace.update(binding=binding, checks=trace["checks"][:reached], reason="workbench-interaction", result="FAIL")
+    for check in trace["checks"]:
+        check["expected"] = 13 if negative else 12
+    _write_json(folder / "browser.json", trace)
+    for width in receipt_mod.WIDTHS:
+        effects = folder / f"effects-{width}.json"
+        if width in receipt_mod.WIDTHS[:reached]:
+            _write_json(effects, dict(json.loads(effects.read_text()), binding=binding))
+        else:
+            effects.unlink()
+            (folder / f"work-{width}.png").unlink()
+    commands = dict.fromkeys((*receipt_mod.SETUP, "browser"), 0) | {"browser": 1}
+    return dict(_resign(repo, entry, ["S00.1"], commands, negative=negative), negative=negative)
+
+
+def _interrupted_revenue(repo: Path, folder: Path, sha: str) -> dict:
+    """Official S15.2 interruption: first width times out, a later width still finishes."""
+    entry = _make_s00_receipt(repo, folder, product_sha=sha, tool_sha=sha, run_id="revenue-interrupted")
+    selected = ["S15.2"]
+    binding = dict(json.loads((folder / "receipt.json").read_text())["binding"], selected=selected)
+    image = _png(1280)
+    (folder / "revenue-failure-1280.png").write_bytes(image)
+    _write_json(folder / "revenue-world.json", {"binding": binding})
+    _write_json(folder / "revenue.json", {
+        "binding": binding,
+        "entry": receipt_mod.PROBES["S15.2"].entry,
+        "platform": "linux",
+        "os_version": "synthetic-test-os",
+        "headed": False,
+        "result": "FAIL",
+        "checks": [
+            {"width": 1280, "steps": [{}, {}, {}], "failures": [], "result": "FAIL", "failure": "timeout",
+             "screenshots": {"failure": _sha256(image)}},
+            {"width": 1440, "height": 900, "locale": "zh-TW", "timezone": "Asia/Taipei",
+             "brand": "Google Chrome", "version": "133.0.1.2", "failures": [], "result": "PASS"},
+        ],
+    })
+    return _resign(repo, entry, selected, dict.fromkeys((*receipt_mod.SETUP, "revenue"), 0) | {"revenue": 1})
+
+
+def _build_verify_render(repo: Path, tmp_path: Path, entry: dict) -> tuple[dict, str]:
+    """Run the public CLI build, originals verification and render for one receipt."""
+    manifest, out = tmp_path / "manifest.json", tmp_path / "index.json"
+    _write_json(manifest, {"receipts": [entry], "excluded_non_official_sources": []})
+    common = [sys.executable, str(BUILD_INDEX_PATH), "--manifest", str(manifest), "--repo-root", str(repo)]
+    outputs = []
+    for mode in ("--output", "--verify-index", "--render-markdown"):
+        proc = subprocess.run([*common, mode, str(out)], capture_output=True, text=True)
+        assert proc.returncode == 0, f"{mode}: {proc.stderr}"
+        outputs.append(proc.stdout)
+    assert json.loads(outputs[1])["originals_verified"] is True
+    index = json.loads(out.read_text(encoding="utf-8"))
+    assert bi.validate_index(index, repo_root=repo)["structure_valid"] is True
+    return index, outputs[2]
+
+
+@pytest.mark.parametrize("negative", [True, False])
+@pytest.mark.parametrize("reached", [0, 1, 2, 3])
+def test_interaction_failure_claims_only_what_the_trace_reached(mini_repo, tmp_path, negative, reached):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    entry = _workbench_failure(repo, tmp_path / "run", sha1, negative=negative, reached=reached)
+    index, markdown = _build_verify_render(repo, tmp_path, entry)
+    case = _case(index, "S00.1")
+    obs, = case["observations"]
+    assert obs["result"] == "FAIL" and obs["executed"] == 1 and obs["reason"] == "workbench-interaction"
+    assert obs["observation_kind"] == ("negative_unexpected_fail" if negative else "partial_fail")
+    assert obs["observed_assertions"] == obs["observed_side_effect_controls"] == []
+    assert case["verified_assertions"] == case["side_effect_controls"] == []
+    assert case["side_effect_verification"]["status"] == "unverified"
+    # The trace records which widths were captured, not which of them caused the interruption.
+    widths = receipt_mod.WIDTHS[:reached]
+    assert obs["width_results"] == [{"width": w, "result": "UNVERIFIED", "failures": []} for w in widths]
+    listed = case["screen_gap_detail"]["widths"]
+    assert [w for w in receipt_mod.WIDTHS if listed[str(w)]] == widths
+    assert all(row["result"] == "FAIL" and row["width_result"] == "UNVERIFIED"
+               for w in widths for row in listed[str(w)])
+    counts = case["observation_counts"]
+    assert counts["negative_fail"] == counts["pass"] == 0
+    assert counts["negative_unexpected_fail" if negative else "fail"] == 1
+    summary = index["gap_summary"]
+    assert summary["cases_with_negative_observation"] == 0
+    assert summary["cases_with_unexpected_negative_failure"] == int(negative)
+    reason = [f"{entry['run_id']}: workbench-interaction"]
+    assert case["gap"]["negative_unexpected_fail_reasons" if negative else "fail_reasons"] == reason
+    assert case["gap"]["negative_fail_reasons"] == []
+    row = next(line for line in markdown.splitlines() if line.startswith("| `S00.1` |"))
+    assert "workbench-interaction" in row and ("非預期失敗" in row) is negative
+
+
+def test_completed_count_negative_keeps_its_verified_count_and_effects(mini_repo, tmp_path):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    entry = _make_s00_receipt(repo, tmp_path / "run", product_sha=sha1, tool_sha=sha1, run_id="neg-count", negative=True)
+    index, _ = _build_verify_render(repo, tmp_path, entry)
+    case = _case(index, "S00.1")
+    obs, = case["observations"]
+    assert obs["observation_kind"] == "negative_expected_fail"
+    assert obs["width_results"] == [{"width": 1280, "result": "FAIL", "failures": ["completed-count"]}]
+    assert obs["observed_assertions"] and all("1280x900" in a for a in obs["observed_assertions"])
+    assert any("write_requests == 0" in c for c in obs["observed_side_effect_controls"])
+    listed = case["screen_gap_detail"]["widths"]
+    assert [bool(listed[w]) for w in ("1280", "1440", "1600")] == [True, False, False]
+
+    # An unexpected failure cannot be relabelled as the expected one, or vice versa, even offline.
+    for field, value in (("reason", "workbench-interaction"), ("observation_kind", "negative_unexpected_fail"),
+                         ("width_results", []), ("evidence_files", {"browser.json": "0" * 64})):
+        bad = copy.deepcopy(index)
+        _case(bad, "S00.1")["observations"][0][field] = value
+        with pytest.raises(ValueError):
+            bi.validate_index(bad, repo_root=repo)
+
+
+def test_three_width_pass_lists_all_widths(mini_repo, tmp_path):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    entry = _make_s00_receipt(repo, tmp_path / "run", product_sha=sha1, tool_sha=sha1, run_id="pos-three")
+    index, _ = _build_verify_render(repo, tmp_path, entry)
+    case = _case(index, "S00.1")
+    assert [r["width"] for r in case["observations"][0]["width_results"]] == receipt_mod.WIDTHS
+    for width in ("1280", "1440", "1600"):
+        row, = case["screen_gap_detail"]["widths"][width]
+        assert row["result"] == row["width_result"] == "PASS"
+    bad = copy.deepcopy(index)
+    _case(bad, "S00.1")["observations"][0]["width_results"].pop()
+    with pytest.raises(ValueError, match="width_results"):
+        bi.validate_index(bad, repo_root=repo)
+
+
+@pytest.mark.parametrize("negative", [True, False])
+def test_blocked_registered_probe_builds_verifies_and_renders(mini_repo, tmp_path, negative):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    entry = _make_s00_receipt(repo, tmp_path / "run", product_sha=sha1, tool_sha=sha1, run_id="s00-blocked", negative=negative)
+    entry = _resign(repo, entry, ["S00.1"], {}, "missing browser")
+    index, markdown = _build_verify_render(repo, tmp_path, entry)
+    case = _case(index, "S00.1")
+    obs, = case["observations"]
+    assert (obs["result"], obs["executed"], obs["reason"]) == ("BLOCKED", 0, "missing browser")
+    assert obs["observation_kind"] == "blocked_zero_executed" and obs["partial_only"] is False
+    assert obs["evidence_files"] == {} and obs["width_results"] == []
+    assert obs["observed_assertions"] == obs["observed_side_effect_controls"] == []
+    assert not any(case["screen_gap_detail"]["widths"][w] for w in ("1280", "1440", "1600"))
+    assert case["gap"]["blocked_reasons"] == ["s00-blocked: missing browser"]
+    assert index["gap_summary"]["cases_with_blocked_observation"] == 1
+    assert index["gap_summary"]["cases_with_verified_partial_observation"] == 0
+    assert "missing browser" in markdown
+
+    for change, error in (({"result": "PASS", "executed": 1}, "cannot be PASS" if negative else "observation_kind"),
+                          ({"evidence_files": {"browser.json": "0" * 64}}, "evidence_files"),
+                          ({"reason": "other"}, "reason")):
+        bad = copy.deepcopy(index)
+        _case(bad, "S00.1")["observations"][0].update(change)
+        with pytest.raises(ValueError, match=error):
+            bi.validate_index(bad, repo_root=repo)
+
+
+def test_interrupted_revenue_keeps_evidence_without_credit(mini_repo, tmp_path):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    entry = _interrupted_revenue(repo, tmp_path / "run", sha1)
+    index, markdown = _build_verify_render(repo, tmp_path, entry)
+    case = _case(index, "S15.2")
+    obs, = case["observations"]
+    assert (obs["result"], obs["executed"], obs["reason"]) == ("BLOCKED", 0, "1280 timeout after 3 steps")
+    assert set(obs["evidence_files"]) == {"revenue.json", "revenue-world.json", "revenue-failure-1280.png"}
+    assert obs["width_results"] == [
+        {"width": 1280, "result": "INTERRUPTED", "failures": ["timeout after 3 steps"]},
+        {"width": 1440, "result": "UNVERIFIED", "failures": []},
+    ]
+    assert obs["observed_assertions"] == obs["observed_side_effect_controls"] == obs["observed_http_statuses"] == []
+    widths = case["screen_gap_detail"]["widths"]
+    assert not any(widths[w] for w in ("1280", "1440", "1600"))
+    assert any("revenue-interrupted" in note and "timeout after 3 steps" in note for note in widths["missing_width_notes"])
+    assert case["side_effect_verification"]["status"] == "unverified"
+    assert index["gap_summary"]["cases_with_verified_partial_observation"] == 0
+    assert "1280 timeout after 3 steps" in markdown
+
+    evidence = obs["evidence_files"]
+    for bad_evidence in (
+        dict(evidence, **{"work-1280.png": "0" * 64}),
+        dict(evidence, **{"revenue-failure-1440.png": "0" * 64}),
+        {k: v for k, v in evidence.items() if k != "revenue-failure-1280.png"},
+        {},
+    ):
+        bad = copy.deepcopy(index)
+        _case(bad, "S15.2")["observations"][0]["evidence_files"] = bad_evidence
+        with pytest.raises(ValueError, match="evidence_files"):
+            bi.validate_index(bad, repo_root=repo)
+    for reason in ("1440 timeout after 3 steps", "missing browser"):
+        bad = copy.deepcopy(index)
+        _case(bad, "S15.2")["observations"][0]["reason"] = reason
+        with pytest.raises(ValueError, match="reason"):
+            bi.validate_index(bad, repo_root=repo)
+
+
+@pytest.mark.parametrize("selected", [["E2E-05"], ["E2E-05", "S16.2", "S21.2"]])
+def test_blocked_refund_case_with_and_without_its_screens(mini_repo, tmp_path, selected):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    entry = _make_s00_receipt(repo, tmp_path / "run", product_sha=sha1, tool_sha=sha1, run_id="refund-blocked")
+    entry = _resign(repo, entry, selected, {}, "missing browser")
+    index, _ = _build_verify_render(repo, tmp_path, entry)
+    obs, = _case(index, "E2E-05")["observations"]
+    assert obs["result"] == "BLOCKED" and obs["evidence_files"] == {} and obs["width_results"] is None
+    assert obs["scope"] == ("partial_refund_chain" if len(selected) == 3 else "unmapped")
+
+
+def _screen_trace(name: str, checks: list[dict], reason: str, *, result: str = "FAIL") -> list[dict]:
+    """Per-width reading of a trace whose digest the official verifier already bound."""
+    raw = json.dumps({"checks": checks}).encode()
+    return bi._width_results(raw, name, result=result, reason=reason)
+
+
+def test_width_results_follow_each_official_failure_format():
+    # screen_evidence / audit_evidence stop at the failed widths: other widths are not verified.
+    staged = _screen_trace("S03.1", [
+        {"width": 1280, "result": "PASS"},
+        {"width": 1440, "result": "FAIL", "stage": "evaluate", "failure": "timeout"},
+        {"width": 1600, "result": "PASS"},
+    ], "1440 evaluate timeout")
+    assert [(r["width"], r["result"], r["failures"]) for r in staged] == [
+        (1280, "UNVERIFIED", []), (1440, "FAIL", ["evaluate timeout"]), (1600, "UNVERIFIED", [])]
+    # Measured failures (S07.1/S15.1/S15.2) are recomputed for every width.
+    measured = _screen_trace("S15.2", [
+        {"width": 1280, "result": "PASS", "failures": []},
+        {"width": 1440, "result": "FAIL", "failures": ["list", "posted"]},
+        {"width": 1600, "result": "PASS", "failures": []},
+    ], "1440 list, 1440 posted")
+    assert [r["result"] for r in measured] == ["PASS", "FAIL", "PASS"]
+    # S14.2 can fail in its 1440px flow after all three read widths were verified.
+    flow = _screen_trace("S14.2", [{"width": w, "result": "PASS"} for w in receipt_mod.WIDTHS], "1440 flow schedule timeout")
+    assert [r["result"] for r in flow] == ["PASS"] * 3

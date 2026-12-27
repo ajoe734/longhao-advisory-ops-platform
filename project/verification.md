@@ -62,14 +62,14 @@
 
 ## UX5 全範圍證據索引與驗收缺口對照（UX5-UAT-DEV-24）
 
-基準 `dev`：`423b9079a68d6175e3a73fc34d47acb5d93732ae`（PR #650 合併版；另核最新 `origin/dev` 為 `4723f80c3efa1f89bf23beaeefb47e339814cb12`，含 `#654 UX5-CATALOG` 與 `#647 UX5-AUDIT-DEV-22` 獨立 `tools/ux5-audit-browser/` schema，均未更動 `tests/e2e/ux5_uat/receipt.py` 或新增同範圍覆蓋率索引）。設計原稿固定：`e6860703a5c3fa1743d0031928b95c8d03653df6`。本節 §1–§5 由 [tools/ux5-coverage-index/build_index.py](../tools/ux5-coverage-index/build_index.py) `--render-markdown --manifest ...` 與 [coverage-index.json](ux-v5-evidence/UX5-UAT/coverage-index.json)（SHA-256：`03fed831185cfc68a834ff7290a6088cf28704c4bdfe0feb1ba418e558657abc`）經官方 `receipt.py` 重驗原件後確定性產生，接回母卡 [UX5-UAT](ux-v5-workpackets/UX5-UAT.md)（W01–W05）。
+基準 `dev`：`423b9079a68d6175e3a73fc34d47acb5d93732ae`（PR #650 合併版；候選已同步 `origin/dev` `b6992408`，含 `#654 UX5-CATALOG` 與 `#647 UX5-AUDIT-DEV-22` 獨立 `tools/ux5-audit-browser/` schema；另核交付時的 `origin/dev` `0e49e6dc`（多 `#659`、`#657`），均未更動 `tests/e2e/ux5_uat/receipt.py` 或新增同範圍覆蓋率索引）。設計原稿固定：`e6860703a5c3fa1743d0031928b95c8d03653df6`。本節 §1–§5 由 [tools/ux5-coverage-index/build_index.py](../tools/ux5-coverage-index/build_index.py) `--render-markdown --manifest ...` 與 [coverage-index.json](ux-v5-evidence/UX5-UAT/coverage-index.json)（SHA-256：`71adf8f9a14799d8b3ad169d83e59f5f700bba2905aeb0f9fd7d21132ed48824`）經官方 `receipt.py` 重驗原件後確定性產生，接回母卡 [UX5-UAT](ux-v5-workpackets/UX5-UAT.md)（W01–W05）。
 
 ### 四方分離狀態總覽
 
 | 維度 | 狀態 | 具體說明 |
 | --- | --- | --- |
-| **工程交付（本卡 `UX5-UAT-DEV-24`）** | 待 Codex2 覆審與同版 CI | 已依 Codex2 首輪退修（`8ba0d149`）逐項修復並更新 `tools/ux5-coverage-index/{build_index.py,test_index.py,README.md}`、`coverage-index.json` 與本節對照表；未修改 `runner`、`receipt.py`、CI 或產品程式 |
-| **合併狀態** | 尚未合併 | 候選分支 `antigravity2/ux5-uat-dev-24`／PR #662（待覆審與同版完整 CI） |
+| **工程交付（本卡 `UX5-UAT-DEV-24`）** | 待 Codex2 覆審與同版 CI | 已依 Codex2 首輪（`8ba0d149`）與第二輪（`d1f5b917`）退修逐項修復並更新 `tools/ux5-coverage-index/{build_index.py,test_index.py,README.md}`、`coverage-index.json` 與本節對照表；未修改 `runner`、`receipt.py`、CI 或產品程式 |
+| **合併狀態** | 尚未合併 | 候選分支 `claude/ux5-uat-dev-24`，接續 PR #662 的候選 `d1f5b917`（待覆審與同版完整 CI） |
 | **產品驗收（母卡 `UX5-UAT`）** | `NOT_RUN` | 29 筆匯入收據全數為 `coverage=PARTIAL`、`acceptance=NOT_RUN`；`operational_acceptance_sha=null`、`ux_v5_acceptance_report=null`、`parent_acceptance_granted=false`；母卡 23 項 `depends_on` 全部保留 |
 | **外部未接線與待核定政策** | `NOT_CONNECTED`／`TBD` | Pantheon、LegendFlow、Agora/Servant 仍為 `NOT_CONNECTED`（僅本地 adapter／合成替身）；公司獎金率、適合度門檻、會計稅率、抽樣與 AML 規則維持 `TBD` |
 
@@ -557,7 +557,7 @@
 | Case／操作 | Product／Tool SHA | Run ID（Channel） | Profile | 實測 HTTP 狀態碼 | 實測計數與斷言範圍 | 原始證據檔 | 未核實邊界 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `S00.1`（正例） | `f4e9c65b`／`f4e9c65b` | `ci-52059164556-1-positive`（chrome） | `standard_partial_probe` | 無（`workbench_evidence` 未驗 HTTP 狀態） | `write_requests==0`，3 寬 `ids`/`outbox`/`relayed_events` 前後一致，12 筆 `support:<uuid>` | `browser.json`, `effects-{1280,1440,1600}.json`, `work-{1280,1440,1600}.png` | 異動、403/404/412、鍵盤、11 狀態 |
-| `S00.1`（負例） | `f4e9c65b`／`f4e9c65b` | `ci-52059164556-1-negative`（chrome, neg=Y） | `negative_1280_only` | 無 | 僅 1280px 預期 13 實得 12（`completed-count` `FAIL`），`write_requests==0` | `browser.json`, `effects-1280.json`, `work-1280.png` | 1440/1600 未執行；不計入局部 PASS |
+| `S00.1`（負例） | `f4e9c65b`／`f4e9c65b` | `ci-52059164556-1-negative`（chrome, neg=Y） | `negative_completed_count` | 無 | trace 僅到達 1280px，預期 13 實得 12（`completed-count` `FAIL`），`write_requests==0` | `browser.json`, `effects-1280.json`, `work-1280.png` | 1440/1600 未執行；不計入局部 PASS |
 | `S00.2` | `f4e9c65b`／`f4e9c65b`；`4a331bb4`／`4a331bb4` | `ci-52059164556-1-chrome-diagnostics`（chrome）；`edge-51761435621-1-S00-2`（msedge） | `standard_partial_probe` | `200`, `403`（無 `404`／`412`） | `read_requests==8`, `write_requests==0`, `external_requests==0`，`M01 unchanged==True` | `profile.json`, `profile-world.json` | 404/412、更正寫入、鍵盤 |
 | `S02.1` | `f4e9c65b`／`f4e9c65b`；`4a331bb4`／`4a331bb4` | `ci-52059164556-1-catalog`（chrome）；`edge-51761435621-1-S02-1`（msedge） | `standard_partial_probe` | `200`, `403`（無 `404`／`412`） | `write_requests==0`, `external_requests==0`，2 筆拒絕稽核 | `catalog.json`, `catalog-world.json` | 404/412、上架審查寫入 |
 | `S03.1`（`matching_evidence`） | `f4e9c65b`／`f4e9c65b`；`4a331bb4`／`4a331bb4` | `ci-52059164556-1-matching`（chrome）；`edge-51761435621-1-S03-1`（msedge） | `standard_partial_probe` | **`200`, `403`（無 `412`、無 `404`）** | `evaluate POST 200`（配合正確 `If-Match`），每寬 `write_requests==1`, `external_requests==0`, 1 稽核＋1 outbox，`handoffs==0` | `matching.json`, `matching-world.json` | **未測過期 `If-Match` 412 衝突**、未測 404、未測鍵盤 |
@@ -596,4 +596,21 @@
 | 完整 SHA、工具版本、入口、斷言、原件與實跑／略過數 | `build_index.py::verify_and_import_receipt`、`coverage-index.json` | 29 筆真實 CI 收據（`f4e9c65b` 15 筆 + `4a331bb4` 14 筆）重新下載（29/29 SHA-256 相符）並於各自 `tool_sha` 暫存 checkout 實跑 `receipt.py` 驗證通過 | `build_index.py --manifest ... --base-sha 423b9079a68d6175e3a73fc34d47acb5d93732ae --output project/ux-v5-evidence/UX5-UAT/coverage-index.json` exit 0 | 皆為合成資料局部探測，不含真供應商與 DB 持久層 |
 | 不同版本與輪次分離、保留母卡相依與正式驗收 | `build_index.py::evaluate_same_version_acceptance`、`by_product_sha`、`load_parent_dependencies` | `f4e9c65b` 與 `4a331bb4` 分列，`same_run_complete=false`、`can_stitch_runs_for_acceptance=false`；23 項 `depends_on` 保留，`operational_acceptance_sha=null`、`ux_v5_acceptance_report=null` | `coverage-index.json` 與本節 §1、§7 | 同版同輪 355 列完整驗收須等母卡前置全部收斂；不代行母卡驗收 |
 | 全套工具單元與負向回歸測試 | `tools/ux5-coverage-index/test_index.py` | 45 → 49 tests（涵蓋六例竄改、同輪錯掛、CLI 旗標、Finding 2/3/4 回歸） | `.venv/bin/python -m pytest -p no:cacheprovider -q tools/ux5-coverage-index/test_index.py --tb=short`（49 passed, 0 failed, 0 skipped, 33.34s, exit 0） | 完整 CI 與 Codex2 獨審待候選提交 |
-| 同版必要 CI 與 Codex2 獨立審查 | 候選分支 `antigravity2/ux5-uat-dev-24`／PR #662 | 待提交新候選並交接 | 待 GitHub Actions 與 Codex2 獨審紀錄 | 尚未合併 |
+| 同版必要 CI 與 Codex2 獨立審查 | 首兩輪：`antigravity2/ux5-uat-dev-24`／PR #662；本輪：`claude/ux5-uat-dev-24` | 待提交新候選並交接 | 待 GitHub Actions 與 Codex2 獨審紀錄 | 尚未合併 |
+
+上表為首輪退修（`8ba0d149` → `d1f5b917`）的紀錄，其中索引摘要 `03fed831…57abc` 與 49 項測試屬 `d1f5b917`；現行數值見 §8.1。
+
+#### 8.1 Codex2 第二輪退修（`d1f5b917`）逐項對照
+
+舊版與新版都以同一批由正式 `receipt.report` 產生的合成收據執行 `build_index` 及 `validate_index(receipt_entries=...)`。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`d1f5b917`）→ 修正版結果 | 測試與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **1（高優先）**：所有負例 `FAIL` 都被當成預期的 `completed-count`，並登錄零寫入 | 正式規則：`receipt.py::workbench_evidence` 只在 `completed-count` 時核對筆數與前後計數。修改：`build_index.py::_classify_observation`、`_observation_profile_and_assertions`、`_build_case_record` | `workbench-interaction` 且 `checks=[]`：舊版 `valid=true`，記 `negative_expected_fail`、1 項斷言、3 項副作用計數、1280px。→ 新版記 `negative_unexpected_fail`，斷言 0、副作用 0、寬度 0，另列計數與 `negative_unexpected_fail_reasons`。已到 1280px 才中斷：新版只列 1280px，仍無斷言與副作用。正常 `completed-count`：兩版都保留 1 項斷言與 3 項計數，斷言中的寬度改由 trace 取得 | `test_interaction_failure_claims_only_what_the_trace_reached`（正負例 × 到達 0／1／2／3 寬）、`test_completed_count_negative_keeps_its_verified_count_and_effects` | 目前 29 件原件沒有非預期負例失敗，僅由合成收據覆蓋 |
+| **1 的同類問題**：沒有任何副作用計數的 `FAIL` 仍標 `partial_probe_observed` | `_build_case_record` 的 `side_effect_verification` | 舊版狀態為 `partial_probe_observed`；新版在無計數證據時為 `unverified`，仍保留該輪紀錄 | 同上 | 同上 |
+| **2**：一般 `FAIL` 固定列出三個寬度 | 正式 trace 的 `checks`；修改：`_width_results`、`_captured_widths`、`_build_screen_gap_detail` | 未開始（`checks=[]`）：舊版列 1280／1440／1600，新版不列。第一寬後中斷：舊版列三寬，新版只列 1280。三寬成功：兩版都列三寬。新版每筆觀測另存 `width_results`；只有 trace 到達且有該寬度畫面原件才列入，其餘寫入 `missing_width_notes` | `test_interaction_failure_claims_only_what_the_trace_reached`、`test_three_width_pass_lists_all_widths`、`test_width_results_follow_each_official_failure_format` | 某寬逾時會使正式校驗器停止核對其他寬度，那些寬度標 `UNVERIFIED`，不沿用 trace 自報的 `PASS`。`S00.1` 的 trace 不記逐寬結果，中斷時同樣標 `UNVERIFIED` |
+| **3**：正式 `BLOCKED` 收據遭 `validate_index` 誤拒 | `receipt.py::report`（`problem`）與 `browser_evidence`（`S15.2` 中斷）；修改：`_validate_blocked_probe`、`_validate_width_results`、`validate_index` | 負例 `missing browser`：舊版拒絕（`must be FAIL, got 'BLOCKED'`），新版接受。`S15.2` 於 1280px 逾時：舊版拒絕（`cannot claim evidence_files`），新版接受並保留 `revenue.json`、`revenue-world.json`、`revenue-failure-1280.png` 與原因。兩者 `executed=0`，不計成功、寬度或副作用。負例 `PASS`、多出或缺少的原件、與執行問題不符的原因仍遭拒絕 | `test_blocked_registered_probe_builds_verifies_and_renders`、`test_interrupted_revenue_keeps_evidence_without_credit`，皆走 CLI 的 build、verify、render | `S15.2` 中斷僅由合成收據覆蓋 |
+| **3 的同類問題**：只選退款案例、未選兩個畫面時的正式 `BLOCKED` 也遭誤拒 | `receipt.py::refund_chain`；修改：`_validate_obs_matches_case_probe` | 單選 `E2E-05`：舊版拒絕（`refund chain test_id mismatch`），新版接受為 `unmapped`、`executed=0` | `test_blocked_refund_case_with_and_without_its_screens` | 正式 CLI 會自動補齊兩個畫面，此情況只出現在直接匯入的收據 |
+| 真實 `BLOCKED` 原件 | DEV-23 run `51757558363` 的 `S20.1`，收據摘要 `d3db5dda…4a420`，與 console 相符 | 在暫存目錄單獨執行 build、verify、render 皆 exit 0：`BLOCKED`、`executed=0`、原因 `fixture shutdown failed` | 結果未寫入 `coverage-index.json`；該來源仍列於 §2 排除清單 | 不與 `51761435621` 拼接 |
+| 以 29 件真實原件重建索引 | `coverage-index.json`（SHA-256 `71adf8f9…48824`） | 各案例結果、計數與摘要未變；差異只有新增欄位、負例 profile 名稱、兩則未到達寬度的說明與產生時間。§1–§5 重新產生後逐字相同 | `--manifest ... --base-sha 423b9079…` 的 build、verify、render 皆 exit 0；`--structure-only` exit 0（`originals_verified=false`） | 全數仍為 `PARTIAL`／`NOT_RUN` |
+| 工具測試 | `tools/ux5-coverage-index/test_index.py` | 49 → 65 項 | `python3 -m pytest -p no:cacheprovider -q tools/ux5-coverage-index/test_index.py`：65 passed，0 failed，0 skipped，exit 0 | 同版 CI 與獨立審查結果以候選紀錄為準 |
