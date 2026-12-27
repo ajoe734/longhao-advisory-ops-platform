@@ -8,7 +8,7 @@
 `selection.patch` SHA-256 為 `2d3431de1ff564c5ff32e555a9603180a4704734545f401490a919fd8fc5482f`。
 `git diff 55a126b70924dd623a9d7ae74be450e4afa86606 991d0cf8 -- scripts/run_quick_checks.py tests/test_run_quick_checks.py` 無差異，兩個來源 blob 分別是 f5edf249 和 1061c093。
 `git apply --check` 通過，只取 selection.patch 的測試，未疊加 after-12.patch。草稿保留舊字串掃描且未處理一般動態匯入，選案實作由 Codex2 重寫。
-草稿 README 記載離線提交 `a8ca42fc1f902a9cb07cf513fb3a00e8bf5f5348`，本庫沒有該物件，diff 無作者欄。來源包、檔案持有人和目錄卡分工均無法證實實際作者。Antigravity 審前須向來源方核對參與者，若參與過草稿或資格未明，交 Supervisor 確認獨審人。未採用舊版 a0b1db91 的工作流程或舊收集數。
+草稿 README 記載離線提交 `a8ca42fc1f902a9cb07cf513fb3a00e8bf5f5348`，本庫沒有該物件，diff 無作者欄。依 ai-activity-log.jsonl 中母卡的 note 核實，草稿作者為 Codex。2026-12-27 UTC 03:15:10、01:55:33、01:03:22 分別記錄 ux5-catalog-1227-14/quick、ux5-validation-1227-12/quick、ux5-integration-1227-11/ci。Antigravity 在 PR #653 首輪確認未參與草稿及 #645、#653 實作。未採用舊版 a0b1db91 的工作流程或舊收集數。
 
 在 Python 3.12.3 的專案虛擬環境，用下列命令重播。紅燈版 `577d4073af19017e0e20ff29461c7de141f84f8e` 只有測試變更，選案程式與基底相同。
 
@@ -30,8 +30,39 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests/test_run_quick_checks
 |`from .ux5_ledger.test_entry import amount as total`|A，0|B，1|
 
 - A 為 `reason=direct module tests selected=ux5_ledger skipped_groups=2`，四次皆 `assert 0 == 1`，外層 pytest 退出 1，`4 failed, 18 deselected`。
-- B 包含 `changed=1`、`refund exit=1 tests=1`、`assert 2 == 1` 和 `failed: refund`。選案與測試版本 `62954536e124abb807c39a9ed98324bf4d5c6114` 的相同兩檔在臨時副本執行 34 passed，退出 0，skip 和 xfail 均為 0。
+- B 包含 `changed=1`、`refund exit=1 tests=1`、`assert 2 == 1` 和 `failed: refund`。退修後測試總數與版本見下節。
 - `select` 透過 `shared_reference` 和 `imports` 解析相對路徑、別名、套件初始化及遞移共用檔，含字串與 bytes fixture。遇跨組依賴、動態載入、未知匯出或解析錯誤即全選。工具、產品、共用路徑、刪除、改名及失敗彙整仍有原斷言。現有模組含 `__import__` 等用法，保守全選可能使單組變更仍跑 32 組，耗時須由實卡量測。
+
+## PR #653 首輪退修與回歸
+
+Antigravity 審查 `bd5452a2ca47fc8b22c0ac7c6a9948653f0b7dbd`。以下使用修正版 `2dc4ee91bb9d8d8641c04a2ecabaf9ac258ee704` 的測試檔，在隔離目錄重播舊 CLI。本輪開始時的 dev 另用退修版的 34 項測試重播原四例。
+
+```bash
+old=bd5452a2ca47fc8b22c0ac7c6a9948653f0b7dbd
+fixed=2dc4ee91bb9d8d8641c04a2ecabaf9ac258ee704
+dev=5be3f5a444ff74f5df0a9fc0d9a275f8443db629
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+replay_selection() {
+  dir=$(mktemp -d)
+  git archive "$1" scripts | tar -x -C "$dir"
+  git archive "$2" tests/test_run_quick_checks.py | tar -x -C "$dir"
+  (cd "$dir" && python -m pytest -q tests/test_run_quick_checks.py -k "$3")
+}
+replay_selection "$dev" "$old" changed_fixture
+replay_selection "$old" "$fixed" dynamic_consumer
+python -m pytest -q tests/test_run_quick_checks.py tests/test_run_module_tests.py
+```
+
+前兩條重播各退出 1，分別為 `4 failed, 30 deselected` 和 `8 failed, 34 deselected`。十二例都得到 A。新案例先以真實 CLI 核對退款測試通過，僅修改帳務的 test_fixture.py 後，要求 B 且 `selected=finance_control,refund,ux5_ledger skipped_groups=0`。臨時庫以 pytest.ini 指定 tests/modules 為匯入根，僅收集 test_entry.py，讓 runpy 自行載入 test_fixture.py。首次探測未指定收集檔名時，run_module 在基準階段因 pytest 改寫器缺少 get_code 而退出 2，該次不計入重現。
+
+|退修項與 test_dynamic_consumer_cannot_stay_green 參數|scripts/run_quick_checks.py 修正|舊 → 新 CLI|
+|---|---|---|
+|F1 run-path、run-alias、run-module|imports 遇 runpy、run_path、run_module 或其匯入別名即全選|A → B，3 例|
+|F2 importorskip|imports 將 importorskip 視為動態匯入|A → B，1 例|
+|F3 short-plugin、computed-plugin|shared_reference 呼叫 uncertain_namespace，組外 pytest_plugins 可能引用掃描範圍外的 helper，含短名與計算值一律全選|A → B，2 例|
+|F4 sys-path、path-alias|同函式辨識組外 sys.path、sys 別名及 from sys import path|A → B，2 例|
+
+修正版 `2dc4ee91bb9d8d8641c04a2ecabaf9ac258ee704` 執行第三條命令，選案 42 項與 runner 18 項合計 60 passed（341.63 秒，退出 0，skip 與 xfail 均為 0）。原四例與 F1–F4 八例均核對退款失敗原因，保留工具、共用路徑、解析失敗與直接選組等原有斷言。
 
 ## 同基底工作清單
 
@@ -196,6 +227,9 @@ PY
 
 ## 實跑與未驗項
 
+- 退修後補丁在 991d0cf8 與 5be3f5a4 各以臨時索引執行 `git read-tree <ref>`、`git apply --cached --check`、正套、反向檢查、反套及 `git diff --cached --exit-code <ref>`，均退出 0。兩版套用後的 workflow 與 UAT blob 均與 991d0cf8 的隔離測試提交相同。隔離提交僅供本機測試，重建時須在完整 clone 將套用結果提交，讓收據測試讀到兩份檔案。
+- 本輪只在原補丁的名單測試加入 `assert set(policy["quick_checks"]) <= set(names)`，確保設定內每個快速工作都有對應工作。重新比對 YAML 和 138 個 Node 檔相同，兩側 `python -B -m pytest --collect-only -q -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py` 各收集 50 個相同 ID。隔離提交 `f20f3254be4667b97dae9dcd39f2e94806a72bbc` 設定 `GITHUB_ACTIONS=true PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=.:apps/api/src` 執行下方兩條 pytest 命令，必要名單 1 passed，全檔 50 passed、2 項棄用警告（374.41 秒），均退出 0，skip 與 xfail 均為 0。
+- 以下是首輪補丁 `bd3991070a7727bc56a174f2cfd26d074e47264ea50d2ecdc5e51d0b30a80173` 的紀錄。本輪未重新收集其餘未變動的測試。
 - 前後各 56 組收集命令均退出 0，清單對照通過。模組分組包含同名測試檔，必須分程序。PG16 依 workflow 內 56 個 TARGETS 按模組分組。
 - 下列 UAT 命令在原 workflow 及套用版執行。原版 50 passed，跳過 0，xfail 0，退出 0。套用版在完整本機 clone 從基底套用並建立隔離提交，必要名單 1 passed，退出 0。整份首次 49 passed、1 failed，checkout 測試的 pair 子程序逾時 30 秒，退出 1。同一提交用 `python -B -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py::test_checkout_and_pair_across_tool_product_and_mixed_commits` 重跑 1 passed，退出 0。同版完整重跑 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=.:apps/api/src python -B -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py`，50 passed、跳過 0、xfail 0、2 項棄用警告，退出 0。
 - 另一次早期試跑的 archive 只將兩個差異檔納入 Git，43 passed、6 errors（git show 無 receipt.py）、1 failed（PG16 替身逾時 60 秒），退出 1。已改以完整 clone 核對。未調整逾時或略過規則。
@@ -205,7 +239,7 @@ PY
 ## 套用、驗證及單獨回退
 
 1. 本開發卡合併後，把合併版本、補丁雜湊、審查結果與剩餘條件交回母卡 Step C。維持 #633 的派工器門檻，核實現役含 3f31a4c2、核准後觸發及同 SHA 必要名單檢查。另請維運核實 rollout、merged_recovery 與 followup 不會把 skipped 視為完成。
-2. 母卡取得 UX4-UAT、UX5-UAT 的 ci.yml 單一寫入交接後，在最新 dev 專用分支核對基底漂移。先確認選案程式與測試已合併，再按下列方式套用。兩檔必須一起變更。補丁 SHA-256 為 `bd3991070a7727bc56a174f2cfd26d074e47264ea50d2ecdc5e51d0b30a80173`。
+2. 母卡取得 UX4-UAT、UX5-UAT 的 ci.yml 單一寫入交接後，在最新 dev 專用分支核對基底漂移。先確認選案程式與測試已合併，再按下列方式套用。兩檔必須一起變更。補丁 SHA-256 為 `510a2a446266a71ab6605e9e12c42871008d2f79d595c1beb405f0f1a0f2a737`。
 
 ```bash
 patch=docs/ops/ci-quick-full-split.patch
