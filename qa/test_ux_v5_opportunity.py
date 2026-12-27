@@ -1015,6 +1015,12 @@ def test_l1_stop_survives_worker(s, monkeypatch, automatic, consent, early):
         assert len(opportunities(s, customer)) == int(assigned)
 
 
+def extend_clearance(s, member, end):
+    key = (s.world.tenant_id, member["application_id"])
+    clearance = s.service("M02", "service").clearance.current(*key)
+    s.service("M02", "gates").set_clearance(*key, replace(clearance, expires_at=end + timedelta(days=60)))
+
+
 @pytest.mark.parametrize("kind", ["successor", "paid_successor", "amendment"])
 def test_l2_next_term_stop_preserves_completed_renewal(s, monkeypatch, kind):
     member, contract, end, event, first, advance = renewal_cycle(s, monkeypatch)
@@ -1022,9 +1028,7 @@ def test_l2_next_term_stop_preserves_completed_renewal(s, monkeypatch, kind):
     cid, customer = member["contract_id"], member["customer_id"]
     repo = s.world.modules["M02"].repository
     if kind == "amendment":
-        key = (s.world.tenant_id, member["application_id"])
-        clearance = s.service("M02", "service").clearance.current(*key)
-        s.service("M02", "gates").set_clearance(*key, replace(clearance, expires_at=end + timedelta(days=60)))
+        extend_clearance(s, member, end)
         period, invoice = amend_renewal(s, member, contract)
     else:
         cid = follow_on(s, member)
@@ -1078,6 +1082,8 @@ def test_m1_cancel_before_continuation(s, monkeypatch, mode, early):
     member, contract, end, event, advance = prepare_cycle(s, monkeypatch, not manual, True)
     customer = member["customer_id"]
     if mode == "paid":
+        # Payment triggers M02 re-evaluation. Keep the original service eligible through expiry.
+        extend_clearance(s, member, end)
         intent = payment_intent(s, member, renewal_invoice(s, member, contract))
         assert payment_result(s, intent, "paid")["status"] == "accepted"
     cid = follow_on(s, member, status="accepted", effective_at=None)
