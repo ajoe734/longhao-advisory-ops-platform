@@ -46665,6 +46665,30 @@ components:
             $ref: '#/components/schemas/ResearchDownloadItem'
           minItems: 0
           maxItems: 400
+        privacy_check:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              kinds:
+                type: array
+                items:
+                  type: string
+                  maxLength: 80
+                minItems: 1
+                maxItems: 40
+              policy_version:
+                type: string
+                maxLength: 80
+              policy_status:
+                type: string
+                enum:
+                - pending_approval
+            required:
+            - kinds
+            - policy_version
+            - policy_status
+          - type: 'null'
         source_changes:
           anyOf:
           - type: object
@@ -46912,6 +46936,7 @@ components:
       - open_issues
       - resolved_issues
       - download_scope
+      - privacy_check
       - source_changes
       - continued_from
       - takeover

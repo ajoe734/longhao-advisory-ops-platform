@@ -64,6 +64,7 @@ export type Workspace = {
   allowed_upload: boolean; allowed_reviews: ReviewType[]; allowed_publication_scope: boolean;
   stage?: Stage; case_version?: number; allowed_actions?: CaseAction[]; due_at?: string | null;
   open_issues?: Issue[]; resolved_issues?: Issue[];
+  privacy_check?: { kinds: string[]; policy_version: string; policy_status: "pending_approval" } | null;
   download_scope?: Array<{ role: AttachmentRole; name: string; asset_id: string | null; downloadable: boolean; reason: string | null }>;
   source_changes?: {
     kind: "candidate" | "decision"; fields: Array<{ field: string; before: string | null; after: string | null }>;

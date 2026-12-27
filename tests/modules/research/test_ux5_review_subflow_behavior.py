@@ -12,10 +12,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import time
 from datetime import timedelta
 from uuid import uuid4
 
+from modules.research.artifacts import PrivacyRules
 from qa.test_ux_v4_research import (
     API,
     PERSONAS_BY_KEY,
@@ -1680,6 +1682,16 @@ def test_uc06_b_e01_gap_g4_shared_upload_blocks_unredacted_customer_pii(platform
     assert not world.modules["M07"].repository.snapshot().versions
     assert not any(secret[0] in asset.content for asset in world.assets.values())
     assert workspace(client, path).json()["preview"] == initial.json()["preview"]
+    # The page says which rules apply and that nobody has approved them. A host can replace the formats.
+    rules = initial.json()["privacy_check"]
+    assert rules["policy_status"] == "pending_approval" and rules["kinds"] == ["身分證或居留證號", "手機號碼", "電子郵件", "會員識別碼"]
+    workbench = client.app.state.runtime.research_workbench
+    workbench.privacy = PrivacyRules("synthetic-format-2", {"合成會員編號": re.compile(r"SYN-M-\d+")})
+    assert workspace(client, path).json()["privacy_check"]["kinds"] == ["合成會員編號", "會員識別碼"]
+    other = client.post(f"{path}/research-versions", json={**body, "signal_text": "見 SYN-M-1"},
+                        headers={**headers, "Idempotency-Key": "uc06-b-g4-replaced"})
+    assert other.status_code == 422 and "對客訊號第 1 行：合成會員編號" in other.json()["detail"]
+    workbench.privacy = PrivacyRules()
     clean = client.post(f"{path}/research-versions", json={**body, "signal_text": "去識別後的對客訊號"},
                         headers={**headers, "Idempotency-Key": "uc06-b-g4-clean"})
     assert clean.status_code == 201, clean.text

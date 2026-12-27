@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -25,12 +26,25 @@ TOPICS = {
     "risk": re.compile(r"風險|波動|下檔|停損|流動性|不確定"),
     "conclusion": re.compile(r"結論|建議|評等|目標價|估值|假設"),
 }
-# A shared research file must not carry a member's personal data.
+# Synthetic formats a shared research file must not carry.
 PRIVATE = {
     "身分證或居留證號": re.compile(r"(?<![A-Za-z0-9])[A-Z][A-D1289]\d{8}(?!\d)"),
     "手機號碼": re.compile(r"(?<!\d)09\d{2}[- ]?\d{3}[- ]?\d{3}(?!\d)"),
     "電子郵件": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
 }
+MEMBER_ID = "會員識別碼"
+
+
+@dataclass(frozen=True)
+class PrivacyRules:
+    """What stops a shared research file. The de-identification policy is not decided, so a host replaces
+    these formats without a code change. A known member identifier always stops the file."""
+
+    version: str = "synthetic-format-1"
+    kinds: Mapping[str, re.Pattern[str]] = field(default_factory=lambda: dict(PRIVATE))
+
+    def to_api(self) -> dict[str, Any]:
+        return {"kinds": [*self.kinds, MEMBER_ID], "policy_version": self.version, "policy_status": "pending_approval"}
 
 
 def check_file(filename: str, content: str) -> str:
@@ -51,14 +65,14 @@ def check_file(filename: str, content: str) -> str:
     return media_type
 
 
-def check_private(parts: dict[str, str], members: frozenset[str]) -> None:
+def check_private(rules: PrivacyRules, parts: dict[str, str], members: frozenset[str]) -> None:
     """Name the place and the kind of data. Never repeat the data itself."""
     found = []
     for name, text in parts.items():
         for number, line in enumerate(text.splitlines(), 1):
-            kinds = [kind for kind, pattern in PRIVATE.items() if pattern.search(line)]
+            kinds = [kind for kind, pattern in rules.kinds.items() if pattern.search(line)]
             if any(member in line for member in members):
-                kinds.append("會員識別碼")
+                kinds.append(MEMBER_ID)
             if kinds:
                 found.append(f"{name}第 {number} 行：{'、'.join(kinds)}")
     if found:

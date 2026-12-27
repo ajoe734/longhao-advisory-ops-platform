@@ -237,7 +237,7 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
     inbox = getattr(runtime, "decision_inbox", None)
     if binding is not None and inbox is not None:
         binding.services.setdefault("decision_research_read", SyntheticDecisionReadPort(inbox))
-    service = ResearchWorkbench(world, ResearchEligibility(runtime.people))
+    service = ResearchWorkbench(world, ResearchEligibility(runtime.people), getattr(runtime, "research_privacy_rules", None))
     runtime.research_workbench = service
     signing = SigningView(world, service)
     if "M07" in world.modules:

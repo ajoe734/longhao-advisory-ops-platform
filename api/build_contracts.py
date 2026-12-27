@@ -2001,6 +2001,7 @@ add('ResearchWorkbench',{'review_case_id':U,'candidate_id':U,'assignee_id':nulla
     'stage':RESEARCH_STAGE,'case_version':POS,'allowed_actions':arr(RESEARCH_ACTIONS,0,7),'due_at':nullable(T),
     'open_issues':arr(ref('ResearchIssue'),0,200),'resolved_issues':arr(ref('ResearchIssue'),0,200),
     'download_scope':arr(ref('ResearchDownloadItem'),0,400),
+    'privacy_check':nullable(obj({'kinds':arr(string(maxlen=80),1,40),'policy_version':string(maxlen=80),'policy_status':enum('pending_approval')})),
     'source_changes':nullable(obj({'kind':enum('candidate','decision'),'fields':arr(obj({'field':string(maxlen=40),
         'before':nullable(string(maxlen=4000)),'after':nullable(string(maxlen=4000))}),0,10),
         'comparison':nullable(ref('ResearchComparison')),'continue_case_id':nullable(U),'ready':B})),
@@ -2016,7 +2017,7 @@ add('ResearchWorkbench',{'review_case_id':U,'candidate_id':U,'assignee_id':nulla
     'closure':nullable(RESEARCH_CLOSURE),'adoption':ref('ResearchAdoptionSource'),'adoption_blocker':string(maxlen=500)},
     ['review_case_id','candidate_id','assignee_id','source_ref','source_artifact','decision','source_needs_attention','report','versions',
      'selected_version_id','preview','comparison_base_asset_id','comparison','allowed_upload','allowed_reviews','allowed_publication_scope',
-     'stage','case_version','allowed_actions','due_at','open_issues','resolved_issues','download_scope','source_changes','continued_from','takeover',
+     'stage','case_version','allowed_actions','due_at','open_issues','resolved_issues','download_scope','privacy_check','source_changes','continued_from','takeover',
      'eligibility','review_requirement','signing','closure'])
 RESEARCH_ANSWERS = arr(obj({'issue_id':U,'response':RESEARCH_NONEMPTY}),0,50)
 RESEARCH_NEW_ISSUES = arr(ref('ResearchIssueInput'),1,20)

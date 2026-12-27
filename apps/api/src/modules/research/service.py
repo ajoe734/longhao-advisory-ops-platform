@@ -24,7 +24,7 @@ from modules.decision.research import MEMBER_REVIEW_SCOPE, SHARED_DISTRIBUTION_S
 from modules.decision.research_port import hold_research
 from modules.report_signature.ports import FakeCandidateLineage, FakeReviewCaseDirectory, ObjectAssetPort
 from . import issues as issue_log
-from .artifacts import check_file, check_private, compare, evidence, metadata, save_file, shared_asset
+from .artifacts import PrivacyRules, check_file, check_private, compare, evidence, metadata, save_file, shared_asset
 from .eligibility import ResearchEligibility, instrument_keys
 
 
@@ -97,8 +97,11 @@ class MemberAssets:
 
 
 class ResearchWorkbench:
-    def __init__(self, world: SyntheticWorld, eligibility: ResearchEligibility | None = None) -> None:
+    def __init__(
+        self, world: SyntheticWorld, eligibility: ResearchEligibility | None = None, privacy: PrivacyRules | None = None,
+    ) -> None:
         self.world = world
+        self.privacy = privacy or PrivacyRules()
         self.eligibility = eligibility or ResearchEligibility(None)
         self._lock = RLock()
         self._member_assets: dict[tuple[str, str], AssetRecord] = {}
@@ -679,6 +682,8 @@ class ResearchWorkbench:
             "due_at": scope.origin.deadline["due_at"] if scope.origin and scope.origin.deadline else None,
             "open_issues": pending, "resolved_issues": [row for row in issues if row["state"] == "resolved"],
             "download_scope": self._download_scope(scope, versions),
+            # A member's own research stays under that member and is not a shared file.
+            "privacy_check": None if scope.customer_id else self.privacy.to_api(),
             "source_changes": self._source_changes(scope, current),
             "continued_from": self._continued_from(scope.case),
             "takeover": takeover,
@@ -1001,7 +1006,7 @@ class ResearchWorkbench:
             filename, content = body["filename"], body["content"]
             check_file(filename, content)
             if not scope.customer_id:
-                check_private({"文件": content, "對客訊號": body["signal_text"], "修改摘要": body["change_summary"],
+                check_private(self.privacy, {"文件": content, "對客訊號": body["signal_text"], "修改摘要": body["change_summary"],
                                "標題": body.get("title") or ""}, frozenset(self.world.customer_links.values()))
             closing = issue_log.resolved(issues, body.get("resolved_issue_ids", []), "analyst", "採用原稿時確認已解決", None,
                                          all_required=True) if adoption else []
@@ -1331,7 +1336,7 @@ class ResearchWorkbench:
             if body.get("common_reading") and scope.customer_id:
                 raise PlatformError(422, "RESEARCH_COMMON_READING_PRIVATE", "會員專屬研究不可開放共同閱讀。")
             if not scope.customer_id:
-                check_private({"對客訊號": body["signal_text"], "建議理由": body["rationale"]},
+                check_private(self.privacy, {"對客訊號": body["signal_text"], "建議理由": body["rationale"]},
                               frozenset(self.world.customer_links.values()))
             if body["action"] != "entry" and not body.get("supersedes_recommendation_version_id"):
                 raise PlatformError(422, "RESEARCH_RECOMMENDATION_LINEAGE_REQUIRED", "更新、出場、持有或更正須指定被延續的建議版本。")

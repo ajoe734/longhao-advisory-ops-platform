@@ -167,6 +167,8 @@ export function UploadForm({ api, workspace, etag, onChanged, comparison, discar
   return <section className="panel">
     <h3>上傳修訂版本</h3>
     <p>可上傳 64 KiB 以內的 UTF-8 TXT、Markdown 或 CSV。新草稿須重新覆核。</p>
+    {workspace.privacy_check && <p>共用研究不可含{workspace.privacy_check.kinds.join("、")}，查到即擋下。
+      檢查規則 {workspace.privacy_check.policy_version}（待核定）只比對格式，不能取代人工去識別。</p>}
     {current && stale && !upload.retry && !upload.busy && <section>
       <h4>基底版本過舊</h4>
       <p>請核對最新稿與對客訊號，合併後再確認上傳。原版本會保留。</p>

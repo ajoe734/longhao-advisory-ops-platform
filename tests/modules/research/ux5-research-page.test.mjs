@@ -276,7 +276,8 @@ test("S06.2 lists what may leave, marks what stays, and puts a changed direction
 });
 
 test("S06.2 private content is refused by place, and the draft and summary stay", async t => {
-  const server = await mount(t, workspace({ allowed_upload: true }), () => Response.json({ status: 422, code: "RESEARCH_PRIVATE_CONTENT", detail: "共用研究不可含會員個人資料。文件第 2 行：手機號碼。", correlation_id: "ref-2" }, { status: 422 }));
+  const server = await mount(t, workspace({ allowed_upload: true, privacy_check: { kinds: ["手機號碼", "會員識別碼"], policy_version: "synthetic-format-1", policy_status: "pending_approval" } }), () => Response.json({ status: 422, code: "RESEARCH_PRIVATE_CONTENT", detail: "共用研究不可含會員個人資料。文件第 2 行：手機號碼。", correlation_id: "ref-2" }, { status: 422 }));
+  assert.match(page(), /共用研究不可含手機號碼、會員識別碼.*synthetic-format-1（待核定）只比對格式/);
   const input = document.querySelector('[name="file"]');
   Object.defineProperty(input, "files", { configurable: true, value: [new File(["正文"], "修訂.md")] });
   globalThis.FormData = class extends window.FormData {
