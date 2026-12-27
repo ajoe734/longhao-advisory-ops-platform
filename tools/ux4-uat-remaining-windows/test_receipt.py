@@ -878,6 +878,20 @@ class RemainingReceiptTests(unittest.TestCase):
                     entry["actual"] = "退款 1100 TWD · 可退餘額 100 TWD"
                 ro._validate_item(bad, {iid}, images, None, {})
 
+    def test_f01_rejects_a_single_return_or_focus_only_after_load(self) -> None:
+        images = {}
+        for mode in ("one_return", "late"):
+            bad = _make_item("F01", images, None)
+            if mode == "one_return":
+                bad["http_responses"] = [row for n, row in enumerate(bad["http_responses"]) if n not in (3, 4)
+                                         or row["role"] != "service-agent"]
+                for n, row in enumerate(bad["http_responses"], 1):
+                    row["sequence"] = n
+            else:
+                bad["assertions"] = [row for row in bad["assertions"] if row["check"] != "F01_focus_during_loading"]
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                ro._validate_item(bad, {"F01"}, images, None, {})
+
     def test_f17_requires_the_unaffected_service_to_remain_open(self) -> None:
         images = {}
         for mode in ("absent", "closed"):

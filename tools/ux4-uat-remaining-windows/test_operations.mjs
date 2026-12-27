@@ -119,6 +119,19 @@ test("runRemainingItems dispatches each selected ID once to the harness", async 
   assert.deepEqual(calls, [...SCOPES.kpi]);
 });
 
+test("stop after the first unhealthy page instead of attributing its failure to later IDs", async () => {
+  const called = [];
+  const session = {
+    selectedIds: ["F01", "F02", "F03"],
+    runItem(id) { called.push(id); },
+    assertHealthy() {
+      if (called.length) throw new Error("origin guard: fetch");
+    },
+  };
+  await assert.rejects(runRemainingItems(session), /origin guard: fetch/);
+  assert.deepEqual(called, ["F01"]);
+});
+
 test("findUnexpectedHttpErrors rejects all 5xx and unexpected 4xx while allowing expected 4xx", () => {
   assert.deepEqual(findUnexpectedHttpErrors([
     { method: "GET", path: "/api/v1/ok", status: 200 },
