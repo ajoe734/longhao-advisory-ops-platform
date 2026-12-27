@@ -1562,6 +1562,13 @@ def _width_results(raw_trace: bytes, case_id: str, *, result: str, reason: str |
     return entries
 
 
+def _reject_skip_marker(raw_trace: bytes, case_id: str, name: str) -> None:
+    """Apply receipt.py's skip rule to interrupted traces too; it returns BLOCKED before reaching that rule."""
+    trace = decode_strict_json(raw_trace)
+    require(not any(key in part for part in (trace, *trace["checks"]) for key in ("skip", "skipped")),
+            f"{case_id}: skip marker in {name}")
+
+
 def _import_width_results(folder: Path, meta: dict[str, Any], case_row: dict[str, Any]) -> list[dict[str, Any]] | None:
     if meta["kind"] != "screen":
         return None
@@ -1570,6 +1577,7 @@ def _import_width_results(folder: Path, meta: dict[str, Any], case_row: dict[str
     name = f"{meta['registered_probe']['__probe_meta__']['evidence_stem']}.json"
     raw = (folder / name).read_bytes()
     require(sha256_bytes(raw) == case_row["evidence"][name], f"{case_row['case_id']}: {name} changed after verification")
+    _reject_skip_marker(raw, case_row["case_id"], name)
     return _width_results(raw, case_row["case_id"], result=case_row["result"], reason=case_row["reason"])
 
 

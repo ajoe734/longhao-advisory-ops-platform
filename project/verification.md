@@ -68,7 +68,7 @@
 
 | 維度 | 狀態 | 具體說明 |
 | --- | --- | --- |
-| **工程交付（本卡 `UX5-UAT-DEV-24`）** | 待 Codex2 覆審與同版 CI | 已依 Codex2 首輪（`8ba0d149`）與第二輪（`d1f5b917`）退修逐項修復並更新 `tools/ux5-coverage-index/{build_index.py,test_index.py,README.md}`、`coverage-index.json` 與本節對照表；未修改 `runner`、`receipt.py`、CI 或產品程式 |
+| **工程交付（本卡 `UX5-UAT-DEV-24`）** | 待 Codex2 覆審與同版 CI | 已依 Codex2 首輪（`8ba0d149`）、第二輪（`d1f5b917`）與第三輪（`38b86c17`）退修逐項修復並更新 `tools/ux5-coverage-index/{build_index.py,test_index.py,README.md}`、`coverage-index.json` 與本節對照表；未修改 `runner`、`receipt.py`、CI 或產品程式 |
 | **合併狀態** | 尚未合併 | 候選分支 `claude/ux5-uat-dev-24`，接續 PR #662 的候選 `d1f5b917`（待覆審與同版完整 CI） |
 | **產品驗收（母卡 `UX5-UAT`）** | `NOT_RUN` | 29 筆匯入收據全數為 `coverage=PARTIAL`、`acceptance=NOT_RUN`；`operational_acceptance_sha=null`、`ux_v5_acceptance_report=null`、`parent_acceptance_granted=false`；母卡 23 項 `depends_on` 全部保留 |
 | **外部未接線與待核定政策** | `NOT_CONNECTED`／`TBD` | Pantheon、LegendFlow、Agora/Servant 仍為 `NOT_CONNECTED`（僅本地 adapter／合成替身）；公司獎金率、適合度門檻、會計稅率、抽樣與 AML 規則維持 `TBD` |
@@ -614,3 +614,14 @@
 | 真實 `BLOCKED` 原件 | DEV-23 run `51757558363` 的 `S20.1`，收據摘要 `d3db5dda…4a420`，與 console 相符 | 在暫存目錄單獨執行 build、verify、render 皆 exit 0：`BLOCKED`、`executed=0`、原因 `fixture shutdown failed` | 結果未寫入 `coverage-index.json`；該來源仍列於 §2 排除清單 | 不與 `51761435621` 拼接 |
 | 以 29 件真實原件重建索引 | `coverage-index.json`（SHA-256 `71adf8f9…48824`） | 各案例結果、計數與摘要未變；差異只有新增欄位、負例 profile 名稱、兩則未到達寬度的說明與產生時間。§1–§5 重新產生後逐字相同 | `--manifest ... --base-sha 423b9079…` 的 build、verify、render 皆 exit 0；`--structure-only` exit 0（`originals_verified=false`） | 全數仍為 `PARTIAL`／`NOT_RUN` |
 | 工具測試 | `tools/ux5-coverage-index/test_index.py` | 49 → 65 項 | `python3 -m pytest -p no:cacheprovider -q tools/ux5-coverage-index/test_index.py`：65 passed，0 failed，0 skipped，exit 0 | 同版 CI 與獨立審查結果以候選紀錄為準 |
+
+#### 8.2 Codex2 第三輪退修（`38b86c17`，PR #666）逐項對照
+
+第二輪的三項原觸發條件已由 Codex2 確認修復，本輪只處理新增的一項。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`38b86c17`）→ 修正版結果 | 測試與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `S15.2` 中斷的 trace 含略過標記時未遭拒絕 | 正式規則：`receipt.py::browser_evidence` 拒絕頂層或任一 `checks` 項目含 `skip`／`skipped`，但中斷分支先回 `BLOCKED`，未走到該檢查，`report` 又固定寫 `skipped=0`。修改：`build_index.py::_reject_skip_marker`，由 `_import_width_results` 在 trace 摘要核對相符後呼叫；`receipt.py` 未改 | 標記位置（頂層、中斷的 1280px、同輪的 1440px）× 兩個鍵共 6 例：舊版 build 均 exit 0；新版 build、verify、render 均 exit 2，訊息為 `S15.2: skip marker in revenue.json`，且不寫出索引。與正式規則相同，只要有該鍵就拒絕，值為 `false` 亦然 | `test_interrupted_revenue_with_skip_marker_is_rejected`，走 CLI 三種模式；修正前 6 failed，修正後 6 passed | 標記案例僅由合成收據覆蓋，未跑瀏覽器。`--structure-only` 不讀原件，無法發現此標記 |
+| 合法 `BLOCKED` 仍可匯入 | 同上 | 無標記的 `S15.2` 中斷、負例 `missing browser` 皆維持 build、verify、render exit 0 | `test_interrupted_revenue_keeps_evidence_without_credit`、`test_blocked_registered_probe_builds_verifies_and_renders` | 同上 |
+| 29 件真實原件 | `coverage-index.json`（SHA-256 `71adf8f9…48824`，本輪未改） | 新版 build、verify、render 皆 exit 0；重建結果與現有索引只差產生時間，故保留原檔 | `--manifest manifest-29.json --base-sha 423b9079…`，verify 另帶 `--index-sha256`；355 列、29 輪、2 版、`acceptance=false` | 全數仍為 `PARTIAL`／`NOT_RUN` |
+| 工具測試 | `tools/ux5-coverage-index/test_index.py` | 65 → 71 項 | `python3 -m pytest -p no:cacheprovider -q tools/ux5-coverage-index/test_index.py`：71 passed，0 failed，0 skipped，exit 0 | 同版 CI 與獨立審查結果以候選紀錄為準 |

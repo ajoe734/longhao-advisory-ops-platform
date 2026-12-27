@@ -1274,6 +1274,35 @@ def test_interrupted_revenue_keeps_evidence_without_credit(mini_repo, tmp_path):
             bi.validate_index(bad, repo_root=repo)
 
 
+@pytest.mark.parametrize("key", ["skip", "skipped"])
+@pytest.mark.parametrize("level", ["trace", "interrupted width", "other width"])
+def test_interrupted_revenue_with_skip_marker_is_rejected(mini_repo, tmp_path, monkeypatch, level, key):
+    repo, sha1 = mini_repo["repo"], mini_repo["sha1"]
+    entry = _interrupted_revenue(repo, tmp_path / "run", sha1)
+    path = tmp_path / "run/revenue.json"
+    trace = json.loads(path.read_text())
+    marked = {"trace": trace, "interrupted width": trace["checks"][0], "other width": trace["checks"][1]}[level]
+    marked[key] = level == "trace"  # the official rule rejects the key itself, even when it is false
+    _write_json(path, trace)
+    # receipt.py returns BLOCKED for the interruption before its own skip check, so the receipt is official.
+    entry = _resign(repo, entry, ["S15.2"], dict.fromkeys(receipt_mod.SETUP, 0) | {"revenue": 1})
+    manifest, out, saved = (tmp_path / name for name in ("manifest.json", "index.json", "saved.json"))
+    _write_json(manifest, {"receipts": [entry], "excluded_non_official_sources": []})
+    common = [sys.executable, str(BUILD_INDEX_PATH), "--repo-root", str(repo)]
+
+    # An index saved without the check is structurally valid, so only the original can expose the marker.
+    monkeypatch.setattr(bi, "_reject_skip_marker", lambda *_: None, raising=False)
+    _write_json(saved, bi.build_index([entry], repo_root=repo))
+    offline = subprocess.run([*common, "--structure-only", "--verify-index", str(saved)], capture_output=True, text=True)
+    assert offline.returncode == 0, offline.stderr
+
+    for mode, target in (("--output", out), ("--verify-index", saved), ("--render-markdown", saved)):
+        proc = subprocess.run([*common, "--manifest", str(manifest), mode, str(target)], capture_output=True, text=True)
+        assert proc.returncode == 2 and "S15.2: skip marker in revenue.json" in proc.stderr, f"{mode}: {proc.stderr}"
+        assert proc.stdout == ""
+    assert not out.exists()
+
+
 @pytest.mark.parametrize("selected", [["E2E-05"], ["E2E-05", "S16.2", "S21.2"]])
 def test_blocked_refund_case_with_and_without_its_screens(mini_repo, tmp_path, selected):
     repo, sha1 = mini_repo["repo"], mini_repo["sha1"]

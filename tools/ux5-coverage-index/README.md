@@ -122,7 +122,7 @@ pytest -p no:cacheprovider -q tools/ux5-coverage-index/test_index.py --tb=short
 - **案例 ID 與 ledger 完整性**：缺列（非 355 列）、重複列、重複 JSON key、重複 `selected`／`run_id`／`label`、截短 ID（如 `UX5-UC-01-A-N0`、`S00`、`E2E-0`）、簡寫 flow group（如 `UC-01-A`）、同名前綴混淆（如 `S01.10`、`S00.10`、`UX5-UC-01-A-E010`）及以檔名推斷覆蓋。
 - **版本與摘要綁定**：短 SHA、大寫 SHA、不存在 commit、`product_sha`／`tool_sha` 不符、`same_revision` 探測分離版本、`receipt_sha256` 或 `--index-sha256` 不符、PNG／`browser.json`／`effects-*.json` 被改寫、缺原件或 symlink。
 - **已儲存索引竄改與同輪錯掛**：`FAIL` 改 `PASS`、刪觀測同步減計數、`evidence_files` 改 64 個 0（`--manifest` 拒絕且離線不回 `valid=true`）、竄改 `by_product_sha` 桶欄位、竄改 `gap_summary` 或 `gap.responsible_tasks`、同輪跨案例互換或錯掛觀測、竄改 `source_ref`／`label`／`verifier`、把非預期失敗改標為預期負例、改寫 `width_results`，或為 `BLOCKED` 附上無關原件。
-- **略過與假 PASS**：任何 `skipped > 0`、`PASS` 但 `executed != 1`、瀏覽器 trace 含 `skip`/`skipped` 標記、偽造 `coverage="FULL"` 或 `acceptance="PASS"`。
+- **略過與假 PASS**：任何 `skipped > 0`、`PASS` 但 `executed != 1`、瀏覽器 trace 頂層或任一 `checks` 項目含 `skip`/`skipped` 鍵（不論值為何，含 `S15.2` 中斷的 `BLOCKED` 收據）、偽造 `coverage="FULL"` 或 `acceptance="PASS"`。
 - **非官方來源與混版拼接**：workflow 成功、pytest／Node 總測試數、預檢通過或非 `UX5-UAT/1` schema（例如 `UX5-Profile-Windows/1`）；對局部、負例、跨 `product_sha` 或跨 `run_id` 收據要求設定 `--operational-acceptance-sha` 一律拒絕。
 
 ## 重下載與重驗已索引之 CI 原件
