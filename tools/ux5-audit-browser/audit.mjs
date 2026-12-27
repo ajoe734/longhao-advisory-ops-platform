@@ -85,7 +85,7 @@ async function audit(page, trace, check, actors, followUp = false) {
     const { response, body } = await observe(page, origin + path, method, trigger, { check, autoRead });
     const req = response.request();
     const headers = await req.allHeaders();
-    assert.equal(headers.authorization, actors[actor].authorization);
+    assert.ok(headers.authorization === actors[actor].authorization, "unexpected command actor");
     if (response.status() !== status && typeof body.code === "string" && /^[A-Z_]{1,80}$/.test(body.code)) {
       check.code = body.code;
     }
@@ -215,16 +215,49 @@ async function audit(page, trace, check, actors, followUp = false) {
   await form(page, sampleButton).waitFor();
 }
 
+export function checkTarget(target, expected, width) {
+  const {actual, box, visible, viewport} = target;
+  assert.deepEqual(viewport, [width, 900]);
+  assert.ok(actual.includes(expected), expected);
+  assert.ok(visible, "target obscured");
+  assert.ok(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0 &&
+    box.x + box.width <= width && box.y + box.height <= 900, "target outside viewport");
+}
+
+function inspectTarget(el) {
+  const {x, y, width, height} = el.getBoundingClientRect();
+  const visible = el.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
+    [0.05, 0.5, 0.95].every(dx => [0.1, 0.5, 0.9].every(dy =>
+      el.contains(document.elementFromPoint(x + dx * width, y + dy * height))));
+  return {actual: el.innerText, box: {x, y, width, height}, visible, viewport: [innerWidth, innerHeight]};
+}
+
 async function capture(page, check, locator, expected) {
   await locator.waitFor();
-  await locator.evaluate(el => el.scrollIntoView({block:"center",behavior:"instant"}));
-  const actual = await locator.innerText();
-  assert.ok(actual.includes(expected), expected);
-  const box = await locator.boundingBox();
-  assert.ok(box && box.x >= 0 && box.y >= 0 && box.x+box.width <= check.width && box.y+box.height <= 900);
-  const file = check.width+"-"+check.shots.length+".png";
-  const bytes = await page.screenshot({path:join(output,file),animations:"disabled"});
-  check.shots.push({actual,box,file,sha256:createHash("sha256").update(bytes).digest("hex")});
+  await locator.evaluate(el => el.scrollIntoView({block: "center", behavior: "instant"}));
+  const target = await locator.evaluate(inspectTarget);
+  checkTarget(target, expected, check.width);
+  const file = check.width + "-" + check.shots.length + ".png";
+  const bytes = await page.screenshot({path: join(output, file), animations: "disabled"});
+  assert.deepEqual(await locator.evaluate(inspectTarget), target, "target changed during screenshot");
+  check.shots.push({...target, file, sha256: createHash("sha256").update(bytes).digest("hex")});
+}
+
+export function recordWrites(page, writes) {
+  const pending = new Map();
+  page.on("request", req => {
+    if (req.method() !== "POST") return;
+    const row = {url: req.url(), body: req.postData(), match: req.headers()["if-match"],
+      key: req.headers()["idempotency-key"]};
+    pending.set(req, row);
+    writes.push(row);
+  });
+  page.on("response", res => {
+    if (pending.has(res.request())) pending.get(res.request()).status = res.status();
+  });
+  page.on("requestfailed", req => {
+    if (pending.has(req)) pending.get(req).failure = req.failure()?.errorText;
+  });
 }
 
 async function main() {
@@ -241,15 +274,7 @@ async function main() {
       page.setDefaultTimeout(timeout);
       const check = {width,steps:[],writes:[],shots:[],id:"UC-20-A-E01"};
       trace.checks.push(check);
-      const writes = new Map();
-      page.on("request",req=>{
-        if(req.method()!=="POST") return;
-        const row={url:req.url(),body:req.postData(),match:req.headers()["if-match"],key:req.headers()["idempotency-key"]};
-        writes.set(req,row);
-        check.writes.push(row);
-      });
-      page.on("response",res=>{if(writes.has(res.request())) writes.get(res.request()).status=res.status()});
-      page.on("requestfailed",req=>{if(writes.has(req)) writes.get(req).failure=req.failure()?.errorText});
+      recordWrites(page, check.writes);
       await page.route("**/*",route=>{
         const req=route.request(), url=new URL(req.url());
         return url.origin===origin && (req.method()==="GET" || (req.method()==="POST" && url.pathname.startsWith(api)))
@@ -260,9 +285,17 @@ async function main() {
         check.result="passed";
       } catch(e) {
         check.result="failed";
-        check.error=e.stack;
+        check.error = e.stack;
+        check.category = e.code === "ERR_ASSERTION" ? "assertion" : "tool";
+
         console.error(check.stage,e.stack);
-        await page.screenshot({path:join(output,width+"-failure.png")}).catch(()=>{});
+        const file = width + "-failure.png";
+        try {
+          const bytes = await page.screenshot({path: join(output, file)});
+          check.failure = {file, sha256: createHash("sha256").update(bytes).digest("hex")};
+        } catch (error) {
+          check.captureError = error.message;
+        }
         process.exitCode=1;
       } finally {
         writeFileSync(join(output,"receipt.json"),JSON.stringify(trace,null,2));
