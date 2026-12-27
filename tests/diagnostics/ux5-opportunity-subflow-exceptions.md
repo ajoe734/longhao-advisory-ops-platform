@@ -1,6 +1,6 @@
 # UC-11 十八項例外的重現與修正對照
 
-UC-11-A 至 F 共 18 項例外，UX5-OPPORTUNITY 修正後 **CRM 負責的部分 14 項已符合**。其餘 4 項的缺口在其他模組，仍可重現：D-E03、F-E01、F-E02、F-E04。E-E03 另有一處會員端缺口。
+UC-11-A 至 F 共 18 項例外，UX5-OPPORTUNITY 修正後 含 SERVICE 合併後的年度改約，共 15 項符合。F-E01、F-E02、F-E04 仍有跨模組缺口。E-E03 另有一處會員端缺口。
 
 UX5-OPPORTUNITY-DEV-3 在 `0fe98c8ed090fa89f0d7fda04e8b879a8842a472` 重現原本的缺口，當時已符合 2 項、需修改 12 項、缺 4 項。原始重現步驟留在該提交的本檔。
 
@@ -13,7 +13,6 @@ UX5-OPPORTUNITY-DEV-3 在 `0fe98c8ed090fa89f0d7fda04e8b879a8842a472` 重現原�
 | F-E01 付款未知時可再次收款 | 同一張 24,000 元續約帳單收到 48,000 元，且沒有對帳差異 | `UX5-LEDGER` |
 | F-E04 不續約只能登記成終止 | 登記後保留已付期間。到期未跑排程時仍可讀到 active，沒有取消自動續訂的操作 | `UX5-SUBSCRIPTION` |
 | F-E02 付款事件宣告可重扣 | M14 事件固定寫 `retry_allowed: true`。CRM 待辦已改為待核定 | `UX5-LEDGER` |
-| D-E03 回顧改約沒有 HTTP 路由 | S14.1 無法記錄未回覆與改約，只能由程式呼叫 | `UX5-SERVICE` |
 | E-E03 會員端不能只撤回一次要求 | M01 沒有這個用途，只能由承辦業務登記撤回 | `UX5-PROFILE` |
 
 自動續訂也沒有設定命令，所以 `qa/test_ux_v5_opportunity.py` 的 F-N01 直接設定 M02 的 `auto_renew` 欄位。
@@ -34,7 +33,7 @@ UX5-OPPORTUNITY-DEV-3 在 `0fe98c8ed090fa89f0d7fda04e8b879a8842a472` 重現原�
 | C-E03 不提供必要資料 | 已符合 | 缺資料與評估不通過都顯示 `not_suitable`（`test_gap_c_e03_missing_data_is_reported_as_unsuitable`） | 評估過期得 `data_required`，列出項目與用途，有效後以同一事件重評。`not_suitable` 分開顯示，業務代送 KYC 仍得 403（`test_ok_c_e03_outdated_data_is_not_a_failed_assessment`） |
 | D-E01 到期日矛盾 | 已符合 | 直接派出續約案（`test_gap_d_e01_renewal_trusts_an_end_date_the_contract_contradicts`） | 得 `contract_dates_conflict` 並交契約營運，零機會。更正事件依正式日期重評（`test_ok_d_e01_a_contradicted_end_date_waits_for_contract_operations`）。已派案留下更正原因見 `tests/modules/crm/test_ux5_opportunity_flows.py::test_d_e01_a_correction_stays_on_the_case_it_changes` |
 | D-E02 不續約但仍在有效期 | 已符合 | 到期前 29 天又產生續約待辦（`test_gap_d_e02_declined_renewal_returns_as_a_renewal_to_do`） | 到期前 29、15、1 天掃描都沒有續約待辦，契約與權益不變（`test_ok_d_e02_a_declined_renewal_is_not_offered_again_this_period`）。同週期的新事件也不再派案，見 `qa/test_ux_v5_opportunity.py` 的 `test_d_step1_*` |
-| D-E03 回顧未約成 | **缺口仍在** | 未變更 | `test_gap_d_e03_annual_review_reschedule_has_no_published_route` |
+| D-E03 回顧未約成 | 已符合 | 舊版未公開年度回顧讀寫路由 | `test_ok_d_e03_unanswered_review_is_rescheduled_on_the_same_case` 以兩種來源順序讀寫原案，未回覆與改約都不計履約或成交 |
 | E-E01 要的是原方案權益 | 已符合 | 再賣一次同一服務（`test_gap_e_e01_a_right_already_held_is_sold_again`） | 得 `already_entitled`，帶原權益編號並交客服，零機會。不同服務仍可建案（`test_ok_e_e01_a_right_already_held_goes_to_service`） |
 | E-E02 客服錯分商機 | 已符合 | 無法更正，留在業務分母（`test_gap_e_e02_a_misfiled_case_cannot_be_reclassified`） | 主管更正後建立一件服務案，保存更正者與原因，分母為 0、錯分為 1。業務自行更正得 403（`test_ok_e_e02_a_misfiled_case_moves_to_service_and_leaves_the_denominator`） |
 | E-E03 客戶撤回要求 | 已符合，會員端缺口仍在 | 撤回得 422，案件與待辦維持開啟（`test_gap_e_e03_a_withdrawn_request_leaves_its_case_and_to_do_open`） | 撤回結束該案與待辦並保存時間，重複撤回不改首次時間。全客戶停止聯絡仍有效（`test_ok_e_e03_a_withdrawal_ends_that_request_and_keeps_its_time`）。M01 仍拒絕會員自行撤回（`test_gap_e_e03_the_member_cannot_withdraw_the_request_themselves`） |
@@ -46,13 +45,6 @@ UX5-OPPORTUNITY-DEV-3 在 `0fe98c8ed090fa89f0d7fda04e8b879a8842a472` 重現原�
 ## 其他模組待修內容
 
 路徑均省略 `/api/v1`。
-
-**D-E03**
-- 重現：檢查組合後 app 公開的 operationId。
-- 實際：`receive_annual_review_due`、`get_annual_review`、`update_annual_review` 都沒有 HTTP 路由，只能由程式呼叫。
-- 預期：S14.1 可查看原義務、記錄未回覆並改約。
-- 修改：`apps/api/src/modules/service_cases/http.py` 的 `ROUTES` 與公開契約，由 `UX5-SERVICE` 處理。
-- 回歸：經 HTTP 完成未回覆及改期，仍為同一案、同一義務，未完成前履約數為零。
 
 **E-E03（會員端）**
 - 重現：會員以 `requested_contact` 送出不同意。
@@ -90,11 +82,11 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: \
   python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
 ```
 
-共 19 個測試：14 個 `test_ok_*`，5 個 `test_gap_*`。候選 SHA 與實跑結果記在 PR。
+共 19 個測試函式。15 個 `test_ok_*` 含 D-E03 兩種順序，另有 4 個 `test_gap_*`。候選 SHA 與實跑結果記在 PR。
 
 ## 模擬範圍與未驗項目
 
 - 命令經組合後的 FastAPI app 與行程內 `TestClient` 送出，會員由合成 onboarding 建立有效契約。部分結果直接讀取記憶體 repository 核對。
-- 替換的只有上游訊號內容、方案容量讀數、M10 時鐘與外部供應者。篩選、去重、指派、掃描及結案都執行產品碼。
+- 替換的只有上游訊號內容、方案容量讀數、M10、M13 時鐘及顧問可約時段與外部供應者。篩選、去重、指派、掃描及結案都執行產品碼。
 - 系統沒有續約扣款命令，F-E01、F-E02 以財務作業員手開的下一期帳單代替。
 - 未驗 PostgreSQL、並行、跨程序重啟、真實金流與 LegendFlow。畫面操作由 `apps/admin/tests/source-opportunity.test.mjs` 驗證，不含真實瀏覽器版面。

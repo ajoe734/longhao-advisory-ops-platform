@@ -10,4 +10,4 @@
 | 分派的需求確認、再接洽、撤回、到期日更正與分類更正 | S11.2，以及 UC-11-D-E01、E-E02、E-E03 |
 | `crm.source_contact` | 每次聯絡各自留存 |
 
-本機只做語法解析，沒有在 PostgreSQL 執行，也沒有 production repository。合成環境使用記憶體或 SQLite adapter。
+在安裝 pgserver 的環境，從倉庫根目錄執行 `python3 tests/modules/crm/verify_opportunity_proposal.py`。單使用者 PostgreSQL 依序套用正式 migrations、合成 seed、M10 的兩份提案及本提案，驗證合法聯絡、禁止自審、資料欄位型別、暫緩期限與未來時間限制。此檢查沒有啟動監聽服務。合成 CRM 使用記憶體或 SQLite，尚未驗證正式 PostgreSQL repository、RLS 或併發。

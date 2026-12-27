@@ -1,6 +1,6 @@
 # UX5-OPPORTUNITY 差異表與驗收對照
 
-UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。四項例外的缺口在其他模組，仍列為未修好，見[例外對照](../../diagnostics/ux5-opportunity-subflow-exceptions.md)。候選 SHA、命令與實跑結果記在 PR。
+UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。付款、續訂控制和會員自行撤回仍有跨模組缺口，見[例外對照](../../diagnostics/ux5-opportunity-subflow-exceptions.md)。候選 SHA、命令與實跑結果記在 PR。
 
 「原判定」是修改前對照 UX4-CRM 的結果。已符合的功能沒有重寫。測試簡稱：
 
@@ -31,7 +31,7 @@ UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。四項例外的缺�
 | D1 需人工才產生 S05 | 需修改 | 核對正式到期日，自動續訂不派案。已續新約、明確終止或同週期有案不重建，事件接回原案 | 例外 `test_ok_d_e01_*`、`test_ok_d_e02_*`、QA `test_d_step1_*` |
 | D2 S06 只建履約義務 | 已符合 | UX5-OPPORTUNITY-DEV-2 已完成 | QA `test_d_n01` |
 | D3 同客戶查看兩條工作 | 需修改 | 機會頁顯示同客戶服務案 | 畫面 S11.2 第 2 項 |
-| D4 完成回顧 | 缺 | M13 沒有 HTTP 路由，由 `UX5-SERVICE` 處理 | 例外 `test_gap_d_e03_*` |
+| D4 完成回顧 | 缺 | SERVICE 已公開讀寫，未回覆可改約，真正完成另記履約 | 例外 `test_ok_d_e03_*`、年度 `test_original_schedule` |
 | D5 續約提案或原價保留 | 已符合 | 拒絕續約不影響回顧與契約 | QA `test_d_n01` |
 | E1 保存請求並辨識目的 | 已符合 | S07 事件本身就是客戶對該服務的要求，視為需求已確認（見下方 F5） | v4 QA `test_source_scopes_*` |
 | E2 只依本次要求聯絡 | 需修改 | S07 的依據只適用同一服務 | 流程 `test_a_e01_attendance_*` |
@@ -184,7 +184,7 @@ UC-11-E 的入口條件是「收到客戶主動詢問服務／費用／升級」
 - M18 續約率只把 `duplicate_open_opportunity` 認作重播。同週期結案後再收到事件時，該權益仍顯示「判定衝突，無法比較」，與 `206f42d1` 相同。決策現在直接帶原案編號，M18 可據此合併，修改位置是 `apps/api/src/modules/analytics/module_facts.py` 的 `_renewal_replay`，不在本卡範圍。
 - 固定報價送出後的 S13.2 工作頁由 `UX5-PRICING` 接續，本卡只記錄已提出。
 - 畫面測試在 jsdom 執行，沒有版面。1440×900 的 Chromium 與 Edge 畫面須由 Windows 驗收環境補跑。
-- 持久化為提案 SQL，只通過語法檢查，沒有在 PostgreSQL 執行。
+- 持久化仍為提案 SQL。單使用者 PostgreSQL 的套用與限制驗證見末節。
 - `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 待合併後以合併版取證。
 
 ## PR #567 交接後的核對
@@ -279,3 +279,17 @@ probe=$(mktemp -d)/test_annual_probe.py
 sed -e "s|Path(__file__).resolve().parents\[2\]|Path.cwd() / 'tests'|" -e 's/if item.worklist == "renewal" else item/if item.worklist == "renewal" and item.status in {"open", "assigned", "snoozed"} else item/' tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py >"$probe"
 python3 -m pytest -q --tb=short --rootdir=. "$probe"
 ```
+
+## PR #619 接續驗證（2026-12-27）
+
+開發共同基點為 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`（SERVICE #575）。`f21fe666ea3096b09b6b7f67ff6623531ff8d6b0` 保留 `c1650baaa459c31ee078fee04195b404d9f201fb` 並合入該基點。以 `git diff --stat 2aa55ba7...56ab4e08` 核對本卡 52 個檔案。從同步點到 `56ab4e085686dae9b4763f8ae27de0fccfea14b9` 的新增修正限 13 檔。analytics 檔案沿用舊分支內容，本輪唯讀。公開 API、事件和既有 migration 都沒有在同步後變更。
+
+沿用「重跑方式」的 PYTHONPATH，設定 `LONGHAO_DECISION_SQLITE_PATH=:memory:`。下表前三列是前次留下的完整結果，原程序退出碼與執行當下的工作樹快照未保存，列出相應程式提交供重跑。未把不完整的輸出算作通過。
+
+| 驗證 | 程式與最小重現 | 實測與限制 |
+|---|---|---|
+| D1–D5 兩種次序 | `8f482c51` 的 `test_ux5_crm_annual_lifecycle.py::generate.replay` 保留完整 effects 比對。先明確核對唯一提醒的狀態，只對尚未派案的 open 提醒增加預期版本。 | 前節原版 4 errors。修正後 `python3 -m pytest -q --tb=short tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py` 8 passed。 |
+| F1–F5、G1–G3 命令層與 D/F | `32bd9877` 的 `test_f_finance_hold_prevents_reconfirmation_after_complaint` 重現申訴解除後仍可寫聯絡。先前另有已續約還能聯絡的過時預期。`e6c6b964` 的 `_skip_renewal_reminder`、`RenewalFacts.offer_blocker` 與聯絡前檢查涵蓋未知、失敗、已續、已登記終止和留存需求。 | `python3 -m pytest -q --tb=short tests/modules/crm -k 'not test_opportunity_screens'` 190 passed、1 deselected。畫面另跑。付款未決只交財會，M10 不發起收款。 |
+| PG | `252b7278`，`python3 tests/modules/crm/verify_opportunity_proposal.py` | 10 個 migrations、seed、3 個提案及 probe 全部 PASS。無正式 CRM PG repository 或隔離驗收。 |
+| A、F2、F3、G1 | `a48e21f01a2b779a05712e698ab42a2f958bc9e3`，`python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py -k cross_source_decline` | 退出 0，2 passed、25 deselected。拒絕前的活動接回舊案，翌日新活動有實際通話才等冷卻，期滿只開一案並追溯原案，原版本不變。七天是合成政策。 |
+| D-E03 | SERVICE 已在 `service_cases/http.py` 公開 GET/POST `/service-cases/{case_id}/annual-review`，舊診斷仍要求兩者不存在。`ebd5c3802a81798b872df947e12c525778c5909e`，`python3 -m pytest -q --tb=short tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k d_e03` | 退出 0，2 passed、18 deselected。合成顧問時段、時鐘、送達回執。正式 HTTP 排約、未回覆、改期與讀回，義務、週期、原到期日及財務不變，未新增履約或成交。 |
