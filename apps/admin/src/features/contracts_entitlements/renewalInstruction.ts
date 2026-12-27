@@ -62,6 +62,15 @@ export function canRecord(contract: Contract, period: RenewalPeriod, decision: R
     && (decision === "authorized" ? period.canAuthorize && !period.autoRenew : period.decision !== "declined");
 }
 
+export function renewalBillingLabel(contract: Contract) {
+  if (contract.service_selections.length !== 1) return null;
+  switch (contract.service_selections[0]?.billing_interval) {
+    case "month": return "月繳";
+    case "year": return "年繳";
+    default: return null;
+  }
+}
+
 // The amendment copies the complete selection from the second GET. Verify
 // that it still represents the single service the operator reviewed.
 export function matchesManualRenewal(shown: Contract, fresh: Contract) {
@@ -70,7 +79,7 @@ export function matchesManualRenewal(shown: Contract, fresh: Contract) {
   const [original] = shown.service_selections;
   const [terms] = fresh.service_selections;
   return !!previous && !!current && !!original && !!terms
-    && shown.service_selections.length === 1 && fresh.service_selections.length === 1
+    && renewalBillingLabel(shown) !== null && fresh.service_selections.length === 1
     && !fresh.terminated_at && !fresh.termination_effective_at
     && shown.state === fresh.state && shown.package_version_id === fresh.package_version_id
     && previous.contract_service_id === current.contract_service_id

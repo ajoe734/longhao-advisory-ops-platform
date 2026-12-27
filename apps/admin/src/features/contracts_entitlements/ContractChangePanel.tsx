@@ -3,7 +3,7 @@ import { taipeiTime } from "../../shell/runtime";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import type { Progress } from "../subscriptions/api";
 import { refundDisplay } from "../subscriptions/refund";
-import { canRecord, evidenceUuid, latestServices, renewalPeriod, type RenewalPeriod } from "./renewalInstruction";
+import { canRecord, evidenceUuid, latestServices, renewalBillingLabel, renewalPeriod, type RenewalPeriod } from "./renewalInstruction";
 import type { Contract, Entitlement, RenewalInstruction, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
@@ -97,7 +97,8 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   const waiting = services.filter(row => Date.parse(row.service_period_start) > Date.now() && ["locked", "eligible"].includes(row.status));
   const difference = start && current ? periodDifference(current.service_period_end, start) : 0;
   const duration = Math.abs(difference) < 0.1 ? "不到 0.1 天" : Math.abs(difference).toFixed(1) + " 天";
-  const canContinue = !!current && !cutoff;
+  const billing = renewalBillingLabel(contract);
+  const canContinue = !!current && !cutoff && !!billing;
   const period = renewalPeriod(contract);
   const hasInstructions = isAllowed(contract.allowed_actions, "record_renewal_instruction")
     || services.some(row => typeof row.auto_renew === "boolean");
@@ -107,7 +108,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   const validAmount = /^-?(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/.test(amount.trim());
   const consentRequired = priceChanged || declined;
   const invalidConsent = !!consent.trim() && !evidenceUuid.test(consent.trim());
-  const canRenew = isAllowed(contract.allowed_actions, "create_contract_amendment") && canContinue && terms.length === 1
+  const canRenew = isAllowed(contract.allowed_actions, "create_contract_amendment") && canContinue
     && !busy && !!start && difference === 0 && validAmount && !invalidConsent && (!consentRequired || !!consent.trim());
   const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract") && !busy
     && !!requestedAt && !!effectiveAt && !!reason.trim() && evidenceUuid.test(evidence.trim());
@@ -146,11 +147,16 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
 
     {relation === "parallel" && <p>並行增購或替換由客戶在網站提出新申辦，並獨立確認價金與期間。新約未成立或客戶不同意時，本契約不變。</p>}
 
-    {relation === "renewal" && <form onSubmit={event => {
+    {relation === "renewal" && !billing && <p role="status">
+      {terms.length === 1 && terms[0]?.billing_interval === "one_time"
+        ? "一次性服務無法直接續約。"
+        : "僅可直接續約單項月繳或年繳服務。"}如需另購，請客戶在網站提出新申辦。
+    </p>}
+    {relation === "renewal" && billing && <form onSubmit={event => {
       event.preventDefault();
       if (canRenew) onRenew({ effectiveAt: start, amount: amount.trim(), consentId: consent.trim() });
     }}>
-      {current && <p>{cutoff ? "原約定期間至" : "目前期間至"} {taipeiTime(current.service_period_end)}；固定費用 {price ? `${price} ${current.untaxed_service_amount.currency}` : "多項服務，請分別由新申辦處理"}</p>}
+      {current && <p>{cutoff ? "原約定期間至" : "目前期間至"} {taipeiTime(current.service_period_end)}；{billing}固定費用 {price} {current.untaxed_service_amount.currency}</p>}
       <label>新期間起始（臺北時間）
         <input type="datetime-local" disabled={busy} required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
       <button type="button" disabled={!canContinue || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>

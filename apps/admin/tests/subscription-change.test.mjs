@@ -1790,3 +1790,25 @@ for (const [name, update] of [
   assert.deepEqual(ui.confirms, []);
   assert.deepEqual(ui.posts, []);
 });
+
+for (const interval of ["one_time", "month", "year"]) {
+  test("S04.3 renewal billing interval " + interval, async t => {
+    const selection = { ...contract.service_selections[0], billing_interval: interval };
+    const ui = openContract(t, { value: { service_selections: [selection] }, routes: {
+      ["POST " + contractUrl + "/amendments"]: () => problem(422, "validation_error"),
+    } });
+    await until(() => drawer(ui).includes("MODEL_SIGNAL"), "loaded rights");
+    if (ui.button("接續目前期間")) (await prepareChange(ui, "renewal")).click();
+    if (interval === "one_time") {
+      await until(() => ui.confirms.length || drawer(ui).includes("一次性服務"), "renewal decision");
+      assert.deepEqual(ui.confirms, []);
+      assert.deepEqual(ui.posts, []);
+      assert.equal(ui.button("確認變更"), undefined);
+      assert.ok(!(await prepareChange(ui, "termination")).disabled);
+    } else {
+      await until(() => ui.posts.length === 1, "renewal sent");
+      assert.deepEqual(ui.posts[0].body.service_selections, [selection]);
+      assert.match(ui.confirms[0], interval === "month" ? /月繳/ : /年繳/);
+    }
+  });
+}

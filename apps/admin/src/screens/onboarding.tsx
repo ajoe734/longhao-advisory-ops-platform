@@ -4,7 +4,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, ReceiptContext, RegistrationQueue, RegistrationReviewPanel, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
-import { canRecord, matchesManualRenewal, matchesPeriod, renewalPeriod } from "../features/contracts_entitlements/renewalInstruction";
+import { canRecord, matchesManualRenewal, matchesPeriod, renewalBillingLabel, renewalPeriod } from "../features/contracts_entitlements/renewalInstruction";
 import type { RenewalInstruction, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
 import { canReadRefund } from "../features/subscriptions/refund";
@@ -636,7 +636,7 @@ function ContractCase({ id, fetcher, actor, operator, linkRefund }: { id: string
             + "，保留已付期間權益，不終止契約" })) return;
       } else if (!confirmImpact({ subject: `契約 ${id}`, version: value.version, effective: request.effectiveAt,
         amount: termination ? (request.refundEvaluationRequired ? "待財會評估" : "依原通知不新增退款評估")
-          : `${request.amount} ${terms.quoted_price.currency}`,
+          : `${renewalBillingLabel(value)} ${request.amount} ${terms.quoted_price.currency}`,
         consequence: termination ? "於生效時間終止此契約的服務，其他契約不受影響" : "新增接續期間；目前期間與其他契約不變" })) return;
 
       const body = instruction ? request : termination ? {
