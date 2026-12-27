@@ -1,5 +1,7 @@
 # UX5-MEMBER-DEV-10｜UC-09 與 UC-10 六條子流程逐案行為驗證
 
+> 目前結果見文末 DEV-13 接續兩輪退修後的離線差異表。前文保留各輪當時結果。
+
 接回 [UX5-MEMBER](../../../project/ux-v5-workpackets/UX5-MEMBER.md) 第 4 節。規格另據 [S09_1.txt](../../../docs/ux-v5/text/S09_1.txt)、[S09_2.txt](../../../docs/ux-v5/text/S09_2.txt)、[S10_1.txt](../../../docs/ux-v5/text/S10_1.txt) 與 [S10_2.txt](../../../docs/ux-v5/text/S10_2.txt)。第二輪交審，退修項目見「退修處理」。母卡、原候選與外部驗收都沒有變動。
 
 **結果：二十案都有實際測試，17 案由本卡新增，3 案引用既有測試，這些測試全數通過。對照設計，2 案已符合，18 案仍有產品缺口。缺口共 23 項，其中 7 項需修改、16 項為缺，以 strict xfail 重現，不算通過。**
@@ -272,3 +274,88 @@ DEV-11 修正 G5 後，第一列改為 19 通過、23 xfail、0 略過，退出�
   - `check_contract_generator_parity.py`：**PASS**；`validate_contracts.py`：**PASS**（14 modules, 334 operations, 647 schemas, 76 events, 605 positive, 612 negative）
   - `node --test`：**142 passed, 0 failed, 0 skipped**；`tsc --noEmit`：**PASS**
   - 仍維持 VM 限制（禁止 Playwright／dev server／Docker Compose），實機 1440×900 繁中瀏覽器截圖保留於母卡 `UX5-MEMBER`；所有外部 provider 皆為合成 adapter，不代表供應商契約通過。
+
+## DEV-13 接續兩輪退修後的離線差異表
+
+以 [重建紀錄](../../../database/proposals/ux-v5/member/complete-flow-verification.md) 的組裝環境為準。下表從整批測試按名稱對照，列內命令供單獨複驗，重用的情境只算一次。N01 至 N05 表示同一正常情境內的步驟。通過只涵蓋結果欄的本機斷言。外部工作站、客戶網站、真實提供者、正式研究和四張實機截圖均未驗收。
+
+```bash
+flow(){ python -m pytest -q tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py -k "$1"; }
+```
+
+| 步驟或例外 | 工作包操作 | 複驗命令 | 組裝結果與界線 |
+|---|---|---|---|
+| UC-09-A N01 | 開啟專屬服務啟用案，核對契約範圍 | `flow "uc09_a_n01 or uc09_a_n01_gap_the_contract_operator_sees_the_activation_status"` | 通過 · 啟用案顯示契約狀態 |
+| UC-09-A N02 | 確認資料本人歸屬、目的、時點及必要限制 | `flow "uc09_a_n01 or uc09_a_n01_gap_an_external_reference_belongs_to_one_member"` | 通過 · 本人映射受限，拒絕錯戶 |
+| UC-09-A N03 | 按「確認資料並申請參照」 | `flow "uc09_a_n01 or uc09_a_e02_gap_an_external_reference_request_can_be_traced"` | 通過 · 申請有追蹤碼，未知只查原件 |
+| UC-09-A N04 | 確認專業負責人與可用資料範圍 | `flow "uc09_a_n01 or uc09_a_n01_gap_an_external_reference_belongs_to_one_member"` | 通過 · 既有參照不可跨會員重用 |
+| UC-09-A N05 | 啟用專屬 Decision Event 接收並顯示運作中 | `flow "uc09_a_n01 or uc09_a_n01_gap_the_contract_operator_sees_the_activation_status"` | 通過 · 可收決策，未替代專業簽署 |
+| UC-09-A E01 | 缺有效資料授權 | `flow "uc09_a_e01 or uc09_a_e01_gap_a_member_can_decline_and_the_choice_is_kept"` | 通過 · 無授權不啟用，可保留拒絕 |
+| UC-09-A E02 | 外部已建立但回執遺失 | `flow "uc09_a_e02 or uc09_a_e02_gap_an_external_reference_request_can_be_traced"` | 通過 · 遺失回執查原請求，不再建立 |
+| UC-09-B N01 | 標明過期／矛盾資料及受影響建議 | `flow "uc09_b_n01 or uc09_b_n01_gap_staff_see_which_source_expired_and_when"` | 通過 · 顯示過期來源與時點 |
+| UC-09-B N02 | 確認哪些建議依賴該資料，必要時暫停 | `flow "uc09_b_n01 or uc09_b_n01_gap_the_advisor_still_sees_the_restricted_workspace"` | 通過 · 受限仍可見，停用私人建議 |
+| UC-09-B N03 | 依來源請客戶網站更新或資訊修復 | `flow "uc09_b_n01 or uc09_b_n01_gap_staff_can_ask_the_member_to_update_the_data"` | 通過 · 可提出更新請求，未連客戶網站 |
+| UC-09-B N04 | 核對新來源時點、部位及限制 | `flow "uc09_b_n01 or uc09_b_e01_gap_contradicting_sources_hold_new_advice"` | 通過 · 並列矛盾快照，阻擋新決策 |
+| UC-09-B N05 | 重新驗有效契約及授權後恢復新決策接收 | `flow "uc09_b_n01 or uc09_b_n01_gap_affected_decisions_are_marked_without_an_action"` | 通過 · 恢復只收新決策，舊件不補送 |
+| UC-09-B E01 | 來源與客戶回報持續不一致 | `flow "uc09_b_e01 or uc09_b_e01_gap_contradicting_sources_hold_new_advice"` | 通過 · 不以另一來源靜默取代 |
+| UC-09-B E02 | 資料已更新但授權失效 | `flow "uc09_b_e02 or uc09_b_e02_gap_staff_see_fresh_data_that_may_not_be_used"` | 通過 · 新資料無授權仍限制使用 |
+| UC-09-C N01 | 接收有效撤回／終止事件並定位範圍 | `flow "uc09_c_n01 or uc09_c_n01_gap_the_contract_side_is_asked_about_the_remaining_service"` | 通過 · 撤回進契約覆核 |
+| UC-09-C N02 | 確認停止新取得、使用及新決策的影響 | `flow "uc09_c_n01 or uc09_b_n01_gap_the_advisor_still_sees_the_restricted_workspace"` | 通過 · 受限使用，保留查核證據 |
+| UC-09-C N03 | 停止受影響新資料使用／專屬事件處理 | `flow "uc09_c_n01 or uc09_b_n01_gap_affected_decisions_are_marked_without_an_action"` | 通過 · 私人事件停用，其他權益分離 |
+| UC-09-C N04 | 判斷剩餘服務可否履行及是否需變更契約 | `flow "uc09_c_n01 or uc09_c_n01_gap_the_contract_side_is_asked_about_the_remaining_service"` | 通過 · 剩餘服務送契約端評估，未代作決定 |
+| UC-09-C N05 | 日後若客戶重新授權，驗新授權、資料及服務條件 | `flow "uc09_c_n01 or uc09_b_e02_gap_staff_see_fresh_data_that_may_not_be_used"` | 通過 · 重驗條件，不倒填授權 |
+| UC-09-C E01 | 收到刪除全部歷史要求 | `flow "uc09_c_e01 or uc09_c_e01_gap_a_deletion_request_reaches_the_responsible_role"` | 通過 · 刪除交責任角色，未物理抹除 |
+| UC-09-C E02 | 重新授權但契約已終止 | `flow "uc09_c_e02 or uc09_c_n01_gap_the_contract_side_is_asked_about_the_remaining_service"` | 通過 · 終止後只重新授權仍不啟用 |
+| UC-10-A N01 | 核對會員映射、資料快照與決策內容 | `flow "uc10_a_n01 or uc10_a_n01_gap_the_analyst_sees_the_member_snapshot_behind_the_decision"` | 通過 · 可核對決策原快照 |
+| UC-10-A N02 | 比對共通研究與會員條件 | `flow "uc10_a_n01 or uc10_a_e01_gap_the_analyst_sees_why_the_research_does_not_fit"` | 通過 · 可見不適用原因，研究正式接合待母卡 |
+| UC-10-A N03 | 原稿可直接確認，或退回補充／自行下載外部編修 | `flow "uc10_a_n01 or uc10_a_e01_gap_the_analyst_sees_why_the_research_does_not_fit"` | 通過 · 覆核及不適用阻擋可測，外部編修回傳未驗收 |
+| UC-10-A N04 | 確認具體建議與研究範圍，交 UC-07 簽署 | `flow "uc10_a_n01 or uc10_a_n01_gap_the_analyst_sees_the_member_snapshot_behind_the_decision"` | 通過 · 具體版簽署後才交付 |
+| UC-10-A N05 | 共通報告可讀且必要私人附件就緒後，交 UC-08 只發本人 | `flow "uc10_a_n01 or uc10_b_n01_gap_a_published_advice_can_be_answered_by_its_member"` | 通過 · 私人建議限本人 |
+| UC-10-A E01 | 舊共通研究方向或假設不再適用 | `flow "uc10_a_e01 or uc10_a_e01_gap_the_analyst_sees_why_the_research_does_not_fit"` | 通過 · 不適用研究不得引用 |
+| UC-10-A E02 | 確認後、送出前客戶資料重大改變 | `flow "uc10_a_e02 or uc09_b_n01_gap_affected_decisions_are_marked_without_an_action"` | 通過 · 資料變動暫停舊件 |
+| UC-10-B N01 | 驗證唯一會員權益與私人連結可用性 | `flow "uc10_b_n01 or uc10_b_n01_gap_a_published_advice_can_be_answered_by_its_member"` | 通過 · 錯戶不可用私人交付 |
+| UC-10-B N02 | 交付並保留 accepted／delivered／read 回執 | `flow "uc10_b_n01 or uc10_b_n01_gap_the_advisor_sees_the_delivery_stages"` | 通過 · 交付階段與已讀各自記錄 |
+| UC-10-B N03 | 查看會員是否自願回報採納或不採納 | `flow "uc10_b_n01 or uc10_b_n01_gap_a_published_advice_can_be_answered_by_its_member"` | 通過 · 本人採納獨立於成交 |
+| UC-10-B N04 | 有本人授權成交資料時核對實際執行 | `flow "uc10_b_n01 or uc10_b_e03_gap_a_verified_source_is_connected"` | 通過 · 注入可信來源才可驗證 |
+| UC-10-B N05 | 有明確專業問題時建立服務後續 | `flow "uc10_b_n01 or uc10_b_n01_gap_the_advisor_can_open_a_follow_up"` | 通過 · 有明確需求才開案 |
+| UC-10-B E01 | 私人連結誤指他人或權限失敗 | `flow "uc10_b_e01 or uc10_b_n01_gap_a_published_advice_can_be_answered_by_its_member"` | 通過 · 錯誤對象攔截 |
+| UC-10-B E02 | 送達但未讀 | `flow "uc10_b_e02 or uc10_b_n01_gap_the_advisor_sees_the_delivery_stages"` | 通過 · 未讀不重送 |
+| UC-10-B E03 | 客戶表示已下單但無證據 | `flow "uc10_b_e03 or uc10_b_e03_gap_a_verified_source_is_connected"` | 通過 · 自述不補造成交 |
+| UC-10-C N01 | 核對本人資料來源、完整期間與使用目的 | `flow "uc10_c_n01 or uc10_c_n01_gap_commercial_analysis_has_its_own_consent_and_entry"` | 通過 · 驗用途，缺成本不推算總報酬 |
+| UC-10-C N02 | 檢視實際損益／報酬口徑與建議採納時點 | `flow "uc10_c_n01 or uc10_c_n01_gap_the_result_shows_a_return_beside_the_model_and_pool"` | 通過 · 實績、模型及池分開 |
+| UC-10-C N03 | 對重複成交、撤銷、成本缺漏提出差異 | `flow "uc10_c_n01 or uc10_c_n01_gap_staff_can_report_a_data_discrepancy"` | 通過 · 差異可提報，保留原始證據 |
+| UC-10-C N04 | 新資料驗證後重算受影響期間並標示重算 | `flow "uc10_c_n01 or uc10_c_e03_gap_the_original_figure_stays_beside_the_corrected_one"` | 通過 · 更正版與原版並存 |
+| UC-10-C N05 | 僅在資料利用目的涵蓋時引用可信的服務價值指標 | `flow "uc10_c_n01 or uc10_c_n01_gap_commercial_analysis_has_its_own_consent_and_entry"` | 通過 · 限商業授權，未接正式報價 |
+| UC-10-C E01 | 沒有完整交易成本／入出金 | `flow "uc10_c_e01 or uc10_c_n01_gap_the_result_shows_a_return_beside_the_model_and_pool"` | 通過 · 缺成本保留局部結果 |
+| UC-10-C E02 | 授權目的只含服務、未涵蓋商業分析 | `flow "uc10_c_e02 or uc10_c_n01_gap_commercial_analysis_has_its_own_consent_and_entry"` | 通過 · 服務授權不開放商業分析 |
+| UC-10-C E03 | 資料更正導致先前獲利變虧損 | `flow "uc10_c_e03 or uc10_c_e03_gap_the_original_figure_stays_beside_the_corrected_one"` | 通過 · 獲利轉虧仍可查原版 |
+
+### G1 至 G23 複驗
+
+與 [兩種儲存同一狀態表](test_ux5_member_postgres_store.py) 的 `test_round3_matrix` 交叉核對。狀態表涵蓋 17 組命令或查詢，每組列有期望狀態與禁止副作用。跨模組 HTTP 情境另由 Portfolio 驗證。未接合欄的預期失敗仍是共用檔缺口。組裝後不使用 xfail，也不傳 --runxfail。
+
+| 缺口 | 複驗命令 | 未接合 | 組裝 |
+|---|---|---|---|
+| G1 | `flow uc09_a_n01_gap_the_contract_operator_sees_the_activation_status` | 通過 | 通過 |
+| G2 | `flow uc09_a_n01_gap_an_external_reference_belongs_to_one_member` | 通過 | 通過 |
+| G3 | `flow uc09_a_e01_gap_a_member_can_decline_and_the_choice_is_kept` | 通過 | 通過 |
+| G4 | `flow uc09_b_n01_gap_the_advisor_still_sees_the_restricted_workspace` | 通過 | 通過 |
+| G5 | `flow uc09_b_n01_gap_staff_see_which_source_expired_and_when` | 通過 | 通過 |
+| G6 | `flow uc09_b_n01_gap_staff_can_ask_the_member_to_update_the_data` | 通過 | 通過 |
+| G7 | `flow uc09_b_n01_gap_affected_decisions_are_marked_without_an_action` | 預期失敗 | 通過（兩例） |
+| G8 | `flow uc09_b_e01_gap_contradicting_sources_hold_new_advice` | 通過 | 通過 |
+| G9 | `flow uc09_c_n01_gap_the_contract_side_is_asked_about_the_remaining_service` | 預期失敗 | 通過 |
+| G10 | `flow uc09_c_e01_gap_a_deletion_request_reaches_the_responsible_role` | 預期失敗 | 通過 |
+| G11 | `flow uc10_a_e01_gap_the_analyst_sees_why_the_research_does_not_fit` | 預期失敗 | 通過 |
+| G12 | `flow uc10_b_n01_gap_a_published_advice_can_be_answered_by_its_member` | 預期失敗 | 通過 |
+| G13 | `flow uc10_b_n01_gap_the_advisor_sees_the_delivery_stages` | 預期失敗 | 通過 |
+| G14 | `flow uc10_b_n01_gap_the_advisor_can_open_a_follow_up` | 預期失敗 | 通過 |
+| G15 | `flow uc10_b_e03_gap_a_verified_source_is_connected` | 預期失敗 | 通過 |
+| G16 | `flow uc10_c_n01_gap_commercial_analysis_has_its_own_consent_and_entry` | 通過 | 通過 |
+| G17 | `flow uc10_c_n01_gap_the_result_shows_a_return_beside_the_model_and_pool` | 通過 | 通過 |
+| G18 | `flow uc10_c_n01_gap_staff_can_report_a_data_discrepancy` | 通過 | 通過 |
+| G19 | `flow uc10_c_e03_gap_the_original_figure_stays_beside_the_corrected_one` | 通過 | 通過 |
+| G20 | `flow uc09_and_uc10_gap_the_dedicated_service_has_its_own_measures` | 預期失敗 | 通過 |
+| G21 | `flow uc09_a_e02_gap_an_external_reference_request_can_be_traced` | 通過 | 通過 |
+| G22 | `flow uc09_b_e02_gap_staff_see_fresh_data_that_may_not_be_used` | 通過 | 通過 |
+| G23 | `flow uc10_a_n01_gap_the_analyst_sees_the_member_snapshot_behind_the_decision` | 預期失敗 | 通過 |
