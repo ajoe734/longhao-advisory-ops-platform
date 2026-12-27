@@ -512,18 +512,20 @@ test("S11.2 lets only a supervisor correct a misfiled case and links the service
   assert.ok(!form());
 });
 
-test("S11.2 shows the paid attempt and stops offers while activation is pending", async t => {
-  const server = await backend(t);
-  const customer = await server.control("member", "standard");
-  await server.control("renewal_window");
-  const row = (await server.generate("S05")).find(item => item.customer_id === customer);
-  assert.equal(row.reason, "assigned");
-  const payment = await server.control("pay_renewal");
-  const seller = await isSeller(server, `/crm/opportunities/${row.opportunity_id}/source-case`);
-  const ui = await open(t, server, seller, `/crm/opportunities/${row.opportunity_id}`);
-  await ui.see(/續約已付款，請契約營運追查原權益同步案件/);
-  await ui.see(new RegExp(`原付款 ${payment}`));
-  assert.doesNotMatch(ui.document.body.textContent, /更新付款資料/);
-  assert.ok(!ui.region("聯絡結果"));
-  assert.ok(ui.button("提出固定報價").disabled);
-});
+for (const partial of [false, true]) {
+  test(`S11.2 stops offers and shows the ${partial ? "failed attempt on a partial invoice" : "paid attempt while activation is pending"}`, async t => {
+    const server = await backend(t);
+    const customer = await server.control("member", "standard");
+    await server.control("renewal_window");
+    const row = (await server.generate("S05")).find(item => item.customer_id === customer);
+    assert.equal(row.reason, "assigned");
+    const payment = await server.control("pay_renewal", partial ? "12000.00" : "24000.00");
+    const seller = await isSeller(server, `/crm/opportunities/${row.opportunity_id}/source-case`);
+    const ui = await open(t, server, seller, `/crm/opportunities/${row.opportunity_id}`);
+    await ui.see(partial ? /續約款項未收足/ : /續約已付款，請契約營運追查原權益同步案件/);
+    await ui.see(new RegExp(`原付款 ${payment}`));
+    assert.doesNotMatch(ui.document.body.textContent, partial ? /續約已付款|已收款/ : /更新付款資料/);
+    assert.ok(!ui.region("聯絡結果"));
+    assert.ok(ui.button("提出固定報價").disabled);
+  });
+}

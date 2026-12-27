@@ -279,7 +279,12 @@ class SyntheticSourceInputs:
                                 and line.contract_service_id in (entitlement.contract_service_id, *extensions)
                                 and line.service_period_start == entitlement.valid_until.date()
                                 for line in invoice.lines)):
-                    rows.append((payment.created_at, payment.id, payment.status))
+                    # M14 may accept multiple payments on one invoice. Never
+                    # pool amounts across invoices or equate an instalment with settlement.
+                    status = payment.status
+                    if status == "paid" and invoice.paid_amount < invoice.total_amount:
+                        status = "partial"
+                    rows.append((payment.created_at, payment.id, status))
             return sorted(rows)
 
         rows = self._read("M14", payments) or []
@@ -297,7 +302,9 @@ class SyntheticSourceInputs:
                                     activation_missing=(entitlement.valid_until <= at < extensions[period_id]
                                                         and period_id not in active))
         paid_rows = [row for row in rows if row[2] == "paid"]
-        latest = (paid_rows or rows)[-1] if rows else None
+        failed_rows = [row for row in rows if row[2] == "failed"]
+        # For an outstanding balance, finance needs the failed attempt if one exists.
+        latest = (paid_rows or failed_rows or rows)[-1] if rows else None
         status = "settled" if paid_rows else "failed" if rows else "none"
         return RenewalFacts(entitlement.valid_until, mode, status, latest[1] if latest else None, successor, stopping)
 

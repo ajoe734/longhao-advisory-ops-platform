@@ -19,7 +19,7 @@ export const labels: Record<string, string> = {
   non_renewal_registered: "已登記終止，停止續約提案，原服務依契約履行至生效日",
   contract_dates_conflict: "到期日與正式契約不一致", automatic_renewal: "正常自動續訂，不派業務",
   paid_pending_activation: "續約已付款，請契約營運追查原權益同步案件，勿再聯絡報價或收款",
-  payment_result_unknown: "原付款結果待查，不可再次收款", payment_obstacle: "原付款未成立，先排除付款障礙",
+  payment_result_unknown: "原付款結果待查，不可再次收款", payment_obstacle: "續約款項未收足，先排除付款障礙",
   already_entitled: "原方案已包含此服務", capacity_insufficient: "服務容量已滿，可候補", capacity_unknown: "無法確認服務容量",
   contact_cooldown: "聯絡冷卻期內", annual_reference_mismatch: "引用的年度回顧不符", capacity_available: "目前有服務容量，不需候補",
   annual_review_received: "已交服務案處理年度回顧", annual_review_pending: "年度回顧交接待確認",
@@ -78,7 +78,7 @@ const handlers: Record<string, string> = {
 };
 export const handler = (value: string | null) => value === null ? "不需處理" : handlers[value] ?? value;
 export const serviceNames: Record<string, string> = { online: "線上研究訂閱", standard: "標準顧問方案", guided: "親帶顧問方案" };
-export const paymentLabels: Record<string, string> = { none: "沒有續約付款", unknown: "原付款結果待查", failed: "原付款未成立", settled: "已收款" };
+export const paymentLabels: Record<string, string> = { none: "沒有續約付款", unknown: "原付款結果待查", failed: "續約款項未收足", settled: "已收款" };
 
 export const label = (value: string) => labels[value] ?? value;
 export const time = (value: string) => new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });

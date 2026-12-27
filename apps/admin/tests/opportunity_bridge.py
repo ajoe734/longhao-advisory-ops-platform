@@ -45,14 +45,14 @@ class Controls:
         self.contract, rights = originals(self.s, self.enrolled)
         at(self.s, ends_at(rights) - timedelta(days=20))
 
-    def pay_renewal(self):
+    def pay_renewal(self, amount="24000.00"):
         from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import payment_intent, payment_result, renewal_invoice
 
         invoice = renewal_invoice(self.s, self.enrolled, self.contract)
-        paid, failed = [payment_intent(self.s, self.enrolled, invoice) for _ in range(2)]
-        payment_result(self.s, paid, "paid")
-        payment_result(self.s, failed, "failed")
-        return paid["id"]
+        paid, failed = [payment_intent(self.s, self.enrolled, invoice, amount) for _ in range(2)]
+        payment_result(self.s, paid, "paid", amount)
+        payment_result(self.s, failed, "failed", amount)
+        return paid["id"] if amount == "24000.00" else failed["id"]
 
     def reassess(self, *levels):
         """The suitability reviewer assesses that member for these services."""
