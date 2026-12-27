@@ -39,7 +39,7 @@ UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。付款、續訂控�
 | E4 釐清需求與可承接服務 | 需修改 | 已持有同一服務者交客服。會員要求的服務須先有有效評估才能報價 | 例外 `test_ok_e_e01_*`、QA `test_e_step4_*` |
 | E5 報價或結束查詢 | 需修改 | 可記答覆、撤回時間與分類更正 | QA `test_e_n01`、例外 `test_ok_e_e02_*`、`test_ok_e_e03_*` |
 | F1 辨識正常自助續約 | 缺 | 得 `automatic_renewal`，零機會、零待辦 | QA `test_f_n01` |
-| F2 異常連到原契約與付款 | 缺 | 未決先交財會。無未決時成功優先於失敗，保留成功付款編號。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
+| F2 異常連到原契約與付款 | 缺 | 固定事件依目前付款及權益重評，聯絡限制不擋異常處理。未決先交財會。指定續期收據或同張帳單收足才算付清，保留成功編號。未收足交財會，有失敗優先保留失敗原筆，否則保留部分收款原筆。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_j1_*`、`test_j2_*`、`test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
 | F3 排除付款或交付障礙 | 需修改 | 待辦改為查原付款，標明政策待核定 | 流程 `test_f_e02_*` |
 | F4 分清障礙與不續約意向 | 缺 | 未付款且符合條件時，明示不滿或取消才可建留存機會。已付款則交客服處理原問題，不能再銷售 | 流程 `test_f_only_a_renewal_*` |
 | F5 可履行固定方案 | 已符合 | — | v4 QA `test_verified_conversion_*` |
@@ -336,3 +336,10 @@ python3 -m pytest -q --tb=short --rootdir=. "$probe"
 | --- | --- | --- |
 | J1 延續 H1，期末前 20 日先掃 S05，再收款，期初後一小時仍無下一期 | ux_sources._pending → SourceDecision.activation_due 只接受上次已付且原因為自動或已續，固定事件仍顯示 none。缺同意也漏評。新 ID 對照能交契約營運。相同原因又會略過付款更新。 | 原事件按 M14 付款與 M02 續期現況重評。無須新事件或銷售同意，不變時不重寫。正常不派案，未決與失敗交財會，已付未開通交契約營運，恢復後已續。 |
 | J2 帳單 24,000 只收 12,000，另筆失敗或無另筆 | synthetic_sources.renewal 讀到 paid 就回 settled，誤交契約營運。 | 保留未決優先、原服務期與帳單篩選。按 M14 同張帳單累收判斷，未收足交財會，保留失敗或部分付款原筆。M02 指定續期收據由 subscriptions.renewed_periods_paid 核對全額。 |
+
+測試環境為 `export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:`。以 TestClient 走正式 HTTP、合成會員與付款提供者，M02 自動續訂旗標用 fixture 設定。J1 的後繼契約用 follow_on 合成，G3 另走同契約修約、付款與 M02 tick。J2 沿用 API 既有 failed 表示續約整體未收足，partial 只在讀取 M14 時內部使用。S11 的文字依整體餘額說明，不宣稱單筆部分付款失敗。沒有更動 M14 帳、扣款方式、API 列舉、事件、權限或資料庫，無需遷移。
+
+| 項目與版本 | 驗證及結果 |
+| --- | --- |
+| 9fd28bfb 僅新增測試，產品為 5b142ea7 | `python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py -k 'j1 or j2'` 退出 1，10 failed、2 passed、35 deselected。J1 三種結果均無新增決策，來源移除後清單仍為 automatic_renewal，缺同意者跨期無決策。J2 三種未收足情形誤判 paid_pending_activation，合計付清及未決對照通過。 |
+| J1 3aa8f16e22bb6657277a8791b7c81198cb64c792 | `python3 -m pytest -q --tb=short -x qa/test_ux_v5_opportunity.py -k 'j1 or f_n01'` 退出 0，8 passed、39 deselected。ux_sources._renewal_changed 讀現況，生成時比對 SourceDecision.renewal_snapshot，保留同原因不同付款的更新與原事件歷程。 |
