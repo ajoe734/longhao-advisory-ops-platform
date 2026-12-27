@@ -6,6 +6,8 @@ import test from "node:test";
 import {
   checkDraftIsolation,
   closedPolicyScopes,
+  withF17Hold,
+  provePolicyReturn,
   materialUseProof,
   submitMaterialUse,
   EXECUTION_ORDER,
@@ -101,6 +103,7 @@ test("EXECUTION_ORDER preserves all 89 IDs and critical mutation ordering invari
   assert.ok(pos("receipts") < pos("X2"));
   assert.ok(pos("flow-private") < pos("X2"));
   assert.ok(pos("X2") < pos("X6"));
+  assert.ok(pos("X2") < pos("F17") && pos("F17") < pos("X6"));
   assert.equal(EXECUTION_ORDER.at(-1), "X6");
 });
 
@@ -619,16 +622,17 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByR
 test("X5 requires the stale review 412 and the workbench notice, before checking the draft", async t => {
   const uploadDir = mkdtempSync(join(tmpdir(), "ux4-x5-"));
   t.after(() => rmSync(uploadDir, { recursive: true, force: true }));
-  async function run({ status = 412, notice = "版次已更新，請重新核對後送出。", published = false, missing = "" } = {}) {
+  async function run({ status = 412, notice = "版次已更新，請重新核對後送出。", published = false, missing = "", freeze = "" } = {}) {
     const path = "/api/v1/review-cases/draft";
     const response = (url, body, method = "GET", code = 200) => ({ responses: [{ url, body, method, status: code }] });
-    let version = 0, reviews = 0;
+    let version = 0, reviews = 0, versionsOpen = false;
+    const v2 = { id: "v2", report_id: "report", version_number: 2, version: 2, allowed_actions: [] };
     const { ctx, item } = makeFakeCtx("X5", {
       records: { draft: "draft", model: { publication: "pub-1", delivery: "delivery-1" } },
       routeHandler(event, { route, target }) {
         if (event === "visit") {
           if (route === "/reviews/draft") return { ...response(path, { version: 1 }), text: "draft 已記錄 v1 的退回修訂。 發布範圍待整合驗證，此版可編修及覆核。" };
-          if (route === "/report-versions/v2/sign") return response("/api/v1/report-versions/v2", { allowed_actions: [] });
+          if (route === "/report-versions/v2/sign") return response("/api/v1/report-versions/v2", v2);
           if (route === "/publications/synthetic-id") {
             const versionId = published ? "v2" : "signed";
             return { ...response("/api/v1/publications", { items: [{ id: "pub-1", report_version_id: versionId }] }),
@@ -638,11 +642,21 @@ test("X5 requires the stale review 412 and the workbench notice, before checking
             items: [{ id: "delivery-1", publication_id: "pub-1" }],
           }), text: "交付 delivery-1" };
         }
+        if (target === "role:button:查看所有報告版本") {
+          versionsOpen = true;
+          const row = { ...v2 };
+          if (freeze === "wrong id") row.id = "another";
+          if (freeze === "wrong revision") row.version++;
+          if (freeze === "allowed") row.allowed_actions = ["freeze_report_version"];
+          return response("/api/v1/reports/report/versions", { items: [
+            { id: "v1", report_id: "report", version_number: 1 }, row,
+          ] });
+        }
         if (target?.endsWith(">>summary")) return {};
         if (target === "reload") return response(path + "/research-workbench", { report: {} });
         if (target.endsWith(":上傳並建立新版本")) {
           const id = "v" + ++version;
-          const body = { report: { current_version_id: id }, versions: [{ id, version_number: version, version }] };
+          const body = { report: { id: "report", current_version_id: id }, versions: [{ id, version_number: version, version }] };
           if (missing === id + "_current") delete body.report.current_version_id;
           if (missing === id + "_number") delete body.versions[0].version_number;
           if (missing === id + "_revision") delete body.versions[0].version;
@@ -656,6 +670,16 @@ test("X5 requires the stale review 412 and the workbench notice, before checking
       cellText: (sel, text) => sel.startsWith("section.research-workbench > p[role='status']") ? notice :
         sel.startsWith("text:") && text.includes(sel.slice(5)) ? sel.slice(5) : text,
       control(loc, sel) {
+        if (sel.includes("aria-current") && sel.endsWith(">>strong")) {
+          loc.innerText = async () => freeze === "wrong row" ? "v1" : "v2";
+        }
+        if (sel === "role:button:凍結此版本") {
+          // The sign screen never renders this action. The two version rows do.
+          loc.count = async () => versionsOpen && freeze !== "absent" ? 1 : 0;
+          loc.waitFor = async () => assert.ok(versionsOpen && freeze !== "absent", "missing current freeze button");
+          loc.innerText = async () => "凍結此版本";
+          loc.isDisabled = async () => freeze !== "enabled";
+        }
         loc.setInputFiles = async () => {};
         loc.check = async () => {};
         if (sel.includes("[role='alert']")) loc.waitFor = async () => assert.fail("412 reload does not set ReviewForm.error");
@@ -670,6 +694,11 @@ test("X5 requires the stale review 412 and the workbench notice, before checking
     return item;
   }
   const item = await run();
+  for (const freeze of ["enabled", "absent", "wrong row", "wrong id", "wrong revision", "allowed"]) {
+    await assert.rejects(run({ freeze }), /[Xx]5|missing current freeze button/, freeze);
+  }
+  assert.equal(item.original_ids.report_id, "report");
+  assert.ok(item.http_responses.some(r => r.method === "GET" && r.path === "/api/v1/reports/report/versions"));
   assert.equal(item.assertions.find(x => x.check === "x5_stale_review_412_visible").actual, "版次已更新，請重新核對後送出。");
   assert.equal(item.original_ids.v2_version_id, "v2");
   await assert.rejects(run({ status: 201 }), /POST .*review/);
@@ -1651,4 +1680,72 @@ test("UC-18 reuses evidence via the form and reads M's application/problem+json 
   assert.deepEqual(await submitMaterialUse(ctx, "example", 409), body);
   assert.equal(clicked, true);
   assert.equal(fields["textarea[name='evidence']"], "合成使用回執證據");
+});
+
+test("F17 only holds the model grant while its own evidence is collected", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "policy-test-"));
+  const file = join(dir, ".f17-model-hold");
+  try {
+    const read = () => readFileSync(file, "utf8");
+    assert.throws(read, { code: "ENOENT" });
+    assert.equal(await withF17Hold(dir, async () => read()), "F17");
+    assert.throws(read, { code: "ENOENT" });
+    await assert.rejects(withF17Hold(dir, async () => {
+      assert.equal(read(), "F17");
+      await assert.rejects(withF17Hold(dir, async () => {}), { code: "EEXIST" });
+      throw new Error("interrupted policy read");
+    }), /interrupted policy read/);
+    assert.throws(read, { code: "ENOENT" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("F17 binds the visible returned decision and creator to the same model disclosure", async () => {
+  const policy = {
+    state: "returned", revision: 1, revision_sha256: "a".repeat(64), created_by: "maker",
+    decision: { decision: "return", actor_id: "checker", at: "2026-12-27T00:00:00Z" },
+  };
+  const text = { summary: "v1 · 退回補正 · 提案人 maker", record: "退修 · 2026-12-27T00:00:00Z · checker\n合成覆核決定" };
+  const visible = value => ({ waitFor: async () => {}, innerText: async () => value });
+  const box = {
+    evaluate: async fn => fn({ open: true }),
+    getByText: needle => visible(needle),
+    locator: selector => {
+      if (selector === ":scope > summary") return visible(text.summary);
+      assert.equal(selector, ":scope > p");
+      return { filter: ({ hasText }) => {
+        assert.match(text.record, hasText);
+        return visible(text.record);
+      } };
+    },
+  };
+  let count = 2;
+  const panel = { locator: () => ({ filter: ({ has }) => {
+    assert.equal(has, policy.revision_sha256);
+    return { first: () => box, last: () => box, count: async () => count };
+  } }) };
+  const ctx = {
+    item: { original_ids: {} }, check: (name, ok) => assert.ok(ok, name),
+    page: {
+      getByRole: (_, opts) => opts.name, getByText: value => value,
+      locator: () => ({ filter: ({ has }) => {
+        assert.equal(has, "模型組合訊號訂閱");
+        return { last: () => panel };
+      } }),
+    },
+  };
+  const run = () => provePolicyReturn(ctx, policy);
+  await run();
+  assert.equal(ctx.item.original_ids.policy_checker, "checker");
+  count = 3;
+  await assert.rejects(run, /one document/);
+  count = 2;
+  text.record += " · checker";
+  text.record = text.record.replace("checker", "checker-2");
+  await assert.rejects(run, /F17_checker/);
+  text.summary = text.summary.replace("v1", "v10");
+  await assert.rejects(run, /F17_maker/);
+  policy.decision.actor_id = policy.created_by;
+  await assert.rejects(run, /unequal|strictly unequal/);
 });

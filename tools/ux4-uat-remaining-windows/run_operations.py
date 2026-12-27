@@ -1318,7 +1318,7 @@ def _build_item_contracts(
         "F14": ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_inbound_visible", "F14_response_draft", "F14_handoff_visible"),
         "F15": ("F15_visible", "F15_journal_visible", "forms_corrected_preview_receipt"),
         "F16": ("aml_restricted_heading", "F16_payment", "F16_supervisor_case", "sales_neutral_panel", "F16_no_attachments"),
-        "F17": ("F17_policy_heading", "F17_policy_tbd", "F17_reviewed_policy"),
+        "F17": ("F17_policy_heading", "F17_policy_tbd", "F17_reviewed_policy", "F17_maker", "F17_checker"),
         "F18": ("audit_plans_heading", "F18_event", "F18_paper", "F18_report", "F18_reviewed_report"),
         "F19": ("F19_visible", "F19_person", "F19_approved", "F19_change"),
         "F20": ("F20_original", "F20_query_receipt", "F20_handoff_receipt", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
@@ -1347,7 +1347,8 @@ def _build_item_contracts(
         "F14": ("evidence_id", "source_id", "response_draft_id", "draft_version", "after_note_version", "support_case_id", "complaint_id", "before_version", "case_version"),
         "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "invoice_version", "refund_version", "preview_sha256", "invoice_line_id", "recognition_id"),
         "F16": ("referred_payment_id", "aml_case_id", "aml_version", "neutral_export_sha256"),
-        "F17": ("material_id", "policy_version", "policy_revision_sha256", "material_version", "use_id"),
+        "F17": ("material_id", "policy_version", "policy_revision_sha256", "material_version", "use_id",
+                "policy_revision", "policy_maker", "policy_checker", "policy_returned_at"),
         "F18": ("audit_plan_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256"),
         "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id"),
         "F20": ("before_version", "after_query_version", "unknown_delivery", "recovery_version"),
@@ -1406,15 +1407,17 @@ def _build_item_contracts(
         _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions$", (201,), if_match_from_id_key="reupload_version", bind_id_key="review_case_id", role="analyst", body_fields={"filename": "x5-v2.md"}, body_id_keys={"base_version_id": "v1_version_id"}),
         _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (412,), expected=True, if_match_from_id_key="returned_revision", bind_id_keys=("review_case_id", "v1_version_id"), role="analyst-reviewer", body_fields={"review_type": "professional", "disposition": "approve"}),
         _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="v2_version_id", role="analyst"),
+        _rule("GET", r"^/api/v1/reports/([^/]+)/versions$", (200,), bind_id_key="report_id", role="analyst"),
         _rule("GET", r"^/api/v1/publications$", (200,), role="service-agent"),
         _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
     ]
     contracts["X5"]["required_dom_checks"] = (
         "x5_draft_visible", "x5_v1_returned_visible", "x5_stale_review_412_visible",
+        "x5_current_version", "x5_freeze_label",
         "x5_scope_pending_visible", "x5_control_publication", "x5_control_delivery", "x5_draft_cannot_freeze", "x5_zero_publication_for_draft", "x5_zero_delivery_for_draft",
     )
     contracts["X5"]["required_original_id_keys"] = (
-        "review_case_id", "v1_version_id", "v2_version_id", "publication_id", "delivery_id",
+        "review_case_id", "report_id", "v1_version_id", "v2_version_id", "publication_id", "delivery_id",
         "v1_version_number", "v2_version_number", "review_version", "upload_version", "v1_revision", "returned_revision", "reupload_version",
     )
     contracts["X6"]["required_roles"] = {"compliance-reviewer", "analyst-reviewer"}
@@ -2268,6 +2271,8 @@ EXACT_DOM_FIELDS = {
     "F09_sales_plan_visible": "1200.00 TWD／月",
     "x5_v1_returned_visible": "已記錄 v1 的退回修訂。",
     "x5_scope_pending_visible": "發布範圍待整合驗證，此版可編修及覆核。",
+    "x5_current_version": "v2",
+    "x5_freeze_label": "凍結此版本",
     "uc18_returned_state": "最新版 v1 · 退回補正 · 目前可用版 無",
     "uc18_v2_submitted": "最新版 v2 · 待法遵覆核 · 目前可用版 無",
     "uc20_finding_returned": "UX4 合成缺失項目 · 中 · 退回補正",
@@ -2407,6 +2412,13 @@ def _validate_business_dom_values(
         require_contains("F16_supervisor_case", str(original_ids["aml_case_id"]))
     elif item_id == "F17":
         require_exact_str("F17_reviewed_policy", str(original_ids["policy_revision_sha256"]))
+        maker, checker = original_ids["policy_maker"], original_ids["policy_checker"]
+        revision, at = original_ids["policy_revision"], original_ids["policy_returned_at"]
+        require(type(revision) is int and revision > 0, "F17: invalid policy revision")
+        require(all(isinstance(s, str) and s and s == " ".join(s.split()) for s in (maker, checker, at))
+                and maker != checker, "F17: independent return required")
+        require_exact_str("F17_maker", f"v{revision} · 退回補正 · 提案人 {maker}")
+        require_exact_str("F17_checker", f"退修 · {at} · {checker}")
     elif item_id == "F18":
         require_contains("F18_event", str(original_ids["event_id"]))
         for name in ("F18_report", "F18_reviewed_report"):
@@ -3519,6 +3531,69 @@ def format_reconciliation_markdown(report: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def prepare_policy_fixture(client, marker: Path):
+    """Populate a returned policy in the same synthetic workbench, before Edge starts."""
+    from qa import test_ux_v4_compliance as compliance
+
+    runtime = client.app.state.runtime
+    require(runtime.config.environment == "test" and runtime.config.synthetic_providers,
+            "F17 needs the synthetic test host")
+    authority = runtime.service_capabilities._authority
+    require(type(authority) is compliance.CompanyAuthorityFixture and not marker.exists(),
+            "F17 requires a fresh, synthetic authority")
+    scope = compliance.MODEL_SIGNAL_SUBSCRIPTION
+    selector = {"service_scope": scope, "document": "disclosure"}
+    maker = compliance.REVIEWER
+
+    def revision(board):
+        line, = [item for item in board["lines"] if all(item[k] == v for k, v in selector.items())]
+        return line["versions"]
+
+    current = compliance.read(client, "/policies", maker)
+    require(current.status_code == 200 and not revision(current.json()), "unexpected F17 policy history")
+    proposal = dict(selector, change_summary="合成模型揭露待補正", applicability="僅供驗收",
+                    system_impact="揭露修訂，未開放新服務", filing_note="合成退回，尚未送件", filing_receipt_asset_id=None,
+                    document_asset_id=compliance.asset(client, "F17 合成揭露文件", maker)["asset_id"],
+                    training_asset_id=compliance.asset(client, "F17 合成訓練文件", maker)["asset_id"])
+    created = compliance.write(client, "/policies/versions", proposal, maker, version=current.json()["version"])
+    require(created.status_code == 201, "F17 synthetic submission failed")
+    submitted, = revision(created.json())
+    reviewed = compliance.decision(client, "/policies/decisions", submitted, created.json()["version"],
+                                   "return", compliance.SUPERVISOR, **selector)
+    require(reviewed.status_code == 200, "F17 synthetic decision failed")
+    returned, = revision(reviewed.json())
+    require(returned["state"] == "returned" and returned["decision"]["actor_id"] != returned["created_by"]
+            and returned["revision_sha256"] == submitted["revision_sha256"], "F17 independent return missing")
+
+    # Only the external synthetic approval source changes for this case.
+    # The production gate, policy handlers and UI evaluate their usual inputs.
+    original = authority.current
+
+    def current_approval(tenant_id, capability):
+        row = original(tenant_id, capability)
+        if capability == scope and marker.is_file():
+            return None
+        return row
+
+    authority.current = current_approval
+
+
+def serve_policy_scenario():
+    """Finish setup writes before the pinned extension seeds the unknown deliveries."""
+    from unittest.mock import patch
+    import manual_scenarios
+    import run_windows
+
+    original = manual_scenarios.extend
+
+    def extend(seeder, records):
+        prepare_policy_fixture(seeder.client, Path.cwd() / ".f17-model-hold")
+        original(seeder, records)
+
+    with patch.object(manual_scenarios, "extend", extend):
+        return run_windows.serve_fixture("manual")
+
+
 def _load_pinned_modules(tool_root: Path):
     tool_windows = tool_root.resolve() / "tests/e2e/ux4_uat/windows"
     require(tool_windows.is_dir(), f"pinned tool windows dir not found: {tool_windows}")
@@ -3727,8 +3802,8 @@ def collect(
                     str(python_exe),
                     "-B",
                     "-c",
-                    "from run_windows import serve_fixture; import sys; serve_fixture(sys.argv[1])",
-                    "manual",
+                    "import runpy, sys; runpy.run_path(sys.argv[1])['serve_policy_scenario']()",
+                    str(Path(__file__).resolve()),
                 ],
                 cwd=repo,
                 env=env,

@@ -164,6 +164,8 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F13_sources": 6,
         **{"F13_rows_" + key: 1 for key in ro.CUSTOMER_TABS},
         "F17_reviewed_policy": str(original_ids.get("policy_revision_sha256")),
+        "F17_maker": f"v{original_ids.get('policy_revision')} · 退回補正 · 提案人 {original_ids.get('policy_maker')}",
+        "F17_checker": f"退修 · {original_ids.get('policy_returned_at')} · {original_ids.get('policy_checker')}",
         "F19_person": f"人員 ID {original_ids.get('staff_id')}・版本 {original_ids.get('people_version')}",
         "F06_consent": str(original_ids.get("consent_evidence_id"))[:8],
         "F06_claimed": str(original_ids.get("owner_id"))[:8] + "…",
@@ -351,7 +353,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "UC-18.recovered":
         original_ids.update(version=6, approved_revision_sha256="b" * 64)
     elif item_id == "F17":
-        original_ids.update(material_version=6)
+        original_ids.update(material_version=6, policy_revision=1, policy_maker="maker", policy_checker="checker",
+                            policy_returned_at="2026-12-27T00:00:00Z")
     elif item_id == "UC-19.exception":
         original_ids.update(people_version=6, signing_block="PEOPLE_INSTRUMENT_CONFLICT")
     elif item_id == "UC-21.return":
@@ -828,6 +831,26 @@ class RemainingReceiptTests(unittest.TestCase):
                     row.update(expected=expected, actual=impostor)
                     ro._validate_item(item, {iid}, images, None, {})
 
+    def test_x5_cannot_claim_a_disabled_freeze_button_on_the_sign_screen(self) -> None:
+        iid = "X5"
+        images = {}
+        item = _make_item(iid, images, None)
+        self.assertEqual(ro._validate_item(item, {iid}, images, None, {}), (iid, "passed"))
+        for label in ("sign_only", "other_report", "missing_version", "missing_button"):
+            bad = deepcopy(item)
+            if label == "sign_only":
+                calls = bad["http_responses"]
+                calls[:] = [call for call in calls if not call["path"].startswith("/api/v1/reports/")]
+                for seq, call in enumerate(calls, 1):
+                    call["sequence"] = seq
+            elif label == "other_report":
+                bad["original_ids"]["report_id"] = "00000000-0000-4000-8000-000000000098"
+            else:
+                check = "x5_current_version" if label == "missing_version" else "x5_freeze_label"
+                bad["assertions"] = [row for row in bad["assertions"] if row["check"] != check]
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                ro._validate_item(bad, {iid}, images, None, {})
+
     def test_x5_and_forms_require_real_visible_values_and_ordered_previews(self) -> None:
         for iid in ("X5", "forms"):
             images = {}
@@ -854,6 +877,27 @@ class RemainingReceiptTests(unittest.TestCase):
                     entry = next(r for r in bad["assertions"] if r["check"] == "forms_corrected_preview_receipt")
                     entry["actual"] = "退款 1100 TWD · 可退餘額 100 TWD"
                 ro._validate_item(bad, {iid}, images, None, {})
+
+    def test_f17_requires_both_people_on_the_returned_revision(self) -> None:
+        images = {}
+        good = _make_item("F17", images, None)
+        validate = lambda item: ro._validate_item(item, {"F17"}, images, None, {})
+        self.assertEqual(validate(good), ("F17", "passed"))
+        for mode in ("self", "maker", "checker", "decision", "revision", "missing"):
+            bad = deepcopy(good)
+            rows = {v["check"]: v for v in bad["assertions"]}
+            if mode == "self":
+                bad["original_ids"]["policy_checker"] = "maker"
+            if mode == "missing":
+                bad["assertions"].remove(rows["F17_maker"])
+            else:
+                row = rows["F17_maker" if mode in ("maker", "revision") else "F17_checker"]
+                prev, new = {"self": ("checker", "maker"), "decision": ("退修", "核准"),
+                             "maker": ("maker", "maker-2"), "checker": ("checker", "checker-2"),
+                             "revision": ("v1", "v10")}[mode]
+                row["actual"] = row["expected"] = row["expected"].replace(prev, new)
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                validate(bad)
 
     def test_uc18_rejects_a_heading_without_replay_and_unrelated_policy_tabs(self) -> None:
         for iid in ("UC-18.exception", "UC-18.recovered"):

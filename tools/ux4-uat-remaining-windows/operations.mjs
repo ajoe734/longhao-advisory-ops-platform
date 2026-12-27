@@ -222,13 +222,14 @@ assert.equal(SCOPES["remaining-all"].length, 89, "expected 89 remaining product 
 // 2) UC-21 recovery (entry/normal/exception) -> F20 -> UC-21.recovered (BEFORE any non-recovery POST triggers world.tick())
 // 3) UC-15 reconciliation (UC-15.return performs POST /resolution)
 // 4) UC-16 refund lifecycle -> UC-21.return (inspects finance.pending) -> F15 -> X8
-// 5) UC-18 compliance (return before normal) -> F17
+// 5) UC-18 compliance (return before normal)
 // 6) UC-20 audit -> F18
 // 7) UC-19 people -> F19
 // 8) UC-17 AML referral & clearance (AFTER all delivery checks!) -> F16 -> flow-control -> X9
 // 9) X10 (S01 v2 rule draft/sim/approve)
 // 10) flow-private (BEFORE X2 revokes member-b authorization!) -> X2
-// 11) X6 (VERY LAST: live compliance grant revocation during lookup)
+// 11) F17 after all operations requiring both synthetic company grants
+// 12) X6 (VERY LAST: live compliance grant revocation during lookup)
 export const EXECUTION_ORDER = Object.freeze([
   ...KPI_IDS,
   "midnight",
@@ -244,13 +245,14 @@ export const EXECUTION_ORDER = Object.freeze([
   "keyboard",
   "UC-15.entry", "UC-15.normal", "UC-15.exception", "UC-15.return", "UC-15.recovered", "F08",
   "UC-16.entry", "UC-16.normal", "UC-16.exception", "UC-16.return", "UC-21.return", "UC-16.recovered", "F15", "X8",
-  "UC-18.entry", "UC-18.return", "UC-18.exception", "UC-18.normal", "UC-18.recovered", "F17",
+  "UC-18.entry", "UC-18.return", "UC-18.exception", "UC-18.normal", "UC-18.recovered",
   "UC-20.entry", "UC-20.normal", "UC-20.exception", "UC-20.return", "UC-20.recovered", "F18",
   "UC-19.entry", "UC-19.normal", "UC-19.exception", "UC-19.return", "UC-19.recovered", "F19",
   "UC-17.entry", "UC-17.normal", "UC-17.exception", "UC-17.return", "UC-17.recovered", "F16", "flow-control", "X9",
   "X10",
   "flow-private",
   "X2",
+  "F17",
   "X6",
 ]);
 assert.equal(EXECUTION_ORDER.length, 89, "EXECUTION_ORDER must have 89 items");
@@ -1784,6 +1786,38 @@ export function verifyNeutralExport(rows, content) {
 }
 
 // Company gates are separate from the TBD status on each document line.
+export async function provePolicyReturn(ctx, policy) {
+  const decision = policy.decision;
+  assert.ok(policy.state === "returned" && decision?.decision === "return" && HEX64.test(policy.revision_sha256));
+  assert.ok(Number.isInteger(policy.revision) && policy.revision > 0);
+  for (const s of [policy.created_by, decision.actor_id, decision.at]) {
+    assert.ok(typeof s === "string" && s.trim() && normalizeText(s) === s);
+  }
+  assert.notEqual(policy.created_by, decision.actor_id);
+  const panel = ctx.page.locator("#main section").filter({
+    has: ctx.page.getByRole("heading", { level: 4, name: "模型組合訊號訂閱", exact: true }),
+  }).last();
+  const matches = panel.locator("details").filter({
+    has: ctx.page.getByText(policy.revision_sha256, { exact: true }),
+  });
+  assert.equal(await matches.count(), 2, "expected one document containing one target revision");
+  const outer = matches.first();
+  if (!await outer.evaluate(el => el.open)) await outer.locator("summary").first().click();
+  const evidence = matches.last();
+  if (!await evidence.evaluate(el => el.open)) await evidence.locator("summary").first().click();
+  await textEq(ctx, "F17_reviewed_policy", evidence.getByText(policy.revision_sha256, { exact: true }), policy.revision_sha256);
+  await textEq(ctx, "F17_maker", evidence.locator(":scope > summary"),
+    `v${policy.revision} · 退回補正 · 提案人 ${policy.created_by}`);
+  const record = evidence.locator(":scope > p").filter({ hasText: /^退修 · / });
+  await record.waitFor({ state: "visible" });
+  const firstLine = (await record.innerText()).split(/\r?\n/)[0];
+  same(ctx, "F17_checker", normalizeText(firstLine), `退修 · ${decision.at} · ${decision.actor_id}`);
+  Object.assign(ctx.item.original_ids, {
+    policy_revision_sha256: policy.revision_sha256, policy_revision: policy.revision,
+    policy_maker: policy.created_by, policy_checker: decision.actor_id, policy_returned_at: decision.at,
+  });
+}
+
 export async function closedPolicyScopes(ctx, board) {
   const services = {
     model_signal_subscription: "模型組合訊號訂閱",
@@ -2801,7 +2835,8 @@ async function runScreen(ctx) {
       await waitTextInMain(ctx, "F17_policy_heading", "制度版本與公司核定");
       const closed = await closedPolicyScopes(ctx, policiesData);
       ctx.item.original_ids = { material_id: material, policy_version: policiesData.version };
-      const decisions = policiesData.lines.filter(line => closed.has(line.service_scope))
+      const decisions = policiesData.lines.filter(line => closed.has(line.service_scope)
+        && line.service_scope === "model_signal_subscription" && line.document === "disclosure")
         .flatMap(line => line.versions).filter(row => row.decision);
       if (!decisions.length || !ctx.runState.materialReplay) {
         const missing = [];
@@ -2812,15 +2847,9 @@ async function runScreen(ctx) {
         ctx.setNotRun("已逐服務核對閘門，仍缺" + missing.join("、"), missing);
         break;
       }
-      const reviewed = decisions.find(row => row.decision.actor_id && row.decision.actor_id !== row.created_by);
-      assert.ok(reviewed && HEX64.test(reviewed.revision_sha256));
-      Object.assign(ctx.item.original_ids, ctx.runState.materialReplay, { policy_revision_sha256: reviewed.revision_sha256 });
-      const matches = ctx.page.locator("details").filter({ has: ctx.page.getByText(reviewed.revision_sha256, { exact: true }) });
-      const outer = matches.first();
-      if (!await outer.evaluate(el => el.open)) await outer.locator("summary").first().click();
-      const evidence = matches.last();
-      if (!await evidence.evaluate(el => el.open)) await evidence.locator("summary").first().click();
-      await textEq(ctx, "F17_reviewed_policy", evidence.getByText(reviewed.revision_sha256, { exact: true }), reviewed.revision_sha256);
+      assert.equal(decisions.length, 1);
+      Object.assign(ctx.item.original_ids, ctx.runState.materialReplay);
+      await provePolicyReturn(ctx, decisions[0]);
       await ctx.after();
       break;
     }
@@ -3234,7 +3263,7 @@ async function runCross(ctx) {
       await staleForm.waitFor({ state: "visible" });
 
       const { context: ctx2, page: page2 } = await ctx.openIsolatedPage();
-      let v2 = null;
+      let v2 = null, reportId;
       try {
         if (!ctx.item.roles_used.includes("analyst")) ctx.item.roles_used.push("analyst");
         await ctx.visitOn(page2, "analyst", `/reviews/${draft}`);
@@ -3252,7 +3281,10 @@ async function runCross(ctx) {
           page2.getByRole("button", { name: "上傳並建立新版本" }).click(),
         ]);
         same(ctx, "POST x5 v2 upload", v2Res.status(), 201, "http");
-        v2 = currentUpload(await v2Res.json(), 2);
+        const uploaded = await v2Res.json();
+        v2 = currentUpload(uploaded, 2);
+        reportId = uploaded.report.id;
+        assert.ok(reportId && reportId === v1Upload.body.report.id, "X5 changed reports");
         assert.ok(v2?.id && v2.id !== v1.id, "X5 missing distinct v2 version id");
       } finally {
         await ctx2.close().catch(() => {});
@@ -3287,9 +3319,24 @@ async function runCross(ctx) {
         () => ctx.visit("analyst", `/report-versions/${v2.id}/sign`),
       );
       await waitNotLoading(ctx.page);
-      const canFreeze = Array.isArray(v2Detail?.allowed_actions) && v2Detail.allowed_actions.includes("freeze_report_version");
-      const freezeBtn = ctx.page.getByRole("button", { name: "凍結此版本" });
-      same(ctx, "x5_draft_cannot_freeze", !canFreeze && ((await freezeBtn.count()) === 0 || await freezeBtn.first().isDisabled()), true, "dom");
+      // UI-16 has no freeze action. Inspect the current row in UI-15, never click freeze.
+      const versions = await observeJson(ctx, `/api/v1/reports/${reportId}/versions`, () =>
+        ctx.page.getByRole("button", { name: "查看所有報告版本", exact: true }).click());
+      ctx.interact("click", "查看所有報告版本");
+      const rows = versions.items.filter(row => row.version_number === v2.version_number);
+      assert.equal(rows.length, 1, "X5 missing or duplicate v2");
+      for (const observed of [v2Detail, rows[0]]) {
+        assert.ok(observed.id === v2.id && observed.report_id === reportId && observed.version === v2.version
+          && observed.version_number === v2.version_number, "X5 wrong report version");
+        assert.ok(Array.isArray(observed.allowed_actions)
+          && !observed.allowed_actions.includes("freeze_report_version"), "X5 draft allows freeze");
+      }
+      const current = ctx.page.locator(".m07-timeline li[aria-current='step']");
+      await textEq(ctx, "x5_current_version", current.locator("strong"), `v${v2.version_number}`);
+      const freezeBtn = current.getByRole("button", { name: "凍結此版本", exact: true });
+      await textEq(ctx, "x5_freeze_label", freezeBtn, "凍結此版本");
+      same(ctx, "x5_draft_cannot_freeze", await freezeBtn.isDisabled(), true, "dom");
+      await ctx.extra("freeze");
 
       // 5) Zero publication & zero delivery for v1/v2 (never fill review_case_id into member filter!)
       // UI-17 requires a route parameter. M maps synthetic-id to the list view.
@@ -3319,7 +3366,7 @@ async function runCross(ctx) {
       ctx.runState.draftV1Id = v1.id;
       ctx.runState.draftV2Id = v2.id;
       ctx.item.original_ids = {
-        review_case_id: draft, publication_id: model.publication, delivery_id: model.delivery,
+        review_case_id: draft, report_id: reportId, publication_id: model.publication, delivery_id: model.delivery,
         upload_version: uploadVersion,
         v1_revision: v1.version,
         returned_revision: currentUpload(returned.body, 1).version,
@@ -6073,6 +6120,16 @@ async function runFlowControl(ctx) {
 // ---------------------------------------------------------------------------
 // Dispatch + session runner
 // ---------------------------------------------------------------------------
+export async function withF17Hold(repoDir, collect) {
+  const marker = join(repoDir, ".f17-model-hold");
+  writeFileSync(marker, "F17", { flag: "wx" });
+  try {
+    return await collect();
+  } finally {
+    rmSync(marker);
+  }
+}
+
 export async function dispatchItem(ctx) {
   const id = ctx.item.id;
   if (id.startsWith("KPI-")) return runKpiMetric(ctx);
@@ -6082,6 +6139,7 @@ export async function dispatchItem(ctx) {
   if (id === "flow-private") return runFlowPrivate(ctx);
   if (id === "flow-sales") return runFlowSales(ctx);
   if (id === "flow-control") return runFlowControl(ctx);
+  if (id === "F17") return withF17Hold(ctx.repoDir, () => runScreen(ctx));
   if (/^F\d\d$/.test(id)) return runScreen(ctx);
   if (/^X\d+$/.test(id)) return runCross(ctx);
   if (["forms", "handoff", "receipts", "keyboard"].includes(id)) return runInteraction(ctx);
@@ -6314,6 +6372,7 @@ export async function runRemainingSession(args) {
       };
       const ctx = {
         item,
+        repoDir,
         page,
         context,
         browser,
