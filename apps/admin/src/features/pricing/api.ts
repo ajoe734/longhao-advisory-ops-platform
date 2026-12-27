@@ -16,6 +16,15 @@ export interface QuoteRead extends QuoteHead {
   reason: string | null;
   withdrawn: boolean;
   receipts: Outcome[];
+  status?: QuoteStatus;
+  changes?: string[];
+  diff?: {field: string; before: string; after: string}[];
+  delivery_requested?: boolean;
+  customer_reason?: string | null;
+  clarifications?: {version: number; evidence_id: string}[];
+  application_conditions?: string[];
+  contract_impact?: string;
+  period_conflict?: {status: string; affected_days?: number};
 }
 
 export interface QuoteDocument {
@@ -35,7 +44,7 @@ export interface QuoteDocument {
 }
 
 export class QuoteError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly reference = "未提供") {
+  constructor(readonly status: number, readonly code: string, readonly reference = "未提供", readonly detail = "") {
     super(code);
   }
 }
@@ -78,6 +87,29 @@ export async function readQuote(fetcher: typeof fetch, id: string, version?: num
     && (value.reason === null || typeof value.reason === "string")
     && Array.isArray(value.receipts) && value.receipts.every((r: Outcome) => outcomes.includes(r))
     && (!value.receipts.length || value.review === "approve"));
+  const period = value.period_conflict;
+  if (period !== undefined) {
+    check(period && ["replace", "next_term"].includes(period.relationship) && date(period.service_start)
+      && period.fee_impact === "pending_approval");
+    const {service_start: start, preceding_service_end: end, affected_start: a, affected_end: b} = period;
+    check(period.status === "unknown" ? end === null && a === null && b === null && period.affected_days === null
+      : date(end) && date(a) && date(b) && a < b && period.affected_days === (Date.parse(b) - Date.parse(a)) / 86400000
+        && (period.status === "break" ? a === end && b === start
+          : period.status === "overlap" && a === start && b <= end));
+  }
+  check((value.delivery_requested === undefined || typeof value.delivery_requested === "boolean")
+    && (value.contract_impact === undefined ||
+      ["contract_review", "application_review", "no_application", "verify_before_action"].includes(value.contract_impact))
+    && (value.status === undefined || statuses.includes(value.status))
+    && (value.customer_reason == null || typeof value.customer_reason === "string")
+    && [value.changes, value.application_conditions].every(a => a === undefined ||
+      (Array.isArray(a) && a.every(item => typeof item === "string")))
+    && (value.diff === undefined || (Array.isArray(value.diff) &&
+      value.diff.every((item: {field: string; before: string; after: string}) =>
+        [item?.field, item?.before, item?.after].every(v => typeof v === "string"))))
+    && (value.clarifications === undefined || (Array.isArray(value.clarifications)
+      && value.clarifications.every((c: {version: number; evidence_id: string}) =>
+        validVersion(c?.version) && typeof c.evidence_id === "string"))));
   return head;
 }
 
@@ -105,7 +137,7 @@ export function validDocument(doc: QuoteDocument, id: string, number: number) {
 }
 
 // Keep a fixed field order for comparisons and exclude internal fields from the preview.
-function publicDocument(value: QuoteDocument): QuoteDocument {
+export function publicDocument(value: QuoteDocument): QuoteDocument {
   const { quote_id, version, service_code, service_scope, billing_interval, relationship, service_start,
     service_end, start_condition, withdrawal_condition, valid_from, valid_until } = value;
   const { amount, currency } = value.fixed_price;
@@ -121,24 +153,27 @@ export async function previewQuote(fetcher: typeof fetch, current: QuoteHead): P
   return publicDocument(value);
 }
 
-export async function checkAcceptance(fetcher: typeof fetch, current: QuoteHead): Promise<boolean> {
+export async function checkAcceptance(fetcher: typeof fetch, current: QuoteHead) {
   const { quote_id, version, etag } = current;
   check(validHead(current, quote_id));
   const { value, headers } = await request(fetcher, quote_id, "/acceptance", { headers: { "If-Match": etag } });
   check(value.version === version && headers.get("ETag") === etag && typeof value.accepted === "boolean");
-  return value.accepted;
+  const conditions: string[] = value.application_conditions ?? [];
+  check(Array.isArray(conditions) && conditions.every(item => typeof item === "string"));
+  return { accepted: Boolean(value.accepted), conditions, blocked: typeof value.blocked === "string" ? value.blocked : "" };
 }
 
 // Host-provided originals. None of the document, actor, action or outcome is writable in the HTTP body.
 export type QuoteWork = { document: QuoteDocument } & (
   | { operation: "create_quote"; opportunity_id: string; terms_ref: string }
+  | { operation: "send_quote"; digest: string }
   | { operation: "revise_quote"; terms_ref: string }
   | { operation: "decide_quote"; digest: string; evidence_id: string; action: "approve" | "return" | "withdraw"; reason?: string }
   | { operation: "receive_quote_receipt"; digest: string; evidence_id: string }
 );
 
-const suffixes = { create_quote: "", revise_quote: "/revisions", decide_quote: "/decisions", receive_quote_receipt: "/receipts" };
-const statuses = ["pending_approval", "scheduled", "awaiting_customer", "internal_simulation", "policy_unavailable",
+const suffixes = { send_quote: "/send", create_quote: "", revise_quote: "/revisions", decide_quote: "/decisions", receive_quote_receipt: "/receipts" };
+const statuses = ["delivery_requested", "pending_approval", "scheduled", "awaiting_customer", "internal_simulation", "policy_unavailable",
   "returned", "withdrawn", "expired", "conflict", "accepted", "rejected", "unknown"] as const;
 export type QuoteStatus = typeof statuses[number];
 export interface QuoteResult extends QuoteHead {
@@ -155,6 +190,9 @@ export function validWork(id: string, work: QuoteWork, current?: QuoteHead) {
   if (work.operation === "revise_quote") {
     return reference(work.terms_ref) && validDocument(work.document, id, current.number + 1);
   }
+  if (work.operation === "send_quote") {
+    return work.digest === current.digest && validDocument(work.document, id, current.number);
+  }
   return reference(work.evidence_id) && work.digest === current.digest && validDocument(work.document, id, current.number)
     && (work.operation === "receive_quote_receipt" || (work.operation === "decide_quote"
       && (work.action === "approve" ? work.reason === undefined || text(work.reason)
@@ -163,6 +201,7 @@ export function validWork(id: string, work: QuoteWork, current?: QuoteHead) {
 
 function references(work: QuoteWork) {
   return JSON.stringify(work.operation === "create_quote" ? { opportunity_id: work.opportunity_id, terms_ref: work.terms_ref }
+    : work.operation === "send_quote" ? { digest: work.digest }
     : work.operation === "revise_quote" ? { terms_ref: work.terms_ref } : { evidence_id: work.evidence_id });
 }
 
@@ -199,6 +238,7 @@ function matchesResult(command: QuoteRequest, result: QuoteResult) {
       && (result.status === "pending_approval" || result.status === "internal_simulation");
   }
   if (result.digest !== digest) return false;
+  if (operation === "send_quote") return result.version === version + 1 && result.status === "delivery_requested";
   // Duplicate evidence can return the same version with the current time-dependent status.
   if (result.version === version) return true;
   if (result.version !== version + 1) return false;
@@ -219,4 +259,90 @@ export async function submitQuote(fetcher: typeof fetch, command: QuoteRequest):
   check(validHead(result, id) && result.number === number && statuses.includes(result.status)
     && matchesResult(command, result) && (replayed === "true" || replayed === "false"));
   return { ...result, replayed: replayed === "true" };
+}
+
+export const planStates: Record<string, string> = {
+  draft: "方案草案", pending_approval: "待核准", returned: "已退回", effective: "可承接", scheduled: "尚未生效",
+  suspended: "暫停新承接", capacity_insufficient: "容量不足", expired: "已到期",
+  source_unavailable: "容量來源待確認", superseded: "已有新版",
+};
+
+export const planActions = {
+  create_service_plan: "建立方案草案", edit_service_plan: "更新方案草案", revise_service_plan: "建立修訂版",
+  submit_service_plan: "送方案核准", decide_service_plan: "登錄核決原件",
+  suspend_service_plan: "暫停新承接", resume_service_plan: "恢復新承接",
+};
+export type PlanAction = keyof typeof planActions;
+export interface PlanSource {
+  scope: string;
+  id: string;
+  version: number;
+  operation?: PlanAction;
+  reference?: string;
+  summary: string;
+}
+export interface PlanReply {
+  version: number;
+  number: number;
+  status: string;
+  changes?: string[];
+  history: {aggregate_version: number; evidence_id?: string; operation: PlanAction}[];
+  terms: {
+    name: string;
+    service_scope: string | null;
+    frequency: string | null;
+    amount: string | null;
+    currency: string | null;
+    capacity_limit: number | null;
+    capacity_unit: string | null;
+    capacity_source_ref: string | null;
+    effective_from: string | null;
+    valid_until: string | null;
+    costs?: {amount: string; currency: string; source_ref: string}[];
+  };
+}
+export async function planRequest(fetcher: typeof fetch, source: PlanSource, commandKey?: string): Promise<PlanReply> {
+  const write = commandKey !== undefined;
+  const { id, operation, reference: ref, version } = source;
+  check(validId(id) && text(source.scope) && (version === 0 || validVersion(version)));
+  let url = "/api/v1/pricing/plans/" + id;
+  const init: RequestInit = { cache: "no-store", credentials: "same-origin", redirect: "error" };
+  if (write) {
+    check(operation && Object.hasOwn(planActions, operation) && (operation === "create_service_plan") === (version === 0));
+    check(commandKey.startsWith(operation + ":") && validId(commandKey.slice(operation.length + 1)));
+    const submit = operation === "submit_service_plan";
+    check(submit || reference(ref ?? ""));
+    url += "/" + operation;
+    init.method = "POST";
+    init.headers = { "If-Match": `"${version}"`, "Idempotency-Key": commandKey,
+      "Content-Type": "application/json" };
+    init.body = JSON.stringify(submit ? {} : /^(create|edit|revise)_/.test(operation) ? { terms_ref: ref } : { evidence_id: ref });
+  }
+  const response = await fetcher(url, init);
+  const value = await response.json().catch(() => null);
+  if (!response.ok) throw new QuoteError(response.status, text(value?.code) ? value.code : "PLAN_UNAVAILABLE",
+    undefined, value?.code === "PLAN_CHANGE_INVALID" && text(value.detail) ? value.detail : "");
+  check(response.status === (write && operation === "create_service_plan" ? 201 : 200)
+    && value?.plan_id === id && validVersion(value.version) && response.headers.get("ETag") === `"${value.version}"`
+    && text(value.digest) && /^[a-f0-9]{64}$/.test(value.digest)
+    && text(value.status) && Object.hasOwn(planStates, value.status) && validVersion(value.number)
+    && value.number <= value.version);
+  if (write) {
+    const replayed = response.headers.get("Idempotency-Replayed");
+    check((replayed === "true" || replayed === "false")
+      && (value.version === version + 1 || (value.version === version && /^(decide|suspend|resume)_/.test(operation!))));
+  } else {
+    const terms = value.terms;
+    check(terms && text(terms.name) && Array.isArray(value.history)
+      && [terms.service_scope, terms.frequency, terms.amount, terms.currency, terms.capacity_unit,
+        terms.capacity_source_ref, terms.effective_from, terms.valid_until].every(item => item == null || text(item))
+      && (terms.capacity_limit == null || Number.isInteger(terms.capacity_limit))
+      && value.history.every((row: PlanReply["history"][number]) => validVersion(row?.aggregate_version)
+        && Object.hasOwn(planActions, row.operation) && (row.evidence_id == null || text(row.evidence_id)))
+      && (value.changes === undefined || (Array.isArray(value.changes) && value.changes.every(text)))
+      && (value.terms.costs === undefined || (Array.isArray(value.terms.costs)
+        && value.terms.costs.every((cost: {source_ref: string; amount: string; currency: string}) =>
+          text(cost?.source_ref) && text(cost.amount) && text(cost.currency)))));
+  }
+  return value;
 }

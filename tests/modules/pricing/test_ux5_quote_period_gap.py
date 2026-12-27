@@ -159,7 +159,7 @@ def test_parallel_quote_reports_no_period_conflict(host, case, days, missing_end
     if missing_end:
         case.originals.binding = replace(case.originals.binding, preceding_service_end=None)
     start = end + timedelta(days=days)
-    quote_member_service(case, relationship="parallel", service_start=start, service_end=_months_after(start, 12))
+    quote_member_service(case, relationship="parallel", service_code="additional-service", service_start=start, service_end=_months_after(start, 12))
     assert ok(case.create(), 201)["status"] == "pending_approval"
     body = case.read()
     assert "period_conflict" not in body

@@ -1,9 +1,8 @@
 """S18.2 usage reviews through the mounted application: bootstrap, create_app, middleware and router.
 
 `memory` is the default composition. `postgres` runs every numbered migration on a disposable
-PostgreSQL 16+ and adds the event proposed in persistence-contract.md through the host's own
-`event_registry_path`, because events/registry.json has none for a deviation yet. The channel
-source, attachments and people are synthetic. A missing PostgreSQL fails, it never skips.
+PostgreSQL 16+. Both use the published event registry. The channel source, attachments and people
+are synthetic. A missing PostgreSQL fails, it never skips.
 """
 import hashlib
 from contextlib import contextmanager
@@ -18,21 +17,21 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID as TENANT
 from modules.compliance.service import USE
-from modules.compliance.usage_review import CLOSE, RECHECK, STATE_FIELDS, TAKEDOWN, UsageReadback
+from modules.compliance.usage_review import CLOSE, FILE, RECHECK, STATE_FIELDS, TAKEDOWN, UsageReadback
 from qa.test_ux_v4_compliance import (
     AUDITOR, MARKETING, PREFIX, REVIEWER, SUPERVISOR, asset, checked, decision, draft, problem, read, schemas, target,
     use, write,
 )
 from tests.modules.compliance.test_ux5_postgres_recovery import OTHER, Issuer as RecoveryIssuer, config, counts, lookup
 from tests.modules.compliance.test_ux5_receipt_native_http import UNKNOWN
-from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, ChannelSource, page, stopped
-from tests.modules.compliance.test_ux5_usage_review_postgres import cluster, denials, fresh, proposed
+from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, ChannelSource, facts, page, stopped
+from tests.modules.compliance.test_ux5_usage_review_postgres import cluster, denials, fresh
 
 BOTH, OUTSIDER = "dual-role", "outsider"
 PLACEMENT = "synthetic-event-01"
 ROUTES = {
     USE: "/uses", TAKEDOWN: "/usage-review/takedowns", RECHECK: "/usage-review/takedown-checks",
-    CLOSE: "/usage-review/closures",
+    FILE: "/usage-review/filings", CLOSE: "/usage-review/closures",
 }
 
 
@@ -77,8 +76,12 @@ class Site:
         return write(self.client, f"/materials/{uid}{ROUTES[name]}", body, actor, version=version, key=key)
 
     def review(self, uid, actor=AUDITOR):
+        """What every reader sees alike. The offered actions are read separately."""
+        return facts(checked(read(self.client, f"/materials/{uid}/usage-review", actor), 200, None))
+
+    def offered(self, uid, actor):
         response = read(self.client, f"/materials/{uid}/usage-review", actor)
-        return checked(response, 200, None)
+        return {row["action"] for row in checked(response, 200, None)["allowed_actions"]}
 
     def deviate(self, actor=MARKETING):
         """A matching use first, then a rewritten page found under the same approval."""
@@ -96,18 +99,21 @@ class Site:
         ids = {"case_id": case["id"], "target_id": case["targets"][0]["id"]}
         return {
             TAKEDOWN: {**ids, "reason": "合成止用原因"}, RECHECK: ids,
+            FILE: {"subject_id": case["id"], "requirement": "not_required", "basis": "合成申報判斷",
+                   "receipt_asset_id": None},
             CLOSE: {"case_id": case["id"], "reason": "合成複驗結論",
                     "evidence_asset_id": asset(self.client, f"合成複驗依據 {uuid4()}", REVIEWER)["asset_id"]},
         }[name]
 
     def step(self, name, review, actor, *, key=None):
         response = self.send(name, review["material_id"], self.body(name, review), actor, review["version"], key=key)
-        return checked(response, 200, None)
+        return facts(checked(response, 200, None))
 
-    def take_down(self, review, actor=SUPERVISOR):
-        review = self.step(TAKEDOWN, review, actor)
+    def take_down(self, review, actor=SUPERVISOR, *, request=True):
+        if request:
+            review = self.step(TAKEDOWN, review, actor)
         self.source.results[PLACEMENT] = stopped()
-        return self.step(RECHECK, review, actor)
+        return self.step(FILE, self.step(RECHECK, review, actor), REVIEWER)
 
 
 @contextmanager
@@ -119,16 +125,12 @@ def mounted(settings=None, db=None):
         yield Site(client, source, db)
 
 
-def durable(root, registry):
-    return replace(config(root), event_registry_path=registry)
-
-
 @pytest.fixture(scope="module", params=["memory", "postgres"])
 def application(request):
     settings = db = None
     if request.param == "postgres":
         root, db = request.getfixturevalue("cluster")
-        settings = durable(root, request.getfixturevalue("proposed"))
+        settings = config(root)
     with mounted(settings, db) as value:
         yield value
 
@@ -152,7 +154,7 @@ def test_a_deviation_is_recorded_and_read_back_with_both_contents(site, schemas)
     assert USE not in recorded["allowed_actions"]
 
     response = read(site.client, f"/materials/{view['id']}/usage-review", REVIEWER)
-    review = checked(response, 200, schemas)
+    review = facts(checked(response, 200, schemas, "ComplianceUsageReview"))
     assert response.headers["Cache-Control"] == "no-store" and response.headers["X-Tenant-Id"] == str(TENANT)
     assert review["material_id"] == view["id"] and review["version"] == 4 and review["new_use_blocked"]
     [case] = review["deviations"]
@@ -201,7 +203,9 @@ def test_new_use_stays_refused_after_a_takedown_and_history_is_unchanged(site):
         assert confirmed["deviations"][0][key] == opened["deviations"][0][key]
 
     # Only the independent review lifts the block. The same history remains.
-    closed = site.step(CLOSE, confirmed, REVIEWER)
+    problem(site.send(CLOSE, view["id"], site.body(CLOSE, confirmed), REVIEWER, confirmed["version"]),
+            409, "COMPLIANCE_FILING_INCOMPLETE")
+    closed = site.step(CLOSE, site.step(FILE, confirmed, REVIEWER), REVIEWER)
     assert closed["deviations"][0]["state"] == "closed" and not closed["new_use_blocked"]
     assert closed["uses"] == opened["uses"]
     response = site.send(USE, view["id"], use(site.client, view["versions"][0]), MARKETING, closed["version"])
@@ -279,9 +283,9 @@ def commands(site):
     commit(USE, view["id"], use(site.client, view["versions"][0]), MARKETING, 3)
     site.source.results[PLACEMENT] = stopped()
     review = site.review(view["id"])
-    for name, actor in ((TAKEDOWN, SUPERVISOR), (RECHECK, SUPERVISOR), (CLOSE, REVIEWER)):
+    for name, actor in ((TAKEDOWN, SUPERVISOR), (RECHECK, SUPERVISOR), (FILE, REVIEWER), (CLOSE, REVIEWER)):
         review = commit(name, view["id"], site.body(name, review), actor, review["version"])
-        assert review == site.review(view["id"])
+        assert facts(review) == site.review(view["id"])
     return sent
 
 
@@ -293,7 +297,7 @@ def replayed(site, sent):
         assert (again.status_code, again.json()) == (status, original)
         assert again.headers["Idempotency-Replayed"] == "true"
         assert again.headers["ETag"] == f'"{original["version"]}"'
-        changed = {**body, "placement_ref": "changed"} if name == USE else {**body, "case_id": str(uuid4())}
+        changed = {**body, {USE: "placement_ref", FILE: "basis"}.get(name, "case_id"): str(uuid4())}
         problem(site.send(name, uid, changed, actor, version, key=key), 409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
     assert (len(site.source.reads), len(site.source.lookups)) == reads
 
@@ -307,9 +311,12 @@ def test_the_original_key_returns_the_original_result_only(site):
             response = site.client.post(f"{PREFIX}/materials/{uid}{ROUTES[name]}", json=body, headers={
                 "Authorization": f"Bearer synthetic-{actor}", "If-Match": f'"{version}"', "Idempotency-Key": key})
             problem(response, 428, "IDEMPOTENCY_KEY_REQUIRED")
-        # No receipt rule exists for these results yet. The original key above is the recovery path.
-        assert lookup(site.client, dict(operation=name, aggregate_id=uid, expected_version=version,
-                                        idempotency_key=sent[0][1], payload=body), actor) == UNKNOWN
+    # The receipt finds each original result. A key of another command proves nothing.
+    for (name, uid, body, actor, version), key, _status, saved in sent:
+        proof = dict(operation=name, aggregate_id=uid, expected_version=version, idempotency_key=key, payload=body)
+        found = lookup(site.client, proof, actor)
+        assert found["kind"] == "accepted" and found["result"] == {**saved, "allowed_actions": []}
+        assert lookup(site.client, {**proof, "idempotency_key": str(uuid4())}, actor) == UNKNOWN
     assert site.written() == rows
 
 
@@ -317,7 +324,7 @@ def test_roles_and_tenants_learn_nothing_about_a_review(site):
     view, review = site.deviate()
     review = site.take_down(review)
     known, absent = view["id"], str(uuid4())
-    bodies = {name: site.body(name, review) for name in (TAKEDOWN, RECHECK, CLOSE)}
+    bodies = {name: site.body(name, review) for name in (TAKEDOWN, RECHECK, FILE, CLOSE)}
     bodies[USE] = use(site.client, view["versions"][0])
     rows, calls = site.written(), (len(site.source.reads), len(site.source.lookups))
 
@@ -343,11 +350,12 @@ def test_roles_and_tenants_learn_nothing_about_a_review(site):
     for actor in ("sales", "member-a", "nonhuman-reviewer"):
         code = "COMPLIANCE_PRINCIPAL_TYPE_DENIED" if actor == "nonhuman-reviewer" else "AUTHORIZATION_DENIED"
         same(403, code, viewed(actor))
-        for name in (TAKEDOWN, RECHECK, CLOSE):
+        for name in (TAKEDOWN, RECHECK, FILE, CLOSE):
             same(403, code, sent(name, actor))
     for name in ROUTES:
         same(403, "AUTHORIZATION_DENIED", sent(name, AUDITOR))
-    same(403, "AUTHORIZATION_DENIED", sent(CLOSE, MARKETING))
+    for name in (FILE, CLOSE):
+        same(403, "AUTHORIZATION_DENIED", sent(name, MARKETING))
     same(403, "AUTHORIZATION_DENIED", sent(USE, REVIEWER))
     same(401, "AUTHENTICATION_REQUIRED", viewed("nobody"))
     same(401, "AUTHENTICATION_REQUIRED", sent(CLOSE, "nobody"))
@@ -424,9 +432,9 @@ def test_without_a_host_source_the_default_mount_reports_unverified(schemas):
         assert review["deviations"] == [] and not review["new_use_blocked"]
 
 
-def _rebuilt(root, registry, sent):
+def _rebuilt(root, sent):
     """A new process has a new application, connection and source. Only PostgreSQL carries over."""
-    with mounted(durable(root, registry)) as site:
+    with mounted(config(root)) as site:
         uid = sent[0][0][1]
         before = site.review(uid), read(site.client, "/materials/" + uid).json()
         replayed(site, sent)
@@ -435,41 +443,24 @@ def _rebuilt(root, registry, sent):
         return before
 
 
-def test_a_rebuilt_service_reads_the_same_review_from_postgres(cluster, proposed):
+def test_a_rebuilt_service_reads_the_same_review_from_postgres(cluster):
     root, db = cluster
-    with mounted(durable(root, proposed), db) as site:
+    with mounted(config(root), db) as site:
         view, review = site.deviate()
         review = site.step(TAKEDOWN, review, SUPERVISOR)
         sent = commands(site)
         uid = sent[0][0][1]
         expected = site.review(uid), read(site.client, "/materials/" + uid).json()
     stored = counts(db)
-    assert fresh(_rebuilt, root, proposed, sent) == expected
+    assert fresh(_rebuilt, root, sent) == expected
     assert expected[0]["deviations"][0]["state"] == "closed" and counts(db) == stored
     # An unfinished review continues in the next service under its original request.
-    with mounted(durable(root, proposed), db) as site:
+    with mounted(config(root), db) as site:
         assert site.review(view["id"]) == review
         problem(site.send(USE, view["id"], use(site.client, view["versions"][0]), MARKETING, review["version"]),
                 409, "COMPLIANCE_USAGE_DEVIATION_OPEN")
         site.source.results[PLACEMENT] = stopped()
-        finished = site.step(CLOSE, site.step(RECHECK, review, SUPERVISOR), REVIEWER)
+        finished = site.step(CLOSE, site.take_down(review, request=False), REVIEWER)
         requested = review["deviations"][0]["targets"][0]["takedown"]["request_id"]
         assert [item["request_id"] for item in site.source.lookups] == [requested]
         assert finished["deviations"][0]["state"] == "closed"
-
-
-def test_postgres_refuses_deviations_until_their_event_is_published(cluster):
-    root, db = cluster
-    with mounted(config(root), db) as site:
-        view = site.approved()
-        rows = site.written()
-        site.publish(view, page(placement=PLACEMENT, content=REWRITTEN))
-        code = "COMPLIANCE_USAGE_REVIEW_PERSISTENCE_UNAVAILABLE"
-        problem(site.send(USE, view["id"], use(site.client, view["versions"][0]), MARKETING, 3), 503, code)
-        ids = {"case_id": str(uuid4()), "target_id": str(uuid4())}
-        for name, body in ((TAKEDOWN, {**ids, "reason": "合成原因"}), (RECHECK, ids),
-                           (CLOSE, {"case_id": ids["case_id"], "reason": "合成原因", "evidence_asset_id": str(uuid4())})):
-            problem(site.send(name, view["id"], body, REVIEWER, 3), 503, code)
-        assert site.written() == rows
-        review = site.review(view["id"])
-        assert review["version"] == 3 and review["uses"] == review["deviations"] == []

@@ -101,7 +101,7 @@ test("a row action only opens review of the selected version, before any onRevie
     [term.textContent, term.nextElementSibling.textContent])), {
     "模型": "合成模型甲（model-a）", "紀錄 ID": selected.id, "審查版本": "v7", "來源快照版本": "v3",
     "來源快照 SHA-256": selected.source_snapshot_sha256, "說明版本": "copy-21", "風險揭露版本": "risk-12",
-    "目前狀態": "待法遵核准", "預定動作": "核定此版本",
+    "目前狀態": "待法遵核准", "目前新訂閱／既有交付狀態": "未提供", "預定動作": "核定此版本",
     "生效時間": "待核定", "期限": "依核定時限（待核定）",
   });
   assert.match(panel.textContent, /服務影響未知，這份清單未提供查詢連線/);

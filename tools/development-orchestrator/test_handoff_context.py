@@ -127,7 +127,9 @@ class HandoffContextTests(unittest.TestCase):
             helper.update(status="review", mutates_canonical=False, candidate_sha="not_applicable")
         elif command == "reconcile_candidate":
             helper.update(status="integrating", reviewed_sha="a" * 40, ci_sha="a" * 40, ci_status="running")
-            environment.update(CANDIDATE_CI_STATUS="success", MERGE_SHA="b" * 40, PR_URL="https://example.test/new-pr")
+            environment.update(CANDIDATE_HEAD_SHA="a" * 40, CANDIDATE_CI_STATUS="success",
+                               CANDIDATE_FULL_CHECK_STATUS="success",
+                               MERGE_SHA="b" * 40, PR_URL="https://example.test/new-pr")
         else:
             helper.update(status="acceptance", merge_sha="b" * 40, required_acceptance=["proof"], acceptance_evidence={})
             environment["ACCEPTANCE_EVIDENCE_JSON"] = json.dumps({"proof": "evidence/new-proof.json"})

@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { isReview, materialUrl, reviewOf } from "./ux5-usage-review-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -94,7 +95,9 @@ async function mount(t, first = material("m1", [previous, banner, footer])) {
     if (url === api) return Response.json({ items: ["m1", "m2"].map(id =>
       ({ id, title: "素材 " + id, latest_revision: 3, state: "draft",
         effective_revision: model[id].versions ? model[id].effective_revision : 2 })), next_cursor: null });
-    const result = url === api + "/m1" ? model.m1 : url === api + "/m2" ? model.m2 : 404;
+    const source = materialUrl(url);
+    let result = source === api + "/m1" ? model.m1 : source === api + "/m2" ? model.m2 : 404;
+    if (isReview(url)) result = model.review?.() ?? (typeof result === "function" ? 503 : reviewOf(result, source.slice(-2)));
     if (typeof result === "function") return result();
     return typeof result === "number" ? failure(result) : Response.json(result);
   };
@@ -136,8 +139,8 @@ test("withdraw the effective revision only, keeping all historical uses and sour
       row.approval_evidence.asset_id, row.approval_evidence.sha256]) assert.ok(impact.includes(value), value);
   }
   assert.doesNotMatch(impact, /previous-mail|other-material|修訂中|approval-1|109\.01|91\.00/);
-  assert.match(impact, /外部通路撤下狀態未知/);
-  assert.match(impact, /尚無撤下回執/);
+  assert.match(impact, /內部撤回不會停止通路/);
+  assert.match(impact, /其他版次另有 1 個使用位置/);
   assert.equal(uploads.length, 0);
   assert.equal(posts.length, 0);
   submit();
@@ -150,7 +153,7 @@ test("withdraw the effective revision only, keeping all historical uses and sour
   assert.match(posts[0].key, /^uc18:.+/);
   assert.deepEqual(posts[0].body, { decision: "withdraw", revision: 2, revision_sha256: approved.revision_sha256,
     reason: withdrawal.reason, evidence_asset_id: withdrawal.evidence.asset_id });
-  assert.match(text(), /v2 內部核准已撤回。外部通路撤下狀態未知/);
+  assert.match(text(), /v2 內部核准已撤回。各通路是否停止，以.*逐通路結果為準/);
   assert.doesNotMatch(text(), /通路已撤下|已全數撤下|other-material/);
   for (const value of [previous.id, banner.id, footer.id, "NT$ 109.01", "NT$ 91.00", "NT$ 12.34", "NT$ 5.67"]) {
     assert.ok(text().includes(value), value);
@@ -184,7 +187,7 @@ test("a failed or incomplete read cannot appear as zero uses of the target", asy
   await click("重新載入");
   await until(form);
   assert.match(form().textContent, /此版次與摘要尚無相符的使用紀錄/);
-  assert.match(form().textContent, /外部通路撤下狀態未知/);
+  assert.match(form().textContent, /內部撤回不會停止通路/);
   assert.doesNotMatch(form().textContent, /previous-mail|91\.00/);
   assert.match(text(), /previous-mail/);
   assert.equal(posts.length + uploads.length, 0);
@@ -222,7 +225,7 @@ test("matching internal withdrawal and decision still cannot resolve the origina
   assert.doesNotMatch(text(), /原命令已確認|已查到相符/);
   assert.equal(form(), undefined);
   assert.match(text(), /內部核准已撤回/);
-  assert.match(text(), /外部通路撤下狀態未知/);
+  assert.match(text(), /各通路是否停止，以.*逐通路結果為準/);
   assert.equal(posts.length, 1);
   assert.equal(uploads.length, 1);
 });

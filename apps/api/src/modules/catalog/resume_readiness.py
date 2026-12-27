@@ -34,15 +34,14 @@ def _last_review(record: PortfolioCatalogRecord, action: str) -> CatalogReview |
 
 def project_resume_readiness(
     paused: PortfolioCatalogRecord, approval: PortfolioCatalogRecord | None,
-    latest_usable: PortfolioCatalogRecord, latest_received: PortfolioCatalogRecord,
-    newer_quarantine: PortfolioCatalogRecord | None, service_impact: dict[str, Any], *,
+    latest_usable: PortfolioCatalogRecord, quarantined: PortfolioCatalogRecord | None,
+    service_impact: dict[str, Any], *,
     source_order: Callable[[PortfolioCatalogRecord], Any],
 ) -> dict[str, Any]:
     """Judge each condition as satisfied, unmet or unknown.
 
-    ``approval`` is the latest approved revision, ``latest_usable`` the newest
-    unquarantined one and ``latest_received`` the last receipt of this model.
-    ``newer_quarantine`` is the newest quarantined revision above ``latest_usable``.
+    ``quarantined`` is the same unresolved source that blocks listing approval.
+    A late older receipt blocks recovery without replacing a newer usable case.
     """
     pause = _last_review(paused, "pause")
     paused_at = pause.decided_at if pause else None
@@ -51,15 +50,9 @@ def project_resume_readiness(
         return paused_at is not None and moment > paused_at
 
     newer = source_order(latest_usable) > source_order(paused)
-    # A newer quarantined revision stays open whatever arrives after it. An older
-    # one only counts as the last receipt, and not if it was known before the pause.
-    quarantined = newer_quarantine
-    if quarantined is None and latest_received.integrity_codes and (
-        paused_at is None or latest_received.received_at >= paused_at
-    ):
-        quarantined = latest_received
-    # The revision staff must work on; the paused one when nothing replaced it.
-    candidate = newer_quarantine or (quarantined if quarantined and not newer else latest_usable)
+    candidate = latest_usable
+    if quarantined and (not newer or source_order(quarantined) > source_order(latest_usable)):
+        candidate = quarantined
     conditions: list[dict[str, Any]] = []
 
     def add(

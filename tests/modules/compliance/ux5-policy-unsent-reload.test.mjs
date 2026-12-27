@@ -41,6 +41,7 @@ async function mount(t, projected = true, submission) {
     actor_id: "20000000-0000-4000-8000-00000000000" + i, authorization: "synthetic-" + key,
     roles: ["compliance_supervisor", "compliance_reviewer"] }));
   const board = { version: 6, allowed_actions: [propose, decide],
+    owned_documents: ["contract", "disclosure", "internal_control"],
     lines: [line("contract"), line("disclosure"), line("internal_control", scope, "submitted"), line("contract", otherScope)],
     service_gates: { items: [scope, otherScope].map(service_scope => ({ service_scope,
       company_status: "TBD", customer_display_allowed: false, service_activation_allowed: false })) } };

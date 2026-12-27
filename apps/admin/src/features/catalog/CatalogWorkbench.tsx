@@ -368,7 +368,7 @@ export function CatalogWorkbench({
         void hold(revisingRow, undefined, () => onRevise(revisingRow, draft, () => generation === sequence.current, saved));
       }} />}
     {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
-      baseline={state.value.find(row => row.id === reviewing.baseline?.record_id)}
+      records={state.value} baseline={state.value.find(row => row.id === reviewing.baseline?.record_id)}
       initialDraft={choice.initialDraft} isCurrent={() => checkSelection(choice)}
       onChoose={action => choose(reviewing, state.value, action, choice.trigger)}
       onCancel={() => { dismiss(); choice.trigger?.focus(); }} onConfirm={draft => confirm(choice, draft)} />}

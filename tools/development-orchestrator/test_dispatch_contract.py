@@ -25,7 +25,7 @@ class FailedEvidenceContractTests(FailedEvidenceBoard, unittest.TestCase):
         self.path.write_text(json.dumps(board))
         self.request(reject=True)
         self.assertEqual(self.decision().target_agent, "Codex")
-        success = {**self.ci, "CANDIDATE_CI_STATUS": "success"}
+        success = {**self.ci, "CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"}
         self.call("reconcile-candidate", actor="Supervisor", **success)
         self.assertEqual(self.task()["status"], "review")
         self.assertEqual(self.decision().target_agent, "Codex2")
@@ -55,7 +55,8 @@ class FailedEvidenceContractTests(FailedEvidenceBoard, unittest.TestCase):
         self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "MERGE_SHA": self.sha})
         self.assertEqual(self.task(), task)
         queued_review = runtime.build_dispatch_event(task, "Codex2", self.decision().reason.value, {})
-        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.call("reconcile-candidate", actor="Supervisor",
+                  **{**self.ci, "CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"})
         self.call("decline-acceptance-review", request_id, "stale", actor="Codex2", reject=True, **env)
         self.assertNotIn("reviewed_sha", self.task())
         self.assertEqual(self.task()["status"], "review")

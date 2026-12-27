@@ -2,18 +2,32 @@
 
 ## 3. Branches
 
-- `dev`: integration trunk. Every task branch opens a PR to `dev`; CI must pass.
+- `dev`: integration trunk. Every task branch opens a PR to `dev`; the full check must pass.
 - `main`: release/spec baseline. A human promotes `dev` to `main`.
 - Task branches: `<lane>/<task-id-kebab>`, created by the supervisor in `.artifacts/worktrees/auto/`.
 
 ## 4. Workflows
 
-`.github/workflows/` defines the CI that gates PRs to `dev`. The supervisor's GitHub bus
-records candidate CI and merge results; workers never force-push or merge their own PRs.
+`.github/workflows/ci.yml` holds the quick check and the full check. The quick check runs on every
+push to a pull request and finds common mistakes before review. The full check decides whether a
+commit may merge. It runs once for each approved SHA, for pushes to `main`, and on demand with
+`workflow_dispatch`. The supervisor's GitHub bus starts it after approval, records the result and
+merges; workers never force-push or merge their own PRs.
+
+The quick check arrives in a second change, once the running dispatcher includes this gate. Until
+then every pull request run of `ci.yml` is the full check, and the bus uses its result.
+
+`config/ci-check-policy.json` names the jobs of both checks, and a test compares it with `ci.yml`.
+The running dispatcher uses the list of its own release. Adding a full-check job therefore needs no
+special step. Removing or renaming one leaves the old name missing, so the bus refuses that PR and a
+person has to merge it after checking its full run.
+
+A PR without a board task does not pass through the bus. Before it is merged, start `ci.yml` with
+`workflow_dispatch` on its branch, and confirm that every required job passed for its exact head SHA.
 
 ## 5. Promotion gates
 
-- task → `dev`: PR, green CI, reviewer approval of the exact candidate SHA.
+- task → `dev`: PR, reviewer approval of the exact candidate SHA, then a passing full check of the same SHA.
 - `dev` → `main`: human decision only.
 
 ## 11. Anchor commit protocol (worker hygiene)
@@ -128,10 +142,12 @@ is complete, the owner records the pushed `CANDIDATE_SHA` and
 SHA and records the same value as `REVIEWED_SHA`; reviewers never modify the
 candidate branch.
 
+A passing quick check is enough to hand off. The full check starts after approval.
+
 The GitHub bus is the sole adapter that records PR head, CI, and merge evidence.
 It accepts CI or merge only when the PR head equals `CANDIDATE_SHA`. A later push
-invalidates prior review and CI evidence and returns the task to `in_progress`.
-After same-SHA CI and merge, a task with `required_acceptance` enters
+needs a fresh handoff, a new review and a new full check.
+After the same-SHA full check and merge, a task with `required_acceptance` enters
 `acceptance`; it becomes `done` only when all named evidence keys are recorded.
 
 This keeps code completion, integration, and external acceptance explicit

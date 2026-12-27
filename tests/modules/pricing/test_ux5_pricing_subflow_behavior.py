@@ -20,10 +20,13 @@ from fastapi.testclient import TestClient
 
 from longhao_platform import synthetic_seed
 from longhao_platform.app import PlatformRuntime
+from longhao_platform.types import CommandResult
+from test_ux5_plan_versions import decision
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
+from modules.pricing.assessment_service import DisclosurePolicy
 from modules.pricing.commands import QuoteScope
 from modules.pricing.composition import compose_pricing
 from modules.pricing.plans import _months_after
@@ -79,9 +82,31 @@ class Originals(Sources):
         self.now = LIVE
         self.terms = {"terms-1": QUOTE_TERMS, "terms-2": replace(QUOTE_TERMS, amount="1350.00")}
         self.service_plan, self.availability = None, {}
+        self.contact_allowed = True
+
+    store = None
+    active_codes = frozenset()
+    progress = None
+
+    def sale_rights(self, scope, terms):
+        return self.contact_allowed, self.active_codes
+
+    def allowed(self, actor, uid, operation):
+        return True
+
+    def content(self, actor, uid, ref):
+        return PLAN_TERMS, tuple(basis(PLAN_TERMS, k, tenant_id=str(actor.tenant_id), plan_id=str(uid))
+                                 for k in KINDS)
+
+    def decision(self, actor, plan, ref):
+        return decision(plan, ref, self.now, actor_id=str(actor.actor_id), evidence_id=ref)
+
+    def plan_availability(self, plan):
+        return reading(plan, self.now, **self.availability)
 
     def plan(self, scope, terms):
-        return self.service_plan, self.service_plan and reading(self.service_plan, self.now, **self.availability)
+        plan = self.store.load() if self.store else self.service_plan
+        return plan, plan and reading(plan, self.now, **self.availability)
 
 
 def preceding_service_end(host, contract_id):
@@ -171,11 +196,19 @@ class Case:
         return [(row["action"], row["actor_id"], row["version"]) for row in rows]
 
     @contextmanager
-    def refuses(self, status, code):
+    def refuses(self, status, code, *, clarification=False):
         """No table of this quote may change, whichever layer refused."""
         before, answers = self.stored(), []
         yield answers.append
-        assert self.stored() == before
+        if clarification:
+            after = self.stored()
+            assert after[:3] == before[:3]
+            for prior, rows in zip(before[3:], after[3:]):
+                assert rows[:-1] == prior
+            assert self.audit()[-1][0] == "record_clarification"
+            assert after[-1][-1][4] == "pricing.clarification"
+        else:
+            assert self.stored() == before
         for response in answers:
             assert (response.status_code, response.json().get("code")) == (status, code), response.text
 
@@ -188,6 +221,46 @@ class Case:
         return self
 
 
+class PlanStore:
+    """Storage fake for HTTP, PG adapter has a separate integration suite."""
+    plan = None
+
+    def load(self):
+        return self.plan
+
+    def replay(self):
+        return None
+
+    def save(self, plan, status):
+        self.plan = plan
+        return CommandResult(self.uid, plan.version, {"status": status}, (uuid4(),))
+
+    def history(self):
+        return ()
+
+    @contextmanager
+    def read(self, actor, uid):
+        yield self
+
+    def write(self, actor, cmd, apply):
+        self.uid = cmd.aggregate_id
+        self.correlation = cmd.correlation_id
+        return apply(self)
+
+
+class Provider:
+    def __init__(self):
+        self.sent = {}
+
+    def send_once(self, key, customer, document):
+        assert key not in self.sent
+        self.sent[key] = (customer, document)
+        raise TimeoutError()
+
+    def lookup(self, key):
+        return "sent" if key in self.sent else "unknown"
+
+
 @pytest.fixture(scope="module")
 def host(tmp_path_factory):
     """One world with an effective contract. compose_pricing runs before the app is created."""
@@ -195,18 +268,23 @@ def host(tmp_path_factory):
     originals, authority, source = Originals(), FakeAuthority(), FakeSource()
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator(),
                                         company_approvals=CompanyAuthorityFixture())
-    compose_pricing(runtime, quote_authority=originals, quote_repository=SQLiteQuoteRepository(path),
+    provider, plans = Provider(), PlanStore()
+    plan_authority = SimpleNamespace(allowed=originals.allowed, decision=lambda *args: originals.decision(*args),
+                                     content=lambda *args: originals.content(*args), availability=lambda *args: originals.plan_availability(*args))
+    services = compose_pricing(runtime, plan_repository=plans, plan_authority=plan_authority, delivery=provider,
+                    application_progress=lambda snapshot: originals.progress, quote_authority=originals, quote_repository=SQLiteQuoteRepository(path),
                     assessment_authority=authority, assessment_source=source, clock=lambda: originals.now)
     with TestClient(create_app(runtime)) as client:
         demo = SubscriptionSeeder(client, existing_world(runtime))
         member = synthetic_seed.onboard_customer(demo, synthetic_seed.seed_configuration(demo), "member-a",
                                                  "合成原契約會員", "+886900008613")
-        yield SimpleNamespace(path=path, originals=originals, authority=authority, source=source, client=client,
+        yield SimpleNamespace(plans=plans, provider=provider, services=services, path=path, originals=originals, authority=authority, source=source, client=client,
                               demo=demo, world=demo.world, member=member)
 
 
 @pytest.fixture
 def case(host):
+    host.plans.plan = None
     vars(host.originals).update(vars(Originals()))
     vars(host.authority).update(vars(FakeAuthority()))
     vars(host.source).update(vars(FakeSource()))
@@ -215,6 +293,9 @@ def case(host):
         offer_version=QUOTE_TERMS.offer_version, version=1, evidence_id="synthetic-policy",
         effective_from=LIVE - HOUR, valid_until=END + HOUR)
     host.originals.service_plan = active(host)
+    host.originals.active_codes = frozenset({current_service(host)["service_code"]})
+    host.originals.progress = None
+    host.originals.store = None
     return Case(host, host.originals, host.member["customer_id"], host.member["contract_id"])
 
 
@@ -252,8 +333,28 @@ def tells(body, *words):
 # UC-13-A
 
 
-@gap("G1: S13.1 has no command or read entry; the plan rules have no caller")
-def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host):
+def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host, case):
+    path = "/pricing/plans/" + str(uuid4())
+    case.originals.now = NOW
+    case.originals.store = host.plans
+
+    def change(actor, op, version, **body):
+        return case.send(actor, "POST", path + "/" + op + "_service_plan", body, version=version)
+
+    assert ok(change(SALES, "create", 0, terms_ref="draft"), 201)["status"] == "draft"
+    assert ok(change(SALES, "submit", 1))["status"] == "pending_approval"
+    assert change(SALES, "decide", 2, evidence_id="approve").status_code == 403
+    case.originals.now = NOW + HOUR
+    ok(change(CHECKER, "decide", 2, evidence_id="approve"))
+    case.originals.now = LIVE
+    assert ok(case.send(SALES, "GET", path))["status"] == "effective"
+    ok(case.create(), 201)
+    case.originals.availability = {"overloaded": True}
+    assert ok(case.send(SALES, "GET", path))["status"] == "capacity_insufficient"
+    assert ok(change(CHECKER, "suspend", 3, evidence_id="suspend"))["status"] == "suspended"
+    case.originals.availability = {}
+    with case.refuses(409, "QUOTE_PLAN_BLOCKED") as answer:
+        answer(case.review())
     operations = pricing_operations(host)
     if ("POST", QUOTES + "/{quote_id}") not in operations:
         raise BrokenSetup(operations)
@@ -389,25 +490,53 @@ def test_b_e03_without_an_approved_policy_a_quote_is_only_a_trial_until_it_is_co
     assert case.audit() == [("create_quote", sales, 1), ("revise_quote", sales, 2), ("decide_quote", checker, 3)]
 
 
-@gap("G3: a dearer quote for the service already in force passes as an added service")
 def test_gap_b_n01_the_same_service_cannot_be_sold_again_as_an_added_one(case):
     quote_member_service(case, relationship="parallel", amount="48000.00")
     response = case.create()
     assert not response.is_success, (response.status_code, response.json()["status"])
 
 
-@gap("G4: an assessment can only be read; its assumptions and choice are never saved")
 def test_gap_b_n01_an_assessment_can_be_saved(case):
     grant(case)
     ok(assessment(case))
-    response = assessment(case, method="POST")
+    url = f"/pricing/opportunities/{case.opportunity}/assessment"
+    body = {"choice": "proposal", "version": "0"}
+    key = str(uuid4())
+
+    def save(data=body):
+        return case.send(SALES, "POST", url, data, key=key, version="read-7")
+
+    assert save().status_code == 403
+    case.host.authority.grant = replace(case.host.authority.grant, save_allowed=True)
+    response = save()
     assert response.is_success, response.status_code
+    assert save().headers["idempotency-replayed"] == "true"
+    assert ok(assessment(case))["saved_choice"] == "proposal"
+    assert save({**body, "choice": "original"}).status_code == 409
+    assert case.send(SALES, "POST", url, body, version="read-7").status_code == 412
+    with closing(sqlite3.connect(case.host.path)) as db:
+        [(document, event)] = db.execute("SELECT document,outbox FROM pricing_journal WHERE resource_id=?",
+                                         (case.opportunity,))
+        saved = json.loads(document)
+        assert saved["choice"] == "proposal" and saved["ref"]["as_of"] == str(REF.as_of)
+        assert saved["proposal"]["assumptions_version"] == SNAPSHOT.proposal.assumptions_version
+        assert json.loads(event)["version"] == 1
+        assert json.loads(event)["correlation_id"] == response.headers["X-Correlation-Id"]
+        for table in ("quote_audit", "quote_outbox"):
+            assert db.execute(f"SELECT count(*) FROM {table} WHERE quote_id=?", (case.opportunity,)).fetchone()[0] == 1
 
 
-@gap("G5: a restricted purpose looks exactly like a case that does not exist")
 def test_gap_b_e01_the_owner_learns_that_the_purpose_is_restricted(case):
     grant(case, purpose="other")
+    assert assessment(case).status_code == 404
+    policy = DisclosurePolicy(version=1, approved=True, effective_from=LIVE, valid_until=LIVE + HOUR)
+    for invalid in (replace(policy, approved=False), replace(policy, version=0),
+                    replace(policy, valid_until=LIVE), replace(policy, effective_from=LIVE + HOUR)):
+        case.host.authority.grant = replace(case.host.authority.grant, disclosure_policy=invalid)
+        assert assessment(case).status_code == 404
+    case.host.authority.grant = replace(case.host.authority.grant, disclosure_policy=policy)
     restricted = assessment(case)
+    assert restricted.status_code == 403 and restricted.json()["code"] == "ASSESSMENT_PURPOSE_RESTRICTED"
     case.host.authority.grant = None
     hidden = assessment(case)
     if hidden.status_code != 404:
@@ -459,7 +588,7 @@ def test_c_e02_consent_to_an_old_or_expired_version_opens_nothing_until_a_new_co
         else:
             case.originals.now = END
         number = case.read()["number"]
-        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+        with case.refuses(409, "QUOTE_DECISION_INVALID", clarification=True) as answer:
             answer(case.receipt("accepted", **first))
         assert not case.accepted()
         old = case.read()
@@ -491,10 +620,25 @@ def test_c_e03_an_unknown_reply_waits_for_the_original_event_on_the_same_version
     assert case.read()["receipts"] == ["unknown", "delivered", "accepted"]
 
 
-@gap("G6: an approved quote has no command that hands it to LegendFlow")
 def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
     case.approved()
     ok(case.preview())
+    body = {"digest": case.digest}
+    key = str(uuid4())
+    assert case.write(SALES, "/send", body).status_code == 403
+    assert ok(case.write(OPS, "/send", body, key=key))["status"] == "delivery_requested"
+    assert case.write(OPS, "/send", body, key=key, version=2).headers["idempotency-replayed"] == "true"
+    assert case.write(OPS, "/send", body).status_code == 409
+    args = PERSONAS_BY_KEY[OPS].principal(), UUID(case.id), case.version
+    deliver = host.services.quotes.delivery_request
+    with pytest.raises(TimeoutError):
+        deliver(*args)
+    assert deliver(*args, recover=True) == "sent"
+    assert deliver(*args) == "sent"  # redelivery of the outbox event is lookup-only
+    assert host.provider.sent[case.digest] == (case.customer, ok(case.preview()))
+    ok(case.receipt("sent"))
+    assert deliver(*args, recover=True) == "sent"
+    assert not case.accepted()
     writes = {path.removeprefix(QUOTES + "/{quote_id}") for method, path in pricing_operations(host)
               if method == "POST" and path.startswith(QUOTES)}
     if "/receipts" not in writes:
@@ -502,7 +646,6 @@ def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
     assert writes - {"", "/revisions", "/decisions", "/receipts"}, sorted(writes)
 
 
-@gap("G7: a returned quote goes back for review unchanged and unexplained")
 def test_gap_c_e01_a_revision_explains_what_was_changed(case):
     ok(case.create(), 201)
     ok(case.review("return", "金額與現約不符"))
@@ -511,7 +654,6 @@ def test_gap_c_e01_a_revision_explains_what_was_changed(case):
         response.status_code, response.json()["status"], case.read())
 
 
-@gap("G8: a refused consent leaves operations nothing to follow up")
 def test_gap_c_e02_consent_to_an_old_version_is_left_for_clarification(case):
     case.approved()
     first = {"quote_digest": case.digest, "approval_id": case.approval}
@@ -521,7 +663,16 @@ def test_gap_c_e02_consent_to_an_old_version_is_left_for_clarification(case):
     refused = case.receipt("accepted", **first)
     if refused.status_code != 409:
         raise BrokenSetup(refused.status_code, refused.text)
+    assert case.read()["clarifications"][0]["version"] == 2
+    assert not case.accepted()
     assert (case.read(), case.audit()) != before, refused.json()["code"]
+    ref = case.read()["clarifications"][0]["evidence_id"]
+    assert case.receipt("accepted", evidence=ref).status_code == 409
+    assert len(case.read()["clarifications"]) == 1
+    case.originals.receipts[ref] = replace(case.originals.receipts[ref], quote_digest=case.digest,
+                                           approval_id=case.approval)
+    with case.refuses(409, "QUOTE_EVIDENCE_REUSED") as answer:
+        answer(case.receipt("accepted", evidence=ref))
 
 
 # UC-13-D
@@ -563,13 +714,15 @@ def test_gap_d_n01_a_quote_without_a_contract_cannot_be_billed(host, case):
     assert not response.is_success, (response.status_code, response.json()["state"], response.json()["total_amount"])
 
 
-@gap("G11: an accepted quote does not show which condition is still open")
 def test_gap_d_e01_an_accepted_quote_lists_the_open_conditions(case):
     ok(case.approved().receipt("accepted"))
     body = ok(case.send(OPS, "GET", f"{QUOTES}/{case.id}/acceptance", version=case.version))
     if body["accepted"] is not True:
         raise BrokenSetup(body)
     assert tells(body, "application", "contract", "payment"), body
+    assert body["application_conditions"] == ["application"]
+    case.originals.progress = {"preceding_contract_id": "other"}
+    assert case.read()["application_conditions"] == ["unknown"]
 
 
 @pytest.mark.parametrize("days", [-10, 10], ids=["overlap", "break"])
@@ -603,7 +756,7 @@ def test_e_n01_a_refused_or_expired_offer_closes_and_the_member_keeps_the_origin
             assert ok(case.receipt("rejected"))["status"] == "rejected"
         else:
             case.originals.now = END
-            with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+            with case.refuses(409, "QUOTE_DECISION_INVALID", clarification=True) as answer:
                 answer(case.receipt("accepted"))
         with case.refuses(409, "QUOTE_PREVIEW_UNAVAILABLE") as answer:
             answer(case.preview())
@@ -628,8 +781,10 @@ def test_e_e01_a_withdrawn_approval_stops_the_offer_and_new_terms_need_a_new_con
         assert old["withdrawn"] and old["receipts"] == (["delivered"] if sent else [])
         with case.refuses(409, "QUOTE_PREVIEW_UNAVAILABLE") as answer:
             answer(case.preview())
-        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+        with case.refuses(409, "QUOTE_DECISION_INVALID", clarification=True) as answer:
             answer(case.receipt("accepted"))
+        assert case.read()["clarifications"][0]["version"] == 2
+        old = {**old, "clarifications": case.read()["clarifications"]}
         replacement = ok(case.revise())
         assert (replacement["number"], replacement["status"]) == (2, "pending_approval")
         ok(case.review())
@@ -639,21 +794,21 @@ def test_e_e01_a_withdrawn_approval_stops_the_offer_and_new_terms_need_a_new_con
         assert case.read(version=withdrawn["version"]) == old
 
 
-@gap("G13: reading an expired quote gives the same reply as before it expired")
 def test_gap_e_n01_an_expired_quote_reads_as_expired(case):
     before = case.approved().read()
     case.originals.now = END
     if case.preview().status_code != 409:
         raise BrokenSetup(before)
+    assert case.read()["status"] == "expired"
     assert case.read() != before, before
 
 
-@gap("G14: the customer's reason for refusing has nowhere to go")
 def test_gap_e_n01_a_refusal_keeps_the_customers_reason_or_says_none_was_given(case):
     ok(case.approved().receipt("rejected"))
     body = case.read()
     if body["receipts"] != ["rejected"]:
         raise BrokenSetup(body)
+    assert body["customer_reason"] is None
     assert tells(body, "customer_reason", "refusal", "rejection", "decline"), sorted(body)
 
 
@@ -679,17 +834,180 @@ def test_gap_e_e01_lost_capacity_stops_an_unsent_quote(case):
     assert not response.is_success, response.status_code
 
 
-@gap("G11: withdrawing an accepted quote says nothing about a contract that may exist")
 def test_gap_e_e02_withdrawing_an_accepted_quote_checks_for_a_contract(case):
     ok(case.approved().receipt("accepted"))
     response = case.review("withdraw", "客戶要求取消")
     assert tells(case.read(), "contract"), (response.status_code, response.json()["status"], sorted(case.read()))
 
 
-@gap("G16: another salesperson can quote the same service straight after a refusal")
 def test_gap_e_e03_a_refused_customer_is_not_quoted_again_by_someone_else(case):
     ok(case.approved().receipt("rejected"))
     other = Case(case.host, case.originals, case.customer, case.contract)
     other.assign(OTHER_SALES, str(uuid4()))
     response = other.create(OTHER_SALES)
     assert not response.is_success, (response.status_code, response.json()["status"])
+
+
+def test_live_contact_denial_blocks_approved_send_and_previews(case):
+    case.approved()
+    case.originals.contact_allowed = False
+    with case.refuses(409, "QUOTE_PLAN_BLOCKED") as answer:
+        answer(case.write(OPS, "/send", {"digest": case.digest}))
+    assert case.preview().status_code == 409
+
+
+def test_refusal_reason_is_an_original_and_never_an_approval_reason(case):
+    ok(case.approved().receipt("rejected", customer_reason="不續約"))
+    read = case.read()
+    assert read["customer_reason"] == "不續約" and read["reason"] is None
+
+
+def test_returned_terms_diff_and_original_can_be_traced(case):
+    ok(case.create())
+    ok(case.review("return", "請調整金額"))
+    ok(case.revise())
+    assert case.read()["changes"] == ["amount"]
+    assert case.read()["diff"] == [{"field": "amount", "before": QUOTE_TERMS.amount, "after": "1350.00"}]
+    assert case.read(version=2)["reason"] == "請調整金額"
+
+
+def test_application_conditions_use_the_bound_progress_only(case):
+    ok(case.approved().receipt("accepted"))
+    case.originals.progress = {
+        "preceding_contract_id": case.contract, "package_version_id": QUOTE_TERMS.package_version_id,
+        "customer_signature": {"state": "verified"}, "company_acceptance": "accepted",
+        "checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "pending"},
+        "payment": {"state": "pending"}, "contract_state": "pending", "contract_id": str(uuid4()),
+    }
+    assert case.read()["application_conditions"] == ["business_clearance", "payment", "contract"]
+    ok(case.review("withdraw", "原件撤回"))
+    assert case.read()["contract_impact"] == "contract_review"
+    assert not case.accepted()
+
+
+def test_assessment_source_change_and_rollback(case):
+    grant(case)
+    case.host.authority.grant = replace(case.host.authority.grant, save_allowed=True)
+    url = f"/pricing/opportunities/{case.opportunity}/assessment"
+    key = str(uuid4())
+    data = {"choice": "trial", "version": "0"}
+    assert case.send(SALES, "POST", url, data, version="old", key=key).status_code == 412
+    assert ok(assessment(case))["saved_version"] == 0
+    ok(case.send(SALES, "POST", url, data, version="read-7", key=key))
+    case.host.authority.grant = replace(case.host.authority.grant, save_allowed=False)
+    assert case.send(SALES, "POST", url, data, version="read-7", key=key).status_code == 403
+    assert "saved_choice" not in ok(assessment(case))
+
+
+def test_review_plan_missing_and_get_body(case):
+    path = "/pricing/plans/" + str(uuid4())
+    assert case.send(SALES, "POST", path + "/submit_service_plan", {}, version=1).status_code == 404
+    assert case.send(SALES, "GET", path, {"bad": "body"}).status_code == 422
+
+
+def test_review_plan_incomplete(case, monkeypatch):
+    path = "/pricing/plans/" + str(uuid4())
+    case.originals.now = NOW
+    monkeypatch.setattr(case.originals, "content", lambda *args: (PLAN_TERMS, ()))
+    response = case.send(SALES, "POST", path + "/create_service_plan", {"terms_ref": "draft"}, version=0)
+    assert response.status_code == 201
+    assert str(case.host.plans.correlation) == response.headers["X-Correlation-Id"]
+    blocked = case.send(SALES, "POST", path + "/submit_service_plan", {}, version=1)
+    assert blocked.status_code == 409 and "approval." in blocked.json()["detail"]
+
+
+def test_review_unapproved_disclosure(case):
+    grant(case, purpose="other")
+    case.host.authority.grant = replace(case.host.authority.grant, disclosure_policy="draft-unapproved")
+    assert assessment(case).status_code == 404
+
+
+@pytest.mark.parametrize("revise", [False, True])
+def test_review_withdrawn_consent(case, revise, monkeypatch):
+    case.approved()
+    first = {"quote_digest": case.digest, "approval_id": case.approval}
+    ok(case.review("withdraw", "撤回"))
+    if revise:
+        ok(case.revise())
+        ok(case.review())
+    def strict(actor, snapshot, review, ref):
+        receipt = case.originals.receipts[ref]
+        return receipt if receipt.quote_digest == snapshot.digest else None
+    monkeypatch.setattr(case.originals, "verified_receipt", strict)
+    assert case.receipt("accepted", **first).status_code == 409
+    assert case.read()["clarifications"][0]["version"] == 2
+    assert not case.accepted()
+
+
+def test_review_invalid_rights(case):
+    case.originals.contact_allowed = 1
+    assert case.create().status_code == 503
+    case.originals.contact_allowed = True
+    case.originals.active_codes = set()
+    assert case.create().status_code == 503
+    with pytest.raises(ValueError):
+        replace(case.originals.binding, cleared_refusals=set())
+
+
+def test_review_other_refusal_blocks_preview_and_application(case):
+    case = Case(case.host, case.originals, str(uuid4()), case.contract)
+    case.approved()
+    binding = case.originals.binding
+    other = Case(case.host, case.originals, case.customer, case.contract)
+    other.assign(OTHER_SALES, str(uuid4()))
+    ok(other.create(OTHER_SALES), 201)
+    ok(other.review())
+    evidence = str(uuid4())
+    ok(other.receipt("rejected", evidence=evidence))
+    case.originals.binding = binding
+    assert case.preview().status_code == 409
+    ok(case.receipt("accepted"))
+    assert not case.accepted()
+    case.originals.binding = replace(binding, cleared_refusals=frozenset({evidence}))
+    assert case.accepted()
+
+
+def test_review_plan_source_outage(case, monkeypatch):
+    def unavailable(*args):
+        raise ValueError("source failure")
+    monkeypatch.setattr(case.originals, "content", unavailable)
+    url = "/pricing/plans/" + str(uuid4()) + "/create_service_plan"
+    assert case.send(SALES, "POST", url, {"terms_ref": "draft"}, version=0).status_code == 503
+
+
+def test_review_controls_target_approved_release_under_new_draft(case, monkeypatch):
+    path = "/pricing/plans/" + str(uuid4())
+    case.originals.now = NOW
+
+    def change(actor, operation, version, **payload):
+        return ok(case.send(actor, "POST", path + "/" + operation + "_service_plan", payload, version=version))
+
+    change(SALES, "create", 0, terms_ref="draft")
+    change(SALES, "submit", 1)
+    case.originals.now = NOW + HOUR
+    change(CHECKER, "decide", 2, evidence_id="approve")
+    case.originals.now = LIVE
+    monkeypatch.setattr(case.originals, "content", lambda *args: (replace(PLAN_TERMS, offer_version="new-draft"), ()))
+    assert change(SALES, "revise", 3, terms_ref="revision")["status"] == "draft"
+
+    def control(actor, plan, ref):
+        options = {"suspension_id": "suspend"} if ref == "resume" else {}
+        return decision(plan, ref, LIVE, number=1, actor_id=str(actor.actor_id), evidence_id=ref, **options)
+
+    monkeypatch.setattr(case.originals, "decision", control)
+    monkeypatch.setattr(case.originals, "plan_availability", lambda plan: reading(plan, LIVE, number=1))
+    assert change(CHECKER, "suspend", 4, evidence_id="suspend")["status"] == "suspended"
+    assert change(CHECKER, "resume", 5, evidence_id="resume")["status"] == "effective"
+    assert ok(case.send(SALES, "GET", path))["status"] == "draft"
+
+
+def test_review_progress_value_error_is_unknown(case, monkeypatch):
+    ok(case.approved().receipt("accepted"))
+
+    def malformed(snapshot):
+        raise ValueError("unreadable original")
+
+    monkeypatch.setattr(case.host.services.quotes, "_progress", malformed)
+    assert case.read()["application_conditions"] == ["unknown"]
+    ok(case.review("withdraw", "撤回"))
+    assert case.read()["contract_impact"] == "verify_before_action"

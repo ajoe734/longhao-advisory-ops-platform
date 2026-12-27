@@ -1,0 +1,6 @@
+--- a/qa/test_ux_v4_compliance.py
++++ b/qa/test_ux_v4_compliance.py
+@@ -82,2 +82,3 @@
+         "service_scope": scope, "source_ref": "campaign:synthetic-ux18",
++        "valid_from": "2025-01-01T00:00:00Z", "valid_until": "2099-12-31T00:00:00Z",
+     }

@@ -1,0 +1,26 @@
+{
+  "event_id": "07153d87-d243-5345-8c8c-d541ed6473b0",
+  "event_type": "compliance.usage_review_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M14",
+  "aggregate_type": "compliance_material",
+  "aggregate_id": "80b5d626-6054-5149-be57-cb507204884f",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "compliance.usage_review_changed:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "8093a4f921f657076e9e699987e71d3f2b486df6751f79f34f93725ee4f82a6e",
+  "payload": {
+    "compliance_material_id": "80b5d626-6054-5149-be57-cb507204884f",
+    "case_id": null,
+    "use_id": null,
+    "target_id": null,
+    "request_id": null,
+    "action": "deviation_opened"
+  }
+}
