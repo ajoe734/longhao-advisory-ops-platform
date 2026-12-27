@@ -15413,3 +15413,170 @@ index f26596e3..4f40ea24 100644
    "create_kyc_submission": {
      "module": "M03",
      "request": {
+diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
+index 37600856..67dd9111 100644
+--- a/config/rbac-matrix.csv
++++ b/config/rbac-matrix.csv
+@@ -34,8 +34,8 @@ M02,terminate_contract,POST,/contracts/{contract_id}/termination,contract_operat
+ M02,list_customer_entitlements,GET,/customers/{customer_id}/entitlements,contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
+ M02,evaluate_entitlements,POST,/contracts/{contract_id}/entitlement-evaluations,entitlement_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+ M02,suspend_entitlement,POST,/entitlements/{entitlement_id}/suspension,contract_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+-M02,list_member_portfolio_workspaces,GET,/member-portfolio-workspaces,member|member_portfolio_advisor|member_portfolio_supervisor,self_or_authorized_staff,verified customer or active advisor assignment or tenant supervisor
+-M02,get_member_portfolio_workspace,GET,/member-portfolio-workspaces/{contract_id},member|member_portfolio_advisor|member_portfolio_supervisor,self_or_authorized_staff,verified customer or active advisor assignment or tenant supervisor
++M02,list_member_portfolio_workspaces,GET,/member-portfolio-workspaces,member|member_portfolio_advisor|member_portfolio_supervisor|contract_operator|contract_supervisor,self_or_authorized_staff,verified customer or active advisor assignment or tenant supervisor or status-only contract staff
++M02,get_member_portfolio_workspace,GET,/member-portfolio-workspaces/{contract_id},member|member_portfolio_advisor|member_portfolio_supervisor|contract_operator|contract_supervisor,self_or_authorized_staff,verified customer or active advisor assignment or tenant supervisor or status-only contract staff
+ M02,set_member_portfolio_authorization,POST,/member-portfolio-workspaces/{contract_id}/authorization,member,self,verified contract owner + purposes + policy version
+ M02,bind_member_portfolio_source,POST,/member-portfolio-workspaces/{contract_id}/portfolio,member_portfolio_supervisor,tenant_and_scope,effective personalized entitlement + verified source and advisor + current profile and consent
+ M02,report_member_portfolio_adoption,POST,/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/adoption-reports,member,self,verified contract owner + reporting scope + own published decision + active binding
+@@ -320,3 +320,17 @@ M13,list_service_activities,GET,/service-activities,service_agent|service_superv
+ M13,create_service_activity,POST,/service-activities,service_agent,tenant_and_scope,tenant + active contract service + published research
+ M13,record_activity_attendance,POST,/service-activities/{activity_id}/attendance,service_agent,tenant_and_scope,tenant + attendance evidence + current contact consent
+ M13,cancel_service_activity,POST,/service-activities/{activity_id}/cancellation,service_agent,tenant_and_scope,tenant + no recorded attendance
++M02,list_member_external_reference_requests,GET,/member-portfolio-workspaces/{contract_id}/reference-requests,member|member_portfolio_advisor|member_portfolio_supervisor|contract_operator|contract_supervisor,tenant_and_scope,same customer + active consent + original request only
++M02,request_member_external_reference,POST,/member-portfolio-workspaces/{contract_id}/reference-requests,member_portfolio_supervisor,tenant_and_scope,same customer + active consent + original request only
++M02,reconcile_member_external_reference,POST,/member-portfolio-workspaces/{contract_id}/reference-requests/{request_id}/reconcile,member_portfolio_supervisor,tenant_and_scope,same customer + active consent + original request only
++M02,list_member_data_requests,GET,/member-portfolio-workspaces/{contract_id}/data-requests,member|member_portfolio_advisor|member_portfolio_supervisor,tenant_and_scope,owner or assigned advisor or supervisor + original request + role-specific action
++M02,request_member_data_update,POST,/member-portfolio-workspaces/{contract_id}/data-requests,member_portfolio_advisor|member_portfolio_supervisor,tenant_and_scope,owner or assigned advisor or supervisor + original request + role-specific action
++M02,supplement_member_data_update,POST,/member-portfolio-workspaces/{contract_id}/data-requests/{request_id}/supplement,member,self,owner or assigned advisor or supervisor + original request + role-specific action
++M02,resolve_member_data_update,POST,/member-portfolio-workspaces/{contract_id}/data-requests/{request_id}/resolve,member_portfolio_advisor|member_portfolio_supervisor,tenant_and_scope,owner or assigned advisor or supervisor + original request + role-specific action
++M02,request_member_privacy_deletion,POST,/member-portfolio-workspaces/{contract_id}/privacy-requests,member,self,verified owner + retention review
++M02,resolve_member_remaining_review,POST,/member-portfolio-workspaces/{contract_id}/remaining-review-resolutions,contract_operator|contract_supervisor,tenant_and_scope,contract staff + tenant + original review
++M02,list_member_portfolio_remaining_reviews,GET,/member-portfolio-remaining-reviews,contract_operator|contract_supervisor,tenant_and_scope,contract staff + tenant + original review
++M02,list_member_execution_discrepancies,GET,/member-portfolio-workspaces/{contract_id}/discrepancies,member|member_portfolio_advisor|member_portfolio_supervisor,tenant_and_scope,verified customer or assigned staff + current purpose + decision binding
++M02,report_member_execution_discrepancy,POST,/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/discrepancies,member_portfolio_advisor|member_portfolio_supervisor,tenant_and_scope,verified customer or assigned staff + current purpose + decision binding
++M02,resolve_member_execution_discrepancy,POST,/member-portfolio-workspaces/{contract_id}/discrepancies/{discrepancy_id}/resolve,member_portfolio_supervisor,tenant_and_scope,verified customer or assigned staff + current purpose + decision binding
++M02,get_member_portfolio_execution_outcome,GET,/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/execution-outcome,member|member_portfolio_advisor|member_portfolio_supervisor,tenant_and_scope,verified customer or assigned staff + current purpose + decision binding
+diff --git a/qa/test-catalog.json b/qa/test-catalog.json
+index fbda83f6..5acc1085 100644
+--- a/qa/test-catalog.json
++++ b/qa/test-catalog.json
+@@ -2,7 +2,7 @@
+   "schema_version": "1.0.0",
+   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
+   "scope": "all_fourteen_modules",
+-  "module_case_count": 239,
++  "module_case_count": 243,
+   "end_to_end_case_count": 14,
+   "tests": [
+     {
+@@ -937,6 +937,120 @@
+         "冪等與 CAS 證據"
+       ]
+     },
++    {
++      "id": "UAT-UX5-MEMBER-01",
++      "requirement_id": "UC-09-A",
++      "task_id": "UX5-MEMBER",
++      "module": "M02",
++      "title": "外部參照回執遺失",
++      "given": "本人有效授權且外部已建立",
++      "when": "主管查原申請並以相同鍵重試",
++      "expected": "僅一筆本人參照，拒絕錯會員或跨租戶",
++      "operation_ids": [
++        "list_member_external_reference_requests",
++        "request_member_external_reference",
++        "reconcile_member_external_reference"
++      ],
++      "tables": [
++        "contract.contract",
++        "contract.entitlement"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "合成帳號 HTTP 正反例與版本",
++        "稽核、事件與冪等重播紀錄"
++      ]
++    },
++    {
++      "id": "UAT-UX5-MEMBER-02",
++      "requirement_id": "UC-09-B",
++      "task_id": "UX5-MEMBER",
++      "module": "M02",
++      "title": "來源更新與矛盾",
++      "given": "會員來源相互矛盾",
++      "when": "指派顧問提案、本人補件、核定更新",
++      "expected": "限制相依建議且恢復後不補發，保留原案與責任人",
++      "operation_ids": [
++        "list_member_data_requests",
++        "request_member_data_update",
++        "supplement_member_data_update",
++        "resolve_member_data_update"
++      ],
++      "tables": [
++        "contract.contract",
++        "contract.entitlement"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "合成帳號 HTTP 正反例與版本",
++        "稽核、事件與冪等重播紀錄"
++      ]
++    },
++    {
++      "id": "UAT-UX5-MEMBER-03",
++      "requirement_id": "UC-09-C",
++      "task_id": "UX5-MEMBER",
++      "module": "M02",
++      "title": "撤回後剩餘履約與資料權利",
++      "given": "會員撤回使用授權",
++      "when": "本人請求刪除，契約營運查看並結案",
++      "expected": "保留法定證據，不揭露持倉，重送不新增待辦",
++      "operation_ids": [
++        "request_member_privacy_deletion",
++        "resolve_member_remaining_review",
++        "list_member_portfolio_remaining_reviews"
++      ],
++      "tables": [
++        "contract.contract",
++        "contract.entitlement"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "合成帳號 HTTP 正反例與版本",
++        "稽核、事件與冪等重播紀錄"
++      ]
++    },
++    {
++      "id": "UAT-UX5-MEMBER-04",
++      "requirement_id": "UC-10-C",
++      "task_id": "UX5-MEMBER",
++      "module": "M02",
++      "title": "實績與差異結案",
++      "given": "會員已有私人交付",
++      "when": "分用途查看實績及更正，提出差異並核定",
++      "expected": "自述與實績分離，撤權不得查證據，受限案依政策行政結案",
++      "operation_ids": [
++        "list_member_execution_discrepancies",
++        "report_member_execution_discrepancy",
++        "resolve_member_execution_discrepancy",
++        "get_member_portfolio_execution_outcome"
++      ],
++      "tables": [
++        "contract.contract",
++        "contract.entitlement"
++      ],
++      "level": "module_integration",
++      "status": "NOT_RUN",
++      "actual_result": null,
++      "executed_at": null,
++      "evidence_refs": [],
++      "required_evidence": [
++        "合成帳號 HTTP 正反例與版本",
++        "稽核、事件與冪等重播紀錄"
++      ]
++    },
+     {
+       "id": "UAT-M03-001",
+       "requirement_id": "REQ-M03-001",
