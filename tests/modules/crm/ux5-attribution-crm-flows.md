@@ -200,3 +200,21 @@ sys.exit(pytest.main(["-q", "--tb=line", "-p", "no:cacheprovider", *args]))
 | 期間 | run_crm_regression tests/modules/analytics --tb=line | 退出 1，379 通過、1 失敗、13 xfailed、0 略過。唯一失敗為 test_ux5_remaining_product_gaps.py:1396 的 test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering，聯絡命令 422，歸 UX5-KPI-DEV-27 |
 
 本輪新增阻礙為公司名單及 QA 的四個合成交易時序案例，與上述分析失敗無關。尚未交 Claude 獨審、未有候選 CI 或合併。取得共用合成流程修改範圍後，修正前述兩個時間，再複驗整套。符合條件時交 Claude 首輪一次列全問題和同類反例。UX5-KPI-DEV-27 合併後以一般合併同步 dev，新版重新驗證、獨審與 CI。母卡兩項正式驗收仍保留。
+
+### G10 付款邊界複驗（UX5-ATTRIBUTION-DEV-16）
+
+基準 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`，前版 `0321bf2b1f0d24262ce52f549d54e1a983e139cc`，實作與測試版 `8f9e8dbb8c9cf88e609b26b7d2416789f33760f3`。本輪為 owner 自查，尚未送獨審。
+
+前版加上 A 的 at_payment、payment_before_open 後執行 `run_crm_regression tests/modules/crm/test_ux5_attribution_crm_flows.py -k g10_activity --tb=line`，退出 0，4 通過、18 未選。活動與付款同時、付款早於開案均拒絕，除拒絕稽核外零寫入。既有期間檢查使開案前成交不可能取得合格活動，故移除 service.decide_conversion 改採付款意向時間的分支。source_policy、synthetic_sources 與 W 的 transaction_at 統一回傳單一時間或 None，採契約生效與付款較早者，再與既有上游時間取早。未改公開 HTTP、事件、資料庫或正式政策。
+
+以下沿用上方 run_crm_regression，附加 --tb=line。先合跑公司名單與 QA 發生 11 個收集錯誤（退出 2），分開重跑得到下表。各套均 0 略過。
+
+| 8f9e8dbb 命令 | 退出碼 | 結果 |
+| --- | --- | --- |
+| run_crm_regression tests/modules/crm | 0 | 229 通過，含上述 4 例和 jsdom |
+| run_crm_regression tests/modules/ownership_pool | 1 | 272 通過、2 失敗，同上 C-E01、F-N01 |
+| run_crm_regression qa/test_ux_v4_crm.py | 1 | 5 通過、2 失敗，同上 failed_upgrade、revoked_consent |
+| run_crm_regression tests/modules/analytics | 1 | 379 通過、1 失敗、13 xfailed，同上 UX5-KPI-DEV-27 的 historical_crm_contact_outcomes |
+| python scripts/validate_docs.py && python scripts/validate_contracts.py | 0 | 文件與契約通過，321 操作、634 schema、76 事件、584 正例、597 反例 |
+
+以前述探針兩個檔案合併選取，使用 `-k 'returned_customer or two_claims_are_ruled or failed_upgrade or revoked_consent'`。前版原始測資退出 1，4 失敗（422）、25 未選。8f9e8dbb 原始測資見整套結果。8f9e8dbb 僅於記憶體套用上述兩處時間修正後退出 0，4 通過、25 未選。仍須 Supervisor 擴充範圍至 apps/api/src/longhao_platform/synthetic_seed.py 後落地複驗。未變更共用檔、原斷言或母卡驗收。
