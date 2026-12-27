@@ -22,6 +22,19 @@ class Receipt(unittest.TestCase):
             for index in range(count):
                 self.frame(name, index, 1440)
 
+        self.rows["delivery"]["provider"] = {
+            "original_lookups": 1, "sends": 0, "reference": "synthetic-ops-original",
+        }
+
+    def test_accepted_response_alone_cannot_prove_safety(self):
+        delivery = self.rows["delivery"]
+        evidence = delivery.pop("provider")
+        self.assertRaises(ValueError, self.check)
+        for field, value in [("original_lookups", 0), ("original_lookups", 2), ("sends", 1), ("reference", "other")]:
+            with self.subTest(field=field, value=value):
+                delivery["provider"] = {**evidence, field: value}
+                self.assertRaises(ValueError, self.check)
+
     def frame(self, name, index, width):
         # Stub only the PNG header and payload used for dimension and digest checks.
         raw = b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", width, 900) + bytes(1000)

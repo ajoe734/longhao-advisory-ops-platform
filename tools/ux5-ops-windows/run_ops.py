@@ -28,6 +28,9 @@ def verify(folder, product, tool):
             raise ValueError(name)
     if set(receipt["cases"]) != set(CASES):
         raise ValueError("incomplete inventory")
+    delivery = receipt["cases"]["delivery"]
+    if delivery.get("provider") != {"original_lookups": 1, "sends": 0, "reference": "synthetic-ops-original"}:
+        raise ValueError("delivery provider evidence")
     for name, row in receipt["cases"].items():
         count, actions = CASES[name]
         writes = row["writes"]
@@ -48,9 +51,11 @@ def verify(folder, product, tool):
 def serve():
     import run_windows
     from longhao_platform.synthetic_world import existing_world
-    from unittest.mock import patch
+    from unittest.mock import Mock, patch
 
     build = run_windows.build_fixture
+
+    observations = {}
 
     def seeded(mode):
         app, scenarios, records = build(mode)
@@ -64,6 +69,8 @@ def serve():
             raise RuntimeError("missing unknown original")
         target = messages[0]
         channel.seed_accepted(target.provider_idempotency_key, "synthetic-ops-original")
+        channel.lookup = Mock(wraps=channel.lookup)
+        observations.update(channel=channel, target=target, repository=world.modules["M09"].repository)
         # Fail the run even when a product caller catches the unexpected send.
         def forbidden_send(*args, **kwargs):
             Path("unexpected-send").touch()
@@ -74,6 +81,19 @@ def serve():
 
     with patch.object(run_windows, "build_fixture", seeded):
         run_windows.serve_fixture("smoke")
+    # Check after shutdown so late calls count too. Never export the provider key.
+    target = observations["target"]
+    channel = observations["channel"]
+    channel.lookup.assert_called_once_with(target.channel, target.provider_idempotency_key)
+    if Path("unexpected-send").exists():
+        raise RuntimeError("delivery replay")
+    ref = observations["repository"].read(
+        lambda state: state.deliveries[target.tenant_id, target.id].provider_message_ref)
+    if ref != "synthetic-ops-original":
+        raise RuntimeError("wrong delivery reference")
+    Path("provider.json").write_text(json.dumps({
+        "original_lookups": channel.lookup.call_count, "sends": int(Path("unexpected-send").exists()), "reference": ref,
+    }), encoding="utf8")
 
 
 def main():
@@ -117,6 +137,10 @@ def main():
         raise RuntimeError("delivery replay")
     if proc.returncode:
         raise RuntimeError("fixture shutdown")
+    path = output / "receipt.json"
+    collected = json.loads(path.read_text(encoding="utf8"))
+    collected["cases"]["delivery"]["provider"] = json.loads((product / "provider.json").read_text(encoding="utf8"))
+    path.write_text(json.dumps(collected, indent=2, ensure_ascii=False), encoding="utf8")
     verify(output, receipt["product"], receipt["tool"])
     print("OPS receipt SHA-256", hashlib.sha256((output / "receipt.json").read_bytes()).hexdigest())
 

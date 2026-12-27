@@ -15,7 +15,7 @@ python3 -B tools/ux5-ops-windows/test_receipt.py
 執行 [七組操作](../../apps/admin/tests/ux5/UX5-OPS/journeys.mjs)，
 包含無權讀取、投遞未知查原與異人結案、供應商退出、資安圍堵與保全、
 個資補正、演練退回、失敗後改點還原及獨立驗證。
-只在 fake channel 預置已接受的原結果，再次送件會令作業失敗。
+只在 fake channel 預置已接受的原結果。關閉測試服務後核對原通路與原鍵查詢恰好一次、未重送、原案保存同一參照。核對 receipt.json 的 cases.delivery.provider，缺證或不符均失敗。
 角色、保存期限、備援目標與通報政策仍待核定。
 
 下載 `ux5-ops-<run_id>-<attempt>` 後核對工作流結論、日誌中的收據 SHA-256、
