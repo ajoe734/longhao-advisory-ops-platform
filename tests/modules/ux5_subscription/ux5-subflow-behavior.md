@@ -2322,3 +2322,30 @@ for rev in bfa62ff40eb8786b10f9464ae828ef54605eeba4 27d363001a66628abac871c1b9fe
 done
 (cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
 ```
+
+### 11.46 S04.3 續約計費週期
+
+Owner 核對 UC-04-D 步驟 2、3。共同基底 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6，舊版 a6f63d8e480df7f2e6dc8d375c0602e738c64145，實作 b261b385cf2eec696edbafa38a4f96cc9069212b，回歸版 284bd4351bbbd81f61b4de319ce90fe4e74bcc16，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480。Node 22.23.5。沒有變更 API、事件、角色或 migration。
+
+| 情境與原始碼 | 驗證 | 限制 |
+|---|---|---|
+| api/build_contracts.py 的 ServiceSelection 接受 one_time。M02 service.py 的 _contract_actions 可提供變更操作，但 create_contract_amendment 只接受 month、year。apps/admin/src/features/contracts_entitlements/renewalInstruction.ts 的 renewalBillingLabel、matchesManualRenewal 及 ContractChangePanel.tsx 只開放單項月繳、年繳直接續約。apps/admin/src/screens/onboarding.tsx 的 ContractCase.change 在確認金額前列出週期。 | apps/admin/tests/subscription-change.test.mjs 掛載 ContractScreen，合成 HTTP。舊版一次性服務出現確認，月繳與年繳確認均只列金額，3 敗退出 1。實作版 3 過退出 0，一次性無確認、無 POST、可填單約終止，月繳與年繳核實確認文字及送出內容。 | 未啟動網站或實際扣款。 |
+| 多服務自動續訂意願 | 實作版兩檔 117 過 3 敗退出 1，三例等待不適用的手動續約按鈕。改等意願選項，保留原命令與權限斷言。回歸版與 dev 合成樹 08cb6e57f4bc0a105cfd6c6aea9f00ecdf3fe894 各 15 過退出 0。回歸版 tsc 及兩檔 120 過、0 跳過，退出 0。 | 合成樹只驗指定案例。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 尚未交審。§11.44 跨範圍接回仍待協調，#678 與 #665 均 OPEN。 | 待 PG16、Windows、1440×900、完整 CI、合併與驗收。 |
+
+在回歸版根目錄執行以下命令。
+
+```bash
+set -eo pipefail
+f=apps/admin/tests/subscription-change.test.mjs
+for rev in a6f63d8e 284bd435 $(git merge-tree --write-tree 284bd435 b922c77e); do
+  d=$(mktemp -d)
+  git archive "$rev" apps/admin | tar -xC "$d"
+  cp "$f" "$d/$f"
+  ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+  pattern='UC-11 F-E04|renewal billing interval'
+  if [ "$rev" = a6f63d8e ]; then pattern='renewal billing interval'; fi
+  node --test --test-name-pattern="$pattern" "$d/$f" || echo "exit=$?"
+done
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+```
