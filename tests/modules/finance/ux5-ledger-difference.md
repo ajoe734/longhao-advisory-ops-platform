@@ -438,6 +438,34 @@ check_offline tests/e2e/ux5_uat/test_service.py::{test_interrupted_flow_is_a_fai
 - resume 退出 1，目錄 3 例與服務寫入 13 例通過。共用測資 1 敗，經 `reconciliation_evidence` 到 `receipt.py:1868 reconciliation_original` 拒絕原件，與 S15.1 單案同一錯誤。隔離版 81439c56 的 combined 單案 1 過，僅供定位。
 - service-tail 退出 0，服務中斷、命令列分派與掛載共 5 過。兩組各有 2 項相依套件棄用警告。以上結果分開計算，未取得完整套件通過證據。
 
+### 交叉檢查 PR #619 與按日認列測資
+
+以同一基準 313f3a1f 的 `fb10c7a15c8977595ce8f67bb17a9fc5cf2f71d8` 執行
+`check_offline qa/test_ux_v4_finance.py qa/test_ux_v5_ledger.py tests/modules/ux5_ledger`。
+77 過，退出 0，Starlette TestClient 相依套件棄用警告 1 筆。原始紀錄在
+`.artifacts/ux5-ledger-c2-1227/fb10-regression`。本輪只更新驗證紀錄，未更動產品、契約或遷移。
+
+在獨立 Git 索引按檔檢查 four-consumers.patch，結果見同目錄 fb10-compat。
+fb10c7a1 和 dev b6992408 均四檔相容。#569 的 receipt.py 與 #592、#607 的兩份
+40 天測試也能套用。#567 和 #619 的歸屬測試不能直接套用。
+#619 的 `af04ec3f068d885ae7ef11ab72e84ce97b5dde3f` 三方檢查即使退出 0 仍報
+`with conflicts`。該版引入 WINDOWS 和 termination_request，須保留兩者。
+若 #619 先合併，原補丁排除 ownership_pool，該檔改用下列替代補丁。
+僅新增 earned_refund_window 匯入並限制在 test_c_e03_refund_and_termination_only_add_an_adjustment
+的 month_close 呼叫，保留 500 元請求、回執與終止驗證。
+
+```bash
+(
+  export GIT_INDEX_FILE=$(mktemp -d)/index
+  git read-tree af04ec3f068d885ae7ef11ab72e84ce97b5dde3f &&
+  git apply --cached --check --verbose ../../../ux5-ledger-c2-1227/ownership-after-619.patch
+)
+```
+
+替代補丁 SHA-256 為 `8660745dcade9997629e1e1b0ce24dda2d1ad4365dba8cdc57782098a919bb25`。
+檢查退出 0，只驗文字相容性。四檔尚未獲本卡寫入範圍，未套用或在 #619 上執行行為測試。
+原 PR #589 仍是 5679d01b，兩項合併後驗收均未取得。
+
 ## 歷史附錄：舊版 run.py 與 receipt.py 差異
 
 ```diff
