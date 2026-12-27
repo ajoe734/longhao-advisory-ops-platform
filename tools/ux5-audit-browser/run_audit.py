@@ -1,5 +1,8 @@
 """Hosted UC-20 collector and offline receipt verifier."""
+from contextlib import contextmanager
 import hashlib
+import os
+import time
 import json
 import math
 import re
@@ -19,6 +22,46 @@ def manifest():
             if line.startswith(("|UC-", "|S20.")) for row in [line.strip("|").split("|")]}
 
 
+def serve():
+    sys.path.insert(0, str(Path.cwd() / "tests/e2e/ux5_uat"))
+    import run
+
+    class SuccessOnlyWorld(run.AuditWorld):
+        def available(self):
+            # UC-20-A-E01 is an outcome gap, not a two-row sampling capacity error.
+            return self.rows if (self.directory / "audit-complete").is_file() else self.rows[:1]
+
+    run.AuditWorld = SuccessOnlyWorld
+    run.serve()
+
+
+@contextmanager
+def fixture(repo, env):
+    env.update(PYTHONPATH=os.pathsep.join(map(str, (repo / "apps/api/src", repo))),
+               LONGHAO_ADMIN_ROOT=str(repo / "apps/admin/dist"))
+    listener = repo / "listener.port"
+    require(not listener.exists(), "stale fixture")
+    with subprocess.Popen([sys.executable, "-s", "-B", __file__, "_serve"], cwd=repo,
+                          env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as server:
+        try:
+            deadline = time.monotonic() + 120
+            while not listener.exists():
+                require(server.poll() is None and time.monotonic() < deadline, "fixture startup")
+                time.sleep(0.2)
+            port = int(listener.read_text(encoding="ascii"))
+            require(1024 <= port <= 65535 and server.poll() is None, "invalid listener")
+            yield f"http://127.0.0.1:{port}"
+            require(server.poll() is None, "fixture exited early")
+        finally:
+            server.stdin.close()
+            try:
+                server.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+        require(server.returncode == 0, "fixture shutdown")
+
+
 def collect(repo, output, channel, run_id, tool):
     sys.path.insert(0, str(repo / "tests/e2e/ux5_uat"))
     import run
@@ -27,7 +70,7 @@ def collect(repo, output, channel, run_id, tool):
     output.mkdir(parents=True)
     (repo / "audit-binding.json").write_text(json.dumps(binding), encoding="utf8")
     env = run.environment()
-    with run.fixture(repo, env, {}) as origin:
+    with fixture(repo, env) as origin:
         result = subprocess.run(["node", HERE / "audit.mjs", origin, output], cwd=repo,
                                 input=json.dumps(dict(binding=binding, widths=WIDTHS)), text=True, env=env)
     receipt = output / "receipt.json"
@@ -93,7 +136,7 @@ def screenshot(folder, shot, width, file, expected):
 
 LEAD = "c3601c02-757f-5217-8e71-5f75cebff2e9"
 REVIEWER = "f0450806-07e0-5931-b40d-1fd3acd5d570"
-GAP = "母體筆數不足以按規則抽樣。請核對來源範圍與抽樣數量。確認後請按「重新載入」核對計畫。"
+GAP = "母體缺少成功或失敗紀錄。請資料責任人核對並補足各類結果。母體缺少結果類型：failed。確認後請按「重新載入」核對計畫。"
 
 
 def verify_gap(check, world, origin):
@@ -102,30 +145,33 @@ def verify_gap(check, world, origin):
     title = f"合成抽樣 {world['binding']['run_id']} {check['width']}"
     require(plan["title"] == title and plan["lead_id"] == LEAD and plan["tenant_id"] == TENANT
             and plan["reviewer_id"] == plan["approval"]["actor_id"] == REVIEWER
-            and plan["version"] == 2 and plan["samples"] == [] and plan["evidence_pack"] is None,
+            and plan["version"] == 3 and plan["samples"] == [] and plan["evidence_pack"] is None,
             "unrelated or mutated plan")
     ids = [r["id"] for r in world["originals"]]
     require(len(set(ids)) == 3 and [r["outcome"] for r in world["originals"]] ==
             ["success", "failed", "denied"], "wrong upstream data")
     steps = check["steps"]
-    require([s["action"] for s in steps] == ["create", "approve", "initial", "reject", "unchanged"]
-            and [s["status"] for s in steps] == [201, 200, 200, 409, 200]
-            and steps[3]["code"] == "AUDIT_POPULATION_INSUFFICIENT"
-            and steps[3]["source_id"] == steps[2]["ids"][0] and len(steps[2]["ids"]) == 2
-            and steps[2]["ids"] == ids[:2] and steps[3]["message"] == GAP
-            and [s["actor"] for s in steps] == ["internal-auditor", "audit-reviewer"] + ["internal-auditor"]*3
-            and [s.get("version") for s in steps] == [1, 2, None, None, 2]
-            and [s.get("expected_version") for s in steps] == [0, 1, None, 2, None]
+    require([s["action"] for s in steps] == ["create", "approve", "initial", "reject", "unchanged", "record-gap", "basis"]
+            and [s["status"] for s in steps] == [201, 200, 200, 409, 200, 201, 200]
+            and steps[3]["code"] == "AUDIT_POPULATION_OUTCOME_GAP"
+            and steps[3]["source_id"] == steps[2]["ids"][0] and len(steps[2]["ids"]) == 1
+            and steps[2]["ids"] == ids[:1] and steps[3]["message"] == GAP
+            and [s["actor"] for s in steps] == ["internal-auditor", "audit-reviewer"] + ["internal-auditor"]*5
+            and [s.get("version") for s in steps] == [1, 2, None, None, 2, 3, None]
+            and [s.get("expected_version") for s in steps] == [0, 1, None, 2, None, 2, None]
             and steps[4]["samples"] == [] and steps[4]["evidence_pack"] is None, "gap assertions")
+    require(steps[5]["missing"] == ["failed"] and steps[6]["gap_id"] == steps[5]["gap_id"]
+            and steps[5]["gap_id"], "missing history")
     writes = check["writes"]
-    require(len(writes) == 3 and "match" not in writes[0], "write count")
-    for req, status, match in zip(writes, [201, 200, 409], [None, '"1"', '"2"'], strict=True):
+    require(len(writes) == 4 and "match" not in writes[0], "write count")
+    for req, status, match in zip(writes, [201, 200, 409, 201], [None, '"1"', '"2"', '"2"'], strict=True):
         require(req["status"] == status and req.get("match") == match and req["key"]
                 and "failure" not in req and json.loads(req["body"]), "write contract")
     api = origin + "/api/v1/audit/plans"
     base = api + "/" + plan_id
-    require([w["url"] for w in writes] == [api, base+"/approval", base+"/samples"]
-            and len({w["key"] for w in writes}) == 3, "wrong endpoint or reused key")
+    require([w["url"] for w in writes] == [api, base+"/approval", base+"/samples", base+"/population-gaps"]
+            and len({w["key"] for w in writes}) == 4, "wrong endpoint or reused key")
+    require(json.loads(writes[3]["body"]) == {"note": "請補足失敗及拒絕事件"}, "gap note")
     create = json.loads(writes[0]["body"])
     require(create["title"] == title and create["reviewer_id"] == REVIEWER and create["kind"] == "annual"
             and all(create[k] == world["scope"][k] for k in ("period_start", "period_end", "scopes")),
@@ -168,7 +214,9 @@ def verify(folder, channel, run_id, tool, digest):
 
 if __name__ == "__main__":
     folder = Path("evidence").resolve()
-    if sys.argv[1] == "--verify":
+    if sys.argv[1:] == ["_serve"]:
+        serve()
+    elif sys.argv[1] == "--verify":
         verify(folder, *sys.argv[2:])
     else:
         sys.exit(collect(Path("product").resolve(), folder, *sys.argv[1:]))

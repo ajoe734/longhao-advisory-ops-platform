@@ -16,7 +16,7 @@ const lead = "internal-auditor";
 const reviewer = "audit-reviewer";
 const supervisor = "compliance-supervisor";
 const owner = "audit-finance-owner";
-const gap = "母體筆數不足以按規則抽樣。請核對來源範圍與抽樣數量。確認後請按「重新載入」核對計畫。";
+const gap = "母體缺少成功或失敗紀錄。請資料責任人核對並補足各類結果。母體缺少結果類型：failed。確認後請按「重新載入」核對計畫。";
 const button = (root, name) => root.getByRole("button", { name, exact: true });
 const form = (page, name) => page.locator("form").filter({ has: button(page, name) });
 
@@ -187,7 +187,7 @@ async function audit(page, trace, check, actors, followUp = false) {
     assert.deepEqual(request, { source_event_id: row.id, collection_minutes: 10, selection_reason: "合成選樣" });
     if (blocked) {
       step.code = body.code;
-      assert.equal(body.code, "AUDIT_POPULATION_INSUFFICIENT");
+      assert.equal(body.code, "AUDIT_POPULATION_OUTCOME_GAP");
       const alert = sample.getByRole("alert");
       await alert.waitFor();
       step.message = (await alert.innerText()).split("（")[0];
@@ -205,7 +205,7 @@ async function audit(page, trace, check, actors, followUp = false) {
   }
 
   check.stage = "insufficient";
-  const short = await sources("initial", () => enter(lead), ["success", "failed"]);
+  const short = await sources("initial", () => enter(lead), ["success"]);
   await select(short[0], 2, true);
   // A rejected command must leave the approved version intact. Reload through the UI.
   const unchanged = await exchange("unchanged", base, refresh, 200);
@@ -216,6 +216,25 @@ async function audit(page, trace, check, actors, followUp = false) {
   assert.deepEqual(unchanged.body.samples, []);
   assert.equal(unchanged.body.evidence_pack, null);
   await form(page, sampleButton).waitFor();
+
+  const note = "請補足失敗及拒絕事件";
+  const gapForm = form(page, "要求補足母體");
+  await gapForm.getByLabel("母體缺口說明與要求補足事項").fill(note);
+  const recorded = await exchange("record-gap", base + "/population-gaps",
+    () => button(gapForm, "要求補足母體").click(), 201, 2);
+  assert.deepEqual(recorded.request, {note});
+  const [entry] = recorded.body.population_gaps;
+  assert.deepEqual(entry.missing_outcomes, ["failed"]);
+  assert.equal(entry.code, "AUDIT_POPULATION_OUTCOME_GAP");
+  Object.assign(recorded.step, {gap_id: entry.id, missing: entry.missing_outcomes});
+  await version(3);
+  await capture(page, check, workspace.getByText("S20.1：母體不全", {exact:true}), "S20.1：母體不全");
+  const basis = await exchange("basis", base + "/population",
+    () => button(workspace, "查詢母體與鎖樣依據").click(), 200);
+  assert.deepEqual(basis.body.population_gaps, [entry]);
+  basis.step.gap_id = basis.body.population_gaps[0].id;
+  const text = "缺漏結果：失敗 · " + note;
+  await capture(page, check, workspace.locator("li").filter({hasText:text}), text);
 }
 
 export function checkTarget(target, expected, width) {
