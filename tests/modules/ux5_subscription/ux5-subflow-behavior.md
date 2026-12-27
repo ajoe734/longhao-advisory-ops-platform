@@ -1886,3 +1886,22 @@ subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py 
 subscription_tests qa/test_ux_v5_opportunity.py
 subscription_tests tests/modules/crm --tb=line
 ```
+
+#### 結果與提前終止的修正
+
+- a9ec6f8a 原分支子流程 91 過、QA 組 62 過，均退出 0。跨卡組 3 過 2 敗、36 未選，退出 1。tests/modules/crm/test_crm_contract_worker_http.py:256 仍預期 22 種、registry 為 23，tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py:618 仍要求不含 auto_renew。兩檔及 CRM、M14 正式碼未獲本卡寫入範圍。三份 patch 的 apply --check 及分支 diff --check 退出 0。
+- 上述舊副本整份機會 QA 101 過 4 敗，退出 1。test_l1_stop_survives_worker 的 early=True 四組在第 1082 或 1086 行收到 contract_dates_conflict，預期 non_renewal_registered。M02 的 _limit_scheduled_rights 會截短權益 valid_until，保留契約服務 ends_at。CRM SyntheticSourceInputs.renewal 卻用截短時間找原期、比對訊號與下一期發票。
+- de8046246929cef4389d2787c587838493c6315f 僅更動交接提案 attribution.patch 及本文件。若同租戶契約、服務、起日相符且權益截止正好是期內登記的終止時間，提案改用原期末查續期事實，未延長任何權益。以另設 GIT_INDEX_FILE 在上列合成樹套新版 attribution.patch 與 finance.patch，cmp 確認 synthetic_sources.py 與測試副本一致。
+- 在前述副本換成新版提案後，以下第一組 19 過、86 未選，涵蓋上述四組、期末終止、已續約與取消。未重跑其餘 86 項。CRM 全組修正前後各 251 過、1 略過（副本缺 jsdom），F-E04 2 過、19 未選，均退出 0。
+
+```bash
+subscription_tests qa/test_ux_v5_opportunity.py -k 'l1_stop or l2_next or l_control or m1_cancel'
+subscription_tests tests/modules/crm -rs
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04
+# 以工作樹既有 apps/admin/node_modules 的實體路徑在副本同位置建立軟連結後
+subscription_tests tests/modules/crm/test_ux5_opportunity_screens.py -rs
+```
+
+結束前 dev 已至 b922c77ee17be4fad2eca39dbaf1cd60c9a6e480（#666）。merge-tree 無衝突、無共同改檔，未合併。#665 衝突為 api/schema-index.json 及 qa/test-catalog.json，#656 另含 api/openapi.yaml。仍需 Supervisor 協調他卡接回、共用檔順序與 §11.32 LEDGER 診斷。未鎖候選，operational_acceptance_sha、ux_v5_acceptance_report 皆待驗，未跑 Windows、1440×900 Chrome、PG16、完整 CI 或真實外部驗收。
+
+補跑結果：副本的 test_opportunity_screens 以 jsdom 與 stdio 呼叫合成 API，1 過，退出 0，耗時 212.42 秒。
