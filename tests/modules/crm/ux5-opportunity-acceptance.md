@@ -39,7 +39,7 @@ UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。付款、續訂控�
 | E4 釐清需求與可承接服務 | 需修改 | 已持有同一服務者交客服。會員要求的服務須先有有效評估才能報價 | 例外 `test_ok_e_e01_*`、QA `test_e_step4_*` |
 | E5 報價或結束查詢 | 需修改 | 可記答覆、撤回時間與分類更正 | QA `test_e_n01`、例外 `test_ok_e_e02_*`、`test_ok_e_e03_*` |
 | F1 辨識正常自助續約 | 缺 | 得 `automatic_renewal`，零機會、零待辦 | QA `test_f_n01` |
-| F2 異常連到原契約與付款 | 缺 | 固定事件依目前付款、後繼契約、終止登記與期初權益重評，結果相同不增歷程。終止生效時間不晚於本期末，登記及執行後皆保留 non_renewal_registered，交契約營運，原案停止提案。已由同服務後繼契約或已開通的續期權益接續，後來終止、撤權或到期仍為 already_renewed。自動續訂跨期無付款且未接續，不論有無帳單及聯絡同意，均交契約營運並顯示沒有續約付款。人工自然到期不套用。未決先交財會。指定續期收據或同張帳單收足才算付清，保留成功編號。未收足交財會，有失敗優先保留失敗原筆，否則保留部分收款原筆。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_l1_*`、`test_l2_*`、`test_l_control_*`、`test_k_*`、`test_g3_*`、`test_j1_*`、`test_j2_*`、`test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
+| F2 異常連到原契約與付款 | 缺 | 固定事件依目前付款、後繼契約、終止登記與期初權益重評，結果相同不增歷程。終止生效時間不晚於本期末，登記及執行後皆保留 non_renewal_registered，交契約營運，原案停止提案。同服務後繼契約須未登記終止，或終止生效時間晚於本期 valid_until，才算接續。若在期末前或恰於期末終止，自登記起即排除，執行後亦同，繼續找其他有效後繼契約。已接續或已開通續期權益，後來終止、撤權或到期仍為 already_renewed。自動續訂跨期無付款且未接續，不論有無帳單及聯絡同意，均交契約營運並顯示沒有續約付款。人工自然到期不套用。未決先交財會。指定續期收據或同張帳單收足才算付清，保留成功編號。未收足交財會，有失敗優先保留失敗原筆，否則保留部分收款原筆。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_m1_*`、`test_l1_*`、`test_l2_*`、`test_l_control_*`、`test_k_*`、`test_g3_*`、`test_j1_*`、`test_j2_*`、`test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
 | F3 排除付款或交付障礙 | 需修改 | 待辦改為查原付款，標明政策待核定 | 流程 `test_f_e02_*` |
 | F4 分清障礙與不續約意向 | 缺 | 未付款且符合條件時，明示不滿或取消才可建留存機會。已付款則交客服處理原問題，不能再銷售 | 流程 `test_f_only_a_renewal_*` |
 | F5 可履行固定方案 | 已符合 | — | v4 QA `test_verified_conversion_*` |
@@ -416,3 +416,9 @@ python3 scripts/validate_contracts.py
 | 相鄰回歸 | 924a9d3f2cc7064ec82f86ed5d7890882a41d592 保留接續期查找順序，之後僅更新本文件。沿用 K 節六組 run_cases，第三組 v5 篩選改用 `not test_k_automatic and not (j1 or j2 or h1 or h2 or g3 or test_l)`，各命令退出 0。CRM、v4、年度 206 passed、1 deselected（另跑 Node）。v5 依序 16、16、26、24 passed，加 test_l 共 95 項。例外 20 passed，含 4 個 test_gap 既有缺口重現。合計 321 passed，TestClient 有 httpx 棄用警告。 |
 | S11.1–3 與相容性 | 924a9d3f 啟動 `node --test apps/admin/tests/source-opportunity.test.mjs` 退出 0，14 passed、0 skipped，含權限、未知結果與恢復。0570b473 執行 `python3 scripts/validate_contracts.py` 退出 0，321 operations、634 schemas、76 events、584 正例、597 負例。本輪只改 apps/api/src/modules/crm/{synthetic_sources,service}.py、qa/test_ux_v5_opportunity.py 與本表。無 UI、M02、M14、API、事件、資料表、遷移或正式設定變更。 |
 | 候選與未驗項 | 分支 codex2/ux5-opportunity，merge base 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599，git merge-tree --write-tree HEAD origin/dev 對 313f3a1fdd0eb69b8635773cbe96caff33ff767c 退出 0。候選完整 SHA 見 PR #619 與 handoff。operational_acceptance_sha、ux_v5_acceptance_report 仍待合併後驗收。VM 禁起服務，本輪未跑 hosted 1440×900、PG、外部整合或完整 CI。既有畫面命令與待核定政策沿用上文。 |
+
+## M1｜後繼契約未接續即取消（PR #619，Claude 退修 af04ec3f）
+
+M02 的 Contract.termination_effective_at 為可空 datetime。terminate_contract 登記日期，_land_termination 保留日期並改為 terminated。CRM 的 SyntheticSourceInputs.renewal 原本只看後繼契約狀態，導致 S11.1 的 _renewal_fact_checks 與 S11.2 的 _outreach_exclusion 均誤認已續約。依 UC-11-D 步驟 1 與 UC-11-F 權益未更新例外，在選取 successor 前以原權益 valid_until 排除未接續者。同租戶、客戶、前約、服務及原本的付款、聯絡、派案規則均保留。
+
+測試用 follow_on 在 M02 寫入 accepted、effective_at 為空的同服務後繼契約，未走完整簽約。終止使用 contract-operator 經 POST /contracts/{id}/termination，M02、M10、M14 同步推時並執行 world.tick()。沿用 K 節環境與 run_cases，加入 -p no:cacheprovider。

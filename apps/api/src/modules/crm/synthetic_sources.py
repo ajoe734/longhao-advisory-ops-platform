@@ -253,6 +253,8 @@ class SyntheticSourceInputs:
                               if tenant == tenant_id and later.preceding_contract_id == contract_id
                               and later.customer_id == row.customer_id
                               and later.status in {"accepted", "effective", "terminated", "expired"}
+                              # A cancellation at the boundary leaves no part of the next term covered.
+                              and (later.termination_effective_at is None or later.termination_effective_at > row.valid_until)
                               and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
             extensions = [period.id for (tenant, _), period in state.contract_services.items()
                           if tenant == tenant_id and self._continues(period, row)]
