@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from envelope import make_envelope
+from envelope import make_envelope, on_file
 
 from modules.crm.domain import ActorContext, ConflictError, ValidationError
 
@@ -70,7 +70,7 @@ def test_uat_001_incomplete_application_single_actionable_work_item(consumer, se
 def _create_opportunity_for(service, actors, customer_id: str, kind_type: str) -> str:
     resp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": customer_id, "type": kind_type, "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors, customer_id), "type": kind_type, "service_code": "advisory-basic",
             "reason_code": "signup_followup", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key=f"uat-create-opp-{_uuid()}",
     )
@@ -382,7 +382,7 @@ def test_uat_007_upgrade_requires_suitability(consumer, service, actors):
 
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": customer_id, "type": "upgrade", "service_code": "advisory-pro",
+            "customer_id": on_file(service, actors, customer_id), "type": "upgrade", "service_code": "advisory-pro",
             "reason_code": "llm_suggested_upgrade", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="uat007-create-00000001",
     )
@@ -769,7 +769,7 @@ def test_uat_011_lost_and_cancelled_opportunities_are_excluded_from_renewal_and_
     consumer.consume(suspended)
     cancelled_upgrade = service.create_opportunity(
         actors.sales(), {
-            "customer_id": suspended["payload"]["customer_id"], "type": "upgrade", "service_code": "advisory-pro",
+            "customer_id": on_file(service, actors, suspended["payload"]["customer_id"]), "type": "upgrade", "service_code": "advisory-pro",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="uat011-cancelled-upgrade-00000001",
     )

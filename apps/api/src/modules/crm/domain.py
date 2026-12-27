@@ -547,6 +547,7 @@ class SupportCaseProjection:
     category: str
     priority: str
     open: bool = True
+    resolved_at: datetime | None = None
 
 
 @dataclass
