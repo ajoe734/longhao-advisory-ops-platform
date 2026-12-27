@@ -531,16 +531,21 @@ def test_g2_failed_signup_attempt_does_not_block_renewal(s, monkeypatch, automat
     assert row["reason"] == ("automatic_renewal" if automatic else "assigned")
     assert (row["renewal"]["payment"], row["renewal"]["payment_id"]) == ("none", None)
     intent = payment_intent(s, member, renewal_invoice(s, member, contract))
-    feed(s, monkeypatch, signal, replace(signal, id=str(uuid4())))
-    unknown, = generate(s, "S05").body["decisions"]
-    assert (unknown["reason"], unknown["handler"]) == ("payment_result_unknown", "finance")
-    payment_result(s, intent, "failed")
-    failed, = generate(s, "S05").body["decisions"]
-    assert (failed["reason"], failed["handler"], failed["renewal"]["payment_id"]) == ("payment_obstacle", "finance", intent["id"])
+    added = replace(signal, id=str(uuid4()))
+    feed(s, monkeypatch, signal, added)
+    # The original automatic event also refreshes. A manual assignment stays on its case.
+    expected = {added.id, signal.id} if automatic else {added.id}
+    for reason in ("payment_result_unknown", "payment_obstacle"):
+        updates = generate(s, "S05").body["decisions"]
+        assert len(updates) == len(expected) and {r["signal_id"] for r in updates} == expected
+        assert all((r["reason"], r["handler"], r["renewal"]["payment_id"]) ==
+                   (reason, "finance", intent["id"]) for r in updates)
+        if reason == "payment_result_unknown":
+            payment_result(s, intent, "failed")
 
 
-@pytest.mark.parametrize("assisted", [True, False])
-def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assisted):
+@pytest.mark.parametrize("assisted,automatic", [(True, False), (False, False), (False, True)])
+def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assisted, automatic):
     member = enrol(s, monkeypatch, "standard")
     cid, customer = member["contract_id"], member["customer_id"]
     contract, items = originals(s, member)
@@ -555,12 +560,18 @@ def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assist
     key = (s.world.tenant_id, member["application_id"])
     clearance = s.service("M02", "service").clearance.current(*key)
     s.service("M02", "gates").set_clearance(*key, replace(clearance, expires_at=ends_at(items) + timedelta(days=30)))
+    if automatic:
+        s.world.modules["M02"].repository.atomic(
+            lambda state: setattr(state.contract_services[s.world.tenant_id, member["contract_service_id"]], "auto_renew", True))
     advance(ends_at(items) - timedelta(days=20))
     signal, = native(s, "S05", customer)
     feed(s, monkeypatch, signal)
     row, = generate(s, "S05").body["decisions"]
-    seller, path, current = opened(s, row)
-    opp = path.removesuffix("/source-case")
+    if automatic:
+        assert row["reason"] == "automatic_renewal"
+    else:
+        seller, path, current = opened(s, row)
+        opp = path.removesuffix("/source-case")
     if assisted:
         current = confirm_need(s, seller, path, current.etag)
         current = call(s, seller, "POST", path, {"action": "recommend"}, current.etag)
@@ -590,9 +601,18 @@ def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assist
     }, headers=s.webhook_headers("payment-provider-01"))
     s.world.tick()
     advance(period.starts_at + timedelta(hours=1))
+    if automatic:
+        pending, = generate(s, "S05").body["decisions"]
+        assert (pending["reason"], pending["handler"]) == ("paid_pending_activation", "contract_operations")
     s.world.tick()
     second, = [e for e in repo.snapshot().entitlements.values() if e.contract_service_id == period.id]
     assert (second.status, second.payment_condition_ref) == ("active", intent["id"])
+    if automatic:
+        renewed, = generate(s, "S05").body["decisions"]
+        assert (renewed["signal_id"], renewed["reason"], renewed["renewal"]["payment_id"]) == (
+            signal.id, "already_renewed", intent["id"])
+        assert not opportunities(s, customer) and not m10(s).repository.snapshot().conversions
+        return
     assert call(s, seller, "GET", path).body["outreach_exclusion"] == "already_renewed"
     ids = [activity.body["id"]] if assisted else [str(uuid4())]
     claim = call(s, seller, "POST", opp + "/conversion-claims", {
