@@ -4,6 +4,8 @@ from uuid import uuid4
 import pytest
 
 from longhao_platform import synthetic_seed
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from modules.crm.domain import ActorContext, ConflictError
 from longhao_platform.synthetic_seed import iso, onboard_customer, seed_business_configuration, seed_configuration
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
 from tests.modules.ownership_pool.test_ux5_attribution_subflow_behavior import (
@@ -11,6 +13,20 @@ from tests.modules.ownership_pool.test_ux5_attribution_subflow_behavior import (
 )
 
 ANNUAL = ("member-a", "合成客戶甲", "+886900000101")
+
+
+def actor_context(desk, persona):
+    return ActorContext(desk.world.tenant_id, desk.actor(persona), PERSONAS_BY_KEY[persona].roles)
+
+
+def cohort_preview(desk, persona=SUPERVISOR):
+    return desk.m10.attribution_preview().source_cohorts(
+        actor_context(desk, persona), "S01", correlation_id=str(uuid4())).data
+
+
+def create_preview(desk, body):
+    return desk.m10.attribution_preview().create_opportunity(
+        actor_context(desk, "sales"), body, idempotency_key=str(uuid4()))
 
 
 def now():
@@ -46,8 +62,11 @@ def test_g14_a_partial_refund_after_termination_keeps_the_original_ruling(desk):
     case = desk.read(SUPERVISOR, deal["opportunity"] + "/source-case")
     shown = case["conversion"]["state"], case["facilitator_id"], desk.cohorts()[0]["successes"]
     assert shown == ("approved", desk.actor(deal["seller"]), 1)
+    assert "refund_adjustment" not in case and "net_successes" not in desk.cohorts()[0]
+    case = desk.m10.attribution_preview().get_source_case(
+        actor_context(desk, SUPERVISOR), deal["opportunity"].split("/")[-1], correlation_id=str(uuid4())).data
     assert case["refund_adjustment"]["refund_id"] == refund
-    assert desk.cohorts()[0]["net_successes"] == 0
+    assert cohort_preview(desk)["cohorts"][0]["net_successes"] == 0
 
 
 def test_g19_a_returned_draft_does_not_delay_the_corrected_one(desk, clock):
@@ -133,11 +152,15 @@ def test_g26a_the_opportunity_keeps_its_pool_claim(desk):
     customer = lapsed(desk)
     entry, path, etag = desk.available(customer)
     desk.call("sales", "POST", path, desk.pool_claim("sales"), etag=etag)
-    response = desk.send("sales", "/crm/opportunities", {
+    body = {
         "customer_id": customer, "type": "reactivation", "service_code": "RESEARCH_ACCESS", "reason_code": "pool_redevelopment",
-        "owner_id": desk.actor("sales"), "due_at": iso(now()), "source_pool_entry_id": entry["id"]})
-    assert response.status_code == 201, code(response)
-    assert response.json()["source_pool_entry_id"] == entry["id"]
+        "owner_id": desk.actor("sales"), "due_at": iso(now()), "source_pool_entry_id": entry["id"]}
+    assert desk.send("sales", "/crm/opportunities", body).status_code == 422
+    response = create_preview(desk, body)
+    assert response.status == 201
+    assert response.data["source_pool_entry_id"] == entry["id"]
+    published = desk.read("sales", "/crm/opportunities/" + response.data["id"])
+    assert {"source_pool_entry_id", "claim_assignment_id"}.isdisjoint(published)
 
 
 def test_g26b_someone_who_lost_the_claim_cannot_open_a_second_sales_case(desk):
@@ -179,12 +202,14 @@ def test_g18_changed_campaign_explains_the_missing_comparison(desk, clock):
     desk.leads(6, clock.now, campaign="新活動")
     desk.generate()
     clock.advance(days=8)
-    report = desk.read(SUPERVISOR, S01 + "/cohorts")
+    published = desk.read(SUPERVISOR, S01 + "/cohorts")
+    assert published["comparisons"] == [] and "comparison_limits" not in published
+    report = cohort_preview(desk)
     assert report["comparisons"] == []
     assert any(row["reason"] == "multiple_changes" and not row["direct_attribution"]
                and "campaign" in row["changed"] and row["after"]["campaign"] == "新活動"
                for row in report["comparison_limits"])
-    assert desk.read("marketing", S01 + "/cohorts")["comparison_limits"] == []
+    assert cohort_preview(desk, "marketing")["comparison_limits"] == []
 
 
 def test_g26_wrong_receipt_and_duplicate_open_do_not_create_cases(desk):
@@ -194,14 +219,20 @@ def test_g26_wrong_receipt_and_duplicate_open_do_not_create_cases(desk):
             "reason_code": "pool_redevelopment", "owner_id": desk.actor("sales"), "due_at": iso(now()),
             "source_pool_entry_id": entry["id"]}
     before = desk.state("M10").opportunities
-    assert code(desk.send("sales", "/crm/opportunities", body)) == (409, "claim_not_current")
+    with pytest.raises(ConflictError) as error:
+        create_preview(desk, body)
+    assert (error.value.status, error.value.code) == (409, "claim_not_current")
     desk.call("sales", "POST", path, desk.pool_claim("sales"), etag=etag)
     forged = {**body, "source_pool_entry_id": str(uuid4())}
-    assert code(desk.send("sales", "/crm/opportunities", forged)) == (409, "claim_not_current")
+    with pytest.raises(ConflictError) as error:
+        create_preview(desk, forged)
+    assert (error.value.status, error.value.code) == (409, "claim_not_current")
     assert desk.state("M10").opportunities == before
-    desk.call("sales", "POST", "/crm/opportunities", body)
+    assert create_preview(desk, body).status == 201
     after = desk.state("M10").opportunities
-    assert code(desk.send("sales", "/crm/opportunities", body)) == (409, "duplicate_open_opportunity")
+    with pytest.raises(ConflictError) as error:
+        create_preview(desk, body)
+    assert (error.value.status, error.value.code) == (409, "duplicate_open_opportunity")
     assert desk.state("M10").opportunities == after
 
 @pytest.mark.parametrize("foreign", ["application_id", "contract_service_id", "payment_id"])
