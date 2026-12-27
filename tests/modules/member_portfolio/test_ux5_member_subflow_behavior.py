@@ -772,7 +772,7 @@ def test_uc09_c_e01_gap_a_deletion_request_reaches_the_responsible_role(portfoli
     auth_version = p.view(MEMBER)["authorization"]["version"]
     target_id = str(uuid5(
         NAMESPACE_URL,
-        f"longhao:privacy-handoff:{p.world.tenant_id}:{p.entry['contract_id']}:delete:{auth_version}:explicit_deletion_request:"
+        f"longhao:privacy-handoff:{p.world.tenant_id}:{p.entry['contract_id']}:delete:{auth_version}:explicit_deletion_request"
         f":{p.entry['contract_id']}:privacy:{del_resp.json()['adoption_report_id']}",
     ))
     actors = (MEMBER, "service-agent", "compliance-reviewer", "compliance-supervisor", "platform-admin", "cms-operator")

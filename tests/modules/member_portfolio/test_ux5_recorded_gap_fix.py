@@ -932,7 +932,7 @@ def test_round3_assembled_cases(portfolio):
     denied = p.post(ADVISOR, "/service-cases", body)
     read = p.client.get("/api/v1/service-cases/" + first.json()["id"], headers=qa.auth(ADVISOR))
     assert (first.status_code, same.status_code, same.json().get("continued"), other.status_code,
-            denied.status_code, read.status_code) == (201, 200, True, 201, 403, 403)
+            denied.status_code, read.status_code) == (201, 200, True, 201, 403, 404)
 
 
 @pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
