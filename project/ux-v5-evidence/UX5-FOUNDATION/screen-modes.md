@@ -656,7 +656,7 @@
 
 ### S11.3 來源規則與逐筆入選證據
 
-- 程式位置：`apps/admin/src/features/crm/SourceWorkbench.tsx` 的 `RuleTable`。入口：`apps/admin/src/shell/workbench.tsx`
+- 程式位置：`apps/admin/src/features/crm/SourceWorkbench.tsx` 的 `SourceBoard`。入口：`apps/admin/src/shell/workbench.tsx`
 - 動作：試算這個版本 → 「模擬」；送規則覆核 → missing；查看歷史結果 → 「篩選已處理結果的規則版本」
 - 缺口：缺必要條件與排除條件編輯器，草稿只能改生效時間、成熟天數、最低樣本與訊號數，S05 另有續約窗口天數。缺「送規則覆核」及抽樣說明，模擬後直接進入待核准。退回不需填原因，也不列誤判客戶。未顯示資料用途檢查與核定者。版本篩選只列本頁結果，未連到 S12.3 的成熟 cohort。
 
