@@ -126,7 +126,8 @@ def test_single_currency_posts_only_reviewed_schedules_once(finance, currency):
     prepared = repo.snapshot()
     for result in (trial, run):
         assert result.body["recognized_untaxed_total"] == money("2000", currency)
-        assert result.body["deferred_remaining"] == money("100", currency)
+        # Tax is collected for the authority, so it is never part of the deferred revenue (G23).
+        assert result.body["deferred_remaining"] == money("0", currency)
         assert result.body["entry_count"] == 2 and result.body["exception_count"] == 0
         assert prepared.revenue_runs[tenant, result.body["id"]].included_schedule_ids == ids
     assert prepared.outbox == original.outbox
@@ -150,7 +151,7 @@ def test_single_currency_posts_only_reviewed_schedules_once(finance, currency):
     assert _review(seed, review, expect=412, etag='"2"').body["code"] == "stale_version"
     posted = _review(seed, review)
     assert posted.body["state"] == "posted" and posted.body["version"] == 2
-    assert seed.call("finance-checker", "GET", path).body == posted.body
+    assert posted.body.items() <= seed.call("finance-checker", "GET", path).body.items()
     state = repo.snapshot()
     assert len(state.revenue_recognitions) == len(state.recognition_key_index) == 2
     assert {r.schedule_id for r in state.revenue_recognitions.values()} == set(ids)

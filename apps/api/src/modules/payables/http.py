@@ -23,13 +23,13 @@ def _unique(pairs: list[tuple[str, object]]) -> dict:
     return fields
 
 
-async def _body(request: Request) -> dict:
+async def body(request: Request, limit: int = 4096) -> dict:
     types = request.headers.getlist("content-type")
     if len(types) != 1 or types[0].partition(";")[0].strip().lower() != "application/json":
         raise PlatformError(422, "PAYABLE_INPUT_INVALID")
     data = bytearray()
     async for chunk in request.stream():
-        if len(data) + len(chunk) > 4096:
+        if len(data) + len(chunk) > limit:
             raise PlatformError(422, "PAYABLE_INPUT_INVALID")
         data.extend(chunk)
     try:
@@ -41,34 +41,45 @@ async def _body(request: Request) -> dict:
     return payload
 
 
+def authenticate(authenticator: Authenticator, request: Request) -> Principal:
+    auth = request.headers.getlist("authorization")
+    if len(auth) != 1 or "," in auth[0]:
+        raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+    if "x-tenant-id" in request.headers:
+        raise PlatformError(400, "UNTRUSTED_TENANT_HEADER")
+    return authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
+
+
+def preconditions(request: Request) -> tuple[int, str]:
+    """The expected version and the replay key of one command."""
+    versions = request.headers.getlist("if-match")
+    keys = request.headers.getlist("idempotency-key")
+    if not versions or not keys:
+        raise PlatformError(428, "PAYABLE_PRECONDITION_REQUIRED")
+    if (len(versions) != 1 or len(keys) != 1 or not IDEMPOTENCY_PATTERN.fullmatch(keys[0])
+            or not re.fullmatch(r'"(0|[1-9][0-9]{0,17})"', versions[0])):
+        raise PlatformError(422, "PAYABLE_PRECONDITION_INVALID")
+    return int(versions[0][1:-1]), keys[0]
+
+
+def correlation(request: Request) -> UUID:
+    return UUID(request.state.correlation_id) if hasattr(request.state, "correlation_id") else uuid4()
+
+
 def create_router(service: Payables, authenticator: Authenticator) -> APIRouter:
     router = APIRouter(prefix="/finance/payables", tags=["M14"])
 
     def principal(request: Request) -> Principal:
-        auth = request.headers.getlist("authorization")
-        if len(auth) != 1 or "," in auth[0]:
-            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
-        if "x-tenant-id" in request.headers:
-            raise PlatformError(400, "UNTRUSTED_TENANT_HEADER")
-        actor = authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
+        actor = authenticate(authenticator, request)
         if request.query_params:
             raise PlatformError(422, "PAYABLE_INPUT_INVALID")
         return actor
 
     async def write(request: Request, name: str, uid: UUID | None = None) -> JSONResponse:
         actor = principal(request)
-        versions = request.headers.getlist("if-match")
-        keys = request.headers.getlist("idempotency-key")
-        if not versions or not keys:
-            raise PlatformError(428, "PAYABLE_PRECONDITION_REQUIRED")
-        if (len(versions) != 1 or len(keys) != 1 or not IDEMPOTENCY_PATTERN.fullmatch(keys[0])
-                or not re.fullmatch(r'"(0|[1-9][0-9]{0,17})"', versions[0])):
-            raise PlatformError(422, "PAYABLE_PRECONDITION_INVALID")
-        result = service.execute(
-            actor, name, await _body(request), uid=uid, expected_version=int(versions[0][1:-1]),
-            key=keys[0], correlation_id=UUID(request.state.correlation_id) if hasattr(
-                request.state, "correlation_id") else uuid4(),
-        )
+        version, key = preconditions(request)
+        result = service.execute(actor, name, await body(request), uid=uid, expected_version=version, key=key,
+                                 correlation_id=correlation(request))
         return JSONResponse(result.response, status_code=201 if name == CREATE else 200, headers={
             "ETag": f'"{result.version}"', "Idempotency-Replayed": str(result.replayed).lower(),
             "Cache-Control": "no-store",

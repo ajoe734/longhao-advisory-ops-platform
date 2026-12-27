@@ -29,6 +29,7 @@ _ALL_OPERATIONS = {
     "get_revenue_run", "approve_revenue_run", "request_refund", "list_refunds", "get_refund", "approve_refund",
     "execute_refund", "receive_refund_webhook", "create_accounting_export", "get_accounting_export",
     "list_accounting_exports", "list_period_closes", "acknowledge_accounting_export", "list_audit_events", "create_evidence_export", "get_evidence_export",
+    "get_period_close", "approve_period_close", "list_period_corrections", "request_period_correction", "approve_period_correction",
     "create_legal_hold", "release_legal_hold", "record_control_exception", "act_on_control_exception",
     "get_payment_trace", "get_reconciliation_source", "preview_refund", "get_refund_impact",
 }
@@ -245,12 +246,12 @@ def test_finance_lists_are_paginated_filtered_and_role_isolated(m14, operator, s
 
     revenue_page = controller.handle("list_revenue_runs", operator, query={"state": "posted", "period_start": "2026-02-01", "period_end": "2026-03-01"})
     export_page = controller.handle("list_accounting_exports", operator, query={"state": "acknowledged", "period_start": "2026-02-01", "period_end": "2026-03-01"})
-    close_page = controller.handle("list_period_closes", operator, query={"state": "closed", "period_start": "2026-02-01", "period_end": "2026-03-01"})
+    close_page = controller.handle("list_period_closes", operator, query={"state": "approval_pending", "period_start": "2026-02-01", "period_end": "2026-03-01"})
     assert revenue_page.body["items"][0]["id"] == run_id
     assert export_page.body["items"][0]["id"] == export_id
     assert export_page.body["items"][0]["period_start"] == "2026-02-01"
     assert export_page.body["items"][0]["period_end"] == "2026-03-01"
-    assert close_page.body["items"] == [{"close_key": "2026-02-01:2026-03-01", "period_start": "2026-02-01", "period_end": "2026-03-01", "state": "closed", "revenue_run_ids": [run_id], "accounting_export_ids": [export_id], "unresolved_reconciliation_count": 0}]
+    assert close_page.body["items"] == [{"close_key": "2026-02-01:2026-03-01", "period_start": "2026-02-01", "period_end": "2026-03-01", "state": "approval_pending", "revenue_run_ids": [run_id], "accounting_export_ids": [export_id], "unresolved_reconciliation_count": 0, "locked": False, "close_version": 0, "restated": False}]
 
     platform_admin = ActorContext(TENANT, str(uuid4()), frozenset({"platform_admin"}))
     other_tenant_operator = ActorContext(OTHER_TENANT, str(uuid4()), frozenset({"finance_operator"}))
@@ -282,7 +283,7 @@ def test_finance_lists_are_paginated_filtered_and_role_isolated(m14, operator, s
     m14["repository"].atomic(seed_unposted_revenue_run)
     close_readiness = controller.handle("list_period_closes", operator, query={"period_start": "2026-02-01", "period_end": "2026-03-01"})
     assert close_readiness.status == 200
-    assert close_readiness.body["items"] == [{"close_key": "2026-02-01:2026-03-01", "period_start": "2026-02-01", "period_end": "2026-03-01", "state": "revenue_pending", "revenue_run_ids": sorted([run_id, unposted_run_id]), "accounting_export_ids": [export_id], "unresolved_reconciliation_count": 0}]
+    assert close_readiness.body["items"] == [{"close_key": "2026-02-01:2026-03-01", "period_start": "2026-02-01", "period_end": "2026-03-01", "state": "revenue_pending", "revenue_run_ids": sorted([run_id, unposted_run_id]), "accounting_export_ids": [export_id], "unresolved_reconciliation_count": 0, "locked": False, "close_version": 0, "restated": False}]
 
 
 def _envelope(event_type: str, producer: str, aggregate_type: str, aggregate_id: str, sequence: int, payload: dict) -> dict:

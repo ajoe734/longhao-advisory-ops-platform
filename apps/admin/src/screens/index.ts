@@ -18,7 +18,8 @@ import {
   FunnelScreen, OpportunityScreen, OperationsScreen, OwnershipTransfersScreen, WorklistScreen,
 } from "./operations";
 import {
-  FinanceCloseScreen, FinanceCommissionsScreen, FinanceReconciliationScreen, FinanceRefundScreen, FinanceRevenueScreen,
+  FinanceCloseScreen, FinanceCommissionsScreen, FinanceExpenditureScreen, FinanceReconciliationScreen, FinanceRefundScreen,
+  FinanceRevenueScreen,
 } from "./finance";
 
 import { ServiceWorkspaceCaseScreen, ServiceWorkspaceQueueScreen } from "./serviceWorkspace";
@@ -63,4 +64,5 @@ export const SCREENS: Record<string, Screen> = {
   "UX4-02": PortfolioCatalogScreen,
   "UX4-15": FinanceRefundScreen,
   "UX4-17": ComplianceScreen,
+  "UX4-18": FinanceExpenditureScreen,
 };

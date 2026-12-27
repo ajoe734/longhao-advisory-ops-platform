@@ -1,5 +1,7 @@
 # UX5-LEDGER-DEV-10　UC-15-A、B、C、E、F 子流程逐案行為驗證
 
+> **後續狀態（UX5-LEDGER 母卡）**：G1 至 G23 與 P1、P2 已在母卡分支處理，現況見[差異表](../finance/ux5-ledger-difference.md)。原本的 strict xfail 已移除，對應測試改名為 `test_fixed_…`。付款批次與成本紀錄尚未持久化。以下是 DEV-10 當時的紀錄，執行結果與程式行號不再更新。
+
 接回 [UX5-LEDGER 工作包](../../../project/ux-v5-workpackets/UX5-LEDGER.md)第 4 節，對應 W01 至 W05。原卡 UX5-LEDGER 的狀態、候選與外部驗收不變。
 
 **十五案都有對應，但不能視為全部驗收通過。** A、B、C、F 的十二案有通過的測試，各自仍可能帶有缺口。E 的三案目前沒有產品功能，只有缺口紀錄。缺口共 23 項（G1 至 G23），另有兩項正式組裝缺口（P1、P2）。

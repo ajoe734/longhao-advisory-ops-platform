@@ -397,6 +397,20 @@ class ReconciliationItem:
     updated_at: datetime = field(default_factory=utc_now)
     source_line: dict[str, Any] | None = None
     resolution_evidence_asset_id: str | None = None
+    created_by: str | None = None
+    business_date: date | None = None  # bank or provider date, which decides the period this difference blocks
+    held_receipt: dict[str, Any] | None = None  # the provider notice kept back until the payer is checked
+
+    @property
+    def handoff(self) -> str | None:
+        """The use case that has to settle this first. The difference stays here until it returns."""
+        if self.status == "resolved":
+            return None
+        if self.difference_type == "third_party_payer":
+            return "aml_payer_check"
+        if self.status == "escalated" and (self.difference_type == "duplicate" or self.actual_amount > self.expected_amount > 0):
+            return "refund_review"
+        return None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         state = {"open": "open", "investigating": "investigating", "resolved": "resolved", "escalated": "escalated"}[self.status]
@@ -414,7 +428,12 @@ class ReconciliationItem:
             "actual_amount": money_to_api(self.actual_amount, self.currency),
             "state": state,
             "owner_id": self.owner_id,
+            "owner_role": {"open": "finance_operator", "investigating": "finance_operator", "escalated": "finance_checker"}.get(self.status),
             "resolved_by": self.resolved_by,
+            "reason_code": self.reason_code,
+            "difference_amount": money_to_api(self.actual_amount - self.expected_amount, self.currency),
+            "business_date": wire_date(self.business_date) if self.business_date else None,
+            "case_handoff": self.handoff,
         }
 
 
@@ -456,6 +475,12 @@ class RevenueRun:
     calculation_manifest_sha256: str = ""
     included_schedule_ids: list[str] = field(default_factory=list)
     exception_schedule_ids: list[str] = field(default_factory=list)
+    entries: list[dict[str, str]] = field(default_factory=list)  # schedule, service days and amount as decimal text
+    exceptions: list[dict[str, str]] = field(default_factory=list)  # schedule and reason_code
+    adjusts_close_id: str | None = None
+    adjustment_reason_code: str | None = None
+    adjustment_evidence_id: str | None = None
+    accounting_date: date | None = None
     approved_by: str | None = None
     approved_at: datetime | None = None
     posted_at: datetime | None = None
@@ -481,6 +506,13 @@ class RevenueRun:
             "exception_count": self.exception_count,
             "journal_ids": list(self.journal_ids),
             "calculation_manifest_sha256": self.calculation_manifest_sha256,
+            "dry_run": self.dry_run,
+            "policy_status": "TBD",
+            "prepared_by": self.prepared_by,
+            "approved_by": self.approved_by,
+            "posted_at": wire_time(self.posted_at) if self.posted_at else None,
+            "accounting_date": wire_date(self.accounting_date) if self.accounting_date else None,
+            "adjusts_close_id": self.adjusts_close_id,
         }
 
 
@@ -500,6 +532,90 @@ class RevenueRecognition:
     reverses_id: str | None = None
     contract_id: str | None = None
     contract_service_id: str | None = None
+    period_start: date | None = None  # service days this row covers; None on rows that covered the whole schedule
+    period_end: date | None = None
+
+
+@dataclass
+class PeriodCorrection:
+    """An amount taken back from one posted recognition. The original row and its journal never change."""
+
+    id: str
+    tenant_id: str
+    recognition_id: str
+    original_journal_id: str
+    close_id: str
+    amount: Decimal
+    currency: str
+    reason_code: str
+    evidence_asset_id: str
+    prepared_by: str
+    status: str = "review_pending"
+    approved_by: str | None = None
+    accounting_date: date | None = None
+    journal_id: str | None = None
+    version: int = 1
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "tenant_id": self.tenant_id,
+            "version": self.version,
+            "created_at": wire_time(self.created_at),
+            "updated_at": wire_time(self.updated_at),
+            "allowed_actions": allowed_actions,
+            "recognition_id": self.recognition_id,
+            "original_journal_id": self.original_journal_id,
+            "close_id": self.close_id,
+            "amount": money_to_api(self.amount, self.currency),
+            "reason_code": self.reason_code,
+            "evidence_asset_id": self.evidence_asset_id,
+            "state": self.status,
+            "prepared_by": self.prepared_by,
+            "approved_by": self.approved_by,
+            "accounting_date": wire_date(self.accounting_date) if self.accounting_date else None,
+            "journal_id": self.journal_id,
+        }
+
+
+@dataclass(frozen=True)
+class PeriodClose:
+    """One approved version of a closed period. A later correction adds a version and keeps this one."""
+
+    id: str
+    tenant_id: str
+    period_start: date
+    period_end: date
+    close_version: int
+    kind: str  # close | correction
+    control: dict[str, Any]
+    control_sha256: str
+    disclosures: list[dict[str, Any]]
+    adjustments: list[dict[str, Any]]
+    reason_code: str
+    review_evidence_id: str
+    approved_by: str
+    previous_id: str | None = None
+    created_at: datetime = field(default_factory=utc_now)
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "close_version": self.close_version,
+            "kind": self.kind,
+            "previous_id": self.previous_id,
+            "control_sha256": self.control_sha256,
+            "totals": self.control["totals"],
+            "journal_ids": self.control["journal_ids"],
+            "disclosures": self.disclosures,
+            "adjustments": self.adjustments,
+            "reason_code": self.reason_code,
+            "review_evidence_id": self.review_evidence_id,
+            "approved_by": self.approved_by,
+            "approved_at": wire_time(self.created_at),
+        }
 
 
 @dataclass
@@ -657,6 +773,7 @@ class AccountingExport:
     accepted_journal_ids: set[str] = field(default_factory=set)
     rejected_journal_ids: set[str] = field(default_factory=set)
     applied_ack_event_ids: set[str] = field(default_factory=set)
+    replaces_export_id: str | None = None
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
@@ -680,6 +797,9 @@ class AccountingExport:
             "export_asset_id": self.export_asset_id,
             "export_sha256": self.export_sha256,
             "acknowledgement_ref": self.acknowledgement_ref,
+            "journal_ids": list(self.journal_ids),
+            "rejected_journal_ids": sorted(self.rejected_journal_ids),
+            "replaces_export_id": self.replaces_export_id,
         }
 
 
