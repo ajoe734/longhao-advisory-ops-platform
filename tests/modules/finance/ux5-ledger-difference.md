@@ -466,6 +466,43 @@ fb10c7a1 和 dev b6992408 均四檔相容。#569 的 receipt.py 與 #592、#607 
 檢查退出 0，只驗文字相容性。四檔尚未獲本卡寫入範圍，未套用或在 #619 上執行行為測試。
 原 PR #589 仍是 5679d01b，兩項合併後驗收均未取得。
 
+### 6571b53f 與 #619 更新後的整合檢查
+
+基準 `313f3a1fdd0eb69b8635773cbe96caff33ff767c`，本分支
+`6571b53f3f58edd2855f09bf12355adb432dc359`。與 dev
+`b6992408679d51a9e47a35047500277d441da1b7` 模擬合併無衝突。
+以本分支原件執行下列離線測試，退出 1，5 敗、1 項套件棄用警告。
+依序為兩筆 3757 與全年期望不符、預覽 409 refund_allocation_exceeds_source、
+reconciliation_original 拒絕原件及 revenue_originals 拒絕分錄。證據在
+`.artifacts/ux5-ledger-c2-1227/6571-repro`。前列隔離副本結果不能當成本分支通過。
+
+```bash
+check_offline \
+  tests/modules/refund/test_ux5_refund_subflow_behavior.py::test_a_e03_a_disputed_amount_delays_neither_the_end_nor_the_revenue_cutoff \
+  tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_contracts_and_stop_revenue \
+  tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py::test_c_e03_refund_and_termination_only_add_an_adjustment \
+  tests/e2e/ux5_uat/test_reconciliation.py::test_read_boundary \
+  tests/e2e/ux5_uat/test_revenue.py::test_mounted_app_and_receipt
+```
+
+#619 新頭 `22906e99d00c927935a8514b2883833a5db21254` 的獨立索引仍可用
+four-consumers.patch 排除 ownership_pool，再檢查 ownership-after-619.patch。
+兩次 `git apply --cached --check --verbose` 均退出 0，見 6571-compat。未套用四檔。
+另以以下命令檢查兩分支契約整合，未改動任一分支的契約。
+
+```bash
+git merge-tree --write-tree --name-only 6571b53f 22906e99
+# 退出 1，僅 api/openapi.yaml、api/schema-index.json 衝突。取輸出第一行的樹。
+tmp=$(mktemp -d)
+git archive 98e39cd6834d806001c36b94c4b952fa3e013884 api events mocks config scripts project/module-manifest.json qa/test-catalog.json apps/admin/src/registry.json | tar -x -C "$tmp"
+(cd "$tmp" && python3 api/build_contracts.py && python3 scripts/validate_contracts.py)
+```
+
+隔離目錄重建及驗證均退出 0，358 操作、702 schema、82 事件、正例 653、反例 664，
+見 6571-contracts619。比對 api、events、mocks 的 Git blob，只有上述兩檔不同。
+若 #619 先合併，同步時需從合併後的產生器重建並再驗。未執行瀏覽器、PG 或外部服務。
+`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 仍缺同版驗收證據。
+
 ## 歷史附錄：舊版 run.py 與 receipt.py 差異
 
 ```diff
