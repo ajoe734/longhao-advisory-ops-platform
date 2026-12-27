@@ -818,9 +818,7 @@ class SourceCrmService(CrmService):
     def _pending(self, state, tenant, source, now):
         # Retain the exact event across upstream feed rotation and lost responses.
         pending = {row.signal.id: row.signal for row in self._source_rows(state, tenant, source)
-                   if row.waiting or (source == "S05" and row.reason in {"automatic_renewal", "already_renewed"}
-                                      and row.signal.service_ends_at and row.evaluated_at < row.signal.service_ends_at <= now
-                                      and (row.facts or {}).get("renewal", {}).get("payment") == "settled")}
+                   if row.waiting or row.activation_due(now)}
         for row in self._source_provider().signals(tenant, source):
             if row.source != source or row.occurred_at > now:
                 continue

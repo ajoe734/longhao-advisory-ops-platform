@@ -587,6 +587,7 @@ def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assist
     s.world.tick()
     second, = [e for e in repo.snapshot().entitlements.values() if e.contract_service_id == period.id]
     assert (second.status, second.payment_condition_ref) == ("active", intent["id"])
+    assert call(s, seller, "GET", path).body["outreach_exclusion"] == "already_renewed"
     ids = [activity.body["id"]] if assisted else [str(uuid4())]
     claim = call(s, seller, "POST", opp + "/conversion-claims", {
         "application_id": member["application_id"], "contract_id": period.id, "finance_transaction_ref": intent["id"],

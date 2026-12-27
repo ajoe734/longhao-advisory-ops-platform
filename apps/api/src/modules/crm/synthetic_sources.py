@@ -266,6 +266,7 @@ class SyntheticSourceInputs:
         if not found:
             return None
         entitlement, automatic, successor, extensions, stopping, active = found
+
         def payments(state):
             rows = []
             for (tenant, _), payment in state.payments.items():
@@ -286,18 +287,18 @@ class SyntheticSourceInputs:
         open_rows = [row for row in rows if row[2] in {"pending", "authorized", "unknown"}]
         # A confirmed period receipt resolves the extension, but cannot resolve
         # another outstanding payment attempt on that term.
-        if not open_rows:
-            for period_id in extensions:
-                receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
-                if receipt:
-                    return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual",
-                                        "settled", receipt, contract_id, stopping,
-                                        activation_missing=at >= entitlement.valid_until and period_id not in active)
+        mode = "automatic" if automatic else "manual"
+        if open_rows:
+            return RenewalFacts(entitlement.valid_until, mode, "unknown", open_rows[-1][1], successor, stopping)
+        for period_id in extensions:
+            receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
+            if receipt:
+                return RenewalFacts(entitlement.valid_until, mode, "settled", receipt, contract_id, stopping,
+                                    activation_missing=at >= entitlement.valid_until and period_id not in active)
         paid_rows = [row for row in rows if row[2] == "paid"]
-        latest = (open_rows or paid_rows or rows or [None])[-1]
-        status = "none" if latest is None else "unknown" if open_rows else "settled" if latest[2] == "paid" else "failed"
-        return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual", status, latest[1] if latest else None,
-                            successor, stopping)
+        latest = (paid_rows or rows)[-1] if rows else None
+        status = "settled" if paid_rows else "failed" if rows else "none"
+        return RenewalFacts(entitlement.valid_until, mode, status, latest[1] if latest else None, successor, stopping)
 
     def held_entitlement(self, tenant_id, customer_id, service_code, at):
         if tenant_id != self.world.tenant_id:
