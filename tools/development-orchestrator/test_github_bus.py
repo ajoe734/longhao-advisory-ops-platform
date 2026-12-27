@@ -1501,7 +1501,8 @@ class FakeGitHub:
                 {"workflowName": "CI", "name": job["name"], "status": job["status"].upper(),
                  "conclusion": (job["conclusion"] or "").upper(), "startedAt": run["created_at"],
                  "detailsUrl": job["html_url"]}
-                for run in self.runs if run["head_sha"] == self.pr["headRefOid"] for job in self.jobs[run["id"]]]
+                for run in self.runs if run["head_sha"] == self.pr["headRefOid"] for job in self.jobs[run["id"]]
+                if job["id"] != getattr(self, "hidden_job", None)]
             return ok({**self.pr, "statusCheckRollup": rollup})
         if args[:2] == ["pr", "merge"]:
             assert args[args.index("--match-head-commit") + 1] == self.pr["headRefOid"]
@@ -2134,6 +2135,7 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.assertEqual((accepted["status"], accepted["merge_sha"]), ("acceptance", "e" * 40))
         self.assertEqual(accepted["ci_run_url"], current["html_url"])
         self.assertEqual(accepted["full_check_status"], "success")
+        self.assertEqual(self.sync(), accepted)
         self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
         self.assertEqual(current["pull_requests"], [])
         self.assertEqual(previous["pull_requests"], [{"number": 623}])
@@ -2194,6 +2196,13 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                          dict(pr_url=self.hub.pr["url"].replace("638", "623"))):
             with self.subTest(fields=list(mutation)):
                 self.assertIs(source(t=dict(task, **mutation)), observation)
+        for fields in (dict(owner="replacement"), dict(reviewer="replacement"), dict(reviewer=task["owner"])):
+            with self.subTest(handoff=fields):
+                handoff = dict(task["candidate_review_handoff"], **fields)
+                self.assertIs(source(t=dict(task, candidate_review_handoff=handoff)), observation)
+        self_review = dict(task, reviewer=task["owner"])
+        self_review["candidate_review_handoff"] = dict(task["candidate_review_handoff"], reviewer=task["owner"])
+        self.assertIs(source(t=self_review), observation)
         self.assertIs(source(e=dict(entry, auto_merge_candidate_sha=None)), observation)
         for state in ("OPEN", "CLOSED"):
             ob = dict(observation, state=state)
@@ -2210,6 +2219,20 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.assertGreater(self.hub.runs[-1]["id"], current["id"])
         self.assertEqual(self.sync()["status"], "integrating")
         self.assertFalse(self.task().get("merge_sha"))
+
+    def test_deleted_link_waits_for_every_extra_job_in_rollup(self):
+        _, current, _ = self._closed_run_without_links()
+        extra = self.hub.add_run("workflow_dispatch", {"one": "success", "two": "success"},
+                                 workflow_id=41, path=".github/workflows/extra.yml")
+        self.hub.hidden_job = self.hub.jobs[extra["id"]][-1]["id"]
+        for _ in range(2):
+            pending = self.sync()
+            self.assertEqual(pending["status"], "integrating")
+            self.assertFalse(pending.get("merge_sha"))
+            self.assertEqual(pending["ci_run_url"], current["html_url"])
+        self.hub.hidden_job = None
+        self.assertEqual(self.sync()["status"], "acceptance")
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
 
     def test_deleted_link_requires_rollup_for_other_workflows_on_the_same_head(self):
         self._closed_run_without_links()
