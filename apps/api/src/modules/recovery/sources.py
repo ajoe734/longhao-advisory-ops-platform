@@ -16,6 +16,7 @@ from modules.legendflow_delivery.domain import (
     CHANNEL_PROVIDER_NAME, ActorContext as DeliveryActor, DomainError as DeliveryError,
 )
 from modules.people.policy import RecoveryAccess, SIGNING_ROLE
+from modules.publication.domain import canonical_hash
 from modules.publication.ports import EventLookupResult, LOOKUP_ACCEPTED, LOOKUP_UNAVAILABLE, receipt_matches
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
@@ -79,6 +80,7 @@ class Original:
     result_revision: int
     prior_anomaly: bool = False
     owner_actor_id: str | None = None
+    envelope_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -158,7 +160,7 @@ class RecoverySources:
                                uid if published else None, _fingerprint(uid), event.correlation_id,
                                f"{event.event_type}:{status}", "succeeded" if published else "unknown",
                                event.occurred_at, event.emitted_at, None, revision, revision,
-                               prior_anomaly=ambiguous)
+                               prior_anomaly=ambiguous, envelope_digest=canonical_hash(event.envelope()))
             return
 
         for (owner, jid), job in state.jobs.items():
@@ -381,11 +383,20 @@ class RecoverySources:
 
     def _publication_lookup(self, tenant: str, original: Original, adapter: Any) -> Observation:
         """Match M08's broker evidence without changing the outbox or invoking publish."""
-        event = self._repository("publication").read(lambda state: state.outbox.get((tenant, original.id)))
-        if (event is None or event.tenant_id != tenant or event.event_id != original.id
-                or event.aggregate_type != "publication" or event.aggregate_id != original.related_id):
+        def checked_envelope(state: Any) -> dict[str, Any]:
+            current = next(self._integration_rows(state, tenant, "publication", original.id), None)
+            if current != original:
+                raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
+            return state.outbox[tenant, original.id].envelope()
+
+        repository = self._repository("publication")
+        expected = repository.read(checked_envelope)
+        try:
+            reply = adapter.lookup(original.id)
+        except Exception:
             return Observation("unknown", unavailable=True)
-        reply = adapter.lookup(original.id)
+        finally:
+            repository.read(checked_envelope)
         if isinstance(reply, EventLookupResult):
             status, supplied = reply.status, reply.envelope
         elif isinstance(reply, str):
@@ -395,7 +406,7 @@ class RecoverySources:
         if status != LOOKUP_ACCEPTED:
             return Observation("unknown", unavailable=status == LOOKUP_UNAVAILABLE)
 
-        if not receipt_matches(event.envelope(), supplied, getattr(adapter, "envelopes", None)):
+        if not receipt_matches(expected, supplied, getattr(adapter, "envelopes", None)):
             return Observation("unknown")
         return Observation("succeeded", original.id)
 
@@ -407,9 +418,9 @@ class RecoverySources:
             if adapter is None:
                 return Observation("unknown", unavailable=True)
             self._require_synthetic(adapter)
+            if publication:
+                return self._publication_lookup(tenant, original, adapter)
             try:
-                if publication:
-                    return self._publication_lookup(tenant, original, adapter)
                 ref = adapter.lookup_correction(original.id)
                 if isinstance(ref, str) and safe_ref(ref):
                     return Observation("succeeded", ref)
