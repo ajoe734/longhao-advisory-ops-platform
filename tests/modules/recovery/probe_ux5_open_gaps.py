@@ -185,3 +185,72 @@ def test_g3_the_publication_outbox_already_keeps_an_unknown_result():
     assert bus.publish.call_count == 1
     assert bus.lookup.call_count == 1
     assert bus.lookup(event.event_id) == "not_found"
+
+
+@pytest.mark.parametrize("code", [
+    "lookup_unavailable", "lookup_envelope_mismatch", "lookup_broker_contradiction",
+    "send_journal_not_configured", "send_journal_missing", "send_journal_table_missing",
+    "send_journal_corrupted", "send_journal_locked_after_claim", "send_journal_unavailable_after_claim",
+    "send_journal_claim_stale", "send_journal_unreserved", "send_journal_envelope_mismatch",
+    "send_journal_db_contradiction", "send_journal_action_conflict", "send_journal_broker_contradiction",
+    "send_journal_locked", "send_journal_unavailable",
+    "send_journal_locked_on_takeover", "send_journal_unavailable_on_takeover",
+])
+def test_publication_stop_investigation(platform, monkeypatch, code):
+    from modules.publication.ports import EventLookupResult
+    from modules.publication.send_journal import SendJournalError
+    from tests.modules.recovery.test_recovery_workers import investigate, publication, queue
+
+    client, world = platform
+    binding = world.modules["M08"]
+    repo = binding.repository
+    uid = publication(world, "publication.withdrawn")
+    actor = "compliance-reviewer"
+    bus = binding.services["publication_lookup"] = LocalEventBus()
+    bus.failure_mode = "timeout"
+    bus.publish = Mock(wraps=bus.publish)
+    clock = [utc_now()]
+    worker = OutboxPublisher(repo, bus, clock=lambda: clock[0])
+    preclaim = code.removesuffix("_on_takeover") in {"send_journal_locked", "send_journal_unavailable"}
+    if preclaim:
+        # A first lock error cannot follow a timeout, which already has a claim.
+        if code.endswith("_on_takeover"):
+            assert worker._lease("stalled", 1) == [(world.tenant_id, uid)]
+            clock[0] += timedelta(seconds=31)
+    else:
+        assert worker.run_once("first").retried == 1
+        assert queue(client, "publication", actor)[uid]["domain_state"] == "publication.withdrawn:local_bus_timeout"
+        clock[0] += timedelta(minutes=10)
+
+    if code == "lookup_unavailable":
+        bus.lookup_mode = "unavailable"
+    elif code == "lookup_envelope_mismatch":
+        bus.envelopes[uid] = {"other": True}
+    elif code == "lookup_broker_contradiction":
+        bus.lookup = Mock(return_value=EventLookupResult("confirmed_not_sent", {"other": True}))
+    elif code == "send_journal_not_configured":
+        monkeypatch.setattr(repo, "send_journal", None)
+    else:
+        # Inject storage faults at the journal boundary. Exercise worker code
+        # mapping, source classification, access checks and commands for real.
+        fault = code.removesuffix("_after_claim").removesuffix("_on_takeover")
+        retryable = fault in {"send_journal_locked", "send_journal_unavailable", "send_journal_claim_stale"}
+        method = "claim"
+        if fault in {"send_journal_broker_contradiction", "send_journal_claim_stale"}:
+            bus.lookup_mode = "confirmed_not_sent"
+            method = "reclaim_for_confirmed_resend"
+        error = SendJournalError(fault, "synthetic journal fault", retryable=retryable)
+        monkeypatch.setattr(repo.send_journal, method, Mock(side_effect=error))
+
+    worker.run_once("next")
+    event = repo.read(lambda state: state.outbox[world.tenant_id, uid])
+    assert event.last_error_code == code
+    assert event.status in {"retry", "dead_letter"}
+    row = queue(client, "publication", actor)[uid]
+    assert row["state"] == "unknown"
+    assert row["domain_state"] == f"publication.withdrawn:{code}"
+    # An independent query still cannot prove acceptance.
+    binding.services["publication_lookup"] = LocalEventBus()
+    result = investigate(client, "publication", uid, actor)
+    assert [item["action"] for item in result["timeline"]] == ["query_original", "handoff"]
+    assert bus.publish.call_count == int(not preclaim)
