@@ -811,7 +811,10 @@ class _CatalogMatchingInputs:
         self.world = world
         self.matching = matching
         self.base = matching.sources
-        self.catalog = catalog
+        self.catalog = catalog.repository
+        # Check new sales on demand. A pause alone must not change the
+        # suitability inputs hashed by M03 or schedule another assessment.
+        self.blocked_for_sale = catalog.blocked_for_sale
         self._lock = RLock()
         self._changes = {}
 
@@ -926,7 +929,7 @@ def bind_catalog_matching(runtime):
     if matching is None or catalog is None:
         return
     binding = world.modules["M03"]
-    projection = _CatalogMatchingInputs(world, matching, catalog.repository)
+    projection = _CatalogMatchingInputs(world, matching, catalog)
     matching.sources = binding.services["matching_inputs"] = projection
     binding.consumer = CatalogConsumer(registry=runtime.catalog, tenant_id=world.tenant_id, target="M03",
                                        other=binding.consumer, apply=projection.receive)
