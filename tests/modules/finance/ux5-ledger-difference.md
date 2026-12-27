@@ -6,6 +6,42 @@
 
 測試代號：**S** 是 [test_ux5_subflow_behavior.py](../ux5_ledger/test_ux5_subflow_behavior.py)，**Q** 是 [test_ux_v5_ledger.py](../../../qa/test_ux_v5_ledger.py)，**D** 是 [expenditure.test.mjs](../../../apps/admin/tests/expenditure.test.mjs)，**P** 是 [test_ux5_spending_postgres.py](test_ux5_spending_postgres.py)。Q 的 UC-15-C、E、F 案例也在 P 以 PostgreSQL 重跑。
 
+## PR #665 首輪退修複驗（2026-12-27）
+
+[Antigravity 退修原文](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/665#issuecomment-8119376604) 的候選為 `47f269f87b19efbbdc9067bf7fb76c2dd2c86e2d`。與 dev 的共同基點為 `9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6`。保留既有分支歷史。修正依序為 `0c122b7ff583b9c4c245e295c763c39636d72a57`（支出）、`a24a07d16a1cb8b63c6c7972bae3e88266484bdc`（財控）、`d64810bf13b954bb9bbceb0dfaec1ec0241040a7`（畫面）。交接提交只更新本表，候選完整 SHA 以同一 PR head 與看板 handoff 為準。
+
+| 項目 | 實作與重現入口 | 修正前 → 修正後 | 驗證範圍 |
+| --- | --- | --- | --- |
+| F1 | `finance/service.py` Spending.execute、_handle，Q approval_replay | 預算、資產、保證金異動核准與分攤改版後重播均 403 → 4 案 200 且 replayed，未增寫稽核或業務資料。新鍵舊版自核仍 403 並留拒絕稽核 | 角色檢查仍先於收據。新預算收據存入原 position，未回填歷史收據 |
+| F2 | `finance_control/service.py` create_accounting_export，S export_rejects，`finance_control/test_m14_uat.py` 008、009 | 重複 ID、以二月匯出被阻擋的一月分錄、迄日當天分錄皆 202 → 422 且未落帳 | UUID 正規化後判重。固定 1/31 不平、2/1 平衡兩組，保留原月整期阻擋及起日可匯出 |
+| F3 | 同檔 list_period_closes，S close_filter | 明細 open_items 而清單 ready_for_export → 未付與應計同時存在時清單、明細、正反篩選均一致 | 按租戶及期間在交易外讀取其他子帳，沿用來源不可用狀態 |
+| F4 | `finance_control/closing.py` evaluate、service._close_summary，`PeriodClose.tsx` NewRun、Period、Run，S adjustment_run、D late invoice、`ledger_bridge.py` | 原期查無調整批次且無表單 → 批次可見，原控制摘要與 closed 不變。作業員附證據送核，覆核員指定 2/3 入帳，畫面顯示重編第 2 版 | 調整只加入查詢 ID，未併入原期控制數。匯出、更正後連動刷新。繁中 1440×900 jsdom 經 TestClient，未驗像素 |
+| F5 | `finance/service.py` Spending._resend，Q resubmission_rechecks | 1500 預算下 1000 未執行後另承諾 600，重送 200 paid → 409 PAYMENT_OVER_BUDGET | 無第二次送出，保留預算足夠時沿用原指令的正例 |
+| F6 | `finance_control/service.py` request_period_correction，S zero_recognition | 100 元按 365 日認列一天為零，無分錄時 KeyError → 409 correction_exceeds_original | 先驗可沖減額，拒絕無副作用 |
+| operational_acceptance_sha | 待合併後由驗收流程綁定 | 尚未產生 | 本輪未跑 PostgreSQL、遷移、外部會計或真實支付 |
+| ux_v5_acceptance_report | 保留下方五條流程及三頁差異表 | 尚未產生 | VM 禁止啟動瀏覽器測試服務，三頁實機與恢復演練待 hosted 驗收 |
+
+### 本輪重跑方式
+
+在修正相應產品碼前先新增案例。Q 的 F1、F5 各退出 1，S 的 F2、F3、F4、F6 合跑退出 1（6 敗），D 在已修 API 但未修 UI 時退出 1（缺少補認列表單）。可在獨立的舊版副本套入本輪 Q、S、D 與 bridge 測試差異後重跑。合成供應商、銀行與會計回執僅供本機測試。沿用既有 API、事件、權限與資料表，無遷移變動。核決、認列、分攤、獎金、付款日程與會計科目仍待公司核定。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+python3 -m pytest -q qa/test_ux_v5_ledger.py -k 'approval_replay or resubmission_rechecks'
+python3 -m pytest -q tests/modules/ux5_ledger/test_ux5_subflow_behavior.py -k 'export_rejects or close_filter or zero_recognition or adjustment_run' --tb=short
+node --test --test-name-pattern='late invoice' apps/admin/tests/expenditure.test.mjs
+for suite in tests/modules/{finance_control,finance,payables,ux5_ledger} qa/test_ux_v{5_ledger,4_finance}.py tests/e2e/ux5_uat/test_{revenue,reconciliation,runner}.py; do
+  python3 -m pytest -q --tb=short --ignore-glob='*postgres*' --ignore-glob='*test_payables_migration.py' --ignore-glob='*test_persistent_composition.py' "$suite"
+done
+node --test apps/admin/tests/expenditure.test.mjs tests/modules/payables/ux5-payable-workbench.test.mjs
+./apps/admin/node_modules/.bin/tsc -p apps/admin/tsconfig.json --noEmit
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+git diff --check 47f269f8..HEAD
+```
+
+本輪九組 Python 均退出 0，依序 53、48、54、49、28、11、99、107、36，共 485 過，無失敗或略過。上述排除項未執行。DOM 42 過，0 敗，0 略過。TypeScript、契約檢查（358 操作、702 schema、82 事件、653 正例、664 負例）、產生器比對與差異空白檢查均退出 0。Python 回歸從 `a24a07d1` 開始，期間僅增加上述 UI 與 DOM 測試，未改 Python 產品碼。DOM 全套在 `d64810bf` 執行。本輪未啟動服務或外接平台。
+
 ## #665 同步 #619 後的複驗（2026-12-27）
 
 本節更新下方歷史紀錄。逐步分類見「子流程」、「畫面專屬狀態」及「欄位、操作與啟用條件」。本輪沒有修改正式認列、退款、資料表或核決政策。
