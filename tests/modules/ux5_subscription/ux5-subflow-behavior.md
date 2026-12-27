@@ -2185,3 +2185,30 @@ git archive "$tree" apps/admin | tar -xC "$d"
 ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
 node --test --test-name-pattern='rejects malformed evidence' "$d/$f"
 ```
+
+### 11.42 UC-04-D S04.3 固定費用格式與重新同意
+
+起點 1251f61e4ac3bbeb0c5b072d92afe72d1a7ec795，修正 3c49bc10d1291f25265f11b844743c7937d48876，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480，共同基準 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6。
+
+| 項目 | 依據與修改 | 結果與界線 |
+| --- | --- | --- |
+| 固定費用填 10% 並附有效格式的同意 ID 仍能確認 | api/build_contracts.py 的 Money.amount 使用 DEC。apps/admin/src/features/contracts_entitlements/ContractChangePanel.tsx 的 canRenew 在按鈕和表單提交前共用格式檢核。screens/onboarding.tsx 的 change 保留金額字串。 | Node v22.23.5，舊版按鈕斷言失敗，退出 1。修後 apps/admin/tests/subscription-change.test.mjs 掛載 ContractScreen，百分比、指數、前導零、整數超過 14 位、小數超過 6 位均不確認、不送件。更正後清除舊證據，補新證據只送一次，六位小數完整。模擬 HTTP 422，核價與同意驗證仍在伺服器。畫面 107 過，0 略過，tsc 通過，dev 合成樹 d5f7a2e477d681850ddbeae29b95bf8ed8600d1a 定向 1 過，均退出 0。無 API、事件或 migration 變更。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | §11.34–36 的財務、歸屬及 G14 仍待接回。#665 OPEN，UX5-ATTRIBUTION-DEV-16 in_progress。 | 尚無候選。正式 PG16、Windows、1440×900 瀏覽器、完整 CI 與合併後驗收未驗。 |
+
+於修正提交重跑，第一個 node 預期退出 1。
+
+```bash
+f=apps/admin/tests/subscription-change.test.mjs
+old=$(mktemp -d)
+git archive HEAD^ apps/admin | tar -xC "$old"
+cp "$f" "$old/$f"
+ln -s "$(realpath apps/admin/node_modules)" "$old/apps/admin/node_modules"
+node --test --test-name-pattern='malformed fixed fees' "$old/$f"
+(cd apps/admin && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false)
+tree=$(git merge-tree --write-tree HEAD b922c77ee17be4fad2eca39dbaf1cd60c9a6e480)
+d=$(mktemp -d)
+git archive "$tree" apps/admin | tar -xC "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+node --test --test-name-pattern='malformed fixed fees' "$d/$f"
+```
