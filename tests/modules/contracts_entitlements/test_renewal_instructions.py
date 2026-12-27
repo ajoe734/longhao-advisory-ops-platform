@@ -381,3 +381,29 @@ def test_missing_or_stopped_offer_blocks_authorization_but_not_decline(m02, sour
     assert error.value.code == "subscription_terms_unavailable"
     assert not m02["repository"].snapshot().renewal_instructions
     assert send(m02, cid, instruction(m02, cid)).data["services"][0]["renewal_instruction"] == "declined"
+
+
+@pytest.mark.parametrize("lookup", ["required", "condition_ref", "received_refs"])
+def test_payment_timeout_blocks_authorization_but_keeps_refusal_available(m02, monkeypatch, lookup):
+    cid = setup_contract(m02)
+    service = m02["service"]
+    assert service.get_contract(operator_ctx(), cid).data["services"][0]["can_authorize_renewal"]
+
+    def unavailable(*args):
+        raise TimeoutError("payment mirror unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(m02["payments"], lookup, unavailable)
+        detail = service.get_contract(operator_ctx(), cid).data
+        assert "record_renewal_instruction" in detail["allowed_actions"]
+        assert not detail["services"][0]["can_authorize_renewal"]
+        with pytest.raises(ConflictError) as denied:
+            send(m02, cid, instruction(m02, cid, "authorized"))
+        assert denied.value.code == "renewal_authorization_unavailable"
+        assert not m02["repository"].snapshot().renewal_instructions
+        send(m02, cid, instruction(m02, cid), key="decline-outage")
+
+    restored = service.get_contract(operator_ctx(), cid).data["services"][0]
+    assert restored["renewal_instruction"] == "declined"
+    assert restored["auto_renew"] is False
+    assert restored["can_authorize_renewal"]

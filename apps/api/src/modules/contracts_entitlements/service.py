@@ -909,12 +909,18 @@ class ContractsEntitlementsService:
         return sorted(current, key=lambda s: s.id)
 
     def _can_authorize_renewal(self, state, contract, period, now):
-        if not period or any(s.auto_renew or self.payment_ref(state, contract, s) is not None for s in period):
+        if not period or any(s.auto_renew for s in period):
             return False
         if not self._capabilities_available(contract.tenant_id, [s.service_code for s in period], SERVICE_ACTIVATION):
             return False
-        if any(s.predecessor_service_id is None for s in period) and self.payments.received_refs(
-                contract.tenant_id, contract.application_id):
+        try:
+            if any(self.payment_ref(state, contract, s) is not None for s in period):
+                return False
+            if any(s.predecessor_service_id is None for s in period) and self.payments.received_refs(
+                    contract.tenant_id, contract.application_id):
+                return False
+        except (DomainError, OSError):
+            # Unknown payment status blocks opt-in. Keep the contract readable for refusal.
             return False
         package = state.packages.get((contract.tenant_id, contract.package_version_id))
         if package is None or package.state != "approved" or package.effective_from > now:
