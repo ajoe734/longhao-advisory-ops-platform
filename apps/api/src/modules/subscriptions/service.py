@@ -1,6 +1,7 @@
 """UC04/13 composition for fixed terms and the existing M01/M02 application."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -15,6 +16,8 @@ from modules.contracts_entitlements.domain import Contract, ContractService, can
 from modules.customer_identity_application.domain import ActorContext
 from modules.matching.domain import Inputs
 from modules.matching.rules import evaluate
+
+from .checkpoint import Checkpoint
 
 
 @dataclass(frozen=True)
@@ -136,7 +139,7 @@ class SyntheticLegendFlow:
 
 
 class Subscriptions:
-    def __init__(self, world, runtime, legendflow: SyntheticLegendFlow) -> None:
+    def __init__(self, world, runtime, legendflow: SyntheticLegendFlow, *, checkpoint_path: str | None = None) -> None:
         self.world = world
         self.runtime = runtime
         self.legendflow = legendflow
@@ -152,6 +155,14 @@ class Subscriptions:
         self.sync_retries: dict[tuple[str, str, str], ActivationKey] = {}
         self.consumed_non_execution: set[tuple[str, str, str]] = set()
         self._lock = RLock()
+        self._checkpoint = Checkpoint(checkpoint_path, world.tenant_id, self) if checkpoint_path else None
+
+    def _transaction(self):
+        return self._checkpoint.transaction(self) if self._checkpoint else nullcontext()
+
+    def _reserve_send(self):
+        if self._checkpoint:
+            self._checkpoint.save(self)
 
     def _read(self, module: str, read):
         binding = self.world.modules.get(module)
@@ -250,7 +261,7 @@ class Subscriptions:
                preceding: str | None, key: str, correlation: str) -> tuple[str, bool]:
         fingerprint = (plan_id, handoff, preceding)
         request_key = (tenant, actor, customer, key)
-        with self._lock:
+        with self._lock, self._transaction():
             previous = self.requests.get(request_key)
             if previous:
                 if previous[0] != fingerprint:
@@ -300,7 +311,7 @@ class Subscriptions:
         """New terms on the same application after the company returned the signed ones. The customer signs again."""
         fingerprint = ("revise", application_id, plan_id, handoff)
         request_key = (tenant, actor, customer, key)
-        with self._lock:
+        with self._lock, self._transaction():
             previous = self.requests.get(request_key)
             if previous:
                 if previous[0] != fingerprint:
@@ -810,7 +821,7 @@ class Subscriptions:
         return sync
 
     def sync_active(self) -> None:
-        with self._lock:
+        with self._lock, self._transaction():
             for key, record in tuple(self.records.items()):
                 tenant, app_id = key
                 snapshot = self._activation_snapshot(record)
@@ -851,6 +862,7 @@ class Subscriptions:
                     if receipt is None:
                         previous["submitted_at"] = now
                         previous["next_check_at"] = now + RECHECK_INTERVAL
+                        self._reserve_send()
                         try:
                             receipt = self.legendflow.submit(*scope, portfolios)
                         except Exception:
@@ -892,7 +904,7 @@ class Subscriptions:
         """Resend the original activation once the provider confirms it never ran and the service is still valid."""
         tenant = context.tenant_id
         request_key = (tenant, context.actor_id, key)
-        with self._lock:
+        with self._lock, self._transaction():
             replayed = self.sync_retries.get(request_key)
             if replayed is not None:
                 if replayed[1] != application_id or (
@@ -935,6 +947,8 @@ class Subscriptions:
                 self._audit_retry(context, contract, correlation, "resent", reason)
                 self.consumed_non_execution.add((tenant, application_id, evidence))
                 sync.update(last_checked_at=now, retried_at=now, not_executed_ref=evidence, next_check_at=now + RECHECK_INTERVAL)
+                self.sync_retries[request_key] = scope
+                self._reserve_send()
                 try:
                     receipt = self.legendflow.submit(tenant, application_id, active, portfolios)
                 except Exception:

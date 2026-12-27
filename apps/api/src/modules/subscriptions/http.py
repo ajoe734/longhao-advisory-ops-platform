@@ -1,6 +1,7 @@
 """Member checkout and staff/member UC04 progress through the composed API."""
 from __future__ import annotations
 
+import os
 import re
 from typing import Literal
 from uuid import UUID
@@ -66,7 +67,7 @@ def install(runtime, world) -> APIRouter:
     service = m02.services.get("subscriptions")
     if service is None:
         provider = SyntheticLegendFlow()
-        service = Subscriptions(world, runtime, provider)
+        service = Subscriptions(world, runtime, provider, checkpoint_path=os.environ.get("LONGHAO_SYNTHETIC_SUBSCRIPTIONS_PATH"))
         m02.services.update(subscriptions=service, legendflow_subscriptions=provider)
         m02.services["service"].subscription_terms_guard = service.guard_terms
         m02.services["service"].subscription_renewal_guard = service.guard_renewal
