@@ -34,6 +34,33 @@ RULE_CLOSED = {"approved", "returned"}
 
 
 class SourceCrmService(CrmService):
+    def _rule_data(self, data):
+        rule = self._published(data, "hypothesis", "stop")
+        if rule.get("simulation") and not self._attribution_preview:
+            rule["simulation"] = self._published(rule["simulation"], "examples")
+        return rule
+
+    def _case_data(self, data):
+        if self._attribution_preview:
+            return data
+        case = self._published(data, "original_owner_id", "transfers", "contact_attempts", "attempt_limit",
+                               "attempt_cooldown_days", "attempt_policy", "refund_adjustment")
+        case["allowed_actions"] = [action for action in case["allowed_actions"] if action != "transfer"]
+        case["activities"] = [self._command_data("record_sales_activity", row) for row in case["activities"]]
+        if case["reclassified"] and case["reclassified"]["classification"] == "confirmed_duplicate":
+            # The published enum cannot express the proposed correction.
+            case["reclassified"] = None
+        return case
+
+    def _command_data(self, operation, data):
+        if operation == "change_crm_source_rule":
+            return self._rule_data(data)
+        if operation == "change_crm_source_case":
+            return self._case_data(data)
+        if operation == "generate_crm_source":
+            return self._published(data, "pending_signal_ids")
+        return super()._command_data(operation, data)
+
     def list_source(self, context: ActorContext, source: str, *, correlation_id: str) -> ServiceResponse:
         operation = "get_crm_source"
         self._authorize(context, CASE_ROLES, operation=operation, correlation_id=correlation_id)
@@ -76,9 +103,9 @@ class SourceCrmService(CrmService):
                 "active_rule": active.number if active else None, "feed_state": feed_state,
                 "assignable": bool(active) and not self._rule_blockers(tenant, active, now),
                 "blockers": self._rule_blockers(tenant, active, now) if active else ["rule_not_approved"],
-                "rules": [{**rule.wire(), "first_batch_at": self._first_batch_at(state, tenant, rule)} for rule in rules],
+                "rules": [{**self._rule_data(rule.wire()), "first_batch_at": self._first_batch_at(state, tenant, rule)} for rule in rules],
                 "data_uses": [row.wire() for row in provider.data_uses(tenant, source, now)] if supervisor else [],
-                "preview": preview, "workloads": loads, "decisions": visible,
+                "preview": preview, **({"workloads": loads} if self._attribution_preview else {}), "decisions": visible,
                 "allowed_actions": (["draft", "revise", "simulate", "submit", "approve", "return", "generate"] if supervisor else []),
             }
 
@@ -121,13 +148,13 @@ class SourceCrmService(CrmService):
         self._authorize(context, SUPERVISOR, operation=operation, correlation_id=correlation_id)
         source = self._source(source)
         action = body.get("action") if isinstance(body, dict) else None
-        if not isinstance(action, str) or action not in RULE_ACTIONS:
+        if not isinstance(action, str) or action not in RULE_ACTIONS or (action == "stop" and not self._attribution_preview):
             raise ValidationError("unknown rule action", field_name="action")
         writes = action in {"draft", "revise"}
         required = {"action", "number"} | (
             {"settings", "effective_from"} if writes else {"note", "sample"} if action == "submit"
             else {"reason"} if action == "return" else set())
-        self._body(body, required | ({"data_fields", "hypothesis"} if writes else {"reason"} if action == "stop" else set()), required)
+        self._body(body, required | ({"data_fields"} | ({"hypothesis"} if self._attribution_preview else set()) if writes else {"reason"} if action == "stop" else set()), required)
         hypothesis = None
         if writes and "hypothesis" in body:
             hypothesis = self._text(body["hypothesis"], "hypothesis", 500).strip()
@@ -327,7 +354,7 @@ class SourceCrmService(CrmService):
         operation = "generate_crm_source"
         self._authorize(context, SUPERVISOR, operation=operation, correlation_id=correlation_id)
         source = self._source(source)
-        self._body(body, {"number", "capacity"}, {"number"})
+        self._body(body, {"number", "capacity"} if self._attribution_preview else {"number"}, {"number"})
         limits = body.get("capacity")
         if "capacity" in body:
             if not isinstance(limits, dict) or source == "S06":
@@ -416,7 +443,7 @@ class SourceCrmService(CrmService):
             return self._source_case(state, context, opportunity, assignment, self._clock())
 
         result = self.repository.read(read)
-        return ServiceResponse(result, etag=self._etag(result["opportunity"]["version"]))
+        return ServiceResponse(self._case_data(result), etag=self._etag(result["opportunity"]["version"]))
 
     def change_source_case(
         self, context: ActorContext, opportunity_id: str, body: dict[str, Any], *,
@@ -491,6 +518,10 @@ class SourceCrmService(CrmService):
             "reclassify": ({"classification", "reason"}, set()),
         }
         action = body.get("action") if isinstance(body, dict) else None
+        if not self._attribution_preview:
+            shapes.pop("transfer")
+            if isinstance(body, dict) and body.get("classification") == "confirmed_duplicate":
+                raise ValidationError("unknown classification", field_name="classification")
         if not isinstance(action, str) or action not in shapes:
             raise ValidationError("unknown case action", field_name="action")
         required, optional = shapes[action]
@@ -693,7 +724,7 @@ class SourceCrmService(CrmService):
             return {
                 "source": source, "as_of": wire_time(now), "cohorts": cohorts, "screening": summaries,
                 "comparisons": comparisons,
-                "comparison_limits": self._comparison_limits(cohorts) if supervisor else [],
+                **({"comparison_limits": self._comparison_limits(cohorts) if supervisor else []} if self._attribution_preview else {}),
                 "data_state": "synthetic" if getattr(self._source_provider(), "is_fake", False) else "configured",
             }
 
@@ -739,8 +770,7 @@ class SourceCrmService(CrmService):
                 })
         return comparisons
 
-    @staticmethod
-    def _kpi(state, tenant, rows, now, floor):
+    def _kpi(self, state, tenant, rows, now, floor):
         misfiled = sum(a.reclassified is not None for _, a in rows)
         mature = [(identifier, a) for identifier, a in rows if a.mature_at <= now and a.reclassified is None]
         mature_ids = {identifier for identifier, _ in mature}
@@ -758,10 +788,12 @@ class SourceCrmService(CrmService):
         count = len(mature)
         assigned = [a.assigned_at for _, a in rows]
         return {
-            "original_denominator": sum(a.mature_at <= now for _, a in rows),
+            **({"original_denominator": sum(a.mature_at <= now for _, a in rows),
+                "refund_adjustments": results["reversed"], "net_successes": results["approved"]}
+               if self._attribution_preview else {}),
             "assigned": len(rows), "sample": count, "denominator": count, "immature": len(rows) - misfiled - count,
             "misclassified": misfiled,
-            "successes": wins, "refund_adjustments": results["reversed"], "net_successes": results["approved"], "valid_demand": len(demand), "minimum_sample": floor,
+            "successes": wins, "valid_demand": len(demand), "minimum_sample": floor,
             "success_rate": wins / count if count >= floor else None,
             "demand_rate": len(demand) / count if count >= floor else None,
             "assigned_from": wire_time(min(assigned)), "assigned_through": wire_time(max(assigned)),

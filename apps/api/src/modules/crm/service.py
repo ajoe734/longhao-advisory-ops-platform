@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import re
@@ -119,13 +120,34 @@ class CrmService:
         self._clock = clock
         self.source_inputs = source_inputs
 
+    _attribution_preview = False
+
+    def attribution_preview(self):
+        """Internal UC-12 contract view. Never change the instance mounted on HTTP."""
+        preview = copy(self)
+        preview._attribution_preview = True
+        return preview
+
+    def _published(self, data, *proposal_fields):
+        if self._attribution_preview:
+            return data
+        return {key: value for key, value in data.items() if key not in proposal_fields}
+
+    def _command_data(self, operation, data):
+        # Project after receipt lookup too, including receipts from earlier releases.
+        if operation == "record_sales_activity":
+            return self._published(data, "promise_review", "review_state", "review_role", "renewed_consent_required")
+        if operation in {"create_opportunity", "set_next_action"}:
+            return self._published(data, "source_pool_entry_id", "claim_assignment_id")
+        return data
+
     # ---- create_opportunity ----------------------------------------------
 
     def create_opportunity(
         self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
     ) -> ServiceResponse:
         self._authorize(context, {"sales"}, operation="create_opportunity", correlation_id=correlation_id)
-        self._body(body, {"customer_id", "type", "service_code", "source_pool_entry_id", "contract_id", "reason_code", "owner_id", "due_at"}, {"customer_id", "type", "service_code", "reason_code", "owner_id", "due_at"})
+        self._body(body, {"customer_id", "type", "service_code", "contract_id", "reason_code", "owner_id", "due_at"} | ({"source_pool_entry_id"} if self._attribution_preview else set()), {"customer_id", "type", "service_code", "reason_code", "owner_id", "due_at"})
         customer_id = require_uuid(body["customer_id"], "customer_id")
         if body["type"] not in OPPORTUNITY_KIND_TO_DB:
             raise ValidationError("type is not supported", field_name="type")
@@ -230,7 +252,7 @@ class CrmService:
             self._audit(state, context, "list_opportunities", "opportunity", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [item.to_api(self._opportunity_actions(item, context, state)) for item in page],
+                    "items": [self._published(item.to_api(self._opportunity_actions(item, context, state)), "source_pool_entry_id", "claim_assignment_id") for item in page],
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -248,7 +270,7 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._authorize_opportunity_owner(context, opportunity)
             self._audit(state, context, "get_opportunity", "opportunity", opportunity.id, opportunity.version, correlation_id, "succeeded")
-            return ServiceResponse(opportunity.to_api(self._opportunity_actions(opportunity, context, state)), etag=self._etag(opportunity.version))
+            return ServiceResponse(self._published(opportunity.to_api(self._opportunity_actions(opportunity, context, state)), "source_pool_entry_id", "claim_assignment_id"), etag=self._etag(opportunity.version))
 
         try:
             return self.repository.atomic(query)
@@ -277,7 +299,7 @@ class CrmService:
         opportunity_id = require_uuid(opportunity_id, "opportunity_id")
         self._body(
             body,
-            {"promise_review", "activity_type", "occurred_at", "customer_response_evidence_id", "activity_evidence_asset_id", "needs_summary", "next_action", "next_action_due_at", "outcome"},
+            ({"promise_review"} if self._attribution_preview else set()) | {"activity_type", "occurred_at", "customer_response_evidence_id", "activity_evidence_asset_id", "needs_summary", "next_action", "next_action_due_at", "outcome"},
             {"activity_type", "occurred_at", "activity_evidence_asset_id", "needs_summary", "next_action", "next_action_due_at", "outcome"},
         )
         review = body.get("promise_review")
@@ -1469,7 +1491,7 @@ class CrmService:
         if outcome.error:
             raise outcome.error
         etag = self._etag(outcome.aggregate_version) if outcome.aggregate_version else None
-        return ServiceResponse(outcome.value, outcome.status, etag, replayed)
+        return ServiceResponse(self._command_data(operation, outcome.value), outcome.status, etag, replayed)
 
     # ---- event emission -----------------------------------------------------
 
