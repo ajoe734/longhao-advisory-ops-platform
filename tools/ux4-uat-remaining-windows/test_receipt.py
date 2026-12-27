@@ -706,6 +706,21 @@ def _write_simple_batch(path: Path, schema: str, scope: str, statuses: dict[str,
 
 
 class RemainingReceiptTests(unittest.TestCase):
+    def test_partial_screens_and_prerequisites_cannot_be_promoted(self):
+        # Reproduce the Windows 033f3c0f observation boundary with and
+        # without the collector's explicit skip metadata.
+        for iid, missing in {
+            "F01": "F01_assigned", "F02": "F02_paused", "F04": "F04_assigned",
+            "F05": "f05_signed_bundle", "F11": "F11_revoked", "receipts": "receipts_outbox",
+        }.items():
+            images = {}
+            row = _make_item(iid, images, None)
+            with self.subTest(iid=iid, case="prerequisite"), self.assertRaises(ValueError):
+                ro._validate_item(dict(row, missing_prerequisites=["missing UI"]), {iid}, images, None, {})
+            row["assertions"] = [a for a in row["assertions"] if a["check"] != missing]
+            with self.subTest(iid=iid, case="missing outcome"), self.assertRaises(ValueError):
+                ro._validate_item(row, {iid}, images, None, {})
+
     def test_each_handoff_keeps_the_entity_and_observed_version(self) -> None:
         for iid, key in [
             ("UC-16.exception", "refund_id"), ("UC-16.exception", "before_version"),
