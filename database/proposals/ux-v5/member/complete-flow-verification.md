@@ -271,3 +271,26 @@ a9c68a97 的 raw-9.log、asm-9.log、assembled10.log 中斷，沒有完整結果
 ### 第五輪 L 與多角色遮罩交叉回歸
 
 aa9f9030 原版 231 passed、13 skipped、11 xfailed，exit 0。組裝 test_finding3_multirole_redaction_and_mid_read_rechecks 在撤回後仍斷言契約角色無動作，單跑同樣在第 626 行得到 resolve_member_remaining_review（find3-11.log）。service.py 的 detail 僅向契約角色列出同契約待辦，_resolve_review 授權契約營運與主管。依 L 修正舊測試，保留中途撤回、持倉與決策遮罩檢查，組裝版撤回後只准結案與四個待辦欄位，其餘狀態及原版仍無動作。僅更新測試與本紀錄，未變更產品行為。兩側複驗以 run13 -q --tb=short "$F" -k 'finding3_multirole or round4_remaining_review' 執行，見原交接矩陣。
+
+## 第六輪 · PR #668 退修 P、Q、R
+
+Claude 對 `206fad2f326c78fa463404c8de2e500f3ce548bd` 的 review.md 與 C1、C2、C6、C7 見主庫 .artifacts/ux5-member-dev-13-review-206fad2f/。基準 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。本輪記錄在任務工作樹 .artifacts/repair6/。六流程、四畫面、G1–G23、歷輪負例及其未驗項沿用上方差異表，本輪只重跑下列範圍。
+
+| 項目 | 重現與修正邊界 | 複驗 |
+| --- | --- | --- |
+| P · UC-09-B、UC-10-B | 206fad2f 組裝 tree 15de9244a9e5c5db1578c69aa4b344c5640718cc 加 8f12d493 的測試。矛盾核定解除及超出 60 秒政策時效再更新，舊決策都重現。67193fad 的 service.py 在 _bind_source 將前一快照中斷與否寫入既有 JSONB，_decision_binding 回查不可跨越。未標記的舊資料依核定解除快照、到期日和現行時效推斷，無法還原未保存的過往政策。_public_source 排除內部欄位。 | P.log 6 過。再更新一次及放寬時效後兩角色仍無決策，採納 404，追蹤 403。含正常更新、到期、撤回及撤權。 |
+| Q · G14、S10.2 | 舊版換來源後 POST 403 仍列動作。混合報告在 67193fad 的實際 App 也誤顯示按鈕。e9176835 在 detail 比照 M13 的 _decisions(binding) 只認當前快照。接合包 MemberPortfolioDecision 新增選填布林 follow_up_allowed，types.ts、MemberPortfolioScreen.tsx 要求工作區和個別報告都允許。舊報告說明來源已更新。M13 命令與舊 host 不變。 | Q.log 1 過，更新前 201、更新後兩次 403，動作同步消失。Q-ui.log 1 過，真實元件搭配合成 HTTP，僅可用卡顯示按鈕。舊版首次 DOM 斷言輸出過大中止，改布林斷言重跑 ui-old2.log 1 敗，exit 1。 |
+| R · H 指標 | 舊版在終止後第 35 天才開始的期間仍列 0/1。114b69b5 接合包 analytics/module_facts.py 的 _dedicated_member_metric 依台北半開期間排除未重疊契約，保留 as_of。 | R.log 3 過，終止前 1/1、期間內終止暫列 0/1（待業務核定，請 steward 接回決策登記）、期初已終止不列入，並驗 Profile 與授權歷史。 |
+
+沿用第三輪組裝程序，使用 .venv Python 3.12、PYTHONPATH=.:apps/api/src:tests/modules/member_portfolio、run13 加 -p no:cacheprovider。下列窄測除舊版外皆 exit 0。舊組裝僅置換測試，修正按上述提交依序複製進同一隔離複本。
+
+```bash
+J=$M/ux5-execution-outcome-panel.test.mjs
+run13 -q --tb=short "$F" -k round6  # old.log，4 failed，exit 1
+run13 -q --tb=short "$F" -k 'round6 and (conflict or window) or a_new_source_restores or round4_publication'
+run13 -q --tb=short "$F" -k 'round6 and continuous'
+node --test --test-name-pattern='advisor can' "$J"
+run13 -q --tb=short "$F" -k 'round6_coverage or round4_profile or round3_assembled_history'
+```
+
+程式 `114b69b5b70d1c6897b1e62747e68cad0500f065` 乾淨複本套用 complete-flow.patch（SHA256 `25e8453e2fc586e8be92b0da7cc568d8fcede2f98f5c663abd4f09f31e2daa26`）得 23 檔、tree `4142870d29d6fbccd4a6f3ed91a052a80eab4067`，git diff --cached --check 過。與上輪接合內容差異僅 api/build_contracts.py、api/openapi.yaml 及 module_facts.py，其餘為補丁行號及檔案次序。無事件、資料表或 migration 變更。
