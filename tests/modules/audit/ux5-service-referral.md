@@ -16,7 +16,8 @@
 - 第二輪候選 SHA：`9e27f2e08728f87e09577137562cb9e69bedffba`（Codex2 第二輪退修 2 項：直呼 `CommandBus` 重播／綁鍵／即時 UC-20-C 回讀、來源無效資料投影 `502` 待查，見第 2.1 節）。
 - 第三輪候選 SHA：`093725b59240f14e60b6f2ff8206d6c59b8d1a71`（Codex2 第三輪退修 3 項：同批重複事件 ID 衝突／去重、必要 `restricted` 旗標缺漏、來源邊界 `action`/`source_event_id_origin` 型別與 `occurred_at` UTC 越界，見第 2.1 節）。
 - 第四輪候選 SHA：`5fc20c1e7864737999a4c17ef6eeb6a73b4afa55`（Codex2 第四輪退修 3 項：直連來源埠收件／重播整批衝突驗證、DTO 缺漏 `restricted` 旗標、跨批 `target_queue` 指紋不一致，見第 2.1 節）。
-- 第五輪修正基底：`5fc20c1e7864737999a4c17ef6eeb6a73b4afa55`（本機以普通 commit 疊加，無 rebase/amend/force push；確切 Round 5 SHA 見 PR #677 head 與 `handoff`）。
+- 第五輪候選 SHA：`926e53d82ac9a5f4572819a455c0bfb22056192d`（Codex2 第五輪唯讀獨審核准；完整 CI run `52151547639` 中 `ux5-uat` job `161263510016` step 20 因 PG 測試檔傳遞匯入探索失敗，見第 2.1 節）。
+- 第六輪修正基底：`926e53d82ac9a5f4572819a455c0bfb22056192d`（本機以普通 commit 疊加，無 rebase/amend/force push；確切 Round 6 SHA 見 PR #677 head 與 `handoff`）。
 - 以正式 M13 `ServiceCaseService` 建立申訴案、執行 `escalate_service_case` 與完整 `draft -> approve -> send -> worker -> receipt -> resolve -> reopen_service_case` 後核對（`test_gap_reproduction_m13_escalation_and_reopen_have_no_existing_m14_entry`）：
   1. `AuditService` 公開方法無任何服務案轉介接收、分流或查詢入口。
   2. `events/registry.json` 的 `support.case_escalated.consumers` 僅為 `["M13"]`（無 `M14`）；亦無 `support.case_reopened` 或 `audit.service_referral_changed`。
@@ -66,7 +67,15 @@
 | **Round 4 #2（高）** Round 3 #2 同類缺旗標仍在 DTO 預設值 | `service_referral.py`：`ServiceReferralSourceEvent.restricted: bool \| None = None`（保留原欄位位置，預設 `None` 不預設 `False`，更新 docstring）；`_validate_claimed_source` 移除 `bool(...)` 強轉；`service-referral-contract.md` §2 | 舊版（`5fc20c1e`）probe 與回歸：省略 `restricted` 之 `ServiceReferralSourceEvent(cid, 2, eid, "escalated", "SYNTHETIC_MARKER", "2026-12-27T08:05:00Z")` 實得 `ev_omitted.restricted is False`（失敗於 `test_ux5_service_referral.py:3182 AssertionError: assert False is None`），致查詢顯示並收件寫入標記 → 修正版：缺漏 `restricted` 為 `None`，`inspect_case_referrals` 回 `pending_verification`／`candidates=null`／`retryable=false` 並保留既有轉介、不回 `SYNTHETIC_MARKER`，`receive_referral`／直呼 bus 收件與重播（同鍵／新鍵）均回 `502 AUDIT_SERVICE_SOURCE_INVALID`、零寫入、不回標記；關鍵字與位置參數明確 `restricted=False`/`True` 正例皆正常通過且受限列不漏秘密文字 | 同上（修正前 3 failed, 8.54s, exit 1；修正後 `test_ux5_service_referral.py` 37 passed, 9.83s, exit 0；`tests/modules/audit` 372 passed / 7 skipped, 827.01s, exit 0）；案例 `test_dto_omitted_restricted_flag_is_pending_and_rejected_while_explicit_bools_succeed` | HTTP／UI 待寫入權釋出後依契約接線 |
 | **Round 4 #3（中）** 跨批 `source_fingerprint` 漏列 `target_queue` 與同批不一致 | `service_referral.py`：`_RECEIVE_SCHEMA`（`source.properties` 新增選填 `target_queue`）、`_normalize_source_event`（於 `if restricted:` 前驗證 `target_queue` 型別、受限遮罩為 `None`、非 `None` 時納入 `fingerprint_facts`）、`_validate_claimed_source`（轉傳 `target_queue`）、`_sanitize_candidate`（將 `target_queue` 型別檢核移至 `if restricted:` 前）；`service-referral-contract.md` §3 | 舊版（`5fc20c1e`）probe 與回歸：單筆顯式 `id` 非受限列首次收件後，僅改 `target_queue` 由 `"compliance"` 至 `"fraud"` 或 `None`，同鍵 `K1` 與新鍵 `K2` 重送未拋 `409`（失敗於 `test_ux5_service_referral.py:3335 Failed: DID NOT RAISE PlatformError`） → 修正版：`"compliance"`→`"fraud"`／`None` 與 `None`→`"fraud"` 在同鍵／新鍵（wrapper 與直呼 `CommandBus`）一致拒收 `409 AUDIT_REFERRAL_PAYLOAD_CONFLICT` 且零寫入，還原 `"compliance"` 可原樣重播；受限事件忽略並遮罩 `target_queue` 不儲存不外洩；既有 9 欄 claimed `source` 契約在權威 `target_queue=None` 時向後相容成功，漏列 vs 權威 `"compliance"` 或 10 欄不符皆拒收 `409`，10 欄相符成功 | 同上（修正前 3 failed, 8.54s, exit 1；修正後 `test_ux5_service_referral.py` 37 passed, 9.83s, exit 0；`tests/modules/audit` 372 passed / 7 skipped, 827.01s, exit 0）；案例 `test_cross_batch_target_queue_mutation_conflicts_consistently_with_batch_and_claimed_source` | 跨程序持久化綁定仍待 PG `core.idempotency_receipt`／migration 接線 |
 
-## 3. 驗收對照（Round 5 完整狀態）
+#### Round 6：`ux5-uat` CI 失敗修復（`926e53d8` → Round 6）
+
+第五輪候選：`926e53d82ac9a5f4572819a455c0bfb22056192d`（Codex2 Round 5 唯讀獨審核准；完整 CI run `52151547639` 中 `database-runtime-and-isolation` 與 3 項 `ux5-browser-evidence` 皆 `SUCCESS`，`ux5-uat` job `161263510016` step 20 失敗，`contracts-and-documentation` job `161263509964` 執行中）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`926e53d8`）→ 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **CI `ux5-uat` step 20** `test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests` 失敗：`unregistered=['tests/modules/audit/test_ux5_service_referral.py'], stale=[]` | [test_ux5_service_referral.py](test_ux5_service_referral.py)：移除對 `tests.modules.audit.test_ux5_finding_extension` 的匯入（該檔匯入 `test_ux5_persistence_recovery`，觸發 `discover_module_postgres_test_files()` 的 AST 傳遞 PG 分類）；改由正式模組 [finding_extension.py](../../../apps/api/src/modules/audit/finding_extension.py#L18-L19) 匯入 `DECIDE_EXTENSION as DECIDE`、`REQUEST_EXTENSION as REQUEST`。未修改 `service_referral.py`、`service-referral-contract.md`、`.github/workflows/ci.yml` 或 `test_ci_integration.py` | 舊版（`926e53d8`）：本機重現 `test_ci_integration.py:527 AssertionError: unregistered=['tests/modules/audit/test_ux5_service_referral.py'], stale=[]`（1 failed, 8.50s, exit 1），hosted CI job `161263510016` step 20 失敗 → 修正版：`test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests` 通過（1 passed, 7.02s, exit 0）；`test_ci_integration.py` 全檔通過（50 passed, 0 failed, 0 skipped, 95.93s, exit 0）；`test_ux5_service_referral.py` 維持 37 passed（17.88s, exit 0）；`tests/modules/audit` 全數 372 passed / 7 既有 hosted PG skipped（803.76s, exit 0） | Hosted CI：`run 52151547639` / job `161263510016`（failure）；本機命令與結果見第 4 節（`926e53d8` + 本修正工作樹） | `contracts-and-documentation`（run `52151547639`）尚在執行；`dev` 既有分析測試失敗依任務說明 §五 由 `UX5-KPI-DEV-27` 處理，本卡不觸碰 |
+
+## 3. 驗收對照（Round 6 完整狀態）
 
 全部案例位於 [test_ux5_service_referral.py](test_ux5_service_referral.py)，使用真實 M13 `ServiceCaseService` 與真實 M14 `AuditService`（僅替換時鐘與外部供應者；正向整合測試採真實雙角色合成 `Principal`，無任何補權 helper）。**新增／更新測試 37 項全數通過、0 敗、0 略、0 xfail。**
 
@@ -84,12 +93,14 @@
 | 契約提案列出 HTTP、事件、資料表、畫面確切檔案與欄位 | [service-referral-contract.md](../../../database/proposals/ux-v5/audit/service-referral-contract.md) | PASS | 寫入權由 `UX5-OPS`、`UX5-RESEARCH` 持有 |
 | `tests/modules/audit` 全數執行且無新增略過或 xfail | 第 4 節完整結果（372 passed, 7 pre-existing hosted PG skipped, 0 xfailed） | PASS | 既有 7 項 hosted PG 測試由 hosted CI 執行 |
 
-## 4. Round 5 驗證命令與實際結果
+## 4. Round 6 驗證命令與實際結果
 
-分支：`antigravity/dev-fix-3b722c232dab7d9c`（基於 `origin/dev` `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`、Round 1 `f852c64d17f4f43912cd93136b4b4234e9ef2f70`、Round 2 `9e27f2e08728f87e09577137562cb9e69bedffba`、Round 3 `093725b59240f14e60b6f2ff8206d6c59b8d1a71` 與 Round 4 `5fc20c1e7864737999a4c17ef6eeb6a73b4afa55`）。
+分支：`antigravity/dev-fix-3b722c232dab7d9c`（基於 `origin/dev` `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`、Round 1 `f852c64d17f4f43912cd93136b4b4234e9ef2f70`、Round 2 `9e27f2e08728f87e09577137562cb9e69bedffba`、Round 3 `093725b59240f14e60b6f2ff8206d6c59b8d1a71`、Round 4 `5fc20c1e7864737999a4c17ef6eeb6a73b4afa55` 與 Round 5 `926e53d82ac9a5f4572819a455c0bfb22056192d`）。
 
 ```bash
 export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+python3 -m pytest -q -p no:cacheprovider -rs tests/e2e/ux5_uat/test_ci_integration.py::test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests
+python3 -m pytest -q -p no:cacheprovider -rs tests/e2e/ux5_uat/test_ci_integration.py
 python3 -m pytest -q -p no:cacheprovider -rs tests/modules/audit/test_ux5_service_referral.py
 python3 -m pytest -q -p no:cacheprovider -rs tests/modules/audit
 python3 scripts/validate_docs.py
@@ -100,14 +111,16 @@ git diff --name-only origin/dev...HEAD
 
 | 檢查項目 | 結果 | 耗時 | 退出碼 | 備註 |
 | --- | --- | --- | --- | --- |
-| `tests/modules/audit/test_ux5_service_referral.py` | **37 passed, 0 failed, 0 skipped, 0 xfailed**（1 warning） | 9.83s | `0` | 較 Round 4（34 passed）新增 3 項完整回歸案例，涵蓋 Round 4 #1、#2、#3 全數情境（修正前於 `5fc20c1e` 為 3 failed, 8.54s, exit 1） |
-| `tests/modules/audit` | **372 passed, 0 failed, 7 skipped, 0 xfailed**（1 warning） | 827.01s (13m47s) | `0` | 7 個 skip 與 Round 1–4 完全相同（既有 hosted PostgreSQL 測試），**新增 0 個 skip／xfail** |
+| `test_ci_integration.py::test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests` | **1 passed, 0 failed, 0 skipped, 0 xfailed** | 7.02s | `0` | 修正前於 `926e53d8` 為 1 failed（8.50s, exit 1）：`unregistered=['tests/modules/audit/test_ux5_service_referral.py']` |
+| `tests/e2e/ux5_uat/test_ci_integration.py` | **50 passed, 0 failed, 0 skipped, 0 xfailed**（1 warning） | 95.93s (1m35s) | `0` | 完整離線 CI 整合檢查通過 |
+| `tests/modules/audit/test_ux5_service_referral.py` | **37 passed, 0 failed, 0 skipped, 0 xfailed**（1 warning） | 17.88s | `0` | 改由 `modules.audit.finding_extension` 匯入 `DECIDE_EXTENSION`/`REQUEST_EXTENSION` 後行為與案例數不變 |
+| `tests/modules/audit` | **372 passed, 0 failed, 7 skipped, 0 xfailed**（1 warning） | 803.76s (13m23s) | `0` | 7 個 skip 與 Round 1–5 完全相同（既有 hosted PostgreSQL 測試），**新增 0 個 skip／xfail** |
 | `scripts/validate_docs.py` | `PASS documentation: 14 parallel modules, 321 API operations traced, 253 acceptance cases, 182 trace rows` | — | `0` | 文件連結與結構通過 |
-| `scripts/validate_contracts.py` | `status: passed`（14 modules, 321 operations, 634 schemas, 76 event contracts） | 29s（含窄測與 docs/diff 檢查） | `0` | 契約驗證通過 |
+| `scripts/validate_contracts.py` | `status: passed`（14 modules, 321 operations, 634 schemas, 76 event contracts） | — | `0` | 契約驗證通過 |
 | `git diff --check origin/dev...HEAD` | 無格式／空白錯誤 | — | `0` | — |
 | `git diff --name-only origin/dev...HEAD` | 僅含核准 4 檔 | — | `0` | `apps/api/src/modules/audit/service_referral.py`、`database/proposals/ux-v5/audit/service-referral-contract.md`、`tests/modules/audit/test_ux5_service_referral.py`、`tests/modules/audit/ux5-service-referral.md` |
 
-> Round 4（`5fc20c1e`）參考紀錄：`test_ux5_service_referral.py` 34 passed (22.66s)；`tests/modules/audit` 369 passed / 7 skipped (940.34s)。Round 3（`093725b5`）參考紀錄：`test_ux5_service_referral.py` 31 passed (7.72s)；`tests/modules/audit` 366 passed / 7 skipped (805.59s)。Round 2（`9e27f2e0`）參考紀錄：`test_ux5_service_referral.py` 29 passed (7.85s)；`tests/modules/audit` 364 passed / 7 skipped (835.57s)。Round 1（`f852c64d`）參考紀錄：`test_ux5_service_referral.py` 21 passed (20.20s)；`tests/modules/audit` 356 passed / 7 skipped (1305.59s)；`test_ux5_case_continuity.py` 35 passed (412.59s)。Round 5 未修改 `service_cases`。
+> Round 5（`926e53d8`）參考紀錄：`test_ux5_service_referral.py` 37 passed (9.83s)；`tests/modules/audit` 372 passed / 7 skipped (827.01s)；Round 5 完整 CI run `52151547639` 中 `database-runtime-and-isolation` 與 3 項 `ux5-browser-evidence` 皆 `SUCCESS`，`ux5-uat` 失敗於 step 20（本輪修復），`contracts-and-documentation` 執行中。Round 4（`5fc20c1e`）參考紀錄：`test_ux5_service_referral.py` 34 passed (22.66s)；`tests/modules/audit` 369 passed / 7 skipped (940.34s)。Round 3（`093725b5`）參考紀錄：`test_ux5_service_referral.py` 31 passed (7.72s)；`tests/modules/audit` 366 passed / 7 skipped (805.59s)。Round 2（`9e27f2e0`）參考紀錄：`test_ux5_service_referral.py` 29 passed (7.85s)；`tests/modules/audit` 364 passed / 7 skipped (835.57s)。Round 1（`f852c64d`）參考紀錄：`test_ux5_service_referral.py` 21 passed (20.20s)；`tests/modules/audit` 356 passed / 7 skipped (1305.59s)；`test_ux5_case_continuity.py` 35 passed (412.59s)。Round 6 未修改 `service_cases`、`service_referral.py` 或契約提案。
 
 `tests/modules/audit` 既有 7 個 hosted PostgreSQL skip（皆非本卡新增）：
 1. `tests/modules/audit/test_ux5_audit_migration.py:275` — normal multi-session PostgreSQL requires the authorized hosted runner
@@ -120,7 +133,7 @@ git diff --name-only origin/dev...HEAD
 
 ## 5. 完整盤點與接回提醒
 
-- **本次已完成**：`UC-14-D` 第 6 步重大缺失轉改善案的模組內接收、分流與 UC-20-C 即時狀態回讀（`service_referral.py`）、Codex2 第一輪退修 F1–F6 修正、第二輪退修（直呼 `CommandBus` 重播／綁鍵／即時 UC-20-C 回讀與來源無效資料投影 `502` 待查）修正、第三輪退修（同批重複事件 ID 衝突拒絕與完全相同去重、必要 `restricted` 旗標缺漏拒絕、來源邊界 `action`/`source_event_id_origin` 型別與 `occurred_at` UTC 越界處理）修正、第四輪退修（直連來源埠收件／重播整批衝突驗證、DTO 顯式 `restricted` 檢核、跨批 `target_queue` 指紋一致性，並更正第 54 行直連收件證據）修正、真實 M13+M14 整合測試（37 項）、契約提案與本證據頁。
+- **本次已完成**：`UC-14-D` 第 6 步重大缺失轉改善案的模組內接收、分流與 UC-20-C 即時狀態回讀（`service_referral.py`）、Codex2 第一輪退修 F1–F6 修正、第二輪退修（直呼 `CommandBus` 重播／綁鍵／即時 UC-20-C 回讀與來源無效資料投影 `502` 待查）修正、第三輪退修（同批重複事件 ID 衝突拒絕與完全相同去重、必要 `restricted` 旗標缺漏拒絕、來源邊界 `action`/`source_event_id_origin` 型別與 `occurred_at` UTC 越界處理）修正、第四輪退修（直連來源埠收件／重播整批衝突驗證、DTO 顯式 `restricted` 檢核、跨批 `target_queue` 指紋一致性，並更正第 54 行直連收件證據）修正、Round 6 `ux5-uat` CI 失敗修復（改由 `modules.audit.finding_extension` 匯入 `DECIDE_EXTENSION`/`REQUEST_EXTENSION` 以移除 PG 測試傳遞相依）、真實 M13+M14 整合測試（37 項）、契約提案與本證據頁。
 - **由其他卡處理**：約定顧問會議到期義務（`UX5-SUBSCRIPTION`）；重開率與準時履約率指標（`UX5-KPI`）；研究需求自動進研究佇列（`UX5-RESEARCH`）；活動後續需求自動轉入 S02（`UX5-OPPORTUNITY`）；`dev` 既有分析測試失敗（`UX5-KPI-DEV-27`，本卡未觸碰）。
 - **待外部條件**：HTTP、OpenAPI、事件登錄、資料庫 migration、`apps/admin` 畫面接線、M13 `SlaEvent` 欄位與授權埠、S14 服務人員讀回方案 A/B（寫入權釋出後依契約提案實作）；`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 由 `UX5-SERVICE` 原卡承接。
 - **合併後**：請通知 `UX5-SERVICE` 更新 `tests/modules/service_cases/ux5-service-difference-table.md` 第 33、90、101 行之承接位置指標。

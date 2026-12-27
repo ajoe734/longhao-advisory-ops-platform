@@ -21,6 +21,10 @@ import pytest
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.types import Command, PlatformError, Principal, utc_now
 from modules.audit import service_referral as service_referral_module
+from modules.audit.finding_extension import (
+    DECIDE_EXTENSION as DECIDE,
+    REQUEST_EXTENSION as REQUEST,
+)
 from modules.audit.population import digest
 from modules.audit.service import (
     FINDING,
@@ -68,7 +72,6 @@ from modules.service_cases.repository import InMemoryRepository
 from modules.service_cases.service import ServiceCaseService
 from modules.service_cases.synthetic_fulfillment import FakeServiceQualifications
 from qa.test_ux_v4_audit import operating_proof
-from tests.modules.audit.test_ux5_finding_extension import DECIDE, REQUEST
 from tests.modules.audit.test_ux5_population_lock import (
     LEAD,
     PLAN_ID,
