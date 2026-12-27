@@ -1118,7 +1118,12 @@ class ResearchWorkbench:
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
             current = next((row for row in versions if report and row.id == report.current_version_id), None)
             view, _ = self._view(principal, scope)
-            if name not in view["allowed_actions"]:
+            # The same words may be needed again later in the case, so the caller's key identifies the command.
+            command = canonical_hash([case_id, name, key])
+            states = {row.status for row in versions}
+            if not (name in view["allowed_actions"] or (
+                name == "not_adopt" and self._can_resume_not_adopt(principal, scope, states, command)
+            )):
                 raise self._refusal(principal, scope, current)
             issues, now = self._issues(scope.case), wire_time(utc_now())
             entries, label = [], issue_log.LABEL
@@ -1140,9 +1145,10 @@ class ResearchWorkbench:
                                           "stopped_version_ids": [row.id for row in versions if row.status in UNSIGNED]}
             if label == issue_log.LABEL:
                 record = self._signed_entries(principal, entries)
-            asset_id = str(uuid4())
-            # The same words may be needed again later in the case, so the caller's key identifies the command.
-            command = canonical_hash([case_id, name, key])
+            # Keep the evidence asset id deterministic per command so a retried M06 step replays cleanly.
+            asset_id = str(uuid5(NAMESPACE_URL, f"longhao:research-step-asset:{principal.tenant_id}:{principal.actor_id}:{command}"))
+            if name == "not_adopt":
+                self._stop_decision(principal, scope, body["reason"], command, correlation)
             try:
                 self._review_service().record_research_step(
                     self._review_context(principal), case_id, M06_STEPS[name], asset_id,
@@ -1150,12 +1156,25 @@ class ResearchWorkbench:
             except ReviewDomainError as exc:
                 raise PlatformError(exc.status, exc.code, "研究案件未接受此操作，請重新載入。") from exc
             self._file(scope, principal, label, record, asset_id, correlation)
-            if name == "not_adopt":
-                self._stop_decision(principal, scope, body["reason"], command, correlation)
             case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, case_id])
             value, etag = self._view(principal, replace(scope, case=case, origin=self._origin(case)))
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
             return value, etag, False
+
+    def _can_resume_not_adopt(self, principal: Principal, scope: Scope, states: set[str], command: str) -> bool:
+        """Allow retrying the exact same not-adopt command after M05 declined but before M06 closed."""
+        if (scope.case.status in {"closed", "rejected"} or scope.origin is None or scope.origin.state != "declined"
+                or not states.isdisjoint({"signature_pending", "signed"})):
+            return False
+        actor = str(principal.actor_id)
+        if not (("analyst" in principal.roles and scope.case.assignee_id == actor)
+                or "research_supervisor" in principal.roles):
+            return False
+        inbox = self.world.service("M05", "delivery_decisions")
+        if inbox is None:
+            return False
+        receipt_key = (str(principal.tenant_id), actor, f"research-decline:{command}")
+        return inbox.repository.read(lambda store: receipt_key in store.receipts)
 
     def _refusal(self, principal: Principal, scope: Scope, current) -> PlatformError:
         if scope.closed:
@@ -1169,18 +1188,18 @@ class ResearchWorkbench:
         return PlatformError(409, "RESEARCH_ACTION_UNAVAILABLE", "目前案件狀態或職務不能執行此操作，請重新載入。")
 
     def _stop_decision(self, principal: Principal, scope: Scope, reason: str, key: str, correlation: str) -> None:
-        """End the decision with the research. M05 decides who may do that.
-
-        The research has already ended. A decision that could not be closed here is shown as waiting for the supervisor."""
+        """End the linked M05 decision before closing M06. Never swallow failures."""
         inbox = self.world.service("M05", "delivery_decisions")
-        origin = scope.origin
-        if inbox is None or origin is None or origin.terminal:
+        origin = self._origin(scope.case)
+        if inbox is None or origin is None:
             return
-        try:
-            inbox.act(principal, origin.id, {"action": "decline", "reason": reason}, origin.version,
-                      f"research-decline:{key}", correlation)
-        except PlatformError:
-            return
+        if origin.terminal and origin.state != "declined":
+            raise self._not_found()
+        inbox.act(
+            principal, origin.id, {"action": "decline", "reason": reason},
+            scope.origin.version if scope.origin is not None else origin.version,
+            f"research-decline:{key}", correlation,
+        )
 
     def continue_on_source(self, principal: Principal, case_id: str, expected: int, key: str, correlation: str) -> dict[str, Any]:
         """Go on with the replacement in the case M06 opened for it. The old case keeps its own history."""

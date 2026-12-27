@@ -48,6 +48,7 @@ TERMINAL_STATES = {
     "DECISION_SOURCE_WITHDRAWN": "source_withdrawn", "DECISION_MEMBER_BINDING_INACTIVE": "source_withdrawn",
 }
 CLOSED_STATES = frozenset({*TERMINAL_STATES.values(), "declined"})
+_UNSET: Any = object()
 _LINKED_RESEARCH_FIELDS = (
     "report_id", "report_version_id", "publication_id", "title",
     "version_number", "report_content_sha256", "signed_at", "published_at",
@@ -137,8 +138,7 @@ class DecisionCase:
     def conflict_pending(self) -> bool:
         return any(row["resolved_at"] is None for row in self.conflicts.values())
 
-    @property
-    def next_step(self) -> str:
+    def next_step_for(self, assigned_analyst_id: str | None) -> str:
         """The one thing that moves this case on, for whoever reads the queue."""
         if self.terminal:
             return "closed"
@@ -148,17 +148,22 @@ class DecisionCase:
         if pending:
             return "resolve_conflict"
         if self.state == "handed_off":
-            return "continue_research" if self.assigned_analyst_id else "assign_research"
+            return "continue_research" if assigned_analyst_id else "assign_research"
         return {"received": "take", "opened": "select_research"}.get(self.state, "await_source")
+
+    @property
+    def next_step(self) -> str:
+        return self.next_step_for(self.assigned_analyst_id)
 
     def superseded(self, digest: str) -> dict[str, Any] | None:
         return next((row for row in self.superseded_versions if row["event"]["payload_sha256"] == digest), None)
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, *, assigned_analyst_id: str | None = _UNSET) -> dict[str, Any]:
+        assignee = self.assigned_analyst_id if assigned_analyst_id is _UNSET else assigned_analyst_id
         return {
             "event_version": self.event["event_version"], "data_at": self.event["data_at"],
-            "owner_actor_id": self.owner_actor_id, "assigned_analyst_id": self.assigned_analyst_id,
-            "due_at": self.deadline["due_at"] if self.deadline else None, "next_step": self.next_step,
+            "owner_actor_id": self.owner_actor_id, "assigned_analyst_id": assignee,
+            "due_at": self.deadline["due_at"] if self.deadline else None, "next_step": self.next_step_for(assignee),
             "source_block": _block_view(self.source_block),
             "id": self.id, "event_id": self.event["event_id"], "portfolio": self.source.reference(),
             "instrument": self.event["instrument"], "state": self.state,
@@ -189,6 +194,7 @@ class DecisionInbox:
         *, clock: Callable[[], datetime] = utc_now, repository: Any | None = None,
         explain_exclusions: Callable[[DecisionCase, datetime], list[dict[str, Any]]] | None = None,
         find_impact: Callable[[DecisionCase], dict[str, Any]] | None = None,
+        current_assignee: Callable[[DecisionCase], str | None] | None = None,
     ) -> None:
         self.intake = intake
         self._find_research = find_research
@@ -198,7 +204,17 @@ class DecisionInbox:
         self._clock = clock
         self._explain_exclusions = explain_exclusions
         self._find_impact = find_impact
+        self._current_assignee_lookup = current_assignee
         self.repository = repository or InMemoryDecisionRepository()
+
+    def bind_current_assignee(self, lookup: Callable[[DecisionCase], str | None] | None) -> None:
+        """Bind a read-only lookup for the linked review case's current assignee."""
+        self._current_assignee_lookup = lookup
+
+    def _current_assignee(self, case: DecisionCase) -> str | None:
+        if not case.review_case_id or self._current_assignee_lookup is None:
+            return case.assigned_analyst_id
+        return self._current_assignee_lookup(case)
 
     def ingest(
         self, tenant: str, actor: str, event: dict[str, Any], key: str, correlation_id: str,
@@ -351,9 +367,10 @@ class DecisionInbox:
                 and self._matches_search(case, search.casefold())
             ]
             # Work that is stopped comes first, then what a person can act on, newest decision first.
+            assignees = {case.id: self._current_assignee(case) for case in matches}
             matches.sort(key=lambda case: datetime.fromisoformat(case.event["decided_at"]), reverse=True)
             matches.sort(key=lambda case: 3 if case.terminal else 0 if case.conflict_pending or case.source_blocked
-                         else 2 if case.next_step == "continue_research" else 1)
+                         else 2 if case.next_step_for(assignees[case.id]) == "continue_research" else 1)
             source_quarantine = [
                 # Rows kept before the kind was recorded could only be member sources.
                 {**row, "source_time": row.get("source_time"), "event_version": row.get("event_version"),
@@ -376,7 +393,7 @@ class DecisionInbox:
                     raise PlatformError(422, "DECISION_CURSOR_INVALID", "請以相同篩選條件重新讀取清單。")
                 matches = matches[index + 1:]
             return {
-                "items": [case.summary() for case in matches[:limit]],
+                "items": [case.summary(assigned_analyst_id=assignees[case.id]) for case in matches[:limit]],
                 "next_after_id": matches[limit - 1].id if len(matches) > limit else None,
                 "counts": counts, "source_quarantine": source_quarantine[:50],
             }
@@ -423,7 +440,8 @@ class DecisionInbox:
                 raise PlatformError(412, "DECISION_VERSION_STALE", "案件已更新，請重新載入。")
             if action in SUPERVISOR_ACTIONS and role != "research_supervisor":
                 raise PlatformError(403, "DECISION_SUPERVISOR_REQUIRED", "需由研究主管處理隔離、核定時限或指派研究。")
-            assigned_research = case.state == "handed_off" and case.assigned_analyst_id == actor
+            current_assignee = self._current_assignee(case)
+            assigned_research = case.state == "handed_off" and current_assignee == actor
             if case.owner_actor_id not in (None, actor) and role != "research_supervisor" and not (
                 action == "decline" and assigned_research
             ):
@@ -441,7 +459,7 @@ class DecisionInbox:
             due_at = datetime.fromisoformat(body["due_at"]) if body.get("due_at") else None
             if due_at is not None and due_at <= now:
                 raise PlatformError(422, "DECISION_DUE_AT_INVALID", "期限必須晚於目前時間。")
-            if action not in self._actions(case, principal):
+            if action not in self._actions(case, principal, assigned_analyst_id=current_assignee):
                 raise PlatformError(409, "DECISION_ACTION_UNAVAILABLE", "案件目前狀態無法執行此操作。")
 
             row = None
@@ -518,6 +536,8 @@ class DecisionInbox:
                 case.deadline = {"due_at": wire_time(due_at), "approved_by": actor,
                                  "approved_at": wire_time(now), "reason": reason}
             elif action in STAGES:
+                if action == "decline" and case.state == "handed_off" and current_assignee is not None:
+                    case.assigned_analyst_id = current_assignee
                 case.state = STAGES[action]
             if action == "request_evidence":
                 case.evidence_requests.append({
@@ -845,7 +865,8 @@ class DecisionInbox:
     ) -> dict[str, Any]:
         if research is None:
             research = self._find_research(case, self._clock()) if case.state == "opened" and not case.conflict_pending and not case.source_blocked else []
-        actions = self._actions(case, principal)
+        current_assignee = self._current_assignee(case)
+        actions = self._actions(case, principal, assigned_analyst_id=current_assignee)
         return deepcopy({
             "id": case.id, "tenant_id": case.source.tenant_id, "version": case.version,
             "created_at": wire_time(case.received_at), "updated_at": wire_time(case.updated_at),
@@ -853,14 +874,14 @@ class DecisionInbox:
             "event": case.event, "changes": case.changes, "received_at": wire_time(case.received_at),
             "owner_actor_id": case.owner_actor_id, "candidate_id": case.candidate_id,
             "review_case_id": case.review_case_id, "linked_research": case.linked_research,
-            "assigned_analyst_id": case.assigned_analyst_id,
+            "assigned_analyst_id": current_assignee,
             "eligible_analysts": self._eligible_analysts(case) if "assign_research" in actions else [],
             "formal_research": research, "conflicts": [_conflict_view(row, case.event) for row in case.conflicts.values()],
             "conflict_pending": case.conflict_pending, "timeline": case.timeline,
             "member_binding": case.source.member_binding.versions() if case.source.member_binding else None,
             "source_block": _block_view(case.source_block),
             "source_history": [_block_view(entry) for entry in case.source_history],
-            "next_step": case.next_step, "deadline": case.deadline, "evidence_requests": case.evidence_requests,
+            "next_step": case.next_step_for(current_assignee), "deadline": case.deadline, "evidence_requests": case.evidence_requests,
             "superseded_versions": case.superseded_versions, "anomalies": self._anomalies(case),
             "event_received_at": wire_time(case.event_received_at or case.received_at),
         })
@@ -871,7 +892,7 @@ class DecisionInbox:
             raise PlatformError(403, "DECISION_ACCESS_DENIED", "需要有效研究職務及其授權範圍。")
 
     @staticmethod
-    def _actions(case: DecisionCase, principal: Principal) -> list[str]:
+    def _actions(case: DecisionCase, principal: Principal, *, assigned_analyst_id: str | None = _UNSET) -> list[str]:
         supervisor = "research_supervisor" in principal.roles
         if case.terminal or principal.roles.isdisjoint(WRITE_ROLES):
             return []
@@ -885,7 +906,8 @@ class DecisionInbox:
             return ["query_source", "retain_original", *(["adopt_version"] if adoptable else []), "decline",
                     "set_deadline", "classify_anomaly"]
         actor = str(principal.actor_id)
-        assigned_research = case.state == "handed_off" and case.assigned_analyst_id == actor
+        assignee = case.assigned_analyst_id if assigned_analyst_id is _UNSET else assigned_analyst_id
+        assigned_research = case.state == "handed_off" and assignee == actor
         if case.owner_actor_id not in (None, actor) and not supervisor:
             return ["decline"] if assigned_research else []
         actions = {
@@ -893,7 +915,7 @@ class DecisionInbox:
             "opened": ("link_research", "supplement", "request_evidence", "return_to_source"),
             "needs_evidence": ("reopen", "return_to_source"),
             "returned": ("reopen",),
-            "handed_off": ("assign_research",) if supervisor and case.assigned_analyst_id is None else (),
+            "handed_off": ("assign_research",) if supervisor and assignee is None else (),
         }[case.state]
         return [
             *actions,

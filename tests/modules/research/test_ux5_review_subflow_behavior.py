@@ -854,19 +854,18 @@ def test_expired_decision_source_closes_reads_even_after_analyst_not_adopt(platf
         instrument=decision["event"]["instrument"]["instrument_code"],
     ).json()["versions"][0]
     art = f"{path}/research-artifacts/{v1['artifact']['id']}"
-    # Reassign the M06 case without changing M05's assigned_analyst_id so M06 ends rejected
-    # while M05 stays handed_off, letting apply_source_notices transition M05 to source_expired.
+    # Record an M06-only rejection (without declining M05) to verify that a subsequent
+    # source_expired notice still closes workbench and artifact reads (404).
+    from modules.agora_review.domain import ActorContext as ReviewActorContext
+
     case_version = workspace(client, path).json()["case_version"]
-    reassigned = client.post(
-        f"{path}/assignment",
-        json={"assignee_id": str(PERSONAS_BY_KEY["analyst-2"].id), "reason_code": "qualification_reassignment"},
-        headers={**auth("research-supervisor"), "If-Match": f'"{case_version}"', "Idempotency-Key": "uc06-exp-reassign"},
+    analyst_principal = PERSONAS_BY_KEY["analyst"].principal()
+    world.service("M06", "service").record_research_step(
+        ReviewActorContext(world.tenant_id, str(analyst_principal.actor_id), analyst_principal.roles, purpose="research_workbench"),
+        decision["review_case_id"], "not_adopted", str(uuid4()),
+        expected_version=case_version, idempotency_key="uc06-exp-m06-only",
     )
-    assert reassigned.status_code == 200, reassigned.text
-    ended = step(client, path, "not-adopt", {"reason": "先標記不採用"}, actor="analyst-2")
-    assert ended.status_code == 201, ended.text
-    assert ended.json()["closure"]["decision_state"] == "awaiting_supervisor"
-    assert workspace(client, path, actor="analyst-2").status_code == 200
+    assert workspace(client, path).status_code == 200
     key = EventKey(
         world.tenant_id, **decision["event"]["portfolio"],
         event_id=decision["event"]["event_id"], event_version=decision["event"]["event_version"],
@@ -875,9 +874,9 @@ def test_expired_decision_source_closes_reads_even_after_analyst_not_adopt(platf
     authority.conditions[key] = SourceCondition(key, "expired", 3, utc_now() - timedelta(minutes=1))
     world.tick()
     assert client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()["state"] == "source_expired"
-    assert workspace(client, path, actor="analyst-2").status_code == 404
+    assert workspace(client, path).status_code == 404
     assert workspace(client, path, actor="research-supervisor").status_code == 404
-    assert client.get(art, headers=auth("analyst-2")).status_code == 404
+    assert client.get(art, headers=auth("analyst")).status_code == 404
 
 
 def test_declined_decision_remains_readable_as_closed_research_history(platform):
@@ -1684,3 +1683,400 @@ def test_uc06_b_e01_gap_g4_shared_upload_blocks_unredacted_customer_pii(platform
     clean = client.post(f"{path}/research-versions", json={**body, "signal_text": "去識別後的對客訊號"},
                         headers={**headers, "Idempotency-Key": "uc06-b-g4-clean"})
     assert clean.status_code == 201, clean.text
+
+
+def _ingest_model_decision_case(client, world, minutes_ago: int, rationale: str) -> str:
+    from modules.pantheon_intake.domain import canonical_hash, wire_time
+
+    inbox = client.app.state.runtime.decision_inbox
+    seed_case = next(row for row in inbox.repository.read(lambda store: list(store.cases.values())) if row.source.kind == "model")
+    event = {
+        **{name: value for name, value in seed_case.event.items() if name != "payload_sha256"},
+        "event_id": str(uuid4()),
+        "rationale": rationale,
+        "decided_at": wire_time(utc_now() - timedelta(minutes=minutes_ago)),
+        "executed_at": None,
+    }
+    event["payload_sha256"] = canonical_hash(event)
+    inbox.ingest(world.tenant_id, seed_case.source.integration_actor_id, event, f"uc06d-{event['event_id']}", str(uuid4()))
+    listed = client.get(f"{API}/decision-cases", headers=auth("analyst")).json()["items"]
+    return next(row["id"] for row in listed if row["event_id"] == event["event_id"])
+
+
+def _supervisor_handoff_and_assign(client, case_id: str, analyst_key: str, *, key_prefix: str) -> dict:
+    rec = client.get(f"{API}/decision-cases/{case_id}", headers=auth("research-supervisor"))
+    opened = client.post(f"{API}/decision-cases/{case_id}/actions", json={"action": "take", "reason": "主管接手"},
+                         headers={**auth("research-supervisor"), "If-Match": rec.headers["etag"], "Idempotency-Key": f"{key_prefix}-take"})
+    assert opened.status_code == 200, opened.text
+    handed = client.post(f"{API}/decision-cases/{case_id}/actions", json={"action": "supplement", "reason": "送研究"},
+                         headers={**auth("research-supervisor"), "If-Match": opened.headers["etag"], "Idempotency-Key": f"{key_prefix}-hand"})
+    assert handed.status_code == 200, handed.text
+    assigned = client.post(
+        f"{API}/decision-cases/{case_id}/actions",
+        json={"action": "assign_research", "reason": "派案分析師", "analyst_id": str(PERSONAS_BY_KEY[analyst_key].id)},
+        headers={**auth("research-supervisor"), "If-Match": handed.headers["etag"], "Idempotency-Key": f"{key_prefix}-assign"},
+    )
+    assert assigned.status_code == 200, assigned.text
+    return assigned.json()
+
+
+def _reassign_review_case(client, path: str, assignee_key: str, *, key: str) -> None:
+    case_version = workspace(client, path, actor="research-supervisor").json()["case_version"]
+    reassigned = client.post(
+        f"{path}/assignment",
+        json={"assignee_id": str(PERSONAS_BY_KEY[assignee_key].id), "reason_code": "qualification_reassignment"},
+        headers={**auth("research-supervisor"), "If-Match": f'"{case_version}"', "Idempotency-Key": key},
+    )
+    assert reassigned.status_code == 200, reassigned.text
+
+
+def _m05_decline_audits(world, decision_case_id: str) -> list[dict]:
+    return [
+        row for row in world.service("M05", "delivery_decisions").repository.snapshot().audit_events
+        if row["decision_case_id"] == decision_case_id and row["action"] == "decline"
+    ]
+
+
+def _m06_not_adopt_audits(world, review_case_id: str) -> list:
+    return [
+        row for row in world.modules["M06"].repository.snapshot().audit_events
+        if row.aggregate_id == review_case_id and row.action == "m06.record_research_step"
+        and row.reason_code == "not_adopted" and row.result == "succeeded"
+    ]
+
+
+def test_uc06_d_reassigned_analyst_not_adopt_closes_decision_without_draft(platform):
+    """UC-06-D reassign without draft then UC-06-C step 5 not-adopt closes both cases."""
+    client, world = platform
+    decision = decision_handoff(client)
+    decision_id = decision["id"]
+    review_id = decision["review_case_id"]
+    path = f"{API}/review-cases/{review_id}"
+    old_id = str(PERSONAS_BY_KEY["analyst"].id)
+    new_id = str(PERSONAS_BY_KEY["analyst-2"].id)
+
+    _reassign_review_case(client, path, "analyst-2", key="uc06-d-no-draft-reassign")
+
+    sup_view = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("research-supervisor")).json()
+    assert sup_view["assigned_analyst_id"] == new_id
+    assert sup_view["next_step"] == "continue_research"
+    assert "decline" in sup_view["allowed_actions"]
+
+    listed = client.get(f"{API}/decision-cases", headers=auth("research-supervisor")).json()["items"]
+    summary = next(row for row in listed if row["id"] == decision_id)
+    assert summary["assigned_analyst_id"] == new_id and summary["next_step"] == "continue_research"
+
+    old_m05 = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("analyst"))
+    assert "decline" not in old_m05.json()["allowed_actions"]
+    old_decline = client.post(
+        f"{API}/decision-cases/{decision_id}/actions",
+        json={"action": "decline", "reason": "舊受派人嘗試結案"},
+        headers={**auth("analyst"), "If-Match": old_m05.headers["etag"], "Idempotency-Key": "uc06-d-old-decline-1"},
+    )
+    assert (old_decline.status_code, old_decline.json()["code"]) == (409, "DECISION_ACTION_UNAVAILABLE")
+
+    old_not_adopt = step(client, path, "not-adopt", {"reason": "舊受派人嘗試不採用"}, actor="analyst", key="uc06-d-old-na-1")
+    assert (old_not_adopt.status_code, old_not_adopt.json()["code"]) == (404, "RESEARCH_SOURCE_NOT_FOUND")
+
+    new_m05 = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("analyst-2")).json()
+    assert new_m05["allowed_actions"] == ["decline"]
+    assert new_m05["assigned_analyst_id"] == new_id
+
+    snap = workspace(client, path, actor="analyst-2")
+    ended = step(client, path, "not-adopt", {"reason": "不值得再補"}, actor="analyst-2",
+                 key="uc06-d-not-adopt-no-draft", snapshot=snap)
+    assert ended.status_code == 201, ended.text
+    assert ended.json()["stage"] == "closed"
+    assert ended.json()["closure"]["decision_state"] == "stopped"
+    assert ended.json()["closure"]["reason"] == "不值得再補"
+    assert ended.json()["allowed_actions"] == []
+
+    closed = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("research-supervisor")).json()
+    assert (closed["state"], closed["next_step"], closed["allowed_actions"], closed["assigned_analyst_id"]) == (
+        "declined", "closed", [], new_id,
+    )
+    declines = [row for row in closed["timeline"] if row["action"] == "decline"]
+    assert len(declines) == 1
+    assert (declines[0]["actor_id"], declines[0]["actor_role"], declines[0]["next_role"], declines[0]["reason"]) == (
+        new_id, "analyst", None, "不值得再補",
+    )
+
+    replay = step(client, path, "not-adopt", {"reason": "不值得再補"}, actor="analyst-2",
+                  key="uc06-d-not-adopt-no-draft", snapshot=snap)
+    assert replay.status_code == 201 and replay.headers["idempotency-replayed"] == "true"
+    assert replay.json() == ended.json()
+    after_replay = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("research-supervisor")).json()
+    assert after_replay["version"] == closed["version"]
+    assert old_id != after_replay["assigned_analyst_id"]
+
+    assert len(_m05_decline_audits(world, decision_id)) == 1
+    assert len(_m06_not_adopt_audits(world, review_id)) == 1
+    assert not world.modules["M07"].repository.snapshot().signature_requests
+    assert not world.modules["M08"].repository.snapshot().publications
+
+
+def test_uc06_d_reassigned_analyst_not_adopt_closes_decision_after_draft_and_takeover(platform):
+    """UC-06-D upload draft, reassign, takeover-confirmation, then UC-06-C step 5 not-adopt closes both cases."""
+    client, world = platform
+    decision = decision_handoff(client)
+    decision_id = decision["id"]
+    review_id = decision["review_case_id"]
+    instrument = decision["event"]["instrument"]["instrument_code"]
+    path = f"{API}/review-cases/{review_id}"
+    new_id = str(PERSONAS_BY_KEY["analyst-2"].id)
+
+    v1 = upload(client, path, workspace(client, path), "改派前原稿。", instrument=instrument).json()["versions"][0]
+    _reassign_review_case(client, path, "analyst-2", key="uc06-d-with-draft-reassign")
+
+    old_m05 = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("analyst"))
+    assert "decline" not in old_m05.json()["allowed_actions"]
+    old_decline = client.post(
+        f"{API}/decision-cases/{decision_id}/actions",
+        json={"action": "decline", "reason": "舊受派人嘗試結案"},
+        headers={**auth("analyst"), "If-Match": old_m05.headers["etag"], "Idempotency-Key": "uc06-d-old-decline-2"},
+    )
+    assert (old_decline.status_code, old_decline.json()["code"]) == (409, "DECISION_ACTION_UNAVAILABLE")
+
+    new_m05 = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("analyst-2")).json()
+    assert new_m05["allowed_actions"] == ["decline"]
+
+    taken_over = step(
+        client, path, "takeover-confirmation",
+        {"report_version_id": v1["id"], "note": "已接手檢視原稿"},
+        actor="analyst-2", key="uc06-d-takeover-confirm",
+    )
+    assert taken_over.status_code == 201 and taken_over.json()["stage"] == "review_required"
+
+    ended = step(
+        client, path, "not-adopt", {"reason": "不值得再補"},
+        actor="analyst-2", key="uc06-d-not-adopt-with-draft", snapshot=taken_over,
+    )
+    assert ended.status_code == 201, ended.text
+    assert ended.json()["stage"] == "closed"
+    assert ended.json()["closure"]["decision_state"] == "stopped"
+    assert ended.json()["closure"]["stopped_version_ids"] == [v1["id"]]
+    assert ended.json()["allowed_actions"] == []
+
+    closed = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("research-supervisor")).json()
+    assert (closed["state"], closed["next_step"], closed["allowed_actions"], closed["assigned_analyst_id"]) == (
+        "declined", "closed", [], new_id,
+    )
+
+    replay = step(
+        client, path, "not-adopt", {"reason": "不值得再補"},
+        actor="analyst-2", key="uc06-d-not-adopt-with-draft", snapshot=taken_over,
+    )
+    assert replay.status_code == 201 and replay.headers["idempotency-replayed"] == "true"
+    assert replay.json() == ended.json()
+    after_replay = client.get(f"{API}/decision-cases/{decision_id}", headers=auth("research-supervisor")).json()
+    assert after_replay["version"] == closed["version"]
+
+    assert len(_m05_decline_audits(world, decision_id)) == 1
+    assert len(_m06_not_adopt_audits(world, review_id)) == 1
+    assert not world.modules["M07"].repository.snapshot().signature_requests
+    assert not world.modules["M08"].repository.snapshot().publications
+
+
+def test_uc06_d_reassigned_analyst_direct_m05_decline_and_supervisor_unassigned_guards(platform):
+    """Supervisor retains authority; unassigned blocks analysts; reassignment moves direct M05 decline right."""
+    client, world = platform
+    case_id = _ingest_model_decision_case(client, world, 50, "UC-06-D 直接 M05 decline 權限移轉（合成）。")
+    new_id = str(PERSONAS_BY_KEY["analyst-2"].id)
+
+    rec = client.get(f"{API}/decision-cases/{case_id}", headers=auth("research-supervisor"))
+    opened = client.post(f"{API}/decision-cases/{case_id}/actions", json={"action": "take", "reason": "主管接手"},
+                         headers={**auth("research-supervisor"), "If-Match": rec.headers["etag"], "Idempotency-Key": "uc06-d-sup-t1"})
+    handed = client.post(f"{API}/decision-cases/{case_id}/actions", json={"action": "supplement", "reason": "送研究"},
+                         headers={**auth("research-supervisor"), "If-Match": opened.headers["etag"], "Idempotency-Key": "uc06-d-sup-h1"})
+    assert handed.status_code == 200 and handed.json()["assigned_analyst_id"] is None
+    assert "decline" in handed.json()["allowed_actions"]
+
+    unassigned_analyst = client.post(
+        f"{API}/decision-cases/{case_id}/actions",
+        json={"action": "decline", "reason": "未派案不可結案"},
+        headers={**auth("analyst"), "If-Match": handed.headers["etag"], "Idempotency-Key": "uc06-d-unassigned-na"},
+    )
+    assert (unassigned_analyst.status_code, unassigned_analyst.json()["code"]) == (403, "DECISION_CASE_OWNER_REQUIRED")
+
+    assigned = client.post(
+        f"{API}/decision-cases/{case_id}/actions",
+        json={"action": "assign_research", "reason": "派案分析師", "analyst_id": str(PERSONAS_BY_KEY["analyst"].id)},
+        headers={**auth("research-supervisor"), "If-Match": handed.headers["etag"], "Idempotency-Key": "uc06-d-sup-a1"},
+    )
+    assert assigned.status_code == 200, assigned.text
+    review_path = f"{API}/review-cases/{assigned.json()['review_case_id']}"
+
+    _reassign_review_case(client, review_path, "analyst-2", key="uc06-d-direct-reassign")
+
+    old_m05 = client.get(f"{API}/decision-cases/{case_id}", headers=auth("analyst"))
+    assert old_m05.json()["allowed_actions"] == []
+    old_decline = client.post(
+        f"{API}/decision-cases/{case_id}/actions",
+        json={"action": "decline", "reason": "舊人越權結案"},
+        headers={**auth("analyst"), "If-Match": old_m05.headers["etag"], "Idempotency-Key": "uc06-d-old-403"},
+    )
+    assert (old_decline.status_code, old_decline.json()["code"]) == (403, "DECISION_CASE_OWNER_REQUIRED")
+
+    new_m05 = client.get(f"{API}/decision-cases/{case_id}", headers=auth("analyst-2"))
+    assert new_m05.json()["allowed_actions"] == ["decline"]
+    etag = new_m05.headers["etag"]
+    stale_etag = f'"{max(1, new_m05.json()["version"] - 1)}"'
+    assert stale_etag != etag
+    stale = client.post(
+        f"{API}/decision-cases/{case_id}/actions",
+        json={"action": "decline", "reason": "舊版競爭"},
+        headers={**auth("analyst-2"), "If-Match": stale_etag, "Idempotency-Key": "uc06-d-stale-412"},
+    )
+    assert (stale.status_code, stale.json()["code"]) == (412, "DECISION_VERSION_STALE")
+
+    closed = client.post(
+        f"{API}/decision-cases/{case_id}/actions",
+        json={"action": "decline", "reason": "改派後直接結案"},
+        headers={**auth("analyst-2"), "If-Match": etag, "Idempotency-Key": "uc06-d-new-ok"},
+    )
+    assert closed.status_code == 200, closed.text
+    detail = closed.json()
+    assert (detail["state"], detail["next_step"], detail["allowed_actions"], detail["assigned_analyst_id"]) == (
+        "declined", "closed", [], new_id,
+    )
+
+    replay = client.post(
+        f"{API}/decision-cases/{case_id}/actions",
+        json={"action": "decline", "reason": "改派後直接結案"},
+        headers={**auth("analyst-2"), "If-Match": etag, "Idempotency-Key": "uc06-d-new-ok"},
+    )
+    assert replay.status_code == 200 and replay.headers["idempotency-replayed"] == "true"
+    assert replay.json() == detail
+
+    assert len(_m05_decline_audits(world, case_id)) == 1
+    assert not world.modules["M08"].repository.snapshot().publications
+    ws_after = workspace(client, review_path, actor="analyst-2").json()
+    assert ws_after["stage"] == "closed" and ws_after["closure"]["decision_state"] == "stopped"
+
+
+def test_uc06_c_not_adopt_recovers_from_decision_failure_and_version_race(platform, monkeypatch):
+    """M05 failure never yields a cached half-closed 201; transient M06 failure and races recover cleanly."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from modules.agora_review.domain import DependencyUnavailableError
+
+    client, world = platform
+    inbox = client.app.state.runtime.decision_inbox
+    m06_service = world.service("M06", "service")
+
+    # Sub-case A: M05 version race before M06 closes.
+    case_a = _ingest_model_decision_case(client, world, 60, "UC-06-C M05 版本競爭恢復（合成）。")
+    dec_a = _supervisor_handoff_and_assign(client, case_a, "analyst", key_prefix="uc06-rec-a")
+    path_a = f"{API}/review-cases/{dec_a['review_case_id']}"
+    _reassign_review_case(client, path_a, "analyst-2", key="uc06-rec-a-reassign")
+    snap_a = workspace(client, path_a, actor="analyst-2")
+
+    orig_act = inbox.act
+    bumped = {"done": False}
+
+    def act_with_race(principal, case_id, body, expected_version, key, correlation_id):
+        if case_id == case_a and body.get("action") == "decline" and not bumped["done"]:
+            bumped["done"] = True
+            orig_act(
+                PERSONAS_BY_KEY["research-supervisor"].principal(), case_a,
+                {"action": "set_deadline", "reason": "競爭更新期限", "due_at": iso(utc_now() + timedelta(days=2))},
+                expected_version, "uc06-rec-a-deadline", str(uuid4()),
+            )
+        return orig_act(principal, case_id, body, expected_version, key, correlation_id)
+
+    monkeypatch.setattr(inbox, "act", act_with_race)
+    r_race = step(client, path_a, "not-adopt", {"reason": "版本競爭後重試"}, actor="analyst-2",
+                  key="uc06-rec-a-not-adopt", snapshot=snap_a)
+    assert (r_race.status_code, r_race.json()["code"]) == (412, "DECISION_VERSION_STALE")
+    assert workspace(client, path_a, actor="analyst-2").json()["stage"] != "closed"
+    assert client.get(f"{API}/decision-cases/{case_a}", headers=auth("research-supervisor")).json()["state"] == "handed_off"
+    assert len(_m05_decline_audits(world, case_a)) == 0
+    assert len(_m06_not_adopt_audits(world, dec_a["review_case_id"])) == 0
+
+    r_retry = step(client, path_a, "not-adopt", {"reason": "版本競爭後重試"}, actor="analyst-2",
+                   key="uc06-rec-a-not-adopt", snapshot=snap_a)
+    assert r_retry.status_code == 201 and r_retry.headers["idempotency-replayed"] == "false", r_retry.text
+    assert r_retry.json()["stage"] == "closed" and r_retry.json()["closure"]["decision_state"] == "stopped"
+    assert client.get(f"{API}/decision-cases/{case_a}", headers=auth("research-supervisor")).json()["state"] == "declined"
+    assert len(_m05_decline_audits(world, case_a)) == 1
+    assert len(_m06_not_adopt_audits(world, dec_a["review_case_id"])) == 1
+
+    r_replay = step(client, path_a, "not-adopt", {"reason": "版本競爭後重試"}, actor="analyst-2",
+                    key="uc06-rec-a-not-adopt", snapshot=snap_a)
+    assert r_replay.status_code == 201 and r_replay.headers["idempotency-replayed"] == "true"
+    assert r_replay.json() == r_retry.json()
+    assert len(_m05_decline_audits(world, case_a)) == 1
+    assert len(_m06_not_adopt_audits(world, dec_a["review_case_id"])) == 1
+    monkeypatch.setattr(inbox, "act", orig_act)
+
+    # Sub-case B: Transient M06 failure after M05 already declined -> same-key retry resumes cleanly.
+    case_b = _ingest_model_decision_case(client, world, 65, "UC-06-C M06 暫時失敗恢復（合成）。")
+    dec_b = _supervisor_handoff_and_assign(client, case_b, "analyst", key_prefix="uc06-rec-b")
+    path_b = f"{API}/review-cases/{dec_b['review_case_id']}"
+    _reassign_review_case(client, path_b, "analyst-2", key="uc06-rec-b-reassign")
+    snap_b = workspace(client, path_b, actor="analyst-2")
+
+    orig_record_step = m06_service.record_research_step
+    failed_once = {"done": False}
+
+    def fail_once(context, review_case_id, step_name, evidence_asset_id, **kwargs):
+        if review_case_id == dec_b["review_case_id"] and step_name == "not_adopted" and not failed_once["done"]:
+            failed_once["done"] = True
+            raise DependencyUnavailableError("temporary m06 outage", code="dependency_unavailable")
+        return orig_record_step(context, review_case_id, step_name, evidence_asset_id, **kwargs)
+
+    monkeypatch.setattr(m06_service, "record_research_step", fail_once)
+    r_503 = step(client, path_b, "not-adopt", {"reason": "暫時異常後重試"}, actor="analyst-2",
+                 key="uc06-rec-b-not-adopt", snapshot=snap_b)
+    assert r_503.status_code == 503, r_503.text
+    assert client.get(f"{API}/decision-cases/{case_b}", headers=auth("research-supervisor")).json()["state"] == "declined"
+    assert len(_m05_decline_audits(world, case_b)) == 1
+    assert len(_m06_not_adopt_audits(world, dec_b["review_case_id"])) == 0
+    m06_before_resume = world.modules["M06"].repository.read(lambda s: s.cases[world.tenant_id, dec_b["review_case_id"]])
+    assert m06_before_resume.status not in {"closed", "rejected"}
+
+    r_resumed = step(client, path_b, "not-adopt", {"reason": "暫時異常後重試"}, actor="analyst-2",
+                     key="uc06-rec-b-not-adopt", snapshot=snap_b)
+    assert r_resumed.status_code == 201 and r_resumed.headers["idempotency-replayed"] == "false", r_resumed.text
+    assert r_resumed.json()["stage"] == "closed" and r_resumed.json()["closure"]["decision_state"] == "stopped"
+    m06_after_resume = world.modules["M06"].repository.read(lambda s: s.cases[world.tenant_id, dec_b["review_case_id"]])
+    assert m06_after_resume.status == "rejected"
+    assert len(_m05_decline_audits(world, case_b)) == 1
+    assert len(_m06_not_adopt_audits(world, dec_b["review_case_id"])) == 1
+
+    r_resumed_replay = step(client, path_b, "not-adopt", {"reason": "暫時異常後重試"}, actor="analyst-2",
+                            key="uc06-rec-b-not-adopt", snapshot=snap_b)
+    assert r_resumed_replay.status_code == 201 and r_resumed_replay.headers["idempotency-replayed"] == "true"
+    assert r_resumed_replay.json() == r_resumed.json()
+    assert len(_m05_decline_audits(world, case_b)) == 1
+    assert len(_m06_not_adopt_audits(world, dec_b["review_case_id"])) == 1
+    monkeypatch.setattr(m06_service, "record_research_step", orig_record_step)
+
+    # Sub-case C: Concurrent not-adopt version race (analyst-2 vs research-supervisor).
+    case_c = _ingest_model_decision_case(client, world, 70, "UC-06-C 併發不採用版本競爭（合成）。")
+    dec_c = _supervisor_handoff_and_assign(client, case_c, "analyst", key_prefix="uc06-rec-c")
+    path_c = f"{API}/review-cases/{dec_c['review_case_id']}"
+    _reassign_review_case(client, path_c, "analyst-2", key="uc06-rec-c-reassign")
+    snap_c = workspace(client, path_c, actor="analyst-2")
+    barrier = Barrier(2)
+
+    def submit(actor: str, key: str):
+        barrier.wait()
+        return client.post(
+            f"{path_c}/not-adopt",
+            json={"reason": "併發不採用"},
+            headers={**auth(actor), "If-Match": snap_c.headers["etag"], "Idempotency-Key": key},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda args: submit(*args), [
+            ("analyst-2", "uc06-rec-c-analyst"),
+            ("research-supervisor", "uc06-rec-c-sup"),
+        ]))
+    assert sorted(res.status_code for res in results) == [201, 412]
+    assert client.get(f"{API}/decision-cases/{case_c}", headers=auth("research-supervisor")).json()["state"] == "declined"
+    ws_c = workspace(client, path_c, actor="analyst-2").json()
+    assert ws_c["stage"] == "closed" and ws_c["closure"]["decision_state"] == "stopped"
+    assert len(_m05_decline_audits(world, case_c)) == 1
+    assert len(_m06_not_adopt_audits(world, dec_c["review_case_id"])) == 1
+    assert not world.modules["M08"].repository.snapshot().publications

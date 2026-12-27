@@ -191,6 +191,18 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
 
         if getattr(runtime, "decision_inbox", None) is not None:
             world.modules["M05"].services["delivery_decisions"] = runtime.decision_inbox
+            m06 = world.modules.get("M06")
+            if m06 is not None:
+                def _current_review_assignee(case, *, _m06=m06):
+                    if not case.review_case_id:
+                        return case.assigned_analyst_id
+                    return _m06.repository.read(lambda state: (
+                        row.assignee_id
+                        if (row := state.cases.get((case.source.tenant_id, case.review_case_id))) is not None
+                        else case.assigned_analyst_id
+                    ))
+
+                runtime.decision_inbox.bind_current_assignee(_current_review_assignee)
             signing = world.service("M07", "service")
             if signing is not None:
                 from modules.decision.research_port import DecisionResearchPort
