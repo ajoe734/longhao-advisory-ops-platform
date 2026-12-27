@@ -1319,7 +1319,7 @@ def _build_item_contracts(
                 "F11_publication", "F11_revoked", "F11_replacement_id", "F11_correction"),
         "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible", "F12_history", "F12_withdraw"),
         "F13": ("F13_visible", "F13_contract", "F13_sources", "F13_cross_customer_denied", "F13_no_residual",
-                *(prefix + key for key in CUSTOMER_TABS for prefix in ("F13_", "F13_status_", "F13_restricted_", "F13_rows_"))),
+                *(prefix + key for key in CUSTOMER_TABS for prefix in ("F13_", "F13_status_", "F13_summary_", "F13_restricted_", "F13_rows_"))),
         "F14": ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_inbound_visible", "F14_response_draft", "F14_handoff_visible"),
         "F15": ("F15_visible", "F15_journal_visible", "forms_corrected_preview_receipt"),
         "F16": ("aml_restricted_heading", "F16_payment", "F16_supervisor_case", "sales_neutral_panel", "F16_no_attachments"),
@@ -2417,6 +2417,7 @@ def _validate_business_dom_values(
         for key in CUSTOMER_TABS:
             count = get_dom("F13_rows_" + key)["actual"]
             require(type(count) is int and count > 0, f"F13: missing {key} records")
+            require_exact_str("F13_summary_" + key, f"查看實際摘要（{count}）")
     elif item_id == "X4":
         require_exact_str("x4_decision", str(original_ids["decision_id"]))
     elif item_id == "F15":

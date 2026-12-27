@@ -1864,6 +1864,25 @@ export function observeReturnFocus(select) {
   return state;
 }
 
+// Keep checking the other authorized tabs and the denied view even if a
+// previous tab left rows behind. The count mismatch must still fail F13.
+export function recordCustomerRows(item, source, actual) {
+  const expected = source.items.length;
+  assert.ok(expected > 0);
+  const passed = actual === expected;
+  item.assertions.push({ check: "F13_rows_" + source.source, kind: "dom", expected, actual, passed });
+  if (passed) return null;
+  return new ProductDefectError(
+    `Customer 360 ${source.source}: summary has ${expected} records but the detail renders ${actual} rows`,
+    {
+      productCard: "UX4-PROFILE",
+      productFile: "apps/admin/src/features/customer_identity_application/Customer360.tsx",
+      devFixCommit: "2dadb61e3369e38799bd83a56ffae95be15f2ca6",
+      expected, actual,
+    },
+  );
+}
+
 async function runScreen(ctx) {
   const { standard, upgrade, support, finance, model, private: priv, recovery, catalog, draft, conflict, material, audit, sales } = ctx.records;
   switch (ctx.item.id) {
@@ -2636,23 +2655,32 @@ async function runScreen(ctx) {
       assert.deepEqual(custData.sources.map(row => row.source).sort(), Object.keys(sources).sort());
       const grid = ctx.page.locator(".m01-source-grid article");
       same(ctx, "F13_sources", await grid.count(), 6);
+      ctx.item.original_ids = {
+        customer_id: standard.customer_id,
+        contract_id: standard.contract_id,
+        customer_version: custData.customer.version,
+      };
+      let firstMismatch;
       for (const [index, source] of custData.sources.entries()) {
         const article = grid.nth(index);
         const label = sources[source.source];
         await textEq(ctx, "F13_status_" + source.source, article.locator("p").first(), "來源狀態：available");
-        await article.getByRole("button").click();
+        const show = article.getByRole("button");
+        await textEq(ctx, "F13_summary_" + source.source, show, "查看實際摘要（" + source.items.length + "）");
+        await show.click();
         ctx.interact("click", "查看實際摘要", source.source);
         const detail = ctx.page.locator(".m01-source-detail");
         await textEq(ctx, "F13_" + source.source, detail.locator("caption"), label + "安全摘要");
         const rows = detail.locator("tbody tr");
-        assert.ok(source.items.length > 0);
-        same(ctx, "F13_rows_" + source.source, await rows.count(), source.items.length);
+        const mismatch = recordCustomerRows(ctx.item, source, await rows.count());
+        firstMismatch ??= mismatch;
         same(ctx, "F13_restricted_" + source.source, await detail.locator("th").filter({
           hasText: /身分證|手機|電話|電子郵件|銀行帳號|受限附件|email|phone|national_id|bank_account|attachment/i,
         }).count(), 0);
         if (source.source === "contracts") {
           await textEq(ctx, "F13_contract", detail.getByText(standard.contract_id, { exact: true }), standard.contract_id);
         }
+        await detail.locator("caption").evaluate(el => el.scrollIntoView({ block: "start" }));
         await ctx.extra(source.source);
       }
       ctx.expectHttpStatus("GET", `/api/v1/customers/${standard.customer_id}/360`, 403);
@@ -2662,11 +2690,7 @@ async function runScreen(ctx) {
       await textIncludes(ctx, "F13_cross_customer_denied", ctx.page.locator("#main"), "無權限");
       same(ctx, "F13_no_residual", await ctx.page.locator(".m01-source-detail, .m01-source-grid, .m01-stack header").count(), 0);
       await ctx.after();
-      ctx.item.original_ids = {
-        customer_id: standard.customer_id,
-        contract_id: standard.contract_id,
-        customer_version: custData.customer.version,
-      };
+      if (firstMismatch) throw firstMismatch;
       break;
     }
     case "F14": {

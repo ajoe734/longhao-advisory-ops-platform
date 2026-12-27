@@ -6,6 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   browserGuard,
+  recordCustomerRows,
+  ProductDefectError,
   checkDraftIsolation,
   closedPolicyScopes,
   withF17Hold,
@@ -119,6 +121,19 @@ test("runRemainingItems dispatches each selected ID once to the harness", async 
     },
   });
   assert.deepEqual(calls, [...SCOPES.kpi]);
+});
+
+test("F13 records the extra row as a product failure even if the next tab matches", () => {
+  const item = { assertions: [] };
+  const source = { source: "signals", items: Array.from({ length: 14 }) };
+  assert.equal(recordCustomerRows(item, source, 14), null);
+  const error = recordCustomerRows(item, source, 15);
+  assert.ok(error instanceof ProductDefectError);
+  assert.equal(error.productCard, "UX4-PROFILE");
+  assert.equal(error.actual, 15);
+  assert.equal(error.expected, 14);
+  assert.equal(recordCustomerRows(item, { source: "services", items: [{}] }, 1), null);
+  assert.deepEqual(item.assertions.map(row => row.passed), [true, false, true]);
 });
 
 test("UC-18 ignores the previous reviewer's in-flight refresh on a role change", async () => {
