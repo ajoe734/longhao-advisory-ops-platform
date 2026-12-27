@@ -862,3 +862,51 @@ def test_fixed_f_e02_a_rejected_export_can_be_sent_again(desk):
     again = desk.export(journals)
     seen = again.status_code, again.json().get("state"), again.json().get("id") == first["id"]
     assert again.is_success and again.json()["state"] == "prepared", seen
+
+
+@pytest.mark.parametrize("case", ["duplicate", "blocked_previous_month", "exclusive_end"])
+def test_export_rejects_invalid_journal_selection(desk, case):
+    desk.paid()
+    ids = desk.posted()["journal_ids"]
+    if case == "blocked_previous_month":
+        ok(desk.post(IMPORTS, desk.statement(("synthetic-stranger", "70", "bank-1"))))
+        problem(desk.export(ids), 409, "period_close_blocked")
+    period = {"duplicate": JAN, "blocked_previous_month": FEB, "exclusive_end": (JAN[0], "2026-01-31")}[case]
+    with desk.refuses(422, "validation_failed") as answer:
+        answer(desk.export(ids * 2 if case == "duplicate" else ids, period))
+
+
+def test_close_filter_includes_payable_and_accrual(desk):
+    from qa.test_ux_v5_ledger import Desk as SpendingDesk
+
+    desk.settled(desk.paid())
+    desk.posted()
+    assert desk.close()["state"] == "ready_for_export"
+    SpendingDesk(desk.client, desk.runtime).approved()
+    assert desk.totals()["state"] == "open_items"
+    assert desk.close()["state"] == "open_items"
+    assert desk.get(CLOSES + "?state=open_items")["items"] == [desk.close()]
+    assert desk.get(CLOSES + "?state=ready_for_export")["items"] == []
+
+
+def test_zero_recognition_cannot_be_corrected_without_a_journal(desk):
+    deal = desk.paid(("2026-01-01", "2027-01-01"), untaxed="100", tax="5")
+    run = desk.posted(("2026-01-01", "2026-01-02"))
+    assert not run["journal_ids"]
+    [entry] = desk.trace(deal)["recognitions"]
+    with desk.refuses(409, "correction_exceeds_original") as answer:
+        answer(desk.post("/finance/period-corrections", {"recognition_id": entry["recognition_id"],
+                         "amount": money("1"), "reason_code": "adjust", "evidence_asset_id": desk.asset().asset_id}))
+
+
+def test_adjustment_run_is_visible_without_changing_closed_controls(desk):
+    desk.settled(desk.paid())
+    desk.closed(desk.posted())
+    desk.settled(desk.paid())
+    before = desk.totals()
+    run = ok(desk.post(RUNS, {"period_start": JAN[0], "period_end": JAN[1], "dry_run": False,
+                              "cutoff_at": "2026-02-02T00:00:00Z", "recognition_policy_version": RECOGNITION_POLICY_VERSION,
+                              "adjustment": {"reason_code": "late", "evidence_asset_id": desk.asset().asset_id}}), 202)
+    after = desk.totals()
+    assert run["id"] in after["revenue_run_ids"] == desk.close()["revenue_run_ids"]
+    assert after["state"] == "closed" and after["control_sha256"] == before["control_sha256"]

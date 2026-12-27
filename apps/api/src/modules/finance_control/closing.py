@@ -41,6 +41,7 @@ class CloseView:
     blockers: list[str]
     receipts: list[tuple[Journal, str]] = field(default_factory=list)
     state: str = "revenue_pending"
+    adjustment_runs: list[RevenueRun] = field(default_factory=list)
     versions: list[PeriodClose] = field(default_factory=list)
 
     @property
@@ -143,14 +144,17 @@ def _touches(state: StoreState, refund: Refund, start: date, end: date) -> bool:
 
 def _runs(state: StoreState, tenant_id: str, start: date, end: date) -> list[RevenueRun]:
     return [run for (tenant, _), run in state.revenue_runs.items()
-            if tenant == tenant_id and (run.period_start, run.period_end) == (start, end) and run.adjusts_close_id is None]
+            if tenant == tenant_id and (run.period_start, run.period_end) == (start, end)]
 
 
 def evaluate(state: StoreState, tenant_id: str, start: date, end: date, *, others: Iterable[OpenLedger] = ()) -> CloseView:
     def dated(day: date | None) -> bool:
         return day is not None and start <= day < end
 
-    runs = _runs(state, tenant_id, start, end)
+    # Adjustments are visible for review but never enter the original close controls.
+    batches = _runs(state, tenant_id, start, end)
+    runs = [run for run in batches if run.adjusts_close_id is None]
+    adjustments = [run for run in batches if run.adjusts_close_id is not None]
     exports = [row for (tenant, _), row in state.accounting_exports.items()
                if tenant == tenant_id and (row.period_start, row.period_end) == (start, end)]
     journals = [row for (tenant, _), row in state.journals.items() if tenant == tenant_id and dated(row.accounting_date)]
@@ -188,7 +192,7 @@ def evaluate(state: StoreState, tenant_id: str, start: date, end: date, *, other
         blockers.append("revenue_run_returned")
     if "rejected" in receipts:
         blockers.append("export_rejected")
-    view = CloseView(start, end, runs, exports, journals, differences, ledgers, blockers, outcomes, versions=sorted(
+    view = CloseView(start, end, runs, exports, journals, differences, ledgers, blockers, outcomes, adjustment_runs=adjustments, versions=sorted(
         (row for (tenant, _), row in state.period_closes.items()
          if tenant == tenant_id and (row.period_start, row.period_end) == (start, end)), key=lambda row: row.close_version))
 

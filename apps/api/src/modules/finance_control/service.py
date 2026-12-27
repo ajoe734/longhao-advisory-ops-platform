@@ -1775,6 +1775,8 @@ class FinanceControlService:
         if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= 10000:
             raise ValidationError("journal_ids must contain 1 to 10000 items", field_name="journal_ids")
         journal_ids = [require_uuid(item, "journal_ids") for item in raw_ids]
+        if len(set(journal_ids)) != len(journal_ids):
+            raise ValidationError("journal_ids must be unique", field_name="journal_ids")
         if body["export_format"] not in {"csv_v1", "json_v1"}:
             raise ValidationError("export_format is not supported", field_name="export_format")
         correlation_id = self._correlation(correlation_id)
@@ -1787,6 +1789,8 @@ class FinanceControlService:
                 journal = state.journals.get((context.tenant_id, journal_id))
                 if journal is None:
                     raise NotFoundError("a journal referenced by this export was not found")
+                if not period_start <= journal.accounting_date < period_end:
+                    raise ValidationError("journal accounting date is outside the export period", field_name="journal_ids")
                 if journal.status != "posted":
                     raise ConflictError("only posted journals can be exported", code="journal_not_posted")
                 if journal.debit_total != journal.credit_total:
@@ -1927,12 +1931,20 @@ class FinanceControlService:
         correlation_id = self._correlation(correlation_id)
         snapshot_at = as_of or self._clock()
 
+        # Read other modules outside the finance transaction, as for the detail view.
+        repository = self.repository.for_tenant(context.tenant_id)
+        periods = repository.read(lambda state: closing.periods(state, context.tenant_id))
+        ledgers = {
+            (start, end): self._other_ledgers(context.tenant_id, start, end)
+            for start, end in periods
+            if self._period_overlaps(start, end, period_start, period_end)
+            and (cursor is None or closing.close_key(start, end) > cursor)
+        }
+
         def query(state: StoreState) -> ServiceResponse:
             rows: list[dict[str, Any]] = []
-            for start, end in closing.periods(state, context.tenant_id):
-                if not self._period_overlaps(start, end, period_start, period_end) or (cursor is not None and closing.close_key(start, end) <= cursor):
-                    continue
-                view = closing.evaluate(state, context.tenant_id, start, end)
+            for (start, end), others in ledgers.items():
+                view = closing.evaluate(state, context.tenant_id, start, end, others=others)
                 if state_filter is None or view.state == state_filter:
                     rows.append(self._close_summary(view))
             page = rows[:limit]
@@ -1946,7 +1958,7 @@ class FinanceControlService:
                 }
             )
 
-        return self.repository.for_tenant(context.tenant_id).atomic(query)
+        return repository.atomic(query)
 
     @staticmethod
     def _close_summary(view: closing.CloseView) -> dict[str, Any]:
@@ -1955,7 +1967,7 @@ class FinanceControlService:
             "period_start": wire_date(view.period_start),
             "period_end": wire_date(view.period_end),
             "state": view.state,
-            "revenue_run_ids": sorted(run.id for run in view.runs),
+            "revenue_run_ids": sorted(run.id for run in (*view.runs, *view.adjustment_runs)),
             "accounting_export_ids": sorted(export.id for export in view.exports),
             "unresolved_reconciliation_count": len(view.differences),
             "locked": view.current is not None,
@@ -2132,12 +2144,12 @@ class FinanceControlService:
                 raise NotFoundError("original recognition was not found")
             if original.currency != currency:
                 raise ValidationError("amount currency must match the original entry", field_name="amount")
+            if amount > self._correctable(state, original):
+                raise ConflictError("the correction exceeds what is left of the original entry", code="correction_exceeds_original")
             journal = state.journals[(context.tenant_id, state.journal_source_index[(context.tenant_id, "revenue", original.run_id)])]
             lock = closing.locked_period(state, context.tenant_id, journal.accounting_date, journal.accounting_date + timedelta(days=1))
             if lock is None:
                 raise ConflictError("the original period is still open", code="period_not_closed")
-            if amount > self._correctable(state, original):
-                raise ConflictError("the correction exceeds what is left of the original entry", code="correction_exceeds_original")
             row = PeriodCorrection(
                 id=new_id(), tenant_id=context.tenant_id, recognition_id=recognition_id, original_journal_id=journal.id, close_id=lock.id,
                 amount=amount, currency=currency, reason_code=str(body["reason_code"])[:80], evidence_asset_id=evidence_id,
