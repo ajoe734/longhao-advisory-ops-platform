@@ -152,3 +152,48 @@ python scripts/validate_docs.py
 - test_sales_cannot_decide_conversion 驗業務無裁定權，test_sales_supervisor_cannot_claim_conversion 驗主管不能主張。
 
 反例版執行 `run_crm_regression tests/modules/crm/test_ux5_attribution_crm_flows.py -k 'g10 or g11' --tb=line`，3 失敗、8 通過、9 未選。開案前活動被核准，另兩案（同事活動、付款後活動）雖拒絕仍寫入冪等收據。期間版在 record_sales_activity 保存當時承辦起點，轉交才重設起點。decide_conversion 限定本人活動發生在起點至實際登錄間、早於成交。證據不足改走失敗交易，只有拒絕稽核，商機、成交、收據及 outbox 等均不動。SyntheticSourceInputs.transaction_at 加查 M01 申辦客戶，跨客戶三例皆用實際存在的另一組合成交易。時序版 O 另測交接前一分鐘與交接當下，並驗越權、跨租戶、舊版本、重送。
+
+### 共用合成交易的時間衝突
+
+期間版另跑 `run_crm_regression tests/modules/crm/test_crm_{uat,security_automation,ui_contract,contract_worker_http}.py tests/modules/crm/test_ux5_attribution_crm_flows.py --tb=line`，83 通過、8 失敗，pytest 退出 1（包裝腳本最後的 tail 退出 0）。同版 CRM 全套 218 通過、8 失敗，退出 1。兩次均為 A 的 G11，合成面談在開案前，先回 422 evidence_insufficient，因而沒進入預期的 409 或核准。G10 三個失敗均已消除。時序版 A.followed 在合成申辦過程用真實 CRM 命令先開案、再面談，之後才設定合成交易時間。測試不模擬歸屬裁定。
+
+同一問題還影響下列共用合成流程。期間版逐套分開執行，0 略過，未改動公司名單、QA 或共用合成檔。
+
+| 命令 | 結果 | 失敗函式 |
+| --- | --- | --- |
+| run_crm_regression tests/modules/ownership_pool --tb=line | 退出 1，272 通過、2 失敗 | test_c_e01_two_claims_are_ruled_once_and_both_stay_on_record、test_f_n01_a_returned_customer_is_redeveloped_and_only_the_new_deal_is_credited |
+| run_crm_regression qa/test_ux_v4_crm.py --tb=line | 退出 1，5 通過、2 失敗 | test_failed_upgrade_preserves_original_contract_and_entitlement、test_revoked_consent_blocks_outreach_on_existing_assignment |
+
+四案中 apps/api/src/longhao_platform/synthetic_seed.py 的 _follow_up 先建立商機，再以 s.now 減兩小時填 occurred_at。onboard_customer 又沿用流程開始時的 s.now 作為公司接受與付款時間。四案首次指定本人核准皆回 422 evidence_insufficient，未抵達後續驗收。修正邊界限合成流程，不能允許開案前面談取得成交。
+
+在時序版以 Python 3.12 於兩個獨立行程分別跑下列記憶體探針。公司名單 2 通過、20 未選，QA 2 通過、5 未選，各退出 0，均無失敗或略過。僅定位用途，不計入正式回歸。未將記憶體修改寫入共用檔。兩處改動需 Supervisor 核對該檔的 write_scopes。
+
+```python
+import inspect, sys, yaml, pytest
+yaml.SafeLoader = yaml.CSafeLoader
+from longhao_platform import synthetic_seed as seed
+
+for func in (seed._follow_up, seed.onboard_customer):
+    source = inspect.getsource(func).replace(
+        "iso(s.now - timedelta(hours=2))", "iso(datetime.now(timezone.utc))"
+    ).replace(
+        "out.update(_follow_up(s, customer, salesperson))",
+        "out.update(_follow_up(s, customer, salesperson))\n        s.now = datetime.now(timezone.utc)",
+    )
+    exec(source, vars(seed))
+# 分別選用其中一組參數
+args = ["tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py", "-k", "returned_customer or two_claims_are_ruled"]
+# args = ["qa/test_ux_v4_crm.py", "-k", "failed_upgrade or revoked_consent"]
+sys.exit(pytest.main(["-q", "--tb=line", "-p", "no:cacheprovider", *args]))
+```
+
+### 本輪整套複驗
+
+沿用上方 Python 3.12、PYTHONPATH 及 run_crm_regression 定義，各套獨立執行。期間版→時序版只變更 A、O 測試，時序版→`216a6c3cfb1bf2f8cce1b709d44eeb212e109fce` 只改提案及本文，服務程式完全相同。
+
+| 版本 | 命令 | 結果 |
+| --- | --- | --- |
+| 時序 | run_crm_regression tests/modules/crm --tb=line | 退出 0，227 通過、0 失敗、0 略過，含 jsdom |
+| 216a6c3c | run_crm_regression tests/modules/crm/test_crm_{uat,security_automation,ui_contract,contract_worker_http}.py tests/modules/crm/test_ux5_opportunity_flows.py -k 'uat_002 or uat_003 or uat_008 or uat_009 or uat_010 or refund_confirmed or sales_cannot_decide or supervisor_cannot_claim or reclaim_after_supervisor or terminal_opportunity or g02_g10' --tb=line | 退出 0，16 通過、0 失敗、0 略過、181 未選 |
+| 216a6c3c | python scripts/validate_docs.py | 退出 0，14 模組、321 操作、253 驗收案例、182 追蹤列 |
+| 216a6c3c | python scripts/validate_contracts.py | 退出 0，321 操作、634 schema、76 事件、584 正例、597 反例 |
