@@ -409,3 +409,10 @@ python3 scripts/validate_contracts.py
 | L2 同契約續期終止 | 新期終止日期晚於原權益期末。M02 只在轉 active 時設定 payment_condition_ref，撤權保留該欄。只查直接接續的服務期，不能單憑 revoked 推斷曾經開通。 | 同測試 amendment 經修約、付款、開通、登記與撤權，核對 active → revoked 及上一期完整歷程。test_l_control_no_continuation 對照漏扣與已付未開通。 |
 
 沿用 K 節的環境與 run_cases，加 -p no:cacheprovider。953c3dc1 執行 `run_cases qa/test_ux_v5_opportunity.py -k test_l` 退出 1，11 failed、2 passed、82 deselected。L1 八組全失敗，未派者執行後成 prior_service_inactive 或 contact_consent_required，原案成 prior_service_inactive 或 outside_renewal_window。L2 無付款後繼成 prior_service_inactive，有付款成 paid_pending_activation，同契約修約在登記時成 non_renewal_registered、執行後成 paid_pending_activation。漏扣與已付未開通兩組對照通過。
+
+| 驗收項 | 修正版與可重跑結果 |
+| --- | --- |
+| L1、L2 與兩個對照 | 46a1c6f8 首測與 0570b473 重跑上述 test_l 命令均退出 0，各 13 passed、82 deselected。8 組本期終止均維持原結論，原派案 recommend 得 409。3 組新期終止上一期保持 already_renewed，歷程未增。2 組無接續仍交契約營運。 |
+| 相鄰回歸 | 924a9d3f2cc7064ec82f86ed5d7890882a41d592 保留接續期查找順序，之後僅更新本文件。沿用 K 節六組 run_cases，第三組 v5 篩選改用 `not test_k_automatic and not (j1 or j2 or h1 or h2 or g3 or test_l)`，各命令退出 0。CRM、v4、年度 206 passed、1 deselected（另跑 Node）。v5 依序 16、16、26、24 passed，加 test_l 共 95 項。例外 20 passed，含 4 個 test_gap 既有缺口重現。合計 321 passed，TestClient 有 httpx 棄用警告。 |
+| S11.1–3 與相容性 | 924a9d3f 啟動 `node --test apps/admin/tests/source-opportunity.test.mjs` 退出 0，14 passed、0 skipped，含權限、未知結果與恢復。0570b473 執行 `python3 scripts/validate_contracts.py` 退出 0，321 operations、634 schemas、76 events、584 正例、597 負例。本輪只改 apps/api/src/modules/crm/{synthetic_sources,service}.py、qa/test_ux_v5_opportunity.py 與本表。無 UI、M02、M14、API、事件、資料表、遷移或正式設定變更。 |
+| 候選與未驗項 | 分支 codex2/ux5-opportunity，merge base 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599，git merge-tree --write-tree HEAD origin/dev 對 313f3a1fdd0eb69b8635773cbe96caff33ff767c 退出 0。候選完整 SHA 見 PR #619 與 handoff。operational_acceptance_sha、ux_v5_acceptance_report 仍待合併後驗收。VM 禁起服務，本輪未跑 hosted 1440×900、PG、外部整合或完整 CI。既有畫面命令與待核定政策沿用上文。 |
