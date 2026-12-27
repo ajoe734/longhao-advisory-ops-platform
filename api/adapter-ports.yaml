@@ -26,6 +26,14 @@ ports:
     output_event: compliance.material_changed
     authentication: tenant_staff_marketing_and_effective_approval
     staging_evidence: [exact_version_and_scope, audited_source_cost_and_conversion, replay_and_stale_version]
+  compliance_channel_readback:
+    owner: M14
+    operations: [record_compliance_material_use, recheck_compliance_material_use, recheck_compliance_usage_takedown]
+    inbound: placement_content_and_original_takedown_receipt
+    outbound: read_only_original_request_reference
+    output_event: compliance.usage_review_changed
+    authentication: host_composed_source_never_selected_by_request
+    staging_evidence: [content_compared_by_recomputed_digest, outage_recorded_as_no_result, unknown_never_reported_as_stopped]
   compliance_service_gate:
     owner: M14
     operations: [get_compliance_service_gates]

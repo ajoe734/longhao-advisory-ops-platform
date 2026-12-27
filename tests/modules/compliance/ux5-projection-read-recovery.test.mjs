@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { emptyReview, isReview, materialUrl } from "./ux5-usage-review-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -17,6 +18,7 @@ const revision = {
   revision: 1, revision_sha256: "a".repeat(64), state: "submitted", title: "合成素材",
   created_by: "maker", purpose: "event", audience: "members", channel: "event", source_ref: "event-1",
   content: "合成內文", content_evidence: evidence(0), service_scope: "existing_services", decisions: [],
+  valid_from: "2025-01-01T00:00:00Z", valid_until: "2099-12-31T00:00:00Z",
 };
 const material = {
   id: "m1", tenant_id: "tenant", created_by: "maker", version: 2, versions: [revision],
@@ -61,6 +63,9 @@ async function mount(t, route, initial, response) {
     if (url === "/api/v1/compliance/materials") return Response.json({
       items: [{ id: "m1", title: revision.title, state: revision.state, latest_revision: 1 }], next_cursor: null,
     });
+    if (isReview(url) && materialUrl(url) === "/api/v1/compliance" + route) {
+      return typeof ui.current === "number" ? failure(ui.current) : Response.json(emptyReview(material));
+    }
     if (url !== "/api/v1/compliance" + route) return failure(404);
     ui.reads.push(route);
     return typeof ui.current === "number" ? failure(ui.current) : Response.json(ui.current);
@@ -108,7 +113,7 @@ for (const [name, patch] of [
   ["non-boolean display gate", { service_gates: { items: [{ ...gate, customer_display_allowed: "false" }] } }],
   ["non-array versions", { lines: [{ ...line, versions: {} }] }],
   ["null revision", { lines: [{ ...line, versions: [null] }] }],
-  ["missing training evidence", { lines: [{ ...line, versions: [{ ...policy, training_evidence: null }] }] }],
+  ["incomplete training evidence", { lines: [{ ...line, versions: [{ ...policy, training_evidence: {} }] }] }],
   ["invalid decision", { lines: [{ ...line, versions: [{ ...policy, decision: {} }] }] }],
   ["object summary", { lines: [{ ...line, versions: [{ ...policy, change_summary: {} }] }] }],
 ]) {
