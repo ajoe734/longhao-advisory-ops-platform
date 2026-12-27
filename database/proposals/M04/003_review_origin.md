@@ -10,11 +10,14 @@
 - **相關交付線（本卡未套用、未修改、未推定完成）**：
   - `#636`（`UX5-AML-REFUND-PAYMENT-ELIGIBILITY-20261227`，PR head `77b13f284ddddefc37471f939a3c2b35f1663595`）
   - `UX5-REFUND`（M14 退款核准／執行線）
-- **本卡寫入範圍（僅 3 檔）**：
+- **本卡寫入範圍（6 檔）**：
   - [`003_review_origin.sql`](003_review_origin.sql)
   - [`003_review_origin_test.sql`](003_review_origin_test.sql)
   - [`003_review_origin.md`](003_review_origin.md)
-- **未變更項目**：未修改 `database/migrations/*`、`database/catalog.json`、`database/data-dictionary.md`、`database/tools/*`、`apps/api/*`、`tests/*` 或 `.github/workflows/*`；未套用 `m04-joint.patch`、`m04-scope.patch` 或 `m04-projection.patch`；未執行任何真實付款或外部整合。
+  - [`tools/m04-review-origin-pg16/run.py`](../../../tools/m04-review-origin-pg16/run.py)
+  - [`tools/m04-review-origin-pg16/test_runner.py`](../../../tools/m04-review-origin-pg16/test_runner.py)
+  - [`.github/workflows/m04-review-origin-pg16.yml`](../../../.github/workflows/m04-review-origin-pg16.yml)
+- **未變更項目**：未修改 `database/migrations/*`、`database/catalog.json`、`database/data-dictionary.md`、`database/tools/verify_database.py`、`apps/api/*`、`tests/modules/aml_cft/*` 或 `.github/workflows/ci.yml`；未套用 `m04-joint.patch`、`m04-scope.patch`、`m04-projection.patch` 或 `.artifacts/ux5-verification-1227-09/m04/639-hosted.patch`；未執行任何真實付款、正式資料庫或外部整合。
 
 > 本檔案位於 `database/proposals/M04/`，屬於**資料契約提案**，**不是**已編號的正式 migration，**不得**代替正式交付。
 
@@ -111,395 +114,89 @@
 4. **龍好 Supervisor 協調**：
    - 依同版 CI 與 `Codex2` 獨立審查結果安排合併與接回原兩卡（`#636`、`UX5-REFUND`），不得以提案 PR 合併取代原兩卡正式驗收或持久化重啟驗證。
 
-## 5. 可重現的 Hosted PG16 驗證指令（拋棄式空庫）
+## 5. 可重現的 Hosted PG16 驗證入口（受版本控制 Runner 與專用工作流）
 
-> 依 VM 限制，**禁止**在本機啟動 PostgreSQL／`pgserver`／`docker compose`。下列指令須在專案核准的 hosted PostgreSQL 16 環境（如 `database-runtime-and-isolation` 的 `postgres:16` service container）對**空白拋棄式資料庫**執行：
+> 依 VM 限制，**禁止**在本機啟動 PostgreSQL／`pgserver`／`docker compose`。所有 PG16 驗證均統一透過受版本控制的 [`tools/m04-review-origin-pg16/run.py`](../../../tools/m04-review-origin-pg16/run.py) 與同庫專用 PR 工作流 [`.github/workflows/m04-review-origin-pg16.yml`](../../../.github/workflows/m04-review-origin-pg16.yml) 對**空白拋棄式 `postgres:16` 合成資料庫**執行（`contents: read`、固定 actions SHA、`persist-credentials: false`、無 secrets、不連正式或外部資料庫）。先前 §5 的重複內嵌 SQL／Python 執行流程已移除，改為單一正式入口。
+
+### 5.1 執行與驗收指令
 
 ```bash
 set -euo pipefail
 : "${LONGHAO_TEST_DATABASE_URL:?must point to an EMPTY disposable PostgreSQL 16 database}"
+CANDIDATE_SHA="$(git rev-parse HEAD)"
+RUN_ID="${GITHUB_RUN_ID:-manual-$(date -u +%Y%m%dT%H%M%SZ)}"
+RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
+EVIDENCE_DIR="${RUNNER_TEMP:-/tmp}/m04-review-origin-pg16"
 
-# 1. 套用正式 migrations 0001..0010 與合成種子資料
-for f in database/migrations/[0-9][0-9][0-9][0-9]_*.sql; do
-  psql "$LONGHAO_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
-done
-psql "$LONGHAO_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/seeds/001_synthetic.sql
+# 1. 離線回歸：錯版、提案指紋竄改、PG 主版本錯誤、缺階段、混輪、缺少 PERFORM 斷言、
+#    缺少 advisory lock 等待證據、缺 log 與失敗退出碼傳遞（不啟用資料庫）
+python -B -m unittest -v tools/m04-review-origin-pg16/test_runner.py
 
-# 2. 提案前既有基線測試
-for t in database/tests/001_invariants.sql database/tests/002_rls_roles.sql database/tests/003_aml_cft.sql; do
-  psql "$LONGHAO_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$t"
-done
+# 2. 對空白拋棄式 PG16 執行 8 階段正式驗證（失敗仍保存 commands.log 與 receipt.json 並回傳非零退出碼）
+python -B tools/m04-review-origin-pg16/run.py run \
+  --dsn-env LONGHAO_TEST_DATABASE_URL \
+  --expected-sha "$CANDIDATE_SHA" \
+  --run-id "$RUN_ID" \
+  --attempt "$RUN_ATTEMPT" \
+  --out-dir "$EVIDENCE_DIR"
 
-# 3. 套用提案 SQL 並驗證提案前既有測試仍全部通過
-psql "$LONGHAO_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/proposals/M04/003_review_origin.sql
-for t in database/tests/001_invariants.sql database/tests/002_rls_roles.sql database/tests/003_aml_cft.sql; do
-  psql "$LONGHAO_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$t"
-done
-
-# 4. 實跑提案契約測試（53 項 ASSERT-PASS：涵蓋來源、循環、跨租戶/申辦/客戶、權限、不可變、回滾與拒絕稽核模擬、隔離層級拒絕）
-psql "$LONGHAO_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f database/proposals/M04/003_review_origin_test.sql
-
-# 5. 全新連線（第二個 psql 程序）以 longhao_m04 核對兩筆付款各自的父鏈、根、未知歷史與租戶隔離
-#    （僅查總數無法識別兩鏈互換；此處比對精確邊集合與遞迴根案並於不符時 RAISE EXCEPTION）
-psql "$LONGHAO_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
-BEGIN ISOLATION LEVEL READ COMMITTED;
-SET LOCAL ROLE longhao_m04;
-SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
-
-DO $$
-DECLARE
-  t1 constant uuid := 'a2d788c2-2287-5f87-a543-e0ad843ccea7';
-  app1 constant uuid := '04030000-0000-5000-8000-000000000001';
-  pay_a constant uuid := '04030000-0000-5000-8000-000000000011';
-  pay_b constant uuid := '04030000-0000-5000-8000-000000000012';
-  case_a constant uuid := '04030000-0000-5000-8000-000000000101';
-  case_a1 constant uuid := '04030000-0000-5000-8000-000000000102';
-  case_a2 constant uuid := '04030000-0000-5000-8000-000000000103';
-  case_a3 constant uuid := '04030000-0000-5000-8000-000000000104';
-  case_b constant uuid := '04030000-0000-5000-8000-000000000201';
-  case_b1 constant uuid := '04030000-0000-5000-8000-000000000202';
-  legacy_seed constant uuid := 'f7d4331c-ea80-550d-bc01-3c075521f48b';
-  ref_a uuid;
-  ref_b uuid;
-  root_a uuid;
-  depth_a integer;
-  root_b uuid;
-  depth_b integer;
-  edge_mismatches bigint;
-BEGIN
-  SELECT r.case_id INTO STRICT ref_a
-    FROM aml.case_payment_referral AS r
-   WHERE r.tenant_id = t1 AND r.application_id = app1 AND r.original_payment_id = pay_a;
-  SELECT r.case_id INTO STRICT ref_b
-    FROM aml.case_payment_referral AS r
-   WHERE r.tenant_id = t1 AND r.application_id = app1 AND r.original_payment_id = pay_b;
-  IF ref_a <> case_a OR ref_b <> case_b THEN
-    RAISE EXCEPTION 'FRESH-CHECK-FAIL: payment referrals mismatch (pay_a->%, pay_b->%)', ref_a, ref_b;
-  END IF;
-
-  WITH RECURSIVE lineage(node_id, parent_id, depth) AS (
-    SELECT o.case_id, o.parent_case_id, 0
-      FROM aml.case_review_origin AS o
-     WHERE o.tenant_id = t1 AND o.case_id = case_a3
-    UNION ALL
-    SELECT o.case_id, o.parent_case_id, lineage.depth + 1
-      FROM lineage
-      JOIN aml.case_review_origin AS o
-        ON o.tenant_id = t1 AND o.case_id = lineage.parent_id
-  )
-  SELECT node_id, depth INTO STRICT root_a, depth_a
-    FROM lineage WHERE parent_id IS NULL;
-  IF root_a <> case_a OR depth_a <> 3 THEN
-    RAISE EXCEPTION 'FRESH-CHECK-FAIL: pay_a lineage mismatch (root=%, depth=%)', root_a, depth_a;
-  END IF;
-
-  WITH RECURSIVE lineage(node_id, parent_id, depth) AS (
-    SELECT o.case_id, o.parent_case_id, 0
-      FROM aml.case_review_origin AS o
-     WHERE o.tenant_id = t1 AND o.case_id = case_b1
-    UNION ALL
-    SELECT o.case_id, o.parent_case_id, lineage.depth + 1
-      FROM lineage
-      JOIN aml.case_review_origin AS o
-        ON o.tenant_id = t1 AND o.case_id = lineage.parent_id
-  )
-  SELECT node_id, depth INTO STRICT root_b, depth_b
-    FROM lineage WHERE parent_id IS NULL;
-  IF root_b <> case_b OR depth_b <> 1 THEN
-    RAISE EXCEPTION 'FRESH-CHECK-FAIL: pay_b lineage mismatch (root=%, depth=%)', root_b, depth_b;
-  END IF;
-
-  WITH expected(case_id, parent_case_id) AS (
-    VALUES
-      (case_a,  NULL::uuid),
-      (case_a1, case_a),
-      (case_a2, case_a1),
-      (case_a3, case_a2),
-      (case_b,  NULL::uuid),
-      (case_b1, case_b)
-  ), actual AS (
-    SELECT o.case_id, o.parent_case_id
-      FROM aml.case_review_origin AS o
-      JOIN aml.case_file AS cf ON cf.tenant_id = o.tenant_id AND cf.id = o.case_id
-     WHERE o.tenant_id = t1 AND cf.application_id = app1
-  )
-  SELECT count(*) INTO edge_mismatches
-    FROM (
-      (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
-      UNION ALL
-      (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
-    ) AS diff;
-  IF edge_mismatches <> 0 THEN
-    RAISE EXCEPTION 'FRESH-CHECK-FAIL: app_ro_1 edge set mismatch count=%', edge_mismatches;
-  END IF;
-
-  IF NOT EXISTS (SELECT 1 FROM aml.case_file WHERE tenant_id = t1 AND id = legacy_seed)
-     OR EXISTS (SELECT 1 FROM aml.case_review_origin WHERE tenant_id = t1 AND case_id = legacy_seed) THEN
-    RAISE EXCEPTION 'FRESH-CHECK-FAIL: legacy seed case must exist without review origin row';
-  END IF;
-
-  PERFORM set_config('app.tenant_id', 'b439fa49-31bd-5745-a6ae-1a867e5f1495', true);
-  IF (SELECT count(*) FROM aml.case_review_origin) <> 0 THEN
-    RAISE EXCEPTION 'FRESH-CHECK-FAIL: T2 tenant isolation leaked rows';
-  END IF;
-
-  PERFORM set_config('app.tenant_id', '', true);
-  IF (SELECT count(*) FROM aml.case_review_origin) <> 0 THEN
-    RAISE EXCEPTION 'FRESH-CHECK-FAIL: empty tenant context leaked rows';
-  END IF;
-
-  RAISE NOTICE 'FRESH-CHECK-PASS: pay_a(depth=3->case_a), pay_b(depth=1->case_b), exact 6 edges, legacy unknown, T2/empty isolated';
-END $$;
-ROLLBACK;
-SQL
-
-# 6. 雙連線併發回歸（C1..C4）：使用獨立合成申辦 app_ro_conc，不更動 app_ro_1 與 seed
-python3 - <<'PY'
-import os
-import threading
-import time
-import psycopg
-
-DSN = os.environ["LONGHAO_TEST_DATABASE_URL"]
-T1 = "a2d788c2-2287-5f87-a543-e0ad843ccea7"
-CUST1 = "37c81365-3290-5667-8091-8e32df231885"
-PKG = "80b26ee1-e765-51fa-8021-3c70645d7fb3"
-ACTOR_AML = "b44e574a-39b0-5d78-98f0-a91477cab96b"
-APP_CONC = "04030000-0000-5000-8000-000000000002"
-
-C1_A = "04030000-0000-5000-8000-000000001101"
-C1_B = "04030000-0000-5000-8000-000000001102"
-C2_A = "04030000-0000-5000-8000-000000001201"
-C2_B = "04030000-0000-5000-8000-000000001202"
-C3_R = "04030000-0000-5000-8000-000000001301"
-C3_X = "04030000-0000-5000-8000-000000001302"
-C3_Y = "04030000-0000-5000-8000-000000001303"
-C4_A = "04030000-0000-5000-8000-000000001401"
-C4_B = "04030000-0000-5000-8000-000000001402"
-
-def setup_fixture():
-    with psycopg.connect(DSN, autocommit=False) as db:
-        db.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-        db.execute(
-            """
-            INSERT INTO customer.application (
-              tenant_id, id, customer_id, service_code, status, package_version_id, service_selections, intent
-            ) VALUES (
-              %s, %s, %s, 'RESEARCH_ACCESS', 'accepted', %s,
-              '[{"service_code":"RESEARCH_ACCESS","quote_version":"SYNTHETIC","currency":"TWD"}]'::jsonb, 'new'
-            )
-            """,
-            (T1, APP_CONC, CUST1, PKG),
-        )
-        db.execute("SET LOCAL ROLE longhao_m04")
-        for cid in (C1_A, C1_B, C2_A, C2_B, C3_R, C3_X, C3_Y, C4_A, C4_B):
-            db.execute(
-                """
-                INSERT INTO aml.case_file (
-                  tenant_id, id, customer_id, application_id, screening_id, status, owner_actor_id, risk_level
-                ) VALUES (%s, %s, %s, %s, NULL, 'open', %s, 'standard')
-                """,
-                (T1, cid, CUST1, APP_CONC, ACTOR_AML),
-            )
-        db.execute(
-            "INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (%s, %s, NULL)",
-            (T1, C3_R),
-        )
-        db.commit()
-
-def wait_for_advisory_waiter(monitor_pid):
-    deadline = time.monotonic() + 10.0
-    with psycopg.connect(DSN, autocommit=True) as obs:
-        while time.monotonic() < deadline:
-            row = obs.execute(
-                "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pid = %s",
-                (monitor_pid,),
-            ).fetchone()
-            if row:
-                return
-            time.sleep(0.05)
-    raise AssertionError(f"timed out waiting for pid={monitor_pid} on advisory lock")
-
-def fetch_edges(case_ids):
-    with psycopg.connect(DSN, autocommit=False) as db:
-        db.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-        db.execute("SET LOCAL ROLE longhao_m04")
-        rows = db.execute(
-            "SELECT case_id::text, parent_case_id::text FROM aml.case_review_origin WHERE tenant_id = %s AND case_id = ANY(%s::uuid[]) ORDER BY case_id",
-            (T1, list(case_ids)),
-        ).fetchall()
-        db.rollback()
-        return rows
-
-setup_fixture()
-
-# C1: REPEATABLE READ vs REPEATABLE READ (Codex2 static repro)
-with psycopg.connect(DSN, autocommit=False) as t1, psycopg.connect(DSN, autocommit=False) as t2:
-    for db in (t1, t2):
-        db.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
-        db.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-        db.execute("SET LOCAL ROLE longhao_m04")
-        db.execute("SELECT count(*) FROM aml.case_review_origin").fetchone()
-    for label, db, child, parent in (("T1", t1, C1_A, C1_B), ("T2", t2, C1_B, C1_A)):
-        try:
-            db.execute(
-                "INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (%s, %s, %s)",
-                (T1, child, parent),
-            )
-            raise AssertionError(f"C1 {label}: expected SQLSTATE 25000")
-        except psycopg.Error as exc:
-            assert exc.sqlstate == "25000" and "READ COMMITTED" in str(exc), f"C1 {label}: {exc.sqlstate} {exc}"
-        db.rollback()
-assert fetch_edges((C1_A, C1_B)) == [], "C1 must leave zero rows"
-print("CONC-PASS: C1 REPEATABLE READ reverse edges both rejected (25000)")
-
-# C2: READ COMMITTED concurrent reverse edge A->B vs B->A
-t2_result = {}
-t2_ready = threading.Event()
-def run_c2_t2():
-    try:
-        with psycopg.connect(DSN, autocommit=False) as t2:
-            t2.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-            t2.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-            t2.execute("SET LOCAL ROLE longhao_m04")
-            t2_result["pid"] = t2.execute("SELECT pg_backend_pid()").fetchone()[0]
-            t2_ready.set()
-            t2.execute(
-                "INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (%s, %s, %s)",
-                (T1, C2_B, C2_A),
-            )
-            t2.commit()
-            t2_result["ok"] = True
-    except psycopg.Error as exc:
-        t2_result["sqlstate"] = exc.sqlstate
-        t2_result["message"] = str(exc)
-
-with psycopg.connect(DSN, autocommit=False) as t1:
-    t1.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-    t1.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-    t1.execute("SET LOCAL ROLE longhao_m04")
-    t1.execute(
-        "INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (%s, %s, %s)",
-        (T1, C2_A, C2_B),
-    )
-    th = threading.Thread(target=run_c2_t2)
-    th.start()
-    assert t2_ready.wait(timeout=5.0)
-    wait_for_advisory_waiter(t2_result["pid"])
-    t1.commit()
-    th.join(timeout=10.0)
-    assert not th.is_alive()
-assert t2_result.get("sqlstate") == "23514" and "cyclic review origin" in t2_result.get("message", ""), t2_result
-assert fetch_edges((C2_A, C2_B)) == [(C2_A, C2_B)], "C2 must retain only C2_A->C2_B"
-print("CONC-PASS: C2 READ COMMITTED concurrent reverse edge rejected (23514)")
-
-# C3: READ COMMITTED concurrent normal chain preserved (C3_Y->C3_X->C3_R->NULL)
-t2_result = {}
-t2_ready = threading.Event()
-def run_c3_t2():
-    try:
-        with psycopg.connect(DSN, autocommit=False) as t2:
-            t2.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-            t2.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-            t2.execute("SET LOCAL ROLE longhao_m04")
-            t2_result["pid"] = t2.execute("SELECT pg_backend_pid()").fetchone()[0]
-            t2_ready.set()
-            t2.execute(
-                "INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (%s, %s, %s)",
-                (T1, C3_Y, C3_X),
-            )
-            t2.commit()
-            t2_result["ok"] = True
-    except psycopg.Error as exc:
-        t2_result["sqlstate"] = exc.sqlstate
-        t2_result["message"] = str(exc)
-
-with psycopg.connect(DSN, autocommit=False) as t1:
-    t1.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-    t1.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-    t1.execute("SET LOCAL ROLE longhao_m04")
-    t1.execute(
-        "INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (%s, %s, %s)",
-        (T1, C3_X, C3_R),
-    )
-    th = threading.Thread(target=run_c3_t2)
-    th.start()
-    assert t2_ready.wait(timeout=5.0)
-    wait_for_advisory_waiter(t2_result["pid"])
-    t1.commit()
-    th.join(timeout=10.0)
-    assert not th.is_alive()
-assert t2_result.get("ok") is True, t2_result
-assert fetch_edges((C3_R, C3_X, C3_Y)) == [(C3_R, None), (C3_X, C3_R), (C3_Y, C3_X)]
-print("CONC-PASS: C3 READ COMMITTED concurrent normal chain preserved")
-
-# C4: Mixed isolation READ COMMITTED vs SERIALIZABLE
-with psycopg.connect(DSN, autocommit=False) as t1, psycopg.connect(DSN, autocommit=False) as t2:
-    t2.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
-    t2.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-    t2.execute("SET LOCAL ROLE longhao_m04")
-    t2.execute("SELECT count(*) FROM aml.case_review_origin").fetchone()
-
-    t1.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-    t1.execute("SELECT set_config('app.tenant_id', %s, true)", (T1,))
-    t1.execute("SET LOCAL ROLE longhao_m04")
-    t1.execute(
-        "INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (%s, %s, %s)",
-        (T1, C4_A, C4_B),
-    )
-    t1.commit()
-
-    try:
-        t2.execute(
-            "INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (%s, %s, %s)",
-            (T1, C4_B, C4_A),
-        )
-        raise AssertionError("C4 T2: expected SQLSTATE 25000")
-    except psycopg.Error as exc:
-        assert exc.sqlstate == "25000" and "READ COMMITTED" in str(exc), f"C4 T2: {exc.sqlstate} {exc}"
-    t2.rollback()
-assert fetch_edges((C4_A, C4_B)) == [(C4_A, C4_B)], "C4 must retain only C4_A->C4_B"
-print("CONC-PASS: C4 mixed READ COMMITTED vs SERIALIZABLE reverse edge rejected (25000)")
-PY
+# 3. 嚴格核驗收據與日誌完整性（拒收錯版、缺階段、混輪、指紋不符及日誌竄改）
+python -B tools/m04-review-origin-pg16/run.py verify \
+  --evidence-dir "$EVIDENCE_DIR" \
+  --expected-sha "$CANDIDATE_SHA" \
+  --run-id "$RUN_ID" \
+  --attempt "$RUN_ATTEMPT"
 ```
+
+### 5.2 Runner 8 階段與收據綁定項目
+
+| 順序 | 階段名稱 | 驗證內容 |
+| ---: | --- | --- |
+| 1 | `preflight` | 核對 40 碼 `expected_sha` 與實際 checkout SHA 一致、scoped working tree 乾淨、計算 3 份提案檔 SHA-256、驗證目標為空白拋棄式 PostgreSQL 16（`160000 <= server_version_num < 170000`） |
+| 2 | `migrations_and_seed` | 依序以獨立新連線（`autocommit=True`、`prepare=False`）執行 `0001`–`0010` 全部正式遷移及 `database/seeds/001_synthetic.sql`，核對每檔結束後連線為 `IDLE` |
+| 3 | `baseline_before_proposal` | 執行提案前既有 `001_invariants.sql`、`002_rls_roles.sql`、`003_aml_cft.sql`，分別核對 `52`、`12`、`10` 筆 `ASSERT-PASS` |
+| 4 | `apply_proposal` | 套用 `database/proposals/M04/003_review_origin.sql` |
+| 5 | `baseline_after_proposal` | 重新執行既有 `001`–`003` 測試，分別核對 `52`、`12`、`10` 筆 `ASSERT-PASS` |
+| 6 | `proposal_contract_tests` | 執行 `database/proposals/M04/003_review_origin_test.sql`，嚴格核對全部 **53 個互異 `RO-*` ID**（49 個 `SELECT` + 4 個 `PERFORM`：`RO-23`～`RO-26`；並明標 `ro23_26_scope = "sql_simulation_only"`） |
+| 7 | `fresh_connection_lineage_and_isolation` | 開啟全新 `READ COMMITTED` 連線並 `SET LOCAL ROLE longhao_m04`，核對兩筆付款各自 referral、精確 6 條邊集合、`case_a3`（深度 `3`→`case_a`）與 `case_b1`（深度 `1`→`case_b`）根案、舊案無來源列、`T2` 及空租戶皆回傳 `0` 列 |
+| 8 | `concurrency_races_c1_c4` | 使用連線層 `isolation_level` 設定並以 `SHOW transaction_isolation` 驗證，於獨立 `app_ro_conc` 實跑 `C1`（雙 `REPEATABLE READ` 拒絕 `25000`）、`C2`（`READ COMMITTED` 反向邊，經獨立觀測連線確認 `pg_locks` + `pg_blocking_pids` 等待 advisory lock 後拋出 `23514`）、`C3`（`READ COMMITTED` 正常鏈，經 advisory lock 等待後保留 3 節點鏈）、`C4`（`READ COMMITTED` vs `SERIALIZABLE` 拒絕 `25000`） |
+
+收據 `receipt.json` 綁定 `candidate_sha`、`checkout_sha`、`scoped_dirty`、三份提案檔 SHA-256、PG16 `server_version_num` 與 `version()`、`run_id`、`run_attempt`、8 階段各自命令／退出碼／時間與 `commands.log` 的 SHA-256。任一階段失敗皆立即記錄錯誤、保存完整 `commands.log` 與失敗收據，並以真實非零退出碼結束。
 
 ## 6. 交付證據與未驗項（`AI_COLLABORATION_GUIDE.md` §0.7）
 
-### 6.1 本機靜態／離線檔案指紋（含前版 `614b5b69` 與本版對照）
+### 6.1 歷史檔案指紋與本版綁定方式
 
 | 版本／候選 SHA | 檔案 | 行數 | `pglast` 頂層敘述數 | SHA-256 |
 | --- | --- | ---: | ---: | --- |
-| 前版（PR #639 審查退修基準 `614b5b6914671b1ca00d24ac2ad37c0ce12f7798`） | `database/proposals/M04/003_review_origin.sql` | 135 | 23 | `6ee394ba0cbadd2e31fbf39db798c003c9d4e02d7bcb3d68198b6ea12b8d57be` |
-| 前版（PR #639 審查退修基準 `614b5b6914671b1ca00d24ac2ad37c0ce12f7798`） | `database/proposals/M04/003_review_origin_test.sql` | 975 | 112（46 assertions） | `2acde991fc0c2a2f27e669b0159fed2e9b777613abec85679114a01fb6a7557c` |
-| 本版（修正 Finding #1 後送審前推送 SHA） | `database/proposals/M04/003_review_origin.sql` | 146 | 23 | `5bccb8e828fe453bae25f2f7d0144ebb270d71934344fa55eff21c7c0cd83554` |
-| 本版（修正 Finding #1 後送審前推送 SHA） | `database/proposals/M04/003_review_origin_test.sql` | 1068 | 138（53 assertions：`RO-01`～`RO-27g`） | `724c9d1184f3b3f73f97861684ffd096da43108d3207d961d4142e07d10254a2` |
+| 前版（PR #639 首輪退修基準 `614b5b6914671b1ca00d24ac2ad37c0ce12f7798`） | `database/proposals/M04/003_review_origin.sql` | 135 | 23 | `6ee394ba0cbadd2e31fbf39db798c003c9d4e02d7bcb3d68198b6ea12b8d57be` |
+| 前版（PR #639 首輪退修基準 `614b5b6914671b1ca00d24ac2ad37c0ce12f7798`） | `database/proposals/M04/003_review_origin_test.sql` | 975 | 112（46 assertions） | `2acde991fc0c2a2f27e669b0159fed2e9b777613abec85679114a01fb6a7557c` |
+| 中間版（修正 Finding #1 `ebe9b5bd7c757d5d0888a6aea29de8133ad763f2`） | `database/proposals/M04/003_review_origin.sql` | 146 | 23 | `5bccb8e828fe453bae25f2f7d0144ebb270d71934344fa55eff21c7c0cd83554` |
+| 中間版（修正 Finding #1 `ebe9b5bd7c757d5d0888a6aea29de8133ad763f2`） | `database/proposals/M04/003_review_origin_test.sql` | 1068 | 138（53 assertions：`RO-01`～`RO-27g`） | `724c9d1184f3b3f73f97861684ffd096da43108d3207d961d4142e07d10254a2` |
+| 中間版（修正 Finding #1 `ebe9b5bd7c757d5d0888a6aea29de8133ad763f2`） | `database/proposals/M04/003_review_origin.md` | 505 | — | `f3e13d3cc3838296c10acbf494eea7a30c1c42bdce45f25a824eca4848aea547` |
+
+本版未變更 `003_review_origin.sql` 與 `003_review_origin_test.sql`（沿用上表 `5bccb8e8...` 與 `724c9d11...`）。為避免取得收據後再編輯 Markdown 改變候選 `HEAD` SHA，**本版最終候選完整 SHA、三份提案檔（含本文件）實測 SHA-256、PG16 版本、`run_id`/`run_attempt` 與 8 階段結果**均由 `.github/workflows/m04-review-origin-pg16.yml` 在執行時寫入 artifact（`m04-review-origin-pg16-<run_id>-<attempt>` 內之 `receipt.json` 與 `commands.log`），並於交接時原件附註於 PR #639 與 `ai-status.sh handoff`。
 
 ### 6.2 驗收對應表
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| **Codex2 PR #639 Finding #1**：`pg_advisory_xact_lock` 無法刷新 `REPEATABLE READ` 快照，導致併發反向邊 `A->B` 與 `B->A` 可雙提交 | `database/proposals/M04/003_review_origin.sql`（`aml.check_review_origin()` 入口拒絕非 `READ COMMITTED` 寫入，拋出 `SQLSTATE '25000'`，對齊 `apps/api/src/modules/aml_cft/postgres_repository.py:73`）；`003_review_origin_test.sql`（Phase 1–3 明示 `BEGIN ISOLATION LEVEL READ COMMITTED;`、新增 Phase 4 `RO-27a`～`RO-27g`）；本文件 §5 Step 6（雙連線回歸 `C1`～`C4`） | `614b5b69`：靜態重現兩個 `REPEATABLE READ` 連線預固定快照後可雙提交 `A->B`、`B->A`；本版：於提案層強制拒絕 `REPEATABLE READ`／`SERIALIZABLE`／`READ UNCOMMITTED` 寫入（`25000`），保留非 `READ COMMITTED` 的 `SELECT` 讀取，並在 `READ COMMITTED` 下由 `pg_advisory_xact_lock` 序列化後取得最新快照擋環 | 本機離線 `pglast.parse_sql` 通過（exit `0`；23／138 敘述，53 assertions，無行內 `--` 註解）；§5 Step 5 SQL（5 敘述）`pglast.parse_sql` 通過；§5 Step 6 Python 雙連線腳本 `ast.parse` 通過 | **未實跑 PG16**：`RO-27a`～`RO-27g` 與雙連線回歸 `C1`～`C4`（含 `REPEATABLE READ`、`READ COMMITTED` 反向邊、`READ COMMITTED` 正常鏈、混層級 `READ COMMITTED` vs `SERIALIZABLE`）待授權 hosted 拋棄式 PG16 實跑確認 |
-| **Codex2 PR #639 Finding #2**：PG16 未實跑；`ci.yml:439` 與 `database/tools/verify_database.py:311` 未執行本提案；新連線需核對每筆付款父鏈而非僅看總數；`RO-23`～`RO-26` 屬 SQL 模擬 | 本文件 §3（明標 `RO-23`～`RO-26` 為 SQL 層模擬，非正式 repository 獨立稽核）；§5 Step 5（以第二個 `psql` 連線逐筆核對 `pay_ro_a`、`pay_ro_b` 父鏈／根、精確 6 條邊集合、舊案未知與 `T2`／空租戶隔離）；§5 Step 6（`C1`～`C4`） | `614b5b69`：§5 Step 5 僅查計數無法辨識兩鏈互換，且全段 PG16 為 `NOT RUN`；本版：已將 Step 5 升級為精確邊集合與遞迴根案比對（不符即 `RAISE EXCEPTION`），並備妥 Step 6 雙連線回歸，但**仍受 VM 禁啟 DB 及 `write_scopes` 不含 `ci.yml`／`verify_database.py` 限制** | 本機離線檢查見 §6.3；**無 hosted PG16 run/log** | **BLOCKER（待 Supervisor／Codex 協調）**：一般 CI 不執行提案且不能代替本項；須於授權 hosted 拋棄式 PG16 依 §5 Steps 1–6 實跑本版推送 SHA 並附命令、退出碼與 run/log 後再交 `Codex2` 審查 |
-| ODay 雙案循環缺陷（`A->B`、`B->A` 均成功）與多節點／多列／歷史反指循環 | `database/proposals/M04/003_review_origin.sql`（`AFTER INSERT` + `WITH RECURSIVE`）；`003_review_origin_test.sql`（`RO-06`～`RO-11`） | 原 blob `85c0aab36b` 僅有 1 節點 `CHECK`；`614b5b69` 與本版均補齊遞迴祖先檢查與 `AFTER INSERT` 多列可見性 | `pglast.parse_sql` 通過（exit `0`） | **未實跑 PG16**：須於 hosted PG16 實跑 §5 確認 |
-| 明示根案 vs 未知歷史、同票雙付款與多層複核、跨租戶／申辦／客戶、未綁定舊案 | `003_review_origin.sql`（`PRIMARY KEY`、雙複合 FK、NULL vs 缺列）；`003_review_origin_test.sql`（`RO-01`～`RO-05`、`RO-12`～`RO-15`） | 沿用 `m04-proposal.patch` 欄位與三態語義；保留 `child.application_id IS NOT NULL` 與 `parent_customer_id` 防禦檢查 | `pglast.parse_sql` 通過（exit `0`） | **未實跑 PG16**：須於 hosted PG16 實跑與 Step 5 新連線逐鏈核對 |
-| 不可變、FORCE RLS、最小權限、SQL 層回滾／重送模擬 | `003_review_origin.sql`（`FORCE RLS`、`guard_row`、`no_truncate`、`REVOKE/GRANT`）；`003_review_origin_test.sql`（`RO-16`～`RO-26`；另補齊 `RO-17a` 前還原 `app.tenant_id` 至 `T1`） | 保留 `no_truncate` 與函式 `REVOKE/GRANT`；修正 `RO-17a` 前租戶 GUC 遺留空字串問題；明確標記 `RO-23`～`RO-26` 為手寫稽核列並最終 `ROLLBACK` 之 SQL 模擬 | `pglast.parse_sql` 通過（exit `0`） | **未實跑 PG16**；正式 repository `_audit_failure` 獨立稽核及跨程序重啟驗證留待 `#636`／`UX5-REFUND` |
-| 提案與正式 migration 區別、steward 編號（`0011`）與接回順序 | 本文件 §2–§5 | 文件核對不適用舊版重現 | `scripts/validate_docs.py` 等離線檢查（見 §6.3） | `#636`（`m04-scope`＋`m04-projection`）、`UX5-REFUND`（HTTP 409/200、重啟持久化、併發、真實通路與帳務勾稽）不在本卡範圍，均**未完成／未驗** |
+| **Codex2 PR #639 Finding #1**：`pg_advisory_xact_lock` 無法刷新 `REPEATABLE READ` 快照，併發反向邊 `A->B` 與 `B->A` 可雙提交 | `database/proposals/M04/003_review_origin.sql`（`aml.check_review_origin()` 入口拒絕非 `READ COMMITTED` 寫入，拋出 `SQLSTATE '25000'`，對齊 `apps/api/src/modules/aml_cft/postgres_repository.py:73`）；`003_review_origin_test.sql`（Phase 1–3 `READ COMMITTED`、Phase 4 `RO-27a`～`RO-27g`）；`tools/m04-review-origin-pg16/run.py` `concurrency_races_c1_c4`（`C1`～`C4`） | `614b5b69`：靜態重現雙 `REPEATABLE READ` 可雙提交；`ebe9b5bd` 起強制拒絕非 `READ COMMITTED` 寫入並保留 `SELECT`；本版收斂為受版本控制 runner 與 `pg_locks`/`pg_blocking_pids` 等待觀測 | 本機離線 `test_runner.py` 與 `pglast` 通過；同候選 hosted PG16 `receipt.json`／`commands.log` 於推送後由 `.github/workflows/m04-review-origin-pg16.yml` 產出並附於 PR #639 | 正式 `postgres_repository.py` 整合路徑與重啟驗證留原 `#636`／`UX5-REFUND` |
+| **Codex2 PR #639 Finding #2**：PG16 未實跑；`ci.yml:439` 與 `verify_database.py:311` 未執行提案；新連線需核對每筆付款父鏈；`RO-23`～`RO-26` 屬 SQL 模擬 | `tools/m04-review-origin-pg16/run.py`（8 階段正式入口＋`verify` 收據核驗）；`tools/m04-review-origin-pg16/test_runner.py`（錯版／缺階段／混輪／缺 `PERFORM` 斷言／缺 log／失敗退出碼回歸）；`.github/workflows/m04-review-origin-pg16.yml`（專用同庫拋棄式 `postgres:16` PR 工作流）；本文件 §3（明標 `RO-23`～`RO-26` 僅 SQL 模擬） | `614b5b69`：無正式 runner 且 Step 5 僅查總數；`ebe9b5bd`：備妥內嵌腳本但未在 hosted PG16 實跑；本版：單一正式 runner、專用工作流、完整收據與負向回歸，推送後直接以同候選 SHA 實跑 hosted PG16 | 本機離線測試見 §6.3；hosted PG16 run URL、artifact 與 `run.py verify` 結果於 PR #639 交接時附原件 | **不改變共用 `ci.yml` 與 `verify_database.py`**；`RO-23`～`RO-26` 維持 SQL 模擬標示，正式 `_audit_failure` 與重啟仍留原卡 |
+| ODay 雙案循環缺陷（`A->B`、`B->A` 均成功）與多節點／多列／歷史反指循環 | `database/proposals/M04/003_review_origin.sql`（`AFTER INSERT` + `WITH RECURSIVE`）；`003_review_origin_test.sql`（`RO-06`～`RO-11`） | 原 blob `85c0aab36b` 僅有 1 節點 `CHECK`；現行提案補齊遞迴祖先檢查與多列可見性 | 由同候選 hosted PG16 `proposal_contract_tests`（53 項）實跑驗證 | 已納入 hosted PG16 正式入口 |
+| 明示根案 vs 未知歷史、同票雙付款與多層複核、跨租戶／申辦／客戶、未綁定舊案 | `003_review_origin.sql`；`003_review_origin_test.sql`（`RO-01`～`RO-05`、`RO-12`～`RO-15`）；`run.py` `fresh_connection_lineage_and_isolation` | 沿用 `m04-projection.patch` 欄位與三態語義；新連線精確核對兩筆付款父鏈、根案與 6 條邊集合 | 由同候選 hosted PG16 `fresh_connection_lineage_and_isolation` 實跑驗證 | `#636` 投影接線另待正式卡 |
+| 不可變、FORCE RLS、最小權限、SQL 層回滾／重送模擬 | `003_review_origin.sql`（`FORCE RLS`、`guard_row`、`no_truncate`、`REVOKE/GRANT`）；`003_review_origin_test.sql`（`RO-16`～`RO-26`） | 保留 `no_truncate` 與最小授權；明標 `RO-23`～`RO-26` 為手寫稽核列 SQL 模擬 | 由同候選 hosted PG16 `proposal_contract_tests`（含 4 個 `PERFORM` 斷言）實跑驗證 | 正式 repository `_audit_failure` 與重啟留原 `#636`／`UX5-REFUND` |
+| 提案與正式 migration 區別、steward 編號（`0011`）與接回順序 | 本文件 §2–§5 | 文件核對不適用舊版重現 | `scripts/validate_docs.py` 與 `test_runner.py` 靜態契約核對 | `#636`、`UX5-REFUND` 均**未完成／未驗** |
 
-### 6.3 本機離線檢查結果
+### 6.3 本機離線檢查範圍（執行於推送候選前）
 
-- `pglast.parse_sql` + 行內 `--` 註解檢查（`/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python`）：exit `0` — `003_review_origin.sql` 23 敘述、`003_review_origin_test.sql` 138 敘述（53 assertions：`RO-01`～`RO-27g`、`select_asserts=49` + `perform_asserts=4`），兩檔皆 `inline_comments=0`。
-- §5 Step 5 新連線 SQL `pglast.parse_sql`：exit `0` — 5 頂層敘述通過。
-- §5 Step 6 雙連線併發 Python 腳本 `ast.parse`：exit `0` — 語法通過。
-- `git diff --check`：exit `0`。
-- `scripts/validate_docs.py`：exit `0` — `PASS documentation: 14 parallel modules, 295 API operations traced, 244 acceptance cases, 182 trace rows; implementation UAT status remains separately recorded`。
-- `scripts/validate_contracts.py`：exit `0` — `status=passed`（14 modules, 295 operations, 555 schemas, 74 event contracts, 537 positive / 553 negative schema cases）。
-- `scripts/validate_sql.py`：exit `0` — `PASS SQL syntax: 14 files, 2819 top-level statements; runtime/RLS not implied`（注意：此腳本只掃描 `migrations/`、`seeds/`、`tests/`，**未**涵蓋 `proposals/`）。
-- 個別檔案衛生掃描（副檔名與常見私鑰／token pattern）：exit `0` — `PASS scoped hygiene: 3 files clean`（工作樹另存在非本卡之既有未追蹤符號連結 `apps/admin/node_modules`，未更動，故 `scripts/check_public_repository.py` 在 `614b5b69` 曾為該既有 symlink 回報 exit `1`）。
-- **Hosted PG16 / CI**：本版尚未送審（`blocker` 等待授權 hosted 拋棄式 PG16 實跑 §5 Steps 1–6）。
+- `tools/m04-review-origin-pg16/test_runner.py`（`unittest` 與 `pytest`）：驗證有效收據、錯版 SHA、提案檔指紋竄改、PG15/17/18 拒絕、非空庫拒絕、混輪 `run_id`/`run_attempt`/`candidate_sha`、缺／重複／亂序／失敗階段、基線計數錯誤、缺少 4 個 `PERFORM` 斷言、新連線換鏈／洩漏、C1–C4 缺 advisory lock 等待或錯誤 SQLSTATE、缺／空／竄改／穿越 `commands.log`、真實非零失敗退出碼傳遞及靜態契約一致性（不啟用 DB）。
+- YAML 解析 `.github/workflows/m04-review-origin-pg16.yml` 與 `pglast.parse_sql` 檢查提案 SQL 與 `run.py` SQL 字面值。
+- `scripts/validate_docs.py`、`scripts/validate_contracts.py`、`scripts/validate_sql.py`（註：`validate_sql.py` 未掃描 `proposals/`）、`git diff --check` 與 6 檔範圍衛生掃描（工作樹另存在非本卡既有未追蹤 symlink `apps/admin/node_modules`，未更動）。
+- 實際命令退出碼、hosted PG16 run ID／attempt／artifact 與 `run.py verify` 輸出均附於 PR #639 交接留言，避免事後改檔使候選 SHA 偏移。
 
-### 6.4 明確列為未驗與阻塞的項目
+### 6.4 明確保留於原交付線的未驗項
 
-1. **PG16 實際執行與 Finding #2 阻塞（NOT RUN — BLOCKED）**：本 VM 依 `AI_COLLABORATION_GUIDE.md` 禁止啟動本機資料庫／`pgserver`／`docker compose`；`.github/workflows/ci.yml:439` 與 `database/tools/verify_database.py:311` 不執行 `database/proposals/` 且不在本卡 `write_scopes`，故一般 PR CI 無法代替本項。本卡暫記 `blocker` 等待 `Codex`／Supervisor 協調授權 hosted 拋棄式 PG16 環境，針對本版推送 SHA 實跑 §5 Steps 1–6（含正式遷移、seed、提案前後 `001`–`003`、提案測試 53 assertions、新連線逐付款父鏈／根／未知／隔離核對，以及 `C1`～`C4` 雙連線併發回歸），附完整命令、退出碼、PG16 版本及 run/log 後再送回 `Codex2` 審查。
-2. **併發雙連線競爭 `C1`～`C4`（NOT RUN）**：§5 Step 6 已備妥完整腳本並通過 `ast.parse`，待上述 hosted PG16 實跑。
-3. **跨程序資料庫重啟、`#636` 投影接線與正式 `_audit_failure` 獨立稽核（NOT RUN）**：屬 `#636` 與 Data Steward 接入正式 `0011` migration 後的驗收範圍。
-4. **`UX5-REFUND` HTTP 雙付款、出款防重複、真實通路與帳務勾稽（NOT RUN）**：屬原 `UX5-REFUND` 卡範圍。
+1. **跨程序資料庫重啟、`#636` 投影接線與正式 `_audit_failure` 獨立稽核（NOT RUN）**：屬 `#636`（`UX5-AML-REFUND-PAYMENT-ELIGIBILITY-20261227`）與 Data Steward 接入正式 `0011` migration 後的驗收範圍。
+2. **`UX5-REFUND` HTTP 雙付款、出款防重複、真實通路與帳務勾稽（NOT RUN）**：屬原 `UX5-REFUND` 卡範圍。
+3. **共用 CI 納入正式 migration**：本卡僅建立提案專用工作流 `.github/workflows/m04-review-origin-pg16.yml`，未修改 `.github/workflows/ci.yml` 或 `database/tools/verify_database.py`；正式升格須由 Data Steward 依 §4.2 執行。
