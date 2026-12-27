@@ -9,17 +9,21 @@ failure, never a skip.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import fields, replace
 from datetime import timedelta
+import json
 import multiprocessing
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Barrier
+import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID, uuid4, uuid5
 
 import psycopg
@@ -36,12 +40,14 @@ from modules.publication.domain import (
     ActorContext, ConflictError, DependencyUnavailableError, ForbiddenError, NotFoundError, StaleVersionError, canonical_hash,
 )
 from modules.publication.ports import (
-    AudienceCandidate, FakeContentAssetStore, FakeEvidenceStore, FrozenAudience, SignedBundle,
+    AudienceCandidate, FakeContentAssetStore, FakeEvidenceStore, FrozenAudience, LOOKUP_ACCEPTED,
+    LOOKUP_CONFIRMED_NOT_SENT, LOOKUP_UNAVAILABLE, LookupUnavailableError, SignedBundle,
 )
 from modules.publication.postgres_repository import (
     PostgresPublicationRepository, PublicationNotPersistable, PublicationPersistenceUnavailable,
 )
 from modules.publication.repository import InMemoryRepository
+from modules.publication.send_journal import SendJournal
 from modules.publication.service import PublicationService
 from workers.tasks.publication.consumer import M08EventConsumer
 from workers.tasks.publication.tasks import LocalEventBus, OutboxPublisher, PublicationWorker
@@ -213,8 +219,20 @@ class _Entitlements:
         return tuple(AudienceCandidate(*row[:4], row[4] == "active", f"{row[4]}_entitlement", "synthetic:1") for row in rows)
 
 
-def _repository(dsn, tenant=TENANT):
-    return PostgresPublicationRepository(dsn, tenant, receipt_retention=timedelta(days=7))
+_UNSET_JOURNAL = object()
+
+
+def _repository(dsn, tenant=TENANT, *, send_journal_path=_UNSET_JOURNAL, send_journal=None):
+    if send_journal is not None:
+        return PostgresPublicationRepository(
+            dsn, tenant, receipt_retention=timedelta(days=7), send_journal=send_journal,
+        )
+    if send_journal_path is _UNSET_JOURNAL:
+        env_path = os.environ.get("M08_TEST_SEND_JOURNAL_FILE")
+        send_journal_path = Path(env_path) if env_path else None
+    return PostgresPublicationRepository(
+        dsn, tenant, receipt_retention=timedelta(days=7), send_journal_path=send_journal_path,
+    )
 
 
 def _app(dsn, tenant=TENANT, *, audience=None):
@@ -321,13 +339,23 @@ def cluster():
 
 
 @pytest.fixture
-def pg(cluster):
+def pg(cluster, tmp_path, monkeypatch):
+    send_journal_path = tmp_path / "publication-send-journal.sqlite3"
+    SendJournal.provision(send_journal_path)
+    monkeypatch.setenv("M08_TEST_SEND_JOURNAL_FILE", str(send_journal_path))
     uri, template = cluster
     name = "m08_" + uuid4().hex
     with psycopg.connect(uri, dbname="template1", autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(name), sql.Identifier(template)))
     with psycopg.connect(uri, dbname=name, autocommit=True) as db:
-        yield SimpleNamespace(db=db, dsn=make_conninfo(uri, user="fixture_m08", dbname=name), admin_dsn=make_conninfo(uri, dbname=name))
+        yield SimpleNamespace(
+            db=db,
+            dsn=make_conninfo(uri, user="fixture_m08", dbname=name),
+            admin_dsn=make_conninfo(uri, dbname=name),
+            admin_uri=uri,
+            db_name=name,
+            send_journal_path=send_journal_path,
+        )
 
 
 def _counts(pg):
@@ -506,8 +534,12 @@ def test_outbox_lease_retry_and_publish_state_survive_restart(pg):
     assert (event.status, event.attempt_count, event.last_error_code) == ("retry", 1, "local_bus_timeout")
     assert event.next_attempt_at == NOW + timedelta(seconds=2)
     bus.failure_mode = None
+    # The delayed original receipt is now visible; recovery completes via lookup without resending.
+    bus.envelopes[event.event_id] = event.envelope()
+    bus.publish = Mock(wraps=bus.publish)
     for expected in (1, 0):
         assert OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("outbox-2").processed == expected
+    bus.publish.assert_not_called()
     (envelope,) = bus.envelopes.values()
     assert envelope == event.envelope() and envelope["payload"]["publication_id"] == item.publication.id
     assert envelope["causation_id"] == item.event["event_id"]
@@ -914,3 +946,241 @@ def test_snapshot_does_not_mix_commits_between_tables(pg, monkeypatch):
     monkeypatch.setattr(psycopg.Connection, "execute", interleave)
     before, after = app.repository.snapshot(), app.repository.snapshot()
     assert done and [(s.publications[TENANT, item.publication.id].version, len(s.outbox)) for s in (before, after)] == [(1, 1), (2, 2)]
+
+
+# ---- out-of-band send journal, restore and cross-process PG16 ----------
+
+
+class _SharedFileBroker:
+    """SQLite-backed synthetic event bus shared across OS processes."""
+
+    is_fake = True
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @classmethod
+    def create(cls, path: Path) -> "_SharedFileBroker":
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE envelopes (event_id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+            db.execute("CREATE TABLE calls (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, event_id TEXT NOT NULL)")
+        return cls(path)
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+        db.execute("PRAGMA busy_timeout=5000")
+        return closing(db)
+
+    def publish(self, envelope: dict) -> str:
+        event_id = envelope["event_id"]
+        body = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO calls (kind, event_id) VALUES ('publish', ?)", (event_id,))
+            existing = db.execute("SELECT body FROM envelopes WHERE event_id=?", (event_id,)).fetchone()
+            if existing is not None and existing[0] != body:
+                db.execute("COMMIT")
+                return "rejected"
+            db.execute("INSERT INTO envelopes (event_id, body) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING", (event_id, body))
+            db.execute("COMMIT")
+        return "accepted"
+
+    def lookup(self, event_id: str) -> str:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO calls (kind, event_id) VALUES ('lookup', ?)", (event_id,))
+            row = db.execute("SELECT body FROM envelopes WHERE event_id=?", (event_id,)).fetchone()
+            db.execute("COMMIT")
+        return LOOKUP_ACCEPTED if row is not None else "not_found"
+
+    def counts(self) -> tuple[int, int]:
+        with self._connect() as db:
+            pub = db.execute("SELECT count(*) FROM calls WHERE kind='publish'").fetchone()[0]
+            lkp = db.execute("SELECT count(*) FROM calls WHERE kind='lookup'").fetchone()[0]
+        return pub, lkp
+
+
+def _pg_concurrent_outbox_worker(dsn: str, journal_path: str, broker_path: str, ready_dir: str, worker_id: str):
+    Path(ready_dir, f"{worker_id}.ready").write_text(str(os.getpid()), encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while len(list(Path(ready_dir).glob("*.ready"))) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    repo = PostgresPublicationRepository(dsn, TENANT, receipt_retention=timedelta(days=7), send_journal_path=Path(journal_path))
+    broker = _SharedFileBroker(Path(broker_path))
+    clock = FixedClock()
+    first = OutboxPublisher(repo, broker, clock=clock).run_once(worker_id)
+    return os.getpid(), (first.processed, first.retried, first.dead_lettered, first.lease_lost)
+
+
+def _clone_pg_database(admin_uri: str, source_db: str, target_db: str) -> None:
+    with psycopg.connect(admin_uri, dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=%s AND pid <> pg_backend_pid()"), (source_db,))
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(target_db), sql.Identifier(source_db)))
+
+
+def test_pg16_outbox_takeover_and_timeout_lookup_first_and_confirmed_resend(pg):
+    # (a) In-flight lease takeover only looks up original.
+    app = _app(pg.dsn)
+    item = _publish(pg.db, app)
+    (event,) = app.repository.snapshot().outbox.values()
+    bus = Mock(spec=LocalEventBus)
+    bus.lookup.side_effect = ["not_found", LOOKUP_ACCEPTED]
+    rival = OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock)
+
+    def delayed_publish(envelope):
+        bus.publish.side_effect = None
+        bus.publish.return_value = "accepted"
+        app.clock.advance(31)
+        rival.run_once("rival")
+        return "accepted"
+
+    bus.publish.side_effect = delayed_publish
+    assert OutboxPublisher(app.repository, bus, clock=app.clock).run_once("slow").lease_lost == 1
+    assert bus.publish.call_count == 1
+    app.clock.advance(2)
+    assert rival.run_once("later").processed == 1
+    assert bus.publish.call_count == 1 and bus.lookup.call_count == 2
+
+    # (b) Timeout + authoritative confirmed_not_sent resends exactly once.
+    item2 = _publish(pg.db, app)
+    bus2 = LocalEventBus()
+    bus2.publish = Mock(wraps=bus2.publish)
+    bus2.lookup = Mock(wraps=bus2.lookup)
+    bus2.failure_mode = "timeout"
+    (event2,) = [e for e in app.repository.snapshot().outbox.values() if e.aggregate_id == item2.publication.id]
+    assert OutboxPublisher(_repository(pg.dsn), bus2, clock=app.clock).run_once("t1").retried == 1
+    app.clock.advance(10)
+    bus2.failure_mode = None
+    bus2.lookup_mode = "confirmed_not_sent"
+    assert OutboxPublisher(_repository(pg.dsn), bus2, clock=app.clock).run_once("t2").processed == 1
+    assert (bus2.publish.call_count, bus2.lookup.call_count) == (2, 1)
+    assert app.repository.snapshot().outbox[(TENANT, event2.event_id)].status == "published"
+
+    # (c) Timeout + lookup unavailable stops resending immediately (dead_letter).
+    item3 = _publish(pg.db, app)
+    bus3 = LocalEventBus()
+    bus3.publish = Mock(wraps=bus3.publish)
+    bus3.failure_mode = "timeout"
+    (event3,) = [e for e in app.repository.snapshot().outbox.values() if e.aggregate_id == item3.publication.id]
+    assert OutboxPublisher(_repository(pg.dsn), bus3, clock=app.clock).run_once("u1").retried == 1
+    app.clock.advance(10)
+    bus3.lookup_mode = "unavailable"
+    assert OutboxPublisher(_repository(pg.dsn), bus3, clock=app.clock).run_once("u2").dead_lettered == 1
+    stored3 = app.repository.snapshot().outbox[(TENANT, event3.event_id)]
+    assert (stored3.status, stored3.last_error_code) == ("dead_letter", "lookup_unavailable")
+    assert bus3.publish.call_count == 1
+
+
+def test_pg16_outbox_restore_outside_journal_and_rebuilt_event_id_send_once(pg):
+    app = _app(pg.dsn)
+    series = create_series(app.service, ANALYST_CONTEXT, "series:pg-restore").data
+    version, (sig_event,) = _draft(pg.db, app, series["id"], 1)
+
+    # Backup A: before signature event is consumed (rebuilding will generate a new event_id).
+    pre_sig_db = "m08_presig_" + uuid4().hex
+    _clone_pg_database(pg.admin_uri, pg.db_name, pre_sig_db)
+
+    assert app.consumer.consume(sig_event).status == "applied"
+    assert app.worker.run_once("pub-1").processed == 1
+
+    # Backup B: publication and outbox row exist, but OutboxPublisher has not sent yet.
+    pre_send_db = "m08_presend_" + uuid4().hex
+    _clone_pg_database(pg.admin_uri, pg.db_name, pre_send_db)
+
+    broker = Mock(wraps=LocalEventBus())
+    assert OutboxPublisher(_repository(pg.dsn), broker, clock=app.clock).run_once("send-1").processed == 1
+    assert (broker.publish.call_count, broker.lookup.call_count) == (1, 0)
+
+    # Restore B (same external send journal file): queries original and never republishes.
+    pre_send_dsn = make_conninfo(pg.admin_uri, user="fixture_m08", dbname=pre_send_db)
+    restored_b_repo = _repository(pre_send_dsn, send_journal_path=pg.send_journal_path)
+    (original_event,) = restored_b_repo.snapshot().outbox.values()
+    assert OutboxPublisher(restored_b_repo, broker, clock=app.clock).run_once("send-restored").processed == 1
+    assert (broker.publish.call_count, broker.lookup.call_count) == (1, 1)
+    assert broker.lookup.call_args.args == (original_event.event_id,)
+
+    # Restore A (same external send journal file): re-consuming builds new publication_id + event_id.
+    pre_sig_dsn = make_conninfo(pg.admin_uri, user="fixture_m08", dbname=pre_sig_db)
+    pre_sig_admin = make_conninfo(pg.admin_uri, dbname=pre_sig_db)
+    with psycopg.connect(pre_sig_admin, autocommit=True):
+        restored_a = _app(pre_sig_dsn)
+        assert restored_a.consumer.consume(sig_event).status == "applied"
+        assert restored_a.worker.run_once("pub-2").processed == 1
+        (rebuilt_event,) = restored_a.repository.snapshot().outbox.values()
+        assert rebuilt_event.event_id != original_event.event_id
+        res = OutboxPublisher(restored_a.repository, broker, clock=restored_a.clock).run_once("send-rebuilt")
+        assert (res.processed, res.dead_lettered, broker.publish.call_count) == (0, 1, 1)
+        stored = restored_a.repository.snapshot().outbox[(TENANT, rebuilt_event.event_id)]
+        assert (stored.status, stored.last_error_code) == ("dead_letter", "send_journal_action_conflict")
+
+
+def test_pg16_outbox_missing_corrupt_or_unconfigured_journal_stops_sending_without_blocking_withdrawal(pg, tmp_path):
+    app = _app(pg.dsn)
+    item = _publish(pg.db, app)
+    bus = Mock(wraps=LocalEventBus())
+    assert OutboxPublisher(app.repository, bus, clock=app.clock).run_once("initial").processed == 1
+
+    # (a) Unconfigured repository: withdrawal persists, outbox halts with send_journal_not_configured.
+    unconfigured = _repository(pg.dsn, send_journal_path=None)
+    unconfigured_svc = PublicationService(
+        unconfigured, _Assets(pg.dsn), FakeEvidenceStore(), _Bundles(pg.dsn, None), _Entitlements(pg.dsn), clock=app.clock,
+    )
+    unconfigured_svc.evidence.add(TENANT, EVIDENCE_WITHDRAW)
+    wd = unconfigured_svc.withdraw_publication(
+        SUPERVISOR, item.publication.id, _withdraw_body(), expected_version=1, idempotency_key="wd:unconfigured",
+    )
+    assert wd.data["state"] == "withdrawn"
+    assert OutboxPublisher(unconfigured, bus, clock=app.clock).run_once("no-journal").dead_lettered == 1
+    wd_event, = [e for e in unconfigured.snapshot().outbox.values() if e.event_type == "publication.withdrawn"]
+    assert (wd_event.status, wd_event.last_error_code) == ("dead_letter", "send_journal_not_configured")
+    assert bus.publish.call_count == 1
+
+    # (b) Dropped m08_started table on physical journal file.
+    item2 = _publish(pg.db, app)
+    with closing(sqlite3.connect(pg.send_journal_path, isolation_level=None)) as db:
+        db.execute("DROP TABLE m08_started")
+    ev2, = [e for e in app.repository.snapshot().outbox.values() if e.aggregate_id == item2.publication.id]
+    assert OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("dropped").dead_lettered == 1
+    st2 = app.repository.snapshot().outbox[(TENANT, ev2.event_id)]
+    assert (st2.status, st2.last_error_code) == ("dead_letter", "send_journal_table_missing")
+    assert bus.publish.call_count == 1
+
+    # (c) Missing physical journal file.
+    missing_repo = _repository(pg.dsn, send_journal_path=tmp_path / "missing-journal.sqlite3")
+    with pg.db.transaction():
+        pg.db.execute("UPDATE core.outbox SET status='pending', lease_owner=NULL, lease_until=NULL WHERE event_id=%s", (ev2.event_id,))
+    assert OutboxPublisher(missing_repo, bus, clock=app.clock).run_once("missing").dead_lettered == 1
+    assert missing_repo.snapshot().outbox[(TENANT, ev2.event_id)].last_error_code == "send_journal_missing"
+    assert bus.publish.call_count == 1
+
+    # (d) Corrupted physical journal file.
+    corrupt_path = tmp_path / "corrupt-journal.sqlite3"
+    corrupt_path.write_bytes(b"not a valid sqlite database file")
+    corrupt_repo = _repository(pg.dsn, send_journal_path=corrupt_path)
+    with pg.db.transaction():
+        pg.db.execute("UPDATE core.outbox SET status='pending', lease_owner=NULL, lease_until=NULL WHERE event_id=%s", (ev2.event_id,))
+    assert OutboxPublisher(corrupt_repo, bus, clock=app.clock).run_once("corrupt").dead_lettered == 1
+    assert corrupt_repo.snapshot().outbox[(TENANT, ev2.event_id)].last_error_code == "send_journal_corrupted"
+    assert bus.publish.call_count == 1
+
+
+def test_pg16_cross_process_concurrent_outbox_workers_publish_once(pg, tmp_path):
+    app = _app(pg.dsn)
+    _publish(pg.db, app)
+    broker_path = tmp_path / "shared-broker.sqlite3"
+    broker = _SharedFileBroker.create(broker_path)
+    ready_dir = tmp_path / "barrier"
+    ready_dir.mkdir()
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+        f1 = pool.submit(_pg_concurrent_outbox_worker, pg.dsn, str(pg.send_journal_path), str(broker_path), str(ready_dir), "w1")
+        f2 = pool.submit(_pg_concurrent_outbox_worker, pg.dsn, str(pg.send_journal_path), str(broker_path), str(ready_dir), "w2")
+        pid1, res1 = f1.result(timeout=30)
+        pid2, res2 = f2.result(timeout=30)
+    assert len({pid1, pid2, os.getpid()}) == 3
+    pub_calls, _ = broker.counts()
+    assert pub_calls == 1
+    assert res1[0] + res2[0] == 1
+    (stored,) = _repository(pg.dsn).snapshot().outbox.values()
+    assert stored.status == "published"

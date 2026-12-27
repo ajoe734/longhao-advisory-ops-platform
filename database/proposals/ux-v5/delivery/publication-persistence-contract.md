@@ -15,10 +15,20 @@
 ## 建構與接線
 
 ```python
-PostgresPublicationRepository(dsn, tenant_id, receipt_retention=receipt_retention)
+PostgresPublicationRepository(
+    dsn,
+    tenant_id,
+    receipt_retention=receipt_retention,
+    send_journal_path=journal_file,  # 或傳入已建立的持久 SendJournal 實例
+)
 ```
 
 - 一個實例只綁定一個租戶。`PublicationService`、router、`M08EventConsumer`、`PublicationWorker` 與 `OutboxPublisher` 都沿用原介面，同一租戶的元件注入同一組設定即可。
+- `send_journal_path` 必須指向**位於 PostgreSQL 備份與還原範圍之外**的持久 SQLite WAL 檔案，由新部署在首次使用前明確呼叫 `SendJournal.provision(path)` 建立（`0o600`，已存在或空檔一律拒絕）。worker 與服務絕不自動建檔或補建缺表。
+- `M08Host.validate()` 強制要求 `PostgresPublicationRepository` 綁定持久版 `SendJournal`（`is_fake is False`），拒絕未配置或合成記憶體版。
+- 未傳入 `send_journal_path` / `send_journal` 的 repository 仍可寫入已簽發布或緊急撤回，但 `PublicationService._emit` 會標記 `send_journal_not_configured`，`OutboxPublisher` 拒絕外送並轉 `dead_letter`。
+- 本卡（UX5-DELIVERY-DEV-19）**未修改**任何既有 migration 或 `core.outbox` schema。若未來需要將 `SendJournal` 的 `action_slot`、`journal_id` 或查原證據欄位投影至 PostgreSQL 以供營運查詢，須由 API / Data steward 核定新欄位並走正式 migration 提案，不在本卡自行擴大範圍。
+- **雙重倒退限制**：若 PostgreSQL 與 `SendJournal` 同時回退到表面一致的較早時間點，本機無法自動偵測已送事實；必須先停用全部 `OutboxPublisher` 並以獨立 broker 紀錄人工對帳，詳見 `workers/tasks/publication/RUNBOOK.md`。
 - DSN、租戶與收據保留期間由受信啟動端提供，不可取自 HTTP 請求。測試使用的七天不是營運政策。
 - 登入帳號須可切換至 `longhao_m08`，且不得為 superuser、具 BYPASSRLS、可建庫或建角色、擁有資料表或資料庫。每次連線都會重驗角色、表權限與強制 RLS。
 - 身分權威須先在 `core.actor` 建好同租戶的操作者與服務 actor，包含 `PublicationService._WORKER_ACTOR_ID`。M08 沒有建立身分的權限，缺少時稽核無法寫入，整筆交易會失敗。
@@ -59,6 +69,7 @@ PostgresPublicationRepository(dsn, tenant_id, receipt_retention=receipt_retentio
 | `outbox_idempotency_conflict` | 409 | 另一位操作者已用過同一個鍵。`core.outbox` 對每個 producer 限制鍵唯一，服務則只要求同一操作者內唯一。換一個新鍵即可。 |
 | `tenant_scope_mismatch` | 403 | 嘗試對綁定租戶以外的資料寫入，含稽核。 |
 | `publication_state_not_persistable` | 500 | 資料庫列與領域狀態無法無損互轉。 |
+| `send_journal_*`（worker outbox） | `retry` / `dead_letter` | `SendJournal` 未配置、遺失、缺表、損毀、鎖定、不可用、未登記、信封不符、與 DB/broker 矛盾或同業務版本槽位衝突；詳見 `workers/tasks/publication/RUNBOOK.md`。 |
 
 ## 接回前尚須完成
 

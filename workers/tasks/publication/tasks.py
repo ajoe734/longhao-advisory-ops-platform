@@ -2,17 +2,40 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
-from modules.publication.domain import ActorContext, ConflictError, ForbiddenError, NotFoundError, OutboxEvent, new_id, utc_now
+from modules.publication.domain import (
+    ActorContext,
+    ConflictError,
+    DependencyUnavailableError,
+    ForbiddenError,
+    NotFoundError,
+    OutboxEvent,
+    new_id,
+    utc_now,
+)
+from modules.publication.ports import (
+    EventLookupResult,
+    EventPublisherPort,
+    LOOKUP_ACCEPTED,
+    LOOKUP_CONFIRMED_NOT_SENT,
+    LOOKUP_UNAVAILABLE,
+    LOOKUP_UNCONFIRMED,
+    LookupUnavailableError,
+)
 from modules.publication.repository import InMemoryRepository, StoreState
+from modules.publication.send_journal import SendJournalError
 from modules.publication.service import PublicationService, PublishOutcome
 
 
 _LEASE_LOST = "worker_lease_lost"
+_PUBLISHER_UNKNOWN = "publisher_unknown"
+_PRESERVED_UNCONFIRMED_ERRORS = frozenset({"publisher_not_accepted", "local_bus_timeout"})
 
 
 class RetryableTaskError(Exception):
+    """A transport timeout does not establish that the event was unsent."""
+
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
@@ -24,14 +47,6 @@ class UnknownExternalResult(Exception):
         self.provider_ref = provider_ref
 
 
-class EventPublisherPort(Protocol):
-    is_fake: bool
-
-    def publish(self, envelope: dict[str, Any]) -> str: ...
-
-    def lookup(self, event_id: str) -> str: ...
-
-
 class LocalEventBus:
     """Local adapter; records synthetic envelopes and never reaches a network."""
 
@@ -40,17 +55,31 @@ class LocalEventBus:
     def __init__(self) -> None:
         self.envelopes: dict[str, dict[str, Any]] = {}
         self.failure_mode: str | None = None
+        self.lookup_mode: str | None = None
 
     def publish(self, envelope: dict[str, Any]) -> str:
         if self.failure_mode == "timeout":
             raise RetryableTaskError("local_bus_timeout")
         if self.failure_mode == "unknown":
             raise UnknownExternalResult(envelope["event_id"])
-        self.envelopes.setdefault(envelope["event_id"], envelope)
+        if self.failure_mode == "rejected":
+            return "rejected"
+        if self.envelopes.setdefault(envelope["event_id"], envelope) != envelope:
+            raise UnknownExternalResult(envelope["event_id"])
         return "accepted"
 
     def lookup(self, event_id: str) -> str:
-        return "accepted" if event_id in self.envelopes else "not_found"
+        if self.lookup_mode == "unavailable":
+            raise LookupUnavailableError("local_bus_lookup_unavailable")
+        if self.lookup_mode == "timeout":
+            raise TimeoutError("local_bus_lookup_timeout")
+        if self.lookup_mode == "unconfirmed":
+            return LOOKUP_UNCONFIRMED
+        if event_id in self.envelopes:
+            return LOOKUP_ACCEPTED
+        if self.lookup_mode == "confirmed_not_sent":
+            return LOOKUP_CONFIRMED_NOT_SENT
+        return "not_found"
 
 
 @dataclass(frozen=True)
@@ -99,24 +128,154 @@ class OutboxPublisher:
             dead += int(result == "dead_letter")
         return WorkerResult(processed, retried, dead, lost)
 
+    def _classify_lookup(self, event: OutboxEvent, raw: Any) -> tuple[str, str | None]:
+        envelopes = getattr(self.publisher, "envelopes", None)
+        has_envelopes = isinstance(envelopes, dict)
+        if isinstance(raw, EventLookupResult):
+            status = raw.status
+            reason = raw.reason
+            provided_envelope = raw.envelope
+        elif isinstance(raw, str):
+            status = raw
+            reason = None
+            provided_envelope = None
+        else:
+            return "unconfirmed", None
+
+        if status == LOOKUP_ACCEPTED:
+            if provided_envelope is not None and provided_envelope != event.envelope():
+                return "mismatch", "lookup_envelope_mismatch"
+            if has_envelopes and envelopes.get(event.event_id) != event.envelope():
+                return "mismatch", "lookup_envelope_mismatch"
+            return "accepted", None
+        if status == LOOKUP_CONFIRMED_NOT_SENT:
+            if has_envelopes and event.event_id in envelopes:
+                return "mismatch", "lookup_broker_contradiction"
+            if provided_envelope is not None:
+                return "mismatch", "lookup_broker_contradiction"
+            return "confirmed_not_sent", None
+        if status == LOOKUP_UNAVAILABLE:
+            return "unavailable", reason or "lookup_unavailable"
+        return "unconfirmed", reason
+
     def _deliver(self, tenant_id: str, event_id: str, worker_id: str) -> str:
-        def held(state: StoreState) -> OutboxEvent:
+        def prepare(state: StoreState) -> tuple[OutboxEvent, str | None, str | None, int]:
             event = state.outbox[(tenant_id, event_id)]
             _require_lease(event, worker_id, "outbox")
-            return event
+            publication = state.publications.get((tenant_id, event.aggregate_id))
+            rec_version_id = publication.recommendation_version_id if publication is not None else None
+            previous_error = event.last_error_code
+            previous_attempts = event.attempt_count
+            # Persist pending-check marker atomically before any external call.
+            # Any crash, timeout, or takeover leaves the next owner lookup-only.
+            event.last_error_code = _PUBLISHER_UNKNOWN
+            return event, rec_version_id, previous_error, previous_attempts
 
-        # Checked before sending, so an event another worker took over is not sent twice.
-        event = self.repository.read(held)
+        event, recommendation_version_id, previous_error, previous_attempts = self.repository.atomic(prepare)
+        if recommendation_version_id is None:
+            return self._dead_letter(tenant_id, event_id, worker_id, "send_journal_db_contradiction")
+        journal = getattr(self.repository, "send_journal", None)
+        if journal is None:
+            return self._dead_letter(tenant_id, event_id, worker_id, "send_journal_not_configured")
+
+        lookup_only = previous_attempts > 0 or previous_error is not None
         try:
-            if self.publisher.publish(event.envelope()) != "accepted":
-                raise RetryableTaskError("publisher_not_accepted")
-        except UnknownExternalResult:
-            if self.publisher.lookup(event.event_id) != "accepted":
-                return self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
+            claim = journal.claim(event, recommendation_version_id, lookup_only=lookup_only)
+        except SendJournalError as exc:
+            if exc.retryable:
+                return self._fail(tenant_id, event_id, worker_id, exc.code)
+            return self._dead_letter(tenant_id, event_id, worker_id, exc.code)
+
+        if claim.mode == "send" and claim.ticket is not None:
+            receipt: Any = None
+            try:
+                self.repository.read(
+                    lambda state: _require_lease(state.outbox[(tenant_id, event_id)], worker_id, "outbox")
+                )
+                receipt = self.publisher.publish(event.envelope())
+            except (UnknownExternalResult, TimeoutError, ConnectionError, DependencyUnavailableError):
+                receipt = None
+            except RetryableTaskError as exc:
+                # Never release the claim on a transport retry error.
+                return self._fail(tenant_id, event_id, worker_id, exc.code)
+
+            if isinstance(receipt, str) and receipt == "accepted":
+                try:
+                    journal.confirm_accepted(claim)
+                except SendJournalError as exc:
+                    if exc.retryable:
+                        return self._fail(tenant_id, event_id, worker_id, exc.code)
+                    return self._dead_letter(tenant_id, event_id, worker_id, exc.code)
+                self._complete(tenant_id, event_id, worker_id)
+                return "published"
+            if isinstance(receipt, str) and receipt == "rejected":
+                return self._fail(tenant_id, event_id, worker_id, "publisher_not_accepted")
+
+        # Lookup-first path for takeover, timeout, unknown, restore, or abnormal receipt.
+        lookup_fn = getattr(self.publisher, "lookup", None)
+        if not callable(lookup_fn):
+            return self._dead_letter(tenant_id, event_id, worker_id, "lookup_unavailable")
+        try:
+            raw_lookup = lookup_fn(event_id)
+        except (NotImplementedError, LookupUnavailableError, DependencyUnavailableError) as exc:
+            code = getattr(exc, "code", None) or "lookup_unavailable"
+            return self._dead_letter(tenant_id, event_id, worker_id, code)
+        except (UnknownExternalResult, RetryableTaskError, TimeoutError, ConnectionError):
+            classification, reason = "unconfirmed", None
+        else:
+            classification, reason = self._classify_lookup(event, raw_lookup)
+
+        if classification == "accepted":
+            try:
+                journal.confirm_accepted(claim)
+            except SendJournalError as exc:
+                if exc.retryable:
+                    return self._fail(tenant_id, event_id, worker_id, exc.code)
+                return self._dead_letter(tenant_id, event_id, worker_id, exc.code)
+            self._complete(tenant_id, event_id, worker_id)
+            return "published"
+        if classification == "mismatch":
+            return self._dead_letter(tenant_id, event_id, worker_id, reason or "lookup_envelope_mismatch")
+        if classification == "unavailable":
+            return self._dead_letter(tenant_id, event_id, worker_id, reason or "lookup_unavailable")
+        if classification != "confirmed_not_sent":
+            error_code = (
+                previous_error
+                if lookup_only and previous_error in _PRESERVED_UNCONFIRMED_ERRORS
+                else _PUBLISHER_UNKNOWN
+            )
+            return self._fail(tenant_id, event_id, worker_id, error_code)
+
+        # Authoritative confirmed_not_sent is the ONLY path allowed to resend.
+        try:
+            resend_claim = journal.reclaim_for_confirmed_resend(claim, event, recommendation_version_id)
+        except SendJournalError as exc:
+            if exc.retryable:
+                return self._fail(tenant_id, event_id, worker_id, exc.code)
+            return self._dead_letter(tenant_id, event_id, worker_id, exc.code)
+
+        try:
+            self.repository.read(
+                lambda state: _require_lease(state.outbox[(tenant_id, event_id)], worker_id, "outbox")
+            )
+            resend_receipt = self.publisher.publish(event.envelope())
+        except (UnknownExternalResult, TimeoutError, ConnectionError, DependencyUnavailableError):
+            return self._fail(tenant_id, event_id, worker_id, _PUBLISHER_UNKNOWN)
         except RetryableTaskError as exc:
             return self._fail(tenant_id, event_id, worker_id, exc.code)
-        self._complete(tenant_id, event_id, worker_id)
-        return "published"
+
+        if isinstance(resend_receipt, str) and resend_receipt == "accepted":
+            try:
+                journal.confirm_accepted(resend_claim)
+            except SendJournalError as exc:
+                if exc.retryable:
+                    return self._fail(tenant_id, event_id, worker_id, exc.code)
+                return self._dead_letter(tenant_id, event_id, worker_id, exc.code)
+            self._complete(tenant_id, event_id, worker_id)
+            return "published"
+        if isinstance(resend_receipt, str) and resend_receipt == "rejected":
+            return self._fail(tenant_id, event_id, worker_id, "publisher_not_accepted")
+        return self._fail(tenant_id, event_id, worker_id, _PUBLISHER_UNKNOWN)
 
     def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
         now = self.clock()
@@ -174,6 +333,20 @@ class OutboxPublisher:
             return event.status
 
         return self.repository.atomic(fail)
+
+    def _dead_letter(self, tenant_id: str, event_id: str, worker_id: str, code: str) -> str:
+        def dead(state: StoreState) -> str:
+            event = state.outbox[(tenant_id, event_id)]
+            _require_lease(event, worker_id, "outbox")
+            event.attempt_count += 1
+            event.last_error_code = code
+            event.lease_owner = None
+            event.lease_until = None
+            event.next_attempt_at = None
+            event.status = "dead_letter"
+            return event.status
+
+        return self.repository.atomic(dead)
 
 
 class PublicationWorker:
