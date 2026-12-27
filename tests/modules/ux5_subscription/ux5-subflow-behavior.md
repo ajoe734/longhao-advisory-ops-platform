@@ -1956,3 +1956,24 @@ python3 scripts/check_contract_generator_parity.py
 python3 scripts/validate_contracts.py
 python3 scripts/validate_docs.py
 ```
+
+#### 實跑與失敗紀錄
+
+最終合成副本共 **879 過、0 敗、0 錯誤、0 略過**。分組如下，不重複計算定位時執行的子集。前置副本用 af2ecaa4 與 #665 產生 6b0a01d90fbd0430b8346d310476a364b8664457，再更新診斷與交接檔。以 b670f88c 依上列順序另建乾淨副本，逐一 cmp 全部補丁目標、機會診斷及產生器，內容與實跑版相同。未在原分支合入其他卡。
+
+| 組別 | 過 | 補充 |
+|---|---:|---|
+| contracts_entitlements、subscriptions、ux5_subscription | 84、2、91 | UC-04 全組及重啟 |
+| crm、qa/test_ux_v5_opportunity.py | 252、105 | 含 jsdom 與 stdio，完整 105 項含前次未選 86 項 |
+| finance_control、財務持久化診斷 | 104、76 | PG16.2，正式 repository 測試 test_renewal_notice_survives_restart_before_contract_activation 驗證重啟、重送、錯客戶及拒收後讀回。另測全集合強制停止與重啟 |
+| 機會例外診斷 | 21 | F-E04 兩項與其他 19 項。三個 test_gap 通過仍表示原缺口可重現 |
+| 申辦 QA、目錄數 | 21、13 | QA 目錄 246 模組案例加 14 條 E2E |
+| 申辦 DOM | 110 | jsdom，0 取消 |
+
+另跑 ledger_renewal_probe、契約產生器 parity、validate_contracts、validate_docs 均退出 0。14 模組、359 操作、703 schemas、83 事件、656 正例、669 反例，260 驗收案例、183 追溯列。僅合約及本機合成驗證。
+
+定位與修正紀錄，以下非最終成績。
+
+- 只套 attribution.patch 與 renewal-regressions.patch，重建後執行機會例外診斷加 `-k f_e04 --tb=short`。b670f88c 第 707 行 assert not failures，M14 拒收，1 敗 1 過 19 未選。最初機會全檔開發副本 18 過 3 敗，分別為 B-E02 操作列、試改暫時誤插 F-E01 的區塊造成 NameError（提交前已清除）、F-E04 誤把拒絕稽核當成業務寫入。修正後全檔 21 過。
+- 最初 M02、M14、subscriptions 與 QA 共用一個 pytest 行程，qa/conftest.py 遮蔽模組同名檔，收集 8 錯，分行重跑。PG 舊診斷修正關帳後首輪 5 過 23 敗 48 錯，主要為 revenue_run.entries 欄位映射。修正後以 -x 定位分錄轉移，45 過 1 敗。再跑 74 過 2 敗，舊斷言期待有效排程碰撞與重送匯入兩次。改驗合法路徑及刻意碰撞後，兩項定向測試通過，完整 PG 診斷 76 過。
+- 待 CRM 與財務釋出、合入後同步 dev、重建與正式候選獨審。Antigravity2 首輪請一次列完所有問題。暫存 PG16.2 只證明所列 M14 路徑，正式 PG16 驗收、Windows、1440×900 繁中 Chrome、完整 CI、真實外部整合、operational_acceptance_sha 與 ux_v5_acceptance_report 均待驗。沒有啟動產品、預覽或瀏覽器伺服器。
