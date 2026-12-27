@@ -1,6 +1,12 @@
 # UC-12 CRM 契約增量提案
 
-UX5-ATTRIBUTION-DEV-16 交回 UX5-ATTRIBUTION，由契約負責人整合至 api/build_contracts.py、OpenAPI、事件與產生型別。以下是本機 M10 服務的輸入與輸出。合成環境即使能送出新增欄位，也不能據此認定正式 HTTP 已發布。沿用原路徑、既有必填欄位及錯誤格式，未列出的欄位不變。未變更正式 migration。
+UX5-ATTRIBUTION-DEV-16 交回 UX5-ATTRIBUTION，由契約負責人整合至 api/build_contracts.py、OpenAPI、事件與產生型別。以下是本機 M10 服務的輸入與輸出。只有服務層明確呼叫 `attribution_preview()` 才可使用下列增量。此物件共用儲存、時鐘來源、授權、版本檢查、稽核與收據，命令仍會寫入。沒有對應的 HTTP 參數或標頭。沿用原路徑、既有必填欄位及錯誤格式，未列出的欄位不變。未變更正式 migration。
+
+## 現行公開邊界
+
+M10Controller 仍使用原服務。公開命令拒絕 capacity、hypothesis、promise_review、source_pool_entry_id、stop、transfer 與 confirmed_duplicate。原有申辦流程仍按現任歸屬核對，不能用缺少來源欄位規避認領。公開讀取、寫入回應及同鍵重送都不回傳提案欄位。包含巢狀規則試算、活動、個人績效與商機明細。
+
+已確認重複的案件仍按更正後分母計算。現行 reclassified 列舉無法表達 confirmed_duplicate，公開回應該欄為 null，不冒稱為另一種更正。服務層保留分類與原因。公開成功數仍保留原績效，退款調整與淨成功數待新契約接回。正式畫面須等契約負責人發布這些欄位才能顯示完整差異。
 
 ## 寫入
 
