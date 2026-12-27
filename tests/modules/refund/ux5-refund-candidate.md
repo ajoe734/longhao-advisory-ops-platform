@@ -64,9 +64,12 @@ git write-tree
 
 各次回歸範圍有重疊，不加總為通過數。實測用 Python 3.12 及專案 .venv。較長的非 PG 測試使用 `yaml.SafeLoader=yaml.CSafeLoader` 後呼叫 `pytest.main(["--tb=short", "-q", *args])`，最後一輪設 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`。上方 CLI 以一般 pytest 啟動，各模組分程序避免 conftest 名稱衝突。
 
-- `47297d7784e9623e95962ec0c582f0bfae58cfda` 重建後，退款 QA 24 pass、3 deselected，finance_control 70 pass。舊送核、原意圖兩組 Node 共 23 pass，admin tsc exit 0。
+- `47297d7784e9623e95962ec0c582f0bfae58cfda` 重建後，退款模組 42 pass、1 strict xfail（G2），退款 QA 24 pass、3 deselected，finance_control 70 pass。舊送核、原意圖兩組 Node 共 23 pass，admin tsc exit 0。
 - 同版以下跨模組命令 16 pass、4 fail、179 deselected。三案各自的全額退款仍顯示 paid，原因為測試共用同一 synthetic-original，第二張退款單的回覆依規則被隔離。修正合成提供者，收據附原案 ID。另一案在查詢中收到簽驗失敗通知，實際 failed，舊測試要求 reconciliation_required。現明訂晚到的未知結果不得重開失敗案，仍檢查無第二次提交、舊版 412、重讀回覆與交接。
 - `b9292f7344aa4d7e29e4bd11ebc8b49159ecb875` 與最終補丁僅差上述競態測試。兩組復原測試篩選 refund 共 4 pass、65 deselected。退款增量 6 pass、38 deselected，涵蓋錯案收據、重複收款及對帳來源、失敗後本人替代方式與權限。finance_control 70 pass。付款資格 53 pass。重建樹 `python3 scripts/validate_contracts.py` 通過 14 模組、321 操作、627 schemas、76 事件契約、584 正例及 597 反例。提案新增路由仍需共用契約管理者審查。
+- `b9292f73` 的 `--postgres` exit 0。M04 共 8 pass、31 deselected，含一筆記憶體對照，涵蓋父子關聯重啟、舊資料不推測、RLS、缺權限拒絕與寫入故障回滾。另在上記 #589 版本以實際 M14 repository 及 PostgreSQL 16 跑 ledger_probe.py，1 pass。舊案套用 lifecycle.sql 後切換兩個資料類別，資格提供者回傳合成已核准，交易在寫完收據後注入例外，回讀仍為舊版。重試可成功且冪等，強制重啟後核准版本和證據保留。兩個 fork 程序同版送出，假提供者提交次數排序為 [0, 1]。再重啟可讀原鍵及 reconciliation_required。這兩個實驗分別驗 M04 與 M14，未啟動跨服務正式宿主。
+- `c78eb8ee` 重建測試 1 pass、S16 三項 3 pass、復原競態與未知重查 2 pass、11 deselected。四筆舊失敗均已分組重跑通過，沒有再跑全部 20 筆。上述成功命令 exit 0，基準及四筆失敗那一輪 pytest exit 1。Python 警告為遙測及 TestClient 相依棄用提示。
+- 外層原工作區 `scripts/check_public_repository.py` 因既有未追蹤 apps/admin/node_modules 絕對連結拒絕。保留該連結，不納入交付。以乾淨的 git clone 核對交審內容。
 
 重建樹中跨模組及增量命令如下。
 
