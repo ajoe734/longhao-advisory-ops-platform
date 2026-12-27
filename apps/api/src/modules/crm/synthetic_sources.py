@@ -257,19 +257,15 @@ class SyntheticSourceInputs:
                           if tenant == tenant_id and self._continues(period, row)]
             contract = state.contracts.get((tenant_id, contract_id))
             stopping = bool(contract and contract.termination_effective_at and not contract.terminated_at)
-            return row, bool(service and service.auto_renew), successor, extensions, stopping
+            active = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
+                      if tenant == tenant_id and item.contract_service_id in extensions
+                      and item.status == "active" and item.valid_from <= at < item.valid_until}
+            return row, bool(service and service.auto_renew), successor, extensions, stopping, active
 
         found = self._read("M02", read)
         if not found:
             return None
-        entitlement, automatic, successor, extensions, stopping = found
-        # M02 binds the confirmed receipt to the specific renewed service period.
-        for period_id in extensions:
-            receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
-            if receipt:
-                return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual",
-                                    "settled", receipt, contract_id, stopping)
-
+        entitlement, automatic, successor, extensions, stopping, active = found
         def payments(state):
             rows = []
             for (tenant, _), payment in state.payments.items():
@@ -288,7 +284,17 @@ class SyntheticSourceInputs:
         rows = self._read("M14", payments) or []
         # One unanswered payment outranks any other result: nobody may assume it failed.
         open_rows = [row for row in rows if row[2] in {"pending", "authorized", "unknown"}]
-        latest = (open_rows or rows or [None])[-1]
+        # A confirmed period receipt resolves the extension, but cannot resolve
+        # another outstanding payment attempt on that term.
+        if not open_rows:
+            for period_id in extensions:
+                receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
+                if receipt:
+                    return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual",
+                                        "settled", receipt, contract_id, stopping,
+                                        activation_missing=at >= entitlement.valid_until and period_id not in active)
+        paid_rows = [row for row in rows if row[2] == "paid"]
+        latest = (open_rows or paid_rows or rows or [None])[-1]
         status = "none" if latest is None else "unknown" if open_rows else "settled" if latest[2] == "paid" else "failed"
         return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual", status, latest[1] if latest else None,
                             successor, stopping)
