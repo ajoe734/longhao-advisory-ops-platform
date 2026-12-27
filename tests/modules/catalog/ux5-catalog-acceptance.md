@@ -2,7 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
-本輪見 [§0.7 PR #641 合併後退修](#post641)，另保留 [PR #634 合併後退修](#post634)、 [#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
+本輪見 [§0.7 三項回歸與跨模組停售檢查](#sales-integrated)，保留 [#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -27,14 +27,14 @@
 | B-1 由現行版建立草稿 | S02.1 | 缺 | 說明新版；一般指標快照只留存、不開案（G05、G07） | SF `b_n01_g07_...`；UI `UC-02-B-E01` |
 | B-2 判定是否影響適合度與契約 | S02.2 | 缺 | 系統比對分類，研究主管可調升、不可調降（G08） | SF `b_e01_g08_...`；UI `UC-02-B-N01` |
 | B-3 核定新版及處理方式 | S02.2 | 需修改 | 有受影響對象時必須有處理方案與最新影響摘要（G09） | SF `b_e02_g09_...`；QA5 `uc02_b_material_change_...` |
-| B-4 生效並交重評 | S02.1 | 缺 | M05 轉送核定批次，M03 到生效時間才針對有效服務或待簽申辦重評（G06） | SF `b_n01_g06_...`、QA5 `composed_material_change_reassesses_only_linked_customers_at_effective_time` |
+| B-4 生效並交重評 | S02.1 | 缺 | M05 轉送核定批次，M03 到期才對該次指定的有效服務或待簽申辦重評，不沿用舊受眾（G06） | SF `b_n01_g06_...`、QA5 `composed_material_change_reassesses_only_linked_customers_at_effective_time`、`composed_reassessment_boundary` |
 | B 例外 1 只改名稱或文字 | S02.2 | 已符合 | 補後端分類，仍不產生客戶工作 | QA5 `composed_catalog_relay_preserves_intake_and_does_not_reassess_copy`、UI `UC-02-B-E01` |
 | B 例外 2 處理方案未決 | S02.1／S02.2 | 需修改 | 不能核定；可先限制新推薦，既有服務另行評估 | UI `UC-02-B-E02`；SF `b_e02_...` 兩項 |
 | C-1 評估暫停影響 | S02.1 | 需修改 | 依當次職務與明確授權列出申辦、有效服務、待交付與已終止項目（G10、G13） | QA5 `service_impact_lists_only_the_selected_model`、`composed_scopes_and_people_revocation`、UI `UC-02-C-N01` |
 | C-2 分別指定新訂閱與既有服務 | S02.2 | 缺 | 兩者分欄；影響未查證時須明示緊急限制（G10） | SF `c_n01_g10_...`；UI `UC-02-C-N01`、`access` |
-| C-3 限制生效並保留歷史 | S02.1 | 需修改 | 顯示限制範圍與後續責任人。新建單、送簽、承接、續期已擋，選配及草稿重送仍待修復 | UI `UC-02-C-N01`、[#641 退修①③](#post641)、[停售跨模組實測](#sales641) |
+| C-3 限制生效並保留歷史 | S02.1 | 需修改 | 列限制範圍與責任人。選配、交接、建單、修訂、送簽、承接及續期均核對可售版本。保留歷史及有效權益 | UI `UC-02-C-N01`、[退修①③與多選、重送、退補正反例](#sales-integrated) |
 | C-4 確認新鮮度、風險與展示權利 | S02.2 | 需修改 | 風險確認有正式入口（G11） | SF `c_n01_g11_...`；UI `UC-02-C-E01`；QA5 `uc02_c_resume_...` |
-| C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 保留恢復範圍與排除名單，不補發過時訊號，恢復決定另查回執（G12） | SF `c_e01_g12_...`、QA5 `composed_resume` |
+| C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 排程到期前維持原限制。到期後依範圍與排除名單恢復，不補發過時訊號，另查回執（G12） | SF `c_e01_g12_...`、`scheduled_direct_resume`、QA5 `composed_resume` |
 | C 例外 1 來源恢復但風險未釐清 | S02.2 | 需修改 | 原案需確認風險，另有送審稿也須在暫停後重新核對 | SF `c_e01_...`、QA5 `pre_pause_research`、UI `UC-02-C-E01`、`pre-pause research` |
 | C 例外 2 契約終止或已退訂 | S02.2 | 需修改 | 影響表標示不可恢復，恢復命令拒絕（G13） | SF `c_e02_...` 兩項；QA5 `uc02_c_resume_...` |
 
@@ -45,7 +45,7 @@
 | S02.1 | 待審 | 需修改 | 標示待核定版本、負責角色與缺項 | UI `UC-02-A-N01` |
 | S02.1 | 資料暫不可得 | 缺 | 顯示「來源資料載入失敗」與最後可靠時點，不以零代替 | UI `performance unavailable` |
 | S02.1 | 來源未驗證 | 需修改 | 列出缺少的法人、權利或績效依據，禁止送審 | UI `UC-02-A-E01` |
-| S02.1 | 暫停新訂閱 | 缺 | 新訂閱與既有服務分列，歷史仍可查 | UI `UC-02-B-E02`、`UC-02-C-N01` |
+| S02.1 | 暫停新訂閱 | 缺 | 新訂閱與既有服務分列，歷史仍可查。排程恢復前篩選仍顯示暫停版 | UI `UC-02-B-E02`、`UC-02-C-N01`、`scheduled direct resume` |
 | S02.2 | 可核定 | 需修改 | 顯示差異、影響與生效範圍後才可決定 | UI `approvable`、`UC-02-B-N01` |
 | S02.2 | 來源改變 | 缺 | 顯示「送審後來源已變更」，不能核定 | UI `source changed` |
 | S02.2 | 權限不足 | 缺 | 只顯示審查摘要與待決角色 | UI `UC-02-A-N01`、`access` |
@@ -1136,3 +1136,51 @@ PYTHON="$PYTHON" bash "$PACKET/test.sh" "$sales" qa/test_ux_v4_matching.py -k 's
 ```
 
 目前分支尚未包含 UX5-SUBSCRIPTION 的 `f26c8a12`。若後續版本已包含該變更，須重新核對 M02 原檔，當時的專用補件為 `for-subscriptions-f26c8a12.patch`。兩個服務檔的正式修復仍待 Supervisor 依 §0.7 協調原卡範圍。#613 的合併紀錄不計入本卡 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`，本卡仍待獨審、CI、合併及 Windows 同版驗收。
+
+<a id="sales-integrated"></a>
+
+## §0.7 三項回歸與跨模組停售檢查（2026-12-27）
+
+本輪接續 [Antigravity 對 #641 的三項裁決](#post641)（原候選 `7737dafc7e494f193c2b016890253c96c457e338`，合併版 `fdf453d0aaa6e8f1ef8df690ddaa90c6aa851c3c`，請求 `d239a5848f084aa3a6ad57eeb7d5e694`）。
+[子流程步驟](#子流程步驟)對照 UX4 的 14 步、6 個例外，[畫面專屬狀態](#畫面專屬狀態)對照 8 個狀態。請逐項核對下表與原表，首輪一併列出同類入口的問題。
+
+| 版本 | 用途 |
+| --- | --- |
+| `1a4c7d5c104bede887738bd480f9201ea105184a` | 原分支、原 13 例重現。①② 已在此版，③ 尚缺兩個服務 |
+| `81385aaff4a56fd060ce2e20a0c5af4f2775c396` | 正常合入 `origin/dev@5be3f5a444ff74f5df0a9fc0d9a275f8443db629`。兩個服務與重現版相同 |
+| `af7cef76d64f417c2b9496697251a60aeba86fc2` | 只改 `apps/api/src/modules/matching/service.py`、`apps/api/src/modules/subscriptions/service.py`。不再以舊收據或單獨的適合度結論放行新售 |
+| `7923ec197ab71ce63250f889a782dc66a8b08ec3` | 只增強 `tests/modules/catalog/test_ux5_catalog_sales.py`。原 13 例中的 4 例增加重送斷言，另加 1 例首次修訂。後續驗收文件提交的完整候選 SHA 以 PR head 和 handoff 為準 |
+
+### 缺陷、正式入口與重跑結果
+
+| 退修與範圍 | 原始碼及判斷 | 舊版 → 修正版、命令對照 | 仍需驗收 |
+| --- | --- | --- | --- |
+| ① C-3/4/5、C-E01，排程版直接恢復 | `catalog/listing.py::_scheduled_pause`、`service_restriction` 及 `resume_readiness.py::evaluate_resume_command` 沿用暫停決定、負責人，按實際恢復時刻驗新鮮度。兩種既有服務處置由 `CatalogResumePanel` 顯示 | [原 T 前誤開新售](#post641)與[期限反例](#freshness641) → B 中 `scheduled_direct_resume` 6 過，含早到與晚到回執、維持暫停與只恢復核定服務。T 前不回退 v1，過時訊號不補發 | 同版 Windows 兩畫面 |
+| ② B-3/4、B-E01，重大變更與舊受眾 | `_CatalogMatchingInputs.receive/read` 與 `catalog/listing.py::reassessment_revision` 依租戶、客戶、決定、記錄及到期時間選批次 | [舊批次跨越 hold、換人或改文案](#post641) → B 中 `composed_reassessment_boundary` 5 過。比對評估、稽核及 outbox，保留同批晚回執與再次指派 | 正式排程與持久化 |
+| ③ C-3，會員、業務與交接 | `matching/http.py` 由驗證身分取得租戶及會員。會員 GET 與業務 `available_services` 都經 `_sale_view`，沒有可售項目顯示無匹配。內部歷史查詢和評估摘要保留。M02 取得 `MatchingService.subscription_input` 前同時驗評估與所有選取版本 | A 中停售仍可交接、選配重送 200、舊 ETag 新鍵 412、目前 ETag 新鍵 200 → B 的 `prevents_new_subscription` 三種選配皆 409 `matching_selection_ineligible`，建單 409 `match_handoff_unavailable`。可另選其他模型，原交接失效 | 跨程序同時寫入未驗 |
+| ③ C-3，重送與關閉交接 | `_command` 先驗同鍵內容，再按原收據的來源與說明版本查 `PortfolioCatalogService.blocked_for_sale`。後者按租戶讀 `customer_record`，只判定 M05 持有的模型。會員可用新選擇替代停售的未訂閱交接 | A 的來源移除、不可讀、換說明三例均重送 200 → B 的 `selection_replay` 三例均 409，改內容仍為鍵衝突。非 M05 的 `decline_survives` 原拒絕意向與收據保留。C 中多選含停售、換來源或換文案皆整筆拒絕，單選其他模型可查原交接且不再顯示失效版本 | 非 M05 仍依原來源規則 |
+| ③ C-3，建單、退補與修訂 | `subscriptions/http.py` 限會員本人，`Subscriptions._terms` 取可信交接。兩個 `create` 重送入口與 `revise` 先驗指紋，再由 `_check_draft_replay` 查 M01 未簽稿與 M02 綁定項目，拒絕時不消耗新鍵 | A 建單同鍵、同交接新鍵均 201，修訂重送 200 → B 均 409 `match_handoff_unavailable`，篡改內容 409 `idempotency_conflict`，業務代辦 403。C 首次修訂遭拒，原稿、版本與請求紀錄不變，改選其他模型才另存變更前原件 | 合成會員及契約 |
+| ③ C-3/5，送簽、承接、續期與歷史權益 | `contracts_entitlements/service.py` 的送簽與承接呼叫 `guard_terms`，續期呼叫 `guard_renewal`。交接關閉後 `_eligible_after_review` 經 `_sale_inputs` 檢查申辦原選配、最新適合度、原價格及契約包。既有 `_CatalogSales` 在組裝邊界保留最後檢查 | [原建單 201、送簽 202](#sales641)，A 中契約層已拒絕但審後資格仍為真 → B 資格為假，首次送簽、退補再簽、公司承接及新續期皆 409 `subscription_terms_unavailable`。既有效申辦可查回，原權益、網站回執和歷史不變。復售回執後同鍵只建下一期鎖定權益 | 真實網站回執未驗 |
+
+本輪只在兩個服務檔消費既有查詢，沿用兩份 HTTP 路由與共用投影。未改寫研究審查、簽署或發布權限。M05 上架決定只約束服務範圍，對客建議仍須分析師逐次確認。
+
+### 可重跑的分支檢查
+
+在各版乾淨副本的根目錄執行。Python 3.12.3、pytest 9.2.0、Node 22.23.5。測試均用合成對象與外部替身，實際命令走行程內 TestClient 與正式服務。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+sales=tests/modules/catalog/test_ux5_catalog_sales.py
+sf=tests/modules/catalog/test_ux5_catalog_subflow_behavior.py
+catalog_pytest() {
+  python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q -p no:cacheprovider --tb=short -rs "$@"
+}
+# A · 1a4c7d5c，6 過 7 敗，退出 1
+catalog_pytest "$sales" -v
+# B · af7cef76，25 過 92 未選，退出 0。停售 13、非 M05 1、排程 6、批次 5
+catalog_pytest "$sales" qa/test_ux_v4_matching.py "$sf" qa/test_ux_v5_catalog.py \
+  -k 'sales or composed_reassessment_boundary or decline_survives or scheduled_direct_resume' -vv --tb=line
+# C · 7923ec19，5 過 9 未選，退出 0。四例與 B 重疊
+catalog_pytest "$sales" -k 'returned_application or checkout_checks_every_selected_version' -vv
+```
