@@ -857,12 +857,12 @@ class _CatalogMatchingInputs:
         with self._lock:
             for subject in subjects:
                 changes = self._changes.setdefault((tenant, subject), {})
-                changes[payload["review_id"]] = (_parse(payload["effective_at"]), payload["portfolio_catalog_id"])
+                changes[payload["review_id"]] = (_parse(payload["effective_at"]), payload["portfolio_ref"])
         return "catalog_reassessment_scheduled" if subjects else "no_active_subjects"
 
     def read(self, tenant_id, customer_id):
         from dataclasses import replace
-        from modules.catalog.listing import source_order, sync_receipt
+        from modules.catalog.listing import deciding_revision, sync_receipt
 
         inputs = self.base.read(tenant_id, customer_id)
         if not inputs.exists or not inputs.listings:
@@ -870,11 +870,20 @@ class _CatalogMatchingInputs:
         now = self.matching.clock()
         with self._lock:
             changes = self._changes.get((tenant_id, customer_id), {})
-            ids = [record for effective, record in changes.values() if effective <= now]
-        if not ids:
+            due = {model for effective, model in changes.values() if effective <= now}
+        if not due:
             return inputs
-        rows = self.catalog.read(lambda state: [state.records[tenant_id, key] for key in ids])
-        latest = {row.external_portfolio_id: row for row in sorted(rows, key=source_order)}
+
+        def current_revisions(state):
+            # The original batch fixes who and when. A correction can supersede
+            # that approval without another batch. Never fall back to an older
+            # receipt when the deciding revision is stopped or unconfirmed.
+            return {
+                model: deciding_revision([state.records[tenant_id, key] for key in state.lineage[tenant_id, model]], now)
+                for model in due
+            }
+
+        latest = self.catalog.read(current_revisions)
 
         def updated(listing):
             row = latest.get(listing.portfolio_ref)

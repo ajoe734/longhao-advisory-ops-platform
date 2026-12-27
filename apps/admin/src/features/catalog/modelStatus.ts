@@ -36,7 +36,15 @@ export function changedFields(row: PortfolioCatalogRecord) {
 }
 
 /** Whose decision the revision is waiting for. */
-export function reviewingRole(row: PortfolioCatalogRecord) {
+export function reviewingRole(row: PortfolioCatalogRecord, baseline?: PortfolioCatalogRecord) {
+  if (row.listing_state === "pending_compliance" && baseline?.listing_state === "paused") {
+    const pause = baseline.reviews.findLast(review => review.action === "pause");
+    const research = row.reviews.findLast(review => review.action === "research_verified");
+    // The API supplies UTC instants with six fractional digits. Keep sub-millisecond precision.
+    if (!pause || research?.role !== "research_supervisor" || research.decided_at <= pause.decided_at) {
+      return "research_supervisor";
+    }
+  }
   return ({ pending_product: "product_operator", pending_research: "research_supervisor",
     pending_compliance: "compliance_reviewer" } as Record<string, string>)[row.listing_state];
 }

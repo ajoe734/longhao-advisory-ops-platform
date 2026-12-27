@@ -1,4 +1,5 @@
 import React from "react";
+import { taipeiTime } from "../../shell/runtime";
 import type { Page, ServiceCase, ViewState } from "./types";
 
 function maskedCustomer(customerId: string | null): string {
@@ -30,7 +31,7 @@ export function ServiceCaseQueue({
   return <main className="m13-stack">
     {state.kind === "conflict" && <aside role="alert"><strong>版本衝突</strong><p>{state.message} 伺服器版本：{state.currentVersion}</p><button onClick={onReload}>重載並比較</button></aside>}
     {state.kind === "stale" && <aside role="status"><strong>部分資料已過期</strong><p>{state.message}</p></aside>}
-    <header className="m13-panel"><p className="m13-eyebrow">客服工作台</p><h1>統一案件佇列</h1><p>依 SLA 優先順序排序；{page.total_estimate ?? page.items.length} 筆（{page.as_of} 快照）</p></header>
+    <header className="m13-panel"><p className="m13-eyebrow">客服工作台</p><h1>統一案件佇列</h1><p>依 SLA 優先順序排序；{page.total_estimate ?? page.items.length} 筆（{taipeiTime(page.as_of)} 快照）</p></header>
     <table className="m13-table">
       <thead>
         <tr><th>案件</th><th>通路</th><th>客戶</th><th>分類</th><th>優先</th><th>SLA</th><th>承辦人</th><th>下一步</th></tr>
@@ -44,7 +45,7 @@ export function ServiceCaseQueue({
             <td>{item.category}</td>
             <td>{item.priority}</td>
             <td>
-              <span role="status">{item.resolution_due_at ?? "無期限"}</span>
+              <span role="status">{item.resolution_due_at ? taipeiTime(item.resolution_due_at) : "無期限"}</span>
               {item.sla_paused_reason && <span className="m13-pill" aria-label="SLA暫停理由">暫停：{item.sla_paused_reason}</span>}
             </td>
             <td>{item.assignee_id ? `承辦 …${item.assignee_id.slice(-6)}` : "未指派"}</td>
