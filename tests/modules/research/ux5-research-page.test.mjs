@@ -197,6 +197,33 @@ test("UC-06-D a takeover is confirmed on the exact version", async t => {
   assert.deepEqual(server.posts[0].body, { report_version_id: "v1", note: "已重新核對" });
 });
 
+test("UC-06-D ready_to_sign hides the signing link until takeover is confirmed", async t => {
+  const frozen = version(2, { state: "ready_to_sign", version: 7, publication_scope_pending: false });
+  const confirmed = workspace({
+    stage: "ready_to_sign",
+    report: { id: "report", title: "合成研究", current_version_id: "v2" },
+    versions: [frozen, version(1)],
+    selected_version_id: "v2",
+    takeover: { required: false, previous_author_id: "a", confirmed_at: at },
+    signing: { report_version_id: "v2", state: "ready_to_sign", blocker: null, can_freeze: false },
+  });
+  const server = await mount(t, workspace({
+    stage: "takeover_required",
+    report: { id: "report", title: "合成研究", current_version_id: "v2" },
+    versions: [frozen, version(1)],
+    selected_version_id: "v2",
+    allowed_actions: ["confirm_takeover"],
+    takeover: { required: true, previous_author_id: "a", confirmed_at: null },
+    signing: { report_version_id: "v2", state: "ready_to_sign", blocker: { code: "research_takeover_unconfirmed", detail: "案件已改派，請由接手分析師先重新確認目前版本。" }, can_freeze: false },
+  }), () => { server.value = confirmed; server.etag = '"12"'; return Response.json(confirmed, { headers: { ETag: '"12"' } }); });
+  assert.match(page(), /案件已改派，請由接手分析師先重新確認目前版本/);
+  assert.equal([...document.querySelectorAll("a")].find(a => a.getAttribute("href") === "#/report-versions/v2/sign") ?? null, null);
+  await type(document.querySelector('[name="takeover_note"]'), "已重新核對");
+  await click(button("確認目前版本"));
+  assert.equal(server.posts.length, 1);
+  assert.equal([...document.querySelectorAll("a")].find(a => a.getAttribute("href") === "#/report-versions/v2/sign")?.textContent, "前往簽署");
+});
+
 test("UC-06-D a replaced source lists the changes and continues in its own case", async t => {
   const comparison = { before_sha256: "a", after_sha256: "b", change_count: 1, truncated: false,
     lines: [{ before_line: 1, after_line: 1, before: "目標價 100", after: "目標價 120", changed_numbers: true, classification: "text", topics: ["figure", "conclusion"] }] };

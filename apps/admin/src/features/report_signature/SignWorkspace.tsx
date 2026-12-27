@@ -159,7 +159,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         drop(again.kind === "blocked" ? again : { kind: "blocked", reason: "核定憑證已變更，請重新查詢並確認" });
         return;
       }
-      if (chosen.length) return await signBatch([value, ...chosen], approved.credentialId, current);
+      if (preview?.others.length) return await signBatch([value, ...chosen], approved.credentialId, current);
       // Always the package the signer reviewed. A later version is rejected, never substituted.
       await api.requestSignature(id, etag, {
         report_content_sha256: value.report_content_sha256, bundle_manifest_sha256: value.bundle_manifest_sha256,
@@ -286,6 +286,10 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       {view.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(view.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
       {batch && <BatchResult batch={batch} current={id} />}
       {sent ? <>
+        {lostBatch && <section className="panel" role="status">
+          <p>批次簽署結果待查，請依原批次鍵找回完整清單，不會重新送出簽署。</p>
+          <button type="button" disabled={pending} onClick={() => void findBatch()}>查詢原批次</button>
+        </section>}
         <ActionError error={error} />
         <SigningOutcome api={api} reportVersionId={id} onChanged={() => { setOutcome(true); refresh(); }} onRetry={() => { setOutcome(false); reload(); }} />
         {/* The exact package that was sent. Its button stays off. */}

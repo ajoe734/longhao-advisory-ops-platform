@@ -6,6 +6,7 @@ changed or failed item never carries another. Nothing here signs, verifies or pu
 from __future__ import annotations
 
 from datetime import datetime
+import inspect
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -46,6 +47,18 @@ def established(state: StoreState, request: SignatureRequest) -> bool:
                for row in state.idempotency.values())
 
 
+def contradicted(state: StoreState, request: SignatureRequest) -> bool:
+    """The provider first reported the session signed, then contradicted itself with a non-established state."""
+    if not established(state, request):
+        return False
+    return any(
+        row.operation == QUERY and row.tenant_id == request.tenant_id and isinstance(row, _CommandReceipt)
+        and row.aggregate_id == request.id
+        and row.response_value.get("provider_state") in (_NOT_ESTABLISHED | {"not_found"})
+        for row in state.idempotency.values()
+    )
+
+
 class SigningDesk:
     def __init__(self, service: ReportSignatureService) -> None:
         self.service = service
@@ -81,12 +94,17 @@ class SigningDesk:
                 raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
             return ServiceResponse(receipt.response_value, receipt.response_status, None, True)
 
-        original, prior = service.repository.read(lambda state: (target(state), replay(state)))
+        original, prior, known_refs = service.repository.read(lambda state: (
+            target(state), replay(state),
+            {row.provider_transaction_id for (tenant, _), row in state.signature_requests.items()
+             if tenant == context.tenant_id and row.provider_transaction_id is not None and row.report_version_id == report_version_id},
+        ))
         if prior is not None:
             return prior
         if original.status != "pending":
             raise ConflictError("the original request already has a result", code="signature_already_settled")
-        found, handle = self._ask_provider(original)
+        known_refs.discard(original.provider_transaction_id)
+        found, handle = self._ask_provider(original, known_refs)
 
         def record(state: StoreState) -> ServiceResponse:
             again = replay(state)
@@ -95,32 +113,49 @@ class SigningDesk:
             request, now = target(state), service._clock()
             if request.id != original.id or request.status != "pending":
                 raise ConflictError("the original request already has a result", code="signature_already_settled")
+            used_refs = {
+                row.provider_transaction_id for (tenant, _), row in state.signature_requests.items()
+                if tenant == context.tenant_id and row.id != request.id and row.provider_transaction_id is not None
+            }
+            local_found, local_handle = found, handle
+            if local_handle is not None and request.provider_transaction_id is None and local_handle.provider_transaction_id in used_refs:
+                local_found, local_handle = "unavailable", None
             version = service._stored_version(state, context.tenant_id, report_version_id)
-            if handle is not None and request.provider_transaction_id is None:
-                request.provider, request.provider_transaction_id = handle.provider, handle.provider_transaction_id
-                request.redirect_url, request.expires_at = handle.redirect_url, handle.expires_at
+            if local_handle is not None and request.provider_transaction_id is None:
+                request.provider, request.provider_transaction_id = local_handle.provider, local_handle.provider_transaction_id
+                request.redirect_url, request.expires_at = local_handle.redirect_url, local_handle.expires_at
             overdue = request.manual_review_flagged_at is not None or request.expires_at <= now
-            if found in _ESTABLISHED:
-                result = "established"
-            elif found in _NOT_ESTABLISHED:
-                result = "cancelled" if found == "cancelled" else "failed"
-            elif found == "not_found" and overdue:
-                result = "not_found"  # The provider has no such session, so nothing was signed.
-            else:
-                result = "waiting" if found == "pending" else "unknown"
-            if result in {"failed", "cancelled", "not_found"}:
-                service._reopen_for_retry(request, version, now)
-            elif result != "unknown" and (request.manual_review_flagged_at is not None or request != original):
-                # A person has now traced the original, so the provider's own evidence may settle it.
-                request.manual_review_flagged_at = None
+            was_established = established(state, request)
+            already_contradicted = contradicted(state, request)
+            if already_contradicted or (was_established and local_found in (_NOT_ESTABLISHED | {"not_found"})):
+                result = "unknown"
+                audit_reason = "provider_receipt_conflict"
+                request.manual_review_flagged_at = request.manual_review_flagged_at or now
                 request.version += 1
                 request.updated_at = now
+            else:
+                if local_found in _ESTABLISHED:
+                    result = "established"
+                elif local_found in _NOT_ESTABLISHED:
+                    result = "cancelled" if local_found == "cancelled" else "failed"
+                elif local_found == "not_found" and overdue:
+                    result = "not_found"  # The provider has no such session, so nothing was signed.
+                else:
+                    result = "waiting" if local_found == "pending" else "unknown"
+                audit_reason = result
+                if result in {"failed", "cancelled", "not_found"}:
+                    service._reopen_for_retry(request, version, now)
+                elif result != "unknown" and (request.manual_review_flagged_at is not None or request != original):
+                    # A person has now traced the original, so the provider's own evidence may settle it.
+                    request.manual_review_flagged_at = None
+                    request.version += 1
+                    request.updated_at = now
             value = {
                 "signature_request_id": request.id, "report_version_id": report_version_id, "result": result,
-                "provider_state": found, "queried_at": wire_time(now), "queried_by": context.actor_id,
+                "provider_state": local_found, "queried_at": wire_time(now), "queried_by": context.actor_id,
             }
             service._record_audit(state, context, QUERY, "signature_request", request.id, request.version,
-                                  correlation_id, "succeeded", result)
+                                  correlation_id, "succeeded", audit_reason)
             state.idempotency[receipt_key] = _CommandReceipt(
                 aggregate_id=request.id, tenant_id=context.tenant_id, actor_id=context.actor_id, operation=QUERY,
                 key=idempotency_key, request_sha256=fingerprint, response_status=200, response_value=value,
@@ -130,7 +165,7 @@ class SigningDesk:
 
         return service.repository.atomic(record)
 
-    def _ask_provider(self, request: SignatureRequest) -> tuple[str, Any]:
+    def _ask_provider(self, request: SignatureRequest, known_refs: set[str] | None = None) -> tuple[str, Any]:
         provider = self.service.signature_provider
         try:
             handle = None
@@ -139,9 +174,20 @@ class SigningDesk:
                 finder = getattr(provider, "find_session", None)
                 if finder is None:
                     return "unavailable", None
-                handle = finder(report_version_id=request.report_version_id, bundle_sha256=request.bundle_sha256)
+                params = inspect.signature(finder).parameters
+                if "signature_request_id" not in params and not any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    return "unavailable", None
+                handle = finder(
+                    signature_request_id=request.id,
+                    report_version_id=request.report_version_id,
+                    bundle_sha256=request.bundle_sha256,
+                )
                 if handle is None:
                     return "not_found", None
+                if known_refs and handle.provider_transaction_id in known_refs:
+                    return "unavailable", None
                 reference = handle.provider_transaction_id
             return provider.lookup(reference), handle
         except (DependencyUnavailableError, OSError):
@@ -166,6 +212,7 @@ class SigningDesk:
             requests = self._requests(state, context.tenant_id, report_version_id)
             self._check_outcome_access(state, context, report_version_id, requests)
             version = service._stored_version(state, context.tenant_id, report_version_id)
+            report = service._stored_report(state, context.tenant_id, version.report_id)
             service._audit(state, context, "get_signing_outcome", "report_version", version.id, version.version, correlation_id, "succeeded")
             signature = state.signatures.get((context.tenant_id, version.signature_id)) if version.signature_id else None
             revoked = next((row for (tenant, _), row in state.revocations.items()
@@ -186,8 +233,10 @@ class SigningDesk:
                 "can_query": bool(latest and latest["state"] in {"waiting", "unknown", "established"}
                                   and (requests[-1].signer_id == context.actor_id and "analyst_signer" in context.roles
                                        or "compliance_reviewer" in context.roles)),
-                "can_retry": bool(latest and latest["state"] in {"failed", "cancelled", "mismatch", "not_found", "expired"}
-                                  and version.status == "ready_to_sign" and "analyst_signer" in context.roles),
+                "can_retry": bool(latest and latest["state"] in {"failed", "cancelled", "not_found", "expired"}
+                                  and version.status == "ready_to_sign"
+                                  and report.current_version_id == version.id
+                                  and "analyst_signer" in context.roles),
             }
 
         try:
@@ -217,13 +266,23 @@ class SigningDesk:
         ), key=lambda row: row[0])
         queries = [value for _, operation, value in receipts if operation == QUERY]
         last = receipts[-1] if receipts else None
-        reason = next((row.reason_code for row in reversed(state.audit_events)
-                       if row.aggregate_id == request.id and row.action == "m07.receive_analyst_signature" and row.reason_code), None)
+        is_contradicted = contradicted(state, request)
+        reason = next((
+            row.reason_code for row in reversed(state.audit_events)
+            if row.aggregate_id == request.id and (
+                (row.action == "m07.receive_analyst_signature" and row.reason_code)
+                or (row.action == f"m07.{QUERY}" and row.reason_code == "provider_receipt_conflict")
+            )
+        ), None)
+        if reason is None and is_contradicted:
+            reason = "provider_receipt_conflict"
         if request.status in {"verified", "expired"}:
             shown = request.status
         elif request.status == "failed":
             shown = last[2]["result"] if last and last[1] == QUERY else (
-                "mismatch" if last and last[2]["status"] == "quarantined" else "failed")
+                "mismatch" if request.manual_review_flagged_at is not None and last and last[2]["status"] == "quarantined" else "failed")
+        elif is_contradicted:
+            shown = "mismatch"
         elif established(state, request):
             shown = "established"
         elif request.manual_review_flagged_at is not None or request.expires_at <= self.service._clock():
@@ -236,7 +295,12 @@ class SigningDesk:
             "bundle_sha256": request.bundle_sha256, "provider_ref": request.provider_transaction_id, "reason_code": reason,
             "receipts": [{
                 "kind": "query" if operation == QUERY else "callback", "at": at,
-                "result": value["result"] if operation == QUERY else value["status"],
+                "result": (
+                    "conflict"
+                    if operation == QUERY and value.get("result") == "unknown"
+                    and value.get("provider_state") in (_NOT_ESTABLISHED | {"not_found"})
+                    else value["result"] if operation == QUERY else value["status"]
+                ),
             } for at, operation, value in receipts],
             "last_queried_at": queries[-1]["queried_at"] if queries else None,
         }
@@ -259,6 +323,10 @@ class SigningDesk:
                         or service._stored_report(state, tenant, version.report_id).current_version_id != version.id):
                     continue
                 try:
+                    service._check_access(state, context, "get_report_version", {"report_version_id": version.id})
+                except NotFoundError:
+                    continue  # Not readable by this signer (e.g. sent or draft member report).
+                try:
                     service._check_access(state, context, "request_analyst_signature", {"report_version_id": version.id})
                     blocked = self._blocked(state, context, version)
                 except NotFoundError:
@@ -270,6 +338,8 @@ class SigningDesk:
 
         return [{
             **version.to_api([]), "title": title, "blocked_reason": blocked,
+            "recommendation_actions": list(service.recommendation_actions(version.tenant_id, version.recommendation_version_ids))
+            if service.recommendation_actions else [],
         } for version, title, blocked in service.repository.read(read)]
 
     def _blocked(self, state: StoreState, context: ActorContext, version: ReportVersion) -> str | None:

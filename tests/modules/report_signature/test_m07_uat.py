@@ -242,8 +242,11 @@ def test_uat_m07_009_tampered_payload_is_quarantined_and_frozen_package_survives
     assert receipt["status"] == "quarantined"
     snapshot = m07["repository"].snapshot()
     stored_version = snapshot.versions[(TENANT, version["id"])]
-    assert stored_version.status == "ready_to_sign"  # original frozen package is retained and signable again
+    assert stored_version.status == "signature_pending"  # isolated until investigated; frozen package preserved
     assert stored_version.report_content_sha256 == version["report_content_sha256"]
+    assert snapshot.signature_requests[(TENANT, session["id"])].manual_review_flagged_at is not None
+    with pytest.raises(ConflictError):
+        service.request_analyst_signature(signer, version["id"], signature_request_body(version, version["required_review_ids"]), expected_version=stored_version.version, idempotency_key="uat009-sign-retry")
     assert len(snapshot.signatures) == 0
     assert len([event for event in snapshot.outbox.values() if event.event_type == "report.signature_verified"]) == 0
 

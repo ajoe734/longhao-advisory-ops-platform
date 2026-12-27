@@ -2065,7 +2065,8 @@ SIGNING_ITEM = {'report_version_id':U,'version':POS,'report_content_sha256':SHA,
 SIGNING_EXCLUSION = enum('not_reviewed','content_changed','review_incomplete','source_changed','expired','not_applicable','insufficient_data',
     'signature_pending','not_eligible','research_blocked')
 add('SigningCandidateList',{'items':arr(obj({**S['ReportVersion']['properties'],'title':string(maxlen=200),
-    'blocked_reason':nullable(SIGNING_EXCLUSION)}),0,200)},d='同一研究本文已形成的決策。不含尚未形成的決策，也不揭露無權簽署的案件。')
+    'blocked_reason':nullable(SIGNING_EXCLUSION),
+    'recommendation_actions':arr(enum('entry','update','exit','hold','correction'),0,50)}),0,200)},d='同一研究本文已形成的決策。不含尚未形成的決策，也不揭露無權簽署的案件。')
 add('SigningBatchCreate',{'items':arr(obj(SIGNING_ITEM),1,20),'exclusions':arr(obj({'report_version_id':U,'reason_code':SIGNING_EXCLUSION}),0,20),
     'credential_id':U,'signing_intent_confirmed':{'type':'boolean','const':True}})
 add('SigningBatch',{'id':U,'signer_id':U,'confirmed_at':T,'exclusions':S['SigningBatchCreate']['properties']['exclusions'],

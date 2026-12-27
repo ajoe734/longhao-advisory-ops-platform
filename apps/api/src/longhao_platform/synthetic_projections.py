@@ -499,7 +499,7 @@ def recover_signed_publications(world: SyntheticWorld) -> int:
     """
     from longhao_platform.types import utc_now
     from modules.publication.domain import NotFoundError
-    from modules.research.signing import bundle_ready
+    from modules.research.signing import bundle_ready, replaced_package
 
     binding, now = world.modules.get("M08"), utc_now()
     if binding is None or "M07" not in world.modules or world.service("M08", "report_bundles") is None:
@@ -529,6 +529,8 @@ def recover_signed_publications(world: SyntheticWorld) -> int:
     versions = _read(world, "M07", signed) or []
     repaired = 0
     for version, envelope in _read(world, "M08", stopped) or []:
+        if replaced_package(world, version):
+            continue
         if not bundle_ready(world, version):
             try:
                 project_signed_report_to_m08(world, envelope)

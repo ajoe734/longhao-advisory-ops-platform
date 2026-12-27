@@ -280,6 +280,10 @@ export function ConfirmContent({ api, snapshot, onChanged }: Panel) {
   if (!signing || !current || value.closure) return null;
   const open = <a href={`#/report-versions/${current.id}/sign`}>{
     current.state === "ready_to_sign" ? "前往簽署" : "檢視簽署結果"}</a>;
+  if (current.state === "ready_to_sign" && (signing.blocker || value.takeover?.required)) return <section className="panel">
+    <h3>簽署</h3>
+    <p role="alert">v{current.version_number} 的內容已固定，但目前不可前往簽署：{signing.blocker?.detail ?? "案件已改派，請由接手分析師先重新確認目前版本。"}</p>
+  </section>;
   if (["ready_to_sign", "signature_pending", "signed"].includes(current.state)) return <section className="panel">
     <h3>簽署</h3><p>v{current.version_number} 的內容已固定。{open}</p></section>;
   const missing = value.review_requirement?.missing ?? [];

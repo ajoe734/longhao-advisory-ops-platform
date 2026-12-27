@@ -275,7 +275,7 @@ class ResearchWorkbench:
                        or row["version_number"] is None or row["version_number"] <= version.version_number]
         if open_issues:
             return "research_issues_open", f"仍有 {len(open_issues)} 項退修問題未解決，請回研究頁處理。"
-        if signing or version is None or case.assignee_id is None:
+        if version is None or case.assignee_id is None:
             return None
         if self._takeover(case, version)["required"]:
             return "research_takeover_unconfirmed", "案件已改派，請由接手分析師先重新確認目前版本。"
@@ -1174,11 +1174,20 @@ class ResearchWorkbench:
         The research has already ended. A decision that could not be closed here is shown as waiting for the supervisor."""
         inbox = self.world.service("M05", "delivery_decisions")
         origin = scope.origin
-        if inbox is None or origin is None or origin.terminal or "research_supervisor" not in principal.roles:
+        if inbox is None or origin is None or origin.terminal:
+            return
+        if "research_supervisor" in principal.roles:
+            try:
+                inbox.act(principal, origin.id, {"action": "decline", "reason": reason}, origin.version,
+                          f"research-decline:{key}", correlation)
+            except PlatformError:
+                return
+            return
+        close = getattr(inbox, "close_from_research", None)
+        if close is None:
             return
         try:
-            inbox.act(principal, origin.id, {"action": "decline", "reason": reason}, origin.version,
-                      f"research-decline:{key}", correlation)
+            close(scope.case.tenant_id, scope.case.id, str(principal.actor_id), reason, correlation)
         except PlatformError:
             return
 

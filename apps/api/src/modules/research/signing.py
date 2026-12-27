@@ -233,6 +233,8 @@ class SigningView:
             state = "not_ready"
         elif readable and text and published == set(version.recommendation_version_ids):
             state = "readable"
+        elif not published and replaced_package(self.world, version):
+            state = "blocked"
         else:
             state = "publishing" if working else "blocked"
         dead = next((row for row in reversed(jobs) if row.status in {"dead_letter", "complete"} and row.result_code not in {
@@ -276,7 +278,10 @@ class SigningView:
     def _outcome_blocker(self, version, signature: dict[str, Any], reading: dict[str, Any]) -> dict[str, Any] | None:
         """Why the advice waits, who handles it and where. The signature itself stays on record."""
         if signature["state"] == "mismatch":
-            return {"code": "signature_mismatch", "detail": "供應商回覆與目前報告的摘要或範圍不符，已隔離，不會發布。",
+            conflict = any(row.get("reason_code") == "provider_receipt_conflict" for row in signature["attempts"])
+            detail = ("供應商前後查詢回執矛盾，已保留原回執並隔離，查明前不可重簽或發布。" if conflict
+                      else "供應商回覆與目前報告的摘要或範圍不符，已隔離，不會發布。")
+            return {"code": "signature_mismatch", "detail": detail,
                     "owner_role": "compliance_reviewer", "open": "recovery", "target_id": None}
         if signature["evidence"] and not signature["evidence"]["matches_report"]:
             return {"code": "signature_mismatch", "detail": "簽署證據與報告版本不符，已隔離。",
@@ -288,7 +293,7 @@ class SigningView:
             return {"code": stop[0], "detail": f"已簽署但未發布。{stop[1]}", "owner_role": stop[2],
                     "open": "decision", "target_id": version.decision_scope["decision_case_id"]}
         if replaced_package(self.world, version):
-            return {"code": "package_replaced", "detail": "已有內容不同的新簽署包，本版保留紀錄，不再發布。", "owner_role": "analyst",
+            return {"code": "package_replaced", "detail": "已有內容不同的新版本，本版保留紀錄，不再發布。", "owner_role": "analyst",
                     "open": "publication", "target_id": None}
         if not reading["report_stored"]:
             return {"code": "report_missing", "detail": "正式報告原件無法讀取或摘要不符。", "owner_role": "delivery_operator",
@@ -316,10 +321,11 @@ class SigningView:
 
 
 def replaced_package(world: SyntheticWorld, version) -> bool:
-    """A later formal package answers for this research now. Repairing the old one must not release it."""
+    """A later revision answers for this research now. Repairing the old one must not release it."""
     return world.modules["M07"].repository.read(lambda state: any(
-        row.tenant_id == version.tenant_id and row.report_id == version.report_id and not row.research_intake_only
-        and row.version_number > version.version_number and row.status != "withdrawn" for row in state.versions.values()))
+        row.tenant_id == version.tenant_id and row.report_id == version.report_id
+        and row.version_number > version.version_number and row.status != "withdrawn"
+        for row in state.versions.values()))
 
 
 class ReplacedPackageGuard:

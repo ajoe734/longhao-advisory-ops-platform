@@ -47010,6 +47010,18 @@ components:
                   - not_eligible
                   - research_blocked
                 - type: 'null'
+              recommendation_actions:
+                type: array
+                items:
+                  type: string
+                  enum:
+                  - entry
+                  - update
+                  - exit
+                  - hold
+                  - correction
+                minItems: 0
+                maxItems: 50
             required:
             - id
             - tenant_id
@@ -47040,6 +47052,7 @@ components:
             - common_reading
             - title
             - blocked_reason
+            - recommendation_actions
           minItems: 0
           maxItems: 200
       required:

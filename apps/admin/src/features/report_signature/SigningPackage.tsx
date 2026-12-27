@@ -66,6 +66,14 @@ export function BatchList({ rows, selection, changed, disabled, onChange }: {
     <ul className="m07-items">{rows.map((row) => {
       const state = selection[row.id] ?? { include: false, reason: "not_reviewed" as const };
       const scope = row.decision_scope;
+      const directionText = row.recommendation_actions?.length
+        ? row.recommendation_actions.map((action) => actions[action] ?? action).join("、")
+        : "依對客訊息與簽署包為準";
+      const readingScope = row.common_reading
+        ? `報告本文開放有效會員共同閱讀，來源再散布授權 ${row.common_reading.source_distribution_ref}。建議訊息仍只交付本次受眾。`
+        : scope?.portfolio_kind === "member"
+          ? "會員私密，只供該會員本人閱讀。"
+          : "報告本文只供本次受眾閱讀。";
       return <li key={row.id}>
         <details><summary>{row.title} · {scope ? `${scope.portfolio_kind === "member" ? "會員專屬" : "模型"} ${scope.portfolio_ref} · ${scope.instrument.instrument_code}` : "一般研究"} · v{row.version_number}</summary>
           {row.channel_texts.map((text) => <p key={text.channel}><strong>{text.channel}</strong>：{text.body}</p>)}
@@ -73,6 +81,7 @@ export function BatchList({ rows, selection, changed, disabled, onChange }: {
           {scope && <p>決策 {scope.event_id} · 資料時點 {taipeiTime(scope.data_at)}</p>}
           <p>簽署包 <code>{row.bundle_manifest_sha256}</code></p>
         </details>
+        <p>具體方向：{directionText} · 閱讀範圍：{readingScope}</p>
         {changed.includes(row.id) && <p role="alert">此項在確認後已有變動，須回研究頁重新檢視。其他項目不受影響。</p>}
         {row.blocked_reason ? <p>不能納入：{exclusionLabels[row.blocked_reason]}</p> : <>
           <label className="m07-check"><input type="checkbox" checked={state.include} disabled={disabled}

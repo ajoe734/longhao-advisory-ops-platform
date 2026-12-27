@@ -212,6 +212,32 @@ test("UC-07-D-E01 only the changed item loses its confirmation and nothing is se
   assert.equal(window.sessionStorage.length, 0);
 });
 
+test("UC-07-D batch preview shows each item's own reading scope and direction", async t => {
+  const sharedSecond = { ...second, common_reading: { source_distribution_ref: "SYN-REDISTRIBUTION-01" }, recommendation_actions: ["update"] };
+  await mount(t, { others: [sharedSecond] });
+  await click(button("查詢本人簽署資格"));
+  assert.match(page(), /乙決策/);
+  assert.match(page(), /開放有效會員共同閱讀.*SYN-REDISTRIBUTION-01/);
+  assert.match(page(), /具體方向：更新/);
+  assert.match(page(), /報告本文只供本次受眾閱讀/);
+});
+
+test("UC-07-D keeps exclusions when only the main item is confirmed", async t => {
+  const server = await mount(t, { others: [second] });
+  server.batch = () => { server.row = { ...main, version: 5, state: "signature_pending", allowed_actions: [] };
+    return Response.json(accepted([main], [{ report_version_id: second.id, reason_code: "insufficient_data" }]), { status: 202 }); };
+  await click(button("查詢本人簽署資格"));
+  const reason = document.querySelector(".m07-items select");
+  await act(async () => { reason.value = "insufficient_data"; reason.dispatchEvent(new window.Event("change", { bubbles: true })); });
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.equal(server.posts.length, 1);
+  assert.equal(server.posts[0].path, "/signing-batches");
+  assert.deepEqual(server.posts[0].body.items.map(row => row.report_version_id), [main.id]);
+  assert.deepEqual(server.posts[0].body.exclusions, [{ report_version_id: second.id, reason_code: "insufficient_data" }]);
+  assert.match(page(), /排除 1 件.*資料不足/);
+});
+
 test("a lost batch reply survives a reload and is looked up by its original key", async t => {
   const server = await mount(t, { others: [second] });
   await click(button("查詢本人簽署資格"));
@@ -220,15 +246,19 @@ test("a lost batch reply survives a reload and is looked up by its original key"
   await click(button("確認簽署"));
   assert.match(page(), /批次簽署結果未知/);
   await server.close();
+  // Even if main already moved to signature_pending before the reload, the original batch key must still be queryable.
+  server.row = { ...main, version: 5, state: "signature_pending", allowed_actions: [] };
   await server.open();
+  assert.equal(window.sessionStorage.length, 1);
+  assert.ok(button("查詢原批次") && !button("查詢原批次").disabled);
   assert.ok(button("確認簽署").disabled && !button("查詢本人簽署資格"));
   server.find = () => problem(503, "UNAVAILABLE");
   await click(button("查詢原批次"));
   assert.match(page(), /原批次仍待查/);
   server.find = path => { assert.ok(path.endsWith(encodeURIComponent(server.posts[0].key))); return Response.json(accepted([main, second])); };
-  server.row = { ...main, version: 5, state: "signature_pending", allowed_actions: [] };
   await click(button("查詢原批次"));
   assert.match(page(), /本次批次（2 件）/);
+  assert.equal(link("乙決策"), `#/report-versions/${second.id}/sign`);
   assert.equal(server.posts.length, 1);
   assert.equal(window.sessionStorage.length, 0);
 });

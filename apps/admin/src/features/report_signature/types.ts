@@ -110,7 +110,7 @@ export interface SigningPackage {
 export type ExclusionReason = "not_reviewed" | "content_changed" | "review_incomplete" | "source_changed" | "expired"
   | "not_applicable" | "insufficient_data" | "signature_pending" | "not_eligible" | "research_blocked";
 /** One decision already formed on the same research text. */
-export type SigningCandidate = ReportVersion & { title: string; blocked_reason: ExclusionReason | null };
+export type SigningCandidate = ReportVersion & { title: string; blocked_reason: ExclusionReason | null; recommendation_actions?: string[] };
 export interface SigningBatch {
   id: string; signer_id: string; confirmed_at: string;
   items: Array<{ report_version_id: string; title: string; state: SignatureOutcomeState | "not_sent"; decision_scope: ReportVersion["decision_scope"] }>;

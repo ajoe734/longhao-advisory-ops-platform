@@ -248,7 +248,64 @@ def test_uc07_a_e01_a_newer_version_stops_the_old_confirmation(desk):
     assert [row["code"] for row in package["blockers"]] == ["newer_version"]
     qualification = desk.get(f"/people/work-items?report_version_id={frozen['id']}")["signing_qualification"]
     assert qualification == {"qualified": False, "blocking_reason": "version_unavailable"}
+    signed = desk.sign(frozen)
+    assert signed.status_code == 409 and signed.json()["code"] == "newer_version"
+    batch = desk.post("/signing-batches", {
+        "items": [item(frozen)], "exclusions": [], "credential_id": desk.credential, "signing_intent_confirmed": True,
+    })
+    assert batch.status_code == 409 and batch.json()["code"] == "signing_batch_changed"
+    assert [(row["field"], row["code"]) for row in batch.json()["field_errors"]] == [(frozen["id"], "newer_version")]
     assert desk.count() == (0, 0, 0)
+
+
+def test_uc07_a_e01_a_newer_version_after_submit_quarantines_callback(desk):
+    path, frozen = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(frozen)
+    assert request.status_code == 202, request.text
+    newer = upload(desk.client, path, workspace(desk.client, path), "送簽後又補入的重大風險。", base=frozen["id"])
+    assert newer.status_code == 201, newer.text
+    assert desk.answer(frozen, request.json()) == "quarantined"
+    assert desk.count() == (1, 0, 0)
+    assert desk.outcome(frozen)["signature"]["state"] == "mismatch"
+
+
+def test_uc06_d_reassignment_after_freeze_blocks_signing_until_takeover_confirmed(desk):
+    path, frozen = desk.ready(decision_handoff(desk.client))
+    supervisor = workspace(desk.client, path, actor="research-supervisor").json()
+    taker = str(PERSONAS_BY_KEY["analyst-2"].id)
+    moved = desk.client.post(f"{path}/assignment", headers={
+        **auth("research-supervisor"), "If-Match": f'"{supervisor["case_version"]}"', "Idempotency-Key": "uc06-d-frozen-assign",
+    }, json={"assignee_id": taker, "reason_code": "reassignment_after_freeze"})
+    assert moved.status_code == 200, moved.text
+
+    taken = workspace(desk.client, path, actor="analyst-2").json()
+    assert taken["stage"] == "takeover_required"
+    assert taken["signing"]["blocker"]["code"] == "research_takeover_unconfirmed"
+    package = desk.get(f"/report-versions/{frozen['id']}/signing-package")
+    assert "research_takeover_unconfirmed" in [row["code"] for row in package["blockers"]]
+    qual = desk.client.get(f"{API}/people/work-items?report_version_id={frozen['id']}", headers=auth("analyst-signer"))
+    assert qual.status_code == 503 and qual.json()["code"] == "PEOPLE_SIGNING_UNAVAILABLE"
+    single = desk.sign(frozen)
+    assert single.status_code == 409 and single.json()["code"] == "research_takeover_unconfirmed"
+    batch = desk.post("/signing-batches", {
+        "items": [item(frozen)], "exclusions": [], "credential_id": desk.credential, "signing_intent_confirmed": True,
+    })
+    assert batch.status_code == 409 and batch.json()["code"] == "signing_batch_changed"
+    assert [(row["field"], row["code"]) for row in batch.json()["field_errors"]] == [
+        (frozen["id"], "research_takeover_unconfirmed")]
+    assert desk.count() == (0, 0, 0)
+
+    taken_resp = workspace(desk.client, path, actor="analyst-2")
+    confirmed = desk.client.post(f"{path}/takeover-confirmation", headers={
+        **auth("analyst-2"), "If-Match": taken_resp.headers["etag"], "Idempotency-Key": "uc06-d-frozen-confirm",
+    }, json={"report_version_id": frozen["id"], "note": "已重新核對本版內容"})
+    assert confirmed.status_code == 201, confirmed.text
+    assert desk.get(f"/report-versions/{frozen['id']}/signing-package")["blockers"] == []
+    assert desk.get(f"/people/work-items?report_version_id={frozen['id']}")["signing_qualification"]["qualified"] is True
+    request = desk.sign(frozen)
+    assert request.status_code == 202, request.text
+    assert desk.answer(frozen, request.json()) == "accepted"
+    assert desk.outcome(frozen)["reading"]["state"] == "readable" and desk.count() == (1, 1, 1)
 
 
 @pytest.mark.parametrize("actor", ["analyst-2", "service-agent", "platform-admin"])
@@ -335,10 +392,75 @@ def test_uc07_b_e01_a_success_for_other_content_is_isolated(desk):
     assert desk.answer(frozen, request, bundle_manifest_sha256="f" * 64) == "quarantined"
     outcome = desk.outcome(frozen)
     assert outcome["signature"]["state"] == "mismatch" and outcome["signature"]["evidence"] is None
+    assert outcome["signature"]["can_retry"] is False and outcome["signature"]["can_query"] is False
     assert outcome["blocker"]["code"] == "signature_mismatch" and outcome["blocker"]["open"] == "recovery"
     assert outcome["reading"]["state"] == "not_ready" and desk.count() == (1, 0, 0)
+    current = desk.get(f"/report-versions/{frozen['id']}")
+    assert current["state"] == "signature_pending"
+    assert desk.sign(current).status_code == 409
+    batch = desk.post("/signing-batches", {
+        "items": [item(current)], "exclusions": [], "credential_id": desk.credential, "signing_intent_confirmed": True,
+    })
+    assert batch.status_code == 409 and batch.json()["code"] == "signing_batch_changed"
+    assert desk.get(f"/people/work-items?report_version_id={frozen['id']}")["signing_qualification"]["qualified"] is False
     # The same provider answer sent again for the right content cannot revive the isolated request.
     assert desk.answer(frozen, request) == "quarantined" and desk.count() == (1, 0, 0)
+
+
+def test_uc07_b_e01_contradictory_provider_receipts_stay_isolated(desk):
+    _, frozen = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(frozen).json()
+    ref = request["provider_session_ref"]
+    desk.provider.settle(ref, "verified")
+    ask1 = desk.ask(frozen, key="contra-query-1")
+    assert ask1.status_code == 200 and ask1.json()["result"] == "established"
+    desk.provider.settle(ref, "failed")
+    ask2 = desk.ask(frozen, key="contra-query-2")
+    assert ask2.status_code == 200 and ask2.json()["result"] == "unknown" and ask2.json()["provider_state"] == "failed"
+    outcome = desk.outcome(frozen)
+    assert outcome["signature"]["state"] == "mismatch"
+    assert outcome["signature"]["can_retry"] is False and outcome["signature"]["can_query"] is False
+    attempt = outcome["signature"]["attempts"][0]
+    assert attempt["reason_code"] == "provider_receipt_conflict"
+    assert [row["result"] for row in attempt["receipts"]] == ["established", "conflict"]
+    assert outcome["blocker"]["code"] == "signature_mismatch"
+    current = desk.get(f"/report-versions/{frozen['id']}")
+    assert current["state"] == "signature_pending"
+    assert desk.sign(current).status_code == 409
+    batch = desk.post("/signing-batches", {
+        "items": [item(current)], "exclusions": [], "credential_id": desk.credential, "signing_intent_confirmed": True,
+    })
+    assert batch.status_code == 409 and batch.json()["code"] == "signing_batch_changed"
+    assert desk.answer(frozen, request) == "quarantined" and desk.count() == (1, 0, 0)
+
+
+def test_uc07_b_second_attempt_timeout_never_reuses_first_attempt_result(desk):
+    _, frozen = desk.ready(decision_handoff(desk.client))
+    req1 = desk.sign(frozen).json()
+    desk.provider.settle(req1["provider_session_ref"], "cancelled")
+    assert desk.ask(frozen).json()["result"] == "cancelled"
+
+    current = desk.get(f"/report-versions/{frozen['id']}")
+    desk.provider.failure_mode = "timeout"
+    assert desk.sign(current).status_code == 503
+    desk.provider.failure_mode = None
+    asked2 = desk.ask(current)
+    assert asked2.json()["result"] == "not_found"
+    attempts = desk.outcome(frozen)["signature"]["attempts"]
+    assert [row["state"] for row in attempts] == ["cancelled", "not_found"]
+    assert attempts[0]["provider_ref"] == req1["provider_session_ref"]
+    assert attempts[1]["provider_ref"] is None
+
+    # A 3rd attempt with lost_response creates a distinct session and resolves only via its own ref.
+    current = desk.get(f"/report-versions/{frozen['id']}")
+    desk.provider.failure_mode = "lost_response"
+    assert desk.sign(current).status_code == 503
+    desk.provider.failure_mode = None
+    third_ref = next(ref for ref in desk.provider._sessions if ref != req1["provider_session_ref"])
+    desk.provider.settle(third_ref, "verified")
+    assert desk.ask(current).json()["result"] == "established"
+    attempts = desk.outcome(frozen)["signature"]["attempts"]
+    assert attempts[2]["provider_ref"] == third_ref and attempts[2]["provider_ref"] != req1["provider_session_ref"]
 
 
 # ---- UC-07-C -----------------------------------------------------------------
@@ -413,6 +535,17 @@ def test_uc07_c_e01_changed_content_needs_its_own_signature_and_the_old_basis_ne
 
     changed = upload(desk.client, path, workspace(desk.client, path), "修復時改寫的研究結論。", base=frozen["id"])
     assert changed.status_code == 201, changed.text
+    assert changed.json()["stage"] == "review_required"
+
+    # Immediately upon substantive revision (before publication scope), repairing the old store must stay stopped.
+    bundles._failures.clear()
+    desk.world.modules["M08"].repository.atomic(lambda state: [setattr(job, "next_attempt_at", None) for job in state.jobs.values()])
+    for _ in range(3):
+        desk.world.tick()
+    assert desk.count() == (1, 1, 0)
+    early_old = desk.outcome(frozen)
+    assert early_old["reading"]["state"] == "blocked" and early_old["blocker"]["code"] == "package_replaced"
+
     draft = changed.json()["versions"][0]
     scoped = desk.scope(path, draft, desk.approve(path, draft), "改寫後的合成對客訊號", action="update",
                         supersedes_recommendation_version_id=advice)
@@ -432,6 +565,15 @@ def test_uc07_c_e01_changed_content_needs_its_own_signature_and_the_old_basis_ne
     assert old["blocker"]["code"] == "package_replaced" and old["delivery"]["items"][0]["state"] == "waiting_basis"
     assert desk.answer(second, desk.sign(second).json()) == "accepted"
     assert desk.outcome(second)["reading"]["state"] == "readable" and desk.count() == (2, 2, 1)
+
+
+def test_uc07_c_published_history_stays_readable_after_subsequent_draft(desk):
+    path, frozen = desk.ready(decision_handoff(desk.client))
+    assert desk.answer(frozen, desk.sign(frozen).json()) == "accepted"
+    assert desk.outcome(frozen)["reading"]["state"] == "readable" and desk.count() == (1, 1, 1)
+    draft = upload(desk.client, path, workspace(desk.client, path), "發布後的後續草稿修訂。", base=frozen["id"])
+    assert draft.status_code == 201, draft.text
+    assert desk.outcome(frozen)["reading"]["state"] == "readable" and desk.count() == (1, 1, 1)
 
 
 # ---- UC-07-D -----------------------------------------------------------------
@@ -544,13 +686,14 @@ def test_a_report_without_shared_reading_grants_none(desk):
 def test_member_research_is_private_from_download_to_signature(desk):
     from qa.test_ux_v4_decision import action, sample_case
 
+    shared_text = "會員專屬與模型共用之合成研究正文。"
     client = desk.client
     received = action(client, action(client, sample_case(client, "member"), "take"), "supplement")
     decision = action(client, received, "assign_research", actor="research-supervisor",
                       analyst_id=str(PERSONAS_BY_KEY["analyst"].id)).json()
     path = f"{API}/review-cases/{decision['review_case_id']}"
     code = decision["event"]["instrument"]["instrument_code"]
-    draft = upload(client, path, workspace(client, path), "會員專屬合成研究。", instrument=code).json()["versions"][0]
+    draft = upload(client, path, workspace(client, path), shared_text, instrument=code).json()["versions"][0]
     scope = matches(workspace(client, path).json(), "ResearchWorkbench")["download_scope"]
     assert {row["role"] for row in scope if row["name"].startswith("report-") or row["asset_id"] == draft["artifact"]["id"]} == {"member_private"}
     assert workspace(client, path, "analyst-2").status_code == 404
@@ -564,20 +707,28 @@ def test_member_research_is_private_from_download_to_signature(desk):
     desk.approve(path, scoped.json()["versions"][0])
     frozen = desk.freeze(path)
 
+    # Model report with the exact same body text must never leak the member report after it is sent.
+    _, model = desk.ready(decision_handoff(client), text=shared_text)
+    before_candidates = [row["id"] for row in desk.get(f"/report-versions/{model['id']}/signing-candidates")["items"]]
+    assert model["id"] in before_candidates and frozen["id"] in before_candidates
+
     # The signer reads the fixed version only. It is marked private, and another analyst learns nothing.
     package = matches(desk.get(f"/report-versions/{frozen['id']}/signing-package"), "SigningPackage")
     assert [row["role"] for row in package["attachments"] if row["published"]] == ["member_private"]
-    assert package["report_text"] == "會員專屬合成研究。" and package["blockers"] == []
+    assert package["report_text"] == shared_text and package["blockers"] == []
     for name in ("signing-package", "signing-outcome"):
         assert client.get(f"{API}/report-versions/{frozen['id']}/{name}", headers=auth("analyst-2")).status_code == 404
     assert client.get(f"{API}/report-versions/{draft['id']}", headers=auth("analyst-signer")).status_code == 404
     request = desk.sign(frozen)
     assert request.status_code == 202, request.text
 
-    # Once sent, the member's report is closed to the signer again. They follow only the request they made.
+    # Once sent, the member's report is closed to the signer again — including via another report's candidates.
     def closed():
         for name in ("", "/signing-package", "/signing-candidates"):
             desk.get(f"/report-versions/{frozen['id']}{name}", status=404)
+        other_candidates = desk.get(f"/report-versions/{model['id']}/signing-candidates")["items"]
+        assert frozen["id"] not in [row["id"] for row in other_candidates]
+        assert "會員專屬合成訊號" not in json.dumps(other_candidates, ensure_ascii=False)
 
     closed()
     assert desk.outcome(frozen)["signature"]["state"] == "waiting"
@@ -587,7 +738,7 @@ def test_member_research_is_private_from_download_to_signature(desk):
     assert ("m07.get_signing_outcome", "succeeded") in reads and ("m07.get_report_version", "rejected") in reads
 
     # A sent item can still be left out of a batch by name. An unknown one cannot.
-    _, other = desk.ready(decision_handoff(client))
+    _, other = desk.ready(another_decision(desk))
     batch = {"items": [item(other)], "credential_id": desk.credential, "signing_intent_confirmed": True}
     left_out = [{"report_version_id": frozen["id"], "reason_code": "signature_pending"}]
     unknown = [{"report_version_id": str(uuid4()), "reason_code": "signature_pending"}]
@@ -597,7 +748,9 @@ def test_member_research_is_private_from_download_to_signature(desk):
     # Confirmed as not signed, the same package is read again before a new confirmation (UC-07-B step 4).
     desk.provider.settle(request.json()["provider_session_ref"], "failed")
     assert desk.ask(frozen).json()["result"] == "failed"
-    assert desk.get(f"/report-versions/{frozen['id']}/signing-package")["report_text"] == "會員專屬合成研究。"
+    assert desk.get(f"/report-versions/{frozen['id']}/signing-package")["report_text"] == shared_text
+    reopened_candidates = [row["id"] for row in desk.get(f"/report-versions/{model['id']}/signing-candidates")["items"]]
+    assert frozen["id"] in reopened_candidates
     again = desk.sign(desk.get(f"/report-versions/{frozen['id']}"))
     assert again.status_code == 202, again.text
     closed()

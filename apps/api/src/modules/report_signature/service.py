@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import inspect
 import re
 from typing import Any, Callable
 
@@ -125,6 +126,7 @@ class ReportSignatureService:
         eligibility: SigningEligibilityPort | None = None,
         report_access: Callable[..., None] | None = None,
         requires_compliance_review: Callable[[AdvisoryReport, dict[str, Any] | None], bool] | None = None,
+        recommendation_actions: Callable[[str, list[str]], list[str]] | None = None,
     ) -> None:
         required_adapters = (repository, signature_provider, qualifications, assets, review_cases, candidates)
         if environment == "production" and (
@@ -139,6 +141,7 @@ class ReportSignatureService:
         self.report_access = report_access
         # BIZ-RES-01 is pending. Until a policy is approved every report needs the second review.
         self.requires_compliance_review = requires_compliance_review or (lambda report, decision_scope: True)
+        self.recommendation_actions = recommendation_actions
         self.assets = assets
         self.review_cases = review_cases
         self.candidates = candidates
@@ -534,6 +537,9 @@ class ReportSignatureService:
             raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
         if version.status != "ready_to_sign":
             raise ConflictError("report version is not ready to sign", code="report_version_not_ready_to_sign")
+        report = self._stored_report(state, context.tenant_id, version.report_id)
+        if report.current_version_id != version.id:
+            raise ConflictError("a newer report version exists", code="newer_version")
         return version
 
     def _confirmed_version(
@@ -711,9 +717,15 @@ class ReportSignatureService:
 
         assert reserved_id is not None
         try:
-            handle = self.signature_provider.create_session(
-                report_version_id=report_version_id, bundle_sha256=bundle_manifest_sha256, signer_subject_ref=credential.subject_ref,
-            )
+            create_kwargs: dict[str, Any] = {
+                "report_version_id": report_version_id,
+                "bundle_sha256": bundle_manifest_sha256,
+                "signer_subject_ref": credential.subject_ref,
+            }
+            params = inspect.signature(self.signature_provider.create_session).parameters
+            if "signature_request_id" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                create_kwargs["signature_request_id"] = reserved_id
+            handle = self.signature_provider.create_session(**create_kwargs)
         except Exception as exc:
             reason = exc.code if isinstance(exc, DomainError) else "signature_provider_unknown"
             self._flag_unknown_signature_request(context, reserved_id, correlation_id, reason)
@@ -841,8 +853,16 @@ class ReportSignatureService:
                 raise DependencyUnavailableError(
                     "the signing request has no confirmed provider session yet", code="signature_session_unconfirmed")
 
-            def quarantine(reason_code: str) -> _Outcome:
-                self._reopen_for_retry(request, version, now)
+            def quarantine(reason_code: str, *, isolate: bool = True) -> _Outcome:
+                if isolate:
+                    # Isolate verification/integrity conflicts until compliance investigates; never reopen for immediate retry.
+                    request.status = "failed"
+                    request.manual_review_flagged_at = now
+                    request.version += 1
+                    request.updated_at = now
+                else:
+                    # Signer departure or eligibility loss (UC-21-B): reject this signer's callback and reopen for handover.
+                    self._reopen_for_retry(request, version, now)
                 self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", reason_code)
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
@@ -857,6 +877,9 @@ class ReportSignatureService:
             # source data just because the callback itself race-wins the supersede event.
             if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
                 return quarantine("source_candidate_superseded")
+            report = self._stored_report(state, context.tenant_id, version.report_id)
+            if report.current_version_id != version.id:
+                return quarantine("newer_version")
 
             hashes_match = (
                 version.report_content_sha256 == report_content_sha256
@@ -875,11 +898,11 @@ class ReportSignatureService:
                 return quarantine("signed_at_out_of_window")
             denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
             if denial:
-                return quarantine(denial)
+                return quarantine(denial, isolate=False)
             try:
                 credential = self.qualifications.verify(context.tenant_id, request.signer_id, request.credential_id)
             except DomainError:
-                return quarantine("qualification_invalid_at_verification")
+                return quarantine("qualification_invalid_at_verification", isolate=False)
             # The provider-asserted signer must be the same subject the credential registry
             # knows for this request's signer_id/credential_id, not merely a well-formed ref.
             if credential.subject_ref != signer_subject_ref:

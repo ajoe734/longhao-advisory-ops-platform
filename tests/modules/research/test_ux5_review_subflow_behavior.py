@@ -1134,17 +1134,54 @@ def test_uc06_d_e01_no_qualified_signer_blocks_signing_until_recovery_without_ba
     assert not world.modules["M07"].repository.snapshot().signatures
     assert not world.modules["M08"].repository.snapshot().publications
 
-    # Re-read fresh ETag, open a new signature session, and verify with a non-backdated timestamp.
+    # Quarantined backdated callback isolates the version; immediate re-sign is blocked.
     refreshed = client.get(f"{API}/report-versions/{formal['id']}", headers=auth("analyst-signer"))
-    assert refreshed.status_code == 200 and refreshed.json()["state"] == "ready_to_sign"
-    session_2 = client.post(
+    assert refreshed.status_code == 200 and refreshed.json()["state"] == "signature_pending"
+    blocked_retry = client.post(
         f"{API}/report-versions/{formal['id']}/signature",
         headers={
             **auth("analyst-signer"),
             "If-Match": refreshed.headers["etag"],
-            "Idempotency-Key": "uc06-d-e01-sign-2",
+            "Idempotency-Key": "uc06-d-e01-sign-blocked-after-quarantine",
         },
         json=sign_body,
+    )
+    assert blocked_retry.status_code == 409
+
+    # Recover via a fresh reviewed and frozen revision with a valid non-backdated timestamp.
+    v3_resp = upload(client, path, workspace(client, path), "隔離查明後重新確認之研究。", base=formal["id"], key="uc06-d-e01-v3")
+    assert v3_resp.status_code == 201, v3_resp.text
+    v3 = v3_resp.json()["versions"][0]
+    rev3 = approve_both_reviews(client, path, v3, key_prefix="uc06-d-e01-v3")
+    scoped_2 = client.post(
+        f"{path}/research-versions/{v3['id']}/publication-scope",
+        headers={
+            **auth("analyst"),
+            "If-Match": rev3.headers["etag"],
+            "Idempotency-Key": "uc06-d-e01-scope-2",
+        },
+        json=scope_payload(f"【{instrument}】合格簽署隔離後恢復測試訊號。"),
+    )
+    assert scoped_2.status_code == 201, scoped_2.text
+    formal_2 = approve_both_reviews(client, path, scoped_2.json()["versions"][0], key_prefix="uc06-d-e01-formal-2").json()["versions"][0]
+    frozen_2 = freeze_version(client, formal_2, key="uc06-d-e01-freeze-2")
+    assert frozen_2.status_code == 200, frozen_2.text
+    formal_2 = frozen_2.json()
+    sign_body_2 = {
+        "report_content_sha256": formal_2["report_content_sha256"],
+        "bundle_manifest_sha256": formal_2["bundle_manifest_sha256"],
+        "credential_id": credential_id,
+        "required_review_ids": formal_2["required_review_ids"],
+        "signing_intent_confirmed": True,
+    }
+    session_2 = client.post(
+        f"{API}/report-versions/{formal_2['id']}/signature",
+        headers={
+            **auth("analyst-signer"),
+            "If-Match": frozen_2.headers["etag"],
+            "Idempotency-Key": "uc06-d-e01-sign-2",
+        },
+        json=sign_body_2,
     )
     assert session_2.status_code == 202, session_2.text
     good_cb = client.post(
@@ -1154,9 +1191,9 @@ def test_uc06_d_e01_no_qualified_signer_blocks_signing_until_recovery_without_ba
             "event_id": str(uuid4()),
             "signature_request_id": session_2.json()["id"],
             "provider_session_ref": session_2.json()["provider_session_ref"],
-            "report_version_id": formal["id"],
-            "report_content_sha256": formal["report_content_sha256"],
-            "bundle_manifest_sha256": formal["bundle_manifest_sha256"],
+            "report_version_id": formal_2["id"],
+            "report_content_sha256": formal_2["report_content_sha256"],
+            "bundle_manifest_sha256": formal_2["bundle_manifest_sha256"],
             "verification_result": "verified",
             "signed_asset_id": signed_asset.asset_id,
             "signed_file_sha256": signed_asset.sha256,
@@ -1168,7 +1205,7 @@ def test_uc06_d_e01_no_qualified_signer_blocks_signing_until_recovery_without_ba
     assert good_cb.status_code == 202 and good_cb.json()["status"] == "accepted"
     world.tick()
     assert len(world.modules["M08"].repository.snapshot().publications) == 1
-    stored_version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, formal["id"]]
+    stored_version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, formal_2["id"]]
     assert stored_version.signed_at is not None and stored_version.signed_at >= stored_version.frozen_at
 
 

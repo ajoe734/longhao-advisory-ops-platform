@@ -22,6 +22,7 @@ const events: Record<string, string> = {
   frozen: "固定簽署內容", requested: "送出簽署", verified: "核驗簽署證據", revoked: "撤銷簽章", published: "自動發布",
   query_waiting: "查詢原筆：仍在處理", query_unknown: "查詢原筆：仍未知", query_established: "查詢原筆：供應商已確認簽署",
   query_failed: "查詢原筆：明確失敗", query_cancelled: "查詢原筆：已取消", query_not_found: "查詢原筆：確認未成立",
+  query_conflict: "查詢原筆：前後回執矛盾，已隔離待釐清",
   callback_accepted: "收到供應商回覆", callback_quarantined: "供應商回覆核驗不符，已隔離",
 };
 const settled: SignatureOutcomeState[] = ["failed", "cancelled", "not_found", "expired", "mismatch"];

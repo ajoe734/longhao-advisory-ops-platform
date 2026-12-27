@@ -243,6 +243,12 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
     if "M07" in world.modules:
         # What M07 signed about reading the body. M09 still checks each member itself.
         world.modules["M07"].services.setdefault("common_report_authority", CommonReadingAuthority(world))
+        m07_service = world.service("M07", "service")
+        if m07_service is not None and "M08" in world.modules:
+            m08_repo = world.modules["M08"].repository
+            m07_service.recommendation_actions = lambda tenant, ids: m08_repo.read(
+                lambda state: [state.versions[tenant, key].action for key in ids if (tenant, key) in state.versions]
+            )
         publishing = world.service("M08", "service")
         if publishing is not None:
             publishing.report_bundles = ReplacedPackageGuard(world, publishing.report_bundles)

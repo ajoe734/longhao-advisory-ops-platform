@@ -214,7 +214,7 @@ class _Provider:
     def __init__(self, *, ttl=timedelta(hours=1), barrier=None, status="pending"):
         self.opened, self.ttl, self.barrier, self.status = [], ttl, barrier, status
 
-    def create_session(self, *, report_version_id, bundle_sha256, signer_subject_ref):
+    def create_session(self, *, report_version_id, bundle_sha256, signer_subject_ref, signature_request_id=None):
         reference = f"synthetic-session-{uuid4()}"
         self.opened.append(reference)
         if self.barrier:
@@ -501,6 +501,36 @@ def test_batch_and_original_query_survive_a_restart(pg):
     assert [row["state"] for row in final.batch(third.signer, sent.data["id"])["items"]] == ["verified", "failed"]
     counts = _counts(pg)
     assert (counts["report.signature_request"], counts["report.signature"]) == (2, 1)
+
+
+def test_contradictory_query_and_quarantined_mismatch_survive_restart(pg):
+    """UC-07-B-E01: contradictory provider receipts and quarantined callbacks stay isolated in PG."""
+    desk = _Desk(pg.dsn)
+    first, second = desk.frozen("contra-a"), desk.frozen("contra-b")
+    req1 = desk.sign(first, "contra-sign-1").data
+    desk.provider.status = "verified"
+    assert SigningDesk(desk.service).query_original(desk.signer, first["id"], idempotency_key="contra-q1").data["result"] == "established"
+
+    restarted = _Desk(pg.dsn, offset=60, provider=_Provider(status="failed"))
+    conflict = SigningDesk(restarted.service).query_original(restarted.signer, first["id"], idempotency_key="contra-q2")
+    assert conflict.data["result"] == "unknown" and conflict.data["provider_state"] == "failed"
+
+    third = _Desk(pg.dsn, offset=120, provider=_Provider(status="verified"))
+    status1 = SigningDesk(third.service).signature_status(third.signer, first["id"])
+    assert status1["state"] == "mismatch" and not status1["can_retry"] and not status1["can_query"]
+    assert status1["attempts"][0]["reason_code"] == "provider_receipt_conflict"
+    assert [row["result"] for row in status1["attempts"][0]["receipts"]] == ["established", "conflict"]
+    assert third.repository.snapshot().versions[TENANT, first["id"]].status == "signature_pending"
+    assert third.repository.snapshot().signature_requests[TENANT, req1["id"]].manual_review_flagged_at is not None
+    assert third.callback(req1, first, "contra-cb-1").data["status"] == "quarantined"
+
+    req2 = third.sign(second, "mismatch-sign-2").data
+    assert third.callback(req2, second, "mismatch-cb-2", bundle_manifest_sha256="f" * 64).data["status"] == "quarantined"
+    fourth = _Desk(pg.dsn, offset=180)
+    status2 = SigningDesk(fourth.service).signature_status(fourth.signer, second["id"])
+    assert status2["state"] == "mismatch" and not status2["can_retry"] and not status2["can_query"]
+    assert fourth.repository.snapshot().versions[TENANT, second["id"]].status == "signature_pending"
+    assert _counts(pg)["report.signature"] == 0
 
 
 def test_common_reading_terms_are_part_of_the_stored_package(pg):
@@ -1054,7 +1084,7 @@ class _TrustedHostPorts:
             raise PlatformError(401, "AUTHENTICATION_REQUIRED")
         return principal
 
-    def create_session(self, *, report_version_id, bundle_sha256, signer_subject_ref):
+    def create_session(self, *, report_version_id, bundle_sha256, signer_subject_ref, signature_request_id=None):
         ref = f"host-session-{uuid4()}"
         self._opened.append(ref)
         return SignatureSessionHandle(
@@ -1396,7 +1426,7 @@ class _TimeoutCreateProvider:
         self.create_calls = 0
         self.lookup_calls = 0
 
-    def create_session(self, *, report_version_id, bundle_sha256, signer_subject_ref):
+    def create_session(self, *, report_version_id, bundle_sha256, signer_subject_ref, signature_request_id=None):
         self.create_calls += 1
         raise DependencyUnavailableError("signature provider timed out", code="signature_provider_timeout")
 
