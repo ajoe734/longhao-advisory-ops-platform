@@ -96,6 +96,18 @@ def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
 
 def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
     labels = {
+        "F01_visible": "我的工作", "F01_assigned": str(original_ids.get("assignee_id")),
+        "F04_visible": "異 hash 隔離中",
+        "f05_signed_version": str(original_ids.get("report_version_id")),
+        "f05_signed_bundle": str(original_ids.get("bundle_manifest_sha256")),
+        "f05_signed_report": str(original_ids.get("report_sha256")),
+        "receipts_outbox": str(original_ids.get("outbox_event_id")),
+        "F11_delivered_id": str(original_ids.get("model_delivery")),
+        "F11_accepted_id": str(original_ids.get("private_delivery")),
+        "F11_unknown_id": str(original_ids.get("unknown_delivery")),
+        "F11_replacement_id": str(original_ids.get("correction_id")),
+        "F11_correction": "更正原交付 " + str(original_ids.get("model_delivery")),
+        **{"F11_" + k: "目前狀態：" + k for k in ("delivered", "accepted", "unknown")},
         "F12_contract_visible": str(original_ids.get("contract_id")),
         "F12_portfolio_visible": str(original_ids.get("portfolio_ref")),
         "F12_history": "版本 " + str(original_ids.get("authorization_version")),
@@ -137,6 +149,15 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     }
     exact = {
         **ro.EXACT_DOM_FIELDS,
+        "F01_draft": "草稿 " + str(original_ids.get("draft_id")),
+        **{"F02_v" + n + "_digest": original_ids.get("F02_v" + n + "_sha256") for n in "12"},
+        **{"F02_v" + n + "_disclosure": original_ids.get("F02_v" + n + "_disclosure") for n in "12"},
+        "F04_source": original_ids.get("conflict_sha256"),
+        "F04_before": original_ids.get("before_pct"), "F04_after": original_ids.get("after_pct"),
+        "F04_assigned": "已指派分析師 " + str(original_ids.get("analyst_id")),
+        "F11_publication": "原發布 " + str(original_ids.get("publication_id")),
+        "F11_receipt": f"回執 {original_ids.get('receipt_id')} · 事件 {original_ids.get('event_id')}",
+        "F11_entitlement": f"權益 {original_ids.get('entitlement_id')} · 快照版本 {original_ids.get('entitlement_version')}",
         "uc19_blocked_title": str(original_ids.get("work_title")),
         "x4_decision": str(original_ids.get("decision_id")),
         "F13_contract": str(original_ids.get("contract_id")),
@@ -389,8 +410,19 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(rule_version="v1", opportunity_version=2)
     if item_id == "F07":
         original_ids.update(rule_version="v1", offer="方案", month="2026-12", sample=5, denominator=4)
+    if item_id == "F01":
+        original_ids.update(returned_version=2, complaint_version=2)
+    if item_id == "F02":
+        original_ids.update(isolated_id="00000000-0000-4000-8000-000000000021", F02_v2_sha256="b" * 64,
+                            product_verified_version=1, research_verified_version=2, compliance_approved_version=3,
+                            pause_version=4, version=5)
+    if item_id == "F04":
+        original_ids.update(conflict_decision="00000000-0000-4000-8000-000000000022", before_pct="5%", after_pct="8%",
+                            reopen_version=3, supplement_version=4, assign_research_version=5, version=6)
     if item_id == "F05":
-        original_ids.update(review_version=1, professional_version=2)
+        original_ids.update(review_version=1, professional_version=2, draft_signed_sha256="c" * 64,
+                            uploaded_version_id="00000000-0000-4000-8000-000000000023",
+                            draft_signature_id="00000000-0000-4000-8000-000000000024")
     http_responses: list[dict[str, object]] = []
     for rule in contract["required_http"]:  # type: ignore[union-attr]
         sample_path = _sample_path_for_regex(str(rule["path_desc"])).replace("(", "").replace(")", "")

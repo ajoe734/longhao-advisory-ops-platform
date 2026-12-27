@@ -445,6 +445,7 @@ SIGNING_BLOCKS = {"PEOPLE_INSTRUMENT_CONFLICT": "有未解除的標的利益衝�
                   "PEOPLE_ACCESS_REVIEW_EXPIRED": "職權複核期限已到"}
 
 COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
+    "F02_quarantined", "F04_cannot_take",
     "no metrics or records after denial",
     "unexpected HTTP rejection",
     "maker_cannot_self_approve_refund",
@@ -469,7 +470,7 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "x7_member_a_feed_data_empty",
 ))
 COUNT_ONE_CHECKS: frozenset[str] = frozenset((
-    "checker_sees_approval_control",
+    "F04_received_once", "checker_sees_approval_control",
     "uc16_single_journal_entry",
     "x6_single_lookup_post",
     "x8_single_posting_after_replay",
@@ -506,7 +507,7 @@ BOOL_TRUE_CHECKS: frozenset[str] = frozenset((
     "uc21_return_focus_visible",
     "uc21_return_scroll_restored",
     "keyboard_after_query_return_ok",
-    "F01_return_focus_scroll",
+    "F01_user_focus", "F01_return_focus_scroll",
     "F20_same_focus",
     "F20_dual_scroll_restored",
 ))
@@ -895,6 +896,10 @@ def _is_approved_expected_4xx(
     return False
 
 
+CATALOG_REVIEWS = (("product_verified", "product-operator"), ("research_verified", "research-supervisor"),
+                   ("compliance_approved", "compliance-reviewer"), ("pause", "product-operator"))
+
+
 def _build_item_contracts(
     remaining_ids: tuple[str, ...],
     manual_matrix: dict[str, dict[str, object]],
@@ -999,12 +1004,12 @@ def _build_item_contracts(
     contracts["receipts"]["required_dom_checks"] = (
         "receipts_model_version", "receipts_bundle_sha", "receipts_publication_visible",
         "receipts_model_delivery", "audit_plans_heading", "receipts_audit_pack_sha",
-        "receipts_audit_events_visible",
+        "receipts_audit_events_visible", "receipts_outbox",
     )
     contracts["receipts"]["required_original_id_keys"] = (
         "signature_id", "report_version_id", "report_version_number",
         "bundle_manifest_sha256", "publication_id", "delivery_id", "content_sha256",
-        "audit_plan_id", "audit_pack_sha256", "recomputed_pack_sha256", "audit_plan_version",
+        "audit_plan_id", "audit_pack_sha256", "recomputed_pack_sha256", "audit_plan_version", "outbox_event_id",
     )
 
     # Flows (5 items)
@@ -1126,19 +1131,57 @@ def _build_item_contracts(
 
     # Screens (21 items)
     screen_http: dict[str, list[dict[str, object]]] = {
-        "F01": [_rule("GET", r"^/api/v1/work-items$", (200,), role=str(manual_matrix["F01"]["role"]))],
-        "F02": [_rule("GET", r"^/api/v1/catalog/models$", (200,), role=str(manual_matrix["F02"]["role"]))],
+        "F01": [
+            _rule("GET", r"^/api/v1/work-items$", (200,), role="service-agent"),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), role="service-agent", bind_id_key="case_id"),
+            _rule("GET", r"^/api/v1/work-items$", (200,), role="service-agent"),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)/responses$", (200,), role="service-agent-2", bind_id_key="support_case_id"),
+            _rule("POST", r"^/api/v1/service-response-drafts/([^/]+)/approval$", (201,), role="service-agent-2",
+                  bind_id_key="draft_id", if_match_from_id_key="draft_version",
+                  body_fields={"decision": "reject", "approval_mode": "human_reviewed", "reason_code": "needs_revision",
+                               "template_version": "manual", "policy_version": "synthetic-m13-service-v1"},
+                  body_id_keys={"draft_content_sha256": "draft_sha256"}),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)/responses$", (200,), role="service-agent-2", bind_id_key="support_case_id"),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), role="service-supervisor", bind_id_key="complaint_id"),
+            _rule("POST", r"^/api/v1/service-cases/([^/]+)/assignment$", (200,), role="service-supervisor",
+                  bind_id_key="complaint_id", if_match_from_id_key="before_version",
+                  body_fields={"reason_code": "independent_handler"}, body_id_keys={"assignee_id": "assignee_id"}),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), role="service-supervisor", bind_id_key="complaint_id"),
+        ],
+        "F02": [
+            _rule("GET", r"^/api/v1/catalog/portfolios$", (200,), role="research-supervisor"),
+            *(rule for action, role in CATALOG_REVIEWS for rule in (
+                _rule("GET", r"^/api/v1/catalog/portfolios$", (200,), role=role),
+                _rule("POST", r"^/api/v1/catalog/portfolios/([^/]+)/reviews$", (200,), role=role,
+                      bind_id_key="catalog_id", if_match_from_id_key=action + "_version",
+                      body_fields={"action": action, "reason_code": "f02_" + action},
+                      body_id_keys={"evidence_ref": action + "_evidence_id"}),
+                _rule("GET", r"^/api/v1/catalog/portfolios$", (200,), role=role),
+            )),
+        ],
         "F03": [
             _rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role=str(manual_matrix["F03"]["role"])),
             _rule("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", (200,), bind_id_key="customer_id", role=str(manual_matrix["F03"]["role"])),
         ],
-        "F04": [_rule("GET", r"^/api/v1/decision-cases$", (200,), role=str(manual_matrix["F04"]["role"]))],
+        "F04": [
+            _rule("GET", r"^/api/v1/decision-cases$", (200,), role="research-supervisor"),
+            _rule("GET", r"^/api/v1/decision-cases/([^/]+)$", (200,), role="research-supervisor", bind_id_key="conflict_decision"),
+            _rule("GET", r"^/api/v1/decision-cases/([^/]+)$", (200,), role="research-supervisor", bind_id_key="return_decision"),
+            *(rule for action in ("reopen", "supplement", "assign_research") for rule in (
+                _rule("POST", r"^/api/v1/decision-cases/([^/]+)/actions$", (200,), role="research-supervisor",
+                      bind_id_key="return_decision", if_match_from_id_key=action + "_version",
+                      body_fields={"action": action, "reason": "f04_" + action},
+                      body_id_keys={"analyst_id": "analyst_id"} if action == "assign_research" else None),
+                _rule("GET", r"^/api/v1/decision-cases/([^/]+)$", (200,), role="research-supervisor", bind_id_key="return_decision"),
+            )),
+        ],
         "F05": [
             _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions$", (201,), if_match_from_id_key="upload_version", bind_id_key="review_case_id", role="analyst", body_fields={"filename": "f05-revision.md"}),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="review_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="analyst-reviewer", body_fields={"review_type": "professional", "disposition": "approve"}),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="professional_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="compliance-reviewer", body_fields={"review_type": "compliance", "disposition": "approve"}),
             _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), role="analyst-signer", bind_id_key="uploaded_version_id"),
+            _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), role="analyst", bind_id_key="report_version_id"),
         ],
         "F06": [
             _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales"),
@@ -1174,7 +1217,10 @@ def _build_item_contracts(
             _rule("POST", r"^/api/v1/applications/([^/]+)/withdrawal$", (200,), if_match_from_id_key="before_version", bind_id_key="withdrawn_application_id", role="member-a", body_fields={"reason_code": "member_declined_subscription"}),
             _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="application_id", role="member-a"),
         ],
-        "F11": [_rule("GET", r"^/api/v1/deliveries$", (200,), role=str(manual_matrix["F11"]["role"]))],
+        "F11": [
+            _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
+            _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), role="service-agent", bind_id_key="publication_id"),
+        ],
         "F12": [
             _rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id", role="member-portfolio-advisor"),
             _rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id", role="member-b"),
@@ -1232,6 +1278,9 @@ def _build_item_contracts(
         ],
     }
     screen_roles: dict[str, set[str]] = {
+        "F01": {"service-agent", "service-agent-2", "service-supervisor"},
+        "F02": {role for _, role in CATALOG_REVIEWS},
+        "F11": {"delivery-operator", "service-agent"},
         "F05": {"analyst", "analyst-reviewer", "compliance-reviewer", "analyst-signer"},
         "F08": {"finance-operator", "finance-checker"},
         "F09": {"sales", "member-a"},
@@ -1244,17 +1293,25 @@ def _build_item_contracts(
         "F21": {"finance-operator", "compliance-reviewer"},
     }
     screen_dom_checks: dict[str, tuple[str, ...]] = {
-        "F01": ("F01_visible", "F01_filter_preserved", "F01_return_focus_scroll"),
-        "F02": ("F02_visible",),
+        "F01": ("F01_visible", "F01_filter_preserved", "F01_return_focus_scroll", "F01_user_focus",
+                "F01_draft", "F01_returned", "F01_assigned"),
+        "F02": ("F02_visible", "F02_quarantined", "F02_v1_digest", "F02_v2_digest",
+                "F02_v1_risk", "F02_v2_risk", "F02_v1_disclosure", "F02_v2_disclosure",
+                "F02_pending_research", "F02_pending_compliance", "F02_approved", "F02_paused",
+                "F02_listing_pending_research", "F02_listing_pending_compliance", "F02_listing_approved", "F02_listing_paused"),
         "F03": ("F03_visible", "F03_eligible_visible", "F03_exclusion_visible", "F03_needs_review_visible"),
-        "F04": ("F04_visible",),
-        "F05": ("F05_visible", "f05_source_download_sha256", "f05_diff_visible", "f05_signer_preview_visible"),
+        "F04": ("F04_visible", "F04_source", "F04_cannot_take", "F04_before", "F04_after", "F04_received_once",
+                "F04_assigned", "F04_review", "F04_history"),
+        "F05": ("F05_visible", "f05_source_download_sha256", "f05_diff_visible", "f05_signer_preview_visible",
+                "f05_signed_version", "f05_signed_bundle", "f05_signed_report"),
         "F06": ("F06_visible", "F06_consent", "F06_before", "F06_claimed"),
         "F07": ("F07_visible", "F07_cohort", "F07_sample"),
         "F08": ("F08_visible", "F08_trace_amounts", "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence", "F08_revenue_visible"),
         "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied", "F09_capacity", "F09_sales_cannot_order", "F09_no_disabled_purchase"),
         "F10": ("F10_error_preserved", "F10_input_kept", "F10_new_app_progress_visible", "F10_withdrawn_visible", "F10_visible", "F10_receipts_visible"),
-        "F11": ("F11_visible", "F11_unknown_notice"),
+        "F11": ("F11_visible", "F11_unknown_notice", "F11_delivered_id", "F11_delivered",
+                "F11_accepted_id", "F11_accepted", "F11_unknown_id", "F11_unknown", "F11_receipt", "F11_entitlement",
+                "F11_publication", "F11_revoked", "F11_replacement_id", "F11_correction"),
         "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible", "F12_history", "F12_withdraw"),
         "F13": ("F13_visible", "F13_contract", "F13_sources", "F13_cross_customer_denied", "F13_no_residual",
                 *(prefix + key for key in CUSTOMER_TABS for prefix in ("F13_", "F13_status_", "F13_restricted_", "F13_rows_"))),
@@ -1268,17 +1325,23 @@ def _build_item_contracts(
         "F21": ("snapshot", "metric", "source version", "denominator", "drill heading", "destination heading", "source route", "return to F21", "f21_denied_visible", "no metrics or records after denial"),
     }
     screen_id_keys: dict[str, tuple[str, ...]] = {
-        "F01": ("case_id", "case_version"),
-        "F02": ("catalog_ids", "version"),
+        "F01": ("case_id", "case_version", "support_case_id", "draft_id", "draft_version", "returned_version",
+                "draft_sha256", "approval_id", "complaint_id", "assignee_id", "before_version", "complaint_version"),
+        "F02": ("catalog_id", "isolated_id", "version", "F02_v1_sha256", "F02_v2_sha256", "F02_v1_disclosure",
+                "F02_v2_disclosure", *(action + suffix for action, _ in CATALOG_REVIEWS for suffix in ("_version", "_evidence_id"))),
         "F03": ("assessment_id", "customer_id", "evaluation_version"),
-        "F04": ("conflict_decision", "return_decision", "version"),
-        "F05": ("review_case_id", "uploaded_version_id", "report_version_number", "source_download_sha256", "review_version", "upload_version", "professional_version"),
+        "F04": ("conflict_decision", "return_decision", "version", "conflict_sha256", "event_id", "before_pct",
+                "after_pct", "analyst_id", "review_case_id", "reopen_version", "supplement_version", "assign_research_version"),
+        "F05": ("review_case_id", "uploaded_version_id", "report_version_number", "source_download_sha256", "review_version", "upload_version", "professional_version",
+                "report_version_id", "signature_id", "signed_file_sha256", "bundle_manifest_sha256", "report_sha256",
+                "draft_signature_id", "draft_signed_sha256"),
         "F06": ("opportunity_id", "rule_version", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"),
         "F07": ("sales_s01", "rule_version", "offer", "month", "sample", "denominator"),
         "F08": ("reconciliation_id", "review_evidence_id", "settlement_import_id", "checker_id", "before_version", "reconciliation_version", "payment_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
         "F09": ("models", "matching_version"),
         "F10": ("application_id", "withdrawn_application_id", "contract_id", "before_version", "application_version", "matching_version", "handoff_id"),
-        "F11": ("model_delivery", "delivery_version"),
+        "F11": ("model_delivery", "private_delivery", "unknown_delivery", "delivery_version", "publication_id",
+                "receipt_id", "event_id", "entitlement_id", "entitlement_version", "correction_id"),
         "F12": ("contract_id", "portfolio_ref", "workspace_version", "authorization_version"),
         "F13": ("customer_id", "contract_id", "customer_version"),
         "F14": ("evidence_id", "source_id", "response_draft_id", "draft_version", "after_note_version", "support_case_id", "complaint_id", "before_version", "case_version"),
@@ -2067,7 +2130,15 @@ def _validate_stateful_writes(
             require(UUID_RE.fullmatch(str(original_ids[key])) is not None, f"{item_id}: invalid {key}")
         require(original_ids["creator_id"] != original_ids["reviewer_id"], f"{item_id}: self approval")
         require(HEX64.fullmatch(str(original_ids["approved_revision_sha256"])) is not None, f"{item_id}: invalid approved digest")
-    if item_id == "X2":
+    if item_id == "F01":
+        require_inc("draft_version", "returned_version")
+        require_inc("before_version", "complaint_version")
+    elif item_id in ("F02", "F04"):
+        actions = [action for action, _ in CATALOG_REVIEWS] if item_id == "F02" else ["reopen", "supplement", "assign_research"]
+        versions = [a + "_version" for a in actions] + ["version"]
+        for a, b in zip(versions, versions[1:]):
+            require_inc(a, b)
+    elif item_id == "X2":
         require_inc("before_version", "workspace_version")
     elif item_id == "F06":
         require_inc("before_version", "opportunity_version")
@@ -2206,6 +2277,13 @@ EXACT_DOM_FIELDS = {
     "uc15_contract_operator_reads_effective": "effective",
     "x4_original_effective": "effective",
     "x4_service": "RESEARCH_ACCESS", "x4_right": "active", "x4_not_terminated": "未終止",
+    "F01_returned": "reject · human_reviewed", "F01_filter_preserved": "completed",
+    "F02_visible": "模型 Portfolio Catalog", "F02_v1_risk": "中", "F02_v2_risk": "中",
+    "F02_pending_research": "待研究核對", "F02_pending_compliance": "待法遵核准",
+    "F02_approved": "已核准上架", "F02_paused": "已暫停", "F02_listing_pending_research": "尚未上架",
+    "F02_listing_pending_compliance": "尚未上架", "F02_listing_approved": "v2", "F02_listing_paused": "尚未上架",
+    "F04_history": "f04_assign_research", "F04_review": "開啟研究覆核案件",
+    "F11_revoked": "狀態：withdrawn",
     "F12_withdraw": "撤回資料授權",
     **{"F13_" + key: label + "安全摘要" for key, label in CUSTOMER_TABS.items()},
     **{"F13_status_" + key: "來源狀態：available" for key in CUSTOMER_TABS},
@@ -2262,7 +2340,30 @@ def _validate_business_dom_values(
         require_contains("forms_f15_visible", "依原發票試算退款")
     elif item_id == "UC-15.entry":
         require_contains("uc15_contract_link_visible", str(original_ids["contract_id"]))
+    elif item_id == "F01":
+        require_contains("F01_visible", "我的工作")
+        require_exact_str("F01_draft", "草稿 " + str(original_ids["draft_id"]))
+        require_contains("F01_assigned", str(original_ids["assignee_id"]))
+    elif item_id == "F02":
+        for prefix in ("F02_v1", "F02_v2"):
+            require_exact_str(prefix + "_digest", str(original_ids[prefix + "_sha256"]))
+            require_exact_str(prefix + "_disclosure", str(original_ids[prefix + "_disclosure"]))
+        require(original_ids["catalog_id"] != original_ids["isolated_id"] and
+                original_ids["F02_v1_sha256"] != original_ids["F02_v2_sha256"], "F02: indistinguishable snapshots")
+    elif item_id == "F04":
+        require_contains("F04_visible", "異 hash 隔離中")
+        require_exact_str("F04_source", str(original_ids["conflict_sha256"]))
+        require_exact_str("F04_before", str(original_ids["before_pct"]))
+        require_exact_str("F04_after", str(original_ids["after_pct"]))
+        require_exact_str("F04_assigned", "已指派分析師 " + str(original_ids["analyst_id"]))
+        require(original_ids["conflict_decision"] != original_ids["return_decision"], "F04: wrong decision")
     elif item_id == "F05":
+        require_contains("f05_signed_version", str(original_ids["report_version_id"]))
+        require_contains("f05_signed_bundle", str(original_ids["bundle_manifest_sha256"]))
+        require_contains("f05_signed_report", str(original_ids["report_sha256"]))
+        require(all(original_ids[a] != original_ids[b] for a, b in (
+            ("uploaded_version_id", "report_version_id"), ("signature_id", "draft_signature_id"),
+            ("signed_file_sha256", "draft_signed_sha256"))), "F05: other report cannot satisfy draft signing")
         require_contains("f05_signer_preview_visible", str(original_ids["uploaded_version_id"]))
     elif item_id == "F06":
         require_contains("F06_visible", "新客有效留資／行銷聯絡")
@@ -2275,6 +2376,15 @@ def _validate_business_dom_values(
         require_exact_str("F07_sample", f"{sample}／{denominator}")
     elif item_id == "F08":
         require_exact_str("F08_revenue_visible", "批次 " + str(original_ids["revenue_run_id"]))
+    elif item_id == "F11":
+        for state, key in (("delivered", "model_delivery"), ("accepted", "private_delivery"), ("unknown", "unknown_delivery")):
+            require_contains("F11_" + state, "目前狀態：" + state)
+            require_contains("F11_" + state + "_id", str(original_ids[key]))
+        require_contains("F11_replacement_id", str(original_ids["correction_id"]))
+        require_contains("F11_correction", "更正原交付 " + str(original_ids["model_delivery"]))
+        require_exact_str("F11_publication", "原發布 " + str(original_ids["publication_id"]))
+        require_exact_str("F11_receipt", f"回執 {original_ids['receipt_id']} · 事件 {original_ids['event_id']}")
+        require_exact_str("F11_entitlement", f"權益 {original_ids['entitlement_id']} · 快照版本 {original_ids['entitlement_version']}")
     elif item_id == "F12":
         require_contains("F12_contract_visible", str(original_ids["contract_id"]))
         require_contains("F12_portfolio_visible", str(original_ids["portfolio_ref"]))
@@ -2385,6 +2495,7 @@ def _validate_business_dom_values(
         require_exact_str("uc21_recoverable_original_id", rec_id)
         require_exact_str("uc21_recoverable_original_id_after", rec_id)
     elif item_id == "receipts":
+        require_contains("receipts_outbox", str(original_ids["outbox_event_id"]))
         require_contains("receipts_publication_visible", str(original_ids["publication_id"]))
         require_contains("receipts_model_version", str(original_ids["report_version_id"]))
         require_contains("receipts_bundle_sha", str(original_ids["bundle_manifest_sha256"]))
@@ -2520,6 +2631,9 @@ def _validate_item(
             item_id not in KNOWN_PRODUCT_FAILURES_AT_M,
             f"{item_id}: known M={EXPECTED_PRODUCT_SHA[:8]} product failure must not be marked passed",
         )
+        require(item.get("missing_prerequisites") == [] and item.get("not_run_reason") is None
+                and item.get("first_failure_assertion") is None and item.get("defect_classification") is None
+                and screenshots.get("failure") is None, f"{item_id}: passed item retains skip or failure evidence")
         require(len(ui_interactions) >= 1, f"{item_id}: passed item requires real UI interaction")
         require(len(assertions) >= 1, f"{item_id}: passed item requires at least one assertion")
         require(all(a["passed"] is True for a in assertions), f"{item_id}: passed item has failing assertion")
@@ -2726,6 +2840,8 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
     # UC-16.recovered is the separately confirmed refund, not the unknown one.
     link("flow-private", "F12", "contract_id", "portfolio_ref", "workspace_version", "authorization_version")
     link("flow-private", "X2", "contract_id", "authorization_id", workspace_version="before_version")
+    link("F01", "F14", "support_case_id", "complaint_id")
+    link("flow-model", "F05", "report_version_id", "signature_id", "bundle_manifest_sha256")
     link("flow-standard", "F13", "customer_id", "contract_id", "customer_version")
     link("F13", "X4", "customer_id", contract_id="original_contract_id")
     link("forms", "F15", "payment_id", "invoice_line_id", "invoice_version", "recognition_id")
