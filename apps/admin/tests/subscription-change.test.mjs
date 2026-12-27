@@ -1654,3 +1654,27 @@ for (const [identity, linked] of [
     assert.deepEqual(ui.posts, []);
   });
 }
+
+for (const kind of ["termination", "renewal", "repricing"]) {
+  test("S04.3 rejects malformed evidence before confirmation and accepts correction: " + kind, async t => {
+    const termination = kind === "termination";
+    const path = termination ? "/termination" : "/amendments";
+    const ui = openContract(t, { routes: { ["POST " + contractUrl + path]: () => problem(422, "validation_error") } });
+    const send = await prepareChange(ui, kind);
+    if (kind === "repricing") ui.type("固定費用", "40000.00");
+    const field = termination ? "終止通知證據 ID" : "客戶同意證據 ID";
+    ui.type(field, "notice-61");
+    assert.ok(send.disabled);
+    assert.match(drawer(ui), /UUID 格式/);
+    send.form.dispatchEvent(new ui.window.Event("submit", { bubbles: true, cancelable: true }));
+    await delay(20);
+    assert.equal(ui.confirms.length, 0);
+    assert.equal(ui.posts.length, 0);
+    ui.type(field, " " + uuid(62) + " ");
+    await until(() => !send.disabled, "corrected evidence");
+    assert.doesNotMatch(drawer(ui), /UUID 格式/);
+    send.click();
+    await until(() => ui.posts.length === 1, "single submission");
+    assert.equal(ui.posts[0].body[termination ? "customer_request_evidence_id" : "customer_consent_evidence_id"], uuid(62));
+  });
+}

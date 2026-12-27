@@ -104,10 +104,12 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
     || services.some(row => typeof row.auto_renew === "boolean");
   const declined = period?.decision === "declined";
   const priceChanged = amount.trim() !== price;
+  const consentRequired = priceChanged || declined;
+  const invalidConsent = !!consent.trim() && !evidenceUuid.test(consent.trim());
   const canRenew = isAllowed(contract.allowed_actions, "create_contract_amendment") && canContinue && terms.length === 1
-    && !busy && !!start && difference === 0 && !!amount.trim() && (!priceChanged || !!consent.trim())
-    && (!declined || evidenceUuid.test(consent.trim()));
-  const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract");
+    && !busy && !!start && difference === 0 && !!amount.trim() && !invalidConsent && (!consentRequired || !!consent.trim());
+  const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract") && !busy
+    && !!requestedAt && !!effectiveAt && !!reason.trim() && evidenceUuid.test(evidence.trim());
   const scheduled = contract.termination_effective_at && contract.state !== "terminated";
   const timeline = refundDisplay(refund);
 
@@ -152,7 +154,8 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
         <input type="datetime-local" disabled={busy} required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
       <button type="button" disabled={!canContinue || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>
       <label>固定費用<input disabled={busy} required inputMode="decimal" value={amount} onChange={event => changeAmount(event.target.value)} /></label>
-      <label>客戶同意證據 ID<input disabled={busy} value={consent} required={priceChanged || declined} onChange={event => setConsent(event.target.value)} /></label>
+      <label>客戶同意證據 ID<input disabled={busy} value={consent} required={consentRequired} onChange={event => setConsent(event.target.value)} /></label>
+      {invalidConsent && <p role="alert">請核對客戶同意證據的 UUID 格式。</p>}
       {declined && <p>客戶已明示不續約。另行申辦下一期，請先取得新的本人同意並填入證據 ID。</p>}
       {priceChanged && <p>固定費用須符合公司核定方案。變更費用或起始時間後，請核對客戶同意的新版證據。</p>}
       {current && !canContinue && <p role="alert">無法核對目前期間的截止時間，請重新載入契約。</p>}
@@ -165,7 +168,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
 
     {relation === "termination" && <form onSubmit={event => {
       event.preventDefault();
-      if (canTerminate && !busy && requestedAt && effectiveAt && reason.trim() && evidence.trim()) {
+      if (canTerminate) {
         onTerminate({ requestedAt, effectiveAt, reasonCode: reason.trim(), evidenceId: evidence.trim(), refundEvaluationRequired });
       }
     }}>
@@ -189,8 +192,9 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
         onChange={event => { setRefundEvaluationRequired(event.target.checked); setEvidence(""); }} />原通知要求財會評估退款</label>
       {!refundEvaluationRequired && <p>僅限原通知載明不需評估時取消勾選。這次不新增退款評估，既有退款仍由財會處理。</p>}
       <label>終止通知證據 ID<input disabled={busy} required value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
+      {evidence && !evidenceUuid.test(evidence.trim()) && <p role="alert">請核對終止通知證據的 UUID 格式。</p>}
       <p>權益於生效時間截止，不等退款完成；退款與收入調整由財會依原款項處理。</p>
-      <button type="submit" disabled={!canTerminate || busy || !requestedAt || !effectiveAt || !reason.trim() || !evidence.trim()}>登記終止生效</button>
+      <button type="submit" disabled={!canTerminate}>登記終止生效</button>
     </form>}
   </section>;
 }
