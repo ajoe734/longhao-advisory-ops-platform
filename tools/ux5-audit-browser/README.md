@@ -42,3 +42,12 @@
 |收據與失敗|run_audit.py 的 results 將每寬度四條操作流程對應到 rows 十二筆。每筆 evidence 引用同輪原圖，checks 保留分步結果與實際寫入。assertion 指斷言不符，tool 指工具例外，均須人工定位|5f96f2f7 的 test_matrix 拒絕缺列、重複列及刪除斷言，並區分前列成功、當列失敗及下游缺資料。test_invalid 拒絕換 SHA、改摘要及超出畫面。代管工作失敗時仍須從原件回看第一個失敗與失敗截圖|
 
 在 5f96f2f7da83ba5480fb1644012154c4f86a3094 上述本機語法檢查、Node 2 項、Python 7 項與 `git diff --check 2aa55ba7 HEAD` 均退出 0。離線測試使用合成收據，未跑產品伺服器、瀏覽器或 PG。公開庫檢查在原工作樹因既有未追蹤 apps/admin/node_modules 絕對連結退出 1。無產品 API、資料庫結構或正式設定變更。最終工具 SHA、代管結果及逐張獨審需以後續同版紀錄為準。
+
+## PR #647 十二列首輪與驗證器修正
+
+從 a7c75ab9909522d14a002756c61e67c1860e22ab 普通推送至 31b360a9cd087c9994fc857892f523f4867dd53b，遠端與 PR head 一致。[十二列收證 52052785987](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52052785987) 與 [CI 52052785963](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52052785963) 只對應該工具版。產品仍固定為 230d4d6cb833e9ed94761f77fda6626f56f34b09。
+
+|觸發情境|定位與修正|離線回歸與限制|
+|---|---|---|
+|C-E01 退回後重讀被錯判|audit.mjs 的 fieldwork 以 audit-reviewer 送獨立複查並重讀，之後才切責任單位。31b360a9 的 verify_scenario.read 對所有 GET 固定要求主查。b917e142 的 verify_read 按動作核對原角色|test_return_readback_actor 接受複查員 returned 和主查 reload，對調即拒絕。實機仍須比對同輪 steps|
+|S20.3 再發截圖來自退回計畫仍通過|31b360a9 的 results 混用 field 與 normal 兩計畫。將 1600 寬的已結案後再發移到 field 並重算 rows，原 test_matrix 增補此例後退出 1。b917e142 分別綁定 S20.2、S20.3 各狀態的計畫|在工具目錄執行 python3 -B -m unittest -v test_receipt，8 項通過，退出 0。仍須獨審原圖確認文字及所在畫面|
