@@ -354,3 +354,31 @@ git diff --check b922c77e HEAD
 - C 19 過、D 21 過，均退出 0，零失敗、零略過，含 A、B 全部反例及 worker 全程驗證。Starlette TestClient 有棄用警告。
 - E 建置退出 0（有大於 500 kB 的產物警告），JSDOM 指定案例 1 過、0 略過，退出 0。未啟動伺服器。
 - 契約檢查退出 0，321 操作、634 schemas、76 事件。空白檢查退出 0。此基底 ci.yml 無 quick-checks，依 candidate-lifecycle 以本地驗證交審，完整 CI 另計。
+
+## 2026-12-27　PR #670 完整 CI 的 analytics 阻擋
+
+基底 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`，已審候選 `76819a7394b437809f865db8d78c24b043487858`。[完整 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52121822914/job/161168229788) 六個 job 中五個成功。contracts-and-documentation 的 recovery 910 過，analytics 379 過、13 xfail、1 敗。候選與基底的差異僅在 recovery 的四個檔案。
+
+| 觸發 | 正式路徑與結果 | 修正邊界 |
+| --- | --- | --- |
+| analytics 歷史聯絡快照 | `test_ux5_remaining_product_gaps.py:1396,1404` 透過 Seeder POST source-case，進入 #619 的 `apps/api/src/modules/crm/ux_sources.py::_record_contact`。原案例首筆 422 contacted_at。只補時間及 phone 仍 422 need_summary。兩次均退出 1。 | interested 補聯絡時間、管道和需求，deferred 補未來約定時間。下列記憶體探測退出 0，三次命令及反轉順序後的歷史斷言均通過。保留 M10 檢核。analytics 測試檔超出本卡範圍，尚未落檔。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 兩者仍待驗收。 | 本次僅定位 CI，未變更產品、契約或 migration。未新增瀏覽器、持久復原或外部驗收證據。 |
+
+在上述候選以 Python 3.12 執行。兩條命令均有 Starlette TestClient 棄用警告。第二條僅替換合成資料，沿用正式 API 和原測試的全部斷言。
+
+```bash
+PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering --tb=short
+PYTHONPATH=apps/api/src:. python3 - <<'PY'
+import inspect,pytest,textwrap
+from tests.modules.analytics import test_ux5_remaining_product_gaps as m
+f=m.test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering
+src=textwrap.dedent(inspect.getsource(f))
+old='"next_step": "call back"'
+assert src.count(old)==1
+ns=vars(m).copy()
+exec(src.replace(old,old+', "contacted_at": iso(t_int), "channel": "phone", "need_summary": "合成研究訂閱需求"').replace('"next_step": "next week"', '"next_step": "next week", "next_step_due_at": iso(t_def + timedelta(days=7))'),ns)
+with pytest.MonkeyPatch.context() as mp:
+    ns[f.__name__](mp)
+print("probe passed")
+PY
+```
