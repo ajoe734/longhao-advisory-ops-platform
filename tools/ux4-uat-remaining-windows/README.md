@@ -30,6 +30,29 @@
 | X5 查不到發布 | 下列 `a74dacba` 原件在舊版覆核 412 後等不到發布 GET。M 的 UI-17 路由要求參數，交付清單只提供發布 ID。 | `1f0a8cd8` 以 `/publications/synthetic-id` 開清單，展開報告版次，使用已知發布和交付作對照，按 publication_id 關聯並拒絕不完整清單。 |
 | 同類操作 | 只切到覆核角色、只看案件歷程、只開復原佇列或只看 KPI 首頁。 | `a6c6140c` 在 UC-15 退回後，由 F08 以 M 測試資料覆核原差異再查收入。F14 分開內部筆記、來訊摘要及新回覆草稿，不核准或傳送。F20 查原、交接、還原焦點和雙捲動。F21 套用期間、向下查詢、回跳與角色拒絕。 |
 
+### R5 追加重現與修正
+
+Codex2 退回的候選為 `f8b1bb6b034f4338f7e113e733bf95d9fdb3aa96`，其收證版為下方 R4 的 `8522d125`。後續診斷版 `033f3c0f2cce05cff2fc3dba8873e7ac0d3b2291` 在 [52046248974/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52046248974) 保留了 265 張圖，60 通過、2 失敗、27 未執行。原件 `17951729512` 的 ZIP SHA-256 為 `b52513a2efc202958c21b080933b18d9b7acbf3d249c8c15dacd51cb324d50cc`，收據為 `cfe697db4ee1cc30453b69c6b9e0231891aabc0084bbd3d46ca6f175bebc8f64`。同版[原型](../ux4-uat-prototype-windows/README.md)仍缺授權。兩批完整性各退出 0，嚴格檢查各退出 1。四批對帳 390 個唯一 ID，116 通過、7 失敗、267 未執行、缺 0。X5 這次有發布查詢，但仍缺當版凍結控制項的直接證據。兩項新失敗均為工具誤判，保留原狀。
+
+| 觸發條件及舊結果 | 修改位置與回歸邊界 |
+| --- | --- |
+| UC-18.exception 與 F17 把文件的 TBD 當成服務的核定狀態。以 `f454476c` 跑 `unittest discover -s tools/ux4-uat-remaining-windows -k uc18_rejects`，只讀制度或標題的兩個反例都被誤收。 | `b2a17753`、`31fba5fc` 分驗送審中不能使用、退修、改版、異人核可、同用途重送 409 及獨立回查。解析 M 的 `application/problem+json`，對照回執與原素材。 |
+| F17 缺異人退修前提，X5 未驗 UI-15 當版停用。合成補件 `all.patch` SHA-256 為 `f3f8c4bda9190d6b26fde12f7815da0c1ba642c9e20adc6a825d56e85853472a`。在 `ef1d9c97` 刪除另一服務或改成一起關閉，`-k unaffected_service` 兩例仍誤收。 | `prepare_policy_fixture` 僅在測試宿主以合成身分透過既有 API 建立異人退回。只在 F17 暫停合成模型核定，結束即還原。M 的服務判定、讀取與 UI 照常執行。`7574418c` 強制核對兩個服務的相反狀態及同一制度版本的提案人、退修人與時間。X5 查原報告版本及實際停用控制項。 |
+| `180a5a7d` 上將上述 27 項未執行改標通過並補序號，F01、F04、F05、receipts 曾誤收。`d560013d` 的 `-k partial_screens` 另重現 12 個部分畫面或前提矛盾反例。 | `6cd0e1a5`、`e5edea80` 在工作清單返回時移焦，再以不同角色退回原草稿、指派原申訴。F02 核兩版快照、三方依序覆核及暫停。F04 對照衝突案與補證案，重啟、補研及指派。F11 分查受理、送達、未知、撤回及更正。F05 編修稿與既簽模型分開，無同版簽驗不得通過。receipts 缺可見 outbox 證據時保留未執行。清除略過原因並改標的 27 份副本於 `092656a8` 全被拒收。 |
+| 付款、素材、申報、稽核回查缺原件識別，誤用一般 ID 當版次，或只讀取標題。 | `f454476c`、`180a5a7d` 核對版次來源、前後讀寫順序與精確文字。X4 核原權益，F12/F13 查原人與摘要，F15 驗更正試算，UC-19 查迴避與轉派，UC-21 查恢復及 KPI。每項缺前提與斷言失敗分列。 |
+
+### 離線檢查與資料範圍
+
+固定 M 的封存副本與 C 的 Git tree 均為 `5011e4f20f1a42369fd8ef283aafc88058bb8ebd`。下表命令均退出 0。Python 模組測試使用 `PYTHONPATH=.:apps/api/src`。TestClient 直接呼叫本機合成宿主，不監聽連線。三個 adapter 測試只涵蓋本庫模擬供應端，未接線或改動任何外部專案。
+
+| 執行位置及命令 | 實測結果 |
+| --- | --- |
+| M，`python3 -B scripts/validate_docs.py`、`python3 -B scripts/validate_contracts.py` | 14 模組、240 API、224 驗收案例、406 schemas、64 事件，447 正例及 475 反例。 |
+| M，`python3 -B -m pytest -q tests/modules/ownership_pool/test_authorization.py` | RBAC 16 通過。 |
+| M，依序令 module 為 `pantheon_intake`、`agora_review`、`legendflow_delivery` 並執行 `python3 -B -m pytest -q "tests/modules/$module/test_contract_worker_http.py" --tb=short` | 12、8、30 通過。 |
+| M，`python3 -B -m pytest -q tests/e2e/ux4_uat qa/test_ux_v4_compliance.py`、`npm run build --prefix apps/admin` | 53 通過、77 子測試通過，TestClient 有棄用警告。前端建置完成 204 模組，含大於 500 kB 的分塊警告。 |
+| `092656a8f9cc9418202cbb6fa295af181697fe0e`，下方 Node 與 Python 命令，另指定 `UX4_R5_OPERATIONS_ZIP` 為 R4 原件 `17941777185`，`UX4_R4_OPERATIONS_ZIP` 為 R3 原件 | Node 51 及 Python 32 通過。四批測試逐圖重算雜湊。Markdown 逐 ID 指向同批原件，JSON `items[].screenshot_sha256` 保留圖檔摘要。兩支 workflow 另核對 5、4 個完整 SHA、同庫判斷、唯讀權限及停用 checkout 憑證留存。 |
+
 ### 逐 ID 對帳及離線重現
 
 診斷版 `a74dacbaf0187e6f39ffcad17597b91809c1c213` 的 Windows [52040713668/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52040713668) 失敗。保留 ZIP `17950026886`，SHA-256 `fec79a9c63ecd72620ff6b782c3b08f55a55244d7e07465def93df0acadf4a63`，收據 `83679f16e2994739cb18bad3646b5650e891fdc06bfec19809750d0f2ebac6e4`。原件完整，63 通過、X5 失敗、25 未執行。同版原型 [52040713658/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52040713658) 共 231 項未執行。用該版程式及下方 DEV-7、DEV-8 原件執行四批 `--require-complete-390` 退出 0，119 通過、6 失敗、265 未執行、缺 0。六項失敗含 X5 及歷史 `UC-01.return`、`UC-02.return`、`UC-06.entry`、`UC-06.recovered`、`UC-08.recovered`。這是修正前的分類，不構成驗收。

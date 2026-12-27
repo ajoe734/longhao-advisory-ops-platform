@@ -28,6 +28,8 @@
 
 在 `a6c6140c151de17209137c49ee809d4ee9c61771` 執行 `node --check tools/ux4-uat-prototype-windows/prototype.mjs` 及下方 Python 套件的七個無伺服器測試，均退出 0。本機依 VM 限制排除 `test_mock_cdp_authorized_wrong_dest_wrong_page_and_auth_gate`，該測試會開啟本地伺服器。兩個 workflow 自 `810aac77` 未變，僅同庫、內容唯讀、固定 action SHA，未使用 secrets。
 
+診斷版 `033f3c0f2cce05cff2fc3dba8873e7ac0d3b2291` 的 [52046248949/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52046248949) 原件 `17951853148` 的 ZIP SHA-256 為 `1f328c11811bc566cc6736aee5961735a594cee8ed5c36ae22217d2cb618cbd4`，收據為 `fd1239e1e115b4805ceab4e45098248fab6f4e56722eed668f89a732f44b1726`。完整性驗證退出 0，嚴格驗證退出 1，231 項未執行。在 `092656a8` 以 `node --check tools/ux4-uat-prototype-windows/prototype.mjs` 檢查語法，並透過 Python unittest 執行 7 個無監聽測試，均退出 0。本機排除需要 CDP 測試伺服器的案例，留給受控 Windows workflow。原型工作階段、法遵核定與真實外部整合仍待母卡驗收。
+
 ## R4 歷史執行紀錄（Commit A 正式探測與 Commit B README-only 紀錄）
 
 | 項目 | 結果 |
