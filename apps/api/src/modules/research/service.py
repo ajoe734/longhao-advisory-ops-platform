@@ -5,6 +5,7 @@ import json
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from functools import partial
 from hashlib import sha256
 from threading import RLock
 from typing import Any, Protocol
@@ -20,6 +21,7 @@ from modules.publication.domain import DomainError as PublicationDomainError
 
 from modules.pantheon_intake.domain import external_ref_key
 from modules.decision.research import MEMBER_REVIEW_SCOPE, SHARED_DISTRIBUTION_SCOPE
+from modules.decision.research_port import hold_research
 from modules.report_signature.ports import FakeCandidateLineage, FakeReviewCaseDirectory, ObjectAssetPort
 from . import issues as issue_log
 from .artifacts import check_file, check_private, compare, evidence, metadata, save_file, shared_asset
@@ -1078,7 +1080,8 @@ class ResearchWorkbench:
                 "service_codes": ["RESEARCH_DRAFT_ONLY"], "required_entitlement_state": "active",
                 "restriction_policy_version": "ux4-research-draft",
             }
-            version = service.create_report_version(context, report_id, {
+            # A member's manifest is registered while M07 commits, so the usual order is taken first.
+            version = hold_research(self.world, partial(service.create_report_version, context, report_id, {
                 "source_candidate_id": scope.case.candidate_id,
                 "source_artifact_ref": adoption["artifact"] if adoption else scope.case.current_artifact_ref(),
                 "report_asset_id": asset.asset_id, "report_content_sha256": asset.sha256,
@@ -1089,7 +1092,7 @@ class ResearchWorkbench:
                 "valid_from": wire_time(now), "valid_until": wire_time(now + timedelta(days=30)),
                 **({"supersedes_version_id": body["base_version_id"]} if body.get("base_version_id") else {}),
             }, expected_version=report_version, idempotency_key=f"research-version:{fingerprint}",
-                correlation_id=correlation, research_intake_only=True).data
+                correlation_id=correlation, research_intake_only=True)).data
         except DomainError as exc:
             raise PlatformError(exc.status, exc.code, "M07 未接受報告版本。") from exc
         return report_id, version
@@ -1158,6 +1161,14 @@ class ResearchWorkbench:
 
     def step(self, principal: Principal, case_id: str, name: str, body: dict, expected: int, key: str, correlation: str):
         """One return, answer, resolution, takeover or end, with the same receipt rules as every other command."""
+        run = partial(self._step, principal, case_id, name, body, expected, key, correlation)
+        if name != "not_adopt":
+            return run()
+        # An end and a signature exclude each other, also for research without a decision case.
+        with self._lock:
+            return hold_research(self.world, run)
+
+    def _step(self, principal: Principal, case_id: str, name: str, body: dict, expected: int, key: str, correlation: str):
         with self._lock:
             # The same words may be needed again later in the case, so the caller's key identifies the command.
             command = canonical_hash([case_id, name, key])
@@ -1378,7 +1389,7 @@ class ResearchWorkbench:
                     else f"research:{source.external_candidate_id}",
                     "research_origin_ref": origin_ref,
                 }, idempotency_key=f"research-publication-series:{fingerprint}", correlation_id=correlation).data
-                formal = report_service.create_report_version(report_context, report.id, {
+                formal = hold_research(self.world, partial(report_service.create_report_version, report_context, report.id, {
                     "source_candidate_id": scope.case.candidate_id,
                     "source_artifact_ref": origin_ref,
                     **({"decision_scope": decision_scope} if decision_scope else {}),
@@ -1397,7 +1408,7 @@ class ResearchWorkbench:
                     "valid_from": body["valid_from"], "valid_until": body["valid_until"],
                     "supersedes_version_id": version.id,
                 }, expected_version=report.version, idempotency_key=f"research-publication-report:{fingerprint}",
-                    correlation_id=correlation).data
+                    correlation_id=correlation)).data
                 recommendation = publication_service.create_recommendation_version(
                     publication_context, series["id"], {
                         "action": body["action"], "rationale": body["rationale"],

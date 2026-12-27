@@ -184,6 +184,24 @@ class DecisionCase:
         })
 
 
+class ResearchState:
+    """What M06 and M07 say now about research handed over from a decision. Nothing is connected here.
+
+    Never call it while M05 is held, except from ``hold``: M07 asks M05 again while it signs."""
+
+    def hold(self, command: Callable[[], Any]) -> Any:
+        """Run a decision command while no one can assign, send or sign the research it depends on."""
+        return command()
+
+    def assignees(self, cases: list[DecisionCase]) -> dict[str, str | None]:
+        """The analyst responsible now, by decision case ID. A reassignment is recorded only in M06."""
+        return {case.id: case.assigned_analyst_id for case in cases}
+
+    def decline_block(self, case: DecisionCase) -> str | None:
+        """``signature_pending`` or ``signed`` when the research can no longer be ended from the decision."""
+        return None
+
+
 class DecisionInbox:
     def __init__(
         self, intake: DecisionIntake,
@@ -194,8 +212,7 @@ class DecisionInbox:
         *, clock: Callable[[], datetime] = utc_now, repository: Any | None = None,
         explain_exclusions: Callable[[DecisionCase, datetime], list[dict[str, Any]]] | None = None,
         find_impact: Callable[[DecisionCase], dict[str, Any]] | None = None,
-        current_assignee: Callable[[DecisionCase], str | None] | None = None,
-        decline_blocker: Callable[[DecisionCase], str | None] | None = None,
+        research_state: ResearchState | None = None,
     ) -> None:
         self.intake = intake
         self._find_research = find_research
@@ -205,27 +222,9 @@ class DecisionInbox:
         self._clock = clock
         self._explain_exclusions = explain_exclusions
         self._find_impact = find_impact
-        self._current_assignee_lookup = current_assignee
-        self._decline_blocker_lookup = decline_blocker
+        # Bound by the platform once M06 and M07 are mounted.
+        self.research_state = research_state or ResearchState()
         self.repository = repository or InMemoryDecisionRepository()
-
-    def bind_current_assignee(self, lookup: Callable[[DecisionCase], str | None] | None) -> None:
-        """Bind a read-only lookup for the linked review case's current assignee."""
-        self._current_assignee_lookup = lookup
-
-    def bind_decline_blocker(self, lookup: Callable[[DecisionCase], str | None] | None) -> None:
-        """Bind a read-only lookup reporting signature_pending/signed research state that blocks decline."""
-        self._decline_blocker_lookup = lookup
-
-    def _current_assignee(self, case: DecisionCase) -> str | None:
-        if not case.review_case_id or self._current_assignee_lookup is None:
-            return case.assigned_analyst_id
-        return self._current_assignee_lookup(case)
-
-    def _decline_block(self, case: DecisionCase) -> str | None:
-        if case.state != "handed_off" or not case.review_case_id or self._decline_blocker_lookup is None:
-            return None
-        return self._decline_blocker_lookup(case)
 
     def ingest(
         self, tenant: str, actor: str, event: dict[str, Any], key: str, correlation_id: str,
@@ -370,19 +369,13 @@ class DecisionInbox:
         self, principal: Principal, kind: str | None, search: str, review_id: str | None, after: str | None, limit: int,
     ) -> dict[str, Any]:
         self._require_role(principal, READ_ROLES)
-        def read(store: DecisionStore) -> dict[str, Any]:
-            matches = [
+        def read(store: DecisionStore) -> tuple[list[DecisionCase], list[dict[str, Any]]]:
+            return [
                 case for case in reversed(store.cases.values())
                 if case.source.visible_to(principal) and (kind is None or case.source.kind == kind)
                 and (review_id is None or case.review_case_id == review_id)
                 and self._matches_search(case, search.casefold())
-            ]
-            # Work that is stopped comes first, then what a person can act on, newest decision first.
-            assignees = {case.id: self._current_assignee(case) for case in matches}
-            matches.sort(key=lambda case: datetime.fromisoformat(case.event["decided_at"]), reverse=True)
-            matches.sort(key=lambda case: 3 if case.terminal else 0 if case.conflict_pending or case.source_blocked
-                         else 2 if case.next_step_for(assignees[case.id]) == "continue_research" else 1)
-            source_quarantine = [
+            ], [
                 # Rows kept before the kind was recorded could only be member sources.
                 {**row, "source_time": row.get("source_time"), "event_version": row.get("event_version"),
                  "portfolio_kind": row.get("portfolio_kind", "member"), "correction_fields": row.get("correction_fields", []),
@@ -391,25 +384,30 @@ class DecisionInbox:
                 if tenant == str(principal.tenant_id) and "research_supervisor" in principal.roles
                 and kind in (None, row.get("portfolio_kind", "member")) and review_id is None and search.casefold() in event_id
             ]
-            counts = {
-                "pending": sum(case.state in {"received", "opened"} and not case.conflict_pending and not case.source_blocked for case in matches),
-                "needs_evidence": sum(case.state == "needs_evidence" and not case.conflict_pending and not case.source_blocked for case in matches),
-                "returned": sum(case.state == "returned" and not case.conflict_pending and not case.source_blocked for case in matches),
-                "quarantined": sum((case.conflict_pending or case.source_blocked) and not case.terminal for case in matches)
-                + sum(row["resolved_at"] is None for row in source_quarantine),
-            }
-            if after is not None:
-                index = next((index for index, case in enumerate(matches) if case.id == after), None)
-                if index is None:
-                    raise PlatformError(422, "DECISION_CURSOR_INVALID", "請以相同篩選條件重新讀取清單。")
-                matches = matches[index + 1:]
-            return {
-                "items": [case.summary(assigned_analyst_id=assignees[case.id]) for case in matches[:limit]],
-                "next_after_id": matches[limit - 1].id if len(matches) > limit else None,
-                "counts": counts, "source_quarantine": source_quarantine[:50],
-            }
 
-        return self.repository.read(read)
+        matches, source_quarantine = self.repository.read(read)
+        assignees = self.research_state.assignees(matches)
+        # Work that is stopped comes first, then what a person can act on, newest decision first.
+        matches.sort(key=lambda case: datetime.fromisoformat(case.event["decided_at"]), reverse=True)
+        matches.sort(key=lambda case: 3 if case.terminal else 0 if case.conflict_pending or case.source_blocked
+                     else 2 if case.next_step_for(assignees[case.id]) == "continue_research" else 1)
+        counts = {
+            "pending": sum(case.state in {"received", "opened"} and not case.conflict_pending and not case.source_blocked for case in matches),
+            "needs_evidence": sum(case.state == "needs_evidence" and not case.conflict_pending and not case.source_blocked for case in matches),
+            "returned": sum(case.state == "returned" and not case.conflict_pending and not case.source_blocked for case in matches),
+            "quarantined": sum((case.conflict_pending or case.source_blocked) and not case.terminal for case in matches)
+            + sum(row["resolved_at"] is None for row in source_quarantine),
+        }
+        if after is not None:
+            index = next((index for index, case in enumerate(matches) if case.id == after), None)
+            if index is None:
+                raise PlatformError(422, "DECISION_CURSOR_INVALID", "請以相同篩選條件重新讀取清單。")
+            matches = matches[index + 1:]
+        return {
+            "items": [case.summary(assigned_analyst_id=assignees[case.id]) for case in matches[:limit]],
+            "next_after_id": matches[limit - 1].id if len(matches) > limit else None,
+            "counts": counts, "source_quarantine": source_quarantine[:50],
+        }
 
     @staticmethod
     def _matches_search(case: DecisionCase, search: str) -> bool:
@@ -420,7 +418,8 @@ class DecisionInbox:
 
     def get_case(self, principal: Principal, case_id: str) -> dict[str, Any]:
         self._require_role(principal, READ_ROLES)
-        return self.repository.read(lambda store: self._view(self._stored_case(store, principal, case_id), principal))
+        case = self.repository.read(lambda store: self._stored_case(store, principal, case_id))
+        return self._view(case, principal)
 
     def act(
         self, principal: Principal, case_id: str, body: dict[str, Any], expected_version: int,
@@ -451,7 +450,7 @@ class DecisionInbox:
                 raise PlatformError(412, "DECISION_VERSION_STALE", "案件已更新，請重新載入。")
             if action in SUPERVISOR_ACTIONS and role != "research_supervisor":
                 raise PlatformError(403, "DECISION_SUPERVISOR_REQUIRED", "需由研究主管處理隔離、核定時限或指派研究。")
-            current_assignee = self._current_assignee(case)
+            current_assignee = self.research_state.assignees([case])[case.id]
             assigned_research = case.state == "handed_off" and current_assignee == actor
             if case.owner_actor_id not in (None, actor) and role != "research_supervisor" and not (
                 action == "decline" and assigned_research
@@ -470,7 +469,7 @@ class DecisionInbox:
             due_at = datetime.fromisoformat(body["due_at"]) if body.get("due_at") else None
             if due_at is not None and due_at <= now:
                 raise PlatformError(422, "DECISION_DUE_AT_INVALID", "期限必須晚於目前時間。")
-            decline_block = self._decline_block(case)
+            decline_block = self.research_state.decline_block(case)
             if action not in self._actions(case, principal, assigned_analyst_id=current_assignee,
                                            decline_blocked=decline_block is not None):
                 if action == "decline" and decline_block == "signature_pending":
@@ -588,7 +587,8 @@ class DecisionInbox:
             store.receipts[receipt_key] = (fingerprint, value)
             return value, False, None
 
-        value, replayed, error = self.repository.atomic(transaction)
+        # The research is held first, so what is checked in it still stands when the decision is written.
+        value, replayed, error = self.research_state.hold(lambda: self.repository.atomic(transaction))
         if error is not None:
             status, code, detail, retryable = error
             raise PlatformError(status, code, detail, retryable=retryable)
@@ -882,8 +882,8 @@ class DecisionInbox:
     ) -> dict[str, Any]:
         if research is None:
             research = self._find_research(case, self._clock()) if case.state == "opened" and not case.conflict_pending and not case.source_blocked else []
-        current_assignee = self._current_assignee(case)
-        decline_block = self._decline_block(case)
+        current_assignee = self.research_state.assignees([case])[case.id]
+        decline_block = self.research_state.decline_block(case)
         actions = self._actions(case, principal, assigned_analyst_id=current_assignee,
                                 decline_blocked=decline_block is not None)
         return deepcopy({
