@@ -29,6 +29,14 @@ diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
 +M09,list_deliveries,GET,/deliveries,service_agent|delivery_operator|delivery_supervisor|sales,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
  M09,receive_message_receipt,POST,/webhooks/message-receipts,messaging_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
  M09,reconcile_delivery,POST,/deliveries/{delivery_id}/reconciliation,delivery_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+diff --git a/apps/admin/src/shell/workbench.tsx b/apps/admin/src/shell/workbench.tsx
+--- a/apps/admin/src/shell/workbench.tsx
++++ b/apps/admin/src/shell/workbench.tsx
+@@ -72,3 +72,3 @@
+   { key: "research", label: "研究與決策", frames: ["S05.1", "S05.2", "S06.1", "S06.2", "S07.1", "S07.2"], path: "/research/candidates", requiredRoles: [...candidateReaderRoles, "research_supervisor"] },
+-  { key: "delivery", label: "發布與交付", frames: ["S08.1", "S08.2"], path: "/deliveries", requiredRoles: ["delivery_operator", "service_agent"] },
++  { key: "delivery", label: "發布與交付", frames: ["S08.1", "S08.2"], path: "/deliveries", requiredRoles: ["delivery_operator", "service_agent", "delivery_supervisor"] },
+   { key: "crm", label: "業務機會與績效", frames: ["S11.1", "S11.2", "S11.3", "S12.1", "S12.2", "S12.3", "S12.4", "S13.1", "S13.2", "S13.3"], path: "/crm/worklists", requiredRoles: ["sales", "sales_supervisor", "marketing"] },
 diff --git a/apps/admin/src/screens/research.tsx b/apps/admin/src/screens/research.tsx
 --- a/apps/admin/src/screens/research.tsx
 +++ b/apps/admin/src/screens/research.tsx
@@ -99,7 +107,7 @@ diff --git a/apps/admin/tests/ux5-delivery-history.mjs b/apps/admin/tests/ux5-de
 new file mode 100644
 --- /dev/null
 +++ b/apps/admin/tests/ux5-delivery-history.mjs
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,73 @@
 +// Run after npm run build, from apps/admin. jsdom does not measure layout.
 +import assert from "node:assert/strict";
 +import { createRequire } from "node:module";
@@ -113,14 +121,15 @@ new file mode 100644
 +  const { JSDOM } = createRequire(resolve("package.json"))("jsdom");
 +  const dist = pathToFileURL(resolve("dist") + "/");
 +  const publication = crypto.randomUUID();
-+  const url = "https://synthetic.invalid/admin/?as=delivery#/deliveries?publication=" + publication;
++  const customer = crypto.randomUUID();
++  const url = "https://synthetic.invalid/admin/?as=delivery#/deliveries?publication=" + publication + "&customer_id=" + customer;
 +  const { window } = new JSDOM(readFileSync(new URL("index.html", dist), "utf8"), { url, pretendToBeVisual: true });
 +  t.after(() => window.close());
 +  Object.defineProperties(window, { innerWidth: { value: 1440 }, innerHeight: { value: 900 } });
 +  for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement", "Element"]) {
 +    globalThis[key] = window[key];
 +  }
-+  const row = { id: crypto.randomUUID(), tenant_id: crypto.randomUUID(), customer_id: crypto.randomUUID(),
++  const row = { id: crypto.randomUUID(), tenant_id: crypto.randomUUID(), customer_id: customer,
 +    version: 1, content_sha256: "a".repeat(64), channel: "legendflow", state: "unknown", purpose: "service",
 +    report_version_id: crypto.randomUUID(), publication_id: publication, link_check_available: true,
 +    allowed_actions: ["reconcile_delivery"], attempt_count: 1 };
@@ -143,6 +152,7 @@ new file mode 100644
 +      assert.equal(u.searchParams.get("publication_id"), row.publication_id);
 +      return Response.json({ items: [{ ...row, link_status: status }] });
 +    }
++    assert.equal(u.searchParams.get("customer_id"), customer);
 +    return Response.json({ items: [row, notice], as_of: "2026-12-26T00:00:00Z" });
 +  };
 +  const until = async fn => {
