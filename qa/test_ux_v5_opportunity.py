@@ -179,11 +179,11 @@ def closed(s, contract, row, outcome="declined"):
     return act(s, contract, seller, path, current.etag, "close_failed", outcome=outcome)
 
 
-def follow_on(s, member, **changes):
+def follow_on(s, member, *, contract_id=None, **changes):
     """A contract that names this one as its predecessor, written to M02 directly. Signing one belongs to UX5-SUBSCRIPTION."""
     def sign(state):
         old = state.contracts[s.world.tenant_id, member["contract_id"]]
-        added = replace(old, id=str(uuid4()), preceding_contract_id=old.id, **changes)
+        added = replace(old, id=contract_id or str(uuid4()), preceding_contract_id=old.id, **changes)
         state.contracts[s.world.tenant_id, added.id] = added
         return added.id
 
@@ -937,7 +937,7 @@ def test_k_manual_expiry_is_not_an_automatic_charge_exception(s, contract, monke
     assert not opportunities(s, customer)
 
 
-def renewal_cycle(s, monkeypatch, automatic=True, consent=True):
+def prepare_cycle(s, monkeypatch, automatic, consent):
     member = enrol(s, monkeypatch, "standard")
     contract, rights = originals(s, member)
     end = ends_at(rights)
@@ -955,6 +955,11 @@ def renewal_cycle(s, monkeypatch, automatic=True, consent=True):
     advance(end - timedelta(days=20))
     event, = native(s, "S05", member["customer_id"])
     event = replace(event, consent_granted=consent)
+    return member, contract, end, event, advance
+
+
+def renewal_cycle(s, monkeypatch, automatic=True, consent=True):
+    member, contract, end, event, advance = prepare_cycle(s, monkeypatch, automatic, consent)
     feed(s, monkeypatch, event)
     first, = generate(s, "S05").body["decisions"]
     return member, contract, end, event, first, advance
@@ -1064,3 +1069,77 @@ def test_l_control_no_continuation(s, monkeypatch, paid):
     assert row["reason"] == ("paid_pending_activation" if paid else "prior_service_inactive")
     assert row["handler"] == "contract_operations"
     assert not opportunities(s, member["customer_id"])
+
+
+@pytest.mark.parametrize("mode", ["automatic", "paid", "manual"])
+@pytest.mark.parametrize("early", [True, False])
+def test_m1_cancel_before_continuation(s, monkeypatch, mode, early):
+    manual = mode == "manual"
+    member, contract, end, event, advance = prepare_cycle(s, monkeypatch, not manual, True)
+    customer = member["customer_id"]
+    if mode == "paid":
+        intent = payment_intent(s, member, renewal_invoice(s, member, contract))
+        assert payment_result(s, intent, "paid")["status"] == "accepted"
+    cid = follow_on(s, member, status="accepted", effective_at=None)
+    feed(s, monkeypatch, event)
+    signed, = generate(s, "S05").body["decisions"]
+    assert (signed["reason"], signed["renewal"]["successor_contract_id"]) == ("already_renewed", cid)
+    when = end - timedelta(days=15 if early else 0)
+    register_stop(s, customer, cid, when)
+    for moment in (s.now, when + timedelta(hours=1), end + timedelta(days=1)):
+        advance(moment)
+        later = s.world.modules["M02"].repository.snapshot().contracts[s.world.tenant_id, cid]
+        assert later.status == ("terminated" if moment >= when else "accepted")
+        assert later.effective_at is None and later.termination_effective_at == when
+        generate(s, "S05")
+        fresh = replace(event, id=str(uuid4()), occurred_at=min(moment, end - timedelta(days=1)))
+        feed(s, monkeypatch, fresh)
+        generate(s, "S05")
+        rows = cycle_rows(s, customer)
+        original, new = rows[event.id], rows[fresh.id]
+        assert original["renewal"] == new["renewal"]
+        assert new["renewal"]["successor_contract_id"] is None
+        if manual:
+            # The original assignment is immutable. A fresh event joins it only within the window.
+            assert original["reason"] == "assigned"
+            if moment < end:
+                assert new["reason"] == "duplicate_open_opportunity"
+                assert new["linked_opportunity_id"] == original["opportunity_id"]
+            else:
+                assert new["reason"] == "prior_service_inactive"
+        else:
+            expired = "paid_pending_activation" if mode == "paid" else "prior_service_inactive"
+            expected = (expired, "contract_operations") if moment >= end else ("automatic_renewal", None)
+            for row in (original, new):
+                assert (row["reason"], row["handler"]) == expected
+        assert not generate(s, "S05").body["decisions"]
+        assert cycle_rows(s, customer) == rows
+        assert len(opportunities(s, customer)) == int(manual)
+
+
+def test_m1_immediate_cancellation_restores_proposal(s, monkeypatch):
+    member, _, end, _, first, advance = renewal_cycle(s, monkeypatch, automatic=False)
+    seller, path, current = opened(s, first)
+    confirm_need(s, seller, path, current.etag)
+    cid = follow_on(s, member, status="accepted", effective_at=None)
+    assert call(s, seller, "GET", path).body["outreach_exclusion"] == "already_renewed"
+    advance(end - timedelta(days=15))
+    register_stop(s, member["customer_id"], cid, s.now)
+    s.world.tick()
+    case = call(s, seller, "GET", path)
+    assert case.body["outreach_exclusion"] is None
+    assert call(s, seller, "POST", path, {"action": "recommend"}, case.etag).status == 200
+
+
+def test_m1_skip_cancelled_successor_in_id_order(s, monkeypatch):
+    member, _, end, event, _, advance = renewal_cycle(s, monkeypatch)
+    cancelled, valid = sorted([str(uuid4()), str(uuid4())])
+    follow_on(s, member, contract_id=cancelled, status="accepted", effective_at=None)
+    register_stop(s, member["customer_id"], cancelled, s.now)
+    s.world.tick()
+    follow_on(s, member, contract_id=valid, status="accepted", effective_at=None)
+    for moment in (s.now, end - timedelta(days=14)):
+        advance(moment)
+        generate(s, "S05")
+        row = cycle_rows(s, member["customer_id"])[event.id]
+        assert (row["reason"], row["renewal"]["successor_contract_id"]) == ("already_renewed", valid)
