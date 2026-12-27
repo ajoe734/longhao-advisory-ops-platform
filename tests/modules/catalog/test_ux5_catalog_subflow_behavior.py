@@ -1553,6 +1553,7 @@ def test_uc02_c_n01_resuming_before_the_approved_start_keeps_that_start(harness:
     resumed = harness.resume(record, _resume_payload(
         record, harness.clock, service_impact_sha256=readiness["service_impact"]["preview_sha256"],
         resumed_service_refs=[],
+        source_freshness_valid_until=(starts + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
     ))
     _ensure(resumed.status_code == 200, f"resume failed: {resumed.text}")
 
@@ -1924,11 +1925,7 @@ def test_research_at_pause_time_is_not_a_recheck(harness):
     assert h.repository.snapshot() == before
 
 
-@pytest.mark.parametrize("action", ["pause", "request_changes"])
-@pytest.mark.parametrize("offset", [None, -1, 0, 60], ids=["immediate", "early", "same", "later"])
-def test_stopped_schedule_still_bounds_copy_approval(harness, action, offset):
-    h = harness
-    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+def _scheduled_material_listing(h):
     first = h.accept(h.approve_through_http(h.ingest(_snapshot()).json()))
     pending = _ready_for_compliance(h, h.ingest(_snapshot(source_version=2, risk_level="high")).json())
     start = h.clock.now + timedelta(minutes=10)
@@ -1939,6 +1936,102 @@ def test_stopped_schedule_still_bounds_copy_approval(harness, action, offset):
     assert [row["id"] for row in h.list_public().json()["items"]] == [first["id"]]
     batch = _payload(h, "portfolio.catalog_reassessment_required")
     assert datetime.fromisoformat(batch["effective_at"]) == start
+    return second, start
+
+
+@pytest.mark.parametrize("offset_us", [-1, 0])
+def test_scheduled_direct_resume_requires_source_valid_at_effective_time(harness, offset_us):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    second, start = _scheduled_material_listing(h)
+    stopped = h.review(second["id"], second["version"], SUPERVISOR, "pause").json()
+    h.clock.advance()
+    checked = h.confirm_resume_risk(stopped).json()
+    digest = h.resume_readiness(checked).json()["service_impact"]["preview_sha256"]
+    expiry = start + timedelta(microseconds=offset_us)
+    assert h.clock.now < expiry <= start
+    body = _resume_payload(checked, h.clock, service_impact_sha256=digest, existing_services="keep_paused",
+                           source_freshness_valid_until=expiry.isoformat().replace("+00:00", "Z"))
+    key = f"resume-{uuid4().hex}"
+    before = h.repository.snapshot()
+    refused = h.resume(checked, body, key=key)
+    assert (refused.status_code, refused.json().get("code")) == (409, "catalog_resume_conditions_unmet")
+    assert "data_freshness:source_freshness_not_valid_at_resume" in refused.json()["detail"]
+    assert h.repository.snapshot() == before
+    assert not h.list_public().json()["items"]
+
+    # The refusal consumes neither the paused version nor the command key.
+    body["source_freshness_valid_until"] = (start + timedelta(microseconds=1)).isoformat().replace("+00:00", "Z")
+    resumed = h.resume(checked, body, key=key)
+    assert resumed.status_code == 200, resumed.text
+    assert datetime.fromisoformat(_payload(h, "portfolio.catalog_resumed")["effective_at"]) == start
+    h.accept(resumed.json())
+    assert not h.list_public().json()["items"]
+    h.clock.now = start
+    assert [row["id"] for row in h.list_public().json()["items"]] == [second["id"]]
+
+
+@pytest.mark.parametrize("existing", ["keep_paused", "resume_verified"])
+@pytest.mark.parametrize("early_receipt", [True, False])
+def test_scheduled_direct_resume_keeps_the_pause_until_effective(harness, existing, early_receipt):
+    h = harness
+    active, ended = uuid4(), uuid4()
+    h.links.set_links("model-a", (
+        ServiceLink(TENANT_ID, "model-a", "active_service", active, 1),
+        ServiceLink(TENANT_ID, "model-a", "contract_terminated", ended, 1),
+    ))
+    second, start = _scheduled_material_listing(h)
+    stopped = h.review(second["id"], second["version"], SUPERVISOR, "pause", extra={"pause_scope": {
+        "new_subscriptions": "pause", "existing_services": "stop_new_advice", "follow_up_owner": "合成主管",
+        "contract_basis_ref": "synthetic://basis", "notification_plan_ref": "synthetic://notice",
+    }}).json()
+    restriction = stopped["service_restriction"]
+    h.clock.advance()
+    checked = h.confirm_resume_risk(stopped).json()
+    digest = h.resume_readiness(checked).json()["service_impact"]["preview_sha256"]
+    verified = existing == "resume_verified"
+    refs = [str(active)] if verified else []
+    result = h.resume(checked, _resume_payload(
+        checked, h.clock, service_impact_sha256=digest, existing_services=existing, resumed_service_refs=refs,
+    ))
+    assert result.status_code == 200, result.text
+    event = _payload(h, "portfolio.catalog_resumed")
+    assert datetime.fromisoformat(event["effective_at"]) == start
+    assert event["resumed_service_refs"] == refs and not event["replay_stale_signals"]
+    assert str(ended) in {item["service_ref"] for item in event["non_resumable_services"]}
+    receipt = result.json()
+    if early_receipt:
+        h.accept(receipt)
+    else:
+        h.sync.result = None
+        assert h.check_sync(receipt).json()["sync_check"]["result"] == "unknown"
+    h.clock.now = start - timedelta(microseconds=1)
+    for row in [receipt, *h.list_staff().json()["items"]]:
+        assert row["service_restriction"] == restriction
+        assert row["published_listing_version"] is None and "published_record_id" not in row
+        assert not row["customer_visible"]
+    assert not h.list_public().json()["items"]
+    h.clock.now = start
+    current = h.get_staff(second["id"]).json()
+    assert current["published_record_id"] == second["id"]
+    limits = current["service_restriction"]
+    assert limits["new_subscriptions"] == "open" and limits["review_id"] == event["resume_review_id"]
+    assert (limits["existing_services"], limits["follow_up_owner"]) == (
+        ("keep_active", None) if verified else ("stop_new_advice", "合成主管")
+    )
+    if not early_receipt:
+        assert not current["customer_visible"] and not h.list_public().json()["items"]
+        h.accept(current)
+    assert [r["id"] for r in h.list_public().json()["items"]] == [second["id"]]
+
+
+@pytest.mark.parametrize("action", ["pause", "request_changes"])
+@pytest.mark.parametrize("offset", [None, -1, 0, 60], ids=["immediate", "early", "same", "later"])
+def test_stopped_schedule_still_bounds_copy_approval(harness, action, offset):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    second, start = _scheduled_material_listing(h)
+    batch = _payload(h, "portfolio.catalog_reassessment_required")
     stopped = h.review(second["id"], second["version"], SUPERVISOR, action, note="確認風險說明").json()
     restriction = stopped["service_restriction"]
     assert restriction["new_subscriptions"] == ("pause" if action == "pause" else "stop")
