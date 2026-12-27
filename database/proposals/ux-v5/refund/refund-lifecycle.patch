@@ -3267,18 +3267,55 @@ index fb533b238f42c85949dfdefa3b0e5c9195a76aef..84b04d72420b6fc432b930ab884cbff7
      # An observation is not the receipt. Only the verified callback completes the refund.
      assert found.json()["last_lookup"]["state"] == "succeeded" and found.json()["state"] == "unknown"
 diff --git a/tests/modules/recovery/test_ux5_remaining_gap_fix.py b/tests/modules/recovery/test_ux5_remaining_gap_fix.py
-index c914708bae15f4518b584fa46b27a29abd0f02b1..2f791fd72cf9260f880f9cbe8318be48a9afd595 100644
+index c914708bae15f4518b584fa46b27a29abd0f02b1..72bc2c746616c40abdf698a48d31db18ad5a7de7 100644
 --- a/tests/modules/recovery/test_ux5_remaining_gap_fix.py
 +++ b/tests/modules/recovery/test_ux5_remaining_gap_fix.py
-@@ -134,7 +134,7 @@ def refund(client, world, monkeypatch):
+@@ -134,14 +134,14 @@ def refund(client, world, monkeypatch):
      provider.register(key, "timeout")
      row = seed.call("finance-operator", "GET", path)
      approved = seed.call("finance-checker", "POST", path + "/approval",
 -                         {"decision": "approve", "reason_code": "synthetic_approval"}, etag=row.etag)
 +                         {"decision": "approve", "reason_code": "synthetic_approval", "evidence_asset_ids": [seed.asset("synthetic independent review").asset_id]}, etag=row.etag)
 
-     def execute(last_status, etag):
+-    def execute(last_status, etag):
++    def execute(last_status, etag, expected="reconciliation_required"):
          result = seed.call("refund-service", "POST", path + "/execution", {
+             "approval_record_id": uid, "original_payment_id": row.body["original_payment_id"],
+             "provider_idempotency_key": key, "last_provider_status": last_status,
+         }, etag=etag)
+-        assert result.body["state"] == "reconciliation_required"
++        assert result.body["state"] == expected
+
+     def result(status):
+         return {
+@@ -170,7 +170,7 @@ def refund(client, world, monkeypatch):
+     case = Case("refund", client, world, uid, "finance-operator", lookups, effects, lambda: callback("failed"))
+     case.confirm = lambda: callback("confirmed")
+     case.fail_in_flight = fail_in_flight
+-    case.execute = lambda: execute("confirmed_absent", seed.call("finance-operator", "GET", path).etag)
++    case.execute = lambda expected="reconciliation_required": execute("confirmed_absent", seed.call("finance-operator", "GET", path).etag, expected)
+     return case
+
+
+@@ -284,14 +284,15 @@ def test_an_unresolved_retry_keeps_the_version_and_a_confirmed_refund_ends_it(ca
+
+
+ @only_refund
+-def test_a_failure_that_an_unresolved_attempt_reopens_is_still_a_change(case, monkeypatch):
++def test_a_signed_failure_wins_over_an_inflight_unknown_lookup(case, monkeypatch):
+     provider = case.world.service("M14", "refund_provider")
+     held, query = case.act(case.read()), provider.query
+     with monkeypatch.context() as patch:
+         patch.setattr(provider, "query", lambda key: (case.fail_in_flight(), query(key))[1])
+-        case.execute()
++        case.execute("failed")
+     assert case.effects() == case.submitted
+     case.refuse(held, 412, CHANGED, **HANDOFF)
+     reread = case.read()
+-    assert reread.json()["state"] == "unknown" and reread.json()["last_receipt"]["kind"] == "callback"
++    assert reread.json()["state"] == reread.json()["domain_state"] == "failed"
++    assert reread.json()["last_receipt"]["kind"] == "callback"
+     case.act(reread, **HANDOFF)
 diff --git a/tests/modules/recovery/test_ux5_resolution.py b/tests/modules/recovery/test_ux5_resolution.py
 index 60442cfeb0a14f4df44ce59aa111c36beebd1e66..858dacd2cbd10fcffbc1d0268bea60cb04dba623 100644
 --- a/tests/modules/recovery/test_ux5_resolution.py
