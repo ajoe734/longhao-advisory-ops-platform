@@ -2804,6 +2804,60 @@ def test_uc04_d_e01_customer_declines_upgrade_leaves_original_contract_intact(ha
     assert ents_after == ents_before
 
 
+def _request_model_refund(harness, active, contract_b, paid_b, reason):
+    # Preview -> request -> approve refund linked to original payment
+    req_ev = harness.asset(f"refund req evidence {contract_b}")
+    refund_body = {
+        "customer_id": active["customer_id"],
+        "contract_id": contract_b,
+        "original_payment_id": paid_b["payment_id"],
+        "reason_code": reason,
+        "requested_amount": {"amount": "1200.00", "currency": "TWD"},
+        "allocations": [{
+            "invoice_line_ref": paid_b["invoice_line_id"],
+            "recognition_id": None,
+            "unearned_amount": {"amount": paid_b["untaxed"], "currency": "TWD"},
+            "earned_reversal_amount": {"amount": "0.00", "currency": "TWD"},
+            "tax_adjustment_amount": {"amount": paid_b["tax"], "currency": "TWD"},
+        }],
+        "calculation_policy_version": "refund-policy-v1",
+        "customer_request_evidence_id": req_ev.asset_id,
+    }
+    preview = harness.call("finance-operator", "POST", "/finance/refunds/preview", refund_body).body
+    refund_body["preview_sha256"] = preview["preview_sha256"]
+    return harness.call("finance-operator", "POST", "/finance/refunds", refund_body)
+
+
+def test_uc04_d_e02_prior_rejected_refund_does_not_resolve_new_termination(harness, monkeypatch):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created_b, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_b = created_b["application_id"]
+    sig_b = harness.sign_application("member-a", active["customer_id"], app_b, harness.model_package_id, harness.model_package_sha256)
+    gates_b = harness.complete_reviews("member-a", active["customer_id"], app_b, sig_b, service_codes=[MODEL_SERVICE_CODE])
+    contract_b = harness.accept_app(app_b, harness.model_package_id, sig_b, gates_b).body["contract_id"]
+    paid_b = harness.pay_contract(active["customer_id"], app_b, contract_b, total="1200.00")
+
+    prior = _request_model_refund(harness, active, contract_b, paid_b, "billing_dispute")
+    refund_id = prior.body["id"]
+    rejected = harness.call("finance-checker", "POST", f"/finance/refunds/{refund_id}/approval", {
+        "decision": "reject", "reason_code": "billing_correct",
+        "evidence_asset_ids": [harness.asset("prior billing decision").asset_id],
+    }, etag=prior.etag)
+    assert rejected.body["state"] == "rejected"
+
+    original = harness.call("finance-operator", "GET", f"/finance/refunds/{refund_id}").body
+    _advance_clock(monkeypatch, harness, datetime.now(timezone.utc) + timedelta(seconds=1))
+    harness.call("contract-operator", "POST", f"/contracts/{contract_b}/termination", termination_request(
+        harness, active["customer_id"], contract_b, requested_at=_iso(harness.now), effective_at=_iso(harness.now),
+        reason_code="customer_withdrawal", refund_evaluation_required=True,
+    ), etag='"2"')
+    progress = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_b}").body
+    assert progress["contract_state"] == "terminated"
+    assert progress["refund"] == {"state": "review_pending", "id": None, "confirmed_at": None}
+    assert progress["waiting_on"] == "refund"
+    assert harness.call("finance-operator", "GET", f"/finance/refunds/{refund_id}").body == original
+
+
 def test_uc04_d_e02_unknown_refund_preserves_termination_date_and_confirmation_updates_finance_only(harness):
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     created_b, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
@@ -2823,27 +2877,7 @@ def test_uc04_d_e02_unknown_refund_preserves_termination_date_and_confirmation_u
     recorded_terminated_at = term["terminated_at"]
     harness.world.tick()
 
-    # Preview -> request -> approve refund linked to original payment
-    req_ev = harness.asset(f"refund req evidence {contract_b}")
-    refund_body = {
-        "customer_id": active["customer_id"],
-        "contract_id": contract_b,
-        "original_payment_id": paid_b["payment_id"],
-        "reason_code": "contract_terminated",
-        "requested_amount": {"amount": "1200.00", "currency": "TWD"},
-        "allocations": [{
-            "invoice_line_ref": paid_b["invoice_line_id"],
-            "recognition_id": None,
-            "unearned_amount": {"amount": paid_b["untaxed"], "currency": "TWD"},
-            "earned_reversal_amount": {"amount": "0.00", "currency": "TWD"},
-            "tax_adjustment_amount": {"amount": paid_b["tax"], "currency": "TWD"},
-        }],
-        "calculation_policy_version": "refund-policy-v1",
-        "customer_request_evidence_id": req_ev.asset_id,
-    }
-    preview = harness.call("finance-operator", "POST", "/finance/refunds/preview", refund_body).body
-    refund_body["preview_sha256"] = preview["preview_sha256"]
-    refund = harness.call("finance-operator", "POST", "/finance/refunds", refund_body)
+    refund = _request_model_refund(harness, active, contract_b, paid_b, "contract_terminated")
     refund_id = refund.body["id"]
     checker_ev = harness.asset(f"refund approve evidence {refund_id}")
     approved = harness.call("finance-checker", "POST", f"/finance/refunds/{refund_id}/approval", {

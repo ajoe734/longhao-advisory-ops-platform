@@ -717,8 +717,14 @@ class Subscriptions:
         """The cash side of a termination. It never changes the contract's own end date."""
         if contract is None:
             return None
+        # A refund already settled before this notice cannot discharge its
+        # evaluation. Keep open cases visible even if submitted before notice.
+        notice = contract.termination_requested_at
         refund = self._read("M14", lambda state: max(
-            (row for (owner, _), row in state.refunds.items() if owner == tenant and row.contract_id == contract.id),
+            (row for (owner, _), row in state.refunds.items()
+             if owner == tenant and row.contract_id == contract.id
+             and not (notice and row.status in {"confirmed", "accounting_adjusted", "rejected"}
+                      and row.updated_at < notice)),
             key=lambda row: (row.created_at, row.id), default=None))
         if refund is None:
             if contract.termination_effective_at is None or not contract.termination_refund_evaluation:
