@@ -165,6 +165,24 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 ## 本機結果與未驗項
 
+`69c1f70b`（`37a6ab3c` 合併 dev `8da16ff8`）的結果。`37a6ab3c` 已通過審查，但與 dev 衝突而無法合併，因此產生這個新候選。衝突有三個檔案，產品碼沒有其他修改：
+
+- `api/openapi.yaml`、`api/schema-index.json` 由合併後的產生器重建，連跑兩次一致。另以共同祖先、本分支、dev 逐項比對 OpenAPI 的 967 個操作與元件：沒有兩邊都改過的項目，合併結果全部符合。
+- `qa/test-catalog.json` 按 ID 三方合併，沒有兩邊都改過的條目。模組案例 238、端到端 14。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `tests/modules/service_cases` | 374 項通過，退出碼 0 |
+| `qa` 受影響的 9 檔（service v4／v5、analytics、compliance、shell、合成資料、畫面註冊、工作指派、案例計數），加 `mocks/test_server.py`、`tests/test_run_module_tests.py` | 136 項通過，退出碼 0 |
+| `tests/e2e/ux5_uat` 的 `test_service.py`、`test_runner.py`、`test_ci_integration.py` | 258 項通過，退出碼 0 |
+| 服務畫面的 Node 與 DOM 測試 | 136 項通過，退出碼 0 |
+| 隔離 clone 的公開庫檢查、畫面建置、worktree 計畫、空白檢查 | 通過 |
+| 型別、文件、契約、SQL、組合入口、產生器一致性檢查 | 通過；產生器重跑後無差異 |
+
+以上均無失敗或略過。其餘 `qa` 檔、其他模組套件、完整 Node 清單、PostgreSQL 與真實 Chrome 沒有在這個 SHA 重跑，以新候選的 hosted 完整檢查為準；舊候選的 run 不能移用。
+
+型別檢查要用 `tsc -p apps/admin/tsconfig.app.json --noEmit`（332 個檔案）或 `npm run build`。`tsc -p apps/admin/tsconfig.json --noEmit` 只讀到專案參照，實際檢查 0 個檔案，不能當作型別證據。
+
 `96d1e01a` 的結果：
 
 | 檢查 | 結果 |
