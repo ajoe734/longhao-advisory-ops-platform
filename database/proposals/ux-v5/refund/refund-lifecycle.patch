@@ -983,7 +983,7 @@ index 2aea737fb1b1a64f01149acfe0c343300ef34e36..790f2b761f242844739e2c3620739f38
          if outcome == "timeout":
              return RefundProviderResult("unknown", None, None)
 diff --git a/apps/api/src/modules/finance_control/service.py b/apps/api/src/modules/finance_control/service.py
-index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dda1db6fc8 100644
+index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6db2217ad951cd6e58f7bad946296831eddbf037 100644
 --- a/apps/api/src/modules/finance_control/service.py
 +++ b/apps/api/src/modules/finance_control/service.py
 @@ -6,6 +6,7 @@ from dataclasses import dataclass
@@ -1003,7 +1003,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
  from .repository import ContractSnapshot, InMemoryRepository, StoreState
  from .traceability import (
 -    journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
-+    confirmed_refunds, journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
++    confirmed_refunds, retained_capture, journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
  )
 
 
@@ -1052,7 +1052,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
          event_id = require_uuid(body["event_id"], "event_id")
          payment_intent_id = require_uuid(body["payment_intent_id"], "payment_intent_id")
          evidence_asset_id = require_uuid(body["evidence_asset_id"], "evidence_asset_id")
-@@ -349,17 +362,57 @@ class FinanceControlService:
+@@ -349,17 +362,56 @@ class FinanceControlService:
                  raise NotFoundError("payment intent was not found")
 
              incoming_status = body["status"]
@@ -1069,7 +1069,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 
 -            if incoming_status not in _PAYMENT_ALLOWED_TRANSITIONS.get(payment.status, set()):
 -                # out-of-order or stale redelivery attempting an invalid/backward status transition
-+            if incoming_status == "disputed" and payment.status in {"paid", "disputed", "refunded", "refund_pending"}:
++            if incoming_status == "disputed":
 +                # Quarantine inconsistent money facts while retaining the signed notice
 +                # and freezing any dispatch on the identified payment.
 +                mismatch = (amount, currency, body["provider_transaction_ref"]) != (
@@ -1083,15 +1083,12 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 +                if case and case["state"] in {"open", "answered"}:
 +                    # Never extend a deadline or discard the first evidence or an existing reply.
 +                    earlier = due and (not case["reply_due_at"] or due < parse_time(case["reply_due_at"], "reply_due_at"))
-+                    if mismatch or earlier:
-+                        case.setdefault("supplements", []).append(notice)
-+                        if earlier:
-+                            case["reply_due_at"] = wire_time(due)
-+                        case["requires_matching"] = mismatch or case.get("requires_matching", False)
-+                    else:
-+                        state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "duplicate", "payment_id": payment.id}
-+                        receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "duplicate", "received_at": now, "correlation_id": correlation_id}
-+                        return _Outcome(self._callback_receipt_api(receipt), 202, "payment", payment.id, payment.version, classification="customer_confidential")
++                    # Event identity was checked above. A distinct event is evidence
++                    # even when its deadline would leave the effective deadline unchanged.
++                    case.setdefault("supplements", []).append(notice)
++                    if earlier:
++                        case["reply_due_at"] = wire_time(due)
++                    case["requires_matching"] = mismatch or case.get("requires_matching", False)
 +                elif case and case["state"] == "lost":
 +                    return quarantine()
 +                else:
@@ -1101,7 +1098,9 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 +                    }
 +                payment.version += 1
 +                payment.updated_at = now
-+                if payment.status == "refunded":
++                # Early notices do not establish capture. Preserve the intent's
++                # transition path and carry the separate dispute into approval.
++                if payment.status not in {"paid", "disputed", "refund_pending"}:
 +                    return quarantine()
 +                payment.status = "disputed"
 +                if mismatch:
@@ -1114,7 +1113,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
                  if payment.amount != amount or payment.currency != currency:
                      item_id = new_id()
                      state.reconciliation_items[(context.tenant_id, item_id)] = ReconciliationItem(
-@@ -391,6 +444,14 @@ class FinanceControlService:
+@@ -391,6 +443,14 @@ class FinanceControlService:
                  if payment.invoice_id:
                      invoice = state.invoices.get((context.tenant_id, payment.invoice_id))
                      if invoice:
@@ -1129,7 +1128,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
                          invoice.paid_amount += amount
                          invoice.updated_at = now
                          if invoice.status == "issued" and invoice.paid_amount >= invoice.total_amount:
-@@ -443,7 +504,7 @@ class FinanceControlService:
+@@ -443,7 +503,7 @@ class FinanceControlService:
                      },
                      now=now,
                  )
@@ -1138,7 +1137,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
                  if payment.status == incoming_status:
                      # the same business fact redelivered under a new event_id; no-op
                      state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "accepted", "payment_id": payment.id}
-@@ -458,6 +519,76 @@ class FinanceControlService:
+@@ -458,6 +518,76 @@ class FinanceControlService:
 
          return self._run_command(context, "receive_payment_webhook", idempotency_key, body, correlation_id, mutate)
 
@@ -1201,7 +1200,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 +                # unconfigured policy. A fresh authorized command applies the decision.
 +                if policy and action != "pending":
 +                    case.update(state=action, result=evidence)
-+                    if action == "won":
++                    if action == "won" and payment.paid_at is not None:
 +                        payment.status = "refunded" if refunded_on_payment(state, payment) >= payment.amount else "paid"
 +                    # A loss stays locked, even when a refund callback arrives late.
 +            payment.version += 1
@@ -1215,7 +1214,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
      def import_settlement(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
          self._authorize(context, {FINANCE_OPERATOR})
          self._body(
-@@ -650,7 +781,16 @@ class FinanceControlService:
+@@ -650,7 +780,16 @@ class FinanceControlService:
              self._audit(state, context, "get_payment_trace", "payment", payment_id, correlation_id, "success", "customer_confidential")
              return ServiceResponse(value)
 
@@ -1233,7 +1232,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 
      def get_reconciliation_source(self, context: ActorContext, item_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
          self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
-@@ -665,7 +805,10 @@ class FinanceControlService:
+@@ -665,7 +804,10 @@ class FinanceControlService:
                                      "statement_line": item.source_line, "original_payment": trace,
                                      "resolution_evidence_asset_id": item.resolution_evidence_asset_id}, etag=self._etag(item.version))
 
@@ -1245,7 +1244,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 
      def resolve_reconciliation_item(self, context: ActorContext, item_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
          item_id = require_uuid(item_id, "item_id")
-@@ -1126,7 +1269,8 @@ class FinanceControlService:
+@@ -1126,7 +1268,8 @@ class FinanceControlService:
                  elif intent.status == "accepted" and refund_id and receipt.response_status == 201 and not receipt.error:
                      refund = state.refunds.get((tenant, refund_id))
                      if refund and refund.id == refund_id and self._matches_refund(intent, command, refund, receipt):
@@ -1255,7 +1254,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              self._audit(state, context, "get_refund_intent", "payment", intent.payment_id, correlation_id,
                          "success", "customer_confidential")
              return ServiceResponse(result)
-@@ -1137,6 +1281,72 @@ class FinanceControlService:
+@@ -1137,6 +1280,59 @@ class FinanceControlService:
              self._audit_failure(context, "get_refund_intent", correlation_id, exc.code)
              raise
 
@@ -1281,23 +1280,8 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 +
 +    @staticmethod
 +    def _retained_capture(state, payment, invoice, amount, allocations):
-+        if (invoice.status != "paid" or not payment.application_id or not payment.paid_at
-+                or not payment.provider_transaction_id or invoice.paid_amount < invoice.total_amount * 2
-+                or amount != payment.amount or payment.amount != invoice.total_amount
-+                or len(invoice.lines) != len(allocations)
-+                or {a.invoice_line_ref: (a.unearned_amount, a.tax_adjustment_amount) for a in allocations}
-+                != {line.id: (line.untaxed_amount, line.tax_amount) for line in invoice.lines}):
-+            return None
-+        for (tenant, key), other in sorted(state.payments.items()):
-+            if (tenant == payment.tenant_id == other.tenant_id and key != payment.id
-+                    and other.application_id == payment.application_id and other.customer_id == payment.customer_id
-+                    and other.invoice_id == invoice.id and other.currency == payment.currency and other.amount == amount
-+                    and other.status == "paid" and other.paid_at and other.provider_transaction_id
-+                    and (other.provider, other.provider_transaction_id) != (payment.provider, payment.provider_transaction_id)
-+                    and not any(r.original_payment_id == key and r.tenant_id == tenant and r.consumes_balance
-+                                for r in state.refunds.values())):
-+                return key
-+        return None
++        other = retained_capture(state, payment, invoice, amount=amount, allocations=allocations, dispatch=True)
++        return other.id if other else None
 +
 +    def _return_evidence(self, payment, failed_id, policy):
 +        proof = self.verified_returns.get((payment.tenant_id, payment.id, failed_id))
@@ -1308,6 +1292,8 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 +        return require_uuid(proof.evidence_id, "return_evidence")
 +
 +    def _verify_terms(self, state, payment, refund):
++        if payment.dispute and payment.dispute.get("state") != "won":
++            raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
 +        if refund.return_evidence and self._return_evidence(
 +                payment, refund.revision_of, refund.calculation_policy_version) != refund.return_evidence:
 +            raise ConflictError("verified return changed", code="refund_route_unverified")
@@ -1328,7 +1314,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
      def _refund_request(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str,
                          correlation_id: str | None, preview: bool, intent_key: str | None = None,
                          intent_digest: str | None = None, wire_body: bytes | None = None) -> ServiceResponse:
-@@ -1145,15 +1355,15 @@ class FinanceControlService:
+@@ -1145,15 +1341,15 @@ class FinanceControlService:
              self._intent_maker(context)
          self._body(
              body,
@@ -1348,7 +1334,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
          customer_id = require_uuid(body["customer_id"], "customer_id")
          contract_id = require_uuid(body["contract_id"], "contract_id")
          original_payment_id = require_uuid(body["original_payment_id"], "original_payment_id")
-@@ -1171,11 +1381,7 @@ class FinanceControlService:
+@@ -1171,11 +1367,7 @@ class FinanceControlService:
          now = self._clock()
 
          def mutate(state: StoreState) -> _Outcome:
@@ -1361,7 +1347,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              if payment.customer_id != customer_id:
                  raise ValidationError("customer_id does not match the original payment", field_name="customer_id")
              if currency != payment.currency:
-@@ -1185,18 +1391,32 @@ class FinanceControlService:
+@@ -1185,18 +1377,32 @@ class FinanceControlService:
              invoice = state.invoices.get((context.tenant_id, payment.invoice_id))
              if invoice is None:
                  raise ConflictError("original payment invoice was not found", code="payment_invoice_not_found")
@@ -1403,7 +1389,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              allocations: list[RefundAllocation] = []
              total = Decimal("0")
              for index, raw in enumerate(raw_allocations):
-@@ -1221,7 +1441,20 @@ class FinanceControlService:
+@@ -1221,7 +1427,20 @@ class FinanceControlService:
              if total != requested_amount:
                  raise ValidationError("allocation amounts must sum to requested_amount", field_name="allocations")
 
@@ -1425,7 +1411,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              remaining = money_to_api(payment.amount - already_requested, currency)
              source = {
                  "customer_id": customer_id, "contract_id": contract_id, "original_payment_id": payment.id,
-@@ -1230,8 +1463,16 @@ class FinanceControlService:
+@@ -1230,8 +1449,16 @@ class FinanceControlService:
                  "allocations": [row.to_api() for row in allocations],
                  "calculation_policy_version": str(body["calculation_policy_version"])[:80],
                  "policy_status": "TBD",
@@ -1443,7 +1429,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              if preview:
                  if intent_key is not None:
                      slot = (context.tenant_id, intent_key)
-@@ -1262,9 +1503,16 @@ class FinanceControlService:
+@@ -1262,9 +1489,16 @@ class FinanceControlService:
                  prepared_by=context.actor_id,
                  case_id=case_id,
                  preview_sha256=body.get("preview_sha256"),
@@ -1460,7 +1446,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              state.refunds[(context.tenant_id, refund_id)] = refund
              state.refund_idempotency_index[(context.tenant_id, idempotency_key)] = refund_id
              return _Outcome(refund.to_api(self._refund_actions(refund, context)), 201, "refund", refund_id, refund.version, classification="customer_confidential")
-@@ -1382,20 +1630,106 @@ class FinanceControlService:
+@@ -1382,20 +1616,106 @@ class FinanceControlService:
                  "journal": journal_view(journal) if journal else None,
              }, etag=self._etag(refund.version))
 
@@ -1568,7 +1554,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
          def mutate(state: StoreState) -> _Outcome:
              refund = self._stored_refund(state, context.tenant_id, refund_id)
              self._cas(refund.version, expected_version)
-@@ -1403,6 +1737,17 @@ class FinanceControlService:
+@@ -1403,6 +1723,17 @@ class FinanceControlService:
                  raise ForbiddenError("the approver must differ from the preparer", code="maker_checker_violation")
              if refund.status != "approval_pending":
                  raise ConflictError("refund is not awaiting approval", code="refund_not_pending")
@@ -1586,7 +1572,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              refund.version += 1
              refund.updated_at = now
              if body["decision"] == "approve":
-@@ -1410,8 +1755,16 @@ class FinanceControlService:
+@@ -1410,8 +1741,16 @@ class FinanceControlService:
                  refund.approved_by = context.actor_id
                  refund.approved_amount = refund.requested_amount
                  refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
@@ -1603,7 +1589,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              return _Outcome(refund.to_api(self._refund_actions(refund, context)), 200, "refund", refund.id, refund.version, classification="customer_confidential")
 
          return self._run_command(context, "approve_refund", idempotency_key, {"refund_id": refund_id, **body}, correlation_id, mutate)
-@@ -1419,6 +1772,32 @@ class FinanceControlService:
+@@ -1419,6 +1758,32 @@ class FinanceControlService:
      def execute_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
          refund_id = require_uuid(refund_id, "refund_id")
          self._authorize(context, {REFUND_SERVICE}, require_service=True)
@@ -1636,7 +1622,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
          self._body(body, {"approval_record_id", "original_payment_id", "provider_idempotency_key", "last_provider_status"}, {"approval_record_id", "original_payment_id", "provider_idempotency_key", "last_provider_status"})
          approval_record_id = require_uuid(body["approval_record_id"], "approval_record_id")
          original_payment_id = require_uuid(body["original_payment_id"], "original_payment_id")
-@@ -1448,12 +1827,9 @@ class FinanceControlService:
+@@ -1448,12 +1813,9 @@ class FinanceControlService:
                  raise replay.error
              return ServiceResponse(replay.response_value, replay.response_status, None, True)
 
@@ -1652,7 +1638,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              refund = self._stored_refund(state, context.tenant_id, refund_id)
              self._cas(refund.version, expected_version)
              if refund.approved_by == context.actor_id:
-@@ -1464,45 +1840,121 @@ class FinanceControlService:
+@@ -1464,45 +1826,121 @@ class FinanceControlService:
                  raise ValidationError("original_payment_id does not match this refund", field_name="original_payment_id")
              if refund.status not in {"approved", "submitted", "reconciliation_required"}:
                  raise ConflictError("refund is not in an executable state", code="refund_not_executable")
@@ -1795,7 +1781,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
                      refund.status = "failed"
                  else:
                      refund.status = "reconciliation_required"
-@@ -1552,7 +2004,9 @@ class FinanceControlService:
+@@ -1552,7 +1990,9 @@ class FinanceControlService:
              refund = state.refunds.get((context.tenant_id, refund_id))
              if refund is None:
                  raise NotFoundError("refund was not found")
@@ -1806,7 +1792,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
                  # terminal (confirmed/accounting_adjusted/closed/rejected) or never executed
                  # (requested/approval_pending/approved without an execute_refund call yet)
                  state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "quarantined", "refund_id": refund.id}
-@@ -1560,13 +2014,11 @@ class FinanceControlService:
+@@ -1560,13 +2000,11 @@ class FinanceControlService:
                  return _Outcome(self._callback_receipt_api(receipt), 202, "refund", refund.id, refund.version)
 
              if body["status"] == "confirmed":
@@ -1822,7 +1808,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
                  refund.version += 1
                  refund.updated_at = now
                  refund.status = "failed"
-@@ -1621,7 +2073,9 @@ class FinanceControlService:
+@@ -1621,7 +2059,9 @@ class FinanceControlService:
          if payment is not None:
              payment.version += 1
              payment.updated_at = now
@@ -1833,7 +1819,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
 
          self._emit(
              state,
-@@ -2610,6 +3064,8 @@ class FinanceControlService:
+@@ -2610,6 +3050,8 @@ class FinanceControlService:
      @staticmethod
      def _refund_actions(refund: Refund, context: ActorContext) -> list[str]:
          actions: list[str] = []
@@ -1843,7 +1829,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6e8fe6d55e6808a94f2bd6cc9594b8dd
              actions.append("approve_refund")
          if refund.status in {"approved", "submitted", "reconciliation_required"} and REFUND_SERVICE in context.roles and context.principal_type == "service":
 diff --git a/apps/api/src/modules/finance_control/traceability.py b/apps/api/src/modules/finance_control/traceability.py
-index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..b5519efbb24d21eed62f5829f870da1d1e90526b 100644
+index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..0de72da280da81e33dbd7a71c366e93b6aff912b 100644
 --- a/apps/api/src/modules/finance_control/traceability.py
 +++ b/apps/api/src/modules/finance_control/traceability.py
 @@ -3,7 +3,7 @@ from __future__ import annotations
@@ -1864,45 +1850,82 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..b5519efbb24d21eed62f5829f870da1d
              yield refund
 
 
-@@ -43,12 +43,51 @@ def invoice_allocations(state: StoreState, invoice: Invoice, *, confirmed_only:
+@@ -43,12 +43,88 @@ def invoice_allocations(state: StoreState, invoice: Invoice, *, confirmed_only:
              yield from refund.allocations
 
 
-+def retained_invoice_payment(state: StoreState, refund: Refund) -> Payment | None:
-+    """A full confirmed return of one of multiple captures must not consume the other receipt.
-+
-+    This is a read of existing receipts, not permission to refund. A reason code
-+    alone, a partial return or a second receipt under review establishes nothing.
-+    """
-+    tenant = refund.tenant_id
-+    original = state.payments.get((tenant, refund.original_payment_id))
-+    if (refund.confirmed_at is None or original is None or original.tenant_id != tenant
-+            or refunded_on_payment(state, original) < original.amount or original.paid_at is None or original.paid_at > refund.confirmed_at
-+            or not original.application_id or not original.invoice_id or not original.provider_transaction_id):
++def capture_rank(payment: Payment) -> int | None:
++    """Rank captured funds for continuity. A hold does not erase a receipt."""
++    if payment.paid_at is None:
 +        return None
-+    invoice = state.invoices.get((tenant, original.invoice_id))
-+    if (invoice is None or invoice.tenant_id != tenant or invoice.contract_id != refund.contract_id
-+            or not (invoice.customer_id == original.customer_id == refund.customer_id)
-+            or not (invoice.currency == original.currency == refund.currency)
-+            or not (invoice.total_amount == original.amount == refund.approved_amount == refund.requested_amount)
-+            or invoice.status != "paid" or invoice.paid_amount < 2 * invoice.total_amount
-+            or any(row.earned_reversal_amount or row.currency != invoice.currency for row in refund.allocations)
-+            or sum((row.unearned_amount for row in refund.allocations), ZERO) != invoice.untaxed_amount
-+            or sum((row.tax_adjustment_amount for row in refund.allocations), ZERO) != invoice.tax_amount):
-+        return None
-+    # A hold affects the available amount, not which capture paid for service.
-+    # The allocation readers deduct the retained capture's own reversals below.
-+    for (owner, _), other in sorted(state.payments.items()):
-+        if (owner == other.tenant_id == tenant and other.id != original.id
-+                and other.invoice_id == invoice.id and other.customer_id == invoice.customer_id
-+                and other.application_id == original.application_id and other.currency == invoice.currency
-+                and (other.status in {"paid", "refund_pending"} or (other.status == "disputed" and other.dispute))
-+                and other.amount == invoice.total_amount and refunded_on_payment(state, other) < other.amount
-+                and other.paid_at is not None and other.paid_at <= refund.confirmed_at
-+                and other.provider_transaction_id and (other.provider, other.provider_transaction_id)
-+                != (original.provider, original.provider_transaction_id)):
-+            return other
++    decision = (payment.dispute or {}).get("state")
++    if decision in {"open", "answered"}:
++        return 1 if payment.status in {"paid", "disputed", "refund_pending"} else None
++    if decision in {None, "won"} and payment.status in {"paid", "refund_pending"}:
++        return 0
 +    return None
++
++
++def retained_capture(state: StoreState, original: Payment, invoice: Invoice, *,
++                     amount: Decimal = ZERO, allocations=(), dispatch: bool = False) -> Payment | None:
++    """Match all confirmed parts plus an optional proposed final part to one invoice."""
++    tenant = original.tenant_id
++    if (not original.application_id or not original.provider_transaction_id or not original.paid_at
++            or invoice.tenant_id != tenant or invoice.id != original.invoice_id
++            or invoice.customer_id != original.customer_id or invoice.currency != original.currency
++            or invoice.total_amount != original.amount or invoice.status != "paid"
++            or invoice.paid_amount < 2 * invoice.total_amount):
++        return None
++    parts = [r for r in confirmed_refunds(state, tenant) if r.original_payment_id == original.id]
++    if (any(r.tenant_id != tenant or r.customer_id != invoice.customer_id or r.contract_id != invoice.contract_id
++            or r.currency != invoice.currency or r.approved_amount != r.requested_amount
++            or r.confirmed_at < original.paid_at for r in parts)
++            or sum((r.requested_amount for r in parts), amount) != original.amount):
++        return None
++    # Validate per-line net and tax, including parts confirmed by earlier commands.
++    remaining = {line.id: (line.untaxed_amount, line.tax_amount) for line in invoice.lines}
++    for row in [a for r in parts for a in r.allocations] + list(allocations):
++        if row.invoice_line_ref not in remaining or row.currency != invoice.currency or row.earned_reversal_amount:
++            return None
++        net, tax = remaining[row.invoice_line_ref]
++        remaining[row.invoice_line_ref] = net - row.unearned_amount, tax - row.tax_adjustment_amount
++    if any(net or tax for net, tax in remaining.values()):
++        return None
++
++    cutoff = None if dispatch else max(r.confirmed_at for r in parts)
++    candidates = []
++    for (owner, key), other in state.payments.items():
++        if (owner != tenant or other.tenant_id != tenant or key != other.id or key == original.id
++                or other.invoice_id != invoice.id or other.customer_id != invoice.customer_id
++                or other.application_id != original.application_id or other.currency != invoice.currency
++                or other.amount != invoice.total_amount or not other.provider_transaction_id
++                or (other.provider, other.provider_transaction_id) == (original.provider, original.provider_transaction_id)):
++            continue
++        rank = capture_rank(other)
++        if (rank is None or (cutoff and other.paid_at > cutoff)
++                or refunded_on_payment(state, other) >= other.amount):
++            continue
++        reserved = other.status != "paid" or any(
++            r.original_payment_id == key and r.tenant_id == tenant and r.consumes_balance
++            for r in state.refunds.values())
++        candidates.append((rank, reserved, key, other))
++    if not candidates:
++        return None
++    rank, reserved, _, retained = min(candidates)
++    # Continuity alone cannot authorize spending against a contested or reserved receipt.
++    if dispatch and (rank or reserved):
++        return None
++    return retained
++
++
++def retained_invoice_payment(state: StoreState, refund: Refund) -> Payment | None:
++    if refund.confirmed_at is None:
++        return None
++    original = state.payments.get((refund.tenant_id, refund.original_payment_id))
++    if not original or original.tenant_id != refund.tenant_id:
++        return None
++    invoice = state.invoices.get((refund.tenant_id, original.invoice_id))
++    return retained_capture(state, original, invoice) if invoice else None
 +
 +
  def prepaid_remaining(state: StoreState, invoice: Invoice) -> Decimal:
@@ -1917,7 +1940,7 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..b5519efbb24d21eed62f5829f870da1d
      return max(paid_untaxed - recognized - unearned, ZERO)
 
 
-@@ -63,9 +102,10 @@ def prepaid_after_refund_hold(state: StoreState, invoice: Invoice) -> Decimal |
+@@ -63,9 +139,10 @@ def prepaid_after_refund_hold(state: StoreState, invoice: Invoice) -> Decimal |
 
 
  def validate_refund_allocations(
@@ -1930,7 +1953,7 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..b5519efbb24d21eed62f5829f870da1d
      billed_lines = {line.id: line for line in invoice.lines}
      recognized = {row.id: (row, schedule) for row, schedule in recognition_rows(state, invoice.tenant_id, invoice.id)}
      for item in allocations:
-@@ -127,6 +167,11 @@ def payment_trace(state: StoreState, tenant_id: str, payment_id: str) -> dict:
+@@ -127,6 +204,11 @@ def payment_trace(state: StoreState, tenant_id: str, payment_id: str) -> dict:
      allocations = [allocation for refund in confirmed_refunds(state, tenant_id)
                     if refund.original_payment_id == payment.id for allocation in refund.allocations]
      return {
@@ -1943,7 +1966,7 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..b5519efbb24d21eed62f5829f870da1d
          "provider": payment.provider, "provider_transaction_ref": payment.provider_transaction_id,
          "paid_at": wire_time(payment.paid_at) if payment.paid_at else None,
 diff --git a/apps/api/src/modules/subscriptions/service.py b/apps/api/src/modules/subscriptions/service.py
-index 6c140945fc734be1c155220282252a26fdb59d82..45848f1a44084154857cfe50eb354c0ed4d813e4 100644
+index 6c140945fc734be1c155220282252a26fdb59d82..9f45590cc805f34cd8d4151bad42f0aa807064cc 100644
 --- a/apps/api/src/modules/subscriptions/service.py
 +++ b/apps/api/src/modules/subscriptions/service.py
 @@ -824,7 +824,7 @@ class Subscriptions:
@@ -1955,15 +1978,18 @@ index 6c140945fc734be1c155220282252a26fdb59d82..45848f1a44084154857cfe50eb354c0e
          record = self.records.get((tenant, app_id))
          if record is None:
              return True
-@@ -839,7 +839,10 @@ class Subscriptions:
+@@ -839,7 +839,13 @@ class Subscriptions:
              return False
          def query(state):
              payment = state.payments.get((tenant, payment_id))
 -            if not payment or payment.status != "paid" or payment.currency != "TWD" or payment.amount != record.total:
 +            if not payment or payment.currency != "TWD" or payment.amount != record.total:
 +                return False
-+            if payment.status != "paid" and not (preserving_service and payment.paid_at
-+                                                 and payment.status in {"disputed", "refund_pending"}):
++            if preserving_service:
++                from modules.finance_control.traceability import capture_rank, refunded_on_payment
++                if capture_rank(payment) is None or refunded_on_payment(state, payment) >= payment.amount:
++                    return False
++            elif payment.status != "paid":
                  return False
              invoice = state.invoices.get((tenant, payment.invoice_id))
              return (payment.application_id == app_id and payment.customer_id == record.customer_id
@@ -3551,6 +3577,126 @@ index 0000000000000000000000000000000000000000..cc230ba5c00acf43bd31f1ce39117c13
 +    current = desk.restart(crash=True).state.refunds[slot]
 +    assert current.status == "reconciliation_required" and current.provider_idempotency_key == "one-provider-key"
 +    assert current.approval_history == approved.approval_history
+diff --git a/tests/modules/refund/test_rev682_regression.py b/tests/modules/refund/test_rev682_regression.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..19182981ada5b531e7c31bf0198218751784aaac
+--- /dev/null
++++ b/tests/modules/refund/test_rev682_regression.py
+@@ -0,0 +1,114 @@
++"""UC-16 regression cases from the independent review of 682de1ca."""
++from datetime import datetime, timedelta
++
++import pytest
++
++from modules.finance_control.ports import RefundProviderResult
++from tests.modules.refund.test_ux5_refund_subflow_behavior import (  # noqa: F401
++    ANY, CHECKER, PSP, desk, harness, iso, tax_split)
++
++TAX = tax_split("1200.00")[1]
++
++
++def disputes(desk):
++    return desk.call(CHECKER, "GET", "/finance/disputes").body["items"]
++
++
++def lose(desk, payment):
++    desk.notify(payment, "disputed")
++    case = next(row for row in disputes(desk) if row["payment_id"] == payment)
++    done = desk.call(PSP, "POST", "/finance/disputes/" + payment, {
++        "notice_id": case["notice_id"], "action": "lost", "evidence_asset_ids": [desk.evidence("lost")]},
++        etag=f'"{case["version"]}"', expect=ANY)
++    assert done.body["state"] == "lost"
++
++
++def pay(desk, deal, payment, total, ref, *, tax=0, **changes):
++    refund = desk.request(deal | {"payment_id": payment}, total, tax=tax, **changes)
++    paid = desk.pay_out(desk.decide(refund), outcome=RefundProviderResult("confirmed", ref, desk.now))
++    desk.world.tick()
++    assert paid.body["state"] == "accounting_adjusted"
++
++
++def remaining(desk, payment):
++    return desk.trace(payment)["prepayment_remaining"]["amount"]
++
++
++@pytest.mark.parametrize("lost", [False, True])
++def test_r1_a_lost_capture_is_not_a_retained_receipt(desk, lost):
++    deal = desk.second(charges=2)
++    first, second = deal["payments"]
++    if lost:
++        lose(desk, first)
++    else:
++        desk.notify(first, "disputed")  # 對照：爭議未決仍保留服務
++    pay(desk, deal, second, 1200, "r1", tax=TAX)
++    seen = desk.services()[deal["contract_id"]], remaining(desk, second)
++    assert seen == (("eligible", "0") if lost else ("active", "1142.86"))
++
++
++@pytest.mark.parametrize("decision", ["lost", "open"])
++def test_r1_a_good_receipt_is_chosen_before_a_disputed_one(desk, decision):
++    deal = desk.second(charges=3)
++    lost, good = sorted(deal["payments"][:2])
++    if decision == "lost":
++        lose(desk, lost)
++    else:
++        desk.notify(lost, "disputed")
++    pay(desk, deal, deal["payments"][-1], 1200, "r1b", tax=TAX, reason_code="duplicate_charge")
++    condition = desk.world.service("M02", "payments").condition_ref(desk.world.tenant_id, deal["application_id"])
++    assert condition == good
++    if decision == "lost":
++        pay(desk, deal, good, 1200, "last-good", tax=TAX)
++        assert (desk.services()[deal["contract_id"]], remaining(desk, good)) == ("eligible", "0")
++
++
++@pytest.mark.parametrize("reason", ["synthetic_refund", "duplicate_charge"])
++@pytest.mark.parametrize("which", [0, 1])
++def test_r2_a_duplicate_returned_in_two_parts_leaves_the_other_receipt(desk, which, reason):
++    deal = desk.second(charges=2)
++    returned, kept = deal["payments"][which], deal["payments"][1 - which]
++    before = desk.revenue().body
++    pay(desk, deal, returned, 100, "r2a")
++    pay(desk, deal, returned, 1100, "r2b", tax=TAX, reason_code=reason)
++    after = desk.revenue().body
++    assert after["exception_count"] == 0 and after["recognized_untaxed_total"] == before["recognized_untaxed_total"]
++    assert [desk.trace(p)["payment_state"] for p in (returned, kept)] == ["refunded", "paid"]
++    assert (desk.services()[deal["contract_id"]], remaining(desk, kept)) == ("active", "1142.86")
++
++
++@pytest.mark.parametrize("authorized", [False, True])
++def test_r3_a_dispute_that_arrives_before_the_capture_still_blocks_payout(desk, monkeypatch, authorized):
++    real, sent = desk.notify, []
++
++    def early(payment, status, **changes):
++        if status == "paid" and not sent:
++            if authorized:
++                assert real(payment, "authorized")[1].body["status"] == "accepted"
++            sent.append(real(payment, "disputed", reply_due_at=iso(desk.now + timedelta(days=5))))
++            [case] = disputes(desk)
++            assert case["notice_id"] == sent[0][0]["event_id"]
++            assert desk.trace(payment)["payment_state"] == ("authorized" if authorized else "pending")
++        return real(payment, status, **changes)
++
++    monkeypatch.setattr(desk, "notify", early)
++    deal = desk.second()
++    approved = desk.decide(desk.request(deal, 1200, tax=TAX))
++    paid = desk.pay_out(approved, outcome=RefundProviderResult("confirmed", "r3", desk.now)) \
++        if approved.status == 200 else approved
++    assert disputes(desk) and paid.status == 409 and not desk.provider.submit_calls
++
++
++def test_r4_a_later_deadline_notice_is_kept_without_extending(desk):
++    payment = desk.deal["payment_id"]
++    desk.notify(payment, "disputed", reply_due_at=iso(desk.now + timedelta(days=2)))
++    before = disputes(desk)[0]["reply_due_at"]
++    body, _ = desk.notify(payment, "disputed", reply_due_at=iso(desk.now + timedelta(days=9)))
++    [case] = disputes(desk)
++    assert case["reply_due_at"] == before
++    assert body["evidence_asset_id"] in [row["notice_evidence_id"] for row in case.get("supplements", [])]
++    [supplement] = case["supplements"]
++    assert supplement["notice_id"] == body["event_id"]
++    assert datetime.fromisoformat(supplement["reply_due_at"]) == datetime.fromisoformat(body["reply_due_at"])
++    assert desk.notify(payment, "disputed", body=body)[1].body["status"] == "duplicate"
++    assert disputes(desk) == [case]
 diff --git a/tests/modules/refund/test_ux5_refund_subflow_behavior.py b/tests/modules/refund/test_ux5_refund_subflow_behavior.py
 index 322ed3b13b62ec5baad880002f70b50200728aaa..1bc7e3a089229194ec7ac705a1405a0d617456b0 100644
 --- a/tests/modules/refund/test_ux5_refund_subflow_behavior.py
