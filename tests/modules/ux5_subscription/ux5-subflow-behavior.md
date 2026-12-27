@@ -2075,3 +2075,27 @@ git archive "$tree" | tar -xC "$d"
 ```
 
 Python 3.12.3。修前先加案例，prior_rejected_refund 一敗 91 未選，退出 1，實得 rejected 和舊 UUID，預期 review_pending 和空案號。修正並補同角色舊案前後比較後，uc04_d_e02 兩過 90 未選，擴大範圍 16 過 76 未選。dev 合成樹 301741abb153c36191aa4e694683ef8a0d14ba13 兩過 90 未選。三次退出 0，均無略過，各有一項 httpx 棄用警告。未含 #665。§11.34–36 跨卡補丁與 G14 仍待接回。operational_acceptance_sha、ux_v5_acceptance_report 待正式候選的完整 CI、PG16、Windows 與 1440×900 瀏覽器驗收。
+
+### 11.38 UC-04-D 同一契約多筆部分退款，較新拒絕不可遮蔽未結案
+
+基準 b6844781206f1ecbee398181333d5fdbbd77229f，修正 1316609a350645cbbb7db89d8b0e311012d5440f。M14 finance_control/service.py 依原收款扣除已申請金額，容許餘額內多筆申請。S04.1、S04.3 的單一退款連結原本只取最新建立案件。apps/api/src/modules/subscriptions/service.py 的 Subscriptions._refund 現在先取未結案，同組沿用建立時間、案號排序，與 _waiting_on 共用既有結案狀態。保留租戶、契約及 §11.37 通知時間篩選。沒有改動 API、事件、migration 或退款核決。仍只顯示一筆，通知與退款的關聯限制同 §11.37。
+
+tests/modules/ux5_subscription/test_ux5_subflow_behavior.py 使用合成身分、行程內正式 HTTP 路由。收款 1200 元，終止後依序申請退 100、50 元。拒絕後筆時應連回前筆且保留退款待辦，再拒絕前筆才清除待辦，全程契約維持終止。
+
+以下在修正提交執行，沿用 §11.37 的 run_subscription_cases 函式和 f 測試路徑。
+
+```bash
+s=1316609a350645cbbb7db89d8b0e311012d5440f
+old=$(mktemp -d)
+git archive b6844781206f1ecbee398181333d5fdbbd77229f | tar -xC "$old"
+git show "$s:$f" > "$old/$f"
+(cd "$old" && run_subscription_cases new_rejection)
+run_subscription_cases uc04_d_e02
+run_subscription_cases 'refund or termination or uc04_d_n01'
+tree=$(git merge-tree --write-tree "$s" b922c77ee17be4fad2eca39dbaf1cd60c9a6e480)
+d=$(mktemp -d)
+git archive "$tree" | tar -xC "$d"
+(cd "$d" && run_subscription_cases uc04_d_e02)
+```
+
+Python 3.12.3。基準先加測試實跑 1 敗 92 未選，退出 1，實得 rejected 與後筆案號，預期 approval_pending 與前筆案號。修後定向 3 過 90 未選，相關回歸 17 過 76 未選。dev 合成樹 2a7cbc3209448e09c4ac54c929c264071fc589fc 定向 3 過 90 未選。三次退出 0，各次均無略過，有一項 httpx 棄用警告。未含 #665，§11.34–36 跨卡補丁與 G14 未結。operational_acceptance_sha、ux_v5_acceptance_report 待候選、完整 CI、PG16、Windows 與 1440×900 瀏覽器驗收。
