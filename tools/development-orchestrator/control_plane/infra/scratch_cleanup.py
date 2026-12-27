@@ -634,6 +634,7 @@ class Sweep:
             for text in open_documents
             for name in (*self._extract_names(text), *self._run_name.findall(text))
         }
+        self._open_documents: tuple[str, ...] = tuple(open_documents)
         self.mentioned = {
             name
             for text in documents
@@ -669,11 +670,17 @@ class Sweep:
     def _unescape_mount_path(raw: str) -> str:
         return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), raw)
 
-    def _read_mounts(self) -> tuple[Path, ...]:
+    def _read_mounts(self, *, strict: bool = False) -> tuple[Path, ...]:
         mountinfo = self.proc / "self" / "mountinfo"
         try:
             text = mountinfo.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            if strict and self.proc == Path("/proc"):
+                raise
+            return ()
         except OSError:
+            if strict:
+                raise
             return ()
         prefix = f"{self.root}/"
         mounts: list[Path] = []
@@ -972,6 +979,235 @@ class Sweep:
             except OSError:
                 pass
 
+    # -- PostgreSQL data directories inside ended orch-* runs
+
+    @staticmethod
+    def _has_pg_data_structure(candidate: Path) -> bool:
+        try:
+            if not stat.S_ISDIR(candidate.lstat().st_mode):
+                return False
+            if not stat.S_ISREG((candidate / "PG_VERSION").lstat().st_mode):
+                return False
+            if not stat.S_ISDIR((candidate / "global").lstat().st_mode):
+                return False
+            if not stat.S_ISDIR((candidate / "base").lstat().st_mode):
+                return False
+        except OSError:
+            return False
+        return True
+
+    def _is_pg_dir_open_mentioned(self, pg_dir: Path, run_dir: Path) -> bool:
+        if run_dir.name in self.open_mentioned:
+            return True
+        if not self._open_documents:
+            return False
+        refs: list[str] = []
+        anc = pg_dir
+        while True:
+            refs.append(str(anc))
+            refs.append(anc.relative_to(self.root).as_posix())
+            if anc == run_dir:
+                break
+            anc = anc.parent
+        patterns = [
+            re.compile(
+                r"(?<![A-Za-z0-9._/-])"
+                + re.escape(ref)
+                + r"(?=$|[/\s\"'`:,;(\[\{<)\]}>\\\x00\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026])"
+            )
+            for ref in refs
+        ]
+        return any(pattern.search(text) for text in self._open_documents for pattern in patterns)
+
+    def _pid_alive_or_unknown(self, pid: int) -> bool:
+        if pid <= 0 or not self.proc.is_dir():
+            return True
+        if (self.proc / str(pid)).exists():
+            return True
+        if self.proc == Path("/proc"):
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return True
+        return False
+
+    def _postmaster_alive_or_unknown(self, pg_dir: Path) -> bool:
+        pid_file = pg_dir / "postmaster.pid"
+        if not os.path.lexists(pid_file):
+            return False
+        try:
+            pinfo = pid_file.lstat()
+            if not stat.S_ISREG(pinfo.st_mode):
+                return True
+            lines = pid_file.read_text(encoding="utf-8").splitlines()
+            if not lines:
+                return True
+            pid = abs(int(lines[0].strip()))
+            if pid <= 0:
+                return True
+            return self._pid_alive_or_unknown(pid)
+        except (OSError, ValueError):
+            return True
+
+    def _discover_pg_dirs(self, run_dir: Path, run_dev: int) -> list[Path]:
+        if os.path.lexists(run_dir / ".git"):
+            return []
+        candidates: list[Path] = []
+        pending = [run_dir]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as it:
+                    children = list(it)
+            except OSError:
+                continue
+            for child in children:
+                try:
+                    child_info = child.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (
+                    not stat.S_ISDIR(child_info.st_mode)
+                    or child_info.st_uid != self.uid
+                    or child_info.st_dev != run_dev
+                ):
+                    continue
+                child_path = Path(child.path)
+                if self._is_mountpoint(child_path):
+                    continue
+                if os.path.lexists(child_path / ".git"):
+                    continue
+                if self._has_pg_data_structure(child_path):
+                    candidates.append(child_path)
+                else:
+                    pending.append(child_path)
+        return sorted(candidates, key=str)
+
+    def _evaluate_pg_dir(
+        self,
+        pg_dir: Path,
+        run_dir: Path,
+        run_name: str,
+        run_dev: int,
+        cutoff: float,
+        *,
+        refresh_busy: bool,
+    ) -> tuple[bool, float, int, str | None]:
+        try:
+            if not RUN_DIR_PATTERN.fullmatch(run_name) or run_name in self.active_runs:
+                return False, 0.0, 0, "active_run"
+            if pg_dir == run_dir:
+                return False, 0.0, 0, "incomplete"
+            rel_parts = pg_dir.relative_to(run_dir).parts
+            cur = run_dir
+            for part in (None, *rel_parts):
+                if part is not None:
+                    cur = cur / part
+                cinfo = cur.lstat()
+                if (
+                    not stat.S_ISDIR(cinfo.st_mode)
+                    or cinfo.st_uid != self.uid
+                    or cinfo.st_dev != run_dev
+                ):
+                    return False, 0.0, 0, "mount" if cinfo.st_dev != run_dev else "symlink"
+                if part is None or cur != pg_dir:
+                    if os.path.lexists(cur / ".git"):
+                        return False, 0.0, 0, "contains_git"
+            resolved_run = run_dir.resolve(strict=True)
+            resolved_pg = pg_dir.resolve(strict=True)
+            if resolved_run not in resolved_pg.parents:
+                return False, 0.0, 0, "symlink"
+            if not self._has_pg_data_structure(pg_dir):
+                return False, 0.0, 0, "incomplete"
+            if self._is_pg_dir_open_mentioned(pg_dir, run_dir):
+                return False, 0.0, 0, "open_task"
+            if refresh_busy:
+                self._mounts = self._read_mounts(strict=True)
+            if self._holds_mount(run_dir) or self._holds_mount(pg_dir):
+                return False, 0.0, 0, "mount"
+            pg_info = pg_dir.lstat()
+            pg_newest = max(pg_info.st_mtime, pg_info.st_ctime)
+            pg_size = pg_info.st_blocks * 512
+            stack = [pg_dir]
+            while stack:
+                directory = stack.pop()
+                with os.scandir(directory) as it:
+                    for child in it:
+                        child_info = child.stat(follow_symlinks=False)
+                        if child_info.st_dev != run_dev:
+                            return False, pg_newest, pg_size, "mount"
+                        if child.name == ".git":
+                            return False, pg_newest, pg_size, "contains_git"
+                        pg_newest = max(pg_newest, child_info.st_mtime, child_info.st_ctime)
+                        pg_size += child_info.st_blocks * 512
+                        if stat.S_ISDIR(child_info.st_mode):
+                            stack.append(Path(child.path))
+            if pg_newest > cutoff:
+                return False, pg_newest, pg_size, "recent"
+            if self._postmaster_alive_or_unknown(pg_dir):
+                return False, pg_newest, pg_size, "postmaster"
+            if run_name in self.busy(refresh=refresh_busy):
+                return False, pg_newest, pg_size, "in_use"
+            if refresh_busy and (self._holds_mount(run_dir) or self._holds_mount(pg_dir)):
+                return False, pg_newest, pg_size, "mount"
+            return True, pg_newest, pg_size, None
+        except (OSError, ValueError):
+            return False, 0.0, 0, "unreadable"
+
+    def _reclaim_run_pg_dirs(self, run_dir: Path, run_name: str, now: float, cutoff: float) -> None:
+        if not RUN_DIR_PATTERN.fullmatch(run_name) or run_name in self.active_runs:
+            return
+        try:
+            run_info = run_dir.lstat()
+            root_dev = self.root.lstat().st_dev
+        except OSError:
+            return
+        if (
+            not stat.S_ISDIR(run_info.st_mode)
+            or run_info.st_uid != self.uid
+            or run_info.st_dev != root_dev
+            or self._holds_mount(run_dir)
+        ):
+            return
+        for pg_dir in self._discover_pg_dirs(run_dir, run_info.st_dev):
+            if self._out_of_time():
+                return
+            ok, initial_newest, _, _ = self._evaluate_pg_dir(
+                pg_dir, run_dir, run_name, run_info.st_dev, cutoff, refresh_busy=False
+            )
+            if not ok:
+                continue
+            ok2, newest2, size2, reason2 = self._evaluate_pg_dir(
+                pg_dir, run_dir, run_name, run_info.st_dev, cutoff, refresh_busy=True
+            )
+            if not ok2 or newest2 > initial_newest or newest2 > cutoff:
+                if reason2 in {"active_run", "in_use", "open_task"}:
+                    return
+                continue
+            rel_name = pg_dir.relative_to(self.root).as_posix()
+            if self.apply:
+                self._remove(pg_dir)
+                if os.path.lexists(pg_dir):
+                    self.errors.append(f"{rel_name}: not fully removed")
+                    continue
+            self.removed += 1
+            self.bytes += size2
+            entry: dict[str, Any] = {
+                "name": rel_name,
+                "kind": "pg_data_dir",
+                "bytes": size2,
+                "idle_hours": round((now - newest2) / 3600, 1),
+            }
+            self.entries.append(entry)
+            if self.log_dir is not None:
+                _append_sweep_entries(self.log_dir, [self.entries[-1]], applied=self.apply)
+                self._logged_count = len(self.entries)
+
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""
         now = time.time()
@@ -992,6 +1228,8 @@ class Sweep:
             return self.keep("mentioned")
         unsaved_repos = [repo.parent for repo in repos if self.unsaved_git(repo.parent)]
         if protected and unsaved_repos:
+            if RUN_DIR_PATTERN.fullmatch(name) and name not in self.active_runs:
+                self._reclaim_run_pg_dirs(path, name, now, cutoff)
             return self.keep("unsaved_git")
         if name in self.busy(refresh=True):
             return self.keep("in_use")

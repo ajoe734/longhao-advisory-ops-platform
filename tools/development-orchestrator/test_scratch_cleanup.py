@@ -1187,5 +1187,528 @@ class SupervisorTests(ScratchCase):
         self.assertEqual([entry["name"] for entry in log_entries], ["aaa-first"])
 
 
+class RunPgDataCleanupTests(ScratchCase):
+    def _make_ended_run(self, run_id: str) -> tuple[Path, dict]:
+        run_dir = scratch.run_scratch_dir(self.root, run_id)
+        run_dir.mkdir(parents=True, mode=0o700)
+        repo = run_dir / "repo"
+        git(self.repo, "clone", "-q", str(self.repo), str(repo))
+        (repo / "local.txt").write_text("local-commit-content\n", encoding="utf-8")
+        git(repo, "add", "local.txt")
+        git(repo, "commit", "-q", "-m", "local unsaved commit")
+        (repo / "stash.txt").write_text("stashed-content\n", encoding="utf-8")
+        git(repo, "stash", "push", "-u", "-m", "wip stash")
+        (repo / "staged.txt").write_text("staged-content\n", encoding="utf-8")
+        git(repo, "add", "staged.txt")
+        (repo / "local.txt").write_text("unstaged-edit\n", encoding="utf-8")
+        (repo / "untracked.txt").write_text("untracked-content\n", encoding="utf-8")
+        (run_dir / "receipt.json").write_text('{"ok": true}\n', encoding="utf-8")
+        (run_dir / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+        state = {"workers": {run_id: {"status": "completed"}}}
+        return run_dir, state
+
+    @staticmethod
+    def _make_pg_dir(
+        pg_dir: Path,
+        *,
+        payload_size: int = 8192,
+        dead_pid: int | None = None,
+    ) -> Path:
+        (pg_dir / "global").mkdir(parents=True)
+        (pg_dir / "base" / "5").mkdir(parents=True)
+        (pg_dir / "PG_VERSION").write_text("16\n", encoding="utf-8")
+        (pg_dir / "base" / "5" / "PG_VERSION").write_text("16\n", encoding="utf-8")
+        (pg_dir / "base" / "5" / "1259").write_bytes(b"p" * payload_size)
+        (pg_dir / "global" / "pg_control").write_bytes(b"g" * 1024)
+        if dead_pid is not None:
+            (pg_dir / "postmaster.pid").write_text(
+                f"{dead_pid}\n{pg_dir}\n1700000000\n5432\n/tmp\n",
+                encoding="utf-8",
+            )
+        return pg_dir
+
+    @staticmethod
+    def _tree_digest(root: Path, *, exclude: tuple[Path, ...] = ()) -> list:
+        excluded = set(exclude)
+        records: list = []
+
+        def walk(current: Path) -> None:
+            try:
+                children = sorted(os.scandir(current), key=lambda e: e.name)
+            except FileNotFoundError:
+                return
+            for child in children:
+                cpath = Path(child.path)
+                if cpath in excluded:
+                    continue
+                rel = cpath.relative_to(root).as_posix()
+                info = child.stat(follow_symlinks=False)
+                if os.path.islink(cpath):
+                    records.append(("symlink", rel, os.readlink(cpath)))
+                elif os.path.isdir(cpath):
+                    records.append(("dir", rel, info.st_mode & 0o777))
+                    walk(cpath)
+                else:
+                    records.append(("file", rel, info.st_mode & 0o777, scratch._sha256_file(cpath)))
+
+        walk(root)
+        return records
+
+    def _git_state(self, repo: Path) -> dict[str, bytes]:
+        def out(*args: str) -> bytes:
+            return subprocess.run(
+                ["git", "-c", "core.quotepath=false", "-C", str(repo), *args],
+                check=True,
+                capture_output=True,
+                env=GIT_ENV,
+            ).stdout
+
+        return {
+            "head": out("rev-parse", "HEAD"),
+            "refs": out("for-each-ref", "--format=%(refname) %(objectname)"),
+            "stashes": out("stash", "list", "--format=%gd:%H:%P"),
+            "staged": out("diff", "--cached", "--binary", "--full-index"),
+            "unstaged": out("diff", "--binary", "--full-index"),
+            "status": out("status", "--porcelain=v1", "-z", "-uall"),
+        }
+
+    def test_ended_run_with_unsaved_git_removes_only_pg_dirs_preserving_other_files_byte_for_byte(self) -> None:
+        run_dir, state = self._make_ended_run("run-pg-clean")
+        pg1 = self._make_pg_dir(run_dir / "m05-abc" / "data", dead_pid=999999)
+        (run_dir / "m05-abc" / "log").write_text("received smart shutdown request\n", encoding="utf-8")
+        pg2 = self._make_pg_dir(run_dir / "pytest-of-u" / "pytest-0" / "test_a" / "data")
+
+        before_tree = self._tree_digest(run_dir, exclude=(pg1, pg2))
+        before_git = self._git_state(run_dir / "repo")
+
+        report = self.sweep(hours=7, state=state, apply=True)
+        self.assertEqual(report["removed"], 2)
+        self.assertGreater(report["bytes"], 0)
+        self.assertEqual(report["kept"], {"unsaved_git": 1})
+        self.assertEqual(report["errors"], [])
+        self.assertFalse(pg1.exists())
+        self.assertFalse(pg2.exists())
+        self.assertTrue(run_dir.exists())
+        self.assertEqual(self._tree_digest(run_dir), before_tree)
+        self.assertEqual(self._git_state(run_dir / "repo"), before_git)
+        self.assertEqual(
+            {item["kind"] for item in self._last_sweep.entries},
+            {"pg_data_dir"},
+        )
+        self.assertEqual(
+            {item["name"] for item in self._last_sweep.entries},
+            {
+                pg1.relative_to(self.root).as_posix(),
+                pg2.relative_to(self.root).as_posix(),
+            },
+        )
+
+    def test_negative_active_worker_keeps_pg_dir(self) -> None:
+        run_dir, _ = self._make_ended_run("run-pg-active")
+        pg = self._make_pg_dir(run_dir / "m05-a" / "data")
+        for status in ("running", "waiting_approval", "suspended_approval", "manual_pending"):
+            with self.subTest(status=status):
+                state = {"workers": {"run-pg-active": {"status": status}}}
+                report = self.sweep(hours=7, state=state, apply=True)
+                self.assertEqual(report["removed"], 0)
+                self.assertEqual(report["kept"], {"active_run": 1})
+                self.assertTrue((pg / "PG_VERSION").exists())
+
+    def test_negative_recent_run_dir_keeps_pg_dir(self) -> None:
+        run_dir, state = self._make_ended_run("run-pg-recent")
+        pg = self._make_pg_dir(run_dir / "m05-a" / "data")
+        report = self.sweep(hours=5, state=state, apply=True)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], {"recent": 1})
+        self.assertTrue((pg / "PG_VERSION").exists())
+
+    def test_negative_live_or_unreadable_postmaster_keeps_pg_dir(self) -> None:
+        # (a) Fake /proc/<pid> matching postmaster.pid
+        run_a, state_a = self._make_ended_run("run-pg-pm-fake")
+        pg_a = self._make_pg_dir(run_a / "m05-a" / "data", dead_pid=424242)
+        (self.proc / "424242").mkdir()
+        report_a = self.sweep(hours=7, state=state_a, apply=True)
+        self.assertEqual(report_a["removed"], 0)
+        self.assertEqual(report_a["kept"], {"unsaved_git": 1})
+        self.assertTrue((pg_a / "PG_VERSION").exists())
+        scratch.Sweep._remove(run_a)
+        (self.proc / "424242").rmdir()
+
+        # (b) Corrupt / empty / symlink postmaster.pid (fail-closed)
+        for case in ("garbage", "empty", "symlink"):
+            with self.subTest(case=case):
+                run_b, state_b = self._make_ended_run(f"run-pg-pm-{case}")
+                pg_b = self._make_pg_dir(run_b / "m05-b" / "data")
+                pid_file = pg_b / "postmaster.pid"
+                if case == "garbage":
+                    pid_file.write_text("not-a-pid\n", encoding="utf-8")
+                elif case == "empty":
+                    pid_file.write_text("", encoding="utf-8")
+                else:
+                    target = self.repo.parent / "pid-target"
+                    target.write_text("999999\n", encoding="utf-8")
+                    pid_file.symlink_to(target)
+                report_b = self.sweep(hours=7, state=state_b, apply=True)
+                self.assertEqual(report_b["removed"], 0)
+                self.assertTrue((pg_b / "PG_VERSION").exists())
+                scratch.Sweep._remove(run_b)
+
+        # (c) Real live subprocess PID in postmaster.pid with real /proc
+        run_c, state_c = self._make_ended_run("run-pg-pm-real")
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+        )
+        self.addCleanup(child.wait)
+        self.addCleanup(child.stdin.close)
+        pg_c = self._make_pg_dir(run_c / "m05-c" / "data", dead_pid=child.pid)
+        orig_proc = self.proc
+        self.proc = Path("/proc")
+        try:
+            report_c = self.sweep(hours=7, state=state_c, apply=True)
+        finally:
+            self.proc = orig_proc
+        self.assertEqual(report_c["removed"], 0)
+        self.assertTrue((pg_c / "PG_VERSION").exists())
+
+    def test_negative_process_in_use_keeps_pg_dir(self) -> None:
+        for mode in ("cwd", "fd", "cmdline", "environ"):
+            with self.subTest(mode=mode):
+                run_dir, state = self._make_ended_run(f"run-pg-busy-{mode}")
+                pg = self._make_pg_dir(run_dir / "m05-a" / "data")
+                proc_dir = self.proc / f"810{len(mode)}"
+                (proc_dir / "fd").mkdir(parents=True)
+                if mode == "cwd":
+                    (proc_dir / "cwd").symlink_to(pg)
+                elif mode == "fd":
+                    (proc_dir / "fd" / "4").symlink_to(pg / "PG_VERSION")
+                elif mode == "cmdline":
+                    (proc_dir / "cmdline").write_bytes(b"postgres\0-D\0" + str(pg).encode() + b"\0")
+                else:
+                    (proc_dir / "environ").write_bytes(b"PGDATA=" + str(pg).encode() + b"\0")
+                report = self.sweep(hours=7, state=state, apply=True)
+                self.assertEqual(report["removed"], 0)
+                self.assertEqual(report["kept"], {"in_use": 1})
+                self.assertTrue((pg / "PG_VERSION").exists())
+                scratch.Sweep._remove(proc_dir)
+                scratch.Sweep._remove(run_dir)
+
+    def test_negative_mountpoint_keeps_pg_dir(self) -> None:
+        # (a) Bind mount on pg_dir and on a subdir inside pg_dir
+        for rel_mount in ("", "pg_wal"):
+            with self.subTest(rel_mount=rel_mount):
+                run_dir, state = self._make_ended_run(f"run-pg-mnt-{rel_mount or 'root'}")
+                pg = self._make_pg_dir(run_dir / "m05-a" / "data")
+                mount_target = pg / rel_mount if rel_mount else pg
+                mount_target.mkdir(exist_ok=True)
+                self_proc = self.proc / "self"
+                self_proc.mkdir(parents=True, exist_ok=True)
+                (self_proc / "mountinfo").write_text(
+                    f"200 27 8:1 /src {mount_target} rw,relatime - ext4 /dev/root rw\n",
+                    encoding="utf-8",
+                )
+                report = self.sweep(hours=7, state=state, apply=True)
+                self.assertEqual(report["removed"], 0)
+                self.assertTrue((pg / "PG_VERSION").exists())
+                (self_proc / "mountinfo").unlink()
+                scratch.Sweep._remove(run_dir)
+
+        # (b) Different st_dev inside pg_dir
+        run_dir, state = self._make_ended_run("run-pg-mnt-dev")
+        pg = self._make_pg_dir(run_dir / "m05-a" / "data")
+        cross_file = pg / "base" / "5" / "1259"
+        other_dev = self.root.lstat().st_dev + 777
+        real_scandir = os.scandir
+
+        class _EntryProxy:
+            def __init__(self, entry: os.DirEntry) -> None:
+                self._entry = entry
+                self.name = entry.name
+                self.path = entry.path
+
+            def stat(self, *, follow_symlinks: bool = True):
+                info = self._entry.stat(follow_symlinks=follow_symlinks)
+                if Path(self._entry.path) == cross_file:
+                    return SimpleNamespace(
+                        st_dev=other_dev,
+                        st_mode=info.st_mode,
+                        st_uid=info.st_uid,
+                        st_mtime=info.st_mtime,
+                        st_ctime=info.st_ctime,
+                        st_blocks=info.st_blocks,
+                    )
+                return info
+
+            def __getattr__(self, attr: str):
+                return getattr(self._entry, attr)
+
+        class _ScanProxy:
+            def __init__(self, it) -> None:
+                self._it = it
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._it.close()
+
+            def __iter__(self):
+                for item in self._it:
+                    yield _EntryProxy(item)
+
+        def wrapped_scandir(path="."):
+            return _ScanProxy(real_scandir(path))
+
+        with mock.patch.object(scratch.os, "scandir", wrapped_scandir):
+            report = self.sweep(hours=7, state=state, apply=True)
+        self.assertEqual(report["removed"], 0)
+        self.assertTrue((pg / "PG_VERSION").exists())
+
+    def test_negative_contains_git_keeps_pg_dir(self) -> None:
+        run_dir, state = self._make_ended_run("run-pg-git")
+        direct_git_dir = self._make_pg_dir(run_dir / "direct-git-dir" / "data")
+        (direct_git_dir / ".git").mkdir()
+
+        direct_git_file = self._make_pg_dir(run_dir / "direct-git-file" / "data")
+        (direct_git_file / ".git").write_text("gitdir: ../repo/.git\n", encoding="utf-8")
+
+        nested_git = self._make_pg_dir(run_dir / "nested-git" / "data")
+        (nested_git / "sub" / ".git").mkdir(parents=True)
+
+        inside_repo = self._make_pg_dir(run_dir / "repo" / "pgdata")
+
+        report = self.sweep(hours=7, state=state, apply=True)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], {"unsaved_git": 1})
+        for pg in (direct_git_dir, direct_git_file, nested_git, inside_repo):
+            self.assertTrue((pg / "PG_VERSION").exists(), f"expected {pg} to be kept")
+
+    def test_negative_symlinks_keep_pg_dir_and_targets(self) -> None:
+        run_dir, state = self._make_ended_run("run-pg-sym")
+        outside_pg = self._make_pg_dir(self.repo.parent / "outside-pg")
+        (run_dir / "link-outside").symlink_to(outside_pg)
+
+        parent_link_target = self.repo.parent / "outside-parent"
+        parent_pg = self._make_pg_dir(parent_link_target / "data")
+        (run_dir / "parent-link").symlink_to(parent_link_target)
+
+        real_sibling_pg = self._make_pg_dir(run_dir / "real-sibling" / "data")
+        (run_dir / "link-inside").symlink_to(real_sibling_pg)
+
+        sym_ver = self._make_pg_dir(run_dir / "sym-pg-ver" / "data")
+        (sym_ver / "PG_VERSION").unlink()
+        (sym_ver / "PG_VERSION").symlink_to(outside_pg / "PG_VERSION")
+
+        sym_global = self._make_pg_dir(run_dir / "sym-global" / "data")
+        shutil.rmtree(sym_global / "global")
+        (sym_global / "global").symlink_to(outside_pg / "global")
+
+        sym_base = self._make_pg_dir(run_dir / "sym-base" / "data")
+        shutil.rmtree(sym_base / "base")
+        (sym_base / "base").symlink_to(outside_pg / "base")
+
+        report = self.sweep(hours=7, state=state, apply=True)
+        # Only the genuine non-symlink sibling PG dir is deleted; every symlink and target is kept.
+        self.assertEqual(report["removed"], 1)
+        self.assertFalse(real_sibling_pg.exists())
+        self.assertTrue((run_dir / "link-outside").is_symlink())
+        self.assertTrue((outside_pg / "PG_VERSION").exists())
+        self.assertTrue((run_dir / "parent-link").is_symlink())
+        self.assertTrue((parent_pg / "PG_VERSION").exists())
+        self.assertTrue((run_dir / "link-inside").is_symlink())
+        for pg in (sym_ver, sym_global, sym_base):
+            self.assertTrue(pg.exists(), f"expected {pg} to be kept")
+
+    def test_negative_incomplete_pg_structure_keeps_dir(self) -> None:
+        run_dir, state = self._make_ended_run("run-pg-incomplete")
+
+        no_ver = self._make_pg_dir(run_dir / "no-ver" / "data")
+        (no_ver / "PG_VERSION").unlink()
+
+        no_global = self._make_pg_dir(run_dir / "no-global" / "data")
+        shutil.rmtree(no_global / "global")
+
+        no_base = self._make_pg_dir(run_dir / "no-base" / "data")
+        shutil.rmtree(no_base / "base")
+
+        ver_is_dir = self._make_pg_dir(run_dir / "ver-dir" / "data")
+        (ver_is_dir / "PG_VERSION").unlink()
+        (ver_is_dir / "PG_VERSION").mkdir()
+
+        global_is_file = self._make_pg_dir(run_dir / "global-file" / "data")
+        shutil.rmtree(global_is_file / "global")
+        (global_is_file / "global").write_text("not a dir\n", encoding="utf-8")
+
+        base_is_file = self._make_pg_dir(run_dir / "base-file" / "data")
+        shutil.rmtree(base_is_file / "base")
+        (base_is_file / "base").write_text("not a dir\n", encoding="utf-8")
+
+        report = self.sweep(hours=7, state=state, apply=True)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], {"unsaved_git": 1})
+        for d in (no_ver, no_global, no_base, ver_is_dir, global_is_file, base_is_file):
+            self.assertTrue(d.exists(), f"expected incomplete dir to be kept: {d}")
+
+    def test_negative_open_task_mention_keeps_pg_dir(self) -> None:
+        cases = ("pg_full", "parent_full", "run_full", "pg_rel")
+        for case in cases:
+            with self.subTest(case=case):
+                run_dir, state = self._make_ended_run(f"run-pg-open-{case}")
+                pg = self._make_pg_dir(run_dir / "m05-a" / "data")
+                if case == "pg_full":
+                    ref = str(pg)
+                elif case == "parent_full":
+                    ref = str(pg.parent)
+                elif case == "run_full":
+                    ref = str(run_dir)
+                else:
+                    ref = pg.relative_to(self.root).as_posix()
+                open_doc = json.dumps({"id": "OPEN-1", "status": "in_progress", "next": f"check {ref}。"})
+                report = self.sweep(hours=7, state=state, open_documents=[open_doc], apply=True)
+                self.assertEqual(report["removed"], 0)
+                self.assertTrue((pg / "PG_VERSION").exists())
+                scratch.Sweep._remove(run_dir)
+
+    def test_non_orch_dir_with_unsaved_git_and_pg_dir_is_not_partially_cleaned(self) -> None:
+        other = self.root / "workcopy-with-pg"
+        other.mkdir()
+        git(self.repo, "clone", "-q", str(self.repo), str(other / "repo"))
+        (other / "repo" / "wip.txt").write_text("unsaved\n", encoding="utf-8")
+        pg = self._make_pg_dir(other / "m05-a" / "data")
+        report = self.sweep(hours=30, apply=True)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], {"unsaved_git": 1})
+        self.assertTrue((pg / "PG_VERSION").exists())
+
+    def test_dry_run_lists_pg_dir_and_reports_count_and_bytes_without_deleting(self) -> None:
+        run_dir, state = self._make_ended_run("run-pg-dry")
+        pg = self._make_pg_dir(run_dir / "m05-dry" / "data", payload_size=16384)
+        before = self._tree_digest(run_dir)
+
+        report = self.sweep(hours=7, state=state, apply=False)
+        self.assertFalse(report["applied"])
+        self.assertEqual(report["removed"], 1)
+        self.assertGreater(report["bytes"], 0)
+        self.assertEqual(report["kept"], {"unsaved_git": 1})
+        self.assertEqual(self._tree_digest(run_dir), before)
+        self.assertEqual(len(self._last_sweep.entries), 1)
+        self.assertEqual(self._last_sweep.entries[0]["kind"], "pg_data_dir")
+        self.assertEqual(
+            self._last_sweep.entries[0]["name"],
+            pg.relative_to(self.root).as_posix(),
+        )
+        self.assertGreater(self._last_sweep.entries[0]["bytes"], 0)
+
+        # CLI dry-run (without --apply)
+        (self.repo / ".orchestrator").mkdir(exist_ok=True)
+        (self.repo / ".orchestrator/state.json").write_text(json.dumps(state), encoding="utf-8")
+        (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
+        settings = dict(
+            scratch.scratch_cleanup_settings(self.config),
+            run_dir_idle_hours=0,
+            protected_idle_hours=720,
+        )
+        cli = subprocess.run(
+            [
+                sys.executable,
+                str(scratch.LAUNCHER),
+                "--settings", json.dumps(settings),
+                "--repo-root", str(self.repo),
+                "--state-file", str(self.repo / ".orchestrator/state.json"),
+                "--status-file", str(self.repo / "ai-status.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        lines = [json.loads(line) for line in cli.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        entry_out, report_out = lines
+        self.assertEqual(entry_out["kind"], "pg_data_dir")
+        self.assertEqual(entry_out["name"], pg.relative_to(self.root).as_posix())
+        self.assertGreater(entry_out["bytes"], 0)
+        self.assertFalse(report_out["applied"])
+        self.assertEqual(report_out["removed"], 1)
+        self.assertGreater(report_out["bytes"], 0)
+        self.assertTrue((pg / "PG_VERSION").exists())
+
+    def test_pre_delete_recheck_aborts_on_late_changes(self) -> None:
+        scenarios = (
+            "late_postmaster",
+            "late_process",
+            "late_git",
+            "late_mount",
+            "late_write",
+            "late_symlink",
+        )
+        real_eval = scratch.Sweep._evaluate_pg_dir
+
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                run_dir, state = self._make_ended_run(f"run-pg-race-{scenario}")
+                pg = self._make_pg_dir(run_dir / "m05-race" / "data")
+                backup = self.repo.parent / f"backup-{scenario}"
+                proc_dir = self.proc / "9595"
+                self_proc = self.proc / "self"
+
+                def hooked_eval(
+                    sweep_self,
+                    pg_dir: Path,
+                    r_dir: Path,
+                    r_name: str,
+                    r_dev: int,
+                    cutoff: float,
+                    *,
+                    refresh_busy: bool,
+                ):
+                    result = real_eval(
+                        sweep_self, pg_dir, r_dir, r_name, r_dev, cutoff, refresh_busy=refresh_busy
+                    )
+                    if not refresh_busy and result[0]:
+                        if scenario == "late_postmaster":
+                            proc_dir.mkdir(exist_ok=True)
+                            (pg_dir / "postmaster.pid").write_text(f"9595\n{pg_dir}\n", encoding="utf-8")
+                        elif scenario == "late_process":
+                            proc_dir.mkdir(exist_ok=True)
+                            (proc_dir / "cwd").symlink_to(pg_dir)
+                        elif scenario == "late_git":
+                            (pg_dir / ".git").mkdir()
+                        elif scenario == "late_mount":
+                            self_proc.mkdir(parents=True, exist_ok=True)
+                            (self_proc / "mountinfo").write_text(
+                                f"201 27 8:1 /src {pg_dir} rw,relatime - ext4 /dev/root rw\n",
+                                encoding="utf-8",
+                            )
+                        elif scenario == "late_write":
+                            time.sleep(0.05)
+                            (pg_dir / "late.wal").write_text("late write\n", encoding="utf-8")
+                        elif scenario == "late_symlink":
+                            pg_dir.rename(backup)
+                            pg_dir.symlink_to(backup)
+                    return result
+
+                with mock.patch.object(scratch.Sweep, "_evaluate_pg_dir", hooked_eval):
+                    report = self.sweep(hours=7, state=state, apply=True)
+
+                self.assertEqual(report["removed"], 0, f"expected 0 removed for {scenario}")
+                self.assertEqual(report["bytes"], 0)
+                self.assertEqual(report["kept"], {"unsaved_git": 1})
+                if scenario == "late_symlink":
+                    self.assertTrue(pg.is_symlink())
+                    self.assertTrue((backup / "PG_VERSION").exists())
+                    scratch.Sweep._remove(backup)
+                else:
+                    self.assertTrue((pg / "PG_VERSION").exists())
+                if scenario == "late_write":
+                    self.assertEqual((pg / "late.wal").read_text(encoding="utf-8"), "late write\n")
+                if proc_dir.exists():
+                    scratch.Sweep._remove(proc_dir)
+                if (self_proc / "mountinfo").exists():
+                    (self_proc / "mountinfo").unlink()
+                scratch.Sweep._remove(run_dir)
+
+
 if __name__ == "__main__":
     unittest.main()
