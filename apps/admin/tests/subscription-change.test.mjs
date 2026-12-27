@@ -1678,3 +1678,27 @@ for (const kind of ["termination", "renewal", "repricing"]) {
     assert.equal(ui.posts[0].body[termination ? "customer_request_evidence_id" : "customer_consent_evidence_id"], uuid(62));
   });
 }
+
+test("S04.3 blocks malformed fixed fees until corrected and consent is renewed", async t => {
+  const ui = openContract(t, { routes: { ["POST " + contractUrl + "/amendments"]: () => problem(422, "validation_error") } });
+  const send = await prepareChange(ui, "renewal");
+  for (const amount of ["10%", "4e4", "040000", "100000000000000", "40000.0000001"]) {
+    ui.type("固定費用", amount);
+    ui.type("客戶同意證據 ID", uuid(61));
+    assert.ok(send.disabled, amount);
+    assert.match(drawer(ui), /固定費用請填/);
+    send.form.dispatchEvent(new ui.window.Event("submit", { bubbles: true, cancelable: true }));
+  }
+  await delay(20);
+  assert.equal(ui.confirms.length, 0);
+  assert.equal(ui.posts.length, 0);
+  ui.type("固定費用", " 40000.123456 ");
+  assert.doesNotMatch(drawer(ui), /固定費用請填/);
+  assert.equal(ui.field("客戶同意證據 ID").value, "");
+  assert.ok(send.disabled);
+  ui.type("客戶同意證據 ID", uuid(62));
+  send.click();
+  await until(() => ui.posts.length === 1, "corrected fixed fee");
+  assert.equal(ui.posts[0].body.service_selections[0].quoted_price.amount, "40000.123456");
+  assert.equal(ui.posts[0].body.customer_consent_evidence_id, uuid(62));
+});

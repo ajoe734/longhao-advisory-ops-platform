@@ -104,10 +104,12 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
     || services.some(row => typeof row.auto_renew === "boolean");
   const declined = period?.decision === "declined";
   const priceChanged = amount.trim() !== price;
+  // Money.amount (DEC) stays a decimal string through confirmation and submission.
+  const validAmount = /^-?(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/.test(amount.trim());
   const consentRequired = priceChanged || declined;
   const invalidConsent = !!consent.trim() && !evidenceUuid.test(consent.trim());
   const canRenew = isAllowed(contract.allowed_actions, "create_contract_amendment") && canContinue && terms.length === 1
-    && !busy && !!start && difference === 0 && !!amount.trim() && !invalidConsent && (!consentRequired || !!consent.trim());
+    && !busy && !!start && difference === 0 && validAmount && !invalidConsent && (!consentRequired || !!consent.trim());
   const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract") && !busy
     && !!requestedAt && !!effectiveAt && !!reason.trim() && evidenceUuid.test(evidence.trim());
   const scheduled = contract.termination_effective_at && contract.state !== "terminated";
@@ -154,6 +156,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
         <input type="datetime-local" disabled={busy} required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
       <button type="button" disabled={!canContinue || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>
       <label>固定費用<input disabled={busy} required inputMode="decimal" value={amount} onChange={event => changeAmount(event.target.value)} /></label>
+      {amount && !validAmount && <p role="alert">固定費用請填十進位金額，整數最多 14 位、小數最多 6 位，請勿使用多餘前導零、逗號或百分比。</p>}
       <label>客戶同意證據 ID<input disabled={busy} value={consent} required={consentRequired} onChange={event => setConsent(event.target.value)} /></label>
       {invalidConsent && <p role="alert">請核對客戶同意證據的 UUID 格式。</p>}
       {declined && <p>客戶已明示不續約。另行申辦下一期，請先取得新的本人同意並填入證據 ID。</p>}
@@ -161,7 +164,8 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
       {current && !canContinue && <p role="alert">無法核對目前期間的截止時間，請重新載入契約。</p>}
       {difference < 0 && <p role="alert">與目前期間重疊 {duration}，會重複收費。請修正起始日或接續目前期間。</p>}
       {difference > 0 && <p role="alert">與目前期間相隔 {duration}沒有服務。請修正起始日或接續目前期間。</p>}
-      {priceChanged && !consent.trim() && <p role="status">等待客戶同意：新價尚未生效，原有效服務繼續。請客戶在網站確認新版後填入同意證據。
+      {priceChanged && !consent.trim() && <p role="status">
+        {validAmount && "等待客戶同意：新價尚未生效，原有效服務繼續。請客戶在網站確認新版後填入同意證據。"}
         <button type="button" onClick={() => changeAmount(price)}>取消新價，維持原條件</button></p>}
       <button type="submit" disabled={!canRenew}>確認變更</button>
     </form>}
