@@ -18,3 +18,14 @@
 |S20.3|責任單位、複查員、主查|提交、退回、結案後關聯再發|原案不變另立缺失|待複查,退回,再發|
 
 每個瀏覽器各用單一 AuditWorld 跑 1280、1440、1600 × 900。合併後由 UX5-AUDIT 核對兩份原件、SHA、各張截圖及失敗或未執行原因，再決定 ux_v5_acceptance_report。此工具不登錄驗收，不修改產品、契約或資料庫。
+
+## 首列驗證紀錄
+
+基底為 2aa55ba752d3b5556ba1d18e12085ed6202bbf41。PR #647 首輪 a7c75ab9909522d14a002756c61e67c1860e22ab 的 [run 52044428363](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52044428363) 僅試跑兩筆母體。即使該輪成功也不能認列完整 A-E01。
+
+|觸發情境|固定版依據與修正|重現及驗證|待驗|
+|---|---|---|---|
+|抽樣筆數不足掩蓋缺失類型|apps/api/src/modules/audit/population.py 的 verify_population 先於 select 檢查 failed。bd19e643 的 SuccessOnlyWorld 只改上游可見事件，沿用 run.serve，透過 Plan.tsx 的「要求補足母體」與 PopulationBasisPanel 讀回缺口|f3bcfa4f 的 test_cross_run_and_command_mutations 拒絕以 AUDIT_POPULATION_INSUFFICIENT 替代 OUTCOME_GAP、刪除缺失類型或改動缺口 ID|三寬度各需 alert、狀態及歷程原圖，後續補足再封存仍須核對歷程|
+|換掉計畫或核定內容仍通過|746fc6ae 的 Receipt.setUp 後替換 checks[1].plan_id 與 writes[1].body，verify 仍接受。00d0ca03 起核對 audit-world.json、來源、操作者與實際請求|7e48eb18 起 test_cross_run_and_command_mutations 對兩項分別驗證拒絕，另查跨輪與版本|仍需代管原件與獨審，離線測試使用合成收據|
+
+在本目錄執行 `node --check audit.mjs`、`node --test test_audit.mjs`、`python3 -B -m unittest -v test_receipt`。從代管原件根目錄執行 `python3 -B /path/to/tool/tools/ux5-audit-browser/run_audit.py --verify CHANNEL RUN_ID-ATTEMPT TOOL_SHA RECEIPT_SHA256`。CHANNEL 為 chrome 或 msedge，完整工具 SHA 和收據摘要分別取自同輪 checkout 與 Collect 日誌。此階段僅驗首列，尚未交審。
