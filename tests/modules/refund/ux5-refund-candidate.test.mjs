@@ -118,11 +118,17 @@ test("S16.2 displayed version and evidence are submitted once, unknown is read-o
 });
 
 test("S16.3 reply is bound to notice and version, restricted users have no reply action", async t => {
-  const row = {payment_id:id, notice_id:id, version:3, state:"open", notice_evidence_id:id};
+  const row = {payment_id:id, notice_id:id, version:3, state:"open", notice_evidence_id:id,
+    requires_matching:true, reply_due_at:"2026-12-30T12:00:00Z",
+    supplements:[{notice_id:"extra", notice_evidence_id:"proof-extra"}],
+    refund_receipts:[{refund_id:"refund-1", provider_refund_ref:"receipt-1"}]};
   for (const can_reply of [false,true]) {
     const ui = screen(t, can_reply ? "finance_checker" : "finance_operator", c =>
       ({items:c.url.endsWith("/disputes") ? [{...row,can_reply}] : []}));
     await ui.until(() => ui.doc.body.textContent.includes("通知證據"));
+    for (const text of ["拒付資料與原付款不符", row.reply_due_at, "proof-extra", "refund-1", "receipt-1"]) {
+      assert.ok(ui.doc.body.textContent.includes(text), text);
+    }
     if (!can_reply) {
       assert.equal(ui.button("記錄拒付回覆"), undefined);
       continue;
