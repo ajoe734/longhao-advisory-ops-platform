@@ -117,7 +117,7 @@ for (const field of ["fulfillment_id", "rate.valid_until"]) {
     await read("重新載入");
     assert.match(panel.textContent, /實際成本 77\.510031 TWD/);
     assert.ok(panel.textContent.includes(item.fulfillment_id));
-    assert.ok(panel.textContent.includes(item.rate.valid_until));
+    assert.ok(panel.textContent.includes("至 2026年12月2日 上午8:00（臺北）（不含）"));
     assert.deepEqual([...panel.querySelectorAll("option")].map(o => o.value), ["", recovered.revision]);
   });
 }
