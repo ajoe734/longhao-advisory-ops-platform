@@ -273,10 +273,25 @@ UX5-BONUS 已登記這項缺陷，但它相依本卡，而本卡的 CI 又需要
 | 管理端建置 | 原版 | 通過 |
 | Node 與 DOM，命令同 CI | 原版 | 3592 通過、2 失敗、9 略過，見下段 |
 
-- 兩個 Node 失敗分屬 commissions 與 analytics。前者在高負載下沒等到畫面更新，單獨重跑通過。後者用盡 Node 預設約 2 GB 的記憶體，上限調到 6 GB 後 570 項全過，預設上限沒有單獨重跑。
+- 兩個 Node 失敗分屬 commissions 與 analytics。前者在高負載下沒等到畫面更新，單獨重跑通過。後者 `ux5-cost-conservation.test.mjs` 用盡 Node 預設的 2096 MB 記憶體，上限調到 6 GB 後 570 項全過。純 `dev`（`5be3f5a4`）以預設上限也會耗盡，不是本分支造成。
 - 9 項略過都需要 hosted Chrome，本機不執行。
 - PostgreSQL 案例第一次因暫存路徑超過 Unix socket 長度上限而無法啟動，共 137 個錯誤。上表是改用短路徑後的完整重跑。
 - bonus 的退款 409 另有交接包 `bonus/changes.patch`，屬 UX5-BONUS，本輪沒有套用或驗證。
+
+### ac1a75fb：同步 origin/dev 5be3f5a4
+
+合併帶入 #613、#644、#646 等。六個衝突檔逐項比對共同基準與兩邊，都是各自新增，沒有刪除，也沒有同一項的不同修改。`openapi.yaml` 與 `schema-index.json` 由產生器重建，重跑內容不變。合併後操作 358、schema 695、事件 82、案例 259，沒有遺漏。文件、契約、SQL、產生器一致性與平台啟動檢查通過。
+
+| 套件 | 版本 | 結果 |
+| --- | --- | --- |
+| finance、finance_control、payables、ux5_ledger | `ac1a75fb` | 94、80、123、42 通過 |
+| kyc_suitability | `ac1a75fb` | 38 通過 |
+| `qa/` 的 ledger、案例計數、平台啟動、跨模組、UI 登錄，與 `mocks/test_server.py` | `ac1a75fb` | 66 通過 |
+| 管理端建置，與支出、共用元件、應付及合併帶入的 DOM 案例 | `ac1a75fb` | 建置通過，442 通過、0 失敗、3 略過（需 hosted Chrome） |
+| `tests/e2e/ux5_uat` 全部 | 加上兩份補丁 | 1303 通過、0 略過 |
+| `qa/test_ux_v4_finance.py`、兩個整年認列案例、attribution 退款案例 | 加上兩份補丁 | 9 通過 |
+
+兩份補丁仍可直接套用，但還沒有套進本分支。釋出前，CI 的 `ux5-uat` 離線步驟與 `qa/test_ux_v4_finance.py` 會繼續失敗，refund、ux5_subscription、ownership_pool、bonus 也各有失敗案例。沒有執行其餘模組目錄、1440×900 真實瀏覽器與 hosted CI。
 
 ### 兩個跨模組期望值仍是整年認列
 
