@@ -844,7 +844,14 @@ def test_round3_withdraw_between_commits(portfolio, monkeypatch):
     dispatch = svc._dispatch_reference_creation
 
     def withdraw(*args):
-        ok(p.consent())
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.types import Command
+        from modules.member_portfolio.service import AGGREGATE, SET_AUTHORIZATION, POLICY_VERSION, POLICY_SHA256
+        from uuid import uuid4
+        svc.execute(PERSONAS_BY_KEY[MEMBER].principal(), Command(
+            SET_AUTHORIZATION, AGGREGATE, args[1].aggregate_id, args[2].version, str(uuid4()),
+            {"scopes": [], "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256},
+        ))
         dispatch(*args)
 
     monkeypatch.setattr(svc, "_dispatch_reference_creation", withdraw)

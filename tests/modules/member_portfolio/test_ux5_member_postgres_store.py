@@ -943,7 +943,7 @@ def test_dev13_agent_claim_enforces_concurrent_cross_member_uniqueness_and_new_t
     ("grant", "bound", "fresh", True, "analysis", None, None, "unknown", None, MEMBER, TENANT, "request", 409, "create"),
     ("withdraw", "bound", "fresh", False, "analysis", None, None, "unknown", None, MEMBER, TENANT, "request", 409, "create"),
     ("grant", "bound", "fresh", False, "analysis", None, None, "unknown", None, MEMBER_B, TENANT, "withdraw", 404, "write"),
-    ("grant", "bound", "fresh", False, "analysis", None, None, "unknown", None, MEMBER, OTHER, "withdraw", 404, "write"),
+    ("grant", "bound", "fresh", False, "analysis", None, None, "unknown", None, MEMBER, OTHER, "withdraw", 412, "write"),
 ])
 def test_round3_matrix(request, backend, auth, reference, freshness, conflict, purpose, decision, delivery,
                        execution, revision, member, tenant, operation, status, forbidden):

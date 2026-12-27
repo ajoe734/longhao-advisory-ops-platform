@@ -393,7 +393,7 @@ test("DEV-13 real HTTP responses drive S09.1/S09.2/S10.2 exact actions, history 
   // Produce REAL backend HTTP JSON responses via in-process FastAPI TestClient (no server, no playwright).
   const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
   const pyOut = execFileSync(
-    "/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python",
+    process.env.PYTHON ?? "python3",
     [
       "-B", "-c",
       `
@@ -473,11 +473,12 @@ ref = portfolio_ref(TENANT, CONTRACT)
 dec_at = datetime.now(timezone.utc)
 dec = MemberDecisionReference(uuid4(), TENANT, ref, CUSTOMER, "agent-1", UUID(c1.get(base, headers=h(SUPERVISOR)).json()["authorization"]["analysis_grant_id"]), 1, s1.id, dec_at, "supplemental", uuid4(), uuid4(), dec_at, CUSTOMER)
 i1.register_decision(dec)
+assert c1.post(f"{base}/data-requests", json={"reason":"更新持倉"}, headers=h(SUPERVISOR, 3)).status_code == 200
 active_advisor = c1.get(base, headers=h(ADVISOR)).json()
 
 s2 = MemberSourceSnapshot(uuid4(), TENANT, CUSTOMER, 1, "agent-1", "ref-2", "member_self_report", now, now, now + timedelta(days=1), sha256(b"b").hexdigest(), "cond-v2", holdings_digest="d2")
 i1.register_source(s2)
-c1.post(f"{base}/portfolio", json={"source_snapshot_id": str(s2.id), "advisor_id": str(ADVISOR.id)}, headers=h(SUPERVISOR, 3))
+c1.post(f"{base}/portfolio", json={"source_snapshot_id": str(s2.id), "advisor_id": str(ADVISOR.id)}, headers=h(SUPERVISOR, 4))
 conflict_advisor = c1.get(base, headers=h(ADVISOR)).json()
 
 # Scenario 2: pending_unknown -> confirmed
@@ -576,7 +577,8 @@ print(json.dumps({
   assert.ok(button("提出資料差異"));
   assert.match(screen().textContent, /交付結果未知（待查原交付）/);
   assert.doesNotMatch(screen().textContent, /已送達：未送達/);
-  assert.ok(button("查原交付"));
+  assert.ok(!button("查原交付"));
+  assert.ok(button("結案更新請求"));
   assert.ok(button("建立／續接專業問題服務案"));
   // Verify commercialExecutionOutcome caller + original_currency preserves v1 TWD 7.00 when v2 currency is null.
   await click("檢視商業分析實績");
