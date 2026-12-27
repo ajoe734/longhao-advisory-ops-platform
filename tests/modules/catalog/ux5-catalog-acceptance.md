@@ -964,4 +964,18 @@ catalog_pytest -vv "$sales" -k 'prevents_new_subscription or blocks_starting_sig
 # 1fbf9d0b，另跑原目錄模組 362 過 3 未選，退出 0
 catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
   --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py --ignore="$sales" -k 'not postgres'
+# 1fbf9d0b，QA4 與 QA5 共 69 過，退出 0
+catalog_pytest qa/test_ux_v{4,5}_{catalog,matching,subscriptions}.py
+# 1fbf9d0b 開始檢查，ab28d623 僅更新停售測試。下列檢查皆退出 0
+python3 -m longhao_platform.main --check
+for check in validate_docs validate_contracts check_contract_generator_parity validate_sql; do
+  python3 "scripts/$check.py"
+done
+git diff --check origin/dev...HEAD
+# ab28d623，JSDOM 138 過，0 跳過，退出 0
+node --test --test-concurrency=2 "$ui" tests/modules/catalog/ux5-*.test.mjs
 ```
+
+合成環境載入 14 個模組，契約檢查涵蓋 319 個操作、623 個 schema、75 種事件、581 個正例與 594 個反例。SQL 語法為 14 檔、2819 個敘述。Python 仍有 OpenTelemetry 與 Starlette TestClient 兩則棄用提示。`7c9dbde45a9c079e8b3fe12d2f86e66698bd7a83` 另跑文件檢查，將該版以暫存索引 `git read-tree HEAD`、`git checkout-index --all` 匯出後執行 `python3 scripts/check_public_repository.py`，2556 檔通過。兩項退出 0。未追蹤的 `apps/admin/node_modules` 既有連結未列入提交。
+
+同版以 `git merge-tree --write-tree HEAD` 分別檢查 `dev` 的 `870e7e3bcab049627989d224ba0ce38f68d7652d` 與 UX5-MATCH #613 的 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916`，均退出 0。只確認無文字衝突，沒有合併或在組合版執行驗收。四項失敗未解除，`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 仍待新候選獨審、CI、合併及 Windows 1440×900 繁中原圖與 TAP。未啟動伺服器、容器或瀏覽器，未執行 PG、外部供應商或正式環境驗證。
