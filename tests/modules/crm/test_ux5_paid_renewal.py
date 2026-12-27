@@ -46,6 +46,9 @@ def test_paid_extension_retires_only_the_previous_period(harness, monkeypatch):
     second = next(e for e in h.m02_state().entitlements.values() if e.contract_service_id == period.id)
     next_term = crm.source_inputs.renewal(tenant, cid, second.id, h.now)
     assert (next_term.successor_contract_id, next_term.payment, next_term.payment_id) == (None, "none", None)
+    # Expiry of the second term is not a missing activation on the first.
+    historical = crm.source_inputs.renewal(tenant, cid, first.id, period.ends_at)
+    assert historical.offer_blocker(period.ends_at) == "already_renewed"
 
 
 def test_registered_nonrenewal_stops_sales_before_paid_service_ends(s, monkeypatch):

@@ -253,8 +253,8 @@ class SyntheticSourceInputs:
                               if tenant == tenant_id and later.preceding_contract_id == contract_id
                               and later.customer_id == row.customer_id and later.status in {"accepted", "effective"}
                               and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
-            extensions = [period.id for (tenant, _), period in state.contract_services.items()
-                          if tenant == tenant_id and self._continues(period, row)]
+            extensions = {period.id: period.ends_at for (tenant, _), period in state.contract_services.items()
+                          if tenant == tenant_id and self._continues(period, row)}
             contract = state.contracts.get((tenant_id, contract_id))
             stopping = bool(contract and contract.termination_effective_at and not contract.terminated_at)
             active = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
@@ -294,7 +294,8 @@ class SyntheticSourceInputs:
             receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
             if receipt:
                 return RenewalFacts(entitlement.valid_until, mode, "settled", receipt, contract_id, stopping,
-                                    activation_missing=at >= entitlement.valid_until and period_id not in active)
+                                    activation_missing=(entitlement.valid_until <= at < extensions[period_id]
+                                                        and period_id not in active))
         paid_rows = [row for row in rows if row[2] == "paid"]
         latest = (paid_rows or rows)[-1] if rows else None
         status = "settled" if paid_rows else "failed" if rows else "none"
