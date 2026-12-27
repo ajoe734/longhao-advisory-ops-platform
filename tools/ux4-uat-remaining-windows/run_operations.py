@@ -1254,7 +1254,10 @@ def _build_item_contracts(
             _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), role="aml-supervisor", bind_id_key="aml_case_id"),
             _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
         ],
-        "F17": [_rule("GET", r"^/api/v1/compliance/policies$", (200,), role=str(manual_matrix["F17"]["role"]))],
+        "F17": [
+            _rule("GET", r"^/api/v1/compliance/materials$", (200,), role=str(manual_matrix["F17"]["role"])),
+            _rule("GET", r"^/api/v1/compliance/policies$", (200,), role=str(manual_matrix["F17"]["role"])),
+        ],
         "F18": [
             _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor"),
             _rule("GET", r"^/api/v1/audit/plans/([^/]+)/samples/([^/]+)/evidence$", (200,),
@@ -1318,7 +1321,8 @@ def _build_item_contracts(
         "F14": ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_inbound_visible", "F14_response_draft", "F14_handoff_visible"),
         "F15": ("F15_visible", "F15_journal_visible", "forms_corrected_preview_receipt"),
         "F16": ("aml_restricted_heading", "F16_payment", "F16_supervisor_case", "sales_neutral_panel", "F16_no_attachments"),
-        "F17": ("F17_policy_heading", "F17_policy_tbd", "F17_reviewed_policy", "F17_maker", "F17_checker"),
+        "F17": ("F17_policy_heading", "F17_policy_tbd", "F17_dedicated_member_portfolio",
+                "F17_reviewed_policy", "F17_maker", "F17_checker"),
         "F18": ("audit_plans_heading", "F18_event", "F18_paper", "F18_report", "F18_reviewed_report"),
         "F19": ("F19_visible", "F19_person", "F19_approved", "F19_change"),
         "F20": ("F20_original", "F20_query_receipt", "F20_handoff_receipt", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
@@ -2254,6 +2258,7 @@ def _validate_stateful_writes(
 
 EXACT_DOM_FIELDS = {
     "F17_policy_tbd": "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉",
+    "F17_dedicated_member_portfolio": "公司核定 已核定 · 對客顯示 已允許 · 服務啟用 已允許",
     "uc18_pending_status": "最新版 v2 · 待法遵覆核 · 目前可用版 無",
     "uc18_pending_scope": "活動／潛在客戶／活動現場 · 既有服務 · 來源 campaign:synthetic-ux18",
     "uc18_no_receipt": "尚無使用證據。",

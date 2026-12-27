@@ -878,6 +878,18 @@ class RemainingReceiptTests(unittest.TestCase):
                     entry["actual"] = "退款 1100 TWD · 可退餘額 100 TWD"
                 ro._validate_item(bad, {iid}, images, None, {})
 
+    def test_f17_requires_the_unaffected_service_to_remain_open(self) -> None:
+        images = {}
+        for mode in ("absent", "closed"):
+            bad = _make_item("F17", images, None)
+            check = "F17_dedicated_member_portfolio"
+            bad["assertions"] = [row for row in bad["assertions"] if row["check"] != check]
+            if mode == "closed":
+                closed = next(row for row in bad["assertions"] if row["check"] == "F17_policy_tbd")
+                bad["assertions"].append(dict(closed, check=check))
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                ro._validate_item(bad, {"F17"}, images, None, {})
+
     def test_f17_requires_both_people_on_the_returned_revision(self) -> None:
         images = {}
         good = _make_item("F17", images, None)

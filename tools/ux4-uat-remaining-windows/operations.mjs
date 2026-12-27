@@ -1907,6 +1907,7 @@ async function runScreen(ctx) {
       // through the session's normal origin guard without mocking the body.
       await openBtn.click();
       await backBtn.waitFor();
+      await waitNotLoading(ctx.page);
       let release;
       const wait = new Promise(resolve => { release = resolve; });
       const rule = "**/api/v1/work-items*";
@@ -2524,7 +2525,7 @@ async function runScreen(ctx) {
       await ctx.before();
       await textIncludes(ctx, "F11_visible", ctx.page.locator("#main"), model.delivery);
       const modelRow = (delivData?.items || []).find(r => r.id === model.delivery);
-      const header = ctx.page.locator("main.m09-stack header.m09-panel");
+      const header = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" });
       async function showDelivery(id, state) {
         const row = ctx.page.locator(".m09-table-scroll tbody tr").filter({ hasText: id });
         await row.getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
@@ -2552,7 +2553,8 @@ async function runScreen(ctx) {
         () => ctx.visit("service-agent", "/publications/" + model.publication));
       await textEq(ctx, "F11_publication", ctx.page.locator("#main h1").filter({ hasText: model.publication }),
         "原發布 " + model.publication);
-      await textEq(ctx, "F11_revoked", ctx.page.getByText("狀態：" + original.state, { exact: true }), "狀態：" + original.state);
+      await textEq(ctx, "F11_revoked", ctx.page.locator('article[aria-labelledby="original-heading"]')
+        .getByText("狀態：" + original.state, { exact: true }), "狀態：" + original.state);
       ctx.item.original_ids = {
         model_delivery: model.delivery, private_delivery: priv.delivery, unknown_delivery: recovery.unknown[0],
         publication_id: model.publication, delivery_version: modelRow.version, entitlement_id: modelRow.entitlement_id,
@@ -2834,13 +2836,13 @@ async function runScreen(ctx) {
       ctx.interact("click", "制度版本");
       await waitTextInMain(ctx, "F17_policy_heading", "制度版本與公司核定");
       const closed = await closedPolicyScopes(ctx, policiesData);
+      assert.deepEqual([...closed], ["model_signal_subscription"], "only the synthetic model approval must be held");
       ctx.item.original_ids = { material_id: material, policy_version: policiesData.version };
       const decisions = policiesData.lines.filter(line => closed.has(line.service_scope)
         && line.service_scope === "model_signal_subscription" && line.document === "disclosure")
         .flatMap(line => line.versions).filter(row => row.decision);
       if (!decisions.length || !ctx.runState.materialReplay) {
         const missing = [];
-        if (!closed.size) missing.push("公司尚未核定且兩項權限均關閉的服務（本輪兩項服務均有合成核定）");
         if (!decisions.length) missing.push("同一關閉服務的制度異人覆核版次");
         if (!ctx.runState.materialReplay) missing.push("UC-18 同素材退修、核准與重放查回");
         await ctx.after();
