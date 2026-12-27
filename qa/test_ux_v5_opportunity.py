@@ -715,3 +715,82 @@ def test_h2_unresolved_then_paid_outranks_failure(s, contract, monkeypatch, paid
     assert (row["renewal"]["payment"], row["renewal"]["payment_id"]) == ("settled", paid["id"])
     assert (row["reason"], row["handler"]) == ("paid_pending_activation", "contract_operations")
     assert not opportunities(s, signal.customer_id)
+
+
+@pytest.mark.parametrize("result,reason,handler", [
+    ("paid", "paid_pending_activation", "contract_operations"),
+    ("failed", "payment_obstacle", "finance"),
+    (None, "payment_result_unknown", "finance"),
+])
+@pytest.mark.parametrize("native_feed", [True, False])
+def test_j1_charge_after_first_scan(s, contract, monkeypatch, result, reason, handler, native_feed):
+    member = enrol(s, monkeypatch, "standard")
+    original, rights = originals(s, member)
+    s.world.modules["M02"].repository.atomic(
+        lambda state: setattr(state.contract_services[s.world.tenant_id, member["contract_service_id"]], "auto_renew", True))
+    end = ends_at(rights)
+    at(s, end - timedelta(days=20))
+    customer = member["customer_id"]
+    signal, = native(s, "S05", customer)
+    if not native_feed:
+        feed(s, monkeypatch, signal)
+    first = one(s, contract, "S05", customer)
+    assert (first["reason"], first["renewal"]["payment"], first["handler"]) == ("automatic_renewal", "none", None)
+    intent = payment_intent(s, member, renewal_invoice(s, member, original))
+    if result:
+        assert payment_result(s, intent, result)["status"] == "accepted"
+    if not native_feed:
+        # No intervening scan, even if the original event has rotated out.
+        feed(s, monkeypatch)
+    else:
+        current = one(s, contract, "S05", customer)
+        assert current["reason"] == ("automatic_renewal" if result == "paid" else reason)
+        assert current["renewal"]["payment_id"] == intent["id"]
+    at(s, end + timedelta(hours=1))
+    generate(s, "S05")
+    rows = call(s, SUPERVISOR, "GET", "/crm/sources/S05").body["decisions"]
+    row, = [r for r in rows if r["customer_id"] == customer]
+    assert (row["signal_id"], row["reason"], row["handler"]) == (signal.id, reason, handler)
+    assert row["renewal"]["payment_id"] == intent["id"]
+    assert not [r for r in generate(s, "S05").body["decisions"] if r["customer_id"] == customer]
+    if result == "paid":
+        successor = follow_on(s, member)
+        renewed = one(s, contract, "S05", customer)
+        assert (renewed["reason"], renewed["renewal"]["successor_contract_id"]) == ("already_renewed", successor)
+        assert not [w for w in work_items(s, customer) if w["worklist"] == "renewal"]
+    assert not opportunities(s, customer)
+
+
+def test_j1_contact_hold_does_not_hide_activation(s, contract, monkeypatch):
+    member, signal, invoice = paid_s05_setup(s, monkeypatch, automatic=True)
+    feed(s, monkeypatch, replace(signal, consent_granted=False))
+    intent = payment_intent(s, member, invoice)
+    payment_result(s, intent, "paid")
+    assert one(s, contract, "S05", signal.customer_id)["reason"] == "contact_consent_required"
+    at(s, signal.service_ends_at + timedelta(hours=1))
+    row = one(s, contract, "S05", signal.customer_id)
+    assert (row["reason"], row["handler"]) == ("paid_pending_activation", "contract_operations")
+    assert row["renewal"]["payment_id"] == intent["id"] and not opportunities(s, signal.customer_id)
+
+
+@pytest.mark.parametrize("results", [("paid",), ("paid", "failed"), ("failed", "paid"), ("paid", "paid"), ("paid", None)])
+def test_j2_split_invoice(s, contract, monkeypatch, results):
+    member, signal, invoice = paid_s05_setup(s, monkeypatch)
+    ids = []
+    for status in results:
+        intent = payment_intent(s, member, invoice, "12000.00")
+        ids.append(intent["id"])
+        if status:
+            assert payment_result(s, intent, status, "12000.00")["status"] == "accepted"
+    row = one(s, contract, "S05", signal.customer_id)
+    if None in results:
+        assert (row["reason"], row["handler"]) == ("payment_result_unknown", "finance")
+        assert row["renewal"]["payment_id"] == ids[-1]
+    elif results.count("paid") == 2:
+        assert (row["reason"], row["handler"]) == ("paid_pending_activation", "contract_operations")
+        assert row["renewal"]["payment"] == "settled" and row["renewal"]["payment_id"] in ids
+    else:
+        assert (row["reason"], row["handler"]) == ("payment_obstacle", "finance")
+        assert row["renewal"]["payment"] != "settled"
+        assert row["renewal"]["payment_id"] == ids[results.index("failed") if "failed" in results else 0]
+    assert not opportunities(s, signal.customer_id)

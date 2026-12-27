@@ -558,17 +558,17 @@ def renewal_invoice(s, member, contract):
     }).body
 
 
-def payment_intent(s, member, invoice):
+def payment_intent(s, member, invoice, amount="24000.00"):
     return call(s, "finance-operator", "POST", "/finance/payment-intents", {
         "application_id": member["application_id"], "invoice_id": invoice["id"],
-        "amount": {"amount": "24000.00", "currency": "TWD"}, "method": "card", "return_route": "application_progress",
+        "amount": {"amount": amount, "currency": "TWD"}, "method": "card", "return_route": "application_progress",
     }).body
 
 
-def payment_result(s, intent, status):
+def payment_result(s, intent, status, amount="24000.00"):
     return s.call("payment-adapter", "POST", "/webhooks/payments", {
         "event_id": str(uuid4()), "provider_transaction_ref": f"{status}-{intent['id']}",
-        "payment_intent_id": intent["id"], "status": status, "amount": {"amount": "24000.00", "currency": "TWD"},
+        "payment_intent_id": intent["id"], "status": status, "amount": {"amount": amount, "currency": "TWD"},
         "provider_occurred_at": iso(datetime.now(timezone.utc)),
         "evidence_asset_id": s.asset(f"合成續約付款 {intent['id']} {status}").asset_id,
     }, headers=s.webhook_headers("payment-provider-01")).body
