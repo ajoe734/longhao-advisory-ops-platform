@@ -331,3 +331,27 @@ run13 -p no:cacheprovider -q --tb=short "$F" -k 'round6_coverage_period or round
 | 3c800a42，12/27 14:00 模擬 | 3 過、0 略過，exit 0 | day.log |
 
 R 待業務核定並請 steward 接回決策登記。期間內終止目前列 0/1（round6 已驗）。期間結束後、as_of 前才終止時，依現行 as_of 判斷推定也列 0/1，未另跑此情境。兩種口徑均未核定。其餘驗收沿用上輪範圍，未重跑全庫。新候選的 Chrome 收據與審查另由交接記錄，母卡相依與正式驗收維持原狀。
+
+## PR #668 完整檢查退修 · UC-10-C E02 商業授權後的觀測時間
+
+基準 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`，舊候選 `ee0be6710455f50ec2f067b762f746e0035e82d7`，[失敗工作 161215683924](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52136605383/job/161215683924)。修正程式版 `39b77e499c84d266589d66171e7775be3d44b402`，後續只補本檔。Python 3.12，沿用上文 run13、M、PYTHONPATH。紀錄在工作樹 .artifacts/round8。
+
+| 觸發與來源 | 舊版重現 | 修改與驗證 | 限制 |
+| --- | --- | --- | --- |
+| G16，會員另授商業用途後，合法新成交應顯示 700 與證據摘要 | CI 的 test_uc10_c_e02_a 得到兩個 null。本機原版 -k 'uc10_c_e02_a or commercial' 3 過，exit 0。加下述時間探針後三案皆敗，exit 1，old-probe.log | test_ux5_execution_outcomes.py、test_ux5_execution_view.py、test_ux5_member_subflow_behavior.py 都在 qa.consent 成功後取期間起點，讀回 binding 並確認舊資料遭拒後取終點，保留授權與金額斷言。未組裝 new.log、組裝 join.log 各 3 過，0 略過，exit 0 | 合成成交供應者。未改 service.execution_outcome 或 outcomes._history 的 observed_at <= now 限制 |
+| 分析 G6/G9 的 interested 聯絡紀錄 | 同一 CI 及乾淨基準 git archive 都在第一筆 r1 回 422，base.log 1 敗，44 未選，exit 1 | tests/modules/analytics/test_ux5_remaining_product_gaps.py 未傳 contacted_at，apps/api/src/modules/crm/ux_sources.py 的 _record_contact 要求真實聯絡時間，另檢核 need_summary | 超出本卡 scope，已透過 progress 請 Supervisor 協調 KPI 與 CRM，仍會影響完整 CI |
+
+舊版在乾淨副本三案的 `post_end = post_start + timedelta(microseconds=500)` 後插入 `assert post_end <= utc_now()`，揭示先填未來時間再依賴執行耗時的問題。新版保留時間檢查。組裝使用 git archive 程式版後在副本 git init、git apply database/proposals/ux-v5/member/complete-flow.patch 並反向 --check。僅計入確認套用的 join.log。
+
+```bash
+K='uc10_c_e02_a or business_requires_separate or business_purpose_never'
+run13 -q --tb=short "$M"/test_ux5_{execution_view,execution_outcomes,member_subflow_behavior}.py -k "$K"
+# 未組裝亦可對整個 "$M" 使用相同 -k
+for suite in execution_view execution_outcomes member_subflow_behavior; do
+  run13 -q --tb=short -rs "$M/test_ux5_${suite}.py"
+done
+# 在乾淨基準執行
+run13 -q --tb=short tests/modules/analytics/test_ux5_remaining_product_gaps.py -k g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering
+```
+
+未組裝整檔回歸三項各 exit 0，execution_view.log 23 過、execution_outcomes.log 13 過、member_subflow_behavior.log 31 過及 11 預期失敗（未接入 MemberPortfolioEventConsumer 時的 product_gap），合計 67 過、11 xfailed、0 skipped。未重跑全部組裝案例、PG 或全庫。未改 UI、API、事件、migration 或接合包。六流程、G1–G23 和四畫面其餘證據及限制沿用上文，最終候選由交接指向，新版 hosted 圖片、同版獨審與完整 CI 分別核對。UX5-MEMBER 的 UX5-RESEARCH 相依、operational_acceptance_sha、ux_v5_acceptance_report 與正式用途核定維持待辦。
