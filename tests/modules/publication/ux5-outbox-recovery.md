@@ -251,3 +251,33 @@ git grep -nE 'journal\.unsent|after_claim=lookup_only|previous_attempts' -- work
 - recovery（7a143eab）既有 17 過、0 略過、2 棄用警告，109.68 秒，exit 0。另 19 項已於 queue-red 單獨執行。
 - diff --check 通過。舊路徑搜尋零命中（exit 1），僅保留首次驗票與終局未送換票後兩個 publish 位置。
 - 本輪未重跑治理 JSDOM。尚缺 R2、同版獨審、CI、合併與正式外部驗收。UX5-DELIVERY 母卡接回 UC-08-B，保留相依與 UX5-OPS 的 M09 還原複驗義務。
+
+## 12/27 補驗還原階段遺失與外部錯誤碼碰撞
+
+PR #655 延續上節的共同基準與 dev。前版 `fb9d3166caf280588068aba1663400be18925544`，反例版 `c9e897187f2e67a5db235c0c68d8ed880cd1264d`，實作與下列回歸版 `b4de7a6c3a60e16d4e46ae345e5bed603d992faf`。接回 UX5-OPS next 所指主工作區 `.artifacts/ux5-delivery-1227-26/worker/all.patch`，已核對四檔與套用基準。另依 api/openapi.yaml 的 domain_state 上限 80，扣除最長前綴 publication.corrected: 後，將草稿的 59 改為 58 並補測。該包未附 worker 作者簽名，交審前須核對 Claude 未參與實作。
+
+| 觸發條件 | 正式路徑與修改 | 修前與修後 |
+| --- | --- | --- |
+| 還原後 retry、leased、pending 遺失階段 | OutboxPublisher._lease 保留查原義務。retry 或已有嘗試次數卻缺碼須核對既有占用。 | PG16 四例各送 1 次，修後均送 0 查 0，缺列即死信。既有占用能查回原信封。占用前連續中斷或鎖定仍能恢復。 |
+| 傳輸重試碼與登記內部階段同名 | _deliver 首送及補送都使用 _transport_retry_code。只有 local_bus_timeout 保留原碼。 | 12 例先敗後過。含先送後遺失占用列仍再次發送的反例，修後停止並保留矛盾原因。 |
+| 查原不可用卻帶拒收或登記碼 | _classify_lookup 與查詢例外共用 _lookup_failure_code，RUNBOOK 同步。 | 6 例先敗後過，另 4 例驗超長碼與自由文字。既有 broker_lookup_503 仍保留。 |
+| R2 調查入口 | recovery/sources.py 非本卡範圍，_integration_rows 仍限兩碼。 | fb9d3166、b4de7a6c 各 19 敗，均於 probe_ux5_open_gaps.py:249 清單查 ID 時 KeyError，無法進入交接。 |
+
+沿用上節 R、PYTHON、P、W、D。日誌在本機 .artifacts/rev/，畫面結果在 .artifacts/verify/。
+
+```bash
+bash "$D/frontend.sh" build ops
+bash "$D/test.sh" "$W/probe_ux5_open_gaps.py" -k publication_stop_investigation
+export PYTHONPATH=.:apps/api/src; "$PYTHON" -m pytest -q tests/modules/publication/test_ux5_{outbox,postgres}_recovery.py -k 'repeated_interruption or preclaim_retry_that or transport_retry_cannot or lookup_unavailability_cannot or restored_retry_with_claim or restored_attempt_without_phase' --tb=short
+PYTHONPATH=.:apps/api/src "$PYTHON" -c 'import yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; raise SystemExit(pytest.main())' -v -p no:cacheprovider --tb=short tests/modules/publication
+bash "$R/.artifacts/ux5-recovery-1227-22/test.sh" tests/modules/recovery/test_recovery_workers.py tests/modules/recovery/probe_ux5_open_gaps.py
+git diff --check origin/dev...HEAD
+node --check "$W/ux5-governance-queues.test.mjs"
+```
+
+- fb9d3166 離線 build 與治理 JSDOM 各 exit 0，11 過 0 略過，含 S21.2。非實機。r2-fb9d3166.log 為 19 敗、7 未選，exit 1。
+- c9e89718 phase-red.log 為 22 敗、6 過、121 未選，exit 1。
+- b4de7a6c phase-recovery.log 為 17 過、19 敗、0 略過、2 警告，exit 1。diff 與 node 語法檢查均 exit 0。
+- b4de7a6c phase-full.log 為 238 過、0 略過、2 警告，490.71 秒，exit 0。含 14 項 test_pg16_*、跨程序、撤回、更正、簽章撤銷與隔離。僅合成 provider，未變更 migration、API 或事件契約。
+
+R2 請 Supervisor 核對 UX5-OPS 後將 apps/api/src/modules/recovery/sources.py 加入本卡，或安排 OPS 同步。該檔物件仍為 a6f2287b7346d46575a8a719a360df4c91cc6f5b。上列來源包的 ops/all.patch 於 b4de7a6c 執行 git apply --check 成功，尚未套用。接續須同時覆核結構化查原回覆、信封歸屬、拒收不開新調查與原碼顯示。此版未交審，保留同版 CI、獨審、母卡 UC-08-B、M09 還原與外部驗收。
