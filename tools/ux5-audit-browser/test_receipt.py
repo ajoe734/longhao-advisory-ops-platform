@@ -33,10 +33,10 @@ class Receipt(unittest.TestCase):
         for width in audit.WIDTHS:
             shots = []
             data = image(width)
-            for i, text in enumerate(audit.manifest()[audit.PILOT]):
-                file = f"{width}-{i}.png"
+            for i, text in enumerate(["S20.1：計畫待核定"] + audit.manifest()[audit.PILOT]):
+                file = f"{audit.PILOT}-{width}-{i}.png"
                 (self.folder / file).write_bytes(data)
-                shots.append(dict(visible=True, viewport=[width, 900], actual=text, file=file,
+                shots.append(dict(visible=True, viewport=[width, 900], actual=text, expected=text, file=file,
                                   sha256=hashlib.sha256(data).hexdigest(), box=dict(x=20, y=20, width=400, height=30)))
             title = f"合成抽樣 123-1 {width}"
             plan_id = str(width)
@@ -73,7 +73,10 @@ class Receipt(unittest.TestCase):
         data = json.dumps(dict(binding=self.binding, checks=self.checks, origin=self.origin, platform="linux",
                                headed=False, os_version="6", world_sha256=hashlib.sha256(world).hexdigest())).encode()
         (self.folder / "receipt.json").write_bytes(data)
-        audit.verify(self.folder, "chrome", "123-1", self.tool, hashlib.sha256(data).hexdigest())
+        trace, world, brand = audit.read_bound(self.folder, "chrome", "123-1", self.tool,
+                                                hashlib.sha256(data).hexdigest())
+        for check in trace["checks"]:
+            audit.verify_check(self.folder, trace, world, brand, check)
 
     def test_positive(self):
         self.verify()
@@ -90,16 +93,45 @@ class Receipt(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify()
                 row[key] = old
-        self.checks.pop()
+    def test_matrix(self):
+        checks = []
+        targets = audit.manifest()
+        for width in audit.WIDTHS:
+            for i, phase in enumerate(audit.PHASES):
+                texts = {text for row, phases in zip(audit.ROWS, audit.SOURCES) if phases == [i]
+                         for text in targets[row]}
+                texts.update([["S20.1：計畫待核定"], [], ["S20.3：待改善／待複查","S20.3：逾期／退回"],
+                              ["S20.3：已結案後再發","再發關聯前次缺失"]][i])
+                checks.append(dict(width=width, id=phase, result="passed",
+                                   shots=[dict(expected=t, file=f"{phase}-{width}-{t}") for t in texts]))
+        rows = audit.results(checks)
+        trace = dict(rows=rows, checks=checks)
+        audit.coverage(trace)
+        for invalid in [rows[:-1], rows+[rows[0]], rows[:-1]+[rows[0]], [dict(rows[0], result="not_run")]+rows[1:]]:
+            with self.assertRaises(ValueError):
+                audit.coverage(dict(trace, rows=invalid))
+        checks[-1]["shots"].pop()
         with self.assertRaises(ValueError):
-            self.verify()
-        self.checks.append(check)
+            audit.coverage(dict(trace, rows=audit.results(checks)))
+
+    def test_replay(self):
+        request = dict(url="http://127.0.0.1:12345/workpapers", body='{"title":"合成"}', key="original", match='"4"')
+        lost = dict(request, failure="net::ERR_FAILED", upstream_status=201)
+        retry = dict(request, status=201)
+        audit.verify_replay(lost, retry)
+        for key in request:
+            with self.assertRaises(ValueError):
+                audit.verify_replay(lost, dict(retry, **{key:"changed"}))
+
+    def test_missing_shot(self):
+        self.checks[0]["shots"].pop()
         with self.assertRaises(ValueError):
             self.verify()
 
+
     def test_cross_run_and_command_mutations(self):
         check = self.checks[1]
-        for row, key, bad in [(check, "plan_id", "unrelated"), (check, "version", "other"),
+        for row, key, bad in [(check, "plan_id", "unrelated"), (check, "version", ""),
                               (self.world["binding"], "run_id", "other"),
                               (self.world["plans"]["1440"], "samples", ["unexpected"]),
                               (check["writes"][1], "body", '{"note":"unrelated"}'),

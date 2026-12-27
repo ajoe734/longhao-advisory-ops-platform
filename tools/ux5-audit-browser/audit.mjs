@@ -322,6 +322,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   const {tab, fill, send} = controls(page, workspace, exchange, base);
   const limited = await exchange("hidden", base + "/source-events", () => enter(lead), 200);
   assert.deepEqual(limited.body.items, []);
+  limited.step.ids = limited.body.items.map(r => r.id);
   await show(page, check, workspace, "此頁沒有尚未選取的事件。");
   await tab("S20.2");
   const grant = await send("申請限目的調閱權限", "/access-requests", 201, 2, { reason: "核對合成控制" });
@@ -343,6 +344,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
 
   const visible = await exchange("authorized", base + "/source-events", () => enter(lead), 200);
   assert.deepEqual(visible.body.items.map(r => r.id), [inputs.restricted.id]);
+  visible.step.ids = visible.body.items.map(r => r.id);
   await show(page, check, workspace, "m14.synthetic_limited", form(page, "選樣並保存取證工時").locator("select"));
   await tab("S20.2");
   const paper = { title: "查核原件", procedure: "比對原始簽署", conclusion: "缺原件，無法確認",

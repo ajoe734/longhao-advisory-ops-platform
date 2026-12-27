@@ -119,10 +119,11 @@ def collect(repo, output, channel, run_id, tool):
     world = (repo / "audit-world.json").read_bytes()
     (output / "audit-world.json").write_bytes(world)
     trace = json.loads(receipt.read_bytes())
+    trace["rows"] = results(trace["checks"])
     trace["world_sha256"] = hashlib.sha256(world).hexdigest()
     receipt.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf8")
     print("Receipt SHA256", hashlib.sha256(receipt.read_bytes()).hexdigest())
-    return result.returncode
+    return result.returncode or int(any(r["result"] != "passed" for r in trace["rows"]))
 
 
 TENANT = "3e624789-e990-5c6b-bf39-82de2afce2c8"
@@ -183,6 +184,7 @@ GAP = "母體缺少成功或失敗紀錄。請資料責任人核對並補足各�
 
 def verify_gap(check, world, origin):
     plan_id = check["plan_id"]
+    require(plan_id in world["plans"], "unrelated plan")
     plan = world["plans"][plan_id]
     title = f"合成抽樣 {world['binding']['run_id']} {check['width']}"
     require(plan["title"] == title and plan["lead_id"] == LEAD and plan["tenant_id"] == TENANT
@@ -225,7 +227,7 @@ def verify_gap(check, world, origin):
                                                    selection_reason="合成選樣"), "wrong sample")
 
 
-def verify(folder, channel, run_id, tool, digest):
+def read_bound(folder, channel, run_id, tool, digest):
     raw = (folder / "receipt.json").read_bytes()
     require(hashlib.sha256(raw).hexdigest() == digest, "console receipt digest")
     trace = json.loads(raw)
@@ -240,18 +242,200 @@ def verify(folder, channel, run_id, tool, digest):
     world = json.loads(data)
     require(trace["world_sha256"] == hashlib.sha256(data).hexdigest()
             and world["binding"] == trace["binding"], "mixed fixture")
+    return trace, world, brand
+
+
+PHASES = [PILOT, "change", "field", "normal"]
+ROWS = [f"UC-20-{letter}-{case}" for letter in "ABC" for case in ("N01", "E01", "E02")] + [
+    "S20.1", "S20.2", "S20.3"]
+SOURCES = [[3], [0], [1], [3], [2], [2], [3], [2], [2], [0, 3], [2, 3], [2, 3]]
+
+
+def results(checks):
+    targets = manifest()
+    require(list(targets) == ROWS and all(all(row) for row in targets.values()), "invalid manifest")
+    rows = []
+    for name, phases in zip(ROWS, SOURCES, strict=True):
+        row = dict(id=name, result="passed", evidence=[])
+        for width in WIDTHS:
+            subset = [c for c in checks if c["width"] == width and c["id"] in [PHASES[i] for i in phases]]
+            files = []
+            for text in targets[name]:
+                matches = [s["file"] for c in subset for s in c["shots"] if text in s["expected"]]
+                if len(matches) != 1:
+                    row.update(result="failed", reason=f"{width} 缺少或重複畫面斷言 {text}")
+                files.extend(matches)
+            for check in subset:
+                if check["result"] != "passed":
+                    row.update(result="failed", reason=f"{width} {check['id']} {check.get('stage')} 執行失敗")
+            row["evidence"].append(dict(width=width, files=files))
+        rows.append(row)
+    return rows
+
+
+def coverage(trace):
     checks = trace["checks"]
-    require([(c["id"], c["width"]) for c in checks] == [(PILOT, w) for w in WIDTHS], "coverage")
-    require(len(world["plans"]) == len(WIDTHS) and set(world["plans"]) == {c["plan_id"] for c in checks}
+    require([(c["id"], c["width"]) for c in checks] ==
+            [(phase, w) for w in WIDTHS for phase in PHASES], "coverage")
+    require(trace["rows"] == results(checks) and all(r["result"] == "passed" for r in trace["rows"]),
+            "incomplete or mixed rows")
+
+
+def verify(folder, *args):
+    trace, world, brand = read_bound(folder, *args)
+    verify_matrix(folder, trace, world, brand)
+
+
+def verify_matrix(folder, trace, world, brand):
+    coverage(trace)
+    checks = trace["checks"]
+    require(len(world["plans"]) == len(checks) and set(world["plans"]) == {c["plan_id"] for c in checks}
             and len({c["version"] for c in checks}) == 1, "mixed browser or plans")
     for check in checks:
-        width = check["width"]
-        require(check["result"] == "passed" and check["brand"] == brand and check["height"] == 900
-                and check["version"] and check["locale"] == "zh-TW" and check["timezone"] == "Asia/Taipei",
-                "browser or result")
+        verify_check(folder, trace, world, brand, check)
+
+
+def verify_check(folder, trace, world, brand, check):
+    if check["id"] == PILOT:
+        require(len(check["shots"]) == 4, "missing gap screenshot")
+    width = check["width"]
+    require(check["result"] == "passed" and check["brand"] == brand and check["height"] == 900
+            and check["version"] and check["locale"] == "zh-TW" and check["timezone"] == "Asia/Taipei",
+            "browser or result")
+    if check["id"] == PILOT:
         verify_gap(check, world, trace["origin"])
-        for i, (shot, expected) in enumerate(zip(check["shots"], manifest()[PILOT], strict=True)):
-            screenshot(folder, shot, width, f"{width}-{i}.png", expected)
+    else:
+        verify_scenario(check, world, trace["origin"])
+    for i, shot in enumerate(check["shots"]):
+        screenshot(folder, shot, width, f"{check['id']}-{width}-{i}.png", shot["expected"])
+
+
+def verify_replay(lost, retry):
+    require(lost.get("failure") and "status" not in lost and lost["upstream_status"] == 201
+            and retry["status"] == 201 and "failure" not in retry
+            and all(lost[k] == retry[k] for k in ("key", "url", "match", "body")), "replay mismatch")
+
+
+def verify_scenario(check, world, origin):
+    phase, width = check["id"], check["width"]
+    plan = world["plans"][check["plan_id"]]
+    require(plan["title"] == f"合成{phase} {world['binding']['run_id']} {width}"
+            and plan["tenant_id"] == TENANT and plan["lead_id"] == LEAD
+            and plan["reviewer_id"] == plan["approval"]["actor_id"] == REVIEWER
+            and plan["approval"]["scope_sha256"] == plan["scope_sha256"], "wrong plan")
+    api = origin + "/api/v1/audit/plans"
+    base = api + "/" + plan["id"]
+    steps = check["steps"]
+    writes = check["writes"]
+    lead, reviewer, owner = "internal-auditor", "audit-reviewer", "audit-finance-owner"
+    commands = iter(writes)
+    events = iter(steps)
+    keys = set()
+
+    def read(action):
+        step = next(events)
+        require((step["action"], step["actor"], step["status"]) == (action, lead, 200), action)
+        return step
+
+    def post(action, path, prior, status=201, actor=lead, *, url=None, version=None):
+        req, step = next(commands), next(events)
+        require(req["url"] == (url or base + path) and req["key"] and req["key"] not in keys
+                and req.get("match") == (f'"{prior}"' if prior else None)
+                and req["status"] == status and "failure" not in req, action)
+        keys.add(req["key"])
+        require((step["action"], step["expected_version"], step["version"], step["status"], step["actor"])
+                == (action, prior, version or prior+1, status, actor), action)
+        body = json.loads(req["body"])
+        require(body and isinstance(body, dict), action)
+        return body
+
+    if phase == "change":
+        prior = world["plans"][plan["supersedes_plan_id"]]
+        require(prior["title"] == f"合成抽樣 {world['binding']['run_id']} {width}" and prior["version"] == 3,
+                "wrong predecessor")
+        request = post("amend", "", 3, url=api+"/"+prior["id"]+"/amendments", version=1)
+        require(request["resource_impact"] == plan["resource_impact"] == "增派一組查核人員"
+                and plan["resources"] == "增派查核組", "amendment")
+    else:
+        request = post("create", "", 0, url=api)
+    require(all(request[k] == plan[k] and request[k] for k in (
+        "title", "reviewer_id", "period_start", "period_end", "scopes", "legal_entity", "resources",
+        "sampling_method", "schedule", "exclusion_reason")), "plan fields")
+    require(post("approve", "/approval", 1, 200, reviewer) == {"note":"合成核定"}, "approval")
+    if phase == "field":
+        access, = plan["access_requests"]
+        require(read("hidden")["ids"] == [] and access["state"] == "approve"
+                and access["decision"]["request_sha256"] == access["sha256"], "restricted")
+        post("申請限目的調閱權限", "/access-requests", 2)
+        post("核定調閱申請", "/access-requests/"+access["id"]+"/decision", 3, 200, "compliance-supervisor")
+        require(read("authorized")["ids"] == [world["inputs"]["restricted"]["id"]], "grant")
+        lost = next(commands)
+        verify_replay(lost, writes[5])
+        require(lost["match"] == '"4"' and next(events)["action"] == "lost-response"
+                and read("read-back")["version"] == 5 and steps[8]["replayed"] is True, "recovery")
+        replay = post("replay", "/workpapers", 4)
+        paper, = plan["workpapers"]
+        require(replay["missing_evidence"] == paper["missing_evidence"] == [
+            {"kind":"signature", "status":"not_found"}] and paper["sample_ids"] == [], "missing signature")
+        post("回覆底稿", "/workpapers/"+paper["id"]+"/responses", 5, actor=owner)
+        require(paper["responses"][0]["evidence_status"] == "original_not_found", "missing reply")
+    else:
+        ids = [r["id"] for r in world["originals"]]
+        require(read("supplement")["ids"] == ids and len(plan["samples"]) == 3, "sources")
+        for i, sample in enumerate(plan["samples"]):
+            body = post("sample", "/samples", 2+i)
+            require(body["source_event_id"] == sample["source"]["id"] == ids[i]
+                    and steps[3+i]["sample_id"] == sample["id"]
+                    and steps[3+i]["source_sha256"] == sample["source_sha256"], "sample")
+        if phase == "normal":
+            post("lock", "/evidence-pack", 5, 200)
+            require(read("reload")["pack_sha256"] == plan["evidence_pack"]["sha256"], "pack")
+            for sample in plan["samples"]:
+                step = read("original")
+                require(step["readonly"] is True and step["sample_id"] == sample["id"]
+                        and step["snapshot"]["source_sha256"] == sample["source_sha256"], "readonly")
+            paper, = plan["workpapers"]
+            require(post("新增底稿", "/workpapers", 6)["sample_ids"] == paper["sample_ids"]
+                    == plan["evidence_pack"]["sample_ids"], "coverage")
+    if phase != "change":
+        finding = plan["findings"][0]
+        path = "/findings/" + finding["id"]
+        start = 6 if phase == "field" else 7
+        require(post("指派分級缺失", "/findings", start)["workpaper_id"] == finding["workpaper_id"]
+                == paper["id"], "finding")
+        post("提交改善證據", path+"/remediation", start+1, 200, owner)
+        body = post("提交獨立複查", path+"/review", start+2, 200, reviewer)
+        review, = finding["reviews"]
+        submission, = finding["submissions"]
+        require(review["actor_id"] == REVIEWER and submission["actor_id"] == finding["owner_id"]
+                and body["submission_sha256"] == submission["sha256"] == review["submission_sha256"], "review")
+        if phase == "field":
+            extension, = finding["extensions"]
+            require(finding["state"] == "returned" and review["unmet_conditions"] == ["補交新控制期間與附件"]
+                    and not submission.get("evidence_asset_ids"), "incomplete proof")
+            post("送出展延申請", path+"/extensions", 9, actor=owner)
+            post("送出展延核定", path+"/extensions/"+extension["id"]+"/decision", 10, 200, reviewer)
+            require(extension["decision"]["decision"] == "approve" and extension["decision"]["actor_id"] == REVIEWER
+                    and extension["due_on"] == finding["due_on"] < extension["requested_due_on"], "extension")
+        else:
+            original, = review["recheck_originals"]
+            require(original["captured_by"] == REVIEWER and finding["state"] == "closed"
+                    and original["snapshot"]["id"] == body["recheck_sample_ids"][0]
+                    and submission["evidence_asset_ids"], "independent close")
+            report, = plan["report_history"]
+            post("留存董事會報告", "/reports", 10)
+            require(len(plan["report_deliveries"]) == 2 and not report.get("interim"), "report")
+            for i, stage in enumerate(["sent", "received"]):
+                delivery = plan["report_deliveries"][i]
+                data = post(["董事會登錄送件", "董事會登錄收件"][i], "/report-deliveries", 11+i)
+                require(data["stage"] == delivery["stage"] == stage and delivery["channel"] == "board"
+                        and data["report_sha256"] == delivery["report_sha256"] == report["report_sha256"]
+                        and data["asset_id"] == delivery["asset_id"], "receipt")
+            post("建立再發關聯缺失", path+"/recurrence", 13)
+            require(plan["findings"][1]["related_finding_id"] == finding["id"]
+                    and plan["findings"][1]["state"] == "open", "recurrence")
+    require(next(commands, None) is None and next(events, None) is None
+            and plan["version"] == {"field":11, "normal":14, "change":5}[phase], "extra command")
 
 
 if __name__ == "__main__":
