@@ -661,10 +661,17 @@ assert h.confirm_resume_risk(paused).status_code == 200` });
     await ui.click("查看恢復條件", row);
     await until(() => ui.resume()?.querySelector("form"));
     const prompt = text(ui.resume());
+    // The listing starts in ten minutes. Evidence expiring in five is still valid at submission.
+    const tooSoon = new Date(Date.now() + (8 * 60 + 5) * 60_000).toISOString().slice(0, 16);
     await ui.set(ui.resume, { existing_services: existing,
       ...(existing === "resume_verified" ? { ["service:" + id(1)]: "resume" } : {}),
       reason_code: "synthetic_resume", evidence_ref: "synthetic://resume", source_recovery_evidence_ref: "synthetic://recovery",
-      source_freshness_valid_until: "2099-01-01T08:00", data_freshness: "synthetic://freshness", display_rights: "synthetic://rights" });
+      source_freshness_valid_until: tooSoon, data_freshness: "synthetic://freshness", display_rights: "synthetic://rights" });
+    await ui.click("核對恢復內容", ui.resume);
+    assert.match(text(ui.resume()), /資料有效期限（台北時間）須晚於恢復生效時間/);
+    assert.ok(!ui.button("確認恢復訂閱", ui.resume()));
+    assert.equal(ui.server.posts("/resumes").length, 0);
+    await ui.set(ui.resume, { source_freshness_valid_until: "2099-01-01T08:00" });
     await ui.click("核對恢復內容", ui.resume);
     await ui.click("確認恢復訂閱", ui.resume);
     await until(() => text(ui.resume()).includes("過時訊號不補發"));

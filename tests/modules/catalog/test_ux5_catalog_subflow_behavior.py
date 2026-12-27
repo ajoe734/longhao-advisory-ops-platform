@@ -1938,6 +1938,38 @@ def _scheduled_material_listing(h):
     return second, start
 
 
+@pytest.mark.parametrize("offset_us", [-1, 0])
+def test_scheduled_direct_resume_requires_source_valid_at_effective_time(harness, offset_us):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    second, start = _scheduled_material_listing(h)
+    stopped = h.review(second["id"], second["version"], SUPERVISOR, "pause").json()
+    h.clock.advance()
+    checked = h.confirm_resume_risk(stopped).json()
+    digest = h.resume_readiness(checked).json()["service_impact"]["preview_sha256"]
+    expiry = start + timedelta(microseconds=offset_us)
+    assert h.clock.now < expiry <= start
+    body = _resume_payload(checked, h.clock, service_impact_sha256=digest, existing_services="keep_paused",
+                           source_freshness_valid_until=expiry.isoformat().replace("+00:00", "Z"))
+    key = f"resume-{uuid4().hex}"
+    before = h.repository.snapshot()
+    refused = h.resume(checked, body, key=key)
+    assert (refused.status_code, refused.json().get("code")) == (409, "catalog_resume_conditions_unmet")
+    assert "data_freshness:source_freshness_not_valid_at_resume" in refused.json()["detail"]
+    assert h.repository.snapshot() == before
+    assert not h.list_public().json()["items"]
+
+    # The refusal consumes neither the paused version nor the command key.
+    body["source_freshness_valid_until"] = (start + timedelta(microseconds=1)).isoformat().replace("+00:00", "Z")
+    resumed = h.resume(checked, body, key=key)
+    assert resumed.status_code == 200, resumed.text
+    assert datetime.fromisoformat(_payload(h, "portfolio.catalog_resumed")["effective_at"]) == start
+    h.accept(resumed.json())
+    assert not h.list_public().json()["items"]
+    h.clock.now = start
+    assert [row["id"] for row in h.list_public().json()["items"]] == [second["id"]]
+
+
 @pytest.mark.parametrize("existing", ["keep_paused", "resume_verified"])
 @pytest.mark.parametrize("early_receipt", [True, False])
 def test_scheduled_direct_resume_keeps_the_pause_until_effective(harness, existing, early_receipt):
