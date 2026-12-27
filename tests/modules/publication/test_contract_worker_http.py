@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator, FormatChecker
@@ -215,7 +216,12 @@ def test_outbox_worker_uses_lease_bounded_retry_and_no_duplicate_publish(m08, an
             event.lease_until = NOW - timedelta(seconds=1)
     m08["repository"].atomic(make_due)
     bus.failure_mode = None
+    # The delayed original now has a receipt; no second send is needed.
+    (event,) = m08["repository"].snapshot().outbox.values()
+    bus.envelopes[event.event_id] = event.envelope()
+    bus.publish = Mock(wraps=bus.publish)
     second = publisher.run_once("worker-b")
+    bus.publish.assert_not_called()
     assert second.processed == 1
     assert len(bus.envelopes) == 1
     third = publisher.run_once("worker-c")
