@@ -1105,7 +1105,7 @@ class ServiceFlow:
         flow.to_adviser(s, ids["question"])
         ids["handed"] = case("合成登入問題", "access")
         s.call(AGENT, "POST", f"/service-cases/{ids['handed']}/escalations", dict(
-            target_queue="technical", reason_code="login_provider_check", due_at=iso(s.now + timedelta(days=1)),
+            target_queue="technical", reason_code="查登入服務商紀錄", due_at=iso(s.now + timedelta(days=1)),
             minimum_necessary_context_asset_id=s.asset("合成登入錯誤紀錄").asset_id), etag=detail(s, ids["handed"]).etag)
         ids["restricted"] = case("合成專責事項", "billing")
         s.call(AGENT, "POST", f"/service-cases/{ids['restricted']}/escalations", dict(

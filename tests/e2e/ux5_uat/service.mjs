@@ -68,6 +68,12 @@ async function screenshot(page, check, state, target) {
 const queue = base + "?limit=25&queue=support";
 const version = row => "案件版本 v" + row.version;
 const contract = row => row.linked_contract_id ?? "（未揭露或未連結）";
+// What staff must read for each stored code in the seed. Written here, not imported from the page.
+const WORDS = {
+  new: "新受理", assigned: "已指派", web: "網站", email: "電子郵件", billing: "帳務", normal: "一般", internal: "內部筆記",
+  drafted: "已起草，待覆核", approve: "核准", human_reviewed: "人工覆核", accepted: "通路已接受",
+};
+const words = code => WORDS[code] ?? assert.fail(`no wording for ${code}`);
 // The seed asks M14 for one refund, for the member's own case. It waits for the finance checker, so
 // only that case waits for it. The other case shares the customer and contract but has no refund.
 const CASES = {
@@ -101,24 +107,24 @@ export function assertService(row, work, history) {
     assert.deepEqual(work.http[key].body.items, history.http[key].body.items);
   }
   assert.deepEqual(work.header, [
-    row.subject, "行政客服與申訴・" + ({ new: "新受理", assigned: "已指派" })[row.state],
+    row.subject, "行政客服與申訴・" + words(row.state),
     `承辦人 ${row.assignee_id ?? "未指派"}・首次回應期限 ${taipei(row.first_response_due_at)}`,
     ...(row.linked_contract_id ? ["關聯契約 " + row.linked_contract_id] : []),
   ]);
-  assert.deepEqual(history.header, [row.subject, [row.id, row.state, row.priority].join(" · ")]);
+  assert.deepEqual(history.header, [row.subject, `${row.id} · ${words(row.state)} · 優先 ${words(row.priority)}`]);
   assert.deepEqual(history.refs, [
     "契約：" + contract(row), "研究引用：" + (row.linked_publication_id ?? "（未揭露或未連結）"),
     "退款：" + (row.linked_refund_id ?? "（尚未由 M14 確認）"),
   ]);
   const { interactions, responses } = history.http;
   const notes = interactions.body.items.flatMap(note => [
-    [note.channel, note.direction, taipei(note.occurred_at)].join(" · "), "內部筆記：" + note.summary,
+    [words(note.channel), words(note.direction), taipei(note.occurred_at)].join(" · "), "內部筆記：" + note.summary,
   ]);
   const events = responses.body.items.flatMap(item => {
-    if (item.draft) return [taipei(item.occurred_at) + " · 回覆草稿", "狀態：" + item.draft.state];
+    if (item.draft) return [taipei(item.occurred_at) + " · 回覆草稿", "狀態：" + words(item.draft.state)];
     if (item.approval) return [taipei(item.occurred_at) + " · 草稿核定",
-      `${item.approval.decision} · ${item.approval.approval_mode}`];
-    return [`${taipei(item.occurred_at)} · ${item.response.channel} 回覆`, "送達狀態：" + item.response.state];
+      `${words(item.approval.decision)} · ${words(item.approval.approval_mode)}`];
+    return [`${taipei(item.occurred_at)} · ${words(item.response.channel)}回覆`, "送達狀態：" + words(item.response.state)];
   });
   assert.deepEqual(history.notes, notes.length ? notes : ["尚無互動紀錄。"]);
   assert.deepEqual(history.responses, events.length ? events : ["尚無回覆流程紀錄。"]);
@@ -182,8 +188,8 @@ async function service(page, trace, check, actors) {
     assert.equal(await rows.count(), items.length);
     assert.equal(await button(screen, "行政客服與申訴").getAttribute("aria-pressed"), "true");
     list.cells = await texts(target, "td");
-    assert.deepEqual(list.cells, [row.subject, row.intake_channel, "客戶 …" + row.customer_id.slice(-6),
-      row.category, row.priority, taipei(row.resolution_due_at),
+    assert.deepEqual(list.cells, [row.subject, words(row.intake_channel), "客戶 …" + row.customer_id.slice(-6),
+      words(row.category), words(row.priority), taipei(row.resolution_due_at),
       row.assignee_id ? "承辦 …" + row.assignee_id.slice(-6) : "未指派", "待受理"]);
     if (phase === "initial") await screenshot(page, check, "queue", open);
     await open.focus();
@@ -245,7 +251,7 @@ async function service(page, trace, check, actors) {
     if (phase === "denied") await screenshot(page, check, phase, target);
   }
   await reject("denied-work", other, "work", () => identity.selectOption(denied),
-    "actor cannot read this service workspace");
+    "目前身分無權查看此案件，或案件不存在。");
   await reject("denied", other, "history", history, "此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。");
   await reject("denied-queue", null, null, back, "此佇列不在你的授權範圍。");
 }

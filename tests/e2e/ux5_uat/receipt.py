@@ -1017,12 +1017,13 @@ def taipei_time(at):
 def service_fields(row, tab, http):
     assignee = row["assignee_id"]
     if tab == "queue":
-        return dict(cells=[row["subject"], "web", "客戶 …" + row["customer_id"][-6:], "billing", "normal",
+        return dict(cells=[row["subject"], "網站", "客戶 …" + row["customer_id"][-6:], "帳務", "一般",
                            taipei_time(row["resolution_due_at"]), "承辦 …" + assignee[-6:] if assignee else "未指派", "待受理"])
     version = f'案件版本 v{row["version"]}'
     contract = row["linked_contract_id"]
+    state = "已指派" if assignee else "新受理"
     if tab == "work":
-        header = [row["subject"], "行政客服與申訴・" + ("已指派" if assignee else "新受理"),
+        header = [row["subject"], "行政客服與申訴・" + state,
                   f'承辦人 {assignee or "未指派"}・首次回應期限 {taipei_time(row["first_response_due_at"])}']
         if contract:
             header.append("關聯契約 " + contract)
@@ -1031,13 +1032,13 @@ def service_fields(row, tab, http):
     responses = ["尚無回覆流程紀錄。"]
     if contract:
         note, = http["interactions"]["body"]["items"]
-        notes = [f'web · internal · {taipei_time(note["occurred_at"])}', "內部筆記：核對合成契約期間"]
+        notes = [f'網站 · 內部筆記 · {taipei_time(note["occurred_at"])}', "內部筆記：核對合成契約期間"]
     else:
         draft, approval, dispatch = http["responses"]["body"]["items"]
-        responses = [taipei_time(draft["occurred_at"]) + " · 回覆草稿", "狀態：drafted",
-                     taipei_time(approval["occurred_at"]) + " · 草稿核定", "approve · human_reviewed",
-                     taipei_time(dispatch["occurred_at"]) + " · email 回覆", "送達狀態：accepted"]
-    return dict(header=[row["subject"], f'{row["id"]} · {row["state"]} · normal'], version=version,
+        responses = [taipei_time(draft["occurred_at"]) + " · 回覆草稿", "狀態：已起草，待覆核",
+                     taipei_time(approval["occurred_at"]) + " · 草稿核定", "核准 · 人工覆核",
+                     taipei_time(dispatch["occurred_at"]) + " · 電子郵件回覆", "送達狀態：通路已接受"]
+    return dict(header=[row["subject"], f'{row["id"]} · {state} · 優先 一般'], version=version,
                 refs=["契約：" + (contract or "（未揭露或未連結）"), "研究引用：（未揭露或未連結）",
                       "退款：（尚未由 M14 確認）"], notes=notes, responses=responses,
                 close_disabled=True, reopen_disabled=True)
@@ -1091,13 +1092,13 @@ SERVICE_FLOW = (
     ("case-load-failed", "desk", "service-agent", "handed", ["原案未完整載入，無法確認原問題與前次承諾"],
      ["Failedtofetch", "案件版本", "合成登入問題"], []),
     ("case-waiting", "desk", "service-agent", "handed",
-     ["交接佇列資訊", "轉交至資訊・理由login_provider_check", "仍待技術結果，請資訊人員確認原修復任務"], [], ["結案"]),
+     ["交接佇列資訊", "轉交至資訊・理由查登入服務商紀錄", "仍待技術結果，請資訊人員確認原修復任務"], [], ["結案"]),
     ("case-conflict", "desk", "service-agent", "handed",
      ["案件已更新，請核對新版本後再送出。", "約定下一步：等待修復證據"], ["不應覆寫", "作業已記錄。"], ["結案"]),
     ("case-withdrawn", "desk", "service-agent", "withdrawn",
-     ["研究已撤回，不能用於新的回覆", "撤回原因source_data_error", "原引用會保留"], [], ["結案"]),
-    ("case-restricted", "desk", "service-agent", "restricted", ["此事項由專責人員處理中", "專責處理中"],
-     ["synthetic_sensitive_reason", "合成受限事證"], ["結案"]),
+     ["研究已撤回，不能用於新的回覆", "撤回原因來源資料錯誤", "原引用會保留"], [], ["結案"]),
+    ("case-restricted", "desk", "service-agent", "restricted", ["此事項由專責人員處理中", "交接佇列專責處理中", "轉交・專責處理中"],
+     ["synthetic_sensitive_reason", "合成受限事證", "交接佇列獨立法遵", "轉交至"], ["結案"]),
     ("close-refund", "desk", "compliance-reviewer", "refund", ["退款結果待查，財會查原筆", "仍待退款結果，請財會核對並連結原退款"],
      ["已確認退款"], ["結案"]),
     ("close-time", "desk", "service-agent", "done", ["（來源紀錄）", "與來源不同的理由", "尚無履約紀錄"], [], ["結案"]),
@@ -1109,8 +1110,9 @@ SERVICE_FLOW = (
     ("close-unknown", "desk", "service-agent", "done", ["結果未知", "→目前v5（已結案）", "新版已不提供原操作"], ["沿用原請求重試"], ["結案"]),
     ("closed", "desk", "service-agent", "done", ["本案已結案。", "各次處置結果", "已說明原問題與限制"], ["結果未知"], ["結案", "重開案件"]),
     ("reopened", "desk", "service-agent", "done",
-     ["行政客服與申訴・已重開", "重開・理由same_problem_recurred", "帳單期間再次顯示錯誤", "已說明原問題與限制"], ["本案已結案。"], ["結案"]),
-    ("close-silent", "desk", "service-agent", "silent", ["本案已結案。", "結案・理由customer_no_response", "滿意度未知"], [], ["結案"]),
+     ["行政客服與申訴・已重開", "重開・理由同一問題再次發生", "帳單期間再次顯示錯誤", "結案・理由已提供服務", "已說明原問題與限制"],
+     ["本案已結案。", "same_problem_recurred", "service_provided"], ["結案"]),
+    ("close-silent", "desk", "service-agent", "silent", ["本案已結案。", "結案・理由已送達，客戶無回覆（滿意度未知）"], ["customer_no_response"], ["結案"]),
     ("cost-estimated", "desk", "service-supervisor", "served",
      ["暫估成本1160TWD（費用未結，非實際成本）", "預算900", "實際未結"],
      # The analyst did this work. Someone else reading it is never offered a correction.
@@ -1331,7 +1333,7 @@ def service_evidence(folder, context, trace, code, evidence):
                 visit("queue-" + phase, "queue", row)
             visit("work-" + phase, "work", row)
             visit(phase, "history", row)
-        visit("denied-work", "work", other, "actor cannot read this service workspace")
+        visit("denied-work", "work", other, "目前身分無權查看此案件，或案件不存在。")
         visit("denied", "history", other, "此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。")
         visit("denied-queue", "queue", None, "此佇列不在你的授權範圍。")
         require(not list(steps), "unexpected service assertion")

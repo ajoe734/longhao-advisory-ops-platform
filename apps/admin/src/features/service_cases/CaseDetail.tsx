@@ -1,6 +1,10 @@
 import React, { useState, useSyncExternalStore } from "react";
 import { FetchM13Api, M13ApiError } from "./api";
 import { idempotencyKey, taipeiTime } from "../../shell/runtime";
+import {
+  APPROVAL_MODE, CASE_STATE, CHANNELS, DECISION, DELIVERY, DIRECTION, DRAFT_STATE, PRIORITY, REOPEN_REASON_CODES, RESOLUTION_CODES,
+  RESPONSE_CHANNELS,
+} from "./labels";
 import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
@@ -10,26 +14,6 @@ export interface CaseDetailModel {
   interactions: Page<CaseInteractionTimelineItem>;
   responses: Page<CaseResponseTimelineItem>;
 }
-
-// S14.3 結案類型: 已解決／已提供服務／客戶拒絕／撤回／無法處理 -- distinct
-// quality denominators, never a default "success". customer_no_response and
-// refund_rejected each assert a specific result resolve_service_case
-// verifies against the case's own evidence before accepting it.
-const RESOLUTION_CODES: { value: string; label: string }[] = [
-  { value: "resolved", label: "已解決" },
-  { value: "service_provided", label: "已提供服務" },
-  { value: "customer_no_response", label: "已送達，客戶無回覆（滿意度未知）" },
-  { value: "refund_rejected", label: "退款已確認拒絕" },
-  { value: "customer_rejected", label: "客戶拒絕" },
-  { value: "withdrawn", label: "客戶撤回" },
-  { value: "cannot_process", label: "無法處理" },
-];
-
-const REOPEN_REASON_CODES: { value: string; label: string }[] = [
-  { value: "same_problem_recurred", label: "同一問題再次發生" },
-  { value: "resolution_incomplete", label: "原處置不足或未完成" },
-  { value: "customer_disputes_resolution", label: "客戶不認同處置結果" },
-];
 
 type Closure = {
   block: string | null;
@@ -191,10 +175,6 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
       else setError("未能核對原案，請稍後再查。");
     } finally { setReading(false); }
   }
-  const states = {
-    new: "新受理", triaged: "已分流", assigned: "已指派", waiting_customer: "待客戶回覆",
-    waiting_internal: "待內部處理", resolved: "已結案", closed: "已關閉", reopened: "已重開",
-  };
   const notice = closure.notice;
   const labels: Record<string, string> = { offline: "線下通知已核實", sent: "已送出", delivered: "已送達", read: "已讀" };
   return <section className="m13-stack" aria-label="結案與重開">
@@ -207,7 +187,7 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
       <p>原請求 {attempt.key}・{taipeiTime(attempt.started)}・v{attempt.version}</p>
       {attempt.phase !== "sending" && <button disabled={reading} onClick={() => void compare(attempt)}>查詢原案並比較</button>}
       {compared && <>
-        <p>原案 v{attempt.version}（{states[attempt.state]}）→ 目前 v{compared.value.version}（{states[compared.value.state]}）</p>
+        <p>原案 v{attempt.version}（{CASE_STATE[attempt.state]}）→ 目前 v{compared.value.version}（{CASE_STATE[compared.value.state]}）</p>
         <p>承辦人{attempt.assignee === compared.value.assignee_id ? "未變更" : "已變更"}，
           {compared.value.allowed_actions.includes(attempt.action) ? "新版仍提供原操作" : "新版已不提供原操作"}。</p>
         {replayable ? <button disabled={reading} onClick={() => void execute(attempt)}>沿用原請求重試</button>
@@ -221,8 +201,8 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
       <label>結案類型
         <select aria-label="結案類型" value={resolutionCode} onChange={event => setResolutionCode(event.target.value)}>
           <option value="">請選擇結案類型</option>
-          {RESOLUTION_CODES.map(row => <option key={row.value} value={row.value}
-            disabled={row.value === "customer_no_response" && !["delivered", "read"].includes(notice?.state ?? "")}>{row.label}</option>)}
+          {Object.entries(RESOLUTION_CODES).map(([code, label]) => <option key={code} value={code}
+            disabled={code === "customer_no_response" && !["delivered", "read"].includes(notice?.state ?? "")}>{label}</option>)}
         </select>
       </label>
       <label>對客處置摘要<textarea aria-label="對客處置摘要" maxLength={4000} value={resolutionSummary}
@@ -236,7 +216,7 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
       <label>重開類別
         <select aria-label="重開類別" value={reopenReasonCode} onChange={event => setReopenReasonCode(event.target.value)}>
           <option value="">請選擇重開原因</option>
-          {REOPEN_REASON_CODES.map(row => <option key={row.value} value={row.value}>{row.label}</option>)}
+          {Object.entries(REOPEN_REASON_CODES).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
         </select>
       </label>
       <label>原處置不足的具體原因<textarea aria-label="原處置不足的具體原因" maxLength={4000} value={reopenNote}
@@ -279,7 +259,7 @@ export function CaseDetail({
     <header className="m13-panel">
       <p className="m13-eyebrow">案件詳情</p>
       <h1>{model.case.subject}</h1>
-      <p>{model.case.id} · {model.case.state} · {model.case.priority}</p>
+      <p>{model.case.id} · {CASE_STATE[model.case.state]} · 優先 {PRIORITY[model.case.priority]}</p>
       {unverified && <p role="alert" className="m13-warning">尚未完成客戶身份驗證：契約、付款與研究引用暫不顯示。</p>}
       <div className="m13-actions">
         <button disabled={state.kind !== "ready" || !isAllowed(model.case.allowed_actions, "escalate_service_case")} title={!isAllowed(model.case.allowed_actions, "escalate_service_case") ? "目前角色或狀態不允許升級" : undefined} onClick={onEscalate}>升級案件</button>
@@ -299,7 +279,7 @@ export function CaseDetail({
       <ol className="m13-timeline">
         {model.interactions.items.map(interaction => (
           <li key={interaction.id} data-direction={"direction" in interaction ? interaction.direction : "customer-visible"}>
-            <span role="status">{interaction.channel} · {"direction" in interaction ? interaction.direction : "客戶可見"} · {taipeiTime(interaction.occurred_at)}</span>
+            <span role="status">{CHANNELS[interaction.channel]} · {"direction" in interaction ? DIRECTION[interaction.direction] : "客戶可見"} · {taipeiTime(interaction.occurred_at)}</span>
             <p>{"direction" in interaction && interaction.direction === "internal" ? `內部筆記：${interaction.summary}` : interaction.summary}</p>
           </li>
         ))}
@@ -334,10 +314,10 @@ function TimelinePager<T>({ label, page, pageNumber, onNextPage, onPreviousPage 
 
 function ResponseTimelineEntry({ entry }: { entry: CaseResponseTimelineItem }) {
   if ("record_type" in entry) {
-    if (entry.record_type === "draft" && entry.draft) return <li><span role="status">{taipeiTime(entry.occurred_at)} · 回覆草稿</span><p>狀態：{entry.draft.state}</p></li>;
-    if (entry.record_type === "approval" && entry.approval) return <li><span role="status">{taipeiTime(entry.occurred_at)} · 草稿核定</span><p>{entry.approval.decision} · {entry.approval.approval_mode}</p></li>;
-    if (entry.response) return <li><span role="status">{taipeiTime(entry.occurred_at)} · {entry.response.channel} 回覆</span><p>送達狀態：{entry.response.state}{entry.response.sent_at ? `；已送出 ${taipeiTime(entry.response.sent_at)}` : ""}{entry.response.delivered_at ? `；已送達 ${taipeiTime(entry.response.delivered_at)}` : ""}</p></li>;
+    if (entry.record_type === "draft" && entry.draft) return <li><span role="status">{taipeiTime(entry.occurred_at)} · 回覆草稿</span><p>狀態：{DRAFT_STATE[entry.draft.state]}</p></li>;
+    if (entry.record_type === "approval" && entry.approval) return <li><span role="status">{taipeiTime(entry.occurred_at)} · 草稿核定</span><p>{DECISION[entry.approval.decision]} · {APPROVAL_MODE[entry.approval.approval_mode]}</p></li>;
+    if (entry.response) return <li><span role="status">{taipeiTime(entry.occurred_at)} · {RESPONSE_CHANNELS[entry.response.channel]}回覆</span><p>送達狀態：{DELIVERY[entry.response.state]}{entry.response.sent_at ? `；已送出 ${taipeiTime(entry.response.sent_at)}` : ""}{entry.response.delivered_at ? `；已送達 ${taipeiTime(entry.response.delivered_at)}` : ""}</p></li>;
     return <li><span role="status">{taipeiTime(entry.occurred_at)} · 回覆流程紀錄</span></li>;
   }
-  return <li><span role="status">{taipeiTime(entry.occurred_at)} · {entry.channel} 回覆 {entry.state}</span><p>{entry.text}</p></li>;
+  return <li><span role="status">{taipeiTime(entry.occurred_at)} · {RESPONSE_CHANNELS[entry.channel]}回覆 · {DELIVERY[entry.state]}</span><p>{entry.text}</p></li>;
 }

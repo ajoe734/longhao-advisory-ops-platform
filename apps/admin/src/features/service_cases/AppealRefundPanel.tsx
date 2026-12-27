@@ -1,4 +1,5 @@
 import React from "react";
+import { CATEGORY, DELIVERY, DRAFT_STATE, PRIORITY } from "./labels";
 import type { ResponseDraft, ServiceCase, ServiceResponse, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
@@ -28,7 +29,7 @@ export function AppealRefundPanel({
     <header className="m13-panel">
       <p className="m13-eyebrow">申訴與退款面板</p>
       <h1>{model.case.subject}</h1>
-      <p>分類：{model.case.category} · 優先：{model.case.priority}</p>
+      <p>分類：{CATEGORY[model.case.category]} · 優先：{PRIORITY[model.case.priority]}</p>
     </header>
     <section aria-labelledby="refund-status" className="m13-panel">
       <h2 id="refund-status">退款工作狀態</h2>
@@ -42,7 +43,7 @@ export function AppealRefundPanel({
       {!model.draft && <p role="status">尚未建立回覆草稿。</p>}
       {model.draft && (
         <div>
-          <p role="status">草稿狀態：{model.draft.state}</p>
+          <p role="status">草稿狀態：{DRAFT_STATE[model.draft.state]}</p>
           {model.draft.contains_new_investment_judgment && (
             <p role="alert" className="m13-warning">此草稿包含新的投資判斷，不得核定發送；請轉交分析師並回正式報告流程。</p>
           )}
@@ -62,12 +63,12 @@ export function AppealRefundPanel({
       {!model.response && <p role="status">尚未送出回覆。</p>}
       {model.response && (
         <p role="status">
-          {model.response.state === "queued" && "已受理，尚未送出（queued）"}
-          {model.response.state === "accepted" && "供應商已接受，尚未確認送達（accepted）"}
-          {model.response.state === "sent" && "已送出，尚未確認送達（sent）"}
-          {model.response.state === "delivered" && "已確認送達（delivered）"}
+          {model.response.state === "queued" && "已受理，尚未送出"}
+          {model.response.state === "accepted" && "供應商已接受，尚未確認送達"}
+          {model.response.state === "sent" && "已送出，尚未確認送達"}
+          {model.response.state === "delivered" && "已確認送達"}
           {model.response.state === "unknown" && "送達結果未知，正在查詢外部狀態，不視為已送達"}
-          {(model.response.state === "failed" || model.response.state === "cancelled" || model.response.state === "expired") && `未送達：${model.response.state}`}
+          {(model.response.state === "failed" || model.response.state === "cancelled" || model.response.state === "expired") && `未送達：${DELIVERY[model.response.state]}`}
         </p>
       )}
       <button

@@ -32,6 +32,8 @@ const [CASE, CUSTOMER, CONTRACT, ADVISER, PUBLICATION, OLDER, ACTIVITY] = [1, 2,
 const AT = "2026-12-22T02:00:00.000000Z";
 const SLOT = "2026-12-24T02:00:00.000000Z";
 const RAW_TIME = /\d{4}-\d\d-\d\dT\d/;
+// A stored code such as service_provided or web, as staff would see it. IDs, times and LINE are not codes.
+const CODE = /[a-z]+_[a-z]+|\b(?:web|email|sms|billing|normal|new|assigned|internal|inbound|outbound|drafted|approve|reject|accepted|delivered|queued|failed)\b/;
 const AGENT = { key: "service-agent", label: "客服", roles: ["service_agent"] };
 const page = (items, extra = {}) => ({ items, next_cursor: null, as_of: AT, total_estimate: items.length, ...extra });
 
@@ -266,7 +268,7 @@ test("S14.2 withdrawn research is named and never cited, and new advice goes to 
   const ui = caseScreen(item);
   const host = await mount(t, ui.element);
   assert.match(host.textContent, /研究已撤回，不能用於新的回覆/);
-  assert.match(host.textContent, /source_data_error/);
+  assert.match(host.textContent, /撤回原因 來源資料錯誤/);
   assert.equal(host.querySelector('[data-draft="draft_service_response"] [name="publication"]').value, "");
   const ask = host.querySelector('[data-draft="request_case_research"]');
   await put(ask, "question", "是否調整持股比重");
@@ -283,13 +285,39 @@ test("S14.2 a question outside the contract is answered with its boundary before
   assert.match(text, /不以升級作為處理原問題的條件/);
 });
 
-test("S14.2 a restricted matter shows only a neutral status", async t => {
-  const ui = caseScreen(serviceCase({}, { events: [event("started"),
-    event("escalated", { target_queue: "compliance", restricted: true, reason_code: null })] }));
-  const text = (await mount(t, ui.element)).textContent;
-  assert.match(text, /此事項由專責人員處理中/);
-  assert.match(text, /請勿向客戶說明原因/);
-  assert.doesNotMatch(text, /理由/);
+test("S14.2 a restricted matter shows only a neutral status, also after ordinary work on the case", async t => {
+  const handoff = event("escalated", { target_queue: "compliance", restricted: true, reason_code: null });
+  for (const events of [[event("started"), handoff], [event("started"), handoff, event("progress", { note: "已回覆客戶處理進度" })]]) {
+    const text = (await mount(t, caseScreen(serviceCase({ state: "waiting_internal", handoff_queue: "compliance" }, { events })).element)).textContent;
+    assert.match(text, /此事項由專責人員處理中/);
+    assert.match(text, /請勿向客戶說明原因/);
+    assert.match(text, /交接佇列 專責處理中/);
+    assert.match(text, /轉交・專責處理中/);
+    assert.doesNotMatch(text, /理由|法遵/);
+  }
+  // A complaint sent for independent review is ordinary work, and so is a later hand-over to finance.
+  const review = event("escalated", { target_queue: "compliance", reason_code: "申訴需獨立檢視" });
+  const complaint = await mount(t, caseScreen(serviceCase({ category: "complaint", handoff_queue: "compliance" }, { events: [review] })).element);
+  assert.match(complaint.textContent, /交接佇列 獨立法遵／申訴/);
+  assert.match(complaint.textContent, /轉交至獨立法遵／申訴・理由 申訴需獨立檢視/);
+  const finance = event("escalated", { target_queue: "finance", reason_code: "查原付款" });
+  const later = await mount(t, caseScreen(serviceCase({ handoff_queue: "finance" }, { events: [handoff, finance] })).element);
+  assert.match(later.textContent, /交接佇列 財會/);
+  assert.doesNotMatch(later.textContent, /此事項由專責人員處理中|法遵/);
+});
+
+test("S14.2 every fixed reason in the history is worded, and a typed reason is shown as written", async t => {
+  const events = [
+    event("returned", { reason_code: "missing_evidence" }), event("joined", { reason_code: "same_problem_confirmed" }),
+    event("research_requested", { reason_code: "new_advice_requested" }), event("met", { reason_code: "service_provided" }),
+    event("breached", { reason_code: "customer_no_response" }), event("reopened", { reason_code: "same_problem_recurred" }),
+    event("escalated", { target_queue: "service_supervisor", reason_code: "needs_supervisor" }), event("assigned", { reason_code: "客戶指定原承辦" }),
+  ];
+  const text = (await mount(t, caseScreen(serviceCase({}, { events })).element)).textContent;
+  for (const line of ["退回補正・理由 缺少證據", "併入原案・理由 已核對為同一問題", "送研究確認・理由 客戶提出新的個別建議需求", "結案・理由 已提供服務",
+    "逾期結案・理由 已送達，客戶無回覆（滿意度未知）", "重開・理由 同一問題再次發生", "轉交至客服主管・理由 需客服主管處理", "指派・理由 客戶指定原承辦"])
+    assert.ok(text.includes(line), line);
+  assert.doesNotMatch(text, CODE);
 });
 
 test("S14.2 a possible duplicate is only joined after staff confirm the person and the problem", async t => {
@@ -315,9 +343,11 @@ test("S14.2 a case whose history did not load cannot be worked on from memory", 
   assert.ok(button(other, "重新整理"));
 });
 
-test("S14.2 the queue and the case history give every time in Taipei time", async t => {
+test("S14.2 the queue and the case history are worded in Chinese, with every time in Taipei time", async t => {
   const list = await mount(t, queue(server({ get: { "/service-cases": page([serviceCase()]) } }).fetcher));
   assert.ok(list.querySelector("table").textContent.includes(taipei(AT)));
+  assert.deepEqual([...list.querySelectorAll("tbody td")].slice(1, 5).map(cell => cell.textContent), ["網站", `客戶 …${CUSTOMER.slice(-6)}`, "帳務", "一般"]);
+  assert.doesNotMatch(list.querySelector("table").textContent, CODE);
   assert.doesNotMatch(list.textContent, RAW_TIME);
 
   const base = `/service-cases/${CASE}`;
@@ -331,9 +361,11 @@ test("S14.2 the queue and the case history give every time in Taipei time", asyn
   } }).element);
   await click(host, "案件歷程");
   const text = host.textContent;
-  for (const line of [`web · internal · ${taipei(AT)}`, `${taipei(AT)} · 回覆草稿`, `${taipei(AT)} · 草稿核定`, `${taipei(AT)} · email 回覆`,
+  for (const line of [`${CASE} · 已指派 · 優先 一般`, `網站 · 內部筆記 · ${taipei(AT)}`, `${taipei(AT)} · 回覆草稿`, "狀態：已起草，待覆核", `${taipei(AT)} · 草稿核定`,
+    "核准 · 人工覆核", `${taipei(AT)} · 電子郵件回覆`, "送達狀態：已送達", "分類：帳務 · 優先：一般", "草稿狀態：已起草，待覆核", "已確認送達",
     `已送出 ${taipei(AT)}；已送達 ${taipei(SLOT)}`, `資料快照：${taipei(AT)}`]) assert.ok(text.includes(line), line);
   assert.doesNotMatch(text, RAW_TIME);
+  assert.doesNotMatch(text, CODE);
 });
 
 test("S14.2 losing the connection while reading explains itself and keeps what was typed", async t => {

@@ -1,10 +1,10 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { idempotencyKey, navigate } from "../../shell/runtime";
 import { M13ApiError } from "../service_cases/api";
-import type { CaseCategory, IntakeChannel } from "../service_cases/types";
+import { CHANNELS } from "../service_cases/labels";
+import type { CaseCategory } from "../service_cases/types";
 import type { ServiceOrigin, ServiceWorkspaceApi } from "./api";
 
-export const CHANNELS: Record<IntakeChannel, string> = { web: "網站", line: "LINE", email: "電子郵件", phone: "電話", onsite: "現場" };
 const SUPPORT_CATEGORIES: Partial<Record<CaseCategory, string>> = {
   billing: "帳務", access: "登入與權益", technical: "網站問題", application: "申辦", refund: "退款", complaint: "申訴", other: "其他",
 };

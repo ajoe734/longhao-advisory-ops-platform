@@ -1,5 +1,6 @@
 import React from "react";
 import { taipeiTime } from "../../shell/runtime";
+import { CATEGORY, CHANNELS, PRIORITY } from "./labels";
 import type { Page, ServiceCase, ViewState } from "./types";
 
 function maskedCustomer(customerId: string | null): string {
@@ -40,10 +41,10 @@ export function ServiceCaseQueue({
         {page.items.map(item => (
           <tr key={item.id}>
             <td><button onClick={() => onOpenCase(item.id)}>{item.subject}</button></td>
-            <td>{item.intake_channel}</td>
+            <td>{CHANNELS[item.intake_channel]}</td>
             <td>{maskedCustomer(item.customer_id)}</td>
-            <td>{item.category}</td>
-            <td>{item.priority}</td>
+            <td>{CATEGORY[item.category]}</td>
+            <td>{PRIORITY[item.priority]}</td>
             <td>
               <span role="status">{item.resolution_due_at ? taipeiTime(item.resolution_due_at) : "無期限"}</span>
               {item.sla_paused_reason && <span className="m13-pill" aria-label="SLA暫停理由">暫停：{item.sla_paused_reason}</span>}
