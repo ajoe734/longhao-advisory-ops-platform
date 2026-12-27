@@ -46,7 +46,7 @@
 | UC-07-A 3–4 自動發布與可讀 | 需修改：後端已有，沒有畫面 | S07.2 分列簽署、可讀、交付三件事實 | E2E `uc07_a_n01`；SIGN 48 |
 | UC-07-A-E01 簽前版本改變 | 需修改 | 列出原因與處理人，舊確認失效 | E2E `uc07_a_e01`；SIGN 2 |
 | UC-07-B 1–3 待查、查原筆、分流 | 需修改：未知的請求無法得到確定結果 | 查詢原筆並記錄每次結果；確認未成立才回可重試 | E2E `uc07_b_n01`；SIGN 46；PG |
-| UC-07-B 4 重新確認 | 需修改 | 回 S07.1 重讀整包，保留失敗紀錄 | E2E `only_a_confirmed_failure`；SIGN 47 |
+| UC-07-B 4 重新確認 | 需修改 | 回 S07.1 重讀整包，保留失敗紀錄；S07.2 只供查看，不能勾選或簽署 | E2E `only_a_confirmed_failure`；SIGN 47、53 至 58 |
 | UC-07-B-E01 摘要不符 | 需修改：已隔離，沒有畫面 | 顯示核驗不符與處理人，不提供改為成功的操作 | E2E `uc07_b_e01`；SIGN 50 |
 | UC-07-C 1–2 阻塞與階段 | 缺 | 原件、發布件、連結、受眾授權分列，並指出原因與處理人 | E2E `uc07_c_n01`；SIGN 49 |
 | UC-07-C 3–4 修復後恢復 | 缺：修復後不會補發 | 以原簽署包自動發布一次 | E2E `uc07_c_n01` 兩例 |
@@ -81,7 +81,7 @@
 | S07.1 | 本人驗證失敗 | 已符合 | 重新查詢時保留已選批次 | QUAL |
 | S07.1 | 版本已變更 | 已符合 | 批次項目另標示變動項 | QUAL；SIGN 6 |
 | S07.1 | 資格／必要覆核不足 | 需修改 | 逐項列缺項與處理人，沒有勾選可略過 | SIGN 2、3 |
-| S07.2 | 簽署成功、未知、明確失敗／取消、發布阻塞 | 缺 | 新畫面，沒有人工發布按鈕 | SIGN 9 至 52；1440 |
+| S07.2 | 簽署成功、未知、明確失敗／取消、發布阻塞 | 缺 | 新畫面，沒有人工發布按鈕；先前紀錄唯讀 | SIGN 9 至 59；1440 |
 
 共用狀態：S06.1 掛上他人已修改、退回問題、終態與拒絕存取；S07.2 掛上載入中、載入失敗、需要授權、外部處理中與結果未知。
 
@@ -158,10 +158,42 @@
 | `161b0194` 退修 2：S07.2 重新載入後批次列仍停在等待（UC-07-D） | `SignWorkspace.tsx` `refreshBatch`、`showBatch`、`refresh`；`api.ts` `getSigningBatch` | `161b0194` 畫面加上新案例：5 failed、17 passed → 修正後 22 passed。重新載入結果、查詢原簽署、返回重試都以批次編號讀取，舊回應不覆蓋新結果，讀取失敗會註明並可重試 | SIGN 10 至 14，SIGN 10、11、13、14 都核對送出次數 | 本 VM 禁跑瀏覽器 |
 | `79e92531` 退修：S07.2 同一筆簽署在單筆結果與批次列矛盾，三個恢復入口（UC-07-D） | `SignWorkspace.tsx` `refresh`、`outcomeRevision`、`BatchResult` 的 `onReload`；`SigningOutcome.tsx` `revision`、`onRefresh`、`query`。原因是單筆結果與批次各有自己的重新讀取，入口只接到其中一個 | 舊版重現：① 查詢原簽署回 409，單筆明確失敗、批次兩項處理中；② 錯誤面板「重新載入」，單筆已核驗、批次兩項處理中；③「重新載入批次」，批次 `[verified, failed]`、單筆處理中 → 修正後三者一致。`SigningOutcome` 不再自行重讀，S07.2 的入口都走同一個 `refresh`，明細見下方 | SIGN 15 至 23；E2E `uc07_d_an_answered_item`；複核者的記憶體重現由 exit 1（0 / 3）變為 exit 0（3 / 0） | 單筆與批次仍是兩次讀取，其中一個失敗時保留各自的錯誤與重試；本 VM 禁跑瀏覽器 |
 | `2ceade3a` 退修：首次收到批次或查回遺失批次時，回呼已結案，批次仍停在舊回執且沒有提示；明確失敗直接出現 S07.1（UC-07-B、UC-07-D） | `SignWorkspace.tsx` `openBatch`、`refreshBatch`、`batchReading`、`confirmedDifference`、`sign`；`SigningOutcome.tsx` `onState`。原因是 `signBatch`、`findBatch` 先重讀頁面才換上新批次，重讀當下沒有批次編號或仍是舊編號 | 舊版重現：兩種入口在已核驗、明確失敗時，批次都是 `[處理中, 處理中]` → 修正後首屏為 `[已核驗, 明確失敗]`、`[明確失敗, 處理中]`，明確失敗先顯示結果與「返回簽署重試」，明細見下方 | SIGN 24 至 44；複核者的記憶體重現，兩種狀態各由 exit 1（0 / 2）變為 exit 0（2 / 0） | 只模擬 HTTP 與身分；本 VM 禁跑瀏覽器，未驗真實供應商 |
+| `6b8c6a07` 退修：查詢資格後檢視先前簽署紀錄，歷史頁可以勾選並點擊確認簽署，但沒有送出也沒有提示（UC-07-B、UC-07-D） | `SignWorkspace.tsx` 的 `sent` 分支與「檢視先前簽署紀錄」；`SignatureConfirmation.tsx` `onConfirmSign`；`SigningOutcome.tsx`「返回簽署」。原因是歷史頁沿用 S07.1 的資格，並把空函式當成送簽函式傳入 | 舊版重現：`enabled=true`，POST 仍只有原批次 1 筆 → 修正後 `enabled=false`，沒有勾選欄，頁面說明原因，只能返回 S07.1 重新查詢並確認，明細見下方 | SIGN 53 至 59；複核者的記憶體重現由 exit 1（0 / 1）變為 exit 0（1 / 0） | 只模擬 HTTP 與身分；本 VM 禁跑瀏覽器，未驗真實供應商 |
 
 ## 驗證紀錄
 
 PG 案例使用本機 `pgserver` 與正式 schema。簽章供應商、Pantheon 與 LegendFlow 都是合成替身。
+
+### `6b8c6a07` 退修修復驗證（程式版本 `24632fe9`，測試版本 `ce500c0a`，基底 `origin/dev@b922c77e`）
+
+`SignatureConfirmation` 沒有收到送簽函式時只供查看：不論資格為何，都沒有勾選欄，確認簽署停用並說明原因。S07.2 不再傳入送簽函式。
+
+| 情境 | 修正前 | 修正後 | 案例 |
+| --- | --- | --- | --- |
+| 查到資格後檢視先前紀錄（未勾選、已勾選） | 可勾選並點擊確認簽署，沒有反應 | 唯讀；重新載入結果後仍為唯讀，批次列照常更新 | SIGN 53、54 |
+| 資格或整包預覽在歷史頁才回覆 | 歷史頁變成可確認 | 離開 S07.1 時查詢已結束，晚回的結果不採用 | SIGN 55、57 |
+| 同上，返回 S07.1 後才回覆 | 不採用 | 不採用，須重新查詢 | SIGN 56、58 |
+| 返回簽署重試後合法重簽 | 可送出 | 重新查詢、重讀整包、重新勾選後送出一次 | SIGN 53、54 |
+| 從未送簽的報告檢視先前紀錄 | 沒有返回 S07.1 的按鈕 | 顯示尚未送簽，提供「返回簽署」 | SIGN 59 |
+
+最後一列是本輪自查。後端的 `can_retry` 只在原筆確認未成立時為真，未曾送簽時為假，歷史頁改為唯讀後就沒有返回的操作，因此另加按鈕。「返回簽署重試」的條件不變。
+
+每例都核對 POST：歷史頁沒有送出任何請求，重簽只新增一筆。
+
+**修正前**：`6b8c6a07` 產品碼加入新案例，52 passed / 7 failed（SIGN 53 至 59）。SIGN 56、58 在舊版失敗，是因為歷史頁沒有唯讀說明；晚回的結果在舊版返回後本來就不採用。SIGN 55、57 在舊版停在較早的斷言，因此另以同樣步驟實測 `6b8c6a07`：兩種晚回都使歷史頁的確認簽署變成可點擊。
+
+**反向確認**：把空的送簽函式接回去，SIGN 53 至 59 失敗；離開 S07.1 時不結束查詢，SIGN 53、54、55、57、59 失敗；拿掉「返回簽署」，只有 SIGN 59 失敗。
+
+**修正後**
+
+| 檢查／命令 | 版本 | 退出碼 | 通過 / 失敗 / 略過 |
+| --- | --- | --- | --- |
+| `node --test --test-concurrency=1 tests/modules/research/ux5-*.test.mjs tests/modules/report_signature/ux5-*.test.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs apps/admin/tests/research-layout.test.mjs` | `24632fe9` | 0 | 331 / 0 / 2（需 hosted Chrome） |
+| `node --test tests/modules/report_signature/ux5-signing-outcome.test.mjs` | `ce500c0a` | 0 | 59 / 0 / 0 |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py tests/modules/report_signature/test_m07_ui_contract.py` | `24632fe9` | 0 | 35 / 0 / 0 |
+| `npm run typecheck --prefix apps/admin`、`npm run build --prefix apps/admin`、`python3 scripts/validate_docs.py` | `24632fe9` | 0 | 通過 |
+
+`ce500c0a` 只在測試加了一項斷言，產品碼與 `24632fe9` 相同。本輪沒有修改後端，未重跑後端各模組與 PostgreSQL。未跑：瀏覽器、真實簽署供應商，以及 `operational_acceptance_sha`、`ux_v5_acceptance_report` 兩項外部驗收。
 
 ### `2ceade3a` 退修修復驗證（程式版本 `1a6eb785`，基底 `origin/dev@b922c77e`）
 
