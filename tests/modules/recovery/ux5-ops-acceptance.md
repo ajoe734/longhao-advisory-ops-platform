@@ -238,3 +238,24 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/recovery
 | G18，#635 e57fda92 | `d927a6d55fb069a01492d39b129c3f86b8b35e75` 上 `P tests/modules/recovery/probe_ux5_open_gaps.py -k g18_` 四例在首次送出即未知，退出 1。動態匯入 m09 漏了 isolated_journal，重用鍵會讀到前一個 fake 的日誌。接回原 fixture 後以 5b74fd1502d7c221f6eb02650a322b2a50eb1c98 的內容重跑，4 過、3 未選、退出 0 | 首送查 0 送 1，還原後查 1 送 0。未知、錯鍵或錯參照時不採信，關掉只查模式後再查 1 次仍未重送。比對 message id、鍵及參照 |
 | G18，PG16.2 | B 執行 `P tests/modules/recovery/test_ux5_ops_subflow_behavior.py -k test_g_e02`，2 過、38 未選、退出 0。每例的兩個庫共用專屬日誌。已接受者還原前後查 0／0，逾時者查 1／1，均送 1／0，復原副本保留原參照，來源未變 | M09 測試資料缺上游，pg_restore 只允許 copied() 列出的四個外鍵錯誤。不可據此宣稱全庫還原 |
 | S21.2、S21.3 | A 的 `node --test tools/ux5-ops-windows/test_ops.mjs` 1 過。新增主機端查原計數與參照驗證後 `python3 -B tools/ux5-ops-windows/test_receipt.py` 8 過，均退出 0。缺證、查錯次數、重送或錯參照均拒絕 | [Windows 入口](../../../tools/ux5-ops-windows/README.md)尚未執行。七組操作仍需核對實際畫面及收據 |
+| UC-21-C 六類、退修 ff8b7d13 第 1 至 3 項及 #635 | A 跑 `P qa/test_ux_v4_recovery.py tests/modules/recovery/test_ux5_resolution.py tests/modules/legendflow_delivery/test_ux5_{journal_loss,restore_delivery}.py`，104 過、退出 0。含授權撤回、重複回執、失去日誌及 202 後繼續查原 | 不以 202 或同鍵代替送件次數。未測真實端點 |
+| S21.2 與 S21.3、退修第 4 項 | 起初缺 dist，7 檔未載入。A 執行 `(cd apps/admin && npm run build) && node --test tests/modules/recovery/*.test.mjs` 建置成功，124 過、1 敗。UI-34 仍只預期四類。010117b88826666963d489e34332732b38fdee40 更新六類斷言並逐一從個資頁返回交付、發布、同步，重跑 Node 127 過、退出 0 | 真正 App 的 DOM 與合成 TestClient。核定後計畫變更、退回、重驗、權限及焦點均保留。無 Windows 截圖 |
+| #626 37545443，UC-21-G | A 啟動 `P tests/modules/recovery/test_ux5_ops_subflow_behavior.py -k 'not test_c_ and not test_d_ and not test_e_ and not test_f_'`，26 過、2 敗、12 未選、退出 1。交付 accepted 回 unknown，另有 _spawn 等待中斷子程序逾時。執行中測試檔已更新，以後述固定版本整檔重跑為準。B 交付兩例結果見上，B 另以相反選取式執行 C 至 F，12 過。010117b8 單跑 `-k cross_process_interruption` 1 過，未改 120 秒上限 | PG 16.2、0010 後套用 [up](../../../database/proposals/ux-v5/ops/drill-persistence.up.sql) 及 [down](../../../database/proposals/ux-v5/ops/drill-persistence.down.sql)。正式編號由 DB steward 管理，本卡無核心 migration 寫入權 |
+
+### 最終程式與測試版 8325b90d3e1fbddb0245b8904b1caa04b1429ca4
+
+下列命令退出碼均為 0。每組 pytest 有一項 Starlette TestClient 相依套件棄用警告。其後提交只更新本文。
+
+| 命令 | 通過 | 失敗 | 略過 | 驗證內容 |
+| --- | ---: | ---: | ---: | --- |
+| `P tests/modules/recovery/test_ux5_ops_subflow_behavior.py --durations=5` | 40 | 0 | 0 | 872.07 秒。UC-21-C 至 G 正常及例外。PG 160002、升降級、既有資料、RLS 缺子句拒絕、競爭、認領中斷、四表交易、不同 PID 重啟讀回同報告且沒有重跑。原中斷案 49.12 秒，重啟重播案 114.85 秒 |
+| `P qa/test_ux_v5_ops.py tests/modules/recovery/test_unknown_originals.py tests/modules/recovery/probe_ux5_open_gaps.py` | 35 | 0 | 0 | 531.36 秒。原 500、舊版 412、403、查原、G9、G18、D 至 G 官方路由及合成資料 |
+| `P tests/modules/recovery/test_ops_windows_fixture.py` | 1 | 0 | 0 | 114.22 秒。以 TestClient 取代網路監聽，使用 Windows 取證相同的合成資料與查原鉤子。異人結案成立一次，查 1 送 0，原參照相符 |
+| `env -u LONGHAO_EDGE_EVIDENCE node --test apps/admin/tests/recovery-{return-focus,time}.mjs` | 26 | 0 | 1 | 焦點與臺北時間。略過 Windows Edge 兩頁 52 筆回執截圖 |
+
+### 待合併版取證
+
+- **G17 未通過驗收**。演練只覆蓋合成投影及 fake provider 計數，UX5-LEDGER 仍須交付正式付款持久化還原與不重複出款證據。G18 限上列隔離測試。
+- **operational_acceptance_sha 未填**。需 Claude 獨審、同候選完整 CI、合併，再依同一合併 SHA 收集 PG16、跨程序、核對金額與外部作用次數及 Windows Edge 實機證據。不得使用 run 51817092808。
+- **ux_v5_acceptance_report 未填**。本文是候選差異表及本地檢查紀錄。合併後須附 workflow run、job、收據與截圖原件，分列通過、失敗、略過和尚缺項。合成結果不可替代外部驗收。
+- 權限矩陣、緊急處置、服務水準、備援目標、通報與保存政策仍待核定。未修改外部專案，未執行正式整合或生產資料還原。
