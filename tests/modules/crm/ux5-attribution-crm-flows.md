@@ -282,3 +282,28 @@ run_crm_regression tests/modules/ownership_pool/test_ux5_attribution_subflow_beh
 | tests/modules/analytics | 1 | 379 過、13 xfailed、1 失敗，與上節基準相同的 test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering，歸 UX5-KPI-DEV-27 |
 
 `python scripts/validate_docs.py` 與 `python scripts/validate_contracts.py` 均退出 0，數量同上節。無新增 migration、公開請求欄位或畫面，未執行瀏覽器與外部驗收。母卡接回位置及待核定政策同本文首節與契約提案。分析全綠、同版 CI 和 Claude 獨審仍待確認。
+
+## PR #678 首次完整 CI 退回後的契約修正
+
+基準 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。上一候選 `dae8aace09cf26963c49e4ee133aab3915a758c7` 的 [GitHub 工作紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52138603893/job/161221971717) 顯示 contracts-and-documentation 的模組測試步驟失敗。QA 579 過、18 失敗，分析 379 過、13 xfailed、1 失敗。其餘五項工作成功只適用該舊版。此次來源為 CI，尚無 Claude 獨審結論。
+
+| 觸發 | 定位與修正 | 反例及結果 |
+| --- | --- | --- |
+| 商機案件讀寫共 15 案違反 additionalProperties | http.py 的 M10Controller.handle 直接送出 ServiceResponse.data。ux_sources.py 的 _case_data 隔離 G02、G09、G14 欄位與 transfer 動作，活動和商機也套用公開投影 | 原 QA 使用 FastAPI 組合與現行 OpenAPI，修正版原 15 案過。G14 保留公開原歸屬與成功數，另從服務層驗證退款與淨額 |
+| 來源清單 2 案多出 workloads，規則 1 案多出 hypothesis、stop | list_source 與 _rule_data 同時處理清單、單筆及 simulation.examples。source_cohorts 與 _kpi 覆蓋個人及批次，G18 的原因仍只提供主管 | 原 3 案過。G17、G20 檢查試算及停止後公開欄位，行銷仍看不到 G18 明細 |
+| 未發布命令及重送可能跨越公開邊界 | service.py 的 attribution_preview() 只供明確呼叫的內部服務使用。原服務拒絕提案輸入。_run_command 在取得原收據後才交 _command_data 投影，不改寫收據 | test_ux5_opportunity_flows.py 的 test_published_contract_rejects_proposal_writes_and_projects_shared_receipts 驗證拒絕、零業務變更、跨介面重送、個人統計。test_ux5_attribution_crm_flows.py 的 G26 另驗公開 422、內部 201、錯誤認領及重複 409 |
+| 分析歷史快照第一筆聯絡回 422 | tests/modules/analytics/test_ux5_remaining_product_gaps.py:1396 未傳 contacted_at 等事實。前述基準同案已失敗 | 仍失敗。UX5-KPI-DEV-27 負責補齊事實與暫緩日期。未改分析、未放寬聯絡檢查或既有 QA 斷言 |
+
+以下沿用本文 run_crm_regression，均加 `--tb=line`，無 skip。舊版與 CI 的 18 個 pytest node ID 排序後 diff 退出 0。可用下列命令選出同一批案例。
+
+```sh
+gh run view 52138603893 --job 161221971717 --log-failed | cut -f3- | cut -c30- > /tmp/ux16-521386.log
+run_crm_regression $(awk '/^FAILED qa/{print $2}' /tmp/ux16-521386.log) qa/test_ux_v4_crm.py --tb=line
+```
+
+- 舊候選執行 `qa/test_ux_v5_opportunity.py`，退出 1，85 過、18 失敗。
+- `0f9f1ba4012f2ed6bcb46787dfb93603ebb18f66` 完成公開投影。隨後 `cd63e589142580c95a51a1a7e2f7535d37a2682a` 補服務層及公開拒絕測試，未改產品碼。第一輪 tests/modules/ownership_pool 退出 0，274 過。tests/modules/crm 退出 0，230 過。
+- `f2c629691d17806209ed96bcf0c4da364b12eae4` 集中商機投影並補巢狀欄位測試。上述 18 案加 CRM QA 7 案退出 0，25 過。`tests/modules/crm/test_ux5_opportunity_flows.py -k 'published_contract or g01_g04 or g08_g09 or g17_g20 or g02_g05'` 退出 0，5 過、122 未選。之後僅改文件。
+- `1927832c09d54bc8253510b8efa9deb3db099737` 執行 `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering`，退出 1，公司名單 22 過，分析 1 失敗。
+- 第一輪公開投影版另跑 `qa/test_ux_v5_opportunity.py qa/test_ux_v4_crm.py`，退出 0，110 過。`tests/modules/analytics` 退出 1，379 過、13 xfailed、1 失敗，僅上述同案。最終程式版 f2c62969 重跑 `tests/modules/crm`，退出 0，230 過。
+- `python scripts/validate_docs.py`、`python scripts/validate_contracts.py` 均退出 0，321 操作、634 schemas、76 事件、584 正例、597 反例。未改共用 API、事件、migration 或畫面。服務投影限制見 [增量提案](../../../database/proposals/ux-v5/attribution/crm-attribution-contract.md)。此次沒有啟動瀏覽器或外部驗收。PR #678 新候選須由 Claude 獨審及同版 CI 驗證，母卡接回範圍不變。
