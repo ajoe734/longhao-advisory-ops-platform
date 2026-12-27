@@ -1868,38 +1868,140 @@ async function runScreen(ctx) {
       const focusRestored = await ctx.page.evaluate(({ id, y }) => document.activeElement?.id === id && Math.abs(window.scrollY - y) <= 2, { id: targetId, y: savedY });
       same(ctx, "F01_return_focus_scroll", focusRestored, true, "dom");
       await textIncludes(ctx, "F01_visible", ctx.page.locator("#main"), "我的工作");
-      const hasRowActions = (await ctx.page.locator(".work-item button").filter({ hasText: /接手|退回|轉派/ }).count()) > 0;
-      await ctx.after();
-      ctx.item.original_ids = { case_id: openedCaseId, case_version: caseVersion };
-      if (!hasRowActions) {
-        ctx.setNotRun(
-          "已完成 F01 狀態篩選、開啟工作與返回保留篩選／焦點／捲動驗證；惟 /work 工作清單未提供逐筆接手、退回、轉派操作控制項",
-          ["F01 工作清單逐筆接手、退回、轉派 UI 控制項"],
-        );
+      await ctx.extra("return");
+      // Pause the real return request until focus moves, then continue
+      // through the session's normal origin guard without mocking the body.
+      await openBtn.click();
+      await backBtn.waitFor();
+      let release;
+      const wait = new Promise(resolve => { release = resolve; });
+      const rule = "**/api/v1/work-items*";
+      const delayed = async route => { await wait; await route.fallback(); };
+      const identity = ctx.page.locator(".identity select");
+      await ctx.page.route(rule, delayed);
+      try {
+        await backBtn.click();
+        ctx.interact("click", "再次返回原工作清單");
+        await ctx.page.getByRole("heading", { name: "正在載入我的工作" }).waitFor();
+        await identity.focus();
+        ctx.interact("keyboard", "載入時主動移焦至身分選單");
+      } finally {
+        release();
+        await ctx.page.unroute(rule, delayed);
       }
+      await openBtn.waitFor();
+      same(ctx, "F01_user_focus", await identity.evaluate(el => document.activeElement === el), true);
+      await ctx.extra("focus");
+
+      // Workbench actions live in the linked M13 workspace. Use the
+      // manual fixture's distinct return and assign records.
+      const historyPath = "/api/v1/service-cases/" + support.case_id + "/responses";
+      const history = await observeJson(ctx, historyPath,
+        () => ctx.visit("service-agent-2", "/support/" + support.case_id));
+      const original = history.items.find(r => r.draft?.id === support.draft)?.draft;
+      assert.equal(original.case_id, support.case_id);
+      assert.ok(original.allowed_actions.includes("approve_service_response_draft"));
+      const rowDraft = ctx.page.locator("li").filter({
+        has: ctx.page.getByText("草稿 " + original.id, { exact: true }),
+      });
+      await textEq(ctx, "F01_draft", rowDraft.locator("strong"), "草稿 " + original.id);
+      await rowDraft.getByLabel("覆核結果").selectOption("reject");
+      await rowDraft.getByLabel("覆核理由").fill("needs_revision");
+      let review;
+      const refreshed = await observeJson(ctx, historyPath, async () => {
+        review = await waitApiPostWithEtag(ctx, "/api/v1/service-response-drafts/" + original.id + "/approval",
+          () => rowDraft.getByRole("button", { name: "記錄覆核" }).click(), 201);
+      });
+      ctx.interact("click", "退回客服草稿", original.id);
+      const approval = refreshed.items.find(r => r.approval?.id === review.body.id)?.approval;
+      assert.equal(approval.draft_id, original.id);
+      assert.equal(approval.decision, "reject");
+      assert.equal(approval.draft_content_sha256, sha256Hex(Buffer.from(original.text)));
+      const revised = refreshed.items.find(r => r.draft?.id === original.id)?.draft;
+      assert.equal(revised.version, original.version + 1);
+      await ctx.page.getByRole("button", { name: "案件歷程", exact: true }).click();
+      ctx.interact("click", "查原草稿核定");
+      const log = ctx.page.locator('section[aria-labelledby="response-timeline"] li').filter({ hasText: "草稿核定" });
+      await textEq(ctx, "F01_returned", log.locator("p"), "reject · human_reviewed");
+      await ctx.extra("returned");
+
+      const path = "/api/v1/service-cases/" + support.complaint;
+      const complaint = await observeJson(ctx, path, () => ctx.visit("service-supervisor", "/support/" + support.complaint));
+      assert.equal(complaint.state, "waiting_internal");
+      const assignee = complaint.eligible_handlers[0].actor_id;
+      const form = ctx.page.locator("form").filter({ has: ctx.page.getByRole("button", { name: "核對並指派" }) });
+      await form.locator("select[name=handler]").selectOption(assignee);
+      await form.locator("input[name=reason]").fill("independent_handler");
+      const assigned = await observeJson(ctx, path, () => waitApiPostWithEtag(ctx, path + "/assignment",
+        () => form.getByRole("button", { name: "核對並指派" }).click(), 200));
+      ctx.interact("click", "獨立承辦申訴", support.complaint);
+      assert.equal(assigned.assignee_id, assignee);
+      assert.equal(assigned.version, complaint.version + 1);
+      await textIncludes(ctx, "F01_assigned", ctx.page.locator(".ux-service-stack header").filter({ hasText: assignee }), assignee);
+      await ctx.after();
+      ctx.item.original_ids = {
+        case_id: openedCaseId, case_version: caseVersion, support_case_id: support.case_id,
+        draft_id: original.id, draft_version: original.version, returned_version: revised.version,
+        draft_sha256: approval.draft_content_sha256, approval_id: approval.id,
+        complaint_id: complaint.id, assignee_id: assignee,
+        before_version: complaint.version, complaint_version: assigned.version,
+      };
       break;
     }
     case "F02": {
-      const catList = await observeJson(ctx, "/api/v1/catalog/portfolios", () => ctx.visit("research-supervisor", "/catalog"));
-      await waitNotLoading(ctx.page);
+      const path = "/api/v1/catalog/portfolios";
+      const load = role => observeJson(ctx, path, () => ctx.visit(role, "/catalog"));
+      const list = await load("research-supervisor");
       await ctx.before();
-      await textIncludes(ctx, "F02_visible", ctx.page.locator("#main"), "Catalog");
-      const targetRow = (catList?.items || []).find(c => c.id === catalog[1]?.id) ?? (catList?.items || [])[0] ?? null;
-      const reloadBtn = ctx.page.getByRole("button", { name: "重新載入" }).first();
-      if (await reloadBtn.count() > 0) {
-        await reloadBtn.click();
-        ctx.interact("click", "重新載入型錄");
-        await waitNotLoading(ctx.page);
+      await textEq(ctx, "F02_visible", ctx.page.locator("#portfolio-catalog-title"), "模型 Portfolio Catalog");
+      const row = v => ctx.page.locator(".catalog-workbench tbody tr").filter({ hasText: new RegExp("快照 v" + v + "(?![0-9])") });
+      const snapshots = catalog.map(c => list.items.find(item => item.id === c.id));
+      const [prior, current] = snapshots;
+      assert.equal(prior.listing_state, "quarantined");
+      assert.equal(current.listing_state, "pending_product");
+      const ids = { catalog_id: current.id, isolated_id: prior.id };
+      for (const [i, snapshot] of snapshots.entries()) {
+        const v = i + 1;
+        assert.equal(snapshot.snapshot_version, v);
+        const evidence = row(v).locator("xpath=following-sibling::tr[1]").locator("details");
+        await evidence.locator("summary").click();
+        ctx.interact("click", "核對來源、績效與對客說明", "v" + v);
+        const prefix = "F02_v" + v;
+        ids[prefix + "_sha256"] = snapshot.source_snapshot_sha256;
+        ids[prefix + "_disclosure"] = snapshot.description_version + "・" + snapshot.risk_disclosure_version;
+        await textEq(ctx, prefix + "_digest", evidence.locator("code"), snapshot.source_snapshot_sha256);
+        same(ctx, prefix + "_disclosure", await readDlValue(evidence, "說明與風險揭露版次"), ids[prefix + "_disclosure"]);
+        same(ctx, prefix + "_risk", (await readDlValue(evidence, "風險等級")).split("・")[0],
+          ({ low: "低", moderate: "中", high: "高", very_high: "極高" })[snapshot.risk_level]);
+        await ctx.extra("snapshot-" + v);
       }
-      const hasSnapshotSwitch = (await ctx.page.locator("#main button, #main select").filter({ hasText: /快照|來源版本|上架|下架|暫停/ }).count()) > 0;
+      same(ctx, "F02_quarantined", await row(1).getByRole("button").count(), 0);
+      let last = current;
+      for (const [role, action, button, state, label] of [
+        ["product-operator", "product_verified", "產品核對完成", "pending_research", "待研究核對"],
+        ["research-supervisor", "research_verified", "研究核對完成", "pending_compliance", "待法遵核准"],
+        ["compliance-reviewer", "compliance_approved", "法遵核准上架", "approved", "已核准上架"],
+        ["product-operator", "pause", "暫停上架", "paused", "已暫停"],
+      ]) {
+        const next = (await load(role)).items.find(it => it.id === current.id);
+        assert.equal(next.version, last.version);
+        ids[action + "_version"] = next.version;
+        ctx.page.once("dialog", dialog => dialog.accept("f02_" + action));
+        const updates = await observeJson(ctx, path, () => waitApiPostWithEtag(ctx, path + "/" + current.id + "/reviews",
+          () => row(2).getByRole("button", { name: button, exact: true }).click(), 200));
+        ctx.interact("click", button, current.id);
+        last = updates.items.find(it => it.id === current.id);
+        assert.equal(last.version, next.version + 1);
+        assert.equal(last.listing_state, state);
+        assert.equal(last.source_snapshot_sha256, current.source_snapshot_sha256);
+        assert.equal(last.published_listing_version, state === "approved" ? 2 : null);
+        ids[action + "_evidence_id"] = last.reviews.at(-1).evidence_ref;
+        await textEq(ctx, "F02_" + state, row(2).locator("strong"), label);
+        await textEq(ctx, "F02_listing_" + state, row(2).locator("td").nth(3), state === "approved" ? "v2" : "尚未上架");
+        await ctx.extra(state);
+      }
+      ctx.item.original_ids = { ...ids, version: last.version };
       await ctx.after();
-      ctx.item.original_ids = { catalog_ids: catalog.map(c => c.id), version: targetRow?.version ?? null };
-      if (!hasSnapshotSwitch) {
-        ctx.setNotRun(
-          "已完成 F02 型錄檢視與重載；惟當前合成環境未提供切換來源／風險快照與上架／下架／版次操作控制項",
-          ["F02 來源與風險快照切換及上下架操作控制項"],
-        );
-      }
       break;
     }
     case "F03": {
@@ -1938,40 +2040,73 @@ async function runScreen(ctx) {
       break;
     }
     case "F04": {
-      const inbox = await observeJson(
-        ctx,
-        "/api/v1/decision-cases",
-        () => ctx.visit("research-supervisor", "/research/candidates/decision-inbox"),
-      );
-      await waitNotLoading(ctx.page);
+      const path = "/api/v1/decision-cases";
+      const inbox = await observeJson(ctx, path, () => ctx.visit("research-supervisor", "/research/candidates/decision-inbox"));
+      const panel = ctx.page.locator(".decision-detail");
+      async function openCase(id) {
+        const rows = inbox.items.filter(r => r.id === id);
+        assert.equal(rows.length, 1);
+        const event = rows[0].event_id;
+        assert.equal(inbox.items.filter(r => r.event_id === event).length, 1);
+        const detail = await observeJson(ctx, path + "/" + id,
+          () => ctx.page.getByRole("button", { name: event, exact: true }).click());
+        ctx.interact("click", "開啟決策", event);
+        assert.equal(detail.id, id);
+        assert.equal(detail.event.event_id, event);
+        await panel.getByText(detail.event.payload_sha256, { exact: true }).waitFor();
+        return detail;
+      }
+      const isolated = await openCase(conflict.decision);
       await ctx.before();
-      await textIncludes(ctx, "F04_visible", ctx.page.locator("#main"), "決策");
-      const firstRowBtn = ctx.page.locator("button.decision-event-link").first();
-      let caseVersion = null;
-      let canAssign = false;
-      if (await firstRowBtn.count() > 0) {
-        const detail = await observeJson(
-          ctx,
-          /\/api\/v1\/decision-cases\/[^/]+$/,
-          () => firstRowBtn.click(),
-        );
-        ctx.interact("click", "開啟決策事件詳情");
-        await waitNotLoading(ctx.page);
-        caseVersion = detail?.version ?? null;
-        canAssign = Array.isArray(detail?.allowed_actions) && detail.allowed_actions.includes("assign_research");
+      assert.equal(isolated.event.event_id, conflict.event);
+      assert.equal(isolated.conflict_pending, true);
+      await textIncludes(ctx, "F04_visible", panel.locator(".decision-ids"), "異 hash 隔離中");
+      await textEq(ctx, "F04_source", panel.getByText(isolated.event.payload_sha256, { exact: true }), isolated.event.payload_sha256);
+      same(ctx, "F04_cannot_take", await panel.locator("option[value=take]").count(), 0);
+      const change = isolated.changes.find(r => r.instrument.instrument_code === isolated.event.instrument.instrument_code);
+      const cells = panel.locator("tbody tr").filter({ hasText: change.instrument.instrument_code }).locator("td");
+      await textEq(ctx, "F04_before", cells.nth(0), change.before_pct + "%");
+      await textEq(ctx, "F04_after", cells.nth(1), change.after_pct + "%");
+      await panel.getByRole("button", { name: "返回佇列" }).click();
+      await panel.waitFor({ state: "detached" });
+
+      const id = ctx.records.return;
+      let decision = await openCase(id);
+      assert.ok(decision.allowed_actions.includes("return_to_source"));
+      const ids = { conflict_decision: conflict.decision, conflict_sha256: isolated.event.payload_sha256,
+        return_decision: id, event_id: decision.event.event_id, before_pct: change.before_pct + "%", after_pct: change.after_pct + "%" };
+      for (const action of ["reopen", "supplement", "assign_research"]) {
+        assert.ok(decision.allowed_actions.includes(action));
+        const command = panel.locator(".decision-command");
+        await command.getByLabel("選擇操作").selectOption(action);
+        if (action === "assign_research") {
+          ids.analyst_id = decision.eligible_analysts[0].actor_id;
+          await command.getByLabel("接手分析師").selectOption(ids.analyst_id);
+        }
+        await command.getByLabel("操作原因").fill("f04_" + action);
+        ids[action + "_version"] = decision.version;
+        const resource = path + "/" + id;
+        decision = await observeJson(ctx, resource, () => waitApiPostWithEtag(ctx, resource + "/actions",
+          () => command.getByRole("button", { name: "確認送出" }).click(), 200));
+        ctx.interact("click", action, id);
+        assert.equal(decision.id, id);
+        assert.equal(decision.version, ids[action + "_version"] + 1);
+        assert.equal(decision.event.event_id, ids.event_id);
+        assert.equal(decision.timeline.at(-1).action, action);
+        if (action !== "assign_research") {
+          await command.locator("legend").filter({ hasText: "案件 v" + decision.version + " 操作" }).waitFor();
+        }
       }
+      assert.equal(decision.assigned_analyst_id, ids.analyst_id);
+      await textEq(ctx, "F04_assigned", panel.getByText("已指派分析師 " + ids.analyst_id, { exact: true }), "已指派分析師 " + ids.analyst_id);
+      await textEq(ctx, "F04_review", panel.locator('a[href="#/reviews/' + decision.review_case_id + '"]'), "開啟研究覆核案件");
+      const timeline = panel.locator("details").filter({ hasText: "處理紀錄" });
+      await timeline.locator("summary").click();
+      ctx.interact("click", "驗證處理紀錄");
+      same(ctx, "F04_received_once", await timeline.locator("li").filter({ hasText: "驗證收件" }).count(), 1);
+      await textEq(ctx, "F04_history", timeline.locator("li").last().locator("p"), "f04_assign_research");
+      ctx.item.original_ids = { ...ids, review_case_id: decision.review_case_id, version: decision.version };
       await ctx.after();
-      ctx.item.original_ids = {
-        conflict_decision: conflict.decision,
-        return_decision: ctx.records.return,
-        version: caseVersion,
-      };
-      if (!canAssign) {
-        ctx.setNotRun(
-          "已完成 F04 決策收件匣與詳情檢視（來源／去重／隔離）；惟當前合成環境尚無待指派研究（assign_research）之新決策案件",
-          ["可供 research-supervisor 指派研究之未指派決策案件"],
-        );
-      }
       break;
     }
     case "F05": {
@@ -2069,28 +2204,42 @@ async function runScreen(ctx) {
 
       // Observe the simulated signer's preview for this upload only. The
       // runner never exercises a professional's signature authority.
-      const signedVer = await observeJson(
+      const previewVer = await observeJson(
         ctx,
         `/api/v1/report-versions/${latestVerId}`,
         () => ctx.visit("analyst-signer", `/report-versions/${latestVerId}/sign`),
       );
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "f05_signer_preview_visible", ctx.page.locator("#main"), latestVerId);
-      await ctx.after();
+      await ctx.extra("draft-preview");
+      // The fixed manual guide has a separate already-signed model. A
+      // signature on that model cannot authorize the edited draft.
+      const signed = await observeJson(ctx, "/api/v1/report-versions/" + model.version,
+        () => ctx.visit("analyst", "/report-versions/" + model.version + "/sign"));
+      assert.notEqual(model.version, latestVerId);
+      assert.equal(signed.signature_id, model.signature);
+      assert.equal(signed.signed_file_sha256, model.signed_sha256);
+      assert.equal(signed.bundle_manifest_sha256, model.bundle);
+      assert.equal(signed.report_content_sha256, model.report_sha256);
+      await textIncludes(ctx, "f05_signed_version", ctx.page.locator("#main"), model.version);
+      await textIncludes(ctx, "f05_signed_bundle", ctx.page.locator("#main"), model.bundle);
+      await textIncludes(ctx, "f05_signed_report", ctx.page.locator("#main"), model.report_sha256);
       ctx.item.original_ids = {
-        review_case_id: draft,
-        uploaded_version_id: latestVerId,
-        upload_version: uploadVersion,
+        review_case_id: draft, uploaded_version_id: latestVerId, upload_version: uploadVersion,
         professional_version: currentUpload(profRes.body).version,
-        report_version_number: signedVer.version_number,
-        source_download_sha256: dlSha,
-        review_version: latestVer.version,
+        report_version_number: previewVer.version_number, source_download_sha256: dlSha,
+        review_version: latestVer.version, report_version_id: model.version,
+        signature_id: signed.signature_id, signed_file_sha256: signed.signed_file_sha256,
+        bundle_manifest_sha256: signed.bundle_manifest_sha256, report_sha256: signed.report_content_sha256,
       };
-      // Simulated signing on the newly revised draft requires formal publication scope + registered credential ID.
-      ctx.setNotRun(
-        "已預覽本次修訂版，仍缺合資格人員對該版的模擬簽署回執",
-        ["待簽草稿之正式範圍凍結與合資格模擬簽署憑證"],
-      );
+      await ctx.after();
+      if (!previewVer.signature_id || !previewVer.signed_file_sha256) {
+        ctx.setNotRun("已分查本輪異人覆核草稿與合成已簽模型包。草稿缺同版合資格模擬簽署回執",
+          ["本次修訂版的簽署回執，其他報告不可替代"]);
+      } else {
+        Object.assign(ctx.item.original_ids, { draft_signature_id: previewVer.signature_id,
+          draft_signed_sha256: previewVer.signed_file_sha256 });
+      }
       break;
     }
     case "F06": {
@@ -2341,23 +2490,45 @@ async function runScreen(ctx) {
       await ctx.before();
       await textIncludes(ctx, "F11_visible", ctx.page.locator("#main"), model.delivery);
       const modelRow = (delivData?.items || []).find(r => r.id === model.delivery);
-      await ctx.visit("delivery-operator", `/deliveries?delivery=${recovery.unknown[0]}`);
-      await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "F11_unknown_notice", ctx.page.locator("#main"), "結果未明，僅查詢原交付，不重送。");
-      const hasCorrectionOrRevoked = (delivData?.items || []).some(r => r.correction_of || r.state === "suppressed" || r.state === "revoked");
-      await ctx.after();
-      ctx.item.original_ids = {
-        model_delivery: model.delivery,
-        private_delivery: priv.delivery,
-        unknown_delivery: recovery.unknown[0],
-        delivery_version: modelRow?.version ?? null,
-      };
-      if (!hasCorrectionOrRevoked) {
-        ctx.setNotRun(
-          "已完成 F11 模型交付受理／送達與 unknown 查原檢視；惟合成資料缺乏更正連結與撤回紀錄以核對完整 F11 清單",
-          ["具更正連結與撤回狀態之合成交付紀錄"],
-        );
+      const header = ctx.page.locator("main.m09-stack header.m09-panel");
+      async function showDelivery(id, state) {
+        const row = ctx.page.locator(".m09-table-scroll tbody tr").filter({ hasText: id });
+        await row.getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
+        ctx.interact("click", "查看原始回執與對帳", id);
+        await textIncludes(ctx, "F11_" + state + "_id", header.filter({ hasText: id }), id);
+        if (state !== "replacement") await textIncludes(ctx, "F11_" + state, header, "目前狀態：" + state);
       }
+      await showDelivery(model.delivery, "delivered");
+      await textEq(ctx, "F11_entitlement", header.locator("p").filter({ hasText: "權益 " }),
+        "權益 " + modelRow.entitlement_id + " · 快照版本 " + modelRow.entitlement_version);
+      await textEq(ctx, "F11_receipt", ctx.page.getByText("回執 " + model.receipt + " · 事件 " + model.receipt_event, { exact: true }),
+        "回執 " + model.receipt + " · 事件 " + model.receipt_event);
+      await ctx.extra("delivered");
+      await showDelivery(priv.delivery, "accepted");
+      await ctx.extra("accepted");
+      await showDelivery(recovery.unknown[0], "unknown");
+      await textIncludes(ctx, "F11_unknown_notice", header, "結果未明，僅查詢原交付，不重送。");
+      const correction = delivData.items.find(r => r.replaces_delivery_id === model.delivery);
+      if (correction) {
+        await showDelivery(correction.id, "replacement");
+        await textIncludes(ctx, "F11_correction", header, "更正原交付 " + model.delivery);
+        await ctx.extra("correction");
+      }
+      const original = await observeJson(ctx, "/api/v1/publications/" + model.publication,
+        () => ctx.visit("service-agent", "/publications/" + model.publication));
+      await textEq(ctx, "F11_publication", ctx.page.locator("#main h1").filter({ hasText: model.publication }),
+        "原發布 " + model.publication);
+      await textEq(ctx, "F11_revoked", ctx.page.getByText("狀態：" + original.state, { exact: true }), "狀態：" + original.state);
+      ctx.item.original_ids = {
+        model_delivery: model.delivery, private_delivery: priv.delivery, unknown_delivery: recovery.unknown[0],
+        publication_id: model.publication, delivery_version: modelRow.version, entitlement_id: modelRow.entitlement_id,
+        entitlement_version: modelRow.entitlement_version, receipt_id: model.receipt, event_id: model.receipt_event,
+        correction_id: correction?.id,
+      };
+      if (!correction || original.state !== "withdrawn") {
+        ctx.setNotRun("已分查送達、受理及未知原件，尚缺同筆更正與撤回依據", ["原交付的更正連結及撤回紀錄"]);
+      }
+      await ctx.after();
       break;
     }
     case "F12": {
