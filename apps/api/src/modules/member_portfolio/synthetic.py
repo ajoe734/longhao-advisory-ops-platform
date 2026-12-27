@@ -303,7 +303,7 @@ class SyntheticExecutionEvidenceAdapter:
     """Explicit test/dev ExecutionEvidencePort adapter for G15 verification.
 
     Returns no grants/records unless explicitly registered by a test harness or
-    dev fixture, so unseeded decisions stay strictly ``no_source`` / unknown.
+    dev fixture. Missing grants yield ``access_denied`` and no trade or return.
     Never wired in production.
     """
 

@@ -83,8 +83,15 @@ async function main(origin, folder) {
       page.waitForResponse(target + "/execution-outcome"), button("檢視實績證據・決策 " + decision).click(),
     ]);
     assert.equal(outcome.status(), 200);
-    assert.equal((await outcome.json()).verified_execution, null);
-    await shot("S10.2", card.getByText(/^實際執行與報酬未知/));
+    const result = await outcome.json();
+    assert.equal(result.decision_id, decision);
+    assert.equal(result.adoption_status, "adopted");
+    assert.equal(result.execution_status, "unknown");
+    assert.equal(result.unavailable, "access_denied");
+    assert.equal(result.verified_execution, null);
+    assert.equal(result.member_return_bps, null);
+    await card.getByText("已採納・執行狀態未知", { exact: true }).waitFor();
+    await shot("S10.2", card.getByText("沒有權限查閱此成交證據", { exact: true }));
     await identity.selectOption("member-b");
     await shot("denied", panel.getByText("目前沒有可檢視的親帶契約。"));
     for (const id of [contract, decision, snapshot]) assert.ok(!(await panel.innerText()).includes(id));

@@ -22,7 +22,10 @@ def test_journey(portfolio):
     decision, = view["decisions"]
     assert decision["delivery_state"]
     assert "report_member_portfolio_adoption" in view["allowed_actions"]
-    assert p.get(MEMBER, path + "/execution-outcome")["verified_execution"] is None
+    outcome = p.get(MEMBER, path + "/execution-outcome")
+    assert outcome["unavailable"] == "access_denied"
+    assert outcome["verified_execution"] is outcome["member_return_bps"] is None
+    assert p.get(OTHER_MEMBER, p.route.rsplit("/", 1)[0])["items"] == []
     p.get(OTHER_MEMBER, p.route, status=404)
     snapshot = view["portfolio"]["source_snapshot_id"]
     case_id = record.json()["id"]
