@@ -79,6 +79,14 @@ def _sample_value_for_id_key(key: str) -> object:
         return "00000000-0000-4000-8000-000000000003"
     if key == "cross_tenant_identity":
         return "tenant-2"
+    if key == "export_balanced_totals":
+        return "34285.71 TWD ／ 34285.71 TWD"
+    if key == "export_id":
+        return "00000000-0000-4000-8000-000000000005"
+    if key == "revenue_run_id":
+        return "00000000-0000-4000-8000-000000000004"
+    if key == "settlement_import_id":
+        return "00000000-0000-4000-8000-000000000006"
     return sample_uuid
 
 
@@ -179,6 +187,11 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "uc15_returned_recorded": "狀態 resolved · 覆核人 " + str(original_ids.get("checker_id")) if item_id == "F08" else "狀態 investigating · 覆核人 尚未覆核",
         "F14_response_draft": "草稿 " + str(original_ids.get("response_draft_id")),
         "F08_revenue_visible": "批次 " + str(original_ids.get("revenue_run_id")),
+        "uc15_revenue_run_posted": "批次 " + str(original_ids.get("revenue_run_id")),
+        "uc15_revenue_run_manifest_sha": str(original_ids.get("revenue_manifest_sha256")),
+        "uc15_accounting_export_id": f"{original_ids.get('export_id')} · prepared · 2 筆",
+        "uc15_accounting_export_balanced": str(original_ids.get("export_balanced_totals")),
+        "uc15_accounting_export_sha": str(original_ids.get("export_sha256")),
         "F20_original": str(original_ids.get("unknown_delivery")),
         "x6_original_id": str(original_ids.get("signature_id")),
         "x6_reviewer_original_id": str(original_ids.get("signature_id")),
@@ -305,6 +318,25 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {bid}", "actual": f"detail {bid}"}
     if item_id == "X9" and chk == "x9_cross_tenant_not_found":
         return {"check": chk, "kind": "dom", "passed": True, "expected": "找不到 or 不存在 or 無權限", "actual": "找不到案件"}
+    if item_id == "UC-15.recovered" and chk == "uc15_period_close_visible":
+        rid = str(original_ids["revenue_run_id"])
+        eid = str(original_ids["export_id"])
+        return {
+            "check": chk,
+            "kind": "dom",
+            "passed": True,
+            "expected": "includes 2026-12-01 至 2027-01-01",
+            "actual": f"2026-12-01 至 2027-01-01 blocked 1 {rid} {eid}",
+        }
+    if item_id == "UC-15.recovered" and chk == "uc15_f21_settlement_source_visible":
+        sid = str(original_ids["settlement_import_id"])
+        return {
+            "check": chk,
+            "kind": "dom",
+            "passed": True,
+            "expected": f"includes {sid}",
+            "actual": f"M14 settlement_import {sid} · 2026/12/27 · 1",
+        }
     return {"check": chk, "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"}
 
 
@@ -2110,6 +2142,76 @@ class RemainingReceiptTests(unittest.TestCase):
             it = next(x for x in raw["items"] if x["id"] == bad_id)
             with self.assertRaises(ValueError, msg=f"R4 false-pass {bad_id} must be rejected"):
                 ro._validate_item(it, expected_ids, images, None, {})
+
+    def test_uc15_recovered_requires_exact_revenue_run_export_and_settlement_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "rem"
+            root.mkdir(parents=True)
+            base, _, _ = _build_bundle(root, "remaining-all")
+            expected_ids = set(ro.SCOPES["remaining-all"])
+            images = base["images"]
+
+            def _item(mutator) -> dict[str, object]:
+                copy = deepcopy(base)
+                it = next(x for x in copy["items"] if x["id"] == "UC-15.recovered")
+                mutator(it)
+                return it
+
+            # Positive baseline passes
+            ro._validate_item(_item(lambda _it: None), expected_ids, images, None, {})
+
+            # Missing GET /api/v1/finance/accounting-exports/<export_id>
+            with self.assertRaises(ValueError):
+                ro._validate_item(
+                    _item(lambda it: it["http_responses"].__setitem__(
+                        slice(None),
+                        [h for h in it["http_responses"] if not h["path"].startswith("/api/v1/finance/accounting-exports/")],
+                    )),
+                    expected_ids, images, None, {},
+                )
+
+            # Accounting export GET bound to a different UUID
+            def _wrong_export_http(it):
+                for h in it["http_responses"]:
+                    if h["path"].startswith("/api/v1/finance/accounting-exports/"):
+                        h["path"] = "/api/v1/finance/accounting-exports/00000000-0000-4000-8000-0000000000ff"
+            with self.assertRaises(ValueError):
+                ro._validate_item(_item(_wrong_export_http), expected_ids, images, None, {})
+
+            # Mismatched batch ID in uc15_revenue_run_posted
+            def _wrong_batch_dom(it):
+                for a in it["assertions"]:
+                    if a.get("check") == "uc15_revenue_run_posted":
+                        a["expected"] = a["actual"] = "批次 00000000-0000-4000-8000-0000000000ff"
+            with self.assertRaises(ValueError):
+                ro._validate_item(_item(_wrong_batch_dom), expected_ids, images, None, {})
+
+            # period_close row missing export_id or revenue_run_id
+            for drop_key in ("export_id", "revenue_run_id"):
+                def _missing_close_ref(it, dk=drop_key):
+                    for a in it["assertions"]:
+                        if a.get("check") == "uc15_period_close_visible":
+                            a["actual"] = a["actual"].replace(str(it["original_ids"][dk]), "")
+                with self.assertRaises(ValueError, msg=f"period_close missing {drop_key} must fail"):
+                    ro._validate_item(_item(_missing_close_ref), expected_ids, images, None, {})
+
+            # Unbalanced debit != credit totals
+            def _unbalanced(it):
+                bad = "34285.71 TWD ／ 10000.00 TWD"
+                it["original_ids"]["export_balanced_totals"] = bad
+                for a in it["assertions"]:
+                    if a.get("check") == "uc15_accounting_export_balanced":
+                        a["expected"] = a["actual"] = bad
+            with self.assertRaises(ValueError):
+                ro._validate_item(_item(_unbalanced), expected_ids, images, None, {})
+
+            # Missing settlement_import_id in F21 drilldown
+            def _wrong_settlement(it):
+                for a in it["assertions"]:
+                    if a.get("check") == "uc15_f21_settlement_source_visible":
+                        a["actual"] = "M14 settlement_import 00000000-0000-4000-8000-0000000000ff · 1"
+            with self.assertRaises(ValueError):
+                ro._validate_item(_item(_wrong_settlement), expected_ids, images, None, {})
 
 
 if __name__ == "__main__":

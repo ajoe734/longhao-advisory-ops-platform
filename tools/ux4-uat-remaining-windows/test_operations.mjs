@@ -29,6 +29,9 @@ import {
   parseCostHeadings,
   parseMidnightPeriod,
   parseRevenueRunSummary,
+  selectTargetRevenueRun,
+  selectPeriodCloseForRun,
+  formatBalancedTotals,
   dispatchItem,
   unknownRefundEvidence,
   runRemainingItems,
@@ -1855,4 +1858,59 @@ test("F17 binds the visible returned decision and creator to the same model disc
   await assert.rejects(run, /F17_maker/);
   policy.decision.actor_id = policy.created_by;
   await assert.rejects(run, /unequal|strictly unequal/);
+});
+
+test("UC-15.recovered helpers select exact posted revenue run, linked period close, and balanced export totals", () => {
+  const runs = [
+    { id: "calc-1", state: "calculated", period_start: "2026-12-24", period_end: "2026-12-26" },
+    { id: "calc-2", state: "calculated", period_start: "2026-12-24", period_end: "2026-12-26" },
+    { id: "posted-mid", state: "posted", period_start: "2026-12-24", period_end: "2026-12-26" },
+    { id: "posted-seed", state: "posted", period_start: "2026-12-01", period_end: "2027-01-01" },
+  ];
+  const target = selectTargetRevenueRun(runs, ["2026-12-01", "2027-01-01"]);
+  assert.equal(target.id, "posted-seed");
+  assert.throws(() => selectTargetRevenueRun(runs, ["2026-11-01", "2026-12-01"]), /expected exactly 1 posted revenue run/);
+  assert.throws(
+    () => selectTargetRevenueRun([...runs, { id: "posted-dup", state: "posted", period_start: "2026-12-01", period_end: "2027-01-01" }], ["2026-12-01", "2027-01-01"]),
+    /expected exactly 1 posted revenue run/,
+  );
+
+  const closes = [
+    { close_key: "2026-12-24:2026-12-26", period_start: "2026-12-24", period_end: "2026-12-26", revenue_run_ids: ["posted-mid"], accounting_export_ids: [] },
+    { close_key: "2026-12-01:2027-01-01", period_start: "2026-12-01", period_end: "2027-01-01", revenue_run_ids: ["posted-seed"], accounting_export_ids: ["exp-seed"] },
+  ];
+  const exportsList = [
+    { id: "exp-other" },
+    { id: "exp-seed" },
+  ];
+  const matched = selectPeriodCloseForRun(closes, target, exportsList);
+  assert.equal(matched.periodClose.close_key, "2026-12-01:2027-01-01");
+  assert.equal(matched.exportSummary.id, "exp-seed");
+  assert.throws(() => selectPeriodCloseForRun(closes, { id: "missing", period_start: "2026-12-01", period_end: "2027-01-01" }, exportsList), /expected exactly 1 period close/);
+  assert.throws(
+    () => selectPeriodCloseForRun(
+      [{ close_key: "c1", period_start: "2026-12-01", period_end: "2027-01-01", revenue_run_ids: ["posted-seed"], accounting_export_ids: [] }],
+      target,
+      exportsList,
+    ),
+    /missing accounting_export_ids/,
+  );
+  assert.throws(() => selectPeriodCloseForRun(closes, target, [{ id: "exp-other" }]), /not found in exports list/);
+
+  assert.equal(
+    formatBalancedTotals({ debit_total: { amount: "34285.71", currency: "TWD" }, credit_total: { amount: "34285.71", currency: "TWD" } }),
+    "34285.71 TWD ／ 34285.71 TWD",
+  );
+  assert.throws(
+    () => formatBalancedTotals({ debit_total: { amount: "34285.71", currency: "TWD" }, credit_total: { amount: "10000.00", currency: "TWD" } }),
+    /unbalanced accounting export/,
+  );
+  assert.throws(
+    () => formatBalancedTotals({ debit_total: { amount: "34285.71", currency: "TWD" }, credit_total: { amount: "34285.71", currency: "USD" } }),
+    /currency mismatch/,
+  );
+  assert.throws(
+    () => formatBalancedTotals({ debit_total: { amount: "0", currency: "TWD" }, credit_total: { amount: "0", currency: "TWD" } }),
+    /invalid debit\/credit amounts/,
+  );
 });

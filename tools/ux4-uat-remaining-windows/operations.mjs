@@ -4412,6 +4412,70 @@ async function runInteraction(ctx) {
 // ---------------------------------------------------------------------------
 // 7. UC-15..UC-21 (35 items)
 // ---------------------------------------------------------------------------
+export function selectTargetRevenueRun(runs, period) {
+  const list = Array.isArray(runs) ? runs : [];
+  const posted = list.filter(r => r && r.state === "posted" && typeof r.id === "string" && r.id.trim() !== "");
+  if (Array.isArray(period) && period.length === 2) {
+    const matched = posted.filter(r => r.period_start === period[0] && r.period_end === period[1]);
+    assert.equal(
+      matched.length,
+      1,
+      `UC-15.recovered expected exactly 1 posted revenue run for period ${period[0]}..${period[1]}, got ${matched.length}`,
+    );
+    return matched[0];
+  }
+  assert.ok(posted.length >= 1, "UC-15.recovered missing posted revenue run");
+  return posted[0];
+}
+
+export function selectPeriodCloseForRun(closes, run, exportsList) {
+  assert.ok(run && typeof run.id === "string" && run.id, "UC-15.recovered missing target revenue run");
+  const closeRows = Array.isArray(closes) ? closes : [];
+  const matchedCloses = closeRows.filter(
+    c => c
+      && c.period_start === run.period_start
+      && c.period_end === run.period_end
+      && Array.isArray(c.revenue_run_ids)
+      && c.revenue_run_ids.includes(run.id),
+  );
+  assert.equal(
+    matchedCloses.length,
+    1,
+    `UC-15.recovered expected exactly 1 period close containing revenue run ${run.id} (${run.period_start}..${run.period_end}), got ${matchedCloses.length}`,
+  );
+  const periodClose = matchedCloses[0];
+  const exportIds = Array.isArray(periodClose.accounting_export_ids)
+    ? periodClose.accounting_export_ids.filter(id => typeof id === "string" && id.trim() !== "")
+    : [];
+  assert.ok(exportIds.length >= 1, `UC-15.recovered period close ${periodClose.close_key ?? periodClose.period_start} missing accounting_export_ids`);
+  const exportRows = Array.isArray(exportsList) ? exportsList : [];
+  const exportSummary = exportRows.find(e => e && exportIds.includes(e.id));
+  assert.ok(
+    exportSummary && typeof exportSummary.id === "string",
+    `UC-15.recovered accounting export ${exportIds[0]} not found in exports list`,
+  );
+  return { periodClose, exportSummary };
+}
+
+export function formatBalancedTotals(exportDetail) {
+  const debit = exportDetail?.debit_total;
+  const credit = exportDetail?.credit_total;
+  assert.ok(
+    debit && typeof debit.amount === "string" && debit.amount.trim() !== "" && typeof debit.currency === "string" && debit.currency.trim() !== "",
+    "UC-15.recovered export missing debit_total",
+  );
+  assert.ok(
+    credit && typeof credit.amount === "string" && credit.amount.trim() !== "" && typeof credit.currency === "string" && credit.currency.trim() !== "",
+    "UC-15.recovered export missing credit_total",
+  );
+  assert.equal(debit.currency, credit.currency, `UC-15.recovered currency mismatch: ${debit.currency} vs ${credit.currency}`);
+  const debitNum = Number(debit.amount);
+  const creditNum = Number(credit.amount);
+  assert.ok(Number.isFinite(debitNum) && Number.isFinite(creditNum) && debitNum > 0, `UC-15.recovered invalid debit/credit amounts: ${debit.amount} / ${credit.amount}`);
+  assert.equal(debit.amount, credit.amount, `UC-15.recovered unbalanced accounting export: ${debit.amount} vs ${credit.amount}`);
+  return `${debit.amount} ${debit.currency} ／ ${credit.amount} ${credit.currency}`;
+}
+
 async function runUc15(ctx) {
   const { standard, finance } = ctx.records;
   switch (ctx.item.id) {
@@ -4510,46 +4574,96 @@ async function runUc15(ctx) {
       await returnReconciliation(ctx);
       break;
     case "UC-15.recovered": {
-      // 1) Check revenue run (認列)
+      // 1) Check exact seeded posted revenue run (認列) via the ID lookup form
       const runsList = await observeJson(ctx, "/api/v1/finance/revenue-runs", () => ctx.visit("finance-operator", "/finance/revenue"));
       await waitNotLoading(ctx.page);
       await ctx.before();
-      const postedRun = (runsList?.items || []).find(r => r.state === "posted");
-      assert.ok(postedRun?.id, "UC-15.recovered missing revenue run");
-      const revSection = ctx.page.locator("section.panel").filter({ has: ctx.page.getByRole("heading", { name: "期間收入認列" }) });
-      const runBtn = revSection.locator("ul button").filter({ hasText: `${postedRun.period_start} 至 ${postedRun.period_end}` }).first();
-      await runBtn.waitFor({ state: "visible" });
+      const postedRun = selectTargetRevenueRun(runsList?.items || [], finance.period);
+      const revSection = ctx.page.locator("section.panel").filter({ has: ctx.page.getByRole("heading", { name: "期間收入認列", exact: true }) });
+      const runLookup = revSection.getByLabel("認列批次 ID");
+      await runLookup.waitFor({ state: "visible" });
+      await runLookup.fill(postedRun.id);
+      ctx.interact("fill", "認列批次 ID", postedRun.id);
       const runDetail = await observeJson(
         ctx,
         `/api/v1/finance/revenue-runs/${postedRun.id}`,
-        () => runBtn.click(),
+        () => revSection.getByRole("button", { name: "查詢", exact: true }).click(),
       );
-      ctx.interact("click", "開啟已過帳認列批次");
-      await waitTextInMain(ctx, "uc15_revenue_run_posted", `批次 ${postedRun.id}`);
+      ctx.interact("click", "查詢已過帳認列批次", postedRun.id);
+      assert.equal(runDetail?.id, postedRun.id, "UC-15.recovered revenue run detail ID mismatch");
+      assert.equal(runDetail?.state, "posted", `UC-15.recovered expected posted revenue run, got ${runDetail?.state}`);
+      assert.ok(Number.isSafeInteger(runDetail?.version) && runDetail.version > 0, `UC-15.recovered invalid revenue run version: ${runDetail?.version}`);
+      assert.ok(/^[0-9a-f]{64}$/.test(String(runDetail?.calculation_manifest_sha256 ?? "")), "UC-15.recovered missing/invalid calculation_manifest_sha256");
+      await textEq(
+        ctx,
+        "uc15_revenue_run_posted",
+        revSection.getByRole("heading", { name: `批次 ${postedRun.id}`, exact: true }),
+        `批次 ${postedRun.id}`,
+      );
+      await textEq(
+        ctx,
+        "uc15_revenue_run_manifest_sha",
+        revSection.locator("code").first(),
+        runDetail.calculation_manifest_sha256,
+      );
 
-      // 2) Check period close & accounting export (結帳)
+      // 2) Check exact linked period close & balanced accounting export (結帳)
       const [closes, exportsList] = await Promise.all([
         ctx.page.waitForResponse(matchAuth("/api/v1/finance/period-closes")).then(r => r.json()),
         ctx.page.waitForResponse(matchAuth("/api/v1/finance/accounting-exports")).then(r => r.json()),
         ctx.visit("finance-operator", "/finance/close"),
       ]);
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "uc15_period_close_visible", ctx.page.locator("#main"), "月結就緒");
-      const firstExport = (exportsList?.items || [])[0] ?? null;
-      let exportDetail = null;
-      if (firstExport?.id) {
-        const expLookup = ctx.page.getByLabel("會計匯出 ID");
-        await expLookup.fill(firstExport.id);
-        exportDetail = await observeJson(
-          ctx,
-          `/api/v1/finance/accounting-exports/${firstExport.id}`,
-          () => expLookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click(),
-        );
-        ctx.interact("click", "查詢會計匯出回執");
-        await textIncludes(ctx, "uc15_accounting_export_balanced", ctx.page.locator("#main"), firstExport.id);
-      }
+      const { periodClose, exportSummary } = selectPeriodCloseForRun(closes?.items || [], postedRun, exportsList?.items || []);
+      const closePanel = ctx.page.locator("section.panel").filter({ has: ctx.page.getByRole("heading", { name: "月結就緒", exact: true }) });
+      const closeRow = closePanel.locator("tbody tr").filter({ hasText: `${periodClose.period_start} 至 ${periodClose.period_end}` }).first();
+      await closeRow.waitFor({ state: "visible" });
+      const closeRowText = normalizeText(await closeRow.innerText());
+      ctx.check(
+        "uc15_period_close_visible",
+        containsField(closeRowText, `${periodClose.period_start} 至 ${periodClose.period_end}`)
+          && containsField(closeRowText, postedRun.id)
+          && containsField(closeRowText, exportSummary.id),
+        `includes ${periodClose.period_start} 至 ${periodClose.period_end}`,
+        closeRowText,
+        "dom",
+      );
+      const expPanel = ctx.page.locator("section.panel").filter({ has: ctx.page.getByRole("heading", { name: "會計匯出與外部回執", exact: true }) });
+      const expLookup = expPanel.getByLabel("會計匯出 ID");
+      await expLookup.waitFor({ state: "visible" });
+      await expLookup.fill(exportSummary.id);
+      ctx.interact("fill", "會計匯出 ID", exportSummary.id);
+      const exportDetail = await observeJson(
+        ctx,
+        `/api/v1/finance/accounting-exports/${exportSummary.id}`,
+        () => expPanel.getByRole("button", { name: "查詢", exact: true }).click(),
+      );
+      ctx.interact("click", "查詢會計匯出回執", exportSummary.id);
+      assert.equal(exportDetail?.id, exportSummary.id, "UC-15.recovered accounting export detail ID mismatch");
+      assert.ok(/^[0-9a-f]{64}$/.test(String(exportDetail?.export_sha256 ?? "")), "UC-15.recovered missing/invalid export_sha256");
+      const balancedTotals = formatBalancedTotals(exportDetail);
+      same(
+        ctx,
+        "uc15_accounting_export_id",
+        await readDlValue(expPanel, "匯出"),
+        `${exportDetail.id} · ${exportDetail.state} · ${exportDetail.entry_count} 筆`,
+        "dom",
+      );
+      same(
+        ctx,
+        "uc15_accounting_export_balanced",
+        await readDlValue(expPanel, "借貸合計"),
+        balancedTotals,
+        "dom",
+      );
+      await textEq(
+        ctx,
+        "uc15_accounting_export_sha",
+        expPanel.locator("dl code").first(),
+        exportDetail.export_sha256,
+      );
 
-      // 3) Check F21 metric detail (明細)
+      // 3) Check F21 metric detail (明細) and bind exact settlement_import_id
       const initial = await visitF21(ctx, "finance-operator", "/crm/funnel");
       await waitNotLoading(ctx.page);
       const { data: metricsData } = await applyKpiPeriod(ctx, initial, { captureBefore: false });
@@ -4562,12 +4676,18 @@ async function runUc15(ctx) {
       );
       ctx.interact("click", "下鑽對帳自動匹配率明細");
       await textIncludes(ctx, "uc15_f21_reconciliation_detail_visible", ctx.page.locator(".analytics-drill"), "對帳自動匹配率來源紀錄");
+      await textIncludes(ctx, "uc15_f21_settlement_source_visible", ctx.page.locator(".analytics-drill"), finance.settlement_import_id);
       await ctx.after();
       ctx.item.original_ids = {
         recognition_id: finance.recognition,
+        settlement_import_id: finance.settlement_import_id,
         revenue_run_id: postedRun.id,
         revenue_run_version: runDetail.version,
-        export_id: exportDetail?.id ?? firstExport?.id ?? null,
+        revenue_manifest_sha256: runDetail.calculation_manifest_sha256,
+        close_key: periodClose.close_key,
+        export_id: exportDetail.id,
+        export_sha256: exportDetail.export_sha256,
+        export_balanced_totals: balancedTotals,
         period_close_count: Array.isArray(closes?.items) ? closes.items.length : 0,
         period: finance.period,
         metric_version: metricsData?.metric_version ?? null,

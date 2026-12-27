@@ -1550,14 +1550,30 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/finance/revenue-runs/([^/]+)$", (200,), bind_id_key="revenue_run_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/period-closes$", (200,), role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/accounting-exports$", (200,), role="finance-operator"),
+        _rule("GET", r"^/api/v1/finance/accounting-exports/([^/]+)$", (200,), bind_id_key="export_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
         _rule("GET", r"^/api/v1/analytics/metrics/automatic_reconciliation_rate/records$", (200,), role="finance-operator"),
     ]
     contracts["UC-15.recovered"]["required_dom_checks"] = (
-        "uc15_revenue_run_posted", "uc15_period_close_visible", "uc15_f21_reconciliation_detail_visible",
+        "uc15_revenue_run_posted",
+        "uc15_revenue_run_manifest_sha",
+        "uc15_period_close_visible",
+        "uc15_accounting_export_id",
+        "uc15_accounting_export_balanced",
+        "uc15_accounting_export_sha",
+        "uc15_f21_reconciliation_detail_visible",
+        "uc15_f21_settlement_source_visible",
     )
     contracts["UC-15.recovered"]["required_original_id_keys"] = (
-        "recognition_id", "revenue_run_id", "revenue_run_version", "metric_version",
+        "recognition_id",
+        "settlement_import_id",
+        "revenue_run_id",
+        "revenue_run_version",
+        "revenue_manifest_sha256",
+        "export_id",
+        "export_sha256",
+        "export_balanced_totals",
+        "metric_version",
     )
 
     contracts["UC-16.entry"]["required_http"] = [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator")]
@@ -2750,6 +2766,64 @@ def _validate_item(
                 rows = [a for a in assertions if a["kind"] == "dom" and a["check"] == label]
                 require(len(rows) == 1 and rows[0]["actual"] == rows[0]["expected"] == target,
                         f"{item_id}: incorrect {label}")
+        if item_id == "UC-15.recovered":
+            def _one_dom(check_name: str) -> dict[str, object]:
+                rows = [a for a in assertions if a["kind"] == "dom" and a["check"] == check_name]
+                require(len(rows) == 1, f"UC-15.recovered: missing or ambiguous DOM check {check_name!r}")
+                return rows[0]
+
+            run_id = str(original_ids["revenue_run_id"])
+            manifest_sha = str(original_ids["revenue_manifest_sha256"])
+            exp_id = str(original_ids["export_id"])
+            exp_sha = str(original_ids["export_sha256"])
+            bal = str(original_ids["export_balanced_totals"])
+            settlement_id = str(original_ids["settlement_import_id"])
+            require(HEX64.fullmatch(manifest_sha) is not None, f"UC-15.recovered: invalid revenue_manifest_sha256: {manifest_sha!r}")
+            require(HEX64.fullmatch(exp_sha) is not None, f"UC-15.recovered: invalid export_sha256: {exp_sha!r}")
+
+            r_run = _one_dom("uc15_revenue_run_posted")
+            require(r_run["actual"] == r_run["expected"] == f"批次 {run_id}",
+                    f"UC-15.recovered: incorrect uc15_revenue_run_posted: {r_run!r}")
+            r_man = _one_dom("uc15_revenue_run_manifest_sha")
+            require(r_man["actual"] == r_man["expected"] == manifest_sha,
+                    f"UC-15.recovered: incorrect uc15_revenue_run_manifest_sha: {r_man!r}")
+            r_close = _one_dom("uc15_period_close_visible")
+            require(
+                isinstance(r_close["actual"], str)
+                and _contains_field(r_close["actual"], run_id)
+                and _contains_field(r_close["actual"], exp_id),
+                f"UC-15.recovered: uc15_period_close_visible must include both revenue_run_id and export_id: {r_close!r}",
+            )
+            r_exp_id = _one_dom("uc15_accounting_export_id")
+            require(
+                isinstance(r_exp_id["actual"], str)
+                and r_exp_id["actual"] == r_exp_id["expected"]
+                and r_exp_id["actual"].startswith(f"{exp_id} · "),
+                f"UC-15.recovered: incorrect uc15_accounting_export_id: {r_exp_id!r}",
+            )
+            r_bal = _one_dom("uc15_accounting_export_balanced")
+            require(
+                isinstance(r_bal["actual"], str) and r_bal["actual"] == r_bal["expected"] == bal,
+                f"UC-15.recovered: incorrect uc15_accounting_export_balanced: {r_bal!r}",
+            )
+            bal_parts = bal.split(" ／ ")
+            require(len(bal_parts) == 2 and bal_parts[0] == bal_parts[1],
+                    f"UC-15.recovered: unbalanced accounting export totals: {bal!r}")
+            money_match = re.fullmatch(r"(\d+(?:\.\d+)?) ([A-Z]{3})", bal_parts[0])
+            require(money_match is not None, f"UC-15.recovered: invalid balanced total format: {bal!r}")
+            try:
+                bal_amount = Decimal(money_match.group(1))
+            except InvalidOperation as exc:
+                raise ValueError(f"UC-15.recovered: invalid balanced total decimal: {bal!r}") from exc
+            require(bal_amount > 0, f"UC-15.recovered: balanced total must be positive: {bal!r}")
+            r_exp_sha = _one_dom("uc15_accounting_export_sha")
+            require(r_exp_sha["actual"] == r_exp_sha["expected"] == exp_sha,
+                    f"UC-15.recovered: incorrect uc15_accounting_export_sha: {r_exp_sha!r}")
+            r_settle = _one_dom("uc15_f21_settlement_source_visible")
+            require(
+                isinstance(r_settle["actual"], str) and _contains_field(r_settle["actual"], settlement_id),
+                f"UC-15.recovered: uc15_f21_settlement_source_visible must include settlement_import_id: {r_settle!r}",
+            )
         if item_id in {"UC-15.normal", "X10", "flow-sales", "flow-control"}:
             _validate_visible_fields(item_id, original_ids, assertions)
         if item_id == "X10":
