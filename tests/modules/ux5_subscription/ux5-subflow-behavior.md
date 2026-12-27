@@ -2050,3 +2050,28 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -c 'impo
 | operational_acceptance_sha、ux_v5_acceptance_report | §11.34–35 | 均待驗 | 尚無正式候選、完整 CI、PG16 與 1440×900 瀏覽器驗收 |
 
 各 pytest 行程均有一項 TestClient 的 httpx 棄用警告，無略過。此輪僅新增驗證紀錄，未變更產品、契約或 migration。
+
+### 11.37 UC-04-D 舊退款已拒絕，後續終止仍須評估
+
+基準 51b58b79b9c7b0a326f144cfd6c8401a86ee73df，修正 babaf9d8185a97e7605a15427023bead59df3466。S04.1、S04.3 共用的進度查詢原先取同租戶、同契約最新退款。若前次帳務爭議已拒絕，後續終止要求評估退款，舊案號與 rejected 會使 _waiting_on 判為無待辦。
+
+- apps/api/src/modules/subscriptions/service.py 的 _refund 依 M02 驗證通知後保存的 termination_requested_at 和 M14 Refund.updated_at 排除通知前已確認、已調帳或已拒絕的退款。尚未結案及同時點紀錄仍可查。沒有適用案件時沿用原評估旗標。這是時間界線，M14 未提供逐筆通知關聯鍵，無法區分通知後同契約多筆退款的用途。未變更 API、事件、migration 或財務寫入。
+- tests/modules/ux5_subscription/test_ux5_subflow_behavior.py 透過正式申辦、收款、退款預覽與核決、終止及查詢路由，驗證舊案不變、終止已生效、新評估仍待辦且無舊案號。合成身分與行程內 TestClient，另一例沿用合成退款商逾時及回執。
+
+```bash
+s=babaf9d8185a97e7605a15427023bead59df3466
+f=tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+run_subscription_cases() {
+  PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short "$f" -k "$1"
+}
+# 舊版重現可在基準 archive 置入 git show "$s:$f" 的測試檔
+run_subscription_cases prior_rejected_refund
+run_subscription_cases uc04_d_e02
+run_subscription_cases 'refund or termination or uc04_d_n01'
+tree=$(git merge-tree --write-tree "$s" b922c77ee17be4fad2eca39dbaf1cd60c9a6e480)
+d=$(mktemp -d)
+git archive "$tree" | tar -xC "$d"
+(cd "$d" && run_subscription_cases uc04_d_e02)
+```
+
+Python 3.12.3。修前先加案例，prior_rejected_refund 一敗 91 未選，退出 1，實得 rejected 和舊 UUID，預期 review_pending 和空案號。修正並補同角色舊案前後比較後，uc04_d_e02 兩過 90 未選，擴大範圍 16 過 76 未選。dev 合成樹 301741abb153c36191aa4e694683ef8a0d14ba13 兩過 90 未選。三次退出 0，均無略過，各有一項 httpx 棄用警告。未含 #665。§11.34–36 跨卡補丁與 G14 仍待接回。operational_acceptance_sha、ux_v5_acceptance_report 待正式候選的完整 CI、PG16、Windows 與 1440×900 瀏覽器驗收。
