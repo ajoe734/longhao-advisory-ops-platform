@@ -1,0 +1,1582 @@
+"""Offline negative and strict 390-item reconciliation tests for tools/ux4-uat-remaining-windows/run_operations.py."""
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+import os
+from zipfile import ZipFile
+import io
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import run_operations as ro  # noqa: E402
+
+RUNNER_SHA = "b" * 40
+RUN_ID = "00000000-0000-4000-8000-000000000099"
+FAKE_PNG = (
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\xa0\0\0\x03\x84"
+    + b"\x41" * 96
+    + b"\0\0\0\0IEND\xaeB\x60\x82"
+)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _png_for(tag: str) -> bytes:
+    payload = tag.encode("utf-8").ljust(96, b"\x42")[:96]
+    return b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\xa0\0\0\x03\x84" + payload + b"\0\0\0\0IEND\xaeB\x60\x82"
+
+
+def _sample_path_for_regex(pattern: str) -> str:
+    s = pattern.lstrip("^").rstrip("$")
+    s = s.replace(r"(?:/.*)?", "")
+    s = re.sub(r"\(\?:/[^)]*\)\?", "", s)
+    s = re.sub(r"\(\?:([^|)]+)\|[^)]*\)", r"\1", s)
+    s = s.replace(".*", "replay")
+    s = s.replace(r"[^/]+", "00000000-0000-4000-8000-000000000001")
+    s = s.replace(r".+", "sample")
+    s = s.replace("(", "").replace(")", "")
+    return s
+
+
+def _sample_value_for_id_key(key: str) -> object:
+    sample_uuid = "00000000-0000-4000-8000-000000000001"
+    if key.endswith("_sha256"):
+        return "a" * 64
+    if key == "evaluation_version":
+        return "00000000-0000-4000-8000-0000000000e1"
+    if key == "period":
+        return {"start": "2026-12-25", "end": "2026-12-29", "timezone": "Asia/Taipei", "as_of": "2026-12-27T00:00:00Z"}
+    if key == "metric":
+        return "valid_delivery_rate"
+    if key in ("version", "before_staff_revision", "before_change_revision", "recuse_revision", "revised_revision", "approved_revision") or key.endswith("_version") or key.endswith("_version_number"):
+        return 1
+    if key in ("dates", "payment_ids", "catalog_ids", "models", "sales_s01"):
+        return [sample_uuid]
+    if key == "recipient_count":
+        return 2
+    if key in ("v1_mature_denominator", "v2_mature_denominator", "mature_cohort_denominator", "upgrade_denominator", "renewal_denominator"):
+        return 10
+    if key == "reversal_amount":
+        return -100
+    if key == "service_contribution":
+        return 1000.0
+    if key == "member_b_delivery":
+        return "00000000-0000-4000-8000-000000000002"
+    if key == "commission_entry_id":
+        return "00000000-0000-4000-8000-000000000003"
+    if key == "cross_tenant_identity":
+        return "tenant-2"
+    return sample_uuid
+
+
+def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
+    parts = dotted_key.split(".")
+    cur: dict[str, object] = obj
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
+    if chk in ro.COUNT_ZERO_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 0, "actual": 0}
+    if chk in ro.COUNT_ONE_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 1, "actual": 1}
+    if chk in ro.BOOL_TRUE_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": True, "actual": True}
+    if chk in ro.BOOL_FALSE_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": False, "actual": False}
+    if item_id == "midnight" and chk in ("midnight:before:total", "midnight:after:total", "midnight:midnight:total"):
+        val = {"midnight:before:total": 1200, "midnight:after:total": 108000, "midnight:midnight:total": 109200}[chk]
+        return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+    if ro.POSITIVE_NUMERIC_RE.fullmatch(chk):
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 1200, "actual": 1200}
+    if ro.MIDNIGHT_COUNT_RE.fullmatch(chk) or ro.REVENUE_JOURNALS_RE.fullmatch(chk):
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 1, "actual": 1}
+    if chk == "f05_source_download_sha256":
+        dl_sha = str(original_ids["source_download_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "64-hex sha256 and bytes > 0", "actual": {"sha256": dl_sha, "bytes": 64}}
+    if chk in ro.HASH_ROUTE_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "#/crm/funnel", "actual": "#/crm/funnel"}
+    if item_id == "UC-15.normal":
+        value = chk.rsplit("_", 1)[1] + " TWD"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
+    if item_id == "UC-15.entry":
+        needle = str(original_ids["contract_id"]) if chk == "uc15_contract_link_visible" else "effective"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": f"ok {needle}"}
+    if item_id == "UC-16.normal" and chk == "uc16_approved_state":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 已核准，待送出", "actual": "目前進度 已核准，待送出"}
+    if item_id == "UC-16.exception" and chk == "uc16_timeout_unknown":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 外部結果未知，待查原單", "actual": "目前進度 外部結果未知，待查原單"}
+    if item_id == "UC-16.return" and chk == "uc16_same_lookup_key_after_handoff":
+        lk = str(original_ids["lookup_key_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": lk, "actual": lk}
+    if item_id == "UC-16.recovered" and chk in ("uc16_journal_visible", "uc16_receipt_visible"):
+        needle = str(original_ids["journal_id"] if chk == "uc16_journal_visible" else (original_ids.get("receipt_id") or original_ids["journal_id"]))
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": f"ok {needle}"}
+    if item_id == "UC-17.entry" and chk == "uc17_case_links_payment":
+        pid = str(original_ids["payment_id"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pid}", "actual": pid}
+    if item_id == "UC-18.return" and chk in ("uc18_returned_state", "uc18_v2_visible", "uc18_v2_submitted"):
+        if chk == "uc18_v2_visible":
+            return {"check": chk, "kind": "dom", "passed": True, "expected": "token v2", "actual": "v2"}
+        needle = {"uc18_returned_state": "退回補正", "uc18_v2_submitted": "待法遵覆核"}[chk]
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": needle}
+    if item_id == "UC-19.recovered" and chk in ("uc19_independent_approved", "uc19_hr_sees_approved"):
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 已核准", "actual": "已核准"}
+    if item_id == "UC-20.normal" and chk == "uc20_evidence_pack_sha":
+        pack_sha = str(original_ids["evidence_pack_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"證據包 {pack_sha}"}
+    if item_id == "UC-20.return" and chk == "uc20_finding_returned":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 退回補正", "actual": "退回補正"}
+    if item_id == "UC-20.recovered" and chk == "uc20_board_report_sha":
+        report_sha = str(original_ids["report_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {report_sha}", "actual": f"報告 SHA-256 {report_sha}"}
+    if item_id == "UC-21.normal" and chk == "uc21_original_delivery_matches":
+        did = str(original_ids["unknown_delivery"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": did, "actual": did}
+    if item_id == "UC-21.return" and chk == "uc21_refund_id_preserved":
+        rid = str(original_ids["refund_id"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": rid, "actual": rid}
+    if item_id == "UC-21.recovered" and chk in ("uc21_recoverable_original_id", "uc21_recoverable_original_id_after"):
+        rid = str(original_ids["recoverable_delivery"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": rid, "actual": rid}
+    if item_id == "receipts" and chk in ("receipts_model_version", "receipts_bundle_sha", "receipts_model_delivery", "receipts_audit_pack_sha"):
+        key_map = {
+            "receipts_model_version": "report_version_id",
+            "receipts_bundle_sha": "bundle_manifest_sha256",
+            "receipts_model_delivery": "delivery_id",
+            "receipts_audit_pack_sha": "audit_pack_sha256",
+        }
+        needle = str(original_ids[key_map[chk]])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": f"ok {needle}"}
+    if item_id == "flow-control" and chk == "flow_control_audit_pack_sha":
+        pack_sha = str(original_ids["evidence_pack_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"pack {pack_sha}"}
+    if item_id == "flow-control" and chk in ("flow_control_commission_reversal_visible", "flow_control_commission_run_visible"):
+        run, entry = original_ids["commission_run_id"], original_ids["commission_entry_id"]
+        key = run if "run_visible" in chk else entry
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {key}", "actual": f"{run} {entry}"}
+    if item_id == "flow-control" and chk == "flow_control_commission_recipient_visible":
+        recipient = original_ids["commission_recipient_id"]
+        return {"check": chk, "kind": "dom", "passed": True, "expected": recipient, "actual": recipient}
+    if item_id == "flow-control" and chk == "flow_control_commission_reversal_amount_visible":
+        value = f"{original_ids['adjustment_id']} · approved · -100.00 TWD"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
+    if item_id == "UC-15.return" and chk in {"uc15_returned_evidence", "uc15_returned_recorded"}:
+        value = f"覆核證據 {original_ids['review_evidence_id']}" if chk == "uc15_returned_evidence" else "狀態 investigating"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
+    if item_id == "X10" and chk == "x10_v2_approved_visible":
+        rv = str(original_ids["rule_version"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"{rv} · 已核准 or {rv} · 生效中", "actual": f"{rv} · 已核准"}
+    if item_id == "X10" and chk in ("x10_v1_mature_denominator_visible", "x10_v2_mature_denominator_visible"):
+        version = "v1" if "v1" in chk else "v2"
+        value = f"o・{version}・m · 100／10"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
+    sales = {
+        "sales_mature_cohort_visible": "100／10",
+        "sales_upgrade_denominator_visible": "分母：升級 10 · 觀測 11 · 待結果 2",
+        "sales_renewal_denominator_visible": "分母：續約 10 · 觀測 11 · 待結果 2",
+        "sales_contribution_visible": "1,000",
+    }
+    if item_id == "flow-sales" and chk in sales:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": sales[chk], "actual": sales[chk]}
+    if item_id == "X7" and chk == "x7_member_b_still_readable":
+        bid = str(original_ids["member_b_delivery"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {bid}", "actual": f"detail {bid}"}
+    if item_id == "X9" and chk == "x9_cross_tenant_not_found":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "找不到 or 不存在 or 無權限", "actual": "找不到案件"}
+    return {"check": chk, "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"}
+
+
+def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, status: str = "passed") -> dict[str, object]:
+    contract = ro.ITEM_CONTRACTS[item_id]
+    b_name = f"{item_id}-before.png"
+    a_name = f"{item_id}-after.png"
+    b_png = _png_for(item_id + "-B")
+    a_png = _png_for(item_id + "-A")
+    images[b_name] = _sha(b_png)
+    images[a_name] = _sha(a_png)
+    if folder is not None:
+        (folder / b_name).write_bytes(b_png)
+        (folder / a_name).write_bytes(a_png)
+
+    dom_checks = list(contract.get("required_dom_checks", ())) or ["dom_snapshot_visible"]  # type: ignore[arg-type]
+    original_ids: dict[str, object] = {"id": "00000000-0000-4000-8000-000000000001", "version": 1}
+    for req_key in contract.get("required_original_id_keys", ()):  # type: ignore[union-attr]
+        original_ids[str(req_key)] = _sample_value_for_id_key(str(req_key))
+
+    # Apply realistic R5 version increments & distinct entity IDs per scenario
+    if item_id in ("UC-16.normal", "UC-16.exception"):
+        original_ids.update(before_version=1, refund_version=2)
+    elif item_id == "UC-16.return":
+        original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
+    elif item_id == "UC-17.normal":
+        original_ids.update(before_version=1, aml_version=2)
+    elif item_id in ("UC-17.return", "UC-17.recovered"):
+        original_ids.update(before_version=1, after_escalate_version=2, case_version=3)
+    elif item_id == "UC-18.return":
+        original_ids.update(
+            before_version=1, after_return_version=2, after_revise_version=3,
+            material_version=4, revised_revision=2, revised_revision_sha256="b" * 64,
+        )
+    elif item_id == "UC-18.normal":
+        original_ids.update(
+            before_version=1, after_approve_version=2, material_version=3,
+            approved_revision=2, approved_revision_sha256="c" * 64,
+        )
+    elif item_id == "UC-19.normal":
+        original_ids.update(period="2026-12", before_staff_revision=1, change_version=1)
+    elif item_id == "UC-19.return":
+        original_ids.update(before_work_version=1, recuse_revision=2, work_version=3)
+    elif item_id == "UC-19.recovered":
+        original_ids.update(before_change_revision=1, change_version=2)
+    elif item_id == "UC-20.normal":
+        original_ids.update(before_version=1, after_workpaper_version=2, version=3)
+    elif item_id in ("UC-20.exception", "UC-20.return"):
+        original_ids.update(before_version=1, version=2)
+    elif item_id == "UC-20.recovered":
+        original_ids.update(before_version=1, after_remediation_version=2, after_review_version=3, version=4)
+    elif item_id in ("UC-21.exception", "UC-21.recovered"):
+        original_ids.update(before_version=1, recovery_version=2)
+    elif item_id == "F10":
+        original_ids.update(before_version=1, application_version=2)
+    elif item_id == "F14":
+        original_ids.update(before_version=1, case_version=2)
+    elif item_id == "keyboard":
+        original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
+    elif item_id == "handoff":
+        original_ids.update(stale_before_version=1, stale_recovery_id="00000000-0000-4000-8000-000000000041")
+    elif item_id == "X5":
+        original_ids.update(
+            v1_version_id="00000000-0000-4000-8000-000000000011",
+            v2_version_id="00000000-0000-4000-8000-000000000012",
+            v1_version_number=1, v2_version_number=2,
+        )
+    elif item_id == "receipts":
+        original_ids.update(recomputed_pack_sha256=original_ids["audit_pack_sha256"])
+
+    http_responses: list[dict[str, object]] = []
+    for rule in contract["required_http"]:  # type: ignore[union-attr]
+        sample_path = _sample_path_for_regex(str(rule["path_desc"])).replace("(", "").replace(")", "")
+        bind_keys = rule.get("bind_id_keys")
+        if bind_keys:
+            keys_iter = iter(bind_keys)  # type: ignore[arg-type]
+            sample_path = re.sub(
+                r"00000000-0000-4000-8000-000000000001",
+                lambda _m: str(original_ids[str(next(keys_iter))]),
+                sample_path,
+                count=len(bind_keys),  # type: ignore[arg-type]
+            )
+        else:
+            bind_key = rule.get("bind_id_key")
+            if bind_key and bind_key in original_ids:
+                sample_path = sample_path.replace("00000000-0000-4000-8000-000000000001", str(original_ids[str(bind_key)]), 1)
+        entry: dict[str, object] = {
+            "method": rule["method"],
+            "path": sample_path,
+            "status": rule["statuses"][0],
+        }
+        if rule["expected"]:
+            entry["expected"] = True
+        if_match_key = rule.get("if_match_from_id_key")
+        if if_match_key:
+            entry["if_match"] = f'"{original_ids[str(if_match_key)]}"'
+        elif rule["if_match"]:
+            entry["if_match"] = '"1"'
+        if rule.get("role"):
+            entry["role"] = rule["role"]
+        elif rule.get("role_from_id_key"):
+            entry["role"] = str(original_ids[str(rule["role_from_id_key"])])
+        req_body: dict[str, object] = {}
+        if rule.get("body_fields"):
+            req_body.update(dict(rule["body_fields"]))  # type: ignore[arg-type]
+        if rule.get("body_id_keys"):
+            for bkey, id_key in rule["body_id_keys"].items():  # type: ignore[union-attr]
+                _set_nested(req_body, str(bkey), original_ids[str(id_key)])
+        if item_id == "UC-19.normal" and rule["method"] == "POST":
+            _set_nested(req_body, "details.instruments", ["TWSE:2330"])
+            req_body["evidence_id"] = "00000000-0000-4000-8000-000000000099"
+        if item_id == "X10" and req_body:
+            req_body["number"] = 2
+        if req_body:
+            entry["request_body"] = req_body
+        http_responses.append(entry)
+
+    if item_id == "UC-15.return":
+        original_ids["reconciliation_version"] = 2
+        http_responses[1]["request_body"] = {"decision": "reject", "evidence_asset_id": original_ids["review_evidence_id"]}
+        http_responses.append(dict(http_responses[0]))
+
+    if item_id == "flow-control":
+        original_ids.update(commission_recipient_id="person-1", reversal_currency="TWD")
+    if item_id == "flow-sales":
+        original_ids.update(upgrade_label="升級", renewal_label="續約")
+    if item_id == "X10":
+        original_ids.update(rule_version="v2", baseline_rule_version="v1")
+    assertions = [_sample_assertion(item_id, chk, original_ids) for chk in dom_checks]
+    roles_used = sorted(contract["required_roles"])  # type: ignore[arg-type]
+    if item_id == "X9":
+        roles_used.append(str(original_ids["cross_tenant_identity"]))
+
+    item: dict[str, object] = {
+        "id": item_id,
+        "frame": contract["frame"],
+        "role": contract["role"],
+        "roles_used": roles_used,
+        "action": "synthetic action",
+        "expected": "synthetic expected",
+        "start_ref": contract["start_ref"],
+        "status": status,
+        "ui_interactions": [{"type": "click", "target": "套用"}],
+        "assertions": assertions,
+        "http_responses": http_responses,
+        "original_ids": original_ids,
+        "screenshots": {
+            "before": {"file": b_name, "sha256": images[b_name]},
+            "after": {"file": a_name, "sha256": images[a_name]},
+            "failure": None,
+            "extra": [],
+        },
+        "not_run_reason": None,
+        "missing_prerequisites": [],
+        "first_failure_assertion": None,
+        "defect_classification": None,
+        "product_card": None,
+        "product_file": None,
+        "dev_fix_commit": None,
+    }
+    if status == "failed":
+        item["first_failure_assertion"] = "missing expected DOM text"
+        item["defect_classification"] = "product"
+        item["product_card"] = "UX5-TEST"
+    elif status == "not_run":
+        item["not_run_reason"] = "missing prerequisite"
+        item["missing_prerequisites"] = ["synthetic fixture precondition"]
+    return item
+
+
+def _build_bundle(
+    folder: Path,
+    scope: str = "interactions",
+    mutator=None,
+    *,
+    run_id: str = RUN_ID,
+    runner_sha: str = RUNNER_SHA,
+) -> tuple[dict[str, object], dict[str, object], str]:
+    images: dict[str, str] = {}
+    ids = ro.SCOPES[scope]
+    items = [_make_item(item_id, images, folder) for item_id in ids]
+    ops: dict[str, object] = {
+        "schema": ro.SCHEMA,
+        "run_id": run_id,
+        "origin": "http://127.0.0.1:45678",
+        "platform": "win32",
+        "channel": "msedge",
+        "edge": "159.0.4402.55",
+        "viewport": [1440, 900],
+        "ready": {"environment": "test", "provider_mode": "synthetic", "loaded_modules": 14},
+        "product_sha": ro.EXPECTED_PRODUCT_SHA,
+        "target": ro.EXPECTED_PRODUCT_SHA,
+        "tool_sha": ro.EXPECTED_TOOL_SHA,
+        "runner_sha": runner_sha,
+        "uat_pr": ro.EXPECTED_UAT_PR,
+        "scope": scope,
+        "records_sha256": "a" * 64,
+        "outcome": "finished",
+        "images": images,
+        "items": items,
+    }
+    receipt: dict[str, object] = {
+        "schema": ro.SCHEMA,
+        "run_id": run_id,
+        "uat_pr": ro.EXPECTED_UAT_PR,
+        "product_sha": ro.EXPECTED_PRODUCT_SHA,
+        "target": ro.EXPECTED_PRODUCT_SHA,
+        "tool_sha": ro.EXPECTED_TOOL_SHA,
+        "runner_sha": runner_sha,
+        "scope": scope,
+        "expected_ids": list(ids),
+        "matrix_sha256": ro.COVERAGE_SHA256,
+        "coverage_sha256": ro.COVERAGE_SHA256,
+        "records_sha256": "a" * 64,
+        "operations_sha256": "",
+        "system": "Windows",
+        "windows": "10.0.26100",
+        "python": "3.12.10",
+        "node": "v24.24.0",
+        "edge": "159.0.4402.55",
+        "origin": "http://127.0.0.1:45678",
+        "started_utc": "2026-12-27T01:00:00+00:00",
+        "ended_utc": "2026-12-27T01:05:00+00:00",
+        "stage": "closed",
+        "commands": dict.fromkeys(ro.SETUP_COMMANDS, 0),
+        "summary": {
+            "total": len(ids),
+            "passed": len(ids),
+            "failed": 0,
+            "not_run": 0,
+            "prior_uc01_uc14_count": 70,
+            "remaining_manual_matrix_not_run": 89 - len(ids),
+            "remaining_prototype_nav_not_run": 231,
+        },
+        "item_statuses": dict.fromkeys(ids, "passed"),
+        "visual_review_required": True,
+        "acceptance": "pending",
+    }
+    if mutator is not None:
+        mutator(ops, receipt, folder)
+    ops_raw = json.dumps(ops, ensure_ascii=False, indent=2).encode("utf-8")
+    (folder / "operations.json").write_bytes(ops_raw)
+    if not receipt["operations_sha256"]:
+        receipt["operations_sha256"] = _sha(ops_raw)
+    receipt_raw = json.dumps(receipt, ensure_ascii=False, indent=2).encode("utf-8")
+    (folder / "operations-receipt.json").write_bytes(receipt_raw)
+    return ops, receipt, _sha(receipt_raw)
+
+
+def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runner_sha: str) -> str:
+    images: dict[str, str] = {}
+    items: list[dict[str, object]] = []
+    statuses: dict[str, str] = {}
+    for item_id in ids:
+        is_fail = item_id in ro.KNOWN_PRODUCT_FAILURES_AT_M
+        st = "failed" if is_fail else "passed"
+        statuses[item_id] = st
+        b_name, a_name = f"{item_id}-before.png", f"{item_id}-after.png"
+        b_png, a_png = _png_for(f"leg-{item_id}-B"), _png_for(f"leg-{item_id}-A")
+        images[b_name], images[a_name] = _sha(b_png), _sha(a_png)
+        (folder / b_name).write_bytes(b_png)
+        (folder / a_name).write_bytes(a_png)
+        items.append({
+            "id": item_id,
+            "frame": "F03",
+            "role": "cms-operator",
+            "roles_used": ["cms-operator"],
+            "action": "legacy action",
+            "expected": "legacy expected",
+            "start_ref": "standard.customer_id",
+            "status": st,
+            "ui_interactions": [{"type": "click", "target": "ok"}],
+            "assertions": [{"check": "dom_ok", "passed": not is_fail, "expected": "ok", "actual": "ok" if not is_fail else "fail"}],
+            "http_responses": [{"method": "GET", "path": "/api/v1/customers", "status": 200}],
+            "original_ids": {"id": "00000000-0000-4000-8000-000000000001", "version": 1},
+            "screenshots": {
+                "before": {"file": b_name, "sha256": images[b_name]},
+                "after": {"file": a_name, "sha256": images[a_name]},
+                "failure": None,
+                "extra": [],
+            },
+            "not_run_reason": None,
+            "missing_prerequisites": [],
+            "first_failure_assertion": "known M failure" if is_fail else None,
+            "defect_classification": "product" if is_fail else None,
+            "product_card": "UX5-TEST" if is_fail else None,
+            "product_file": None,
+            "dev_fix_commit": None,
+        })
+    failed_count = sum(1 for s in statuses.values() if s == "failed")
+    ops = {
+        "schema": ro.LEGACY_OPERATIONS_SCHEMA,
+        "origin": "http://127.0.0.1:45679",
+        "platform": "win32",
+        "channel": "msedge",
+        "edge": "159.0.4402.55",
+        "viewport": [1440, 900],
+        "ready": {"environment": "test", "provider_mode": "synthetic", "loaded_modules": 14},
+        "product_sha": ro.EXPECTED_PRODUCT_SHA,
+        "tool_sha": ro.EXPECTED_TOOL_SHA,
+        "runner_sha": runner_sha,
+        "uat_pr": ro.EXPECTED_UAT_PR,
+        "scope": scope,
+        "records_sha256": "e" * 64,
+        "outcome": "finished",
+        "images": images,
+        "items": items,
+    }
+    ops_raw = json.dumps(ops, ensure_ascii=False, indent=2).encode("utf-8")
+    (folder / "operations.json").write_bytes(ops_raw)
+    commands = dict.fromkeys(ro.SETUP_COMMANDS, 0)
+    commands["browser"] = 1 if failed_count else 0
+    receipt = {
+        "schema": ro.LEGACY_OPERATIONS_SCHEMA,
+        "uat_pr": ro.EXPECTED_UAT_PR,
+        "product_sha": ro.EXPECTED_PRODUCT_SHA,
+        "tool_sha": ro.EXPECTED_TOOL_SHA,
+        "runner_sha": runner_sha,
+        "scope": scope,
+        "expected_ids": list(ids),
+        "matrix_sha256": ro.COVERAGE_SHA256,
+        "records_sha256": "e" * 64,
+        "operations_sha256": _sha(ops_raw),
+        "system": "Windows",
+        "windows": "10.0.26100",
+        "python": "3.12.10",
+        "node": "v24.24.0",
+        "edge": "159.0.4402.55",
+        "origin": "http://127.0.0.1:45679",
+        "started_utc": "2026-12-26T01:00:00+00:00",
+        "ended_utc": "2026-12-26T01:05:00+00:00",
+        "stage": "closed",
+        "commands": commands,
+        "summary": {
+            "total": len(ids),
+            "passed": len(ids) - failed_count,
+            "failed": failed_count,
+            "not_run": 0,
+            "remaining_manual_matrix_not_run": 159 - len(ids),
+            "remaining_prototype_nav_not_run": 231,
+        },
+        "item_statuses": statuses,
+        "visual_review_required": True,
+        "acceptance": "pending",
+    }
+    receipt_raw = json.dumps(receipt, ensure_ascii=False, indent=2).encode("utf-8")
+    (folder / "operations-receipt.json").write_bytes(receipt_raw)
+    return _sha(receipt_raw)
+
+
+def _write_simple_batch(path: Path, schema: str, scope: str, statuses: dict[str, str]) -> Path:
+    doc = {
+        "schema": schema,
+        "product_sha": ro.EXPECTED_PRODUCT_SHA,
+        "target": ro.EXPECTED_PRODUCT_SHA,
+        "tool_sha": ro.EXPECTED_TOOL_SHA,
+        "runner_sha": RUNNER_SHA,
+        "uat_pr": ro.EXPECTED_UAT_PR,
+        "scope": scope,
+        "item_statuses": statuses,
+        "visual_review_required": True,
+        "acceptance": "pending",
+    }
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+class RemainingReceiptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="ux4-rem-test-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_r4_js_fields_round_trip(self) -> None:
+        # Feed FULL dispatchItem collector outputs (roles_used, http_responses,
+        # ui_interactions, assertions, original_ids) straight into Python _validate_item.
+        # Only minimal synthetic PNG hash stubs are registered in images.
+        export_file = self.tmp / "r4-dispatch-items.jsonl"
+        proc = subprocess.run(
+            ["node", "--test", "--test-reporter=tap", "--test-name-pattern=R3 formal caller tests:", "test_operations.mjs"],
+            cwd=HERE, capture_output=True, encoding="utf-8",
+            env={**os.environ, "UX4_R4_FIELDS": "1", "UX4_R4_EXPORT_FILE": str(export_file)},
+        )
+        self.assertTrue(export_file.is_file(), proc.stdout + proc.stderr)
+        emitted = [json.loads(line) for line in export_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([f["id"] for f in emitted], ["X9", "UC-15.normal", "X10", "flow-sales", "flow-control"], proc.stderr)
+        for item in emitted:
+            item_id = item["id"]
+            images: dict[str, str] = {}
+            for slot in ("before", "after"):
+                ref = item["screenshots"][slot]
+                images[ref["file"]] = ref["sha256"]
+            with self.subTest(item=item_id):
+                self.assertEqual(ro._validate_item(item, {item_id}, images, None, {}), (item_id, "passed"))
+        self.assertEqual(proc.returncode, 0, "JS dispatcher counterexamples failed")
+
+    def test_r4_x9_x10_role_and_business_value_negatives(self) -> None:
+        # 1. X9 exact R4-1A & R4-1B repros + distinct response & not_run checks
+        def _run_x9(mutate, *, expect_error: str | None = None, status: str = "passed"):
+            images: dict[str, str] = {}
+            it = _make_item("X9", images, None, status=status)
+            mutate(it)
+            if expect_error is None:
+                self.assertEqual(ro._validate_item(it, {"X9"}, images, None, {}), ("X9", status))
+            else:
+                with self.assertRaisesRegex(ValueError, expect_error):
+                    ro._validate_item(it, {"X9"}, images, None, {})
+
+        _run_x9(lambda _it: None)
+        _run_x9(lambda it: it["roles_used"].remove("tenant-2"), expect_error="was not actually used in roles_used")
+        _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", "sales"), it["http_responses"].pop(), it["http_responses"][-1].__setitem__("status", 404)), expect_error="invalid cross_tenant_identity")
+        _run_x9(lambda it: (it["http_responses"].pop(), it["http_responses"][-1].__setitem__("status", 404)), expect_error="missing second-tenant")
+        _run_x9(lambda it: it["http_responses"][3].__setitem__("role", "marketing"), expect_error="unexpected/unapproved 4xx|missing sales 403/404")
+        _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", None), it["http_responses"].pop(), it["roles_used"].remove("tenant-2")), status="not_run")
+        _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", "sales"), it["http_responses"].pop(), it["roles_used"].remove("tenant-2")), expect_error="invalid cross_tenant_identity", status="not_run")
+
+        # tenant-2 must NOT be smuggled into non-X9 items
+        f01_images: dict[str, str] = {}
+        f01 = _make_item("F01", f01_images, None)
+        f01["roles_used"].append("tenant-2")
+        with self.assertRaisesRegex(ValueError, "invalid synthetic role"):
+            ro._validate_item(f01, {"F01"}, f01_images, None, {})
+
+        # 2. UC-15.entry R4-2A & role swap / DOM value checks
+        for label, mut, err in [
+            ("all_marketing", lambda it: [r.__setitem__("role", "marketing") for r in it["http_responses"]], "unexpected/unapproved 4xx|role=finance-operator"),
+            ("swapped_roles", lambda it: (it["http_responses"][1].__setitem__("role", "contract-operator"), it["http_responses"][2].__setitem__("role", "finance-operator")), "unexpected/unapproved 4xx|role=finance-operator"),
+            ("missing_contract_id_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "uc15_contract_link_visible").update(expected="0", actual="0"), "must verify"),
+            ("missing_effective_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "uc15_contract_operator_reads_effective").update(expected="0", actual="0"), "must verify"),
+        ]:
+            with self.subTest(case=f"uc15_entry_{label}"):
+                imgs: dict[str, str] = {}
+                it = _make_item("UC-15.entry", imgs, None)
+                mut(it)
+                with self.assertRaisesRegex(ValueError, err):
+                    ro._validate_item(it, {"UC-15.entry"}, imgs, None, {})
+
+        # 3. X10 full dual-control (draft -> simulate -> approve by sales-supervisor-2)
+        x10_cases = [
+            ("missing_draft", lambda it: it["http_responses"].pop(0), "missing sales-supervisor draft POST"),
+            ("missing_simulate", lambda it: it["http_responses"].pop(1), "missing ordered sales-supervisor simulate POST"),
+            ("missing_approve", lambda it: it["http_responses"].pop(2), "missing ordered sales-supervisor-2 approve POST"),
+            ("same_person_approve", lambda it: it["http_responses"][2].__setitem__("role", "sales-supervisor"), "missing ordered sales-supervisor-2 approve POST"),
+            ("wrong_role_approve", lambda it: it["http_responses"][2].__setitem__("role", "marketing"), "missing ordered sales-supervisor-2 approve POST"),
+            ("mismatched_number", lambda it: it["http_responses"][2]["request_body"].__setitem__("number", 3), "missing ordered sales-supervisor-2 approve POST"),
+            ("out_of_order_approve_before_sim", lambda it: it["http_responses"].__setitem__(slice(1, 3), [it["http_responses"][2], it["http_responses"][1]]), "missing ordered sales-supervisor-2 approve POST"),
+            ("bogus_v2_approved_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(expected="0", actual="0"), "must verify exact 'v2'"),
+        ]
+        for label, mut, err in x10_cases:
+            with self.subTest(case=f"x10_{label}"):
+                imgs: dict[str, str] = {}
+                it = _make_item("X10", imgs, None)
+                mut(it)
+                with self.assertRaisesRegex(ValueError, err):
+                    ro._validate_item(it, {"X10"}, imgs, None, {})
+
+        # 4. Cross-UC role, action & business-value regressions
+        uc_cases = [
+            ("UC-16.normal", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").__setitem__("role", "finance-operator"), "role=finance-checker"),
+            ("UC-16.normal", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST")["request_body"].__setitem__("decision", "reject"), "body_fields"),
+            ("UC-16.exception", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").__setitem__("role", "finance-operator"), "role=refund-service"),
+            ("UC-16.return", lambda it: next(a for a in it["assertions"] if a["check"] == "uc16_same_lookup_key_after_handoff").update(expected="0", actual="0"), "must equal"),
+            ("UC-17.return", lambda it: next(r for r in it["http_responses"] if r["path"].endswith("/decision")).__setitem__("role", "aml-officer"), "role=aml-supervisor"),
+            ("UC-17.return", lambda it: next(r for r in it["http_responses"] if r["path"].endswith("/decision"))["request_body"].__setitem__("decision", "approve"), "body_fields"),
+            ("UC-18.return", lambda it: next(r for r in it["http_responses"] if r["path"].endswith("/decisions"))["request_body"].__setitem__("decision", "approve"), "body_fields"),
+            ("UC-19.recovered", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").__setitem__("role", "hr-supervisor"), "role=compliance-supervisor"),
+            ("UC-20.normal", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_evidence_pack_sha").update(expected="includes SHA-256", actual="SHA-256"), "must verify"),
+            ("UC-20.recovered", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_board_report_sha").update(expected="includes 報告 SHA-256", actual="報告 SHA-256"), "must verify"),
+            ("midnight", lambda it: next(a for a in it["assertions"] if a["check"] == "midnight:midnight:total").update(expected=999, actual=999), "must equal midnight total"),
+        ]
+        for iid, mut, err in uc_cases:
+            with self.subTest(case=f"{iid}_{err}"):
+                imgs: dict[str, str] = {}
+                it = _make_item(iid, imgs, None)
+                mut(it)
+                with self.assertRaisesRegex(ValueError, err):
+                    ro._validate_item(it, {iid}, imgs, None, {})
+
+    def test_r4_field_mutations(self) -> None:
+        for item_id, check, wrong in [
+            ("X10", "x10_v1_mature_denominator_visible", "o・v2・m · 100／10"),
+            ("X10", "x10_v2_mature_denominator_visible", "o・v2・m · 100／100"),
+            ("flow-sales", "sales_mature_cohort_visible", "100／100"),
+            ("flow-sales", "sales_upgrade_denominator_visible", "分母：升級 100 · 觀測 11 · 待結果 2"),
+            ("flow-sales", "sales_renewal_denominator_visible", "分母：升級 10 · 觀測 11 · 待結果 2"),
+            ("flow-sales", "sales_contribution_visible", "10,000"),
+            ("flow-control", "flow_control_commission_run_visible", "wrong-run"),
+            ("flow-control", "flow_control_commission_recipient_visible", "wrong-person"),
+            ("flow-control", "flow_control_commission_reversal_visible", "entry 00000000-0000-4000-8000-0000000000030"),
+            ("flow-control", "flow_control_commission_reversal_amount_visible",
+             "00000000-0000-4000-8000-000000000001 · approved · -100.00 USD"),
+            ("flow-control", "flow_control_commission_reversal_amount_visible",
+             "00000000-0000-4000-8000-000000000001 · approved · -100.00000000000000001 TWD"),
+        ]:
+            with self.subTest(check=check, wrong=wrong):
+                images = {}
+                item = _make_item(item_id, images, None)
+                ro._validate_item(item, {item_id}, images, None, {})
+                assertion = next(a for a in item["assertions"] if a["check"] == check)
+                assertion.update(expected=wrong, actual=wrong)
+                if check == "flow_control_commission_reversal_visible":
+                    assertion["expected"] = "includes " + item["original_ids"]["commission_entry_id"]
+                with self.assertRaises(ValueError):
+                    ro._validate_item(item, {item_id}, images, None, {})
+
+    def test_r4_grouped_counts_and_display_formats(self) -> None:
+        images = {}
+        item = _make_item("flow-sales", images, None)
+        item["original_ids"].update(upgrade_group="S01", upgrade_denominator=1234, service_contribution=-1000.25)
+        values = {
+            "sales_mature_cohort_visible": "12／10・樣本不足（至少 15）",
+            "sales_upgrade_denominator_visible": "S01 · 10% · 分母 1,234",
+            "sales_contribution_visible": "-1,000.25",
+        }
+        for a in item["assertions"]:
+            if a["check"] in values:
+                a.update(expected=values[a["check"]], actual=values[a["check"]])
+        ro._validate_item(item, {"flow-sales"}, images, None, {})
+        item["original_ids"]["upgrade_group"] = "S02"
+        with self.assertRaisesRegex(ValueError, "wrong upgrade denominator"):
+            ro._validate_item(item, {"flow-sales"}, images, None, {})
+
+    def test_r4_uc15_in_memory_copies(self) -> None:
+        label = "清算總額／費用／淨額 "
+        correct = label + "36000 TWD ／ 720 TWD ／ 35280 TWD"
+        path = os.environ.get("UX4_R4_OPERATIONS_ZIP")
+        if path:
+            raw = Path(path).read_bytes()
+            self.assertEqual(_sha(raw), "da0528f4c90b57bc9be496febd78b044a6e15485ee6f244fb2b3204cdc3e3629")
+            with ZipFile(io.BytesIO(raw)) as archive:
+                self.assertEqual(_sha(archive.read("evidence/operations-receipt.json")),
+                                 "e8bed4906e7313283ac060cd809673602e40eea851c20d62a6cc8cbb05ad8a18")
+                original = json.loads(archive.read("evidence/operations.json"))
+            runner = "a6b3a8ebec74b0d95537b202e8866f13a80a713a"
+        else:
+            original, _, _ = _build_bundle(self.tmp, "remaining-all")
+            runner = RUNNER_SHA
+            item = next(x for x in original["items"] if x["id"] == "UC-15.normal")
+            for a in item["assertions"]:
+                a.update(expected="includes " + a["check"].rsplit("_", 1)[1], actual="原付款 " + correct + " 清算附件及 SHA-256 " + "a" * 64)
+
+        def validate(doc):
+            return ro.validate_operations_data(
+                doc, expected_ids=ro.SCOPES["remaining-all"], candidate_sha=ro.EXPECTED_TOOL_SHA,
+                product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=ro.EXPECTED_UAT_PR, runner_sha=runner,
+            )["summary"]
+
+        if path:
+            # Historical R3 artifact 17936393794 has the pre-fix UC-16.exception
+            # role race, literal SHA-256 checks on UC-20, and R4/R5 missing DOM checks.
+            with self.assertRaisesRegex(ValueError, "UC-16.exception|UC-20|F01"):
+                validate(original)
+            item_ok = deepcopy(next(i for i in original["items"] if i["id"] == "UC-15.normal"))
+            # R5 also rejects the historical R3 trace_version == entity_id collision;
+            # confirm that, then normalize the version key to test UC-15 DOM mutations.
+            with self.assertRaisesRegex(ValueError, "cannot equal entity ID"):
+                ro._validate_item(item_ok, {"UC-15.normal"}, original["images"], None, {})
+            item_ok["original_ids"].pop("trace_version", None)
+            item_ok["original_ids"]["invoice_version"] = 1
+            self.assertEqual(ro._validate_item(item_ok, {"UC-15.normal"}, original["images"], None, {}), ("UC-15.normal", "passed"))
+            for case, value in [
+                ("self", "0"), ("tenfold", label + "360000 TWD ／ 7200 TWD ／ 352800 TWD"),
+                ("swapped", label + "35280 TWD ／ 36000 TWD ／ 720 TWD"), ("unlabelled", "36000 720 35280"),
+                ("currency", correct.replace("720 TWD", "720 USD")), ("duplicates", correct + " " + correct),
+                ("extra", correct + " ／ 25 TWD"), ("split", correct),
+            ]:
+                with self.subTest(case=case):
+                    row = deepcopy(item_ok)
+                    for a in row["assertions"]:
+                        if a["kind"] != "dom":
+                            continue
+                        self.assertIn(correct, a["actual"])
+                        if case == "self":
+                            a.update(expected=value, actual=value)
+                        elif case == "split":
+                            a["actual"] += " " + a["check"]
+                        else:
+                            a["actual"] = a["actual"].replace(correct, value)
+                    with self.assertRaisesRegex(ValueError, "UC-15.normal"):
+                        ro._validate_item(row, {"UC-15.normal"}, original["images"], None, {})
+        else:
+            result = validate(original)
+            for case, value in [
+                ("self", "0"), ("tenfold", label + "360000 TWD ／ 7200 TWD ／ 352800 TWD"),
+                ("swapped", label + "35280 TWD ／ 36000 TWD ／ 720 TWD"), ("unlabelled", "36000 720 35280"),
+                ("currency", correct.replace("720 TWD", "720 USD")), ("duplicates", correct + " " + correct),
+                ("extra", correct + " ／ 25 TWD"), ("split", correct),
+            ]:
+                with self.subTest(case=case):
+                    doc = deepcopy(original)
+                    row = next(i for i in doc["items"] if i["id"] == "UC-15.normal")
+                    for a in row["assertions"]:
+                        if a["kind"] != "dom":
+                            continue
+                        self.assertIn(correct, a["actual"])
+                        if case == "self":
+                            a.update(expected=value, actual=value)
+                        elif case == "split":
+                            a["actual"] += " " + a["check"]
+                        else:
+                            a["actual"] = a["actual"].replace(correct, value)
+                    with self.assertRaisesRegex(ValueError, "UC-15.normal"):
+                        validate(doc)
+            self.assertEqual(validate(original), result)
+
+    def test_valid_89_item_bundle_passes_strict_verify(self) -> None:
+        folder = self.tmp / "all89"
+        folder.mkdir()
+        _, _, digest = _build_bundle(folder, "remaining-all")
+        res = ro.verify_bundle(
+            folder,
+            digest,
+            candidate_sha=ro.EXPECTED_TOOL_SHA,
+            product_sha=ro.EXPECTED_PRODUCT_SHA,
+            uat_pr=ro.EXPECTED_UAT_PR,
+            scope="remaining-all",
+            runner_sha=RUNNER_SHA,
+        )
+        self.assertEqual(res["total"], 89)
+        self.assertEqual(res["passed"], 89)
+        self.assertTrue(res["browser_pass"])
+        self.assertFalse(res["integrity_only"])
+        self.assertEqual(res["acceptance"], "pending")
+
+    def test_r3_null_whitespace_types_4xx_allowlist_and_x7_binding(self) -> None:
+        # 1. Exact R3 Probe 1A (synthetic 89-item): all DOM except flow_control_audit_pack_sha set to null
+        f_null = self.tmp / "r3_null_dom"
+        f_null.mkdir()
+
+        def mut_null_dom(o, _r, _f):
+            for it in o["items"]:
+                for a in it["assertions"]:
+                    if a["kind"] == "dom" and a["check"] != "flow_control_audit_pack_sha":
+                        a["expected"] = None
+                        a["actual"] = None
+
+        _, _, d_null = _build_bundle(f_null, "remaining-all", mut_null_dom)
+        with self.assertRaisesRegex(ValueError, "has null expected"):
+            ro.verify_bundle(f_null, d_null, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+
+        # 2. Whitespace / empty string / type mismatch rejected; legitimate 0 and False preserved
+        type_cases = [
+            ("empty_dom_str", "screens", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "F01")["assertions"][0].update(expected="", actual=""), "empty/whitespace"),
+            ("whitespace_dom_str", "screens", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "F01")["assertions"][0].update(expected="   ", actual="   "), "empty/whitespace"),
+            ("int_on_string_dom_check", "screens", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "F01")["assertions"][0].update(expected=0, actual=0), "non-empty string"),
+            ("str_on_zero_count_check", "kpi", lambda o, _r, _f: next(a for a in o["items"][0]["assertions"] if a["check"] == "no metrics or records after denial").update(expected="0", actual="0"), "integer expected=0"),
+            ("true_on_false_bool_check", "cross", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "X5")["assertions"] if a["check"] == "x5_zero_publication_for_draft").update(expected=True, actual=True), "expected=False"),
+            ("duplicate_pack_sha_fallback", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["assertions"].append({"check": "flow_control_audit_pack_sha", "kind": "dom", "passed": True, "expected": "includes SHA-256", "actual": "SHA-256"}), "exact 64-hex evidence_pack_sha256"),
+            ("self_compare_commission_dom", "flows", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "flow-control")["assertions"] if a["check"] == "flow_control_commission_reversal_visible").update(expected="00000000-0000-4000-8000-000000000003", actual="00000000-0000-4000-8000-000000000003"), "not self-comparison"),
+            ("x9_dom_leaks_case_id", "cross", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "X9")["assertions"] if a["check"] == "x9_cross_tenant_not_found").update(expected="找不到", actual="找不到 00000000-0000-4000-8000-000000000001"), "leaked restricted aml_case_id"),
+            ("forged_403_on_keyboard_passed", "remaining-all", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "keyboard")["http_responses"].append({"method": "POST", "path": "/api/v1/finance/refunds", "status": 403, "expected": True}), "unapproved 4xx"),
+            (
+                "forged_403_on_keyboard_not_run",
+                "interactions",
+                lambda o, r, _f: (
+                    next(x for x in o["items"] if x["id"] == "keyboard").update(
+                        status="not_run",
+                        not_run_reason="missing fixture",
+                        missing_prerequisites=["fixture"],
+                        http_responses=[{"method": "POST", "path": "/api/v1/finance/refunds", "status": 403, "expected": True}],
+                    ),
+                    r["item_statuses"].__setitem__("keyboard", "not_run"),
+                    r["summary"].update(passed=4, not_run=1),
+                ),
+                "unapproved 4xx",
+            ),
+            (
+                "x7_wrong_action_and_missing_b_detail",
+                "remaining-all",
+                lambda o, _r, _f: (
+                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"][0].__setitem__("path", "/api/v1/deliveries/other/retry"),
+                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"][1].__setitem__("path", "/api/v1/deliveries/other"),
+                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"].pop(3),
+                ),
+                "unapproved 4xx|missing required HTTP contract POST",
+            ),
+            (
+                "x7_wrong_role_on_b_detail",
+                "cross",
+                lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X7")["http_responses"][3].__setitem__("role", "member-a"),
+                "role=member-b",
+            ),
+            (
+                "x7_same_a_and_b_delivery",
+                "cross",
+                lambda o, _r, _f: (
+                    next(x for x in o["items"] if x["id"] == "X7")["original_ids"].__setitem__("member_b_delivery", "00000000-0000-4000-8000-000000000001"),
+                    next(a for a in next(x for x in o["items"] if x["id"] == "X7")["assertions"] if a["check"] == "x7_member_b_still_readable").update(
+                        expected="includes 00000000-0000-4000-8000-000000000001",
+                        actual="detail 00000000-0000-4000-8000-000000000001",
+                    ),
+                ),
+                "must differ from model_delivery",
+            ),
+        ]
+        for name, scope, mutate, pattern in type_cases:
+            with self.subTest(name=name):
+                folder = self.tmp / name
+                folder.mkdir()
+                _, _, digest = _build_bundle(folder, scope, mutate)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope=scope)
+
+        # 3. Legitimate 0 and False and scenario-approved expected 4xx MUST remain accepted
+        f_ok = self.tmp / "r3_legit_zero_false_4xx"
+        f_ok.mkdir()
+
+        def mut_legit(o, _r, _f):
+            next(x for x in o["items"] if x["id"] == "flow-sales")["http_responses"].append({
+                "method": "GET",
+                "path": "/api/v1/crm/opportunities/00000000-0000-4000-8000-000000000001/source-case",
+                "status": 404,
+                "expected": True,
+            })
+
+        _, _, d_ok = _build_bundle(f_ok, "remaining-all", mut_legit)
+        res_ok = ro.verify_bundle(f_ok, d_ok, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+        self.assertEqual(res_ok["passed"], 89)
+        self.assertTrue(res_ok["browser_pass"])
+
+    def test_codex2_finding3_repro_and_contract_negatives_rejected(self) -> None:
+        # Exact Codex2 repro: 500 + wrong-role + http_status + matrix_sha256="c"*64
+        f_repro = self.tmp / "f3_repro"
+        f_repro.mkdir()
+
+        def mut_repro(o, r, _f):
+            r["matrix_sha256"] = "c" * 64
+            for it in o["items"]:
+                it["http_responses"] = [{"method": "GET", "path": "/api/v1/x", "status": 500}]
+                it["roles_used"] = ["wrong-role"]
+                it["assertions"] = [{"check": "http_status", "passed": True, "expected": 200, "actual": 200}]
+
+        _, _, d_repro = _build_bundle(f_repro, "remaining-all", mut_repro)
+        with self.assertRaisesRegex(ValueError, "matrix_sha256 mismatch"):
+            ro.verify_bundle(f_repro, d_repro, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+
+        # Individual contract negative cases
+        cases = [
+            ("wrong_matrix_sha", "interactions", lambda _o, r, _f: r.__setitem__("matrix_sha256", "c" * 64), "matrix_sha256 mismatch"),
+            ("http_500", "interactions", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 500}), "5xx HTTP response"),
+            ("http_503_even_expected", "interactions", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 503, "expected": True}), "5xx HTTP response"),
+            ("unknown_role", "interactions", lambda o, _r, _f: o["items"][0]["roles_used"].append("wrong-role"), "invalid synthetic role"),
+            ("missing_checker_role", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("roles_used", ["finance-operator"]), "missing required roles_used"),
+            ("http_status_only", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "http_status", "kind": "http", "passed": True, "expected": 200, "actual": 200}]), "visible DOM assertion"),
+            ("kind_http_only", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "dom_ok", "kind": "http", "passed": True, "expected": "ok", "actual": "ok"}]), "visible DOM assertion"),
+            ("missing_kind", "interactions", lambda o, _r, _f: o["items"][0]["assertions"][0].pop("kind"), "kind missing or invalid"),
+            ("response_json_as_dom", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "response_json", "kind": "dom", "passed": True, "expected": "OK", "actual": "OK"}]), "cannot claim kind='dom'"),
+            ("contradictory_expected_actual", "interactions", lambda o, _r, _f: o["items"][0]["assertions"][0].update(expected="OK", actual="ERROR"), "expected=True|inconsistent expected='OK' vs actual='ERROR'"),
+            ("missing_required_dom_check", "interactions", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "midnight")["assertions"].pop(0), "missing required visible DOM assertion"),
+            ("missing_required_oid_key", "interactions", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "midnight")["original_ids"].pop("approved_run_id"), "missing required original_ids key"),
+            ("negative_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "-1"), "invalid original version"),
+            ("zero_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "0"), "invalid original version"),
+            ("unrelated_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "unrelated"), "invalid original version"),
+            ("null_version", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", None), "invalid original version"),
+            ("bad_if_match_unrelated", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").__setitem__("if_match", "unrelated"), "if_match invalid"),
+            ("bad_if_match_neg", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").__setitem__("if_match", '"-1"'), "if_match invalid"),
+            ("bad_if_match_star", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").__setitem__("if_match", "*"), "if_match invalid"),
+            ("unrelated_write_entity_id", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").__setitem__("path", "/api/v1/finance/refunds/99999999-9999-4999-8999-999999999999/approval"), "bind_id_key=refund_id"),
+            ("missing_write_post", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/finance/refunds/1", "status": 200}]), "missing required HTTP contract"),
+            ("missing_if_match", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").pop("if_match"), "if_match=True"),
+            ("missing_expected_403", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.entry")["http_responses"].pop(1), "missing required HTTP contract GET"),
+            ("x7_single_get_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X7").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/deliveries", "status": 200}]), "missing required DOM|missing required visible DOM|missing required roles_used|missing required HTTP"),
+            ("x9_missing_404_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X9")["http_responses"].pop(4), "missing second-tenant|missing required HTTP contract GET"),
+            ("x8_missing_replay_post", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X8")["http_responses"].pop(1), "missing required HTTP contract POST"),
+            ("x1_single_recipient", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X1")["original_ids"].__setitem__("recipient_count", 1), "recipient_count >= 2"),
+            ("flow_control_sha_fallback", "flows", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "flow-control")["assertions"] if a["check"] == "flow_control_audit_pack_sha").update(expected="includes SHA-256", actual="SHA-256"), "exact 64-hex evidence_pack_sha256"),
+            ("uc15_no_reread", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["http_responses"].pop(), "same source reread"),
+            ("uc15_wrong_decision", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["http_responses"][1]["request_body"].update(decision="accept_timing"), "expected reject"),
+            ("uc15_wrong_version", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["original_ids"].update(before_version=2), "mismatched versions"),
+            ("uc15_wrong_evidence", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["original_ids"].update(review_evidence_id="other"), "matching review evidence"),
+            ("flow_control_unearned", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["original_ids"].update(reversal_amount=0), "negative reversal"),
+            ("flow_control_mixed", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["original_ids"].update(adjustment_id="other"), "matching approved adjustment"),
+            ("finance_masked_sales", "flows", lambda o, _r, _f: next(h for x in o["items"] if x["id"] == "flow-sales" for h in x["http_responses"] if h["path"].endswith("/analytics/metrics")).update(role="finance-operator"), "role=sales-supervisor"),
+            ("flow_sales_zero_denom", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-sales")["original_ids"].__setitem__("upgrade_denominator", 0), "positive upgrade_denominator"),
+            ("seeded_placeholder", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("audit_plan_id", "seeded"), "placeholder value"),
+            ("wrong_frame", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("frame", "F99"), "frame mismatch"),
+            ("wrong_role_meta", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("role", "member-a"), "role mismatch"),
+            ("wrong_start_ref", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("start_ref", "bad.ref"), "start_ref mismatch"),
+        ]
+        for name, scope, mutate, pattern in cases:
+            with self.subTest(name=name):
+                folder = self.tmp / name
+                folder.mkdir()
+                _, _, digest = _build_bundle(folder, scope, mutate)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope=scope)
+
+    def test_rejects_missing_and_duplicate_ids(self) -> None:
+        f1 = self.tmp / "missing"
+        f1.mkdir()
+
+        def drop_last(ops, _r, folder):
+            rem = ops["items"].pop()
+            for slot in ("before", "after"):
+                name = rem["screenshots"][slot]["file"]
+                ops["images"].pop(name)
+                (folder / name).unlink()
+
+        _, _, d1 = _build_bundle(f1, "interactions", drop_last)
+        with self.assertRaisesRegex(ValueError, "missing item ids"):
+            ro.verify_bundle(f1, d1, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+
+        f2 = self.tmp / "dup"
+        f2.mkdir()
+        _, _, d2 = _build_bundle(f2, "interactions", lambda ops, _r, _f: ops["items"].append(dict(ops["items"][0])))
+        with self.assertRaisesRegex(ValueError, "duplicate item id"):
+            ro.verify_bundle(f2, d2, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+
+    def test_rejects_wrong_version_target_and_mixed_runs(self) -> None:
+        wrong_sha = "0" * 40
+        cases = [
+            ("wrong_product", lambda o, r, _f: (o.__setitem__("product_sha", wrong_sha), r.__setitem__("product_sha", wrong_sha)), "product_sha mismatch"),
+            ("wrong_target", lambda o, r, _f: (o.__setitem__("target", wrong_sha), r.__setitem__("target", wrong_sha)), "target mismatch"),
+            ("wrong_tool", lambda o, r, _f: (o.__setitem__("tool_sha", wrong_sha), r.__setitem__("tool_sha", wrong_sha)), "tool_sha mismatch"),
+            ("mixed_run_id", lambda o, _r, _f: o.__setitem__("run_id", "00000000-0000-4000-8000-000000000077"), "run_id mismatch"),
+            ("mixed_origin", lambda o, _r, _f: o.__setitem__("origin", "http://127.0.0.1:49999"), "origin mismatch"),
+            ("mixed_records", lambda o, _r, _f: o.__setitem__("records_sha256", "d" * 64), "records_sha256 mismatch"),
+            ("mixed_edge", lambda o, _r, _f: o.__setitem__("edge", "158.0.0.1"), "edge mismatch"),
+            ("reused_shot", lambda o, _r, _f: o["items"][1]["screenshots"].__setitem__("before", o["items"][0]["screenshots"]["before"]), "reused across items"),
+            ("edge2_impersonation", lambda _o, r, _f: r.__setitem__("schema", "UX4-UAT-Edge/2"), "wrong receipt schema"),
+            ("acceptance_passed", lambda _o, r, _f: r.__setitem__("acceptance", "passed"), "acceptance must remain pending"),
+        ]
+        for name, mutate, pattern in cases:
+            with self.subTest(name=name):
+                folder = self.tmp / name
+                folder.mkdir()
+                _, _, digest = _build_bundle(folder, "interactions", mutate)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+
+    def test_rejects_api_only_missing_ui_missing_role_and_bad_skip(self) -> None:
+        cases = [
+            ("no_ui", lambda o, _r, _f: o["items"][0].__setitem__("ui_interactions", []), "real UI interaction"),
+            ("api_only_assertion", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "api_only_200", "kind": "http", "passed": True, "expected": 200, "actual": 200}]), "visible DOM assertion"),
+            ("no_version", lambda o, _r, _f: o["items"][0].__setitem__("original_ids", {"id": "abc"}), "original version"),
+            ("no_roles", lambda o, _r, _f: o["items"][0].__setitem__("roles_used", []), "roles_used"),
+            ("unexpected_4xx", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 403}), "unexpected/unapproved 4xx"),
+            ("skipped_status", lambda o, r, _f: (o["items"][0].__setitem__("status", "skipped"), r["item_statuses"].__setitem__(o["items"][0]["id"], "skipped")), "invalid item status"),
+            ("not_run_no_reason", lambda o, r, _f: (o["items"][0].update(status="not_run", not_run_reason="", missing_prerequisites=[]), r["item_statuses"].__setitem__(o["items"][0]["id"], "not_run"), r["summary"].update(passed=4, not_run=1)), "not_run_reason"),
+        ]
+        for name, mutate, pattern in cases:
+            with self.subTest(name=name):
+                folder = self.tmp / name
+                folder.mkdir()
+                _, _, digest = _build_bundle(folder, "interactions", mutate)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+
+    def test_f3_r2_combined_probe_rejected_and_valid_non_numeric_versions_accepted(self) -> None:
+        # Exact Codex2 R2 Finding 3 probe MUST be rejected
+        f_r2 = self.tmp / "f3_r2_probe"
+        f_r2.mkdir()
+
+        def mut_r2(o, _r, _f):
+            for it in o["items"]:
+                it.update(
+                    original_ids={"version": "-1"},
+                    assertions=[{"check": "response_json", "passed": True, "expected": "OK", "actual": "ERROR"}],
+                )
+                for resp in it["http_responses"]:
+                    if resp.get("if_match"):
+                        resp["if_match"] = "unrelated"
+
+        _, _, d_r2 = _build_bundle(f_r2, "remaining-all", mut_r2)
+        with self.assertRaises(ValueError):
+            ro.verify_bundle(f_r2, d_r2, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+
+        # Valid non-numeric versions must remain accepted
+        for idx, ver in enumerate(("v1", "v2", "synthetic-v1", "ux4-kpi-v2", "m08/m09:subscription:v1", "5f8aa0e9-7f65-47d4-b8ed-ad1953cb225c", "1.2.3")):
+            with self.subTest(valid_version=ver):
+                folder = self.tmp / f"valid_ver_{idx}"
+                folder.mkdir()
+                _, _, digest = _build_bundle(folder, "interactions", lambda o, _r, _f, v=ver: o["items"][0]["original_ids"].__setitem__("version", v))
+                res = ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+                self.assertEqual(res["passed"], 5)
+                self.assertTrue(res["browser_pass"])
+
+    def test_reject_not_run_and_product_failure_integrity_flags(self) -> None:
+        nr_folder = self.tmp / "not_run"
+        nr_folder.mkdir()
+
+        def set_nr(o, r, _f):
+            it = o["items"][0]
+            it.update(status="not_run", not_run_reason="external missing", missing_prerequisites=["fixture"])
+            r["item_statuses"][it["id"]] = "not_run"
+            r["summary"].update(passed=4, not_run=1)
+
+        _, _, nr_digest = _build_bundle(nr_folder, "interactions", set_nr)
+        with self.assertRaisesRegex(ValueError, "required items cannot be skipped"):
+            ro.verify_bundle(nr_folder, nr_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions", reject_not_run=True)
+
+        fail_folder = self.tmp / "failed"
+        fail_folder.mkdir()
+
+        def set_fail(o, r, _f):
+            it = o["items"][0]
+            it.update(status="failed", first_failure_assertion="dom mismatch", defect_classification="product", product_card="UX5-FOO")
+            r["item_statuses"][it["id"]] = "failed"
+            r["summary"].update(passed=4, failed=1)
+            r["commands"]["browser"] = 1
+
+        _, _, fail_digest = _build_bundle(fail_folder, "interactions", set_fail)
+        with self.assertRaisesRegex(ValueError, "failed item"):
+            ro.verify_bundle(fail_folder, fail_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+
+        integ = ro.verify_bundle(fail_folder, fail_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions", allow_item_failures=True)
+        self.assertTrue(integ["integrity_only"])
+        self.assertFalse(integ["browser_pass"])
+        self.assertEqual(integ["acceptance"], "pending")
+
+        # Codex2 R2 Finding 4: observed 5xx / unexpected 4xx / failing assertion masked by not_run MUST be rejected
+        masked_cases = [
+            (
+                "not_run_masked_500",
+                lambda o, r, _f: (
+                    set_nr(o, r, _f),
+                    o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/deliveries", "status": 500}),
+                ),
+                "masked observed 5xx",
+            ),
+            (
+                "not_run_masked_403",
+                lambda o, r, _f: (
+                    set_nr(o, r, _f),
+                    o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/deliveries", "status": 403}),
+                ),
+                "masked observed unexpected/unapproved 4xx",
+            ),
+            (
+                "not_run_masked_assertion",
+                lambda o, r, _f: (
+                    set_nr(o, r, _f),
+                    o["items"][0]["assertions"].append({"check": "x_failed", "kind": "dom", "passed": False, "expected": "a", "actual": "b"}),
+                ),
+                "masked failing assertion",
+            ),
+        ]
+        for name, mutate, pattern in masked_cases:
+            with self.subTest(name=name):
+                mf = self.tmp / name
+                mf.mkdir()
+                _, _, md = _build_bundle(mf, "interactions", mutate)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ro.verify_bundle(mf, md, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ro.verify_bundle(mf, md, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions", allow_item_failures=True)
+
+    def test_interrupted_collect_preserves_original_evidence_and_fails_verify(self) -> None:
+        out_dir = self.tmp / "interrupted"
+        tool_root = self.tmp / "fake_tool"
+        (tool_root / "tests/e2e/ux4_uat/windows").mkdir(parents=True)
+
+        class FakeInspect:
+            ROOT = tool_root
+
+            @staticmethod
+            def tool_revision():
+                return ro.EXPECTED_TOOL_SHA
+
+            @staticmethod
+            def matrix():
+                return ro.COVERAGE_SHA256, ro.AUTHORITATIVE_CASES
+
+        class FakeBinding:
+            class Binding:
+                def __init__(self, *args):
+                    pass
+
+                def verify(self, *args):
+                    pass
+
+        class FakeRunWindows:
+            @staticmethod
+            def preflight():
+                pass
+
+            @staticmethod
+            def verify_manual_tools(_sha):
+                pass
+
+            @staticmethod
+            def environment():
+                return {}
+
+            @staticmethod
+            def instructions(cases):
+                return {k: {} for k in ro.SCOPES["interactions"]}
+
+            @staticmethod
+            def export_product(repo, _env, report, _receipt):
+                report["product_sha"] = ro.EXPECTED_PRODUCT_SHA
+                (repo / "apps/api").mkdir(parents=True)
+                (repo / "apps/api/pyproject.toml").write_text('[project]\ndependencies = []\n', encoding="utf-8")
+                (repo / "apps/admin/dist").mkdir(parents=True)
+                (repo / "apps/admin/dist/index.html").write_text("<html></html>", encoding="utf-8")
+                (repo / "listener.json").write_text('"http://127.0.0.1:45678"', encoding="utf-8")
+                (repo / "records.json").write_text("{}", encoding="utf-8")
+
+            @staticmethod
+            def bind_instructions(guide, _records):
+                return guide
+
+            @staticmethod
+            def stop_tree(_proc):
+                pass
+
+        class FakeProc:
+            def __init__(self, cmd, **_kw):
+                self.pid = 9999
+                self.returncode = 130
+                self._is_node = cmd[0] == "node"
+
+            def communicate(self, timeout=None):
+                if self._is_node:
+                    (out_dir / "partial.png").write_bytes(FAKE_PNG)
+                    (out_dir / "operations.json").write_text(json.dumps({"edge": "159.0.4402.55", "outcome": "running"}), encoding="utf-8")
+                    raise KeyboardInterrupt("simulated interrupt")
+                return b"v24.24.0\n", b""
+
+            def poll(self):
+                return 0 if not self._is_node else 130
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                pass
+
+            @property
+            def stdin(self):
+                return io.BytesIO()
+
+        with (
+            patch.object(ro, "_load_pinned_modules", return_value=(tool_root, FakeInspect, FakeBinding, FakeRunWindows)),
+            patch.object(ro, "_run_capture_command", return_value="v24.24.0"),
+            patch.object(ro, "subprocess", spec=subprocess) as commands,
+        ):
+            commands.Popen.side_effect = FakeProc
+            rc = ro.collect(
+                out_dir,
+                tool_root,
+                candidate_sha=ro.EXPECTED_TOOL_SHA,
+                product_sha=ro.EXPECTED_PRODUCT_SHA,
+                uat_pr=ro.EXPECTED_UAT_PR,
+                scope="interactions",
+                runner_sha=RUNNER_SHA,
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertTrue((out_dir / "operations-receipt.json").is_file())
+        self.assertTrue((out_dir / "operations.json").is_file())
+        self.assertTrue((out_dir / "partial.png").is_file())
+        receipt_bytes = (out_dir / "operations-receipt.json").read_bytes()
+        receipt = json.loads(receipt_bytes.decode("utf-8"))
+        self.assertNotEqual(receipt["stage"], "closed")
+        with self.assertRaises(ValueError):
+            ro.verify_bundle(out_dir, _sha(receipt_bytes), candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+
+    def test_reconcile_matrix_strict_bundles_and_rejects_bare_or_forged(self) -> None:
+        states = ("entry", "normal", "exception", "return", "recovered")
+        dev7_ids = tuple(f"UC-{u:02}.{s}" for u in range(1, 8) for s in states)
+        dev8_ids = tuple(f"UC-{u:02}.{s}" for u in range(8, 15) for s in states)
+
+        # Bare receipt JSON file (Codex2 Finding 4 repro) MUST be rejected!
+        _, all_cases, _ = ro.load_authoritative_matrix()
+        forged_statuses = {k: ("not_run" if k in ro.KNOWN_PRODUCT_FAILURES_AT_M else "passed") for k in all_cases}
+        bare = _write_simple_batch(self.tmp / "bare.json", ro.SCHEMA, "interactions", forged_statuses)
+        with self.assertRaisesRegex(ValueError, "bare receipt rejected"):
+            ro.reconcile_matrix([(bare, "0" * 64)], require_complete_390=True)
+
+        # Build 4 real complete bundle directories
+        d7 = self.tmp / "dev7"
+        d7.mkdir()
+        sha7 = _build_legacy_bundle(d7, "uc01-uc07", dev7_ids, runner_sha="1" * 40)
+
+        d8 = self.tmp / "dev8"
+        d8.mkdir()
+        sha8 = _build_legacy_bundle(d8, "uc08-uc14", dev8_ids, runner_sha="2" * 40)
+
+        drem = self.tmp / "rem"
+        drem.mkdir()
+        _, _, sha_rem = _build_bundle(drem, "remaining-all", run_id="00000000-0000-4000-8000-000000000101", runner_sha="3" * 40)
+
+        proto_mod = ro._load_sibling_module("_test_proto_rec", "tools/ux4-uat-prototype-windows/run_prototype.py")
+        proto_test = ro._load_sibling_module("_test_proto_helper", "tools/ux4-uat-prototype-windows/test_receipt.py")
+        dproto = self.tmp / "proto"
+        dproto.mkdir()
+        _, _, sha_proto = proto_test._build_bundle(
+            dproto, scope="prototype-all", session_mode="unauthenticated_probe", status="not_run", runner_sha="3" * 40,
+        )
+
+        # Codex2 R2 Finding 4: DEV-9 batches MUST fail without trusted runner_sha or when runner_sha disagrees
+        b_int = self.tmp / "f4_int"
+        b_int.mkdir()
+        b_kpi = self.tmp / "f4_kpi"
+        b_kpi.mkdir()
+        _, _, sha_int = _build_bundle(b_int, "interactions", run_id="00000000-0000-4000-8000-000000000201", runner_sha="1" * 40)
+        _, _, sha_kpi = _build_bundle(b_kpi, "kpi", run_id="00000000-0000-4000-8000-000000000202", runner_sha="2" * 40)
+        with self.assertRaisesRegex(ValueError, "requires trusted runner_sha"):
+            ro.reconcile_matrix([(b_int, sha_int), (b_kpi, sha_kpi)])
+        with self.assertRaisesRegex(ValueError, "runner_sha mismatch"):
+            ro.reconcile_matrix([(b_int, sha_int), (b_kpi, sha_kpi)], runner_sha="1" * 40)
+        with self.assertRaisesRegex(ValueError, "runner_sha mismatch"):
+            ro.reconcile_matrix([(b_int, sha_int)], runner_sha="9" * 40)
+
+        # Full 4-batch reconciliation with distinct historical DEV-7/DEV-8 runner_sha and pinned DEV-9 runner_sha
+        report = ro.reconcile_matrix(
+            [(d7, sha7), (d8, sha8), (drem, sha_rem), (dproto, sha_proto)],
+            runner_sha="3" * 40,
+            require_complete_390=True,
+        )
+        self.assertEqual(report["total"], 390)
+        self.assertEqual(report["failed"], 5)
+        self.assertEqual(report["not_run"], 231)
+        self.assertEqual(report["passed"], 154)
+        self.assertEqual(report["missing"], 0)
+        self.assertEqual(report["runner_sha"], "3" * 40)
+        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc01-uc07"], "1" * 40)
+        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc08-uc14"], "2" * 40)
+        self.assertFalse(report["operational_acceptance_eligible"])
+        self.assertEqual(report["acceptance"], "pending")
+
+        # Prototype with mismatched runner_sha rejected
+        dproto_bad = self.tmp / "proto_bad"
+        dproto_bad.mkdir()
+        _, _, sha_proto_bad = proto_test._build_bundle(
+            dproto_bad, scope="prototype-all", session_mode="unauthenticated_probe", status="not_run", runner_sha="4" * 40,
+        )
+        with self.assertRaisesRegex(ValueError, "runner_sha mismatch"):
+            ro.reconcile_matrix([(drem, sha_rem), (dproto_bad, sha_proto_bad)], runner_sha="3" * 40)
+
+        # Wrong trusted receipt SHA-256 rejected
+        with self.assertRaisesRegex(ValueError, "trusted receipt sha256 mismatch"):
+            ro.reconcile_matrix([(drem, "f" * 64)], runner_sha="3" * 40)
+
+        # Missing IDs rejected under require_complete_390
+        with self.assertRaisesRegex(ValueError, "incomplete 390-item matrix"):
+            ro.reconcile_matrix([(d7, sha7), (d8, sha8), (drem, sha_rem)], runner_sha="3" * 40, require_complete_390=True)
+
+        # Duplicate ID across batches rejected
+        ddup = self.tmp / "dup"
+        ddup.mkdir()
+        _, _, sha_dup = _build_bundle(ddup, "interactions", run_id="00000000-0000-4000-8000-000000000102", runner_sha="3" * 40)
+        with self.assertRaisesRegex(ValueError, "duplicate item ID across batches"):
+            ro.reconcile_matrix([(drem, sha_rem), (ddup, sha_dup)], runner_sha="3" * 40)
+
+        # Duplicate run_id across batches rejected
+        ddup_run = self.tmp / "dup_run"
+        ddup_run.mkdir()
+        _, _, sha_dup_run = _build_bundle(ddup_run, "interactions", run_id="00000000-0000-4000-8000-000000000101", runner_sha="3" * 40)
+        with self.assertRaisesRegex(ValueError, "duplicate run_id across batches"):
+            ro.reconcile_matrix([(drem, sha_rem), (ddup_run, sha_dup_run)], runner_sha="3" * 40)
+
+        # Changing a known M failure from failed -> not_run MUST be rejected
+        d_nr_fail = self.tmp / "nr_known_fail"
+        d_nr_fail.mkdir()
+        sha_nr_fail = _build_legacy_bundle(d_nr_fail, "uc01-uc07", dev7_ids, runner_sha="6" * 40)
+        ops_p = d_nr_fail / "operations.json"
+        rec_p = d_nr_fail / "operations-receipt.json"
+        ops_doc = json.loads(ops_p.read_text(encoding="utf-8"))
+        rec_doc = json.loads(rec_p.read_text(encoding="utf-8"))
+        for it in ops_doc["items"]:
+            if it["id"] == "UC-01.return":
+                it.update(status="not_run", not_run_reason="hid failure", missing_prerequisites=["fake"])
+        ops_raw = json.dumps(ops_doc, ensure_ascii=False, indent=2).encode("utf-8")
+        ops_p.write_bytes(ops_raw)
+        rec_doc["operations_sha256"] = _sha(ops_raw)
+        rec_doc["item_statuses"]["UC-01.return"] = "not_run"
+        rec_doc["summary"]["failed"] -= 1
+        rec_doc["summary"]["not_run"] += 1
+        rec_raw = json.dumps(rec_doc, ensure_ascii=False, indent=2).encode("utf-8")
+        rec_p.write_bytes(rec_raw)
+        with self.assertRaisesRegex(ValueError, "cannot overwrite known.*as 'not_run'"):
+            ro.reconcile_matrix([(d_nr_fail, _sha(rec_raw))])
+
+        # Forged parse_batch_spec without digest rejected
+        with self.assertRaisesRegex(ValueError, "batch spec must be"):
+            ro.parse_batch_spec(str(drem))
+
+        _ = proto_mod
+
+    def test_check_skip_rejects_non_readme_diff_and_non_pr_event(self) -> None:
+        repo = self.tmp / "gitrepo"
+        repo.mkdir()
+        subprocess.check_call(["git", "init", "-b", "main"], cwd=repo, stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "config", "user.email", "test@synthetic.invalid"], cwd=repo)
+        subprocess.check_call(["git", "config", "user.name", "Test"], cwd=repo)
+        readme = repo / ro.README_REL_PATH
+        readme.parent.mkdir(parents=True)
+        readme.write_text("initial", encoding="utf-8")
+        subprocess.check_call(["git", "add", "."], cwd=repo)
+        subprocess.check_call(["git", "commit", "-m", "init"], cwd=repo, stdout=subprocess.DEVNULL)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip()
+
+        res = ro.evaluate_readme_only_skip(
+            repo,
+            head_sha=head,
+            candidate_sha=ro.EXPECTED_TOOL_SHA,
+            product_sha=ro.EXPECTED_PRODUCT_SHA,
+            uat_pr=120,
+            event_name="workflow_dispatch",
+        )
+        self.assertFalse(res["skip"])
+
+        res2 = ro.evaluate_readme_only_skip(
+            repo,
+            head_sha=head,
+            candidate_sha=ro.EXPECTED_TOOL_SHA,
+            product_sha=ro.EXPECTED_PRODUCT_SHA,
+            uat_pr=120,
+            scope="kpi",
+        )
+        self.assertFalse(res2["skip"])
+
+    def test_r5_finding3_all_seven_repros_and_generalizations(self) -> None:
+        # Build a clean valid remaining-all bundle and verify single-field mutations fail
+        def check_rejected(item_id: str, mutator, label: str) -> None:
+            images: dict[str, str] = {}
+            base = _make_item(item_id, images, None)
+            ro._validate_item(base, set(ro.SCOPES["remaining-all"]), images, None, {})
+            mut = deepcopy(base)
+            mutator(mut)
+            with self.assertRaises(ValueError, msg=f"expected rejection for {label}"):
+                ro._validate_item(mut, set(ro.SCOPES["remaining-all"]), images, None, {})
+
+        # 1. UC-17.entry POST original_payment_id swapped
+        check_rejected(
+            "UC-17.entry",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST")["request_body"].update(
+                original_payment_id="00000000-0000-4000-8000-000000000099"
+            ),
+            "UC-17.entry wrong original_payment_id",
+        )
+        # 2. UC-18.normal uses revision=1 and sha='a'*64
+        check_rejected(
+            "UC-18.normal",
+            lambda it: next(r for r in it["http_responses"] if "/uses" in r["path"])["request_body"].update(
+                revision=1, revision_sha256="a" * 64
+            ),
+            "UC-18.normal uses rev1",
+        )
+        # 3. UC-20.return review URL finding UUID swapped
+        def swap_finding(it: dict[str, object], needle: str) -> None:
+            for r in it["http_responses"]:  # type: ignore[union-attr]
+                if r["method"] == "POST" and needle in r["path"]:
+                    r["path"] = re.sub(
+                        r"/findings/[^/]+/",
+                        "/findings/00000000-0000-4000-8000-000000000098/",
+                        r["path"],
+                    )
+        check_rejected("UC-20.return", lambda it: swap_finding(it, "/review"), "UC-20.return wrong finding UUID")
+        # 4. UC-19.normal remove request_body
+        check_rejected(
+            "UC-19.normal",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").pop("request_body", None),
+            "UC-19.normal missing request_body",
+        )
+        # 5. UC-16.normal if_match '"9999"'
+        check_rejected(
+            "UC-16.normal",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").update(if_match='"9999"'),
+            "UC-16.normal bad if_match",
+        )
+        # 6a. UC-16.return remove both POST if_match & reverse http_responses
+        def strip_ifmatch_and_reverse(it: dict[str, object]) -> None:
+            for r in it["http_responses"]:  # type: ignore[union-attr]
+                if r["method"] == "POST":
+                    r.pop("if_match", None)
+            it["http_responses"].reverse()  # type: ignore[union-attr]
+        check_rejected("UC-16.return", strip_ifmatch_and_reverse, "UC-16.return no if_match + reversed")
+        # 6b. UC-16.return reverse order ONLY (keeping valid if_match headers)
+        check_rejected("UC-16.return", lambda it: it["http_responses"].reverse(), "UC-16.return reversed only")
+        # 7. UC-18.return uc18_v2_visible.actual = 'v20'
+        check_rejected(
+            "UC-18.return",
+            lambda it: next(a for a in it["assertions"] if a["check"] == "uc18_v2_visible").update(actual="v20"),
+            "UC-18.return v20 substring",
+        )
+
+        # Generalizations
+        # UC-16.exception allows two-phase CAS increment (+1 or +2), rejects 0 or +3
+        images_16e: dict[str, str] = {}
+        it_16e = _make_item("UC-16.exception", images_16e, None)
+        it_16e["original_ids"].update(before_version=2, refund_version=4)  # type: ignore[union-attr]
+        next(r for r in it_16e["http_responses"] if r["method"] == "POST")["if_match"] = '"2"'  # type: ignore[union-attr]
+        ro._validate_item(it_16e, set(ro.SCOPES["remaining-all"]), images_16e, None, {})
+        for bad_ver in (2, 5):
+            bad_16e = deepcopy(it_16e)
+            bad_16e["original_ids"]["refund_version"] = bad_ver  # type: ignore[index]
+            with self.assertRaises(ValueError, msg=f"UC-16.exception refund_version={bad_ver} must fail"):
+                ro._validate_item(bad_16e, set(ro.SCOPES["remaining-all"]), images_16e, None, {})
+
+        check_rejected("UC-20.exception", lambda it: swap_finding(it, "/remediation"), "UC-20.exception wrong finding")
+        check_rejected(
+            "UC-20.exception",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").update(if_match='"99"'),
+            "UC-20.exception wrong if_match",
+        )
+        check_rejected("UC-20.recovered", lambda it: it["http_responses"].reverse(), "UC-20.recovered reversed")
+        check_rejected("UC-20.recovered", lambda it: swap_finding(it, "/review"), "UC-20.recovered wrong finding")
+        check_rejected(
+            "UC-21.exception",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").update(if_match='"99"'),
+            "UC-21.exception wrong if_match",
+        )
+        check_rejected(
+            "UC-21.recovered",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").update(if_match='"99"'),
+            "UC-21.recovered wrong if_match",
+        )
+        check_rejected("UC-18.return", lambda it: it["http_responses"].reverse(), "UC-18.return reversed")
+        check_rejected("UC-17.return", lambda it: it["http_responses"].reverse(), "UC-17.return reversed")
+        check_rejected(
+            "X10",
+            lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(actual="v20 · 已核准"),
+            "X10 v20 substring",
+        )
+        check_rejected(
+            "X10",
+            lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(actual="v2 · 草稿"),
+            "X10 missing approved status",
+        )
+
+    def test_r5_finding2_rejects_entity_id_as_version_and_preserves_contract_uuids(self) -> None:
+        sample_uuid = "8a4f469f-16bb-455a-a59e-167ccb4792dd"
+        for item_id, extra_ids in (
+            ("UC-15.normal", {"recognition_id": sample_uuid, "analytics_version": sample_uuid}),
+            ("UC-16.entry", {"settlement_import_id": sample_uuid, "trace_version": sample_uuid}),
+            ("UC-21.entry", {"unknown_delivery": sample_uuid, "recovery_version": sample_uuid}),
+            ("UC-17.exception", {"aml_case_id": sample_uuid, "case_version": sample_uuid}),
+        ):
+            images: dict[str, str] = {}
+            it = _make_item(item_id, images, None)
+            it["original_ids"].update(extra_ids)  # type: ignore[union-attr]
+            if item_id == "UC-17.exception":
+                for r in it["http_responses"]:  # type: ignore[union-attr]
+                    if "/aml/cases/" in r["path"]:
+                        r["path"] = f"/api/v1/aml/cases/{sample_uuid}"
+            with self.assertRaisesRegex(ValueError, "cannot equal entity ID"):
+                ro._validate_item(it, set(ro.SCOPES["remaining-all"]), images, None, {})
+
+        # Genuine contract UUID evaluation_version (distinct from assessment_id) remains valid
+        images_f03: dict[str, str] = {}
+        f03 = _make_item("F03", images_f03, None)
+        self.assertNotEqual(f03["original_ids"]["assessment_id"], f03["original_ids"]["evaluation_version"])  # type: ignore[index]
+        ro._validate_item(f03, set(ro.SCOPES["remaining-all"]), images_f03, None, {})
+
+    def test_r5_finding1_rejects_old_r4_smoke_items(self) -> None:
+        env_zip = os.environ.get("UX4_R5_OPERATIONS_ZIP")
+        zip_path = Path(env_zip) if env_zip else Path("/tmp/ux4-r4-reconcile/rem.zip")
+        if not zip_path.exists():
+            self.skipTest("R4 operations.zip not present")
+        with ZipFile(zip_path) as zf:
+            raw = json.loads(zf.read("evidence/operations.json").decode("utf-8"))
+        with self.assertRaises(ValueError):
+            ro.validate_operations_data(
+                raw,
+                expected_ids=ro.SCOPES["remaining-all"],
+                candidate_sha=str(raw["tool_sha"]),
+                product_sha=str(raw["product_sha"]),
+                uat_pr=int(raw["uat_pr"]),
+                runner_sha=str(raw["runner_sha"]),
+            )
+        expected_ids = set(ro.SCOPES["remaining-all"])
+        images = raw["images"]
+        for bad_id in (
+            "UC-19.return", "UC-15.recovered", "UC-21.recovered", "X5",
+            "F01", "F05", "F10", "F14", "forms", "keyboard", "handoff", "receipts",
+        ):
+            it = next(x for x in raw["items"] if x["id"] == bad_id)
+            with self.assertRaises(ValueError, msg=f"R4 false-pass {bad_id} must be rejected"):
+                ro._validate_item(it, expected_ids, images, None, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
