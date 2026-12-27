@@ -1220,3 +1220,18 @@ def test_h1_payment_hold_recovers_on_the_original_signal_and_open_case(desk):
     assert (resolved["signal_id"], resolved["reason"], resolved["waiting"]) == (row["signal_id"], "already_renewed", False)
     assert desk.case(opportunity)["outreach_exclusion"] == "already_renewed"
     assert len(desk.state.opportunities) == 1 and not desk.generate("S05")
+
+
+def test_g19_live_review_and_approval_still_reserve_effective_time(desk, actors):
+    signal = desk.signal("S01")
+    desk.rule("S01", "draft", version=1, settings=SETTINGS, effective_from=wire_time(NOW + timedelta(days=10)))
+    desk.rule("S01", "simulate", version=1)
+    desk.rule("S01", "submit", version=2, note="確認", sample=[{"signal_id": signal.id, "finding": "valid"}])
+    for revision in (3, 4):
+        before = desk.state.source_rules
+        with pytest.raises(ValidationError):
+            desk.rule("S01", "draft", version=revision, number=3, settings=SETTINGS,
+                      effective_from=wire_time(NOW + timedelta(days=1)))
+        assert desk.state.source_rules == before
+        if revision == 3:
+            desk.rule("S01", "approve", version=3, actor=replace(actors.supervisor(), actor_id=new_id()))

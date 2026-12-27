@@ -474,3 +474,21 @@ def test_assigned_owner_completes_the_company_pool_item(consumer, service, actor
                  "effective_at": "2026-11-20T00:00:00.000000Z", "state": "active"},
     )).status == "applied"
     assert _resolved_items(service, actors, customer_id) == {"company_pool": "completed"}
+
+
+def test_assignment_close_after_successor_and_redelivery(consumer, repository, actors):
+    old, new, customer, successor = _uuid(), _uuid(), _uuid(), _uuid()
+
+    def event(identifier, owner, status, version, day):
+        return make_envelope(
+            event_type="ownership.assignment_changed", tenant_id=actors.tenant_id, producer="M11",
+            aggregate_type="maintenance_assignment", aggregate_id=identifier, aggregate_version=version, sequence_no=version,
+            payload={"assignment_id": identifier, "customer_id": customer, "salesperson_id": owner,
+                     "effective_at": f"2026-11-{day}T00:00:00.000000Z", "state": status},
+        )
+
+    close = event(old, actors.sales_id, "released", 2, 21)
+    for message in (event(old, actors.sales_id, "active", 1, 20), event(new, successor, "active", 1, 21), close, close):
+        assert consumer.consume(message).status in {"applied", "duplicate"}
+    current = repository.read(lambda state: state.ownership[actors.tenant_id, customer])
+    assert (current.state, current.salesperson_id) == ("active", successor)

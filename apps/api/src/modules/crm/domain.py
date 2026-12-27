@@ -372,6 +372,8 @@ class Conversion:
     claimed_salesperson_id: str
     claim_history: tuple[ClaimRecord, ...]
     evidence_activity_ids: tuple[str, ...]
+    original_decision: dict | None = None
+    refund_id: str | None = None
     decision_status: str = "proposed"
     sales_actor_id: str | None = None
     decided_by: str | None = None
@@ -537,6 +539,8 @@ class OwnershipProjection:
     state: str
     updated_at: datetime
     in_company_pool: bool = False
+    assignment_id: str | None = None
+    effective_at: datetime | None = None
 
 
 @dataclass

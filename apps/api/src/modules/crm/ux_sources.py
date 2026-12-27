@@ -138,7 +138,7 @@ class SourceCrmService(CrmService):
                 self._cas(latest.revision if latest else 1, expected_version)
                 if number != (latest.number + 1 if latest else 1):
                     raise ConflictError("draft requires the next rule number", code="rule_number_conflict")
-                if effective <= now or any(r.effective_from >= effective for r in rules):
+                if effective <= now or any(r.effective_from >= effective for r in rules if r.status != "returned"):
                     raise ValidationError("effective_from must follow the latest version and current time")
                 if latest and latest.status not in RULE_CLOSED:
                     raise ConflictError("the current draft must complete review", code="draft_pending")
@@ -160,7 +160,7 @@ class SourceCrmService(CrmService):
                 elif rule.maker_id == context.actor_id:
                     raise ForbiddenError("a different supervisor must approve", code="maker_checker_violation")
                 if action == "revise":
-                    if effective <= now or any(r.effective_from >= effective for r in rules if r.number != number):
+                    if effective <= now or any(r.effective_from >= effective for r in rules if r.status != "returned" and r.number != number):
                         raise ValidationError("effective_from must follow the latest version and current time")
                     rule.settings, rule.effective_from, rule.data_fields = settings, effective, data_fields
                     # Neither the trial nor its sample describes the edited conditions.
@@ -644,11 +644,12 @@ class SourceCrmService(CrmService):
         mature = [(identifier, a) for identifier, a in rows if a.mature_at <= now and a.reclassified is None]
         mature_ids = {identifier for identifier, _ in mature}
         deadline = {identifier: assignment.mature_at for identifier, assignment in mature}
-        wins = sum(
-            row.tenant_id == tenant and row.decision_status == "approved"
+        results = Counter(
+            row.decision_status for row in state.conversions.values()
+            if row.tenant_id == tenant and row.decision_status in {"approved", "reversed"}
             and row.opportunity_id in mature_ids and row.decision_at <= deadline[row.opportunity_id]
-            for row in state.conversions.values()
         )
+        wins = sum(results.values())
         demand = {a.opportunity_id for a in state.activities.values()
                   if a.tenant_id == tenant and a.opportunity_id in mature_ids and a.two_way
                   and a.created_at <= deadline[a.opportunity_id]
@@ -658,7 +659,7 @@ class SourceCrmService(CrmService):
         return {
             "assigned": len(rows), "sample": count, "denominator": count, "immature": len(rows) - misfiled - count,
             "misclassified": misfiled,
-            "successes": wins, "valid_demand": len(demand), "minimum_sample": floor,
+            "successes": wins, "refund_adjustments": results["reversed"], "net_successes": results["approved"], "valid_demand": len(demand), "minimum_sample": floor,
             "success_rate": wins / count if count >= floor else None,
             "demand_rate": len(demand) / count if count >= floor else None,
             "assigned_from": wire_time(min(assigned)), "assigned_through": wire_time(max(assigned)),
@@ -686,8 +687,8 @@ class SourceCrmService(CrmService):
             actions.append("reclassify")
         related = [row for row in state.conversions.values()
                    if row.tenant_id == tenant and row.opportunity_id == opportunity.id]
-        conversion = max(related, key=lambda row: (row.decision_status == "approved", row.created_at), default=None)
-        approved = conversion if conversion and conversion.decision_status == "approved" else None
+        conversion = max(related, key=lambda row: (row.decision_status in {"approved", "reversed"}, row.created_at), default=None)
+        approved = conversion if conversion and conversion.decision_status in {"approved", "reversed"} else None
         activities = sorted(
             (row for row in state.activities.values()
              if row.tenant_id == tenant and row.opportunity_id == opportunity.id),
@@ -715,7 +716,10 @@ class SourceCrmService(CrmService):
             "current_maintenance_owner_id": ownership.salesperson_id if ownership else None,
             "facilitator_id": approved.sales_actor_id if approved else None,
             "commission_recipient_id": self._source_provider().commission_recipient(tenant, approved.id) if approved else None,
-            "conversion": self._conversion_outcome(conversion, context, 200).value if conversion else None,
+            "conversion": (conversion.original_decision or self._conversion_outcome(conversion, context, 200).value) if conversion else None,
+            "refund_adjustment": ({"refund_id": conversion.refund_id, "conversion_id": conversion.id,
+                                   "at": wire_time(conversion.updated_at), "state": "reversed"}
+                                  if conversion and conversion.decision_status == "reversed" else None),
             "activities": [row.to_api([]) for row in activities],
             "sources": self._case_sources(state, tenant, opportunity.id, assignment),
             "prior_opportunity": self._prior_wire(state, tenant, opened_by.prior_opportunity_id if opened_by else None),

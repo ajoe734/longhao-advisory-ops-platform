@@ -206,7 +206,8 @@ class M10EventConsumer:
             return "entitlement_projection_updated"
 
         if event_type == "ownership.assignment_changed":
-            self.service.record_ownership_assignment_changed(state, tenant_id, payload["customer_id"], payload["salesperson_id"], payload["state"], now)
+            self.service.record_ownership_assignment_changed(state, tenant_id, payload["customer_id"], payload["salesperson_id"], payload["state"], now,
+                assignment_id=payload["assignment_id"], effective_at=self._time(payload["effective_at"]))
             return "ownership_assignment_recorded"
 
         if event_type == "ownership.pool_entered":
@@ -241,7 +242,7 @@ class M10EventConsumer:
             return "payment_failure_worklist_updated"
 
         if event_type == "finance.refund_confirmed":
-            return self.service.reverse_conversion_for_refund(state, tenant_id, payload["contract_id"], now, envelope["correlation_id"])
+            return self.service.reverse_conversion_for_refund(state, tenant_id, payload["contract_id"], now, envelope["correlation_id"], refund_id=payload["refund_id"])
 
         if event_type == "kyc.refresh_required":
             self.service.record_kyc_refresh_required(state, tenant_id, payload["customer_id"], payload["refresh_case_id"], self._time(payload["due_at"]), now)

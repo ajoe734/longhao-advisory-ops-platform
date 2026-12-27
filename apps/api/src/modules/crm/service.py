@@ -992,9 +992,19 @@ class CrmService:
                 evidence_refs=[entitlement_id], owner_actor_id=None, suggestion_origin="rule", now=now,
             )
 
-    def record_ownership_assignment_changed(self, state: StoreState, tenant_id: str, customer_id: str, salesperson_id: str | None, decision_state: str, now: datetime) -> None:
+    def record_ownership_assignment_changed(self, state: StoreState, tenant_id: str, customer_id: str, salesperson_id: str | None, decision_state: str,
+                                            now: datetime, *, assignment_id: str, effective_at: datetime) -> None:
+        current = state.ownership.get((tenant_id, customer_id))
+        if current:
+            if current.effective_at and effective_at < current.effective_at:
+                return
+            if decision_state != "active" and current.assignment_id != assignment_id:
+                return
+            if current.assignment_id == assignment_id and current.state != "active":
+                return
         state.ownership[(tenant_id, customer_id)] = OwnershipProjection(
-            tenant_id=tenant_id, customer_id=customer_id, salesperson_id=salesperson_id, state=decision_state, updated_at=now,
+            tenant_id=tenant_id, customer_id=customer_id, salesperson_id=salesperson_id if decision_state == "active" else None,
+            state=decision_state, updated_at=now, assignment_id=assignment_id, effective_at=effective_at,
         )
         if salesperson_id and decision_state == "active":
             # a customer with an active maintenance owner is no longer waiting in the company pool
@@ -1103,7 +1113,7 @@ class CrmService:
     def record_contract_service_ended(self, state: StoreState, tenant_id: str, contract_service_id: str, contract_id: str) -> None:
         state.contract_service_to_contract[(tenant_id, contract_service_id)] = contract_id
 
-    def reverse_conversion_for_refund(self, state: StoreState, tenant_id: str, contract_id: str, now: datetime, correlation_id: str) -> str:
+    def reverse_conversion_for_refund(self, state: StoreState, tenant_id: str, contract_id: str, now: datetime, correlation_id: str, *, refund_id: str | None = None) -> str:
         """Claws back approved conversion(s) attribution on ``finance.refund_confirmed``.
 
         ``finance.refund_confirmed`` carries M02's parent ``contract_id``,
@@ -1129,6 +1139,8 @@ class CrmService:
             conversion = state.conversions[(tenant_id, conversion_id)]
             if conversion.decision_status != "approved":
                 continue
+            conversion.original_decision = conversion.to_api([])
+            conversion.refund_id = refund_id
             conversion.decision_status = "reversed"
             conversion.version += 1
             conversion.updated_at = now
