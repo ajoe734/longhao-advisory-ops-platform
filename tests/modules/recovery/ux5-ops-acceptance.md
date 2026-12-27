@@ -12,10 +12,10 @@
 
 | 案例 | 原狀 | 現況 | 本次補上 | 證據 |
 | --- | --- | --- | --- | --- |
-| C 步驟 1 開事故、指明影響 | 需修改 | 已符合 | 簽章、交付、付款、退款、發布與 LegendFlow 更正同步可查原。後兩類僅列未知原筆，職務待核 | R `an_expired_checkout_is_unknown…` |
+| C 步驟 1 開事故、指明影響 | 需修改 | 已符合 | 簽章、交付、付款、退款、發布與 LegendFlow 更正同步可查原。後兩類列未知原筆及有調查紀錄的恢復案件。發布、撤回、更正分列，職務待核 | R `an_expired_checkout_is_unknown…` |
 | C 步驟 2 查原結果與版本 | 已符合 | 已符合 | 無 | DEV-27 |
-| C 步驟 3 選恢復方案並送核 | 缺 | 已符合 | 四種方案各有前置，未確認未成立時不能重播，由另一人核定 | R `only_a_confirmed_absence…`、`plan_approval_callback…` |
-| C 步驟 4 驗證後結案 | 缺 | 已符合 | 原業務有正式結果且只成立一次，才由非提案人記錄根因與後續工作並結案。根因未明時必須選後續工作。後續送達、已讀或退款保留結案，結果改變才重開並保留原結案 | R `a_duplicate_business_result…`、`progress_keeps…`、`another_result_reopens…`，N 最後兩例 |
+| C 步驟 3 選恢復方案並送核 | 缺 | 部分 | 發布及 LegendFlow 同步只能查原與交接，沒有補回執或重播方案。其他四類的四種方案各有前置，未確認未成立時不能重播，由另一人核定 | R `only_a_confirmed_absence…`、`plan_approval_callback…` |
+| C 步驟 4 驗證後結案 | 缺 | 部分 | 發布及 LegendFlow 同步須等 M08、M01 自行恢復，缺已確認回執寫回。未參與調查的另一人可結案，職務 TBD。其他四類原業務有正式結果且只成立一次，才由非提案人記錄根因與後續工作並結案。根因未明時必須選後續工作。後續送達、已讀或退款保留結案，結果改變才重開並保留原結案 | R `a_duplicate_business_result…`、`progress_keeps…`、`another_result_reopens…`，N 最後兩例 |
 | C-E01 結果無法取得 | 已符合 | 已符合 | 供應商無法查詢時顯示依賴服務與受影響物件 | R `nothing_can_be_planned…` |
 | C-E02 他人已更新 | 已符合 | 已符合 | 原筆更新後，舊方案自動失效 | R `a_new_result…withdraws_the_plan` |
 | D 步驟 1 至 4 | 需修改 | 已符合 | 登錄事件，補清單與合成案件 | Q `incident_contains_first…` |
@@ -259,3 +259,35 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/recovery
 - **operational_acceptance_sha 未填**。需 Claude 獨審、同候選完整 CI、合併，再依同一合併 SHA 收集 PG16、跨程序、核對金額與外部作用次數及 Windows Edge 實機證據。不得使用 run 51817092808。
 - **ux_v5_acceptance_report 未填**。本文是候選差異表及本地檢查紀錄。合併後須附 workflow run、job、收據與截圖原件，分列通過、失敗、略過和尚缺項。合成結果不可替代外部驗收。
 - 權限矩陣、緊急處置、服務水準、備援目標、通報與保存政策仍待核定。未修改外部專案，未執行正式整合或生產資料還原。
+
+
+## 2026-12-27　PR #644 第二次核對 G3
+
+Claude 退修的是 `1f7d8be1491803733daf60a5aca731a0cf02d969`。合併基底為 `8da16ff86ff1bacd72d298b10f28f764b8e021fe`。
+`5749f67a4154885013ca96b9fc39e09d369255fb` 僅加 worker 回歸案例。後端測試版為 `17352f339a0622e0a3779a0b802554f3b7cc24be`，畫面與完整程式版為 `8401f01311ecb7a59a23e2da37d039f1334c440a`。交審版只再更新本表，完整 SHA 見 PR 與 handoff。
+
+| 退修項目 | 原始碼與邊界 | 舊版 → 新版 | 證據與限制 |
+| --- | --- | --- | --- |
+| 1 發布、撤回、更正 | M08 OutboxPublisher._deliver、_fail → RecoverySources._integration_rows → view.ts originalLabel | 原先只列 created 未知，改為三類從 retry 到 dead_letter 皆可辨識 | test_publication_worker 與下列 DOM 操作。domain_state 由事件名及狀態碼組成，維持原字串契約 |
+| 2 首次逾時 | 同一路徑及 M01 LegendFlowCorrectionWorker。只接受指定未知、逾時及未確認回執代碼 | 原先漏掉 local_bus_timeout 和首次 legendflow_correction_timeout。新版首次即列，publisher_not_accepted 一直排除 | test_publication_worker、test_worker_recovery。使用正式 worker 與合成外端，無真實發布或同步 |
+| 3a 調查、交接後上游恢復 | 原 test_unknown_originals 斷言 404。現由 RecoveryWorkbench._original、_resolutions 和 RecoverySources.effects 核對歷程、處理人及原模組結果 | 有歷程可重讀，無調查紀錄的正常成功案不列。發布以 published 原事件計次，同步須 completed 工作、sent 原案與有效參照。結案再讀並要求一次成立 | test_worker_recovery 驗證舊版本 412、自己結案 409、另一人 200。test_unknown_originals 保留 403、競爭 412、同鍵一次查詢、恢復操作送件 0 次。只計本地原件，不證明外端去重 |
+| 3a 畫面及職務 | RecoveryWorkbench.tsx、Resolution.tsx、synthetic_identities.py | 已交接改提示追蹤原模組，恢復後提示異人核對。增加同職務第二位合成人員 | OPS-02 結案職務 TBD。沿用 compliance_reviewer 與 delivery_operator 範圍，排除所有查原與交接人 |
+| 3b 查到成立但上游未恢復 | M08 dead_letter、M01 manual_recovery 缺補寫已確認回執的模組命令 | 仍維持未知，無方案、不可結案。請 Supervisor 安排兩模組處理 | 本卡沒有原業務寫入權，未改 M08、M01 或外部專案 |
+| #620 已套用 | 移除 database/proposals/ux-v5/ops/recovery-kind.patch | 既有六類 enum 與事件不變 | 刪除前 git apply --reverse --check 退出 0。本輪無資料表變更，演練 migration 仍待 steward |
+
+從倉庫根目錄執行下列命令。首行 probe 是 reviewer 暫存檔，SHA256 為 `6b65b03f07c73be61f9a2aeb88bf188fc590015e9ebf4c0b6d7f25431e093b1e`。可攜回歸見第二行起的倉庫測試。
+
+```bash
+PYTHONPATH=.:apps/api/src:workers python3 -m pytest -q -p no:cacheprovider --rootdir=. /tmp/ux5ops-probe/test_probe.py
+PYTHONPATH=.:apps/api/src:workers python3 -m pytest -q tests/modules/recovery/{test_recovery_workers,test_unknown_originals}.py -x
+PYTHONPATH=.:apps/api/src:workers python3 -m pytest -q tests/modules/recovery/{probe_ux5_open_gaps,test_ops_windows_fixture}.py qa/test_ux_v5_ops.py -k 'expired_contract or g3_ or g18_ or ops_windows'
+PYTHONPATH=.:apps/api/src:workers python3 -m pytest -q qa/test_synthetic_identities.py -k 'exact_marker or separation_pairs or maker_and_checker or original_markers'
+npm --prefix apps/admin run build
+node --test --test-name-pattern='distinguishes publication' tests/modules/recovery/ux5-governance-queues.test.mjs
+python3 scripts/validate_contracts.py
+```
+
+- 舊版跑 reviewer probe 2 過、6 敗，退出 1。上述純測試版只跑 test_recovery_workers.py，1 過、4 敗，退出 1。漏列與無法區別事件種類均已重現。
+- 後端版跑 probe 8 過、兩個原筆測試檔共 9 過、G3／G18／G9 與 Windows 合成 API 9 過（23 未選）。程式版合成身分 12 過（11 未選）。各命令退出 0、無失敗或略過，均有 Starlette TestClient 棄用警告。
+- 程式版後台建置退出 0，有 chunk 大小警告。1440×900 繁中 jsdom 搭 TestClient 1 過、0 敗、0 略過，退出 0。三類並列後操作撤回，查原、交接、上游恢復、異人結案共三筆 POST，另兩筆無調查記錄的成功案消失。契約檢查退出 0，306 操作、596 schemas、75 事件。
+- operational_acceptance_sha 與 ux_v5_acceptance_report 均未填。VM 不啟動瀏覽器伺服器或 Compose，本輪未重跑 Edge 七組、PG、全套 DOM 或完整 CI。G17 待 UX5-LEDGER，政策與演練 migration 限制沿用上節。
