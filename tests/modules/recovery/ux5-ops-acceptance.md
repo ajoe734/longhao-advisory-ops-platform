@@ -291,3 +291,29 @@ python3 scripts/validate_contracts.py
 - 後端版跑 probe 8 過、兩個原筆測試檔共 9 過、G3／G18／G9 與 Windows 合成 API 9 過（23 未選）。程式版合成身分 12 過（11 未選）。各命令退出 0、無失敗或略過，均有 Starlette TestClient 棄用警告。
 - 程式版後台建置退出 0，有 chunk 大小警告。1440×900 繁中 jsdom 搭 TestClient 1 過、0 敗、0 略過，退出 0。三類並列後操作撤回，查原、交接、上游恢復、異人結案共三筆 POST，另兩筆無調查記錄的成功案消失。契約檢查退出 0，306 操作、596 schemas、75 事件。
 - operational_acceptance_sha 與 ux_v5_acceptance_report 均未填。VM 不啟動瀏覽器伺服器或 Compose，本輪未重跑 Edge 七組、PG、全套 DOM 或完整 CI。G17 待 UX5-LEDGER，政策與演練 migration 限制沿用上節。
+
+### PR #644 退修 16e706e2，UC-21-C 步驟 1、2、4
+
+Claude 審查來源為本卡 3a 續修及 probe2。舊候選 `16e706e2beb88da4b3cb800bacfaa89f5a7d55ff`，本輪程式與測試版 `97322a07e193d2614078a3e10ef770c3e1062be6`。最後一筆只更新本證據，候選完整 SHA 見同一張卡 handoff。與 dev `432dddcad0b3a369e2374fd427ff7284d66e6311` 的共同基底為 `8da16ff86ff1bacd72d298b10f28f764b8e021fe`。
+
+| 觸發情境 | 正式呼叫與修正邊界 | 舊版 → 修正版 | 驗證與限制 |
+|---|---|---|---|
+| M01 更正通過、申請撤回 | M01 HTTP → LegendFlowCorrectionWorker → 異人結案 → CustomerIdentityApplicationService 的 _resolve_corrections。recovery/sources.py 的 _integration_rows 從 sent 版本扣除一次更正結束的版本增量，原筆 revision 保留 request.version | sent 3 → 4 時結案失效 → 兩種情況結案均保留、無 close | A 前兩例、B 的 test_correction_investigation。沿用原通知結果，不寫 M01 |
+| M08 撤回逾時後再遭拒收 | OutboxPublisher.run_once → _integration_rows → recovery/service.py 的 list、_original 共用 _history_only | 詳情 404 → 原查詢、交接仍在，清單與詳情 unknown，異人結案 409 | A、B 的 test_publication_investigation。B 的 test_publication_worker 另驗三種未調查拒收至 dead_letter 都不列且詳情 404 |
+| M08、M01 重試取走後中斷 | 兩個正式 worker 的 _lease，僅保留已有調查的案件。依原租戶、角色、物件及 timeline 判斷 | 兩種清單漏列 → 清單、詳情留存，仍未知且不可結案 | B 的 leased 兩例。僅模擬外部供應者，沒有對外送件 |
+| 3b、operational_acceptance_sha、ux_v5_acceptance_report | M01、M08 缺已確認回執補寫命令，仍請 Supervisor 協調 | 3b 未解，兩鍵未填 | 步驟 3、4 維持部分。G17 待 UX5-LEDGER，演練 migration 待 steward，政策及結案職務待核。VM 未跑 PG、Edge 七組、完整 CI 或真實端點，未變更畫面、契約或資料表 |
+
+在倉庫根目錄使用 Python 3.12。A 為審查者暫存檔，SHA256 `de934de8ffa598ec15edec5e35dd99918103cef7bee089978363c6d3678180cb`。B 為可攜回歸。
+
+```bash
+export PYTHONPATH=.:apps/api/src:workers
+python3 -m pytest -q -p no:cacheprovider --rootdir=. /tmp/ux5ops-probe2/test_probe2.py --tb=short
+python3 -m pytest -q -p no:cacheprovider --rootdir=. tests/modules/recovery/{test_recovery_workers,test_unknown_originals}.py --tb=short
+python3 scripts/validate_contracts.py
+git diff --check 16e706e2 HEAD
+git merge-tree --write-tree HEAD 432dddcad0b3a369e2374fd427ff7284d66e6311
+```
+
+- A 舊候選 4 敗，退出 1。程式版 4 過，退出 0。
+- B 只選 test_recovery_workers.py，純測試版 f9ebdb94 加 `-k 'investigation and leased'` 兩例清單都缺原筆，退出 1。e0e63571 加 `-k 'correction_investigation and not leased'` 兩例通過，退出 0。
+- 程式版 B 共 14 過、0 敗、0 略過，退出 0，含舊版本 412、職務隔離與異人結案。A、B 均有 Starlette TestClient 棄用警告。契約檢查 306 操作、596 schemas、75 事件，退出 0。空白檢查及試併均退出 0。
