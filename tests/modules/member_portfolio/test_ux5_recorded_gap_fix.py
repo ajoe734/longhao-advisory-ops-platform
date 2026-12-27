@@ -1141,3 +1141,14 @@ def test_round4_profile_coverage(portfolio):
     assert current() == 1
     p.change_profile()
     assert current() == 0
+
+
+@pytest.mark.skipif(hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="legacy host only")
+def test_round4_legacy_advisor_contract(portfolio, validator):
+    p = portfolio
+    p.activate()
+    view = p.view(ADVISOR)
+    validate(validator, "MemberPortfolioWorkspace", view)
+    assert "request_member_data_update" not in view["allowed_actions"]
+    assert p.post(ADVISOR, p.route + "/data-requests", {"reason": "確認來源"},
+                  version=view["version"]).status_code == 403
