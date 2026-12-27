@@ -202,12 +202,16 @@ def test_changed_fixture_cannot_leave_a_broken_consumer_green(repo, statement, n
     write(LEDGER, PASS + "amount = 2\n")
     commit()
     output = run(base, expected=1)
+    assert "changed=1" in output
     assert "refund exit=1 tests=1" in output
+    assert "assert 2 == 1" in output
     assert "failed: refund" in output
 
 
 @pytest.mark.parametrize("source", [
     "from tests.modules import unknown",
+    "from ux5_ledger import test_entry",
+    "pytest_plugins = ['tests.modules.ux5_ledger.fixtures']",
     "from tests.modules import *",
     "from .. import",
     "from ....unknown import value",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Iterator
 from importlib.util import resolve_name
 import os
 from pathlib import Path
@@ -43,7 +44,7 @@ def changes(base: str, candidate: str) -> tuple[str, str, list[str]]:
     return ancestor[0], head, [os.fsdecode(path) for path in raw[:-1].split(b"\0")]
 
 
-def imports(tree: ast.AST, package: str):
+def imports(tree: ast.AST, package: str) -> Iterator[str]:
     """Yield absolute module candidates, including possible submodules of from-imports."""
     loaders = {"__import__", "import_module", "exec_module", "spec_from_file_location",
                "load_module", "exec", "eval"}
@@ -70,7 +71,9 @@ def shared_reference(selected: set[str], suites: set[str]) -> Path | None:
     # Any edge into a changed suite from outside it warrants all groups. Follow
     # local helpers and package initializers too, even outside tests/modules.
     pending = list(MODULES.rglob("*.py"))
-    pending.extend(Path("tests").glob("*.py"))
+    for entry in (Path("conftest.py"), Path("tests/conftest.py"), Path("tests/__init__.py")):
+        if entry.is_file():
+            pending.append(entry)
     seen = set()
     fixtures = tuple(f"tests/modules/{name}" for name in selected)
     while pending:
@@ -84,18 +87,22 @@ def shared_reference(selected: set[str], suites: set[str]) -> Path | None:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
                     value = os.fsdecode(node.value).replace("\\", "/")
-                    if owner not in selected and any(path in value for path in fixtures):
+                    # Pytest plugins can also be named by a dotted module string.
+                    if owner not in selected and any(path in value.replace(".", "/") for path in fixtures):
                         return file
             for name in imports(tree, ".".join(file.parent.parts)):
                 parts = name.split(".")
+                if parts[0] in selected and owner not in selected:
+                    return file  # A suite root is on the import path.
                 if parts[:2] == ["tests", "modules"] and len(parts) > 2:
                     if parts[2] in selected and owner not in selected:
                         return file
                     if parts[2] not in suites and not (MODULES / (parts[2] + ".py")).is_file():
                         return file  # Unknown export or missing suite.
                 path = Path(*parts)
-                if path.with_suffix(".py").is_file():
-                    pending.append(path.with_suffix(".py"))
+                source = path.with_suffix(".py")
+                if source.is_file():
+                    pending.append(source)
                 for directory in (path, *path.parents):
                     init = directory / "__init__.py"
                     if init.is_file():
