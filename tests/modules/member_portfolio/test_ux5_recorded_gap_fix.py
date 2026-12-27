@@ -1247,3 +1247,72 @@ def test_round5_restricted_closure_without_execution_access(portfolio, change):
     assert closed["status"] == "closed_administratively" and closed["resolved_by"]
     assert closed["resolution_note"] == "限制使用"
     assert "resolve_member_execution_discrepancy" not in p.view()["allowed_actions"]
+
+
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
+@pytest.mark.parametrize("interruption", ["conflict", "window", "continuous"])
+def test_round6_delivered_decision(portfolio, interruption):
+    p = portfolio
+    b = p.activate()
+    record = p.receive(p.event(b))
+    formal, pub = p.publish(record)
+    path = p.workspace_decision(record, formal, pub, b)
+    body = dict(customer_id=p.entry["customer_id"], contract_id=p.entry["contract_id"], publication_id=pub["id"],
+                intake_channel="phone", category="research_question", subject="配置原因", description="說明配置", priority="normal")
+    assert "open_member_follow_up" in p.view(ADVISOR)["allowed_actions"]
+    assert p.post(ADVISOR, "/service-cases", body).status_code == 201
+    if interruption == "conflict":
+        ok(p.bind(p.source(observed_at=b.source_as_of, holdings_digest="other")))
+        assert p.view()["status"] == "source_conflict"
+        newer = p.source(observed_at=utc_now())
+        ok(p.post(SUPERVISOR, p.route + "/portfolio", {
+            "source_snapshot_id": str(newer.id), "advisor_id": p.seeder.actor(ADVISOR),
+            "conflict_resolution_reason": "核定採用較新快照",
+        }, version=p.version()))
+    else:
+        if interruption == "window":
+            service = _service(p)
+            original = service.policy
+            service.policy = replace(original, freshness_window_seconds=60)
+            assert p.view()["status"] == "source_stale"
+        p.refresh()
+    for step in range(2):
+        if step:
+            if interruption == "window":
+                service.policy = original
+            p.refresh()
+        member = p.view(MEMBER)
+        advisor = p.view(ADVISOR)
+        assert member["status"] == "active"
+        assert bool(member["decisions"]) == (interruption == "continuous")
+        assert bool(advisor["decisions"]) == (interruption == "continuous")
+        assert p.post(ADVISOR, "/service-cases", body).status_code == 403
+        assert "open_member_follow_up" not in advisor["allowed_actions"]
+        if interruption != "continuous":
+            assert "report_member_portfolio_adoption" not in member["allowed_actions"]
+            assert pub["id"] not in p.feed()
+            assert p.post(MEMBER, path + "/adoption-reports", {"adoption": "adopted"},
+                          version=p.version()).status_code == 404
+        else:
+            assert advisor["decisions"][0]["follow_up_allowed"] is False
+
+
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
+def test_round6_coverage_period(portfolio):
+    from modules.analytics.domain import Period
+    from modules.analytics.module_facts import ModuleFacts
+    p = portfolio
+    p.activate()
+    before = utc_now()
+    p.terminate()
+    facts = ModuleFacts(lambda: p.world)
+
+    def coverage(at):
+        period = Period(at.date() - timedelta(days=1), at.date() + timedelta(days=1), at)
+        result = facts._dedicated_member_metric(p.world.tenant_id, "dedicated_data_coverage_rate", period)
+        assert not result.gaps
+        return [(x.numerator, x.denominator) for x in result.samples if x.id == p.entry["contract_id"]]
+
+    assert coverage(before) == [(1, 1)]
+    assert coverage(utc_now()) == [(0, 1)]
+    assert coverage(before + timedelta(days=36)) == []
