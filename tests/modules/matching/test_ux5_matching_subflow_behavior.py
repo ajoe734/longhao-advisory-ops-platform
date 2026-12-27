@@ -7,6 +7,7 @@ UX5-UC-03-A-N01 and A-E02 are already covered, see the table in ux5-matching-sub
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta
+import json
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -14,6 +15,7 @@ import pytest
 
 from longhao_platform.synthetic_seed import _consent, iso
 from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION
+from modules.contracts_entitlements.domain import wire_time
 from modules.kyc_suitability.domain import ActorContext
 from modules.matching.work_items import MATCHING_SOURCE
 from qa.test_ux_v4_matching import MEMBER, METRICS, REVIEWER, auth, catalog, matching_snapshot, staff_path
@@ -62,6 +64,21 @@ class Desk:
         if version is not None:
             headers["If-Match"] = f'"{version}"'
         return self.client.post(url, headers=headers, json=body)
+
+    def terminate_active_contract(self):
+        """Attach the customer's notice for these terms and this contract."""
+        contract_id = self.active["contract_id"]
+        url = f"/api/v1/contracts/{contract_id}"
+        at = wire_time(self.now)
+        terms = {"requested_at": at, "effective_at": at, "reason_code": "synthetic_termination",
+                 "refund_evaluation_required": False}
+        notice = {"purpose": "contract_termination", "contract_id": contract_id, **terms}
+        source = self.seeder.asset(
+            f"synthetic termination {uuid4()}", customer_id=self.customer, classification="customer_confidential",
+            content=json.dumps(notice, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        )
+        return self.send(url + "/termination", {**terms, "customer_request_evidence_id": source.asset_id},
+                         version=self.read(url, "contract-operator")["version"], actor="contract-operator")
 
     def command(self, body, **options):
         return self.send(self.path + "/evaluations", body, version=self.staff()["version"], **options)
@@ -964,13 +981,7 @@ def test_c_n01_a_handling_can_be_proposed_and_changes_no_contract(subscribable, 
 def test_c_n01_a_terminated_contract_cannot_be_continued(subscribable):
     desk = subscribable
     reevaluated(desk)
-    url = f"/api/v1/contracts/{desk.active['contract_id']}"
-    contract = desk.read(url, "contract-operator")
-    request = desk.seeder.asset("termination request", content="synthetic termination request", customer_id=desk.customer)
-    ended = desk.send(url + "/termination", {
-        "requested_at": iso(desk.now), "effective_at": iso(desk.now), "reason_code": "synthetic_termination",
-        "customer_request_evidence_id": request.asset_id, "refund_evaluation_required": False,
-    }, version=contract["version"], actor="contract-operator")
+    ended = desk.terminate_active_contract()
     assert ended.status_code == 200, ended.text
     refused(desk.judge("propose_service_handling", contract_id=desk.active["contract_id"], handling="continue"),
             409, "matching_contract_not_in_force")

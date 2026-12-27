@@ -608,12 +608,7 @@ def test_r1_supervisor_cannot_manually_suspend_with_reserved_condition_code(desk
 
 def test_a_terminated_contract_never_resumes(desk):
     desk.deny(*BOTH)
-    url = f"/api/v1/contracts/{desk.active['contract_id']}"
-    request = desk.seeder.asset("termination request", content="synthetic termination request", customer_id=desk.customer)
-    ended = desk.send(url + "/termination", {
-        "requested_at": iso(desk.now), "effective_at": iso(desk.now), "reason_code": "synthetic_termination",
-        "customer_request_evidence_id": request.asset_id, "refund_evaluation_required": False,
-    }, version=desk.read(url, "contract-operator")["version"], actor="contract-operator")
+    ended = desk.terminate_active_contract()
     assert ended.status_code == 200, ended.text
     desk.assess(BOTH)
     desk.world.tick()
