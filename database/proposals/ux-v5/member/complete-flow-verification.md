@@ -220,3 +220,20 @@ Claude 原件位於 .artifacts/ux5-member-dev-13-review-1991af15。組裝複本�
 ### 接回界線
 
 M02 路由及事件需由共用 steward 套用接合包，新增契約角色結案命令、回傳待辦版本、動作列與 M02 消費撤回事件。既有 M08 payload 不變。提案 SQL 增加結案歷史表，15 張表檢查強制 RLS，未變更核心 migration。M02 交易在隔離 PG 驗證，跨域與外部服務只使用合成轉接。未操作任何外部專案。UX5-MEMBER 仍保留 UX5-RESEARCH 相依、正式政策、供應商驗證、operational_acceptance_sha、ux_v5_acceptance_report 與同版獨審及 CI。
+
+### 第四輪最終接合基準與實跑（取代前述中間包）
+
+- dev 基準 `33f6414aef08e5eddf109443161a2f0ce262981f`。後續 #666 僅更新驗收索引與工具，無接合包交集。程式與測試 head `e9dc88882bbfbc463a4d1c4c179b3b827dc3d9f8`，其後僅本證據文件。候選 SHA 以 PR #658 和 handoff 為準。
+- 最終 `complete-flow.patch` SHA-256 `a4ca522a0204fb530204adcf5778611ae89709fc046005656728138e7aaeda8a`。依第三輪重建命令指定上述 base/code，22 檔，`git apply --index`、`git diff --cached --check` 皆 exit 0，`git write-tree` 得 `f79fa8ecc22c64ab31cb9fcc2f3b52a8476fcc3d`。由 581d60d0 到此包只新增 M02 host 的 active_advisor_actions=True，M05、契約與事件產物未再更動。
+- 代號沿用本檔上方 run13、M、F、P、H、E。所有 pytest 均用 -q --tb=short。記錄檔放本 task worktree 的 .artifacts 下。本機驗證結束，以下列出分層結果，不合併為單次全綠。
+
+| 範圍與版本 | 命令及結果 |
+|---|---|
+| 8fe36cc2 會員與 QA | `run13 -q "$M"/test_ux5*.py qa/test_ux_v4_member_{portfolio,research}.py --tb=short` 組裝 247 passed，exit 0，assembled.log。未組裝 228 passed、7 skipped、11 xfailed、1 failed，exit 1，raw.log。舊 OpenAPI 不接受 active 顧問新增動作，qa/test_ux_v4_member_portfolio.py:192 擋下。 |
+| M 舊版契約修正 | 15991040 起由接合 host 開啟 active 顧問更新與 M13 追蹤，舊版顧問不顯示且 POST 403。未組裝 `run13 -q qa/test_ux_v4_member_portfolio.py "$F" -k 'member_binding_rechecks or finding6 or round3_reporting' --tb=short` 含原失敗案例 7 passed，compat.log。e9dc8888 另跑 `"$F" -k round4_legacy` 1 passed，legacy.log。皆 exit 0。最後未再跑兩套完整會員目錄。 |
+| A 及六條流程 | 8fe36cc2 複本套用 581d60d0 的 M05 修正版，`run13 -q tests/modules/decision --tb=short` 169 passed，exit 0，decision-final.log。581d60d0 組裝 `run13 -q "$P" "$F" "$E" "$H" -k 'round4 or round3_verified or round3_assembled or uc09 or uc10' --tb=short` 55 passed，exit 0，cross-final.log，含 PG 與六子流程。 |
+| e9dc8888 最終組裝 | `run13 -q qa/test_ux_v4_member_portfolio.py "$F" tests/modules/decision/test_ux5_source_{authority,recovery}.py -k 'member_binding_rechecks or round4_publication or round4_profile or round4_remaining or test_every_timeout_is_atomic or test_retain_original_cannot' --tb=short` 8 passed，exit 0，assembled-compat.log。 |
+| 畫面 | 581d60d0 兩側 tsc exit 0，兩側 node 套件各 143 passed，離線 `run13 -q tests/e2e/ux5_uat/test_member.py --tb=short` 55 passed。e9dc8888 組裝 `node --test "$M"/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs` 143 passed，舊版 `node --test "$M"/ux5-execution-outcome-panel.test.mjs` 18 passed，exit 0。見 node-compat.log、node-legacy.log、uat-final.log。I 仍待 hosted。 |
+| 共用產物 | 組裝 `python scripts/check_contract_generator_parity.py` 和 `python scripts/validate_contracts.py` exit 0，14 模組、335 operations、655 schemas、76 events、607 正例、614 負例，parity.log、contracts.log。原工作樹已有未追蹤的管理端絕對依賴連結，公開檢查拒絕該連結，未動它。e9dc8888 乾淨複本 `python scripts/check_public_repository.py` 2622 files，exit 0。 |
+
+本輪未重跑 analytics、service_cases、compliance、contracts、recovery 全目錄。Claude 前輪在組裝前後皆觀察到 analytics 的 test_g6_g9_historical_crm 失敗，未在本卡宣告修復。VM 未啟動產品、瀏覽器或 Docker Compose。依 candidate-lifecycle，當前 ci.yml 無 quick-checks 工作，交審後由同版 PR 執行完整檢查。
