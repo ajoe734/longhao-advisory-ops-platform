@@ -1769,3 +1769,24 @@ test("S04.3 manual renewal takes the exact latest fee and end regardless of row 
   assert.equal(ui.posts[0].body.effective_at, latest.service_period_end);
   assert.equal(ui.posts[0].body.service_selections[0].quoted_price.amount, "42000.00");
 });
+
+for (const [name, update] of [
+  ["package", { package_version_id: uuid(91) }],
+  ["billing interval", { service_selections: [{ ...contract.service_selections[0], billing_interval: "month" }] }],
+  ["latest fee", { services: [{ ...contract.services[0], untaxed_service_amount: { currency: "TWD", amount: "42000.00" } }] }],
+  ["service identity", { services: [{ ...contract.services[0], contract_service_id: uuid(92) }] }],
+  ["decline", { services: [{ ...contract.services[0], auto_renew: false, renewal_instruction: "declined" }] }],
+  ["termination", { termination_effective_at: end }],
+]) test("S04.3 manual renewal rechecks same-version " + name + " before confirmation", async t => {
+  let changed = false;
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: () => instructionReply(changed ? { ...contract, ...update } : contract),
+    ["POST " + contractUrl + "/amendments"]: () => problem(409, "customer_consent_required"),
+  } });
+  const send = await prepareChange(ui, "renewal");
+  changed = true;
+  send.click();
+  await until(() => ui.confirms.length || drawer(ui).includes("續約條件已變更"), "rechecked terms");
+  assert.deepEqual(ui.confirms, []);
+  assert.deepEqual(ui.posts, []);
+});

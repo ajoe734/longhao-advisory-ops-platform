@@ -61,3 +61,28 @@ export function canRecord(contract: Contract, period: RenewalPeriod, decision: R
     && !contract.terminated_at && !contract.termination_effective_at && !["expired", "terminated"].includes(contract.state)
     && (decision === "authorized" ? period.canAuthorize && !period.autoRenew : period.decision !== "declined");
 }
+
+// The amendment copies the complete selection from the second GET. Verify
+// that it still represents the single service the operator reviewed.
+export function matchesManualRenewal(shown: Contract, fresh: Contract) {
+  const previous = latestServices(shown)?.[0];
+  const current = latestServices(fresh)?.[0];
+  const [original] = shown.service_selections;
+  const [terms] = fresh.service_selections;
+  return !!previous && !!current && !!original && !!terms
+    && shown.service_selections.length === 1 && fresh.service_selections.length === 1
+    && !fresh.terminated_at && !fresh.termination_effective_at
+    && shown.state === fresh.state && shown.package_version_id === fresh.package_version_id
+    && previous.contract_service_id === current.contract_service_id
+    && instantMicros(previous.service_period_start) === instantMicros(current.service_period_start)
+    && instantMicros(previous.service_period_end) === instantMicros(current.service_period_end)
+    && previous.untaxed_service_amount.currency === current.untaxed_service_amount.currency
+    && previous.untaxed_service_amount.amount === current.untaxed_service_amount.amount
+    && previous.auto_renew === current.auto_renew
+    && (previous.renewal_instruction ?? null) === (current.renewal_instruction ?? null)
+    && original.service_code === terms.service_code && original.offer_version === terms.offer_version
+    && original.quantity === terms.quantity && original.billing_interval === terms.billing_interval
+    && original.tax_mapping_version === terms.tax_mapping_version
+    && original.quoted_price.currency === terms.quoted_price.currency
+    && original.quoted_price.amount === terms.quoted_price.amount;
+}

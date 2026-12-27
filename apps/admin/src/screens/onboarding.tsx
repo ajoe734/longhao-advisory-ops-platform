@@ -4,7 +4,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, ReceiptContext, RegistrationQueue, RegistrationReviewPanel, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
-import { canRecord, matchesPeriod, renewalPeriod } from "../features/contracts_entitlements/renewalInstruction";
+import { canRecord, matchesManualRenewal, matchesPeriod, renewalPeriod } from "../features/contracts_entitlements/renewalInstruction";
 import type { RenewalInstruction, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
 import { canReadRefund } from "../features/subscriptions/refund";
@@ -618,6 +618,10 @@ function ContractCase({ id, fetcher, actor, operator, linkRefund }: { id: string
       const [terms] = value.service_selections;
       if (!terms) throw new Error("契約條件尚未確認。");
       const period = renewalPeriod(value);
+      if (!instruction && !termination && !matchesManualRenewal(currentContract, value)) {
+        setChangeError("續約條件已變更，未送出。請重新載入並核對方案、服務期間、費用與客戶意願。");
+        return;
+      }
       if (instruction) {
         const shown = renewalPeriod(currentContract);
         if (!period || !shown || !matchesPeriod(shown, period)
