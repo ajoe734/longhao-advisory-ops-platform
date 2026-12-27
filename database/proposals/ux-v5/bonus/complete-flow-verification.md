@@ -87,6 +87,20 @@ Antigravity 首輪鎖定 `44e25f35a4762a0639b61675a6eac31a27234aba`，舊 patch 
 - 最新核對的 `origin/dev` 為 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`。直接 `git apply --cached --check` 退出 1，受 #575 影響的五檔為 api/build_contracts.py、api/openapi.yaml、api/schema-index.json、config/rbac-matrix.csv、qa/test-catalog.json。母卡 steward 接回時，在此版匯出樹先排除這五檔套修補，以 8da16ff8 為共同祖先，對產生器、RBAC 和 QA 執行 `git merge-file`。QA 無衝突，前兩項保留新增 M12 lookup_commission_payout，緊接 dev 版 M13 get_service_response_draft 與其擴充角色。兩項衍生 schema 由產生器重建。
 - 隔離接回副本 `compat/` 依上述程序實跑 `python api/build_contracts.py`、`python scripts/check_contract_generator_parity.py`、`python scripts/validate_contracts.py` 皆退出 0，328 operations、638 schemas、75 events、593 正例與 600 反例（generate、cparity、ccontracts）。此對帳用中間版，最終版只增加診斷調整，契約相同。未移動母卡、修改 dev 或宣稱接回副本通過產品套件。
 
+## 退修後隔離回歸（057bd1f5，證據續補）
+
+同機原件位於 `/tmp/b8fix.ibFf/`。兩次直接執行隔離入口均未留下完整退出碼。`full` 首行對應中間版 b4b5f587，止於 finance，不計入最終結果。`final` 首行符合上列基準及修補 SHA-256，止於 Node TAP 開頭。以下依入口中各子程序的 `check=True` 及實際輸出分段核對，未宣稱單次全程退出 0。
+
+| 命令與原件 | 結果 |
+|---|---|
+| `python tests/diagnostics/test_ux5_bonus_complete_flow.py` 的 Python 套件（final） | 分別退出 0。commissions 63、crm 77、bonus 22、refund_chain 2、finance 6，共 170 passed。使用 --runxfail，G1–G12 逐案 PASSED，無跳過 |
+| 同入口 validate_contracts、check_contract_generator_parity、pglast、tsc -b（final） | 各退出 0。315 operations、611 schemas、75 events，571 正例、582 反例，生成器一致，SQL 23 條僅解析，admin 型別檢查通過 |
+| 上列 pytest 快速檢查（resume-smoke） | 退出 0，1 passed。獨立 index 重建 tree 與上表相符 |
+| `node --test tests/modules/commissions/ux5-policy-comparison.test.mjs tests/modules/commissions/ux5-rounding-guard.test.mjs`（resume-dom） | 退出 0，13 passed、0 skipped，含未知禁重送、部分拒付限失敗列、跨版本與延遲回應、補正及回溯影響 |
+| `python tests/diagnostics/ux5-bonus-policy-basis.py --control` 及 `--compare`（resume-control、resume-compare） | 各退出 0，掛載 App 的單版及雙版均 PASS，含歸因變更、恢復、新增收入後兩列 |
+
+末兩列在新匯出目錄 `/tmp/b8resume.5TLO` 依同一入口的 git archive、套用前檢查、套用與反向檢查、admin 依賴連結及 PYTHONPATH 設定續跑。Python 3.12、Node 22.23.5，使用行程內 TestClient 和 jsdom。Starlette 棄用警告仍存在。
+
 ## 首輪送審前執行紀錄（44e25f35）
 
 Python 3.12，Node 22.23.5。套用後 Python 工作目錄為匯出的根，`PYTHONPATH=.:apps/api/src`。下表的模組及 QA 套件各自用獨立程序，與入口相同的 pytest 參數，實跑另選用 PyYAML 的安全 C loader。
