@@ -204,3 +204,38 @@ def test_changed_fixture_cannot_leave_a_broken_consumer_green(repo, statement, n
     output = run(base, expected=1)
     assert "refund exit=1 tests=1" in output
     assert "failed: refund" in output
+
+
+@pytest.mark.parametrize("source", [
+    "from tests.modules import unknown",
+    "from tests.modules import *",
+    "from .. import",
+    "from ....unknown import value",
+    "import importlib as lib\nlib.import_module(target)",
+    "from importlib import import_module as load\nload(target)",
+    "__import__(target)",
+    "fixture = 'tests/modules/ux5_ledger/data.json'",
+    "fixture = b'tests/modules/ux5_ledger/data.json'",
+])
+def test_uncertain_or_shared_helper_runs_every_group(repo, source):
+    write("tests/modules/support.py", source + "\n")
+    base = commit()
+    write(LEDGER, PASS + "# edit\n")
+    commit()
+    output = run(base)
+    assert "selected=finance_control,refund,ux5_ledger skipped_groups=0" in output
+    assert "refund exit=0 tests=1 passed=1" in output
+
+
+def test_transitive_external_helper_and_package_export(repo):
+    write("tests/__init__.py", "")
+    write("tests/modules/__init__.py", "")
+    write("tests/modules/ux5_ledger/__init__.py", "")
+    write("helpers/__init__.py", "from .shared import amount\n")
+    write("helpers/shared.py", "from tests.modules.ux5_ledger.test_entry import amount\n")
+    write(REFUND, "from helpers import amount\n\ndef test_amount(): assert amount == 1\n")
+    write(LEDGER, PASS + "amount = 1\n")
+    base = commit()
+    write(LEDGER, PASS + "amount = 2\n")
+    commit()
+    assert "refund exit=1 tests=1" in run(base, expected=1)

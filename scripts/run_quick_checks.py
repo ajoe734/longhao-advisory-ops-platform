@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ast
+from importlib.util import resolve_name
 import os
 from pathlib import Path
 import subprocess
@@ -41,6 +43,68 @@ def changes(base: str, candidate: str) -> tuple[str, str, list[str]]:
     return ancestor[0], head, [os.fsdecode(path) for path in raw[:-1].split(b"\0")]
 
 
+def imports(tree: ast.AST, package: str):
+    """Yield absolute module candidates, including possible submodules of from-imports."""
+    loaders = {"__import__", "import_module", "exec_module", "spec_from_file_location",
+               "load_module", "exec", "eval"}
+    for node in ast.walk(tree):
+        if ((isinstance(node, ast.Name) and node.id in loaders)
+                or (isinstance(node, ast.Attribute) and node.attr in loaders)):
+            raise ValueError("dynamic import")
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in {"tests", "tests.modules"}:
+                    raise ValueError("unbounded package access")
+                yield alias.name
+        elif isinstance(node, ast.ImportFrom):
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            yield module
+            for alias in node.names:
+                if (alias.name in loaders or alias.name == "*"
+                        or (module == "tests" and alias.name == "modules")):
+                    raise ValueError("unbounded import")
+                yield f"{module}.{alias.name}"
+
+
+def shared_reference(selected: set[str], suites: set[str]) -> Path | None:
+    # Any edge into a changed suite from outside it warrants all groups. Follow
+    # local helpers and package initializers too, even outside tests/modules.
+    pending = list(MODULES.rglob("*.py"))
+    pending.extend(Path("tests").glob("*.py"))
+    seen = set()
+    fixtures = tuple(f"tests/modules/{name}" for name in selected)
+    while pending:
+        file = pending.pop()
+        if file in seen:
+            continue
+        seen.add(file)
+        owner = file.parts[2] if file.is_relative_to(MODULES) else None
+        try:
+            tree = ast.parse(file.read_bytes(), filename=str(file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+                    value = os.fsdecode(node.value).replace("\\", "/")
+                    if owner not in selected and any(path in value for path in fixtures):
+                        return file
+            for name in imports(tree, ".".join(file.parent.parts)):
+                parts = name.split(".")
+                if parts[:2] == ["tests", "modules"] and len(parts) > 2:
+                    if parts[2] in selected and owner not in selected:
+                        return file
+                    if parts[2] not in suites and not (MODULES / (parts[2] + ".py")).is_file():
+                        return file  # Unknown export or missing suite.
+                path = Path(*parts)
+                if path.with_suffix(".py").is_file():
+                    pending.append(path.with_suffix(".py"))
+                for directory in (path, *path.parents):
+                    init = directory / "__init__.py"
+                    if init.is_file():
+                        pending.append(init)
+        except (ImportError, OSError, SyntaxError, ValueError, RecursionError):
+            return file
+    return None
+
+
 def select(paths: list[str], suites: set[str]) -> tuple[set[str], str]:
     selected = set()
     for path in paths:
@@ -58,16 +122,9 @@ def select(paths: list[str], suites: set[str]) -> tuple[set[str], str]:
 
     if not selected:
         return selected, "tooling only"
-    # Some test modules provide fixtures to other suites (e.g. service_cases
-    # to analytics). A cross-suite reference also makes transitive use possible.
-    references = tuple(pattern.encode() for name in selected
-                       for pattern in (f"tests.modules.{name}", f"tests/modules/{name}",
-                                       f"from tests.modules import {name}"))
-    for name in sorted(suites - selected):
-        for file in (MODULES / name).rglob("*.py"):
-            data = file.read_bytes()
-            if any(pattern in data for pattern in references):
-                return suites, f"all (shared tests referenced by {file})"
+    source = shared_reference(selected, suites)
+    if source:
+        return suites, f"all (shared tests or uncertain dependencies in {source})"
     return selected, "direct module tests"
 
 
