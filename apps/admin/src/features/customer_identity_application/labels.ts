@@ -42,6 +42,7 @@ export const blockerLabel: Record<string, string> = {
   application_terminal: "此申辦已結束，不能再取消",
   evidence_already_recorded: "此依據已在原案中",
   evidence_not_found: "找不到這筆依據，請確認編號",
+  sign_up_proof_not_evidence: "這是帳號註冊時的驗證紀錄，不能作為本人驗證依據",
   identity_evidence_required: "聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據",
   merge_impact_unavailable: "契約或款項來源暫時無法取得，不能核准",
   merge_ownership_unresolved: "兩邊都有未了結的契約或款項，須先由契約與財務人員完成歸屬",
