@@ -1,0 +1,37 @@
+diff --git a/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py b/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+index 017d91fe..76376c31 100644
+--- a/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
++++ b/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+@@ -1620,6 +1620,8 @@ def test_uc04_b_n01_an_unknown_result_is_looked_up_before_the_return_is_sent_aga
+             real(*args, **kwargs)
+         raise TimeoutError("synthetic lost answer")
+
++    # Every HTTP request can tick the worker, including the intervening acceptance attempt.
++    _advance_clock(monkeypatch, harness, datetime.now(timezone.utc))
+     with monkeypatch.context() as outage:
+         outage.setattr(m01, "request_correction_for_company_return", lost)
+         case.send(correction_items=["customer_data"], requested_fields=["risk_tolerance"])
+@@ -1631,11 +1633,22 @@ def test_uc04_b_n01_an_unknown_result_is_looked_up_before_the_return_is_sent_aga
+     assert case.accept(422).body["code"] == "gate_not_satisfied"
+
+     monkeypatch.setattr(m01, "request_correction_for_company_return", lambda *args, **kwargs: sent.append(args) or real(*args, **kwargs))
+-    _advance_clock(monkeypatch, harness, datetime.now(timezone.utc) + timedelta(minutes=10))
++    retry_at = job.next_attempt_at
++    assert retry_at is not None and retry_at > harness.now
++    _advance_clock(monkeypatch, harness, retry_at - timedelta(microseconds=1))
++    harness.world.tick()
++    (pending,) = case.recorded()[1]
++    assert (pending.id, pending.status, pending.attempt_count, len(sent)) == (job.id, "retry", 1, 1)
++    assert [len(rows) for rows in case.asked()] == ([1, 1] if recorded else [0, 0])
++
++    _advance_clock(monkeypatch, harness, retry_at)
+     harness.world.tick()
+     (job,) = case.recorded()[1]
+     assert (job.status, job.result["state"], len(sent)) == ("done", "correction_requested", 1 if recorded else 2)
+     assert (len(case.asked()[0]), len(case.asked()[1])) == (1, 1)
++    harness.world.tick()
++    assert len(sent) == (1 if recorded else 2)
++    assert [len(rows) for rows in (*case.recorded(), *case.asked())] == [1, 1, 1, 1]
+
+
+ def test_uc04_b_n01_a_return_m01_refuses_waits_for_a_person_and_keeps_holding(harness, m01, monkeypatch):

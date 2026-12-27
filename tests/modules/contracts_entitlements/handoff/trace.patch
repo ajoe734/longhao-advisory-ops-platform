@@ -1,0 +1,73 @@
+diff --git a/docs/modules/M02-contracts_entitlements.md b/docs/modules/M02-contracts_entitlements.md
+index 000210253003167710843e1dd6be0464149fa8cc..12033db4e1909eab227b70a9878c286a68d63edd 100644
+--- a/docs/modules/M02-contracts_entitlements.md
++++ b/docs/modules/M02-contracts_entitlements.md
+@@ -103,6 +103,7 @@ Pantheon、Agora／Servant、LegendFlow均為外部系統。本次僅建立串
+ | decide_company_acceptance | POST /applications/{application_id}/company-acceptance | CompanyAcceptanceRequest | CompanyAcceptance | company_acceptor | If-Match 必須 |
+ | get_contract | GET /contracts/{contract_id} | — | Contract | contract_operator | 依OpenAPI |
+ | create_contract_amendment | POST /contracts/{contract_id}/amendments | AmendmentRequest | Application | contract_operator | If-Match 必須 |
++| record_renewal_instruction | POST /contracts/{contract_id}/renewal-instructions | RenewalInstructionRequest | Contract | contract_operator | If-Match 與 Idempotency-Key 必須 |
+ | terminate_contract | POST /contracts/{contract_id}/termination | TerminationRequest | Contract | contract_operator | If-Match 必須 |
+ | list_customer_entitlements | GET /customers/{customer_id}/entitlements | — | EntitlementPage | contract_operator | 依OpenAPI |
+ | evaluate_entitlements | POST /contracts/{contract_id}/entitlement-evaluations | EntitlementEvaluationRequest | EntitlementDecision | entitlement_service | If-Match 必須 |
+@@ -117,6 +118,7 @@ OpenAPI是wire contract權威；完整required欄位、錯誤、headers、auth
+ | application.customer_signed | 發出 | M02 | M01,M03,M04,M10 | customer_confidential | 1.0.0 |
+ | application.company_decided | 發出 | M02 | M01,M10,M14 | customer_confidential | 1.0.0 |
+ | contract.effective | 發出 | M02 | M10,M11,M14 | customer_confidential | 1.0.0 |
++| contract.renewal_instruction_recorded | 發出 | M02 | M10,M14 | customer_confidential | 1.0.0 |
+ | contract.terminated | 發出 | M02 | M09,M10,M11,M14 | customer_confidential | 1.0.0 |
+ | entitlement.changed | 發出 | M02 | M08,M09,M10 | customer_confidential | 1.0.0 |
+ | contract.service_ended | 發出 | M02 | M11,M10,M14 | customer_confidential | 1.0.0 |
+@@ -266,6 +268,16 @@ OpenAPI是wire contract權威；完整required欄位、錯誤、headers、auth
+ - API：`terminate_contract`, `get_contract`
+ - 證據：`contract.contract`、audit/correlation與適用外部receipt。
+
++### UAT-M02-015 · [客戶明示不續約後保留已付期間](../ux-v5/text/UC_11.txt)
++
++- 客服收到意願後轉契約營運核對本人原件、契約版本、原件時點及同一期完整服務。遇申訴或 AML 限制先交專責。
++- 付款前依授權原件登記 `authorized`，以 M02 確認全組可授權為準。依不續約原件登記 `declined`，包括從未授權的客戶。沒有登記時不得依 `auto_renew=false` 推定拒絕。
++- 結果未知時以 `get_contract` 及原 `X-Contract-Change-Operation`、`X-Contract-Change-Key` 查核本人收據。驗證同鍵重送不重複發送事件，缺少同組服務、原件不符及無權角色均遭拒。
++- 按事件所指服務期核對 M10 提案結束及 M14 續訂意願。核對原契約及已付權益至期末仍有效，登記操作不得觸發終止、退款、收款或開通。事件不得帶出原件。
++- 證據包括原件摘要、受影響的服務識別、操作與版本、稽核、事件及期末前後的權益紀錄。
++
++同期指示須核對客戶要求時間，早於最近一筆意願的原件不能覆蓋後來的決定。另行改約時，如承接的服務已登記不續約，新的改約同意摘要還須包含當前 `contract_version` 及最近一次拒絕的原件識別 `after_nonrenewal`。前次同意即使金額相同也不得沿用。
++
+ ## 15. 可觀測性與營運交付
+
+ 每個命令保存actor、tenant、purpose、aggregate/version、correlation/causation、policy/schema、result及必要原因。提供成功率、拒絕率、P95處理時間、queue age、重試／DLQ與依賴健康，使用module與error class標籤，避免customer_id高基數與明文PII。每個持久化job有lease、attempt、next_attempt_at與人工重驅原因；操作runbook需示範一個真實本模組失敗與恢復案例。
+diff --git a/docs/modules/M10-crm.md b/docs/modules/M10-crm.md
+index c64c813165a4cb7777be696ffd3fd2e8be40d3d9..3671421a81cdd34505dce75967019e397430c9f1 100644
+--- a/docs/modules/M10-crm.md
++++ b/docs/modules/M10-crm.md
+@@ -115,6 +115,7 @@ OpenAPI是wire contract權威；完整required欄位、錯誤、headers、auth
+ | application.customer_signed | ／接收 | M02 | M01,M03,M04,M10 | customer_confidential | 1.0.0 |
+ | application.company_decided | ／接收 | M02 | M01,M10,M14 | customer_confidential | 1.0.0 |
+ | contract.effective | ／接收 | M02 | M10,M11,M14 | customer_confidential | 1.0.0 |
++| contract.renewal_instruction_recorded | ／接收 | M02 | M10,M14 | customer_confidential | 1.0.0 |
+ | contract.terminated | ／接收 | M02 | M09,M10,M11,M14 | customer_confidential | 1.0.0 |
+ | entitlement.changed | ／接收 | M02 | M08,M09,M10 | customer_confidential | 1.0.0 |
+ | ownership.assignment_changed | ／接收 | M11 | M10,M12,M13 | customer_confidential | 1.0.0 |
+diff --git a/docs/modules/M14-finance_control.md b/docs/modules/M14-finance_control.md
+index 174cccef789395cae859920e8ed8af326a774f5e..e18d35d07c278cd79589cfa8737e9234583a34f8 100644
+--- a/docs/modules/M14-finance_control.md
++++ b/docs/modules/M14-finance_control.md
+@@ -151,6 +151,7 @@ OpenAPI是wire contract權威；完整required欄位、錯誤、headers、auth
+ | finance.payment_failed | 發出 | M14 | M10 | customer_confidential | 1.0.0 |
+ | application.company_decided | ／接收 | M02 | M01,M10,M14 | customer_confidential | 1.0.0 |
+ | contract.effective | ／接收 | M02 | M10,M11,M14 | customer_confidential | 1.0.0 |
++| contract.renewal_instruction_recorded | ／接收 | M02 | M10,M14 | customer_confidential | 1.0.0 |
+ | contract.terminated | ／接收 | M02 | M09,M10,M11,M14 | customer_confidential | 1.0.0 |
+ | commission.run_approved | ／接收 | M12 | M14 | internal | 1.0.0 |
+ | commission.adjustment_recorded | ／接收 | M12 | M14 | internal | 1.0.0 |
+diff --git a/qa/traceability.csv b/qa/traceability.csv
+index e91b1ec5fd594abe154659f64182043bbedc8c80..f07909fa461de10fb5f3ac80b862b9204420b4c8 100644
+--- a/qa/traceability.csv
++++ b/qa/traceability.csv
+@@ -23,6 +23,7 @@ REQ-M02-009,M02,續約預建不提前給權限,docs/modules/M02-contracts_entitl
+ REQ-M02-010,M02,公司接受權限需職務且防自審,docs/modules/M02-contracts_entitlements.md,agents/task-packets/M02-contracts_entitlements.md,2,decide_company_acceptance,contract.company_acceptance,UAT-M02-010,NOT_RUN
+ REQ-M02-011,M02,權限事件延遲不以網站快取越權,docs/modules/M02-contracts_entitlements.md,agents/task-packets/M02-contracts_entitlements.md,2,suspend_entitlement;evaluate_entitlements,contract.entitlement_decision,UAT-M02-011,NOT_RUN
+ REQ-M02-012,M02,終止與留存各自生效,docs/modules/M02-contracts_entitlements.md,agents/task-packets/M02-contracts_entitlements.md,2,terminate_contract;get_contract,contract.contract,UAT-M02-012,NOT_RUN
++UC-11-F-E04,M02,客戶明示不續約後保留已付期間,docs/modules/M02-contracts_entitlements.md,agents/task-packets/M02-contracts_entitlements.md,2,record_renewal_instruction;get_contract;list_customer_entitlements,contract.contract;contract.contract_service;contract.entitlement,UAT-M02-015,NOT_RUN
+ REQ-M03-001,M03,簽署後可開始線上 KYC,docs/modules/M03-kyc_suitability.md,agents/task-packets/M03-kyc_suitability.md,3,create_kyc_submission;submit_kyc,kyc.submission,UAT-M03-001,NOT_RUN
+ REQ-M03-002,M03,缺必填欄位不得完成審核,docs/modules/M03-kyc_suitability.md,agents/task-packets/M03-kyc_suitability.md,3,submit_kyc,kyc.submission,UAT-M03-002,NOT_RUN
+ REQ-M03-003,M03,OCR 輔助不覆寫客戶原始答案,docs/modules/M03-kyc_suitability.md,agents/task-packets/M03-kyc_suitability.md,3,get_kyc_submission,kyc.submission_document,UAT-M03-003,NOT_RUN
