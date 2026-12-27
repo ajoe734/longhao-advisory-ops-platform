@@ -1454,7 +1454,7 @@ class FakeGitHub:
 
     def add_run(self, event, jobs=None, head=None, run_status="completed", conclusion="success", **fields):
         """`jobs` maps a job name to its conclusion; None means it is still running."""
-        run_id = len(self.runs) + 1
+        run_id = max((run["id"] for run in self.runs), default=0) + 1
         run = {"id": run_id, "run_attempt": 1, "workflow_id": 7, "path": POLICY["workflow"], "event": event,
                "head_branch": self.pr["headRefName"], "head_sha": head or self.pr["headRefOid"],
                "pull_requests": [{"number": 5}] if event == "pull_request" else [],
@@ -2336,6 +2336,31 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                 self.assertFalse(self.task().get("merge_sha"))
         self.hub.runs.remove(extra)
         self.assertEqual(self.sync()["status"], "acceptance")
+
+    def _extra_run(self, jobs=("chrome", "edge"), **fields):
+        """Another pull_request workflow on the merged head, as GitHub returns it after the merge."""
+        repo = {"full_name": self.hub.REPO}
+        fields = {"workflow_id": 41, "path": ".github/workflows/ux5-audit-browser.yml", "pull_requests": [],
+                  "repository": repo, "head_repository": repo, "updated_at": self.hub.now.isoformat(),
+                  "created_at": self.hub.runs[-1]["created_at"], **fields}
+        return self.hub.add_run("pull_request", dict.fromkeys(jobs, "success"), **fields)
+
+    def test_deleted_links_of_two_workflows_settle_once(self):
+        previous, current, pr = self._closed_run_without_links()
+        self.hub.runs.remove(previous)
+        extra = self._extra_run()
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, pr["number"])
+        original = copy.deepcopy(observation)
+        accepted = self.sync()
+        self.assertEqual(self.shown(accepted), ("acceptance", "success", "not_run", "success"), accepted["next"])
+        self.assertEqual(accepted["merge_sha"], pr["merge_commit_sha"])
+        self.assertEqual((accepted["ci_run_url"], accepted["full_check_run_url"]), (current["html_url"],) * 2)
+        for _ in range(3):
+            self.assertEqual(self.sync(), accepted)
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
+        self.assertEqual(len(self.events("candidate_auto_merge_requested")), 1)
+        self.assertEqual([run["pull_requests"] for run in (current, extra)], [[], []])
+        self.assertEqual(github_bus.candidate_pr_observation(self.hub.REPO, pr["number"]), original)
 
     def test_merged_pr_with_unverified_duplicate_waits_for_jobs_lookup(self):
         previous, _ = self.hub.profile_runs()
