@@ -737,6 +737,7 @@ function readOnly() {
   assert.ok(!consent());
   assert.ok(button("確認簽署").disabled);
   assert.match(document.querySelector("#sign-blocked").textContent, /這裡只供查看先前的簽署紀錄，不能簽署/);
+  assert.doesNotMatch(page(), /資格有效/, "the lookup made on S07.1 ended there");
 }
 /** The original batch was refused and the signer is back on S07.1. */
 async function backFromRefusedBatch(t) {
