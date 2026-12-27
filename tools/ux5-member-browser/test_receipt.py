@@ -1,0 +1,44 @@
+"""Run the same seed and API preconditions without a listener on developer machines."""
+import os
+import subprocess
+
+import pytest
+
+from run_member import capture, verify
+from qa.test_ux_v4_member_portfolio import scenario  # noqa: F401
+from test_ux5_member_subflow_behavior import (  # noqa: F401
+    MEMBER, OTHER_MEMBER, decisions_in_memory, portfolio,
+)
+
+
+def test_journey(portfolio):
+    p = portfolio
+    assert p.world.service("M02", "member_portfolio_consumer") is not None
+    source = p.activate()
+    record = p.receive(p.event(source))
+    report, publication = p.publish(record)
+    path = p.workspace_decision(record, report, publication, source)
+    view = p.view(MEMBER)
+    decision, = view["decisions"]
+    assert decision["delivery_state"]
+    assert "report_member_portfolio_adoption" in view["allowed_actions"]
+    assert p.get(MEMBER, path + "/execution-outcome")["verified_execution"] is None
+    p.get(OTHER_MEMBER, p.route, status=404)
+    assert not p.world.failures
+    if os.getenv("MEMBER_CAPTURE") == "1":
+        binding = dict(head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                       tree=subprocess.check_output(["git", "write-tree"], text=True).strip(),
+                       run=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+                       contract=view["contract_id"], decision=decision["decision_id"], case=record.json()["id"],
+                       snapshot=view["portfolio"]["source_snapshot_id"], version=view["version"])
+        capture(p.client.app, binding)
+        after = p.view(MEMBER)
+        assert after["version"] == view["version"] + 1
+        assert after["decisions"][0]["adoption_status"] == "adopted"
+        assert not p.world.failures
+
+
+def test_reject_incomplete_receipt(tmp_path):
+    (tmp_path / "receipt.json").write_text('{"binding": {}, "images": {}}')
+    with pytest.raises(AssertionError):
+        verify(tmp_path, {})
