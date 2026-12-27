@@ -1270,6 +1270,8 @@ class MemberPortfolioService:
             "contract_id": str(service.contract_id),
             "customer_id": str(service.customer_id),
             "member_id": str(principal.actor_id),
+            "workspace_version": command.expected_version + 1,
+            "authorization_version": len(state["authorizations"]),
             "kind": "delete",
             "reason": reason,
             "requested_at": wire_time(datetime.now(timezone.utc)),

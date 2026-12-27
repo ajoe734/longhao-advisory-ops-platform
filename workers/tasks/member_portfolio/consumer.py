@@ -1,9 +1,9 @@
 """Idempotent inbox consumer for M08 publication.created, M02 member_portfolio.changed, and M02 entitlement.changed."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
-from threading import Lock, RLock
+from threading import RLock
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -32,6 +32,12 @@ class RemainingServiceReview:
     privacy_kind: str | None = None
     enforced_at: str | None = None
     review_id: str | None = None
+
+    def handoff_id(self) -> UUID:
+        # Preserve previous stop-use IDs. Each deletion has its own request ID.
+        suffix = f":{self.review_id}" if self.privacy_kind == "delete" else ""
+        return uuid5(NAMESPACE_URL, f"longhao:privacy-handoff:{self.tenant_id}:{self.contract_id}:"
+                     f"{self.privacy_kind}:{self.authorization_version}:{self.reason}{suffix}")
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -97,18 +103,11 @@ class MemberPortfolioEventConsumer:
         self.service = service
         self._resolve_publication = resolve_publication
         self._on_privacy_handoff = on_privacy_handoff
-        self._lock = RLock()
-        self._key_locks: dict[tuple[str, str], Lock] = {}
-        self._inbox: dict[tuple[str, str], tuple[str, str]] = {}
-        self._remaining_reviews: dict[tuple[UUID, str], RemainingServiceReview] = {}
-
-    def _key_lock(self, key: tuple[str, str]) -> Lock:
-        with self._lock:
-            lock = self._key_locks.get(key)
-            if lock is None:
-                lock = Lock()
-                self._key_locks[key] = lock
-            return lock
+        # Consumer instances sharing an in-memory repository must also share
+        # receipt and review state. PG uses its own transaction-scoped lock.
+        self._lock, self._inbox, self._remaining_reviews = vars(service.runtime.store).setdefault(
+            "_member_consumer_state", (RLock(), {}, {}),
+        )
 
     def _store_inbox_lookup(self, tenant_id: str, producer: str, event_id: str) -> tuple[str, str] | None:
         store = self.service.runtime.store
@@ -119,7 +118,7 @@ class MemberPortfolioEventConsumer:
             except (ValueError, TypeError):
                 return None
         with self._lock:
-            return self._inbox.get((tenant_id, event_id))
+            return self._inbox.get((tenant_id, producer, event_id))
 
     def _store_inbox_record(self, envelope: dict[str, Any], result_code: str) -> None:
         tenant_id = envelope["tenant_id"]
@@ -149,24 +148,11 @@ class MemberPortfolioEventConsumer:
             except (ValueError, TypeError):
                 pass
         with self._lock:
-            self._inbox[(tenant_id, event_id)] = (digest, result_code)
+            self._inbox[(tenant_id, producer, event_id)] = (digest, result_code)
 
     def _save_review(self, review: RemainingServiceReview) -> None:
         review_id = review.review_id or f"{review.contract_id}:v{review.authorization_version}:{review.reason}"
-        stored = RemainingServiceReview(
-            tenant_id=review.tenant_id,
-            contract_id=review.contract_id,
-            customer_id=review.customer_id,
-            authorization_version=review.authorization_version,
-            recorded_at=review.recorded_at,
-            reason=review.reason,
-            privacy_handoff_id=review.privacy_handoff_id,
-            removed_scopes=review.removed_scopes,
-            remaining_scopes=review.remaining_scopes,
-            privacy_kind=review.privacy_kind,
-            enforced_at=review.enforced_at,
-            review_id=review_id,
-        )
+        stored = replace(review, review_id=review_id)
         save_fn = getattr(self.service.runtime.store, "save_remaining_review", None)
         if callable(save_fn):
             save_fn(
@@ -208,8 +194,8 @@ class MemberPortfolioEventConsumer:
         event_type = envelope.get("event_type")
         if not tenant_id or not event_id:
             return ConsumeOutcome("ignored", "invalid_envelope")
-        key = (tenant_id, event_id)
-        with self._key_lock(key):
+        guard = getattr(self.service.runtime.store, "consumer_lock", None)
+        with guard(UUID(tenant_id), producer, event_id) if guard else self._lock:
             prior = self._store_inbox_lookup(tenant_id, producer, event_id)
             if prior is not None:
                 if prior[0] != digest:
@@ -259,29 +245,6 @@ class MemberPortfolioEventConsumer:
         register(ref)
         return "member_decision_projected"
 
-    def _resolve_auth_index(
-        self, tenant: UUID, contract_id: UUID, auths: list[dict], envelope: dict[str, Any],
-    ) -> int:
-        payload = envelope.get("payload") or {}
-        explicit = payload.get("authorization_version")
-        if isinstance(explicit, int) and 1 <= explicit <= len(auths):
-            return explicit - 1
-        agg_ver = envelope.get("aggregate_version")
-        if isinstance(agg_ver, int) and agg_ver >= 1:
-            outbox_fn = getattr(self.service.runtime.store, "outbox", None)
-            if callable(outbox_fn):
-                count = sum(
-                    1 for ev in outbox_fn(tenant)
-                    if ev.aggregate_type == AGGREGATE
-                    and ev.aggregate_id == contract_id
-                    and ev.event_type == _M02_CHANGED
-                    and (ev.payload or {}).get("change") == "authorization"
-                    and ev.aggregate_version <= agg_ver
-                )
-                if 1 <= count <= len(auths):
-                    return count - 1
-        return len(auths) - 1
-
     def _handle_workspace_change(self, envelope: dict[str, Any]) -> str:
         payload = envelope.get("payload") or {}
         if payload.get("change") != "authorization":
@@ -296,21 +259,24 @@ class MemberPortfolioEventConsumer:
             return "workspace_not_found"
         now_iso = wire_time(datetime.now(timezone.utc))
 
-        # Check explicit deletion requests first (distinct from decline/withdrawal).
-        privacy_reqs = record.state.get("privacy_requests") or []
-        existing_ids = {row.review_id for row in self.remaining_reviews(tenant)}
-        for req in privacy_reqs:
-            if req.get("kind") != "delete":
-                continue
+        # A deletion shares the authorization event family, but never
+        # occupies an authorization sequence number.
+        version = envelope.get("aggregate_version")
+        deletions = {row["workspace_version"]: row for row in record.state.get("privacy_requests", ())}
+        versions = sorted(ev.aggregate_version for ev in self.service.runtime.store.outbox(tenant)
+                          if ev.aggregate_type == AGGREGATE and ev.aggregate_id == contract_id
+                          and ev.event_type == _M02_CHANGED and ev.payload.get("change") == "authorization")
+        if version not in versions:
+            return "invalid_workspace_change"
+        if version in deletions:
+            req = deletions[version]
             review_id = f"{contract_id}:privacy:{req['id']}"
-            if review_id in existing_ids:
-                continue
             customer_id = UUID(req["customer_id"]) if req.get("customer_id") else None
             review = RemainingServiceReview(
                 tenant_id=tenant,
                 contract_id=contract_id,
                 customer_id=customer_id,
-                authorization_version=len(record.state.get("authorizations") or ()),
+                authorization_version=req["authorization_version"],
                 recorded_at=req["requested_at"],
                 reason="explicit_deletion_request",
                 privacy_kind="delete",
@@ -326,7 +292,9 @@ class MemberPortfolioEventConsumer:
         auths = record.state.get("authorizations") or []
         if not auths:
             return "authorization_missing"
-        idx = self._resolve_auth_index(tenant, contract_id, auths, envelope)
+        idx = sum(v < version and v not in deletions for v in versions)
+        if idx >= len(auths):
+            return "authorization_missing"
         target = auths[idx]
         prior = auths[idx - 1] if idx > 0 else None
         target_scopes = set(target.get("scopes") or ())
@@ -443,11 +411,11 @@ class MemberPortfolioEventConsumer:
     def _invoke_privacy_handoff(self, review: RemainingServiceReview) -> str | None:
         if review.privacy_kind is None:
             return None
+        for saved in self.remaining_reviews(review.tenant_id):
+            if saved.review_id == review.review_id:
+                return saved.privacy_handoff_id
         if self._on_privacy_handoff is not None:
             handoff_id = self._on_privacy_handoff(review)
             if handoff_id is not None:
                 return handoff_id
-        return str(uuid5(
-            NAMESPACE_URL,
-            f"longhao:privacy-handoff:{review.tenant_id}:{review.contract_id}:{review.privacy_kind}:{review.authorization_version}:{review.reason}",
-        ))
+        return str(review.handoff_id())

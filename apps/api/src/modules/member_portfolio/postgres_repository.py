@@ -331,6 +331,14 @@ class PostgresRepository:
 
     # -- durable consumer inbox & remaining-service reviews ----------------------
 
+    @contextmanager
+    def consumer_lock(self, tenant: UUID, producer: str, event_id: str):
+        # Serialize the entire lookup / handoff / receipt interval across processes.
+        with self._connection(tenant, write=True) as db:
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                       (f"member-inbox:{tenant}:{producer}:{event_id}",))
+            yield
+
     def lookup_inbox(self, tenant_id: UUID, consumer: str, producer: str, event_id: UUID) -> tuple[str, str] | None:
         with self._connection(tenant_id, write=False) as db:
             row = db.execute("""

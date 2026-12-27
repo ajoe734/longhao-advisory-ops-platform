@@ -480,6 +480,7 @@ def test_workers_project_published_decision_and_queue_remaining_service_review(p
     auth_env = {
         "tenant_id": str(binding.tenant_id),
         "event_id": f"auth-evt-{p.version()}",
+        "aggregate_version": p.version() - 1,
         "event_type": "member_portfolio.changed",
         "payload_sha256": "b" * 64,
         "payload": {"contract_id": str(binding.contract_id), "change": "authorization"},
@@ -497,6 +498,7 @@ def test_workers_project_published_decision_and_queue_remaining_service_review(p
     reauth_env = {
         "tenant_id": str(binding.tenant_id),
         "event_id": f"auth-evt-{p.version()}",
+        "aggregate_version": p.version() - 1,
         "event_type": "member_portfolio.changed",
         "payload_sha256": "c" * 64,
         "payload": {"contract_id": str(binding.contract_id), "change": "authorization"},
@@ -712,6 +714,7 @@ def test_finding5_decline_partial_withdrawal_retry_and_concurrency(portfolio):  
     p = portfolio
     mp_svc = p.world.service("M02", "member_portfolio_binding")._lookup.__self__
     assert isinstance(mp_svc, MemberPortfolioService)
+    p.patch.setattr(p.world, "workers", [w for w in p.world.workers if w[0] != "M02.member_portfolio_outbox"])
     handoffs = []
 
     def record_handoff(review):
