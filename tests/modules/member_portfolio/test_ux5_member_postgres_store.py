@@ -1143,3 +1143,33 @@ def test_round3_subject_change_before_dispatch(request, backend, monkeypatch):
     cmd = Command(REQUEST_REFERENCE, AGGREGATE, CONTRACT, 1, str(uuid4()), {"advisor_id": str(ADVISOR.actor_id)})
     refused(409, "MEMBER_REFERENCE_OWNER_MISMATCH", svc.execute, SUPERVISOR, cmd)
     assert svc.reference_provider.create_calls == 0 and svc.reference_provider.query_calls == 0
+
+
+@pytest.mark.parametrize("backend", ["memory", "pg"])
+def test_round3_retry_after_review_commit(request, backend, monkeypatch):
+    """An interruption after saving the review must not repeat the handoff."""
+    from workers.tasks.member_portfolio.consumer import MemberPortfolioEventConsumer
+    store = repository(request.getfixturevalue("pg").dsn) if backend == "pg" else InMemoryAtomicStore(CATALOG)
+    svc = compose(store)
+    svc.execute(MEMBER, grant(0))
+    svc.execute(MEMBER, grant(1, ()))
+    event = next(row for row in store.outbox(TENANT) if row.aggregate_version == 2)
+    envelope = dict(tenant_id=str(TENANT), event_id=str(event.event_id), event_type=event.event_type,
+                    payload_sha256=event.payload_sha256, aggregate_version=2,
+                    payload=event.payload, producer=event.producer)
+    receipts = []
+    first = MemberPortfolioEventConsumer(svc, on_privacy_handoff=receipts.append)
+
+    def interrupt(*args):
+        raise RuntimeError("interrupted before inbox")
+
+    monkeypatch.setattr(first, "_store_inbox_record", interrupt)
+    with pytest.raises(RuntimeError, match="before inbox"):
+        first.consume(envelope)
+    again = MemberPortfolioEventConsumer(
+        restart(request.getfixturevalue("pg").dsn) if backend == "pg" else compose(store),
+        on_privacy_handoff=receipts.append,
+    )
+    assert again.consume(envelope).status == "applied"
+    assert again.consume(envelope).status == "duplicate"
+    assert len(again.remaining_reviews(TENANT)) == len(receipts) == 1

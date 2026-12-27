@@ -609,17 +609,18 @@ def test_finding3_multirole_redaction_and_mid_read_rechecks(portfolio, monkeypat
     mp_svc = p.world.service("M02", "member_portfolio_binding")._lookup.__self__
     assert isinstance(mp_svc, MemberPortfolioService)
 
-    # Unassigned OTHER_ADVISOR who also holds contract_operator MUST see redacted view only.
-    dual = replace(
-        PERSONAS_BY_KEY[qa.OTHER_ADVISOR].principal(),
-        roles=frozenset({"member_portfolio_advisor", "contract_operator"}),
-    )
-    redacted = mp_svc.detail(dual, binding.contract_id)
-    assert redacted["status"] == "active"
-    assert redacted["authorization"] is None
-    assert redacted["portfolio"] is None and redacted["source_history"] == []
-    assert redacted["decisions"] == [] and redacted["adoption_reports"] == []
-    assert redacted["allowed_actions"] == []
+    def check_mask(status):
+        for contract_role in ("contract_operator", "contract_supervisor"):
+            for roles in ({contract_role}, {"member_portfolio_advisor", contract_role}):
+                reader = replace(PERSONAS_BY_KEY[qa.OTHER_ADVISOR].principal(), roles=frozenset(roles))
+                redacted = mp_svc.detail(reader, binding.contract_id)
+                assert redacted["status"] == status
+                assert redacted["authorization"] is None
+                assert redacted["portfolio"] is None and redacted["source_history"] == []
+                assert redacted["decisions"] == [] and redacted["adoption_reports"] == []
+                assert redacted["allowed_actions"] == []
+
+    check_mask("active")
 
     # lookup_binding paused in profile_version while withdrawal lands MUST return None.
     orig_pv = SyntheticMemberEligibility.profile_version
@@ -670,6 +671,7 @@ def test_finding3_multirole_redaction_and_mid_read_rechecks(portfolio, monkeypat
         resp = resp_fut.result(timeout=10)
     assert resp.status_code == 404
     assert resp.json()["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+    check_mask("authorization_required")
 
 
 def test_finding4_holdings_digest_conflict_governance_and_post_withdrawal_window(portfolio):  # noqa: F811
