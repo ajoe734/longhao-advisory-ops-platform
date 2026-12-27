@@ -67,3 +67,12 @@
 - Edge 17955408518，收據 SHA256 603cde2957c53d1d97adfe4b4771b28051964bf40769dc5231ff31f6f0555707。十二列通過，三寬各 36 張。A-E01 均為缺 failed，補足後封存版本 7。
 - Chrome 17956415237，收據 SHA256 df810fbb1991152ee33fd636c940e3a2edd36256d730c8656d48b2491392b012。九列通過，A-E01 及 S20.1 失敗，A-E02 未執行。各寬 28 張斷言圖及 1 張失敗圖。1280 的中文已可辨識，計畫待核定標籤在截圖期間從 y=435.5 移至 452.5。三寬均由 capture 的前後一致性斷言攔下。
 - 固定版 Workbench.tsx 的 createdPlan 先保存明細，之後才由 /workspace 重新載入上方清單。audit.mjs 的 audit 改為等同名計畫按鈕呈選取狀態後再量測草案。仍要求截圖前後嚴格一致，不採用移位的圖片。兩瀏覽器均須在新版重收，禁止拼接。
+
+## Windows 收證服務關閉失敗
+
+[52060477511 attempt 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52060477511) 使用工具 a4a2432582ce8b4f4835155d11d463cbdec27041 與產品 230d4d6cb833e9ed94761f77fda6626f56f34b09。
+
+- Chrome 工作 160972107888 原件 17958680182。以 console.txt 的 0bd5809a990a65a32db1c24614a66197672d1cbce6e04463c163add055233ebe 執行 `run_audit.py --verify chrome 52060477511-1 <工具完整 SHA> <摘要>` 退出 0。十二列通過，1280、1440、1600 各 36 張，包含前輪移位的草案。
+- Windows Edge 工作 160972107616 原件 17957888793。console.txt 先記錄 Proactor 的 WinError 10054，再於 fixture 關閉時退出 1。原始 receipt.json 的本機 SHA256 為 00ab958ffc7151b2f421848e099158d5074bccf42582ebb55077297e30e118d6。用 results 重算十二列沒有畫面斷言失敗，screenshot 核對 108 張尺寸、摘要和斷言範圍。缺 audit-world.json、正式 rows 及 console 摘要，不能認列，亦無失敗畫面可歸因於產品。
+- 固定版 tests/e2e/ux5_uat/run.py 的 serve 在 server.run 返回後才寫入世界快照。Uvicorn 0.54.0 在 Windows 單程序直接選 Proactor。26b7778e62547a5f2e92fbcb4bd870b43eab23ee 的 run_audit.py 在 Windows 合成服務期間指定 SelectorEventLoop，區分逾時及非零退出，兩者仍判失敗。這是針對連線重設的修正假設，舊紀錄無法判斷是否逾時。
+- 工具目錄下 `node --check audit.mjs`、`node --test test_audit.mjs` 三項、`python3 -B -m unittest -v test_receipt` 十項及根目錄 `git diff --check origin/dev...HEAD` 均退出 0。FixtureLoop 僅測切換、例外還原與 Linux 不變，未在 VM 啟動服務。新版兩個瀏覽器仍須同輪重收、離線驗證及獨審。
