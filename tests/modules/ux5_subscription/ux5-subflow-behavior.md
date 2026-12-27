@@ -1847,3 +1847,42 @@ subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py 
 subscription_tests tests/diagnostics/test_ux5_finance_control_persistence.py -k contract_lists_every_collection
 python3 -c 'from tests.diagnostics.test_ux5_finance_control_persistence import scenario; scenario.__wrapped__()'
 ```
+
+### 11.33 UC-04-D 付款查詢逾時仍能核對契約及登錄不續約
+
+本輪 dev 33f6414aef08e5eddf109443161a2f0ce262981f，分支共同基底 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6。舊版 b7a53d966a4962b30460a8303c9d17e21ff71e2f，修正版 a9ec6f8a6afaba110e1e4d9cb13232dad24e0f4e。沿用 §11.29 的環境與 subscription_tests。
+
+| 情境 | 正式路徑及修正邊界 | 實測 |
+| --- | --- | --- |
+| S04.3 付款條件、條件憑據或收款明細查詢逾時 | apps/api/src/modules/contracts_entitlements/service.py 的 get_contract → _contract_detail 與 record_renewal_instruction 共用 _can_authorize_renewal。只在付款查詢遇 DomainError 或 OSError 時停用授權，仍須通過專責檢查及本人原件驗證才可登錄拒絕。未更動付款條件、生效或權益計算。ContractChangePanel.tsx 依 renewalInstruction.ts 的 canRecord 分別控制兩個選項。 | tests/modules/contracts_entitlements/test_renewal_instructions.py 新案例僅令 PaymentPort 的 required、condition_ref 或 received_refs 拋 TimeoutError。舊版加同一測試以 -k payment_timeout 跑出 3 敗，皆在讀契約失敗。修正後整檔 26 過，確認拒絕授權且無意願紀錄、可另送不續約、恢復後仍保留拒絕且不會自動授權。 |
+| 訂閱回歸 | 兩個模組 86 過、1 警告，Node DOM 110 過、零略過。 | 未變更 API、事件、DB、migration、畫面或供應者設定。未對正式外部服務送件。 |
+
+```bash
+subscription_tests tests/modules/contracts_entitlements/test_renewal_instructions.py
+subscription_tests tests/modules/contracts_entitlements tests/modules/subscriptions
+node --test --test-concurrency=1 apps/admin/tests/subscription-{change,states}.test.mjs tests/modules/contracts_entitlements/*.test.mjs
+subscription_tests tests/modules/ux5_subscription
+subscription_tests qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py tests/modules/catalog/test_ux5_catalog_sales.py
+subscription_tests tests/modules/crm/test_crm_contract_worker_http.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k 'consumer or f_e04'
+git apply --check tests/modules/contracts_entitlements/handoff/*.patch
+git diff --check origin/dev...HEAD
+```
+
+#### 與 UX5-OPPORTUNITY 的隔離副本
+
+22906e99d00c927935a8514b2883833a5db21254 與修正版合成樹 901bcb920105f04f9d4d8379be463e2fc0ef2efa。merge-tree 退出 1，僅 api/schema-index.json 衝突，由產生器重建。只接 attribution.patch，CRM 選取組 83 過，但 F-E04 1 過 1 敗，診斷第 677 行同事件仍有失敗收件。再接 finance.patch，F-E04 2 過，確認 M10、M14 均 applied 且原帳單、付款未變。副本結果不能計入本分支。
+
+```bash
+tree=$(git merge-tree --write-tree a9ec6f8a 22906e99 | sed -n '1p')
+copy=$(mktemp -d)
+git archive "$tree" | tar -x -C "$copy"
+cd "$copy"
+git apply tests/modules/contracts_entitlements/handoff/attribution.patch
+python3 api/build_contracts.py
+subscription_tests tests/modules/crm/test_ux5_{paid_renewal,renewal_inbox,renewal_instruction,renewal_refresh}.py tests/modules/crm/test_crm_contract_worker_http.py
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04
+git apply tests/modules/contracts_entitlements/handoff/finance.patch
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04
+subscription_tests qa/test_ux_v5_opportunity.py
+subscription_tests tests/modules/crm --tb=line
+```
