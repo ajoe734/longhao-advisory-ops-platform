@@ -3333,3 +3333,557 @@ def test_g13a_compare_rejects_inverted_baseline_as_of_and_taipei_boundaries():
     assert tpe_ok == utc_ok
     assert tpe_ok.state == "comparable" and tpe_ok.comparable is True
     assert tpe_ok.delta == "-0.2" and tpe_ok.target_met is True
+
+
+# ---------------------------------------------------------------------------
+# PR #632 R8: G12c obligation correction history & G9/G12a M13 case state cutoff
+# ---------------------------------------------------------------------------
+
+
+def _make_m13_annual_env():
+    """Build real M13 ServiceCaseService + InMemoryRepository + synthetic ports
+    mirroring tests/modules/service_cases/test_ux5_annual_review.py::assigned.
+    """
+    from modules.service_cases.automation import LocalDraftingAssistant
+    from modules.service_cases.domain import ActorContext, wire_time
+    from modules.service_cases.fulfillment import COMPLAINT, INVESTMENT, QualifiedHandler
+    from modules.service_cases.ports import (
+        FakeChannelBindings,
+        FakeContactEvidence,
+        FakeIntegrationKeys,
+        FakeKnowledgeBase,
+        FakeObjectAssetStore,
+        FakeSuppressionRequests,
+        FakeTechnicalResults,
+    )
+    from modules.service_cases.repository import InMemoryRepository
+    from modules.service_cases.service import ServiceCaseService
+    from modules.service_cases.synthetic_fulfillment import FakeServiceQualifications
+    from tests.modules.service_cases.conftest import (
+        AGENT,
+        AGENT_TWO,
+        CHANNEL_BINDING,
+        CONSENT_EVIDENCE,
+        CONTEXT_EVIDENCE,
+        CUSTOMER_ID,
+        INTERACTION_CONTENT_ASSET,
+        KNOWLEDGE_SOURCE_REF,
+        KNOWLEDGE_VERSION,
+        MESSAGING_ADAPTER,
+        NOTICE_EVIDENCE,
+        NOW,
+        ORIGINAL_CONTENT_ASSET,
+        RECEIPT_EVIDENCE,
+        REOPEN_EVIDENCE,
+        SUPERVISOR,
+        TENANT,
+        WEBHOOK_PROVIDER,
+        WEBHOOK_SECRET,
+        FixedClock,
+    )
+    from tests.modules.service_cases.test_ux5_annual_review import (
+        Availability,
+        Obligations,
+        analyst_context,
+        event,
+        handoff,
+        new_fact,
+        receive,
+        register,
+        relay,
+    )
+    from tests.modules.service_cases.test_ux5_service_costs import Contracts
+
+    repo = InMemoryRepository()
+    assets = FakeObjectAssetStore()
+    for asset_id in (
+        ORIGINAL_CONTENT_ASSET, INTERACTION_CONTENT_ASSET, NOTICE_EVIDENCE, CONTEXT_EVIDENCE,
+        CONSENT_EVIDENCE, RECEIPT_EVIDENCE, REOPEN_EVIDENCE,
+    ):
+        assets.add(TENANT, asset_id)
+    kb = FakeKnowledgeBase()
+    kb.approve(TENANT, KNOWLEDGE_VERSION, KNOWLEDGE_SOURCE_REF)
+    bindings = FakeChannelBindings()
+    bindings.add(TENANT, CHANNEL_BINDING, CUSTOMER_ID, "email")
+    suppression = FakeSuppressionRequests()
+    technical = FakeTechnicalResults()
+    contacts = FakeContactEvidence()
+    assistant = LocalDraftingAssistant()
+    keys = FakeIntegrationKeys()
+    keys.add(TENANT, WEBHOOK_PROVIDER, WEBHOOK_SECRET)
+    clock = FixedClock(NOW)
+
+    svc_m13 = ServiceCaseService(
+        repo, assets, kb, bindings, suppression, assistant, keys,
+        clock=clock, technical_results=technical, contact_evidence=contacts,
+        no_response_after=timedelta(0),
+    )
+    svc_m13.annual_review_source = Obligations()
+    svc_m13.service_evidence = Contracts()
+    fact = new_fact()
+    register(svc_m13, fact)
+
+    agent = ActorContext(TENANT, AGENT, frozenset({"service_agent"}), principal_type="staff")
+    agent_two = ActorContext(TENANT, AGENT_TWO, frozenset({"service_agent"}), principal_type="staff")
+    sup_actor = ActorContext(TENANT, SUPERVISOR, frozenset({"service_supervisor"}), principal_type="staff")
+    msg_adapter = ActorContext(TENANT, MESSAGING_ADAPTER, frozenset({"service_messaging_adapter"}), principal_type="service")
+
+    caller, body = relay(), event(fact)
+    case_id = receive(svc_m13, caller, body).data["case_id"]
+    analyst = analyst_context()
+    svc_m13.qualifications = FakeServiceQualifications()
+    svc_m13.qualifications.register(TENANT, QualifiedHandler(
+        analyst.actor_id, "合成顧問", INVESTMENT, "synthetic-credential", NOW + timedelta(days=4),
+    ))
+    svc_m13.qualifications.register(TENANT, QualifiedHandler(
+        SUPERVISOR, "合成客訴主管", COMPLAINT, "synthetic-complaint-credential", NOW + timedelta(days=4),
+    ))
+    svc_m13.review_availability = Availability()
+    for hour in (1, 2):
+        svc_m13.review_availability.slots.add((TENANT, case_id, analyst.actor_id, NOW + timedelta(hours=hour)))
+    assert handoff(svc_m13, agent, case_id, analyst).data["version"] == 2
+
+    m13_bundle = {
+        "service": svc_m13,
+        "repository": repo,
+        "assets": assets,
+        "knowledge_base": kb,
+        "channel_bindings": bindings,
+        "suppression": suppression,
+        "assistant": assistant,
+        "integration_keys": keys,
+        "clock": clock,
+    }
+    world = SimpleNamespace(modules={"M13": svc_m13}, tenant_id=TENANT)
+    facts = ModuleFacts(lambda: world, policy=UX5_EXTENDED_POLICY)
+    analytics = AnalyticsService(facts, None, clock=clock, policy=UX5_EXTENDED_POLICY)
+    from longhao_platform.types import Principal
+    sup_principal = Principal(UUID(SUPERVISOR), UUID(TENANT), "sup", frozenset({"service_supervisor"}))
+    return SimpleNamespace(
+        m13=m13_bundle,
+        s=svc_m13,
+        repo=repo,
+        clock=clock,
+        fact=fact,
+        caller=caller,
+        body=body,
+        case_id=case_id,
+        agent=agent,
+        agent_two=agent_two,
+        sup_actor=sup_actor,
+        msg_adapter=msg_adapter,
+        analyst=analyst,
+        analytics=analytics,
+        sup=sup_principal,
+        NOW=NOW,
+        TENANT=TENANT,
+        wire_time=wire_time,
+    )
+
+
+def _reverse_m13_state(repo):
+    from copy import deepcopy
+    st = deepcopy(repo.snapshot())
+    st.inbox = dict(reversed(list(st.inbox.items())))
+    st.cases = dict(reversed(list(st.cases.items())))
+    st.audit_events = list(reversed(st.audit_events))
+    st.idempotency = dict(reversed(list(st.idempotency.items())))
+    st.outbox = dict(reversed(list(st.outbox.items())))
+    st.sla_events = dict(reversed(list(st.sla_events.items())))
+    st.fulfillments = dict(reversed(list(st.fulfillments.items())))
+    st.case_resolutions = dict(reversed(list(st.case_resolutions.items())))
+    for case in st.cases.values():
+        if case.annual_review is not None:
+            case.annual_review.corrections = list(reversed(case.annual_review.corrections))
+    repo.replace_for_test(st)
+
+
+def test_g12c_obligation_correction_preserves_historical_snapshots_and_gaps():
+    """PR #632 R8-1: obligation_completion_rate selects the due_at active at as_of from M13 inbox."""
+    from copy import deepcopy
+    from tests.modules.service_cases.test_ux5_annual_review import change, completion, event, receive, register
+
+    env = _make_m13_annual_env()
+    s, f, caller, case_id, agent, analyst = env.s, env.fact, env.caller, env.case_id, env.agent, env.analyst
+    svc, sup, clock, NOW = env.analytics, env.sup, env.clock, env.NOW
+
+    def _query(start: str, end: str, as_of: str):
+        recs = svc.records(sup, "obligation_completion_rate", start, end, "module_data", as_of, None, 0, 100)
+        view_m = index(svc.view(sup, start, end, "module_data", as_of))["obligation_completion_rate"]
+        # Denominator & drill consistency when not unavailable with source gaps
+        if not recs["gaps"]:
+            assert view_m["observations"] == recs["total"]
+            assert view_m["denominator"] == str(recs["total"])
+            if recs["total"] == 0:
+                assert view_m["state"] == "unavailable"
+                assert view_m["numerator"] is None
+        else:
+            assert view_m["state"] == "unavailable"
+            assert view_m["denominator"] is None
+        return recs, view_m
+
+    d21, d22, d23, d24 = "2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24"
+    t0 = NOW
+    t5 = NOW + timedelta(seconds=300)
+    t10 = NOW + timedelta(seconds=600)
+    t20 = NOW + timedelta(seconds=1200)
+    t30 = NOW + timedelta(seconds=1800)
+
+    # Baseline at NOW (v2, due_at = 2026-11-22)
+    base_22, base_v22 = _query(d22, d23, t0.isoformat())
+    base_23, base_v23 = _query(d23, d24, t0.isoformat())
+    assert (base_22["total"], base_23["total"]) == (1, 0)
+    assert base_22["gaps"] == [] and base_23["gaps"] == []
+    assert next(r["version"] for r in base_22["records"][0]["sources"] if r["resource"] == "service_case") == "2"
+    assert not any(r["resource"] == "annual_review_correction" for r in base_22["records"][0]["sources"])
+
+    # Step 1: advance(300) -> schedule (v3)
+    clock.advance(300)
+    assert change(s, agent, case_id, 2, "scheduled", appointment_at=env.wire_time(NOW + timedelta(hours=1))).data["version"] == 3
+
+    # Step 2: advance(300) -> correction v4 moves due_at to NOW (2026-11-23)
+    clock.advance(300)
+    new_v4 = replace(f, due_at=NOW, version=4, correction_reason="corrected")
+    register(s, new_v4)
+    ev_v4 = event(new_v4)
+    resp_v4 = receive(s, caller, ev_v4, "corrected-event", 4)
+    assert resp_v4.status == 200 and resp_v4.data["version"] == 4
+
+    # Historical snapshot at NOW MUST stay (1, 0), byte-for-byte identical, UTC == Taipei
+    r22_utc, _ = _query(d22, d23, t0.isoformat())
+    r23_utc, _ = _query(d23, d24, t0.isoformat())
+    r22_tpe, _ = _query(d22, d23, t0.astimezone(TAIPEI).isoformat())
+    r23_tpe, _ = _query(d23, d24, t0.astimezone(TAIPEI).isoformat())
+    assert (r22_utc["total"], r23_utc["total"]) == (1, 0)
+    assert r22_utc == base_22 and r23_utc == base_23
+    assert r22_tpe == base_22 and r23_tpe == base_23
+    assert r22_utc["gaps"] == [] and r23_utc["gaps"] == []
+    assert next(r["version"] for r in r22_utc["records"][0]["sources"] if r["resource"] == "service_case") == "2"
+
+    # At NOW + 5m: still (1, 0), service_case v3, no correction yet
+    r22_t5, _ = _query(d22, d23, t5.isoformat())
+    r23_t5, _ = _query(d23, d24, t5.isoformat())
+    assert (r22_t5["total"], r23_t5["total"]) == (1, 0)
+    assert next(r["version"] for r in r22_t5["records"][0]["sources"] if r["resource"] == "service_case") == "3"
+    assert not any(r["resource"] == "annual_review_correction" for r in r22_t5["records"][0]["sources"])
+
+    # At NOW + 10m: correction v4 is effective -> (0, 1), UTC == Taipei, carries correction ref v4
+    r22_t10, _ = _query(d22, d23, t10.isoformat())
+    r23_t10, _ = _query(d23, d24, t10.isoformat())
+    r22_t10_tpe, _ = _query(d22, d23, t10.astimezone(TAIPEI).isoformat())
+    r23_t10_tpe, _ = _query(d23, d24, t10.astimezone(TAIPEI).isoformat())
+    assert (r22_t10["total"], r23_t10["total"]) == (0, 1)
+    assert r22_t10 == r22_t10_tpe and r23_t10 == r23_t10_tpe
+    assert r22_t10["gaps"] == [] and r23_t10["gaps"] == []
+    corr_refs = [r for r in r23_t10["records"][0]["sources"] if r["resource"] == "annual_review_correction"]
+    assert len(corr_refs) == 1 and corr_refs[0]["id"] == ev_v4["event_id"] and corr_refs[0]["version"] == "4"
+    assert next(r["version"] for r in r23_t10["records"][0]["sources"] if r["resource"] == "service_case") == "4"
+
+    # Step 3: multiple corrections — v5 moves to 11/21 (already due), v6 moves back to 11/22
+    clock.advance(600)
+    new_v5 = replace(f, due_at=NOW - timedelta(days=2), version=5, correction_reason="earlier")
+    register(s, new_v5)
+    ev_v5 = event(new_v5)
+    assert receive(s, caller, ev_v5, "corrected-event-v5", 5).status == 200
+
+    clock.advance(600)
+    new_v6 = replace(f, due_at=NOW - timedelta(days=1), version=6, correction_reason="restored")
+    register(s, new_v6)
+    ev_v6 = event(new_v6)
+    assert receive(s, caller, ev_v6, "corrected-event-v6", 6).status == 200
+
+    def _triple(at_dt):
+        return tuple(_query(a, b, at_dt.isoformat())[0]["total"] for a, b in ((d21, d22), (d22, d23), (d23, d24)))
+
+    assert _triple(t0) == (0, 1, 0)
+    assert _triple(t10) == (0, 0, 1)
+    assert _triple(t20) == (1, 0, 0)
+    assert _triple(t30) == (0, 1, 0)
+    assert _triple(t20.astimezone(TAIPEI)) == (1, 0, 0)
+    assert _triple(t30.astimezone(TAIPEI)) == (0, 1, 0)
+
+    # Fulfill after v6 (appointment at NOW + 1h)
+    clock.advance(2000)
+    t_done = clock()
+    done = s.record_service_fulfillment(
+        analyst, case_id, completion(t_done), expected_version=6, idempotency_key="review-done-v6",
+    )
+    assert done.status == 201
+    pre_done_rec, pre_done_view = _query(d22, d23, t30.isoformat())
+    post_done_rec, post_done_view = _query(d22, d23, t_done.isoformat())
+    assert (pre_done_view["numerator"], pre_done_view["denominator"]) == ("0", "1")
+    assert pre_done_rec["records"][0]["outcome"] == "owed"
+    assert (post_done_view["numerator"], post_done_view["denominator"]) == ("1", "1")
+    assert post_done_rec["records"][0]["outcome"] == "fulfilled"
+
+    # Reordering invariance across reversed store dicts/lists and corrections list
+    before_reorder = {
+        at.isoformat(): tuple(_query(a, b, at.isoformat()) for a, b in ((d21, d22), (d22, d23), (d23, d24)))
+        for at in (t0, t10, t20, t30, t_done)
+    }
+    _reverse_m13_state(env.repo)
+    after_reorder = {
+        at.isoformat(): tuple(_query(a, b, at.isoformat()) for a, b in ((d21, d22), (d22, d23), (d23, d24)))
+        for at in (t0, t10, t20, t30, t_done)
+    }
+    assert after_reorder == before_reorder
+
+    # Missing / corrupt inbox proof MUST fail closed with gaps on affected periods only
+    valid_state = deepcopy(env.repo.snapshot())
+
+    # Case A: missing correction v4 inbox receipt
+    s_missing = deepcopy(valid_state)
+    del s_missing.inbox[(env.TENANT, "M13", "M02", ev_v4["event_id"])]
+    env.repo.replace_for_test(s_missing)
+    for at in (t0, t10):
+        for a, b in ((d22, d23), (d23, d24)):
+            rec_g, view_g = _query(a, b, at.isoformat())
+            assert rec_g["gaps"] and rec_g["total"] == 0
+            assert view_g["state"] == "unavailable" and view_g["denominator"] is None
+    unrelated_rec, unrelated_view = _query("2026-11-26", "2026-11-27", t10.isoformat())
+    assert unrelated_rec["gaps"] == [] and unrelated_rec["total"] == 0
+    assert unrelated_view["denominator"] == "0"
+
+    # Case B: corrupt inbox receipts (applied_at=None, result_code, sequence_no, non-monotonic applied_at)
+    for mutator in (
+        lambda st: st.inbox.__setitem__(
+            (env.TENANT, "M13", "M02", ev_v4["event_id"]),
+            replace(st.inbox[(env.TENANT, "M13", "M02", ev_v4["event_id"])], applied_at=None),
+        ),
+        lambda st: st.inbox.__setitem__(
+            (env.TENANT, "M13", "M02", ev_v4["event_id"]),
+            replace(st.inbox[(env.TENANT, "M13", "M02", ev_v4["event_id"])], result_code="existing"),
+        ),
+        lambda st: st.inbox.__setitem__(
+            (env.TENANT, "M13", "M02", ev_v4["event_id"]),
+            replace(st.inbox[(env.TENANT, "M13", "M02", ev_v4["event_id"])], sequence_no=99),
+        ),
+        lambda st: st.inbox.__setitem__(
+            (env.TENANT, "M13", "M02", ev_v5["event_id"]),
+            replace(st.inbox[(env.TENANT, "M13", "M02", ev_v5["event_id"])], applied_at=t5),
+        ),
+    ):
+        bad = deepcopy(valid_state)
+        mutator(bad)
+        env.repo.replace_for_test(bad)
+        rec_b, view_b = _query(d22, d23, t10.isoformat())
+        assert rec_b["gaps"] and rec_b["total"] == 0
+        assert view_b["state"] == "unavailable" and view_b["denominator"] is None
+
+
+def test_g9_g12a_m13_case_state_history_escalation_review_and_unknown_guard():
+    """PR #632 R8-2: _m13_case_at_cutoff restores assigned/waiting_internal/waiting_customer and never guesses."""
+    from copy import deepcopy
+    from modules.service_cases.domain import AuditEvent
+    from tests.modules.service_cases.conftest import (
+        CONTEXT_EVIDENCE,
+        CUSTOMER_ID,
+        NOTICE_EVIDENCE,
+        RECEIPT_EVIDENCE,
+        REOPEN_EVIDENCE,
+        SUPERVISOR,
+        case_body,
+        create_case,
+        log_outbound_notice,
+    )
+    from tests.modules.service_cases.test_ux5_annual_review import change, completion
+    from tests.modules.service_cases.test_ux5_closure_evidence import _reported
+
+    env = _make_m13_annual_env()
+    s, case_id, agent, agent_two, msg_adapter, analyst = (
+        env.s, env.case_id, env.agent, env.agent_two, env.msg_adapter, env.analyst,
+    )
+    svc, sup, clock, NOW = env.analytics, env.sup, env.clock, env.NOW
+    d23, d24 = "2026-11-23", "2026-11-24"
+
+    def _case_rec(metric_id: str, cid: str, at_dt):
+        recs = svc.records(sup, metric_id, d23, d24, "module_data", at_dt.isoformat(), None, 0, 100)["records"]
+        return next(r for r in recs if r["id"] == cid)
+
+    def _case_ver_state(rec):
+        ver = next(ref["version"] for ref in rec["sources"] if ref["resource"] == "service_case")
+        return ver, rec["context"]["case_state"]
+
+    # 1. Exact Codex2 minimal repro: assigned -> update_annual_review("scheduled")
+    t0 = NOW
+    assert _case_ver_state(_case_rec("complaint_rate", case_id, t0)) == ("2", "assigned")
+
+    clock.advance(300)
+    t5 = clock()
+    sched = change(s, agent, case_id, 2, "scheduled", appointment_at=env.wire_time(NOW + timedelta(hours=1)))
+    assert sched.data["version"] == 3 and sched.data["case_state"] == "assigned"
+
+    # Re-read at NOW (UTC and Taipei equivalent): MUST remain ("2", "assigned"), NOT "new"
+    assert _case_ver_state(_case_rec("complaint_rate", case_id, t0)) == ("2", "assigned")
+    assert _case_ver_state(_case_rec("complaint_rate", case_id, t0.astimezone(TAIPEI))) == ("2", "assigned")
+
+    # 2. Full annual review lifecycle: invite dispatch (v4) -> no_response (v5) -> rescheduled (v6) -> fulfillment (v7)
+    _reported(env.m13, agent, agent_two, msg_adapter, s.get_service_case(agent, case_id).data, "invite")
+    # _reported produces delivered receipt at t5; case version should be 4 (send_service_response bumps version without audit)
+    case_after_invite = s.get_service_case(agent, case_id).data
+    invite_ver = str(case_after_invite["version"])
+    assert invite_ver == "4"
+
+    s.no_response_after = timedelta(minutes=5)
+    clock.advance(300)
+    t10 = clock()
+    unanswered = change(s, agent, case_id, 4, "no_response", notice_id=RECEIPT_EVIDENCE)
+    assert unanswered.data["version"] == 5 and unanswered.data["case_state"] == "waiting_customer"
+
+    clock.advance(300)
+    t15 = clock()
+    revised = change(s, agent, case_id, 5, "rescheduled", appointment_at=env.wire_time(NOW + timedelta(hours=2)), reason="備選時段")
+    assert revised.data["version"] == 6 and revised.data["case_state"] == "assigned"
+
+    clock.advance(7200)
+    t_done = clock()
+    done = s.record_service_fulfillment(analyst, case_id, completion(t_done), expected_version=6, idempotency_key="review-done-lc")
+    assert done.status == 201 and s.get_service_case(agent, case_id).data["version"] == 7
+
+    for at_dt, expected in (
+        (t0, ("2", "assigned")),
+        (t5, ("4", "assigned")),
+        (t10, ("5", "waiting_customer")),
+        (t15, ("6", "assigned")),
+        (t_done, ("7", "assigned")),
+    ):
+        assert _case_ver_state(_case_rec("complaint_rate", case_id, at_dt)) == expected
+        assert _case_ver_state(_case_rec("complaint_rate", case_id, at_dt.astimezone(TAIPEI))) == expected
+
+    # Clearing update_annual_review idempotency receipts still recovers waiting_customer via annual_review.history
+    snapshot_full = deepcopy(env.repo.snapshot())
+    st_no_review_receipt = deepcopy(snapshot_full)
+    st_no_review_receipt.idempotency = {
+        k: v for k, v in st_no_review_receipt.idempotency.items() if v.operation != "update_annual_review"
+    }
+    env.repo.replace_for_test(st_no_review_receipt)
+    assert _case_ver_state(_case_rec("complaint_rate", case_id, t10)) == ("5", "waiting_customer")
+    assert _case_ver_state(_case_rec("complaint_rate", case_id, t15)) == ("6", "assigned")
+    env.repo.replace_for_test(snapshot_full)
+
+    # 3. Escalate WITHOUT assignee -> waiting_internal, then assign_service_case (specialist vs general)
+    # 3a. Specialist case (complaint): waiting_internal -> assign -> assigned
+    clock.value = NOW
+    spec_id = create_case(s, agent, "spec-open-001", category="complaint").data["id"]
+    s.escalate_service_case(agent, spec_id, {
+        "target_queue": "service_supervisor", "reason_code": "complaint_review",
+        "due_at": env.wire_time(NOW + timedelta(days=1)), "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=1, idempotency_key="spec-esc-001")
+    clock.advance(300)
+    s.assign_service_case(env.sup_actor, spec_id, {
+        "assignee_id": SUPERVISOR, "reason_code": "assign_complaint",
+    }, expected_version=2, idempotency_key="spec-asg-001")
+    assert _case_ver_state(_case_rec("complaint_rate", spec_id, t0)) == ("2", "waiting_internal")
+    assert _case_ver_state(_case_rec("complaint_rate", spec_id, t5)) == ("3", "assigned")
+
+    # 3b. General case (billing): waiting_internal -> assign (MUST stay waiting_internal!) -> notice -> resolved
+    clock.value = NOW
+    gen_id = create_case(s, agent, "gen-open-001", category="billing").data["id"]
+    s.escalate_service_case(agent, gen_id, {
+        "target_queue": "finance", "reason_code": "invoice_copy_only",
+        "due_at": env.wire_time(NOW + timedelta(days=1)), "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=1, idempotency_key="gen-esc-001")
+    clock.advance(300)
+    gen_asg = s.assign_service_case(env.sup_actor, gen_id, {
+        "assignee_id": env.agent_two.actor_id, "reason_code": "assign_general",
+    }, expected_version=2, idempotency_key="gen-asg-001")
+    assert gen_asg.data["state"] == "waiting_internal"
+    clock.advance(300)
+    next_v = log_outbound_notice(env.m13, agent, gen_id, 3, "gen-res")
+    s.resolve_service_case(agent, gen_id, {
+        "resolution_code": "fixed", "resolution_summary": "完成核對",
+        "customer_notice_evidence_id": NOTICE_EVIDENCE,
+    }, expected_version=next_v, idempotency_key="gen-resolve-001")
+    assert _case_ver_state(_case_rec("complaint_rate", gen_id, t0)) == ("2", "waiting_internal")
+    assert _case_ver_state(_case_rec("complaint_rate", gen_id, t5)) == ("3", "waiting_internal")
+    assert _case_ver_state(_case_rec("complaint_rate", gen_id, t10)) == ("5", "resolved")
+
+    # 4. Resolve -> reopen -> re-resolve regression (complaint_rate + first_contact_resolution_rate)
+    clock.value = NOW
+    rr_id = create_case(s, agent, "rr-open-001", category="contract").data["id"]
+    v_rr = log_outbound_notice(env.m13, agent, rr_id, 1, "rr-first")
+    s.resolve_service_case(agent, rr_id, {
+        "resolution_code": "fixed", "resolution_summary": "首次解決",
+        "customer_notice_evidence_id": NOTICE_EVIDENCE,
+    }, expected_version=v_rr, idempotency_key="rr-res-001")
+    clock.advance(300)
+    s.reopen_service_case(agent, rr_id, {"reason_code": "same_problem"}, expected_version=3, idempotency_key="rr-reopen-001")
+    clock.advance(300)
+    v_rr2 = log_outbound_notice(env.m13, agent, rr_id, 4, "rr-second", asset=REOPEN_EVIDENCE)
+    s.resolve_service_case(agent, rr_id, {
+        "resolution_code": "fixed", "resolution_summary": "再次解決",
+        "customer_notice_evidence_id": REOPEN_EVIDENCE,
+    }, expected_version=v_rr2, idempotency_key="rr-res-002")
+
+    assert _case_ver_state(_case_rec("complaint_rate", rr_id, t0)) == ("3", "resolved")
+    fcr_0 = _case_rec("first_contact_resolution_rate", rr_id, t0)
+    assert _case_ver_state(fcr_0) == ("3", "resolved") and fcr_0["outcome"] == "first_contact_resolved"
+
+    assert _case_ver_state(_case_rec("complaint_rate", rr_id, t5)) == ("4", "reopened")
+    fcr_5 = _case_rec("first_contact_resolution_rate", rr_id, t5)
+    assert _case_ver_state(fcr_5) == ("4", "reopened") and fcr_5["outcome"] == "reopened"
+
+    assert _case_ver_state(_case_rec("complaint_rate", rr_id, t10)) == ("6", "resolved")
+    fcr_10 = _case_rec("first_contact_resolution_rate", rr_id, t10)
+    assert _case_ver_state(fcr_10) == ("6", "resolved") and fcr_10["outcome"] == "reopened"
+
+    # Reorder invariance check before destructive unknown-guard probes
+    before_reorder = (
+        _case_rec("complaint_rate", case_id, t0),
+        _case_rec("complaint_rate", case_id, t5),
+        _case_rec("complaint_rate", case_id, t10),
+        _case_rec("complaint_rate", spec_id, t0),
+        _case_rec("complaint_rate", gen_id, t5),
+        _case_rec("first_contact_resolution_rate", rr_id, t5),
+    )
+    _reverse_m13_state(env.repo)
+    after_reorder = (
+        _case_rec("complaint_rate", case_id, t0),
+        _case_rec("complaint_rate", case_id, t5),
+        _case_rec("complaint_rate", case_id, t10),
+        _case_rec("complaint_rate", spec_id, t0),
+        _case_rec("complaint_rate", gen_id, t5),
+        _case_rec("first_contact_resolution_rate", rr_id, t5),
+    )
+    assert after_reorder == before_reorder
+
+    # 5. Unverifiable state MUST return None (never guess new/assigned/waiting_internal)
+    saved = deepcopy(env.repo.snapshot())
+
+    # 5a. Delete escalate_service_case idempotency receipt on specialist case
+    st_no_esc = deepcopy(saved)
+    st_no_esc.idempotency = {
+        k: v for k, v in st_no_esc.idempotency.items()
+        if not (v.operation == "escalate_service_case" and v.response_value.get("id") == spec_id)
+    }
+    env.repo.replace_for_test(st_no_esc)
+    assert _case_ver_state(_case_rec("complaint_rate", spec_id, t0)) == ("2", None)
+    assert _case_ver_state(_case_rec("complaint_rate", spec_id, t5)) == ("3", "assigned")
+
+    # 5b. Delete BOTH update_annual_review idempotency receipts AND annual_review.history
+    st_no_rev = deepcopy(saved)
+    st_no_rev.idempotency = {
+        k: v for k, v in st_no_rev.idempotency.items()
+        if not (v.operation == "update_annual_review" and v.response_value.get("case_id") == case_id)
+    }
+    st_no_rev.cases[(env.TENANT, case_id)].annual_review.history = []
+    env.repo.replace_for_test(st_no_rev)
+    assert _case_ver_state(_case_rec("complaint_rate", case_id, t5))[1] is None
+    assert _case_ver_state(_case_rec("complaint_rate", case_id, t10))[1] is None
+
+    # 5c. Unaccounted version gap: read-only audit sees v3 at NOW when only v1 is accounted for
+    st_gap = deepcopy(saved)
+    clock.value = NOW
+    gap_id = create_case(s, agent, "gap-open-001", category="contract").data["id"]
+    gap_case = s.repository.snapshot().cases[(env.TENANT, gap_id)]
+    gap_case.version = 4
+    gap_case.updated_at = t10
+    st_gap.cases[(env.TENANT, gap_id)] = gap_case
+    st_gap.audit_events.append(AuditEvent(
+        id=str(uuid4()), tenant_id=env.TENANT, actor_id=SUPERVISOR, purpose="operations",
+        action="m13.get_service_case", aggregate_type="service_case", aggregate_id=gap_id,
+        aggregate_version=3, correlation_id=str(uuid4()), result="succeeded", reason_code=None,
+        recorded_at=t0,
+    ))
+    env.repo.replace_for_test(st_gap)
+    assert _case_ver_state(_case_rec("complaint_rate", gap_id, t0)) == ("3", None)
