@@ -34,6 +34,36 @@ ln -s "$(realpath apps/admin/node_modules)" "$prior/apps/admin/node_modules"
 - J 在 `91aa2819` 兩敗、退出 1，觀察到附件上傳和 `["return", "approve"]`。相同案例在 `f69cdd99fbed433b116aed88bb680e64179c73a3` 兩過、退出 0。該版 `npm run build --prefix apps/admin` 退出 0，Vite 有既有套件大小警告。
 - [契約產生器](../../../api/build_contracts.py) 只擴充 `CompliancePolicyOpenItem.code` 的回應列舉，新增 `change_source`。請求欄位、事件、RBAC 與 [0006](../../../database/migrations/0006_compliance.sql) 的租戶 JSONB 制度板不變，毋須遷移或補寫歷史。
 
+### F2 整體回歸
+
+沿用上述環境變數，在工作樹根目錄執行。下列提交均在本輪分支。最後的程式與測試版本為 `00a30c89d893f2b59ed00576db33e68925c45a3d`，其後只更新本表。交審完整 SHA、PR 與同版代管檢查以原卡 handoff 及 PR head 為準。
+
+```bash
+# P
+python3 -m pytest -v -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_subflow_behavior.py tests/modules/compliance qa/test_ux_v4_compliance.py tests/e2e/ux5_uat/test_compliance.py -k 'not postgres or test_ux5_postgres_recovery or test_ux5_compliance_migration'
+# R
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_command_receipts.py::test_target_revision_requires_frozen_fields_even_when_snapshots_agree tests/modules/compliance/test_ux5_subflow_behavior.py -k 'test_f2 or test_target_revision_requires_frozen_fields_even_when_snapshots_agree'
+# U
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 apps/admin/tests/compliance-usage.test.mjs tests/modules/compliance/ux5-*.test.mjs
+# V
+scratch=$(mktemp -d)
+git archive HEAD api events mocks | tar -x -C "$scratch"
+python3 "$scratch/api/build_contracts.py"
+for path in api events mocks; do diff -qr --exclude=__pycache__ "$path" "$scratch/$path"; done
+python3 scripts/validate_contracts.py
+python3 scripts/validate_sql.py
+```
+
+| 檢查 | 實際版本及結果 | 覆蓋與限制 |
+| --- | --- | --- |
+| P | `4b43ef30093b0dfa4529316f06bc047186ff3496` 啟動，退出 0。180 過、12 子例過、6 略、32 未選，3 則既有 TestClient 與收集警告 | 包含 UX4 合規 13 過、UX5 唯讀 UAT 42 過、F1 角色異動、原收據、舊契約過渡、離線 migration 及 F2 四例。多連線 PostgreSQL 留給代管工作，未在 VM 啟動服務 |
+| R | `00a30c89` 退出 0。5 過，48 未選，1 則 TestClient 棄用警告 | P 啟動後唯一 Python 變更為收據測試新增兩個竄改條件。重新驗證原件及 F2 四例，缺三欄或少一項影響且兩份快照相同仍回 unknown |
+| U | 建置見上方 J，管理端產品碼自該版未變。Node 在 `0465553e4c92fe3d127f0ffeffc45aea830f87bd` 退出 0。250 過、0 敗、1 略 | 含 1440×900 JSDOM 送審正反例、明示不適用理由、退回後原鍵恢復、舊待生效空清單與過渡。略過 Chrome 真實畫面 |
+| V | `0465553e` 退出 0。重建三目錄零差異。306 操作、596 schema、75 事件、559 正例、576 反例，SQL 14 檔共 2819 敘述 | 驗證契約及語法，正式服務維持 TBD／關閉 |
+
+收尾時 `python3 scripts/validate_docs.py` 與 `git diff --check 8da16ff8` 均退出 0，涵蓋 247 個文件案例及 182 筆追蹤列。相對 `8da16ff8` 的 20 份差異均在原卡授權內。`dev` 後續的 `a4067f57` 僅新增 M04 提案、工具及工作流程，試合併無衝突。
+
 ## PR #621 首輪退修紀錄
 
 [Antigravity 首輪審查](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621#issuecomment-8104803484) 的候選是 `2fbacb1a84f531b3843c0eea5f9fe6a3584e7681`。基線為 `dev@11b71a98245df5eada29bdf0d4fb805ab79a22a2`。F1 修正於 `d1be4e07b063bda6782f84b69a10a18c4589ca6b`，生效收據修正於 `a6a698571024b20b446b1b0331002abf86817bb1`。以下以後者執行完整的退修測試，最後只更新本表。交審 SHA 和該版的 CI 原件見 [PR #621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 與原卡 handoff。
@@ -163,10 +193,10 @@ node --test --test-concurrency=2 apps/admin/tests/compliance-usage.test.mjs test
 | B 步驟 4 歸集成本與同意 | 需修改（G3） | 已符合合成流程 | 同場次拒絕去除首尾空白後的重複識別碼，跨場次依來源去重。出席不算商機。依使用編號和來源碼核對 UC-15 分攤，保留原登錄成本與轉換 | S `consent_refs_stay_unique…`、`an_event_keeps…`、`activity_allocation…`，U 第 6、10 例 |
 | B-E01 通路擅改內容 | 需修改（G11） | 已符合 | 預設合成環境也能發現並保存偏離 | S `b_e01…`，U 第 2 例 |
 | B-E02 回執或申報缺失 | 缺（G4、G6） | 已符合合成流程 | 未知時查原要求，再由未參與者人工核驗。缺申報回執不能結案。轉出後可查受理編號，受理本身不結案 | S `each_channel_answers…`、`stop_receipt_belongs…`、`activity_allocation…`，U 第 1 例 |
-| C 步驟 1 適用判斷與來源 | 缺（G7） | 已符合 | 記錄變更來源。不適用也留理由，且不影響現行版 | S `a_change_that_does_not_apply…` |
-| C 步驟 2 各責任人填影響 | 需修改（G8） | 已符合 | 六類影響逐項判斷。責任職務只能準備自己的文件 | S `named_impacts…`、`a_responsible_role…` |
+| C 步驟 1 適用判斷與來源 | 缺（G7） | 已符合 | 無來源不可核定，退修重送亦同。不適用也留理由，且不影響現行版 | S `a_change_that_does_not_apply…`、`f2_omitting…` |
+| C 步驟 2 各責任人填影響 | 需修改（G8） | 已符合 | 六類影響逐項判斷，未提供結論仍列缺件。責任職務只能準備自己的文件 | S `named_impacts…`、`a_responsible_role…`、`f2_omitting…` |
 | C 步驟 3 核定版本與過渡 | 需修改（G9、G10） | 已符合 | 核定與生效分開，列出未齊前置與責任職務 | S `named_impacts…`，U 第 5 例 |
-| C 步驟 4 查核後生效 | 需修改（G10） | 已符合 | 前置齊全且到生效日，才由未參與準備者標為生效 | P `an_approval_without…`，S `c_n01…` |
+| C 步驟 4 查核後生效 | 需修改（G10） | 已符合 | 來源、影響及前置齊全且到生效日，才由未參與準備者標為生效 | P `an_approval_without…`，S `c_n01…`、`f2_incomplete_legacy…` |
 | C-E01 漏舊契約或在途案件 | 需修改（G9） | 已符合 | 已有生效版時，缺過渡規則不能核定 | S `c_e01…` |
 | C-E02 前置未完成 | 需修改（G10） | 已符合 | 標「已核定待生效」，現行版繼續適用 | P、S `c_e02…`，U 第 5 例 |
 
@@ -182,8 +212,8 @@ node --test --test-concurrency=2 apps/admin/tests/compliance-usage.test.mjs test
 | S18.2 未核准改文／錯標績效 | 需修改 | 顯示改文與受眾差異，阻擋新使用。清單保留核准版次，明細依伺服器操作權限標示可用性。U 第 2 例，S `same_revision_cannot…` |
 | S18.2 撤回未知 | 缺 | 逐位置查原要求。人工核驗的停止時間、原收據的通路或最新讀回的位置不符，均保留原鍵待查。U 第 1、11 例，S `stop_receipt_belongs…` |
 | S18.2 零使用／讀取故障 | 需修改 | 區分查無使用、篩選無結果與讀取故障。U 第 2、8 例 |
-| S18.3 設計中／待核定 | 需修改 | 列出適用理由、影響與責任人。U 第 5、12 例，S `a_change_that_does_not_apply…` |
-| S18.3 前置未完成 | 需修改 | 核定後待生效，補證後再查核。U 第 5 例，S `named_impacts…` |
+| S18.3 設計中／待核定 | 需修改 | 列出適用理由、影響與責任人。缺來源或適用時缺影響只可退回。U 第 5、12–14 例，S `a_change_that_does_not_apply…` |
+| S18.3 前置未完成 | 需修改 | 核定後待生效，補證後再查核。舊待生效件缺評估須另立新版。U 第 5 例，S `named_impacts…` 及 F2 回歸 |
 | S18.3 生效後更正 | 已符合版本留存，需修改過渡檢查 | 另立新版，保留歷史適用版。S `c_n01…`、`c_e01…` |
 
 載入、空清單、失敗、權限、版本衝突、處理中、未知、退回、恢復與終態沿用 UX5-FOUNDATION 的 `StatePanel` 與既有命令恢復機制。
