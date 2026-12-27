@@ -805,7 +805,9 @@ class _CatalogMatchingInputs:
         with self._lock:
             for subject in subjects:
                 changes = self._changes.setdefault((tenant, subject), {})
-                changes[payload["review_id"]] = (_parse(payload["effective_at"]), payload["portfolio_ref"])
+                changes[payload["review_id"]] = (
+                    _parse(payload["effective_at"]), payload["portfolio_ref"], payload["portfolio_catalog_id"],
+                )
         return "catalog_reassessment_scheduled" if subjects else "no_active_subjects"
 
     def read(self, tenant_id, customer_id):
@@ -818,10 +820,10 @@ class _CatalogMatchingInputs:
         now = self.matching.clock()
         with self._lock:
             changes = self._changes.get((tenant_id, customer_id), {})
-            due: dict[str, set[str]] = {}
-            for review_id, (effective, model) in changes.items():
+            due: dict[str, set[tuple[str, str]]] = {}
+            for review_id, (effective, model, record_id) in changes.items():
                 if effective <= now:
-                    due.setdefault(model, set()).add(review_id)
+                    due.setdefault(model, set()).add((record_id, review_id))
         if not due:
             return inputs
 
