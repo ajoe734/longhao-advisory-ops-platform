@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 
+from modules.legendflow_delivery.ports import SendOutcome
 from modules.publication.domain import OutboxEvent, utc_now
 from modules.publication.repository import InMemoryRepository
 from qa.test_ux_v4_recovery import QUEUE, auth, platform  # noqa: F401
@@ -23,7 +24,8 @@ _spec.loader.exec_module(fixtures)
 m09 = fixtures.m09
 
 
-def test_g18_a_delivery_sent_after_the_backup_is_looked_up_before_sending(m09):
+@pytest.mark.parametrize("reply", ["original", "unknown", "wrong_key", "wrong_reference"])
+def test_g18_a_delivery_sent_after_the_backup_is_looked_up_before_sending(m09, monkeypatch, reply):
     fixtures.set_entitlement(m09, state="active")
     fixtures.seed_publication(m09)
     fixtures.dispatch(m09)
@@ -33,12 +35,35 @@ def test_g18_a_delivery_sent_after_the_backup_is_looked_up_before_sending(m09):
     assert DispatchWorker(m09["service"]).run_once("after-backup", fixtures.TENANT).accepted == 1
     assert (channel.lookup.call_count, channel.send.call_count) == (0, 1)
 
+    original, = m09["repository"].snapshot().deliveries.values()
+    key, ref = original.provider_idempotency_key, original.provider_message_ref
+    assert key == channel.send.call_args.args[2] and ref
     m09["repository"].replace_for_test(backup)
-    assert DispatchWorker(m09["service"]).run_once("restored", fixtures.TENANT).accepted == 1
-
-    keys = {call.args[2] for call in channel.send.call_args_list}
-    assert len(keys) == 1
-    assert (channel.lookup.call_count, channel.send.call_count) == (1, 1)
+    if reply != "original":
+        monkeypatch.setenv("LONGHAO_DELIVERY_LOOKUP_ONLY", "1")
+    if reply == "unknown":
+        channel.lookup.return_value = SendOutcome("unknown")
+    elif reply != "original":
+        channel.lookup.return_value = SendOutcome(
+            "accepted", ref if reply == "wrong_key" else "unrelated",
+            idempotency_key=key if reply == "wrong_reference" else "unrelated",
+        )
+    worker = DispatchWorker(m09["service"])
+    result = worker.run_once("restored", fixtures.TENANT)
+    channel.lookup.assert_called_once_with(original.channel, key)
+    channel.send.assert_called_once()
+    if reply != "original":
+        assert result.unknown == 1
+        assert m09["repository"].snapshot().deliveries[fixtures.TENANT, original.id].provider_message_ref is None
+        monkeypatch.delenv("LONGHAO_DELIVERY_LOOKUP_ONLY")
+        m09["clock"].advance(60)
+        channel.lookup.reset_mock(return_value=True)
+        result = worker.run_once("confirmed", fixtures.TENANT)
+        channel.lookup.assert_called_once_with(original.channel, key)
+    assert result.accepted == 1
+    restored, = m09["repository"].snapshot().deliveries.values()
+    assert (restored.id, restored.provider_idempotency_key, restored.provider_message_ref) == (original.id, key, ref)
+    channel.send.assert_called_once()
 
 
 @pytest.mark.parametrize("kind, persona", [
