@@ -512,6 +512,16 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertEqual(self.path.read_bytes(), board_before)
         self.assertEqual(log_path.read_bytes() if log_path.exists() else b"", log_before)
 
+    def ruling_message(self):
+        return f"Continue request_id={self.declined_request['request_id']} candidate_sha={self.sha}"
+
+    def test_message_bound_same_assignment(self):
+        message = self.ruling_message()
+        env = {"TASK_EXPECTED_OWNER": "Codex", "TASK_EXPECTED_REVIEWER": "Codex2"}
+        self.call("reassign", "Codex", "Codex2", message, actor="Supervisor", **env)
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.assert_unchanged("reassign", "Codex", "Codex2", message, **env)
+
     def test_rejects_unauthorized_unpinned_held_leased_or_bypass_continuation(self):
         # Unauthorized actors and worker env
         self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", actor="Codex", **self.continue_env())
