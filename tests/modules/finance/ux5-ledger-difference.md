@@ -503,6 +503,24 @@ git archive 98e39cd6834d806001c36b94c4b952fa3e013884 api events mocks config scr
 若 #619 先合併，同步時需從合併後的產生器重建並再驗。未執行瀏覽器、PG 或外部服務。
 `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 仍缺同版驗收證據。
 
+### 四檔修改範圍與平行 PR 核對
+
+在 `af5a5fd19c43a4fa365e4b4cf431047462b3f5d9` 重跑上節五例，退出 1，
+5 敗、1 警告。退款與訂閱各得到 3757，歸屬測試預覽回 409，
+S15.1 原件和 S15.2 分錄仍遭拒。詳見 `.artifacts/ux5-ledger-c2-1227/af5a-repro`。
+該目錄的 af5a-compat 記錄各 PR 頭，分別以 dev b6992408 與本分支為基準
+執行 `git merge-tree --write-tree --name-only <基準> <頭>`，並以獨立索引
+`git read-tree <頭>` 後執行 `git apply --cached --check --verbose` 檢查 four-consumers.patch。
+
+| PR | 與 dev／本分支模擬合併退出碼 | 補丁檢查退出碼與協調事項 |
+| --- | --- | --- |
+| #607 af189c7a、#592 f8351572 | 各 1／1 | 各 0。兩支都動到退款及訂閱測試，解完既有衝突後需再核對 40 天斷言 |
+| #660 682de1ca、#662 d1f5b917 | 各 0／0 | 各 0。兩支均未改動四檔 |
+| #619 22906e99 | 0／1 | 1。僅歸屬測試補丁不合，替代補丁與契約重建見上節 |
+
+本分支與 dev 的四檔補丁各檢查通過，尚未取得四檔修改範圍，未套用。
+上述僅為文字相容性檢查，兩項合併後驗收仍待執行。
+
 ## 歷史附錄：舊版 run.py 與 receipt.py 差異
 
 ```diff
