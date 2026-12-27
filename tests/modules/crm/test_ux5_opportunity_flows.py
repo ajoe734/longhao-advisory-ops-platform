@@ -1364,3 +1364,54 @@ def test_g24_open_complaint_restricts_manual_sales(desk, actors):
     assert before == desk.facts()
     desk.complaint(signal.customer_id, solved=True, case_id=case)
     assert manual(desk, signal.customer_id, service="other").status == 201
+
+
+def test_g24_existing_manual_case_cannot_contact_during_complaint(desk, actors):
+    customer = desk.opened("S01")[0].customer_id
+    opportunity = manual(desk, customer, service="other").data["id"]
+    case, asset, key = new_id(), new_id(), new_id()
+    desk.evidence.register(actors.tenant_id, asset)
+    desk.service.repository.atomic(lambda state: desk.service.record_support_case_opened(
+        state, actors.tenant_id, case, customer, "complaint", "high", desk.now, new_id()))
+
+    def contact():
+        return desk.service.record_sales_activity(actors.sales(), opportunity, {
+            "activity_type": "completed_call", "occurred_at": wire_time(desk.now), "activity_evidence_asset_id": asset,
+            "needs_summary": "合成需求", "next_action": "再聯絡", "next_action_due_at": wire_time(desk.now),
+            "outcome": "contacted"}, expected_version=1, idempotency_key=key)
+
+    before = desk.facts()
+    with pytest.raises(ConflictError, match="restricted"):
+        contact()
+    assert before == desk.facts() and not desk.state.activities
+    desk.complaint(customer, solved=True, case_id=case)
+    assert contact().status == 201 and contact().idempotency_replayed
+    assert len(desk.state.activities) == 1
+
+
+def test_g26_current_receipt_is_tenant_bound_and_create_replays(desk, actors):
+    customer = desk.signal("S01").customer_id
+    assignment, entry, key = new_id(), new_id(), new_id()
+    desk.service.repository.atomic(lambda state: desk.service.record_ownership_assignment_changed(
+        state, actors.tenant_id, customer, actors.sales_id, "active", desk.now,
+        assignment_id=assignment, effective_at=desk.now))
+    desk.feed.current_claim = lambda tenant, client, at: (
+        (actors.sales_id, assignment, entry) if (tenant, client) == (actors.tenant_id, customer) else None)
+
+    def create(actor):
+        return desk.service.create_opportunity(actor, {
+            "customer_id": customer, "type": "reactivation", "service_code": "RESEARCH_ACCESS",
+            "owner_id": actors.sales_id, "due_at": wire_time(desk.now), "source_pool_entry_id": entry,
+            "reason_code": "pool_redevelopment"}, idempotency_key=key)
+
+    before = desk.facts()
+    with pytest.raises(ForbiddenError):
+        create(actors.marketing())
+    with pytest.raises(ConflictError, match="current pool claim"):
+        create(replace(actors.sales(), tenant_id=new_id()))
+    assert desk.facts() == before
+    result = create(actors.sales())
+    assert result.data["claim_assignment_id"] == assignment and result.data["source_pool_entry_id"] == entry
+    after = desk.facts()
+    replay = create(actors.sales())
+    assert replay.idempotency_replayed and replay.data == result.data and desk.facts() == after
