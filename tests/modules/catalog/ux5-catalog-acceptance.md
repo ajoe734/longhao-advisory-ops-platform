@@ -2,7 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
-本輪以 [§0.7 合併後退修](#post620) 為準，另保留 [#620 組裝與共用契約複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
+本輪以 [§0.7 PR #634 合併後退修](#post634) 為準，另保留 [#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -35,7 +35,7 @@
 | C-3 限制生效並保留歷史 | S02.1 | 已符合 | 顯示限制範圍與後續責任人 | UI `UC-02-C-N01` |
 | C-4 確認新鮮度、風險與展示權利 | S02.2 | 需修改 | 風險確認有正式入口（G11） | SF `c_n01_g11_...`；UI `UC-02-C-E01`；QA5 `uc02_c_resume_...` |
 | C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 保留恢復範圍與排除名單，不補發過時訊號，恢復決定另查回執（G12） | SF `c_e01_g12_...`、QA5 `composed_resume` |
-| C 例外 1 來源恢復但風險未釐清 | S02.2 | 已符合 | 無 | SF `c_e01_...`；UI `UC-02-C-E01` |
+| C 例外 1 來源恢復但風險未釐清 | S02.2 | 需修改 | 原案需確認風險，另有送審稿也須在暫停後重新核對 | SF `c_e01_...`、QA5 `pre_pause_research`、UI `UC-02-C-E01`、`pre-pause research` |
 | C 例外 2 契約終止或已退訂 | S02.2 | 需修改 | 影響表標示不可恢復，恢復命令拒絕（G13） | SF `c_e02_...` 兩項；QA5 `uc02_c_resume_...` |
 
 ## 畫面專屬狀態
@@ -770,3 +770,99 @@ git diff --check origin/dev...HEAD
 - `f6ba2465` 的 App 及 DOM 全組 132 過、0 略過。建置成功，Vite 提示部分檔案大於 500 kB。契約與產物一致、文件及 SQL 通過，14 模組、295 操作、555 schema、74 事件、14 份 SQL 共 2819 敘述。以上退出 0。
 - 法遵及離線收據首跑 121 過、3 敗，退出 1。執行期間 HEAD 由 `110723ad` 前進至 `f6ba2465`，三個 `test_catalog_dispatch_and_cli` 都因 `wrong tool checkout` 失敗。固定在 `f6ba2465` 的乾淨副本重跑 `python3 -m pytest -q tests/e2e/ux5_uat/test_catalog.py -k catalog_dispatch_and_cli`，3 過、72 未選，退出 0。整批固定版結果及最終代管驗證見 PR。未更動收據工具或放寬版本比對。
 - 沿用 `PortfolioCatalogReviewRequest`、`CatalogResumeScope`、既有 409 錯誤結構、角色、影響查詢權限及 `If-Match`。資料仍依 `catalog-persistence.sql` 與 `postgres_repository.py` 的來源版次、說明版次、收件與審查順序、JSONB `details` 還原。沒有 migration、回填、事件或權限變更。未修復歷史異常資料。PostgreSQL 16 由同版 CI 驗證，真實外部平台、正式公司授權及營運政策仍待獨立確認。
+
+<a id="post634"></a>
+
+## §0.7　PR #634 合併後退修，暫停前核對、排程與同批重評（2026-12-27）
+
+Antigravity 裁決 `cc0e24c772ac486fba07176c29abdedb`（00:19:30 UTC）針對[候選 cc267f22](https://github.com/ajoe734/longhao-advisory-ops-platform/commit/cc267f224fd37910a11600db36c2c26a51028e15)，[合併版 bb89039d](https://github.com/ajoe734/longhao-advisory-ops-platform/commit/bb89039d00fa5c436fff6eddab84d459880e0932)。
+本次三種觸發條件另列於下，保留 [#634 前輪](#pr634-recheck) 及原 [UC-02 差異表](#子流程步驟)、[畫面狀態](#畫面專屬狀態)。
+分支 `codex/ux5-catalog` 以 `e57fda927941c13c316f5bf7438213d301a90f5e` 為比較基準。
+本輪程式與測試固定在 `d3dd784e8f223be0b357e64d95b86ab97c5dd076`。附上本節後的候選、PR head 及 CI checkout 另見本輪 PR 與看板。
+
+### 缺陷、正式入口與證據
+
+| 觸發情境 | 原始碼與修正邊界 | 舊版重現 → 本輪結果 | 重跑依據及限制 |
+| --- | --- | --- | --- |
+| ① C-4/5、C-E01。修字稿或高風險新來源先核對，才停前版 | `service.py::review` 在交易內由同租戶、模型的 `latest_approval` 找前版。以 `resume_readiness.py::reopening_reviews` 查該前版最近的暫停、該稿最近的研究主管核對，與恢復查詢共用嚴格晚於判斷。`decisions.py::require_reopening_reviews` 先核對，再驗方案與範圍，`reopening_scope` 只引用通過檢查的兩筆審查 | 恢復查詢已列 `review_predates_pause`，舊版四種組合仍回 200，同一時刻也誤放行。現在一律 409 `catalog_resume_conditions_unmet`，完整儲存庫不變，包含稽核、事件與冪等收據。無回執不對客，退修仍可用 | A、B。QA5 用簽章收件與組裝路由。SF 用固定時鐘及正式 HTTP。非研究角色復查 403，舊版次重送 412 |
+| ① S02.1、S02.2 與 B-E02 | `service.py::_staff_response`、`_allowed_actions` 與 `_transition` 僅讓研究主管對失效的待法遵稿重新核對。原審查保留，另增一筆。畫面 `modelStatus.ts`、`ListingOverview`、`CatalogReviewConfirmation` 由審查紀錄說明原因，按鈕取自伺服器。仍須獨立法遵決定 | 原列表有「核定此版本」。現在列表、單筆與歷史皆無核定，保留退修。復查後未附方案的重大變更仍被擋下，核准後事件引用新研究 ID、原暫停 ID，只恢復核定的有效服務。一般修字不新建重評 | A、D。JSDOM 實際切換角色、送出、查同步。B-E02 的授權、契約依據、通知與逐件排除仍驗證 |
+| ① 視窗已開或已取得處理預覽時才暫停 | `apps/admin/src/screens/catalog.tsx::refused` 收到上述 409 重新開原稿摘要。`review` 先核研究再核影響摘要，仍檢查 CAS、來源、服務關聯與授權 | `fef99d74` 遇 409 未重讀，舊按鈕仍在。`336a7a46` 有舊預覽時先回 412。現在一次送出後重讀，不自動重試。舊預覽也回 409 且零寫入 | E、F。原版本真的改動仍走 412。未修改同步或重送契約 |
+| ② A-4、B-3/4、B-E01。排程高風險版於 T 生效，先暫停或退回再修字 | `service.py::review` 將前核定版 `effective_at()` 直接交由 `approval_details` 比對。保留 `listing.py::is_scheduled`、生效版選擇及緊急限制原判斷。`ReviewDecision.tsx::scheduledStart` 與送出檢核按前版核定時間顯示台北時間下限 | 原先省略與 T−1 秒共四例 200。現在均 409 `catalog_effective_at_before_scheduled` 且儲存庫不變。T 及 T+60 秒可核定。即使已收同步回執，生效前仍停止新售、保留既有服務限制，至生效才顯示高風險修字版，原 T 批次仍只有一筆 | B、D。JSDOM 驗未停、暫停與退修，留空及提早一分鐘不送出，合法時間換算 UTC。SF 另驗 T−1、T、T+60、T+120 秒的員工與會員狀態 |
+| ③ B-4。高風險版暫停後，同 T 核定修字版並確認同步 | `synthetic_projections.py::_CatalogMatchingInputs.receive/read` 仍核對 M05 已提交的信封，以 M02 有效契約服務及 M01 待簽申辦取得對象。依租戶、客戶、審查 ID 保存原時間與模型，到期才從同模型歷程取 `deciding_revision`，並核對該決定的 `sync_receipt`。重評寫入仍由 M03 `refresh_tracked` 負責 | 原本會員看到 copy-v3，兩種對象的重評卻讀 description-v2，晚生效也未更新。現在兩者同 T 均讀 copy-v3、`risk_outside_profile`。未確認或仍暫停為 `listing_unavailable`。晚一分鐘生效在 T 不可用，T+120 秒讀到修字版。原批次僅一筆、無關客戶未變、歷史保留，重送不重複 | C。合成時鐘與本機同步回執，對照組保留無後繼版的兩種關聯。驗證真實組裝路由、relay、匹配決定、稽核及 outbox，未驗獨立持久排程 |
+| `operational_acceptance_sha` | 合併後依實際 merge SHA 重跑目錄、組裝、權限與復原 | 待同版獨審、完整 CI 及合併 | 不沿用 #634 或本機 SHA |
+| `ux_v5_acceptance_report` | 沿用上節 Windows 取證命令及 `apps/admin/tests/catalog-layout.test.mjs`。新增 `S02.1-recheck`、`S02.2-recheck`、`S02.2-returned-schedule`，保留拒絕、同步未知、終止排除、隔離與恢復 | 待同一合併版 Windows 1440×900 繁中畫面與原始輸出 | 本 VM 僅驗腳本語法，未執行瀏覽器或啟動服務 |
+
+### 最小重現命令
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5。A–D 以 `cc267f22` 的產品碼與測試增量重現。
+測試增量為 `d8dc79ce`、`871db3fc`，後者保留全部案例。每個子命令分開判讀退出碼。
+以下只在暫存副本覆蓋測試檔，不移動工作樹。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+old=cc267f224fd37910a11600db36c2c26a51028e15
+tests=871db3fc41628136dfa9ddcbdfda1cb7a6ef89fe
+fixed=d3dd784e8f223be0b357e64d95b86ab97c5dd076
+qa=qa/test_ux_v5_catalog.py
+sf=tests/modules/catalog/test_ux5_catalog_subflow_behavior.py
+ui=apps/admin/tests/catalog-subflows.test.mjs
+before=$(mktemp -d)
+git archive "$old" | tar -x -C "$before"
+git archive "$tests" "$qa" "$sf" "$ui" | tar -x -C "$before"
+ln -s "$(realpath apps/admin/node_modules)" "$before/apps/admin/node_modules"
+for tree in "$before" "$PWD"; do
+  (cd "$tree" && python3 -m pytest -q --tb=short "$qa" -k pre_pause_research)
+  (cd "$tree" && python3 -m pytest -q --tb=short "$sf" -k 'research_at_pause or stopped_schedule')
+  (cd "$tree" && python3 -m pytest -q --tb=short "$qa" -k composed_material_change)
+  (cd "$tree" && node --test --test-name-pattern='pre-pause research|B-E02|scheduled baseline' "$ui")
+done
+# E、F 使用在本輪另外發現問題的版本。
+for version in fef99d74d51ef81023e3fe8575b4ea1d140cd397 336a7a46ff3130e785cb8e49d19de4c29af0faf3; do
+  prior=$(mktemp -d)
+  git archive "$version" | tar -x -C "$prior"
+  git archive "$fixed" "$sf" "$ui" | tar -x -C "$prior"
+  ln -s "$(realpath apps/admin/node_modules)" "$prior/apps/admin/node_modules"
+  if [[ "$version" == fef99d74* ]]; then
+    (cd "$prior" && node --test --test-name-pattern='pause during an open approval' "$ui")
+  else
+    (cd "$prior" && python3 -m pytest -q --tb=short "$sf" -k pre_pause_plan)
+  fi
+done
+```
+
+| 測試 | 修正前，退出 1 | 首次修正檢查，退出 0 |
+| --- | --- | --- |
+| A、B | A 4 敗。B 5 敗、4 過 | `6c8ab455` QA5 + SF `-k 'pre_pause_research or research_at_pause or b_e02 or g12 or resume_then_copy'` 10 過。`f1224eb3` SF `-k 'stopped_schedule or scheduled or effective_plans'` 22 過 |
+| C | 3 敗、4 過 | `811f0d03` 7 過 |
+| D | 4 敗、1 過 | `6c8ab455` 的 `pre-pause research` 與 `B-E02` 2 過，`f1224eb3` 的 `scheduled baseline` 3 過 |
+| E、F | 各 1 敗 | `336a7a46` 連同來源隔離重讀 2 過。`d3dd784e` SF `-k 'pre_pause_plan or research_at_pause or stopped_schedule or g12'` 11 過 |
+
+### 整體回歸與交接
+
+以下在根目錄執行，沿用前述環境變數。
+
+```bash
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v4_catalog.py qa/test_ux_v5_catalog.py
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres'
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v4_matching.py tests/modules/matching/test_ux5_{matching_subflow_behavior,reevaluation_gap_fix}.py
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v4_compliance.py tests/e2e/ux5_uat/test_catalog.py tests/e2e/ux5_uat/test_runner.py
+node --test --test-concurrency=2 apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+npm run build --prefix apps/admin
+node --check apps/admin/tests/catalog-layout.test.mjs
+for check in validate_contracts check_contract_generator_parity validate_docs validate_sql; do python3 "scripts/$check.py"; done
+git diff --check origin/dev...HEAD
+```
+
+| 檢查 | 結果 |
+| --- | --- |
+| QA4、QA5、SF 及目錄模組 | `d3dd784e` 兩行分別 38 過、358 過，合計 396 過，退出 0。排除 2 個 PostgreSQL 檔案，另 3 個 PostgreSQL 案例未選。前一次合跑由 `811f0d03` 啟動，395 過、3 未選，當時未加 F |
+| M03 匹配回歸 | 51 過，2 項既有預期失敗（`test_ux5_matching_subflow_behavior.py` G16 適合度恢復後的服務恢復、G17 逾期後的客戶通知），退出 0。起跑 `811f0d03`，匹配程式及投影至 `d3dd784e` 零差異。這兩項不列為通過 |
+| 法遵與離線收據 | 124 過，退出 0。起跑 `336a7a46`，命令結束時為 `d3dd784e`，收據工具未改。離線比對使用 TestClient 和測試資料，不算 Windows 證據 |
+| App 與 JSDOM | `336a7a46`、`d3dd784e` 各 136 過、0 略過，退出 0 |
+| 建置與畫面腳本 | `336a7a46` 的 TypeScript、Vite 及 `node --check` 通過，退出 0。Vite 提示有壓縮後超過 500 kB 的區塊 |
+| 契約、產物一致性、文件、SQL | 14 模組、295 操作、555 schema、74 事件，文件檢查及 14 份 SQL 共 2819 敘述通過，四項各退出 0。`fef99d74`，至 `d3dd784e` 無契約或 SQL 變更 |
+
+- pytest 提示 Starlette TestClient 使用的 httpx 介面將棄用。法遵的 `TestAuthenticator` 是有建構式的測試輔助類別，不參與收集。
+- 權威來源仍為員工身分及 `catalog:service_impact:read`，合成關聯由 M01／M02 投影。沿用 `PortfolioCatalogReviewRequest`、`If-Match`、冪等鍵與原事件格式。研究復查新增一筆 `research_verified`，不覆蓋原核對，目錄核定不授權分析師簽署或發布。
+- 無 schema、RBAC、事件、fixture 或 migration 變更。依 `database/proposals/ux-v5/catalog/catalog-persistence.sql`、`postgres_repository.py` 既有 `received_no`、`review_no`、`decided_at`（timestamptz）與 `details`（JSONB）讀回。回復涉及應用程式版本，無歷史資料回填。本機未執行 PG、RLS、服務、容器或瀏覽器。
+- 僅在本平台使用合成身分、來源、服務關聯及回執。未連接或修改外部專案。真實供應商契約、獨立排程持久化、正式公司授權與時間門檻仍待確認。
