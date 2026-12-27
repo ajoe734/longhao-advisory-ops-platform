@@ -1,11 +1,11 @@
 """Restart just the UC04 service against the same M01, M02 and synthetic provider."""
-from modules.contracts_entitlements.domain import ActorContext
 
 import pytest
 
 from longhao_platform.types import PlatformError
+from modules.contracts_entitlements.domain import ActorContext
 from modules.subscriptions.service import Subscriptions
-from tests.modules.ux5_subscription.test_ux5_subflow_behavior import _unknown_activation, harness
+from tests.modules.ux5_subscription.test_ux5_subflow_behavior import RevisionCase, _unknown_activation, harness
 
 
 @pytest.fixture
@@ -62,3 +62,27 @@ def test_bound_application_and_lost_activation_survive_restart(checkpoint, harne
     assert final.progress(*key)["legendflow"]["state"] == "acknowledged"
     assert final.sync[key]["receipt"] == provider.lookup(*scope)
     assert len(calls) == first + 1
+
+
+def test_revised_binding_replays_only_its_own_terms_after_restart(checkpoint, harness):
+    case = RevisionCase(harness)
+    handoff = case.choose("model-b", "model-c")
+    version = case.progress()["application_version"]
+    key = "subscription-restart-revision"
+    case.revise(handoff, key=key)
+    live = harness.service("M02", "subscriptions")
+    tenant = harness.world.tenant_id
+    restored = Subscriptions(harness.world, live.runtime, live.legendflow, checkpoint_path=checkpoint)
+    assert restored.records == live.records
+    assert restored.replaced == live.replaced
+    assert restored.progress(tenant, case.id, customer=case.customer)["fixed_total"]["amount"] == "2400.00"
+    actor, = [actor for owner, actor, customer, request in live.requests
+              if owner == tenant and customer == case.customer and request == key]
+    command = dict(plan_id="model_signal", expected_version=version, key=key, correlation="synthetic")
+    assert restored.revise(tenant, case.customer, actor, case.id, handoff=handoff, **command)
+    with pytest.raises(PlatformError) as error:
+        restored.revise(tenant, case.customer, actor, case.id, handoff=None, **command)
+    assert error.value.code == "idempotency_conflict"
+    assert restored.replaced == live.replaced
+    assert case.m01().version == version + 1
+    assert not case.contracts()
