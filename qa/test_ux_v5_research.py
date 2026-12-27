@@ -12,6 +12,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
 
 from longhao_platform.contracts import ROOT
@@ -648,6 +649,92 @@ def test_uc07_d_a_batch_refuses_mixed_research_duplicates_and_missing_intent(des
         assert refused.status_code == 422 and refused.json()["code"] == code, refused.text
     unqualified = desk.post("/signing-batches", {**base, "credential_id": str(uuid4())})
     assert unqualified.status_code == 403 and desk.count() == (0, 0, 0)
+
+
+def between_sends(desk, monkeypatch, step):
+    """Run one step after the first item is reserved and before the next one is sent."""
+    create, waiting = desk.provider.create_session, [step]
+
+    def paused(**fields):
+        if waiting:
+            waiting.pop()()
+        return create(**fields)
+
+    monkeypatch.setattr(desk.provider, "create_session", paused)
+
+
+def same_text_pair(desk):
+    text = "同一份合成研究，支持兩筆已形成的決策。"
+    return [desk.ready(row, text)[1] for row in (decision_handoff(desk.client), another_decision(desk))]
+
+
+@pytest.mark.parametrize("other", ["standalone", "batch"])
+def test_uc07_d_a_batch_never_takes_the_result_of_a_request_it_did_not_send(desk, monkeypatch, other):
+    """The same signer signs the second item on its own, or in another batch, while the first is being sent."""
+    first, second = same_text_pair(desk)
+    base = {"exclusions": [], "credential_id": desk.credential, "signing_intent_confirmed": True}
+    elsewhere = TestClient(desk.client.app)
+    sent = []
+
+    def sign_second():
+        if other == "standalone":
+            path, body, etag = f"/report-versions/{second['id']}/signature", desk.body(second), {"If-Match": f'"{second["version"]}"'}
+        else:
+            path, body, etag = "/signing-batches", {**base, "items": [item(second)]}, {}
+        sent.append(elsewhere.post(f"{API}{path}", json=body, headers={
+            **auth("analyst-signer"), "Idempotency-Key": "review-other-001", **etag}))
+
+    between_sends(desk, monkeypatch, sign_second)
+    body = {**base, "items": [item(first), item(second)]}
+    batch = desk.post("/signing-batches", body, key="review-batch-001")
+    assert batch.status_code == 202 and sent[0].status_code == 202, sent[0].text
+    value = matches(batch.json(), "SigningBatch")
+    assert [row["state"] for row in value["items"]] == ["waiting", "not_sent"]
+
+    attempt = desk.outcome(second)["signature"]["attempts"]
+    assert len(attempt) == 1
+    assert desk.answer(second, {"id": attempt[0]["signature_request_id"], "provider_session_ref": attempt[0]["provider_ref"]}) == "accepted"
+    assert desk.outcome(second)["signature"]["state"] == "verified"
+    for path in (f"/signing-batches/{value['id']}", "/signing-batches/by-request/review-batch-001"):
+        assert [row["state"] for row in desk.get(path)["items"]] == ["waiting", "not_sent"]
+    again = desk.post("/signing-batches", body, key="review-batch-001")
+    assert again.headers["idempotency-replayed"] == "true"
+    assert [row["state"] for row in again.json()["items"]] == ["waiting", "not_sent"]
+    if other == "batch":
+        assert [row["state"] for row in desk.get(f"/signing-batches/{sent[0].json()['id']}")["items"]] == ["verified"]
+    assert desk.count() == (2, 1, 1)
+
+
+def test_uc07_d_a_timed_out_item_stays_with_its_batch_and_a_later_request_does_not(desk, monkeypatch):
+    """The provider never answered for the second item, so no receipt exists. It is still this batch's own request."""
+    first, second = same_text_pair(desk)
+    create, calls = desk.provider.create_session, []
+
+    def second_times_out(**fields):
+        calls.append(fields["signature_request_id"])
+        desk.provider.failure_mode = "timeout" if len(calls) == 2 else None
+        return create(**fields)
+
+    monkeypatch.setattr(desk.provider, "create_session", second_times_out)
+    body = {"items": [item(first), item(second)], "exclusions": [], "credential_id": desk.credential, "signing_intent_confirmed": True}
+    batch = desk.post("/signing-batches", body, key="review-batch-002")
+    desk.provider.failure_mode = None
+    assert batch.status_code == 202, batch.text
+    path = f"/signing-batches/{batch.json()['id']}"
+
+    def states():
+        return [row["state"] for row in desk.get(path)["items"]]
+
+    assert states() == ["waiting", "unknown"]
+    assert desk.post("/signing-batches", body, key="review-batch-002").json() == batch.json() and len(calls) == 2
+    assert desk.ask(second).json()["result"] == "not_found" and states() == ["waiting", "not_found"]
+
+    # Confirmed again on its own. The batch keeps what became of the request it sent.
+    current = desk.get(f"/report-versions/{second['id']}")
+    retried = desk.sign(current)
+    assert retried.status_code == 202, retried.text
+    assert desk.answer(current, retried.json()) == "accepted"
+    assert desk.outcome(second)["signature"]["state"] == "verified" and states() == ["waiting", "not_found"]
 
 
 # ---- shared reading (UX5-RESEARCH-W05, BUS-20-02) ----------------------------

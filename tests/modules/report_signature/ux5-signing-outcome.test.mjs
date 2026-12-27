@@ -77,7 +77,8 @@ async function mount(t, options = {}) {
   window.location.hash = "";
   const server = {
     row: main, others: [], posts: [], package: packaged(main), outcome: () => outcome(server.row),
-    batch: () => problem(503, "UNAVAILABLE"), find: () => problem(404, "resource_not_found"), query: () => Response.json({ result: "unknown" }), ...options,
+    batch: () => problem(503, "UNAVAILABLE"), find: () => problem(404, "resource_not_found"), query: () => Response.json({ result: "unknown" }),
+    readBatch: () => problem(503, "UNAVAILABLE"), ...options,
   };
   const fetcher = async (url, init = {}) => {
     const path = url.replace("/api/v1", ""), base = "/report-versions/" + server.row.id;
@@ -89,6 +90,7 @@ async function mount(t, options = {}) {
       throw new Error("unexpected POST " + path);
     }
     if (path === base && server.closed) return problem(404, "resource_not_found");
+    if (path === base && server.readVersion) return server.readVersion();
     if (path === base) return Response.json(server.row, { headers: { ETag: `"${server.row.version}"` } });
     if (path.startsWith("/people/work-items")) return Response.json({ items: [], policy: {}, signing_qualification: {
       qualified: true, blocking_reason: null, tenant_id: id(11), actor_id: id(1), report_version_id: server.row.id, report_revision: server.row.version,
@@ -97,6 +99,7 @@ async function mount(t, options = {}) {
     if (path === base + "/signing-candidates") return Response.json({ items: [{ ...server.row, title: "主報告", blocked_reason: null }, ...server.others] });
     if (path === base + "/signing-outcome") return server.outcome ? Response.json(server.outcome()) : problem(404, "resource_not_found");
     if (path.startsWith("/signing-batches/by-request/")) return server.find(path);
+    if (path === "/signing-batches/" + id(90)) return server.readBatch();
     throw new Error("unexpected GET " + path);
   };
   let app;
@@ -261,6 +264,99 @@ test("a lost batch reply survives a reload and is looked up by its original key"
   assert.equal(link("乙決策"), `#/report-versions/${second.id}/sign`);
   assert.equal(server.posts.length, 1);
   assert.equal(window.sessionStorage.length, 0);
+});
+
+/** S07.2 of a batch that was just sent, with both items still waiting. */
+async function sentBatch(t) {
+  const server = await mount(t, { others: [second] });
+  server.outcome = () => outcome(server.row, { state: "waiting" });
+  server.batch = () => { server.row = { ...main, version: 5, state: "signature_pending", allowed_actions: [] };
+    return Response.json(accepted([main, second]), { status: 202 }); };
+  await click(button("查詢本人簽署資格"));
+  await click(boxes()[0]);
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.deepEqual(batchRows(), ["簽署處理中", "簽署處理中"]);
+  return server;
+}
+const batchRows = () => [...document.querySelectorAll('[aria-labelledby="batch-result-title"] li')].map(row => row.textContent.split("：").at(-1));
+const settledBatch = (...states) => { const value = accepted([main, second]); value.items.forEach((row, index) => { row.state = states[index]; }); return value; };
+
+test("UC-07-D reloading the outcome reads the same batch again and sends nothing", async t => {
+  const server = await sentBatch(t);
+  server.row = { ...server.row, version: 6, state: "signed" };
+  server.outcome = () => outcome(server.row, { state: "verified", can_query: false, evidence });
+  server.readBatch = () => Response.json(settledBatch("verified", "failed"));
+  await click(button("重新載入結果"));
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  assert.deepEqual(batchRows(), ["簽署成功，已核驗", "明確失敗"]);
+  server.readBatch = () => Response.json(settledBatch("verified", "not_sent"));
+  await click(button("重新載入結果"));
+  assert.match(batchRows()[1], /本批未送出，請開啟此項查看目前狀態/);
+  assert.equal(server.posts.length, 1);
+});
+
+test("UC-07-D an older batch answer never replaces a newer one", async t => {
+  const server = await sentBatch(t);
+  const replies = [];
+  server.readBatch = () => new Promise(done => replies.push(done));
+  await click(button("重新載入結果"));
+  await click(button("重新載入結果"));
+  assert.equal(replies.length, 2);
+  const settle = (index, reply) => act(async () => { replies[index](reply); await new Promise(done => setTimeout(done)); });
+  await settle(1, Response.json(settledBatch("verified", "failed")));
+  assert.deepEqual(batchRows(), ["簽署成功，已核驗", "明確失敗"]);
+  await settle(0, Response.json(settledBatch("waiting", "waiting")));
+  assert.deepEqual(batchRows(), ["簽署成功，已核驗", "明確失敗"]);
+  // A late failure of an older read says nothing about the newer answer either.
+  await click(button("重新載入結果"));
+  await click(button("重新載入結果"));
+  await settle(3, Response.json(settledBatch("verified", "failed")));
+  await settle(2, problem(503, "UNAVAILABLE"));
+  assert.doesNotMatch(page(), /批次結果更新失敗/);
+  assert.equal(server.posts.length, 1);
+});
+
+test("S07.2 an older version answer never replaces a newer one", async t => {
+  const server = await sentBatch(t);
+  const replies = [], sent = server.row, reopened = { ...main, version: 6 };
+  const shown = () => document.querySelector("#sign-blocked").textContent;
+  const before = shown();
+  server.readBatch = () => Response.json(settledBatch("failed", "waiting"));
+  server.readVersion = () => new Promise(done => replies.push(done));
+  await click(button("重新載入結果"));
+  await click(button("重新載入結果"));
+  const settle = (index, row) => act(async () => { replies[index](Response.json(row, { headers: { ETag: `"${row.version}"` } })); await new Promise(done => setTimeout(done)); });
+  await settle(1, reopened);
+  const after = shown();
+  assert.notEqual(after, before);
+  await settle(0, sent);
+  assert.equal(shown(), after);
+});
+
+test("UC-07-D a failed batch refresh says so and can be read again", async t => {
+  const server = await sentBatch(t);
+  await click(button("重新載入結果"));
+  assert.match(page(), /批次結果更新失敗，以下是先前的結果/);
+  server.readBatch = () => Response.json(settledBatch("verified", "failed"));
+  await click(button("重新載入批次"));
+  assert.deepEqual(batchRows(), ["簽署成功，已核驗", "明確失敗"]);
+  assert.doesNotMatch(page(), /批次結果更新失敗/);
+  assert.equal(server.posts.length, 1);
+});
+
+test("UC-07-D asking about the original and returning to retry both refresh the batch", async t => {
+  const server = await sentBatch(t);
+  server.query = () => { server.row = { ...main, version: 6 };
+    server.outcome = () => outcome(server.row, { state: "failed", can_query: false, can_retry: true });
+    return Response.json({ result: "failed" }); };
+  server.readBatch = () => Response.json(settledBatch("failed", "waiting"));
+  await click(button("查詢原簽署"));
+  assert.deepEqual(batchRows(), ["明確失敗", "簽署處理中"]);
+  server.readBatch = () => Response.json(settledBatch("failed", "verified"));
+  await click(button("返回簽署重試"));
+  assert.deepEqual(batchRows(), ["明確失敗", "簽署成功，已核驗"]);
+  assert.deepEqual(server.posts.map(post => post.path), ["/signing-batches", `/report-versions/${main.id}/signature-query`]);
 });
 
 test("a batch that never arrived is confirmed absent before it can be sent again", async t => {

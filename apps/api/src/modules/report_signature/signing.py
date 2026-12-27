@@ -5,7 +5,6 @@ changed or failed item never carries another. Nothing here signs, verifies or pu
 """
 from __future__ import annotations
 
-from datetime import datetime
 import inspect
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -57,6 +56,11 @@ def contradicted(state: StoreState, request: SignatureRequest) -> bool:
         and row.response_value.get("provider_state") in (_NOT_ESTABLISHED | {"not_found"})
         for row in state.idempotency.values()
     )
+
+
+def batch_request_id(batch_id: str, number: int) -> str:
+    """The id an item's request is stored under. A request sent any other way never has it."""
+    return str(uuid5(NAMESPACE_URL, f"longhao:signing-batch-item:{batch_id}:{number}"))
 
 
 class SigningDesk:
@@ -425,7 +429,8 @@ class SigningDesk:
                     service.request_analyst_signature(context, item["report_version_id"], {
                         **{name: item[name] for name in ("report_content_sha256", "bundle_manifest_sha256", "required_review_ids")},
                         "credential_id": credential_id, "signing_intent_confirmed": True,
-                    }, expected_version=item["version"], idempotency_key=f"{batch_id}.{number}", correlation_id=correlation_id)
+                    }, expected_version=item["version"], idempotency_key=f"{batch_id}.{number}", correlation_id=correlation_id,
+                        signature_request_id=batch_request_id(batch_id, number))
                 except DomainError:
                     continue  # Shown on its own item. The others go on.
         value = self.batch(context, batch_id)
@@ -443,16 +448,13 @@ class SigningDesk:
                             and row.response_value["id"] == batch_id), None)
             if receipt is None or receipt.actor_id != context.actor_id and "compliance_reviewer" not in context.roles:
                 raise NotFoundError("signing batch was not found")
-            confirmed = datetime.fromisoformat(receipt.response_value["confirmed_at"].replace("Z", "+00:00"))
             items = []
-            for item in receipt.response_value["items"]:
+            for number, item in enumerate(receipt.response_value["items"], 1):
                 version = service._stored_version(state, context.tenant_id, item["report_version_id"])
-                own = [row for row in self._requests(state, context.tenant_id, version.id)
-                       if row.signer_id == receipt.actor_id and row.requested_at >= confirmed
-                       and row.bundle_sha256 == item["bundle_manifest_sha256"]]
+                own = state.signature_requests.get((context.tenant_id, batch_request_id(batch_id, number)))
                 items.append({**item, "title": service._stored_report(state, context.tenant_id, version.report_id).title,
                               "decision_scope": version.decision_scope,
-                              "state": self._attempt(state, own[0])["state"] if own else "not_sent"})
+                              "state": self._attempt(state, own)["state"] if own else "not_sent"})
             return {**receipt.response_value, "items": items}
 
         return service.repository.read(read)

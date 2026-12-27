@@ -631,7 +631,9 @@ class ReportSignatureService:
         expected_version: int | None,
         idempotency_key: str,
         correlation_id: str | None = None,
+        signature_request_id: str | None = None,
     ) -> ServiceResponse:
+        """``signature_request_id`` is set only by a batch, which reads its own requests back by that id."""
         report_version_id = require_uuid(report_version_id, "report_version_id")
         self._authorize_staff(context, {"analyst_signer"})
         self._body(body, {"report_content_sha256", "bundle_manifest_sha256", "credential_id", "required_review_ids", "signing_intent_confirmed"},
@@ -692,7 +694,7 @@ class ReportSignatureService:
                 return None, ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
             version = check_signable(state)
             request = SignatureRequest(
-                id=new_id(), tenant_id=context.tenant_id, report_version_id=report_version_id, signer_id=context.actor_id,
+                id=signature_request_id or new_id(), tenant_id=context.tenant_id, report_version_id=report_version_id, signer_id=context.actor_id,
                 credential_id=credential_id, bundle_sha256=bundle_manifest_sha256, provider="pending",
                 provider_transaction_id=None, redirect_url=None,  # type: ignore[arg-type]
                 requested_at=now, expires_at=now + _PROVIDER_CALL_WINDOW, created_at=now, updated_at=now,

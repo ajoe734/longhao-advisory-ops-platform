@@ -33,6 +33,7 @@ export interface M07Api {
   queryOriginalSignature(reportVersionId: string, key: string): Promise<{ result: string }>;
   requestSigningBatch(body: Record<string, unknown>, key: string): Promise<SigningBatch>;
   findSigningBatch(key: string): Promise<SigningBatch>;
+  getSigningBatch(id: string): Promise<SigningBatch>;
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureRevocation>>;
 }
 
@@ -111,6 +112,7 @@ export class FetchM07Api implements M07Api {
     return (await this.command<SigningBatch>("POST", "/signing-batches", body, key)).value;
   }
   findSigningBatch(key: string) { return this.fresh<SigningBatch>(`/signing-batches/by-request/${encodeURIComponent(key)}`); }
+  getSigningBatch(id: string) { return this.fresh<SigningBatch>(`/signing-batches/${encodeURIComponent(id)}`); }
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<SignatureRevocation>("POST", `/signatures/${encodeURIComponent(signatureId)}/revocation`, body, key, etag);
   }

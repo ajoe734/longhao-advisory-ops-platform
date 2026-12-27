@@ -42,6 +42,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   const [changed, setChanged] = useState<string[]>([]);
   const [outcome, setOutcome] = useState(false);
   const [batch, setBatch] = useState<SigningBatch | null>(null);
+  const [batchStale, setBatchStale] = useState(false);
   const store = useMemo(() => batchStore(id), [id]);
   const [lostBatch, setLostBatch] = useState(() => store.read());
   const [{ view, reviewed, outcomeOnly }, reread, setPage] = useViewState<SignPage>(
@@ -56,6 +57,10 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   );
   // Replies to a superseded attempt are dropped, and a superseded signature stops before dispatch.
   const attempt = useRef(0);
+  // Reads of the page in progress. Only the last one started may change what is shown.
+  const versionRead = useRef(0);
+  const batchRead = useRef(0);
+  const batchId = useRef<string | null>(null);
   useLayoutEffect(() => {
     setCheck({ kind: "none" });
     setPending(false);
@@ -68,16 +73,36 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     setCredentialId("");
     setPending(false);
   };
+  const showBatch = (next: SigningBatch) => {
+    batchRead.current++;
+    batchId.current = next.id;
+    setBatch(next);
+    setBatchStale(false);
+  };
+  /** Read the same batch again by its id. This never sends anything. */
+  const refreshBatch = () => {
+    if (!batchId.current) return;
+    const turn = ++batchRead.current;
+    api.getSigningBatch(batchId.current).then((next) => { if (turn === batchRead.current) showBatch(next); },
+      () => { if (turn === batchRead.current) setBatchStale(true); });
+  };
   const reload = () => {
+    versionRead.current++;
+    refreshBatch();
     drop();
     setPreview(null);
     setUnknown(false);
     setError(null);
     reread();
   };
-  /** Read the version again without taking the S07.2 page away. */
-  const refresh = () => void api.getReportVersion(id).then((result) =>
-    setPage({ view: { kind: "ready", value: result.value }, reviewed: result })).catch(() => undefined);
+  /** Read the version and the batch again without taking the S07.2 page away. */
+  const refresh = () => {
+    refreshBatch();
+    const turn = ++versionRead.current;
+    void api.getReportVersion(id).then((result) => {
+      if (turn === versionRead.current) setPage({ view: { kind: "ready", value: result.value }, reviewed: result });
+    }).catch(() => undefined);
+  };
 
   const approved = check.kind === "qualified" ? check : null;
   const deadline = approved && reviewed
@@ -199,8 +224,8 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       }, key);
       store.write(null);
       if (current !== attempt.current) return;
-      setBatch(sent);
       reload();
+      showBatch(sent);
     } catch (failure) {
       const refused = failure instanceof M07ApiError && failure.problem.status >= 400 && failure.problem.status < 500 && failure.problem.status !== 408;
       if (refused) store.write(null);
@@ -235,8 +260,8 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       if (current !== attempt.current) return;
       store.write(null);
       setLostBatch(null);
-      setBatch(found);
       reload();
+      showBatch(found);
     } catch (failure) {
       if (current !== attempt.current) return;
       setPending(false);
@@ -284,7 +309,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     <>
       <RecoveryLink kind="signature" roles={identity?.roles} />
       {view.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(view.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
-      {batch && <BatchResult batch={batch} current={id} />}
+      {batch && <BatchResult batch={batch} current={id} stale={batchStale} onReload={refreshBatch} />}
       {sent ? <>
         {lostBatch && <section className="panel" role="status">
           <p>批次簽署結果待查，請依原批次鍵找回完整清單，不會重新送出簽署。</p>
@@ -325,12 +350,13 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
 }
 
 /** What became of every item of the batch just confirmed. */
-function BatchResult({ batch, current }: { batch: SigningBatch; current: string }) {
+function BatchResult({ batch, current, stale, onReload }: { batch: SigningBatch; current: string; stale: boolean; onReload: () => void }) {
   return <section className="m07-outcome" aria-labelledby="batch-result-title">
     <h2 id="batch-result-title">本次批次（{batch.items.length} 件）</h2>
+    {stale && <p role="alert">批次結果更新失敗，以下是先前的結果。<button type="button" onClick={onReload}>重新載入批次</button></p>}
     <ul>{batch.items.map((row) => <li key={row.report_version_id}>
       {row.report_version_id === current ? row.title : <a href={`#/report-versions/${row.report_version_id}/sign`}>{row.title}</a>}
-      {row.decision_scope && ` · ${row.decision_scope.portfolio_ref}`}：{row.state === "not_sent" ? "未送出，須重新確認" : signatureStates[row.state]}</li>)}</ul>
+      {row.decision_scope && ` · ${row.decision_scope.portfolio_ref}`}：{row.state === "not_sent" ? "本批未送出，請開啟此項查看目前狀態" : signatureStates[row.state]}</li>)}</ul>
     {batch.exclusions.length > 0 && <p>排除 {batch.exclusions.length} 件，回原研究案處理：
       {batch.exclusions.map((row) => exclusionLabels[row.reason_code]).join("、")}。</p>}
     <p>批次編號 {batch.id}。只有列出的項目會在各自簽署成功後發布。</p>

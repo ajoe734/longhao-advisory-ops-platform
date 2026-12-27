@@ -503,6 +503,39 @@ def test_batch_and_original_query_survive_a_restart(pg):
     assert (counts["report.signature_request"], counts["report.signature"]) == (2, 1)
 
 
+def test_batch_items_keep_their_own_request_after_a_restart(pg):
+    """UC-07-D: a standalone request sent in between is never read back as part of the batch, an unanswered one is."""
+    desk = _Desk(pg.dsn)
+    first, second, third = (desk.frozen(f"own-{name}") for name in "abc")
+    items = [{name: row[name] for name in ("version", "report_content_sha256", "bundle_manifest_sha256", "required_review_ids")}
+             | {"report_version_id": row["id"]} for row in (first, second, third)]
+    body = {"items": items, "exclusions": [], "credential_id": CREDENTIAL_ID, "signing_intent_confirmed": True}
+    other, create, calls = _Desk(pg.dsn, offset=30), desk.provider.create_session, []
+
+    def create_session(**fields):
+        calls.append(fields["signature_request_id"])
+        if len(calls) == 1:
+            other.sign(second, "own-standalone-001")
+        else:
+            raise DependencyUnavailableError("synthetic timeout")
+        return create(**fields)
+
+    desk.provider.create_session = create_session
+    sent = SigningDesk(desk.service).request_batch(desk.signer, body, idempotency_key="own-batch-0001")
+    expected = ["waiting", "not_sent", "unknown"]
+    assert [row["state"] for row in sent.data["items"]] == expected and len(calls) == 2
+
+    later = _Desk(pg.dsn, offset=60)
+    restarted = SigningDesk(later.service)
+    assert restarted.batch(later.signer, sent.data["id"]) == sent.data
+    assert restarted.request_batch(later.signer, body, idempotency_key="own-batch-0001").data == sent.data and later.provider.opened == []
+    stored = {str(row[0]): str(row[1]) for row in pg.db.execute("SELECT report_version_id, id FROM report.signature_request")}
+    assert [stored[row["id"]] for row in (first, third)] == calls and stored[second["id"]] not in calls
+    keys = {row[0] for row in pg.db.execute(
+        "SELECT idempotency_key FROM core.idempotency_record WHERE operation='request_analyst_signature'")}
+    assert keys == {"own-standalone-001", f"{sent.data['id']}.1"}  # The unanswered item has no receipt.
+
+
 def test_contradictory_query_and_quarantined_mismatch_survive_restart(pg):
     """UC-07-B-E01: contradictory provider receipts and quarantined callbacks stay isolated in PG."""
     desk = _Desk(pg.dsn)

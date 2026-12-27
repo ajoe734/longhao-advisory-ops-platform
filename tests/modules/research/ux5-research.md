@@ -43,15 +43,15 @@
 | UC-06-D-E01 無合格人員 | 缺（G11） | 顯示待合格人員，不簽署也不交付 | SUB `g11`、`d_e01`；PAGE 9 |
 | UC-07-A 1 整包預覽 | 缺 | 報告全文、決策、對客訊息、三類附件與簽署方式 | E2E `uc07_a_n01`；SIGN 1 |
 | UC-07-A 2 本人確認 | 已符合（DEV-7 至 DEV-16） | 加上整包預覽為必要條件 | QUAL 全部；SIGN 4 |
-| UC-07-A 3–4 自動發布與可讀 | 需修改：後端已有，沒有畫面 | S07.2 分列簽署、可讀、交付三件事實 | E2E `uc07_a_n01`；SIGN 11 |
+| UC-07-A 3–4 自動發布與可讀 | 需修改：後端已有，沒有畫面 | S07.2 分列簽署、可讀、交付三件事實 | E2E `uc07_a_n01`；SIGN 18 |
 | UC-07-A-E01 簽前版本改變 | 需修改 | 列出原因與處理人，舊確認失效 | E2E `uc07_a_e01`；SIGN 2 |
-| UC-07-B 1–3 待查、查原筆、分流 | 需修改：未知的請求無法得到確定結果 | 查詢原筆並記錄每次結果；確認未成立才回可重試 | E2E `uc07_b_n01`；SIGN 9；PG |
-| UC-07-B 4 重新確認 | 需修改 | 回 S07.1 重讀整包，保留失敗紀錄 | E2E `only_a_confirmed_failure`；SIGN 10 |
-| UC-07-B-E01 摘要不符 | 需修改：已隔離，沒有畫面 | 顯示核驗不符與處理人，不提供改為成功的操作 | E2E `uc07_b_e01`；SIGN 13 |
-| UC-07-C 1–2 阻塞與階段 | 缺 | 原件、發布件、連結、受眾授權分列，並指出原因與處理人 | E2E `uc07_c_n01`；SIGN 12 |
+| UC-07-B 1–3 待查、查原筆、分流 | 需修改：未知的請求無法得到確定結果 | 查詢原筆並記錄每次結果；確認未成立才回可重試 | E2E `uc07_b_n01`；SIGN 16；PG |
+| UC-07-B 4 重新確認 | 需修改 | 回 S07.1 重讀整包，保留失敗紀錄 | E2E `only_a_confirmed_failure`；SIGN 17 |
+| UC-07-B-E01 摘要不符 | 需修改：已隔離，沒有畫面 | 顯示核驗不符與處理人，不提供改為成功的操作 | E2E `uc07_b_e01`；SIGN 20 |
+| UC-07-C 1–2 阻塞與階段 | 缺 | 原件、發布件、連結、受眾授權分列，並指出原因與處理人 | E2E `uc07_c_n01`；SIGN 19 |
 | UC-07-C 3–4 修復後恢復 | 缺：修復後不會補發 | 以原簽署包自動發布一次 | E2E `uc07_c_n01` 兩例 |
 | UC-07-C-E01 須改內容 | 已符合 | 補驗證：舊依賴修復後也不恢復 | E2E `uc07_c_e01` |
-| UC-07-D 1–4 批次 | 缺 | 逐項檢視、選取、排除並註明理由；固定清單；各項獨立簽署 | E2E `uc07_d_n01`；SIGN 5；PG |
+| UC-07-D 1–4 批次 | 缺 | 逐項檢視、選取、排除並註明理由；固定清單；各項獨立簽署；批次只認自己送出的請求；結果頁可依原批次重新載入 | E2E `uc07_d_n01`、`uc07_d_a_batch_never_takes`、`uc07_d_a_timed_out_item`；SIGN 5、7 至 15；PG |
 | UC-07-D-E01 其中一項改變 | 缺 | 整批不送出，只有變動項失去確認 | E2E `uc07_d_n01`；SIGN 6 |
 | W05 共同閱讀（BUS-20-02） | 缺：M07 沒有可供 M09 查核的授權 | 覆核前載明來源再散布授權，隨簽署包簽署；撤簽即失效；會員專屬不可開放 | E2E `shared_reading`；PG |
 
@@ -81,7 +81,7 @@
 | S07.1 | 本人驗證失敗 | 已符合 | 重新查詢時保留已選批次 | QUAL |
 | S07.1 | 版本已變更 | 已符合 | 批次項目另標示變動項 | QUAL；SIGN 6 |
 | S07.1 | 資格／必要覆核不足 | 需修改 | 逐項列缺項與處理人，沒有勾選可略過 | SIGN 2、3 |
-| S07.2 | 簽署成功、未知、明確失敗／取消、發布阻塞 | 缺 | 新畫面，沒有人工發布按鈕 | SIGN 9 至 13；1440 |
+| S07.2 | 簽署成功、未知、明確失敗／取消、發布阻塞 | 缺 | 新畫面，沒有人工發布按鈕 | SIGN 9 至 22；1440 |
 
 共用狀態：S06.1 掛上他人已修改、退回問題、終態與拒絕存取；S07.2 掛上載入中、載入失敗、需要授權、外部處理中與結果未知。
 
@@ -97,7 +97,7 @@
 | 簽署證據、正式報告與建議唯一可追溯 | E2E `uc07_a_n01` 逐一比對四個識別碼 |
 | 不因逾時重複簽署或錯誤發布 | E2E `uc07_b_n01`：請求 1、簽章 1、發布 1 |
 | 同內容不要求重簽，只有可讀版本支援交付 | E2E `uc07_c_n01`、`uc07_c_e01` |
-| 一次操作覆蓋明確批次，不預先授權未來輸出 | E2E `uc07_d_n01` |
+| 一次操作覆蓋明確批次，不預先授權未來輸出 | E2E `uc07_d_n01`、`uc07_d_a_batch_never_takes`：另行送出的簽署不會算進本批 |
 
 ## 接手與分支
 
@@ -154,10 +154,39 @@
 | 本輪自查：沒有決策事件的研究，不採用與送簽可以同時成功 | `research/service.py` `step` | `a28486e3`：不採用 201、送簽 202 同時成立 → 修正後送簽 409，請求 0 | LOCK `test_research_without_a_decision_ends_or_signs_but_never_both` | 無 |
 | 本輪自查：同類反向取鎖 | `decision/service.py` `act`（交接時持有 M05 又取事件轉送與 M08）；`research/service.py` `_create_version`、`set_publication_scope`（會員版持有 M07 又取事件轉送） | 以追蹤器記錄全部測試的「持有誰時取誰」：`a28486e3` 在研究與決策測試有 9 對取鎖構成迴圈 → 修正後同組測試 0 對 | LOCK `test_every_research_step_takes_the_modules_in_one_order`；追蹤結果見下方 | 追蹤只涵蓋測試走到的路徑；復原模組另有一組原有迴圈，見「限制」 |
 | 本輪自查：G4 規則寫死，沒有標示待核定 | `research/artifacts.py` `PrivacyRules`；`research/service.py`；`api/build_contracts.py` `ResearchWorkbench.privacy_check`；`ResearchForms.tsx` | 修正前規則是模組常數，畫面沒有標示 → 主機可替換格式，畫面列出規則版本與「待核定」 | SUB `g4`；PAGE 15 | 正式門檻待去識別政策核定 |
+| `161b0194` 退修 1：批次把同時另行送出的簽署當成本批結果（UC-07-D） | `report_signature/signing.py` `batch_request_id`、`request_batch`、`batch`；`service.py` `request_analyst_signature` 的 `reserve` | `161b0194`：另行簽署與另一批次兩種交錯都回 `[waiting, waiting]`，應為 `[waiting, not_sent]`；PG 同樣重現 → 修正後批次項目的請求編號由批次編號與項次決定，在 `reserve` 交易寫入，讀回只查這個編號 | E2E `uc07_d_a_batch_never_takes`（2 例）、`uc07_d_a_timed_out_item`；PG `test_batch_items_keep_their_own_request_after_a_restart` | 供應商為合成替身 |
+| `161b0194` 退修 2：S07.2 重新載入後批次列仍停在等待（UC-07-D） | `SignWorkspace.tsx` `refreshBatch`、`showBatch`、`refresh`；`api.ts` `getSigningBatch` | `161b0194` 畫面加上新案例：5 failed、17 passed → 修正後 22 passed。重新載入結果、查詢原簽署、返回重試都以批次編號讀取，舊回應不覆蓋新結果，讀取失敗會註明並可重試 | SIGN 10 至 14，SIGN 10、11、13、14 都核對送出次數 | 本 VM 禁跑瀏覽器 |
 
 ## 驗證紀錄
 
 PG 案例使用本機 `pgserver` 與正式 schema。簽章供應商、Pantheon 與 LegendFlow 都是合成替身。
+
+### `161b0194` 退修修復驗證（基底 `origin/dev@b922c77e`）
+
+**修正前（`161b0194` 產品碼，加入新案例）**
+
+- E2E `uc07_d_a_batch_never_takes` 2 例失敗：批次回 `[waiting, waiting]`。`uc07_d_a_timed_out_item` 通過，用來確認逾時項目原本就算在本批，修正後不得漏掉。
+- PG `test_batch_items_keep_their_own_request_after_a_restart` 失敗：`[waiting, waiting, unknown]`，應為 `[waiting, not_sent, unknown]`。
+- SIGN 10 至 14 共 5 例失敗。
+
+交錯方式：在供應商 `create_session` 處理第一項時，由第二個 client 送出另一筆簽署，此時第一項已預約、第二項尚未送出。
+
+**修正後**（`PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short`，分組執行）
+
+| 範圍 | 退出碼 | 通過 / 失敗 / 略過 |
+| --- | --- | --- |
+| `tests/modules/report_signature`（含 PostgreSQL） | 0 | 131 / 0 / 0 |
+| `tests/modules/research qa/test_ux_v5_research.py`（含 LOCK 16 例） | 0 | 87 / 0 / 0 |
+| `tests/modules/agora_review` | 0 | 158 / 0 / 0 |
+| `qa/test_ux_v4_research.py qa/test_catalog_counts.py qa/test_synthetic_identities.py` | 0 | 41 / 0 / 0 |
+| `tests/modules/people/test_ux5_subflow_behavior.py` | 0 | 12 / 0 / 0 |
+| `tests/e2e/ux4_uat` | 0 | 42 / 0 / 0（另 77 subtests） |
+| Node：`tests/modules/research/ux5-*`、`tests/modules/report_signature/ux5-*`、`tests/diagnostics/ux5-sign-screen-preview`、`research-layout` | 0 | 294 / 0 / 2（1440×900 與 1280×800 需 hosted Chrome） |
+| `apps/admin` typecheck、build；`validate_contracts`、`validate_docs`、`validate_sql` | 0 | 通過（335 操作、654 schema、76 事件） |
+
+反向確認：拿掉批次的先後檢查，只有 SIGN 11 失敗；拿掉版本的先後檢查，只有 SIGN 12 失敗。
+
+未跑：本機 Chrome、Windows 瀏覽器、外部簽署供應商。hosted CI 以候選 SHA 的結果為準。
 
 ### `a28486e3` 退修修復驗證（程式版本 `a5c6aef4`，已同步 `origin/dev@b922c77e`）
 
