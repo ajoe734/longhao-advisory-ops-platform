@@ -33,6 +33,12 @@ class ScopeItem:
 
 
 @dataclass(frozen=True)
+class SyntheticExpiredContract(ScopeItem):
+    """Only the synthetic retention schedule can issue this preview evidence."""
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
 class Original:
     """Tenant-local immutable origin plus current, independently attested facts.
 
