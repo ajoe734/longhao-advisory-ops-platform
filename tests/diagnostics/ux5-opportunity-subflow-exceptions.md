@@ -25,7 +25,7 @@ F-N01 沿用既有已付款且曾授權的資料，先設定舊版 `auto_renew` 
 | A-E01 只有出席、無聯絡意願 | 已符合 | 手動建案與排電話都成功（`test_gap_a_e01_manual_opportunity_bypasses_the_missing_consent`） | 建案得 409 `contact_consent_required`，零機會、零待辦（`test_ok_a_e01_a_manual_opportunity_needs_a_contact_basis_too`） |
 | A-E02 同人多來源重複 | 已符合 | 原案不變，兩邊互不相連（`test_gap_a_e02_second_source_is_not_attached_to_the_original`） | 原案列出兩筆來源及各自時間，重跑不變，仍只有一案（`test_ok_a_e02_a_second_source_joins_the_original`） |
 | B-E01 資料不足或只有閱讀熱度 | 已符合 | 次數達 2 就派案（`test_gap_b_e01_a_count_alone_is_accepted_as_demand`） | 次數 99 但沒有提問，得 `demand_confirmation_required`。新事件帶提問才派案，舊快照保留（`test_ok_b_e01_a_count_alone_is_not_demand`） |
-| B-E02 抱怨其實是未交付 | 已符合 | 結案後立即可再推薦，也沒有顯示服務案（`test_gap_b_e02_closing_the_complaint_reopens_the_sale_without_new_demand`） | 顯示服務案編號。結案後得 409 `need_reconfirmation_required`，客戶再次確認才恢復同一案（`test_ok_b_e02_a_solved_complaint_still_needs_a_confirmed_need`） |
+| B-E02 抱怨其實是未交付 | 已符合 | 結案後立即可再推薦，也沒有顯示服務案（`test_gap_b_e02_closing_the_complaint_reopens_the_sale_without_new_demand`） | 顯示服務案編號。已解決但未關閉時，契約只收起續約登記操作，原契約資料與權益逐欄相同。解決後得 409 `need_reconfirmation_required`，客戶再次確認才恢復同一案（`test_ok_b_e02_a_solved_complaint_still_needs_a_confirmed_need`） |
 | B-E03 客戶拒絕升級 | 已符合 | 同一提問的新事件被當成新需求並重派 | 同一提問得 `need_already_answered`，零新機會並接回原案。新提問才建新週期，且帶原案編號與結束原因（`test_ok_b_e03_declined_upgrade_keeps_service_and_denominator`） |
 | C-E01 親帶容量不足 | 已符合 | 沒有容量輸入，額滿仍可推薦，候補得 422（`test_gap_c_e01_full_capacity_does_not_stop_the_guided_offer`） | 額滿不派案並顯示可候補日期。派案後額滿或讀數不明都不能推薦，可記候補，恢復後回同一案（`test_ok_c_e01_full_capacity_waits_and_comes_back_to_the_same_case`） |
 | C-E02 只有費用潛力 | 已符合 | 仍可推薦，真正原因得 422，只能記成不適合（`test_gap_c_e02_fee_potential_only_has_no_truthful_ending`） | 未確認需求不能推薦，以 `no_new_service_need` 結案。自訂原因仍得 422，結案後零新機會（`test_ok_c_e02_fee_potential_only_ends_with_its_own_reason`） |
@@ -39,7 +39,7 @@ F-N01 沿用既有已付款且曾授權的資料，先設定舊版 `auto_renew` 
 | F-E01 付款結果未知 | **缺口仍在** | 未變更 | `test_gap_f_e01_an_unknown_payment_can_be_charged_again`。CRM 顯示待查並交財會見 `qa/test_ux_v5_opportunity.py::test_f_n01_an_ordinary_automatic_renewal_never_reaches_sales` |
 | F-E02 寬限或重扣政策未核定 | **M14 缺口仍在** | 事件允許重扣，CRM 待辦為 `complete_documents`（`test_gap_f_e02_a_failed_charge_does_not_say_the_policy_is_undecided`） | 事件斷言不變。CRM 待辦改為 `resolve_issue`，原因加上 `payment_policy_pending`（`test_gap_f_e02_the_payment_event_still_allows_a_retry_nobody_approved`） |
 | F-E03 自動續約遭搶歸因 | 已符合 | 未變更 | `tests/modules/crm/test_crm_uat.py` 的 `test_uat_002`、`004`、`009`、`010`，HTTP 組合見 `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py::test_f_e05_a_claim_without_prior_influence_earns_nothing` |
-| F-E04 明示不續約、原約有效 | 已補本機組合測試 | 錯客戶、錯契約原件及舊版本拒絕，重送與拒絕均核對 M02 全快照不變。已付期末前 1 微秒仍有效，期末讀取與排程後一致，不續約自然到期，另行終止才撤銷。事件收件需 CRM、M14 補丁 | `test_f_e04_decline_is_not_a_termination_and_service_expires_normally`、`test_f_e04_explicit_termination_revokes_at_cutoff_even_before_tick` |
+| F-E04 明示不續約、原約有效 | 已補本機組合測試 | 錯客戶、錯契約原件及舊版本拒絕，重送時 M02 全快照不變，拒絕只追加一筆拒絕稽核，業務資料、收據及 outbox 零寫入。已付期末前 1 微秒仍有效，期末讀取與排程後一致，不續約自然到期，另行終止才撤銷。事件收件需 CRM、M14 補丁 | `test_f_e04_decline_is_not_a_termination_and_service_expires_normally`、`test_f_e04_explicit_termination_revokes_at_cutoff_even_before_tick` |
 
 ## 其他模組待修內容
 

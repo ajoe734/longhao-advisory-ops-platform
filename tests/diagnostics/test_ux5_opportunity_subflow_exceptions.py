@@ -217,7 +217,13 @@ def test_ok_b_e02_a_solved_complaint_still_needs_a_confirmed_need(s, monkeypatch
     resumed = confirm_need(s, seller, path, waiting.etag)
     assert resumed.body["outreach_exclusion"] is None and "recommend" in resumed.body["allowed_actions"]
     assert call(s, seller, "POST", path, {"action": "recommend"}, resumed.etag).body["recommended_at"]
-    assert originals(s, member) == before and len(opportunities(s, member["customer_id"])) == 1
+    # M13 has resolved the complaint but has not closed it. Only the
+    # operator's renewal action is withheld. All contract data and rights remain identical.
+    contract, rights = before
+    actions = contract["allowed_actions"].copy()
+    actions.remove("record_renewal_instruction")
+    assert originals(s, member) == ({**contract, "allowed_actions": actions}, rights)
+    assert len(opportunities(s, member["customer_id"])) == 1
 
 
 def test_ok_b_e03_declined_upgrade_keeps_service_and_denominator(s, monkeypatch):
@@ -660,12 +666,20 @@ def test_f_e04_decline_is_not_a_termination_and_service_expires_normally(s, monk
     tag = call(s, "contract-operator", "GET", path).etag
     key = "customer-request:" + str(uuid4())
     repository = s.service("M02", "service").repository
-    original = repository.snapshot()
+
+    def rejected_only(previous, code):
+        # Rejections must be audited. No business data, receipt or outbox write is allowed.
+        after = repository.snapshot()
+        audit, = after.audit_events[len(previous.audit_events):]
+        assert (audit.action, audit.result, audit.reason_code) == ("m02.record_renewal_instruction", "rejected", code)
+        assert after == replace(previous, audit_events=[*previous.audit_events, audit])
+
     for field in ("customer_id", "contract_id"):
+        original = repository.snapshot()
         invalid = renewal_notice(s, member, contract, wrong_field=field)
         rejected = call(s, "contract-operator", "POST", command, invalid, tag, expect=(422,))
         assert rejected.body["code"] == "renewal_notice_mismatch"
-        assert repository.snapshot() == original
+        rejected_only(original, rejected.body["code"])
 
     finance = s.world.modules["M14"].repository
     before = finance.snapshot()
@@ -680,7 +694,7 @@ def test_f_e04_decline_is_not_a_termination_and_service_expires_normally(s, monk
     assert repository.snapshot() == committed
     stale = call(s, "contract-operator", "POST", command, request, tag, expect=(412,))
     assert stale.body["code"] == "stale_version"
-    assert repository.snapshot() == committed
+    rejected_only(committed, stale.body["code"])
     looked_up = s.call("contract-operator", "GET", path, headers={
         "X-Contract-Change-Operation": "record_renewal_instruction", "X-Contract-Change-Key": key})
     assert looked_up.body["change_receipt"]["contract_version"] == called.body["version"]

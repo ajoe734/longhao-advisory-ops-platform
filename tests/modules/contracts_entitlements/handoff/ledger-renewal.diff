@@ -116,9 +116,18 @@ index cc076a614a6587adfa810f91563f791ff7ba8572..898c9ec652f887077de09b6c6f2e49c5
          'FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation()', table_name);
      ELSE
 diff --git a/tests/diagnostics/test_ux5_finance_control_persistence.py b/tests/diagnostics/test_ux5_finance_control_persistence.py
-index 016d7c386d879464f00320a57b211f7ac4135b0e..45a77e36751e9c95dfcfa21bfa25fcecaeee2724 100644
+index 016d7c386d879464f00320a57b211f7ac4135b0e..b5d6b6cc0ea2924b45fa70b9ef965db59ff2ed51 100644
 --- a/tests/diagnostics/test_ux5_finance_control_persistence.py
 +++ b/tests/diagnostics/test_ux5_finance_control_persistence.py
+@@ -9,7 +9,7 @@ from __future__ import annotations
+ from collections.abc import Callable
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import contextmanager
+-from dataclasses import dataclass, field, fields
++from dataclasses import dataclass, field, fields, replace
+ from datetime import datetime, timedelta, timezone
+ from decimal import Decimal
+ from hashlib import sha256
 @@ -53,7 +53,7 @@ SEED = DB / "seeds/001_synthetic.sql"
  NEW_TABLES = [
      "refund_intent", "provider_callback_receipt", "settlement_import", "contract_snapshot", "commission_notice",
@@ -191,16 +200,31 @@ index 016d7c386d879464f00320a57b211f7ac4135b0e..45a77e36751e9c95dfcfa21bfa25fcec
      auditor, owner = actor(COMPLIANCE, "internal_auditor"), actor(OWNER, "control_remediation_owner")
      control = s.call("record_control_exception", auditor, {
          "control_code": "M14-SOD", "severity": "high", "description": "合成例外", "evidence_asset_ids": [ASSET],
-@@ -402,6 +433,8 @@ TABLES = {
+@@ -389,6 +420,7 @@ def _payment_extra(row, state):
+     return {"provider_intent_ref": next((ref for ref in refs if ref != row.provider_transaction_id), None)}
+
+
++CALCULATION = ("included_schedule_ids", "exception_schedule_ids", "entries", "exceptions")
+ TABLES = {
+     "invoices": Table("finance.invoice", domain.Invoice,
+         elsewhere={"lines": "finance.invoice_line", "paid_amount": "sum of captured finance.payment"},
+@@ -402,11 +434,11 @@ TABLES = {
                              "difference_amount": r.actual_amount - r.expected_amount}),
      "service_schedules": Table("finance.service_schedule", domain.ServiceSchedule,
          elsewhere={"invoice_id": "invoice_line", "currency": "invoice"}, convert={"period_start": day, "period_end": day}),
 +    "period_closes": Table("finance.period_close", domain.PeriodClose),
 +    "period_corrections": Table("finance.period_correction", domain.PeriodCorrection),
      "revenue_runs": Table("finance.revenue_run", domain.RevenueRun,
-         elsewhere={"journal_ids": "finance.journal source", "included_schedule_ids": "calculation_detail",
-                    "exception_schedule_ids": "calculation_detail"},
-@@ -436,7 +469,7 @@ TABLES = {
+-        elsewhere={"journal_ids": "finance.journal source", "included_schedule_ids": "calculation_detail",
+-                   "exception_schedule_ids": "calculation_detail"},
+-        extra=lambda r, s: {"calculation_detail": {"included_schedule_ids": r.included_schedule_ids,
+-                                                   "exception_schedule_ids": r.exception_schedule_ids}}),
++        elsewhere={"journal_ids": "finance.journal source", **dict.fromkeys(CALCULATION, "calculation_detail")},
++        extra=lambda r, s: {"calculation_detail": {name: getattr(r, name) for name in CALCULATION}}),
+     "journals": Table("finance.journal", domain.Journal,
+         elsewhere={"lines": "finance.journal_line", "version": "trigger", "updated_at": "trigger"}),
+     "revenue_recognitions": Table("finance.revenue_recognition", domain.RevenueRecognition),
+@@ -436,7 +468,7 @@ TABLES = {
  SEPARATE = {
      # StoreState collections without their own dataclass table, or shared core tables.
      "webhook_receipts", "approved_commission_runs", "commission_adjustment_receipts", "audit_events", "outbox", "inbox",
@@ -209,7 +233,7 @@ index 016d7c386d879464f00320a57b211f7ac4135b0e..45a77e36751e9c95dfcfa21bfa25fcec
  }
  INDEXES = {
      "invoice_number_index": "SELECT tenant_id, invoice_number, id FROM finance.invoice",
-@@ -597,7 +630,7 @@ def store(db, s: Scenario):
+@@ -597,7 +629,7 @@ def store(db, s: Scenario):
          assert consume(db, row) == 1 if row.status != "prepared" else True
      for (_, key), row in state.webhook_receipts.items():
          put_callback(db, key, row)
@@ -218,7 +242,7 @@ index 016d7c386d879464f00320a57b211f7ac4135b0e..45a77e36751e9c95dfcfa21bfa25fcec
          for row in getattr(state, name).values():
              put(db, name, row, state)
      for (_, journal), export in state.exported_journal_index.items():
-@@ -616,14 +649,17 @@ def store(db, s: Scenario):
+@@ -616,14 +648,17 @@ def store(db, s: Scenario):
      for kind, rows in (("run_approved", state.approved_commission_runs), ("adjustment_recorded", state.commission_adjustment_receipts)):
          for (_, reference), payload in rows.items():
              insert(db, "finance.commission_notice", tenant_id=TENANT, notice_type=kind, reference_id=reference, payload=payload)
@@ -238,7 +262,7 @@ index 016d7c386d879464f00320a57b211f7ac4135b0e..45a77e36751e9c95dfcfa21bfa25fcec
      for row in state.audit_events:
          put_audit(db, row)
      for row in state.outbox.values():
-@@ -746,6 +782,10 @@ def test_every_collection_survives_a_server_crash(stored, scenario):
+@@ -746,6 +781,10 @@ def test_every_collection_survives_a_server_crash(stored, scenario):
          for tenant, kind, reference, payload in rows(db, "SELECT tenant_id, notice_type, reference_id, payload FROM finance.commission_notice"):
              notices[kind][tenant, reference] = payload
          assert notices == {"run_approved": state.approved_commission_runs, "adjustment_recorded": state.commission_adjustment_receipts}
@@ -249,6 +273,95 @@ index 016d7c386d879464f00320a57b211f7ac4135b0e..45a77e36751e9c95dfcfa21bfa25fcec
          for collection, table, renamed in ((state.outbox, "core.outbox", OUTBOX), (state.inbox, "core.inbox", {})):
              for row in collection.values():
                  names = [renamed.get(name, name) for name in vars(row)]
+@@ -1052,7 +1091,8 @@ def test_rejected_settlement_file_can_be_sent_again(pg, scenario):
+ def test_journal_belongs_to_one_live_export(stored, scenario):
+     state = scenario.state
+     [export] = state.accounting_exports.values()
+-    journal = export.journal_ids[0]
++    journal, = export.accepted_journal_ids
++    rejected, = export.rejected_journal_ids
+     other = str(uuid4())
+     with stored.session() as db:
+         put(db, "accounting_exports", export, state, id=other, export_sha256="c" * 64)
+@@ -1063,7 +1103,10 @@ def test_journal_belongs_to_one_live_export(stored, scenario):
+         db.execute(claim, (other, journal))
+     with stored.session() as db:
+         db.execute("UPDATE finance.accounting_export SET status='failed' WHERE id=%s", (export.id,))
+-        assert db.execute(claim, (other, journal)).rowcount == 1
++    with pytest.raises(errors.CheckViolation, match="live export"), stored.session() as db:
++        db.execute(claim, (other, journal))
++    with stored.session() as db:
++        assert db.execute(claim, (other, rejected)).rowcount == 1
+
+
+ # ---- amounts -----------------------------------------------------------------------------
+@@ -1156,8 +1199,8 @@ def test_failure_midway_leaves_nothing(pg, scenario, intent, fail_after):
+ # ---- where the database is stricter than the current service ------------------------------------
+
+
+-def test_service_results_the_existing_tables_refuse(pg, scenario):
+-    """Each result is valid for the in-memory repository. The contract lists them for UX5-LEDGER."""
++def test_service_versions_and_outbox_keys_and_missing_references(pg, scenario):
++    """Exercise the current service keys, then explicitly collide them in the database."""
+     s = Scenario()
+     line = (6, "100", "5")
+     twice, _ = s.paid([line, line], "TWD", "psp-same-period")
+@@ -1166,9 +1209,12 @@ def test_service_results_the_existing_tables_refuse(pg, scenario):
+     unlinked = next(row for row in s.state.payments.values() if row.invoice_id is None)
+     with pg.session() as db:
+         put_invoice(db, s.state.invoices[TENANT, twice["id"]], s.state)
+-    with pytest.raises(errors.UniqueViolation) as same_period, pg.session() as db:
+-        for row in s.state.service_schedules.values():
++        first, second = s.state.service_schedules.values()
++        assert (first.schedule_version, second.schedule_version) == (1, 2)
++        for row in (first, second):
+             put(db, "service_schedules", row, s.state)
++    with pytest.raises(errors.UniqueViolation) as same_period, pg.session() as db:
++        put(db, "service_schedules", second, s.state, id=str(uuid4()), schedule_version=first.schedule_version)
+     assert same_period.value.diag.table_name == "service_schedule"
+     with pytest.raises(errors.ForeignKeyViolation) as customer, pg.session() as db:
+         put(db, "payments", unlinked, s.state)
+@@ -1180,9 +1226,13 @@ def test_service_results_the_existing_tables_refuse(pg, scenario):
+             "authority_evidence_asset_id": ASSET, "review_due_at": "2026-06-01T00:00:00Z"}, key="shared-key")
+     events = [event for event in s.state.outbox.values() if event.event_type == "audit.legal_hold_changed"]
+     assert len(events) == 2
+-    with pytest.raises(errors.UniqueViolation) as outbox, pg.session() as db:
++    assert events[0].idempotency_key != events[1].idempotency_key
++    with pg.session() as db:
+         for event in events:
+             put_outbox(db, event)
++    with pytest.raises(errors.UniqueViolation) as outbox, pg.session() as db:
++        put_outbox(db, replace(events[1], event_id=str(uuid4()), aggregate_id=str(uuid4()),
++                               idempotency_key=events[0].idempotency_key))
+     assert outbox.value.diag.constraint_name == "outbox_tenant_id_producer_idempotency_key_key"
+
+     export = next(iter(scenario.state.accounting_exports.values()))
+@@ -1191,18 +1241,19 @@ def test_service_results_the_existing_tables_refuse(pg, scenario):
+     assert asset_id.value.diag.constraint_name == "accounting_export_tenant_id_asset_id_fkey"
+
+
+-def test_the_service_imports_one_file_twice_but_the_database_does_not(pg):
++def test_the_service_and_database_deduplicate_a_resent_file(pg):
+     s = Scenario()
+     s.statements.register(TENANT, ASSET, "b" * 64, [])
+     body = {"provider": "psp", "batch_ref": "batch-1", "settlement_date": "2026-01-03", "statement_asset_id": ASSET,
+             "statement_sha256": "b" * 64, "format_version": "v1", "declared_count": 0, "declared_gross": money("0"),
+             "declared_fee": money("0"), "declared_net": money("0")}
+-    for _ in range(2):
+-        s.call("import_settlement", OPERATOR, body)
++    first = s.call("import_settlement", OPERATOR, body)
++    assert s.call("import_settlement", OPERATOR, body) == first
++    row, = s.state.settlement_imports.values()
++    with pg.session() as db:
++        put(db, "settlement_imports", row, s.state)
+     with pytest.raises(errors.UniqueViolation) as same_file, pg.session() as db:
+-        assert len(s.state.settlement_imports) == 2
+-        for row in s.state.settlement_imports.values():
+-            put(db, "settlement_imports", row, s.state)
++        put(db, "settlement_imports", row, s.state, id=str(uuid4()))
+     assert same_file.value.diag.constraint_name == "ux_m14_settlement_import_statement"
+
+
 diff --git a/tests/modules/finance_control/test_ux5_postgres_persistence.py b/tests/modules/finance_control/test_ux5_postgres_persistence.py
 index 67439dc8b14c15d13ca475475c39f65f5ac8137f..f98670a9e93fbedaf804bdf049272563264e93c8 100644
 --- a/tests/modules/finance_control/test_ux5_postgres_persistence.py
