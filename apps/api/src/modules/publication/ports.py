@@ -30,6 +30,14 @@ class LookupUnavailableError(DependencyUnavailableError):
 
 
 class EventPublisherPort(Protocol):
+    """The broker must deduplicate publish calls by event_id across workers.
+
+    confirmed_not_sent is final for every earlier submission of that event:
+    none was accepted and no in-flight or delayed request can be accepted
+    later. Return unconfirmed if the broker cannot guarantee that boundary.
+    Local journal tickets cannot cancel a publish already in flight.
+    """
+
     is_fake: bool
 
     def publish(self, envelope: dict[str, Any]) -> str: ...

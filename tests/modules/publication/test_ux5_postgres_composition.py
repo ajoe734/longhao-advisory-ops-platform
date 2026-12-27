@@ -411,7 +411,9 @@ def test_lost_outbox_lease_does_not_stop_or_repeat_the_other_events(pg, monkeypa
     ]
 
     # Only the second event had reached the broker before the takeover.
-    assert [rows[key].last_error_code for key in batch] == ["publisher_unknown", "publisher_unknown", None]
+    assert [rows[key].last_error_code for key in batch] == [
+        "send_journal_preclaim_takeover", "publisher_unknown", None,
+    ]
     app.clock.advance(31)
     sent.clear()
     queried, lookup = [], bus.lookup

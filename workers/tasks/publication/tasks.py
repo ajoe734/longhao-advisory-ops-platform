@@ -34,6 +34,7 @@ _PUBLISHER_UNKNOWN = "publisher_unknown"
 _PRESERVED_UNCONFIRMED_ERRORS = frozenset({"publisher_not_accepted", "local_bus_timeout"})
 _PRE_CLAIM_TAKEOVER = "send_journal_preclaim_takeover"
 _PRE_CLAIM_RETRY_ERRORS = frozenset({"send_journal_locked", "send_journal_unavailable"})
+_TAKEOVER_RETRY_ERRORS = frozenset(f"{code}_on_takeover" for code in _PRE_CLAIM_RETRY_ERRORS)
 
 
 class RetryableTaskError(Exception):
@@ -191,19 +192,25 @@ class OutboxPublisher:
         *,
         expected_lease_until: datetime | None = None,
     ) -> str:
-        def prepare(state: StoreState) -> tuple[OutboxEvent, str | None, str | None, int]:
+        def prepare(state: StoreState) -> tuple[OutboxEvent, str | None, str | None, bool, bool]:
             event = state.outbox[(tenant_id, event_id)]
             _require_lease(event, worker_id, "outbox", expected_lease_until=expected_lease_until)
             publication = state.publications.get((tenant_id, event.aggregate_id))
             rec_version_id = publication.recommendation_version_id if publication is not None else None
             previous_error = event.last_error_code
-            previous_attempts = event.attempt_count
-            # Persist pending-check marker atomically before any external call.
-            # Any crash, timeout, or takeover leaves the next owner lookup-only.
-            event.last_error_code = _PUBLISHER_UNKNOWN
-            return event, rec_version_id, previous_error, previous_attempts
+            # A lock failure also increments attempt_count. Only the persisted
+            # phase tells us whether absence of m08_started is contradictory.
+            lookup_only = previous_error is not None and previous_error not in _PRE_CLAIM_RETRY_ERRORS
+            claimed = (
+                lookup_only
+                and previous_error not in _TAKEOVER_RETRY_ERRORS
+                and previous_error != _PRE_CLAIM_TAKEOVER
+            )
+            event.last_error_code = _PUBLISHER_UNKNOWN if claimed else _PRE_CLAIM_TAKEOVER
+            return event, rec_version_id, previous_error, lookup_only, claimed
 
-        event, recommendation_version_id, previous_error, previous_attempts = self.repository.atomic(prepare)
+        prepared = self.repository.atomic(prepare)
+        event, recommendation_version_id, previous_error, lookup_only, require_existing_claim = prepared
         if recommendation_version_id is None:
             return self._dead_letter(
                 tenant_id, event_id, worker_id, "send_journal_db_contradiction",
@@ -216,11 +223,6 @@ class OutboxPublisher:
                 expected_lease_until=expected_lease_until,
             )
 
-        is_pre_claim_retry = previous_error in _PRE_CLAIM_RETRY_ERRORS
-        require_existing_claim = (
-            previous_attempts > 0 and not is_pre_claim_retry and previous_error != _PRE_CLAIM_TAKEOVER
-        )
-        lookup_only = require_existing_claim or (previous_error is not None and not is_pre_claim_retry)
         try:
             claim = journal.claim(
                 event,
@@ -229,18 +231,21 @@ class OutboxPublisher:
                 require_existing_claim=require_existing_claim,
             )
         except SendJournalError as exc:
-            code = _journal_error_code(exc, after_claim=lookup_only)
+            code = _journal_error_code(exc, after_claim=require_existing_claim)
+            if lookup_only and not require_existing_claim and code in _PRE_CLAIM_RETRY_ERRORS:
+                code = f"{code}_on_takeover"
             if exc.retryable:
                 return self._fail(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
             return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
 
+        def mark_claimed(state: StoreState) -> None:
+            current = state.outbox[(tenant_id, event_id)]
+            _require_lease(current, worker_id, "outbox", expected_lease_until=expected_lease_until)
+            current.last_error_code = _PUBLISHER_UNKNOWN
+
+        # Persist proof of claim before any broker call, including lookup.
+        self.repository.atomic(mark_claimed)
         if claim.mode == "send":
-            self.repository.read(
-                lambda state: _require_lease(
-                    state.outbox[(tenant_id, event_id)], worker_id, "outbox",
-                    expected_lease_until=expected_lease_until,
-                )
-            )
             try:
                 journal.verify_send_ticket(claim)
             except SendJournalError as exc:
@@ -397,11 +402,7 @@ class OutboxPublisher:
                 # A previous owner may have stalled before recording its intent.
                 # Persist takeover even if this worker also dies before prepare.
                 if event.status == "leased":
-                    if event.last_error_code is None:
-                        event.last_error_code = _PUBLISHER_UNKNOWN
-                    elif event.last_error_code in _PRE_CLAIM_RETRY_ERRORS:
-                        # A failed lock attempt need not have a journal row yet,
-                        # but its expired retry lease still requires lookup.
+                    if event.last_error_code is None or event.last_error_code in _PRE_CLAIM_RETRY_ERRORS:
                         event.last_error_code = _PRE_CLAIM_TAKEOVER
                 event.status = "leased"
                 event.lease_owner = worker_id

@@ -1290,7 +1290,8 @@ def test_legitimate_crash_between_prepare_and_claim_remains_lookup_only(tmp_path
         OutboxPublisher(repo, bus, clock=clock).run_once("crashed")
     repo.send_journal.claim = orig_claim
 
-    # Crash left last_error_code=publisher_unknown and attempt_count=0 (no m08_started row yet).
+    (interrupted,) = repo.snapshot().outbox.values()
+    assert (interrupted.last_error_code, interrupted.attempt_count) == ("send_journal_preclaim_takeover", 0)
     clock.advance(31)
     res = OutboxPublisher(repo, bus, clock=clock).run_once("recovered")
     assert (res.retried, res.dead_lettered, bus.publish.call_count, bus.lookup.call_count) == (1, 0, 0, 1)
