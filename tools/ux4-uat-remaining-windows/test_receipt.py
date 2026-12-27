@@ -1808,6 +1808,15 @@ class RemainingReceiptTests(unittest.TestCase):
         self.assertEqual(report["passed"], 154)
         self.assertEqual(report["missing"], 0)
         self.assertEqual(report["runner_sha"], "3" * 40)
+        markdown = ro.format_reconciliation_markdown(report)
+        for entry in report["items"]:
+            self.assertEqual(markdown.count(f"| `{entry['id']}` | `{entry['status']}` |"), 1)
+            self.assertEqual(list(entry["screenshot_sha256"]), entry["screenshots"])
+            if entry["status"] == "passed":
+                self.assertGreaterEqual(len(entry["screenshot_sha256"]), 2)
+            for filename, digest in entry["screenshot_sha256"].items():
+                batch = {"uc01-uc07": d7, "uc08-uc14": d8, "remaining-all": drem, "prototype-all": dproto}
+                self.assertEqual(_sha((batch[entry["batch_scope"]] / filename).read_bytes()), digest)
         self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc01-uc07"], ro.HISTORICAL_RUNNER_SHA)
         self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc08-uc14"], ro.HISTORICAL_RUNNER_SHA)
         self.assertFalse(report["operational_acceptance_eligible"])

@@ -3363,6 +3363,9 @@ def reconcile_matrix(
                     f"known failure {item_id} missing product defect metadata",
                 )
             shots = detail.get("screenshots") or {}
+            images = [entry for entry in (
+                shots.get("before"), shots.get("after"), shots.get("failure"), *(shots.get("extra") or []),
+            ) if entry is not None]
             record: dict[str, object] = {
                 "id": item_id,
                 "category": categorize_id(item_id),
@@ -3380,15 +3383,8 @@ def reconcile_matrix(
                 "product_card": detail.get("product_card"),
                 "first_failure_assertion": detail.get("first_failure_assertion"),
                 "not_run_reason": detail.get("not_run_reason"),
-                "screenshots": [
-                    shots[slot]["file"]
-                    for slot in ("before", "after", "failure")
-                    if isinstance(shots.get(slot), dict) and "file" in shots[slot]
-                ] + [
-                    extra["file"]
-                    for extra in (shots.get("extra") or [])
-                    if isinstance(extra, dict) and "file" in extra
-                ],
+                "screenshots": [entry["file"] for entry in images],
+                "screenshot_sha256": {entry["file"]: entry["sha256"] for entry in images},
             }
             entries[item_id] = record
 
@@ -3532,6 +3528,20 @@ def format_reconciliation_markdown(report: dict[str, object]) -> str:
     assert isinstance(kf, dict)
     for fid, status in kf.items():
         lines.append(f"- `{fid}`: `{status}`")
+    lines.extend([
+        "", "## 逐項原件索引", "",
+        "依批次對照上表的完整收據摘要。在該批 evidence 目錄的原件中，以 items[].id 查詢操作、角色及斷言。"
+        "同批 JSON 報告的 screenshot_sha256 列出逐圖摘要。缺件及未執行均不計入通過。", "",
+        "| ID | 結果 | 批次 | 原件 | PNG 數 |", "| --- | --- | --- | --- | ---: |",
+    ])
+    for item in report["items"]:
+        source = "prototype.json" if item["prototype"] else "operations.json"
+        if item["status"] == "missing":
+            source = "缺件"
+        lines.append(
+            f"| `{item['id']}` | `{item['status']}` | `{item['batch_scope'] or '缺件'}` | "
+            f"`{source}` | {len(item.get('screenshots', []))} |"
+        )
     lines.append("")
     return "\n".join(lines)
 
