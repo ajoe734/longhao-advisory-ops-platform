@@ -2124,6 +2124,93 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.hub.history = [[pr]]
         return previous, current, pr
 
+    def _earlier_pr(self, pr, number=575):
+        return dict(pr, number=number, html_url=f"https://github.com/{self.hub.REPO}/pull/{number}",
+                    created_at="2026-12-26T14:00:00Z", closed_at="2026-12-27T00:59:59Z",
+                    merged_at="2026-12-27T00:59:59Z", merge_commit_sha="d" * 40,
+                    head=dict(pr["head"], sha=f"{number:040x}"))
+
+    def test_deleted_link_recovers_after_earlier_pr_on_reused_branch(self):
+        _, current, pr = self._closed_run_without_links()
+        self.hub.history = [[pr, self._earlier_pr(pr)]]
+        binding = self.task()["candidate_review_handoff"]
+        self.hub.broken = "history"
+        self._assert_unknown_source()
+        self.hub.broken = None
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, pr["number"])
+        accepted = self.sync()
+        self.assertEqual(self.shown(accepted), ("acceptance", "success", "not_run", "success"))
+        self.assertEqual(accepted["merge_sha"], pr["merge_commit_sha"])
+        self.assertEqual(accepted["candidate_review_handoff"], binding)
+        self.assertEqual((accepted["ci_run_url"], accepted["full_check_run_url"]), (current["html_url"],) * 2)
+        for _ in range(3):
+            self.assertEqual(self.sync(), accepted)
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
+        self.assertEqual(github_bus.candidate_pr_observation(self.hub.REPO, pr["number"]), observation)
+
+    def test_deleted_link_reused_branch_keeps_original_observation_unverified(self):
+        _, _, pr = self._closed_run_without_links()
+        self.hub.history = [[pr, dict(self._earlier_pr(pr), closed_at="2026-12-27T08:59:59+08:00")]]
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, pr["number"])
+        original = copy.deepcopy(observation)
+        verified = github_bus._merged_source(self.config, self.hub.REPO, self.bus(), self.task(), observation)
+        self.assertEqual(github_bus.candidate_check_status(self.hub.REPO, verified)["ci_status"], "success")
+        self.assertEqual(observation, original)
+        self.assertEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["full"]["status"], "unknown")
+
+    def _assert_unknown_source(self):
+        pending = self.sync()
+        self.assertEqual(self.shown(pending), ("integrating", "running", "unknown", "unknown"))
+        self.assertFalse(pending.get("merge_sha"))
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
+
+    def test_deleted_link_rejects_ambiguous_or_incomplete_earlier_pr(self):
+        _, _, pr = self._closed_run_without_links()
+        old = self._earlier_pr(pr)
+        head, base = old["head"], old["base"]
+        foreign = {"full_name": "other/project"}
+        for change in (
+            dict(state="open"), dict(closed_at=pr["created_at"]), dict(closed_at="2026-12-27T01:01:00Z"),
+            dict(created_at=pr["created_at"]), dict(closed_at=None), dict(closed_at="2026-12-26"),
+            dict(merged_at=pr["merged_at"]), dict(number=pr["number"]), dict(html_url=pr["html_url"]),
+            dict(head=dict(head, sha=self.sha)), dict(head=dict(head, sha="bad")),
+            dict(head=dict(head, ref="other")), dict(head=dict(head, repo=foreign)),
+            dict(base=dict(base, repo=foreign)), dict(base=dict(base, ref="main")),
+            dict(head={"ref": self.BRANCH, "repo": head["repo"]}),
+            dict(closed_at="2026-12-27T09:00:00+08:00"), dict(closed_at="2026-12-27T00:59Z", merged_at=None),
+        ):
+            with self.subTest(change=change):
+                self.hub.history = [[pr, dict(old, **change)]]
+                self._assert_unknown_source()
+        for field in ("number", "html_url", "state", "created_at", "closed_at", "merged_at", "head", "base"):
+            with self.subTest(missing=field):
+                self.hub.history = [[pr, {k: v for k, v in old.items() if k != field}]]
+                self._assert_unknown_source()
+        self.hub.history = [[dict(old, merged_at=None, merge_commit_sha=None), pr]]
+        self.assertEqual(self.sync()["status"], "acceptance")
+
+    def test_deleted_link_checks_every_page_of_branch_history(self):
+        _, _, pr = self._closed_run_without_links()
+        first = [pr] + [self._earlier_pr(pr, n) for n in range(1, 100)]
+        old = self._earlier_pr(pr)
+        for last in (None, [], [None], [pr], [first[1]], [dict(old, state="open")],
+                     [dict(old, head=dict(old["head"], sha=self.sha))]):
+            with self.subTest(last=last):
+                self.hub.history = [first, last]
+                self._assert_unknown_source()
+        self.hub.history = [[pr], [old]]
+        self._assert_unknown_source()  # A non-final page was truncated.
+        self.hub.history = [[old, *first[1:]], [pr]]
+        self.assertEqual(self.sync()["status"], "acceptance")
+
+    def test_deleted_link_requires_run_created_strictly_inside_pr_lifetime(self):
+        _, current, pr = self._closed_run_without_links()
+        self.hub.history = [[pr, self._earlier_pr(pr)]]
+        for created in ("2026-12-27T00:59:59Z", pr["created_at"], pr["merged_at"]):
+            with self.subTest(created=created), mock.patch.dict(current, created_at=created):
+                self._assert_unknown_source()
+        self.assertEqual(self.sync()["status"], "acceptance")
+
     def test_deleted_link_rechecks_the_exact_auto_merged_run(self):
         previous, current, _ = self._closed_run_without_links()
         self.hub.broken = "history"

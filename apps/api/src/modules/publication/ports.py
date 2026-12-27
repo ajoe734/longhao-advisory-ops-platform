@@ -2,9 +2,61 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from .domain import DependencyUnavailableError, NotFoundError, canonical_hash, new_id
+
+
+LOOKUP_ACCEPTED = "accepted"
+LOOKUP_CONFIRMED_NOT_SENT = "confirmed_not_sent"
+LOOKUP_UNCONFIRMED = "unconfirmed"
+LOOKUP_UNAVAILABLE = "lookup_unavailable"
+
+
+@dataclass(frozen=True)
+class EventLookupResult:
+    """Three-way (plus unavailable) broker lookup outcome for an outbox event."""
+
+    status: str
+    envelope: dict[str, Any] | None = None
+    reason: str | None = None
+
+
+def receipt_matches(expected: dict[str, Any], supplied: dict[str, Any] | None, envelopes: Any) -> bool:
+    """Require evidence from at least one source and agreement from every available copy."""
+    receipts = [] if supplied is None else [supplied]
+    if isinstance(envelopes, dict):
+        receipts.append(envelopes.get(expected["event_id"]))
+    # Python equality alone equates True with version 1.
+    return bool(receipts) and all(
+        receipt == expected and canonical_hash(receipt) == canonical_hash(expected)
+        for receipt in receipts
+    )
+
+
+class LookupUnavailableError(DependencyUnavailableError):
+    """Raised when the broker lookup authority cannot be queried."""
+
+    def __init__(self, detail: str = "event lookup is unavailable", *, code: str = "lookup_unavailable") -> None:
+        super().__init__(detail, code=code)
+
+
+class EventPublisherPort(Protocol):
+    """The broker must deduplicate publish calls by event_id across workers.
+
+    An accepted lookup must supply the full original envelope, either in
+    EventLookupResult or in a local envelopes dictionary indexed by event_id.
+    confirmed_not_sent is final for every earlier submission of that event:
+    none was accepted and no in-flight or delayed request can be accepted
+    later. Return unconfirmed if the broker cannot guarantee that boundary.
+    Local journal tickets cannot cancel a publish already in flight.
+    """
+
+    is_fake: bool
+
+    def publish(self, envelope: dict[str, Any]) -> str: ...
+
+    def lookup(self, event_id: str) -> str | EventLookupResult: ...
 
 
 @dataclass(frozen=True)

@@ -33,7 +33,8 @@
 .analytics button:hover:enabled { background: var(--primary-bg); }
 .analytics button:disabled { color: var(--text-secondary); background: var(--neutral-bg); cursor: default; }
 .analytics [role="alert"] { color: var(--danger); }
-.analytics-drill, .analytics-economics { margin-block-start: var(--space-6); }
+.analytics-drill, .analytics-economics, .analytics-gap-dispatch { margin-block-start: var(--space-6); }
+.analytics-subsection { margin-block-start: var(--space-4); padding: var(--space-3); border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-md); }
 .analytics details { margin-block-start: var(--space-3); }
 .analytics-comparison table { table-layout: fixed; min-width: 48rem; }
 .analytics-comparison th:first-child { width: 22%; }

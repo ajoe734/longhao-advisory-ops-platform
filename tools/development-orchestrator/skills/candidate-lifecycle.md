@@ -100,6 +100,28 @@ global `review_statuses`, or another worker's task/fence to route a review.
 Requests and decisions are recorded in the existing append-only activity log.
 `done` reopen permissions and all review/CI/merge/acceptance gates stay intact.
 
+### Continuing a declined failed-evidence review
+
+For an in-progress task, Supervisor can use the existing
+`reassign <task-id> <owner> <reviewer> <message>` even when both roles stay
+the same. Read the task with `show`, set `TASK_EXPECTED_OWNER` and
+`TASK_EXPECTED_REVIEWER` to the current roles, and put the full current
+`request_id` and `candidate_sha` near the start of the message as separate
+values. The Supervisor limits the message to 280 characters.
+
+Leave `TASK_HANDOFF_FROM`, `TASK_HANDOFF_TO` and
+`ACCEPTANCE_REVIEW_SNAPSHOT_JSON` unset together. Under the board lock,
+the transaction checks both identifiers against the current decline, derives
+the sender from the ruling reviewer and hands off to the specified owner.
+It checks worker leases, holds, approvals, open blockers and reviewer
+independence before archiving the ruling and rotating the generation.
+A settled request ID cannot be replayed through ordinary reassignment.
+
+Explicit callers must supply all three values with the exact current
+snapshot. This remains required for invalidated evidence (the same IDs can
+span multiple CI observations) and failed-evidence `resume-blocked`.
+Partial bindings and abbreviated identifiers fail closed.
+
 For an unblock helper, completing the helper does not erase later parent
 blockers. If a planning or recovery delivery leaves routing or implementation
 work outstanding, record `resolved_parent_status: blocked`,

@@ -5,15 +5,17 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+import re
 from typing import Protocol
 from uuid import UUID, uuid4
 
 from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal, utc_now
 
-from .plans import Plan, PlanBlocked, VerifiedAvailability
+from .plans import Plan, PlanBlocked, VerifiedAvailability, _AMOUNT
 from .quotes import (
     AcceptedQuote, FixedTerms, PlanEvidence, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt,
     VerifiedReview, _service_date, assess_period_conflict,
@@ -117,6 +119,25 @@ def _validate(cmd: Command) -> Command:
     ):
         raise PlatformError(422, "INVALID_QUOTE_REFERENCES")
     return replace(cmd, payload=payload)
+
+
+_UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_SIGNATURE_STATES = frozenset({"pending", "unknown", "verified", "failed", "expired"})
+_CHECK_STATES = frozenset({"pending", "passed", "failed"})
+_COMPANY_ACCEPTANCE_STATES = frozenset({"pending", "changes_requested", "accepted", "rejected"})
+_PAYMENT_STATES = frozenset({"pending", "received", "confirmed", "not_required", "refund_review", "refunded"})
+
+
+def _is_uuid(value: object) -> bool:
+    return type(value) is str and re.fullmatch(_UUID_PATTERN, value) is not None
+
+
+def _fixed_amount_matches(actual: object, expected: str) -> bool:
+    """Compare Money.amount against FixedTerms.amount under the 6-decimal string contract."""
+    if type(actual) is not str or not re.fullmatch(_AMOUNT, actual):
+        return False
+    parsed = Decimal(actual)
+    return parsed.is_finite() and parsed == Decimal(expected)
 
 
 class QuoteCommands:
@@ -275,17 +296,57 @@ class QuoteCommands:
             result = self._progress(snapshot)
             if result is None:
                 return {"application_conditions": ["application"], "contract_impact": "no_application"}
-            if (result["preceding_contract_id"] != snapshot.preceding_contract_id
-                    or result["package_version_id"] != snapshot.terms.package_version_id):
+            if not isinstance(result, Mapping):
                 return unavailable
-            checks = {"signature": result["customer_signature"]["state"] == "verified",
-                      **{k: result["checks"][k] == "passed" for k in ("kyc", "suitability", "business_clearance")},
-                      "company": result["company_acceptance"] == "accepted",
-                      "payment": result["payment"]["state"] in ("confirmed", "not_required"),
-                      "contract": result["contract_state"] == "effective" and bool(result["contract_id"])}
+            # A package can cover more than one price. The current application
+            # must still match the charge the customer accepted for each interval.
+            terms = snapshot.terms
+            total = result["fixed_total"]
+            if (not isinstance(total, Mapping)
+                    or type(result["preceding_contract_id"]) is not str
+                    or result["preceding_contract_id"] != snapshot.preceding_contract_id
+                    or type(result["package_version_id"]) is not str
+                    or result["package_version_id"] != terms.package_version_id
+                    or type(result["billing_interval"]) is not str
+                    or result["billing_interval"] != terms.billing_interval
+                    or type(total["currency"]) is not str
+                    or total["currency"] != terms.currency
+                    or not _fixed_amount_matches(total["amount"], terms.amount)):
+                return unavailable
+            signature = result["customer_signature"]
+            check_map = result["checks"]
+            payment = result["payment"]
+            company = result["company_acceptance"]
+            contract_state = result["contract_state"]
+            contract_id = result["contract_id"]
+            if (not isinstance(signature, Mapping)
+                    or type(signature["state"]) is not str
+                    or signature["state"] not in _SIGNATURE_STATES
+                    or not isinstance(check_map, Mapping)
+                    or any(type(check_map[k]) is not str or check_map[k] not in _CHECK_STATES
+                           for k in ("kyc", "suitability", "business_clearance"))
+                    or type(company) is not str
+                    or company not in _COMPANY_ACCEPTANCE_STATES
+                    or not isinstance(payment, Mapping)
+                    or type(payment["state"]) is not str
+                    or payment["state"] not in _PAYMENT_STATES
+                    or (contract_id is None) != (contract_state is None)
+                    or (contract_id is not None and (
+                        not _is_uuid(contract_id)
+                        or type(contract_state) is not str
+                        or not contract_state
+                        or contract_state.strip() != contract_state
+                        or len(contract_state) > 80
+                    ))):
+                return unavailable
+            checks = {"signature": signature["state"] == "verified",
+                      **{k: check_map[k] == "passed" for k in ("kyc", "suitability", "business_clearance")},
+                      "company": company == "accepted",
+                      "payment": payment["state"] in ("confirmed", "not_required"),
+                      "contract": contract_state == "effective" and contract_id is not None}
             return {"application_conditions": [key for key, met in checks.items() if not met],
-                    "contract_impact": "contract_review" if result["contract_id"] else "application_review"}
-        except (KeyError, TypeError, ValueError, PlatformError, OSError):
+                    "contract_impact": "contract_review" if contract_id is not None else "application_review"}
+        except (KeyError, TypeError, ValueError, InvalidOperation, PlatformError, OSError):
             return unavailable
 
     def details(self, principal: Principal, quote_id: UUID, version: int | None = None) -> tuple[Quote, dict]:

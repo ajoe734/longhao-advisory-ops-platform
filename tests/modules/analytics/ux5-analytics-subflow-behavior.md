@@ -1,5 +1,8 @@
 # UX5-KPI-DEV-25｜UC-21-H 同口徑經營分析、來源下鑽與改善驗證逐案行為驗證與缺口對照
 
+> [!NOTE]
+> **UX5-KPI-DEV-26 更新摘要**：已於單一正式分析／改善／缺口派工路徑修復 **8 項相容既有 v4 契約的缺口並移除其 `strict xfail`**（**G5a、G5b、G5c、G7、G9a、G10a、G10b、G14**），本測試檔現為 **14 passed / 13 strict xfail / 0 failed / 0 skipped**。其餘 13 項 xfail（G1、G2、G3、G6a、G6b、G8、G9b、G9c、G11a、G11b、G12a–c）與原 §4.2 五項缺口（G4、G6c、G12d、G13a、G13b）已於 `AnalyticsPolicy`（`UX5_EXTENDED_POLICY`）／獨立端點實作並以 [test_ux5_remaining_product_gaps.py](test_ux5_remaining_product_gaps.py)（17 passed）與 [ux5-remaining-product-gaps.test.mjs](ux5-remaining-product-gaps.test.mjs)（4 passed）驗證，完整對照與共享契約提案見 [ux5-remaining-product-gaps.md](ux5-remaining-product-gaps.md) 與 [remaining-contracts.md](../../../database/proposals/ux-v5/analytics/remaining-contracts.md)。以下保留 DEV-25 原診斷紀錄。
+
 UC-21-H 的 **N01（步驟 1 至 5）、E01、E02** 都已對應到測試或可重現的缺口紀錄。產品**尚未完整符合 UC-21-H**。
 
 [test_ux5_analytics_subflow_behavior.py](test_ux5_analytics_subflow_behavior.py) 共 **27 項測試**：**6 項通過，21 項是待修缺口**，0 失敗、0 略過。缺口以限定 `SpecGap(AssertionError)` 的 `strict xfail` 標示，不算通過。另有 5 項缺口沒有可呼叫的契約，只在 §4.2 記錄重現方式。

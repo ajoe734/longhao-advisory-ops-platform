@@ -1,10 +1,10 @@
 import { ImprovementSession } from "./AnalyticsImprovementSession";
-import { useRef, useState, useSyncExternalStore } from "react";
-import { isAmount } from "./AnalyticsComparison";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { amount, isAmount } from "./AnalyticsComparison";
 import { validDay } from "./AnalyticsTime";
 import type { PeriodResult, RecordPage } from "./AnalyticsWorkbench";
 
-export type Selection = { metric: string; group: string; record_id: string; start: string; end: string; as_of: string };
+export type Selection = { metric: string; group: string | null; record_id: string; start: string; end: string; as_of: string };
 type Evidence = Omit<RecordPage["records"][number]["sources"][number], "link">;
 type Source = {
   selection: Selection; metric_version: string; source_version: string; rule_versions: string[];
@@ -12,8 +12,53 @@ type Source = {
 };
 const empty = { owner_id: "", problem: "", measure: "", target: "", observe_from: "", observe_until: "" };
 type Draft = typeof empty;
+export type ImprovementModule = "M10" | "M13" | "M06" | "M14";
 type Request = Draft & {
-  selection: Selection; module: "M10" | "M13"; fingerprint: string; expected_version: number; idempotency_key: string;
+  selection: Selection; module: ImprovementModule; fingerprint: string; expected_version: number; idempotency_key: string;
+};
+export type ImprovementComparison = {
+  state: "not_connected" | "comparable" | "immature" | "not_comparable";
+  comparable: boolean;
+  work_id: string;
+  metric: string | null;
+  unit: string | null;
+  as_of: string | null;
+  baseline_value: string | null;
+  followup_value: string | null;
+  delta: string | null;
+  target: string | null;
+  target_met: boolean | null;
+  policy_state: string | null;
+  reasons: string[];
+};
+
+const MODULE_OWNERS: Record<string, ImprovementModule> = {
+  same_source_upgrade_rate: "M10",
+  rule_conversion_rate: "M10",
+  renewal_rate: "M10",
+  retention_rate: "M10",
+  service_cost_per_customer: "M13",
+  complaint_rate: "M13",
+  first_contact_resolution_rate: "M13",
+  obligation_completion_rate: "M13",
+  research_basis_completeness: "M06",
+  automatic_reconciliation_rate: "M14",
+};
+const GROUPED_COHORT_METRICS = new Set(["same_source_upgrade_rate", "rule_conversion_rate", "renewal_rate"]);
+const UNGROUPED_HANDOFF_METRICS = new Set([
+  "research_basis_completeness",
+  "automatic_reconciliation_rate",
+  "complaint_rate",
+  "first_contact_resolution_rate",
+  "obligation_completion_rate",
+]);
+
+export type ImprovementWorkRef = {
+  work_id: string;
+  metric?: string | null;
+  label?: string | null;
+  observe_from?: string | null;
+  observe_until?: string | null;
 };
 
 // Local adapter seam only. Target version must come from authorized target state.
@@ -21,41 +66,55 @@ export type ImprovementPort = {
   expected_version: number;
   preview(selection: Selection): Promise<Source & { fingerprint: string }>;
   submit(request: Request): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
+  recover?(request: Request): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
+  compare?(workId: string, asOf?: string): Promise<ImprovementComparison>;
+  works?: readonly ImprovementWorkRef[];
+  listWorks?(): Promise<readonly ImprovementWorkRef[]>;
 };
 
 function bind(view: PeriodResult) {
   const { selection, drill, column } = view;
-  if (!column || !selection?.group || drill.result.kind !== "ready") return;
+  if (!column || !selection || drill.result.kind !== "ready") return;
   const metric = column.data.metrics.find(item => item.id === selection.metric.id);
-  if (!metric) return;
+  if (!metric || !MODULE_OWNERS[metric.id]) return;
   const { period, metric_version, mode } = column.data;
-  const group = metric.groups.find(g => g.key === selection.group);
-  const page = drill.result.value;
   const cost = metric.id === "service_cost_per_customer";
-  if (cost ? view.costs !== "complete" || metric.unit !== "TWD" :
-    !["same_source_upgrade_rate", "rule_conversion_rate", "renewal_rate"].includes(metric.id) || metric.unit !== "ratio") return;
-  if (mode !== "module_data" || !metric.can_drill || metric.state === "unavailable" || group?.state !== "complete" ||
-      Array.from(group.key).length > 200 || group.pending !== 0 || group.gaps.length || page.gaps.length ||
-      !isAmount(group.value) || !isAmount(group.numerator) || !isAmount(group.denominator) ||
-      page.total !== group.observations || !page.records.length || new Set(page.records.map(r => r.id)).size !== page.records.length ||
+  const ungrouped = UNGROUPED_HANDOFF_METRICS.has(metric.id);
+  const groupedCohort = GROUPED_COHORT_METRICS.has(metric.id);
+  if (ungrouped) {
+    if (selection.group !== undefined || metric.groups.length > 0 || metric.unit !== "ratio") return;
+  } else {
+    if (!selection.group) return;
+    if (cost ? !column.data.can_view_economics || view.costs !== "complete" || metric.unit !== "TWD" :
+      !(groupedCohort || metric.id === "retention_rate") || metric.unit !== "ratio") return;
+  }
+  const target = ungrouped ? metric : metric.groups.find(g => g.key === selection.group);
+  const page = drill.result.value;
+  if (mode !== "module_data" || !metric.can_drill || metric.state === "unavailable" || target?.state !== "complete" ||
+      (!ungrouped && Array.from(selection.group!).length > 200) || target.pending !== 0 || target.gaps.length || page.gaps.length ||
+      !isAmount(target.value) || !isAmount(target.numerator) || !isAmount(target.denominator) ||
+      page.total !== target.observations || !page.records.length || new Set(page.records.map(r => r.id)).size !== page.records.length ||
       page.records.some(r => !r.id.trim() || r.state !== "observed" || !r.sources.length ||
         r.sources.some(s => !s.version.trim() || !s.id.trim() || !s.module.trim() || !s.resource.trim()))) return;
   const rules = new Set<string>();
   for (const row of page.records) {
     if (cost) {
-      if (!["online_model", "standard_advisory", "guided_member"].includes(group.key) || row.id !== group.key || !row.sources.some(s => s.module === "M14" &&
+      if (!["online_model", "standard_advisory", "guided_member"].includes(selection.group!) || row.id !== selection.group || !row.sources.some(s => s.module === "M14" &&
         s.resource === "active_contract_service" && s.version === metric.source_version)) return;
       rules.add(metric_version);
-    } else {
+    } else if (groupedCohort) {
       const refs = row.sources.filter(s => s.module === "M10" && s.resource === "source_generation");
       if (!refs.length) return;
       refs.forEach(s => rules.add(s.version));
+    } else {
+      rules.add(metric_version);
     }
   }
   if (rules.size !== 1) return;
-  const { value, numerator, denominator } = group;
+  const { value, numerator, denominator } = target;
+  const groupKey = ungrouped ? null : selection.group!;
   const sources: Source[] = page.records.map(row => ({
-    selection: { metric: metric.id, group: group.key, record_id: row.id, start: period.start, end: period.end, as_of: period.as_of },
+    selection: { metric: metric.id, group: groupKey, record_id: row.id, start: period.start, end: period.end, as_of: period.as_of },
     metric_version, source_version: page.source_version, rule_versions: [...rules], unit: metric.unit,
     value, numerator, denominator,
     evidence: row.sources.map(({ module, resource, id, version, at }) => ({ module, resource, id, version, at })),
@@ -81,19 +140,95 @@ function validate(d: Draft, source: Source) {
     return "請填寫非負目標，整數最多 18 位、小數最多 6 位，比例不得超過 1。";
   const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(new Date(source.selection.as_of));
   if (!validDay(d.observe_from) || !validDay(d.observe_until) || d.observe_from >= d.observe_until ||
-      d.observe_from < source.selection.end || d.observe_from <= day)
-    return "觀察起日須在台北快照日之後且不早於分析迄日，迄日須晚於起日。";
+      d.observe_from < source.selection.end || d.observe_from <= day ||
+      Date.parse(d.observe_until) - Date.parse(d.observe_from) > 366 * 86_400_000)
+    return "觀察起日須在台北快照日之後且不早於分析迄日，迄日須晚於起日，最長 366 天。";
 }
 
 const messages = {
   draft: "草稿僅留在本畫面，切換來源或離開將清除。",
   checking: "正在核對完整群組與來源。", ready: "來源已核對，請確認提案。",
   pending: "送出中，請勿重送。", unknown: "結果未知。請用原提案查回，確認不存在時才會建立。",
+  unknown_changed: "結果未知（承接版本已變動）。請用原提案查回；若原件未成立則不會以舊版本新增。",
   denied: "權限不足，請重新核對權限並套用查詢。", conflict: "版本或來源不一致，請重新套用查詢。",
   rejected: "提案驗證未通過，請修正草稿後重新核對來源。",
   failed: "無法核對來源，請稍後再核對。", not_connected: "承接端未接通，尚未建立工作。",
   confirmed: "已確認改善工作",
 };
+
+function compareErrorMessage(failure: unknown): string {
+  const status = (failure as { status?: number } | null)?.status;
+  if (status === 401 || status === 403) return "權限不足，無法比較此改善工作。";
+  if (status === 404) return "找不到指定的改善工作。";
+  return "無法讀取改善觀察期比較，請稍後再試。";
+}
+
+function ComparisonSummary({ comparison }: { comparison: ImprovementComparison }) {
+  const unit = (comparison.unit ?? undefined) as "ratio" | "minutes" | "TWD" | undefined;
+  return <p>{comparison.comparable
+    ? `可比較 · 基期 ${amount(comparison.baseline_value, unit)} → 觀察期 ${amount(comparison.followup_value, unit)} · 差額 ${amount(comparison.delta, unit)}${comparison.target_met === null ? "" : comparison.target_met ? " · 已達標" : " · 未達標"}`
+    : `不可比較 · ${comparison.reasons.join("；")}`}</p>;
+}
+
+function useGuardedComparison(
+  workId: string,
+  asOf: string | undefined,
+  port: ImprovementPort | undefined,
+  session: ImprovementSession,
+  passAsOf: boolean,
+) {
+  const [comparison, setComparison] = useState<ImprovementComparison | null>(null);
+  const [compareError, setCompareError] = useState("");
+  const seqRef = useRef(0);
+  const ctxRef = useRef({ workId, asOf, port, session, mounted: true });
+  ctxRef.current = { workId, asOf, port, session, mounted: true };
+
+  useEffect(() => () => {
+    ctxRef.current.mounted = false;
+    seqRef.current += 1;
+  }, []);
+
+  useEffect(() => {
+    seqRef.current += 1;
+    setComparison(null);
+    setCompareError("");
+  }, [workId, asOf, port, session]);
+
+  async function runCompare() {
+    if (!port?.compare || !workId) return;
+    const reqSeq = ++seqRef.current;
+    const reqWorkId = workId;
+    const reqAsOf = asOf;
+    const reqPort = port;
+    const reqSession = session;
+    const isCurrent = () =>
+      ctxRef.current.mounted &&
+      seqRef.current === reqSeq &&
+      ctxRef.current.workId === reqWorkId &&
+      ctxRef.current.asOf === reqAsOf &&
+      ctxRef.current.port === reqPort &&
+      ctxRef.current.session === reqSession;
+    setCompareError("");
+    try {
+      const result = passAsOf
+        ? await reqPort.compare!(reqWorkId, reqAsOf)
+        : await reqPort.compare!(reqWorkId);
+      if (!isCurrent()) return;
+      if (result.work_id !== reqWorkId) {
+        setComparison(null);
+        setCompareError("無法讀取改善觀察期比較，請稍後再試。");
+        return;
+      }
+      setComparison(result);
+    } catch (failure) {
+      if (!isCurrent()) return;
+      setComparison(null);
+      setCompareError(compareErrorMessage(failure));
+    }
+  }
+
+  return { comparison, compareError, runCompare };
+}
 
 type Connection = { port?: ImprovementPort; session: ImprovementSession };
 
@@ -107,15 +242,18 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
     return { owner_id, problem, measure, target, observe_from, observe_until };
   });
   const [local, setState] = useState<keyof typeof messages>("draft");
-  const changed = submitted && submitted.request.expected_version !== port?.expected_version;
-  const state = changed ? "conflict" : submitted?.state ?? local;
+  const changed = Boolean(submitted && submitted.request.expected_version !== port?.expected_version);
+  const canRecoverChanged = Boolean(changed && submitted?.state === "unknown" && port?.recover);
+  const state: keyof typeof messages = canRecoverChanged
+    ? "unknown_changed"
+    : (changed && submitted?.state !== "confirmed" ? "conflict" : submitted?.state ?? local);
   const busy = useRef(false);
   const prepared = useRef<Request | undefined>(undefined);
   const { selection } = source;
-  const module = source.unit === "ratio" ? "M10" : "M13";
-  const error = validate(draft, source);
+  const module: ImprovementModule = MODULE_OWNERS[selection.metric] ?? (source.unit === "ratio" ? "M10" : "M13");
   const editable = state === "draft" || state === "rejected" || state === "failed" || state === "not_connected";
-  const replay = state === "unknown";
+  const replay = state === "unknown" || state === "unknown_changed";
+  const error = replay ? undefined : validate(draft, source);
   const send = state === "ready" || replay;
   async function act() {
     if (!port || busy.current || error || (!editable && !send)) return;
@@ -133,7 +271,7 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
         return setState("ready");
       }
       const request = replay ? submitted?.request : prepared.current;
-      if (!request || request.expected_version !== port.expected_version) return setState("conflict");
+      if (!request || (!canRecoverChanged && request.expected_version !== port.expected_version)) return setState("conflict");
       await attempt.submit(port, request);
     } catch (failure) {
       const status = (failure as { status?: number } | null)?.status;
@@ -148,19 +286,26 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
     return <label>{label}<input name={name} type={type} required value={draft[name]} readOnly={!editable}
       aria-describedby="improvement-validation" onChange={e => setDraft({ ...draft, [name]: e.target.value })} /></label>;
   }
-  return <form aria-label="改善提案" onSubmit={event => event.preventDefault()}>
+  const { comparison, compareError, runCompare } = useGuardedComparison(
+    submitted?.work ?? "",
+    selection.as_of,
+    port,
+    session,
+    false,
+  );
+  return <><form aria-label="改善提案" onSubmit={event => event.preventDefault()}>
     <h4>改善提案 · 責任模組 {module}</h4>
-    <p>{selection.metric} · 群組 {selection.group} · 紀錄 {selection.record_id}</p>
+    <p>{selection.metric} · 群組 {selection.group ?? "整體"} · 紀錄 {selection.record_id}</p>
     <p>台北時間 {selection.start} 至 {selection.end}（不含） · 快照 {selection.as_of}</p>
     <p>指標版本 {source.metric_version} · 來源版本 {source.source_version} · 規則 {source.rule_versions.join("、")}</p>
     <p>原值 {source.value} {source.unit}（{source.numerator} / {source.denominator}）</p>
     <div className="analytics-controls">
       {field("owner_id", "責任人 UUID")}{field("problem", "問題")}{field("measure", "改善措施")}
-      {field("target", module === "M10" ? "目標比例（0–1）" : "目標（新臺幣）")}
+      {field("target", source.unit === "ratio" ? "目標比例（0–1）" : "目標（新臺幣）")}
       {field("observe_from", "觀察起日（台北）", "date")}{field("observe_until", "觀察迄日（不含）", "date")}
     </div>
     <p id="improvement-validation" aria-live="polite">{error}</p>
-    <p role="status">{messages[port ? state : "not_connected"]} {!changed && submitted?.work} {!port && messages.draft}</p>
+    <p role="status">{messages[port ? state : "not_connected"]} {state === "confirmed" && submitted?.work} {!port && messages.draft}</p>
     <div className="analytics-controls">
       {port && (editable || send) && <button type="button" disabled={!!error} onClick={act}>
         {replay ? "以原提案查回並續辦" : send ? "送出改善提案" : "核對改善來源"}
@@ -168,7 +313,88 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
       {state === "ready" && <button type="button" onClick={() => setState("draft")}>返回編輯</button>}
       {!replay && state !== "pending" && <button type="button" onClick={() => { if (state === "confirmed") attempt.release(); close(); }}>關閉提案</button>}
     </div>
-  </form>;
+  </form>
+  {state === "confirmed" && submitted?.work && port?.compare && <section className="analytics-subsection" aria-label="改善觀察期比較">
+    <button type="button" onClick={() => void runCompare()}>比較觀察期結果</button>
+    {compareError && <p role="alert">{compareError}</p>}
+    {comparison && <ComparisonSummary comparison={comparison} />}
+  </section>}</>;
+}
+
+export function AnalyticsImprovementComparison({ view, port, session }: Connection & { view: PeriodResult }) {
+  const sessionWorks = useSyncExternalStore(session.subscribeWorks, session.readWorks);
+  const [loadedWorks, setLoadedWorks] = useState<readonly ImprovementWorkRef[]>([]);
+  const [loadError, setLoadError] = useState("");
+  useEffect(() => {
+    setLoadedWorks([]);
+    setLoadError("");
+    if (!port?.listWorks) return;
+    let cancelled = false;
+    void port.listWorks().then(items => {
+      if (!cancelled) setLoadedWorks(Array.isArray(items) ? items : []);
+    }).catch(failure => {
+      if (!cancelled) {
+        setLoadedWorks([]);
+        setLoadError(compareErrorMessage(failure));
+      }
+    });
+    return () => { cancelled = true; };
+  }, [port, session]);
+
+  const metricsById = useMemo(() => {
+    const map = new Map<string, { state: string; can_drill: boolean; title: string }>();
+    for (const metric of view.column?.data.metrics ?? []) {
+      map.set(metric.id, { state: metric.state, can_drill: metric.can_drill, title: metric.title });
+    }
+    return map;
+  }, [view.column]);
+
+  const works = useMemo(() => {
+    const merged = new Map<string, ImprovementWorkRef>();
+    for (const ref of [...(port?.works ?? []), ...loadedWorks, ...sessionWorks]) {
+      const id = ref.work_id?.trim();
+      if (!id) continue;
+      if (ref.metric) {
+        if (ref.metric === "service_cost_per_customer" && !view.column?.data.can_view_economics) continue;
+        const meta = metricsById.get(ref.metric);
+        if (meta && (meta.state === "restricted" || !meta.can_drill)) continue;
+      }
+      if (!merged.has(id)) merged.set(id, { ...ref, work_id: id });
+    }
+    return [...merged.values()];
+  }, [port?.works, loadedWorks, sessionWorks, metricsById, view.column?.data.can_view_economics]);
+
+  const [selectedWorkId, setSelectedWorkId] = useState("");
+  const activeWorkId = works.some(w => w.work_id === selectedWorkId) ? selectedWorkId : (works[0]?.work_id ?? "");
+  const asOf = view.column?.data.period.as_of;
+  const { comparison, compareError, runCompare } = useGuardedComparison(
+    activeWorkId,
+    asOf,
+    port,
+    session,
+    true,
+  );
+
+  if (!port?.compare || !view.column) return null;
+
+  return <section className="analytics-subsection" aria-label="既有改善觀察期比較">
+    <h4>既有改善觀察期比較</h4>
+    {loadError && <p role="alert">{loadError}</p>}
+    {works.length === 0 ? <p>目前沒有可比較的既有改善工作。</p> : <div className="analytics-controls">
+      <label>既有改善工作<select name="improvement_work_id" value={activeWorkId}
+        onChange={event => setSelectedWorkId(event.target.value)}>
+        {works.map(work => {
+          const metricLabel = work.metric ? (metricsById.get(work.metric)?.title ?? work.metric) : "";
+          const windowLabel = work.observe_from && work.observe_until ? `${work.observe_from}～${work.observe_until}` : "";
+          const text = [work.work_id, work.label || metricLabel, windowLabel].filter(Boolean).join(" · ");
+          return <option key={work.work_id} value={work.work_id}>{text}</option>;
+        })}
+      </select></label>
+      <button type="button" onClick={() => void runCompare()}>比較觀察期結果</button>
+    </div>}
+    {compareError && <p role="alert">{compareError}</p>}
+    {comparison && <ComparisonSummary comparison={comparison} />}
+  </section>;
 }
 
 export function AnalyticsImprovementHandoff({ view, port, session }: Connection & { view: PeriodResult }) {

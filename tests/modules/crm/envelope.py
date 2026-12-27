@@ -56,3 +56,12 @@ def make_envelope(
         "payload_sha256": canonical_hash(payload),
         "payload": payload,
     }
+
+
+def on_file(service, actors, customer_id: str | None = None) -> str:
+    """A customer whose marketing consent M10 has already received."""
+    customer_id = customer_id or _new_id()
+    service.repository.atomic(lambda state: service.record_consent_changed(
+        state, actors.tenant_id, customer_id, _new_id(), "marketing", True, correlation_id=_new_id(),
+    ))
+    return customer_id
