@@ -47,13 +47,15 @@ def changes(base: str, candidate: str) -> tuple[str, str, list[str]]:
 def imports(tree: ast.AST, package: str) -> Iterator[str]:
     """Yield absolute module candidates, including possible submodules of from-imports."""
     loaders = {"__import__", "import_module", "exec_module", "spec_from_file_location",
-               "load_module", "exec", "eval"}
+               "load_module", "exec", "eval", "run_path", "run_module", "importorskip"}
     for node in ast.walk(tree):
         if ((isinstance(node, ast.Name) and node.id in loaders)
                 or (isinstance(node, ast.Attribute) and node.attr in loaders)):
             raise ValueError("dynamic import")
         if isinstance(node, ast.Import):
             for alias in node.names:
+                if alias.name == "runpy":
+                    raise ValueError("dynamic loader access")
                 if alias.name in {"tests", "tests.modules"}:
                     raise ValueError("unbounded package access")
                 yield alias.name
@@ -65,6 +67,25 @@ def imports(tree: ast.AST, package: str) -> Iterator[str]:
                         or (module == "tests" and alias.name == "modules")):
                     raise ValueError("unbounded import")
                 yield f"{module}.{alias.name}"
+
+
+def uncertain_namespace(tree: ast.AST) -> bool:
+    """Plugins can import arbitrary helpers and sys.path can change any import root."""
+    sys_names = {"sys"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            sys_names.update(a.asname or a.name for a in node.names if a.name == "sys")
+        elif isinstance(node, ast.ImportFrom) and node.module == "sys":
+            if any(a.name == "path" for a in node.names):
+                return True
+        # Even a literal plugin name may refer to a helper outside the suite tree.
+        if isinstance(node, ast.Name) and node.id == "pytest_plugins":
+            return True
+        if isinstance(node, ast.alias) and (node.asname or node.name) == "pytest_plugins":
+            return True
+    return any(isinstance(node, ast.Attribute) and node.attr == "path"
+               and isinstance(node.value, ast.Name) and node.value.id in sys_names
+               for node in ast.walk(tree))
 
 
 def shared_reference(selected: set[str], suites: set[str]) -> Path | None:
@@ -84,6 +105,8 @@ def shared_reference(selected: set[str], suites: set[str]) -> Path | None:
         owner = file.parts[2] if file.is_relative_to(MODULES) else None
         try:
             tree = ast.parse(file.read_bytes(), filename=str(file))
+            if owner not in selected and uncertain_namespace(tree):
+                return file
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
                     value = os.fsdecode(node.value).replace("\\", "/")

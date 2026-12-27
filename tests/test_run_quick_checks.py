@@ -243,3 +243,37 @@ def test_transitive_external_helper_and_package_export(repo):
     write(LEDGER, PASS + "amount = 2\n")
     commit()
     assert "refund exit=1 tests=1" in run(base, expected=1)
+
+
+@pytest.mark.parametrize("consumer", [
+    pytest.param("import runpy\namount = runpy.run_path('tests/modules/' + target)['amount']", id="run-path"),
+    pytest.param("from runpy import run_path as load\namount = load('tests/modules/' + target)['amount']", id="run-alias"),
+    pytest.param("import runpy\namount = runpy.run_module('ux5_ledger.test_fixture')['amount']", id="run-module"),
+    pytest.param("import pytest\namount = pytest.importorskip('ux5_ledger.test_fixture').amount", id="importorskip"),
+    pytest.param("pytest_plugins = ['ux5_ledger.test_fixture']", id="short-plugin"),
+    pytest.param("plugin = 'tests.modules.' + 'ux5_ledger.test_fixture'\npytest_plugins = [plugin]", id="computed-plugin"),
+    pytest.param("import sys\nsys.path.insert(0, folder)\nfrom test_fixture import amount", id="sys-path"),
+    pytest.param("from sys import path as p\np.insert(0, folder)\nfrom test_fixture import amount", id="path-alias"),
+])
+def test_dynamic_consumer_cannot_stay_green(repo, consumer):
+    # Leave test_fixture.py to runpy. Pytest assertion rewriting lacks get_code().
+    write("pytest.ini", "[pytest]\npythonpath = tests/modules\npython_files = test_entry.py\n")
+    for package in ("tests", "tests/modules", "tests/modules/refund", "tests/modules/ux5_ledger"):
+        write(package + "/__init__.py", "")
+    fixture = "tests/modules/ux5_ledger/test_fixture.py"
+    provider = "import pytest\n@pytest.fixture\ndef supplied(): return amount\n"
+    write(fixture, provider + "amount = 1\n")
+    argument = "supplied" if "pytest_plugins" in consumer else ""
+    write(REFUND, "from pathlib import Path\n"
+          "folder = str(Path(__file__).resolve().parents[1] / 'ux5_ledger')\n"
+          "target = 'ux5_ledger/test_fixture.py'\n"
+          f"{consumer}\n\ndef test_amount({argument}): assert {argument or 'amount'} == 1\n")
+    base = commit()
+    assert "refund exit=0 tests=1 passed=1" in run(repo)
+    write(fixture, provider + "amount = 2\n")
+    commit()
+    output = run(base, expected=1)
+    assert "changed=1" in output
+    assert "selected=finance_control,refund,ux5_ledger skipped_groups=0" in output
+    assert "refund exit=1 tests=1" in output and "assert 2 == 1" in output
+    assert "failed: refund" in output

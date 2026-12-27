@@ -88,7 +88,7 @@ index f330f44..8ab94e8 100644
      # ubuntu-latest (26.04) ships PostgreSQL 18 only and has no postgresql-16 package.
      runs-on: ubuntu-24.04
 diff --git a/tests/e2e/ux5_uat/test_ci_integration.py b/tests/e2e/ux5_uat/test_ci_integration.py
-index f4bd146..d8f7cd4 100644
+index f4bd146d..66d9c9d6 100644
 --- a/tests/e2e/ux5_uat/test_ci_integration.py
 +++ b/tests/e2e/ux5_uat/test_ci_integration.py
 @@ -54,5 +54,23 @@ def test_one_candidate_job_without_path_routing():
@@ -116,9 +116,11 @@ index f4bd146..d8f7cd4 100644
 +            assert not {"needs", "continue-on-error"}.intersection(job)
      assert JOB["env"]["UX5_SHA"] == "${{ github.event.pull_request.head.sha || github.sha }}"
      checkout, = [s for s in JOB["steps"] if s.get("uses", "").startswith("actions/checkout@")]
-@@ -109,4 +127,5 @@ def test_the_merge_gate_lists_exactly_the_full_check_jobs():
+@@ -109,5 +127,7 @@ def test_the_merge_gate_lists_exactly_the_full_check_jobs():
      policy = json.loads((receipt.ROOT / "config/ci-check-policy.json").read_text())
      assert policy["workflow"] == ".github/workflows/ci.yml"
 +    assert policy["quick_checks"] == ["quick-checks"]
      names = list(check_names(CI["jobs"]))
++    assert set(policy["quick_checks"]) <= set(names)
      assert len(names) == len(set(names))
+     assert sorted(set(names) - set(policy["quick_checks"])) == sorted(policy["full_checks"])
