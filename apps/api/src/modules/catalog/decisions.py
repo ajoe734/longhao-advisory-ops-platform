@@ -243,7 +243,7 @@ def _refs(impact: dict[str, Any] | None, group: str) -> list[str] | None:
 
 def approval_details(
     decision: dict[str, Any], classification: str | None, impact: dict[str, Any] | None, now: datetime, *,
-    current_version: int,
+    current_version: int, scheduled_start: datetime | None,
 ) -> dict[str, Any]:
     stated = decision["effective_at"]
     effective_at = now
@@ -258,6 +258,13 @@ def approval_details(
             raise ValidationError(
                 "effective_at must not be backdated", code="catalog_effective_at_in_past", field_name="effective_at",
             )
+    # A successor inherits its predecessor's service decision at its own start.
+    # Starting earlier would skip a scheduled reassessment or reopening.
+    if scheduled_start is not None and effective_at < scheduled_start:
+        raise ConflictError(
+            f"effective_at cannot precede the scheduled approval at {wire_time(scheduled_start)}",
+            code="catalog_effective_at_before_scheduled", field_name="effective_at",
+        )
     details: dict[str, Any] = {"effective_at": wire_time(effective_at)}
     plan = decision["treatment_plan"]
     if classification != MATERIAL:

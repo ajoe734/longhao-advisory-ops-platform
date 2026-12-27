@@ -134,3 +134,28 @@ class FakeApplicationAccess:
     def application_ids(self, tenant_id: str) -> tuple[str, ...]:
         with self._lock:
             return tuple(application_id for tenant, application_id in self._owners if tenant == tenant_id)
+
+
+class FakeOriginalPayments:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._payments: dict[tuple[str, str], OriginalPayment] = {}
+        self._lock = RLock()
+        self.failure_mode: str | None = None
+
+    def register(self, tenant_id: str, payment_id: str, application_id: str, customer_id: str) -> None:
+        with self._lock:
+            self._payments[(tenant_id, payment_id)] = OriginalPayment(
+                application_id=application_id,
+                customer_id=customer_id,
+            )
+
+    def confirmed_payment(self, tenant_id: str, payment_id: str) -> OriginalPayment | None:
+        if self.failure_mode is not None:
+            raise DependencyUnavailableError(
+                "original payment lookup unavailable",
+                code="original_payment_lookup_failed",
+            )
+        with self._lock:
+            return self._payments.get((tenant_id, payment_id))

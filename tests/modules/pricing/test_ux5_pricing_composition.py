@@ -125,7 +125,7 @@ def test_failed_install_can_retry_without_partial_mount(runtime, ports):
         assert assessment.get(client, headers=READ)["kind"] == "authorized"
 
 
-@pytest.mark.parametrize("factory", [create_quote_router, create_assessment_router])
+@pytest.mark.parametrize("factory", [create_quote_router, create_assessment_router, lambda *_: APIRouter(prefix="/pricing/plans")])
 def test_existing_manual_router_cannot_be_shadowed(runtime, ports, factory):
     original = factory(runtime.authenticator, None)
     runtime.include_router(original)
@@ -351,3 +351,21 @@ def test_assessment_alongside_discovered_modules_leaves_subscriptions_unchanged(
         authority.grant = None
         assessment.reject(client, 404, "ASSESSMENT_NOT_FOUND", headers=headers)
         assert records() == before
+
+
+def test_subscription_progress_binds_application_to_identity_and_digest():
+    from types import SimpleNamespace
+    from modules.pricing.composition import subscription_progress
+
+    calls = []
+
+    def progress(tenant, application, *, customer):
+        calls.append((tenant, application, customer))
+        return {"application_id": application, "contract_state": None}
+
+    snapshot = SimpleNamespace(tenant_id="t", customer_id="c", opportunity_id="o", quote_id="q", digest="v1")
+    bindings = {("t", "c", "o", "q", "v1"): "app"}
+    lookup = subscription_progress(lambda *args: bindings.get(args), SimpleNamespace(progress=progress))
+    assert lookup(snapshot)["application_id"] == "app"
+    snapshot.digest = "v2"
+    assert lookup(snapshot) is None and calls == [("t", "app", "c")]
