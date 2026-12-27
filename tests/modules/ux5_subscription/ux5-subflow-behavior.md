@@ -1640,3 +1640,57 @@ ok 9 - S04.3 unavailable rights are not empty and both contracts recover on retr
 ```
 
 舊版 A、F 各退出 1，合併版各退出 0。A 多兩項精度案例。重跑 §10.6 時把 `test_c_n01_gap` 加進 -k，六個舊失敗中的 F-E04 已更名，另跑 `tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py tests/modules/matching/test_ux5_matching_subflow_behavior.py -k 'test_gap_f_e04 or test_c_n01'`。合併版前組 23 過、222 未選，後組 13 過、1 敗、46 未選。唯一失敗為舊診斷第 639 行 `assert ['revoked'] == ['active']`。原診斷還要求不存在自動續訂功能，已將兩項斷言的替換一併交接。未修改其他寫入者持有的測試。
+
+#### 本輪命令、版本與邊界
+
+Python 3.12、pytest 9.2、Node 22。本機合成回歸使用下列命令，部分全組採 PyYAML C 版 SafeLoader 縮短解析時間，未替換產品函式。各列均列實際啟動版本，不將不同版次相加冒充同版驗收。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+subscription_tests() {
+  python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=line --disable-warnings "$@"
+}
+subscription_tests tests/modules/contracts_entitlements
+subscription_tests tests/modules/subscriptions
+subscription_tests tests/modules/ux5_subscription
+subscription_tests qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py tests/modules/catalog/test_ux5_catalog_sales.py
+npm run build --prefix apps/admin
+node --test --test-concurrency=1 apps/admin/tests/subscription-{change,states}.test.mjs tests/modules/contracts_entitlements/*.test.mjs
+node --check apps/admin/tests/subscription-layout.test.mjs
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_contracts.py
+python3 scripts/validate_docs.py
+python3 -m longhao_platform.main --check
+python3 -c 'from pglast import parse_sql;from pathlib import Path;print([(p.name,len(parse_sql(p.read_text()))) for p in Path("database/proposals/ux-v5/subscriptions").glob("*.sql")])'
+git diff --check origin/dev...HEAD
+```
+
+| 實跑版 | 結果 |
+| --- | --- |
+| `d3c0dbdf1d26fc3366fe5e6bf3f9425e124a0e6e` | M02 78 過，QA 與停售 62 過。建置含 tsc -b，退出 0，有大於 500 kB 的警告。DOM 110 過、0 略過。產生器 parity、契約、14 模組載入退出 0。322 操作、635 schemas、77 事件、587 正例、602 反例。validate_docs 起初退出 1，缺 record_renewal_instruction UAT。 |
+| `c9b56de2042107c583906a59abe34d940c21b36d` | 加入 UAT-M02-015，validate_docs 退出 0，254 案、182 追溯列。跨卡文件與 trace 列見 trace.patch。後續另跑 counts 與 registry 22 過。 |
+| `ecbf7ca8c01126ce429ce8b5947859619db5b28e` | §10.6 加 G16 再跑，23 過，222 未選，退出 0。沒有 XPASS。資料來源為正式 TestClient 與合成供應商。 |
+| `7afdef5579fa0a537c9b455833540c6333e2ec61` | S04.3 兩種視窗的新增案例 node --check 退出 0。未啟動瀏覽器。 |
+| `1cf5da64bb410522e83933c8bf50c279e5e73b7a` | 重啟 2 過。未套交接補丁另跑下列 CRM consumer，3 過、1 敗，原測試預期 22 種事件，registry 已為 23。財務 worker HTTP 的 -k 'consumer or event' 3 過。原商機診斷 -k test_gap_f_e04 仍 1 敗，現於第 618 行舊欄位斷言失敗。 |
+| `f6975f4508533c7852e0f74b24d86474466cb9e0` → `bbb108102a90fadd940fbdf7e79d95ddc3be4f8c` | M02 的 -k missing_or_stopped 原先 2 敗、1 過。售賣來源未接仍可授權、逾時拋出 TimeoutError。現由 _renewal_offer_available 和 _renewal_review_ready 統一讀寫檢查，缺件不授權，已核實的拒絕不依賴在售。全組 81 過，退出 0。 |
+
+#### 交接補丁及共享檔順序
+
+四份補丁放在 `tests/modules/contracts_entitlements/handoff/`，基準 `ecbf7ca8c01126ce429ce8b5947859619db5b28e`。對照第 18、19、21、23 輪的逐檔差異，保留 #619 最終版的已啟用歷史與終止時點。沒有將舊整合包、收入認列預期或跨卡實作套入本分支。各責任卡接回前須對照自己的新版本。
+
+- attribution.patch 交 CRM 與歸屬卡，含 S05、事件收件、F-E04 新舊診斷與付款查證。finance.patch 交財務，僅收通知及驗證事件順序，不發動扣款。
+- clock.patch 交 LEDGER 持有的申辦測試，固定重試排程的前一微秒、到時與第二次輪詢。trace.patch 交文件與 QA steward。各補丁的完整目的路徑可用 `git apply --stat` 列出。
+- `git merge-tree --write-tree HEAD origin/codex2/ux5-ledger` 及對 `origin/antigravity/ux5-research` 的同項比對，在 e28a71a21b7c2ac234467c693f70cbad5f051019、0606ab5957c3b5bd863f676fbd3ca65fa142ca88 均發現 api/openapi.yaml、api/schema-index.json、qa/test-catalog.json 衝突。已用 progress 請 Supervisor 協調合併順序，之後按合併後的產生器重建、保留三卡 UAT 與執行 parity。未修改他卡工作樹。
+
+以下僅在匯出的隔離副本驗證，不能替代本分支整合結果。以 `git archive` 匯出對應 SHA，切入副本根目錄後執行。
+
+```bash
+git apply --check tests/modules/contracts_entitlements/handoff/*.patch
+git apply tests/modules/contracts_entitlements/handoff/*.patch
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py qa/test_ux_v5_opportunity.py -k 'f_e04 or h2_decline or j1_decline'
+subscription_tests tests/modules/crm/test_crm_contract_worker_http.py -k consumer
+subscription_tests tests/modules/crm/test_ux5_renewal_{instruction,inbox,refresh}.py tests/modules/crm/test_ux5_paid_renewal.py
+subscription_tests tests/modules/finance_control/test_m14_contract_worker_http.py -k renewal_instruction
+```
+
+在 ecbf7ca8 的隔離副本，CRM 先發現 38 案 fixture 缺 payment_condition_ref，補後剩 1 案申訴優先順序錯誤。修正交接補丁至 `81dab1560ca5ed8ee83f4188000ff9963d7afd2f` 後，四個 CRM 檔 62 過，consumer 4 過，F-E04、H2、J1 共 4 過。財務通知 23 過。上述通過均退出 0。原卡仍須整合並重跑。
