@@ -352,3 +352,16 @@ git grep -nE 'workers.tasks.publication|publication_lookup' -- '*.py' '*.mjs'
 搜尋結果只餘 tasks.py:274 首送及 :374 權威確認未送後的換票補送。舊兩碼限定與直接以 accepted 判成功皆無命中。跨模組查原呼叫端包含 recovery 的 probe、test_recovery_workers、test_unknown_originals、ux5-governance-queues.test.mjs。前端 .artifacts/verify/build.txt、ops.txt 均 exit 0，治理 JSDOM 11 過 0 略過，含 S21.2 清單、權限及調查保留。a82a6026 的 pub-ui.log 32 過 0 略過，exit 0。未啟動瀏覽器或預覽服務。
 
 額外呼叫端 unknown.log 在 209ebdb4 為 1 敗 3 過 0 略過，exit 1。test_unknown_originals.py:29 的 seed_unknown 只有 accepted，:81 預期 succeeded，實際 unknown。需保留查原授權、冪等、版本衝突及禁止重送斷言，並由合成 adapter 提供原件。
+
+### 本分支完整執行結果
+
+209ebdb49866a93d5f44e6c31722e0513491a7d1 的兩次 pytest 均 exit 0，各有 2 個依賴棄用警告。與 bfb340fb 比對，本輪未刪減測試斷言。
+
+| 日誌 | 通過 | 失敗 | 略過 | 分項 |
+| --- | ---: | ---: | ---: | --- |
+| publication.log | 240 | 0 | 0 | 386.62 秒。outbox 118、PG 組裝 24、PG 復原 37、宿主 9、PG store 2、HTTP 11、F1–F7 17、UAT 17、UI 4、更正 1。含撤回、更正、撤銷、簽章重放。 |
+| recovery.log | 59 | 0 | 0 | 349.38 秒。test_recovery_workers 17、probe 26、qa 16。19 碼與 7 例均通過，包括清單、明細、查原、調查交接、拒收不新開案及人工查原不重送。 |
+
+PG 使用 pgserver 的 PostgreSQL 16.2，正式 database/migrations 加上 M08/001_publication.sql 與 ux-v5/delivery/publication-persistence.sql 提案，無 migration 變動。上述 240 項內含 test_pg16_* 14、test_physical_send_journal* 8、名稱含 cross_process 的 5 項，計數有重疊。跨還原 DB、重建事件 ID 與多程序共用登記的合成發送次數斷言均通過。git diff --check 通過。
+
+以本次 release 的 control_plane.infra.review_source 對程式版唯讀預檢，代入本卡原 generation、分支、SHA 與角色，_source_independent 及 task_is_dispatch_eligible_for_agent 對 Claude 皆 True。候選區間署名為 Antigravity2、Codex2，未把 Claude 讀取紀錄視為實作。外部草稿無單獨作者簽名，原生資格判定限於可核對的 Git 與任務紀錄。額外舊測試仍待 Supervisor 協調單檔寫入範圍，未正式交審。保留 PR #655 同版獨審、CI 與合併。母卡 UX5-DELIVERY 的 UC-08-B、M09 還原、正式 broker 接線與全部外部驗收仍待完成。合成 provider 與 JSDOM 未涵蓋外部服務或實機。
