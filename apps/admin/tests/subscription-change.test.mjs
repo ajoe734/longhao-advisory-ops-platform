@@ -690,7 +690,7 @@ const entitlement = (id, contract_id, service_code, state = "active") => ({
 });
 const contractUrl = "/api/v1/contracts/" + contractId;
 
-function openContract(t, { value = {}, routes = {}, refund = null } = {}) {
+function openContract(t, { identity = staff, value = {}, routes = {}, refund = null } = {}) {
   const row = { ...contract, ...value };
   return mount(t, "ContractScreen", "/contracts/" + contractId, "/contracts/:id", {
     ["GET " + contractUrl]: () => Response.json(row, { headers: { ETag: `"${row.version}"` } }),
@@ -700,7 +700,7 @@ function openContract(t, { value = {}, routes = {}, refund = null } = {}) {
     ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, contract_state: row.state,
       termination_effective_at: row.termination_effective_at, refund }),
     ...routes,
-  });
+  }, identity);
 }
 const drawer = ui => ui.document.querySelector("dialog")?.textContent ?? "";
 
@@ -1299,6 +1299,28 @@ test("S04.3 a stale progress response cannot clear the refund after termination"
   assert.deepEqual(ui.posts, []);
 });
 
+for (const [name, identity, linked] of [
+  ["contract operator", staff, false],
+  ["member", member, false],
+  ["service agent", { ...staff, roles: [...staff.roles, "service_agent"] }, true],
+  ["finance operator", { ...staff, roles: [...staff.roles, "finance_operator"] }, true],
+]) {
+  test("original refund navigation for " + name, async t => {
+    const refund = { state: "reconciliation_required", id: uuid(30), confirmed_at: null };
+    const screens = [openCase(t, { identity, value: { ...active, contract_state: "terminated", termination_effective_at: at,
+      refund, entitlement: { state: "revoked", active_ids: [] }, legendflow: { state: "stopped", receipt: null } } })];
+    if (identity !== member) screens.push(openContract(t, { identity, refund,
+      value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] } }));
+    for (const ui of screens) {
+      const timeline = () => ui.document.querySelector('[aria-label="終止與退款時間線"]');
+      await until(() => timeline()?.textContent.includes(uuid(30)), "original refund reference");
+      assert.match(timeline().textContent, /終止已生效.*待查/);
+      assert.equal(timeline().querySelector("a")?.getAttribute("href"), linked ? "#/finance/refunds/" + uuid(30) : undefined);
+      assert.deepEqual(ui.posts, []);
+    }
+  });
+}
+
 for (const [name, incomplete] of [
   ["missing field", undefined],
   ["confirmation without a time", { state: "confirmed", id: uuid(30), confirmed_at: null }],
@@ -1311,8 +1333,9 @@ for (const [name, incomplete] of [
       ...progress, ...active, contract_state: "terminated", termination_effective_at: at, refund,
       entitlement: { state: "revoked", active_ids: [] }, legendflow: { state: "stopped", receipt: null },
     }) };
-    const overview = openCase(t, { routes });
-    const detail = openContract(t, { value: { state: "terminated", terminated_at: at, allowed_actions: [] }, routes });
+    const identity = { ...staff, roles: [...staff.roles, "finance_checker"] };
+    const overview = openCase(t, { routes, identity });
+    const detail = openContract(t, { identity, value: { state: "terminated", terminated_at: at, allowed_actions: [] }, routes });
     for (const ui of [overview, detail]) {
       await until(() => ui.document.querySelector('[aria-label="終止與退款時間線"]')
         && (ui !== detail || ui.button("重新查詢退款")?.disabled === false), "termination timeline");

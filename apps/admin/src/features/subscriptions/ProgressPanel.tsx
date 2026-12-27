@@ -4,7 +4,7 @@ import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { request, SubscriptionApiError, type Progress, type SignatureLookup } from "./api";
 import { Checkout } from "./Checkout";
-import { refundDisplay } from "./refund";
+import { canReadRefund, refundDisplay } from "./refund";
 import { corrections, customerNotice, relations, settled, waiting, type Correction } from "./work";
 import "./styles.css";
 
@@ -175,7 +175,7 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
       blocking: !ended && accepted && (payment.state === "pending" || unmatched),
       next: awaitingReceipt || unmatched ? <>由財會查核原交易，請勿再次付款。{finance && !member && <a href="#/finance/reconciliation">收款與對帳</a>}</>
         : payment.state === "pending" && !ended ? "等待財會確認原交易" : payment.state === "received" ? "已收款不代表公司必須承接"
-        : payment.state === "refund_review" ? <>沿原筆款項處理退回，不另建應收{finance && <> · <a href="#/finance/refunds">開啟退款工作</a></>}</> : undefined },
+        : payment.state === "refund_review" ? <>沿原筆款項處理退回，不另建應收{finance && !member && <> · <a href="#/finance/refunds">開啟退款工作</a></>}</> : undefined },
     { name: "訊號權益", state: label(entitlement.state), owner: "系統", basis: entitlement.active_ids.length
         ? <>權益 {entitlement.active_ids.join("、")}</> : "依契約、條件及服務期間計算",
       next: entitlement.state === "eligible" ? "到期自動重驗後啟用，不需手動開通" : undefined },
@@ -187,7 +187,7 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
   ];
 }
 
-function EndedNotice({ progress }: { progress: Progress }) {
+function EndedNotice({ progress, linkRefund }: { progress: Progress; linkRefund: boolean }) {
   const { payment, termination_effective_at: end } = progress;
   if (progress.company_acceptance === "rejected") return <p role="status">{payment.state === "refund_review"
     ? "不承接／款項處理中。款項處理不會改變不承接結論，其他有效契約不受影響。"
@@ -198,7 +198,7 @@ function EndedNotice({ progress }: { progress: Progress }) {
     <dt>權益截止</dt><dd>{taipei(end)}（{progress.contract_state === "terminated" ? "終止已生效"
       : progress.entitlement.state === "active" ? "尚未到期，服務繼續" : "終止尚未生效"}）</dd>
     <dt>退款狀態</dt><dd>{refund.overview}
-      {refund.id && <> · <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a></>}</dd>
+      {refund.id && <> · {linkRefund ? <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a> : refund.id}</>}</dd>
   </dl>;
 }
 
@@ -320,7 +320,7 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
         <th scope="row">{row.name}</th><td>{row.state}</td><td>{row.basis}</td><td>{row.owner}</td><td>{row.next ?? "無"}</td>
       </tr>)}</tbody>
     </table>
-    <EndedNotice progress={progress} />
+    <EndedNotice progress={progress} linkRefund={!member && canReadRefund(roles)} />
     {canLookUp && <button type="button" disabled={busy} onClick={() => void invoke(async () => {
       setLookup(null);
       setSignatureUncertain(true);

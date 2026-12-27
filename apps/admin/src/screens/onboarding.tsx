@@ -7,6 +7,7 @@ import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlem
 import { canRecord, matchesPeriod, renewalPeriod } from "../features/contracts_entitlements/renewalInstruction";
 import type { RenewalInstruction, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
+import { canReadRefund } from "../features/subscriptions/refund";
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
 import { instantMicros } from "../features/analytics/AnalyticsTime";
 import type { AcceptanceReview, ChangeLookup, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
@@ -498,10 +499,11 @@ export function ContractScreen(props: ScreenProps) {
   if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
   const operator = props.identity?.actor_type === "human" && props.identity.roles.includes("contract_operator");
   return <ContractCase key={JSON.stringify([id, props.identity?.key, props.identity?.actor_id, operator])} operator={operator}
+    linkRefund={props.identity?.actor_type === "human" && canReadRefund(props.identity.roles)}
     id={id} fetcher={props.fetcher} actor={props.identity?.actor_id ?? ""} />;
 }
 
-function ContractCase({ id, fetcher, actor, operator }: { id: string; fetcher: typeof fetch; actor: string; operator: boolean }) {
+function ContractCase({ id, fetcher, actor, operator, linkRefund }: { id: string; fetcher: typeof fetch; actor: string; operator: boolean; linkRefund: boolean }) {
   const api = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const session = useMemo<{ live: boolean; lookup?: ChangeLookup }>(() => ({ live: false }), [api, id, actor]);
@@ -714,7 +716,7 @@ function ContractCase({ id, fetcher, actor, operator }: { id: string; fetcher: t
         ? "終止通知已登記，請核對生效時間與退款狀態。" : "續約已登記，請核對新期間。"}</p>}
       {contract.kind === "ready" ? <ContractChangePanel key={contract.value.version} contract={contract.value}
         entitlements={entitlements} onReloadEntitlements={reloadEntitlements}
-        refund={freshRefund?.value} loadingRefund={!freshRefund && !!contract.value.application_id} onReloadRefund={reloadRefund}
+        linkRefund={linkRefund} refund={freshRefund?.value} loadingRefund={!freshRefund && !!contract.value.application_id} onReloadRefund={reloadRefund}
         busy={!actor || !!hold} error={changeError} onRenew={change} onTerminate={change} onInstruction={operator && specialistHold !== currentContract ? change : undefined} />
         : <p role="status">{contract.kind === "loading" ? "契約載入中…" : "契約目前無法確認。"}</p>}
       <button type="button" disabled={changing || contract.kind === "loading"} onClick={() => { setChangeError(null); reload(); }}>重新載入契約</button>

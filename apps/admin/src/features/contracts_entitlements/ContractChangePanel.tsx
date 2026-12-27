@@ -53,12 +53,13 @@ export function periodDifference(currentEnd: string, requestedStart: string): nu
   return start === null || end === null ? NaN : Number(start - end) / 86_400_000_000;
 }
 
-export function ContractChangePanel({ contract, entitlements, onReloadEntitlements, refund, loadingRefund, onReloadRefund, busy, error, onRenew, onTerminate, onInstruction }: {
+export function ContractChangePanel({ contract, entitlements, onReloadEntitlements, refund, linkRefund, loadingRefund, onReloadRefund, busy, error, onRenew, onTerminate, onInstruction }: {
   contract: Contract;
   /** Every contract of the customer, so the services that stay are visible next to the one that changes. */
   entitlements: ViewState<Entitlement[]>;
   onReloadEntitlements: () => void;
   refund: Progress["refund"];
+  linkRefund: boolean;
   loadingRefund: boolean;
   onReloadRefund: () => void;
   busy: boolean;
@@ -115,7 +116,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
     {contract.state === "terminated" && <dl aria-label="終止與退款時間線">
       <dt>權益截止</dt><dd>{taipeiTime(contract.terminated_at)}・終止已生效</dd>
       <dt>退款狀態</dt><dd>{timeline.impact}
-        {timeline.id && <>・原退款 <a href={"#/finance/refunds/" + timeline.id}>{timeline.id}</a>（由財會處理，本頁不執行退款）</>}
+        {timeline.id && <>・原退款 {linkRefund ? <a href={"#/finance/refunds/" + timeline.id}>{timeline.id}</a> : timeline.id}（由財會處理，本頁不執行退款）</>}
         <button type="button" disabled={loadingRefund} onClick={onReloadRefund}>重新查詢退款</button></dd>
     </dl>}
     {scheduled && <p role="status">{current ? "已登記終止，服務至" : "已登記終止，預定生效時間為"} {taipeiTime(contract.termination_effective_at ?? null)}。

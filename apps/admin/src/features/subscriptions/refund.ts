@@ -24,3 +24,8 @@ export function refundDisplay(refund: Progress["refund"]) {
   if (at !== null) return unknown;
   return { overview: label, impact: state === "failed" || state === "rejected" ? label : "退款待查，不影響終止日期", id };
 }
+
+/** Human roles allowed to read the original case via M14 get_refund. */
+export function canReadRefund(roles: readonly string[]) {
+  return roles.some(role => ["finance_operator", "finance_checker", "service_agent"].includes(role));
+}
