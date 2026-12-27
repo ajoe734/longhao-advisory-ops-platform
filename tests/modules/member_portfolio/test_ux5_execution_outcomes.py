@@ -1,4 +1,5 @@
 """UC-10-B/C through the M02 workspace, with a synthetic statement provider only."""
+from copy import copy
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -6,7 +7,6 @@ from uuid import uuid4
 
 import pytest
 
-from copy import copy
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import PlatformError, utc_now
 from modules.member_portfolio.ports import (
@@ -62,7 +62,7 @@ def case(scenario):
     reader = PERSONAS_BY_KEY[qa.ADVISOR].principal()
     provider = Statements(ExecutionTarget(binding, decision), reader)
     # Preserve the host's policy, ports and capabilities without replacing handlers.
-    service = copy(s.service("M02", "member_portfolio_service"))
+    service = copy(s.service("M02", "member_portfolio_binding")._lookup.__self__)
     service.executions = provider
 
     def read(actor=reader, contract_id=binding.contract_id, decision_id=decision.id, purpose="service"):
