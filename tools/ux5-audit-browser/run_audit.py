@@ -31,6 +31,11 @@ def collect(repo, output, channel, run_id, tool):
         result = subprocess.run(["node", HERE / "audit.mjs", origin, output], cwd=repo,
                                 input=json.dumps(dict(binding=binding, widths=WIDTHS)), text=True, env=env)
     receipt = output / "receipt.json"
+    world = (repo / "audit-world.json").read_bytes()
+    (output / "audit-world.json").write_bytes(world)
+    trace = json.loads(receipt.read_bytes())
+    trace["world_sha256"] = hashlib.sha256(world).hexdigest()
+    receipt.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf8")
     print("Receipt SHA256", hashlib.sha256(receipt.read_bytes()).hexdigest())
     return result.returncode
 
@@ -86,22 +91,50 @@ def screenshot(folder, shot, width, file, expected):
                 and min(w, h) > 0 and x+w <= width and y+h <= 900, "target outside screenshot")
 
 
-def verify_gap(check):
+LEAD = "c3601c02-757f-5217-8e71-5f75cebff2e9"
+REVIEWER = "f0450806-07e0-5931-b40d-1fd3acd5d570"
+GAP = "母體筆數不足以按規則抽樣。請核對來源範圍與抽樣數量。確認後請按「重新載入」核對計畫。"
+
+
+def verify_gap(check, world, origin):
+    plan_id = check["plan_id"]
+    plan = world["plans"][plan_id]
+    title = f"合成抽樣 {world['binding']['run_id']} {check['width']}"
+    require(plan["title"] == title and plan["lead_id"] == LEAD and plan["tenant_id"] == TENANT
+            and plan["reviewer_id"] == plan["approval"]["actor_id"] == REVIEWER
+            and plan["version"] == 2 and plan["samples"] == [] and plan["evidence_pack"] is None,
+            "unrelated or mutated plan")
+    ids = [r["id"] for r in world["originals"]]
+    require(len(set(ids)) == 3 and [r["outcome"] for r in world["originals"]] ==
+            ["success", "failed", "denied"], "wrong upstream data")
     steps = check["steps"]
     require([s["action"] for s in steps] == ["create", "approve", "initial", "reject", "unchanged"]
             and [s["status"] for s in steps] == [201, 200, 200, 409, 200]
             and steps[3]["code"] == "AUDIT_POPULATION_INSUFFICIENT"
             and steps[3]["source_id"] == steps[2]["ids"][0] and len(steps[2]["ids"]) == 2
-            and steps[4]["version"] == 2, "gap assertions")
+            and steps[2]["ids"] == ids[:2] and steps[3]["message"] == GAP
+            and [s["actor"] for s in steps] == ["internal-auditor", "audit-reviewer"] + ["internal-auditor"]*3
+            and [s.get("version") for s in steps] == [1, 2, None, None, 2]
+            and [s.get("expected_version") for s in steps] == [0, 1, None, 2, None]
+            and steps[4]["samples"] == [] and steps[4]["evidence_pack"] is None, "gap assertions")
     writes = check["writes"]
     require(len(writes) == 3 and "match" not in writes[0], "write count")
     for req, status, match in zip(writes, [201, 200, 409], [None, '"1"', '"2"'], strict=True):
         require(req["status"] == status and req.get("match") == match and req["key"]
                 and "failure" not in req and json.loads(req["body"]), "write contract")
+    api = origin + "/api/v1/audit/plans"
+    base = api + "/" + plan_id
+    require([w["url"] for w in writes] == [api, base+"/approval", base+"/samples"]
+            and len({w["key"] for w in writes}) == 3, "wrong endpoint or reused key")
     create = json.loads(writes[0]["body"])
+    require(create["title"] == title and create["reviewer_id"] == REVIEWER and create["kind"] == "annual"
+            and all(create[k] == world["scope"][k] for k in ("period_start", "period_end", "scopes")),
+            "wrong create request")
+    require(json.loads(writes[1]["body"]) == {"note": "合成核定"}, "wrong approval")
     require(all(create[k].strip() for k in ("legal_entity", "sampling_method", "resources",
                                             "schedule", "exclusion_reason")), "planning fields")
-    require(json.loads(writes[2]["body"])["source_event_id"] == steps[3]["source_id"], "wrong sample")
+    require(json.loads(writes[2]["body"]) == dict(source_event_id=ids[0], collection_minutes=10,
+                                                   selection_reason="合成選樣"), "wrong sample")
 
 
 def verify(folder, channel, run_id, tool, digest):
@@ -112,14 +145,23 @@ def verify(folder, channel, run_id, tool, digest):
             trace["binding"] == dict(product=PRODUCT, tool=tool, channel=channel, run_id=run_id,
                                      tenant_id=TENANT), "wrong run or revision")
     brand = {"chrome": "Google Chrome", "msedge": "Microsoft Edge"}[channel]
+    require(trace["platform"] == ("win32" if channel == "msedge" else "linux")
+            and trace["headed"] is (channel == "msedge") and trace["os_version"]
+            and re.fullmatch(r"http://127[.]0[.]0[.]1:[1-9]\d{3,4}", trace["origin"]), "wrong host")
+    data = (folder / "audit-world.json").read_bytes()
+    world = json.loads(data)
+    require(trace["world_sha256"] == hashlib.sha256(data).hexdigest()
+            and world["binding"] == trace["binding"], "mixed fixture")
     checks = trace["checks"]
     require([(c["id"], c["width"]) for c in checks] == [(PILOT, w) for w in WIDTHS], "coverage")
+    require(len(world["plans"]) == len(WIDTHS) and set(world["plans"]) == {c["plan_id"] for c in checks}
+            and len({c["version"] for c in checks}) == 1, "mixed browser or plans")
     for check in checks:
         width = check["width"]
         require(check["result"] == "passed" and check["brand"] == brand and check["height"] == 900
                 and check["version"] and check["locale"] == "zh-TW" and check["timezone"] == "Asia/Taipei",
                 "browser or result")
-        verify_gap(check)
+        verify_gap(check, world, trace["origin"])
         for i, (shot, expected) in enumerate(zip(check["shots"], manifest()[PILOT], strict=True)):
             screenshot(folder, shot, width, f"{width}-{i}.png", expected)
 

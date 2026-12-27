@@ -124,6 +124,7 @@ async function audit(page, trace, check, actors, followUp = false) {
       .fullVersionList.find(item => item.brand === brand)?.version,
   }), brand);
   assert.equal(info.width, width);
+  assert.ok(info.version, "browser brand absent");
   Object.assign(check, info);
 
   check.stage = "create";
@@ -210,6 +211,8 @@ async function audit(page, trace, check, actors, followUp = false) {
   const unchanged = await exchange("unchanged", base, refresh, 200);
   assert.equal(unchanged.body.id, planId);
   assert.equal(unchanged.body.version, 2);
+  unchanged.step.samples = unchanged.body.samples;
+  unchanged.step.evidence_pack = unchanged.body.evidence_pack;
   assert.deepEqual(unchanged.body.samples, []);
   assert.equal(unchanged.body.evidence_pack, null);
   await form(page, sampleButton).waitFor();
@@ -267,7 +270,8 @@ async function main() {
   const actors = await ready(binding);
   const {chromium} = createRequire(resolve("apps/admin/package.json"))("playwright");
   const browser = await chromium.launch({channel:binding.channel,headless:binding.channel==="chrome",args:["--no-proxy-server"]});
-  const trace = {binding,entry:"/admin/?as=internal-auditor#/audit/evidence",checks:[]};
+  const trace = {binding, origin, platform: process.platform, os_version: release(),
+    headed: binding.channel === "msedge", entry:"/admin/?as=internal-auditor#/audit/evidence",checks:[]};
   try {
     for(const width of widths) {
       const page = await browser.newPage({viewport:{width,height:900},locale:"zh-TW",timezoneId:"Asia/Taipei",serviceWorkers:"block"});
