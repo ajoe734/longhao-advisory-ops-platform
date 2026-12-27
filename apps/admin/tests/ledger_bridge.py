@@ -21,6 +21,13 @@ for line in sys.stdin:
         client = TestClient(create_app(runtime))
         world = existing_world(runtime)
         reply = {"vouchers": spending_inbox(Seeder(client, world))}
+    elif "closed" in message:
+        desk = Desk(client, runtime)
+        desk.settled(desk.paid())
+        desk.closed(desk.posted())
+        late = desk.paid()
+        desk.settled(late)
+        reply = {"invoice": late.invoice["id"]}
     elif "receipt" in message:
         # A January receivable of 1050 and what the provider reported for it.
         desk = Desk(client, runtime)

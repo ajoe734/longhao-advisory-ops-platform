@@ -440,3 +440,32 @@ test("differences: an outage is not shown as zero", async t => {
   await ui.click("重新整理");
   assert.match(ui.text(), /已成功讀取，此狀態沒有差異（不限日期）。資料時點 \d{4}-/);
 });
+
+test("close: a late invoice goes through adjustment review and posts in an open period", async t => {
+  const ui = await mount(t);
+  const { invoice } = await rpc({ closed: true });
+  const search = "period=2026-01-01:2026-02-01";
+  await ui.open("finance-operator", search, "FinanceCloseScreen");
+  const form = ui.button("送核關帳後補認列")?.closest("form");
+  assert.ok(form, "missing adjustment form on the locked period");
+  await ui.fill({ policy: "service_period_straight_line_v1", reason: "late_invoice" }, form);
+  await ui.click("登錄合成附件", form);
+  await ui.click("送核關帳後補認列", form);
+  const sent = JSON.parse(ui.posts().at(-1).body);
+  assert.equal(sent.adjustment.reason_code, "late_invoice");
+  assert.ok(sent.adjustment.evidence_asset_id);
+  assert.deepEqual([sent.period_start, sent.period_end], ["2026-01-01", "2026-02-01"]);
+  assert.ok(ui.text().includes(invoice));
+  assert.ok(!ui.button("送出認列覆核"));
+
+  await ui.open("finance-checker", search, "FinanceCloseScreen");
+  assert.ok(!ui.button("送核關帳後補認列"));
+  const run = ui.button("送出認列覆核").closest("article");
+  assert.ok(run.textContent.includes(invoice));
+  await ui.fill({ date: "2026-02-03", reason: "verified" }, run);
+  await ui.click("登錄合成附件", run);
+  await ui.click("送出認列覆核", run);
+  assert.equal(JSON.parse(ui.posts().at(-1).body).accounting_date, "2026-02-03");
+  assert.equal(ui.posts().at(-1).status, 200);
+  assert.match(ui.text(), /原期間已鎖定（第 2 版，已重編）.*調整 1000 TWD，入帳 2026-02-03/);
+});

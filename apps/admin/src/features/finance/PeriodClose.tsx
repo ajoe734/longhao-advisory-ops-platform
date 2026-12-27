@@ -70,6 +70,7 @@ interface Props { fetcher: typeof fetch; identity: DevIdentity | null }
 export function CloseWorkspace({ fetcher, identity, period }: Props & { period: string | null }) {
   const [revision, setRevision] = useState(0);
   const { operator } = roles(identity);
+  const changed = () => setRevision(n => n + 1);
   return <>
     <section className="panel">
       <h2>月結就緒</h2>
@@ -86,30 +87,35 @@ export function CloseWorkspace({ fetcher, identity, period }: Props & { period: 
         </table>}
       </List>
     </section>
-    {operator && <NewRun fetcher={fetcher} done={() => setRevision(n => n + 1)} />}
-    {period && <Period key={period} fetcher={fetcher} identity={identity} period={period} changed={() => setRevision(n => n + 1)} />}
-    <Corrections fetcher={fetcher} identity={identity} />
-    <Exports fetcher={fetcher} />
+    {operator && <NewRun fetcher={fetcher} done={changed} />}
+    {period && <Period key={period + "/" + revision} fetcher={fetcher} identity={identity} period={period} changed={changed} />}
+    <Corrections changed={changed} fetcher={fetcher} identity={identity} />
+    <Exports key={revision} fetcher={fetcher} />
   </>;
 }
 
-function NewRun({ fetcher, done }: { fetcher: typeof fetch; done: () => void }) {
+function NewRun({ fetcher, done, locked }: { fetcher: typeof fetch; done: () => void; locked?: CloseDetail }) {
   const [saved, setSaved] = useState<RevenueRun | null>(null);
   return <section className="panel">
-    <h2>提交認列批次</h2>
+    <h2>{locked ? "關帳後補認列" : "提交認列批次"}</h2>
     <p>政策版本由會計主管核定。未核定的版本會遭拒絕，不產生正式分錄。</p>
     {saved && <p role="status">批次 {saved.id} 已試算 {saved.entry_count} 筆、例外 {saved.exception_count} 筆，待非製單人覆核。</p>}
-    <FinanceCommandForm label="試算並送核" impact={form => ({ subject: "本期履約中的契約", version: value(form, "policy"), amount: "依履約日數試算",
+    <FinanceCommandForm label={locked ? "送核關帳後補認列" : "試算並送核"} impact={form => ({ subject: locked ? "原期補認列" : "本期履約中的契約", version: value(form, "policy"), amount: "依履約日數試算",
       effective: `${value(form, "start")} 至 ${value(form, "end")}（不含迄日）`, consequence: "產生待覆核批次。覆核前不入帳。" })}
       run={async (form, key) => {
         const { value: run } = await financeRequest<RevenueRun>(fetcher, "/finance/revenue-runs", { key, body: {
           period_start: value(form, "start"), period_end: value(form, "end"), recognition_policy_version: value(form, "policy"),
-          cutoff_at: value(form, "end") + "T00:00:00Z", dry_run: false } });
+          cutoff_at: value(form, "end") + "T00:00:00Z", dry_run: false,
+          ...(locked ? { adjustment: { reason_code: value(form, "reason"), evidence_asset_id: value(form, "evidence") } } : {}) } });
         setSaved(run);
         done();
       }}>
-      <label>期間起日 <input name="start" type="date" required /></label>
-      <label>期間迄日（不含） <input name="end" type="date" required /></label>
+      <label>期間起日 <input name="start" type="date" defaultValue={locked?.period_start} readOnly={!!locked} required /></label>
+      <label>期間迄日（不含） <input name="end" type="date" defaultValue={locked?.period_end} readOnly={!!locked} required /></label>
+      {locked && <>
+        <label>補認列理由代碼 <input name="reason" required maxLength={80} /></label>
+        <EvidenceField fetcher={fetcher} name="evidence" label="補認列新證據 ID" />
+      </>}
       <label>認列政策版本 <input name="policy" required maxLength={80} /></label>
     </FinanceCommandForm>
   </section>;
@@ -117,12 +123,11 @@ function NewRun({ fetcher, done }: { fetcher: typeof fetch; done: () => void }) 
 
 function Period({ fetcher, identity, period, changed }: Props & { period: string; changed: () => void }) {
   const path = "/finance/period-closes/" + encodeURIComponent(period);
-  const { record, error, reload } = useFinanceRecord<CloseDetail>(fetcher, path);
-  const refresh = () => { reload(); changed(); };
+  const { record, error } = useFinanceRecord<CloseDetail>(fetcher, path);
   const view = record?.value;
   return <section className="panel" aria-label="關帳檢核">
     <h2>關帳檢核</h2>
-    <button type="button" onClick={refresh}>執行關帳檢核</button>
+    <button type="button" onClick={changed}>執行關帳檢核</button>
     <ActionError error={error} />
     {!view && !error && <StatePanel kind="loading" title="勾稽各子帳" />}
     {view && <>
@@ -150,10 +155,11 @@ function Period({ fetcher, identity, period, changed }: Props & { period: string
         <tbody>{view.journals.map(row => <tr key={row.id}><td>{row.id}</td><td>{sources[row.source_type] ?? row.source_type}</td>
           <td>{row.accounting_date}</td><td>{receipts[row.receipt] ?? row.receipt}</td></tr>)}</tbody>
       </table>}
+      {view.locked && roles(identity).operator && <NewRun fetcher={fetcher} locked={view} done={changed} />}
       <h3>認列批次</h3>
-      {view.revenue_run_ids.map(id => <Run key={id} fetcher={fetcher} id={id} changed={refresh} />)}
-      <NewExport fetcher={fetcher} identity={identity} view={view} done={refresh} />
-      {view.allowed_actions.includes("approve_period_close") && <SignOff fetcher={fetcher} view={view} path={path} done={refresh} />}
+      {view.revenue_run_ids.map(id => <Run key={id} fetcher={fetcher} id={id} changed={changed} />)}
+      <NewExport fetcher={fetcher} identity={identity} view={view} done={changed} />
+      {view.allowed_actions.includes("approve_period_close") && <SignOff fetcher={fetcher} view={view} path={path} done={changed} />}
       {view.versions.length > 0 && <><h3>關帳版本</h3><ol>{view.versions.map(row => <li key={row.id}>
         第 {row.close_version} 版 · {row.kind === "close" ? "關帳" : "關帳後更正"} · {row.approved_at} · 核准人 {row.approved_by}
         {row.disclosures.map(item => <p key={item.ledger}>{ledgers[item.ledger]?.[0] ?? item.ledger}：{item.treatment === "accrual_required"
@@ -166,12 +172,14 @@ function Period({ fetcher, identity, period, changed }: Props & { period: string
 
 function Run({ fetcher, id, changed }: { fetcher: typeof fetch; id: string; changed: () => void }) {
   const path = "/finance/revenue-runs/" + encodeURIComponent(id);
-  const { record, error, reload } = useFinanceRecord<RunDetail>(fetcher, path);
+  const { record, error } = useFinanceRecord<RunDetail>(fetcher, path);
+  const [approving, setApproving] = useState(true);
   const run = record?.value;
   return <article className="work-item">
     <ActionError error={error} />
     {run && <>
       <h3>{run.id} · {run.superseded ? "已由較新批次取代" : runStates[run.state] ?? run.state}</h3>
+      {run.adjusts_close_id && <p>關帳後補認列 · 原關帳 {run.adjusts_close_id} · 入帳日 {run.accounting_date ?? "待覆核指定"}</p>}
       <p>政策 {run.recognition_policy_version}（{run.policy_status}） · 本期未稅認列 {money(run.recognized_untaxed_total)} · 預收餘額 {money(run.deferred_remaining)}</p>
       <p>製單 {run.prepared_by} · 核准 {run.approved_by ?? "待覆核"} · 入帳 {run.posted_at ?? "尚未入帳"}</p>
       <table className="m14-table-scroll">
@@ -192,12 +200,11 @@ function Run({ fetcher, id, changed }: { fetcher: typeof fetch; id: string; chan
         run={async (form, key) => {
           await financeRequest(fetcher, path + "/approval", { etag: record.etag, key, body: { decision: value(form, "decision"),
             calculation_manifest_sha256: run.calculation_manifest_sha256, reason_code: value(form, "reason"),
-            review_evidence_id: value(form, "evidence"), ...(value(form, "date") ? { accounting_date: value(form, "date") } : {}) } });
-          reload();
+            review_evidence_id: value(form, "evidence"), ...(approving && value(form, "date") ? { accounting_date: value(form, "date") } : {}) } });
           changed();
         }}>
-        <label>決定 <select name="decision"><option value="approve">准予入帳</option><option value="reject">退回</option></select></label>
-        {run.adjusts_close_id && <label>承接調整的入帳日 <input name="date" type="date" required /></label>}
+        <label>決定 <select name="decision" onChange={event => setApproving(event.target.value === "approve")}><option value="approve">准予入帳</option><option value="reject">退回</option></select></label>
+        {run.adjusts_close_id && approving && <label>承接調整的入帳日 <input name="date" type="date" min={run.period_end} required /></label>}
         <label>理由代碼 <input name="reason" required maxLength={80} /></label>
         <EvidenceField fetcher={fetcher} name="evidence" label="覆核證據 ID" />
       </FinanceCommandForm>}
@@ -245,9 +252,9 @@ function SignOff({ fetcher, view, path, done }: { fetcher: typeof fetch; view: C
     </FinanceCommandForm></>;
 }
 
-function Corrections({ fetcher, identity }: Props) {
+function Corrections({ fetcher, identity, changed }: Props & { changed: () => void }) {
   const [revision, setRevision] = useState(0);
-  const done = () => setRevision(n => n + 1);
+  const done = () => { setRevision(n => n + 1); changed(); };
   return <section className="panel">
     <h2>關帳後更正</h2>
     <List<Correction> key={revision} fetcher={fetcher} path="/finance/period-corrections" empty="沒有關帳後更正。">{rows => rows.map(row =>
