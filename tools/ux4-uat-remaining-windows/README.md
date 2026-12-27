@@ -14,7 +14,36 @@
 | 草稿來源 | 已整合 `UX4-UAT.patch`（`8d5a4cbf806ff07da175e4aaf85637b8be7c1632`）的 KPI 驗證與操作邏輯至本統一入口，**不另留重複 KPI 工作流或執行路徑** |
 | Workflow 安全 | `permissions: contents: read`、限同庫 PR、全部 actions 固定完整 40 碼 SHA、不使用 secrets |
 
-## 執行紀錄（Commit A 正式收證與 Commit B README-only 紀錄）
+## §0.7 第五輪退修與 PR #625 接回
+
+**UX4-UAT-DEV-9 仍在核驗。** R2 至 R4 表格和逐 ID 索引保留當輪原貌。不得將舊通過數、原件或 Codex2 的歷史審查移到新候選。分支接續 `810aac77853876fd2418bc16f41b1bd35319e4d0`，本次工作樹同步基準為 `a4067f57fa163117ccca4e13b54d7f279c756455`。已核對 `810aac77..057cabe28c09d4c314194eb7bcc2614fa1701dbb` 的整包差異，含退款修正，只套用一次。兩個 Windows workflow 自 `810aac77` 未改動。本卡無產品 API、事件、資料庫遷移或正式環境設定異動。
+
+### 重現、修正與驗證邊界
+
+| 退修項 | 舊原件或最小反例 | 正式操作和收據核驗 |
+| --- | --- | --- |
+| R5-1 操作不全 | 在 `17941777185` 只開待核標題、讀 GET 或缺恢復仍曾算通過。 | `operations.mjs` 的 `EXECUTION_ORDER`、`dispatchItem` 對照 `coverage.json` 的 35 個 UC 狀態、21 個畫面、5 條流程、10 個跨流程、5 種互動和 13 個 KPI。`ITEM_CONTRACTS` 逐 ID 核對可見結果、原件 ID、角色、HTTP、畫面及摘要。UC-15 查回原批次與認列，UC-19 同人同異動迴避轉派及異角色查原，UC-21 查原後重新開啟並驗證已離開未知佇列。缺前提寫明 `not_run`，實際斷言錯誤保留 `failed`。 |
+| R5-2 版本 | 舊 F01、F04、F08、F14–16、F20、UC-15、16、17、21 可把物件 ID 填成版次。 | 移除 `observedVersion` 和舊寬鬆入口。使用回應的版次或 ETag，驗證欄位型別、實體與版次分離、異動前後的精確增量，拒絕缺值、以 ID 代版次和無關物件。 |
+| R5-3 寫入 | 逐筆改付款、制度、覆核者、報告版次、角色、路徑、body、If-Match，再重送或倒序。 | `_validate_ordered_http_sequence`、`_rule_matches_http` 與各項業務檢查驗證同一原件及必要讀寫順序。UC-16 同退款單次執行，逾時後恰加兩版。UC-17 至 20、X 系列及表單亦驗證寫入內容，重送不得通過。 |
+| R5-4 原型 | 改圖譜 expected 而保留 actual。 | 見 [原型 §0.7](../ux4-uat-prototype-windows/README.md)。 |
+| 第五輪後的 Windows 反例 | [52033046206/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52033046206) 原件 `17946480846` 有 251 張圖。舊核驗器誤拒 UC-21.recovered 的整數零，原始 61／3／25 僅供診斷。 | `uc21_absent_from_unknown_queue` 僅收整數 0，拒絕布林、浮點、文字、缺值及非零。X5 在工作區讀 412 狀態，forms 保留錯誤輸入，修正認列後再比對試算及金額。原始失敗未重寫。 |
+| X5 查不到發布 | 下列 `a74dacba` 原件在舊版覆核 412 後等不到發布 GET。M 的 UI-17 路由要求參數，交付清單只提供發布 ID。 | `1f0a8cd8` 以 `/publications/synthetic-id` 開清單，展開報告版次，使用已知發布和交付作對照，按 publication_id 關聯並拒絕不完整清單。 |
+| 同類操作 | 只切到覆核角色、只看案件歷程、只開復原佇列或只看 KPI 首頁。 | `a6c6140c` 在 UC-15 退回後，由 F08 以 M 測試資料覆核原差異再查收入。F14 分開內部筆記、來訊摘要及新回覆草稿，不核准或傳送。F20 查原、交接、還原焦點和雙捲動。F21 套用期間、向下查詢、回跳與角色拒絕。 |
+
+### 逐 ID 對帳及離線重現
+
+診斷版 `a74dacbaf0187e6f39ffcad17597b91809c1c213` 的 Windows [52040713668/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52040713668) 失敗。保留 ZIP `17950026886`，SHA-256 `fec79a9c63ecd72620ff6b782c3b08f55a55244d7e07465def93df0acadf4a63`，收據 `83679f16e2994739cb18bad3646b5650e891fdc06bfec19809750d0f2ebac6e4`。原件完整，63 通過、X5 失敗、25 未執行。同版原型 [52040713658/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52040713658) 共 231 項未執行。用該版程式及下方 DEV-7、DEV-8 原件執行四批 `--require-complete-390` 退出 0，119 通過、6 失敗、265 未執行、缺 0。六項失敗含 X5 及歷史 `UC-01.return`、`UC-02.return`、`UC-06.entry`、`UC-06.recovered`、`UC-08.recovered`。這是修正前的分類，不構成驗收。
+
+在 `a6c6140c151de17209137c49ee809d4ee9c61771` 執行以下離線命令，兩項退出 0，分別通過 46、26 項。Python 回歸提供 R4 原始 ZIP。未啟動產品或瀏覽器伺服器。
+
+```sh
+node --test tools/ux4-uat-remaining-windows/test_operations.mjs
+UX4_R4_OPERATIONS_ZIP="$R4_ZIP" python3 -B -m unittest discover -s tools/ux4-uat-remaining-windows
+```
+
+每批先核對 Actions 的提交、attempt、ZIP 摘要和收據摘要。新版核驗時從 Actions 的 PR head 指定 `--runner-sha`，不得從待驗收據讀回當作預期值。DEV-7、DEV-8 固定既有執行器，另兩批需來自同一新版執行器。`--verify --allow-item-failures` 僅查完整性，`--reject-not-run` 另外拒絕必要略過。四批各用一個 `--batch 目錄=收據摘要`，參照下方歷史指令替換執行器及兩批新原件，輸出 JSON 與 Markdown 逐 ID 查核。重複、缺項、錯版、同一批內混輪均不得通過完整矩陣。候選仍須同 SHA 必要 CI、獨立審查及母卡兩項驗收。
+
+## R4 歷史執行紀錄（Commit A 正式收證與 Commit B README-only 紀錄）
 
 > 本卡將「收證版本」與「結果紀錄」拆分為兩個提交：
 > - **Commit A（`8522d1256cf66eaec225e2149b11992428abd7b0`）**：於 GitHub 代管 `windows-latest`（有畫面 Microsoft Edge Stable `159.0.4402.55`、`1440x900`、`zh-TW`、Windows `10.0.26100`、Python `3.12.10`、Node `v24.24.0`）完整實跑剩餘 89 項產品操作（`remaining-all`）。結果 **`passed: 72`、`failed: 0`、`not_run: 17`**（`UC-15.return` 新增通過；`UC-21.recovered` 排序修正在實機通過），驗證 **`250`** 張 PNG、`535/535` 筆 HTTP 回應皆帶實際 `role`，`stage: closed`，`collect` 退出碼 **`0`**；`browser_pass: false`、`acceptance: "pending"`（17 項 `not_run` 均為當前合成資料或管理端操作入口缺件，依規不得冒充通過）。
@@ -101,7 +130,7 @@
 | 工作流只讀權限且限同庫並固定 actions SHA 且不使用 secrets | `.github/workflows/ux4-uat-remaining-windows.yml`、`ux4-uat-prototype-windows.yml` 皆未變更且符合 |
 | 同候選必要 CI 與未參與實作的獨立審查完成 | 待 Commit B push 後由 PR #625 CI 與指定 reviewer `Codex2` 完成；母卡 `UX4-UAT` 兩項驗收維持 `pending` |
 
-## 離線與 Repo 相關檢查結果與 VM 限制
+## R4 歷史離線與 Repo 相關檢查結果與 VM 限制
 
 | 檢查 | 實際指令 | 結果 | 耗時 | 退出碼 |
 | --- | --- | --- | --- | --- |
@@ -113,7 +142,7 @@
 
 > **VM 限制**：開發 VM 不啟動產品 dev server、Playwright 或 Docker Compose；有畫面 Windows Microsoft Edge 實測均於 GitHub 代管 `windows-latest`（PR #625）完成。
 
-## 可重現的四批 390 項全矩陣對帳指令
+## R4 歷史四批 390 項全矩陣對帳指令
 
 ```sh
 # 1. 下載四批 GitHub Actions 原件並解壓至獨立目錄：
@@ -132,7 +161,7 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
   --report-md /tmp/ux4-r4-reconcile/reconcile-390.md
 ```
 
-## 390 項全矩陣對帳結果（`--require-complete-390`，退出碼 `0`）
+## R4 歷史 390 項全矩陣對帳結果（`--require-complete-390`，退出碼 `0`）
 
 | 類別 | 總數 | passed | failed | not_run | missing |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -150,7 +179,7 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 - `visual_review_required`: **`true`**
 - `acceptance`: **`pending`**（母卡 `UX4-UAT` 之 `operational_acceptance_sha` 與 `ux_v4_acceptance_report` 均維持 `pending`）
 
-## 89 項逐 ID 原件索引（`remaining-all`，run `52023099863`）
+## R4 歷史 89 項逐 ID 原件索引（`remaining-all`，run `52023099863`）
 
 | ID | 狀態 | 畫面 | 角色 | before / after 截圖 | 說明／略過原因 |
 | --- | --- | --- | --- | --- | --- |

@@ -15,7 +15,20 @@
 | 憑證與付費禁令 | 拒絕 `FIGMA_*`／`LONGHAO_*` 環境變數；不讀 cookie/token/憑證、不登入、不繞過驗證、不新增付費（強制記錄 `credentials_read: false`, `paid_action_attempted: false`） |
 | Workflow 安全 | `permissions: contents: read`、限同庫 PR、全部 actions 固定完整 40 碼 SHA、不使用 secrets |
 
-## 執行紀錄（Commit A 正式探測與 Commit B README-only 紀錄）
+## §0.7 第五輪退修與 PR #625 接回
+
+**實際 Figma 導覽仍待授權，231 項均不得算作瀏覽器通過。** 保留 [52033046144/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52033046144) 原件 `17946765188`，231 項 `not_run`，`browser_pass=false`。母卡、原候選、歷史退修和既有索引不變。
+
+| 反例 | 修正 | 回歸判準 |
+| --- | --- | --- |
+| R5-4 在 `UC-01.nav-01` 只將來源或目的圖框 expected 改成 `UC-21:恢復`，先前仍可通過。 | `prototype.mjs` 以權威圖譜建立預期值，`run_prototype.py` 的 `_validate_item` 同時核對 expected、actual、動作、來源和目的節點、畫面與版本。 | `test_rejects_graph_action_node_version_and_dom_violations` 各自竄改來源、目的與節點，拒收不一致資料。對允許多個目的的入口仍須核對可接受的集合。 |
+| 候選錯版或收據自報 runner。 | 由驗證者提供可信 `--runner-sha`，分列 C、M、runner，逐 ID 比對 21 組入口及每組十條導覽。 | 驗證失敗、無授權探測和離線模擬不能算作真實導覽。相同執行器的產品與原型批次接回 [390 項矩陣](../ux4-uat-remaining-windows/README.md)。 |
+
+診斷版 `a74dacbaf0187e6f39ffcad17597b91809c1c213` 的 [52040713658/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52040713658) ZIP `17950216609`，SHA-256 `813b2741a1bae217804896b576ebbaf83b2e91d7184ca1bae78823f7085af7c2`，收據 `5c76ad1473c103b23831cd957d05b9a39135c4deae8fecf44678ce61532f784d`。無授權探測完成，0 通過、0 失敗、231 未執行。與同版產品批次及 DEV-7、DEV-8 對帳共 390 項，完整性退出 0。此紀錄不可替代新候選 CI 或 Claude 獨立審查。
+
+在 `a6c6140c151de17209137c49ee809d4ee9c61771` 執行 `node --check tools/ux4-uat-prototype-windows/prototype.mjs` 及下方 Python 套件的七個無伺服器測試，均退出 0。本機依 VM 限制排除 `test_mock_cdp_authorized_wrong_dest_wrong_page_and_auth_gate`，該測試會開啟本地伺服器。兩個 workflow 自 `810aac77` 未變，僅同庫、內容唯讀、固定 action SHA，未使用 secrets。
+
+## R4 歷史執行紀錄（Commit A 正式探測與 Commit B README-only 紀錄）
 
 | 項目 | 結果 |
 | --- | --- |
@@ -69,7 +82,7 @@ python3 -B -m py_compile tools/ux4-uat-prototype-windows/run_prototype.py tools/
 python3 -B -m unittest discover -s tools/ux4-uat-prototype-windows -p 'test_*.py' -v
 ```
 
-## 231 項逐 ID 原件索引（`prototype-all`，run `52023099913`）
+## R4 歷史 231 項逐 ID 原件索引（`prototype-all`，run `52023099913`）
 
 | ID | 狀態 | UC | 動作 | 節點 | 略過原因 |
 | --- | --- | --- | --- | --- | --- |
