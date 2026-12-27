@@ -26,7 +26,49 @@ def serve():
     sys.path.insert(0, str(Path.cwd() / "tests/e2e/ux5_uat"))
     import run
 
+    from dataclasses import replace
+    from datetime import datetime
+    from uuid import UUID, uuid4
+    from fastapi.testclient import TestClient
+    from qa.test_ux_v4_audit import internal_asset
+
     class SuccessOnlyWorld(run.AuditWorld):
+        def __init__(self, app, directory):
+            super().__init__(app, directory)
+            with TestClient(app) as client:
+                assets = [internal_asset(client) for _ in range(3 * len(WIDTHS))]
+            self.restricted = dict(self.rows[0], id=str(UUID(int=2**128-4)), aggregate_id=str(uuid4()),
+                                   classification="aml_restricted", action="m14.synthetic_limited")
+            self.inputs = dict(assets=assets, restricted=self.restricted)
+            (directory / "audit-inputs.json").write_text(json.dumps(self.inputs), encoding="utf8")
+
+        def list_audit_events(self, context, *, cursor, limit, as_of, correlation_id):
+            result = super().list_audit_events(context, cursor=cursor, limit=limit, as_of=as_of,
+                                               correlation_id=correlation_id)
+            if result.status != 200 or result.data["next_cursor"] is not None:
+                return result
+            extra = [self.restricted]
+            fresh = self.directory / "audit-fresh.json"
+            if fresh.exists():
+                event = json.loads(fresh.read_bytes())
+                if datetime.fromisoformat(event["occurred_at"]) <= as_of:
+                    extra.append(dict(self.rows[0], **event))
+            rows = result.data["items"] + [r for r in extra if not cursor or r["id"] > cursor]
+            rows.sort(key=lambda row: row["id"])
+            return replace(result, data={**result.data, "items": rows[:limit],
+                                         "next_cursor": rows[limit-1]["id"] if len(rows) > limit else None})
+
+        def evidence(self, binding):
+            from modules.audit.service import CREATE, PLAN
+            world = super().evidence(binding)
+            world["inputs"] = self.inputs
+            for event in self.runtime.store.audits(UUID(binding["tenant_id"])):
+                if event.action == f"m14.{CREATE}" and event.outcome == "success":
+                    state = self.runtime.store.aggregate(UUID(binding["tenant_id"]), PLAN, event.resource_id).state
+                    if state["title"].startswith("合成"):
+                        world["plans"][state["id"]] = state
+            return world
+
         def available(self):
             # UC-20-A-E01 is an outcome gap, not a two-row sampling capacity error.
             return self.rows if (self.directory / "audit-complete").is_file() else self.rows[:1]
