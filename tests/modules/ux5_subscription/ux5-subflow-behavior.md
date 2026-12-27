@@ -1804,3 +1804,46 @@ assert db.writes==1
 print("1 insert, 2 conflicts")
 PY
 ```
+
+### 11.32 M14 續訂通知重啟交接（UC-04-D）
+
+接續 §11.31。dev 585325920c8e4d5ee404c2b9a28dc3a7c94e13b5，訂閱 454605595e8074603bec82d3b1bb908326d73179 → 492294d67c21e43a5bbbe050259fd5c1ed8e8b96，#665 47f269f87b19efbbdc9067bf7fb76c2dd2c86e2d，#656 a28486e31e4b2f3bf22dfb22c3ed129142378ed2 仍開啟。只改 tests/modules/contracts_entitlements/handoff/{ledger-renewal.diff,ledger_renewal_probe.py} 及本文件。正式 M14、API、事件、畫面及 migration 未變。沿用 §11.29 環境。
+
+| 觸發情境／驗收 | 原始碼依據及交接修正 | 版本、命令、結果與限制 |
+| --- | --- | --- |
+| M02 先於生效登錄意願，M14 下次交易只讀到收件 | #665 的 postgres_repository._Unit._flush_messages、_load_messages 與 StoreState.renewal_notices。補丁在 ledger SQL 提案新增 finance.renewal_notice，租戶 RLS、禁止異動、收件複合外鍵、契約版次唯一。與 inbox 同交易，讀回核對已套用且非 stale 的集合及版本，缺件阻擋。已有收件須由 M14 先依原件回填，不可直接上線。 | 45460559 合成版套 §11.31 四檔後，執行下方 probe 退出 1，AssertionError: lost renewal notice。最初探針解析逗點錯誤已排除。492294d6 再套第五檔後退出 0，讀回一致、重刷不新增、缺件及版本錯誤均拒絕。只替代 DB.execute，未執行 SQL。§11.31 單測收件的探針限於第四檔，之後須成對寫入。 |
+| 重啟、重播與客戶歸屬 | test_renewal_notice_survives_restart_before_contract_activation 走 #665 Durable、Checked 及正式 repository，先授權、重送、拒絕，再拒收不同客戶並確認無殘留 | 下列合成版 SQL 經 pglast 解析 93 statements，pytest 收集 1、未選 27，均退出 0。另在開發副本以 Scenario 記憶體替身略過 publish 與 restart 試跑案例退出 0。VM 禁啟服務，PG16 實跑、RLS 及重啟均待 hosted。 |
+| CRM 22/23 與 F-E04 | 原分支 45460559 依 §11.30 跨卡命令退出 1，3 過 2 敗。兩個舊斷言均在範圍外 | 下方 492294d6 隔離副本 merge-tree 兩處衝突沿用 §11.31 處理。各命令退出 0，M14 36 過、目錄 13 過、CRM 4 過、F-E04 2 過。未接回原分支。 |
+| #665 舊診斷 | 補丁補列續訂集合、收件版本、租戶檢查及診斷讀回。未修關帳規則 | 下方兩條診斷分別於純 #665 archive 和補後開發副本執行，均退出 1。集合檢查兩版同缺 period_closes、period_corrections，補前混合版另缺 renewal_notices。scenario 在 create_accounting_export 兩版同遇 period_close_blocked / reconciliation_open。請 LEDGER 處理。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 待 Supervisor 協調 CRM／機會、M14、文件 QA 接回及 #665、#656 共用檔整合 | 未鎖候選，未跑完整 CI、Windows、1440×900 Chrome、外部供應商與合併後驗收。政策仍依 §11.29。 |
+
+重建使用 §11.29 的 PYTHONPATH 與 subscription_tests。重現舊版時在套 ledger-renewal.diff 前跑同一探針。
+
+```bash
+tree=$(git merge-tree --write-tree 492294d6 47f269f8 | head -1)
+dir=$(mktemp -d)
+git archive "$tree" | tar -x -C "$dir"
+cd "$dir"
+set -e
+h=tests/modules/contracts_entitlements/handoff
+git apply "$h"/*.patch
+git apply "$h/ledger-inbox.diff"
+git apply --check "$h/ledger-renewal.diff"
+git apply "$h/ledger-renewal.diff"
+sed -i '/^<<<<<<< /,/^>>>>>>> /c\  "module_case_count": 246,' qa/test-catalog.json
+python3 api/build_contracts.py
+python3 "$h/ledger_renewal_probe.py"
+python3 -c 'from pglast import parse_sql; print(len(parse_sql(open("database/proposals/ux-v5/ledger/finance-control-persistence.sql").read())))'
+subscription_tests tests/modules/finance_control/test_ux5_postgres_persistence.py --collect-only -k renewal
+subscription_tests tests/modules/finance_control/test_m14_contract_worker_http.py
+subscription_tests qa/test_catalog_counts.py
+subscription_tests tests/modules/crm/test_crm_contract_worker_http.py -k consumer
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04
+```
+
+舊診斷分開執行。
+
+```bash
+subscription_tests tests/diagnostics/test_ux5_finance_control_persistence.py -k contract_lists_every_collection
+python3 -c 'from tests.diagnostics.test_ux5_finance_control_persistence import scenario; scenario.__wrapped__()'
+```
