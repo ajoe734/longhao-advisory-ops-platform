@@ -3914,3 +3914,424 @@ def test_g9_g12a_m13_case_state_history_escalation_review_and_unknown_guard():
     assert change(dup_env.s, dup_env.agent, dup_env.case_id, 3, "rescheduled", appointment_at=dup_env.wire_time(dup_t0 + timedelta(hours=2)), reason="later").data["version"] == 4
     assert _dup_ver_state(dup_t0) == ("2", "assigned")
     assert _dup_ver_state(dup_t0.astimezone(TAIPEI)) == ("2", "assigned")
+
+
+def test_g12c_obligation_correction_bidirectional_tamper_corrupt_and_isolation():
+    """PR #632 R9-1: bidirectional M13 correction checks, digest tamper, corrupt shapes, and tenant/case isolation."""
+    from copy import deepcopy
+    from modules.service_cases.domain import IdempotencyReceipt, InboxReceipt, canonical_hash
+    from tests.modules.service_cases.conftest import OTHER_TENANT
+    from tests.modules.service_cases.test_ux5_annual_review import event, receive, register
+
+    d22, d23, d24, d26, d27 = "2026-11-22", "2026-11-23", "2026-11-24", "2026-11-26", "2026-11-27"
+
+    def _query(svc, sup, start: str, end: str, as_of: str):
+        recs = svc.records(sup, "obligation_completion_rate", start, end, "module_data", as_of, None, 0, 100)
+        view_m = index(svc.view(sup, start, end, "module_data", as_of))["obligation_completion_rate"]
+        if not recs["gaps"]:
+            assert view_m["observations"] == recs["total"]
+            assert view_m["denominator"] == str(recs["total"])
+        else:
+            assert view_m["state"] == "unavailable"
+            assert view_m["denominator"] is None
+        return recs, view_m
+
+    # 1. Exact Codex2 minimal repro: emptied corrections list while inbox/idempotency/audit remain
+    e = _make_m13_annual_env()
+    e.clock.advance(300)
+    f = replace(e.fact, due_at=e.NOW, version=4, correction_reason="corrected")
+    register(e.s, f)
+    ev = event(f)
+    resp = receive(e.s, e.caller, ev, "corrected-event", 4)
+    assert resp.status == 200 and resp.data["version"] == 3
+    as_of_dt = e.clock()
+    as_of_utc = as_of_dt.isoformat()
+    as_of_tpe = as_of_dt.astimezone(TAIPEI).isoformat()
+
+    base22, base_v22 = _query(e.analytics, e.sup, d22, d23, as_of_utc)
+    base23, base_v23 = _query(e.analytics, e.sup, d23, d24, as_of_utc)
+    assert (base22["total"], base23["total"]) == (0, 1)
+    assert base22["gaps"] == [] and base23["gaps"] == []
+    assert base_v23["state"] == "complete" and base_v23["denominator"] == "1"
+    assert _query(e.analytics, e.sup, d22, d23, as_of_tpe) == (base22, base_v22)
+    assert _query(e.analytics, e.sup, d23, d24, as_of_tpe) == (base23, base_v23)
+
+    valid_state = deepcopy(e.repo.snapshot())
+
+    # Empty corrections only
+    st_empty = deepcopy(valid_state)
+    st_empty.cases[(e.TENANT, e.case_id)].annual_review.corrections = []
+    e.repo.replace_for_test(st_empty)
+    for as_of in (as_of_utc, as_of_tpe):
+        for a, b in ((d22, d23), (d23, d24)):
+            rec_g, view_g = _query(e.analytics, e.sup, a, b, as_of)
+            assert rec_g["gaps"] and rec_g["total"] == 0
+            assert view_g["state"] == "unavailable" and view_g["denominator"] is None
+    unrel_rec, unrel_view = _query(e.analytics, e.sup, d26, d27, as_of_utc)
+    assert unrel_rec["gaps"] == [] and unrel_rec["total"] == 0 and unrel_view["denominator"] == "0"
+
+    # Also fail closed if idempotency is deleted while inbox remains corrected
+    st_inbox_only = deepcopy(valid_state)
+    st_inbox_only.cases[(e.TENANT, e.case_id)].annual_review.corrections = []
+    st_inbox_only.idempotency = {}
+    e.repo.replace_for_test(st_inbox_only)
+    for a, b in ((d22, d23), (d23, d24)):
+        rec_g, view_g = _query(e.analytics, e.sup, a, b, as_of_utc)
+        assert rec_g["gaps"] and rec_g["total"] == 0
+        assert view_g["state"] == "unavailable" and view_g["denominator"] is None
+
+    # 2. Tampered due_at in corrections back to e.fact.due_at while event/inbox/idempotency stay
+    st_tamper = deepcopy(valid_state)
+    st_tamper.cases[(e.TENANT, e.case_id)].annual_review.corrections = [
+        (ev["event_id"], replace(f, due_at=e.fact.due_at)),
+    ]
+    e.repo.replace_for_test(st_tamper)
+    for a, b in ((d22, d23), (d23, d24)):
+        rec_t, view_t = _query(e.analytics, e.sup, a, b, as_of_utc)
+        assert rec_t["gaps"] and rec_t["total"] == 0
+        assert view_t["state"] == "unavailable" and view_t["denominator"] is None
+
+    # 3. Corrupt structures MUST NOT raise AttributeError / TypeError / ValueError
+    for mutator in (
+        lambda st: setattr(st.cases[(e.TENANT, e.case_id)].annual_review, "corrections", [(ev["event_id"], {})]),
+        lambda st: setattr(st.cases[(e.TENANT, e.case_id)].annual_review, "corrections", "bad"),
+        lambda st: setattr(st.cases[(e.TENANT, e.case_id)].annual_review, "corrections", None),
+        lambda st: setattr(st.cases[(e.TENANT, e.case_id)].annual_review, "corrections", [None]),
+        lambda st: setattr(st.cases[(e.TENANT, e.case_id)], "annual_review", {}),
+    ):
+        st_bad = deepcopy(valid_state)
+        mutator(st_bad)
+        e.repo.replace_for_test(st_bad)
+        for a, b in ((d22, d23), (d23, d24)):
+            rec_b, view_b = _query(e.analytics, e.sup, a, b, as_of_utc)
+            assert rec_b["gaps"] and rec_b["total"] == 0
+            assert view_b["state"] == "unavailable" and view_b["denominator"] is None
+
+    # 4. Legitimate existing / replay / equivalent timezone MUST NOT falsely fail
+    e.repo.replace_for_test(valid_state)
+    assert receive(e.s, e.caller, e.body, "replay-orig", 3).status == 200
+    assert receive(e.s, e.caller, ev, "replay-corr", 4).status == 200
+    existing_ev = event(f)
+    assert receive(e.s, e.caller, existing_ev, "existing-v4", 4).status == 200
+    assert e.repo.snapshot().inbox[(e.TENANT, "M13", "M02", existing_ev["event_id"])].result_code == "existing"
+
+    r22_ok, v22_ok = _query(e.analytics, e.sup, d22, d23, as_of_utc)
+    r23_ok, v23_ok = _query(e.analytics, e.sup, d23, d24, as_of_utc)
+    assert (r22_ok["total"], r23_ok["total"]) == (0, 1)
+    assert r22_ok["gaps"] == [] and r23_ok["gaps"] == []
+    assert v22_ok["denominator"] == "0" and v23_ok["denominator"] == "1"
+
+    # Reordering invariance
+    _reverse_m13_state(e.repo)
+    assert _query(e.analytics, e.sup, d22, d23, as_of_utc) == (r22_ok, v22_ok)
+    assert _query(e.analytics, e.sup, d23, d24, as_of_utc) == (r23_ok, v23_ok)
+
+    # Equivalent timezone (Taipei +08:00 formatted due_at on receive) before and after correction
+    et = _make_m13_annual_env()
+    t0_et = et.NOW
+    assert _query(et.analytics, et.sup, d22, d23, t0_et.isoformat())[0]["total"] == 1
+    assert _query(et.analytics, et.sup, d22, d23, t0_et.astimezone(TAIPEI).isoformat())[0]["total"] == 1
+    et.clock.advance(300)
+    t5_et = et.clock()
+    ft = replace(et.fact, due_at=et.NOW, version=4, correction_reason="tpe-tz")
+    register(et.s, ft)
+    ev_tpe = {
+        "contract_id": ft.contract_id,
+        "obligation_id": ft.obligation_id,
+        "cycle_id": ft.cycle_id,
+        "due_at": ft.due_at.astimezone(TAIPEI).isoformat(),
+        "event_id": str(uuid4()),
+    }
+    assert receive(et.s, et.caller, ev_tpe, "corrected-tpe", 4).status == 200
+    for as_of in (t0_et.isoformat(), t0_et.astimezone(TAIPEI).isoformat()):
+        a22, _ = _query(et.analytics, et.sup, d22, d23, as_of)
+        a23, _ = _query(et.analytics, et.sup, d23, d24, as_of)
+        assert (a22["total"], a23["total"]) == (1, 0) and a22["gaps"] == [] and a23["gaps"] == []
+    for as_of in (t5_et.isoformat(), t5_et.astimezone(TAIPEI).isoformat()):
+        b22, _ = _query(et.analytics, et.sup, d22, d23, as_of)
+        b23, _ = _query(et.analytics, et.sup, d23, d24, as_of)
+        assert (b22["total"], b23["total"]) == (0, 1) and b22["gaps"] == [] and b23["gaps"] == []
+
+    # 5a. Same-tenant other case sharing obligation_id (different cycle_id): isolated in valid & tampered states
+    es = _make_m13_annual_env()
+    f2_orig = replace(es.fact, cycle_id=str(uuid4()), due_at=es.NOW - timedelta(days=2), version=3)
+    register(es.s, f2_orig)
+    case2_id = receive(es.s, es.caller, event(f2_orig), "cycle2-open", 3).data["case_id"]
+    es.clock.advance(300)
+    f2_corr = replace(f2_orig, due_at=es.NOW, version=4, correction_reason="cycle2-corrected")
+    register(es.s, f2_corr)
+    ev2_corr = event(f2_corr)
+    assert receive(es.s, es.caller, ev2_corr, "cycle2-corr", 4).status == 200
+    es_as_of = es.clock().isoformat()
+    c1_rec, c1_view = _query(es.analytics, es.sup, d22, d23, es_as_of)
+    assert c1_rec["gaps"] == [] and c1_rec["total"] == 1 and c1_rec["records"][0]["id"] == es.case_id
+    assert c1_view["state"] == "complete" and c1_view["denominator"] == "1"
+
+    # Emptying case 2's corrections fails case 2 closed (11/23 unavailable) and conservatively guards 11/22
+    # because the unrecorded correction on case 2 applied at 11/23 could have moved its due_at into 11/22,
+    # while unrelated 11/26..11/27 remains unaffected. Also prove case 1 itself passes bidirectional check.
+    from modules.analytics.module_facts import _inspect_annual_review_corrections
+    st_c2_empty = deepcopy(es.repo.snapshot())
+    st_c2_empty.cases[(es.TENANT, case2_id)].annual_review.corrections = []
+    es.repo.replace_for_test(st_c2_empty)
+    assert _inspect_annual_review_corrections(st_c2_empty, es.TENANT, st_c2_empty.cases[(es.TENANT, es.case_id)]) == ([], False, None)
+    assert _inspect_annual_review_corrections(st_c2_empty, es.TENANT, st_c2_empty.cases[(es.TENANT, case2_id)])[0] is None
+    c2_rec_after, c2_view_after = _query(es.analytics, es.sup, d23, d24, es_as_of)
+    assert c2_rec_after["gaps"] and c2_rec_after["total"] == 0 and c2_view_after["state"] == "unavailable"
+    c1_rec_after, c1_view_after = _query(es.analytics, es.sup, d22, d23, es_as_of)
+    assert c1_rec_after["gaps"] and c1_view_after["state"] == "unavailable"
+    c_unrel_after, c_unrel_view_after = _query(es.analytics, es.sup, d26, d27, es_as_of)
+    assert c_unrel_after["gaps"] == [] and c_unrel_after["total"] == 0 and c_unrel_view_after["denominator"] == "0"
+
+    # 5b. Cross-tenant isolation: OTHER_TENANT corrected inbox + idempotency sharing obligation_id/case_id
+    st_other_tenant = deepcopy(valid_state)
+    fake_ev_id = str(uuid4())
+    fake_req = {
+        "contract_id": e.fact.contract_id,
+        "obligation_id": e.fact.obligation_id,
+        "cycle_id": e.fact.cycle_id,
+        "due_at": e.wire_time(e.NOW - timedelta(days=2)),
+        "event_id": fake_ev_id,
+        "source_version": 5,
+    }
+    fake_digest = canonical_hash(fake_req)
+    st_other_tenant.inbox[(OTHER_TENANT, "M13", "M02", fake_ev_id)] = InboxReceipt(
+        OTHER_TENANT, "M13", "M02", fake_ev_id, "contract.annual_review_due",
+        fake_digest, e.fact.obligation_id, 5, "applied", "corrected", as_of_dt,
+    )
+    st_other_tenant.idempotency[(OTHER_TENANT, str(uuid4()), "receive_annual_review_due", "other-t-corr")] = IdempotencyReceipt(
+        OTHER_TENANT, str(uuid4()), "receive_annual_review_due", "other-t-corr",
+        fake_digest, 200,
+        {
+            "case_id": e.case_id, "event_id": fake_ev_id,
+            "obligation_id": e.fact.obligation_id, "cycle_id": e.fact.cycle_id,
+            "source_version": 5, "initial_due_at": e.wire_time(e.fact.due_at), "version": 5,
+        },
+        None, as_of_dt,
+    )
+    e.repo.replace_for_test(st_other_tenant)
+    assert _query(e.analytics, e.sup, d22, d23, as_of_utc) == (base22, base_v22)
+    assert _query(e.analytics, e.sup, d23, d24, as_of_utc) == (base23, base_v23)
+
+
+def test_g12b_fcr_reopen_history_fallback_fail_closed_reorder_and_tenant_isolation():
+    """PR #632 R9-2: FCR preserves reopened across missing SLA reopened event, fails closed on missing history, reorder/tenant isolated."""
+    from copy import deepcopy
+    from modules.service_cases.domain import AuditEvent, IdempotencyReceipt, SlaEvent
+    from tests.modules.service_cases.conftest import (
+        NOTICE_EVIDENCE,
+        OTHER_TENANT,
+        REOPEN_EVIDENCE,
+        create_case,
+        log_outbound_notice,
+    )
+
+    env = _make_m13_annual_env()
+    s, agent, svc, sup, clock, NOW = env.s, env.agent, env.analytics, env.sup, env.clock, env.NOW
+    d23, d24 = "2026-11-23", "2026-11-24"
+    t0 = NOW
+    t5 = NOW + timedelta(seconds=300)
+    t10 = NOW + timedelta(seconds=600)
+
+    rr_id = create_case(s, agent, "rr-fcr-001", category="contract").data["id"]
+    v_rr = log_outbound_notice(env.m13, agent, rr_id, 1, "rr-fcr-first")
+    s.resolve_service_case(agent, rr_id, {
+        "resolution_code": "fixed", "resolution_summary": "首次解決",
+        "customer_notice_evidence_id": NOTICE_EVIDENCE,
+    }, expected_version=v_rr, idempotency_key="rr-fcr-res-001")
+    clock.advance(300)
+    s.reopen_service_case(agent, rr_id, {"reason_code": "same_problem"}, expected_version=3, idempotency_key="rr-fcr-reopen-001")
+    clock.advance(300)
+    v_rr2 = log_outbound_notice(env.m13, agent, rr_id, 4, "rr-fcr-second", asset=REOPEN_EVIDENCE)
+    s.resolve_service_case(agent, rr_id, {
+        "resolution_code": "fixed", "resolution_summary": "再次解決",
+        "customer_notice_evidence_id": REOPEN_EVIDENCE,
+    }, expected_version=v_rr2, idempotency_key="rr-fcr-res-002")
+
+    def _fcr(at_dt):
+        recs = svc.records(sup, "first_contact_resolution_rate", d23, d24, "module_data", at_dt.isoformat(), None, 0, 100)
+        view_m = index(svc.view(sup, d23, d24, "module_data", at_dt.isoformat()))["first_contact_resolution_rate"]
+        return recs, view_m
+
+    def _rr_outcome(recs):
+        return next(r for r in recs["records"] if r["id"] == rr_id)["outcome"]
+
+    full_snapshot = deepcopy(env.repo.snapshot())
+
+    # Full history baseline
+    for at_dt, exp_out, exp_num in (
+        (t0, "first_contact_resolved", "1"),
+        (t5, "reopened", "0"),
+        (t10, "reopened", "0"),
+    ):
+        recs, view_m = _fcr(at_dt)
+        assert recs["gaps"] == [] and _rr_outcome(recs) == exp_out
+        assert (view_m["state"], view_m["numerator"], view_m["denominator"]) == ("complete", exp_num, "1")
+
+    # 1. Exact Codex2 repro: delete ONLY action == "reopened" sla_events for rr_id
+    st_no_sla = deepcopy(full_snapshot)
+    st_no_sla.sla_events = {
+        k: v for k, v in st_no_sla.sla_events.items()
+        if not (v.case_id == rr_id and v.action == "reopened")
+    }
+    env.repo.replace_for_test(st_no_sla)
+    for at_dt, exp_out, exp_num in (
+        (t0, "first_contact_resolved", "1"),
+        (t5, "reopened", "0"),
+        (t10, "reopened", "0"),
+    ):
+        for tz_dt in (at_dt, at_dt.astimezone(TAIPEI)):
+            recs, view_m = _fcr(tz_dt)
+            assert recs["gaps"] == [] and _rr_outcome(recs) == exp_out
+            assert (view_m["state"], view_m["numerator"], view_m["denominator"]) == ("complete", exp_num, "1")
+
+    # Reorder invariance on both missing-SLA snapshot and full snapshot
+    before_no_sla = tuple(_fcr(at_dt) for at_dt in (t0, t5, t10))
+    _reverse_m13_state(env.repo)
+    assert tuple(_fcr(at_dt) for at_dt in (t0, t5, t10)) == before_no_sla
+
+    env.repo.replace_for_test(full_snapshot)
+    before_full = tuple(_fcr(at_dt) for at_dt in (t0, t5, t10))
+    _reverse_m13_state(env.repo)
+    assert tuple(_fcr(at_dt) for at_dt in (t0, t5, t10)) == before_full
+
+    # 2a. Audit-only reopen recovery (delete SLA reopened + idempotency reopen)
+    st_audit_only = deepcopy(full_snapshot)
+    st_audit_only.sla_events = {
+        k: v for k, v in st_audit_only.sla_events.items()
+        if not (v.case_id == rr_id and v.action == "reopened")
+    }
+    st_audit_only.idempotency = {
+        k: v for k, v in st_audit_only.idempotency.items()
+        if not (v.operation == "reopen_service_case" and v.response_value.get("id") == rr_id)
+    }
+    env.repo.replace_for_test(st_audit_only)
+    for at_dt, exp_out, exp_num in (
+        (t0, "first_contact_resolved", "1"),
+        (t5, "reopened", "0"),
+        (t10, "reopened", "0"),
+    ):
+        recs, view_m = _fcr(at_dt)
+        assert recs["gaps"] == [] and _rr_outcome(recs) == exp_out
+        assert (view_m["state"], view_m["numerator"], view_m["denominator"]) == ("complete", exp_num, "1")
+
+    # 2b. Receipt-only reopen recovery (delete SLA reopened + audit reopen)
+    st_receipt_only = deepcopy(full_snapshot)
+    st_receipt_only.sla_events = {
+        k: v for k, v in st_receipt_only.sla_events.items()
+        if not (v.case_id == rr_id and v.action == "reopened")
+    }
+    st_receipt_only.audit_events = [
+        ev for ev in st_receipt_only.audit_events
+        if not (ev.aggregate_id == rr_id and ev.action in {"m13.reopen_service_case", "reopen_service_case"})
+    ]
+    env.repo.replace_for_test(st_receipt_only)
+    for at_dt, exp_out, exp_num in (
+        (t0, "first_contact_resolved", "1"),
+        (t5, "reopened", "0"),
+        (t10, "reopened", "0"),
+    ):
+        recs, view_m = _fcr(at_dt)
+        assert recs["gaps"] == [] and _rr_outcome(recs) == exp_out
+        assert (view_m["state"], view_m["numerator"], view_m["denominator"]) == ("complete", exp_num, "1")
+
+    # 3. Insufficient reopen history (delete SLA reopened + audit reopen + idempotency reopen) -> fail closed
+    st_no_reopen_proof = deepcopy(full_snapshot)
+    st_no_reopen_proof.sla_events = {
+        k: v for k, v in st_no_reopen_proof.sla_events.items()
+        if not (v.case_id == rr_id and v.action == "reopened")
+    }
+    st_no_reopen_proof.audit_events = [
+        ev for ev in st_no_reopen_proof.audit_events
+        if not (ev.aggregate_id == rr_id and ev.action in {"m13.reopen_service_case", "reopen_service_case"})
+    ]
+    st_no_reopen_proof.idempotency = {
+        k: v for k, v in st_no_reopen_proof.idempotency.items()
+        if not (v.operation == "reopen_service_case" and v.response_value.get("id") == rr_id)
+    }
+    env.repo.replace_for_test(st_no_reopen_proof)
+    for at_dt in (t0, t5):
+        recs, view_m = _fcr(at_dt)
+        assert recs["gaps"] and recs["total"] == 0
+        assert view_m["state"] == "unavailable" and view_m["numerator"] is None and view_m["denominator"] is None
+    recs_10, view_10 = _fcr(t10)
+    assert recs_10["gaps"] == [] and _rr_outcome(recs_10) == "reopened"
+    assert (view_10["state"], view_10["numerator"], view_10["denominator"]) == ("complete", "0", "1")
+
+    # 3b. Also drop 1st resolution (leaving only 1 resolution + round_id != None) -> MUST fail closed with gap
+    st_single_res = deepcopy(st_no_reopen_proof)
+    st_single_res.case_resolutions = {
+        k: v for k, v in st_single_res.case_resolutions.items()
+        if not (v.case_id == rr_id and v.resolved_at == t0)
+    }
+    st_single_res.sla_events = {
+        k: v for k, v in st_single_res.sla_events.items()
+        if not (v.case_id == rr_id and v.action in {"met", "breached"} and v.occurred_at == t0)
+    }
+    st_single_res.outbox = {
+        k: v for k, v in st_single_res.outbox.items()
+        if not (v.aggregate_id == rr_id and v.event_type == "support.case_resolved" and v.aggregate_version == 3)
+    }
+    st_single_res.audit_events = [
+        ev for ev in st_single_res.audit_events
+        if not (ev.aggregate_id == rr_id and ev.action == "m13.resolve_service_case" and ev.aggregate_version == 3)
+    ]
+    st_single_res.idempotency = {
+        k: v for k, v in st_single_res.idempotency.items()
+        if not (v.operation == "resolve_service_case" and v.response_value.get("id") == rr_id and v.response_value.get("version") == 3)
+    }
+    env.repo.replace_for_test(st_single_res)
+    recs_sr_round, view_sr_round = _fcr(t10)
+    # With post-reopen round_id interaction still present, case remains reopened (never first_contact_resolved)
+    assert recs_sr_round["gaps"] == [] and _rr_outcome(recs_sr_round) == "reopened"
+    assert (view_sr_round["state"], view_sr_round["numerator"], view_sr_round["denominator"]) == ("complete", "0", "1")
+
+    # Dropping post-reopen round_id artifacts too leaves only 1 resolution + round_id != None -> MUST fail closed with gap
+    st_single_res_no_round = deepcopy(st_single_res)
+    st_single_res_no_round.interactions = {
+        k: v for k, v in st_single_res_no_round.interactions.items()
+        if not (v.case_id == rr_id and v.round_id)
+    }
+    st_single_res_no_round.response_dispatches = {
+        k: v for k, v in st_single_res_no_round.response_dispatches.items()
+        if not (v.case_id == rr_id and v.round_id)
+    }
+    env.repo.replace_for_test(st_single_res_no_round)
+    recs_sr, view_sr = _fcr(t10)
+    assert recs_sr["gaps"] and recs_sr["total"] == 0
+    assert view_sr["state"] == "unavailable" and view_sr["numerator"] is None and view_sr["denominator"] is None
+
+    # 4. Cross-tenant isolation: clean first-contact-resolved case unaffected by OTHER_TENANT reopen artifacts
+    env_clean = _make_m13_annual_env()
+    env_clean.clock.value = NOW
+    clean_id = create_case(env_clean.s, env_clean.agent, "clean-fcr-001", category="contract").data["id"]
+    v_clean = log_outbound_notice(env_clean.m13, env_clean.agent, clean_id, 1, "clean-fcr-notice")
+    env_clean.s.resolve_service_case(env_clean.agent, clean_id, {
+        "resolution_code": "fixed", "resolution_summary": "一次解決",
+        "customer_notice_evidence_id": NOTICE_EVIDENCE,
+    }, expected_version=v_clean, idempotency_key="clean-fcr-res-001")
+    st_x = deepcopy(env_clean.repo.snapshot())
+    x_sla_id = str(uuid4())
+    st_x.sla_events[(OTHER_TENANT, x_sla_id)] = SlaEvent(
+        id=x_sla_id, tenant_id=OTHER_TENANT, case_id=clean_id, action="reopened",
+        occurred_at=t0, actor_id=str(uuid4()), reason_code="other_tenant_reopen",
+    )
+    st_x.audit_events.append(AuditEvent(
+        id=str(uuid4()), tenant_id=OTHER_TENANT, actor_id=str(uuid4()), purpose="operations",
+        action="m13.reopen_service_case", aggregate_type="service_case", aggregate_id=clean_id,
+        aggregate_version=4, correlation_id=str(uuid4()), result="succeeded", reason_code=None, recorded_at=t0,
+    ))
+    other_actor = str(uuid4())
+    st_x.idempotency[(OTHER_TENANT, other_actor, "reopen_service_case", "other-reopen-key")] = IdempotencyReceipt(
+        OTHER_TENANT, other_actor, "reopen_service_case", "other-reopen-key",
+        "0" * 64, 200,
+        {"id": clean_id, "tenant_id": OTHER_TENANT, "version": 4, "state": "reopened", "updated_at": env_clean.wire_time(t0)},
+        None, t0,
+    )
+    env_clean.repo.replace_for_test(st_x)
+    env_clean.clock.value = t10
+    c_recs = env_clean.analytics.records(env_clean.sup, "first_contact_resolution_rate", d23, d24, "module_data", t10.isoformat(), None, 0, 100)
+    c_view = index(env_clean.analytics.view(env_clean.sup, d23, d24, "module_data", t10.isoformat()))["first_contact_resolution_rate"]
+    assert c_recs["gaps"] == [] and c_recs["total"] == 1
+    assert next(r for r in c_recs["records"] if r["id"] == clean_id)["outcome"] == "first_contact_resolved"
+    assert (c_view["state"], c_view["numerator"], c_view["denominator"]) == ("complete", "1", "1")
