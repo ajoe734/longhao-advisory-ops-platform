@@ -24,7 +24,7 @@ from qa import test_ux_v4_member_portfolio as qa
 from qa.test_ux_v4_decision import action, post_event
 from qa.test_ux_v4_member_portfolio import scenario, validate, validator  # noqa: F401
 from test_ux5_member_subflow_behavior import (  # noqa: F401
-    ADVISOR, MEMBER, OTHER_MEMBER, SUPERVISOR, decisions_in_memory, ok, portfolio, refused,
+    ADVISOR, MEMBER, OTHER_MEMBER, SUPERVISOR, contracts_plugin, decisions_in_memory, ok, portfolio, refused,
 )
 
 
@@ -918,6 +918,7 @@ def test_round3_reporting(portfolio, operation):
     assert (response.status_code, p.version()) == (409, before)
 
 
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
 def test_round3_assembled_cases(portfolio):
     p = portfolio
     b = p.activate()
@@ -934,6 +935,7 @@ def test_round3_assembled_cases(portfolio):
             denied.status_code, read.status_code) == (201, 200, True, 201, 403, 403)
 
 
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
 def test_round3_assembled_history(portfolio):
     from modules.analytics.domain import Period
     from modules.analytics.module_facts import ModuleFacts

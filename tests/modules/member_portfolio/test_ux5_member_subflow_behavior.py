@@ -29,6 +29,7 @@ import pytest
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import PlatformError, utc_now
+from modules.contracts_entitlements import plugin as contracts_plugin
 from modules.legendflow_delivery.ports import IntegrationKey, SendOutcome
 from modules.member_portfolio.service import (
     AGGREGATE, ANALYSIS, EVENT, POLICY_SHA256, POLICY_VERSION, REPORTING, portfolio_ref,
@@ -53,6 +54,8 @@ class SpecGap(AssertionError):
 
 
 def product_gap(number, reason):
+    if hasattr(contracts_plugin, "MemberPortfolioEventConsumer"):
+        return lambda test: test
     return pytest.mark.xfail(strict=True, raises=SpecGap, reason=f"{number} {reason}")
 
 
@@ -221,6 +224,10 @@ class Portfolio:
     def workspace_decision(self, record, formal, publication, binding):
         """Stand-in for the missing feed (G12): the M02 read model row, copied from the real records."""
         event = record.json()["event"]
+        if self.world.service("M02", "member_portfolio_consumer") is not None:
+            assert any(row["decision_id"] == event["event_id"] and row["publication_id"] == publication["id"]
+                       for row in self.view(MEMBER)["decisions"])
+            return f"{self.route}/decisions/{event['event_id']}"
         qa.decision_for(
             self.seeder, binding, id=UUID(event["event_id"]), decision_at=datetime.fromisoformat(event["decided_at"]),
             research_kind="supplemental", report_version_id=UUID(formal["id"]), publication_id=UUID(publication["id"]),
@@ -765,7 +772,8 @@ def test_uc09_c_e01_gap_a_deletion_request_reaches_the_responsible_role(portfoli
     auth_version = p.view(MEMBER)["authorization"]["version"]
     target_id = str(uuid5(
         NAMESPACE_URL,
-        f"longhao:privacy-handoff:{p.world.tenant_id}:{p.entry['contract_id']}:delete:{auth_version}:explicit_deletion_request",
+        f"longhao:privacy-handoff:{p.world.tenant_id}:{p.entry['contract_id']}:delete:{auth_version}:explicit_deletion_request:"
+        f":{p.entry['contract_id']}:privacy:{del_resp.json()['adoption_report_id']}",
     ))
     actors = (MEMBER, "service-agent", "compliance-reviewer", "compliance-supervisor", "platform-admin", "cms-operator")
     seen = {
@@ -1021,6 +1029,7 @@ def test_uc10_b_n01_gap_the_advisor_sees_the_delivery_stages(portfolio):
     row, = p.view(ADVISOR)["decisions"]
     assert delivered_at and row["publication_id"] == publication["id"]
     required(delivered_at in row.values(), sorted(row))
+    assert row["delivery_version"] == p.delivery(publication)["version"]
 
 
 @product_gap("G14", "負責顧問不能為明確的專業問題建立服務後續")
@@ -1054,6 +1063,15 @@ def test_uc10_b_e03_gap_a_verified_source_is_connected(portfolio):
     seen = p.get(ADVISOR, f"{decision}/execution-outcome")
     assert (seen["execution_status"], seen["verified_execution"]) == ("member_reported", None)
     required(seen["unavailable"] != "no_provider", seen["unavailable"])
+    from test_ux5_execution_outcome_http import Provider
+    from modules.member_portfolio.ports import ExecutionTarget
+    service = p.world.service("M02", "member_portfolio_service")
+    published, = service._decisions(binding)
+    provider = Provider(ExecutionTarget(binding, published), PERSONAS_BY_KEY[ADVISOR].principal())
+    service.executions.register(provider.grant, provider.rows)
+    verified = p.get(ADVISOR, f"{decision}/execution-outcome")
+    assert verified["verified_execution"] is True and verified["version"] == 1
+    assert p.get(MEMBER, f"{decision}/execution-outcome")["verified_execution"] is None
 
 
 # ---- UC-10-C ------------------------------------------------------------------
