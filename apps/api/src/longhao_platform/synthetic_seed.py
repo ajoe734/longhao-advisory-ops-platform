@@ -172,6 +172,7 @@ def onboard_customer(s: Seeder, config: dict[str, Any], member: str, display_nam
     out["application_id"] = application
     if salesperson:
         out.update(_follow_up(s, customer, salesperson))
+        s.now = datetime.now(timezone.utc)
 
     # customer signs the contract package (M02 signing session + provider callback)
     esign = _consent(s, customer, "electronic_signing", "electronic signing consent")
@@ -321,7 +322,7 @@ def _follow_up(s: Seeder, customer: str, salesperson: str) -> dict[str, Any]:
     notes = s.asset(f"meeting notes {customer}", content=f"synthetic meeting notes {customer}", customer_id=customer)
     reply = s.asset(f"customer reply {customer}", content=f"synthetic customer reply {customer}", customer_id=customer)
     activity = s.call(salesperson, "POST", f"/crm/opportunities/{opportunity.body['id']}/activities", {
-        "activity_type": "meeting", "occurred_at": iso(s.now - timedelta(hours=2)),
+        "activity_type": "meeting", "occurred_at": iso(datetime.now(timezone.utc)),
         "customer_response_evidence_id": reply.asset_id, "activity_evidence_asset_id": notes.asset_id,
         "needs_summary": "客戶想訂閱年度研究服務，詢問報告頻率與通知方式", "next_action": "協助完成申辦",
         "next_action_due_at": iso(s.now + timedelta(days=1)), "outcome": "proposal_requested",
