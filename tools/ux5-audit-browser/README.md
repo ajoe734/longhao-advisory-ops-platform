@@ -21,11 +21,24 @@
 
 ## 首列驗證紀錄
 
-基底為 2aa55ba752d3b5556ba1d18e12085ed6202bbf41。PR #647 首輪 a7c75ab9909522d14a002756c61e67c1860e22ab 的 [run 52044428363](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52044428363) 僅試跑兩筆母體。即使該輪成功也不能認列完整 A-E01。
+基底為 2aa55ba752d3b5556ba1d18e12085ed6202bbf41。PR #647 首輪 a7c75ab9909522d14a002756c61e67c1860e22ab 的 [run 52044428363](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52044428363) 僅試跑兩筆母體。該輪兩瀏覽器各三寬均回 AUDIT_POPULATION_INSUFFICIENT，不能認列 A-E01。
 
 |觸發情境|固定版依據與修正|重現及驗證|待驗|
 |---|---|---|---|
 |抽樣筆數不足掩蓋缺失類型|apps/api/src/modules/audit/population.py 的 verify_population 先於 select 檢查 failed。bd19e643 的 SuccessOnlyWorld 只改上游可見事件，沿用 run.serve，透過 Plan.tsx 的「要求補足母體」與 PopulationBasisPanel 讀回缺口|f3bcfa4f 的 test_cross_run_and_command_mutations 拒絕以 AUDIT_POPULATION_INSUFFICIENT 替代 OUTCOME_GAP、刪除缺失類型或改動缺口 ID|三寬度各需 alert、狀態及歷程原圖，後續補足再封存仍須核對歷程|
 |換掉計畫或核定內容仍通過|746fc6ae 的 Receipt.setUp 後替換 checks[1].plan_id 與 writes[1].body，verify 仍接受。00d0ca03 起核對 audit-world.json、來源、操作者與實際請求|7e48eb18 起 test_cross_run_and_command_mutations 對兩項分別驗證拒絕，另查跨輪與版本|仍需代管原件與獨審，離線測試使用合成收據|
 
-在本目錄執行 `node --check audit.mjs`、`node --test test_audit.mjs`、`python3 -B -m unittest -v test_receipt`。從代管原件根目錄執行 `python3 -B /path/to/tool/tools/ux5-audit-browser/run_audit.py --verify CHANNEL RUN_ID-ATTEMPT TOOL_SHA RECEIPT_SHA256`。CHANNEL 為 chrome 或 msedge，完整工具 SHA 和收據摘要分別取自同輪 checkout 與 Collect 日誌。此階段僅驗首列，尚未交審。
+在本目錄執行 `node --check audit.mjs`、`node --test test_audit.mjs`、`python3 -B -m unittest -v test_receipt`。從代管原件根目錄執行 `python3 -B /path/to/tool/tools/ux5-audit-browser/run_audit.py --verify CHANNEL RUN_ID-ATTEMPT TOOL_SHA RECEIPT_SHA256`。CHANNEL 為 chrome 或 msedge，完整工具 SHA 和收據摘要分別取自同輪 checkout 與 Collect 日誌。完整矩陣尚待代管執行及獨審。
+
+## 十二列開發與回歸紀錄
+
+首輪 attempt 1 的 Chrome 原件 17952066608 與 Edge 原件 17951523431 下載後核對產品、工具、三寬度及 console.txt。兩份 receipt.json 的 SHA256 依序為 `209f48e49604d577cebfcdff1cce60ae25664a8fa6c689ea071468983ba3235d` 和 `1b73537070d9956849cf779736668c68ca36d744d4f8d3192579b9bcb9ad9890`。以下新增行為均未由該輪驗證。
+
+|項目|固定版依據及工具位置|本機驗證與仍需核對事項|
+|---|---|---|
+|A 與 S20.1|Plan.tsx 的 PopulationBasisPanel 及 amendments 表單。audit.mjs 的 audit 先重讀 409 後的計畫，補足來源並封存，再從版本 7 建立獨立變更版|bfa902bf 的 verify_gap 檢查補足後的原缺口 ID、版本、三種來源與鎖樣。變更版與舊版均需實機核對|
+|B 與 S20.2|SourceSelection、Workbench 及 CommandAttempts。fieldwork 限制來源、主管授權後再讀，底稿實際提交後只丟棄回應，以原鍵、版本和內容重送。closeCase 另以三件原件建立有結論底稿|test_replay 對 URL、鍵、版本與請求內容逐一換值，test_audit.mjs 保留失敗請求。需核對授權前無事件、授權後的選取項目及回執畫面|
+|C 與 S20.3|service._review、_delivery、_finding 及 FindingExtension。fieldwork 檢查缺運作證明拒絕結案、退回及展延。closeCase 使用合成內部附件、提交後產生的同主體事件、正式報告、董事會送收件與再發|947b2ec0 起核對 409 和具體畫面文字。verify_scenario 比對同輪儲存的計畫、複查人、報告、不同附件及再發關聯。只登錄合成回執，沒有對外傳送|
+|收據與失敗|run_audit.py 的 results 將每寬度四條操作流程對應到 rows 十二筆。每筆 evidence 引用同輪原圖，checks 保留分步結果與實際寫入。assertion 指斷言不符，tool 指工具例外，均須人工定位|5f96f2f7 的 test_matrix 拒絕缺列、重複列及刪除斷言，並區分前列成功、當列失敗及下游缺資料。test_invalid 拒絕換 SHA、改摘要及超出畫面。代管工作失敗時仍須從原件回看第一個失敗與失敗截圖|
+
+在 5f96f2f7da83ba5480fb1644012154c4f86a3094 上述本機語法檢查、Node 2 項、Python 7 項與 `git diff --check 2aa55ba7 HEAD` 均退出 0。離線測試使用合成收據，未跑產品伺服器、瀏覽器或 PG。公開庫檢查在原工作樹因既有未追蹤 apps/admin/node_modules 絕對連結退出 1。無產品 API、資料庫結構或正式設定變更。最終工具 SHA、代管結果及逐張獨審需以後續同版紀錄為準。
