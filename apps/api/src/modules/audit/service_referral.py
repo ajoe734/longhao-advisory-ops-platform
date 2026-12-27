@@ -260,8 +260,11 @@ class M13ServiceCaseQueryAdapter:
         if not isinstance(data, dict) or not isinstance(data.get("context"), dict):
             raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
         raw_tenant = data.get("tenant_id")
-        if raw_tenant is not None and raw_tenant != str(actor.tenant_id):
-            raise PlatformError(403, "AUDIT_TENANT_MISMATCH")
+        if raw_tenant is not None:
+            if not isinstance(raw_tenant, str):
+                raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+            if raw_tenant != str(actor.tenant_id):
+                raise PlatformError(403, "AUDIT_TENANT_MISMATCH")
         return data
 
     def list_case_events(
@@ -280,28 +283,42 @@ class M13ServiceCaseQueryAdapter:
         if not isinstance(events, list):
             raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
         seen_ordinals: dict[tuple[str, str, str, str | None], int] = {}
+        seen_events: dict[str, tuple[Any, ...]] = {}
+        non_eligible_ids: set[str] = set()
         results: list[ServiceReferralSourceEvent] = []
         for row in events:
             if not isinstance(row, dict):
                 raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-            action = row.get("action")
-            if action not in ELIGIBLE_ACTIONS:
+            raw_action = row.get("action")
+            if not isinstance(raw_action, str) or not raw_action.strip():
+                raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+            raw_event_id = row.get("id")
+            if raw_action not in ELIGIBLE_ACTIONS:
+                if raw_event_id is not None:
+                    non_eligible_ids.add(
+                        str(_require_uuid(raw_event_id, status=502, code="AUDIT_SERVICE_SOURCE_INVALID"))
+                    )
                 continue
+            action = raw_action
             occurred_at = row.get("occurred_at")
-            actor_id = str(row.get("actor_id") or "")
+            raw_actor_id = row.get("actor_id")
+            if raw_actor_id is not None and not isinstance(raw_actor_id, str):
+                raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+            actor_id = raw_actor_id or ""
             raw_queue = row.get("target_queue")
             if raw_queue is not None and not isinstance(raw_queue, str):
                 raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-            _normalize_timestamp(occurred_at, status=502, code="AUDIT_SERVICE_SOURCE_INVALID")
-            sig = (action, occurred_at, actor_id, raw_queue)
-            ordinal = seen_ordinals.get(sig, 0)
-            seen_ordinals[sig] = ordinal + 1
+            normalized_occurred_at = _normalize_timestamp(
+                occurred_at, status=502, code="AUDIT_SERVICE_SOURCE_INVALID",
+            )
 
-            raw_event_id = row.get("id")
             if raw_event_id is not None:
                 source_event_id = str(_require_uuid(raw_event_id, status=502, code="AUDIT_SERVICE_SOURCE_INVALID"))
                 origin = "m13_event_id"
             else:
+                sig = (action, occurred_at, actor_id, raw_queue)
+                ordinal = seen_ordinals.get(sig, 0)
+                seen_ordinals[sig] = ordinal + 1
                 source_event_id = derive_m13_event_id(
                     actor.tenant_id, case_id, action, occurred_at, actor_id, sig[3], ordinal,
                 )
@@ -315,10 +332,9 @@ class M13ServiceCaseQueryAdapter:
             else:
                 event_case_version = None
 
-            raw_restricted = row.get("restricted", False)
-            if not isinstance(raw_restricted, bool):
+            if "restricted" not in row or not isinstance(row["restricted"], bool):
                 raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-            restricted = raw_restricted
+            restricted = row["restricted"]
             if restricted:
                 # Never expose reason_code, evidence_asset_ids or target_queue for restricted matters.
                 reason_code = None
@@ -331,7 +347,7 @@ class M13ServiceCaseQueryAdapter:
                     status=502,
                     code="AUDIT_SERVICE_SOURCE_INVALID",
                 )
-                target_queue = sig[3]
+                target_queue = raw_queue
                 # Never copy case-level handoff_context_asset_id onto individual SlaEvent rows;
                 # M13 overwrites it on every escalation and only returns it to the assigned specialist.
                 if "evidence_asset_ids" in row and row["evidence_asset_ids"] is not None:
@@ -348,7 +364,7 @@ class M13ServiceCaseQueryAdapter:
                 else:
                     evidence_asset_ids = ()
 
-            results.append(ServiceReferralSourceEvent(
+            event = ServiceReferralSourceEvent(
                 case_id=str(case_id),
                 case_version=event_case_version,
                 source_event_id=source_event_id,
@@ -360,7 +376,27 @@ class M13ServiceCaseQueryAdapter:
                 target_queue=target_queue,
                 source_event_id_origin=origin,
                 observed_case_version=observed_case_version,
-            ))
+            )
+            immutable_key = (
+                event.case_id,
+                event.case_version,
+                event.source_event_id,
+                event.source_event_id_origin,
+                event.action,
+                event.reason_code,
+                normalized_occurred_at,
+                event.evidence_asset_ids,
+                event.restricted,
+                None if event.restricted else event.target_queue,
+            )
+            if source_event_id in seen_events:
+                if seen_events[source_event_id] != immutable_key:
+                    raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+                continue
+            seen_events[source_event_id] = immutable_key
+            results.append(event)
+        if seen_events.keys() & non_eligible_ids:
+            raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
         return tuple(results)
 
     def get_source_event(
@@ -442,7 +478,11 @@ def _normalize_timestamp(value: object, *, status: int = 422, code: str = "AUDIT
         raise PlatformError(status, code) from error
     if parsed.tzinfo is None:
         raise PlatformError(status, code)
-    return wire_time(parsed.astimezone(UTC))
+    try:
+        utc_value = parsed.astimezone(UTC)
+    except (OverflowError, ValueError) as error:
+        raise PlatformError(status, code) from error
+    return wire_time(utc_value)
 
 
 def _normalize_source_event(
@@ -466,9 +506,9 @@ def _normalize_source_event(
         raise PlatformError(source_error_status, source_error_code)
     if record.case_version is not None and observed < record.case_version:
         raise PlatformError(source_error_status, source_error_code)
-    if record.source_event_id_origin not in SOURCE_EVENT_ID_ORIGINS:
+    if not isinstance(record.source_event_id_origin, str) or record.source_event_id_origin not in SOURCE_EVENT_ID_ORIGINS:
         raise PlatformError(source_error_status, source_error_code)
-    if record.action not in ELIGIBLE_ACTIONS:
+    if not isinstance(record.action, str) or record.action not in ELIGIBLE_ACTIONS:
         raise PlatformError(source_error_status, source_error_code)
     occurred_at = _normalize_timestamp(record.occurred_at, status=source_error_status, code=source_error_code)
     if not isinstance(record.restricted, bool):
@@ -497,6 +537,8 @@ def _normalize_source_event(
             dup_code = "AUDIT_DUPLICATE_REFERENCE" if source_error_status == 422 else source_error_code
             raise PlatformError(source_error_status, dup_code)
         evidence_ids = normalized_assets
+        if record.target_queue is not None and not isinstance(record.target_queue, str):
+            raise PlatformError(source_error_status, source_error_code)
 
     # Fingerprint covers immutable event facts only — excludes query-time observed_case_version.
     fingerprint_facts = {
@@ -565,9 +607,9 @@ def _sanitize_candidate(
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
     if record.case_version is not None and observed < record.case_version:
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-    if record.source_event_id_origin not in SOURCE_EVENT_ID_ORIGINS:
+    if not isinstance(record.source_event_id_origin, str) or record.source_event_id_origin not in SOURCE_EVENT_ID_ORIGINS:
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-    if record.action not in ELIGIBLE_ACTIONS:
+    if not isinstance(record.action, str) or record.action not in ELIGIBLE_ACTIONS:
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
     if not isinstance(record.restricted, bool):
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
@@ -609,6 +651,37 @@ def _sanitize_candidate(
         "target_queue": target_queue,
         "visibility": "restricted_neutral" if restricted else "standard",
     }
+
+
+def _candidate_immutable_key(candidate: dict[str, Any]) -> tuple[Any, ...]:
+    restricted = bool(candidate["restricted"])
+    return (
+        candidate["case_id"],
+        candidate["case_version"],
+        candidate["source_event_id"],
+        candidate["source_event_id_origin"],
+        candidate["action"],
+        candidate["reason_code"],
+        candidate["occurred_at"],
+        tuple(candidate["evidence_asset_ids"]),
+        restricted,
+        None if restricted else candidate["target_queue"],
+    )
+
+
+def _dedup_candidates(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: dict[str, tuple[Any, ...]] = {}
+    deduped: list[dict[str, Any]] = []
+    for candidate in candidates:
+        event_id = candidate["source_event_id"]
+        key = _candidate_immutable_key(candidate)
+        if event_id in seen:
+            if seen[event_id] != key:
+                raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+            continue
+        seen[event_id] = key
+        deduped.append(candidate)
+    return deduped
 
 
 def _finding_status_from_plan(plan: dict[str, Any], finding: dict[str, Any]) -> dict[str, Any]:
@@ -1324,7 +1397,7 @@ class ServiceReferralService:
         case_id: UUID | str | None = None,
     ) -> dict[str, Any]:
         _require_auditor(actor)
-        if state is not None and state not in REFERRAL_STATES:
+        if state is not None and (not isinstance(state, str) or state not in REFERRAL_STATES):
             raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         case_filter = str(_require_uuid(case_id)) if case_id is not None else None
         items = [
@@ -1385,7 +1458,9 @@ class ServiceReferralService:
             events = self.source.list_case_events(actor, case_uuid, correlation_id=corr)
             if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
                 raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-            candidates = [_sanitize_candidate(item, expected_case_id=case_uuid) for item in events]
+            candidates = _dedup_candidates(
+                [_sanitize_candidate(item, expected_case_id=case_uuid) for item in events]
+            )
         except Exception as error:
             if not _is_source_unavailable(error):
                 raise

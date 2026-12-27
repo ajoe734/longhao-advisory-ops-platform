@@ -46,7 +46,7 @@
 | `reason_code` | `context.events[].reason_code`（`restricted=True` 時為 `None`） | 已有 | `restricted=True` 時強制遮罩為 `None` |
 | `occurred_at` | `context.events[].occurred_at` | 已有 | 正規化為 UTC RFC3339 |
 | `evidence_asset_ids` | 1. `SlaEvent.to_api()`（`domain.py:548-557`）省略 `evidence_asset_ids`；2. **`escalate_service_case`（`service.py:1172-1178`）建立 `SlaEvent(...)` 時未寫入 `evidence_asset_ids=[context_asset_id]`**；3. `service.py:1164` 每次轉交會覆寫 `case.escalation_evidence_asset_id`，且 `service.py:595` 僅將它回傳給該案指定專責處理者 | **缺口（雙重）**：單改 `SlaEvent.to_api()` **無法**提供轉交佐證 | 本卡一律讀事件級 `row["evidence_asset_ids"]`（現行回 `[]`），絕不錯配案件層 `handoff_context_asset_id` |
-| `restricted` | `context.events[].restricted` | 已有 | 為 `true` 時強制中性狀態，來源、決策與歷程均採允許欄位白名單投影 |
+| `restricted` | `context.events[].restricted`（`domain.py:552` 固定輸出之必要布林欄位） | 已有（必要欄位） | 缺漏或非 `bool` 一律視為 `502 AUDIT_SERVICE_SOURCE_INVALID`（查詢回 `pending_verification`／`candidates=null`、收件 `502` 零寫入，不得當成非受限或顯示理由）；為 `true` 時強制中性狀態，來源、決策與歷程均採允許欄位白名單投影 |
 | `internal_auditor` 唯讀權限 | `_CASE_READERS = _SERVICE_STAFF \| _SPECIALISTS`（`service.py:83`） | **缺少**：裸 `internal_auditor` 呼叫被拒（`403 forbidden`） | `M13ServiceCaseQueryAdapter` 不補權，忠實回拋 `403 AUDIT_SERVICE_SOURCE_FORBIDDEN`；待 M13 新增限定目的之內稽唯讀埠或 RBAC 核准 |
 
 ### 待 M13 負責人後續修改的確切檔案（本卡未改）
@@ -81,7 +81,7 @@
 - **不建立第二套**改善、展延、獨立複查或結案命令；`linked_finding` 一律透過 `AuditService.read_plan` 即時讀回原 UC-20-C 缺失狀態。
 - 未獲指派查看該計畫的同租戶 `internal_auditor` 只看到 `finding_status: {"visibility": "not_assigned_to_plan", "finding_state": None, "policy_status": "TBD"}`，隱藏 `linked_plan_id`、`linked_finding_id` 與 `materiality_rationale`。
 - `source.restricted == true` 時，所有回應、`read_referral`、`list_referrals`、`list_referrals_for_finding`、`inspect_case_referrals` 與重播均採白名單投影：`decision` 僅含 `outcome`/`decided_by`/`decided_at`/`policy_status`（有計畫權限者另含 `plan_id`/`finding_id`），`history` 僅含 `event`/`at`/`actor_id`/`state`/`policy_status`（有計畫權限者另含 `plan_id`/`finding_id`），絕不輸出 `rejection_reason`、`materiality_rationale` 或調查內容。
-- 來源故障（`TimeoutError`、`OSError`、`DependencyUnavailableError`、`500`/`502`/`503`/`504`、retryable `429`）以及來源無效資料與投影階段之 `502 AUDIT_SERVICE_SOURCE_INVALID`（涵蓋 `list_case_events` 驗證與 `_sanitize_candidate` 投影）在 `inspect_case_referrals` 一律回 `source_status="pending_verification"`、`candidates=null`、`no_finding_confirmed=false`、`error_code="AUDIT_SERVICE_SOURCE_INVALID"`（來源資料無效時 `retryable=false`）並保留既有轉介、零寫入；`403`/`404` 權限與不存在錯誤**絕不吞掉**。
+- 來源故障（`TimeoutError`、`OSError`、`DependencyUnavailableError`、`500`/`502`/`503`/`504`、retryable `429`）以及來源無效資料與投影階段之 `502 AUDIT_SERVICE_SOURCE_INVALID`（涵蓋 `list_case_events` 驗證、同批重複 `source_event_id` 不可變內容衝突拒絕與完全相同去重、必要 `restricted` 旗標缺漏或非 `bool`、非字串／無效之 `action`／`source_event_id_origin`／`actor_id`／`target_queue`／`tenant_id` 型別、`occurred_at` 轉換 UTC 越界，以及 `_sanitize_candidate` 與 `_dedup_candidates` 投影；合法非目標動作如 `started`／`met`／`breached` 仍略過，但顯式 ID 若與目標事件碰撞則拒絕）在 `inspect_case_referrals` 一律回 `source_status="pending_verification"`、`candidates=null`、`no_finding_confirmed=false`、`error_code="AUDIT_SERVICE_SOURCE_INVALID"`（來源資料無效時 `retryable=false`）並保留既有轉介、零寫入；`receive_referral` 回 `502` 且零寫入；`403`/`404` 權限與不存在錯誤**絕不吞掉**。
 
 ## 4. 待接線的 HTTP、OpenAPI 與 RBAC 檔案
 

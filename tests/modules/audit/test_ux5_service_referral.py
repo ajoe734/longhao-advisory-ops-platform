@@ -2437,3 +2437,492 @@ def test_inspect_treats_invalid_source_data_and_projection_502_as_pending_withou
         assert (raised.value.status, raised.value.code) == (err.status, err.code)
 
     assert plan.store_snapshot() == before
+
+
+# ---- 15. Round 4 regressions for Codex2 Round 3 review findings ------------
+
+
+def test_duplicate_source_event_id_in_batch_rejects_conflicts_and_deduplicates_exact_matches():
+    cid = str(uuid4())
+    valid_ev = _source_event(cid, source_event_id=str(uuid4()), reason_code="existing_valid_event")
+    plan = ReferralPlan(ControlledSourcePort([valid_ev]))
+    existing_ref = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=valid_ev.source_event_id,
+        idempotency_key="dup-batch-exist-1",
+    ).response["referral"]
+    before = plan.store_snapshot()
+
+    class _Stub:
+        def __init__(self, events):
+            self._events = events
+
+        def get_service_case(self, _ctx, case_id, *, correlation_id=None):
+            return type("Resp", (), {
+                "data": {
+                    "id": case_id,
+                    "tenant_id": str(DUAL_ROLE_LEAD.tenant_id),
+                    "version": 3,
+                    "context": {"events": self._events},
+                },
+            })()
+
+    def _base_row(event_id: str | None = None) -> dict:
+        return {
+            "id": event_id or str(uuid4()),
+            "action": "escalated",
+            "occurred_at": "2026-12-27T08:05:00Z",
+            "actor_id": str(DUAL_ROLE_LEAD.actor_id),
+            "restricted": False,
+            "reason_code": "synthetic",
+            "target_queue": "compliance",
+        }
+
+    # Conflicting duplicate explicit event IDs through M13ServiceCaseQueryAdapter.
+    conflict_builders = [
+        ("reason_diff", lambda r: [r, dict(r, reason_code="different")]),
+        ("reason_diff_reverse", lambda r: [dict(r, reason_code="different"), r]),
+        ("restricted_diff", lambda r: [r, dict(r, restricted=True)]),
+        ("restricted_diff_reverse", lambda r: [dict(r, restricted=True), r]),
+        ("action_diff", lambda r: [r, dict(r, action="reopened")]),
+        ("occurred_at_diff", lambda r: [r, dict(r, occurred_at="2026-12-27T08:06:00Z")]),
+        ("case_version_none_vs_2", lambda r: [r, dict(r, case_version=2)]),
+        ("case_version_2_vs_3", lambda r: [dict(r, case_version=2), dict(r, case_version=3)]),
+        ("evidence_diff", lambda r: [r, dict(r, evidence_asset_ids=[str(uuid4())])]),
+        ("target_queue_diff", lambda r: [r, dict(r, target_queue="fraud")]),
+        ("uuid_case_collision", lambda r: [r, dict(r, id=r["id"].upper(), reason_code="different")]),
+        (
+            "non_eligible_id_collision",
+            lambda r: [
+                {
+                    "id": r["id"],
+                    "action": "started",
+                    "occurred_at": "2026-12-27T08:00:00Z",
+                    "actor_id": str(DUAL_ROLE_LEAD.actor_id),
+                    "restricted": False,
+                    "reason_code": "case_opened",
+                },
+                r,
+            ],
+        ),
+    ]
+    for label, builder in conflict_builders:
+        row = _base_row()
+        eid = row["id"]
+        plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub(builder(row)))
+        res = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert res["source_status"] == "pending_verification", label
+        assert res["no_finding_confirmed"] is False, label
+        assert res["candidates"] is None, label
+        assert res["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID", label
+        assert res["retryable"] is False, label
+        assert [item["id"] for item in res["referrals"]] == [existing_ref["id"]], label
+        if "restricted_diff" in label:
+            assert "synthetic" not in str(res), label
+        with pytest.raises(PlatformError) as recv_err:
+            plan.referrals.receive_referral(
+                DUAL_ROLE_LEAD,
+                case_id=cid,
+                source_event_id=eid,
+                idempotency_key=f"dup-conf-{uuid4().hex[:8]}",
+            )
+        assert (recv_err.value.status, recv_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), label
+    assert plan.store_snapshot() == before
+
+    # Direct ServiceReferralSourcePort duplicate conflict & exact dedup.
+    ev1 = _source_event(cid, source_event_id=str(uuid4()), reason_code="synthetic")
+    for dup_events in (
+        [ev1, replace(ev1, reason_code="different")],
+        [ev1, replace(ev1, restricted=True)],
+    ):
+        plan.referrals.source = ControlledSourcePort(dup_events)
+        res = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert res["source_status"] == "pending_verification"
+        assert res["no_finding_confirmed"] is False
+        assert res["candidates"] is None
+        assert res["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID"
+        assert res["retryable"] is False
+        assert [item["id"] for item in res["referrals"]] == [existing_ref["id"]]
+
+    plan.referrals.source = ControlledSourcePort([ev1, ev1])
+    ok_direct = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert ok_direct["source_status"] == "available"
+    assert len(ok_direct["candidates"]) == 1
+    assert ok_direct["candidates"][0]["source_event_id"] == ev1.source_event_id
+    assert plan.store_snapshot() == before
+
+    # Exact identical duplicate rows through adapter deduplicate cleanly and can be received.
+    row_exact = _base_row()
+    plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub([row_exact, dict(row_exact)]))
+    insp_exact = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp_exact["source_status"] == "available"
+    assert len(insp_exact["candidates"]) == 1
+    assert insp_exact["candidates"][0]["source_event_id"] == row_exact["id"]
+    assert insp_exact["candidates"][0]["reason_code"] == "synthetic"
+    recv_exact = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=row_exact["id"],
+        idempotency_key="dup-exact-recv-1",
+    )
+    assert recv_exact.replayed is False
+    assert recv_exact.version == 1
+    assert recv_exact.response["referral"]["source"]["reason_code"] == "synthetic"
+    recv_exact_rep = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=row_exact["id"],
+        idempotency_key="dup-exact-recv-1",
+    )
+    assert recv_exact_rep.replayed is True
+
+    # Equivalent UTC timestamp representation deduplicates to a single UTC Z candidate.
+    eid_utc = str(uuid4())
+    row_utc = _base_row(eid_utc)
+    plan.referrals.source = M13ServiceCaseQueryAdapter(
+        _Stub([row_utc, dict(row_utc, occurred_at="2026-12-27T16:05:00+08:00")])
+    )
+    insp_utc = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp_utc["source_status"] == "available"
+    assert len(insp_utc["candidates"]) == 1
+    assert insp_utc["candidates"][0]["occurred_at"] == "2026-12-27T08:05:00Z"
+
+    # Duplicate identical restricted rows deduplicate and stay neutral.
+    eid_restr = str(uuid4())
+    row_restr = dict(_base_row(eid_restr), restricted=True, reason_code="restricted_dup_secret")
+    plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub([row_restr, dict(row_restr)]))
+    insp_restr = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp_restr["source_status"] == "available"
+    assert len(insp_restr["candidates"]) == 1
+    assert insp_restr["candidates"][0]["restricted"] is True
+    assert insp_restr["candidates"][0]["reason_code"] is None
+    assert "restricted_dup_secret" not in str(insp_restr)
+    assert "synthetic" not in str(insp_restr["candidates"])
+    recv_restr = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=eid_restr,
+        idempotency_key="dup-restr-recv-1",
+    )
+    assert recv_restr.version == 1
+    assert recv_restr.response["referral"]["visibility"] == "restricted_neutral"
+    assert "restricted_dup_secret" not in str(recv_restr.response)
+
+    # Derived shim regression: two rows without "id" remain 2 distinct candidates (ordinal 0 and 1).
+    shim_row = {k: v for k, v in _base_row().items() if k != "id"}
+    plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub([shim_row, dict(shim_row)]))
+    insp_shim = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp_shim["source_status"] == "available"
+    assert len(insp_shim["candidates"]) == 2
+    assert len({c["source_event_id"] for c in insp_shim["candidates"]}) == 2
+    assert all(c["source_event_id_origin"] == "derived_query_shim" for c in insp_shim["candidates"])
+
+
+def test_missing_restricted_flag_is_pending_and_rejected_while_explicit_bools_succeed():
+    cid = str(uuid4())
+    valid_ev = _source_event(cid, source_event_id=str(uuid4()), reason_code="existing_valid_event")
+    plan = ReferralPlan(ControlledSourcePort([valid_ev]))
+    existing_ref = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=valid_ev.source_event_id,
+        idempotency_key="restr-flag-exist-1",
+    ).response["referral"]
+    before = plan.store_snapshot()
+
+    class _Stub:
+        def __init__(self, events):
+            self._events = events
+
+        def get_service_case(self, _ctx, case_id, *, correlation_id=None):
+            return type("Resp", (), {
+                "data": {
+                    "id": case_id,
+                    "tenant_id": str(DUAL_ROLE_LEAD.tenant_id),
+                    "version": 3,
+                    "context": {"events": self._events},
+                },
+            })()
+
+    def _row(event_id: str) -> dict:
+        return {
+            "id": event_id,
+            "action": "escalated",
+            "occurred_at": "2026-12-27T08:05:00Z",
+            "actor_id": str(DUAL_ROLE_LEAD.actor_id),
+            "restricted": False,
+            "reason_code": "synthetic",
+            "target_queue": "compliance",
+        }
+
+    # Exact Codex2 probe: missing "restricted" key, plus explicit None.
+    for label, row in (
+        ("missing", {k: v for k, v in _row(str(uuid4())).items() if k != "restricted"}),
+        ("none", dict(_row(str(uuid4())), restricted=None)),
+    ):
+        plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub([row]))
+        res = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert res["source_status"] == "pending_verification", label
+        assert res["no_finding_confirmed"] is False, label
+        assert res["candidates"] is None, label
+        assert res["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID", label
+        assert res["retryable"] is False, label
+        assert [item["id"] for item in res["referrals"]] == [existing_ref["id"]], label
+        assert "synthetic" not in str(res), label
+        with pytest.raises(PlatformError) as recv_err:
+            plan.referrals.receive_referral(
+                DUAL_ROLE_LEAD,
+                case_id=cid,
+                source_event_id=row["id"],
+                idempotency_key=f"restr-miss-{uuid4().hex[:8]}",
+            )
+        assert (recv_err.value.status, recv_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), label
+    assert plan.store_snapshot() == before
+
+    # Explicit restricted=False positive case.
+    eid_false = str(uuid4())
+    plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub([dict(_row(eid_false), restricted=False)]))
+    insp_false = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp_false["source_status"] == "available"
+    assert insp_false["candidates"][0]["restricted"] is False
+    assert insp_false["candidates"][0]["reason_code"] == "synthetic"
+    recv_false = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=eid_false,
+        idempotency_key="restr-explicit-f1",
+    )
+    assert recv_false.version == 1
+    assert recv_false.response["referral"]["source"]["reason_code"] == "synthetic"
+
+    # Explicit restricted=True positive case.
+    eid_true = str(uuid4())
+    plan.referrals.source = M13ServiceCaseQueryAdapter(
+        _Stub([dict(_row(eid_true), restricted=True, reason_code="restricted_explicit_secret")])
+    )
+    insp_true = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp_true["source_status"] == "available"
+    assert insp_true["candidates"][0]["restricted"] is True
+    assert insp_true["candidates"][0]["reason_code"] is None
+    assert "restricted_explicit_secret" not in str(insp_true)
+    assert "synthetic" not in str(insp_true["candidates"])
+    recv_true = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=eid_true,
+        idempotency_key="restr-explicit-t1",
+    )
+    assert recv_true.version == 1
+    assert recv_true.response["referral"]["visibility"] == "restricted_neutral"
+    assert "restricted_explicit_secret" not in str(recv_true.response)
+
+
+def test_invalid_action_origin_types_and_utc_overflow_handled_at_source_boundaries():
+    cid = str(uuid4())
+    valid_ev = _source_event(cid, source_event_id=str(uuid4()), reason_code="existing_valid_event")
+    plan = ReferralPlan(ControlledSourcePort([valid_ev]))
+    existing_ref = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=valid_ev.source_event_id,
+        idempotency_key="boundary-exist-01",
+    ).response["referral"]
+    before = plan.store_snapshot()
+
+    class _Stub:
+        def __init__(self, data: dict):
+            self._data = data
+
+        def get_service_case(self, _ctx, _cid, *, correlation_id=None):
+            return type("Resp", (), {"data": self._data})()
+
+    def _row(event_id: str | None = None, **overrides) -> dict:
+        base = {
+            "id": event_id or str(uuid4()),
+            "action": "escalated",
+            "occurred_at": "2026-12-27T08:05:00Z",
+            "actor_id": str(DUAL_ROLE_LEAD.actor_id),
+            "restricted": False,
+            "reason_code": "synthetic",
+            "target_queue": "compliance",
+        }
+        base.update(overrides)
+        return base
+
+    def _data(events: list[dict], *, tenant_id=None) -> dict:
+        return {
+            "id": cid,
+            "tenant_id": str(DUAL_ROLE_LEAD.tenant_id) if tenant_id is None else tenant_id,
+            "version": 3,
+            "context": {"events": events},
+        }
+
+    # Adapter boundary invalid action / actor_id / target_queue / tenant_id / UTC overflow cases.
+    missing_action_row = _row()
+    missing_action_row.pop("action")
+    adapter_cases = [
+        ("action_list", _data([_row(action=[])])),
+        ("action_dict", _data([_row(action={})])),
+        ("action_null", _data([_row(action=None)])),
+        ("action_missing", _data([missing_action_row])),
+        ("action_empty", _data([_row(action="")])),
+        ("action_blank", _data([_row(action="   ")])),
+        ("action_int", _data([_row(action=123)])),
+        ("action_bool", _data([_row(action=True)])),
+        ("occurred_at_min_overflow", _data([_row(occurred_at="0001-01-01T00:00:00+08:00")])),
+        ("occurred_at_max_overflow", _data([_row(occurred_at="9999-12-31T23:59:59-08:00")])),
+        ("actor_id_list", _data([_row(actor_id=[])])),
+        ("actor_id_int", _data([_row(actor_id=123)])),
+        ("target_queue_list", _data([_row(target_queue=[])])),
+        ("tenant_id_list", _data([], tenant_id=[])),
+    ]
+    for label, payload in adapter_cases:
+        plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub(payload))
+        res = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert res["source_status"] == "pending_verification", label
+        assert res["no_finding_confirmed"] is False, label
+        assert res["candidates"] is None, label
+        assert res["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID", label
+        assert res["retryable"] is False, label
+        assert [item["id"] for item in res["referrals"]] == [existing_ref["id"]], label
+        with pytest.raises(PlatformError) as recv_err:
+            plan.referrals.receive_referral(
+                DUAL_ROLE_LEAD,
+                case_id=cid,
+                source_event_id=str(uuid4()),
+                idempotency_key=f"bad-adp-{uuid4().hex[:8]}",
+            )
+        assert (recv_err.value.status, recv_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), label
+    assert plan.store_snapshot() == before
+
+    # Direct source port boundary invalid action / source_event_id_origin / UTC overflow / restricted / target_queue.
+    direct_cases = [
+        ("action_list", _source_event(cid, action=[])),  # type: ignore[arg-type]
+        ("action_dict", _source_event(cid, action={})),  # type: ignore[arg-type]
+        ("action_null", _source_event(cid, action=None)),  # type: ignore[arg-type]
+        ("action_int", _source_event(cid, action=123)),  # type: ignore[arg-type]
+        ("origin_list", _source_event(cid, source_event_id_origin=[])),  # type: ignore[arg-type]
+        ("origin_dict", _source_event(cid, source_event_id_origin={})),  # type: ignore[arg-type]
+        ("origin_null", _source_event(cid, source_event_id_origin=None)),  # type: ignore[arg-type]
+        ("occurred_at_min_overflow", _source_event(cid, occurred_at="0001-01-01T00:00:00+08:00")),
+        ("occurred_at_max_overflow", _source_event(cid, occurred_at="9999-12-31T23:59:59-08:00")),
+        ("restricted_none", _source_event(cid, restricted=None)),  # type: ignore[arg-type]
+        ("target_queue_list", replace(_source_event(cid), target_queue=[])),  # type: ignore[arg-type]
+    ]
+    for label, bad_rec in direct_cases:
+        plan.referrals.source = ControlledSourcePort([bad_rec])
+        res = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert res["source_status"] == "pending_verification", label
+        assert res["no_finding_confirmed"] is False, label
+        assert res["candidates"] is None, label
+        assert res["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID", label
+        assert res["retryable"] is False, label
+        assert [item["id"] for item in res["referrals"]] == [existing_ref["id"]], label
+        with pytest.raises(PlatformError) as recv_err:
+            plan.referrals.receive_referral(
+                DUAL_ROLE_LEAD,
+                case_id=cid,
+                source_event_id=bad_rec.source_event_id,
+                idempotency_key=f"bad-dir-{uuid4().hex[:8]}",
+            )
+        assert (recv_err.value.status, recv_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), label
+    assert plan.store_snapshot() == before
+
+    # Direct bus claimed source UTC overflow -> 422 AUDIT_INVALID_REQUEST, zero writes.
+    claim_eid = uuid4()
+    with pytest.raises(PlatformError) as claim_err:
+        plan.referrals.bus.execute(
+            Command(
+                f"m14.{RECEIVE}",
+                "audit_service_referral",
+                referral_id_for(DUAL_ROLE_LEAD.tenant_id, claim_eid),
+                0,
+                "bad-claim-utc-01",
+                {
+                    "case_id": cid,
+                    "source_event_id": str(claim_eid),
+                    "source": {
+                        "case_id": cid,
+                        "case_version": 2,
+                        "source_event_id": str(claim_eid),
+                        "source_event_id_origin": "m13_event_id",
+                        "action": "escalated",
+                        "reason_code": "synthetic",
+                        "occurred_at": "0001-01-01T00:00:00+08:00",
+                        "evidence_asset_ids": [],
+                        "restricted": False,
+                    },
+                },
+            ),
+            DUAL_ROLE_LEAD,
+        )
+    assert (claim_err.value.status, claim_err.value.code) == (422, "AUDIT_INVALID_REQUEST")
+    assert plan.store_snapshot() == before
+
+    # Valid non-target actions are still skipped cleanly.
+    non_target_rows = [
+        _row(action="started", reason_code="case_opened"),
+        _row(action="met", reason_code="resolved_for_customer"),
+        _row(action="breached", reason_code="sla_breached"),
+    ]
+    plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub(_data(non_target_rows)))
+    insp_skip = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp_skip["source_status"] == "available"
+    assert insp_skip["candidates"] == []
+    assert insp_skip["no_finding_confirmed"] is False
+    with pytest.raises(PlatformError) as not_found_err:
+        plan.referrals.receive_referral(
+            DUAL_ROLE_LEAD,
+            case_id=cid,
+            source_event_id=non_target_rows[0]["id"],
+            idempotency_key="skip-non-target-1",
+        )
+    assert (not_found_err.value.status, not_found_err.value.code) == (404, "AUDIT_SERVICE_REFERRAL_SOURCE_NOT_FOUND")
+
+    target_row = _row()
+    plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub(_data([non_target_rows[0], target_row])))
+    insp_mix = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp_mix["source_status"] == "available"
+    assert len(insp_mix["candidates"]) == 1
+    assert insp_mix["candidates"][0]["source_event_id"] == target_row["id"]
+    recv_mix = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=target_row["id"],
+        idempotency_key="skip-mix-target-1",
+    )
+    assert recv_mix.version == 1
+
+    # 403 / 404 still propagate through both adapter and direct source port.
+    class _ErrStub:
+        def __init__(self, exc: BaseException):
+            self._exc = exc
+
+        def get_service_case(self, _ctx, _cid, *, correlation_id=None):
+            raise self._exc
+
+    for exc, expected in (
+        (ForbiddenError("forbidden"), (403, "AUDIT_SERVICE_SOURCE_FORBIDDEN")),
+        (NotFoundError("not found"), (404, "AUDIT_SERVICE_REFERRAL_SOURCE_NOT_FOUND")),
+    ):
+        plan.referrals.source = M13ServiceCaseQueryAdapter(_ErrStub(exc))
+        with pytest.raises(PlatformError) as raised:
+            plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert (raised.value.status, raised.value.code) == expected
+
+    plan.referrals.source = M13ServiceCaseQueryAdapter(_Stub(_data([], tenant_id=str(uuid4()))))
+    with pytest.raises(PlatformError) as mismatch:
+        plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert (mismatch.value.status, mismatch.value.code) == (403, "AUDIT_TENANT_MISMATCH")
+
+    for err in (
+        PlatformError(403, "AUDIT_SERVICE_SOURCE_FORBIDDEN"),
+        PlatformError(404, "AUDIT_SERVICE_REFERRAL_SOURCE_NOT_FOUND"),
+    ):
+        ctrl = ControlledSourcePort([])
+        ctrl.error = err
+        plan.referrals.source = ctrl
+        with pytest.raises(PlatformError) as raised:
+            plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert (raised.value.status, raised.value.code) == (err.status, err.code)
