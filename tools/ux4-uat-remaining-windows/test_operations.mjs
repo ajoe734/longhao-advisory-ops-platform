@@ -620,7 +620,7 @@ test("X5 requires the stale review 412 and the workbench notice, before checking
       records: { draft: "draft" },
       routeHandler(event, { route, target }) {
         if (event === "visit") {
-          if (route === "/reviews/draft") return { ...response(path, { version: 1 }), text: "draft 退回 發布範圍待整合驗證" };
+          if (route === "/reviews/draft") return { ...response(path, { version: 1 }), text: "draft 已記錄 v1 的退回修訂。 發布範圍待整合驗證，此版可編修及覆核。" };
           if (route === "/report-versions/v2/sign") return response("/api/v1/report-versions/v2", { allowed_actions: [] });
           if (route === "/publications") return response("/api/v1/publications", { items: published ? [{ report_version_id: "v2" }] : [] });
           if (route === "/deliveries") return response("/api/v1/deliveries", { items: [] });
@@ -639,7 +639,8 @@ test("X5 requires the stale review 412 and the workbench notice, before checking
         }, "POST", ++reviews === 1 ? 201 : status);
         assert.fail("unexpected X5 action");
       },
-      cellText: (sel, text) => sel.startsWith("section.research-workbench > p[role='status']") ? notice : text,
+      cellText: (sel, text) => sel.startsWith("section.research-workbench > p[role='status']") ? notice :
+        sel.startsWith("text:") && text.includes(sel.slice(5)) ? sel.slice(5) : text,
       control(loc, sel) {
         loc.setInputFiles = async () => {};
         loc.check = async () => {};
@@ -715,6 +716,7 @@ test("forms waits for the matching response before choosing controls and correct
         assert.fail("unexpected forms action");
       },
       cellText(sel, text) {
+        if (sel.includes("退款試算結果")) return "退款 100 TWD · 可退餘額 1200 TWD";
         if (sel.includes("preceding-contract-error")) return "原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。";
         if (sel.includes("[role='alert']")) return reason;
         if (sel.startsWith("form.panel") && sel.endsWith(">>section p")) return "模型選擇已確認 · " + displayed;
@@ -1266,13 +1268,13 @@ function peopleRecoveryFixture({ late = true, hrFirst = false, mutate = () => {}
         if (role === "hr-supervisor" && late) emit("compliance-supervisor", result, '"7"', "GET", true);
         selected = role === "hr-supervisor" && hrFirst ? "signer" : "other";
         if (selected === "signer") emit(fixture.hrRole, result, fixture.hrEtag);
-        return { text: "人員資格與權限 " + (role === "hr-supervisor" && fixture.approved ? "已核准" : "待覆核") };
+        return { text: "人員資格與權限 " + (role === "hr-supervisor" && fixture.approved ? "個人交易申報・已核准・合成時間" : "待覆核") };
       }
       if (info.target === "role:button:核准") {
         assert.equal(role, "compliance-supervisor");
         assert.equal(++writes, 1);
         emit(role, decision, '"2"', "POST");
-        return { text: "人員資格與權限 已核准" };
+        return { text: "人員資格與權限 個人交易申報・已核准・合成時間" };
       }
     },
   });

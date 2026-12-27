@@ -96,6 +96,10 @@ def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
 
 def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
     labels = {
+        "F09_sales_plan_visible": "1200.00 TWD／月",
+        "F10_visible": str(original_ids.get("application_id")),
+        "uc19_trade_submitted": "個人交易申報・待覆核・",
+        "x10_funnel_v1": "v1",
         "x5_draft_visible": str(original_ids.get("review_case_id")),
         "x5_v1_returned_visible": "退回",
         "x5_scope_pending_visible": "發布範圍待整合驗證",
@@ -106,11 +110,13 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "forms_f15_visible": "依原發票試算退款",
     }
     exact = {
+        **ro.EXACT_DOM_FIELDS,
+        "uc18_sha_visible": str(original_ids.get("revision_sha256")),
         "x5_stale_review_412_visible": "版次已更新，請重新核對後送出。",
         "forms_format_input_kept": "bad-contract",
         "forms_cross_field_input_kept": "100",
     }
-    if chk in labels:
+    if chk in labels and chk not in exact:
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {labels[chk]}", "actual": labels[chk]}
     if chk in exact:
         return {"check": chk, "kind": "dom", "passed": True, "expected": exact[chk], "actual": exact[chk]}
@@ -159,7 +165,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         needle = {"uc18_returned_state": "退回補正", "uc18_v2_submitted": "待法遵覆核"}[chk]
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": needle}
     if item_id == "UC-19.recovered" and chk in ("uc19_independent_approved", "uc19_hr_sees_approved"):
-        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 已核准", "actual": "已核准"}
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 個人交易申報・已核准・", "actual": "個人交易申報・已核准・2026"}
     if item_id == "UC-20.normal" and chk == "uc20_evidence_pack_sha":
         pack_sha = str(original_ids["evidence_pack_sha256"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"證據包 {pack_sha}"}
@@ -639,6 +645,26 @@ class RemainingReceiptTests(unittest.TestCase):
                         seq[index - 1], seq[index] = seq[index], seq[index - 1]
                         validate(bad)
 
+    def test_labels_other_records_and_numeric_prefixes_cannot_prove_results(self) -> None:
+        for iid, check, impostor in [
+            ("UC-15.entry", "uc15_contract_operator_reads_effective", "ineffective"),
+            ("UC-16.normal", "uc16_approved_state", "未已核准，待送出"),
+            ("UC-19.recovered", "uc19_hr_sees_approved", "職權定期複核・已核准・2026"),
+            ("UC-18.return", "uc18_v2_submitted", "最新版 v20 · 待法遵覆核 · 目前可用版 無"),
+            ("X5", "x5_v1_returned_visible", "退回修訂"),
+            ("X10", "x10_funnel_v1", "v10"),
+            ("F09", "F09_sales_plan_visible", "11200.00 TWD／月"),
+            ("F10", "F10_error_preserved", "原契約 ID（僅升級填寫）"),
+            ("forms", "forms_corrected_preview_receipt", "不退款 100 TWD"),
+        ]:
+            images = {}
+            item = _make_item(iid, images, None)
+            row = next(a for a in item["assertions"] if a["check"] == check)
+            for expected in [row["expected"], impostor]:
+                with self.subTest(iid=iid, expected=expected), self.assertRaises(ValueError):
+                    row.update(expected=expected, actual=impostor)
+                    ro._validate_item(item, {iid}, images, None, {})
+
     def test_x5_and_forms_require_real_visible_values_and_ordered_previews(self) -> None:
         for iid in ("X5", "forms"):
             images = {}
@@ -816,7 +842,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("all_marketing", lambda it: [r.__setitem__("role", "marketing") for r in it["http_responses"]], "unexpected/unapproved 4xx|role=finance-operator"),
             ("swapped_roles", lambda it: (it["http_responses"][1].__setitem__("role", "contract-operator"), it["http_responses"][2].__setitem__("role", "finance-operator")), "unexpected/unapproved 4xx|role=finance-operator"),
             ("missing_contract_id_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "uc15_contract_link_visible").update(expected="0", actual="0"), "must verify"),
-            ("missing_effective_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "uc15_contract_operator_reads_effective").update(expected="0", actual="0"), "must verify"),
+            ("missing_effective_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "uc15_contract_operator_reads_effective").update(expected="0", actual="0"), "must equal"),
         ]:
             with self.subTest(case=f"uc15_entry_{label}"):
                 imgs: dict[str, str] = {}

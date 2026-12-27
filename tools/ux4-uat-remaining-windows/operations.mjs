@@ -450,7 +450,7 @@ export function verifyX1MultiRecipientDeliveries(samePub, expectedPublicationId,
       return { outcome: "failed", recipientCount: recipients.size, reason: `missing or duplicate delivery id: ${String(r?.id)}` };
     }
     deliveryIds.add(r.id);
-    const accId = r?.acceptance_id ?? r?.provider_acceptance_id ?? r?.id;
+    const accId = r?.acceptance_id ?? r?.provider_acceptance_id;
     if (!accId || acceptanceIds.has(accId)) {
       return { outcome: "failed", recipientCount: recipients.size, reason: `missing or duplicate acceptance id: ${String(accId)}` };
     }
@@ -884,10 +884,16 @@ async function textEq(ctx, label, locator, expected) {
   same(ctx, label, normalizeText(await locator.innerText()), normalizeText(expected), "dom");
 }
 
+function containsField(actual, value) {
+  const left = /^[A-Za-z0-9]/.test(value) ? "(?<![A-Za-z0-9_.-])" : "";
+  const right = /[A-Za-z0-9]$/.test(value) ? "(?![A-Za-z0-9_.-])" : "";
+  return new RegExp(left + escapeRegExp(value) + right).test(actual);
+}
+
 async function textIncludes(ctx, label, locator, needle) {
   await locator.waitFor({ state: "visible" });
   const actual = normalizeText(await locator.innerText());
-  ctx.check(label, actual.includes(normalizeText(needle)), `includes ${needle}`, actual, "dom");
+  ctx.check(label, containsField(actual, normalizeText(needle)), `includes ${needle}`, actual, "dom");
 }
 
 function matchAuthPath(pathOrRegex, method = "GET") {
@@ -928,7 +934,7 @@ async function waitTextInMain(ctx, label, needle, timeout = 15000) {
   await target.waitFor({ state: "visible", timeout });
   const actual = normalizeText(await target.innerText());
   const expectedNeedle = normalizeText(needle);
-  ctx.check(label, actual.includes(expectedNeedle), `includes ${needle}`, actual, "dom");
+  ctx.check(label, containsField(actual, expectedNeedle), `includes ${needle}`, actual, "dom");
 }
 
 async function textVersionToken(ctx, label, locator, token) {
@@ -994,7 +1000,7 @@ async function waitNotLoading(page, timeout = 12000) {
 }
 
 async function readDlValue(container, labelText) {
-  const dt = container.locator("dt").filter({ hasText: labelText }).first();
+  const dt = container.locator("dt").filter({ hasText: new RegExp(`^${escapeRegExp(labelText)}$`) });
   await dt.waitFor({ state: "visible" });
   return normalizeText(await dt.locator("xpath=following-sibling::dd[1]").innerText());
 }
@@ -2094,10 +2100,15 @@ async function runScreen(ctx) {
       const plansData = await observeJson(ctx, "/api/v1/subscriptions/plans", () => ctx.visit("sales", "/applications"));
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "F09_sales_plan_visible", ctx.page.locator("#main"), "1200");
+      await textIncludes(ctx, "F09_sales_plan_visible", ctx.page.locator("#main"), "1200.00 TWD／月");
       await textIncludes(ctx, "F09_sales_queue_denied", ctx.page.locator("#main"), "無權限");
-      const activePlans = (plansData?.items || []);
-      same(ctx, "F09_no_disabled_plan_shown", activePlans.every(p => p.enabled !== false && p.active !== false), true, "data");
+      const activePlan = plansData.items.find(p => p.plan_id === "model_signal");
+      assert.equal(activePlan.available, true);
+      assert.equal(activePlan.customer_display_allowed, true);
+      assert.equal(activePlan.service_activation_allowed, true);
+      assert.equal(activePlan.fixed_price.currency, "TWD");
+      assert.equal(Number(activePlan.fixed_price.amount), 1200);
+      same(ctx, "F09_sales_cannot_order", await ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).count(), 0, "dom");
       await ctx.visit("member-a", "/applications");
       await waitNotLoading(ctx.page);
       const pickBtn = ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first();
@@ -2130,7 +2141,7 @@ async function runScreen(ctx) {
         async () => { await waitApiPostWithEtag(ctx, "/api/v1/subscriptions/applications",
           () => ctx.page.getByRole("button", { name: "建立申辦" }).click(), 422); }, null, 200, "POST");
       ctx.interact("click", "送出格式錯誤原契約 ID");
-      await textIncludes(ctx, "F10_error_preserved", ctx.page.locator("#preceding-contract-error[role='alert']"), "原契約 ID 請填寫有效的 UUID");
+      await textEq(ctx, "F10_error_preserved", ctx.page.locator("#preceding-contract-error[role='alert']"), "原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。");
       same(ctx, "F10_input_kept", await preceding.inputValue(), "bad-contract", "dom");
 
       // Fix preceding contract, submit valid application, then withdraw it
@@ -2156,7 +2167,7 @@ async function runScreen(ctx) {
       );
       ctx.interact("click", "放棄本次申辦");
       await waitNotLoading(ctx.page);
-      await waitTextInMain(ctx, "F10_withdrawn_visible", "已放棄");
+      await textEq(ctx, "F10_withdrawn_visible", ctx.page.locator("#main").getByText("已放棄", { exact: true }).first(), "已放棄");
 
       // Also verify completed stage receipts on upgrade application
       const appData = await observeJson(
@@ -2580,7 +2591,7 @@ async function runCross(ctx) {
         delivery_id: model.delivery,
         recipient_count: x1Res.recipientCount,
         content_sha256: model.content,
-        version: model.version,
+        version: samePub.find(row => row.id === model.delivery)?.version,
       };
       if (x1Res.outcome === "failed") {
         throw new Error(`X1 verification failed: ${x1Res.reason}`);
@@ -2714,26 +2725,26 @@ async function runCross(ctx) {
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "x4_rejected_status", ctx.page.locator("#main"), "拒絕");
+      await textEq(ctx, "x4_rejected_status", ctx.page.locator("#main dt").filter({ hasText: /^申辦狀態$/ }).locator("xpath=following-sibling::dd[1]"), "拒絕");
       const recheckBtn = ctx.page.getByRole("button", { name: "重新查詢" });
       if (await recheckBtn.count() > 0) {
         await recheckBtn.click();
         ctx.interact("click", "重新查詢拒絕升級案");
         await waitNotLoading(ctx.page);
       }
-      const origContract = await observeJson(
+      const origContract = await observeJsonWithEtag(
         ctx,
         `/api/v1/contracts/${standard.contract_id}`,
         () => ctx.visit("contract-operator", `/contracts/${standard.contract_id}`),
       );
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "x4_original_effective", ctx.page.locator("#main"), "effective");
+      await textEq(ctx, "x4_original_effective", ctx.page.locator("#main dt").filter({ hasText: /^狀態$/ }).locator("xpath=following-sibling::dd[1]"), "effective");
       await ctx.after();
       ctx.item.original_ids = {
         rejected_application_id: upgrade.rejected,
         original_contract_id: standard.contract_id,
         application_version: appData.application_version,
-        contract_version: origContract.version,
+        contract_version: origContract.etagVersion ?? origContract.body.version,
       };
       break;
     }
@@ -2791,7 +2802,7 @@ async function runCross(ctx) {
       );
       ctx.interact("click", "退回 X5 v1 草稿");
       await waitNotLoading(ctx.page);
-      await waitTextInMain(ctx, "x5_v1_returned_visible", "退回");
+      await textEq(ctx, "x5_v1_returned_visible", ctx.page.locator("#main").getByText("已記錄 v1 的退回修訂。", { exact: true }).first(), "已記錄 v1 的退回修訂。");
 
       // 3) Stale-version review 412: keep ctx.page on returned v1 form while page2 uploads v2
       await ctx.page.reload();
@@ -2846,7 +2857,7 @@ async function runCross(ctx) {
       // 4) Reload as analyst -> scope pending & freeze refused
       await ctx.visit("analyst", `/reviews/${draft}`);
       await waitNotLoading(ctx.page);
-      await waitTextInMain(ctx, "x5_scope_pending_visible", "發布範圍待整合驗證");
+      await textEq(ctx, "x5_scope_pending_visible", ctx.page.locator("#main").getByText("發布範圍待整合驗證，此版可編修及覆核。", { exact: true }).first(), "發布範圍待整合驗證，此版可編修及覆核。");
       const v2Detail = await observeJson(
         ctx,
         `/api/v1/report-versions/${v2.id}`,
@@ -2860,7 +2871,7 @@ async function runCross(ctx) {
       // 5) Zero publication & zero delivery for v1/v2 (never fill review_case_id into member filter!)
       const pubList = await observeJson(ctx, "/api/v1/publications", () => ctx.visit("service-agent", "/publications"));
       await waitNotLoading(ctx.page);
-      const draftPubs = (pubList?.items || []).filter(p => p.report_version_id === v1.id || p.report_version_id === v2.id);
+      const draftPubs = pubList.items.filter(p => p.report_version_id === v1.id || p.report_version_id === v2.id);
       const pubMainText = normalizeText(await ctx.page.locator("#main").innerText());
       same(
         ctx,
@@ -2871,10 +2882,11 @@ async function runCross(ctx) {
       );
       const delivData = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("delivery-operator", "/deliveries"));
       await waitNotLoading(ctx.page);
-      const draftDelivs = (delivData?.items || []).filter(r =>
+      const draftDelivs = delivData.items.filter(r =>
         r.report_version_id === v1.id || r.report_version_id === v2.id,
       );
-      same(ctx, "x5_zero_delivery_for_draft", draftDelivs.length > 0, false, "data");
+      const deliveryText = await ctx.page.locator("#main").innerText();
+      same(ctx, "x5_zero_delivery_for_draft", draftDelivs.length > 0 || [v1, v2].some(row => deliveryText.includes(row.id)), false, "dom");
       await ctx.after();
       ctx.runState.draftV1Id = v1.id;
       ctx.runState.draftV2Id = v2.id;
@@ -2999,7 +3011,7 @@ async function runCross(ctx) {
       const memberARow = samePub.find(r => r.id === model.delivery) ?? null;
       const memberBDelivery = samePub.find(r =>
         r.id !== model.delivery && (!memberARow?.customer_id || r.customer_id !== memberARow.customer_id),
-      )?.id ?? samePub.find(r => r.id !== model.delivery)?.id ?? null;
+      )?.id ?? null;
       const distinctRecipients = new Set(samePub.map(r => r.customer_id));
       const revokeBtn = ctx.page.getByRole("button", { name: /撤除單戶權益|撤回單戶/ });
       ctx.item.original_ids = {
@@ -3163,7 +3175,7 @@ async function runCross(ctx) {
       const [replayResp] = await Promise.all([
         ctx.page.waitForResponse(res =>
           res.request().method() === "POST"
-          && new RegExp(`^/api/v1/finance/refunds/${finance.refund_id}/(?:callback|webhook|replay)`).test(new URL(res.url()).pathname),
+          && new RegExp(`^/api/v1/finance/refunds/${finance.refund_id}/(?:callback|webhook|replay)$`).test(new URL(res.url()).pathname),
         ),
         replayBtn.first().click(),
       ]);
@@ -3385,7 +3397,7 @@ async function runCross(ctx) {
         () => ctx.visit("sales-supervisor", "/crm/funnel"),
       );
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "x10_funnel_v1", ctx.page.locator("#main"), "v1");
+      await textVersionToken(ctx, "x10_funnel_v1", ctx.page.locator("#main"), "v1");
       // The supervisor's matching panels disappear after switching to marketing.
       const pair = compareMatureCohorts(supCohorts, 1, v2RuleVersion);
       if (pair.outcome === "passed") {
@@ -3494,7 +3506,7 @@ async function runInteraction(ctx) {
       else matching = await observeJson(ctx, matchingPath + "/selection", submitInvalid, null, 200, "POST");
       assert.ok(matching.handoff_id, "forms missing confirmed handoff");
       ctx.interact("click", "送出格式錯誤原契約 ID");
-      await textIncludes(ctx, "forms_format_error_preserved", form.locator("#preceding-contract-error[role='alert']"), "原契約 ID 請填寫有效的 UUID");
+      await textEq(ctx, "forms_format_error_preserved", form.locator("#preceding-contract-error[role='alert']"), "原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。");
       same(ctx, "forms_format_input_kept", await preceding.inputValue(), "bad-contract", "dom");
 
       // 3) Cross-field contradiction (跨欄矛盾) on F15 refund preview -> 422 + preserved input
@@ -3552,7 +3564,8 @@ async function runInteraction(ctx) {
       assert.ok(HEX64.test(preview.preview_sha256));
       const previewPanel = ctx.page.locator("section[aria-label='退款試算結果']");
       await previewPanel.waitFor({ state: "visible" });
-      await textIncludes(ctx, "forms_corrected_preview_receipt", previewPanel, "退款 100 TWD");
+      const receiptLine = await previewPanel.locator("p").first().innerText();
+      same(ctx, "forms_corrected_preview_receipt", normalizeText(receiptLine.split(" · ")[0]), "退款 100 TWD", "dom");
       await textIncludes(ctx, "forms_f15_visible", ctx.page.locator("#main"), "依原發票試算退款");
       await ctx.after();
       ctx.item.original_ids = {
@@ -3645,7 +3658,7 @@ async function runInteraction(ctx) {
         .filter({ hasText: "更新" })
         .first();
       await staleAlert.waitFor({ state: "visible" });
-      await textIncludes(ctx, "handoff_stale_version_412_visible", staleAlert, "更新");
+      await textEq(ctx, "handoff_stale_version_412_visible", staleAlert, "案件已有更新，請核對新版本後再操作。");
 
       // 4) Complaint handoff before/after roles & version
       const complaintData = await observeJson(
@@ -3906,7 +3919,7 @@ async function runUc15(ctx) {
         () => ctx.visit("contract-operator", `/contracts/${standard.contract_id}`),
       );
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "uc15_contract_operator_reads_effective", ctx.page.locator("#main"), "effective");
+      await textEq(ctx, "uc15_contract_operator_reads_effective", ctx.page.locator("#main dt").filter({ hasText: /^狀態$/ }).locator("xpath=following-sibling::dd[1]"), "effective");
       await ctx.after();
       ctx.item.original_ids = {
         payment_id: standard.payment_id,
@@ -4105,7 +4118,7 @@ async function runUc16(ctx) {
       );
       ctx.interact("click", "送出覆核決定");
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "uc16_approved_state", ctx.page.locator("#main"), "已核准，待送出");
+      await textEq(ctx, "uc16_approved_state", ctx.page.locator("#main dt").filter({ hasText: /^目前進度$/ }).locator("xpath=following-sibling::dd[1]"), "已核准，待送出");
       await ctx.after();
       ctx.item.original_ids = {
         refund_id: finance.pending,
@@ -4140,7 +4153,7 @@ async function runUc16(ctx) {
         () => ctx.visit("finance-operator", `/finance/refunds/${finance.pending}`),
       );
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "uc16_timeout_unknown", ctx.page.locator("#main"), "外部結果未知，待查原單");
+      await textEq(ctx, "uc16_timeout_unknown", ctx.page.locator("#main dt").filter({ hasText: /^目前進度$/ }).locator("xpath=following-sibling::dd[1]"), "外部結果未知，待查原單");
       same(ctx, "uc16_no_resubmit_button", await ctx.page.getByRole("button", { name: "向 PSP 送出已核准退款" }).count(), 0);
       await ctx.after();
       ctx.item.original_ids = unknownRefundEvidence(finance.pending, beforeRefund, execRes, afterImpact);
@@ -4465,10 +4478,12 @@ async function runUc18(ctx) {
       ctx.interact("click", "開啟送審素材");
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "uc18_material_submitted", ctx.page.locator("#main"), "待法遵覆核");
-      await textIncludes(ctx, "uc18_sha_visible", ctx.page.locator("#main"), "版次 SHA-256");
+      await textEq(ctx, "uc18_material_submitted", ctx.page.locator("#main").getByText("最新版 v1 · 待法遵覆核 · 目前可用版 無", { exact: true }).first(), "最新版 v1 · 待法遵覆核 · 目前可用版 無");
+      const revision = matDetail.versions.find(row => row.revision === 1);
+      assert.ok(HEX64.test(revision.revision_sha256));
+      await textEq(ctx, "uc18_sha_visible", ctx.page.locator("#main details[open] p code").filter({ hasText: revision.revision_sha256 }), revision.revision_sha256);
       await ctx.after();
-      ctx.item.original_ids = { material_id: material, version: matDetail.version };
+      ctx.item.original_ids = { material_id: material, version: matDetail.version, revision_sha256: revision.revision_sha256 };
       break;
     }
     case "UC-18.return": {
@@ -4486,7 +4501,7 @@ async function runUc18(ctx) {
         200,
       );
       ctx.interact("click", "退回補正");
-      await waitTextInMain(ctx, "uc18_returned_state", "退回補正");
+      await textEq(ctx, "uc18_returned_state", ctx.page.locator("#main").getByText("最新版 v1 · 退回補正 · 目前可用版 無", { exact: true }).first(), "最新版 v1 · 退回補正 · 目前可用版 無");
       await openMaterial(ctx, "marketing", material);
       const revDetails = ctx.page.locator("details").filter({ hasText: "另立新版本" }).first();
       await revDetails.locator("summary").click();
@@ -4504,16 +4519,16 @@ async function runUc18(ctx) {
       );
       ctx.interact("click", "送審 v2");
       await waitVersionTokenInMain(ctx, "uc18_v2_visible", "v2");
-      await waitTextInMain(ctx, "uc18_v2_submitted", "待法遵覆核");
+      await textEq(ctx, "uc18_v2_submitted", ctx.page.locator("#main").getByText("最新版 v2 · 待法遵覆核 · 目前可用版 無", { exact: true }).first(), "最新版 v2 · 待法遵覆核 · 目前可用版 無");
       await ctx.after();
-      const v2Rev = submitted.body?.versions?.find(v => v.revision === 2) ?? revised.body?.versions?.find(v => v.revision === 2) ?? null;
+      const v2Rev = submitted.body.versions.find(v => v.revision === 2);
       ctx.item.original_ids = {
         material_id: material,
         before_version: initDetail.etagVersion ?? initDetail.body.version,
         after_return_version: returned.etagVersion ?? returned.body?.version ?? null,
         after_revise_version: revised.etagVersion ?? revised.body?.version ?? null,
         material_version: submitted.etagVersion ?? submitted.body?.version ?? null,
-        revised_revision: v2Rev?.revision ?? 2,
+        revised_revision: v2Rev.revision,
         revised_revision_sha256: v2Rev?.revision_sha256 ?? null,
       };
       break;
@@ -4536,11 +4551,11 @@ async function runUc18(ctx) {
       );
       ctx.interact("click", "核准 v2");
       await waitTextInMain(ctx, "uc18_approved_saved", "已保存法遵決定。");
-      const approvedVer = approved.body?.versions?.find(v => v.status === "approved" || v.revision === 2) ?? approved.body?.versions?.at(-1) ?? null;
+      const approvedVer = approved.body.versions.find(v => v.revision === 2);
       const approvedRev = approvedVer?.revision ?? null;
       const approvedRevSha = approvedVer?.revision_sha256 ?? null;
       await openMaterial(ctx, "marketing", material);
-      const useBtn = ctx.page.getByRole("button", { name: /記錄 v\d+ 合成使用/ });
+      const useBtn = ctx.page.getByRole("button", { name: "記錄 v2 合成使用", exact: true });
       let usedRes = { etagVersion: null, body: null };
       if (await useBtn.count() > 0) {
         await useBtn.waitFor({ state: "visible" });
@@ -4700,7 +4715,7 @@ async function runUc19(ctx) {
       if (createdChange?.staff_id) ctx.runState.analystSignerStaffId = createdChange.staff_id;
       if (createdChange?.id) ctx.runState.tradeChangeId = createdChange.id;
       ctx.interact("click", "送出個人交易申報");
-      await waitTextInMain(ctx, "uc19_trade_submitted", "待覆核");
+      await waitTextInMain(ctx, "uc19_trade_submitted", "個人交易申報・待覆核・");
       await ctx.after();
       ctx.item.original_ids = {
         staff_id: ctx.runState.analystSignerStaffId ?? null,
@@ -4907,13 +4922,13 @@ async function runUc19(ctx) {
       assert.equal(decided.body.revision, before.change.revision + 1, "UC-19 decision revision");
       assert.equal(decided.etagVersion, decided.body.revision, "UC-19 decision ETag");
       const approved = details.locator("summary").filter({ hasText: "已核准" });
-      await textIncludes(ctx, "uc19_independent_approved", approved, "已核准");
+      await textIncludes(ctx, "uc19_independent_approved", approved, "個人交易申報・已核准・");
 
       const hr = await readTrade("hr-supervisor", "approved");
       assert.equal(hr.change.revision, decided.body.revision, "UC-19 trade revision");
       assert.equal(hr.staff.revision, before.staff.revision + 1, "UC-19 staff revision");
       await waitTextInMain(ctx, "uc19_hr_supervisor_view", "人員資格與權限");
-      await textIncludes(ctx, "uc19_hr_sees_approved", approved, "已核准");
+      await textIncludes(ctx, "uc19_hr_sees_approved", approved, "個人交易申報・已核准・");
       await ctx.after();
       ctx.item.original_ids = {
         staff_id: hr.staff.staff_id,
@@ -5114,7 +5129,7 @@ async function runUc20(ctx) {
       );
       ctx.interact("click", "退回缺失改善");
       await waitNotLoading(ctx.page);
-      await waitTextInMain(ctx, "uc20_finding_returned", "退回補正");
+      await textEq(ctx, "uc20_finding_returned", ctx.page.locator("#main").getByText("UX4 合成缺失項目 · 中 · 退回補正", { exact: true }).first(), "UX4 合成缺失項目 · 中 · 退回補正");
       await ctx.after();
       const fid = ctx.runState.auditFindingId ?? returned.body?.findings?.at(-1)?.id ?? planData?.findings?.at(-1)?.id ?? null;
       ctx.item.original_ids = {

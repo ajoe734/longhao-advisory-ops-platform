@@ -274,6 +274,12 @@ INT_VERSION_KEYS: frozenset[str] = frozenset((
 ))
 
 
+def _contains_field(text: str, value: str) -> bool:
+    left = r"(?<![A-Za-z0-9_.-])" if re.match(r"[A-Za-z0-9]", value) else ""
+    right = r"(?![A-Za-z0-9_.-])" if re.search(r"[A-Za-z0-9]$", value) else ""
+    return bool(value) and re.search(left + re.escape(value) + right, text) is not None
+
+
 def _has_version_token(text: str, token: str) -> bool:
     if not isinstance(text, str) or not isinstance(token, str) or not token.strip():
         return False
@@ -681,11 +687,11 @@ def _check_passed_assertion_consistency(
                 return
         elif expected.startswith("includes ") and len(expected) > 9:
             needle = expected[9:]
-            if needle in actual:
+            if _contains_field(actual, needle):
                 return
         elif " or " in expected:
             parts = [p.strip() for p in expected.split(" or ") if p.strip()]
-            if any(p in actual for p in parts):
+            if any(_contains_field(actual, p) for p in parts):
                 return
         raise ValueError(
             f"{item_id}: passed dom assertion {name!r} has inconsistent expected={expected!r} vs actual={actual!r}"
@@ -1282,7 +1288,7 @@ def _build_item_contracts(
     ]
     contracts["X5"]["required_dom_checks"] = (
         "x5_draft_visible", "x5_v1_returned_visible", "x5_stale_review_412_visible",
-        "x5_scope_pending_visible", "x5_draft_cannot_freeze", "x5_zero_publication_for_draft",
+        "x5_scope_pending_visible", "x5_draft_cannot_freeze", "x5_zero_publication_for_draft", "x5_zero_delivery_for_draft",
     )
     contracts["X5"]["required_original_id_keys"] = (
         "review_case_id", "v1_version_id", "v2_version_id",
@@ -1489,7 +1495,7 @@ def _build_item_contracts(
 
     contracts["UC-18.entry"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials/([^/]+)$", (200,), bind_id_key="material_id", role="compliance-reviewer")]
     contracts["UC-18.entry"]["required_dom_checks"] = ("uc18_material_submitted", "uc18_sha_visible")
-    contracts["UC-18.entry"]["required_original_id_keys"] = ("material_id", "version")
+    contracts["UC-18.entry"]["required_original_id_keys"] = ("material_id", "version", "revision_sha256")
     contracts["UC-18.return"]["required_roles"] = {"compliance-reviewer", "marketing"}
     contracts["UC-18.return"]["required_http"] = [
         _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match_from_id_key="before_version", bind_id_key="material_id", role="compliance-reviewer", body_fields={"decision": "return", "revision": 1}),
@@ -2006,11 +2012,13 @@ def _validate_stateful_writes(
         require_inc("before_version", "after_return_version")
         require_inc("after_return_version", "after_revise_version")
         require_inc("after_revise_version", "material_version")
+        require(original_ids["revised_revision"] == 2, "UC-18.return: expected revision 2")
         rev_sha = str(original_ids.get("revised_revision_sha256", ""))
         require(HEX64.fullmatch(rev_sha) is not None, "UC-18.return: revised_revision_sha256 must be 64-hex")
     elif item_id == "UC-18.normal":
         require_inc("before_version", "after_approve_version")
         require_inc("after_approve_version", "material_version")
+        require(original_ids["approved_revision"] == 2, "UC-18.normal: expected revision 2")
         app_sha = str(original_ids.get("approved_revision_sha256", ""))
         require(HEX64.fullmatch(app_sha) is not None, "UC-18.normal: approved_revision_sha256 must be 64-hex")
     elif item_id == "UC-19.normal":
@@ -2063,6 +2071,27 @@ def _validate_stateful_writes(
         )
 
 
+EXACT_DOM_FIELDS = {
+    "x5_v1_returned_visible": "已記錄 v1 的退回修訂。",
+    "x5_scope_pending_visible": "發布範圍待整合驗證，此版可編修及覆核。",
+    "uc18_returned_state": "最新版 v1 · 退回補正 · 目前可用版 無",
+    "uc18_v2_submitted": "最新版 v2 · 待法遵覆核 · 目前可用版 無",
+    "uc20_finding_returned": "UX4 合成缺失項目 · 中 · 退回補正",
+    "uc18_material_submitted": "最新版 v1 · 待法遵覆核 · 目前可用版 無",
+    "F10_withdrawn_visible": "已放棄",
+    "handoff_stale_version_412_visible": "案件已有更新，請核對新版本後再操作。",
+    "uc15_contract_operator_reads_effective": "effective",
+    "x4_original_effective": "effective",
+    "x4_rejected_status": "拒絕",
+    "uc16_approved_state": "已核准，待送出",
+    "uc16_timeout_unknown": "外部結果未知，待查原單",
+    "F10_error_preserved": "原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。",
+    "forms_format_error_preserved": "原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。",
+    "forms_corrected_preview_receipt": "退款 100 TWD",
+    "F10_input_kept": "bad-contract",
+}
+
+
 def _validate_business_dom_values(
     item_id: str,
     original_ids: dict[str, object],
@@ -2077,7 +2106,7 @@ def _validate_business_dom_values(
         require(needle != "", f"{item_id}: empty expected value for {check_name!r}")
         row = get_dom(check_name)
         require(
-            needle in str(row["expected"]) and needle in str(row["actual"]),
+            _contains_field(str(row["expected"]), needle) and _contains_field(str(row["actual"]), needle),
             f"{item_id}: {check_name!r} must verify {needle!r}, got expected={row['expected']!r} actual={row['actual']!r}",
         )
 
@@ -2089,26 +2118,31 @@ def _validate_business_dom_values(
             f"{item_id}: {check_name!r} must equal {target!r}, got expected={row['expected']!r} actual={row['actual']!r}",
         )
 
+    for name in ITEM_CONTRACTS[item_id]["required_dom_checks"]:
+        if name in EXACT_DOM_FIELDS:
+            require_exact_str(name, EXACT_DOM_FIELDS[name])
+
     if item_id == "X5":
         require_contains("x5_draft_visible", str(original_ids["review_case_id"]))
-        require_contains("x5_v1_returned_visible", "退回")
         require_exact_str("x5_stale_review_412_visible", "版次已更新，請重新核對後送出。")
-        require_contains("x5_scope_pending_visible", "發布範圍待整合驗證")
     elif item_id == "forms":
         require_contains("forms_blank_error", "請輸入訂閱申辦 ID")
-        require_contains("forms_format_error_preserved", "原契約 ID 請填寫有效的 UUID")
         require_exact_str("forms_format_input_kept", "bad-contract")
         require_contains("forms_missing_recognition", "earned_reversal_amount requires recognition_id")
         require_exact_str("forms_cross_field_input_kept", "100")
-        require_contains("forms_corrected_preview_receipt", "退款 100 TWD")
         require_contains("forms_f15_visible", "依原發票試算退款")
     elif item_id == "UC-15.entry":
         require_contains("uc15_contract_link_visible", str(original_ids["contract_id"]))
-        require_contains("uc15_contract_operator_reads_effective", "effective")
-    elif item_id == "UC-16.normal":
-        require_contains("uc16_approved_state", "已核准，待送出")
-    elif item_id == "UC-16.exception":
-        require_contains("uc16_timeout_unknown", "外部結果未知，待查原單")
+    elif item_id == "F09":
+        require_contains("F09_sales_plan_visible", "1200.00 TWD／月")
+    elif item_id == "F10":
+        require_contains("F10_visible", str(original_ids["application_id"]))
+    elif item_id == "UC-18.entry":
+        require_exact_str("uc18_sha_visible", str(original_ids["revision_sha256"]))
+    elif item_id == "UC-19.normal":
+        require_contains("uc19_trade_submitted", "個人交易申報・待覆核・")
+    elif item_id == "X10":
+        require_contains("x10_funnel_v1", "v1")
     elif item_id == "UC-16.return":
         lk = str(original_ids["lookup_key_sha256"])
         require(HEX64.fullmatch(lk) is not None, "UC-16.return: lookup_key_sha256 must be 64-hex")
@@ -2120,23 +2154,19 @@ def _validate_business_dom_values(
     elif item_id == "UC-17.entry":
         require_contains("uc17_case_links_payment", str(original_ids["payment_id"]))
     elif item_id == "UC-18.return":
-        require_contains("uc18_returned_state", "退回補正")
         v2_row = get_dom("uc18_v2_visible")
         require(
             _has_version_token(str(v2_row["expected"]), "v2")
             and _has_version_token(str(v2_row["actual"]), "v2"),
             f"UC-18.return: 'uc18_v2_visible' must match exact token 'v2' (not 'v20'), got {v2_row!r}",
         )
-        require_contains("uc18_v2_submitted", "待法遵覆核")
     elif item_id == "UC-19.recovered":
-        require_contains("uc19_independent_approved", "已核准")
-        require_contains("uc19_hr_sees_approved", "已核准")
+        require_contains("uc19_independent_approved", "個人交易申報・已核准・")
+        require_contains("uc19_hr_sees_approved", "個人交易申報・已核准・")
     elif item_id == "UC-20.normal":
         pack_sha = str(original_ids["evidence_pack_sha256"])
         require(HEX64.fullmatch(pack_sha) is not None, "UC-20.normal: evidence_pack_sha256 must be 64-hex")
         require_contains("uc20_evidence_pack_sha", pack_sha)
-    elif item_id == "UC-20.return":
-        require_contains("uc20_finding_returned", "退回補正")
     elif item_id == "UC-20.recovered":
         report_sha = str(original_ids["report_sha256"])
         require(HEX64.fullmatch(report_sha) is not None, "UC-20.recovered: report_sha256 must be 64-hex")
