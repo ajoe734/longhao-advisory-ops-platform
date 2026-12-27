@@ -1360,3 +1360,27 @@ def test_pg16_preclaim_takeover_then_lock(pg):
     assert OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("restart").processed == 1
     bus.lookup.assert_called_once_with(event.event_id)
     bus.publish.assert_called_once_with(event.envelope())
+
+
+@pytest.mark.parametrize("status,attempts", [("retry", 1), ("leased", 1), ("pending", 1), ("retry", 0)])
+def test_pg16_restored_attempt_without_phase_cannot_send(pg, status, attempts):
+    app = _app(pg.dsn)
+    _publish(pg.db, app)
+    # An incomplete restored retry must never be mistaken for a new event.
+    expired = status == "leased"
+    cur = pg.db.execute(
+        """UPDATE core.outbox SET status=%s, attempt_count=%s, last_error_code=NULL,
+                  lease_owner=%s, lease_until=%s WHERE producer='M08'""",
+        (status, attempts, "interrupted" if expired else None, app.clock() if expired else None),
+    )
+    assert cur.rowcount == 1
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.return_value = "accepted"
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    app.clock.advance(31)
+    res = OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("recovered")
+    assert (res.dead_lettered, res.processed, bus.publish.call_count, bus.lookup.call_count) == (1, 0, 0, 0)
+    (stored,) = _repository(pg.dsn).snapshot().outbox.values()
+    assert stored.last_error_code == "send_journal_db_contradiction"
+    with closing(sqlite3.connect(pg.send_journal_path)) as journal:
+        assert journal.execute("SELECT count(*) FROM m08_started").fetchone() == (0,)

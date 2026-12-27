@@ -1516,3 +1516,166 @@ def test_preclaim_batch_lock_takeover(tmp_path, analyst, monkeypatch):
     assert bus.lookup.call_count == 3
     assert {c.args[0]["event_id"] for c in bus.publish.call_args_list} == ids
     assert bus.publish.call_count == 8
+
+
+@pytest.mark.parametrize("first_lock,expired,interrupt", [
+    (False, True, "lock"),
+    (True, True, "lock"),
+    (True, True, "crash"),
+    (True, False, "crash"),
+])
+def test_repeated_interruption_before_claim_still_checks_original(
+    tmp_path, analyst, monkeypatch, first_lock, expired, interrupt,
+):
+    path = SendJournal.provision(tmp_path / "journal.sqlite3")
+    world = _file_m08(path, lock_timeout_seconds=0.05)
+    _publish_one(world, analyst, "interrupted-preclaim")
+    repo, clock = world["repository"], world["clock"]
+    bus = LocalEventBus()
+    bus.publish = Mock(wraps=bus.publish)
+    bus.lookup = Mock(wraps=bus.lookup)
+    worker = OutboxPublisher(repo, bus, clock=clock)
+    if first_lock:
+        with closing(_acquire_exclusive_lock(path)):
+            assert worker.run_once("locked").retried == 1
+        clock.advance(10)
+    (event,) = repo.snapshot().outbox.values()
+    if expired:
+        assert worker._lease("stalled", 1) == [(TENANT, event.event_id)]
+        clock.advance(31)
+
+    if interrupt == "lock":
+        with closing(_acquire_exclusive_lock(path)):
+            assert worker.run_once("successor").retried == 1
+        clock.advance(10)
+    else:
+        class _Crash(BaseException):
+            pass
+
+        with monkeypatch.context() as override, pytest.raises(_Crash):
+            override.setattr(repo.send_journal, "claim", Mock(side_effect=_Crash))
+            worker.run_once("successor")
+        clock.advance(31)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT count(*) FROM m08_started").fetchone() == (0,)
+    bus.lookup.assert_not_called()
+    bus.publish.assert_not_called()
+
+    result = worker.run_once("recovered")
+    (stored,) = repo.snapshot().outbox.values()
+    assert (result.retried, result.dead_lettered, stored.last_error_code) == (1, 0, "publisher_unknown")
+    bus.lookup.assert_called_once_with(event.event_id)
+    bus.publish.assert_not_called()
+
+    bus.lookup_mode = LOOKUP_CONFIRMED_NOT_SENT
+    clock.advance(60)
+    assert worker.run_once("confirmed").processed == 1
+    assert worker.run_once("again").processed == 0
+    assert bus.lookup.call_count == 2
+    bus.publish.assert_called_once_with(event.envelope())
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT count(*), min(confirmed) FROM m08_started").fetchone() == (1, 1)
+
+
+def test_preclaim_retry_that_reached_transport_requires_its_claim(tmp_path, analyst):
+    path = SendJournal.provision(tmp_path / "journal.sqlite3")
+    world = _file_m08(path, lock_timeout_seconds=0.05)
+    _publish_one(world, analyst, "interrupted-after-lock")
+    repo, clock = world["repository"], world["clock"]
+    bus = Mock(spec=LocalEventBus)
+    worker = OutboxPublisher(repo, bus, clock=clock)
+    with closing(_acquire_exclusive_lock(path)):
+        assert worker.run_once("locked").retried == 1
+    clock.advance(10)
+
+    class _Crash(BaseException):
+        pass
+
+    bus.publish.side_effect = _Crash
+    with pytest.raises(_Crash):
+        worker.run_once("recovered")
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        assert db.execute("DELETE FROM m08_started").rowcount == 1
+    clock.advance(31)
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    assert worker.run_once("takeover").dead_lettered == 1
+    (stored,) = repo.snapshot().outbox.values()
+    assert stored.last_error_code == "send_journal_db_contradiction"
+    assert bus.publish.call_count == 1
+    bus.lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [
+    "send_journal_locked", "send_journal_unavailable", "send_journal_locked_on_takeover",
+    "send_journal_unavailable_on_takeover", "send_journal_preclaim_takeover", "provider_busy",
+])
+@pytest.mark.parametrize("resend", [False, True])
+def test_transport_retry_cannot_set_internal_phase(tmp_path, analyst, code, resend):
+    path = SendJournal.provision(tmp_path / "journal.sqlite3")
+    world = _file_m08(path)
+    _publish_one(world, analyst, "transport-phase")
+    repo, clock = world["repository"], world["clock"]
+    bus = Mock(spec=LocalEventBus)
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    bus.publish.side_effect = RetryableTaskError(code)
+    worker = OutboxPublisher(repo, bus, clock=clock)
+    if resend:
+        assert worker._lease("stalled", 1)
+        clock.advance(31)
+    assert worker.run_once("sender").retried == 1
+    assert bus.lookup.call_count == int(resend)
+    bus.publish.assert_called_once()
+    (pending,) = repo.snapshot().outbox.values()
+
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        assert db.execute("DELETE FROM m08_started").rowcount == 1
+    clock.advance(10)
+    bus.publish.side_effect = None
+    bus.publish.return_value = "accepted"
+    assert worker.run_once("restart").dead_lettered == 1
+    (stopped,) = repo.snapshot().outbox.values()
+    assert stopped.last_error_code == "send_journal_db_contradiction"
+    assert pending.last_error_code == "publisher_unknown"
+    assert bus.lookup.call_count == int(resend)
+    bus.publish.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["reply", "exception"])
+@pytest.mark.parametrize("reserved", ["publisher_not_accepted", "send_journal_locked", "send_journal_preclaim_takeover"])
+def test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error(m08, analyst, failure, reserved):
+    _publish_one(m08, analyst, "lookup-reason")
+    repo, clock = m08["repository"], m08["clock"]
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("receipt missing")
+    if failure == "exception":
+        bus.lookup.side_effect = LookupUnavailableError(code=reserved)
+    else:
+        bus.lookup.return_value = EventLookupResult(LOOKUP_UNAVAILABLE, reason=reserved)
+    assert OutboxPublisher(repo, bus, clock=clock).run_once("first").dead_lettered == 1
+    (held,) = repo.snapshot().outbox.values()
+    assert held.last_error_code == "lookup_unavailable"
+    bus.publish.assert_called_once()
+    bus.lookup.assert_called_once_with(held.event_id)
+
+
+def test_restored_retry_with_claim_and_missing_phase_reconciles_existing_envelope(m08, analyst):
+    _publish_one(m08, analyst, "restored-with-claim")
+    repo, clock = m08["repository"], m08["clock"]
+    bus = LocalEventBus()
+    bus.publish = Mock(wraps=bus.publish)
+    bus.lookup = Mock(wraps=bus.lookup)
+
+    def restore(state):
+        (event,) = state.outbox.values()
+        pub = state.publications[(TENANT, event.aggregate_id)]
+        repo.send_journal.claim(event, pub.recommendation_version_id, lookup_only=False)
+        event.status = "retry"
+        event.attempt_count = 1
+        event.last_error_code = None
+        return event
+
+    original = repo.atomic(restore)
+    bus.envelopes[original.event_id] = original.envelope()
+    assert OutboxPublisher(repo, bus, clock=clock).run_once("restart").processed == 1
+    bus.lookup.assert_called_once_with(original.event_id)
+    bus.publish.assert_not_called()
