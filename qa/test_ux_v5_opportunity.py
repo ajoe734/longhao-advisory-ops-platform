@@ -601,3 +601,37 @@ def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assist
         "qualifying_activity_ids": ids, "causality_evidence_asset_id": s.asset("合成因果").asset_id,
     }, claim.etag)
     assert decision.body["state"] == "approved"
+
+
+@pytest.mark.parametrize("contacted", [False, True])
+def test_a_cross_source_decline_and_actual_contact_have_different_effects(s, contract, monkeypatch, contacted):
+    leads = {r["customer_id"]: r for r in generate(s, "S01").body["decisions"]}
+    event = next(r for r in native(s, "S02") if r.customer_id in leads)
+    lead = leads[event.customer_id]
+    seller, path, current = opened(s, lead)
+    if contacted:
+        current = confirm_need(s, seller, path, current.etag)
+    closed = act(s, contract, seller, path, current.etag, "close_failed", outcome="declined")
+    published = announced(s)
+    tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+    at(s, tomorrow)
+    # A delayed pre-refusal event cannot create a new cycle, even without a call.
+    feed(s, monkeypatch, event)
+    old = one(s, contract, "S02", event.customer_id)
+    assert (old["reason"], old["linked_opportunity_id"]) == ("need_already_answered", lead["opportunity_id"])
+    assert announced(s) == published
+
+    later = replace(event, id=str(uuid4()), occurred_at=tomorrow)
+    feed(s, monkeypatch, event, later)
+    row = one(s, contract, "S02", event.customer_id)
+    if contacted:
+        assert (row["reason"], row["waiting"]) == ("contact_cooldown", True)
+        assert announced(s) == published
+        at(s, tomorrow + timedelta(days=7))
+        row = one(s, contract, "S02", event.customer_id)
+        assert [entry["reason"] for entry in row["history"]] == ["contact_cooldown"]
+    assert (row["signal_id"], row["reason"]) == (later.id, "assigned")
+    assert row["prior_opportunity"]["opportunity_id"] == lead["opportunity_id"]
+    assert row["prior_opportunity"]["outcome"] == "declined"
+    assert len(opportunities(s, event.customer_id)) == 2
+    assert call(s, seller, "GET", path).etag == closed.etag
