@@ -1,20 +1,8 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { matchingWindow, script, until } from "../../../apps/admin/tests/matching-host.mjs";
 
-// Bundle the production UI-08 route in memory. Only the HTTP boundary is synthetic.
-const admin = new URL("../../../apps/admin/", import.meta.url);
-const require = createRequire(new URL("package.json", admin));
-const { JSDOM } = require("jsdom");
-const { build } = require("vite");
-const [bundle] = await build({
-  root: fileURLToPath(admin), logLevel: "error",
-  define: { "process.env.NODE_ENV": JSON.stringify("production") },
-  build: { write: false, sourcemap: false, lib: { entry: "src/main.tsx", formats: ["iife"], name: "Admin" } },
-});
-const script = bundle.output.find(item => item.type === "chunk").code;
 const customer = "00000000-0000-0000-0000-00000000000a";
 const other = "00000000-0000-0000-0000-00000000000b";
 const path = id => `/api/v1/customers/${id}/portfolio-matching`;
@@ -27,20 +15,8 @@ const view = {
 const run = { evaluated_at: view.evaluated_at, evaluation_version: 1, rule_version: "history-1", state: "no_match" };
 const problem = status => new Response(null, { status, headers: { "X-Correlation-Id": "request-" + status } });
 
-async function until(check) {
-  for (let i = 0; i < 200; i++) {
-    if (check()) return;
-    await delay(10);
-  }
-  assert.fail(String(check));
-}
-
 async function mount(t, respond) {
-  const { window } = new JSDOM('<div id="root"></div>', {
-    url: "https://example.invalid/admin/?as=reviewer#/suitability/assessments/synthetic-id",
-    runScripts: "outside-only", pretendToBeVisual: true,
-  });
-  t.after(() => window.close());
+  const window = matchingWindow(t, "https://example.invalid/admin/?as=reviewer#/suitability/assessments/synthetic-id");
   const actor = { key: "reviewer", roles: ["suitability_reviewer"], label: "合成人員",
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
