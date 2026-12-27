@@ -282,6 +282,34 @@ test("the company acceptor alone reads the case, keeps the draft when the drawer
   await until(() => progressReads === 2, "progress is read again after the decision");
 });
 
+test("switching capacity cannot silently submit the later start as a confirmed arrangement", async t => {
+  const ui = await open(t, { routes: { [acceptance]: () => receipt("accept") } });
+  ui.pick("確認承接");
+  await ui.waitFor("服務負責人與容量");
+  ui.type("理由代碼", "CAPACITY");
+  ui.pick("目前無合格容量，客戶已同意較晚起始");
+  await ui.waitFor("客戶同意新起始的證據 ID");
+  ui.type("約定服務起始", "2027-02-01T09:00");
+  ui.type("客戶同意新起始的證據 ID", uuid(62));
+  await until(() => !submitButton(ui).disabled, "completed later start");
+  ui.pick("已確認合資格人員與容量");
+  await until(() => !ui.document.body.textContent.includes("客戶同意新起始的證據 ID"), "confirmed capacity");
+  assert.equal(ui.field("約定服務起始").value, "");
+  ui.pick("目前無合格容量，客戶已同意較晚起始");
+  await ui.waitFor("客戶同意新起始的證據 ID");
+  assert.equal(ui.field("客戶同意新起始的證據 ID").value, "");
+  assert.ok(submitButton(ui).disabled);
+  ui.pick("已確認合資格人員與容量");
+  await until(() => !submitButton(ui).disabled, "confirmed without a scheduled date");
+  const before = Date.now();
+  submitButton(ui).click();
+  await until(() => ui.posts.length === 1, "acceptance");
+  assert.equal(ui.posts[0].body.service_capacity, "confirmed");
+  assert.equal(ui.posts[0].body.start_consent_evidence_id, undefined);
+  const effective = Date.parse(ui.posts[0].body.intended_effective_at);
+  assert.ok(effective >= before && effective <= Date.now());
+});
+
 test("without capacity nothing can be accepted, and a later start needs the customer's own consent", async t => {
   const ui = await open(t, { routes: { [acceptance]: () => receipt("accept") } });
   ui.pick("確認承接");
@@ -295,6 +323,12 @@ test("without capacity nothing can be accepted, and a later start needs the cust
   ui.type("約定服務起始", "2027-02-01T09:00");
   await delay(20);
   assert.ok(submitButton(ui).disabled, "consent evidence is missing");
+  ui.type("客戶同意新起始的證據 ID", "invalid");
+  await delay(20);
+  assert.ok(submitButton(ui).disabled, "malformed consent must not enable acceptance");
+  await ui.waitFor("請核對新起始同意證據的 UUID 格式");
+  submitButton(ui).click();
+  assert.equal(ui.posts.length, 0);
   ui.type("客戶同意新起始的證據 ID", uuid(62));
   await until(() => !submitButton(ui).disabled, "consented later start");
   ui.type("約定服務起始", "2027-02-02T09:00");

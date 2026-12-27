@@ -4,6 +4,7 @@ import { taipeiTime } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import type { AcceptanceReview, CompanyAcceptance, ViewState } from "./types";
 import type { AcceptanceHold } from "./acceptanceCommand";
+import { evidenceUuid } from "./renewalInstruction";
 import { isAllowed } from "./viewState";
 
 export interface GateSummary {
@@ -110,8 +111,9 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
   // A list read again can have lost an item that was chosen before.
   const fields = chosen.filter(code => returnable?.some(row => row.code === code));
   const agreedStart = startsAt ? new Date(startsAt + ":00+08:00").toISOString() : undefined;
+  const validConsent = evidenceUuid.test(consentId.trim());
   const ready = decision === "accept"
-    ? allGatesPass && (capacity === "confirmed" || (capacity === "later_start" && !!agreedStart && !!consentId.trim()))
+    ? allGatesPass && (capacity === "confirmed" || (capacity === "later_start" && !!agreedStart && validConsent))
     : decision === "request_changes" ? items.length > 0 && (!asksCustomer || noReceipt || (fields.length > 0 && fields.length <= 20)) : decision === "reject";
   const submit = async () => {
     if (submitting.current || !canDecide || !decision || !ready || !reasonCode.trim()) return;
@@ -188,16 +190,21 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
             <legend>服務負責人與容量</legend>
             {([["confirmed", "已確認合資格人員與容量"], ["later_start", "目前無合格容量，客戶已同意較晚起始"], ["none", "沒有可行的承接安排"]] as const)
               .map(([value, text]) => <label key={value}>
-                <input type="radio" name="capacity" checked={capacity === value} onChange={() => setCapacity(value)} />{text}</label>)}
+                <input type="radio" name="capacity" checked={capacity === value} onChange={() => {
+                  setCapacity(value);
+                  setStartsAt("");
+                  setConsentId("");
+                }} />{text}</label>)}
             <p>容量目前沒有核定的系統來源（待核定），由承接人依主管確認判斷。</p>
           </fieldset>
           {capacity === "none" && <p role="alert">無法承接。請退回補正重新約定起始，或作成不承接；不可先開通再補足人員。</p>}
           {resign ? <p role="alert">原簽署已退回補正，客戶重新簽署前無法承接；仍可退回補正或不承接。</p>
             : !allGatesPass && <p role="alert">尚有必要審查未通過，無法承接；仍可退回補正或不承接。</p>}
           <label>約定服務起始（臺北時間{capacity === "later_start" ? "" : "，留空為承接時"}）
-            <input type="datetime-local" readOnly={locked} required={capacity === "later_start"} value={startsAt} onChange={event => { setStartsAt(event.target.value); setConsentId(""); }} /></label>
+            <input type="datetime-local" readOnly={locked || !capacity || capacity === "none"} required={capacity === "later_start"} value={startsAt} onChange={event => { setStartsAt(event.target.value); setConsentId(""); }} /></label>
           {capacity === "later_start" && <label>客戶同意新起始的證據 ID
             <input readOnly={locked} required value={consentId} onChange={event => setConsentId(event.target.value)} /></label>}
+          {capacity === "later_start" && consentId && !validConsent && <p role="alert">請核對新起始同意證據的 UUID 格式。</p>}
         </>}
         {decision === "request_changes" && <fieldset disabled={locked}>
           <legend>補正項目（至少一項）</legend>
