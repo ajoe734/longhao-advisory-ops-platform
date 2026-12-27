@@ -2,9 +2,39 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from .domain import DependencyUnavailableError, NotFoundError, canonical_hash, new_id
+
+
+LOOKUP_ACCEPTED = "accepted"
+LOOKUP_CONFIRMED_NOT_SENT = "confirmed_not_sent"
+LOOKUP_UNCONFIRMED = "unconfirmed"
+LOOKUP_UNAVAILABLE = "lookup_unavailable"
+
+
+@dataclass(frozen=True)
+class EventLookupResult:
+    """Three-way (plus unavailable) broker lookup outcome for an outbox event."""
+
+    status: str
+    envelope: dict[str, Any] | None = None
+    reason: str | None = None
+
+
+class LookupUnavailableError(DependencyUnavailableError):
+    """Raised when the broker lookup authority cannot be queried."""
+
+    def __init__(self, detail: str = "event lookup is unavailable", *, code: str = "lookup_unavailable") -> None:
+        super().__init__(detail, code=code)
+
+
+class EventPublisherPort(Protocol):
+    is_fake: bool
+
+    def publish(self, envelope: dict[str, Any]) -> str: ...
+
+    def lookup(self, event_id: str) -> str | EventLookupResult: ...
 
 
 @dataclass(frozen=True)

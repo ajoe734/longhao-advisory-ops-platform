@@ -23,6 +23,7 @@ from .domain import ActorContext, ValidationError
 from .http import create_fastapi_router
 from .ports import ContentAssetPort, EntitlementAudiencePort, EvidencePort, ReportBundlePort
 from .postgres_repository import PostgresPublicationRepository
+from .send_journal import SendJournal
 from .service import PublicationService
 
 MODULE_ID = "M08"
@@ -58,6 +59,9 @@ class M08Host:
 
         if type(self.repository) is not PostgresPublicationRepository:
             raise RuntimeError("M08 host requires the PostgreSQL repository")
+        journal = getattr(self.repository, "send_journal", None)
+        if type(journal) is not SendJournal or journal.is_fake is not False:
+            raise RuntimeError("M08 host requires a persistent send_journal")
         _trusted("content_assets", self.content_assets, "store")
         _trusted("evidence", self.evidence, "exists")
         _trusted("report_bundles", self.report_bundles, "verify")
