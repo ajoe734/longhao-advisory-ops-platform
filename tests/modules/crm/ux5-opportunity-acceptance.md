@@ -39,7 +39,7 @@ UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。付款、續訂控�
 | E4 釐清需求與可承接服務 | 需修改 | 已持有同一服務者交客服。會員要求的服務須先有有效評估才能報價 | 例外 `test_ok_e_e01_*`、QA `test_e_step4_*` |
 | E5 報價或結束查詢 | 需修改 | 可記答覆、撤回時間與分類更正 | QA `test_e_n01`、例外 `test_ok_e_e02_*`、`test_ok_e_e03_*` |
 | F1 辨識正常自助續約 | 缺 | 得 `automatic_renewal`，零機會、零待辦 | QA `test_f_n01` |
-| F2 異常連到原契約與付款 | 缺 | 固定事件依目前付款及權益重評，聯絡限制不擋異常處理。未決先交財會。指定續期收據或同張帳單收足才算付清，保留成功編號。未收足交財會，有失敗優先保留失敗原筆，否則保留部分收款原筆。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_j1_*`、`test_j2_*`、`test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
+| F2 異常連到原契約與付款 | 缺 | 固定事件依目前付款、後繼契約、終止登記與期初權益重評，結果相同不增歷程。已登記終止交契約營運。同服務已續不因跨期改判失效。自動續訂跨期無付款且未接續，不論有無帳單及聯絡同意，均交契約營運並顯示沒有續約付款。人工自然到期不套用。未決先交財會。指定續期收據或同張帳單收足才算付清，保留成功編號。未收足交財會，有失敗優先保留失敗原筆，否則保留部分收款原筆。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_k_*`、`test_g3_*`、`test_j1_*`、`test_j2_*`、`test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
 | F3 排除付款或交付障礙 | 需修改 | 待辦改為查原付款，標明政策待核定 | 流程 `test_f_e02_*` |
 | F4 分清障礙與不續約意向 | 缺 | 未付款且符合條件時，明示不滿或取消才可建留存機會。已付款則交客服處理原問題，不能再銷售 | 流程 `test_f_only_a_renewal_*` |
 | F5 可履行固定方案 | 已符合 | — | v4 QA `test_verified_conversion_*` |
@@ -369,3 +369,26 @@ J1 前版 5b142ea7，J1 修正後候選 ba16b3444851826ae46c296676df62cff5263dde
 | 同服務後繼契約，無付款 | 原事件停在原判斷，新事件跨期先判原權益失效 | 期初前後均已續，保留不滿或取消的客服分流。 |
 
 只比對原事件的續約事實及判斷結果。未變更不新增歷程，已指派事件不重派。M02、M14、API、事件及資料表維持原契約。
+
+本輪基點 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599。修正後程式及測試版本 d19a1856f4702c603f960b8f087af7603247999d，後續只記錄證據。測試環境同 J1，Python 3.12，TestClient 行程內 HTTP。合成時鐘、會員、支付提供者與事件來源，M02 自動續訂旗標由 fixture 設定。後繼契約用 follow_on 寫入 M02，另由 G3 走同契約正式修約、付款 webhook 與 M02 tick 查核實際權益。K2 使用契約營運身分及 ETag 呼叫終止路由。
+
+| 驗證項 | 結果與證據 |
+| --- | --- |
+| 原版對照 | 607bbe91 僅加測試，產品為 ba16b344。下方 run_cases qa/test_ux_v5_opportunity.py -k test_k_ 退出 1，12 failed、20 passed、48 deselected。無付款跨期 4 組、終止 4 組及後繼契約 4 組失敗。未決、失敗、部分及全額付款對照 16 組全過。 |
+| K1、K2 與後繼契約 | apps/api/src/modules/crm/ux_sources.py 的 _renewal_changed 比對付款、原筆 ID、後繼契約及 _renewal_fact_checks 的結果。_evaluate 在聯絡限制之前用同一組檢查。沿用 prior_service_inactive 與 contract_operations。S11.1 ScreeningDrawer.tsx 使用 sourceLabels.ts 的 none「沒有續約付款」。 |
+| 中途回歸 | d8a590ac 無付款 8 passed，退出 0。CRM 非畫面退出 1，190 passed、1 failed、1 deselected。test_d_step1_a_misfiled_case_leaves_the_period_unanswered 顯示僅改模式誤重開已轉客服的案，7b23f5e3 限定比對欄位。037b5d34 的 G3 與人工對照退出 1，4 passed、1 failed。期初後補扣會直接開通，d19a1856 改驗已續及 active 權益與收款編號，保留期初前扣款未開通的斷言。 |
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+run_cases() {
+  python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short "$@"
+}
+run_cases tests/modules/crm qa/test_ux_v4_crm.py tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py -k 'not test_opportunity_screens'
+run_cases qa/test_ux_v5_opportunity.py -k 'test_k_automatic and (billed or none or successor or terminated)'
+run_cases qa/test_ux_v5_opportunity.py -k 'test_k_automatic and not (billed or none or successor or terminated)'
+run_cases qa/test_ux_v5_opportunity.py -k 'not test_k_automatic and not (j1 or j2 or h1 or h2 or g3)'
+run_cases qa/test_ux_v5_opportunity.py -k 'j1 or j2 or h1 or h2 or g3'
+run_cases tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
+node --test apps/admin/tests/source-opportunity.test.mjs
+python3 scripts/validate_contracts.py
+```
