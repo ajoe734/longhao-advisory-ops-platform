@@ -7457,6 +7457,23 @@
       "selected_portfolio_refs": []
     }
   },
+  "list_portfolio_matching_overdue_notices": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "notices": []
+    }
+  },
+  "list_member_portfolio_matching_overdue_notices": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "notices": []
+    }
+  },
   "get_payment_trace": {
     "module": "M14",
     "request": null,
