@@ -2241,3 +2241,60 @@ node --test --test-name-pattern='switching capacity|without capacity|company acc
 ```
 
 §11.34、§11.36 跨範圍接回仍待財務 #665、歸屬 #678 與 Supervisor 協調。未鎖候選。operational_acceptance_sha 與 ux_v5_acceptance_report 待整合後 hosted 驗收，含正式 PG16、Windows、1440×900。此 VM 禁啟預覽與瀏覽器服務。
+
+### 11.44 UC-04-D S04.3 手動續約與 DEV-16 接回
+
+本輪 owner 自查，前版 8c23a60de70e179d3573e32991027a99bc84014f，UI 修正 49e323367deec263397c71a417bbc09e3c1a0204，交接提案 8ced35ad403519390e613af2373a01ba7709cb77。dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480。API、事件與資料庫未更動，無 migration。以下為階段證據。
+
+| 觸發 | 正式依據與修正 | 重現及結果 |
+|---|---|---|
+| 最新期缺列、選定服務不同 | M02 service.py 的 _contract_view 以最大 ends_at 給 service_ends_at。apps/admin/src/features/contracts_entitlements/renewalInstruction.ts 抽出 latestServices，手動與自動續訂共用期末、服務項目、UUID 及期別核對，意願欄另驗 | 舊可選接續。ContractChangePanel.tsx 現提示重讀並擋送單，仍可準備單約終止 |
+| 相鄰截止時間差一微秒且最新列在前 | 同抽屜取消 Date.parse 排序，取精確期末對應的費用，終止截止另判。screens/onboarding.tsx 的 change 送出 effective_at 及 service_selections | 舊帶入 36000.00，新送 42000.00 與正確微秒。人工極短測試期間只驗日期精度，不表示產品核准此期間 |
+| #678 接收續訂意願 | 舊 attribution.patch 在 580fe6a5c5964ddc82082c5283398b519593c382 的 crm/service.py、synthetic_sources.py、workers/tasks/crm/consumer.py 套用失敗，退出 1。tests/modules/contracts_entitlements/handoff/attribution-dev16.patch 保留 DEV-16 的負責人、申訴、claim、收件檢查，整合不續訂及付款查證 | 新提案在獨立 index 套用比對一致。#678 用新版取代舊版，兩者勿疊套。§11.34 舊版重現仍保留原補丁。未修改 CRM 或財務正式檔 |
+| operational_acceptance_sha、ux_v5_acceptance_report | #665、#678 仍 OPEN，待 Supervisor 協調跨卡接回、trace.patch 與案例聯集 | 尚未鎖候選。PG16、Windows、1440×900、完整 CI、外部串接及合併驗收待驗 |
+
+Node 22.23.5、TypeScript 7.0.2，apps/admin/tests/subscription-change.test.mjs 掛載正式元件、模擬 HTTP。舊版三敗退出 1，dev 合成樹三過退出 0。3d47ff32 首次 tsc 退出 1，嚴格索引未縮窄第一列，49e32336 補守衛後 tsc 及兩檔 111 過、零跳過，均退出 0。
+
+```bash
+set -eo pipefail
+f=apps/admin/tests/subscription-change.test.mjs
+for rev in 8c23a60de70e179d3573e32991027a99bc84014f $(git merge-tree --write-tree 49e323367deec263397c71a417bbc09e3c1a0204 b922c77ee17be4fad2eca39dbaf1cd60c9a6e480); do
+  d=$(mktemp -d)
+  git archive "$rev" apps/admin | tar -xC "$d"
+  cp "$f" "$d/$f"
+  ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+  node --test --test-name-pattern='manual renewal' "$d/$f" | grep -E 'not ok|# pass|# fail|actual:' || echo "exit=$?"
+done
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+```
+
+Python 3.12.3，隔離副本與合成事件。A 以 #678 與本卡合成，套新提案與 renewal-regressions.patch。首次另試 finance.patch 因缺 #665 在 finance_control/service.py:5 退出 1，A 不含財務補丁。CRM 289 過 1 跳過退出 0。副本缺 node_modules，連入後單跑 stdio 與 JSDOM 畫面 1 過退出 0。
+
+B 以 #665 c1fe12e65abaefa108af65c4320450ae910574b8 與本卡合成，覆入 A 的 CRM、測試及 synthetic_seed。原 merge-tree 退出 1，僅 api/schema-index.json 與 qa/test-catalog.json 衝突。前者用產生器重建，後者未供此診斷使用，仍待整合。三份財務補丁套用退出 0。F-E04 2 過 19 未選，整檔 21 過，均退出 0。§11.36 G14 原 500 元在預覽 409 refund_allocation_exceeds_source 退出 1，未到歸屬判斷。small.py 只改該案金額為 1 元，先終止再部分退款保留裁決、促成人與成功數，1 過 28 未選退出 0。兩案不可互代。以上未代表正式合併。
+
+```bash
+d=$(mktemp -d)
+h=tests/modules/contracts_entitlements/handoff
+a=$(git merge-tree --write-tree 49e32336 580fe6a5)
+b=$(git merge-tree --write-tree 49e32336 c1fe12e6 | head -1)
+mkdir "$d/run" "$d/combo"
+git archive "$a" | tar -xC "$d/run"
+git archive "$b" | tar -xC "$d/combo"
+git archive "$a" apps/api/src/modules/crm workers/tasks/crm tests/modules/crm apps/api/src/longhao_platform/synthetic_seed.py | tar -xC "$d/combo"
+cp "$h/attribution-dev16.patch" "$d/new.patch"
+subscription_tests() {
+  PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short "$@"
+}
+(cd "$d/run" && git apply "$d/new.patch" && git apply "$h/renewal-regressions.patch" && subscription_tests tests/modules/crm -x)
+ln -s "$(realpath apps/admin/node_modules)" "$d/run/apps/admin/node_modules"
+(cd "$d/run" && subscription_tests tests/modules/crm/test_ux5_opportunity_screens.py)
+cd "$d/combo" || exit 1
+for p in finance.patch ledger-inbox.diff ledger-renewal.diff renewal-regressions.patch; do git apply "$h/$p" || exit 1; done
+git apply "$d/new.patch" && python3 api/build_contracts.py
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -rs
+sed -n '175,484p' tests/modules/ownership_pool/ux5-attribution-subflow-behavior.md > gaps.py
+sed '/^def test_g14_/,/^def test_g15_/s/500/1/g' gaps.py > small.py
+subscription_tests gaps.py -k g14
+subscription_tests small.py -k g14
+```
