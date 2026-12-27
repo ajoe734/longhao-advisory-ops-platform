@@ -58,6 +58,7 @@ class ManifestTests(unittest.TestCase):
     def test_manifest_valid_and_rejects_missing_or_duplicate(self):
         parsed = rm.manifest()
         self.assertEqual(list(parsed), rm.ROWS)
+        self.assertTrue(json.dumps(parsed, ensure_ascii=False))
         doc = (rm.HERE / "README.md").read_text(encoding="utf-8")
         line = next(l for l in doc.splitlines() if l.startswith("|S03.1-eligible|"))
         for bad in (doc.replace(line, ""), doc.replace(line, line + "\n" + line)):

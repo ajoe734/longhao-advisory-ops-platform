@@ -836,8 +836,8 @@ async function main() {
         console.error(`[FAIL] ${phaseId} @ ${phase.first_failed_step}: ${phase.error}`);
         process.exitCode = 1;
       } finally {
-        writeFileSync(join(output, "receipt.json"), JSON.stringify(trace, null, 2));
         await context.close();
+        writeFileSync(join(output, "receipt.json"), JSON.stringify(trace, null, 2));
       }
     }
   } finally {

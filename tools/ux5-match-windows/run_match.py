@@ -309,7 +309,7 @@ def parse_manifest(markdown: str) -> dict[str, dict[str, object]]:
             "entry": entry,
             "terminal": terminal,
             "assertions": assertions,
-            "drawer_assertions": expected_spec["drawer_assertions"],
+            "drawer_assertions": sorted(expected_spec["drawer_assertions"]),
         }
     return parsed
 
