@@ -529,3 +529,17 @@ python3 -m pytest -q --tb=short \
 若分工處理，使用 `git apply --include='qa/*' tests/modules/research/ux5-steward.patch`
 或 `git apply --include='tests/modules/analytics/*' tests/modules/research/ux5-steward.patch`。
 正式納入後移除提案檔並重新驗證。#609 完整檢查仍失敗，未交新候選。
+
+### #609 跨模組阻擋複驗（2026-12-28）
+
+基底 `origin/dev@b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`，執行版本
+`codex2/ux5-research@2b8c233c26f41b1d9b42731ddf10c786e4d23afa`。
+相對 #609 的 `bfbc0361b3a775b5fa6f165b7f766cb887a4f48d` 僅新增提案及證據。
+三個受影響測試檔與 dev 一致，仍在本卡範圍外。
+
+| 項目 | 重跑命令與實際結果 |
+| --- | --- |
+| #609 job 161199262422 | 上節跨模組重現命令原檔 5 failed、1 warning，exit 1。依表序為 409 RESEARCH_DUTY_INACTIVE、承辦人遮蔽及 StopIteration、缺 review_case_id、422 contacted_at。提案仍通過 `git apply --check tests/modules/research/ux5-steward.patch`，exit 0，未套用。 |
+| UC-06、UC-07 | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short <path>` 每次一個路徑。qa/test_ux_v5_research.py 30 passed、tests/modules/research 58 passed、tests/modules/agora_review 158 passed、tests/modules/report_signature 131 passed，各 exit 0、1 Starlette 棄用警告。首輪合跑因同名 conftest 匯入衝突收集失敗 7 項，exit 2。 |
+| S06.1 至 S07.2 | `node --test --test-concurrency=1 tests/modules/research/ux5-*.test.mjs tests/modules/report_signature/ux5-*.test.mjs apps/admin/tests/research-layout.test.mjs` 316 passed、2 skipped，exit 0。1440×900 Chrome 畫面待 hosted 驗證。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 均未完成。待 Supervisor 協調三檔範圍後套用、回歸、新候選快檢及獨立審查。未變更契約、migration、正式設定，未測外部供應端。 |
