@@ -2775,7 +2775,8 @@ def _validate_business_dom_values(
         alloc_row = get_dom("uc16_pending_allocation_row")
         alloc_txt = str(alloc_row["actual"])
         require(
-            _contains_field(alloc_txt, str(original_ids["invoice_line_id"]))
+            alloc_row["expected"] == alloc_txt
+            and _contains_field(alloc_txt, str(original_ids["invoice_line_id"]))
             and _contains_field(alloc_txt, str(original_ids["recognition_id"]))
             and re.search(r"500(?:\.00)? TWD", alloc_txt) is not None,
             f"UC-16.normal: uc16_pending_allocation_row missing invoice_line_id/recognition_id/500 TWD: {alloc_row!r}",

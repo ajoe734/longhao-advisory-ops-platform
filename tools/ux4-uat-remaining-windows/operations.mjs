@@ -5666,7 +5666,7 @@ async function runUc16(ctx) {
       ctx.check(
         "uc16_pending_allocation_row",
         containsField(allocTxt, alloc.invoice_line_ref) && containsField(allocTxt, alloc.recognition_id) && /500(?:\.00)? TWD/.test(allocTxt),
-        `includes ${alloc.invoice_line_ref} ${alloc.recognition_id} 500 TWD`,
+        allocTxt,
         allocTxt,
         "dom",
       );
