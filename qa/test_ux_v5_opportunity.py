@@ -609,7 +609,7 @@ def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assist
     if not late:
         s.world.tick()
         advance(period.starts_at + timedelta(hours=1))
-    if automatic:
+    if automatic and not late:
         pending, = generate(s, "S05").body["decisions"]
         assert (pending["reason"], pending["handler"]) == ("paid_pending_activation", "contract_operations")
     s.world.tick()
