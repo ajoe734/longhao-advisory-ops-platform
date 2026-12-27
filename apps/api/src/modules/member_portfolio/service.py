@@ -97,6 +97,10 @@ def empty_state() -> dict[str, Any]:
     }
 
 
+def _public_source(source: dict) -> dict:
+    return {key: value for key, value in source.items() if key != "_interrupted"}
+
+
 def stored_state(state: Mapping[str, Any]) -> dict:
     """Keep the original four-field aggregate until optional histories actually exist."""
     optional = {"reference_requests", "data_requests", "discrepancies", "privacy_requests", "review_resolutions", "source_conflict"}
@@ -665,8 +669,8 @@ class MemberPortfolioService:
                 "policy_text": POLICY_TEXT,
                 "authorization": authorization if can_read_content else None,
                 "authorization_history": state["authorizations"] if member else [],
-                "portfolio": state["portfolio"] if source_shown else None,
-                "source_history": state["source_history"] if source_shown else [],
+                "portfolio": _public_source(state["portfolio"]) if source_shown and state["portfolio"] else None,
+                "source_history": [_public_source(row) for row in state["source_history"]] if source_shown else [],
                 "entitlement_id": str(service.entitlement_id) if service.entitlement_id else None,
                 "entitlement_valid_until": wire_time(service.valid_until) if service.valid_until else None,
                 "decisions": decisions,
@@ -1007,6 +1011,13 @@ class MemberPortfolioService:
         }
         if source.holdings_digest is not None:
             entry["holdings_digest"] = source.holdings_digest
+        # Freeze continuity at bind time in the existing snapshot JSON. Later
+        # policy changes must not undo a hold or invalidate a normal refresh.
+        if previous:
+            entry["_interrupted"] = (
+                conflict is not None or now >= parse_time(previous["source_valid_until"])
+                or self._freshness_exceeded(parse_time(previous["source_as_of"]), now)
+            )
         state["portfolio"] = entry
         state["source_history"].append(entry)
         # G8: same-timestamp contradicting snapshots stay on record and immediately hold new advice.
@@ -1433,8 +1444,20 @@ class MemberPortfolioService:
                 return "verified", ExecutionTarget(source, matches[0])
         return ("administrative" if self.policy.administrative_closure else "blocked"), None
 
-    @staticmethod
-    def _decision_binding(binding, row, state):
+    def _interrupted(self, source, successor, state):
+        if "_interrupted" in successor:
+            return successor["_interrupted"]
+        # Legacy snapshots predate the continuity flag.
+        bound = parse_time(successor["bound_at"])
+        conflict = state.get("source_conflict") or {}
+        return (
+            bound >= parse_time(source["source_valid_until"])
+            or self._freshness_exceeded(parse_time(source["source_as_of"]), bound)
+            or any(item.get("resolved_by_snapshot_id") == successor["source_snapshot_id"]
+                   for item in [conflict, *conflict.get("history", ())])
+        )
+
+    def _decision_binding(self, binding, row, state):
         if (row.tenant_id != binding.tenant_id or row.member_portfolio_ref != binding.member_portfolio_ref
                 or row.customer_id != binding.customer_id or row.agent_ref != binding.agent_ref
                 or row.authorization_id != binding.authorization_id or row.profile_version != binding.profile_version
@@ -1446,11 +1469,9 @@ class MemberPortfolioService:
             return None
         history = state["source_history"]
         # Only uninterrupted refreshes preserve a previously delivered decision.
-        # A later refresh must never bridge a gap after a source expired.
         for index in range(len(history) - 1, -1, -1):
             source = history[index]
-            if (index + 1 < len(history)
-                    and parse_time(history[index + 1]["bound_at"]) >= parse_time(source["source_valid_until"])):
+            if index + 1 < len(history) and self._interrupted(source, history[index + 1], state):
                 return None
             if (source["source_snapshot_id"] == str(row.source_snapshot_id)
                     and source["authorization_id"] == str(binding.authorization_id)
