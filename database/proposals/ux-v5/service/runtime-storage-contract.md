@@ -67,3 +67,17 @@ carry over 既有 `database/proposals/M13/001_service_cases.sql` 的全部內容
   本卡範圍。
 - 正式 migration 晉升、`longhao_m13` 權限最終核發、`database/tools/verify_database.py` 全量驗收、RLS
   在真實連線使用者下的完整回歸，均由資料 steward 於 integration 階段另行確認。
+
+## UX5-SERVICE 增補欄位
+
+`persistence.sql` 第 3 節新增下列儲存內容，均由 `PostgresRepository` 讀寫，並在連線時檢查欄位是否存在。
+
+| 位置 | 內容 | 資料庫約束 |
+| --- | --- | --- |
+| `support.service_activity` | 會員活動、預算、逐人出席與聯絡意願歷程 | 租戶 RLS、版本 CAS、取消須有原因 |
+| `support.case_file` | 更正版引用、原交付追蹤、併入原案、來源活動、研究需求 | 併入原案者必為 `closed`；恢復時間不得早於受影響時間 |
+| `support.sla_event` | 下一步與期限、受限標記 | 沿用只增不改 |
+| `support.response_draft` | 所依據的正式研究 | 外鍵至 `publication.publication` |
+| `support.fulfillment` | 工時來源、原始分鐘、校正理由與被取代的紀錄；行政工時可不連契約服務 | 每筆只能校正一次；同一來源紀錄只計一次 |
+
+本檔仍是 proposal，併入 `database/migrations/` 與編號由資料負責人處理。

@@ -204,7 +204,7 @@ def test_qualified_analyst_and_published_standard_member_fulfillment(scenario, s
     assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == logged.body
     page = s.call(AGENT, "GET", reference).body
     validate(schemas, "ServiceFulfillmentPage", page)
-    assert page["items"] == [logged.body]
+    assert page["items"] == [{**logged.body, "allowed_actions": []}]
     assert logged.body["contract_service_id"] == profile["contract_service_id"]
     assert logged.body["report_version_id"] == publication["report_version_id"]
     assert logged.body["minutes_spent"] == 35 and logged.body["performed_by"] == s.actor(ANALYST)

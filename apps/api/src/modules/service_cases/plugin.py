@@ -42,14 +42,19 @@ from .ports import (
     FakeTechnicalResults,
     FakeContactEvidence,
     FakeRefundOutcomes,
+    FakeWorkTimes,
 )
 from .repository import InMemoryRepository, Repository
 from .service import ServiceCaseService
 from .synthetic_annual_review import SyntheticAnnualReviewSource
 from .synthetic_costs import SyntheticFinanceCosts
 from .synthetic_fulfillment import FakeServiceQualifications, SyntheticServiceEvidence
+from .synthetic_sources import SyntheticCaseSources, SyntheticRefundOutcomes, SyntheticReviewAvailability
 
 MODULE_ID = "M13"
+
+# Cost evidence belongs to the service supervisor only. Nobody else is given the scope.
+_ROLE_SCOPES = {"service_supervisor": frozenset({"service_cost:read"})}
 
 
 class _RegisteredCaseService(ServiceCaseService):
@@ -89,6 +94,8 @@ def _context_resolver(runtime: Any):
             "roles": principal.roles,
             "principal_type": principal_type,
         }
+        if principal_type == "staff":
+            kwargs["scopes"] = frozenset().union(*(_ROLE_SCOPES.get(role, ()) for role in principal.roles))
         if "customer_id" in names:
             # A signed-in member acts as the M01 customer its LegendFlow identity is linked to.
             customer = world.customer_for(str(principal.actor_id)) if world is not None else str(principal.actor_id)
@@ -129,14 +136,18 @@ def register(runtime: Any) -> None:
     suppression = FakeSuppressionRequests()
     technical = FakeTechnicalResults()
     contacts = FakeContactEvidence()
-    refunds = FakeRefundOutcomes()
+    work_times = FakeWorkTimes()
     world = world_for(runtime)
+    refunds = SyntheticRefundOutcomes(world) if world is not None else FakeRefundOutcomes()
     annual_source = getattr(runtime, "annual_review_source", None)
     if annual_source is None and world is not None and env in {"development", "test"}:
         annual_source = SyntheticAnnualReviewSource(world)
     finance_costs = getattr(runtime, "finance_costs", None)
     if finance_costs is None and world is not None and env in {"development", "test"}:
         finance_costs = SyntheticFinanceCosts(environment=env)
+    availability = getattr(runtime, "review_availability", None)
+    if availability is None and world is not None and env in {"development", "test"}:
+        availability = SyntheticReviewAvailability()
     qualifications: ServiceQualificationPort | None = getattr(runtime, "service_qualifications", None)
     if qualifications is None and world is not None and env in {"development", "test"}:
         qualifications = FakeServiceQualifications()
@@ -157,7 +168,9 @@ def register(runtime: Any) -> None:
         service_evidence=SyntheticServiceEvidence(world) if world is not None else None,
         finance_costs=finance_costs,
         annual_review_source=annual_source,
-        review_availability=getattr(runtime, "review_availability", None),
+        review_availability=availability,
+        sources=SyntheticCaseSources(world) if world is not None else None,
+        work_times=work_times,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 
@@ -169,6 +182,7 @@ def register(runtime: Any) -> None:
             repository,
             consumer=M13EventConsumer(repository, refunds),
             refund_outcomes=refunds, technical_results=technical, contact_evidence=contacts,
+            work_times=work_times,
             evidence_sink=lambda tenant, asset_id, record: assets.add(
                 tenant, asset_id, record.content,
             ) if record.classification != "aml_restricted" else None,
