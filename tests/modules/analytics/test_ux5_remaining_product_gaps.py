@@ -4592,6 +4592,12 @@ def test_g12c_obligation_correction_timeline_missing_review_and_fractional_secon
     assert unrel_r["gaps"] == [] and unrel_r["total"] == 0 and unrel_v["denominator"] == "0"
 
     # Also test when a later v5 reschedule runs at t+420s (v_corr=4 < case.version=5)
+    t294 = t0 + timedelta(seconds=294)
+    t295 = t0 + timedelta(seconds=295)
+    t299 = t0 + timedelta(seconds=299)
+    t299_us = t0 + timedelta(seconds=299, microseconds=999999)
+    t420 = t0 + timedelta(seconds=420)
+
     env.repo.replace_for_test(deepcopy(base_state))
     env.clock.advance(120)  # t+420s
     resched = change(
@@ -4601,14 +4607,99 @@ def test_g12c_obligation_correction_timeline_missing_review_and_fractional_secon
     assert resched.status == 200 and resched.data["version"] == 5
     resched_state = deepcopy(env.repo.snapshot())
 
-    for bad_ts in (t60, t240, t360):
+    # Unmodified resched_state baseline: t299 -> (1, 0), t300 -> (0, 1)
+    for tz_dt in (t299, t299.astimezone(TAIPEI)):
+        rb22, _ = _query(env.analytics, env.sup, d22, d23, tz_dt.isoformat())
+        rb23, _ = _query(env.analytics, env.sup, d23, d24, tz_dt.isoformat())
+        assert (rb22["total"], rb23["total"]) == (1, 0) and rb22["gaps"] == [] and rb23["gaps"] == []
+    rb22_300, _ = _query(env.analytics, env.sup, d22, d23, t300.isoformat())
+    rb23_300, _ = _query(env.analytics, env.sup, d23, d24, t300.isoformat())
+    assert (rb22_300["total"], rb23_300["total"]) == (0, 1) and rb22_300["gaps"] == [] and rb23_300["gaps"] == []
+
+    # Hard violations (t60 < v3 +180s, t360 > audit +300s) fail closed across all cutoffs
+    for bad_ts in (t60, t360):
         st_bad_ts = deepcopy(resched_state)
         st_bad_ts.inbox[ik] = replace(st_bad_ts.inbox[ik], applied_at=bad_ts)
         env.repo.replace_for_test(st_bad_ts)
-        for a, b in ((d22, d23), (d23, d24)):
-            rec_g, view_g = _query(env.analytics, env.sup, a, b, t120.isoformat())
-            assert rec_g["gaps"] and rec_g["total"] == 0, (bad_ts, a, b, rec_g, view_g)
-            assert view_g["state"] == "unavailable" and view_g["denominator"] is None
+        for at_dt in (t120, t299, t300):
+            for a, b in ((d22, d23), (d23, d24)):
+                rec_g, view_g = _query(env.analytics, env.sup, a, b, at_dt.isoformat())
+                assert rec_g["gaps"] and rec_g["total"] == 0, (bad_ts, at_dt, a, b, rec_g, view_g)
+                assert view_g["state"] == "unavailable" and view_g["denominator"] is None
+        ur_h, uv_h = _query(env.analytics, env.sup, d26, d27, t299.isoformat())
+        assert ur_h["gaps"] == [] and ur_h["total"] == 0 and uv_h["denominator"] == "0"
+
+    # R10 follow-up Finding 1: backdating inbox.applied_at within (v3, t_aud) must NEVER rewrite history
+    for bad_ts in (t299, t295, t294, t240, t299_us):
+        st_bad_ts = deepcopy(resched_state)
+        st_bad_ts.inbox[ik] = replace(st_bad_ts.inbox[ik], applied_at=bad_ts)
+        env.repo.replace_for_test(st_bad_ts)
+        gap_cutoffs = (bad_ts,) if bad_ts > t299 else (bad_ts, t299)
+        for at_dt in gap_cutoffs:
+            for tz_dt in (at_dt, at_dt.astimezone(TAIPEI)):
+                for a, b in ((d22, d23), (d23, d24)):
+                    rec_g, view_g = _query(env.analytics, env.sup, a, b, tz_dt.isoformat())
+                    assert rec_g["gaps"] and rec_g["total"] == 0, (bad_ts, tz_dt, a, b, rec_g, view_g)
+                    assert view_g["state"] == "unavailable" and view_g["denominator"] is None
+        if bad_ts > t299:
+            pre_t299_22, _ = _query(env.analytics, env.sup, d22, d23, t299.isoformat())
+            pre_t299_23, _ = _query(env.analytics, env.sup, d23, d24, t299.isoformat())
+            assert (pre_t299_22["total"], pre_t299_23["total"]) == (1, 0) and pre_t299_22["gaps"] == [] and pre_t299_23["gaps"] == []
+        ur_b, uv_b = _query(env.analytics, env.sup, d26, d27, t299.isoformat())
+        assert ur_b["gaps"] == [] and ur_b["total"] == 0 and uv_b["denominator"] == "0"
+        pre22, _ = _query(env.analytics, env.sup, d22, d23, t120.isoformat())
+        pre23, _ = _query(env.analytics, env.sup, d23, d24, t120.isoformat())
+        assert (pre22["total"], pre23["total"]) == (1, 0) and pre22["gaps"] == [] and pre23["gaps"] == []
+        post22, _ = _query(env.analytics, env.sup, d22, d23, t300.isoformat())
+        post23, _ = _query(env.analytics, env.sup, d23, d24, t300.isoformat())
+        assert (post22["total"], post23["total"]) == (0, 1) and post22["gaps"] == [] and post23["gaps"] == []
+        if bad_ts == t299:
+            before_t299_rev = (
+                _query(env.analytics, env.sup, d22, d23, t299.isoformat()),
+                _query(env.analytics, env.sup, d23, d24, t299.isoformat()),
+            )
+            _reverse_m13_state(env.repo)
+            assert (
+                _query(env.analytics, env.sup, d22, d23, t299.isoformat()),
+                _query(env.analytics, env.sup, d23, d24, t299.isoformat()),
+            ) == before_t299_rev
+
+    # R10 follow-up Finding 1 stronger counterexample: f_v4.due_at = t300 with applied_at backdated to t299 (< due_at)
+    env2 = _make_m13_annual_env()
+    env2.clock.advance(180)
+    assert change(env2.s, env2.agent, env2.case_id, 2, "scheduled", appointment_at=env2.wire_time(t0 + timedelta(hours=1))).status == 200
+    env2.clock.advance(120)  # t+300s
+    f_due300 = replace(env2.fact, due_at=t300, version=4, correction_reason="due-at-300")
+    register(env2.s, f_due300)
+    ev_due300 = event(f_due300)
+    assert receive(env2.s, env2.caller, ev_due300, "r10-due300-v4", 4).status == 200
+    env2.clock.advance(120)  # t+420s
+    assert change(
+        env2.s, env2.agent, env2.case_id, 4, "rescheduled",
+        appointment_at=env2.wire_time(t0 + timedelta(hours=2)), reason="調整時段",
+    ).status == 200
+    env2_base = deepcopy(env2.repo.snapshot())
+    for tz_dt in (t299, t299.astimezone(TAIPEI)):
+        e2_22, _ = _query(env2.analytics, env2.sup, d22, d23, tz_dt.isoformat())
+        e2_23, _ = _query(env2.analytics, env2.sup, d23, d24, tz_dt.isoformat())
+        assert (e2_22["total"], e2_23["total"]) == (1, 0) and e2_22["gaps"] == [] and e2_23["gaps"] == []
+    e2_22_300, _ = _query(env2.analytics, env2.sup, d22, d23, t300.isoformat())
+    e2_23_300, _ = _query(env2.analytics, env2.sup, d23, d24, t300.isoformat())
+    assert (e2_22_300["total"], e2_23_300["total"]) == (0, 1) and e2_22_300["gaps"] == [] and e2_23_300["gaps"] == []
+
+    ik2 = (env2.TENANT, "M13", "M02", ev_due300["event_id"])
+    for bad_bound_ts in (t299, f_due300.valid_until):
+        st_bound = deepcopy(env2_base)
+        st_bound.inbox[ik2] = replace(st_bound.inbox[ik2], applied_at=bad_bound_ts)
+        env2.repo.replace_for_test(st_bound)
+        for at_dt in (t120, t299, t300, t420):
+            for tz_dt in (at_dt, at_dt.astimezone(TAIPEI)):
+                for a, b in ((d22, d23), (d23, d24)):
+                    rec_g, view_g = _query(env2.analytics, env2.sup, a, b, tz_dt.isoformat())
+                    assert rec_g["gaps"] and rec_g["total"] == 0, (bad_bound_ts, tz_dt, a, b, rec_g, view_g)
+                    assert view_g["state"] == "unavailable" and view_g["denominator"] is None
+        ur_e2, uv_e2 = _query(env2.analytics, env2.sup, d26, d27, t299.isoformat())
+        assert ur_e2["gaps"] == [] and ur_e2["total"] == 0 and uv_e2["denominator"] == "0"
 
     # Legitimate replay after schedule AND after reschedule MUST stay valid
     env.repo.replace_for_test(deepcopy(base_state))
@@ -4640,6 +4731,114 @@ def test_g12c_obligation_correction_timeline_missing_review_and_fractional_secon
         _query(env.analytics, env.sup, d23, d24, t300.isoformat()),
     ) == before_replay_rev
 
+    # R10 follow-up Finding 2: legitimate slow audit (+6s after mutate) MUST NOT be rejected
+    es_delay = _make_m13_annual_env()
+    t0_d = es_delay.NOW
+    d_299 = t0_d + timedelta(seconds=299)
+    d_300 = t0_d + timedelta(seconds=300)
+    d_305 = t0_d + timedelta(seconds=305)
+    d_306 = t0_d + timedelta(seconds=306)
+    d_500 = t0_d + timedelta(seconds=500)
+    orig_delay_clock = es_delay.s._clock
+    delay_iter = iter((d_300, d_306, d_306))
+    es_delay.s._clock = lambda: next(delay_iter)
+    f_delay = replace(es_delay.fact, due_at=t0_d, version=4, correction_reason="delay")
+    register(es_delay.s, f_delay)
+    ev_delay = event(f_delay)
+    resp_delay = receive(es_delay.s, es_delay.caller, ev_delay, "delayed-corr-v4", 4)
+    es_delay.s._clock = orig_delay_clock
+    assert resp_delay.status == 200
+    es_delay.clock.advance(500)
+
+    delay_snap = deepcopy(es_delay.repo.snapshot())
+    delay_case = delay_snap.cases[(es_delay.TENANT, es_delay.case_id)]
+    delay_inbox = delay_snap.inbox[(es_delay.TENANT, "M13", "M02", ev_delay["event_id"])]
+    delay_audit = next(
+        ev for ev in delay_snap.audit_events
+        if ev.aggregate_id == es_delay.case_id and ev.action == "m13.receive_annual_review_due" and ev.aggregate_version == 3
+    )
+    assert delay_case.updated_at == delay_inbox.applied_at == d_300
+    assert delay_audit.recorded_at == d_306
+
+    for tz_dt in (d_299, d_299.astimezone(TAIPEI)):
+        rd22, _ = _query(es_delay.analytics, es_delay.sup, d22, d23, tz_dt.isoformat())
+        rd23, _ = _query(es_delay.analytics, es_delay.sup, d23, d24, tz_dt.isoformat())
+        assert (rd22["total"], rd23["total"]) == (1, 0) and rd22["gaps"] == [] and rd23["gaps"] == []
+    for at_dt in (d_300, d_500):
+        for tz_dt in (at_dt, at_dt.astimezone(TAIPEI)):
+            rd22_p, _ = _query(es_delay.analytics, es_delay.sup, d22, d23, tz_dt.isoformat())
+            rd23_p, vd23_p = _query(es_delay.analytics, es_delay.sup, d23, d24, tz_dt.isoformat())
+            assert (rd22_p["total"], rd23_p["total"]) == (0, 1) and rd22_p["gaps"] == [] and rd23_p["gaps"] == []
+            assert vd23_p["state"] == "complete" and vd23_p["denominator"] == "1"
+    ur_d, uv_d = _query(es_delay.analytics, es_delay.sup, d26, d27, d_500.isoformat())
+    assert ur_d["gaps"] == [] and ur_d["total"] == 0 and uv_d["denominator"] == "0"
+
+    before_delay_rev = (
+        _query(es_delay.analytics, es_delay.sup, d23, d24, d_299.isoformat()),
+        _query(es_delay.analytics, es_delay.sup, d23, d24, d_500.isoformat()),
+    )
+    _reverse_m13_state(es_delay.repo)
+    assert (
+        _query(es_delay.analytics, es_delay.sup, d23, d24, d_299.isoformat()),
+        _query(es_delay.analytics, es_delay.sup, d23, d24, d_500.isoformat()),
+    ) == before_delay_rev
+
+    # Cross-tenant isolation on slow-audit case
+    st_delay_xt = deepcopy(delay_snap)
+    st_delay_xt.audit_events.append(AuditEvent(
+        id=str(uuid4()), tenant_id=OTHER_TENANT, actor_id=str(uuid4()), purpose="operations",
+        action="m13.receive_annual_review_due", aggregate_type="service_case", aggregate_id=es_delay.case_id,
+        aggregate_version=4, correlation_id=str(uuid4()), result="succeeded", reason_code=None, recorded_at=d_299,
+    ))
+    xt_ev_id = str(uuid4())
+    xt_req = {
+        "contract_id": f_delay.contract_id, "obligation_id": f_delay.obligation_id,
+        "cycle_id": f_delay.cycle_id, "due_at": es_delay.wire_time(t0_d),
+        "event_id": xt_ev_id, "source_version": 4,
+    }
+    xt_dig = canonical_hash(xt_req)
+    st_delay_xt.inbox[(OTHER_TENANT, "M13", "M02", xt_ev_id)] = InboxReceipt(
+        OTHER_TENANT, "M13", "M02", xt_ev_id, "contract.annual_review_due",
+        xt_dig, f_delay.obligation_id, 4, "applied", "corrected", d_299,
+    )
+    st_delay_xt.idempotency[(OTHER_TENANT, str(uuid4()), "receive_annual_review_due", "xt-delay-corr")] = IdempotencyReceipt(
+        OTHER_TENANT, str(uuid4()), "receive_annual_review_due", "xt-delay-corr",
+        xt_dig, 200,
+        {
+            "case_id": es_delay.case_id, "event_id": xt_ev_id,
+            "obligation_id": f_delay.obligation_id, "cycle_id": f_delay.cycle_id,
+            "source_version": 4, "initial_due_at": es_delay.wire_time(es_delay.fact.due_at), "version": 4,
+        },
+        None, d_299,
+    )
+    es_delay.repo.replace_for_test(st_delay_xt)
+    rd22_xt, _ = _query(es_delay.analytics, es_delay.sup, d22, d23, d_500.isoformat())
+    rd23_xt, _ = _query(es_delay.analytics, es_delay.sup, d23, d24, d_500.isoformat())
+    assert (rd22_xt["total"], rd23_xt["total"]) == (0, 1) and rd22_xt["gaps"] == [] and rd23_xt["gaps"] == []
+
+    # After a later schedule overwrites case.updated_at, [d_300, d_306) lacks a second mutating timestamp -> fail closed
+    es_delay.repo.replace_for_test(deepcopy(delay_snap))
+    es_delay.clock.value = t0_d + timedelta(seconds=420)
+    assert change(
+        es_delay.s, es_delay.agent, es_delay.case_id, 3, "scheduled",
+        appointment_at=es_delay.wire_time(t0_d + timedelta(hours=1)),
+    ).status == 200
+    es_delay.clock.value = d_500
+    assert _query(es_delay.analytics, es_delay.sup, d22, d23, d_299.isoformat())[0]["total"] == 1
+    assert _query(es_delay.analytics, es_delay.sup, d23, d24, d_299.isoformat())[0]["gaps"] == []
+    for amb_dt in (d_300, d_305):
+        for a, b in ((d22, d23), (d23, d24)):
+            ra, va = _query(es_delay.analytics, es_delay.sup, a, b, amb_dt.isoformat())
+            assert ra["gaps"] and ra["total"] == 0, (amb_dt, a, b, ra, va)
+            assert va["state"] == "unavailable" and va["denominator"] is None
+        ura, uva = _query(es_delay.analytics, es_delay.sup, d26, d27, amb_dt.isoformat())
+        assert ura["gaps"] == [] and ura["total"] == 0 and uva["denominator"] == "0"
+    for ok_dt in (d_306, d_500):
+        ro22, _ = _query(es_delay.analytics, es_delay.sup, d22, d23, ok_dt.isoformat())
+        ro23, vo23 = _query(es_delay.analytics, es_delay.sup, d23, d24, ok_dt.isoformat())
+        assert (ro22["total"], ro23["total"]) == (0, 1) and ro22["gaps"] == [] and ro23["gaps"] == []
+        assert vo23["state"] == "complete" and vo23["denominator"] == "1"
+
     # Stepping clock (+1s per call so inbox.applied_at < audit.recorded_at < idempotency.completed_at) & Taipei clock
     es = _make_m13_annual_env()
     t0_es = es.NOW
@@ -4659,10 +4858,29 @@ def test_g12c_obligation_correction_timeline_missing_review_and_fractional_secon
     es.s._clock = orig_clock
     es.clock.value = step_state["dt"] + timedelta(seconds=60)
     applied_step = es.repo.snapshot().inbox[(es.TENANT, "M13", "M02", ev_step["event_id"])].applied_at
+    audit_step = next(
+        ev.recorded_at for ev in es.repo.snapshot().audit_events
+        if ev.aggregate_id == es.case_id and ev.action == "m13.receive_annual_review_due" and ev.aggregate_version == 3
+    )
     assert _query(es.analytics, es.sup, d22, d23, (applied_step - timedelta(seconds=10)).isoformat())[0]["total"] == 1
     assert _query(es.analytics, es.sup, d23, d24, (applied_step - timedelta(seconds=10)).isoformat())[0]["gaps"] == []
     r23_step, v23_step = _query(es.analytics, es.sup, d23, d24, (applied_step + timedelta(seconds=10)).astimezone(TAIPEI).isoformat())
     assert r23_step["gaps"] == [] and r23_step["total"] == 1 and v23_step["state"] == "complete"
+    # After a later schedule overwrites case.updated_at, [applied_step, audit_step) fails closed
+    assert change(
+        es.s, es.agent, es.case_id, 3, "scheduled",
+        appointment_at=es.wire_time(t0_es + timedelta(hours=1)),
+    ).status == 200
+    assert _query(es.analytics, es.sup, d22, d23, (applied_step - timedelta(seconds=10)).isoformat())[0]["total"] == 1
+    assert _query(es.analytics, es.sup, d23, d24, (applied_step - timedelta(seconds=10)).isoformat())[0]["gaps"] == []
+    for a, b in ((d22, d23), (d23, d24)):
+        rs_amb, vs_amb = _query(es.analytics, es.sup, a, b, applied_step.isoformat())
+        assert rs_amb["gaps"] and rs_amb["total"] == 0 and vs_amb["state"] == "unavailable" and vs_amb["denominator"] is None
+    for ok_s in (audit_step, applied_step + timedelta(seconds=10)):
+        rs22, _ = _query(es.analytics, es.sup, d22, d23, ok_s.isoformat())
+        rs23, vs23 = _query(es.analytics, es.sup, d23, d24, ok_s.isoformat())
+        assert (rs22["total"], rs23["total"]) == (0, 1) and rs22["gaps"] == [] and rs23["gaps"] == []
+        assert vs23["state"] == "complete" and vs23["denominator"] == "1"
 
     # Cross-tenant isolation on Finding 2
     st_xt2 = deepcopy(base_state)

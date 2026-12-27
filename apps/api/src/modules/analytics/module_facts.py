@@ -211,14 +211,12 @@ def _extract_annual_obligation(obj: Any) -> dict[str, Any] | None:
     if type(version) is not int or version < 1:
         return None
     due_at = getattr(obj, "due_at", None)
-    if not isinstance(due_at, datetime) or due_at.utcoffset() is None:
-        return None
     valid_from = getattr(obj, "valid_from", None)
-    if valid_from is not None and (not isinstance(valid_from, datetime) or valid_from.utcoffset() is None):
-        valid_from = None
     valid_until = getattr(obj, "valid_until", None)
-    if valid_until is not None and (not isinstance(valid_until, datetime) or valid_until.utcoffset() is None):
-        valid_until = None
+    if any(not isinstance(t, datetime) or t.utcoffset() is None for t in (valid_from, due_at, valid_until)):
+        return None
+    if not (valid_from <= due_at < valid_until):
+        return None
     fields.update(
         key=expected_key,
         version=version,
@@ -310,11 +308,12 @@ def _m13_receive_idempotency_receipts(state, tenant: str) -> list[tuple[Any, dic
 
 def _inspect_annual_review_corrections(
     state, tenant: str, case,
-) -> tuple[list[tuple[datetime, int, str, Any]] | None, bool, datetime | None]:
+) -> tuple[list[tuple[datetime, datetime, int, str, Any]] | None, bool, datetime | None]:
     """Bidirectionally validate M13 annual review corrections against inbox and idempotency.
 
     Returns ``(verified_or_none, unknown_due, max_applied_at)`` where:
-    - ``verified_or_none`` is a version-sorted list of ``(applied_at, version, event_id, obligation)``,
+    - ``verified_or_none`` is a version-sorted list of
+      ``(applied_at, corrob_upper, version, event_id, obligation)``,
       or ``None`` when any required proof is missing, tampered, or structurally corrupt.
     - ``unknown_due`` is ``True`` when the active/corrected ``due_at`` cannot be bounded solely
       to the declared ``original``/``corrections`` dates (e.g., emptied list, tampered digest,
@@ -379,6 +378,11 @@ def _inspect_annual_review_corrections(
             and orig_receipt.applied_at.utcoffset() is not None
             and orig_receipt.applied_at == case.created_at
         )
+
+    if (not isinstance(case.created_at, datetime)
+            or case.created_at.utcoffset() is None
+            or not (orig_fields["due_at"] <= case.created_at < orig_fields["valid_until"])):
+        return None, True, _max_ts()
 
     # Direction 1: validate every declared correction against inbox + idempotency + digest.
     seen_event_ids: set[str] = {orig_event_id}
@@ -497,7 +501,7 @@ def _inspect_annual_review_corrections(
         v for v in receive_audit_by_ver
         if 2 <= v <= case.version and v not in other_mutating_versions
     )
-    verified: list[tuple[datetime, int, str, Any]] = []
+    verified: list[tuple[datetime, datetime, int, str, Any]] = []
     verified_by_event_id: dict[str, dict[str, Any]] = {}
     verified_by_version: dict[int, dict[str, Any]] = {}
     timing_ok = (orig_receipt_ok if raw_corrections else True)
@@ -553,6 +557,7 @@ def _inspect_annual_review_corrections(
                 and isinstance(r_applied, datetime)
                 and r_applied.utcoffset() is not None
                 and prev_applied_at <= r_applied <= case.updated_at
+                and corr_fields["due_at"] <= r_applied < corr_fields["valid_until"]
             )
             if r_ok:
                 cross_ok = (
@@ -565,29 +570,33 @@ def _inspect_annual_review_corrections(
                     assert v_corr is not None
                     if any(version_ts_max[ver] > r_applied for ver in version_ts_max if ver < v_corr):
                         cross_ok = False
-                    if any(version_ts_min[ver] < r_applied for ver in version_ts_min if ver > v_corr):
+                    if any(version_ts_min[ver] < r_applied for ver in version_ts_min if ver >= v_corr):
                         cross_ok = False
                     if v_corr == case.version and r_applied != case.updated_at:
                         cross_ok = False
                     if any(r_applied > rec.completed_at or val["version"] < v_corr for rec, val in corr_idem):
                         cross_ok = False
                     if cross_ok and v_corr in receive_audit_by_ver:
-                        t_aud = min(receive_audit_by_ver[v_corr])
-                        if r_applied > t_aud:
+                        if r_applied > min(receive_audit_by_ver[v_corr]):
                             cross_ok = False
-                        else:
-                            idem_at_v = [rec.completed_at for rec, val in corr_idem if val["version"] == v_corr]
-                            if idem_at_v:
-                                t_idem_v = min(idem_at_v)
-                                if (t_aud - r_applied) > max(timedelta(seconds=5), max(timedelta(0), t_idem_v - t_aud) * 4):
-                                    cross_ok = False
-                            elif (t_aud - r_applied) > timedelta(seconds=5):
-                                cross_ok = False
                 if cross_ok:
                     assert v_corr is not None
+                    if v_corr == case.version:
+                        corrob_upper = case.updated_at
+                    else:
+                        upper_cands = [case.updated_at]
+                        if v_corr in receive_audit_by_ver:
+                            upper_cands.append(min(receive_audit_by_ver[v_corr]))
+                        idem_at_v = [rec.completed_at for rec, val in corr_idem if val["version"] == v_corr]
+                        if idem_at_v:
+                            upper_cands.append(min(idem_at_v))
+                        for ver in version_ts_min:
+                            if ver >= v_corr:
+                                upper_cands.append(version_ts_min[ver])
+                        corrob_upper = min(upper_cands)
                     prev_corr_ver = v_corr
                     prev_applied_at = r_applied
-                    verified.append((r_applied, corr_fields["version"], corr_event_id, corr_fact))
+                    verified.append((r_applied, corrob_upper, corr_fields["version"], corr_event_id, corr_fact))
                 else:
                     timing_ok = False
             else:
@@ -705,10 +714,10 @@ def _inspect_annual_review_corrections(
     return verified, False, None
 
 
-def _verified_annual_review_corrections(state, tenant: str, case) -> list[tuple[datetime, int, str, Any]] | None:
+def _verified_annual_review_corrections(state, tenant: str, case) -> list[tuple[datetime, datetime, int, str, Any]] | None:
     """Validate M13 inbox/idempotency proofs for an annual review's obligation corrections.
 
-    Returns a version-sorted list of ``(applied_at, version, event_id, obligation)``,
+    Returns a version-sorted list of ``(applied_at, corrob_upper, version, event_id, obligation)``,
     or ``None`` if any required proof is missing, tampered, or inconsistent.
     """
     verified, _unknown_due, _max_applied = _inspect_annual_review_corrections(state, tenant, case)
@@ -923,7 +932,7 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
     if review_obj is not None:
         verified_corrs = _verified_annual_review_corrections(state, tenant, item)
         if verified_corrs is not None:
-            corrections_pre = sum(1 for applied_at, *_ in verified_corrs if applied_at <= cutoff)
+            corrections_pre = sum(1 for _applied_at, corrob_upper, *_ in verified_corrs if corrob_upper <= cutoff)
         else:
             raw_corrs = getattr(review_obj, "corrections", None)
             raw_len = len(raw_corrs) if isinstance(raw_corrs, (list, tuple)) else 0
@@ -2815,7 +2824,10 @@ class ModuleFacts:
                             if isinstance(rev_due, datetime) and rev_due.utcoffset() is not None:
                                 candidates.append(rev_due)
                 if not unknown_due:
-                    affected = not candidates or any(period.contains(dt) for dt in candidates)
+                    affected = not candidates or any(
+                        period.start <= dt.astimezone(TAIPEI).date() < period.end
+                        for dt in candidates
+                    )
                 else:
                     lower = orig_fields["valid_from"] if orig_fields and orig_fields["valid_from"] is not None else None
                     upper_candidates = [
@@ -2836,12 +2848,21 @@ class ModuleFacts:
                 continue
             effective = review.original
             corr_proof: tuple[str, datetime] | None = None
-            for applied_at, _ver, corr_event_id, corr_fact in verified:
-                if applied_at <= period.as_of:
+            ambiguous_dues: list[datetime] = []
+            for applied_at, corrob_upper, _ver, corr_event_id, corr_fact in verified:
+                if corrob_upper <= period.as_of:
                     effective = corr_fact
                     corr_proof = (corr_event_id, applied_at)
+                elif applied_at <= period.as_of:
+                    if not ambiguous_dues:
+                        ambiguous_dues.append(effective.due_at)
+                    ambiguous_dues.append(corr_fact.due_at)
                 else:
                     break
+            if ambiguous_dues:
+                if any(period.contains(dt) for dt in ambiguous_dues):
+                    gaps.add(OBLIGATION_CORRECTION_GAP)
+                continue
             due = effective.due_at
             if not period.contains(due):
                 continue

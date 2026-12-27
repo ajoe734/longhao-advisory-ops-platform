@@ -54,6 +54,7 @@ git apply --check database/proposals/ux-v5/analytics/remaining-contracts.patch
 - **`tests/modules/analytics/test_ux5_improvement_handoff_http.py`（本卡未改）**：當宿主正式接線 `improvement_ports`（G11a）後，`test_submit_without_target` 需改為顯式注入 `app.dependency_overrides[improvement_ports] = lambda: {}`；切換 `UX5_EXTENDED_POLICY` 後，該檔 4 個 POST 測試需補齊 `Idempotency-Key` 標頭，且 `test_source_version_changed_after_preview`（第 88–94 行）與 `tests/modules/analytics/test_ux5_improvement_handoff.py`（第 130、137–166、229–232 行）在 `lookup_first` 模式下須區分「已受理原鍵查回」與「無收據新鍵檢查過期」。
 - **`tests/modules/analytics/ux5-improvement-http-port.test.mjs`（本卡未改）**：第 133–135 行鎖定兩參數 `createImprovementHttpPort(fetcher, target)` 的 `preview`/`submit` 不帶額外標頭；宿主切換至 `UX5_EXTENDED_POLICY` 時應改傳 `createImprovementHttpPort(fetcher, target, { sendIdempotencyHeader: true })` 並同時注入 `createDataGapHttpPort(fetcher, target)`。
 - **上游正式來源卡**：`UX5-ATTRIBUTION`（歸屬與原價續約／實際成交價）、`UX5-SERVICE`（服務品質／履約工時費率）、`UX5-LEDGER`（正式成本清冊／認列沖回）、`UX5-BONUS`（佣金成本）、`UX5-MEMBER`（已驗證客戶實績與幣別）、`UX5-PRICING`（獨立預測與幣別）。
+- **M13 年度回顧義務更正時間戳需求（`UX5-SERVICE`，G12c）**：當後續異動覆寫 `ServiceCase.updated_at` 時，M13 目前未在 `AnnualReview.corrections` 保存第二份獨立的 mutating `applied_at`（`audit_events.recorded_at` 與 `idempotency.completed_at` 係於 `mutate` 後重新取時），因此 M14 對落於 `[inbox.applied_at, min(audit/idem/later_version))` 的歷史截止點採 fail-closed（`OBLIGATION_CORRECTION_GAP`）；若需在慢稽核視窗且後續已有異動時仍無歧義還原歷史分母，請 `UX5-SERVICE` 於 `AnnualReview.corrections` 持久化 mutating `applied_at`（或發出 `contract.annual_review_corrected` outbox 事件／於回應帶出 `applied_at`）。
 
 ### 3.3 呼叫端同步範圍
 
