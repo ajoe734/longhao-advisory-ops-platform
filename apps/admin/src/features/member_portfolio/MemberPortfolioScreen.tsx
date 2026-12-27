@@ -778,7 +778,8 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
   const canReportDiscrepancy = !stale
     && data.allowed_actions.includes("report_member_execution_discrepancy");
   const canBind = !stale && data.allowed_actions.includes("bind_member_portfolio_source");
-  const canResolveDiscrepancy = !stale && !isMember && canBind;
+  const canResolveDiscrepancy = !stale && data.allowed_actions.includes("resolve_member_execution_discrepancy");
+  const canUpdate = !stale && data.allowed_actions.includes(isMember ? "supplement_member_data_update" : "resolve_member_data_update");
   const updateAuthorization = (scopes: Purpose[]) => submit("/authorization", {
     scopes, policy_version: data.policy_version, policy_sha256: data.policy_sha256,
   });
@@ -953,14 +954,9 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
           {req.requested_at}・{req.reason}・{req.status}
           {req.supplement_note && `・補件：${req.supplement_note}`}
           {req.resolution_note && `・結案：${req.resolution_note}`}
-          {isMember && req.status !== "resolved" && !disabled && <button type="button"
-            onClick={() => submit(`/data-requests/${encodeURIComponent(req.id)}/supplement`, { note: "會員已確認並提供更新資料" })}>
-            回報補件完成
-          </button>}
-          {!isMember && canRequestDataUpdate && req.status !== "resolved" && !disabled && <button type="button"
-            onClick={() => submit(`/data-requests/${encodeURIComponent(req.id)}/resolve`, { resolution_note: "已核對更新結果並結案" })}>
-            結案更新請求
-          </button>}
+          {canUpdate && req.status !== "resolved" && <CaseResponse
+            kind={isMember ? "supplement" : "resolve"} disabled={disabled}
+            submit={body => submit(`/data-requests/${encodeURIComponent(req.id)}/${isMember ? "supplement" : "resolve"}`, body)} />}
         </li>)}</ul>
       </details>}
     </section>
@@ -973,6 +969,7 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
         evidence={evidence} outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged}
         canViewOutcome={canViewOutcome && !!row.publication_id}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
+        canReconcileDelivery={data.allowed_actions.includes("reconcile_delivery")}
         canReportDiscrepancy={canReportDiscrepancy && !!row.publication_id}
         disabled={disabled}
         submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)}
@@ -982,12 +979,9 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
         <ul>{[...latestDiscrepancies].reverse().map(item => <li key={item.id}>
           {item.reported_at}・決策 {item.decision_id}・{item.reason}・{item.status}
           {item.resolution_note && `・處理：${item.resolution_note}`}
-          {canResolveDiscrepancy && item.status === "open" && !disabled && <button type="button"
-            onClick={() => submit(`/discrepancies/${encodeURIComponent(item.id)}/resolve`, {
-              resolution: "resolved_no_change", resolution_note: "已核對原對帳單無誤",
-            })}>
-            結案差異（維持原版）
-          </button>}
+          {item.corrected_evidence_version && `・更正版次 ${item.corrected_evidence_version}`}
+          {canResolveDiscrepancy && item.status === "open" && <CaseResponse kind="discrepancy" disabled={disabled}
+            submit={body => submit(`/discrepancies/${encodeURIComponent(item.id)}/resolve`, body)} />}
         </li>)}</ul>
       </details>}
       {!!data.adoption_reports.length && <details>
@@ -1004,7 +998,51 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
   </>;
 }
 
-function DecisionCard({ row, api, customerId, contractId, isMember, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, canReportDiscrepancy, disabled, submit, submitDiscrepancy }: {
+function CaseResponse({ kind, disabled, submit }: {
+  kind: "supplement" | "resolve" | "discrepancy";
+  disabled: boolean;
+  submit: (body: object) => void;
+}) {
+  const [note, setNote] = useState("");
+  const [snapshot, setSnapshot] = useState("");
+  const [corrected, setCorrected] = useState(false);
+  const [version, setVersion] = useState("");
+  const supplement = kind === "supplement";
+  const discrepancy = kind === "discrepancy";
+  const valid = !disabled && !!note.trim() && (!corrected || (Number.isSafeInteger(+version) && +version >= 2));
+  return <form className="lookup" onSubmit={event => {
+    event.preventDefault();
+    if (!valid) return;
+    if (discrepancy) {
+      submit({
+        resolution: corrected ? "resolved_corrected" : "resolved_no_change",
+        resolution_note: note.trim(),
+        ...(corrected ? { corrected_evidence_version: +version } : {}),
+      });
+    } else {
+      submit({
+        [supplement ? "note" : "resolution_note"]: note.trim(),
+        ...(snapshot.trim() ? { [supplement ? "source_snapshot_id" : "resolved_source_snapshot_id"]: snapshot.trim() } : {}),
+      });
+    }
+  }}>
+    <label>{supplement ? "補件說明" : "核對及結案說明"}
+      <input required maxLength={500} disabled={disabled} value={note} onChange={event => setNote(event.target.value)} />
+    </label>
+    {discrepancy ? <>
+      <label>核對結果<select disabled={disabled} value={corrected ? "correct" : "keep"}
+        onChange={event => setCorrected(event.target.value === "correct")}>
+        <option value="keep">維持原版</option><option value="correct">確認更正版</option>
+      </select></label>
+      {corrected && <label>已核對的更正版次<input type="number" min={2} required disabled={disabled}
+        value={version} onChange={event => setVersion(event.target.value)} /></label>}
+    </> : <label>來源快照 ID（選填）<input disabled={disabled} value={snapshot}
+      onChange={event => setSnapshot(event.target.value)} /></label>}
+    <button type="submit" disabled={!valid}>{supplement ? "回報補件完成" : discrepancy ? "結案差異" : "結案更新請求"}</button>
+  </form>;
+}
+
+function DecisionCard({ row, api, customerId, contractId, isMember, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, canReportDiscrepancy, canReconcileDelivery, disabled, submit, submitDiscrepancy }: {
   api: MemberPortfolioApi;
   customerId: string;
   contractId: string;
@@ -1014,6 +1052,7 @@ function DecisionCard({ row, api, customerId, contractId, isMember, evidence, ou
   onWorkspaceChanged: () => void;
   row: DecisionReference; canViewOutcome: boolean; canReport: boolean; canReportDiscrepancy: boolean; disabled: boolean;
   submit: (body: object) => void;
+  canReconcileDelivery: boolean;
   submitDiscrepancy: (body: object) => void;
 }) {
   const [adoption, setAdoption] = useState<AdoptionStatus>("adopted");
@@ -1026,14 +1065,14 @@ function DecisionCard({ row, api, customerId, contractId, isMember, evidence, ou
   const deliveryUnknown = row.delivery_state === "unknown" || row.delivery_state === "failed";
 
   const handleReconcileDelivery = async () => {
-    if (!row.delivery_id) return;
+    if (!canReconcileDelivery || !row.delivery_id || !row.delivery_version || disabled) return;
     setDeliveryNotice("正在查詢原交付狀態…");
     try {
-      const result = await api.reconcileDelivery(row.delivery_id, 1, idempotencyKey("reconcile_delivery"));
+      const result = await api.reconcileDelivery(row.delivery_id, row.delivery_version, idempotencyKey("reconcile_delivery"));
       setDeliveryNotice(`已查詢原交付 ${result.id}，狀態：${DELIVERY_STAGE_TEXT[result.state] ?? result.state}`);
     } catch (error) {
       setDeliveryNotice(error instanceof MemberWorkspaceError && error.status === 403
-        ? "目前角色無權執行交付對帳，已轉交交付作業員查詢原交付。"
+        ? "目前角色無權執行交付對帳，請洽交付作業員查詢原交付。"
         : "查原交付暫時失敗，請稍後再試或由交付作業員處理。");
     }
   };
@@ -1079,7 +1118,9 @@ function DecisionCard({ row, api, customerId, contractId, isMember, evidence, ou
       </li>
     </ul>}
     {deliveryUnknown && row.delivery_id && !isMember && <div className="member-actions">
-      <button type="button" onClick={() => void handleReconcileDelivery()}>查原交付</button>
+      {canReconcileDelivery && row.delivery_version
+        ? <button type="button" disabled={disabled} onClick={() => void handleReconcileDelivery()}>查原交付</button>
+        : <p>請洽交付作業員查詢原交付，請勿重送。</p>}
     </div>}
     {deliveryNotice && <p role="status">{deliveryNotice}</p>}
     <ReportEvidencePanel row={row} evidence={evidence} />
@@ -1097,7 +1138,14 @@ function DecisionCard({ row, api, customerId, contractId, isMember, evidence, ou
     {canReportDiscrepancy && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();
       if (discrepancyReason.trim()) {
-        submitDiscrepancy({ reason: discrepancyReason.trim() });
+        const selected = outcomes.selection;
+        const statement = selected?.row === row && selected.purpose === "service" && selected.view.kind === "ready"
+          ? selected.view.outcome : undefined;
+        submitDiscrepancy({
+          reason: discrepancyReason.trim(),
+          ...(statement?.evidence_ref && statement.version
+            ? { evidence_ref: statement.evidence_ref, evidence_version: statement.version } : {}),
+        });
         setDiscrepancyReason("");
       }
     }}>

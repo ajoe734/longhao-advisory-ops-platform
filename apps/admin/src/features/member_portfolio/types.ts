@@ -16,7 +16,11 @@ export type WorkspaceAction =
   | "request_member_external_reference"
   | "reconcile_member_external_reference"
   | "request_member_data_update"
-  | "report_member_execution_discrepancy";
+  | "report_member_execution_discrepancy"
+  | "supplement_member_data_update"
+  | "resolve_member_data_update"
+  | "resolve_member_execution_discrepancy"
+  | "reconcile_delivery";
 
 export interface WorkspaceSummary {
   contract_id: string;
@@ -124,6 +128,7 @@ export interface DecisionReference {
   adoption_status: AdoptionStatus | "unknown";
   execution_status: "member_reported" | "unknown";
   delivery_id?: string;
+  delivery_version?: number | null;
   delivery_state?: string;
   accepted_at?: string | null;
   delivered_at?: string | null;
