@@ -53,6 +53,7 @@ M13_DETERMINISTIC_AUDIT_STATES = {
     "reopen_service_case": "reopened",
     "close_service_case": "closed",
     "triage_service_case": "triaged",
+    "link_original_case": "closed",
 }
 M13_READ_ONLY_AUDIT_ACTIONS = frozenset({
     "get_service_case",
@@ -75,7 +76,35 @@ M13_RECEIPT_CASE_OPS = frozenset({
     "link_original_case",
     "request_case_research",
 })
+M13_SLA_ACTION_TO_OP = {
+    "started": "open",
+    "assigned": "assign_service_case",
+    "escalated": "escalate_service_case",
+    "met": "resolve_service_case",
+    "breached": "resolve_service_case",
+    "reopened": "reopen_service_case",
+    "progress": "save_case_progress",
+    "returned": "return_service_case",
+    "joined": "link_original_case",
+    "research_requested": "request_case_research",
+}
+M13_SLA_EMITTING_OPS = frozenset({
+    "assign_service_case",
+    "escalate_service_case",
+    "resolve_service_case",
+    "reopen_service_case",
+    "save_case_progress",
+    "return_service_case",
+    "link_original_case",
+    "request_case_research",
+})
+M13_CATEGORY_SAFE_OPS = M13_RECEIPT_CASE_OPS | {"open", "update_annual_review", "receive_annual_review_due"}
 _UNKNOWN_STATE = object()
+_PRESERVE_STATE = object()
+
+
+def _is_aware_dt(value: Any) -> bool:
+    return isinstance(value, datetime) and value.utcoffset() is not None
 
 
 def _service_chain_for(service_code: str | None, total_amount: Decimal | None = None) -> str | None:
@@ -1051,6 +1080,722 @@ def _verified_annual_review_corrections(
     return verified
 
 
+def _m13_sla_unversioned_spec(op: str) -> tuple[int, Any]:
+    if op == "resolve_service_case":
+        return 2, "resolved"
+    if op == "reopen_service_case":
+        return 3, "reopened"
+    if op == "link_original_case":
+        return 2, "closed"
+    if op == "request_case_research":
+        return 1, _PRESERVE_STATE
+    return 1, _UNKNOWN_STATE
+
+
+def _reconstruct_m13_case_at_cutoff(
+    state,
+    tenant: str,
+    item,
+    cutoff: datetime,
+    *,
+    receipt_source: AnnualReviewReceiptPort | None = None,
+) -> tuple[int, int | None, str | None, str | None]:
+    """Shared M13 case history reconstruction at ``cutoff``.
+
+    Collects full-timeline evidence across ``[1, item.version]``, cross-checks
+    receipts, outbox events, audit records, and same-transaction domain artifacts
+    (SLA events, case resolutions, annual review steps), and distinguishes write
+    timestamps from later audit/completion timestamps.
+
+    Returns ``(ver_at_cutoff, proven_version, status, category)``.
+    ``proven_version`` is ``None`` whenever any version, timestamp, or store
+    record cannot be rigorously accounted for without guessing.
+    """
+    from modules.service_cases.domain import CASE_CATEGORIES
+
+    ver_cur = getattr(item, "version", None)
+    created_at = getattr(item, "created_at", None)
+    updated_at = getattr(item, "updated_at", None)
+    if (type(ver_cur) is not int or ver_cur < 1
+            or not _is_aware_dt(created_at)
+            or not _is_aware_dt(updated_at)
+            or updated_at < created_at):
+        return (max(1, ver_cur) if type(ver_cur) is int else 1, None, None, None)
+
+    if updated_at <= cutoff:
+        cat = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
+        return ver_cur, ver_cur, item.status, cat
+
+    if ver_cur <= 1:
+        return 1, None, None, None
+
+    ver_info: dict[int, dict[str, Any]] = {}
+
+    def _entry(v: int) -> dict[str, Any]:
+        info = ver_info.get(v)
+        if info is None:
+            info = {
+                "ops": set(),
+                "auth_ts": [],
+                "audit_ts": [],
+                "completed_ts": [],
+                "states": set(),
+                "categories": set(),
+                "conflict": False,
+                "state_conflict": False,
+            }
+            ver_info[v] = info
+        return info
+
+    def _has_unique_auth(info: dict[str, Any]) -> bool:
+        return not info["conflict"] and len(set(info["auth_ts"])) == 1
+
+    v1 = _entry(1)
+    v1["auth_ts"].append(created_at)
+    v1["states"].add("new")
+
+    timeline_conflict = False
+    read_only_pre_vers: set[int] = set()
+    unverified_corr_audit_vers: set[int] = set()
+
+    # 1. Idempotency receipts (full timeline).
+    for rec in getattr(state, "idempotency", {}).values():
+        if (rec.tenant_id != tenant or rec.error is not None
+                or rec.response_status not in {200, 201}
+                or not isinstance(rec.response_value, dict)):
+            continue
+        val = rec.response_value
+        if rec.operation in M13_RECEIPT_CASE_OPS or rec.operation == "save_case_progress":
+            if val.get("id") != item.id or val.get("tenant_id") != tenant:
+                continue
+            ver = val.get("version")
+            st = val.get("state")
+            if type(ver) is int and ver > ver_cur:
+                timeline_conflict = True
+                continue
+            if type(ver) is not int or not (1 <= ver <= ver_cur) or st not in M13_CASE_STATES:
+                continue
+            info = _entry(ver)
+            raw_updated = val.get("updated_at")
+            u_ts = _parse_m13_iso(raw_updated)
+            c_ts = rec.completed_at if _is_aware_dt(rec.completed_at) else None
+            if raw_updated is not None and u_ts is None:
+                info["conflict"] = True
+                timeline_conflict = True
+                continue
+            if u_ts is not None:
+                if (not (created_at <= u_ts <= updated_at)
+                        or (c_ts is not None and c_ts < u_ts)
+                        or (ver == 1 and u_ts != created_at)
+                        or (ver == ver_cur and u_ts != updated_at)):
+                    info["conflict"] = True
+                    timeline_conflict = True
+                    continue
+                info["auth_ts"].append(u_ts)
+            if c_ts is not None:
+                if c_ts < created_at:
+                    info["conflict"] = True
+                    timeline_conflict = True
+                    continue
+                info["completed_ts"].append(c_ts)
+            if ver > 1:
+                info["ops"].add(rec.operation)
+            info["states"].add(st)
+            raw_cat = val.get("category")
+            info["categories"].add(raw_cat if isinstance(raw_cat, str) and raw_cat in CASE_CATEGORIES else None)
+        elif rec.operation == "update_annual_review":
+            if val.get("case_id") != item.id:
+                continue
+            ver = val.get("version")
+            st = val.get("case_state")
+            if type(ver) is int and ver > ver_cur:
+                timeline_conflict = True
+                continue
+            if type(ver) is not int or not (2 <= ver <= ver_cur) or st not in {"assigned", "waiting_customer"}:
+                continue
+            info = _entry(ver)
+            hist = val.get("history")
+            raw_last = (
+                hist[-1].get("recorded_at")
+                if isinstance(hist, list) and hist and isinstance(hist[-1], dict)
+                else None
+            )
+            last_recorded = _parse_m13_iso(raw_last)
+            c_ts = rec.completed_at if _is_aware_dt(rec.completed_at) else None
+            if raw_last is not None and last_recorded is None:
+                info["conflict"] = True
+                timeline_conflict = True
+                continue
+            if last_recorded is not None:
+                if (not (created_at <= last_recorded <= updated_at)
+                        or (c_ts is not None and c_ts < last_recorded)
+                        or (ver == ver_cur and last_recorded != updated_at)):
+                    info["conflict"] = True
+                    timeline_conflict = True
+                    continue
+                info["auth_ts"].append(last_recorded)
+            if c_ts is not None:
+                if c_ts < created_at:
+                    info["conflict"] = True
+                    timeline_conflict = True
+                    continue
+                info["completed_ts"].append(c_ts)
+            info["ops"].add("update_annual_review")
+            info["states"].add(st)
+        elif rec.operation == "receive_annual_review_due":
+            if val.get("case_id") != item.id:
+                continue
+            ver = val.get("version")
+            if (type(ver) is int and 1 <= ver < ver_cur
+                    and _is_aware_dt(rec.completed_at)
+                    and created_at <= rec.completed_at <= updated_at
+                    and rec.completed_at <= cutoff):
+                read_only_pre_vers.add(ver)
+
+    # 2. Outbox events (full timeline).
+    for ev in scoped(getattr(state, "outbox", {}), tenant):
+        if ev.aggregate_type != "service_case" or ev.aggregate_id != item.id:
+            continue
+        ver = ev.aggregate_version
+        if type(ver) is int and ver > ver_cur:
+            timeline_conflict = True
+            continue
+        if type(ver) is not int or not (1 <= ver <= ver_cur):
+            continue
+        info = _entry(ver)
+        if (not _is_aware_dt(ev.occurred_at)
+                or not (created_at <= ev.occurred_at <= updated_at)
+                or (ver == 1 and ev.occurred_at != created_at)
+                or (ver == ver_cur and ev.occurred_at != updated_at)):
+            info["conflict"] = True
+            timeline_conflict = True
+            continue
+        if ev.event_type == "support.case_opened":
+            info["auth_ts"].append(ev.occurred_at)
+            info["states"].add("new")
+            if isinstance(ev.payload, dict) and "category" in ev.payload:
+                ev_cat = ev.payload.get("category")
+                info["categories"].add(ev_cat if isinstance(ev_cat, str) and ev_cat in CASE_CATEGORIES else None)
+        elif ev.event_type == "support.case_resolved":
+            info["auth_ts"].append(ev.occurred_at)
+            info["ops"].add("resolve_service_case")
+            info["states"].add("resolved")
+        elif ev.event_type == "support.case_escalated":
+            info["auth_ts"].append(ev.occurred_at)
+            info["ops"].add("escalate_service_case")
+
+    # 3. Audit events (full timeline; audit.recorded_at is >= write_ts, NOT write_ts).
+    for ev in getattr(state, "audit_events", ()):
+        if (ev.tenant_id != tenant or ev.aggregate_type != "service_case"
+                or ev.aggregate_id != item.id or ev.result != "succeeded"):
+            continue
+        ver = ev.aggregate_version
+        op = _m13_action_name(ev.action)
+        if type(ver) is int and ver > ver_cur:
+            timeline_conflict = True
+            continue
+        if type(ver) is not int or not (1 <= ver <= ver_cur):
+            continue
+        if not _is_aware_dt(ev.recorded_at) or ev.recorded_at < created_at:
+            _entry(ver)["conflict"] = True
+            timeline_conflict = True
+            continue
+        if op in M13_READ_ONLY_AUDIT_ACTIONS:
+            if ver < ver_cur and ev.recorded_at <= cutoff:
+                read_only_pre_vers.add(ver)
+            continue
+        if op == "receive_annual_review_due":
+            if ver == 1:
+                _entry(1)["audit_ts"].append(ev.recorded_at)
+            else:
+                unverified_corr_audit_vers.add(ver)
+            continue
+        info = _entry(ver)
+        if ver > 1:
+            info["ops"].add(op)
+        info["audit_ts"].append(ev.recorded_at)
+        if op in M13_DETERMINISTIC_AUDIT_STATES:
+            info["states"].add(M13_DETERMINISTIC_AUDIT_STATES[op])
+
+    # 4. Same-transaction domain artifacts (full timeline).
+    sla_ts_by_op: dict[str, list[datetime]] = defaultdict(list)
+    for ev in scoped(getattr(state, "sla_events", {}), tenant):
+        if ev.case_id != item.id:
+            continue
+        if not _is_aware_dt(ev.occurred_at) or not (created_at <= ev.occurred_at <= updated_at):
+            timeline_conflict = True
+            continue
+        mapped_op = M13_SLA_ACTION_TO_OP.get(ev.action)
+        if mapped_op == "open":
+            if ev.occurred_at != created_at:
+                v1["conflict"] = True
+                timeline_conflict = True
+        elif mapped_op is not None:
+            sla_ts_by_op[mapped_op].append(ev.occurred_at)
+
+    resolution_ts_list: list[datetime] = []
+    for res in scoped(getattr(state, "case_resolutions", {}), tenant):
+        if res.case_id != item.id:
+            continue
+        if not _is_aware_dt(res.resolved_at) or not (created_at <= res.resolved_at <= updated_at):
+            timeline_conflict = True
+            continue
+        resolution_ts_list.append(res.resolved_at)
+
+    review_obj = getattr(item, "annual_review", None)
+    raw_review_history = getattr(review_obj, "history", None) if review_obj is not None else None
+    review_step_entries: list[tuple[datetime, str]] = []
+    declined_ts_list: list[datetime] = []
+    if isinstance(raw_review_history, (list, tuple)):
+        for step in raw_review_history:
+            step_recorded = getattr(step, "recorded_at", None)
+            step_action = getattr(step, "action", None)
+            if step_action not in {"scheduled", "rescheduled", "no_response", "declined"}:
+                continue
+            if not _is_aware_dt(step_recorded) or not (created_at <= step_recorded <= updated_at):
+                timeline_conflict = True
+                continue
+            if step_action == "declined":
+                declined_ts_list.append(step_recorded)
+            else:
+                review_step_entries.append((
+                    step_recorded,
+                    "waiting_customer" if step_action == "no_response" else "assigned",
+                ))
+
+    # 5. Per-version internal consistency check.
+    if set(v1["auth_ts"]) != {created_at} or any(a < created_at for a in v1["audit_ts"]) or any(c < created_at for c in v1["completed_ts"]):
+        v1["conflict"] = True
+        timeline_conflict = True
+    for v in sorted(ver_info):
+        if v < 2:
+            continue
+        info = ver_info[v]
+        if len(info["ops"]) > 1:
+            info["conflict"] = True
+            timeline_conflict = True
+        unique_auth = set(info["auth_ts"])
+        if len(unique_auth) > 1:
+            info["conflict"] = True
+            timeline_conflict = True
+        elif len(unique_auth) == 1:
+            ts = next(iter(unique_auth))
+            if (any(a < ts for a in info["audit_ts"])
+                    or any(c < ts for c in info["completed_ts"])
+                    or (v == ver_cur and ts != updated_at)):
+                info["conflict"] = True
+                timeline_conflict = True
+        if len(info["states"]) > 1:
+            info["state_conflict"] = True
+
+    # 6. Cross-check and pair SLA events, resolutions, and review steps against ver_info.
+    unversioned_events: list[tuple[datetime, int, str, Any]] = []
+    for op in sorted(M13_SLA_EMITTING_OPS):
+        rem_sla = sorted(sla_ts_by_op.get(op, ()))
+        if not rem_sla:
+            continue
+        op_vers = sorted(
+            v for v, info in ver_info.items()
+            if v >= 2 and not info["conflict"] and len(info["ops"]) == 1 and next(iter(info["ops"])) == op
+        )
+        with_auth = [v for v in op_vers if _has_unique_auth(ver_info[v])]
+        audit_only = [
+            v for v in op_vers
+            if not ver_info[v]["auth_ts"] and (ver_info[v]["audit_ts"] or ver_info[v]["completed_ts"])
+        ]
+        uncorroborated_with_auth: list[int] = []
+        for v in with_auth:
+            ts = ver_info[v]["auth_ts"][0]
+            if ts in rem_sla:
+                rem_sla.remove(ts)
+            else:
+                uncorroborated_with_auth.append(v)
+        if uncorroborated_with_auth and rem_sla:
+            for v in uncorroborated_with_auth:
+                ver_info[v]["conflict"] = True
+            timeline_conflict = True
+        elif audit_only and rem_sla and not uncorroborated_with_auth:
+            if (len(audit_only) == len(rem_sla)
+                    and all(
+                        all(a >= s_ts for a in ver_info[v]["audit_ts"])
+                        and all(c >= s_ts for c in ver_info[v]["completed_ts"])
+                        and (v != ver_cur or s_ts == updated_at)
+                        for v, s_ts in zip(audit_only, rem_sla)
+                    )):
+                for v, s_ts in zip(audit_only, rem_sla):
+                    ver_info[v]["auth_ts"].append(s_ts)
+                rem_sla = []
+            else:
+                for v in audit_only:
+                    ver_info[v]["conflict"] = True
+                timeline_conflict = True
+        prio, st = _m13_sla_unversioned_spec(op)
+        for s_ts in rem_sla:
+            unversioned_events.append((s_ts, prio, op, st))
+
+    # Cross-check CaseResolution and ReviewStep("declined") against resolve_service_case.
+    if resolution_ts_list or declined_ts_list:
+        res_ops = sorted(
+            v for v, info in ver_info.items()
+            if v >= 2 and not info["conflict"]
+            and len(info["ops"]) == 1 and next(iter(info["ops"])) == "resolve_service_case"
+        )
+        res_auth_vers = [v for v in res_ops if _has_unique_auth(ver_info[v])]
+        res_audit_only = [
+            v for v in res_ops
+            if not ver_info[v]["auth_ts"] and (ver_info[v]["audit_ts"] or ver_info[v]["completed_ts"])
+        ]
+        if resolution_ts_list:
+            known_res_ts = [ver_info[v]["auth_ts"][0] for v in res_auth_vers]
+            unv_res_ts = [ts for ts, _, op, _ in unversioned_events if op == "resolve_service_case"]
+            remaining_res_auth = list(res_auth_vers)
+            unmatched_res: list[datetime] = []
+            for r_ts in sorted(resolution_ts_list):
+                hit_v = next((v for v in remaining_res_auth if ver_info[v]["auth_ts"][0] == r_ts), None)
+                if hit_v is not None:
+                    remaining_res_auth.remove(hit_v)
+                    known_res_ts.remove(r_ts)
+                elif r_ts in unv_res_ts:
+                    unv_res_ts.remove(r_ts)
+                else:
+                    unmatched_res.append(r_ts)
+            if remaining_res_auth and unmatched_res:
+                for v in remaining_res_auth:
+                    ver_info[v]["conflict"] = True
+                timeline_conflict = True
+            elif res_audit_only and unmatched_res and not remaining_res_auth:
+                if (len(res_audit_only) == len(unmatched_res)
+                        and all(
+                            all(a >= r_ts for a in ver_info[v]["audit_ts"])
+                            and all(c >= r_ts for c in ver_info[v]["completed_ts"])
+                            and (v != ver_cur or r_ts == updated_at)
+                            for v, r_ts in zip(res_audit_only, unmatched_res)
+                        )):
+                    for v, r_ts in zip(res_audit_only, unmatched_res):
+                        ver_info[v]["auth_ts"].append(r_ts)
+                        res_auth_vers.append(v)
+                    unmatched_res = []
+                else:
+                    for v in res_audit_only:
+                        ver_info[v]["conflict"] = True
+                    timeline_conflict = True
+            for r_ts in unmatched_res:
+                unversioned_events.append((r_ts, 2, "resolve_service_case", "resolved"))
+
+        if declined_ts_list:
+            all_res_ts = (
+                [ver_info[v]["auth_ts"][0] for v in res_auth_vers if _has_unique_auth(ver_info[v])]
+                + [ts for ts, _, op, _ in unversioned_events if op == "resolve_service_case"]
+            )
+            for d_ts in sorted(declined_ts_list):
+                if d_ts in all_res_ts:
+                    all_res_ts.remove(d_ts)
+                else:
+                    unversioned_events.append((d_ts, 2, "resolve_service_case", "resolved"))
+
+    # Cross-check ReviewStep (scheduled/rescheduled/no_response) against update_annual_review.
+    if review_step_entries:
+        rem_steps = sorted(review_step_entries, key=lambda pair: (pair[0], pair[1]))
+        rev_vers = sorted(
+            v for v, info in ver_info.items()
+            if v >= 2 and not info["conflict"]
+            and len(info["ops"]) == 1 and next(iter(info["ops"])) == "update_annual_review"
+        )
+        with_auth = [v for v in rev_vers if _has_unique_auth(ver_info[v])]
+        audit_only = [
+            v for v in rev_vers
+            if not ver_info[v]["auth_ts"] and (ver_info[v]["audit_ts"] or ver_info[v]["completed_ts"])
+        ]
+        uncorroborated_with_auth = []
+        for v in with_auth:
+            ts = ver_info[v]["auth_ts"][0]
+            hit_idx = next((idx for idx, (s_ts, _s_st) in enumerate(rem_steps) if s_ts == ts), None)
+            if hit_idx is not None:
+                _s_ts, s_st = rem_steps.pop(hit_idx)
+                ver_info[v]["states"].add(s_st)
+                if len(ver_info[v]["states"]) > 1:
+                    ver_info[v]["state_conflict"] = True
+            else:
+                uncorroborated_with_auth.append(v)
+        if uncorroborated_with_auth and rem_steps:
+            for v in uncorroborated_with_auth:
+                ver_info[v]["conflict"] = True
+            timeline_conflict = True
+        elif audit_only and rem_steps and not uncorroborated_with_auth:
+            if (len(audit_only) == len(rem_steps)
+                    and all(
+                        all(a >= s_ts for a in ver_info[v]["audit_ts"])
+                        and all(c >= s_ts for c in ver_info[v]["completed_ts"])
+                        and (v != ver_cur or s_ts == updated_at)
+                        for v, (s_ts, _s_st) in zip(audit_only, rem_steps)
+                    )):
+                for v, (s_ts, s_st) in zip(audit_only, rem_steps):
+                    ver_info[v]["auth_ts"].append(s_ts)
+                    ver_info[v]["states"].add(s_st)
+                    if len(ver_info[v]["states"]) > 1:
+                        ver_info[v]["state_conflict"] = True
+                rem_steps = []
+            else:
+                for v in audit_only:
+                    ver_info[v]["conflict"] = True
+                timeline_conflict = True
+        for s_ts, s_st in rem_steps:
+            unversioned_events.append((s_ts, 2, "update_annual_review", s_st))
+
+    # 7. Cross-version monotonicity check.
+    ordered_auth = [
+        (v, ver_info[v]["auth_ts"][0])
+        for v in sorted(ver_info)
+        if _has_unique_auth(ver_info[v])
+    ]
+    for (v_a, ts_a), (v_b, ts_b) in zip(ordered_auth, ordered_auth[1:]):
+        if ts_a > ts_b:
+            ver_info[v_a]["conflict"] = True
+            ver_info[v_b]["conflict"] = True
+            timeline_conflict = True
+    for v_a, ts_a in ordered_auth:
+        for v_b in sorted(ver_info):
+            if v_b <= v_a:
+                continue
+            audit_list = ver_info[v_b]["audit_ts"]
+            if audit_list and any(a < ts_a for a in audit_list):
+                ver_info[v_b]["conflict"] = True
+                timeline_conflict = True
+
+    # 8. Classify every version v >= 2 relative to cutoff (write time vs audit time).
+    first_proven_post_ver = min(
+        (v for v, info in ver_info.items()
+         if v >= 2 and _has_unique_auth(info) and info["auth_ts"][0] > cutoff),
+        default=None,
+    )
+    side: dict[int, str] = {}
+    for v in sorted(ver_info):
+        if v < 2:
+            continue
+        info = ver_info[v]
+        if info["conflict"]:
+            side[v] = "conflict"
+        elif _has_unique_auth(info):
+            side[v] = "pre" if info["auth_ts"][0] <= cutoff else "post"
+        else:
+            upper = info["audit_ts"] + info["completed_ts"]
+            if not upper:
+                side[v] = "conflict"
+            elif max(upper) <= cutoff:
+                side[v] = "pre"
+            elif first_proven_post_ver is not None and v > first_proven_post_ver:
+                side[v] = "post"
+            else:
+                side[v] = "ambiguous"
+
+    # 9. Split non-versioned stores.
+    def _split_store(store_items, attr: str) -> tuple[int, int, bool]:
+        pre = post = 0
+        valid = True
+        for row in store_items:
+            if row.case_id != item.id:
+                continue
+            ts = getattr(row, attr, None)
+            if not _is_aware_dt(ts) or not (created_at <= ts <= updated_at):
+                valid = False
+                continue
+            if ts <= cutoff:
+                pre += 1
+            else:
+                post += 1
+        return pre, post, valid
+
+    interactions_pre, interactions_post, int_valid = _split_store(
+        scoped(getattr(state, "interactions", {}), tenant), "created_at",
+    )
+    dispatches_pre, dispatches_post, disp_valid = _split_store(
+        scoped(getattr(state, "response_dispatches", {}), tenant), "created_at",
+    )
+    fulfillments_pre, fulfillments_post, fulf_valid = _split_store(
+        scoped(getattr(state, "fulfillments", {}), tenant), "recorded_at",
+    )
+
+    corrs_pre = corrs_post = 0
+    corrs_valid = True
+    pre_vers = {v for v in ver_info if v >= 2 and side.get(v) == "pre"}
+    post_vers = {v for v in ver_info if v >= 2 and side.get(v) == "post"}
+    if review_obj is not None:
+        verified_corrs = _verified_annual_review_corrections(
+            state, tenant, item, receipt_source=receipt_source, as_of=cutoff,
+        )
+        if verified_corrs is not None:
+            for applied_at, corrob_upper, *_ in verified_corrs:
+                if corrob_upper <= cutoff:
+                    corrs_pre += 1
+                elif applied_at > cutoff:
+                    corrs_post += 1
+                else:
+                    corrs_valid = False
+        else:
+            corrs_valid = False
+            raw_corrs = getattr(review_obj, "corrections", None)
+            raw_len = len(raw_corrs) if isinstance(raw_corrs, (list, tuple)) else 0
+            corrs_pre = min(raw_len, len(unverified_corr_audit_vers - ({1} | pre_vers)))
+
+    stores_valid = int_valid and disp_valid and fulf_valid and corrs_valid
+
+    # 10. Compute ver_at_cutoff and proven_version.
+    pre_unversioned = [e for e in unversioned_events if e[0] <= cutoff]
+    post_unversioned = [e for e in unversioned_events if e[0] > cutoff]
+    counted_ver = (
+        1 + len(pre_vers) + len(pre_unversioned)
+        + interactions_pre + dispatches_pre + fulfillments_pre + corrs_pre
+    )
+    observed_pre = {1} | pre_vers | read_only_pre_vers
+    ver_at_cutoff = max(1, min(ver_cur - 1, max(max(observed_pre), counted_ver)))
+
+    has_unproven_ver = (
+        timeline_conflict
+        or v1["conflict"]
+        or any(side.get(v) in {"conflict", "ambiguous"} for v in ver_info if v >= 2)
+    )
+    total_pre = counted_ver
+    total_post = (
+        len(post_vers) + len(post_unversioned)
+        + interactions_post + dispatches_post + fulfillments_post + corrs_post
+    )
+    proven_version: int | None = None
+    if (
+        not has_unproven_ver
+        and stores_valid
+        and ver_cur not in pre_vers
+        and all(v <= ver_at_cutoff for v in pre_vers)
+        and all(v > ver_at_cutoff for v in post_vers)
+        and total_pre == ver_at_cutoff
+        and (
+            total_pre + total_post == ver_cur
+            or (total_post == 0 and total_pre == ver_cur - 1 and ver_cur not in ver_info)
+        )
+    ):
+        proven_version = ver_at_cutoff
+
+    # 11. Reconstruct category at cutoff (fail closed on conflict or unproven unsafe ops).
+    pre_categories = {
+        v: ver_info[v]["categories"]
+        for v in ({1} | pre_vers)
+        if ver_info[v]["categories"]
+    }
+    category: str | None = None
+    if review_obj is not None:
+        category = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
+    elif not timeline_conflict and not v1["conflict"] and pre_categories:
+        last = max(pre_categories)
+
+        def _op_of(v: int) -> str:
+            return next(iter(ver_info[v]["ops"])) if len(ver_info[v]["ops"]) == 1 else "unknown"
+
+        has_ambig_unsafe = any(
+            side.get(v) == "ambiguous" and _op_of(v) not in M13_CATEGORY_SAFE_OPS
+            for v in ver_info if v >= 2
+        )
+        has_pre_unsafe_after_last = any(
+            v > last and side.get(v) == "pre" and _op_of(v) not in M13_CATEGORY_SAFE_OPS
+            for v in ver_info if v >= 2
+        )
+        last_ts = (
+            ver_info[last]["auth_ts"][0]
+            if _has_unique_auth(ver_info[last])
+            else (min(ver_info[last]["audit_ts"]) if ver_info[last]["audit_ts"] else None)
+        )
+        has_unv_unsafe_pre = any(
+            op not in M13_CATEGORY_SAFE_OPS
+            and (last < ver_at_cutoff or last_ts is None or u_ts >= last_ts)
+            for u_ts, _, op, _ in pre_unversioned
+        )
+        if (
+            len(pre_categories[last]) == 1
+            and (last == ver_at_cutoff or counted_ver >= ver_at_cutoff)
+            and not has_ambig_unsafe
+            and not has_pre_unsafe_after_last
+            and not has_unv_unsafe_pre
+        ):
+            category = next(iter(pre_categories[last]))
+
+    # 12. Replay status at cutoff.
+    has_capability = (category in {"research_question", "complaint"} or review_obj is not None)
+    ordered_pre_versioned: list[tuple[int, datetime, str, Any, bool]] = []
+    for v in sorted({1} | pre_vers):
+        info = ver_info[v]
+        if v == 1:
+            op = "open"
+            ts = created_at
+        else:
+            op = next(iter(info["ops"])) if len(info["ops"]) == 1 else "unknown"
+            ts = (
+                info["auth_ts"][0]
+                if _has_unique_auth(info)
+                else min(info["audit_ts"] + info["completed_ts"])
+            )
+        if info["state_conflict"]:
+            st: Any = None
+            conflict = True
+        elif len(info["states"]) == 1:
+            st = next(iter(info["states"]))
+            conflict = False
+        elif op == "request_case_research":
+            st = _PRESERVE_STATE
+            conflict = False
+        else:
+            st = _UNKNOWN_STATE
+            conflict = False
+        ordered_pre_versioned.append((v, ts, op, st, conflict))
+
+    ordered_pre_unversioned = sorted(pre_unversioned, key=lambda row: (row[0], row[1], row[2]))
+
+    if timeline_conflict or v1["conflict"]:
+        status: str | None = None
+    else:
+        status = "new"
+        vi = ui = 0
+        while vi < len(ordered_pre_versioned) or ui < len(ordered_pre_unversioned):
+            take_unv = False
+            if ui < len(ordered_pre_unversioned):
+                if vi >= len(ordered_pre_versioned):
+                    take_unv = True
+                else:
+                    u_ts, u_prio, _, _ = ordered_pre_unversioned[ui]
+                    v_ts = ordered_pre_versioned[vi][1]
+                    if u_ts < v_ts or (u_ts == v_ts and u_prio <= 0):
+                        take_unv = True
+            if take_unv:
+                _, _, op, st = ordered_pre_unversioned[ui]
+                conflict = False
+                ui += 1
+            else:
+                _, _, op, st, conflict = ordered_pre_versioned[vi]
+                vi += 1
+
+            if conflict:
+                status = None
+            elif st is _PRESERVE_STATE or (op == "request_case_research" and st is _UNKNOWN_STATE):
+                continue
+            elif st is not _UNKNOWN_STATE:
+                status = st
+            elif op == "assign_service_case":
+                if has_capability or status in {"new", "triaged"}:
+                    status = "assigned"
+            else:
+                status = None
+
+        if counted_ver < ver_at_cutoff:
+            top = next((row for row in ordered_pre_versioned if row[0] == ver_at_cutoff), None)
+            has_direct_proof = (
+                top is not None
+                and not top[4]
+                and isinstance(top[3], str)
+                and not any(u_ts > top[1] for u_ts, _, _, _ in ordered_pre_unversioned)
+            )
+            if not has_direct_proof:
+                status = None
+
+    return ver_at_cutoff, proven_version, status, category
+
+
 def _m13_case_at_cutoff(
     state,
     tenant: str,
@@ -1065,296 +1810,9 @@ def _m13_case_at_cutoff(
     from verifiable records (missing receipts/history, conflicting evidence, or an
     unaccounted version gap).
     """
-    from modules.service_cases.domain import CASE_CATEGORIES
-
-    if item.updated_at <= cutoff:
-        cat = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
-        return item.version, item.status, cat
-
-    # M13 save_case_progress can reclassify an open case. A later category
-    # must never be paired with an earlier version, including in FCR detail.
-    categories: dict[int, set[str | None]] = defaultdict(set)
-
-    observed_versions: set[int] = {1}
-    versioned: dict[int, dict[str, Any]] = {
-        1: {"ts": item.created_at, "op": "open", "state": "new", "conflict": False},
-    }
-
-    def record_versioned(ver: int, ts: datetime, op: str, concrete_state: Any = _UNKNOWN_STATE) -> None:
-        if type(ver) is not int or not 1 <= ver < item.version or ts > cutoff:
-            return
-        observed_versions.add(ver)
-        existing = versioned.get(ver)
-        if existing is None:
-            versioned[ver] = {
-                "ts": ts,
-                "op": op,
-                "state": concrete_state,
-                "conflict": False,
-            }
-            return
-        if ts < existing["ts"]:
-            existing["ts"] = ts
-        if op not in {"unknown", "open"} and existing["op"] in {"unknown", "open"}:
-            existing["op"] = op
-        if concrete_state is _UNKNOWN_STATE:
-            return
-        if concrete_state is None:
-            if existing["state"] is _UNKNOWN_STATE:
-                existing["state"] = None
-            return
-        if existing["state"] is _UNKNOWN_STATE:
-            existing["state"] = concrete_state
-        elif existing["state"] is None:
-            # Receipt/deterministic proof resolves an earlier unknown marker from audit/outbox.
-            existing["state"] = concrete_state
-        elif existing["state"] != concrete_state:
-            existing["conflict"] = True
-            existing["state"] = None
-
-    for rec in getattr(state, "idempotency", {}).values():
-        if (rec.tenant_id != tenant or rec.error is not None
-                or rec.response_status not in {200, 201}
-                or not isinstance(rec.response_value, dict)):
-            continue
-        val = rec.response_value
-        if rec.operation in M13_RECEIPT_CASE_OPS or rec.operation == "save_case_progress":
-            if val.get("id") != item.id or val.get("tenant_id") != tenant:
-                continue
-            ver = val.get("version")
-            st = val.get("state")
-            if type(ver) is not int or not 1 <= ver < item.version or st not in M13_CASE_STATES:
-                continue
-            ts = _parse_m13_iso(val.get("updated_at")) or rec.completed_at
-            if isinstance(ts, datetime) and ts.utcoffset() is not None and item.created_at <= ts <= item.updated_at and ts <= cutoff:
-                record_versioned(ver, ts, rec.operation, st)
-                raw_cat = val.get("category")
-                categories[ver].add(raw_cat if isinstance(raw_cat, str) and raw_cat in CASE_CATEGORIES else None)
-        elif rec.operation == "update_annual_review":
-            if val.get("case_id") != item.id:
-                continue
-            ver = val.get("version")
-            st = val.get("case_state")
-            if type(ver) is not int or not 2 <= ver < item.version or st not in {"assigned", "waiting_customer"}:
-                continue
-            hist = val.get("history")
-            last_recorded = (
-                _parse_m13_iso(hist[-1].get("recorded_at"))
-                if isinstance(hist, list) and hist and isinstance(hist[-1], dict)
-                else None
-            )
-            ts = last_recorded or rec.completed_at
-            if isinstance(ts, datetime) and ts.utcoffset() is not None and item.created_at <= ts <= item.updated_at and ts <= cutoff:
-                record_versioned(ver, ts, "update_annual_review", st)
-        elif rec.operation == "receive_annual_review_due":
-            if val.get("case_id") != item.id:
-                continue
-            ver = val.get("version")
-            if type(ver) is not int or not 1 <= ver < item.version:
-                continue
-            ts = rec.completed_at
-            if isinstance(ts, datetime) and ts.utcoffset() is not None and item.created_at <= ts <= item.updated_at and ts <= cutoff:
-                observed_versions.add(ver)
-
-    for ev in scoped(getattr(state, "outbox", {}), tenant):
-        if ev.aggregate_type != "service_case" or ev.aggregate_id != item.id or ev.occurred_at > cutoff:
-            continue
-        ver = ev.aggregate_version
-        if type(ver) is not int or not 1 <= ver < item.version:
-            continue
-        observed_versions.add(ver)
-        if ev.event_type == "support.case_opened":
-            record_versioned(ver, ev.occurred_at, "create_service_case", "new")
-            if isinstance(ev.payload, dict) and "category" in ev.payload:
-                ev_cat = ev.payload.get("category")
-                categories[ver].add(ev_cat if isinstance(ev_cat, str) and ev_cat in CASE_CATEGORIES else None)
-        elif ev.event_type == "support.case_resolved":
-            record_versioned(ver, ev.occurred_at, "resolve_service_case", "resolved")
-        elif ev.event_type == "support.case_escalated":
-            record_versioned(ver, ev.occurred_at, "escalate_service_case", _UNKNOWN_STATE)
-
-    audit_events = [
-        ev for ev in getattr(state, "audit_events", ())
-        if (ev.tenant_id == tenant and ev.aggregate_type == "service_case"
-            and ev.aggregate_id == item.id and ev.result == "succeeded")
-    ]
-    review_step_state_by_ver: dict[int, str] = {}
-    review_obj = getattr(item, "annual_review", None)
-    raw_review_history = getattr(review_obj, "history", None) if review_obj is not None else None
-    if isinstance(raw_review_history, (list, tuple)):
-        all_review_audits = sorted(
-            (ev for ev in audit_events
-             if _m13_action_name(ev.action) == "update_annual_review"
-             and type(ev.aggregate_version) is int),
-            key=lambda ev: (ev.aggregate_version, ev.recorded_at, ev.id),
-        )
-        review_steps = [
-            step for step in raw_review_history
-            if getattr(step, "action", None) in {"scheduled", "rescheduled", "no_response"}
-            and isinstance(getattr(step, "recorded_at", None), datetime)
-        ]
-        if (len(all_review_audits) == len(review_steps)
-                and all(abs((aud.recorded_at - step.recorded_at).total_seconds()) <= 1
-                        for aud, step in zip(all_review_audits, review_steps))):
-            for aud, step in zip(all_review_audits, review_steps):
-                review_step_state_by_ver[aud.aggregate_version] = (
-                    "waiting_customer" if step.action == "no_response" else "assigned"
-                )
-
-    unverified_correction_audit_versions: set[int] = set()
-    for ev in audit_events:
-        if ev.recorded_at > cutoff:
-            continue
-        ver = ev.aggregate_version
-        if type(ver) is not int or not 1 <= ver < item.version:
-            continue
-        observed_versions.add(ver)
-        op = _m13_action_name(ev.action)
-        if op in M13_READ_ONLY_AUDIT_ACTIONS:
-            continue
-        if op == "receive_annual_review_due":
-            if ver == 1:
-                record_versioned(1, ev.recorded_at, op, "new")
-            else:
-                unverified_correction_audit_versions.add(ver)
-        elif op in M13_DETERMINISTIC_AUDIT_STATES:
-            record_versioned(ver, ev.recorded_at, op, M13_DETERMINISTIC_AUDIT_STATES[op])
-        elif op == "update_annual_review":
-            paired_state = review_step_state_by_ver.get(ver, _UNKNOWN_STATE)
-            record_versioned(ver, ev.recorded_at, op, paired_state)
-        elif op in {"escalate_service_case", "assign_service_case"}:
-            record_versioned(ver, ev.recorded_at, op, _UNKNOWN_STATE)
-        else:
-            record_versioned(ver, ev.recorded_at, op, _UNKNOWN_STATE)
-
-    unversioned_events: list[tuple[datetime, int, str, Any]] = []
-    for ev in scoped(getattr(state, "sla_events", {}), tenant):
-        if ev.case_id != item.id or ev.occurred_at > cutoff:
-            continue
-        if ev.action in {"met", "breached"}:
-            if not any(e["op"] == "resolve_service_case" and e["ts"] == ev.occurred_at for e in versioned.values()):
-                unversioned_events.append((ev.occurred_at, 2, "resolve_service_case", "resolved"))
-        elif ev.action == "reopened":
-            if not any(e["op"] == "reopen_service_case" and e["ts"] == ev.occurred_at for e in versioned.values()):
-                unversioned_events.append((ev.occurred_at, 3, "reopen_service_case", "reopened"))
-        elif ev.action == "escalated":
-            if not any(e["op"] == "escalate_service_case" and e["ts"] == ev.occurred_at for e in versioned.values()):
-                unversioned_events.append((ev.occurred_at, 1, "escalate_service_case", _UNKNOWN_STATE))
-    for res in scoped(getattr(state, "case_resolutions", {}), tenant):
-        if res.case_id != item.id or res.resolved_at > cutoff:
-            continue
-        if (not any(e["state"] == "resolved" and e["ts"] == res.resolved_at for e in versioned.values())
-                and not any(st == "resolved" and ts == res.resolved_at for ts, _, _, st in unversioned_events)):
-            unversioned_events.append((res.resolved_at, 2, "resolve_service_case", "resolved"))
-    if isinstance(raw_review_history, (list, tuple)):
-        for step in raw_review_history:
-            step_recorded = getattr(step, "recorded_at", None)
-            step_action = getattr(step, "action", None)
-            if not isinstance(step_recorded, datetime) or step_recorded.utcoffset() is None or step_recorded > cutoff:
-                continue
-            if step_action == "declined":
-                if (not any(e["state"] == "resolved" and e["ts"] == step_recorded for e in versioned.values())
-                        and not any(st == "resolved" and ts == step_recorded for ts, _, _, st in unversioned_events)):
-                    unversioned_events.append((step_recorded, 2, "resolve_service_case", "resolved"))
-            elif step_action in {"scheduled", "rescheduled", "no_response"}:
-                st = "waiting_customer" if step_action == "no_response" else "assigned"
-                if not any(e["op"] == "update_annual_review" and isinstance(e["state"], str) and e["ts"] == step_recorded
-                           for e in versioned.values()):
-                    if not any(e["op"] == "update_annual_review" and e["ts"] == step_recorded for e in versioned.values()):
-                        unversioned_events.append((step_recorded, 2, "update_annual_review", st))
-
-    interactions_pre = sum(
-        1 for row in scoped(getattr(state, "interactions", {}), tenant)
-        if row.case_id == item.id and row.created_at <= cutoff
+    ver_at_cutoff, _proven_version, status, category = _reconstruct_m13_case_at_cutoff(
+        state, tenant, item, cutoff, receipt_source=receipt_source,
     )
-    dispatches_pre = sum(
-        1 for row in scoped(getattr(state, "response_dispatches", {}), tenant)
-        if row.case_id == item.id and row.created_at <= cutoff
-    )
-    fulfillments_pre = sum(
-        1 for row in scoped(getattr(state, "fulfillments", {}), tenant)
-        if row.case_id == item.id and row.recorded_at <= cutoff
-    )
-    if review_obj is not None:
-        verified_corrs = _verified_annual_review_corrections(
-            state, tenant, item, receipt_source=receipt_source, as_of=cutoff,
-        )
-        if verified_corrs is not None:
-            corrections_pre = sum(1 for _applied_at, corrob_upper, *_ in verified_corrs if corrob_upper <= cutoff)
-        else:
-            raw_corrs = getattr(review_obj, "corrections", None)
-            raw_len = len(raw_corrs) if isinstance(raw_corrs, (list, tuple)) else 0
-            corrections_pre = min(raw_len, len(unverified_correction_audit_versions - set(versioned)))
-    else:
-        corrections_pre = 0
-
-    mutating_versioned_count = sum(1 for v in versioned if v > 1)
-    counted_ver = (
-        1 + mutating_versioned_count + len(unversioned_events)
-        + interactions_pre + dispatches_pre + fulfillments_pre + corrections_pre
-    )
-    max_observed = max(observed_versions)
-    ver_at_cutoff = max(1, min(item.version - 1, max(max_observed, counted_ver)))
-
-    # Annual review cases cannot be reclassified. Otherwise an audited
-    # progress change without its response invalidates earlier classifications.
-    category: str | None = None
-    if review_obj is not None:
-        category = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
-    elif categories:
-        last = max(categories)
-        _CATEGORY_SAFE_OPS = M13_RECEIPT_CASE_OPS | {"open", "update_annual_review", "receive_annual_review_due"}
-        if (len(categories[last]) == 1
-                and (last == ver_at_cutoff or counted_ver >= ver_at_cutoff)
-                and not any(ver > last and entry["op"] not in _CATEGORY_SAFE_OPS
-                            for ver, entry in versioned.items())):
-            category = next(iter(categories[last]))
-    has_capability = (category in {"research_question", "complaint"} or item.annual_review is not None)
-    ordered_versioned = sorted(versioned.items(), key=lambda pair: pair[0])
-    ordered_unversioned = sorted(unversioned_events, key=lambda row: (row[0], row[1], row[2]))
-
-    status: str | None = "new"
-    vi = ui = 0
-    while vi < len(ordered_versioned) or ui < len(ordered_unversioned):
-        take_unv = False
-        if ui < len(ordered_unversioned):
-            if vi >= len(ordered_versioned):
-                take_unv = True
-            else:
-                u_ts, u_prio, _, _ = ordered_unversioned[ui]
-                v_ts = ordered_versioned[vi][1]["ts"]
-                if u_ts < v_ts or (u_ts == v_ts and u_prio <= 0):
-                    take_unv = True
-        if take_unv:
-            _, _, op, st = ordered_unversioned[ui]
-            conflict = False
-            ui += 1
-        else:
-            _, entry = ordered_versioned[vi]
-            op, st, conflict = entry["op"], entry["state"], entry["conflict"]
-            vi += 1
-
-        if conflict:
-            status = None
-        elif st is not _UNKNOWN_STATE:
-            status = st
-        elif op == "assign_service_case":
-            if has_capability or status in {"new", "triaged"}:
-                status = "assigned"
-        else:
-            status = None
-
-    if counted_ver < ver_at_cutoff:
-        top = versioned.get(ver_at_cutoff)
-        has_direct_proof = (
-            top is not None
-            and not top["conflict"]
-            and isinstance(top["state"], str)
-            and not any(u_ts > top["ts"] for u_ts, _, _, _ in ordered_unversioned)
-        )
-        if not has_direct_proof:
-            status = None
-
     return ver_at_cutoff, status, category
 
 
@@ -1371,253 +1829,10 @@ def _m13_case_version_at_cutoff(
     Returns ``None`` when the pre-cutoff version cannot be completely accounted for
     across ``[item.created_at, item.updated_at]``.
     """
-    ver_cur = getattr(item, "version", None)
-    created_at = getattr(item, "created_at", None)
-    updated_at = getattr(item, "updated_at", None)
-    if (type(ver_cur) is not int or ver_cur < 1
-            or not isinstance(created_at, datetime) or created_at.utcoffset() is None
-            or not isinstance(updated_at, datetime) or updated_at.utcoffset() is None
-            or updated_at < created_at):
-        return None
-    if updated_at <= cutoff:
-        return ver_cur
-    if ver_cur <= 1:
-        return None
-
-    ver, _status, _category = _m13_case_at_cutoff(
+    _ver_at_cutoff, proven_version, _status, _category = _reconstruct_m13_case_at_cutoff(
         state, tenant, item, cutoff, receipt_source=receipt_source,
     )
-    if type(ver) is not int or not (1 <= ver < ver_cur):
-        return None
-
-    auth_ts_by_ver: dict[int, list[datetime]] = defaultdict(list)
-    audit_ts_by_ver: dict[int, list[datetime]] = defaultdict(list)
-
-    for rec in getattr(state, "idempotency", {}).values():
-        if (rec.tenant_id != tenant or rec.error is not None
-                or rec.response_status not in {200, 201}
-                or not isinstance(rec.response_value, dict)):
-            continue
-        val = rec.response_value
-        if rec.operation in M13_RECEIPT_CASE_OPS or rec.operation == "save_case_progress":
-            if val.get("id") != item.id or val.get("tenant_id") != tenant:
-                continue
-            v = val.get("version")
-            if type(v) is not int or not (2 <= v <= ver_cur):
-                continue
-            ts = _parse_m13_iso(val.get("updated_at")) or rec.completed_at
-            if isinstance(ts, datetime) and ts.utcoffset() is not None and created_at <= ts <= updated_at:
-                auth_ts_by_ver[v].append(ts)
-        elif rec.operation == "update_annual_review":
-            if val.get("case_id") != item.id:
-                continue
-            v = val.get("version")
-            if type(v) is not int or not (2 <= v <= ver_cur):
-                continue
-            hist = val.get("history")
-            last_recorded = (
-                _parse_m13_iso(hist[-1].get("recorded_at"))
-                if isinstance(hist, list) and hist and isinstance(hist[-1], dict)
-                else None
-            )
-            ts = last_recorded or rec.completed_at
-            if isinstance(ts, datetime) and ts.utcoffset() is not None and created_at <= ts <= updated_at:
-                auth_ts_by_ver[v].append(ts)
-
-    for ev in scoped(getattr(state, "outbox", {}), tenant):
-        if ev.aggregate_type != "service_case" or ev.aggregate_id != item.id:
-            continue
-        v = ev.aggregate_version
-        if type(v) is not int or not (2 <= v <= ver_cur):
-            continue
-        if isinstance(ev.occurred_at, datetime) and ev.occurred_at.utcoffset() is not None and created_at <= ev.occurred_at <= updated_at:
-            auth_ts_by_ver[v].append(ev.occurred_at)
-
-    for ev in getattr(state, "audit_events", ()):
-        if (ev.tenant_id != tenant or ev.aggregate_type != "service_case"
-                or ev.aggregate_id != item.id or ev.result != "succeeded"):
-            continue
-        op = _m13_action_name(ev.action)
-        if op in M13_READ_ONLY_AUDIT_ACTIONS or op == "receive_annual_review_due":
-            continue
-        v = ev.aggregate_version
-        if type(v) is not int or not (2 <= v <= ver_cur):
-            continue
-        if isinstance(ev.recorded_at, datetime) and ev.recorded_at.utcoffset() is not None and ev.recorded_at >= created_at:
-            audit_ts_by_ver[v].append(ev.recorded_at)
-
-    pre_vers: set[int] = set()
-    post_vers: set[int] = set()
-    for v in set(auth_ts_by_ver) | set(audit_ts_by_ver):
-        auth_list = auth_ts_by_ver.get(v, ())
-        audit_list = audit_ts_by_ver.get(v, ())
-        if auth_list:
-            sides = {ts <= cutoff for ts in auth_list}
-            if len(sides) != 1:
-                return None
-            min_auth = min(auth_list)
-            if any(ats < min_auth for ats in audit_list):
-                return None
-            is_pre = next(iter(sides))
-        else:
-            sides = {ts <= cutoff for ts in audit_list}
-            if len(sides) != 1:
-                return None
-            is_pre = next(iter(sides))
-        if is_pre:
-            pre_vers.add(v)
-        else:
-            post_vers.add(v)
-
-    if ver_cur in pre_vers:
-        return None
-    if any(v > ver for v in pre_vers) or any(v <= ver for v in post_vers):
-        return None
-
-    # Build versioned op/ts entries matching _m13_case_at_cutoff's unversioned deduplication
-    versioned_ops: list[tuple[str, datetime]] = []
-    for rec in getattr(state, "idempotency", {}).values():
-        if (rec.tenant_id != tenant or rec.error is not None
-                or rec.response_status not in {200, 201}
-                or not isinstance(rec.response_value, dict)):
-            continue
-        val = rec.response_value
-        if rec.operation in M13_RECEIPT_CASE_OPS or rec.operation == "save_case_progress":
-            if val.get("id") != item.id or val.get("tenant_id") != tenant:
-                continue
-            v = val.get("version")
-            if type(v) is not int or not (1 <= v <= ver_cur):
-                continue
-            ts = _parse_m13_iso(val.get("updated_at")) or rec.completed_at
-            if isinstance(ts, datetime) and ts.utcoffset() is not None and created_at <= ts <= updated_at:
-                versioned_ops.append((rec.operation, ts))
-        elif rec.operation == "update_annual_review":
-            if val.get("case_id") != item.id:
-                continue
-            v = val.get("version")
-            if type(v) is not int or not (2 <= v <= ver_cur):
-                continue
-            hist = val.get("history")
-            last_recorded = (
-                _parse_m13_iso(hist[-1].get("recorded_at"))
-                if isinstance(hist, list) and hist and isinstance(hist[-1], dict)
-                else None
-            )
-            ts = last_recorded or rec.completed_at
-            if isinstance(ts, datetime) and ts.utcoffset() is not None and created_at <= ts <= updated_at:
-                versioned_ops.append(("update_annual_review", ts))
-    for ev in scoped(getattr(state, "outbox", {}), tenant):
-        if ev.aggregate_type != "service_case" or ev.aggregate_id != item.id:
-            continue
-        v = ev.aggregate_version
-        if type(v) is not int or not (1 <= v <= ver_cur):
-            continue
-        if ev.event_type == "support.case_resolved":
-            versioned_ops.append(("resolve_service_case", ev.occurred_at))
-        elif ev.event_type == "support.case_escalated":
-            versioned_ops.append(("escalate_service_case", ev.occurred_at))
-    for ev in getattr(state, "audit_events", ()):
-        if (ev.tenant_id != tenant or ev.aggregate_type != "service_case"
-                or ev.aggregate_id != item.id or ev.result != "succeeded"):
-            continue
-        v = ev.aggregate_version
-        if type(v) is not int or not (1 <= v <= ver_cur):
-            continue
-        op = _m13_action_name(ev.action)
-        if op not in M13_READ_ONLY_AUDIT_ACTIONS and op != "receive_annual_review_due":
-            versioned_ops.append((op, ev.recorded_at))
-
-    unversioned_ts: list[tuple[datetime, str]] = []
-    for ev in scoped(getattr(state, "sla_events", {}), tenant):
-        if ev.case_id != item.id or not isinstance(ev.occurred_at, datetime) or ev.occurred_at.utcoffset() is None:
-            continue
-        if ev.action in {"met", "breached"}:
-            if not any(op == "resolve_service_case" and ts == ev.occurred_at for op, ts in versioned_ops):
-                unversioned_ts.append((ev.occurred_at, "resolve"))
-        elif ev.action == "reopened":
-            if not any(op == "reopen_service_case" and ts == ev.occurred_at for op, ts in versioned_ops):
-                unversioned_ts.append((ev.occurred_at, "reopen"))
-        elif ev.action == "escalated":
-            if not any(op == "escalate_service_case" and ts == ev.occurred_at for op, ts in versioned_ops):
-                unversioned_ts.append((ev.occurred_at, "escalate"))
-    for res in scoped(getattr(state, "case_resolutions", {}), tenant):
-        if res.case_id != item.id or not isinstance(res.resolved_at, datetime) or res.resolved_at.utcoffset() is None:
-            continue
-        if (not any(op == "resolve_service_case" and ts == res.resolved_at for op, ts in versioned_ops)
-                and not any(kind == "resolve" and ts == res.resolved_at for ts, kind in unversioned_ts)):
-            unversioned_ts.append((res.resolved_at, "resolve"))
-    review_obj = getattr(item, "annual_review", None)
-    raw_review_history = getattr(review_obj, "history", None) if review_obj is not None else None
-    if isinstance(raw_review_history, (list, tuple)):
-        for step in raw_review_history:
-            step_recorded = getattr(step, "recorded_at", None)
-            step_action = getattr(step, "action", None)
-            if not isinstance(step_recorded, datetime) or step_recorded.utcoffset() is None:
-                continue
-            if step_action == "declined":
-                if (not any(op == "resolve_service_case" and ts == step_recorded for op, ts in versioned_ops)
-                        and not any(kind == "resolve" and ts == step_recorded for ts, kind in unversioned_ts)):
-                    unversioned_ts.append((step_recorded, "resolve"))
-            elif step_action in {"scheduled", "rescheduled", "no_response"}:
-                if not any(op == "update_annual_review" and ts == step_recorded for op, ts in versioned_ops):
-                    unversioned_ts.append((step_recorded, "review"))
-
-    unv_pre = sum(1 for ts, _ in unversioned_ts if ts <= cutoff)
-    unv_post = sum(1 for ts, _ in unversioned_ts if ts > cutoff)
-
-    def _split_store(store_items, attr: str) -> tuple[int, int] | None:
-        pre = post = 0
-        for row in store_items:
-            if row.case_id != item.id:
-                continue
-            ts = getattr(row, attr, None)
-            if not isinstance(ts, datetime) or ts.utcoffset() is None or not (created_at <= ts <= updated_at):
-                return None
-            if ts <= cutoff:
-                pre += 1
-            else:
-                post += 1
-        return pre, post
-
-    int_split = _split_store(scoped(getattr(state, "interactions", {}), tenant), "created_at")
-    disp_split = _split_store(scoped(getattr(state, "response_dispatches", {}), tenant), "created_at")
-    fulf_split = _split_store(scoped(getattr(state, "fulfillments", {}), tenant), "recorded_at")
-    if int_split is None or disp_split is None or fulf_split is None:
-        return None
-    interactions_pre, interactions_post = int_split
-    dispatches_pre, dispatches_post = disp_split
-    fulfillments_pre, fulfillments_post = fulf_split
-
-    if review_obj is not None:
-        verified_corrs = _verified_annual_review_corrections(
-            state, tenant, item, receipt_source=receipt_source, as_of=cutoff,
-        )
-        if verified_corrs is None:
-            return None
-        corrs_pre = corrs_post = 0
-        for applied_at, corrob_upper, *_ in verified_corrs:
-            if corrob_upper <= cutoff:
-                corrs_pre += 1
-            elif applied_at > cutoff:
-                corrs_post += 1
-            else:
-                return None
-    else:
-        corrs_pre = corrs_post = 0
-
-    total_pre = (
-        1 + len(pre_vers) + unv_pre
-        + interactions_pre + dispatches_pre + fulfillments_pre + corrs_pre
-    )
-    total_post = (
-        len(post_vers) + unv_post
-        + interactions_post + dispatches_post + fulfillments_post + corrs_post
-    )
-    if total_pre != ver:
-        return None
-    if total_pre + total_post == ver_cur or (total_post == 0 and total_pre == ver_cur - 1):
-        return ver
-    return None
+    return proven_version
 
 
 def _retention_entitlement_timeline(state, item, milestone: datetime, cutoff: datetime, events):

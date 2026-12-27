@@ -454,12 +454,12 @@ CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內�
 
 ### 5.2 全庫 `record_outcome` 測試呼叫盤點
 
-以 `rg -n "record_outcome" tests/ qa/ apps/admin/tests/` 搜尋全庫測試並逐一核對 `crm/ux_sources.py:412,431-465` 必填欄位規則：
+以 `rg -n "record_outcome" --glob '!.git' --glob '!apps/admin/node_modules'` 搜尋全庫並逐一核對 `crm/ux_sources.py:412,431-465` 必填欄位規則（亦核對 `apps/admin/src/features/crm/SourceCasePanel.tsx:100-115`）：
 
 | 檔案與行號 | 情境／`outcome` | 核對結果 | 處置 |
 | --- | --- | --- | --- |
-| `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1396` | 正例 `interested` | 原缺 `contacted_at`、`channel`、`need_summary`（回 422） | **已於本 PR 補齊並轉綠** |
-| `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1404` | 正例 `deferred` | 原缺晚於時鐘之 `next_step_due_at`（回 422） | **已於本 PR 補齊並轉綠** |
+| `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1397`（區塊 `1396-1403`） | 正例 `interested` | 原缺 `contacted_at`、`channel`、`need_summary`（回 422） | **已於本 PR 補齊並轉綠** |
+| `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1411`（區塊 `1410-1415`） | 正例 `deferred` | 原缺晚於時鐘之 `next_step_due_at`（回 422） | **已於本 PR 補齊並轉綠** |
 | `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py:425` | 正例 `unreachable` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
 | `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py:959` | 正例 `interested` | 含 `need_summary`、`next_step`、`contacted_at`、`channel` | OK，不改 |
 | `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py:1020` | 正例 `unreachable` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
@@ -485,9 +485,19 @@ CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內�
 | `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py:486` | 正例 `unreachable` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
 | `apps/admin/tests/source-opportunity.test.mjs:446` | 正例 `unreachable` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
 
-**範圍外文字記載回報**（未修改，僅回報檔名與行號）：
+**範圍外位置回報**（未修改，僅回報檔名與行號）：
+- `tools/ux4-uat-operations-uc08-14/operations.mjs:1383-1394`：`UC-11.recovered` 選取 `contacted` 後只填「下一步」即送出並等待 `POST /api/v1/crm/opportunities/${oppId}/source-case` 回 200；空白表單下會被 `apps/admin/src/features/crm/SourceCasePanel.tsx:100-115` 缺 `contacted_at`／`channel` 攔截（Codex2 R1 P2 補報，屬範圍外檔案，**未修改腳本**）。
 - `tests/modules/ownership_pool/ux5-attribution-subflow-behavior.md:292`：文件中的範例 JSON 仍使用舊欄位名稱 `"next_contact_at"`（現行 CRM API 契約欄位為 `"next_step_due_at"`）。
 
 ### 5.3 下游阻塞解除提示
 
 本 PR 合併至 `dev` 後，可供解除 `UX5-LEDGER`（#665）、`UX5-MEMBER-DEV-13`（#668）、`UX5-SERVICE`（#673）、`DEV-FIX-3B722C232DAB7D9C`（#677）、`UX5-ATTRIBUTION-DEV-16`（#678）與 `UX5-UAT-DEV-25`（另見原卡 `UX5-REFUND-DEV-5`）之分析主線 CI 阻塞；母卡 `UX5-KPI` 仍保留上述 §4 之外部來源、共享整合、治理核定、PG／實機瀏覽器及 `required_acceptance`。
+
+### 5.4 PR #684（`7ec3b57d`）Codex2 第一輪獨審 P1／P2 退修紀錄
+
+審查來源：Codex2 獨審 PR #684（base `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` → 前候選 `7ec3b57d55bb0f90eb610549975642b4067d397a`，`codex-20261227T202604Z-7727628f`）。僅修改核准 `write_scopes` 內 3 檔：`apps/api/src/modules/analytics/module_facts.py`、`tests/modules/analytics/test_ux5_remaining_product_gaps.py`、`tests/modules/analytics/ux5-remaining-product-gaps.md`；**未修改** M13、CRM、`tools/ux4-uat-operations-uc08-14/operations.mjs`、共用契約、畫面或任何鎖定測試。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版（`7ec3b57d`）重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **P1 案件版本與分類遇矛盾或缺失收據仍會猜測（未核對同次寫入之 SLA／區分寫入與稽核時間）** | `apps/api/src/modules/analytics/module_facts.py`：新增 `M13_SLA_ACTION_TO_OP`、`M13_SLA_EMITTING_OPS`、`M13_CATEGORY_SAFE_OPS`、`_PRESERVE_STATE`、`_is_aware_dt`、`_m13_sla_unversioned_spec`；`M13_DETERMINISTIC_AUDIT_STATES` 補 `"link_original_case": "closed"`；整合原重複掃描為共用 `_reconstruct_m13_case_at_cutoff`（由 `_m13_case_at_cutoff` 與 `_m13_case_version_at_cutoff` 共用），核對全時間軸 `[1, ver_cur]` 收據、`outbox`、`audit` 及同交易領域記錄（`sla_events`、`case_resolutions`、`annual_review.history`），並區分寫入時間與晚到 `audit.recorded_at`／`completed_at`；新增 `test_ux5_kpi_dev27_p1_m13_receipt_sla_contradiction_missing_and_continuity_ops` | 舊版 `7ec3b57d` probe（exit 0）：`intact @ T-1s` → `cost_ver=['1']`, `comp_ver=['1']`, `comp_cat=['billing']`, `comp_gaps=[]`；`intact @ T` → `cost_ver=['2']`, `comp_ver=['2']`, `comp_cat=['complaint']`, `comp_gaps=[]`；**A（僅將 v2 收據 `updated_at` 改為 `T-1s`）查 `T-1s`** → 誤回 `cost_ver=['2']`, `comp_ver=['2']`, `comp_cat=['complaint']`, 無缺口；**B（僅移除 `save_case_progress` 收據）查 `T`** → 誤回 `cost_ver=['1']`, `comp_ver=['1']`, `comp_cat=['billing']`, 無缺口。修正版 probe（exit 0）：`intact @ T-1s` 仍為 `v1 / billing / []`、`intact @ T` 仍為 `v2 / complaint / []`；**A @ `T-1s`** → `cost_ver=[]` 且含 `CASE_VERSION_GAP`、`comp_cat=[None]` 且含 `CASE_CATEGORY_GAP`；**B @ `T`** → `cost_ver=['2']`（無 `CASE_VERSION_GAP`）、`comp_ver=['2']`、`comp_cat=[None]` 且含 `CASE_CATEGORY_GAP`。另覆蓋僅剩 `audit`（`T+1µs`）時區分寫入／稽核時間、`returned`、`joined`（含級聯 `joined`）與 `research_requested`（含 `authorize` 先讀時鐘）之完好對照、反序、竄改與缺收據。 | Python `3.12.3`：Codex2 記憶體 probe **exit 0**；單測 `test_ux5_kpi_dev27_p1_m13_receipt_sla_contradiction_missing_and_continuity_ops`（含修正 `request_case_research` 以實際 `updated_at` 對齊 SLA 寫入時間後）→ **exit 0（`1 passed, 1 warning in 3.57s`）**；全套 `PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q --tb=short tests/modules/analytics qa/test_ux_v4_analytics.py` → **exit 0（`405 passed, 13 xfailed, 1 warning in 772.29s (0:12:52)`）**，零失敗、零略過、零新增 xfail | 記憶體儲存與合成 M13；新候選 SHA 之 hosted CI 待 push 後執行；PG 持久化、Windows Edge 1440×900 與母卡 `UX5-KPI` 外部驗收未驗 |
+| **P2 §5.2 全庫盤點漏報 `tools/ux4-uat-operations-uc08-14/operations.mjs:1383-1394` 及兩處行號偏移** | `tests/modules/analytics/ux5-remaining-product-gaps.md` §5.2（補報範圍外檔案 `tools/ux4-uat-operations-uc08-14/operations.mjs:1383-1394`，對照 `apps/admin/src/features/crm/SourceCasePanel.tsx:100-115`；修正 `tests/modules/analytics/test_ux5_remaining_product_gaps.py` 兩個已修 CRM action 行號為 `1397`、`1411`） | 舊版 `7ec3b57d` 僅搜尋 `tests/ qa/ apps/admin/tests/` 遺漏 `tools/ux4-uat-operations-uc08-14/operations.mjs:1383-1394` 且行號記載為 `1396`/`1404` → 修正版已以全庫 `rg -n "record_outcome" --glob '!.git' --glob '!apps/admin/node_modules'` 核對並於 §5.2 補報，**未修改腳本** | `git diff --check && python3 scripts/validate_docs.py && python3 scripts/validate_contracts.py && python3 scripts/check_contract_generator_parity.py` → **exit 0**（321 ops / 634 schemas / 76 event contracts / 584 positive / 597 negative；parity PASS） | 範圍外腳本修正待對應 UAT 工具維護任務處理 |

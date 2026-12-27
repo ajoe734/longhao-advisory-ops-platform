@@ -7117,3 +7117,415 @@ def test_ux5_kpi_dev27_save_case_progress_reclassification_and_continuity_ops():
     assert _read_case_metric(e_c, "complaint_rate", ct_re, cid_c)[0]["numerator"] == "1"
     assert _read_case_metric(e_c, "complaint_rate", ct0, cid_c) == c_before
     assert _read_case_metric(e_c, "first_contact_resolution_rate", ct0, cid_c) == f_before
+
+
+def test_ux5_kpi_dev27_p1_m13_receipt_sla_contradiction_missing_and_continuity_ops():
+    """PR #684 Codex2 R1 P1: cross-check receipts vs SLA events and distinguish write vs audit time."""
+    from copy import deepcopy
+    from modules.analytics.module_facts import CASE_CATEGORY_GAP, CASE_VERSION_GAP
+    from tests.modules.service_cases.conftest import (
+        CONTEXT_EVIDENCE,
+        INTERACTION_CONTENT_ASSET,
+        create_case,
+    )
+
+    day_s, day_e = "2026-11-23", "2026-11-24"
+
+    def _query(e, cid: str, at: datetime):
+        cost_ov = index(e.analytics.view(e.sup, day_s, day_e, "module_data", at.isoformat()))["service_cost_per_customer"]
+        cost_rec = e.analytics.records(e.sup, "service_cost_per_customer", day_s, day_e, "module_data", at.isoformat(), None, 0, 100)
+        comp_ov = index(e.analytics.view(e.sup, day_s, day_e, "module_data", at.isoformat()))["complaint_rate"]
+        comp_rec = e.analytics.records(e.sup, "complaint_rate", day_s, day_e, "module_data", at.isoformat(), None, 0, 100)
+        cost_rows = [r for r in cost_rec["records"] if r["id"] == cid and r["sources"][0]["resource"] == "service_case"]
+        comp_row = next(r for r in comp_rec["records"] if r["id"] == cid)
+        cost_ver = cost_rows[0]["sources"][0]["version"] if cost_rows else None
+        comp_ver = next(ref["version"] for ref in comp_row["sources"] if ref["resource"] == "service_case")
+        return {
+            "cost_ver": cost_ver,
+            "cost_rows": cost_rows,
+            "cost_ov_gaps": cost_ov["gaps"],
+            "cost_rec_gaps": cost_rec["gaps"],
+            "comp_ver": comp_ver,
+            "comp_cat": comp_row["context"]["category"],
+            "comp_state": comp_row["context"]["case_state"],
+            "comp_row_state": comp_row["state"],
+            "comp_outcome": comp_row["outcome"],
+            "comp_ov_gaps": comp_ov["gaps"],
+            "comp_rec_gaps": comp_rec["gaps"],
+        }
+
+    def _tick_from(base: datetime):
+        state = [base]
+
+        def _tick():
+            val = state[0]
+            state[0] = val + timedelta(microseconds=1)
+            return val
+
+        return _tick, state
+
+    def _tamper_receipt_updated_at(snap, op: str, cid: str, new_ts: datetime, wire_time_fn):
+        st = deepcopy(snap)
+        found = 0
+        for k, rec in list(st.idempotency.items()):
+            if rec.operation == op and rec.response_value.get("id") == cid:
+                st.idempotency[k] = replace(rec, response_value={**rec.response_value, "updated_at": wire_time_fn(new_ts)})
+                found += 1
+        assert found == 1
+        return st
+
+    def _drop_receipt(snap, op: str, cid: str):
+        st = deepcopy(snap)
+        before = len(st.idempotency)
+        st.idempotency = {
+            k: v for k, v in st.idempotency.items()
+            if not (v.operation == op and v.response_value.get("id") == cid)
+        }
+        assert len(st.idempotency) == before - 1
+        return st
+
+    def _drop_sla(snap, cid: str, action: str):
+        st = deepcopy(snap)
+        before = len(st.sla_events)
+        st.sla_events = {
+            k: v for k, v in st.sla_events.items()
+            if not (v.case_id == cid and v.action == action)
+        }
+        assert len(st.sla_events) == before - 1
+        return st
+
+    # 1. Exact Codex2 P1 counterexamples A and B (save_case_progress with ticking clock).
+    e = _make_m13_annual_env()
+    cid = create_case(e.s, e.agent, "dev27-p1-billing-v1", category="billing").data["id"]
+
+    e.clock.advance(60)
+    t_prog = e.clock()
+    tick_fn, tick_box = _tick_from(t_prog)
+    e.s._clock = tick_fn
+    r2 = e.s.save_case_progress(
+        e.agent, cid,
+        {"category": "complaint", "note": "轉客訴", "next_step": "獨立審查"},
+        expected_version=1, idempotency_key="dev27-p1-progress-v2",
+    )
+    assert r2.data["version"] == 2
+
+    e.clock.advance(60)
+    t_ret = e.clock()
+    tick_box[0] = t_ret
+    r3 = e.s.return_service_case(
+        e.sup_actor, cid,
+        {"reason_code": "need_info", "note": "補件"},
+        expected_version=2, idempotency_key="dev27-p1-return-v3",
+    )
+    assert r3.data["version"] == 3
+    intact = deepcopy(e.repo.snapshot())
+
+    # Confirm ticking clock produced SLA progress at T and audit at T+1us.
+    prog_sla = [ev for ev in intact.sla_events.values() if ev.case_id == cid and ev.action == "progress"]
+    prog_aud = [ev for ev in intact.audit_events if ev.aggregate_id == cid and ev.action == "m13.save_case_progress"]
+    assert len(prog_sla) == 1 and prog_sla[0].occurred_at == t_prog
+    assert len(prog_aud) == 1 and prog_aud[0].recorded_at == t_prog + timedelta(microseconds=1)
+
+    # 1a. Intact control (UTC, Taipei, reversed order).
+    for rev in (False, True):
+        e.repo.replace_for_test(deepcopy(intact))
+        if rev:
+            _reverse_m13_state(e.repo)
+        for q_at in (t_prog - timedelta(seconds=1), (t_prog - timedelta(seconds=1)).astimezone(TAIPEI)):
+            got = _query(e, cid, q_at)
+            assert got["cost_ver"] == "1" and CASE_VERSION_GAP not in got["cost_ov_gaps"]
+            assert got["comp_ver"] == "1" and got["comp_cat"] == "billing"
+            assert got["comp_row_state"] == "observed" and got["comp_ov_gaps"] == []
+        for q_at in (t_prog, t_prog.astimezone(TAIPEI)):
+            got = _query(e, cid, q_at)
+            assert got["cost_ver"] == "2" and CASE_VERSION_GAP not in got["cost_ov_gaps"]
+            assert got["comp_ver"] == "2" and got["comp_cat"] == "complaint"
+            assert got["comp_row_state"] == "observed" and got["comp_ov_gaps"] == []
+
+    # 1b. Counterexample A: tamper ONLY v2 receipt updated_at -> T-1s (keep audit, completed_at, SLA).
+    st_a = _tamper_receipt_updated_at(intact, "save_case_progress", cid, t_prog - timedelta(seconds=1), e.wire_time)
+    for rev in (False, True):
+        e.repo.replace_for_test(deepcopy(st_a))
+        if rev:
+            _reverse_m13_state(e.repo)
+        for q_at in (t_prog - timedelta(seconds=1), (t_prog - timedelta(seconds=1)).astimezone(TAIPEI), t_prog):
+            got = _query(e, cid, q_at)
+            assert got["cost_rows"] == [] and got["cost_ver"] is None
+            assert CASE_VERSION_GAP in got["cost_ov_gaps"] and CASE_VERSION_GAP in got["cost_rec_gaps"]
+            assert got["comp_row_state"] == "diagnostic" and got["comp_cat"] is None
+            assert got["comp_state"] is None and got["comp_outcome"] is None
+            assert got["comp_ov_gaps"] == [CASE_CATEGORY_GAP] and got["comp_rec_gaps"] == [CASE_CATEGORY_GAP]
+
+    # 1c. Counterexample B: remove ONLY save_case_progress receipt (keep SLA at T, audit at T+1us).
+    st_b = _drop_receipt(intact, "save_case_progress", cid)
+    for rev in (False, True):
+        e.repo.replace_for_test(deepcopy(st_b))
+        if rev:
+            _reverse_m13_state(e.repo)
+        for q_at in (t_prog, t_prog.astimezone(TAIPEI)):
+            got = _query(e, cid, q_at)
+            assert got["cost_ver"] == "2" and CASE_VERSION_GAP not in got["cost_ov_gaps"]
+            assert got["comp_ver"] == "2" and got["comp_row_state"] == "diagnostic"
+            assert got["comp_cat"] is None and got["comp_state"] is None
+            assert got["comp_ov_gaps"] == [CASE_CATEGORY_GAP] and got["comp_rec_gaps"] == [CASE_CATEGORY_GAP]
+        got_pre = _query(e, cid, t_prog - timedelta(seconds=1))
+        assert got_pre["cost_ver"] == "1" and CASE_VERSION_GAP not in got_pre["cost_ov_gaps"]
+        assert got_pre["comp_ver"] == "1" and got_pre["comp_cat"] == "billing"
+        assert got_pre["comp_row_state"] == "observed" and got_pre["comp_ov_gaps"] == []
+
+    # 1d. Counterexample B-audit-only: remove BOTH receipt and SLA progress (audit only at T+1us).
+    st_b_aud = _drop_sla(st_b, cid, "progress")
+    for rev in (False, True):
+        e.repo.replace_for_test(deepcopy(st_b_aud))
+        if rev:
+            _reverse_m13_state(e.repo)
+        got_t = _query(e, cid, t_prog)
+        assert got_t["cost_rows"] == [] and CASE_VERSION_GAP in got_t["cost_ov_gaps"]
+        assert got_t["comp_row_state"] == "diagnostic" and got_t["comp_cat"] is None
+        assert got_t["comp_ov_gaps"] == [CASE_CATEGORY_GAP]
+        got_aud = _query(e, cid, t_prog + timedelta(microseconds=1))
+        assert got_aud["cost_ver"] == "2" and CASE_VERSION_GAP not in got_aud["cost_ov_gaps"]
+        assert got_aud["comp_row_state"] == "diagnostic" and got_aud["comp_cat"] is None
+        assert got_aud["comp_ov_gaps"] == [CASE_CATEGORY_GAP]
+
+    # 2. Continuity op: returned (return_service_case) with ticking clock.
+    e_r = _make_m13_annual_env()
+    cid_r = create_case(e_r.s, e_r.agent, "dev27-p1-ret-v1", category="billing").data["id"]
+    e_r.clock.advance(60)
+    t_r2 = e_r.clock()
+    r_tick, r_box = _tick_from(t_r2)
+    e_r.s._clock = r_tick
+    assert e_r.s.return_service_case(
+        e_r.sup_actor, cid_r, {"reason_code": "missing_doc", "note": "補查帳務"},
+        expected_version=1, idempotency_key="dev27-p1-ret-v2",
+    ).data["version"] == 2
+    e_r.clock.advance(60)
+    r_box[0] = e_r.clock()
+    assert e_r.s.return_service_case(
+        e_r.sup_actor, cid_r, {"reason_code": "still_missing", "note": "再次退回"},
+        expected_version=2, idempotency_key="dev27-p1-ret-v3",
+    ).data["version"] == 3
+    snap_r = deepcopy(e_r.repo.snapshot())
+
+    # Intact returned control (including reversed order).
+    for rev in (False, True):
+        e_r.repo.replace_for_test(deepcopy(snap_r))
+        if rev:
+            _reverse_m13_state(e_r.repo)
+        got_pre = _query(e_r, cid_r, t_r2 - timedelta(seconds=1))
+        assert (got_pre["cost_ver"], got_pre["comp_ver"], got_pre["comp_cat"], got_pre["comp_state"]) == ("1", "1", "billing", "new")
+        got_at = _query(e_r, cid_r, t_r2)
+        assert (got_at["cost_ver"], got_at["comp_ver"], got_at["comp_cat"], got_at["comp_state"]) == ("2", "2", "billing", "triaged")
+
+    # Tampered v2 return_service_case receipt updated_at -> T-1s (two return_service_case receipts exist).
+    st_r_tamp = deepcopy(snap_r)
+    for k, rec in list(st_r_tamp.idempotency.items()):
+        if (rec.operation == "return_service_case" and rec.response_value.get("id") == cid_r
+                and rec.response_value.get("version") == 2):
+            st_r_tamp.idempotency[k] = replace(
+                rec, response_value={**rec.response_value, "updated_at": e_r.wire_time(t_r2 - timedelta(seconds=1))},
+            )
+    for rev in (False, True):
+        e_r.repo.replace_for_test(deepcopy(st_r_tamp))
+        if rev:
+            _reverse_m13_state(e_r.repo)
+        got_bad = _query(e_r, cid_r, t_r2 - timedelta(seconds=1))
+        assert got_bad["cost_rows"] == [] and CASE_VERSION_GAP in got_bad["cost_ov_gaps"]
+        assert got_bad["comp_row_state"] == "diagnostic" and got_bad["comp_cat"] is None
+        assert got_bad["comp_ov_gaps"] == [CASE_CATEGORY_GAP]
+
+    # Missing v2 return_service_case receipt (SLA returned at T, audit at T+1us).
+    st_r_drop = deepcopy(snap_r)
+    st_r_drop.idempotency = {
+        k: v for k, v in st_r_drop.idempotency.items()
+        if not (v.operation == "return_service_case" and v.response_value.get("id") == cid_r and v.response_value.get("version") == 2)
+    }
+    for rev in (False, True):
+        e_r.repo.replace_for_test(deepcopy(st_r_drop))
+        if rev:
+            _reverse_m13_state(e_r.repo)
+        got_r = _query(e_r, cid_r, t_r2)
+        assert got_r["cost_ver"] == "2" and CASE_VERSION_GAP not in got_r["cost_ov_gaps"]
+        assert got_r["comp_ver"] == "2" and got_r["comp_cat"] == "billing" and got_r["comp_state"] is None
+        assert got_r["comp_ov_gaps"] == []
+
+    # Missing v2 receipt AND SLA returned (audit-only at T+1us).
+    st_r_aud = deepcopy(st_r_drop)
+    earliest_ret_key = min(
+        (k for k, ev in st_r_aud.sla_events.items() if ev.case_id == cid_r and ev.action == "returned"),
+        key=lambda k: st_r_aud.sla_events[k].occurred_at,
+    )
+    del st_r_aud.sla_events[earliest_ret_key]
+    e_r.repo.replace_for_test(st_r_aud)
+    got_r_aud = _query(e_r, cid_r, t_r2)
+    assert got_r_aud["cost_rows"] == [] and CASE_VERSION_GAP in got_r_aud["cost_ov_gaps"]
+
+    # 3. Continuity op: joined (link_original_case) + cascaded joined with ticking clock.
+    e_j = _make_m13_annual_env()
+    orig_j = create_case(e_j.s, e_j.agent, "dev27-p1-orig", category="billing").data["id"]
+    e_j.clock.advance(10)
+    dup_j = create_case(e_j.s, e_j.agent, "dev27-p1-dup", category="billing").data["id"]
+    e_j.clock.advance(50)
+    t_j2 = e_j.clock()
+    j_tick, j_box = _tick_from(t_j2)
+    e_j.s._clock = j_tick
+    assert e_j.s.link_original_case(
+        e_j.agent, dup_j, {"original_case_id": orig_j, "reason_code": "duplicate_report"},
+        expected_version=1, idempotency_key="dev27-p1-join-v2",
+    ).data["version"] == 2
+    e_j.clock.advance(60)
+    t_j3 = e_j.clock()
+    j_box[0] = t_j3
+    assert e_j.s.add_case_interaction(
+        e_j.agent, dup_j,
+        {
+            "channel": "email", "direction": "inbound",
+            "occurred_at": e_j.wire_time(t_j3),
+            "content_asset_id": INTERACTION_CONTENT_ASSET,
+            "summary": "客戶補充說明",
+        },
+        expected_version=2, idempotency_key="dev27-p1-join-int-v3",
+    ).status == 201
+    snap_j = deepcopy(e_j.repo.snapshot())
+
+    for rev in (False, True):
+        e_j.repo.replace_for_test(deepcopy(snap_j))
+        if rev:
+            _reverse_m13_state(e_j.repo)
+        got_pre = _query(e_j, dup_j, t_j2 - timedelta(seconds=1))
+        assert (got_pre["cost_ver"], got_pre["comp_ver"], got_pre["comp_cat"], got_pre["comp_state"]) == ("1", "1", "billing", "new")
+        got_at = _query(e_j, dup_j, t_j2)
+        assert (got_at["cost_ver"], got_at["comp_ver"], got_at["comp_cat"], got_at["comp_state"]) == ("2", "2", "billing", "closed")
+
+    st_j_tamp = _tamper_receipt_updated_at(snap_j, "link_original_case", dup_j, t_j2 - timedelta(seconds=1), e_j.wire_time)
+    for rev in (False, True):
+        e_j.repo.replace_for_test(deepcopy(st_j_tamp))
+        if rev:
+            _reverse_m13_state(e_j.repo)
+        got_bad = _query(e_j, dup_j, t_j2 - timedelta(seconds=1))
+        assert got_bad["cost_rows"] == [] and CASE_VERSION_GAP in got_bad["cost_ov_gaps"]
+        assert got_bad["comp_row_state"] == "diagnostic" and got_bad["comp_cat"] is None
+        assert got_bad["comp_ov_gaps"] == [CASE_CATEGORY_GAP]
+
+    st_j_drop = _drop_receipt(snap_j, "link_original_case", dup_j)
+    for rev in (False, True):
+        e_j.repo.replace_for_test(deepcopy(st_j_drop))
+        if rev:
+            _reverse_m13_state(e_j.repo)
+        got_j = _query(e_j, dup_j, t_j2)
+        assert got_j["cost_ver"] == "2" and CASE_VERSION_GAP not in got_j["cost_ov_gaps"]
+        assert got_j["comp_ver"] == "2" and got_j["comp_cat"] == "billing" and got_j["comp_state"] == "closed"
+        assert got_j["comp_ov_gaps"] == []
+
+    st_j_aud = _drop_sla(st_j_drop, dup_j, "joined")
+    e_j.repo.replace_for_test(st_j_aud)
+    got_j_aud = _query(e_j, dup_j, t_j2)
+    assert got_j_aud["cost_rows"] == [] and CASE_VERSION_GAP in got_j_aud["cost_ov_gaps"]
+
+    # Cascaded joined: dup2 -> dup1 at T, then dup1 -> orig at T+60s bumps dup2 to v3 via SLA joined only.
+    e_jc = _make_m13_annual_env()
+    c_orig = create_case(e_jc.s, e_jc.agent, "dev27-p1-c-orig", category="billing").data["id"]
+    e_jc.clock.advance(10)
+    c_dup1 = create_case(e_jc.s, e_jc.agent, "dev27-p1-c-dup1", category="billing").data["id"]
+    e_jc.clock.advance(10)
+    c_dup2 = create_case(e_jc.s, e_jc.agent, "dev27-p1-c-dup2", category="billing").data["id"]
+    e_jc.clock.advance(40)
+    t_jc1 = e_jc.clock()
+    jc_tick, jc_box = _tick_from(t_jc1)
+    e_jc.s._clock = jc_tick
+    assert e_jc.s.link_original_case(
+        e_jc.agent, c_dup2, {"original_case_id": c_dup1, "reason_code": "dup_2_to_1"},
+        expected_version=1, idempotency_key="dev27-p1-cjoin-1",
+    ).data["version"] == 2
+    e_jc.clock.advance(60)
+    t_jc2 = e_jc.clock()
+    jc_box[0] = t_jc2
+    assert e_jc.s.link_original_case(
+        e_jc.agent, c_dup1, {"original_case_id": c_orig, "reason_code": "dup_1_to_orig"},
+        expected_version=1, idempotency_key="dev27-p1-cjoin-2",
+    ).data["version"] == 2
+    assert e_jc.s.get_service_case(e_jc.agent, c_dup2).data["version"] == 3
+    snap_jc = deepcopy(e_jc.repo.snapshot())
+    for rev in (False, True):
+        e_jc.repo.replace_for_test(deepcopy(snap_jc))
+        if rev:
+            _reverse_m13_state(e_jc.repo)
+        g0 = _query(e_jc, c_dup2, t_jc1 - timedelta(seconds=1))
+        g1 = _query(e_jc, c_dup2, t_jc1)
+        g2 = _query(e_jc, c_dup2, t_jc2)
+        assert (g0["cost_ver"], g0["comp_ver"], g0["comp_cat"], g0["comp_state"]) == ("1", "1", "billing", "new")
+        assert (g1["cost_ver"], g1["comp_ver"], g1["comp_cat"], g1["comp_state"]) == ("2", "2", "billing", "closed")
+        assert (g2["cost_ver"], g2["comp_ver"], g2["comp_cat"], g2["comp_state"]) == ("3", "3", "billing", "closed")
+
+    # 4. Continuity op: research_requested (request_case_research) with ticking clock.
+    e_q = _make_m13_annual_env()
+    cid_q = create_case(e_q.s, e_q.agent, "dev27-p1-rq", category="research_question").data["id"]
+    e_q.clock.advance(10)
+    assert e_q.s.escalate_service_case(
+        e_q.agent, cid_q,
+        {
+            "target_queue": "analyst", "target_actor_id": e_q.analyst.actor_id,
+            "reason_code": "needs_advice", "due_at": e_q.wire_time(e_q.clock() + timedelta(days=1)),
+            "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+        },
+        expected_version=1, idempotency_key="dev27-p1-rq-esc-v2",
+    ).data["version"] == 2
+    e_q.clock.advance(50)
+    t_q3 = e_q.clock()
+    q_tick, q_box = _tick_from(t_q3)
+    e_q.s._clock = q_tick
+    rq_resp = e_q.s.request_case_research(
+        e_q.analyst, cid_q,
+        {"question": "合成研究問題", "scope": "基本面"},
+        expected_version=2, idempotency_key="dev27-p1-rq-req-v3",
+    ).data
+    assert rq_resp["version"] == 3
+    # Authorize reads qualifications using _clock before mutate reads now, so anchor on the actual write timestamp.
+    t_q3 = datetime.fromisoformat(rq_resp["updated_at"].replace("Z", "+00:00"))
+    e_q.clock.advance(60)
+    q_box[0] = e_q.clock()
+    assert e_q.s.return_service_case(
+        e_q.sup_actor, cid_q, {"reason_code": "need_detail", "note": "補件"},
+        expected_version=3, idempotency_key="dev27-p1-rq-ret-v4",
+    ).data["version"] == 4
+    snap_q = deepcopy(e_q.repo.snapshot())
+    rq_sla = [ev for ev in snap_q.sla_events.values() if ev.case_id == cid_q and ev.action == "research_requested"]
+    rq_aud = [ev for ev in snap_q.audit_events if ev.aggregate_id == cid_q and ev.action == "m13.request_case_research"]
+    assert len(rq_sla) == 1 and rq_sla[0].occurred_at == t_q3
+    assert len(rq_aud) == 1 and rq_aud[0].recorded_at > t_q3
+
+    for rev in (False, True):
+        e_q.repo.replace_for_test(deepcopy(snap_q))
+        if rev:
+            _reverse_m13_state(e_q.repo)
+        got_pre = _query(e_q, cid_q, t_q3 - timedelta(seconds=1))
+        assert (got_pre["cost_ver"], got_pre["comp_ver"], got_pre["comp_cat"], got_pre["comp_state"]) == ("2", "2", "research_question", "assigned")
+        got_pre_us = _query(e_q, cid_q, t_q3 - timedelta(microseconds=1))
+        assert (got_pre_us["cost_ver"], got_pre_us["comp_ver"], got_pre_us["comp_cat"], got_pre_us["comp_state"]) == ("2", "2", "research_question", "assigned")
+        got_at = _query(e_q, cid_q, t_q3)
+        assert (got_at["cost_ver"], got_at["comp_ver"], got_at["comp_cat"], got_at["comp_state"]) == ("3", "3", "research_question", "assigned")
+
+    st_q_tamp = _tamper_receipt_updated_at(snap_q, "request_case_research", cid_q, t_q3 - timedelta(seconds=1), e_q.wire_time)
+    for rev in (False, True):
+        e_q.repo.replace_for_test(deepcopy(st_q_tamp))
+        if rev:
+            _reverse_m13_state(e_q.repo)
+        got_bad = _query(e_q, cid_q, t_q3 - timedelta(seconds=1))
+        assert got_bad["cost_rows"] == [] and CASE_VERSION_GAP in got_bad["cost_ov_gaps"]
+        assert got_bad["comp_row_state"] == "diagnostic" and got_bad["comp_cat"] is None
+        assert got_bad["comp_ov_gaps"] == [CASE_CATEGORY_GAP]
+
+    st_q_drop = _drop_receipt(snap_q, "request_case_research", cid_q)
+    for rev in (False, True):
+        e_q.repo.replace_for_test(deepcopy(st_q_drop))
+        if rev:
+            _reverse_m13_state(e_q.repo)
+        got_q = _query(e_q, cid_q, t_q3)
+        assert got_q["cost_ver"] == "3" and CASE_VERSION_GAP not in got_q["cost_ov_gaps"]
+        assert got_q["comp_ver"] == "3" and got_q["comp_cat"] == "research_question" and got_q["comp_state"] == "assigned"
+        assert got_q["comp_ov_gaps"] == []
+
+    st_q_aud = _drop_sla(st_q_drop, cid_q, "research_requested")
+    e_q.repo.replace_for_test(st_q_aud)
+    got_q_aud = _query(e_q, cid_q, t_q3)
+    assert got_q_aud["cost_rows"] == [] and CASE_VERSION_GAP in got_q_aud["cost_ov_gaps"]
