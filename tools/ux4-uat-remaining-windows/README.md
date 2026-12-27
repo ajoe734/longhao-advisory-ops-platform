@@ -41,6 +41,17 @@ Codex2 退回的候選為 `f8b1bb6b034f4338f7e113e733bf95d9fdb3aa96`，其收證
 | `180a5a7d` 上將上述 27 項未執行改標通過並補序號，F01、F04、F05、receipts 曾誤收。`d560013d` 的 `-k partial_screens` 另重現 12 個部分畫面或前提矛盾反例。 | `6cd0e1a5`、`e5edea80` 在工作清單返回時移焦，再以不同角色退回原草稿、指派原申訴。F02 核兩版快照、三方依序覆核及暫停。F04 對照衝突案與補證案，重啟、補研及指派。F11 分查受理、送達、未知、撤回及更正。F05 編修稿與既簽模型分開，無同版簽驗不得通過。receipts 缺可見 outbox 證據時保留未執行。清除略過原因並改標的 27 份副本於 `092656a8` 全被拒收。 |
 | 付款、素材、申報、稽核回查缺原件識別，誤用一般 ID 當版次，或只讀取標題。 | `f454476c`、`180a5a7d` 核對版次來源、前後讀寫順序與精確文字。X4 核原權益，F12/F13 查原人與摘要，F15 驗更正試算，UC-19 查迴避與轉派，UC-21 查恢復及 KPI。每項缺前提與斷言失敗分列。 |
 
+### F01 中斷原件及回歸
+
+診斷版 `2f1f0789e4bf00ab6e398bf6c650cd401cd99dff` 的 [52055339718/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52055339718) 在 F01 第二次返回後中斷。原件 `17955737252` 的 ZIP SHA-256 為 `b0b908719b2266be5f51e1b1a9a3b3e9d1a250d6a0843b05af39d63dc4343f89`，主控台收據為 `1744d4b4a605a9e7a7160b699ef0311f459561d35e1341f968b80e59a5718c9e`。逐一重算 118 張 PNG 及 `operations.json` 摘要均相符，但收據階段為 `validation_failed`。完整性與嚴格檢查均退出 1，89 項均無可採結果。本輪不得併入四批矩陣。
+
+F01 已有前圖、返回圖及 5 個通過斷言，第二次移焦後的截圖被健康檢查攔下。舊程式無法區分路由、頁面錯誤或崩潰。原始紀錄有 12 通過、67 失敗及 10 未執行，其中 65 筆共用失效旗標。另兩項 UC-19.recovered、UC-17.exception 的前置交易申報與轉介已中斷，無從判定產品缺陷。
+
+| 最小反例 | 修正與實測 |
+| --- | --- |
+| `068355ce` 執行 `node --test --test-name-pattern='stop after the first unhealthy' tools/ux4-uat-remaining-windows/test_operations.mjs`，第一項失效仍繼續後兩項。以 `python3 -B -m unittest discover -s tools/ux4-uat-remaining-windows -k f01_rejects` 刪除第二次返回或載入中移焦，兩個反例誤收。兩命令皆退出 1。 | `fa16a75e` 先等同案工作區就緒，再以 `observeReturnFocus` 在載入標題可見時移焦，保留原網路路徑，核對第二次讀取及完成後焦點。固定 M 的 Workbench 在離線 jsdom 搭配合成清單與模擬元素尺寸，正常、載入時移焦、標題不可見分別落在 ARTICLE、SELECT、ARTICLE。此測試無法判定 Edge 的原始錯誤。 |
+| 無法還原第一個錯誤的動作位置，失效後仍可能繼續同項寫入。 | `db0dcdc4313ba5beba468d9e8a0561eada5d1d0d` 的 `browserGuard` 在所有配對視窗共用首次失效狀態，只記分類、項目、互動及斷言數。後續請求在 fetch 前阻擋，保存當前證據即停止。測試涵蓋正常、來源、fetch、重導、回傳、頁面錯誤、崩潰與越界。下方離線命令提供兩批舊 ZIP 時，Node 53、Python 33 與原型無監聽測試 7 項通過，皆退出 0。 |
+
 ### 離線檢查與資料範圍
 
 固定 M 的封存副本與 C 的 Git tree 均為 `5011e4f20f1a42369fd8ef283aafc88058bb8ebd`。下表命令均退出 0。Python 模組測試使用 `PYTHONPATH=.:apps/api/src`。TestClient 直接呼叫本機合成宿主，不監聽連線。三個 adapter 測試只涵蓋本庫模擬供應端，未接線或改動任何外部專案。

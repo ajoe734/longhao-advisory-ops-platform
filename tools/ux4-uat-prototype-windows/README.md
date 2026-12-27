@@ -30,6 +30,8 @@
 
 診斷版 `033f3c0f2cce05cff2fc3dba8873e7ac0d3b2291` 的 [52046248949/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52046248949) 原件 `17951853148` 的 ZIP SHA-256 為 `1f328c11811bc566cc6736aee5961735a594cee8ed5c36ae22217d2cb618cbd4`，收據為 `fd1239e1e115b4805ceab4e45098248fab6f4e56722eed668f89a732f44b1726`。完整性驗證退出 0，嚴格驗證退出 1，231 項未執行。在 `092656a8` 以 `node --check tools/ux4-uat-prototype-windows/prototype.mjs` 檢查語法，並透過 Python unittest 執行 7 個無監聽測試，均退出 0。本機排除需要 CDP 測試伺服器的案例，留給受控 Windows workflow。原型工作階段、法遵核定與真實外部整合仍待母卡驗收。
 
+診斷版 `2f1f0789e4bf00ab6e398bf6c650cd401cd99dff` 的 [52055339684/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52055339684) 通過 8 項測試。原件 `17954014814` 的 ZIP SHA-256 為 `c209f4c2dec61fb2087d93945f1c1f7ea85a48c4f8f45b01aea35b37190a7121`，主控台收據為 `436436ff044d2f1699f3fa830e4ed0f34b7fc111f7595677aff54c9f90cc53ac`。無登入探測有 231 個唯一 ID，均為未執行，0 張圖。完整性退出 0，嚴格檢查退出 1。同版產品收證中斷，此批不得與另一提交的產品原件合併。
+
 ## R4 歷史執行紀錄（Commit A 正式探測與 Commit B README-only 紀錄）
 
 | 項目 | 結果 |
