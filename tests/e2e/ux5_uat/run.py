@@ -1387,10 +1387,13 @@ class RevenueWorld(ReadOnlyWorld):
             previous, _ = seed._month(demo.now.replace(day=1) - timedelta(days=1))
             cutoff = seed.iso(datetime.now(UTC))
             # A distinct, unposted control makes a stale selection observable in either list order.
-            # Its cutoff carries the capture binding, because an unknown policy cannot be tried (UC-15-B E01).
+            # Bind the control to this capture without inventing a policy (UC-15-B E01).
+            # The receipt verifier independently derives the same instant from its own context.
+            micros = int(receipt.canonical(binding)[:16], 16) % 86_400_000_000
+            control = datetime.fromisoformat(previous).replace(tzinfo=UTC) + timedelta(microseconds=micros)
             demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
                 period_start=previous, period_end=start, dry_run=True,
-                cutoff_at=receipt.revenue_control_cutoff(previous, binding),
+                cutoff_at=control.isoformat(timespec="microseconds").replace("+00:00", "Z"),
                 recognition_policy_version="service_period_straight_line_v1"))
             pending = demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
                 period_start=start, period_end=end, dry_run=False, cutoff_at=cutoff,
