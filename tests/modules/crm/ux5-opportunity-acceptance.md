@@ -39,7 +39,7 @@ UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。付款、續訂控�
 | E4 釐清需求與可承接服務 | 需修改 | 已持有同一服務者交客服。會員要求的服務須先有有效評估才能報價 | 例外 `test_ok_e_e01_*`、QA `test_e_step4_*` |
 | E5 報價或結束查詢 | 需修改 | 可記答覆、撤回時間與分類更正 | QA `test_e_n01`、例外 `test_ok_e_e02_*`、`test_ok_e_e03_*` |
 | F1 辨識正常自助續約 | 缺 | 得 `automatic_renewal`，零機會、零待辦 | QA `test_f_n01` |
-| F2 異常連到原契約與付款 | 缺 | 固定事件依目前付款、後繼契約、終止登記與期初權益重評，結果相同不增歷程。已登記終止交契約營運。同服務已續不因跨期改判失效。自動續訂跨期無付款且未接續，不論有無帳單及聯絡同意，均交契約營運並顯示沒有續約付款。人工自然到期不套用。未決先交財會。指定續期收據或同張帳單收足才算付清，保留成功編號。未收足交財會，有失敗優先保留失敗原筆，否則保留部分收款原筆。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_k_*`、`test_g3_*`、`test_j1_*`、`test_j2_*`、`test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
+| F2 異常連到原契約與付款 | 缺 | 固定事件依目前付款、後繼契約、終止登記與期初權益重評，結果相同不增歷程。終止生效時間不晚於本期末，登記及執行後皆保留 non_renewal_registered，交契約營運，原案停止提案。已由同服務後繼契約或已開通的續期權益接續，後來終止、撤權或到期仍為 already_renewed。自動續訂跨期無付款且未接續，不論有無帳單及聯絡同意，均交契約營運並顯示沒有續約付款。人工自然到期不套用。未決先交財會。指定續期收據或同張帳單收足才算付清，保留成功編號。未收足交財會，有失敗優先保留失敗原筆，否則保留部分收款原筆。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_l1_*`、`test_l2_*`、`test_l_control_*`、`test_k_*`、`test_g3_*`、`test_j1_*`、`test_j2_*`、`test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
 | F3 排除付款或交付障礙 | 需修改 | 待辦改為查原付款，標明政策待核定 | 流程 `test_f_e02_*` |
 | F4 分清障礙與不續約意向 | 缺 | 未付款且符合條件時，明示不滿或取消才可建留存機會。已付款則交客服處理原問題，不能再銷售 | 流程 `test_f_only_a_renewal_*` |
 | F5 可履行固定方案 | 已符合 | — | v4 QA `test_verified_conversion_*` |
@@ -108,7 +108,7 @@ F1 至 F5 都先在 `206f42d1` 重現再修正。審查探測 `/tmp/rev206/test_
 | 客戶在拒絕後主動提問或要求續約 | 建新週期並連原案，依據是 S11.2「若日後客戶新要求」。已成交或已續新約者不適用 |
 | 原案已更正分類 | 本期視為尚無結果，可再派案並連原案。已轉服務案的同一段不滿不會再當成新的留存意向 |
 | M02 有接續同一服務的已承接契約 | 得 `already_renewed`。只升級到其他服務的契約不算續約。未結的 S05 案也不能再評估或報價 |
-| 契約已終止 | 得 `prior_service_inactive`，零機會 |
+| 本期客戶終止已生效 | 得 `non_renewal_registered`，零新機會。自動續訂未扣款且未接續、無本期終止才得 `prior_service_inactive`。 |
 | 同客戶、同服務另有未結機會 | 優先接到未結的案，得 `duplicate_open_opportunity`，讓目前承辦看得到。原案仍列在 `prior_opportunity` |
 
 **S01 至 S04、S07 的新需求判定**
@@ -407,3 +407,5 @@ python3 scripts/validate_contracts.py
 | L1 本期客戶終止 | M02 _land_termination 保留 termination_effective_at，寫入 terminated_at。原 stopping 排除已執行者。依本期 valid_until 判斷，含相等。service._outreach_exclusion 也須在失效與窗口檢查前辨識本期終止。 | test_l1_stop_survives_worker 自動／人工 × 有無同意 × 期末／提前五天。登記、執行、原期末後三天比對新舊事件與重跑歷程。已派原案保留，確認需求後提案仍須被拒，不新增機會。 |
 | L2 後繼契約終止 | 原 successor 只認 accepted、effective。保留同租戶、客戶、前約與服務限制，辨識後來結束的接續契約。 | test_l2_next_term_stop_preserves_completed_renewal 的 successor、paid_successor，登記與執行後逐欄比對上一期。 |
 | L2 同契約續期終止 | 新期終止日期晚於原權益期末。M02 只在轉 active 時設定 payment_condition_ref，撤權保留該欄。只查直接接續的服務期，不能單憑 revoked 推斷曾經開通。 | 同測試 amendment 經修約、付款、開通、登記與撤權，核對 active → revoked 及上一期完整歷程。test_l_control_no_continuation 對照漏扣與已付未開通。 |
+
+沿用 K 節的環境與 run_cases，加 -p no:cacheprovider。953c3dc1 執行 `run_cases qa/test_ux_v5_opportunity.py -k test_l` 退出 1，11 failed、2 passed、82 deselected。L1 八組全失敗，未派者執行後成 prior_service_inactive 或 contact_consent_required，原案成 prior_service_inactive 或 outside_renewal_window。L2 無付款後繼成 prior_service_inactive，有付款成 paid_pending_activation，同契約修約在登記時成 non_renewal_registered、執行後成 paid_pending_activation。漏扣與已付未開通兩組對照通過。
