@@ -43,15 +43,15 @@
 | UC-06-D-E01 無合格人員 | 缺（G11） | 顯示待合格人員，不簽署也不交付 | SUB `g11`、`d_e01`；PAGE 9 |
 | UC-07-A 1 整包預覽 | 缺 | 報告全文、決策、對客訊息、三類附件與簽署方式 | E2E `uc07_a_n01`；SIGN 1 |
 | UC-07-A 2 本人確認 | 已符合（DEV-7 至 DEV-16） | 加上整包預覽為必要條件 | QUAL 全部；SIGN 4 |
-| UC-07-A 3–4 自動發布與可讀 | 需修改：後端已有，沒有畫面 | S07.2 分列簽署、可讀、交付三件事實 | E2E `uc07_a_n01`；SIGN 27 |
+| UC-07-A 3–4 自動發布與可讀 | 需修改：後端已有，沒有畫面 | S07.2 分列簽署、可讀、交付三件事實 | E2E `uc07_a_n01`；SIGN 48 |
 | UC-07-A-E01 簽前版本改變 | 需修改 | 列出原因與處理人，舊確認失效 | E2E `uc07_a_e01`；SIGN 2 |
-| UC-07-B 1–3 待查、查原筆、分流 | 需修改：未知的請求無法得到確定結果 | 查詢原筆並記錄每次結果；確認未成立才回可重試 | E2E `uc07_b_n01`；SIGN 25；PG |
-| UC-07-B 4 重新確認 | 需修改 | 回 S07.1 重讀整包，保留失敗紀錄 | E2E `only_a_confirmed_failure`；SIGN 26 |
-| UC-07-B-E01 摘要不符 | 需修改：已隔離，沒有畫面 | 顯示核驗不符與處理人，不提供改為成功的操作 | E2E `uc07_b_e01`；SIGN 29 |
-| UC-07-C 1–2 阻塞與階段 | 缺 | 原件、發布件、連結、受眾授權分列，並指出原因與處理人 | E2E `uc07_c_n01`；SIGN 28 |
+| UC-07-B 1–3 待查、查原筆、分流 | 需修改：未知的請求無法得到確定結果 | 查詢原筆並記錄每次結果；確認未成立才回可重試 | E2E `uc07_b_n01`；SIGN 46；PG |
+| UC-07-B 4 重新確認 | 需修改 | 回 S07.1 重讀整包，保留失敗紀錄 | E2E `only_a_confirmed_failure`；SIGN 47 |
+| UC-07-B-E01 摘要不符 | 需修改：已隔離，沒有畫面 | 顯示核驗不符與處理人，不提供改為成功的操作 | E2E `uc07_b_e01`；SIGN 50 |
+| UC-07-C 1–2 阻塞與階段 | 缺 | 原件、發布件、連結、受眾授權分列，並指出原因與處理人 | E2E `uc07_c_n01`；SIGN 49 |
 | UC-07-C 3–4 修復後恢復 | 缺：修復後不會補發 | 以原簽署包自動發布一次 | E2E `uc07_c_n01` 兩例 |
 | UC-07-C-E01 須改內容 | 已符合 | 補驗證：舊依賴修復後也不恢復 | E2E `uc07_c_e01` |
-| UC-07-D 1–4 批次 | 缺 | 逐項檢視、選取、排除並註明理由；固定清單；各項獨立簽署；批次只認自己送出的請求；結果頁每個重新讀取入口都一起更新單筆、版本與原批次 | E2E `uc07_d_n01`、`uc07_d_a_batch_never_takes`、`uc07_d_a_timed_out_item`、`uc07_d_an_answered_item`；SIGN 5、7 至 24；PG |
+| UC-07-D 1–4 批次 | 缺 | 逐項檢視、選取、排除並註明理由；固定清單；各項獨立簽署；批次只認自己送出的請求；首次收到、查回與每個重新讀取入口都一起更新單筆、版本與原批次 | E2E `uc07_d_n01`、`uc07_d_a_batch_never_takes`、`uc07_d_a_timed_out_item`、`uc07_d_an_answered_item`；SIGN 5、7 至 43、45；PG |
 | UC-07-D-E01 其中一項改變 | 缺 | 整批不送出，只有變動項失去確認 | E2E `uc07_d_n01`；SIGN 6 |
 | W05 共同閱讀（BUS-20-02） | 缺：M07 沒有可供 M09 查核的授權 | 覆核前載明來源再散布授權，隨簽署包簽署；撤簽即失效；會員專屬不可開放 | E2E `shared_reading`；PG |
 
@@ -81,7 +81,7 @@
 | S07.1 | 本人驗證失敗 | 已符合 | 重新查詢時保留已選批次 | QUAL |
 | S07.1 | 版本已變更 | 已符合 | 批次項目另標示變動項 | QUAL；SIGN 6 |
 | S07.1 | 資格／必要覆核不足 | 需修改 | 逐項列缺項與處理人，沒有勾選可略過 | SIGN 2、3 |
-| S07.2 | 簽署成功、未知、明確失敗／取消、發布阻塞 | 缺 | 新畫面，沒有人工發布按鈕 | SIGN 9 至 31；1440 |
+| S07.2 | 簽署成功、未知、明確失敗／取消、發布阻塞 | 缺 | 新畫面，沒有人工發布按鈕 | SIGN 9 至 52；1440 |
 
 共用狀態：S06.1 掛上他人已修改、退回問題、終態與拒絕存取；S07.2 掛上載入中、載入失敗、需要授權、外部處理中與結果未知。
 
@@ -157,10 +157,44 @@
 | `161b0194` 退修 1：批次把同時另行送出的簽署當成本批結果（UC-07-D） | `report_signature/signing.py` `batch_request_id`、`request_batch`、`batch`；`service.py` `request_analyst_signature` 的 `reserve` | `161b0194`：另行簽署與另一批次兩種交錯都回 `[waiting, waiting]`，應為 `[waiting, not_sent]`；PG 同樣重現 → 修正後批次項目的請求編號由批次編號與項次決定，在 `reserve` 交易寫入，讀回只查這個編號 | E2E `uc07_d_a_batch_never_takes`（2 例）、`uc07_d_a_timed_out_item`；PG `test_batch_items_keep_their_own_request_after_a_restart` | 供應商為合成替身 |
 | `161b0194` 退修 2：S07.2 重新載入後批次列仍停在等待（UC-07-D） | `SignWorkspace.tsx` `refreshBatch`、`showBatch`、`refresh`；`api.ts` `getSigningBatch` | `161b0194` 畫面加上新案例：5 failed、17 passed → 修正後 22 passed。重新載入結果、查詢原簽署、返回重試都以批次編號讀取，舊回應不覆蓋新結果，讀取失敗會註明並可重試 | SIGN 10 至 14，SIGN 10、11、13、14 都核對送出次數 | 本 VM 禁跑瀏覽器 |
 | `79e92531` 退修：S07.2 同一筆簽署在單筆結果與批次列矛盾，三個恢復入口（UC-07-D） | `SignWorkspace.tsx` `refresh`、`outcomeRevision`、`BatchResult` 的 `onReload`；`SigningOutcome.tsx` `revision`、`onRefresh`、`query`。原因是單筆結果與批次各有自己的重新讀取，入口只接到其中一個 | 舊版重現：① 查詢原簽署回 409，單筆明確失敗、批次兩項處理中；② 錯誤面板「重新載入」，單筆已核驗、批次兩項處理中；③「重新載入批次」，批次 `[verified, failed]`、單筆處理中 → 修正後三者一致。`SigningOutcome` 不再自行重讀，S07.2 的入口都走同一個 `refresh`，明細見下方 | SIGN 15 至 23；E2E `uc07_d_an_answered_item`；複核者的記憶體重現由 exit 1（0 / 3）變為 exit 0（3 / 0） | 單筆與批次仍是兩次讀取，其中一個失敗時保留各自的錯誤與重試；本 VM 禁跑瀏覽器 |
+| `2ceade3a` 退修：首次收到批次或查回遺失批次時，回呼已結案，批次仍停在舊回執且沒有提示；明確失敗直接出現 S07.1（UC-07-B、UC-07-D） | `SignWorkspace.tsx` `openBatch`、`refreshBatch`、`batchReading`、`confirmedDifference`、`sign`；`SigningOutcome.tsx` `onState`。原因是 `signBatch`、`findBatch` 先重讀頁面才換上新批次，重讀當下沒有批次編號或仍是舊編號 | 舊版重現：兩種入口在已核驗、明確失敗時，批次都是 `[處理中, 處理中]` → 修正後首屏為 `[已核驗, 明確失敗]`、`[明確失敗, 處理中]`，明確失敗先顯示結果與「返回簽署重試」，明細見下方 | SIGN 24 至 44；複核者的記憶體重現，兩種狀態各由 exit 1（0 / 2）變為 exit 0（2 / 0） | 只模擬 HTTP 與身分；本 VM 禁跑瀏覽器，未驗真實供應商 |
 
 ## 驗證紀錄
 
 PG 案例使用本機 `pgserver` 與正式 schema。簽章供應商、Pantheon 與 LegendFlow 都是合成替身。
+
+### `2ceade3a` 退修修復驗證（程式版本 `1a6eb785`，基底 `origin/dev@b922c77e`）
+
+`2ceade3a` 只核對了 S07.2 的重新讀取，沒有涵蓋批次第一次出現在頁面的時候。本輪改以「批次編號或簽署結果何時換上頁面」逐一核對：
+
+| 入口／時機 | 修正前 | 修正後 | 案例 |
+| --- | --- | --- | --- |
+| 確認簽署後收到批次；查詢原批次 | 顯示回執，不再讀取 | 先換上批次，再依其編號讀取最新結果 | SIGN 24、28、32、36 |
+| 上述首次讀取失敗 | 顯示回執，沒有提示 | 標示為先前的結果，可重新載入 | SIGN 25、29、33、37 |
+| 回呼落在批次與單筆兩次讀取之間（兩種先後） | 兩邊不一致，沒有提示 | 兩邊不一致時再各讀一次 | SIGN 26、27、30、31、34、35、38、39 |
+| 批次讀取尚未回覆 | 沒有提示 | 標示正在更新，以下是先前的結果 | SIGN 40 |
+| 檢視先前簽署紀錄 | 只讀單筆 | 單筆、版本、批次 | SIGN 41 |
+| 單筆送簽後已明確失敗 | 直接回到 S07.1 | 先顯示結果，再提供重試 | SIGN 44 |
+
+- 主報告在批次內未送出時沒有結果可看，維持在 S07.1（SIGN 42）。
+- 單筆與批次的差異也可能是真的，例如另行重簽或簽章已撤銷。同一差異重讀一次後仍在就保留，不以單筆覆寫批次，也不再重讀（SIGN 20、43）。
+- 批次案例逐一核對 POST，只有一次批次送出；單筆案例只有一次送簽。
+- SIGN 11、12 原本的模擬資料讓單筆與批次長期不一致，已改為前後一致，檢查內容不變。
+
+**修正前**：`2ceade3a` 產品碼加入新案例，32 passed / 20 failed（SIGN 24 至 41、43、44）。SIGN 42 在舊版通過，是防止修正帶入新問題的案例。
+
+**反向確認**：拿掉不一致時的重讀，9 例失敗；拿掉先顯示結果，10 例失敗；一律顯示結果，只有 SIGN 42 失敗；「檢視先前簽署紀錄」不重讀，只有 SIGN 41 失敗。
+
+**修正後（`1a6eb785`）**
+
+| 檢查／命令 | 退出碼 | 通過 / 失敗 / 略過 |
+| --- | --- | --- |
+| `node --test --test-concurrency=1 tests/modules/research/ux5-*.test.mjs tests/modules/report_signature/ux5-*.test.mjs` | 0 | 309 / 0 / 0 |
+| `node --test apps/admin/tests/research-layout.test.mjs` | 0 | 0 / 0 / 2（需 hosted Chrome） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py` | 0 | 30 / 0 / 0（其中 `-k uc07_d` 為 6） |
+| `npm run typecheck --prefix apps/admin`、`npm run build --prefix apps/admin`、`python3 scripts/validate_docs.py` | 0 | 通過 |
+
+本輪只改簽署畫面與其測試，沒有重跑後端各模組與 PostgreSQL。未跑：瀏覽器、真實簽署供應商，以及 `operational_acceptance_sha`、`ux_v5_acceptance_report` 兩項外部驗收。
 
 ### `79e92531` 退修修復驗證（基底 `origin/dev@b922c77e`）
 
