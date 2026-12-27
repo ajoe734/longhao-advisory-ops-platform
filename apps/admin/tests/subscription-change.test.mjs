@@ -1736,3 +1736,36 @@ test("S04.3 blocks malformed fixed fees until corrected and consent is renewed",
   assert.equal(ui.posts[0].body.service_selections[0].quoted_price.amount, "40000.123456");
   assert.equal(ui.posts[0].body.customer_consent_evidence_id, uuid(62));
 });
+
+for (const [problemName, services, boundary] of [
+  ["missing latest row", contract.services, "2100-01-20T01:02:03.123456Z"],
+  ["wrong service", [{ ...contract.services[0], service_code: "MODEL_SIGNAL" }], end],
+]) {
+  test("S04.3 manual renewal blocks " + problemName, async t => {
+    const ui = openContract(t, { value: { services,
+      service_ends_at: boundary } });
+    await until(() => drawer(ui).includes("MODEL_SIGNAL"), "loaded rights");
+    assert.ok(ui.button("接續目前期間").disabled);
+    assert.match(drawer(ui), /無法核對目前期間的截止時間/);
+    ui.type("新期間起始", "2099-01-20T09:02");
+    const send = ui.button("確認變更");
+    assert.ok(send.disabled);
+    send.form.requestSubmit();
+    await delay(20);
+    assert.deepEqual(ui.posts, []);
+    assert.ok(!(await prepareChange(ui, "termination")).disabled);
+  });
+}
+
+test("S04.3 manual renewal takes the exact latest fee and end regardless of row order", async t => {
+  const latest = { ...contract.services[0], contract_service_id: uuid(15), service_period_start: end,
+    service_period_end: "2099-01-20T01:02:03.123457Z", untaxed_service_amount: { currency: "TWD", amount: "42000.00" } };
+  const ui = openContract(t, { value: { services: [latest, ...contract.services], service_ends_at: latest.service_period_end },
+    routes: { ["POST " + contractUrl + "/amendments"]: () => problem(422, "validation_error") } });
+  const send = await prepareChange(ui, "renewal");
+  assert.equal(ui.field("固定費用").value, "42000.00");
+  send.click();
+  await until(() => ui.posts.length === 1, "one renewal");
+  assert.equal(ui.posts[0].body.effective_at, latest.service_period_end);
+  assert.equal(ui.posts[0].body.service_selections[0].quoted_price.amount, "42000.00");
+});

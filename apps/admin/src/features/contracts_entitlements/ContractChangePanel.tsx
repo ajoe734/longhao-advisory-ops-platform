@@ -3,7 +3,7 @@ import { taipeiTime } from "../../shell/runtime";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import type { Progress } from "../subscriptions/api";
 import { refundDisplay } from "../subscriptions/refund";
-import { canRecord, evidenceUuid, renewalPeriod, type RenewalPeriod } from "./renewalInstruction";
+import { canRecord, evidenceUuid, latestServices, renewalPeriod, type RenewalPeriod } from "./renewalInstruction";
 import type { Contract, Entitlement, RenewalInstruction, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
@@ -70,9 +70,8 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
 }) {
   const [relation, setRelation] = useState<"renewal" | "instruction" | "termination" | "parallel">("renewal");
   const cutoff = contract.terminated_at ?? contract.termination_effective_at;
-  const services = (contract.services ?? []).filter(row => beforeCutoff(row.service_period_start, cutoff))
-    .sort((a, b) => Date.parse(a.service_period_end) - Date.parse(b.service_period_end));
-  const current = services.at(-1);
+  const services = (contract.services ?? []).filter(row => beforeCutoff(row.service_period_start, cutoff));
+  const current = latestServices(contract)?.find(row => beforeCutoff(row.service_period_start, cutoff));
   const terms = contract.service_selections;
   // The latest period carries the price the customer last agreed to.
   const price = terms.length === 1 && current ? current.untaxed_service_amount.amount : "";
@@ -98,7 +97,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   const waiting = services.filter(row => Date.parse(row.service_period_start) > Date.now() && ["locked", "eligible"].includes(row.status));
   const difference = start && current ? periodDifference(current.service_period_end, start) : 0;
   const duration = Math.abs(difference) < 0.1 ? "不到 0.1 天" : Math.abs(difference).toFixed(1) + " 天";
-  const canContinue = !!current && instantMicros(current.service_period_end) !== null;
+  const canContinue = !!current && !cutoff;
   const period = renewalPeriod(contract);
   const hasInstructions = isAllowed(contract.allowed_actions, "record_renewal_instruction")
     || services.some(row => typeof row.auto_renew === "boolean");
@@ -123,8 +122,8 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
         {timeline.id && <>・原退款 {linkRefund ? <a href={"#/finance/refunds/" + timeline.id}>{timeline.id}</a> : timeline.id}（由財會處理，本頁不執行退款）</>}
         <button type="button" disabled={loadingRefund} onClick={onReloadRefund}>重新查詢退款</button></dd>
     </dl>}
-    {scheduled && <p role="status">{current ? "已登記終止，服務至" : "已登記終止，預定生效時間為"} {taipeiTime(contract.termination_effective_at ?? null)}。
-      {!current && !!contract.services?.length && "本契約不會啟用。"}退款另行追蹤，不改變終止日期。</p>}
+    {scheduled && <p role="status">{services.length ? "已登記終止，服務至" : "已登記終止，預定生效時間為"} {taipeiTime(contract.termination_effective_at ?? null)}。
+      {!services.length && !!contract.services?.length && "本契約不會啟用。"}退款另行追蹤，不改變終止日期。</p>}
     {contract.state !== "terminated" && waiting.map(row => <p role="status" key={row.contract_service_id}>
       續約尚未開始：{row.service_code} 於 {taipeiTime(row.service_period_start)} 起，原期間照原日期結束。</p>)}
     <EntitlementImpact contract={contract} state={entitlements} onReload={onReloadEntitlements} />
@@ -161,7 +160,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
       {invalidConsent && <p role="alert">請核對客戶同意證據的 UUID 格式。</p>}
       {declined && <p>客戶已明示不續約。另行申辦下一期，請先取得新的本人同意並填入證據 ID。</p>}
       {priceChanged && <p>固定費用須符合公司核定方案。變更費用或起始時間後，請核對客戶同意的新版證據。</p>}
-      {current && !canContinue && <p role="alert">無法核對目前期間的截止時間，請重新載入契約。</p>}
+      {!cutoff && !current && <p role="alert">無法核對目前期間的截止時間或服務項目，請重新載入契約。</p>}
       {difference < 0 && <p role="alert">與目前期間重疊 {duration}，會重複收費。請修正起始日或接續目前期間。</p>}
       {difference > 0 && <p role="alert">與目前期間相隔 {duration}沒有服務。請修正起始日或接續目前期間。</p>}
       {priceChanged && !consent.trim() && <p role="status">

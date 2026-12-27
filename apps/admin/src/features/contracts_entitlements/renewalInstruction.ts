@@ -5,7 +5,7 @@ export const evidenceUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 // GET includes previous service periods. Match the authoritative latest end
 // exactly, keeping repeated service codes distinct by contract service UUID.
-export function renewalPeriod(contract: Contract) {
+export function latestServices(contract: Contract) {
   const { services, service_selections: selections, service_ends_at: end } = contract;
   if (!end || !Array.isArray(services) || !services.length || !Array.isArray(selections) || !selections.length) return null;
   const boundary = instantMicros(end);
@@ -22,14 +22,24 @@ export function renewalPeriod(contract: Contract) {
     if (until === boundary) group.push(service);
   }
   const first = group[0];
-  if (!first || group.length !== selections.length || typeof first.auto_renew !== "boolean") return null;
-  const decision = first.renewal_instruction ?? null;
-  if (decision !== null && decision !== (first.auto_renew ? "authorized" : "declined")) return null;
+  if (!first || group.length !== selections.length) return null;
   const start = instantMicros(first.service_period_start);
   const codes = selections.map(term => term.service_code).sort();
   const actual = group.map(row => row.service_code).sort();
   if (!group.every((row, index) => row.service_code && actual[index] === codes[index]
-    && instantMicros(row.service_period_start) === start && row.auto_renew === first.auto_renew
+    && instantMicros(row.service_period_start) === start)) return null;
+  return group;
+}
+
+export function renewalPeriod(contract: Contract) {
+  const end = contract.service_ends_at;
+  const group = latestServices(contract);
+  if (!end || !group) return null;
+  const first = group[0];
+  if (typeof first.auto_renew !== "boolean") return null;
+  const decision = first.renewal_instruction ?? null;
+  if (decision !== null && decision !== (first.auto_renew ? "authorized" : "declined")) return null;
+  if (!group.every(row => row.auto_renew === first.auto_renew
     && (row.renewal_instruction ?? null) === decision)) return null;
   group.sort((a, b) => a.contract_service_id < b.contract_service_id ? -1 : 1);
   return { ids: group.map(row => row.contract_service_id), codes: group.map(row => row.service_code),
