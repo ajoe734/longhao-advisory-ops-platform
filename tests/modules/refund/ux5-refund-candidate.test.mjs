@@ -85,7 +85,7 @@ test("S16.1 maker selects a receipt, checker cannot start a draft", async t => {
   const maker = screen(t, "finance_operator", respond);
   await maker.until(() => maker.find(".lookup input[name=id]"));
   maker.fill(maker.find(".lookup input[name=id]"), id);
-  maker.find(".lookup button").click();
+  maker.button("查詢").click();
   await maker.until(() => maker.button("試算"));
   assert.match(maker.doc.body.textContent, /替代受款未開放/);
   const checker = screen(t, "finance_checker", respond);
