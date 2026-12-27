@@ -19170,8 +19170,173 @@ index 0a8ec5ff198ff3398b9a3393eab7da2d0a4a24e2..7e2cc339b0837d66e997edda9b9c21d8
      {
        "id": "UAT-M13-001",
        "requirement_id": "REQ-M13-001",
+diff --git a/tests/diagnostics/ux5-bonus-policy-basis.mjs b/tests/diagnostics/ux5-bonus-policy-basis.mjs
+index e03f0981b4d487939e30e9dbe11be115472576f2..e08af5111414e4e97909868a770669e6e1d4b549 100644
+--- a/tests/diagnostics/ux5-bonus-policy-basis.mjs
++++ b/tests/diagnostics/ux5-bonus-policy-basis.mjs
+@@ -158,9 +158,9 @@ async function diagnose(window, script, http) {
+     check(field.value === value, "Rejected value for " + label);
+   }
+
+-  async function post(target, path, change) {
++  async function post(target, path, change, action) {
+     const step = { path, change, gate: Promise.withResolvers() };
+-    const submit = target.querySelector('button[type="submit"]');
++    const submit = action ?? target.querySelector('button[type="submit"]');
+     check(target.checkValidity() && submit && !submit.disabled, "Form cannot be submitted");
+     pending = step;
+     submit.click();
+@@ -277,76 +277,75 @@ async function diagnose(window, script, http) {
+   if (mode !== "--compare") return;
+   check(policies.A !== policies.B && versions.A.policy_version !== versions.B.policy_version &&
+     versions.A.policy_sha256 !== versions.B.policy_sha256, "Two distinct policy versions required");
+-  if (!compareButton) findings.add("missing_comparison_action");
++  check(compareButton, "Missing A/B action");
++  fill(form, "政策 B", policies.B);
+
+-  // Two separate submissions remain two separate submissions. Observe what the
+-  // same mounted panel retains after each response, without changing its state.
+-  async function pair(scenario, { first = "A", changes = {}, reverse = false } = {}) {
+-    const second = first === "A" ? "B" : "A";
+-    const old = await preview(scenario, first, changes[first]);
+-    const screens = [];
+-    if (!reverse) screens.push(await deliver(old));
+-    const latest = await preview(scenario, second, changes[second]);
+-    screens.push(await deliver(latest));
+-    if (reverse) screens.push(await deliver(old, true));
+-    const delivery = reverse ? [second, first] : [first, second];
+-    const final = screens.at(-1);
+-    report({ scenario, submitted: [first, second], delivery, screens });
+-    check(final.selected === second, "Selected policy changed unexpectedly");
+-    const failed = [old, latest].find(step => step.change === "timeout");
+-    if (failed) {
+-      if (final.shown.length && !final.timeout) findings.add("single_result_after_failure");
+-      if (final.shown.length === 2) findings.add("pair_after_failure");
+-    } else if (final.shown.length !== 2) {
+-      findings.add("missing_side_by_side");
++  async function compare(change) {
++    const step = await post(form, previewPath, change, compareButton);
++    const { request, reply: { wire, evidence } } = step;
++    check(request.policy_id === policies.A && request.compare_policy_id === policies.B &&
++      Object.entries(period).every(([key, value]) => request[key] === value), "Wrong A/B inputs");
++    const timeout = change === "timeout";
++    check(!Object.values(evidence.formal_delta).some(Boolean) &&
++      same(evidence.audit, [["m12.preview_commissions", timeout ? "rejected" : "succeeded"]]) &&
++      evidence.receipts === (timeout ? 0 : 1), "Comparison side effect or missing audit");
++    const { body, status } = wire;
++    if (timeout) {
++      check(status === 503 && body.code === "finance_basis_timeout", "Expected comparison timeout");
++      return step;
+     }
+-    if (reverse && !same(final, screens[0])) {
+-      findings.add("late_response_overwrite");
++    check(status === 201 && body.live_payable === false && body.basis_sha256, "Invalid comparison");
++    const reads = evidence.provider_reads;
++    const rows = body.snapshot.rows;
++    check(reads.eligible_recognitions.length === 1 && reads.cohort.length === new Set(rows.map(row => row.customer_id)).size &&
++      reads.assisted_conversion.length === rows.length &&
++      rows.every((row,i) => reads.assisted_conversion[i].recognition_id === row.recognition_id &&
++        (reads.assisted_conversion[i].value?.conversion_id ?? null) === row.conversion_id &&
++        reads.cohort.some(read => read.value.customer_id === row.customer_id &&
++          read.value.marketing_attribution_id === row.marketing_attribution_id)) &&
++      same(rows.map(row => row.recognition_id), reads.eligible_recognitions[0].rows.map(row => row.recognition_id).sort()),
++      "Comparison did not use one revenue and attribution snapshot");
++    for (const [label, side] of [["A", body.a], ["B", body.b]]) {
++      check(side.policy_id === policies[label] && side.policy_sha256 === versions[label].policy_sha256 &&
++        side.basis_sha256 === body.basis_sha256 && side.lines.length === rows.length &&
++        rows.every((row,i) => side.lines[i].recognition_id === row.recognition_id &&
++          side.lines[i].conversion_id === row.conversion_id && side.lines[i].salesperson_id === row.salesperson_id),
++        "Comparison side does not match its snapshot");
+     }
+-    return [old.reply, latest.reply];
++    return step;
+   }
+
+-  const [a, b] = await pair("stable");
+-  const sameObservedInputs = same(a.evidence.provider_reads, b.evidence.provider_reads);
+-  check(sameObservedInputs, "Unstable control inputs");
+-  check(a.wire.body.lines[0].sales_award.amount !== b.wire.body.lines[0].sales_award.amount,
+-    "Control sample does not distinguish the two policies");
+-  // Neither a matching set of observations nor preview_id proves a common
+-  // snapshot. Do not infer authority from an unknown future field either.
+-  const candidates = [a, b].map(({ wire }) =>
+-    [...Object.keys(wire.body), ...Object.keys(wire.headers)].filter(key => /basis|snapshot|comparison/i.test(key)));
+-  report({ scenario: "stable", sameObservedInputs, productBasisFields: candidates,
+-    distinctPreviews: a.wire.body.preview_id !== b.wire.body.preview_id });
+-  if (candidates.some(keys => !keys.length)) findings.add("missing_product_basis_evidence");
+-  else fail("New basis metadata requires validation against the published comparison contract");
+-
+-  for (const side of ["A", "B"]) {
+-    await pair("failed-" + side, { changes: { [side]: "timeout" } });
+-    await pair("late-" + side, { first: side, reverse: true });
+-    await pair("late-failure-" + side, { first: side, reverse: true, changes: { [side]: "timeout" } });
+-    const other = side === "A" ? "B" : "A";
+-    await pair("late-success-" + side, { first: side, reverse: true, changes: { [other]: "timeout" } });
++  async function show(step) {
++    const { body } = step.reply.wire;
++    step.gate.resolve();
++    await until(() => step.change === "timeout" ? screen().timeout :
++      panel.textContent.includes(body.preview_id), "A/B result");
++    const rendered = screen();
++    if (step.change === "timeout") check(!rendered.rows, "Stale comparison after failure");
++    else check(rendered.nonpayable && rendered.shown.join() === "A,B" &&
++      rendered.rows === body.snapshot.rows.length && panel.textContent.includes(body.basis_sha256) &&
++      panel.querySelector("caption")?.textContent.includes(body.delta.amount), "A/B DOM mismatch");
++    report({ scenario:step.change, screen:rendered });
++    return body;
+   }
+
+-  const [before, after] = await pair("attribution", { changes: { B: "reattribute" } });
+-  const left = before.wire.body.lines[0], right = after.wire.body.lines[0];
+-  const inputs = before.evidence.provider_reads, revised = after.evidence.provider_reads;
+-  check(same(inputs.eligible_recognitions, revised.eligible_recognitions) &&
+-    inputs.cohort[0].value.current_owner_id !== revised.cohort[0].value.current_owner_id &&
+-    !same(inputs.assisted_conversion, revised.assisted_conversion), "Attribution injection not isolated");
+-  const changed = ["marketing_attribution_id", "conversion_id", "salesperson_id"].filter(key => left[key] !== right[key]);
+-  report({ scenario: "attribution", changed });
+-  if (changed.length) findings.add("attribution_drift");
+-
+-  const [one, two] = await pair("revenue", { changes: { A: "restore", B: "add-revenue" } });
+-  const original = one.wire.body.lines, expanded = two.wire.body.lines;
+-  check(two.evidence.provider_reads.eligible_recognitions[0].rows.length === 2 &&
+-    same(one.evidence.provider_reads.cohort[0], two.evidence.provider_reads.cohort[0]) &&
+-    same(one.evidence.provider_reads.assisted_conversion[0], two.evidence.provider_reads.assisted_conversion[0]),
+-    "Isolated revenue addition not observed");
+-  const ids = rows => rows.map(row => row.recognition_id).sort();
+-  report({ scenario: "revenue", original: ids(original), expanded: ids(expanded) });
+-  if (!same(ids(original), ids(expanded))) findings.add("revenue_set_drift");
++  const stable = await show(await compare("stable"));
++  check(stable.a.lines[0].sales_award.amount !== stable.b.lines[0].sales_award.amount,
++    "Control sample does not distinguish policies");
++  for (const [first, second] of [["timeout","restore"], ["restore","timeout"], ["restore","reattribute"]]) {
++    const previous = await compare(first);
++    const latest = await show(await compare(second));
++    const current = panel.textContent;
++    await deliver(previous, true);
++    check(panel.textContent === current, "Late comparison replaced current result");
++    if (second === "reattribute") check(latest.basis_sha256 !== stable.basis_sha256 &&
++      latest.snapshot.rows[0].conversion_id !== stable.snapshot.rows[0].conversion_id,
++      "Attribution drift not observed");
++  }
++  await show(await compare("restore"));
++  const expanded = await show(await compare("add-revenue"));
++  check(expanded.snapshot.rows.length === 2 && expanded.basis_sha256 !== stable.basis_sha256,
++    "Additional recognition not observed");
+ }
+
+ async function run() {
+@@ -355,6 +354,9 @@ async function run() {
+   const { window, script } = await loadApp();
+   const http = transport();
+   try {
++    // Cold platform and schema initialization precede the DOM timeout.
++    const ready = await http.send({method:"GET", path:"/health/ready", headers:{}});
++    check(ready.wire.status === 200, "Synthetic platform unavailable");
+     await diagnose(window, script, http);
+   } finally {
+     window.close();
 diff --git a/tests/diagnostics/ux5-bonus-policy-basis.py b/tests/diagnostics/ux5-bonus-policy-basis.py
-index c99bbdc2d8b717af423b67fae559e705842d6c20..23308f04e24fe092936bab54f773a9ac3d28fd8d 100644
+index c99bbdc2d8b717af423b67fae559e705842d6c20..b5f2ade1cad4a3ec7fc90247e027b60feafa8192 100644
 --- a/tests/diagnostics/ux5-bonus-policy-basis.py
 +++ b/tests/diagnostics/ux5-bonus-policy-basis.py
 @@ -97,7 +97,7 @@ class Probe:
@@ -19183,6 +19348,24 @@ index c99bbdc2d8b717af423b67fae559e705842d6c20..23308f04e24fe092936bab54f773a9ac
              ))
 
      def event_count(self):
+@@ -112,7 +112,7 @@ class Probe:
+         method, path = message["method"], message["path"]
+         if method == "POST" and path in {POLICY, PREVIEW}:
+             body = json.loads(message["body"])
+-            self.check_schema("CommissionRunRequest" if path == PREVIEW else "CommissionPolicyCreate", body)
++            self.check_schema("CommissionPreviewRequest" if path == PREVIEW else "CommissionPolicyCreate", body)
+         elif method != "GET" or path not in READS:
+             raise ValueError("Unexpected App request")
+         if path == PREVIEW:
+@@ -127,7 +127,7 @@ class Probe:
+             return {"wire": wire}
+         after = self.repository.snapshot()
+         if response.status_code == 201:
+-            self.check_schema("CommissionPreview" if path == PREVIEW else "CommissionPolicy", data)
++            self.check_schema("CommissionPreviewResult" if path == PREVIEW else "CommissionPolicy", data)
+         policy_id = body["policy_id"] if path == PREVIEW else data.get("id")
+         policy = after.policies.get((self.tenant, policy_id))
+         evidence = {}
 diff --git a/tests/modules/bonus/test_ux5_bonus_subflow_behavior.py b/tests/modules/bonus/test_ux5_bonus_subflow_behavior.py
 index 9c9a1760f3905db9b543704da88ef9aae95df590..83dbc6401d1399060235f7f7468aa745b045c3f4 100644
 --- a/tests/modules/bonus/test_ux5_bonus_subflow_behavior.py
