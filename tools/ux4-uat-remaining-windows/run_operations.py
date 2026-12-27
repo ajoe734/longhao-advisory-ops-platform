@@ -442,7 +442,7 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "no metrics or records after denial",
     "unexpected HTTP rejection",
     "maker_cannot_self_approve_refund",
-    "no_residual_recovery_rows_after_switch",
+    "F14_internal_note_separated", "no_residual_recovery_rows_after_switch",
     "uc21_absent_from_unknown_queue",
     "uc21_live_access_denied_zero_rows",
     "uc16_maker_cannot_self_approve",
@@ -937,7 +937,7 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
         _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="case_id", role="delivery-operator"),
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), if_match_from_id_key="before_version", bind_id_key="case_id", role="delivery-operator", body_fields={"action": "query_original"}),
-        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), if_match_from_id_key="after_query_version", bind_id_key="case_id", role="delivery-operator", body_fields={"action": "handoff"}),
+        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), if_match_from_id_key="after_query_version", bind_id_key="case_id", role="delivery-operator", body_fields={"action": "handoff", "reason": "callback_evidence_required"}),
     ]
     contracts["keyboard"]["required_dom_checks"] = (
         "keyboard_tab_order_recorded", "keyboard_after_query_return_ok", "keyboard_return_focus_visible",
@@ -1144,6 +1144,9 @@ def _build_item_contracts(
         "F08": [
             _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
             _rule("GET", r"^/api/v1/finance/reconciliation-items$", (200,), role="finance-checker"),
+            _rule("GET", r"^/api/v1/finance/reconciliation-items/([^/]+)/source$", (200,), bind_id_key="reconciliation_id", role="finance-checker"),
+            _rule("POST", r"^/api/v1/finance/reconciliation-items/([^/]+)/resolution$", (200,), if_match_from_id_key="before_version", bind_id_key="reconciliation_id", role="finance-checker", body_fields={"decision": "accept_timing", "reason_code": "f08_timing", "payment_id": None}, body_id_keys={"evidence_asset_id": "review_evidence_id"}),
+            _rule("GET", r"^/api/v1/finance/reconciliation-items/([^/]+)/source$", (200,), bind_id_key="reconciliation_id", role="finance-checker"),
             _rule("GET", r"^/api/v1/finance/revenue-runs$", (200,), role="finance-operator"),
             _rule("GET", r"^/api/v1/finance/revenue-runs/([^/]+)$", (200,), role="finance-operator", bind_id_key="revenue_run_id"),
         ],
@@ -1173,7 +1176,12 @@ def _build_item_contracts(
         "F14": [
             _rule("GET", r"^/api/v1/service-cases$", (200,), role="service-agent"),
             _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="support_case_id", role="service-agent"),
-            _rule("POST", r"^/api/v1/service-cases/([^/]+)/interactions$", (200, 201), if_match_from_id_key="before_version", bind_id_key="support_case_id", role="service-agent", body_fields={"direction": "internal", "summary": "F14 內部處理筆記（不對客顯示）"}),
+            _rule("POST", r"^/api/v1/service-cases/([^/]+)/interactions$", (201,), if_match_from_id_key="before_version", bind_id_key="support_case_id", role="service-agent", body_fields={"channel": "web", "direction": "internal", "summary": "F14 內部處理筆記（不對客顯示）"}, body_id_keys={"content_asset_id": "evidence_id"}),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="support_case_id", role="service-agent"),
+            _rule("POST", r"^/api/v1/service-cases/([^/]+)/interactions$", (201,), if_match_from_id_key="after_note_version", bind_id_key="support_case_id", role="service-agent", body_fields={"channel": "web", "direction": "inbound", "summary": "F14 合成來訊摘要"}, body_id_keys={"content_asset_id": "evidence_id"}),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="support_case_id", role="service-agent"),
+            _rule("POST", r"^/api/v1/service-cases/([^/]+)/response-drafts$", (202,), if_match_from_id_key="case_version", bind_id_key="support_case_id", role="service-agent", body_fields={"intent": "billing_explanation", "knowledge_version": "service-kb-2026.11", "requested_tone": "professional", "model_policy_version": "local-drafting-v1"}),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)/responses$", (200,), bind_id_key="support_case_id", role="service-agent"),
             _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), role="service-supervisor", bind_id_key="complaint_id"),
         ],
         "F15": [
@@ -1197,11 +1205,15 @@ def _build_item_contracts(
         "F20": [
             _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
             _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), role="delivery-operator", bind_id_key="unknown_delivery"),
+            _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), if_match_from_id_key="before_version", bind_id_key="unknown_delivery", role="delivery-operator", body_fields={"action": "query_original"}),
+            _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), if_match_from_id_key="after_query_version", bind_id_key="unknown_delivery", role="delivery-operator", body_fields={"action": "handoff", "reason": "callback_evidence_required"}),
             _rule("GET", r"^/api/v1/operations/recovery$", (403,), expected=True, role="member-a"),
         ],
         "F21": [
             _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
             _rule("GET", r"^/api/v1/analytics/metrics/automatic_reconciliation_rate/records$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/finance/reconciliation-items$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
             _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"),
         ],
     }
@@ -1225,20 +1237,20 @@ def _build_item_contracts(
         "F05": ("F05_visible", "f05_source_download_sha256", "f05_diff_visible", "f05_signer_preview_visible"),
         "F06": ("F06_visible", "F06_consent", "F06_before", "F06_claimed"),
         "F07": ("F07_visible", "F07_cohort", "F07_sample"),
-        "F08": ("F08_visible", "F08_trace_amounts", "F08_revenue_visible"),
+        "F08": ("F08_visible", "F08_trace_amounts", "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence", "F08_revenue_visible"),
         "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied", "F09_capacity", "F09_sales_cannot_order", "F09_no_disabled_purchase"),
         "F10": ("F10_error_preserved", "F10_input_kept", "F10_new_app_progress_visible", "F10_withdrawn_visible", "F10_visible", "F10_receipts_visible"),
         "F11": ("F11_visible", "F11_unknown_notice"),
         "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible"),
         "F13": ("F13_visible", "F13_cross_customer_denied"),
-        "F14": ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_handoff_visible"),
+        "F14": ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_inbound_visible", "F14_response_draft", "F14_handoff_visible"),
         "F15": ("F15_visible", "F15_journal_visible"),
         "F16": ("aml_restricted_heading", "F16_payment", "F16_supervisor_case", "sales_neutral_panel", "F16_no_attachments"),
         "F17": ("F17_policy_heading", "F17_policy_tbd", "F17_reviewed_policy"),
         "F18": ("audit_plans_heading", "F18_event", "F18_paper", "F18_report", "F18_reviewed_report"),
         "F19": ("F19_visible", "F19_person", "F19_approved", "F19_change"),
-        "F20": ("F20_original", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
-        "F21": ("f21_snapshot_visible", "f21_taipei_zone_visible", "f21_denied_visible"),
+        "F20": ("F20_original", "F20_query_receipt", "F20_handoff_receipt", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
+        "F21": ("snapshot", "metric", "source version", "denominator", "drill heading", "destination heading", "source route", "return to F21", "f21_denied_visible", "no metrics or records after denial"),
     }
     screen_id_keys: dict[str, tuple[str, ...]] = {
         "F01": ("case_id", "case_version"),
@@ -1248,20 +1260,20 @@ def _build_item_contracts(
         "F05": ("review_case_id", "uploaded_version_id", "report_version_number", "source_download_sha256", "review_version", "upload_version", "professional_version"),
         "F06": ("opportunity_id", "rule_version", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"),
         "F07": ("sales_s01", "rule_version", "offer", "month", "sample", "denominator"),
-        "F08": ("payment_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
+        "F08": ("reconciliation_id", "review_evidence_id", "settlement_import_id", "checker_id", "before_version", "reconciliation_version", "payment_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
         "F09": ("models", "matching_version"),
         "F10": ("application_id", "withdrawn_application_id", "contract_id", "before_version", "application_version", "matching_version", "handoff_id"),
         "F11": ("model_delivery", "delivery_version"),
         "F12": ("contract_id", "portfolio_ref", "workspace_version"),
         "F13": ("customer_id", "contract_id", "customer_version"),
-        "F14": ("support_case_id", "complaint_id", "before_version", "case_version"),
+        "F14": ("evidence_id", "source_id", "response_draft_id", "draft_version", "after_note_version", "support_case_id", "complaint_id", "before_version", "case_version"),
         "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "invoice_version", "refund_version"),
         "F16": ("referred_payment_id", "aml_case_id", "aml_version", "neutral_export_sha256"),
         "F17": ("material_id", "policy_version", "policy_revision_sha256"),
         "F18": ("audit_plan_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256"),
         "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id"),
-        "F20": ("unknown_delivery", "recovery_version"),
-        "F21": ("dates", "metric_version"),
+        "F20": ("before_version", "after_query_version", "unknown_delivery", "recovery_version"),
+        "F21": ("metric", "metric_version", "source_version", "period"),
     }
     for sid, rules in screen_http.items():
         contracts[sid]["required_http"] = rules
@@ -1438,7 +1450,7 @@ def _build_item_contracts(
     contracts["UC-15.exception"]["required_original_id_keys"] = ("reconciliation_id", "reconciliation_version")
     contracts["UC-15.return"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/reconciliation-items/([^/]+)/source$", (200,), bind_id_key="reconciliation_id", role="finance-checker"),
-        _rule("POST", r"^/api/v1/finance/reconciliation-items/([^/]+)/resolution$", (200,), if_match_from_id_key="before_version", bind_id_key="reconciliation_id", role="finance-checker", body_fields={"decision": "reject"}, body_id_keys={"evidence_asset_id": "review_evidence_id"}),
+        _rule("POST", r"^/api/v1/finance/reconciliation-items/([^/]+)/resolution$", (200,), if_match_from_id_key="before_version", bind_id_key="reconciliation_id", role="finance-checker", body_fields={"decision": "reject", "reason_code": "uc15_return_check", "payment_id": None}, body_id_keys={"evidence_asset_id": "review_evidence_id"}),
     ]
     contracts["UC-15.return"]["required_dom_checks"] = (
         "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence",
@@ -2093,11 +2105,12 @@ def _validate_stateful_writes(
         require_inc("after_review_version", "version")
     elif item_id in ("UC-21.exception", "UC-21.recovered"):
         require_inc("before_version", "recovery_version")
-    elif item_id == "keyboard":
+    elif item_id in ("keyboard", "F20"):
         require_inc("before_version", "after_query_version")
         require_inc("after_query_version", "recovery_version")
     elif item_id == "F14":
-        require_inc("before_version", "case_version")
+        require_inc("before_version", "after_note_version")
+        require_inc("after_note_version", "case_version")
     elif item_id == "F10":
         require_inc("before_version", "application_version")
     elif item_id == "X5":
@@ -2118,6 +2131,11 @@ EXACT_DOM_FIELDS = {
     "F18_paper": "UX4 合成查核底稿",
     "x3_no_match_empty_candidates": "無匹配",
     "F06_before": "未指派",
+    "F14_timeline_internal_separated": "內部筆記：F14 內部處理筆記（不對客顯示）",
+    "F14_inbound_visible": "F14 合成來訊摘要",
+    "F20_query_receipt": "已查詢原筆，請核對供應商觀察與原業務狀態。",
+    "F20_handoff_receipt": "已記錄交接給交付作業員。",
+    "f21_denied_visible": "目前身分無權查看此資料。",
     "F08_trace_amounts": "36000 TWD ／ 720 TWD ／ 35280 TWD",
     "F09_capacity": "容量 10 個模型",
     "F09_sales_plan_visible": "1200.00 TWD／月",
@@ -2216,6 +2234,16 @@ def _validate_business_dom_values(
         require_contains("uc19_self_pending", "個人交易申報・待覆核・")
     elif item_id == "UC-19.return":
         require_contains("uc19_reassigned_assignee_visible", str(original_ids["reassigned_staff_id"]))
+    elif item_id == "F14":
+        require_exact_str("F14_response_draft", "草稿 " + str(original_ids["response_draft_id"]))
+    elif item_id == "F21":
+        require(original_ids["metric"] == "automatic_reconciliation_rate", "F21: incorrect metric")
+        require_exact_str("source route", "#/finance/reconciliation")
+        require_exact_str("destination heading", "財務對帳")
+        require_exact_str("return to F21", "#/crm/funnel")
+        require_contains("snapshot", "Asia/Taipei")
+        require_contains("snapshot", str(original_ids["metric_version"]))
+        require_contains("source version", str(original_ids["source_version"]))
     elif item_id == "F20":
         require_exact_str("F20_original", str(original_ids["unknown_delivery"]))
     elif item_id == "X6":
@@ -2456,29 +2484,36 @@ def _validate_item(
             for dk in ("mature_cohort_denominator", "upgrade_denominator", "renewal_denominator"):
                 dv = original_ids.get(dk)
                 require(type(dv) is int and dv > 0, f"flow-sales: passed item requires positive {dk}, got {dv!r}")
-        if item_id == "UC-15.return":
+        if item_id == "F14":
+            drafts = [r["request_body"] for r in http_responses if r["method"] == "POST" and r["path"].endswith("/response-drafts") and isinstance(r.get("request_body"), dict)]
+            require(len(drafts) == 1 and drafts[0].get("approved_source_refs") == [original_ids["source_id"]], "F14: wrong source for draft")
+        if item_id in ("UC-15.return", "F08"):
+            approved = item_id == "F08"
+            decision = "accept_timing" if approved else "reject"
             require(all(isinstance(original_ids[k], str) for k in ("reconciliation_id", "review_evidence_id")),
-                    "UC-15.return: invalid reference")
+                    f"{item_id}: invalid reference")
             root = "/api/v1/finance/reconciliation-items/" + original_ids["reconciliation_id"]
             evidence = "覆核證據 " + original_ids["review_evidence_id"]
             source = ("GET", root + "/source")
             resolution = ("POST", root + "/resolution")
             trace = [(r["method"], r["path"]) for r in http_responses
                      if r["status"] == 200 and r["path"] in {source[1], resolution[1]}]
-            require(all(row["role"] == "finance-checker" for row in http_responses if row["path"] == source), "UC-15.return: wrong source reader")
-            require(trace == [source, resolution, source], "UC-15.return: expected source, resolution and same source reread")
+            require(all(row["role"] == "finance-checker" for row in http_responses if row["path"] == source[1]), f"{item_id}: wrong source reader")
+            require(trace == [source, resolution, source], f"{item_id}: expected source, resolution and same source reread")
             post = next(r for r in http_responses if r["status"] == 200 and (r["method"], r["path"]) == resolution)
             body = post.get("request_body")
             before, after = original_ids["before_version"], original_ids["reconciliation_version"]
             require(type(before) is int and type(after) is int and after == before + 1
-                    and post.get("if_match") == f'"{before}"', "UC-15.return: mismatched versions")
-            require(isinstance(body, dict) and body.get("decision") == "reject"
+                    and post.get("if_match") == f'"{before}"', f"{item_id}: mismatched versions")
+            require(isinstance(body, dict) and body.get("decision") == decision
                     and body.get("evidence_asset_id") == original_ids["review_evidence_id"],
-                    "UC-15.return: expected reject with matching review evidence")
-            require(any(a["check"] == "uc15_returned_evidence" and a["kind"] == "dom" and a["actual"] == evidence
-                        for a in assertions), "UC-15.return: missing matching review evidence")
-            require(any(a["check"] == "uc15_returned_recorded" and a["kind"] == "dom" and "狀態 investigating" in str(a["actual"])
-                        for a in assertions), "UC-15.return: incorrect return state")
+                    f"{item_id}: expected {decision} with matching review evidence")
+            result = "狀態 resolved · 覆核人 " + str(original_ids["checker_id"]) if approved else "狀態 investigating · 覆核人 尚未覆核"
+            for label, target in (("uc15_original_source", "差異 " + original_ids["reconciliation_id"]),
+                                  ("uc15_returned_evidence", evidence), ("uc15_returned_recorded", result)):
+                rows = [a for a in assertions if a["kind"] == "dom" and a["check"] == label]
+                require(len(rows) == 1 and rows[0]["actual"] == rows[0]["expected"] == target,
+                        f"{item_id}: incorrect {label}")
         if item_id in {"UC-15.normal", "X10", "flow-sales", "flow-control"}:
             _validate_visible_fields(item_id, original_ids, assertions)
         if item_id == "X10":

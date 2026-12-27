@@ -130,6 +130,10 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F06_consent": str(original_ids.get("consent_evidence_id"))[:8],
         "F06_claimed": str(original_ids.get("owner_id"))[:8] + "…",
         "F07_cohort": "方案・v1・2026-12", "F07_sample": "5／4",
+        "uc15_original_source": "差異 " + str(original_ids.get("reconciliation_id")),
+        "uc15_returned_evidence": "覆核證據 " + str(original_ids.get("review_evidence_id")),
+        "uc15_returned_recorded": "狀態 resolved · 覆核人 " + str(original_ids.get("checker_id")) if item_id == "F08" else "狀態 investigating · 覆核人 尚未覆核",
+        "F14_response_draft": "草稿 " + str(original_ids.get("response_draft_id")),
         "F08_revenue_visible": "批次 " + str(original_ids.get("revenue_run_id")),
         "F20_original": str(original_ids.get("unknown_delivery")),
         "x6_original_id": str(original_ids.get("signature_id")),
@@ -139,6 +143,10 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "forms_format_input_kept": "bad-contract",
         "forms_cross_field_input_kept": "100",
     }
+    if item_id == "F21":
+        exact.update({"source route": "#/finance/reconciliation", "destination heading": "財務對帳",
+                      "snapshot": f"Asia/Taipei · 指標口徑 {original_ids['metric_version']}",
+                      "source version": f"來源 · {original_ids['source_version']}"})
     if chk in labels and chk not in exact:
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {labels[chk]}", "actual": labels[chk]}
     if chk in exact:
@@ -227,9 +235,6 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         return {"check": chk, "kind": "dom", "passed": True, "expected": recipient, "actual": recipient}
     if item_id == "flow-control" and chk == "flow_control_commission_reversal_amount_visible":
         value = f"{original_ids['adjustment_id']} · approved · -100.00 TWD"
-        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
-    if item_id == "UC-15.return" and chk in {"uc15_returned_evidence", "uc15_returned_recorded"}:
-        value = f"覆核證據 {original_ids['review_evidence_id']}" if chk == "uc15_returned_evidence" else "狀態 investigating"
         return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
     if item_id == "X10" and chk == "x10_v2_approved_visible":
         rv = str(original_ids["rule_version"])
@@ -327,8 +332,12 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "F10":
         original_ids.update(before_version=1, application_version=2)
     elif item_id == "F14":
-        original_ids.update(before_version=1, case_version=2)
-    elif item_id == "keyboard":
+        original_ids.update(before_version=1, after_note_version=2, case_version=3)
+    elif item_id == "F08":
+        original_ids.update(before_version=2, reconciliation_version=3)
+    elif item_id == "F21":
+        original_ids.update(metric="automatic_reconciliation_rate")
+    elif item_id in ("keyboard", "F20"):
         original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
     elif item_id == "handoff":
         original_ids.update(stale_before_version=1, stale_recovery_id="00000000-0000-4000-8000-000000000041")
@@ -393,6 +402,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         if item_id == "UC-19.normal" and rule["method"] == "POST":
             _set_nested(req_body, "details.instruments", ["TWSE:2330"])
             req_body["evidence_id"] = "00000000-0000-4000-8000-000000000099"
+        if item_id == "F14" and sample_path.endswith("/response-drafts"):
+            req_body["approved_source_refs"] = [original_ids["source_id"]]
         if item_id == "X10" and req_body:
             req_body["number"] = 2
         if item_id == "forms" and sample_path.endswith("/preview"):
@@ -411,7 +422,6 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
 
     if item_id == "UC-15.return":
         original_ids["reconciliation_version"] = 2
-        http_responses[1]["request_body"] = {"decision": "reject", "evidence_asset_id": original_ids["review_evidence_id"]}
         http_responses.append(dict(http_responses[0]))
 
     if item_id == "flow-control":

@@ -90,6 +90,7 @@ test("EXECUTION_ORDER preserves all 89 IDs and critical mutation ordering invari
   assert.ok(pos("UC-21.recovered") < pos("UC-15.return"));
   assert.ok(pos("UC-21.recovered") < pos("UC-16.normal"));
   assert.ok(pos("UC-16.return") < pos("UC-21.return"));
+  assert.ok(pos("UC-15.recovered") < pos("F08"));
   assert.ok(pos("F07") < pos("X10"));
   assert.ok(pos("flow-sales") < pos("X10"));
   assert.ok(pos("F12") < pos("X2"));
@@ -1194,7 +1195,7 @@ test("UC-15 return waits for the same source, authorized form, write and fresh e
   const visible = text => ({ waitFor: async () => {}, innerText: async () => text });
   const panel = {
     ...visible("狀態 investigating · 覆核人 尚未覆核"),
-    getByText: () => visible("覆核證據 asset"),
+    getByText: text => visible(text.startsWith("狀態") ? "狀態 investigating · 覆核人 尚未覆核" : "覆核證據 asset"),
     locator: selector => selector === "h3" ? visible("差異 item") : {
       selectOption: async value => assert.equal(value, "reject"),
       fill: async value => assert.ok(value),

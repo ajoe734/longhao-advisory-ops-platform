@@ -236,13 +236,13 @@ export const EXECUTION_ORDER = Object.freeze([
   "flow-model",
   "flow-standard",
   "flow-sales",
-  "F01", "F02", "F03", "F04", "X5", "F05", "F06", "F07", "F08", "F09", "F10", "F11", "F12", "F13", "F14", "F21",
+  "F01", "F02", "F03", "F04", "X5", "F05", "F06", "F07", "F09", "F10", "F11", "F12", "F13", "F14", "F21",
   "X1", "X3", "X4", "X7",
   "forms",
   "handoff",
   "receipts",
   "keyboard",
-  "UC-15.entry", "UC-15.normal", "UC-15.exception", "UC-15.return", "UC-15.recovered",
+  "UC-15.entry", "UC-15.normal", "UC-15.exception", "UC-15.return", "UC-15.recovered", "F08",
   "UC-16.entry", "UC-16.normal", "UC-16.exception", "UC-16.return", "UC-21.return", "UC-16.recovered", "F15", "X8",
   "UC-18.entry", "UC-18.return", "UC-18.normal", "UC-18.exception", "UC-18.recovered", "F17",
   "UC-20.entry", "UC-20.normal", "UC-20.exception", "UC-20.return", "UC-20.recovered", "F18",
@@ -637,6 +637,14 @@ function compareMatureCohorts(supCohorts, baselineRuleNumber, currentRuleNumber)
 // The detail pane has no loading status. Bind both reads and the write to
 // the same import before treating an unavailable action as a prerequisite.
 export async function returnReconciliation(ctx) {
+  if (!await reviewReconciliation(ctx, false)) {
+    ctx.setNotRun("原批次沒有授權覆核的未配對差異", ["同批次可處理的 1200 TWD 差異"]);
+  }
+  await ctx.after();
+}
+
+async function reviewReconciliation(ctx, approve) {
+  const state = approve ? "resolved" : "investigating";
   const { finance } = ctx.records;
   const root = "/api/v1/finance/reconciliation-items";
   const list = await observeJson(ctx, root, () => ctx.visit("finance-checker", "/finance/reconciliation"));
@@ -645,7 +653,7 @@ export async function returnReconciliation(ctx) {
   const candidates = list.items.filter(item => item.difference_type === "unmatched_settlement"
     && item.actual_amount?.currency === "TWD" && Number(item.actual_amount.amount) === 1200);
   if (candidates.length) await rows.first().waitFor({ state: "visible" });
-  await ctx.before();
+  if (!approve) await ctx.before();
   const panel = ctx.page.locator("section[aria-label='差異原始證據']");
   for (const row of candidates) {
     const path = root + "/" + row.id;
@@ -659,8 +667,8 @@ export async function returnReconciliation(ctx) {
     if (!source.item.allowed_actions.includes("resolve_reconciliation_item")) continue;
     const save = panel.getByRole("button", { name: "儲存差異覆核" });
     await save.waitFor({ state: "visible" });
-    await panel.locator("select[name='decision']").selectOption("reject");
-    await panel.locator("input[name='reason']").fill("uc15_return_check");
+    await panel.locator("select[name='decision']").selectOption(approve ? "accept_timing" : "reject");
+    await panel.locator("input[name='reason']").fill(approve ? "f08_timing" : "uc15_return_check");
     await panel.locator("input[name='evidence']").fill(finance.review_evidence);
     const [reload, updated] = await Promise.all([
       ctx.page.waitForResponse(matchAuth(path + "/source")),
@@ -670,7 +678,7 @@ export async function returnReconciliation(ctx) {
     const reread = await reload.json();
     ctx.interact("click", "儲存差異覆核");
     same(ctx, "uc15_updated_id", updated.id, row.id, "data");
-    same(ctx, "uc15_updated_state", updated.state, "investigating", "data");
+    same(ctx, "uc15_updated_state", updated.state, state, "data");
     same(ctx, "uc15_updated_version", updated.version, source.item.version + 1, "data");
     same(ctx, "uc15_reread_id", reread.item.id, row.id, "data");
     same(ctx, "uc15_reread_state", reread.item.state, updated.state, "data");
@@ -679,16 +687,18 @@ export async function returnReconciliation(ctx) {
     same(ctx, "uc15_import", reread.statement_line.import_id, finance.settlement_import_id, "data");
     await textEq(ctx, "uc15_returned_evidence", panel.getByText("覆核證據 " + finance.review_evidence, { exact: true }),
       "覆核證據 " + finance.review_evidence);
-    await textIncludes(ctx, "uc15_returned_recorded", panel, "狀態 investigating");
+    const reviewer = reread.item.resolved_by;
+    if (approve) assert.ok(reviewer, "F08 approval did not record a checker");
+    const result = `狀態 ${state} · 覆核人 ${approve ? reviewer : "尚未覆核"}`;
+    await textEq(ctx, "uc15_returned_recorded", panel.getByText(result, { exact: true }), result);
     ctx.item.original_ids = {
       settlement_import_id: finance.settlement_import_id, reconciliation_id: row.id,
       before_version: source.item.version, reconciliation_version: updated.version, review_evidence_id: finance.review_evidence,
+      ...(approve ? { checker_id: reviewer } : {}),
     };
-    await ctx.after();
-    return;
+    return true;
   }
-  await ctx.after();
-  ctx.setNotRun("原批次沒有授權覆核的未配對差異", ["同批次可處理的 1200 TWD 差異"]);
+  return false;
 }
 
 // A grouped KPI intentionally has no top-level denominator. Keep each
@@ -1187,11 +1197,10 @@ async function followKpiSource(ctx, data, filters, metric, row, target, all) {
   same(ctx, "return to F21", new URL(ctx.page.url()).hash, `#${ctx.target()[1]}`);
 }
 
-async function runKpiMetric(ctx) {
+async function runKpiMetric(ctx, id = ctx.item.id.slice(4)) {
   const [role, path] = ctx.target();
   const initial = await visitF21(ctx, role, path);
   const { data, filters } = await applyKpiPeriod(ctx, initial);
-  const id = ctx.item.id.slice(4);
   const metric = data.metrics.find(m => m.id === id);
   assert.ok(metric?.can_drill && metric.source_version, `assigned persona cannot drill ${id}`);
   Object.assign(ctx.item.original_ids, {
@@ -1208,6 +1217,7 @@ async function runKpiMetric(ctx) {
   await visitF21(ctx, "compliance-reviewer", path, true);
   const section = ctx.page.locator(".analytics");
   await ctx.ensureVisibleInViewport(section.getByText("目前身分無權查看此資料。", { exact: true }), "denied");
+  await textEq(ctx, "f21_denied_visible", section.getByText("目前身分無權查看此資料。", { exact: true }), "目前身分無權查看此資料。");
   same(ctx, "no metrics or records after denial", await section.locator(".analytics-table, .analytics-drill").count(), 0);
   await ctx.after();
   same(ctx, "unexpected HTTP rejection", findUnexpected4xx(ctx.item.http_responses).length, 0, "http");
@@ -2168,8 +2178,9 @@ async function runScreen(ctx) {
       ctx.interact("click", "開啟清算明細");
       same(ctx, "F08_trace_amounts", await readDlValue(settlement, "清算總額／費用／淨額"),
         "36000 TWD ／ 720 TWD ／ 35280 TWD", "dom");
-      await observeJson(ctx, "/api/v1/finance/reconciliation-items", () => ctx.visit("finance-checker", "/finance/reconciliation"));
-      await waitNotLoading(ctx.page);
+      // Same synthetic unmatched_settlement and decision as M's test_ux_v4_finance.
+      const approved = await reviewReconciliation(ctx, true);
+      if (approved) await ctx.extra("check-resolution");
       const reconList = await observeJson(ctx, "/api/v1/finance/revenue-runs", () => ctx.visit("finance-operator", "/finance/revenue"));
       await waitNotLoading(ctx.page);
       const posted = reconList.items.find(row => row.state === "posted");
@@ -2183,11 +2194,12 @@ async function runScreen(ctx) {
       await textEq(ctx, "F08_revenue_visible", panel.getByRole("heading", { name: `批次 ${posted.id}`, exact: true }), `批次 ${posted.id}`);
       await ctx.after();
       ctx.item.original_ids = {
-        payment_id: standard.payment_id,
+        ...ctx.item.original_ids, payment_id: standard.payment_id,
         settlement_import_id: finance.settlement_import_id,
         invoice_version: trace?.invoice?.version ?? null,
         revenue_run_id: posted.id, revenue_run_version: detail.version,
       };
+      if (!approved) ctx.setNotRun("缺同批次可覆核差異", ["可由財務覆核員確認的合成期間差"]);
       break;
     }
     case "F09": {
@@ -2419,37 +2431,49 @@ async function runScreen(ctx) {
       );
       await waitNotLoading(ctx.page);
       const beforeVer = caseBefore.etagVersion ?? caseBefore.body?.version ?? null;
-      let afterVer;
       const scopeSel = ctx.page.getByLabel("摘要可見範圍");
-      if (await scopeSel.count() > 0) {
-        await scopeSel.selectOption("internal");
+      const path = `/api/v1/service-cases/${support.case_id}`;
+      const add = async (direction, summary) => {
+        await scopeSel.selectOption(direction);
+        const form = scopeSel.locator("xpath=ancestor::form[1]");
         const occVal = new Intl.DateTimeFormat("sv-SE", {
           timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit",
           hour: "2-digit", minute: "2-digit", hour12: false,
         }).format(new Date()).replace(" ", "T");
-        await ctx.page.locator("input[name='occurred']").fill(occVal);
-        await ctx.page.locator("input[name='asset']").fill(support.evidence);
-        await ctx.page.getByRole("textbox", { name: "內部筆記" }).fill("F14 內部處理筆記（不對客顯示）");
-        const [added, refreshedRes] = await Promise.all([
-          waitApiPostWithEtag(
-            ctx,
-            `/api/v1/service-cases/${support.case_id}/interactions`,
-            () => ctx.page.getByRole("button", { name: "附加於原案件" }).click(),
-          ),
-          ctx.page.waitForResponse(matchAuthPath(`/api/v1/service-cases/${support.case_id}`, "GET")),
-        ]);
-        void added;
-        ctx.interact("click", "附加內部筆記");
-        await waitNotLoading(ctx.page);
-        const refreshedBody = await refreshedRes.json();
-        afterVer = parseIntHeader(refreshedRes.headers()["etag"]) ?? refreshedBody.version;
-        await waitTextInMain(ctx, "F14_internal_note_separated", "內部筆記");
-      }
+        await form.locator("input[name='occurred']").fill(occVal);
+        await form.locator("input[name='asset']").fill(support.evidence);
+        await form.locator("textarea[name='summary']").fill(summary);
+        const refreshed = await observeJsonWithEtag(ctx, path, () =>
+          waitApiPostWithEtag(ctx, path + "/interactions", () =>
+            form.getByRole("button", { name: "附加於原案件" }).click(), 201));
+        ctx.interact("click", "附加於原案件", direction);
+        await textEq(ctx, "F14_" + direction + "_saved", ctx.page.locator(".ux-service-channels").getByText(summary, { exact: true }), summary);
+        return refreshed.etagVersion ?? refreshed.body.version;
+      };
+      const internal = "F14 內部處理筆記（不對客顯示）";
+      const inbound = "F14 合成來訊摘要";
+      const afterNote = await add("internal", internal);
+      const afterVer = await add("inbound", inbound);
+      // Draft only. Never approve or send a customer communication.
+      await ctx.page.locator("input[name='kb_version']").fill("service-kb-2026.11");
+      await ctx.page.locator("input[name='refs']").fill(support.source);
+      await ctx.page.locator("select[name='intent']").selectOption("billing_explanation");
+      const reply = await observeJson(ctx, path + "/response-drafts",
+        () => ctx.page.getByRole("button", { name: "建立草稿" }).click(), null, 202, "POST");
+      ctx.interact("click", "建立草稿");
+      assert.ok(reply.id && reply.id !== support.draft && reply.state === "drafted");
+      const draftLabel = "草稿 " + reply.id;
+      await textEq(ctx, "F14_response_draft", ctx.page.getByText(draftLabel, { exact: true }), draftLabel);
+      await ctx.extra("draft");
       await ctx.page.getByRole("button", { name: "案件歷程" }).first().click();
       ctx.interact("click", "開啟案件歷程");
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "F14_visible", ctx.page.locator("#main"), "客服");
-      await textIncludes(ctx, "F14_timeline_internal_separated", ctx.page.locator("#main"), "內部筆記：");
+      const timeline = ctx.page.locator("section[aria-labelledby='timeline']");
+      await textEq(ctx, "F14_timeline_internal_separated", timeline.locator("li[data-direction='internal'] p").filter({ hasText: internal }), "內部筆記：" + internal);
+      await textEq(ctx, "F14_inbound_visible", timeline.locator("li[data-direction='inbound'] p").filter({ hasText: inbound }), inbound);
+      same(ctx, "F14_internal_note_separated", await timeline.locator("li:not([data-direction='internal'])").filter({ hasText: internal }).count(), 0);
+      await ctx.extra("timeline");
       await observeJson(ctx, `/api/v1/service-cases/${support.complaint}`,
         () => ctx.visit("service-supervisor", `/support/${support.complaint}`));
       await waitNotLoading(ctx.page);
@@ -2457,8 +2481,9 @@ async function runScreen(ctx) {
       await ctx.after();
       ctx.item.original_ids = {
         support_case_id: support.case_id,
-        complaint_id: support.complaint,
-        before_version: beforeVer,
+        complaint_id: support.complaint, evidence_id: support.evidence, source_id: support.source,
+        response_draft_id: reply.id, draft_version: reply.version,
+        after_note_version: afterNote, before_version: beforeVer,
         case_version: afterVer,
       };
       break;
@@ -2663,10 +2688,10 @@ async function runScreen(ctx) {
       const recList = await observeJson(ctx, "/api/v1/operations/recovery", () => ctx.page.locator(".recovery-filters").getByRole("button", { name: "搜尋" }).click());
       ctx.interact("click", "搜尋");
       await waitNotLoading(ctx.page);
-      const lastRow = ctx.page.locator(".recovery-scroll tbody button.recovery-link").last();
+      const deliveryId = recovery.unknown[3];
+      assert.ok(deliveryId && recList.items.some(row => row.id === deliveryId), "F20 missing dedicated unknown delivery");
+      const lastRow = ctx.page.locator(`#recovery-delivery-${deliveryId}`);
       await lastRow.waitFor({ state: "visible" });
-      const deliveryId = (await lastRow.getAttribute("id")).match(/^recovery-delivery-([0-9a-f-]{36})$/)?.[1];
-      assert.ok(deliveryId && recList.items.length > 0, "F20 expected delivery recovery row");
       await lastRow.scrollIntoViewIfNeeded();
       const savedScroll = await ctx.page.evaluate(() => ({
         y: window.scrollY,
@@ -2676,8 +2701,19 @@ async function runScreen(ctx) {
       ctx.interact("keyboard", "開啟未知列", "Enter");
       const recVer = detailRes.etagVersion ?? detailRes.body.version;
       same(ctx, "F20_original", await readDlValue(ctx.page.locator(".recovery-detail .recovery-facts"), "原物件 ID"), deliveryId);
-      await ctx.page.locator(".recovery-detail").waitFor({ state: "visible" });
-      await ctx.page.locator(".recovery-detail").getByRole("button", { name: "返回佇列" }).press("Enter");
+      const detail = ctx.page.locator(".recovery-detail");
+      const actions = `/api/v1/operations/recovery/${deliveryId}/actions`;
+      const queried = await waitApiPostWithEtag(ctx, actions, () => detail.getByRole("button", { name: "查詢原始結果" }).press("Enter"), 200);
+      ctx.interact("keyboard", "查詢原始結果", "Enter");
+      const queryText = "已查詢原筆，請核對供應商觀察與原業務狀態。";
+      await textEq(ctx, "F20_query_receipt", ctx.page.getByText(queryText, { exact: true }), queryText);
+      await detail.locator("select").first().selectOption("callback_evidence_required");
+      const handed = await waitApiPostWithEtag(ctx, actions, () => detail.getByRole("button", { name: "開啟人工核對" }).press("Enter"), 200);
+      ctx.interact("keyboard", "開啟人工核對", "Enter");
+      const handoffText = "已記錄交接給交付作業員。";
+      await textEq(ctx, "F20_handoff_receipt", ctx.page.getByText(handoffText, { exact: true }), handoffText);
+      await ctx.extra("handoff");
+      await detail.getByRole("button", { name: "返回佇列" }).press("Enter");
       ctx.interact("keyboard", "返回佇列", "Enter");
       await ctx.page.locator(".recovery-detail").waitFor({ state: "detached" });
       const restoredScroll = await ctx.page.evaluate(() => ({
@@ -2691,33 +2727,16 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       same(ctx, "no_residual_recovery_rows_after_switch", await ctx.page.locator(".recovery-scroll tbody tr").count(), 0);
       await ctx.after();
-      ctx.item.original_ids = { unknown_delivery: deliveryId, recovery_version: recVer };
-      break;
-    }
-    case "F21": {
-      await visitF21(ctx, "finance-operator", "/crm/funnel");
-      await ctx.before();
-      const controls = ctx.page.locator(".analytics-controls");
-      await controls.getByLabel("資料模式").selectOption("module_data");
-      ctx.interact("select", "資料模式", "module_data");
-      const metricsData = await observeJson(ctx, metricsPath, () => controls.getByRole("button", { name: "套用" }).click());
-      ctx.interact("click", "套用");
-      await textIncludes(ctx, "f21_snapshot_visible", ctx.page.locator(".analytics > p:not([role])"), "指標口徑");
-      await textIncludes(ctx, "f21_taipei_zone_visible", ctx.page.locator(".analytics > p:not([role])"), "Asia/Taipei");
-      const recRow = ctx.page.locator(".analytics > .analytics-table tbody tr").filter({ has: ctx.page.getByText("對帳自動匹配率", { exact: true }) }).first();
-      await recRow.waitFor({ state: "visible" });
-      await observeJson(ctx, `${metricsPath}/automatic_reconciliation_rate/records`, () => recRow.getByRole("button", { name: /查看.*來源/ }).click());
-      ctx.interact("click", "下鑽對帳自動匹配率來源");
-      await waitNotLoading(ctx.page);
-      await visitF21(ctx, "compliance-reviewer", "/crm/funnel", true);
-      await textIncludes(ctx, "f21_denied_visible", ctx.page.locator(".analytics"), "目前身分無權查看此資料。");
-      await ctx.after();
       ctx.item.original_ids = {
-        dates: ctx.scenarios.midnight.dates,
-        metric_version: metricsData?.metric_version ?? null,
+        unknown_delivery: deliveryId, before_version: recVer,
+        after_query_version: queried.etagVersion ?? queried.body.version,
+        recovery_version: handed.etagVersion ?? handed.body.version,
       };
       break;
     }
+    case "F21":
+      await runKpiMetric(ctx, "automatic_reconciliation_rate");
+      break;
     default:
       throw new Error(`Unhandled screen ID: ${ctx.item.id}`);
   }
