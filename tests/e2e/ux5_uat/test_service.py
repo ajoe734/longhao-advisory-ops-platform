@@ -293,7 +293,8 @@ def test_missing_service_step(tmp_path, observations, index):
     "product_sha", "tool_sha", "run_id", "world_binding", "entry", "selection", "wrong_width", "missing_width",
     "missing_world", "missing_trace", "missing_png", "reuse_png", "stale_png", "missing_original", "server_time",
     "wrong_digest", "missing_detail", "replay", "actor", "method", "etag", "wrong_case", "version", "fixture",
-    "queue", "queue_code", "header_code", "note_code", "draft_code", "approval_code", "dispatch_code", "route", "work_version", "history_version", "header", "contract", "notes", "dispatch",
+    "queue", "queue_code", "header_code", "note_code", "draft_code", "approval_code", "dispatch_code",
+    "route", "work_version", "history_version", "header", "contract", "notes", "dispatch",
     "mixed_note", "mixed_response", "wrong_approval", "delivered", "allowed", "leak", "controls",
     "write", "external", "outbox", "resolution", "interaction", "notification", "state", "audit", "skip",
 ])
