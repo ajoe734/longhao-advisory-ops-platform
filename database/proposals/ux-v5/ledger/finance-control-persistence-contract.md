@@ -2,7 +2,7 @@
 
 UX5-LEDGER-DEV-9 交付，接回 [UX5-LEDGER](../../../../project/ux-v5-workpackets/UX5-LEDGER.md) W01 至 W05 的正式儲存部分。[補充 SQL](finance-control-persistence.sql) 仍是提案，供資料 steward 審核。[驗證紀錄](../../../../tests/diagnostics/ux5-finance-control-persistence.md)
 
-**M14 目前仍使用記憶體 repository。** 本次只補齊資料表並實測約束，沒有 `postgres_repository.py`，也沒有改動 [finance_control](../../../../apps/api/src/modules/finance_control/)、共用 migration、[M14/001](../../M14/001_finance_control.sql) 或 UX5-REFUND 的檔案。
+**M14 已有 PostgreSQL repository，但預設組裝仍用記憶體。** UX5-LEDGER 依本契約實作 [postgres_repository.py](../../../../apps/api/src/modules/finance_control/postgres_repository.py)，由宿主設定 `runtime.m14_host` 時才啟用。[M14/001](../../M14/001_finance_control.sql) 與補充 SQL 仍是提案，尚未編入正式 migration，因此正式環境還不能啟用。[接線驗證](../../../../tests/modules/finance_control/ux5-finance-control-persistence.md)
 
 套用順序為[正式 migrations](../../../migrations/)、M14/001、補充 SQL。缺少 M14/001 時補充 SQL 會中止，整筆回滾。
 
@@ -94,7 +94,7 @@ UX5-LEDGER-DEV-9 交付，接回 [UX5-LEDGER](../../../../project/ux-v5-workpack
 
 金額欄位皆為 `numeric(20,6)`，與 API 的 14 位整數加 6 位小數一致，幣別另存。
 
-**超過六位小數時，PostgreSQL 會直接四捨五入，不報錯，CHECK 也擋不到。** API 輸入已限制六位，但結算檔解析介面回傳任意 `Decimal`。repository 須以 `RETURNING` 比對寫入值，不同就回滾。捨入政策屬 BIZ-FIN-01，待核定。
+**超過六位小數時，PostgreSQL 會直接四捨五入，不報錯，CHECK 也擋不到。** API 輸入已限制六位，但結算檔解析介面回傳任意 `Decimal`。repository 在寫入前拒絕超出精度的金額，整筆回滾。捨入政策屬 BIZ-FIN-01，待核定。
 
 ## 隔離與權限
 
@@ -103,22 +103,20 @@ UX5-LEDGER-DEV-9 交付，接回 [UX5-LEDGER](../../../../project/ux-v5-workpack
 - `longhao_audit` 沒有新表的讀取權。退款意圖原文與命令回應含客戶及金額資料，是否開放待核定。
 - 既有表的新欄位沿用原授權。M02 可讀 `finance.payment`，M12 可讀 `finance.refund`、`finance.refund_allocation` 與 `finance.service_schedule`，因此也讀得到新欄位。
 
-## 接回 UX5-LEDGER 時要處理
+## 服務與資料庫的差異
 
-以下由 `postgres_repository.py`、`plugin.py` 或服務端處理，本次未實作。標示「已測」者有對應測試。
-
-| 差異 | 現行服務 | 資料庫 | 處理方向 |
+| 差異 | 原服務（記憶體） | 資料庫 | 現在的作法 |
 | --- | --- | --- | --- |
-| 重複匯入同一檔（已測） | 每次建立新匯入，各行列為 `duplicate` | 拒絕第二次 | 決定回傳原匯入或 409 |
-| 版本（已測） | 退款確認時一次加二，分錄固定為 1，發票收款時不加 | 每次 UPDATE 加一 | 退款分兩次 UPDATE。分錄過帳後為 2。發票以資料庫版本為準 |
+| 重複匯入同一檔 | 每次建立新匯入，各行列為 `duplicate` | 拒絕第二次 | PostgreSQL 組裝回 409 `settlement_already_imported`，不產生假差異。尚未回傳原匯入 |
+| 版本 | 退款確認時一次加二，分錄固定為 1，發票收款時不加 | 每次 UPDATE 加一 | 退款分兩次 UPDATE。分錄過帳後為 2。發票以資料庫版本為準 |
 | 更新時間 | 服務時鐘 | 觸發器覆寫為資料庫時間 | 以讀回值為準 |
-| 沒有發票的付款意圖（已測） | 產生替代客戶 ID | 外鍵拒絕 | 由 `customer.application` 取真實客戶 |
-| 匯出檔 ID（已測） | 只產生 UUID，沒有檔案 | 須先登記 `core.object_asset` | 先產生並登記檔案。證據匯出相同 |
-| 同服務同起日的兩筆排程（已測） | 接受 | 既有唯一約束拒絕 | 決定是否遞增 `schedule_version` |
-| 不同人使用同一冪等鍵（已測） | 收據以人員區分，可各自成功 | outbox 事件鍵在 M14 內唯一，會衝突 | 事件鍵加入人員或 aggregate |
-| 讀取稽核 | 稽核查詢與證據匯出讀 `audit_events` | M14 無讀取權 | 改由稽核角色提供 |
-| 自動化草稿的提出人 | 紀錄沒有此欄 | `requested_by` 必填 | 由呼叫端傳入 |
-| 事件來源 | 不檢查 | inbox 需要原事件的欄位 | 找不到原事件就拒絕 |
+| 沒有發票的付款意圖 | 產生替代客戶 ID | 外鍵拒絕 | 由 `customer.application` 取真實客戶，查無申請則 422 |
+| 會計匯出檔 | 只產生 UUID，沒有檔案 | 須先登記 `core.object_asset` | 宿主的 `ExportFilePort` 先存檔並登記，再建立匯出 |
+| 同服務同起日的兩筆排程 | 接受 | 既有唯一約束拒絕 | 遞增 `schedule_version`，兩種組裝相同 |
+| 不同人使用同一冪等鍵 | 收據以人員區分，可各自成功 | outbox 事件鍵在 M14 內唯一，會衝突 | 事件鍵改為命令鍵、aggregate 與序號的雜湊，兩種組裝相同 |
+| 讀取稽核 | 稽核查詢與證據匯出讀 `audit_events` | M14 無讀取權 | 回 503 `audit_reader_unavailable`，**待稽核角色提供讀取** |
+| 自動化草稿的提出人 | 紀錄沒有此欄 | `requested_by` 必填 | 記錄呼叫者，兩種組裝相同 |
+| 事件來源 | 不檢查 | inbox 需要原事件的欄位 | 找不到原事件回 503，內容不符回 409 |
 
 其他要求：
 
@@ -126,7 +124,7 @@ UX5-LEDGER-DEV-9 交付，接回 [UX5-LEDGER](../../../../project/ux-v5-workpack
 - 人員、契約、客戶與證據須先存在於各自的正式表，否則外鍵會拒絕。
 - 舊資料沒有來源的新欄位允許空值。repository 讀到 `invoice_line_id`、`allocation_no`、`currency` 等空值時應拒絕，不可補猜。
 - 法定保留須同時寫入 `core.legal_hold` 與新表。資料庫不檢查兩邊的對象內容是否一致。
-- 與 UX5-REFUND 的寫入順序在實作 repository 時處理。
+- 退款與意圖的寫入順序為先寫退款、再更新意圖，已依此實作。
 
 ## 待核定
 

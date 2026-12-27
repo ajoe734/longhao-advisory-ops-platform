@@ -12,8 +12,8 @@ import { isDeepStrictEqual } from "node:util";
 const [origin, output] = process.argv.slice(2);
 const operator = "finance-operator";
 const base = "/api/v1/finance/reconciliation-items";
-const list = base + "?limit=30";
-const detail = '[aria-label="差異原始證據"]';
+const list = base + "?limit=30&state=open";
+const detail = '[aria-label="收款差異明細"]';
 
 async function read(path, actor) {
   const response = await fetch(origin + path, { redirect: "error", signal: AbortSignal.timeout(10000),
@@ -57,21 +57,22 @@ async function effects(admin, tenant) {
 export function readReconciliation(root, denied) {
   const all = selector => Array.from(root.querySelectorAll(selector));
   const text = node => node.textContent.trim();
-  const source = '[aria-label="差異原始證據"]';
+  const source = '[aria-label="收款差異明細"]';
+  const cells = row => Array.from(row.cells, text);
   return {
     heading: all("h2").map(text),
-    headers: all("th").map(text),
-    rows: all("tbody tr").map(row => Array.from(row.cells, text)),
+    headers: all("thead th").map(text),
+    rows: all("tbody tr").filter(row => !row.closest(source)).map(cells),
     buttons: all("button, [role=button]").map(node => [text(node), node.disabled]),
     inputs: all("input, select, textarea").map(node => [node.name, node.value]),
     forms: all("form").length,
     records: all("table, dl, " + source).length,
-    title: all(source + " > h3, " + source + " > p").map(text),
-    fields: all(source + " dt").map(dt => [text(dt), dt.nextElementSibling ? text(dt.nextElementSibling) : null]),
+    title: all(source + " > p").map(text),
+    fields: all(source + " tbody tr").map(cells),
     sha256: all(source + " code").map(text),
     alerts: all('[role="alert"]').map(text),
     deniedText: denied ? root.textContent : null,
-    hidden: all("th, td, h3, dt, dd, code, button, [role=alert]").filter(node =>
+    hidden: all("th, td, h2, p, code, button, select, [role=alert]").filter(node =>
       node.checkVisibility ? !node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) :
         node.closest("[hidden]")).length,
   };
@@ -79,26 +80,38 @@ export function readReconciliation(root, denied) {
 
 export function matchesReconciliation(view, items, source, problems) {
   const money = value => value.amount + " " + value.currency;
+  const type = { unmatched_settlement: "結算未配對" };
+  const state = { open: "待處理" };
+  const owner = { finance_operator: "財務作業員" };
   const alerts = problems.map(p => "操作失敗：" + p.code + "：" + p.detail + "（" + p.correlation_id + "）");
   const line = source?.statement_line;
+  const item = source?.item;
+  // This line has no payment yet, so only the bank column may carry facts.
+  if (source) assert.equal(source.original_payment, null);
   const expected = {
-    heading: ["PSP 與銀行差異"],
-    headers: items.length ? ["差異", "應收", "實收", "狀態", "明細"] : [],
-    rows: items.map(row => [row.difference_type, money(row.expected_amount), money(row.actual_amount),
-      row.state, "查看來源"]),
-    buttons: [["查詢", false], ["重新整理", false], ...items.map(() => ["查看來源", false])],
-    inputs: [["id", ""]], forms: 1, records: Number(items.length > 0) + (source ? 2 : 0),
-    title: source ? ["差異 " + source.item.id, "狀態 " + source.item.state + " · 覆核人 尚未覆核"] : [],
+    heading: ["收款對帳差異", ...item ? [type[item.difference_type] + " · " + state[item.state]] : []],
+    headers: [...items.length ? ["差異", "應收", "實收", "差額", "日期", "狀態", "負責人", "明細"] : [],
+      ...source ? ["項目", "契約應收", "金流交易", "銀行結算"] : []],
+    rows: items.map(row => [type[row.difference_type], money(row.expected_amount), money(row.actual_amount),
+      money(row.difference_amount), row.business_date, state[row.state], owner[row.owner_role], "查看來源"]),
+    buttons: [["重新整理", false], ...items.map(() => ["查看來源", false]), ...source ? [["查原交易", false]] : [],
+      ...alerts.length ? [["重查原交易", false]] : [], ["查詢", false]],
+    inputs: [["", ""], ["", "open"], ["id", ""]], forms: 1, records: Number(items.length > 0) + (source ? 2 : 0),
+    title: source ? ["差額 " + money(item.difference_amount) + "（系統計算） · 負責 " + owner[item.owner_role],
+      "差異 " + item.id + " · 第 " + item.version + " 版 · 覆核人 尚未覆核",
+      "會計科目與成本中心：無核定對照表，待設定。", "須由匯入人以外的財務覆核員決定。"] : [],
     fields: line ? [
-      ["PSP／批次", line.provider + " · " + line.batch_ref],
-      ["PSP 原交易", line.provider_transaction_ref],
-      ["銀行入帳", line.settlement_date + " · " + line.bank_line_ref],
-      ["清算總額／費用／淨額", [line.gross, line.fee, line.net].map(money).join(" ／ ")],
-      ["清算附件及 SHA-256", line.statement_asset_id + line.statement_sha256],
+      ["識別", "尚未連到應收", "查無原付款", line.provider + " · " + line.batch_ref + "金流編號 " +
+        line.provider_transaction_ref + line.bank_line_ref],
+      ["金額", "—未稅 — ／ 稅 —", "通知實收 " + money(item.actual_amount) + "已退款 —",
+        "總額 " + money(line.gross) + "費用 " + money(line.fee) + " ／ 淨額 " + money(line.net)],
+      ["時點與依據", "—", "尚未確認收款附件 —",
+        line.settlement_date + "附件 " + line.statement_asset_id + "SHA-256 " + line.statement_sha256],
     ] : [],
     sha256: line ? [line.statement_sha256] : [], alerts, hidden: 0,
-    deniedText: alerts.length ? "收款與對帳退款案件收入認列月結與匯出獎金調整原付款 ID查詢PSP 與銀行差異重新整理" +
-      alerts.join("") : null,
+    deniedText: alerts.length ? "收款與對帳退款案件收入認列月結與匯出支出與應付獎金調整收款對帳差異" +
+      "差異類型 全部未配對短溢收與費用第三人付款重複結算時差處理狀態 全部待處理查明中已轉其他流程已結案重新整理" +
+      alerts.join("") + "重查原交易原付款 ID查詢" : null,
   };
   return isDeepStrictEqual(view, expected);
 }

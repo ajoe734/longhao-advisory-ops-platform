@@ -1,0 +1,23 @@
+{
+  "event_id": "3bdd840a-f17f-50cd-be7d-91d35b30001a",
+  "event_type": "finance.budget_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M14",
+  "aggregate_type": "finance_budget",
+  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "finance.budget_changed:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "d8e45e3d37527f6174363c19991d173a6905a7998abf232e42f5f672a3f3c84d",
+  "payload": {
+    "action": "synthetic_action",
+    "status": "synthetic_status",
+    "simulation_only": true
+  }
+}

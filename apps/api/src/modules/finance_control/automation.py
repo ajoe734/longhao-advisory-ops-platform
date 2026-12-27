@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any, Protocol
 
 from .domain import ActorContext, FINANCE_CHECKER, FINANCE_OPERATOR, ForbiddenError, ValidationError, canonical_hash, new_id, require_uuid, utc_now
-from .repository import InMemoryRepository, StoreState
+from .repository import Repository, StoreState
 
 
 _DIFFERENCE_TYPES = {"unmatched_payment", "unmatched_settlement", "amount_mismatch", "duplicate", "fee_mismatch", "timing"}
@@ -40,6 +40,7 @@ class AutomationRun:
     suggestions: tuple[NarrationSuggestion, ...]
     created_at: datetime
     status: str = "untrusted_draft"
+    requested_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,7 @@ class ReconciliationNarrationService:
     authority to resolve, match or write off a reconciliation item.
     """
 
-    def __init__(self, repository: InMemoryRepository, assistant: NarrationAssistantPort, *, environment: str = "test") -> None:
+    def __init__(self, repository: Repository, assistant: NarrationAssistantPort, *, environment: str = "test") -> None:
         if environment == "production" and getattr(assistant, "is_fake", False):
             raise RuntimeError("fake M14 automation adapter is forbidden in production")
         self.repository = repository
@@ -138,13 +139,14 @@ class ReconciliationNarrationService:
             input_sha256=canonical_hash(cleaned),
             suggestions=suggestions,
             created_at=utc_now(),
+            requested_by=context.actor_id,
         )
 
         def save(state: StoreState) -> AutomationRun:
             state.automation_runs[(context.tenant_id, run.id)] = run
             return run
 
-        return self.repository.atomic(save)
+        return self.repository.for_tenant(context.tenant_id).atomic(save)
 
     def record_review(self, context: ActorContext, run_id: str, *, action: str, reason_code: str) -> AutomationReview:
         if context.principal_type != "staff" or context.roles.isdisjoint({FINANCE_OPERATOR, FINANCE_CHECKER}):
@@ -165,4 +167,4 @@ class ReconciliationNarrationService:
             state.automation_reviews[(context.tenant_id, review.id)] = review
             return review
 
-        return self.repository.atomic(save)
+        return self.repository.for_tenant(context.tenant_id).atomic(save)

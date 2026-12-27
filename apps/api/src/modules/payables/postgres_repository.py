@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -53,7 +54,15 @@ def _insert(db, table: str, **values) -> None:
 
 
 class PostgresRepository:
-    """The command bus may only run inside the authenticated service entry point."""
+    """The command bus may only run inside the authenticated service entry point.
+
+    ``events`` names the records one instance stores and the event each command must emit.
+    modules.finance.postgres_repository adds the records that follow an approved payable.
+    """
+
+    events = {AGGREGATE: EVENT}
+    tables = ("finance.payable", "finance.payable_history", "core.actor", "core.idempotency_record",
+              "core.audit_event", "core.outbox")
 
     def __init__(self, catalog: EventCatalog, config: PostgresConfig):
         if (type(config) is not PostgresConfig or not isinstance(config.dsn, str) or not config.dsn.strip()
@@ -61,6 +70,31 @@ class PostgresRepository:
             raise PlatformError(500, "PAYABLE_PERSISTENCE_INVALID")
         self.catalog = catalog
         self.config = config
+        # The transaction this thread already holds, so that what a command or a view reads belongs to it.
+        self._held: ContextVar[tuple[UUID, psycopg.Connection] | None] = ContextVar("m14_payables", default=None)
+
+    @contextmanager
+    def snapshot(self, tenant_id: UUID):
+        """Every read inside sees the same committed state."""
+        with self._reading(tenant_id) as db, self._holding(tenant_id, db):
+            yield
+
+    @contextmanager
+    def _holding(self, tenant: UUID, db):
+        token = self._held.set((tenant, db))
+        try:
+            yield
+        finally:
+            self._held.reset(token)
+
+    @contextmanager
+    def _reading(self, tenant: UUID):
+        held = self._held.get()
+        if held is not None and held[0] == tenant:
+            yield held[1]
+            return
+        with self._connection(tenant, write=False) as db:
+            yield db
 
     @contextmanager
     def _connection(self, tenant: UUID, *, write: bool):
@@ -69,7 +103,7 @@ class PostgresRepository:
         try:
             with psycopg.connect(self.config.dsn, connect_timeout=5) as db:
                 db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED" if write else
-                           "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY")
+                           "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 db.execute("SET LOCAL search_path = pg_catalog")
                 db.execute("SET LOCAL lock_timeout = '10s'")
                 if not db.execute("""
@@ -80,11 +114,9 @@ class PostgresRepository:
                 db.execute("SET LOCAL ROLE longhao_m14")
                 db.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
                 if not db.execute("""
-                    SELECT count(*) = 6 AND bool_and(relforcerowsecurity AND row_security_active(oid))
-                    FROM pg_class WHERE oid IN (
-                        'finance.payable'::regclass, 'finance.payable_history'::regclass, 'core.actor'::regclass,
-                        'core.idempotency_record'::regclass, 'core.audit_event'::regclass, 'core.outbox'::regclass)
-                """).fetchone()[0]:
+                    SELECT bool_and(relforcerowsecurity AND row_security_active(oid))
+                    FROM unnest(%s::text[]) AS t(name) JOIN pg_class ON oid = t.name::regclass
+                """, (list(self.tables),)).fetchone()[0]:
                     raise _unavailable()
                 try:
                     yield db
@@ -96,7 +128,7 @@ class PostgresRepository:
         except (psycopg.Error, OSError, ValueError):
             raise _unavailable() from None
 
-    def _state(self, db, tenant: UUID, uid: UUID) -> tuple[dict | None, int]:
+    def _state(self, db, tenant: UUID, kind: str, uid: UUID) -> tuple[dict | None, int]:
         row = db.execute("""
             SELECT p.version, p.created_by, p.purpose, h.status, h.voucher, h.acceptance, h.policy,
                    h.submitted_by, h.approved_by
@@ -128,12 +160,23 @@ class PostgresRepository:
         }
         return state, version
 
+    def _ids(self, db, tenant: UUID, kind: str) -> list[UUID]:
+        return [uid for (uid,) in db.execute(
+            "SELECT id FROM finance.payable WHERE tenant_id=%s ORDER BY created_at, id", (tenant,))]
+
     def aggregate(self, tenant_id: UUID, aggregate_type: str, aggregate_id: UUID) -> AggregateRecord | None:
-        if aggregate_type != AGGREGATE:
+        if aggregate_type not in self.events:
             return None
-        with self._connection(tenant_id, write=False) as db:
-            state, version = self._state(db, tenant_id, aggregate_id)
+        with self._reading(tenant_id) as db:
+            state, version = self._state(db, tenant_id, aggregate_type, aggregate_id)
         return AggregateRecord(tenant_id, aggregate_type, aggregate_id, version, state) if state else None
+
+    def rows(self, tenant_id: UUID, kind: str) -> list[AggregateRecord]:
+        if kind not in self.events:
+            return []
+        with self._reading(tenant_id) as db:
+            found = [(uid, *self._state(db, tenant_id, kind, uid)) for uid in self._ids(db, tenant_id, kind)]
+        return [AggregateRecord(tenant_id, kind, uid, version, state) for uid, state, version in found]
 
     def record_denial(self, command: Command, principal: Principal, code: str) -> None:
         # A denial must survive rollback of the command it blocked.
@@ -187,7 +230,8 @@ class PostgresRepository:
         _insert(db, "core.outbox", **envelope)
         return event_id
 
-    def _write_revision(self, db, tenant: UUID, uid: UUID, version: int, state: dict) -> None:
+    def _write_revision(self, db, command: Command, principal: Principal, version: int, state: dict) -> None:
+        tenant, uid = principal.tenant_id, command.aggregate_id
         voucher = state["voucher"]
         if version == 1:
             try:
@@ -217,6 +261,9 @@ class PostgresRepository:
             approved_by=UUID(state["approved_by"]) if state["approved_by"] else None,
         )
 
+    def _lock_scopes(self, kind: str, uid: UUID) -> list[tuple[str, ...]]:
+        return [("aggregate", kind, str(uid))]
+
     def execute(self, command: Command, principal: Principal, *, producer: str, handler: Handler) -> CommandResult:
         tenant = principal.tenant_id
         if type(command.expected_version) is not int or command.expected_version < 0:
@@ -230,7 +277,7 @@ class PostgresRepository:
             # in a fixed order, before reading either. A racing replay of the same key
             # must wait for the winner's commit instead of also running the handler.
             for scope in (("receipt", str(principal.actor_id), command.name, command.idempotency_key),
-                          ("aggregate", kind, str(uid))):
+                          *self._lock_scopes(kind, uid)):
                 db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                            (json.dumps(["payables", str(tenant), *scope]),))
             prior = db.execute("""
@@ -246,14 +293,15 @@ class PostgresRepository:
                 return CommandResult(UUID(locator["aggregate_id"]), locator["version"], locator["response"],
                                      (UUID(locator["event_id"]),), True)
 
-            state, current_version = self._state(db, tenant, uid)
+            state, current_version = self._state(db, tenant, kind, uid)
             if current_version != command.expected_version:
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION",
                                     f"Expected {command.expected_version}; current version is {current_version}.")
-            result = handler(state, command, principal)
+            with self._holding(tenant, db):
+                result = handler(state, command, principal)
             if not isinstance(result, HandlerResult) or result.classification not in AUDIT_CLASSIFICATIONS:
                 raise PlatformError(500, "INVALID_HANDLER_RESULT")
-            if len(result.events) != 1 or result.events[0].event_type != EVENT:
+            if len(result.events) != 1 or result.events[0].event_type != self.events.get(kind):
                 raise PlatformError(500, "PAYABLE_EVENT_INVALID")
             new_version = current_version + 1
             now = utc_now()
@@ -267,5 +315,5 @@ class PostgresRepository:
                 redacted_response=Jsonb({"aggregate_id": str(uid), "version": new_version,
                                          "event_id": str(event_id), "response": response}),
             )
-            self._write_revision(db, tenant, uid, new_version, dict(result.state))
+            self._write_revision(db, command, principal, new_version, dict(result.state))
             return CommandResult(uid, new_version, response, (event_id,))

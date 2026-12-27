@@ -34,6 +34,9 @@ _IDEMPOTENT_REPLAY_OPS = {
     "receive_refund_webhook",
     "create_accounting_export",
     "acknowledge_accounting_export",
+    "approve_period_close",
+    "request_period_correction",
+    "approve_period_correction",
     "create_evidence_export",
     "create_legal_hold",
     "release_legal_hold",
@@ -217,6 +220,23 @@ class M14Controller:
                 as_of=self._as_of(query.get("as_of")),
                 correlation_id=correlation_id,
             )
+        if operation_id == "get_period_close":
+            return service.get_period_close(context, path["close_key"], correlation_id=correlation_id)
+        if operation_id == "approve_period_close":
+            return service.approve_period_close(context, path["close_key"], body, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "list_period_corrections":
+            return service.list_period_corrections(
+                context,
+                state_filter=query.get("state"),
+                cursor=query.get("cursor"),
+                limit=self._limit(query.get("limit")),
+                as_of=self._as_of(query.get("as_of")),
+                correlation_id=correlation_id,
+            )
+        if operation_id == "request_period_correction":
+            return service.request_period_correction(context, body, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "approve_period_correction":
+            return service.approve_period_correction(context, path["correction_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_accounting_export":
             return service.get_accounting_export(context, path["export_id"], correlation_id=correlation_id)
         if operation_id == "acknowledge_accounting_export":
@@ -301,6 +321,11 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/finance/accounting-exports", "create_accounting_export"),
     ("GET", "/finance/accounting-exports", "list_accounting_exports"),
     ("GET", "/finance/period-closes", "list_period_closes"),
+    ("GET", "/finance/period-closes/{close_key}", "get_period_close"),
+    ("POST", "/finance/period-closes/{close_key}/approval", "approve_period_close"),
+    ("GET", "/finance/period-corrections", "list_period_corrections"),
+    ("POST", "/finance/period-corrections", "request_period_correction"),
+    ("POST", "/finance/period-corrections/{correction_id}/approval", "approve_period_correction"),
     ("GET", "/finance/accounting-exports/{export_id}", "get_accounting_export"),
     ("POST", "/finance/accounting-exports/{export_id}/acknowledgement", "acknowledge_accounting_export"),
     ("GET", "/audit/events", "list_audit_events"),
