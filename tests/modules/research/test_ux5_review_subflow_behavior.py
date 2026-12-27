@@ -657,6 +657,86 @@ def test_uc06_c_e02_gap_g8_not_adopt_ends_the_research_and_its_decision(platform
     assert not world.modules["M08"].repository.snapshot().publications
 
 
+def test_withdrawn_and_expired_decision_sources_close_workbench_and_artifact_reads_while_declined_stays_readable(platform):
+    """Withdrawn or expired decision sources must fail closed (404) on workbench and artifact reads."""
+    from modules.decision.source_authority import EventKey, SourceCondition
+
+    client, world = platform
+    decision = decision_handoff(client)
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+    v1 = upload(
+        client, path, workspace(client, path), "撤回前草稿",
+        instrument=decision["event"]["instrument"]["instrument_code"],
+    ).json()["versions"][0]
+    art = f"{path}/research-artifacts/{v1['artifact']['id']}"
+    assert workspace(client, path).status_code == 200
+    assert client.get(art, headers=auth("analyst")).status_code == 200
+    key = EventKey(
+        world.tenant_id, **decision["event"]["portfolio"],
+        event_id=decision["event"]["event_id"], event_version=decision["event"]["event_version"],
+    )
+    authority = world.service("M05", "delivery_decisions").intake.source_authority
+    authority.conditions[key] = SourceCondition(key, "withdrawn", 3, utc_now() - timedelta(minutes=1))
+    world.tick()
+    assert client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()["state"] == "source_withdrawn"
+    assert workspace(client, path).status_code == 404
+    assert workspace(client, path, actor="research-supervisor").status_code == 404
+    assert client.get(art, headers=auth("analyst")).status_code == 404
+
+
+def test_expired_decision_source_closes_reads_even_after_analyst_not_adopt(platform):
+    """Even when research was marked not adopted (case.status == 'rejected'), source_expired fails closed (404)."""
+    from modules.decision.source_authority import EventKey, SourceCondition
+
+    client, world = platform
+    decision = decision_handoff(client)
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+    v1 = upload(
+        client, path, workspace(client, path), "過期前草稿",
+        instrument=decision["event"]["instrument"]["instrument_code"],
+    ).json()["versions"][0]
+    art = f"{path}/research-artifacts/{v1['artifact']['id']}"
+    ended = step(client, path, "not-adopt", {"reason": "先標記不採用"})
+    assert ended.status_code == 201, ended.text
+    assert workspace(client, path).status_code == 200
+    key = EventKey(
+        world.tenant_id, **decision["event"]["portfolio"],
+        event_id=decision["event"]["event_id"], event_version=decision["event"]["event_version"],
+    )
+    authority = world.service("M05", "delivery_decisions").intake.source_authority
+    authority.conditions[key] = SourceCondition(key, "expired", 3, utc_now() - timedelta(minutes=1))
+    world.tick()
+    assert client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()["state"] == "source_expired"
+    assert workspace(client, path).status_code == 404
+    assert workspace(client, path, actor="research-supervisor").status_code == 404
+    assert client.get(art, headers=auth("analyst")).status_code == 404
+
+
+def test_declined_decision_remains_readable_as_closed_research_history(platform):
+    """Explicitly declined decision remains readable as closed history with artifact download intact."""
+    client, _world = platform
+    decision = decision_handoff(client)
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+    v1 = upload(
+        client, path, workspace(client, path), "不採用保留歷史草稿",
+        instrument=decision["event"]["instrument"]["instrument_code"],
+    ).json()["versions"][0]
+    art = f"{path}/research-artifacts/{v1['artifact']['id']}"
+    record = client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor"))
+    declined = client.post(
+        f"{API}/decision-cases/{decision['id']}/actions",
+        json={"action": "decline", "reason": "決策明確不採用"},
+        headers={**auth("research-supervisor"), "If-Match": record.headers["etag"], "Idempotency-Key": "uc06-declined-history"},
+    )
+    assert declined.status_code == 200, declined.text
+    history = workspace(client, path)
+    assert history.status_code == 200, history.text
+    assert history.json()["stage"] == "closed"
+    assert history.json()["closure"]["status"] == "not_adopted"
+    assert history.json()["closure"]["decision_state"] == "stopped"
+    assert client.get(art, headers=auth("analyst")).status_code == 200
+
+
 # ---------------------------------------------------------------------------
 # UC-06-A-E01: 現有依據不能支持本次方向，退回補充且舊確認不沿用
 # ---------------------------------------------------------------------------

@@ -163,8 +163,10 @@ class ResearchWorkbench:
             return Scope(case, candidate, decision, source, owner, self._origin(case))
         raw = port.get_case_for_review(tenant, case.id) if port is not None else None
         origin = self._origin(case)
-        if raw is None and origin and (origin.terminal or case.status == "rejected"):
-            license_scope = ""  # The decision ended. The research stays readable as history.
+        if origin and origin.terminal and origin.state != "declined":
+            raise self._not_found()
+        if raw is None and origin and origin.state == "declined":
+            license_scope = ""  # The decision was declined. The research stays readable as history.
         decision = self._decision(tenant, case, license_scope, raw)
         if decision is not None and decision["portfolio_kind"] == "member":
             raise self._not_found()
