@@ -507,7 +507,7 @@ BOOL_TRUE_CHECKS: frozenset[str] = frozenset((
     "uc21_return_focus_visible",
     "uc21_return_scroll_restored",
     "keyboard_after_query_return_ok",
-    "F01_user_focus", "F01_return_focus_scroll",
+    "F01_user_focus", "F01_return_focus_scroll", "F01_focus_during_loading",
     "F20_same_focus",
     "F20_dual_scroll_restored",
 ))
@@ -1135,6 +1135,8 @@ def _build_item_contracts(
             _rule("GET", r"^/api/v1/work-items$", (200,), role="service-agent"),
             _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), role="service-agent", bind_id_key="case_id"),
             _rule("GET", r"^/api/v1/work-items$", (200,), role="service-agent"),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), role="service-agent", bind_id_key="case_id"),
+            _rule("GET", r"^/api/v1/work-items$", (200,), role="service-agent"),
             _rule("GET", r"^/api/v1/service-cases/([^/]+)/responses$", (200,), role="service-agent-2", bind_id_key="support_case_id"),
             _rule("POST", r"^/api/v1/service-response-drafts/([^/]+)/approval$", (201,), role="service-agent-2",
                   bind_id_key="draft_id", if_match_from_id_key="draft_version",
@@ -1296,7 +1298,7 @@ def _build_item_contracts(
         "F21": {"finance-operator", "compliance-reviewer"},
     }
     screen_dom_checks: dict[str, tuple[str, ...]] = {
-        "F01": ("F01_visible", "F01_filter_preserved", "F01_return_focus_scroll", "F01_user_focus",
+        "F01": ("F01_visible", "F01_filter_preserved", "F01_return_focus_scroll", "F01_focus_during_loading", "F01_user_focus",
                 "F01_draft", "F01_returned", "F01_assigned"),
         "F02": ("F02_visible", "F02_quarantined", "F02_v1_digest", "F02_v2_digest",
                 "F02_v1_risk", "F02_v2_risk", "F02_v1_disclosure", "F02_v2_disclosure",

@@ -1847,6 +1847,22 @@ export async function closedPolicyScopes(ctx, board) {
   return closed;
 }
 
+// Run in the real page. Observe the loading commit before the worklist
+// response can replace it. Leave the request and origin guard untouched.
+export function observeReturnFocus(select) {
+  const doc = select.ownerDocument;
+  const state = { moved: false };
+  state.observer = new doc.defaultView.MutationObserver(() => {
+    const heading = doc.querySelector('#main .worklist-state[aria-busy="true"] h3');
+    if (heading?.textContent !== "正在載入我的工作" || !heading.getClientRects().length) return;
+    state.observer.disconnect();
+    select.focus();
+    state.moved = doc.activeElement === select;
+  });
+  state.observer.observe(doc.querySelector("#main"), { childList: true, subtree: true });
+  return state;
+}
+
 async function runScreen(ctx) {
   const { standard, upgrade, support, finance, model, private: priv, recovery, catalog, draft, conflict, material, audit, sales } = ctx.records;
   switch (ctx.item.id) {
@@ -1903,29 +1919,22 @@ async function runScreen(ctx) {
       same(ctx, "F01_return_focus_scroll", focusRestored, true, "dom");
       await textIncludes(ctx, "F01_visible", ctx.page.locator("#main"), "我的工作");
       await ctx.extra("return");
-      // Pause the real return request until focus moves, then continue
-      // through the session's normal origin guard without mocking the body.
-      await openBtn.click();
-      await backBtn.waitFor();
-      await waitNotLoading(ctx.page);
-      let release;
-      const wait = new Promise(resolve => { release = resolve; });
-      const rule = "**/api/v1/work-items*";
-      const delayed = async route => { await wait; await route.fallback(); };
+      const reopened = await observeJson(ctx, "/api/v1/service-cases/" + openedCaseId, () => openBtn.click());
+      assert.equal(reopened.version, caseVersion);
+      await ctx.page.locator(".ux-service-stack header").first().waitFor();
       const identity = ctx.page.locator(".identity select");
-      await ctx.page.route(rule, delayed);
+      const focus = await identity.evaluateHandle(observeReturnFocus);
       try {
-        await backBtn.click();
+        await observeJson(ctx, "/api/v1/work-items", () => backBtn.click());
         ctx.interact("click", "再次返回原工作清單");
-        await ctx.page.getByRole("heading", { name: "正在載入我的工作" }).waitFor();
-        await identity.focus();
+        await openBtn.waitFor();
+        same(ctx, "F01_focus_during_loading", await focus.evaluate(state => state.moved), true);
         ctx.interact("keyboard", "載入時主動移焦至身分選單");
+        same(ctx, "F01_user_focus", await identity.evaluate(el => document.activeElement === el), true);
       } finally {
-        release();
-        await ctx.page.unroute(rule, delayed);
+        await focus.evaluate(state => state.observer.disconnect());
+        await focus.dispose();
       }
-      await openBtn.waitFor();
-      same(ctx, "F01_user_focus", await identity.evaluate(el => document.activeElement === el), true);
       await ctx.extra("focus");
 
       // Workbench actions live in the linked M13 workspace. Use the
@@ -6158,6 +6167,7 @@ export async function dispatchItem(ctx) {
 export async function runRemainingItems(session) {
   for (const id of session.selectedIds) {
     await session.runItem(id, dispatchItem);
+    session.assertHealthy?.();
   }
 }
 
@@ -6223,7 +6233,10 @@ export async function runRemainingSession(args) {
   let browser;
   const uploadDir = mkdtempSync(join(tmpdir(), "ux4-rem-uploads-"));
   const runState = {};
-  let unhealthy = false;
+  let unhealthy;
+  const assertHealthy = () => {
+    if (unhealthy) throw new Error("browser unhealthy: " + unhealthy);
+  };
   let currentHttp = null;
   let currentExpectedHttp = null;
   const expectedKey = (method, path, status) => `${String(method).toUpperCase()} ${path} ${status}`;
@@ -6246,14 +6259,18 @@ export async function runRemainingSession(args) {
     });
     const attachOriginGuard = async targetContext => {
       await targetContext.route("**/*", async route => {
+        let stage = "origin";
         try {
           const url = new URL(route.request().url());
           assert.ok(url.origin === origin && !url.username && !url.password);
+          stage = "fetch";
           const response = await route.fetch({ maxRedirects: 0 });
+          stage = "status " + response.status();
           assert.ok(response.status() < 300 || response.status() >= 400);
+          stage = "fulfill";
           await route.fulfill({ response });
         } catch {
-          unhealthy = true;
+          unhealthy ??= "origin guard: " + stage;
           await route.abort().catch(() => {});
         }
       });
@@ -6276,8 +6293,8 @@ export async function runRemainingSession(args) {
     });
     assert.match(evidence.edge, /^\d+\.\d+\.\d+\.\d+$/);
     const attachPageListener = targetPage => {
-      targetPage.on("pageerror", () => { unhealthy = true; });
-      targetPage.on("crash", () => { unhealthy = true; });
+      targetPage.on("pageerror", () => { unhealthy ??= "pageerror"; });
+      targetPage.on("crash", () => { unhealthy ??= "crash"; });
       targetPage.on("response", response => {
         if (!currentHttp) return;
         try {
@@ -6319,7 +6336,11 @@ export async function runRemainingSession(args) {
     save();
 
     const captureScreenshot = async (filename, targetPage = page) => {
-      assert.ok(!unhealthy && new URL(targetPage.url()).origin === origin, "browser unhealthy or off-origin");
+      assertHealthy();
+      if (new URL(targetPage.url()).origin !== origin) {
+        unhealthy = "off-origin";
+        assertHealthy();
+      }
       const png = await targetPage.screenshot({
         mask: [
           targetPage.locator('input[type="password"], input[autocomplete="one-time-code"]'),
@@ -6515,9 +6536,11 @@ export async function runRemainingSession(args) {
       output,
       uploadDir,
       runItem,
+      assertHealthy,
     });
 
-    assert.ok(!unhealthy && !page.isClosed(), "browser page became unhealthy");
+    assertHealthy();
+    assert.ok(!page.isClosed(), "browser page closed");
     evidence.outcome = "finished";
   } catch (err) {
     evidence.outcome = "failed";
