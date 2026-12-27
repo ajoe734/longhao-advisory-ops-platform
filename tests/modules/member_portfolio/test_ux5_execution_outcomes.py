@@ -232,6 +232,8 @@ def test_business_requires_separate_reader_permission_and_never_reuses_reporting
     consent_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
     granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, purpose))
     assert granted.status == 200
+    # Bound the statement by actual post-consent reads, even on fast runners.
+    post_start = utc_now()
     # Re-pin target to the bumped authorization_record_id/version on the fake provider grant.
     updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
     comm_target = replace(p.grant.target, binding=updated_binding)
@@ -241,8 +243,8 @@ def test_business_requires_separate_reader_permission_and_never_reuses_reporting
     p.rows = pre_rows
     assert case.read(purpose=purpose).unavailable == "invalid_source"
     # Fresh facts occurring AFTER commercial consent was granted succeed without self-report.
-    post_start = utc_now()
-    post_end = post_start + timedelta(microseconds=500)
+    post_end = utc_now()
+    assert post_start < post_end <= utc_now()
     post_row = replace(
         p.original, target=comm_target, evidence_sha256="d" * 64, observed_at=post_end,
         fills=(replace(p.original.fills[0], executed_at=post_start),),

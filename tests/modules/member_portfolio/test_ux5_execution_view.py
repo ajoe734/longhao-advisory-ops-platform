@@ -111,14 +111,16 @@ def test_business_purpose_never_carries_self_report_and_cannot_reuse_service_gra
     consent_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
     granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, "internal_business_analysis"))
     assert granted.status == 200
+    # Bound the statement by actual post-consent reads, even on fast runners.
+    post_start = utc_now()
     updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
     target = replace(p.grant.target, binding=updated_binding)
     p.grant = replace(p.grant, target=target)
     p.rows = tuple(replace(r, target=target) for r in p.rows)
     # Pre-commercial facts cannot be pulled retroactively into commercial analysis.
     assert view_of(case, purpose="internal_business_analysis")["unavailable"] == "invalid_source"
-    post_start = utc_now()
-    post_end = post_start + timedelta(microseconds=500)
+    post_end = utc_now()
+    assert post_start < post_end <= utc_now()
     post_row = replace(
         p.original, target=target, evidence_sha256="d" * 64, observed_at=post_end,
         fills=(replace(p.original.fills[0], executed_at=post_start),),

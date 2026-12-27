@@ -1147,6 +1147,8 @@ def test_uc10_c_e02_a_service_only_consent_never_opens_commercial_analysis(case)
     consent_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
     granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, commercial))
     assert granted.status == 200
+    # Bound the statement by actual post-consent reads, even on fast runners.
+    post_start = utc_now()
     updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
     old_rows = provider.rows
     comm_target = replace(provider.grant.target, binding=updated_binding)
@@ -1155,8 +1157,8 @@ def test_uc10_c_e02_a_service_only_consent_never_opens_commercial_analysis(case)
     # Pre-commercial facts MUST be rejected (no retroactive commercial analysis).
     assert view()["unavailable"] == "invalid_source"
     # Fresh facts occurring AFTER commercial consent succeed without self-report.
-    post_start = utc_now()
-    post_end = post_start + timedelta(microseconds=500)
+    post_end = utc_now()
+    assert post_start < post_end <= utc_now()
     post_row = replace(
         old_rows[0], target=comm_target, evidence_sha256="d" * 64, observed_at=post_end,
         fills=(replace(old_rows[0].fills[0], executed_at=post_start),),
