@@ -1438,3 +1438,80 @@ def test_expired_retry_lease_after_preclaim_lock_requires_lookup(tmp_path, analy
     assert worker.run_once("successor").processed == 1
     assert bus.lookup.call_count == 2
     bus.publish.assert_called_once_with(event.envelope())
+
+
+@pytest.mark.parametrize("scenario", ["A", "B", "C", "D"])
+def test_preclaim_interleavings(tmp_path, analyst, monkeypatch, scenario):
+    path = SendJournal.provision(tmp_path / "journal.sqlite3")
+    world = _file_m08(path, lock_timeout_seconds=0.05)
+    _publish_one(world, analyst, f"preclaim-{scenario}")
+    repo, clock = world["repository"], world["clock"]
+    bus = Mock(spec=LocalEventBus)
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    bus.publish.return_value = LOOKUP_ACCEPTED
+    worker = OutboxPublisher(repo, bus, clock=clock)
+    (event,) = repo.snapshot().outbox.values()
+
+    if scenario in ("B", "C"):
+        with closing(_acquire_exclusive_lock(path)):
+            assert worker.run_once("first").retried == 1
+        clock.advance(10)
+    if scenario in ("A", "C"):
+        assert worker._lease("stalled", 1) == [(TENANT, event.event_id)]
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(repo.send_journal, "claim", Mock(side_effect=InterruptedError()))
+            with pytest.raises(InterruptedError):
+                worker.run_once("interrupted")
+    clock.advance(31)
+    if scenario != "B":
+        with closing(_acquire_exclusive_lock(path)):
+            assert worker.run_once("successor").retried == 1
+        clock.advance(10)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT count(*) FROM m08_started").fetchone() == (0,)
+    assert worker.run_once("recovered").processed == 1
+    assert bus.method_calls == [call.lookup(event.event_id), call.publish(event.envelope())]
+
+
+def test_preclaim_batch_lock_takeover(tmp_path, analyst, monkeypatch):
+    path = SendJournal.provision(tmp_path / "journal.sqlite3")
+    world = _file_m08(path, lock_timeout_seconds=0.05)
+    service, repo, clock = world["service"], world["repository"], world["clock"]
+    series = create_series(service, analyst, "preclaim-batch").data
+    set_audience_for_series(world, series["id"], default_candidates(1))
+    for version in range(1, 9):
+        report = str(uuid4())
+        created = service.create_recommendation_version(
+            analyst, series["id"], version_body(report), expected_version=version,
+            idempotency_key=f"preclaim-batch-{version}",
+        ).data
+        register_bundle_for(world, created["id"], report)
+        M08EventConsumer(service).consume(signature_event(report, str(uuid4())))
+    assert PublicationWorker(service).run_once("publish").processed == 8
+    bus = Mock(spec=LocalEventBus)
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    bus.publish.return_value = LOOKUP_ACCEPTED
+    worker = OutboxPublisher(repo, bus, clock=clock)
+    claim = repo.send_journal.claim
+    waiting = []
+
+    def delayed(event, *args, **kwargs):
+        # Model five seconds of lock contention per item on the fixed clock.
+        waiting.append(event.event_id)
+        clock.advance(5)
+        if len(waiting) == 6:
+            monkeypatch.setattr(repo.send_journal, "claim", claim)
+            assert OutboxPublisher(repo, bus, clock=clock).run_once("second").retried == 8
+        return claim(event, *args, **kwargs)
+
+    monkeypatch.setattr(repo.send_journal, "claim", delayed)
+    with closing(_acquire_exclusive_lock(path)):
+        assert worker.run_once("first").lease_lost == 3
+    clock.advance(600)
+    assert worker.run_once("unlocked").processed == 8
+    ids = {e.event_id for e in repo.snapshot().outbox.values()}
+    assert {c.args[0] for c in bus.lookup.call_args_list} == ids - set(waiting[:5])
+    assert bus.lookup.call_count == 3
+    assert {c.args[0]["event_id"] for c in bus.publish.call_args_list} == ids
+    assert bus.publish.call_count == 8

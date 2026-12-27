@@ -1337,3 +1337,26 @@ def test_pg16_f5_transient_lock_before_first_claim_recovers(pg):
     assert (second.processed, bus.publish.call_count, bus.lookup.call_count) == (1, 1, 0)
     (done,) = repo.snapshot().outbox.values()
     assert (done.status, done.attempt_count, done.last_error_code) == ("published", 1, None)
+
+
+def test_pg16_preclaim_takeover_then_lock(pg):
+    app = _app(pg.dsn)
+    _publish(pg.db, app)
+    journal = SendJournal(file=pg.send_journal_path, lock_timeout_seconds=0.05)
+    repo = _repository(pg.dsn, send_journal=journal)
+    bus = Mock(spec=LocalEventBus)
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    bus.publish.return_value = "accepted"
+    worker = OutboxPublisher(repo, bus, clock=app.clock)
+    (event,) = repo.snapshot().outbox.values()
+    assert worker._lease("stalled", 1) == [(event.tenant_id, event.event_id)]
+    app.clock.advance(31)
+    with closing(sqlite3.connect(pg.send_journal_path, isolation_level=None)) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        assert worker.run_once("successor").retried == 1
+        db.execute("ROLLBACK")
+        assert db.execute("SELECT count(*) FROM m08_started").fetchone() == (0,)
+    app.clock.advance(10)
+    assert OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("restart").processed == 1
+    bus.lookup.assert_called_once_with(event.event_id)
+    bus.publish.assert_called_once_with(event.envelope())
