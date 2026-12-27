@@ -8,6 +8,7 @@ from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 from modules.matching.domain import MatchingInputs
 from modules.matching.http import router_for
+from modules.matching.overdue_notice import OverdueNoticeProviderPort
 from modules.matching.service import MatchingService
 from modules.matching.service_impact import ContractLinkPort
 from modules.matching.work_items import MATCHING_SOURCE
@@ -44,6 +45,7 @@ class M03Host:
     bindings: CustomerBindings
     # Without it, contract impact stays unknown and no handling can be proposed.
     contract_links: ContractLinkPort | None = None
+    overdue_notice_provider: OverdueNoticeProviderPort | None = None
 
     def validate(self, runtime):
         from longhao_platform.app import SyntheticAuthenticator
@@ -64,6 +66,8 @@ class M03Host:
             raise RuntimeError("M03 host requires configured matching inputs")
         if self.contract_links is not None:
             _trusted(self.contract_links, "read")
+        if self.overdue_notice_provider is not None:
+            _trusted(self.overdue_notice_provider, "send", "lookup")
 
 
 def _context_resolver(runtime: Any, customer_for):
@@ -91,6 +95,7 @@ def _context_resolver(runtime: Any, customer_for):
 
 
 def _synthetic(runtime):
+    from modules.matching.overdue_notice import FakeOverdueNoticeProvider, OverdueNoticeWorker
     from modules.matching.synthetic import SyntheticContractLinks, SyntheticMatchingInputs
     from workers.tasks.kyc_suitability.consumer import M03EventConsumer
     from workers.tasks.kyc_suitability.tasks import DocumentScanWorker, DueDiligenceWorker
@@ -110,9 +115,14 @@ def _synthetic(runtime):
         repository, inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
         contract_links=SyntheticContractLinks(world),
     )
+    overdue_provider = FakeOverdueNoticeProvider()
+    overdue_worker = OverdueNoticeWorker(
+        repository, matching, overdue_provider, catalog=runtime.catalog, clock=lambda: matching.clock(),
+    )
     world.bind(
         MODULE_ID, repository, consumer=M03EventConsumer(repository), service=service,
         applications=applications, customers=customers, matching_inputs=inputs, matching=matching,
+        overdue_notice_provider=overdue_provider, overdue_notice_worker=overdue_worker,
     )
     scan = DocumentScanWorker(repository, FakeDocumentScanner())
     due_diligence = DueDiligenceWorker(repository, FakeExternalVerification())
@@ -126,21 +136,28 @@ def _synthetic(runtime):
         matching.refresh_tracked(subjects)
 
     world.add_worker("M03.portfolio_matching", refresh_matching)
-    return service, matching, lambda principal: world.customer_for(str(principal.actor_id))
+    world.add_worker("M03.overdue_notice_delivery", lambda: overdue_worker.run_once())
+    return service, matching, overdue_worker, lambda principal: world.customer_for(str(principal.actor_id))
 
 
 def register(runtime: Any) -> None:
+    from modules.matching.overdue_notice import OverdueNoticeWorker
+
     env = getattr(runtime.config, "environment", None)
     synthetic = getattr(runtime.config, "synthetic_providers", None)
     host = getattr(runtime, "m03_host", None)
     if synthetic is True and env in {"test", "development"} and host is None:
-        service, matching, customer_for = _synthetic(runtime)
+        service, matching, overdue_worker, customer_for = _synthetic(runtime)
     elif synthetic is False and env in {"test", "development", "production"} and type(host) is M03Host:
         host.validate(runtime)
         service = KycSuitabilityService(host.repository, host.applications, host.customers, environment=env)
         matching = MatchingService(
             host.repository, host.matching_inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
             contract_links=host.contract_links,
+        )
+        overdue_worker = (
+            OverdueNoticeWorker(host.repository, matching, host.overdue_notice_provider, catalog=runtime.catalog)
+            if host.overdue_notice_provider is not None else None
         )
         customer_for = host.bindings.customer_for
     else:
@@ -153,3 +170,4 @@ def register(runtime: Any) -> None:
     runtime.register_work_item_source(MATCHING_SOURCE)
     # Same service for the scheduler and UC04's server-side handoff recheck.
     runtime.m03_matching = matching
+    runtime.m03_overdue_notice_worker = overdue_worker

@@ -9,6 +9,7 @@ from typing import Callable, Protocol
 
 from longhao_platform.types import PlatformError
 from modules.matching.domain import Listing, Offer, Profile
+from modules.matching.overdue_notice import OverdueNotice
 from modules.matching.rules import Candidate, Decision
 from modules.matching.service import Handoff, Judgement, Run, Workspace
 
@@ -43,7 +44,7 @@ _COLLECTIONS = {
     "suitability_overrides": dict,
 }
 _RECORDS = {cls.__name__: cls for cls in (
-    *_COLLECTIONS.values(), FieldExtractionSuggestion, Run, Decision, Candidate, Listing, Offer, Profile, Handoff, Judgement,
+    *_COLLECTIONS.values(), FieldExtractionSuggestion, Run, Decision, Candidate, Listing, Offer, Profile, Handoff, Judgement, OverdueNotice,
 ) if cls is not dict}
 _ERRORS = {cls.__name__: cls for cls in (
     domain.DomainError, domain.ValidationError, domain.UnauthorizedError, domain.ForbiddenError,
@@ -57,11 +58,11 @@ _ERRORS = {cls.__name__: cls for cls in (
 _ADDED = {
     "SuitabilityAssessment": {
         "investment_horizon_months": None, "liquidity_need": None, "preferred_risk": None, "risk_tolerance": None,
-        "service_decisions": None,
+        "service_decisions": None, "kyc_refresh_at": None,
     },
     "Decision": {"profile": None},
     "Listing": {"min_horizon_months": None, "liquidity_needs": None},
-    "Workspace": {"judgements": []},
+    "Workspace": {"judgements": [], "overdue_notices": []},
 }
 
 
@@ -131,6 +132,7 @@ def _validate(tenant, name, key, row):
         _require(row.pending_handoff is None or row.pending_handoff in row.handoffs)
         _require(row.closed_handoffs.keys() <= row.handoffs.keys())
         _require(all(1 <= item.evaluation_version <= len(row.runs) for item in row.judgements))
+        _require(all(1 <= item.evaluation_version <= len(row.runs) for item in row.overdue_notices))
         for ref, handoff in row.handoffs.items():
             _require(ref == handoff.id and 1 <= handoff.run.version <= len(row.runs)
                      and row.runs[handoff.run.version - 1] == handoff.run

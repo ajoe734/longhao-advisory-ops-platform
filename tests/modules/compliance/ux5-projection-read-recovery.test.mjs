@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyReview, isReview, materialUrl } from "./ux5-usage-review-fixture.mjs";
+import { assessment } from "./ux5-policy-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -25,7 +26,7 @@ const material = {
   effective_revision: null, allowed_actions: ["decide_compliance_material"], uses: [], metrics_by_source: [],
 };
 const policy = {
-  ...revision, service_scope: scope, document: "contract", change_summary: "合成修訂",
+  ...revision, ...assessment, service_scope: scope, document: "contract", change_summary: "合成修訂",
   document_evidence: evidence(0), training_evidence: evidence(8), filing_receipt: null, decision: null,
 };
 const line = { service_scope: scope, document: "contract", company_status: "TBD", versions: [policy] };

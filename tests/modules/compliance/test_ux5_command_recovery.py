@@ -2,7 +2,7 @@
 from uuid import uuid4
 
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, draft, platform, problem, read, target, use, write,
+    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, draft, platform, policy_assessment, problem, read, target, use, write,
 )
 
 
@@ -83,7 +83,7 @@ def test_policy_same_board_version_does_not_identify_document_or_actor(platform)
     client, _ = platform
     selector = {"service_scope": "model_signal_subscription", "document": "contract"}
     proposal = {
-        **selector, "change_summary": "合成修訂", "applicability": "合成適用範圍", "system_impact": "合成影響",
+        **policy_assessment(), **selector, "change_summary": "合成修訂", "applicability": "合成適用範圍", "system_impact": "合成影響",
         "filing_note": "合成送件狀態", "document_asset_id": asset(client, "合成契約", REVIEWER)["asset_id"],
         "training_asset_id": asset(client, "合成訓練", REVIEWER)["asset_id"],
         "filing_receipt_asset_id": asset(client, "合成回執", REVIEWER)["asset_id"],
