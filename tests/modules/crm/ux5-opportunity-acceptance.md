@@ -327,3 +327,12 @@ python3 -m pytest -q --tb=short --rootdir=. "$probe"
 | operational_acceptance_sha、ux_v5_acceptance_report | 交審 SHA 由 PR #619 與 handoff 登錄。合併後尚待同版營運驗收及 UX v5 報告。VM 未跑 1440×900、PG、完整 CI 或外部供應商驗收。1440×900 命令沿用前節 hosted Chrome 流程。 |
 
 本輪修改位置為 `apps/api/src/modules/crm/{source_policy,service,ux_sources,synthetic_sources}.py`、`apps/admin/src/features/crm/{ScreeningDrawer.tsx,sourceLabels.ts}`、`apps/admin/tests/{opportunity_bridge.py,source-opportunity.test.mjs}`、`qa/test_ux_v5_opportunity.py`、`tests/modules/crm/{test_ux5_opportunity_flows.py,test_ux5_paid_renewal.py,ux5-opportunity-acceptance.md}`。合併 dev 的共用契約產物另見 77644153。
+
+### PR #619 退修 J1、J2（Claude，2026-12-27）
+
+相鄰候選 16cb759a、5b142ea7f4fc3a905f96e54c8476047ec0900cbe。Claude 的 test_probe2.py、test_probe3.py 已轉成 9fd28bfb6ce20e59a47e9e09898000162cd51462 的 HTTP 斷言。依 UC-11-F 2–3，先定位再修正。
+
+| 觸發 | 5b142ea7 實際路徑 | 修正邊界 |
+| --- | --- | --- |
+| J1 延續 H1，期末前 20 日先掃 S05，再收款，期初後一小時仍無下一期 | ux_sources._pending → SourceDecision.activation_due 只接受上次已付且原因為自動或已續，固定事件仍顯示 none。缺同意也漏評。新 ID 對照能交契約營運。相同原因又會略過付款更新。 | 原事件按 M14 付款與 M02 續期現況重評。無須新事件或銷售同意，不變時不重寫。正常不派案，未決與失敗交財會，已付未開通交契約營運，恢復後已續。 |
+| J2 帳單 24,000 只收 12,000，另筆失敗或無另筆 | synthetic_sources.renewal 讀到 paid 就回 settled，誤交契約營運。 | 保留未決優先、原服務期與帳單篩選。按 M14 同張帳單累收判斷，未收足交財會，保留失敗或部分付款原筆。M02 指定續期收據由 subscriptions.renewed_periods_paid 核對全額。 |
