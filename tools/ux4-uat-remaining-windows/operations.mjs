@@ -6166,9 +6166,61 @@ export async function dispatchItem(ctx) {
 
 export async function runRemainingItems(session) {
   for (const id of session.selectedIds) {
+    session.assertHealthy?.();
     await session.runItem(id, dispatchItem);
     session.assertHealthy?.();
   }
+}
+
+// All pages share a single guard. Keep the first failure even when aborting
+// pending requests triggers additional page errors. Never log URLs or bodies.
+export function browserGuard(origin) {
+  let failure;
+  let item;
+  const stop = category => {
+    const position = item
+      ? `${item.id} after ${item.ui_interactions.length} interactions, ${item.assertions.length} checks`
+      : "startup";
+    failure ??= new Error(`browser unhealthy: ${category} at ${position}`);
+  };
+  const assertHealthy = () => {
+    if (failure) throw failure;
+  };
+  return {
+    assertHealthy,
+    get failure() { return failure; },
+    track(active) { item = active; },
+    checkOrigin(url) {
+      if (new URL(url).origin !== origin) stop("off-origin");
+      assertHealthy();
+    },
+    watch(page) {
+      page.on("pageerror", err => {
+        const kind = ["AbortError", "TypeError", "ReferenceError", "RangeError"].includes(err?.name)
+          ? err.name : "other";
+        stop("pageerror " + kind);
+      });
+      page.on("crash", () => stop("crash"));
+    },
+    async route(route) {
+      let stage = "origin";
+      try {
+        assertHealthy();
+        const url = new URL(route.request().url());
+        assert.ok(url.origin === origin && !url.username && !url.password);
+        stage = "fetch";
+        const response = await route.fetch({ maxRedirects: 0 });
+        assertHealthy();
+        stage = "status " + response.status();
+        assert.ok(response.status() < 300 || response.status() >= 400);
+        stage = "fulfill";
+        await route.fulfill({ response });
+      } catch {
+        stop("origin guard: " + stage);
+        await route.abort().catch(() => {});
+      }
+    },
+  };
 }
 
 export async function runRemainingSession(args) {
@@ -6233,10 +6285,7 @@ export async function runRemainingSession(args) {
   let browser;
   const uploadDir = mkdtempSync(join(tmpdir(), "ux4-rem-uploads-"));
   const runState = {};
-  let unhealthy;
-  const assertHealthy = () => {
-    if (unhealthy) throw new Error("browser unhealthy: " + unhealthy);
-  };
+  const guard = browserGuard(origin);
   let currentHttp = null;
   let currentExpectedHttp = null;
   const expectedKey = (method, path, status) => `${String(method).toUpperCase()} ${path} ${status}`;
@@ -6258,22 +6307,7 @@ export async function runRemainingSession(args) {
       args: ["--no-proxy-server"],
     });
     const attachOriginGuard = async targetContext => {
-      await targetContext.route("**/*", async route => {
-        let stage = "origin";
-        try {
-          const url = new URL(route.request().url());
-          assert.ok(url.origin === origin && !url.username && !url.password);
-          stage = "fetch";
-          const response = await route.fetch({ maxRedirects: 0 });
-          stage = "status " + response.status();
-          assert.ok(response.status() < 300 || response.status() >= 400);
-          stage = "fulfill";
-          await route.fulfill({ response });
-        } catch {
-          unhealthy ??= "origin guard: " + stage;
-          await route.abort().catch(() => {});
-        }
-      });
+      await targetContext.route("**/*", guard.route);
       await targetContext.routeWebSocket("**/*", socket => socket.close());
     };
     const context = await browser.newContext({
@@ -6293,8 +6327,7 @@ export async function runRemainingSession(args) {
     });
     assert.match(evidence.edge, /^\d+\.\d+\.\d+\.\d+$/);
     const attachPageListener = targetPage => {
-      targetPage.on("pageerror", () => { unhealthy ??= "pageerror"; });
-      targetPage.on("crash", () => { unhealthy ??= "crash"; });
+      guard.watch(targetPage);
       targetPage.on("response", response => {
         if (!currentHttp) return;
         try {
@@ -6336,11 +6369,7 @@ export async function runRemainingSession(args) {
     save();
 
     const captureScreenshot = async (filename, targetPage = page) => {
-      assertHealthy();
-      if (new URL(targetPage.url()).origin !== origin) {
-        unhealthy = "off-origin";
-        assertHealthy();
-      }
+      guard.checkOrigin(targetPage.url());
       const png = await targetPage.screenshot({
         mask: [
           targetPage.locator('input[type="password"], input[autocomplete="one-time-code"]'),
@@ -6478,9 +6507,11 @@ export async function runRemainingSession(args) {
 
       currentHttp = item.http_responses;
       currentExpectedHttp = expectedHttp;
+      guard.track(item);
       console.log(`=== START ${id} ===`);
       try {
         await fn(ctx);
+        guard.assertHealthy();
         const finalized = finalizeItemOutcome(item, {
           explicitlyNotRun,
         });
@@ -6490,8 +6521,9 @@ export async function runRemainingSession(args) {
           }
           console.error(`=== FAILED ${id} (${item.defect_classification}): ${finalized.error} ===`);
         }
-      } catch (err) {
+      } catch (error) {
         item.status = "failed";
+        const err = guard.failure ?? error;
         const message = err instanceof Error ? err.message : String(err);
         item.first_failure_assertion = message;
         if (err instanceof ProductDefectError) {
@@ -6536,10 +6568,10 @@ export async function runRemainingSession(args) {
       output,
       uploadDir,
       runItem,
-      assertHealthy,
+      assertHealthy: guard.assertHealthy,
     });
 
-    assertHealthy();
+    guard.assertHealthy();
     assert.ok(!page.isClosed(), "browser page closed");
     evidence.outcome = "finished";
   } catch (err) {

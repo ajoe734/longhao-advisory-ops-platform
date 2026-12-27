@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  browserGuard,
   checkDraftIsolation,
   closedPolicyScopes,
   withF17Hold,
@@ -117,6 +119,47 @@ test("runRemainingItems dispatches each selected ID once to the harness", async 
     },
   });
   assert.deepEqual(calls, [...SCOPES.kpi]);
+});
+
+test("origin guard preserves the first safe diagnostic and blocks even same-item requests", async () => {
+  const origin = "http://127.0.0.1:8080";
+  for (const cause of ["origin", "fetch", "status 302", "fulfill", "pageerror", "crash", "off-origin"]) {
+    const guard = browserGuard(origin);
+    const page = new EventEmitter();
+    guard.watch(page);
+    guard.track({ id: "F01", ui_interactions: [{ target: "private" }], assertions: [{ actual: "private" }] });
+    const calls = [];
+    const route = {
+      request: () => ({ url: () => origin + "/private" }),
+      async fetch({ maxRedirects }) {
+        calls.push("fetch");
+        assert.equal(maxRedirects, 0);
+        return { status: () => 200 };
+      },
+      async fulfill() { calls.push("fulfill"); },
+      async abort() { calls.push("abort"); },
+    };
+    await guard.route(route);
+    guard.assertHealthy();
+    assert.deepEqual(calls, ["fetch", "fulfill"]);
+    if (cause === "pageerror") page.emit("pageerror", new TypeError("private"));
+    else if (cause === "crash") page.emit("crash");
+    else if (cause === "off-origin") assert.throws(() => guard.checkOrigin("about:blank"));
+    else {
+      const bad = { ...route };
+      if (cause === "origin") bad.request = () => ({ url: () => "https://example.invalid/private" });
+      else if (cause === "status 302") bad.fetch = async () => ({ status: () => 302 });
+      else bad[cause] = async () => { throw new Error("private"); };
+      await guard.route(bad);
+      assert.equal(calls.at(-1), "abort");
+    }
+    calls.length = 0;
+    page.emit("pageerror", { name: "private", message: "private" });
+    await guard.route(route);
+    assert.deepEqual(calls, ["abort"]);
+    assert.throws(guard.assertHealthy, new RegExp(cause + ".*F01 after 1 interactions, 1 checks"));
+    assert.doesNotMatch(guard.failure.message, /private/);
+  }
 });
 
 test("stop after the first unhealthy page instead of attributing its failure to later IDs", async () => {
