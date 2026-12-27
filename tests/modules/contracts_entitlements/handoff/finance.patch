@@ -46,12 +46,7 @@ diff --git a/apps/api/src/modules/finance_control/service.py b/apps/api/src/modu
 index 807b68dc..d0f8bbbd 100644
 --- a/apps/api/src/modules/finance_control/service.py
 +++ b/apps/api/src/modules/finance_control/service.py
-@@ -1,14 +1,17 @@
- from __future__ import annotations
-
--from longhao_platform.event_ordering import is_sequence_gap
--
- from dataclasses import dataclass
+@@ -6,9 +6,14 @@
  from datetime import date, datetime, timedelta
  from decimal import Decimal
 +from functools import cache
@@ -60,33 +55,19 @@ index 807b68dc..d0f8bbbd 100644
  import re
 
 +from longhao_platform.contracts import ROOT, EventCatalog
-+from longhao_platform.event_ordering import is_sequence_gap
 +from longhao_platform.types import PlatformError
++from .repository import RenewalInstructionNotice
 +
  from .domain import (
      AccountingExport,
      ActorContext,
-@@ -65,7 +68,7 @@ from .domain import (
-     wire_time,
- )
- from .ports import EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
--from .repository import ContractSnapshot, InMemoryRepository, StoreState
-+from .repository import ContractSnapshot, InMemoryRepository, RenewalInstructionNotice, StoreState
- from .traceability import (
-     journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
- )
-@@ -73,6 +76,7 @@ from .traceability import (
-
- _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
- _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
-+_RENEWAL_EVENT = "contract.renewal_instruction_recorded"
- _RECOGNITION_POLICY_VERSION = "service_period_straight_line_v1"
- _EXPORT_DESTINATION = "generic_erp_v1"
- _INVOICE_TYPES = {"service", "prepayment", "adjustment"}
-@@ -98,6 +102,11 @@ _PERIOD_CLOSE_STATES = {"blocked", "revenue_pending", "ready_for_export", "expor
+@@ -98,6 +103,14 @@ _PERIOD_CLOSE_STATES = {"blocked", "revenue_pending", "ready_for_export", "expor
  _CONTROL_ACTIONS = {"add_remediation_evidence", "request_closure", "approve_closure", "reject_closure", "reopen"}
 
 
++_RENEWAL_EVENT = "contract.renewal_instruction_recorded"
++
++
 +@cache
 +def _event_catalog() -> EventCatalog:
 +    return EventCatalog.load(ROOT / "events/registry.json")
@@ -95,7 +76,7 @@ index 807b68dc..d0f8bbbd 100644
  @dataclass(frozen=True)
  class ServiceResponse:
      data: dict[str, Any]
-@@ -2224,6 +2233,47 @@ class FinanceControlService:
+@@ -2224,6 +2237,47 @@ class FinanceControlService:
      def apply_contract_effective(self, envelope: dict[str, Any]) -> dict[str, Any]:
          return self._apply_event(envelope, "contract.effective", self._project_contract_effective)
 
@@ -143,7 +124,7 @@ index 807b68dc..d0f8bbbd 100644
      def apply_contract_terminated(self, envelope: dict[str, Any]) -> dict[str, Any]:
          return self._apply_event(envelope, "contract.terminated", self._project_contract_terminated)
 
-@@ -2259,6 +2309,11 @@ class FinanceControlService:
+@@ -2259,6 +2313,11 @@ class FinanceControlService:
 
          aggregate_id = str(envelope["aggregate_id"])
          sequence_no = int(envelope["sequence_no"])
@@ -155,7 +136,7 @@ index 807b68dc..d0f8bbbd 100644
 
          def mutate(state: StoreState) -> dict[str, Any]:
              key = (tenant_id, "M14", producer, event_id)
-@@ -2266,25 +2321,34 @@ class FinanceControlService:
+@@ -2266,24 +2325,33 @@ class FinanceControlService:
              if previous is not None:
                  if previous.payload_sha256 != payload_sha256:
                      raise ConflictError("inbox payload conflict for a previously applied event", code="inbox_payload_conflict")
@@ -196,7 +177,6 @@ index 807b68dc..d0f8bbbd 100644
 +            state.inbox[key] = receipt("applied", "applied")
              return {"status": "applied", "result_code": "applied"}
 
-         return self.repository.atomic(mutate)
 diff --git a/tests/modules/finance_control/test_m14_contract_worker_http.py b/tests/modules/finance_control/test_m14_contract_worker_http.py
 index fb4e6d81..1d3ad867 100644
 --- a/tests/modules/finance_control/test_m14_contract_worker_http.py
