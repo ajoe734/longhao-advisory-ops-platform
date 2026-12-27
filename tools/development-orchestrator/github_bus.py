@@ -986,8 +986,8 @@ def _merged_source(
     """Recheck a deleted PR link only after this bus has merged the reviewed head.
 
     Keep the original API rows unchanged. A same-SHA rollup is commit-wide, so it
-    cannot bind a run to a PR on its own. Require both the retained run URLs and
-    a single historical PR for this exact source repository and branch.
+    cannot bind a run to a PR on its own. Require both retained run URLs and
+    exclude reuse of this head or overlapping PRs on the source branch.
     """
     if (observation.get("state") != "MERGED" or task.get("status") != "integrating"
             or observation.get("workflowRunLookupFailed")):
@@ -1035,19 +1035,47 @@ def _merged_source(
                 return observation
 
         head = quote(f"{repo.split('/')[0]}:{branch}", safe="")
-        pages = gh_json(["api", f"repos/{repo}/pulls?state=all&head={head}&per_page=100", "--paginate", "--slurp"])
-        if not isinstance(pages, list) or len(pages) != 1 or not isinstance(pages[0], list) or len(pages[0]) != 1:
+        page_size = 100
+        path = f"repos/{repo}/pulls?state=all&head={head}&per_page={page_size}"
+        pages = gh_json(["api", path, "--paginate", "--slurp"])
+        if not isinstance(pages, list) or not pages:
             return observation
-        pr = pages[0][0]
-        created, merged = _parse_iso(pr["created_at"]), _parse_iso(pr["merged_at"])
-        started, updated = _parse_iso(run["created_at"]), _parse_iso(run["updated_at"])
-        if (type(pr["number"]) is not int or pr["number"] != number or pr["html_url"] != observation["url"]
-                or pr["state"] != "closed" or pr["draft"] is not False or pr["merge_commit_sha"] != merge
-                or pr["head"]["sha"] != sha or pr["head"]["ref"] != branch
-                or pr["base"]["ref"] != default_branch(config)
-                or not (pr["head"]["repo"]["full_name"] == repo == pr["base"]["repo"]["full_name"])
-                or None in (created, started, updated, merged) or not created <= started <= updated <= merged):
+        # A duplicate PR across pages can hide a missing row if the list shifted.
+        history = {}
+        for index, page in enumerate(pages):
+            if (not isinstance(page, list) or not 0 < len(page) <= page_size
+                    or (index < len(pages) - 1 and len(page) != page_size)):
+                return observation
+            for row in page:
+                key = row["number"]
+                if (type(key) is not int or key <= 0 or key in history
+                        or row["html_url"] != f"https://github.com/{repo}/pull/{key}"
+                        or row["state"] != "closed" or row["head"]["ref"] != branch
+                        or not (row["head"]["repo"]["full_name"] == repo == row["base"]["repo"]["full_name"])):
+                    return observation
+                history[key] = row
+
+        def timestamp(value: str) -> datetime:
+            # A date without a time zone cannot prove a strict ordering.
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                raise ValueError("Incomplete GitHub timestamp")
+            return parsed
+
+        pr = history.pop(number)
+        created, merged = timestamp(pr["created_at"]), timestamp(pr["merged_at"])
+        started, updated = timestamp(run["created_at"]), timestamp(run["updated_at"])
+        if (pr["html_url"] != observation["url"] or pr["draft"] is not False or pr["merge_commit_sha"] != merge
+                or pr["head"]["sha"] != sha or pr["base"]["ref"] != default_branch(config)
+                or not created < started < merged or not started <= updated <= merged):
             return observation
+        for earlier in history.values():
+            old_sha = earlier["head"]["sha"]
+            opened, closed = timestamp(earlier["created_at"]), timestamp(earlier["closed_at"])
+            if (not re.fullmatch(r"[0-9a-f]{40}", old_sha) or old_sha == sha
+                    or not opened <= closed < created
+                    or (earlier.get("merged_at") is not None and not opened <= timestamp(earlier["merged_at"]) <= closed)):
+                return observation
         return dict(observation, _verified_merged_source=_MergedRunSource(run, number))
     except (GitHubBusError, GitHubBusOffline, KeyError, AttributeError, TypeError, ValueError, OverflowError):
         # Preserve the normal unknown result on incomplete or unavailable evidence.
