@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -31,13 +33,28 @@ class TwoTenantAuthenticator(SyntheticAuthenticator):
         return super().authenticate(request)
 
 
+def earned_refund_window():
+    """Use four service weeks for synthetic earned refunds, even on the last day of a month.
+
+    Only the input period changes. Exercise the real recognition, approval and
+    commission handlers with the same payment, refund amount and current cutoff.
+    """
+    def window(now):
+        start = now.date()
+        return start.isoformat(), (start + timedelta(days=28)).isoformat()
+
+    return patch.object(synthetic_seed, "_month", window)
+
+
 @pytest.fixture(scope="module")
 def platform():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator())
     app = create_app(runtime)
     with TestClient(app) as client:
         demo = synthetic_seed.Seeder(client, existing_world(runtime))
-        yield demo, synthetic_seed.seed_app(app, runtime)
+        with earned_refund_window():
+            summary = synthetic_seed.seed_app(app, runtime)
+        yield demo, summary
 
 
 @pytest.fixture(scope="module")

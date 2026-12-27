@@ -52,7 +52,8 @@ def manual_workbench(records):
         customer["assignment_id"] = seed.assign_owner(s, customer["customer_id"], "sales")
         delivery = uat.fulfill_standard(s, customer)
         receipt, = s.call("delivery-operator", "GET", "/deliveries").body["items"]
-        month = seed.close_month(s, business)
+        with finance_qa.earned_refund_window():
+            month = seed.close_month(s, business)
         case = seed.service_case(s, customer, business, answer=True)
         finance = seed.finance_operations(s, customer, month, case)
         pub = s.call("service-agent", "GET", "/publications/" + receipt["publication_id"]).body

@@ -225,7 +225,22 @@ class BonusPlatform:
         return customer
 
     def recognize_month(self) -> tuple[str, str, str, str]:
-        period_start, period_end = seed._month(self.demo.now)
+        return self._recognize_period(*seed._month(self.demo.now))
+
+    def recognize_service_days(self, customer, days: int) -> tuple[str, str, str, str]:
+        """A 500 TWD earned reversal needs six days of this annual service, even at month-end."""
+        contract = self.demo.call("contract-operator", "GET", f"/contracts/{customer['contract_id']}").body
+        service, = [row for row in contract["services"] if row["contract_service_id"] == customer["contract_service_id"]]
+        start = datetime.fromisoformat(service["service_period_start"]).date()
+        service_end = datetime.fromisoformat(service["service_period_end"]).date()
+        end = start + timedelta(days=days)
+        result = self._recognize_period(start.isoformat(), end.isoformat())
+        row, = [r for r in self.m14_snapshot().revenue_recognitions.values() if r.run_id == result[2]]
+        assert (row.period_start, row.period_end) == (start, end)
+        assert row.untaxed_amount == Decimal("34285.71") * days // (service_end - start).days
+        return result
+
+    def _recognize_period(self, period_start: str, period_end: str) -> tuple[str, str, str, str]:
         cutoff_iso = seed.iso(datetime.now(timezone.utc) + timedelta(seconds=5))
         revenue_run = self.demo.call("finance-operator", "POST", "/finance/revenue-runs", {
             "period_start": period_start,
@@ -686,9 +701,24 @@ def test_uc15_d_e02_unknown_payout_keeps_unpaid_payable_blocks_second_payout_and
     assert env.m12_snapshot().payout_batches[(env.tenant_id, batch["id"])].ack_event_ids == (ack_event_id,)
 
 
+def test_uc15_d_e02_five_days_reject_excess_earned_reversals_without_submission(env: BonusPlatform):
+    customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+    _, _, run_id, _ = env.recognize_service_days(customer, 5)
+    before = env.m14_snapshot()
+    recognition, = [row for row in before.revenue_recognitions.values() if row.run_id == run_id]
+    assert recognition.untaxed_amount == Decimal("469")
+    provider = env.demo.service("M14", "refund_provider")
+    for requested in (500, int(recognition.untaxed_amount) + 1):
+        with pytest.raises(seed.SeedError, match="refund_allocation_exceeds_source") as error:
+            env.confirm_earned_refund(customer, recognition.id, requested)
+        assert "/finance/refunds/preview -> 409" in str(error.value)
+        assert env.m14_snapshot().refunds == before.refunds
+        assert not provider.submit_calls
+
+
 def test_uc15_d_e02_late_refund_after_paid_batch_creates_linked_adjustment_once_and_preserves_batch(env: BonusPlatform):
     customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
-    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_service_days(customer, 6)
     run, _ = env.create_and_approve_run(
         env.business["commission_policy_id"], period_start, period_end, cutoff_iso
     )
@@ -916,7 +946,7 @@ def test_uc15_d_e02_gap_g1_unknown_payout_has_no_explicit_unknown_state_or_origi
 )
 def test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batch_reference(env: BonusPlatform):
     customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
-    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_service_days(customer, 6)
     run, _ = env.create_and_approve_run(
         env.business["commission_policy_id"], period_start, period_end, cutoff_iso
     )
@@ -1636,7 +1666,9 @@ def test_uc15_g_e01_unresolved_rate_or_decay_mode_blocks_formal_run_while_preser
 
 def test_uc15_g_e03_new_policy_version_preserves_old_run_policy_snapshot_and_paid_amounts(env: BonusPlatform):
     customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
-    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+    # Four weeks give 2630 TWD. Both 10% and 15% trial pools split
+    # exactly at cents, isolating the policy-version check from rounding.
+    period_start, period_end, _rev_run, cutoff_iso = env.recognize_service_days(customer, 28)
 
     shared_code = f"trial-versioned-{uuid4().hex[:6]}"
     v1_draft, v1_etag = env.create_policy(
