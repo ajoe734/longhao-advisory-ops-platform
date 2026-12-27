@@ -24,11 +24,12 @@ GUARDED_OPERATIONS = frozenset({"create_report_version", "freeze_report_version"
 def hold_research(world: Any, command: Callable[[], Any]) -> Any:
     """Run a command that needs M06, M07 and the decision to stand still together.
 
-    One order for everyone: event relay, M08, M07, M06, then M05. The relay delivers into every module, M08
-    checks a package in M07 before it publishes, and M07 asks M06 and M05 before it signs. A command that
-    held M05 first and then asked M07 would wait for a signer that waits for it. A module's own read keeps
-    its writers out until it returns, and what the command commits inside it stays committed."""
-    for module in ("M06", "M07", "M08"):
+    One order for everyone: event relay, M13, M08, M07, M06, then M05. The relay delivers into every module,
+    M13 asks M08 what was published, M08 checks a package in M07 before it publishes, and M07 asks M06 and
+    M05 before it signs. A command that held M05 first and then asked M07 would wait for a signer that waits
+    for it. A module's own read keeps its writers out until it returns, and what the command commits inside
+    it stays committed."""
+    for module in ("M06", "M07", "M08", "M13"):
         if (bound := world.modules.get(module)) is not None:
             command = partial(bound.repository.read, lambda _state, inner=command: inner())
     with world._lock:

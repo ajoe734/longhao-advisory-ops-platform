@@ -333,14 +333,15 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
                             status_code=201)
 
     # S07.1 and S07.2 read one exact version, whichever case it came from.
+    # They ask M07, which asks the source again, so like M07's own routes they stay on the event loop.
     versions = APIRouter(prefix="/report-versions/{report_version_id}", tags=["M07"])
 
     @versions.get("/signing-package", operation_id="get_signing_package")
-    def get_signing_package(request: Request, report_version_id: str):
+    async def get_signing_package(request: Request, report_version_id: str):
         return signing.package(principal(request), _uuid(report_version_id))
 
     @versions.get("/signing-outcome", operation_id="get_signing_outcome")
-    def get_signing_outcome(request: Request, report_version_id: str):
+    async def get_signing_outcome(request: Request, report_version_id: str):
         return signing.outcome(principal(request), _uuid(report_version_id))
 
     both = APIRouter()

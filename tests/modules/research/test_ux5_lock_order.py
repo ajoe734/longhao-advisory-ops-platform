@@ -1,9 +1,9 @@
 """Lock order between M05 decisions, M06 reviews and M07 reports, and the race between ending and signing.
 
-M07 asks M05 and M06 again while it signs, M08 checks a package in M07, and the event relay delivers into all
-of them. Every path takes them in ``ORDER``. Requests go through the mounted routes. The locks are the
-repositories' own: a probe records which one is wanted while another is held, and its time limit only keeps a
-deadlock from hanging the test run.
+M07 asks M05 and M06 again while it signs, M08 checks a package in M07, M13 asks M08 what was published, and
+the event relay delivers into all of them. Every path takes them in ``ORDER``. Requests go through the mounted
+routes. The locks are the repositories' own: a probe records which one is wanted while another is held, and its
+time limit only keeps a deadlock from hanging the test run.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from tests.modules.research.test_ux5_adopt_source import adoption, headers as ad
 from tests.modules.research.test_ux5_review_subflow_behavior import _m05_decline_audits, _m06_not_adopt_audits
 
 WAIT = 5.0
-ORDER = ("relay", "M08", "M07", "M06", "M05")
+ORDER = ("relay", "M13", "M08", "M07", "M06", "M05")
 
 
 class Probe:
@@ -55,7 +55,7 @@ class Watch:
         self.waiting = {name: Event() for name in ORDER}
         self.wanted = lambda name, held: None
         owners = {"relay": world, "M05": world.service("M05", "delivery_decisions").repository,
-                  **{name: world.modules[name].repository for name in ("M08", "M07", "M06")}}
+                  **{name: world.modules[name].repository for name in ("M13", "M08", "M07", "M06")}}
         for name, owner in owners.items():
             owner._lock = Probe(owner._lock, name, self)
 
@@ -104,7 +104,7 @@ def test_decision_reads_do_not_block_the_signing_page(desk, single, member, sign
                 pass
 
     watch.wanted = wanted
-    # Its own event loop, so the two requests can run at the same time.
+    # Each client has its own event loop, so the two requests can run at the same time.
     other = TestClient(client.app)
     path = f"/decision-cases/{decision['id']}" if single else "/decision-cases"
 
