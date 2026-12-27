@@ -1,0 +1,34 @@
+# UX5-REFUND-DEV-5 原付款資格與退款提案
+
+接回 [UX5-REFUND](../../../../project/ux-v5-workpackets/UX5-REFUND.md) 的 UC-16。程式、相容欄位、遷移與測試在 [單一隔離差異](refund-lifecycle.patch) 內。依[重建與驗證紀錄](../../../../tests/modules/refund/ux5-refund-candidate.md)先在空目錄還原，以下路徑均相對於還原樹。現役 M02、M04、M14、契約、核心遷移和外部提供者均未切換。
+
+## 接回責任
+
+|接回者|位置及條件|
+|---|---|
+|M04 AML|保留 #636 的 `refund_payment_eligibility`。由 `aml_cft/reviews.payment_decision` 從每個 clearance 的案件沿已知父鏈走到底，確認同租戶、客戶、申辦且經過原付款案件。B 獲准不能蓋掉 A 的拒絕。循環、矛盾或無法判定的祖先不放行。|
+|M04 與資料治理|#639 的 `database/proposals/M04/003_review_origin.sql` 先在隔離庫驗證。由 `aml_cft/postgres_repository._Unit` 檢查強制 RLS，讀取最小父子投影，新增案件時在同交易寫關聯。舊資料不從最近一次核准猜親屬關係。正式升級前須逐案處理未能追溯的關聯。|
+|M14 LEDGER|在正式宿主按租戶綁定 repository 與可信中性資格埠。隔離樹 `longhao_platform/synthetic_projections.bind_refund_eligibility` 僅接合合成世界。未配置來源時禁止出款。套用 LEDGER 補充 schema 後再套本提案 `database/proposals/ux-v5/refund/lifecycle.sql`，再切換讀寫。|
+|M02 SUBSCRIPTION|由 `ContractsEntitlementsService.refund_timeline` 回傳指定契約的申請、生效、履約停止時間及其他有效契約數。財會無權透過這個介面讀取簽約原文。G2 未結負債仍由原卡接合。|
+|API 與後台|同步核對 `api/build_contracts.py` 及 `api/openapi.yaml` 的可選欄位，審查下列本機提議路由後才提升到共用目錄。UI-29、UX4-15 使用 `FinanceRefundScreen`。|
+|財務、法遵及金流提供者|核定版本、金額公式、條款、受款證明、拒付期限與裁決政策後才配置正式服務。外部回覆與支付皆須通過提供者契約測試。|
+
+## 授權與交易
+
+- `finance_control/service.py` 的 `approve_refund` 要求異人、申請與覆核證據、版本及原付款。僅主管決定可支撐有關聯的付款。財會保存中性識別、版本與證據，不將 AML 內文、案件 ID、限制理由或歷史 clearance 傳給畫面。版本 0 只代表取得原付款已驗證且無關聯的回覆。沒有版本的歷史核准需重新覆核。
+- `execute_refund` 只允許退款服務，先查原鍵，在實際提交前重驗付款、核准時的 clearance ID 與版本、到期時間、占用與受款證據。查詢失敗、資格不明、拒付或版本漂移均不得送出。原鍵已送但結果未知時只能查原單。僅保留提交標記且取得提供者明確未送出證明才可重試原鍵，空回覆與呼叫端自報均不足。
+- `refund_policies` 為可核決版本集合，預設空。試算顯示分配加總與服務日數，金額需通過原收款、發票行、幣別、認列與稅額檢查。合成版本僅用於驗流程，未核定日數基準、比例、捨入與正式爭議金額。畫面維持 TBD。
+- 退回與明確失敗都沿用 `POST /finance/refunds/preview` 及 `POST /finance/refunds`，傳 `revision_of` 和 `revision_version`。核對同製單人、同付款與前版後另建待覆核版本。保留舊案收據和歷史，重複修正同一版拒絕。原送核意圖查詢只讀，操作權限由詳情重查。
+- 預設只退原筆。本人替代方式只限明確失敗後，由製單人要求 `use_verified_return=true`。使用受信任宿主的 `verified_returns[(tenant, payment, failed_refund)]`，核對原客戶、政策、到期及證據，缺少或更動即拒絕。禁止草稿提供受款人或帳號。單一 `RefundProviderPort.submit` 增加可空證據參照，正式提供者須按原交易及證據解析同一受款人。此處未接真實帳戶。
+- 儲存層須保留一個交易內的版本檢查、稽核、冪等收據與相關 outbox。出款先提交原鍵保留標記，再於交易外呼叫提供者。測試用的程序內互斥不能保證跨主機恰一次。正式宿主須提供持久化版本互斥與通路同鍵冪等，崩潰後優先查原鍵。
+
+## 拒付介面提案
+
+既有簽驗付款通知的 `disputed` 可攜帶 UTC `reply_due_at`。付款、交易編號、金額、幣別與通知證據必須一致。一般 paid 或 failed 重送不得當作拒付裁決。已全退的原款收到拒付通知會隔離，未決拒付收到退款確認仍保留鎖定。
+
+|方法與路徑（/api/v1 下）|主體與請求|結果|
+|---|---|---|
+|GET /finance/disputes|同租戶 finance_operator 或 finance_checker|items 含 notice_id、payment_id、version、state、reply_due_at、notice_evidence_id、policy_version、can_reply、reply 及結果紀錄。|
+|POST /finance/disputes/{payment_id}|If-Match 與 Idempotency-Key 必填。notice_id、action 和 1 至 20 筆 evidence_asset_ids。reply 僅 finance_checker，pending、won、lost 僅 payment_adapter 服務身分。|核對本案及政策版本。reply 留下回覆證據，pending 保留未決，won 按已退餘額判斷原款，lost 保留出款鎖。無直接付款副作用。|
+
+`dispute_policy` 預設空。缺政策、缺期限、期限已過、沒有證據或越權不得記錄回覆。回覆表示保存已取得的回覆證據，未對外發送。拒付損失分錄、通路正式送達、主管逾期例外及外部裁決仍待具名權責方核定。歷史提案與實測差異見同卡驗證紀錄。
