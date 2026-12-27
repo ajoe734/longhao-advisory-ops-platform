@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import pytest
+
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso, onboard_customer, seed_business_configuration, seed_configuration
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
@@ -88,11 +90,27 @@ def test_g10_nobody_is_credited_with_a_colleagues_evidence(desk, monkeypatch):
     assert code(response) == (422, "evidence_insufficient")
 
 
-def test_g11_a_conversion_needs_a_real_transaction(desk, monkeypatch):
+@pytest.mark.parametrize("missing", [
+    ("application_id", "contract_service_id", "payment_id"),
+    ("application_id",), ("contract_service_id",), ("payment_id",),
+], ids=["all", "application", "contract-service", "payment"])
+def test_g11_a_conversion_needs_a_real_transaction(desk, monkeypatch, missing):
     deal, _business, path = followed(desk, monkeypatch)
-    invented = {**deal, "application_id": str(uuid4()), "contract_service_id": str(uuid4()), "payment_id": str(uuid4())}
-    response = decide(desk, claim(desk, "sales", invented, path), desk.ruling("approve", "sales"))
+    invented = {**deal, **{field: str(uuid4()) for field in missing}}
+    pending = claim(desk, "sales", invented, path)
+    before = desk.books()
+    response = decide(desk, pending, desk.ruling("approve", "sales"))
     assert code(response) == (409, "conversion_not_effective")
+    assert desk.books() == before
+
+
+def test_g11_matching_transaction_and_own_evidence_allow_approval(desk, monkeypatch):
+    deal, _business, path = followed(desk, monkeypatch)
+    pending = claim(desk, "sales", deal, path)
+    response = decide(desk, pending, desk.ruling("approve", "sales"))
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "approved"
+    assert response.json()["approved_salesperson_id"] == desk.actor("sales")
 
 
 def test_g26a_the_opportunity_keeps_its_pool_claim(desk):
