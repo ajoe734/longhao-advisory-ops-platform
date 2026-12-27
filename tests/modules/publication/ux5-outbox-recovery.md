@@ -365,3 +365,28 @@ git grep -nE 'workers.tasks.publication|publication_lookup' -- '*.py' '*.mjs'
 PG 使用 pgserver 的 PostgreSQL 16.2，正式 database/migrations 加上 M08/001_publication.sql 與 ux-v5/delivery/publication-persistence.sql 提案，無 migration 變動。上述 240 項內含 test_pg16_* 14、test_physical_send_journal* 8、名稱含 cross_process 的 5 項，計數有重疊。跨還原 DB、重建事件 ID 與多程序共用登記的合成發送次數斷言均通過。git diff --check 通過。
 
 以本次 release 的 control_plane.infra.review_source 對程式版唯讀預檢，代入本卡原 generation、分支、SHA 與角色，_source_independent 及 task_is_dispatch_eligible_for_agent 對 Claude 皆 True。候選區間署名為 Antigravity2、Codex2，未把 Claude 讀取紀錄視為實作。外部草稿無單獨作者簽名，原生資格判定限於可核對的 Git 與任務紀錄。額外舊測試仍待 Supervisor 協調單檔寫入範圍，未正式交審。保留 PR #655 同版獨審、CI 與合併。母卡 UX5-DELIVERY 的 UC-08-B、M09 還原、正式 broker 接線與全部外部驗收仍待完成。合成 provider 與 JSDOM 未涵蓋外部服務或實機。
+
+## PR #655 兩輪退修與最後一個查原替身
+
+共同基準 `a301d025fe2fdd580435f43d5635fa2fc9989b36`，本輪起點 `733c46d9a736f3f4490c8a7af9e2ee7dc02a83a6`，fetch 時 dev 為 `b6992408679d51a9e47a35047500277d441da1b7`。本機、遠端及 PR 起點一致。派工工作樹只有 Codex2 在寫入，既有 apps/admin/node_modules 連結未納入提交。本輪測試版 `704b9952e368108da59e72be82fd0ed8446c6920` 只改 tests/modules/recovery/test_unknown_originals.py。正式查原、LegendFlow、原斷言、資料表、API 與畫面均無變動。
+
+### Claude 獨審逐項核對
+
+下表整合前文的修前輸出與修後行為。第一輪針對 292bfb02，第二輪針對 fc09f01d。F5 和 R1 的交集是「解鎖時是否已有占用」，R1 的重現與修正邊界以第二輪 A–E 和 d08a4ff6 為準，取代初版用嘗試次數判斷的說明。
+
+| 項目 | 修前反例 | 修正位置與驗證結果 |
+| --- | --- | --- |
+| F1 | 查原拋 URLError 等例外，12 輪仍 leased 且擋住同批撤回 | tasks.py 的 _deliver 保留待查狀態，查詢例外計次。test_poison_lookup_exception_does_not_block_later_withdrawal 驗 5 次查詢後轉人工，原件只送一次，撤回成功。另驗 publish 例外與 BaseException 中斷。 |
+| F2 | 還原兩庫共用舊票或同 worker ID 接手，舊回覆可使兩方都送 | send_journal.py 的 reclaim_for_confirmed_resend 用票據 CAS，verify_send_ticket 與 _require_lease 核對當次租約與送出票據。雙庫、同 worker 與跨程序競爭各只送一次。 |
+| F3 | 逾時後刪 m08_started，舊版補列再送 | SendJournal.claim 要求已有占用時缺列即停止。test_deleted_started_claim_while_db_attempted_halts_as_contradiction 與 PG16 反例均驗矛盾死信，沒有補送。 |
+| F4 | G3 缺正式發布件，OPS 舊替身造成錯誤死信，S21.2 查無原件 | probe 的 _create_formal_publication_outbox_event、test_recovery_workers.py 的 publication 與治理 JSDOM 補合法事件、登記及信封。G3 保留 retry/publisher_unknown，人工查原及交接不重送。最後一個替身另見下節。 |
+| F5 | 首次 claim 前鎖定，解鎖後仍反覆查原至死信 | tasks.py 區分占用前錯誤，首次未接手查 0 送 1。RUNBOOK 說明寫入時無登記及首次上線舊件須先盤點，不能自動補送。 |
+| R1 A–E | 從未占用的事件在接手遇鎖後被誤判矛盾，批次 8 件中 3 件轉死信 | _lease、prepare 區分須查原與已占用，mark_claimed 在成功占用後才記錄。test_preclaim_interleavings A–D 解鎖後各先查 1，確認未送才送 1。test_preclaim_batch_lock_takeover 的 8 件各送 1，接手 3 件先查原。PG16 覆蓋 A。占用後遺失登記仍按 F3 停送。 |
+| R2 | 逾時後轉查詢不可用、信封不合或登記上鎖，案件從人工佇列消失 | sources.py 的 _integration_rows 保留原因。test_publication_stop_investigation 逐項核對 19 碼可列出、開啟與交接，明確拒收不新開案。_publication_lookup 與 worker 共用 receipt_matches。 |
+| R3 F | 在途仍可能受理卻回 confirmed_not_sent，兩個 worker 可各呼叫一次 | ports.py、RUNBOOK、publication-persistence-contract.md 均要求終局未送與 broker 按 event_id 持久去重。無法排除在途須回 unconfirmed。違約替身仍可呼叫兩次，正式 broker 尚未接線。 |
+
+### 查原替身與同類呼叫端
+
+專案 .venv 啟用後執行 `PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/recovery/test_unknown_originals.py`。733c46d9 加 --tb=short，exit 1，1 敗 3 過 0 略，原第 81 行預期 succeeded 卻得到 unknown。seed_unknown 的 publication 分支給出 accepted，沒有可供比對的原信封。704b9952 使用 `Mock(is_fake=True, envelopes={uid: event.envelope()})` 後 exit 0，9 過 0 略，2 個依賴棄用警告。新測試經正式 HTTP query_original，分別移除原件或改變 tenant_id、aggregate_id、aggregate_version、event_type。五例的案件與查詢皆維持 unknown，無 provider_ref，查 1 送 0。
+
+全庫搜尋 `git grep -n publication_lookup -- '*.py' '*.mjs'` 及直接 return、return_value、lambda 回 accepted 的替身。recovery 的 test_recovery_workers、probe_ux5_open_gaps、ux5-governance-queues 使用 LocalEventBus。test_unknown_originals 的併發回覆也共用 seed_unknown。publication 的 test_ux5_outbox_recovery、test_ux5_postgres_recovery 直接受理屬 publish 回覆，無佐證的查原只用於拒絕案例。LegendFlow 的 publication_lookup_failed 是快照錯誤碼。未發現其他把無原件的 accepted 當成 M08 查原成功的替身。tasks.py 仍只有首送及確認未送後換票兩處 publisher.publish。
