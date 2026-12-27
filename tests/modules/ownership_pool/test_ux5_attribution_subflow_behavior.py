@@ -29,7 +29,7 @@ from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_
 from longhao_platform.synthetic_world import existing_world
 from modules.crm.synthetic_sources import OFFERS, WINDOWS, synthetic_id
 from modules.customer_identity_application.ports import VerifiedIdentity
-from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
+from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, earned_refund_window, refund_body, send_callback
 from tests.modules.crm.termination import termination_request
 from tests.modules.ownership_pool.conftest import contract_effective_envelope
 
@@ -576,7 +576,8 @@ def test_c_e03_refund_and_termination_only_add_an_adjustment(desk):
     claim, path = claimed(desk, deal)
     decided = desk.done("M10", SUPERVISOR, path, desk.ruling("approve", deal["seller"]), claim.etag, events=[CHANGED, DECIDED])
     desk.assign(deal["customer_id"], deal["seller"])
-    closed, entries = desk.month_close(deal["business"])
+    with earned_refund_window():
+        closed, entries = desk.month_close(deal["business"])
     run = f"/commissions/runs/{closed['commission_run_id']}"
     totals, history = desk.read("commission-operator", run), desk.history(deal["customer_id"])
     later = datetime.now(timezone.utc) + timedelta(days=8)
