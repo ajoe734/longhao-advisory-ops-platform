@@ -1736,3 +1736,71 @@ PY
 | RESEARCH 0606ab5957c3b5bd863f676fbd3ca65fa142ca88 | 同上及 api/openapi.yaml | 336 操作、655 schemas、77 事件、610 正例、618 反例 | 244 + 14，13 過 |
 
 LEDGER 遠端 e28a71a2 仍有 §11.29 三檔衝突。908b7abb 與 0606ab59 彼此另有 api/build_contracts.py 和 config/rbac-matrix.csv 衝突，兩兩副本不能證明三方整合。請 Supervisor 協調兩卡先整合 generator 和 RBAC，再由本卡併入 dev 重建。未動其他工作樹。尚無新 PR 或候選。operational_acceptance_sha、ux_v5_acceptance_report 仍待同版合併後驗收。PG16、Windows、瀏覽器、完整 CI 與供應商未驗，政策待定同 §11.29。
+
+### 11.31 LEDGER #665 與 M02 續訂通知接合
+
+共同基準 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6，origin/dev 585325920c8e4d5ee404c2b9a28dc3a7c94e13b5。訂閱 61cc1b2e964b287f6bff00172f877a8a8bd915f5 → 125fc06056f48c2b955a3fd1cca4e9fca004848a，LEDGER 47f269f87b19efbbdc9067bf7fb76c2dd2c86e2d。只改 tests/modules/contracts_entitlements/handoff/ 交接檔，未動正式模組、畫面、migration 或其他工作樹。以下為 §11.29 環境。
+
+| 情境 | 依據與修改 | 結果與限制 |
+| --- | --- | --- |
+| 兩版 M14 的 import、授權交易入口不同 | finance.patch 保留各版原有 repository、辨識政策及 atomic 呼叫 | 舊補丁在 #665 合成 tree 的 service.py:1 退出 1，新版原分支及副本 git apply --check 均 0 |
+| 新收件匣寫入 | InboxReceipt 新增 aggregate_version，#665 的 _Unit._flush_messages 透過 _columns 與 _source_event 重複送入。僅 #665 合成版再套 ledger-inbox.diff，核對來源版本、保留來源欄位並拒絕更新變更版本 | 下方探針補充前退出 1，TypeError multiple values for keyword argument 'aggregate_version'。補後退出 0，1 insert、2 conflicts。替代 DB.execute，未連 PG。M14 仍須補 StoreState.renewal_notices 持久化與重啟讀回，_load_messages 只讀 outbox、inbox，未載入通知。不得直接部署補丁 |
+| CRM 與 F-E04 | 原分支 125fc060 用 §11.30 跨卡命令退出 1，3 過 2 敗，仍是 22/23 與 auto_renew。兩檔超出範圍 | 副本套三份 patch 後 consumer 4 過，原篩選漏掉已更名 F-E04，另以 f_e04 兩案皆過。M14 36 過，目錄 13 過，UC-04-D 並行增購續約與指定終止 1 過，各退出 0。初次把 M14 與 qa 一起跑，conftest 的 NOW 匯入衝突退出 2，改分開跑。再套 ledger-inbox.diff 後 M14 36 過，退出 0 |
+| operational_acceptance_sha、ux_v5_acceptance_report | #665、#656 仍開啟，後者顯示 DIRTY。待 Supervisor 協調責任卡接回及共用檔合併順序 | 未鎖候選，未驗同版 CI、PG16、Windows、1440×900 Chrome、外部供應商或合併版驗收。政策待定同 §11.29 |
+
+重跑用 §11.29 的 subscription_tests。原副本從 61cc1b2e 匯出後換入 125fc060 的補丁，以下可直接由後者重建。merge-tree 預期退出 1，兩處衝突依 §11.30 重建。
+
+```bash
+tree=$(git merge-tree --write-tree 125fc060 47f269f8 | head -1)
+dir=$(mktemp -d)
+git archive "$tree" | tar -x -C "$dir"
+cd "$dir"
+git apply --check tests/modules/contracts_entitlements/handoff/*.patch
+git apply tests/modules/contracts_entitlements/handoff/*.patch
+sed -i '/^<<<<<<< /,/^>>>>>>> /c\  "module_case_count": 246,' qa/test-catalog.json
+python3 api/build_contracts.py
+subscription_tests tests/modules/finance_control/test_m14_contract_worker_http.py
+subscription_tests qa/test_catalog_counts.py
+subscription_tests tests/modules/crm/test_crm_contract_worker_http.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k 'consumer or test_gap_f_e04'
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04
+subscription_tests tests/modules/ux5_subscription -k test_uc04_d_n01_parallel_addon
+# 此處先跑下方探針，再套用並重跑探針
+git apply tests/modules/contracts_entitlements/handoff/ledger-inbox.diff
+subscription_tests tests/modules/finance_control/test_m14_contract_worker_http.py
+```
+
+```bash
+PYTHONPATH=.:apps/api/src python3 - <<'PY'
+from modules.finance_control.postgres_repository import _Unit, StoreState, InboxReceipt
+from pathlib import Path
+import json
+e=json.loads(Path('events/examples/contract.renewal_instruction_recorded.v1.json').read_text())
+class Source:
+    def execute(self,query,args):
+        if not isinstance(query,str):
+            assert query.as_string().count('"aggregate_version"')==1
+            self.writes+=1
+            return
+        assert 'FROM core.outbox' in query
+        return [e]
+state=StoreState()
+state.inbox[e['tenant_id'],'M14','M02',e['event_id']]=InboxReceipt(
+    e['tenant_id'],'M14','M02',e['event_id'],e['event_type'],e['payload_sha256'],
+    e['aggregate_id'],e['sequence_no'],'applied','applied',None,e['aggregate_version'])
+from dataclasses import replace
+from modules.finance_control.domain import ConflictError
+db=Source()
+db.writes=0
+unit=_Unit(db,e['tenant_id'])
+unit._flush_messages(StoreState(),state)
+key=next(iter(state.inbox))
+changed=StoreState()
+changed.inbox[key]=replace(state.inbox[key],aggregate_version=e['aggregate_version']+1)
+for before in (StoreState(),state):
+    try: unit._flush_messages(before,changed)
+    except ConflictError as exc: assert exc.code=='source_event_mismatch'
+    else: raise AssertionError
+assert db.writes==1
+print("1 insert, 2 conflicts")
+PY
+```
