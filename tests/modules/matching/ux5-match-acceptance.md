@@ -2,7 +2,29 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
-## PR #613 本輪退修與交付範圍
+## PR #613 合併衝突與跨卡驗證
+
+看板因 `merge_conflict` 解除 `e20006f83d631a0bb765783bd495799dcc4ee43d` 的交審鎖。以 `codex/ux5-match` 一般合併 `origin/dev@2aa55ba752d3b5556ba1d18e12085ed6202bbf41`，檢查點為 `ad48c5040bd150b80826bc79299581fc06511353`。下文的原始修復、舊版重現與歷次結果保留供比對。最終候選及 PR 分支以交接紀錄為準。
+
+| 驗收項 | 依據與處理 | 本次驗證 | 限制 |
+|---|---|---|---|
+| 共用契約衝突 | `git merge-tree --write-tree e20006f8 2aa55ba7` 退出 1。由合併後的 `api/build_contracts.py` 重建 `openapi.yaml` 和 `schema-index.json`。合併 `config/rbac-matrix.csv` 的兩條 M03 通知權限與 M13 全部變更，`qa/test-catalog.json` 保留 UAT-M03-018 和 UAT-M13-016 至 020 | 比對共同基準 `8da16ff8`、雙親與合併版，`dev` 加本卡增量等於合併結果。321 操作與權限、627 schema、76 事件、321 fixtures、239 模組和 14 跨模組案例。兩個父版本與合併版的產生器一致性檢查皆退出 0 | 未改權限條件或新增正式政策 |
+| UC-03-A-4、A-E01 與 UX5-CATALOG C-3 | `_CatalogMatchingInputs.read` 在沒有到期重評批次時回傳原來源。`MatchingService.subscription_input` 仍讀到舊的可售模型，訂閱的 `_terms`、`guard_terms` 因而放行 | `ad48c504` 僅加交接包的測試，在 M05 停止新售且未發重評事件後，舊選配建單 201、建單後再停售送簽 202。預期分別為 409 `match_handoff_unavailable` 和 409 `subscription_terms_unavailable`。兩例失敗，退出 1 | 看板已交 UX5-CATALOG 修復，Supervisor 協調範圍。整合試驗 `213a4ff2` 的 8 項通過見交接包 `checks/match.txt`。補丁未合入 #613，不能據此通過跨卡驗收 |
+| P5 申辦進度 | `Subscriptions._check` 讀取原狀態 | S04.1 函式顯示 `passed`，S04.2 為 `pending`，承接 422 | 沿用 UX5-SUBSCRIPTION 分工 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 逐步差異與畫面欄位見下表 | 均未登錄 | 待合併後按 merge SHA 重驗，含停售接合與 Windows 1440×900 繁中兩畫面、權限及恢復證據 |
+
+本機紀錄目錄為 `$E/sync-e20006f83d63/`，`E` 與 `run_matching_suite` 定義見[實跑命令](#本輪實跑與重現命令)。`compare.py` 與 `compare.log` 逐項比對上述契約及案例。`paths.txt` 列出的 42 檔皆在本卡範圍。C-3 的重現只在臨時目錄載入測試，產品使用目前工作樹。
+
+```bash
+PACK="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.artifacts/ux5-handoff-1227-13"
+probe_dir=$(mktemp -d)
+mkdir -p "$probe_dir/qa"
+git show ad48c504:qa/test_ux_v5_subscriptions.py > "$probe_dir/qa/test_ux_v5_subscriptions.py"
+patch --batch --forward -d "$probe_dir" -p1 < "$PACK/catalog/probes.patch"
+run_matching_suite --import-mode=importlib --rootdir=. "$probe_dir/qa/test_ux_v5_subscriptions.py" -k test_catalog_pause
+```
+
+## PR #613 前輪退修與交付範圍
 
 接手分支 `antigravity/ux5-match` 的候選 `103edda250f7da65a978784f17a519ecac02f65e`。Claude 在前一版 `bc9d31a79fe8d7e425e22d23d7ed4e4e1657dfcd` 與這一版均確認 N1 漏擋，詳見本機 `.orchestrator/evidence/ux5-match-103edda250f7/review.md` 及同目錄 `enumerate.py`。普通合併 `dev@8da16ff86ff1bacd72d298b10f28f764b8e021fe` 得 `8d61c5beec5959e7a206c2dd5bdad175aa805516`。契約依兩方合併後的產生器重建，保留兩方全部測試編號。以下證據以實作版 `2d8c286d6ea3aa86b4035f0d094edc760206a631` 為準，候選完整 SHA 另見 PR 與看板。歷次結果保留供比較。
 
@@ -202,9 +224,9 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | A-1 必要條件 | 需修改（G1） | 已符合 | 期限與流動需求參與判斷，缺答案列待釐清。行為 `a_short_horizon_or_unmet_liquidity` |
 | A-2 偏好排序 | 缺（G2） | 已符合 | 只排序合資格組合。行為 `eligible_models_follow_the_stated_preference` |
 | A-3 檢視待釐清 | 需修改（G4、G5） | 已符合 | 抽屜顯示更新時點與期限，歷史評估保留當時的值。行為 `the_reviewer_sees_*` |
-| A-4 交會員選擇 | 已符合 | 已符合 | 未修改。既有 `a_e01`、[qa v4](../../../qa/test_ux_v4_matching.py) |
+| A-4 交會員選擇 | 已符合 | 需修改 | 會員自行選擇及版本檢查見 `a_e01`、[qa v4](../../../qa/test_ux_v4_matching.py)。未發重評事件的停售仍可使用舊選配，見 C-3 |
 | A-5 業務檢視 | 缺（G3） | 已符合 | 新增唯讀查詢與客戶頁區塊，不含任何原因。行為與畫面的 `sales_reads` |
-| A-E01 目錄暫停 | 已符合 | 已符合 | 未修改。行為 `a_e01` |
+| A-E01 目錄暫停 | 已符合 | 需修改 | `a_e01` 驗證 M03 來源已更新時排除暫停模型、保留另一模型並拒絕舊選配。M05 只停新售時另見 C-3 兩項失敗 |
 | A-E02 資料缺少 | 已符合 | 已符合 | 未修改。既有 qa v4，DEV-21 補 503 |
 | B-1 顯示無匹配與原因 | 需修改（G12） | 已符合 | 統計增加原因分布。行為 `the_statistics_explain` |
 | B-2 區分誤填與不符合 | 缺（G7、G8），按鈕停用 | 已符合 | 答案與要求並列，可保存六種判斷，更正要求交到客戶作業員。第二次更正受 M01 限制，見第 8 點。行為 `the_reviewer_sees_the_answer_next_to`、`a_requested_correction_reaches` |
@@ -245,7 +267,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | Profile 版本／評估時點 | 已符合 | 已符合。頁面列版本與評次，時點在抽屜與歷次評估 |
 | 風險承受／投資期限／流動需求 | 缺 | 已符合。客戶答案與核定風險分列，沒有回答時顯示尚未回答，不帶預設值 |
 | 市場及產品限制 | 缺 | **部分符合**。列出市場限制。產品限制沒有資料來源 |
-| 既有模型候選及目錄版 | 已符合 | 已符合。上架版在抽屜，暫停者列為已排除 |
+| 既有模型候選及目錄版 | 已符合 | 需修改。上架版在抽屜，M03 取得暫停狀態後會排除該模型。M05 停售未觸發重評時仍有 C-3 缺口 |
 | 合資格狀態與逐條原因 | 已符合 | 已符合。頁面列狀態，逐條原因在抽屜 |
 | 偏好排序依據 | 缺 | 已符合。列出客戶偏好，並註明只排序合資格組合、不代表勝率或收益 |
 | 目前有效服務與變更影響 | 需修改 | **部分符合**。有兩次評估後可查契約影響，首次評估不列目前服務 |
