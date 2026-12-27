@@ -51,10 +51,10 @@ class ActorContext:
     audit_grant_expires_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        require_uuid(self.tenant_id, "tenant_id")
-        require_uuid(self.actor_id, "actor_id")
+        object.__setattr__(self, "tenant_id", require_uuid(self.tenant_id, "tenant_id"))
+        object.__setattr__(self, "actor_id", require_uuid(self.actor_id, "actor_id"))
         if self.customer_id is not None:
-            require_uuid(self.customer_id, "customer_id")
+            object.__setattr__(self, "customer_id", require_uuid(self.customer_id, "customer_id"))
         if self.principal_type not in {"customer", "staff", "service"}:
             raise ValidationError("unsupported principal_type", field_name="principal_type")
 
@@ -390,6 +390,44 @@ class BusinessClearance:
             "decided_at": wire_time(self.decided_at),
             "expires_at": wire_time(self.valid_until),
             "policy_version": self.policy_version,
+        }
+
+
+@dataclass(frozen=True)
+class RefundPaymentEligibility:
+    """Neutral read-only M04 decision bound to one payment and trusted tenant.
+
+    Never exposes case IDs, screening details, risk levels, reason codes,
+    restriction scopes, release conditions, actor IDs, notes or filings.
+    """
+
+    tenant_id: str
+    original_payment_id: str
+    linkage: str  # "unlinked" | "linked" | "indeterminate"
+    status: str  # "not_linked" | "pending" | "approved" | "denied" | "expired" | "version_changed" | "indeterminate"
+    eligible: bool
+    clearance_id: str | None = None
+    clearance_version: int | None = None
+    decided_at: datetime | None = None
+    expires_at: datetime | None = None
+    checked_at: datetime = field(default_factory=utc_now)
+    version_changed: bool = False
+    policy_status: str = "TBD"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant_id,
+            "original_payment_id": self.original_payment_id,
+            "linkage": self.linkage,
+            "status": self.status,
+            "eligible": self.eligible,
+            "clearance_id": self.clearance_id,
+            "clearance_version": self.clearance_version,
+            "decided_at": wire_time(self.decided_at) if self.decided_at else None,
+            "expires_at": wire_time(self.expires_at) if self.expires_at else None,
+            "checked_at": wire_time(self.checked_at),
+            "version_changed": self.version_changed,
+            "policy_status": self.policy_status,
         }
 
 

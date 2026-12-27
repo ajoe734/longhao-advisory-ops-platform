@@ -47,6 +47,7 @@ from .ports import (
     ChannelSendPort,
     CommonReportGrant,
     EntitlementPort,
+    FakeChannelSendPort,
     HistoryAuthority,
     HistoryGrant,
     IntegrationKeyPort,
@@ -58,7 +59,7 @@ from .ports import (
     SendJournal,
     SendOutcome,
 )
-from .repository import PendingSend, Repository, Scope, StoreState
+from .repository import InMemoryRepository, PendingSend, Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -179,7 +180,9 @@ class LegendflowDeliveryService:
         self.report_access = report_access
         self.channel_proof = channel_proof
         self.channel_send = channel_send
-        self.send_journal = SendJournal()
+        # A synthetic platform has neither a persistent queue nor a persistent provider.
+        self.send_journal = SendJournal(synthetic=type(repository) is InMemoryRepository
+                                        and type(channel_send) is FakeChannelSendPort)
         self.integration_keys = integration_keys
         self._hmac_key = hmac_key
         self._clock = clock
@@ -281,7 +284,9 @@ class LegendflowDeliveryService:
                         detail = "原版本已撤回，請查閱撤回通知。"
                     elif projection and projection.state == "corrected":
                         detail = "原版本已更正，請查閱更正通知。"
-                    elif self._entitlement_denial(state, tenant, message.customer_id, message.entitlement_id, now):
+                    else:
+                        # A retained receipt is a fact even before the entitlement
+                        # event arrives. It never grants historical read access.
                         detail = "原交付紀錄仍保留，歷史版本須另核對閱讀權益。"
                     break
                 raise ForbiddenError(detail, code="report_access_not_entitled")
@@ -531,6 +536,7 @@ class LegendflowDeliveryService:
         # require a scoped, server-issued grant on every page, never a URL alone.
         grant = None
         adoption = None
+        covered = None
         if not self._has_role(context, {"service_agent", "delivery_operator"}):
             self._authorize_staff(context, {"sales", "delivery_supervisor"})
             if self.history_authority is None:
@@ -543,13 +549,18 @@ class LegendflowDeliveryService:
                     or (grant.tenant_id, grant.actor_id, grant.customer_id)
                     != (context.tenant_id, context.actor_id, customer_id)):
                 raise ForbiddenError("delivery history grant mismatch")
-            if grant.role == "sales":
-                if not customer_id:
-                    raise ForbiddenError("assigned customer required")
-                adoption = {(pub, version): status for pub, version, status in grant.publications
-                            if status in {"unknown", "adopted", "not_adopted"}}
-                if len(adoption) != len(grant.publications):
+            if grant.role == "sales" and not customer_id:
+                raise ForbiddenError("assigned customer required")
+            if grant.all_publications is True:
+                if grant.role != "delivery_supervisor" or grant.publications:
+                    raise ForbiddenError("ambiguous history scope")
+            else:
+                covered = {(pub, version): status for pub, version, status in grant.publications
+                           if status in {"unknown", "adopted", "not_adopted"}}
+                if len(covered) != len(grant.publications):
                     raise ForbiddenError("ambiguous adoption history")
+                if grant.role == "sales":
+                    adoption = covered
         if publication_id is not None:
             publication_id = require_uuid(publication_id, "publication_id")
         if customer_id is not None and grant is None:
@@ -561,6 +572,15 @@ class LegendflowDeliveryService:
         correlation_id = self._correlation(correlation_id)
         snapshot_at = as_of or self._clock()
 
+        def matches(item: Delivery) -> bool:
+            return (item.created_at <= snapshot_at
+                    and (not state_filter or item.status == state_filter)
+                    and (check_delivery_id is None or item.id == check_delivery_id)
+                    and (covered is None or (item.publication_id, item.rendered_asset_id) in covered)
+                    and (adoption is None or not item.is_notice)
+                    and (publication_id is None or item.publication_id == publication_id)
+                    and (customer_id is None or item.customer_id == customer_id))
+
         scope = Scope(context.tenant_id, area="staff_list")
         checked = None
         if check_delivery_id is not None:
@@ -569,7 +589,7 @@ class LegendflowDeliveryService:
             checked = self.repository.read(
                 lambda state: state.deliveries.get((context.tenant_id, check_delivery_id)), scope=scope,
             )
-            if checked and not checked.is_notice:
+            if checked and not checked.is_notice and matches(checked):
                 # Check the original link without issuing a member's download ticket.
                 link_status = self._check_original_link(checked)
 
@@ -585,13 +605,7 @@ class LegendflowDeliveryService:
                 (
                     item for (tenant, _), item in state.deliveries.items()
                     if tenant == context.tenant_id
-                    and item.created_at <= snapshot_at
-                    and (not state_filter or item.status == state_filter)
-                    and (check_delivery_id is None or item.id == check_delivery_id)
-                    and (adoption is None or (not item.is_notice
-                         and (item.publication_id, item.rendered_asset_id) in adoption))
-                    and (publication_id is None or item.publication_id == publication_id)
-                    and (customer_id is None or item.customer_id == customer_id)
+                    and matches(item)
                     and (not cursor or order(item) > (order(previous) if previous else (True, cursor)))
                 ),
                 key=order,
@@ -602,7 +616,8 @@ class LegendflowDeliveryService:
                 actions = self._delivery_actions(state, message, context)
                 item = message.to_api(actions)
                 if adoption is not None:
-                    item.update(allowed_actions=[], provider_message_ref=None, last_entitlement_decision_id=None,
+                    item.update(allowed_actions=[], report_version_id=message.rendered_asset_id,
+                                provider_message_ref=None, last_entitlement_decision_id=None,
                                 last_error_code=None, adoption_status=adoption[message.publication_id, message.rendered_asset_id])
                     items[message.id] = item
                     continue
@@ -794,12 +809,23 @@ class LegendflowDeliveryService:
             default_status=202, before_idempotency_check=check_and_burn_nonce, area="webhook",
         )
 
+    @staticmethod
+    def _valid_outcome(result: SendOutcome, key: str, known_reference: str | None = None) -> bool:
+        if (not isinstance(result, SendOutcome) or result.outcome not in ("accepted", "rejected", "timeout", "unknown")
+                or result.idempotency_key not in (None, key) or result.error_code == "provider_send_timeout"):
+            return False
+        reference = result.provider_message_id
+        if reference is None:
+            return result.outcome != "accepted" or bool(known_reference)
+        return isinstance(reference, str) and bool(reference.strip()) and len(reference) <= 200
+
     def _lookup(self, tenant: str, message_id: str, channel: str, key: str, known_reference: str | None,
                 *, sent_timeout: bool = False) -> SendOutcome:
+        journal_available = self.send_journal.before_lookup(tenant, message_id, key)
         result = self.channel_send.lookup(channel, key)
-        if (not isinstance(result, SendOutcome) or result.outcome not in {"accepted", "rejected", "timeout", "unknown"}
-                or result.idempotency_key not in (None, key)
-                or result.error_code == "provider_send_timeout"  # reserved for local send evidence
+        if not journal_available:
+            return SendOutcome("unknown", error_code="send_journal_unavailable")
+        if (not self._valid_outcome(result, key, known_reference)
                 or (result.provider_message_id and not known_reference and not result.idempotency_key
                     and not (sent_timeout and result.outcome == "accepted"))
                 or not self.send_journal.agrees(tenant, message_id, key, result)):
@@ -1409,17 +1435,15 @@ class LegendflowDeliveryService:
                 sent = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
             except (DependencyUnavailableError, TimeoutError, ConnectionError):
                 sent = SendOutcome("unknown", error_code="provider_send_unavailable")
-            if (not isinstance(sent, SendOutcome) or sent.outcome not in ("accepted", "rejected", "timeout", "unknown")
-                    or sent.idempotency_key not in (None, prep.idempotency_key)
-                    or sent.error_code == "provider_send_timeout"):
+            if isinstance(sent, SendOutcome) and sent.outcome == "accepted":
+                # Even malformed acceptance or a failed commit must veto resend.
+                # Bind a reference only after validation and a successful commit.
+                self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, None)
+            if not self._valid_outcome(sent, prep.idempotency_key):
                 sent = SendOutcome("unknown", error_code="provider_send_mismatch")
             reference = sent.provider_message_id
             send_finished = self._clock()
             awaiting_lookup = sent.outcome in {"timeout", "unknown"}
-            if sent.outcome == "accepted":
-                # Even a failed outbox commit must veto re-sending. Until the
-                # reference commits, a keyed lookup can supply the final one.
-                self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, None)
             # Keep the lease and intent. A crash during the next round trip
             # must not lose a provider reference already returned by send().
             outcome = self.repository.atomic(
@@ -1846,9 +1870,9 @@ class LegendflowDeliveryService:
             self._queue_job(state, notice, now)
             self._emit_status_changed(state, notice, correlation_id=correlation_id, causation_id=event_id, now=now)
 
-    @staticmethod
-    def _queue_job(state: StoreState, message: Delivery, now: datetime) -> None:
+    def _queue_job(self, state: StoreState, message: Delivery, now: datetime) -> None:
         tenant = message.tenant_id
+        self.send_journal.reserve(tenant, message.id, message.provider_idempotency_key)
         job = DispatchJob(id=new_id(), tenant_id=tenant, version=1, created_at=now, updated_at=now,
                           message_id=message.id, status="pending")
         state.jobs[tenant, job.id] = job

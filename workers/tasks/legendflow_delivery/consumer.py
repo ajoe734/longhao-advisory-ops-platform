@@ -130,7 +130,13 @@ class M09EventConsumer:
             self._finalize(state, envelope, key, result_code)
             return ConsumeResult("applied", result_code)
 
-        return self.repository.atomic(transaction, scope=scope)
+        try:
+            return self.repository.atomic(transaction, scope=scope)
+        except DependencyUnavailableError as exc:
+            # Roll back the full projection, jobs and inbox before retrying.
+            if exc.code != "send_journal_unavailable":
+                raise
+            return ConsumeResult("retry", exc.code)
 
     def _decide(self, state: StoreState, envelope: dict[str, Any], key: tuple[str, str, str, str]) -> tuple[str, str | None]:
         existing = state.inbox.get(key)

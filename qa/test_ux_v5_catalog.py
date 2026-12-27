@@ -465,3 +465,155 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     assert matching_snapshot(world, first) == after
     assert matching_snapshot(world, second) == unaffected
     assert not world.failures
+
+
+def copy_for_approval(a, record, number):
+    draft = a.call(STAFF[0], "POST", f"{BASE}/{record['id']}/description-revisions", version=record["version"], json={
+        "client_description": {"version": f"copy-v{number}", "risk_disclosure_version": record["risk_disclosure_version"],
+                               "text": f"合成說明修字第 {number} 版"},
+        "reason_code": "copy", "evidence_ref": "synthetic://copy"})
+    assert draft.status_code == 201, draft.text
+    pending = a.advance(draft.json(), STEPS[:2])
+    assert pending["change_classification"] == "description_correction"
+    return pending
+
+
+def stop_advice(a, record):
+    return pause(a, record, existing_services="stop_new_advice", follow_up_owner="合成主管",
+                 contract_basis_ref="synthetic://basis", notification_plan_ref="synthetic://notice")
+
+
+def verify_active(a, pending, *refs):
+    return a.review(pending, *STEPS[2], service_impact_sha256=a.impact(pending)["preview_sha256"],
+                    resume_scope={"new_subscriptions": "resume", "existing_services": "resume_verified",
+                                  "replay_stale_signals": False}, resumed_service_refs=list(refs))
+
+
+@pytest.mark.parametrize("first, bad", [(1, 2), (2, 1)])
+def test_quarantine_blocks_copy_until_corrected_source_is_reviewed(assembled, first, bad):
+    a = assembled
+    other = a.advance(a.receive(model=OTHER_MODEL))
+    paused = stop_advice(a, a.advance(a.receive(first)))
+    body = catalog_snapshot(str(uuid4()), source_version=bad)
+    del body["display_rights"]
+    rejected = signed_ingest(a.http, body, uuid4().hex)
+    assert rejected.status_code == 202 and "missing_display_rights" in rejected.json()["integrity_codes"]
+    risk = a.call(STAFF[1], "POST", f"{BASE}/{paused['id']}/resume-risk-confirmations", version=paused["version"],
+                  json={**binding(paused), "pause_review_id": paused["reviews"][-1]["id"],
+                        "reason_code": "risk", "evidence_ref": "synthetic://risk"})
+    assert (risk.status_code, risk.json()["code"]) == (409, "catalog_snapshot_quarantined")
+    pending = copy_for_approval(a, paused, 2)
+    before = a.repository.snapshot()
+    attempt = a.review(pending, *STEPS[2], service_impact_sha256=a.impact(pending)["preview_sha256"])
+    if attempt.status_code == 200:  # Exercise the original exposure through the receipt, too.
+        a.accept(attempt.json())
+    assert (attempt.status_code, attempt.json().get("code"), a.public()) == (
+        409, "catalog_snapshot_quarantined", {OTHER_MODEL: 1})
+    explicit = verify_active(a, pending, SERVICE)
+    assert (explicit.status_code, explicit.json()["code"]) == (409, "catalog_snapshot_quarantined")
+    check = a.call(STAFF[0], "POST", f"{BASE}/{pending['id']}/sync-checks", version=pending["version"], json={})
+    assert (check.status_code, check.json()["code"]) == (409, "catalog_sync_not_applicable")
+    assert a.repository.snapshot() == before  # includes reviews, versions, idempotency, audit and outbox
+    ready = a.bound(paused, "resume-readiness").json()
+    recovery = next(c for c in ready["conditions"] if c["condition"] == "source_recovery")
+    assert recovery["reason"] == "latest_source_quarantined"
+    assert recovery["source"]["record_id"] == rejected.json()["id"]
+    staff = a.call(STAFF[2], "GET", f"{BASE}/{pending['id']}").json()
+    assert staff["source_change"]["record_id"] == rejected.json()["id"]
+    assert set(staff["allowed_actions"]) == {"request_changes", "pause"}
+    assert not a.events("portfolio.catalog_resumed")
+
+    # Even unchanged risk and text require review of the repaired source, not the old copy.
+    repaired = a.receive(3)
+    assert repaired["listing_state"] == "pending_product"
+    outdated = a.review(pending, *STEPS[2])
+    assert (outdated.status_code, outdated.json()["code"]) == (409, "catalog_source_changed")
+    current = a.advance(repaired, STEPS[:2])
+    invalid = verify_active(a, current, SERVICE, ENDED)
+    assert (invalid.status_code, invalid.json()["code"]) == (409, "catalog_resume_scope_invalid")
+    approved = verify_active(a, current, SERVICE)
+    assert approved.status_code == 200, approved.text
+    listing = approved.json()
+    before = a.repository.snapshot()
+    unknown = a.call(STAFF[0], "POST", f"{BASE}/{listing['id']}/sync-checks", version=listing["version"], json={})
+    assert unknown.json()["sync_check"] == {"result": "unknown", "reason": "no_receipt"}
+    assert a.repository.snapshot() == before and a.public() == {OTHER_MODEL: 1}
+    visible = a.accept(listing)
+    assert visible["description_version"] == "description-v3" and a.public() == {MODEL: 3, OTHER_MODEL: 1}
+    assert a.get(other) == other
+    resumed, = a.events("portfolio.catalog_resumed")
+    assert resumed["snapshot_version"] == 3 and resumed["resumed_service_refs"] == [SERVICE]
+    assert [s["service_ref"] for s in resumed["non_resumable_services"]] == [ENDED]
+    assert resumed["replay_stale_signals"] is False and resumed["withheld_delivery_refs"] == [DELIVERY]
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["pending-original", "live-copy"])
+def test_repaired_source_supersedes_unpaused_review(assembled, copy):
+    a = assembled
+    first = a.advance(a.receive(), STEPS if copy else STEPS[:2])
+    bad = catalog_snapshot(str(uuid4()), source_version=2)
+    del bad["display_rights"]
+    quarantined = signed_ingest(a.http, bad, uuid4().hex)
+    assert quarantined.status_code == 202 and quarantined.json()["listing_state"] == "quarantined"
+    pending = copy_for_approval(a, first, 2) if copy else first
+    blocked = a.review(pending, *STEPS[2])
+    assert (blocked.status_code, blocked.json().get("code")) == (409, "catalog_snapshot_quarantined")
+
+    # The supplier restores the original rights and text. The repaired receipt still needs review.
+    repaired = catalog_snapshot(str(uuid4()), source_version=3)
+    repaired["client_description"]["version"] = "description-v1"
+    receipt = signed_ingest(a.http, repaired, uuid4().hex)
+    assert receipt.status_code == 202 and receipt.json()["listing_state"] == "pending_product"
+    before = a.repository.snapshot()
+    outdated = a.review(pending, *STEPS[2])
+    assert (outdated.status_code, outdated.json().get("code")) == (409, "catalog_source_changed")
+    assert a.repository.snapshot() == before
+    staff = a.call(STAFF[2], "GET", f"{BASE}/{pending['id']}").json()
+    assert staff["source_change"]["record_id"] == receipt.json()["id"]
+    assert set(staff["allowed_actions"]) == {"request_changes", "pause"}
+    assert a.public() == ({MODEL: 1} if copy else {})
+    assert a.advance(receipt.json())["snapshot_version"] == 3
+    assert a.public() == {MODEL: 3}
+    assert not a.events("portfolio.catalog_reassessment_required")
+
+
+@pytest.mark.parametrize("handling", ["stop_new_advice", "manual_review"])
+def test_copy_inherits_restriction_and_owner_across_three_approvals(assembled, handling):
+    a = assembled
+    other = a.advance(a.receive(model=OTHER_MODEL))
+    first = a.advance(a.receive())
+    current = stop_advice(a, first) if handling == "stop_new_advice" else pause(a, first, follow_up_owner="合成主管")
+    observed = []
+    for number in (2, 3, 4):
+        pending = copy_for_approval(a, current, number)
+        fields = {"service_impact_sha256": a.impact(pending)["preview_sha256"]} if number == 2 else {}
+        approved = a.review(pending, *STEPS[2], **fields)
+        assert approved.status_code == 200, approved.text
+        current = a.accept(approved.json())
+        limit = current["service_restriction"]
+        observed.append((limit["new_subscriptions"], limit["existing_services"], limit["follow_up_owner"]))
+    resumed, = a.events("portfolio.catalog_resumed")
+    assert resumed["resume_scope"]["existing_services"] == "keep_paused" and resumed["resumed_service_refs"] == []
+    assert a.events("portfolio.catalog_reassessment_required") == [] and a.get(other) == other
+    assert observed == [("open", handling, "合成主管")] * 3
+
+
+def test_verified_reopening_and_new_plan_after_copy(assembled):
+    a = assembled
+    paused = stop_advice(a, a.advance(a.receive()))
+    approved = verify_active(a, copy_for_approval(a, paused, 2), SERVICE)
+    assert approved.status_code == 200
+    current = a.accept(approved.json())
+    assert current["service_restriction"]["existing_services"] == "keep_active"
+    assert current["service_restriction"]["follow_up_owner"] is None
+    risk = a.advance(a.receive(2, risk="high"), STEPS[:2])
+    plan = a.review(risk, *STEPS[2], **treatment(a.impact(risk)))
+    assert plan.status_code == 200, plan.text
+    current = a.accept(plan.json())
+    for number in (3, 4):
+        current = a.advance(copy_for_approval(a, current, number), STEPS[2:])
+        assert current["service_restriction"]["existing_services"] == "manual_review"
+    handoff, = a.events("portfolio.catalog_reassessment_required")
+    assert handoff["affected_service_refs"] == [SERVICE] and handoff["affected_application_refs"] == [APPLICATION]
+    resumed, = a.events("portfolio.catalog_resumed")
+    assert resumed["resumed_service_refs"] == [SERVICE]

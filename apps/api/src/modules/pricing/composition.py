@@ -15,7 +15,7 @@ from longhao_platform.types import PlatformError, utc_now
 from .assessment_http import create_assessment_router
 from .assessment_service import AssessmentAuthority, AssessmentService, AssessmentSource
 from .commands import QuoteAuthority, QuoteCommands
-from .http import create_quote_router
+from .http import create_plan_router, create_quote_router
 from .repository import QuoteRepository
 
 
@@ -43,7 +43,8 @@ def _require(port: object, code: str, *methods: str) -> None:
 def compose_pricing(
     runtime: PlatformRuntime, *, quote_authority: QuoteAuthority, quote_repository: QuoteRepository,
     assessment_authority: AssessmentAuthority, assessment_source: AssessmentSource,
-    clock: Callable[[], datetime] = utc_now,
+    plan_repository=None, plan_authority=None,
+    clock: Callable[[], datetime] = utc_now, application_progress=None, delivery=None,
 ) -> PricingServices:
     """Install both sets of routes once. Never probe sources or select storage at startup."""
     if not isinstance(runtime, PlatformRuntime) or not _synchronous(clock):
@@ -51,26 +52,35 @@ def compose_pricing(
     auth = getattr(runtime, "authenticator", None)
     _require(auth, "PRICING_AUTHENTICATOR_UNAVAILABLE", "authenticate")
     _require(quote_authority, "QUOTE_AUTHORITY_UNAVAILABLE", "scope", "fixed_terms", "current_policy",
-             "plan", "verified_review", "verified_receipt")
+             "plan", "sale_rights", "verified_review", "verified_receipt")
     _require(quote_repository, "QUOTE_PERSISTENCE_UNAVAILABLE", "read", "write")
     _require(assessment_authority, "ASSESSMENT_AUTHORITY_UNAVAILABLE", "current")
     _require(assessment_source, "ASSESSMENT_AUTHORITY_UNAVAILABLE", "load")
 
+    if delivery is not None:
+        _require(delivery, "QUOTE_DELIVERY_UNAVAILABLE", "send_once", "lookup")
+    if application_progress is not None and not _synchronous(application_progress):
+        raise PlatformError(503, "QUOTE_APPLICATION_UNAVAILABLE")
+
     services = PricingServices(
-        QuoteCommands(quote_repository, quote_authority, clock=clock),
-        AssessmentService(assessment_authority, assessment_source),
+        QuoteCommands(quote_repository, quote_authority, clock=clock, application_progress=application_progress, delivery=delivery),
+        AssessmentService(assessment_authority, assessment_source, repository=quote_repository, clock=clock),
     )
     quotes = create_quote_router(auth, services.quotes)
     assessments = create_assessment_router(auth, services.assessments)
     router = APIRouter()
     router.include_router(quotes)
     router.include_router(assessments)
+    if plan_repository is not None or plan_authority is not None:
+        _require(plan_repository, "PLAN_PERSISTENCE_UNAVAILABLE", "read", "write")
+        _require(plan_authority, "PLAN_AUTHORITY_UNAVAILABLE", "allowed", "decision", "content", "availability")
+        router.include_router(create_plan_router(auth, plan_repository, plan_authority, clock))
 
     # PlatformRuntime only detects identical router objects. Reserve the runtime
     # before calling the host so concurrent or recursive installs cannot win twice.
     with _COMPOSITION_LOCK:
         if hasattr(runtime, "_pricing_router") or any(
-            getattr(existing, "prefix", None) in (quotes.prefix, assessments.prefix) for existing in runtime.routers
+            getattr(existing, "prefix", None) in (quotes.prefix, assessments.prefix, "/pricing/plans") for existing in runtime.routers
         ):
             raise PlatformError(500, "PRICING_ALREADY_CONFIGURED")
         runtime._pricing_router = router
@@ -83,3 +93,17 @@ def compose_pricing(
             del runtime._pricing_router
         raise
     return services
+
+
+def subscription_progress(resolve_application, subscriptions):
+    """Resolve only a server-bound UC-04 application, never a caller-supplied application ID."""
+    def load(snapshot):
+        application_id = resolve_application(snapshot.tenant_id, snapshot.customer_id, snapshot.opportunity_id,
+                                             snapshot.quote_id, snapshot.digest)
+        if application_id is None:
+            return None
+        reply = subscriptions.progress(snapshot.tenant_id, application_id, customer=snapshot.customer_id)
+        if not isinstance(reply, dict) or reply.get("application_id") != application_id:
+            raise PlatformError(409, "QUOTE_APPLICATION_MISMATCH")
+        return reply
+    return load

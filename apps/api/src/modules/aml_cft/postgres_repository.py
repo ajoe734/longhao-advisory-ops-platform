@@ -222,9 +222,57 @@ class _Unit:
             self.load_filing_states(state)
         if area == "cases" and self.scope.case_id and not self.scope.auditor_id:
             self.load_related(state)
+        if area == "payment_eligibility":
+            self.load_payment_eligibility(state)
         if self.scope.command:
             self.load_command(state)
         return state
+
+    def load_payment_eligibility(self, state):
+        """Pure read-only load of payment referral links and business clearances.
+
+        Does not lock rows, load restricted actions/screenings/filings, or decrypt archive blobs.
+        """
+        application_ids: set[str] = set()
+        for row in self.rows("""
+            SELECT r.original_payment_id, r.case_id, r.application_id, r.policy_version,
+                   c.customer_id, c.application_id AS case_application_id, c.status, c.version,
+                   c.created_at, c.updated_at, c.owner_actor_id, c.risk_level, c.next_review_at
+            FROM aml.case_payment_referral r
+            JOIN aml.case_file c ON (c.tenant_id, c.id) = (r.tenant_id, r.case_id)
+            WHERE r.tenant_id=%s AND r.original_payment_id=coalesce(%s::uuid, r.original_payment_id)
+        """, self.scope.payment_id):
+            _require(row["case_application_id"] == row["application_id"])
+            case_id = row["case_id"]
+            payment_id = row["original_payment_id"]
+            case = state.cases.get((self.tenant, case_id))
+            if case is None:
+                case = AmlCaseFile(
+                    id=case_id,
+                    tenant_id=self.tenant,
+                    version=row["version"],
+                    created_at=row["created_at"],
+                    updated_at=row["updated_at"],
+                    customer_id=row["customer_id"],
+                    application_id=row["application_id"],
+                    screening_ids=[],
+                    opened_at=row["created_at"],
+                    state=row["status"],
+                    risk_level=row["risk_level"],
+                    assignee_id=row["owner_actor_id"],
+                    next_review_due_at=row["next_review_at"],
+                    payment_refs={},
+                )
+                state.cases[(self.tenant, case_id)] = case
+            case.payment_refs[payment_id] = row["policy_version"]
+            state.case_id_by_payment[(self.tenant, payment_id)] = case_id
+            application_ids.add(row["application_id"])
+        for app_id in sorted(application_ids):
+            for row in self.rows("""SELECT * FROM aml.business_clearance WHERE tenant_id=%s AND application_id=%s
+                                    ORDER BY version,created_at,id""", app_id):
+                c = BusinessClearance(**row)
+                state.clearances[self.tenant, c.id] = c
+                state.clearance_by_application.setdefault((self.tenant, c.application_id), []).append(c.id)
 
     def check_run(self, state, run):
         _require(self.scope.area == "automation" and run.draft.case_id == self.scope.case_id)

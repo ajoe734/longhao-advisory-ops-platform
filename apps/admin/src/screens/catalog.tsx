@@ -130,6 +130,12 @@ function CatalogSession({ fetcher, roles }: Pick<ScreenProps, "fetcher"> & { rol
   async function refused(failure: CatalogApiError, record: PortfolioCatalogRecord, draft?: Command["draft"]): Promise<void | "refresh"> {
     const { status, correlation_id } = failure.problem;
     if ([401, 403, 404].includes(status)) return replace({ kind: "denied", correlationId: correlation_id });
+    if (status === 409 && failure.problem.code === "catalog_snapshot_quarantined") {
+      // A new source receipt can invalidate the offer without changing this draft's version.
+      refresh({ open: { id: record.id, view: "review" } });
+      setError("來源已隔離，請核對補證版本。" + describe(failure));
+      return;
+    }
     if (status !== 412) {
       setError(describe(failure));
       // The version did not move. The same row can be corrected and sent as a new command.
