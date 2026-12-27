@@ -6,6 +6,7 @@ import pytest
 
 from modules.customer_identity_application.domain import Job, RegistrationCorrectionRequest
 from modules.publication.domain import OutboxEvent, utc_now
+from modules.recovery.sources import RecoverySources
 from qa.test_ux_v4_recovery import QUEUE, act, auth, get, platform  # noqa: F401
 
 
@@ -93,17 +94,25 @@ def test_unknown_original(platform, kind, actor, other):
 
 @pytest.mark.parametrize("field,value", [
     (None, None),
+    ("empty", None),
+    ("event_id", str(uuid4())),
+    ("aggregate_type", "other"),
+    ("sequence_no", 2),
+    ("payload", {"changed": True}),
+    ("payload_sha256", "0" * 64),
     ("tenant_id", str(uuid4())),
     ("aggregate_id", str(uuid4())),
     ("aggregate_version", 2),
     ("event_type", "publication.withdrawn"),
-], ids=["missing", "tenant", "publication", "version", "event-type"])
+])
 def test_publication_accepted_without_matching_original_stays_unknown(platform, field, value):
     client, world = platform
     actor = "compliance-reviewer"
     uid, binding, adapter, lookup, send, _ = seed_unknown(world, "publication")
     if field is None:
         del adapter.envelopes
+    elif field == "empty":
+        adapter.envelopes[uid] = {}
     else:
         adapter.envelopes[uid][field] = value
     binding.services["publication_lookup"] = adapter
@@ -150,4 +159,31 @@ def test_unknown_original_changes_during_lookup(platform, kind, actor, other):
     assert current["allowed_actions"] == ["query_original"]
     assert act(client, kind, first, actor).status_code == 412
     lookup.assert_called_once_with(uid)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("tenant_id", str(uuid4())),
+    ("attempt_count", 2),
+    ("aggregate_version", 2),
+    ("payload", {"changed": True}),
+])
+def test_publication_source_changed_before_provider_read(platform, monkeypatch, field, value):
+    client, world = platform
+    uid, binding, adapter, lookup, send, _ = seed_unknown(world, "publication")
+    binding.services["publication_lookup"] = adapter
+    actor = "compliance-reviewer"
+    first = get(client, "publication", uid, actor)
+    real_lookup = RecoverySources.lookup
+
+    def race(self, *args, **kwargs):
+        # The command has read its target but the provider has not yet been called.
+        binding.repository.atomic(lambda s: setattr(s.outbox[world.tenant_id, uid], field, value))
+        return real_lookup(self, *args, **kwargs)
+
+    monkeypatch.setattr(RecoverySources, "lookup", race)
+    result = act(client, "publication", first, actor)
+    assert result.status_code == 412, result.text
+    assert result.json()["code"] == "RECOVERY_SOURCE_CHANGED"
+    lookup.assert_not_called()
     send.assert_not_called()
