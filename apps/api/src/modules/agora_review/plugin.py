@@ -81,10 +81,16 @@ def _register_synthetic(runtime: Any) -> None:
     repository = InMemoryRepository()
     servant = FakeServant()
     diff = FakeArtifactDiff()
+
+    def assignee_denial(case: Any, assignee_id: str) -> str | None:
+        # Research routes are composed after module discovery.
+        research = getattr(runtime, "research_workbench", None)
+        return research.assignee_denial(case, assignee_id) if research is not None else None
+
     service = AgoraReviewService(
         repository, servant, diff,
         StaticWebhookSecretStore({_SYNTHETIC_WEBHOOK_KEY_ID: _SYNTHETIC_WEBHOOK_SECRET}),
-        environment=runtime.config.environment,
+        environment=runtime.config.environment, assignee_denial=assignee_denial,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 

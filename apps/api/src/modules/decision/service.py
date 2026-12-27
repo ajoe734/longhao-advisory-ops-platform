@@ -423,7 +423,10 @@ class DecisionInbox:
                 raise PlatformError(412, "DECISION_VERSION_STALE", "案件已更新，請重新載入。")
             if action in SUPERVISOR_ACTIONS and role != "research_supervisor":
                 raise PlatformError(403, "DECISION_SUPERVISOR_REQUIRED", "需由研究主管處理隔離、核定時限或指派研究。")
-            if case.owner_actor_id not in (None, actor) and role != "research_supervisor":
+            assigned_research = case.state == "handed_off" and case.assigned_analyst_id == actor
+            if case.owner_actor_id not in (None, actor) and role != "research_supervisor" and not (
+                action == "decline" and assigned_research
+            ):
                 raise PlatformError(403, "DECISION_CASE_OWNER_REQUIRED", "請由案件負責人或研究主管接續。")
             now = self._clock()
             # A later notice can supersede the reason for closure. A new registration
@@ -881,8 +884,10 @@ class DecisionInbox:
             ) and not (case.source.kind == "member" and case.candidate_id)
             return ["query_source", "retain_original", *(["adopt_version"] if adoptable else []), "decline",
                     "set_deadline", "classify_anomaly"]
-        if case.owner_actor_id not in (None, str(principal.actor_id)) and not supervisor:
-            return []
+        actor = str(principal.actor_id)
+        assigned_research = case.state == "handed_off" and case.assigned_analyst_id == actor
+        if case.owner_actor_id not in (None, actor) and not supervisor:
+            return ["decline"] if assigned_research else []
         actions = {
             "received": ("take",),
             "opened": ("link_research", "supplement", "request_evidence", "return_to_source"),
@@ -894,7 +899,7 @@ class DecisionInbox:
             *actions,
             *(("query_source",) if case.source_blocked or case.state in {"needs_evidence", "returned", "handed_off"} else ()),
             # Whoever answers for the case may end it. Nobody ends a case they have not taken.
-            *(("decline",) if supervisor or case.owner_actor_id and case.state != "handed_off" else ()),
+            *(("decline",) if supervisor or (case.owner_actor_id and case.state != "handed_off") or assigned_research else ()),
             *(("set_deadline",) if supervisor else ()),
             *(("classify_anomaly",) if case.source_anomaly and (supervisor or case.owner_actor_id) else ()),
         ]

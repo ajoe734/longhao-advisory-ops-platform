@@ -13,6 +13,16 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 - 登入須為 `longhao_m07` 成員，不得是 superuser、BYPASSRLS、CREATEDB、CREATEROLE 或資料表擁有者。每次連線都重新檢查角色、表權限與強制 RLS。
 - 保留期間必填且大於零，沒有預設值。測試用七天，不代表營運政策。
 
+## UX5-RESEARCH 新增的兩個命令
+
+`query_original_signature` 與 `request_signing_batch` 沿用既有的 `core.idempotency_record` 加 `report.command_response`，沒有新增資料表或欄位。
+
+- 批次的固定清單就是該命令的原回應，`aggregate_id` 為批次編號。各項另有自己的 `report.signature_request`。
+- 每次查詢原筆的結果各留一筆原回應，`aggregate_id` 為原簽署請求編號，重啟後仍可列出查詢歷程。
+- 共同閱讀條件只存在 `bundle_manifest` 的 `common_reading`，隨簽署包一起簽署，不另存副本。
+
+重啟與跨程序的驗證見 `test_ux5_postgres_recovery.py` 的 `test_batch_and_original_query_survive_a_restart` 與 `test_common_reading_terms_are_part_of_the_stored_package`。
+
 ## StoreState 對照
 
 「既有」指正式 migration，「001」指 M07/001，「本案」指本提案新增。

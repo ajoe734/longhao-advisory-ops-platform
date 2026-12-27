@@ -1,4 +1,5 @@
 export * from "./api";
+export { SignWorkspace } from "./SignWorkspace";
 export * from "./types";
 export * from "./viewState";
 // "./types" already exports the `ReportWorkbench` data-model interface; re-exporting

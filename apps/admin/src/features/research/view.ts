@@ -1,11 +1,43 @@
 import { useEffect, useState } from "react";
 import { ResearchProblem } from "./api";
-import type { Disposition, ReviewType, Snapshot } from "./api";
+import type { AttachmentRole, Disposition, IssueCategory, IssueOwner, IssueSide, ReviewType, Snapshot, Stage, Topic } from "./api";
 
 export const reviewLabels: Record<ReviewType, string> = { professional: "專業覆核", compliance: "法遵覆核" };
 export const dispositionLabels: Record<Disposition, string> = {
   approve: "確認", request_evidence: "要求補證", return: "退回修訂", reject: "不予確認",
 };
+export const issueCategories: Record<IssueCategory, string> = {
+  source: "來源", assumption: "假設", figure: "數字", risk: "風險", conclusion: "結論", other: "其他",
+};
+export const issueOwners: Record<IssueOwner, string> = { analyst: "分析師", research_ops: "研究營運（來源補件）" };
+export const issueSides: Record<IssueSide, string> = { analyst: "承辦分析師", ...reviewLabels };
+export const issueStates = { open: "待回覆", answered: "已回覆，待原提出職務確認", resolved: "已解決" };
+export const topicLabels: Record<Topic, string> = {
+  figure: "數值", direction: "方向", source: "來源", risk: "風險", conclusion: "結論與假設",
+};
+export const attachmentRoles: Record<AttachmentRole, string> = {
+  internal_source: "內部來源", common_research: "共用正式研究", member_private: "本人私密補充",
+};
+/** What S06.1 shows first, who acts next and what they do. */
+export const stages: Record<Stage, { label: string; owner: string; next: string }> = {
+  original_available: { label: "原稿可用", owner: "承辦分析師", next: "核對後直接採用原稿" },
+  source_insufficient: { label: "來源不足", owner: "承辦分析師", next: "逐項回覆退修問題" },
+  review_required: { label: "需第二覆核", owner: "指定覆核人", next: "完成必要覆核" },
+  scope_required: { label: "待確認發布範圍", owner: "承辦分析師", next: "確認決策、訊息與受眾" },
+  ready_to_confirm: { label: "可確認內容", owner: "承辦分析師", next: "確認內容並前往簽署" },
+  ready_to_sign: { label: "待簽署", owner: "合格簽署分析師", next: "簽署前整包預覽" },
+  signature_pending: { label: "簽署結果待查", owner: "合格簽署分析師", next: "查詢原簽署" },
+  signed: { label: "已簽署", owner: "系統", next: "檢視發布與可讀狀態" },
+  source_changed: { label: "版本被更新", owner: "承辦分析師", next: "比較變動後重新判斷" },
+  takeover_required: { label: "待接手確認", owner: "接手分析師", next: "重新確認目前版本" },
+  eligibility_blocked: { label: "資格／衝突阻擋", owner: "研究主管", next: "改派合格分析師" },
+  closed: { label: "已結束", owner: "無", next: "無待辦" },
+};
+export const denialLabels: Record<string, string> = {
+  RESEARCH_INSTRUMENT_CONFLICT: "您已揭露與本標的相關的利益衝突，尚未解除。",
+  RESEARCH_DUTY_INACTIVE: "您目前沒有有效的研究職務。",
+};
+
 export const stateLabels: Record<string, string> = {
   draft: "草稿", in_review: "覆核中", changes_requested: "待補正", ready_to_sign: "待簽署",
   signature_pending: "等待簽署回執", signed: "已簽署", superseded: "已有後續版次", withdrawn: "已撤回",

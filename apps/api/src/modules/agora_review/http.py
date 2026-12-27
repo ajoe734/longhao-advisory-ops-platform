@@ -106,6 +106,7 @@ class M06Controller:
                 cursor=query.get("cursor"),
                 limit=self._limit(query.get("limit")),
                 as_of=self._as_of(query.get("as_of")),
+                assigned_to_me=self._bool_query(query.get("assigned_to_me"), "assigned_to_me"),
                 correlation_id=correlation_id,
             )
         if operation_id == "get_review_case":
@@ -179,6 +180,19 @@ class M06Controller:
             return parsed
         except (ValueError, AttributeError) as exc:
             raise ValidationError("as_of must be an RFC3339 timestamp", field_name="as_of") from exc
+
+    @staticmethod
+    def _bool_query(value: Any, field: str) -> bool:
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text == "true":
+            return True
+        if text == "false":
+            return False
+        raise ValidationError(f"{field} must be true or false", field_name=field)
 
 
 ROUTES: tuple[tuple[str, str, str], ...] = (

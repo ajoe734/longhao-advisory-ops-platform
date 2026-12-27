@@ -155,7 +155,8 @@ def test_signed_at_outside_frozen_expiry_or_validity_window_is_quarantined(m07, 
     receipt = service.receive_analyst_signature(adapter, body, idempotency_key="timing-callback").data
     assert receipt["status"] == "quarantined"
     snapshot = m07["repository"].snapshot()
-    assert snapshot.versions[(TENANT, version["id"])].status == "ready_to_sign"
+    assert snapshot.versions[(TENANT, version["id"])].status == "signature_pending"
+    assert snapshot.signature_requests[(TENANT, session["id"])].manual_review_flagged_at is not None
     assert len(snapshot.signatures) == 0
 
 
@@ -170,7 +171,8 @@ def test_signed_at_in_the_future_is_quarantined(m07, analyst, reviewer_pro, revi
     receipt = service.receive_analyst_signature(adapter, body, idempotency_key="future-signed-callback").data
     assert receipt["status"] == "quarantined"
     snapshot = m07["repository"].snapshot()
-    assert snapshot.versions[(TENANT, version["id"])].status == "ready_to_sign"
+    assert snapshot.versions[(TENANT, version["id"])].status == "signature_pending"
+    assert snapshot.signature_requests[(TENANT, session["id"])].manual_review_flagged_at is not None
     assert len(snapshot.signatures) == 0
 
 
@@ -184,7 +186,8 @@ def test_callback_with_wrong_provider_session_ref_is_quarantined(m07, analyst, r
     receipt = service.receive_analyst_signature(adapter, body, idempotency_key="session-ref-callback").data
     assert receipt["status"] == "quarantined"
     snapshot = m07["repository"].snapshot()
-    assert snapshot.versions[(TENANT, version["id"])].status == "ready_to_sign"
+    assert snapshot.versions[(TENANT, version["id"])].status == "signature_pending"
+    assert snapshot.signature_requests[(TENANT, session["id"])].manual_review_flagged_at is not None
     assert len(snapshot.signatures) == 0
 
 
@@ -199,7 +202,8 @@ def test_callback_impersonating_a_different_signer_subject_is_quarantined(m07, a
     receipt = service.receive_analyst_signature(adapter, body, idempotency_key="impersonator-callback").data
     assert receipt["status"] == "quarantined"
     snapshot = m07["repository"].snapshot()
-    assert snapshot.versions[(TENANT, version["id"])].status == "ready_to_sign"
+    assert snapshot.versions[(TENANT, version["id"])].status == "signature_pending"
+    assert snapshot.signature_requests[(TENANT, session["id"])].manual_review_flagged_at is not None
     assert len(snapshot.signatures) == 0
 
 

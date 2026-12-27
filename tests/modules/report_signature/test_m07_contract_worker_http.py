@@ -47,10 +47,11 @@ from conftest import (
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_all_10_openapi_operations_have_http_routes():
+def test_all_openapi_operations_have_http_routes():
     assert {operation for _, _, operation in ROUTES} == {
         "create_report", "get_report", "create_report_version", "list_report_versions", "get_report_version", "record_report_review",
         "freeze_report_version", "request_analyst_signature", "receive_analyst_signature", "revoke_signature",
+        "query_original_signature", "list_signing_candidates", "request_signing_batch", "find_signing_batch", "get_signing_batch",
     }
 
 
