@@ -107,6 +107,15 @@ class _SharedBrokerFile:
             db.execute("COMMIT")
         return EventLookupResult(LOOKUP_ACCEPTED, json.loads(row[0])) if row is not None else "not_found"
 
+    def wait_for_original(self, event_id: str) -> None:
+        # Observe the committed envelope without counting a worker lookup.
+        deadline = time.monotonic() + 10.0
+        with self._connect() as db:
+            while not db.execute("SELECT 1 FROM envelopes WHERE event_id=?", (event_id,)).fetchone():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("broker original did not become visible")
+                time.sleep(0.01)
+
     def counts(self) -> tuple[int, int]:
         with self._connect() as db:
             pub = db.execute("SELECT count(*) FROM calls WHERE kind='publish'").fetchone()[0]
@@ -136,11 +145,18 @@ def _file_m08(journal_path: Path, *, lock_timeout_seconds: float = 5.0):
     }
 
 
+def _wait_for_flag(flag: Path) -> None:
+    deadline = time.monotonic() + 10.0
+    while not flag.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"missing worker signal {flag.name}")
+        time.sleep(0.01)
+
+
 def _spawn_race_worker(state_snapshot, journal_path: str, broker_path: str, ready_dir: str, worker_id: str):
     Path(ready_dir, f"{worker_id}.ready").write_text(str(os.getpid()), encoding="utf-8")
-    deadline = time.monotonic() + 10.0
-    while len(list(Path(ready_dir).glob("*.ready"))) < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
+    for label in ("p1", "p2"):
+        _wait_for_flag(Path(ready_dir, f"{label}.ready"))
     journal = SendJournal(file=Path(journal_path), lock_timeout_seconds=5.0)
     repo = InMemoryRepository(send_journal=journal)
     repo.replace_for_test(state_snapshot)
@@ -148,6 +164,8 @@ def _spawn_race_worker(state_snapshot, journal_path: str, broker_path: str, read
     clock = FixedClock()
     first = OutboxPublisher(repo, broker, clock=clock).run_once(worker_id)
     if first.processed == 0:
+        (pending,) = state_snapshot.outbox.values()
+        broker.wait_for_original(pending.event_id)
         clock.advance(5)
         second = OutboxPublisher(repo, broker, clock=clock).run_once(f"{worker_id}-retry")
     else:
@@ -166,34 +184,31 @@ def _spawn_stale_confirmed_worker(
 ):
     """Two OS processes both observe confirmed_not_sent on the same journal ticket."""
 
+    sending = Path(ready_dir, "p1.sending")
+    checked = Path(ready_dir, "p2.checked")
+
     class _BarrierBroker(_SharedBrokerFile):
         def publish(self, envelope: dict) -> str:
-            event_id = envelope["event_id"]
-            body = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
-            with self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute("INSERT INTO calls (kind, event_id) VALUES ('publish', ?)", (event_id,))
-                db.execute(
-                    "INSERT INTO envelopes (event_id, body) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING",
-                    (event_id, body),
-                )
-                db.execute("COMMIT")
-            return "accepted"
+            if worker_label == "p1":
+                # Hold the verified sender in flight until p2 attempts stale reclaim.
+                sending.touch()
+                _wait_for_flag(checked)
+            return super().publish(envelope)
 
         def lookup(self, event_id: str) -> str | EventLookupResult:
-            with self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute("INSERT INTO calls (kind, event_id) VALUES ('lookup', ?)", (event_id,))
-                row = db.execute("SELECT body FROM envelopes WHERE event_id=?", (event_id,)).fetchone()
-                db.execute("COMMIT")
-            if row is not None:
-                return EventLookupResult(LOOKUP_ACCEPTED, json.loads(row[0]))
+            result = super().lookup(event_id)
+            if result != "not_found":
+                return result
             flag = Path(ready_dir, f"{worker_label}.looked_up")
-            if not flag.exists():
-                flag.write_text(str(os.getpid()), encoding="utf-8")
-                deadline = time.monotonic() + 10.0
-                while len(list(Path(ready_dir).glob("*.looked_up"))) < 2 and time.monotonic() < deadline:
-                    time.sleep(0.01)
+            if flag.exists():
+                return LOOKUP_UNCONFIRMED
+            # Both answers describe the original ticket. Delay delivery of p2's
+            # answer until p1 has rotated and verified its new ticket.
+            flag.touch()
+            if worker_label == "p1":
+                _wait_for_flag(Path(ready_dir, "p2.looked_up"))
+            else:
+                _wait_for_flag(sending)
             return LOOKUP_CONFIRMED_NOT_SENT
 
     journal = SendJournal(file=Path(journal_path), lock_timeout_seconds=5.0)
@@ -204,7 +219,11 @@ def _spawn_stale_confirmed_worker(
     # Snapshot event has next_attempt_at = NOW + 2s from the prior timeout.
     clock.advance(10)
     first = OutboxPublisher(repo, broker, clock=clock).run_once(worker_id)
+    if worker_label == "p2":
+        checked.touch()
     if first.processed == 0:
+        (pending,) = state_snapshot.outbox.values()
+        broker.wait_for_original(pending.event_id)
         clock.advance(10)
         second = OutboxPublisher(repo, broker, clock=clock).run_once(f"{worker_id}-recheck")
     else:
