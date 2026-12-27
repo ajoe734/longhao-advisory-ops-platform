@@ -13,7 +13,7 @@ from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
 from .cases import inventory, visible, wire
-from .privacy_ports import Original, PrivacyAccess, PrivacyOriginals, PrivacyReceipts, ScopeItem
+from .privacy_ports import Original, PrivacyAccess, PrivacyOriginals, PrivacyReceipts, ScopeItem, SyntheticExpiredContract
 
 
 AGGREGATE = "privacy_request"
@@ -83,6 +83,10 @@ def _decision(kind: str, item: ScopeItem) -> dict:
     protected = item.category in ("advice", "contract", "financial") or item.purpose == "evidence"
     if item.category == "restricted" or item.retention == "hold" or not item.allowed:
         action, reason = "retain", "limited"
+    elif (kind == "delete" and type(item) is SyntheticExpiredContract and item.category == "contract"
+          and item.purpose == "service" and item.retention == "clear" and item.expires_at.tzinfo
+          and item.expires_at <= utc_now()):
+        action, reason = "deletion_preview", "schedule_pending"
     elif (kind == "delete" and item.retention == "retain") or (protected and kind in ("correct", "delete")):
         action, reason = "retain", "preservation_required"
     elif kind == "delete":
