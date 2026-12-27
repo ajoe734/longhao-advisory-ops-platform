@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   checkDraftIsolation,
+  closedPolicyScopes,
+  materialUseProof,
   EXECUTION_ORDER,
   EXPECTED_PRODUCT_SHA,
   EXPECTED_TOOL_SHA,
@@ -1555,4 +1557,67 @@ test("X5 joins the delivery to its publication and fails closed without a comple
   deliveries[0].publication_id = "missing";
   assert.throws(check, /unknown delivery publication/);
   assert.throws(() => checkDraftIsolation([], deliveries, ["v1", "v2"]), /missing control/);
+});
+
+test("F17 checks both service-level gates and never infers closure from a TBD document", async () => {
+  const items = ["model_signal_subscription", "dedicated_member_portfolio"].map(service_scope => ({
+    service_scope, company_status: "approved", customer_display_allowed: true, service_activation_allowed: true,
+  }));
+  const readouts = new Map([
+    ["模型組合訊號訂閱", "公司核定 已核定 · 對客顯示 已允許 · 服務啟用 已允許"],
+    ["親帶會員專屬 Portfolio", "公司核定 已核定 · 對客顯示 已允許 · 服務啟用 已允許"],
+  ]);
+  const ctx = {
+    page: {
+      getByRole: (_, options) => options.name,
+      locator: () => ({
+        filter: ({ has }) => ({
+          last: () => ({ locator: selector => {
+            assert.equal(selector, ":scope > p");
+            return { waitFor: async () => {}, innerText: async () => readouts.get(has) };
+          } }),
+        }),
+      }),
+    },
+    check: (name, ok) => assert.ok(ok, name),
+  };
+  const run = () => closedPolicyScopes(ctx, { service_gates: { items } });
+  assert.equal((await run()).size, 0);
+  items[0].company_status = "TBD";
+  await assert.rejects(run, /must be closed/);
+  items[0].customer_display_allowed = items[0].service_activation_allowed = false;
+  await assert.rejects(run, /F17_policy_tbd/);
+  readouts.set("模型組合訊號訂閱", "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉");
+  assert.deepEqual([...await run()], ["model_signal_subscription"]);
+  items.pop();
+  await assert.rejects(run);
+});
+
+test("UC-18 use proof binds the independent decision, approved revision and single receipt", () => {
+  const creator = "00000000-0000-4000-8000-000000000001";
+  const reviewer = "00000000-0000-4000-8000-000000000002";
+  const evidence = { asset_id: "00000000-0000-4000-8000-000000000003" };
+  const detail = {
+    effective_revision: 2,
+    versions: [
+      { state: "returned", decisions: [{ decision: "return" }] },
+      { state: "approved", revision: 2, revision_sha256: "b".repeat(64), created_by: creator,
+        decisions: [{ decision: "approve", actor_id: reviewer, evidence }] },
+    ],
+    uses: [{ id: "00000000-0000-4000-8000-000000000004", revision: 2, revision_sha256: "b".repeat(64),
+      approval_evidence: evidence, purpose: "event", channel: "event", audience: "prospects",
+      placement_ref: "uc18-placement-1", cost_twd_cents: 1000 }],
+  };
+  assert.equal(materialUseProof(detail).use_id, detail.uses[0].id);
+  for (const mutate of [
+    d => { d.versions[1].created_by = reviewer; },
+    d => { d.uses[0].approval_evidence = { asset_id: creator }; },
+    d => { d.uses[0].revision_sha256 = "a".repeat(64); },
+    d => { d.uses[0].audience = "public"; },
+    d => { d.uses.push(d.uses[0]); },
+  ]) {
+    const wrong = structuredClone(detail);
+    mutate(wrong);
+    assert.throws(() => materialUseProof(wrong));
+  }
 });

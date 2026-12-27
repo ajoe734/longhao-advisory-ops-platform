@@ -244,7 +244,7 @@ export const EXECUTION_ORDER = Object.freeze([
   "keyboard",
   "UC-15.entry", "UC-15.normal", "UC-15.exception", "UC-15.return", "UC-15.recovered", "F08",
   "UC-16.entry", "UC-16.normal", "UC-16.exception", "UC-16.return", "UC-21.return", "UC-16.recovered", "F15", "X8",
-  "UC-18.entry", "UC-18.return", "UC-18.normal", "UC-18.exception", "UC-18.recovered", "F17",
+  "UC-18.entry", "UC-18.return", "UC-18.exception", "UC-18.normal", "UC-18.recovered", "F17",
   "UC-20.entry", "UC-20.normal", "UC-20.exception", "UC-20.return", "UC-20.recovered", "F18",
   "UC-19.entry", "UC-19.normal", "UC-19.exception", "UC-19.return", "UC-19.recovered", "F19",
   "UC-17.entry", "UC-17.normal", "UC-17.exception", "UC-17.return", "UC-17.recovered", "F16", "flow-control", "X9",
@@ -1780,14 +1780,34 @@ export function verifyNeutralExport(rows, content) {
   return sha256Hex(content);
 }
 
-async function closedPolicyGate(ctx, check, board) {
-  const closed = board.service_gates.items.filter(gate => gate.company_status !== "approved"
-    && gate.customer_display_allowed === false && gate.service_activation_allowed === false);
-  assert.ok(closed.length > 0, "missing closed policy gate");
-  const label = "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉";
-  const gates = ctx.page.locator("#main").getByText(label, { exact: true });
-  await textEq(ctx, check, gates.first(), label);
-  same(ctx, check + "_count", await gates.count(), closed.length, "data");
+// Company gates are separate from the TBD status on each document line.
+export async function closedPolicyScopes(ctx, board) {
+  const services = {
+    model_signal_subscription: "模型組合訊號訂閱",
+    dedicated_member_portfolio: "親帶會員專屬 Portfolio",
+  };
+  const gates = board.service_gates.items;
+  assert.deepEqual(gates.map(row => row.service_scope).sort(), Object.keys(services).sort());
+  const closed = new Set();
+  for (const gate of gates) {
+    const { service_scope: scope, company_status: status, customer_display_allowed: display,
+      service_activation_allowed: activation } = gate;
+    assert.ok(["approved", "TBD"].includes(status) && typeof display === "boolean" && typeof activation === "boolean");
+    const panel = ctx.page.locator("#main section").filter({
+      has: ctx.page.getByRole("heading", { level: 4, name: services[scope], exact: true }),
+    }).last();
+    const line = panel.locator(":scope > p");
+    if (status === "TBD") {
+      assert.ok(!display && !activation, "TBD service must be closed");
+      await textEq(ctx, closed.size ? "F17_other_closed" : "F17_policy_tbd", line,
+        "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉");
+      closed.add(scope);
+    } else {
+      await textEq(ctx, "F17_" + scope, line,
+        `公司核定 已核定 · 對客顯示 ${display ? "已允許" : "關閉"} · 服務啟用 ${activation ? "已允許" : "關閉"}`);
+    }
+  }
+  return closed;
 }
 
 async function runScreen(ctx) {
@@ -2581,19 +2601,26 @@ async function runScreen(ctx) {
       );
       ctx.interact("click", "制度版本");
       await waitTextInMain(ctx, "F17_policy_heading", "制度版本與公司核定");
-      await closedPolicyGate(ctx, "F17_policy_tbd", policiesData);
-      const firstPolicyVer = policiesData.version;
-      await ctx.after();
-      ctx.item.original_ids = { material_id: material, policy_version: firstPolicyVer };
-      const decisions = policiesData.lines.flatMap(line => line.versions).filter(row => row.decision);
-      if (!decisions.length) {
-        ctx.setNotRun("合成制度尚無可核對異人覆核的版次", ["已提出且由獨立覆核者決定的制度版本"]);
+      const closed = await closedPolicyScopes(ctx, policiesData);
+      ctx.item.original_ids = { material_id: material, policy_version: policiesData.version };
+      const decisions = policiesData.lines.filter(line => closed.has(line.service_scope))
+        .flatMap(line => line.versions).filter(row => row.decision);
+      if (!decisions.length || !ctx.runState.materialReplay) {
+        const missing = [];
+        if (!closed.size) missing.push("公司尚未核定且兩項權限均關閉的服務（本輪兩項服務均有合成核定）");
+        if (!decisions.length) missing.push("同一關閉服務的制度異人覆核版次");
+        if (!ctx.runState.materialReplay) missing.push("UC-18 同素材退修、核准與重放查回");
+        await ctx.after();
+        ctx.setNotRun("已逐服務核對閘門，仍缺" + missing.join("、"), missing);
         break;
       }
       const reviewed = decisions.find(row => row.decision.actor_id && row.decision.actor_id !== row.created_by);
       assert.ok(reviewed && HEX64.test(reviewed.revision_sha256));
-      ctx.item.original_ids.policy_revision_sha256 = reviewed.revision_sha256;
-      const evidence = ctx.page.locator("details").filter({ has: ctx.page.getByText(reviewed.revision_sha256, { exact: true }) }).last();
+      Object.assign(ctx.item.original_ids, ctx.runState.materialReplay, { policy_revision_sha256: reviewed.revision_sha256 });
+      const matches = ctx.page.locator("details").filter({ has: ctx.page.getByText(reviewed.revision_sha256, { exact: true }) });
+      const outer = matches.first();
+      if (!await outer.evaluate(el => el.open)) await outer.locator("summary").first().click();
+      const evidence = matches.last();
       if (!await evidence.evaluate(el => el.open)) await evidence.locator("summary").first().click();
       await textEq(ctx, "F17_reviewed_policy", evidence.getByText(reviewed.revision_sha256, { exact: true }), reviewed.revision_sha256);
       await ctx.after();
@@ -4630,41 +4657,63 @@ async function runUc17(ctx) {
 }
 
 async function openMaterial(ctx, role, materialId) {
-  await ctx.visit(role, "/compliance");
-  await waitNotLoading(ctx.page);
-  const btn = ctx.page.locator("#main button").filter({ hasText: materialId }).first();
-  if (await btn.count() > 0) {
-    await btn.click();
-  } else {
-    const first = ctx.page.locator("#main ul button").first();
-    if (await first.count() > 0) await first.click();
-  }
-  await waitNotLoading(ctx.page);
+  const queue = await observeJson(ctx, "/api/v1/compliance/materials", () => ctx.visit(role, "/compliance"));
+  const index = queue.items.findIndex(row => row.id === materialId);
+  assert.ok(index >= 0, "missing UC-18 material");
+  const button = ctx.page.locator("#main ul button[aria-pressed]").nth(index);
+  const result = await observeJsonWithEtag(ctx, `/api/v1/compliance/materials/${materialId}`, () => button.click());
+  assert.equal(result.body.id, materialId);
+  if (result.etagVersion !== null) assert.equal(result.etagVersion, result.body.version);
+  await ctx.page.locator("#main").getByText(/^最新版 v[0-9]+ ·/).waitFor({ state: "visible" });
+  ctx.interact("click", "開啟素材", materialId);
+  return result;
+}
+
+async function submitMaterialUse(ctx, material, status) {
+  const button = ctx.page.getByRole("button", { name: "記錄 v2 合成使用", exact: true });
+  const form = ctx.page.locator("form").filter({ has: button });
+  await form.locator("input[name='placement']").fill("uc18-placement-1");
+  await form.locator("textarea[name='evidence']").fill("合成使用回執證據");
+  await form.locator("input[name='cost']").fill("1000");
+  await form.locator("input[name='opportunities']").fill("2");
+  await form.locator("input[name='conversions']").fill("1");
+  const path = `/api/v1/compliance/materials/${material}/uses`;
+  if (status === 409) ctx.expectHttpStatus("POST", path, status);
+  const result = await waitApiPostWithEtag(ctx, path, () => button.click(), status);
+  ctx.interact("click", status === 409 ? "重送相同使用證據" : "記錄合成使用");
+  return result.body;
+}
+
+export function materialUseProof(detail) {
+  assert.equal(detail.effective_revision, 2);
+  const [first, revised] = detail.versions;
+  assert.equal(first.state, "returned");
+  assert.equal(first.decisions.at(-1).decision, "return");
+  assert.equal(revised.state, "approved");
+  assert.equal(revised.revision, 2);
+  const approval = revised.decisions.at(-1);
+  assert.equal(approval.decision, "approve");
+  assert.ok(UUID_RE.test(approval.actor_id) && UUID_RE.test(revised.created_by) && approval.actor_id !== revised.created_by);
+  assert.equal(detail.uses.length, 1);
+  const [use] = detail.uses;
+  assert.ok(UUID_RE.test(use.id) && HEX64.test(revised.revision_sha256));
+  assert.equal(use.revision_sha256, revised.revision_sha256);
+  assert.equal(use.approval_evidence.asset_id, approval.evidence.asset_id);
+  assert.equal(use.revision, 2);
+  assert.equal(use.placement_ref, "uc18-placement-1");
+  assert.equal(use.purpose, "event");
+  assert.equal(use.audience, "prospects");
+  assert.equal(use.channel, "event");
+  assert.equal(use.cost_twd_cents, 1000);
+  return { use_id: use.id, approved_revision_sha256: use.revision_sha256,
+    reviewer_id: approval.actor_id, creator_id: revised.created_by };
 }
 
 async function runUc18(ctx) {
   const { material } = ctx.records;
   switch (ctx.item.id) {
     case "UC-18.entry": {
-      const matList = await observeJson(
-        ctx,
-        "/api/v1/compliance/materials",
-        () => ctx.visit("compliance-reviewer", "/compliance"),
-      );
-      await waitNotLoading(ctx.page);
-      const mat = (matList?.items || []).find(m => m.id === material);
-      const byTitle = mat?.title
-        ? ctx.page.locator("#main ul button").filter({ hasText: mat.title }).first()
-        : ctx.page.locator("#main ul button").filter({ hasText: material }).first();
-      const btn = (await byTitle.count() > 0) ? byTitle : ctx.page.locator("#main ul button").first();
-      await btn.waitFor({ state: "visible" });
-      const matDetail = await observeJson(
-        ctx,
-        `/api/v1/compliance/materials/${material}`,
-        () => btn.click(),
-      );
-      ctx.interact("click", "開啟送審素材");
-      await waitNotLoading(ctx.page);
+      const { body: matDetail } = await openMaterial(ctx, "compliance-reviewer", material);
       await ctx.before();
       await textEq(ctx, "uc18_material_submitted", ctx.page.locator("#main").getByText("最新版 v1 · 待法遵覆核 · 目前可用版 無", { exact: true }).first(), "最新版 v1 · 待法遵覆核 · 目前可用版 無");
       const revision = matDetail.versions.find(row => row.revision === 1);
@@ -4675,11 +4724,7 @@ async function runUc18(ctx) {
       break;
     }
     case "UC-18.return": {
-      const initDetail = await observeJsonWithEtag(
-        ctx,
-        `/api/v1/compliance/materials/${material}`,
-        async () => { await openMaterial(ctx, "compliance-reviewer", material); },
-      );
+      const initDetail = await openMaterial(ctx, "compliance-reviewer", material);
       await ctx.before();
       await ctx.page.locator("select[name='decision']").selectOption("return");
       await ctx.page.locator("textarea[name='reason']").fill("uc18_return_for_revision");
@@ -4713,6 +4758,7 @@ async function runUc18(ctx) {
       ctx.item.original_ids = {
         material_id: material,
         before_version: initDetail.etagVersion ?? initDetail.body.version,
+        returned_sha256: returned.body.versions[0].revision_sha256,
         after_return_version: returned.etagVersion ?? returned.body?.version ?? null,
         after_revise_version: revised.etagVersion ?? revised.body?.version ?? null,
         material_version: submitted.etagVersion ?? submitted.body?.version ?? null,
@@ -4722,11 +4768,7 @@ async function runUc18(ctx) {
       break;
     }
     case "UC-18.normal": {
-      const initDetail = await observeJsonWithEtag(
-        ctx,
-        `/api/v1/compliance/materials/${material}`,
-        async () => { await openMaterial(ctx, "compliance-reviewer", material); },
-      );
+      const initDetail = await openMaterial(ctx, "compliance-reviewer", material);
       await ctx.before();
       const decisionSelect = ctx.page.locator("select[name='decision']");
       await decisionSelect.waitFor({ state: "visible" });
@@ -4743,78 +4785,63 @@ async function runUc18(ctx) {
       const approvedRev = approvedVer?.revision ?? null;
       const approvedRevSha = approvedVer?.revision_sha256 ?? null;
       await openMaterial(ctx, "marketing", material);
-      const useBtn = ctx.page.getByRole("button", { name: "記錄 v2 合成使用", exact: true });
-      let usedRes = { etagVersion: null, body: null };
-      if (await useBtn.count() > 0) {
-        await useBtn.waitFor({ state: "visible" });
-        await ctx.page.locator("input[name='placement']").fill("uc18-placement-1");
-        await ctx.page.locator("textarea[name='evidence']").fill("合成使用回執證據");
-        await ctx.page.locator("input[name='cost']").fill("1000");
-        await ctx.page.locator("input[name='opportunities']").fill("2");
-        await ctx.page.locator("input[name='conversions']").fill("1");
-        usedRes = await waitApiPostWithEtag(ctx, `/api/v1/compliance/materials/${material}/uses`, () =>
-          useBtn.click(),
-          201,
-        );
-        ctx.interact("click", "記錄合成使用");
-        await waitTextInMain(ctx, "uc18_use_recorded", "uc18-placement-1");
-      } else {
-        await ctx.after();
-        ctx.setNotRun("核准後畫面無可記錄合成使用之按鈕入口", ["核准素材使用回執操作入口"]);
-        break;
-      }
+      const used = await submitMaterialUse(ctx, material, 201);
+      const proof = materialUseProof(used);
+      await waitTextInMain(ctx, "uc18_use_recorded", "uc18-placement-1");
       await ctx.after();
       ctx.item.original_ids = {
         material_id: material,
         before_version: initDetail.etagVersion ?? initDetail.body.version,
         after_approve_version: approved.etagVersion ?? approved.body?.version ?? null,
-        material_version: usedRes.etagVersion ?? usedRes.body?.version ?? null,
+        material_version: used.version, use_id: proof.use_id, reviewer_id: proof.reviewer_id, creator_id: proof.creator_id,
         approved_revision: approvedRev,
         approved_revision_sha256: approvedRevSha,
       };
       break;
     }
     case "UC-18.exception": {
-      await ctx.visit("marketing", "/compliance");
-      await waitNotLoading(ctx.page);
+      // Inspect the marketing user's actual v2 permissions before the reviewer approves.
+      const { body } = await openMaterial(ctx, "marketing", material);
       await ctx.before();
-      const polData = await observeJson(
-        ctx,
-        "/api/v1/compliance/policies",
-        () => ctx.page.getByRole("button", { name: "制度版本", exact: true }).click(),
-      );
-      ctx.interact("click", "制度版本");
-      await closedPolicyGate(ctx, "uc18_policy_gate_closed", polData);
+      const current = body.versions.at(-1);
+      assert.equal(current.revision, 2);
+      assert.equal(current.state, "submitted");
+      assert.equal(body.effective_revision, null);
+      assert.ok(!body.allowed_actions.includes("record_compliance_material_use"));
+      assert.equal(body.uses.length, 0);
+      const panel = ctx.page.locator("#main details[open]").filter({ has: ctx.page.getByText(current.revision_sha256, { exact: true }) });
+      await textEq(ctx, "uc18_pending_status", ctx.page.locator("#main").getByText(/^最新版 v/), "最新版 v2 · 待法遵覆核 · 目前可用版 無");
+      await textEq(ctx, "uc18_pending_scope", panel.locator(":scope > p").first(), "活動／潛在客戶／活動現場 · 既有服務 · 來源 campaign:synthetic-ux18");
+      await textEq(ctx, "uc18_pending_sha", panel.getByText(current.revision_sha256, { exact: true }), current.revision_sha256);
+      same(ctx, "uc18_no_usage", await ctx.page.getByRole("button", { name: /記錄.*合成使用/ }).count(), 0);
       same(ctx, "uc18_marketing_cannot_decide", await ctx.page.getByRole("button", { name: "提交覆核決定" }).count(), 0);
+      await textEq(ctx, "uc18_no_receipt", ctx.page.locator("#main").getByText("尚無使用證據。", { exact: true }), "尚無使用證據。");
       await ctx.after();
-      const polVer = polData.version;
-      ctx.item.original_ids = { material_id: material, policy_version: polVer };
+      ctx.item.original_ids = { material_id: material, version: body.version, revision_sha256: current.revision_sha256 };
       break;
     }
     case "UC-18.recovered": {
-      const matList = await observeJson(
-        ctx,
-        "/api/v1/compliance/materials",
-        () => ctx.visit("compliance-reviewer", "/compliance"),
-      );
-      await waitNotLoading(ctx.page);
-      const mat = (matList?.items || []).find(m => m.id === material);
-      const byTitle = mat?.title
-        ? ctx.page.locator("#main ul button").filter({ hasText: mat.title }).first()
-        : ctx.page.locator("#main ul button").filter({ hasText: material }).first();
-      const btn = (await byTitle.count() > 0) ? byTitle : ctx.page.locator("#main ul button").first();
-      await btn.waitFor({ state: "visible" });
-      const matDetail = await observeJson(
-        ctx,
-        `/api/v1/compliance/materials/${material}`,
-        () => btn.click(),
-      );
-      ctx.interact("click", "開啟已核素材核對回執");
-      await waitNotLoading(ctx.page);
+      const { body: initial } = await openMaterial(ctx, "marketing", material);
       await ctx.before();
-      await textIncludes(ctx, "uc18_recovered_history", ctx.page.locator("#main"), "來源與成本");
+      const original = materialUseProof(initial);
+      const rejection = await submitMaterialUse(ctx, material, 409);
+      assert.equal(rejection.code, "COMPLIANCE_USE_EVIDENCE_REUSED");
+      await textIncludes(ctx, "uc18_replay_denied", ctx.page.getByRole("alert"), "已存在相同使用證據，請核對使用紀錄。");
+      await ctx.extra("replay");
+      const { body: reviewed } = await openMaterial(ctx, "compliance-reviewer", material);
+      assert.equal(reviewed.version, initial.version);
+      assert.deepEqual(materialUseProof(reviewed), original);
+      const main = ctx.page.locator("#main");
+      await textIncludes(ctx, "uc18_recovered_history", main.locator("dl").filter({ hasText: "campaign:synthetic-ux18" }).locator("dd").first(), "1 筆合成使用 · NT$ 10.00");
+      const receipt = main.locator("details").filter({ has: ctx.page.locator("summary").filter({ hasText: /^v2 · uc18-placement-1 ·/ }) });
+      await receipt.locator("summary").click();
+      ctx.interact("click", "查回原始合成使用回執");
+      await textEq(ctx, "uc18_use_id", receipt.locator("p").first().locator("code").nth(0), original.use_id);
+      await textEq(ctx, "uc18_use_sha", receipt.locator("p").first().locator("code").nth(1), original.approved_revision_sha256);
+      await textEq(ctx, "uc18_use_scope", receipt.locator("p").nth(1), "活動／潛在客戶／活動現場 · campaign:synthetic-ux18 · NT$ 10.00 · 1／2");
       await ctx.after();
-      ctx.item.original_ids = { material_id: material, version: matDetail.version };
+      ctx.item.original_ids = { material_id: material, version: reviewed.version, ...original };
+      ctx.runState.materialReplay = { use_id: original.use_id, material_version: reviewed.version };
       break;
     }
     default:

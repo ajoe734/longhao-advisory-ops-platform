@@ -313,7 +313,7 @@ def _validate_version_entity_separation(item_id: str, original_ids: dict[str, ob
         if isinstance(k, str) and _is_version_key(k) and isinstance(v, str) and v.strip() in entity_values:
             raise ValueError(f"{item_id}: version key {k!r} cannot equal entity ID {v!r}")
         numeric = k in INT_VERSION_KEYS or (k == "version" and k in ITEM_CONTRACTS[item_id]["required_original_id_keys"])
-        if k == "policy_version" and item_id in {"F17", "UC-18.exception"}:
+        if k == "policy_version" and item_id == "F17":
             numeric = True
         if numeric:
             require(
@@ -449,7 +449,7 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "F16_no_attachments", "F09_no_disabled_purchase", "F09_sales_cannot_order", "x3_no_choices", "x3_empty_table",
     "uc16_no_resubmit_button",
     "x8_no_resubmit_button",
-    "uc18_marketing_cannot_decide",
+    "uc18_marketing_cannot_decide", "uc18_no_usage",
     "uc20_owner_cannot_close_finding",
     "uc19_self_cannot_approve_own_change",
     "x9_sales_no_restricted_attachment",
@@ -1269,7 +1269,7 @@ def _build_item_contracts(
         "F14": ("evidence_id", "source_id", "response_draft_id", "draft_version", "after_note_version", "support_case_id", "complaint_id", "before_version", "case_version"),
         "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "invoice_version", "refund_version"),
         "F16": ("referred_payment_id", "aml_case_id", "aml_version", "neutral_export_sha256"),
-        "F17": ("material_id", "policy_version", "policy_revision_sha256"),
+        "F17": ("material_id", "policy_version", "policy_revision_sha256", "material_version", "use_id"),
         "F18": ("audit_plan_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256"),
         "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id"),
         "F20": ("before_version", "after_query_version", "unknown_delivery", "recovery_version"),
@@ -1539,30 +1539,46 @@ def _build_item_contracts(
     contracts["UC-17.recovered"]["required_dom_checks"] = ("uc17_re_escalate_recorded", "uc17_neutral_status_only", "uc17_no_restricted_note_leak")
     contracts["UC-17.recovered"]["required_original_id_keys"] = ("aml_case_id", "payment_id", "before_version", "after_escalate_version", "case_version")
 
+    use_fields = {"revision": 2, "purpose": "event", "audience": "prospects", "channel": "event",
+                  "placement_ref": "uc18-placement-1", "cost_twd_cents": 1000, "opportunities": 2, "conversions": 1}
+    use_proof = ("approved_revision_sha256", "use_id", "reviewer_id", "creator_id")
     contracts["UC-18.entry"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials/([^/]+)$", (200,), bind_id_key="material_id", role="compliance-reviewer")]
     contracts["UC-18.entry"]["required_dom_checks"] = ("uc18_material_submitted", "uc18_sha_visible")
     contracts["UC-18.entry"]["required_original_id_keys"] = ("material_id", "version", "revision_sha256")
     contracts["UC-18.return"]["required_roles"] = {"compliance-reviewer", "marketing"}
     contracts["UC-18.return"]["required_http"] = [
-        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match_from_id_key="before_version", bind_id_key="material_id", role="compliance-reviewer", body_fields={"decision": "return", "revision": 1}),
-        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/versions$", (201,), if_match_from_id_key="after_return_version", bind_id_key="material_id", role="marketing", body_fields={"source_ref": "campaign:synthetic-ux18"}),
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match_from_id_key="before_version", bind_id_key="material_id", role="compliance-reviewer", body_fields={"decision": "return", "revision": 1}, body_id_keys={"revision_sha256": "returned_sha256"}),
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/versions$", (201,), if_match_from_id_key="after_return_version", bind_id_key="material_id", role="marketing", body_fields={"source_ref": "campaign:synthetic-ux18", "purpose": "event", "audience": "prospects", "channel": "event", "service_scope": "existing_services"}),
         _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/submissions$", (200,), if_match_from_id_key="after_revise_version", bind_id_key="material_id", role="marketing", body_id_keys={"revision": "revised_revision", "revision_sha256": "revised_revision_sha256"}),
     ]
     contracts["UC-18.return"]["required_dom_checks"] = ("uc18_returned_state", "uc18_v2_visible", "uc18_v2_submitted")
-    contracts["UC-18.return"]["required_original_id_keys"] = ("material_id", "before_version", "after_return_version", "after_revise_version", "material_version", "revised_revision", "revised_revision_sha256")
+    contracts["UC-18.return"]["required_original_id_keys"] = ("material_id", "before_version", "after_return_version", "after_revise_version", "material_version", "revised_revision", "revised_revision_sha256", "returned_sha256")
     contracts["UC-18.normal"]["required_roles"] = {"compliance-reviewer", "marketing"}
     contracts["UC-18.normal"]["required_http"] = [
         _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match_from_id_key="before_version", bind_id_key="material_id", role="compliance-reviewer", body_fields={"decision": "approve"}, body_id_keys={"revision": "approved_revision", "revision_sha256": "approved_revision_sha256"}),
-        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/uses$", (201,), if_match_from_id_key="after_approve_version", bind_id_key="material_id", role="marketing", body_id_keys={"revision": "approved_revision", "revision_sha256": "approved_revision_sha256"}),
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/uses$", (201,), if_match_from_id_key="after_approve_version", bind_id_key="material_id", role="marketing", body_fields=use_fields, body_id_keys={"revision": "approved_revision", "revision_sha256": "approved_revision_sha256"}),
     ]
     contracts["UC-18.normal"]["required_dom_checks"] = ("uc18_approved_saved", "uc18_use_recorded")
-    contracts["UC-18.normal"]["required_original_id_keys"] = ("material_id", "before_version", "after_approve_version", "material_version", "approved_revision", "approved_revision_sha256")
-    contracts["UC-18.exception"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/policies$", (200,), role="marketing")]
-    contracts["UC-18.exception"]["required_dom_checks"] = ("uc18_policy_gate_closed", "uc18_marketing_cannot_decide")
-    contracts["UC-18.exception"]["required_original_id_keys"] = ("material_id", "policy_version")
-    contracts["UC-18.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials/([^/]+)$", (200,), bind_id_key="material_id", role="compliance-reviewer")]
-    contracts["UC-18.recovered"]["required_dom_checks"] = ("uc18_recovered_history",)
-    contracts["UC-18.recovered"]["required_original_id_keys"] = ("material_id", "version")
+    contracts["UC-18.normal"]["required_original_id_keys"] = ("material_id", "before_version", "after_approve_version", "material_version", "approved_revision", *use_proof)
+    marketing_material = _rule("GET", r"^/api/v1/compliance/materials/([^/]+)$", (200,), bind_id_key="material_id", role="marketing")
+    contracts["UC-18.exception"]["required_http"] = [marketing_material]
+    contracts["UC-18.exception"]["required_dom_checks"] = (
+        "uc18_pending_status", "uc18_pending_scope", "uc18_pending_sha", "uc18_no_usage",
+        "uc18_marketing_cannot_decide", "uc18_no_receipt",
+    )
+    contracts["UC-18.exception"]["required_original_id_keys"] = ("material_id", "version", "revision_sha256")
+    contracts["UC-18.recovered"]["required_roles"] = {"marketing", "compliance-reviewer"}
+    contracts["UC-18.recovered"]["required_http"] = [
+        marketing_material,
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/uses$", (409,), expected=True,
+              if_match_from_id_key="version", bind_id_key="material_id", role="marketing",
+              body_fields=use_fields, body_id_keys={"revision_sha256": "approved_revision_sha256"}),
+        _rule("GET", r"^/api/v1/compliance/materials/([^/]+)$", (200,), bind_id_key="material_id", role="compliance-reviewer"),
+    ]
+    contracts["UC-18.recovered"]["required_dom_checks"] = (
+        "uc18_recovered_history", "uc18_replay_denied", "uc18_use_id", "uc18_use_sha", "uc18_use_scope",
+    )
+    contracts["UC-18.recovered"]["required_original_id_keys"] = ("material_id", "version", *use_proof)
 
     contracts["UC-19.entry"]["required_http"] = [_rule("GET", r"^/api/v1/people/staff$", (200,), role="hr-operator")]
     contracts["UC-19.entry"]["required_dom_checks"] = ("uc19_people_visible", "uc19_review_due_visible")
@@ -2016,6 +2032,11 @@ def _validate_stateful_writes(
             f"{item_id}: expected {after_key} ({a!r}) == {before_key} ({b!r}) + 1",
         )
 
+    if item_id in {"UC-18.normal", "UC-18.recovered"}:
+        for key in ("creator_id", "reviewer_id", "use_id"):
+            require(UUID_RE.fullmatch(str(original_ids[key])) is not None, f"{item_id}: invalid {key}")
+        require(original_ids["creator_id"] != original_ids["reviewer_id"], f"{item_id}: self approval")
+        require(HEX64.fullmatch(str(original_ids["approved_revision_sha256"])) is not None, f"{item_id}: invalid approved digest")
     if item_id == "X2":
         require_inc("before_version", "workspace_version")
     elif item_id == "F06":
@@ -2122,7 +2143,10 @@ def _validate_stateful_writes(
 
 EXACT_DOM_FIELDS = {
     "F17_policy_tbd": "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉",
-    "uc18_policy_gate_closed": "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉",
+    "uc18_pending_status": "最新版 v2 · 待法遵覆核 · 目前可用版 無",
+    "uc18_pending_scope": "活動／潛在客戶／活動現場 · 既有服務 · 來源 campaign:synthetic-ux18",
+    "uc18_no_receipt": "尚無使用證據。",
+    "uc18_use_scope": "活動／潛在客戶／活動現場 · campaign:synthetic-ux18 · NT$ 10.00 · 1／2",
     "F18_paper": "UX4 合成查核底稿",
     "x3_no_match_empty_candidates": "無匹配",
     "F06_before": "未指派",
@@ -2246,6 +2270,16 @@ def _validate_business_dom_values(
             require_exact_str(check, str(original_ids["signature_id"]))
     elif item_id == "F10":
         require_contains("F10_visible", str(original_ids["application_id"]))
+    elif item_id == "UC-18.exception":
+        require_exact_str("uc18_pending_sha", str(original_ids["revision_sha256"]))
+    elif item_id == "UC-18.normal":
+        require_contains("uc18_use_recorded", "uc18-placement-1")
+        require_contains("uc18_approved_saved", "已保存法遵決定。")
+    elif item_id == "UC-18.recovered":
+        require_contains("uc18_replay_denied", "已存在相同使用證據，請核對使用紀錄。")
+        require_contains("uc18_recovered_history", "1 筆合成使用 · NT$ 10.00")
+        require_exact_str("uc18_use_id", str(original_ids["use_id"]))
+        require_exact_str("uc18_use_sha", str(original_ids["approved_revision_sha256"]))
     elif item_id == "UC-18.entry":
         require_exact_str("uc18_sha_visible", str(original_ids["revision_sha256"]))
     elif item_id == "UC-19.normal":
@@ -2639,10 +2673,14 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
     link("UC-17.normal", "UC-17.exception", "aml_case_id", "payment_id", aml_version="case_version")
     link("UC-17.exception", "UC-17.return", "aml_case_id", "payment_id", case_version="before_version")
     link("UC-17.return", "UC-17.recovered", "aml_case_id", "payment_id", case_version="before_version")
-    link("UC-18.entry", "UC-18.return", "material_id", version="before_version")
+    link("UC-18.entry", "UC-18.return", "material_id", version="before_version", revision_sha256="returned_sha256")
+    link("UC-18.return", "UC-18.exception", "material_id", material_version="version", revised_revision_sha256="revision_sha256")
+    link("UC-18.exception", "UC-18.normal", "material_id", version="before_version", revision_sha256="approved_revision_sha256")
     link("UC-18.return", "UC-18.normal", "material_id", material_version="before_version",
          revised_revision_sha256="approved_revision_sha256")
-    link("UC-18.normal", "UC-18.recovered", "material_id", material_version="version")
+    link("UC-18.normal", "UC-18.recovered", "material_id", "use_id", "approved_revision_sha256",
+         "creator_id", "reviewer_id", material_version="version")
+    link("UC-18.recovered", "F17", "material_id", "use_id", version="material_version")
     link("UC-19.normal", "UC-19.exception", "staff_id", "change_id", "change_version", "people_version")
     link("UC-19.normal", "UC-19.recovered", "staff_id", "change_id", change_version="before_change_revision")
     link("UC-19.exception", "UC-19.recovered", "staff_id", "change_id", people_version="before_staff_revision")

@@ -96,6 +96,10 @@ def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
 
 def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
     labels = {
+        "uc18_replay_denied": "已存在相同使用證據，請核對使用紀錄。",
+        "uc18_recovered_history": "1 筆合成使用 · NT$ 10.00",
+        "uc18_approved_saved": "已保存法遵決定。",
+        "uc18_use_recorded": "uc18-placement-1",
         "f05_signer_preview_visible": str(original_ids.get("uploaded_version_id")),
         "uc19_self_pending": "個人交易申報・待覆核・",
         "uc19_reassigned_assignee_visible": str(original_ids.get("reassigned_staff_id")),
@@ -139,6 +143,9 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "x6_original_id": str(original_ids.get("signature_id")),
         "x6_reviewer_original_id": str(original_ids.get("signature_id")),
         "uc18_sha_visible": str(original_ids.get("revision_sha256")),
+        "uc18_pending_sha": str(original_ids.get("revision_sha256")),
+        "uc18_use_id": str(original_ids.get("use_id")),
+        "uc18_use_sha": str(original_ids.get("approved_revision_sha256")),
         "x5_stale_review_412_visible": "版次已更新，請重新核對後送出。",
         "forms_format_input_kept": "bad-contract",
         "forms_cross_field_input_kept": "100",
@@ -303,8 +310,12 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             before_version=4, after_approve_version=5, material_version=6,
             approved_revision=2, approved_revision_sha256="b" * 64,
         )
+    elif item_id == "UC-18.exception":
+        original_ids.update(version=4, revision_sha256="b" * 64)
     elif item_id == "UC-18.recovered":
-        original_ids.update(version=6)
+        original_ids.update(version=6, approved_revision_sha256="b" * 64)
+    elif item_id == "F17":
+        original_ids.update(material_version=6)
     elif item_id == "UC-19.exception":
         original_ids.update(people_version=6)
     elif item_id == "F16":
@@ -351,6 +362,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "receipts":
         original_ids.update(recomputed_pack_sha256=original_ids["audit_pack_sha256"])
 
+    if item_id in {"UC-18.normal", "UC-18.recovered"}:
+        original_ids.update(reviewer_id="00000000-0000-4000-8000-000000000042")
     if item_id == "X10":
         original_ids.update(baseline_revision=1, draft_revision=1, simulated_revision=2)
     if item_id == "X2":
