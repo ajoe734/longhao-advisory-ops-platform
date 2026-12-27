@@ -583,7 +583,7 @@ def test_outbox_immediate_confirmation_is_not_retried(m08, analyst, result):
     bus.lookup.assert_called_once_with(event.event_id)
 
 
-def test_outbox_interruption_before_receipt_only_reconciles_the_attempted_event(m08, analyst):
+def test_outbox_interruption_reconciles_entire_lease_and_sends_only_confirmed_missing_event(m08, analyst):
     service, repo, clock = m08["service"], m08["repository"], m08["clock"]
     series = create_series(service, analyst, "interrupted-outbox-series").data
     for version in (1, 2):
@@ -609,11 +609,14 @@ def test_outbox_interruption_before_receipt_only_reconciles_the_attempted_event(
         OutboxPublisher(repo, bus, clock=clock).run_once("interrupted")
     (first,) = broker.envelopes
     bus.publish.side_effect = None
+    broker.lookup_mode = LOOKUP_CONFIRMED_NOT_SENT
     clock.advance(31)
     assert OutboxPublisher(repo, bus, clock=clock).run_once("restarted").processed == 2
     assert len(broker.envelopes) == 2
     assert bus.publish.call_count == 2
-    bus.lookup.assert_called_once_with(first)
+    (second,) = set(broker.envelopes) - {first}
+    assert bus.lookup.call_args_list == [call(first), call(second)]
+    assert [c.args[0]["event_id"] for c in bus.publish.call_args_list] == [first, second]
     assert all(row.status == "published" and row.last_error_code is None for row in repo.snapshot().outbox.values())
 
 
@@ -1410,3 +1413,28 @@ def test_revocation_before_auto_publication_survives_restore_without_dispatch(m0
         assert OutboxPublisher(repo, bus, clock=m08["clock"]).run_once("outbox").processed == 0
     bus.publish.assert_not_called()
     bus.lookup.assert_not_called()
+
+
+def test_expired_retry_lease_after_preclaim_lock_requires_lookup(tmp_path, analyst):
+    path = SendJournal.provision(tmp_path / "journal.sqlite3")
+    world = _file_m08(path, lock_timeout_seconds=0.05)
+    _publish_one(world, analyst, "expired-after-lock")
+    repo, clock = world["repository"], world["clock"]
+    bus = LocalEventBus()
+    bus.publish = Mock(wraps=bus.publish)
+    bus.lookup = Mock(wraps=bus.lookup)
+    worker = OutboxPublisher(repo, bus, clock=clock)
+    with closing(_acquire_exclusive_lock(path)):
+        assert worker.run_once("locked").retried == 1
+    clock.advance(10)
+    (event,) = repo.snapshot().outbox.values()
+    assert worker._lease("stalled", 1) == [(TENANT, event.event_id)]
+    clock.advance(31)
+    assert worker.run_once("successor").retried == 1
+    bus.lookup.assert_called_once_with(event.event_id)
+    bus.publish.assert_not_called()
+    bus.lookup_mode = LOOKUP_CONFIRMED_NOT_SENT
+    clock.advance(10)
+    assert worker.run_once("successor").processed == 1
+    assert bus.lookup.call_count == 2
+    bus.publish.assert_called_once_with(event.envelope())

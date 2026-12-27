@@ -32,6 +32,7 @@ from modules.publication.service import PublicationService, PublishOutcome
 _LEASE_LOST = "worker_lease_lost"
 _PUBLISHER_UNKNOWN = "publisher_unknown"
 _PRESERVED_UNCONFIRMED_ERRORS = frozenset({"publisher_not_accepted", "local_bus_timeout"})
+_PRE_CLAIM_TAKEOVER = "send_journal_preclaim_takeover"
 _PRE_CLAIM_RETRY_ERRORS = frozenset({"send_journal_locked", "send_journal_unavailable"})
 
 
@@ -216,7 +217,9 @@ class OutboxPublisher:
             )
 
         is_pre_claim_retry = previous_error in _PRE_CLAIM_RETRY_ERRORS
-        require_existing_claim = previous_attempts > 0 and not is_pre_claim_retry
+        require_existing_claim = (
+            previous_attempts > 0 and not is_pre_claim_retry and previous_error != _PRE_CLAIM_TAKEOVER
+        )
         lookup_only = require_existing_claim or (previous_error is not None and not is_pre_claim_retry)
         try:
             claim = journal.claim(
@@ -393,8 +396,13 @@ class OutboxPublisher:
             for key, event in candidates:
                 # A previous owner may have stalled before recording its intent.
                 # Persist takeover even if this worker also dies before prepare.
-                if event.status == "leased" and event.last_error_code is None:
-                    event.last_error_code = _PUBLISHER_UNKNOWN
+                if event.status == "leased":
+                    if event.last_error_code is None:
+                        event.last_error_code = _PUBLISHER_UNKNOWN
+                    elif event.last_error_code in _PRE_CLAIM_RETRY_ERRORS:
+                        # A failed lock attempt need not have a journal row yet,
+                        # but its expired retry lease still requires lookup.
+                        event.last_error_code = _PRE_CLAIM_TAKEOVER
                 event.status = "leased"
                 event.lease_owner = worker_id
                 event.lease_until = lease_until

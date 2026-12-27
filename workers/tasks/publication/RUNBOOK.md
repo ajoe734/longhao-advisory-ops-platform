@@ -63,6 +63,7 @@
 
 | 錯誤碼 | 狀態 | 原因與處置 |
 | --- | --- | --- |
+| `send_journal_preclaim_takeover` | `leased` | 前次取得登記鎖前失敗，重試租約又過期。即使尚無占用列，接手仍須查原，只有確認未送才可送出。 |
 | `publisher_unknown` | `retry` / `dead_letter` | 結果未知或查無確證。人工向 broker 核對原 `event_id` 與信封；確認已收則補回執，未明不得重送。 |
 | `publisher_not_accepted` | `retry` / `dead_letter` | broker 明確回傳 `rejected`。查明拒絕原因（格式／權限／內容），確認未入列才安排處置；不視同 `publisher_unknown`。 |
 | `local_bus_timeout` | `retry` / `dead_letter` | 傳輸逾時不代表未送。保留占用標記，後續僅查原件，不盲重送。 |
