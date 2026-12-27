@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -15,6 +16,22 @@ def image(width):
 
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, 900, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(bytes((width*3 + 1)*900))) + chunk(b"IEND", b""))
+
+
+class FixtureLoop(unittest.TestCase):
+    def test_windows_loop_scoped_to_fixture(self):
+        class Config:
+            def get_loop_factory(self):
+                return asyncio.new_event_loop
+
+        config = Config()
+        with audit.fixture_loop(Config, "linux"):
+            self.assertIs(config.get_loop_factory(), asyncio.new_event_loop)
+        with self.assertRaisesRegex(RuntimeError, "shutdown"):
+            with audit.fixture_loop(Config, "win32"):
+                self.assertIs(config.get_loop_factory(), asyncio.SelectorEventLoop)
+                raise RuntimeError("shutdown")
+        self.assertIs(config.get_loop_factory(), asyncio.new_event_loop)
 
 
 class Receipt(unittest.TestCase):

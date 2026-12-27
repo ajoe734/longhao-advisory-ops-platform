@@ -30,7 +30,21 @@ def parse_manifest(markdown):
     return {row[0]: row[4].split(",") for row in rows}
 
 
+@contextmanager
+def fixture_loop(config, platform):
+    if platform != "win32":
+        yield
+        return
+    # Uvicorn 0.54 explicitly creates a Proactor loop on Windows. A reset
+    # during transport shutdown can strand connections until the fixture dies.
+    import asyncio
+    from unittest.mock import patch
+    with patch.object(config, "get_loop_factory", lambda self: asyncio.SelectorEventLoop):
+        yield
+
+
 def serve():
+    import uvicorn
     sys.path.insert(0, str(Path.cwd() / "tests/e2e/ux5_uat"))
     import run
 
@@ -82,7 +96,8 @@ def serve():
             return self.rows if (self.directory / "audit-complete").is_file() else self.rows[:1]
 
     run.AuditWorld = SuccessOnlyWorld
-    run.serve()
+    with fixture_loop(uvicorn.Config, sys.platform):
+        run.serve()
 
 
 @contextmanager
@@ -109,7 +124,8 @@ def fixture(repo, env):
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
-        require(server.returncode == 0, "fixture shutdown")
+                raise TimeoutError("fixture shutdown exceeded 15 seconds")
+        require(server.returncode == 0, f"fixture shutdown exited {server.returncode}")
 
 
 def collect(repo, output, channel, run_id, tool):
