@@ -737,6 +737,33 @@ def test_uc07_d_a_timed_out_item_stays_with_its_batch_and_a_later_request_does_n
     assert desk.outcome(second)["signature"]["state"] == "verified" and states() == ["waiting", "not_found"]
 
 
+def test_uc07_d_an_answered_item_refuses_another_query_and_signing_again_keeps_the_batch(desk):
+    """The callback came first. The query sends nothing, and the outcome and the batch already agree."""
+    first, second = same_text_pair(desk)
+    batch = desk.post("/signing-batches", {"items": [item(first), item(second)], "exclusions": [],
+                                           "credential_id": desk.credential, "signing_intent_confirmed": True})
+    assert batch.status_code == 202, batch.text
+    path = f"/signing-batches/{batch.json()['id']}"
+
+    def states():
+        return [row["state"] for row in desk.get(path)["items"]]
+
+    attempt = desk.outcome(first)["signature"]["attempts"][0]
+    assert states() == ["waiting", "waiting"]
+    assert desk.answer(first, {"id": attempt["signature_request_id"], "provider_session_ref": attempt["provider_ref"]}, "failed") == "accepted"
+    refused = desk.ask(first)
+    assert refused.status_code == 409 and refused.json()["code"] == "signature_already_settled"
+    assert desk.outcome(first)["signature"]["state"] == "failed" and states() == ["failed", "waiting"]
+    assert desk.count() == (2, 0, 0)
+
+    current = desk.get(f"/report-versions/{first['id']}")
+    retried = desk.sign(current)
+    assert retried.status_code == 202, retried.text
+    assert desk.outcome(first)["signature"]["state"] == "waiting" and states() == ["failed", "waiting"]
+    assert desk.answer(current, retried.json()) == "accepted"
+    assert desk.outcome(first)["signature"]["state"] == "verified" and states() == ["failed", "waiting"]
+
+
 # ---- shared reading (UX5-RESEARCH-W05, BUS-20-02) ----------------------------
 
 def test_shared_reading_is_reviewed_signed_and_separate_from_who_receives_the_advice(desk):

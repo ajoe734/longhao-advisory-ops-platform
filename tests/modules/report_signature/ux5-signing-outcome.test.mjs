@@ -87,6 +87,7 @@ async function mount(t, options = {}) {
       server.posts.push(post);
       if (path === "/signing-batches") return server.batch(post);
       if (path === base + "/signature-query") return server.query(post);
+      if (path === base + "/signature" && server.sign) return server.sign(post);
       throw new Error("unexpected POST " + path);
     }
     if (path === base && server.closed) return problem(404, "resource_not_found");
@@ -97,6 +98,7 @@ async function mount(t, options = {}) {
       credential_id: credential, valid_until: until, service_scope: { role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential", resource_id: server.row.id } } });
     if (path === base + "/signing-package") return server.package ? Response.json(server.package) : problem(503, "UNAVAILABLE");
     if (path === base + "/signing-candidates") return Response.json({ items: [{ ...server.row, title: "主報告", blocked_reason: null }, ...server.others] });
+    if (path === base + "/signing-outcome" && server.readOutcome) return server.readOutcome();
     if (path === base + "/signing-outcome") return server.outcome ? Response.json(server.outcome()) : problem(404, "resource_not_found");
     if (path.startsWith("/signing-batches/by-request/")) return server.find(path);
     if (path === "/signing-batches/" + id(90)) return server.readBatch();
@@ -358,6 +360,139 @@ test("UC-07-D asking about the original and returning to retry both refresh the 
   assert.deepEqual(batchRows(), ["明確失敗", "簽署成功，已核驗"]);
   assert.deepEqual(server.posts.map(post => post.path), ["/signing-batches", `/report-versions/${main.id}/signature-query`]);
 });
+
+/** A's callback has arrived while the page still shows both items waiting. */
+function settle(server, state) {
+  const signed = state === "verified";
+  server.row = signed ? { ...server.row, version: 6, state: "signed" } : { ...main, version: 6 };
+  server.outcome = () => outcome(server.row, signed ? { state, can_query: false, evidence } : { state, can_query: false, can_retry: true });
+  server.package = packaged(server.row);
+  server.readOutcome = null;
+  server.readBatch = () => Response.json(signed ? settledBatch("verified", "failed") : settledBatch("failed", "waiting"));
+}
+const onlyBatchPosted = server => assert.deepEqual(server.posts.map(post => post.path), ["/signing-batches"]);
+
+test("UC-07-D an original that already has a result refreshes its batch row too", async t => {
+  const server = await sentBatch(t);
+  settle(server, "failed");
+  server.query = () => problem(409, "signature_already_settled");
+  await click(button("查詢原簽署"));
+  assert.match(fact("signature"), /明確失敗/);
+  assert.deepEqual(batchRows(), ["明確失敗", "簽署處理中"]);
+  assert.ok(button("返回簽署重試"), "the result is shown before anyone confirms again");
+  assert.deepEqual(server.posts.map(post => post.path), ["/signing-batches", `/report-versions/${main.id}/signature-query`]);
+});
+
+test("UC-07-D reloading after a failed outcome read refreshes the batch too", async t => {
+  const server = await sentBatch(t);
+  server.readOutcome = () => problem(503, "UNAVAILABLE");
+  server.readBatch = () => Response.json(settledBatch("waiting", "waiting"));
+  await click(button("重新載入結果"));
+  assert.match(page(), /簽署結果載入失敗/);
+  assert.deepEqual(batchRows(), ["簽署處理中", "簽署處理中"]);
+  settle(server, "verified");
+  await click(button("重新載入"));
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  assert.deepEqual(batchRows(), ["簽署成功，已核驗", "明確失敗"]);
+  onlyBatchPosted(server);
+});
+
+for (const [state, text, rows] of [["verified", /簽署成功，已核驗/, ["簽署成功，已核驗", "明確失敗"]], ["failed", /明確失敗/, ["明確失敗", "簽署處理中"]]]) {
+  test(`UC-07-D reloading a failed batch read refreshes a ${state} outcome too`, async t => {
+    const server = await sentBatch(t);
+    await click(button("重新載入結果"));
+    assert.match(page(), /批次結果更新失敗，以下是先前的結果/);
+    assert.match(fact("signature"), /簽署處理中/);
+    settle(server, state);
+    await click(button("重新載入批次"));
+    assert.deepEqual(batchRows(), rows);
+    assert.match(fact("signature"), text);
+    assert.doesNotMatch(page(), /批次結果更新失敗/);
+    onlyBatchPosted(server);
+  });
+}
+
+test("UC-07-D each reading keeps its own failure and retry when the other succeeds", async t => {
+  const server = await sentBatch(t);
+  settle(server, "verified");
+  const { readBatch } = server;
+  server.readBatch = () => problem(503, "UNAVAILABLE");
+  await click(button("重新載入結果"));
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  assert.match(page(), /批次結果更新失敗，以下是先前的結果/);
+  Object.assign(server, { readOutcome: () => problem(503, "UNAVAILABLE"), readBatch });
+  await click(button("重新載入批次"));
+  assert.match(page(), /簽署結果載入失敗/);
+  assert.deepEqual(batchRows(), ["簽署成功，已核驗", "明確失敗"]);
+  server.readOutcome = null;
+  await click(button("重新載入"));
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  onlyBatchPosted(server);
+});
+
+test("UC-07-D signing again on its own shows the new request and leaves the original batch alone", async t => {
+  const server = await sentBatch(t);
+  settle(server, "failed");
+  await click(button("重新載入結果"));
+  server.others = [];
+  server.sign = () => {
+    server.row = { ...main, version: 7, state: "signature_pending", allowed_actions: [] };
+    server.outcome = () => outcome(server.row, { state: "waiting" });
+    return Response.json({ id: id(32), tenant_id: main.tenant_id, version: 1, created_at: at, updated_at: at, purpose: "analyst_report", subject_id: main.id,
+      expires_at: until, provider_session_ref: "synthetic", redirect_url: "https://provider.invalid/", status: "pending", allowed_actions: [],
+    }, { status: 202, headers: { ETag: '"1"', "Idempotency-Replayed": "false" } });
+  };
+  await click(button("返回簽署重試"));
+  await click(button("查詢本人簽署資格"));
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.match(fact("signature"), /簽署處理中/);
+  assert.deepEqual(batchRows(), ["明確失敗", "簽署處理中"]);
+  server.row = { ...server.row, version: 8, state: "signed" };
+  server.outcome = () => outcome(server.row, { state: "verified", can_query: false, evidence });
+  await click(button("重新載入結果"));
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  assert.deepEqual(batchRows(), ["明確失敗", "簽署處理中"]);
+  assert.deepEqual(server.posts.map(post => post.path), ["/signing-batches", `/report-versions/${main.id}/signature`]);
+});
+
+test("S07.2 an older outcome answer never replaces a newer one", async t => {
+  const server = await sentBatch(t);
+  const replies = [], older = server.outcome();
+  await click(button("重新載入結果"));
+  assert.match(page(), /批次結果更新失敗/);
+  settle(server, "verified");
+  const newer = server.outcome();
+  // The batch stays unread, so its panel keeps offering the reload that starts each read.
+  server.readBatch = () => problem(503, "UNAVAILABLE");
+  server.readOutcome = () => new Promise(done => replies.push(done));
+  await click(button("重新載入批次"));
+  await click(button("重新載入批次"));
+  assert.equal(replies.length, 2);
+  const reply = (index, value) => act(async () => { replies[index](Response.json(value)); await new Promise(done => setTimeout(done)); });
+  await reply(1, newer);
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  await reply(0, older);
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  onlyBatchPosted(server);
+});
+
+for (const late of [() => problem(409, "signature_already_settled"), () => Response.json({ result: "failed" })]) {
+  test(`S07.2 a late query answer (${late().status}) leaves a signer who went back to S07.1 there`, async t => {
+    const server = await sentBatch(t);
+    let answer;
+    server.query = () => new Promise(done => { answer = done; });
+    await click(button("查詢原簽署"));
+    settle(server, "failed");
+    await click(button("重新載入結果"));
+    await click(button("返回簽署重試"));
+    await click(button("查詢本人簽署資格"));
+    await act(async () => { answer(late()); await new Promise(done => setTimeout(done)); });
+    assert.ok(!document.querySelector("#outcome-title"));
+    assert.match(page(), /整包預覽：合成研究 v2/);
+    assert.deepEqual(batchRows(), ["明確失敗", "簽署處理中"]);
+  });
+}
 
 test("a batch that never arrived is confirmed absent before it can be sent again", async t => {
   const server = await mount(t, { others: [second], batch: () => { throw new TypeError("offline"); } });

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { idempotencyKey, taipeiTime, useViewState } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import type { FetchM07Api } from "./api";
@@ -28,23 +28,33 @@ const events: Record<string, string> = {
 const settled: SignatureOutcomeState[] = ["failed", "cancelled", "not_found", "expired", "mismatch"];
 
 /** S07.2. Three separate facts, the original request and whoever has to act. There is no publish button. */
-export function SigningOutcome({ api, reportVersionId, onRetry, onChanged }: {
+export function SigningOutcome({ api, reportVersionId, revision, onRetry, onRefresh }: {
   api: FetchM07Api; reportVersionId: string;
+  /** Raised by the page for every refresh. The outcome is read again with each new value. */
+  revision: number;
   /** Back to S07.1. Offered only once the original is known not to have been signed. */
-  onRetry: () => void; onChanged: () => void;
+  onRetry: () => void;
+  /** The only way to read again, so this outcome, the version and the batch are never refreshed apart. */
+  onRefresh: () => void;
 }) {
-  const [state, reload] = useViewState<ViewState<SigningOutcomeModel>>(
+  const [state] = useViewState<ViewState<SigningOutcomeModel>>(
     () => api.getSigningOutcome(reportVersionId).then((value) => ({ kind: "ready" as const, value }))
-      .catch((failure) => failedState<SigningOutcomeModel>(failure)), { kind: "loading" }, [api, reportVersionId]);
+      .catch((failure) => failedState<SigningOutcomeModel>(failure)), { kind: "loading" }, [api, reportVersionId, revision]);
   const [querying, setQuerying] = useState(false);
   const [message, setMessage] = useState("");
   // An unanswered query keeps its key, so asking again reads the same receipt.
   const key = useRef<string | null>(null);
+  // An answer that arrives after the signer went back to S07.1 must not bring S07.2 back.
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => { live.current = false; };
+  }, []);
   const retryRule = useMemo(() => "原筆已確認未成立且內容未變，才能重新確認後送出新的簽署。原紀錄會保留。", []);
   if (state.kind === "loading") return <StatePanel kind="loading" title="簽署結果" />;
   if (state.kind === "denied") return <StatePanel kind="denied" reference={state.correlationId ?? "未提供"} />;
   if (state.kind !== "ready") return <StatePanel kind="failed" title="簽署結果載入失敗"
-    reference={state.kind === "error" ? state.problem.correlation_id : reportVersionId} retry={reload} />;
+    reference={state.kind === "error" ? state.problem.correlation_id : reportVersionId} retry={onRefresh} />;
   const { value } = state;
   const { signature, reading, delivery, blocker } = value;
   const last = signature.attempts.at(-1);
@@ -55,13 +65,14 @@ export function SigningOutcome({ api, reportVersionId, onRetry, onChanged }: {
     key.current ??= idempotencyKey("query_original_signature");
     try {
       const { result } = await api.queryOriginalSignature(reportVersionId, key.current);
+      if (!live.current) return;
       key.current = null;
       setMessage(events[`query_${result}`] ?? "已查詢原筆。");
-      onChanged();
-      reload();
+      onRefresh();
     } catch (failure) {
+      if (!live.current) return;
       const problem = failedState(failure);
-      if (problem.kind === "error" && problem.problem.code === "signature_already_settled") { key.current = null; reload(); }
+      if (problem.kind === "error" && problem.problem.code === "signature_already_settled") { key.current = null; onRefresh(); }
       else setMessage("查詢未完成，原筆仍待查。請稍後再查詢，勿重新簽署。");
     } finally { setQuerying(false); }
   }
@@ -113,7 +124,7 @@ export function SigningOutcome({ api, reportVersionId, onRetry, onChanged }: {
         : blocker.open === "publication" ? `#/publications/${blocker.target_id ?? "synthetic-id"}` : "#/operations/jobs"}>檢視發布阻塞</a>}
       {reading.publication_ids[0] && <a href={`#/deliveries?publication=${reading.publication_ids[0]}`}>前往交付</a>}
       <a href={`#/reviews/${value.review_case_id}`}>回原研究</a>
-      <button type="button" onClick={() => { onChanged(); reload(); }}>重新載入結果</button>
+      <button type="button" onClick={onRefresh}>重新載入結果</button>
     </div>
     <details><summary>證據時間軸（{value.timeline.length}）</summary>
       <ol>{value.timeline.map((row, index) => <li key={index}>{taipeiTime(row.at)} · {events[row.event] ?? row.event}{row.ref && ` · ${row.ref}`}</li>)}</ol>

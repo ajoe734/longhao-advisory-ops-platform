@@ -41,6 +41,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   const [selection, setSelection] = useState<Selection>({});
   const [changed, setChanged] = useState<string[]>([]);
   const [outcome, setOutcome] = useState(false);
+  const [outcomeRevision, setOutcomeRevision] = useState(0);
   const [batch, setBatch] = useState<SigningBatch | null>(null);
   const [batchStale, setBatchStale] = useState(false);
   const store = useMemo(() => batchStore(id), [id]);
@@ -95,8 +96,10 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     setError(null);
     reread();
   };
-  /** Read the version and the batch again without taking the S07.2 page away. */
+  /** Read the outcome, the version and the batch again without taking the S07.2 page away. Every S07.2 control uses this. */
   const refresh = () => {
+    setOutcome(true);
+    setOutcomeRevision((now) => now + 1);
     refreshBatch();
     const turn = ++versionRead.current;
     void api.getReportVersion(id).then((result) => {
@@ -309,14 +312,14 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     <>
       <RecoveryLink kind="signature" roles={identity?.roles} />
       {view.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(view.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
-      {batch && <BatchResult batch={batch} current={id} stale={batchStale} onReload={refreshBatch} />}
+      {batch && <BatchResult batch={batch} current={id} stale={batchStale} onReload={sent ? refresh : refreshBatch} />}
       {sent ? <>
         {lostBatch && <section className="panel" role="status">
           <p>批次簽署結果待查，請依原批次鍵找回完整清單，不會重新送出簽署。</p>
           <button type="button" disabled={pending} onClick={() => void findBatch()}>查詢原批次</button>
         </section>}
         <ActionError error={error} />
-        <SigningOutcome api={api} reportVersionId={id} onChanged={() => { setOutcome(true); refresh(); }} onRetry={() => { setOutcome(false); reload(); }} />
+        <SigningOutcome api={api} reportVersionId={id} revision={outcomeRevision} onRefresh={refresh} onRetry={() => { setOutcome(false); reload(); }} />
         {/* The exact package that was sent. Its button stays off. */}
         {!outcomeOnly && <SignatureConfirmation state={view} signer={signer} onConfirmSign={() => undefined} onReload={reload} />}
       </> : <>
