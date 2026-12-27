@@ -1320,10 +1320,10 @@ def _build_item_contracts(
     ]
     contracts["X5"]["required_dom_checks"] = (
         "x5_draft_visible", "x5_v1_returned_visible", "x5_stale_review_412_visible",
-        "x5_scope_pending_visible", "x5_draft_cannot_freeze", "x5_zero_publication_for_draft", "x5_zero_delivery_for_draft",
+        "x5_scope_pending_visible", "x5_control_publication", "x5_control_delivery", "x5_draft_cannot_freeze", "x5_zero_publication_for_draft", "x5_zero_delivery_for_draft",
     )
     contracts["X5"]["required_original_id_keys"] = (
-        "review_case_id", "v1_version_id", "v2_version_id",
+        "review_case_id", "v1_version_id", "v2_version_id", "publication_id", "delivery_id",
         "v1_version_number", "v2_version_number", "review_version", "upload_version", "v1_revision", "returned_revision", "reupload_version",
     )
     contracts["X6"]["required_roles"] = {"compliance-reviewer", "analyst-reviewer"}
@@ -2172,6 +2172,8 @@ def _validate_business_dom_values(
             require_exact_str(name, EXACT_DOM_FIELDS[name])
 
     if item_id == "X5":
+        require_contains("x5_control_publication", str(original_ids["publication_id"]))
+        require_contains("x5_control_delivery", str(original_ids["delivery_id"]))
         require_contains("x5_draft_visible", str(original_ids["review_case_id"]))
         require_exact_str("x5_stale_review_412_visible", "版次已更新，請重新核對後送出。")
     elif item_id == "forms":

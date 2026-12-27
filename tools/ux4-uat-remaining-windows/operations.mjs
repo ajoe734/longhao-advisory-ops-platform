@@ -1731,6 +1731,24 @@ async function runFlowSales(ctx) {
 // ---------------------------------------------------------------------------
 // 4. Individual screens (F01..F21)
 // ---------------------------------------------------------------------------
+// M09 deliveries refer to a publication, never directly to a report version.
+export function checkDraftIsolation(publications, deliveries, drafts) {
+  const versions = new Map();
+  assert.ok(publications.length && deliveries.length, "X5 missing control records");
+  for (const item of publications) {
+    assert.ok(item.id && item.report_version_id && !versions.has(item.id), "X5 missing or duplicate publication");
+    versions.set(item.id, item.report_version_id);
+  }
+  const delivered = deliveries.map(row => {
+    assert.ok(row.id && versions.has(row.publication_id), "X5 unknown delivery publication");
+    return versions.get(row.publication_id);
+  });
+  return {
+    published: drafts.some(id => publications.some(p => p.report_version_id === id)),
+    delivered: drafts.some(id => delivered.includes(id)),
+  };
+}
+
 function currentUpload(result, number) {
   const currentId = result?.report?.current_version_id;
   const versions = result?.versions?.filter(row => row.id === currentId);
@@ -3014,29 +3032,34 @@ async function runCross(ctx) {
       same(ctx, "x5_draft_cannot_freeze", !canFreeze && ((await freezeBtn.count()) === 0 || await freezeBtn.first().isDisabled()), true, "dom");
 
       // 5) Zero publication & zero delivery for v1/v2 (never fill review_case_id into member filter!)
-      const pubList = await observeJson(ctx, "/api/v1/publications", () => ctx.visit("service-agent", "/publications"));
-      await waitNotLoading(ctx.page);
-      const draftPubs = pubList.items.filter(p => p.report_version_id === v1.id || p.report_version_id === v2.id);
-      const pubMainText = normalizeText(await ctx.page.locator("#main").innerText());
-      same(
-        ctx,
-        "x5_zero_publication_for_draft",
-        draftPubs.length > 0 || pubMainText.includes(v1.id) || pubMainText.includes(v2.id),
-        false,
-        "dom",
-      );
+      // UI-17 requires a route parameter. M maps synthetic-id to the list view.
+      const pubList = await observeJson(ctx, "/api/v1/publications", () => ctx.visit("service-agent", "/publications/synthetic-id"));
+      const main = ctx.page.locator("#main");
+      assert.ok(!pubList.next_cursor, "X5 incomplete publication list");
+      for (const pub of pubList.items) {
+        const row = main.getByRole("row").filter({ hasText: pub.id });
+        await row.locator("summary").click();
+        ctx.interact("click", "簽署與受眾快照", pub.id);
+        await textEq(ctx, "x5_published_version", row.getByText(`報告版本 ${pub.report_version_id}`, { exact: true }),
+          `報告版本 ${pub.report_version_id}`);
+      }
+      await textIncludes(ctx, "x5_control_publication", main, model.publication);
+      const publicationText = await main.innerText();
+      await ctx.extra("publications");
       const delivData = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("delivery-operator", "/deliveries"));
-      await waitNotLoading(ctx.page);
-      const draftDelivs = delivData.items.filter(r =>
-        r.report_version_id === v1.id || r.report_version_id === v2.id,
-      );
-      const deliveryText = await ctx.page.locator("#main").innerText();
-      same(ctx, "x5_zero_delivery_for_draft", draftDelivs.length > 0 || [v1, v2].some(row => deliveryText.includes(row.id)), false, "dom");
+      assert.ok(!delivData.next_cursor, "X5 incomplete delivery list");
+      await main.getByText(model.delivery, { exact: false }).first().waitFor({ state: "visible" });
+      await textIncludes(ctx, "x5_control_delivery", main, model.delivery);
+      const deliveryText = await main.innerText();
+      const drafts = [v1.id, v2.id];
+      const isolation = checkDraftIsolation(pubList.items, delivData.items, drafts);
+      same(ctx, "x5_zero_publication_for_draft", isolation.published || drafts.some(id => publicationText.includes(id)), false);
+      same(ctx, "x5_zero_delivery_for_draft", isolation.delivered || drafts.some(id => deliveryText.includes(id)), false);
       await ctx.after();
       ctx.runState.draftV1Id = v1.id;
       ctx.runState.draftV2Id = v2.id;
       ctx.item.original_ids = {
-        review_case_id: draft,
+        review_case_id: draft, publication_id: model.publication, delivery_id: model.delivery,
         upload_version: uploadVersion,
         v1_revision: v1.version,
         returned_revision: currentUpload(returned.body, 1).version,

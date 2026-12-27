@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  checkDraftIsolation,
   EXECUTION_ORDER,
   EXPECTED_PRODUCT_SHA,
   EXPECTED_TOOL_SHA,
@@ -617,14 +618,21 @@ test("X5 requires the stale review 412 and the workbench notice, before checking
     const response = (url, body, method = "GET", code = 200) => ({ responses: [{ url, body, method, status: code }] });
     let version = 0, reviews = 0;
     const { ctx, item } = makeFakeCtx("X5", {
-      records: { draft: "draft" },
+      records: { draft: "draft", model: { publication: "pub-1", delivery: "delivery-1" } },
       routeHandler(event, { route, target }) {
         if (event === "visit") {
           if (route === "/reviews/draft") return { ...response(path, { version: 1 }), text: "draft 已記錄 v1 的退回修訂。 發布範圍待整合驗證，此版可編修及覆核。" };
           if (route === "/report-versions/v2/sign") return response("/api/v1/report-versions/v2", { allowed_actions: [] });
-          if (route === "/publications") return response("/api/v1/publications", { items: published ? [{ report_version_id: "v2" }] : [] });
-          if (route === "/deliveries") return response("/api/v1/deliveries", { items: [] });
+          if (route === "/publications/synthetic-id") {
+            const versionId = published ? "v2" : "signed";
+            return { ...response("/api/v1/publications", { items: [{ id: "pub-1", report_version_id: versionId }] }),
+              text: `pub-1 報告版本 ${versionId}` };
+          }
+          if (route === "/deliveries") return { ...response("/api/v1/deliveries", {
+            items: [{ id: "delivery-1", publication_id: "pub-1" }],
+          }), text: "交付 delivery-1" };
         }
+        if (target?.endsWith(">>summary")) return {};
         if (target === "reload") return response(path + "/research-workbench", { report: {} });
         if (target.endsWith(":上傳並建立新版本")) {
           const id = "v" + ++version;
@@ -1529,4 +1537,19 @@ test("F16 compares every exported row with only the neutral application columns"
   for (const bad of [csv + ",case", csv.replace("已通過", "未通過"), csv.replace("0001", "0002")]) {
     assert.throws(() => verifyNeutralExport(rows, Buffer.from(bad)), /unexpected neutral export/);
   }
+});
+
+test("X5 joins the delivery to its publication and fails closed without a complete control", () => {
+  const pubs = [{ id: "p", report_version_id: "signed" }, { id: "other", report_version_id: "v1" }];
+  const deliveries = [{ id: "d", publication_id: "p" }];
+  const check = () => checkDraftIsolation(pubs, deliveries, ["v1", "v2"]);
+  assert.deepEqual(check(), { published: true, delivered: false });
+  pubs[0].report_version_id = "v2";
+  assert.deepEqual(check(), { published: true, delivered: true });
+  pubs.pop();
+  pubs[0].report_version_id = "signed";
+  assert.deepEqual(check(), { published: false, delivered: false });
+  deliveries[0].publication_id = "missing";
+  assert.throws(check, /unknown delivery publication/);
+  assert.throws(() => checkDraftIsolation([], deliveries, ["v1", "v2"]), /missing control/);
 });

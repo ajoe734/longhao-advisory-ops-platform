@@ -112,6 +112,8 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F10_visible": str(original_ids.get("application_id")),
         "uc19_trade_submitted": "個人交易申報・待覆核・",
         "x10_funnel_v1": "v1",
+        "x5_control_publication": str(original_ids.get("publication_id")),
+        "x5_control_delivery": str(original_ids.get("delivery_id")),
         "x5_draft_visible": str(original_ids.get("review_case_id")),
         "x5_v1_returned_visible": "退回",
         "x5_scope_pending_visible": "發布範圍待整合驗證",
