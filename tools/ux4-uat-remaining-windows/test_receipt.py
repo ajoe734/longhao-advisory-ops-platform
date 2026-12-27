@@ -63,8 +63,28 @@ def _sample_value_for_id_key(key: str) -> object:
         return "valid_delivery_rate"
     if key in ("version", "before_staff_revision", "before_change_revision", "recuse_revision", "revised_revision", "approved_revision") or key.endswith("_version") or key.endswith("_version_number"):
         return 1
-    if key in ("dates", "payment_ids", "catalog_ids", "models", "sales_s01"):
+    if key == "payment_ids":
+        return [
+            "00000000-0000-4000-8000-0000000000c1",
+            "00000000-0000-4000-8000-0000000000c2",
+            "00000000-0000-4000-8000-0000000000c3",
+        ]
+    if key == "models":
+        return ["MODEL-SYN-01", "model-b"]
+    if key in ("dates", "catalog_ids", "sales_s01"):
         return [sample_uuid]
+    if key == "qualification_effective_at":
+        return "2026-12-27T00:00:00+00:00"
+    if key == "qualification_valid_until":
+        return "2027-12-27T00:00:00+00:00"
+    if key == "review_due_at":
+        return "2027-01-26T00:00:00+00:00"
+    if key == "approval_at":
+        return "2026-12-27T11:44:04Z"
+    if key == "approval_note":
+        return "合成範圍覆核"
+    if key == "restricted_evidence_preview":
+        return "AML 合成作業證據"
     if key == "recipient_count":
         return 2
     if key in ("v1_mature_denominator", "v2_mature_denominator", "mature_cohort_denominator", "upgrade_denominator", "renewal_denominator"):
@@ -273,7 +293,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F08_visible": "PSP 與銀行差異",
         "F09_sales_queue_denied": "無權限",
         "F10_new_app_progress_visible": "訂閱進度",
-        "F10_receipts_visible": "LegendFlow 同步",
+        "F10_legendflow_sync": f"已收到合成回執 synthetic-legendflow:{original_ids.get('application_id')}",
         "F11_visible": str(original_ids.get("model_delivery")),
         "F11_unknown_notice": "結果未明，僅查詢原交付，不重送。",
         "F14_visible": "客服",
@@ -286,18 +306,21 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "handoff_complaint_queue": "獨立法遵／申訴",
         "audit_plans_heading": "年度／專案稽核",
         "receipts_audit_events_visible": "稽核事件",
-        "uc20_plan_selected": "證據包封存",
+        "uc20_scope_target": str(original_ids.get("scope_aggregate_id")),
+        "uc20_sample_in_scope": f"內控例外 · {original_ids.get('scope_aggregate_id')} · m14.record_control_exception · recorded",
         "uc20_remediation_submitted": "已提交改善證據",
-        "uc20_reviewer_workspace": "年度／專案稽核",
+        "uc20_plan_report_issued": "專案 · 報告已留存 · 制度狀態 TBD",
+        "uc21_lookup_timeline_entry": "2026/12/27 · 財務作業員 · 查原筆：結果未知",
+        "uc21_handoff_timeline_entry": "2026/12/27 · 財務作業員 · 交接 財務覆核員",
         "uc17_referral_received": "已收件。",
         "uc17_edd_recorded": "uc17_edd_review",
+        "uc17_restricted_evidence_id": str(original_ids.get("restricted_evidence_id")),
         "uc17_sales_denied_case": "無權限檢視此資料",
         "uc17_escalate_recorded": "uc17_escalate_for_return",
         "uc17_return_reason_visible": "uc17_supervisor_return_info",
         "uc17_re_escalate_recorded": "uc17_re_escalate",
         "uc17_neutral_status_only": "申請檢核狀態",
         "uc19_people_visible": "人員資格與權限",
-        "uc19_review_due_visible": "複核期限",
         "uc19_hr_people_visible": "人員資格與權限",
         "uc19_recuse_recorded": "迴避已記錄。",
         "uc19_reassign_recorded": "改派已記錄。",
@@ -375,6 +398,11 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         return {"check": chk, "kind": "dom", "passed": True, "expected": 900.01, "actual": 900.01}
     if item_id == "midnight" and chk == "revenue:posted:3:total":
         return {"check": chk, "kind": "dom", "passed": True, "expected": "104000", "actual": "104000"}
+    if item_id == "F10" and chk == "F10_legendflow_sync":
+        ref = f"synthetic-legendflow:{original_ids['application_id']}"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {ref}", "actual": f"已收到合成回執 {ref}"}
+    if item_id == "UC-20.recovered" and chk == "uc20_plan_report_issued":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 報告已留存", "actual": "專案 · 報告已留存 · 制度狀態 TBD"}
     if chk in labels and chk not in exact:
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {labels[chk]}", "actual": labels[chk]}
     if chk in exact:
@@ -397,6 +425,12 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     if chk == "f05_source_download_sha256":
         dl_sha = str(original_ids["source_download_sha256"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": "64-hex sha256 and bytes > 0", "actual": {"sha256": dl_sha, "bytes": 64}}
+    if item_id == "F04" and chk == "F04_review_href":
+        val = f"#/reviews/{original_ids['review_case_id']}"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+    if item_id == "F10" and chk == "F10_contract_href":
+        val = f"#/contracts/{original_ids['upgrade_contract_id']}"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
     if chk in ro.HASH_ROUTE_CHECKS:
         return {"check": chk, "kind": "dom", "passed": True, "expected": "#/crm/funnel", "actual": "#/crm/funnel"}
     if item_id == "UC-15.normal":
@@ -428,11 +462,57 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     if item_id == "UC-20.normal" and chk == "uc20_evidence_pack_sha":
         pack_sha = str(original_ids["evidence_pack_sha256"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"證據包 {pack_sha}"}
-    if item_id == "UC-20.return" and chk == "uc20_finding_returned":
-        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 退回補正", "actual": "退回補正"}
+    if item_id == "UC-17.normal" and chk == "uc17_restricted_evidence_preview":
+        val = str(original_ids["restricted_evidence_preview"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+    if item_id == "UC-19.entry":
+        if chk == "uc19_signer_id_visible":
+            val = f"人員 ID {original_ids['staff_id']}・版本 {original_ids['people_version']}"
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+        if chk == "uc19_signer_roles_visible":
+            return {"check": chk, "kind": "dom", "passed": True, "expected": "analyst、analyst_signer", "actual": "analyst、analyst_signer"}
+        if chk == "uc19_review_due_visible":
+            return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 複核期限", "actual": "複核期限 2027/1/26 下午7:44:32"}
+        if chk == "uc19_qual_effective_visible":
+            qid = str(original_ids["qualification_change_id"])
+            return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes 異動編號 {qid}・預定生效", "actual": f"異動編號 {qid}・預定生效 2026/12/27 下午7:44:33"}
+        if chk == "uc19_qual_valid_until":
+            val = str(original_ids["qualification_valid_until"])
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+    if item_id == "UC-20.entry":
+        if chk == "uc20_scope_sha256":
+            val = str(original_ids["scope_sha256"])
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+        if chk == "uc20_scope_approved":
+            val = f"核定 {original_ids['approval_at']} · {original_ids['approval_actor_id']} · {original_ids['approval_note']}"
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
     if item_id == "UC-20.recovered" and chk == "uc20_board_report_sha":
         report_sha = str(original_ids["report_sha256"])
-        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {report_sha}", "actual": f"報告 SHA-256 {report_sha}"}
+        return {"check": chk, "kind": "dom", "passed": True, "expected": report_sha, "actual": report_sha}
+    if item_id == "F04":
+        if chk == "F04_event_visible":
+            val = str(original_ids["event_id"])
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+        if chk == "F04_review_href":
+            val = f"#/reviews/{original_ids['review_case_id']}"
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+    if item_id == "F10":
+        if chk == "F10_models_count":
+            return {"check": chk, "kind": "dom", "passed": True, "expected": 2, "actual": 2}
+        if chk == "F10_models_visible":
+            val = "、".join(str(m) for m in original_ids["models"])
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+        if chk == "F10_contract_href":
+            val = f"#/contracts/{original_ids['upgrade_contract_id']}"
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+        if chk == "F10_preceding_contract":
+            val = str(original_ids["contract_id"])
+            return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+    if item_id == "midnight" and chk == "midnight:midnight:payment_ids":
+        val = ",".join(str(p) for p in original_ids["payment_ids"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
+    if item_id == "UC-20.return" and chk == "uc20_finding_returned":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 退回補正", "actual": "退回補正"}
     if item_id == "UC-21.normal" and chk == "uc21_original_delivery_matches":
         did = str(original_ids["unknown_delivery"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": did, "actual": did}
@@ -711,6 +791,15 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     for position, row in enumerate(http_responses, 1):
         row["sequence"] = position
     assertions = [_sample_assertion(item_id, chk, original_ids) for chk in dom_checks]
+    if item_id in ("forms", "F15"):
+        psha = str(original_ids["preview_sha256"])
+        assertions.append({"check": "refund_preview_sha256", "kind": "data", "passed": True, "expected": "64-hex sha256", "actual": psha})
+    if item_id == "F01":
+        aid = str(original_ids["approval_id"])
+        assertions.append({"check": "F01_approval_id", "kind": "data", "passed": True, "expected": aid, "actual": aid})
+    if item_id == "F02":
+        iid = str(original_ids["isolated_id"])
+        assertions.append({"check": "F02_isolated_id", "kind": "data", "passed": True, "expected": "distinct quarantined catalog UUID", "actual": iid})
     roles_used = sorted(contract["required_roles"])  # type: ignore[arg-type]
     if item_id == "X9":
         roles_used.append(str(original_ids["cross_tenant_identity"]))
@@ -1380,7 +1469,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("UC-18.return", lambda it: next(r for r in it["http_responses"] if r["path"].endswith("/decisions"))["request_body"].__setitem__("decision", "approve"), "body_fields"),
             ("UC-19.recovered", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").__setitem__("role", "hr-supervisor"), "role=compliance-supervisor"),
             ("UC-20.normal", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_evidence_pack_sha").update(expected="includes SHA-256", actual="SHA-256"), "must verify"),
-            ("UC-20.recovered", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_board_report_sha").update(expected="includes 報告 SHA-256", actual="報告 SHA-256"), "must verify"),
+            ("UC-20.recovered", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_board_report_sha").update(expected="includes 報告 SHA-256", actual="報告 SHA-256"), "must equal"),
             ("midnight", lambda it: next(a for a in it["assertions"] if a["check"] == "midnight:midnight:total").update(expected=999, actual=999), "midnight total must equal 109200"),
         ]
         for iid, mut, err in uc_cases:
@@ -2568,6 +2657,139 @@ class RemainingReceiptTests(unittest.TestCase):
                     product_sha=ro.EXPECTED_PRODUCT_SHA,
                     uat_pr=120,
                     runner_sha="a85700919c8aac0dc1518b9589859e2e9f8946c0",
+                )
+
+    def test_pr625_round2_findings_1_to_4_regressions_and_rejects_4d7323fe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "rem"
+            root.mkdir(parents=True)
+            base, _, _ = _build_bundle(root, "remaining-all")
+            expected_ids = set(ro.SCOPES["remaining-all"])
+            images = base["images"]
+
+            def _item(iid: str, mutator):
+                it = deepcopy(next(x for x in base["items"] if x["id"] == iid))
+                mutator(it)
+                return it
+
+            # Finding 1 (P1): UC-19.entry rejects marketing / blank review_due / wrong valid_until / staff_id mismatch
+            for desc, fn in [
+                ("marketing_role", lambda it: next(a for a in it["assertions"] if a["check"] == "uc19_signer_roles_visible").update(expected="marketing", actual="marketing")),
+                ("blank_review_due", lambda it: next(a for a in it["assertions"] if a["check"] == "uc19_review_due_visible").update(actual="複核期限 —")),
+                ("wrong_valid_until", lambda it: next(a for a in it["assertions"] if a["check"] == "uc19_qual_valid_until").update(actual="2099-01-01T00:00:00+00:00")),
+                ("inverted_dates", lambda it: it["original_ids"].update(qualification_effective_at="2028-12-27T00:00:00+00:00")),
+                ("http_unbound_staff", lambda it: it["original_ids"].update(staff_id="00000000-0000-4000-8000-0000000000ff")),
+            ]:
+                with self.assertRaises(ValueError, msg=f"UC-19.entry {desc} must fail"):
+                    ro._validate_item(_item("UC-19.entry", fn), expected_ids, images, None, {})
+            # Handoff: UC-19.entry.staff_id must match UC-19.normal.staff_id
+            bad_ho = deepcopy(base)
+            u19e = next(x for x in bad_ho["items"] if x["id"] == "UC-19.entry")
+            new_sid = "00000000-0000-4000-8000-0000000000e9"
+            u19e["original_ids"]["staff_id"] = new_sid
+            for a in u19e["assertions"]:
+                if a["check"] == "uc19_signer_id_visible":
+                    a["expected"] = a["actual"] = f"人員 ID {new_sid}・版本 1"
+            for h in u19e["http_responses"]:
+                if h["path"].startswith("/api/v1/people/staff/"):
+                    h["path"] = f"/api/v1/people/staff/{new_sid}"
+            with self.assertRaisesRegex(ValueError, "staff_id"):
+                ro.validate_operations_data(
+                    bad_ho, expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=120, runner_sha=RUNNER_SHA,
+                )
+
+            # Finding 2 (P1): UC-17.normal rejects missing/echoed/wrong restricted evidence preview
+            for desc, fn in [
+                ("missing_ev_id", lambda it: it.update(assertions=[a for a in it["assertions"] if a["check"] != "uc17_restricted_evidence_id"])),
+                ("echoed_reason", lambda it: (it["original_ids"].update(restricted_evidence_preview="uc17_edd_review"), next(a for a in it["assertions"] if a["check"] == "uc17_restricted_evidence_preview").update(expected="uc17_edd_review", actual="uc17_edd_review"))),
+                ("wrong_preview", lambda it: next(a for a in it["assertions"] if a["check"] == "uc17_restricted_evidence_preview").update(actual="WRONG")),
+            ]:
+                with self.assertRaises(ValueError, msg=f"UC-17.normal {desc} must fail"):
+                    ro._validate_item(_item("UC-17.normal", fn), expected_ids, images, None, {})
+
+            # Finding 3a (P2): UC-21.return rejects wrong handoff role / missing timeline / resubmit button
+            for desc, fn in [
+                ("wrong_role", lambda it: next(a for a in it["assertions"] if a["check"] == "uc21_handoff_role").update(expected="待業務人員接手", actual="待業務人員接手")),
+                ("missing_lookup", lambda it: next(a for a in it["assertions"] if a["check"] == "uc21_lookup_timeline_entry").update(actual="無紀錄")),
+                ("missing_handoff", lambda it: next(a for a in it["assertions"] if a["check"] == "uc21_handoff_timeline_entry").update(actual="無交接")),
+                ("has_resubmit", lambda it: next(a for a in it["assertions"] if a["check"] == "uc21_return_no_resubmit").update(expected=1, actual=1)),
+            ]:
+                with self.assertRaises(ValueError, msg=f"UC-21.return {desc} must fail"):
+                    ro._validate_item(_item("UC-21.return", fn), expected_ids, images, None, {})
+
+            # Finding 3b (P2): UC-20.return rejects wrong owner
+            with self.assertRaises(ValueError):
+                ro._validate_item(
+                    _item("UC-20.return", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_finding_owner").update(expected="責任人 其他", actual="責任人 其他")),
+                    expected_ids, images, None, {},
+                )
+
+            # Finding 3c (P2): UC-20.entry rejects bad scope_sha256 / approval / out-of-scope sample
+            for desc, fn in [
+                ("bad_sha", lambda it: it["original_ids"].update(scope_sha256="f" * 64)),
+                ("wrong_approval", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_scope_approved").update(expected="核定 fake", actual="核定 fake")),
+                ("sample_outside_scope", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_sample_in_scope").update(actual="其他主體 outside-uuid")),
+            ]:
+                with self.assertRaises(ValueError, msg=f"UC-20.entry {desc} must fail"):
+                    ro._validate_item(_item("UC-20.entry", fn), expected_ids, images, None, {})
+
+            # Finding 3d (P2): F10 rejects 9999.00, 尚未生效, 失敗, 1 model
+            for desc, fn in [
+                ("wrong_total", lambda it: next(a for a in it["assertions"] if a["check"] == "F10_total_amount").update(expected="9999.00 TWD", actual="9999.00 TWD")),
+                ("not_effective", lambda it: next(a for a in it["assertions"] if a["check"] == "F10_contract_effective").update(expected="尚未生效", actual="尚未生效")),
+                ("sync_failed", lambda it: next(a for a in it["assertions"] if a["check"] == "F10_legendflow_sync").update(actual=f"失敗 synthetic-legendflow:{it['original_ids']['application_id']}")),
+                ("single_model", lambda it: next(a for a in it["assertions"] if a["check"] == "F10_models_count").update(expected=1, actual=1)),
+            ]:
+                with self.assertRaises(ValueError, msg=f"F10 {desc} must fail"):
+                    ro._validate_item(_item("F10", fn), expected_ids, images, None, {})
+
+            # Finding 3e (P2): F15 & UC-16.recovered reject 外部失敗
+            for iid, chk in (("F15", "F15_confirmed_state"), ("UC-16.recovered", "uc16_confirmed_state")):
+                with self.assertRaises(ValueError, msg=f"{iid} must reject 外部失敗"):
+                    ro._validate_item(
+                        _item(iid, lambda it, c=chk: next(a for a in it["assertions"] if a["check"] == c).update(expected="外部失敗", actual="外部失敗")),
+                        expected_ids, images, None, {},
+                    )
+
+            # Finding 3f (P2): UC-20.recovered rejects finding not closed / plan still 證據已封存
+            for desc, fn in [
+                ("not_closed", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_finding_closed").update(expected="UX4 合成缺失項目 · 中 · 退回補正", actual="UX4 合成缺失項目 · 中 · 退回補正")),
+                ("still_sealed", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_plan_report_issued").update(actual="專案 · 證據已封存 · 報告已留存")),
+            ]:
+                with self.assertRaises(ValueError, msg=f"UC-20.recovered {desc} must fail"):
+                    ro._validate_item(_item("UC-20.recovered", fn), expected_ids, images, None, {})
+
+            # Finding 4 (P3): Every cited key must be bound; forms.assessment_id removed from required keys
+            self.assertNotIn("assessment_id", ro.ITEM_CONTRACTS["forms"]["required_original_id_keys"])
+            for iid, key, bad_val in [
+                ("F01", "approval_id", "00000000-0000-4000-8000-0000000000ff"),
+                ("F02", "isolated_id", "00000000-0000-4000-8000-0000000000ff"),
+                ("F04", "event_id", "00000000-0000-4000-8000-0000000000ff"),
+                ("F04", "review_case_id", "00000000-0000-4000-8000-0000000000ff"),
+                ("forms", "preview_sha256", "f" * 64),
+                ("F15", "preview_sha256", "f" * 64),
+                ("UC-20.entry", "scope_sha256", "f" * 64),
+                ("midnight", "payment_ids", ["00000000-0000-4000-8000-0000000000ff"] * 3),
+                ("UC-19.entry", "staff_id", "00000000-0000-4000-8000-0000000000ff"),
+            ]:
+                with self.assertRaises(ValueError, msg=f"{iid}.{key} mutation must fail"):
+                    ro._validate_item(_item(iid, lambda it, k=key, v=bad_val: it["original_ids"].update({k: v})), expected_ids, images, None, {})
+
+        # Reject historical 4d7323fe artifact if cached locally
+        zip_4d = Path("/tmp/ux4-dev9-antigravity-4d7323fe/rem.zip")
+        if zip_4d.exists():
+            with ZipFile(zip_4d) as zf:
+                ops_4d = json.loads(zf.read("evidence/operations.json"))
+            with self.assertRaises(ValueError):
+                ro.validate_operations_data(
+                    ops_4d,
+                    expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=120,
+                    runner_sha="4d7323fe1dff27e94b4bc9dff60ca22c20a150af",
                 )
 
 

@@ -2260,3 +2260,477 @@ test("dispatchItem for F08 queries trace run_id rather than first posted revenue
   assert.notEqual(ctx.item.original_ids.revenue_run_id, midnightRunId);
   assert.equal(ctx.item.original_ids.recognition_id, traceRecId);
 });
+
+// ---------------------------------------------------------------------------
+// PR #625 Round 2 dispatchItem positive + negative tests (Findings 1-3)
+// ---------------------------------------------------------------------------
+function makeR2Ctx(id, { records = {}, page, runState = {} } = {}) {
+  const ctx = {
+    item: { id, assertions: [], original_ids: {}, roles_used: [], ui_interactions: [], http_responses: [] },
+    records,
+    runState,
+    notRun: null,
+    page,
+    visit: async () => {},
+    before: async () => {},
+    after: async () => {},
+    extra: async () => {},
+    interact: () => {},
+    expectHttpStatus: () => {},
+    ensureVisibleInViewport: async () => {},
+    setNotRun: (reason, prereqs) => { ctx.notRun = { reason, prereqs }; },
+    check: (name, ok, expected, actual, kind = "dom") => {
+      ctx.item.assertions.push({ check: name, kind, passed: Boolean(ok), expected, actual });
+      assert.ok(ok, `${name}: expected=${expected} actual=${actual}`);
+    },
+  };
+  return ctx;
+}
+
+function fakeResponse(path, body, { method = "GET", role = "hr-operator", status = 200, etag = '"1"' } = {}) {
+  return {
+    request: () => ({ method: () => method, headers: () => ({ authorization: `Bearer synthetic-${role}` }) }),
+    url: () => `http://127.0.0.1:8000${path}`,
+    status: () => status,
+    headers: () => ({ "content-type": "application/json", etag }),
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  };
+}
+
+function simpleLoc(text = "", { count = 1, attrs = {}, value = "", open = true, extra = {} } = {}) {
+  const loc = {
+    count: async () => count,
+    waitFor: async () => {},
+    click: async () => {},
+    check: async () => {},
+    fill: async () => {},
+    selectOption: async () => {},
+    innerText: async () => text,
+    allInnerTexts: async () => [text],
+    inputValue: async () => value,
+    getAttribute: async k => attrs[k] ?? null,
+    evaluate: async fn => fn({ open }),
+    first: function () { return this; },
+    last: function () { return this; },
+    nth: function () { return this; },
+    filter: function () { return this; },
+    locator: function () { return this; },
+    getByText: function () { return this; },
+    getByRole: function () { return this; },
+    getByLabel: function () { return this; },
+    ...extra,
+  };
+  return loc;
+}
+
+test("PR625-R2 dispatchItem UC-19.entry selects analyst_signer and rejects wrong role / blank due / wrong valid_until", async () => {
+  const cmsId = "0b292c70-89e6-50dc-8eb8-42f63f2a0bc9";
+  const signerId = "0fac437b-eb5f-59aa-9d16-a77b3dc73c55";
+  const qualId = "11111111-2222-4333-8444-555555555555";
+  const runCase = async ({
+    staffItems = [
+      { staff_id: cmsId, roles: ["cms_operator"], revision: 1, review_due_at: null },
+      { staff_id: signerId, roles: ["analyst", "analyst_signer"], revision: 97, review_due_at: "2027-01-26T11:44:32Z" },
+    ],
+    history = [{
+      id: qualId, kind: "qualification", state: "approved",
+      effective_at: "2026-12-27T11:44:33Z",
+      details: { valid_until: "2027-12-27T11:44:33Z" },
+    }],
+    roleDueLine = "有效職務 analyst、analyst_signer・複核期限 2027/1/26 下午7:44:32",
+    effLine = `異動編號 ${qualId}・預定生效 2026/12/27 下午7:44:33`,
+    validUntilDd = "2027-12-27T11:44:33Z",
+  } = {}) => {
+    let selectedVal = cmsId;
+    const staffPanel = {
+      locator: sel => {
+        if (sel === "p") {
+          return {
+            filter: opts => {
+              const rx = opts?.hasText;
+              if (rx instanceof RegExp) return simpleLoc(roleDueLine);
+              if (typeof rx === "string" && rx.startsWith("人員 ID ")) return simpleLoc(`人員 ID ${signerId}・版本 97`);
+              return simpleLoc(effLine);
+            },
+          };
+        }
+        if (sel === "details") {
+          return {
+            filter: () => ({
+              first: () => ({
+                locator: s2 => {
+                  if (s2 === "summary") return simpleLoc("", {});
+                  if (s2 === "p") return { filter: () => simpleLoc(effLine) };
+                  if (s2 === "dt") return { filter: () => simpleLoc(validUntilDd) };
+                  return simpleLoc(validUntilDd);
+                },
+                getByText: () => simpleLoc(validUntilDd),
+              }),
+            }),
+          };
+        }
+        return simpleLoc("人員資格與權限");
+      },
+    };
+    const page = {
+      reload: async () => {},
+      getByLabel: label => label === "選擇人員"
+        ? simpleLoc("", { value: selectedVal, extra: { selectOption: async v => { selectedVal = v; } } })
+        : simpleLoc(""),
+      locator: sel => {
+        if (sel === "#main section.panel") return { filter: () => ({ first: () => staffPanel }) };
+        return simpleLoc("人員資格與權限");
+      },
+      waitForFunction: async () => {},
+      waitForResponse: async pred => {
+        const listResp = fakeResponse("/api/v1/people/staff", { items: staffItems, policy: { version: "ux4-people-synthetic-v1" } });
+        if (pred(listResp)) return listResp;
+        const detResp = fakeResponse(
+          `/api/v1/people/staff/${signerId}`,
+          { staff: staffItems.find(s => s.staff_id === signerId) ?? staffItems[0], history },
+          { etag: '"97"' },
+        );
+        if (pred(detResp)) return detResp;
+        throw new Error("unexpected waitForResponse predicate");
+      },
+    };
+    const ctx = makeR2Ctx("UC-19.entry", { page });
+    await dispatchItem(ctx);
+    return ctx;
+  };
+
+  const ok = await runCase();
+  assert.equal(ok.notRun, null);
+  assert.equal(ok.item.original_ids.staff_id, signerId);
+  assert.equal(ok.item.original_ids.qualification_change_id, qualId);
+
+  const noSigner = await runCase({ staffItems: [{ staff_id: cmsId, roles: ["cms_operator"], revision: 1, review_due_at: null }] });
+  assert.ok(noSigner.notRun);
+
+  await assert.rejects(() => runCase({ roleDueLine: "有效職務 marketing・複核期限 2027/1/26 下午7:44:32" }), /uc19_signer_roles_visible/);
+  await assert.rejects(() => runCase({ roleDueLine: "有效職務 analyst、analyst_signer・複核期限 —" }), /uc19_review_due_visible/);
+  await assert.rejects(() => runCase({ validUntilDd: "2099-01-01T00:00:00Z" }), /uc19_qual_valid_until/);
+});
+
+test("PR625-R2 dispatchItem UC-17.normal expands restricted evidence preview and rejects wrong preview / skips when empty", async () => {
+  const caseId = "9f2cd348-896f-4cd3-a435-00367d5978a5";
+  const paymentId = "7e6dc4a2-3a2d-40ef-bd1d-178b8b72e36b";
+  const evId = "a63b877e-327e-59a0-9b86-965fd8af45eb";
+  const runCase = async ({ previews = [{ asset_id: evId, text: "AML 合成作業證據" }], domPreview = "AML 合成作業證據" } = {}) => {
+    const page = {
+      getByLabel: () => simpleLoc(""),
+      getByRole: () => simpleLoc(""),
+      waitForFunction: async () => {},
+      locator: sel => {
+        if (sel === ".m04-case-row button") return simpleLoc(caseId);
+        if (sel === "#main details") {
+          return {
+            filter: () => ({
+              first: () => ({
+                waitFor: async () => {},
+                locator: s2 => s2 === "summary"
+                  ? simpleLoc("受限證據引用（1）")
+                  : {
+                    filter: () => ({
+                      first: () => ({
+                        innerText: async () => `${evId}\n${domPreview}`,
+                        waitFor: async () => {},
+                        locator: () => simpleLoc(domPreview),
+                      }),
+                    }),
+                  },
+              }),
+            }),
+          };
+        }
+        return simpleLoc("uc17_edd_review");
+      },
+      waitForResponse: async pred => {
+        const casesR = fakeResponse("/api/v1/aml/cases", { items: [{ id: caseId }] }, { role: "aml-officer" });
+        const detR = fakeResponse(`/api/v1/aml/cases/${caseId}`, { id: caseId, version: 1 }, { role: "aml-officer", etag: '"1"' });
+        const actR = fakeResponse(`/api/v1/aml/cases/${caseId}/actions`, { id: caseId, version: 2 }, { method: "POST", role: "aml-officer", etag: '"2"' });
+        const refR = fakeResponse(`/api/v1/aml/cases/${caseId}`, {
+          id: caseId, version: 2, restricted_evidence_ids: [evId], evidence_previews: previews,
+        }, { role: "aml-officer", etag: '"2"' });
+        for (const r of [casesR, actR, refR, detR]) {
+          if (pred(r)) return r;
+        }
+        throw new Error("unexpected waitForResponse predicate");
+      },
+    };
+    const ctx = makeR2Ctx("UC-17.normal", { records: { aml: { refer_last: paymentId } }, page });
+    await dispatchItem(ctx);
+    return ctx;
+  };
+
+  const ok = await runCase();
+  assert.equal(ok.notRun, null);
+  assert.equal(ok.item.original_ids.restricted_evidence_id, evId);
+
+  const empty = await runCase({ previews: [] });
+  assert.ok(empty.notRun);
+
+  await assert.rejects(() => runCase({ domPreview: "WRONG_PREVIEW" }), /uc17_restricted_evidence_preview/);
+});
+
+test("PR625-R2 dispatchItem UC-21.return checks handoff role, timeline entries, and no resubmit button", async () => {
+  const refundId = "8ad64bb5-7ca7-4d87-9771-2cafdbc25a27";
+  const runCase = async ({ roleText = "財務覆核員", lookupText = "2026/12/27 · 財務作業員 · 查原筆：結果未知", handoffText = "2026/12/27 · 財務作業員 · 交接 財務覆核員", resubmitCount = 0 } = {}) => {
+    const facts = {
+      waitFor: async () => {},
+      locator: sel => sel === "dt"
+        ? { filter: opts => simpleLoc(opts?.hasText?.test("原物件 ID") ? refundId : roleText) }
+        : simpleLoc(""),
+    };
+    const timeline = {
+      waitFor: async () => {},
+      locator: sel => sel === "summary" ? simpleLoc("查詢與交接紀錄（2 筆）") : {
+        filter: opts => simpleLoc(opts?.hasText?.includes("查原筆") ? lookupText : handoffText),
+      },
+    };
+    const detail = {
+      locator: sel => {
+        if (sel === ".recovery-facts") return facts;
+        if (sel === "details") return { filter: () => ({ first: () => timeline }) };
+        return simpleLoc("");
+      },
+      getByRole: () => simpleLoc("", { count: resubmitCount }),
+    };
+    const page = {
+      locator: sel => sel === ".recovery-detail" ? detail : simpleLoc("", { count: 1 }),
+      waitForResponse: async () => fakeResponse(`/api/v1/operations/recovery/${refundId}`, { id: refundId, version: 3 }, { role: "finance-checker", etag: '"3"' }),
+      waitForFunction: async () => {},
+    };
+    const ctx = makeR2Ctx("UC-21.return", { records: { finance: { pending: refundId } }, page });
+    await dispatchItem(ctx);
+    return ctx;
+  };
+
+  const ok = await runCase();
+  assert.equal(ok.item.original_ids.refund_id, refundId);
+  await assert.rejects(() => runCase({ roleText: "待業務人員接手" }), /uc21_handoff_role/);
+  await assert.rejects(() => runCase({ handoffText: "無交接" }), /uc21_handoff_timeline_entry/);
+  await assert.rejects(() => runCase({ resubmitCount: 1 }), /uc21_return_no_resubmit/);
+});
+
+test("PR625-R2 dispatchItem UC-20.entry / UC-20.return / UC-20.recovered verify scope, owner, closure, and report", async () => {
+  const planId = "472186de-e0ec-5455-84c8-7ade538ed02a";
+  const scopeId = "9f230ffd-39be-4518-8199-ac3d606c64ce";
+  const sampleId = "1db5ba06-f622-557f-a399-3ddff3548d56";
+  const scopeSha = "71beac38e1f2c93b209f72d9c4122335b559cb564df252989db615ace5c9bac3";
+  const reportSha = "211aad40e4d9e00881db3b9b58a155bb946a0bc7d476c117c45f1f6fa5876e84";
+
+  // UC-20.entry
+  const runEntry = async ({ sampleAggId = scopeId, domSha = scopeSha, domSampleSource = `內控例外 · ${scopeId} · recorded` } = {}) => {
+    const plan = {
+      id: planId, version: 4, scope_sha256: scopeSha,
+      approval: { actor_id: "f0450806-07e0-5931-b40d-1fd3acd5d570", at: "2026-12-27T11:44:04Z", note: "合成範圍覆核" },
+      scopes: [{ aggregate_type: "control_exception", aggregate_id: scopeId }],
+      samples: [{ id: sampleId, source: { aggregate_type: "control_exception", aggregate_id: sampleAggId } }],
+    };
+    const page = {
+      getByRole: () => simpleLoc("年度／專案稽核"),
+      locator: sel => {
+        if (sel === "#main p") {
+          return {
+            filter: opts => opts?.hasText === "範圍 SHA-256"
+              ? simpleLoc(domSha)
+              : simpleLoc(`核定 ${plan.approval.at} · ${plan.approval.actor_id} · ${plan.approval.note}`),
+          };
+        }
+        if (sel === "#main ul li") return simpleLoc(scopeId);
+        if (sel === `#audit-sample-${sampleId}`) {
+          return {
+            locator: s2 => s2 === "dt"
+              ? { filter: () => simpleLoc(domSampleSource) }
+              : simpleLoc(""),
+            getByRole: () => simpleLoc(""),
+            waitFor: async () => {},
+          };
+        }
+        return simpleLoc("年度／專案稽核");
+      },
+      waitForFunction: async () => {},
+      waitForResponse: async pred => {
+        const pR = fakeResponse(`/api/v1/audit/plans/${planId}`, plan, { role: "internal-auditor" });
+        if (pred(pR)) return pR;
+        return fakeResponse(`/api/v1/audit/plans/${planId}/samples/${sampleId}/evidence`, { aggregate_type: "control_exception", aggregate_id: sampleAggId }, { role: "internal-auditor" });
+      },
+    };
+    const ctx = makeR2Ctx("UC-20.entry", { records: { audit: { plan_id: planId } }, page });
+    await dispatchItem(ctx);
+    return ctx;
+  };
+  const okEntry = await runEntry();
+  assert.equal(okEntry.item.original_ids.scope_sha256, scopeSha);
+  await assert.rejects(() => runEntry({ sampleAggId: "outside-scope-id" }), /outside approved scope/);
+  await assert.rejects(() => runEntry({ domSha: "0".repeat(64) }), /uc20_scope_sha256/);
+
+  // UC-20.return
+  const runReturn = async ({ ownerText = "責任人 財會改善責任人" } = {}) => {
+    const fid = "96d11e09-9044-5255-ae81-1cbcb31837e9";
+    const page = {
+      getByRole: () => simpleLoc("年度／專案稽核"),
+      locator: sel => {
+        if (sel === `#audit-finding-${fid}`) {
+          return simpleLoc(ownerText, { open: true });
+        }
+        if (sel === "#main") return { getByText: s => simpleLoc(String(s).includes("UX4") ? "UX4 合成缺失項目 · 中 · 退回補正" : "年度／專案稽核") };
+        return simpleLoc("年度／專案稽核");
+      },
+      waitForFunction: async () => {},
+      waitForResponse: async pred => {
+        const revR = fakeResponse(`/api/v1/audit/plans/${planId}/findings/${fid}/review`, { id: planId, version: 8, findings: [{ id: fid }] }, { method: "POST", role: "audit-reviewer", etag: '"8"' });
+        if (pred(revR)) return revR;
+        return fakeResponse(`/api/v1/audit/plans/${planId}`, { id: planId, version: 7, findings: [{ id: fid }] }, { role: "audit-reviewer", etag: '"7"' });
+      },
+    };
+    const ctx = makeR2Ctx("UC-20.return", { records: { audit: { plan_id: planId } }, runState: { auditFindingId: fid }, page });
+    await dispatchItem(ctx);
+  };
+  await runReturn();
+  await assert.rejects(() => runReturn({ ownerText: "責任人 未知" }), /uc20_finding_owner/);
+
+  // UC-20.recovered
+  const runRecovered = async ({ findingText = "UX4 合成缺失項目 · 中 · 已結案", statusText = "專案 · 報告已留存 · 制度狀態 TBD" } = {}) => {
+    const fid = "96d11e09-9044-5255-ae81-1cbcb31837e9";
+    const page = {
+      getByRole: () => simpleLoc("年度／專案稽核"),
+      locator: sel => {
+        if (sel === "#main") return { getByText: s => simpleLoc(String(s).includes("UX4") ? findingText : "年度／專案稽核") };
+        if (sel === "#main .audit-workspace section.panel p") return simpleLoc(statusText);
+        if (sel === "#main p") return simpleLoc(reportSha);
+        return simpleLoc("年度／專案稽核");
+      },
+      waitForFunction: async () => {},
+      waitForResponse: async pred => {
+        const r1 = fakeResponse("/api/v1/audit/workspace", { assignments: [{ id: fid, version: 8 }] }, { role: "audit-finance-owner" });
+        const r2 = fakeResponse(`/api/v1/audit/plans/${planId}/findings/${fid}/remediation`, { finding: { id: fid, version: 9 } }, { method: "POST", role: "audit-finance-owner", etag: '"9"' });
+        const r3 = fakeResponse(`/api/v1/audit/plans/${planId}/findings/${fid}/review`, { id: planId, version: 10 }, { method: "POST", role: "audit-reviewer", etag: '"10"' });
+        const r4 = fakeResponse(`/api/v1/audit/plans/${planId}/reports`, { id: planId, version: 11, report: { report_sha256: reportSha }, evidence_pack: { sha256: "e".repeat(64) } }, { method: "POST", role: "internal-auditor", status: 201, etag: '"11"' });
+        const r5 = fakeResponse(`/api/v1/audit/plans/${planId}`, { id: planId, version: 10 }, { role: "audit-reviewer" });
+        for (const r of [r2, r3, r4, r1, r5]) if (pred(r)) return r;
+        throw new Error("unexpected waitForResponse predicate");
+      },
+    };
+    const ctx = makeR2Ctx("UC-20.recovered", { records: { audit: { plan_id: planId } }, runState: { auditFindingId: fid }, page });
+    await dispatchItem(ctx);
+  };
+  await runRecovered();
+  await assert.rejects(() => runRecovered({ findingText: "UX4 合成缺失項目 · 中 · 退回補正" }), /uc20_finding_closed/);
+  await assert.rejects(() => runRecovered({ statusText: "專案 · 證據已封存 · 制度狀態 TBD" }), /uc20_plan_report_issued/);
+});
+
+test("PR625-R2 dispatchItem F10, F15, and UC-16.recovered verify business outcomes", async () => {
+  const appId = "dac65c28-434c-4edc-bb69-a6f30aaece1e";
+  const newAppId = "423c3c6f-8099-4280-87bd-25c2492b7ddb";
+  const stdContract = "6c9e825e-27c1-4427-98bf-eeec577f2da9";
+  const upgContract = "6530cd5f-f8b6-489e-a1c6-896968ee425e";
+
+  const runF10 = async ({ total = "2400.00 TWD", models = ["MODEL-SYN-01 · 上架 v1", "model-b · 上架 v1"], contractLabel = "已生效", syncText = `已收到合成回執 synthetic-legendflow:${appId} · 2026Z` } = {}) => {
+    const main = {
+      waitFor: async () => {},
+      innerText: async () => `${appId} ${total}`,
+      getByText: s => simpleLoc(s),
+      locator: sel => {
+        if (sel === "ul[aria-label='申辦的模型'] li") return { allInnerTexts: async () => models };
+        if (sel === "dt") {
+          return {
+            filter: opts => {
+              const rx = opts?.hasText;
+              if (rx.test("方案成交總額")) return simpleLoc(total);
+              if (rx.test("契約生效")) return { locator: () => ({ locator: () => simpleLoc(contractLabel, { attrs: { href: `#/contracts/${upgContract}` } }) }) };
+              if (rx.test("LegendFlow 同步")) return simpleLoc(syncText);
+              if (rx.test("原契約")) return simpleLoc(stdContract);
+              return simpleLoc("訂閱進度");
+            },
+          };
+        }
+        return simpleLoc("訂閱進度");
+      },
+    };
+    const page = {
+      locator: sel => {
+        if (sel === "#main") return main;
+        if (sel === "#preceding-contract-error[role='alert']") return simpleLoc("原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。");
+        if (sel === "fieldset input[type='text'], fieldset input:not([type])") return simpleLoc("", { value: "bad-contract" });
+        return simpleLoc("訂閱進度");
+      },
+      getByRole: () => simpleLoc(""),
+      waitForURL: async () => {},
+      waitForFunction: async () => {},
+      waitForResponse: (() => {
+        let appPostCalls = 0;
+        return async pred => {
+          const responses = [
+            fakeResponse("/api/v1/member/portfolio-matching", { candidates: [] }, { role: "member-a", etag: '"10"' }),
+            fakeResponse("/api/v1/member/portfolio-matching/selection", { handoff_id: "f15e7d76-a382-47ef-97bf-7c85201acdcb" }, { method: "POST", role: "member-a", status: 200 }),
+            fakeResponse(`/api/v1/applications/${newAppId}/withdrawal`, { version: 2 }, { method: "POST", role: "member-a", status: 200, etag: '"2"' }),
+            fakeResponse(`/api/v1/subscriptions/applications/${appId}`, {
+              contract_id: upgContract,
+              portfolios: [{ portfolio_ref: "MODEL-SYN-01" }, { portfolio_ref: "model-b" }],
+            }, { role: "member-a" }),
+          ];
+          const app422 = fakeResponse("/api/v1/subscriptions/applications", { application_id: newAppId }, { method: "POST", role: "member-a", status: 422 });
+          const app201 = fakeResponse("/api/v1/subscriptions/applications", { application_id: newAppId, version: 1 }, { method: "POST", role: "member-a", status: 201, etag: '"1"' });
+          const appResp = appPostCalls === 0 ? app422 : app201;
+          if (pred(appResp)) {
+            appPostCalls += 1;
+            return appResp;
+          }
+          for (const r of responses) if (pred(r)) return r;
+          throw new Error("unexpected waitForResponse predicate");
+        };
+      })(),
+    };
+    const ctx = makeR2Ctx("F10", { records: { standard: { contract_id: stdContract }, upgrade: { application_id: appId } }, page });
+    await dispatchItem(ctx);
+    return ctx;
+  };
+  await runF10();
+  await assert.rejects(() => runF10({ total: "9999.00 TWD" }), /F10_total_amount/);
+  await assert.rejects(() => runF10({ contractLabel: "尚未生效" }), /F10_contract_effective/);
+  await assert.rejects(() => runF10({ syncText: `失敗 synthetic-legendflow:${appId}` }), /F10_legendflow_sync/);
+  await assert.rejects(() => runF10({ models: ["MODEL-SYN-01 · 上架 v1"] }), /F10_models_count/);
+
+  // F15 & UC-16.recovered
+  const refundId = "a5b43aa7-93cc-43fe-a170-bfb2f5b5afba";
+  const journalId = "e77a274e-a383-49e7-92a5-78631f24c041";
+  const receiptId = "96f30625-34cd-5711-b59a-d77c314ff59b";
+  const paymentId = "7e6dc4a2-3a2d-40ef-bd1d-178b8b72e36b";
+  const lineId = "6afca648-aa8e-48f8-afa5-9784484ab91b";
+  const recId = "b409b00b-0439-480a-b3fe-9d074b66fd95";
+  const mkRefundPage = stateLabel => ({
+    getByLabel: () => simpleLoc("", { value: "" }),
+    getByRole: () => simpleLoc(""),
+    waitForFunction: async () => {},
+    locator: sel => {
+      if (sel === "#main dl") return { first: () => ({ locator: () => ({ filter: () => simpleLoc(stateLabel) }) }) };
+      if (sel === "section[aria-label='退款試算結果']") return simpleLoc("退款 100 TWD · 可退餘額 36000 TWD");
+      return simpleLoc(`退款工作佇列 依原發票試算退款 ${journalId} ${receiptId}`);
+    },
+    waitForResponse: async pred => {
+      const r1 = fakeResponse(`/api/v1/finance/payments/${paymentId}/trace`, {
+        payment_id: paymentId, invoice: { version: 1, lines: [{ invoice_line_id: lineId }] }, recognitions: [{ recognition_id: recId }],
+      }, { role: "finance-operator" });
+      const r2 = fakeResponse("/api/v1/finance/refunds/preview", {
+        original_payment_id: paymentId,
+        requested_amount: { amount: "100", currency: "TWD" },
+        allocations: [{ invoice_line_ref: lineId, recognition_id: recId, earned_reversal_amount: { amount: "100", currency: "TWD" } }],
+        preview_sha256: "e".repeat(64),
+      }, { method: "POST", role: "finance-operator" });
+      const r3 = fakeResponse(`/api/v1/finance/refunds/${refundId}/impact`, { refund: { version: 5, state: "accounting_adjusted" } }, { role: "finance-operator" });
+      for (const r of [r1, r2, r3]) if (pred(r)) return r;
+      throw new Error("unexpected waitForResponse predicate");
+    },
+  });
+  const records = {
+    standard: { payment_id: paymentId, invoice_line_id: lineId },
+    finance: { refund_id: refundId, pending: "8ad64bb5-7ca7-4d87-9771-2cafdbc25a27", request_evidence: "63feaa2a-e39d-57fb-92bf-5d528398c00c", recognition: recId, journal: journalId, receipt: receiptId },
+  };
+  await dispatchItem(makeR2Ctx("F15", { records, page: mkRefundPage("外部成功，已調帳") }));
+  await assert.rejects(() => dispatchItem(makeR2Ctx("F15", { records, page: mkRefundPage("外部失敗") })), /F15_confirmed_state/);
+  await dispatchItem(makeR2Ctx("UC-16.recovered", { records, page: mkRefundPage("外部成功，已調帳") }));
+  await assert.rejects(() => dispatchItem(makeR2Ctx("UC-16.recovered", { records, page: mkRefundPage("外部失敗") })), /uc16_confirmed_state/);
+});
