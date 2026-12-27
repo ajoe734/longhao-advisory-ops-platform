@@ -914,10 +914,16 @@ catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_po
 node --test --test-concurrency=2 "$ui" tests/modules/catalog/ux5-*.test.mjs
 npm run build --prefix apps/admin
 node --check apps/admin/tests/catalog-layout.test.mjs
+for check in validate_docs validate_contracts check_contract_generator_parity validate_sql; do
+  python3 "scripts/$check.py"
+done
 git diff --check origin/dev...HEAD
 ```
 
+- `73cadf58e35b3f22b3ce02e7962a2fcc6777f5b4` 啟動 QA4 與 QA5，44 過，退出 0。包含空受眾、同一來源修字排在 T 後一分鐘且再次暫停、直接恢復與早到回執。T 時 M03 仍不可用，T 後兩分鐘只增加一筆評估、稽核與 outbox。另驗證晚回執後再次 tick 不會重評。Python 提示 OpenTelemetry 和 Starlette TestClient 的既有棄用警告。
 - `813b3a79` 啟動目錄模組回歸，362 過、3 項 PostgreSQL 案例未選，退出 0。排除兩個 PostgreSQL 檔。未包含 `cfe479cb` 才加入的五項停售案例。
-- `2792e774` 啟動 App 及 JSDOM 回歸，138 過、0 跳過，退出 0。畫面腳本語法檢查通過。`2792e774` 與 `8c5bf85e` 的 TypeScript 與 Vite 建置均退出 0，Vite 提示壓縮後區塊超過 500 kB。
+- `2792e774`、`8c5bf85eec303236e945c2adf2b588aec4a090a8` 各自啟動 App 及 JSDOM 回歸，兩次皆 138 過、0 跳過，退出 0。畫面腳本語法檢查通過。`2792e774` 與 `8c5bf85e` 的 TypeScript 與 Vite 建置均退出 0，Vite 提示壓縮後區塊超過 500 kB。
+- `d7c938ed5708551fe6cfa52c4d405016b305ae5c` 文件、契約、產物一致性、SQL 語法及差異空白檢查均退出 0。契約涵蓋 14 模組、319 操作、623 schema、75 事件，581 個正例及 594 個反例。SQL 共 14 檔、2819 個敘述，未驗 PostgreSQL 執行及 RLS。
+- ③ 本分支未套用跨模組修補。`cfe479cb388c387e2faf9f5a4ce813c68a7994f7` 的五例及後續提交沒有更改 M03、M02。受影響檔案為 `apps/api/src/modules/matching/{domain,rules,service}.py`、`apps/api/src/modules/subscriptions/service.py`。合成驗證副本的修補 SHA-256 為 `9a52a9a941b31a1be15639eb2366c7fd1eb2945eb0fab12d6c07fa6cfed42376`，只做補丁相容性與 tree 校驗。獨立副本的結果不計入本分支通過數。未鎖定新候選。
 - 僅使用行程內 HTTP、合成身分、記憶體儲存庫、合成來源及外部回執。未啟動伺服器、瀏覽器或容器。正式供應商與跨服務一致性、獨立持久排程、正式授權及資料新鮮度政策仍待驗證。
 - 沿用現有 OpenAPI、事件、RBAC 及 `database/proposals/ux-v5/catalog/catalog-persistence.sql` 的 `review_no`、`decided_at` 與 JSONB `details`。沒有 migration 或回填，沒有修改其他專案。
