@@ -356,3 +356,24 @@ def test_different_operators_can_reuse_a_request_key_without_sharing_an_event(m0
     assert len({e.idempotency_key for e in published}) == 2
     assert [e.idempotency_key for e in published] == [
         f"renewal-instruction:{cid}:2", f"renewal-instruction:{cid}:3"]
+
+
+@pytest.mark.parametrize("source", ["absent", "stopped", "timeout"])
+def test_missing_or_stopped_offer_blocks_authorization_but_not_decline(m02, source):
+    cid = setup_contract(m02)
+    service = m02["service"]
+
+    def unavailable(contract, selections):
+        if source == "timeout":
+            raise TimeoutError("catalog unavailable")
+        return False
+
+    service.subscription_renewal_guard = None if source == "absent" else unavailable
+    detail = service.get_contract(operator_ctx(), cid).data
+    assert "record_renewal_instruction" in detail["allowed_actions"]
+    assert not detail["services"][0]["can_authorize_renewal"]
+    with pytest.raises(ConflictError) as error:
+        send(m02, cid, instruction(m02, cid, "authorized"))
+    assert error.value.code == "subscription_terms_unavailable"
+    assert not m02["repository"].snapshot().renewal_instructions
+    assert send(m02, cid, instruction(m02, cid)).data["services"][0]["renewal_instruction"] == "declined"

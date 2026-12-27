@@ -528,12 +528,12 @@ M01 套件的兩項失敗：
 
 ### 8.7 尚未完成
 
-- 逐服務判斷已在本分支通過 §11.18 的合成驗證。與 MATCH 合併時仍須核對 §11.14 的三處衝突。
+- 已在 §11.29 同步 #613，逐服務判斷沿用 M03，撤權沿用 M02。
 
 - `customer.company_return.item_codes` 的資料庫限制，見 8.4「尚未涵蓋」。檔案為 `database/proposals/ux-v5/profile/registration-review.sql`，不在本卡範圍。
 - DEV-3 診斷 `ux5-acceptance-command-reentry.test.mjs` 有 21 案失敗，修改前後相同。它仍用 S04.2 改版前的按鈕文字，CI 不執行；防重行為由 D 與 `ux5-acceptance-host-patch.test.mjs` 驗證。
 - 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
-- 申辦綁定與開通同步仍在記憶體。SQL 提案已涵蓋 §8.7.1 當時的狀態，尚未涵蓋 §11.13 後新增的首次查詢未回應排程。
+- §11.29 已接入合成環境可選的 SQLite 儲存。未設定時仍在記憶體。DEV-5 的 PostgreSQL 提案尚未成為正式 migration 或正式服務的儲存路徑，仍缺 §11.13 的首次查詢未回應排程。
 - 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
 - `operational_acceptance_sha`、`ux_v5_acceptance_report` 兩項正式驗收證據為缺件。
 
@@ -1596,3 +1596,47 @@ JS
 | J | 各退出 0。文件 241 個驗收案例，281 操作、529 schemas、74 事件、513 正例、533 反例，產生器一致，合成環境載入成功。正式 SQL 14 檔 2819 句語法通過。接手未新增 migration 或修改契約。 |
 | operational_acceptance_sha | 待 #613、#619、#575 整合後同步，核對分支與 PR head，再交 Antigravity2 獨審，取得同版 CI 及合併驗收。 |
 | ux_v5_acceptance_report | 待同版 hosted Chrome 1440×900、1280×800、PG16 與合併版驗證。申辦持久化診斷仍需單驗。§8 差異表、外部回執、授權及制度核定限制沿用。 |
+
+### 11.29 Codex2 同步 #613、#575、#619、#654 後的差異與重驗
+
+接續 §10.1 Antigravity2 退修及 §11.27，沿用 §8.1–3 的 UX4 逐步對照。原分支、遠端皆為 `f26c8a12fbdc89ecb78e62deb4fa9794ec079f37`，無已追蹤修改，保留既有 node_modules 連結。普通合併 `origin/dev@9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6` 為 `6cdb3789543073ca21bdbb23f9553a96f39a1aed`。#607 仍為 codex/ux5-subscription，沒有引用該分支的 CI。以下均為檢查點。
+
+| 項目 | 本輪判斷與實作依據 | 驗證或缺件 |
+| --- | --- | --- |
+| UC-04-A、B，S04.1–2 | 已符合的流程沿用。合併時保留 #613 的 `standing_assessments_by_service` 與雙服務測試準備函式。合成投影與 dev 相同。簽名後重評仍依新版簽名截斷。停售由 M03 交接、`Subscriptions._sale_inputs`、`guard_terms` 核對，續訂授權亦查現行銷售資格。 | 建單、送簽、承接及退回後換單見 catalog sales。雙服務與截止例外見下表。未另加 xfail。 |
+| UC-04-C、A/B 改版 | 需修改，合成接線已補。`subscriptions/http.install` 讀取 `LONGHAO_SYNTHETIC_SUBSCRIPTIONS_PATH`，指定可寫入的獨立 SQLite 檔案。每租戶一份版本化狀態。建立、改版、輪詢與人工恢復經交易重讀，送往假供應商前先提交原鍵與未知狀態，保留歷次條件、交接、未執行原件、每期回執及重試鍵。 | `tests/modules/subscriptions/test_restart.py` 以原 HTTP 建單，重建 Subscriptions，保留原 M01/M02 與假供應商。兩案通過。首版測試缺審計 purpose，改用正式 ActorContext。未驗整機重啟、跨庫原子性或正式 PG。 |
+| UC-04-D 本人與指定原件 | 合併版已符合。`terminate_contract` 於 CAS 後，缺件回 evidence_not_found，另以 `confirms` 核對本人、用途、契約、兩時點、原因與退款要求。失敗僅留拒絕稽核。 | §10.3 呼叫端盤點重跑，另含 CRM、客服、商機、歸屬、媒合的 dev 原件。§10.6 與 G16 重驗見下表。 |
+| S04.3 退款、遺失回覆、權益來源失敗 | 合併版已符合。沿用 §10.1 的退款重查、原命令與原鍵鎖、讀取失敗及重試。新增授權與拒絕共用原操作回執。 | DOM 110 過。Chrome 測試增加可拒絕與無權代登兩種 paid 狀態，兩種尺寸均只查語法，缺 hosted 截圖。 |
+| F-E04 | 需修改。M02 `record_renewal_instruction` 限 contract_operator，以 If-Match、原件、服務期及原鍵登錄付款前授權或明示拒絕。明示拒絕保留已付期間。獨立終止到時由 `Entitlement.for_read` 即時拒絕，背景再落帳。人工停權無法延長期限。 | M02 78 過，含期末前 1 微秒、到時、舊分頁及 worker 重跑。M10/M14 消費與舊診斷仍需各卡接回。 |
+| API 與資料 | 新增 POST /contracts/{contract_id}/renewal-instructions、服務意願欄位、查回操作選項、RBAC、contract.renewal_instruction_recorded v1、範例及 UAT-M02-015（NOT_RUN）。 | 產生器與契約通過。既有客戶端可省略新增的選用欄位。訂閱事件的接收端仍有差異。pglast 語法檢查兩份提案 108、38 句。未變更正式 migration。 |
+
+#### 修前與同步後的同名測試輸出
+
+在 `git archive b6b839a2aa433c7417d7b16bfd3d1028f7ea70f5` 的乾淨副本（連結本機管理端依賴）及同步版 `6cdb3789543073ca21bdbb23f9553a96f39a1aed` 分別跑 §10.2 A、F。前者為當時僅加反例的版本。接手時已有修正，沒有還原工作樹。以下節錄實測標準輸出。
+
+```text
+E   AssertionError: assert (200, None) == (422, 'termin...ice_mismatch')
+FAILED tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects[privacy]
+FAILED tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects[owner]
+FAILED tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects[unowned]
+FAILED tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects[contract]
+FAILED tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects[requested_at]
+FAILED tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects[effective_at]
+FAILED tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects[reason_code]
+FAILED tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects[refund_evaluation_required]
+8 failed, 75 deselected, 1 warning in 125.11s (0:02:05)
+not ok 1 - S04.3 termination refreshes the refund separately and can recheck the original payment
+not ok 2 - S04.3 lost amendments response keeps the original operation locked
+not ok 3 - S04.3 lost termination response keeps the original operation locked
+not ok 4 - S04.3 unavailable rights are not empty and both contracts recover on retry
+# fail 4
+10 passed, 81 deselected, 1 warning in 106.56s (0:01:46)
+ok 4 - S04.3 termination refreshes the refund separately and can recheck the original payment
+ok 5 - S04.3 lost amendments response keeps the original operation locked
+ok 6 - S04.3 lost termination response keeps the original operation locked
+ok 9 - S04.3 unavailable rights are not empty and both contracts recover on retry
+# pass 32
+# fail 0
+```
+
+舊版 A、F 各退出 1，合併版各退出 0。A 多兩項精度案例。重跑 §10.6 時把 `test_c_n01_gap` 加進 -k，六個舊失敗中的 F-E04 已更名，另跑 `tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py tests/modules/matching/test_ux5_matching_subflow_behavior.py -k 'test_gap_f_e04 or test_c_n01'`。合併版前組 23 過、222 未選，後組 13 過、1 敗、46 未選。唯一失敗為舊診斷第 639 行 `assert ['revoked'] == ['active']`。原診斷還要求不存在自動續訂功能，已將兩項斷言的替換一併交接。未修改其他寫入者持有的測試。
