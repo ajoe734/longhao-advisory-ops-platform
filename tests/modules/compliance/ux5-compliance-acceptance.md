@@ -2,6 +2,38 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-18、S18.1、S18.2 與 S18.3。對照基準是已合併的 UX4-COMPLIANCE 與 DEV-6 至 DEV-18。
 
+## #621 合併後退修 F2　UC-18-C 來源及影響
+
+Antigravity 依驗收複核 `182e0837657d426eb878de460deb941d` 退回 [#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 的候選 `91aa281983bd3b3869cbc9bbfda1092e3fe817a2`。本輪基線為該次合併的 `dev@8da16ff86ff1bacd72d298b10f28f764b8e021fe`。本輪只處理 F2，保留前輪 F1 與下方 A、B、C 的步驟及畫面差異表。判準見 `440793a2:docs/ux-v5/text/S18_3.txt` 第 25–37、50–67 行、同版 `UC_18.txt` 及工作包 UC-18-C。
+
+| Finding／驗收項 | 原始碼與修正邊界 | 舊版重現 → 本輪查核 | 證據與限制 |
+| --- | --- | --- | --- |
+| F2 步驟 1–2，契約主管初送或退修後刪除來源與適用結論 | [policy.py](../../../apps/api/src/modules/compliance/policy.py) 的 `assessment_gaps` 與 `open_items` 各自檢查來源及六類影響。只有明示不適用才免逐項評估 | 原本帶來源但缺六項會阻擋，整組省略卻通過。修後純文字提案仍可保存為待審，列出 `change_source` 和六個 `impact:*`，均指向契約主管。已填適用結論、影響或生效時間卻省略來源仍回 422 | H 的 [test_f2_omitting_the_entire_assessment_never_permits_approval](test_ux5_subflow_behavior.py) 與同檔 `structured_assessment…`。保留 `tests/e2e/ux5_uat/run.py` 唯讀樣本的 201 |
+| F2 步驟 3–4，核定與查核生效 | [service.py](../../../apps/api/src/modules/compliance/service.py) 的 `_policy_decide` 核准、`_supplement`、`_activate` 共用 `_require_assessment`。畫面授權 `policy_view` 過濾未完成的待生效版，待審版保留退回 | 舊版初送及退修後重送兩次皆可核准生效。修後缺來源回 409 `COMPLIANCE_CHANGE_SOURCE_REQUIRED`，漏項回 409 `COMPLIANCE_POLICY_IMPACT_INCOMPLETE`。拒絕時制度板不變，成功稽核、命令收據及 outbox 各增加零筆。補齊新版才可生效 | H 與 [test_f2_incomplete_legacy_pending_version_cannot_activate](test_ux5_subflow_behavior.py)。後者只在記憶體建立舊待生效狀態，保留真實提案與摘要，透過正式 GET 和 POST 查核 |
+| F2 S18.3 送審、退回與恢復 | [Policies.tsx](../../../apps/admin/src/features/compliance/Policies.tsx) 的 `assessment` 在上傳前驗來源、理由及適用時的六項，明送 `applies`。`assessmentIssue` 同時查原版次欄位，防止舊空清單放行 | 舊版空白來源會上傳附件，缺六項仍可選「合成核准」。修後缺項不送出，保留輸入。兩次退回的回應遺失時各查原鍵，保留兩版。舊待生效件只能另立新版。不適用留存理由，既有生效案須有過渡 | J 的 [真 App 與行程內 API](../../../apps/admin/tests/compliance-usage.test.mjs) 及 [舊清單與過渡](ux5-policy-applicability.test.mjs)。JSDOM 不驗像素 |
+| 原件、角色與歷史 | 保留 `POLICY_OPTIONAL`、`_matches_frozen_revision`、`lookup_command_receipt`。身分依 `http.mutate`、People 現職與 `policy.DOCUMENTS`，提案依租戶及文件權責、核定須獨立 | 補正後可回查舊提案及退回，舊版不回寫。同步補齊 UX4、UX5 正向測資。前端收據範例以後端 `_digest` 重算，命令指紋含巢狀欄位 | [Python 收據](test_ux5_command_receipts.py)、[管理端收據](ux5-receipt-consumer.test.mjs) 與下方 F1 同一批回歸。只用合成身分、附件及通路 |
+| `operational_acceptance_sha` | 同下方 UC-18 三流程與六例外 | 未登錄 | 合併後以本輪實際 merge SHA 重跑。未開啟正式服務，未連正式通路或申報 |
+| `ux_v5_acceptance_report` | S18.1 至 S18.3 原畫面、權限與未知結果恢復 | 未登錄 | 待同版 hosted 或 Windows 真實瀏覽器及合併後報告。舊 PR 與本機離線結果不充當新驗收 |
+
+### F2 重跑方式與版本
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5。H、J 在原候選只換測試，測試提交為 `d0a311647dc86a128fd8fa8d7091a926b7fedd80`。可用下列方式在暫存目錄重現，不切換工作分支。各個測試命令分別執行，舊版預期非零。
+
+```bash
+export PYTHONPATH=.:apps/api/src:qa PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+prior=$(mktemp -d)
+git archive d0a311647dc86a128fd8fa8d7091a926b7fedd80 | tar -x -C "$prior"
+ln -s "$(realpath apps/admin/node_modules)" "$prior/apps/admin/node_modules"
+# H
+(cd "$prior" && python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_subflow_behavior.py -k test_f2)
+# J
+(cd "$prior" && node --test --test-name-pattern="S18.3 F2" apps/admin/tests/compliance-usage.test.mjs)
+```
+
+- H 在 `91aa2819` 兩敗、退出 1，實際為 HTTP 200，預期 409。相同案例在 `7fab0f489305055042c63d507aaa943a18186f34` 兩過、退出 0。
+- J 在 `91aa2819` 兩敗、退出 1，觀察到附件上傳和 `["return", "approve"]`。相同案例在 `f69cdd99fbed433b116aed88bb680e64179c73a3` 兩過、退出 0。該版 `npm run build --prefix apps/admin` 退出 0，Vite 有既有套件大小警告。
+- [契約產生器](../../../api/build_contracts.py) 只擴充 `CompliancePolicyOpenItem.code` 的回應列舉，新增 `change_source`。請求欄位、事件、RBAC 與 [0006](../../../database/migrations/0006_compliance.sql) 的租戶 JSONB 制度板不變，毋須遷移或補寫歷史。
+
 ## PR #621 首輪退修紀錄
 
 [Antigravity 首輪審查](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621#issuecomment-8104803484) 的候選是 `2fbacb1a84f531b3843c0eea5f9fe6a3584e7681`。基線為 `dev@11b71a98245df5eada29bdf0d4fb805ab79a22a2`。F1 修正於 `d1be4e07b063bda6782f84b69a10a18c4589ca6b`，生效收據修正於 `a6a698571024b20b446b1b0331002abf86817bb1`。以下以後者執行完整的退修測試，最後只更新本表。交審 SHA 和該版的 CI 原件見 [PR #621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 與原卡 handoff。
