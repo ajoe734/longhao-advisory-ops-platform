@@ -544,8 +544,10 @@ def test_g2_failed_signup_attempt_does_not_block_renewal(s, monkeypatch, automat
             payment_result(s, intent, "failed")
 
 
-@pytest.mark.parametrize("assisted,automatic", [(True, False), (False, False), (False, True)])
-def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assisted, automatic):
+@pytest.mark.parametrize("assisted,automatic,late", [
+    (True, False, False), (False, False, False), (False, True, False), (False, True, True),
+])
+def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assisted, automatic, late):
     member = enrol(s, monkeypatch, "standard")
     cid, customer = member["contract_id"], member["customer_id"]
     contract, items = originals(s, member)
@@ -593,14 +595,20 @@ def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assist
     period, = [x for x in repo.snapshot().contract_services.values() if x.predecessor_service_id == original.id]
     line, = contract["services"]
     invoice = renewal_invoice(s, member, {"services": [dict(line, contract_service_id=period.id)]})
+    if late:
+        advance(period.starts_at + timedelta(hours=1))
+        missing, = generate(s, "S05").body["decisions"]
+        assert (missing["reason"], missing["handler"], missing["renewal"]["payment"]) == (
+            "prior_service_inactive", "contract_operations", "none")
     intent = payment_intent(s, member, invoice)
     s.call("payment-adapter", "POST", "/webhooks/payments", {
         "event_id": str(uuid4()), "provider_transaction_ref": f"paid-{intent['id']}",
         "payment_intent_id": intent["id"], "status": "paid", "amount": {"amount": "24000.00", "currency": "TWD"},
         "provider_occurred_at": iso(s.now), "evidence_asset_id": s.asset("合成續約付款").asset_id,
     }, headers=s.webhook_headers("payment-provider-01"))
-    s.world.tick()
-    advance(period.starts_at + timedelta(hours=1))
+    if not late:
+        s.world.tick()
+        advance(period.starts_at + timedelta(hours=1))
     if automatic:
         pending, = generate(s, "S05").body["decisions"]
         assert (pending["reason"], pending["handler"]) == ("paid_pending_activation", "contract_operations")
@@ -902,3 +910,21 @@ def test_k_automatic_original_matches_fresh_event(s, contract, monkeypatch, chan
             assert (row["reason"], row["renewal"]["successor_contract_id"]) == ("already_renewed", successor)
             assert [h["reason"] for h in row["history"]][-2:] == ["prior_service_inactive", "paid_pending_activation"]
         assert not generate(s, "S05").body["decisions"] and not opportunities(s, customer)
+
+
+def test_k_manual_expiry_is_not_an_automatic_charge_exception(s, contract, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    _, rights = originals(s, member)
+    customer, end = member["customer_id"], ends_at(rights)
+    at(s, end - timedelta(days=20))
+    event, = native(s, "S05", customer)
+    event = replace(event, consent_granted=False)
+    feed(s, monkeypatch, event)
+    first = one(s, contract, "S05", customer)
+    assert first["renewal"]["mode"] == "manual"
+    at(s, end + timedelta(hours=1))
+    assert not generate(s, "S05").body["decisions"]
+    feed(s, monkeypatch, replace(event, id=str(uuid4())))
+    new = one(s, contract, "S05", customer)
+    assert new["reason"] == first["reason"] == "contact_consent_required"
+    assert not opportunities(s, customer)
