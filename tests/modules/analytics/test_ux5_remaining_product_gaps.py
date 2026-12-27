@@ -5848,3 +5848,533 @@ def test_g12a_g12b_historical_case_category_reclassification_and_missing_proof()
     e.repo.replace_for_test(st_xt)
     assert read("complaint_rate", e.NOW) == original
     assert read("first_contact_resolution_rate", e.NOW) == first
+
+
+def test_g12c_obligation_receipt_port_raw_canonical_and_tamper_guards():
+    """PR #632 R12 (9e8ecfaf): verify unrecoverable M13 UUID casing and >9-digit fractional seconds via receipt port."""
+    from copy import deepcopy
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+    from modules.analytics.domain import (
+        ANNUAL_REVIEW_CANONICAL_DIGEST_V1,
+        AnnualReviewReceiptEvidence,
+        canonical_annual_review_digest_v1,
+    )
+    from modules.analytics.module_facts import (
+        OBLIGATION_CORRECTION_GAP,
+        _inspect_annual_review_corrections,
+        _m13_case_at_cutoff,
+    )
+    from modules.service_cases.annual_review import AnnualReview
+    from modules.service_cases.domain import IdempotencyReceipt, InboxReceipt, canonical_hash
+    from modules.service_cases.fulfillment import FulfillmentRecord
+    from tests.modules.service_cases.conftest import OTHER_TENANT
+    from tests.modules.service_cases.test_ux5_annual_review import event, new_fact, receive, register
+
+    class _SyntheticAnnualReviewReceiptPort:
+        def __init__(self, *, raise_exc: Exception | None = None):
+            self.records: dict[tuple[str, str, str], AnnualReviewReceiptEvidence] = {}
+            self.raise_exc = raise_exc
+
+        def read(self, tenant: str, event_id: str, raw_payload_sha256: str) -> AnnualReviewReceiptEvidence | None:
+            if self.raise_exc is not None:
+                raise self.raise_exc
+            return self.records.get((tenant, event_id, raw_payload_sha256))
+
+        def record_receive(
+            self,
+            env,
+            raw_body: dict,
+            expected_version: int,
+            *,
+            mode: str,
+            idempotency_key: str,
+            recorded_at: datetime | None = None,
+            source_version: str = "m13-receipt-provider-v1",
+        ):
+            r = receive(env.s, env.caller, raw_body, idempotency_key, expected_version)
+            assert r.status in (200, 201), (raw_body, r.status, r.data)
+            norm_event_id = str(UUID(raw_body["event_id"]))
+            raw_request = {**raw_body, "source_version": expected_version}
+            raw_sha = canonical_hash(raw_request)
+            due_dt = datetime.fromisoformat(raw_body["due_at"].replace("Z", "+00:00"))
+            canon_sha = canonical_annual_review_digest_v1(
+                event_id=norm_event_id,
+                contract_id=raw_body["contract_id"],
+                obligation_id=raw_body["obligation_id"],
+                cycle_id=raw_body["cycle_id"],
+                due_at=due_dt,
+                source_version=expected_version,
+            )
+            ts = recorded_at if recorded_at is not None else env.clock()
+            ev_obj = AnnualReviewReceiptEvidence(
+                tenant=env.TENANT,
+                event_id=norm_event_id,
+                recorded_at=ts,
+                source_version=source_version,
+                raw_payload_sha256=raw_sha,
+                raw_request=raw_request if mode in ("raw", "both") else None,
+                canonical_version=ANNUAL_REVIEW_CANONICAL_DIGEST_V1 if mode in ("canonical", "both") else None,
+                canonical_sha256=canon_sha if mode in ("canonical", "both") else None,
+            )
+            self.records[(env.TENANT, norm_event_id, raw_sha)] = ev_obj
+            return r, norm_event_id, raw_sha, raw_request, canon_sha
+
+    def _with_receipt_port(e, port):
+        world = SimpleNamespace(modules={"M13": e.s}, tenant_id=e.TENANT)
+        facts = ModuleFacts(lambda: world, policy=UX5_EXTENDED_POLICY, annual_review_receipt_source=port)
+        return AnalyticsService(facts, None, clock=e.clock, policy=UX5_EXTENDED_POLICY)
+
+    def _query(svc, sup, start: str, end: str, as_of: str):
+        recs = svc.records(sup, "obligation_completion_rate", start, end, "module_data", as_of, None, 0, 100)
+        view_m = index(svc.view(sup, start, end, "module_data", as_of))["obligation_completion_rate"]
+        if not recs["gaps"]:
+            assert view_m["observations"] == recs["total"]
+            assert view_m["denominator"] == str(recs["total"])
+        else:
+            assert view_m["state"] == "unavailable"
+            assert view_m["denominator"] is None
+        return recs, view_m
+
+    # 1. Codex2 7-row regression matrix + combined row 8 across raw/canonical/both modes
+    uid = "abcdefab-1234-4abc-8def-abcdefabcdef"
+    matrix = [
+        ("lower_event_id", lambda ev: {**ev, "event_id": uid}),
+        ("upper_event_id", lambda ev: {**ev, "event_id": uid.upper()}),
+        ("mixed_event_id", lambda ev: {**ev, "event_id": "A" + uid[1:]}),
+        ("10_digit_frac", lambda ev: {**ev, "event_id": uid, "due_at": "2026-11-23T01:02:03.0000000000Z"}),
+        ("upper_contract_id", lambda ev: {**ev, "event_id": uid, "contract_id": ev["contract_id"].upper()}),
+        ("upper_cycle_id", lambda ev: {**ev, "event_id": uid, "cycle_id": ev["cycle_id"].upper()}),
+        ("upper_obligation_id", lambda ev: {**ev, "event_id": uid, "obligation_id": ev["obligation_id"].upper()}),
+        (
+            "combined_non_canonical",
+            lambda ev: {
+                "event_id": "A" + uid[1:],
+                "contract_id": ev["contract_id"].upper(),
+                "obligation_id": "{" + ev["obligation_id"].upper() + "}",
+                "cycle_id": ev["cycle_id"].replace("-", ""),
+                "due_at": "2026-11-23T14:47:03.000000000000+13:45",
+            },
+        ),
+    ]
+    for label, transform in matrix:
+        e = _make_m13_annual_env()
+        e.clock.advance(300)
+        f = replace(e.fact, due_at=e.NOW, version=4, correction_reason="correct date")
+        register(e.s, f)
+        ev = transform(event(f))
+        port_raw = _SyntheticAnnualReviewReceiptPort()
+        port_canon = _SyntheticAnnualReviewReceiptPort()
+        port_both = _SyntheticAnnualReviewReceiptPort()
+        r, norm_eid, raw_sha, raw_req, canon_sha = port_raw.record_receive(
+            e, ev, 4, mode="raw", idempotency_key="term-correction-4",
+        )
+        assert r.status == 200 and r.data["event_id"] == uid, (label, r.status, r.data)
+        port_canon.records[(e.TENANT, norm_eid, raw_sha)] = AnnualReviewReceiptEvidence(
+            tenant=e.TENANT, event_id=norm_eid, recorded_at=e.clock(),
+            source_version="m13-receipt-provider-v1", raw_payload_sha256=raw_sha,
+            canonical_version=ANNUAL_REVIEW_CANONICAL_DIGEST_V1, canonical_sha256=canon_sha,
+        )
+        port_both.records[(e.TENANT, norm_eid, raw_sha)] = AnnualReviewReceiptEvidence(
+            tenant=e.TENANT, event_id=norm_eid, recorded_at=e.clock(),
+            source_version="m13-receipt-provider-v1", raw_payload_sha256=raw_sha,
+            raw_request=raw_req,
+            canonical_version=ANNUAL_REVIEW_CANONICAL_DIGEST_V1, canonical_sha256=canon_sha,
+        )
+        # Without receipt port: only row 1 passes; rows 2-8 fail closed.
+        rec_np, vm_np = _query(e.analytics, e.sup, "2026-11-23", "2026-11-24", e.clock().isoformat())
+        if label == "lower_event_id":
+            assert (rec_np["total"], rec_np["gaps"], vm_np["state"], vm_np["denominator"]) == (1, [], "complete", "1")
+        else:
+            assert (rec_np["total"], rec_np["gaps"], vm_np["state"], vm_np["denominator"]) == (
+                0, [OBLIGATION_CORRECTION_GAP], "unavailable", None,
+            ), (label, rec_np, vm_np)
+
+        # With receipt port in raw, canonical, and both modes: all 8 pass in UTC/Taipei and after store reverse.
+        for mode_name, port in (("raw", port_raw), ("canonical", port_canon), ("both", port_both)):
+            svc = _with_receipt_port(e, port)
+            for as_of_dt in (e.clock(), e.clock().astimezone(TAIPEI)):
+                rec_ok, vm_ok = _query(svc, e.sup, "2026-11-23", "2026-11-24", as_of_dt.isoformat())
+                assert (rec_ok["total"], rec_ok["gaps"], vm_ok["state"], vm_ok["denominator"]) == (
+                    1, [], "complete", "1",
+                ), (label, mode_name, as_of_dt.isoformat(), rec_ok, vm_ok)
+        _reverse_m13_state(e.repo)
+        for mode_name, port in (("raw", port_raw), ("canonical", port_canon), ("both", port_both)):
+            svc = _with_receipt_port(e, port)
+            rec_rev, vm_rev = _query(svc, e.sup, "2026-11-23", "2026-11-24", e.clock().isoformat())
+            assert (rec_rev["total"], rec_rev["gaps"], vm_rev["state"], vm_rev["denominator"]) == (
+                1, [], "complete", "1",
+            ), (label, mode_name, rec_rev, vm_rev)
+
+    # 2. Full lifecycle (open -> correction -> replay new/same event_id -> pre/post cutoffs -> mixed denom)
+    for mode, open_zone, corr_frac_suffix in (
+        ("raw", "America/St_Johns", "0000000000Z"),
+        ("canonical", "Pacific/Chatham", "000000000000Z"),
+    ):
+        e = _make_m13_annual_env()
+        port = _SyntheticAnnualReviewReceiptPort()
+        svc = _with_receipt_port(e, port)
+        orig_due = e.NOW
+        corr_due = orig_due - timedelta(days=2)
+        orig_day = orig_due.astimezone(TAIPEI).date()
+        corr_day = corr_due.astimezone(TAIPEI).date()
+        orig_s, orig_e = orig_day.isoformat(), (orig_day + timedelta(days=1)).isoformat()
+        corr_s, corr_e = corr_day.isoformat(), (corr_day + timedelta(days=1)).isoformat()
+
+        f_open = replace(
+            new_fact(),
+            valid_from=orig_due - timedelta(days=30),
+            due_at=orig_due,
+            valid_until=e.NOW + timedelta(days=30),
+            version=3,
+        )
+        register(e.s, f_open)
+        ev_open_base = event(f_open)
+        open_dt_local = orig_due.astimezone(ZoneInfo(open_zone))
+        open_due_wire = open_dt_local.replace(microsecond=0).isoformat(timespec="seconds")
+        open_due_wire = open_due_wire[:-6] + ".0000000000" + open_due_wire[-6:]
+        ev_open = {
+            "event_id": "A" + ev_open_base["event_id"][1:].upper(),
+            "contract_id": ev_open_base["contract_id"].upper(),
+            "obligation_id": ev_open_base["obligation_id"],
+            "cycle_id": ev_open_base["cycle_id"],
+            "due_at": open_due_wire,
+        }
+        r_open, _, _, _, _ = port.record_receive(e, ev_open, 3, mode=mode, idempotency_key=f"lc-open-{mode}")
+        assert r_open.status == 201
+        lc_cid = r_open.data["case_id"]
+        t_open = e.clock()
+
+        # Without port, open case fails closed; with port, open case is complete.
+        assert _query(e.analytics, e.sup, orig_s, orig_e, t_open.isoformat())[0]["gaps"] == [OBLIGATION_CORRECTION_GAP]
+        assert _query(svc, e.sup, orig_s, orig_e, t_open.isoformat())[0]["total"] == 1
+
+        # Correction with uppercase obligation_id, mixed event_id, and >=10 fractional digits
+        e.clock.advance(300)
+        t_corr = e.clock()
+        f_corr = replace(f_open, due_at=corr_due, version=4, correction_reason="shift due")
+        register(e.s, f_corr)
+        ev_corr_base = event(f_corr)
+        corr_utc_sec = corr_due.astimezone(UTC).replace(microsecond=0, tzinfo=None).isoformat(timespec="seconds")
+        ev_corr = {
+            "event_id": "B" + ev_corr_base["event_id"][1:].upper(),
+            "contract_id": ev_corr_base["contract_id"],
+            "obligation_id": ev_corr_base["obligation_id"].upper(),
+            "cycle_id": ev_corr_base["cycle_id"],
+            "due_at": f"{corr_utc_sec}.{corr_frac_suffix}",
+        }
+        port.record_receive(e, ev_corr, 4, mode=mode, idempotency_key=f"lc-corr-{mode}")
+
+        # Pre-cutoff snapshot keeps original day despite later correction evidence recorded_at=t_corr > t_open
+        for as_of_dt in (t_open, t_open.astimezone(TAIPEI)):
+            ro, vo = _query(svc, e.sup, orig_s, orig_e, as_of_dt.isoformat())
+            rc, vc = _query(svc, e.sup, corr_s, corr_e, as_of_dt.isoformat())
+            assert (ro["total"], ro["gaps"], vo["state"], vo["denominator"]) == (1, [], "complete", "1")
+            assert (rc["total"], rc["gaps"], vc["state"], vc["denominator"]) == (0, [], "unavailable", "0")
+
+        # Post-cutoff snapshot moves to corrected day and _m13_case_at_cutoff reconstructs version consistently
+        for as_of_dt in (t_corr, t_corr.astimezone(TAIPEI)):
+            rc, vc = _query(svc, e.sup, corr_s, corr_e, as_of_dt.isoformat())
+            ro, _ = _query(svc, e.sup, orig_s, orig_e, as_of_dt.isoformat())
+            assert (rc["total"], rc["gaps"], vc["state"], vc["denominator"]) == (1, [], "complete", "1")
+            assert (ro["total"], ro["gaps"]) == (0, [])
+        st_lc = e.repo.snapshot()
+        assert _m13_case_at_cutoff(
+            st_lc, e.TENANT, st_lc.cases[(e.TENANT, lc_cid)], t_open, receipt_source=port,
+        ) == (1, "new", "contract")
+        assert _m13_case_at_cutoff(
+            st_lc, e.TENANT, st_lc.cases[(e.TENANT, lc_cid)], t_corr, receipt_source=port,
+        ) == (2, "new", "contract")
+
+        # Replay (existing, 200) with NEW uppercase event_id + 10-digit fractional due_at
+        e.clock.advance(120)
+        ev_replay_new = {
+            "event_id": str(uuid4()).upper(),
+            "contract_id": ev_corr_base["contract_id"],
+            "obligation_id": ev_corr_base["obligation_id"],
+            "cycle_id": ev_corr_base["cycle_id"],
+            "due_at": f"{corr_utc_sec}.0000000000Z",
+        }
+        r_rep_new, rep_norm_eid, rep_raw_sha, _, _ = port.record_receive(
+            e, ev_replay_new, 4, mode=mode, idempotency_key=f"lc-replay-new-{mode}",
+        )
+        assert r_rep_new.status == 200
+
+        # Replay (existing, 200) with SAME event_id + new idempotency key
+        e.clock.advance(120)
+        r_rep_same = receive(e.s, e.caller, ev_corr, f"lc-replay-same-{mode}", 4)
+        assert r_rep_same.status == 200
+        t_after = e.clock()
+
+        for as_of_dt in (t_open, t_open.astimezone(TAIPEI)):
+            assert _query(svc, e.sup, orig_s, orig_e, as_of_dt.isoformat())[0]["total"] == 1
+        for as_of_dt in (t_corr, t_after, t_after.astimezone(TAIPEI)):
+            rr, vr = _query(svc, e.sup, corr_s, corr_e, as_of_dt.isoformat())
+            assert (rr["total"], rr["gaps"], vr["state"], vr["denominator"]) == (1, [], "complete", "1")
+        snap_before_rev = _query(svc, e.sup, corr_s, corr_e, t_after.isoformat())
+        _reverse_m13_state(e.repo)
+        assert _query(svc, e.sup, corr_s, corr_e, t_after.isoformat()) == snap_before_rev
+
+        # Missing provider evidence for uppercase existing replay -> fail closed
+        port_missing_replay = _SyntheticAnnualReviewReceiptPort()
+        port_missing_replay.records = {
+            k: v for k, v in port.records.items() if k != (e.TENANT, rep_norm_eid, rep_raw_sha)
+        }
+        rm, vm = _query(_with_receipt_port(e, port_missing_replay), e.sup, corr_s, corr_e, t_after.isoformat())
+        assert (rm["total"], rm["gaps"], vm["state"], vm["denominator"]) == (
+            0, [OBLIGATION_CORRECTION_GAP], "unavailable", None,
+        )
+
+        # Tampered existing replay digest -> fail closed
+        st_tamper_rep = deepcopy(e.repo.snapshot())
+        rkey = (e.TENANT, "M13", "M02", rep_norm_eid)
+        bad_dig = "c" * 64
+        st_tamper_rep.inbox[rkey] = replace(st_tamper_rep.inbox[rkey], payload_sha256=bad_dig)
+        for ik, irec in list(st_tamper_rep.idempotency.items()):
+            if irec.operation == "receive_annual_review_due" and irec.response_value.get("event_id") == rep_norm_eid:
+                st_tamper_rep.idempotency[ik] = replace(irec, request_sha256=bad_dig)
+        e.repo.replace_for_test(st_tamper_rep)
+        rt, vt = _query(svc, e.sup, corr_s, corr_e, t_after.isoformat())
+        assert (rt["total"], rt["gaps"], vt["state"], vt["denominator"]) == (
+            0, [OBLIGATION_CORRECTION_GAP], "unavailable", None,
+        )
+
+    # Mixed denominator: canonical + uppercase UUID case, fulfilled 1/2, then remove uppercase evidence
+    e_mix = _make_m13_annual_env()
+    port_mix = _SyntheticAnnualReviewReceiptPort()
+    svc_mix = _with_receipt_port(e_mix, port_mix)
+    e_mix.clock.advance(300)
+    f_u = replace(new_fact(), valid_from=e_mix.NOW - timedelta(days=30), due_at=e_mix.NOW, valid_until=e_mix.NOW + timedelta(days=30), version=3)
+    register(e_mix.s, f_u)
+    ev_u_base = event(f_u)
+    ev_u = {**ev_u_base, "event_id": ev_u_base["event_id"].upper(), "contract_id": ev_u_base["contract_id"].upper()}
+    r_u, u_eid, u_sha, _, _ = port_mix.record_receive(e_mix, ev_u, 3, mode="both", idempotency_key="mix-upper-3")
+    c_u = r_u.data["case_id"]
+    t_mix = e_mix.clock()
+    st_mf = deepcopy(e_mix.repo.snapshot())
+    fid = str(uuid4())
+    st_mf.fulfillments[(e_mix.TENANT, fid)] = FulfillmentRecord(
+        id=fid, tenant_id=e_mix.TENANT, case_id=c_u,
+        contract_id=f_u.contract_id, contract_service_id=f_u.contract_service_id,
+        entitlement_id=f_u.entitlement_id, actor_id=e_mix.analyst.actor_id,
+        occurred_at=t_mix, recorded_at=t_mix, minutes_spent=30,
+        outcome="review_completed", outcome_summary="合成完成",
+        publication_id=None, report_version_id=None, version=1,
+    )
+    e_mix.repo.replace_for_test(st_mf)
+    rm, vm = _query(svc_mix, e_mix.sup, "2026-11-23", "2026-11-24", t_mix.isoformat())
+    assert (rm["total"], rm["gaps"], vm["state"], vm["numerator"], vm["denominator"]) == (1, [], "complete", "1", "1")
+    rm_all, vm_all = _query(svc_mix, e_mix.sup, "2026-11-22", "2026-11-24", t_mix.isoformat())
+    assert (rm_all["total"], rm_all["gaps"], vm_all["state"], vm_all["numerator"], vm_all["denominator"]) == (2, [], "complete", "1", "2")
+    del port_mix.records[(e_mix.TENANT, u_eid, u_sha)]
+    rm_drop, vm_drop = _query(svc_mix, e_mix.sup, "2026-11-22", "2026-11-24", t_mix.isoformat())
+    assert rm_drop["total"] == 1 and rm_drop["gaps"] == [OBLIGATION_CORRECTION_GAP]
+    assert vm_drop["state"] == "unavailable" and vm_drop["denominator"] is None
+
+    # 3. Cross-tenant isolation + same-tenant Direction 2B via receipt port
+    e_xt = _make_m13_annual_env()
+    port_bad_tenant = _SyntheticAnnualReviewReceiptPort()
+    orig_ev = e_xt.repo.snapshot().cases[(e_xt.TENANT, e_xt.case_id)].annual_review.event_id
+    orig_sha = e_xt.repo.snapshot().inbox[(e_xt.TENANT, "M13", "M02", orig_ev)].payload_sha256
+    orig_raw = {
+        "event_id": orig_ev, "contract_id": e_xt.fact.contract_id,
+        "obligation_id": e_xt.fact.obligation_id, "cycle_id": e_xt.fact.cycle_id,
+        "due_at": e_xt.wire_time(e_xt.fact.due_at), "source_version": e_xt.fact.version,
+    }
+    # Returning wrong tenant evidence for canonical lowercase event must fail closed (never fall back!).
+    port_bad_tenant.records[(e_xt.TENANT, orig_ev, orig_sha)] = AnnualReviewReceiptEvidence(
+        tenant=OTHER_TENANT, event_id=orig_ev, recorded_at=e_xt.NOW,
+        source_version="v1", raw_payload_sha256=orig_sha, raw_request=orig_raw,
+    )
+    r_bt, v_bt = _query(_with_receipt_port(e_xt, port_bad_tenant), e_xt.sup, "2026-11-22", "2026-11-23", e_xt.clock().isoformat())
+    assert (r_bt["total"], r_bt["gaps"], v_bt["state"], v_bt["denominator"]) == (
+        0, [OBLIGATION_CORRECTION_GAP], "unavailable", None,
+    )
+
+    # Same-tenant Direction 2B other_case (uppercase event_id, no idempotency receipt) + OTHER_TENANT tamper noise
+    st_d2b = deepcopy(e_xt.repo.snapshot())
+    other_cid = str(uuid4())
+    other_orig = replace(e_xt.fact, contract_id=str(uuid4()), cycle_id=str(uuid4()))
+    other_corr_fact = replace(other_orig, version=4, correction_reason="other case upper")
+    other_corr_uid = str(uuid4())
+    other_corr_req = {
+        "event_id": other_corr_uid.upper(),
+        "contract_id": other_corr_fact.contract_id.upper(),
+        "obligation_id": other_corr_fact.obligation_id,
+        "cycle_id": other_corr_fact.cycle_id,
+        "due_at": "2026-11-22T01:02:03.0000000000Z",
+        "source_version": 4,
+    }
+    other_corr_sha = canonical_hash(other_corr_req)
+    st_d2b.cases[(e_xt.TENANT, other_cid)] = replace(
+        st_d2b.cases[(e_xt.TENANT, e_xt.case_id)],
+        id=other_cid,
+        contract_id=other_orig.contract_id,
+        subject="d2b-upper",
+        annual_review=AnnualReview(other_orig, str(uuid4()), corrections=[(other_corr_uid, other_corr_fact)]),
+        version=2,
+        updated_at=e_xt.NOW + timedelta(seconds=300),
+    )
+    st_d2b.inbox[(e_xt.TENANT, "M13", "M02", other_corr_uid)] = InboxReceipt(
+        e_xt.TENANT, "M13", "M02", other_corr_uid, "contract.annual_review_due",
+        other_corr_sha, other_orig.obligation_id, 4, "applied", "corrected", e_xt.NOW + timedelta(seconds=300),
+    )
+    xt_noise_ev = str(uuid4())
+    st_d2b.inbox[(OTHER_TENANT, "M13", "M02", xt_noise_ev)] = InboxReceipt(
+        OTHER_TENANT, "M13", "M02", xt_noise_ev, "contract.annual_review_due",
+        "e" * 64, e_xt.fact.obligation_id, 4, "applied", "corrected", e_xt.NOW + timedelta(seconds=300),
+    )
+    e_xt.repo.replace_for_test(st_d2b)
+    port_d2b = _SyntheticAnnualReviewReceiptPort()
+    port_d2b.records[(e_xt.TENANT, other_corr_uid, other_corr_sha)] = AnnualReviewReceiptEvidence(
+        tenant=e_xt.TENANT, event_id=other_corr_uid, recorded_at=e_xt.NOW + timedelta(seconds=300),
+        source_version="v1", raw_payload_sha256=other_corr_sha, raw_request=other_corr_req,
+    )
+    port_d2b.records[(OTHER_TENANT, xt_noise_ev, "e" * 64)] = AnnualReviewReceiptEvidence(
+        tenant=OTHER_TENANT, event_id=xt_noise_ev, recorded_at=e_xt.NOW + timedelta(seconds=300),
+        source_version="v1", raw_payload_sha256="f" * 64, raw_request=None,
+    )
+    # Without provider evidence for other_case's uppercase event_id -> case 1 cannot prove exclusion.
+    assert _inspect_annual_review_corrections(
+        st_d2b, e_xt.TENANT, st_d2b.cases[(e_xt.TENANT, e_xt.case_id)],
+    )[0] is None
+    # With provider evidence for other_case's uppercase event_id -> case 1 passes cleanly.
+    assert _inspect_annual_review_corrections(
+        st_d2b, e_xt.TENANT, st_d2b.cases[(e_xt.TENANT, e_xt.case_id)], receipt_source=port_d2b,
+    ) == ([], False, None)
+
+    # 4. Tamper, malformed evidence, post-cutoff evidence, and raising port (all fail closed)
+    e_t = _make_m13_annual_env()
+    e_t.clock.advance(300)
+    t_corr = e_t.clock()
+    f_t = replace(e_t.fact, due_at=e_t.NOW, version=4, correction_reason="tamper base")
+    register(e_t.s, f_t)
+    ev_t = {**event(f_t), "event_id": uid.upper(), "due_at": "2026-11-23T01:02:03.0000000000Z"}
+    port_t = _SyntheticAnnualReviewReceiptPort()
+    _, t_eid, t_sha, t_raw, t_canon = port_t.record_receive(
+        e_t, ev_t, 4, mode="both", idempotency_key="tamper-base-4",
+    )
+    base_st_t = deepcopy(e_t.repo.snapshot())
+
+    def _assert_fails_closed(port_obj, label: str, *, as_of_dt: datetime | None = None):
+        cutoff = as_of_dt if as_of_dt is not None else t_corr
+        rk, vk = _query(_with_receipt_port(e_t, port_obj), e_t.sup, "2026-11-23", "2026-11-24", cutoff.isoformat())
+        assert (rk["total"], rk["gaps"], vk["state"], vk["denominator"]) == (
+            0, [OBLIGATION_CORRECTION_GAP], "unavailable", None,
+        ), (label, rk, vk)
+
+    # Sanity green baseline
+    assert _query(_with_receipt_port(e_t, port_t), e_t.sup, "2026-11-23", "2026-11-24", t_corr.isoformat())[0]["total"] == 1
+
+    # Tampered correction due_at +1us in both raw and canonical modes
+    for mode_t in ("raw", "canonical"):
+        st_bad_due = deepcopy(base_st_t)
+        st_bad_due.cases[(e_t.TENANT, e_t.case_id)].annual_review.corrections = [
+            (t_eid, replace(f_t, due_at=e_t.NOW + timedelta(microseconds=1))),
+        ]
+        e_t.repo.replace_for_test(st_bad_due)
+        pm = _SyntheticAnnualReviewReceiptPort()
+        pm.records[(e_t.TENANT, t_eid, t_sha)] = AnnualReviewReceiptEvidence(
+            tenant=e_t.TENANT, event_id=t_eid, recorded_at=t_corr,
+            source_version="v1", raw_payload_sha256=t_sha,
+            raw_request=t_raw if mode_t == "raw" else None,
+            canonical_version=ANNUAL_REVIEW_CANONICAL_DIGEST_V1 if mode_t == "canonical" else None,
+            canonical_sha256=t_canon if mode_t == "canonical" else None,
+        )
+        _assert_fails_closed(pm, f"tampered_due_plus_1us_{mode_t}")
+    e_t.repo.replace_for_test(base_st_t)
+
+    # Malformed / tampered evidence variants
+    bad_evidences = [
+        ("raw_extra_key", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha, raw_request={**t_raw, "extra": "x"},
+        )),
+        ("raw_bool_version", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha, raw_request={**t_raw, "source_version": True},
+        )),
+        ("raw_modified_due", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha, raw_request={**t_raw, "due_at": "2026-11-23T01:02:04Z"},
+        )),
+        ("sub_us_7_digits", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha, raw_request={**t_raw, "due_at": "2026-11-23T01:02:03.0000001Z"},
+        )),
+        ("sub_us_10_digits", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha, raw_request={**t_raw, "due_at": "2026-11-23T01:02:03.0000000001Z"},
+        )),
+        ("bad_canon_sha", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha,
+            canonical_version=ANNUAL_REVIEW_CANONICAL_DIGEST_V1, canonical_sha256="0" * 64,
+        )),
+        ("unknown_canon_ver", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha,
+            canonical_version="m13-annual-review-canonical-v999", canonical_sha256=t_canon,
+        )),
+        ("both_bad_raw", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha,
+            raw_request={**t_raw, "extra": "x"},
+            canonical_version=ANNUAL_REVIEW_CANONICAL_DIGEST_V1, canonical_sha256=t_canon,
+        )),
+        ("both_bad_canon", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha,
+            raw_request=t_raw,
+            canonical_version=ANNUAL_REVIEW_CANONICAL_DIGEST_V1, canonical_sha256="0" * 64,
+        )),
+        ("neither_proof", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", t_sha,
+        )),
+        ("blank_source_version", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "   ", t_sha, raw_request=t_raw,
+        )),
+        ("tbd_source_version", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "TBD", t_sha, raw_request=t_raw,
+        )),
+        ("overlong_source_version", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v" * 161, t_sha, raw_request=t_raw,
+        )),
+        ("naive_recorded_at", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr.replace(tzinfo=None), "v1", t_sha, raw_request=t_raw,
+        )),
+        ("mismatched_raw_payload_sha", lambda: AnnualReviewReceiptEvidence(
+            e_t.TENANT, t_eid, t_corr, "v1", "1" * 64, raw_request=t_raw,
+        )),
+    ]
+    for label, make_ev in bad_evidences:
+        pm = _SyntheticAnnualReviewReceiptPort()
+        pm.records[(e_t.TENANT, t_eid, t_sha)] = make_ev()
+        _assert_fails_closed(pm, label)
+
+    # Uppercase M13 inbox.payload_sha256 rejected even when receipt port has evidence
+    st_up = deepcopy(base_st_t)
+    up_key = (e_t.TENANT, "M13", "M02", t_eid)
+    st_up.inbox[up_key] = replace(st_up.inbox[up_key], payload_sha256=st_up.inbox[up_key].payload_sha256.upper())
+    e_t.repo.replace_for_test(st_up)
+    _assert_fails_closed(port_t, "uppercase_inbox_digest")
+    e_t.repo.replace_for_test(base_st_t)
+
+    # Raising port fails closed even for canonical lowercase UUIDs
+    _assert_fails_closed(_SyntheticAnnualReviewReceiptPort(raise_exc=RuntimeError("m13 receipt source timeout")), "raising_port")
+
+    # Post-cutoff evidence.recorded_at > as_of on a pre-cutoff receipt fails closed at t_open and passes at t_open+60s
+    e_post = _make_m13_annual_env()
+    t_open_p = e_post.NOW
+    t_ev_late = t_open_p + timedelta(seconds=60)
+    e_post.clock.value = t_ev_late
+    orig_p_ev = e_post.repo.snapshot().cases[(e_post.TENANT, e_post.case_id)].annual_review.event_id
+    orig_p_sha = e_post.repo.snapshot().inbox[(e_post.TENANT, "M13", "M02", orig_p_ev)].payload_sha256
+    orig_p_raw = {
+        "event_id": orig_p_ev, "contract_id": e_post.fact.contract_id,
+        "obligation_id": e_post.fact.obligation_id, "cycle_id": e_post.fact.cycle_id,
+        "due_at": e_post.wire_time(e_post.fact.due_at), "source_version": e_post.fact.version,
+    }
+    port_late = _SyntheticAnnualReviewReceiptPort()
+    port_late.records[(e_post.TENANT, orig_p_ev, orig_p_sha)] = AnnualReviewReceiptEvidence(
+        tenant=e_post.TENANT, event_id=orig_p_ev, recorded_at=t_ev_late,
+        source_version="v1", raw_payload_sha256=orig_p_sha, raw_request=orig_p_raw,
+    )
+    svc_late = _with_receipt_port(e_post, port_late)
+    rl_pre, vl_pre = _query(svc_late, e_post.sup, "2026-11-22", "2026-11-23", t_open_p.isoformat())
+    assert (rl_pre["total"], rl_pre["gaps"], vl_pre["state"], vl_pre["denominator"]) == (
+        0, [OBLIGATION_CORRECTION_GAP], "unavailable", None,
+    )
+    rl_ok, vl_ok = _query(svc_late, e_post.sup, "2026-11-22", "2026-11-23", t_ev_late.isoformat())
+    assert (rl_ok["total"], rl_ok["gaps"], vl_ok["state"], vl_ok["denominator"]) == (1, [], "complete", "1")

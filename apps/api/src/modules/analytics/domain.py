@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Protocol
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from longhao_platform.types import PlatformError, Principal
@@ -348,6 +349,55 @@ class ForecastSnapshot:
 
 class ForecastPort(Protocol):
     def read(self, tenant: str, period: Period) -> ForecastSnapshot | None: ...
+
+
+ANNUAL_REVIEW_CANONICAL_DIGEST_V1 = "m13-annual-review-canonical-v1"
+
+
+def canonical_annual_review_digest_v1(
+    *,
+    event_id: str,
+    contract_id: str,
+    obligation_id: str,
+    cycle_id: str,
+    due_at: datetime,
+    source_version: int,
+) -> str:
+    """Compute the versioned canonical SHA-256 digest for M13 receive_annual_review_due."""
+    if type(source_version) is not int or source_version < 1:
+        raise ValueError("source_version must be a positive int")
+    if not isinstance(due_at, datetime) or due_at.utcoffset() is None:
+        raise ValueError("due_at must be a timezone-aware datetime")
+    payload = {
+        "schema_version": ANNUAL_REVIEW_CANONICAL_DIGEST_V1,
+        "event_id": str(UUID(event_id)),
+        "contract_id": str(UUID(contract_id)),
+        "obligation_id": str(UUID(obligation_id)),
+        "cycle_id": str(UUID(cycle_id)),
+        "due_at": due_at.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        "source_version": source_version,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class AnnualReviewReceiptEvidence:
+    """Traceable M13 receipt evidence for verifying non-canonical request digests."""
+    tenant: str
+    event_id: str
+    recorded_at: datetime
+    source_version: str
+    raw_payload_sha256: str
+    raw_request: dict[str, Any] | None = None
+    canonical_version: str | None = None
+    canonical_sha256: str | None = None
+
+
+class AnnualReviewReceiptPort(Protocol):
+    """Read-only lookup for verifiable M13 annual review receipt evidence."""
+
+    def read(self, tenant: str, event_id: str, raw_payload_sha256: str) -> AnnualReviewReceiptEvidence | None: ...
 
 
 @dataclass(frozen=True)

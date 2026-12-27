@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import threading
 from collections import OrderedDict, defaultdict
 from dataclasses import replace
@@ -17,12 +18,15 @@ from longhao_platform.types import Principal
 
 from .cost_statement_port import CostStatementPort, SyntheticWorldCostStatementPort, matches
 from .domain import (
+    ANNUAL_REVIEW_CANONICAL_DIGEST_V1,
     CHAINS, DEFAULT_POLICY, DELIVERY, FINANCE,
     FORBIDDEN_CUSTOMER_RESULT_MODULES, FORBIDDEN_CUSTOMER_RESULT_RESOURCES,
     TAIPEI, VERIFIED_CUSTOMER_RESULT_MODULES, VERIFIED_CUSTOMER_RESULT_RESOURCES, ZERO,
-    AnalyticsPolicy, CostStatement, CustomerResultPort, CustomerResultSnapshot,
+    AnalyticsPolicy, AnnualReviewReceiptEvidence, AnnualReviewReceiptPort,
+    CostStatement, CustomerResultPort, CustomerResultSnapshot,
     Dataset, EconomyInput, Evidence, ForecastPort, ForecastSnapshot,
-    LedgerRow, Period, Sample, decimal_wire, is_valid_currency, is_valid_evidence_version,
+    LedgerRow, Period, Sample, canonical_annual_review_digest_v1,
+    decimal_wire, is_valid_currency, is_valid_evidence_version,
     local_date_time, try_decimal_wire,
 )
 
@@ -353,6 +357,151 @@ def _obligation_digest_matches(digest: Any, event_id: str, fields: dict[str, Any
     )
 
 
+_FRAC_SECONDS_RE = re.compile(r"[.,](\d+)")
+_RAW_ANNUAL_REVIEW_KEYS = frozenset({
+    "event_id", "contract_id", "obligation_id", "cycle_id", "due_at", "source_version",
+})
+_MAX_EVIDENCE_VERSION_LENGTH = 160
+
+
+def _is_lower_sha256_hex(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _parse_exact_raw_due_at(raw_due: Any) -> datetime | None:
+    if type(raw_due) is not str or not raw_due or raw_due != raw_due.strip():
+        return None
+    frac_match = _FRAC_SECONDS_RE.search(raw_due)
+    if frac_match is not None:
+        frac = frac_match.group(1)
+        if len(frac) > 6 and any(ch != "0" for ch in frac[6:]):
+            return None
+    normalized = raw_due[:-1] + "+00:00" if raw_due.endswith("Z") else raw_due
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _raw_annual_review_request_matches(
+    raw_request: Any, digest: str, event_id: str, fields: dict[str, Any],
+) -> bool:
+    if not isinstance(raw_request, dict) or set(raw_request.keys()) != _RAW_ANNUAL_REVIEW_KEYS:
+        return False
+    if type(raw_request["source_version"]) is not int or raw_request["source_version"] != fields["version"]:
+        return False
+    for key, expected in (
+        ("event_id", event_id),
+        ("contract_id", fields["contract_id"]),
+        ("obligation_id", fields["obligation_id"]),
+        ("cycle_id", fields["cycle_id"]),
+    ):
+        val = raw_request[key]
+        if type(val) is not str:
+            return False
+        try:
+            if str(UUID(val)) != expected:
+                return False
+        except (ValueError, TypeError, AttributeError):
+            return False
+    parsed_due = _parse_exact_raw_due_at(raw_request["due_at"])
+    if parsed_due is None or parsed_due != fields["due_at"].astimezone(timezone.utc):
+        return False
+    try:
+        encoded = json.dumps(raw_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    return hashlib.sha256(encoded).hexdigest() == digest
+
+
+def _verify_annual_review_receipt_evidence(
+    evidence: Any,
+    digest: str,
+    tenant: str,
+    event_id: str,
+    fields: dict[str, Any],
+    *,
+    as_of: datetime | None = None,
+    receipt_ts: datetime | None = None,
+) -> bool:
+    if not isinstance(evidence, AnnualReviewReceiptEvidence):
+        return False
+    if evidence.tenant != tenant or evidence.event_id != event_id:
+        return False
+    if (not is_valid_evidence_version(evidence.source_version)
+            or len(evidence.source_version) > _MAX_EVIDENCE_VERSION_LENGTH):
+        return False
+    if not isinstance(evidence.recorded_at, datetime) or evidence.recorded_at.utcoffset() is None:
+        return False
+    if as_of is not None:
+        receipt_ts_valid = isinstance(receipt_ts, datetime) and receipt_ts.utcoffset() is not None
+        if not receipt_ts_valid or receipt_ts <= as_of:
+            if evidence.recorded_at > as_of:
+                return False
+    if not _is_lower_sha256_hex(evidence.raw_payload_sha256) or evidence.raw_payload_sha256 != digest:
+        return False
+    has_raw = evidence.raw_request is not None
+    has_canon = evidence.canonical_version is not None or evidence.canonical_sha256 is not None
+    if not has_raw and not has_canon:
+        return False
+    if has_raw and not _raw_annual_review_request_matches(evidence.raw_request, digest, event_id, fields):
+        return False
+    if has_canon:
+        if (evidence.canonical_version != ANNUAL_REVIEW_CANONICAL_DIGEST_V1
+                or not _is_lower_sha256_hex(evidence.canonical_sha256)):
+            return False
+        try:
+            expected_canon = canonical_annual_review_digest_v1(
+                event_id=event_id,
+                contract_id=fields["contract_id"],
+                obligation_id=fields["obligation_id"],
+                cycle_id=fields["cycle_id"],
+                due_at=fields["due_at"],
+                source_version=fields["version"],
+            )
+        except (ValueError, TypeError):
+            return False
+        if evidence.canonical_sha256 != expected_canon:
+            return False
+    return True
+
+
+def _verify_obligation_digest(
+    digest: Any,
+    tenant: str,
+    event_id: str,
+    fields: dict[str, Any],
+    *,
+    receipt_source: AnnualReviewReceiptPort | None = None,
+    as_of: datetime | None = None,
+    receipt_ts: datetime | None = None,
+) -> bool:
+    if not _is_lower_sha256_hex(digest) or not isinstance(event_id, str) or not event_id.strip():
+        return False
+    dt = fields.get("due_at")
+    if not isinstance(dt, datetime) or dt.utcoffset() is None:
+        return False
+    if receipt_source is not None:
+        try:
+            evidence = receipt_source.read(tenant, event_id, digest)
+        except Exception:
+            return False
+        if evidence is not None:
+            return _verify_annual_review_receipt_evidence(
+                evidence, digest, tenant, event_id, fields, as_of=as_of, receipt_ts=receipt_ts,
+            )
+    return _obligation_digest_matches(digest, event_id, fields)
+
+
 def _m13_receive_idempotency_receipts(state, tenant: str) -> list[tuple[Any, dict[str, Any]]]:
     """Return strictly tenant-scoped successful M13 receive_annual_review_due receipts."""
     raw = getattr(state, "idempotency", None)
@@ -375,7 +524,12 @@ def _m13_receive_idempotency_receipts(state, tenant: str) -> list[tuple[Any, dic
 
 
 def _inspect_annual_review_corrections(
-    state, tenant: str, case,
+    state,
+    tenant: str,
+    case,
+    *,
+    receipt_source: AnnualReviewReceiptPort | None = None,
+    as_of: datetime | None = None,
 ) -> tuple[list[tuple[datetime, datetime, int, str, Any]] | None, bool, datetime | None]:
     """Bidirectionally validate M13 annual review corrections against inbox and idempotency.
 
@@ -434,7 +588,10 @@ def _inspect_annual_review_corrections(
     orig_receipt_ok = False
     if orig_receipt is not None:
         _note_ts(getattr(orig_receipt, "applied_at", None))
-        if not _obligation_digest_matches(getattr(orig_receipt, "payload_sha256", None), orig_event_id, orig_fields):
+        if not _verify_obligation_digest(
+            getattr(orig_receipt, "payload_sha256", None), tenant, orig_event_id, orig_fields,
+            receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(orig_receipt, "applied_at", None),
+        ):
             return None, True, _max_ts()
         orig_receipt_ok = (
             getattr(orig_receipt, "tenant_id", None) == tenant
@@ -595,7 +752,10 @@ def _inspect_annual_review_corrections(
                     or not (2 <= v_rec <= case.version)
                     or not isinstance(rec_completed, datetime)
                     or rec_completed.utcoffset() is None
-                    or not _obligation_digest_matches(getattr(rec, "request_sha256", None), corr_event_id, corr_fields)):
+                    or not _verify_obligation_digest(
+                        getattr(rec, "request_sha256", None), tenant, corr_event_id, corr_fields,
+                        receipt_source=receipt_source, as_of=as_of, receipt_ts=rec_completed,
+                    )):
                 return None, True, _max_ts()
             idem_digest_ok = True
 
@@ -613,7 +773,10 @@ def _inspect_annual_review_corrections(
         receipt = inbox.get((tenant, "M13", "M02", corr_event_id))
         if receipt is not None:
             _note_ts(getattr(receipt, "applied_at", None))
-            if not _obligation_digest_matches(getattr(receipt, "payload_sha256", None), corr_event_id, corr_fields):
+            if not _verify_obligation_digest(
+                getattr(receipt, "payload_sha256", None), tenant, corr_event_id, corr_fields,
+                receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(receipt, "applied_at", None),
+            ):
                 return None, True, _max_ts()
             r_applied = getattr(receipt, "applied_at", None)
             r_ok = (
@@ -693,11 +856,17 @@ def _inspect_annual_review_corrections(
             return None, True, _max_ts()
         req_digest = getattr(rec, "request_sha256", None)
         if ev_id == orig_event_id:
-            if sv != orig_fields["version"] or not _obligation_digest_matches(req_digest, ev_id, orig_fields):
+            if sv != orig_fields["version"] or not _verify_obligation_digest(
+                req_digest, tenant, ev_id, orig_fields,
+                receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(rec, "completed_at", None),
+            ):
                 return None, True, _max_ts()
         elif ev_id in verified_by_event_id:
             target = verified_by_event_id[ev_id]
-            if sv != target["version"] or not _obligation_digest_matches(req_digest, ev_id, target):
+            if sv != target["version"] or not _verify_obligation_digest(
+                req_digest, tenant, ev_id, target,
+                receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(rec, "completed_at", None),
+            ):
                 return None, True, _max_ts()
         else:
             if sv == orig_fields["version"]:
@@ -720,7 +889,10 @@ def _inspect_annual_review_corrections(
                     or getattr(r_ex, "status", None) != "applied"
                     or getattr(r_ex, "result_code", None) != "existing"
                     or getattr(r_ex, "payload_sha256", None) != req_digest
-                    or not _obligation_digest_matches(req_digest, ev_id, target)):
+                    or not _verify_obligation_digest(
+                        req_digest, tenant, ev_id, target,
+                        receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(r_ex, "applied_at", None),
+                    )):
                 return None, True, _max_ts()
 
     # Direction 2B: scan tenant inbox for any "corrected" receipt on the same obligation_id
@@ -773,7 +945,10 @@ def _inspect_annual_review_corrections(
                     if not isinstance(o_entry, tuple) or len(o_entry) != 2 or o_entry[0] != r_ev_id:
                         continue
                     o_fields = _extract_annual_obligation(o_entry[1])
-                    if o_fields is not None and _obligation_digest_matches(r_digest, r_ev_id, o_fields):
+                    if o_fields is not None and _verify_obligation_digest(
+                        r_digest, tenant, r_ev_id, o_fields,
+                        receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(r, "applied_at", None),
+                    ):
                         owned_by_other = True
                         break
                 if owned_by_other:
@@ -789,17 +964,33 @@ def _inspect_annual_review_corrections(
     return verified, False, None
 
 
-def _verified_annual_review_corrections(state, tenant: str, case) -> list[tuple[datetime, datetime, int, str, Any]] | None:
+def _verified_annual_review_corrections(
+    state,
+    tenant: str,
+    case,
+    *,
+    receipt_source: AnnualReviewReceiptPort | None = None,
+    as_of: datetime | None = None,
+) -> list[tuple[datetime, datetime, int, str, Any]] | None:
     """Validate M13 inbox/idempotency proofs for an annual review's obligation corrections.
 
     Returns a version-sorted list of ``(applied_at, corrob_upper, version, event_id, obligation)``,
     or ``None`` if any required proof is missing, tampered, or inconsistent.
     """
-    verified, _unknown_due, _max_applied = _inspect_annual_review_corrections(state, tenant, case)
+    verified, _unknown_due, _max_applied = _inspect_annual_review_corrections(
+        state, tenant, case, receipt_source=receipt_source, as_of=as_of,
+    )
     return verified
 
 
-def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int, str | None, str | None]:
+def _m13_case_at_cutoff(
+    state,
+    tenant: str,
+    item,
+    cutoff: datetime,
+    *,
+    receipt_source: AnnualReviewReceiptPort | None = None,
+) -> tuple[int, str | None, str | None]:
     """Reconstruct an M13 ServiceCase's (version, status, category) as of cutoff without leaking later mutations.
 
     Returns ``None`` for status/category when the pre-cutoff value cannot be proven
@@ -1017,7 +1208,9 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
         if row.case_id == item.id and row.recorded_at <= cutoff
     )
     if review_obj is not None:
-        verified_corrs = _verified_annual_review_corrections(state, tenant, item)
+        verified_corrs = _verified_annual_review_corrections(
+            state, tenant, item, receipt_source=receipt_source, as_of=cutoff,
+        )
         if verified_corrs is not None:
             corrections_pre = sum(1 for _applied_at, corrob_upper, *_ in verified_corrs if corrob_upper <= cutoff)
         else:
@@ -1320,12 +1513,14 @@ class ModuleFacts:
         policy: AnalyticsPolicy = DEFAULT_POLICY,
         customer_result_source: CustomerResultPort | None = None,
         forecast_source: ForecastPort | None = None,
+        annual_review_receipt_source: AnnualReviewReceiptPort | None = None,
     ):
         self.store = store
         self.world = world
         self.policy = policy
         self.customer_result_source = customer_result_source
         self.forecast_source = forecast_source
+        self.annual_review_receipt_source = annual_review_receipt_source
         # No production M14 cost-statement provider is wired in yet (see
         # README.md), and there is no implicit default. A caller that wants
         # the dev/test-only SyntheticWorldCostStatementPort must construct
@@ -1626,11 +1821,17 @@ class ModuleFacts:
             return self._read(tenant, "M02", lambda state: self._retention(
                 state, tenant, period, self.policy)) or self._absent("M02")
         if identifier == "complaint_rate":
-            return self._read(tenant, "M13", lambda state: self._complaints(state, tenant, period)) or self._absent("M13")
+            return self._read(tenant, "M13", lambda state: self._complaints(
+                state, tenant, period, self.annual_review_receipt_source,
+            )) or self._absent("M13")
         if identifier == "first_contact_resolution_rate":
-            return self._read(tenant, "M13", lambda state: self._first_contact_resolution(state, tenant, period)) or self._absent("M13")
+            return self._read(tenant, "M13", lambda state: self._first_contact_resolution(
+                state, tenant, period, self.annual_review_receipt_source,
+            )) or self._absent("M13")
         if identifier == "obligation_completion_rate":
-            return self._read(tenant, "M13", lambda state: self._obligations(state, tenant, period)) or self._absent("M13")
+            return self._read(tenant, "M13", lambda state: self._obligations(
+                state, tenant, period, self.annual_review_receipt_source,
+            )) or self._absent("M13")
         if identifier in {"same_source_upgrade_rate", "rule_conversion_rate"}:
             return self._read(tenant, "M10", lambda state: self._crm(state, tenant, identifier, period)) or self._absent("M10")
         if identifier == "service_cost_per_customer":
@@ -2266,12 +2467,14 @@ class ModuleFacts:
         return Dataset("m02/m10-expiry-s05-v2", tuple(samples), tuple(sorted(gaps)))
 
     @staticmethod
-    def _complaints(state, tenant, period):
+    def _complaints(state, tenant, period, receipt_source: AnnualReviewReceiptPort | None = None):
         rows = []
         for item in scoped(state.cases, tenant):
             if item.created_at > period.as_of or not period.contains(item.created_at):
                 continue
-            ver, status, category = _m13_case_at_cutoff(state, tenant, item, period.as_of)
+            ver, status, category = _m13_case_at_cutoff(
+                state, tenant, item, period.as_of, receipt_source=receipt_source,
+            )
             is_complaint = category == "complaint"
             ref = Evidence(
                 "M13", "service_case", item.id, item.created_at, str(ver),
@@ -2287,7 +2490,7 @@ class ModuleFacts:
         return Dataset("m13-service-cases-v1", tuple(rows), gaps)
 
     @staticmethod
-    def _first_contact_resolution(state, tenant, period):
+    def _first_contact_resolution(state, tenant, period, receipt_source: AnnualReviewReceiptPort | None = None):
         cases_by_id = {item.id: item for item in scoped(state.cases, tenant)}
         corrupt_history: dict[str, bool] = defaultdict(bool)
 
@@ -2655,7 +2858,9 @@ class ModuleFacts:
                         gaps.add(FCR_REOPEN_HISTORY_GAP)
                     continue
                 if item.round_id is not None or item.status == "reopened":
-                    _v, st_cut, _ = _m13_case_at_cutoff(state, tenant, item, period.as_of)
+                    _v, st_cut, _ = _m13_case_at_cutoff(
+                        state, tenant, item, period.as_of, receipt_source=receipt_source,
+                    )
                     if st_cut == "reopened":
                         if _overlaps_period(item.created_at, period.as_of):
                             gaps.add(FCR_REOPEN_HISTORY_GAP)
@@ -2687,7 +2892,9 @@ class ModuleFacts:
                 len(idem_res_all[item.id]),
             )
 
-            ver, status, category = _m13_case_at_cutoff(state, tenant, item, period.as_of)
+            ver, status, category = _m13_case_at_cutoff(
+                state, tenant, item, period.as_of, receipt_source=receipt_source,
+            )
             reopen_ref: Evidence | None = None
             if pre_reopens:
                 reopened = True
@@ -2796,7 +3003,7 @@ class ModuleFacts:
         return Dataset("m13-fcr-reopen-v1", tuple(rows), tuple(sorted(gaps)))
 
     @staticmethod
-    def _obligations(state, tenant, period):
+    def _obligations(state, tenant, period, receipt_source: AnnualReviewReceiptPort | None = None):
         fulfillments = defaultdict(list)
         for item in scoped(state.fulfillments, tenant):
             if (item.outcome == "review_completed"
@@ -2916,7 +3123,9 @@ class ModuleFacts:
                             or local_date_time(period.start) <= effective_upper):
                         gaps.add(OBLIGATION_CORRECTION_GAP)
                 continue
-            verified, unknown_due, max_applied_at = _inspect_annual_review_corrections(state, tenant, case)
+            verified, unknown_due, max_applied_at = _inspect_annual_review_corrections(
+                state, tenant, case, receipt_source=receipt_source, as_of=period.as_of,
+            )
             if verified is None:
                 orig_obj = getattr(review, "original", None)
                 candidates: list[datetime] = []
@@ -2977,7 +3186,9 @@ class ModuleFacts:
             due = effective.due_at
             if not period.contains(due):
                 continue
-            ver, _status, _ = _m13_case_at_cutoff(state, tenant, case, period.as_of)
+            ver, _status, _ = _m13_case_at_cutoff(
+                state, tenant, case, period.as_of, receipt_source=receipt_source,
+            )
             refs = [Evidence(
                 "M13", "service_case", case.id, case.created_at, str(ver),
                 link=f"/support/{case.id}", link_roles=frozenset({"service_supervisor"}),
