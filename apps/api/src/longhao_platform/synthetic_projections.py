@@ -741,7 +741,7 @@ def bind_catalog_events(world, registry):
 
 
 class _CatalogMatchingInputs:
-    """Project a UC-02 batch into the affected subjects' UC-03 input only.
+    """Keep UC-02 reassessment assignments separate from live sale restrictions.
 
     The existing M03 worker compares effective inputs and owns all writes to
     matching history, audit and outbox. No assessment is made by the relay.
@@ -760,6 +760,19 @@ class _CatalogMatchingInputs:
     def __getattr__(self, name):
         # The owner still supplies profiles, website corrections, offers and subscriptions.
         return getattr(self.base, name)
+
+    def subscription_input(self, tenant_id, customer_id, handoff_id):
+        """M02's MatchingPort rechecks the complete selection before checkout or signing."""
+        handoff = self.matching.subscription_input(tenant_id, customer_id, handoff_id)
+        if not handoff:
+            return None
+        versions = {
+            row["portfolio_ref"]: (row["listing_version"], row["description_version"])
+            for row in handoff["portfolios"]
+        }
+        if not versions or len(versions) != len(handoff["portfolios"]):
+            return None
+        return None if self.catalog.blocked_for_sale(tenant_id, versions) else handoff
 
     def _subjects(self, payload):
         tenant = self.world.tenant_id
@@ -793,7 +806,7 @@ class _CatalogMatchingInputs:
         # A schema-valid external envelope alone cannot assign work. Bind the
         # exact event to M05's committed audience before resolving any owner.
         tenant = self.world.tenant_id
-        original = self.catalog.read(lambda state: state.outbox.get((tenant, envelope["event_id"])))
+        original = self.catalog.repository.read(lambda state: state.outbox.get((tenant, envelope["event_id"])))
         if original is None:
             return None
         if original.envelope() != envelope:
@@ -835,7 +848,7 @@ class _CatalogMatchingInputs:
                 for model, reviews in due.items()
             }
 
-        latest = self.catalog.read(current_revisions)
+        latest = self.catalog.repository.read(current_revisions)
 
         def updated(listing):
             row = latest.get(listing.portfolio_ref)
@@ -868,7 +881,10 @@ def bind_catalog_matching(runtime):
     if matching is None or catalog is None:
         return
     binding = world.modules["M03"]
-    projection = _CatalogMatchingInputs(world, matching, catalog.repository)
+    projection = _CatalogMatchingInputs(world, matching, catalog)
     matching.sources = binding.services["matching_inputs"] = projection
+    subscriptions = world.service("M02", "subscriptions")
+    if subscriptions is not None and subscriptions.matching is None:
+        subscriptions.matching = projection
     binding.consumer = CatalogConsumer(registry=runtime.catalog, tenant_id=world.tenant_id, target="M03",
                                        other=binding.consumer, apply=projection.receive)
