@@ -261,7 +261,7 @@ INT_VERSION_KEYS: frozenset[str] = frozenset((
     "audit_plan_version",
     "review_version",
     "delivery_version",
-    "opportunity_version",
+    "complaint_version", "opportunity_version",
     "workspace_version",
     "authorization_version",
     "customer_version",
@@ -312,7 +312,10 @@ def _validate_version_entity_separation(item_id: str, original_ids: dict[str, ob
     for k, v in original_ids.items():
         if isinstance(k, str) and _is_version_key(k) and isinstance(v, str) and v.strip() in entity_values:
             raise ValueError(f"{item_id}: version key {k!r} cannot equal entity ID {v!r}")
-        if isinstance(k, str) and k in INT_VERSION_KEYS:
+        numeric = k in INT_VERSION_KEYS or (k == "version" and k in ITEM_CONTRACTS[item_id]["required_original_id_keys"])
+        if k == "policy_version" and item_id in {"F17", "UC-18.exception"}:
+            numeric = True
+        if numeric:
             require(
                 type(v) is int and v >= 1,
                 f"{item_id}: aggregate version key {k!r} must be a positive integer, got {v!r}",
@@ -906,7 +909,7 @@ def _build_item_contracts(
             contracts[item_id]["required_roles"] = {role, "compliance-reviewer"}
             contracts[item_id]["required_http"] = [
                 _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role=role),
-                _rule("GET", r"^/api/v1/analytics/metrics/[^/]+/records$", (200,), role=role),
+                _rule("GET", rf"^/api/v1/analytics/metrics/{re.escape(item_id[4:])}/records$", (200,), role=role),
                 _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"),
             ]
             contracts[item_id]["required_dom_checks"] = (
@@ -977,7 +980,7 @@ def _build_item_contracts(
     contracts["receipts"]["required_roles"] = {"analyst", "service-agent", "delivery-operator", "internal-auditor"}
     contracts["receipts"]["required_http"] = [
         _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id", role="analyst"),
-        _rule("GET", r"^/api/v1/publications/[^/]+$", (200,), role="service-agent"),
+        _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), role="service-agent", bind_id_key="publication_id"),
         _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
         _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor"),
         _rule("GET", r"^/api/v1/audit/events$", (200,), role="internal-auditor"),
@@ -989,7 +992,7 @@ def _build_item_contracts(
     )
     contracts["receipts"]["required_original_id_keys"] = (
         "signature_id", "report_version_id", "report_version_number",
-        "bundle_manifest_sha256", "delivery_id", "content_sha256",
+        "bundle_manifest_sha256", "publication_id", "delivery_id", "content_sha256",
         "audit_plan_id", "audit_pack_sha256", "recomputed_pack_sha256", "audit_plan_version",
     )
 
@@ -1225,7 +1228,7 @@ def _build_item_contracts(
         "F16": ("aml_restricted_heading", "sales_neutral_panel"),
         "F17": ("F17_policy_heading", "F17_policy_tbd"),
         "F18": ("audit_plans_heading",),
-        "F19": ("F19_visible",),
+        "F19": ("F19_visible", "F19_person", "F19_approved", "F19_change"),
         "F20": ("F20_original", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
         "F21": ("f21_snapshot_visible", "f21_taipei_zone_visible", "f21_denied_visible"),
     }
@@ -1248,7 +1251,7 @@ def _build_item_contracts(
         "F16": ("referred_payment_id", "aml_version"),
         "F17": ("material_id", "policy_version"),
         "F18": ("audit_plan_id", "version"),
-        "F19": ("staff_id", "people_version", "policy_version"),
+        "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id"),
         "F20": ("unknown_delivery", "recovery_version"),
         "F21": ("dates", "metric_version"),
     }
@@ -1340,6 +1343,7 @@ def _build_item_contracts(
             bind_id_key="revocation_target_id",
             role="delivery-operator",
         ),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="member-a"),
         _rule(
             "GET",
             r"^/api/v1/deliveries/([^/]+)$",
@@ -1348,7 +1352,7 @@ def _build_item_contracts(
             bind_id_key="model_delivery",
             role="member-a",
         ),
-        _rule("GET", r"^/api/v1/deliveries$", (200,), role="member-a"),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="member-b"),
         _rule(
             "GET",
             r"^/api/v1/deliveries/([^/]+)$",
@@ -1356,7 +1360,6 @@ def _build_item_contracts(
             bind_id_key="member_b_delivery",
             role="member-b",
         ),
-        _rule("GET", r"^/api/v1/deliveries$", (200,), role="member-b"),
     ]
     contracts["X7"]["required_dom_checks"] = (
         "x7_delivery_visible", "x7_revoke_effective", "x7_member_a_denied",
@@ -1545,6 +1548,7 @@ def _build_item_contracts(
     contracts["UC-19.entry"]["required_dom_checks"] = ("uc19_people_visible", "uc19_review_due_visible")
     contracts["UC-19.entry"]["required_original_id_keys"] = ("staff_id", "people_version", "policy_version")
     contracts["UC-19.normal"]["required_http"] = [
+        _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), role="analyst-signer", bind_id_key="staff_id"),
         _rule("POST", r"^/api/v1/people/staff/([^/]+)/changes$", (201,), if_match_from_id_key="before_staff_revision", bind_id_key="staff_id", role="analyst-signer", body_fields={"kind": "trade_declaration"}, body_id_keys={"details.period": "period"}),
     ]
     contracts["UC-19.normal"]["required_dom_checks"] = ("uc19_trade_submitted",)
@@ -1552,10 +1556,11 @@ def _build_item_contracts(
     contracts["UC-19.exception"]["required_roles"] = {"hr-operator", "analyst-signer"}
     contracts["UC-19.exception"]["required_http"] = [
         _rule("GET", r"^/api/v1/people/staff$", (200,), role="hr-operator"),
-        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
+        _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), role="hr-operator", bind_id_key="staff_id"),
+        _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), role="analyst-signer", bind_id_key="staff_id"),
     ]
-    contracts["UC-19.exception"]["required_dom_checks"] = ("uc19_hr_people_visible", "uc19_self_cannot_approve_own_change")
-    contracts["UC-19.exception"]["required_original_id_keys"] = ("people_version", "policy_version")
+    contracts["UC-19.exception"]["required_dom_checks"] = ("uc19_hr_people_visible", "uc19_self_pending", "uc19_self_cannot_approve_own_change")
+    contracts["UC-19.exception"]["required_original_id_keys"] = ("staff_id", "change_id", "change_version", "people_version", "policy_version")
     contracts["UC-19.return"]["required_roles"] = {"analyst-signer", "research-supervisor"}
     contracts["UC-19.return"]["required_http"] = [
         _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="before_work_version", bind_id_key="report_version_id", role="analyst-signer", body_fields={"action": "recuse"}),
@@ -2179,6 +2184,14 @@ def _validate_business_dom_values(
         require_exact_str("F07_sample", f"{sample}／{denominator}")
     elif item_id == "F08":
         require_exact_str("F08_revenue_visible", "批次 " + str(original_ids["revenue_run_id"]))
+    elif item_id == "F19":
+        require_exact_str("F19_person", f"人員 ID {original_ids['staff_id']}・版本 {original_ids['people_version']}")
+        require_contains("F19_approved", "個人交易申報・已核准・")
+        require_contains("F19_change", str(original_ids["change_id"]))
+    elif item_id == "UC-19.exception":
+        require_contains("uc19_self_pending", "個人交易申報・待覆核・")
+    elif item_id == "UC-19.return":
+        require_contains("uc19_reassigned_assignee_visible", str(original_ids["reassigned_staff_id"]))
     elif item_id == "F20":
         require_exact_str("F20_original", str(original_ids["unknown_delivery"]))
     elif item_id == "X6":
@@ -2229,6 +2242,7 @@ def _validate_business_dom_values(
         require_exact_str("uc21_recoverable_original_id", rec_id)
         require_exact_str("uc21_recoverable_original_id_after", rec_id)
     elif item_id == "receipts":
+        require_contains("receipts_publication_visible", str(original_ids["publication_id"]))
         require_contains("receipts_model_version", str(original_ids["report_version_id"]))
         require_contains("receipts_bundle_sha", str(original_ids["bundle_manifest_sha256"]))
         require_contains("receipts_model_delivery", str(original_ids["delivery_id"]))
@@ -2400,6 +2414,8 @@ def _validate_item(
             if unexpected_4xx else "",
         )
         _validate_original_ids(item_id, original_ids, contract)
+        if item_id.startswith("KPI-"):
+            require(original_ids["metric"] == item_id[4:], f"{item_id}: metric ID mismatch")
         if item_id == "X1":
             rc = original_ids.get("recipient_count")
             require(type(rc) is int and rc >= 2, f"X1: passed item requires recipient_count >= 2, got {rc!r}")
@@ -2541,6 +2557,43 @@ def _validate_item(
     return item_id, status
 
 
+def _validate_handoffs(items: list[dict[str, object]]) -> None:
+    """Compare independent screen observations on either side of each handoff."""
+    observed = {row["id"]: row["original_ids"] for row in items if row["status"] == "passed"}
+
+    def link(source: str, target: str, *keys: str, **versions: str) -> None:
+        if source not in observed or target not in observed:
+            return  # Partial scopes and prerequisites are accounted for separately.
+        for left, right in {**dict(zip(keys, keys)), **versions}.items():
+            a, b = observed[source].get(left), observed[target].get(right)
+            require(a is not None and _exact_equal(a, b),
+                    f"{target}: inconsistent {right} received from {source}.{left}")
+
+    # UC-16.recovered is the separately confirmed refund, not the unknown one.
+    link("UC-16.entry", "UC-16.exception", "payment_id")
+    link("UC-16.normal", "UC-16.exception", "refund_id", refund_version="before_version")
+    link("UC-16.exception", "UC-16.return", "refund_id")
+    link("UC-17.entry", "UC-17.normal", "aml_case_id", "payment_id", aml_version="before_version")
+    link("UC-17.normal", "UC-17.exception", "aml_case_id", "payment_id", aml_version="case_version")
+    link("UC-17.exception", "UC-17.return", "aml_case_id", "payment_id", case_version="before_version")
+    link("UC-17.return", "UC-17.recovered", "aml_case_id", "payment_id", case_version="before_version")
+    link("UC-18.entry", "UC-18.return", "material_id", version="before_version")
+    link("UC-18.return", "UC-18.normal", "material_id", material_version="before_version",
+         revised_revision_sha256="approved_revision_sha256")
+    link("UC-18.normal", "UC-18.recovered", "material_id", material_version="version")
+    link("UC-19.normal", "UC-19.exception", "staff_id", "change_id", "change_version")
+    link("UC-19.normal", "UC-19.recovered", "staff_id", "change_id", change_version="before_change_revision")
+    link("UC-19.exception", "UC-19.recovered", "staff_id", "change_id", people_version="before_staff_revision")
+    link("UC-19.recovered", "F19", "staff_id", "change_id", "people_version", "change_version")
+    link("UC-19.return", "F19", "report_version_id")
+    link("UC-20.entry", "UC-20.normal", "audit_plan_id", version="before_version")
+    for left, right in (("normal", "exception"), ("exception", "return"), ("return", "recovered")):
+        link("UC-20." + left, "UC-20." + right, "audit_plan_id", "finding_id", version="before_version")
+    link("UC-20.normal", "UC-20.recovered", "evidence_pack_sha256")
+    link("UC-21.entry", "UC-21.normal", "unknown_delivery")
+    link("UC-21.normal", "UC-21.exception", "unknown_delivery", recovery_version="before_version")
+
+
 def validate_operations_data(
     ops: object,
     *,
@@ -2607,6 +2660,7 @@ def validate_operations_data(
 
     missing_ids = [item_id for item_id in expected_ids if item_id not in seen]
     require(not missing_ids, f"missing item ids: {missing_ids}")
+    _validate_handoffs(items)
 
     counts = {
         "total": len(expected_ids),

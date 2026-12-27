@@ -97,6 +97,11 @@ def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
 def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
     labels = {
         "f05_signer_preview_visible": str(original_ids.get("uploaded_version_id")),
+        "uc19_self_pending": "個人交易申報・待覆核・",
+        "uc19_reassigned_assignee_visible": str(original_ids.get("reassigned_staff_id")),
+        "F19_approved": "個人交易申報・已核准・",
+        "F19_change": str(original_ids.get("change_id")),
+        "receipts_publication_visible": str(original_ids.get("publication_id")),
         "F06_visible": "新客有效留資／行銷聯絡",
         "F10_visible": str(original_ids.get("application_id")),
         "uc19_trade_submitted": "個人交易申報・待覆核・",
@@ -112,6 +117,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     }
     exact = {
         **ro.EXACT_DOM_FIELDS,
+        "F19_person": f"人員 ID {original_ids.get('staff_id')}・版本 {original_ids.get('people_version')}",
         "F06_consent": str(original_ids.get("consent_evidence_id"))[:8],
         "F06_claimed": str(original_ids.get("owner_id"))[:8] + "…",
         "F07_cohort": "方案・v1・2026-12", "F07_sample": "5／4",
@@ -256,17 +262,23 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     for req_key in contract.get("required_original_id_keys", ()):  # type: ignore[union-attr]
         original_ids[str(req_key)] = _sample_value_for_id_key(str(req_key))
 
+    if item_id.startswith("KPI-"):
+        original_ids["metric"] = item_id[4:]
     # Apply realistic R5 version increments & distinct entity IDs per scenario
     if item_id == "UC-16.normal":
         original_ids.update(before_version=1, refund_version=2)
     elif item_id == "UC-16.exception":
-        original_ids.update(before_version=1, refund_version=3)
+        original_ids.update(before_version=2, refund_version=4)
     elif item_id == "UC-16.return":
         original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
     elif item_id == "UC-17.normal":
         original_ids.update(before_version=1, aml_version=2)
-    elif item_id in ("UC-17.return", "UC-17.recovered"):
-        original_ids.update(before_version=1, after_escalate_version=2, case_version=3)
+    elif item_id == "UC-17.exception":
+        original_ids.update(case_version=2)
+    elif item_id == "UC-17.return":
+        original_ids.update(before_version=2, after_escalate_version=3, case_version=4)
+    elif item_id == "UC-17.recovered":
+        original_ids.update(before_version=4, after_escalate_version=5, case_version=6)
     elif item_id == "UC-18.return":
         original_ids.update(
             before_version=1, after_return_version=2, after_revise_version=3,
@@ -274,9 +286,15 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         )
     elif item_id == "UC-18.normal":
         original_ids.update(
-            before_version=1, after_approve_version=2, material_version=3,
-            approved_revision=2, approved_revision_sha256="c" * 64,
+            before_version=4, after_approve_version=5, material_version=6,
+            approved_revision=2, approved_revision_sha256="b" * 64,
         )
+    elif item_id == "UC-18.recovered":
+        original_ids.update(version=6)
+    elif item_id == "UC-19.exception":
+        original_ids.update(people_version=6)
+    elif item_id == "F19":
+        original_ids.update(people_version=7, change_version=2)
     elif item_id == "UC-19.normal":
         original_ids.update(period="2026-12", before_staff_revision=1, change_version=1)
     elif item_id == "UC-19.return":
@@ -285,10 +303,12 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(before_staff_revision=6, people_version=7, before_change_revision=1, change_version=2)
     elif item_id == "UC-20.normal":
         original_ids.update(before_version=1, after_workpaper_version=2, version=3)
-    elif item_id in ("UC-20.exception", "UC-20.return"):
-        original_ids.update(before_version=1, version=2)
+    elif item_id == "UC-20.exception":
+        original_ids.update(before_version=3, version=4)
+    elif item_id == "UC-20.return":
+        original_ids.update(before_version=4, version=5)
     elif item_id == "UC-20.recovered":
-        original_ids.update(before_version=1, after_remediation_version=2, after_review_version=3, version=4)
+        original_ids.update(before_version=5, after_remediation_version=6, after_review_version=7, version=8)
     elif item_id in ("UC-21.exception", "UC-21.recovered"):
         original_ids.update(before_version=1, recovery_version=2)
     elif item_id == "F10":
@@ -627,6 +647,21 @@ def _write_simple_batch(path: Path, schema: str, scope: str, statuses: dict[str,
 
 
 class RemainingReceiptTests(unittest.TestCase):
+    def test_each_handoff_keeps_the_entity_and_observed_version(self) -> None:
+        for iid, key in [
+            ("UC-16.exception", "refund_id"), ("UC-16.exception", "before_version"),
+            ("UC-17.recovered", "aml_case_id"), ("UC-18.normal", "approved_revision_sha256"),
+            ("UC-19.recovered", "staff_id"), ("UC-19.recovered", "change_id"),
+            ("UC-20.return", "finding_id"), ("UC-20.recovered", "before_version"),
+            ("UC-21.normal", "unknown_delivery"),
+        ]:
+            with self.subTest(iid=iid, key=key):
+                rows = [_make_item(name, {}, None) for name in ro.SCOPES["uc15-uc21"]]
+                ro._validate_handoffs(rows)
+                next(row for row in rows if row["id"] == iid)["original_ids"][key] = "wrong"
+                with self.assertRaisesRegex(ValueError, "inconsistent"):
+                    ro._validate_handoffs(rows)
+
     def test_every_required_http_step_has_order_role_identity_and_write_evidence(self) -> None:
         for iid in ro.SCOPES["remaining-all"]:
             images = {}

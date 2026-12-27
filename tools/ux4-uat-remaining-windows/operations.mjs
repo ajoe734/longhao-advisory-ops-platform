@@ -2532,27 +2532,32 @@ async function runScreen(ctx) {
       break;
     }
     case "F19": {
-      const staffList = await observeJson(ctx, "/api/v1/people/staff", () => ctx.visit("hr-operator", "/admin/access"));
-      await waitNotLoading(ctx.page);
+      const { analystSignerStaffId, tradeChangeId, reassignReportId } = ctx.runState;
+      if (!analystSignerStaffId || !tradeChangeId) {
+        await ctx.visit("hr-operator", "/admin/access");
+        await ctx.before();
+        await textIncludes(ctx, "F19_visible", ctx.page.locator("#main"), "人員資格與權限");
+        await ctx.after();
+        ctx.setNotRun("本輪沒有可追溯的交易申報", ["UC-19.normal 的人員和異動編號"]);
+        break;
+      }
+      const { staff, change } = await readTrade(ctx, "hr-operator", "approved");
       await ctx.before();
       await textIncludes(ctx, "F19_visible", ctx.page.locator("#main"), "人員資格與權限");
-      const firstStaff = staffList.items[0];
-      let staffRev = null;
-      if (firstStaff?.staff_id) {
-        const detail = await observeJson(ctx, `/api/v1/people/staff/${firstStaff.staff_id}`, () =>
-          ctx.page.getByLabel("選擇人員").selectOption(firstStaff.staff_id),
-        ).catch(() => null);
-        staffRev = detail?.revision ?? null;
-      }
+      const person = `人員 ID ${staff.staff_id}・版本 ${staff.revision}`;
+      await textEq(ctx, "F19_person", ctx.page.getByText(person, { exact: true }), person);
+      await textIncludes(ctx, "F19_approved", tradeRecord(ctx).locator("summary"), "個人交易申報・已核准・");
+      await tradeRecord(ctx).locator("summary").click();
+      ctx.interact("click", "展開已核准交易申報", change.id);
+      await textIncludes(ctx, "F19_change", tradeRecord(ctx), change.id);
       await ctx.after();
       ctx.item.original_ids = {
-        staff_id: firstStaff?.staff_id ?? null,
-        people_version: staffRev,
-        policy_version: staffList?.policy?.version ?? null,
+        staff_id: staff.staff_id, people_version: staff.revision, change_id: change.id,
+        change_version: change.revision, report_version_id: reassignReportId,
       };
-      ctx.setNotRun(
-        "已完成 F19 資格有效期與交易申報檢視；惟合成環境缺乏 ready_to_sign 且具第二位合資格承辦人之待辦以操作迴避改派",
-        ["F19 可操作迴避與改派之待簽研究工作項"],
+      if (!reassignReportId) ctx.setNotRun(
+        "本輪未完成迴避改派，已查原人員與交易申報",
+        ["UC-19.return 已迴避並改派給另一名合資格承辦人之工作"],
       );
       break;
     }
@@ -3825,6 +3830,7 @@ async function runInteraction(ctx) {
         bundle_manifest_sha256: model.bundle,
         policy_sha256: model.policy_sha256,
         snapshot_sha256: model.snapshot_sha256,
+        publication_id: model.publication,
         delivery_id: model.delivery,
         content_sha256: model.content,
         private_delivery_id: priv.delivery,
@@ -4700,6 +4706,51 @@ async function runUc18(ctx) {
   }
 }
 
+async function readTrade(ctx, role, state) {
+  const { analystSignerStaffId: staffId, tradeChangeId: changeId } = ctx.runState;
+  assert.ok(staffId && changeId, "UC-19 requires the original trade request");
+  const path = `/api/v1/people/staff/${staffId}`;
+  // StaffDetail refreshes the same URL after approval. A response from
+  // that page can arrive during navigation and lose its body. Subscribe
+  // once before visiting, including when the signer is already selected.
+  const matches = matchAuthPath(path);
+  const [response] = await Promise.all([
+    ctx.page.waitForResponse(res => matches(res)
+      && AUTH_SYNTHETIC_ROLE_RE.exec(res.request().headers().authorization)?.[1] === role),
+    (async () => {
+      await ctx.visit(role, "/admin/access");
+      const select = ctx.page.getByLabel("選擇人員");
+      await select.waitFor({ state: "visible" });
+      if (await select.inputValue() !== staffId) {
+        await select.selectOption(staffId);
+        ctx.interact("select", "選擇人員", staffId);
+      }
+      assert.equal(await select.inputValue(), staffId, "UC-19 selected staff identity");
+    })(),
+  ]);
+  same(ctx, `GET ${path}`, response.status(), 200, "http");
+  const { staff, history } = await response.json();
+  assert.equal(staff?.staff_id, staffId, "UC-19 staff identity");
+  assert.ok(Number.isSafeInteger(staff.revision) && staff.revision > 0, "UC-19 staff revision");
+  assert.equal(response.headers().etag, `"${staff.revision}"`, "UC-19 staff revision ETag");
+  const changes = history.filter(row => row.id === changeId);
+  assert.equal(changes.length, 1, "UC-19 trade history");
+  const [change] = changes;
+  assert.equal(change.staff_id, staffId, "UC-19 trade staff identity");
+  assert.equal(change.kind, "trade_declaration", "UC-19 trade kind");
+  assert.equal(change.state, state, "UC-19 trade state");
+  assert.ok(Number.isSafeInteger(change.revision) && change.revision > 0, "UC-19 trade revision");
+  return { staff, change };
+}
+
+function tradeRecord(ctx) {
+  const id = ctx.runState.tradeChangeId;
+  assert.ok(id, "UC-19 requires the original change");
+  return ctx.page.locator("#main details").filter({
+    has: ctx.page.locator("p", { hasText: `異動編號 ${id}・` }),
+  });
+}
+
 async function runUc19(ctx) {
   switch (ctx.item.id) {
     case "UC-19.entry": {
@@ -4781,7 +4832,7 @@ async function runUc19(ctx) {
       if (createdChange?.staff_id) ctx.runState.analystSignerStaffId = createdChange.staff_id;
       if (createdChange?.id) ctx.runState.tradeChangeId = createdChange.id;
       ctx.interact("click", "送出個人交易申報");
-      await waitTextInMain(ctx, "uc19_trade_submitted", "個人交易申報・待覆核・");
+      await textIncludes(ctx, "uc19_trade_submitted", tradeRecord(ctx).locator("summary"), "個人交易申報・待覆核・");
       await ctx.after();
       ctx.item.original_ids = {
         staff_id: ctx.runState.analystSignerStaffId ?? null,
@@ -4796,31 +4847,32 @@ async function runUc19(ctx) {
       const staffList = await observeJson(ctx, "/api/v1/people/staff", () => ctx.visit("hr-operator", "/admin/access"));
       await waitNotLoading(ctx.page);
       await ctx.before();
-      const hrSelect = ctx.page.getByLabel("選擇人員");
       const targetId = ctx.runState.analystSignerStaffId;
       const staff = staffList.items.find(row => row.staff_id === targetId);
-      if (!staff) {
-        ctx.setNotRun("缺本輪申報人員", ["UC-19.normal 同人申報"]);
+      if (!staff || !ctx.runState.tradeChangeId) {
+        ctx.setNotRun("缺本輪申報人員或異動", ["UC-19.normal 同人申報"]);
         break;
       }
       const staffRev = staff.revision;
-      if (await hrSelect.inputValue() !== targetId) {
-        const detail = await observeJsonWithEtag(ctx, `/api/v1/people/staff/${targetId}`, () => hrSelect.selectOption(targetId));
-        assert.equal(detail.body.staff.staff_id, targetId);
-        assert.equal(detail.etagVersion, staffRev);
-        ctx.interact("select", "選擇人員", targetId);
-      }
+      const hr = await readTrade(ctx, "hr-operator", "requested");
+      assert.equal(hr.staff.revision, staffRev);
       await waitTextInMain(ctx, "uc19_hr_people_visible", "人員資格與權限");
       const pendingPolicy = ctx.page.locator("#main details summary").filter({ hasText: "待公司核定項目" }).first();
       await pendingPolicy.waitFor({ state: "visible" });
       await pendingPolicy.click();
       ctx.interact("click", "展開待公司核定項目");
-      await ctx.visit("analyst-signer", "/admin/access");
-      await waitNotLoading(ctx.page);
-      same(ctx, "uc19_self_cannot_approve_own_change", await ctx.page.getByRole("button", { name: "核准" }).count(), 0, "dom");
+      const own = await readTrade(ctx, "analyst-signer", "requested");
+      assert.equal(own.staff.revision, hr.staff.revision);
+      assert.equal(own.change.revision, hr.change.revision);
+      const record = tradeRecord(ctx);
+      await textIncludes(ctx, "uc19_self_pending", record.locator("summary"), "個人交易申報・待覆核・");
+      await record.locator("summary").click();
+      ctx.interact("click", "展開本人申報核對核准權限");
+      same(ctx, "uc19_self_cannot_approve_own_change", await record.getByRole("button", { name: "核准", exact: true }).count(), 0, "dom");
       await ctx.after();
       ctx.item.original_ids = {
         period: ctx.runState.tradePeriod,
+        change_id: own.change.id, change_version: own.change.revision,
         policy_version: staffList?.policy?.version ?? null,
         people_version: staffRev,
         staff_id: ctx.runState.analystSignerStaffId,
@@ -4913,6 +4965,7 @@ async function runUc19(ctx) {
         200,
       );
       ctx.interact("click", "改派");
+      ctx.runState.reassignReportId = reportVerId;
       await waitTextInMain(ctx, "uc19_reassign_recorded", "改派已記錄。");
       await textIncludes(ctx, "uc19_reassigned_assignee_visible", assignSection, nextAssignee);
       await ctx.after();
@@ -4927,45 +4980,8 @@ async function runUc19(ctx) {
     }
     case "UC-19.recovered": {
       const { analystSignerStaffId: staffId, tradeChangeId: changeId } = ctx.runState;
-      assert.ok(staffId && changeId, "UC-19 requires the original trade request");
-      const path = `/api/v1/people/staff/${staffId}`;
-      const readTrade = async (role, state) => {
-        // StaffDetail refreshes the same URL after approval. A response from
-        // that page can arrive during navigation and lose its body. Subscribe
-        // once before visiting, including when the signer is already selected.
-        const matches = matchAuthPath(path);
-        const [response] = await Promise.all([
-          ctx.page.waitForResponse(res => matches(res)
-            && AUTH_SYNTHETIC_ROLE_RE.exec(res.request().headers().authorization)?.[1] === role),
-          (async () => {
-            await ctx.visit(role, "/admin/access");
-            const select = ctx.page.getByLabel("選擇人員");
-            await select.waitFor({ state: "visible" });
-            if (await select.inputValue() !== staffId) {
-              await select.selectOption(staffId);
-              ctx.interact("select", "選擇人員", staffId);
-            }
-            assert.equal(await select.inputValue(), staffId, "UC-19 selected staff identity");
-          })(),
-        ]);
-        same(ctx, `GET ${path}`, response.status(), 200, "http");
-        const { staff, history } = await response.json();
-        assert.equal(staff?.staff_id, staffId, "UC-19 staff identity");
-        assert.ok(Number.isSafeInteger(staff.revision) && staff.revision > 0, "UC-19 staff revision");
-        assert.equal(response.headers().etag, `"${staff.revision}"`, "UC-19 staff revision ETag");
-        const changes = history.filter(row => row.id === changeId);
-        assert.equal(changes.length, 1, "UC-19 trade history");
-        const [change] = changes;
-        assert.equal(change.staff_id, staffId, "UC-19 trade staff identity");
-        assert.equal(change.kind, "trade_declaration", "UC-19 trade kind");
-        assert.equal(change.state, state, "UC-19 trade state");
-        assert.ok(Number.isSafeInteger(change.revision) && change.revision > 0, "UC-19 trade revision");
-        return { staff, change };
-      };
-      const before = await readTrade("compliance-supervisor", "requested");
-      const details = ctx.page.locator("#main details").filter({
-        has: ctx.page.locator("p", { hasText: `異動編號 ${changeId}・` }),
-      });
+      const before = await readTrade(ctx, "compliance-supervisor", "requested");
+      const details = tradeRecord(ctx);
       const pendingDetails = details.filter({ has: ctx.page.locator("summary", { hasText: "待覆核" }) });
       await pendingDetails.waitFor({ state: "visible" });
       await ctx.before();
@@ -4990,7 +5006,7 @@ async function runUc19(ctx) {
       const approved = details.locator("summary").filter({ hasText: "已核准" });
       await textIncludes(ctx, "uc19_independent_approved", approved, "個人交易申報・已核准・");
 
-      const hr = await readTrade("hr-supervisor", "approved");
+      const hr = await readTrade(ctx, "hr-supervisor", "approved");
       assert.equal(hr.change.revision, decided.body.revision, "UC-19 trade revision");
       assert.equal(hr.staff.revision, before.staff.revision + 1, "UC-19 staff revision");
       await waitTextInMain(ctx, "uc19_hr_supervisor_view", "人員資格與權限");
