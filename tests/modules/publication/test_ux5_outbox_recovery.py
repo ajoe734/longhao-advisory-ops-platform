@@ -31,6 +31,7 @@ from conftest import (
     create_series,
     default_candidates,
     register_bundle_for,
+    revocation_event,
     set_audience_for_series,
     signature_event,
     version_body,
@@ -235,6 +236,26 @@ def _withdraw_for_restore(m08, reviewer, publication):
 
 
 # ---- 5 original before-fix reproductions (retained verbatim) ---------------
+
+
+def test_expired_lease_before_prepare_still_requires_lookup(m08, analyst):
+    _publish_one(m08, analyst, "expired-before-prepare")
+    repo, clock = m08["repository"], m08["clock"]
+    (event,) = repo.snapshot().outbox.values()
+    bus = LocalEventBus()
+    bus.publish = Mock(wraps=bus.publish)
+    bus.lookup = Mock(wraps=bus.lookup)
+    worker = OutboxPublisher(repo, bus, clock=clock)
+    assert worker._lease("stalled", 1) == [(TENANT, event.event_id)]
+    clock.advance(31)
+    assert worker.run_once("successor").retried == 1
+    bus.lookup.assert_called_once_with(event.event_id)
+    bus.publish.assert_not_called()
+    bus.lookup_mode = LOOKUP_CONFIRMED_NOT_SENT
+    clock.advance(10)
+    assert worker.run_once("successor").processed == 1
+    assert bus.lookup.call_count == 2
+    bus.publish.assert_called_once_with(event.envelope())
 
 
 def test_outbox_takeover_while_publish_in_flight_only_looks_up_original(m08, analyst):
@@ -1025,6 +1046,8 @@ def test_poison_lookup_exception_does_not_block_later_withdrawal(m08, analyst, a
         OutboxPublisher(repo, bus, clock=clock).run_once(f"w{i}")
         clock.advance(600)
     assert sent == ["publication.created", "publication.withdrawn"]
+    assert repo.snapshot().outbox[TENANT, first.event_id].last_error_code == "publisher_unknown"
+    assert bus.lookup.call_args_list == [call(first.event_id)] * 5
     by_type = {e.event_type: (e.status, e.attempt_count) for e in repo.snapshot().outbox.values()}
     assert by_type == {"publication.created": ("dead_letter", 5), "publication.withdrawn": ("published", 0)}
 
@@ -1362,3 +1385,28 @@ def test_precutover_unreserved_pending_event_dead_letters(tmp_path, analyst):
     assert (res.dead_lettered, res.processed, bus.publish.call_count) == (1, 0, 0)
     (stored,) = world["repository"].snapshot().outbox.values()
     assert (stored.status, stored.last_error_code) == ("dead_letter", "send_journal_unreserved")
+
+
+def test_revocation_before_auto_publication_survives_restore_without_dispatch(m08, analyst):
+    service, repo = m08["service"], m08["repository"]
+    series = create_series(service, analyst, "revoked-before-dispatch").data
+    version = service.create_recommendation_version(
+        analyst, series["id"], version_body(REPORT_A), expected_version=1, idempotency_key="revoked-version",
+    ).data
+    register_bundle_for(m08, version["id"], REPORT_A)
+    set_audience_for_series(m08, series["id"], default_candidates(1))
+    consumer = M08EventConsumer(service)
+    consumer.consume(signature_event(REPORT_A, SIGNATURE_A))
+    before = repo.snapshot()
+    revoked = revocation_event(REPORT_A, SIGNATURE_A)
+    bus = Mock(spec=LocalEventBus)
+    for _ in range(2):
+        repo.replace_for_test(before)
+        consumer.consume(revoked)
+        assert PublicationWorker(service).run_once("worker").processed == 0
+        (job,) = repo.snapshot().jobs.values()
+        assert (job.status, job.last_error_code) == ("dead_letter", "supporting_report_signature_revoked")
+        assert not repo.snapshot().outbox
+        assert OutboxPublisher(repo, bus, clock=m08["clock"]).run_once("outbox").processed == 0
+    bus.publish.assert_not_called()
+    bus.lookup.assert_not_called()

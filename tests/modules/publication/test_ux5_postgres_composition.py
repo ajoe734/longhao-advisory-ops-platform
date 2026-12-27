@@ -411,16 +411,17 @@ def test_lost_outbox_lease_does_not_stop_or_repeat_the_other_events(pg, monkeypa
     ]
 
     # Only the second event had reached the broker before the takeover.
-    assert [rows[key].last_error_code for key in batch] == [None, "publisher_unknown", None]
+    assert [rows[key].last_error_code for key in batch] == ["publisher_unknown", "publisher_unknown", None]
     app.clock.advance(31)
     sent.clear()
     queried, lookup = [], bus.lookup
     monkeypatch.setattr(bus, "publish", lambda envelope: sent.append(envelope["event_id"]) or publish(envelope))
     monkeypatch.setattr(bus, "lookup", lambda event_id: queried.append(event_id) or lookup(event_id))
+    bus.lookup_mode = "confirmed_not_sent"  # Only the missing first event may be sent.
     restarted = OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock)
     assert restarted.run_once("restarted").processed == 2
     assert restarted.run_once("restarted").processed == 0
-    assert sent == [batch[0][1]] and queried == [batch[1][1]]
+    assert sent == [batch[0][1]] and queried == [batch[0][1], batch[1][1]]
     assert set(bus.envelopes) == {event_id for _, event_id in batch}
 
 

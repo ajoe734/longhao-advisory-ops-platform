@@ -391,6 +391,10 @@ class OutboxPublisher:
             )[:limit]
             keys: list[tuple[str, str]] = []
             for key, event in candidates:
+                # A previous owner may have stalled before recording its intent.
+                # Persist takeover even if this worker also dies before prepare.
+                if event.status == "leased" and event.last_error_code is None:
+                    event.last_error_code = _PUBLISHER_UNKNOWN
                 event.status = "leased"
                 event.lease_owner = worker_id
                 event.lease_until = lease_until
