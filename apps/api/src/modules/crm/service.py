@@ -1270,7 +1270,8 @@ class CrmService:
             return "annual_review_unclassified"
         reason = (self._contact_basis_reason(state, tenant, signal)
                   or self._contact_limit_reason(state, tenant, signal, now, assignment))
-        if reason:
+        # A resolved complaint permits reconfirmation only if no other hold applies.
+        if reason and reason != "need_reconfirmation_required":
             return reason
         if not signal.eligible:
             return "not_suitable"
@@ -1291,8 +1292,9 @@ class CrmService:
                 return "outside_renewal_window"
             if not facts or not self.source_inputs.current_service_active(tenant, signal, now):
                 return "prior_service_inactive"
-            return facts.offer_blocker(retention=bool(signal.demand and signal.demand.kind in RETENTION_KINDS))
-        return None
+            retention = bool(signal.demand and signal.demand.kind in RETENTION_KINDS)
+            return facts.offer_blocker(retention=retention) or reason
+        return reason
 
     def _has_contact_basis(self, state: StoreState, tenant: str, customer_id: str, kind: str, service_code: str) -> bool:
         """Whether sales may start contacting this customer about this service.

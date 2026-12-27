@@ -1,12 +1,12 @@
 """UC-11-D/F. A self-service extension pays for one specific period."""
 from datetime import timedelta
+
 from longhao_platform.synthetic_seed import iso
 from qa.test_ux_v4_crm import call, generate
 from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import (
     at, ends_at, enrol, feed, native, opportunities, originals, s, work_items,
 )
 from tests.modules.crm.termination import termination_request
-
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (
     _advance_clock, _monthly_renewal, harness,
 )

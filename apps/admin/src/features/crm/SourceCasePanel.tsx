@@ -30,6 +30,8 @@ function CaseState({ entry }: { entry: SourceCase }) {
     return <section className="m10-notice" role="alert"><h4>{label(blocked)}</h4>
       <p>聯絡與報價已停止{entry.restricted_since && `，開始時間 ${time(entry.restricted_since)}`}。原案與歷史保留。
         {blocked === "payment_result_unknown" && "財會查明原付款前，不可再次收款，也不能視為失敗。"}
+        {blocked === "payment_obstacle" && "請財會核對原付款，客服引導客戶自行更新付款資料。重扣與寬限政策待核定，不延長權益。"}
+        {blocked === "non_renewal_registered" && "契約營運依原通知處理，客服繼續到期前的服務。"}
         {blocked === "contract_dates_conflict" && "請契約營運依正式契約更正到期日。"}</p></section>;
   }
   if (entry.next_step_due_at) {

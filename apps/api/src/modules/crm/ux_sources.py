@@ -16,7 +16,7 @@ from .service import CrmService, ServiceResponse, _Outcome
 from .source_policy import (
     DEMAND_KINDS, GUIDED_SERVICE, JOINING_REASONS, REASON_HANDLERS, REQUEST_SOURCES, RETENTION_KINDS, SOURCE_CONDITIONS, SOURCE_FIELDS,
     TARGET_ASSESSMENT, UPGRADE_SOURCES,
-    ContactRecord, DateCorrection, Reclassification, RuleSettings, SourceAssignment, SourceDecision, SourceGeneration,
+    ContactRecord, DateCorrection, Reclassification, RenewalFacts, RuleSettings, SourceAssignment, SourceDecision, SourceGeneration,
     SourceInputs, SourceRule, SourceSignal, cohort_key, cohort_month, same_day,
 )
 
@@ -740,8 +740,8 @@ class SourceCrmService(CrmService):
             "allowed_actions": actions,
         }
 
-    def _live_facts(self, tenant, signal, offer, now):
-        """Facts other modules own, read for this evaluation."""
+    def _live_facts(self, tenant, signal, offer, now) -> tuple[dict[str, Any], RenewalFacts | None]:
+        """Keep the public snapshot and the internal M02 notice from the same read."""
         provider = self._source_provider()
         renewal = provider.renewal(tenant, signal.current_contract_id, signal.current_entitlement_id, now) if signal.source == "S05" else None
         return {
