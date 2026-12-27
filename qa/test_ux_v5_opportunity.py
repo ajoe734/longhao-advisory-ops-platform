@@ -348,12 +348,12 @@ def test_f_n01_an_ordinary_automatic_renewal_never_reaches_sales(s, contract, mo
     assert settled["signal_id"] == asked.id and settled["reason"] == "automatic_renewal"
     assert [item["reason"] for item in settled["history"]] == ["payment_result_unknown"]
 
-    # The same contract with a stated wish to leave is work for a person.
+    # Once paid, cancellation goes to service without a second offer.
     leaving = replace(asked, id=str(uuid4()), demand=DemandEvidence(
         str(uuid4()), "cancellation", "合成客戶表示不續約", asked.occurred_at))
     feed(s, monkeypatch, leaving)
     kept = one(s, contract, "S05", customer)
-    assert kept["reason"] == "assigned" and kept["demand"]["kind"] == "cancellation"
+    assert (kept["reason"], kept["handler"], kept["opportunity_id"]) == ("renewal_closed_service_issue", "service", None)
     # M02 rechecks the right after the payment, which moves its version but not what the customer has.
     contract_now, rights = originals(s, member)
     kept_fields = ("id", "state", "service_code", "valid_from", "valid_until")
@@ -635,3 +635,77 @@ def test_a_cross_source_decline_and_actual_contact_have_different_effects(s, con
     assert row["prior_opportunity"]["outcome"] == "declined"
     assert len(opportunities(s, event.customer_id)) == 2
     assert call(s, seller, "GET", path).etag == closed.etag
+
+
+def paid_s05_setup(s, monkeypatch, automatic=False, demand=None):
+    member = enrol(s, monkeypatch, "standard")
+    original, rights = originals(s, member)
+    if automatic:
+        s.world.modules["M02"].repository.atomic(
+            lambda state: setattr(state.contract_services[s.world.tenant_id, member["contract_service_id"]], "auto_renew", True))
+    at(s, ends_at(rights) - timedelta(days=20))
+    signal, = native(s, "S05", member["customer_id"])
+    if demand:
+        signal = replace(signal, demand=DemandEvidence(str(uuid4()), demand, "合成客戶表示不滿或取消", signal.occurred_at))
+    feed(s, monkeypatch, signal)
+    return member, signal, renewal_invoice(s, member, original)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_h1_paid_without_extension(s, contract, monkeypatch, automatic):
+    member, signal, invoice = paid_s05_setup(s, monkeypatch, automatic)
+    intent = payment_intent(s, member, invoice)
+    payment_result(s, intent, "paid")
+    row = one(s, contract, "S05", signal.customer_id)
+    if automatic:
+        assert (row["reason"], row["handler"]) == ("automatic_renewal", None)
+        at(s, signal.service_ends_at)
+        row = one(s, contract, "S05", signal.customer_id)
+    assert (row["reason"], row["handler"], row["waiting"]) == ("paid_pending_activation", "contract_operations", True)
+    assert row["renewal"]["payment_id"] == intent["id"] and not opportunities(s, signal.customer_id)
+
+
+def test_h1_no_offer_reminder_after_payment(s, monkeypatch):
+    member, signal, invoice = paid_s05_setup(s, monkeypatch)
+    payment_result(s, payment_intent(s, member, invoice), "paid")
+    m10(s).sweep_worklists(s.world.tenant_id)
+    assert not [w for w in work_items(s, signal.customer_id) if w["action_type"] == "renewal_offer" and w["state"] == "open"]
+
+
+@pytest.mark.parametrize("kind", ["cancellation", "dissatisfaction"])
+def test_h1_paid_service_request(s, contract, monkeypatch, kind):
+    member, signal, invoice = paid_s05_setup(s, monkeypatch, demand=kind)
+    payment_result(s, payment_intent(s, member, invoice), "paid")
+    row = one(s, contract, "S05", signal.customer_id)
+    assert (row["reason"], row["handler"], row["opportunity_id"]) == ("renewal_closed_service_issue", "service", None)
+
+
+def test_h1_open_case_stays_blocked_after_payment(s, contract, monkeypatch):
+    member, signal, invoice = paid_s05_setup(s, monkeypatch)
+    seller, path, current = opened(s, one(s, contract, "S05", signal.customer_id))
+    confirmed = confirm_need(s, seller, path, current.etag)
+    intent = payment_intent(s, member, invoice)
+    assert call(s, seller, "GET", path).body["outreach_exclusion"] == "payment_result_unknown"
+    payment_result(s, intent, "paid")
+    case = contract("CrmSourceCase", call(s, seller, "GET", path).body)
+    assert case["outreach_exclusion"] == "paid_pending_activation" and case["renewal"]["payment_id"] == intent["id"]
+    assert not {"record_outcome", "recommend"}.intersection(case["allowed_actions"])
+    for action, body in [("recommend", {}), ("record_outcome", dict(outcome="contacted", channel="phone",
+                        contacted_at=iso(datetime.now(timezone.utc)), next_step="確認續約"))]:
+        act(s, contract, seller, path, confirmed.etag, action, expect=(409,), **body)
+    assert call(s, seller, "GET", path).etag == confirmed.etag
+
+
+@pytest.mark.parametrize("paid_index", [0, 1])
+def test_h2_unresolved_then_paid_outranks_failure(s, contract, monkeypatch, paid_index):
+    member, signal, invoice = paid_s05_setup(s, monkeypatch)
+    attempts = [payment_intent(s, member, invoice) for _ in range(2)]
+    paid, other = attempts[paid_index], attempts[1 - paid_index]
+    payment_result(s, paid, "paid")
+    pending = one(s, contract, "S05", signal.customer_id)
+    assert (pending["reason"], pending["renewal"]["payment_id"]) == ("payment_result_unknown", other["id"])
+    payment_result(s, other, "failed")
+    row = one(s, contract, "S05", signal.customer_id)
+    assert (row["renewal"]["payment"], row["renewal"]["payment_id"]) == ("settled", paid["id"])
+    assert (row["reason"], row["handler"]) == ("paid_pending_activation", "contract_operations")
+    assert not opportunities(s, signal.customer_id)
