@@ -1905,3 +1905,54 @@ subscription_tests tests/modules/crm/test_ux5_opportunity_screens.py -rs
 結束前 dev 已至 b922c77ee17be4fad2eca39dbaf1cd60c9a6e480（#666）。merge-tree 無衝突、無共同改檔，未合併。#665 衝突為 api/schema-index.json 及 qa/test-catalog.json，#656 另含 api/openapi.yaml。仍需 Supervisor 協調他卡接回、共用檔順序與 §11.32 LEDGER 診斷。未鎖候選，operational_acceptance_sha、ux_v5_acceptance_report 皆待驗，未跑 Windows、1440×900 Chrome、PG16、完整 CI 或真實外部驗收。
 
 補跑結果：副本的 test_opportunity_screens 以 jsdom 與 stdio 呼叫合成 API，1 過，退出 0，耗時 212.42 秒。
+
+### 11.34 UX5-SUBSCRIPTION ｜F-E04 與 #665 重建
+
+本輪起點 af2ecaa46b518f8e35431609f4237274e4e9d7d8，分支與 #665 的 dev 共同基準 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6。遠端 f26c8a12fbdc89ecb78e62deb4fa9794ec079f37 在起點之前 52 筆，已先普通推送。驗證版 b670f88cff12fdb63d11baedd8b127e08c58d79a 含 ff5b0d33、dc305ac2。未修改 #665 或 CRM 工作樹，未開 PR、沿用 #607 或送審。
+
+#### 缺陷與邊界
+
+- 舊 F-E04 在第 618 行要求契約沒有 auto_renew。原 de804624 的兩檔差異實際在 attribution.patch，trace.patch 只含三份模組文件和 qa/traceability.csv。現直接提交 tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py 與同目錄 ux5-opportunity-subflow-exceptions.md，兩檔不再出現在任何補丁。以 Python ast.dump 核對 af2ecaa4，E-E03、F-E01、F-E02 三個 test_gap 函式未變。B-E02 依 Subscriptions.renewal_review_clear 核對 resolved 尚未 closed 時精確少一個 record_renewal_instruction 操作，其他契約欄位、權益及單一機會仍逐項相等。
+- 以原 de804624 診斷在 #665 合成樹只接 CRM，第一個失敗在第 677 行 `assert not any(f.get("event_id") == event_id for f in s.world.failures)`。不續約與同鍵重送已成功。M02 record_renewal_instruction → _run_command 寫入契約意願與 outbox → SyntheticWorld.tick → relay → _deliver → workers/tasks/finance_control/consumer.py 的 M14EventConsumer.consume → _validate_envelope 拒絕 contract.renewal_instruction_recorded，unsupported_event_type，ValidationError: event type is not consumed by M14。與付款前置資料無關。finance.patch 增加接收與 apply_renewal_instruction_recorded，檢查 M10、M14 各一筆 applied、通知內容及原發票與付款不變。
+- 客戶原件綁定客戶、指定契約、服務及版本。錯客戶或錯契約得 422 renewal_notice_mismatch，過期 ETag 新鍵得 412 stale_version。M02 _run_command 會執行 _audit_failure，故每次拒絕只准新增一筆動作、結果及原因相符的拒絕稽核，其餘完整快照不變。同鍵重送連稽核也不增加。期末前 1 微秒仍 active，自然屆期在讀取時 expired，另行終止才 revoked，兩者排程後一致。
+- #665 已有關帳控制。ledger-renewal.diff 讓舊診斷先驗證未解差異阻擋匯出，再經覆核處理時差、部分回執、核准一月關帳及請求更正。補上 period_closes、period_corrections 的契約與讀寫、RLS 集合。依正式 repository 將 entries、exceptions 一起存入 calculation_detail。檢查已接受的分錄即使匯出失敗仍不能轉移，遭退回的分錄才能重送。另核對服務排程版本、兩位操作人相同鍵及匯入去重，再刻意造成各種唯一鍵衝突，保留資料庫拒絕斷言。只改交接提案，不改正式關帳規則或核心 migration。
+
+#### 接回順序與重建
+
+1. #665 UX5-LEDGER 合併後，由財務端依序接 finance.patch、ledger-inbox.diff、ledger-renewal.diff。三份已用獨立 index 從 e5ce2ebc25372f4ebb2bb04b52c110e1c08bed42 依序 git apply --cached 核對。
+2. UX5-ATTRIBUTION-DEV-16 交付並釋出檔案後接 attribution.patch，保留 de8046246929cef4389d2787c587838493c6315f 的接收端與事件數測試。另接 renewal-regressions.patch 保留原 CRM 測試及機會 QA 全組。
+3. 最後本卡同步 dev、接 trace.patch、重建契約及核對案例聯集。#656 是 UX5-RESEARCH 的 antigravity/ux5-research（核對 a28486e31e4b2f3bf22dfb22c3ed129142378ed2），共同改動 api/build_contracts.py、api/openapi.yaml、api/operation-catalog.json、api/schema-index.json、config/rbac-matrix.csv、mocks/fixtures.json、qa/test-catalog.json。merge-tree 衝突在 openapi.yaml、schema-index.json、test-catalog.json。本次隔離驗證不含 #656 或尚未釋出的 DEV-16。
+
+以下重建限指定版本。merge-tree 預期退出 1，只有 schema-index.json、test-catalog.json 衝突。246 僅適用此聯集，正式接回依當時案例重算。各模組分行執行以隔離同名 conftest。Python 3.12、Node 22.23.5、pgserver PostgreSQL 16.2，暫存 PG 僅本地 Unix socket。
+
+```bash
+tree=$(git merge-tree --write-tree b670f88cff12fdb63d11baedd8b127e08c58d79a e5ce2ebc25372f4ebb2bb04b52c110e1c08bed42 | head -1)
+test "$tree" = 5ab61f9f73eea3c062bcbf4c601be0f76b1c57dd || exit 1
+d=$(mktemp -d)
+git archive "$tree" | tar -xC "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+cd "$d" || exit 1
+h=tests/modules/contracts_entitlements/handoff
+for p in finance.patch ledger-inbox.diff ledger-renewal.diff attribution.patch renewal-regressions.patch trace.patch; do
+  git apply --check "$h/$p" && git apply "$h/$p" || exit 1
+done
+sed -i '/^<<<<<<< /,/^>>>>>>> /c\  "module_case_count": 246,' qa/test-catalog.json
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+subscription_tests() {
+  python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=line --disable-warnings -rs "$@"
+}
+python3 api/build_contracts.py
+python3 "$h/ledger_renewal_probe.py"
+for name in contracts_entitlements subscriptions ux5_subscription crm finance_control; do
+  subscription_tests "tests/modules/$name"
+done
+subscription_tests tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py --tb=short
+TMPDIR=/dev/shm subscription_tests tests/diagnostics/test_ux5_finance_control_persistence.py --tb=short
+subscription_tests qa/test_ux_v5_subscriptions.py
+subscription_tests qa/test_ux_v5_opportunity.py
+subscription_tests qa/test_catalog_counts.py
+node --test --test-concurrency=1 apps/admin/tests/subscription-{change,states}.test.mjs tests/modules/contracts_entitlements/*.test.mjs
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_contracts.py
+python3 scripts/validate_docs.py
+```
