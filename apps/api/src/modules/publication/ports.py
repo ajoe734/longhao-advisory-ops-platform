@@ -22,6 +22,18 @@ class EventLookupResult:
     reason: str | None = None
 
 
+def receipt_matches(expected: dict[str, Any], supplied: dict[str, Any] | None, envelopes: Any) -> bool:
+    """Require evidence from at least one source and agreement from every available copy."""
+    receipts = [] if supplied is None else [supplied]
+    if isinstance(envelopes, dict):
+        receipts.append(envelopes.get(expected["event_id"]))
+    # Python equality alone equates True with version 1.
+    return bool(receipts) and all(
+        receipt == expected and canonical_hash(receipt) == canonical_hash(expected)
+        for receipt in receipts
+    )
+
+
 class LookupUnavailableError(DependencyUnavailableError):
     """Raised when the broker lookup authority cannot be queried."""
 
@@ -32,6 +44,8 @@ class LookupUnavailableError(DependencyUnavailableError):
 class EventPublisherPort(Protocol):
     """The broker must deduplicate publish calls by event_id across workers.
 
+    An accepted lookup must supply the full original envelope, either in
+    EventLookupResult or in a local envelopes dictionary indexed by event_id.
     confirmed_not_sent is final for every earlier submission of that event:
     none was accepted and no in-flight or delayed request can be accepted
     later. Return unconfirmed if the broker cannot guarantee that boundary.

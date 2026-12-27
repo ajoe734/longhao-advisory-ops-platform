@@ -54,7 +54,7 @@
 
 | lookup 回覆分類 | 判定條件 | Worker 行為 |
 | --- | --- | --- |
-| `accepted`（已接受） | broker 回覆 `accepted`，且回傳信封／匯流排原件與本事件不可變信封完全相符 | 寫入 `confirmed=1` 並標記 `published`，**不重送** |
+| `accepted`（已接受） | broker 回覆 `accepted`，且回傳信封與本機原件至少有一份，所有可用副本均須完整符合本事件信封。單有 accepted 字串無法確認，人工查原亦同 | 寫入 `confirmed=1` 並標記 `published`，**不重送** |
 | `confirmed_not_sent`（權威確認未送） | broker 權威回覆 `confirmed_not_sent` 且無矛盾信封；登記尚未 `confirmed=1` | 以查詢前觀察到的 `ticket` 呼叫 `reclaim_for_confirmed_resend` 做 CAS 換票，送出前再核對 DB 租約與新票據後，**最多再送一次**；若票據已被他人更新則回 `send_journal_claim_stale` 並重新查原 |
 | `unconfirmed`（無法確認） | `not_found`、`unconfirmed`、逾時、任何非 `LookupUnavailableError`／`NotImplementedError`／`DependencyUnavailableError` 的 `Exception`（如 `URLError`、`gaierror`、`ValueError`、`RuntimeError`）、空值或格式不符 | **停止重送且不中止同批其他事件**；於 `max_attempts` 內僅重複 `lookup`，達上限轉 `dead_letter` 交人工處理 |
 | `lookup_unavailable`（查詢不可用） | `LookupUnavailableError`、`NotImplementedError`、`DependencyUnavailableError` 或缺少 `lookup` | **立即停止重送**，轉 `dead_letter` 並保留 `lookup_unavailable` |

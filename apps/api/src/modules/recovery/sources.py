@@ -16,7 +16,7 @@ from modules.legendflow_delivery.domain import (
     CHANNEL_PROVIDER_NAME, ActorContext as DeliveryActor, DomainError as DeliveryError,
 )
 from modules.people.policy import RecoveryAccess, SIGNING_ROLE
-from modules.publication.ports import EventLookupResult, LOOKUP_ACCEPTED, LOOKUP_UNAVAILABLE
+from modules.publication.ports import EventLookupResult, LOOKUP_ACCEPTED, LOOKUP_UNAVAILABLE, receipt_matches
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
 
@@ -395,13 +395,7 @@ class RecoverySources:
         if status != LOOKUP_ACCEPTED:
             return Observation("unknown", unavailable=status == LOOKUP_UNAVAILABLE)
 
-        # Legacy adapters may return only the result of the event-ID lookup.
-        # When either receipt source is exposed, it must match the entire event.
-        expected = event.envelope()
-        if supplied is not None and supplied != expected:
-            return Observation("unknown")
-        envelopes = getattr(adapter, "envelopes", None)
-        if isinstance(envelopes, dict) and envelopes.get(original.id) != expected:
+        if not receipt_matches(event.envelope(), supplied, getattr(adapter, "envelopes", None)):
             return Observation("unknown")
         return Observation("succeeded", original.id)
 

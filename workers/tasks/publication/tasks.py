@@ -24,6 +24,7 @@ from modules.publication.ports import (
     LOOKUP_UNAVAILABLE,
     LOOKUP_UNCONFIRMED,
     LookupUnavailableError,
+    receipt_matches,
 )
 from modules.publication.repository import InMemoryRepository, StoreState
 from modules.publication.send_journal import SendJournalError
@@ -185,9 +186,7 @@ class OutboxPublisher:
             return "unconfirmed", None
 
         if status == LOOKUP_ACCEPTED:
-            if provided_envelope is not None and provided_envelope != event.envelope():
-                return "mismatch", "lookup_envelope_mismatch"
-            if has_envelopes and envelopes.get(event.event_id) != event.envelope():
+            if not receipt_matches(event.envelope(), provided_envelope, envelopes):
                 return "mismatch", "lookup_envelope_mismatch"
             return "accepted", None
         if status == LOOKUP_CONFIRMED_NOT_SENT:

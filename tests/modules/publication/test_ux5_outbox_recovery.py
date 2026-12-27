@@ -99,13 +99,13 @@ class _SharedBrokerFile:
             db.execute("COMMIT")
         return "accepted"
 
-    def lookup(self, event_id: str) -> str:
+    def lookup(self, event_id: str) -> str | EventLookupResult:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT INTO calls (kind, event_id) VALUES ('lookup', ?)", (event_id,))
             row = db.execute("SELECT body FROM envelopes WHERE event_id=?", (event_id,)).fetchone()
             db.execute("COMMIT")
-        return LOOKUP_ACCEPTED if row is not None else "not_found"
+        return EventLookupResult(LOOKUP_ACCEPTED, json.loads(row[0])) if row is not None else "not_found"
 
     def counts(self) -> tuple[int, int]:
         with self._connect() as db:
@@ -180,14 +180,14 @@ def _spawn_stale_confirmed_worker(
                 db.execute("COMMIT")
             return "accepted"
 
-        def lookup(self, event_id: str) -> str:
+        def lookup(self, event_id: str) -> str | EventLookupResult:
             with self._connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("INSERT INTO calls (kind, event_id) VALUES ('lookup', ?)", (event_id,))
                 row = db.execute("SELECT body FROM envelopes WHERE event_id=?", (event_id,)).fetchone()
                 db.execute("COMMIT")
             if row is not None:
-                return LOOKUP_ACCEPTED
+                return EventLookupResult(LOOKUP_ACCEPTED, json.loads(row[0]))
             flag = Path(ready_dir, f"{worker_label}.looked_up")
             if not flag.exists():
                 flag.write_text(str(os.getpid()), encoding="utf-8")
@@ -235,7 +235,7 @@ def _withdraw_for_restore(m08, reviewer, publication):
     ).data
 
 
-# ---- 5 original before-fix reproductions (retained verbatim) ---------------
+# ---- Original before-fix reproductions with receipt-aware brokers ---------------
 
 
 def test_expired_lease_before_prepare_still_requires_lookup(m08, analyst):
@@ -263,7 +263,7 @@ def test_outbox_takeover_while_publish_in_flight_only_looks_up_original(m08, ana
     repo, clock = m08["repository"], m08["clock"]
     (event,) = repo.snapshot().outbox.values()
     bus = Mock(spec=LocalEventBus)
-    bus.lookup.side_effect = ["not_found", "accepted"]
+    bus.lookup.side_effect = ["not_found", EventLookupResult(LOOKUP_ACCEPTED, event.envelope())]
     rival = OutboxPublisher(repo, bus, clock=clock)
 
     def delayed_publish(envelope):
@@ -318,7 +318,7 @@ def test_outbox_restore_before_attempt_queries_without_republishing(m08, analyst
     repo, clock = m08["repository"], m08["clock"]
     backup = repo.snapshot()
     (event,) = backup.outbox.values()
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(repo, bus, clock=clock).run_once("first").processed == 1
 
     repo.replace_for_test(backup)
@@ -341,7 +341,7 @@ def test_outbox_rebuilt_for_same_recommendation_cannot_republish_or_adopt_old_re
     set_audience_for_series(m08, series["id"], default_candidates(1))
     event = signature_event(REPORT_A, SIGNATURE_A)
     before_signature = repo.snapshot()
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     ids = []
     result = None
     for index in range(2):
@@ -386,7 +386,7 @@ def test_lookup_confirmed_not_sent_contradicting_confirmed_journal_halts(m08, an
     _publish_one(m08, analyst, "broker-contradiction")
     repo, clock = m08["repository"], m08["clock"]
     backup = repo.snapshot()
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(repo, bus, clock=clock).run_once("first").processed == 1
     repo.replace_for_test(backup)
     # Contradictory broker claim: says confirmed_not_sent even though journal recorded confirmed=1.
@@ -409,7 +409,7 @@ def test_outbox_unknown_only_looks_up_original_after_restart(m08, analyst, first
     (event,) = repo.snapshot().outbox.values()
     bus = Mock(spec=LocalEventBus)
     bus.publish.side_effect = UnknownExternalResult(event.event_id)
-    bus.lookup.side_effect = [first_lookup, LOOKUP_ACCEPTED]
+    bus.lookup.side_effect = [first_lookup, EventLookupResult(LOOKUP_ACCEPTED, event.envelope())]
     assert OutboxPublisher(repo, bus, clock=clock).run_once("first").retried == 1
     (pending,) = repo.snapshot().outbox.values()
     assert (pending.status, pending.last_error_code) == ("retry", "publisher_unknown")
@@ -554,7 +554,7 @@ def test_outbox_lease_takeover_during_lookup_does_not_repeat_send(m08, analyst):
     def delayed_lookup(event_id):
         clock.advance(31)
         bus.lookup.side_effect = None
-        bus.lookup.return_value = LOOKUP_ACCEPTED
+        bus.lookup.return_value = EventLookupResult(LOOKUP_ACCEPTED, event.envelope())
         assert OutboxPublisher(repo, bus, clock=clock).run_once("rival").processed == 1
         return "not_found"
 
@@ -574,7 +574,7 @@ def test_outbox_immediate_confirmation_is_not_retried(m08, analyst, result):
     (event,) = repo.snapshot().outbox.values()
     bus = Mock(spec=LocalEventBus)
     bus.publish.side_effect = [result]
-    bus.lookup.return_value = LOOKUP_ACCEPTED
+    bus.lookup.return_value = EventLookupResult(LOOKUP_ACCEPTED, event.envelope())
     worker = OutboxPublisher(repo, bus, clock=clock)
     assert worker.run_once("first").processed == 1
     clock.advance(60)
@@ -595,7 +595,7 @@ def test_outbox_interruption_reconciles_entire_lease_and_sends_only_confirmed_mi
     M08EventConsumer(service).consume(signature_event(REPORT_A, SIGNATURE_A))
     assert PublicationWorker(service).run_once("worker").processed == 2
     broker = LocalEventBus()
-    bus = Mock(wraps=broker)
+    bus = Mock(wraps=broker, envelopes=broker.envelopes)
 
     class _ProcessInterrupted(BaseException):
         pass
@@ -628,7 +628,7 @@ def test_outbox_invalid_receipt_is_not_proof_of_non_delivery(m08, analyst, recei
     (event,) = repo.snapshot().outbox.values()
     bus = Mock(spec=LocalEventBus)
     bus.publish.side_effect = [receipt, "accepted"]
-    bus.lookup.side_effect = [receipt, LOOKUP_ACCEPTED]
+    bus.lookup.side_effect = [receipt, EventLookupResult(LOOKUP_ACCEPTED, event.envelope())]
     worker = OutboxPublisher(repo, bus, clock=clock)
     assert worker.run_once("initial").retried == 1
     clock.advance(2)
@@ -654,7 +654,8 @@ def test_outbox_preexisting_unrecognized_reply_is_reconciled(m08, analyst, legac
 
     original = repo.atomic(seed_claim_and_old_retry)
     bus = Mock(spec=LocalEventBus)
-    bus.publish.return_value = bus.lookup.return_value = LOOKUP_ACCEPTED
+    bus.publish.return_value = LOOKUP_ACCEPTED
+    bus.lookup.return_value = EventLookupResult(LOOKUP_ACCEPTED, repo.snapshot().outbox[TENANT, original].envelope())
     assert OutboxPublisher(repo, bus, clock=clock).run_once("restart").processed == 1
     bus.publish.assert_not_called()
     bus.lookup.assert_called_once_with(original)
@@ -693,10 +694,10 @@ def test_outbox_restore_before_attempt_queries_without_republishing_matrix(m08, 
     repo, clock = m08["repository"], m08["clock"]
     backup = repo.snapshot()
     (event,) = backup.outbox.values()
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(repo, bus, clock=clock).run_once("first").processed == 1
     repo.replace_for_test(backup)
-    bus.lookup.side_effect = [receipt, LOOKUP_ACCEPTED]
+    bus.lookup.side_effect = [receipt, EventLookupResult(LOOKUP_ACCEPTED, event.envelope())]
     restart = OutboxPublisher(repo, bus, clock=clock)
     result = restart.run_once("restored")
     assert (bus.lookup.call_count, bus.publish.call_count) == (1, 1)
@@ -719,7 +720,7 @@ def test_outbox_restore_during_inflight_publisher_does_not_repeat(m08, analyst):
     backup = repo.snapshot()
     (event,) = backup.outbox.values()
     bus = Mock(spec=LocalEventBus)
-    bus.lookup.side_effect = ["not_found", LOOKUP_ACCEPTED]
+    bus.lookup.side_effect = ["not_found", EventLookupResult(LOOKUP_ACCEPTED, event.envelope())]
     restart = OutboxPublisher(repo, bus, clock=clock)
 
     def restore_before_receipt(envelope):
@@ -744,7 +745,7 @@ def test_outbox_restored_event_id_cannot_bind_a_different_envelope(m08, analyst,
     repo, clock = m08["repository"], m08["clock"]
     backup = repo.snapshot()
     (event,) = backup.outbox.values()
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(repo, bus, clock=clock).run_once("first").processed == 1
     if field == "payload":
         event.payload["report_version_id"] = new_id()
@@ -772,7 +773,7 @@ def test_outbox_each_version_sent_once_even_when_replaying_original_and_withdraw
     repo, clock = m08["repository"], m08["clock"]
     assert _withdraw_for_restore(m08, analyst_reviewer, original)["state"] == "withdrawn"
     backup = repo.snapshot()
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(repo, bus, clock=clock).run_once("first").processed == 2
     assert [c.args[0]["event_type"] for c in bus.publish.call_args_list] == [
         "publication.created", "publication.withdrawn",
@@ -795,7 +796,7 @@ def test_outbox_rollback_after_correction_cannot_publish_a_competing_terminal_tr
     set_audience_for_series(m08, series["id"], default_candidates(1))
     M08EventConsumer(service).consume(signature_event(report, new_id()))
     assert PublicationWorker(service).run_once("create").processed == 1
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(repo, bus, clock=clock).run_once("new-publications").processed == 2
     backup = repo.snapshot()
     target = backup.publications_by_version[(TENANT, replacement["id"])]
@@ -821,7 +822,7 @@ def test_outbox_two_restored_repositories_share_one_claim(m08, analyst):
     repo, clock = m08["repository"], m08["clock"]
     rival = type(repo)(send_journal=repo.send_journal)
     rival.replace_for_test(repo.snapshot())
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     ready = Barrier(2)
 
     def send(store):
@@ -862,7 +863,7 @@ def test_physical_send_journal_persists_across_new_instances_and_restores(tmp_pa
     first_world = _file_m08(journal_path)
     _publish_one(first_world, analyst, "physical-restart")
     backup = first_world["repository"].snapshot()
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(first_world["repository"], bus, clock=first_world["clock"]).run_once("w1").processed == 1
     assert (bus.publish.call_count, bus.lookup.call_count) == (1, 0)
 
@@ -891,7 +892,7 @@ def test_physical_send_journal_failures_halt_sending_without_repair(tmp_path, an
     world = _file_m08(journal_path)
     _publish_one(world, analyst, f"physical-fail-{mode}")
     backup = world["repository"].snapshot()
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("first").processed == 1
 
     target_path = journal_path
@@ -935,7 +936,7 @@ def test_outbox_journal_outage_does_not_veto_withdrawal_or_allow_untracked_send(
     world = _file_m08(journal_path)
     _, _, original = _publish_one(world, analyst, "journal-outage-before-withdrawal")
     repo, clock = world["repository"], world["clock"]
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(repo, bus, clock=clock).run_once("first").processed == 1
     journal_path.unlink()
     assert _withdraw_for_restore(world, analyst_reviewer, original)["state"] == "withdrawn"
@@ -989,7 +990,7 @@ def test_cross_process_locked_journal_stops_send_with_inspectable_error(tmp_path
             while not locked_flag.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert locked_flag.exists()
-            bus = Mock(wraps=LocalEventBus())
+            bus = _recording_bus()
             res = OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("blocked")
             assert (res.retried, res.processed, bus.publish.call_count) == (1, 0, 0)
             (held,) = world["repository"].snapshot().outbox.values()
@@ -1136,7 +1137,7 @@ def test_stale_confirmed_not_sent_two_restored_repos_resends_once(m08, analyst, 
     # On retry, A re-queries instead of hitting broker_contradiction or resending.
     clock.advance(10)
     bus_a.lookup.side_effect = None
-    bus_a.lookup.return_value = LOOKUP_ACCEPTED
+    bus_a.lookup.return_value = EventLookupResult(LOOKUP_ACCEPTED, event.envelope())
     assert OutboxPublisher(repo_a, bus_a, clock=clock).run_once("A-recheck").processed == 1
     assert broker == ["B"]
 
@@ -1338,7 +1339,7 @@ def test_transient_lock_before_first_claim_recovers_and_publishes_once(tmp_path,
     SendJournal.provision(journal_path)
     world = _file_m08(journal_path, lock_timeout_seconds=0.05)
     _publish_one(world, analyst, "f5-lock-before-claim")
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     conn = _acquire_exclusive_lock(journal_path)
     first = OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("a")
     conn.execute("ROLLBACK")
@@ -1359,7 +1360,7 @@ def test_transient_lock_at_withdrawal_persists_db_and_halts_as_unreserved(tmp_pa
     SendJournal.provision(journal_path)
     world = _file_m08(journal_path, lock_timeout_seconds=0.05)
     _, _, pub = _publish_one(world, analyst, "f5-lock-withdrawal")
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("a").processed == 1
 
     conn = _acquire_exclusive_lock(journal_path)
@@ -1384,7 +1385,7 @@ def test_precutover_unreserved_pending_event_dead_letters(tmp_path, analyst):
     # Simulate an existing DB cut over to a freshly provisioned SendJournal with no reservation.
     with closing(sqlite3.connect(journal_path, isolation_level=None)) as db:
         db.execute("DELETE FROM m08_envelope")
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     res = OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("cutover")
     assert (res.dead_lettered, res.processed, bus.publish.call_count) == (1, 0, 0)
     (stored,) = world["repository"].snapshot().outbox.values()
@@ -1691,3 +1692,8 @@ def test_lookup_without_any_receipt_cannot_confirm(m08, analyst, reply):
     assert result.processed == 0 and result.dead_lettered == 1
     bus.publish.assert_called_once()
     bus.lookup.assert_called_once()
+
+
+def _recording_bus():
+    bus = LocalEventBus()
+    return Mock(wraps=bus, envelopes=bus.envelopes)

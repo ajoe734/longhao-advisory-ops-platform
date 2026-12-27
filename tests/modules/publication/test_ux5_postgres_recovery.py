@@ -41,7 +41,7 @@ from modules.publication.domain import (
     ActorContext, ConflictError, DependencyUnavailableError, ForbiddenError, NotFoundError, StaleVersionError, canonical_hash,
 )
 from modules.publication.ports import (
-    AudienceCandidate, FakeContentAssetStore, FakeEvidenceStore, FrozenAudience, LOOKUP_ACCEPTED,
+    AudienceCandidate, FakeContentAssetStore, FakeEvidenceStore, FrozenAudience, EventLookupResult, LOOKUP_ACCEPTED,
     LOOKUP_CONFIRMED_NOT_SENT, LOOKUP_UNAVAILABLE, LookupUnavailableError, SignedBundle,
 )
 from modules.publication.postgres_repository import (
@@ -987,13 +987,13 @@ class _SharedFileBroker:
             db.execute("COMMIT")
         return "accepted"
 
-    def lookup(self, event_id: str) -> str:
+    def lookup(self, event_id: str) -> str | EventLookupResult:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT INTO calls (kind, event_id) VALUES ('lookup', ?)", (event_id,))
             row = db.execute("SELECT body FROM envelopes WHERE event_id=?", (event_id,)).fetchone()
             db.execute("COMMIT")
-        return LOOKUP_ACCEPTED if row is not None else "not_found"
+        return EventLookupResult(LOOKUP_ACCEPTED, json.loads(row[0])) if row is not None else "not_found"
 
     def counts(self) -> tuple[int, int]:
         with self._connect() as db:
@@ -1026,7 +1026,7 @@ def test_pg16_outbox_takeover_and_timeout_lookup_first_and_confirmed_resend(pg):
     item = _publish(pg.db, app)
     (event,) = app.repository.snapshot().outbox.values()
     bus = Mock(spec=LocalEventBus)
-    bus.lookup.side_effect = ["not_found", LOOKUP_ACCEPTED]
+    bus.lookup.side_effect = ["not_found", EventLookupResult(LOOKUP_ACCEPTED, event.envelope())]
     rival = OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock)
 
     def delayed_publish(envelope):
@@ -1089,7 +1089,7 @@ def test_pg16_outbox_restore_outside_journal_and_rebuilt_event_id_send_once(pg):
     pre_send_db = "m08_presend_" + uuid4().hex
     _clone_pg_database(pg.admin_uri, pg.db_name, pre_send_db)
 
-    broker = Mock(wraps=LocalEventBus())
+    broker = _recording_bus()
     assert OutboxPublisher(_repository(pg.dsn), broker, clock=app.clock).run_once("send-1").processed == 1
     assert (broker.publish.call_count, broker.lookup.call_count) == (1, 0)
 
@@ -1119,7 +1119,7 @@ def test_pg16_outbox_restore_outside_journal_and_rebuilt_event_id_send_once(pg):
 def test_pg16_outbox_missing_corrupt_or_unconfigured_journal_stops_sending_without_blocking_withdrawal(pg, tmp_path):
     app = _app(pg.dsn)
     item = _publish(pg.db, app)
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     assert OutboxPublisher(app.repository, bus, clock=app.clock).run_once("initial").processed == 1
 
     # (a) Unconfigured repository: withdrawal persists, outbox halts with send_journal_not_configured.
@@ -1323,7 +1323,7 @@ def test_pg16_f5_transient_lock_before_first_claim_recovers(pg):
     _publish(pg.db, app)
     short_journal = SendJournal(file=pg.send_journal_path, lock_timeout_seconds=0.05)
     repo = _repository(pg.dsn, send_journal=short_journal)
-    bus = Mock(wraps=LocalEventBus())
+    bus = _recording_bus()
     with closing(sqlite3.connect(pg.send_journal_path, isolation_level=None)) as db:
         db.execute("BEGIN EXCLUSIVE")
         first = OutboxPublisher(repo, bus, clock=app.clock).run_once("a")
@@ -1384,3 +1384,8 @@ def test_pg16_restored_attempt_without_phase_cannot_send(pg, status, attempts):
     assert stored.last_error_code == "send_journal_db_contradiction"
     with closing(sqlite3.connect(pg.send_journal_path)) as journal:
         assert journal.execute("SELECT count(*) FROM m08_started").fetchone() == (0,)
+
+
+def _recording_bus():
+    bus = LocalEventBus()
+    return Mock(wraps=bus, envelopes=bus.envelopes)
