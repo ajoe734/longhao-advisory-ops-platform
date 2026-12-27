@@ -22,13 +22,18 @@
 - 預設只退原筆。本人替代方式只限明確失敗後，由製單人要求 `use_verified_return=true`。使用受信任宿主的 `verified_returns[(tenant, payment, failed_refund)]`，核對原客戶、政策、到期及證據，缺少或更動即拒絕。禁止草稿提供受款人或帳號。單一 `RefundProviderPort.submit` 增加可空證據參照，正式提供者須按原交易及證據解析同一受款人。此處未接真實帳戶。
 - 儲存層須保留一個交易內的版本檢查、稽核、冪等收據與相關 outbox。出款先提交原鍵保留標記，再於交易外呼叫提供者。測試用的程序內互斥不能保證跨主機恰一次。正式宿主須提供持久化版本互斥與通路同鍵冪等，崩潰後優先查原鍵。
 
+## 收款與回執核對
+
+- 同一張發票有兩筆以上完整收款時，`_retained_capture` 依付款 ID 穩定選取另一筆無占用的有效原款。核准及出款重查同一筆。已確認全退後，`retained_invoice_payment` 依實收及已退金額判斷服務來源，保留款有部分占用時只扣自己的占用，已退的重複款不再沖一次。全額待查仍會阻擋認列。M02 的 `matches_payment` 只在原服務轉接時接受已收且爭議中的付款，初次開通仍須已付。
+- 確認、查詢與 webhook 共用 `_available_receipt`。同租戶其他退款已使用的回執不得再入帳。確認缺少有效編號也維持待查，不以本機產生的號碼結清。明確失敗可以沒有回執編號，有編號則一樣檢查歸屬。
+
 ## 拒付介面提案
 
-既有簽驗付款通知的 `disputed` 可攜帶 UTC `reply_due_at`。付款、交易編號、金額、幣別與通知證據必須一致。一般 paid 或 failed 重送不得當作拒付裁決。已全退的原款收到拒付通知會隔離，未決拒付收到退款確認仍保留鎖定。
+既有簽驗付款通知的 `disputed` 可攜帶 UTC `reply_due_at`。同租戶付款已定位且證據有效時，交易編號、金額或幣別不符也須建立拒付工作項並鎖住出款，通知回 quarantined。一般 paid 或 failed 重送不得當作拒付裁決。已全退的原款保留 refunded 並隔離通知，仍建可回覆工作項，未決拒付收到退款確認仍保留鎖定。
 
 |方法與路徑（/api/v1 下）|主體與請求|結果|
 |---|---|---|
-|GET /finance/disputes|同租戶 finance_operator 或 finance_checker|items 含 notice_id、payment_id、version、state、reply_due_at、notice_evidence_id、policy_version、can_reply、reply 及結果紀錄。|
-|POST /finance/disputes/{payment_id}|If-Match 與 Idempotency-Key 必填。notice_id、action 和 1 至 20 筆 evidence_asset_ids。reply 僅 finance_checker，pending、won、lost 僅 payment_adapter 服務身分。|核對本案及政策版本。reply 留下回覆證據，pending 保留未決，won 按已退餘額判斷原款，lost 保留出款鎖。無直接付款副作用。|
+|GET /finance/disputes|同租戶 finance_operator 或 finance_checker|items 含 notice_id、payment_id、version、state、reply_due_at、notice_evidence_id、policy_version、can_reply、reply 及結果紀錄。requires_matching 提示差異，reported_amount 保存通知金額，refund_receipts 列本付款已確認的退款、回執及證據參照。補充通知 supplements 留原事件與證據，補空或提前期限，不自動延長。|
+|POST /finance/disputes/{payment_id}|If-Match 與 Idempotency-Key 必填。notice_id、action 和 1 至 20 筆 evidence_asset_ids。reply 僅 finance_checker，pending、won、lost 僅 payment_adapter 服務身分。|核對本案與版本，通過授權及證據檢查後按現行設定重綁政策，policy_history 留前後版本、時間與操作者。reply 留下回覆證據，pending 保留未決，won 按已退餘額判斷原款，lost 保留出款鎖。無直接付款副作用。|
 
-`dispute_policy` 預設空。缺政策、缺期限、期限已過、沒有證據或越權不得記錄回覆。回覆表示保存已取得的回覆證據，未對外發送。拒付損失分錄、通路正式送達、主管逾期例外及外部裁決仍待具名權責方核定。歷史提案與實測差異見同卡驗證紀錄。
+`dispute_policy` 預設空。缺政策、缺期限、期限已過、沒有證據或越權不得記錄回覆。未核定時仍保存服務身分提供的結果證據，保持未決及出款鎖，核定後須以新版本命令確認裁決。回覆表示保存已取得的回覆證據，未對外發送。拒付損失分錄、通路正式送達、主管逾期例外及外部裁決仍待具名權責方核定。歷史提案與實測差異見同卡驗證紀錄。
