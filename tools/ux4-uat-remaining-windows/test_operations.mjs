@@ -121,6 +121,42 @@ test("runRemainingItems dispatches each selected ID once to the harness", async 
   assert.deepEqual(calls, [...SCOPES.kpi]);
 });
 
+test("UC-18 ignores the previous reviewer's in-flight refresh on a role change", async () => {
+  const response = role => ({
+    request: () => ({ method: () => "GET", headers: () => ({ authorization: "Bearer synthetic-" + role }) }),
+    url: () => "http://127.0.0.1:8000/api/v1/compliance/materials",
+    status: () => 200,
+    json: async () => { throw new Error(role === "marketing" ? "current queue" : "discarded page"); },
+  });
+  const ctx = {
+    item: { id: "UC-18.exception" }, records: { material: "known" }, check() {},
+    visit: async role => assert.equal(role, "marketing"),
+    page: {
+      waitForResponse: async matches => [response("compliance-reviewer"), response("marketing")].find(matches),
+    },
+  };
+  await assert.rejects(dispatchItem(ctx), /current queue/);
+});
+
+test("UC-21.entry listens before opening the original work item and never reloads it", async () => {
+  let subscribed = false;
+  const locator = {
+    count: async () => 1, waitFor: async () => {}, selectOption: async () => {},
+    innerText: async () => "確認訊號交付結果", getByRole: () => locator,
+    click: async () => { assert.ok(subscribed, "missed navigation"); throw new Error("observed click"); },
+  };
+  const ctx = {
+    item: { id: "UC-21.entry" }, records: { recovery: { unknown: ["known"] } },
+    check() {}, visit() {}, interact() {}, before() {},
+    page: {
+      locator: () => locator, getByRole: () => locator, waitForFunction: async () => {},
+      waitForResponse: async () => { subscribed = true; },
+      reload: async () => assert.fail("unexpected reload"),
+    },
+  };
+  await assert.rejects(dispatchItem(ctx), /observed click/);
+});
+
 test("origin guard preserves the first safe diagnostic and blocks even same-item requests", async () => {
   const origin = "http://127.0.0.1:8080";
   for (const cause of ["origin", "fetch", "status 302", "fulfill", "pageerror", "crash", "off-origin"]) {

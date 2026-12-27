@@ -925,6 +925,19 @@ class RemainingReceiptTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 validate(bad)
 
+    def test_role_transition_and_selected_delivery_require_evidence(self) -> None:
+        for iid in ("UC-18.return", "UC-18.normal", "UC-21.entry"):
+            images = {}
+            bad = _make_item(iid, images, None)
+            if iid == "UC-21.entry":
+                bad["assertions"] = [a for a in bad["assertions"] if a["check"] != "uc21_selected_delivery"]
+            else:
+                for r in bad["http_responses"]:
+                    if r["method"] == "GET" and r["role"] == "marketing":
+                        r["role"] = "compliance-reviewer"
+            with self.subTest(iid=iid), self.assertRaises(ValueError):
+                ro._validate_item(bad, {iid}, images, None, {})
+
     def test_uc18_rejects_a_heading_without_replay_and_unrelated_policy_tabs(self) -> None:
         for iid in ("UC-18.exception", "UC-18.recovered"):
             images = {}
