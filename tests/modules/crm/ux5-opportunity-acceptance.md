@@ -357,3 +357,15 @@ python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(p
 - 第一組退出 0，274 passed、1 deselected。包括 J1、J2 的 12 項 HTTP 斷言全過及同約 M02 開通。排除的 test_opportunity_screens 封裝已由上述 Node 指令直接執行。診斷內 4 項 test_gap 驗證既有缺口仍可重現，不代表缺口消除。
 - 第二組退出 0，113 passed、21 xfailed。分析模組的 21 項既有 SpecGap 預期失敗未計為通過。兩組各有一則 TestClient 使用 httpx 的棄用警告。
 - operational_acceptance_sha 與 ux_v5_acceptance_report 均待合併後取證。候選完整 SHA 見 PR #619 及同版 handoff。此版 ci.yml 無 quick-checks，依 candidate-lifecycle 以本機驗證交審。VM 未跑 PG、瀏覽器、完整 CI 或真實供應商。1440×900 繁中畫面沿用上文 hosted Chrome 命令。
+
+### PR #619 退修 K1、K2（Claude，2026-12-27）
+
+J1 前版 5b142ea7，J1 修正後候選 ba16b3444851826ae46c296676df62cff5263dde。最小重現與定位見本輪退修、QA 607bbe918a5082d2be5591d28c963043b5a90bf9 的 test_k_automatic_original_matches_fresh_event。標準會員期末前 20 天產生 S05，移除上游事件，改變下列事實，再與同時點新 ID 比對。
+
+| 觸發 | 舊路徑與差異 | 修正邊界 |
+| --- | --- | --- |
+| K1 無付款，有或無帳單 | ux_sources._pending → _renewal_changed 遇 none 略過。新事件缺同意時，contact_basis 又早於 prior_service_active | 自動續訂期初後未接續交契約營運，不稱已付，補扣後循既有付款與權益流程。人工自然到期不套用。 |
+| K2 首評後登記到期終止 | POST /contracts/{id}/termination 成功，RenewalFacts.wire 不含內部 termination_registered，原事件漏判 | 期初前後均先辨認已登記不續約，保留未決與失敗付款優先順序。 |
+| 同服務後繼契約，無付款 | 原事件停在原判斷，新事件跨期先判原權益失效 | 期初前後均已續，保留不滿或取消的客服分流。 |
+
+只比對原事件的續約事實及判斷結果。未變更不新增歷程，已指派事件不重派。M02、M14、API、事件及資料表維持原契約。
