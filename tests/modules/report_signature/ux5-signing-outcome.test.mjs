@@ -82,6 +82,7 @@ async function mount(t, options = {}) {
   };
   const fetcher = async (url, init = {}) => {
     const path = url.replace("/api/v1", ""), base = "/report-versions/" + server.row.id;
+    if (server.held && path.includes(server.held.path)) await server.held.until;
     if (init.method === "POST") {
       const post = { path, body: JSON.parse(init.body), key: new Headers(init.headers).get("Idempotency-Key") };
       server.posts.push(post);
@@ -725,4 +726,90 @@ test("S07.2 a report the signer never sent stays closed", async t => {
   assert.equal(document.querySelector("#outcome-title"), null);
   assert.match(page(), /無權限或版本不存在。/);
   assert.equal(button("確認簽署"), undefined);
+});
+
+const signReply = () => Response.json({ id: id(32), tenant_id: main.tenant_id, version: 1, created_at: at, updated_at: at, purpose: "analyst_report", subject_id: main.id,
+  expires_at: until, provider_session_ref: "synthetic", redirect_url: "https://provider.invalid/", status: "pending", allowed_actions: [],
+}, { status: 202, headers: { ETag: '"1"', "Idempotency-Replayed": "false" } });
+/** The earlier record is there to be read: nothing to tick, nothing to press, and the reason is on the page. */
+function readOnly() {
+  assert.ok(document.querySelector("#outcome-title"));
+  assert.ok(!consent());
+  assert.ok(button("確認簽署").disabled);
+  assert.match(document.querySelector("#sign-blocked").textContent, /這裡只供查看先前的簽署紀錄，不能簽署/);
+}
+/** The original batch was refused and the signer is back on S07.1. */
+async function backFromRefusedBatch(t) {
+  const server = await sentBatch(t);
+  settle(server, "failed");
+  await click(button("重新載入結果"));
+  await click(button("返回簽署重試"));
+  server.others = [];
+  return server;
+}
+
+for (const ticked of [false, true]) {
+  test(`UC-07-B the earlier record cannot be signed after a qualification lookup${ticked ? " and a confirmation" : ""}`, async t => {
+    const server = await backFromRefusedBatch(t);
+    await click(button("查詢本人簽署資格"));
+    if (ticked) await click(consent());
+    await click(button("檢視先前簽署紀錄"));
+    readOnly();
+    server.readBatch = () => Response.json(settledBatch("failed", "verified"));
+    await click(button("重新載入結果"));
+    readOnly();
+    assert.deepEqual(batchRows(), ["明確失敗", "簽署成功，已核驗"]);
+    onlyBatchPosted(server);
+
+    await click(button("返回簽署重試"));
+    assert.ok(button("確認簽署").disabled && !consent(), "the lookup is made again");
+    await click(button("查詢本人簽署資格"));
+    assert.match(page(), /整包預覽：合成研究 v2/);
+    assert.ok(button("確認簽署").disabled, "the package is confirmed again");
+    server.sign = () => {
+      server.row = { ...main, version: 7, state: "signature_pending", allowed_actions: [] };
+      server.outcome = () => outcome(server.row, { state: "waiting" });
+      return signReply();
+    };
+    await click(consent());
+    await click(button("確認簽署"));
+    assert.match(fact("signature"), /簽署處理中/);
+    assert.deepEqual(batchRows(), ["明確失敗", "簽署成功，已核驗"]);
+    assert.deepEqual(server.posts.map(post => post.path), ["/signing-batches", `/report-versions/${main.id}/signature`]);
+  });
+}
+
+for (const path of ["/people/work-items", "/signing-package"]) for (const returned of [false, true]) {
+  test(`UC-07-B a late ${path} answer ${returned ? "after returning from" : "on"} the earlier record qualifies nobody`, async t => {
+    const server = await backFromRefusedBatch(t);
+    let answer;
+    server.held = { path, until: new Promise(done => { answer = done; }) };
+    await click(button("查詢本人簽署資格"));
+    await click(button("檢視先前簽署紀錄"));
+    readOnly();
+    if (returned) await click(button("返回簽署重試"));
+    await act(async () => { answer(); await new Promise(done => setTimeout(done)); });
+    if (!returned) {
+      readOnly();
+      await click(button("返回簽署重試"));
+    }
+    assert.ok(!document.querySelector("#outcome-title"));
+    assert.ok(button("確認簽署").disabled && !consent());
+    assert.ok(!button("查詢本人簽署資格").disabled);
+    onlyBatchPosted(server);
+  });
+}
+
+test("S07.2 a report that was never sent says so and leads back to S07.1", async t => {
+  const server = await mount(t);
+  server.outcome = () => outcome(main, { state: "not_requested", can_query: false, attempts: [] }, {}, { timeline: [] });
+  await click(button("查詢本人簽署資格"));
+  await click(button("檢視先前簽署紀錄"));
+  assert.match(fact("signature"), /尚未送簽/);
+  readOnly();
+  assert.ok(!button("返回簽署重試") && !button("查詢原簽署"));
+  await click(button("返回簽署"));
+  assert.ok(!document.querySelector("#outcome-title"));
+  assert.ok(!button("查詢本人簽署資格").disabled && button("確認簽署").disabled);
+  assert.equal(server.posts.length, 0);
 });

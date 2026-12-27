@@ -343,8 +343,8 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         </section>}
         <ActionError error={error} />
         <SigningOutcome api={api} reportVersionId={id} revision={outcomeRevision} onState={setSignature} onRefresh={refresh} onRetry={() => { setOutcome(false); reload(); }} />
-        {/* The exact package that was sent. Its button stays off. */}
-        {!outcomeOnly && <SignatureConfirmation state={view} signer={signer} onConfirmSign={() => undefined} onReload={reload} />}
+        {/* The version on record, to read only. Signing starts again from S07.1. */}
+        {!outcomeOnly && <SignatureConfirmation state={view} signer={signer} onReload={reload} />}
       </> : <>
         <section className="panel">
           <label>資格憑證 ID<input value={credentialId} disabled={pending || unknown || !!lostBatch} onChange={(event) => {
@@ -368,7 +368,8 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         {view.kind === "ready" && !pending && !unknown && !lostBatch && <p className="m07-actions">
           <button type="button" onClick={() => navigate(research)}>返回研究修改</button>
           <button type="button" onClick={() => navigate(research)}>取消</button>
-          <button type="button" onClick={refresh}>檢視先前簽署紀錄</button>
+          {/* Leaving S07.1 ends its lookup and its confirmation. A late answer is dropped. */}
+          <button type="button" onClick={() => { drop(); refresh(); }}>檢視先前簽署紀錄</button>
         </p>}
       </>}
     </>

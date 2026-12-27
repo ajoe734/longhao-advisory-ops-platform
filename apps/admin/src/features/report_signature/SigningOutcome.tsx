@@ -34,7 +34,7 @@ export function SigningOutcome({ api, reportVersionId, revision, onState, onRetr
   revision: number;
   /** The state on the page, and null while there is none, so the page can compare it with the batch. */
   onState: (state: SignatureOutcomeState | null) => void;
-  /** Back to S07.1. Offered only once the original is known not to have been signed. */
+  /** Back to S07.1. Offered only when nothing was sent, or once the original is known not to have been signed. */
   onRetry: () => void;
   /** The only way to read again, so this outcome, the version and the batch are never refreshed apart. */
   onRefresh: () => void;
@@ -125,6 +125,7 @@ export function SigningOutcome({ api, reportVersionId, revision, onState, onRetr
     <div className="m07-actions">
       {signature.can_query && <button type="button" disabled={querying} aria-busy={querying} onClick={() => void query()}>查詢原簽署</button>}
       {signature.can_retry && <button type="button" onClick={onRetry}>返回簽署重試</button>}
+      {signature.state === "not_requested" && <button type="button" onClick={onRetry}>返回簽署</button>}
       {blocker && <a href={blocker.open === "decision" ? `#/research/candidates/decision-inbox?case=${blocker.target_id}`
         // The shell opens the publication list on this placeholder.
         : blocker.open === "publication" ? `#/publications/${blocker.target_id ?? "synthetic-id"}` : "#/operations/jobs"}>檢視發布阻塞</a>}
