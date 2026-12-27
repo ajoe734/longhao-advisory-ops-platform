@@ -135,3 +135,65 @@ PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -v tests/modules/publication/test
   3. `test_publication_investigation[rejected]` 預期逾時後直接再送取得 `publisher_not_accepted`，缺 `bus.lookup_mode = "confirmed_not_sent"`。
 - `tests/modules/recovery/ux5-governance-queues.test.mjs`：**範圍外阻擋（OPS #644 `5be3f5a4` 新合入，CI `ux5-uat` 執行；本工作樹無 `apps/admin/dist` 未實跑，靜態核對第 38–60 行）**：匯入 `test_recovery_workers.publication`、寫入 `bus.envelopes[uid] = {}`，且 `publish` 分支在逾時後直接呼叫 `publisher.run_once("worker")` 而未設 `bus.lookup_mode = "confirmed_not_sent"`。
 - `tests/modules/recovery/test_unknown_originals.py`、`tests/modules/recovery/test_ux5_ops_subflow_behavior.py`、`qa/test_ux_v4_recovery.py`、`qa/test_ux_v5_ops.py`、`tests/modules/report_signature/test_m07_contract_worker_http.py`、`qa/test_ux_v4_delivery.py`：均實跑通過，無其他受影響呼叫端。
+
+## Codex2 接手與第二輪驗證（取代上段 F4 範圍外阻擋結論）
+
+派工 `codex-20261227T063937Z-c3550c5e` 為本卡唯一 running worker，原工作樹已釋放。看板 owner Codex2、reviewer Claude。原 PR #649 的 `727eb170cf98e407e81c8f32519742571b0b469d` 與本機原分支相同。指定工作樹先以 `git merge --ff-only origin/dev` 同步至 `a301d025fe2fdd580435f43d5635fa2fc9989b36`，再正常合併原線為 `05ef89e11b610fb6617936a40b693acca108d593`，保留上文 Claude 對 292bfb02 的 F1–F5 與 881debe5、727eb170 修復。#644 僅是 OPS 上游。
+
+第 22 輪 Codex 離線稿 dceec8b7（非 Claude）以 727eb170 為基準。兩檔原始 blob 仍為 3da163fb、ba0e308c，`python3 -IB "$D/verify.py"` 在暫存索引驗得 6c56a2f696280f3cf2817ad95b3efaef7bb38c53，反向還原 08f178dcfc02ea579478c67a2e24a10698a1026f。核讀兩處晚到回執及兩處確認未送前置，重現下列失敗後才 `git apply --check "$D/recovery.patch"` 及採用，另加實際送查次數。
+
+| 觸發情境 | 失敗版本及觀察 | 正式路徑與驗證 |
+| --- | --- | --- |
+| 接手、兩種 timeout、回退與重建 ID | a301d025 原始五例 exit 1。前兩例各送 2，第三例拋 TimeoutError，回退查 0 送 2，重建後 (送、死信、成功) = (2,0,1) | c93653c8 同一份五例 exit 0，5 passed。回退查 1 送 1，新 ID 不套用舊收據，(1,1,0)。 |
+| 領取後未進 prepare 即中斷 | 05ef89e1 的 `test_expired_lease_before_prepare_still_requires_lookup` 實得 processed=1、retried=0。e6fe4689 在首次鎖定後的重試租約過期也有相同反例，各 exit 1 | `OutboxPublisher._lease` 在交易中持久化接手原因，保留其他錯誤。兩種情境查無確證皆送 0，累計查 2 次後才憑 confirmed_not_sent 送 1 次。未搶租的正常解鎖仍查 0 送 1。 |
+| 批次中斷 | e6fe4689 全套發現舊測試只為第一筆提供原件，預期第二筆未查直接送 | 第二筆改由合成端確認未送。中斷及 PG16 接手均逐一核對兩筆查詢 ID、只補送缺件。 |
+| F1 | 原退修的 URLError 中斷整批 | `test_poison_lookup_exception_does_not_block_later_withdrawal` 加驗發布查 5 送 1、dead_letter/publisher_unknown，後續撤回正常送 1。 |
+| F2、F3、F5 | 上段退修的舊票、缺占用列、登記上鎖 | 保留跨程序競爭、PG16 雙還原、同 worker 接手、刪列矛盾與首次切換缺登記反例。鎖定後接手及原 F3/F5 窄測 6 passed，exit 0。 |
+| F4 Python | 05ef89e1 六敗，三個模式為 dead_letter 非 retry，另有佇列缺件及兩個 KeyError | `publication` 同時建立 Publication、正式 SendJournal.reserve 及 OutboxEvent。發布／更正／撤回各跑五輪，timeout 與 rejected 各事件送 1 查 4，unknown 送 1 查 5。延遲原件取自 `publication_envelope`，累計只送 1。 |
+| F4 S21.2 | 同版建置成功後 1440×900 案例 ERR_ASSERTION，1 failed | 同用上述 helper，撤回採原信封，缺件須明確確認未送。驗查原、交接、第二人結案。JSDOM 及行程內 HTTP，無瀏覽器或外部服務。 |
+| 撤銷與更正 | 保留先前 PG16 gate 及互斥終態斷言 | 新增簽章核驗後、發行前撤銷及回退再消費，兩輪均 supporting_report_signature_revoked、無 outbox、送查皆 0。更正後回退再撤回仍停送。 |
+
+### 重跑命令與版本
+
+`R` 指本機主工作區，以下均在指定隔離樹執行。測試用合成 adapter，沒有外部發布。原始輸出存於該樹的 `.artifacts/verify/`，下表及上表保留可追溯結果。
+
+```bash
+export PYTHON="$R/.venv/bin/python" PYTHONPATH=.:apps/api/src
+D="$R/.artifacts/ux5-recovery-1227-22"
+V=.artifacts/verify
+P=tests/modules/publication
+W=tests/modules/recovery
+mkdir -p "$V"
+git show 5aff2788:$P/test_ux5_outbox_recovery.py > "$V/test_dev.py"
+PYTHONPATH=.:apps/api/src:$P "$PYTHON" -m pytest -q --confcutdir=. "$V/test_dev.py" -p conftest
+bash "$D/frontend.sh" build
+bash "$D/test.sh" "$W/test_recovery_workers.py" -k publication
+bash "$D/frontend.sh" before
+# 修正後
+bash "$D/test.sh" "$W/test_recovery_workers.py" "$W/probe_ux5_open_gaps.py"
+bash "$D/frontend.sh" ops
+"$PYTHON" -m pytest -v -p no:cacheprovider -ra "$P"
+git diff --check origin/dev...HEAD
+node --check "$W/ux5-governance-queues.test.mjs"
+git grep -n 'OutboxPublisher(' -- "$P/*.py" "$W/*.py" "$W/*.mjs"
+```
+
+搜尋共 117 處，publication 的 contract_worker_http 1、outbox_recovery 77、postgres_composition 5、postgres_recovery 28、publication_host 1，recovery 的 probe 1、test_recovery_workers 3、治理佇列 1。搜尋舊的 journal.unsent、空 envelopes[uid]、只查第一件的舊測試名，在上述程式與 M08 worker、API 模組零命中。變動檔案由 `git diff --name-only a301d025...HEAD` 列出，19 檔。無共用 schema、既有 migration 或 CI 改動。
+
+前輪補查 GitHub job [160953231486](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52054571303/job/160953231486) 僅屬 292bfb02e7c578651243c2ffa22d924c31891572，attempt 1、database-runtime-and-isolation completed/success，PG16 版本驗證與零略過步驟皆成功。不得抵本輪 CI。
+
+| 命令或輸出 | 版本 | 結果 |
+| --- | --- | --- |
+| test_dev.py → dev.log、dev-green.log | a301d025 → c93653c8 | 5 failed → 5 passed，exit 1 → 0 |
+| frontend.sh build、before → build.txt、before.txt | 05ef89e1 | 281 modules，exit 0。指定案例 1 failed，exit 1 |
+| test.sh -k publication → before.log | 05ef89e1 | 6 failed、4 deselected，exit 1 |
+| test_recovery_workers.py、probe_ux5_open_gaps.py 分開執行 → workers.log、probe.log | e6fe46896ee37cb8196ed85a96142644167c05af | 10 passed、7 passed，各 exit 0，無略過 |
+| test.sh 兩個完整檔 → recovery-final.log | c93653c8d8ca4ba56c68703fe9188f9afc87e7c1 | 17 passed（10 + 7），0 skipped，2 warnings，exit 0，189.05s |
+| frontend.sh ops → ops.txt | c93653c8 | 11 passed，0 skipped，exit 0，245565 ms，沿用同一建置 |
+| publication 全套 → pub.log | e6fe4689 | 198 passed、1 failed（上述批次中斷前置），exit 1 |
+| publication 全套 → publication-final.log | c93653c8 | 200 passed，0 skipped，2 warnings，exit 0，575.73s。含 pgserver PostgreSQL 16.2 正式 migration、M08 提案、實體檔、跨程序、9 項 test_pg16_* |
+| git diff --check、node --check | c93653c8 | exit 0 |
+
+本輪程式與測試 head 為 c93653c8d8ca4ba56c68703fe9188f9afc87e7c1，後續僅補本證據檔，候選完整 SHA 由本卡 handoff 與 PR head 核對。依指定分支 `codex2/ux5-delivery-dev-19` 承接 #649 歷史，未改原遠端分支。兩則警告為既有 OpenTelemetry、Starlette 棄用提示。
+
+**尚待** Claude 同版獨審（首輪列齊所有問題及同類反例）、六項同版 CI、合併及母卡接回。正式 broker 的未送查證權威、外部收據、獨立持久卷與首次上線盤點未驗。DB 與登記雙重倒退依 RUNBOOK 停送人工對帳。保留 UX5-DELIVERY 的原相依、正式驗收與 UX5-OPS 的 M09 還原複驗，未寫入母卡驗收值。
