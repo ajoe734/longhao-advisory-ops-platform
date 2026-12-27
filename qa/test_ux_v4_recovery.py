@@ -434,9 +434,13 @@ def test_member_signature_rechecks_binding_grants_and_transfer(platform, pending
     # A reassignment must still match the decision inbox's authorized assignee.
     case_id = decision["review_case_id"]
     case = world.modules["M06"].repository.snapshot().cases[world.tenant_id, case_id]
-    seed.call("research-supervisor", "POST", f"/review-cases/{case_id}/assignment",
-              {"assignee_id": seed.actor("analyst-2"), "reason_code": "handover"},
-              etag=f'"{case.version}"', expect=(200,))
+    assignment = f"/review-cases/{case_id}/assignment"
+    body = {"assignee_id": seed.actor("analyst-2"), "reason_code": "handover"}
+    etag = f'"{case.version}"'
+    blocked = seed.call("research-supervisor", "POST", assignment, body, etag=etag, expect=(409,))
+    assert blocked.body["code"] == "RESEARCH_DUTY_INACTIVE"
+    transfer(seed, "analyst-2", ["analyst", "analyst_signer"])
+    seed.call("research-supervisor", "POST", assignment, body, etag=etag, expect=(200,))
     denied(compliance)
     denied(reviewer)
     assert len(queries) == 2

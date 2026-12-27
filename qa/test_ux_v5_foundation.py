@@ -430,15 +430,27 @@ def test_research_assignment_tracks_authorized_case_and_reassignment(research_pl
         for actor in (owner, other):
             source = read(client, actor, path)
             assert source["candidate_id"] == candidate and source["state"] == "assigned"
+            assert source["assignee_id"] == str(PERSONAS_BY_KEY[owner].id)
             assert ("open_servant_conversation" in source["allowed_actions"]) == (actor == owner)
+        if reject:
+            assert all(item["work_item_id"] != f"research:{candidate}" for item in read(client, other)["items"])
+        else:
+            peer = research_work(client, other, candidate)
+            assert peer["status"] == "waiting_person"
+            assert peer["assignee"] == "覆核資訊未提供"
+            assert "review_case_id" not in peer and "assigned_to_other" not in peer
+            assert "覆核狀態" not in peer["reason"]
+            assert peer["open_path"] == f"/research/candidates/{candidate}"
+        reviewer_status = "waiting_person" if reject else "ready_for_decision"
+        for actor, status in [(owner, "in_progress"), ("analyst-reviewer", reviewer_status)]:
             row = research_work(client, actor, candidate)
-            assert row["assignee"] == source["assignee_id"] == str(PERSONAS_BY_KEY[owner].id)
-            assert row["assigned_to_other"] is (actor == other)
+            assert row["assignee"] == str(PERSONAS_BY_KEY[owner].id)
+            assert row["assigned_to_other"] is (actor != owner)
+            assert row["status"] == status
             if reject:
                 assert "候選已拒絕" in row["reason"]
             assert row["review_case_id"] == case
             assert row["open_path"] == f"/research/candidates/{candidate}"
-            assert row["status"] == ("in_progress" if actor == owner else "waiting_person")
 
     if reject:
         source = read(client, owner, path)
@@ -695,9 +707,14 @@ def test_research_quarantine_recheck_preserves_authorized_assignment(research_pl
                               ("analyst-reviewer", "ready_for_decision")]:
             row = research_work(client, actor, candidate)
             assert row["status"] == status
+            assert ("accepted" if confirmed else "候選已隔離") in row["reason"]
+            if actor == "analyst-2":
+                assert row["assignee"] == "覆核資訊未提供"
+                assert "review_case_id" not in row and "assigned_to_other" not in row
+                assert "覆核狀態" not in row["reason"]
+                continue
             assert row["review_case_id"] == case and row["assignee"] == source["assignee_id"]
             assert row["assigned_to_other"] is (actor != "analyst")
-            assert ("accepted" if confirmed else "候選已隔離") in row["reason"]
             assert source["state"] in row["reason"]
         if not confirmed:
             assert client.post(path + "/conversations", headers={
