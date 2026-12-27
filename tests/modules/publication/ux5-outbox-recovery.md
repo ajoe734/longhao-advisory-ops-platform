@@ -197,3 +197,57 @@ git grep -n 'OutboxPublisher(' -- "$P/*.py" "$W/*.py" "$W/*.mjs"
 本輪程式與測試 head 為 c93653c8d8ca4ba56c68703fe9188f9afc87e7c1，後續僅補本證據檔，候選完整 SHA 由本卡 handoff 與 PR head 核對。依指定分支 `codex2/ux5-delivery-dev-19` 承接 #649 歷史，未改原遠端分支。兩則警告為既有 OpenTelemetry、Starlette 棄用提示。
 
 **尚待** Claude 同版獨審（首輪列齊所有問題及同類反例）、六項同版 CI、合併及母卡接回。正式 broker 的未送查證權威、外部收據、獨立持久卷與首次上線盤點未驗。DB 與登記雙重倒退依 RUNBOOK 停送人工對帳。保留 UX5-DELIVERY 的原相依、正式驗收與 UX5-OPS 的 M09 還原複驗，未寫入母卡驗收值。
+
+## PR #655 Claude 退修對照（UX5-DELIVERY-DEV-19）
+
+比較起點 `fc09f01dbb5642251428be0f8fdd57a6bb94e31e`，與 origin/dev 的共同基準為 `a301d025fe2fdd580435f43d5635fa2fc9989b36`，本輪 fetch 所見 dev 為 `423b9079a68d6175e3a73fc34d47acb5d93732ae`。保留已發布歷史。測試先行版 `d08a4ff65c9837ace3220d49cc713573cdb343da`，R1、R3 程式版 `fbcb6e564ac1bee999bb476a994ddf783f275cea`，含 RUNBOOK、R2 probe 的檢查點 `7a143eabf3d3639dcff982eebaa3f4e43be816b9`。本輪尚未交審。
+
+| 觸發、驗收 | 實際依據與舊版 | 修復與查驗 |
+| --- | --- | --- |
+| R1 A、D（2、5） | 未 prepare 或 prepare 後中斷，接手遇鎖。舊 _deliver 用 lookup_only 推定已有占用，解鎖後缺列誤報矛盾。 | workers/tasks/publication/tasks.py 的 _lease、prepare 持久化待查階段，接手遇鎖保存 locked_on_takeover。兩例均從查 0 送 0 死信變成查 1 送 1，PG16 另測 A。 |
+| R1 B、C（2、5） | 首次鎖定後重試，prepare 後中斷或重試租約過期再鎖。舊 prepare 抹掉占用前狀態，失敗次數非零即誤報。 | mark_claimed 在 claim 成功後複核租約並持久化 publisher_unknown，才可接觸 broker。B、C 各查 1 送 1。既有占用後的鎖定仍需原列，初次鎖定無接手則查 0 送 1。 |
+| R1 E（2、6） | 實體 SQLite 排他鎖，固定時鐘每件前進 5 秒，租約第 30 秒另一 worker 接手。原 5 件發布、3 件死信。 | test_preclaim_batch_lock_takeover 驗證 8 個不同 ID 各送一次，僅 3 件接手查原。test_ux5_postgres_composition.py 將接手未占用與已在途兩個狀態逐件精確區分。 |
+| R2（3，仍阻擋） | apps/api/src/modules/recovery/sources.py 的 _integration_rows 僅對 publisher_unknown、local_bus_timeout 設 prior_anomaly。service.py 的 _history_only 對沒有調查歷史的其餘事件隱藏清單及明細。 | Claude 原 probe 在 fc09f01d 顯示 unavailable、mismatch、journal_locked 從有到無，not_found 仍列。7a143eab 新增 test_publication_stop_investigation，19 項均已驗到 worker 原碼與 retry/dead_letter，均在清單取 ID 時 KeyError，尚未進入查原與交接。 |
+| R3 F（3，外部前置） | 舊呼叫尚在途時假 broker 回 confirmed_not_sent，接手再送。 | apps/api/src/modules/publication/ports.py 的 EventPublisherPort 與 workers/tasks/publication/RUNBOOK.md 要求終局未送、不能排除在途時回 unconfirmed、event_id 持久去重。違約假端前後都呼叫 2 次。未主張票據能取消在途請求或已通過 provider 驗收。 |
+
+### R2 交回位置與阻擋範圍
+
+Supervisor 需核對 UX5-OPS 後擴增 `apps/api/src/modules/recovery/sources.py`，或由 OPS 同步並列合併前置。該檔自 #644 起與本輪 dev 相同。接回 `_integration_rows` 的 publication 分支，保留原 owner、tenant、uid、aggregate_type、event_type、status 核對與版本計算。將下表需調查的錯誤碼納入 ambiguous，沿用現有 domain_state 原碼和 prior_anomaly。禁止以改寫 worker 錯誤來取得清單資格。調查期間仍不得重送。
+
+| 錯誤碼（逐碼試驗） | 路徑 | 新開調查預期／實測 |
+| --- | --- | --- |
+| lookup_unavailable、lookup_envelope_mismatch、lookup_broker_contradiction | 逾時後查原 | 3 應列，0 列 |
+| send_journal_not_configured、send_journal_missing、send_journal_table_missing、send_journal_corrupted、send_journal_unreserved、send_journal_envelope_mismatch、send_journal_db_contradiction、send_journal_action_conflict、send_journal_broker_contradiction | 逾時後缺配置或注入登記故障 | 9 應列，0 列 |
+| send_journal_locked_after_claim、send_journal_unavailable_after_claim、send_journal_claim_stale | 逾時後占用已知 | 3 應列，0 列 |
+| send_journal_locked、send_journal_unavailable、send_journal_locked_on_takeover、send_journal_unavailable_on_takeover | 只可能在占用前，分首次與接手，無法以已占用的逾時製造 | 4 應列，0 列 |
+| send_journal_preclaim_takeover | leased 內部標記 | 不新開 |
+| publisher_not_accepted | 明確拒絕 | 不新開，既有調查可追蹤 |
+
+### 重跑
+
+以下使用主工作區的虛擬環境及離線腳本，工作目錄仍為指定隔離樹。`.artifacts/rev/` 是本機原始輸出。外部 broker、登記故障注入只用於合成測試，R1 使用實體登記檔。未改 migration、共用 API、事件 schema 或 UI。
+
+```bash
+R=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+export PYTHON="$R/.venv/bin/python" PYTHONPATH=.:apps/api/src:tests/modules/publication
+P=tests/modules/publication
+W=tests/modules/recovery
+D="$R/.artifacts/ux5-recovery-1227-22"
+"$PYTHON" -m pytest -q -s -p conftest --confcutdir=. /tmp/rev655/test_probe655*.py /tmp/rev655/test_queue655.py
+"$PYTHON" -m pytest -q "$P"/test_ux5_{outbox,postgres}_recovery.py -k preclaim --tb=short
+"$PYTHON" -m pytest -q "$P"/test_ux5_outbox_recovery.py --tb=short
+"$PYTHON" -m pytest -q -s -p conftest --confcutdir=. /tmp/rev655/test_probe655*.py
+PYTHONPATH=.:apps/api/src "$PYTHON" -m pytest -v -p no:cacheprovider -ra "$P"
+bash "$D/test.sh" "$W/probe_ux5_open_gaps.py" -k publication_stop_investigation
+bash "$D/test.sh" "$W/test_recovery_workers.py" "$W/probe_ux5_open_gaps.py" -k 'not publication_stop_investigation'
+git diff --check origin/dev...HEAD
+git grep -nE 'journal\.unsent|after_claim=lookup_only|previous_attempts' -- workers/tasks/publication apps/api/src/modules/publication
+```
+
+- before（fc09f01d）4 敗 6 過，exit 1。E、F 與佇列舊 probe 僅輸出觀察值，詳上表。red（d08a4ff6）6 敗 1 過，exit 1，含 PG16。
+- unit（R1 程式版整理換行前）88 過，exit 0。after（7a143eab）Claude A–F 6 過，exit 0，其中 E、F 另讀實際計數。
+- queue-red（7a143eab）19 敗，另 7 未選，exit 1。這些失敗獨立列出，不能用其他套件綠燈替代。
+- publication（fbcb6e56，後續只變動 RUNBOOK、recovery probe 與本文）206 過、0 略過、2 棄用警告，405.22 秒，exit 0。含 10 項 test_pg16_*，正式 migration、還原、跨程序、撤回、更正及簽章撤銷回歸。
+- recovery（7a143eab）既有 17 過、0 略過、2 棄用警告，109.68 秒，exit 0。另 19 項已於 queue-red 單獨執行。
+- diff --check 通過。舊路徑搜尋零命中（exit 1），僅保留首次驗票與終局未送換票後兩個 publish 位置。
+- 本輪未重跑治理 JSDOM。尚缺 R2、同版獨審、CI、合併與正式外部驗收。UX5-DELIVERY 母卡接回 UC-08-B，保留相依與 UX5-OPS 的 M09 還原複驗義務。
