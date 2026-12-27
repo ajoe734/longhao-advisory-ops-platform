@@ -78,6 +78,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             result = run_task_board_command(self.config, "reconcile-candidate", [task["id"]], environ={
                 "AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": task["candidate_sha"],
                 "CANDIDATE_CI_STATUS": ci_status, "MERGE_SHA": "",
+                **({"CANDIDATE_FULL_CHECK_STATUS": "success"} if ci_status == "success" else {}),
             })
             self.assertTrue(result.ok, result.error)
             live = runtime.load_status(self.config)["tasks"][0]
@@ -238,7 +239,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
 
         def reconcile():
             command("reconcile-candidate", "Supervisor", CANDIDATE_HEAD_SHA=sha,
-                    CANDIDATE_CI_STATUS="success", MERGE_SHA=merge)
+                    CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS="success", MERGE_SHA=merge)
 
         def accept():
             integrate()

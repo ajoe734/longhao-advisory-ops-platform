@@ -49,22 +49,25 @@ from .listing import (
     compare,
     customer_record,
     deciding_revision,
+    is_scheduled,
     latest_approval,
     listing_decision,
+    paused_holder,
     published_record,
     scheduled_after,
     source_change,
     source_order,
     staff_facts,
     sync_receipt,
+    unresolved_quarantine,
 )
+from .identity import IMPACT_SCOPE, STAFF_ROLES as _STAFF_READ_ROLES
 from .repository import CatalogRepository, CatalogStore
 from .resume_readiness import evaluate_resume_command, project_resume_readiness
 from .revisions import MATERIAL, ROUTINE, missing_evidence
 from .service_impact import ServiceImpactRequest, ServiceLinkPort, ServiceLinkSnapshot, project_service_impact
 
 
-_STAFF_READ_ROLES = frozenset({"product_operator", "research_supervisor", "compliance_reviewer", "compliance_supervisor"})
 _ROLE_FOR_ACTION = {
     "product_verified": "product_operator",
     "research_verified": "research_supervisor",
@@ -112,8 +115,6 @@ class PortfolioCatalogService:
         self._clock = clock
         self._service_links = service_links
         self._external_sync = external_sync
-        # Production never shows a listing the external catalogue has not accepted.
-        self._sync_required = external_sync is not None or environment == "production"
 
     # --------------------------------------------------------------- commands
     def ingest_snapshot(
@@ -214,6 +215,17 @@ class PortfolioCatalogService:
                 raise StaleVersionError("catalog listing has changed", current_version=record.version)
             return record, self._lineage_records(state, record)
 
+        def check_source(record: PortfolioCatalogRecord, rows: list[PortfolioCatalogRecord]) -> None:
+            blocker = source_change(rows, record)
+            if blocker is None:
+                return
+            if blocker.integrity_codes:
+                raise ConflictError("latest catalog source is quarantined", code="catalog_snapshot_quarantined")
+            raise ConflictError(
+                "the source changed after this revision entered review; compare the newer revision first",
+                code="catalog_source_changed",
+            )
+
         def needs_impact(
             state: CatalogStore,
         ) -> tuple[ServiceResponse | None, tuple[PortfolioCatalogRecord, list[PortfolioCatalogRecord]] | None]:
@@ -221,11 +233,11 @@ class PortfolioCatalogService:
             if replay is not None:
                 return replay, None
             record, rows = selected(state)
-            wanted = decision["service_impact_sha256"] is not None or (
-                action == "compliance_approved" and record.state == "pending_compliance"
-                and _ROLE_FOR_ACTION[action] in context.roles
-                and source_change(rows, record) is None and change_of(rows, record)[0] == MATERIAL
-            )
+            wanted = decision["service_impact_sha256"] is not None
+            if (action == "compliance_approved" and record.state == "pending_compliance"
+                    and _ROLE_FOR_ACTION[action] in context.roles):
+                check_source(record, rows)
+                wanted = wanted or change_of(rows, record)[0] == MATERIAL
             return None, (record, rows) if wanted else None
 
         # Only a decision about affected services reads them. The lookup stays outside the
@@ -249,11 +261,8 @@ class PortfolioCatalogService:
             if before is not None and (record, rows) != before:
                 raise StaleVersionError("catalog source or listing has changed", current_version=record.version)
             next_state, event_type = self._transition(context, record, action)
-            if action in _FORWARD_ACTIONS and source_change(rows, record) is not None:
-                raise ConflictError(
-                    "the source changed after this revision entered review; compare the newer revision first",
-                    code="catalog_source_changed",
-                )
+            if action in _FORWARD_ACTIONS:
+                check_source(record, rows)
             missing = missing_evidence(record.snapshot) if action in _FORWARD_ACTIONS else []
             if missing:
                 # Intake quarantines these. This also stops a revision stored before that rule.
@@ -267,7 +276,10 @@ class PortfolioCatalogService:
                 current = latest_approval(rows)
                 if current and source_order(current) > source_order(record):
                     raise ConflictError("a newer Pantheon revision already reached approval", code="catalog_source_version_stale")
-                details = approval_details(decision, change[0], impact, now, current_version=record.version)
+                details = approval_details(
+                    decision, change[0], impact, now, current_version=record.version,
+                    scheduled_start=current.effective_at() if current and is_scheduled(current, now) else None,
+                )
                 if current is not None and current.state == "paused":
                     research = next(row.id for row in reversed(record.reviews) if row.action == "research_verified")
                     reopened = reopening_scope(decision, current, research, impact)
@@ -797,7 +809,7 @@ class PortfolioCatalogService:
                 if tenant != context.tenant_id:
                     continue
                 rows = [state.records[(tenant, row_id)] for row_id in ids]
-                visible = customer_record(rows, now, sync_required=self._sync_required)
+                visible = customer_record(rows, now)
                 if visible is not None:
                     latest_approved.append(visible)
             latest_approved.sort(key=lambda row: row.snapshot["portfolio"]["display_name"])
@@ -1011,13 +1023,8 @@ class PortfolioCatalogService:
         if record.state != "paused":
             raise ConflictError("portfolio listing is not paused", code="catalog_listing_not_paused")
         rows = self._lineage_records(state, record)
-        # The latest approval decides whether the model is listed, so its
-        # pause is the one to resolve. A model that was never approved is
-        # held by its newest paused revision.
-        holder = latest_approval(rows) or max(
-            (row for row in rows if row.state == "paused"), key=source_order,
-        )
-        if holder.id != record.id:
+        holder = paused_holder(rows)
+        if holder is None or holder.id != record.id:
             raise StaleVersionError("another revision now decides this listing", current_version=record.version)
         return record, rows
 
@@ -1026,13 +1033,8 @@ class PortfolioCatalogService:
         rows: list[PortfolioCatalogRecord], snapshot: ServiceLinkSnapshot | None, now: datetime,
     ) -> dict[str, Any]:
         usable = self._latest_usable(rows)
-        newer_quarantine = max(
-            (row for row in rows if row.integrity_codes and source_order(row) > source_order(usable)),
-            key=source_order, default=None,
-        )
-        # Lineage keeps receipt order; source_order decides which revision is newer.
         return project_resume_readiness(
-            record, latest_approval(rows), usable, rows[-1], newer_quarantine,
+            record, latest_approval(rows), usable, unresolved_quarantine(rows),
             project_service_impact(request, snapshot, now), source_order=source_order,
         )
 
@@ -1169,6 +1171,8 @@ class PortfolioCatalogService:
         """
         if not any(not row.integrity_codes for row in prior_records):
             return False
+        if unresolved_quarantine(prior_records):
+            return False
         current = cls._latest_usable(prior_records)
         return (current.state in PUBLIC_CATALOG_STATES or current.state in _PENDING_STATES) and (
             compare(prior_records, current, snapshot)[0] == ROUTINE
@@ -1206,15 +1210,19 @@ class PortfolioCatalogService:
         rows, now = self._lineage_records(state, record), self._clock()
         published = published_record(rows, now)
         actions = self._allowed_actions(context, record)
-        if source_change(rows, record) is not None or missing_evidence(record.snapshot):
+        blocker = source_change(rows, record) if record.state in _PENDING_STATES else None
+        if blocker or missing_evidence(record.snapshot):
             actions = [action for action in actions if action not in _FORWARD_ACTIONS]
+        if not blocker and record.state in {"pending_product", "pending_research", "paused"}:
+            # A text draft may still be edited and checked, but cannot be approved.
+            blocker = unresolved_quarantine(rows)
         if scheduled_after(rows, record, now) is not None:
             actions = [action for action in actions if action != "pause"]
         return record.to_staff_api(
             allowed_actions=actions,
             published_listing_version=published.snapshot_version if published else None,
             facts=staff_facts(
-                rows, record, now, sync_required=self._sync_required, sync_connected=self._external_sync is not None,
+                rows, record, now, sync_connected=self._external_sync is not None, source_blocker=blocker,
             ),
         )
 
@@ -1263,7 +1271,7 @@ class PortfolioCatalogService:
         self._require_staff(context, operation)
         # Local port precondition only. Existing catalog roles alone cannot grant
         # access to service records, and a string is not a set of exact grants.
-        if not isinstance(context.scopes, frozenset) or "catalog:service_impact:read" not in context.scopes:
+        if not isinstance(context.scopes, frozenset) or IMPACT_SCOPE not in context.scopes:
             self._deny(context, operation)
 
     def _require_resume(self, context: ActorContext, operation: str) -> None:
@@ -1271,7 +1279,7 @@ class PortfolioCatalogService:
             context.principal_type != "staff"
             or context.roles.isdisjoint(_RESUME_ROLES)
             or not isinstance(context.scopes, frozenset)
-            or "catalog:service_impact:read" not in context.scopes
+            or IMPACT_SCOPE not in context.scopes
         ):
             self._deny(context, operation)
 

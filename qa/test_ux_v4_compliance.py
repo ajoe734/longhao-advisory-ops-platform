@@ -80,6 +80,7 @@ def draft(client, content="合成活動初稿", scope="existing_services", actor
         "title": "合成活動", "content_asset_id": asset(client, content, actor)["asset_id"],
         "purpose": "event", "audience": "prospects", "channel": "event",
         "service_scope": scope, "source_ref": "campaign:synthetic-ux18",
+        "valid_from": "2025-01-01T00:00:00Z", "valid_until": "2099-12-31T00:00:00Z",
     }
 
 
@@ -483,8 +484,16 @@ def test_shared_gate_at_candidate_catalog_public_entry(with_authority):
         problem(client.get(public_path, headers=member_headers), 403, "COMPANY_CAPABILITY_NOT_APPROVED")
         if with_authority:
             authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+            pending = client.get(public_path, headers=member_headers)
+            assert pending.status_code == 200 and pending.json()["items"] == []
+
+            probes.acknowledge(client, approved.json())
             result = client.get(public_path, headers=member_headers)
-            assert result.status_code == 200 and len(result.json()["items"]) == 1
+            assert result.status_code == 200
+            assert [item["listing_version"] for item in result.json()["items"]] == [1]
+
+            authority.approve(MODEL_SIGNAL_SUBSCRIPTION, SERVICE_ACTIVATION)
+            problem(client.get(public_path, headers=member_headers), 403, "COMPANY_CAPABILITY_NOT_APPROVED")
 
 
 def test_shared_gate_at_candidate_member_requires_explicit_authority():

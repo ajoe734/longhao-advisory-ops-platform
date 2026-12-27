@@ -47,8 +47,18 @@ class SyntheticPlans:
     """Only the explicitly synthetic platform fixture shares the test bus."""
 
     def __init__(self, runtime):
+        self.runtime = runtime
         self.store = runtime.store
         self.bus = runtime.commands
+
+    def has_assets(self, tenant, ids):
+        from longhao_platform.synthetic_world import existing_world
+
+        world = existing_world(self.runtime)
+        return bool(world and world.tenant_id == str(tenant) and all(
+            (asset := world.assets.get(identifier)) and asset.classification == "internal"
+            for identifier in ids
+        ))
 
     def load(self, tenant, plan_id):
         row = self.store.aggregate(tenant, "audit_plan", plan_id)

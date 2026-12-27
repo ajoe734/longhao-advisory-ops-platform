@@ -228,15 +228,16 @@ test("another plan's receipt cannot select it or clear the submitted draft", asy
   client.get();
 });
 
+const planning = { legal_entity: "合成法人", sampling_method: "核定抽樣", resources: "查核組", schedule: "分期查核", exclusion_reason: "無排除" };
 const created = { ...draft(7, "丙計畫"), lead_id: id(4), reviewer_id: id(3), allowed_actions: [] };
 async function createPlan(client) {
   await click("新增稽核計畫");
   const { title, kind, objective, period_start, period_end, reviewer_id, scopes } = created;
-  for (const [name, value] of Object.entries({ title, objective, period_start, period_end, "id-1": scopes[0].aggregate_id })) {
+  for (const [name, value] of Object.entries({ ...planning, title, objective, period_start, period_end, "id-1": scopes[0].aggregate_id })) {
     input(name).value = value;
   }
   await click("建立計畫並送核定");
-  return client.post("/plans", { title, kind, objective, period_start, period_end, reviewer_id, scopes });
+  return client.post("/plans", { title, kind, objective, period_start, period_end, reviewer_id, scopes, ...planning });
 }
 
 const assignment = {

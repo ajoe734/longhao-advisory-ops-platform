@@ -6,6 +6,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from qa.test_ux_v4_audit import PLAN_DETAILS
+
 from longhao_platform.types import PlatformError
 from modules.audit.service import APPROVE, PLAN
 from modules.finance_control.domain import ActorContext, ForbiddenError
@@ -43,7 +45,7 @@ def sampled(platform, schemas, monkeypatch):
     monkeypatch.setattr(audit, "sampling_policy", POLICY)
     path, _ = approve_plan(client, {
         **PERIOD, "title": "合成稽核", "kind": "project", "objective": "核對封存證據",
-        "reviewer_id": str(REVIEWER_USER.actor_id),
+        **PLAN_DETAILS, "reviewer_id": str(REVIEWER_USER.actor_id),
     }, LEAD, schemas)
     body = {"source_event_id": selected()[0], "selection_reason": "核對原件", "collection_minutes": 5}
     detail = checked(post(client, path + "/samples", body, version=2), 201, schemas, "AuditPlanDetail")
@@ -94,11 +96,15 @@ def test_http_current_reader_and_trace_get_only_the_original_version(sampled, sc
 
 
 def test_http_composed_m14_records_access_separately_from_the_archived_event(platform, schemas):
+    from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
     client, runtime = platform
     event = source_event(client)
-    path, _ = approve_plan(client, plan_body(client, event), LEAD, schemas)
-    body = {"source_event_id": event["id"], "selection_reason": "合成調閱", "collection_minutes": 1}
-    detail = checked(post(client, path + "/samples", body, version=2), 201, schemas, "AuditPlanDetail")
+    draft = plan_body(client, event)
+    with synthetic_control_population(client, draft, event, selected_outcome="success") as chosen:
+        path, _ = approve_plan(client, draft, LEAD, schemas)
+        body = {"source_event_id": chosen["id"], "selection_reason": "合成調閱", "collection_minutes": 1}
+        detail = checked(post(client, path + "/samples", body, version=2), 201, schemas, "AuditPlanDetail")
     sample, = detail["samples"]
     before = effects(runtime, detail["id"])
     response = get(client, f"{path}/samples/{sample['id']}/evidence", REVIEWER)

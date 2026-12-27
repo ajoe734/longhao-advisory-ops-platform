@@ -79,6 +79,9 @@ class Sources:
         if operation not in self.denied and opportunity_id == self.binding.opportunity_id:
             return self.binding
 
+    def sale_rights(self, scope, terms):
+        return True, frozenset()
+
     def fixed_terms(self, scope, terms_ref):
         return self.terms.get(terms_ref)
 
@@ -435,7 +438,8 @@ def test_cannot_rebind_used_evidence_to_revision(service, path, sources, approve
     denied(409, service.execute, cmd, ADAPTER)
     sources.receipts["accept"] = replace(sources.receipts["accept"], quote_digest=digest, approval_id="new")
     denied(409, service.execute, cmd, ADAPTER)
-    assert counts(path) == (1, 5, 5, 5, 5)
+    assert counts(path) == (1, 5, 5, 6, 6)
+    assert service.details(CHECKER, QUOTE)[1]["clarifications"] == [{"version": 2, "evidence_id": "accept"}]
     assert service.accepted_for_application(OPS, QUOTE, expected_version=5) is None
 
 
@@ -550,3 +554,16 @@ def test_revision_maker_is_persisted_across_assignment_change(service, path, sou
     denied(403, reopened.execute, replace(REVIEW, expected_version=2), new_owner)
     sources.reviews["review"] = replace(sources.reviews["review"], actor_id=str(CHECKER.actor_id))
     assert reopened.execute(replace(REVIEW, expected_version=2), CHECKER).version == 3
+
+
+def test_journal_outbox_failure_rolls_back_audit_and_document(path):
+    repo = SQLiteQuoteRepository(path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TRIGGER fail_event BEFORE INSERT ON quote_outbox "
+                   "BEGIN SELECT RAISE(ABORT, 'outbox failed'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="outbox failed"):
+        repo.write(SALES, QUOTE, lambda tx: tx.journal.append("assessment", str(uuid4()), 0,
+                                                              {"choice": "trial"}, START, uuid4()))
+    with repo.read(SALES, QUOTE) as tx:
+        assert tx.journal.entries("assessment") == []
+    assert counts(path) == (0, 0, 0, 0, 0)

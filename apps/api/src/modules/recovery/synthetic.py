@@ -21,6 +21,7 @@ from longhao_platform.types import Principal, utc_now
 
 from . import privacy, security_incident, vendor
 from .cases import recorded
+from .drill_ports import DrillAccess, DrillSource
 from .privacy_ports import Original, Receipt as PrivacyReceipt, ScopeItem, SyntheticExpiredContract
 from .security_incident_ports import Evidence, Impact, Notice, Receipt as IncidentReceipt
 from .synthetic_drill import SyntheticDrills
@@ -311,10 +312,17 @@ class _Lookup:
         return self._read(uid, operation_id) if tenant_id == TENANT else None
 
 
-def synthetic_ports(store: InMemoryAtomicStore, world: SyntheticWorld):
+def drill_duties() -> Duties:
+    # Each authorized person can open a new drill number.
+    return Duties(DRILL_DUTIES, lambda uid: True)
+
+
+def synthetic_ports(store: InMemoryAtomicStore, world: SyntheticWorld, *,
+                    drills: tuple[DrillSource, DrillAccess] | None = None):
     from .composition import GovernancePorts
 
     source = SyntheticGovernance(store)
+    drill_source, drill_access = (SyntheticDrills(world), drill_duties()) if drills is None else drills
     return GovernancePorts(
         incident_access=Duties(INCIDENT_DUTIES, source.knows_incident), incident_evidence=source,
         incident_receipts=source.incident_receipts,
@@ -322,6 +330,5 @@ def synthetic_ports(store: InMemoryAtomicStore, world: SyntheticWorld):
         privacy_receipts=source.privacy_receipts,
         vendor_access=Duties(VENDOR_DUTIES, lambda uid: uid in source._vendors), vendor_scopes=source,
         vendor_assessments=source, vendor_receipts=source.vendor_receipts,
-        # Any authorized person may open a new drill number.
-        drill_access=Duties(DRILL_DUTIES, lambda uid: True), drill_source=SyntheticDrills(world),
+        drill_access=drill_access, drill_source=drill_source,
     )

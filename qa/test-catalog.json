@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 227,
+  "module_case_count": 233,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6252,7 +6252,14 @@
         "get_audit_workspace",
         "create_audit_plan",
         "get_audit_plan",
+        "revise_audit_plan",
         "approve_audit_plan",
+        "amend_audit_plan",
+        "get_audit_plan_population",
+        "record_audit_population_gap",
+        "request_audit_access",
+        "list_audit_access_requests",
+        "decide_audit_access",
         "list_audit_plan_source_events",
         "sample_audit_evidence",
         "read_audit_sample_evidence"
@@ -6277,9 +6284,15 @@
       "expected": "以新版證據 SHA-256 複查，責任人僅能查核其指派與送補正，原始取證與結案仍限指定內稽。",
       "operation_ids": [
         "create_audit_workpaper",
+        "list_audit_workpaper_responses",
+        "respond_audit_workpaper",
         "create_audit_finding",
+        "create_audit_recurrence_finding",
         "submit_audit_remediation",
-        "review_audit_finding"
+        "review_audit_finding",
+        "list_audit_finding_extensions",
+        "request_audit_finding_extension",
+        "decide_audit_finding_extension"
       ],
       "level": "module_integration",
       "status": "NOT_RUN",
@@ -6301,7 +6314,8 @@
       "expected": "報告可追到核准範圍、證據快照、底稿、缺失及實際工時。相同命令重送不重複，保留稽核與 outbox。",
       "operation_ids": [
         "seal_audit_evidence_pack",
-        "issue_audit_report"
+        "issue_audit_report",
+        "record_audit_report_delivery"
       ],
       "level": "module_integration",
       "status": "NOT_RUN",
@@ -6599,6 +6613,84 @@
       ]
     },
     {
+      "id": "UAT-UX4-COMPLIANCE-05",
+      "requirement_id": "UX5-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "宣稱來源、有效期間與逐項退修",
+      "given": "合成素材列有 pool 與客戶實績宣稱、研究來源及有效期間。",
+      "when": "法遵逐項退修缺來源宣稱，製作者另立新版；核准後有效期屆滿再登錄使用。",
+      "expected": "缺來源或把 pool 改稱客戶實績的版本不能核准；退修指出具體宣稱；屆期後新使用被拒，須另立版本重審。",
+      "operation_ids": [
+        "create_compliance_material",
+        "revise_compliance_material",
+        "decide_compliance_material",
+        "record_compliance_material_use"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-06",
+      "requirement_id": "UX5-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "實際使用審查、逐通路止用與轉事故",
+      "given": "合成通路顯示核准內容、擅改內容或查無回執；素材另有多個使用中的位置。",
+      "when": "行銷登錄與重新核對使用；主管撤回核准；權責人逐通路止用、查原要求、人工核驗、記錄申報，再由異人確認或結案。",
+      "expected": "撤回後逐通路列出待撤、已撤與未知；未知不算停止；缺申報或回執不能結案，可轉 UC-21；原使用紀錄不變。",
+      "operation_ids": [
+        "get_compliance_usage_review",
+        "request_compliance_usage_takedown",
+        "recheck_compliance_usage_takedown",
+        "verify_compliance_usage_takedown",
+        "escalate_compliance_usage_case",
+        "record_compliance_usage_filing",
+        "recheck_compliance_material_use",
+        "confirm_compliance_material_use",
+        "close_compliance_usage_deviation"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-07",
+      "requirement_id": "UX5-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "制度改版的過渡安排、待生效與正式生效",
+      "given": "合成契約已有使用中的版本，新版缺少過渡規則、訓練或申報回執。",
+      "when": "契約主管提出自己負責的文件；主管退回缺過渡的評估；核定後補前置，由未參與準備的法遵標示生效。",
+      "expected": "缺過渡規則不能核定；前置未齊只標待生效，舊版續用；齊備後才切換版本，歷史使用仍引用當時版本；不適用判斷保留來源與理由。",
+      "operation_ids": [
+        "get_compliance_policies",
+        "propose_compliance_policy",
+        "decide_compliance_policy",
+        "supplement_compliance_policy",
+        "activate_compliance_policy"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
       "id": "UAT-UX4-SUBSCRIPTION-01",
       "requirement_id": "REQ-UX4-SUBSCRIPTION-01",
       "module": "M02",
@@ -6714,6 +6806,110 @@
       "required_evidence": [
         "tests/modules/ux5_subscription 執行結果",
         "S04.1 與 S04.2 真實瀏覽器驗收（1440×900）"
+      ]
+    },
+    {
+      "id": "UAT-UX5-AUDIT-01",
+      "requirement_id": "UC-20-A",
+      "task_id": "UX5-AUDIT",
+      "module": "M14",
+      "title": "UC-20-A 計畫核定、退回修正、跨流程範圍、完整母體缺口與版本變更",
+      "given": "合成租戶內已配置指定主查、獨立複查員與核定之合成母體來源。",
+      "when": "建立含非財會流程範圍之計畫、退回修正後核定、驗證母體不全缺口並補齊鎖樣、查閱母體鎖樣依據及建立關聯變更版",
+      "expected": "G1/G2a/G2b/G3/G4/G12 均透過正式契約完成；未齊母體阻擋鎖樣且缺口留存；原計畫不受變更影響；抽樣政策仍標 TBD。",
+      "operation_ids": [
+        "create_audit_plan",
+        "revise_audit_plan",
+        "approve_audit_plan",
+        "amend_audit_plan",
+        "get_audit_plan_population",
+        "record_audit_population_gap",
+        "sample_audit_evidence",
+        "seal_audit_evidence_pack"
+      ],
+      "tables": [
+        "internal_audit.plan",
+        "internal_audit.scope",
+        "internal_audit.population",
+        "internal_audit.selection",
+        "internal_audit.sample_capture",
+        "internal_audit.sample_lock"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_audit.py 與 tests/modules/audit/test_ux5_subflow_behavior.py 實測結果",
+        "同版 hosted CI、PG16 與合併後實際畫面驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-AUDIT-02",
+      "requirement_id": "UC-20-B",
+      "task_id": "UX5-AUDIT",
+      "module": "M14",
+      "title": "UC-20-B 原證據缺失底稿、責任單位說明、控制時序與受限調閱核定",
+      "given": "合成租戶內已核定或封存之稽核計畫，以及含受限 AML 事件之合成匯出。",
+      "when": "建立原證據缺失底稿與含控制時序限制底稿、由責任單位補充說明、申請限目的 AML 調閱並由異人法遵主管核定",
+      "expected": "G5a/G5b/G6/G7 均符合隔離與稽核要求；說明不改寫原證據或結論；調閱申請中不揭露敏感內容，核准後始可讀取。",
+      "operation_ids": [
+        "create_audit_workpaper",
+        "list_audit_workpaper_responses",
+        "respond_audit_workpaper",
+        "request_audit_access",
+        "list_audit_access_requests",
+        "decide_audit_access",
+        "list_audit_plan_source_events",
+        "read_audit_sample_evidence"
+      ],
+      "tables": [
+        "internal_audit.plan",
+        "internal_audit.record",
+        "internal_audit.sample"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_audit.py 與 tests/modules/audit/test_ux5_workpaper_response.py 實測結果",
+        "同版 hosted CI、PG16 與合併後實際畫面驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-AUDIT-03",
+      "requirement_id": "UC-20-C",
+      "task_id": "UX5-AUDIT",
+      "module": "M14",
+      "title": "UC-20-C 結構化改善、無運作證明阻擋結案、展延、再發關聯與董事會指標",
+      "given": "合成租戶內已建立底稿並分派責任單位之稽核缺失。",
+      "when": "提交宣導型改善嘗試結案、退回並記未滿足條件、逾期展延核定、提交含運作證明之結構化改善結案、開立再發缺失並出具報告",
+      "expected": "G8/G9/G10a/G10b/G11 均符合設計；無運作證明回 409；原期限與逾期事實保留；再發保留前次結案；報告輸出治理指標且政策標 TBD。",
+      "operation_ids": [
+        "submit_audit_remediation",
+        "review_audit_finding",
+        "list_audit_finding_extensions",
+        "request_audit_finding_extension",
+        "decide_audit_finding_extension",
+        "create_audit_recurrence_finding",
+        "issue_audit_report",
+        "record_audit_report_delivery"
+      ],
+      "tables": [
+        "internal_audit.plan",
+        "internal_audit.record"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_audit.py 與 apps/admin/tests/audit-ux5.test.mjs 實測結果",
+        "同版 hosted CI、PG16 與合併後實際畫面驗收"
       ]
     }
   ]
