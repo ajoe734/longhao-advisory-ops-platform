@@ -28,6 +28,7 @@ from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Command, PlatformError, Request
 from modules.compliance.http import SyntheticEvidencePort, _MATERIAL_NAMESPACE
 from modules.compliance.repository import ComplianceConfig, PostgresConfig
+from modules.compliance.usage_review import DEVIATIONS, STATE_FIELDS, published_state
 from modules.compliance.service import (
     CREATE, DECIDE, MATERIAL, POLICY, POLICY_DECIDE, PROPOSE, REVISE, SUBMIT, USE, ComplianceService,
 )
@@ -35,6 +36,7 @@ from qa.test_ux_v4_compliance import (
     AUDITOR, MARKETING, PREFIX, REVIEWER, SUPERVISOR, TestAuthenticator as SyntheticIssuer,
     asset, decision, draft, problem, read, target, use, write,
 )
+from tests.modules.compliance.material_fixtures import PERIOD
 from tests.modules.audit.verify_population_schema import binaries
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_principal_projection import _revoke
@@ -285,6 +287,7 @@ def _issue(client):
         proposal = dict(**selector, change_summary="合成條文更新", applicability="新訂閱", system_impact="追蹤舊約",
                         filing_note="合成申報", document_asset_id=asset(client, document, REVIEWER)["asset_id"],
                         training_asset_id=asset(client, "合成訓練", REVIEWER)["asset_id"],
+                        transition=dict(existing_contracts="合成過渡：舊約沿用原版。", in_flight_cases="合成過渡：依送件時版本。"),
                         filing_receipt_asset_id=asset(client, f"合成送件回執 {document} {board['version']}", REVIEWER)["asset_id"])
         board = commit("/policies/versions", PROPOSE, proposal, REVIEWER, board["version"])
         decision_body = {**selector, **target(versions(board, document)[-1]), "decision": "approve",
@@ -316,6 +319,11 @@ def _recover(client, attempts):
     assert current.headers["X-Actor-Id"] == str(MARKETER.actor_id)
     assert current.headers["X-Tenant-Id"] == str(TENANT)
     assert current.json()["versions"][-1]["state"] == "withdrawn"
+    assert STATE_FIELDS.isdisjoint(current.json())
+    [case] = read(client, path + "/usage-review").json()["deviations"]
+    assert case["kind"] == "withdrawal" and case["state"] == "open"
+    assert case["targets"][0]["use_ids"] == [current.json()["uses"][0]["id"]]
+    assert case["takedown_summary"]["pending"] == [case["targets"][0]["id"]]
     assert [ref["revision"] for ref in current.json()["uses"][0]["policy_versions"]] == [1] * 4
     board = read(client, "/policies")
     assert board.headers["ETag"] == '"11"'
@@ -377,7 +385,7 @@ def test_postgres_cross_process_original_receipts(cluster):
         SELECT v.aggregate_id,v.version,a.action,a.actor_id,o.event_id,o.event_type,o.sequence_no,o.correlation_id,
                r.idempotency_key,r.request_sha256,r.response_status,r.redacted_response,
                v.xmin=a.xmin AND a.xmin=o.xmin AND o.xmin=r.xmin,a.prior_hash,a.event_hash,
-               v.state || v.projection
+               v.state,v.projection
         FROM compliance.command_revision v
         JOIN core.audit_event a ON (a.tenant_id,a.id)=(v.tenant_id,v.audit_id)
         JOIN core.outbox o ON (o.tenant_id,o.event_id)=(v.tenant_id,v.event_id)
@@ -397,7 +405,14 @@ def test_postgres_cross_process_original_receipts(cluster):
                               cmd.idempotency_key, command_fingerprint(cmd), status)
         assert set(saved[11]) == {"aggregate_type", "aggregate_id", "version", "event_id", "snapshot_sha256"}
         assert saved[12] and saved[13] == previous
-        assert saved[15] == original
+        state, projection = saved[15:]
+        assert state.keys().isdisjoint(projection)
+        assert STATE_FIELDS.isdisjoint(original) and STATE_FIELDS.isdisjoint(projection)
+        assert published_state(state) | projection == original
+        if proof["operation"] == DECIDE and proof["payload"]["decision"] == "withdraw":
+            [case] = state[DEVIATIONS]
+            assert case["withdrawal"] == original["versions"][-1]["decisions"][-1]
+            assert case["targets"][0]["use_ids"] == [original["uses"][0]["id"]]
         previous = saved[14]
 
 
@@ -527,7 +542,7 @@ def test_postgres_competing_connections(cluster):
         # Both app instances have the same immutable synthetic input.
         for client in (left, right):
             evidence = existing_world(client.app.state.runtime).register_asset("合成場次", content="合成首稿")
-        body = dict(title="合成活動", content_asset_id=evidence.asset_id, purpose="event", audience="prospects",
+        body = dict(**PERIOD, title="合成活動", content_asset_id=evidence.asset_id, purpose="event", audience="prospects",
                     channel="event", service_scope="existing_services", source_ref="campaign:synthetic-ux18")
 
         def race(path, payload, version, keys):
