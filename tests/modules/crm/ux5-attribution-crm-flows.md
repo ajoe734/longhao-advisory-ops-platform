@@ -40,3 +40,35 @@ python -c 'import yaml,pytest,sys; yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pyt
 | G26 | 帶來源 422，兩人皆可開案 | service.create_opportunity、synthetic_sources.current_claim，A g26 驗收據、敗方、偽造及重複開案，O g26 驗租戶、角色及重送 |
 
 G12、G13 由 UX5-BONUS 接回，G15、G16 由 UX5-KPI 接回，G21–G23、G25 見 DEV-15，G27 由 UX5-LEDGER 接回。未授予正式審核權、啟用未核定冷卻與上限，亦未執行外部操作或瀏覽器驗收。
+
+## 回歸與尚未交審的原因
+
+本輪從 `ed4ac76599fea982fc851ed6fcef118b7daf5b9e` 續作。`645b6477433ccea80d3a045e418e2448923bfd87` 只改 A 的 G11 測試，兩版服務碼相同。以下以專案 Python 3.12 虛擬環境執行，每列獨立記退出碼。分析啟動時仍在 ed4ac765，前輪未跑完的分析紀錄未計入。
+
+```sh
+export PYTHONPATH=apps/api/src:.
+run_crm_regression() {
+  python -c 'import yaml,pytest,sys; yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short -p no:cacheprovider "$@"
+}
+run_crm_regression tests/modules/crm/test_ux5_attribution_crm_flows.py -k 'g10 or g11'
+run_crm_regression tests/modules/crm
+run_crm_regression tests/modules/analytics
+python scripts/validate_contracts.py
+python scripts/validate_docs.py
+```
+
+| 範圍 | 版本與結果 | 行為與限制 |
+| --- | --- | --- |
+| G10、G11 | 645b6477 測試內容，退出 0，6 通過、9 未選 | A 以合成 M02、M14 資料驗證本人證據與相符交易可核准。申辦、契約服務、付款單獨或全部換成不存在的 ID 均回 409，desk.books() 確認業務資料、收據與事件不變。引用他人證據回 422 |
+| CRM | 645b6477，退出 1，209 通過、7 失敗、0 略過 | 失敗同前輪。test_ux5_opportunity_screens.py 使用 jsdom，未跑正式 S12 瀏覽器驗收 |
+| 分析 | ed4ac765，退出 1，379 通過、1 失敗、13 xfailed、0 略過 | 下列 #619 案例在 b922c77e 單案也回 422。13 項預期失敗不計通過 |
+| 契約、文件 | 645b6477，兩者各退出 0 | 321 操作、634 schema、76 事件契約、584 正例、597 反例。文件追蹤 253 驗收案例。未發布提案欄位 |
+| 公司名單、QA | 前輪同服務碼的 pytest 摘要，tests/modules/ownership_pool 274 通過，qa/test_ux_v4_crm.py 7 通過，均無失敗或略過 | 未留完整執行 SHA 與退出碼，本輪未重跑，不作候選 CI 證明 |
+
+### 需要 Supervisor 協調的測試前提
+
+1. G11 的五處拒絕發生在 test_crm_security_automation.py:379、test_crm_ui_contract.py:69、test_crm_uat.py:110、146、558。裸 UUID 沒有交易來源，decide_conversion 回 conversion_not_effective。正向測試需注入可查證指定租戶、服務和交易的合成來源。UAT-010 後續還會記活動，來源須支援 departed。自助續約仍應無促成人，終態與補登斷言全保留。
+2. G10 的 test_crm_uat.py:455、514 僅有甲面談，要求核准給乙，回 evidence_insufficient。UAT-008、009 須建立乙曾合法承辦時的本人事前活動及相符交易，再由甲承辦，保留四種歸屬、競爭請求與唯一裁定斷言。record_sales_activity 會核對當時承辦人。不可讓乙直接在甲名下補登或把甲的活動視為乙的證據。
+3. 分析 test_ux5_remaining_product_gaps.py:1396 的 test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering 首次 record_outcome 即遭拒。依 ux_sources.py 的現行條件，interested 補 contacted_at=iso(t_int)、channel="phone" 及 need_summary，deferred 補未來的 next_step_due_at。保留歷史時間點與重排斷言。此檔由分析負責人協調。
+
+以上四檔均不在本卡 write_scopes，未改測試前提或放寬服務。待範圍協調和回歸通過後才能交 Claude 審查。尚無同版 PR 快速檢查、完整 CI 或合併證據。
