@@ -947,7 +947,8 @@ class GitHubBusCommandTests(unittest.TestCase):
         }
         with (
             mock.patch.object(github_bus, "run_gh") as run_gh,
-            mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefOid": "abc123", "state": "OPEN"}),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value={
+                "headRefOid": "abc123", "headRefName": task["candidate_branch"], "state": "OPEN"}),
             mock.patch.object(github_bus, "candidate_check_status", return_value=PASSED_CHECKS),
             mock.patch.object(github_bus, "write_activity_log"),
         ):
@@ -1682,6 +1683,17 @@ class CheckEvidenceTests(unittest.TestCase):
         observation["statusCheckRollup"].append({"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"})
         self.assertEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["ci_status"], "failure")
 
+    def test_required_jobs_without_any_run_links_cannot_prove_a_pass(self):
+        self.hub.profile_runs()
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+        # No Actions link means the PR query did not initiate a runs lookup.
+        observation.pop("workflowRuns")
+        for row in observation["statusCheckRollup"]:
+            row.pop("detailsUrl")
+            row.pop("workflowName")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+        self.assertEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["ci_status"], "running")
+
     def test_every_required_job_must_succeed_on_this_sha(self):
         for event in ("workflow_dispatch", "pull_request"):
             for name in FULL:
@@ -2099,6 +2111,21 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.hub.broken = None
         self.assertEqual(self.sync()["status"], "acceptance")
         self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 0))
+
+    def test_same_sha_different_branch_on_final_read_cannot_consume_approval(self):
+        _, current = self.hub.profile_runs()
+        self.handoff()
+        self.approve()
+
+        def change_branch(*_):
+            self.hub.pr["headRefName"] = current["head_branch"] = "other/branch"
+            return True, "ok"
+
+        self.premerge.side_effect = change_branch
+        self.sync()
+        self.premerge.assert_called_once()
+        self.assertEqual(self.task()["candidate_branch"], self.BRANCH)
+        self.assertEqual(self.hub.merges, 0)
 
     def test_quick_pass_review_one_full_check_then_merge(self):
         self.hub.quick_run()

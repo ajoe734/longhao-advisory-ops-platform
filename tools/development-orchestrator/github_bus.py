@@ -953,12 +953,13 @@ def _successful_pr_jobs(repo: str, observation: dict[str, Any], run: dict[str, A
     for job in jobs:
         name = job.get("name")
         link = job.get("html_url")
+        job_url = re.fullmatch(rf"{re.escape(url)}/job/([1-9]\d*)", str(link))
         if (not isinstance(name, str) or not name.strip() or name in expected
                 or job.get("status") != "completed" or job.get("conclusion") != "success"
                 or job.get("head_sha") != observation["headRefOid"]
                 or job.get("run_id", run["id"]) != run["id"]
                 or ("run_attempt" in job and job["run_attempt"] != run.get("run_attempt", 1))
-                or not re.fullmatch(rf"{re.escape(url)}/job/[1-9]\d*", str(link))):
+                or not job_url or ("id" in job and job["id"] != int(job_url[1]))):
             raise ValueError("Unverified PR job")
         expected[name] = link
     checks = [c for c in observation["statusCheckRollup"] if isinstance(c, dict) and action_run_id(c) == run["id"]]
@@ -967,6 +968,26 @@ def _successful_pr_jobs(repo: str, observation: dict[str, Any], run: dict[str, A
             or {c.get("name"): c.get("detailsUrl") for c in checks} != expected):
         raise ValueError("Rollup does not match successful PR jobs")
     return set(expected)
+
+
+def _verify_duplicate_pr_runs(
+    observation: dict[str, Any], latest: dict[int, dict[str, Any]], foreign: set[int], full: dict[str, Any] | None
+) -> None:
+    """A commit-wide rollup may include another PR only after this PR independently passed."""
+    repo, number = _pr_identity(observation)
+    if full is None:
+        # Standalone rollup readers (including CI recovery) need the same proof as sync.
+        _, full, _ = candidate_check_evidence(repo, observation, load_ci_check_policy())
+    own = latest.get(full.get("run_id"))
+    if (full["status"] != "success" or not own or own["head_branch"] != observation.get("headRefName")
+            or _run_pr_number(own) != number):
+        raise ValueError("Missing current PR full check")
+    names = _successful_pr_jobs(repo, observation, own)
+    for run_id in foreign:
+        run = latest.get(run_id)
+        if (not run or _run_pr_number(run) == number or run["workflow_id"] != own["workflow_id"]
+                or run.get("path") != own.get("path") or _successful_pr_jobs(repo, observation, run) != names):
+            raise ValueError("Unverified cross-branch workflow run")
 
 
 def latest_workflow_checks(
@@ -978,17 +999,18 @@ def latest_workflow_checks(
         raise ValueError("Workflow run provenance unavailable")
     if any(not isinstance(check, dict) for check in checks):
         raise ValueError("Invalid check row")
-    observed_ids = {action_run_id(check) for check in checks} - {None}
-    if "workflowRuns" not in observation and not observed_ids:
-        return checks, []
-    # Losing every link of one PR must not turn its jobs into unrelated checks.
-    action_names = {check.get("name") for check in checks if action_run_id(check) is not None}
-    if any(action_run_id(check) is None and (check.get("workflowName") or check.get("name") in action_names)
-           for check in checks):
-        raise ValueError("Missing workflow check source")
+    sources = [(action_run_id(check), check) for check in checks]
+    observed_ids = {run_id for run_id, _ in sources if run_id is not None}
+    unlinked = [check for run_id, check in sources if run_id is None]
+    if unlinked and (observed_ids or observation.get("url")):
+        # Losing every link of one or both PRs must not turn required jobs into external checks.
+        policy = load_ci_check_policy()
+        action_names = set(policy["full_checks"] + policy["quick_checks"])
+        action_names.update(check.get("name") for run_id, check in sources if run_id is not None)
+        if any(check.get("workflowName") or check.get("name") in action_names for check in unlinked):
+            raise ValueError("Missing workflow check source")
     by_id = _runs_by_id(observation.get("workflowRuns", []))
     foreign = set()
-    contexts: dict[int, tuple[Any, ...]] = {}
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
     for run_id in observed_ids:
         run = by_id.get(run_id)
@@ -1000,47 +1022,29 @@ def latest_workflow_checks(
             if _run_pr_number(run) != _pr_identity(observation)[1]:
                 raise ValueError("Workflow run belongs to another PR")
         context = _workflow_context(run)
-        contexts[run_id] = context
         previous = latest.get(context)
         order = _workflow_run_order_key(run)
         if previous is None or order > _workflow_run_order_key(previous):
             latest[context] = run
     # A rerun may have been created before any of its CheckRuns appear.
     # Include equivalent newer runs from the head-specific API response too.
+    workflow_ids = {context[0] for context in latest}
     for run_id, run in by_id.items():
         if run_id in observed_ids or run.get("head_sha") != observation.get("headRefOid"):
             continue
-        if run.get("workflow_id") not in {context[0] for context in latest}:
+        if run.get("workflow_id") not in workflow_ids:
             continue
         context = _workflow_context(run)
         previous = latest.get(context)
         if previous is not None and _workflow_run_order_key(run) > _workflow_run_order_key(previous):
             latest[context] = run
+    retained = {run["id"]: run for run in latest.values()}
     if foreign:
-        # The rollup is commit-wide. Only this PR's own independent full pass
-        # permits us to remove matching successes from another PR on that SHA.
-        repo, number = _pr_identity(observation)
-        if full is None:
-            _, full, _ = candidate_check_evidence(repo, observation, load_ci_check_policy())
-        own_id = full.get("run_id")
-        if (full["status"] != "success" or own_id not in observed_ids or own_id in foreign
-                or latest[contexts[own_id]]["id"] != own_id or _run_pr_number(by_id[own_id]) != number):
-            raise ValueError("Missing current PR full check")
-        own = by_id[own_id]
-        names = _successful_pr_jobs(repo, observation, own)
+        _verify_duplicate_pr_runs(observation, retained, foreign, full)
         for run_id in foreign:
-            run = by_id[run_id]
-            if (latest[contexts[run_id]]["id"] != run_id or _run_pr_number(run) == number
-                    or run["workflow_id"] != own["workflow_id"] or run.get("path") != own.get("path")
-                    or _successful_pr_jobs(repo, observation, run) != names):
-                raise ValueError("Unverified cross-branch workflow run")
-    runs = [run for run in latest.values() if run["id"] not in foreign]
-    retained_ids = {run["id"] for run in runs}
-    retained = [
-        check for check in checks
-        if action_run_id(check) is None or action_run_id(check) in retained_ids
-    ]
-    return retained, runs
+            del retained[run_id]
+    rows = [check for run_id, check in sources if run_id is None or run_id in retained]
+    return rows, list(retained.values())
 
 
 def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list[dict[str, Any]]:
@@ -2045,6 +2049,9 @@ def request_candidate_auto_merge(
                     f"PR #{number} head no longer matches reviewed candidate "
                     f"{candidate_sha[:12]}; awaiting a fresh handoff."
                 )
+                return False
+            if observation.get("headRefName") != task.get("candidate_branch"):
+                defer(f"PR #{number} no longer matches the reviewed branch.")
                 return False
             # The board's `success` is a moment old and may predate a rerun. Read
             # the required full check of this SHA again before the merge.
