@@ -45,7 +45,9 @@
 1. 送出前先於同一交易核對租約（含 `lease_owner` 與本輪 `lease_until`，避免同 `worker_id` 舊程序覆寫新租約）並寫入待查標記。尚無占用證據時用 `send_journal_preclaim_takeover`，已有占用證據時用 `publisher_unknown`。
 2. 在 `SendJournal` 以 `(tenant_id, recommendation_version_id, aggregate_version)` 為業務動作槽位（`action_slot`）取得原子 `claim`，同時驗證不可變 `envelope_digest` 與 `identity_digest`（含 `publication_id` 與 `event_type`）：
    - 取得占用後，先在 DB 交易內複核租約並寫入 `publisher_unknown`，才可呼叫 broker。若 DB 已記錄占用而 `m08_started` 缺少對應列，視為可偵測矛盾，**絕不補列或續送**，立即轉 `dead_letter`（`send_journal_db_contradiction`）。
-   - `attempt_count` 只用於退避和重試上限。接手、占用前鎖定或中斷可反覆發生，均不能證明已占用。接手者取得占用後必須先查原。
+   - `attempt_count` 用於退避和重試上限。接手、占用前鎖定或中斷可反覆發生，均不能證明已占用。接手者取得占用後必須先查原。
+   - 若還原後的 `retry` 或已有嘗試次數的事件缺少階段碼，先核對既有占用。缺列就以 `send_journal_db_contradiction` 停送，有占用則先查原。明確記錄的占用前鎖定、接手仍依原規則恢復。
+   - 首送與確認未送後補送的 `RetryableTaskError` 僅保留已定義的 `local_bus_timeout`。其他傳輸重試代碼一律記為 `publisher_unknown` 並保留占用。只有登記程序能設定占用前狀態，避免外部代碼碰巧與內部狀態同名。
    - 首次送出前必須呼叫 `verify_send_ticket(claim)` 確認票據仍為最新且未 `confirmed`。
    - 若前一次在 `claim` 之前遭遇暫時性 `send_journal_locked` / `send_journal_unavailable`，`m08_started` 確定未占用；解除鎖定或恢復儲存後，下一輪重試可安全重新 `claim` 並完成首次送出。
 3. 任何過期租約接手、逾時（含 `local_bus_timeout`）、非預期 `Exception`、中斷、異常回執、DB 還原後重跑，一律先呼叫 `lookup(event_id)`（並保留查詢前觀察到的 `ticket`）：
@@ -59,6 +61,8 @@
 | 信封不符／矛盾 | 同 `event_id` 對應不同租戶／版本／本文，或票據未變且登記已 `confirmed=1` 但 broker 回稱未送 | **立即停止重送**，轉 `dead_letter` 交人工查核 |
 
 註：呼叫端若於 `publish` 拋出非預期 `Exception`，同樣不會中止整批其他事件；待查標記與 `m08_started` 占用均保留，並立即轉入查原流程（不得盲重送）。只有 `BaseException` 等程序中斷會中止行程，待租約過期後由接手者一律先查原。
+
+查原失敗的外部原因僅保留可放入復原佇列的機器碼（最多 58 字元，預留 `publication.corrected:` 的 22 字元，首字為英文字母，其後限英數、點、底線或連字號），例如 `broker_lookup_503`。自由文字及 `send_journal_`、`publisher_`、`local_bus_`、`lookup_` 開頭的內部代碼統一記為 `lookup_unavailable`。即使供應商回傳與拒收相同的字串，也須保留人工查原入口。
 
 ### 正式 broker 接線前置
 

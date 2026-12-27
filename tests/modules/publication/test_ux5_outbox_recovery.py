@@ -1641,7 +1641,7 @@ def test_transport_retry_cannot_set_internal_phase(tmp_path, analyst, code, rese
 
 
 @pytest.mark.parametrize("failure", ["reply", "exception"])
-@pytest.mark.parametrize("reserved", ["publisher_not_accepted", "send_journal_locked", "send_journal_preclaim_takeover"])
+@pytest.mark.parametrize("reserved", ["publisher_not_accepted", "send_journal_locked", "send_journal_preclaim_takeover", "x" * 59, "provider details"])
 def test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error(m08, analyst, failure, reserved):
     _publish_one(m08, analyst, "lookup-reason")
     repo, clock = m08["repository"], m08["clock"]

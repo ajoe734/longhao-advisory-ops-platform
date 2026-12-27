@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import re
 from threading import local
 from typing import Any, Callable
 
@@ -43,6 +44,21 @@ class RetryableTaskError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def _transport_retry_code(exc: RetryableTaskError) -> str:
+    # Only the journal may assert a failed pre-claim. Adapter-specific
+    # transient errors leave the accepted status unknown.
+    return "local_bus_timeout" if exc.code == "local_bus_timeout" else _PUBLISHER_UNKNOWN
+
+
+def _lookup_failure_code(value: object) -> str:
+    # Unavailable is never a rejection or a journal transition. Keep safe
+    # broker diagnostics without assigning a different recovery action.
+    if (isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,57}", value)
+            and not value.startswith(("send_journal_", "publisher_", "local_bus_", "lookup_"))):
+        return value
+    return "lookup_unavailable"
 
 
 class UnknownExternalResult(Exception):
@@ -181,7 +197,7 @@ class OutboxPublisher:
                 return "mismatch", "lookup_broker_contradiction"
             return "confirmed_not_sent", None
         if status == LOOKUP_UNAVAILABLE:
-            return "unavailable", reason or "lookup_unavailable"
+            return "unavailable", _lookup_failure_code(reason)
         return "unconfirmed", reason
 
     def _deliver(
@@ -259,7 +275,7 @@ class OutboxPublisher:
                 receipt = self.publisher.publish(event.envelope())
             except RetryableTaskError as exc:
                 # Never release the claim on a transport retry error.
-                return self._fail(tenant_id, event_id, worker_id, exc.code, expected_lease_until=expected_lease_until)
+                return self._fail(tenant_id, event_id, worker_id, _transport_retry_code(exc), expected_lease_until=expected_lease_until)
             except Exception:
                 # Any unexpected Exception leaves the pending-check marker and
                 # journal claim intact; fall through to lookup without resending.
@@ -291,7 +307,7 @@ class OutboxPublisher:
         try:
             raw_lookup = lookup_fn(event_id)
         except (NotImplementedError, LookupUnavailableError, DependencyUnavailableError) as exc:
-            code = getattr(exc, "code", None) or "lookup_unavailable"
+            code = _lookup_failure_code(getattr(exc, "code", None))
             return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
         except Exception:
             classification, reason = "unconfirmed", None
@@ -358,7 +374,7 @@ class OutboxPublisher:
         try:
             resend_receipt = self.publisher.publish(event.envelope())
         except RetryableTaskError as exc:
-            return self._fail(tenant_id, event_id, worker_id, exc.code, expected_lease_until=expected_lease_until)
+            return self._fail(tenant_id, event_id, worker_id, _transport_retry_code(exc), expected_lease_until=expected_lease_until)
         except Exception:
             return self._fail(tenant_id, event_id, worker_id, _PUBLISHER_UNKNOWN, expected_lease_until=expected_lease_until)
 
@@ -401,9 +417,14 @@ class OutboxPublisher:
             for key, event in candidates:
                 # A previous owner may have stalled before recording its intent.
                 # Persist takeover even if this worker also dies before prepare.
-                if event.status == "leased":
-                    if event.last_error_code is None or event.last_error_code in _PRE_CLAIM_RETRY_ERRORS:
-                        event.last_error_code = _PRE_CLAIM_TAKEOVER
+                if event.last_error_code is None and (event.status == "retry" or event.attempt_count > 0):
+                    # Incomplete restore: without an explicit pre-claim phase we
+                    # cannot treat an attempted event as a fresh first send.
+                    event.last_error_code = _PUBLISHER_UNKNOWN
+                elif event.status == "leased" and (
+                    event.last_error_code is None or event.last_error_code in _PRE_CLAIM_RETRY_ERRORS
+                ):
+                    event.last_error_code = _PRE_CLAIM_TAKEOVER
                 event.status = "leased"
                 event.lease_owner = worker_id
                 event.lease_until = lease_until
