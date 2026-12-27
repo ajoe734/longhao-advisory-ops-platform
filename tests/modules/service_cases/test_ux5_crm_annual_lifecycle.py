@@ -79,11 +79,15 @@ def generate(diagnostic, s, subject, source):
 
     def replay():
         baseline = effects(s)
-        # POST middleware runs one worklist sweep. Only the existing renewal
-        # version advances at this frozen instant (M10 _upsert_work_item).
+        # A sweep refreshes an open reminder. Once S05 has been dispatched,
+        # replaying either signal must leave the completed reminder untouched.
+        crm_before = baseline[0]
+        dispatched = (s.world.tenant_id, subject["signals"]["S05"]["id"]) in crm_before.source_decisions
+        renewal, = [item for item in crm_before.work_items.values() if item.worklist == "renewal"]
+        assert renewal.status == ("done" if dispatched else "open")
         expected = {
-            key: replace(item, version=item.version + 1) if item.worklist == "renewal" else item
-            for key, item in baseline[0].work_items.items()
+            key: replace(item, version=item.version + 1) if item is renewal and not dispatched else item
+            for key, item in crm_before.work_items.items()
         }
         baseline = (replace(baseline[0], work_items=expected), *baseline[1:])
         assert post(True) == receipt

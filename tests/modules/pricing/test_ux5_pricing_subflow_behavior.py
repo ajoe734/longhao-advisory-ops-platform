@@ -875,6 +875,7 @@ def test_application_conditions_use_the_bound_progress_only(case):
     ok(case.approved().receipt("accepted"))
     case.originals.progress = {
         "preceding_contract_id": case.contract, "package_version_id": QUOTE_TERMS.package_version_id,
+        "fixed_total": {"amount": "1200.00", "currency": "TWD"}, "billing_interval": "year",
         "customer_signature": {"state": "verified"}, "company_acceptance": "accepted",
         "checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "pending"},
         "payment": {"state": "pending"}, "contract_state": "pending", "contract_id": str(uuid4()),

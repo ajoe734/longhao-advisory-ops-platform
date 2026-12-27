@@ -6,7 +6,10 @@ from decimal import Decimal
 
 from longhao_platform.types import Principal
 
-from .domain import CHAINS, TAIPEI, ZERO, CostInput, Dataset, EconomyInput, Evidence, LedgerRow, Period, Sample
+from .domain import (
+    CHAINS, TAIPEI, ZERO, CostInput, CustomerResultSnapshot, Dataset, EconomyInput,
+    Evidence, ForecastSnapshot, LedgerRow, Period, Sample,
+)
 from .service import CATEGORIES, KINDS, allocate, period_costs
 
 VERSION = "mock-three-service-chains-2026-12-v1"
@@ -28,6 +31,11 @@ RATIOS = {
                              ("S03／standard-v1／rule-2／成熟12月", False)),
     "renewal_rate": (("standard-v1／12月到期", True), ("standard-v1／12月到期", False)),
     "automatic_reconciliation_rate": ((None, True), (None, True), (None, False)),
+    "complaint_rate": ((None, True), (None, False), (None, False)),
+    "first_contact_resolution_rate": ((None, True), (None, False)),
+    "obligation_completion_rate": ((None, True), (None, False)),
+    "retention_rate": (("standard-v1／2026-12／retention-90d", True),
+                       ("standard-v1／2026-12／retention-90d", False)),
 }
 
 # Start, business completion and separate approval (where specified) are
@@ -71,11 +79,24 @@ class MockFacts:
         if tenant != self.tenant:
             return Dataset(VERSION, gaps=("目前租戶未啟用合成對帳場景。",))
         if identifier in RATIOS:
-            return Dataset(VERSION, tuple(
-                Sample(f"{identifier}-{index}", START + timedelta(hours=index), Decimal(int(success)), Decimal(1),
-                       (source(identifier, f"{identifier}-source-{index}", START + timedelta(hours=index)),), group)
-                for index, (group, success) in enumerate(RATIOS[identifier], 1)
-            ))
+            samples = []
+            for index, (group, success) in enumerate(RATIOS[identifier], 1):
+                src_code = group.split("／")[0] if group and group.startswith("S0") else None
+                chain = (
+                    "standard_advisory" if group and "standard" in group
+                    else "guided_member" if group and "guided" in group
+                    else None
+                )
+                samples.append(Sample(
+                    f"{identifier}-{index}", START + timedelta(hours=index), Decimal(int(success)), Decimal(1),
+                    (source(identifier, f"{identifier}-source-{index}", START + timedelta(hours=index)),),
+                    group,
+                    outcome="positive" if success else "negative",
+                    source_code=src_code,
+                    service_chain=chain,
+                ))
+            gaps = ("留存母體與觀察期政策尚未核定，不可比較。",) if identifier == "retention_rate" else ()
+            return Dataset(VERSION, tuple(samples), gaps)
         if identifier in TIMELINES:
             rows = []
             for index, (started, done, approval) in enumerate(TIMELINES[identifier], 1):
@@ -106,14 +127,22 @@ class MockFacts:
             refs = tuple(source("active_service_customer", customer, START) for customer in members)
             refs += tuple(item.evidence for item, pieces in splits if chain in pieces)
             cost = sum((pieces.get(chain, ZERO) for _, pieces in splits), ZERO)
-            rows.append(Sample(f"service-cost-{chain}", START, cost, Decimal(len(members)), refs, chain))
+            rows.append(Sample(f"service-cost-{chain}", START, cost, Decimal(len(members)), refs, chain, service_chain=chain))
         return Dataset(VERSION, tuple(rows))
 
     def economy(self, tenant: str, period: Period) -> EconomyInput:
+        cr = CustomerResultSnapshot(
+            tenant, period.start, period.end, period.as_of, "internal_business_analysis",
+            "unavailable", None, None, (), ("合成對帳情境不包含授權客戶實績。",),
+        )
+        fc = ForecastSnapshot(
+            tenant, period.start, period.end, period.as_of,
+            "unavailable", None, None, (), ("合成對帳情境不包含獨立預測來源。",),
+        )
         if tenant != self.tenant:
-            return EconomyInput((), (), ("目前租戶未啟用合成對帳場景。",), frozenset())
+            return EconomyInput((), (), ("目前租戶未啟用合成對帳場景。",), frozenset(), None, cr, fc)
         if not period.contains(START):
-            return EconomyInput((), (), ("所選期間沒有合成對帳紀錄。",), frozenset())
+            return EconomyInput((), (), ("所選期間沒有合成對帳紀錄。",), frozenset(), None, cr, fc)
         rows = tuple(
             LedgerRow(kind, f"{chain}-{kind}", START, Decimal(amount), "TWD",
                       source(kind, f"{chain}-{kind}", START), chain)
@@ -123,4 +152,4 @@ class MockFacts:
                                  source("cost_input", identifier, START))
                       for identifier, category, amount, weights in COSTS)
         # An identical replay drives the allocation deduplication acceptance case.
-        return EconomyInput(rows, (*costs, costs[0]), (), frozenset(KINDS), "mock_closed")
+        return EconomyInput(rows, (*costs, costs[0]), (), frozenset(KINDS), "mock_closed", cr, fc)
