@@ -93,7 +93,7 @@ async function click(label, within = screen()) {
   await flush();
 }
 
-async function mount(t, respond, { key = "reader", reportingScope = true } = {}) {
+async function mount(t, respond, { key = "reader", reportingScope = true, detail = workspace } = {}) {
   const { window } = new JSDOM("<main></main>", { url: "https://example.invalid/admin/?as=" + key + "#/entitlements" });
   Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
   const { createRoot } = require("react-dom/client");
@@ -103,6 +103,7 @@ async function mount(t, respond, { key = "reader", reportingScope = true } = {})
   const unexpected = [];
   const identities = [
     { key: "reader", roles: ["member_portfolio_supervisor", "analyst"] },
+    { key: "advisor", roles: ["member_portfolio_advisor"] },
     { key: "supervisor", roles: ["member_portfolio_supervisor"] },
     { key: "member", roles: ["member"] },
   ].map(person => ({ ...person, label: person.key, authorization: "synthetic-" + person.key }));
@@ -125,7 +126,7 @@ async function mount(t, respond, { key = "reader", reportingScope = true } = {})
         return Response.json({ items, next_cursor: null });
       }
       for (const id of [contract, other]) {
-        if (url === base + "/" + id) return Response.json(workspace(id, { reportingScope }));
+        if (url === base + "/" + id) return Response.json(detail(id, { reportingScope }));
       }
       if (url.startsWith(base + "/" + contract + "/decisions/") && url.endsWith("/execution-outcome")) {
         reads.push(url);
@@ -724,3 +725,20 @@ for (const action of ["close and reopen", "switch contract", "switch identity"])
     assert.deepEqual(reads, action === "close and reopen" ? [outcomePath(), outcomePath()] : [outcomePath()]);
   });
 }
+
+test("advisor can follow up only on the current report in a mixed workspace", async t => {
+  await mount(t, assert.fail, {
+    key: "advisor",
+    detail(id) {
+      const data = workspace(id);
+      data.allowed_actions = ["open_member_follow_up"];
+      data.decisions[0].follow_up_allowed = false;
+      Object.assign(data.decisions[1], { publication_id: id, report_version_id: other, follow_up_allowed: true });
+      return data;
+    },
+  });
+  const label = "建立／續接專業問題服務案";
+  assert.ok(!button(label, card(0)));
+  assert.match(card(0).textContent, /來源已更新/);
+  assert.ok(button(label, card(1)));
+});

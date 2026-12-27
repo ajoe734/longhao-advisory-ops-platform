@@ -131,6 +131,7 @@ export interface DecisionReference {
   publication_id: string | null;
   adoption_status: AdoptionStatus | "unknown";
   execution_status: "member_reported" | "unknown";
+  follow_up_allowed?: boolean;
   delivery_id?: string;
   delivery_version?: number | null;
   delivery_state?: string;

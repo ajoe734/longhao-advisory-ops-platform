@@ -1005,7 +1005,7 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
         evidence={evidence} outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged}
         canViewOutcome={canViewOutcome && !!row.publication_id}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
-        canFollowUp={!!row.publication_id && data.allowed_actions.includes("open_member_follow_up")}
+        canFollowUp={!!row.publication_id && row.follow_up_allowed === true && data.allowed_actions.includes("open_member_follow_up")}
         canReconcileDelivery={data.allowed_actions.includes("reconcile_delivery")}
         canReportDiscrepancy={canReportDiscrepancy && !!row.publication_id}
         disabled={disabled}
@@ -1166,6 +1166,7 @@ function DecisionCard({ row, api, customerId, contractId, isMember, evidence, ou
     <ReportEvidencePanel row={row} evidence={evidence} />
     <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
     {canViewOutcome && <ExecutionOutcomesPanel row={row} outcome={outcomes} onWorkspaceChanged={onWorkspaceChanged} showCommercial={!isMember} />}
+    {row.follow_up_allowed === false && <p>來源已更新，無法用這份舊報告建立或續接服務案。</p>}
     {canFollowUp && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();
       void handleOpenFollowUp();

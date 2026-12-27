@@ -631,10 +631,15 @@ class MemberPortfolioService:
                 if any(row.get("closure_mode") in {"verified", "administrative"} for row in _latest_by_id(cases)):
                     allowed_actions.append(RESOLVE_DISCREPANCY)
             if (self.active_advisor_actions and advisor and binding and can_read_content
-                    and any(self._published_for(row, service.customer_id) for row in live_decisions)
                     and state["portfolio"]["advisor_id"] == str(principal.actor_id)
                     and self.eligibility.advisor_is_authorized(principal.tenant_id, principal.actor_id)):
-                allowed_actions.append("open_member_follow_up")
+                # M13 calls _decisions(binding) without source history. Keep
+                # previously delivered reports readable but gate each card.
+                for row, view in zip(live_decisions, decisions, strict=True):
+                    if self._published_for(row, service.customer_id):
+                        view["follow_up_allowed"] = self._decision_binding(binding, row, None) is not None
+                if any(view.get("follow_up_allowed") for view in decisions):
+                    allowed_actions.append("open_member_follow_up")
             if self._staff(principal, "delivery_operator") and any(
                 row.get("delivery_version") and row.get("delivery_state") in {"unknown", "failed"} for row in decisions
             ):

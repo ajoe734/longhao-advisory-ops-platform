@@ -1260,6 +1260,7 @@ def test_round6_delivered_decision(portfolio, interruption):
     body = dict(customer_id=p.entry["customer_id"], contract_id=p.entry["contract_id"], publication_id=pub["id"],
                 intake_channel="phone", category="research_question", subject="配置原因", description="說明配置", priority="normal")
     assert "open_member_follow_up" in p.view(ADVISOR)["allowed_actions"]
+    assert p.view(ADVISOR)["decisions"][0]["follow_up_allowed"] is True
     assert p.post(ADVISOR, "/service-cases", body).status_code == 201
     if interruption == "conflict":
         ok(p.bind(p.source(observed_at=b.source_as_of, holdings_digest="other")))
