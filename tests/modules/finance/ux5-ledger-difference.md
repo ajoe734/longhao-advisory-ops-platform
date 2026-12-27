@@ -146,7 +146,7 @@
 
 ## 待釋出的 run.py 與 receipt.py 差異
 
-**尚未套用。** 兩檔依序由 UX5-CATALOG、UX5-SERVICE 持有，Supervisor 確認後才套用。在此之前，本分支的 `test_reconciliation.py`、`test_revenue.py` 與 `test_runner.py` 整合案例會失敗。
+**尚未套用。** 2026-12-27 核對看板，`receipt.py` 列在 UX4-UAT、UX5-CATALOG、UX5-SERVICE、UX5-UAT 的範圍，`run.py` 列在 UX4-UAT、UX5-SERVICE、UX5-UAT，都不在本卡。Supervisor 釋出後才套用。在此之前，本分支的 `test_reconciliation.py`、`test_revenue.py` 與 `test_runner.py` 整合案例會失敗。
 
 | 檔案 | 修改 | 理由 |
 | --- | --- | --- |
@@ -245,6 +245,38 @@ UX5-BONUS 已登記這項缺陷，但它相依本卡，而本卡的 CI 又需要
 同一份差異以 `patch --dry-run` 也能套在 `bb06bbfc`（UX5-CATALOG）、`65b91884`（UX5-SUBSCRIPTION）、`f37bd10f`（UX5-SERVICE）與 `fd6ec34f`（dev）。這只證明套得上，不代表在那些版本通過。
 
 未執行：其餘模組目錄與 `qa/` 全部檔案在 `8bfe62cf` 的結果、1440×900 真實瀏覽器。hosted CI 由推送後的執行提供。
+
+### 21340607：離線步驟 249 錯、11 敗的複核
+
+交辦提供的 CI 結果是工作 160926170372 步驟 20：1043 通過、249 錯誤、11 失敗。本輪不能查詢 GitHub，沒有自行讀取 job log。以下是同一 SHA 的本機重現。
+
+| 失敗 | 直接原因 | 判斷 |
+| --- | --- | --- |
+| S15.2 準備階段 | 409 `recognition_policy_not_approved` | 測試工具使用虛構政策，產品拒絕正確 |
+| 退款與恢復準備階段、`qa/test_ux_v4_finance.py` | 409 `refund_allocation_exceeds_source` | 12 月 27 日開始的服務到月底只認列 469 元，測試卻沖回 500 元，產品拒絕正確 |
+| S15.1 | `wrong reconciliation original, version or settlement line` | 收據工具仍驗證舊欄位 |
+
+`synthetic_seed.py` 的示範退款是 3000 元未認列款，沒有沖回已認列收入，月底也能建立，因此不改。
+
+複核的補丁是第 13 輪交接包的 `current/ledger.patch`。其中 `run.py`、`receipt.py` 的內容與本文件附錄相同，另在 5 個檔案接上 28 天的合成認列區間，讓 500 元退款有足夠來源。它只改測試輸入，沒有放寬產品檢查。整年認列的兩個期望值用 `current/annual.patch`，與[下文](#兩個跨模組期望值仍是整年認列)的差異相同。兩份補丁只套在本機副本，**沒有套進本分支**，因為涉及的檔案都不在本卡範圍。
+
+| 套件 | 版本 | 結果 |
+| --- | --- | --- |
+| `tests/e2e/ux5_uat` 全部，分四組 | 套補丁 | 206、144、86、867，合計 1303 通過，0 略過 |
+| `qa/test_ux_v4_finance.py` 與 `tests/e2e/ux4_uat` | 套補丁 | 48 通過 |
+| ownership_pool 的 attribution 案例 | 套補丁 | 22 通過 |
+| refund | 套補丁 | 19 通過、21 預期失敗 |
+| ux5_subscription | 套補丁 | 72 通過、3 預期失敗 |
+| finance、finance_control、payables、ux5_ledger | 原版 | 94、80、123、42 通過 |
+| `qa/test_ux_v5_ledger.py`、`test_ux5_ledger_source_cutoff.py` | 原版 | 23、31 通過 |
+| bonus | 原版 | 3 失敗、6 通過、11 預期失敗。2 項是同一個退款 409，1 項是上述 M12 進位 |
+| 管理端建置 | 原版 | 通過 |
+| Node 與 DOM，命令同 CI | 原版 | 3592 通過、2 失敗、9 略過，見下段 |
+
+- 兩個 Node 失敗分屬 commissions 與 analytics。前者在高負載下沒等到畫面更新，單獨重跑通過。後者用盡 Node 預設約 2 GB 的記憶體，上限調到 6 GB 後 570 項全過，預設上限沒有單獨重跑。
+- 9 項略過都需要 hosted Chrome，本機不執行。
+- PostgreSQL 案例第一次因暫存路徑超過 Unix socket 長度上限而無法啟動，共 137 個錯誤。上表是改用短路徑後的完整重跑。
+- bonus 的退款 409 另有交接包 `bonus/changes.patch`，屬 UX5-BONUS，本輪沒有套用或驗證。
 
 ### 兩個跨模組期望值仍是整年認列
 
