@@ -397,3 +397,13 @@ python3 scripts/validate_contracts.py
 - K1、K2 及後繼契約的 16 組與付款對照 16 組全部通過。結果含原因、處理者、續期資料一致，重跑歷程不增加，零新機會。跨期一小時至七天未扣款保持異常，補扣後待同步再已續。G3 另驗期初後補扣直接開通。人工到期對照通過。
 - Node 22.23.5 jsdom S11.1–3 與契約驗證於 d8a590ac 啟動，均退出 0。14 passed、0 skipped，含權限、結果未知與恢復。契約 321 operations、634 schemas、76 events、584 正例、597 負例。本輪無前端、契約或遷移變更。git merge-tree --write-tree HEAD origin/dev 對 423b9079a68d6175e3a73fc34d47acb5d93732ae 無衝突。
 - 最終候選見 PR #619 與 handoff。ci.yml 無 quick-checks，按 candidate-lifecycle 以本機檢查交審。operational_acceptance_sha、ux_v5_acceptance_report 待合併後取證。VM 未跑 hosted 1440×900 瀏覽器、PG、完整 CI 或外部供應商驗收。畫面命令沿用上文 hosted Chrome 流程。未變更正式政策、核准設定或供應商。
+
+### PR #619 退修 L1、L2（Claude，2026-12-27）
+
+基準 ca5b357cb43e540296657477834ac4b7fbdd481f，前輪 ba16b344 → ca5b357c 的 K2 只涵蓋終止登記。953c3dc1 先加斷言，產品碼仍與基準相同。依 UC-11-D 步驟 1、F 步驟 2、F-E04，S11.1 重評與 S11.2 原案提案共用 M10 synthetic_sources.renewal。M02、M10、M14 同步推進並執行 world.tick()。合成上游事件、會員、付款提供者與時鐘，follow_on 只建同服務後繼契約，終止均經契約營運 POST /contracts/{id}/termination 與 DueTerminationWorker。
+
+| 觸發 | 定位與修正邊界 | 斷言 |
+| --- | --- | --- |
+| L1 本期客戶終止 | M02 _land_termination 保留 termination_effective_at，寫入 terminated_at。原 stopping 排除已執行者。依本期 valid_until 判斷，含相等。service._outreach_exclusion 也須在失效與窗口檢查前辨識本期終止。 | test_l1_stop_survives_worker 自動／人工 × 有無同意 × 期末／提前五天。登記、執行、原期末後三天比對新舊事件與重跑歷程。已派原案保留，確認需求後提案仍須被拒，不新增機會。 |
+| L2 後繼契約終止 | 原 successor 只認 accepted、effective。保留同租戶、客戶、前約與服務限制，辨識後來結束的接續契約。 | test_l2_next_term_stop_preserves_completed_renewal 的 successor、paid_successor，登記與執行後逐欄比對上一期。 |
+| L2 同契約續期終止 | 新期終止日期晚於原權益期末。M02 只在轉 active 時設定 payment_condition_ref，撤權保留該欄。只查直接接續的服務期，不能單憑 revoked 推斷曾經開通。 | 同測試 amendment 經修約、付款、開通、登記與撤權，核對 active → revoked 及上一期完整歷程。test_l_control_no_continuation 對照漏扣與已付未開通。 |
