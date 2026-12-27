@@ -1,6 +1,6 @@
 # UX5-DELIVERY-DEV-19｜M08 發布事件防重送、接手查原與還原後恢復驗證紀錄
 
-- 任務：`UX5-DELIVERY-DEV-19`（Owner：`Antigravity2`，Reviewer：`Claude`）
+- 任務：`UX5-DELIVERY-DEV-19`（Owner：`Codex2`，原作者：`Antigravity2`，Reviewer：`Claude`）
 - 母卡與接回位置：`UX5-DELIVERY`（[工作包](../../../project/ux-v5-workpackets/UX5-DELIVERY.md)）；本卡僅處理 M08 `OutboxPublisher` 與還原範圍外 `SendJournal` 之可獨立驗證開發，**未修改母卡狀態／候選／相依**，**未登錄**母卡 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`，亦不代表 M09 G18 還原或外部 LegendFlow 通路已通過。
 - 基準：`origin/dev@432dddca`（本地修正前重現 anchor：`5aff278867200740fb1cfe1f772a6558d08967fa`，合併最新 `origin/dev`：`f093672945fc38af9d6cf91b35f4a4d46b46cf05`）。
 - 隔離測試範圍：全程僅使用本機合成 provider、`LocalEventBus`、SQLite 實體檔（`tmp_path`）、`spawn` 跨程序與 `pgserver` PostgreSQL 16.2；未對外發送訊息、未修改外部 repo、未改共用契約／CI／共享畫面／已套用 migration。
@@ -305,3 +305,50 @@ git archive 76e57e7d | tar -x -C "$tmp"
 - 分支 .artifacts/rev/r2-new-red.log 為 7 敗、10 未選、2 警告，exit 1。git diff --check origin/dev...HEAD 通過。
 - 隔離副本 .artifacts/rev/r2-isolated.log 為 59 過、0 略過、2 警告，322.40 秒，exit 0。含 19 碼清單、查原及交接，新 7 例及既有拒收、授權異動、退款和交付復原。此結果只適用於含 OPS 單檔的副本。
 - 本輪沒有變更正式產品、契約或 migration，未重跑 PG16 與前端。分支仍缺 sources.py 授權及實作，需 Supervisor 協調 UX5-OPS，並確認草稿與 Claude 獨審無衝突。待正式接回再跑同版回歸、獨審與 CI。保留 UX5-DELIVERY UC-08-B、M09 還原及外部驗收。
+
+## 12/27 PR #655 正式分支接回 R2 與查原回執核對
+
+沿用 Claude 對 292bfb02 及 fc09f01d 的退修清單與上述修前紀錄。共同基準 a301d025fe2fdd580435f43d5635fa2fc9989b36，本輪 fetch 的 dev 為 313f3a1fdd0eb69b8635773cbe96caff33ff767c，原 PR 與工作區均為 bfb340fbd531ef7b3b87a70c796d186cdc3736e2。接回後完整程式與驗證版為 **209ebdb49866a93d5f44e6c31722e0513491a7d1**。持久化契約補充版 a82a60263f03fc1037a071fc5e9a61daf4899daa 僅改文件。最終送審 SHA 由原卡 handoff 記錄。
+
+- 對前節同 SHA256 的 ops/all.patch 使用 `git apply --check --include=apps/api/src/modules/recovery/sources.py`，再以相同 include 套用，兩步 exit 0。00b9937fd4d89a781dc728c85d029d86efb0e0d1 的來源物件從 a6f2287b7346d46575a8a719a360df4c91cc6f5b 變為 d1c408e8ac7f0056d0e8ec95856a5101192ba6c9，未重套測試。後續共用核對後為 f94759319932bbb52666f793b6f2dec02dff7c2b。
+- 本輪在派工工作樹的 .artifacts/rev/ 保留以下輸出。以專案 .venv/bin/python 執行，前兩組修前測試使用 git archive 的隔離副本，正式回歸直接在本分支執行。
+
+```bash
+export PYTHON="$R/.venv/bin/python" PYTHONPATH=.:apps/api/src LONGHAO_ENV=test LONGHAO_SYNTHETIC_PROVIDERS=true LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+W=tests/modules/recovery
+O=tests/modules/publication/test_ux5_outbox_recovery.py
+run_tests() {
+  "$PYTHON" -c 'import yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; raise SystemExit(pytest.main())' -v -p no:cacheprovider --tb=short "$@"
+}
+for rev in 313f3a1f bfb340fb; do
+  tmp=$(mktemp -d)
+  git archive "$rev" | tar -x -C "$tmp"
+  git show f0936729:"$O" >"$tmp/$O"
+  (cd "$tmp" && run_tests "$O")
+done
+tmp=$(mktemp -d)
+git archive bfb340fb | tar -x -C "$tmp"
+(cd "$tmp" && git init -q && run_tests "$W/test_recovery_workers.py" "$W/probe_ux5_open_gaps.py" -k 'publication_receipt or withdrawal_lookup_stop or publication_stop_investigation')
+# 新增反例版 ebb6293af1592c4f15c1b93584157e6d51638937
+run_tests "$O" "$W/test_recovery_workers.py" -k 'without_any_receipt or publication_receipt'
+# 正式回歸
+run_tests tests/modules/publication
+run_tests "$W/test_recovery_workers.py" "$W/probe_ux5_open_gaps.py" qa/test_ux_v4_recovery.py
+run_tests "$W/test_unknown_originals.py"
+bash "$R/.artifacts/ux5-delivery-1227-26/frontend.sh" build ops
+node --test --test-concurrency=1 tests/modules/publication/*.test.mjs
+git diff --check origin/dev...HEAD
+git grep -nE 'publisher_unknown.*local_bus_timeout|lookup\(original.id\).*accepted|publisher\.publish\(' -- workers/tasks/publication apps/api/src/modules/{recovery,publication}
+git grep -nE 'workers.tasks.publication|publication_lookup' -- '*.py' '*.mjs'
+```
+
+| 退修或情境 | 修前實跑輸出 | 修正與核對位置 |
+| --- | --- | --- |
+| R1 逾期接手、逾時、還原及重建 ID | dev-worker.log 5 failed，exit 1。兩筆 publish 次數 2 != 1、TimeoutError、查送 (0,2) != (1,1)、重建 (2,0,1) != (1,1,0)。bfb340fb-worker.log 5 passed，exit 0。 | OutboxPublisher._lease、_deliver.prepare、mark_claimed、SendJournal.claim 與換票。完整套件保留五情境，模擬受理時提供原信封。另驗未 prepare 接手、連續鎖定與解鎖、還原缺階段、跨程序競爭。 |
+| R2 19 碼及 7 個查原反例 | bfb-red.log 26 failed, 17 deselected，exit 1。probe:249 共 19 個 KeyError，workers:328 共 6 個 KeyError。workers:186 異租戶、異版、缺本機回執均誤為 succeeded，unavailable 為 False。 | RecoverySources._integration_rows 將有錯誤的 retry/dead_letter 列為可調查，明確拒收只保留既有追查。機器碼受格式和長度限制，舊自由文字只顯示狀態。查原及交接不送出事件。 |
+| R2 草稿仍接受無佐證回覆 | no-proof.log 3 failed, 132 deselected，exit 1。字串與結構化回覆均 processed=1，人工查原亦誤報成功。 | ports.receipt_matches 由 _classify_lookup 與 _publication_lookup 共用，至少一份完整信封，所有可用副本須吻合。若本機字典存在卻缺鍵，仍拒絕確認。對照測試保留原斷言，實體 broker 讀回已存 JSON。 |
+| R3 終局未送與在途未知 | 靜態核對，不涉及 migration | EventPublisherPort、RUNBOOK 及 publication-persistence-contract.md 明列終局排除延遲收件、跨 worker 持久去重與在途時維持未確認。 |
+
+搜尋結果只餘 tasks.py:274 首送及 :374 權威確認未送後的換票補送。舊兩碼限定與直接以 accepted 判成功皆無命中。跨模組查原呼叫端包含 recovery 的 probe、test_recovery_workers、test_unknown_originals、ux5-governance-queues.test.mjs。前端 .artifacts/verify/build.txt、ops.txt 均 exit 0，治理 JSDOM 11 過 0 略過，含 S21.2 清單、權限及調查保留。a82a6026 的 pub-ui.log 32 過 0 略過，exit 0。未啟動瀏覽器或預覽服務。
+
+額外呼叫端 unknown.log 在 209ebdb4 為 1 敗 3 過 0 略過，exit 1。test_unknown_originals.py:29 的 seed_unknown 只有 accepted，:81 預期 succeeded，實際 unknown。需保留查原授權、冪等、版本衝突及禁止重送斷言，並由合成 adapter 提供原件。
