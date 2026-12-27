@@ -1,0 +1,69 @@
+--- a/qa/test_ux_v4_recovery.py
++++ b/qa/test_ux_v4_recovery.py
+@@ -436,5 +436,9 @@
+     case = world.modules["M06"].repository.snapshot().cases[world.tenant_id, case_id]
+-    seed.call("research-supervisor", "POST", f"/review-cases/{case_id}/assignment",
+-              {"assignee_id": seed.actor("analyst-2"), "reason_code": "handover"},
+-              etag=f'"{case.version}"', expect=(200,))
++    assignment = f"/review-cases/{case_id}/assignment"
++    body = {"assignee_id": seed.actor("analyst-2"), "reason_code": "handover"}
++    etag = f'"{case.version}"'
++    blocked = seed.call("research-supervisor", "POST", assignment, body, etag=etag, expect=(409,))
++    assert blocked.body["code"] == "RESEARCH_DUTY_INACTIVE"
++    transfer(seed, "analyst-2", ["analyst", "analyst_signer"])
++    seed.call("research-supervisor", "POST", assignment, body, etag=etag, expect=(200,))
+     denied(compliance)
+--- a/qa/test_ux_v5_foundation.py
++++ b/qa/test_ux_v5_foundation.py
+@@ -432,6 +432,19 @@
+             assert source["candidate_id"] == candidate and source["state"] == "assigned"
++            assert source["assignee_id"] == str(PERSONAS_BY_KEY[owner].id)
+             assert ("open_servant_conversation" in source["allowed_actions"]) == (actor == owner)
++        if reject:
++            assert all(item["work_item_id"] != f"research:{candidate}" for item in read(client, other)["items"])
++        else:
++            peer = research_work(client, other, candidate)
++            assert peer["status"] == "waiting_person"
++            assert peer["assignee"] == "覆核資訊未提供"
++            assert "review_case_id" not in peer and "assigned_to_other" not in peer
++            assert "覆核狀態" not in peer["reason"]
++            assert peer["open_path"] == f"/research/candidates/{candidate}"
++        reviewer_status = "waiting_person" if reject else "ready_for_decision"
++        for actor, status in [(owner, "in_progress"), ("analyst-reviewer", reviewer_status)]:
+             row = research_work(client, actor, candidate)
+-            assert row["assignee"] == source["assignee_id"] == str(PERSONAS_BY_KEY[owner].id)
+-            assert row["assigned_to_other"] is (actor == other)
++            assert row["assignee"] == str(PERSONAS_BY_KEY[owner].id)
++            assert row["assigned_to_other"] is (actor != owner)
++            assert row["status"] == status
+             if reject:
+@@ -440,3 +453,2 @@
+             assert row["open_path"] == f"/research/candidates/{candidate}"
+-            assert row["status"] == ("in_progress" if actor == owner else "waiting_person")
+
+@@ -697,5 +709,10 @@
+             assert row["status"] == status
++            assert ("accepted" if confirmed else "候選已隔離") in row["reason"]
++            if actor == "analyst-2":
++                assert row["assignee"] == "覆核資訊未提供"
++                assert "review_case_id" not in row and "assigned_to_other" not in row
++                assert "覆核狀態" not in row["reason"]
++                continue
+             assert row["review_case_id"] == case and row["assignee"] == source["assignee_id"]
+             assert row["assigned_to_other"] is (actor != "analyst")
+-            assert ("accepted" if confirmed else "候選已隔離") in row["reason"]
+             assert source["state"] in row["reason"]
+--- a/tests/modules/analytics/test_ux5_remaining_product_gaps.py
++++ b/tests/modules/analytics/test_ux5_remaining_product_gaps.py
+@@ -1395,3 +1395,4 @@
+     m10._clock = lambda: t_int
+-    r1 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "interested", "next_step": "call back"},
++    r1 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "interested", "next_step": "call back",
++                                      "contacted_at": iso(t_int), "channel": "phone", "need_summary": "合成需求"},
+                 etag=s.call(owner, "GET", path).etag)
+@@ -1403,3 +1404,4 @@
+     m10._clock = lambda: t_def
+-    r2 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "deferred", "next_step": "next week"},
++    r2 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "deferred", "next_step": "next week",
++                                      "next_step_due_at": iso(t_def + timedelta(days=7))},
+                 etag=s.call(owner, "GET", path).etag)

@@ -514,3 +514,18 @@ python3 -m pytest -q --tb=short \
 同 SHA 記憶體試驗 5 passed、1 Starlette 棄用警告，exit 0（30.27s）。這只驗證修正方向。
 尚待 Supervisor 協調維護者落盤與重跑 CI。此輪僅補證據，無契約、migration 或正式設定變更。
 本機未啟動瀏覽器或資料庫。`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 仍待合併與環境驗收。
+
+### #609 維護者可套用的測試提案
+
+以 `78cd5bf485e4fa748de6be405177c8757e979ddf` 為基準（相較 #609 僅上節文件），
+[ux5-steward.patch](ux5-steward.patch) 保存上述三檔的完整測試差異。
+`git apply --check tests/modules/research/ux5-steward.patch` 成功，exit 0。
+本輪從生成差異的同一份新原始碼擷取四個測試函式，以 pytest collection hook
+替換測試本體，保留原參數化與 fixture。上節五例 5 passed、1 Starlette 棄用警告，
+36.55s，exit 0。原檔未改，直接跑原檔仍預期失敗。
+
+維護者取得對應範圍後，在同基準的隔離工作樹執行
+`git apply tests/modules/research/ux5-steward.patch`，再執行上節 pytest 命令。
+若分工處理，使用 `git apply --include='qa/*' tests/modules/research/ux5-steward.patch`
+或 `git apply --include='tests/modules/analytics/*' tests/modules/research/ux5-steward.patch`。
+正式納入後移除提案檔並重新驗證。#609 完整檢查仍失敗，未交新候選。
