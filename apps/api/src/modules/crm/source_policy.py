@@ -61,7 +61,7 @@ JOINING_REASONS = frozenset({
 # Who has to act before the candidate can move. Roles, not people.
 REASON_HANDLERS = {
     "source_condition_missing": "service", "service_restricted": "service", "already_entitled": "service",
-    "renewal_closed_service_issue": "service",
+    "renewal_closed_service_issue": "service", "non_renewal_registered": "contract_operations",
     "contact_consent_required": "marketing", "contact_consent_revoked": "marketing", "outreach_suppressed": "marketing",
     "demand_confirmation_required": "marketing", "threshold_not_met": "marketing",
     "need_reconfirmation_required": "sales", "duplicate_open_opportunity": "sales",
@@ -151,6 +151,24 @@ class RenewalFacts:
     payment_id: str | None = None
     # The accepted contract that already continues this service.
     successor_contract_id: str | None = None
+    # Internal M02 fact. A registered future termination stops sales immediately,
+    # without changing the effective end of the paid service.
+    termination_registered: bool = False
+
+    @property
+    def payment_blocker(self) -> str | None:
+        return {"unknown": "payment_result_unknown", "failed": "payment_obstacle"}.get(self.payment)
+
+    def offer_blocker(self, *, retention: bool = False) -> str | None:
+        if self.payment_blocker:
+            return self.payment_blocker
+        if self.termination_registered:
+            return "non_renewal_registered"
+        if self.successor_contract_id:
+            return "already_renewed"
+        if self.mode == "automatic" and not retention:
+            return "automatic_renewal"
+        return None
 
     def wire(self) -> dict:
         return {"ends_at": wire_time(self.ends_at), "mode": self.mode, "payment": self.payment, "payment_id": self.payment_id,

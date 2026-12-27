@@ -255,18 +255,20 @@ class SyntheticSourceInputs:
                               and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
             extensions = [period.id for (tenant, _), period in state.contract_services.items()
                           if tenant == tenant_id and self._continues(period, row)]
-            return row, bool(service and service.auto_renew), successor, extensions
+            contract = state.contracts.get((tenant_id, contract_id))
+            stopping = bool(contract and contract.termination_effective_at and not contract.terminated_at)
+            return row, bool(service and service.auto_renew), successor, extensions, stopping
 
         found = self._read("M02", read)
         if not found:
             return None
-        entitlement, automatic, successor, extensions = found
+        entitlement, automatic, successor, extensions, stopping = found
         # M02 binds the confirmed receipt to the specific renewed service period.
         for period_id in extensions:
             receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
             if receipt:
                 return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual",
-                                    "settled", receipt, contract_id)
+                                    "settled", receipt, contract_id, stopping)
 
         def payments(state):
             rows = []
@@ -289,7 +291,7 @@ class SyntheticSourceInputs:
         latest = (open_rows or rows or [None])[-1]
         status = "none" if latest is None else "unknown" if open_rows else "settled" if latest[2] == "paid" else "failed"
         return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual", status, latest[1] if latest else None,
-                            successor)
+                            successor, stopping)
 
     def held_entitlement(self, tenant_id, customer_id, service_code, at):
         if tenant_id != self.world.tenant_id:

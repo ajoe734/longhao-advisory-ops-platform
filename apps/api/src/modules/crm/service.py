@@ -53,7 +53,7 @@ from .domain import (
 from .ports import EvidencePort
 from .repository import InMemoryRepository, StoreState
 from .source_policy import (
-    SOURCE_CONDITIONS, UPGRADE_SOURCES, SourceAssignment, SourceInputs, SourceSignal, same_day,
+    RETENTION_KINDS, SOURCE_CONDITIONS, UPGRADE_SOURCES, SourceAssignment, SourceInputs, SourceSignal, same_day,
 )
 
 
@@ -855,7 +855,7 @@ class CrmService:
         def transaction(state: StoreState) -> tuple[int, int, int]:
             nonlocal created, updated, skipped
             for (tenant, _), contract in list(state.contracts.items()):
-                if tenant != tenant_id or contract.terminated_at is not None or contract.service_ends_at is None:
+                if tenant != tenant_id or contract.service_ends_at is None:
                     continue
                 if contract.service_ends_at <= now + _RENEWAL_WINDOW:
                     cycle = self._renewal_cycle(contract.contract_id, contract.service_ends_at)
@@ -863,16 +863,12 @@ class CrmService:
                     if existing and state.work_items[tenant_id, existing].status not in WORK_ITEM_OPEN_DB_STATUSES:
                         skipped += 1
                         continue
-                    if contract.service_ends_at < now and not existing:
-                        continue
-                    if self._renewal_needs_no_offer(state, contract, now):
+                    if self._skip_renewal_reminder(state, contract, now):
                         if not existing:
                             skipped += 1
                             continue
                         self._complete_work_item(state.work_items[tenant_id, existing], now)
                         updated += 1
-                        continue
-                    if contract.service_ends_at < now:
                         continue
                     before = len(state.work_items)
                     self._upsert_work_item(
@@ -908,14 +904,16 @@ class CrmService:
     def _renewal_cycle(contract_id: str, ends_at: datetime) -> str:
         return f"{contract_id}:{wire_time(ends_at)}"
 
-    def _renewal_needs_no_offer(self, state: StoreState, contract: ContractProjection, now: datetime) -> bool:
-        """This contract period already has its S05 case, open or answered, is renewed, or renews by itself."""
+    def _skip_renewal_reminder(self, state: StoreState, contract: ContractProjection, now: datetime) -> bool:
+        """Only an upcoming manual renewal without a case needs a sales reminder."""
+        if contract.terminated_at or contract.service_ends_at <= now:
+            return True
         if self._renewal_case(state, contract.tenant_id, contract.contract_id, contract.service_ends_at, now):
             return True
         if self.source_inputs is None:
             return False
         facts = self.source_inputs.renewal(contract.tenant_id, contract.contract_id, None, now)
-        return facts is not None and (facts.mode == "automatic" or facts.successor_contract_id is not None)
+        return facts is not None and facts.offer_blocker() is not None
 
     @staticmethod
     def _renewal_case(
@@ -1289,8 +1287,11 @@ class CrmService:
             if (assignment.corrections and rule and rule.settings.renewal_window_days
                     and assignment.service_ends_at > now + timedelta(days=rule.settings.renewal_window_days)):
                 return "outside_renewal_window"
-            if facts and facts.payment == "unknown":
-                return "payment_result_unknown"
+            if not assignment.service_ends_at or now >= assignment.service_ends_at:
+                return "outside_renewal_window"
+            if not facts or not self.source_inputs.current_service_active(tenant, signal, now):
+                return "prior_service_inactive"
+            return facts.offer_blocker(retention=bool(signal.demand and signal.demand.kind in RETENTION_KINDS))
         return None
 
     def _has_contact_basis(self, state: StoreState, tenant: str, customer_id: str, kind: str, service_code: str) -> bool:

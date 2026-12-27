@@ -16,6 +16,7 @@ export const labels: Record<string, string> = {
   demand_confirmation_required: "需求待確認，沒有具體提問或要求", data_required: "等待客戶補充必要資料",
   target_assessment_required: "尚未完成目標服務再評估，不能報價",
   need_reconfirmation_required: "原問題已處理，待客戶確認仍有需求", need_confirmation_required: "尚未確認客戶需求",
+  non_renewal_registered: "已登記終止，停止續約提案，原服務依契約履行至生效日",
   contract_dates_conflict: "到期日與正式契約不一致", automatic_renewal: "正常自動續訂，不派業務",
   payment_result_unknown: "原付款結果待查，不可再次收款", payment_obstacle: "原付款未成立，先排除付款障礙",
   already_entitled: "原方案已包含此服務", capacity_insufficient: "服務容量已滿，可候補", capacity_unknown: "無法確認服務容量",
@@ -50,6 +51,7 @@ export const checkLabels: Record<string, string> = {
   source_condition: "來源事件符合", annual_reference: "引用的年度回顧相符", contact_basis: "有本次用途的聯絡依據",
   contact_limits: "沒有停止聯絡或未結申訴", suitability: "沒有適合度限制", prior_service: "原服務類別相符",
   prior_service_active: "原服務有效", demand: "有具體提問或要求", signal_count: "互動次數達門檻",
+  renewal_notice: "沒有已登記的終止通知",
   contract_dates: "到期日與契約一致", renewal_window: "在續約窗口內", renewal_payment: "沒有待查或未成立的付款",
   renewal_mode: "需要人工續約", offer: "固定方案已核准", existing_entitlement: "原方案未包含此服務",
   customer_data: "必要資料有效", capacity: "有服務容量", contact_cooldown: "不在聯絡冷卻期", duplicate: "沒有同目的未結機會",
@@ -65,7 +67,7 @@ const UPGRADE = [...NEW_SERVICE, "prior_service", "prior_service_active", "deman
 export const SOURCE_CHECKS: Record<Source, string[]> = {
   S01: [...COMMON, ...NEW_SERVICE, "contact_cooldown"], S02: [...COMMON, ...NEW_SERVICE, "contact_cooldown"],
   S03: [...COMMON, ...UPGRADE], S04: [...COMMON, ...UPGRADE],
-  S05: [...COMMON, "prior_service_active", "contract_dates", "renewal_window", "renewal_period", "renewal_payment", "renewal_mode"],
+  S05: [...COMMON, "prior_service_active", "contract_dates", "renewal_notice", "renewal_window", "renewal_period", "renewal_payment", "renewal_mode"],
   S06: [], S07: [...COMMON, ...NEW_SERVICE],
 };
 

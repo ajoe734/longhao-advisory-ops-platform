@@ -526,9 +526,6 @@ class SourceCrmService(CrmService):
         if signal.source != "S05":
             blockers.append("already_entitled" if provider.held_entitlement(
                 tenant, signal.customer_id, offer.service_code, now) else None)
-        else:
-            facts = provider.renewal(tenant, signal.current_contract_id, signal.current_entitlement_id, now)
-            blockers.append("already_renewed" if facts and facts.successor_contract_id else None)
         blockers.append(None if self._need_confirmed(state, opportunity, assignment) else "need_confirmation_required")
         if action == "recommend":
             blockers.append(None if provider.offer(tenant, signal.offer_code, now) == offer else "offer_unavailable")
@@ -735,7 +732,7 @@ class SourceCrmService(CrmService):
                  "resolved_at": wire_time(row.resolved_at) if row.resolved_at else None}
                 for row in state.support_cases.values() if row.tenant_id == tenant and row.customer_id == signal.customer_id
             ],
-            **self._live_facts(tenant, signal, assignment.offer, now),
+            **self._live_facts(tenant, signal, assignment.offer, now)[0],
             "date_corrections": [row.wire() for row in assignment.corrections],
             "withdrawn_at": wire_time(assignment.withdrawn_at) if assignment.withdrawn_at else None,
             "reclassified": assignment.reclassified.wire() if assignment.reclassified else None,
@@ -743,7 +740,7 @@ class SourceCrmService(CrmService):
             "allowed_actions": actions,
         }
 
-    def _live_facts(self, tenant, signal, offer, now) -> dict[str, Any]:
+    def _live_facts(self, tenant, signal, offer, now):
         """Facts other modules own, read for this evaluation."""
         provider = self._source_provider()
         renewal = provider.renewal(tenant, signal.current_contract_id, signal.current_entitlement_id, now) if signal.source == "S05" else None
@@ -753,7 +750,7 @@ class SourceCrmService(CrmService):
             "renewal": renewal.wire() if renewal else None,
             "existing_entitlement_id": provider.held_entitlement(tenant, signal.customer_id, offer.service_code, now)
             if offer and signal.source != "S05" else None,
-        }
+        }, renewal
 
     @staticmethod
     def _restricted_since(state, tenant, customer, now):
@@ -910,10 +907,10 @@ class SourceCrmService(CrmService):
         if signal.annual_event_id is not None:
             check("annual_reference", not self._annual_reference(state, tenant, signal), "annual_reference_mismatch")
         offer = provider.offer(tenant, signal.offer_code, now)
-        facts = self._live_facts(tenant, signal, offer, now)
+        facts, renewal = self._live_facts(tenant, signal, offer, now)
         if source == "S05":
             # Contract operations and finance act on these whether or not sales may contact the customer.
-            self._renewal_fact_checks(check, signal, facts["renewal"])
+            self._renewal_fact_checks(check, signal, renewal)
         checks.append(("contact_basis", self._contact_basis_reason(state, tenant, signal)))
         checks.append(("contact_limits", self._contact_limit_reason(state, tenant, signal, now)))
         check("suitability", not signal.eligible or (source in UPGRADE_SOURCES and not self._upgrade_suitability(
@@ -979,12 +976,10 @@ class SourceCrmService(CrmService):
 
     @staticmethod
     def _renewal_fact_checks(check, signal, facts):
-        ends_at = datetime.fromisoformat(facts["ends_at"].replace("Z", "+00:00")) if facts else None
-        payment = facts["payment"] if facts else None
-        check("contract_dates", facts is not None and not same_day(signal.service_ends_at, ends_at), "contract_dates_conflict")
-        # An unanswered payment is not a failed one. Finance looks up the original first.
-        check("renewal_payment", payment in {"unknown", "failed"},
-              "payment_result_unknown" if payment == "unknown" else "payment_obstacle")
+        check("contract_dates", facts is not None and not same_day(signal.service_ends_at, facts.ends_at), "contract_dates_conflict")
+        payment = facts.payment_blocker if facts else None
+        check("renewal_payment", payment is not None, payment)
+        check("renewal_notice", facts is not None and facts.termination_registered, "non_renewal_registered")
 
     @staticmethod
     def _renewal_checks(check, signal, settings, facts, ended, answered, now):
