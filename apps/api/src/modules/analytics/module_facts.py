@@ -317,7 +317,6 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
             existing["conflict"] = True
             existing["state"] = None
 
-    inbox = getattr(state, "inbox", {})
     for rec in getattr(state, "idempotency", {}).values():
         if (rec.tenant_id != tenant or rec.error is not None
                 or rec.response_status not in {200, 201}
@@ -356,10 +355,8 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
             ver = val.get("version")
             if type(ver) is not int or not 1 <= ver < item.version:
                 continue
-            ev_id = val.get("event_id")
-            inbox_rec = inbox.get((tenant, "M13", "M02", ev_id)) if isinstance(ev_id, str) else None
-            ts = inbox_rec.applied_at if inbox_rec is not None and inbox_rec.applied_at is not None else rec.completed_at
-            if isinstance(ts, datetime) and ts.utcoffset() is not None and ts <= cutoff:
+            ts = rec.completed_at
+            if isinstance(ts, datetime) and ts.utcoffset() is not None and item.created_at <= ts <= item.updated_at and ts <= cutoff:
                 observed_versions.add(ver)
 
     for ev in scoped(getattr(state, "outbox", {}), tenant):
@@ -478,7 +475,8 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
         if verified_corrs is not None:
             corrections_pre = sum(1 for applied_at, *_ in verified_corrs if applied_at <= cutoff)
         else:
-            corrections_pre = len(unverified_correction_audit_versions - set(versioned))
+            raw_corrs = item.annual_review.corrections or ()
+            corrections_pre = min(len(raw_corrs), len(unverified_correction_audit_versions - set(versioned)))
     else:
         corrections_pre = 0
 
@@ -1782,15 +1780,16 @@ class ModuleFacts:
                 continue
             effective, corr_proof, ok = _annual_review_obligation_at_cutoff(state, tenant, case, period.as_of)
             if not ok or effective is None:
-                candidates = [case.annual_review.original.due_at]
-                candidates.extend(
-                    rev.due_at for _, rev in case.annual_review.corrections
-                    if isinstance(getattr(rev, "due_at", None), datetime) and rev.due_at.utcoffset() is not None
-                )
-                if any(
-                    isinstance(dt, datetime) and dt.utcoffset() is not None and period.contains(dt)
-                    for dt in candidates
-                ):
+                candidates: list[datetime] = []
+                orig_due = getattr(case.annual_review.original, "due_at", None)
+                if isinstance(orig_due, datetime) and orig_due.utcoffset() is not None:
+                    candidates.append(orig_due)
+                for entry in (case.annual_review.corrections or ()):
+                    if isinstance(entry, tuple) and len(entry) == 2:
+                        rev_due = getattr(entry[1], "due_at", None)
+                        if isinstance(rev_due, datetime) and rev_due.utcoffset() is not None:
+                            candidates.append(rev_due)
+                if not candidates or any(period.contains(dt) for dt in candidates):
                     gaps.add(OBLIGATION_CORRECTION_GAP)
                 continue
             due = effective.due_at

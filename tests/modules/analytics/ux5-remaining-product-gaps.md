@@ -243,6 +243,23 @@ CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內�
 - 空白／提案／文件／契約檢查：`git diff --check origin/dev...HEAD`、`git diff --check`、`git apply --check database/proposals/ux-v5/analytics/remaining-contracts.patch`、`scripts/validate_docs.py`（281 ops）、`scripts/validate_contracts.py`（281 ops / 529 schemas / 74 events / 513 pos / 533 neg）、`scripts/check_contract_generator_parity.py`：全數 **exit 0**。
 - 未驗項：hosted CI（push 後待跑）、PostgreSQL 持久化與並行、Windows Edge 1440×900 實機瀏覽器、`ux5-cost-conservation.test.mjs` 與未修改之其餘 analytics 套件（本輪僅動 M13 歷史狀態與年度義務更正還原邏輯），以及母卡 `UX5-KPI` 上游來源／治理核定／`required_acceptance`。
 
+#### `7825f3d3` 自審補修（接續 commit，未 amend／rebase／force-push `7825f3d3`）
+
+在將 `7825f3d3` 交審前之唯讀核對發現兩項防護缺口，已以獨立 follow-up commit 補修於相同 3 檔範圍內：
+
+| 補修項 | 原始碼依據與修改位置 | 舊版（`7825f3d3`）重現 → 修正版結果 | 驗證與證據 |
+| --- | --- | --- | --- |
+| **A. 重複 `receive_annual_review_due` 轉送外洩未來版本** | `apps/api/src/modules/analytics/module_facts.py:_m13_case_at_cutoff`（移除未再使用之 `inbox` 區域變數；改用 `rec.completed_at` 且要求 `item.created_at <= ts <= item.updated_at and ts <= cutoff`，不再以原始 `inbox_rec.applied_at` 放行晚到重複轉送所回傳之新版 `version`）；對齊 `service_cases/service.py:375-411` | `7825f3d3` live repro：排程至 v3 後於 `NOW+10m` 以新 `idempotency_key` 重送原 `event_1`（回 `200`, `version=3`），再改期至 v4 後重讀 `NOW` → 由 `('2', 'assigned')` 退化為 **`('3', None)`**；修正後 `test_g9_g12a_m13_case_state_history_escalation_review_and_unknown_guard` 第 6 節驗證 `NOW`（UTC 與 Taipei）均保持 **`('2', 'assigned')`**。 | 窄範圍 4 項 **exit 0（4 passed, 32 deselected, 70.28s）**；五支 Python 套件 **exit 0（146 passed, 13 xfailed, 0 failed, 999.90s）**。 |
+| **B. `_obligations` 損壞 `original`/`corrections` fail-closed 防護與未驗證更正數上限** | `apps/api/src/modules/analytics/module_facts.py:ModuleFacts._obligations`（安全讀取 `getattr(original, "due_at", None)` 與 `isinstance(entry, tuple) and len(entry) == 2`，無有效 aware `datetime` 時亦補入 `OBLIGATION_CORRECTION_GAP`）；`_m13_case_at_cutoff`（`verified_corrs is None` 分支改以 `min(len(raw_corrs), len(unverified_correction_audit_versions - set(versioned)))` 封頂） | 原版在 `corrections=[("bad-entry",)]` 或 `original=None` 時會直接拋出 `ValueError`/`AttributeError` 而非回傳缺口；修正後於 `test_g12c_obligation_correction_preserves_historical_snapshots_and_gaps` Case B 驗證兩種損壞結構皆回 `gaps` 非空、`total == 0`、`view.state == "unavailable"` 且不崩潰。 | 同上；窄範圍 4 項 **exit 0**、五支 Python 套件 **exit 0**。 |
+
+補修版完整驗證結果（全數等待結束並讀取退出碼）：
+
+- 窄範圍 G12/G9 pytest（4 項）：`PYTHONPATH=apps/api/src:.:tests/modules/analytics $PY -m pytest -p no:cacheprovider -q --tb=short tests/modules/analytics/test_ux5_remaining_product_gaps.py -k "test_g12c_obligation_correction_preserves_historical_snapshots_and_gaps or test_g9_g12a_m13_case_state_history_escalation_review_and_unknown_guard or test_g12_service_quality_and_reopen_history or test_g12c_obligation_completion_pre_and_post_fulfillment"` → **exit 0（4 passed, 32 deselected, 2 warnings, 70.28s）**。
+- 五支受影響 Python 套件（`test_ux5_remaining_product_gaps.py`、`test_ux5_analytics_subflow_behavior.py`、`test_ux5_improvement_handoff.py`、`test_ux5_improvement_handoff_http.py`、`qa/test_ux_v4_analytics.py`）：→ **exit 0（146 passed, 13 xfailed, 0 failed, 2 warnings, 999.90s / 0:16:39）**。
+- Node DOM 雙檔（帶 `.venv/bin` `PATH`）：`node --max-old-space-size=4096 --test --test-concurrency=1 tests/modules/analytics/ux5-remaining-product-gaps.test.mjs tests/modules/analytics/ux5-improvement-handoff-ui.test.mjs` → **exit 0（31 passed, 0 failed, 0 skipped, 58300.46ms）**。
+- 空白／提案／文件／契約檢查：`git diff --check origin/dev...HEAD && git diff --check && git apply --check database/proposals/ux-v5/analytics/remaining-contracts.patch && "$PY" scripts/validate_docs.py && "$PY" scripts/validate_contracts.py && "$PY" scripts/check_contract_generator_parity.py` → 全數 **exit 0**（281 ops / 529 schemas / 74 events / 513 pos / 533 neg）。
+- 未驗項：hosted CI（新 commit push 後待跑）、PostgreSQL 持久化與並行、Windows Edge 1440×900 實機瀏覽器、`ux5-cost-conservation.test.mjs` 與未修改之其餘 analytics 套件，以及母卡 `UX5-KPI` 上游來源／治理核定／`required_acceptance`。
+
 ## 4. 未驗項目與母卡 `UX5-KPI` 接回邊界
 
 本子卡完成所有可離線實作與契約提案，**不代表母卡 `UX5-KPI` 驗收通過**。母卡仍保留：

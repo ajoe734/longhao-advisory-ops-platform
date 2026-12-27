@@ -3662,6 +3662,11 @@ def test_g12c_obligation_correction_preserves_historical_snapshots_and_gaps():
             (env.TENANT, "M13", "M02", ev_v5["event_id"]),
             replace(st.inbox[(env.TENANT, "M13", "M02", ev_v5["event_id"])], applied_at=t5),
         ),
+        lambda st: setattr(st.cases[(env.TENANT, case_id)].annual_review, "corrections", [("bad-entry",)]),
+        lambda st: (
+            setattr(st.cases[(env.TENANT, case_id)].annual_review, "original", None),
+            setattr(st.cases[(env.TENANT, case_id)].annual_review, "corrections", []),
+        ),
     ):
         bad = deepcopy(valid_state)
         mutator(bad)
@@ -3887,3 +3892,25 @@ def test_g9_g12a_m13_case_state_history_escalation_review_and_unknown_guard():
     ))
     env.repo.replace_for_test(st_gap)
     assert _case_ver_state(_case_rec("complaint_rate", gap_id, t0)) == ("3", None)
+
+    # 6. Duplicate receive_annual_review_due relay after schedule must not leak future version into NOW
+    from tests.modules.service_cases.test_ux5_annual_review import receive
+    dup_env = _make_m13_annual_env()
+    dup_t0 = dup_env.NOW
+    dup_svc, dup_sup = dup_env.analytics, dup_env.sup
+
+    def _dup_ver_state(at_dt):
+        recs = dup_svc.records(dup_sup, "complaint_rate", d23, d24, "module_data", at_dt.isoformat(), None, 0, 100)["records"]
+        rec = next(r for r in recs if r["id"] == dup_env.case_id)
+        return _case_ver_state(rec)
+
+    assert _dup_ver_state(dup_t0) == ("2", "assigned")
+    dup_env.clock.advance(300)
+    assert change(dup_env.s, dup_env.agent, dup_env.case_id, 2, "scheduled", appointment_at=dup_env.wire_time(dup_t0 + timedelta(hours=1))).data["version"] == 3
+    dup_env.clock.advance(300)
+    dup_resp = receive(dup_env.s, dup_env.caller, dup_env.body, "dup-relay-after-schedule")
+    assert dup_resp.status == 200 and dup_resp.data["version"] == 3
+    dup_env.clock.advance(300)
+    assert change(dup_env.s, dup_env.agent, dup_env.case_id, 3, "rescheduled", appointment_at=dup_env.wire_time(dup_t0 + timedelta(hours=2)), reason="later").data["version"] == 4
+    assert _dup_ver_state(dup_t0) == ("2", "assigned")
+    assert _dup_ver_state(dup_t0.astimezone(TAIPEI)) == ("2", "assigned")
