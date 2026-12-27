@@ -289,6 +289,11 @@ def test_a_new_source_restores_the_advisor_without_the_old_decision(expired):
         assert [row["status"] for row in listed(p)] == ["active"]
         p.get(ADVISOR, f"{expired.decision}/execution-outcome", status=404)
 
+    # Another timely refresh cannot bridge the earlier expiry gap.
+    p.refresh()
+    assert p.view(ADVISOR)["decisions"] == []
+    p.get(ADVISOR, f"{expired.decision}/execution-outcome", status=404)
+
     # Handing the workspace to another advisor closes it to the first one.
     handed = p.source(observed_at=utc_now())
     ok(p.post(SUPERVISOR, f"{p.route}/portfolio", {

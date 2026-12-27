@@ -1445,7 +1445,13 @@ class MemberPortfolioService:
         if not state or not row.publication_id:
             return None
         history = state["source_history"]
-        for index, source in enumerate(history):
+        # Only uninterrupted refreshes preserve a previously delivered decision.
+        # A later refresh must never bridge a gap after a source expired.
+        for index in range(len(history) - 1, -1, -1):
+            source = history[index]
+            if (index + 1 < len(history)
+                    and parse_time(history[index + 1]["bound_at"]) >= parse_time(source["source_valid_until"])):
+                return None
             if (source["source_snapshot_id"] == str(row.source_snapshot_id)
                     and source["authorization_id"] == str(binding.authorization_id)
                     and source["profile_version"] == binding.profile_version
