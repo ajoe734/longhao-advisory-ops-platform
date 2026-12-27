@@ -117,7 +117,7 @@ class MemberSourceFreshnessWorker:
             key = (self.tenant_id, contract_id)
             marker = (status, version)
             if self._reported.get(key) != marker:
-                self._reported[key] = marker
                 self._on_restricted(self.tenant_id, contract_id, status)
+                self._reported[key] = marker
                 notified += 1
         return notified

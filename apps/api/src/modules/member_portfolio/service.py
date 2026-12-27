@@ -1,6 +1,7 @@
 """Member Portfolio authority. Provider references can only be read through ports."""
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import re
 from datetime import datetime, timezone
@@ -462,6 +463,10 @@ class MemberPortfolioService:
             "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256,
         }
 
+    @staticmethod
+    def _reference_views(state):
+        return [{k: v for k, v in row.items() if k != "immediate"} for row in state["reference_requests"]]
+
     def list_reference_requests(self, principal: Principal, contract_id: UUID) -> dict:
         service, _, state, status = self._record(principal, contract_id)
         if not self._can_read_portfolio_content(principal, service, state, status):
@@ -472,7 +477,7 @@ class MemberPortfolioService:
                 }
                 for row in state.get("reference_requests", ())
             ]}
-        return {"contract_id": str(contract_id), "items": list(state.get("reference_requests", ()))}
+        return {"contract_id": str(contract_id), "items": self._reference_views(state)}
 
     def list_data_requests(self, principal: Principal, contract_id: UUID) -> dict:
         service, _, state, status = self._record(principal, contract_id)
@@ -548,7 +553,7 @@ class MemberPortfolioService:
             confirmed_ref = self._confirmed_reference(state)
             if supervisor and pending_ref is None and status in {"source_required", "reference_confirmed", *SOURCE_COVERED}:
                 allowed_actions.append(BIND_SOURCE)
-            if supervisor and status == "source_required" and pending_ref is None and confirmed_ref is None:
+            if supervisor and status == "source_required" and not state["portfolio"] and pending_ref is None and confirmed_ref is None:
                 allowed_actions.append(REQUEST_REFERENCE)
             if supervisor and pending_ref is not None:
                 allowed_actions.append(RECONCILE_REFERENCE)
@@ -595,7 +600,7 @@ class MemberPortfolioService:
                 "policy_version": POLICY_VERSION,
                 "policy_sha256": POLICY_SHA256,
                 "policy_text": POLICY_TEXT,
-                "authorization": authorization if (member or supervisor or advisor or can_read_content) else None,
+                "authorization": authorization if can_read_content else None,
                 "authorization_history": state["authorizations"] if member else [],
                 "portfolio": state["portfolio"] if source_shown else None,
                 "source_history": state["source_history"] if source_shown else [],
@@ -609,7 +614,7 @@ class MemberPortfolioService:
             }
             if can_read_content:
                 if pending_ref is not None or state.get("reference_requests"):
-                    response["reference_requests"] = list(state.get("reference_requests", ()))
+                    response["reference_requests"] = self._reference_views(state)
                 conflict = self._active_conflict(state)
                 if conflict is not None:
                     response["source_conflict"] = conflict
@@ -646,11 +651,30 @@ class MemberPortfolioService:
                 result = self.runtime.commands.execute(command, principal)
                 if not result.replayed:
                     self._dispatch_reference_creation(principal, command, result)
+                # Only the immediate settlement belongs to this receipt. Later
+                # reconciliations and unrelated writes must not advance its CAS.
+                _, saved = self._read(principal.tenant_id, command.aggregate_id)
+                if any(row["id"] == result.response["adoption_report_id"] and row.get("immediate")
+                       for row in saved["reference_requests"]):
+                    return replace(result, version=result.version + 1,
+                                   response={**result.response, "version": result.version + 2})
                 return result
         if command.name in {BIND_SOURCE, RECONCILE_REFERENCE, SETTLE_REFERENCE}:
             with self._agent_lock:
                 return self.runtime.commands.execute(command, principal)
         return self.runtime.commands.execute(command, principal)
+
+    def _check_reference_owner(self, principal, service, state, pending):
+        tenant = principal.tenant_id
+        auth = self._authorization(state)
+        if (pending["customer_id"] != str(service.customer_id)
+                or pending["contract_id"] != str(service.contract_id)
+                or not auth or auth["analysis_grant_id"] != pending["authorization_id"]
+                or self.eligibility.customer_for(tenant, UUID(auth["member_id"])) != service.customer_id
+                or not self.eligibility.advisor_is_authorized(tenant, UUID(pending["advisor_id"]))
+                or self._status(service, state, self.eligibility.profile_version(tenant, service.customer_id))
+                != "mapping_pending"):
+            raise PlatformError(409, "MEMBER_REFERENCE_OWNER_MISMATCH")
 
     def _dispatch_reference_creation(self, principal: Principal, command: Command, phase1_result: Any) -> None:
         """Phase 2 (outside DB transaction): send the already-persisted unique request_id.
@@ -662,6 +686,12 @@ class MemberPortfolioService:
             return
         request_id = UUID(phase1_result.response["adoption_report_id"])
         service = self._require_contract(principal, command.aggregate_id)
+        self._require_service_activation_capability(principal)
+        version, state = self._read(principal.tenant_id, command.aggregate_id)
+        pending = self._pending_reference(state)
+        if version != phase1_result.version + 1 or not pending or pending["id"] != str(request_id):
+            raise PlatformError(409, "MEMBER_REFERENCE_REQUEST_CHANGED")
+        self._check_reference_owner(principal, service, state, pending)
         try:
             receipt = self.reference_provider.create_reference(
                 principal.tenant_id, service.contract_id, service.customer_id, request_id,
@@ -932,7 +962,7 @@ class MemberPortfolioService:
             raise PlatformError(409, "MEMBER_AUTHORIZATION_REQUIRED")
         if self._pending_reference(state) is not None:
             raise PlatformError(409, "MEMBER_REFERENCE_REQUEST_PENDING", "原建立請求結果待查，請查原請求。")
-        if self._confirmed_reference(state) is not None:
+        if state["portfolio"] or self._confirmed_reference(state) is not None:
             raise PlatformError(409, "MEMBER_REFERENCE_ALREADY_EXISTS", "本契約已建立專屬外部參照。")
         advisor = UUID(command.payload["advisor_id"])
         if not self.eligibility.advisor_is_authorized(principal.tenant_id, advisor):
@@ -956,6 +986,7 @@ class MemberPortfolioService:
             "resolved_at": None,
         }
         state["reference_requests"].append(record)
+        self._check_reference_owner(principal, service, state, record)
         return self._outcome(state, command, "portfolio", report_id=record["id"])
 
     def _settle_reference(self, current: dict | None, command: Command, principal: Principal) -> HandlerResult:
@@ -981,6 +1012,7 @@ class MemberPortfolioService:
         updated = {
             **original,
             "status": next_status,
+            "immediate": True,
             "agent_ref": command.payload.get("agent_ref") if next_status == "confirmed" else None,
             "provider_ref": command.payload.get("provider_ref") if next_status == "confirmed" else None,
             "resolved_at": wire_time(datetime.now(timezone.utc)),
@@ -1005,6 +1037,8 @@ class MemberPortfolioService:
             raise PlatformError(409, "MEMBER_REFERENCE_OWNER_MISMATCH", "外部參照請求與本會員歸屬不符。")
         if original["status"] != "pending_unknown":
             raise PlatformError(409, "MEMBER_REFERENCE_REQUEST_SETTLED", "原建立請求已確認結果。")
+        self._require_service_activation_capability(principal)
+        self._check_reference_owner(principal, service, state, original)
         if self.reference_provider is None:
             raise PlatformError(503, "MEMBER_REFERENCE_PROVIDER_UNAVAILABLE", retryable=True)
         try:
