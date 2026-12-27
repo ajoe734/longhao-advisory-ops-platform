@@ -133,7 +133,16 @@ def test_expiry_and_new_profile_preserve_runs_and_close_old_handoff(scenario, au
     assert not latest.decision.valid_evaluation and latest.decision.profile_version == original.version
     assert committed.pending_handoff is None and handoff in committed.closed_handoffs
     assert len(committed.receipts) == len(before.receipts) + 1
-    assert len(after_audits) == len(audits) + 1 and len(after_events) == len(events) + 1
+    action_audits = [row for row in after_audits if row.action != "m03.record_overdue_notice"]
+    prev_action_audits = [row for row in audits if row.action != "m03.record_overdue_notice"]
+    action_events = [row for row in after_events if row.event_type == "portfolio_matching.action_recorded"]
+    prev_action_events = [row for row in events if row.event_type == "portfolio_matching.action_recorded"]
+    assert len(action_audits) == len(prev_action_audits) + 1
+    assert len(action_events) == len(prev_action_events) + 1
+    notice_events = [row for row in after_events if row.event_type == "portfolio_matching.overdue_notice_recorded"]
+    notice_audits = [row for row in after_audits if row.action == "m03.record_overdue_notice"]
+    assert [row.payload["state"] for row in sorted(notice_events, key=lambda r: r.sequence_no)] == ["queued", "sent"]
+    assert [row.reason_code for row in notice_audits] == ["overdue_notice_queued", "overdue_notice_sent"]
 
     matching.clock = lambda: due + SECOND
     replacement = assess_suitable(client, world, customer, due + timedelta(hours=1))
@@ -147,7 +156,10 @@ def test_expiry_and_new_profile_preserve_runs_and_close_old_handoff(scenario, au
     assert current.source_digest and current.source_digest != eligible.decision.source_digest
     for event in recorded:
         matching.catalog.validate(event.envelope())
-        assert set(event.payload) == {"action", "actor_id", "purpose", "evaluation_version", "rule_version"}
+        if event.event_type == "portfolio_matching.action_recorded":
+            assert set(event.payload) == {"action", "actor_id", "purpose", "evaluation_version", "rule_version"}
+        elif event.event_type == "portfolio_matching.overdue_notice_recorded":
+            assert event.payload["policy_status"] == "TBD"
     historical = client.get(path, headers=auth(REVIEWER), params={"evaluation_version": eligible.version})
     history = validated(historical, schema, "PortfolioMatchingStaffView")
     assert (history["state"], history["profile_version"]) == ("eligible", original.version)

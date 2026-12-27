@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { assessment } from "./ux5-policy-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -24,7 +25,7 @@ const propose = "propose_compliance_policy";
 const decide = "decide_compliance_policy";
 const tenant = "10000000-0000-4000-8000-000000000001";
 function line(document, service_scope = scope, state = "returned") {
-  const row = { document, service_scope, revision: 1, revision_sha256: "a".repeat(64), state,
+  const row = { ...assessment, document, service_scope, revision: 1, revision_sha256: "a".repeat(64), state,
     created_by: "maker", created_at: "2026-12-01T12:00:00Z", effective_at: null,
     change_summary: "原文", applicability: "適用", system_impact: "影響", filing_note: "待送",
     document_evidence: evidence(1), training_evidence: evidence(2), filing_receipt: null,

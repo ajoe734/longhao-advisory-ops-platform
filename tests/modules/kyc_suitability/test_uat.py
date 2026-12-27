@@ -776,3 +776,102 @@ def test_uat_m03_012_replayed_submit_does_not_duplicate_the_submission(m03, kyc_
     assert second.idempotency_replayed is True
     snapshot = service.repository.snapshot()
     assert len(snapshot.submissions) == 1
+
+
+@pytest.mark.parametrize("entrypoint", ["scheduled", "risk_change"])
+def test_n1_refresh_marks_all_standing_assessments_due_and_preserves_order(m03, kyc_reviewer, suitability_reviewer, entrypoint):
+    from modules.kyc_suitability.domain import canonical_hash
+
+    service = m03["service"]
+    decided = approve_full_cycle(service, kyc_reviewer, APPLICATION_A, SIGNATURE_A, f"n1-standing-{entrypoint}")
+
+    def assess(services, risk, decision, key, expected_version=1):
+        return service.assess_suitability(
+            suitability_reviewer, APPLICATION_A,
+            {
+                "kyc_submission_id": decided.data["id"],
+                "questionnaire_version": "m03-suitability-questionnaire-v1",
+                "rule_version": "m03-suitability-rule-v1",
+                "answers": suitability_answers(risk, "5"),
+                "service_codes": services,
+                "decision": decision,
+                "conditions": [],
+                "reason_code": "rule_check",
+                "next_review_due_at": "2027-05-23T00:00:00.000000Z",
+            },
+            expected_version=expected_version, idempotency_key=key,
+        )
+
+    superseded = assess(["research_access"], "medium", "suitable", f"n1-superseded-{entrypoint}")
+    standing_a = assess(["research_access"], "medium", "suitable", f"n1-a-{entrypoint}")
+    standing_b = assess(["leveraged_fx"], "high", "suitable", f"n1-b-{entrypoint}")
+
+    if entrypoint == "scheduled":
+        service.request_due_diligence_refresh(
+            kyc_reviewer, CUSTOMER_A,
+            {"trigger": "scheduled", "reason_code": "periodic_refresh", "due_at": "2027-01-01T00:00:00.000000Z", "form_version": "m03-kyc-form-v1"},
+            expected_version=1, idempotency_key=f"n1-refresh-{entrypoint}",
+        )
+    else:
+        payload = {"customer_id": CUSTOMER_A, "changed_field_codes": ["beneficial_owner"], "profile_evidence_ref": "80000000-0000-0000-0000-000000000091"}
+        result = M03EventConsumer(service.repository).consume({
+            "event_id": "60000000-0000-0000-0000-000000000091", "event_type": "customer.profile_updated", "schema_version": "1.0.0",
+            "tenant_id": TENANT, "producer": "M01", "aggregate_type": "customer", "aggregate_id": CUSTOMER_A,
+            "aggregate_version": 1, "sequence_no": 1, "occurred_at": "2026-11-23T00:00:00.000000Z", "emitted_at": "2026-11-23T00:00:00.000000Z",
+            "correlation_id": "70000000-0000-0000-0000-000000000091", "causation_id": None, "idempotency_key": f"customer.profile_updated:n1:{entrypoint}",
+            "classification": "customer_confidential", "payload_sha256": canonical_hash(payload), "payload": payload,
+        })
+        assert result.status == "applied" and result.result_code == "risk_change_refresh_created"
+
+    snapshot = service.repository.snapshot()
+    r_sup = snapshot.assessments[(TENANT, superseded.data["id"])]
+    r_a = snapshot.assessments[(TENANT, standing_a.data["id"])]
+    r_b = snapshot.assessments[(TENANT, standing_b.data["id"])]
+    assert r_sup.status == "suitable"
+    assert r_a.status == "reassessment_due"
+    assert r_b.status == "reassessment_due"
+    versions = [r_sup.version, r_a.version, r_b.version]
+    assert len(set(versions)) == 3 and versions == sorted(versions), versions
+
+    DueDiligenceWorker(service.repository, m03["verifier"]).run_once(TENANT)
+    after_row = assess(["research_access"], "medium", "suitable", f"n1-after-{entrypoint}")
+    assert after_row.data["version"] == max(versions) + 1
+
+
+@pytest.mark.parametrize("denial_services", [["leveraged_fx"], ["research_access", "leveraged_fx"]])
+def test_n1_refresh_keeps_denial_and_marks_joint_standing_due_with_strict_order(m03, kyc_reviewer, suitability_reviewer, denial_services):
+    service = m03["service"]
+    decided = approve_full_cycle(service, kyc_reviewer, APPLICATION_A, SIGNATURE_A, f"n1-denial-{'-'.join(denial_services)}")
+
+    def assess(services, risk, decision, key):
+        return service.assess_suitability(
+            suitability_reviewer, APPLICATION_A,
+            {
+                "kyc_submission_id": decided.data["id"],
+                "questionnaire_version": "m03-suitability-questionnaire-v1",
+                "rule_version": "m03-suitability-rule-v1",
+                "answers": suitability_answers(risk, "5"),
+                "service_codes": services,
+                "decision": decision,
+                "conditions": [],
+                "reason_code": "rule_check",
+                "next_review_due_at": "2027-05-23T00:00:00.000000Z",
+            },
+            expected_version=1, idempotency_key=key,
+        )
+
+    joint = assess(["research_access", "leveraged_fx"], "high", "suitable", f"n1-joint-{'-'.join(denial_services)}")
+    denial = assess(denial_services, "low", "not_suitable", f"n1-deny-{'-'.join(denial_services)}")
+
+    service.request_due_diligence_refresh(
+        kyc_reviewer, CUSTOMER_A,
+        {"trigger": "scheduled", "reason_code": "periodic_refresh", "due_at": "2027-01-01T00:00:00.000000Z", "form_version": "m03-kyc-form-v1"},
+        expected_version=1, idempotency_key=f"n1-deny-refresh-{'-'.join(denial_services)}",
+    )
+
+    snapshot = service.repository.snapshot()
+    r_joint = snapshot.assessments[(TENANT, joint.data["id"])]
+    r_denial = snapshot.assessments[(TENANT, denial.data["id"])]
+    assert r_joint.status == "reassessment_due"
+    assert r_denial.status == "not_suitable"
+    assert r_joint.version < r_denial.version
