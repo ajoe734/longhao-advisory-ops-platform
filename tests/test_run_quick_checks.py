@@ -54,6 +54,7 @@ exit "${TYPE_EXIT:-0}"
     # Use the hosted scheduling mode so tiny fixtures never wait behind full local runs.
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     return commit()
 
 
@@ -181,3 +182,25 @@ def test_failures_are_aggregated_and_other_groups_finish(repo, monkeypatch):
     assert "ux5_ledger exit=0 no result" in output
     assert "empty exit=5 tests=0" in output
     assert "failed: whitespace, docs, contracts, typecheck, empty, refund, ux5_ledger" in output
+
+
+@pytest.mark.parametrize("statement, name, exports", [
+    ("from ..ux5_ledger.test_entry import amount", "amount", ""),
+    ("from tests.modules import (\n    ux5_ledger as ledger,\n)", "ledger.test_entry.amount", ""),
+    ("from tests.modules import ledger", "ledger.test_entry.amount", "from . import ux5_ledger as ledger"),
+    ("from tests.modules import total", "total", "from .ux5_ledger.test_entry import amount as total"),
+])
+def test_changed_fixture_cannot_leave_a_broken_consumer_green(repo, statement, name, exports):
+    for folder in ["tests", "tests/modules", "tests/modules/refund", "tests/modules/ux5_ledger"]:
+        write(folder + "/__init__.py", "")
+    write("tests/modules/__init__.py", exports)
+    write("tests/modules/ux5_ledger/__init__.py", "from . import test_entry\n")
+    write(LEDGER, PASS + "amount = 1\n")
+    write(REFUND, f"{statement}\n\ndef test_using_fixture(): assert {name} == 1\n")
+    base = commit()
+    assert "refund exit=0 tests=1 passed=1" in run(repo)
+    write(LEDGER, PASS + "amount = 2\n")
+    commit()
+    output = run(base, expected=1)
+    assert "refund exit=1 tests=1" in output
+    assert "failed: refund" in output
