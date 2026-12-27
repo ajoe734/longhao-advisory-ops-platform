@@ -2779,3 +2779,272 @@ def test_g2_g4_e02_customer_results_gap_dispatch_and_closure(monkeypatch):
             finance, {**cr_payload, "scope": "economics", "idempotency_key": "ux5-kpi-e02-econ-001"},
         )
     assert econ_closed.value.status == 409 and econ_closed.value.code == "DATA_GAP_NOT_PRESENT"
+
+
+# ---------------------------------------------------------------------------
+# PR #632 Sixth-Round Review Regressions (G9/G14 missing confirmation events)
+# ---------------------------------------------------------------------------
+
+
+def test_g14_g9_missing_confirmation_events_withhold_affected_flows_and_recover(monkeypatch):
+    """PR #632 R6: Missing finance.refund_confirmed or finance.payment_confirmed must fail closed."""
+    runtime, _app, _client, world, s = subflow._make_runtime_and_seeder(monkeypatch)
+    posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    services, _payments, _refund_payload = subflow._seed_three_chain_postings(
+        s, world, posted_at, include_refund=True,
+    )
+    period = live_period()
+    _seed_cost_statement(world, services, period, posted_at, "synthetic-r6-missing-ev-v1")
+    cost_port = SyntheticWorldCostStatementPort(lambda: existing_world(runtime))
+    finance = PERSONAS_BY_KEY["finance-operator"].principal()
+    svc = _extended_service(runtime, world, cost_port=cost_port)
+
+    post_dt = utc_now()
+    post_utc = iso(post_dt)
+    post_tpe = post_dt.astimezone(TAIPEI).isoformat()
+
+    def chain_map(econ_dict):
+        return {row["id"]: row for row in econ_dict["chains"]}
+
+    econ_orig = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    assert econ_orig["state"] == "complete"
+    assert econ_orig["gaps"] == []
+    assert econ_orig["consolidated"]["collected"] == "109200"
+    assert econ_orig["consolidated"]["refunded"] == "100"
+    assert econ_orig["consolidated"]["recognized"] == "103900"
+    assert econ_orig["contribution"] == "102999.99"
+    orig_chains = chain_map(econ_orig)
+    assert orig_chains["standard_advisory"]["flows"]["recognized"] == "34185.71"
+    assert orig_chains["standard_advisory"]["flows"]["refunded"] == "100"
+
+    original_outbox = dict(world.modules["M14"].repository.snapshot().outbox)
+    refund_obj = next(iter(world.modules["M14"].repository.snapshot().refunds.values()))
+
+    # Case A: typ = finance.refund_confirmed genuinely missing
+    world.modules["M14"].repository.atomic(lambda st: setattr(
+        st, "outbox", {k: v for k, v in original_outbox.items() if v.event_type != "finance.refund_confirmed"},
+    ))
+    no_ref_utc = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    no_ref_tpe = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_tpe)
+    assert no_ref_utc == no_ref_tpe
+    assert no_ref_utc["state"] == "unavailable"
+    assert any("退款" in g and "確認事件" in g for g in no_ref_utc["gaps"])
+    assert "五類必要成本尚未完整歸集。" not in no_ref_utc["gaps"]
+    assert no_ref_utc["consolidated"]["refunded"] is None
+    assert no_ref_utc["consolidated"]["recognized"] is None
+    assert no_ref_utc["contribution"] is None
+    assert no_ref_utc["total_cost"] is None
+    assert no_ref_utc["direct_cost"] is None
+    assert no_ref_utc["shared_cost"] is None
+    assert no_ref_utc["consolidated"]["collected"] == "109200"
+    assert no_ref_utc["consolidated"]["receivable"] == "109200"
+    no_ref_chains = chain_map(no_ref_utc)
+    assert no_ref_chains["standard_advisory"]["flows"]["refunded"] is None
+    assert no_ref_chains["standard_advisory"]["flows"]["recognized"] is None
+    assert no_ref_chains["standard_advisory"]["flows"]["collected"] == "36000"
+    assert no_ref_chains["standard_advisory"]["flows"]["receivable"] == "36000"
+    assert no_ref_chains["standard_advisory"]["contribution"] is None
+    assert no_ref_chains["online_model"]["flows"]["refunded"] == "0"
+    assert no_ref_chains["online_model"]["flows"]["recognized"] == "1142.86"
+    assert no_ref_chains["online_model"]["flows"]["collected"] == "1200"
+    assert no_ref_chains["online_model"]["flows"]["receivable"] == "1200"
+    assert no_ref_chains["online_model"]["contribution"] is None
+    assert no_ref_chains["guided_member"]["flows"]["refunded"] == "0"
+    assert no_ref_chains["guided_member"]["flows"]["recognized"] == "68571.43"
+    assert no_ref_chains["guided_member"]["flows"]["collected"] == "72000"
+    assert no_ref_chains["guided_member"]["flows"]["receivable"] == "72000"
+    assert no_ref_chains["guided_member"]["contribution"] is None
+    assert not any(
+        e["kind"] == "refunded" or e["source"]["resource"] == "confirmed_refund_earned_reversal"
+        for e in no_ref_utc["entries"]
+    )
+    assert len(no_ref_utc["allocations"]) == 5
+    ref_records = svc.records(
+        finance, "refund_completion_time",
+        period["period_start"], period["period_end"], period["mode"], post_utc, None, 0, 100,
+    )
+    assert "退款完成時間或外部確認事件待核對。" in ref_records["gaps"]
+    assert any(r["id"] == refund_obj.id and r["state"] == "pending" for r in ref_records["records"])
+
+    # Restore -> full recovery matches baseline exactly
+    world.modules["M14"].repository.atomic(lambda st: setattr(st, "outbox", dict(original_outbox)))
+    assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc) == econ_orig
+
+    # Case B: typ = finance.payment_confirmed genuinely missing for all 3 payments
+    world.modules["M14"].repository.atomic(lambda st: setattr(
+        st, "outbox", {k: v for k, v in original_outbox.items() if v.event_type != "finance.payment_confirmed"},
+    ))
+    no_pay_utc = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    no_pay_tpe = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_tpe)
+    assert no_pay_utc == no_pay_tpe
+    assert no_pay_utc["state"] == "unavailable"
+    assert any("收款" in g and "確認事件" in g for g in no_pay_utc["gaps"])
+    assert "五類必要成本尚未完整歸集。" not in no_pay_utc["gaps"]
+    assert no_pay_utc["consolidated"]["collected"] is None
+    assert no_pay_utc["contribution"] is None
+    assert no_pay_utc["total_cost"] is None
+    assert no_pay_utc["consolidated"]["receivable"] == "109200"
+    assert no_pay_utc["consolidated"]["recognized"] == "103900"
+    assert no_pay_utc["consolidated"]["refunded"] == "100"
+    no_pay_chains = chain_map(no_pay_utc)
+    for cid in CHAINS:
+        assert no_pay_chains[cid]["flows"]["collected"] is None
+        assert no_pay_chains[cid]["contribution"] is None
+        assert no_pay_chains[cid]["flows"]["receivable"] == orig_chains[cid]["flows"]["receivable"]
+        assert no_pay_chains[cid]["flows"]["recognized"] == orig_chains[cid]["flows"]["recognized"]
+        assert no_pay_chains[cid]["flows"]["refunded"] == orig_chains[cid]["flows"]["refunded"]
+    assert not any(e["kind"] == "collected" for e in no_pay_utc["entries"])
+    assert len(no_pay_utc["allocations"]) == 5
+
+    # Restore -> full recovery
+    world.modules["M14"].repository.atomic(lambda st: setattr(st, "outbox", dict(original_outbox)))
+    assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc) == econ_orig
+
+    # Case C: single-chain missing finance.payment_confirmed (standard_advisory only)
+    std_pay_id = refund_obj.original_payment_id
+    world.modules["M14"].repository.atomic(lambda st: setattr(
+        st, "outbox", {
+            k: v for k, v in original_outbox.items()
+            if not (v.event_type == "finance.payment_confirmed" and v.aggregate_id == std_pay_id)
+        },
+    ))
+    one_pay_gap = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    assert one_pay_gap["state"] == "unavailable"
+    assert one_pay_gap["consolidated"]["collected"] is None
+    assert one_pay_gap["contribution"] is None
+    one_pay_chains = chain_map(one_pay_gap)
+    assert one_pay_chains["standard_advisory"]["flows"]["collected"] is None
+    assert one_pay_chains["online_model"]["flows"]["collected"] == "1200"
+    assert one_pay_chains["guided_member"]["flows"]["collected"] == "72000"
+
+    # Restore -> full recovery
+    world.modules["M14"].repository.atomic(lambda st: setattr(st, "outbox", dict(original_outbox)))
+    assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc) == econ_orig
+
+    # Case D: unearned-only refund missing finance.refund_confirmed keeps recognized provable
+    def switch_to_unearned(st):
+        for ref in st.refunds.values():
+            ref.allocations = [
+                replace(a, earned_reversal_amount=Decimal("0.00"), unearned_amount=Decimal("100.00"), recognition_id=None)
+                for a in ref.allocations
+            ]
+
+    world.modules["M14"].repository.atomic(lambda st: (
+        switch_to_unearned(st),
+        setattr(st, "outbox", {k: v for k, v in original_outbox.items() if v.event_type != "finance.refund_confirmed"}),
+    ))
+    unearned_gap = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    assert unearned_gap["state"] == "unavailable"
+    assert unearned_gap["contribution"] is None
+    assert unearned_gap["consolidated"]["refunded"] is None
+    assert unearned_gap["consolidated"]["recognized"] == "104000"
+    unearned_gap_chains = chain_map(unearned_gap)
+    assert unearned_gap_chains["standard_advisory"]["flows"]["refunded"] is None
+    assert unearned_gap_chains["standard_advisory"]["flows"]["recognized"] == "34285.71"
+    assert unearned_gap_chains["online_model"]["flows"]["refunded"] == "0"
+    assert unearned_gap_chains["guided_member"]["flows"]["refunded"] == "0"
+
+    # Restore outbox -> unearned-only refund complete
+    world.modules["M14"].repository.atomic(lambda st: setattr(st, "outbox", dict(original_outbox)))
+    unearned_ok = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    assert unearned_ok["state"] == "complete"
+    assert unearned_ok["consolidated"]["refunded"] == "100"
+    assert unearned_ok["consolidated"]["recognized"] == "104000"
+    assert unearned_ok["contribution"] == "103099.99"
+
+
+def test_g14_g9_late_payment_and_refund_webhooks_no_drift_and_replay_idempotent(monkeypatch):
+    """PR #632 R6: Late-arriving payment and refund confirmations cause zero drift and replay idempotently."""
+    import time as _time
+
+    runtime, _app, _client, world, s = subflow._make_runtime_and_seeder(monkeypatch)
+    period = live_period()
+    finance = PERSONAS_BY_KEY["finance-operator"].principal()
+    posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    cost_port = SyntheticWorldCostStatementPort(lambda: existing_world(runtime))
+    svc = _extended_service(runtime, world, cost_port=cost_port)
+
+    captured: dict = {"pay_calls": 0}
+    orig_call = s.call
+
+    def intercept_call(persona, method, path, *args, **kwargs):
+        if method == "POST" and path == "/webhooks/payments":
+            captured["pay_calls"] += 1
+            if captured["pay_calls"] == 3 and "pay_cut_utc" not in captured:
+                cut_dt = utc_now()
+                captured["pay_cut_utc"] = iso(cut_dt)
+                captured["pay_cut_tpe"] = cut_dt.astimezone(TAIPEI).isoformat()
+                captured["pre_pay_econ"] = svc.economics(
+                    finance, period["period_start"], period["period_end"], period["mode"], captured["pay_cut_utc"],
+                )
+                _time.sleep(0.005)
+        elif method == "POST" and path == "/webhooks/refunds" and "ref_cut_utc" not in captured:
+            cut_dt = utc_now()
+            captured["ref_cut_utc"] = iso(cut_dt)
+            captured["ref_cut_tpe"] = cut_dt.astimezone(TAIPEI).isoformat()
+            captured["pre_ref_econ"] = svc.economics(
+                finance, period["period_start"], period["period_end"], period["mode"], captured["ref_cut_utc"],
+            )
+            _time.sleep(0.005)
+        return orig_call(persona, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(s, "call", intercept_call)
+    services, payment_payloads, refund_payload = subflow._seed_three_chain_postings(
+        s, world, posted_at, include_refund=True,
+    )
+    monkeypatch.setattr(s, "call", orig_call)
+    assert len(payment_payloads) == 3 and refund_payload is not None
+    assert "pay_cut_utc" in captured and "ref_cut_utc" in captured
+
+    pay_cut_utc, pay_cut_tpe = captured["pay_cut_utc"], captured["pay_cut_tpe"]
+    ref_cut_utc, ref_cut_tpe = captured["ref_cut_utc"], captured["ref_cut_tpe"]
+    pre_pay_econ = captured["pre_pay_econ"]
+    pre_ref_econ = captured["pre_ref_econ"]
+    assert not any("確認事件" in g for g in pre_pay_econ["gaps"])
+    assert not any("確認事件" in g for g in pre_ref_econ["gaps"])
+    assert pre_pay_econ["consolidated"]["collected"] == "37200"
+    assert pre_ref_econ["consolidated"]["collected"] == "109200"
+    assert pre_ref_econ["consolidated"]["refunded"] == "0"
+    assert pre_ref_econ["consolidated"]["recognized"] == "104000"
+
+    def assert_snapshots_unchanged():
+        assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], pay_cut_utc) == pre_pay_econ
+        assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], pay_cut_tpe) == pre_pay_econ
+        assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], ref_cut_utc) == pre_ref_econ
+        assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], ref_cut_tpe) == pre_ref_econ
+
+    assert_snapshots_unchanged()
+
+    # Reversing M14 store iteration order must leave historical cutoffs byte-for-byte identical
+    def reverse_m14(st):
+        st.payments = dict(reversed(list(st.payments.items())))
+        st.refunds = dict(reversed(list(st.refunds.items())))
+        st.outbox = dict(reversed(list(st.outbox.items())))
+        st.audit_events = list(reversed(st.audit_events))
+
+    world.modules["M14"].repository.atomic(reverse_m14)
+    assert_snapshots_unchanged()
+
+    post_dt = utc_now()
+    post_utc, post_tpe = iso(post_dt), post_dt.astimezone(TAIPEI).isoformat()
+    post_econ_utc = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    post_econ_tpe = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_tpe)
+    assert post_econ_utc == post_econ_tpe
+    assert not any("確認事件" in g for g in post_econ_utc["gaps"])
+    assert post_econ_utc["consolidated"]["collected"] == "109200"
+    assert post_econ_utc["consolidated"]["refunded"] == "100"
+    assert post_econ_utc["consolidated"]["recognized"] == "103900"
+
+    # Replay payment webhook (exact duplicate & new event_id duplicate) and refund webhook (exact & quarantined)
+    third_pay = payment_payloads[2]
+    assert orig_call("payment-adapter", "POST", "/webhooks/payments", third_pay,
+                     headers=s.webhook_headers("payment-provider-01")).body["status"] == "duplicate"
+    assert orig_call("payment-adapter", "POST", "/webhooks/payments", {**third_pay, "event_id": str(uuid4())},
+                     headers=s.webhook_headers("payment-provider-01")).body["status"] == "duplicate"
+    assert orig_call("payment-adapter", "POST", "/webhooks/refunds", refund_payload,
+                     headers=s.webhook_headers("payment-provider-01")).body["status"] == "duplicate"
+    assert orig_call("payment-adapter", "POST", "/webhooks/refunds", {**refund_payload, "event_id": str(uuid4())},
+                     headers=s.webhook_headers("payment-provider-01")).body["status"] == "quarantined"
+
+    assert_snapshots_unchanged()
+    assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc) == post_econ_utc

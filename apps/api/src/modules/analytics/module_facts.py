@@ -74,6 +74,8 @@ MISSING = {
 }
 
 POLICY_GAP = "正式成本來源尚未取得核定分攤政策，成本與淨貢獻均維持未知。"
+PAYMENT_CONFIRMATION_GAP = "收款紀錄缺少截止前有效外部確認事件，收款金額待核對。"
+REFUND_CONFIRMATION_GAP = "退款紀錄缺少截止前有效外部確認事件，退款及相關認列沖回待核對。"
 
 # Sentinel distinguishing "snapshot never read" from "read and resolved to
 # no statement" -- a cached `None` is a legitimate, reusable result.
@@ -1840,25 +1842,47 @@ class ModuleFacts:
         # `_unit_cost` already withholds and reports POLICY_GAP by itself
         # when `policy_approved` is false, so this reuses the exact same
         # gate economics relies on -- no separate policy check here.
-        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement, policy_approved).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
+        cost_gaps = (
+            list(ModuleFacts._unit_cost(state, tenant, period, statement, policy_approved).gaps)
+            if statement else ["尚缺同期間成本及有效服務戶清冊。"]
+        )
+        gaps = list(cost_gaps)
+        blocked_chains: set[tuple[str, str | None]] = set()
         invoices = {}
         invoice_lines = {}
         services = {}
         payments = {}
-        # Provider timestamps may be backdated. Only the committed outbox
-        # fact proves that the platform knew of the receipt at this cutoff,
-        # and its aggregate_version pins the historical version without leaking
-        # later in-place mutations on Payment or Refund.
-        confirmations: dict[tuple[str, str], Any] = {}
+
+        def block_chain(kind: str, chain: str | None) -> None:
+            if chain in CHAINS:
+                blocked_chains.add((kind, chain))
+            else:
+                for c in CHAINS:
+                    blocked_chains.add((kind, c))
+
+        # Provider timestamps may be backdated. Scan all confirmation events first
+        # so a post-cutoff arrival is distinguished from a genuinely missing event,
+        # and pin each confirmed row to its earliest cutoff-time aggregate_version.
+        all_payment_confirmations: dict[str, Any] = {}
+        all_refund_confirmations: dict[str, Any] = {}
         for event in scoped(state.outbox, tenant):
-            if event.occurred_at > period.as_of:
-                continue
-            key = (event.event_type, event.aggregate_id)
-            prev = confirmations.get(key)
-            if prev is None or (event.occurred_at, event.aggregate_version, event.event_id) < (
-                prev.occurred_at, prev.aggregate_version, prev.event_id
-            ):
-                confirmations[key] = event
+            if event.event_type == "finance.payment_confirmed" and event.aggregate_type == "payment":
+                if event.payload.get("payment_id", event.aggregate_id) != event.aggregate_id:
+                    continue
+                prev = all_payment_confirmations.get(event.aggregate_id)
+                if prev is None or (event.occurred_at, event.aggregate_version, event.event_id) < (
+                    prev.occurred_at, prev.aggregate_version, prev.event_id
+                ):
+                    all_payment_confirmations[event.aggregate_id] = event
+            elif event.event_type == "finance.refund_confirmed" and event.aggregate_type == "refund":
+                rid = event.payload.get("refund_id") or event.aggregate_id
+                if rid != event.aggregate_id:
+                    continue
+                prev = all_refund_confirmations.get(event.aggregate_id)
+                if prev is None or (event.occurred_at, event.aggregate_version, event.event_id) < (
+                    prev.occurred_at, prev.aggregate_version, prev.event_id
+                ):
+                    all_refund_confirmations[event.aggregate_id] = event
         sorted_invoices = sorted(scoped(state.invoices, tenant), key=lambda r: r.id)
         for invoice in sorted_invoices:
             if invoice.created_at > period.as_of or invoice.status == "void":
@@ -1878,13 +1902,37 @@ class ModuleFacts:
             if item.created_at <= period.as_of and period.contains(at) and item.status != "void":
                 rows.append(LedgerRow("receivable", item.id, at, item.total_amount, item.currency, record("M14", "invoice", item),
                                       invoices.get((item.id, item.customer_id))))
+        seen_payments: set[str] = set()
         for item in sorted(scoped(state.payments, tenant), key=lambda r: r.id):
-            payments[item.id] = invoices.get((item.invoice_id, item.customer_id))
-            pay_ev = confirmations.get(("finance.payment_confirmed", item.id))
-            if item.paid_at and period.contains(item.paid_at) and pay_ev is not None:
-                pay_ver = str(pay_ev.aggregate_version or 1)
-                rows.append(LedgerRow("collected", item.id, item.paid_at, item.amount, item.currency,
-                                      Evidence("M14", "confirmed_payment", item.id, item.paid_at, pay_ver), payments[item.id]))
+            seen_payments.add(item.id)
+            chain = invoices.get((item.invoice_id, item.customer_id))
+            payments[item.id] = chain
+            pay_ev = all_payment_confirmations.get(item.id)
+            if pay_ev is not None:
+                if pay_ev.occurred_at > period.as_of:
+                    continue
+                if item.paid_at is not None and period.contains(item.paid_at):
+                    pay_ver = str(pay_ev.aggregate_version or 1)
+                    rows.append(LedgerRow(
+                        "collected", item.id, item.paid_at, item.amount, item.currency,
+                        Evidence("M14", "confirmed_payment", item.id, item.paid_at, pay_ver), chain,
+                    ))
+                elif (item.paid_at is None or item.paid_at > period.as_of) and period.contains(pay_ev.occurred_at):
+                    gaps.append(PAYMENT_CONFIRMATION_GAP)
+                    block_chain("collected", chain)
+            elif item.created_at <= period.as_of:
+                if item.paid_at is not None and period.contains(item.paid_at):
+                    gaps.append(PAYMENT_CONFIRMATION_GAP)
+                    block_chain("collected", chain)
+                elif (item.paid_at is None and item.status in {"paid", "refund_pending", "refunded"}
+                      and item.updated_at <= period.as_of
+                      and (period.contains(item.updated_at) or period.contains(item.created_at))):
+                    gaps.append(PAYMENT_CONFIRMATION_GAP)
+                    block_chain("collected", chain)
+        for pid, ev in all_payment_confirmations.items():
+            if pid not in seen_payments and ev.occurred_at <= period.as_of and period.contains(ev.occurred_at):
+                gaps.append(PAYMENT_CONFIRMATION_GAP)
+                block_chain("collected", None)
         for item in sorted(scoped(state.settlements, tenant), key=lambda r: r.id):
             if item.created_at <= period.as_of and period.contains(item.settled_at):
                 ref = record("M14", "settlement", item, item.settled_at)
@@ -1898,30 +1946,71 @@ class ModuleFacts:
                                       Evidence("M14", "posted_revenue", item.id, item.recognized_at, item.policy_version,
                                                "/finance/revenue", FINANCE),
                                       services.get((item.contract_id, item.contract_service_id))))
+
+        def block_refund_impact(item, refund_chain: str | None) -> None:
+            gaps.append(REFUND_CONFIRMATION_GAP)
+            block_chain("refunded", refund_chain)
+            if not item.allocations:
+                block_chain("recognized", refund_chain)
+                return
+            for alloc in item.allocations:
+                if alloc.earned_reversal_amount != ZERO:
+                    rec = recognitions_by_id.get(alloc.recognition_id) if alloc.recognition_id else None
+                    rev_chain = (
+                        services.get((rec.contract_id, rec.contract_service_id)) if rec is not None
+                        else invoice_lines.get(alloc.invoice_line_ref)
+                    ) or refund_chain
+                    block_chain("recognized", rev_chain)
+
+        seen_refunds: set[str] = set()
         for item in sorted(scoped(state.refunds, tenant), key=lambda r: r.id):
-            ref_ev = confirmations.get(("finance.refund_confirmed", item.id))
-            if (item.confirmed_at and item.approved_amount is not None and period.contains(item.confirmed_at)
-                    and ref_ev is not None):
-                ref_ver = str(ref_ev.aggregate_version or 1)
-                rows.append(LedgerRow("refunded", item.id, item.confirmed_at, item.approved_amount, item.currency,
-                                      Evidence("M14", "confirmed_refund", item.id, item.confirmed_at, ref_ver,
-                                               f"/finance/refunds/{item.id}", frozenset({"finance_operator"})),
-                                      payments.get(item.original_payment_id)))
-                for idx, alloc in enumerate(item.allocations):
-                    if alloc.earned_reversal_amount > ZERO:
-                        rec = recognitions_by_id.get(alloc.recognition_id) if alloc.recognition_id else None
-                        rev_chain = (
-                            services.get((rec.contract_id, rec.contract_service_id)) if rec is not None
-                            else invoice_lines.get(alloc.invoice_line_ref)
-                        ) or payments.get(item.original_payment_id)
-                        rows.append(LedgerRow(
-                            "recognized", f"{item.id}:earned_reversal:{idx}", item.confirmed_at,
-                            -alloc.earned_reversal_amount, alloc.currency,
-                            Evidence("M14", "confirmed_refund_earned_reversal", f"{item.id}:{idx}",
-                                     item.confirmed_at, ref_ver,
-                                     link=f"/finance/refunds/{item.id}", link_roles=frozenset({"finance_operator"})),
-                            rev_chain,
-                        ))
+            seen_refunds.add(item.id)
+            refund_chain = payments.get(item.original_payment_id)
+            ref_ev = all_refund_confirmations.get(item.id)
+            if ref_ev is not None:
+                if ref_ev.occurred_at > period.as_of:
+                    continue
+                if (item.confirmed_at is not None and item.approved_amount is not None
+                        and period.contains(item.confirmed_at)):
+                    ref_ver = str(ref_ev.aggregate_version or 1)
+                    rows.append(LedgerRow(
+                        "refunded", item.id, item.confirmed_at, item.approved_amount, item.currency,
+                        Evidence("M14", "confirmed_refund", item.id, item.confirmed_at, ref_ver,
+                                 f"/finance/refunds/{item.id}", frozenset({"finance_operator"})),
+                        refund_chain,
+                    ))
+                    for idx, alloc in enumerate(item.allocations):
+                        if alloc.earned_reversal_amount > ZERO:
+                            rec = recognitions_by_id.get(alloc.recognition_id) if alloc.recognition_id else None
+                            rev_chain = (
+                                services.get((rec.contract_id, rec.contract_service_id)) if rec is not None
+                                else invoice_lines.get(alloc.invoice_line_ref)
+                            ) or refund_chain
+                            rows.append(LedgerRow(
+                                "recognized", f"{item.id}:earned_reversal:{idx}", item.confirmed_at,
+                                -alloc.earned_reversal_amount, alloc.currency,
+                                Evidence("M14", "confirmed_refund_earned_reversal", f"{item.id}:{idx}",
+                                         item.confirmed_at, ref_ver,
+                                         link=f"/finance/refunds/{item.id}", link_roles=frozenset({"finance_operator"})),
+                                rev_chain,
+                            ))
+                elif ((item.confirmed_at is None or item.approved_amount is None or item.confirmed_at > period.as_of)
+                      and (period.contains(ref_ev.occurred_at)
+                           or (item.confirmed_at is not None and period.contains(item.confirmed_at)))):
+                    block_refund_impact(item, refund_chain)
+            elif item.created_at <= period.as_of:
+                if item.confirmed_at is not None and period.contains(item.confirmed_at):
+                    block_refund_impact(item, refund_chain)
+                elif (item.confirmed_at is None
+                      and item.status in {"confirmed", "accounting_adjusted", "closed"}
+                      and item.updated_at <= period.as_of
+                      and (period.contains(item.updated_at) or period.contains(item.created_at))):
+                    block_refund_impact(item, refund_chain)
+        for rid, ev in all_refund_confirmations.items():
+            if rid not in seen_refunds and ev.occurred_at <= period.as_of and period.contains(ev.occurred_at):
+                gaps.append(REFUND_CONFIRMATION_GAP)
+                block_chain("refunded", None)
+                block_chain("recognized", None)
         incomplete = any(batch.status in {"rejected", "exceptions"} and batch.created_at <= period.as_of
                          and period.contains(local_date_time(batch.settlement_date)) for batch in scoped(state.settlement_imports, tenant))
         complete = {"receivable", "collected", "recognized", "refunded"}
@@ -1930,5 +2019,11 @@ class ModuleFacts:
         elif any(row.kind == "settled" for row in rows):
             complete.update({"settled", "psp_fee"})
         close_state = ("synthetic_cost_statement" if policy_approved else "awaiting_policy_approval") if statement else None
-        return EconomyInput(tuple(rows), statement.costs if statement and not gaps else (), tuple(gaps),
-                            frozenset(complete), close_state)
+        return EconomyInput(
+            tuple(rows),
+            statement.costs if statement and not cost_gaps else (),
+            tuple(dict.fromkeys(gaps)),
+            frozenset(complete),
+            close_state,
+            blocked_ledger_chains=frozenset(blocked_chains),
+        )

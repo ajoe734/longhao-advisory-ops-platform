@@ -260,6 +260,9 @@ class AnalyticsService:
         facts, period, envelope = self._context(principal, ECON_ROLES, start, end, mode, as_of)
         inputs = facts.economy(str(principal.tenant_id), period)
         ledger, blocked, ledger_conflict, evidence_gap = _period_ledger(inputs.ledger, period)
+        for kind, chain in inputs.blocked_ledger_chains:
+            if kind in KINDS:
+                blocked[kind].update((chain,) if chain in CHAINS else CHAINS)
         costs, cost_gap = period_costs(inputs.costs, period)
         gaps = list(inputs.gaps)
         if ledger_conflict:
@@ -267,6 +270,8 @@ class AnalyticsService:
         if cost_gap:
             gaps.append(cost_gap)
         if evidence_gap:
+            gaps.append(LEDGER_EVIDENCE_GAP)
+        if inputs.blocked_ledger_chains and not gaps:
             gaps.append(LEDGER_EVIDENCE_GAP)
         currency_set = {row.currency for row in ledger} | {row.currency for row in costs}
         currency = next(iter(currency_set)) if len(currency_set) == 1 else None
@@ -291,10 +296,11 @@ class AnalyticsService:
         missing_income = set(CHAINS) - income_chains
         if missing_income or "recognized" not in inputs.complete_ledger_kinds:
             gaps.append("三條服務鏈須各有收入認列證據，零收入也需明確記錄。")
-        complete = not gaps and currency is not None and "recognized" in inputs.complete_ledger_kinds
+        blocked_kinds = {kind for kind, chains_set in blocked.items() if chains_set}
+        complete = not gaps and not blocked_kinds and currency is not None and "recognized" in inputs.complete_ledger_kinds
         # A chain with no postings cannot supply a zero. Other posted income is
         # still verifiable unless an in-period document was rejected.
-        available = set(inputs.complete_ledger_kinds).difference(blocked)
+        available = set(inputs.complete_ledger_kinds).difference(blocked_kinds)
         if not income_chains:
             available.discard("recognized")
         consolidated = {
