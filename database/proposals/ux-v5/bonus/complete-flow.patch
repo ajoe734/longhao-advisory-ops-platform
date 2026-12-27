@@ -15422,9 +15422,17 @@ index 89b83791fe252008f5a7ffe7add123e9e1efb4bf..0f2891acb1fe36bb815e9397d13f7898
      knowledge = s.asset("service knowledge: billing and renewal", content="synthetic approved billing FAQ")
      s.service("M13", "knowledge_base").approve(s.world.tenant_id, KNOWLEDGE_VERSION, knowledge.asset_id)
 diff --git a/apps/api/src/modules/commissions/README.md b/apps/api/src/modules/commissions/README.md
-index 37700850dd145deac9172109d2377f9affd8d81d..f892a9cdff04885717fa843480f33e1d8ef587e2 100644
+index 37700850dd145deac9172109d2377f9affd8d81d..d60a5af88f7571d60430ae133b9218d3d630addc 100644
 --- a/apps/api/src/modules/commissions/README.md
 +++ b/apps/api/src/modules/commissions/README.md
+@@ -1,6 +1,6 @@
+ # M12 獎金與結算模組
+
+-此目錄實作 OpenAPI 1.0.0 的 12 個 M12 operationId。`domain.py` 定義實體、decimal/四捨五入
++M12 的 22 個 HTTP 操作由 `http.ROUTES` 對照 `api/operation-catalog.json`。`domain.py` 定義實體、decimal/四捨五入
+ 工具與錯誤；`calculation.py` 是純函式計算引擎（無 I/O），同時供 `preview_commissions`
+ 與 run worker 重用，確保「試算」與「正式」用同一套規則；`service.py` 是 command/query
+ application service；`http.py` 提供 framework-neutral controller 及可掛載的 FastAPI
 @@ -20,15 +20,14 @@ router；`ports.py` 的 fake 只接受合成 fixture，production composition
 
  ## 關鍵業務規則與其程式位置
@@ -15448,7 +15456,7 @@ index 37700850dd145deac9172109d2377f9affd8d81d..f892a9cdff04885717fa843480f33e1d
  - 自助續約業務分配為 0、其餘歸公司（不給現任維護人）：`compute_split()` 的
    `assisted=False` 分支。
  - 退款反向原受款人/原政策、重送只調整一次：`create_commission_adjustment` 以
-@@ -40,22 +39,12 @@ router；`ports.py` 的 fake 只接受合成 fixture，production composition
+@@ -40,49 +39,25 @@ router；`ports.py` 的 fake 只接受合成 fixture，production composition
  - 製作人不可自核：`approve_commission_run`／`approve_commission_payout_batch` 均比較
    `prepared_by == context.actor_id` 拒絕並回 `segregation_conflict`。
  - 付款回執去重且部分成功不重複發放：`acknowledge_commission_payout_batch` 以
@@ -15474,6 +15482,38 @@ index 37700850dd145deac9172109d2377f9affd8d81d..f892a9cdff04885717fa843480f33e1d
  - **`age_anchor`、`CommissionEntry.original_entry_id`**：`age_anchor` 目前只有
    `first_paid_effective_start` 一種已核定語意，由呼叫端（`OwnershipCohortPort` fixture）
    直接提供 `customer_year`，模組不再自行從交易時間反算；`original_entry_id` 於本實作
+   恒為 null（commission.entry 為 append-only，沒有「entry 的 entry」鏈，保留欄位供未來
+   擴充）。
+-- **`commission.calculation_run.mode`**：DB 欄位保留 `simulation`/`live`，但
+-  `preview_commissions` 完全不落地（`CommissionPreview` 是 ephemeral 回應，無
+-  `commission.calculation_run` 列），只有 `create_commission_run` 會寫入（永遠是
+-  `mode=live`）。
++- 試算在 `StoreState.previews` 留存原件、輸入及政策摘要。查回時另報漂移，不產生應付分錄。正式批次由 `create_commission_run` 建立。
++- 原薪酬識別只供查詢。結果未知或已付的列不得重編，拒付列保留原批次 ID 並重新覆核。已付款後的退款不得變更原付款淨額。累計全退尚有取整餘額時，依 BIZ-COM-06 保留差額待財會決議。
+ - 真實 Pantheon/Agora/LegendFlow 無關；本模組的外部邊界是 M10（conversion）、
+   M11（ownership/cohort）、M14（revenue/refund）與財會薪酬介接，均為
+   `NOT_CONNECTED`，只有本平台 adapter port 與 local fake（`ports.py`）。
+
+ ## Admin UI 與資料庫提案
+
+-- `apps/admin/src/features/commissions/`：UI-24 `/commissions`（`CommissionWorkbench` 合併政策/試算/月結/調整/發放五個面板）與 UI-25 `/commissions/:id`（`EntriesView` 個人獎金明細）；所有畫面依 `allowed_actions` 顯示可操作按鈕，202 一律標示「受理非完成」。`acknowledge_commission_payout_batch` 是 payroll_adapter 的 machine-to-machine 回執，故意未提供人工按鈕。本機沙箱禁止 `npm install`（外部套件安裝），因此 `tsc`/`vite build` 為 **NOT_RUN**；程式碼已依既有 `strict`＋`noUncheckedIndexedAccess` tsconfig 手動核對型別窄化（特別是 `ViewState<T>` 判別聯集的窮舉收斂），交由 hosted CI 執行 `npm --prefix apps/admin run build` 驗證。
+-- `database/proposals/M12/`：baseline（`database/migrations/0001-0003`）缺少的欄位、兩個新增 append-only 子表，以及兩個與已實作流程衝突的既有 trigger 參數修正，逐項依據見該目錄 `contract-changes.md`。尚未套用到任何 PostgreSQL，標記 NOT_RUN；本模組持續使用上方「架構選擇」一節的 in-memory repository。
+-
+-## 驗證指令
+-
+-```bash
+-python3 -m pytest tests/modules/commissions -q
+-```
+-
+-前端（NOT_RUN，見上）：
+-
+-```bash
+-npm --prefix apps/admin run typecheck
+-npm --prefix apps/admin run build
+-```
++- `CommissionWorkbench` 的政策、試算、月結、追調及發放面板可讀取原件。逐列明細由 `EntriesView` 顯示。核定與查原發放依伺服器允許動作及版本控制。薪資回執僅接受 adapter 命令。
++- 資料庫提案依序為 `database/proposals/M12/001_commissions.sql`、`database/proposals/ux-v5/bonus/commission-persistence.sql` 和同目錄的 `complete-flow.sql`。目前為記憶體 repository。上線前需由資料庫 steward 核對歷史認列與付款占用、回填、隔離和重播。
++- 合成驗證請分開執行 `python -m pytest -q tests/modules/commissions`、`python -m pytest -q --runxfail tests/modules/bonus` 與 `node --test tests/modules/commissions/*.test.mjs`。Node 測試使用 jsdom 與行程內 TestClient。
 diff --git a/apps/api/src/modules/commissions/automation.py b/apps/api/src/modules/commissions/automation.py
 index fb1ffe06961a1f21e1e5fbc7752daa8f625d9c6a..9e2507233c275ca763c9d225bacd8468be346b40 100644
 --- a/apps/api/src/modules/commissions/automation.py
