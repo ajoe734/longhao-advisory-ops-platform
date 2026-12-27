@@ -33,7 +33,7 @@ class Receipt(unittest.TestCase):
         for width in audit.WIDTHS:
             shots = []
             data = image(width)
-            for i, text in enumerate(["S20.1：計畫待核定"] + audit.manifest()[audit.PILOT]):
+            for i, text in enumerate(["S20.1：計畫待核定"] + audit.manifest()[audit.PILOT] + ["S20.1：樣本已鎖"]):
                 file = f"{audit.PILOT}-{width}-{i}.png"
                 (self.folder / file).write_bytes(data)
                 shots.append(dict(visible=True, viewport=[width, 900], actual=text, expected=text, file=file,
@@ -42,7 +42,10 @@ class Receipt(unittest.TestCase):
             plan_id = str(width)
             self.world["plans"][plan_id] = dict(title=title, tenant_id=audit.TENANT, lead_id=audit.LEAD,
                 reviewer_id=audit.REVIEWER, approval=dict(actor_id=audit.REVIEWER),
-                version=3, samples=[], evidence_pack=None)
+                version=7, state="evidence_ready", sample_lock=dict(lock_version=7),
+                population_gaps=[dict(id="first", missing_outcomes=["failed"])],
+                samples=[dict(id="s"+r["id"], source=r) for r in self.world["originals"]],
+                evidence_pack=dict(sample_ids=["sone","stwo","sthree"]))
             lead = "internal-auditor"
             steps = [dict(action="create", status=201, actor=lead, expected_version=0, version=1),
                      dict(action="approve", status=200, actor="audit-reviewer", expected_version=1, version=2),
@@ -63,6 +66,17 @@ class Receipt(unittest.TestCase):
                            collection_minutes=10, selection_reason="合成選樣")), status=409, match='"2"'),
                       dict(key="k4", url=base+"/population-gaps", body='{"note":"請補足失敗及拒絕事件"}',
                            status=201, match='"2"')]
+            ids = ["one", "two", "three"]
+            steps.append(dict(action="supplement", status=200, actor=lead, ids=ids))
+            for i, source in enumerate(ids):
+                steps.append(dict(action="sample", status=201, actor=lead, sample_id="s"+source,
+                                  expected_version=i+3, version=i+4))
+                writes.append(dict(key="s"+source, url=base+"/samples", status=201, match=f'"{i+3}"',
+                                   body=json.dumps(dict(source_event_id=source))))
+            steps.extend([dict(action="recovered-lock", actor=lead, status=200, version=7, expected_version=6),
+                          dict(action="retained", actor=lead, status=200, version=7, gap_id="first")])
+            writes.append(dict(key="lock", url=base+"/evidence-pack", status=200, match='"6"',
+                               body=json.dumps(dict(note="合成缺口已補足"))))
             self.checks.append(dict(width=width, plan_id=plan_id, height=900, id=audit.PILOT, brand="Google Chrome",
                                     version="123.0", locale="zh-TW", timezone="Asia/Taipei", shots=shots,
                                     steps=steps, writes=writes, result="passed"))
@@ -133,10 +147,10 @@ class Receipt(unittest.TestCase):
         check = self.checks[1]
         for row, key, bad in [(check, "plan_id", "unrelated"), (check, "version", ""),
                               (self.world["binding"], "run_id", "other"),
-                              (self.world["plans"]["1440"], "samples", ["unexpected"]),
+                              (self.world["plans"]["1440"], "samples", []),
                               (check["writes"][1], "body", '{"note":"unrelated"}'),
                               (check["writes"][2], "url", self.origin + "/wrong"),
-                              (check["steps"][5], "missing", []), (check["steps"][6], "gap_id", "different"),
+                              (check["steps"][-1], "gap_id", "lost"), (check["steps"][5], "missing", []), (check["steps"][6], "gap_id", "different"),
                               (check["steps"][3], "code", "AUDIT_POPULATION_INSUFFICIENT"),
                               (check["steps"][1], "actor", "internal-auditor")]:
             with self.subTest(key=key):

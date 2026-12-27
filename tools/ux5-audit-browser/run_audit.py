@@ -189,12 +189,12 @@ def verify_gap(check, world, origin):
     title = f"合成抽樣 {world['binding']['run_id']} {check['width']}"
     require(plan["title"] == title and plan["lead_id"] == LEAD and plan["tenant_id"] == TENANT
             and plan["reviewer_id"] == plan["approval"]["actor_id"] == REVIEWER
-            and plan["version"] == 3 and plan["samples"] == [] and plan["evidence_pack"] is None,
+            and plan["version"] == 7 and plan["state"] == "evidence_ready",
             "unrelated or mutated plan")
     ids = [r["id"] for r in world["originals"]]
     require(len(set(ids)) == 3 and [r["outcome"] for r in world["originals"]] ==
             ["success", "failed", "denied"], "wrong upstream data")
-    steps = check["steps"]
+    steps = check["steps"][:7]
     require([s["action"] for s in steps] == ["create", "approve", "initial", "reject", "unchanged", "record-gap", "basis"]
             and [s["status"] for s in steps] == [201, 200, 200, 409, 200, 201, 200]
             and steps[3]["code"] == "AUDIT_POPULATION_OUTCOME_GAP"
@@ -206,7 +206,7 @@ def verify_gap(check, world, origin):
             and steps[4]["samples"] == [] and steps[4]["evidence_pack"] is None, "gap assertions")
     require(steps[5]["missing"] == ["failed"] and steps[6]["gap_id"] == steps[5]["gap_id"]
             and steps[5]["gap_id"], "missing history")
-    writes = check["writes"]
+    writes = check["writes"][:4]
     require(len(writes) == 4 and "match" not in writes[0], "write count")
     for req, status, match in zip(writes, [201, 200, 409, 201], [None, '"1"', '"2"', '"2"'], strict=True):
         require(req["status"] == status and req.get("match") == match and req["key"]
@@ -225,6 +225,27 @@ def verify_gap(check, world, origin):
                                             "schedule", "exclusion_reason")), "planning fields")
     require(json.loads(writes[2]["body"]) == dict(source_event_id=ids[0], collection_minutes=10,
                                                    selection_reason="合成選樣"), "wrong sample")
+
+
+    recovery = check["steps"][7:]
+    require([s["action"] for s in recovery] == ["supplement", "sample", "sample", "sample",
+                                                 "recovered-lock", "retained"]
+            and all(s["actor"] == "internal-auditor" for s in recovery)
+            and [s["status"] for s in recovery] == [200, 201, 201, 201, 200, 200]
+            and [s.get("version") for s in recovery] == [None,4,5,6,7,7]
+            and recovery[0]["ids"] == ids and recovery[-1]["gap_id"] == steps[5]["gap_id"]
+            == plan["population_gaps"][0]["id"] and plan["population_gaps"][0]["missing_outcomes"] == ["failed"]
+            and plan["sample_lock"]["lock_version"] == 7, "missing recovered history")
+    require([s["source"]["id"] for s in plan["samples"]] == ids and
+            [s["id"] for s in plan["samples"]] == plan["evidence_pack"]["sample_ids"]
+            == [s["sample_id"] for s in recovery[1:4]], "incomplete recovery")
+    require(len(check["writes"]) == 8 and len({w["key"] for w in check["writes"]}) == 8, "recovery count")
+    for i, req in enumerate(check["writes"][4:]):
+        require(req["match"] == f'"{3+i}"' and req["key"] and "failure" not in req
+                and recovery[1+i]["expected_version"] == 3+i and req["status"] == recovery[1+i]["status"]
+                and req["url"] == base + ("/samples" if i < 3 else "/evidence-pack"), "recovery write")
+        body = json.loads(req["body"])
+        require(body["source_event_id"] == ids[i] if i < 3 else body == {"note":"合成缺口已補足"}, "recovery body")
 
 
 def read_bound(folder, channel, run_id, tool, digest):
@@ -248,7 +269,7 @@ def read_bound(folder, channel, run_id, tool, digest):
 PHASES = [PILOT, "change", "field", "normal"]
 ROWS = [f"UC-20-{letter}-{case}" for letter in "ABC" for case in ("N01", "E01", "E02")] + [
     "S20.1", "S20.2", "S20.3"]
-SOURCES = [[3], [0], [1], [3], [2], [2], [3], [2], [2], [0, 3], [2, 3], [2, 3]]
+SOURCES = [[3], [0], [1], [3], [2], [2], [3], [2], [2], [0], [2, 3], [2, 3]]
 
 
 def results(checks):
@@ -297,7 +318,7 @@ def verify_matrix(folder, trace, world, brand):
 
 def verify_check(folder, trace, world, brand, check):
     if check["id"] == PILOT:
-        require(len(check["shots"]) == 4, "missing gap screenshot")
+        require(len(check["shots"]) == 6, "missing gap screenshot")
     width = check["width"]
     require(check["result"] == "passed" and check["brand"] == brand and check["height"] == 900
             and check["version"] and check["locale"] == "zh-TW" and check["timezone"] == "Asia/Taipei",
@@ -351,9 +372,9 @@ def verify_scenario(check, world, origin):
 
     if phase == "change":
         prior = world["plans"][plan["supersedes_plan_id"]]
-        require(prior["title"] == f"合成抽樣 {world['binding']['run_id']} {width}" and prior["version"] == 3,
+        require(prior["title"] == f"合成抽樣 {world['binding']['run_id']} {width}" and prior["version"] == 7,
                 "wrong predecessor")
-        request = post("amend", "", 3, url=api+"/"+prior["id"]+"/amendments", version=1)
+        request = post("amend", "", 7, url=api+"/"+prior["id"]+"/amendments", version=1)
         require(request["resource_impact"] == plan["resource_impact"] == "增派一組查核人員"
                 and plan["resources"] == "增派查核組", "amendment")
     else:
@@ -418,6 +439,10 @@ def verify_scenario(check, world, origin):
             require(extension["decision"]["decision"] == "approve" and extension["decision"]["actor_id"] == REVIEWER
                     and extension["due_on"] == finding["due_on"] < extension["requested_due_on"], "extension")
         else:
+            assets = world["inputs"]["assets"]
+            offset = 3 * WIDTHS.index(width)
+            require(len(set(assets)) == len(assets) == 9 and submission["evidence_asset_ids"] == [assets[offset]],
+                    "distinct evidence assets")
             original, = review["recheck_originals"]
             require(original["captured_by"] == REVIEWER and finding["state"] == "closed"
                     and original["snapshot"]["id"] == body["recheck_sample_ids"][0]
@@ -430,7 +455,7 @@ def verify_scenario(check, world, origin):
                 data = post(["董事會登錄送件", "董事會登錄收件"][i], "/report-deliveries", 11+i)
                 require(data["stage"] == delivery["stage"] == stage and delivery["channel"] == "board"
                         and data["report_sha256"] == delivery["report_sha256"] == report["report_sha256"]
-                        and data["asset_id"] == delivery["asset_id"], "receipt")
+                        and data["asset_id"] == delivery["asset_id"] == assets[offset+1+i], "receipt")
             post("建立再發關聯缺失", path+"/recurrence", 13)
             require(plan["findings"][1]["related_finding_id"] == finding["id"]
                     and plan["findings"][1]["state"] == "open", "recurrence")

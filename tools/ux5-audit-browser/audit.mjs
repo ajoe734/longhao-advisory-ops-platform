@@ -132,14 +132,14 @@ async function audit(page, trace, check, actors, inputs) {
     const prior = trace.checks.find(c => c.width === width && c.id === "UC-20-A-E01");
     assert.equal(prior.result, "passed");
     await workspace.getByRole("button", { name: `合成抽樣 ${trace.binding.run_id} ${width}` }).click();
-    await version(3);
+    await version(7);
     const label = "建立變更／緊急版本";
     const change = form(page, label);
     await change.getByLabel("新版本名稱").fill(title);
     await change.getByLabel("範圍與資源影響").fill("增派一組查核人員");
     await change.locator('[name="resources"]').fill("增派查核組");
     draft = await exchange("amend", api + "/" + prior.plan_id + "/amendments",
-      () => button(change, label).click(), 201, 3);
+      () => button(change, label).click(), 201, 7);
     assert.equal(draft.body.supersedes_plan_id, prior.plan_id);
     assert.notEqual(draft.body.id, prior.plan_id);
   } else {
@@ -220,7 +220,7 @@ async function audit(page, trace, check, actors, inputs) {
     step.sample_id = saved.id;
     step.source_sha256 = saved.source_sha256;
     await version(body.version);
-    assert.equal(await button(workspace, sealButton).count(), body.version === 5 ? 1 : 0);
+    assert.equal(await button(workspace, sealButton).count(), body.samples.length === 3 ? 1 : 0);
   }
 
   const ctx = {enter, exchange, base, workspace, version, refresh, actors, scope, inputs};
@@ -293,6 +293,23 @@ async function audit(page, trace, check, actors, inputs) {
   basis.step.gap_id = basis.body.population_gaps[0].id;
   const text = "缺漏結果：失敗 · " + note;
   await capture(page, check, workspace.locator("li").filter({hasText:text}), text);
+  writeFileSync("audit-complete", "");
+  const supplied = await sources("supplement", refresh, ["success", "failed", "denied"]);
+  assert.deepEqual(supplied[0], short[0]);
+  for (const [i, row] of supplied.entries()) await select(row, 3+i);
+  const seal = form(page, sealButton);
+  await seal.getByLabel("證據完整性說明").fill("合成缺口已補足");
+  const locked = await exchange("recovered-lock", base + "/evidence-pack",
+    () => button(seal, sealButton).click(), 200, 6, origin + base);
+  await version(7);
+  assert.deepEqual(locked.body.population_gaps, [entry]);
+  assert.equal(await button(workspace, sampleButton).count(), 0);
+  const retained = await exchange("retained", base + "/population",
+    () => button(workspace, "查詢母體與鎖樣依據").click(), 200);
+  assert.deepEqual(retained.body.population_gaps, [entry]);
+  retained.step.gap_id = entry.id;
+  await show(page, check, workspace, "鎖定樣本：鎖樣版本 7");
+  await show(page, check, workspace, "S20.1：樣本已鎖");
 }
 
 async function show(page, check, root, text, locator = root.getByText(text)) {
@@ -420,6 +437,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   const panel = workspace.locator("#audit-finding-" + finding.id);
   await panel.locator("summary").click();
   await show(page, check, workspace, "S20.3：待改善／待複查");
+  await show(page, check, panel, "待獨立複查", panel.locator("summary"));
   await show(page, check, panel, "待補運作證明");
   const review = await send("提交獨立複查", path + "/review", 200, 8,
     { decision: "return", note: "無運作證明", unmet_conditions: "補交新控制期間與附件" });
@@ -451,6 +469,8 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
     200, 10, {decision:"approve", note:"核對暫行措施"});
   assert.equal(saved.body.extension.effective_due_on, due);
   assert.equal(saved.body.extension.due_on, scope.period_end);
+  await show(page, check, panel, "申請時原期限");
+  await show(page, check, panel, "申請新期限");
   await show(page, check, panel, "展延理由：待外部查核確認");
   await show(page, check, panel, "核准展延", panel.locator("p").filter({hasText:"核准展延"}));
 }
@@ -469,7 +489,8 @@ function inspectTarget(el) {
   const visible = el.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
     [0.05, 0.5, 0.95].every(dx => [0.1, 0.5, 0.9].every(dy =>
       el.contains(document.elementFromPoint(x + dx * width, y + dy * height))));
-  return {actual: el.innerText, box: {x, y, width, height}, visible, viewport: [innerWidth, innerHeight]};
+  const actual = el.tagName === "SELECT" ? el.selectedOptions[0].text : el.innerText;
+  return {actual, box: {x, y, width, height}, visible, viewport: [innerWidth, innerHeight]};
 }
 
 async function capture(page, check, locator, expected) {
@@ -584,7 +605,7 @@ async function closeCase(page, check, {enter, exchange, base, workspace, version
   assert.equal(sent.body.finding.state, "submitted");
   await workspace.getByText("已提交改善證據，等候指定內稽複查。").waitFor();
   // New upstream event on the sampled subject after the real submission.
-  const fresh = {id:"ffffffff-ffff-ffff-ffff-fffffffffffd", occurred_at:new Date().toISOString()};
+  const fresh = {id:"ffffffff-ffff-ffff-ffff-ffffffff" + check.width.toString(16).padStart(4,"0"), occurred_at:new Date().toISOString()};
   assert.ok(Date.parse(fresh.occurred_at) > Date.parse(submission.at));
   writeFileSync("audit-fresh.json", JSON.stringify(fresh));
   await enter(reviewer);
