@@ -5,7 +5,7 @@ import type {
 
 // One wording for every service screen. Staff never read a stored code.
 export const CHANNELS: Record<IntakeChannel, string> = { web: "網站", line: "LINE", email: "電子郵件", phone: "電話", onsite: "現場" };
-export const RESPONSE_CHANNELS: Record<ServiceResponse["channel"], string> = { email: "電子郵件", web: "網站", line: "LINE", sms: "簡訊" };
+export const RESPONSE_CHANNELS: Record<ServiceResponse["channel"], string> = { email: CHANNELS.email, web: CHANNELS.web, line: CHANNELS.line, sms: "簡訊" };
 export const CATEGORY: Record<CaseCategory, string> = {
   billing: "帳務", access: "登入與權益", technical: "網站問題", contract: "契約服務", research_question: "研究說明或個別建議",
   application: "申辦", refund: "退款", complaint: "申訴", other: "其他",

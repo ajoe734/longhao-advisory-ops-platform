@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { StatePanel } from "../../shell/states";
 import { taipeiTime } from "../../shell/runtime";
-import { CATEGORY, CHANNELS, PRIORITY, RETURN_REASON_CODES, reasonText } from "../service_cases/labels";
+import { CATEGORY, CHANNELS, DELIVERY as DISPATCH, PRIORITY, RETURN_REASON_CODES, reasonText } from "../service_cases/labels";
 import type { CaseCategory } from "../service_cases/types";
 import type { CaseContextValue, CaseEvent, ServiceWorkspaceCase } from "./api";
 
@@ -22,8 +22,8 @@ const REFUND: Record<string, string> = {
   confirmed: "已確認退款", accounting_adjusted: "已退款並完成帳務", closed: "已完成", rejected: "財會已拒絕", unavailable: "暫時讀不到",
 };
 const DELIVERY: Record<string, string> = {
-  queued: "已排程", accepted: "通路已接受", sent: "已送出", delivered: "已送達，不代表已讀", failed: "送出失敗",
-  expired: "已過期", suppressed: "已停止發送", unknown: "結果待查", unavailable: "暫時讀不到",
+  ...DISPATCH, delivered: "已送達，不代表已讀",
+  suppressed: "已停止發送", unavailable: "暫時讀不到",
 };
 const RESEARCH: Record<string, string> = {
   published: "有效", withdrawn: "已撤回", replaced: "已有更正版", expired: "已過期", queued: "尚未發布", unavailable: "暫時讀不到",
@@ -41,7 +41,7 @@ function reader(event: FormEvent<HTMLFormElement>) {
 }
 
 export function queueLabel(queue: string) {
-  return QUEUE[queue] ?? queue;
+  return QUEUE[queue] ?? "承辦單位";
 }
 
 /** Whether the queue holding this case may not be named here. Work saved after the hand-over does not reveal it. */
@@ -114,13 +114,13 @@ function CaseFacts({ item, context }: { item: ServiceWorkspaceCase; context: Cas
     <section className="panel ux-service-stack" aria-label="原交易與交付">
       <h3>原契約、款項、交付與研究</h3>
       <dl className="ux-service-facts">
-        {context.contract && <><dt>契約</dt><dd>{context.contract.id}・{CONTRACT[context.contract.state] ?? context.contract.state}
+        {context.contract && <><dt>契約</dt><dd>{context.contract.id}・{CONTRACT[context.contract.state] ?? "狀態待確認"}
           {context.contract.ended_at && `・終止於 ${taipeiTime(context.contract.ended_at)}`}</dd></>}
-        {context.payment && <><dt>原付款</dt><dd>{context.payment.id}・{PAYMENT[context.payment.state] ?? context.payment.state}</dd></>}
-        {context.refund && <><dt>原退款</dt><dd>{context.refund.id ?? "編號未知"}・{REFUND[context.refund.state] ?? context.refund.state}</dd></>}
-        {context.delivery && <><dt>原交付</dt><dd>{context.delivery.id}・{DELIVERY[context.delivery.state] ?? context.delivery.state}
+        {context.payment && <><dt>原付款</dt><dd>{context.payment.id}・{PAYMENT[context.payment.state] ?? "狀態待確認"}</dd></>}
+        {context.refund && <><dt>原退款</dt><dd>{context.refund.id ?? "編號未知"}・{REFUND[context.refund.state] ?? "狀態待確認"}</dd></>}
+        {context.delivery && <><dt>原交付</dt><dd>{context.delivery.id}・{DELIVERY[context.delivery.state] ?? "狀態待確認"}
           ・受影響自 {taipeiTime(context.delivery.affected_at)}・{context.delivery.recovered_at ? `已於 ${taipeiTime(context.delivery.recovered_at)} 恢復` : "尚未確認恢復"}</dd></>}
-        {research?.publication_id && <><dt>正式研究</dt><dd>{research.title ?? research.publication_id}・{RESEARCH[research.state ?? "unavailable"] ?? research.state}
+        {research?.publication_id && <><dt>正式研究</dt><dd>{research.title ?? research.publication_id}・{RESEARCH[research.state ?? "unavailable"] ?? "狀態待確認"}
           {research.review_case_id && <>・<a href={`#/reviews/${encodeURIComponent(research.review_case_id)}`}>研究原案</a></>}</dd></>}
         {context.activity && <><dt>來源活動</dt><dd>{context.activity.title}・{taipeiTime(context.activity.scheduled_at)}</dd></>}
       </dl>
@@ -144,16 +144,16 @@ function OriginalProblem({ item, context }: { item: ServiceWorkspaceCase; contex
 }
 
 function eventText(row: CaseEvent) {
-  if (row.restricted) return `${EVENT[row.action] ?? row.action}・專責處理中`;
+  if (row.restricted) return `${EVENT[row.action] ?? "案件紀錄"}・專責處理中`;
   const target = row.target_queue ? `至${queueLabel(row.target_queue)}` : "";
-  return `${EVENT[row.action] ?? row.action}${target}${row.reason_code && !["progress", "started"].includes(row.action) ? `・理由 ${reasonText(row.reason_code)}` : ""}`;
+  return `${EVENT[row.action] ?? "案件紀錄"}${target}${row.reason_code && !["progress", "started"].includes(row.action) ? `・理由 ${reasonText(row.reason_code)}` : ""}`;
 }
 
 function CaseHistory({ context }: { context: CaseContextValue }) {
   return <details className="panel" open={context.resolutions.length > 0}>
     <summary>承諾、交接與處置歷程（{context.events.length}）</summary>
     <ol>{context.events.map((row, index) => <li key={index}>
-      {taipeiTime(row.occurred_at)}・{eventText(row)}{row.note && <p>{row.note}</p>}{row.next_step && <p>下一步：{row.next_step}</p>}
+      {taipeiTime(row.occurred_at)}・{eventText(row)}{!row.restricted && row.note && <p>{row.note}</p>}{!row.restricted && row.next_step && <p>下一步：{row.next_step}</p>}
     </li>)}</ol>
     {context.resolutions.length > 0 && <><h4>各次處置結果</h4><ol>{context.resolutions.map((row, index) => <li key={index}>
       {taipeiTime(row.resolved_at)}・{row.resolution_summary}{row.follow_up_due_at && `・後續 ${taipeiTime(row.follow_up_due_at)}`}

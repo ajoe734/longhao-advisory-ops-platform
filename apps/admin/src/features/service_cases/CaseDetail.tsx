@@ -150,7 +150,7 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
             returned_work_pending: "請先補正覆核者指出的缺漏並儲存處理。",
             refund_ownership_mismatch: "請先補連原契約與原付款；仍不符時請財會核對退款歸屬。",
           };
-          setError(guidance[failure.problem.code] ?? failure.problem.detail);
+          setError(guidance[failure.problem.code] ?? `請核對案件與證據後再試。追蹤編號 ${failure.problem.correlation_id}`);
         }
       } else {
         save(fetcher, id, { ...original, phase: "unknown" });
@@ -247,7 +247,7 @@ export function CaseDetail({
 }) {
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入案件詳情…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。</p></main>;
-  if (state.kind === "error") return <main><h1>資料載入失敗</h1><p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p><button onClick={onReload}>重試</button></main>;
+  if (state.kind === "error") return <main><h1>資料載入失敗</h1><p role="alert">請重試，若持續失敗請提供追蹤編號 {state.problem.correlation_id}</p><button onClick={onReload}>重試</button></main>;
   if (state.kind === "empty") return <main><p>{state.message}</p></main>;
   if (state.kind === "processing") return <main><p role="status">背景處理中，收據：{state.receiptId}</p></main>;
   const model = state.value;

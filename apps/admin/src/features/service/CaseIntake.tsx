@@ -1,13 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { idempotencyKey, navigate } from "../../shell/runtime";
 import { M13ApiError } from "../service_cases/api";
-import { CHANNELS } from "../service_cases/labels";
+import { CATEGORY, CHANNELS, PRIORITY } from "../service_cases/labels";
 import type { CaseCategory } from "../service_cases/types";
 import type { ServiceOrigin, ServiceWorkspaceApi } from "./api";
 
-const SUPPORT_CATEGORIES: Partial<Record<CaseCategory, string>> = {
-  billing: "帳務", access: "登入與權益", technical: "網站問題", application: "申辦", refund: "退款", complaint: "申訴", other: "其他",
-};
+const SUPPORT_CATEGORIES: CaseCategory[] = ["billing", "access", "technical", "application", "refund", "complaint", "other"];
 export const SERVICE_ORIGINS: Record<ServiceOrigin, string> = {
   contract_service: "契約約定服務", annual_review: "年度回顧", professional_request: "會員專業需求", consented_event_followup: "已同意的活動後聯絡",
 };
@@ -131,12 +129,14 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
         {Object.entries(SERVICE_ORIGINS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
       {!advisory && <label>客服分類<select disabled={locked} value={category} onChange={(event) => setCategory(event.target.value as CaseCategory)}>
-        {Object.entries(SUPPORT_CATEGORIES).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        {SUPPORT_CATEGORIES.map(key => <option key={key} value={key}>{CATEGORY[key]}</option>)}
       </select></label>}
       <label>通路<select name="channel" disabled={locked} defaultValue={original?.body.intake_channel ?? undefined}>
         {Object.entries(CHANNELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
-      <label>優先層級<select name="priority" disabled={locked} defaultValue={original?.body.priority ?? undefined}><option value="normal">一般</option><option value="high">高</option><option value="urgent">緊急</option></select></label>
+      <label>優先層級<select name="priority" disabled={locked} defaultValue={original?.body.priority ?? undefined}>
+        {Object.entries(PRIORITY).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select></label>
       <label>已驗證客戶 ID<input name="customer" disabled={locked} defaultValue={original?.body.customer_id ?? undefined} required={contractRequired || origin === "consented_event_followup"} /></label>
       {(contractRequired || origin === "professional_request" || !advisory) && <label>契約 ID<input name="contract" disabled={locked} defaultValue={original?.body.contract_id ?? undefined} required={contractRequired} /></label>}
       {origin === "consented_event_followup" && <>

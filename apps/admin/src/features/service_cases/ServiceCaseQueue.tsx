@@ -25,7 +25,7 @@ export function ServiceCaseQueue({
 }) {
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入客服工作台…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此佇列不在你的授權範圍。</p></main>;
-  if (state.kind === "error") return <main><h1>資料載入失敗</h1><p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p><button onClick={onReload}>重試</button></main>;
+  if (state.kind === "error") return <main><h1>資料載入失敗</h1><p role="alert">請重試，若持續失敗請提供追蹤編號 {state.problem.correlation_id}</p><button onClick={onReload}>重試</button></main>;
   if (state.kind === "empty") return <main><p>{state.message}</p></main>;
   if (state.kind === "processing") return <main><p role="status">背景處理中，收據：{state.receiptId}</p></main>;
   const page = state.value;

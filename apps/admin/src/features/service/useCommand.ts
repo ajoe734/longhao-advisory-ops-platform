@@ -33,7 +33,7 @@ const REFUSED: Record<string, string> = {
 
 export function refusal(error: M13ApiError) {
   if (error.problem.status === 412) return "資料已由他人更新，請重讀後核對再送出。";
-  return REFUSED[error.problem.code] ?? error.problem.detail;
+  return REFUSED[error.problem.code] ?? `作業遭拒，請核對資料與權限。追蹤編號 ${error.problem.correlation_id}`;
 }
 
 /** One command at a time. An unanswered request can only be repeated unchanged, never replaced by a new one. */

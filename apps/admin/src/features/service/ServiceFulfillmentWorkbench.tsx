@@ -219,6 +219,7 @@ function toUtc(local: string) { return new Date(local).toISOString(); }
 
 function readable(error: unknown, interrupted = "作業失敗，請重試。") {
   if (error instanceof M13ApiError && error.problem.status === 412) return "案件已更新，請核對新版本後再送出。";
+  if (error instanceof M13ApiError) return `${interrupted}追蹤編號 ${error.problem.correlation_id}`;
   // The browser words a lost connection or a cut-off body in its own language.
   if (error instanceof TypeError || error instanceof SyntaxError) return interrupted;
   return error instanceof Error && error.message ? error.message : interrupted;
