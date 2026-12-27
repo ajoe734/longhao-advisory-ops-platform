@@ -66,6 +66,9 @@ HISTORIES = TABLES[1:4]
 # -- synthetic ports and composition -------------------------------------------
 
 
+SERVICE_VALID_UNTIL = datetime.now(timezone.utc) + timedelta(days=30)
+
+
 class Eligibility:
     """Fixed M01/M02 facts. Everything the store must remember is absent from here."""
 
@@ -76,7 +79,7 @@ class Eligibility:
         if contract_id not in CONTRACTS:
             return None
         return MemberService(contract_id, CONTRACTS[contract_id], UUID(int=contract_id.int + 9), 1,
-                             datetime.now(timezone.utc) + timedelta(days=30))
+                             SERVICE_VALID_UNTIL)
 
     def owned_contract_ids(self, tenant_id, customer_id):
         return tuple(uid for uid, owner in CONTRACTS.items() if owner == customer_id)
@@ -719,3 +722,216 @@ def test_configuration_is_explicit_and_never_printed():
     assert "secret" not in repr(PostgresConfig("password=secret", SyntheticChain()))
     for config in (None, PostgresConfig(" ", SyntheticChain()), PostgresConfig("dbname=x", None)):
         refused(500, "MEMBER_PORTFOLIO_PERSISTENCE_INVALID", PostgresRepository, CATALOG, config)
+
+
+def test_dev13_agent_claim_enforces_concurrent_cross_member_uniqueness_and_new_tables(pg):
+    """G2/G3/G6/G8/G16/G18/G21 persisted and recovered across process restart."""
+    from modules.member_portfolio.service import (
+        COMMERCIAL, REPORT_DISCREPANCY, REQUEST_DATA_UPDATE, REQUEST_REFERENCE, RECONCILE_REFERENCE,
+    )
+    from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+
+    # G3: initial decline stored on contract SECOND without prior grant.
+    svc = restart(pg.dsn)
+    svc.execute(MEMBER_B, grant(0, scopes=(), key="decline-initial-1", contract=SECOND))
+    reloaded = restart(pg.dsn)
+    dec_detail = reloaded.detail(MEMBER_B, SECOND)
+    assert len(dec_detail["authorization_history"]) == 1
+    assert dec_detail["authorization_history"][0]["scopes"] == []
+
+    # G16: commercial analysis scope persisted and read back cleanly.
+    svc.execute(MEMBER, grant(0, scopes=(ANALYSIS, REPORTING, COMMERCIAL), key="grant-comm-1"))
+    assert COMMERCIAL in restart(pg.dsn).detail(MEMBER, CONTRACT)["authorization"]["scopes"]
+
+    # G2: concurrent bind of the exact same exclusive agent_ref by two members allows exactly one winner.
+    svc.execute(MEMBER_B, grant(1, scopes=(ANALYSIS, REPORTING), key="grant-b-1", contract=SECOND))
+    s1 = replace(source(10, customer="member-a"), agent_ref="shared-exclusive-agent-99")
+    s2 = replace(source(11, customer="member-b"), agent_ref="shared-exclusive-agent-99")
+    svc_a = restart(pg.dsn)
+    svc_b = restart(pg.dsn)
+    svc_a.inputs.register_source(s1)
+    svc_b.inputs.register_source(s2)
+    results = race(
+        lambda: svc_a.execute(SUPERVISOR, Command(
+            BIND_SOURCE, AGGREGATE, CONTRACT, 1, "race-agent-a",
+            {"source_snapshot_id": str(s1.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+        )),
+        lambda: svc_b.execute(SUPERVISOR, Command(
+            BIND_SOURCE, AGGREGATE, SECOND, 2, "race-agent-b",
+            {"source_snapshot_id": str(s2.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+        )),
+    )
+    ok_count = sum(not isinstance(r, PlatformError) for r in results)
+    conflict_count = sum(isinstance(r, PlatformError) and r.code == "MEMBER_AGENT_REF_CONFLICT" for r in results)
+    assert (ok_count, conflict_count) == (1, 1), results
+
+    # G6/G8/G18: data request, same-timestamp conflict, and discrepancy survive restart.
+    winner = CONTRACT if not isinstance(results[0], PlatformError) else SECOND
+    winner_member = MEMBER if winner == CONTRACT else MEMBER_B
+    winner_cust = "member-a" if winner == CONTRACT else "member-b"
+    winner_ver = restart(pg.dsn).detail(winner_member, winner)["version"] - 1
+    same_ts = s1.observed_at if winner == CONTRACT else s2.observed_at
+    clash_src = replace(source(12, customer=winner_cust), observed_at=same_ts,
+                        agent_ref="shared-exclusive-agent-99", evidence_sha256="c" * 64)
+    writer = restart(pg.dsn)
+    writer.inputs.register_source(clash_src)
+    writer.execute(SUPERVISOR, Command(
+        BIND_SOURCE, AGGREGATE, winner, winner_ver, "bind-conflict-1",
+        {"source_snapshot_id": str(clash_src.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+    ))
+    assert restart(pg.dsn).detail(winner_member, winner)["status"] == "source_conflict"
+    req_res = writer.execute(SUPERVISOR, Command(
+        REQUEST_DATA_UPDATE, AGGREGATE, winner, winner_ver + 1, "data-req-1",
+        {"reason": "持有資料衝突待釐清"}, uuid4(),
+    ))
+    data_req_id = req_res.response["adoption_report_id"]
+    from modules.member_portfolio.service import (
+        SUPPLEMENT_DATA_UPDATE, RESOLVE_DATA_UPDATE, RESOLVE_DISCREPANCY, REQUEST_PRIVACY_DELETION,
+    )
+    writer.execute(winner_member, Command(
+        SUPPLEMENT_DATA_UPDATE, AGGREGATE, winner, winner_ver + 2, "data-req-sup-1",
+        {"request_id": data_req_id, "note": "已補提供對帳資料"}, uuid4(),
+    ))
+    writer.execute(SUPERVISOR, Command(
+        RESOLVE_DATA_UPDATE, AGGREGATE, winner, winner_ver + 3, "data-req-res-1",
+        {"request_id": data_req_id, "resolution_note": "已核對補件"}, uuid4(),
+    ))
+    dr_reloaded = restart(pg.dsn).list_data_requests(SUPERVISOR, winner)["items"]
+    assert [row["status"] for row in dr_reloaded] == ["requested", "supplemented", "resolved"]
+
+    # G8: governed conflict resolution required; plain bind of newer source is rejected.
+    newer_src = replace(source(13, customer=winner_cust), observed_at=same_ts + timedelta(hours=1),
+                        agent_ref="shared-exclusive-agent-99", evidence_sha256="d" * 64)
+    writer.inputs.register_source(newer_src)
+    refused(409, "MEMBER_SOURCE_CONFLICT_APPROVAL_REQUIRED", writer.execute, SUPERVISOR, Command(
+        BIND_SOURCE, AGGREGATE, winner, winner_ver + 4, "bind-no-approval-1",
+        {"source_snapshot_id": str(newer_src.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+    ))
+    writer.execute(SUPERVISOR, Command(
+        BIND_SOURCE, AGGREGATE, winner, winner_ver + 4, "bind-approved-resolve-1",
+        {"source_snapshot_id": str(newer_src.id), "advisor_id": str(ADVISOR.actor_id),
+         "conflict_resolution_reason": "主管核定採較新對帳快照"}, uuid4(),
+    ))
+    assert restart(pg.dsn).detail(winner_member, winner)["status"] == "active"
+
+    # G18: actual discrepancy write + resolve + restart persistence (and original version preserved).
+    pub_svc = restart(pg.dsn, writer.inputs)
+    winner_ref = portfolio_ref(TENANT, winner)
+    winner_binding = pub_svc.lookup_binding(TENANT, winner_ref)
+    at = datetime.now(timezone.utc)
+    winner_dec = MemberDecisionReference(
+        uuid4(), TENANT, winner_binding.member_portfolio_ref, winner_binding.customer_id,
+        winner_binding.agent_ref, winner_binding.authorization_id, winner_binding.profile_version,
+        winner_binding.source_snapshot_id, at, "shared", uuid4(), uuid4(), at, winner_binding.customer_id,
+    )
+    pub_svc.inputs.register_decision(winner_dec)
+    pub_ver = pub_svc.detail(winner_member, winner)["version"] - 1
+    disc_res = pub_svc.execute(SUPERVISOR, Command(
+        REPORT_DISCREPANCY, AGGREGATE, winner, pub_ver, "disc-pg-1",
+        {"decision_id": str(winner_dec.id), "reason": "手續費差異待查"}, uuid4(),
+    ))
+    disc_id = disc_res.response["adoption_report_id"]
+    pub_svc.execute(SUPERVISOR, Command(
+        RESOLVE_DISCREPANCY, AGGREGATE, winner, pub_ver + 1, "disc-pg-res-1",
+        {"discrepancy_id": disc_id, "resolution": "resolved_no_change", "resolution_note": "核對原單無誤"}, uuid4(),
+    ))
+    disc_items = restart(pg.dsn, pub_svc.inputs).list_discrepancies(SUPERVISOR, winner)["items"]
+    assert [row["status"] for row in disc_items] == ["open", "resolved_no_change"]
+
+    # G2 historical agent_ref uniqueness: after winner switches to a NEW agent_ref, loser STILL cannot claim the old one.
+    switched_src = replace(source(14, customer=winner_cust), observed_at=same_ts + timedelta(hours=2),
+                           agent_ref="brand-new-exclusive-agent-100", evidence_sha256="e" * 64)
+    pub_svc.inputs.register_source(switched_src)
+    pub_svc.execute(SUPERVISOR, Command(
+        BIND_SOURCE, AGGREGATE, winner, pub_ver + 2, "bind-switch-agent-1",
+        {"source_snapshot_id": str(switched_src.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+    ))
+    loser = SECOND if winner == CONTRACT else CONTRACT
+    loser_cust = "member-b" if loser == SECOND else "member-a"
+    loser_ver = restart(pg.dsn).detail(SUPERVISOR, loser)["version"] - 1
+    steal_src = replace(source(15, customer=loser_cust), agent_ref="shared-exclusive-agent-99", evidence_sha256="f" * 64)
+    steal_svc = restart(pg.dsn)
+    steal_svc.inputs.register_source(steal_src)
+    refused(409, "MEMBER_AGENT_REF_CONFLICT", steal_svc.execute, SUPERVISOR, Command(
+        BIND_SOURCE, AGGREGATE, loser, loser_ver, "bind-steal-old-ref-1",
+        {"source_snapshot_id": str(steal_src.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+    ))
+
+    # G10: explicit privacy deletion request persists across restart.
+    winner_member_ver = restart(pg.dsn).detail(winner_member, winner)["version"] - 1
+    restart(pg.dsn).execute(winner_member, Command(
+        REQUEST_PRIVACY_DELETION, AGGREGATE, winner, winner_member_ver, "priv-del-pg-1",
+        {"kind": "delete", "reason": "會員明示申請刪除可刪資料"}, uuid4(),
+    ))
+    priv_rows = restart(pg.dsn).runtime.store.aggregate(TENANT, AGGREGATE, winner).state["privacy_requests"]
+    assert len(priv_rows) == 1 and priv_rows[0]["kind"] == "delete"
+
+    # G21 Finding 1 exact repro: DB failure before commit => 0 rows, create_calls == 0;
+    # retry same key => 1 pending_unknown row, create_calls == 1, query_calls == 0;
+    # restart MemberReferenceReconcileWorker over PG => confirmed, create_calls == 1, query_calls == 1.
+    from workers.tasks.member_portfolio.tasks import MemberReferenceReconcileWorker
+    from workers.tasks.member_portfolio.consumer import MemberPortfolioEventConsumer
+
+    class FailingChain:
+        fail = True
+
+        @staticmethod
+        def lock_prior_hash(db, tenant):
+            if FailingChain.fail:
+                raise OSError("simulated audit chain failure before commit")
+            return SyntheticChain.lock_prior_hash(db, tenant)
+
+    adapter = SyntheticExternalReferenceAdapter(lose_next_receipt=True)
+    failing_repo = PostgresRepository(CATALOG, PostgresConfig(pg.dsn, FailingChain()))
+    fail_svc = compose(failing_repo)
+    fail_svc.reference_provider = adapter
+    req_cmd = Command(
+        REQUEST_REFERENCE, AGGREGATE, loser, loser_ver, "ref-req-lost-1",
+        {"advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+    )
+    refused(503, UNAVAILABLE, fail_svc.execute, SUPERVISOR, req_cmd)
+    assert adapter.create_calls == 0 and adapter.query_calls == 0
+    assert pg.db.execute("SELECT count(*) AS n FROM contract.member_portfolio_reference_request WHERE contract_id=%s",
+                         (loser,)).fetchone()["n"] == 0
+
+    FailingChain.fail = False
+    req_svc = compose(repository(pg.dsn))
+    req_svc.reference_provider = adapter
+    applied = req_svc.execute(SUPERVISOR, req_cmd)
+    req_id = applied.response["adoption_report_id"]
+    assert adapter.create_calls == 1 and adapter.query_calls == 0
+    # Replaying the exact same command hits idempotency receipt and NEVER calls create_reference again.
+    replay = req_svc.execute(SUPERVISOR, req_cmd)
+    assert replay.replayed and replay.response["adoption_report_id"] == req_id
+    assert adapter.create_calls == 1 and adapter.query_calls == 0
+    assert req_svc.detail(SUPERVISOR, loser)["status"] == "mapping_pending"
+
+    # Restart worker over PG (uses PostgresRepository.outbox(TENANT)) — concurrent race has 1 winner!
+    def run_worker():
+        w_svc = compose(repository(pg.dsn))
+        w_svc.reference_provider = adapter
+        return MemberReferenceReconcileWorker(w_svc, TENANT, SUPERVISOR).run_once()
+
+    settled_counts = race(run_worker, run_worker)
+    assert sum(settled_counts) == 1, settled_counts
+    assert adapter.create_calls == 1 and adapter.query_calls >= 1
+    assert compose(repository(pg.dsn)).detail(SUPERVISOR, loser)["status"] == "reference_confirmed"
+
+    # Durable consumer inbox & remaining reviews survive restart; handler failure retries cleanly.
+    c_svc = restart(pg.dsn)
+    consumer = MemberPortfolioEventConsumer(c_svc)
+    auth_ev = [ev for ev in c_svc.runtime.store.outbox(TENANT)
+               if ev.aggregate_id == SECOND and ev.payload.get("change") == "authorization"][0]
+    env = {
+        "tenant_id": str(TENANT), "event_id": str(auth_ev.event_id),
+        "event_type": auth_ev.event_type, "schema_version": auth_ev.schema_version,
+        "producer": auth_ev.producer, "aggregate_type": auth_ev.aggregate_type,
+        "aggregate_id": str(auth_ev.aggregate_id), "aggregate_version": auth_ev.aggregate_version,
+        "sequence_no": auth_ev.sequence_no, "payload_sha256": auth_ev.payload_sha256,
+        "payload": auth_ev.payload,
+    }
+    first_c = consumer.consume(env)
+    restarted_consumer = MemberPortfolioEventConsumer(restart(pg.dsn))
+    dup_c = restarted_consumer.consume(env)
+    assert first_c.status == "applied" and dup_c.status == "duplicate"
+    assert len(restarted_consumer.remaining_reviews(TENANT)) >= 1

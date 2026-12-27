@@ -84,3 +84,11 @@ git diff --check c80cd53d85c7afd5c504877590446c9b415e410b HEAD
 ### 接回範圍
 
 改動為 `apps/api/src/modules/member_portfolio/{ports.py,service.py,outcomes.py}`、本目錄測試和本文件，以及[契約與接線提案](../../../database/proposals/ux-v5/member/execution-outcomes-contract.md)。原卡 UX5-MEMBER 保留 UC-09-A/B/C、UC-10-A/B/C 全流程與 E2E-02／03／07，S09.1、S09.2、S10.1、S10.2 正式畫面／瀏覽器、外部提供者契約、目的與計算方法核定、資料保存、消費端整合及最終驗收。本機沒有正式來源、瀏覽器或外部驗收結果。未修改原卡、舊候選或任何外部專案。
+
+---
+
+## UX5-MEMBER-DEV-13 更新
+
+- `outcomes.py` 擴充期間報酬率基點（`member_return_bps`，`return_method_status="TBD"`）、模型／投資公司 pool 分欄參照接口（`BenchmarkReferencePort`，G17）及原版／前版並陳資訊（G19）；缺資料時仍不產生報酬率或損益。
+- `service.py` 新增 `_analysis_authorized_at`，僅在連續持有同一 `analysis_grant_id` 且 `ANALYSIS`／`REPORTING` 未中斷時保留起始時間；新增或移除可選 `COMMERCIAL` scope 不破壞既有服務讀取，但撤回 `REPORTING`（`test_partial_withdrawal_regrant_and_suspension_do_not_reenable_old_source`）立即斷鏈重置，絕不回溯正當化舊事實。
+- 商業用途強制同時檢查工作區 `COMMERCIAL` 授權與 provider `ExecutionAccess(purpose="internal_business_analysis")`（G16）。

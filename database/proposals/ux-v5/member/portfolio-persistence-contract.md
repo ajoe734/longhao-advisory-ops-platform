@@ -83,3 +83,11 @@ runtime.include_router(create_member_portfolio_router(runtime, service))
 - 保存期限與刪除政策。收據目前設為不過期，清理須先協調。
 - `longhao_audit` 是否需要讀取這四張表。本提案沒有授予。
 - 工作區清單每個契約各讀一次資料庫。契約量大時應改成批次讀取，這需要修改 `service.py`。
+
+## UX5-MEMBER-DEV-13 擴充（尚未套用）
+
+- `contract.member_portfolio_authorization` 的 `scopes` CHECK 擴充允許 `'internal_business_analysis'`（G16）。
+- `contract.member_portfolio_workspace` 新增可空 `source_conflict jsonb` 欄位並授予 `longhao_m02` INSERT/UPDATE（G8）。
+- 新增 `contract.member_portfolio_agent_claim`（`PRIMARY KEY (tenant_id, agent_ref)`），在資料庫交易層阻止跨會員並行共用同一專屬 `agent_ref`（G2）。
+- 新增三張僅追加（append-only）歷史表，皆啟用強制 RLS 與不可變觸發器並計入 `workspace_version` 連續性核對：`contract.member_portfolio_reference_request`（G21）、`contract.member_portfolio_data_request`（G6）、`contract.member_portfolio_discrepancy`（G18）。
+- `PostgresRepository._connection` 檢查的強制 RLS 表數由 8 增為 12。

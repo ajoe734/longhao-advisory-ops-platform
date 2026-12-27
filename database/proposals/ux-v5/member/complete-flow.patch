@@ -1,0 +1,4199 @@
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index 712facdc..9a46d3b4 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -49,7 +49,7 @@ op('M02','get','/customers/{customer_id}/entitlements','list_customer_entitlemen
+ op('M02','post','/contracts/{contract_id}/entitlement-evaluations','evaluate_entitlements','EntitlementEvaluationRequest','EntitlementDecision','授權系統重算條件而非任意開通','entitlement_service','service',202,True)
+ op('M02','post','/entitlements/{entitlement_id}/suspension','suspend_entitlement','SuspensionRequest','Entitlement','有依據的服務權限暫停','contract_supervisor',cas=True)
+ # UX4-MEMBER uses M02's effective contract and entitlement, plus a dedicated member-owned authorization.
+-member_workspace_roles='member,member_portfolio_advisor,member_portfolio_supervisor'
++member_workspace_roles='member,member_portfolio_advisor,member_portfolio_supervisor,contract_operator,contract_supervisor'
+ op('M02','get','/member-portfolio-workspaces','list_member_portfolio_workspaces',None,'MemberPortfolioWorkspaceList','列出本人或授權職務可檢視的親帶工作區',member_workspace_roles,'customer',etag=False,
+    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}])
+ op('M02','get','/member-portfolio-workspaces/{contract_id}','get_member_portfolio_workspace',None,'MemberPortfolioWorkspace','親帶授權、資料時點、專屬決策與採納證據',member_workspace_roles,'customer',
+@@ -57,6 +57,20 @@ op('M02','get','/member-portfolio-workspaces/{contract_id}','get_member_portfoli
+ op('M02','post','/member-portfolio-workspaces/{contract_id}/authorization','set_member_portfolio_authorization','MemberPortfolioAuthorizationRequest','MemberPortfolioCommandReceipt','會員更新專屬投組用途授權或撤回','member','customer',cas=True,event='member_portfolio.changed')
+ op('M02','post','/member-portfolio-workspaces/{contract_id}/portfolio','bind_member_portfolio_source','MemberPortfolioSourceRequest','MemberPortfolioCommandReceipt','主管關聯已驗證的會員資料來源、Agent 與指定顧問','member_portfolio_supervisor',cas=True,event='member_portfolio.changed')
+ op('M02','post','/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/adoption-reports','report_member_portfolio_adoption','MemberPortfolioAdoptionRequest','MemberPortfolioCommandReceipt','會員向本人已發布的專屬決策回報採納與自述執行','member','customer',cas=True,event='member_portfolio.changed')
++op('M02','post','/member-portfolio-workspaces/{contract_id}/privacy-requests','request_member_privacy_deletion','MemberPrivacyDeletionRequest','MemberPortfolioCommandReceipt','會員提出明確刪除歷史資料權利請求','member','customer',cas=True,event='member_portfolio.changed')
++op('M02','get','/member-portfolio-workspaces/{contract_id}/reference-requests','list_member_external_reference_requests',None,'MemberReferenceRequestList','查詢專屬外部參照申請歷程',member_workspace_roles,'customer',etag=False)
++op('M02','post','/member-portfolio-workspaces/{contract_id}/reference-requests','request_member_external_reference','MemberReferenceCreateRequest','MemberPortfolioCommandReceipt','主管申請唯一專屬外部參照','member_portfolio_supervisor',cas=True,event='member_portfolio.changed')
++op('M02','post','/member-portfolio-workspaces/{contract_id}/reference-requests/{request_id}/reconcile','reconcile_member_external_reference','MemberReferenceReconcileRequest','MemberPortfolioCommandReceipt','主管查原外部參照建立請求','member_portfolio_supervisor',cas=True,event='member_portfolio.changed')
++op('M02','get','/member-portfolio-workspaces/{contract_id}/data-requests','list_member_data_requests',None,'MemberDataRequestList','查詢資料更新請求歷程','member,member_portfolio_advisor,member_portfolio_supervisor','customer',etag=False)
++op('M02','post','/member-portfolio-workspaces/{contract_id}/data-requests','request_member_data_update','MemberDataUpdateRequest','MemberPortfolioCommandReceipt','顧問或主管請求會員更新資料','member_portfolio_advisor,member_portfolio_supervisor',cas=True,event='member_portfolio.changed')
++op('M02','post','/member-portfolio-workspaces/{contract_id}/data-requests/{request_id}/supplement','supplement_member_data_update','MemberDataUpdateSupplement','MemberPortfolioCommandReceipt','會員補件資料更新請求','member','customer',cas=True,event='member_portfolio.changed')
++op('M02','post','/member-portfolio-workspaces/{contract_id}/data-requests/{request_id}/resolve','resolve_member_data_update','MemberDataUpdateResolve','MemberPortfolioCommandReceipt','顧問或主管結案資料更新請求','member_portfolio_advisor,member_portfolio_supervisor',cas=True,event='member_portfolio.changed')
++op('M02','get','/member-portfolio-workspaces/{contract_id}/discrepancies','list_member_execution_discrepancies',None,'MemberDiscrepancyList','查詢實績差異回報歷程','member,member_portfolio_advisor,member_portfolio_supervisor','customer',etag=False)
++op('M02','post','/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/discrepancies','report_member_execution_discrepancy','MemberDiscrepancyRequest','MemberPortfolioCommandReceipt','顧問或主管提出執行與成本資料差異','member_portfolio_advisor,member_portfolio_supervisor',cas=True,event='member_portfolio.changed')
++op('M02','post','/member-portfolio-workspaces/{contract_id}/discrepancies/{discrepancy_id}/resolve','resolve_member_execution_discrepancy','MemberDiscrepancyResolve','MemberPortfolioCommandReceipt','主管核定差異結案','member_portfolio_supervisor',cas=True,event='member_portfolio.changed')
++op('M02','get','/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/execution-outcome','get_member_portfolio_execution_outcome',None,'MemberExecutionOutcomeView','查詢會員自述與可信成交結果（區分 service 與商業分析用途）','member,member_portfolio_advisor,member_portfolio_supervisor','customer',etag=False,
++   extra_params=[{'name':'purpose','in':'query','required':False,'schema':{'type':'string','enum':['service','internal_business_analysis'],'default':'service'}}])
++op('M02','get','/member-portfolio-remaining-reviews','list_member_portfolio_remaining_reviews',None,'MemberRemainingReviewList','契約營運查看撤回／拒絕後的剩餘服務評估待辦','contract_operator,contract_supervisor',etag=False)
+ # M03
+ op('M03','post','/applications/{application_id}/kyc-submissions','create_kyc_submission','KycDraftRequest','KycSubmission','簽署後建立線上 KYC 資料草稿','kyc_reviewer','customer',201,True)
+ op('M03','post','/kyc-submissions/{submission_id}/document-uploads','request_kyc_upload','DocumentUploadRequest','UploadTicket','取得隔離區上傳票證與檔案掃描狀態','kyc_reviewer','customer',201,True)
+@@ -364,22 +378,42 @@ resource('EntitlementDecision',{'contract_id':U,'decision':enum('grant','keep','
+ add('GateSnapshot',{'gate':enum('customer_signature','company_acceptance','contract_effective','kyc','suitability','business_clearance','payment','service_period','credential','review','signature'),'result':enum('pass','pending','fail','expired'),'record_id':U,'record_version':POS,'evaluated_at':T})
+ add('SuspensionRequest',{'reason_code':string(maxlen=80),'evidence_ref':U,'until':nullable(T),'customer_notice_template_version':string(maxlen=80)},['reason_code','evidence_ref'])
+ # UX4-MEMBER
+-MEMBER_PURPOSES=enum('member_portfolio_analysis','member_execution_reporting')
++MEMBER_PURPOSES=enum('member_portfolio_analysis','member_execution_reporting','internal_business_analysis')
+ MEMBER_SUMMARY={'contract_id':U,'customer_id':U,'member_portfolio_ref':nullable(U),'version':POS,
+-                'status':enum('service_inactive','authorization_required','source_required','source_stale','active')}
+-add('MemberPortfolioAuthorizationRequest',{'scopes':arr(MEMBER_PURPOSES,0,2),'policy_version':string(maxlen=80),'policy_sha256':SHA})
++                'status':enum('service_inactive','authorization_required','source_required','mapping_pending','reference_confirmed','source_conflict','source_stale','active')}
++add('MemberPortfolioAuthorizationRequest',{'scopes':arr(MEMBER_PURPOSES,0,3),'policy_version':string(maxlen=80),'policy_sha256':SHA})
+ S['MemberPortfolioAuthorizationRequest']['properties']['scopes']['uniqueItems']=True
+-add('MemberPortfolioSourceRequest',{'source_snapshot_id':U,'advisor_id':U})
++add('MemberPortfolioSourceRequest',{'source_snapshot_id':U,'advisor_id':U,'conflict_resolution_reason':nullable(string(maxlen=500))},['source_snapshot_id','advisor_id'])
+ add('MemberPortfolioAdoptionRequest',{'adoption':enum('adopted','not_adopted'),'executed_at':nullable({'type':'string','format':'date-time'})},['adoption'])
+ add('MemberPortfolioCommandReceipt',{'contract_id':U,'version':POS,'adoption_report_id':nullable(U)})
+-add('MemberPortfolioAuthorization',{'id':U,'version':POS,'scopes':arr(MEMBER_PURPOSES,0,2),'analysis_grant_id':nullable(U),'member_id':U,'profile_version':nullable(POS),'policy_version':string(maxlen=80),'policy_sha256':SHA,'recorded_at':T})
+-add('MemberPortfolioReference',{'member_portfolio_ref':U,'advisor_id':U,'authorization_id':U,'profile_version':POS,'agent_ref':string(maxlen=160),'source_snapshot_id':U,'source_ref':string(maxlen=256),'source_kind':enum('member_self_report','authorized_member_snapshot'),'source_as_of':T,'source_received_at':T,'source_valid_until':T,'source_sha256':SHA,'investment_condition_ref':string(maxlen=256),'bound_at':T})
+-add('MemberPortfolioDecision',{'decision_id':U,'decided_at':T,'research_kind':nullable(enum('shared','supplemental')),'report_version_id':nullable(U),'publication_id':nullable(U),'adoption_status':enum('unknown','adopted','not_adopted'),'execution_status':enum('unknown','member_reported')})
++add('MemberPortfolioAuthorization',{'id':U,'version':POS,'scopes':arr(MEMBER_PURPOSES,0,3),'analysis_grant_id':nullable(U),'member_id':U,'profile_version':nullable(POS),'policy_version':string(maxlen=80),'policy_sha256':SHA,'recorded_at':T})
++add('MemberPortfolioReference',{'member_portfolio_ref':U,'advisor_id':U,'authorization_id':U,'profile_version':POS,'agent_ref':string(maxlen=160),'source_snapshot_id':U,'source_ref':string(maxlen=256),'source_kind':enum('member_self_report','authorized_member_snapshot'),'source_as_of':T,'source_received_at':T,'source_valid_until':T,'source_sha256':SHA,'investment_condition_ref':string(maxlen=256),'holdings_digest':nullable(string(maxlen=128)),'bound_at':T},['member_portfolio_ref','advisor_id','authorization_id','profile_version','agent_ref','source_snapshot_id','source_ref','source_kind','source_as_of','source_received_at','source_valid_until','source_sha256','investment_condition_ref','bound_at'])
++add('MemberPortfolioDecision',{'decision_id':U,'decided_at':T,'research_kind':nullable(enum('shared','supplemental')),'report_version_id':nullable(U),'publication_id':nullable(U),'adoption_status':enum('unknown','adopted','not_adopted'),'execution_status':enum('unknown','member_reported'),'delivery_id':nullable(U),'delivery_state':nullable(string(maxlen=40)),'accepted_at':nullable(T),'delivered_at':nullable(T),'read_at':nullable(T)},['decision_id','decided_at','research_kind','report_version_id','publication_id','adoption_status','execution_status'])
+ add('MemberExecutionEvidence',{'id':U,'source':enum('member_self_report'),'executed_at':T})
+ add('MemberAdoptionReport',{'id':U,'decision_id':U,'publication_id':U,'adoption':enum('adopted','not_adopted'),'execution_evidence':nullable(ref('MemberExecutionEvidence')),'report_version_id':U,'research_kind':enum('shared','supplemental'),'authorization_id':U,'authorization_version':POS,'member_id':U,'recorded_at':T})
++add('MemberReferenceRequestItem',{'id':U,'contract_id':nullable(U),'customer_id':nullable(U),'advisor_id':nullable(U),'authorization_id':nullable(U),'profile_version':nullable(POS),'requested_by':nullable(U),'status':enum('pending_unknown','confirmed','not_found','mismatch'),'agent_ref':nullable(string(maxlen=160)),'provider_ref':nullable(string(maxlen=160)),'requested_at':T,'resolved_at':nullable(T),'last_checked_at':nullable(T)},['id','status','requested_at','resolved_at'])
++add('MemberReferenceRequestList',{'contract_id':U,'items':{'type':'array','items':ref('MemberReferenceRequestItem')}})
++add('MemberReferenceCreateRequest',{'advisor_id':U})
++add('MemberReferenceReconcileRequest',{'request_id':nullable(U)},[])
++add('MemberSourceConflict',{'detected_at':T,'source_as_of':T,'source_snapshot_ids':{'type':'array','items':U},'resolved_at':nullable(T),'resolved_by':nullable(U),'resolved_by_snapshot_id':nullable(U),'resolution_reason':nullable(string(maxlen=500))},['detected_at','source_as_of','source_snapshot_ids','resolved_at'])
++add('MemberFreshSourceNotice',{'source_kind':enum('member_self_report','authorized_member_snapshot'),'observed_at':T,'valid_until':T,'usable':{'type':'boolean','enum':[False]},'reason':string(maxlen=80)})
++add('MemberDataRequestItem',{'id':U,'contract_id':U,'customer_id':U,'reason':string(maxlen=500),'source_snapshot_id':nullable(U),'requested_by':U,'requested_at':T,'status':enum('requested','supplemented','resolved'),'supplement_note':nullable(string(maxlen=500)),'supplemented_snapshot_id':nullable(U),'supplemented_by':nullable(U),'supplemented_at':nullable(T),'resolution_note':nullable(string(maxlen=500)),'resolved_source_snapshot_id':nullable(U),'resolved_by':nullable(U),'resolved_at':nullable(T)},['id','contract_id','customer_id','reason','requested_by','requested_at','status'])
++add('MemberDataRequestList',{'contract_id':U,'items':{'type':'array','items':ref('MemberDataRequestItem')}})
++add('MemberDataUpdateRequest',{'reason':string(maxlen=500),'source_snapshot_id':nullable(U)},['reason'])
++add('MemberDataUpdateSupplement',{'note':string(maxlen=500),'source_snapshot_id':nullable(U)},['note'])
++add('MemberDataUpdateResolve',{'resolution_note':string(maxlen=500),'resolved_source_snapshot_id':nullable(U)},['resolution_note'])
++add('MemberDiscrepancyItem',{'id':U,'contract_id':U,'decision_id':U,'reason':string(maxlen=500),'evidence_ref':nullable(string(maxlen=256)),'evidence_version':nullable(POS),'reported_by':U,'reported_at':T,'status':enum('open','resolved_corrected','resolved_no_change'),'resolution_note':nullable(string(maxlen=500)),'corrected_evidence_version':nullable(POS),'resolved_by':nullable(U),'resolved_at':nullable(T)},['id','contract_id','decision_id','reason','reported_by','reported_at','status'])
++add('MemberDiscrepancyList',{'contract_id':U,'items':{'type':'array','items':ref('MemberDiscrepancyItem')}})
++add('MemberDiscrepancyRequest',{'reason':string(maxlen=500),'evidence_ref':nullable(string(maxlen=256)),'evidence_version':nullable(POS)},['reason'])
++add('MemberDiscrepancyResolve',{'resolution':enum('resolved_corrected','resolved_no_change'),'resolution_note':string(maxlen=500),'corrected_evidence_version':nullable(POS)},['resolution','resolution_note'])
++add('MemberPrivacyDeletionRequest',{'kind':enum('delete'),'reason':string(maxlen=500)})
++add('MemberBenchmarkReference',{'kind':enum('model','pool'),'reference_id':string(maxlen=120),'label':string(maxlen=160),'period_start':nullable(T),'period_end':nullable(T),'return_bps':nullable({'type':'integer'}),'policy_status':enum('TBD','approved')})
++add('MemberExecutionOutcomeView',{'decision_id':U,'purpose':enum('service','internal_business_analysis'),'unavailable':nullable(enum('no_provider','no_source','access_denied','provider_unavailable','invalid_source')),'adoption_status':enum('unknown','adopted','not_adopted'),'execution_status':enum('unknown','member_reported'),'report_id':nullable(U),'reported_at':nullable(T),'reported_execution_at':nullable(T),'verified_execution':nullable(B),'source_kind':nullable(string(maxlen=80)),'observed_at':nullable(T),'period_start':nullable(T),'period_end':nullable(T),'currency':nullable(enum('TWD')),'method':nullable(string(maxlen=80)),'gaps':{'type':'array','items':string(maxlen=40)},'net_profit_minor':nullable({'type':'integer'}),'change_minor':nullable({'type':'integer'}),'version':nullable(POS),'previous_version':nullable(POS),'correction_reason':nullable(enum('fill_cancelled','valuation_adjusted','other')),'evidence_ref':nullable(SHA),'member_return_bps':nullable({'type':'integer'}),'return_method_status':nullable(enum('TBD','approved')),'model_reference':nullable(ref('MemberBenchmarkReference')),'pool_reference':nullable(ref('MemberBenchmarkReference')),'original_version':nullable(POS),'original_net_profit_minor':nullable({'type':'integer'}),'original_currency':nullable(enum('TWD')),'original_period_start':nullable(T),'original_period_end':nullable(T),'previous_net_profit_minor':nullable({'type':'integer'}),'previous_currency':nullable(enum('TWD')),'previous_period_start':nullable(T),'previous_period_end':nullable(T)})
++add('MemberRemainingReviewItem',{'contract_id':U,'customer_id':nullable(U),'authorization_version':{'type':'integer','minimum':0},'recorded_at':T,'reason':string(maxlen=80),'removed_scopes':{'type':'array','items':string(maxlen=80)},'remaining_scopes':{'type':'array','items':string(maxlen=80)},'privacy_kind':nullable(enum('stop_use','delete')),'enforced_at':nullable(T),'privacy_handoff_id':nullable(string(maxlen=120))},['contract_id','authorization_version','recorded_at','reason'])
++add('MemberRemainingReviewList',{'tenant_id':U,'items':{'type':'array','items':ref('MemberRemainingReviewItem')}})
+ add('MemberPortfolioWorkspaceSummary',MEMBER_SUMMARY)
+ add('MemberPortfolioWorkspaceList',{'items':arr(ref('MemberPortfolioWorkspaceSummary'),0,200),'next_cursor':nullable(U)})
+-add('MemberPortfolioWorkspace',{**MEMBER_SUMMARY,'policy_status':enum('TBD'),'policy_version':string(maxlen=80),'policy_sha256':SHA,'policy_text':string(maxlen=500),'authorization':nullable(ref('MemberPortfolioAuthorization')),'authorization_history':{'type':'array','items':ref('MemberPortfolioAuthorization')},'portfolio':nullable(ref('MemberPortfolioReference')),'source_history':{'type':'array','items':ref('MemberPortfolioReference')},'entitlement_id':nullable(U),'entitlement_valid_until':nullable(T),'decisions':{'type':'array','items':ref('MemberPortfolioDecision')},'adoption_reports':{'type':'array','items':ref('MemberAdoptionReport')},'allowed_actions':arr(enum('set_member_portfolio_authorization','bind_member_portfolio_source','report_member_portfolio_adoption'),0,3)})
++add('MemberPortfolioWorkspace',{**MEMBER_SUMMARY,'policy_status':enum('TBD','approved'),'policy_version':string(maxlen=80),'policy_sha256':SHA,'policy_text':string(maxlen=500),'authorization':nullable(ref('MemberPortfolioAuthorization')),'authorization_history':{'type':'array','items':ref('MemberPortfolioAuthorization')},'portfolio':nullable(ref('MemberPortfolioReference')),'source_history':{'type':'array','items':ref('MemberPortfolioReference')},'entitlement_id':nullable(U),'entitlement_valid_until':nullable(T),'decisions':{'type':'array','items':ref('MemberPortfolioDecision')},'adoption_reports':{'type':'array','items':ref('MemberAdoptionReport')},'allowed_actions':arr(enum('set_member_portfolio_authorization','bind_member_portfolio_source','report_member_portfolio_adoption','request_member_external_reference','reconcile_member_external_reference','request_member_data_update','report_member_execution_discrepancy'),0,7),'reference_requests':{'type':'array','items':ref('MemberReferenceRequestItem')},'source_conflict':nullable(ref('MemberSourceConflict')),'fresh_source_notice':nullable(ref('MemberFreshSourceNotice')),'data_requests':{'type':'array','items':ref('MemberDataRequestItem')},'discrepancies':{'type':'array','items':ref('MemberDiscrepancyItem')}},['contract_id','customer_id','member_portfolio_ref','version','status','policy_status','policy_version','policy_sha256','policy_text','authorization','authorization_history','portfolio','source_history','entitlement_id','entitlement_valid_until','decisions','adoption_reports','allowed_actions'])
+ # M03
+ add('KycDraftRequest',{'form_version':string(maxlen=80),'customer_signature_id':U})
+ add('QuestionAnswer',{'question_id':string(maxlen=80),'answer_type':enum('text','choice','multi_choice','number','boolean','date'),'text_value':nullable(string(maxlen=2000)),'choice_codes':arr(string(maxlen=80),0,30),'number_value':nullable(DEC),'boolean_value':nullable(B),'date_value':nullable(D)},['question_id','answer_type'])
+@@ -983,7 +1017,7 @@ add('SubscriptionWorkPage',{'items':arr(ref('SubscriptionWorkItem'),0,200),
+ op('M02','get','/member-portfolio-workspaces/withdrawable-authorizations','list_member_portfolio_withdrawable_authorizations',None,'MemberWithdrawableAuthorizations','列出本人仍可撤回的資料授權版本','member','customer',etag=False,
+    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}],
+    description='僅回傳經驗證本人、同租戶、同一契約與原授權身分有效的撤回引用。撤回仍沿用原授權命令、版本檢核及冪等性，不受服務展示或權益狀態控制。')
+-add('MemberWithdrawableAuthorization',{'contract_id':U,'version':POS,'authorization_version':POS,'scopes':arr(enum('member_portfolio_analysis','member_execution_reporting'),1,2)})
++add('MemberWithdrawableAuthorization',{'contract_id':U,'version':POS,'authorization_version':POS,'scopes':arr(MEMBER_PURPOSES,1,3)})
+ add('MemberWithdrawableAuthorizations',{'items':arr(ref('MemberWithdrawableAuthorization'),0,200),'next_cursor':nullable(U),'policy_version':string(maxlen=80),'policy_sha256':SHA})
+ # UX4-AUDIT extends M14 evidence authority with a separately scoped audit plan.
+ audit_roles = 'internal_auditor'
+diff --git a/api/openapi.yaml b/api/openapi.yaml
+index c6bc1751..0ba2706f 100644
+--- a/api/openapi.yaml
++++ b/api/openapi.yaml
+@@ -2323,6 +2323,8 @@ paths:
+       - member
+       - member_portfolio_advisor
+       - member_portfolio_supervisor
++      - contract_operator
++      - contract_supervisor
+       x-resource-ownership: self_or_authorized_staff
+       x-audit-action: m02.list_member_portfolio_workspaces
+       x-idempotency-required: false
+@@ -2377,6 +2379,8 @@ paths:
+       - member
+       - member_portfolio_advisor
+       - member_portfolio_supervisor
++      - contract_operator
++      - contract_supervisor
+       x-resource-ownership: self_or_authorized_staff
+       x-audit-action: m02.get_member_portfolio_workspace
+       x-idempotency-required: false
+@@ -2614,32 +2618,31 @@ paths:
+           application/json:
+             schema:
+               $ref: '#/components/schemas/MemberPortfolioAdoptionRequest'
+-  /applications/{application_id}/kyc-submissions:
++  /member-portfolio-workspaces/{contract_id}/privacy-requests:
+     post:
+-      operationId: create_kyc_submission
+-      summary: 簽署後建立線上 KYC 資料草稿
++      operationId: request_member_privacy_deletion
++      summary: 會員提出明確刪除歷史資料權利請求
+       tags:
+-      - M03
++      - M02
+       security:
+       - customerBearer: []
+-      - staffBearer: []
+       parameters:
+       - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: application_id
++        name: contract_id
+         required: true
+         schema: *id001
+       - $ref: '#/components/parameters/IdempotencyKey'
+       - $ref: '#/components/parameters/IfMatch'
+-      x-module: M03
++      x-module: M02
+       x-allowed-roles:
+-      - kyc_reviewer
+-      x-resource-ownership: self_or_authorized_staff
+-      x-audit-action: m03.create_kyc_submission
++      - member
++      x-resource-ownership: self
++      x-audit-action: m02.request_member_privacy_deletion
+       x-idempotency-required: true
+       description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+       responses:
+-        '201':
++        '200':
+           description: 成功
+           headers:
+             X-Correlation-Id:
+@@ -2653,7 +2656,7 @@ paths:
+           content:
+             application/json:
+               schema:
+-                $ref: '#/components/schemas/KycSubmission'
++                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
+         '400':
+           $ref: '#/components/responses/Error400'
+         '401':
+@@ -2679,47 +2682,43 @@ paths:
+         content:
+           application/json:
+             schema:
+-              $ref: '#/components/schemas/KycDraftRequest'
+-  /kyc-submissions/{submission_id}/document-uploads:
+-    post:
+-      operationId: request_kyc_upload
+-      summary: 取得隔離區上傳票證與檔案掃描狀態
++              $ref: '#/components/schemas/MemberPrivacyDeletionRequest'
++  /member-portfolio-workspaces/{contract_id}/reference-requests:
++    get:
++      operationId: list_member_external_reference_requests
++      summary: 查詢專屬外部參照申請歷程
+       tags:
+-      - M03
++      - M02
+       security:
+       - customerBearer: []
+       - staffBearer: []
+       parameters:
+       - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: submission_id
++        name: contract_id
+         required: true
+         schema: *id001
+-      - $ref: '#/components/parameters/IdempotencyKey'
+-      - $ref: '#/components/parameters/IfMatch'
+-      x-module: M03
++      x-module: M02
+       x-allowed-roles:
+-      - kyc_reviewer
++      - member
++      - member_portfolio_advisor
++      - member_portfolio_supervisor
++      - contract_operator
++      - contract_supervisor
+       x-resource-ownership: self_or_authorized_staff
+-      x-audit-action: m03.request_kyc_upload
+-      x-idempotency-required: true
+-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      x-audit-action: m02.list_member_external_reference_requests
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+       responses:
+-        '201':
++        '200':
+           description: 成功
+           headers:
+             X-Correlation-Id:
+               schema: *id001
+-            ETag:
+-              schema:
+-                type: string
+-                pattern: ^"[1-9][0-9]*"$
+-            Idempotency-Replayed:
+-              schema: *id002
+           content:
+             application/json:
+               schema:
+-                $ref: '#/components/schemas/UploadTicket'
++                $ref: '#/components/schemas/MemberReferenceRequestList'
+         '400':
+           $ref: '#/components/responses/Error400'
+         '401':
+@@ -2740,39 +2739,31 @@ paths:
+           $ref: '#/components/responses/Error429'
+         '503':
+           $ref: '#/components/responses/Error503'
+-      requestBody:
+-        required: true
+-        content:
+-          application/json:
+-            schema:
+-              $ref: '#/components/schemas/DocumentUploadRequest'
+-  /kyc-submissions/{submission_id}/submit:
+     post:
+-      operationId: submit_kyc
+-      summary: 提交問卷原始回答與證明文件
++      operationId: request_member_external_reference
++      summary: 主管申請唯一專屬外部參照
+       tags:
+-      - M03
++      - M02
+       security:
+-      - customerBearer: []
+       - staffBearer: []
+       parameters:
+       - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: submission_id
++        name: contract_id
+         required: true
+         schema: *id001
+       - $ref: '#/components/parameters/IdempotencyKey'
+       - $ref: '#/components/parameters/IfMatch'
+-      x-module: M03
++      x-module: M02
+       x-allowed-roles:
+-      - kyc_reviewer
+-      x-resource-ownership: self_or_authorized_staff
+-      x-audit-action: m03.submit_kyc
++      - member_portfolio_supervisor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m02.request_member_external_reference
+       x-idempotency-required: true
+       description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+       responses:
+-        '202':
+-          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
++        '200':
++          description: 成功
+           headers:
+             X-Correlation-Id:
+               schema: *id001
+@@ -2785,7 +2776,7 @@ paths:
+           content:
+             application/json:
+               schema:
+-                $ref: '#/components/schemas/KycSubmission'
++                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
+         '400':
+           $ref: '#/components/responses/Error400'
+         '401':
+@@ -2811,28 +2802,34 @@ paths:
+         content:
+           application/json:
+             schema:
+-              $ref: '#/components/schemas/KycSubmitRequest'
+-  /kyc-submissions/{submission_id}:
+-    get:
+-      operationId: get_kyc_submission
+-      summary: 依受限權限取得 KYC 案件
++              $ref: '#/components/schemas/MemberReferenceCreateRequest'
++  /member-portfolio-workspaces/{contract_id}/reference-requests/{request_id}/reconcile:
++    post:
++      operationId: reconcile_member_external_reference
++      summary: 主管查原外部參照建立請求
+       tags:
+-      - M03
++      - M02
+       security:
+       - staffBearer: []
+       parameters:
+       - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: submission_id
++        name: contract_id
+         required: true
+         schema: *id001
+-      x-module: M03
++      - in: path
++        name: request_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M02
+       x-allowed-roles:
+-      - kyc_reviewer
++      - member_portfolio_supervisor
+       x-resource-ownership: tenant_and_scope
+-      x-audit-action: m03.get_kyc_submission
+-      x-idempotency-required: false
+-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      x-audit-action: m02.reconcile_member_external_reference
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+       responses:
+         '200':
+           description: 成功
+@@ -2843,10 +2840,12 @@ paths:
+               schema:
+                 type: string
+                 pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
+           content:
+             application/json:
+               schema:
+-                $ref: '#/components/schemas/KycSubmission'
++                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
+         '400':
+           $ref: '#/components/responses/Error400'
+         '401':
+@@ -2867,45 +2866,46 @@ paths:
+           $ref: '#/components/responses/Error429'
+         '503':
+           $ref: '#/components/responses/Error503'
+-  /kyc-submissions/{submission_id}/decision:
+-    post:
+-      operationId: decide_kyc
+-      summary: 完成核驗或要求補件
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/MemberReferenceReconcileRequest'
++  /member-portfolio-workspaces/{contract_id}/data-requests:
++    get:
++      operationId: list_member_data_requests
++      summary: 查詢資料更新請求歷程
+       tags:
+-      - M03
++      - M02
+       security:
++      - customerBearer: []
+       - staffBearer: []
+       parameters:
+       - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: submission_id
++        name: contract_id
+         required: true
+         schema: *id001
+-      - $ref: '#/components/parameters/IdempotencyKey'
+-      - $ref: '#/components/parameters/IfMatch'
+-      x-module: M03
++      x-module: M02
+       x-allowed-roles:
+-      - kyc_reviewer
+-      x-resource-ownership: tenant_and_scope
+-      x-audit-action: m03.decide_kyc
+-      x-idempotency-required: true
+-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      - member
++      - member_portfolio_advisor
++      - member_portfolio_supervisor
++      x-resource-ownership: self_or_authorized_staff
++      x-audit-action: m02.list_member_data_requests
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+       responses:
+         '200':
+           description: 成功
+           headers:
+             X-Correlation-Id:
+               schema: *id001
+-            ETag:
+-              schema:
+-                type: string
+-                pattern: ^"[1-9][0-9]*"$
+-            Idempotency-Replayed:
+-              schema: *id002
+           content:
+             application/json:
+               schema:
+-                $ref: '#/components/schemas/KycSubmission'
++                $ref: '#/components/schemas/MemberDataRequestList'
+         '400':
+           $ref: '#/components/responses/Error400'
+         '401':
+@@ -2926,37 +2926,31 @@ paths:
+           $ref: '#/components/responses/Error429'
+         '503':
+           $ref: '#/components/responses/Error503'
+-      requestBody:
+-        required: true
+-        content:
+-          application/json:
+-            schema:
+-              $ref: '#/components/schemas/KycDecisionRequest'
+-  /applications/{application_id}/suitability-assessments:
+     post:
+-      operationId: assess_suitability
+-      summary: 適合度評估使用固定問卷與規則版本
++      operationId: request_member_data_update
++      summary: 顧問或主管請求會員更新資料
+       tags:
+-      - M03
++      - M02
+       security:
+       - staffBearer: []
+       parameters:
+       - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: application_id
++        name: contract_id
+         required: true
+         schema: *id001
+       - $ref: '#/components/parameters/IdempotencyKey'
+       - $ref: '#/components/parameters/IfMatch'
+-      x-module: M03
++      x-module: M02
+       x-allowed-roles:
+-      - suitability_reviewer
++      - member_portfolio_advisor
++      - member_portfolio_supervisor
+       x-resource-ownership: tenant_and_scope
+-      x-audit-action: m03.assess_suitability
++      x-audit-action: m02.request_member_data_update
+       x-idempotency-required: true
+       description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+       responses:
+-        '201':
++        '200':
+           description: 成功
+           headers:
+             X-Correlation-Id:
+@@ -2970,7 +2964,7 @@ paths:
+           content:
+             application/json:
+               schema:
+-                $ref: '#/components/schemas/SuitabilityAssessment'
++                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
+         '400':
+           $ref: '#/components/responses/Error400'
+         '401':
+@@ -2996,82 +2990,36 @@ paths:
+         content:
+           application/json:
+             schema:
+-              $ref: '#/components/schemas/SuitabilityRequest'
+-    get:
+-      operationId: list_suitability_assessments
+-      summary: 依申請列出適合度評估歷史
++              $ref: '#/components/schemas/MemberDataUpdateRequest'
++  /member-portfolio-workspaces/{contract_id}/data-requests/{request_id}/supplement:
++    post:
++      operationId: supplement_member_data_update
++      summary: 會員補件資料更新請求
+       tags:
+-      - M03
++      - M02
+       security:
+-      - staffBearer: []
++      - customerBearer: []
+       parameters:
+       - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: application_id
++        name: contract_id
+         required: true
+         schema: *id001
+-      x-module: M03
+-      x-allowed-roles:
+-      - suitability_reviewer
+-      x-resource-ownership: tenant_and_scope
+-      x-audit-action: m03.list_suitability_assessments
+-      x-idempotency-required: false
+-      description: 僅回傳已驗證 tenant 內的不可變評估歷史；輸出採既有資料分級投影，不包含原問卷、規則計算細節或人工例外證據。
+-      responses:
+-        '200':
+-          description: 成功
+-          headers:
+-            X-Correlation-Id:
+-              schema: *id001
+-          content:
+-            application/json:
+-              schema:
+-                $ref: '#/components/schemas/SuitabilityAssessmentList'
+-        '400':
+-          $ref: '#/components/responses/Error400'
+-        '401':
+-          $ref: '#/components/responses/Error401'
+-        '403':
+-          $ref: '#/components/responses/Error403'
+-        '404':
+-          $ref: '#/components/responses/Error404'
+-        '409':
+-          $ref: '#/components/responses/Error409'
+-        '412':
+-          $ref: '#/components/responses/Error412'
+-        '422':
+-          $ref: '#/components/responses/Error422'
+-        '428':
+-          $ref: '#/components/responses/Error428'
+-        '429':
+-          $ref: '#/components/responses/Error429'
+-        '503':
+-          $ref: '#/components/responses/Error503'
+-  /customers/{customer_id}/due-diligence-refreshes:
+-    post:
+-      operationId: request_due_diligence_refresh
+-      summary: 依到期或風險事件建立重評案件
+-      tags:
+-      - M03
+-      security:
+-      - staffBearer: []
+-      parameters:
+-      - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: customer_id
++        name: request_id
+         required: true
+         schema: *id001
+       - $ref: '#/components/parameters/IdempotencyKey'
+       - $ref: '#/components/parameters/IfMatch'
+-      x-module: M03
++      x-module: M02
+       x-allowed-roles:
+-      - kyc_reviewer
+-      x-resource-ownership: tenant_and_scope
+-      x-audit-action: m03.request_due_diligence_refresh
++      - member
++      x-resource-ownership: self
++      x-audit-action: m02.supplement_member_data_update
+       x-idempotency-required: true
+       description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+       responses:
+-        '201':
++        '200':
+           description: 成功
+           headers:
+             X-Correlation-Id:
+@@ -3085,7 +3033,7 @@ paths:
+           content:
+             application/json:
+               schema:
+-                $ref: '#/components/schemas/KycSubmission'
++                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
+         '400':
+           $ref: '#/components/responses/Error400'
+         '401':
+@@ -3111,33 +3059,37 @@ paths:
+         content:
+           application/json:
+             schema:
+-              $ref: '#/components/schemas/RefreshRequest'
+-  /applications/{application_id}/aml-declarations:
++              $ref: '#/components/schemas/MemberDataUpdateSupplement'
++  /member-portfolio-workspaces/{contract_id}/data-requests/{request_id}/resolve:
+     post:
+-      operationId: submit_aml_declaration
+-      summary: 客戶線上聲明與證明資料，並非 AML 放行
++      operationId: resolve_member_data_update
++      summary: 顧問或主管結案資料更新請求
+       tags:
+-      - M04
++      - M02
+       security:
+-      - customerBearer: []
+       - staffBearer: []
+       parameters:
+       - $ref: '#/components/parameters/CorrelationId'
+       - in: path
+-        name: application_id
++        name: contract_id
++        required: true
++        schema: *id001
++      - in: path
++        name: request_id
+         required: true
+         schema: *id001
+       - $ref: '#/components/parameters/IdempotencyKey'
+       - $ref: '#/components/parameters/IfMatch'
+-      x-module: M04
++      x-module: M02
+       x-allowed-roles:
+-      - aml_officer
+-      x-resource-ownership: self_or_authorized_staff
+-      x-audit-action: m04.submit_aml_declaration
++      - member_portfolio_advisor
++      - member_portfolio_supervisor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m02.resolve_member_data_update
+       x-idempotency-required: true
+       description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+       responses:
+-        '201':
++        '200':
+           description: 成功
+           headers:
+             X-Correlation-Id:
+@@ -3151,7 +3103,879 @@ paths:
+           content:
+             application/json:
+               schema:
+-                $ref: '#/components/schemas/AmlDeclarationReceipt'
++                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/MemberDataUpdateResolve'
++  /member-portfolio-workspaces/{contract_id}/discrepancies:
++    get:
++      operationId: list_member_execution_discrepancies
++      summary: 查詢實績差異回報歷程
++      tags:
++      - M02
++      security:
++      - customerBearer: []
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: contract_id
++        required: true
++        schema: *id001
++      x-module: M02
++      x-allowed-roles:
++      - member
++      - member_portfolio_advisor
++      - member_portfolio_supervisor
++      x-resource-ownership: self_or_authorized_staff
++      x-audit-action: m02.list_member_execution_discrepancies
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/MemberDiscrepancyList'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++  /member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/discrepancies:
++    post:
++      operationId: report_member_execution_discrepancy
++      summary: 顧問或主管提出執行與成本資料差異
++      tags:
++      - M02
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: contract_id
++        required: true
++        schema: *id001
++      - in: path
++        name: decision_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M02
++      x-allowed-roles:
++      - member_portfolio_advisor
++      - member_portfolio_supervisor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m02.report_member_execution_discrepancy
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/MemberDiscrepancyRequest'
++  /member-portfolio-workspaces/{contract_id}/discrepancies/{discrepancy_id}/resolve:
++    post:
++      operationId: resolve_member_execution_discrepancy
++      summary: 主管核定差異結案
++      tags:
++      - M02
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: contract_id
++        required: true
++        schema: *id001
++      - in: path
++        name: discrepancy_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M02
++      x-allowed-roles:
++      - member_portfolio_supervisor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m02.resolve_member_execution_discrepancy
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/MemberDiscrepancyResolve'
++  /member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/execution-outcome:
++    get:
++      operationId: get_member_portfolio_execution_outcome
++      summary: 查詢會員自述與可信成交結果（區分 service 與商業分析用途）
++      tags:
++      - M02
++      security:
++      - customerBearer: []
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: contract_id
++        required: true
++        schema: *id001
++      - in: path
++        name: decision_id
++        required: true
++        schema: *id001
++      - name: purpose
++        in: query
++        required: false
++        schema:
++          type: string
++          enum:
++          - service
++          - internal_business_analysis
++          default: service
++      x-module: M02
++      x-allowed-roles:
++      - member
++      - member_portfolio_advisor
++      - member_portfolio_supervisor
++      x-resource-ownership: self_or_authorized_staff
++      x-audit-action: m02.get_member_portfolio_execution_outcome
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/MemberExecutionOutcomeView'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++  /member-portfolio-remaining-reviews:
++    get:
++      operationId: list_member_portfolio_remaining_reviews
++      summary: 契約營運查看撤回／拒絕後的剩餘服務評估待辦
++      tags:
++      - M02
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      x-module: M02
++      x-allowed-roles:
++      - contract_operator
++      - contract_supervisor
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m02.list_member_portfolio_remaining_reviews
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/MemberRemainingReviewList'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++  /applications/{application_id}/kyc-submissions:
++    post:
++      operationId: create_kyc_submission
++      summary: 簽署後建立線上 KYC 資料草稿
++      tags:
++      - M03
++      security:
++      - customerBearer: []
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: application_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M03
++      x-allowed-roles:
++      - kyc_reviewer
++      x-resource-ownership: self_or_authorized_staff
++      x-audit-action: m03.create_kyc_submission
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '201':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/KycSubmission'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/KycDraftRequest'
++  /kyc-submissions/{submission_id}/document-uploads:
++    post:
++      operationId: request_kyc_upload
++      summary: 取得隔離區上傳票證與檔案掃描狀態
++      tags:
++      - M03
++      security:
++      - customerBearer: []
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: submission_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M03
++      x-allowed-roles:
++      - kyc_reviewer
++      x-resource-ownership: self_or_authorized_staff
++      x-audit-action: m03.request_kyc_upload
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '201':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/UploadTicket'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/DocumentUploadRequest'
++  /kyc-submissions/{submission_id}/submit:
++    post:
++      operationId: submit_kyc
++      summary: 提交問卷原始回答與證明文件
++      tags:
++      - M03
++      security:
++      - customerBearer: []
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: submission_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M03
++      x-allowed-roles:
++      - kyc_reviewer
++      x-resource-ownership: self_or_authorized_staff
++      x-audit-action: m03.submit_kyc
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '202':
++          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/KycSubmission'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/KycSubmitRequest'
++  /kyc-submissions/{submission_id}:
++    get:
++      operationId: get_kyc_submission
++      summary: 依受限權限取得 KYC 案件
++      tags:
++      - M03
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: submission_id
++        required: true
++        schema: *id001
++      x-module: M03
++      x-allowed-roles:
++      - kyc_reviewer
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m03.get_kyc_submission
++      x-idempotency-required: false
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/KycSubmission'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++  /kyc-submissions/{submission_id}/decision:
++    post:
++      operationId: decide_kyc
++      summary: 完成核驗或要求補件
++      tags:
++      - M03
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: submission_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M03
++      x-allowed-roles:
++      - kyc_reviewer
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m03.decide_kyc
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/KycSubmission'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/KycDecisionRequest'
++  /applications/{application_id}/suitability-assessments:
++    post:
++      operationId: assess_suitability
++      summary: 適合度評估使用固定問卷與規則版本
++      tags:
++      - M03
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: application_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M03
++      x-allowed-roles:
++      - suitability_reviewer
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m03.assess_suitability
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '201':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/SuitabilityAssessment'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/SuitabilityRequest'
++    get:
++      operationId: list_suitability_assessments
++      summary: 依申請列出適合度評估歷史
++      tags:
++      - M03
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: application_id
++        required: true
++        schema: *id001
++      x-module: M03
++      x-allowed-roles:
++      - suitability_reviewer
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m03.list_suitability_assessments
++      x-idempotency-required: false
++      description: 僅回傳已驗證 tenant 內的不可變評估歷史；輸出採既有資料分級投影，不包含原問卷、規則計算細節或人工例外證據。
++      responses:
++        '200':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/SuitabilityAssessmentList'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++  /customers/{customer_id}/due-diligence-refreshes:
++    post:
++      operationId: request_due_diligence_refresh
++      summary: 依到期或風險事件建立重評案件
++      tags:
++      - M03
++      security:
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: customer_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M03
++      x-allowed-roles:
++      - kyc_reviewer
++      x-resource-ownership: tenant_and_scope
++      x-audit-action: m03.request_due_diligence_refresh
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '201':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/KycSubmission'
++        '400':
++          $ref: '#/components/responses/Error400'
++        '401':
++          $ref: '#/components/responses/Error401'
++        '403':
++          $ref: '#/components/responses/Error403'
++        '404':
++          $ref: '#/components/responses/Error404'
++        '409':
++          $ref: '#/components/responses/Error409'
++        '412':
++          $ref: '#/components/responses/Error412'
++        '422':
++          $ref: '#/components/responses/Error422'
++        '428':
++          $ref: '#/components/responses/Error428'
++        '429':
++          $ref: '#/components/responses/Error429'
++        '503':
++          $ref: '#/components/responses/Error503'
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/RefreshRequest'
++  /applications/{application_id}/aml-declarations:
++    post:
++      operationId: submit_aml_declaration
++      summary: 客戶線上聲明與證明資料，並非 AML 放行
++      tags:
++      - M04
++      security:
++      - customerBearer: []
++      - staffBearer: []
++      parameters:
++      - $ref: '#/components/parameters/CorrelationId'
++      - in: path
++        name: application_id
++        required: true
++        schema: *id001
++      - $ref: '#/components/parameters/IdempotencyKey'
++      - $ref: '#/components/parameters/IfMatch'
++      x-module: M04
++      x-allowed-roles:
++      - aml_officer
++      x-resource-ownership: self_or_authorized_staff
++      x-audit-action: m04.submit_aml_declaration
++      x-idempotency-required: true
++      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
++      responses:
++        '201':
++          description: 成功
++          headers:
++            X-Correlation-Id:
++              schema: *id001
++            ETag:
++              schema:
++                type: string
++                pattern: ^"[1-9][0-9]*"$
++            Idempotency-Replayed:
++              schema: *id002
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/AmlDeclarationReceipt'
+         '400':
+           $ref: '#/components/responses/Error400'
+         '401':
+@@ -22807,230 +23631,766 @@ components:
+         decided_at: *id017
+       required:
+       - id
+-      - tenant_id
+-      - version
+-      - created_at
+-      - updated_at
+-      - allowed_actions
++      - tenant_id
++      - version
++      - created_at
++      - updated_at
++      - allowed_actions
++      - contract_id
++      - decision
++      - policy_version
++      - condition_snapshots
++      - entitlement_ids
++      - decided_at
++    GateSnapshot:
++      type: object
++      additionalProperties: false
++      properties:
++        gate:
++          type: string
++          enum:
++          - customer_signature
++          - company_acceptance
++          - contract_effective
++          - kyc
++          - suitability
++          - business_clearance
++          - payment
++          - service_period
++          - credential
++          - review
++          - signature
++        result:
++          type: string
++          enum:
++          - pass
++          - pending
++          - fail
++          - expired
++        record_id: *id001
++        record_version: *id018
++        evaluated_at: *id017
++        company_capability:
++          $ref: '#/components/schemas/CompanyCapabilityEvidence'
++      required:
++      - gate
++      - result
++      - record_id
++      - record_version
++      - evaluated_at
++    SuspensionRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        reason_code:
++          type: string
++          maxLength: 80
++        evidence_ref: *id001
++        until:
++          anyOf:
++          - *id017
++          - type: 'null'
++        customer_notice_template_version:
++          type: string
++          maxLength: 80
++      required:
++      - reason_code
++      - evidence_ref
++    MemberPortfolioAuthorizationRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        scopes:
++          type: array
++          items: &id034
++            type: string
++            enum:
++            - member_portfolio_analysis
++            - member_execution_reporting
++            - internal_business_analysis
++          minItems: 0
++          maxItems: 3
++          uniqueItems: true
++        policy_version:
++          type: string
++          maxLength: 80
++        policy_sha256: *id016
++      required:
++      - scopes
++      - policy_version
++      - policy_sha256
++    MemberPortfolioSourceRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        source_snapshot_id: *id001
++        advisor_id: *id001
++        conflict_resolution_reason:
++          anyOf:
++          - type: string
++            maxLength: 500
++          - type: 'null'
++      required:
++      - source_snapshot_id
++      - advisor_id
++    MemberPortfolioAdoptionRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        adoption:
++          type: string
++          enum:
++          - adopted
++          - not_adopted
++        executed_at:
++          anyOf:
++          - type: string
++            format: date-time
++          - type: 'null'
++      required:
++      - adoption
++    MemberPortfolioCommandReceipt:
++      type: object
++      additionalProperties: false
++      properties:
++        contract_id: *id001
++        version: *id018
++        adoption_report_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++      required:
++      - contract_id
++      - version
++      - adoption_report_id
++    MemberPortfolioAuthorization:
++      type: object
++      additionalProperties: false
++      properties:
++        id: *id001
++        version: *id018
++        scopes:
++          type: array
++          items: *id034
++          minItems: 0
++          maxItems: 3
++        analysis_grant_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        member_id: *id001
++        profile_version:
++          anyOf:
++          - *id018
++          - type: 'null'
++        policy_version:
++          type: string
++          maxLength: 80
++        policy_sha256: *id016
++        recorded_at: *id017
++      required:
++      - id
++      - version
++      - scopes
++      - analysis_grant_id
++      - member_id
++      - profile_version
++      - policy_version
++      - policy_sha256
++      - recorded_at
++    MemberPortfolioReference:
++      type: object
++      additionalProperties: false
++      properties:
++        member_portfolio_ref: *id001
++        advisor_id: *id001
++        authorization_id: *id001
++        profile_version: *id018
++        agent_ref:
++          type: string
++          maxLength: 160
++        source_snapshot_id: *id001
++        source_ref:
++          type: string
++          maxLength: 256
++        source_kind:
++          type: string
++          enum:
++          - member_self_report
++          - authorized_member_snapshot
++        source_as_of: *id017
++        source_received_at: *id017
++        source_valid_until: *id017
++        source_sha256: *id016
++        investment_condition_ref:
++          type: string
++          maxLength: 256
++        holdings_digest:
++          anyOf:
++          - type: string
++            maxLength: 128
++          - type: 'null'
++        bound_at: *id017
++      required:
++      - member_portfolio_ref
++      - advisor_id
++      - authorization_id
++      - profile_version
++      - agent_ref
++      - source_snapshot_id
++      - source_ref
++      - source_kind
++      - source_as_of
++      - source_received_at
++      - source_valid_until
++      - source_sha256
++      - investment_condition_ref
++      - bound_at
++    MemberPortfolioDecision:
++      type: object
++      additionalProperties: false
++      properties:
++        decision_id: *id001
++        decided_at: *id017
++        research_kind:
++          anyOf:
++          - type: string
++            enum:
++            - shared
++            - supplemental
++          - type: 'null'
++        report_version_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        publication_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        adoption_status:
++          type: string
++          enum:
++          - unknown
++          - adopted
++          - not_adopted
++        execution_status:
++          type: string
++          enum:
++          - unknown
++          - member_reported
++        delivery_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        delivery_state:
++          anyOf:
++          - type: string
++            maxLength: 40
++          - type: 'null'
++        accepted_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        delivered_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        read_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++      required:
++      - decision_id
++      - decided_at
++      - research_kind
++      - report_version_id
++      - publication_id
++      - adoption_status
++      - execution_status
++    MemberExecutionEvidence:
++      type: object
++      additionalProperties: false
++      properties:
++        id: *id001
++        source:
++          type: string
++          enum:
++          - member_self_report
++        executed_at: *id017
++      required:
++      - id
++      - source
++      - executed_at
++    MemberAdoptionReport:
++      type: object
++      additionalProperties: false
++      properties:
++        id: *id001
++        decision_id: *id001
++        publication_id: *id001
++        adoption:
++          type: string
++          enum:
++          - adopted
++          - not_adopted
++        execution_evidence:
++          anyOf:
++          - $ref: '#/components/schemas/MemberExecutionEvidence'
++          - type: 'null'
++        report_version_id: *id001
++        research_kind:
++          type: string
++          enum:
++          - shared
++          - supplemental
++        authorization_id: *id001
++        authorization_version: *id018
++        member_id: *id001
++        recorded_at: *id017
++      required:
++      - id
++      - decision_id
++      - publication_id
++      - adoption
++      - execution_evidence
++      - report_version_id
++      - research_kind
++      - authorization_id
++      - authorization_version
++      - member_id
++      - recorded_at
++    MemberReferenceRequestItem:
++      type: object
++      additionalProperties: false
++      properties:
++        id: *id001
++        contract_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        customer_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        advisor_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        authorization_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        profile_version:
++          anyOf:
++          - *id018
++          - type: 'null'
++        requested_by:
++          anyOf:
++          - *id001
++          - type: 'null'
++        status:
++          type: string
++          enum:
++          - pending_unknown
++          - confirmed
++          - not_found
++          - mismatch
++        agent_ref:
++          anyOf:
++          - type: string
++            maxLength: 160
++          - type: 'null'
++        provider_ref:
++          anyOf:
++          - type: string
++            maxLength: 160
++          - type: 'null'
++        requested_at: *id017
++        resolved_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        last_checked_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++      required:
++      - id
++      - status
++      - requested_at
++      - resolved_at
++    MemberReferenceRequestList:
++      type: object
++      additionalProperties: false
++      properties:
++        contract_id: *id001
++        items:
++          type: array
++          items:
++            $ref: '#/components/schemas/MemberReferenceRequestItem'
++      required:
++      - contract_id
++      - items
++    MemberReferenceCreateRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        advisor_id: *id001
++      required:
++      - advisor_id
++    MemberReferenceReconcileRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        request_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++      required: []
++    MemberSourceConflict:
++      type: object
++      additionalProperties: false
++      properties:
++        detected_at: *id017
++        source_as_of: *id017
++        source_snapshot_ids:
++          type: array
++          items: *id001
++        resolved_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        resolved_by:
++          anyOf:
++          - *id001
++          - type: 'null'
++        resolved_by_snapshot_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        resolution_reason:
++          anyOf:
++          - type: string
++            maxLength: 500
++          - type: 'null'
++      required:
++      - detected_at
++      - source_as_of
++      - source_snapshot_ids
++      - resolved_at
++    MemberFreshSourceNotice:
++      type: object
++      additionalProperties: false
++      properties:
++        source_kind:
++          type: string
++          enum:
++          - member_self_report
++          - authorized_member_snapshot
++        observed_at: *id017
++        valid_until: *id017
++        usable:
++          type: boolean
++          enum:
++          - false
++        reason:
++          type: string
++          maxLength: 80
++      required:
++      - source_kind
++      - observed_at
++      - valid_until
++      - usable
++      - reason
++    MemberDataRequestItem:
++      type: object
++      additionalProperties: false
++      properties:
++        id: *id001
++        contract_id: *id001
++        customer_id: *id001
++        reason:
++          type: string
++          maxLength: 500
++        source_snapshot_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        requested_by: *id001
++        requested_at: *id017
++        status:
++          type: string
++          enum:
++          - requested
++          - supplemented
++          - resolved
++        supplement_note:
++          anyOf:
++          - type: string
++            maxLength: 500
++          - type: 'null'
++        supplemented_snapshot_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        supplemented_by:
++          anyOf:
++          - *id001
++          - type: 'null'
++        supplemented_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        resolution_note:
++          anyOf:
++          - type: string
++            maxLength: 500
++          - type: 'null'
++        resolved_source_snapshot_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        resolved_by:
++          anyOf:
++          - *id001
++          - type: 'null'
++        resolved_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++      required:
++      - id
+       - contract_id
+-      - decision
+-      - policy_version
+-      - condition_snapshots
+-      - entitlement_ids
+-      - decided_at
+-    GateSnapshot:
++      - customer_id
++      - reason
++      - requested_by
++      - requested_at
++      - status
++    MemberDataRequestList:
+       type: object
+       additionalProperties: false
+       properties:
+-        gate:
+-          type: string
+-          enum:
+-          - customer_signature
+-          - company_acceptance
+-          - contract_effective
+-          - kyc
+-          - suitability
+-          - business_clearance
+-          - payment
+-          - service_period
+-          - credential
+-          - review
+-          - signature
+-        result:
+-          type: string
+-          enum:
+-          - pass
+-          - pending
+-          - fail
+-          - expired
+-        record_id: *id001
+-        record_version: *id018
+-        evaluated_at: *id017
+-        company_capability:
+-          $ref: '#/components/schemas/CompanyCapabilityEvidence'
++        contract_id: *id001
++        items:
++          type: array
++          items:
++            $ref: '#/components/schemas/MemberDataRequestItem'
+       required:
+-      - gate
+-      - result
+-      - record_id
+-      - record_version
+-      - evaluated_at
+-    SuspensionRequest:
++      - contract_id
++      - items
++    MemberDataUpdateRequest:
+       type: object
+       additionalProperties: false
+       properties:
+-        reason_code:
++        reason:
+           type: string
+-          maxLength: 80
+-        evidence_ref: *id001
+-        until:
++          maxLength: 500
++        source_snapshot_id:
+           anyOf:
+-          - *id017
++          - *id001
+           - type: 'null'
+-        customer_notice_template_version:
+-          type: string
+-          maxLength: 80
+       required:
+-      - reason_code
+-      - evidence_ref
+-    MemberPortfolioAuthorizationRequest:
++      - reason
++    MemberDataUpdateSupplement:
+       type: object
+       additionalProperties: false
+       properties:
+-        scopes:
+-          type: array
+-          items: &id034
+-            type: string
+-            enum:
+-            - member_portfolio_analysis
+-            - member_execution_reporting
+-          minItems: 0
+-          maxItems: 2
+-          uniqueItems: true
+-        policy_version:
++        note:
+           type: string
+-          maxLength: 80
+-        policy_sha256: *id016
++          maxLength: 500
++        source_snapshot_id:
++          anyOf:
++          - *id001
++          - type: 'null'
+       required:
+-      - scopes
+-      - policy_version
+-      - policy_sha256
+-    MemberPortfolioSourceRequest:
++      - note
++    MemberDataUpdateResolve:
+       type: object
+       additionalProperties: false
+       properties:
+-        source_snapshot_id: *id001
+-        advisor_id: *id001
++        resolution_note:
++          type: string
++          maxLength: 500
++        resolved_source_snapshot_id:
++          anyOf:
++          - *id001
++          - type: 'null'
+       required:
+-      - source_snapshot_id
+-      - advisor_id
+-    MemberPortfolioAdoptionRequest:
++      - resolution_note
++    MemberDiscrepancyItem:
+       type: object
+       additionalProperties: false
+       properties:
+-        adoption:
++        id: *id001
++        contract_id: *id001
++        decision_id: *id001
++        reason:
++          type: string
++          maxLength: 500
++        evidence_ref:
++          anyOf:
++          - type: string
++            maxLength: 256
++          - type: 'null'
++        evidence_version:
++          anyOf:
++          - *id018
++          - type: 'null'
++        reported_by: *id001
++        reported_at: *id017
++        status:
+           type: string
+           enum:
+-          - adopted
+-          - not_adopted
+-        executed_at:
++          - open
++          - resolved_corrected
++          - resolved_no_change
++        resolution_note:
+           anyOf:
+           - type: string
+-            format: date-time
++            maxLength: 500
++          - type: 'null'
++        corrected_evidence_version:
++          anyOf:
++          - *id018
++          - type: 'null'
++        resolved_by:
++          anyOf:
++          - *id001
++          - type: 'null'
++        resolved_at:
++          anyOf:
++          - *id017
+           - type: 'null'
+       required:
+-      - adoption
+-    MemberPortfolioCommandReceipt:
++      - id
++      - contract_id
++      - decision_id
++      - reason
++      - reported_by
++      - reported_at
++      - status
++    MemberDiscrepancyList:
+       type: object
+       additionalProperties: false
+       properties:
+         contract_id: *id001
+-        version: *id018
+-        adoption_report_id:
+-          anyOf:
+-          - *id001
+-          - type: 'null'
++        items:
++          type: array
++          items:
++            $ref: '#/components/schemas/MemberDiscrepancyItem'
+       required:
+       - contract_id
+-      - version
+-      - adoption_report_id
+-    MemberPortfolioAuthorization:
++      - items
++    MemberDiscrepancyRequest:
+       type: object
+       additionalProperties: false
+       properties:
+-        id: *id001
+-        version: *id018
+-        scopes:
+-          type: array
+-          items: *id034
+-          minItems: 0
+-          maxItems: 2
+-        analysis_grant_id:
++        reason:
++          type: string
++          maxLength: 500
++        evidence_ref:
+           anyOf:
+-          - *id001
++          - type: string
++            maxLength: 256
+           - type: 'null'
+-        member_id: *id001
+-        profile_version:
++        evidence_version:
+           anyOf:
+           - *id018
+           - type: 'null'
+-        policy_version:
+-          type: string
+-          maxLength: 80
+-        policy_sha256: *id016
+-        recorded_at: *id017
+       required:
+-      - id
+-      - version
+-      - scopes
+-      - analysis_grant_id
+-      - member_id
+-      - profile_version
+-      - policy_version
+-      - policy_sha256
+-      - recorded_at
+-    MemberPortfolioReference:
++      - reason
++    MemberDiscrepancyResolve:
+       type: object
+       additionalProperties: false
+       properties:
+-        member_portfolio_ref: *id001
+-        advisor_id: *id001
+-        authorization_id: *id001
+-        profile_version: *id018
+-        agent_ref:
++        resolution:
+           type: string
+-          maxLength: 160
+-        source_snapshot_id: *id001
+-        source_ref:
++          enum:
++          - resolved_corrected
++          - resolved_no_change
++        resolution_note:
+           type: string
+-          maxLength: 256
+-        source_kind:
++          maxLength: 500
++        corrected_evidence_version:
++          anyOf:
++          - *id018
++          - type: 'null'
++      required:
++      - resolution
++      - resolution_note
++    MemberPrivacyDeletionRequest:
++      type: object
++      additionalProperties: false
++      properties:
++        kind:
+           type: string
+           enum:
+-          - member_self_report
+-          - authorized_member_snapshot
+-        source_as_of: *id017
+-        source_received_at: *id017
+-        source_valid_until: *id017
+-        source_sha256: *id016
+-        investment_condition_ref:
++          - delete
++        reason:
+           type: string
+-          maxLength: 256
+-        bound_at: *id017
++          maxLength: 500
+       required:
+-      - member_portfolio_ref
+-      - advisor_id
+-      - authorization_id
+-      - profile_version
+-      - agent_ref
+-      - source_snapshot_id
+-      - source_ref
+-      - source_kind
+-      - source_as_of
+-      - source_received_at
+-      - source_valid_until
+-      - source_sha256
+-      - investment_condition_ref
+-      - bound_at
+-    MemberPortfolioDecision:
++      - kind
++      - reason
++    MemberBenchmarkReference:
+       type: object
+       additionalProperties: false
+       properties:
+-        decision_id: *id001
+-        decided_at: *id017
+-        research_kind:
++        kind:
++          type: string
++          enum:
++          - model
++          - pool
++        reference_id:
++          type: string
++          maxLength: 120
++        label:
++          type: string
++          maxLength: 160
++        period_start:
+           anyOf:
+-          - type: string
+-            enum:
+-            - shared
+-            - supplemental
++          - *id017
+           - type: 'null'
+-        report_version_id:
++        period_end:
+           anyOf:
+-          - *id001
++          - *id017
+           - type: 'null'
+-        publication_id:
++        return_bps:
+           anyOf:
+-          - *id001
++          - type: integer
++          - type: 'null'
++        policy_status:
++          type: string
++          enum:
++          - TBD
++          - approved
++      required:
++      - kind
++      - reference_id
++      - label
++      - period_start
++      - period_end
++      - return_bps
++      - policy_status
++    MemberExecutionOutcomeView:
++      type: object
++      additionalProperties: false
++      properties:
++        decision_id: *id001
++        purpose:
++          type: string
++          enum:
++          - service
++          - internal_business_analysis
++        unavailable:
++          anyOf:
++          - type: string
++            enum:
++            - no_provider
++            - no_source
++            - access_denied
++            - provider_unavailable
++            - invalid_source
+           - type: 'null'
+         adoption_status:
+           type: string
+@@ -23043,66 +24403,237 @@ components:
+           enum:
+           - unknown
+           - member_reported
++        report_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        reported_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        reported_execution_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        verified_execution:
++          anyOf:
++          - *id002
++          - type: 'null'
++        source_kind:
++          anyOf:
++          - type: string
++            maxLength: 80
++          - type: 'null'
++        observed_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        period_start:
++          anyOf:
++          - *id017
++          - type: 'null'
++        period_end:
++          anyOf:
++          - *id017
++          - type: 'null'
++        currency:
++          anyOf:
++          - type: string
++            enum:
++            - TWD
++          - type: 'null'
++        method:
++          anyOf:
++          - type: string
++            maxLength: 80
++          - type: 'null'
++        gaps:
++          type: array
++          items:
++            type: string
++            maxLength: 40
++        net_profit_minor:
++          anyOf:
++          - type: integer
++          - type: 'null'
++        change_minor:
++          anyOf:
++          - type: integer
++          - type: 'null'
++        version:
++          anyOf:
++          - *id018
++          - type: 'null'
++        previous_version:
++          anyOf:
++          - *id018
++          - type: 'null'
++        correction_reason:
++          anyOf:
++          - type: string
++            enum:
++            - fill_cancelled
++            - valuation_adjusted
++            - other
++          - type: 'null'
++        evidence_ref:
++          anyOf:
++          - *id016
++          - type: 'null'
++        member_return_bps:
++          anyOf:
++          - type: integer
++          - type: 'null'
++        return_method_status:
++          anyOf:
++          - type: string
++            enum:
++            - TBD
++            - approved
++          - type: 'null'
++        model_reference:
++          anyOf:
++          - $ref: '#/components/schemas/MemberBenchmarkReference'
++          - type: 'null'
++        pool_reference:
++          anyOf:
++          - $ref: '#/components/schemas/MemberBenchmarkReference'
++          - type: 'null'
++        original_version:
++          anyOf:
++          - *id018
++          - type: 'null'
++        original_net_profit_minor:
++          anyOf:
++          - type: integer
++          - type: 'null'
++        original_currency:
++          anyOf:
++          - type: string
++            enum:
++            - TWD
++          - type: 'null'
++        original_period_start:
++          anyOf:
++          - *id017
++          - type: 'null'
++        original_period_end:
++          anyOf:
++          - *id017
++          - type: 'null'
++        previous_net_profit_minor:
++          anyOf:
++          - type: integer
++          - type: 'null'
++        previous_currency:
++          anyOf:
++          - type: string
++            enum:
++            - TWD
++          - type: 'null'
++        previous_period_start:
++          anyOf:
++          - *id017
++          - type: 'null'
++        previous_period_end:
++          anyOf:
++          - *id017
++          - type: 'null'
+       required:
+       - decision_id
+-      - decided_at
+-      - research_kind
+-      - report_version_id
+-      - publication_id
++      - purpose
++      - unavailable
+       - adoption_status
+       - execution_status
+-    MemberExecutionEvidence:
+-      type: object
+-      additionalProperties: false
+-      properties:
+-        id: *id001
+-        source:
+-          type: string
+-          enum:
+-          - member_self_report
+-        executed_at: *id017
+-      required:
+-      - id
+-      - source
+-      - executed_at
+-    MemberAdoptionReport:
++      - report_id
++      - reported_at
++      - reported_execution_at
++      - verified_execution
++      - source_kind
++      - observed_at
++      - period_start
++      - period_end
++      - currency
++      - method
++      - gaps
++      - net_profit_minor
++      - change_minor
++      - version
++      - previous_version
++      - correction_reason
++      - evidence_ref
++      - member_return_bps
++      - return_method_status
++      - model_reference
++      - pool_reference
++      - original_version
++      - original_net_profit_minor
++      - original_currency
++      - original_period_start
++      - original_period_end
++      - previous_net_profit_minor
++      - previous_currency
++      - previous_period_start
++      - previous_period_end
++    MemberRemainingReviewItem:
+       type: object
+       additionalProperties: false
+       properties:
+-        id: *id001
+-        decision_id: *id001
+-        publication_id: *id001
+-        adoption:
+-          type: string
+-          enum:
+-          - adopted
+-          - not_adopted
+-        execution_evidence:
++        contract_id: *id001
++        customer_id:
+           anyOf:
+-          - $ref: '#/components/schemas/MemberExecutionEvidence'
++          - *id001
+           - type: 'null'
+-        report_version_id: *id001
+-        research_kind:
+-          type: string
+-          enum:
+-          - shared
+-          - supplemental
+-        authorization_id: *id001
+-        authorization_version: *id018
+-        member_id: *id001
++        authorization_version:
++          type: integer
++          minimum: 0
+         recorded_at: *id017
++        reason:
++          type: string
++          maxLength: 80
++        removed_scopes:
++          type: array
++          items:
++            type: string
++            maxLength: 80
++        remaining_scopes:
++          type: array
++          items:
++            type: string
++            maxLength: 80
++        privacy_kind:
++          anyOf:
++          - type: string
++            enum:
++            - stop_use
++            - delete
++          - type: 'null'
++        enforced_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        privacy_handoff_id:
++          anyOf:
++          - type: string
++            maxLength: 120
++          - type: 'null'
+       required:
+-      - id
+-      - decision_id
+-      - publication_id
+-      - adoption
+-      - execution_evidence
+-      - report_version_id
+-      - research_kind
+-      - authorization_id
++      - contract_id
+       - authorization_version
+-      - member_id
+       - recorded_at
++      - reason
++    MemberRemainingReviewList:
++      type: object
++      additionalProperties: false
++      properties:
++        tenant_id: *id001
++        items:
++          type: array
++          items:
++            $ref: '#/components/schemas/MemberRemainingReviewItem'
++      required:
++      - tenant_id
++      - items
+     MemberPortfolioWorkspaceSummary:
+       type: object
+       additionalProperties: false
+@@ -23120,6 +24651,9 @@ components:
+           - service_inactive
+           - authorization_required
+           - source_required
++          - mapping_pending
++          - reference_confirmed
++          - source_conflict
+           - source_stale
+           - active
+       required:
+@@ -23158,6 +24692,7 @@ components:
+           type: string
+           enum:
+           - TBD
++          - approved
+         policy_version:
+           type: string
+           maxLength: 80
+@@ -23205,8 +24740,32 @@ components:
+             - set_member_portfolio_authorization
+             - bind_member_portfolio_source
+             - report_member_portfolio_adoption
++            - request_member_external_reference
++            - reconcile_member_external_reference
++            - request_member_data_update
++            - report_member_execution_discrepancy
+           minItems: 0
+-          maxItems: 3
++          maxItems: 7
++        reference_requests:
++          type: array
++          items:
++            $ref: '#/components/schemas/MemberReferenceRequestItem'
++        source_conflict:
++          anyOf:
++          - $ref: '#/components/schemas/MemberSourceConflict'
++          - type: 'null'
++        fresh_source_notice:
++          anyOf:
++          - $ref: '#/components/schemas/MemberFreshSourceNotice'
++          - type: 'null'
++        data_requests:
++          type: array
++          items:
++            $ref: '#/components/schemas/MemberDataRequestItem'
++        discrepancies:
++          type: array
++          items:
++            $ref: '#/components/schemas/MemberDiscrepancyItem'
+       required:
+       - contract_id
+       - customer_id
+@@ -34819,13 +36378,9 @@ components:
+         authorization_version: *id018
+         scopes:
+           type: array
+-          items:
+-            type: string
+-            enum:
+-            - member_portfolio_analysis
+-            - member_execution_reporting
++          items: *id034
+           minItems: 1
+-          maxItems: 2
++          maxItems: 3
+       required:
+       - contract_id
+       - version
+diff --git a/api/operation-catalog.json b/api/operation-catalog.json
+index e76b76a6..aaad2881 100644
+--- a/api/operation-catalog.json
++++ b/api/operation-catalog.json
+@@ -570,7 +570,9 @@
+     "roles": [
+       "member",
+       "member_portfolio_advisor",
+-      "member_portfolio_supervisor"
++      "member_portfolio_supervisor",
++      "contract_operator",
++      "contract_supervisor"
+     ],
+     "auth": "customer",
+     "status": 200,
+@@ -588,7 +590,9 @@
+     "roles": [
+       "member",
+       "member_portfolio_advisor",
+-      "member_portfolio_supervisor"
++      "member_portfolio_supervisor",
++      "contract_operator",
++      "contract_supervisor"
+     ],
+     "auth": "customer",
+     "status": 200,
+@@ -643,6 +647,228 @@
+     "compare_and_set": true,
+     "emits": "member_portfolio.changed"
+   },
++  {
++    "module": "M02",
++    "method": "post",
++    "path": "/member-portfolio-workspaces/{contract_id}/privacy-requests",
++    "operation_id": "request_member_privacy_deletion",
++    "request": "MemberPrivacyDeletionRequest",
++    "response": "MemberPortfolioCommandReceipt",
++    "summary": "會員提出明確刪除歷史資料權利請求",
++    "roles": [
++      "member"
++    ],
++    "auth": "customer",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "member_portfolio.changed"
++  },
++  {
++    "module": "M02",
++    "method": "get",
++    "path": "/member-portfolio-workspaces/{contract_id}/reference-requests",
++    "operation_id": "list_member_external_reference_requests",
++    "request": null,
++    "response": "MemberReferenceRequestList",
++    "summary": "查詢專屬外部參照申請歷程",
++    "roles": [
++      "member",
++      "member_portfolio_advisor",
++      "member_portfolio_supervisor",
++      "contract_operator",
++      "contract_supervisor"
++    ],
++    "auth": "customer",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
++  {
++    "module": "M02",
++    "method": "post",
++    "path": "/member-portfolio-workspaces/{contract_id}/reference-requests",
++    "operation_id": "request_member_external_reference",
++    "request": "MemberReferenceCreateRequest",
++    "response": "MemberPortfolioCommandReceipt",
++    "summary": "主管申請唯一專屬外部參照",
++    "roles": [
++      "member_portfolio_supervisor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "member_portfolio.changed"
++  },
++  {
++    "module": "M02",
++    "method": "post",
++    "path": "/member-portfolio-workspaces/{contract_id}/reference-requests/{request_id}/reconcile",
++    "operation_id": "reconcile_member_external_reference",
++    "request": "MemberReferenceReconcileRequest",
++    "response": "MemberPortfolioCommandReceipt",
++    "summary": "主管查原外部參照建立請求",
++    "roles": [
++      "member_portfolio_supervisor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "member_portfolio.changed"
++  },
++  {
++    "module": "M02",
++    "method": "get",
++    "path": "/member-portfolio-workspaces/{contract_id}/data-requests",
++    "operation_id": "list_member_data_requests",
++    "request": null,
++    "response": "MemberDataRequestList",
++    "summary": "查詢資料更新請求歷程",
++    "roles": [
++      "member",
++      "member_portfolio_advisor",
++      "member_portfolio_supervisor"
++    ],
++    "auth": "customer",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
++  {
++    "module": "M02",
++    "method": "post",
++    "path": "/member-portfolio-workspaces/{contract_id}/data-requests",
++    "operation_id": "request_member_data_update",
++    "request": "MemberDataUpdateRequest",
++    "response": "MemberPortfolioCommandReceipt",
++    "summary": "顧問或主管請求會員更新資料",
++    "roles": [
++      "member_portfolio_advisor",
++      "member_portfolio_supervisor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "member_portfolio.changed"
++  },
++  {
++    "module": "M02",
++    "method": "post",
++    "path": "/member-portfolio-workspaces/{contract_id}/data-requests/{request_id}/supplement",
++    "operation_id": "supplement_member_data_update",
++    "request": "MemberDataUpdateSupplement",
++    "response": "MemberPortfolioCommandReceipt",
++    "summary": "會員補件資料更新請求",
++    "roles": [
++      "member"
++    ],
++    "auth": "customer",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "member_portfolio.changed"
++  },
++  {
++    "module": "M02",
++    "method": "post",
++    "path": "/member-portfolio-workspaces/{contract_id}/data-requests/{request_id}/resolve",
++    "operation_id": "resolve_member_data_update",
++    "request": "MemberDataUpdateResolve",
++    "response": "MemberPortfolioCommandReceipt",
++    "summary": "顧問或主管結案資料更新請求",
++    "roles": [
++      "member_portfolio_advisor",
++      "member_portfolio_supervisor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "member_portfolio.changed"
++  },
++  {
++    "module": "M02",
++    "method": "get",
++    "path": "/member-portfolio-workspaces/{contract_id}/discrepancies",
++    "operation_id": "list_member_execution_discrepancies",
++    "request": null,
++    "response": "MemberDiscrepancyList",
++    "summary": "查詢實績差異回報歷程",
++    "roles": [
++      "member",
++      "member_portfolio_advisor",
++      "member_portfolio_supervisor"
++    ],
++    "auth": "customer",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
++  {
++    "module": "M02",
++    "method": "post",
++    "path": "/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/discrepancies",
++    "operation_id": "report_member_execution_discrepancy",
++    "request": "MemberDiscrepancyRequest",
++    "response": "MemberPortfolioCommandReceipt",
++    "summary": "顧問或主管提出執行與成本資料差異",
++    "roles": [
++      "member_portfolio_advisor",
++      "member_portfolio_supervisor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "member_portfolio.changed"
++  },
++  {
++    "module": "M02",
++    "method": "post",
++    "path": "/member-portfolio-workspaces/{contract_id}/discrepancies/{discrepancy_id}/resolve",
++    "operation_id": "resolve_member_execution_discrepancy",
++    "request": "MemberDiscrepancyResolve",
++    "response": "MemberPortfolioCommandReceipt",
++    "summary": "主管核定差異結案",
++    "roles": [
++      "member_portfolio_supervisor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": true,
++    "emits": "member_portfolio.changed"
++  },
++  {
++    "module": "M02",
++    "method": "get",
++    "path": "/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/execution-outcome",
++    "operation_id": "get_member_portfolio_execution_outcome",
++    "request": null,
++    "response": "MemberExecutionOutcomeView",
++    "summary": "查詢會員自述與可信成交結果（區分 service 與商業分析用途）",
++    "roles": [
++      "member",
++      "member_portfolio_advisor",
++      "member_portfolio_supervisor"
++    ],
++    "auth": "customer",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
++  {
++    "module": "M02",
++    "method": "get",
++    "path": "/member-portfolio-remaining-reviews",
++    "operation_id": "list_member_portfolio_remaining_reviews",
++    "request": null,
++    "response": "MemberRemainingReviewList",
++    "summary": "契約營運查看撤回／拒絕後的剩餘服務評估待辦",
++    "roles": [
++      "contract_operator",
++      "contract_supervisor"
++    ],
++    "auth": "staff",
++    "status": 200,
++    "compare_and_set": false,
++    "emits": null
++  },
+   {
+     "module": "M03",
+     "method": "post",
+diff --git a/api/schema-index.json b/api/schema-index.json
+index 215baa6e..3bd84287 100644
+--- a/api/schema-index.json
++++ b/api/schema-index.json
+@@ -1,7 +1,7 @@
+ {
+   "openapi_version": "3.1.0",
+   "contract_version": "1.0.0",
+-  "schema_count": 627,
++  "schema_count": 647,
+   "schemas": [
+     "AccessTicket",
+     "AccountingExport",
+@@ -368,9 +368,21 @@
+     "MaintenanceAssignmentPage",
+     "MaintenanceAssignmentRequest",
+     "MemberAdoptionReport",
++    "MemberBenchmarkReference",
++    "MemberDataRequestItem",
++    "MemberDataRequestList",
++    "MemberDataUpdateRequest",
++    "MemberDataUpdateResolve",
++    "MemberDataUpdateSupplement",
++    "MemberDiscrepancyItem",
++    "MemberDiscrepancyList",
++    "MemberDiscrepancyRequest",
++    "MemberDiscrepancyResolve",
+     "MemberExecutionEvidence",
++    "MemberExecutionOutcomeView",
+     "MemberFeedItem",
+     "MemberFeedPage",
++    "MemberFreshSourceNotice",
+     "MemberPortfolioAdoptionRequest",
+     "MemberPortfolioAuthorization",
+     "MemberPortfolioAuthorizationRequest",
+@@ -385,6 +397,14 @@
+     "MemberPortfolioWorkspace",
+     "MemberPortfolioWorkspaceList",
+     "MemberPortfolioWorkspaceSummary",
++    "MemberPrivacyDeletionRequest",
++    "MemberReferenceCreateRequest",
++    "MemberReferenceReconcileRequest",
++    "MemberReferenceRequestItem",
++    "MemberReferenceRequestList",
++    "MemberRemainingReviewItem",
++    "MemberRemainingReviewList",
++    "MemberSourceConflict",
+     "MemberWithdrawableAuthorization",
+     "MemberWithdrawableAuthorizations",
+     "MergeCase",
+diff --git a/apps/admin/src/features/decision/DecisionDetails.tsx b/apps/admin/src/features/decision/DecisionDetails.tsx
+index 64c38f21..c78bac8c 100644
+--- a/apps/admin/src/features/decision/DecisionDetails.tsx
++++ b/apps/admin/src/features/decision/DecisionDetails.tsx
+@@ -276,6 +276,7 @@ function DecisionFacts({ detail, status }: { detail: DecisionCase; status: Sourc
+           <dd>{portfolio.owner_ref}{portfolio.pool_ref && ` · ${portfolio.pool_ref}`}</dd>
+           {member_binding && <>
+             <dt>核對版本</dt><dd>授權 v{member_binding.authorization_version} · Profile v{member_binding.profile_version} · 權益 v{member_binding.entitlement_version}</dd>
++            {member_binding.source_snapshot_id && <><dt>會員資料快照</dt><dd>{member_binding.source_snapshot_id}{member_binding.source_as_of ? ` · ${timeText(member_binding.source_as_of)}` : ""}</dd></>}
+           </>}
+           <dt>資料時點</dt><dd>{timeText(event.data_at)}</dd>
+           <dt>決策時間</dt><dd>{timeText(event.decided_at)}</dd>
+@@ -315,7 +316,7 @@ function DecisionFacts({ detail, status }: { detail: DecisionCase; status: Sourc
+         </li>)}
+       </ul>}
+       {(linked_research || detail.formal_research.length > 0) && <p>引用不代表已簽署本次決策。原報告的簽署只涵蓋原範圍，本次仍須覆核並確認。</p>}
+-      <ExcludedResearch status={status} />
++      <ExcludedResearch status={status?.excluded_research.length ? status : (detail.excluded_research?.length ? { ...(status ?? { decision_case_id: detail.id, source_block: detail.source_block, impact: { kind: "none" } }), excluded_research: detail.excluded_research } as SourceStatus : status)} />
+       {detail.state === "opened" && !detail.formal_research.length && !detail.conflict_pending && !detail.source_block && <p>目前沒有完整支持本次決策的正式研究。可建立補研工作。</p>}
+       {detail.assigned_analyst_id && <p>已指派分析師 {detail.assigned_analyst_id}</p>}
+       {detail.review_case_id && <p>
+diff --git a/apps/admin/src/features/decision/api.ts b/apps/admin/src/features/decision/api.ts
+index 906d5c70..e4bdc60d 100644
+--- a/apps/admin/src/features/decision/api.ts
++++ b/apps/admin/src/features/decision/api.ts
+@@ -143,6 +143,8 @@ type MemberBinding = {
+   authorization_version: number;
+   profile_version: number;
+   entitlement_version: number;
++  source_snapshot_id?: string;
++  source_as_of?: string;
+ };
+
+ export type DecisionCase = {
+@@ -160,6 +162,7 @@ export type DecisionCase = {
+   linked_research: FormalResearch | null;
+   formal_research: FormalResearch[];
+   member_binding: MemberBinding | null;
++  excluded_research?: Array<{ report_version_id: string; title: string; version_number: number; reasons: string[] }>;
+   conflicts: Conflict[];
+   source_history: SourceBlock[];
+   conflict_pending: boolean;
+diff --git a/apps/admin/src/screens/onboarding.tsx b/apps/admin/src/screens/onboarding.tsx
+index 6e62a351..13c571c1 100644
+--- a/apps/admin/src/screens/onboarding.tsx
++++ b/apps/admin/src/screens/onboarding.tsx
+@@ -548,9 +548,19 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
+
+ export function EntitlementsScreen(props: ScreenProps) {
+   const roles = props.identity?.roles ?? [];
+-  if (roles.some((role) => ["member", "member_portfolio_advisor", "member_portfolio_supervisor"].includes(role))) {
++  const memberRoles = roles.some((role) => ["member", "member_portfolio_advisor", "member_portfolio_supervisor"].includes(role));
++  const contractReader = roles.some((role) => ["contract_operator", "contract_supervisor"].includes(role));
++  if (memberRoles) {
+     return <MemberPortfolioScreen key={props.identity?.key} fetcher={props.fetcher} showWithdrawal={roles.includes("member")} />;
+   }
++  if (contractReader) {
++    return <>
++      <EntitlementDirectory fetcher={props.fetcher} />
++      <section aria-label="專屬投組遮罩啟用狀態">
++        <MemberPortfolioScreen key={props.identity?.key} fetcher={props.fetcher} showWithdrawal={false} />
++      </section>
++    </>;
++  }
+   return <EntitlementDirectory fetcher={props.fetcher} />;
+ }
+
+diff --git a/apps/api/src/longhao_platform/synthetic_projections.py b/apps/api/src/longhao_platform/synthetic_projections.py
+index da5d1b47..8ebf241a 100644
+--- a/apps/api/src/longhao_platform/synthetic_projections.py
++++ b/apps/api/src/longhao_platform/synthetic_projections.py
+@@ -652,9 +652,27 @@ def project_assignment_to_m12(world: SyntheticWorld, envelope: dict[str, Any]) -
+     _set_cohort(world, envelope["payload"].get("customer_id"))
+
+
++def project_publication_to_member_portfolio(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
++    consumer = world.service("M02", "member_portfolio_consumer")
++    if consumer is not None:
++        consumer.consume(envelope)
++
++
++def project_member_portfolio_changed(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
++    consumer = world.service("M02", "member_portfolio_consumer")
++    if consumer is not None:
++        consumer.consume(envelope)
++
++
++def project_entitlement_to_member_portfolio(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
++    consumer = world.service("M02", "member_portfolio_consumer")
++    if consumer is not None:
++        consumer.consume(envelope)
++
++
+ EARLY_PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], ...]] = {
+     "report.signature_verified": (project_signed_report_to_m08,),
+-    "publication.created": (project_publication_to_m09,),
++    "publication.created": (project_publication_to_m09, project_publication_to_member_portfolio),
+     "finance.revenue_recognized": (project_recognition_to_m12,),
+     "finance.refund_confirmed": (project_confirmed_refund,),
+     "ownership.assignment_changed": (project_assignment_to_m12,),
+@@ -663,7 +681,8 @@ EARLY_PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], No
+
+ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], ...]] = {
+     "research.candidate_validated": (project_validated_candidate_to_m07,),
+-    "entitlement.changed": (project_entitlement_to_m09,),
++    "entitlement.changed": (project_entitlement_to_m09, project_entitlement_to_member_portfolio),
++    "member_portfolio.changed": (project_member_portfolio_changed,),
+     "finance.payment_confirmed": (project_payment_condition,),
+     "kyc.decision_recorded": (project_kyc_gate, project_m01_application_version_to_m02_m03),
+     "kyc.refresh_required": (project_kyc_refresh_to_suitability_gate, project_m01_application_version_to_m02_m03),
+diff --git a/apps/api/src/modules/analytics/domain.py b/apps/api/src/modules/analytics/domain.py
+index 642852b9..84c53f08 100644
+--- a/apps/api/src/modules/analytics/domain.py
++++ b/apps/api/src/modules/analytics/domain.py
+@@ -65,6 +65,12 @@ DEFINITIONS = (
+                "請求至授權可用的總分鐘 ÷ 完成取證案件", "完成取證案件", "minutes", AUDIT, AUDIT),
+     Definition("unknown_resolution_time", "Unknown 未解時間", "M07 簽署、M09 交付、M14 退款／原筆一致性核對",
+                "結果變成未知至一致性核對的總分鐘 ÷ 已查明案件", "查明且完成核對案件", "minutes", OPS, OPS),
++    Definition("dedicated_activation_time", "專屬服務啟用時間", "M02 契約成立時間與首次綁定來源",
++               "契約生效至首次專屬來源綁定之總分鐘 ÷ 已啟用專屬契約", "已啟用專屬契約", "minutes", OPS, OPS),
++    Definition("dedicated_data_coverage_rate", "專屬可用資料覆蓋率", "M02 會員專屬組合歷史授權／來源／矛盾快照",
++               "截至期終資料新鮮且授權有效之專屬契約數 ÷ 同期有效專屬契約數", "同期有效專屬契約數", "ratio", OPS, OPS),
++    Definition("consent_withdrawal_enforcement_time", "授權撤回落實時間", "M02 撤回事件與消費者停止回執",
++               "有效撤回（不含首次拒絕）至實際停止使用之總分鐘 ÷ 已落實撤回案件", "已落實撤回案件", "minutes", OPS, OPS),
+ )
+ BY_ID = {definition.id: definition for definition in DEFINITIONS}
+
+diff --git a/apps/api/src/modules/analytics/module_facts.py b/apps/api/src/modules/analytics/module_facts.py
+index 7f6dde8f..1236db0e 100644
+--- a/apps/api/src/modules/analytics/module_facts.py
++++ b/apps/api/src/modules/analytics/module_facts.py
+@@ -423,8 +423,115 @@ class ModuleFacts:
+             return self._audit(tenant, str(principal.actor_id), period)
+         if identifier == "unknown_resolution_time":
+             return self._recovery(tenant, principal, period)
++        if identifier in {
++            "dedicated_activation_time",
++            "dedicated_data_coverage_rate",
++            "consent_withdrawal_enforcement_time",
++        }:
++            return self._dedicated_member_metric(tenant, identifier, period)
+         return self._absent("M14")
+
++    def _dedicated_member_metric(self, tenant: str, identifier: str, period: Period) -> Dataset:
++        world = self.world()
++        mp = world.service("M02", "member_portfolio_service") if world and world.tenant_id == tenant else None
++        consumer = world.service("M02", "member_portfolio_consumer") if world and world.tenant_id == tenant else None
++        if mp is None:
++            return self._absent("M02")
++        from datetime import timezone
++        tenant_id = UUID(tenant)
++        as_of = period.as_of
++
++        def _ts(value: str | None) -> datetime | None:
++            if not value:
++                return None
++            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
++
++        m02_contracts = self._read(tenant, "M02", lambda s: {
++            c.id: c for (owner, _), c in s.contracts.items() if owner == tenant
++        }) or {}
++        rows = []
++        gaps = []
++        reviews_by_key: dict[tuple[str, int], Any] = {}
++        if consumer is not None:
++            for rv in consumer.remaining_reviews(tenant_id):
++                reviews_by_key[(str(rv.contract_id), rv.authorization_version)] = rv
++
++        for contract in mp.eligibility.contracts(tenant_id):
++            c_rec = m02_contracts.get(str(contract.contract_id))
++            effective_at = c_rec.effective_at.astimezone(timezone.utc) if c_rec and c_rec.effective_at else None
++            _, state = mp._read(tenant_id, contract.contract_id)
++            if identifier == "dedicated_data_coverage_rate":
++                if effective_at is None or effective_at > as_of:
++                    continue
++                if c_rec and c_rec.terminated_at and c_rec.terminated_at.astimezone(timezone.utc) <= as_of:
++                    continue
++                auth_at_asof = None
++                for auth in state.get("authorizations", ()):
++                    rec = _ts(auth.get("recorded_at"))
++                    if rec is not None and rec <= as_of:
++                        auth_at_asof = auth
++                src_at_asof = None
++                for src in state.get("source_history", ()):
++                    bound = _ts(src.get("bound_at"))
++                    if bound is not None and bound <= as_of:
++                        src_at_asof = src
++                conflict = state.get("source_conflict")
++                conflict_active = False
++                if conflict is not None:
++                    det = _ts(conflict.get("detected_at"))
++                    res = _ts(conflict.get("resolved_at"))
++                    if det is not None and det <= as_of and (res is None or res > as_of):
++                        conflict_active = True
++                active_at_asof = False
++                status_at_asof = "authorization_required"
++                if auth_at_asof and "member_portfolio_analysis" in (auth_at_asof.get("scopes") or ()):
++                    if src_at_asof is None or src_at_asof.get("authorization_id") != auth_at_asof.get("analysis_grant_id"):
++                        status_at_asof = "source_required"
++                    elif conflict_active:
++                        status_at_asof = "source_conflict"
++                    else:
++                        valid_until = _ts(src_at_asof.get("source_valid_until"))
++                        if valid_until is not None and valid_until > as_of:
++                            active_at_asof = True
++                            status_at_asof = "active"
++                        else:
++                            status_at_asof = "source_stale"
++                ev = Evidence("M02", "member_portfolio_workspace", str(contract.contract_id), as_of, status_at_asof)
++                rows.append(Sample(str(contract.contract_id), as_of, Decimal(int(active_at_asof)), Decimal(1), (ev,)))
++            elif identifier == "dedicated_activation_time":
++                history = state.get("source_history") or ()
++                if not history or effective_at is None:
++                    continue
++                first_bound = _ts(history[0].get("bound_at"))
++                if first_bound is None or not period.contains(first_bound):
++                    continue
++                minutes = Decimal(max(0.0, (first_bound - effective_at).total_seconds() / 60))
++                ev = Evidence("M02", "member_portfolio_workspace", str(contract.contract_id), first_bound, "first_binding")
++                rows.append(Sample(str(contract.contract_id), first_bound, minutes, Decimal(1), (ev,)))
++            elif identifier == "consent_withdrawal_enforcement_time":
++                auths = state.get("authorizations") or ()
++                for idx, auth in enumerate(auths):
++                    if idx == 0:
++                        continue  # Initial decline is NOT a withdrawal.
++                    prev_scopes = set(auths[idx - 1].get("scopes") or ())
++                    curr_scopes = set(auth.get("scopes") or ())
++                    if not (prev_scopes - curr_scopes):
++                        continue
++                    at = _ts(auth.get("recorded_at"))
++                    if at is None or not period.contains(at):
++                        continue
++                    rv = reviews_by_key.get((str(contract.contract_id), auth["version"]))
++                    enforced = _ts(rv.enforced_at) if rv and rv.enforced_at else None
++                    ev = Evidence("M02", "member_portfolio_authorization", auth["id"], at, str(auth["version"]))
++                    if enforced is None or enforced > as_of:
++                        gaps.append("至少一筆撤回尚缺實際停止使用回執時間。")
++                        rows.append(Sample(auth["id"], at, ZERO, ZERO, (ev,), state="pending"))
++                    else:
++                        minutes = Decimal(max(0.0, (enforced - at).total_seconds() / 60))
++                        ev_stop = Evidence("M02", "member_portfolio_remaining_review", rv.review_id or auth["id"], enforced, rv.reason)
++                        rows.append(Sample(auth["id"], at, minutes, Decimal(1), (ev, ev_stop)))
++        return Dataset("m02-dedicated-member-v1", tuple(rows), tuple(dict.fromkeys(gaps)))
++
+     def _audit(self, tenant, actor, period):
+         from modules.audit.service import CREATE, PLAN
+
+diff --git a/apps/api/src/modules/compliance/entrypoints.py b/apps/api/src/modules/compliance/entrypoints.py
+index 35b68338..06245fc7 100644
+--- a/apps/api/src/modules/compliance/entrypoints.py
++++ b/apps/api/src/modules/compliance/entrypoints.py
+@@ -12,22 +12,26 @@ _DISPLAY = {
+     "get_member_portfolio_workspace": DEDICATED_MEMBER_PORTFOLIO,
+     "report_member_portfolio_adoption": DEDICATED_MEMBER_PORTFOLIO,
+     "get_member_portfolio_execution_outcome": DEDICATED_MEMBER_PORTFOLIO,
++    "list_member_external_reference_requests": DEDICATED_MEMBER_PORTFOLIO,
++    "list_member_data_requests": DEDICATED_MEMBER_PORTFOLIO,
++    "list_member_execution_discrepancies": DEDICATED_MEMBER_PORTFOLIO,
+ }
+ _MEMBER_AUTHORIZATION = "set_member_portfolio_authorization"
+ _MEMBER_BINDING = "bind_member_portfolio_source"
++_MEMBER_REQUEST_REF = "request_member_external_reference"
+
+
+ def dependency(runtime):
+     async def enforce(request: Request) -> None:
+         operation_id = getattr(request.scope.get("route"), "operation_id", None)
+-        if operation_id not in _DISPLAY and operation_id not in {_MEMBER_AUTHORIZATION, _MEMBER_BINDING}:
++        if operation_id not in _DISPLAY and operation_id not in {_MEMBER_AUTHORIZATION, _MEMBER_BINDING, _MEMBER_REQUEST_REF}:
+             return
+         actor = runtime.authenticator.authenticate(
+             PlatformRequest(request.method, request.url.path, dict(request.headers))
+         )
+         if operation_id in _DISPLAY and actor.actor_type == "customer" and "member" in actor.roles:
+             capability, action = _DISPLAY[operation_id], CUSTOMER_DISPLAY
+-        elif operation_id == _MEMBER_BINDING and actor.actor_type == "human" and "member_portfolio_supervisor" in actor.roles:
++        elif operation_id in {_MEMBER_BINDING, _MEMBER_REQUEST_REF} and actor.actor_type == "human" and "member_portfolio_supervisor" in actor.roles:
+             capability, action = DEDICATED_MEMBER_PORTFOLIO, SERVICE_ACTIVATION
+         elif operation_id == _MEMBER_AUTHORIZATION and actor.actor_type == "customer" and "member" in actor.roles:
+             try:
+diff --git a/apps/api/src/modules/contracts_entitlements/plugin.py b/apps/api/src/modules/contracts_entitlements/plugin.py
+index a588a3ba..2d4802c2 100644
+--- a/apps/api/src/modules/contracts_entitlements/plugin.py
++++ b/apps/api/src/modules/contracts_entitlements/plugin.py
+@@ -16,6 +16,8 @@ from __future__ import annotations
+ from dataclasses import fields
+ from typing import Any
+
++from fastapi import APIRouter, Request as FastAPIRequest
++
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+ from longhao_platform.synthetic_world import world_for
+ from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
+@@ -97,13 +99,189 @@ def register(runtime: Any) -> None:
+         from modules.member_portfolio.http import create_router as create_member_portfolio_router
+         from modules.member_portfolio.ports import MemberPortfolioBindingReader
+         from modules.member_portfolio.service import MemberPortfolioService
+-        from modules.member_portfolio.synthetic import SyntheticMemberEligibility, SyntheticMemberInputs
++        from datetime import datetime, timezone
++        from uuid import UUID
++        from longhao_platform.work_items import WorkItem, WorkItemSource
++        from modules.member_portfolio.ports import MemberDecisionReference
++        from modules.member_portfolio.synthetic import (
++            SyntheticBenchmarkReferenceAdapter,
++            SyntheticDeliveryStageAdapter,
++            SyntheticExecutionEvidenceAdapter,
++            SyntheticExternalReferenceAdapter,
++            SyntheticMemberEligibility,
++            SyntheticMemberInputs,
++        )
+         from workers.tasks.contracts_entitlements.consumer import M02EventConsumer
++        from workers.tasks.member_portfolio.consumer import MemberPortfolioEventConsumer
++        from workers.tasks.member_portfolio.tasks import MemberReferenceReconcileWorker, MemberSourceFreshnessWorker
+
+         member_inputs = SyntheticMemberInputs()
+-        member_portfolios = MemberPortfolioService(runtime, SyntheticMemberEligibility(world), member_inputs)
++        member_executions = SyntheticExecutionEvidenceAdapter()
++        member_references = SyntheticExternalReferenceAdapter()
++        member_benchmarks = SyntheticBenchmarkReferenceAdapter(world)
++        member_portfolios = MemberPortfolioService(
++            runtime,
++            SyntheticMemberEligibility(world),
++            member_inputs,
++            executions=member_executions,
++            reference_provider=member_references,
++            delivery_stages=SyntheticDeliveryStageAdapter(world),
++            benchmarks=member_benchmarks,
++        )
+         runtime.include_router(create_member_portfolio_router(runtime, member_portfolios))
+
++        def _resolve_member_publication(tenant: str, publication_id: str) -> MemberDecisionReference | None:
++            m08 = world.modules.get("M08")
++            m07 = world.modules.get("M07")
++            inbox = getattr(runtime, "decision_inbox", None)
++            if m08 is None or m07 is None or inbox is None:
++                return None
++            pub = m08.repository.read(lambda s: s.publications.get((tenant, publication_id)))
++            if pub is None or pub.state != "published" or pub.withdrawal_reason_code is not None:
++                return None
++            if (pub.audience or {}).get("kind") != "member" or pub.recipient_count != 1:
++                return None
++            revoked = m07.repository.read(lambda s: any(
++                r.signature_id == pub.signature_id for (t, _), r in s.revocations.items() if t == tenant
++            ))
++            if revoked:
++                return None
++            report = m07.repository.read(lambda s: s.versions.get((tenant, pub.report_version_id)))
++            if report is None:
++                return None
++            scope = report.decision_scope
++            if scope is not None and scope.get("portfolio_kind") == "member":
++                case = inbox.repository.read(lambda s: s.cases.get(scope["decision_case_id"]))
++                if case is None or case.source.member_binding is None:
++                    return None
++                binding = case.source.member_binding
++                if (
++                    str(binding.member_portfolio_ref) != scope.get("portfolio_ref")
++                    or str(case.event.get("event_id")) != scope.get("event_id")
++                    or case.event.get("event_version") != scope.get("event_version", case.event.get("event_version"))
++                ):
++                    return None
++                research_kind = "supplemental"
++            else:
++                case = inbox.repository.read(lambda s: next((
++                    c for c in s.cases.values()
++                    if c.source.tenant_id == tenant
++                    and c.source.member_binding is not None
++                    and c.linked_research is not None
++                    and c.linked_research.get("report_version_id") == report.id
++                ), None))
++                if case is None or case.source.member_binding is None:
++                    return None
++                binding = case.source.member_binding
++                research_kind = "shared"
++            recipients = m08.repository.read(lambda s: [
++                r for (t, _), r in s.recipients.items() if t == tenant and r.publication_id == pub.id
++            ])
++            if len(recipients) != 1 or recipients[0].customer_id != str(binding.customer_id):
++                return None
++            try:
++                decided_at = datetime.fromisoformat(case.event["decided_at"].replace("Z", "+00:00"))
++                return MemberDecisionReference(
++                    id=UUID(case.event["event_id"]),
++                    tenant_id=UUID(tenant),
++                    member_portfolio_ref=UUID(binding.member_portfolio_ref),
++                    customer_id=UUID(binding.customer_id),
++                    agent_ref=binding.approved_agent_ref,
++                    authorization_id=UUID(binding.authorization_id),
++                    profile_version=binding.profile_version,
++                    source_snapshot_id=UUID(binding.source_snapshot_id),
++                    decision_at=decided_at.astimezone(timezone.utc),
++                    research_kind=research_kind,
++                    report_version_id=UUID(report.id),
++                    publication_id=UUID(pub.id),
++                    published_at=pub.published_at.astimezone(timezone.utc),
++                    recipient_customer_id=UUID(recipients[0].customer_id),
++                )
++            except (ValueError, KeyError, AttributeError):
++                return None
++
++        def _register_privacy_handoff(review) -> str | None:
++            if review.privacy_kind is None:
++                return None
++            from uuid import NAMESPACE_URL, uuid5
++            handoff_uid = uuid5(
++                NAMESPACE_URL,
++                f"longhao:privacy-handoff:{review.tenant_id}:{review.contract_id}:{review.privacy_kind}:{review.authorization_version}:{review.reason}",
++            )
++            services = getattr(runtime, "_recovery_services", None)
++            originals = getattr(getattr(services, "privacy", None), "originals", None)
++            register = getattr(originals, "register_member_request", None)
++            if callable(register):
++                received_at = datetime.fromisoformat(review.recorded_at.replace("Z", "+00:00"))
++                register(
++                    handoff_uid,
++                    review.privacy_kind,
++                    subject_id=review.customer_id,
++                    received_at=received_at,
++                    removed_scopes=review.removed_scopes,
++                )
++            return str(handoff_uid)
++
++        member_consumer = MemberPortfolioEventConsumer(
++            member_portfolios,
++            resolve_publication=_resolve_member_publication,
++            on_privacy_handoff=_register_privacy_handoff,
++        )
++
++        mp_review_router = APIRouter(tags=["M02"])
++
++        @mp_review_router.get("/member-portfolio-remaining-reviews")
++        def _list_remaining_reviews(request: FastAPIRequest):
++            principal = runtime.authenticator.authenticate(
++                PlatformRequest(request.method, request.url.path, dict(request.headers))
++            )
++            if principal.actor_type != "human" or not (principal.roles & {"contract_operator", "contract_supervisor"}):
++                return {"tenant_id": str(principal.tenant_id), "items": []}
++            return {
++                "tenant_id": str(principal.tenant_id),
++                "items": [
++                    {
++                        "contract_id": str(row.contract_id),
++                        "customer_id": str(row.customer_id) if row.customer_id else None,
++                        "authorization_version": row.authorization_version,
++                        "recorded_at": row.recorded_at,
++                        "reason": row.reason,
++                        "removed_scopes": list(row.removed_scopes),
++                        "remaining_scopes": list(row.remaining_scopes),
++                        "privacy_kind": row.privacy_kind,
++                        "enforced_at": row.enforced_at,
++                        "privacy_handoff_id": row.privacy_handoff_id,
++                    }
++                    for row in member_consumer.remaining_reviews(principal.tenant_id)
++                ],
++            }
++
++        runtime.include_router(mp_review_router)
++        runtime.register_work_item_source(WorkItemSource(
++            "member_portfolio_remaining_service",
++            "/api/v1/member-portfolio-remaining-reviews",
++            lambda page: [
++                WorkItem(
++                    tenant_id=page["tenant_id"],
++                    work_item_id=f"member-remaining:{row['contract_id']}:v{row['authorization_version']}:{row['reason']}",
++                    workspace="客戶與申辦",
++                    work_type="專屬授權撤回／剩餘服務評估",
++                    title="會員撤回或拒絕專屬資料授權，請評估剩餘可履行服務",
++                    source="M02 會員專屬組合",
++                    subject=f"契約 {row['contract_id']}",
++                    reason=row["reason"],
++                    assignee="契約營運",
++                    due_at=None,
++                    priority="high",
++                    status="waiting_person",
++                    next_step="核對獨立訂閱權益與資料權利案件，保留法定證據",
++                    open_path=f"/contracts/{row['contract_id']}",
++                    correlation_reference=row.get("privacy_handoff_id"),
++                )
++                for row in page.get("items", ())
++            ],
++        ))
++
+         world.bind(
+             MODULE_ID,
+             repository,
+@@ -117,6 +295,71 @@ def register(runtime: Any) -> None:
+             webhook=webhook,
+             member_portfolio_binding=MemberPortfolioBindingReader(member_portfolios.lookup_binding),
+             member_portfolio_inputs=member_inputs,
++            member_portfolio_service=member_portfolios,
++            member_portfolio_consumer=member_consumer,
++            member_portfolio_executions=member_executions,
++            member_portfolio_references=member_references,
++            member_portfolio_benchmarks=member_benchmarks,
++        )
++        _seen_mp_events: set[UUID] = set()
++
++        def _drain_member_portfolio_outbox() -> int:
++            processed = 0
++            for ev in runtime.store.outbox():
++                if ev.event_type not in {"member_portfolio.changed", "entitlement.changed"} or ev.event_id in _seen_mp_events:
++                    continue
++                member_consumer.consume({
++                    "event_id": str(ev.event_id),
++                    "event_type": ev.event_type,
++                    "schema_version": ev.schema_version,
++                    "tenant_id": str(ev.tenant_id),
++                    "producer": ev.producer,
++                    "aggregate_type": ev.aggregate_type,
++                    "aggregate_id": str(ev.aggregate_id),
++                    "aggregate_version": ev.aggregate_version,
++                    "sequence_no": ev.sequence_no,
++                    "occurred_at": ev.occurred_at.isoformat().replace("+00:00", "Z"),
++                    "emitted_at": ev.emitted_at.isoformat().replace("+00:00", "Z"),
++                    "correlation_id": str(ev.correlation_id),
++                    "causation_id": str(ev.causation_id) if ev.causation_id else None,
++                    "idempotency_key": ev.idempotency_key,
++                    "classification": ev.classification,
++                    "payload_sha256": ev.payload_sha256,
++                    "payload": ev.payload,
++                })
++                _seen_mp_events.add(ev.event_id)
++                processed += 1
++            return processed
++
++        def _on_source_restricted(tenant_id: UUID, contract_id: UUID, status: str) -> None:
++            inbox = getattr(runtime, "decision_inbox", None)
++            sync_fn = getattr(inbox, "sync_member_source_restriction", None)
++            if callable(sync_fn):
++                from modules.member_portfolio.service import portfolio_ref
++                reason_map = {
++                    "source_stale": "DECISION_MEMBER_BINDING_EXPIRED",
++                    "source_conflict": "DECISION_MEMBER_BINDING_CHANGED",
++                    "authorization_required": "DECISION_MEMBER_BINDING_INACTIVE",
++                    "service_inactive": "DECISION_MEMBER_BINDING_INACTIVE",
++                }
++                sync_fn(
++                    str(tenant_id),
++                    str(portfolio_ref(tenant_id, contract_id)),
++                    reason_map.get(status, "DECISION_MEMBER_BINDING_INACTIVE"),
++                )
++
++        world.add_worker("M02.member_portfolio_outbox", _drain_member_portfolio_outbox)
++        world.add_worker(
++            "M02.member_reference_reconcile",
++            MemberReferenceReconcileWorker(
++                member_portfolios, UUID(world.tenant_id), PERSONAS_BY_KEY["member-portfolio-supervisor"].principal(),
++            ).run_once,
++        )
++        world.add_worker(
++            "M02.member_source_freshness",
++            MemberSourceFreshnessWorker(
++                member_portfolios, UUID(world.tenant_id), on_restricted=_on_source_restricted,
++            ).run_once,
+         )
+         from workers.tasks.contracts_entitlements.tasks import (
+             CompanyReturnWorker, DueStartWorker, DueTerminationWorker, EntitlementRecheckWorker,
+diff --git a/apps/api/src/modules/decision/member_portfolio.py b/apps/api/src/modules/decision/member_portfolio.py
+index cb2a20df..675a018d 100644
+--- a/apps/api/src/modules/decision/member_portfolio.py
++++ b/apps/api/src/modules/decision/member_portfolio.py
+@@ -28,6 +28,7 @@ class MemberPortfolioBinding:
+     # Persist the authority snapshot with the case for later equality checks.
+     # Older demo receipts predate these M02 fields.
+     source_snapshot_id: str | None = None
++    source_as_of: datetime | None = None
+     authorization_record_id: str | None = None
+     revoked_at: datetime | None = None
+
+@@ -40,13 +41,18 @@ class MemberPortfolioBinding:
+         )
+
+     def versions(self) -> dict[str, str | int]:
+-        return {
++        out: dict[str, str | int] = {
+             "member_id": self.member_id, "customer_id": self.customer_id,
+             "approved_agent_ref": self.approved_agent_ref, "approved_agent_version": self.approved_agent_version,
+             "authorization_id": self.authorization_id, "authorization_version": self.authorization_version,
+             "profile_id": self.profile_id, "profile_version": self.profile_version,
+             "entitlement_id": self.entitlement_id, "entitlement_version": self.entitlement_version,
+         }
++        if self.source_snapshot_id is not None:
++            out["source_snapshot_id"] = self.source_snapshot_id
++        if self.source_as_of is not None:
++            out["source_as_of"] = self.source_as_of.isoformat().replace("+00:00", "Z")
++        return out
+
+
+ class MemberPortfolioLookup(Protocol):
+diff --git a/apps/api/src/modules/decision/repository.py b/apps/api/src/modules/decision/repository.py
+index 2005dfd0..acfe65b1 100644
+--- a/apps/api/src/modules/decision/repository.py
++++ b/apps/api/src/modules/decision/repository.py
+@@ -311,6 +311,7 @@ def _case_from_json(value: dict[str, Any], case_type: type[Any]) -> Any:
+
+ def _binding_to_json(binding: MemberPortfolioBinding) -> dict[str, Any]:
+     result = asdict(binding)
++    result["source_as_of"] = wire_time(binding.source_as_of) if binding.source_as_of else None
+     result["revoked_at"] = wire_time(binding.revoked_at) if binding.revoked_at else None
+     result["effective_from"] = wire_time(binding.effective_from)
+     result["effective_until"] = wire_time(binding.effective_until) if binding.effective_until else None
+@@ -321,7 +322,9 @@ def _binding_from_json(value: dict[str, Any] | None) -> MemberPortfolioBinding |
+     if value is None:
+         return None
+     return MemberPortfolioBinding(
+-        **{**value, "revoked_at": _parse_time(value["revoked_at"]) if value.get("revoked_at") else None,
++        **{**value,
++           "source_as_of": _parse_time(value["source_as_of"]) if value.get("source_as_of") else None,
++           "revoked_at": _parse_time(value["revoked_at"]) if value.get("revoked_at") else None,
+            "effective_from": _parse_time(value["effective_from"]),
+            "effective_until": _parse_time(value["effective_until"]) if value["effective_until"] else None}
+     )
+diff --git a/apps/api/src/modules/decision/service.py b/apps/api/src/modules/decision/service.py
+index 1f9ca3d7..38255408 100644
+--- a/apps/api/src/modules/decision/service.py
++++ b/apps/api/src/modules/decision/service.py
+@@ -837,12 +837,69 @@ class DecisionInbox:
+             "reason_code": reason_code, "correlation_id": correlation_id, "recorded_at": wire_time(when),
+         })
+
++    def sync_member_source_restriction(self, tenant_id: str, portfolio_ref: str, reason_code: str) -> int:
++        now = self._clock()
++        updated = 0
++
++        def mutate(store: DecisionStore):
++            nonlocal updated
++            for case in store.cases.values():
++                if case.source.tenant_id != tenant_id or case.source.kind != "member":
++                    continue
++                if case.source.portfolio_ref != portfolio_ref or case.terminal:
++                    continue
++                err = MemberSourceQuarantined(reason_code, "會員資料來源已受限，暫停新建議。", source_time=now)
++                if self._set_block(case, err, now):
++                    case.version += 1
++                    case.updated_at = now
++                    self._record_change(
++                        store, case, "quarantine", "system", "pantheon_adapter",
++                        None if case.terminal else "research_supervisor", reason_code, now, str(uuid4()),
++                    )
++                    updated += 1
++            return updated
++
++        return self.repository.atomic(mutate)
++
+     def _view(
+         self, case: DecisionCase, principal: Principal, *, research: list[dict[str, Any]] | None = None,
+     ) -> dict[str, Any]:
++        now = self._clock()
++        source_block = case.source_block
++        if not case.terminal and not case.source_blocked and case.source.kind == "member":
++            try:
++                condition: MemberSourceQuarantined | SourceAuthorityUnknown | None = self.intake.check_current_source(case.source, case.event, now)
++            except SourceAuthorityUnknown as exc:
++                condition = exc
++            if condition is not None:
++                source_time = condition.source_time if isinstance(condition, MemberSourceQuarantined) else None
++                source_version = condition.source_version if isinstance(condition, MemberSourceQuarantined) else None
++                source_block = {
++                    "reason_code": condition.code,
++                    "event_version": case.event["event_version"],
++                    "source_time": wire_time(source_time) if source_time else None,
++                    "source_version": source_version,
++                    "blocked_at": wire_time(now),
++                    "resolved_at": None,
++                }
++        live_blocked = source_block is not None and source_block.get("resolved_at") is None
+         if research is None:
+-            research = self._find_research(case, self._clock()) if case.state == "opened" and not case.conflict_pending and not case.source_blocked else []
++            research = self._find_research(case, now) if case.state == "opened" and not case.conflict_pending and not live_blocked else []
++        excluded = (
++            self._explain_exclusions(case, now)
++            if self._explain_exclusions and case.state == "opened" and not case.conflict_pending and not live_blocked
++            else []
++        )
+         actions = self._actions(case, principal)
++        if live_blocked:
++            blocked_remove = HANDOFF_ACTIONS | {"take", "reopen", "assign_research"}
++            if case.source_blocked:
++                actions = [] if case.terminal else [act for act in ("query_source", "decline", "set_deadline", "classify_anomaly") if act in actions or (act == "query_source" and not principal.roles.isdisjoint(WRITE_ROLES))]
++            else:
++                actions = [act for act in actions if act not in blocked_remove]
++                if not case.terminal and not principal.roles.isdisjoint(WRITE_ROLES) and "query_source" not in actions:
++                    actions.append("query_source")
++        next_step = "closed" if case.terminal else ("query_source" if live_blocked else case.next_step)
+         return deepcopy({
+             "id": case.id, "tenant_id": case.source.tenant_id, "version": case.version,
+             "created_at": wire_time(case.received_at), "updated_at": wire_time(case.updated_at),
+@@ -855,9 +912,10 @@ class DecisionInbox:
+             "formal_research": research, "conflicts": [_conflict_view(row, case.event) for row in case.conflicts.values()],
+             "conflict_pending": case.conflict_pending, "timeline": case.timeline,
+             "member_binding": case.source.member_binding.versions() if case.source.member_binding else None,
+-            "source_block": _block_view(case.source_block),
++            "source_block": _block_view(source_block),
++            **({"excluded_research": excluded} if excluded else {}),
+             "source_history": [_block_view(entry) for entry in case.source_history],
+-            "next_step": case.next_step, "deadline": case.deadline, "evidence_requests": case.evidence_requests,
++            "next_step": next_step, "deadline": case.deadline, "evidence_requests": case.evidence_requests,
+             "superseded_versions": case.superseded_versions, "anomalies": self._anomalies(case),
+             "event_received_at": wire_time(case.event_received_at or case.received_at),
+         })
+diff --git a/apps/api/src/modules/decision/synthetic.py b/apps/api/src/modules/decision/synthetic.py
+index e30d4842..4eb2005e 100644
+--- a/apps/api/src/modules/decision/synthetic.py
++++ b/apps/api/src/modules/decision/synthetic.py
+@@ -89,7 +89,8 @@ class SyntheticMemberPortfolioLookup:
+             authorization_record_id=str(row.authorization_record_id),
+             profile_id=str(row.customer_id), profile_version=row.profile_version,
+             entitlement_id=str(row.entitlement_id), entitlement_version=row.entitlement_version,
+-            authorization_active=True, entitlement_active=True, source_snapshot_id=str(row.source_snapshot_id),
++            authorization_active=True, entitlement_active=True,
++            source_snapshot_id=str(row.source_snapshot_id), source_as_of=row.source_as_of,
+             effective_from=max(row.bound_at, row.source_as_of),
+             effective_until=min(row.entitlement_valid_until, row.source_valid_until),
+         )
+diff --git a/apps/api/src/modules/recovery/synthetic.py b/apps/api/src/modules/recovery/synthetic.py
+index 7e224713..ba1cffee 100644
+--- a/apps/api/src/modules/recovery/synthetic.py
++++ b/apps/api/src/modules/recovery/synthetic.py
+@@ -186,6 +186,30 @@ class SyntheticGovernance:
+             utc_now(), outcome, _id(operation, outcome), True, True))
+
+     # ---- UC-21-E
++    def register_member_request(
++        self,
++        uid: UUID,
++        kind: str = "stop_use",
++        *,
++        subject_id: UUID | None = None,
++        received_at: datetime | None = None,
++        removed_scopes: tuple[str, ...] = (),
++    ) -> None:
++        """Register an explicit M02 withdrawal/deletion handoff with real customer subject & time (G10)."""
++        if kind not in {"correct", "delete", "access", "stop_use"}:
++            raise ValueError("unsupported privacy request kind")
++        with self._lock:
++            self._requests.setdefault(uid, kind)
++            meta = getattr(self, "_member_meta", None)
++            if meta is None:
++                meta = {}
++                self._member_meta = meta
++            meta.setdefault(uid, {
++                "subject_id": subject_id,
++                "received_at": received_at,
++                "removed_scopes": removed_scopes,
++            })
++
+     def requests(self, tenant_id: UUID) -> tuple[UUID, ...]:
+         if tenant_id != TENANT:
+             return ()
+@@ -238,10 +262,12 @@ class SyntheticGovernance:
+         verified = kind != "correct" or bool(state)
+         returned = sum(row["kind"] == "secure_reply" and row["status"] == "returned"
+                        for row in state.get("operations", ()))
+-        subject = _id(uid, "subject")
++        meta = getattr(self, "_member_meta", {}).get(uid) or {}
++        subject = meta.get("subject_id") or _id(uid, "subject")
++        received_at = meta.get("received_at") or (self.opened - timedelta(hours=5 + list(self._requests).index(uid)))
+         return Original(
+             TENANT, uid, subject, "service_case" if kind == "stop_use" else "legendflow",
+-            self.opened - timedelta(hours=5 + list(self._requests).index(uid)), kind,
++            received_at, kind,
+             subject if verified else None, _id(uid, "identity") if verified else None, _id(uid, "scope"), scope,
+             _id(uid, "channel", returned), _sha(uid, "reply", returned),
+             _sha(uid, "correction") if kind == "correct" else None,
+diff --git a/apps/api/src/modules/service_cases/plugin.py b/apps/api/src/modules/service_cases/plugin.py
+index bd2a1fe5..fe94c436 100644
+--- a/apps/api/src/modules/service_cases/plugin.py
++++ b/apps/api/src/modules/service_cases/plugin.py
+@@ -175,6 +175,26 @@ def register(runtime: Any) -> None:
+     router = create_fastapi_router(service, _context_resolver(runtime))
+
+     if world is not None:
++        def _is_member_advisor_assigned(tenant_id: str, actor_id: str, customer_id: str) -> bool:
++            mp = world.service("M02", "member_portfolio_service")
++            if mp is None:
++                return False
++            from uuid import UUID
++            try:
++                t_uid = UUID(tenant_id)
++                c_uid = UUID(customer_id)
++            except ValueError:
++                return False
++            for contract in mp.eligibility.contracts(t_uid):
++                if contract.customer_id != c_uid:
++                    continue
++                _, st = mp._read(t_uid, contract.contract_id)
++                pf = st.get("portfolio")
++                if pf is not None and pf.get("advisor_id") == actor_id:
++                    return True
++            return False
++
++        service.member_advisor_assigned = _is_member_advisor_assigned
+         from workers.tasks.service_cases.consumer import M13EventConsumer
+
+         world.bind(
+diff --git a/apps/api/src/modules/service_cases/service.py b/apps/api/src/modules/service_cases/service.py
+index 4a31bcbc..f87e4721 100644
+--- a/apps/api/src/modules/service_cases/service.py
++++ b/apps/api/src/modules/service_cases/service.py
+@@ -80,7 +80,8 @@ _SERVICE_AGENT = {"service_agent"}
+ _SERVICE_SUPERVISOR = {"service_supervisor"}
+ _SERVICE_STAFF = _SERVICE_AGENT | _SERVICE_SUPERVISOR
+ _SPECIALISTS = {"analyst", "compliance_reviewer"}
+-_CASE_READERS = _SERVICE_STAFF | _SPECIALISTS
++_MEMBER_ADVISOR = {"member_portfolio_advisor"}
++_CASE_READERS = _SERVICE_STAFF | _SPECIALISTS | _MEMBER_ADVISOR
+ _RESPONSE_SENDERS = {"service_agent", "service_supervisor", "service_response_service"}
+ _RESPONSE_READERS = {"service_agent", "service_supervisor"}
+ _APPROVERS = {"service_agent", "service_supervisor", "service_response_service"}
+@@ -169,6 +170,7 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+         self.sources = sources
+         self.work_times = work_times
+         self._clock = clock
++        self.member_advisor_assigned: Callable[[str, str, str], bool] | None = None
+
+     # ---- case commands ---------------------------------------------------
+
+@@ -242,6 +244,9 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+                 raise ForbiddenError("customer may only open their own professional request")
+             if involves_contract and origin == "annual_review" and context.principal_type != "staff":
+                 raise ForbiddenError("manual intake requires a staff principal")
++            if context.principal_type == "staff" and not self._authorized(context, _SERVICE_AGENT):
++                if category != "research_question" or not self._is_assigned_member_advisor_for_customer(context, customer_id):
++                    raise ForbiddenError("member portfolio advisor may only open research_question cases for assigned customers")
+
+         def mutate(state: StoreState) -> _Outcome:
+             if original_content_asset_id is not None and not self.object_assets.exists(context.tenant_id, original_content_asset_id):
+@@ -275,6 +280,35 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+                             and existing.contract_id == contract_id and existing.customer_id == customer_id
+                             and existing.contract_service_id in {None, effective_service_id}):
+                         return self._case_outcome(existing, context, 200, state)
++            if category == "research_question" and customer_id is not None:
++                for (tenant, _), existing in state.cases.items():
++                    if (
++                        tenant == context.tenant_id
++                        and existing.category == "research_question"
++                        and existing.customer_id == customer_id
++                        and existing.status not in ENDED
++                        and existing.contract_id == contract_id
++                        and existing.publication_id == publication_id
++                    ):
++                        interaction = CaseInteraction(
++                            id=new_id(),
++                            tenant_id=context.tenant_id,
++                            case_id=existing.id,
++                            version=1,
++                            created_at=now,
++                            updated_at=now,
++                            channel=intake_channel,
++                            direction="inbound",
++                            occurred_at=now,
++                            recorded_by=context.actor_id,
++                            content_asset_id=original_content_asset_id or new_id(),
++                            summary=subject,
++                            publication_reference_ids=[publication_id] if publication_id else [],
++                        )
++                        state.interactions[(context.tenant_id, interaction.id)] = interaction
++                        existing.version += 1
++                        existing.updated_at = now
++                        return self._case_outcome(existing, context, 200, state)
+             case = self._open_case(
+                 state, context, now, correlation_id, idempotency_key, customer_id=customer_id,
+                 intake_channel=intake_channel, category=category, subject=subject, description=description,
+@@ -1927,10 +1961,18 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+             return
+         raise ForbiddenError("actor is not authorized for this operation")
+
++    def _is_assigned_member_advisor_for_customer(self, context: ActorContext, customer_id: str | None) -> bool:
++        if not customer_id or not self._authorized(context, _MEMBER_ADVISOR):
++            return False
++        checker = getattr(self, "member_advisor_assigned", None)
++        if not callable(checker):
++            return False
++        return bool(checker(context.tenant_id, context.actor_id, customer_id))
++
+     def _authorize_case_create(self, context: ActorContext) -> None:
+         if context.principal_type == "customer":
+             return
+-        if self._authorized(context, _SERVICE_AGENT):
++        if self._authorized(context, _SERVICE_AGENT | _MEMBER_ADVISOR):
+             return
+         raise ForbiddenError("actor cannot create service cases")
+
+@@ -2042,7 +2084,12 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+
+     def _can_read_case_as_staff(self, context: ActorContext, case: ServiceCase) -> bool:
+         return context.principal_type == "staff" and (
+-            self._authorized(context, _SERVICE_STAFF) or self._is_assigned_specialist(context, case)
++            self._authorized(context, _SERVICE_STAFF)
++            or self._is_assigned_specialist(context, case)
++            or (
++                case.category == "research_question"
++                and self._is_assigned_member_advisor_for_customer(context, case.customer_id)
++            )
+         )
+
+     def _case_visible_to_staff(self, state: StoreState, context: ActorContext, case_id: str) -> ServiceCase | None:
+diff --git a/docs/11-security-rbac.md b/docs/11-security-rbac.md
+index a4baa232..4e896b5f 100644
+--- a/docs/11-security-rbac.md
++++ b/docs/11-security-rbac.md
+@@ -71,3 +71,10 @@ KMS/secret manager保存provider credentials及encryption key refs；簽章priva
+ ## 8. 驗收與部署證據
+
+ 資料隔離要在正常DBserver、非superuser runtime role測試；SQL standalone解析或執行不能證明RLS生效。權限矩陣覆蓋允許/拒絕/他人資源/過期資格/同人製覆核/撤權競爭。正式釋出前公司核定IdP、signature/PSP providers、encryption/retention/secret政策與應變責任，文件建議不等於已配置完成。
++
++## 9. UX5 會員專屬投組補充角色邊界（待核定接合提案）
++
++- `contract_operator` / `contract_supervisor`：可檢視專屬工作區之遮罩啟用狀態與撤回後剩餘服務評估待辦，不可讀取持倉快照、外部參照細節、研究建議、採納回報、資料更新或差異內容；兼任未指派顧問時仍只見遮罩狀態。
++- `member_portfolio_supervisor`：可申請與查原外部參照（受公司 `service_activation` 核定門檻限制）、綁定來源、核定解除來源矛盾、提出／結案資料更新請求、提出／核定實績差異。
++- `member_portfolio_advisor`：僅於有效指派且授權涵蓋範圍內可讀取受限／運作中工作區、提出／結案資料更新、提出實績差異，以及針對本人負責客戶建立／續接 `research_question` 服務後續案件（不可建立其他類別或未指派客戶案件）。
++- `internal_business_analysis`：僅非會員之核定分析角色於會員明示同意且 provider 同步授權下可查閱，不帶入本人自述且不得回溯套用商業同意前資料。
+diff --git a/mocks/fixtures.json b/mocks/fixtures.json
+index b01b70a1..fe81508d 100644
+--- a/mocks/fixtures.json
++++ b/mocks/fixtures.json
+@@ -935,6 +935,180 @@
+       "adoption_report_id": null
+     }
+   },
++  "request_member_privacy_deletion": {
++    "module": "M02",
++    "request": {
++      "kind": "delete",
++      "reason": "synthetic_reason"
++    },
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "version": 1,
++      "adoption_report_id": null
++    }
++  },
++  "list_member_external_reference_requests": {
++    "module": "M02",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "items": []
++    }
++  },
++  "request_member_external_reference": {
++    "module": "M02",
++    "request": {
++      "advisor_id": "0bb0474b-5d12-5d09-b7d4-b6a4202d7fe8"
++    },
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "version": 1,
++      "adoption_report_id": null
++    }
++  },
++  "reconcile_member_external_reference": {
++    "module": "M02",
++    "request": {},
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "version": 1,
++      "adoption_report_id": null
++    }
++  },
++  "list_member_data_requests": {
++    "module": "M02",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "items": []
++    }
++  },
++  "request_member_data_update": {
++    "module": "M02",
++    "request": {
++      "reason": "synthetic_reason"
++    },
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "version": 1,
++      "adoption_report_id": null
++    }
++  },
++  "supplement_member_data_update": {
++    "module": "M02",
++    "request": {
++      "note": "synthetic_note"
++    },
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "version": 1,
++      "adoption_report_id": null
++    }
++  },
++  "resolve_member_data_update": {
++    "module": "M02",
++    "request": {
++      "resolution_note": "synthetic_resolution_note"
++    },
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "version": 1,
++      "adoption_report_id": null
++    }
++  },
++  "list_member_execution_discrepancies": {
++    "module": "M02",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "items": []
++    }
++  },
++  "report_member_execution_discrepancy": {
++    "module": "M02",
++    "request": {
++      "reason": "synthetic_reason"
++    },
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "version": 1,
++      "adoption_report_id": null
++    }
++  },
++  "resolve_member_execution_discrepancy": {
++    "module": "M02",
++    "request": {
++      "resolution": "resolved_corrected",
++      "resolution_note": "synthetic_resolution_note"
++    },
++    "response_status": 200,
++    "response": {
++      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
++      "version": 1,
++      "adoption_report_id": null
++    }
++  },
++  "get_member_portfolio_execution_outcome": {
++    "module": "M02",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "decision_id": "2808c8db-b3b4-5657-9478-1547f5672e05",
++      "purpose": "service",
++      "unavailable": null,
++      "adoption_status": "unknown",
++      "execution_status": "unknown",
++      "report_id": null,
++      "reported_at": null,
++      "reported_execution_at": null,
++      "verified_execution": null,
++      "source_kind": null,
++      "observed_at": null,
++      "period_start": null,
++      "period_end": null,
++      "currency": null,
++      "method": null,
++      "gaps": [],
++      "net_profit_minor": null,
++      "change_minor": null,
++      "version": null,
++      "previous_version": null,
++      "correction_reason": null,
++      "evidence_ref": null,
++      "member_return_bps": null,
++      "return_method_status": null,
++      "model_reference": null,
++      "pool_reference": null,
++      "original_version": null,
++      "original_net_profit_minor": null,
++      "original_currency": null,
++      "original_period_start": null,
++      "original_period_end": null,
++      "previous_net_profit_minor": null,
++      "previous_currency": null,
++      "previous_period_start": null,
++      "previous_period_end": null
++    }
++  },
++  "list_member_portfolio_remaining_reviews": {
++    "module": "M02",
++    "request": null,
++    "response_status": 200,
++    "response": {
++      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
++      "items": []
++    }
++  },
+   "create_kyc_submission": {
+     "module": "M03",
+     "request": {
