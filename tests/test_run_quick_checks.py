@@ -1,0 +1,183 @@
+"""Exercise the CLI against real commits and pytest processes, offline."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/run_quick_checks.py"
+PASS = "def test_ok(): pass\n"
+TOOL = "tools/development-orchestrator/bin/check.py"
+LEDGER = "tests/modules/ux5_ledger/test_entry.py"
+REFUND = "tests/modules/refund/test_entry.py"
+
+
+def write(path, content=PASS):
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content, encoding="utf-8")
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def commit():
+    git("add", "-A")
+    git("commit", "-qm", "fixture")
+    return git("rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    write(LEDGER)
+    write(REFUND)
+    write("tests/modules/finance_control/test_entry.py")
+    # Stub only the external checks. Each process reports its own invocation.
+    for check in ("validate_docs", "validate_contracts"):
+        write(f"scripts/{check}.py", f"print('ran {check}')\n")
+    write("bin/npm", '''#!/bin/sh
+echo "npm $*"
+test "$*" = "run typecheck --prefix apps/admin" || exit 2
+exit "${TYPE_EXIT:-0}"
+''')
+    Path("bin/npm").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}/bin:{os.environ['PATH']}")
+    # Use the hosted scheduling mode so tiny fixtures never wait behind full local runs.
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    return commit()
+
+
+def run(base, candidate="HEAD", expected=0):
+    result = subprocess.run(
+        [sys.executable, SCRIPT, "--base", base, "--candidate", candidate],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90,
+    )
+    assert result.returncode == expected, result.stdout
+    return result.stdout
+
+
+@pytest.mark.parametrize("root", ["apps/api/src/modules", "workers/tasks", "apps/admin/src/features"])
+def test_same_name_is_insufficient(repo, root):
+    write(f"{root}/finance_control/entry.py")
+    commit()
+    output = run(repo)
+    for name in ("finance_control", "ux5_ledger", "refund"):
+        assert f"{name} exit=0 tests=1 passed=1" in output
+
+
+def test_tool_only_still_checks_candidate_and_excludes_base_side(repo):
+    write("shared.py")
+    advanced = commit()
+    git("checkout", "-q", "--detach", repo)
+    write(TOOL)
+    head = commit()
+    output = run(advanced, head)
+    assert f"merge-base={repo} candidate={head} changed=1" in output
+    assert "tooling only selected=none skipped_groups=3" in output
+    assert "ran validate_docs" in output and "ran validate_contracts" in output
+    assert "npm run typecheck --prefix apps/admin" in output
+    assert "start " not in output
+
+
+def test_mixed_changes_across_commits_and_skip_counts(repo):
+    write(LEDGER, PASS + """
+import pytest
+@pytest.mark.skip
+def test_skip(): pass
+@pytest.mark.xfail
+def test_expected(): assert False
+""")
+    commit()
+    write(TOOL)
+    commit()
+    output = run(repo)
+    assert "selected=ux5_ledger skipped_groups=2" in output
+    assert "ux5_ledger exit=0 tests=3 passed=1 xfailed=1 skipped=1 failed=0" in output
+
+
+def test_both_rename_endpoints_even_with_newline(repo):
+    write("tests/modules/refund/test_keep.py", PASS + "# keep\n")
+    base = commit()
+    Path(REFUND).rename("tests/modules/ux5_ledger/test_空 格\nmove.py")
+    commit()
+    assert "selected=refund,ux5_ledger skipped_groups=1" in run(base)
+
+
+def test_deleted_test_and_new_test(repo):
+    write("tests/modules/refund/test_keep.py")
+    base = commit()
+    Path(REFUND).unlink()
+    write("tests/modules/ux5_ledger/test_added.py", PASS + "# new\n")
+    commit()
+    assert "selected=refund,ux5_ledger skipped_groups=1" in run(base)
+
+
+@pytest.mark.parametrize("path", [
+    "tests/conftest.py", "tests/modules/refund/conftest.py", "pytest.ini",
+    "apps/api/src/shared.py", "unknown/file", "apps/admin/src/features/finance/page.ts",
+])
+def test_uncertain_impact_overrides_narrow_selection(repo, path):
+    write(LEDGER, PASS + "# modified\n")
+    write(path, "")
+    commit()
+    assert "selected=finance_control,refund,ux5_ledger skipped_groups=0" in run(repo)
+
+
+def test_cross_suite_import(repo):
+    write(REFUND, "from tests.modules.ux5_ledger.test_entry import test_ok\n")
+    base = commit()
+    write(LEDGER, PASS + "# edit\n")
+    commit()
+    assert "all (shared tests" in run(base)
+
+
+def test_invalid_or_empty_comparison_never_passes(repo):
+    assert "empty or incomplete" in run(repo, expected=1)
+    assert "quick checks failed" in run("missing", expected=1)
+    assert "quick checks failed" in run(repo, "bad-ref", expected=1)
+    write(TOOL)
+    commit()
+    assert "candidate checkout" in run(repo, repo, expected=1)
+    write(TOOL, "# dirty\n")
+    assert "tracked files differ" in run(repo, expected=1)
+
+
+def test_unrelated_histories(repo):
+    git("checkout", "-q", "--orphan", "unrelated")
+    write(TOOL)
+    commit()
+    assert "merge-base" in run(repo, expected=1)
+
+
+def test_no_suites(repo):
+    git("rm", "-qr", "tests/modules")
+    write("tests/modules/.keep", "")
+    commit()
+    assert "no module suites" in run(repo, expected=1)
+
+
+def test_failures_are_aggregated_and_other_groups_finish(repo, monkeypatch):
+    write("scripts/validate_docs.py", "raise SystemExit(3)\n")
+    write("scripts/validate_contracts.py", "raise SystemExit(4)\n")
+    monkeypatch.setenv("TYPE_EXIT", "5")
+    write(REFUND, "def test_fail(): assert False  \n")
+    write(LEDGER, "import os\ndef test_crash(): os._exit(0)\n")
+    write("tests/modules/empty/test_empty.py", "")
+    commit()
+    output = run(repo, expected=1)
+    assert "docs exit=3" in output and "contracts exit=4" in output and "typecheck exit=5" in output
+    assert "finance_control exit=0 tests=1 passed=1" in output
+    assert "refund exit=1 tests=1" in output
+    assert "ux5_ledger exit=0 no result" in output
+    assert "empty exit=5 tests=0" in output
+    assert "failed: whitespace, docs, contracts, typecheck, empty, refund, ux5_ledger" in output
