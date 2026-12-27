@@ -419,3 +419,61 @@ git diff --check origin/dev...HEAD
 四組 pytest 各有 2 個依賴棄用警告。上表僅為本機結果。最終文件提交後的 SHA、推送後 PG16 與跨程序重跑結果及 PR #655 的 CI 連結由本卡交接記錄追蹤。733c46d9 的 72 項不計入新版。候選提交的 LLM-Agent 為 Antigravity2、Codex2，Claude 兩筆本卡紀錄均為 reviewer 退修。第 26 輪 worker 與 OPS 補丁沒有單獨署名，未見 Claude 實作紀錄。以 release 原生來源檢查複核送審資格。
 
 此處只交 UX5-DELIVERY-DEV-19 的 M08 開發成果。合併後由 UX5-DELIVERY 接回 UC-08-B，保留 UX5-FOUNDATION、UX5-RESEARCH 相依、正式 broker 終局查原及 event_id 去重、M09 G18 還原複驗與母卡外部驗收。未登錄母卡驗收。
+
+## T1 跨程序排程退修（PR #655，Claude 獨審）
+
+前版 a58c3e6b4f98b9075b4e88b3d60929f99e77224e → 測試修正 968d96a579acf196627f6d9a3829fde0e96d1204。與 origin/dev 0e49e6dcca755b2a976b2686511a961b0ecb9663 的共同基底為 a301d025fe2fdd580435f43d5635fa2fc9989b36。後續只補本證據，交審 SHA 見同卡 handoff。
+
+| Finding／驗收 | test_ux5_outbox_recovery.py 修改與正式路徑 | 舊版 → 修正版 |
+| --- | --- | --- |
+| T1a／6、7 | _spawn_race_worker 在第一次 OutboxPublisher.run_once 未完成後，依 event_id 等實體 broker 提交原件，再推進假時鐘查原。等待上限 10 秒，直接讀取不增加 lookup 次數。 | 送出延遲時 retry → 雙方 published，三個不同 PID，publish 一次 |
+| T1b／6、7 | _BarrierBroker.lookup 保留兩方同票首查，p1 通過 verify_send_ticket 進入 publish 後才交還 p2 已取得的舊答案。p1 等 p2 首輪 reclaim_for_confirmed_resend 結束才寫入。後續查無原件只回 unconfirmed，p2 等原件再查。旗標有 10 秒上限。 | 送出兩次 → 一次，雙方 published、三個不同 PID、無殘留錯誤。移除票據核對仍抓得到 F2 |
+| 1–5、8、10 | 沿用上文重現與產品修復，本輪限測試與證據。未變更產品、契約、資料表、畫面或設定。 | 保留 UC-08-B、正式 broker 終局查原與 event_id 去重、M09 G18 和母卡驗收 |
+| 9 | 同版必要 CI 與 Claude 複審待候選流程。ci.yml 無 quick-checks，依 candidate-lifecycle.md 在本機驗證後交審。 | 本機結果不等同外部驗收或合併 |
+
+### 延遲與 F2 反證
+
+以下於兩版各執行延遲矩陣。僅在暫存測試副本對 a 的 publish 入口與 b 的 verify_send_ticket 成功返回後注入延遲。修正版 b 在驗票後也會走共用 publish。每列兩案、零略過、116 deselected。
+
+```bash
+export PATH="$PWD/../../../../.venv/bin:$PATH" LONGHAO_ENV=test LONGHAO_SYNTHETIC_PROVIDERS=true LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=.:apps/api/src:tests/modules/publication
+T=tests/modules/publication/test_ux5_outbox_recovery.py
+D=.artifacts/t1/tests
+mkdir -p "$D"
+ln -sf "$PWD/tests/modules/publication/conftest.py" "$D/conftest.py"
+for delay in 0 0.05 0.3; do
+sed -e "/^class _SharedBrokerFile:/,/^def _file_m08/ { /    def publish(/a\        time.sleep($delay)
+}" -e "/^    broker = _BarrierBroker/i\    verify = journal.verify_send_ticket\n    def delayed(claim):\n        verify(claim)\n        time.sleep($delay)\n    journal.verify_send_ticket = delayed" "$T" > "$D/test_delay.py"
+python3 -B -m pytest -q --tb=short "$D/test_delay.py" -k 'cross_process_physical or cross_process_stale'
+echo delay=$delay exit=$?
+done
+```
+
+| 秒 | a58c3e6b | 968d96a5 |
+| --- | --- | --- |
+| 0 | 2 passed，exit 0 | 2 passed，exit 0 |
+| 0.05 | 2 failed，exit 1，retry != published、2 != 1 | 2 passed，exit 0 |
+| 0.3 | 2 failed，exit 1，retry != published、2 != 1 | 2 passed，exit 0 |
+
+修正版反證在獨立 pytest 程序及 spawn 子程序內，僅移除正式 reclaim 函式的舊票判斷與 UPDATE 票據條件，保留 verify_send_ticket 與其他檢查。產品檔案未變更。
+
+```bash
+cat "$T" > "$D/test_mutant.py"
+cat >> "$D/test_mutant.py" <<'PY'
+
+import inspect, textwrap
+from modules.publication import send_journal
+src = textwrap.dedent(inspect.getsource(SendJournal.reclaim_for_confirmed_resend))
+src = src[:src.index("        if current_ticket !=")] + src[src.index("        if confirmed:"):]
+src = src.replace(" AND ticket=? AND confirmed=0", " AND confirmed=0").replace("event_hash, claim.ticket),", "event_hash),")
+exec(src, vars(send_journal))
+SendJournal.reclaim_for_confirmed_resend = send_journal.reclaim_for_confirmed_resend
+PY
+python3 -B -m pytest -q --tb=short "$D/test_mutant.py" -k cross_process_stale
+```
+
+輸出為 `assert pub_calls == 1 and lkp_calls >= 2`、`E assert (2 == 1)`，1 failed、117 deselected、0 略過、exit 1，符合反證預期。
+
+### 全套回歸
+
+同上環境，968d96a5 執行 `python3 -m pytest -q -rs --tb=short tests/modules/publication`，輸出 `240 passed, 2 warnings in 159.50s`，0 失敗、0 略過、exit 0。含 PG16、跨程序、撤回、更正及簽章撤銷。兩則為 FastAPI 相依套件棄用警告。僅使用合成 broker，本輪未重跑 recovery 與治理 JSDOM。另執行 `git diff --check origin/dev...HEAD` 通過。
