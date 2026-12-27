@@ -189,7 +189,13 @@ class PostgresRepository:
             "reference_requests": [row["payload"] for row in ref_requests],
             "data_requests": [row["payload"] for row in data_requests],
             "discrepancies": [row["payload"] for row in discrepancies],
-            "privacy_requests": [row["payload"] for row in privacy_requests],
+            # Old append-only payloads predate explicit correlation. The SQL
+            # workspace version and grant revisions remain authoritative.
+            "privacy_requests": [
+                {**row["payload"], "workspace_version": row["workspace_version"],
+                 "authorization_version": sum(g["workspace_version"] < row["workspace_version"] for g in grants)}
+                for row in privacy_requests
+            ],
             "source_conflict": head["source_conflict"],
         }
         # Every version appended exactly one history row. A gap, a hidden row or a head
@@ -562,6 +568,8 @@ class PostgresRepository:
                 raise PlatformError(500, "INVALID_HANDLER_RESULT")
             if outcome.classification not in AUDIT_CLASSIFICATIONS:
                 raise PlatformError(500, "INVALID_AUDIT_CLASSIFICATION")
+            if not {"authorizations", "portfolio", "source_history", "adoption_reports"} <= outcome.state.keys():
+                raise PlatformError(500, "INVALID_HANDLER_RESULT")
             after = _clone_json({**empty_state(), **outcome.state})
             response = _clone_json(dict(outcome.response))
             version = current_version + 1

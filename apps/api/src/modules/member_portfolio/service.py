@@ -146,7 +146,7 @@ class MemberPortfolioService:
         self.delivery_stages = delivery_stages
         self.benchmarks = benchmarks
         self.policy = policy or MemberPortfolioPolicy()
-        self._agent_lock = RLock()
+        self._agent_lock = vars(runtime.store).setdefault("_member_agent_lock", RLock())
         for name, roles, handler in (
             (SET_AUTHORIZATION, frozenset({MEMBER}), self._set_authorization),
             (BIND_SOURCE, frozenset({SUPERVISOR}), self._bind_source),
@@ -564,7 +564,7 @@ class MemberPortfolioService:
                 allowed_actions.append(BIND_SOURCE)
             if supervisor and status == "source_required" and not state["portfolio"] and pending_ref is None and confirmed_ref is None:
                 allowed_actions.append(REQUEST_REFERENCE)
-            if supervisor and pending_ref is not None:
+            if supervisor and pending_ref is not None and status == "mapping_pending":
                 allowed_actions.append(RECONCILE_REFERENCE)
             if (
                 (supervisor or (advisor and can_read_content))
@@ -689,12 +689,15 @@ class MemberPortfolioService:
                 return self.runtime.commands.execute(command, principal)
         return self.runtime.commands.execute(command, principal)
 
-    def _check_reference_owner(self, principal, service, state, pending):
+    def _check_reference_owner(self, principal, service, state, pending, *, query=False):
         tenant = principal.tenant_id
         auth = self._authorization(state)
+        original = next((row for row in state["authorizations"]
+                         if row["analysis_grant_id"] == pending["authorization_id"]), None)
         if (pending["customer_id"] != str(service.customer_id)
                 or pending["contract_id"] != str(service.contract_id)
-                or not auth or auth["analysis_grant_id"] != pending["authorization_id"]
+                or not auth or not original or original["member_id"] != auth["member_id"]
+                or (not query and auth["analysis_grant_id"] != pending["authorization_id"])
                 or self.eligibility.customer_for(tenant, UUID(auth["member_id"])) != service.customer_id
                 or not self.eligibility.advisor_is_authorized(tenant, UUID(pending["advisor_id"]))
                 or self._status(service, state, self.eligibility.profile_version(tenant, service.customer_id))
@@ -717,6 +720,10 @@ class MemberPortfolioService:
         if version != phase1_result.version + 1 or not pending or pending["id"] != str(request_id):
             raise PlatformError(409, "MEMBER_REFERENCE_REQUEST_CHANGED")
         self._check_reference_owner(principal, service, state, pending)
+        # Eligibility reads can wait behind a withdrawal or a reassignment.
+        if (self._require_contract(principal, command.aggregate_id) != service
+                or self._read(principal.tenant_id, command.aggregate_id)[0] != version):
+            raise PlatformError(409, "MEMBER_REFERENCE_REQUEST_CHANGED")
         try:
             receipt = self.reference_provider.create_reference(
                 principal.tenant_id, service.contract_id, service.customer_id, request_id,
@@ -1063,7 +1070,7 @@ class MemberPortfolioService:
         if original["status"] != "pending_unknown":
             raise PlatformError(409, "MEMBER_REFERENCE_REQUEST_SETTLED", "原建立請求已確認結果。")
         self._require_service_activation_capability(principal)
-        self._check_reference_owner(principal, service, state, original)
+        self._check_reference_owner(principal, service, state, original, query=True)
         if self.reference_provider is None:
             raise PlatformError(503, "MEMBER_REFERENCE_PROVIDER_UNAVAILABLE", retryable=True)
         try:

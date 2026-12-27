@@ -113,10 +113,7 @@ class MemberPortfolioEventConsumer:
         store = self.service.runtime.store
         lookup = getattr(store, "lookup_inbox", None)
         if callable(lookup):
-            try:
-                return lookup(UUID(tenant_id), CONSUMER_NAME, producer, UUID(event_id))
-            except (ValueError, TypeError):
-                return None
+            return lookup(UUID(tenant_id), CONSUMER_NAME, producer, UUID(event_id))
         with self._lock:
             return self._inbox.get((tenant_id, producer, event_id))
 
@@ -128,25 +125,22 @@ class MemberPortfolioEventConsumer:
         store = self.service.runtime.store
         record = getattr(store, "record_inbox", None)
         if callable(record):
-            try:
-                agg_id = envelope.get("aggregate_id") or (envelope.get("payload") or {}).get("contract_id")
-                record(
-                    UUID(tenant_id),
-                    CONSUMER_NAME,
-                    producer,
-                    UUID(event_id),
-                    payload_sha256=(digest if len(digest) == 64 else "0" * 64),
-                    event_type=str(envelope.get("event_type") or ""),
-                    schema_version=str(envelope.get("schema_version") or "1.0.0"),
-                    aggregate_type=str(envelope.get("aggregate_type") or AGGREGATE),
-                    aggregate_id=UUID(str(agg_id)),
-                    aggregate_version=int(envelope.get("aggregate_version") or 1),
-                    sequence_no=int(envelope.get("sequence_no") or 1),
-                    result_code=result_code,
-                )
-                return
-            except (ValueError, TypeError):
-                pass
+            agg_id = envelope.get("aggregate_id") or (envelope.get("payload") or {}).get("contract_id")
+            record(
+                UUID(tenant_id),
+                CONSUMER_NAME,
+                producer,
+                UUID(event_id),
+                payload_sha256=(digest if len(digest) == 64 else "0" * 64),
+                event_type=str(envelope.get("event_type") or ""),
+                schema_version=str(envelope.get("schema_version") or "1.0.0"),
+                aggregate_type=str(envelope.get("aggregate_type") or AGGREGATE),
+                aggregate_id=UUID(str(agg_id)),
+                aggregate_version=int(envelope.get("aggregate_version") or 1),
+                sequence_no=int(envelope.get("sequence_no") or 1),
+                result_code=result_code,
+            )
+            return
         with self._lock:
             self._inbox[(tenant_id, producer, event_id)] = (digest, result_code)
 
@@ -176,16 +170,6 @@ class MemberPortfolioEventConsumer:
                 if tenant == tenant_id
             )
 
-    def clear_review(self, tenant_id: UUID, contract_id: UUID) -> None:
-        """Retained for explicit operator clearance only; never called by re-authorization."""
-        with self._lock:
-            keys = [
-                key for key, row in self._remaining_reviews.items()
-                if key[0] == tenant_id and row.contract_id == contract_id
-            ]
-            for key in keys:
-                self._remaining_reviews.pop(key, None)
-
     def consume(self, envelope: dict[str, Any]) -> ConsumeOutcome:
         tenant_id = envelope.get("tenant_id")
         event_id = envelope.get("event_id")
@@ -195,7 +179,14 @@ class MemberPortfolioEventConsumer:
         if not tenant_id or not event_id:
             return ConsumeOutcome("ignored", "invalid_envelope")
         guard = getattr(self.service.runtime.store, "consumer_lock", None)
-        with guard(UUID(tenant_id), producer, event_id) if guard else self._lock:
+        try:
+            tenant = UUID(tenant_id)
+            if guard:
+                UUID(event_id)
+                UUID(envelope.get("aggregate_id") or (envelope.get("payload") or {}).get("contract_id"))
+        except (ValueError, TypeError, AttributeError):
+            return ConsumeOutcome("ignored", "invalid_envelope")
+        with guard(tenant, producer, event_id) if guard else self._lock:
             prior = self._store_inbox_lookup(tenant_id, producer, event_id)
             if prior is not None:
                 if prior[0] != digest:

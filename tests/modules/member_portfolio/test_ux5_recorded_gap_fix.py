@@ -973,3 +973,23 @@ def test_round3_assembled_history(portfolio):
     ok(p.post(MEMBER, p.route + "/privacy-requests", {"kind": "delete", "reason": "刪除"}, version=p.version()))
     p.view()
     assert (expired, historical, bool(stop), metric(utc_now(), "consent_withdrawal_enforcement_time") == stop) == (0, 0, True, True)
+
+
+def test_round3_pending_across_withdrawal(portfolio, monkeypatch):
+    from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+    p = portfolio
+    monkeypatch.setattr(p.world, "workers", [w for w in p.world.workers if w[0] != "M02.member_reference_reconcile"])
+    provider = SyntheticExternalReferenceAdapter(lose_next_receipt=True)
+    _service(p).reference_provider = provider
+    ok(p.consent(ANALYSIS))
+    path = p.route + "/reference-requests"
+    request = ok(p.post(SUPERVISOR, path, {"advisor_id": p.seeder.actor(ADVISOR)}, version=p.version()))
+    query = f"{path}/{request.json()['adoption_report_id']}/reconcile"
+    ok(p.consent())
+    assert "reconcile_member_external_reference" not in p.view()["allowed_actions"]
+    assert p.post(SUPERVISOR, query, {}, version=p.version()).status_code == 409
+    assert provider.query_calls == 0
+    ok(p.consent(ANALYSIS))
+    ok(p.post(SUPERVISOR, query, {}, version=p.version()))
+    assert p.view()["status"] == "reference_confirmed"
+    assert (provider.create_calls, provider.query_calls) == (1, 1)
