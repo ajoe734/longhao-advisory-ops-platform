@@ -89,3 +89,30 @@ def test_every_sold_service_requires_reassessment_after_refresh():
     assert total == 12_870
     assert not leaks, (len(leaks), leaks[:2])
     assert not unclassified, (len(unclassified), unclassified[:2])
+
+
+def test_joint_denial_preserves_original_decisions_across_refresh_and_revision_round_trip():
+    import json
+    from modules.kyc_suitability.postgres_repository import _encode, _unpack
+
+    codes = ["RESEARCH_ACCESS", "leveraged_fx", "third"]
+    decisions = dict(zip(codes, ("suitable", "not_suitable", "conditional"), strict=True))
+    row = SuitabilityAssessment(
+        id="joint", tenant_id="t", application_id="a", customer_id="c", kyc_submission_id="s",
+        questionnaire_version="q", rule_version="v", assessed_at=START, status="not_suitable",
+        service_codes=codes, service_decisions=decisions.copy(),
+    )
+    key = ("t", row.id)
+    original = _encode(key, row)
+    assert b'"reassessment_due_services"' not in original
+    restored = _unpack(json.loads(original))
+    assert _encode(*restored) == original
+
+    mark_standing_assessments_reassessment_due([restored[1]], START + timedelta(days=1))
+    saved = _encode(*restored)
+    _, refreshed = _unpack(json.loads(saved))
+    assert refreshed.reassessment_due_services == frozenset({"research_access", "third"})
+    assert refreshed.status == "not_suitable" and refreshed.denied_services == {"leveraged_fx"}
+    assert refreshed.service_decisions == decisions and refreshed.version == row.version + 1
+    assert not mark_standing_assessments_reassessment_due([refreshed], START + timedelta(days=2))
+    assert _encode(key, refreshed) == saved

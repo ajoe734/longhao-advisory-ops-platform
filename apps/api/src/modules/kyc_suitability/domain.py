@@ -257,6 +257,8 @@ class SuitabilityAssessment:
     risk_tolerance: str | None = None
     # The rule applied to each service alone. None when an authorizer replaced the rule's decision.
     service_decisions: dict[str, str] | None = None
+    # A joint denial keeps its verdict when the other services it assessed fall due.
+    reassessment_due_services: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.status not in _SUITABILITY_STATES:
@@ -290,6 +292,36 @@ class SuitabilityAssessment:
         }
 
 
+@dataclass(frozen=True)
+class ServiceAssessment:
+    assessment: SuitabilityAssessment
+    status: str
+
+
+def standing_assessments_by_service(ordered: list[SuitabilityAssessment]) -> dict[str, ServiceAssessment]:
+    """Resolve each assessed service in version order, before filtering to the services sold.
+
+    A joint denial supplies evidence for the other services only if they lack a standing
+    assessment. It cannot clear an earlier denial or an outstanding reassessment.
+    A denial without service attribution applies to every code on that assessment.
+    """
+    standing: dict[str, ServiceAssessment] = {}
+    for row in ordered:
+        denied = row.denied_services
+        for raw in row.service_codes:
+            code = raw.strip().lower()
+            status = row.status
+            if denied is not None and raw not in denied:
+                if code in standing:
+                    continue
+                # Missing attribution cannot supply a positive decision.
+                status = (row.service_decisions or {}).get(raw, "not_suitable")
+                if code in row.reassessment_due_services:
+                    status = "reassessment_due"
+            standing[code] = ServiceAssessment(row, status)
+    return standing
+
+
 def mark_standing_assessments_reassessment_due(
     assessments: list[SuitabilityAssessment],
     now: datetime,
@@ -302,24 +334,26 @@ def mark_standing_assessments_reassessment_due(
     ordered = sorted(assessments, key=lambda row: row.version)
     if not ordered:
         return []
-    standing: dict[str, SuitabilityAssessment] = {}
-    for row in ordered:
-        covered = row.service_codes if row.denied_services is None else row.denied_services
-        for code in covered:
-            standing[code.strip().lower()] = row
-    target_ids = {row.id for row in standing.values() if row.status in {"suitable", "conditional"}}
+    standing = standing_assessments_by_service(ordered)
+    targets: dict[str, set[str]] = {}
+    for code, decision in standing.items():
+        if decision.status in {"suitable", "conditional"}:
+            targets.setdefault(decision.assessment.id, set()).add(code)
     if not standing and ordered[-1].status in {"suitable", "conditional"}:
-        target_ids.add(ordered[-1].id)
-    if not target_ids:
+        targets[ordered[-1].id] = set()
+    if not targets:
         return []
 
     updated: list[SuitabilityAssessment] = []
     prev_version = 0
     shifting = False
     for row in ordered:
-        if row.id in target_ids:
+        if row.id in targets:
             shifting = True
-            row.status = "reassessment_due"
+            if row.status == "not_suitable":
+                row.reassessment_due_services |= targets[row.id]
+            else:
+                row.status = "reassessment_due"
             row.version = max(row.version + 1, prev_version + 1)
             row.updated_at = now
             updated.append(row)

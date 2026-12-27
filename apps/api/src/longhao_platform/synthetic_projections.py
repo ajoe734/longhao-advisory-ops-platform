@@ -19,6 +19,7 @@ from longhao_platform.synthetic_world import SyntheticWorld
 
 if TYPE_CHECKING:
     from modules.aml_cft.ports import OriginalPayment
+    from modules.kyc_suitability.domain import ServiceAssessment
 
 
 def _parse(value: str | None) -> datetime | None:
@@ -240,14 +241,14 @@ def project_kyc_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     ))
 
 
-def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[dict[str, Any], set[str]]:
-    """The latest assessment that decides each service this application sells, and the services never assessed.
+def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[dict[str, ServiceAssessment], set[str]]:
+    """Use M03's standing assessments for sold services and identify any never assessed.
 
-    An assessment of other services decides nothing here. Nor does a combined denial that the rule ties to
-    other services, though it did assess these. A denial it cannot tie to a service covers every service it
-    assessed. Assessments recorded before the latest customer signature after a revision are ignored,
-    matching ``M01EventConsumer._assessed_before_revision``.
+    Ignore assessments before a revised application's latest customer signature,
+    matching M01EventConsumer._assessed_before_revision.
     """
+    from modules.kyc_suitability.domain import standing_assessments_by_service
+
     sold = {row["service_code"].strip().lower() for row in application.service_selections}
     signed = _read(world, "M01", lambda state: [
         row.applied_at for row in state.inbox.values()
@@ -263,12 +264,8 @@ def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[di
          and (cutoff is None or (row.assessed_at or row.created_at) >= cutoff)),
         key=lambda row: row.version,
     ))
-    decided, unassessed = {}, set(sold)
-    for row in assessments:
-        covered = row.service_codes if row.denied_services is None else row.denied_services
-        decided.update(dict.fromkeys(sold & {code.strip().lower() for code in covered}, row))
-        unassessed -= {code.strip().lower() for code in row.service_codes}
-    return decided, unassessed
+    standing = standing_assessments_by_service(assessments)
+    return {code: standing[code] for code in sold & standing.keys()}, sold - standing.keys()
 
 
 def project_kyc_refresh_to_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
@@ -318,9 +315,9 @@ def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) ->
         return  # M01 did not take it, for example because the customer has replaced the terms it was about.
     if application is not None and application.service_selections:
         decided, unassessed = _suitability_by_service(world, application)
-        if all(row.id != assessment_id for row in decided.values()):
+        if all(item.assessment.id != assessment_id for item in decided.values()):
             return
-        denials = [row for row in decided.values() if row.status == "not_suitable"]
+        denials = [item.assessment for item in decided.values() if item.status == "not_suitable"]
         if denials:
             assessment_id, state = max(denials, key=lambda row: row.version).id, "not_suitable"
         elif unassessed:
