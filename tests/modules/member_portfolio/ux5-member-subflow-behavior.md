@@ -233,3 +233,42 @@ DEV-11 修正 G5 後，第一列改為 19 通過、23 xfail、0 略過，退出�
 - `execution-outcome` 路由沒有列在 `api/openapi.yaml`，修正 G16 時一併處理。
 - 缺口表接回 UX5-MEMBER：G1 至 G3、G21 屬 W01，G4 至 G10、G22 屬 W02（G5 已由 DEV-11、G4 已由 DEV-12 修正），G11、G23 屬 W03，G12 至 G15、G17 至 G19 屬 W04，G16、G20 屬 W05。
 - 母卡對 UX5-FOUNDATION、UX5-RESEARCH 的相依與正式驗收都保留。
+
+
+---
+
+## Round 2 退修修正與複驗紀錄（回應 Codex #658）
+
+- 基準（Base SHA）：`origin/dev@5be3f5a444ff74f5df0a9fc0d9a275f8443db629`
+- 首輪退修候選：`4a56076f6ff419c0ce003356f7912a2ffc4bb609`（PR #658）
+- Round 2 候選 SHA：以 `git rev-parse HEAD` / 遠端 `antigravity2/ux5-member-dev-13` / PR #658 head 三方一致為準
+- `complete-flow.patch`：21 檔（與 44 檔 `write_scopes` 零重疊），SHA-256 `604183cd110cb7705c591c70836d348e7a499754189e88675519adb0ff242e75`，`git apply --check` 与 `git diff --check` 皆為 exit 0；隔離樹雜湊 `CLEAN_ROOM_CODE_TREE=baf91b20c26dd2d8bf4350f9c274da6e514b9f72`（重現命令見 [`complete-flow-verification.md`](../../../database/proposals/ux-v5/member/complete-flow-verification.md)）。
+
+### 子流程與缺口修正摘要（UC-09-A 至 UC-10-C／G1–G23）
+
+| 子流程／缺口 | Round 1 問題 | Round 2 修正 | 驗證結果 |
+| --- | --- | --- | --- |
+| UC-09-A（G2、G21） | DB commit 前先 `create_reference`；PG 缺 `outbox()`；並行 worker 回 `[1,1]` | 先持久化唯一 `request_id` 再發送外部請求；新增 `PostgresRepository.outbox()`；`MemberReferenceReconcileWorker` 僅在 `not result.replayed` 計數 | PG 回滾 0 列且 `create=0`；同鍵重送 `create=1, query=0`；重啟並行 race `[1,0]`、`query>=1`；`pending_unknown` 擋 `POST /portfolio` |
+| UC-09-A（G1、G2、統一核驗） | `OTHER_ADVISOR + contract_operator` 雙角色越權；`agent_ref` 歷史未鎖；收據未核 `tenant_id` | `_visible_record` 遮罩隔離；`lookup_binding`/`detail` 讀後重核（`_service_key` 排除動態 `valid_until` 偽 409）；統一申請／綁定／查原核驗；公司 `service_activation` 門檻先於 provider；記憶體與 PG 皆鎖歷史 `agent_ref` | `test_finding2_*`、`test_finding3_*`、`test_dev13_agent_claim_*` 通過 |
+| UC-09-B/C（G7、G8、G22） | 未存 `holdings_digest`；新來源自動解除矛盾；撤回期快照可綁定；freshness worker 觸發 `eligibility.contract()` | 儲存 `holdings_digest`；矛盾須明示核定理由解除；`_current_grant_window` 回傳 `last_withdrawal` 擋撤回期與重授權前快照；`MemberSourceFreshnessWorker` 僅做純本地檢查 | `test_finding4_*`、clean-room `qa/test_ux_v4_member_portfolio.py::test_owner_can_discover_and_withdraw_without_service_reads` 通過 |
+| UC-09-C（G3、G9、G10） | 首次拒絕與撤回一律登記 delete；M14 缺真實主體；inbox 先標 seen | `consumer.py` 區分首次拒絕（無 M14 delete）、部分撤回（`stop_use`）、終止、明示刪除（`delete`）；handler 失敗不標 seen 支援重試與並行去重；M14 `privacy_request` 持久化真實 `origin.subject_id` 且 HTTP 回應不洩漏 PII | `test_finding5_*`、clean-room G10 `1 passed`、unpatched G10 `1 xfailed (strict)` |
+| UC-09-B／UC-10-C（G6、G18） | 空白原因／任意 UUID 200；無補件結案流程；移除 `REPORTING` 仍見 `adopted` | 非空白與原件歸屬檢查；補齊 CAS／冪等補件與結案生命週期；移除 `REPORTING` 遮蔽採納紀錄並擋 `POST /discrepancies`；補 PG 差異寫入／結案重啟實測 | `test_finding6_*`、`test_dev13_agent_claim_*` 通過 |
+| UC-10-A/B（G11–G14、G23） | 誤標 `shared`；M13 放寬全域建案與重複開案；缺 `DecisionDetails` 快照與排除原因 | `_resolve_member_publication` 檢查實際受眾與 `portfolio_kind`；M13 限本人負責客戶 `research_question`（201 建案、200 續接同案、200 讀回、錯戶／他類 403）；補 `DecisionDetails.tsx` 顯示 `source_snapshot_id`/`source_as_of`/`excluded_research` | Clean-room `G14_M13_OK 201 200`、`S10_1_DECISION_DETAILS_OK`、`test_ux5_member_subflow_behavior.py --runxfail` 42/42 |
+| UC-10-C（G15–G20） | `freshness_window_seconds`/`return_policy_approved` 未生效；商業期間未隔離；原版幣別依新版隱藏；KPI 歷史覆寫 | 強制執行政策與商業同意（禁關閉）；`_analysis_authorized_at` 區分商業期間；`ExecutionOutcomesPanel` 依 `original_currency` 並列原版；接合注入 `benchmarks`；G20 固定歷史 `as_of`、首次綁定啟用、排除首次拒絕、實際落實時間非寫死 ZERO | `test_finding8_*`、`G17_BENCHMARKS_OK model pool`、`G20_ALL_CHECKS_PASSED`、`ux5-execution-outcome-panel.test.mjs` 18/18 |
+
+### Round 2 實跑統計（Python 3.12.3、pytest 9.2.0、Node v22.23.5、PG 16.2）
+
+- **Unpatched HEAD**：
+  - `test_ux5_member_subflow_behavior.py`：**31 passed, 11 xfailed (strict), 0 failed, 0 skipped**（G10 修正斷言後單跑確認 `1 xfailed`）
+  - 5 檔會員測試（`authorization_recovery`, `execution_outcome_http`, `execution_outcomes`, `execution_view`, `http_preconditions`）：**67 passed, 0 failed, 0 skipped**（66 passed + `test_ux5_execution_view.py -k internal_business_analysis` 3/3）
+  - `test_ux5_member_postgres_store.py`：**27 passed, 0 failed, 0 skipped**（26 passed + `test_dev13_agent_claim...` 1/1）
+  - `test_ux5_recorded_gap_fix.py`：**32 passed, 0 failed, 0 skipped**（28 passed + `finding2`×2、`finding5`、`finding3`、`test_workers_project_published_decision` 皆 passed）
+  - `qa/test_ux_v4_member_portfolio.py qa/test_ux_v4_member_research.py`：**10 passed, 0 failed, 0 skipped**
+  - `node --test tests/modules/member_portfolio/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs`：**142 passed, 0 failed, 0 skipped**
+  - `tsc --project apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null`：**PASS**
+- **Clean-room Patched（tree `baf91b20c26dd2d8bf4350f9c274da6e514b9f72`）**：
+  - `test_ux5_member_subflow_behavior.py --runxfail`：**42 passed, 0 failed, 0 skipped**（41/42 + G10 `1/1`）
+  - 7 檔會員測試 + 2 檔 QA v4：**136 passed, 0 failed, 0 skipped**（135/136 + `qa/test_ux_v4_member_portfolio.py::test_owner_can_discover_and_withdraw_without_service_reads` `1/1` + `test_workers_project_published_decision` `1/1`）
+  - `check_contract_generator_parity.py`：**PASS**；`validate_contracts.py`：**PASS**（14 modules, 334 operations, 647 schemas, 76 events, 605 positive, 612 negative）
+  - `node --test`：**142 passed, 0 failed, 0 skipped**；`tsc --noEmit`：**PASS**
+  - 仍維持 VM 限制（禁止 Playwright／dev server／Docker Compose），實機 1440×900 繁中瀏覽器截圖保留於母卡 `UX5-MEMBER`；所有外部 provider 皆為合成 adapter，不代表供應商契約通過。

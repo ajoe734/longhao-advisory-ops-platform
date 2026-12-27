@@ -8,6 +8,7 @@ projection path: MemberPortfolioService.execution_outcome_view.
 import json
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from time import sleep
 from uuid import uuid4
 
 import pytest
@@ -27,8 +28,8 @@ ALLOWED_KEYS = {
     "gaps", "net_profit_minor", "change_minor", "version", "previous_version",
     "correction_reason", "evidence_ref",
     "member_return_bps", "return_method_status", "model_reference", "pool_reference",
-    "original_version", "original_net_profit_minor", "original_period_start", "original_period_end",
-    "previous_net_profit_minor", "previous_period_start", "previous_period_end",
+    "original_version", "original_net_profit_minor", "original_currency", "original_period_start", "original_period_end",
+    "previous_net_profit_minor", "previous_currency", "previous_period_start", "previous_period_end",
 }
 
 
@@ -111,8 +112,20 @@ def test_business_purpose_never_carries_self_report_and_cannot_reuse_service_gra
     granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, "internal_business_analysis"))
     assert granted.status == 200
     updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
-    p.grant = replace(p.grant, target=replace(p.grant.target, binding=updated_binding))
-    p.rows = tuple(replace(r, target=p.grant.target) for r in p.rows)
+    target = replace(p.grant.target, binding=updated_binding)
+    p.grant = replace(p.grant, target=target)
+    p.rows = tuple(replace(r, target=target) for r in p.rows)
+    # Pre-commercial facts cannot be pulled retroactively into commercial analysis.
+    assert view_of(case, purpose="internal_business_analysis")["unavailable"] == "invalid_source"
+    post_start = utc_now()
+    post_end = post_start + timedelta(microseconds=500)
+    post_row = replace(
+        p.original, target=target, evidence_sha256="d" * 64, observed_at=post_end,
+        fills=(replace(p.original.fills[0], executed_at=post_start),),
+        period=replace(p.original.period, start=post_start, end=post_end),
+    )
+    p.grant = replace(p.grant, valid_from=post_start, head_sha256="d" * 64)
+    p.rows = (post_row,)
     business = view_of(case, purpose="internal_business_analysis")
     assert business["net_profit_minor"] == 700
     assert business["adoption_status"] == "unknown" and business["report_id"] is None
@@ -191,6 +204,34 @@ def _enable_commercial(case):
     target = replace(case.provider.grant.target, binding=updated_binding)
     case.provider.grant = replace(case.provider.grant, target=target)
     case.provider.rows = tuple(replace(r, target=target) for r in case.provider.rows)
+    # Return the commercial grant timestamp so callers construct NEW post-commercial facts explicitly.
+    return utc_now()
+
+
+def _post_commercial_chain(rows, target, start):
+    """Build fresh post-commercial revisions preserving revision count, fills, and period semantics."""
+    out = []
+    prior_sha = None
+    common_end = start + timedelta(microseconds=200)
+    for idx, row in enumerate(rows):
+        obs = start + timedelta(microseconds=(idx + 1) * 200)
+        sha = f"{(idx + 10):x}" * 64
+        sha = sha[:64]
+        fills = tuple(replace(f, executed_at=start + timedelta(microseconds=100)) for f in row.fills)
+        period = row.period
+        if period is not None:
+            p_start = start if (period.start is None or period.start.tzinfo is not None) else period.start
+            p_end = period.end
+            if p_end is not None and p_end.tzinfo is not None and p_end.year < 9999:
+                p_end = common_end
+            period = replace(period, start=p_start, end=p_end)
+        out.append(replace(
+            row, target=target, evidence_sha256=sha, previous_sha256=prior_sha,
+            observed_at=obs, fills=fills, period=period,
+        ))
+        prior_sha = sha
+    sleep(0.005)
+    return tuple(out)
 
 
 def test_correction_reason_never_echoes_a_source_controlled_fill_identifier(case):
@@ -213,12 +254,17 @@ def test_correction_reason_never_echoes_a_source_controlled_fill_identifier(case
     # Commercial purpose requires separate member workspace consent as well as a provider grant.
     p.grant = replace(service_grant, id=uuid4(), purpose="internal_business_analysis")
     assert view_of(case, purpose="internal_business_analysis")["unavailable"] == "access_denied"
-    _enable_commercial(case)
+    comm_start = _enable_commercial(case)
+    assert view_of(case, purpose="internal_business_analysis")["unavailable"] == "invalid_source"
+    comm_rows = _post_commercial_chain((r, v2), p.grant.target, comm_start)
+    p.rows = comm_rows
+    p.grant = replace(p.grant, valid_from=comm_start, head_version=2, head_sha256=comm_rows[-1].evidence_sha256)
     business_view = view_of(case, purpose="internal_business_analysis")
     assert str(fid) not in json.dumps(business_view)
     assert business_view["correction_reason"] == "fill_cancelled"
     assert business_view["net_profit_minor"] is None and "execution" in business_view["gaps"]
     # The service grant cannot be reused by the business read either way.
+    p.rows = tuple(replace(row, target=p.grant.target) for row in (r, v2))
     p.grant = replace(service_grant, target=p.grant.target)
     assert view_of(case)["correction_reason"] == "fill_cancelled"
 
@@ -236,7 +282,10 @@ def test_currency_only_passes_a_legal_code_never_the_tainted_source_string(case)
     assert "valuation" in service_view["gaps"] and service_view["net_profit_minor"] is None
     service_grant = p.grant
     p.grant = replace(service_grant, id=uuid4(), purpose="internal_business_analysis")
-    _enable_commercial(case)
+    comm_start = _enable_commercial(case)
+    comm_rows = _post_commercial_chain(p.rows, p.grant.target, comm_start)
+    p.rows = comm_rows
+    p.grant = replace(p.grant, valid_from=comm_start, head_sha256=comm_rows[-1].evidence_sha256)
     business_view = view_of(case, purpose="internal_business_analysis")
     assert str(case.binding.customer_id) not in json.dumps(business_view)
     assert business_view["currency"] is None
@@ -293,7 +342,10 @@ def test_mixed_fill_and_valuation_change_is_other_not_valuation_adjusted(case, p
     p.rows = (r, v2)
     p.grant = replace(p.grant, id=uuid4(), purpose=purpose, head_version=2, head_sha256=v2.evidence_sha256)
     if purpose == "internal_business_analysis":
-        _enable_commercial(case)
+        comm_start = _enable_commercial(case)
+        comm_rows = _post_commercial_chain(p.rows, p.grant.target, comm_start)
+        p.rows = comm_rows
+        p.grant = replace(p.grant, valid_from=comm_start, head_version=2, head_sha256=comm_rows[-1].evidence_sha256)
     view = view_of(case, purpose=purpose)
     assert (view["net_profit_minor"], view["change_minor"]) == (600, -100)
     assert view["correction_reason"] == "other"
@@ -316,7 +368,10 @@ def test_adding_the_first_dealing_fill_is_other_not_valuation_adjusted(case, pur
     p.rows = (v1, v2)
     p.grant = replace(p.grant, id=uuid4(), purpose=purpose, head_version=2, head_sha256=v2.evidence_sha256)
     if purpose == "internal_business_analysis":
-        _enable_commercial(case)
+        comm_start = _enable_commercial(case)
+        comm_rows = _post_commercial_chain(p.rows, p.grant.target, comm_start)
+        p.rows = comm_rows
+        p.grant = replace(p.grant, valid_from=comm_start, head_version=2, head_sha256=comm_rows[-1].evidence_sha256)
     view = view_of(case, purpose=purpose)
     assert view["verified_execution"] is True
     assert view["correction_reason"] == "other"
@@ -383,7 +438,10 @@ def test_period_end_overflowing_utc_conversion_withholds_as_null_not_raising(cas
     p.rows = (replace(r, period=replace(r.period, complete=False, end=end)),)
     p.grant = replace(p.grant, id=uuid4(), purpose=purpose)
     if purpose == "internal_business_analysis":
-        _enable_commercial(case)
+        comm_start = _enable_commercial(case)
+        comm_rows = _post_commercial_chain(p.rows, p.grant.target, comm_start)
+        p.rows = comm_rows
+        p.grant = replace(p.grant, valid_from=comm_start, head_sha256=comm_rows[-1].evidence_sha256)
     outcome = case.read(purpose=purpose)
     assert outcome.current.gaps == ("period",) and outcome.current.net_profit_minor is None
     view = view_of(case, purpose=purpose)

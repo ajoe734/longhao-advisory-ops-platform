@@ -246,6 +246,16 @@ class MemberPortfolioService:
             raise PlatformError(403, "COMPANY_CAPABILITY_NOT_APPROVED")
 
     @staticmethod
+    def _service_key(service: MemberService) -> tuple[UUID, UUID, UUID | None, int | None, bool]:
+        return (
+            service.contract_id,
+            service.customer_id,
+            service.entitlement_id,
+            service.entitlement_version,
+            MemberPortfolioService._service_effective(service),
+        )
+
+    @staticmethod
     def _service_effective(service: MemberService) -> bool:
         return (
             service.entitlement_id is not None
@@ -570,7 +580,7 @@ class MemberPortfolioService:
                 fresh_service, fresh_version, fresh_state, fresh_status = fresh
                 fresh_can_read = self._can_read_portfolio_content(principal, fresh_service, fresh_state, fresh_status)
                 if (
-                    fresh_service != service
+                    self._service_key(fresh_service) != self._service_key(service)
                     or fresh_version != version
                     or fresh_status != status
                     or fresh_can_read != can_read_content
@@ -775,8 +785,10 @@ class MemberPortfolioService:
         })
         return self._outcome(state, command, "authorization")
 
-    def _current_grant_window(self, state: Mapping[str, Any], authorization: Mapping[str, Any]) -> tuple[datetime, bool]:
-        """Return (current analysis_grant start instant, whether a prior withdrawal ended an earlier grant)."""
+    def _current_grant_window(
+        self, state: Mapping[str, Any], authorization: Mapping[str, Any],
+    ) -> tuple[datetime, datetime | None]:
+        """Return (current analysis_grant start instant, latest withdrawal timestamp before it)."""
         grant_id = authorization.get("analysis_grant_id")
         earliest = parse_time(authorization["recorded_at"])
         for row in reversed(state.get("authorizations") or ()):
@@ -785,7 +797,7 @@ class MemberPortfolioService:
             recorded = parse_time(row["recorded_at"])
             if recorded < earliest:
                 earliest = recorded
-        had_withdrawal = False
+        last_withdrawal: datetime | None = None
         saw_active = False
         for row in state.get("authorizations") or ():
             if row.get("analysis_grant_id") == grant_id:
@@ -793,8 +805,8 @@ class MemberPortfolioService:
             if row.get("scopes"):
                 saw_active = True
             elif saw_active:
-                had_withdrawal = True
-        return earliest, had_withdrawal
+                last_withdrawal = parse_time(row["recorded_at"])
+        return earliest, last_withdrawal
 
     def _bind_source(self, current: dict | None, command: Command, principal: Principal) -> HandlerResult:
         if not self._staff(principal, SUPERVISOR):
@@ -836,16 +848,20 @@ class MemberPortfolioService:
         confirmed = self._confirmed_reference(state)
         if confirmed is not None and source.agent_ref != confirmed.get("agent_ref"):
             raise PlatformError(409, "MEMBER_REFERENCE_OWNER_MISMATCH", "來源外部參照與已確認之專屬外部參照不符。")
-        # Post-withdrawal consent window: snapshots captured before re-authorization cannot be bound.
-        grant_start, had_withdrawal = self._current_grant_window(state, authorization)
-        if had_withdrawal and (source.observed_at < grant_start or source.received_at < grant_start):
+        # Post-withdrawal consent window: snapshots captured during withdrawal or before re-authorization cannot be bound.
+        grant_start, last_withdrawal = self._current_grant_window(state, authorization)
+        previous = state["portfolio"]
+        if last_withdrawal is not None and (
+            source.received_at < grant_start
+            or (last_withdrawal <= source.observed_at < grant_start)
+            or (previous is not None and source.observed_at <= parse_time(previous["source_as_of"]))
+        ):
             raise PlatformError(
                 409, "MEMBER_SOURCE_PRECEDES_REAUTHORIZATION",
                 "撤回期間或重授權前取得之資料快照不可於重新授權後回溯使用。",
             )
         # G2: reject cross-member reuse of an exclusive agent_ref (including historical claims).
         self._ensure_agent_ref_unique(principal.tenant_id, service.contract_id, service.customer_id, source.agent_ref)
-        previous = state["portfolio"]
         if previous and parse_time(previous["source_as_of"]) > source.observed_at:
             raise PlatformError(409, "MEMBER_SOURCE_OUT_OF_ORDER")
         conflict = self._active_conflict(state)

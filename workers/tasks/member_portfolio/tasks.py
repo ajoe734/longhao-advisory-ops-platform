@@ -59,8 +59,9 @@ class MemberReferenceReconcileWorker:
                 uuid4(),
             )
             try:
-                self.service.execute(self.supervisor, command)
-                settled += 1
+                result = self.service.execute(self.supervisor, command)
+                if not result.replayed:
+                    settled += 1
             except PlatformError:
                 continue
         return settled
@@ -110,18 +111,13 @@ class MemberSourceFreshnessWorker:
             ):
                 status = "source_stale"
             else:
-                contract = self.service.eligibility.contract(self.tenant_id, contract_id)
-                if contract is None:
-                    continue
-                profile = self.service.eligibility.profile_version(self.tenant_id, contract.customer_id)
-                status = self.service._status(contract, state, profile)
+                if portfolio is not None:
+                    self._reported.pop((self.tenant_id, contract_id), None)
+                continue
             key = (self.tenant_id, contract_id)
-            if status in {"source_stale", "source_conflict", "authorization_required", "service_inactive"}:
-                marker = (status, version)
-                if self._reported.get(key) != marker:
-                    self._reported[key] = marker
-                    self._on_restricted(self.tenant_id, contract_id, status)
-                    notified += 1
-            elif status == "active":
-                self._reported.pop(key, None)
+            marker = (status, version)
+            if self._reported.get(key) != marker:
+                self._reported[key] = marker
+                self._on_restricted(self.tenant_id, contract_id, status)
+                notified += 1
         return notified

@@ -1,5 +1,6 @@
 // Real App, /entitlements and the member workspace. Only HTTP is synthetic.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -379,9 +380,8 @@ test("S09.1/S09.2/S10.2: drawer, pending unknown mapping, fresh-source notice, a
   assert.equal(screen().querySelector('[aria-label="S09.2 專屬服務啟用與授權變更抽屜"]'), null);
 });
 
-test("DEV-13: source_conflict, reference_confirmed, data-update, discrepancy, commercial opt-in and styles.css tokens", async t => {
+test("DEV-13 real HTTP responses drive S09.1/S09.2/S10.2 exact actions, history collapse, unknown delivery, commercial read, and original currency", async t => {
   const css = await readFile(new URL("../../../apps/admin/src/features/member_portfolio/styles.css", import.meta.url), "utf8");
-  // Every color value must come from a var(--token, ...) expression (no standalone hardcoded hex).
   const stripped = css.replace(/var\([^)]*\)/g, "");
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(stripped), false, "styles.css contains hardcoded hex color outside var(--token)");
   assert.match(css, /--text-primary/);
@@ -390,7 +390,146 @@ test("DEV-13: source_conflict, reference_confirmed, data-update, discrepancy, co
   assert.match(css, /--success-bg/);
   assert.match(css, /--focus/);
 
-  const { window } = new JSDOM("<main></main>", { url: "https://example.invalid/admin/?as=member#/entitlements" });
+  // Produce REAL backend HTTP JSON responses via in-process FastAPI TestClient (no server, no playwright).
+  const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+  const pyOut = execFileSync(
+    "/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python",
+    [
+      "-B", "-c",
+      `
+import json
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4, UUID
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+from longhao_platform.bus import CommandBus
+from longhao_platform.contracts import EventCatalog
+from longhao_platform.store import InMemoryAtomicStore
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID as TENANT
+from longhao_platform.types import PlatformError
+from modules.member_portfolio.http import create_router
+from modules.member_portfolio.ports import MemberDecisionReference, MemberService, MemberSourceSnapshot, ExternalReferenceReceipt
+from modules.member_portfolio.service import MemberPortfolioService, ANALYSIS, REPORTING, POLICY_VERSION, POLICY_SHA256, portfolio_ref
+from modules.member_portfolio.synthetic import SyntheticMemberInputs, SyntheticExternalReferenceAdapter
+
+CONTRACT = UUID("70000000-0000-0000-0000-000000000001")
+CUSTOMER = UUID("71000000-0000-0000-0000-000000000001")
+VALID_UNTIL = datetime.now(timezone.utc) + timedelta(days=30)
+MEMBER = PERSONAS_BY_KEY["member-a"]
+SUPERVISOR = PERSONAS_BY_KEY["member-portfolio-supervisor"]
+ADVISOR = PERSONAS_BY_KEY["member-portfolio-advisor"]
+
+class Auth:
+    def authenticate(self, req):
+        tok = req.headers.get("authorization") or req.headers.get("Authorization")
+        for p in (MEMBER, SUPERVISOR, ADVISOR):
+            if tok == p.authorization:
+                return p.principal()
+        raise PlatformError(401, "AUTH")
+
+class Elig:
+    def contracts(self, t): return (self.contract(t, CONTRACT),)
+    def contract(self, t, c):
+        return MemberService(CONTRACT, CUSTOMER, UUID("72000000-0000-0000-0000-000000000001"), 1, VALID_UNTIL) if c == CONTRACT else None
+    def owned_contract_ids(self, t, cu): return (CONTRACT,) if cu == CUSTOMER else ()
+    def profile_version(self, t, cu): return 1
+    def customer_for(self, t, m): return CUSTOMER if m == MEMBER.id else None
+    def advisor_is_authorized(self, t, a): return a == ADVISOR.id
+
+def make_app(provider=None):
+    store = InMemoryAtomicStore(EventCatalog.load(Path("events/registry.json")))
+    rt = SimpleNamespace(store=store, commands=CommandBus(store), authenticator=Auth())
+    inputs = SyntheticMemberInputs()
+    svc = MemberPortfolioService(rt, Elig(), inputs, reference_provider=provider or SyntheticExternalReferenceAdapter())
+    app = FastAPI()
+    @app.middleware("http")
+    async def cid(req, nxt):
+        req.state.correlation_id = str(uuid4())
+        return await nxt(req)
+    @app.exception_handler(PlatformError)
+    async def err(req, exc):
+        return JSONResponse(status_code=exc.status, content={"code": exc.code, "detail": exc.detail})
+    app.include_router(create_router(rt, svc), prefix="/api/v1")
+    return TestClient(app), inputs
+
+base = f"/api/v1/member-portfolio-workspaces/{CONTRACT}"
+def h(p, ver=None):
+    d = {"Authorization": p.authorization, "Idempotency-Key": str(uuid4())}
+    if ver is not None: d["If-Match"] = f'"{ver}"'
+    return d
+
+# Scenario 1: advisor active (with published decision + REPORTING) & source_conflict
+c1, i1 = make_app()
+c1.post(f"{base}/authorization", json={"scopes":[ANALYSIS,REPORTING],"policy_version":POLICY_VERSION,"policy_sha256":POLICY_SHA256}, headers=h(MEMBER, 1))
+now = datetime.now(timezone.utc)
+s1 = MemberSourceSnapshot(uuid4(), TENANT, CUSTOMER, 1, "agent-1", "ref-1", "authorized_member_snapshot", now, now, now + timedelta(days=1), sha256(b"a").hexdigest(), "cond-v2", holdings_digest="d1")
+i1.register_source(s1)
+c1.post(f"{base}/portfolio", json={"source_snapshot_id": str(s1.id), "advisor_id": str(ADVISOR.id)}, headers=h(SUPERVISOR, 2))
+ref = portfolio_ref(TENANT, CONTRACT)
+dec_at = datetime.now(timezone.utc)
+dec = MemberDecisionReference(uuid4(), TENANT, ref, CUSTOMER, "agent-1", UUID(c1.get(base, headers=h(SUPERVISOR)).json()["authorization"]["analysis_grant_id"]), 1, s1.id, dec_at, "supplemental", uuid4(), uuid4(), dec_at, CUSTOMER)
+i1.register_decision(dec)
+active_advisor = c1.get(base, headers=h(ADVISOR)).json()
+
+s2 = MemberSourceSnapshot(uuid4(), TENANT, CUSTOMER, 1, "agent-1", "ref-2", "member_self_report", now, now, now + timedelta(days=1), sha256(b"b").hexdigest(), "cond-v2", holdings_digest="d2")
+i1.register_source(s2)
+c1.post(f"{base}/portfolio", json={"source_snapshot_id": str(s2.id), "advisor_id": str(ADVISOR.id)}, headers=h(SUPERVISOR, 3))
+conflict_advisor = c1.get(base, headers=h(ADVISOR)).json()
+
+# Scenario 2: pending_unknown -> confirmed
+a2 = SyntheticExternalReferenceAdapter(lose_next_receipt=True)
+c2, _ = make_app(a2)
+c2.post(f"{base}/authorization", json={"scopes":[ANALYSIS,REPORTING],"policy_version":POLICY_VERSION,"policy_sha256":POLICY_SHA256}, headers=h(MEMBER, 1))
+r2 = c2.post(f"{base}/reference-requests", json={"advisor_id": str(ADVISOR.id)}, headers=h(SUPERVISOR, 2)).json()
+c2.post(f"{base}/reference-requests/{r2['adoption_report_id']}/reconcile", json={}, headers=h(SUPERVISOR, 3))
+confirmed_ws = c2.get(base, headers=h(SUPERVISOR)).json()
+
+# Scenario 3: pending_unknown -> not_found
+class NotFoundAdapter:
+    def create_reference(self, t, co, cu, req): raise OSError("lost")
+    def query_reference(self, t, co, cu, req): return ExternalReferenceReceipt(req, t, co, cu, "not_found")
+c3, _ = make_app(NotFoundAdapter())
+c3.post(f"{base}/authorization", json={"scopes":[ANALYSIS,REPORTING],"policy_version":POLICY_VERSION,"policy_sha256":POLICY_SHA256}, headers=h(MEMBER, 1))
+r3 = c3.post(f"{base}/reference-requests", json={"advisor_id": str(ADVISOR.id)}, headers=h(SUPERVISOR, 2)).json()
+c3.post(f"{base}/reference-requests/{r3['adoption_report_id']}/reconcile", json={}, headers=h(SUPERVISOR, 3))
+not_found_ws = c3.get(base, headers=h(SUPERVISOR)).json()
+
+print(json.dumps({
+    "contract": str(CONTRACT),
+    "active_advisor": active_advisor,
+    "conflict_advisor": conflict_advisor,
+    "confirmed_ws": confirmed_ws,
+    "not_found_ws": not_found_ws,
+}))
+`,
+    ],
+    { cwd: repoRoot, env: { ...process.env, PYTHONPATH: ".:apps/api/src" }, encoding: "utf8" },
+  );
+  const fixtures = JSON.parse(pyOut);
+  assert.ok(fixtures.conflict_advisor.allowed_actions.includes("request_member_data_update"));
+  assert.ok(fixtures.active_advisor.allowed_actions.includes("report_member_execution_discrepancy"));
+
+  const cid = fixtures.contract;
+  const activeWithUnknownDelivery = {
+    ...fixtures.active_advisor,
+    decisions: fixtures.active_advisor.decisions.map(d => ({
+      ...d, delivery_id: id(901), delivery_state: "unknown", accepted_at: null, delivered_at: null, read_at: null,
+    })),
+  };
+  const datasets = {
+    conflict: fixtures.conflict_advisor,
+    active: activeWithUnknownDelivery,
+    confirmed: fixtures.confirmed_ws,
+    not_found: fixtures.not_found_ws,
+  };
+  let mode = "active";
+  const commercialCalls = [];
+
+  const { window } = new JSDOM("<main></main>", { url: "https://example.invalid/admin/?as=advisor#/entitlements" });
   Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
   Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
   Object.defineProperty(window, "innerHeight", { value: 900, configurable: true });
@@ -398,63 +537,84 @@ test("DEV-13: source_conflict, reference_confirmed, data-update, discrepancy, co
   const root = createRoot(document.querySelector("main"));
   const originalFetch = globalThis.fetch;
   const identities = [
-    { key: "member", roles: ["member"] },
     { key: "advisor", roles: ["member_portfolio_advisor"] },
+    { key: "supervisor", roles: ["member_portfolio_supervisor"] },
   ].map(person => ({ ...person, label: person.key, authorization: "synthetic-" + person.key }));
-  let currentKey = "member";
-  const memberWs = {
-    ...workspace(contract),
-    status: "reference_confirmed",
-    allowed_actions: ["set_member_portfolio_authorization"],
-    source_conflict: {
-      source_as_of: when,
-      source_snapshot_ids: [id(91), id(92)],
-      resolved_at: null,
-    },
-  };
-  const advisorWs = {
-    ...workspace(contract),
-    status: "source_conflict",
-    allowed_actions: ["request_member_data_update", "report_member_execution_discrepancy"],
-    source_conflict: memberWs.source_conflict,
-  };
   t.after(() => {
     act(() => root.unmount());
     window.close();
     globalThis.fetch = originalFetch;
   });
   globalThis.fetch = async (url, init = {}) => {
+    const activeWs = datasets[mode];
     if ((init.method ?? "GET") === "GET") {
       if (url === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M02", status: "loaded" }] });
       if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
       if (url === "/api/v1/work-items") return Response.json({ items: [] });
-      if (url === base + "/withdrawable-authorizations") return Response.json({ items: [], next_cursor: null });
-      const activeWs = currentKey === "member" ? memberWs : advisorWs;
-      if (url === base) return Response.json({ items: [{ contract_id: contract, customer_id: activeWs.customer_id, member_portfolio_ref: null, version: activeWs.version, status: activeWs.status }], next_cursor: null });
-      if (url === base + "/" + contract) return Response.json(activeWs);
+      if (url === base) return Response.json({ items: [{ contract_id: cid, customer_id: activeWs.customer_id, member_portfolio_ref: activeWs.member_portfolio_ref, version: activeWs.version, status: activeWs.status }], next_cursor: null });
+      if (url === base + "/" + cid) return Response.json(activeWs);
+      if (url.includes("execution-outcome?purpose=internal_business_analysis")) {
+        commercialCalls.push(url);
+        return Response.json(outcome({
+          purpose: "internal_business_analysis",
+          adoption_status: "unknown", execution_status: "unknown",
+          report_id: null, reported_at: null, reported_execution_at: null,
+          version: 2, previous_version: 1,
+          currency: null, net_profit_minor: null, gaps: ["valuation"],
+          original_version: 1, original_net_profit_minor: 700, original_currency: "TWD",
+          original_period_start: when, original_period_end: "2026-12-10T00:00:00Z",
+        }));
+      }
     }
     return new Response(null, { status: 404 });
   };
   const { App } = await import(pathToFileURL(join(out, "app.js")).href);
   await act(async () => root.render(createElement(App)));
   await flush();
-  await click(contract);
-  assert.match(screen().textContent, /外部參照已確認，待關聯來源並啟用/);
-  assert.match(screen().textContent, /來源矛盾，新建議已暫停/);
-  assert.match(screen().textContent, /另行同意內部商業分析用途（未核定政策 TBD，可不勾選）/);
-
-  // Switch to advisor to verify data-update request and discrepancy forms.
-  currentKey = "advisor";
-  const select = document.querySelector(".identity select");
-  await act(async () => {
-    select.value = "advisor";
-    select.dispatchEvent(new window.Event("change", { bubbles: true }));
-  });
-  await flush();
-  await click(contract);
-  assert.match(screen().textContent, /請求資料更新原因/);
-  assert.ok(button("請求資料更新"));
+  await click(cid);
+  // 1) Real HTTP active workspace (version 4) with unknown delivery.
   assert.ok(button("提出資料差異"));
+  assert.match(screen().textContent, /交付結果未知（待查原交付）/);
+  assert.doesNotMatch(screen().textContent, /已送達：未送達/);
+  assert.ok(button("查原交付"));
+  assert.ok(button("建立／續接專業問題服務案"));
+  // Verify commercialExecutionOutcome caller + original_currency preserves v1 TWD 7.00 when v2 currency is null.
+  await click("檢視商業分析實績");
+  assert.equal(commercialCalls.length, 1);
+  assert.match(screen().textContent, /原版與更正版對照/);
+  assert.match(screen().textContent, /TWD 7\.00/);
+
+  // 2) Advance forward to real HTTP source_conflict (version 5) -> request_member_data_update.
+  mode = "conflict";
+  await click("返回契約清單");
+  await click(cid);
+  assert.match(screen().textContent, /來源矛盾，新建議已暫停/);
+  assert.ok(button("請求資料更新"));
+
+  // 3) Switch identity to supervisor (fresh fetcher session via separate mount check) for confirmed & not_found.
+  const checkSupervisorWs = async (wsKey, expectedText, expectCreate, expectReconcile) => {
+    mode = wsKey;
+    const w2 = new JSDOM("<main></main>", { url: "https://example.invalid/admin/?as=supervisor#/entitlements" });
+    Object.assign(globalThis, { window: w2.window, document: w2.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+    const r2 = createRoot(w2.window.document.querySelector("main"));
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => prevFetch(url, init);
+    await act(async () => r2.render(createElement(App)));
+    await flush();
+    await click(cid);
+    await click("檢視啟用條件");
+    assert.match(screen().textContent, expectedText);
+    if (expectCreate) assert.ok(button("確認資料並申請參照"));
+    else assert.equal(button("確認資料並申請參照"), undefined);
+    if (expectReconcile) assert.ok(button("查原建立結果"));
+    else assert.equal(button("查原建立結果"), undefined);
+    act(() => r2.unmount());
+    w2.window.close();
+    globalThis.fetch = prevFetch;
+  };
+  await checkSupervisorWs("confirmed", /外部參照已確認，待關聯來源並確認啟用/, false, false);
+  await checkSupervisorWs("not_found", /原請求查無建立結果，可重新申請參照/, true, false);
+  Object.assign(globalThis, { window, document: window.document });
 });
 
 for (const status of [403, 404]) {

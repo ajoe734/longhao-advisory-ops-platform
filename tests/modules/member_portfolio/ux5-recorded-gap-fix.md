@@ -229,3 +229,33 @@ Python 3.12.3、pytest 9.2.0、Node 22.23.5。程式與測試版本為 `4adf9262
 - 補齊模組內全部可做缺口之直接實作與驗證：G1（`contract_operator`/`contract_supervisor` 遮罩狀態視圖）、G2（跨會員專屬 `agent_ref` 唯一性）、G3（首次空用途明確拒絕）、G6（資料更新請求）、G8（同時間戳來源矛盾暫停與新來源恢復）、G16（`internal_business_analysis` 雙重許可與 `_analysis_authorized_at` 連續鏈）、G17（報酬率基點 `TBD` 與模型／pool 分欄）、G18（資料差異回報）、G19（原版／前版並陳）、G21（外部參照回執遺失僅查原請求與 append-only `_latest_reference_requests` 收斂）、G22（`fresh_source_notice`）。
 - 修正 G1 測試斷言（`test_the_supervisor_sees_the_expired_source_and_nothing_uses_it` 中 `contract-operator` 由 403 改為 200 遮罩狀態），並將 `test_g21_*`／`test_workers_*` 取得 `mp_svc` 的方式改由 `p.world.service("M02", "member_portfolio_binding")._lookup.__self__`。
 - 實跑結果：`tests/modules/member_portfolio/test_ux5_recorded_gap_fix.py` **25 passed, 0 failed, 0 skipped**（259.08s）。
+
+
+---
+
+## Round 2 退修閉環對照（Codex #658 Findings 1–10，`AI_COLLABORATION_GUIDE.md` §0.7）
+
+- 基準 SHA：`5be3f5a444ff74f5df0a9fc0d9a275f8443db629`
+- 首輪退修候選：`4a56076f6ff419c0ce003356f7912a2ffc4bb609`（PR #658）
+- Round 2 候選 SHA：以 `git rev-parse HEAD` == `origin/antigravity2/ux5-member-dev-13` == PR #658 head 為準
+- 工具版本：Python 3.12.3、pytest 9.2.0、Node v22.23.5、PostgreSQL 16.2（`pgserver`）
+
+| Finding | 舊版重現（#658） | Round 2 修正位置 | 正／負向驗證與結果 |
+| --- | --- | --- | --- |
+| 1. UC09-A G2/G21 持久化與 worker | PG `lock_prior_hash` 拋 OSError → 503 且 0 列，再送 `create=2`；`tasks.py:43` PG 缺 `outbox()` | `service.py` 先持久化唯一 `request_id` 再送出外部建立；`postgres_repository.py` 新增 `outbox()`；`tasks.py` 僅在 `not result.replayed` 計數 `settled` | `test_dev13_agent_claim...`：失敗 0 列 `create=0`；同鍵重送 `create=1, query=0`；重啟並行 worker `[1,0]`、`query>=1`（PASS） |
+| 2. 申請／綁定／查原統一核驗 | `mapping_pending` 時 `POST /portfolio` 回 200；錯 `tenant_id` 仍確認；移除 `service_activation` 仍呼叫 provider；歷史 `agent_ref` 可被搶占 | `service.py` `_bind_source`／`_dispatch_reference_creation`／`_require_service_activation_capability`／`_ensure_agent_ref_unique` | `test_finding2_company_gate_receipt_mismatch_and_historical_agent_ref_uniqueness`、`test_finding2_historical_agent_ref_uniqueness`、`test_dev13_agent_claim...`（PASS） |
+| 3. G1/G4/G5/G7/G22 多角色與讀後重核 | 未指派 `OTHER_ADVISOR + contract_operator` 可見持倉；`lookup_binding`／`detail` 等待時撤回仍回舊資料 | `service.py` `_visible_record`、`_can_read_portfolio_content`、`_service_key`、讀後重核 | `test_finding3_multirole_redaction_and_mid_read_rechecks`（雙角色遮罩、`profile_version` 與 `inputs.decisions` 暫停撤回皆回 `None`/404）（PASS） |
+| 4. UC09-B/C G7/G8 矛盾／撤回窗／worker | 未存 `holdings_digest`；新來源自動解除矛盾；撤回期快照可綁定；freshness worker 觸發 `eligibility.contract()` | `service.py` 存 `holdings_digest`、強制 `conflict_resolution_reason`、`_current_grant_window` 回傳 `last_withdrawal`；`workers/tasks/member_portfolio/tasks.py` 僅做純本地檢查 | `test_finding4_holdings_digest_conflict_governance_and_post_withdrawal_window`、clean-room `qa/test_ux_v4_member_portfolio.py::test_owner_can_discover_and_withdraw_without_service_reads`（PASS） |
+| 5. G3/G9/G10 事件語意／M14 主體／重試 | 首次拒絕與撤回一律登記 delete；M14 另造 subject；inbox 先標 seen | `consumer.py` 區分首次拒絕／部分撤回／終止／明示刪除、handler 成功後才標 seen；`postgres_repository.py` 新增 `privacy_request`/`remaining_review` 表（14 表）；`complete-flow.patch` `recovery/synthetic.py` 綁定真實 `subject_id` | `test_finding5_decline_partial_withdrawal_retry_and_concurrency`、clean-room G10（`detail["kind"]=="delete"`、HTTP 不含 PII、`stored.state["origin"]["subject_id"]==customer_id`）（PASS） |
+| 6. G6/G18 補件／結案／PG 差異 | 空白原因／任意 UUID 200；移除 `REPORTING` 仍見 `adopted` 且 `POST /discrepancies` 200 | `service.py`／`http.py` 補齊 `supplement`/`resolve` CAS 生命週期、非空白與歸屬檢查、`REPORTING` 遮罩；PG 測試實寫與重啟 | `test_finding6_blank_inputs_reporting_mask_and_lifecycles`、`test_dev13_agent_claim...`（PASS） |
+| 7. UC10-A/B G11–G15/G23 | `recipient` 取自 binding 自身；M13 放寬全域建案／重複開案 | `complete-flow.patch` `_resolve_member_publication` 檢查實際受眾與 `portfolio_kind`（`member` 不標 `shared`）；`service_cases/service.py` 限本人負責客戶 `research_question` 續接同案 | Clean-room `G14_M13_OK 201 200`、unassigned/other 403、subflow `--runxfail` 42/42（PASS） |
+| 8. UC10-C G15–G20 政策／期間／KPI | `freshness_window_seconds`/`return_policy_approved` 未生效；商業期間未隔離；原版幣別依新版隱藏；KPI 歷史覆寫 | `outcomes.py`、`execution_view.py`、`service.py` (`_analysis_authorized_at`)、`ExecutionOutcomesPanel.tsx` (`original_currency`)、`complete-flow.patch` `benchmarks` 與 `analytics/module_facts.py` | `test_finding8_*`、`test_ux5_execution_outcomes.py`、`test_ux5_execution_view.py`（共享 `common_end`）、clean-room `G17_BENCHMARKS_OK model pool`、`G20_ALL_CHECKS_PASSED`（PASS） |
+| 9. 四畫面 S09.1–S10.2 | `detail` 缺更新／差異 actions；測試自填 actions；`pending_unknown -> confirmed` 仍顯示尚未申請；`onboarding.tsx` 蓋掉原目錄 | `service.py` 精確輸出 `allowed_actions`；`MemberPortfolioScreen.tsx` 按 `id` 折疊並移除 bind 代權；補未知交付查原與 `commercialExecutionOutcome`；`complete-flow.patch` 保留 `EntitlementDirectory` 與接通 `DecisionDetails.tsx` | `ux5-execution-outcome-panel.test.mjs`（含真實 FastAPI HTTP JSON 餵入真實 `App` + JSDOM 1440×900 繁中）18/18；全套 `node --test` 142/142；`ONBOARDING_ENTITLEMENT_DIRECTORY_OK`、`S10_1_DECISION_DETAILS_OK`（PASS） |
+| 10. 接合契約與證據 | OpenAPI 缺 UX5 欄位／路徑；`git diff --check` exit 2；tree hash 不可重現 | 重建 21 檔 `complete-flow.patch`（`api/build_contracts.py` 等，空 context 行正規化），排除 3 份報告檔計算 `CLEAN_ROOM_CODE_TREE` | `git apply --check` exit 0、`git diff --check` exit 0、`check_contract_generator_parity.py` PASS、`validate_contracts.py` PASS（334 ops, 647 schemas）；`PATCH_SHA256=604183cd...`、`CLEAN_ROOM_CODE_TREE=baf91b20...` |
+
+### 限制與未驗證項目
+
+- **VM 限制**：禁止啟動 `pnpm dev`、`pnpm exec playwright`、`playwright test`、`docker compose`。四畫面 1440×900 繁中實機瀏覽器截圖保留予母卡 `UX5-MEMBER`；本輪已以真實 FastAPI HTTP + JSDOM 1440×900 繁中驗證。
+- **外部邊界**：所有外部 provider（Pantheon、對帳單、交付回執、身分）均為合成 adapter；未修改 Pantheon、LegendFlow 或 Agora/Servant；mock 通過不等於供應商契約通過。
+- **業務政策**：新鮮度門檻、報酬公式、商業用途與 KPI 口徑維持 `TBD` 可配置預設值。
+- **母卡保留**：`UX5-MEMBER` 對 `UX5-RESEARCH` 相依、`operational_acceptance_sha`、`ux_v5_acceptance_report` 維持保留。
