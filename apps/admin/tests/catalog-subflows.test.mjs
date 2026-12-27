@@ -648,3 +648,46 @@ assert h.review(prior["id"], prior["version"], cases.SUPERVISOR, "pause").status
   assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
   assert.deepEqual(await ui.server.run("result = public()"), []);
 });
+
+for (const existing of ["keep_paused", "resume_verified"]) {
+  test(`UC-02-C scheduled direct resume respects the pause through the start time (${existing})`, async t => {
+    const ui = await mount(t, { as: "supervisor", prepare: `
+links("model-a", ("active_service", 1), ("contract_terminated", 4))
+second, start = cases._scheduled_material_listing(h)
+paused = h.review(second["id"], second["version"], cases.SUPERVISOR, "pause",
+                  extra={"pause_scope": ${JSON.stringify(stopAdvice)}}).json()
+assert h.confirm_resume_risk(paused).status_code == 200` });
+    const row = () => ui.row("model-a", 2);
+    await ui.click("查看恢復條件", row);
+    await until(() => ui.resume()?.querySelector("form"));
+    const prompt = text(ui.resume());
+    await ui.set(ui.resume, { existing_services: existing,
+      ...(existing === "resume_verified" ? { ["service:" + id(1)]: "resume" } : {}),
+      reason_code: "synthetic_resume", evidence_ref: "synthetic://resume", source_recovery_evidence_ref: "synthetic://recovery",
+      source_freshness_valid_until: "2099-01-01T08:00", data_freshness: "synthetic://freshness", display_rights: "synthetic://rights" });
+    await ui.click("核對恢復內容", ui.resume);
+    await ui.click("確認恢復訂閱", ui.resume);
+    await until(() => text(ui.resume()).includes("過時訊號不補發"));
+    const receipt = text(ui.resume());
+    assert.equal(body(ui.server.posts("/resumes")[0]).resume_scope.existing_services, existing);
+    await ui.server.run('h.accept(h.list_staff().json()["items"][0])');
+    await ui.reload();
+    await ui.open("model-a", 2);
+    assert.deepEqual(await ui.server.run("result = public()"), []);
+    assert.match(text(ui.details()), /新訂閱：暫停；既有服務：停止特定新建議；後續責任人 合成主管/);
+    assert.match(prompt, /生效且確認同步後/);
+    assert.match(receipt, /恢復已排程/);
+    assert.doesNotMatch(receipt, /恢復完成/);
+    const select = ui.document.querySelector('[aria-label="型錄篩選"] select');
+    select.value = "open";
+    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+    await until(() => ui.rows().length === 0);
+    await ui.click("清除篩選");
+    await ui.server.run('RealClock.now = datetime.fromisoformat(payloads("portfolio.catalog_resumed")[0]["effective_at"])');
+    await ui.reload();
+    await ui.open("model-a", 2);
+    assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 2, "description-v2"]]);
+    assert.match(text(ui.details()), existing === "keep_paused"
+      ? /新訂閱：開放；既有服務：停止特定新建議；後續責任人 合成主管/ : /新訂閱：開放；既有服務：依核定範圍續行/);
+  });
+}
