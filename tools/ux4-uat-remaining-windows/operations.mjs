@@ -2103,7 +2103,7 @@ async function runScreen(ctx) {
       await customerInput.focus();
       await ctx.page.keyboard.press("Tab");
       ctx.interact("keyboard", "F03 鍵盤篩選切換", "Tab");
-      const compareTable = matchingSection.locator("table").filter({ has: matchingSection.locator("caption", { hasText: "模型組合比較" }) });
+      const compareTable = matchingSection.locator("table").filter({ hasText: "模型組合比較" });
       const compareRows = compareTable.locator("tbody tr");
       await compareRows.first().waitFor({ state: "visible" });
       const rowCount = await compareRows.count();

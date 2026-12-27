@@ -2406,6 +2406,7 @@ def _validate_kpi_dom_checks(
     metric_id: str,
     original_ids: dict[str, object],
     get_dom,
+    get_dom_all,
     require_exact_str,
     *,
     is_f21: bool = False,
@@ -2421,14 +2422,15 @@ def _validate_kpi_dom_checks(
 
     require_exact_str("source version", f"{source} · {original_ids['source_version']}")
 
-    drill_row = get_dom("drill heading")
-    drill_val = str(drill_row["actual"])
+    drill_rows = get_dom_all("drill heading")
     drill_prefix = f"{title}來源紀錄"
-    require(
-        drill_row["expected"] == drill_val
-        and (drill_val == drill_prefix or (drill_val.startswith(drill_prefix + " · ") and len(drill_val) > len(drill_prefix) + 3)),
-        f"{item_id}: 'drill heading' must match {drill_prefix!r} (optionally ' · <group>'), got {drill_row!r}",
-    )
+    for drill_row in drill_rows:
+        drill_val = str(drill_row["actual"])
+        require(
+            drill_row["expected"] == drill_val
+            and (drill_val == drill_prefix or (drill_val.startswith(drill_prefix + " · ") and len(drill_val) > len(drill_prefix) + 3)),
+            f"{item_id}: 'drill heading' must match {drill_prefix!r} (optionally ' · <group>'), got {drill_row!r}",
+        )
 
     denom_row = get_dom("denominator")
     denom_val = str(denom_row["actual"])
@@ -2514,10 +2516,23 @@ def _validate_business_dom_values(
     original_ids: dict[str, object],
     assertions: list[dict[str, object]],
 ) -> None:
-    def get_dom(check_name: str) -> dict[str, object]:
+    def get_dom_all(check_name: str) -> list[dict[str, object]]:
         rows = [a for a in assertions if a["kind"] == "dom" and a["check"] == check_name]
+        require(len(rows) >= 1, f"{item_id}: missing DOM check {check_name!r}")
+        return rows
+
+    def get_dom(check_name: str) -> dict[str, object]:
+        rows = get_dom_all(check_name)
         require(len(rows) == 1, f"{item_id}: missing or ambiguous DOM check {check_name!r}")
         return rows[0]
+
+    def require_all_contains(check_name: str, needle: str) -> None:
+        require(needle != "", f"{item_id}: empty expected value for {check_name!r}")
+        for row in get_dom_all(check_name):
+            require(
+                _contains_field(str(row["expected"]), needle) and _contains_field(str(row["actual"]), needle),
+                f"{item_id}: {check_name!r} must verify {needle!r}, got expected={row['expected']!r} actual={row['actual']!r}",
+            )
 
     def require_contains(check_name: str, needle: str) -> None:
         require(needle != "", f"{item_id}: empty expected value for {check_name!r}")
@@ -2525,6 +2540,14 @@ def _validate_business_dom_values(
         require(
             _contains_field(str(row["expected"]), needle) and _contains_field(str(row["actual"]), needle),
             f"{item_id}: {check_name!r} must verify {needle!r}, got expected={row['expected']!r} actual={row['actual']!r}",
+        )
+
+    def require_actual_contains(check_name: str, needle: str) -> None:
+        require(needle != "", f"{item_id}: empty expected value for {check_name!r}")
+        row = get_dom(check_name)
+        require(
+            _contains_field(str(row["actual"]), needle),
+            f"{item_id}: {check_name!r} actual must contain {needle!r}, got actual={row['actual']!r}",
         )
 
     def require_exact_str(check_name: str, target: str) -> None:
@@ -2540,7 +2563,7 @@ def _validate_business_dom_values(
             require_exact_str(name, EXACT_DOM_FIELDS[name])
 
     if item_id.startswith("KPI-"):
-        _validate_kpi_dom_checks(item_id, item_id[4:], original_ids, get_dom, require_exact_str)
+        _validate_kpi_dom_checks(item_id, item_id[4:], original_ids, get_dom, get_dom_all, require_exact_str)
     elif item_id == "X5":
         require_contains("x5_control_publication", str(original_ids["publication_id"]))
         require_contains("x5_control_delivery", str(original_ids["delivery_id"]))
@@ -2567,7 +2590,7 @@ def _validate_business_dom_values(
         require_exact_str("uc16_payment_visible", f"{original_ids['payment_id']} · paid · 36000 TWD")
         require_exact_str("uc16_contract_visible", str(original_ids["contract_id"]))
         require_contains("uc16_service_line_visible", str(original_ids["invoice_line_id"]))
-        require_contains("uc16_service_line_visible", "34285.71 TWD")
+        require_actual_contains("uc16_service_line_visible", "34285.71 TWD")
     elif item_id == "flow-model":
         require_contains("f03_suitability_detail", "適合度詳情")
         require_exact_str("upgrade_contract_href", f"#/contracts/{original_ids['contract_id']}")
@@ -2593,7 +2616,7 @@ def _validate_business_dom_values(
         require_contains("private_version_visible", str(original_ids["report_version_id"]))
         require_contains("private_bundle_visible", str(original_ids["bundle_manifest_sha256"]))
         require_contains("private_delivery_visible", str(original_ids["delivery_id"]))
-        require_contains("private_delivery_visible", str(original_ids["publication_id"]))
+        require_actual_contains("private_delivery_visible", str(original_ids["publication_id"]))
     elif item_id == "flow-sales":
         require_contains("worklist_s01_visible", "S01")
         require_contains("sales_opportunity_visible", "業務機會")
@@ -2790,7 +2813,7 @@ def _validate_business_dom_values(
         require_exact_str("F17_maker", f"v{revision} · 退回補正 · 提案人 {maker}")
         require_exact_str("F17_checker", f"退修 · {at} · {checker}")
     elif item_id == "F18":
-        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_all_contains("audit_plans_heading", "年度／專案稽核")
         require_contains("F18_event", str(original_ids["event_id"]))
         for name in ("F18_report", "F18_reviewed_report"):
             require_contains(name, str(original_ids["report_sha256"]))
@@ -2833,7 +2856,7 @@ def _validate_business_dom_values(
         require_contains("F14_handoff_visible", "獨立法遵／申訴")
         require_exact_str("F14_response_draft", "草稿 " + str(original_ids["response_draft_id"]))
     elif item_id == "F21":
-        _validate_kpi_dom_checks(item_id, str(original_ids["metric"]), original_ids, get_dom, require_exact_str, is_f21=True)
+        _validate_kpi_dom_checks(item_id, str(original_ids["metric"]), original_ids, get_dom, get_dom_all, require_exact_str, is_f21=True)
         require_exact_str("source route", "#/finance/reconciliation")
         require_contains("snapshot", "Asia/Taipei")
         require_contains("snapshot", str(original_ids["metric_version"]))
@@ -2885,20 +2908,20 @@ def _validate_business_dom_values(
         require_contains("uc19_independent_approved", "個人交易申報・已核准・")
         require_contains("uc19_hr_sees_approved", "個人交易申報・已核准・")
     elif item_id == "UC-20.entry":
-        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_all_contains("audit_plans_heading", "年度／專案稽核")
         require_contains("uc20_plan_selected", "證據包封存")
     elif item_id == "UC-20.normal":
-        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_all_contains("audit_plans_heading", "年度／專案稽核")
         pack_sha = str(original_ids["evidence_pack_sha256"])
         require(HEX64.fullmatch(pack_sha) is not None, "UC-20.normal: evidence_pack_sha256 must be 64-hex")
         require_contains("uc20_evidence_pack_sha", pack_sha)
     elif item_id == "UC-20.exception":
         require_contains("uc20_remediation_submitted", "已提交改善證據")
     elif item_id == "UC-20.return":
-        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_all_contains("audit_plans_heading", "年度／專案稽核")
         require_contains("uc20_reviewer_workspace", "年度／專案稽核")
     elif item_id == "UC-20.recovered":
-        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_all_contains("audit_plans_heading", "年度／專案稽核")
         report_sha = str(original_ids["report_sha256"])
         require(HEX64.fullmatch(report_sha) is not None, "UC-20.recovered: report_sha256 must be 64-hex")
         require_contains("uc20_board_report_sha", report_sha)
@@ -2915,7 +2938,7 @@ def _validate_business_dom_values(
         require_contains("uc21_kpi_refund_source_visible", f"M14 refund_unknown {refund_src}")
     elif item_id == "UC-21.exception":
         require_contains("uc21_still_unknown_not_failed", "結果未知")
-        require_contains("uc21_still_unknown_not_failed", str(original_ids["unknown_delivery"]))
+        require_actual_contains("uc21_still_unknown_not_failed", str(original_ids["unknown_delivery"]))
     elif item_id == "UC-21.return":
         require_exact_str("uc21_refund_id_preserved", str(original_ids["refund_id"]))
     elif item_id == "UC-21.recovered":
@@ -2936,7 +2959,7 @@ def _validate_business_dom_values(
         require(refund_src != rec_id, "UC-21.recovered: kpi_refund_source_id must differ from recoverable_delivery")
         require_contains("uc21_kpi_refund_source_visible", f"M14 refund_unknown {refund_src}")
     elif item_id == "receipts":
-        require_contains("audit_plans_heading", "年度／專案稽核")
+        require_all_contains("audit_plans_heading", "年度／專案稽核")
         require_contains("receipts_audit_events_visible", "稽核事件")
         require_contains("receipts_outbox", str(original_ids["outbox_event_id"]))
         require_contains("receipts_publication_visible", str(original_ids["publication_id"]))

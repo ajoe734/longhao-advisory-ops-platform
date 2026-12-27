@@ -2506,6 +2506,56 @@ class RemainingReceiptTests(unittest.TestCase):
                     uat_pr=120, runner_sha=RUNNER_SHA,
                 )
 
+            # Commit A2: duplicate valid drill heading (2x) and audit_plans_heading (2x) pass; mutating any single occurrence fails
+            dup_base = deepcopy(base)
+            kpi_item = next(x for x in dup_base["items"] if x["id"] == "KPI-valid_delivery_rate")
+            drill_orig = next(a for a in kpi_item["assertions"] if a["kind"] == "dom" and a["check"] == "drill heading")
+            kpi_item["assertions"].append(deepcopy(drill_orig))
+            audit_item = next(x for x in dup_base["items"] if x["id"] == "UC-20.recovered")
+            audit_orig = next(a for a in audit_item["assertions"] if a["kind"] == "dom" and a["check"] == "audit_plans_heading")
+            audit_item["assertions"].append(deepcopy(audit_orig))
+            # Secondary-needle checks allow primary in expected and both primary+secondary in actual
+            uc21_exc = next(x for x in dup_base["items"] if x["id"] == "UC-21.exception")
+            uc21_dom = next(a for a in uc21_exc["assertions"] if a["kind"] == "dom" and a["check"] == "uc21_still_unknown_not_failed")
+            uc21_dom["expected"] = "includes 結果未知"
+            uc21_dom["actual"] = f"結果未知 原物件 ID {uc21_exc['original_ids']['unknown_delivery']}"
+            uc16_ent = next(x for x in dup_base["items"] if x["id"] == "UC-16.entry")
+            uc16_dom = next(a for a in uc16_ent["assertions"] if a["kind"] == "dom" and a["check"] == "uc16_service_line_visible")
+            uc16_dom["expected"] = f"includes {uc16_ent['original_ids']['invoice_line_id']}"
+            uc16_dom["actual"] = f"{uc16_ent['original_ids']['invoice_line_id']} 34285.71 TWD"
+            fp_item = next(x for x in dup_base["items"] if x["id"] == "flow-private")
+            fp_item["original_ids"]["publication_id"] = "00000000-0000-4000-8000-000000000009"
+            fp_dom = next(a for a in fp_item["assertions"] if a["kind"] == "dom" and a["check"] == "private_delivery_visible")
+            fp_dom["expected"] = f"includes {fp_item['original_ids']['delivery_id']}"
+            fp_dom["actual"] = f"發布 {fp_item['original_ids']['publication_id']} 交付 {fp_item['original_ids']['delivery_id']}"
+            ro.validate_operations_data(
+                dup_base, expected_ids=ro.SCOPES["remaining-all"],
+                candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA,
+                uat_pr=120, runner_sha=RUNNER_SHA,
+            )
+            for target_id, target_check, bad_val in [
+                ("KPI-valid_delivery_rate", "drill heading", "錯誤標題"),
+                ("UC-20.recovered", "audit_plans_heading", "錯誤稽核標題"),
+            ]:
+                for occ_idx in (0, 1):
+                    mut = deepcopy(dup_base)
+                    t_item = next(x for x in mut["items"] if x["id"] == target_id)
+                    matches = [a for a in t_item["assertions"] if a["kind"] == "dom" and a["check"] == target_check]
+                    matches[occ_idx]["expected"] = bad_val
+                    matches[occ_idx]["actual"] = bad_val
+                    with self.assertRaises(ValueError, msg=f"{target_id}/{target_check}[{occ_idx}] mutation should fail"):
+                        ro._validate_item(t_item, expected_ids, images, None, {})
+            for target_id, target_check, bad_actual in [
+                ("UC-21.exception", "uc21_still_unknown_not_failed", "結果未知"),
+                ("UC-16.entry", "uc16_service_line_visible", f"{uc16_ent['original_ids']['invoice_line_id']} 0 TWD"),
+                ("flow-private", "private_delivery_visible", f"交付 {fp_item['original_ids']['delivery_id']}"),
+            ]:
+                mut = deepcopy(dup_base)
+                t_item = next(x for x in mut["items"] if x["id"] == target_id)
+                next(a for a in t_item["assertions"] if a["kind"] == "dom" and a["check"] == target_check)["actual"] = bad_actual
+                with self.assertRaises(ValueError, msg=f"{target_id}/{target_check} missing secondary needle should fail"):
+                    ro._validate_item(t_item, expected_ids, images, None, {})
+
         # Reject historical a8570091 artifact if cached locally
         a857_path = Path("/tmp/ux4-dev9-antigravity-a8570091/rem/evidence/operations.json")
         if a857_path.exists():
