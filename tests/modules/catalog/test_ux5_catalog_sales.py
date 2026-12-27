@@ -165,6 +165,44 @@ def test_catalog_pause_prevents_new_subscription_after_selection(platform):
     assert m03.subscription_input(tenant, subject, handoff) is None
 
 
+@pytest.mark.parametrize("projection", ["removed", "unavailable", "new_description"])
+def test_selection_replay_checks_the_saved_version_after_the_source_moves(platform, projection):
+    s, _, _, customer = platform
+    catalog, original, view, key, request, handoff, other = _prepare_catalog_checkout(platform)
+    tenant, subject = s.world.tenant_id, customer["customer_id"]
+    source = s.service("M03", "matching_inputs")
+    inputs = source.read(tenant, subject)
+    if projection == "new_description":
+        catalog.advance(copy_for_approval(catalog, original, 2), steps=STEPS[2:])
+        source.set_catalog([replace(inputs.listings[0], description_version="copy-v2"), inputs.listings[1]],
+                           inputs.offers)
+    else:
+        pause(catalog, original)
+        if projection == "removed":
+            source.set_catalog(inputs.listings[1:], inputs.offers[1:])
+        else:
+            source.set_catalog(None, None)
+
+    # An independent refresh can close the handoff before a lost response is retried.
+    s.world.tick()
+    before = matching_snapshot(s.world, customer)
+    assert handoff in before[0].closed_handoffs
+    path = "/member/portfolio-matching"
+    current = s.call("member-a", "GET", path).body
+    assert current["handoff_id"] is None
+    candidates = {row["portfolio_ref"]: row["description_version"] for row in current["candidates"]}
+    if projection == "unavailable":
+        assert current["state"] == "needs_review" and not candidates
+    elif projection == "removed":
+        assert set(candidates) == {other}
+    else:
+        assert candidates[MODEL] == "copy-v2"
+    replay = s.call("member-a", "POST", path + "/selection", request, etag=view.etag,
+                    headers=key, expect=(200, 409))
+    assert (replay.status, replay.body.get("code")) == (409, "matching_selection_ineligible")
+    assert matching_snapshot(s.world, customer) == before
+
+
 def test_catalog_pause_after_checkout_blocks_starting_signature(platform):
     s, _, _, customer = platform
     catalog, original, _, _, _, handoff, _ = _prepare_catalog_checkout(platform)
