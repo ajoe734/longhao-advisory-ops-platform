@@ -69,10 +69,23 @@ def lapsed(desk):
 
 def followed(desk, monkeypatch):
     """業務甲已面談並成交，尚未提出歸因"""
-    configuration, business = seed_configuration(desk), seed_business_configuration(desk)
+    configuration = seed_configuration(desk)
+    seed_business_configuration(desk)
+
+    def meet_before_payment(seeder, customer, seller):
+        opened = seeder.call(seller, "POST", "/crm/opportunities", {
+            "customer_id": customer, "type": "new_subscription", "service_code": synthetic_seed.SERVICE_CODE,
+            "reason_code": "signup_followup", "owner_id": seeder.actor(seller), "due_at": iso(now() + timedelta(days=5)),
+        })
+        opportunity = opened.body["id"]
+        meeting = seeder.activity(seller, f"/crm/opportunities/{opportunity}", opened.etag)
+        seeder.now = now()
+        return {"opportunity_id": opportunity, "sales_activity_id": meeting.body["id"]}
+
+    monkeypatch.setattr(synthetic_seed, "_follow_up", meet_before_payment)
     monkeypatch.setattr(synthetic_seed, "_claim_conversion", lambda *args: {})
     deal = onboard_customer(desk, configuration, *ANNUAL, salesperson="sales")
-    return deal, business, f"/crm/opportunities/{deal['opportunity_id']}"
+    return deal, configuration, f"/crm/opportunities/{deal['opportunity_id']}"
 
 
 def claim(desk, actor, deal, path):
@@ -85,7 +98,7 @@ def decide(desk, response, body):
 
 
 def test_g10_nobody_is_credited_with_a_colleagues_evidence(desk, monkeypatch):
-    deal, _business, path = followed(desk, monkeypatch)
+    deal, _config, path = followed(desk, monkeypatch)
     pending = claim(desk, "sales-2", deal, path)
     before = desk.books()
     response = decide(desk, pending, desk.ruling("approve", "sales-2"))
@@ -98,7 +111,7 @@ def test_g10_nobody_is_credited_with_a_colleagues_evidence(desk, monkeypatch):
     ("application_id",), ("contract_service_id",), ("payment_id",),
 ], ids=["all", "application", "contract-service", "payment"])
 def test_g11_a_conversion_needs_a_real_transaction(desk, monkeypatch, missing):
-    deal, _business, path = followed(desk, monkeypatch)
+    deal, _config, path = followed(desk, monkeypatch)
     invented = {**deal, **{field: str(uuid4()) for field in missing}}
     pending = claim(desk, "sales", invented, path)
     before = desk.books()
@@ -108,7 +121,7 @@ def test_g11_a_conversion_needs_a_real_transaction(desk, monkeypatch, missing):
 
 
 def test_g11_matching_transaction_and_own_evidence_allow_approval(desk, monkeypatch):
-    deal, _business, path = followed(desk, monkeypatch)
+    deal, _config, path = followed(desk, monkeypatch)
     pending = claim(desk, "sales", deal, path)
     response = decide(desk, pending, desk.ruling("approve", "sales"))
     assert response.status_code == 200, response.text
@@ -193,13 +206,9 @@ def test_g26_wrong_receipt_and_duplicate_open_do_not_create_cases(desk):
 
 @pytest.mark.parametrize("foreign", ["application_id", "contract_service_id", "payment_id"])
 def test_g11_existing_transaction_component_of_another_customer(desk, monkeypatch, foreign):
-    config = seed_configuration(desk)
-    seed_business_configuration(desk)
-    monkeypatch.setattr(synthetic_seed, "_claim_conversion", lambda *args: {})
-    deal = onboard_customer(desk, config, *ANNUAL, salesperson="sales")
+    deal, config, path = followed(desk, monkeypatch)
     other = onboard_customer(desk, config, "member-b", "合成客戶乙", "+886900000102")
     assert deal["customer_id"] != other["customer_id"]
-    path = f"/crm/opportunities/{deal['opportunity_id']}"
     pending = claim(desk, "sales", {**deal, foreign: other[foreign]}, path)
     before = desk.books()
     assert code(decide(desk, pending, desk.ruling("approve", "sales"))) == (409, "conversion_not_effective")

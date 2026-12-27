@@ -1445,3 +1445,47 @@ def test_g03_departure_blocks_lists_and_manual_assignment(desk, actors, operatio
     assert rejected.value.code == ("owner_departed" if operation in {"assign", "todo"} else "forbidden")
     assert before == desk.facts()
     assert desk.service.list_opportunities(actors.supervisor(), **query).status == 200
+
+
+def test_g02_g10_successor_cannot_backdate_influence_before_transfer(desk, actors):
+    _, case = desk.opened("S01")
+    desk.feed.assignees = lambda tenant, at: (actors.sales_id, actors.sales_id_2)
+    desk.contact(case)
+    desk.act(case, "recommend")
+    desk.now += timedelta(hours=1)
+    desk.act(case, "transfer", actor=actors.supervisor(), owner_id=actors.sales_id_2, reason="交接")
+    asset = new_id()
+    desk.evidence.register(actors.tenant_id, asset)
+
+    def meeting(when):
+        return desk.service.record_sales_activity(actors.sales_2(), case, {
+            "activity_type": "meeting", "occurred_at": wire_time(when), "activity_evidence_asset_id": asset,
+            "customer_response_evidence_id": asset, "needs_summary": "合成需求", "next_action": "確認",
+            "next_action_due_at": wire_time(desk.now + timedelta(days=1)), "outcome": "proposal_requested",
+        }, expected_version=desk.state.opportunities[actors.tenant_id, case].version, idempotency_key=new_id()).data["id"]
+
+    early = meeting(desk.now - timedelta(minutes=1))
+    valid = meeting(desk.now)
+    desk.now += timedelta(hours=1)
+    refs = {"contract_id": new_id(), "application_id": new_id(), "finance_transaction_ref": new_id()}
+    desk.feed.conversion_matches = lambda tenant, assignment, row, at: (
+        tenant == actors.tenant_id and row.contract_service_id == refs["contract_id"]
+        and row.application_id == refs["application_id"] and row.finance_transaction_ref == refs["finance_transaction_ref"])
+    claim = _guarded(desk, actors.sales_2(), 6, lambda actor, version, key: desk.service.claim_conversion(
+        actor, case, {**refs, "sales_activity_ids": [early, valid], "conversion_type": "new_subscription",
+                      "claimed_salesperson_id": actors.sales_id_2, "reason_code": "closed"},
+        expected_version=version, idempotency_key=key))
+
+    def decide(actor, version, key, activity=valid):
+        return desk.service.decide_conversion(actor, claim["id"], {
+            "decision": "approve", "reason_code": "review", "approved_salesperson_id": actors.sales_id_2,
+            "qualifying_activity_ids": [activity], "causality_evidence_asset_id": asset,
+        }, expected_version=version, idempotency_key=key)
+
+    before = desk.state
+    with pytest.raises(ValidationError) as error:
+        decide(actors.supervisor(), 1, new_id(), early)
+    assert error.value.code == "evidence_insufficient"
+    after = desk.state
+    assert replace(after, audit_events=before.audit_events) == before
+    assert _guarded(desk, actors.supervisor(), 1, decide)["approved_salesperson_id"] == actors.sales_id_2
