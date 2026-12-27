@@ -44,7 +44,7 @@ HANDOFF_ROLES = {**LOOKUP_ONLY, "signature": "compliance_reviewer", "delivery": 
                  "payment": "finance_checker"}
 # Who may approve a recovery plan or close a case. Always a different person. Pending rights-matrix approval.
 REVIEW_ROLES = {
-    **{kind: () for kind in LOOKUP_ONLY},
+    **{kind: (role,) for kind, role in LOOKUP_ONLY.items()},  # TBD OPS-02, independent peer
     "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_supervisor", "delivery_operator"),
     "refund": ("finance_checker", "finance_operator"),
@@ -127,6 +127,50 @@ class RecoverySources:
             raise PlatformError(503, "RECOVERY_SOURCE_UNAVAILABLE", "原業務模組暫時無法查詢。", retryable=True)
         return service
 
+    @staticmethod
+    def _integration_rows(state: Any, tenant: str, kind: str, original_id: str | None):
+        """Read the worker's original result. A lookup alone never confirms completion."""
+        if kind == "publication":
+            for (owner, uid), event in state.outbox.items():
+                if (owner != tenant or event.tenant_id != tenant or uid != event.event_id
+                        or original_id is not None and original_id != uid
+                        or event.aggregate_type != "publication"
+                        or event.event_type not in {"publication.created", "publication.withdrawn", "publication.corrected"}):
+                    continue
+                published = event.status == "published"
+                if not published and (event.status not in {"retry", "dead_letter"}
+                                      or event.last_error_code not in {"publisher_unknown", "local_bus_timeout"}):
+                    continue
+                # OutboxPublisher increments attempts only on failure.
+                revision = event.attempt_count + 1 + int(published)
+                status = "published" if published else event.last_error_code
+                yield Original(kind, uid, revision, event.aggregate_id, "publication",
+                               uid if published else None, _fingerprint(uid), event.correlation_id,
+                               f"{event.event_type}:{status}", "succeeded" if published else "unknown",
+                               event.occurred_at, event.emitted_at, None, revision, revision)
+            return
+
+        for (owner, jid), job in state.jobs.items():
+            if (owner != tenant or job.tenant_id != tenant or job.id != jid
+                    or job.kind != "legendflow_correction_request"):
+                continue
+            uid = job.payload.get("correction_request_id")
+            if original_id is not None and uid != original_id:
+                continue
+            request = state.correction_requests.get((tenant, uid))
+            if not request or request.tenant_id != tenant or request.id != uid:
+                continue
+            sent = job.status == "completed" and request.status == "sent" and safe_ref(request.provider_reference)
+            if not sent and (job.status not in {"retry", "manual_recovery"} or request.status != job.status
+                             or request.provider_reference or job.last_error_code not in {
+                                 "legendflow_correction_unknown", "legendflow_correction_timeout",
+                                 "unconfirmed_correction_receipt"}):
+                continue
+            yield Original(kind, uid, request.version, request.registration_id, "LegendFlow",
+                           request.provider_reference, _fingerprint(uid), None, "sent" if sent else job.last_error_code,
+                           "succeeded" if sent else "unknown", request.created_at, request.updated_at,
+                           None, request.version, request.version)
+
     def read(
         self, principal: Principal, kind: str, now: datetime, original_id: str | None = None,
         *, access: RecoveryAccess | None = None,
@@ -154,38 +198,8 @@ class RecoverySources:
             ]
 
         def project(state: Any) -> list[Original]:
-            if kind == "publication":
-                return [
-                    Original(kind, uid, event.attempt_count + 1, event.aggregate_id, "publication",
-                             None, _fingerprint(uid), event.correlation_id, event.last_error_code,
-                             "unknown", event.occurred_at, event.emitted_at, None,
-                             event.attempt_count + 1, event.aggregate_version)
-                    for (owner, uid), event in state.outbox.items()
-                    if owner == event.tenant_id == tenant and uid == event.event_id
-                    and (original_id is None or original_id == uid)
-                    and event.event_type == "publication.created" and event.aggregate_type == "publication"
-                    and event.status in {"retry", "dead_letter"} and event.last_error_code == "publisher_unknown"
-                ]
-            if kind == "legendflow_sync":
-                results = []
-                for (owner, jid), job in state.jobs.items():
-                    if (owner != tenant or job.tenant_id != tenant or job.id != jid
-                            or job.kind != "legendflow_correction_request"
-                            or job.status not in {"retry", "manual_recovery"}
-                            or job.last_error_code not in {"legendflow_correction_unknown", "unconfirmed_correction_receipt"}):
-                        continue
-                    uid = job.payload.get("correction_request_id")
-                    if original_id is not None and uid != original_id:
-                        continue
-                    request = state.correction_requests.get((tenant, uid))
-                    if (request and request.tenant_id == tenant and request.id == uid
-                            and request.status == job.status and not request.provider_reference):
-                        results.append(Original(
-                            kind, uid, request.version, request.registration_id, "LegendFlow", None,
-                            _fingerprint(uid), None, job.last_error_code, "unknown",
-                            request.created_at, request.updated_at, None, request.version, request.version,
-                        ))
-                return results
+            if kind in LOOKUP_ONLY:
+                return list(self._integration_rows(state, tenant, kind, original_id))
             rows = getattr(state, STATE_TABLE[kind])
             if original_id is not None:
                 row = rows.get((tenant, original_id))
@@ -317,6 +331,13 @@ class RecoverySources:
     def effects(self, principal: Principal, original: Original) -> int:
         """How many times the original took effect, counted in the owning module's own records."""
         tenant = str(principal.tenant_id)
+        if original.kind in LOOKUP_ONLY:
+            def confirmed(state: Any) -> int:
+                rows = list(self._integration_rows(state, tenant, original.kind, original.id))
+                if original not in rows:
+                    raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
+                return sum(row.state == "succeeded" for row in rows)
+            return self._repository(original.kind).read(confirmed)
         if original.kind == "delivery":
             def delivered(state: Any) -> int:
                 accepted = [row.provider_message_id for row in state.attempts.values()

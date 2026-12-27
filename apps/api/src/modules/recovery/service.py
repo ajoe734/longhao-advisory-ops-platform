@@ -84,7 +84,8 @@ class RecoveryWorkbench:
         rows = self.sources.read(principal, kind, now, original_id, access=access)
         # The domain read itself can span revocation. A replay skips the handler.
         self._authorize(principal, kind, previous=access)
-        if not rows:
+        if not rows or (kind in LOOKUP_ONLY and rows[0].state == "succeeded"
+                        and not self._investigation(principal, rows[0]).timeline):
             raise PlatformError(404, "RECOVERY_ORIGINAL_NOT_FOUND", "找不到可查詢的原業務物件。")
         return rows[0], self._action_role(rows[0], principal, access)
 
@@ -333,6 +334,8 @@ class RecoveryWorkbench:
         # The owning domain must show the result. Neither a lookup nor an approval finishes a case.
         confirmed = finished or (original.state == "failed" and plan is not None and plan["approval"] is not None)
         involved = {info.lookup_actor, (info.plan or {}).get("proposed_by")}
+        if original.kind in LOOKUP_ONLY:
+            involved.update(entry["actor_id"] for entry in info.timeline if entry["action"] in {"query_original", "handoff"})
         if reviewer and confirmed and info.timeline and actor not in involved:
             actions.append("close")
         return actions

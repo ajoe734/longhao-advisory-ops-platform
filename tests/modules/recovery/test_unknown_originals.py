@@ -43,7 +43,11 @@ def seed_unknown(world, kind):
         adapter.lookup_correction = lookup = Mock(return_value=None)
         adapter.request_correction = send = Mock()
         def resolve(s):
-            s.correction_requests[tenant, uid].status = "sent"
+            request = s.correction_requests[tenant, uid]
+            request.status = "sent"
+            request.provider_reference = "synthetic-legendflow-correction:" + uid
+            request.version += 1
+            s.jobs[tenant, job.id].status = "completed"
 
     return uid, binding, adapter, lookup, send, resolve
 
@@ -79,8 +83,12 @@ def test_unknown_original(platform, kind, actor, other):
     lookup.assert_called_with(uid)
     send.assert_not_called()
     binding.repository.atomic(resolve)
-    assert not queue()
-    assert get(client, kind, uid, actor).status_code == 404
+    assert queue()[0]["state"] == "succeeded"
+    restored = get(client, kind, uid, actor).json()
+    assert restored["timeline"] == result.json()["timeline"]
+    assert restored["resolution"]["allowed_actions"] == []
+    assert get(client, kind, uid, other).status_code == 403
+    send.assert_not_called()
 
 
 @CASES
