@@ -36,7 +36,15 @@ export function changedFields(row: PortfolioCatalogRecord) {
 }
 
 /** Whose decision the revision is waiting for. */
-export function reviewingRole(row: PortfolioCatalogRecord) {
+export function reviewingRole(row: PortfolioCatalogRecord, baseline?: PortfolioCatalogRecord) {
+  if (row.listing_state === "pending_compliance" && baseline?.listing_state === "paused") {
+    const pause = baseline.reviews.findLast(review => review.action === "pause");
+    const research = row.reviews.findLast(review => review.action === "research_verified");
+    // The API supplies UTC instants with six fractional digits. Keep sub-millisecond precision.
+    if (!pause || research?.role !== "research_supervisor" || research.decided_at <= pause.decided_at) {
+      return "research_supervisor";
+    }
+  }
   return ({ pending_product: "product_operator", pending_research: "research_supervisor",
     pending_compliance: "compliance_reviewer" } as Record<string, string>)[row.listing_state];
 }
@@ -69,12 +77,15 @@ export type CatalogView = keyof typeof catalogViews;
 
 function inView(row: PortfolioCatalogRecord, view: CatalogView) {
   const limit = row.service_restriction;
+  // The backend still names the pause while this revision's resume is scheduled.
+  const paused = row.listing_state === "paused" || (row.listing_state === "approved" &&
+    limit && limit.new_subscriptions !== "open" && row.reviews?.some(r => r.id === limit.review_id && r.action === "pause"));
   switch (view) {
     case "all": return true;
     case "pending": return isPending(row);
     case "open": return isPublished(row) && (!limit || limit.new_subscriptions === "open");
-    case "existing": return row.listing_state === "paused" && limit?.existing_services === "keep_active";
-    case "paused": return row.listing_state === "paused";
+    case "existing": return paused && limit?.existing_services === "keep_active";
+    case "paused": return paused;
   }
 }
 

@@ -512,6 +512,109 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertEqual(self.path.read_bytes(), board_before)
         self.assertEqual(log_path.read_bytes() if log_path.exists() else b"", log_before)
 
+    def ruling_message(self):
+        return f"Continue request_id={self.declined_request['request_id']} candidate_sha={self.sha}"
+
+    def test_message_bound_same_assignment(self):
+        message = self.ruling_message()
+        env = {"TASK_EXPECTED_OWNER": "Codex", "TASK_EXPECTED_REVIEWER": "Codex2"}
+        self.call("reassign", "Codex", "Codex2", message, actor="Supervisor", **env)
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.assert_unchanged("reassign", "Codex", "Codex2", message, **env)
+
+    def test_message_bound_reassignment_dispatches_once(self):
+        from adapters.base import DeliveryResult
+        from control_plane.runtime import supervisor_runtime as runtime
+
+        self.config["agents"]["claude"] = {
+            "id": "claude", "display_name": "Claude", "provider": "claude", "adapter": "codex",
+        }
+        self.config["supervisor"] = {"helper_claim": {"enabled": False}}
+        board = self.board()
+        board["tasks"][0]["eligible_agents"]["owner"].append("Claude")
+        self.path.write_text(json.dumps(board))
+        message = self.ruling_message()
+        self.assertTrue(runtime.persist_task_reassignment(
+            self.config, task_id="TOOL", new_owner="Claude", new_reviewer="Codex2", message=message,
+        ))
+        task = self.task()
+        self.assertNotIn("acceptance_review_request", task)
+        archived, = task["acceptance_review_history"]
+        for key, value in self.declined_request.items():
+            self.assertEqual(archived[key], value)
+        self.assertNotEqual(task["candidate_generation"], self.declined_request["candidate_generation"])
+        self.assertEqual(archived["next_candidate_generation"], task["candidate_generation"])
+        self.assertIn("Codex", task["previous_owners"])
+        handoff, = self.board()["handoffs"][len(board["handoffs"]):]
+        self.assertEqual((handoff["from"], handoff["to"], handoff["message"]), ("Codex2", "Claude", message))
+        self.assert_unchanged("reassign", "Claude", "Codex2", message,
+                              TASK_EXPECTED_OWNER="Claude", TASK_EXPECTED_REVIEWER="Codex2")
+
+        state = {"workers": {}, "queue": {"events": {}}}
+        with (mock.patch.object(runtime, "ensure_execution_workspace", return_value=(
+                self.root, task["candidate_branch"], "dev", "existing_worktree")),
+              mock.patch.object(runtime, "build_adapter") as adapter):
+            deliver = adapter.return_value.deliver
+            deliver.return_value = DeliveryResult(True, "codex", "claude", "claude", True, False, run_id="fix")
+            for _ in range(4):
+                runtime.dispatch_ready_tasks(self.config, state, {"providers": {}})
+                runtime.process_queue(self.config, state, {})
+            deliver.assert_called_once()
+            self.assertEqual(state["workers"]["fix"]["agent_id"], "claude")
+            self.assertEqual(len(runtime.load_event_queue(self.config)), 1)
+
+    def test_message_bound_reassignment_rejects_stale_or_partial_binding(self):
+        rid = self.declined_request["request_id"]
+        env = {"TASK_EXPECTED_OWNER": "Codex", "TASK_EXPECTED_REVIEWER": "Codex2"}
+        for message in ("Continue", rid, self.sha, f"{rid[:-1]} {self.sha}", f"{rid} {self.sha[:12]}",
+                        f"x{rid} {self.sha}", f"{rid} {self.sha}0", f"{rid} {self.product}"):
+            with self.subTest(message=message):
+                self.assert_unchanged("reassign", "Codex", "Codex2", message, **env)
+        explicit = self.continue_env()
+        keys = sorted(explicit.keys() - env.keys())
+        for mask in range(1, 7):
+            partial = {k: explicit[k] for i, k in enumerate(keys) if mask & (1 << i)}
+            with self.subTest(keys=list(partial)):
+                self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(), **env, **partial)
+        self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(), **env, TASK_HANDOFF_TO="")
+        board = self.board()
+        board["tasks"][0]["acceptance_review_request"]["request_id"] = "0" * 32
+        self.path.write_text(json.dumps(board))
+        self.assertIsNotNone(declined_failed_evidence_snapshot(self.task()))
+        for stale in (rid, self.ruling_message()):
+            self.assert_unchanged("reassign", "Codex", "Codex2", stale, **env)
+
+    def test_message_bound_reassignment_preserves_authority_and_holds(self):
+        def reject(**changes):
+            env = {"TASK_EXPECTED_OWNER": "Codex", "TASK_EXPECTED_REVIEWER": "Codex2", **changes}
+            self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(), **env)
+
+        for change in ({"actor": "Codex"}, {"actor": "Codex2"}, {"ORCH_RUN_ID": "worker"},
+                       {"TASK_EXPECTED_OWNER": ""}, {"TASK_EXPECTED_REVIEWER": ""},
+                       {"TASK_EXPECTED_OWNER": "Claude"}, {"TASK_EXPECTED_REVIEWER": "Claude"},
+                       {"TASK_REASSIGN_REOPEN": "1"}):
+            with self.subTest(change=change):
+                reject(**change)
+        initial = self.board()
+        for change in ({"operator_pause": True}, {"previous_owners": ["Codex2"]},
+                       {"acceptance_review_request": {**self.declined_request, "state": "pending"}}):
+            self.path.write_text(json.dumps({**initial, "tasks": [{**initial["tasks"][0], **change}]}))
+            reject()
+        self.path.write_text(json.dumps({**initial, "blockers": [{"task_id": "TOOL", "status": "open"}]}))
+        reject()
+        self.path.write_text(json.dumps(initial))
+        state = Path(self.config["paths"]["state_file"])
+        for status in ("running", "retry_backoff", "suspended_approval"):
+            state.write_text(json.dumps({"workers": {"w": {"task_id": "TOOL", "status": status}}}))
+            reject()
+        state.write_text(json.dumps({"dispatch_pauses": [{"task_id": "TOOL", "kind": "manual"}]}))
+        reject()
+        state.write_text(json.dumps({"workers": {}}))
+        Path(self.config["paths"]["approval_queue"]).write_text(json.dumps({
+            "pending": [{"task_id": "TOOL", "status": "pending"}],
+        }))
+        reject()
+
     def test_rejects_unauthorized_unpinned_held_leased_or_bypass_continuation(self):
         # Unauthorized actors and worker env
         self.assert_unchanged("reassign", "Codex", "Codex2", "Continue", actor="Codex", **self.continue_env())
@@ -662,6 +765,8 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         old_gen = self.task()["candidate_generation"]
 
         # Unbound resume-blocked without snapshot/handoff env is rejected.
+        self.assert_unchanged("resume-blocked", "in_progress", self.ruling_message(),
+                              TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
         self.assert_unchanged("resume-blocked", "in_progress", "Continue")
         self.assertIsNone(self.decision())
 
@@ -819,6 +924,9 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
 
                 inv_snap = invalidated_failed_evidence_snapshot(task)
                 self.assertIsNotNone(inv_snap)
+                # The old identifiers still match, but the CI observation has changed.
+                self.assert_unchanged("reassign", "Codex", "Codex2", self.ruling_message(),
+                                      TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2")
                 # Reject old declined snapshot and bypasses
                 self.assert_unchanged("reassign", "Codex", "Codex2", "Old snap", **self.continue_env())
                 self.assert_unchanged("start", "Bypass start", actor="Codex")

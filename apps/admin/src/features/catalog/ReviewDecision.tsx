@@ -25,7 +25,7 @@ const isMaterial = (record: CatalogListRow) => record.change_classification === 
 /** Approving a newer revision ends the pause of the one it replaces. */
 const endsPause = (baseline: Subject["baseline"]) => baseline?.listing_state === "paused";
 function scheduledStart(baseline: Subject["baseline"], now: number) {
-  const start = baseline?.listing_state === "approved" && baseline.effective_at;
+  const start = baseline?.effective_at;
   return start && Date.parse(start) > now ? start : undefined;
 }
 
@@ -140,7 +140,7 @@ export function ReviewDecisionFields({ record, baseline, action, fields, impact 
         : <p>{impact ? "已查證沒有受影響服務，不需處理方案，也不會建立重評工作。"
           : "這是重大變更，須先查證服務影響才能核定。"}</p>)}
       {endsPause(baseline) && <>
-        <p>此模型目前限制中。核定後新訂閱恢復，既有服務預設維持原限制
+        <p>此模型目前限制中。核定版生效且確認同步後才恢復新訂閱，既有服務預設維持原限制
           （{existingServiceLabels[record.service_restriction?.existing_services ?? "manual_review"]}）。過時訊號不補發。</p>
         {impact && <label>既有服務恢復範圍<select {...control("resume_existing")}>
           <option value="">維持原限制</option>

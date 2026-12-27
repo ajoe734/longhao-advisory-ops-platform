@@ -1,5 +1,7 @@
 # UX5-SERVICE-DEV-20　UC-14 五條子流程逐案行為驗證
 
+> 本文件記錄 DEV-20 當時的狀態。G1 至 G19 的後續處理與未完成項見 [差異表](ux5-service-difference-table.md)。
+
 接回 [UX5-SERVICE 工作包](../../../project/ux-v5-workpackets/UX5-SERVICE.md) 第 4 節的 UC-14-A 至 UC-14-E，對應 W01 至 W05。規格另據 [UC_14.txt](../../../docs/ux-v5/text/UC_14.txt)。原卡 UX5-SERVICE 的狀態、候選與外部驗收不變。
 
 本卡只有測試與說明，未改產品程式、共用契約、權限表或既有斷言。**二十案中十九案有實際測試並通過，E-E01 沒有對應功能，只有缺口紀錄。對照規格仍有十九項缺口（G1 至 G19），測試通過不等於該案驗收通過。** 逐案結論為已符合 0、需修改 19、缺 1。

@@ -67,7 +67,7 @@ export function amount(value: Amount | undefined, unit?: Metric["unit"]): string
   return formatUnits(units(value)) + (unit === "minutes" ? " 分鐘" : unit === "TWD" ? " 元" : "");
 }
 
-type Column = { data: Metrics; costs: CostCheck; onSelect: (selection: Selection) => void };
+type Column = { data: Metrics; costs: CostCheck; policyState?: string; onSelect: (selection: Selection) => void };
 type Group = Metric["groups"][number];
 
 function Value({ metric, row, state, compare }: { metric: Metric; row: Summary; state: string; compare?: boolean }) {
@@ -196,7 +196,7 @@ function sampleGap(column: Column, metric: Metric, group: Group | undefined, row
     return "數值與分子、分母不符";
   }
   if (group || metric.groups.length || ["same_source_upgrade_rate", "rule_conversion_rate",
-      "renewal_rate", "recommendation_acceptance_rate"].includes(metric.id)) {
+      "renewal_rate", "recommendation_acceptance_rate", "retention_rate"].includes(metric.id)) {
     if (!group || !cohort(column.data, metric, group) || denominator !== BigInt(row.observations) * scale) {
       return "無法確認來源、方案、規則與群組成熟度";
     }
@@ -234,14 +234,19 @@ function difference(analysis: Column, baseline: Column, periodIssue: string | nu
   const currentGap = evidence(analysis, a).reason;
   const baseGap = evidence(baseline, b).reason;
   if (currentGap || baseGap) return "不可比 · " + (currentGap ? "分析期間" + currentGap : "基準期間" + baseGap);
-  // AnalyticsEconomics.policy_state is only TBD. A statement version or
-  // mock_closed cannot stand in for an approved allocation policy version.
-  if (left.unit === "TWD" || left.id === "service_cost_per_customer") return "不可比 · 成本分攤政策版本待核定";
+  // Lift the policy gate only when both periods report an approved allocation policy.
+  if (left.unit === "TWD" || left.id === "service_cost_per_customer") {
+    if (analysis.policyState !== "approved" || baseline.policyState !== "approved") {
+      return "不可比 · 成本分攤政策版本待核定";
+    }
+  }
   if (periodIssue) return "不可比 · " + periodIssue;
   const current = (a.group ?? left).value, base = (b.group ?? right).value;
   if (!isAmount(current) || !isAmount(base)) return "不可比 · 缺少數值";
   const delta = units(current) - units(base);
-  return (delta > 0n ? "+" : "") + (left.unit === "ratio" ? formatUnits(delta * 100n) + " 個百分點" : formatUnits(delta) + " 分鐘");
+  const suffix = left.unit === "ratio" ? " 個百分點" : left.unit === "minutes" ? " 分鐘" : left.unit === "TWD" ? " 元" : "";
+  if (!suffix) return "不可比 · 無法確認單位";
+  return (delta > 0n ? "+" : "") + (left.unit === "ratio" ? formatUnits(delta * 100n) : formatUnits(delta)) + suffix;
 }
 
 function Cell({ column, entry, period }: { column: Column; entry?: Entry; period: string }) {

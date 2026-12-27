@@ -4,7 +4,7 @@ import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import type { Review } from "./api";
 import { codeLabel } from "./labels";
 import type { LegendFlowRegistration as Receipt, OpenCorrection, ViewState } from "./types";
-import { isAllowed, localTime, ReceiptContext, useReview } from "./viewState";
+import { isAllowed, KeepOpinion, localTime, ReceiptContext, useReview } from "./viewState";
 
 const stateLabel: Record<Receipt["state"], string> = {
   unsubmitted: "客戶尚未提交",
@@ -86,6 +86,7 @@ function CorrectionForm({ receipt, marked, send }: { receipt: Receipt; marked?: 
     drafts?.delete(key);
     setEdit(JSON.stringify({ reason, fields, ...(note ? { note } : {}), ...next }));
   };
+  const keeper = useContext(KeepOpinion);
   const submitting = useRef(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const first = useId();
@@ -116,8 +117,9 @@ function CorrectionForm({ receipt, marked, send }: { receipt: Receipt; marked?: 
       effective: "以網站回執為準", consequence: `向網站提出 ${fields.join("、")} 更正要求。${reason.trim()}。原始資料不變。`,
     })) return;
     submitting.current = true;
-    // Preflight unmounts the editor. Preserve the exact input before releasing
-    // useDraft's unsaved edit so the unmount cannot prompt for its disposal.
+    // Preflight unmounts the editor and the review opinion below it. Preserve the exact input of
+    // both before releasing useDraft's unsaved edit so the unmount cannot prompt for its disposal.
+    keeper?.current?.();
     if (drafts) {
       drafts.set(key, draft);
       setEdit("");
@@ -205,6 +207,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   const active = state.kind === "ready" && !outside && outcome?.kind !== "denied" ? state.value : null;
   const submittedHere = useRef<Review | null>(null);
   const [marked, setMarked] = useState<Marked>();
+  const keeper = useRef<(() => void) | null>(null);
   const sent = review && submissions.get(review);
   const confirmed = active && sent && drafts?.get(sent.key) === sent.draft && confirmsCorrection(active, sent) ? sent : null;
   useLayoutEffect(() => {
@@ -312,10 +315,12 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
         <p>聯絡資料相同不足以認定本人。釐清前請停止本次新承接，依網站身分驗證程序補回證據。</p>
         {receipt.duplicate_review_case_ids.map(id => <button key={id} onClick={() => onOpenMerge(id)}>開啟合併覆核 {id}</button>)}
       </aside>}
-    {!previous && !open.length && outcome?.kind === "idle" && <>
-      {editable ? <CorrectionForm key={draftKey(receipt)} receipt={receipt} marked={marked} send={send} /> :
-        !issue && <p>目前角色或收件狀態不能建立更正要求。</p>}
-    </>}
-    {!previous && outcome?.kind === "idle" && renderReview?.(receipt, editable ? (fields, reason) => setMarked({ fields, reason }) : undefined)}
+    <KeepOpinion.Provider value={keeper}>
+      {!previous && !open.length && outcome?.kind === "idle" && <>
+        {editable ? <CorrectionForm key={draftKey(receipt)} receipt={receipt} marked={marked} send={send} /> :
+          !issue && <p>目前角色或收件狀態不能建立更正要求。</p>}
+      </>}
+      {!previous && outcome?.kind === "idle" && renderReview?.(receipt, editable ? (fields, reason) => setMarked({ fields, reason }) : undefined)}
+    </KeepOpinion.Provider>
   </section>;
 }

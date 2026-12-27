@@ -385,9 +385,21 @@ def test_composed_catalog_relay_preserves_intake_and_does_not_reassess_copy(asse
     assert world.modules["M05"].consumer.consume(events[-1]).status == "duplicate"
 
 
-@pytest.mark.parametrize("association", ["active_service", "pending_signature"])
-def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(assembled, monkeypatch, association):
-    from longhao_platform.synthetic_seed import SERVICE_CODE, TAX_MAPPING_VERSION, Seeder, iso, onboard_customer, seed_configuration
+def _pending_application(seed, config, customer):
+    from longhao_platform.synthetic_seed import SERVICE_CODE, TAX_MAPPING_VERSION
+
+    return seed.call("cms-operator", "POST", "/applications", {
+        "customer_id": customer["customer_id"], "package_version_id": config["package_id"],
+        "intent": "new", "service_selections": [{
+            "service_code": SERVICE_CODE, "offer_version": "offer-2026.11", "quantity": 1,
+            "billing_interval": "year", "quoted_price": {"amount": "36000.00", "currency": "TWD"},
+            "tax_mapping_version": TAX_MAPPING_VERSION,
+        }],
+    }).body["id"]
+
+
+def _schedule_reassessment(assembled, association, *, another_applicant=False):
+    from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_configuration
     from qa.test_ux_v4_matching import catalog, matching_snapshot, ready_profile
 
     world = existing_world(assembled.http.app.state.runtime)
@@ -409,14 +421,7 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     # M02 service and M01 draft come from their owners, never from a staff-supplied customer ID.
     ref = first["contract_service_id"]
     if association == "pending_signature":
-        ref = seed.call("cms-operator", "POST", "/applications", {
-            "customer_id": first["customer_id"], "package_version_id": config["package_id"],
-            "intent": "new", "service_selections": [{
-                "service_code": SERVICE_CODE, "offer_version": "offer-2026.11", "quantity": 1,
-                "billing_interval": "year", "quoted_price": {"amount": "36000.00", "currency": "TWD"},
-                "tax_mapping_version": TAX_MAPPING_VERSION,
-            }],
-        }).body["id"]
+        ref = _pending_application(seed, config, first)
     assembled.links.replace(MODEL, [
         ServiceLink(TENANT, MODEL, association, UUID(ref), 1),
         ServiceLink(TENANT, MODEL, "contract_terminated", UUID(ENDED), 1),
@@ -435,19 +440,72 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     assert event["payload"]["affected_application_refs"] == ([ref] if association == "pending_signature" else [])
     delivery, = [d for d in world.deliveries if d.event_id == event["event_id"]]
     assert (delivery.target, delivery.status) == ("M03", "applied"), world.failures
-    assembled.sync.acknowledge(decision["id"], decision["reviews"][-1]["id"])
-    checked = assembled.call("product-operator", "POST", f"{BASE}/{decision['id']}/sync-checks",
-                             version=decision["version"], json={})
-    assert checked.json()["sync_check"]["result"] == "accepted" and not checked.json()["customer_visible"]
+
+    if another_applicant:
+        ref = _pending_application(seed, config, second)
     assert matching_snapshot(world, first) == before and matching_snapshot(world, second) == unaffected
-    monkeypatch.setattr(world.service("M03", "matching"), "clock", lambda: effective)
-    monkeypatch.setattr(world.service("M05", "catalog"), "_clock", lambda: effective)
+    return world, first, second, ref, decision, event
+
+
+@pytest.mark.parametrize("association, successor", [
+    ("active_service", None), ("pending_signature", None),
+    ("active_service", "copy"), ("pending_signature", "copy"),
+    ("active_service", "paused"), ("active_service", "unconfirmed"), ("active_service", "later"),
+    ("active_service", "later_resume"),
+])
+def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(
+    assembled, monkeypatch, association, successor,
+):
+    from longhao_platform.synthetic_seed import iso
+    from qa.test_ux_v4_matching import matching_snapshot
+
+    world, first, second, _, decision, event = _schedule_reassessment(assembled, association)
+    effective = datetime.fromisoformat(event["payload"]["effective_at"])
+    before, unaffected = matching_snapshot(world, first), matching_snapshot(world, second)
+
+    def acknowledge(row):
+        assembled.sync.acknowledge(row["id"], row["reviews"][-1]["id"])
+        checked = assembled.call(STAFF[0], "POST", f"{BASE}/{row['id']}/sync-checks", version=row["version"], json={})
+        assert checked.json()["sync_check"]["result"] == "accepted" and not checked.json()["customer_visible"]
+
+    acknowledge(decision)
+    if successor:
+        paused = stop_advice(assembled, assembled.get(decision))
+        if successor != "paused":
+            draft = copy_for_approval(assembled, paused, 3)
+            starts = effective + timedelta(minutes=1) if successor in {"later", "later_resume"} else effective
+            corrected = assembled.review(draft, *STEPS[2], effective_at=iso(starts),
+                                         service_impact_sha256=assembled.impact(draft)["preview_sha256"])
+            assert corrected.status_code == 200, corrected.text
+            if successor != "unconfirmed":
+                acknowledge(corrected.json())
+            if successor == "later_resume":
+                paused_copy = stop_advice(assembled, assembled.get(corrected.json()))
+                resumed = resume_scheduled_copy(assembled, paused_copy, starts)
+                acknowledge(resumed)
+                assert assembled.get(resumed)["service_restriction"] == paused_copy["service_restriction"]
+        assert not assembled.public()
+    assert assembled.events("portfolio.catalog_reassessment_required") == [event["payload"]]
+    assert matching_snapshot(world, first) == before and matching_snapshot(world, second) == unaffected
+    clock = effective
+    monkeypatch.setattr(world.service("M03", "matching"), "clock", lambda: clock)
+    monkeypatch.setattr(world.service("M05", "catalog"), "_clock", lambda: clock)
     world.tick()
     after = matching_snapshot(world, first)
     assert [len(after[i]) - len(before[i]) for i in (1, 2)] == [1, 1]
     assert after[0].runs[:-1] == before[0].runs
     candidate, = after[0].runs[-1].decision.candidates
-    assert (candidate.listing.listing_version, candidate.reason) == (2, "risk_outside_profile")
+    def check_listing(candidate, expected):
+        visible = assembled.call("member-a", "GET", "/api/v1/member/catalog/portfolios").json()["items"]
+        if expected is None:
+            assert not visible
+            assert candidate.listing.state != "approved" and candidate.reason == "listing_unavailable"
+        else:
+            assert [(item["listing_version"], item["description_version"]) for item in visible] == [(2, expected)]
+            assert (candidate.listing.listing_version, candidate.listing.description_version,
+                    candidate.listing.state, candidate.reason) == (2, expected, "approved", "risk_outside_profile")
+
+    check_listing(candidate, {None: "description-v2", "copy": "copy-v3"}.get(successor))
     consumer = world.modules["M03"].consumer
     assert consumer.consume(event).status == "duplicate"
     for altered, code in [
@@ -461,10 +519,102 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
         assert exc.value.code == code
     # A syntactically correct event without corresponding committed evidence is retriable.
     assert consumer.consume(dict(event, event_id=str(uuid4()))).status == "retry"
+    clock += timedelta(seconds=120)
     world.tick()
-    assert matching_snapshot(world, first) == after
+    final = matching_snapshot(world, first)
+    if successor in {"later", "later_resume"}:
+        assert final[0].runs[:-1] == after[0].runs
+        assert [len(final[i]) - len(after[i]) for i in (1, 2)] == [1, 1]
+        check_listing(final[0].runs[-1].decision.candidates[0], "copy-v3")
+    else:
+        assert final == after
+    assert assembled.events("portfolio.catalog_reassessment_required") == [event["payload"]]
     assert matching_snapshot(world, second) == unaffected
     assert not world.failures
+    if successor == "unconfirmed":
+        monkeypatch.setattr(assembled.sync, "clock", lambda: clock)
+        assembled.accept(corrected.json())
+        world.tick()
+        recovered = matching_snapshot(world, first)
+        assert recovered[0].runs[:-1] == after[0].runs
+        check_listing(recovered[0].runs[-1].decision.candidates[0], "copy-v3")
+        world.tick()
+        assert matching_snapshot(world, first) == recovered
+        assert matching_snapshot(world, second) == unaffected and not world.failures
+
+
+@pytest.mark.parametrize("next_step", ["hold", "other", "empty", "copy", "reassess"])
+def test_composed_reassessment_boundary(assembled, monkeypatch, next_step):
+    from longhao_platform.synthetic_seed import iso
+    from qa.test_ux_v4_matching import matching_snapshot
+
+    a = assembled
+    association = "active_service" if next_step == "other" else "pending_signature"
+    world, first, second, ref, decision, event = _schedule_reassessment(
+        a, association, another_applicant=next_step == "other",
+    )
+    unaffected = matching_snapshot(world, second)
+    clock = datetime.fromisoformat(event["payload"]["effective_at"])
+    for owner, attr in ((world.service("M03", "matching"), "clock"), (world.service("M05", "catalog"), "_clock"),
+                        (a.links, "clock"), (a.sync, "clock")):
+        monkeypatch.setattr(owner, attr, lambda: clock)
+    current = a.accept(decision)
+    world.tick()
+    prior = matching_snapshot(world, first)
+    assert prior[0].runs[-1].decision.candidates[0].reason == "risk_outside_profile"
+    assert matching_snapshot(world, second) == unaffected
+    clock += timedelta(seconds=1)
+    if next_step == "copy":
+        copy = copy_for_approval(a, current, 3)
+        result = a.review(copy, *STEPS[2])
+        assert result.status_code == 200, result.text
+        world.tick()
+        pending = matching_snapshot(world, first)
+        a.accept(result.json())
+        assert a.events("portfolio.catalog_reassessment_required") == [event["payload"]]
+    else:
+        links = [] if next_step == "empty" else [ServiceLink(TENANT, MODEL, "pending_signature", UUID(ref), 1)]
+        a.links.replace(MODEL, links)
+        body = catalog_snapshot(str(uuid4()), source_version=3)
+        body["source_occurred_at"] = body["performance_snapshot"]["as_of"] = iso(clock)
+        body["risk_snapshot"].update(risk_level="low", as_of=iso(clock))
+        draft = a.advance(signed_ingest(a.http, body, uuid4().hex).json(), STEPS[:2])
+        plan = treatment(a.impact(draft)) if links else {}
+        if next_step == "hold":
+            plan["treatment_plan"]["pending_applications"] = "hold"
+        start = clock + timedelta(minutes=1)
+        result = a.review(draft, *STEPS[2], effective_at=iso(start), **plan)
+        assert result.status_code == 200, result.text
+        batches = a.events("portfolio.catalog_reassessment_required")
+        if links:
+            assert len(batches) == 2 and batches[-1]["affected_application_refs"] == [ref]
+            assert batches[-1]["pending_applications"] == ("hold" if next_step == "hold" else "reassess")
+        else:
+            assert batches == [event["payload"]]
+        row = result.json()
+        a.sync.acknowledge(row["id"], row["reviews"][-1]["id"])
+        ack = a.call(STAFF[0], "POST", f"{BASE}/{row['id']}/sync-checks", version=row["version"], json={})
+        assert ack.json()["sync_check"]["result"] == "accepted"
+        assert matching_snapshot(world, first) == prior and matching_snapshot(world, second) == unaffected
+        clock = start
+    world.tick()
+    after, other = matching_snapshot(world, first), matching_snapshot(world, second)
+    assert a.public() == {MODEL: 2 if next_step == "copy" else 3}
+    assert not world.failures
+    if next_step == "copy":
+        assert pending == prior
+    if next_step != "reassess":
+        assert after == prior
+    if next_step != "other":
+        assert other == unaffected
+    if next_step in {"other", "reassess"}:
+        old, new = (unaffected, other) if next_step == "other" else (prior, after)
+        assert new[0].runs[:-1] == old[0].runs
+        assert [len(new[i]) - len(old[i]) for i in (1, 2)] == [1, 1]
+        assert new[0].runs[-1].decision.candidates[0].listing.description_version == "description-v3"
+    assert world.modules["M03"].consumer.consume(event).status == "duplicate"
+    world.tick()
+    assert matching_snapshot(world, first) == after and matching_snapshot(world, second) == other
 
 
 def copy_for_approval(a, record, number):
@@ -481,6 +631,30 @@ def copy_for_approval(a, record, number):
 def stop_advice(a, record):
     return pause(a, record, existing_services="stop_new_advice", follow_up_owner="合成主管",
                  contract_basis_ref="synthetic://basis", notification_plan_ref="synthetic://notice")
+
+
+def resume_scheduled_copy(a, paused, starts):
+    pause_id = paused["reviews"][-1]["id"]
+    confirmed = a.call(STAFF[1], "POST", f"{BASE}/{paused['id']}/resume-risk-confirmations", version=paused["version"],
+                       json={**binding(paused), "pause_review_id": pause_id, "reason_code": "risk_checked",
+                             "evidence_ref": "synthetic://risk"})
+    assert confirmed.status_code == 200, confirmed.text
+    record = confirmed.json()
+    response = a.call(STAFF[3], "POST", f"{BASE}/{record['id']}/resumes", version=record["version"], json={
+        **binding(record), "reason_code": "ux5_resume", "evidence_ref": "synthetic://resume",
+        "pause_review_id": pause_id, "research_review_id": record["reviews"][-1]["id"],
+        "source_recovery_evidence_ref": "synthetic://recovery",
+        "source_freshness_valid_until": (starts + timedelta(hours=1)).isoformat(),
+        "policy_decision_refs": {"data_freshness": "synthetic://freshness", "display_rights": "synthetic://rights"},
+        "service_impact_sha256": a.impact(record, STAFF[3])["preview_sha256"],
+        "resume_scope": {"new_subscriptions": "resume", "existing_services": "keep_paused",
+                         "replay_stale_signals": False},
+        "resumed_service_refs": [], "excluded_service_refs": []})
+    assert response.status_code == 200, response.text
+    event = a.events("portfolio.catalog_resumed")[-1]
+    assert event["resume_review_id"] == response.json()["reviews"][-1]["id"]
+    assert datetime.fromisoformat(event["effective_at"]) == starts
+    return response.json()
 
 
 def verify_active(a, pending, *refs):
@@ -617,3 +791,65 @@ def test_verified_reopening_and_new_plan_after_copy(assembled):
     assert handoff["affected_service_refs"] == [SERVICE] and handoff["affected_application_refs"] == [APPLICATION]
     resumed, = a.events("portfolio.catalog_resumed")
     assert resumed["resumed_service_refs"] == [SERVICE]
+
+
+@pytest.mark.parametrize("kind", ["copy", "source"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "verified"])
+def test_pre_pause_research_cannot_reopen_a_listing(assembled, kind, explicit):
+    a = assembled
+    first = a.advance(a.receive())
+    pending = (copy_for_approval(a, first, 2) if kind == "copy"
+               else a.advance(a.receive(2, risk="high"), STEPS[:2]))
+    paused = stop_advice(a, first)
+    readiness = a.bound(paused, "resume-readiness").json()
+    research, = [row for row in readiness["conditions"] if row["condition"] == "research_review"]
+    assert (research["status"], research["reason"]) == ("unmet", "review_predates_pause")
+    assert research["review"]["id"] == pending["reviews"][-1]["id"]
+
+    def approve(draft):
+        impact = a.impact(draft)
+        fields = treatment(impact) if kind == "source" else {"service_impact_sha256": impact["preview_sha256"]}
+        if explicit:
+            fields.update(resume_scope={"new_subscriptions": "resume", "existing_services": "resume_verified",
+                                        "replay_stale_signals": False}, resumed_service_refs=[SERVICE])
+        return a.review(draft, *STEPS[2], **fields)
+
+    before = a.repository.snapshot()
+    refused = approve(pending)
+    assert (refused.status_code, refused.json().get("code")) == (409, "catalog_resume_conditions_unmet")
+    assert a.repository.snapshot() == before and not a.public()
+    assert a.events("portfolio.catalog_resumed") == []
+    detail = a.call(STAFF[2], "GET", f"{BASE}/{pending['id']}").json()
+    assert detail["allowed_actions"] == ["request_changes", "pause"]
+    assert detail["service_restriction"] == paused["service_restriction"]
+    for path in (BASE, f"{BASE}/{pending['id']}/history"):
+        rows = a.call(STAFF[2], "GET", path).json()["items"]
+        assert next(row for row in rows if row["id"] == pending["id"]) == detail
+    assert a.review(pending, STAFF[2], "research_verified").status_code == 403
+    assert a.review(pending, *STEPS[2]).status_code == 409
+    if not explicit:
+        returned = a.review(pending, STAFF[2], "request_changes", note="請重新確認暫停後的風險")
+        assert returned.status_code == 200 and returned.json()["listing_state"] == "changes_requested"
+        assert not a.public() and not a.events("portfolio.catalog_resumed")
+        return
+
+    actions = a.call(STAFF[1], "GET", f"{BASE}/{pending['id']}").json()["allowed_actions"]
+    assert "research_verified" in actions
+    reviewed = a.advance(pending, STEPS[1:2])
+    assert reviewed["reviews"][:-1] == pending["reviews"]
+    assert a.review(reviewed, *STEPS[1]).status_code == 409
+    assert a.review(pending, *STEPS[2]).status_code == 412
+    assert not a.public()
+    if kind == "source":
+        missing_plan = a.review(reviewed, *STEPS[2])
+        assert missing_plan.json()["code"] == "catalog_treatment_plan_required"
+    approved = approve(reviewed)
+    assert approved.status_code == 200, approved.text
+    assert not a.public()
+    a.accept(approved.json())
+    assert a.public() == {MODEL: pending["snapshot_version"]}
+    resumed, = a.events("portfolio.catalog_resumed")
+    assert resumed["research_review_id"] == reviewed["reviews"][-1]["id"]
+    assert resumed["pause_review_id"] == paused["reviews"][-1]["id"]
+    assert resumed["resumed_service_refs"] == [SERVICE]
+    assert len(a.events("portfolio.catalog_reassessment_required")) == int(kind == "source")

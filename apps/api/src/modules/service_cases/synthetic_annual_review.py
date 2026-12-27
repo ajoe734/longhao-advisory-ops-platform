@@ -1,4 +1,6 @@
 """Delegate synthetic annual checks to the same M10 port used for S06."""
+from datetime import datetime
+
 from longhao_platform.synthetic_world import SyntheticWorld
 
 from .annual_review import AnnualReviewObligation
@@ -25,3 +27,18 @@ class SyntheticAnnualReviewSource:
         except Exception as exc:
             # Translate provider failures to verified_obligation's transport error.
             raise OSError("M10 annual lookup failed") from exc
+
+    def due(self, tenant_id: str, at: datetime) -> tuple[tuple[str, str, str, str], ...]:
+        if tenant_id != self._world.tenant_id:
+            return ()
+        signals = getattr(getattr(self._world.service("M10", "service"), "source_inputs", None), "signals", None)
+        if not callable(signals):
+            raise OSError("M10 annual source unavailable")
+        try:
+            facts = [row.obligation for row in signals(tenant_id, "S06") if getattr(row, "obligation", None)]
+        except Exception as exc:
+            raise OSError("M10 annual list failed") from exc
+        return tuple(
+            (tenant_id, fact.contract_id, fact.obligation_id, fact.cycle_id)
+            for fact in facts if fact.due_at <= at < fact.valid_until
+        )

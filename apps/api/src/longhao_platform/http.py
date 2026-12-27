@@ -200,9 +200,11 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
 
     world = existing_world(runtime)
     if world is not None and {"M01", "M02"} <= world.modules.keys():
+        from longhao_platform.synthetic_projections import bind_catalog_subscriptions
         from modules.subscriptions.http import install as install_subscriptions
 
         app.include_router(install_subscriptions(runtime, world), prefix="/api/v1")
+        bind_catalog_subscriptions(world)
 
     admin_dist = runtime.config.admin_root
     if admin_dist.is_dir() and (admin_dist / "index.html").is_file():

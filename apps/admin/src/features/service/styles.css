@@ -3,7 +3,13 @@
 .ux-service-actions [aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: 2px; }
 .ux-service-fieldset { min-width: 0; border: 0; margin: 0; padding: 0; }
 .ux-service-form { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); }
-.ux-service-form label { display: grid; align-content: start; gap: .25rem; }
+.ux-service-form label { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: .25rem; min-width: 0; }
+.ux-service-form :is(input, select, textarea) { min-width: 0; max-width: 100%; }
 .ux-service-form button { align-self: end; }
 .ux-service-form h3 { grid-column: 1 / -1; }
 .ux-service-channels { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin-block: 0; padding-inline-start: 1.25rem; }
+.ux-service-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem 1rem; margin: 0; overflow-wrap: anywhere; }
+.ux-service-facts dt { font-weight: 600; }
+.ux-service-facts dd { margin: 0; }
+.ux-service-stack blockquote { margin: 0; padding-inline-start: .75rem; border-inline-start: 3px solid currentColor; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ux-service-stack tr[aria-selected="true"] { outline: 2px solid currentColor; outline-offset: -2px; }

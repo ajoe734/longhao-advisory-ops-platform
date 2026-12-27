@@ -40,6 +40,7 @@ from .decisions import (
     parse_service_refs,
     pause_details,
     reopening_scope,
+    require_reopening_reviews,
     resolve_resume_scope,
 )
 from .external_sync import SYNC_ACTIONS, CatalogSyncPort, CatalogSyncRequest, usable_receipt
@@ -49,7 +50,6 @@ from .listing import (
     compare,
     customer_record,
     deciding_revision,
-    is_scheduled,
     latest_approval,
     listing_decision,
     paused_holder,
@@ -63,7 +63,7 @@ from .listing import (
 )
 from .identity import IMPACT_SCOPE, STAFF_ROLES as _STAFF_READ_ROLES
 from .repository import CatalogRepository, CatalogStore
-from .resume_readiness import evaluate_resume_command, project_resume_readiness
+from .resume_readiness import evaluate_resume_command, project_resume_readiness, reopening_reviews
 from .revisions import MATERIAL, ROUTINE, missing_evidence
 from .service_impact import ServiceImpactRequest, ServiceLinkPort, ServiceLinkSnapshot, project_service_impact
 
@@ -87,6 +87,14 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PENDING_STATES = frozenset({"pending_product", "pending_research", "pending_compliance"})
 _FORWARD_ACTIONS = frozenset(_ROLE_FOR_ACTION)
 _REVIEW_FIELDS = frozenset({"action", "reason_code", "evidence_ref", "note"})
+
+
+def _needs_recheck(rows: list[PortfolioCatalogRecord], record: PortfolioCatalogRecord) -> bool:
+    """A pause can intervene while a draft is waiting for compliance."""
+    if record.state != "pending_compliance":
+        return False
+    current = latest_approval(rows)
+    return current is not None and current.state == "paused" and reopening_reviews(current, record) is None
 
 
 @dataclass(frozen=True)
@@ -260,7 +268,7 @@ class PortfolioCatalogService:
             record, rows = selected(state)
             if before is not None and (record, rows) != before:
                 raise StaleVersionError("catalog source or listing has changed", current_version=record.version)
-            next_state, event_type = self._transition(context, record, action)
+            next_state, event_type = self._transition(context, record, action, recheck=_needs_recheck(rows, record))
             if action in _FORWARD_ACTIONS:
                 check_source(record, rows)
             missing = missing_evidence(record.snapshot) if action in _FORWARD_ACTIONS else []
@@ -276,13 +284,17 @@ class PortfolioCatalogService:
                 current = latest_approval(rows)
                 if current and source_order(current) > source_order(record):
                     raise ConflictError("a newer Pantheon revision already reached approval", code="catalog_source_version_stale")
+                # A pause can invalidate both the research and the original impact preview.
+                # Resolve the review requirement before asking staff to refresh the audience.
+                reviews = (require_reopening_reviews(current, record)
+                           if current is not None and current.state == "paused" else None)
                 details = approval_details(
                     decision, change[0], impact, now, current_version=record.version,
-                    scheduled_start=current.effective_at() if current and is_scheduled(current, now) else None,
+                    # Pausing or returning an approval stops sales now but preserves its start time.
+                    scheduled_start=current.effective_at() if current else None,
                 )
-                if current is not None and current.state == "paused":
-                    research = next(row.id for row in reversed(record.reviews) if row.action == "research_verified")
-                    reopened = reopening_scope(decision, current, research, impact)
+                if reviews is not None:
+                    reopened = reopening_scope(decision, reviews, impact)
                     details["resume"] = reopened
                 elif decision["resume_scope"] is not None:
                     raise ConflictError("this model has no pause to end", code="catalog_listing_not_paused")
@@ -702,8 +714,7 @@ class PortfolioCatalogService:
                 "pause_review_id": parsed["pause_review_id"],
                 "research_review_id": parsed["research_review_id"],
                 "resume_review_id": resume_review.id,
-                # A listing paused before its approved start still opens at that start.
-                "effective_at": wire_time(max(now, record.effective_at() or now)),
+                "effective_at": wire_time(verdict["effective_at"]),
                 "service_impact_sha256": service_impact["preview_sha256"],
                 "resume_scope": dict(parsed["resume_scope"]),
                 "resumed_service_refs": scope_result["resumed_service_refs"],
@@ -814,6 +825,28 @@ class PortfolioCatalogService:
                     latest_approved.append(visible)
             latest_approved.sort(key=lambda row: row.snapshot["portfolio"]["display_name"])
             return ServiceResponse({"items": [row.to_public_api() for row in latest_approved], "next_cursor": None, "as_of": self._time(), "total_estimate": len(latest_approved)})
+        return self.repository.read(read)
+
+    def blocked_for_sale(self, tenant_id: str, versions: dict[str, tuple[int, str]]) -> frozenset[str]:
+        """Check a handoff against one snapshot of the member catalogue.
+
+        Only M05-owned models are constrained here. Other providers still have
+        to pass the matching service's own offer and eligibility checks.
+        """
+        def read(state: CatalogStore) -> frozenset[str]:
+            now = self._clock()
+            blocked = set()
+            for model, version in versions.items():
+                ids = state.lineage.get((tenant_id, model))
+                if ids is None:
+                    continue
+                visible = customer_record([state.records[tenant_id, key] for key in ids], now)
+                if visible is None or (
+                    visible.snapshot_version, visible.snapshot["client_description"]["version"]
+                ) != version:
+                    blocked.add(model)
+            return frozenset(blocked)
+
         return self.repository.read(read)
 
     # -------------------------------------------------------------- internals
@@ -970,7 +1003,9 @@ class PortfolioCatalogService:
             return ["source_occurred_at_stale"]
         return []
 
-    def _transition(self, context: ActorContext, record: PortfolioCatalogRecord, action: str) -> tuple[str, str]:
+    def _transition(
+        self, context: ActorContext, record: PortfolioCatalogRecord, action: str, *, recheck: bool,
+    ) -> tuple[str, str]:
         if record.state == "quarantined":
             raise ConflictError("quarantined Pantheon snapshot cannot be reviewed; submit a corrected source snapshot", code="catalog_snapshot_quarantined")
         if action == "request_changes":
@@ -993,7 +1028,7 @@ class PortfolioCatalogService:
             "research_verified": "pending_research",
             "compliance_approved": "pending_compliance",
         }[action]
-        if record.state != required_state:
+        if record.state != required_state and not (action == "research_verified" and recheck):
             raise ConflictError("catalog review is out of order", code="catalog_review_out_of_order")
         return {
             "product_verified": ("pending_research", "portfolio.catalog_product_verified"),
@@ -1209,7 +1244,7 @@ class PortfolioCatalogService:
     def _staff_response(self, state: CatalogStore, record: PortfolioCatalogRecord, context: ActorContext) -> dict[str, Any]:
         rows, now = self._lineage_records(state, record), self._clock()
         published = published_record(rows, now)
-        actions = self._allowed_actions(context, record)
+        actions = self._allowed_actions(context, record, recheck=_needs_recheck(rows, record))
         blocker = source_change(rows, record) if record.state in _PENDING_STATES else None
         if blocker or missing_evidence(record.snapshot):
             actions = [action for action in actions if action not in _FORWARD_ACTIONS]
@@ -1227,15 +1262,15 @@ class PortfolioCatalogService:
         )
 
     @staticmethod
-    def _allowed_actions(context: ActorContext, record: PortfolioCatalogRecord) -> list[str]:
+    def _allowed_actions(context: ActorContext, record: PortfolioCatalogRecord, *, recheck: bool) -> list[str]:
         if record.state in {"quarantined", "snapshot_retained"}:
             return []
         actions: list[str] = []
         if record.state == "pending_product" and "product_operator" in context.roles:
             actions.append("product_verified")
-        if record.state == "pending_research" and "research_supervisor" in context.roles:
+        if (record.state == "pending_research" or recheck) and "research_supervisor" in context.roles:
             actions.append("research_verified")
-        if record.state == "pending_compliance" and "compliance_reviewer" in context.roles:
+        if record.state == "pending_compliance" and not recheck and "compliance_reviewer" in context.roles:
             actions.append("compliance_approved")
         if record.state in {"pending_product", "pending_research", "pending_compliance", "approved"} and not context.roles.isdisjoint(_STAFF_READ_ROLES):
             actions.append("request_changes")

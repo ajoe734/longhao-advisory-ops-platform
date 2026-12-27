@@ -227,3 +227,42 @@ def test_original_kyc_upload_requires_current_customer_binding():
         upload(replace(actor, principal_type="staff", customer_id=None, roles=frozenset({"sales"})))
     assert upload(actor).data == first.data
     assert len(service.repository.snapshot().documents) == 1
+
+
+def test_non_synthetic_host_rejects_fake_overdue_notice_provider(tmp_path):
+    from modules.kyc_suitability.postgres_repository import PostgresRepository
+    from modules.matching.overdue_notice import FakeOverdueNoticeProvider
+
+    class TrustedPorts:
+        is_fake = False
+
+        def seal(self, *args):
+            raise AssertionError("unexpected seal")
+
+        unseal = seal
+
+        def get_signed_application(self, *args):
+            raise AssertionError("unexpected read")
+
+        get_customer_version = customer_for = read = subscribed_portfolios = get_signed_application
+
+    class TrustedAuthenticator:
+        is_fake = False
+
+        def authenticate(self, *args):
+            raise AssertionError("unexpected auth")
+
+    ports = TrustedPorts()
+    runtime = PlatformRuntime.bootstrap(
+        PlatformConfig(environment="test", synthetic_providers=False),
+        authenticator=TrustedAuthenticator(),
+        discover_modules=False,
+    )
+    repo = object.__new__(PostgresRepository)
+    repo.protection = ports
+    runtime.m03_host = plugin.M03Host(
+        repo, ports, ports, ports, ports, overdue_notice_provider=FakeOverdueNoticeProvider(),
+    )
+    with pytest.raises(RuntimeError, match="trusted adapters"):
+        plugin.register(runtime)
+    assert not runtime.routers and getattr(runtime, "m03_overdue_notice_worker", None) is None

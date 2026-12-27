@@ -100,7 +100,7 @@ class PostgresRepository:
             "customer.correction_request", "customer.m01_job", "customer.command_response",
             "customer.registration_review", "customer.registration_check",
             "customer.registration_conflict", "customer.sync_investigation", "customer.merge_case_statement",
-            "customer.company_return",
+            "customer.company_return", "customer.merge_link_hold",
             "core.outbox", "core.inbox", "core.audit_event", "core.idempotency_record",
         ]
         row = db.execute("""
@@ -254,6 +254,7 @@ class _UnitOfWork(StoreState):
                              lambda r: _model(Consent, r))
         self.merge_cases = rows("""SELECT *, proposed_by AS proposer_id, reviewed_by AS reviewer_id
                                    FROM customer.merge_case""", self._merge)
+        self.link_holds = rows("SELECT * FROM customer.merge_link_hold", lambda r: r["requested_by"], "merge_case_id")
         self.aliases = rows("SELECT * FROM customer.customer_alias", lambda r: r["surviving_customer_id"],
                             "alias_customer_id")
         self.registrations = rows("""SELECT v.*, r.customer_id, v.event_version AS version, v.created_at AS updated_at
@@ -419,12 +420,13 @@ class _UnitOfWork(StoreState):
                 "assurance_level": self.assurance_levels[self.tenant, identity.id],
             })
             key = (self.tenant, identity.customer_id)
-            if key not in self.customers.original:
-                for digest in self.customers[key].contact_lookup_hmacs:
-                    self._insert("customer.contact_lookup", dict(
-                        customer_id=identity.customer_id, contact_type=self.contact_types[self.tenant, digest],
-                        contact_hmac=digest, verified_at=identity.verified_at, proof_asset_id=identity.proof_ref,
-                    ))
+            previous = self.customers.original.get(key)
+            known = previous.contact_lookup_hmacs if previous else set()
+            for digest in self.customers[key].contact_lookup_hmacs - known:
+                self._insert("customer.contact_lookup", dict(
+                    customer_id=identity.customer_id, contact_type=self.contact_types[self.tenant, digest],
+                    contact_hmac=digest, verified_at=identity.verified_at, proof_asset_id=identity.proof_ref,
+                ))
 
     def _applications(self):
         for old, app in self.applications.changes():
@@ -571,6 +573,8 @@ class _UnitOfWork(StoreState):
         self._customers()
         self._applications()
         self._merges()
+        for (_, case_id), actor in self.link_holds.additions():
+            self._insert("customer.merge_link_hold", dict(merge_case_id=case_id, requested_by=actor))
         self._registrations()
         self._events()
         self._receipts()

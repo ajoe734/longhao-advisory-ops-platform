@@ -45,6 +45,7 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
   const original = pending?.command;
   const [category, setCategory] = useState<CaseCategory>(original?.category ?? "billing");
   const [origin, setOrigin] = useState<ServiceOrigin | "">(original?.origin ?? "");
+  const [activity, setActivity] = useState(original?.body.activity_id ?? "");
   const [error, setError] = useState("");
   const locked = !!pending;
   const busy = pending?.phase === "sending";
@@ -60,6 +61,7 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
         setRevision(value => value + 1);
         setCategory("billing");
         setOrigin("");
+        setActivity("");
       }
     }
     session.listeners.add(receive);
@@ -88,10 +90,15 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
           intake_channel: value("channel"), customer_id: value("customer") || null,
           category: advisory ? (origin === "professional_request" ? "research_question" : "contract") : category,
           service_origin: origin || null, subject: value("subject"), description: value("description"), priority: value("priority"),
-          ...(contractRequired || origin === "professional_request" ? { contract_id: value("contract") || null } : {}),
+          ...(contractRequired || origin === "professional_request" || (!advisory && value("contract")) ? { contract_id: value("contract") || null } : {}),
           ...(origin === "consented_event_followup" ? {
-            contact_consent_id: value("consent"), original_content_asset_id: value("source"),
+            contact_consent_id: value("consent"),
+            ...(value("activity") ? { activity_id: value("activity") } : {}),
+            ...(value("source") || !value("activity") ? { original_content_asset_id: value("source") } : {}),
           } : {}),
+          ...(!advisory && value("delivery") ? { delivery_id: value("delivery") } : {}),
+          ...(!advisory && value("payment") ? { payment_id: value("payment") } : {}),
+          ...(value("publication") ? { publication_id: value("publication") } : {}),
         }),
       };
       update({ phase: "sending", command });
@@ -131,11 +138,17 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
       </select></label>
       <label>優先層級<select name="priority" disabled={locked} defaultValue={original?.body.priority ?? undefined}><option value="normal">一般</option><option value="high">高</option><option value="urgent">緊急</option></select></label>
       <label>已驗證客戶 ID<input name="customer" disabled={locked} defaultValue={original?.body.customer_id ?? undefined} required={contractRequired || origin === "consented_event_followup"} /></label>
-      {(contractRequired || origin === "professional_request") && <label>契約 ID<input name="contract" disabled={locked} defaultValue={original?.body.contract_id ?? undefined} required={contractRequired} /></label>}
+      {(contractRequired || origin === "professional_request" || !advisory) && <label>契約 ID<input name="contract" disabled={locked} defaultValue={original?.body.contract_id ?? undefined} required={contractRequired} /></label>}
       {origin === "consented_event_followup" && <>
         <label>聯絡同意記錄 ID<input name="consent" disabled={locked} defaultValue={original?.body.contact_consent_id ?? undefined} required /></label>
-        <label>活動來源證據 ID<input name="source" disabled={locked} defaultValue={original?.body.original_content_asset_id ?? undefined} required /></label>
+        <label>會員活動 ID<input name="activity" value={activity} onChange={event => setActivity(event.target.value)} disabled={locked} /></label>
+        <label>活動來源證據 ID<input name="source" disabled={locked} defaultValue={original?.body.original_content_asset_id ?? undefined} required={!activity.trim()} /></label>
       </>}
+      {!advisory && <>
+        <label>原交付 ID（選填）<input name="delivery" disabled={locked} defaultValue={original?.body.delivery_id ?? undefined} /></label>
+        <label>原付款 ID（選填）<input name="payment" disabled={locked} defaultValue={original?.body.payment_id ?? undefined} /></label>
+      </>}
+      {(!advisory || origin === "professional_request") && <label>原研究發布 ID（選填）<input name="publication" disabled={locked} defaultValue={original?.body.publication_id ?? undefined} /></label>}
       <label>案件主旨<input name="subject" disabled={locked} defaultValue={original?.body.subject ?? undefined} maxLength={200} required /></label>
       <label>問題摘要<textarea name="description" disabled={locked} defaultValue={original?.body.description ?? undefined} maxLength={12000} required /></label>
       <button type="submit" disabled={busy}>{busy ? "受理中…" : original ? "重送原請求" : "建立案件"}</button>

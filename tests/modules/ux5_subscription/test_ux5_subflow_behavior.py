@@ -1387,21 +1387,9 @@ def test_uc04_b_n01_a_suitability_return_is_reassessed_and_accepted_on_the_same_
 
 # leveraged_fx is one of the services the M03 rule denies to a low risk tolerance.
 TWO_SERVICES = (STD_SERVICE_CODE, "leveraged_fx")
-needs_match = pytest.mark.xfail(strict=True, raises=SpecGap, reason="UX5-MATCH PR 588：關卡只看最近一次評估，未逐服務計算")
 
 
-@pytest.mark.parametrize("assessed, later, acceptable", [
-    pytest.param(TWO_SERVICES, [], True, id="both_suitable"),
-    pytest.param(TWO_SERVICES, [(TWO_SERVICES, "not_suitable")], False, id="one_denied"),
-    pytest.param(TWO_SERVICES, [(TWO_SERVICES, "not_suitable"), (TWO_SERVICES[:1], "suitable")], False,
-                 id="one_denied_then_the_other_reassessed", marks=needs_match),
-    pytest.param(TWO_SERVICES[:1], [], False, id="second_never_assessed", marks=needs_match),
-    pytest.param(TWO_SERVICES[1:], [], False, id="first_never_assessed", marks=needs_match),
-    pytest.param(TWO_SERVICES[:1], [(TWO_SERVICES[1:], "suitable")], True, id="assessed_one_after_the_other"),
-])
-def test_uc04_b_the_decision_sheet_agrees_with_acceptance_for_two_services(harness, assessed, later, acceptable):
-    """S04.2 enables acceptance from the sheet, so the sheet must never show a pass that the command refuses."""
-    h = harness
+def _review_two_service_application(h, assessed):
     package_id, package_sha256 = h._create_approved_package("ADVISORY-DUAL", "2026.11", list(TWO_SERVICES))
     customer = h.create_customer("member-a", "合成會員甲", "+886900000401")
     app_id = h.call("cms-operator", "POST", "/applications", {
@@ -1412,6 +1400,22 @@ def test_uc04_b_the_decision_sheet_agrees_with_acceptance_for_two_services(harne
     }).body["id"]
     signature = h.sign_application("member-a", customer, app_id, package_id, package_sha256)
     kyc_id = h.complete_reviews("member-a", customer, app_id, signature, service_codes=list(assessed))["kyc_submission_id"]
+    return customer, app_id, package_id, signature, kyc_id
+
+
+@pytest.mark.parametrize("assessed, later, acceptable", [
+    pytest.param(TWO_SERVICES, [], True, id="both_suitable"),
+    pytest.param(TWO_SERVICES, [(TWO_SERVICES, "not_suitable")], False, id="one_denied"),
+    pytest.param(TWO_SERVICES, [(TWO_SERVICES, "not_suitable"), (TWO_SERVICES[:1], "suitable")], False,
+                 id="one_denied_then_the_other_reassessed"),
+    pytest.param(TWO_SERVICES[:1], [], False, id="second_never_assessed"),
+    pytest.param(TWO_SERVICES[1:], [], False, id="first_never_assessed"),
+    pytest.param(TWO_SERVICES[:1], [(TWO_SERVICES[1:], "suitable")], True, id="assessed_one_after_the_other"),
+])
+def test_uc04_b_the_decision_sheet_agrees_with_acceptance_for_two_services(harness, assessed, later, acceptable):
+    """S04.2 enables acceptance from the sheet, so the sheet must never show a pass that the command refuses."""
+    h = harness
+    customer, app_id, package_id, signature, kyc_id = _review_two_service_application(h, assessed)
     for services, decision in later:
         h.reassess(customer, app_id, kyc_id, service_codes=services, decision=decision,
                    risk="low" if decision == "not_suitable" else "medium")
@@ -1425,6 +1429,29 @@ def test_uc04_b_the_decision_sheet_agrees_with_acceptance_for_two_services(harne
     _require_spec(shown == acceptable, sheet["suitability_status"])
     if not acceptable:
         assert reply.body["code"] == "gate_not_satisfied"
+
+
+def test_two_service_termination_before_payment_revokes_both_entitlements(harness):
+    """UC-03-C / UC-04. A customer's original notice also applies before either service starts."""
+    h = harness
+    customer, app_id, package_id, signature, _ = _review_two_service_application(h, TWO_SERVICES)
+    sheet = h.call("company-acceptor", "GET", f"/applications/{app_id}/company-acceptance").body
+    contract = h.accept_app(app_id, package_id, signature, sheet).body["contract_id"]
+    path = f"/contracts/{contract}"
+    current = h.call("contract-operator", "GET", path)
+    terms = {"requested_at": wire_time(h.now), "effective_at": wire_time(h.now),
+             "reason_code": "synthetic_termination", "refund_evaluation_required": False}
+    notice = {"purpose": "contract_termination", "contract_id": contract, **terms}
+    original = h.asset(f"synthetic termination {uuid4()}", customer_id=customer, classification="customer_confidential",
+                       content=json.dumps(notice, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    ended = h.call("contract-operator", "POST", path + "/termination",
+                   {**terms, "customer_request_evidence_id": original.asset_id}, etag=current.etag, expect=(200,))
+    assert ended.body["state"] == "terminated"
+    h.world.tick()
+    rows = h.call("member-a", "GET", f"/customers/{customer}/entitlements").body["items"]
+    assert {row["service_code"]: row["state"] for row in rows if row["contract_id"] == contract} == {
+        code: "revoked" for code in TWO_SERVICES
+    }
 
 
 # One website questionnaire. M01 publishes its questions as the items a return can name.

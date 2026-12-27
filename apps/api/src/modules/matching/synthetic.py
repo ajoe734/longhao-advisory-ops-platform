@@ -41,6 +41,24 @@ class SyntheticMatchingInputs:
         with self._lock:
             return self._subscriptions.get(handoff_id, frozenset()) if tenant_id == self.world.tenant_id else frozenset()
 
+    def continuing_services(self, tenant_id, customer_id):
+        """Active M02 entitlements still in force for this customer. Uses ``Entitlement.feature_code``."""
+        m02 = self.world.modules.get("M02")
+        if tenant_id != self.world.tenant_id or m02 is None:
+            return None
+
+        def query(state):
+            active = [
+                row for (owner, _), row in state.entitlements.items()
+                if owner == tenant_id and row.customer_id == customer_id and row.status == "active"
+            ]
+            return (
+                tuple(sorted({row.feature_code for row in active})),
+                tuple(sorted({row.contract_id for row in active})),
+            )
+
+        return m02.repository.read(query)
+
     def read(self, tenant_id, customer_id):
         m01 = self.world.modules.get("M01")
         if tenant_id != self.world.tenant_id or m01 is None:

@@ -468,7 +468,138 @@ END
 $m13_dev19_rls$;
 
 -- =============================================================================
--- 3. Grants. longhao_m13 already has USAGE + SELECT/INSERT/UPDATE on every
+-- 3. UX5-SERVICE additions for UC-14 case continuity: what the customer
+--    received stays on the case, one problem keeps one case, corrected time
+--    keeps its first value, and member activities keep attendance, absence
+--    and contact willingness apart.
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS support.service_activity (
+  tenant_id uuid NOT NULL,
+  id uuid NOT NULL,
+  version integer NOT NULL DEFAULT 1,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  status text NOT NULL DEFAULT 'planned',
+  title text NOT NULL,
+  scheduled_at timestamptz NOT NULL,
+  publication_id uuid NOT NULL,
+  report_version_id uuid NOT NULL,
+  created_by uuid NOT NULL,
+  budget_amount numeric(20, 6) NOT NULL,
+  budget_currency char(3) NOT NULL,
+  participants jsonb NOT NULL,
+  cancel_reason text,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id) REFERENCES core.tenant(id),
+  FOREIGN KEY (tenant_id, publication_id) REFERENCES publication.publication(tenant_id, id),
+  FOREIGN KEY (tenant_id, created_by) REFERENCES core.actor(tenant_id, id),
+  CHECK (version > 0),
+  CHECK (status IN ('planned', 'cancelled')),
+  CHECK (length(title) BETWEEN 1 AND 200),
+  CHECK (budget_amount >= 0),
+  CHECK ((status = 'cancelled') = (cancel_reason IS NOT NULL))
+);
+COMMENT ON TABLE support.service_activity IS 'UC-14-E 會員活動。participants 逐人保留每次出席與聯絡意願登錄（schema_version 由 storage_codec 驗證），未登錄視為未知，不得推定出席。';
+DROP TRIGGER IF EXISTS m13_touch_version ON support.service_activity;
+CREATE TRIGGER m13_touch_version BEFORE UPDATE ON support.service_activity
+FOR EACH ROW EXECUTE FUNCTION core.touch_version();
+ALTER TABLE support.service_activity ENABLE ROW LEVEL SECURITY;
+ALTER TABLE support.service_activity FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE support.case_file
+  ADD COLUMN IF NOT EXISTS replacement_publication_id uuid,
+  ADD COLUMN IF NOT EXISTS delivery_id uuid,
+  ADD COLUMN IF NOT EXISTS delivery_state text,
+  ADD COLUMN IF NOT EXISTS delivery_affected_at timestamptz,
+  ADD COLUMN IF NOT EXISTS delivery_recovered_at timestamptz,
+  ADD COLUMN IF NOT EXISTS joined_to_case_id uuid,
+  ADD COLUMN IF NOT EXISTS activity_id uuid,
+  ADD COLUMN IF NOT EXISTS research_request jsonb;
+COMMENT ON COLUMN support.case_file.replacement_publication_id IS '更正後的替代版本；publication_id 保留客戶當時收到的版本，不得覆寫。';
+COMMENT ON COLUMN support.case_file.delivery_affected_at IS '客戶反映交付問題的時間；恢復後不得改寫。';
+COMMENT ON COLUMN support.case_file.joined_to_case_id IS '客服確認為同一問題後指向原案；本案原話與首次收件時間保留。';
+COMMENT ON COLUMN support.case_file.research_request IS '本案提出的新個別建議研究需求與答覆版本；schema_version 由 storage_codec 驗證。';
+
+ALTER TABLE support.sla_event
+  ADD COLUMN IF NOT EXISTS next_step text,
+  ADD COLUMN IF NOT EXISTS next_step_due_at timestamptz,
+  ADD COLUMN IF NOT EXISTS restricted boolean NOT NULL DEFAULT false;
+COMMENT ON COLUMN support.sla_event.restricted IS '受限事項轉交；讀取時只顯示中性狀態，不回傳原因或說明。';
+
+ALTER TABLE support.response_draft
+  ADD COLUMN IF NOT EXISTS publication_id uuid;
+COMMENT ON COLUMN support.response_draft.publication_id IS '專業說明所依據的正式研究版本；核准與送出都必須引用同一版本。';
+
+-- Administrative work is costed to the case without a contract service.
+ALTER TABLE support.fulfillment
+  ALTER COLUMN contract_id DROP NOT NULL,
+  ALTER COLUMN contract_service_id DROP NOT NULL,
+  ALTER COLUMN entitlement_id DROP NOT NULL,
+  ADD COLUMN IF NOT EXISTS work_source_id text,
+  ADD COLUMN IF NOT EXISTS source_minutes integer,
+  ADD COLUMN IF NOT EXISTS correction_reason text,
+  ADD COLUMN IF NOT EXISTS corrects_id uuid;
+COMMENT ON COLUMN support.fulfillment.source_minutes IS '通話或會議紀錄量得的原始分鐘數；校正後仍保留。';
+COMMENT ON COLUMN support.fulfillment.corrects_id IS '被本筆取代的原工時紀錄；原紀錄不可變且不重複計入成本。';
+
+DO $m13_continuity_ck$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_joined_fk') THEN
+    ALTER TABLE support.case_file ADD CONSTRAINT m13_case_file_joined_fk
+      FOREIGN KEY (tenant_id, joined_to_case_id) REFERENCES support.case_file(tenant_id, id) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_joined_ck') THEN
+    ALTER TABLE support.case_file ADD CONSTRAINT m13_case_file_joined_ck
+      CHECK (joined_to_case_id IS NULL OR (joined_to_case_id <> id AND status = 'closed')) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_activity_fk') THEN
+    ALTER TABLE support.case_file ADD CONSTRAINT m13_case_file_activity_fk
+      FOREIGN KEY (tenant_id, activity_id) REFERENCES support.service_activity(tenant_id, id) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_replacement_fk') THEN
+    ALTER TABLE support.case_file ADD CONSTRAINT m13_case_file_replacement_fk
+      FOREIGN KEY (tenant_id, replacement_publication_id) REFERENCES publication.publication(tenant_id, id) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_case_file_delivery_ck') THEN
+    ALTER TABLE support.case_file ADD CONSTRAINT m13_case_file_delivery_ck
+      CHECK ((delivery_id IS NULL) = (delivery_affected_at IS NULL)
+        AND (delivery_recovered_at IS NULL OR delivery_recovered_at >= delivery_affected_at)) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_response_draft_publication_fk') THEN
+    ALTER TABLE support.response_draft ADD CONSTRAINT m13_response_draft_publication_fk
+      FOREIGN KEY (tenant_id, publication_id) REFERENCES publication.publication(tenant_id, id) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_fulfillment_corrects_fk') THEN
+    ALTER TABLE support.fulfillment ADD CONSTRAINT m13_fulfillment_corrects_fk
+      FOREIGN KEY (tenant_id, corrects_id) REFERENCES support.fulfillment(tenant_id, id) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_fulfillment_service_pair_ck') THEN
+    ALTER TABLE support.fulfillment ADD CONSTRAINT m13_fulfillment_service_pair_ck
+      CHECK ((contract_service_id IS NULL) = (entitlement_id IS NULL)
+        AND (contract_service_id IS NULL OR contract_id IS NOT NULL)) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'm13_fulfillment_correction_ck') THEN
+    ALTER TABLE support.fulfillment ADD CONSTRAINT m13_fulfillment_correction_ck
+      CHECK (corrects_id IS NULL OR (correction_reason IS NOT NULL AND source_minutes IS NOT NULL)) NOT VALID;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies WHERE schemaname = 'support' AND tablename = 'service_activity' AND policyname = 'tenant_isolation'
+  ) THEN
+    CREATE POLICY tenant_isolation ON support.service_activity
+      USING (tenant_id = core.current_tenant_id()) WITH CHECK (tenant_id = core.current_tenant_id());
+  END IF;
+END
+$m13_continuity_ck$;
+
+-- One entry can be corrected once, and one measured call or meeting is counted once.
+CREATE UNIQUE INDEX IF NOT EXISTS m13_fulfillment_corrects_uq
+  ON support.fulfillment (tenant_id, corrects_id) WHERE corrects_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS m13_fulfillment_work_source_uq
+  ON support.fulfillment (tenant_id, work_source_id) WHERE work_source_id IS NOT NULL AND corrects_id IS NULL;
+
+-- =============================================================================
+-- 4. Grants. longhao_m13 already has USAGE + SELECT/INSERT/UPDATE on every
 --    support.* table that existed in schema `support` when 0004_database_roles.sql
 --    ran (case_file/interaction/sla_event/response_draft/response_approval/
 --    response_dispatch/response_attempt/response_receipt; its ALL TABLES IN
@@ -484,5 +615,5 @@ GRANT SELECT, INSERT ON
   support.annual_review_case_index, support.fulfillment, support.cost_snapshot, support.audit_link
 TO longhao_m13;
 GRANT SELECT, INSERT, UPDATE ON
-  support.cost_source_head, support.cost_membership, support.cost_finance_watermark, support.job
+  support.cost_source_head, support.cost_membership, support.cost_finance_watermark, support.job, support.service_activity
 TO longhao_m13;

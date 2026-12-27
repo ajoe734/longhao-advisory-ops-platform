@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .annual_review import AnnualReview, AnnualReviewObligation, ReviewStep
+from .activities import ActivityParticipant, AttendanceRevision
 from .domain import (
     ConflictError,
     DependencyUnavailableError,
@@ -22,6 +23,7 @@ from .domain import (
     ForbiddenError,
     NotFoundError,
     PreconditionRequiredError,
+    ResearchRequest,
     StaleVersionError,
     UnauthorizedError,
     ValidationError,
@@ -99,6 +101,7 @@ def encode_activity_cost(pool: ActivityCost) -> dict[str, Any]:
         "policy_version": pool.policy_version, "amount": encode_decimal(pool.amount),
         "weights": [encode_allocation_weight(weight) for weight in pool.weights],
         "share_labor": pool.share_labor, "approved": pool.approved,
+        "budget": encode_decimal(pool.budget), "estimate": encode_decimal(pool.estimate),
     }
 
 
@@ -108,6 +111,7 @@ def decode_activity_cost(data: dict[str, Any]) -> ActivityCost:
         policy_version=data["policy_version"], amount=decode_decimal(data["amount"]),
         weights=tuple(decode_allocation_weight(weight) for weight in data["weights"]),
         share_labor=data["share_labor"], approved=data["approved"],
+        budget=decode_decimal(data.get("budget")), estimate=decode_decimal(data.get("estimate")),
     )
 
 
@@ -207,6 +211,60 @@ def decode_annual_review(data: dict[str, Any] | None) -> AnnualReview | None:
         history=[decode_review_step(step) for step in data["history"]],
         corrections=[(event_id, decode_obligation(obligation)) for event_id, obligation in data["corrections"]],
     )
+
+
+def encode_research_request(request: ResearchRequest | None) -> dict[str, Any] | None:
+    if request is None:
+        return None
+    return {
+        "schema_version": SCHEMA_VERSION, "question": request.question, "scope": request.scope,
+        "requested_by": request.requested_by, "requested_at": encode_time(request.requested_at),
+        "previous_publication_id": request.previous_publication_id, "publication_id": request.publication_id,
+        "answered_at": encode_time(request.answered_at) if request.answered_at else None,
+    }
+
+
+def decode_research_request(data: dict[str, Any] | None) -> ResearchRequest | None:
+    if data is None:
+        return None
+    if data.get("schema_version") != SCHEMA_VERSION:
+        raise UnsupportedStorageVersion(f"unsupported research request schema_version {data.get('schema_version')!r}")
+    return ResearchRequest(
+        question=data["question"], scope=data["scope"], requested_by=data["requested_by"],
+        requested_at=decode_time(data["requested_at"]), previous_publication_id=data["previous_publication_id"],
+        publication_id=data["publication_id"],
+        answered_at=decode_time(data["answered_at"]) if data["answered_at"] else None,
+    )
+
+
+def encode_participants(rows: list[ActivityParticipant]) -> dict[str, Any]:
+    return {"schema_version": SCHEMA_VERSION, "participants": [
+        {
+            "customer_id": row.customer_id, "contract_id": row.contract_id,
+            "contract_service_id": row.contract_service_id, "entitlement_id": row.entitlement_id,
+            "revisions": [
+                {
+                    "attendance": step.attendance, "follow_up": step.follow_up, "reason": step.reason,
+                    "evidence_asset_id": step.evidence_asset_id, "contact_consent_id": step.contact_consent_id,
+                    "recorded_by": step.recorded_by, "recorded_at": encode_time(step.recorded_at),
+                }
+                for step in row.revisions
+            ],
+        }
+        for row in rows
+    ]}
+
+
+def decode_participants(data: dict[str, Any]) -> list[ActivityParticipant]:
+    if data.get("schema_version") != SCHEMA_VERSION:
+        raise UnsupportedStorageVersion(f"unsupported participants schema_version {data.get('schema_version')!r}")
+    return [
+        ActivityParticipant(
+            row["customer_id"], row["contract_id"], row["contract_service_id"], row["entitlement_id"],
+            [AttendanceRevision(**{**step, "recorded_at": decode_time(step["recorded_at"])}) for step in row["revisions"]],
+        )
+        for row in data["participants"]
+    ]
 
 
 _ERROR_TYPES: dict[str, type[DomainError]] = {

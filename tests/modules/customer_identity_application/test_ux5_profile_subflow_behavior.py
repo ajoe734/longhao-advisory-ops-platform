@@ -21,10 +21,11 @@ from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_seed import SeedError, Seeder, _consent, onboard_customer, seed_configuration
 from longhao_platform.synthetic_world import existing_world
-from modules.customer_identity_application.domain import ActorContext, DomainError
+from modules.customer_identity_application.domain import ActorContext, DomainError, MergeStatement
 from modules.customer_identity_application.ports import VerifiedIdentity
-from workers.tasks.customer_identity_application import tasks as correction_tasks
+from qa.test_ux_v4_aml import case_action, decision, post_callback
 from qa.test_ux_v4_profile import _asset, _create_linked_customer, _registration, auth
+from workers.tasks.customer_identity_application import tasks as correction_tasks
 
 
 ADAPTER, OPERATOR, SUPERVISOR, REVIEWER = "legendflow-adapter", "cms-operator", "cms-supervisor", "kyc-reviewer"
@@ -126,12 +127,15 @@ class Desk:
 
     def arrive(self, **contact):
         """A new website account whose first submission is also its first contact with M01."""
-        proof = self.proof(**contact)
-        site = SimpleNamespace(proof=proof, customer=None, rid=str(uuid4()),
-                               answer=_asset(self.client, None, "合成問卷", f"合成原始答案 {proof}"),
-                               file=_asset(self.client, None, "合成附件", f"合成原始附件 {proof}"))
+        site = self.unregistered(**contact)
         site.customer = self.deliver(self.event(site))["customer_id"]
         return site
+
+    def unregistered(self, **contact):
+        proof = self.proof(**contact)
+        return SimpleNamespace(proof=proof, customer=None, rid=str(uuid4()),
+                               answer=_asset(self.client, None, "合成問卷", f"合成原始答案 {proof}"),
+                               file=_asset(self.client, None, "合成附件", f"合成原始附件 {proof}"))
 
     def event(self, site, version=1, state="submitted", **changes):
         kwargs = {"answer": site.answer, "attachment": site.file} if state == "submitted" else {}
@@ -249,7 +253,7 @@ def effects(desk, module="M01", **expected):
 
 
 def refused(response, status, code):
-    assert (response.status_code, response.json()["code"]) == (status, code), response.text
+    assert (response.status_code, response.json().get("code")) == (status, code), response.text
     return response.json()
 
 
@@ -1497,6 +1501,10 @@ def test_c_e02_a_supplement_waits_until_the_original_request_is_confirmed(desk, 
     assert states() == ["retry", "queued"]
     state = desk.repo.snapshot()
     state.correction_requests[desk.tenant, asked["id"]].status = "sent"
+    # A confirmed request has no open retry. Left pending, it runs again once two seconds have passed.
+    for job in state.jobs.values():
+        if job.payload.get("correction_request_id") == asked["id"]:
+            job.status, job.next_attempt_at = "completed", None
     desk.repo.replace_for_test(state)
     desk.world.tick()
     assert states() == ["sent", "sent"] and list(desk.notices).count(more) == 1
@@ -1855,6 +1863,320 @@ def test_d_e01_an_approval_needs_identity_evidence(desk, opened_by):
     assert desk.customer(new.customer)["id"] == old.customer
 
 
+@pytest.mark.parametrize("attached", [False, True], ids=["no-attachment", "reviewer-attachment"])
+@pytest.mark.parametrize("opened_by", ["website", "staff"])
+def test_d_e01_asking_for_evidence_does_not_turn_the_hint_into_evidence(desk, dual_role, opened_by, attached):
+    """Only what a person submits for the pair counts, whatever the review writes on the case."""
+    phone, enter = f"+{next(desk.phones)}", desk.arrive if opened_by == "website" else desk.signup
+    old, new = enter(phone=phone), enter(phone=phone)
+    if opened_by == "staff":
+        desk.deliver(desk.event(new))
+    case = suspected(desk, new)
+    path = f"/customer-merges/{case}"
+
+    def shown(actor=OPERATOR):
+        view = desk.read(actor, path)
+        return view["status"], view["identity_evidence_required"], [row["role"] for row in view["statements"]]
+
+    cited = desk.read(OPERATOR, path)["evidence_asset_ids"]
+    assert cited == [new.proof] and shown() == ("proposed", True, [])
+    with effects(desk, **DONE):
+        assert desk.decide(case, "request_changes", evidence=attached).json()["status"] == "evidence_requested"
+    assert desk.read(OPERATOR, path)["evidence_asset_ids"] == cited
+    assert shown() == shown(SUPERVISOR) == ("evidence_requested", True, ["review"])
+
+    # The sign-up proofs are stored files too. Sending them back adds nothing about the person.
+    for site in (old, new):
+        desk.world.register_asset("合成註冊驗證", asset_id=site.proof, content="合成註冊驗證")
+    genuine = _asset(desk.client, new.customer, "合成本人驗證", f"合成證據 {uuid4()}")["asset_id"]
+    with effects(desk, rejected=3):
+        for evidence in ([new.proof], [old.proof], [new.proof, genuine]):
+            refused(desk.send(OPERATOR, "/customer-merges", {
+                "source_customer_id": new.customer, "target_customer_id": old.customer, "evidence_asset_ids": evidence,
+                "reason_code": "同一支電話"}), 422, "sign_up_proof_not_evidence")
+    assert suspected(desk, new) == case and shown() == ("evidence_requested", True, ["review"])
+
+    with effects(desk, merge_cases=1, **DONE):
+        again = desk.merge(new.customer, old.customer, evidence=genuine)["id"]
+    view = desk.read(OPERATOR, f"/customer-merges/{again}")
+    assert (view["status"], view["identity_evidence_required"], view["evidence_asset_ids"]) == ("proposed", False, [genuine])
+    assert view["allowed_actions"] == [] and shown() == ("evidence_requested", True, ["review"])
+    with effects(desk, rejected=1):
+        refused(desk.decide(again, "approve", actor=OPERATOR), 403, "maker_checker_violation")
+    with effects(desk, aliases=1, **DONE):
+        assert desk.decide(again, "approve", evidence=False).json()["status"] == "applied"
+
+
+def test_d_e01_a_sign_up_proof_does_not_open_the_way_on_the_first_case(desk):
+    phone = f"+{next(desk.phones)}"
+    old, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
+    case = suspected(desk, new)
+    desk.world.register_asset("合成註冊驗證", asset_id=old.proof, content="合成註冊驗證")
+    with effects(desk, rejected=2):
+        refused(desk.send(OPERATOR, "/customer-merges", {
+            "source_customer_id": new.customer, "target_customer_id": old.customer, "evidence_asset_ids": [old.proof],
+            "reason_code": "同一支電話"}), 422, "sign_up_proof_not_evidence")
+        refused(desk.decide(case, "approve"), 422, "identity_evidence_required")
+
+
+@contextmanager
+def no_merge_writes(desk, *, rejected=1):
+    """Count new records and detect updates, including nested statements, on every refusal."""
+    before = desk.repo.snapshot()
+    with effects(desk, **({"rejected": rejected} if rejected else {})):
+        yield
+    after = desk.repo.snapshot()
+    for name in ("customers", "identities", "merge_cases", "link_holds", "aliases", "outbox", "contact_index"):
+        assert getattr(after, name) == getattr(before, name), name
+    # A snapshot deep-copies exceptions, which otherwise compare by object identity.
+    assert after.idempotency.keys() == before.idempotency.keys()
+    for key, saved in before.idempotency.items():
+        current = after.idempotency[key]
+        assert replace(current, error=None) == replace(saved, error=None)
+        assert type(current.error) is type(saved.error)
+        if saved.error:
+            assert vars(current.error) == vars(saved.error)
+
+
+def link_conflict(desk, customer, proof, *, key=None):
+    response = desk.send(OPERATOR, f"/customers/{customer}/identity-links",
+                         {"provider": "legendflow", "verified_proof_ref": proof}, version=1, key=key)
+    refused(response, 409, "identity_link_conflict")
+
+
+def held_for_identity(desk, customer, case):
+    page = desk.read(OPERATOR, f"/customers/{customer}/360")
+    assert page["identity_review"] == {"pending": True, "case_ids": [case]}
+    assert "create_application" not in page["customer"]["allowed_actions"]
+    assert "create_application" not in desk.customer(customer)["allowed_actions"]
+    refused(desk.apply(customer, "new"), 409, "identity_review_pending")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_d_n01_a_link_conflict_still_needs_identity_evidence(desk, dual_role, reverse):
+    """Different contacts. A denied link leaves one system hint and no proposal statement."""
+    old, new = desk.signup(), desk.signup()
+    if reverse:
+        old, new = new, old
+    key = str(uuid4())
+    with effects(desk, merge_cases=1, rejected=2, idempotency=2):
+        for attempt in (key, key, str(uuid4())):
+            link_conflict(desk, new.customer, old.proof, key=attempt)
+    page = desk.read(OPERATOR, f"/customers/{new.customer}/360")
+    [case] = page["identity_review"]["case_ids"]
+    held_for_identity(desk, new.customer, case)
+    view = desk.read(SUPERVISOR, f"/customer-merges/{case}")
+    assert (view["source_customer_id"], view["target_customer_id"]) == (new.customer, old.customer)
+    assert view["identity_evidence_required"] and view["statements"] == []
+    assert view["evidence_asset_ids"] == [old.proof]
+    audits = [row for row in desk.repo.snapshot().audit_events if row.aggregate_id == case
+              and row.action == "m01.link_external_identity"]
+    assert [(row.result, row.reason_code) for row in audits] == [("rejected", "identity_link_conflict")] * 2
+    with no_merge_writes(desk):
+        refused(desk.decide(case, "approve", evidence=False), 422, "identity_evidence_required")
+    with no_merge_writes(desk):
+        refused(desk.send(OPERATOR, f"/customers/{new.customer}/identity-links",
+                          {"provider": "legendflow", "verified_proof_ref": new.proof}, version=1, key=key),
+                409, "idempotency_conflict")
+    link_conflict(desk, old.customer, new.proof)
+    held_for_identity(desk, old.customer, case)
+    with effects(desk, **DONE):
+        added = desk.merge(new.customer, old.customer)
+    assert (added["id"], added["version"]) == (case, 2)
+    with no_merge_writes(desk):
+        refused(desk.decide(case, "approve", actor=OPERATOR, version=2, evidence=False), 403, "maker_checker_violation")
+    with effects(desk, aliases=1, **DONE):
+        assert desk.decide(case, "approve", version=2, evidence=False).json()["status"] == "applied"
+    with no_merge_writes(desk, rejected=0):
+        link_conflict(desk, new.customer, old.proof, key=key)
+    assert desk.apply(old.customer, "new").status_code == 201
+
+
+@pytest.mark.parametrize("link_first", [True, False])
+@pytest.mark.parametrize("shares", ["target", "third", "email"])
+def test_d_n01_staff_link_and_receipt_keep_shared_accounts_separate(desk, dual_role, link_first, shares):
+    contact = {"email": f"{uuid4()}@example.invalid"} if shares == "email" else {"phone": f"+{next(desk.phones)}"}
+    known = desk.arrive(**contact)
+    target = desk.arrive() if shares == "third" else known
+    account = desk.unregistered(**contact)
+    key = str(uuid4())
+    if not link_first:
+        account.customer = desk.deliver(desk.event(account))["customer_id"]
+    link_conflict(desk, target.customer, account.proof, key=key)
+    if link_first:
+        refused(desk.send(ADAPTER, INGRESS, desk.event(account, customer_id=target.customer)),
+                409, "registration_identity_customer_mismatch")
+        account.customer = desk.deliver(desk.event(account))["customer_id"]
+    assert account.customer not in {target.customer, known.customer}
+    with effects(desk, rejected=1, idempotency=1):
+        link_conflict(desk, target.customer, account.proof, key=key)
+        link_conflict(desk, target.customer, account.proof)
+    cases = desk.receipt(account.rid)["duplicate_review_case_ids"]
+    assert len(cases) == (2 if shares == "third" else 1)
+    by_target = {}
+    for case in cases:
+        view = desk.read(SUPERVISOR, f"/customer-merges/{case}")
+        assert view["source_customer_id"] == account.customer
+        assert view["identity_evidence_required"] and view["statements"] == []
+        by_target[view["target_customer_id"]] = case
+    assert set(by_target) == {target.customer, known.customer}
+    case = by_target[target.customer]
+    held_for_identity(desk, target.customer, case)
+    assert all(row.get("registration_id") != account.rid for row in desk.sources(target.customer)["profile"])
+    refused(desk.conclude(account.rid, 1), 409, "identity_review_pending")
+    refused(desk.decide(case, "approve"), 422, "identity_evidence_required")
+    if shares == "third":
+        assert desk.decide(by_target[known.customer], "reject").status_code == 200
+        assert desk.customer(known.customer)["id"] == known.customer
+    added = desk.merge(account.customer, target.customer)
+    assert (added["id"], added["version"]) == (case, 2)
+    refused(desk.decide(case, "approve", actor=OPERATOR, version=2), 403, "maker_checker_violation")
+    assert desk.decide(case, "approve", version=2, evidence=False).json()["status"] == "applied"
+    with effects(desk, **DONE):
+        again = desk.send(OPERATOR, f"/customers/{target.customer}/identity-links",
+                          {"provider": "legendflow", "verified_proof_ref": account.proof}, version=1)
+    assert again.status_code == 201 and again.json()["customer_id"] == target.customer
+    assert desk.deliver(desk.event(account, 2))["customer_id"] == target.customer
+    assert desk.conclude(account.rid, 2).status_code == 201
+
+
+@pytest.mark.parametrize("actor", ["member-a", OPERATOR])
+def test_d_n01_successful_link_records_contacts_and_replays_on_same_customer(desk, actor):
+    phone = f"+{next(desk.phones)}"
+    target = desk.arrive(phone=phone) if actor == "member-a" else desk.arrive()
+    if actor == "member-a":
+        desk.world.link_customer(desk.seeder.actor(actor), target.customer)
+    account = desk.unregistered(phone=phone)
+    path = f"/customers/{target.customer}/identity-links"
+    body = {"provider": "legendflow", "verified_proof_ref": account.proof}
+    key = str(uuid4())
+    with effects(desk, identities=1, outbox=1, **DONE):
+        first = desk.send(actor, path, body, version=1, key=key)
+    assert first.status_code == 201 and first.json()["customer_id"] == target.customer
+    with effects(desk):
+        assert desk.send(actor, path, body, version=1, key=key).json() == first.json()
+    with effects(desk, **DONE):
+        assert desk.send(OPERATOR, path, body, version=2).json() == first.json()
+    assert desk.deliver(desk.event(account))["customer_id"] == target.customer
+    assert desk.receipt(account.rid)["duplicate_review_case_ids"] == []
+    assert desk.conclude(account.rid, 1).status_code == 201
+    later = desk.arrive(phone=phone)
+    assert desk.read(OPERATOR, f"/customer-merges/{suspected(desk, later)}")["target_customer_id"] == target.customer
+
+
+def test_d_e01_legacy_mixed_proposal_can_be_supplemented_without_rewriting_history(desk, dual_role):
+    phone = f"+{next(desk.phones)}"
+    old, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
+    case = suspected(desk, new)
+    real = _asset(desk.client, new.customer, "合成本人驗證", str(uuid4()))["asset_id"]
+    state = desk.repo.snapshot()
+    stored = state.merge_cases[desk.tenant, case]
+    stored.statements.append(MergeStatement("proposal", stored.proposer_id, "old", None,
+                                            [new.proof, real], datetime.now(timezone.utc)))
+    stored.evidence_asset_ids.append(real)
+    stored.version += 1
+    desk.repo.replace_for_test(state)
+    view = desk.read(OPERATOR, f"/customer-merges/{case}")
+    assert view["identity_evidence_required"] and view["statements"][0]["evidence_asset_ids"] == []
+    refused(desk.decide(case, "approve", version=2), 422, "identity_evidence_required")
+    added = desk.merge(new.customer, old.customer, evidence=real)
+    assert (added["id"], added["version"]) == (case, 3)
+    assert desk.merge(new.customer, old.customer, evidence=real)["version"] == 3
+    view = desk.read(OPERATOR, f"/customer-merges/{case}")
+    assert not view["identity_evidence_required"]
+    assert [s["evidence_asset_ids"] for s in view["statements"]] == [[], [real]]
+    assert view["evidence_asset_ids"].count(real) == 1
+    refused(desk.decide(case, "approve", actor=OPERATOR, version=3), 403, "maker_checker_violation")
+    assert desk.decide(case, "approve", version=3, evidence=False).json()["status"] == "applied"
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["new_links_old_proof", "old_links_new_proof"])
+def test_d_e01_linking_a_sign_up_proof_after_request_changes_cannot_bypass_evidence(desk, dual_role, reverse):
+    phone = f"+{next(desk.phones)}"
+    old, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
+    case = suspected(desk, new)
+    read = f"/customer-merges/{case}"
+    customer, account = (old, new) if reverse else (new, old)
+    path = f"/customers/{customer.customer}/identity-links"
+    link = {"provider": "legendflow", "verified_proof_ref": account.proof}
+    with effects(desk, rejected=1, idempotency=1):
+        refused(desk.send(OPERATOR, path, link, version=1), 409, "identity_link_conflict")
+    held_for_identity(desk, customer.customer, case)
+    with no_merge_writes(desk):
+        refused(desk.decide(case, "approve", evidence=False), 422, "identity_evidence_required")
+
+    ask = {"decision": "request_changes", "reason_code": "仍無法確認本人"}
+    key = str(uuid4())
+    with effects(desk, **DONE):
+        asked = desk.send(SUPERVISOR, read + "/decision", ask, version=1, key=key).json()
+    assert asked["status"] == "evidence_requested"
+    assert desk.repo.snapshot().merge_cases[desk.tenant, case].status == "rejected"
+    with no_merge_writes(desk, rejected=0):
+        assert desk.send(SUPERVISOR, read + "/decision", ask, version=1, key=key).json() == asked
+    with no_merge_writes(desk):
+        refused(desk.send(SUPERVISOR, read + "/decision", {**ask, "decision": "approve"}, version=1, key=key),
+                409, "idempotency_conflict")
+
+    link_key = str(uuid4())
+    with effects(desk, rejected=2, idempotency=2):
+        for attempt in (link_key, link_key, str(uuid4())):
+            link_conflict(desk, customer.customer, account.proof, key=attempt)
+    held_for_identity(desk, customer.customer, case)
+    with no_merge_writes(desk):
+        refused(desk.send(OPERATOR, path, link, version=9), 412, "stale_version")
+    with no_merge_writes(desk, rejected=0):
+        refused(desk.send(REVIEWER, path, link, version=1), 403, "forbidden")
+    assert suspected(desk, new) == suspected(desk, old) == case
+    view = desk.read(SUPERVISOR, read)
+    assert (view["status"], view["identity_evidence_required"]) == ("evidence_requested", True)
+    assert [row["role"] for row in view["statements"]] == ["review"]
+    with no_merge_writes(desk):
+        refused(desk.decide(case, "approve", version=2, evidence=False), 409, "merge_case_already_decided")
+
+    genuine = _asset(desk.client, new.customer, "合成本人驗證", f"合成證據 {uuid4()}")["asset_id"]
+    body = {"source_customer_id": new.customer, "target_customer_id": old.customer,
+            "evidence_asset_ids": [genuine], "reason_code": "網站身分驗證完成"}
+    key = str(uuid4())
+    with effects(desk, merge_cases=1, **DONE):
+        added = desk.send(OPERATOR, "/customer-merges", body, key=key).json()
+    assert added["status"] == "proposed" and added["id"] != case
+    with no_merge_writes(desk, rejected=0):
+        assert desk.send(OPERATOR, "/customer-merges", body, key=key).json() == added
+    with no_merge_writes(desk):
+        refused(desk.decide(added["id"], "approve", actor=OPERATOR, evidence=False), 403, "maker_checker_violation")
+    with effects(desk, aliases=1, **DONE):
+        assert desk.decide(added["id"], "approve", evidence=False).json()["status"] == "applied"
+    assert desk.customer(new.customer)["id"] == old.customer
+    assert desk.receipt(new.rid)["duplicate_review_case_ids"] == []
+
+
+def test_d_e01_every_proposal_and_review_rejects_account_proofs(desk):
+    phone = f"+{next(desk.phones)}"
+    old, new, third = desk.arrive(phone=phone), desk.arrive(phone=phone), desk.signup()
+    case = suspected(desk, new)
+    # A new account verification for the same subject has no external_identity row of its own.
+    fresh = desk.proof(subject=old.proof)
+    with effects(desk, rejected=1, idempotency=1):
+        link_conflict(desk, new.customer, fresh)
+    genuine = _asset(desk.client, new.customer, "合成本人驗證", f"合成證據 {uuid4()}")["asset_id"]
+    for proof in (old.proof, new.proof, third.proof, fresh):
+        desk.world.register_asset("合成註冊驗證", asset_id=proof, content="合成註冊驗證")
+        with no_merge_writes(desk):
+            refused(desk.send(OPERATOR, "/customer-merges", {
+                "source_customer_id": new.customer, "target_customer_id": old.customer,
+                "evidence_asset_ids": [genuine, proof.upper()], "reason_code": "補交資料",
+            }), 422, "sign_up_proof_not_evidence")
+    assert desk.merge(new.customer, old.customer, evidence=genuine)["version"] == 2
+    for decision in ("approve", "reject", "request_changes"):
+        with no_merge_writes(desk):
+            refused(desk.send(SUPERVISOR, f"/customer-merges/{case}/decision", {
+                "decision": decision, "reason_code": "覆核附件", "evidence_asset_ids": [genuine, old.proof],
+            }, version=2), 422, "sign_up_proof_not_evidence")
+    with effects(desk, **DONE):
+        assert desk.decide(case, "reject", version=2, evidence=False).json()["status"] == "rejected"
+    assert desk.customer(new.customer)["id"] == new.customer
+
+
 def test_d_n01_every_reason_stays_readable_with_its_author_and_evidence(desk):
     phone = f"+{next(desk.phones)}"
     old, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
@@ -2003,3 +2325,86 @@ def test_d_e02_the_merged_contract_stays_visible_on_the_surviving_customer():
     rows = {row["source"]: row for row in desk.read("internal-auditor", f"/customers/{surviving}/360")["sources"]}
     assert (rows["contracts"]["source_status"], rows["contracts"]["items"]) == ("degraded", None)
     desk.world.modules["M02"] = binding
+
+
+# ---- S00.2 restricted handling ------------------------------------------------
+
+
+def handled(desk, customer, actor=OPERATOR):
+    return desk.read(actor, f"/customers/{customer}/360")["specialist_handling"]
+
+
+def settle_aml_case(desk, application, outcome):
+    """The AML officer and the supervisor conclude the case behind one application."""
+    s = desk.seeder
+    [case] = s.call("aml-officer", "GET", f"/aml/cases?reference={application}").body["items"]
+    note = s.asset(f"restricted note {uuid4()}", content="synthetic note", classification="aml_restricted").asset_id
+    opened = s.call("aml-officer", "GET", f"/aml/cases/{case['id']}")
+    ready = case_action(s, case["id"], opened.etag, "escalate", note)
+    return decision(s, case["id"], ready.etag, outcome, note).body["decision"]
+
+
+@pytest.mark.parametrize("result", ["possible_match", "edd_required", "clear"])
+def test_s00_2_only_an_unreleased_answer_shows_restricted_handling(result):
+    desk = Desk()
+    entry, other = desk.onboard("member-a", stop_after="screening"), desk.signup()
+    customer, application = entry["customer_id"], entry["application_id"]
+    # Requested and not answered: pending is only the default here.
+    view = desk.read(OPERATOR, f"/applications/{application}")
+    assert (view["business_clearance"], view["business_clearance_id"]) == ("pending", None)
+    before = desk.read(OPERATOR, f"/customers/{customer}/360")
+    assert before["specialist_handling"] is False
+
+    evidence = post_callback(desk.seeder, entry["screening_id"], result)
+    view = desk.read(OPERATOR, f"/applications/{application}")
+    assert view["business_clearance_id"]
+    after = desk.read(OPERATOR, f"/customers/{customer}/360")
+    if result == "clear":
+        assert (view["business_clearance"], after["specialist_handling"]) == ("approved", False)
+        return
+    assert (view["business_clearance"], after["specialist_handling"]) == ("pending", True)
+    # The flag is the whole difference. The customer is not restricted, and nothing explains why.
+    assert set(after) == {"customer", "sources", "identity_review", "specialist_handling"}
+    assert (after["customer"], after["identity_review"]) == (before["customer"], before["identity_review"])
+    assert [(row["source"], row["source_status"], row["items"]) for row in after["sources"]] == [
+        (row["source"], row["source_status"], row["items"]) for row in before["sources"]]
+    [case] = desk.seeder.call("aml-officer", "GET", f"/aml/cases?reference={application}").body["items"]
+    for secret in (view["business_clearance_id"], entry["screening_id"], case["id"], evidence.asset_id, result, "clearance", "aml"):
+        assert secret not in json.dumps(after), secret
+    # Every 360 reader gets the same neutral answer, and nobody else's page changes.
+    assert all(handled(desk, customer, actor) for actor in (REVIEWER, "finance-operator", "internal-auditor"))
+    assert handled(desk, other.customer) is False
+
+    assert settle_aml_case(desk, application, "approve") == "approved"
+    assert handled(desk, customer) is False
+
+
+def test_s00_2_restricted_handling_ends_with_the_application_and_not_with_a_refusal():
+    desk = Desk()
+    entry, second = (desk.onboard(member, stop_after="screening") for member in ("member-a", "member-b"))
+    for row in (entry, second):
+        post_callback(desk.seeder, row["screening_id"], "possible_match")
+    # The unit refuses the release. The application is still open, so the notice stays and says no more than before.
+    assert settle_aml_case(desk, second["application_id"], "deny") == "denied"
+    assert handled(desk, second["customer_id"]) is True
+    desk.decided(second["application_id"], "reject")
+    assert desk.read(OPERATOR, f"/applications/{second['application_id']}")["state"] == "rejected"
+    assert handled(desk, second["customer_id"]) is False
+
+    version = desk.read(OPERATOR, f"/applications/{entry['application_id']}")["version"]
+    assert desk.withdraw(entry["application_id"], version).status_code == 200
+    assert handled(desk, entry["customer_id"]) is False
+
+
+def test_s00_2_restricted_handling_follows_a_merged_customer():
+    desk = Desk()
+    entry, surviving = desk.onboard("member-a", stop_after="screening"), desk.signup().customer
+    post_callback(desk.seeder, entry["screening_id"], "edd_required")
+    assert (handled(desk, entry["customer_id"]), handled(desk, surviving)) == (True, False)
+    case = desk.merge(entry["customer_id"], surviving)
+    assert desk.decide(case["id"], "approve").status_code == 200
+    # The application keeps the customer it was made for. Either ID leads to the same person.
+    assert desk.read(OPERATOR, f"/applications/{entry['application_id']}")["customer_id"] == entry["customer_id"]
+    assert (handled(desk, entry["customer_id"]), handled(desk, surviving)) == (True, True)
+    assert settle_aml_case(desk, entry["application_id"], "approve") == "approved"
+    assert (handled(desk, entry["customer_id"]), handled(desk, surviving)) == (False, False)

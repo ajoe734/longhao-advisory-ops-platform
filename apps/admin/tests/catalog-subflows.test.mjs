@@ -225,6 +225,7 @@ test("UC-02-B-E02 an undecided plan keeps the change out, and new recommendation
   await ui.open("model-a", 1);
   assert.match(text(ui.state("new-subscriptions-limited")), /暫停新訂閱.*待人工評估.*沒有終止全部契約/);
 
+  await recheckAfterPause(ui, 2);
   // Approving the new version ends that pause, so it also has to say which services reopen.
   await ui.as("compliance");
   await ui.choose("model-a", "核定此版本", 2);
@@ -462,32 +463,82 @@ assert h.ingest(bad).status_code == 202`);
   assert.deepEqual(resumes.map(r => [r.resumed_service_refs, r.replay_stale_signals]), [[[id(1)], false]]);
 });
 
-test("lineage: a scheduled baseline sets the earliest approval time for a correction in Taipei", async t => {
-  const ui = await mount(t, { prepare: affected + riskier });
-  await decide(ui, "model-a", "送出上架審查", {}, 2);
-  await ui.as("research");
-  await decide(ui, "model-a", "研究核對完成", {}, 2);
+async function recheckAfterPause(ui, version) {
   await ui.as("compliance");
-  const start = "2099-01-02T09:11";
-  await decide(ui, "model-a", "核定此版本", { ...plan, effective_at: start }, 2);
-  assert.match(text(ui.row("model-a", 2)), /尚未生效/);
-  await reviewCopy(ui, 3, 2);
-  await ui.choose("model-a", "核定此版本", 2);
-  const earliest = new Date("2099-01-02T01:11:00Z").toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
-  assert.ok(text(ui.review()).includes("最早為 " + earliest));
-  const before = ui.server.posts("/reviews").length;
-  for (const effective_at of ["", "2099-01-02T09:10"]) {
-    await ui.set(ui.review, { effective_at });
-    await ui.click("確認核定此版本", ui.review);
-    assert.match(text(ui.state("invalid")), /不得早於前一版的生效時間/);
-    assert.equal(ui.server.posts("/reviews").length, before);
-  }
-  await ui.set(ui.review, { effective_at: start });
-  await confirmed(ui, "確認核定此版本");
-  assert.equal(body(ui.server.posts("/reviews").at(-1)).effective_at, "2099-01-02T01:11:00.000Z");
-  assert.match(text(ui.row("model-a", 1)), /已核准上架/);
-  assert.equal((await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")')).length, 1);
+  assert.ok(!ui.button("核定此版本", ui.row("model-a", version)));
+  await ui.open("model-a", version);
+  assert.match(text(ui.state("pending-review")), /研究主管.*重新核對/);
+  await ui.click("查看上架審查", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.review()), /暫停後.*研究主管.*重新核對/);
+  assert.ok(!ui.state("approvable") && !ui.button("選擇核定此版本", ui.review()));
+  assert.ok(ui.button("選擇退回修正", ui.review()));
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+  await ui.as("research");
+  await decide(ui, "model-a", "研究核對完成", { note: "暫停後重新核對風險、來源與展示權利" }, version);
+  assert.equal(body(ui.server.posts("/reviews").at(-1)).action, "research_verified");
+}
+
+test("lineage: pre-pause research on a copy must be repeated before reopening", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await reviewCopy(ui, 2);
+  await ui.as("supervisor");
+  const listed = () => ui.rows().find(row => /model-a/.test(text(row)) && /已核准上架/.test(text(row)));
+  await ui.click("評估暫停影響", listed);
+  await ui.set(ui.review, stopAdvice);
+  await confirmed(ui, "確認限制範圍");
+  await recheckAfterPause(ui, 1);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+  await ui.as("compliance");
+  await decide(ui, "model-a", "核定此版本", { resume_existing: "resume_verified", ["service:" + id(1)]: "resume" });
+  const [resume] = await ui.server.run('result = payloads("portfolio.catalog_resumed")');
+  const checks = await ui.server.run('result = payloads("portfolio.catalog_research_verified")');
+  assert.equal(checks.filter(row => row.portfolio_ref === "model-a").length, 3);
+  assert.deepEqual(resume.resumed_service_refs, [id(1)]);
+  await ui.server.run('h.sync.result = "accepted"');
+  await ui.open("model-a");
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => text(ui.details()).includes("會員可見"));
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 1, "copy-v2"]]);
 });
+
+for (const stop of ["none", "pause", "request_changes"]) {
+  test(`lineage: a scheduled baseline sets the earliest approval time for a correction in Taipei (${stop})`, async t => {
+    const ui = await mount(t, { prepare: affected + riskier });
+    await decide(ui, "model-a", "送出上架審查", {}, 2);
+    await ui.as("research");
+    await decide(ui, "model-a", "研究核對完成", {}, 2);
+    await ui.as("compliance");
+    const start = "2099-01-02T09:11";
+    await decide(ui, "model-a", "核定此版本", { ...plan, effective_at: start }, 2);
+    assert.match(text(ui.row("model-a", 2)), /尚未生效/);
+    if (stop !== "none") {
+      await ui.as("supervisor");
+      if (stop === "pause") await decide(ui, "model-a", "評估暫停影響", stopAdvice, 2);
+      else await decide(ui, "model-a", "退回修正", { note: "風險揭露修字" }, 2);
+      assert.deepEqual(await ui.server.run("result = public()"), []);
+    }
+    await reviewCopy(ui, 3, 2);
+    await ui.choose("model-a", "核定此版本", 2);
+    const earliest = new Date("2099-01-02T01:11:00Z").toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+    assert.ok(text(ui.review()).includes("最早為 " + earliest));
+    const before = ui.server.posts("/reviews").length;
+    for (const effective_at of ["", "2099-01-02T09:10"]) {
+      await ui.set(ui.review, { effective_at });
+      await ui.click("確認核定此版本", ui.review);
+      assert.match(text(ui.state("invalid")), /不得早於前一版的生效時間/);
+      assert.equal(ui.server.posts("/reviews").length, before);
+    }
+    const later = stop === "request_changes";
+    await ui.set(ui.review, { effective_at: later ? "2099-01-02T09:12" : start });
+    await confirmed(ui, "確認核定此版本");
+    assert.equal(body(ui.server.posts("/reviews").at(-1)).effective_at,
+      later ? "2099-01-02T01:12:00.000Z" : "2099-01-02T01:11:00.000Z");
+    if (stop === "none") assert.match(text(ui.row("model-a", 1)), /已核准上架/);
+    else assert.deepEqual(await ui.server.run("result = public()"), []);
+    assert.equal((await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")')).length, 1);
+  });
+}
 
 test("lineage: zero active services can release the pause without restarting ended contracts", async t => {
   const ui = await mount(t, { prepare: affected });
@@ -580,3 +631,81 @@ test("lineage: correcting a material approval retains its plan and creates no se
   const work = await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")');
   assert.deepEqual(work.map(r => [r.affected_service_refs, r.affected_application_refs]), [[[id(1)], [id(2)]]]);
 });
+
+test("lineage: a pause during an open approval refreshes the same draft without retry", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await reviewCopy(ui, 2);
+  await ui.choose("model-a", "核定此版本");
+  await ui.server.run(`prior = next(r for r in h.list_staff().json()["items"]
+             if r["portfolio_ref"] == "model-a" and r["listing_state"] == "approved")
+assert h.review(prior["id"], prior["version"], cases.SUPERVISOR, "pause").status_code == 200`);
+  await ui.click("確認核定此版本", ui.review);
+  await until(() => /catalog_resume_conditions_unmet/.test(ui.screen()));
+  await until(() => /暫停後須由研究主管重新核對/.test(text(ui.review())));
+  assert.ok(!ui.button("核定此版本", ui.row("model-a")));
+  assert.ok(ui.button("選擇退回修正", ui.review()));
+  assert.equal(ui.server.posts("/reviews").filter(call => body(call).action === "compliance_approved").length, 1);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+});
+
+for (const existing of ["keep_paused", "resume_verified"]) {
+  test(`UC-02-C scheduled direct resume respects the pause through the start time (${existing})`, async t => {
+    const ui = await mount(t, { as: "supervisor", prepare: `
+links("model-a", ("active_service", 1), ("contract_terminated", 4))
+second, start = cases._scheduled_material_listing(h)
+paused = h.review(second["id"], second["version"], cases.SUPERVISOR, "pause",
+                  extra={"pause_scope": ${JSON.stringify(stopAdvice)}}).json()
+assert h.confirm_resume_risk(paused).status_code == 200` });
+    const row = () => ui.row("model-a", 2);
+    await ui.click("查看恢復條件", row);
+    await until(() => ui.resume()?.querySelector("form"));
+    const prompt = text(ui.resume());
+    // The listing starts in ten minutes. Evidence expiring in five is still valid at submission.
+    const tooSoon = new Date(Date.now() + (8 * 60 + 5) * 60_000).toISOString().slice(0, 16);
+    await ui.set(ui.resume, { existing_services: existing,
+      ...(existing === "resume_verified" ? { ["service:" + id(1)]: "resume" } : {}),
+      reason_code: "synthetic_resume", evidence_ref: "synthetic://resume", source_recovery_evidence_ref: "synthetic://recovery",
+      source_freshness_valid_until: tooSoon, data_freshness: "synthetic://freshness", display_rights: "synthetic://rights" });
+    await ui.click("核對恢復內容", ui.resume);
+    assert.match(text(ui.resume()), /資料有效期限（台北時間）須晚於恢復生效時間/);
+    assert.ok(!ui.button("確認恢復訂閱", ui.resume()));
+    assert.equal(ui.server.posts("/resumes").length, 0);
+    await ui.set(ui.resume, { source_freshness_valid_until: "2099-01-01T08:00" });
+    await ui.click("核對恢復內容", ui.resume);
+    await ui.click("確認恢復訂閱", ui.resume);
+    await until(() => text(ui.resume()).includes("過時訊號不補發"));
+    const receipt = text(ui.resume());
+    assert.equal(body(ui.server.posts("/resumes")[0]).resume_scope.existing_services, existing);
+    const early = existing === "keep_paused";
+    if (early) await ui.server.run('h.accept(h.list_staff().json()["items"][0])');
+    await ui.reload();
+    await ui.open("model-a", 2);
+    assert.deepEqual(await ui.server.run("result = public()"), []);
+    assert.match(text(ui.details()), /新訂閱：暫停；既有服務：停止特定新建議；後續責任人 合成主管/);
+    assert.match(prompt, /生效且確認同步後/);
+    assert.match(receipt, /恢復已排程/);
+    assert.doesNotMatch(receipt, /恢復完成/);
+    const select = ui.document.querySelector('[aria-label="型錄篩選"] select');
+    select.value = "paused";
+    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+    await until(() => ui.rows().length === 1 && row());
+    assert.match(prompt, /原核准生效時間.*後續責任人 合成主管/);
+    select.value = "open";
+    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+    await until(() => ui.rows().length === 0);
+    await ui.click("清除篩選");
+    await ui.server.run('RealClock.now = datetime.fromisoformat(payloads("portfolio.catalog_resumed")[0]["effective_at"])');
+    await ui.reload();
+    await ui.open("model-a", 2);
+    if (!early) {
+      assert.ok(ui.state("sync-unknown"));
+      assert.deepEqual(await ui.server.run("result = public()"), []);
+      await ui.click("查原目錄同步", ui.details);
+      await until(() => text(ui.details()).includes("對外目錄已接收；會員可見"));
+    }
+    assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 2, "description-v2"]]);
+    assert.match(text(ui.details()), existing === "keep_paused"
+      ? /新訂閱：開放；既有服務：停止特定新建議；後續責任人 合成主管/ : /新訂閱：開放；既有服務：依核定範圍續行/);
+  });
+}

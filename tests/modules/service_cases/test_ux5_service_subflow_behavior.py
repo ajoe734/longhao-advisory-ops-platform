@@ -5,8 +5,8 @@ Cases already asserted elsewhere are cited in ux5-service-subflow-behavior.md, w
 reproduces each product gap. Where a case meets a gap, only what holds before and after the
 fix is asserted here.
 
-Annual scheduling and cost evidence have no HTTP route, so those steps go through
-M13Controller, the module's own dispatch. External providers are the registered fakes.
+Annual scheduling and cost evidence go through M13Controller, the module's own dispatch. Their
+published routes are asserted in qa/test_ux_v5_service.py. External providers are the registered fakes.
 """
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -23,6 +23,7 @@ import pytest
 from longhao_platform.synthetic_seed import (
     SERVICE_CODE, TAX_CODE, TAX_MAPPING_VERSION, _consent, iso, onboard_customer, publish_research, seed_configuration,
 )
+from modules.contracts_entitlements.domain import wire_time
 from modules.service_cases.fulfillment import INVESTMENT, QualifiedHandler
 from modules.service_cases.http import M13Controller
 from modules.service_cases.ports import ActivityCost, AllocationWeight, FinanceCosts, LaborRate
@@ -190,8 +191,7 @@ def sales_effects(s):
 
 
 def cost_reader(s):
-    # No identity mapping grants this scope yet (gap G1), so the domain context carries it.
-    return replace(staff_context(s.client.app.state.runtime, SUPERVISOR), scopes=frozenset({"service_cost:read"}))
+    return staff_context(s.client.app.state.runtime, SUPERVISOR)
 
 
 def costs(s, case_id, **query):
@@ -262,7 +262,7 @@ def test_a_n01_due_review_is_booked_held_and_closed_on_one_obligation(annual):
     assert (review["status"], review["case_state"], review["initial_due_at"]) == ("completed", "resolved", due)
     assert [(step["action"], step["fulfillment_id"]) for step in review["history"]] == [
         ("scheduled", None), ("completed", done.body["id"])]
-    assert s.call(AGENT, "GET", f"/service-cases/{case_id}/fulfillments").body["items"] == [done.body]
+    assert s.call(AGENT, "GET", f"/service-cases/{case_id}/fulfillments").body["items"] == [{**done.body, "allowed_actions": []}]
     timeline = s.call(MEMBER, "GET", f"/service-cases/{case_id}/interactions").body["items"]
     assert [row["summary"] for row in timeline] == ["已致電告知處置結果"]
 
@@ -378,7 +378,7 @@ def test_b_n01_member_question_is_explained_from_research_without_a_sale(scenari
             403, "case_resolution_not_authorized")
     closed = resolve(s, case_id, notice, persona=ANALYST)
     assert promises(closed) == promises(opened)
-    assert s.call(SUPERVISOR, "GET", route).body["items"] == [done]
+    assert s.call(SUPERVISOR, "GET", route).body["items"] == [{**done, "allowed_actions": []}]
     assert sales_effects(s) == sales and not s.world.failures
 
 
@@ -696,16 +696,29 @@ def test_d_e02_conflicted_handler_is_replaced_and_cannot_decide(scenario):  # no
     assert not s.world.failures
 
 
+def termination_request(s, profile):
+    """The customer's own notice, naming this contract, the times, the reason and the refund review it asks for."""
+    at = wire_time(s.now)
+    terms = {"requested_at": at, "effective_at": at, "reason_code": "complaint_termination", "refund_evaluation_required": True}
+    notice = s.asset(
+        f"synthetic termination {uuid4()}", customer_id=profile["customer_id"], classification="customer_confidential",
+        content=json.dumps({"purpose": "contract_termination", "contract_id": profile["contract_id"], **terms},
+                           ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return {**terms, "customer_request_evidence_id": notice.asset_id}
+
+
 def test_d_e03_termination_takes_effect_while_the_refund_is_still_unknown(scenario):  # noqa: F811
     s, profile = scenario
     opened = complain(s, profile, payment_id=profile["payment_id"])
     case_id, route = opened["id"], f"/service-cases/{opened['id']}/resolution"
     contract_path, rights_path = f"/contracts/{profile['contract_id']}", f"/customers/{profile['customer_id']}/entitlements"
     handoff(s, case_id, detail(s, case_id).etag, "compliance", s.asset("合成申訴證據").asset_id, target=s.actor(REVIEWER))
-    ended = s.call("contract-operator", "POST", contract_path + "/termination", {
-        "requested_at": iso(s.now), "effective_at": iso(s.now), "reason_code": "complaint_termination",
-        "customer_request_evidence_id": s.asset("合成終止聲明").asset_id, "refund_evaluation_required": True,
-    }, etag=s.call("contract-operator", "GET", contract_path).etag).body
+    unknown = {**termination_request(s, profile), "customer_request_evidence_id": str(uuid4())}
+    unmoved(s, "contract-operator", "POST", contract_path + "/termination", unknown,
+            s.call("contract-operator", "GET", contract_path).etag, 422, "evidence_not_found")
+    assert s.call("contract-operator", "GET", contract_path).body["state"] == "effective"
+    ended = s.call("contract-operator", "POST", contract_path + "/termination", termination_request(s, profile),
+                   etag=s.call("contract-operator", "GET", contract_path).etag).body
     refund_id, submissions = refund_in_doubt(s, profile, case_id)
 
     def axes():
@@ -729,12 +742,13 @@ def test_d_e03_termination_takes_effect_while_the_refund_is_still_unknown(scenar
 # ---- UC-14-E -----------------------------------------------------------------
 
 
-def activity_costs(s, *rows, version=1, amount="1000", complete=True):
+def activity_costs(s, *rows, version=1, amount="1000", complete=True, budget=None, estimate=None):
     """Finance's single answer for one member activity and everyone who worked on it."""
     refs = {row["id"]: m13(s).fulfillments[s.world.tenant_id, row["id"]].cost_ref() for row in rows}
     weights = tuple(AllocationWeight(ref.fulfillment_id, ref.version, 1) for ref in refs.values())
     pool = ActivityCost("synthetic-briefing", "synthetic-venue-and-speaker", version, "synthetic-policy-v1",
-                        None if amount is None else Decimal(amount), weights, False, amount is not None)
+                        None if amount is None else Decimal(amount), weights, False, amount is not None,
+                        **{name: Decimal(value) for name, value in (("budget", budget), ("estimate", estimate)) if value})
     for row in rows:
         ref = refs[row["id"]]
         rate = LaborRate("synthetic-rate", 1, ref.actor_id, s.now - timedelta(days=1), s.now + timedelta(days=1), Decimal("2"), True)
@@ -812,7 +826,7 @@ def test_e_e02_no_consent_closes_normally_and_a_later_request_stands_alone(scena
     # The request months later does not retroactively grant the activity's consent.
     assert s.call("sales-supervisor", "GET", "/crm/sources/S02").body["decisions"] == [declined]
     assert promises(closed) == promises(opened) and len(m13(s).cases) == 1
-    assert s.call(AGENT, "GET", f"/service-cases/{opened['id']}/fulfillments").body["items"] == [row]
+    assert s.call(AGENT, "GET", f"/service-cases/{opened['id']}/fulfillments").body["items"] == [{**row, "allowed_actions": []}]
 
 
 def not_yet_actual(cost):
@@ -839,6 +853,6 @@ def test_e_e03_unsettled_cost_is_never_actual_until_finance_settles_the_same_act
     for cost in (first, revised):
         allocation, = cost["items"][0]["allocations"]
         assert allocation["activity_id"] == "synthetic-briefing"
-    assert s.call(AGENT, "GET", f"/service-cases/{case_id}/fulfillments").body["items"] == [row]
+    assert s.call(AGENT, "GET", f"/service-cases/{case_id}/fulfillments").body["items"] == [{**row, "allowed_actions": []}]
     closed = resolve(s, case_id, phone_notice(s, case_id), persona=ANALYST)
     assert promises(closed) == promises(opened)

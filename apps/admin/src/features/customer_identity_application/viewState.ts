@@ -1,4 +1,4 @@
-import { createContext, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { createContext, type RefObject, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { M01ApiError, reviewFor } from "./api";
 import type { LegendFlowRegistration, MergeCase, ViewState } from "./types";
 
@@ -33,6 +33,12 @@ export const ReceiptContext = createContext<{
   receipt: ActiveReceipt | null;
   select: (receipt: ActiveReceipt | null) => void;
 } | null>(null);
+
+/**
+ * Moves the unsent review opinion to its stored draft. The opinion form sets it while it is on the
+ * page. Call it before a command that takes the form away, so nobody is asked about it afterwards.
+ */
+export const KeepOpinion = createContext<RefObject<(() => void) | null> | null>(null);
 
 const noSubscription = () => () => {};
 const noReview = () => undefined;
