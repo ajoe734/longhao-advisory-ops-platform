@@ -1515,9 +1515,10 @@ class FakeGitHub:
             head = path.split("head_sha=")[1].split("&")[0]
             return ok([{"workflow_runs": [run for run in self.runs if run["head_sha"] == head]}])
         if path.endswith("/jobs?filter=latest&per_page=100"):
-            if self.broken == "jobs":
+            run_id = int(path.split("/")[-2])
+            if self.broken in ("jobs", f"jobs/{run_id}"):
                 raise github_bus.GitHubBusError("HTTP 502")
-            return ok([{"jobs": self.jobs[int(path.split("/")[-2])]}])
+            return ok([{"jobs": self.jobs[run_id]}])
         if path.endswith("/reviews?per_page=100"):
             return ok([])
         raise AssertionError(f"Unexpected GitHub call: {args}")
@@ -1601,7 +1602,8 @@ class CheckEvidenceTests(unittest.TestCase):
                 self.assertNotEqual(result["ci_status"], "success")
                 self.assertNotEqual(result["full"].get("run_id"), previous["id"])
                 self.assertNotEqual(github_bus.candidate_ci_status(observation)[0], "success")
-                self.assertEqual(self.hub.count("api", f"repos/{self.hub.REPO}/actions/runs/1/jobs?filter=latest&per_page=100"), 0)
+                path = f"repos/{self.hub.REPO}/actions/runs/{previous['id']}/jobs?filter=latest&per_page=100"
+                self.assertEqual(self.hub.count("api", path), 0)
 
     def test_cross_branch_requires_both_pr_identities_and_matching_workflow(self):
         previous, current = self.hub.profile_runs()
@@ -1609,6 +1611,7 @@ class CheckEvidenceTests(unittest.TestCase):
         for index, changes in (
             (0, {"pull_requests": []}), (0, {"pull_requests": [{"number": 638}]}),
             (0, {"pull_requests": [{"number": 623}, {"number": 638}]}),
+            (0, {"pull_requests": [{"number": 623, "head": {"ref": "other", "sha": self.HEAD}}]}),
             (0, {"pull_requests": [{"number": True}]}), (1, {"pull_requests": [{"number": 623}]}),
             (1, {"pull_requests": None}), (0, {"head_branch": current["head_branch"]}),
             (0, {"head_branch": ""}), (0, {"head_sha": "b" * 40}), (1, {"head_sha": "b" * 40}),
@@ -1664,17 +1667,16 @@ class CheckEvidenceTests(unittest.TestCase):
                 self.assertNotEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["ci_status"], "success")
 
     def test_cross_branch_lookup_failures_and_unrelated_checks_remain_blocking(self):
-        previous, current = self.hub.profile_runs()
-        for broken in ("runs", "jobs", "previous jobs"):
+        previous, _ = self.hub.profile_runs()
+        sibling_jobs = f"jobs/{previous['id']}"
+        for broken in ("runs", "jobs", sibling_jobs):
             with self.subTest(broken=broken):
                 github_bus._FINISHED_RUN_JOBS.clear()
-                self.hub.broken = "jobs" if broken == "previous jobs" else broken
-                if broken == "previous jobs":
-                    github_bus._FINISHED_RUN_JOBS[(self.hub.REPO, current["id"], 1)] = self.hub.jobs[current["id"]]
+                self.hub.broken = broken
                 observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
                 result = github_bus.candidate_check_status(self.hub.REPO, observation)
                 self.assertEqual(result["ci_status"], "running")
-                self.assertEqual(result["full"]["status"], "success" if broken == "previous jobs" else "unknown")
+                self.assertEqual(result["full"]["status"], "success" if broken == sibling_jobs else "unknown")
         self.hub.broken = None
         observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
         observation["statusCheckRollup"].append({"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"})
@@ -2042,6 +2044,61 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
             self.assertEqual(self.sync(), accepted)
         self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
         self.assertEqual(len(self.events("candidate_auto_merge_requested")), 1)
+
+    def test_other_pr_alone_then_failed_own_run_never_advances_the_card(self):
+        _, current = self.hub.profile_runs()
+        self.hub.runs.remove(current)
+        self.handoff()
+        for _ in range(2):
+            self.assertEqual(self.shown(self.sync()), ("review", "running", "not_run", "not_started"))
+        self.approve()
+        self.hub.runs.append(current)
+        self.hub.finish(current, "failure", **{FULL[0]: "failure"})
+        self.assertEqual(self.shown(self.sync()), ("in_progress", "failure", "not_run", "failure"))
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 0))
+
+    def test_cross_branch_rerun_during_premerge_then_head_change_requires_new_review(self):
+        previous, _ = self.hub.profile_runs()
+        self.handoff()
+        self.approve()
+        generation = self.task()["candidate_generation"]
+
+        def rerun(*_):
+            # Run metadata has moved ahead of the previous attempt's six green rows.
+            previous.update(run_attempt=2, run_started_at=self.hub.now.isoformat(),
+                            status="in_progress", conclusion=None)
+            return True, "ok"
+
+        self.premerge.side_effect = rerun
+        self.sync()
+        self.premerge.assert_called_once()
+        self.assertTrue(self.events("candidate_auto_merge_deferred"))
+        for _ in range(2):
+            task = self.sync()
+            self.assertEqual(self.shown(task), ("integrating", "running", "not_run", "success"))
+            self.assertEqual((task["candidate_generation"], task["reviewed_sha"]), (generation, self.sha))
+        self.hub.pr["headRefOid"] = self.commit()
+        self.hub.profile_runs()
+        for _ in range(2):
+            task = self.sync()
+            self.assertEqual(task["status"], "in_progress")
+            for key in ("candidate_sha", "reviewed_sha", "ci_sha", "merge_sha"):
+                self.assertNotIn(key, task)
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 0))
+
+    def test_merged_pr_with_unverified_duplicate_waits_for_jobs_lookup(self):
+        previous, _ = self.hub.profile_runs()
+        self.handoff()
+        self.approve()
+        self.hub.pr.update(state="MERGED", mergeCommit={"oid": "e" * 40})
+        self.hub.broken = f"jobs/{previous['id']}"
+        for _ in range(2):
+            task = self.sync()
+            self.assertEqual((task["status"], task["ci_status"]), ("integrating", "running"))
+            self.assertNotIn("merge_sha", task)
+        self.hub.broken = None
+        self.assertEqual(self.sync()["status"], "acceptance")
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 0))
 
     def test_quick_pass_review_one_full_check_then_merge(self):
         self.hub.quick_run()
