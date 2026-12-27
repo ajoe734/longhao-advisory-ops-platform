@@ -22,6 +22,49 @@
 
 [子流程差異表](#子流程差異表) · [畫面狀態](#畫面狀態差異表) · [欄位與操作](#畫面欄位與操作差異表)。門檻、重評週期與人工覆核範圍維持 TBD，待具名業務與法遵核定。
 
+### 本輪實跑與重現命令
+
+產品及測試定稿於 `2d8c286d6ea3aa86b4035f0d094edc760206a631`，之後只更新驗收與儲存說明。舊版探測及修正後紀錄位於本機 `.orchestrator/evidence/ux5-match-103edda250f7/codex-repair/`。下表各組有重疊，分開列計。沒有啟動開發伺服器、瀏覽器或外部供應商。
+
+| 檢查 | 退出碼與結果 | 紀錄 |
+|---|---|---|
+| 舊版 `103edda2` 探測 | 探測腳本均退出 0，但輸出顯示 P6 承接 200、50 種漏擋。於 `649b11dc` 加斷言後，P6 三例及列舉測試均退出 1，漏列研究服務 | `before-http.log`、`before-enumerate.log`、`red-p6.log`、`red-invariant.log` |
+| 重簽變化、審查探測 | `7935a629` 產品碼加重簽測試退出 1。修正後列舉、重簽及編碼 3 項通過。P6 422、P7 連續更新、P8 兩項 active、P5 如上，探測與列舉均退出 0 | `red-resign.log`、`resign-and-invariant.log`、`final-probes.log`、`final-enumerate.log` |
+| Matching 全目錄，含 UC-03-A、B、C、G17、N1 | 0，367 通過、13 略過。離線 migration 與暫停原因 SQL 提案通過，5 項 migration 和 8 項復原的 PG 多連線待 hosted CI | `final-matching.log` |
+| KYC、契約、訂閱 | 各 0，分別 38、49、76 通過，含原 `test_uat_m02_011`、雙服務及付款前終止 | `final-kyc.log`、`final-contracts.log`、`final-subscription.log` |
+| QA 六檔、UC-03 離線 UAT 收據 | 各 0，47、51 通過。收據測試沒有實際瀏覽器執行 | `final-qa.log`、`final-receipts.log` |
+| 桌面 DOM、admin build | 各 0，Node 181 通過、0 略過。TypeScript 和 Vite 建置成功，主程式超過 500 kB 有警告 | `final-node.log`、`final-build.log` |
+| 產生器一致性、契約、SQL、文件、模組載入 | 各 0，308 操作、600 schema、76 事件、562 正例、579 反例、14 個 SQL 檔、248 驗收案例、182 追蹤列、14 個模組 ready | `parity.log`、`validate-*.log` |
+
+在專案 Python 環境及已安裝 admin 依賴的工作樹根目錄執行。原審查資料夾 `E` 只用於比對舊探測。可在兩個獨立版本的工作樹使用同一份探測，讀取 RESULT 與列舉輸出。庫內回歸不依賴該資料夾。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+E="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.orchestrator/evidence/ux5-match-103edda250f7"
+python -m pytest --import-mode=importlib --rootdir=. -p no:cacheprovider -q -s "$E/test_review_probe2.py" "$E/../ux5-match-bc9d31a79fe8/test_review_probe.py::test_p5_s04_1_check_while_a_service_is_due"
+python "$E/enumerate.py" 4
+python -m pytest -q -p no:cacheprovider tests/modules/matching/test_ux5_reassessment_invariant.py
+python -m pytest -p no:cacheprovider -q tests/modules/matching/test_ux5_service_scope.py -k n1_p6
+
+run_matching_suite() {
+  python -c 'import yaml,pytest,sys; yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider --tb=short -q -rsx "$@"
+}
+run_matching_suite tests/modules/kyc_suitability
+run_matching_suite tests/modules/contracts_entitlements
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/ux5_subscription
+run_matching_suite --import-mode=importlib --rootdir=. qa/test_ux_v{4,5}_{matching,subscriptions}.py qa/test_ux_v4_shell.py qa/test_ux_v5_workbench_assignment.py
+run_matching_suite tests/e2e/ux5_uat/test_matching.py
+node --test --test-concurrency=2 apps/admin/tests/matching-desktop.test.mjs tests/modules/matching/*.test.mjs
+npm run build --prefix apps/admin
+python scripts/check_contract_generator_parity.py
+python scripts/validate_contracts.py
+python scripts/validate_sql.py
+python scripts/validate_docs.py
+python -m longhao_platform.main --check
+git diff --check origin/dev...HEAD
+```
+
 ## 前輪整合紀錄
 
 - 實作起點 `53c664e6`；接回 `claude2/ux5-match@40c58b8b`（`67682f87`），並已用一般合併接入 `origin/dev@bf405c5f`（PR #598 `UX5-SUBSCRIPTION` 與 PR #600，`b414e465`）、`origin/dev@4fe36440`（PR #597 `UX5-PEOPLE`，`85eb1764`）、`origin/dev@bbf3943e`（PR #595 `UX5-AML`、#601、#605、#606 `UX5-PEOPLE`，`e1632e58`）、`origin/dev@e72cfeef`（PR #620 `UX5-CATALOG` 與 #622，`adff25a5`）及 `origin/dev@230d4d6c`（PR #617 `UX5-AUDIT`，`13818f14`）。
