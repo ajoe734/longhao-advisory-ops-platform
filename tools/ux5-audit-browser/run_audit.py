@@ -157,7 +157,7 @@ def verify_gap(check, world, origin):
             and steps[3]["source_id"] == steps[2]["ids"][0] and len(steps[2]["ids"]) == 1
             and steps[2]["ids"] == ids[:1] and steps[3]["message"] == GAP
             and [s["actor"] for s in steps] == ["internal-auditor", "audit-reviewer"] + ["internal-auditor"]*5
-            and [s.get("version") for s in steps] == [1, 2, None, None, 2, 3, None]
+            and [s.get("version") for s in steps] == [1, 2, None, None, 2, 3, 3]
             and [s.get("expected_version") for s in steps] == [0, 1, None, 2, None, 2, None]
             and steps[4]["samples"] == [] and steps[4]["evidence_pack"] is None, "gap assertions")
     require(steps[5]["missing"] == ["failed"] and steps[6]["gap_id"] == steps[5]["gap_id"]

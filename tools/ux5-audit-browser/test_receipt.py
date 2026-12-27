@@ -31,23 +31,28 @@ class Receipt(unittest.TestCase):
             dict(id=k, outcome=v) for k, v in zip(["one", "two", "three"], ["success", "failed", "denied"])])
         self.checks = []
         for width in audit.WIDTHS:
-            file = f"{width}-0.png"
+            shots = []
             data = image(width)
-            (self.folder / file).write_bytes(data)
-            shot = dict(visible=True, viewport=[width, 900], actual="母體筆數不足以按規則抽樣", file=file, sha256=hashlib.sha256(data).hexdigest(),
-                        box=dict(x=20, y=20, width=400, height=30))
+            for i, text in enumerate(audit.manifest()[audit.PILOT]):
+                file = f"{width}-{i}.png"
+                (self.folder / file).write_bytes(data)
+                shots.append(dict(visible=True, viewport=[width, 900], actual=text, file=file,
+                                  sha256=hashlib.sha256(data).hexdigest(), box=dict(x=20, y=20, width=400, height=30)))
             title = f"合成抽樣 123-1 {width}"
             plan_id = str(width)
             self.world["plans"][plan_id] = dict(title=title, tenant_id=audit.TENANT, lead_id=audit.LEAD,
                 reviewer_id=audit.REVIEWER, approval=dict(actor_id=audit.REVIEWER),
-                version=2, samples=[], evidence_pack=None)
+                version=3, samples=[], evidence_pack=None)
             lead = "internal-auditor"
             steps = [dict(action="create", status=201, actor=lead, expected_version=0, version=1),
                      dict(action="approve", status=200, actor="audit-reviewer", expected_version=1, version=2),
-                     dict(action="initial", status=200, actor=lead, ids=["one", "two"]),
+                     dict(action="initial", status=200, actor=lead, ids=["one"]),
                      dict(action="reject", status=409, actor=lead, expected_version=2, source_id="one",
-                          message=audit.GAP, code="AUDIT_POPULATION_INSUFFICIENT"),
-                     dict(action="unchanged", status=200, actor=lead, version=2, samples=[], evidence_pack=None)]
+                          message=audit.GAP, code="AUDIT_POPULATION_OUTCOME_GAP"),
+                     dict(action="unchanged", status=200, actor=lead, version=2, samples=[], evidence_pack=None),
+                     dict(action="record-gap", status=201, actor=lead, expected_version=2, version=3,
+                          gap_id="first", missing=["failed"]),
+                     dict(action="basis", status=200, actor=lead, version=3, gap_id="first")]
             body = dict(**scope, title=title, kind="annual", reviewer_id=audit.REVIEWER, legal_entity="L",
                         sampling_method="S", resources="R", schedule="T", exclusion_reason="N")
             api = self.origin + "/api/v1/audit/plans"
@@ -55,9 +60,11 @@ class Receipt(unittest.TestCase):
             writes = [dict(key="k1", url=api, body=json.dumps(body), status=201),
                       dict(key="k2", url=base+"/approval", body='{"note":"合成核定"}', status=200, match='"1"'),
                       dict(key="k3", url=base+"/samples", body=json.dumps(dict(source_event_id="one",
-                           collection_minutes=10, selection_reason="合成選樣")), status=409, match='"2"')]
+                           collection_minutes=10, selection_reason="合成選樣")), status=409, match='"2"'),
+                      dict(key="k4", url=base+"/population-gaps", body='{"note":"請補足失敗及拒絕事件"}',
+                           status=201, match='"2"')]
             self.checks.append(dict(width=width, plan_id=plan_id, height=900, id=audit.PILOT, brand="Google Chrome",
-                                    version="123.0", locale="zh-TW", timezone="Asia/Taipei", shots=[shot],
+                                    version="123.0", locale="zh-TW", timezone="Asia/Taipei", shots=shots,
                                     steps=steps, writes=writes, result="passed"))
 
     def verify(self):
@@ -97,6 +104,8 @@ class Receipt(unittest.TestCase):
                               (self.world["plans"]["1440"], "samples", ["unexpected"]),
                               (check["writes"][1], "body", '{"note":"unrelated"}'),
                               (check["writes"][2], "url", self.origin + "/wrong"),
+                              (check["steps"][5], "missing", []), (check["steps"][6], "gap_id", "different"),
+                              (check["steps"][3], "code", "AUDIT_POPULATION_INSUFFICIENT"),
                               (check["steps"][1], "actor", "internal-auditor")]:
             with self.subTest(key=key):
                 old, row[key] = row[key], bad
