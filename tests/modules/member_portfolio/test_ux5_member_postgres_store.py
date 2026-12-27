@@ -935,3 +935,79 @@ def test_dev13_agent_claim_enforces_concurrent_cross_member_uniqueness_and_new_t
     dup_c = restarted_consumer.consume(env)
     assert first_c.status == "applied" and dup_c.status == "duplicate"
     assert len(restarted_consumer.remaining_reviews(TENANT)) >= 1
+
+
+@pytest.mark.parametrize("backend", ["memory", "pg"])
+@pytest.mark.parametrize("auth,reference,freshness,conflict,purpose,decision,delivery,execution,revision,member,tenant,operation,status,forbidden", [
+    ("grant", "bound", "fresh", False, "analysis", None, None, "unknown", None, MEMBER, TENANT, "request", 409, "create"),
+    ("grant", "bound", "fresh", True, "analysis", None, None, "unknown", None, MEMBER, TENANT, "request", 409, "create"),
+    ("withdraw", "bound", "fresh", False, "analysis", None, None, "unknown", None, MEMBER, TENANT, "request", 409, "create"),
+    ("grant", "bound", "fresh", False, "analysis", None, None, "unknown", None, MEMBER_B, TENANT, "withdraw", 404, "write"),
+    ("grant", "bound", "fresh", False, "analysis", None, None, "unknown", None, MEMBER, OTHER, "withdraw", 404, "write"),
+])
+def test_round3_matrix(request, backend, auth, reference, freshness, conflict, purpose, decision, delivery,
+                       execution, revision, member, tenant, operation, status, forbidden):
+    from modules.member_portfolio.service import REQUEST_REFERENCE
+    from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+    store = repository(request.getfixturevalue("pg").dsn) if backend == "pg" else InMemoryAtomicStore(CATALOG)
+    svc = compose(store)
+    svc.reference_provider = SyntheticExternalReferenceAdapter()
+    svc.execute(MEMBER, grant(0))
+    first = source(1)
+    svc.execute(SUPERVISOR, bind(svc, 1, first))
+    if conflict:
+        svc.execute(SUPERVISOR, bind(svc, 2, replace(first, id=uuid4(), evidence_sha256="b" * 64)))
+        assert svc.detail(SUPERVISOR, CONTRACT)["status"] == "source_conflict"
+    if auth == "withdraw":
+        svc.execute(MEMBER, grant(2, ()))
+    before = store.outbox(TENANT)
+    version = svc.detail(SUPERVISOR, CONTRACT)["version"] - 1
+    with pytest.raises(PlatformError) as caught:
+        if operation == "request":
+            svc.execute(SUPERVISOR, Command(REQUEST_REFERENCE, AGGREGATE, CONTRACT, version, str(uuid4()),
+                                            {"advisor_id": str(ADVISOR.actor_id)}))
+        else:
+            svc.execute(replace(member, tenant_id=tenant), grant(version, ()))
+    assert caught.value.status == status
+    assert store.outbox(TENANT) == before and svc.reference_provider.create_calls == 0, forbidden
+
+
+@pytest.mark.parametrize("backend", ["memory", "pg"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_round3_event_replay(request, backend, reverse):
+    from time import sleep
+    from modules.member_portfolio.service import REQUEST_PRIVACY_DELETION
+    from workers.tasks.member_portfolio.consumer import MemberPortfolioEventConsumer
+    memory = InMemoryAtomicStore(CATALOG)
+
+    def instance():
+        return compose(repository(request.getfixturevalue("pg").dsn) if backend == "pg" else memory)
+
+    svc = instance()
+    svc.execute(MEMBER, grant(0))
+    svc.execute(MEMBER, grant(1, ()))
+    for version in (2, 3):
+        svc.execute(MEMBER, Command(REQUEST_PRIVACY_DELETION, AGGREGATE, CONTRACT, version, str(uuid4()),
+                                    {"kind": "delete", "reason": "會員申請"}))
+    svc.execute(MEMBER, grant(4))
+    calls = []
+
+    def handoff(review):
+        calls.append(review.review_id)
+        sleep(.05)
+
+    consumers = [MemberPortfolioEventConsumer(instance(), on_privacy_handoff=handoff) for _ in range(2)]
+    results = {}
+    events = sorted(svc.runtime.store.outbox(TENANT), key=lambda ev: ev.aggregate_version, reverse=reverse)
+    for ev in events:
+        envelope = dict(tenant_id=str(TENANT), event_id=str(ev.event_id), event_type=ev.event_type,
+                        payload_sha256=ev.payload_sha256, aggregate_version=ev.aggregate_version,
+                        payload=ev.payload, producer=ev.producer)
+        pair = race(*(lambda c=c: c.consume(envelope) for c in consumers))
+        results[ev.aggregate_version] = (sorted(r.status for r in pair), pair[0].result_code)
+    assert results == {i: (["applied", "duplicate"], code) for i, code in enumerate([
+        "authorization_active", "remaining_service_review_queued", "explicit_deletion_handoff_queued",
+        "explicit_deletion_handoff_queued", "authorization_active"], 1)}
+    reviews = consumers[0].remaining_reviews(TENANT)
+    assert len(calls) == len(set(calls)) == len({r.privacy_handoff_id for r in reviews}) == 3
+    assert all(r.authorization_version == 2 for r in reviews)

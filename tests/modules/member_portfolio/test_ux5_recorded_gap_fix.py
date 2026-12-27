@@ -610,10 +610,11 @@ def test_finding3_multirole_redaction_and_mid_read_rechecks(portfolio, monkeypat
     # Unassigned OTHER_ADVISOR who also holds contract_operator MUST see redacted view only.
     dual = replace(
         PERSONAS_BY_KEY[qa.OTHER_ADVISOR].principal(),
-        roles=frozenset({qa.ADVISOR, "contract_operator"}),
+        roles=frozenset({"member_portfolio_advisor", "contract_operator"}),
     )
     redacted = mp_svc.detail(dual, binding.contract_id)
     assert redacted["status"] == "active"
+    assert redacted["authorization"] is None
     assert redacted["portfolio"] is None and redacted["source_history"] == []
     assert redacted["decisions"] == [] and redacted["adoption_reports"] == []
     assert redacted["allowed_actions"] == []
@@ -815,3 +816,148 @@ def test_finding8_freshness_window_policy_enforcement(portfolio):  # noqa: F811
     fresh = p.source(observed_at=utc_now() - timedelta(seconds=10))
     ok(p.bind(fresh))
     assert p.view()["status"] == "active"
+
+
+def _service(p):
+    return p.world.service("M02", "member_portfolio_binding")._lookup.__self__
+
+
+def test_round3_reference_receipt(portfolio):
+    from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+    p = portfolio
+    adapter = SyntheticExternalReferenceAdapter()
+    _service(p).reference_provider = adapter
+    ok(p.consent(ANALYSIS))
+    resp = ok(p.post(SUPERVISOR, p.route + "/reference-requests",
+                     {"advisor_id": p.seeder.actor(ADVISOR)}, version=p.version()))
+    assert resp.headers["ETag"] == f'"{p.version()}"'
+    ok(p.consent(ANALYSIS, REPORTING, version=resp.json()["version"]))
+    assert adapter.create_calls == 1
+
+
+def test_round3_withdraw_between_commits(portfolio, monkeypatch):
+    from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+    p = portfolio
+    svc = _service(p)
+    svc.reference_provider = SyntheticExternalReferenceAdapter()
+    ok(p.consent(ANALYSIS))
+    dispatch = svc._dispatch_reference_creation
+
+    def withdraw(*args):
+        ok(p.consent())
+        dispatch(*args)
+
+    monkeypatch.setattr(svc, "_dispatch_reference_creation", withdraw)
+    resp = p.post(SUPERVISOR, p.route + "/reference-requests",
+                  {"advisor_id": p.seeder.actor(ADVISOR)}, version=p.version())
+    assert (svc.reference_provider.create_calls, resp.status_code) == (0, 409)
+
+
+def test_round3_retry_restriction(portfolio):
+    from workers.tasks.member_portfolio.tasks import MemberSourceFreshnessWorker
+    p = portfolio
+    binding = p.activate()
+    calls = []
+
+    def notify(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("retry")
+
+    worker = MemberSourceFreshnessWorker(_service(p), binding.tenant_id, on_restricted=notify)
+    ok(p.consent())
+    with pytest.raises(RuntimeError, match="retry"):
+        worker.run_once()
+    assert [worker.run_once(), worker.run_once()] == [1, 0]
+    ok(p.consent(ANALYSIS))
+    p.refresh()
+    assert worker.run_once() == 0 and len(calls) == 2
+
+
+@pytest.mark.parametrize("operation", ["absent", "mask", "withdraw", "actions", "no_provider"])
+def test_round3_reporting(portfolio, operation):
+    p = portfolio
+    b = p.activate()
+    r = p.receive(p.event(b))
+    path = p.workspace_decision(r, *p.publish(r), b) + "/discrepancies"
+    if operation == "actions":
+        ok(p.post(SUPERVISOR, p.route + "/data-requests", {"reason": "確認資料"}, version=p.version()))
+        assert "resolve_member_data_update" in p.view(ADVISOR)["allowed_actions"]
+        assert "supplement_member_data_update" in p.view(MEMBER)["allowed_actions"]
+        return
+    body = {"reason": "核對成本"}
+    if operation == "absent":
+        before = p.version()
+        response = p.post(ADVISOR, path, dict(body, evidence_ref="absent", evidence_version=999), version=before)
+        assert (response.status_code, p.version()) == (409, before)
+        return
+    case = ok(p.post(ADVISOR, path, body, version=p.version())).json()["adoption_report_id"]
+    if operation == "mask":
+        ok(p.consent(ANALYSIS))
+        assert not p.view(ADVISOR).get("discrepancies")
+        p.get(ADVISOR, p.route + "/discrepancies", status=403)
+        return
+    if operation == "withdraw":
+        ok(p.consent())
+    else:
+        _service(p).executions = None
+    before = p.version()
+    response = p.post(SUPERVISOR, f"{p.route}/discrepancies/{case}/resolve", {
+        "resolution": "resolved_corrected", "resolution_note": "已核對", "corrected_evidence_version": 9999,
+    }, version=before)
+    assert (response.status_code, p.version()) == (409, before)
+
+
+def test_round3_assembled_cases(portfolio):
+    p = portfolio
+    b = p.activate()
+    r = p.receive(p.event(b))
+    _, pub = p.publish(r)
+    body = dict(customer_id=p.entry["customer_id"], contract_id=p.entry["contract_id"], publication_id=pub["id"],
+                intake_channel="phone", category="research_question", subject="配置原因", description="說明配置", priority="normal")
+    first, same, other = [p.post(ADVISOR, "/service-cases", dict(body, subject=s))
+                          for s in ("配置原因", "配置原因", "費用疑問")]
+    ok(p.consent())
+    denied = p.post(ADVISOR, "/service-cases", body)
+    read = p.client.get("/api/v1/service-cases/" + first.json()["id"], headers=qa.auth(ADVISOR))
+    assert (first.status_code, same.status_code, same.json().get("continued"), other.status_code,
+            denied.status_code, read.status_code) == (201, 200, True, 201, 403, 403)
+
+
+def test_round3_assembled_history(portfolio):
+    from modules.analytics.domain import Period
+    from modules.analytics.module_facts import ModuleFacts
+    from modules.member_portfolio.ports import MemberPortfolioPolicy
+    p = portfolio
+    facts = ModuleFacts(lambda: p.world)
+    svc = _service(p)
+    svc.policy = MemberPortfolioPolicy(freshness_window_seconds=300)
+    ok(p.consent(ANALYSIS))
+    now = utc_now()
+    src = p.source(observed_at=now - timedelta(seconds=20), holdings_digest="initial")
+    ok(p.bind(src))
+
+    def metric(at, name="dedicated_data_coverage_rate"):
+        period = Period(now.date() - timedelta(days=1), now.date() + timedelta(days=1), at)
+        return facts._dedicated_member_metric(p.world.tenant_id, name, period).samples
+
+    def coverage(at):
+        return next(row.numerator for row in metric(at) if row.id == p.entry["contract_id"])
+
+    expired = coverage(now + timedelta(seconds=301))
+    for i in range(2):
+        ok(p.bind(p.source(observed_at=src.observed_at, holdings_digest=f"diff{i}")))
+        if not i:
+            held = utc_now()
+            src = p.source(observed_at=now, holdings_digest="updated")
+            ok(p.post(SUPERVISOR, p.route + "/portfolio", {
+                "source_snapshot_id": str(src.id), "advisor_id": p.seeder.actor(ADVISOR),
+                "conflict_resolution_reason": "已核定",
+            }, version=p.version()))
+    historical = coverage(held)
+    ok(p.consent())
+    p.view()
+    stop = metric(utc_now(), "consent_withdrawal_enforcement_time")
+    ok(p.post(MEMBER, p.route + "/privacy-requests", {"kind": "delete", "reason": "刪除"}, version=p.version()))
+    p.view()
+    assert (expired, historical, bool(stop), metric(utc_now(), "consent_withdrawal_enforcement_time") == stop) == (0, 0, True, True)
