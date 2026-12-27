@@ -124,6 +124,15 @@ class Receipt(unittest.TestCase):
         rows = audit.results(checks)
         trace = dict(rows=rows, checks=checks)
         audit.coverage(trace)
+        # A recurrence must be captured on the closed plan, never the returned one.
+        normal, field = checks[-1], checks[-2]
+        recurrence = next(s for s in normal["shots"] if s["expected"] == "S20.3：已結案後再發")
+        normal["shots"].remove(recurrence)
+        field["shots"].append(recurrence)
+        with self.assertRaises(ValueError):
+            audit.coverage(dict(checks=checks, rows=audit.results(checks)))
+        normal["shots"].append(field["shots"].pop())
+        trace["rows"] = rows = audit.results(checks)
         for invalid in [rows[:-1], rows+[rows[0]], rows[:-1]+[rows[0]], [dict(rows[0], result="not_run")]+rows[1:]]:
             with self.assertRaises(ValueError):
                 audit.coverage(dict(trace, rows=invalid))
@@ -137,6 +146,14 @@ class Receipt(unittest.TestCase):
         checks[-1]["shots"].pop()
         with self.assertRaises(ValueError):
             audit.coverage(dict(trace, rows=audit.results(checks)))
+
+    def test_return_readback_actor(self):
+        for action, actor, other in [("returned", "audit-reviewer", "internal-auditor"),
+                                     ("reload", "internal-auditor", "audit-reviewer")]:
+            step = dict(action=action, actor=actor, status=200)
+            audit.verify_read(step, action)
+            with self.assertRaises(ValueError):
+                audit.verify_read(dict(step, actor=other), action)
 
     def test_replay(self):
         request = dict(url="http://127.0.0.1:12345/workpapers", body='{"title":"合成"}', key="original", match='"4"')

@@ -278,6 +278,9 @@ FLOW = {"field": [ROWS[5], ROWS[4], ROWS[7], ROWS[8]], "normal": [ROWS[0], ROWS[
 def results(checks):
     targets = manifest()
     require(list(targets) == ROWS and all(all(row) for row in targets.values()), "invalid manifest")
+    # Each screen state belongs to the plan that actually exhibits it.
+    screen_phases = {"S20.2": ["normal", "field", "field"],
+                     "S20.3": ["field", "field", "normal", "normal"]}
     rows = []
     for name, phases in zip(ROWS, SOURCES, strict=True):
         row = dict(id=name, result="passed", evidence=[])
@@ -295,8 +298,10 @@ def results(checks):
                 row["evidence"].append(dict(width=width, files=[]))
                 continue
             files = []
-            for text in targets[name]:
-                matches = [s["file"] for c in subset for s in c["shots"] if text in s["expected"]]
+            required = screen_phases.get(name, [PHASES[phases[0]]] * len(targets[name]))
+            for text, phase in zip(targets[name], required, strict=True):
+                matches = [s["file"] for c in subset if c["id"] == phase
+                           for s in c["shots"] if text in s["expected"]]
                 if len(matches) != 1:
                     row.update(result="failed", reason=f"{width} 缺少或重複畫面斷言 {text}")
                 files.extend(matches)
@@ -353,6 +358,11 @@ def verify_replay(lost, retry):
             and all(lost[k] == retry[k] for k in ("key", "url", "match", "body")), "replay mismatch")
 
 
+def verify_read(step, action):
+    actor = "audit-reviewer" if action == "returned" else "internal-auditor"
+    require((step["action"], step["actor"], step["status"]) == (action, actor, 200), action)
+
+
 def verify_scenario(check, world, origin):
     phase, width = check["id"], check["width"]
     plan = world["plans"][check["plan_id"]]
@@ -371,7 +381,7 @@ def verify_scenario(check, world, origin):
 
     def read(action):
         step = next(events)
-        require((step["action"], step["actor"], step["status"]) == (action, lead, 200), action)
+        verify_read(step, action)
         return step
 
     def post(action, path, prior, status=201, actor=lead, *, url=None, version=None):
