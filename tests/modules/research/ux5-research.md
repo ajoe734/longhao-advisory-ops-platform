@@ -543,3 +543,49 @@ python3 -m pytest -q --tb=short \
 | UC-06、UC-07 | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short <path>` 每次一個路徑。qa/test_ux_v5_research.py 30 passed、tests/modules/research 58 passed、tests/modules/agora_review 158 passed、tests/modules/report_signature 131 passed，各 exit 0、1 Starlette 棄用警告。首輪合跑因同名 conftest 匯入衝突收集失敗 7 項，exit 2。 |
 | S06.1 至 S07.2 | `node --test --test-concurrency=1 tests/modules/research/ux5-*.test.mjs tests/modules/report_signature/ux5-*.test.mjs apps/admin/tests/research-layout.test.mjs` 316 passed、2 skipped，exit 0。1440×900 Chrome 畫面待 hosted 驗證。 |
 | operational_acceptance_sha、ux_v5_acceptance_report | 均未完成。待 Supervisor 協調三檔範圍後套用、回歸、新候選快檢及獨立審查。未變更契約、migration、正式設定，未測外部供應端。 |
+
+### #609 退修續接｜兩檔 QA 授權回歸與 KPI 分界
+
+本輪沿用上節的五例重現。起點 `82a5942ec34a1cf1c0283004e30258020339d67d`，
+測試提交 `b037f1110eee7a85b2a7cb5c1257fc57e3df0f3b`。僅以
+`git apply --include=qa/test_ux_v4_recovery.py --include=qa/test_ux_v5_foundation.py tests/modules/research/ux5-steward.patch`
+套用兩檔，exit 0。原提案保留供比對，兩檔增刪行與提案一致。
+
+- `test_member_signature_rechecks_binding_grants_and_transfer` 先驗僅具簽署角色時改派回 409，再補分析師職務，以原版本改派成功，保留改派後的存取拒絕與查詢次數檢查。
+- `test_research_assignment_tracks_authorized_case_and_reassignment` 與 `test_research_quarantine_recheck_preserves_authorized_assignment` 分別檢查改派、拒絕、隔離與解除。依授權核對本人及覆核員的承辦人和狀態，同事不見覆核識別資料，拒絕後同事的清單不再列出該案。
+
+#### 唯讀比對 UX5-KPI-DEV-27
+
+`git diff --exit-code b922c77ee17be4fad2eca39dbaf1cd60c9a6e480 b037f1110eee7a85b2a7cb5c1257fc57e3df0f3b -- tests/modules/analytics/test_ux5_remaining_product_gaps.py apps/api/src/modules/crm/ux_sources.py`
+exit 0。分析檔兩側 blob 均為 `2dd31fb525e30d876d02ac7eae2989afebd5bae1`。
+提案只改 `test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering` 的兩個 M10 請求。
+09:10 interested 補當下的 contacted_at、channel 與 need_summary，09:20 deferred 補七日後的 next_step_due_at。
+未改 09:15、09:25、09:35 歷史快照或反轉冪等紀錄順序的斷言。這兩處均屬 KPI 卡，未套用。
+
+以 `git archive b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` 匯出主線至空白暫存目錄，
+在該目錄以同一 pytest 命令跑下列分析檔的上述單例（檔名後加 `::` 與案例名），
+1 failed、1 warning，exit 1。第 1396 行首個 POST 在 `crm/ux_sources.py::_record_contact`
+因缺 contacted_at 回 422 validation_failed。後續 deferred 與快照斷言未執行。
+
+#### 本輪回歸
+
+`PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short <path>`，每列獨立執行。
+
+| 路徑 | 結果 | exit |
+| --- | --- | --- |
+| qa/test_ux_v4_recovery.py | 16 passed | 0 |
+| qa/test_ux_v5_foundation.py | 29 passed | 0 |
+| qa/test_ux_v5_research.py | 30 passed | 0 |
+| tests/modules/research | 58 passed | 0 |
+| tests/modules/agora_review | 158 passed | 0 |
+| tests/modules/report_signature | 131 passed | 0 |
+| tests/modules/analytics/test_ux5_remaining_product_gaps.py | 44 passed、1 failed | 1 |
+
+各列 1 個 Starlette 棄用警告，無跳過。分析檔唯一失敗為上述同名案例、同一行、同一欄位的 422，
+未發現本卡專屬差異。先前五例中四例已通過，剩餘一例由 UX5-KPI-DEV-27 接續。
+
+`node --test --test-concurrency=1 tests/modules/research/ux5-*.test.mjs tests/modules/report_signature/ux5-*.test.mjs apps/admin/tests/research-layout.test.mjs`
+316 passed、2 skipped，exit 0。1440×900 與 1280×800 需 hosted Chrome，本機未啟動瀏覽器。
+本輪未改產品、契約、migration 或正式設定，未測真實供應端。
+UX5-KPI-DEV-27 尚未合入 dev，待合入後同步、重跑回歸與快檢，再交 Antigravity2 獨審。
+`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 均未完成。
