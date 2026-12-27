@@ -48,7 +48,7 @@ const evidenceFields: [name: string, label: string][] = [
 const conflicts: Record<string, string> = {
   catalog_listing_not_paused: "所選型錄已不在暫停狀態。",
   catalog_unapproved_scope_forbidden: "此版本從未核准，不能開放新訂閱或既有服務。",
-  catalog_resume_scope_unsupported: "核准版恢復後即重新對客公開，不能同時維持新訂閱暫停。",
+  catalog_resume_scope_unsupported: "核准版恢復須包含新訂閱，生效且確認同步後才對客公開。",
   catalog_resume_scope_invalid: "恢復範圍含未核對的服務。",
   catalog_resume_scope_incomplete: "仍有既有服務未決定是否恢復。",
 };
@@ -138,6 +138,8 @@ function Receipt({ receipt, replayed }: { receipt: ResumeReceipt; replayed: bool
   const { resume_summary: summary } = receipt;
   const at = (id: string) => formatTime(receipt.reviews.find(review => review.id === id)?.decided_at);
   const resumed = summary.resumed_service_refs;
+  const scheduled = summary.resume_scope.new_subscriptions === "resume" &&
+    receipt.service_restriction?.review_id === summary.pause_review_id;
   const stopped = [
     ...summary.non_resumable_services.map(item => `${item.service_ref}（${exclusions[item.reason] ?? item.reason}）`),
     ...summary.deferred_application_refs.map(id => `${id}（待簽申辦，個別處理）`),
@@ -145,11 +147,15 @@ function Receipt({ receipt, replayed }: { receipt: ResumeReceipt; replayed: bool
     ...(summary.resume_scope.new_subscriptions === "keep_paused" ? ["新訂閱維持暫停"] : []),
   ];
   return <>
-    <StatePanel kind="recovered" failedAt={`暫停於 ${at(summary.pause_review_id)}`} recoveredAt={at(summary.resume_review_id)}
+    {scheduled ? <div role="status">
+      <strong>恢復已排程</strong>，生效時間為 {formatTime(receipt.effective_at)}。生效前維持原限制。
+      <p>核定恢復的新訂閱須確認同步後才對客公開。核定恢復既有服務 {resumed.length} 件 {resumed.join("、")}。</p>
+      <p>仍停止：{stopped.join("、") || "無"}</p>
+    </div> : <StatePanel kind="recovered" failedAt={`暫停於 ${at(summary.pause_review_id)}`} recoveredAt={at(summary.resume_review_id)}
       restored={`型錄 v${receipt.version}・${listingLabel(receipt)}${
         summary.resume_scope.new_subscriptions === "resume" ? "、新訂閱" : ""}${
         resumed.length ? `、既有服務 ${resumed.length} 件 ${resumed.join("、")}` : ""}`}
-      stopped={stopped.join("、") || "無"} />
+      stopped={stopped.join("、") || "無"} />}
     <p>{replayed && "已取回原收據，未新增第二筆。"}暫停期間的過時訊號不補發。清單仍是送出前讀到的內容，請重新載入核對。</p>
   </>;
 }
@@ -318,7 +324,7 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
     {open && !command && <form noValidate className="work-items" onSubmit={prepare}>
       {fields.summary}
       <h4>恢復範圍</h4>
-      <p>{open.approved ? "新訂閱將恢復。核准版恢復後即重新對客公開。"
+      <p>{open.approved ? "核准版生效且確認同步後才恢復新訂閱。生效前維持原限制。"
         : "此版本從未核准，只會回到暫停前的審查狀態。新訂閱與既有服務都維持暫停。"}</p>
       {open.approved && <div className="worklist-controls"><label>既有服務處理
         <select {...control("existing_services")}>
