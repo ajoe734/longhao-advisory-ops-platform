@@ -1393,16 +1393,26 @@ def test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering(
 
     # 1. 09:10 interested
     m10._clock = lambda: t_int
-    r1 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "interested", "next_step": "call back"},
-                etag=s.call(owner, "GET", path).etag)
+    r1 = s.call(owner, "POST", path, {
+        "action": "record_outcome",
+        "outcome": "interested",
+        "contacted_at": iso(t_int),
+        "channel": "phone",
+        "need_summary": "合成客戶詢問研究方案內容",
+        "next_step": "call back",
+    }, etag=s.call(owner, "GET", path).etag)
     assert r1.status == 200
     assert outcome_at(t0 + timedelta(minutes=5)) == "uncontacted"
     assert outcome_at(t_mid) == "interested"
 
     # 2. 09:20 deferred -> 09:15 snapshot MUST STILL be interested!
     m10._clock = lambda: t_def
-    r2 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "deferred", "next_step": "next week"},
-                etag=s.call(owner, "GET", path).etag)
+    r2 = s.call(owner, "POST", path, {
+        "action": "record_outcome",
+        "outcome": "deferred",
+        "next_step": "next week",
+        "next_step_due_at": iso(t_def + timedelta(days=7)),
+    }, etag=s.call(owner, "GET", path).etag)
     assert r2.status == 200
     assert outcome_at(t_mid) == "interested"
     assert outcome_at(t_after_def) == "deferred"
@@ -6815,3 +6825,295 @@ def test_g12c_obligation_receipt_consistency_hex_and_overflow_guards():
         _reverse_m13_state(e3c.repo)
         rc_rev, vc_rev = _query(svc3c, e3c.sup, "2026-11-23", "2026-11-24", t_corr.isoformat())
         assert (rc_rev["total"], rc_rev["gaps"], vc_rev["state"], vc_rev["denominator"]) == (1, [], "complete", "1")
+
+
+def test_ux5_kpi_dev27_service_cost_fulfillment_corrections_and_case_version_cutoff():
+    """UX5-KPI-DEV-27 Item 2: _service_cost applies corrects_id only up to as_of and restores case version."""
+    from copy import deepcopy
+    from modules.analytics.module_facts import MISSING
+    from modules.service_cases.fulfillment import FulfillmentRecord
+    from tests.modules.service_cases.conftest import OTHER_TENANT, create_case
+
+    e = _make_m13_annual_env()
+    sup_cost_actor = replace(e.sup_actor, scopes=frozenset({"service_cost:read"}))
+    t0 = e.NOW
+    cid = create_case(e.s, e.agent, "svc-cost-corr-001", category="billing").data["id"]
+    day_s, day_e = "2026-11-23", "2026-11-24"
+
+    def _cost_snap(at: datetime):
+        overview = index(e.analytics.view(e.sup, day_s, day_e, "module_data", at.isoformat()))["service_cost_per_customer"]
+        detail = e.analytics.records(e.sup, "service_cost_per_customer", day_s, day_e, "module_data", at.isoformat(), None, 0, 100)
+        return overview, detail
+
+    def _case_and_work(detail: dict, target_case_id: str, target_work_ids: set[str]):
+        case_rows = [r for r in detail["records"] if r["id"] == target_case_id and r["sources"][0]["resource"] == "service_case"]
+        work_rows = [r for r in detail["records"] if r["id"] in target_work_ids and r["sources"][0]["resource"] == "service_fulfillment"]
+        return case_rows, work_rows
+
+    # t0: case opened at v1, no fulfillment yet
+    snap_t0 = _cost_snap(t0)
+
+    # t1: record initial fulfillment (18 min, case v2)
+    e.clock.advance(60)
+    t1 = e.clock()
+    f1 = e.s.record_service_fulfillment(
+        e.agent, cid,
+        {
+            "occurred_at": e.wire_time(t1),
+            "minutes_spent": 18,
+            "outcome": "request_addressed",
+            "outcome_summary": "合成初次工時紀錄",
+        },
+        expected_version=1,
+        idempotency_key="dev27-fulfill-01",
+    ).data
+    assert e.s.get_service_case(e.agent, cid).data["version"] == 2
+    snap_t1 = _cost_snap(t1)
+
+    # t2: first official correction (18 -> 15 min, case v3)
+    e.clock.advance(60)
+    t2 = e.clock()
+    f2 = e.s.correct_fulfillment_time(
+        e.agent, cid, f1["id"],
+        {"minutes_spent": 15, "reason": "扣除等候時間第一次更正"},
+        expected_version=2,
+        idempotency_key="dev27-corr-01",
+    ).data
+    assert f2["corrects_id"] == f1["id"]
+    assert e.s.get_service_case(e.agent, cid).data["version"] == 3
+    snap_t2 = _cost_snap(t2)
+
+    # t3: second official correction (15 -> 14 min, case v4)
+    e.clock.advance(60)
+    t3 = e.clock()
+    f3 = e.s.correct_fulfillment_time(
+        e.agent, cid, f2["id"],
+        {"minutes_spent": 14, "reason": "扣除等候時間第二次更正"},
+        expected_version=3,
+        idempotency_key="dev27-corr-02",
+    ).data
+    assert f3["corrects_id"] == f2["id"]
+    assert e.s.get_service_case(e.agent, cid).data["version"] == 4
+    snap_t3 = _cost_snap(t3)
+
+    ids = [f1["id"], f2["id"], f3["id"]]
+    id_set = set(ids)
+
+    # Traceability: all three entries stay readable in M13, while get_service_costs counts only latest f3.
+    history = e.s.list_service_fulfillments(e.agent, cid).data["items"]
+    assert [row["id"] for row in history] == ids
+    assert [row["minutes_spent"] for row in history] == [18, 15, 14]
+    class _NoFinanceCosts:
+        def lookup(self, _tenant_id, _targets):
+            return None
+    e.s.finance_costs = _NoFinanceCosts()
+    cost = e.s.get_service_costs(sup_cost_actor, cid).data
+    assert [item["fulfillment_id"] for item in cost["items"]] == [f3["id"]]
+    assert cost["status"] == "unknown" and cost["total"] is None
+
+    # Verify every cutoff (UTC + Taipei equivalent + just-before-next-correction)
+    expectations = [
+        (t0, [], "1", snap_t0),
+        (t1 - timedelta(microseconds=1), [], "1", None),
+        (t1, [f1["id"]], "2", snap_t1),
+        (t2 - timedelta(microseconds=1), [f1["id"]], "2", None),
+        (t2, [f2["id"]], "3", snap_t2),
+        (t3 - timedelta(microseconds=1), [f2["id"]], "3", None),
+        (t3, [f3["id"]], "4", snap_t3),
+    ]
+    for at, expected_work, expected_ver, live_snap in expectations:
+        for query_at in (at, at.astimezone(TAIPEI)):
+            overview, detail = _cost_snap(query_at)
+            assert overview["state"] == "unavailable" and overview["value"] is None
+            assert MISSING["service_cost_per_customer"] in overview["gaps"]
+            assert MISSING["service_cost_per_customer"] in detail["gaps"]
+            case_rows, work_rows = _case_and_work(detail, cid, id_set)
+            assert len(case_rows) == 1
+            assert case_rows[0]["sources"][0]["version"] == expected_ver
+            assert case_rows[0]["state"] == "diagnostic" and case_rows[0]["denominator"] == "0"
+            assert [r["id"] for r in work_rows] == expected_work
+            assert all(r["state"] == "diagnostic" and r["denominator"] == "0" for r in work_rows)
+            if live_snap is not None:
+                assert overview == live_snap[0]
+                assert detail == live_snap[1]
+
+    # Reversed store order preserves every historical snapshot identically.
+    base_state = deepcopy(e.repo.snapshot())
+    _reverse_m13_state(e.repo)
+    for at, expected_work, expected_ver, live_snap in ((t0, [], "1", snap_t0), (t1, [f1["id"]], "2", snap_t1), (t2, [f2["id"]], "3", snap_t2), (t3, [f3["id"]], "4", snap_t3)):
+        ov, detail = _cost_snap(at)
+        case_rows, work_rows = _case_and_work(detail, cid, id_set)
+        assert case_rows[0]["sources"][0]["version"] == expected_ver
+        assert [r["id"] for r in work_rows] == expected_work
+        assert ov == live_snap[0]
+        assert detail == live_snap[1]
+
+    # Cross-case and cross-tenant corrections pointing at f1 must not hide f1 or pollute TENANT.
+    other_cid = create_case(e.s, e.agent, "svc-cost-other-001", category="billing").data["id"]
+    st_iso = deepcopy(e.repo.snapshot())
+    other_case_corr_id = str(uuid4())
+    other_tenant_corr_id = str(uuid4())
+    st_iso.fulfillments[(e.TENANT, other_case_corr_id)] = FulfillmentRecord(
+        id=other_case_corr_id, tenant_id=e.TENANT, case_id=other_cid,
+        contract_id=None, contract_service_id=None, entitlement_id=None,
+        actor_id=e.agent.actor_id, occurred_at=t1, recorded_at=t1,
+        minutes_spent=10, outcome="request_addressed", outcome_summary="他案噪音",
+        publication_id=None, report_version_id=None, corrects_id=f1["id"], version=1,
+    )
+    st_iso.fulfillments[(OTHER_TENANT, other_tenant_corr_id)] = FulfillmentRecord(
+        id=other_tenant_corr_id, tenant_id=OTHER_TENANT, case_id=cid,
+        contract_id=None, contract_service_id=None, entitlement_id=None,
+        actor_id=e.agent.actor_id, occurred_at=t1, recorded_at=t1,
+        minutes_spent=10, outcome="request_addressed", outcome_summary="異租戶噪音",
+        publication_id=None, report_version_id=None, corrects_id=f1["id"], version=1,
+    )
+    e.repo.replace_for_test(st_iso)
+    _ov_iso, detail_iso = _cost_snap(t1)
+    case_rows_iso, work_rows_iso = _case_and_work(detail_iso, cid, id_set | {other_tenant_corr_id})
+    assert case_rows_iso[0]["sources"][0]["version"] == "2"
+    assert [r["id"] for r in work_rows_iso] == [f1["id"]]
+
+    # Unprovable historical case version must fail closed with gap (never guess or leak post-cutoff version).
+    from modules.analytics.module_facts import CASE_VERSION_GAP
+    st_gap = deepcopy(base_state)
+    st_gap.cases[(e.TENANT, cid)].version = 6
+    st_gap.cases[(e.TENANT, cid)].updated_at = t3 + timedelta(minutes=5)
+    e.repo.replace_for_test(st_gap)
+    ov_gap, detail_gap = _cost_snap(t1)
+    case_rows_gap, _ = _case_and_work(detail_gap, cid, id_set)
+    assert case_rows_gap == []
+    assert CASE_VERSION_GAP in ov_gap["gaps"]
+    assert CASE_VERSION_GAP in detail_gap["gaps"]
+    assert ov_gap["state"] == "unavailable" and ov_gap["value"] is None
+
+
+def test_ux5_kpi_dev27_save_case_progress_reclassification_and_continuity_ops():
+    """UX5-KPI-DEV-27 Item 3: live official save_case_progress reclassification keeps prior complaint_rate intact."""
+    from tests.modules.service_cases.conftest import NOTICE_EVIDENCE, create_case, log_outbound_notice
+
+    def _read_case_metric(e, metric: str, at: datetime, cid: str):
+        args = ("2026-11-23", "2026-11-24", "module_data", at.isoformat())
+        overview = index(e.analytics.view(e.sup, *args))[metric]
+        detail = e.analytics.records(e.sup, metric, *args, None, 0, 100)
+        row = next(r for r in detail["records"] if r["id"] == cid)
+        ver = next(ref["version"] for ref in row["sources"] if ref["resource"] == "service_case")
+        return overview, row["context"]["category"], row["context"]["case_state"], ver
+
+    # Path A: direct post-cutoff save_case_progress reclassification (billing -> complaint)
+    e_a = _make_m13_annual_env()
+    t0 = e_a.NOW
+    cid_a = create_case(e_a.s, e_a.agent, "dev27-cat-a", category="billing").data["id"]
+    before_a = _read_case_metric(e_a, "complaint_rate", t0, cid_a)
+    assert (before_a[0]["numerator"], before_a[0]["denominator"], before_a[1], before_a[3]) == ("0", "2", "billing", "1")
+
+    e_a.clock.advance(120)
+    t1 = e_a.clock()
+    changed_a = e_a.s.save_case_progress(
+        e_a.agent, cid_a,
+        {"note": "合成客戶表示不服處置", "next_step": "轉獨立處理", "category": "complaint"},
+        expected_version=1, idempotency_key="dev27-reclass-a1",
+    ).data
+    assert changed_a["category"] == "complaint" and changed_a["version"] == 2
+    after_a = _read_case_metric(e_a, "complaint_rate", t1, cid_a)
+    assert (after_a[0]["numerator"], after_a[0]["denominator"], after_a[1], after_a[3]) == ("1", "2", "complaint", "2")
+    assert _read_case_metric(e_a, "complaint_rate", t0, cid_a) == before_a
+    assert _read_case_metric(e_a, "complaint_rate", t0.astimezone(TAIPEI), cid_a) == before_a
+    _reverse_m13_state(e_a.repo)
+    assert _read_case_metric(e_a, "complaint_rate", t0, cid_a) == before_a
+    assert _read_case_metric(e_a, "complaint_rate", t1, cid_a) == after_a
+
+    # Path B: continuity op (return_service_case) + multi-step reclassification (billing -> complaint -> billing)
+    e_b = _make_m13_annual_env()
+    bt0 = e_b.NOW
+    cid_b = create_case(e_b.s, e_b.agent, "dev27-cat-b", category="billing").data["id"]
+    e_b.clock.advance(60)
+    bt1 = e_b.clock()
+    ret = e_b.s.return_service_case(
+        e_b.sup_actor, cid_b, {"reason_code": "need_detail", "note": "補查帳務"},
+        expected_version=1, idempotency_key="dev27-return-b1",
+    ).data
+    assert ret["version"] == 2 and ret["category"] == "billing" and ret["state"] == "triaged"
+
+    e_b.clock.advance(60)
+    bt2 = e_b.clock()
+    up = e_b.s.save_case_progress(
+        e_b.agent, cid_b,
+        {"note": "轉客訴審查", "next_step": "獨立處理", "category": "complaint"},
+        expected_version=2, idempotency_key="dev27-reclass-b2",
+    ).data
+    assert up["version"] == 3 and up["category"] == "complaint"
+
+    e_b.clock.advance(60)
+    bt3_esc = e_b.clock()
+    from tests.modules.service_cases.conftest import CONTEXT_EVIDENCE
+    esc = e_b.s.escalate_service_case(
+        e_b.agent, cid_b,
+        {
+            "target_queue": "service_supervisor", "reason_code": "complaint_review",
+            "due_at": e_b.wire_time(bt3_esc + timedelta(days=1)),
+            "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+        },
+        expected_version=3, idempotency_key="dev27-escalate-b3",
+    ).data
+    assert esc["version"] == 4 and esc["state"] == "waiting_internal"
+
+    e_b.clock.advance(60)
+    bt3 = e_b.clock()
+    asg = e_b.s.assign_service_case(
+        e_b.sup_actor, cid_b, {"assignee_id": e_b.sup_actor.actor_id, "reason_code": "complaint_owner"},
+        expected_version=4, idempotency_key="dev27-assign-b4",
+    ).data
+    assert asg["version"] == 5 and asg["state"] == "assigned"
+
+    e_b.clock.advance(60)
+    bt4 = e_b.clock()
+    back = e_b.s.save_case_progress(
+        e_b.sup_actor, cid_b,
+        {"note": "確認仍屬帳務問題", "next_step": "退回帳務處理", "category": "billing"},
+        expected_version=5, idempotency_key="dev27-reclass-b5",
+    ).data
+    assert back["version"] == 6 and back["category"] == "billing"
+
+    b_expected = [
+        (bt0, "0", "billing", "new", "1"),
+        (bt1, "0", "billing", "triaged", "2"),
+        (bt2, "1", "complaint", "triaged", "3"),
+        (bt3_esc, "1", "complaint", "waiting_internal", "4"),
+        (bt3, "1", "complaint", "assigned", "5"),
+        (bt4, "0", "billing", "triaged", "6"),
+    ]
+    for at, num, cat, st, ver in b_expected:
+        for query_at in (at, at.astimezone(TAIPEI)):
+            ov, got_cat, got_st, got_ver = _read_case_metric(e_b, "complaint_rate", query_at, cid_b)
+            assert (ov["numerator"], ov["denominator"], got_cat, got_st, got_ver) == (num, "2", cat, st, ver)
+    _reverse_m13_state(e_b.repo)
+    for at, num, cat, st, ver in b_expected:
+        ov, got_cat, got_st, got_ver = _read_case_metric(e_b, "complaint_rate", at, cid_b)
+        assert (ov["numerator"], ov["denominator"], got_cat, got_st, got_ver) == (num, "2", cat, st, ver)
+
+    # Path C: resolve -> reopen -> official save_case_progress(complaint) keeps both complaint_rate and FCR intact
+    e_c = _make_m13_annual_env()
+    ct0 = e_c.NOW
+    cid_c = create_case(e_c.s, e_c.agent, "dev27-cat-c", category="billing").data["id"]
+    ver_c = log_outbound_notice(e_c.m13, e_c.agent, cid_c, 1, "dev27-c-notice")
+    e_c.s.resolve_service_case(e_c.agent, cid_c, {
+        "resolution_code": "fixed", "resolution_summary": "合成帳務說明",
+        "customer_notice_evidence_id": NOTICE_EVIDENCE,
+    }, expected_version=ver_c, idempotency_key="dev27-c-resolve")
+    c_before = _read_case_metric(e_c, "complaint_rate", ct0, cid_c)
+    f_before = _read_case_metric(e_c, "first_contact_resolution_rate", ct0, cid_c)
+    assert (c_before[0]["numerator"], c_before[1], c_before[3]) == ("0", "billing", "3")
+    assert (f_before[0]["numerator"], f_before[1], f_before[3]) == ("1", "billing", "3")
+
+    e_c.clock.advance(60)
+    e_c.s.reopen_service_case(e_c.agent, cid_c, {"reason_code": "same_problem"}, expected_version=3, idempotency_key="dev27-c-reopen")
+    e_c.clock.advance(60)
+    ct_re = e_c.clock()
+    e_c.s.save_case_progress(
+        e_c.agent, cid_c,
+        {"note": "合成客戶不服", "next_step": "轉獨立處理", "category": "complaint"},
+        expected_version=4, idempotency_key="dev27-c-reclass",
+    )
+    assert _read_case_metric(e_c, "complaint_rate", ct_re, cid_c)[0]["numerator"] == "1"
+    assert _read_case_metric(e_c, "complaint_rate", ct0, cid_c) == c_before
+    assert _read_case_metric(e_c, "first_contact_resolution_rate", ct0, cid_c) == f_before

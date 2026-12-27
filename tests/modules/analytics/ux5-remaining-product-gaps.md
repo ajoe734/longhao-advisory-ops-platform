@@ -426,3 +426,68 @@ CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內�
 3. 具名治理決議：S05 `minimum_sample` 範圍（G1）、原價續約基準（G6c）、AI／資料／人工成本分類（G8）、留存母體與天數（G12d）、正式經濟政策狀態（G13b）。
 4. 同版完整 hosted CI、PostgreSQL 持久化與並行版本競爭、Windows Edge 1440×900 實機瀏覽器驗收。
 5. 母卡兩項 `required_acceptance`：`operational_acceptance_sha` 與 `ux_v5_acceptance_report`。
+
+## 5. UX5-KPI-DEV-27｜分析模組與 CRM、M13 合併後歷史快照及測試接合修復證據
+
+原母卡：[UX5-KPI](../../../project/ux-v5-workpackets/UX5-KPI.md)（本子卡保留原母卡外部交付、上游依賴、共享整合、Windows Edge 及兩項 `required_acceptance`：`operational_acceptance_sha`、`ux_v5_acceptance_report`，不代行外部操作或母卡驗收登錄）。
+
+| 項目 | 值 |
+| --- | --- |
+| 分支／目標 | `antigravity/ux5-kpi-dev-27` → `dev` |
+| 基準 `origin/dev` SHA | `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` |
+| 候選 SHA 綁定 | 完整候選 commit SHA 見本 PR head SHA 與 `ai-status.sh handoff` 紀錄（不在受追蹤檔案內寫入循環／過期自身 SHA） |
+| 審查角色 | `Codex2`（獨立審查，第一輪列完所有問題與同類反例） |
+| 寫入邊界 | 僅修改核准 `write_scopes` 3 檔：`apps/api/src/modules/analytics/module_facts.py`、`tests/modules/analytics/test_ux5_remaining_product_gaps.py`、`tests/modules/analytics/ux5-remaining-product-gaps.md`；**未修改** CRM／M13 產品程式、必填驗證、共用契約、`apps/admin`、`http.py` 或任何鎖定測試（亦未 stage 未追蹤之 `apps/admin/node_modules`） |
+| `.artifacts/ux5-integration-1227-24/` 比對 | `category/changes.patch` 已透過 PR #632（`0fdd0d1f`）合併於現行 `dev`，故**未重套**；`cutoff/changes.patch` 經比對現行 `dev` 後，改以既有 `_m13_case_at_cutoff` 搭配新增 `_m13_case_version_at_cutoff` 還原案件開立版本，無法完整證明時列為缺口 `CASE_VERSION_GAP`（不猜測、不使用截止後版本） |
+
+### 5.1 §0.7 修復與驗證證據表
+
+執行環境：Linux VM、Python `3.12.3`（`/usr/bin/python3`）、記憶體儲存與合成 ports。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版（`b922c77e`）重現 → 修正版結果 | 命令、退出碼與實際結果 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **1. CRM `record_outcome` 測試接合** | `apps/api/src/modules/crm/ux_sources.py:412,431-465`（`interested` 必填 `contacted_at`、`channel`、`need_summary`；`deferred` 必填晚於 M10 時鐘之 `next_step_due_at`）；修改 `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1394-1414` | 舊版 `b922c77e` 重現：第 1396 行首筆 `POST` 回 `422 validation_failed`（`field: contacted_at`, `detail: "only a real contact counts, with its time and channel"`）。修正版：補齊 `interested` 必填 `contacted_at=iso(t_int)`、`channel="phone"`、`need_summary`，及 `deferred` 必填 `next_step_due_at=iso(t_def + timedelta(days=7))`；完整保留 `09:05 uncontacted`、`09:15 interested`、`09:25 deferred`、`09:35 declined` 及反轉 `state.idempotency` 順序全部斷言。 | 舊版：`PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering` → **exit 1**（`1 failed, 1 warning in 12.31s`）；修正版同命令 → **exit 0**（`1 passed, 1 warning in 7.84s`） | 記憶體儲存與合成 M10；PG 持久化未驗 |
+| **2. `_service_cost` 履約工時更正與案件版本歷史快照** | 對照 `apps/api/src/modules/service_cases/costs.py:308-310`；修改 `apps/api/src/modules/analytics/module_facts.py`：`CASE_VERSION_GAP`、`_m13_case_version_at_cutoff`、`ModuleFacts.metric`、`ModuleFacts._service_cost`；新增測試 `test_ux5_kpi_dev27_service_cost_fulfillment_corrections_and_case_version_cutoff` | 舊版 `b922c77e` 重現：新測試於 `t0` 失敗 `AssertionError: assert '4' == '1'`（案件列直接取最新 `case.version`，且未依 `corrects_id` 排除截止前已被更正的履約紀錄）。修正版：僅篩選 `item.recorded_at <= period.as_of` 且同租戶案件之履約紀錄，依 `(item.case_id, item.corrects_id)` 排除已被取代者；案件列透過 `_m13_case_version_at_cutoff`（呼叫既有 `_m13_case_at_cutoff` 並完整核對 `[created_at, updated_at]` 版次與無版次 store 數量）還原當時版本，無法證明時排除該案件列並回報 `CASE_VERSION_GAP`。以正式 `record_service_fulfillment` + `correct_fulfillment_time` 連續更正兩次（`18 -> 15 -> 14`），驗證 `t0`、`t1-1us`、`t1`、`t2-1us`、`t2`、`t3-1us`、`t3`（UTC 與 `Asia/Taipei`）、原始紀錄保留可追溯、`get_service_costs` 只計最新、store 反序不變、跨案／跨租戶隔離、缺證 `CASE_VERSION_GAP` 及金額維持未知（`state="unavailable"`, `value=None`, 保留 `MISSING["service_cost_per_customer"]`）。 | 舊版紅測：`PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_ux5_kpi_dev27_service_cost_fulfillment_corrections_and_case_version_cutoff` → **exit 1**（`assert '4' == '1'`, `1 failed, 1 warning in 3.46s`）；修正版同命令 → **exit 0**（`1 passed, 1 warning in 3.09s`） | 記憶體儲存與合成 M13；無 M14 核定成本清冊，金額維持未知；PG 與 hosted CI 未驗 |
+| **3. 正式 `save_case_progress` 改類與連續性命令歷史快照** | `apps/api/src/modules/analytics/module_facts.py:M13_RECEIPT_CASE_OPS`（補入 `"return_service_case"`、`"link_original_case"`、`"request_case_research"`，並**刻意維持 `"save_case_progress"` 於集合外**以保留缺收據時使分類失效之防護）；新增無條件 live 測試 `test_ux5_kpi_dev27_save_case_progress_reclassification_and_continuity_ops`（Path A 直接改類、Path B `return_service_case` + 多步改類 `billing -> complaint -> billing` + `escalate`/`assign`、Path C 結案→重開→正式 `save_case_progress` 改類並檢核客訴率與 FCR） | 舊版 `b922c77e` 重現：新測試 Path B `t1`（`return_service_case` 後）失敗 `AssertionError: assert (None, None, None, None, '2') == ('0', '2', 'billing', 'triaged', '2')`。修正版：Path A、B、C 全數通過，UTC/`Asia/Taipei` 與 store 反序下截止前分類與狀態完全不變；既有 `test_g12a_g12b_historical_case_category_reclassification_and_missing_proof` 亦保持通過。 | 舊版紅測：`PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/analytics/test_ux5_remaining_product_gaps.py -k "test_ux5_kpi_dev27_"` → **exit 1**（Path B 失敗於 `assert (None, None, None, None, '2') == ('0', '2', 'billing', 'triaged', '2')`）；修正版窄範圍 4 項 → **exit 0**（Path A/B/C、Item 1 與 `g12a_g12b` 全過；Item 2 修正 tuple 解包後單跑 **exit 0**, `1 passed`） | 記憶體儲存與合成 M13；PG 與 hosted CI 未驗 |
+| **4. 完整分析與 QA 回歸套件** | `tests/modules/analytics` 與 `qa/test_ux_v4_analytics.py` | 無退步、零失敗、零略過、零新增 xfail（維持既有 13 項 `test_ux5_analytics_subflow_behavior.py` 預期 xfail） | `PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/analytics qa/test_ux_v4_analytics.py` → **exit 0**（`404 passed, 13 xfailed, 1 warning in 801.29s (0:13:21)`） | hosted CI 待 push 後執行；PG、Windows Edge 1440×900 與母卡 `UX5-KPI` 外部驗收未驗 |
+| **5. 文件、契約與產生器一致性** | `git diff --check`、`scripts/validate_docs.py`、`scripts/validate_contracts.py`、`scripts/check_contract_generator_parity.py` | 通過 | 串接執行 → **exit 0**（`321` ops / `634` schemas / `76` event contracts / `584` positive / `597` negative；parity PASS） | 未修改任何共用契約 |
+
+### 5.2 全庫 `record_outcome` 測試呼叫盤點
+
+以 `rg -n "record_outcome" tests/ qa/ apps/admin/tests/` 搜尋全庫測試並逐一核對 `crm/ux_sources.py:412,431-465` 必填欄位規則：
+
+| 檔案與行號 | 情境／`outcome` | 核對結果 | 處置 |
+| --- | --- | --- | --- |
+| `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1396` | 正例 `interested` | 原缺 `contacted_at`、`channel`、`need_summary`（回 422） | **已於本 PR 補齊並轉綠** |
+| `tests/modules/analytics/test_ux5_remaining_product_gaps.py:1404` | 正例 `deferred` | 原缺晚於時鐘之 `next_step_due_at`（回 422） | **已於本 PR 補齊並轉綠** |
+| `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py:425` | 正例 `unreachable` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
+| `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py:959` | 正例 `interested` | 含 `need_summary`、`next_step`、`contacted_at`、`channel` | OK，不改 |
+| `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py:1020` | 正例 `unreachable` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
+| `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py:1037-1039` | 負例 `contacted`（刻意驗缺 `contacted_at` 回 422） | 預期 422 並斷言 `field_errors == ["contacted_at"]` | 刻意負例，不改 |
+| `tests/modules/analytics/test_ux5_analytics_subflow_behavior.py:1045` | 正例 `contacted` | 含 `contacted_at`、`channel`、`next_step` | OK，不改 |
+| `qa/test_ux_v4_crm.py:61` | 正例 `interested` | 含 `need_summary`、`contacted_at`、`channel`、`next_step` | OK，不改 |
+| `qa/test_ux_v4_crm.py:299` | 正例 `applying` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
+| `qa/test_ux_v5_opportunity.py:110-122` | 403/412/428/200/409 `interested` | 共用 `interested` dict 含 `need_summary`、`contacted_at`、`channel`、`next_step` | OK，不改 |
+| `qa/test_ux_v5_opportunity.py:315` | 正例 `contacted` | 含 `contacted_at`、`channel`、`next_step` | OK，不改 |
+| `qa/test_ux_v5_opportunity.py:411` | 負例 `contacted`（刻意驗錯型別 `channel=["phone"]` 回 422） | 預期 422 並斷言 `field == "channel"` | 刻意負例，不改 |
+| `qa/test_ux_v5_opportunity.py:740` | 負例 `contacted`（409 阻擋） | 含 `contacted_at`、`channel`、`next_step` | OK，不改 |
+| `tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py:290-295` | 409/200 `waitlisted` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
+| `tests/modules/crm/test_ux5_opportunity_flows.py:115-119` | helper `contact` | 預設補齊 `next_step`、`contacted_at`、`channel` 與 `interested` 之 `need_summary` | OK，不改 |
+| `tests/modules/crm/test_ux5_opportunity_flows.py:314-323` | 負例驗證矩陣（刻意驗 422 `ValidationError`） | 涵蓋缺 `need_summary`、缺／過去 `next_step_due_at`、未來 `contacted_at`、錯 channel/outcome | 刻意負例，不改 |
+| `tests/modules/crm/test_ux5_opportunity_flows.py:325-330` | 正例 `deferred` | 含未來 `next_step_due_at` | OK，不改 |
+| `tests/modules/crm/test_ux5_opportunity_flows.py:496,501` | 409/200 `waitlisted` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
+| `tests/modules/crm/test_ux5_opportunity_flows.py:597,803,1146,1206` | 負例衝突／排除拒絕 | 在 `_record_contact` 欄位檢查前由排除規則拒絕（`contract_dates_conflict`/`already_renewed`/外聯排除/`payment_result_unknown`） | 刻意負例，不改 |
+| `tests/modules/crm/test_ux5_opportunity_flows.py:1084` | 負例 `contacted`（刻意驗錯型別 `channel` 回 422） | 預期 422 `ValidationError` | 刻意負例，不改 |
+| `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py:253` | 正例 `interested` | 含 `need_summary`、`next_step`、`contacted_at`、`channel` | OK，不改 |
+| `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py:399-405,417` | 負例 403/412/409 `interested` | 權限／版本／終態拒絕先於 `_record_contact` 檢查 | 刻意負例，不改 |
+| `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py:408-409` | 負例 `deferred`（刻意驗缺 `next_step_due_at` 回 422） | 預期 422 `validation_failed` | 刻意負例，不改 |
+| `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py:411` | 正例 `deferred` | 含未來 `next_step_due_at` | OK，不改 |
+| `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py:486` | 正例 `unreachable` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
+| `apps/admin/tests/source-opportunity.test.mjs:446` | 正例 `unreachable` | 必填 `outcome`、`next_step` 齊全 | OK，不改 |
+
+**範圍外文字記載回報**（未修改，僅回報檔名與行號）：
+- `tests/modules/ownership_pool/ux5-attribution-subflow-behavior.md:292`：文件中的範例 JSON 仍使用舊欄位名稱 `"next_contact_at"`（現行 CRM API 契約欄位為 `"next_step_due_at"`）。
+
+### 5.3 下游阻塞解除提示
+
+本 PR 合併至 `dev` 後，可供解除 `UX5-LEDGER`（#665）、`UX5-MEMBER-DEV-13`（#668）、`UX5-SERVICE`（#673）、`DEV-FIX-3B722C232DAB7D9C`（#677）、`UX5-ATTRIBUTION-DEV-16`（#678）與 `UX5-UAT-DEV-25`（另見原卡 `UX5-REFUND-DEV-5`）之分析主線 CI 阻塞；母卡 `UX5-KPI` 仍保留上述 §4 之外部來源、共享整合、治理核定、PG／實機瀏覽器及 `required_acceptance`。
