@@ -14530,7 +14530,7 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..f82b1fdebcf81f76f4773cee378323d7
      {canApprove && <button onClick={onStartDecision}>開始核定</button>}
    </div>;
 diff --git a/apps/admin/src/features/commissions/PolicyPanel.tsx b/apps/admin/src/features/commissions/PolicyPanel.tsx
-index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..f5baa104ec125fa900ee51122802e7dd79d9a1ae 100644
+index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..7bc9d3275773b469daf9cce32f427591adfe26ad 100644
 --- a/apps/admin/src/features/commissions/PolicyPanel.tsx
 +++ b/apps/admin/src/features/commissions/PolicyPanel.tsx
 @@ -1,7 +1,8 @@
@@ -14543,7 +14543,7 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..f5baa104ec125fa900ee51122802e7dd
 
  const ALLOCATION_OPTIONS = ["unresolved", "marketing_decay_only", "whole_pool_decay"] as const;
  const AGE_ANCHOR_OPTIONS = ["unresolved", "first_paid_effective_start"] as const;
-@@ -39,29 +40,83 @@ const emptyDraft: DraftForm = {
+@@ -39,29 +40,87 @@ const emptyDraft: DraftForm = {
    notes: "",
  };
 
@@ -14567,31 +14567,35 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..f5baa104ec125fa900ee51122802e7dd
 +  const busy = policyState.kind === "loading";
 +  const canApprove = currentPolicy?.state === "proposed" && !currentPolicy.unresolved_parameters.length &&
 +    impact?.policy_id === currentPolicy.id && (!impact.retroactive || impact.retroactive_rule_confirmed);
-
--  const currentPolicy = policyState.kind === "ready" || policyState.kind === "conflict" || policyState.kind === "stale" ? policyState.value : null;
++
 +  function begin() {
 +    setImpact(undefined);
 +    setApproval(false);
 +    setPolicyState({kind:"loading"});
 +  }
 +
++  async function loadImpact(value: CommissionPolicy) {
++    if (value.unresolved_parameters.length || !["draft", "proposed"].includes(value.state)) return;
++    const cost = await api.impact(value.id);
++    if (cost.policy_id !== value.id) throw new Error("Impact mismatch");
++    setImpact(cost);
++  }
++
 +  async function read(input: string) {
 +    if (busy) return;
++    const id = input.trim().toLowerCase();
++    const previous = "value" in policyState && policyState.value?.id === id ? policyState.value : undefined;
 +    begin();
 +    try {
-+      const id = input.trim().toLowerCase();
 +      setQuery(id);
 +      const {value, etag} = await api.policy(id);
 +      if (value.id !== id || etag !== '"' + value.version + '"') throw new Error("Policy mismatch");
-+      if (!value.unresolved_parameters.length && ["draft","proposed"].includes(value.state)) {
-+        const cost = await api.impact(id);
-+        if (cost.policy_id !== id) throw new Error("Impact mismatch");
-+        setImpact(cost);
-+      }
++      await loadImpact(value);
 +      setPolicyState({kind:"ready",value});
-+    } catch (error) { setPolicyState(failedState(error)); }
++    } catch (error) { setPolicyState(failedState(error, previous)); }
 +  }
-+
+
+-  const currentPolicy = policyState.kind === "ready" || policyState.kind === "conflict" || policyState.kind === "stale" ? policyState.value : null;
 +  async function decide(event: FormEvent<HTMLFormElement>, submit: boolean) {
 +    event.preventDefault();
 +    if (!currentPolicy || busy) return;
@@ -14618,7 +14622,7 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..f5baa104ec125fa900ee51122802e7dd
 +      if (value.id !== id || value.version !== version + 1 || value.tenant_id !== currentPolicy.tenant_id ||
 +          value.policy_sha256 !== policy_sha256) throw new Error("Policy mismatch");
 +      setPolicyState({kind:"ready",value});
-+    } catch (error) { setPolicyState(failedState(error)); }
++    } catch (error) { setPolicyState(failedState(error, currentPolicy)); }
 +  }
 
 -  async function submitDraft(event: FormEvent) {
@@ -14640,17 +14644,18 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..f5baa104ec125fa900ee51122802e7dd
            effective_from: draft.effectiveFrom ? new Date(draft.effectiveFrom).toISOString() : "",
            base_pool_rate: draft.basePoolRate || null,
            marketing_year_1: "1.0",
-@@ -81,37 +136,13 @@ export function PolicyPanel({ api }: { api: M12Api }) {
+@@ -81,34 +140,11 @@ export function PolicyPanel({ api }: { api: M12Api }) {
          },
          newIdempotencyKey(),
        );
 +      setQuery(result.value.id);
++      await loadImpact(result.value);
        setPolicyState({ kind: "ready", value: result.value, message: result.replayed ? "此提案先前已建立（重送被去重）。" : "草案已建立，尚未核准。" });
      } catch (error) {
-       setPolicyState(failedState(error, currentPolicy ?? undefined));
-     }
-   }
-
+-      setPolicyState(failedState(error, currentPolicy ?? undefined));
+-    }
+-  }
+-
 -  async function submitApproval(event: FormEvent) {
 -    event.preventDefault();
 -    if (!currentPolicy || !approval) return;
@@ -14673,13 +14678,11 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..f5baa104ec125fa900ee51122802e7dd
 -      setApproval(null);
 -    } catch (error) {
 -      setPolicyState(failedState(error, currentPolicy));
--    }
--  }
--
-   return (
-     <section aria-labelledby="m12-policy-title" className="m12-panel">
-       <h2 id="m12-policy-title">政策版本</h2>
-@@ -129,22 +160,44 @@ export function PolicyPanel({ api }: { api: M12Api }) {
++      setPolicyState(failedState<CommissionPolicy>(error));
+     }
+   }
+
+@@ -129,22 +165,44 @@ export function PolicyPanel({ api }: { api: M12Api }) {
          <label>rounding_mode<select value={draft.roundingMode} onChange={e => setDraft({ ...draft, roundingMode: e.target.value })}>{ROUNDING_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}</select></label>
          <label>rounding_scale<input required type="number" min={0} max={6} value={draft.roundingScale} onChange={e => setDraft({ ...draft, roundingScale: e.target.value })} /></label>
          <label>備註<input value={draft.notes} onChange={e => setDraft({ ...draft, notes: e.target.value })} /></label>
@@ -14739,7 +14742,7 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..f5baa104ec125fa900ee51122802e7dd
      </section>
    );
  }
-@@ -161,6 +214,10 @@ function PolicyResult({ state, onStartApproval, canApprove }: { state: ViewState
+@@ -161,6 +219,10 @@ function PolicyResult({ state, onStartApproval, canApprove }: { state: ViewState
      {state.kind === "conflict" && <p role="alert">版本衝突（目前版本 {state.currentVersion}），請重新讀取後再核定。</p>}
      <dl className="m12-dl">
        <div><dt>id</dt><dd>{policy.id}</dd></div>
@@ -14852,10 +14855,10 @@ index 14af0926b1e1b0aaf69817efafc26e37cf633b9e..fb229b8e4d90e1fdb4c1648532ca704f
    </td>;
  }
 diff --git a/apps/admin/src/features/commissions/RunPanel.tsx b/apps/admin/src/features/commissions/RunPanel.tsx
-index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d60643c94 100644
+index b5de33cc6df5b2ae58e05be78d69778cbc42d528..37c18d47aab973650c59d555d8422acd08d7f0bb 100644
 --- a/apps/admin/src/features/commissions/RunPanel.tsx
 +++ b/apps/admin/src/features/commissions/RunPanel.tsx
-@@ -1,68 +1,126 @@
+@@ -1,68 +1,132 @@
 -import React, { FormEvent, useState } from "react";
 -import type { M12Api } from "./api";
 +import { BatchBrowser } from "./BatchBrowser";
@@ -14894,19 +14897,24 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d
 +  async function sendBack(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
 +    const data = new FormData(event.currentTarget);
++    const current = ++generation.current;
 +    setReturnMessage("處理中");
 +    try {
 +      const result = await api.returnAttribution({
 +        recognition_id:data.get("recognition"), reason_code:data.get("reason"), evidence_asset_id:data.get("evidence")
 +      },newIdempotencyKey());
++      if (current !== generation.current) return;
 +      startRequest();
 +      setRunState({kind:"empty",message:"已退回歸屬，請重新查詢批次。"});
 +      setReturnMessage("退回收據 " + result.value.id);
-+    } catch { setReturnMessage("未能確認退回結果，請先查原批次。"); }
++    } catch {
++      if (current === generation.current) setReturnMessage("未能確認退回結果，請先查原批次。");
++    }
 +  }
 
 -  const currentRun = runState.kind === "ready" || runState.kind === "conflict" || runState.kind === "stale" ? runState.value : undefined;
 +  function startRequest() {
++    setReturnMessage("");
 +    setDecisionForm(null);
 +    setRunState({ kind: "loading" });
 +    return ++generation.current;
@@ -14968,6 +14976,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d
 +    if (!currentRun || !canDecide || !decisionForm || decisionForm.runId !== currentRun.id ||
 +        decisionForm.version !== currentRun.version || (blocked && decisionForm.decision !== "reject")) return;
 +    const current = ++generation.current;
++    setReturnMessage("");
 +    const approving = decisionForm.decision === "approve";
 +    setDecisionForm(null);
      setRunState({ kind: "processing", value: currentRun, receiptId: currentRun.id });
@@ -15000,7 +15009,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d
        setRunState(failedState(error, currentRun));
      }
    }
-@@ -70,23 +128,52 @@ export function RunPanel({ api, onRunApproved }: { api: M12Api; onRunApproved?:
+@@ -70,23 +134,52 @@ export function RunPanel({ api, onRunApproved }: { api: M12Api; onRunApproved?:
    return (
      <section aria-labelledby="m12-run-title" className="m12-panel">
        <h2 id="m12-run-title">月結批次（僅核准政策與已結算財務基礎可入正式台帳）</h2>
@@ -15031,7 +15040,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d
 +        <label>爭議認列編號<input required name="recognition"/></label>
 +        <label>爭議證據<input required name="evidence"/></label>
 +        <label>理由代碼<input required name="reason"/></label>
-+        <button disabled={returnMessage==="處理中"}>退回歸屬</button>
++        <button disabled={returnMessage==="處理中" || runState.kind==="loading" || runState.kind==="processing"}>退回歸屬</button>
 +        <output>{returnMessage}</output>
 +      </form>
 +      {currentRun?.state === "approved" && <button type="button" onClick={() => onRunApproved?.(currentRun.id)}>帶入已核准批次</button>}
@@ -15057,7 +15066,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d
            <label>理由代碼<input required value={decisionForm.reasonCode} onChange={e => setDecisionForm({ ...decisionForm, reasonCode: e.target.value })} /></label>
            <button type="submit">送出</button>
            <button type="button" onClick={() => setDecisionForm(null)}>取消</button>
-@@ -97,7 +184,7 @@ export function RunPanel({ api, onRunApproved }: { api: M12Api; onRunApproved?:
+@@ -97,7 +190,7 @@ export function RunPanel({ api, onRunApproved }: { api: M12Api; onRunApproved?:
  }
 
  function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
@@ -15066,7 +15075,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d
    onRefresh: (runId: string) => void;
    canApprove: boolean;
    onStartDecision: () => void;
-@@ -106,18 +193,25 @@ function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
+@@ -106,18 +199,25 @@ function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
    if (state.kind === "empty") return <p>{state.message}</p>;
    if (state.kind === "denied") return <p role="alert">沒有權限。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
    if (state.kind === "error") return <p role="alert">失敗：{state.problem.code}（{state.problem.correlation_id}）</p>;
@@ -15097,7 +15106,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d
        <div><dt>state</dt><dd>{run.state}</dd></div>
        <div><dt>basis_total</dt><dd>{run.basis_total.amount} {run.basis_total.currency}</dd></div>
        <div><dt>marketing_total</dt><dd>{run.marketing_total.amount}</dd></div>
-@@ -127,6 +221,6 @@ function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
+@@ -127,6 +227,6 @@ function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
        <div><dt>prepared_by</dt><dd>{run.prepared_by}</dd></div>
      </dl>
      <button onClick={() => onRefresh(run.id)}>重新查詢批次</button>
@@ -15251,7 +15260,7 @@ index ea67aeab31338f15e160003b5fe403250eaa566a..9fa09efa54d7d4cf7bd6c28bd9d82062
 +  result:CommissionPreview | PolicyComparison;
 +}
 diff --git a/apps/admin/src/features/commissions/viewState.ts b/apps/admin/src/features/commissions/viewState.ts
-index 95f267eb19bea16bc8fba9f7a775e6fdc78c2dc5..3c1e515a8927a2899275da50a57bb06444f3b705 100644
+index 95f267eb19bea16bc8fba9f7a775e6fdc78c2dc5..8cf01de45f88cd72048459c5fe3f5676b73b2652 100644
 --- a/apps/admin/src/features/commissions/viewState.ts
 +++ b/apps/admin/src/features/commissions/viewState.ts
 @@ -50,7 +50,7 @@ export function matchesComparison(request: ComparisonRequest, result: PolicyComp
@@ -15263,6 +15272,16 @@ index 95f267eb19bea16bc8fba9f7a775e6fdc78c2dc5..3c1e515a8927a2899275da50a57bb064
        (side.effective_until === null || Number.isFinite(Date.parse(side.effective_until))) &&
        Array.isArray(side.unapproved_assumptions) && side.unapproved_assumptions.every(v => typeof v === "string") &&
        validMoney(side.control_total) && side.lines.length === snapshot.rows.length &&
+@@ -64,7 +64,8 @@ export function matchesComparison(request: ComparisonRequest, result: PolicyComp
+           Number.isFinite(Date.parse(row.occurred_at)) && Date.parse(row.occurred_at) <= Date.parse(request.revenue_cutoff_at) &&
+           positive(row.customer_year) && typeof row.continuous_auto_renew === "boolean" &&
+           ref(row.current_owner_id) && ref(row.marketing_attribution_id) && ref(row.conversion_id) && ref(row.salesperson_id) &&
+-          (row.conversion_id ? typeof row.conversion_approved === "boolean" && row.salesperson_id !== null :
++          (row.conversion_id ? typeof row.conversion_approved === "boolean" &&
++            (row.conversion_approved ? row.salesperson_id !== null : row.salesperson_id === null) :
+             row.conversion_approved === null && row.salesperson_id === null) &&
+           line.conversion_id === row.conversion_id && line.salesperson_id === row.salesperson_id &&
+           line.marketing_attribution_id === row.marketing_attribution_id &&
 diff --git a/apps/api/src/longhao_platform/synthetic_projections.py b/apps/api/src/longhao_platform/synthetic_projections.py
 index f22359935eb6b4f67232053633948aea6a72b676..e1bc3b4720b2074928d6be649283da66e687297d 100644
 --- a/apps/api/src/longhao_platform/synthetic_projections.py
@@ -16472,7 +16491,7 @@ index b8c78424b7df0004d367ab51d6c6034976d7f677..54f595d0e5acb3112f133566ad5aae22
      run_keys: dict[tuple[str, str], str] = field(default_factory=dict)
      entries: dict[tuple[str, str], CommissionEntry] = field(default_factory=dict)
 diff --git a/apps/api/src/modules/commissions/service.py b/apps/api/src/modules/commissions/service.py
-index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100a8a97d67 100644
+index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..b4544e1a30d9f7eaa8c6fbab78db94c54658c68e 100644
 --- a/apps/api/src/modules/commissions/service.py
 +++ b/apps/api/src/modules/commissions/service.py
 @@ -10,7 +10,7 @@ matching the OpenAPI contract's "202 means persisted receipt only" rule.
@@ -17343,6 +17362,13 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
 +                for (tenant, _), entry in sorted(state.entries.items()):
 +                    if (tenant != tenant_id or entry.run_id != run_id or entry.beneficiary_type == "company"
 +                            or entry.recognition_id in run.holds or self._payable_entry_amount(state, entry) <= 0):
++                        continue
++                    if not blocking.isdisjoint(entry.calculation_snapshot["rule_trace_codes"]):
++                        raise ValidationError("the split uses an unconfirmed policy assumption", code="policy_not_approved")
++                    currencies.add(entry.currency)
++                    line = self._current_line(state, entry)
++                    if entry.id in reserved or (line is not None and line.claims_entry):
++                        claimed = True
                          continue
 -                    existing_line_id = state.payout_line_by_entry.get((context.tenant_id, entry.id))
 -                    if existing_line_id:
@@ -17350,13 +17376,6 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
 -                        existing_batch = state.payout_batches.get((context.tenant_id, existing_batch_id))
 -                        if existing_batch is not None and existing_batch.status != "reversed":
 -                            raise ConflictError("entry already belongs to an active payout batch", code="entry_already_batched")
-+                    if not blocking.isdisjoint(entry.calculation_snapshot["rule_trace_codes"]):
-+                        raise ValidationError("the split uses an unconfirmed policy assumption", code="policy_not_approved")
-+                    currencies.add(entry.currency)
-+                    line = self._current_line(state, entry)
-+                    if entry.id in reserved or (line is not None and line.claims_entry):
-+                        claimed = True
-+                        continue
 +                    chosen.append(entry.id)
 +                    if line is not None and line.accepted is False:
 +                        retried.add(line.batch_id)
@@ -17412,7 +17431,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
      def approve_commission_payout_batch(
          self,
          context: ActorContext,
-@@ -675,14 +1110,18 @@ class CommissionService:
+@@ -675,14 +1110,28 @@ class CommissionService:
              batch.version += 1
              batch.updated_at = now
              if body["decision"] == "approve":
@@ -17428,13 +17447,23 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
              else:
                  batch.status = "reversed"
 -            return self._payout_outcome(batch, context, 200)
++                # A checker return is not a payroll result. Restore each entry's
++                # prior rejected dispatch, retaining the released line for audit.
++                prior = {(row.batch_id, row.entry_id): row.id
++                         for (tenant, _), row in state.payout_lines.items()
++                         if tenant == batch.tenant_id and row.accepted is False and not row.released}
 +                for line, _entry in self._batch_lines(state, batch):
-+                    line.released = True  # never dispatched, so its entries are free again
++                    line.released = True
++                    key = (batch.tenant_id, line.entry_id)
++                    if line.retry_of_batch_id is None:
++                        state.payout_line_by_entry.pop(key, None)
++                    else:
++                        state.payout_line_by_entry[key] = prior[line.retry_of_batch_id, line.entry_id]
 +            return self._payout_outcome(state, batch, context, 200)
 
          request = {"batch_id": batch_id, **body}
          return self._run_command(context, "approve_commission_payout_batch", idempotency_key, request, correlation_id, mutate)
-@@ -692,79 +1131,133 @@ class CommissionService:
+@@ -692,79 +1141,141 @@ class CommissionService:
      ) -> ServiceResponse:
          self._authorize(context, {"payroll_adapter"})
          batch_id = require_uuid(batch_id, "batch_id")
@@ -17525,35 +17554,43 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
 +        self, context: ActorContext, batch_id: str, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
 +    ) -> ServiceResponse:
 +        """S15.4 查原發放: ask the provider about the original dispatch. This path cannot create or repeat a payment."""
-+        self._authorize(context, {"payroll_operator", "commission_approver"})
-+        batch_id = require_uuid(batch_id, "batch_id")
-+        self._body(body, {"external_batch_ref"}, {"external_batch_ref"})
-+        reference = str(body["external_batch_ref"])
 +        correlation_id = self._correlation(correlation_id)
++        try:
++            self._authorize(context, {"payroll_operator", "commission_approver"})
++            batch_id = require_uuid(batch_id, "batch_id")
++            self._body(body, {"external_batch_ref"}, {"external_batch_ref"})
++            reference = str(body["external_batch_ref"])
 +
-+        def original(state: StoreState) -> bool:
-+            batch = self._stored_batch(state, context.tenant_id, batch_id)
-+            if batch.payroll_export_ref is None:
-+                raise ConflictError("the provider has not returned a reference for this batch", code="payout_reference_missing")
-+            if batch.payroll_export_ref != reference:
-+                raise ConflictError("the reference belongs to another dispatch", code="payout_reference_mismatch")
-+            return batch.status == "reconciliation_required"
++            def original(state: StoreState) -> bool:
++                batch = self._stored_batch(state, context.tenant_id, batch_id)
++                if batch.payroll_export_ref is None:
++                    raise ConflictError("the provider has not returned a reference for this batch", code="payout_reference_missing")
++                if batch.payroll_export_ref != reference:
++                    raise ConflictError("the reference belongs to another dispatch", code="payout_reference_mismatch")
++                return batch.status == "reconciliation_required"
 +
-+        fact = None
-+        receipt_key = (context.tenant_id, context.actor_id, "lookup_commission_payout", idempotency_key)
-+        if (_KEY_RE.fullmatch(idempotency_key) and
-+                self.repository.read(lambda state: receipt_key not in state.idempotency and original(state))):  # a settled batch answers from its own receipt
-+            if self.payroll is None:
-+                raise DependencyUnavailableError("payroll status lookup is not connected", code="payroll_status_not_connected")
-+            fact = self.payroll.lookup(context.tenant_id, reference)
-+            if fact is not None:
-+                if fact.external_batch_ref != reference:
-+                    raise ConflictError("the provider answered for another dispatch", code="payout_reference_mismatch")
-+                self._check_payout_fact(context, fact)
++            fact = None
++            receipt_key = (context.tenant_id, context.actor_id, "lookup_commission_payout", idempotency_key)
++            if not _KEY_RE.fullmatch(idempotency_key):
++                raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
++            if self.repository.read(lambda state: receipt_key not in state.idempotency and original(state)):
++                if self.payroll is None:
++                    raise DependencyUnavailableError("payroll status lookup is not connected", code="payroll_status_not_connected")
++                fact = self.payroll.lookup(context.tenant_id, reference)
++                if fact is not None:
++                    if fact.external_batch_ref != reference:
++                        raise ConflictError("the provider answered for another dispatch", code="payout_reference_mismatch")
++                    self._check_payout_fact(context, fact)
++        except DomainError as exc:
++            self._audit_failure(context, "lookup_commission_payout", correlation_id, exc.code)
++            raise
 +
 +        def mutate(state: StoreState) -> _Outcome:
 +            original(state)
 +            batch = self._stored_batch(state, context.tenant_id, batch_id)
++            if fact is not None and fact.control_sha256 != batch.control_sha256:
++                raise ValidationError("control_sha256 does not match the assembled batch",
++                                      code="control_total_mismatch", field_name="control_sha256")
 +            if fact is not None and fact.status != "unknown":
 +                self._record_payout_fact(state, batch, fact, "lookup")
 +            elif batch.status == "reconciliation_required":
@@ -17632,7 +17669,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
      # ---- job entry points used by workers/tasks/commissions -----------------
 
      def run_calculation_job(self, tenant_id: str, run_id: str) -> str:
-@@ -774,16 +1267,20 @@ class CommissionService:
+@@ -774,16 +1285,20 @@ class CommissionService:
              run = state.runs.get((tenant_id, run_id))
              if run is None:
                  raise NotFoundError("commission run was not found")
@@ -17660,7 +17697,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
                  for beneficiary_type, amount_key, actor_key in (
                      ("marketing", "marketing_award", "marketing_attribution_id"),
                      ("sales", "sales_award", "salesperson_id"),
-@@ -799,8 +1296,8 @@ class CommissionService:
+@@ -799,8 +1314,8 @@ class CommissionService:
                          award_amount=Decimal(line[amount_key]["amount"]),
                          base_pool_amount=Decimal(line["base_pool"]["amount"]),
                          eligible_untaxed_amount=Decimal(line["basis"]["amount"]),
@@ -17671,7 +17708,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
                          age_coefficient=Decimal(line["marketing_age_coefficient"]),
                          calculation_snapshot=line,
                          conversion_id=line["conversion_id"],
-@@ -812,7 +1309,8 @@ class CommissionService:
+@@ -812,7 +1327,8 @@ class CommissionService:
              run.state = "calculated"
              run.completed_at = now
              run.updated_at = now
@@ -17681,7 +17718,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
              self._emit(
                  state,
                  event_type="commission.run_calculated",
-@@ -843,18 +1341,18 @@ class CommissionService:
+@@ -843,18 +1359,18 @@ class CommissionService:
                  return "already_assembled"
              lines: list[tuple[str, Decimal]] = []
              now = self._clock()
@@ -17708,7 +17745,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
                  state.payout_lines[(tenant_id, line.id)] = line
                  state.payout_line_by_entry[(tenant_id, entry.id)] = line.id
                  lines.append((entry.id, net_amount))
-@@ -863,80 +1361,117 @@ class CommissionService:
+@@ -863,80 +1379,117 @@ class CommissionService:
              batch.total_amount = total
              batch.line_count = len(lines)
              batch.control_sha256 = canonical_hash({"lines": [(eid, decimal_str(amount)) for eid, amount in lines], "total": decimal_str(total)})
@@ -17889,7 +17926,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
          def difference(field: str) -> dict[str, Any]:
              return money(sum(
                  Decimal(y[field]["amount"]) - Decimal(x[field]["amount"])
-@@ -944,42 +1479,65 @@ class CommissionService:
+@@ -944,42 +1497,65 @@ class CommissionService:
              ), currency)
 
          return {
@@ -17987,7 +18024,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
          policy_id = require_uuid(body["policy_id"], "policy_id")
          period_start = require_date(body["period_start"], "period_start")
          period_end = require_date(body["period_end"], "period_end")
-@@ -990,7 +1548,10 @@ class CommissionService:
+@@ -990,7 +1566,10 @@ class CommissionService:
          if not isinstance(recognition_ids, list) or len(recognition_ids) > 10000:
              raise ValidationError("recognition_ids must contain at most 10000 items", field_name="recognition_ids")
          recognition_ids = {require_uuid(value, "recognition_ids") for value in recognition_ids}
@@ -17999,7 +18036,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
 
      # ---- command transaction helpers ----------------------------------------
 
-@@ -1013,7 +1574,8 @@ class CommissionService:
+@@ -1013,7 +1592,8 @@ class CommissionService:
              if receipt:
                  if receipt.request_sha256 != fingerprint:
                      raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
@@ -18009,7 +18046,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
              outcome = mutate(state)
              self._audit(
                  state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
-@@ -1082,7 +1644,7 @@ class CommissionService:
+@@ -1082,7 +1662,7 @@ class CommissionService:
 
      def _validate_decision(self, body: dict[str, Any]) -> list[str]:
          self._body(body, {"decision", "reason_code", "note", "evidence_asset_ids"}, {"decision", "reason_code"})
@@ -18018,7 +18055,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
              raise ValidationError("decision is not supported", field_name="decision")
          reason_code = str(body["reason_code"])
          if not 1 <= len(reason_code) <= 80:
-@@ -1140,12 +1702,12 @@ class CommissionService:
+@@ -1140,12 +1720,12 @@ class CommissionService:
 
          ``basis``/``pool`` are only accumulated once per recognition line (via
          the marketing row) since all three beneficiary rows for a line carry
@@ -18034,7 +18071,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100
          for (tenant, _), entry in state.entries.items():
              if tenant != run.tenant_id or entry.run_id != run.id:
                  continue
-@@ -1154,97 +1716,167 @@ class CommissionService:
+@@ -1154,97 +1734,167 @@ class CommissionService:
                  totals["basis"] += entry.eligible_untaxed_amount
                  totals["pool"] += entry.base_pool_amount
              totals[entry.beneficiary_type] += entry.award_amount
@@ -18342,10 +18379,10 @@ index d8f5acb9d85ba56370821821f31014bbd2ac73fe..83e9a8d425d30ec02727315639fa57d7
  M14,approve_revenue_run,POST,/finance/revenue-runs/{run_id}/approval,finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 diff --git a/database/proposals/ux-v5/bonus/complete-flow.sql b/database/proposals/ux-v5/bonus/complete-flow.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..97c8f36e3862795eb81589692aaaa4970ff94d57
+index 0000000000000000000000000000000000000000..84ccd0bc4aa4ce3d7e48877f7d4be010b4e50afc
 --- /dev/null
 +++ b/database/proposals/ux-v5/bonus/complete-flow.sql
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,132 @@
 +-- Proposal only. Apply after 001_commissions.sql and commission-persistence.sql.
 +-- Reconcile historical claims before enabling writes. Never infer release from missing receipts.
 +BEGIN;
@@ -18442,6 +18479,38 @@ index 0000000000000000000000000000000000000000..97c8f36e3862795eb81589692aaaa497
 +     OR (to_jsonb(NEW) - ARRAY['accepted','released','version','updated_at'])
 +       IS DISTINCT FROM (to_jsonb(OLD) - ARRAY['accepted','released','version','updated_at']) THEN
 +    RAISE EXCEPTION 'immutable payout line or outcome' USING ERRCODE='23514';
++  END IF;
++  RETURN NEW;
++END $$;
++GRANT SELECT ON commission.flow_evidence, commission.recognition_claim TO longhao_audit;
++
++CREATE OR REPLACE FUNCTION commission.guard_policy_version_terms() RETURNS trigger LANGUAGE plpgsql AS $$
++DECLARE mutable_columns text[] := '{approval_status,approved_by,approved_at,base_pool_rate,effective_from}'::text[];
++BEGIN
++  IF OLD.approval_status='returned' AND NEW.approval_status IS DISTINCT FROM OLD.approval_status THEN
++    RAISE EXCEPTION 'returned policy requires a new version' USING ERRCODE='23514';
++  END IF;
++  IF OLD.approval_status <> 'draft' AND
++     (NEW.base_pool_rate IS DISTINCT FROM OLD.base_pool_rate OR NEW.effective_from IS DISTINCT FROM OLD.effective_from) THEN
++    RAISE EXCEPTION 'base_pool_rate/effective_from are immutable once the policy leaves draft' USING ERRCODE='23514';
++  END IF;
++  mutable_columns := mutable_columns || ARRAY['version','updated_at'];
++  IF (to_jsonb(NEW)-mutable_columns) IS DISTINCT FROM (to_jsonb(OLD)-mutable_columns) THEN
++    RAISE EXCEPTION 'immutable payload or calculation identity: commission.policy_version' USING ERRCODE='23514';
++  END IF;
++  RETURN NEW;
++END $$;
++
++CREATE OR REPLACE FUNCTION commission.guard_live_run() RETURNS trigger LANGUAGE plpgsql AS $$
++DECLARE p commission.policy_version%ROWTYPE;
++BEGIN
++  SELECT * INTO STRICT p FROM commission.policy_version WHERE tenant_id=NEW.tenant_id AND id=NEW.policy_version_id;
++  IF NEW.mode='live' AND (p.approval_status<>'approved' OR p.base_pool_rate IS NULL OR
++      p.decay_interaction='unresolved' OR p.tail_lineage_rule='unresolved' OR
++      p.age_anchor='unresolved' OR p.year3_assisted_marketing_rule='unresolved' OR
++      p.quality_hold_rule='unresolved' OR p.cohort_boundary_rule='unresolved' OR
++      p.clawback_rule='unresolved') THEN
++    RAISE EXCEPTION 'live commission requires ratified complete policy' USING ERRCODE='23514';
 +  END IF;
 +  RETURN NEW;
 +END $$;
@@ -19115,7 +19184,7 @@ index c99bbdc2d8b717af423b67fae559e705842d6c20..23308f04e24fe092936bab54f773a9ac
 
      def event_count(self):
 diff --git a/tests/modules/bonus/test_ux5_bonus_subflow_behavior.py b/tests/modules/bonus/test_ux5_bonus_subflow_behavior.py
-index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718dd4dd275e 100644
+index 9c9a1760f3905db9b543704da88ef9aae95df590..83dbc6401d1399060235f7f7468aa745b045c3f4 100644
 --- a/tests/modules/bonus/test_ux5_bonus_subflow_behavior.py
 +++ b/tests/modules/bonus/test_ux5_bonus_subflow_behavior.py
 @@ -6,9 +6,8 @@ mutated. All identities, revenue recognitions, conversions, policies, rates,
@@ -19179,7 +19248,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
          evidence = self.demo.asset(f"policy approval {policy['id']}")
          response = self.raw(
              "POST",
-@@ -883,10 +895,6 @@ def test_uc15_d_e03_missing_policy_rate_or_decay_mode_only_previews_and_full_pay
+@@ -883,11 +895,7 @@ def test_uc15_d_e03_missing_policy_rate_or_decay_mode_only_previews_and_full_pay
      assert env.m12_snapshot().payout_batches[(env.tenant_id, batch1["id"])].status == "reversed"
 
 
@@ -19187,10 +19256,12 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
 -    "G1",
 -    "acknowledge_commission_payout_batch rejects status='unknown' and M12 exposes no external payout lookup route or unknown state",
 -)
- def test_uc15_d_e02_gap_g1_unknown_payout_has_no_explicit_unknown_state_or_original_lookup_command(env: BonusPlatform):
+-def test_uc15_d_e02_gap_g1_unknown_payout_has_no_explicit_unknown_state_or_original_lookup_command(env: BonusPlatform):
++def test_unknown_lookup_control(env: BonusPlatform):
      env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
      period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
-@@ -901,19 +909,54 @@ def test_uc15_d_e02_gap_g1_unknown_payout_has_no_explicit_unknown_state_or_origi
+     run, _ = env.create_and_approve_run(
+@@ -901,35 +909,121 @@ def test_uc15_d_e02_gap_g1_unknown_payout_has_no_explicit_unknown_state_or_origi
          accepted_entry_ids=[],
          rejected_entry_ids=[],
      )
@@ -19211,6 +19282,57 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
 +    ref = resp.json()["external_batch_ref"]
 +    operator = auth("payroll-operator")
 +    before = env.m12_snapshot()
++    for control, expected in [("0" * 64, 422), (approved_batch["control_sha256"], 200)]:
++        provider.register(env.tenant_id, PayoutStatusFact(
++            str(uuid4()), ref, control, "unknown", (), (), env.demo.asset("status").asset_id))
++        response = env.raw("POST", path, authorization=operator, body={"external_batch_ref": ref})
++        assert response.status_code == expected, response.text
++        if expected == 422:
++            assert response.json()["code"] == "control_total_mismatch"
++            rejected = env.m12_snapshot()
++            assert rejected.payout_batches == before.payout_batches
++            assert rejected.idempotency == before.idempotency
++            assert len(rejected.audit_events) == len(before.audit_events) + 1
++        else:
++            assert response.json()["state"] == "reconciliation_required"
+
+
+-@product_gap(
+-    "G2",
+-    "CommissionAdjustment and get_refund_commission_trace omit original_payout_batch_id",
+-)
+-def test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batch_reference(env: BonusPlatform):
+-    customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
++def test_uc15_d_e02_gap_g1_unknown_payout_has_no_explicit_unknown_state_or_original_lookup_command(env: BonusPlatform):
++    env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
+     period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
+     run, _ = env.create_and_approve_run(
+         env.business["commission_policy_id"], period_start, period_end, cutoff_iso
+     )
+-    payable_entries = [e for e in env.entries_for_run(run["id"]) if e["recipient_type"] in {"marketing", "sales"}]
+     batch, batch_etag = env.create_payout_batch([run["id"]], period_start)
+     approved_batch, _ = env.approve_payout_batch(batch["id"], batch_etag)
+-    ack_resp, _, _ = env.acknowledge_payout_batch(
++    resp, _, _ = env.acknowledge_payout_batch(
+         approved_batch,
+-        status="accepted",
+-        accepted_entry_ids=[e["id"] for e in payable_entries],
++        status="unknown",
++        accepted_entry_ids=[],
+         rejected_entry_ids=[],
+     )
+-    assert ack_resp.status_code == 202
++    from modules.commissions.ports import PayoutStatusFact
++
++    assert resp.status_code == 202, resp.text
++    assert resp.json()["state"] == "reconciliation_required"
++    lines = resp.json()["lines"]
++    assert len(lines) == 2 and all(line["result"] == "unknown" for line in lines)
++    provider = env.world.modules["M12"].services["payroll"]
++    path = f"/commissions/payout-batches/{batch['id']}/status-lookup"
++    ref = resp.json()["external_batch_ref"]
++    operator = auth("payroll-operator")
++    before = env.m12_snapshot()
 +    assert env.raw("POST", path, authorization=operator,
 +                   body={"external_batch_ref": "wrong"}).status_code == 409
 +    assert not provider.lookups
@@ -19219,7 +19341,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
 +                              "payroll_mapping_version": "payroll-v2"})
 +    assert duplicate.status_code == 409
 +    rejected = env.m12_snapshot()
-+    assert len(rejected.audit_events) == len(before.audit_events) + 1
++    assert len(rejected.audit_events) == len(before.audit_events) + 2
 +    assert rejected.payout_batches == before.payout_batches
 +    assert rejected.payout_lines == before.payout_lines
 +    assert rejected.jobs == before.jobs
@@ -19246,17 +19368,50 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
 +    assert len(after.payout_batches[env.tenant_id, batch["id"]].receipts) == 2
 +    assert len(after.audit_events) == len(rejected.audit_events) + 3
 +    assert len(after.outbox) == len(before.outbox)
-
-
--@product_gap(
--    "G2",
--    "CommissionAdjustment and get_refund_commission_trace omit original_payout_batch_id",
--)
- def test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batch_reference(env: BonusPlatform):
-     customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
-     period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
-@@ -959,10 +1002,6 @@ def test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batc
++
++
++def release_batch(env, batch, etag):
++    result = env.raw("POST", f"/commissions/payout-batches/{batch['id']}/approval",
++                     authorization=auth("commission-approver"), if_match=etag,
++                     body={"decision": "reject", "reason_code": "mapping_change"})
++    assert result.status_code == 200 and result.json()["state"] == "failed"
++
++
++@pytest.mark.parametrize("released", [True, False])
++def test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batch_reference(env: BonusPlatform, released):
++    customer = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
++    period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
++    run, _ = env.create_and_approve_run(
++        env.business["commission_policy_id"], period_start, period_end, cutoff_iso
++    )
++    payable_entries = [e for e in env.entries_for_run(run["id"]) if e["recipient_type"] in {"marketing", "sales"}]
++    batch, batch_etag = env.create_payout_batch([run["id"]], period_start)
++    if released:
++        release_batch(env, batch, batch_etag)
++    else:
++        approved_batch, _ = env.approve_payout_batch(batch["id"], batch_etag)
++        ack_resp, _, _ = env.acknowledge_payout_batch(
++            approved_batch,
++            status="accepted",
++            accepted_entry_ids=[e["id"] for e in payable_entries],
++            rejected_entry_ids=[],
++        )
++        assert ack_resp.status_code == 202
+     recognition_id = next(iter(env.m14_snapshot().revenue_recognitions.values())).id
+     refund_id, receipt_id, _, _ = env.confirm_earned_refund(customer, recognition_id, 500)
+     trace = env.raw(
+@@ -951,18 +1045,10 @@ def test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batc
+         },
      )
+     assert adj.status_code == 201
+-    trace_has_batch = any("batch" in key for key in item)
+-    adj_has_batch = any("batch" in key for key in adj.json())
+-    require_spec(
+-        trace_has_batch and adj_has_batch,
+-        f"trace_item_keys={sorted(item.keys())}; adjustment_keys={sorted(adj.json().keys())}",
+-    )
++    expected = None if released else batch["id"]
++    assert item["original_payout_batch_id"] == adj.json()["original_payout_batch_id"] == expected
 
 
 -@product_gap(
@@ -19266,7 +19421,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_d_e03_gap_g3_partial_payout_rejection_marks_rejected_entry_as_exported(env: BonusPlatform):
      env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
      period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
-@@ -987,10 +1026,6 @@ def test_uc15_d_e03_gap_g3_partial_payout_rejection_marks_rejected_entry_as_expo
+@@ -987,10 +1073,6 @@ def test_uc15_d_e03_gap_g3_partial_payout_rejection_marks_rejected_entry_as_expo
      )
 
 
@@ -19277,7 +19432,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_d_e03_gap_g4_partial_payout_rejection_blocks_rebatching_failed_entry_without_repaying_accepted(env: BonusPlatform):
      env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
      period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
-@@ -1024,6 +1059,17 @@ def test_uc15_d_e03_gap_g4_partial_payout_rejection_blocks_rebatching_failed_ent
+@@ -1024,6 +1106,23 @@ def test_uc15_d_e03_gap_g4_partial_payout_rejection_blocks_rebatching_failed_ent
      )
 
 
@@ -19290,12 +19445,18 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
 +    assert retried["lines"][0]["retry_of_batch_id"] == batch["id"]
 +    assert retried["total"] == retried["lines"][0]["amount"]
 +    assert len(env.m12_snapshot().payout_batches) == 2
++    release_batch(env, retried, f'"{retried["version"]}"')
++    third, _ = env.create_payout_batch([run["id"]], period_start)
++    assert third["retry_of_batch_ids"] == [batch["id"]]
++    assert [line["entry_id"] for line in third["lines"]] == [rejected_entry["id"]]
++    assert third["lines"][0]["retry_of_batch_id"] == batch["id"]
++
 +
 +
  # ---------------------------------------------------------------------------
  # Stage 2: UC-15-D N01 & E01
  # ---------------------------------------------------------------------------
-@@ -1238,45 +1284,37 @@ def test_uc15_d_e01_undisputed_row_settles_independently_while_disputed_conversi
+@@ -1238,45 +1337,37 @@ def test_uc15_d_e01_undisputed_row_settles_independently_while_disputed_conversi
      assert {e["calculation"]["recognition_id"] for e in entries_a} == {rec_a}
 
 
@@ -19365,7 +19526,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_d_e01_gap_g6_disputed_attribution_row_is_not_blocked_from_run_approval(env: BonusPlatform):
      cust_b = env.onboard_paid_with_disputed_conversion("member-b", "合成客戶乙", "+886900000102")
      period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
-@@ -1317,10 +1355,6 @@ def test_uc15_d_e01_gap_g6_disputed_attribution_row_is_not_blocked_from_run_appr
+@@ -1317,10 +1408,6 @@ def test_uc15_d_e01_gap_g6_disputed_attribution_row_is_not_blocked_from_run_appr
      )
 
 
@@ -19376,7 +19537,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_d_e01_gap_g7_resolving_disputed_conversion_does_not_recalculate_only_disputed_row(env: BonusPlatform):
      cust_a = env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
      cust_b = env.onboard_paid_with_disputed_conversion("member-b", "合成客戶乙", "+886900000102")
-@@ -1386,6 +1420,14 @@ def test_uc15_d_e01_gap_g7_resolving_disputed_conversion_does_not_recalculate_on
+@@ -1386,6 +1473,14 @@ def test_uc15_d_e01_gap_g7_resolving_disputed_conversion_does_not_recalculate_on
      )
 
 
@@ -19391,7 +19552,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  # ---------------------------------------------------------------------------
  # Stage 3: UC-15-G N01 & E01–E03
  # ---------------------------------------------------------------------------
-@@ -1447,6 +1489,10 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
+@@ -1447,6 +1542,10 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
      assert len(env.m12_snapshot().runs) == 0
      assert len(env.m12_snapshot().entries) == 0
 
@@ -19402,7 +19563,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
      # Policy approval negatives: maker self-approval, unauthorized role, stale ETag, hash mismatch.
      ev = env.demo.asset("policy n01 approval evidence")
      approval_body = {
-@@ -1476,7 +1522,7 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
+@@ -1476,7 +1575,7 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
      )
      assert stale.status_code == 412
      assert stale.json()["code"] == "stale_version"
@@ -19411,7 +19572,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
 
      bad_hash = env.raw(
          "POST", f"/commissions/policies/{policy_a['id']}/approval",
-@@ -1494,7 +1540,7 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
+@@ -1494,7 +1593,7 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
      )
      assert approved_a.status_code == 200
      assert approved_a.json()["state"] == "approved"
@@ -19420,7 +19581,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
      assert approved_a.json()["unresolved_parameters"] == []
 
      ev_b = env.demo.asset("policy b rejected")
-@@ -1513,7 +1559,7 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
+@@ -1513,7 +1612,7 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
      )
      assert rejected_b.status_code == 200
      assert rejected_b.json()["state"] == "retired"
@@ -19429,7 +19590,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
 
      # Retired Policy B cannot start a live run; approved Policy A binds snapshot and still requires batch SoD.
      retired_run = env.raw(
-@@ -1546,7 +1592,7 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
+@@ -1546,7 +1645,7 @@ def test_uc15_g_n01_ab_comparison_policy_maker_checker_approval_and_live_run_sna
      assert any(
          ev.action == "m12.approve_commission_policy"
          and ev.aggregate_id == policy_a["id"]
@@ -19438,7 +19599,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
          and ev.result == "succeeded"
          for ev in env.m12_snapshot().audit_events
      )
-@@ -1716,10 +1762,6 @@ def test_uc15_g_e03_new_policy_version_preserves_old_run_policy_snapshot_and_pai
+@@ -1716,10 +1815,6 @@ def test_uc15_g_e03_new_policy_version_preserves_old_run_policy_snapshot_and_pai
          assert item["proposed_adjustment"] == money(expected)
 
 
@@ -19449,7 +19610,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_g_n01_gap_g8_policy_approval_allows_unresolved_age_anchor_and_year3_rule(env: BonusPlatform):
      draft, etag = env.create_policy(
          policy_code="trial-unresolved-cohort",
-@@ -1747,10 +1789,6 @@ def test_uc15_g_n01_gap_g8_policy_approval_allows_unresolved_age_anchor_and_year
+@@ -1747,10 +1842,6 @@ def test_uc15_g_n01_gap_g8_policy_approval_allows_unresolved_age_anchor_and_year
      )
 
 
@@ -19460,7 +19621,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_g_e01_gap_g9_policy_return_for_revision_not_supported(env: BonusPlatform):
      draft, etag = env.create_policy(policy_code="trial-return-revision", base_pool_rate=None)
      ev = env.demo.asset("return policy for revision")
-@@ -1774,10 +1812,6 @@ def test_uc15_g_e01_gap_g9_policy_return_for_revision_not_supported(env: BonusPl
+@@ -1774,10 +1865,6 @@ def test_uc15_g_e01_gap_g9_policy_return_for_revision_not_supported(env: BonusPl
      )
 
 
@@ -19471,7 +19632,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_g_e02_gap_g10_same_recognition_can_be_settled_twice_across_runs(env: BonusPlatform):
      env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
      period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
-@@ -1816,10 +1850,6 @@ def test_uc15_g_e02_gap_g10_same_recognition_can_be_settled_twice_across_runs(en
+@@ -1816,10 +1903,6 @@ def test_uc15_g_e02_gap_g10_same_recognition_can_be_settled_twice_across_runs(en
      )
 
 
@@ -19482,7 +19643,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_g_e03_gap_g11_new_policy_effective_from_not_enforced_against_run_period(env: BonusPlatform):
      env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
      period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
-@@ -1852,10 +1882,6 @@ def test_uc15_g_e03_gap_g11_new_policy_effective_from_not_enforced_against_run_p
+@@ -1852,10 +1935,6 @@ def test_uc15_g_e03_gap_g11_new_policy_effective_from_not_enforced_against_run_p
      )
 
 
@@ -19493,7 +19654,7 @@ index 9c9a1760f3905db9b543704da88ef9aae95df590..fb1916d1b81aae0612b5e93bc983718d
  def test_uc15_g_e03_gap_g12_retroactive_policy_approval_overlapping_settled_period_is_not_guarded(env: BonusPlatform):
      env.onboard_paid("member-a", "合成客戶甲", "+886900000101", salesperson="sales")
      period_start, period_end, _rev_run, cutoff_iso = env.recognize_month()
-@@ -1896,3 +1922,18 @@ def test_uc15_g_e03_gap_g12_retroactive_policy_approval_overlapping_settled_peri
+@@ -1896,3 +1975,18 @@ def test_uc15_g_e03_gap_g12_retroactive_policy_approval_overlapping_settled_peri
          resp.status_code in {409, 422},
          f"status={resp.status_code}, state={resp.json().get('state')!r}, effective_from={resp.json().get('effective_from')!r}",
      )
@@ -20027,10 +20188,38 @@ index 0000000000000000000000000000000000000000..1aed64f22c00c576a2b26bef040bc56a
 +        compute_split(fact, cohort, ConversionFact("conversion", SALES_A, "approved"), invalid)
 +    assert error.value.code == "commission_conservation_violated"
 diff --git a/tests/modules/commissions/test_ux5_policy_comparison.py b/tests/modules/commissions/test_ux5_policy_comparison.py
-index 7f104675ae44a0648e9464c773c6d7fe69d3a0be..73b2ae22f9057012fcf32dfb8e7b1708cd28a4b1 100644
+index 7f104675ae44a0648e9464c773c6d7fe69d3a0be..832b352bc5f0fab7b14d41588f8a49bff6f5c4cf 100644
 --- a/tests/modules/commissions/test_ux5_policy_comparison.py
 +++ b/tests/modules/commissions/test_ux5_policy_comparison.py
-@@ -142,3 +142,19 @@ def http_sample():
+@@ -112,7 +112,8 @@ def http_sample():
+     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=True))
+     diagnostic = Path(__file__).parents[2] / "diagnostics/ux5-bonus-policy-basis.py"
+     with TestClient(create_app(runtime)) as client:
+-        probe = runpy.run_path(str(diagnostic))["Probe"](existing_world(runtime))
++        helpers = runpy.run_path(str(diagnostic))
++        probe = helpers["Probe"](existing_world(runtime))
+         probe.inject("seed")
+         identities = client.get("/internal/platform/dev-identities").json()["items"]
+         auth = next(item["authorization"] for item in identities if item["key"] == "commission-operator")
+@@ -129,6 +130,10 @@ def http_sample():
+         body["revenue_cutoff_at"] = "2026-01-31T23:59:00.000Z"
+         before = probe.repository.snapshot()
+         original = post("previews", body)
++        uid = helpers["uid"]
++        from modules.commissions.ports import ConversionFact
++        probe.conversions.set(probe.tenant, uid(1), ConversionFact(uid(50), uid(60), "disputed"))
++        disputed = post("previews", body)
+         probe.inject("reattribute")
+         probe.inject("add-revenue")
+         revised = post("previews", body)
+@@ -136,9 +141,25 @@ def http_sample():
+         after = probe.repository.snapshot()
+         for name in ("runs", "entries", "adjustments", "payout_batches", "payout_lines", "jobs", "outbox"):
+             assert getattr(after, name) == getattr(before, name)
+-        return dict(request=body, original=original, revised=revised)
++        return dict(request=body, disputed=disputed, original=original, revised=revised)
+
+
  if __name__ == "__main__":
      import json
      print(json.dumps(http_sample()))
@@ -20051,10 +20240,27 @@ index 7f104675ae44a0648e9464c773c6d7fe69d3a0be..73b2ae22f9057012fcf32dfb8e7b1708
 +    after = m12["repository"].snapshot()
 +    assert after.previews == before.previews and after.idempotency == before.idempotency
 diff --git a/tests/modules/commissions/ux5-policy-comparison.test.mjs b/tests/modules/commissions/ux5-policy-comparison.test.mjs
-index 6c55c1ef651461a5f960420070c277c5cb677d38..7e234886a50efb554c553b4ca16a9f1e7d840349 100644
+index 6c55c1ef651461a5f960420070c277c5cb677d38..98572f17d7f200d29a3645d8b042118a85354451 100644
 --- a/tests/modules/commissions/ux5-policy-comparison.test.mjs
 +++ b/tests/modules/commissions/ux5-policy-comparison.test.mjs
-@@ -92,6 +92,7 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
+@@ -81,8 +81,15 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
+       await delay(30);
+     };
+   }
++  const disputed = sample.disputed.snapshot.rows[0];
++  assert.ok(disputed.conversion_id);
++  assert.equal(disputed.conversion_approved, false);
++  assert.equal(disputed.salesperson_id, null);
++  await submit()(sample.disputed);
++  await until(() => !panel().textContent.includes("試算中…"));
++  assert.match(panel().textContent, /無已核定促成/);
+   await submit()(original);
+-  await until(caption);
++  await until(() => caption() && panel().textContent.includes(original.basis_sha256));
+   assert.match(panel().textContent, /業務 -350/);
+   assert.match(panel().textContent, /尚未核定/);
+   assert.equal(panel().querySelectorAll("tbody td").length, 2);
+@@ -92,6 +99,7 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
      const next = submit();
      if (failure) await next(timeout, 503);
      else await next(revised);
@@ -20062,7 +20268,7 @@ index 6c55c1ef651461a5f960420070c277c5cb677d38..7e234886a50efb554c553b4ca16a9f1e
      if (failure) assert.match(panel().textContent, /finance_basis_timeout/);
      else assert.ok(panel().textContent.includes(revised.basis_sha256));
      const current = panel().textContent;
-@@ -110,6 +111,7 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
+@@ -110,6 +118,7 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
      const invalid = structuredClone(original);
      change(invalid);
      await submit()(invalid);
@@ -20070,7 +20276,7 @@ index 6c55c1ef651461a5f960420070c277c5cb677d38..7e234886a50efb554c553b4ca16a9f1e
      assert.equal(caption(), null);
      assert.match(panel().textContent, /結果未知/);
    }
-@@ -121,6 +123,7 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
+@@ -121,6 +130,7 @@ test("M12 workbench and fetch client isolate comparison, retry and identity chan
    assert.equal(caption(), null);
    fill("期間起", request.period_start);
    await submit()(revised);
@@ -20080,10 +20286,10 @@ index 6c55c1ef651461a5f960420070c277c5cb677d38..7e234886a50efb554c553b4ca16a9f1e
    const before = form();
 diff --git a/tests/modules/commissions/ux5-rounding-guard.test.mjs b/tests/modules/commissions/ux5-rounding-guard.test.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b6a320f5076a521b16f3843d940a58729e1b112f
+index 0000000000000000000000000000000000000000..4346d97f58d25cbf38ab6cd70db68aa9229420d8
 --- /dev/null
 +++ b/tests/modules/commissions/ux5-rounding-guard.test.mjs
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,376 @@
 +import assert from "node:assert/strict";
 +import { createRequire } from "node:module";
 +import { before, test } from "node:test";
@@ -20405,6 +20611,60 @@ index 0000000000000000000000000000000000000000..b6a320f5076a521b16f3843d940a5872
 +    parameter_decision_evidence_asset_id:"synthetic-evidence",acknowledged_impact_sha256:"d".repeat(64),reason_code:"checked"});
 +  await submit.respond({...policy,version:3,state:"approved",allowed_actions:[]});
 +  await until(()=>panel.textContent.includes("approved"));
++});
++
++test("S15.4 delayed attribution return cannot clear a newer run", async t => {
++  const { form, fill, request, open, run } = await mount(t);
++  const back = form("退回歸屬");
++  for (const input of back.querySelectorAll("input")) fill(input, input.name);
++  const pending = request(back,"退回歸屬","attribution-returns");
++  assert.deepEqual(JSON.parse(pending.init.body), {recognition_id:"recognition", evidence_asset_id:"evidence", reason_code:"reason"});
++  await open(record);
++  await pending.respond({id:"receipt"});
++  assert.ok(run.querySelector("dl")?.textContent.includes(record.id));
++  assert.doesNotMatch(back.textContent, /處理中|receipt/);
++});
++
++for (const status of [412, 503]) test("S15.5 preserves read-only policy on " + status, async t => {
++  const { form, fill, request, button } = await mount(t);
++  const query = form("查詢政策");
++  const panel = query.closest("section");
++  const policy = {id:"draft",tenant_id:"tenant",version:2,state:"draft",base_pool_rate:null,
++    policy_sha256:"e".repeat(64),unresolved_parameters:["base_pool_rate"],allowed_actions:["approve_commission_policy"]};
++  fill(query.querySelector("input"),policy.id);
++  await request(query,"查詢政策","policies/draft","GET").respond(policy);
++  await until(() => button(panel,"開始核定"));
++  let pending;
++  if (status === 412) {
++    button(panel,"開始核定").click();
++    await until(()=>form("核准或拒絕政策"));
++    const decision = form("核准或拒絕政策");
++    fill(decision.elements.namedItem("gap"),"費率");
++    fill(decision.elements.namedItem("reason"),"missing");
++    pending = request(decision,"送出核定","policies/draft/approval");
++  } else pending = request(query,"查詢政策","policies/draft","GET");
++  await pending.respond({status,code:status === 412 ? "stale_version" : "timeout",current_version:5,correlation_id:"test"},status);
++  assert.match(panel.textContent,status === 412 ? /版本衝突（目前版本 5）/ : /最後成功結果/);
++  assert.ok(panel.textContent.includes(policy.policy_sha256));
++  assert.ok(!button(panel,"開始核定"));
++});
++
++test("S15.5 complete draft loads retroactive differences before submission", async t => {
++  const { window, form, fill, request, take } = await mount(t);
++  const draft = form("建立政策草案");
++  ["new","2026-01-01T00:00","0.1","pool","recognition"].forEach((value,i)=>fill(draft.querySelectorAll("input")[i],value));
++  for (const select of draft.querySelectorAll("select")) {
++    select.selectedIndex = 1;
++    select.dispatchEvent(new window.Event("change",{bubbles:true}));
++  }
++  const create = request(draft,"建立草案","policies");
++  assert.equal(JSON.parse(create.init.body).base_pool_rate,"0.1");
++  await create.respond({id:"new",state:"draft",version:1,unresolved_parameters:[],allowed_actions:["submit_commission_policy"]},201);
++  assert.ok(!form("送核政策"));
++  await take("policies/new/impact","GET").respond({policy_id:"new",retroactive:true,items:[{run_id:"prior"}],differences:[money("12")]});
++  await until(()=>form("送核政策"));
++  assert.match(draft.closest("section").textContent,/prior.*12 TWD/);
++  assert.ok(form("送核政策").elements.namedItem("retro").required);
 +});
 diff --git a/workers/tasks/commissions/consumer.py b/workers/tasks/commissions/consumer.py
 index 30d44bbabf1334757dcd7ed091613e357ecd640d..8305db28f70b65e7cb2ccec732dc1f1b90b9504c 100644
