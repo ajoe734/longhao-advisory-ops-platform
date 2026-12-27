@@ -89,3 +89,19 @@ python scripts/validate_docs.py
 | python scripts/validate_docs.py 與 python scripts/validate_contracts.py（各自直接執行） | 各 0 | 文件追蹤 253 案，契約 321 操作、634 schema、76 事件、584 正例、597 反例 |
 
 尚需上列四個測試檔的範圍協調。未交審、未執行同版候選 CI 或正式畫面驗收。
+
+## Supervisor 擴範圍後的首錯盤點
+
+在 `85273ad79e60ff038bdf8f3584fc011113d3e1ae` 執行 `run_crm_regression tests/modules/crm/test_crm_{uat,security_automation,ui_contract}.py`，退出 1，42 通過、7 失敗、0 略過。首錯均在 CrmService.decide_conversion。409 為 ConflictError（confirmed matching application, service and payment required），422 為 ValidationError（no cited activity has sufficient two-way evidence for sales attribution）。
+
+| 測試 | 首錯 | 缺少的前提 |
+| --- | --- | --- |
+| test_uat_002_self_service_renewal_is_not_sales_conversion | 409 conversion_not_effective | 自助續約也須有已確認交易，三個 UUID 沒有對應來源 |
+| test_uat_003_sales_assisted_conversion_requires_prior_activity_and_transaction | 409 conversion_not_effective | 有面談但升級交易無來源 |
+| test_uat_008_four_owner_types_are_independent | 422 evidence_insufficient | 主管指定乙，僅引用甲的面談，另缺交易來源 |
+| test_uat_009_disputed_claims_never_double_pay | 422 evidence_insufficient | 乙引用甲電話，兩人只共用契約，申辦和付款各自隨機 |
+| test_uat_010_late_entry_activity_cannot_backdate_attribution | 409 conversion_not_effective | 補登前的首次成交無交易來源 |
+| test_claim_conversion_on_a_terminal_opportunity_is_rejected | 409 conversion_not_effective | 建立終態的第一筆續約無交易來源 |
+| test_terminal_opportunity_has_no_allowed_actions | 409 conversion_not_effective | 查終態按鈕前的續約無交易來源 |
+
+以上七項與分析組既有 422 分列。後者歸 UX5-KPI-DEV-27。
