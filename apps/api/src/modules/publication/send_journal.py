@@ -36,16 +36,16 @@ class SendJournalError(Exception):
 class DispatchClaim:
     """Durable claim bound to one business action slot and one event hash.
 
-    ``mode="lookup_only"`` (with ``ticket=None``) means the caller must query
-    the broker for the original event and may only resend after receiving an
-    authoritative ``confirmed_not_sent`` reply and calling
-    :meth:`SendJournal.reclaim_for_confirmed_resend`.
+    ``mode="lookup_only"`` carries the ticket observed before calling the
+    broker's lookup endpoint. :meth:`SendJournal.reclaim_for_confirmed_resend`
+    performs a compare-and-swap on that exact ticket so a stale
+    ``confirmed_not_sent`` reply can never authorize a second send.
     """
 
     action_slot: str
     event_hash: str
     mode: str
-    ticket: str | None
+    ticket: str
     confirmed_accepted: bool = False
 
 
@@ -317,16 +317,17 @@ class SendJournal:
         recommendation_version_id: str,
         *,
         lookup_only: bool,
+        require_existing_claim: bool = False,
     ) -> DispatchClaim:
         """Atomically verify reservation and claim the business action slot."""
         with self._transaction() as db:
             event_hash, action_slot = self._verify_envelope_row(db, event, recommendation_version_id)
             previous = db.execute(
-                "SELECT event_hash, confirmed FROM m08_started WHERE action_slot=?",
+                "SELECT event_hash, ticket, confirmed FROM m08_started WHERE action_slot=?",
                 (action_slot,),
             ).fetchone()
             if previous is not None:
-                started_event_hash, confirmed = previous
+                started_event_hash, current_ticket, confirmed = previous
                 if started_event_hash != event_hash:
                     raise SendJournalError(
                         "send_journal_action_conflict",
@@ -336,29 +337,54 @@ class SendJournal:
                     action_slot=action_slot,
                     event_hash=event_hash,
                     mode="lookup_only",
-                    ticket=None,
+                    ticket=current_ticket,
                     confirmed_accepted=bool(confirmed),
+                )
+            if require_existing_claim:
+                raise SendJournalError(
+                    "send_journal_db_contradiction",
+                    "M08 outbox DB state indicates a prior send attempt, but send journal claim row is missing",
+                    retryable=False,
                 )
             ticket = new_id()
             db.execute(
                 "INSERT INTO m08_started (action_slot, event_hash, ticket, confirmed) VALUES (?, ?, ?, 0)",
                 (action_slot, event_hash, ticket),
             )
-            if lookup_only:
-                return DispatchClaim(
-                    action_slot=action_slot,
-                    event_hash=event_hash,
-                    mode="lookup_only",
-                    ticket=None,
-                    confirmed_accepted=False,
-                )
             return DispatchClaim(
                 action_slot=action_slot,
                 event_hash=event_hash,
-                mode="send",
+                mode="lookup_only" if lookup_only else "send",
                 ticket=ticket,
                 confirmed_accepted=False,
             )
+
+    def verify_send_ticket(self, claim: DispatchClaim) -> None:
+        """Confirm that ``claim.ticket`` is still the active unconfirmed ticket."""
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT event_hash, ticket, confirmed FROM m08_started WHERE action_slot=?",
+                (claim.action_slot,),
+            ).fetchone()
+            if row is None:
+                raise SendJournalError(
+                    "send_journal_db_contradiction",
+                    "M08 send journal claim disappeared before publish",
+                    retryable=False,
+                )
+            started_event_hash, current_ticket, confirmed = row
+            if started_event_hash != claim.event_hash:
+                raise SendJournalError(
+                    "send_journal_action_conflict",
+                    "Another event claimed this M08 business action version",
+                    retryable=False,
+                )
+            if current_ticket != claim.ticket or confirmed:
+                raise SendJournalError(
+                    "send_journal_claim_stale",
+                    "M08 send journal ticket was superseded before publish",
+                    retryable=True,
+                )
 
     def reclaim_for_confirmed_resend(
         self,
@@ -375,7 +401,7 @@ class SendJournal:
                     "Dispatch claim does not match the current event",
                 )
             row = db.execute(
-                "SELECT event_hash, confirmed FROM m08_started WHERE action_slot=?",
+                "SELECT event_hash, ticket, confirmed FROM m08_started WHERE action_slot=?",
                 (action_slot,),
             ).fetchone()
             if row is None:
@@ -383,32 +409,42 @@ class SendJournal:
                     "send_journal_db_contradiction",
                     "M08 send journal claim disappeared before resend",
                 )
-            started_event_hash, confirmed = row
+            started_event_hash, current_ticket, confirmed = row
             if started_event_hash != event_hash:
                 raise SendJournalError(
                     "send_journal_action_conflict",
                     "Another event claimed this M08 business action version",
+                )
+            # Check ticket staleness before confirmed=1: if another worker rotated
+            # the ticket and succeeded while this worker was stalled after lookup,
+            # this worker's observation is stale rather than a broker contradiction.
+            if current_ticket != claim.ticket:
+                raise SendJournalError(
+                    "send_journal_claim_stale",
+                    "M08 send journal ticket changed before confirmed resend; re-lookup required",
+                    retryable=True,
                 )
             if confirmed:
                 raise SendJournalError(
                     "send_journal_broker_contradiction",
                     "Broker reported not sent for an event already confirmed accepted in send journal",
                 )
-            ticket = new_id()
+            new_ticket = new_id()
             result = db.execute(
-                "UPDATE m08_started SET ticket=? WHERE action_slot=? AND event_hash=? AND confirmed=0",
-                (ticket, action_slot, event_hash),
+                "UPDATE m08_started SET ticket=? WHERE action_slot=? AND event_hash=? AND ticket=? AND confirmed=0",
+                (new_ticket, action_slot, event_hash, claim.ticket),
             )
             if result.rowcount != 1:
                 raise SendJournalError(
-                    "send_journal_db_contradiction",
-                    "Unable to update M08 send journal claim for confirmed resend",
+                    "send_journal_claim_stale",
+                    "Unable to atomically rotate M08 send journal ticket for confirmed resend",
+                    retryable=True,
                 )
             return DispatchClaim(
                 action_slot=action_slot,
                 event_hash=event_hash,
                 mode="send",
-                ticket=ticket,
+                ticket=new_ticket,
                 confirmed_accepted=False,
             )
 

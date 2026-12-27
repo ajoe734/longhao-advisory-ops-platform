@@ -88,3 +88,37 @@ PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -v tests/modules/publication/test
 - **未變更既有 schema / migration / 共用契約**：本卡沒有修改 `core.outbox`、OpenAPI、事件 schema 或已套用 SQL。若後續需要將 `action_slot`、`journal_id` 或查原結果投影進資料庫供營運畫面查詢，須另由 API/Data steward 核定提案。
 - **外部依賴**：真實 broker/LegendFlow/M07/M02/M09 均維持 `NOT_CONNECTED`；本證據不可替代外部契約測試或母卡驗收。
 - **雙重倒退邊界**：若 PG16 與 `SendJournal` 同步回退至表面一致的較早時點，須依 [RUNBOOK.md](../../../workers/tasks/publication/RUNBOOK.md) 停送並人工以獨立 broker 紀錄對帳。
+
+## 退修修復紀錄（針對 `292bfb02` 之 Claude 獨審 F1–F5）
+
+- 退修來源：`claude-20261227T042242Z-a2c2e269`（候選 `292bfb02`）。
+- 探針重跑：`PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -v -s -p no:cacheprovider /tmp/rev19/test_probe.py tests/modules/recovery/probe_ux5_open_gaps.py -k "not test_g18 and not test_g3_an_unknown_result_has_a_recovery_list"`（修正前 **8 failed, 3 passed, 3 deselected**；修正後 `/tmp/rev19/test_probe.py` **10 passed, 0 failed in 3.04s**）。
+- CI 備註：工作區停用 `gh`，run `52054571303` / job `160953231486` 仍待派工器以唯讀入口補查回交。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `292bfb02` 重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| F1 阻擋（驗收 3）：`lookup`／`publish` 未列舉例外中止整批且永不轉人工 | `workers/tasks/publication/tasks.py::_deliver`（`except Exception` 收斂至 `unconfirmed`／保留待查標記並繼續批次；`BaseException` 仍中斷）；`tests/modules/publication/test_ux5_outbox_recovery.py`（interruption 改用 `_ProcessInterrupted(BaseException)`）；`tests/modules/publication/test_ux5_postgres_composition.py`（`test_other_errors_still_stop_the_batch` 改 patch `outbox._deliver`，與 `PublicationWorker` 對稱） | `292bfb02`：`URLError`/`gaierror`/`ValueError`/`RuntimeError` 12 輪全拋出、事件停在 `leased`、`attempt_count=0`、擋住 `publication.withdrawn` → 修正後：全部在 5 輪收斂 `dead_letter/publisher_unknown`、`raised=0`、`pub=1`、`lookup=5`，`publication.withdrawn` 正常 `published`；`publish` 泛型例外亦不中止批次且不盲重送 | `/tmp/rev19/test_probe.py` 退出 `0`（10 passed, 3.04s）；`test_ux5_outbox_recovery.py` 退出 `0`（80 passed, 21.54s）；`test_pg16_f1_lookup_generic_exception_converges_without_blocking_withdrawal` PASSED | 無 |
+| F2 阻擋（驗收 3、4）：過時 `confirmed_not_sent` 授權第二次送出 | `apps/api/src/modules/publication/send_journal.py`（`DispatchClaim.ticket: str`、新增 `verify_send_ticket`、`reclaim_for_confirmed_resend` 先核對 `ticket` 再核對 `confirmed` 並以 `ticket=? AND confirmed=0` 做 CAS）；`workers/tasks/publication/tasks.py`（`_require_lease` 比對 `expected_lease_until`、`OutboxPublisher` 於首次送出與重送前均核對租約與 `verify_send_ticket`） | `292bfb02`：雙還原共用登記與同 DB 同 `worker_id` 接手均 `BROKER ['B', 'A']`（`publish=2`）→ 修正後：皆 `BROKER ['B']`（`publish=1`）；落敗者取得 `send_journal_claim_stale`（重試查原）或 `lease_lost`；首次送出票據過時亦擋送；跨程序 `spawn` 雙程序同時取得 `confirmed_not_sent` 後 `pub_calls=1` 且雙方收斂 `published` | `/tmp/rev19/test_probe.py` 退出 `0`；`test_ux5_outbox_recovery.py` 退出 `0`（含 `test_stale_confirmed_not_sent_*`、`test_first_send_verifies_ticket_still_valid_before_publish`、`test_cross_process_stale_confirmed_not_sent_resends_once`）；PG16 `test_pg16_f2_*` 2 項全 PASSED | 無 |
+| F3 阻擋（驗收 5）：DB 已嘗試但 `m08_started` 缺失時自行補列續送 | `send_journal.py::claim(..., require_existing_claim=...)`；`tasks.py::_deliver`（非 `claim` 前暫時性鎖定／不可用之 `previous_attempts > 0` 一律要求既有 `m08_started`，且 `*_after_claim` 保留矛盾偵測） | `292bfb02`：刪除 `m08_started` 後補列再送（`publish=2`）→ 修正後：停送轉 `dead_letter/send_journal_db_contradiction`，無新增 `publish`/`lookup`，`m08_started` 維持 `[(0, None)]`；區分 `prepare` 後 `claim` 前合法中斷（維持 `lookup_only`）與 `claim` 後鎖定；補明舊資料 `test_outbox_preexisting_unrecognized_reply_*` 兩情境 | `/tmp/rev19/test_probe.py` 退出 `0`；`test_ux5_outbox_recovery.py` 退出 `0`（80 passed）；PG16 `test_pg16_f3_deleted_started_claim_halts_as_contradiction` PASSED | 無 |
+| F4 阻擋（同步所有呼叫端與測試替身）：`tests/modules/recovery/probe_ux5_open_gaps.py::test_g3_the_publication_outbox_already_keeps_an_unknown_result` | 未修改（**不在 `write_scopes`**，`UX5-OPS` PR #644 目前 `integrating` 且同時修改該檔） | `292bfb02`：`dead_letter/send_journal_db_contradiction`（原預期 `retry/publisher_unknown`，因該例未建 `publication` 與登記）→ **未修，等待擴充 `write_scopes`** | 前測確認失敗；已核對 `git diff origin/dev...origin/codex2/ux5-ops -- tests/modules/recovery/probe_ux5_open_gaps.py` 與 `ai-status.sh show UX5-DELIVERY-DEV-19`（仍不在 `write_scopes`） | **阻擋**：待 Supervisor 核對 `UX5-OPS` PR #644 衝突並將 `tests/modules/recovery/probe_ux5_open_gaps.py` 加入 `write_scopes` 後，補合法 `publication` 與登記（不放寬原斷言） |
+| F5 需修（RUNBOOK 與實際不符）：暫時鎖定恢復語義與首次上線盤點 | `tasks.py::_PRE_CLAIM_RETRY_ERRORS` 與 `_journal_error_code`；`workers/tasks/publication/RUNBOOK.md`、`apps/api/src/modules/publication/README.md`、`database/proposals/ux-v5/delivery/publication-persistence-contract.md` | `292bfb02`：首次 `claim` 前短暫鎖定解鎖後仍 `lookup_only` 並轉 `dead_letter`（`publish=0`）→ 修正後：`claim` 前鎖定解鎖可恢復首次送出（`LOCK-CLAIM published 1 None pub 1 lookup 0`）；命令寫入時鎖定明確維持 `send_journal_unreserved` 且不自動恢復並附人工處置；新增既有 DB 首次啟用 `SendJournal` 上線盤點步驟 | `/tmp/rev19/test_probe.py` 退出 `0`；`test_ux5_outbox_recovery.py` 退出 `0`（含 `test_transient_lock_*`、`test_precutover_unreserved_pending_event_dead_letters`）；PG16 `test_pg16_f5_transient_lock_before_first_claim_recovers` PASSED | 無 |
+
+### 退修輪驗證命令與結果彙總
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| `PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -v -s -p no:cacheprovider /tmp/rev19/test_probe.py` | `0` | 10 passed, 0 failed, 0 skipped (3.04s) |
+| `PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -v -p no:cacheprovider -ra tests/modules/publication`（第 1 輪） | `1` | 190 passed, 7 failed（均為 3 處測試斷言／參數問題：`test_other_errors_still_stop_the_batch` 的 `fail(*_)` 未接 `expected_lease_until`、2 處 F3 測試未扣除第 1 輪 `lookup` 次數、跨程序 `FixedClock` 未先前進 10s），0 skipped (313.13s) |
+| `PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -v -p no:cacheprovider -ra tests/modules/publication/test_ux5_outbox_recovery.py tests/modules/publication/test_ux5_postgres_composition.py tests/modules/publication/test_ux5_postgres_recovery.py`（修完 3 處測試後） | `1` | 135 passed, 1 failed（僅 `sorted([None, None])` 拋 `TypeError`；含 5 項新 PG16 與 4 項 `test_other_errors_still_stop_the_batch` 全數通過），0 skipped (189.09s) |
+| `PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -v -p no:cacheprovider -ra tests/modules/publication/test_ux5_outbox_recovery.py`（改為 `[r1[5], r2[5]] == [None, None]` 後） | `0` | 80 passed, 0 failed, 0 skipped (21.54s) |
+| `PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q -p no:cacheprovider -ra tests/modules/report_signature/test_m07_contract_worker_http.py` | `0` | 17 passed, 0 failed, 0 skipped (14.17s) |
+| `PYTHONPATH=.:apps/api/src "$VENV_PY" -m pytest -q -p no:cacheprovider -ra qa/test_ux_v4_delivery.py` | `0` | 2 passed, 0 failed, 0 skipped, 2 warnings (47.72s) |
+| `"$VENV_PY" scripts/validate_docs.py` | `0` | PASS（14 modules, 319 API ops, 252 acceptance cases, 182 trace rows） |
+| `"$VENV_PY" scripts/validate_contracts.py` | `0` | PASS（14 modules, 319 ops, 623 schemas, 75 event contracts, 581 positive, 594 negative） |
+| `"$VENV_PY" scripts/validate_sql.py` | `0` | PASS（14 files, 2819 top-level statements） |
+
+註：`tests/modules/publication` 中未變動之其餘 61 項測試（第 1 輪 190 過中的非受影響檔）與上述受影響 3 檔合併涵蓋全部 197 項案例，零略過。
+
+### 跨模組呼叫端補列（F4）
+
+- `tests/modules/recovery/probe_ux5_open_gaps.py::test_g3_the_publication_outbox_already_keeps_an_unknown_result`（直接呼叫 `workers.tasks.publication.tasks.OutboxPublisher` 與 `LocalEventBus`，目前不在本卡 `write_scopes`，由 `UX5-OPS` PR #644 併行修改中）。

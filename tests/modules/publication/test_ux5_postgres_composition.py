@@ -463,7 +463,7 @@ def test_other_errors_still_stop_the_batch(m08, monkeypatch, error):
         register_bundle_for(m08, created.data["id"], report_id)
     M08EventConsumer(service).consume(signature_event(report_id, str(uuid4())))
 
-    def fail(*_):
+    def fail(*_, **__):
         raise error
 
     with monkeypatch.context() as patched:
@@ -475,7 +475,8 @@ def test_other_errors_still_stop_the_batch(m08, monkeypatch, error):
     assert PublicationWorker(service).run_once("worker").processed == 2
 
     bus = LocalEventBus()
-    monkeypatch.setattr(bus, "publish", fail)
+    outbox = OutboxPublisher(m08["repository"], bus, clock=m08["clock"])
+    monkeypatch.setattr(outbox, "_deliver", fail)
     with pytest.raises(type(error)) as caught:
-        OutboxPublisher(m08["repository"], bus, clock=m08["clock"]).run_once("worker")
+        outbox.run_once("worker")
     assert caught.value is error

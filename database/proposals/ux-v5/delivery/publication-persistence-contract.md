@@ -69,7 +69,7 @@ PostgresPublicationRepository(
 | `outbox_idempotency_conflict` | 409 | 另一位操作者已用過同一個鍵。`core.outbox` 對每個 producer 限制鍵唯一，服務則只要求同一操作者內唯一。換一個新鍵即可。 |
 | `tenant_scope_mismatch` | 403 | 嘗試對綁定租戶以外的資料寫入，含稽核。 |
 | `publication_state_not_persistable` | 500 | 資料庫列與領域狀態無法無損互轉。 |
-| `send_journal_*`（worker outbox） | `retry` / `dead_letter` | `SendJournal` 未配置、遺失、缺表、損毀、鎖定、不可用、未登記、信封不符、與 DB/broker 矛盾或同業務版本槽位衝突；詳見 `workers/tasks/publication/RUNBOOK.md`。 |
+| `send_journal_*`（worker outbox） | `retry` / `dead_letter` | `SendJournal` 未配置、遺失、缺表、損毀、鎖定（區分 `claim` 前可恢復與 `*_after_claim`）、不可用、票據過時（`send_journal_claim_stale`）、未登記（含寫入當下鎖定與既有 DB 首次上線存量列）、信封不符、與 DB/broker 矛盾（含 DB 已嘗試但 `m08_started` 缺失）或同業務版本槽位衝突；詳見 `workers/tasks/publication/RUNBOOK.md`。 |
 
 ## 接回前尚須完成
 

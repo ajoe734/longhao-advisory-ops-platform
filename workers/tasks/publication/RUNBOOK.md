@@ -29,22 +29,35 @@
    Worker 絕不自動建檔或補建缺表。
 4. **嚴禁**在資料庫還原時以空白 `SendJournal` 取代原登記檔。
 
+### 既有資料庫首次啟用 SendJournal 上線盤點步驟
+
+既有資料庫若在啟用 `SendJournal` 前已有未送出的 M08 `core.outbox` 列（`pending`、`retry` 或 `leased`），這些舊列在 `m08_envelope` 中沒有登記。首次切換後 worker 處理時會**全數轉為 `dead_letter`（`send_journal_unreserved`）且不會自動發送**：
+
+1. 切換前先暫停所有舊版 M08 `OutboxPublisher`，盤點 `core.outbox` 中 `producer='M08'` 且 `status IN ('pending','retry','leased')` 的待處理列。
+2. 優先等待舊排程清空既有在途事件，或逐筆匯出 `event_id`、`aggregate_id`、`aggregate_version`、`attempt_count`、`last_error_code` 與當時 broker 狀態作為切換基線。
+3. 確認新持久卷已透過 `SendJournal.provision()` 建立完成並掛載於資料庫還原範圍之外，再啟動新版服務與 worker。
+4. 切換後凡落入 `send_journal_unreserved`（或舊 `attempt_count > 0` 導致的 `send_journal_db_contradiction`）之存量列，一律由維運與合規依獨立 broker 紀錄人工對帳確認是否已送出；**嚴禁**刪除登記或直接改回 `pending` 盲重送。
+
 ## 發送前查原與三態 lookup 規則
 
 `OutboxPublisher._deliver` 沒有直接重送路徑，也不提供繞過開關：
 
-1. 送出前先於同一交易核對租約並寫入待查標記（`last_error_code = publisher_unknown`）。
-2. 在 `SendJournal` 以 `(tenant_id, recommendation_version_id, aggregate_version)` 為業務動作槽位（`action_slot`）
-   取得原子 `claim`，同時驗證不可變 `envelope_digest` 與 `identity_digest`（含 `publication_id` 與 `event_type`）。
-3. 任何過期租約接手、逾時（含 `local_bus_timeout`）、中斷、異常回執、DB 還原後重跑，一律先呼叫 `lookup(event_id)`：
+1. 送出前先於同一交易核對租約（含 `lease_owner` 與本輪 `lease_until`，避免同 `worker_id` 舊程序覆寫新租約）並寫入待查標記（`last_error_code = publisher_unknown`）。
+2. 在 `SendJournal` 以 `(tenant_id, recommendation_version_id, aggregate_version)` 為業務動作槽位（`action_slot`）取得原子 `claim`，同時驗證不可變 `envelope_digest` 與 `identity_digest`（含 `publication_id` 與 `event_type`）：
+   - 若 DB 已紀錄 `attempt_count > 0`（非 `claim` 前鎖定／不可用重試）而 `m08_started` 缺少對應列，視為可偵測矛盾，**絕不補列或續送**，立即轉 `dead_letter`（`send_journal_db_contradiction`）。
+   - 首次送出前必須呼叫 `verify_send_ticket(claim)` 確認票據仍為最新且未 `confirmed`。
+   - 若前一次在 `claim` 之前遭遇暫時性 `send_journal_locked` / `send_journal_unavailable`，`m08_started` 確定未占用；解除鎖定或恢復儲存後，下一輪重試可安全重新 `claim` 並完成首次送出。
+3. 任何過期租約接手、逾時（含 `local_bus_timeout`）、非預期 `Exception`、中斷、異常回執、DB 還原後重跑，一律先呼叫 `lookup(event_id)`（並保留查詢前觀察到的 `ticket`）：
 
 | lookup 回覆分類 | 判定條件 | Worker 行為 |
 | --- | --- | --- |
 | `accepted`（已接受） | broker 回覆 `accepted`，且回傳信封／匯流排原件與本事件不可變信封完全相符 | 寫入 `confirmed=1` 並標記 `published`，**不重送** |
-| `confirmed_not_sent`（權威確認未送） | broker 權威回覆 `confirmed_not_sent` 且無矛盾信封；登記尚未 `confirmed=1` | 呼叫 `reclaim_for_confirmed_resend` 取得新票據後，**最多再送一次** |
-| `unconfirmed`（無法確認） | `not_found`、`unconfirmed`、逾時、例外、空值或格式不符 | **停止重送**；於 `max_attempts` 內僅重複 `lookup`，達上限轉 `dead_letter` 交人工處理 |
+| `confirmed_not_sent`（權威確認未送） | broker 權威回覆 `confirmed_not_sent` 且無矛盾信封；登記尚未 `confirmed=1` | 以查詢前觀察到的 `ticket` 呼叫 `reclaim_for_confirmed_resend` 做 CAS 換票，送出前再核對 DB 租約與新票據後，**最多再送一次**；若票據已被他人更新則回 `send_journal_claim_stale` 並重新查原 |
+| `unconfirmed`（無法確認） | `not_found`、`unconfirmed`、逾時、任何非 `LookupUnavailableError`／`NotImplementedError`／`DependencyUnavailableError` 的 `Exception`（如 `URLError`、`gaierror`、`ValueError`、`RuntimeError`）、空值或格式不符 | **停止重送且不中止同批其他事件**；於 `max_attempts` 內僅重複 `lookup`，達上限轉 `dead_letter` 交人工處理 |
 | `lookup_unavailable`（查詢不可用） | `LookupUnavailableError`、`NotImplementedError`、`DependencyUnavailableError` 或缺少 `lookup` | **立即停止重送**，轉 `dead_letter` 並保留 `lookup_unavailable` |
-| 信封不符／矛盾 | 同 `event_id` 對應不同租戶／版本／本文，或登記已 `confirmed=1` 但 broker 回稱未送 | **立即停止重送**，轉 `dead_letter` 交人工查核 |
+| 信封不符／矛盾 | 同 `event_id` 對應不同租戶／版本／本文，或票據未變且登記已 `confirmed=1` 但 broker 回稱未送 | **立即停止重送**，轉 `dead_letter` 交人工查核 |
+
+註：呼叫端若於 `publish` 拋出非預期 `Exception`，同樣不會中止整批其他事件；待查標記與 `m08_started` 占用均保留，並立即轉入查原流程（不得盲重送）。只有 `BaseException` 等程序中斷會中止行程，待租約過期後由接手者一律先查原。
 
 ## Outbox `last_error_code` 處置表
 
@@ -60,11 +73,14 @@
 | `send_journal_missing` | `dead_letter` | 登記檔遺失或無法存取。停止全部 worker，尋回原備份卷；禁止重建空檔冒充。 |
 | `send_journal_table_missing` | `dead_letter` | 登記檔為空或缺少 `m08_journal_meta` / `m08_envelope` / `m08_started`。停止全部 worker，禁止自動補表。 |
 | `send_journal_corrupted` | `dead_letter` | SQLite 檔損毀或 `schema_version` 不符。停止全部 worker，從權威來源與完整卷復原比對。 |
-| `send_journal_locked` | `retry` / `dead_letter` | 登記檔長時間被鎖定（如備份或異常程序持有寫鎖）。解除鎖定競爭後恢復。 |
-| `send_journal_unavailable` | `retry` / `dead_letter` | 磁碟或 I/O 異常導致登記不可讀寫。修復儲存後恢復。 |
-| `send_journal_unreserved` | `dead_letter` | DB 存在 outbox 事件但登記中無對應 `m08_envelope`（例如還原後誤掛空登記或舊資料未盤點）。停送人工核對。 |
+| `send_journal_locked` | `retry` / `dead_letter` | 首次 `claim` **之前**登記檔被鎖定（`m08_started` 確定未占用）。解除鎖定競爭後，下一輪重試可安全重新 `claim` 並恢復首次送出；若達 `max_attempts` 則轉 `dead_letter`。**注意**：若是命令寫入端（如撤回／更正的 `_emit`）當下遭鎖定，該事件不會寫入 `m08_envelope`，後續不會自動恢復，會直接成為 `send_journal_unreserved`（見下表）。 |
+| `send_journal_unavailable` | `retry` / `dead_letter` | 首次 `claim` **之前**磁碟或 I/O 異常導致登記不可讀寫（`m08_started` 確定未占用）。修復儲存後可安全重新 `claim` 恢復；命令寫入端失敗仍會落入 `send_journal_unreserved`。 |
+| `send_journal_locked_after_claim` | `retry` / `dead_letter` | 已建立占用或進入查原後登記檔被鎖定。解除鎖定後仍維持 `lookup_only` 並保留既有占用矛盾偵測，絕不直接重送。 |
+| `send_journal_unavailable_after_claim` | `retry` / `dead_letter` | 已建立占用或進入查原後登記檔不可讀寫。修復儲存後仍維持 `lookup_only` 並保留既有占用矛盾偵測，絕不直接重送。 |
+| `send_journal_claim_stale` | `retry` / `dead_letter` | 票據在首次送出前或 `lookup` 與 `reclaim_for_confirmed_resend` 之間已被另一程序更新（含對方已完成送出並寫入 `confirmed=1`）。本次不送出，於下一輪重新查原收斂。 |
+| `send_journal_unreserved` | `dead_letter` | DB 存在 outbox 事件但登記中無對應 `m08_envelope`（例如撤回／更正寫入當下登記被鎖定或故障、還原後誤掛空登記，或既有 DB 首次上線未盤點之存量列）。**解除鎖定後不會自動恢復或補送**。人工處置：1) 先向 broker 確認原 `event_id` 與信封未送出；2) 確認業務決定（如緊急撤回／更正）仍有效且未被更新版本取代；3) 保留原 `dead_letter` 紀錄並由維運與合規以受控對帳／新受控處置程序處理，禁止刪除或覆寫原登記檔。 |
 | `send_journal_envelope_mismatch` | `dead_letter` | 還原後的 outbox 信封內容／租戶／版本／類型與登記不符。停送調查資料篡改或還原錯誤。 |
-| `send_journal_db_contradiction` | `dead_letter` | DB 缺少對應 publication 或登記列與 DB 狀態矛盾。停送人工查核。 |
+| `send_journal_db_contradiction` | `dead_letter` | DB 缺少對應 publication、DB 已記錄曾嘗試（`attempt_count > 0` 且非 `claim` 前鎖定／不可用重試）但 `m08_started` 缺少對應列，或登記列與 DB 狀態矛盾。絕不自動補列或續送，停送人工查核。 |
 | `send_journal_action_conflict` | `dead_letter` | 同一 `(tenant_id, recommendation_version_id, aggregate_version)` 已被另一 `event_id` 占用（例如還原後重建事件 ID，或更正後回退再撤回）。停送查核原事件與業務決策。 |
 | `send_journal_broker_contradiction` | `dead_letter` | `SendJournal` 已記錄 `confirmed=1`，但 broker 回稱 `confirmed_not_sent`。停送排查 broker 遺失或回退。 |
 

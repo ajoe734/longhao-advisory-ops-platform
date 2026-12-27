@@ -20,10 +20,11 @@ import re
 import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event, Thread
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
+import urllib.error
 from uuid import UUID, uuid4, uuid5
 
 import psycopg
@@ -1184,3 +1185,155 @@ def test_pg16_cross_process_concurrent_outbox_workers_publish_once(pg, tmp_path)
     assert res1[0] + res2[0] == 1
     (stored,) = _repository(pg.dsn).snapshot().outbox.values()
     assert stored.status == "published"
+
+
+def test_pg16_f1_lookup_generic_exception_converges_without_blocking_withdrawal(pg):
+    app = _app(pg.dsn)
+    item = _publish(pg.db, app)
+    (first_event,) = app.repository.snapshot().outbox.values()
+    app.clock.advance(1)
+    app.service.withdraw_publication(
+        SUPERVISOR, item.publication.id, _withdraw_body(), expected_version=1, idempotency_key="wd:f1-pg",
+    )
+    sent = []
+    bus = Mock(spec=LocalEventBus)
+
+    def publish(env):
+        sent.append(env["event_type"])
+        if env["event_id"] == first_event.event_id:
+            raise TimeoutError("lost")
+        return "accepted"
+
+    bus.publish.side_effect = publish
+    bus.lookup.side_effect = urllib.error.URLError("refused")
+    for i in range(6):
+        OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once(f"pg-w{i}")
+        app.clock.advance(600)
+    assert sent == ["publication.created", "publication.withdrawn"]
+    by_type = {e.event_type: (e.status, e.attempt_count) for e in _repository(pg.dsn).snapshot().outbox.values()}
+    assert by_type == {"publication.created": ("dead_letter", 5), "publication.withdrawn": ("published", 0)}
+
+
+def test_pg16_f2_stale_confirmed_not_sent_across_restored_dbs(pg):
+    # Two restored PG16 DBs sharing one external SendJournal.
+    app = _app(pg.dsn)
+    _publish(pg.db, app)
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("lost")
+    bus.lookup.return_value = "not_found"
+    assert OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("first").retried == 1
+    app.clock.advance(10)
+
+    clone_db = "m08_stale_" + uuid4().hex
+    _clone_pg_database(pg.admin_uri, pg.db_name, clone_db)
+    clone_dsn = make_conninfo(pg.admin_uri, user="fixture_m08", dbname=clone_db)
+    repo_a = _repository(pg.dsn, send_journal_path=pg.send_journal_path)
+    repo_b = _repository(clone_dsn, send_journal_path=pg.send_journal_path)
+    broker = []
+    bus_a, bus_b = Mock(spec=LocalEventBus), Mock(spec=LocalEventBus)
+    bus_b.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    bus_b.publish.side_effect = lambda env: broker.append("B") or "accepted"
+
+    def lookup_a(_):
+        OutboxPublisher(repo_b, bus_b, clock=app.clock).run_once("B")
+        return LOOKUP_CONFIRMED_NOT_SENT
+
+    bus_a.lookup.side_effect = lookup_a
+    bus_a.publish.side_effect = lambda env: broker.append("A") or "accepted"
+    res_a = OutboxPublisher(repo_a, bus_a, clock=app.clock).run_once("A")
+    assert broker == ["B"]
+    assert (res_a.processed, res_a.retried, res_a.dead_lettered) == (0, 1, 0)
+    (ev_a,) = repo_a.snapshot().outbox.values()
+    assert (ev_a.status, ev_a.last_error_code) == ("retry", "send_journal_claim_stale")
+
+
+def test_pg16_f2_stale_confirmed_not_sent_same_db_same_worker_id(pg):
+    # Same PG16 DB, same worker_id lease takeover during lookup.
+    app = _app(pg.dsn)
+    _publish(pg.db, app)
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("lost")
+    bus.lookup.return_value = "not_found"
+    assert OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("first").retried == 1
+    app.clock.advance(10)
+
+    broker = []
+    bus_a, bus_b = Mock(spec=LocalEventBus), Mock(spec=LocalEventBus)
+    bus_a.publish.side_effect = lambda env: broker.append("A") or "accepted"
+    a_paused, b_sending = Event(), Event()
+    out_a = []
+
+    def lookup_a(_):
+        a_paused.set()
+        b_sending.wait(5)
+        return LOOKUP_CONFIRMED_NOT_SENT
+
+    bus_a.lookup.side_effect = lookup_a
+
+    def run_a():
+        try:
+            out_a.append(OutboxPublisher(_repository(pg.dsn), bus_a, clock=app.clock).run_once("outbox-1"))
+        except Exception as exc:
+            out_a.append(exc)
+
+    thread = Thread(target=run_a)
+    thread.start()
+    assert a_paused.wait(5)
+    app.clock.advance(31)
+    bus_b.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+
+    def publish_b(env):
+        broker.append("B")
+        b_sending.set()
+        thread.join(5)
+        return "accepted"
+
+    bus_b.publish.side_effect = publish_b
+    res_b = OutboxPublisher(_repository(pg.dsn), bus_b, clock=app.clock).run_once("outbox-1")
+    assert broker == ["B"] and res_b.processed == 1
+    assert len(out_a) == 1 and out_a[0].lease_lost == 1
+
+
+def test_pg16_f3_deleted_started_claim_halts_as_contradiction(pg):
+    app = _app(pg.dsn)
+    _publish(pg.db, app)
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("lost")
+    bus.lookup.return_value = "not_found"
+    assert OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("a").retried == 1
+    app.clock.advance(10)
+
+    with closing(sqlite3.connect(pg.send_journal_path, isolation_level=None)) as db:
+        db.execute("DELETE FROM m08_started")
+
+    lookup_before = bus.lookup.call_count
+    bus.publish.side_effect = None
+    bus.publish.return_value = "accepted"
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    res = OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock).run_once("b")
+    assert (res.dead_lettered, res.processed, bus.publish.call_count, bus.lookup.call_count) == (1, 0, 1, lookup_before)
+    (stored,) = _repository(pg.dsn).snapshot().outbox.values()
+    assert (stored.status, stored.last_error_code) == ("dead_letter", "send_journal_db_contradiction")
+    with closing(sqlite3.connect(pg.send_journal_path)) as db:
+        assert db.execute("SELECT count(*) FROM m08_started").fetchone() == (0,)
+
+
+def test_pg16_f5_transient_lock_before_first_claim_recovers(pg):
+    app = _app(pg.dsn)
+    _publish(pg.db, app)
+    short_journal = SendJournal(file=pg.send_journal_path, lock_timeout_seconds=0.05)
+    repo = _repository(pg.dsn, send_journal=short_journal)
+    bus = Mock(wraps=LocalEventBus())
+    with closing(sqlite3.connect(pg.send_journal_path, isolation_level=None)) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        first = OutboxPublisher(repo, bus, clock=app.clock).run_once("a")
+        db.execute("ROLLBACK")
+    assert (first.retried, bus.publish.call_count) == (1, 0)
+    (mid,) = repo.snapshot().outbox.values()
+    assert (mid.status, mid.last_error_code) == ("retry", "send_journal_locked")
+
+    app.clock.advance(10)
+    second = OutboxPublisher(repo, bus, clock=app.clock).run_once("b")
+    assert (second.processed, bus.publish.call_count, bus.lookup.call_count) == (1, 1, 0)
+    (done,) = repo.snapshot().outbox.values()
+    assert (done.status, done.attempt_count, done.last_error_code) == ("published", 1, None)

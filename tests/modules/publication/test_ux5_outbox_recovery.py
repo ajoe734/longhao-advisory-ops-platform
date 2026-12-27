@@ -14,10 +14,12 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import socket
 import sqlite3
-from threading import Barrier
+from threading import Barrier, Event, Thread
 import time
 from unittest.mock import Mock, call
+import urllib.error
 from uuid import uuid4
 
 import pytest
@@ -151,6 +153,63 @@ def _spawn_race_worker(state_snapshot, journal_path: str, broker_path: str, read
         second = first
     (event,) = repo.snapshot().outbox.values()
     return os.getpid(), (first.processed, first.retried, second.processed, event.status)
+
+
+def _spawn_stale_confirmed_worker(
+    state_snapshot,
+    journal_path: str,
+    broker_path: str,
+    ready_dir: str,
+    worker_id: str,
+    worker_label: str,
+):
+    """Two OS processes both observe confirmed_not_sent on the same journal ticket."""
+
+    class _BarrierBroker(_SharedBrokerFile):
+        def publish(self, envelope: dict) -> str:
+            event_id = envelope["event_id"]
+            body = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+            with self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("INSERT INTO calls (kind, event_id) VALUES ('publish', ?)", (event_id,))
+                db.execute(
+                    "INSERT INTO envelopes (event_id, body) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING",
+                    (event_id, body),
+                )
+                db.execute("COMMIT")
+            return "accepted"
+
+        def lookup(self, event_id: str) -> str:
+            with self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("INSERT INTO calls (kind, event_id) VALUES ('lookup', ?)", (event_id,))
+                row = db.execute("SELECT body FROM envelopes WHERE event_id=?", (event_id,)).fetchone()
+                db.execute("COMMIT")
+            if row is not None:
+                return LOOKUP_ACCEPTED
+            flag = Path(ready_dir, f"{worker_label}.looked_up")
+            if not flag.exists():
+                flag.write_text(str(os.getpid()), encoding="utf-8")
+                deadline = time.monotonic() + 10.0
+                while len(list(Path(ready_dir).glob("*.looked_up"))) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            return LOOKUP_CONFIRMED_NOT_SENT
+
+    journal = SendJournal(file=Path(journal_path), lock_timeout_seconds=5.0)
+    repo = InMemoryRepository(send_journal=journal)
+    repo.replace_for_test(state_snapshot)
+    broker = _BarrierBroker(Path(broker_path))
+    clock = FixedClock()
+    # Snapshot event has next_attempt_at = NOW + 2s from the prior timeout.
+    clock.advance(10)
+    first = OutboxPublisher(repo, broker, clock=clock).run_once(worker_id)
+    if first.processed == 0:
+        clock.advance(10)
+        second = OutboxPublisher(repo, broker, clock=clock).run_once(f"{worker_id}-recheck")
+    else:
+        second = first
+    (event,) = repo.snapshot().outbox.values()
+    return os.getpid(), (first.processed, first.retried, first.dead_lettered, second.processed, event.status, event.last_error_code)
 
 
 def _spawn_lock_holder(journal_path: str, locked_flag: str, release_flag: str):
@@ -517,12 +576,15 @@ def test_outbox_interruption_before_receipt_only_reconciles_the_attempted_event(
     broker = LocalEventBus()
     bus = Mock(wraps=broker)
 
+    class _ProcessInterrupted(BaseException):
+        pass
+
     def interrupted(envelope):
         broker.publish(envelope)
-        raise RuntimeError("interrupted before receipt")
+        raise _ProcessInterrupted("interrupted before receipt")
 
     bus.publish.side_effect = interrupted
-    with pytest.raises(RuntimeError, match="interrupted before receipt"):
+    with pytest.raises(_ProcessInterrupted, match="interrupted before receipt"):
         OutboxPublisher(repo, bus, clock=clock).run_once("interrupted")
     (first,) = broker.envelopes
     bus.publish.side_effect = None
@@ -556,19 +618,45 @@ def test_outbox_preexisting_unrecognized_reply_is_reconciled(m08, analyst, legac
     _publish_one(m08, analyst, f"legacy-{legacy_code}")
     repo, clock = m08["repository"], m08["clock"]
 
-    def old_retry(state):
+    def seed_claim_and_old_retry(state):
+        (event,) = state.outbox.values()
+        pub = state.publications[(TENANT, event.aggregate_id)]
+        # A legitimate prior attempt already created its m08_started claim row.
+        repo.send_journal.claim(event, pub.recommendation_version_id, lookup_only=False)
+        event.status = "retry"
+        event.attempt_count = 1
+        event.last_error_code = legacy_code
+        return event.event_id
+
+    original = repo.atomic(seed_claim_and_old_retry)
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.return_value = bus.lookup.return_value = LOOKUP_ACCEPTED
+    assert OutboxPublisher(repo, bus, clock=clock).run_once("restart").processed == 1
+    bus.publish.assert_not_called()
+    bus.lookup.assert_called_once_with(original)
+
+
+@pytest.mark.parametrize("legacy_code", ["publisher_not_accepted", "local_bus_timeout"])
+def test_outbox_preexisting_unrecognized_reply_without_journal_claim_halts_as_contradiction(m08, analyst, legacy_code):
+    _publish_one(m08, analyst, f"legacy-missing-claim-{legacy_code}")
+    repo, clock = m08["repository"], m08["clock"]
+
+    def old_retry_without_claim(state):
         (event,) = state.outbox.values()
         event.status = "retry"
         event.attempt_count = 1
         event.last_error_code = legacy_code
         return event.event_id
 
-    original = repo.atomic(old_retry)
+    original = repo.atomic(old_retry_without_claim)
     bus = Mock(spec=LocalEventBus)
-    bus.publish.return_value = bus.lookup.return_value = LOOKUP_ACCEPTED
-    assert OutboxPublisher(repo, bus, clock=clock).run_once("restart").processed == 1
-    bus.publish.assert_not_called()
-    bus.lookup.assert_called_once_with(original)
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    res = OutboxPublisher(repo, bus, clock=clock).run_once("restart")
+    assert (res.dead_lettered, res.processed, bus.publish.call_count, bus.lookup.call_count) == (1, 0, 0, 0)
+    stored = repo.snapshot().outbox[(TENANT, original)]
+    assert (stored.status, stored.last_error_code) == ("dead_letter", "send_journal_db_contradiction")
+    count = repo.send_journal._memory.execute("SELECT count(*) FROM m08_started").fetchone()[0]
+    assert count == 0
 
 
 # ---- restore & business version identity -----------------------------------
@@ -886,3 +974,391 @@ def test_cross_process_locked_journal_stops_send_with_inspectable_error(tmp_path
             release_flag.write_text("go", encoding="utf-8")
             holder_pid = holder.result(timeout=15)
     assert holder_pid != os.getpid()
+
+
+# ---- F1/F2/F3/F5 review-rework regressions (from 292bfb02) ----------------
+
+
+def _acquire_exclusive_lock(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("BEGIN EXCLUSIVE")
+    return db
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [urllib.error.URLError("refused"), socket.gaierror("dns"), ValueError("bad json"), RuntimeError("503")],
+    ids=["urlerror", "gaierror", "json", "runtime"],
+)
+def test_lookup_generic_exception_converges_to_dead_letter(m08, analyst, exc):
+    _publish_one(m08, analyst, "f1-lookup-generic-exc")
+    repo, clock = m08["repository"], m08["clock"]
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("lost")
+    bus.lookup.side_effect = exc
+    for i in range(12):
+        OutboxPublisher(repo, bus, clock=clock).run_once(f"w{i}")
+        clock.advance(600)
+    (event,) = repo.snapshot().outbox.values()
+    assert (event.status, event.attempt_count, event.last_error_code) == ("dead_letter", 5, "publisher_unknown")
+    assert (bus.publish.call_count, bus.lookup.call_count) == (1, 5)
+
+
+def test_poison_lookup_exception_does_not_block_later_withdrawal(m08, analyst, analyst_reviewer):
+    _, _, pub = _publish_one(m08, analyst, "f1-poison-blocks-withdrawal")
+    repo, clock = m08["repository"], m08["clock"]
+    (first,) = repo.snapshot().outbox.values()
+    clock.advance(1)
+    _withdraw_for_restore(m08, analyst_reviewer, pub)
+    sent = []
+    bus = Mock(spec=LocalEventBus)
+
+    def publish(env):
+        sent.append(env["event_type"])
+        if env["event_id"] == first.event_id:
+            raise TimeoutError("lost")
+        return "accepted"
+
+    bus.publish.side_effect = publish
+    bus.lookup.side_effect = urllib.error.URLError("refused")
+    for i in range(6):
+        OutboxPublisher(repo, bus, clock=clock).run_once(f"w{i}")
+        clock.advance(600)
+    assert sent == ["publication.created", "publication.withdrawn"]
+    by_type = {e.event_type: (e.status, e.attempt_count) for e in repo.snapshot().outbox.values()}
+    assert by_type == {"publication.created": ("dead_letter", 5), "publication.withdrawn": ("published", 0)}
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [urllib.error.URLError("refused"), ValueError("bad response"), RuntimeError("500")],
+    ids=["urlerror", "valueerror", "runtime"],
+)
+def test_publish_generic_exception_does_not_abort_batch_or_blind_resend(m08, analyst, analyst_reviewer, exc):
+    _, _, pub = _publish_one(m08, analyst, "f1-publish-generic-exc")
+    repo, clock = m08["repository"], m08["clock"]
+    (first,) = repo.snapshot().outbox.values()
+    clock.advance(1)
+    _withdraw_for_restore(m08, analyst_reviewer, pub)
+    publish_types = []
+    bus = Mock(spec=LocalEventBus)
+
+    def publish(env):
+        publish_types.append(env["event_type"])
+        if env["event_id"] == first.event_id:
+            raise exc
+        return "accepted"
+
+    bus.publish.side_effect = publish
+    bus.lookup.return_value = LOOKUP_UNCONFIRMED
+    res = OutboxPublisher(repo, bus, clock=clock).run_once("batch")
+    assert (res.processed, res.retried, res.dead_lettered) == (1, 1, 0)
+    assert publish_types == ["publication.created", "publication.withdrawn"]
+    by_type = {e.event_type: (e.status, e.last_error_code) for e in repo.snapshot().outbox.values()}
+    assert by_type == {
+        "publication.created": ("retry", "publisher_unknown"),
+        "publication.withdrawn": ("published", None),
+    }
+
+    # Generic exception on confirmed resend must also preserve pending-check marker without aborting.
+    clock.advance(10)
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    res2 = OutboxPublisher(repo, bus, clock=clock).run_once("resend")
+    assert (res2.processed, res2.retried, res2.dead_lettered) == (0, 1, 0)
+    created = repo.snapshot().outbox[(TENANT, first.event_id)]
+    assert (created.status, created.last_error_code, created.attempt_count) == ("retry", "publisher_unknown", 2)
+
+
+@pytest.mark.parametrize("rival_outcome", ["timeout", "accepted"])
+def test_stale_confirmed_not_sent_two_restored_repos_resends_once(m08, analyst, rival_outcome):
+    _publish_one(m08, analyst, f"f2-stale-restore-{rival_outcome}")
+    repo_a, clock = m08["repository"], m08["clock"]
+    (event,) = repo_a.snapshot().outbox.values()
+    broker = []
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("lost")
+    bus.lookup.return_value = "not_found"
+    OutboxPublisher(repo_a, bus, clock=clock).run_once("first")
+    clock.advance(10)
+
+    repo_b = type(repo_a)(send_journal=repo_a.send_journal)
+    repo_b.replace_for_test(repo_a.snapshot())
+    bus_a, bus_b = Mock(spec=LocalEventBus), Mock(spec=LocalEventBus)
+
+    def publish_b(env):
+        broker.append("B")
+        if rival_outcome == "timeout":
+            raise TimeoutError("lost")
+        return "accepted"
+
+    bus_b.publish.side_effect = publish_b
+    bus_b.lookup.side_effect = [LOOKUP_CONFIRMED_NOT_SENT]
+
+    def lookup_a(_):
+        # Answer was true before A stalled while B rotated the ticket and sent.
+        OutboxPublisher(repo_b, bus_b, clock=clock).run_once("B")
+        return LOOKUP_CONFIRMED_NOT_SENT
+
+    bus_a.lookup.side_effect = lookup_a
+    bus_a.publish.side_effect = lambda env: broker.append("A") or "accepted"
+    res_a = OutboxPublisher(repo_a, bus_a, clock=clock).run_once("A")
+    assert broker == ["B"]
+    assert (res_a.processed, res_a.retried, res_a.dead_lettered) == (0, 1, 0)
+    stored_a = repo_a.snapshot().outbox[(TENANT, event.event_id)]
+    assert (stored_a.status, stored_a.last_error_code) == ("retry", "send_journal_claim_stale")
+
+    # On retry, A re-queries instead of hitting broker_contradiction or resending.
+    clock.advance(10)
+    bus_a.lookup.side_effect = None
+    bus_a.lookup.return_value = LOOKUP_ACCEPTED
+    assert OutboxPublisher(repo_a, bus_a, clock=clock).run_once("A-recheck").processed == 1
+    assert broker == ["B"]
+
+
+def test_stale_confirmed_not_sent_same_db_same_worker_id_resends_once(m08, analyst):
+    _publish_one(m08, analyst, "f2-stale-same-worker")
+    repo, clock = m08["repository"], m08["clock"]
+    broker = []
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("lost")
+    bus.lookup.return_value = "not_found"
+    OutboxPublisher(repo, bus, clock=clock).run_once("first")
+    clock.advance(10)
+
+    bus_a, bus_b = Mock(spec=LocalEventBus), Mock(spec=LocalEventBus)
+    bus_a.publish.side_effect = lambda env: broker.append("A") or "accepted"
+    a_paused, b_sending = Event(), Event()
+
+    def lookup_a(_):
+        a_paused.set()
+        b_sending.wait(5)
+        return LOOKUP_CONFIRMED_NOT_SENT
+
+    bus_a.lookup.side_effect = lookup_a
+    out_a = []
+
+    def run_a():
+        try:
+            out_a.append(OutboxPublisher(repo, bus_a, clock=clock).run_once("outbox-1"))
+        except Exception as exc:
+            out_a.append(exc)
+
+    thread = Thread(target=run_a)
+    thread.start()
+    assert a_paused.wait(5)
+    clock.advance(31)
+    bus_b.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+
+    def publish_b(env):
+        broker.append("B")
+        b_sending.set()
+        thread.join(5)
+        return "accepted"
+
+    bus_b.publish.side_effect = publish_b
+    res_b = OutboxPublisher(repo, bus_b, clock=clock).run_once("outbox-1")
+    assert broker == ["B"]
+    assert res_b.processed == 1
+    assert len(out_a) == 1 and out_a[0].lease_lost == 1
+
+
+def test_first_send_verifies_ticket_still_valid_before_publish(m08, analyst):
+    _publish_one(m08, analyst, "f2-first-send-ticket")
+    repo, clock = m08["repository"], m08["clock"]
+    (event,) = repo.snapshot().outbox.values()
+    real_claim = repo.send_journal.claim
+
+    def rotate_ticket_after_claim(*args, **kwargs):
+        claim = real_claim(*args, **kwargs)
+        repo.send_journal._memory.execute(
+            "UPDATE m08_started SET ticket='superseded-ticket' WHERE action_slot=?",
+            (claim.action_slot,),
+        )
+        return claim
+
+    repo.send_journal.claim = rotate_ticket_after_claim
+    bus = Mock(spec=LocalEventBus)
+    res = OutboxPublisher(repo, bus, clock=clock).run_once("stale-first")
+    assert (res.processed, res.retried, res.dead_lettered, bus.publish.call_count) == (0, 1, 0, 0)
+    stored = repo.snapshot().outbox[(TENANT, event.event_id)]
+    assert (stored.status, stored.last_error_code) == ("retry", "send_journal_claim_stale")
+
+
+def test_cross_process_stale_confirmed_not_sent_resends_once(tmp_path, analyst):
+    journal_path = tmp_path / "journal.sqlite3"
+    SendJournal.provision(journal_path)
+    world = _file_m08(journal_path)
+    _publish_one(world, analyst, "f2-xproc-stale")
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("lost")
+    bus.lookup.return_value = "not_found"
+    OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("first")
+    world["clock"].advance(10)
+    snapshot = world["repository"].snapshot()
+
+    broker_path = tmp_path / "broker.sqlite3"
+    broker = _SharedBrokerFile.create(broker_path)
+    ready_dir = tmp_path / "barrier"
+    ready_dir.mkdir()
+
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+        f1 = pool.submit(_spawn_stale_confirmed_worker, snapshot, str(journal_path), str(broker_path), str(ready_dir), "w1", "p1")
+        f2 = pool.submit(_spawn_stale_confirmed_worker, snapshot, str(journal_path), str(broker_path), str(ready_dir), "w2", "p2")
+        pid1, r1 = f1.result(timeout=30)
+        pid2, r2 = f2.result(timeout=30)
+
+    assert len({pid1, pid2, os.getpid()}) == 3
+    pub_calls, lkp_calls = broker.counts()
+    assert pub_calls == 1 and lkp_calls >= 2
+    assert r1[4] == "published" and r2[4] == "published"
+    assert [r1[5], r2[5]] == [None, None]
+
+
+def test_deleted_started_claim_while_db_attempted_halts_as_contradiction(tmp_path, analyst):
+    journal_path = tmp_path / "journal.sqlite3"
+    SendJournal.provision(journal_path)
+    world = _file_m08(journal_path)
+    _publish_one(world, analyst, "f3-deleted-started")
+    clock = world["clock"]
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError("lost")
+    bus.lookup.return_value = "not_found"
+    assert OutboxPublisher(world["repository"], bus, clock=clock).run_once("a").retried == 1
+    clock.advance(10)
+
+    with closing(sqlite3.connect(journal_path, isolation_level=None)) as db:
+        db.execute("DELETE FROM m08_started")
+
+    lookup_before = bus.lookup.call_count
+    bus.publish.side_effect = None
+    bus.publish.return_value = "accepted"
+    bus.lookup.return_value = LOOKUP_CONFIRMED_NOT_SENT
+    res = OutboxPublisher(world["repository"], bus, clock=clock).run_once("b")
+    assert (res.dead_lettered, res.processed, bus.publish.call_count, bus.lookup.call_count) == (1, 0, 1, lookup_before)
+    (stored,) = world["repository"].snapshot().outbox.values()
+    assert (stored.status, stored.last_error_code) == ("dead_letter", "send_journal_db_contradiction")
+    with closing(sqlite3.connect(journal_path)) as db:
+        assert db.execute("SELECT count(*), max(confirmed) FROM m08_started").fetchall() == [(0, None)]
+
+
+def test_legitimate_crash_between_prepare_and_claim_remains_lookup_only(tmp_path, analyst):
+    journal_path = tmp_path / "journal.sqlite3"
+    SendJournal.provision(journal_path)
+    world = _file_m08(journal_path)
+    _publish_one(world, analyst, "f3-crash-after-prepare")
+    repo, clock = world["repository"], world["clock"]
+
+    class _Crash(BaseException):
+        pass
+
+    orig_claim = repo.send_journal.claim
+
+    def crash_before_claim(*args, **kwargs):
+        raise _Crash("crash between prepare and claim")
+
+    repo.send_journal.claim = crash_before_claim
+    bus = Mock(spec=LocalEventBus)
+    bus.lookup.return_value = "not_found"
+    with pytest.raises(_Crash):
+        OutboxPublisher(repo, bus, clock=clock).run_once("crashed")
+    repo.send_journal.claim = orig_claim
+
+    # Crash left last_error_code=publisher_unknown and attempt_count=0 (no m08_started row yet).
+    clock.advance(31)
+    res = OutboxPublisher(repo, bus, clock=clock).run_once("recovered")
+    assert (res.retried, res.dead_lettered, bus.publish.call_count, bus.lookup.call_count) == (1, 0, 0, 1)
+    (stored,) = repo.snapshot().outbox.values()
+    assert (stored.status, stored.last_error_code) == ("retry", "publisher_unknown")
+
+
+def test_post_claim_journal_lock_preserves_contradiction_detection(tmp_path, analyst):
+    journal_path = tmp_path / "journal.sqlite3"
+    SendJournal.provision(journal_path)
+    world = _file_m08(journal_path, lock_timeout_seconds=0.05)
+    _publish_one(world, analyst, "f3-post-claim-lock")
+    repo, clock = world["repository"], world["clock"]
+    orig_verify = repo.send_journal.verify_send_ticket
+    holder = {}
+
+    def lock_before_verify(claim):
+        holder["conn"] = _acquire_exclusive_lock(journal_path)
+        return orig_verify(claim)
+
+    repo.send_journal.verify_send_ticket = lock_before_verify
+    bus = Mock(spec=LocalEventBus)
+    res = OutboxPublisher(repo, bus, clock=clock).run_once("a")
+    holder["conn"].execute("ROLLBACK")
+    holder["conn"].close()
+    repo.send_journal.verify_send_ticket = orig_verify
+
+    assert (res.retried, bus.publish.call_count) == (1, 0)
+    (stored,) = repo.snapshot().outbox.values()
+    assert (stored.status, stored.last_error_code) == ("retry", "send_journal_locked_after_claim")
+
+    # Even if m08_started disappears afterward, the post-claim retry must halt as contradiction.
+    with closing(sqlite3.connect(journal_path, isolation_level=None)) as db:
+        db.execute("DELETE FROM m08_started")
+    clock.advance(10)
+    res2 = OutboxPublisher(repo, bus, clock=clock).run_once("b")
+    assert (res2.dead_lettered, bus.publish.call_count) == (1, 0)
+    (stored2,) = repo.snapshot().outbox.values()
+    assert (stored2.status, stored2.last_error_code) == ("dead_letter", "send_journal_db_contradiction")
+
+
+def test_transient_lock_before_first_claim_recovers_and_publishes_once(tmp_path, analyst):
+    journal_path = tmp_path / "journal.sqlite3"
+    SendJournal.provision(journal_path)
+    world = _file_m08(journal_path, lock_timeout_seconds=0.05)
+    _publish_one(world, analyst, "f5-lock-before-claim")
+    bus = Mock(wraps=LocalEventBus())
+    conn = _acquire_exclusive_lock(journal_path)
+    first = OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("a")
+    conn.execute("ROLLBACK")
+    conn.close()
+    assert (first.retried, bus.publish.call_count) == (1, 0)
+    (mid,) = world["repository"].snapshot().outbox.values()
+    assert (mid.status, mid.last_error_code) == ("retry", "send_journal_locked")
+
+    world["clock"].advance(10)
+    second = OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("b")
+    assert (second.processed, bus.publish.call_count, bus.lookup.call_count) == (1, 1, 0)
+    (done,) = world["repository"].snapshot().outbox.values()
+    assert (done.status, done.attempt_count, done.last_error_code) == ("published", 1, None)
+
+
+def test_transient_lock_at_withdrawal_persists_db_and_halts_as_unreserved(tmp_path, analyst, analyst_reviewer):
+    journal_path = tmp_path / "journal.sqlite3"
+    SendJournal.provision(journal_path)
+    world = _file_m08(journal_path, lock_timeout_seconds=0.05)
+    _, _, pub = _publish_one(world, analyst, "f5-lock-withdrawal")
+    bus = Mock(wraps=LocalEventBus())
+    assert OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("a").processed == 1
+
+    conn = _acquire_exclusive_lock(journal_path)
+    assert _withdraw_for_restore(world, analyst_reviewer, pub)["state"] == "withdrawn"
+    conn.execute("ROLLBACK")
+    conn.close()
+
+    res = OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("b")
+    assert (res.dead_lettered, res.processed, bus.publish.call_count) == (1, 0, 1)
+    by_type = {e.event_type: (e.status, e.attempt_count, e.last_error_code) for e in world["repository"].snapshot().outbox.values()}
+    assert by_type == {
+        "publication.created": ("published", 0, None),
+        "publication.withdrawn": ("dead_letter", 1, "send_journal_unreserved"),
+    }
+
+
+def test_precutover_unreserved_pending_event_dead_letters(tmp_path, analyst):
+    journal_path = tmp_path / "journal.sqlite3"
+    SendJournal.provision(journal_path)
+    world = _file_m08(journal_path)
+    _publish_one(world, analyst, "f5-precutover-unreserved")
+    # Simulate an existing DB cut over to a freshly provisioned SendJournal with no reservation.
+    with closing(sqlite3.connect(journal_path, isolation_level=None)) as db:
+        db.execute("DELETE FROM m08_envelope")
+    bus = Mock(wraps=LocalEventBus())
+    res = OutboxPublisher(world["repository"], bus, clock=world["clock"]).run_once("cutover")
+    assert (res.dead_lettered, res.processed, bus.publish.call_count) == (1, 0, 0)
+    (stored,) = world["repository"].snapshot().outbox.values()
+    assert (stored.status, stored.last_error_code) == ("dead_letter", "send_journal_unreserved")
