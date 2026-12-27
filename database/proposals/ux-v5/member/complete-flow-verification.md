@@ -197,3 +197,26 @@ Claude 原件位於 .artifacts/ux5-member-dev-13-review-1991af15。組裝複本�
 - C/D 差異案須固定原來源及提報時已知最新版，重新核對當下授權。E 新矛盾覆蓋舊核定，原 JSONB 需保留歷程。
 - F/J mismatch 須保持原請求，pending 不得結算。G 刪除以本人契約清冊核權。K/L 事件身分及契約人員結案須可追溯。
 - H Profile 變更後仍計入 1/1。M 工作區 active 更新與顧問權限不一致。I 本機禁止瀏覽器，需 Supervisor 指派 hosted 取證。
+
+### 第四輪修補矩陣（優先於前三輪數字）
+
+同步 dev `33f6414aef08e5eddf109443161a2f0ce262981f`，含 M08 #655。程式與測試 head `581d60d0d5a130770823faffc2a44b40e6017340`。沿用上方一次性複本命令，改用本段 base、code，先驗公開倉庫再連結管理端依賴。完整接合包 SHA-256 `6425e067612be94461c51823558556637f1fa958bf188d5e007c3e25fee9d39d`，22 檔，套入該 code 的 tree `45c89e66a653dabc936b4d2980b9935d3fd57ea6`。程式之後的驗證文件依候選 SHA 取得。僅在隔離複本組裝，未直接改動共用路徑。
+
+重現依據為 Claude 在 1991af15 的 review.md、兩份 test_zz_probe 與 zz.test.mjs。於本工作樹 .artifacts/recheck13 重跑兩份 pytest probe 與兩個決策檔，輸出 .artifacts/old.log。P6 自帶無效撤回欄位，改用 Q6 正確的 M08 請求。舊版原始總數 40 過、3 敗、1 設定錯誤（含 P6、M05 兩個 503 反例與 M05 啟動錯誤），只以可重現的正式行為判定。探針印出的值由以下有斷言的正式測試接手。
+
+| 項 | 修正與證據 |
+|---|---|
+| A | M05 DecisionInbox._view 僅預覽帶來源快照的 M02 案件，衝突中不查。初版只略過衝突，組裝 decision 全目錄 168 過、1 敗及同案 teardown 錯誤，查明仍重查已核定的舊回執，補上快照條件。保留原本兩項 503 與核定後禁止重查的測試。 |
+| B | M08 撤回後 Q6 原採納 200、追蹤 201。SyntheticMemberInputs 對投影逐次重核原發布、受眾及 M07 簽章，並接收 publication.withdrawn。test_round4_publication 覆蓋撤回與撤銷後決策隱藏、採納 404、追蹤 403。簽章測試在進件前給合成法遵主管該投組權限及本人證據，未授權的首次嘗試為 404。 |
+| C/D | 原 P7 換來源 404、P3 沿用 v2 得 200。_report_discrepancy 保存快照及可驗的提報版本，_resolve_discrepancy 先守當下授權再取原版。test_round4_publication[refresh] 在無可信對帳資料時仍拒絕，原案資料補齊後可維持原版。test_round3_verified_correction 只讓真正的新版通過，未知基準不可認定更正。 |
+| E | P2 第二次衝突抹掉第一次理由。_bind_source 在 JSONB history 追加保留核定者、理由與來源，API 不外露歷程。test_round4_history_survives_second_conflict_and_restart 走 PG 重啟。 |
+| F/J | P8 錯配後第二次建立成功，Q4 五次待查均計結算。_pending_reference、_reconcile_reference 與抽屜保留原請求，待查不寫入，test_round4_pending_worker 驗五次零結算、原 ID 不變、真實查無才解除。 |
+| G | P1 終止後請求刪除 404。execute 與 handler 核本人契約。test_round4_terminated_privacy 驗他人 404、本人可請求及後續撤回。WithdrawalPanel 從獨立授權清單提交，JSDOM 驗 If-Match、冪等鍵及實際送出欄位。 |
+| H | P9 Profile 失效後仍 1/1，現在 0/1。test_round4_profile_coverage 與 test_round3_assembled_history 覆蓋 Profile 與啟用分鐘。服務日數、三段啟用時間及越權件數待核定，差異與六子流程見 [第四輪範圍](../../../../tests/modules/member_portfolio/ux5-member-subflow-behavior.md)。 |
+| I | 舊 CI [52096529147](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52096529147) 的 ux5-uat artifact 17973004398 中 member/receipt.json 為 BLOCKED。1280 初讀及重讀的 Pantheon Agent reference 多出「（非 pool）」，將說明移至欄位外。舊 Chrome 圖不能抵新版本。四個 1440×900 繁中畫面均需 hosted 新證據，僅 S09.1 有現役入口，另三頁需 Supervisor 安排範圍及執行者。 |
+| K/L | P5 同版兩筆暫停原共用 ID。handoff_id 納入事件，原事件重播不重建。P11 sales 原得 200，現 403。GET 回傳 review_id、version，契約人員 POST /member-portfolio-workspaces/{contract_id}/remaining-review-resolutions，結案後待辦清單排除該筆。test_round4_remaining_review、test_round4_review_resolution_survives_restart 驗授權、重放、重啟與重複結案。 |
+| M | P10 啟用時未列可執行更新，主管看到無權表單。detail 補更新與指派顧問動作，DecisionCard 依後端動作呈現。HTTP 與 JSDOM 覆蓋不同角色。 |
+
+### 接回界線
+
+M02 路由及事件需由共用 steward 套用接合包，新增契約角色結案命令、回傳待辦版本、動作列與 M02 消費撤回事件。既有 M08 payload 不變。提案 SQL 增加結案歷史表，15 張表檢查強制 RLS，未變更核心 migration。M02 交易在隔離 PG 驗證，跨域與外部服務只使用合成轉接。未操作任何外部專案。UX5-MEMBER 仍保留 UX5-RESEARCH 相依、正式政策、供應商驗證、operational_acceptance_sha、ux_v5_acceptance_report 與同版獨審及 CI。
