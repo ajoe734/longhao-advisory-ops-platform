@@ -1294,6 +1294,8 @@ def test_g02_g05_transfer_and_correct_without_rewriting_history(desk, actors):
         return desk.service.source_cohorts(actors.supervisor(), "S01", correlation_id=new_id()).data["cohorts"][0]
 
     original = batch()
+    desk.refused("validation_failed", case, "transfer", ValidationError, actor=actors.supervisor(),
+                 owner_id=actors.sales_id_2, reason=None)
     transfer = _case_write(desk, case, actors.supervisor(), 2, action="transfer", owner_id=actors.sales_id_2, reason="交接")
     assert transfer["original_owner_id"] == actors.sales_id
     assert transfer["opportunity"]["owner_id"] == actors.sales_id_2
@@ -1328,7 +1330,7 @@ def test_g08_g09_missed_calls_and_unapproved_promise(desk, actors):
     desk.refused("promise_review_pending", case, "recommend")
 
 
-def test_g17_g18_g20_stop_preserves_the_batch_and_trial(desk, actors):
+def test_g17_g20_stop_preserves_the_batch_and_trial(desk, actors):
     desk.signal("S01")
     desk.generate("S01")
     before = desk.state.source_assignments

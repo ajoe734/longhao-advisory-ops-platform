@@ -496,7 +496,7 @@ class SourceCrmService(CrmService):
         self._body(body, {"action"} | required | optional, {"action"} | required)
         command = {name: body.get(name) for name in required | optional}
         for name, limit in (("next_step", 500), ("need_summary", 500), ("reason", 500)):
-            if command.get(name) is not None:
+            if name in required or command.get(name) is not None:
                 command[name] = self._text(command[name], name, limit).strip()
                 if not command[name]:
                     raise ValidationError(f"{name} is required", field_name=name)

@@ -5,7 +5,7 @@ from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso, onboard_customer, seed_business_configuration, seed_configuration
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
 from tests.modules.ownership_pool.test_ux5_attribution_subflow_behavior import (
-    WINDOWS, CHECKER, S01, SUPERVISOR, clock, claimed, desk, rule, rule_step, source_deal,
+    WINDOWS, CHECKER, S01, SUPERVISOR, clock, claimed, desk, enact, rule, rule_step, source_deal,
 )
 
 ANNUAL = ("member-a", "合成客戶甲", "+886900000101")
@@ -114,3 +114,58 @@ def test_g26b_someone_who_lost_the_claim_cannot_open_a_second_sales_case(desk):
         "customer_id": customer, "type": "reactivation", "service_code": "RESEARCH_ACCESS", "reason_code": "pool_redevelopment",
         "owner_id": desk.actor(actor), "due_at": iso(now())}).status_code for actor in ("sales", "sales-2")]
     assert opened == [201, 409]
+
+
+def leave(desk, person, at=None):
+    return desk.send("hr-operator", "/ownership/departures", {
+        "employee_id": desk.actor(person), "effective_at": iso(at or now()), "reason_code": "resignation",
+        "hr_evidence_asset_id": desk.asset("合成離職證明").asset_id})
+
+
+def test_g03a_a_departed_person_gets_no_new_case_and_cannot_act_on_old_ones(desk):
+    desk.policy()
+    row = next(row for row in desk.generate() if desk.seller(row) == "sales")
+    assert leave(desk, "sales").status_code == 202
+    added = desk.call(SUPERVISOR, "POST", "/crm/sources/S07/generations", {"number": 1}, etag='"1"').body["decisions"]
+    acted = desk.send("sales", f"/crm/opportunities/{row['opportunity_id']}/source-case", {"action": "recommend"}, '"1"')
+    given = [item for item in added if item["owner_id"] == desk.actor("sales")]
+    assert (len(given), acted.status_code) == (0, 403)
+
+
+def test_g03b_a_late_departure_record_still_revokes_access(desk):
+    customer = lapsed(desk)
+    desk.assign(customer, "sales")
+    response = leave(desk, "sales", now() - timedelta(hours=1))
+    assert response.status_code == 202, code(response)
+
+
+def test_g18_changed_campaign_explains_the_missing_comparison(desk, clock):
+    desk.generate()
+    enact(desk, clock, 2, '"1"')
+    desk.leads(6, clock.now, campaign="新活動")
+    desk.generate()
+    clock.advance(days=8)
+    report = desk.read(SUPERVISOR, S01 + "/cohorts")
+    assert report["comparisons"] == []
+    assert any(row["reason"] == "multiple_changes" and not row["direct_attribution"]
+               and "campaign" in row["changed"] and row["after"]["campaign"] == "新活動"
+               for row in report["comparison_limits"])
+    assert desk.read("marketing", S01 + "/cohorts")["comparison_limits"] == []
+
+
+def test_g26_wrong_receipt_and_duplicate_open_do_not_create_cases(desk):
+    customer = lapsed(desk)
+    entry, path, etag = desk.available(customer)
+    body = {"customer_id": customer, "type": "reactivation", "service_code": "RESEARCH_ACCESS",
+            "reason_code": "pool_redevelopment", "owner_id": desk.actor("sales"), "due_at": iso(now()),
+            "source_pool_entry_id": entry["id"]}
+    before = desk.state("M10").opportunities
+    assert code(desk.send("sales", "/crm/opportunities", body)) == (409, "claim_not_current")
+    desk.call("sales", "POST", path, desk.pool_claim("sales"), etag=etag)
+    forged = {**body, "source_pool_entry_id": str(uuid4())}
+    assert code(desk.send("sales", "/crm/opportunities", forged)) == (409, "claim_not_current")
+    assert desk.state("M10").opportunities == before
+    desk.call("sales", "POST", "/crm/opportunities", body)
+    after = desk.state("M10").opportunities
+    assert code(desk.send("sales", "/crm/opportunities", body)) == (409, "duplicate_open_opportunity")
+    assert desk.state("M10").opportunities == after
