@@ -166,10 +166,13 @@ class RecoverySources:
                                  "legendflow_correction_unknown", "legendflow_correction_timeout",
                                  "unconfirmed_correction_receipt"}):
                 continue
+            # M01 resolves a correction once, independently of its notification.
+            # Preserve the sent revision recorded by existing closures.
+            result_revision = request.version - int(request.resolution is not None) if sent else 0
             yield Original(kind, uid, request.version, request.registration_id, "LegendFlow",
                            request.provider_reference, _fingerprint(uid), None, "sent" if sent else job.last_error_code,
                            "succeeded" if sent else "unknown", request.created_at, request.updated_at,
-                           None, request.version, request.version)
+                           None, request.version, result_revision)
 
     def read(
         self, principal: Principal, kind: str, now: datetime, original_id: str | None = None,
