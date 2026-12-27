@@ -2,14 +2,14 @@
 
 ## 交付邊界及版本
 
-本卡交付一份可重現的同庫修補，供 [UX5-BONUS](../../../../project/ux-v5-workpackets/UX5-BONUS.md) W01–W05 接回。工作分支 `codex2/ux5-bonus-dev-8` 起點 `a4067f57fa163117ccca4e13b54d7f279c756455`。完整修補與入口的提交為 `851eec8007b6fe2f4c00394eb02da56a0e0a9596`，後續證據提交的 SHA 以同一 PR head 和原生 handoff 為準。
+本卡交付一份可重現的同庫修補，供 [UX5-BONUS](../../../../project/ux-v5-workpackets/UX5-BONUS.md) W01–W05 接回。工作分支 `codex2/ux5-bonus-dev-8` 起點 `a4067f57fa163117ccca4e13b54d7f279c756455`。完整修補與入口的提交為 `b4b5f5876de36a085c78a9a5b6bfb9c8e607290f`，後續證據提交的 SHA 以同一 PR head 和原生 handoff 為準。
 
 | 校驗項 | 記錄 |
 |---|---|
 | 套用基準 | `8da16ff86ff1bacd72d298b10f28f764b8e021fe`，原正式分支 `claude/ux5-bonus-dev-8` 同版 |
-| [完整修補](complete-flow.patch) | SHA-256 `e6236d43f334c06af7a15f4b7afcc379c54194091f9754a39a37eb33ece025a5`，44 檔，+9013 / −4405 |
-| 套用後 Git tree | `96629adbd2593f6f1a83e30c2c5a7a24c68e10fb`。以獨立 index 執行 `git read-tree`、`git apply --cached --whitespace=error`、`git write-tree`。和 Python 實跑副本逐檔比對，後續差異只有 M12 README 和畫面測試的等待條件。畫面另以本版重新套用實跑 |
-| dev 相容性 | 另對 `fdf453d0aaa6e8f1ef8df690ddaa90c6aa851c3c` 獨立 index 執行 `git apply --cached --check` 退出 0。此版修改 synthetic_projections.py 的其他段落。行為實跑依上列固定基準 |
+| [完整修補](complete-flow.patch) | SHA-256 `bd508bbc6fa72d20574f71cb439cc5dcb9eb98f444402cd6d217f6bc0bed5d3d`，44 檔，+9213 / −4424 |
+| 套用後 Git tree | `fe64aff943c7077b3a8003af03f01ec3bb1ed75e`。以獨立 index 執行 `git read-tree`、`git apply --cached --whitespace=error`、`git write-tree`。與隔離副本的 44 個修補路徑逐檔比對無差異 |
+| dev 相容性 | 另對 `fdf453d0aaa6e8f1ef8df690ddaa90c6aa851c3c` 獨立 index 執行 `git apply --cached --check` 退出 0。新版 2aa55ba7 的五檔衝突及接回對帳見下節。行為實跑依上列固定基準 |
 | 隔離入口 | [test_ux5_bonus_complete_flow.py](../../../../tests/diagnostics/test_ux5_bonus_complete_flow.py) 使用 git archive 後套用、反向檢查、分程序跑測試。僅需本庫完整基準、Python 開發環境、Node 22 和已安裝的 admin 依賴 |
 
 ```bash
@@ -66,7 +66,21 @@ git apply --stat database/proposals/ux-v5/bonus/complete-flow.patch
 | USER-11、W05 | 84.45 可被拆為 25.34 與 59.12 | compute_split 由試算與 worker 共用，超額一個最小單位由業務負擔。合成 563 × 15% 得 25.34、59.11、0。48,000 組守恆檢查。BIZ-COM-05 待財務確認，例外批只准退回。正式 finance_confirmations 預設空，依租戶與政策摘要限制核定、組批及付款核准 |
 | 退款守恆 | 原稿進行已付追調後把 1028.57 讀成 1013.57 | _payable_entry_amount 對已付列保留回執。33.33、33.33、33.34 三筆全退尚餘 0.01，BIZ-COM-06 保留未決，拒絕組批且不得自行重扣。未另定費率或套用 USER-11 |
 
-## 執行紀錄
+## PR #646 首輪退修與重驗
+
+Antigravity 首輪鎖定 `44e25f35a4762a0639b61675a6eac31a27234aba`，舊 patch SHA-256 為 `e6236d43f334c06af7a15f4b7afcc379c54194091f9754a39a37eb33ece025a5`，舊樹 `96629adbd2593f6f1a83e30c2c5a7a24c68e10fb`。先匯出同一基準套用舊版，加入本輪測例重現，再改正式函式。本輪修補提交見頁首，紀錄位於同機 `/tmp/b8fix.ibFf/`。重跑舊版時只將新樹的 tests/modules/{bonus,commissions} 測例帶入舊樹。
+
+| 退修項與接回位置 | 舊版重現 | 修後結果與證據 |
+|---|---|---|
+| F1 · viewState.matchesComparison、test_ux5_policy_comparison.http_sample | 真實 HTTP 爭議列保留轉換 ID、未核准且業務為空，畫面報共同基礎無法核對 | 依核准布林值驗證業務是否為空。jsdom 顯示「無已核定促成」，接著仍能顯示核准列及成本差額。old-ui → new-ui |
+| F2 · service.approve_commission_payout_batch、G2/G4 | b1 部分拒付後，b2 送出前退回，b3 原批清單為空。首次組批即退回仍把批號寫入退款和追調 | 釋放時清除首次占用或回復該租戶、分錄的原拒付列。b3 僅一列，批及列皆指 b1。未送出兩處均為 null，已付兩處皆保留原批。初次測例將內部 reversed 當成 HTTP 狀態，改用實際 failed 後重現 2 敗 1 過。old-f2 → new-http |
+| F3 · service.lookup_commission_payout、G1、test_unknown_lookup_control | 兩次 409 稽核由 16 增至 17。unknown 配零摘要回 200 | 前置查核和提供者 DomainError 寫拒絕稽核，交易內沿用 _run_command。兩次拒絕增 2 筆。錯摘要回 422、批及冪等記錄不變，正確摘要回 200 且仍待對帳。old-http → new-http |
+| F4 · PolicyPanel.read、decide、submitDraft、RunPanel.sendBack | 412、503 清空上次結果，新草案未等影響查詢便可送核，退回晚到清空新批 | 同 ID 保留唯讀舊值，顯示版本 5 或過期提示。新草案先查 impact，顯示 prior 差額 12 TWD 且回溯證據必填。退回依請求序號忽略舊回應。old-ui → new-ui |
+| F5 · complete-flow.sql | 舊提案 20 條，缺兩表稽核授權，沿用 M12/001 的兩個函式未涵蓋新增條件 | GRANT SELECT 給 longhao_audit。guard_live_run 補品質、週年、追回三項未決阻擋，guard_policy_version_terms 禁止 returned 改狀態。pglast.parse_sql 解析 23 條，parse_plpgsql 逐一解析三個函式，退出 0。未執行 PG |
+
+窄範圍 HTTP 使用下節的安全 C loader 與 `pytest -q --tb=short tests/modules/bonus -k 'gap_g1_unknown or gap_g2_ or gap_g4_ or unknown_lookup_control'`，舊版退出 1，修後退出 0，5 passed、17 deselected。畫面使用 `node --test tests/modules/commissions/*.test.mjs`，舊版退出 1，5 敗 8 過，修後退出 0，13 passed、0 skipped。F5 修前依既有函式及提案差異核對，僅為靜態證據。
+
+## 首輪送審前執行紀錄（44e25f35）
 
 Python 3.12，Node 22.23.5。套用後 Python 工作目錄為匯出的根，`PYTHONPATH=.:apps/api/src`。下表的模組及 QA 套件各自用獨立程序，與入口相同的 pytest 參數，實跑另選用 PyYAML 的安全 C loader。
 
