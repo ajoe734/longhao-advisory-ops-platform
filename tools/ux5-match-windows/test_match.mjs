@@ -33,13 +33,18 @@ test("inspectTarget detects obscured element, horizontal overflow, and open draw
   let obscured = false;
   let overflow = false;
   let rootInert = true;
+  let insideInert = false;
+  let hitNode = null;
   const el = {
     tagName: "P",
     innerText: "既有服務待決",
     checkVisibility: () => true,
     getBoundingClientRect: () => ({ x: 40, y: 80, width: 300, height: 32 }),
     contains: node => node === el,
+    closest: sel => (sel === "[inert]" && insideInert ? {} : null),
   };
+  const ancestor = { contains: node => node === el };
+  const overlay = { contains: () => false };
   const doc = {
     documentElement: {
       lang: "zh-Hant",
@@ -48,7 +53,7 @@ test("inspectTarget detects obscured element, horizontal overflow, and open draw
     },
     getElementById: id => (id === "root" ? { hasAttribute: name => name === "inert" && rootInert } : null),
     querySelector: sel => (sel === "dialog.matching-clarification[open]" ? {} : null),
-    elementFromPoint: () => (obscured ? {} : el),
+    elementFromPoint: () => hitNode ?? (obscured ? overlay : el),
   };
   Object.assign(globalThis, { document: doc, innerWidth: 1440, innerHeight: 900 });
   try {
@@ -58,6 +63,21 @@ test("inspectTarget detects obscured element, horizontal overflow, and open draw
     obscured = true;
     assert.throws(() => checkTarget(inspectTarget(el), "既有服務待決"), /obscured/);
     obscured = false;
+
+    // Element inside an [inert] container passes when elementFromPoint hits an ancestor.
+    insideInert = true;
+    hitNode = ancestor;
+    checkTarget(inspectTarget(el), "既有服務待決", 1440, 900, { drawerOpen: true });
+
+    // Same inert element still fails when covered by an unrelated overlay.
+    hitNode = overlay;
+    assert.throws(() => checkTarget(inspectTarget(el), "既有服務待決"), /obscured/);
+
+    // Non-inert element fails if elementFromPoint returns an ancestor instead of the target.
+    insideInert = false;
+    hitNode = ancestor;
+    assert.throws(() => checkTarget(inspectTarget(el), "既有服務待決"), /obscured/);
+    hitNode = null;
 
     overflow = true;
     assert.throws(() => checkTarget(inspectTarget(el), "既有服務待決"), /horizontal overflow/);

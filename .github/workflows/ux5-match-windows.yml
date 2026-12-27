@@ -176,7 +176,11 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          git -C product status --porcelain --ignored=no | tee /dev/stderr | (! grep -q .)
+          dirty=$(git -C product status --porcelain --ignored=no)
+          if [ -n "$dirty" ]; then
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
 
       - name: Verify receipt integrity with console digest
         if: always() && steps.collect.outputs.receipt != ''

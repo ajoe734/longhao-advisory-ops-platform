@@ -48,11 +48,12 @@ export function checkTarget(target, expected, width = VIEWPORT.width, height = V
 
 export function inspectTarget(el) {
   const { x, y, width, height } = el.getBoundingClientRect();
+  const insideInert = Boolean(el.closest?.("[inert]"));
   const visible = el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
     && width > 0 && height > 0
     && [0.05, 0.5, 0.95].every(dx => [0.1, 0.5, 0.9].every(dy => {
       const hit = document.elementFromPoint(x + dx * width, y + dy * height);
-      return hit !== null && el.contains(hit);
+      return hit !== null && (el.contains(hit) || (insideInert && hit.contains(el)));
     }));
   const root = document.getElementById("root");
   const drawer = document.querySelector("dialog.matching-clarification[open]");
@@ -166,7 +167,11 @@ async function capture(page, output, phase, rowId, locator, expected, { drawerOp
 
 async function openAndQuery(page, origin, subject, actor = REVIEWER) {
   const entry = `${origin}/admin/?as=${actor}#/suitability/assessments/${subject.id}`;
-  await page.goto(entry, { waitUntil: "domcontentloaded" });
+  if (page.url() === entry) {
+    await page.reload({ waitUntil: "domcontentloaded" });
+  } else {
+    await page.goto(entry, { waitUntil: "domcontentloaded" });
+  }
   const panel = page.getByRole("region", { name: "投資屬性與模型組合匹配" });
   await panel.getByLabel("客戶 ID").waitFor({ state: "visible" });
   await panel.getByLabel("客戶 ID").fill(subject.customer_id);
@@ -179,6 +184,15 @@ async function openAndQuery(page, origin, subject, actor = REVIEWER) {
   const body = await res.json();
   await panel.getByRole("heading", { level: 4 }).first().waitFor({ state: "visible" });
   return { panel, body, staffPath };
+}
+
+async function refreshMatching(page, panel, staffUrl) {
+  const [res] = await Promise.all([
+    page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
+    button(panel, "重新整理").click(),
+  ]);
+  assert.equal(res.status(), 200, `refresh GET expected 200, got ${res.status()}`);
+  return res.json();
 }
 
 async function clickAndWaitPost(page, trigger, urlSuffix, expectedStatus = 200) {
@@ -315,6 +329,7 @@ async function runPhase(page, origin, token, output, phase, scope) {
 
     phase.stage = "UC-03-A-E02:provide_and_re_evaluate";
     await harnessCall(origin, token, "transition", { action: "provide_horizon" });
+    await refreshMatching(page, panel, staffUrl);
     const afterData = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
     assert.equal(afterData.body.state, "eligible");
     const eligHeading = panel.getByRole("heading", { name: "符合資格", exact: true });
@@ -335,7 +350,8 @@ async function runPhase(page, origin, token, output, phase, scope) {
     phase.stage = "S03.2-rule_conflict:explain";
     let dialog = await openDrawer(page, panel);
     await submitJudgement(page, dialog, "explain", "合成說明不可覆蓋硬性限制");
-    await dialog.waitFor({ state: "visible" });
+    await dialog.waitFor({ state: "detached" });
+    dialog = await openDrawer(page, panel);
     const conflictNote = dialog.getByRole("status").filter({ hasText: "判斷與規則衝突" }).first();
     await conflictNote.waitFor({ state: "visible" });
     await capture(page, output, phase, "S03.2-rule_conflict", conflictNote, "判斷與規則衝突", { drawerOpen: true });
@@ -348,6 +364,7 @@ async function runPhase(page, origin, token, output, phase, scope) {
 
     phase.stage = "S03.2-waiting_customer:open_correction";
     await harnessCall(origin, token, "transition", { action: "open_website_correction" });
+    await refreshMatching(page, panel, staffUrl);
     dialog = await openDrawer(page, panel);
     const waiting = dialog.getByRole("status").filter({ hasText: "等待客戶" }).first();
     await waiting.waitFor({ state: "visible" });
@@ -358,6 +375,7 @@ async function runPhase(page, origin, token, output, phase, scope) {
 
     phase.stage = "UC-03-B-N01:customer_reply";
     await harnessCall(origin, token, "transition", { action: "customer_reply_correction" });
+    await refreshMatching(page, panel, staffUrl);
     dialog = await openDrawer(page, panel);
     const replied = dialog.getByRole("status").filter({ hasText: "已回覆待重評" }).first();
     await replied.waitFor({ state: "visible" });
@@ -366,10 +384,12 @@ async function runPhase(page, origin, token, output, phase, scope) {
 
     phase.stage = "UC-03-B-N01:re_evaluate_confirm_no_match";
     await harnessCall(origin, token, "transition", { action: "assess_still_short" });
+    await refreshMatching(page, panel, staffUrl);
     const second = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
     assert.equal(second.body.state, "no_match");
     dialog = await openDrawer(page, panel);
     await submitJudgement(page, dialog, "confirm_no_match", "確認新資料後仍無合適組合");
+    await dialog.waitFor({ state: "detached" });
     dialog = await openDrawer(page, panel);
     const confirmed = dialog.getByRole("status").filter({ hasText: "已確認無可提供方案" }).first();
     await confirmed.waitFor({ state: "visible" });
@@ -420,10 +440,10 @@ async function runPhase(page, origin, token, output, phase, scope) {
 
   if (phase.id === "phase_5_impact") {
     phase.stage = "S03.2-existing_service_pending:raise_risk";
-    const { panel } = await openAndQuery(page, origin, subject);
+    const { panel, body: beforeImpact } = await openAndQuery(page, origin, subject);
     await harnessCall(origin, token, "transition", { action: "raise_model_b_risk" });
     const ev2 = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
-    assert.equal(ev2.body.evaluation_version, 2);
+    assert.equal(ev2.body.evaluation_version, beforeImpact.evaluation_version + 1);
     const impactBtn = button(panel, "查詢受影響契約");
     await impactBtn.waitFor({ state: "visible" });
     const [impactRes] = await Promise.all([
@@ -493,6 +513,7 @@ async function runPhase(page, origin, token, output, phase, scope) {
 
     phase.stage = "UC-03-C-E01:renew_and_re_evaluate";
     await harnessCall(origin, token, "transition", { action: "renew_overdue_profile" });
+    await refreshMatching(page, panel, staffUrl);
     const renewed = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
     assert.equal(renewed.body.state, "eligible");
     const eligHeading = panel.getByRole("heading", { name: "符合資格", exact: true });

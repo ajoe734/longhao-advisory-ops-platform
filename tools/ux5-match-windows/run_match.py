@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -443,10 +444,13 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 world.tick()
 
             elif phase_id == "phase_5_impact":
+                assess([RESEARCH, MODEL_SIGNAL_SUBSCRIPTION], answers=horizon("24", "low", "moderate"))
+                customer["suitability_assessment_id"] = state["assessment_id"]
                 plat = (seeder, authority, summary["configuration"], customer)
                 upgrade = model_checkout(plat, ["model-b"])
-                check_and_accept(seeder, state["customer_id"], upgrade)
-                pay(seeder, upgrade)
+                contract_id = check_and_accept(seeder, state["customer_id"], upgrade)
+                pay(seeder, state["customer_id"], contract_id, upgrade["application_id"], "1200.00")
+                world.tick()
                 # Ensure the latest assessment has profile facts and tick for evaluation #1 (model-b supported).
                 latest_assessment = seeder.call(
                     "suitability-reviewer",
@@ -458,8 +462,11 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 set_facts(risks=("low", "moderate"), markets=("US",))
                 world.tick()
                 state["extra"]["model_b_application_id"] = upgrade["application_id"]
+                state["extra"]["model_b_contract_id"] = contract_id
 
             elif phase_id == "phase_6_upgrade_denied":
+                assess([RESEARCH, MODEL_SIGNAL_SUBSCRIPTION], answers=horizon("24", "low", "moderate"))
+                customer["suitability_assessment_id"] = state["assessment_id"]
                 plat = (seeder, authority, summary["configuration"], customer)
                 upgrade = model_checkout(plat, ["model-b"])
                 application = upgrade["application_id"]
@@ -1375,9 +1382,8 @@ def _run_pytest_groups(
         "PYTHONUTF8": "1",
         **(env_extra or {}),
     }
-    records: list[dict[str, object]] = []
-    all_cases: dict[str, list[dict[str, str]]] = {}
-    for name, targets, options, zero_skip in groups:
+    def _run_one(item: tuple[str, list[str], list[str], bool]) -> tuple[dict[str, object], list[dict[str, str]]]:
+        name, targets, options, zero_skip = item
         xml_path = junit_dir / f"{name}.xml"
         log_path = log_dir / f"{name}.log"
         cmd = [
@@ -1391,9 +1397,17 @@ def _run_pytest_groups(
             f"--junitxml={xml_path}",
             *targets,
         ]
+        print(f"[group] start {name}", flush=True)
         started = time.monotonic()
         with log_path.open("wb") as fh:
-            proc = subprocess.run(cmd, cwd=str(product_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
+            proc = subprocess.run(
+                cmd,
+                cwd=str(product_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+            )
         duration = round(time.monotonic() - started, 2)
         if xml_path.is_file():
             counts, details = parse_junit(xml_path)
@@ -1402,7 +1416,6 @@ def _run_pytest_groups(
             counts = {"total": 0, "passed": 0, "failed": 0, "errors": 1, "skipped": 0}
             details = []
             junit_sha = ""
-        all_cases[name] = details
         ok = (
             proc.returncode == 0
             and counts["total"] > 0
@@ -1410,7 +1423,14 @@ def _run_pytest_groups(
             and counts["errors"] == 0
             and (not zero_skip or counts["skipped"] == 0)
         )
-        records.append({
+        status = "passed" if ok else "failed"
+        print(
+            f"[group] end {name} status={status} exit={proc.returncode} "
+            f"passed={counts['passed']} failed={counts['failed']} "
+            f"errors={counts['errors']} skipped={counts['skipped']} ({duration}s)",
+            flush=True,
+        )
+        record = {
             "name": name,
             "targets": targets,
             "options": options,
@@ -1418,12 +1438,21 @@ def _run_pytest_groups(
             "returncode": proc.returncode,
             "duration_seconds": duration,
             "counts": counts,
-            "status": "passed" if ok else "failed",
+            "status": status,
             "junit_file": f"junit/{name}.xml",
             "junit_sha256": junit_sha,
             "log_file": f"logs/{name}.log",
             "log_sha256": sha256_file(log_path),
-        })
+        }
+        return record, details
+
+    records: list[dict[str, object]] = []
+    all_cases: dict[str, list[dict[str, str]]] = {}
+    max_workers = max(1, min(4, len(groups), os.cpu_count() or 2))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for record, details in pool.map(_run_one, groups):
+            records.append(record)
+            all_cases[str(record["name"])] = details
     return records, all_cases
 
 
