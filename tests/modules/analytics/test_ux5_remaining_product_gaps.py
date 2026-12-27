@@ -7529,3 +7529,466 @@ def test_ux5_kpi_dev27_p1_m13_receipt_sla_contradiction_missing_and_continuity_o
     e_q.repo.replace_for_test(st_q_aud)
     got_q_aud = _query(e_q, cid_q, t_q3)
     assert got_q_aud["cost_rows"] == [] and CASE_VERSION_GAP in got_q_aud["cost_ov_gaps"]
+
+
+def test_ux5_kpi_dev27_p1_fulfillment_receipt_cross_check_and_cutoff():
+    """PR #684 Codex2 R2 P1: cross-check fulfillments against official receipts without completed_at substitution."""
+    from copy import deepcopy
+    from modules.analytics.module_facts import CASE_VERSION_GAP
+    from tests.modules.service_cases.conftest import OTHER_TENANT, create_case
+
+    day_s, day_e = "2026-11-23", "2026-11-24"
+
+    def _cost_snap(env, at: datetime, target_cid: str, work_ids: set[str]):
+        ov = index(env.analytics.view(env.sup, day_s, day_e, "module_data", at.isoformat()))["service_cost_per_customer"]
+        det = env.analytics.records(env.sup, "service_cost_per_customer", day_s, day_e, "module_data", at.isoformat(), None, 0, 100)
+        case_rows = [r for r in det["records"] if r["id"] == target_cid and r["sources"][0]["resource"] == "service_case"]
+        work_rows = [r for r in det["records"] if r["id"] in work_ids and r["sources"][0]["resource"] == "service_fulfillment"]
+        return ov, det, case_rows, work_rows
+
+    def _tick_from(start: datetime):
+        box = [start]
+
+        def _tick():
+            val = box[0]
+            box[0] = val + timedelta(microseconds=1)
+            return val
+
+        return _tick, box
+
+    e = _make_m13_annual_env()
+    t0 = e.NOW
+    cid = create_case(e.s, e.agent, "dev27-r2-fulf-001", category="billing").data["id"]
+
+    # Ticking clock: completed_at and audit.recorded_at are strictly later than write recorded_at.
+    e.clock.advance(60)
+    t1_base = e.clock()
+    tick_fn, tick_box = _tick_from(t1_base)
+    e.s._clock = tick_fn
+    f1 = e.s.record_service_fulfillment(
+        e.agent, cid,
+        {
+            "occurred_at": e.wire_time(t1_base),
+            "minutes_spent": 18,
+            "outcome": "request_addressed",
+            "outcome_summary": "合成初次工時紀錄",
+        },
+        expected_version=1,
+        idempotency_key="dev27-r2-fulf-01",
+    ).data
+    t1 = datetime.fromisoformat(f1["recorded_at"].replace("Z", "+00:00"))
+
+    e.clock.advance(60)
+    tick_box[0] = e.clock()
+    f2 = e.s.correct_fulfillment_time(
+        e.agent, cid, f1["id"],
+        {"minutes_spent": 15, "reason": "第一次更正"},
+        expected_version=2,
+        idempotency_key="dev27-r2-corr-01",
+    ).data
+    t2 = datetime.fromisoformat(f2["recorded_at"].replace("Z", "+00:00"))
+
+    e.clock.advance(60)
+    tick_box[0] = e.clock()
+    f3 = e.s.correct_fulfillment_time(
+        e.agent, cid, f2["id"],
+        {"minutes_spent": 14, "reason": "第二次更正"},
+        expected_version=3,
+        idempotency_key="dev27-r2-corr-02",
+    ).data
+    t3 = datetime.fromisoformat(f3["recorded_at"].replace("Z", "+00:00"))
+
+    base_state = deepcopy(e.repo.snapshot())
+    id_set = {f1["id"], f2["id"], f3["id"]}
+
+    # Verify ticking clock produced completed_at > recorded_at and audit.recorded_at > recorded_at.
+    for fid, rec_ts in ((f1["id"], t1), (f2["id"], t2), (f3["id"], t3)):
+        r_recs = [
+            rec for rec in base_state.idempotency.values()
+            if rec.operation in {"record_service_fulfillment", "correct_fulfillment_time"}
+            and rec.response_value.get("id") == fid
+        ]
+        assert len(r_recs) == 1 and r_recs[0].completed_at > rec_ts
+        a_recs = [
+            ev for ev in base_state.audit_events
+            if ev.aggregate_type == "service_fulfillment" and ev.aggregate_id == fid
+        ]
+        assert len(a_recs) == 1 and a_recs[0].recorded_at > rec_ts
+
+    # 1. Intact control (UTC, Taipei, reversed order).
+    for rev in (False, True):
+        e.repo.replace_for_test(deepcopy(base_state))
+        if rev:
+            _reverse_m13_state(e.repo)
+        for at, exp_ver, exp_work in (
+            (t0, "1", []),
+            (t1, "2", [f1["id"]]),
+            (t2, "3", [f2["id"]]),
+            (t3, "4", [f3["id"]]),
+        ):
+            for q_at in (at, at.astimezone(TAIPEI)):
+                ov, det, case_rows, work_rows = _cost_snap(e, q_at, cid, id_set)
+                assert CASE_VERSION_GAP not in ov["gaps"] and CASE_VERSION_GAP not in det["gaps"]
+                assert [r["sources"][0]["version"] for r in case_rows] == [exp_ver]
+                assert [r["id"] for r in work_rows] == exp_work
+
+    # 2. Codex2 exact probe: tamper ONLY f2.recorded_at -> t1 (keep receipt recorded_at=t2).
+    st_f2_store = deepcopy(base_state)
+    st_f2_store.fulfillments[(e.TENANT, f2["id"])] = replace(st_f2_store.fulfillments[(e.TENANT, f2["id"])], recorded_at=t1)
+    for rev in (False, True):
+        e.repo.replace_for_test(deepcopy(st_f2_store))
+        if rev:
+            _reverse_m13_state(e.repo)
+        for at in (t1, t2, t3):
+            for q_at in (at, at.astimezone(TAIPEI)):
+                ov, det, case_rows, work_rows = _cost_snap(e, q_at, cid, id_set)
+                assert case_rows == [] and work_rows == []
+                assert CASE_VERSION_GAP in ov["gaps"] and CASE_VERSION_GAP in det["gaps"]
+
+    # 3. Reverse tamper on f2: receipt recorded_at -> t1 (store stays t2); completed_at < recorded_at; missing f2 receipt.
+    st_f2_rec = deepcopy(base_state)
+    for k, rec in list(st_f2_rec.idempotency.items()):
+        if rec.operation == "correct_fulfillment_time" and rec.response_value.get("id") == f2["id"]:
+            st_f2_rec.idempotency[k] = replace(rec, response_value={**rec.response_value, "recorded_at": e.wire_time(t1)})
+
+    st_f2_comp = deepcopy(base_state)
+    for k, rec in list(st_f2_comp.idempotency.items()):
+        if rec.operation == "correct_fulfillment_time" and rec.response_value.get("id") == f2["id"]:
+            st_f2_comp.idempotency[k] = replace(rec, completed_at=t2 - timedelta(microseconds=1))
+
+    st_f2_miss = deepcopy(base_state)
+    st_f2_miss.idempotency = {
+        k: v for k, v in st_f2_miss.idempotency.items()
+        if not (v.operation == "correct_fulfillment_time" and v.response_value.get("id") == f2["id"])
+    }
+
+    for bad_state in (st_f2_rec, st_f2_comp, st_f2_miss):
+        for rev in (False, True):
+            e.repo.replace_for_test(deepcopy(bad_state))
+            if rev:
+                _reverse_m13_state(e.repo)
+            for at in (t1, t2, t3):
+                ov, det, case_rows, work_rows = _cost_snap(e, at, cid, id_set)
+                assert case_rows == [] and work_rows == []
+                assert CASE_VERSION_GAP in ov["gaps"] and CASE_VERSION_GAP in det["gaps"]
+
+    # 4. Initial fulfillment f1 tamper (store -> t0, receipt -> t0, and missing receipt).
+    st_f1_store = deepcopy(base_state)
+    st_f1_store.fulfillments[(e.TENANT, f1["id"])] = replace(st_f1_store.fulfillments[(e.TENANT, f1["id"])], recorded_at=t0)
+
+    st_f1_rec = deepcopy(base_state)
+    for k, rec in list(st_f1_rec.idempotency.items()):
+        if rec.operation == "record_service_fulfillment" and rec.response_value.get("id") == f1["id"]:
+            st_f1_rec.idempotency[k] = replace(rec, response_value={**rec.response_value, "recorded_at": e.wire_time(t0)})
+
+    st_f1_miss = deepcopy(base_state)
+    st_f1_miss.idempotency = {
+        k: v for k, v in st_f1_miss.idempotency.items()
+        if not (v.operation == "record_service_fulfillment" and v.response_value.get("id") == f1["id"])
+    }
+
+    for bad_state in (st_f1_store, st_f1_rec, st_f1_miss):
+        for rev in (False, True):
+            e.repo.replace_for_test(deepcopy(bad_state))
+            if rev:
+                _reverse_m13_state(e.repo)
+            for at in (t0, t1):
+                ov, det, case_rows, work_rows = _cost_snap(e, at, cid, id_set)
+                assert case_rows == [] and work_rows == []
+                assert CASE_VERSION_GAP in ov["gaps"] and CASE_VERSION_GAP in det["gaps"]
+
+    # 5. Same-case independent fulfillment g1 stays visible when only f2 is tampered;
+    #    cross-tenant OTHER_TENANT fulfillment/receipt with same id must not affect TENANT.
+    e_ind = _make_m13_annual_env()
+    cid_ind = create_case(e_ind.s, e_ind.agent, "dev27-r2-ind-001", category="billing").data["id"]
+    e_ind.clock.advance(60)
+    ti1 = e_ind.clock()
+    ga = e_ind.s.record_service_fulfillment(
+        e_ind.agent, cid_ind,
+        {"occurred_at": e_ind.wire_time(ti1), "minutes_spent": 10, "outcome": "request_addressed", "outcome_summary": "A"},
+        expected_version=1, idempotency_key="dev27-r2-ind-a",
+    ).data
+    e_ind.clock.advance(60)
+    ti2 = e_ind.clock()
+    gb = e_ind.s.record_service_fulfillment(
+        e_ind.agent, cid_ind,
+        {"occurred_at": e_ind.wire_time(ti2), "minutes_spent": 12, "outcome": "request_addressed", "outcome_summary": "B"},
+        expected_version=2, idempotency_key="dev27-r2-ind-b",
+    ).data
+    e_ind.clock.advance(60)
+    ti3 = e_ind.clock()
+    ga2 = e_ind.s.correct_fulfillment_time(
+        e_ind.agent, cid_ind, ga["id"],
+        {"minutes_spent": 8, "reason": "更正 A"},
+        expected_version=3, idempotency_key="dev27-r2-ind-a2",
+    ).data
+    st_ind = deepcopy(e_ind.repo.snapshot())
+    st_ind.fulfillments[(e_ind.TENANT, ga2["id"])] = replace(st_ind.fulfillments[(e_ind.TENANT, ga2["id"])], recorded_at=ti1)
+    ind_ids = {ga["id"], gb["id"], ga2["id"]}
+    for rev in (False, True):
+        e_ind.repo.replace_for_test(deepcopy(st_ind))
+        if rev:
+            _reverse_m13_state(e_ind.repo)
+        ov_i, det_i, case_rows_i, work_rows_i = _cost_snap(e_ind, ti2, cid_ind, ind_ids)
+        assert case_rows_i == [] and CASE_VERSION_GAP in ov_i["gaps"] and CASE_VERSION_GAP in det_i["gaps"]
+        assert [r["id"] for r in work_rows_i] == [gb["id"]]
+
+    st_xt = deepcopy(base_state)
+    st_xt.fulfillments[(OTHER_TENANT, f2["id"])] = replace(
+        st_xt.fulfillments[(e.TENANT, f2["id"])], tenant_id=OTHER_TENANT, recorded_at=t1,
+    )
+    e.repo.replace_for_test(st_xt)
+    ov_xt, det_xt, case_rows_xt, work_rows_xt = _cost_snap(e, t1, cid, id_set)
+    assert CASE_VERSION_GAP not in ov_xt["gaps"] and CASE_VERSION_GAP not in det_xt["gaps"]
+    assert [r["sources"][0]["version"] for r in case_rows_xt] == ["2"]
+    assert [r["id"] for r in work_rows_xt] == [f1["id"]]
+
+
+def test_ux5_kpi_dev27_p1_unlocated_reclassification_version_and_provable_controls():
+    """PR #684 Codex2 R2 P1: fail closed with CASE_CATEGORY_GAP when an unlocated version may cross cutoff."""
+    from copy import deepcopy
+    from modules.analytics.module_facts import CASE_CATEGORY_GAP, CASE_VERSION_GAP
+    from tests.modules.service_cases.conftest import create_case
+
+    day_s, day_e = "2026-11-23", "2026-11-24"
+
+    def _query(e, cid: str, at: datetime):
+        cost_ov = index(e.analytics.view(e.sup, day_s, day_e, "module_data", at.isoformat()))["service_cost_per_customer"]
+        cost_rec = e.analytics.records(e.sup, "service_cost_per_customer", day_s, day_e, "module_data", at.isoformat(), None, 0, 100)
+        comp_ov = index(e.analytics.view(e.sup, day_s, day_e, "module_data", at.isoformat()))["complaint_rate"]
+        comp_rec = e.analytics.records(e.sup, "complaint_rate", day_s, day_e, "module_data", at.isoformat(), None, 0, 100)
+        cost_rows = [r for r in cost_rec["records"] if r["id"] == cid and r["sources"][0]["resource"] == "service_case"]
+        comp_row = next(r for r in comp_rec["records"] if r["id"] == cid)
+        return {
+            "cost_ver": cost_rows[0]["sources"][0]["version"] if cost_rows else None,
+            "cost_ov_gaps": cost_ov["gaps"],
+            "cost_rec_gaps": cost_rec["gaps"],
+            "comp_ov": (comp_ov["state"], comp_ov["numerator"], comp_ov["denominator"], comp_ov["gaps"]),
+            "comp_rec_gaps": comp_rec["gaps"],
+            "comp_row": (
+                comp_row["state"], comp_row["outcome"], comp_row["denominator"],
+                comp_row["context"]["category"], comp_row["context"]["case_state"],
+                comp_row["sources"][0]["version"],
+            ),
+        }
+
+    def _tick_from(start: datetime):
+        box = [start]
+
+        def _tick():
+            val = box[0]
+            box[0] = val + timedelta(microseconds=1)
+            return val
+
+        return _tick, box
+
+    def _drop_v2_all(snap, op: str, cid: str, sla_action: str, audit_action: str, ver: int = 2):
+        st = deepcopy(snap)
+        st.idempotency = {
+            k: v for k, v in st.idempotency.items()
+            if not (v.operation == op and v.response_value.get("id") == cid and v.response_value.get("version") == ver)
+        }
+        if sla_action:
+            st.sla_events = {
+                k: v for k, v in st.sla_events.items()
+                if not (v.case_id == cid and v.action == sla_action)
+            }
+        st.audit_events = [
+            ev for ev in st.audit_events
+            if not (ev.aggregate_id == cid and ev.action == audit_action and ev.aggregate_version == ver)
+        ]
+        return st
+
+    # 1. Codex2 exact probe: v1 (billing) -> v2 (save_case_progress -> complaint, ALL evidence removed) -> v3 (returned).
+    e = _make_m13_annual_env()
+    cid = create_case(e.s, e.agent, "dev27-r2-cat-001", category="billing").data["id"]
+    e.clock.advance(60)
+    t_prog = e.clock()
+    tick_fn, tick_box = _tick_from(t_prog)
+    e.s._clock = tick_fn
+    assert e.s.save_case_progress(
+        e.agent, cid,
+        {"category": "complaint", "note": "轉客訴", "next_step": "獨立審查"},
+        expected_version=1, idempotency_key="dev27-r2-cat-v2",
+    ).data["version"] == 2
+    e.clock.advance(60)
+    tick_box[0] = e.clock()
+    assert e.s.return_service_case(
+        e.sup_actor, cid,
+        {"reason_code": "need_info", "note": "補件"},
+        expected_version=2, idempotency_key="dev27-r2-cat-v3",
+    ).data["version"] == 3
+    intact = deepcopy(e.repo.snapshot())
+    missing_v2 = _drop_v2_all(intact, "save_case_progress", cid, "progress", "m13.save_case_progress", ver=2)
+
+    for rev in (False, True):
+        e.repo.replace_for_test(deepcopy(intact))
+        if rev:
+            _reverse_m13_state(e.repo)
+        g_ok = _query(e, cid, t_prog)
+        assert g_ok["cost_ver"] == "2" and CASE_VERSION_GAP not in g_ok["cost_ov_gaps"]
+        assert g_ok["comp_ov"] == ("complete", "1", "2", []) and g_ok["comp_rec_gaps"] == []
+        assert g_ok["comp_row"] == ("observed", "complaint", "1", "complaint", "triaged", "2")
+
+        e.repo.replace_for_test(deepcopy(missing_v2))
+        if rev:
+            _reverse_m13_state(e.repo)
+        for q_at in (t_prog, t_prog.astimezone(TAIPEI), t_prog - timedelta(seconds=1)):
+            g_bad = _query(e, cid, q_at)
+            assert g_bad["cost_ver"] is None
+            assert CASE_VERSION_GAP in g_bad["cost_ov_gaps"] and CASE_VERSION_GAP in g_bad["cost_rec_gaps"]
+            assert g_bad["comp_ov"] == ("unavailable", None, None, [CASE_CATEGORY_GAP])
+            assert g_bad["comp_rec_gaps"] == [CASE_CATEGORY_GAP]
+            assert g_bad["comp_row"] == ("diagnostic", None, "0", None, None, "1")
+
+    # 2. Unlocated v2 followed by non-versioned v3 (add_case_interaction at t3 > cutoff, 3 not in ver_info).
+    from tests.modules.service_cases.conftest import INTERACTION_CONTENT_ASSET
+    e_nv = _make_m13_annual_env()
+    cid_nv = create_case(e_nv.s, e_nv.agent, "dev27-r2-nv-001", category="billing").data["id"]
+    e_nv.clock.advance(60)
+    t_nv2 = e_nv.clock()
+    assert e_nv.s.save_case_progress(
+        e_nv.agent, cid_nv,
+        {"category": "complaint", "note": "轉客訴", "next_step": "獨立審查"},
+        expected_version=1, idempotency_key="dev27-r2-nv-v2",
+    ).data["version"] == 2
+    e_nv.clock.advance(60)
+    t_nv3 = e_nv.clock()
+    assert e_nv.s.add_case_interaction(
+        e_nv.agent, cid_nv,
+        {
+            "channel": "email", "direction": "inbound",
+            "occurred_at": e_nv.wire_time(t_nv3),
+            "content_asset_id": INTERACTION_CONTENT_ASSET,
+            "summary": "客戶補充說明",
+        },
+        expected_version=2, idempotency_key="dev27-r2-nv-v3",
+    ).status == 201
+    st_nv_miss = _drop_v2_all(e_nv.repo.snapshot(), "save_case_progress", cid_nv, "progress", "m13.save_case_progress", ver=2)
+    for rev in (False, True):
+        e_nv.repo.replace_for_test(deepcopy(st_nv_miss))
+        if rev:
+            _reverse_m13_state(e_nv.repo)
+        g_nv = _query(e_nv, cid_nv, t_nv2)
+        assert g_nv["cost_ver"] is None and CASE_VERSION_GAP in g_nv["cost_ov_gaps"]
+        assert g_nv["comp_ov"] == ("unavailable", None, None, [CASE_CATEGORY_GAP])
+        assert g_nv["comp_rec_gaps"] == [CASE_CATEGORY_GAP]
+        assert g_nv["comp_row"] == ("diagnostic", None, "0", None, None, "1")
+
+    # 3a. Provable control A: missing v2 strictly BEFORE proven pre-cutoff v3 (save_case_progress -> complaint at t2, v4 post).
+    e_a = _make_m13_annual_env()
+    cid_a = create_case(e_a.s, e_a.agent, "dev27-r2-ctrl-a", category="billing").data["id"]
+    e_a.clock.advance(60)
+    t_a1 = e_a.clock()
+    assert e_a.s.return_service_case(
+        e_a.sup_actor, cid_a, {"reason_code": "need_info", "note": "v2"},
+        expected_version=1, idempotency_key="dev27-r2-a-v2",
+    ).data["version"] == 2
+    e_a.clock.advance(60)
+    t_a2 = e_a.clock()
+    assert e_a.s.save_case_progress(
+        e_a.agent, cid_a, {"category": "complaint", "note": "v3", "next_step": "review"},
+        expected_version=2, idempotency_key="dev27-r2-a-v3",
+    ).data["version"] == 3
+    e_a.clock.advance(60)
+    assert e_a.s.return_service_case(
+        e_a.sup_actor, cid_a, {"reason_code": "more_info", "note": "v4"},
+        expected_version=3, idempotency_key="dev27-r2-a-v4",
+    ).data["version"] == 4
+    # Remove only the v2 SLA event (earliest returned) while leaving v4 returned intact.
+    st_a_miss = deepcopy(e_a.repo.snapshot())
+    st_a_miss.idempotency = {
+        k: v for k, v in st_a_miss.idempotency.items()
+        if not (v.operation == "return_service_case" and v.response_value.get("id") == cid_a and v.response_value.get("version") == 2)
+    }
+    st_a_miss.audit_events = [
+        ev for ev in st_a_miss.audit_events
+        if not (ev.aggregate_id == cid_a and ev.action == "m13.return_service_case" and ev.aggregate_version == 2)
+    ]
+    earliest_ret = min(
+        (k for k, ev in st_a_miss.sla_events.items() if ev.case_id == cid_a and ev.action == "returned"),
+        key=lambda k: st_a_miss.sla_events[k].occurred_at,
+    )
+    del st_a_miss.sla_events[earliest_ret]
+    for rev in (False, True):
+        e_a.repo.replace_for_test(deepcopy(st_a_miss))
+        if rev:
+            _reverse_m13_state(e_a.repo)
+        for q_at in (t_a2, t_a2.astimezone(TAIPEI)):
+            ga_ok = _query(e_a, cid_a, q_at)
+            assert ga_ok["comp_ov"] == ("complete", "1", "2", []) and ga_ok["comp_rec_gaps"] == []
+            assert ga_ok["comp_row"] == ("observed", "complaint", "1", "complaint", "triaged", "3")
+        ga_pre = _query(e_a, cid_a, t_a1)
+        assert ga_pre["comp_ov"] == ("unavailable", None, None, [CASE_CATEGORY_GAP])
+        assert ga_pre["comp_row"] == ("diagnostic", None, "0", None, None, "1")
+
+    # 3b. Provable control B: missing v3 strictly AFTER proven post-cutoff v2 (return_service_case at t1, v4 post).
+    e_b = _make_m13_annual_env()
+    t_b0 = e_b.NOW
+    cid_b = create_case(e_b.s, e_b.agent, "dev27-r2-ctrl-b", category="billing").data["id"]
+    e_b.clock.advance(60)
+    t_b1 = e_b.clock()
+    assert e_b.s.return_service_case(
+        e_b.sup_actor, cid_b, {"reason_code": "need_info", "note": "v2"},
+        expected_version=1, idempotency_key="dev27-r2-b-v2",
+    ).data["version"] == 2
+    e_b.clock.advance(60)
+    t_b2 = e_b.clock()
+    assert e_b.s.save_case_progress(
+        e_b.agent, cid_b, {"category": "complaint", "note": "v3", "next_step": "review"},
+        expected_version=2, idempotency_key="dev27-r2-b-v3",
+    ).data["version"] == 3
+    e_b.clock.advance(60)
+    assert e_b.s.return_service_case(
+        e_b.sup_actor, cid_b, {"reason_code": "more_info", "note": "v4"},
+        expected_version=3, idempotency_key="dev27-r2-b-v4",
+    ).data["version"] == 4
+    st_b_miss = _drop_v2_all(e_b.repo.snapshot(), "save_case_progress", cid_b, "progress", "m13.save_case_progress", ver=3)
+    for rev in (False, True):
+        e_b.repo.replace_for_test(deepcopy(st_b_miss))
+        if rev:
+            _reverse_m13_state(e_b.repo)
+        for q_at in (t_b0, t_b0.astimezone(TAIPEI)):
+            gb_ok = _query(e_b, cid_b, q_at)
+            assert gb_ok["comp_ov"] == ("complete", "0", "2", []) and gb_ok["comp_rec_gaps"] == []
+            assert gb_ok["comp_row"] == ("observed", "non_complaint", "1", "billing", "new", "1")
+        gb_mid = _query(e_b, cid_b, t_b2)
+        assert gb_mid["comp_ov"] == ("unavailable", None, None, [CASE_CATEGORY_GAP])
+        assert gb_mid["comp_row"] == ("diagnostic", None, "0", None, None, "2")
+
+    # 3c. Provable control C: audit-only category-safe v2 (return_service_case at T+1us, v3 post) preserves billing at T.
+    e_c = _make_m13_annual_env()
+    cid_c = create_case(e_c.s, e_c.agent, "dev27-r2-ctrl-c", category="billing").data["id"]
+    e_c.clock.advance(60)
+    t_c2 = e_c.clock()
+    c_tick, c_box = _tick_from(t_c2)
+    e_c.s._clock = c_tick
+    assert e_c.s.return_service_case(
+        e_c.sup_actor, cid_c, {"reason_code": "need_info", "note": "v2"},
+        expected_version=1, idempotency_key="dev27-r2-c-v2",
+    ).data["version"] == 2
+    e_c.clock.advance(60)
+    c_box[0] = e_c.clock()
+    assert e_c.s.return_service_case(
+        e_c.sup_actor, cid_c, {"reason_code": "more_info", "note": "v3"},
+        expected_version=2, idempotency_key="dev27-r2-c-v3",
+    ).data["version"] == 3
+    st_c_aud = deepcopy(e_c.repo.snapshot())
+    st_c_aud.idempotency = {
+        k: v for k, v in st_c_aud.idempotency.items()
+        if not (v.operation == "return_service_case" and v.response_value.get("id") == cid_c and v.response_value.get("version") == 2)
+    }
+    earliest_c_ret = min(
+        (k for k, ev in st_c_aud.sla_events.items() if ev.case_id == cid_c and ev.action == "returned"),
+        key=lambda k: st_c_aud.sla_events[k].occurred_at,
+    )
+    del st_c_aud.sla_events[earliest_c_ret]
+    for rev in (False, True):
+        e_c.repo.replace_for_test(deepcopy(st_c_aud))
+        if rev:
+            _reverse_m13_state(e_c.repo)
+        for q_at in (t_c2, t_c2.astimezone(TAIPEI)):
+            gc = _query(e_c, cid_c, q_at)
+            assert gc["cost_ver"] is None and CASE_VERSION_GAP in gc["cost_ov_gaps"]
+            assert gc["comp_ov"] == ("complete", "0", "2", []) and gc["comp_rec_gaps"] == []
+            assert gc["comp_row"] == ("observed", "non_complaint", "1", "billing", "new", "1")

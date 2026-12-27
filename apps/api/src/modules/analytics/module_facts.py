@@ -1092,6 +1092,216 @@ def _m13_sla_unversioned_spec(op: str) -> tuple[int, Any]:
     return 1, _UNKNOWN_STATE
 
 
+def _m13_fulfillment_evidence_index(state, tenant: str):
+    """Build a single-pass tenant-scoped index of M13 fulfillments and their official receipts/audits/outbox."""
+    rows_by_case: dict[str, list[Any]] = defaultdict(list)
+    rows_by_id: dict[str, Any] = {}
+    for row in scoped(getattr(state, "fulfillments", {}), tenant):
+        rows_by_case[row.case_id].append(row)
+        rows_by_id[row.id] = row
+
+    receipts_by_id: dict[str, list[Any]] = defaultdict(list)
+    receipts_by_case: dict[str, list[Any]] = defaultdict(list)
+    for rec in getattr(state, "idempotency", {}).values():
+        if (rec.tenant_id != tenant or rec.error is not None
+                or rec.response_status not in {200, 201}
+                or rec.operation not in {"record_service_fulfillment", "correct_fulfillment_time"}
+                or not isinstance(rec.response_value, dict)):
+            continue
+        val = rec.response_value
+        fid = val.get("id")
+        rcid = val.get("case_id")
+        if isinstance(fid, str) and fid:
+            receipts_by_id[fid].append(rec)
+        if isinstance(rcid, str) and rcid:
+            receipts_by_case[rcid].append(rec)
+
+    audit_by_id: dict[str, list[Any]] = defaultdict(list)
+    for ev in getattr(state, "audit_events", ()):
+        if (ev.tenant_id != tenant or ev.aggregate_type != "service_fulfillment"
+                or ev.result != "succeeded"):
+            continue
+        if _m13_action_name(ev.action) in {"record_service_fulfillment", "correct_fulfillment_time"}:
+            if isinstance(ev.aggregate_id, str) and ev.aggregate_id:
+                audit_by_id[ev.aggregate_id].append(ev)
+
+    outbox_by_id: dict[str, list[Any]] = defaultdict(list)
+    for ev in scoped(getattr(state, "outbox", {}), tenant):
+        if ev.aggregate_type == "service_fulfillment" and ev.event_type == "support.service_fulfilled":
+            outbox_by_id[ev.aggregate_id].append(ev)
+
+    return rows_by_case, rows_by_id, receipts_by_id, receipts_by_case, audit_by_id, outbox_by_id
+
+
+def _verify_m13_case_fulfillments(
+    state,
+    tenant: str,
+    case,
+    cutoff: datetime,
+    *,
+    index=None,
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...], bool, bool]:
+    """Cross-check a case's fulfillments against official receipts, outbox, and audit events.
+
+    Uses ``recorded_at`` (never ``completed_at`` or ``audit.recorded_at``) as the
+    authoritative write timestamp. Returns
+    ``(pre_rows, post_rows, active_pre_rows, valid, post_at_updated)``.
+    """
+    created_at = getattr(case, "created_at", None)
+    updated_at = getattr(case, "updated_at", None)
+    if (not _is_aware_dt(created_at) or not _is_aware_dt(updated_at) or updated_at < created_at):
+        return ((), (), (), False, False)
+
+    if index is None:
+        index = _m13_fulfillment_evidence_index(state, tenant)
+    rows_by_case, rows_by_id, receipts_by_id, receipts_by_case, audit_by_id, outbox_by_id = index
+
+    case_rows = rows_by_case.get(case.id, ())
+    case_row_ids = {r.id for r in case_rows}
+    case_receipts = receipts_by_case.get(case.id, ())
+
+    valid = True
+    tainted_target_ids: set[str] = set()
+    for rec in case_receipts:
+        val = rec.response_value
+        fid = val.get("id")
+        if not isinstance(fid, str) or fid not in case_row_ids:
+            valid = False
+            if rec.operation == "correct_fulfillment_time":
+                rec_ts = _parse_m13_iso(val.get("recorded_at"))
+                corr_target = val.get("corrects_id")
+                if isinstance(corr_target, str) and corr_target and (rec_ts is None or rec_ts <= cutoff):
+                    tainted_target_ids.add(corr_target)
+
+    row_valid: dict[str, bool] = {}
+    children_by_parent: dict[str, list[str]] = defaultdict(list)
+
+    for row in case_rows:
+        r_ok = True
+        if _is_aware_dt(row.recorded_at):
+            if not (created_at <= row.recorded_at <= updated_at):
+                r_ok = False
+        else:
+            r_ok = False
+        if not _is_aware_dt(row.occurred_at):
+            r_ok = False
+
+        corr_id = row.corrects_id
+        if corr_id is not None:
+            if not isinstance(corr_id, str) or not corr_id or corr_id == row.id:
+                r_ok = False
+            else:
+                children_by_parent[corr_id].append(row.id)
+        expected_op = "correct_fulfillment_time" if corr_id is not None else "record_service_fulfillment"
+
+        row_receipts = receipts_by_id.get(row.id, ())
+        if not row_receipts:
+            r_ok = False
+        for rec in row_receipts:
+            val = rec.response_value
+            rec_ts = _parse_m13_iso(val.get("recorded_at"))
+            if (
+                rec.operation != expected_op
+                or val.get("id") != row.id
+                or val.get("case_id") != case.id
+                or val.get("corrects_id") != corr_id
+                or rec_ts is None
+                or not _is_aware_dt(row.recorded_at)
+                or rec_ts != row.recorded_at
+                or not _is_aware_dt(rec.completed_at)
+                or rec.completed_at < rec_ts
+            ):
+                r_ok = False
+            if "occurred_at" in val and _parse_m13_iso(val.get("occurred_at")) != row.occurred_at:
+                r_ok = False
+
+        for ev in outbox_by_id.get(row.id, ()):
+            if (
+                corr_id is not None
+                or not _is_aware_dt(ev.occurred_at)
+                or not _is_aware_dt(row.recorded_at)
+                or ev.occurred_at != row.recorded_at
+                or (isinstance(ev.payload, dict) and ev.payload.get("case_id") != case.id)
+            ):
+                r_ok = False
+
+        for ev in audit_by_id.get(row.id, ()):
+            if (
+                _m13_action_name(ev.action) != expected_op
+                or not _is_aware_dt(ev.recorded_at)
+                or not _is_aware_dt(row.recorded_at)
+                or ev.recorded_at < row.recorded_at
+            ):
+                r_ok = False
+
+        row_valid[row.id] = r_ok
+
+    for _parent_id, children in children_by_parent.items():
+        if len(children) > 1:
+            for cid in children:
+                row_valid[cid] = False
+
+    for row in case_rows:
+        if row.corrects_id is None:
+            continue
+        if not isinstance(row.corrects_id, str) or not row.corrects_id or row.corrects_id == row.id:
+            row_valid[row.id] = False
+            continue
+        parent = rows_by_id.get(row.corrects_id)
+        if (
+            parent is None
+            or parent.tenant_id != tenant
+            or parent.case_id != case.id
+            or not _is_aware_dt(parent.recorded_at)
+            or not _is_aware_dt(row.recorded_at)
+            or parent.recorded_at > row.recorded_at
+        ):
+            row_valid[row.id] = False
+            continue
+        seen = {row.id}
+        cur_id: str | None = row.corrects_id
+        while cur_id is not None and cur_id in case_row_ids:
+            if cur_id in seen:
+                row_valid[row.id] = False
+                break
+            seen.add(cur_id)
+            nxt = rows_by_id[cur_id].corrects_id
+            cur_id = nxt if isinstance(nxt, str) and nxt else None
+
+    if any(not row_valid[r.id] for r in case_rows):
+        valid = False
+
+    pre_rows = tuple(r for r in case_rows if row_valid[r.id] and r.recorded_at <= cutoff)
+    post_rows = tuple(r for r in case_rows if row_valid[r.id] and r.recorded_at > cutoff)
+    post_at_updated = any(r.recorded_at == updated_at for r in post_rows)
+
+    adjacency: dict[str, set[str]] = defaultdict(set)
+    for r in case_rows:
+        if isinstance(r.corrects_id, str) and r.corrects_id in case_row_ids:
+            adjacency[r.id].add(r.corrects_id)
+            adjacency[r.corrects_id].add(r.id)
+
+    tainted_seeds = set(tainted_target_ids) | {
+        r.id for r in case_rows
+        if not row_valid[r.id]
+    }
+    tainted_chain_ids: set[str] = set()
+    stack = list(tainted_seeds)
+    while stack:
+        node = stack.pop()
+        if node in tainted_chain_ids:
+            continue
+        tainted_chain_ids.add(node)
+        for nbr in adjacency.get(node, ()):
+            if nbr not in tainted_chain_ids:
+                stack.append(nbr)
+
+    clean_pre = [r for r in pre_rows if r.id not in tainted_chain_ids]
+    replaced_ids = {r.corrects_id for r in clean_pre if r.corrects_id}
+    active_pre_rows = tuple(r for r in clean_pre if r.id not in replaced_ids)
+    return pre_rows, post_rows, active_pre_rows, valid, post_at_updated
+
+
 def _reconstruct_m13_case_at_cutoff(
     state,
     tenant: str,
@@ -1099,6 +1309,7 @@ def _reconstruct_m13_case_at_cutoff(
     cutoff: datetime,
     *,
     receipt_source: AnnualReviewReceiptPort | None = None,
+    fulfillment_index=None,
 ) -> tuple[int, int | None, str | None, str | None]:
     """Shared M13 case history reconstruction at ``cutoff``.
 
@@ -1589,9 +1800,10 @@ def _reconstruct_m13_case_at_cutoff(
                 side[v] = "ambiguous"
 
     # 9. Split non-versioned stores.
-    def _split_store(store_items, attr: str) -> tuple[int, int, bool]:
+    def _split_store(store_items, attr: str) -> tuple[int, int, bool, bool]:
         pre = post = 0
         valid = True
+        post_at_updated = False
         for row in store_items:
             if row.case_id != item.id:
                 continue
@@ -1603,20 +1815,24 @@ def _reconstruct_m13_case_at_cutoff(
                 pre += 1
             else:
                 post += 1
-        return pre, post, valid
+                if ts == updated_at:
+                    post_at_updated = True
+        return pre, post, valid, post_at_updated
 
-    interactions_pre, interactions_post, int_valid = _split_store(
+    interactions_pre, interactions_post, int_valid, int_post_at_updated = _split_store(
         scoped(getattr(state, "interactions", {}), tenant), "created_at",
     )
-    dispatches_pre, dispatches_post, disp_valid = _split_store(
+    dispatches_pre, dispatches_post, disp_valid, disp_post_at_updated = _split_store(
         scoped(getattr(state, "response_dispatches", {}), tenant), "created_at",
     )
-    fulfillments_pre, fulfillments_post, fulf_valid = _split_store(
-        scoped(getattr(state, "fulfillments", {}), tenant), "recorded_at",
+    pre_fulfs, post_fulfs, _active_fulfs, fulf_valid, fulf_post_at_updated = _verify_m13_case_fulfillments(
+        state, tenant, item, cutoff, index=fulfillment_index,
     )
+    fulfillments_pre, fulfillments_post = len(pre_fulfs), len(post_fulfs)
 
     corrs_pre = corrs_post = 0
     corrs_valid = True
+    corr_post_at_updated = False
     pre_vers = {v for v in ver_info if v >= 2 and side.get(v) == "pre"}
     post_vers = {v for v in ver_info if v >= 2 and side.get(v) == "post"}
     if review_obj is not None:
@@ -1629,6 +1845,8 @@ def _reconstruct_m13_case_at_cutoff(
                     corrs_pre += 1
                 elif applied_at > cutoff:
                     corrs_post += 1
+                    if applied_at == updated_at:
+                        corr_post_at_updated = True
                 else:
                     corrs_valid = False
         else:
@@ -1675,6 +1893,34 @@ def _reconstruct_m13_case_at_cutoff(
         proven_version = ver_at_cutoff
 
     # 11. Reconstruct category at cutoff (fail closed on conflict or unproven unsafe ops).
+    has_side_conflict = any(side.get(v) == "conflict" for v in ver_info if v >= 2)
+    first_post_ver = min(post_vers | {ver_cur})
+    occupied_before_first_post = (
+        1
+        + sum(1 for v in ver_info if 2 <= v < first_post_ver)
+        + len(pre_unversioned)
+        + interactions_pre + dispatches_pre + fulfillments_pre + corrs_pre
+    )
+    free_slots_before_first_post = (first_post_ver - 1) - occupied_before_first_post
+    has_known_at_updated_at = (
+        ver_cur in ver_info
+        or any(u_ts == updated_at for u_ts, _, _, _ in post_unversioned)
+        or int_post_at_updated
+        or disp_post_at_updated
+        or fulf_post_at_updated
+        or corr_post_at_updated
+    )
+    accounted_all = (
+        len(ver_info)
+        + len(unversioned_events)
+        + interactions_pre + interactions_post
+        + dispatches_pre + dispatches_post
+        + fulfillments_pre + fulfillments_post
+        + corrs_pre + corrs_post
+    )
+    unaccounted_could_be_pre = ver_cur - accounted_all - (0 if has_known_at_updated_at else 1)
+    pre_order_ok = all(v < first_post_ver for v in pre_vers)
+
     pre_categories = {
         v: ver_info[v]["categories"]
         for v in ({1} | pre_vers)
@@ -1683,7 +1929,7 @@ def _reconstruct_m13_case_at_cutoff(
     category: str | None = None
     if review_obj is not None:
         category = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
-    elif not timeline_conflict and not v1["conflict"] and pre_categories:
+    elif not timeline_conflict and not v1["conflict"] and not has_side_conflict and pre_categories:
         last = max(pre_categories)
 
         def _op_of(v: int) -> str:
@@ -1707,12 +1953,28 @@ def _reconstruct_m13_case_at_cutoff(
             and (last < ver_at_cutoff or last_ts is None or u_ts >= last_ts)
             for u_ts, _, op, _ in pre_unversioned
         )
+        unfilled_after_last = (
+            (first_post_ver - last - 1)
+            - sum(1 for v in ver_info if last < v < first_post_ver)
+        )
+        has_unlocated_possible_reclass = (
+            not pre_order_ok
+            or last >= first_post_ver
+            or free_slots_before_first_post < 0
+            or unaccounted_could_be_pre < 0
+            or (
+                unaccounted_could_be_pre > 0
+                and unfilled_after_last > 0
+                and free_slots_before_first_post > 0
+            )
+        )
         if (
             len(pre_categories[last]) == 1
             and (last == ver_at_cutoff or counted_ver >= ver_at_cutoff)
             and not has_ambig_unsafe
             and not has_pre_unsafe_after_last
             and not has_unv_unsafe_pre
+            and not has_unlocated_possible_reclass
         ):
             category = next(iter(pre_categories[last]))
 
@@ -1747,7 +2009,7 @@ def _reconstruct_m13_case_at_cutoff(
 
     ordered_pre_unversioned = sorted(pre_unversioned, key=lambda row: (row[0], row[1], row[2]))
 
-    if timeline_conflict or v1["conflict"]:
+    if timeline_conflict or v1["conflict"] or has_side_conflict:
         status: str | None = None
     else:
         status = "new"
@@ -1792,6 +2054,27 @@ def _reconstruct_m13_case_at_cutoff(
             )
             if not has_direct_proof:
                 status = None
+        if status is not None:
+            last_direct_status_ver = max(
+                (row[0] for row in ordered_pre_versioned if not row[4] and isinstance(row[3], str)),
+                default=0,
+            )
+            unfilled_after_status = (
+                (first_post_ver - last_direct_status_ver - 1)
+                - sum(1 for v in ver_info if last_direct_status_ver < v < first_post_ver)
+            )
+            if (
+                not pre_order_ok
+                or last_direct_status_ver >= first_post_ver
+                or free_slots_before_first_post < 0
+                or unaccounted_could_be_pre < 0
+                or (
+                    unaccounted_could_be_pre > 0
+                    and unfilled_after_status > 0
+                    and free_slots_before_first_post > 0
+                )
+            ):
+                status = None
 
     return ver_at_cutoff, proven_version, status, category
 
@@ -1823,6 +2106,7 @@ def _m13_case_version_at_cutoff(
     cutoff: datetime,
     *,
     receipt_source: AnnualReviewReceiptPort | None = None,
+    fulfillment_index=None,
 ) -> int | None:
     """Prove an M13 ServiceCase's exact version at cutoff without leaking later versions or guessing.
 
@@ -1830,7 +2114,7 @@ def _m13_case_version_at_cutoff(
     across ``[item.created_at, item.updated_at]``.
     """
     _ver_at_cutoff, proven_version, _status, _category = _reconstruct_m13_case_at_cutoff(
-        state, tenant, item, cutoff, receipt_source=receipt_source,
+        state, tenant, item, cutoff, receipt_source=receipt_source, fulfillment_index=fulfillment_index,
     )
     return proven_version
 
@@ -3885,40 +4169,44 @@ class ModuleFacts:
         supervisors = frozenset({"service_supervisor"})
         rows = []
         missing_case_version = False
+        fulf_index = _m13_fulfillment_evidence_index(state, tenant)
         for item in scoped(state.cases, tenant):
-            if not period.contains(item.created_at):
+            if item.created_at > period.as_of:
                 continue
-            ver = _m13_case_version_at_cutoff(
-                state, tenant, item, period.as_of, receipt_source=receipt_source,
+            _pre_f, _post_f, active_fulfs, fulf_valid, _post_upd = _verify_m13_case_fulfillments(
+                state, tenant, item, period.as_of, index=fulf_index,
             )
-            if ver is None:
+            if period.contains(item.created_at):
+                ver = _m13_case_version_at_cutoff(
+                    state, tenant, item, period.as_of,
+                    receipt_source=receipt_source, fulfillment_index=fulf_index,
+                )
+                if ver is None or not fulf_valid:
+                    missing_case_version = True
+                else:
+                    ref = Evidence(
+                        "M13", "service_case", item.id, item.created_at, str(ver),
+                        link=f"/support/{item.id}", link_roles=supervisors,
+                    )
+                    rows.append(Sample(
+                        item.id, item.created_at, ZERO, ZERO, (ref,),
+                        group="已開立服務案件（未歸集成本）", state="diagnostic", detail_roles=supervisors,
+                    ))
+            elif not fulf_valid and any(
+                _is_aware_dt(r.occurred_at) and period.contains(r.occurred_at)
+                for r in fulf_index[0].get(item.id, ())
+            ):
                 missing_case_version = True
-                continue
-            ref = Evidence(
-                "M13", "service_case", item.id, item.created_at, str(ver),
-                link=f"/support/{item.id}", link_roles=supervisors,
-            )
-            rows.append(Sample(
-                item.id, item.created_at, ZERO, ZERO, (ref,),
-                group="已開立服務案件（未歸集成本）", state="diagnostic", detail_roles=supervisors,
-            ))
-        # M13 corrections retain the original occurrence time. Use their recording
-        # time for visibility, then apply the same replacement rule as get_service_costs.
-        recorded_fulfillments = [
-            item for item in scoped(state.fulfillments, tenant)
-            if item.recorded_at <= period.as_of
-            and (case := state.cases.get((tenant, item.case_id))) is not None
-            and case.tenant_id == tenant
-        ]
-        replaced = {(item.case_id, item.corrects_id) for item in recorded_fulfillments if item.corrects_id}
-        for item in recorded_fulfillments:
-            if not period.contains(item.occurred_at) or (item.case_id, item.id) in replaced:
-                continue
-            ref = record("M13", "service_fulfillment", item, item.recorded_at)
-            rows.append(Sample(
-                item.id, item.occurred_at, ZERO, ZERO, (ref,),
-                group="已記錄履約（未核定工時費率）", state="diagnostic", detail_roles=supervisors,
-            ))
+            # M13 corrections retain the original occurrence time. Use their verified
+            # recording time for visibility, then apply the same replacement rule as get_service_costs.
+            for fulf in active_fulfs:
+                if not period.contains(fulf.occurred_at):
+                    continue
+                ref = record("M13", "service_fulfillment", fulf, fulf.recorded_at)
+                rows.append(Sample(
+                    fulf.id, fulf.occurred_at, ZERO, ZERO, (ref,),
+                    group="已記錄履約（未核定工時費率）", state="diagnostic", detail_roles=supervisors,
+                ))
         gaps = (
             (MISSING["service_cost_per_customer"], CASE_VERSION_GAP)
             if missing_case_version
