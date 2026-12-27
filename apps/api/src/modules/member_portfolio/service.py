@@ -137,6 +137,7 @@ class MemberPortfolioService:
         delivery_stages: DeliveryStagePort | None = None,
         benchmarks: BenchmarkReferencePort | None = None,
         policy: MemberPortfolioPolicy | None = None,
+        active_advisor_actions: bool = False,
     ) -> None:
         self.runtime = runtime
         self.review_lookup = None
@@ -149,6 +150,8 @@ class MemberPortfolioService:
         self.delivery_stages = delivery_stages
         self.benchmarks = benchmarks
         self.policy = policy or MemberPortfolioPolicy()
+        # Enable with the M02 extended action enum and M13 assignment port.
+        self.active_advisor_actions = active_advisor_actions
         self._agent_lock = vars(runtime.store).setdefault("_member_agent_lock", RLock())
         for name, roles, handler in (
             (SET_AUTHORIZATION, frozenset({MEMBER}), self._set_authorization),
@@ -577,7 +580,8 @@ class MemberPortfolioService:
             if (
                 (supervisor or (advisor and can_read_content))
                 and self._service_effective(service)
-                and status in {"active", "source_stale", "source_conflict", "authorization_required"}
+                and (status in {"source_stale", "source_conflict", "authorization_required"}
+                     or (status == "active" and (supervisor or self.active_advisor_actions)))
             ):
                 allowed_actions.append(REQUEST_DATA_UPDATE)
             if member and binding and live_decisions and principal.actor_id == binding.member_id and authorization and REPORTING in authorization["scopes"]:
@@ -601,7 +605,9 @@ class MemberPortfolioService:
                 row["status"] == "open" for row in _latest_by_id(state["discrepancies"])
             ):
                 allowed_actions.append(RESOLVE_DISCREPANCY)
-            if (advisor and binding and can_read_content and state["portfolio"]["advisor_id"] == str(principal.actor_id)
+            if (self.active_advisor_actions and advisor and binding and can_read_content
+                    and any(self._published_for(row, service.customer_id) for row in live_decisions)
+                    and state["portfolio"]["advisor_id"] == str(principal.actor_id)
                     and self.eligibility.advisor_is_authorized(principal.tenant_id, principal.actor_id)):
                 allowed_actions.append("open_member_follow_up")
             if self._staff(principal, "delivery_operator") and any(
@@ -681,6 +687,9 @@ class MemberPortfolioService:
                 raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         else:
             service, _, state, status = self._record(principal, command.aggregate_id)
+            if (command.name == REQUEST_DATA_UPDATE and status == "active"
+                    and not self._staff(principal, SUPERVISOR) and not self.active_advisor_actions):
+                raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
             if command.name in {REQUEST_DATA_UPDATE, RESOLVE_DATA_UPDATE, REPORT_DISCREPANCY}:
                 if not self._can_read_portfolio_content(principal, service, state, status):
                     raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")

@@ -451,7 +451,8 @@ def make_app(provider=None):
     rt = SimpleNamespace(store=store, commands=CommandBus(store), authenticator=Auth())
     inputs = SyntheticMemberInputs()
     stage = DeliveryStageSnapshot(str(uuid4()), "unknown", None, None, None, 8)
-    svc = MemberPortfolioService(rt, Elig(), inputs, reference_provider=provider or SyntheticExternalReferenceAdapter(),
+    svc = MemberPortfolioService(rt, Elig(), inputs, active_advisor_actions=True,
+                                 reference_provider=provider or SyntheticExternalReferenceAdapter(),
                                  delivery_stages=SimpleNamespace(stage_for=lambda *_: stage))
     app = FastAPI()
     @app.middleware("http")

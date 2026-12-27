@@ -14479,7 +14479,7 @@ index 35b68338..06245fc7 100644
          elif operation_id == _MEMBER_AUTHORIZATION and actor.actor_type == "customer" and "member" in actor.roles:
              try:
 diff --git a/apps/api/src/modules/contracts_entitlements/plugin.py b/apps/api/src/modules/contracts_entitlements/plugin.py
-index a588a3ba..0bfd94c4 100644
+index a588a3ba..dfb331b1 100644
 --- a/apps/api/src/modules/contracts_entitlements/plugin.py
 +++ b/apps/api/src/modules/contracts_entitlements/plugin.py
 @@ -16,10 +16,14 @@ from __future__ import annotations
@@ -14497,7 +14497,7 @@ index a588a3ba..0bfd94c4 100644
  from .customer_data import M01CustomerData
  from .domain import ActorContext
  from .http import create_fastapi_router
-@@ -97,13 +101,189 @@ def register(runtime: Any) -> None:
+@@ -97,13 +101,190 @@ def register(runtime: Any) -> None:
          from modules.member_portfolio.http import create_router as create_member_portfolio_router
          from modules.member_portfolio.ports import MemberPortfolioBindingReader
          from modules.member_portfolio.service import MemberPortfolioService
@@ -14526,6 +14526,7 @@ index a588a3ba..0bfd94c4 100644
 +            runtime,
 +            SyntheticMemberEligibility(world),
 +            member_inputs,
++            active_advisor_actions=True,
 +            executions=member_executions,
 +            reference_provider=member_references,
 +            delivery_stages=SyntheticDeliveryStageAdapter(world),
@@ -14689,7 +14690,7 @@ index a588a3ba..0bfd94c4 100644
          world.bind(
              MODULE_ID,
              repository,
-@@ -117,6 +297,71 @@ def register(runtime: Any) -> None:
+@@ -117,6 +298,71 @@ def register(runtime: Any) -> None:
              webhook=webhook,
              member_portfolio_binding=MemberPortfolioBindingReader(member_portfolios.lookup_binding),
              member_portfolio_inputs=member_inputs,
