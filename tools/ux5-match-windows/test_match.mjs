@@ -152,6 +152,40 @@ test("recordWrites captures GET and POST in requests, only POST in writes, and o
   assert.equal(writes[1].replayed, "true");
 });
 
+test("recordWrites waitSettled waits for in-flight /api/v1/ requests to receive response or requestfailed", async () => {
+  const page = new EventEmitter();
+  const recorder = recordWrites(page, [], []);
+  // Immediate resolve when nothing is in flight.
+  await recorder.waitSettled(500);
+
+  const reqOk = {
+    method: () => "GET",
+    url: () => "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching/clarification",
+    headers: () => ({}),
+  };
+  const reqFail = {
+    method: () => "GET",
+    url: () => "http://127.0.0.1:8000/api/v1/portfolio-matching/metrics?cohort=1",
+    headers: () => ({}),
+    failure: () => ({ errorText: "net::ERR_ABORTED" }),
+  };
+  page.emit("request", reqOk);
+  page.emit("request", reqFail);
+
+  let settled = false;
+  const waiter = recorder.waitSettled(2000).then(() => { settled = true; });
+  await Promise.resolve();
+  assert.equal(settled, false, "must stay pending while requests are in flight");
+
+  page.emit("response", { request: () => reqOk, status: () => 200, headers: () => ({}) });
+  await Promise.resolve();
+  assert.equal(settled, false, "must stay pending until all requests settle");
+
+  page.emit("requestfailed", reqFail);
+  await waiter;
+  assert.equal(settled, true, "must resolve promptly after last request settles");
+});
+
 test("verifyReplayContract enforces 0 revoked POSTs, exact equality, and writes cross-check", () => {
   const lost = {
     url: "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching/clarification",

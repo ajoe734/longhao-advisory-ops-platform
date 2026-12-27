@@ -72,6 +72,14 @@ export function inspectTarget(el) {
 
 export function recordWrites(page, writes, requests = null) {
   const pending = new Map();
+  const inFlight = new Set();
+  const waiters = new Set();
+  const notify = () => {
+    if (inFlight.size === 0) {
+      for (const fn of waiters) fn();
+      waiters.clear();
+    }
+  };
   page.on("request", req => {
     const url = req.url();
     if (!url.includes("/api/v1/")) return;
@@ -87,21 +95,43 @@ export function recordWrites(page, writes, requests = null) {
       }),
     };
     pending.set(req, row);
+    inFlight.add(req);
     if (requests) requests.push(row);
     if (method !== "GET") writes.push(row);
   });
   page.on("response", res => {
-    const row = pending.get(res.request());
+    const req = res.request();
+    const row = pending.get(req);
     if (!row) return;
     row.status = res.status();
     row.replayed = res.headers()["idempotency-replayed"] ?? null;
     row.etag = res.headers().etag ?? null;
     row.correlation_id = res.headers()["x-correlation-id"] ?? null;
+    inFlight.delete(req);
+    notify();
   });
   page.on("requestfailed", req => {
     const row = pending.get(req);
-    if (row) row.failure = req.failure()?.errorText ?? "failed";
+    if (row) {
+      row.failure = req.failure()?.errorText ?? "failed";
+      inFlight.delete(req);
+      notify();
+    }
   });
+  return {
+    waitSettled(timeoutMs = 5000) {
+      if (inFlight.size === 0) return Promise.resolve();
+      return new Promise(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          waiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, timeoutMs);
+        waiters.add(done);
+      });
+    },
+  };
 }
 
 export function verifyReplayContract(replayCheck, writes = null) {
@@ -785,7 +815,7 @@ async function main() {
         errors: [],
       };
       trace.phases.push(phase);
-      recordWrites(page, phase.writes, phase.requests);
+      const recorder = recordWrites(page, phase.writes, phase.requests);
       page.on("pageerror", err => phase.errors.push(String(err)));
       await page.route("**/*", route => {
         const url = new URL(route.request().url());
@@ -808,6 +838,8 @@ async function main() {
         await waitReady(origin, binding);
         phase.readiness_checked = true;
         await runPhase(page, origin, token, output, phase, binding.scope, reset);
+        await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+        await recorder.waitSettled(5000);
         if (!trace.browser.version) {
           const info = await page.evaluate(async brand => ({
             brand,
@@ -837,6 +869,7 @@ async function main() {
         console.error(`[FAIL] ${phaseId} @ ${phase.first_failed_step}: ${phase.error}`);
         process.exitCode = 1;
       } finally {
+        await recorder.waitSettled(2000);
         await context.close();
         writeFileSync(join(output, "receipt.json"), JSON.stringify(trace, null, 2));
       }
