@@ -24,6 +24,26 @@ patch --batch --forward -d "$probe_dir" -p1 < "$PACK/catalog/probes.patch"
 run_matching_suite --import-mode=importlib --rootdir=. "$probe_dir/qa/test_ux_v5_subscriptions.py" -k test_catalog_pause
 ```
 
+### 合併後的本機回歸
+
+此處指合併 `dev` 到任務分支。實作與測試版本 `ad48c504`，後續僅更新本檔。沿用[下方命令](#本輪實跑與重現命令)，另列本次加跑的組別。測試組別有重疊，分開列計。
+
+| 檢查 | 退出碼與結果 | 紀錄 |
+|---|---|---|
+| N1／P6、P7、P8、P5 與四步內列舉 | 各 0。P6 承接 422 並列研究待重評，P7 連續更新後兩項都須重評，P8 已生效服務維持 active。P5 差異仍在。12,870 種中 0 種漏擋 | `probes.log`、`enumerate.log` |
+| UC-03、KYC、契約、訂閱 | 各 0。匹配 367 通過、13 項 PostgreSQL 多連線略過。KYC 38、契約 49、訂閱 76 通過。狹義重評、服務範圍與通知 44 項包含在匹配套件內 | `matching.log`、`kyc.log`、`contracts.log`、`subscription.log`、`narrow.log` |
+| 目錄、QA 九檔、UC-03 離線收據 | 各 0。分別 55、91、51 通過。另載入的 C-3 反例退出 1，兩例失敗 | `catalog.log`、`qa.log`、`receipts.log`、`c3.log` |
+| S03.1、S03.2 與管理端 | 各 0。Node 181 通過、0 略過，含 1440×900 繁中 DOM、失去權限、結果未知與原鍵恢復。建置通過，Vite 提示主檔超過 500 kB | `node.log`、`build.log`。未在 VM 啟動瀏覽器 |
+| 契約、文件、SQL、平台與提交快照 | 各 0。584 正例、597 反例，14 個 SQL 檔語法、14 個模組載入及提交快照 2,565 檔通過。另以 `git merge-tree --write-tree 4f11ea7c 432dddca` 試合併，產生器檢查通過 | `parity.log`、`validate-*.log`、`public-snapshot.log`、`preview-parity.log`。正式資料庫未套用提案 |
+
+```bash
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_{reassessment_invariant,service_scope,overdue_notice}.py
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/catalog/test_ux5_catalog_subflow_behavior.py
+run_matching_suite --import-mode=importlib --rootdir=. qa/test_ux_v{4,5}_{matching,subscriptions,service}.py qa/test_ux_v4_shell.py qa/test_ux_v5_workbench_assignment.py qa/test_ux_v5_catalog.py
+```
+
+舊候選 `e20006f8` 的 [GitHub Actions 52038690781](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52038690781) 六項成功。新候選須重新獨審並取得同版 CI 結果。
+
 ## PR #613 前輪退修與交付範圍
 
 接手分支 `antigravity/ux5-match` 的候選 `103edda250f7da65a978784f17a519ecac02f65e`。Claude 在前一版 `bc9d31a79fe8d7e425e22d23d7ed4e4e1657dfcd` 與這一版均確認 N1 漏擋，詳見本機 `.orchestrator/evidence/ux5-match-103edda250f7/review.md` 及同目錄 `enumerate.py`。普通合併 `dev@8da16ff86ff1bacd72d298b10f28f764b8e021fe` 得 `8d61c5beec5959e7a206c2dd5bdad175aa805516`。契約依兩方合併後的產生器重建，保留兩方全部測試編號。以下證據以實作版 `2d8c286d6ea3aa86b4035f0d094edc760206a631` 為準，候選完整 SHA 另見 PR 與看板。歷次結果保留供比較。
