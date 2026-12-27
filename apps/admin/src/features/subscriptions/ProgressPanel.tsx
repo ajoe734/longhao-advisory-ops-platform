@@ -54,7 +54,15 @@ function matchesApplication(value: Progress, id: string) {
     && [value.state, value.customer_signature?.state, value.checks?.kyc, value.checks?.suitability,
       value.checks?.business_clearance, value.company_acceptance, value.payment?.state,
       value.entitlement?.state, value.legendflow?.state].every(state => typeof state === "string" && state.length > 0)
-    && Array.isArray(value.entitlement?.active_ids) && Array.isArray(value.portfolios)
+    && Array.isArray(value.entitlement?.active_ids) && value.entitlement.active_ids.every(id => typeof id === "string")
+    && Array.isArray(value.portfolios) && value.portfolios.every(row => typeof row?.portfolio_ref === "string"
+      && Number.isSafeInteger(row.listing_version) && typeof row.offer_version === "string")
+    && (value.other_contracts === undefined || (Array.isArray(value.other_contracts)
+      && value.other_contracts.every(row => typeof row?.contract_id === "string" && typeof row.ends_at === "string"
+        && Array.isArray(row.service_codes) && row.service_codes.length > 0 && row.service_codes.every(code => typeof code === "string"))))
+    && (value.company_decision == null || (Array.isArray(value.company_decision.correction_items)
+      && value.company_decision.correction_items.every(item => typeof item === "string")))
+    && (value.can_revise === undefined || typeof value.can_revise === "boolean")
     && typeof value.can_withdraw === "boolean";
 }
 
@@ -71,7 +79,9 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
     request<Progress>(source.fetcher, "/subscriptions/applications/" + encodeURIComponent(source.id)).then(({ value }) => {
       if (!active) return;
       if (!matchesApplication(value, source.id)) {
-        setRead({ ...context, kind: "failed", reference: "無法核對申辦案件、版本或進度" });
+        setRead(previous => ({ ...context, kind: "failed", reference: "無法核對申辦案件、版本或進度",
+          last: previous?.source === source ? previous.last : undefined,
+        }));
         return;
       }
       const last = { at: new Date().toISOString(), version: value.application_version, state: value.state };
@@ -88,7 +98,8 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
         // Non-subscription applications still have the staff acceptance workbench.
         setRead({ ...context, kind: "absent" });
       } else {
-        const temporary = error ? error.status >= 500 || error.status === 429 : failure instanceof TypeError;
+        const temporary = error ? error.status >= 500 || error.status === 429
+          : failure?.name === "TypeError" || failure?.name === "SyntaxError";
         setRead(previous => ({ ...context, kind: "failed",
           reference: error?.problem ? describe(error) : "暫時無法讀取訂閱進度",
           last: temporary && previous?.source === source ? previous.last : undefined,
