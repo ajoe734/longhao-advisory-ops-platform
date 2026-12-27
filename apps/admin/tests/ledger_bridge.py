@@ -32,8 +32,13 @@ for line in sys.stdin:
         [item] = desk.items()
         reply = desk.resolve(item, message["decide"], reason="competing_review").json()
     elif "rail" in message:
-        rail = world.modules["M14"].services["payment_rail"]
-        for supplier in list(rail.received.values()):
+        services = world.modules["M14"].services
+        rail = services["payment_rail"]
+        services["spending"].journal.lookup_only = message.get("lookup_only", False)
+        # The rail forgets what it never executed, so remember which suppliers this script is about.
+        instructed = world.__dict__.setdefault("instructed", set())
+        instructed.update(rail.received.values())
+        for supplier in instructed:
             rail.outcomes[supplier] = PaymentResult.model_validate_json(json.dumps(message["rail"]))
         reply = {"submissions": rail.submissions}
     else:

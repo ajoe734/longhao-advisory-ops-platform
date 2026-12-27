@@ -177,6 +177,27 @@ test("a payment the rail never ran is resent only by the checker, with proof", a
   assert.equal(new Set(submissions).size, 1);
 });
 
+test("during a restore nothing is resent, the page says why, and any reader may look again", async t => {
+  const ui = await mount(t);
+  const payable = await ui.approved(2);
+  const made = await ui.send("finance-operator", "payment-batches", 0, { payable_ids: [payable.payable_id], planned_payment_date: "2026-12-31" });
+  await ui.send("finance-checker", `payment-batches/${made.id}/approval`, 1, { decision: "approve", reason_code: "ok" });
+  await rpc({ rail: { status: "not_executed" }, lookup_only: true });
+  const search = "tab=batches&item=" + made.id;
+  await ui.open("finance-checker", search);
+  await ui.click("查原出款");
+  await ui.click("登錄合成附件");
+  await ui.fill({ reason: "rail_no_action" });
+  await ui.click("以原指令重送");
+  assert.match(ui.text(), /還原核對期間只查不送/);
+  assert.equal((await rpc({ rail: { status: "not_executed" }, lookup_only: true })).submissions.length, 1);
+  // Anyone who may read the batch can look again without asking for a resubmission.
+  await ui.open("finance-operator", search);
+  assert.match(ui.text(), /確認未執行/);
+  await ui.click("查原出款");
+  assert.match(ui.text(), /確認未執行.*等待覆核員核准重送/);
+});
+
 test("a lost answer locks the form and the original key brings the same batch back", async t => {
   const ui = await mount(t);
   const payable = await ui.approved(0);

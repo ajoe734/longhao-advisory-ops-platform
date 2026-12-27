@@ -27,7 +27,7 @@ interface Payment {
   account_changed_since_approval: boolean; distinct_from: string[]; gross: Money; instruction_key: string;
   status: "pending" | "submitted" | "unknown" | "not_executed" | "failed" | "confirmed"; attempts: number;
   reference: string | null; bank_line_ref: string | null; settled_on: string | null;
-  checks: Array<{ at: string; by: string; action: string; status: string }>;
+  checks: Array<{ at: string; by: string; action: string; status: string; reason_code: string | null }>;
 }
 interface Batch {
   id: string; version: number; status: "review_pending" | "returned" | "unknown" | "repair_required" | "paid";
@@ -65,6 +65,15 @@ const instructions: Record<Payment["status"], string> = {
 const actions: Record<string, string> = {
   register: "登錄", adjust: "調整預算", transfer: "移轉保管人", dispose: "資產處分", return: "保證金退回",
   submit: "送出", inquiry: "查詢原筆", resend: "核准重送",
+};
+// Why the service only looked, or did not accept what the rail said. See modules/finance/journal.py.
+const holds: Record<string, string> = {
+  payment_lookup_only: "只查不送，未送出",
+  payment_history_missing: "付款日誌缺少歷史指令，核對前不送出",
+  payment_terms_mismatch: "與原付款的帳戶或金額不符，待人工核對",
+  payment_terms_unproven: "付款端已有此指令，但無法證明原收款帳戶，待人工核對",
+  payment_evidence_conflict: "付款端前後結果矛盾，待人工核對",
+  payment_journal_unavailable: "付款日誌無法讀寫，請稍後再查",
 };
 const root = "#/finance/expenditure";
 const tabs = [["payables", "請款與應付"], ["batches", "付款批次"], ["costs", "成本分攤"], ["budgets", "預算"],
@@ -230,7 +239,9 @@ function BatchDetail({ batch, changed, ...actor }: Actor & { batch: Batch; chang
         <td>{money(row.gross)}</td><td>{instructions[row.status]}（送出 {row.attempts} 次）</td>
         <td>{row.instruction_key}<br />回執 {row.reference ?? "—"} · 銀行 {row.bank_line_ref ?? "—"} · {row.settled_on ?? "未入帳"}
           {row.checks.length > 0 && <details><summary>查詢紀錄 {row.checks.length}</summary><ul>{row.checks.map((check, index) =>
-            <li key={index}>{check.at} · {actions[check.action]} · {instructions[check.status as Payment["status"]]}</li>)}</ul></details>}</td>
+            <li key={index}>{check.at} · {actions[check.action]} · {instructions[check.status as Payment["status"]]}
+              {check.reason_code && ` · ${holds[check.reason_code] ?? check.reason_code}`}</li>)}</ul></details>}
+          {holds[row.checks.at(-1)?.reason_code ?? ""] && <><br /><strong>{holds[row.checks.at(-1)!.reason_code!]}</strong></>}</td>
       </tr>)}</tbody>
     </table>
     {batch.status === "unknown" && <section data-state="unknown" className="panel" role="status">
@@ -256,6 +267,8 @@ function BatchDetail({ batch, changed, ...actor }: Actor & { batch: Batch; chang
           changed();
         }}><h3>重送 {row.purpose}</h3><Reason /><EvidenceField fetcher={fetcher} name="evidence" label="未執行證明 ID" /></FinanceCommandForm>
       : <p key={row.payable_id}>{row.purpose} 已確認未執行，等待覆核員核准重送。</p>)}
+    {batch.status === "repair_required" && batch.items.some(row => row.status === "not_executed") &&
+      <FinanceCommandForm label="查原出款" run={inquire} />}
     {batch.items.some(row => row.status === "failed") && <p>明確失敗的應付可重新入批，本批次紀錄保留。</p>}
   </>;
 }

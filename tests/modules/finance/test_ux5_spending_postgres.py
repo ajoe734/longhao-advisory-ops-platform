@@ -116,11 +116,11 @@ def pg(cluster, template, monkeypatch):
             cursor = db.execute(query, params)
             return cursor.fetchall() if cursor.description else []
 
-    def process(like=None):
-        """A new application on the same database. The outside world, ``like``, does not restart with it."""
+    def process(like=None, dbname=name):
+        """A new application on the same database, or on a copy of it. ``like``, the outside world, does not restart."""
         runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
         runtime.m14_spending_storage = PostgresConfig(
-            make_conninfo(host=cluster.root, port=5432, dbname=name, user="fixture_m14"), Chain())
+            make_conninfo(host=cluster.root, port=5432, dbname=dbname, user="fixture_m14"), Chain())
         plugin.register(runtime)
         client = TestClient(create_app(runtime))
         client.__enter__()
@@ -216,6 +216,73 @@ def test_a_crash_before_the_answer_is_stored_leaves_only_an_inquiry(desk, pg, mo
     done = ok(other.step("payment-batches", held, "inquiry", actor=MAKER))
     assert done["status"] == "paid" and [row["action"] for row in done["items"][0]["checks"]] == ["inquiry"]
     assert desk.rail.submissions == [held["items"][0]["instruction_key"]]
+
+
+# ---- the database goes back, the rail and the payment journal do not -----------------
+
+
+def journal(desk):
+    return desk.world.modules["M14"].services["spending"].journal
+
+
+@pytest.mark.parametrize("point", ["after_result", "before_approval", "before_batch"])
+def test_a_restored_database_copy_never_pays_again(desk, pg, point):
+    """G17 on three physical copies of the database. The replay uses the keys and bodies of the first run."""
+    payable = desk.approved()
+    desk.answers(payable, PAID)
+    create = {"payable_ids": [payable["payable_id"]], "planned_payment_date": "2026-04-01"}
+    approve, keys = {"decision": "approve", "reason_code": "synthetic_review"}, (str(uuid4()), str(uuid4()))
+    copies = {"before_batch": pg.cluster.database(pg.name)}
+    batch = ok(desk.post("payment-batches", create, key=keys[0]), 201)
+    copies["before_approval"] = pg.cluster.database(pg.name)
+    paid = ok(desk.step("payment-batches", batch, "approval", approve, key=keys[1]))
+    copies["after_result"] = pg.cluster.database(pg.name)
+    restored = pg.process(desk, copies[point])
+    assert journal(restored) is not journal(desk) and journal(restored).path == journal(desk).path
+    again = restored.post("payment-batches", create, key=keys[0])
+    assert ok(again, 201)["id"] == batch["id"]
+    assert (again.headers["idempotency-replayed"] == "true") == (point != "before_batch")
+    released = restored.step("payment-batches", again.json(), "approval", approve, key=keys[1])
+    assert (released.headers["idempotency-replayed"] == "true") == (point == "after_result")
+    view = restored.get(f"payment-batches/{batch['id']}")
+    assert (view["status"], view["items"][0]["bank_line_ref"]) == ("paid", "bank-1")
+    assert view["items"][0]["instruction_key"] == paid["items"][0]["instruction_key"]
+    assert desk.rail.submissions == [paid["items"][0]["instruction_key"]]
+    if point != "after_result":
+        assert [row["action"] for row in view["items"][0]["checks"]] == ["inquiry"]
+
+
+def test_a_payment_lost_mid_answer_is_found_from_an_older_copy(desk, pg, monkeypatch):
+    payable = desk.approved()
+    copy = pg.cluster.database(pg.name)
+    desk.answers(payable, PAID)
+    submit = desk.rail.submit
+
+    def paid_then_gone(*args):
+        submit(*args)
+        raise RuntimeError("synthetic crash after the rail accepted the payment")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(desk.rail, "submit", paid_then_gone)
+        with pytest.raises(RuntimeError):
+            desk.release(payable)
+    restored = pg.process(desk, copy)
+    # A changed account in the meantime neither receives the money nor the credit for it.
+    desk.account(UUID(payable["voucher"]["supplier_id"]), 2, masked="****7799")
+    found = restored.release(payable)
+    assert (found["status"], found["items"][0]["masked_account"]) == ("paid", "****1234")
+    assert len(desk.rail.submissions) == 1
+
+
+def test_a_lost_journal_stops_payments_in_every_new_process(desk, pg):
+    first, second = desk.approved(), desk.approved(month=2)
+    desk.answers(first, PAID)
+    desk.answers(second, PAID)
+    desk.release(first)
+    journal(desk).path.unlink()
+    held = pg.process(desk).release(second)
+    assert held["status"] == "repair_required" and held["items"][0]["checks"][-1]["reason_code"] == "payment_history_missing"
+    assert len(desk.rail.submissions) == 1
 
 
 # ---- two people at once ---------------------------------------------------------

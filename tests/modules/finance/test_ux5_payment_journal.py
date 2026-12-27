@@ -137,6 +137,17 @@ def test_a_second_key_waits_until_the_first_one_failed(folder):
     assert rail.submissions() == [order().key]
 
 
+def test_an_authorization_older_than_the_rails_denial_sends_nothing(folder):
+    """The resubmission was approved while the first answer was still open. The denial has to come first."""
+    book, rail = journal(folder), FileRail(folder)
+    accept, rail.submit = rail.submit, lambda *args: UNKNOWN
+    assert book.exchange(rail, order(), 1, send=True).action == "submit"
+    rail.submit = accept
+    answer = book.exchange(rail, order(), 2, send=True)
+    assert (answer.action, answer.result) == ("inquiry", NOT_EXECUTED) and not rail.submissions()
+    assert book.exchange(rail, order(), 3, send=True).result == PAID
+
+
 def test_the_attempt_is_on_disk_before_the_rail_hears_of_it(folder):
     seen = []
 
