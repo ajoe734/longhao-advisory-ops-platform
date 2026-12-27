@@ -197,3 +197,6 @@ sys.exit(pytest.main(["-q", "--tb=line", "-p", "no:cacheprovider", *args]))
 | 216a6c3c | run_crm_regression tests/modules/crm/test_crm_{uat,security_automation,ui_contract,contract_worker_http}.py tests/modules/crm/test_ux5_opportunity_flows.py -k 'uat_002 or uat_003 or uat_008 or uat_009 or uat_010 or refund_confirmed or sales_cannot_decide or supervisor_cannot_claim or reclaim_after_supervisor or terminal_opportunity or g02_g10' --tb=line | 退出 0，16 通過、0 失敗、0 略過、181 未選 |
 | 216a6c3c | python scripts/validate_docs.py | 退出 0，14 模組、321 操作、253 驗收案例、182 追蹤列 |
 | 216a6c3c | python scripts/validate_contracts.py | 退出 0，321 操作、634 schema、76 事件、584 正例、597 反例 |
+| 期間 | run_crm_regression tests/modules/analytics --tb=line | 退出 1，379 通過、1 失敗、13 xfailed、0 略過。唯一失敗為 test_ux5_remaining_product_gaps.py:1396 的 test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering，聯絡命令 422，歸 UX5-KPI-DEV-27 |
+
+本輪新增阻礙為公司名單及 QA 的四個合成交易時序案例，與上述分析失敗無關。尚未交 Claude 獨審、未有候選 CI 或合併。取得共用合成流程修改範圍後，修正前述兩個時間，再複驗整套。符合條件時交 Claude 首輪一次列全問題和同類反例。UX5-KPI-DEV-27 合併後以一般合併同步 dev，新版重新驗證、獨審與 CI。母卡兩項正式驗收仍保留。
