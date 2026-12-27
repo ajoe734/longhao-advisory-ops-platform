@@ -104,24 +104,34 @@ def test_catalog_pause_prevents_new_subscription_after_selection(platform):
     }, expect=(200, 201, 409))
     assert result.status == 409, result.status
     assert result.body["code"] == "match_handoff_unavailable"
-    assert m03.subscription_input(tenant, subject, handoff) is None
-    current = s.call("member-a", "GET", path).body
-    assert current["handoff_id"] is None
-    assert [row["portfolio_ref"] for row in current["candidates"]] == [other]
-    sales = m03.available_services((tenant, subject))
-    assert sales["selected_portfolio_refs"] == []
-    assert [row["portfolio_ref"] for row in sales["services"]] == [other]
-    for headers in (key, None):
-        denied = s.call("member-a", "POST", path + "/selection", request, etag=view.etag,
-                        headers=headers, expect=(409,))
-        assert denied.body["code"] == "matching_selection_ineligible"
+    current = s.call("member-a", "GET", path)
+    sales = s.call("sales", "GET", f"/customers/{subject}/available-services").body
+    observed = {
+        "handoff_available": m03.subscription_input(tenant, subject, handoff) is not None,
+        "member_handoff": current.body["handoff_id"] is not None,
+        "member_candidates": [row["portfolio_ref"] for row in current.body["candidates"]],
+        "sales_selection": sales["selected_portfolio_refs"],
+        "sales_candidates": [row["portfolio_ref"] for row in sales["services"]],
+    }
+    for name, headers, etag in (("replay", key, view.etag), ("stale", None, view.etag), ("fresh", None, current.etag)):
+        reply = s.call("member-a", "POST", path + "/selection", request, etag=etag,
+                       headers=headers, expect=(200, 409, 412))
+        observed[name] = (reply.status, reply.body.get("code"))
     s.world.tick()
-    assert matching_snapshot(s.world, customer) == before
+    after = matching_snapshot(s.world, customer)
+    observed["unchanged"] = after == before
     refreshed = s.call("member-a", "GET", path)
     control = s.call("member-a", "POST", path + "/selection", {
         "action": "select", "portfolio_refs": [other],
-    }, etag=refreshed.etag).body
-    assert m03.subscription_input(tenant, subject, control["handoff_id"]) is not None
+    }, etag=refreshed.etag, expect=(200, 409))
+    observed["other"] = (control.status, control.body.get("code"))
+    refusal = (409, "matching_selection_ineligible")
+    assert observed == {
+        "handoff_available": False, "member_handoff": False, "member_candidates": [other],
+        "sales_selection": [], "sales_candidates": [other], "replay": refusal,
+        "stale": refusal, "fresh": refusal, "unchanged": True, "other": (200, None),
+    }
+    assert m03.subscription_input(tenant, subject, control.body["handoff_id"]) is not None
     assert m03.subscription_input(tenant, subject, handoff) is None
 
 
@@ -147,9 +157,9 @@ def test_catalog_pause_after_checkout_blocks_starting_signature(platform):
     conflict = s.call("member-a", "POST", APPLICATIONS, {**checkout, "handoff_id": str(uuid4())},
                       headers=request_key, expect=(409,))
     assert conflict.body["code"] == "idempotency_conflict"
-    for headers in (request_key, None):
-        refused = s.call("member-a", "POST", APPLICATIONS, checkout, headers=headers, expect=(409,))
-        assert refused.body["code"] == "match_handoff_unavailable"
+    replies = [s.call("member-a", "POST", APPLICATIONS, checkout, headers=headers, expect=(201, 409))
+               for headers in (request_key, None)]
+    assert [(reply.status, reply.body.get("code")) for reply in replies] == [(409, "match_handoff_unavailable")] * 2
     assert s.service("M02", "subscriptions").requests == requests
     assert s.world.modules["M01"].repository.snapshot().applications == apps
     assert s.call("member-a", "GET", f"{APPLICATIONS}/{application}").body["state"] == "draft"
