@@ -9,7 +9,7 @@
 - 基準 `423b9079a68d6175e3a73fc34d47acb5d93732ae`，tree `1461d856180e6071b4fe34615fdc1ccf76a953fe`。DEV 的 [送核遺失反例](ux5-refund-intent-reproduction.md)、DEV-2 [原意圖](ux5-refund-original-intent.md) 與 `6a4818de`、DEV-3 [同步雙送及切案](../../diagnostics/ux5-refund-approval-inflight.md) #406、DEV-4 #527 的 G1–G22 均作為回歸來源。
 - `ux5-support-20261227/UX5-REFUND.bundle` 經 git bundle verify，先決 `45780a121279f1521a0f1c13a322b7e811650ea7`，HEAD `04e79cfecbe00adf547b2728809f2224af2abb97`。對固定版的 service.py 差異為 +65/−30，QA +94。沿用拒付及未知保護，另補通路明確未送出證明。
 - 06 的雙收款／儲存欄位、07 的 #636 介面與期限、08 的複核範圍、10–11 的合併差異與 13 的循環和宿主接線各自對照。13 的 `refund/changes.patch` SHA-256 `f51e871d9f0256dcca81e09da81acfd21eb146d0f33f5c9f2d0002697a8c1695` 與清單相符。整合底版 `0ea4d7a75c4c72fbb31a5a21448dc63d4ec1700e`、末版 `1f6aa1c8baa09d8af148394c6ce3b55c58557231` 依該包 README，底版物件未在本機主庫解析，未宣稱重新驗出其 tree。沒有匯入整包或覆寫 #589。
-- 本輪錨點 `c78eb8ee0192df55dc6f56ba8871d6ccbc6ea707` 的隔離 tree `eed99bc44750c4d9a0d45a1c96a7d1d24ae43150`，41 個檔案，補丁 SHA-256 `953fe2d3d8330543c6b4916e247e2793660551e0fbff2aab771281437f37e181`。外層分支的交審 SHA 以 PR 和同版 handoff 為準。工具會從完整 git 物件庫複製至不存在的目錄，比對完整 binary diff、index 及工作檔，輸出實際 tree 和摘要。
+- 前輪錨點 `c78eb8ee0192df55dc6f56ba8871d6ccbc6ea707` 的隔離 tree `eed99bc44750c4d9a0d45a1c96a7d1d24ae43150`，41 個檔案，補丁 SHA-256 `953fe2d3d8330543c6b4916e247e2793660551e0fbff2aab771281437f37e181`。外層分支的交審 SHA 以 PR 和同版 handoff 為準。工具會從完整 git 物件庫複製至不存在的目錄，比對完整 binary diff、index 及工作檔，輸出實際 tree 和摘要。
 - 合成身分、記憶體付款與假 PSP。HTTP 走組裝後的 TestClient，前端走實際 TSX。未建立對外監聽、未接觸真實客戶或金流。PG 使用專案既有一次性離線夾具。
 
 在有固定版物件、虛擬環境、Node 22 與已安裝 admin 相依的 Linux checkout 執行。測試基準預期退出 1，須核對失敗原因。完整 PG 比對另需本庫 LEDGER 物件 `bb38a1a7ae7a2daffb0cc474a15d70a9fc4ba204`。
@@ -47,20 +47,59 @@ git write-tree
 |A-E02 / S16.1 G8|操作空陣列，新案沒有舊 ID|詳情修正帶前案 ID 與版本，後端核對同付款、製單人及唯一後繼。|
 |B-N01 / S16.3 G9|較晚扣款退回，服務變 eligible|退較早及較晚款均核對另一筆有效收款及原服務。|
 |B-N01 / S16.3 G10|認列 1 筆、例外 1 筆、餘額 0|retained_invoice_payment 保留有效收款的未稅收入。|
-|B-N01 / S16.3 G11|已入帳後試算 409|只對完整雙收且原行稅額一致的重複款分開檢查，不能沖正常已認列收入。|
+|B-N01 / S16.3 G11|已入帳後試算 409|只對兩筆以上完整收款且原行稅額一致的重複款分開檢查，不能沖正常已認列收入。|
 |B-N01 / S16.3 G12|發票 paid，無差異項|第二筆收款新增 duplicate，從原付款追收款證據，銀行明細未到時保持空值。|
 |B-E01 / S16.3 G13|唯一付款也可 201|同申辦、發票、客戶、幣別、金額、不同交易且保留款無占用才接受。另一契約走原對帳配對。|
 |B-E02 / S16.3 G14|只回超額錯誤|409 顯示占用原案 ID，原鍵查詢保留原回條。|
 |C-N01 / S16.2 G15|部分未知又建 201|同額申請和已核准同額兄弟案出款都阻擋。|
 |C-N01 / S16.2 G16|三種角色無動作，重算 409|明確失敗可由原製單人修正，重核前不得出款，原收據及原鍵保留。|
 |C-N01 / S16.3 G17|拒付後仍 202、出款 1 次|核准、執行、通路查詢後及保留鍵後重查，付款拒付不得送。|
-|C-N01 / S16.3 G18|晚回執把 disputed 改成 paid，再試算 200|入帳一次且保留爭議；全退後的拒付隔離，不新增出款。|
+|C-N01 / S16.3 G18|晚回執把 disputed 改成 paid，再試算 200|入帳一次且保留爭議；全退後隔離金流並建立可回覆的拒付工作項，不新增出款。|
 |C-N01 / S16.3 G19|一般 paid、failed 皆隔離，無裁決入口|維持一般通知隔離，另以授權裁決區分 pending、won、lost。|
 |C-E01 / S16.2 G20|查無回覆，503 且提交 2 次|無證明維持未知，僅查原鍵，復原工作台可交接查證。|
 |C-E02 / S16.3 G21|reply_due_at 不支援，422|通知保存期限，測回讀、到期、無政策與角色拒絕。|
 |C-E02 / S16.3 G22|無路由及工作項|同租戶清單、通知證據、回覆證據、結果歷程，依權限與期限顯示動作。|
 
-## 版本與測試
+## 261c5338 獨審退修與重跑
+
+來源為 PR #660 的 `261c5338996ef716b95de27edd7eb099a75fc73c`、`.artifacts/ux5-refund-dev-5-review-261c5338/README.md`、同目錄三份 test_rev 探針。該版退款模組實測 43 pass、1 strict xfail，42 是更早版本。修補錨點 `b253a3dfa59956bb8bcba98565c9d06c363cdfce`，42 檔，重建 tree `081fa4935a9405f134f721c61c4670060ca501f1`，補丁 SHA-256 `436ddb70343f7840d8b9ff12a47f655de643c4e851bb5ef2ef0dcd832c723827`。S16.3 DOM 斷言在 `efe7fca79cfcddb68916633feff0e9c6995c06c7`。兩者後續文件提交不變更重建內容。
+
+以下測試在重建樹 `tests/modules/refund/test_ux5_refund_subflow_behavior.py`，用組裝的 HTTP 入口，假通路只提供結果。舊版對照退出 1，13 fail、4 pass、40 deselected。第一輪草稿誤將送核中視作已扣款，且未區分試算和送件，已按單收款對照與正式送件入口修正後重跑。F5 的未核定 pending 留證斷言於對照後追加，舊版仍以政策核定後 can_reply 為失敗點。
+
+|獨審與測試篩選|261c5338 正式入口|修補位置與要求|
+|---|---|---|
+|F1 notice_blocks|部分金額、錯交易均出款 202，整額正確拒絕|M14 receive_payment_webhook 先保存通知及鎖款。三案出款 409，通路 0 次，差異項標記待核對。|
+|F2 balance_after|雙收款的保留款送件後預收為 0，單收款 1142.86|traceability.retained_invoice_payment 依已退金額判斷。兩組送核中 1142.86，確認後 1042.86，下次試算 200。會計預收與可用餘額分列，test_ux5_retained_payment 另驗全額待查可用仍為 0。|
+|F3 service_after_return|拒付、部分送件或第三筆一般全退後變 eligible，第三筆重複退款送件 409|_retained_capture 及 project_confirmed_refund 續接 M02 matches_payment，原服務 active。三筆可逐筆退兩筆，最後一筆重複退回拒絕。部分送件沿用探針直接 POST，未主張未知時可再通過全額度試算。|
+|F4 reference_ownership|同步、原鍵查詢都以同一回執再入帳，兩組不同回執正確|_execute_refund_once.finalize 與 receive_refund_webhook 共用 _available_receipt。衝突維持 reconciliation_required，0 分錄、0 確認事件。正常各入一次。|
+|F5 policy_rebind|初始空設定、舊政策換版均不能回覆|list_disputes 依現行配置顯示，record_dispute 以授權、版本及證據重綁。保留 policy_history，驗 reply、pending、won、lost。|
+|F6 supplement_deadline|新事件補期限仍不能回覆|保留首則通知和補件證據、更新版本及期限，回覆成功。|
+|F7 post_refund|已全退通知隔離後 0 工作項|隔離金流，拒付清單列回執，回覆及裁決後仍 refunded，通路和帳務各一次。DisputeQueue 顯示差異、補件及退款回執。|
+
+以下命令從兩個獨立目錄重跑，僅將測試移入舊樹。測試中未核定政策下的 pending 在舊版即遭拒絕，如要重現核定後的失敗點，可先略過該筆 pending 斷言。
+
+```bash
+out=$(mktemp -d)
+git clone --shared --quiet --no-checkout . "$out/prior"
+git -C "$out/prior" checkout --quiet --detach 261c5338996ef716b95de27edd7eb099a75fc73c
+python3 "$out/prior/tests/modules/refund/refund_candidate.py" --output "$out/old"
+python3 tests/modules/refund/refund_candidate.py --output "$out/new"
+f=tests/modules/refund/test_ux5_refund_subflow_behavior.py
+cp "$out/new/$f" "$out/old/$f"
+for tree in old new; do
+  (cd "$out/$tree" && PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short "$f" -k 'notice_blocks or balance_after or service_after_return or reference_ownership or policy_rebind or supplement_deadline or post_refund')
+done
+```
+
+### 081fa493 重建樹實測
+
+- 上方命令與下節的 pytest 加速方式。固定基準 36 項，15 pass、21 SpecGap fail，exit 1。第一次修正後，保留款 17 pass、F2/F3 共 4 pass、2 fail。追到 M02 的已付判斷及探針使用無試算的送件入口後，F3 四種情境重跑通過。F4 含既有 webhook 測試 5 pass，F1/F5/F6/F7 七項通過。最終 F5 補未設政策的結果留存，移回舊樹再跑兩案均失敗，一案沒有 results，另一案 can_reply 仍為 false。
+- 重建檢查 1 pass，M14 70 pass，M04 付款資格 53 pass，S16 DOM 3 pass，舊送核及原意圖 23 pass，admin tsc、git diff --cached --check、python3 scripts/validate_contracts.py、python3 api/build_contracts.py 與 git diff --exit-code 通過，exit 0。契約計數 14 模組、321 操作、627 schemas、76 事件、584 正例及 597 反例。此輪僅補拒付 JSON 與清單顯示，沿用 lifecycle.sql，未改共享遷移。
+- `--postgres` exit 0，M04 8 pass、31 deselected，M14 1 pass，0 skip。沿下節 LEDGER 版驗證故障回滾、重啟後原鍵與核准沿革、雙程序提交次數 [0, 1]。另以審查探針 ledger_dispute_probe.py 的暫存副本加測，在已全退原款關閉政策接通知、補期限、按 d1 記錄回覆，各步重連讀取，付款仍 refunded、回覆 answered、回執 rr1、舊版空值和新版本 d1 皆保存，1 pass。這次額外探測使用同一 LEDGER 實驗環境，未列入標準 --postgres 計數。
+
+- 同樹退款模組 61 項，60 pass、1 strict xfail（G2），新增 17 項全過。退款 QA 24 pass、3 deselected，跨模組 20 pass、179 deselected，三組 exit 0、0 fail、0 skip。使用下方跨模組第一條命令及 refund_candidate.py 的 --test 各組參數，分程序執行。原始暫存輸出在本機 `/tmp/ref5-261c-882/` 的 base.log、old、oldpolicy、refund、fin、aml、qa、cross、pg、extra、dom、node、tsc、contracts、build、replay。重建與重跑以版本庫命令為準。
+
+## 歷史版本與測試
 
 各次回歸範圍有重疊，不加總為通過數。實測用 Python 3.12 及專案 .venv。較長的非 PG 測試使用 `yaml.SafeLoader=yaml.CSafeLoader` 後呼叫 `pytest.main(["--tb=short", "-q", *args])`，最後一輪設 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`。上方 CLI 以一般 pytest 啟動，各模組分程序避免 conftest 名稱衝突。
 
