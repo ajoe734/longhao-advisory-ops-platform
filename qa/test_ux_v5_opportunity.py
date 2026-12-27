@@ -820,3 +820,85 @@ def test_j2_split_invoice(s, contract, monkeypatch, results):
         assert row["renewal"]["payment"] != "settled"
         assert row["renewal"]["payment_id"] == ids[results.index("failed") if "failed" in results else 0]
     assert not opportunities(s, signal.customer_id)
+
+
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("consent", [True, False])
+@pytest.mark.parametrize("change", ["none", "billed", "terminated", "successor", "unknown", "failed", "partial", "paid"])
+def test_k_automatic_original_matches_fresh_event(s, contract, monkeypatch, change, consent, started):
+    member = enrol(s, monkeypatch, "standard")
+    original, rights = originals(s, member)
+    customer, end = member["customer_id"], ends_at(rights)
+    s.world.modules["M02"].repository.atomic(
+        lambda state: setattr(state.contract_services[s.world.tenant_id, member["contract_service_id"]], "auto_renew", True))
+    at(s, end - timedelta(days=20))
+    event, = native(s, "S05", customer)
+    event = replace(event, consent_granted=consent)
+    feed(s, monkeypatch, event)
+    normal = ("automatic_renewal", None) if consent else ("contact_consent_required", "marketing")
+    first = one(s, contract, "S05", customer)
+    assert (first["reason"], first["handler"]) == normal
+    assert first["renewal"]["payment"] == "none" and not opportunities(s, customer)
+    assert not [w for w in work_items(s, customer) if w["worklist"] in {"renewal", "unpaid"}]
+    feed(s, monkeypatch)  # The original event has left the feed.
+    invoice = successor = None
+    if change == "terminated":
+        path = f"/contracts/{member['contract_id']}"
+        current = call(s, "contract-operator", "GET", path)
+        notice = termination_request(
+            s, customer, member["contract_id"], requested_at=iso(s.now), effective_at=iso(end),
+            reason_code="customer_request", refund_evaluation_required=False)
+        assert call(s, "contract-operator", "POST", path + "/termination", notice, current.etag).status == 200
+    elif change == "successor":
+        successor = follow_on(s, member)
+    elif change != "none":
+        invoice = renewal_invoice(s, member, original)
+        if change != "billed":
+            amount = "12000.00" if change == "partial" else "24000.00"
+            intent = payment_intent(s, member, invoice, amount)
+            if change != "unknown":
+                result = "failed" if change == "failed" else "paid"
+                assert payment_result(s, intent, result, amount)["status"] == "accepted"
+    if started:
+        at(s, end + timedelta(hours=1))
+
+    def listed():
+        rows = call(s, SUPERVISOR, "GET", "/crm/sources/S05").body["decisions"]
+        return {r["signal_id"]: r for r in rows if r["customer_id"] == customer}
+
+    generate(s, "S05")
+    same = listed()[event.id]
+    fresh = replace(event, id=str(uuid4()), occurred_at=min(m10(s)._clock(), end - timedelta(days=1)))
+    feed(s, monkeypatch, fresh)
+    new = one(s, contract, "S05", customer)
+    assert (same["reason"], same["handler"], same["renewal"]) == (new["reason"], new["handler"], new["renewal"])
+    expected = {
+        "terminated": ("non_renewal_registered", "contract_operations"),
+        "successor": ("already_renewed", None),
+        "unknown": ("payment_result_unknown", "finance"),
+        "partial": ("payment_obstacle", "finance"),
+        "failed": ("payment_obstacle", "finance"),
+        "paid": ("paid_pending_activation", "contract_operations") if started else normal,
+    }.get(change, ("prior_service_inactive", "contract_operations") if started else normal)
+    assert (same["reason"], same["handler"]) == expected
+    if change in {"none", "billed", "terminated", "successor"}:
+        assert same["renewal"]["payment"] == "none" and not same["renewal"]["payment_id"]
+        assert same["renewal"]["successor_contract_id"] == successor
+    assert not generate(s, "S05").body["decisions"]
+    assert listed() == {event.id: same, fresh.id: new}
+    assert not opportunities(s, customer)
+    if started and change in {"none", "billed"}:
+        at(s, end + timedelta(days=7))
+        assert not generate(s, "S05").body["decisions"]
+        assert listed()[event.id] == same
+        intent = payment_intent(s, member, invoice or renewal_invoice(s, member, original))
+        assert payment_result(s, intent, "paid")["status"] == "accepted"
+        generate(s, "S05")
+        pending = listed()[event.id]
+        assert (pending["reason"], pending["renewal"]["payment_id"]) == ("paid_pending_activation", intent["id"])
+        successor = follow_on(s, member)
+        generate(s, "S05")
+        for row in listed().values():
+            assert (row["reason"], row["renewal"]["successor_contract_id"]) == ("already_renewed", successor)
+            assert [h["reason"] for h in row["history"]][-2:] == ["prior_service_inactive", "paid_pending_activation"]
+        assert not generate(s, "S05").body["decisions"] and not opportunities(s, customer)
