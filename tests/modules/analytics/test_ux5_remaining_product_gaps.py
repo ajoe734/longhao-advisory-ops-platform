@@ -2366,3 +2366,416 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
                     sup, {"work_id": "w-comp", "as_of": as_of_val},
                 )
             assert err.value.status == 404 and err.value.code == "IMPROVEMENT_WORK_NOT_FOUND"
+
+
+# ---------------------------------------------------------------------------
+# PR #632 Fifth-Round Review Regressions (Codex2 findings 1–3)
+# ---------------------------------------------------------------------------
+
+
+def test_g14_g9_economics_and_refund_records_no_drift_across_late_webhook(monkeypatch):
+    """PR #632 R5-1: Same as_of economics and refund_completion_time stay identical across late webhook."""
+    import time as _time
+    from modules.finance_control.domain import Refund, RefundAllocation
+
+    runtime, _app, _client, world, s = subflow._make_runtime_and_seeder(monkeypatch)
+    period = live_period()
+    finance = PERSONAS_BY_KEY["finance-operator"].principal()
+    posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    cost_port = SyntheticWorldCostStatementPort(lambda: existing_world(runtime))
+    svc = _extended_service(runtime, world, cost_port=cost_port)
+
+    captured: dict = {}
+    orig_call = s.call
+
+    def intercept_call(persona, method, path, *args, **kwargs):
+        if method == "POST" and path == "/webhooks/refunds" and "cut_dt" not in captured:
+            # Payload already has provider_occurred_at filled; capture cutoff right before webhook runs.
+            cut_dt = utc_now()
+            cut_utc = iso(cut_dt)
+            cut_tpe = cut_dt.astimezone(TAIPEI).isoformat()
+            captured["cut_dt"] = cut_dt
+            captured["cut_utc"] = cut_utc
+            captured["cut_tpe"] = cut_tpe
+            captured["pre_econ"] = svc.economics(
+                finance, period["period_start"], period["period_end"], period["mode"], cut_utc,
+            )
+            captured["pre_refund_records"] = svc.records(
+                finance, "refund_completion_time",
+                period["period_start"], period["period_end"], period["mode"], cut_utc, None, 0, 100,
+            )
+            # Ensure webhook processing timestamp is strictly after cut_dt.
+            _time.sleep(0.005)
+        return orig_call(persona, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(s, "call", intercept_call)
+    services, _payments, refund_payload = subflow._seed_three_chain_postings(
+        s, world, posted_at, include_refund=True,
+    )
+    monkeypatch.setattr(s, "call", orig_call)
+    assert "cut_dt" in captured
+    assert refund_payload is not None
+
+    # Seed costs AFTER pre-refund capture? Wait — we also want contribution checked cleanly across replay,
+    # so compare exact dict equality against pre_econ/pre_refund_records BEFORE seeding costs first.
+    cut_utc = captured["cut_utc"]
+    cut_tpe = captured["cut_tpe"]
+    pre_econ = captured["pre_econ"]
+    pre_ref = captured["pre_refund_records"]
+    assert pre_ref["gaps"] == []
+    assert len(pre_ref["records"]) == 1
+    assert pre_ref["records"][0]["state"] == "pending"
+
+    post_at_cut_econ_utc = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], cut_utc)
+    post_at_cut_econ_tpe = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], cut_tpe)
+    assert post_at_cut_econ_utc == pre_econ
+    assert post_at_cut_econ_tpe == pre_econ
+
+    post_at_cut_ref_utc = svc.records(
+        finance, "refund_completion_time", period["period_start"], period["period_end"], period["mode"], cut_utc, None, 0, 100,
+    )
+    post_at_cut_ref_tpe = svc.records(
+        finance, "refund_completion_time", period["period_start"], period["period_end"], period["mode"], cut_tpe, None, 0, 100,
+    )
+    assert post_at_cut_ref_utc == pre_ref
+    assert post_at_cut_ref_tpe == pre_ref
+
+    # Reversing store iteration order must leave the historical cutoff snapshot byte-for-byte identical
+    def reverse_m14(st):
+        st.payments = dict(reversed(list(st.payments.items())))
+        st.refunds = dict(reversed(list(st.refunds.items())))
+        st.outbox = dict(reversed(list(st.outbox.items())))
+        st.audit_events = list(reversed(st.audit_events))
+
+    world.modules["M14"].repository.atomic(reverse_m14)
+    assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], cut_utc) == pre_econ
+    assert svc.records(
+        finance, "refund_completion_time", period["period_start"], period["period_end"], period["mode"], cut_utc, None, 0, 100,
+    ) == pre_ref
+
+    # Post-webhook view reverses revenue ONCE; UTC and Taipei match identically
+    post_dt = utc_now()
+    post_utc = iso(post_dt)
+    post_tpe = post_dt.astimezone(TAIPEI).isoformat()
+    post_econ_utc = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    post_econ_tpe = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_tpe)
+    assert post_econ_utc == post_econ_tpe
+    assert post_econ_utc["consolidated"]["refunded"] == "100"
+    assert post_econ_utc["consolidated"]["recognized"] == "103900"
+    std_collected = [e for e in post_econ_utc["entries"] if e["kind"] == "collected" and e["chain"] == "standard_advisory"]
+    assert len(std_collected) == 1 and std_collected[0]["source"]["version"] == "2"
+    ref_ev = next(
+        ev for (t, _), ev in world.modules["M14"].repository.snapshot().outbox.items()
+        if t == world.tenant_id and ev.event_type == "finance.refund_confirmed"
+    )
+    refunded_entries = [e for e in post_econ_utc["entries"] if e["kind"] == "refunded"]
+    rev_entries = [
+        e for e in post_econ_utc["entries"]
+        if e["kind"] == "recognized" and e["source"]["resource"] == "confirmed_refund_earned_reversal"
+    ]
+    assert len(refunded_entries) == 1 and refunded_entries[0]["source"]["version"] == str(ref_ev.aggregate_version)
+    assert len(rev_entries) == 1 and rev_entries[0]["source"]["version"] == str(ref_ev.aggregate_version)
+
+    post_ref_utc = svc.records(
+        finance, "refund_completion_time", period["period_start"], period["period_end"], period["mode"], post_utc, None, 0, 100,
+    )
+    post_ref_tpe = svc.records(
+        finance, "refund_completion_time", period["period_start"], period["period_end"], period["mode"], post_tpe, None, 0, 100,
+    )
+    assert post_ref_utc == post_ref_tpe
+    assert post_ref_utc["gaps"] == []
+    assert post_ref_utc["records"][0]["state"] == "observed"
+    assert post_ref_utc["records"][0]["denominator"] == "1"
+    assert [src["resource"] for src in post_ref_utc["records"][0]["sources"]] == [
+        "refund_request", "refund_approval", "finance.refund_confirmed",
+    ]
+
+    # Webhook replay (exact duplicate and quarantined duplicate with new event_id) must not alter cut or post
+    dup = orig_call("payment-adapter", "POST", "/webhooks/refunds", refund_payload, headers=s.webhook_headers("payment-provider-01"))
+    assert dup.body["status"] == "duplicate"
+    quarantined = orig_call(
+        "payment-adapter", "POST", "/webhooks/refunds",
+        {**refund_payload, "event_id": str(uuid4())},
+        headers=s.webhook_headers("payment-provider-01"),
+    )
+    assert quarantined.body["status"] == "quarantined"
+    assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], cut_utc) == pre_econ
+    assert svc.records(
+        finance, "refund_completion_time", period["period_start"], period["period_end"], period["mode"], cut_utc, None, 0, 100,
+    ) == pre_ref
+    replay_econ = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc)
+    assert replay_econ == post_econ_utc
+
+    # Negative integrity check: a confirmed refund whose outbox event is genuinely missing MUST still report a gap
+    missing_ev_ref_id = str(uuid4())
+
+    def add_orphan_confirmed_refund(st):
+        st.refunds[(world.tenant_id, missing_ev_ref_id)] = Refund(
+            id=missing_ev_ref_id, tenant_id=world.tenant_id, customer_id=str(uuid4()),
+            contract_id=str(uuid4()), original_payment_id=str(uuid4()),
+            reason_code="synthetic_missing_event", requested_amount=Decimal("50"),
+            approved_amount=Decimal("50"), currency="TWD",
+            allocations=[RefundAllocation(str(uuid4()), Decimal("50"), Decimal("0"), Decimal("0"), "TWD")],
+            calculation_policy_version="v1", customer_request_evidence_id=str(uuid4()),
+            idempotency_key=f"orphan-{missing_ev_ref_id[:8]}", prepared_by=str(finance.actor_id),
+            status="confirmed", confirmed_at=posted_at + timedelta(minutes=5),
+            version=3, created_at=posted_at, updated_at=posted_at + timedelta(minutes=5),
+        )
+
+    world.modules["M14"].repository.atomic(add_orphan_confirmed_refund)
+    orphan_check = svc.records(
+        finance, "refund_completion_time", period["period_start"], period["period_end"], period["mode"], post_utc, None, 0, 100,
+    )
+    assert "退款完成時間或外部確認事件待核對。" in orphan_check["gaps"]
+    orphan_row = next(r for r in orphan_check["records"] if r["id"] == missing_ev_ref_id)
+    assert orphan_row["state"] == "pending"
+
+
+def test_g2_g3_non_finite_and_unserializable_external_numbers_isolated(monkeypatch):
+    """PR #632 R5-2: NaN/Infinity/huge Decimal isolate to unavailable without crashing economics."""
+    from modules.analytics.domain import EconomyInput, LedgerRow
+
+    runtime, _app, _client, world, s = subflow._make_runtime_and_seeder(monkeypatch)
+    posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    services, _payments, _refund = subflow._seed_three_chain_postings(s, world, posted_at)
+    period = live_period()
+    _seed_cost_statement(world, services, period, posted_at, "synthetic-r5-2-v1")
+    cost_port = SyntheticWorldCostStatementPort(lambda: existing_world(runtime))
+    finance = PERSONAS_BY_KEY["finance-operator"].principal()
+    now = utc_now()
+    p_obj = Period.parse(period["period_start"], period["period_end"], None, now)
+
+    valid_cr = CustomerResultSnapshot(
+        world.tenant_id, p_obj.start, p_obj.end, now, "internal_business_analysis", "complete",
+        Decimal("12500.50"), "TWD", (Evidence("M02", "verified_member_statement", "stmt-ok", now, "v1"),),
+    )
+    valid_fc = ForecastSnapshot(
+        world.tenant_id, p_obj.start, p_obj.end, now, "complete",
+        Decimal("50000"), "TWD", (Evidence("M02_PRICING", "pricing_forecast", "fc-ok", now, "v1"),),
+    )
+
+    bad_values = (
+        Decimal("NaN"), Decimal("-NaN"), Decimal("sNaN"),
+        Decimal("Infinity"), Decimal("-Infinity"),
+        Decimal("1E+35"), Decimal("-1E+35"), Decimal("1E+22"),
+    )
+    for bad_val in bad_values:
+        # Bad customer result isolates only customer_results
+        svc_bad_cr = _extended_service(
+            runtime, world, cost_port=cost_port,
+            customer_result_port=_FakeCustomerResultPort(replace(valid_cr, value=bad_val)),
+            forecast_port=_FakeForecastPort(valid_fc),
+        )
+        econ_cr = svc_bad_cr.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
+        assert econ_cr["state"] == "complete"
+        assert econ_cr["consolidated"]["recognized"] == "104000"
+        assert econ_cr["contribution"] == "103099.99"
+        assert econ_cr["customer_results"]["state"] == "unavailable"
+        assert econ_cr["customer_results"]["value"] is None
+        assert econ_cr["customer_results"]["currency"] is None
+        assert econ_cr["customer_results"]["sources"] == []
+        assert econ_cr["customer_results"]["gaps"]
+        assert econ_cr["forecast"]["state"] == "complete"
+        assert econ_cr["forecast"]["expected_contribution"] == "50000"
+        assert econ_cr["forecast"]["currency"] == "TWD"
+
+        # Bad forecast isolates only forecast
+        svc_bad_fc = _extended_service(
+            runtime, world, cost_port=cost_port,
+            customer_result_port=_FakeCustomerResultPort(valid_cr),
+            forecast_port=_FakeForecastPort(replace(valid_fc, expected_contribution=bad_val)),
+        )
+        econ_fc = svc_bad_fc.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
+        assert econ_fc["state"] == "complete"
+        assert econ_fc["consolidated"]["recognized"] == "104000"
+        assert econ_fc["contribution"] == "103099.99"
+        assert econ_fc["forecast"]["state"] == "unavailable"
+        assert econ_fc["forecast"]["expected_contribution"] is None
+        assert econ_fc["forecast"]["currency"] is None
+        assert econ_fc["forecast"]["sources"] == []
+        assert econ_fc["forecast"]["gaps"]
+        assert econ_fc["customer_results"]["state"] == "complete"
+        assert econ_fc["customer_results"]["value"] == "12500.5"
+        assert econ_fc["customer_results"]["currency"] == "TWD"
+
+    # Valid zero, negative zero, and negative amounts succeed on both sides
+    for raw, expected_wire in (
+        (Decimal("0"), "0"),
+        (Decimal("-0.00"), "0"),
+        (Decimal("-12.50"), "-12.5"),
+    ):
+        svc_edge = _extended_service(
+            runtime, world, cost_port=cost_port,
+            customer_result_port=_FakeCustomerResultPort(replace(valid_cr, value=raw)),
+            forecast_port=_FakeForecastPort(replace(valid_fc, expected_contribution=raw)),
+        )
+        econ_edge = svc_edge.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
+        assert econ_edge["customer_results"]["state"] == "complete"
+        assert econ_edge["customer_results"]["value"] == expected_wire
+        assert econ_edge["customer_results"]["currency"] == "TWD"
+        assert econ_edge["forecast"]["state"] == "complete"
+        assert econ_edge["forecast"]["expected_contribution"] == expected_wire
+        assert econ_edge["forecast"]["currency"] == "TWD"
+
+    # Defense-in-depth directly through AnalyticsService.economics bypassing ModuleFacts
+    class _DirectFacts:
+        def metric(self, _tenant, _mid, _period, _principal):
+            return Dataset("empty")
+
+        def economy(self, tenant, period_arg):
+            ledger = tuple(
+                LedgerRow(
+                    "recognized", f"r-{chain}", posted_at, Decimal("1000"), "TWD",
+                    Evidence("M14", "posted_revenue", f"r-direct-{chain}", posted_at, "1"), chain,
+                )
+                for chain in CHAINS
+            )
+            weights = tuple((chain, 1) for chain in CHAINS)
+            costs = tuple(
+                CostInput(
+                    cat, posted_at, cat, Decimal("10"), "TWD", weights,
+                    Evidence("M14", "cost_doc", f"c-direct-{cat}", posted_at, "1"),
+                )
+                for cat in ("shared_research", "ai", "data", "labor", "fulfilment")
+            )
+            bad_cr = CustomerResultSnapshot(
+                tenant, period_arg.start, period_arg.end, period_arg.as_of, "internal_business_analysis", "complete",
+                Decimal("NaN"), "TWD", (Evidence("M02", "verified_member_statement", "s-nan", period_arg.as_of, "1"),),
+            )
+            bad_fc = ForecastSnapshot(
+                tenant, period_arg.start, period_arg.end, period_arg.as_of, "complete",
+                Decimal("Infinity"), "TWD", (Evidence("M02_PRICING", "pricing_forecast", "f-inf", period_arg.as_of, "1"),),
+            )
+            return EconomyInput(ledger, costs, (), frozenset({"recognized"}), "synthetic", bad_cr, bad_fc)
+
+    direct_svc = AnalyticsService(_DirectFacts(), _DirectFacts(), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    direct_econ = direct_svc.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
+    assert direct_econ["state"] == "complete" and direct_econ["contribution"] == "2950"
+    assert direct_econ["customer_results"]["state"] == "unavailable"
+    assert direct_econ["customer_results"]["value"] is None
+    assert direct_econ["customer_results"]["gaps"]
+    assert direct_econ["forecast"]["state"] == "unavailable"
+    assert direct_econ["forecast"]["expected_contribution"] is None
+    assert direct_econ["forecast"]["gaps"]
+
+
+def test_g2_g4_e02_customer_results_gap_dispatch_and_closure(monkeypatch):
+    """PR #632 R5-3: E02 missing authorized customer_results is dispatchable even when economics is complete."""
+    runtime, _app, _client, world, s = subflow._make_runtime_and_seeder(monkeypatch)
+    posted_at = (utc_now() - timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    services, _payments, _refund = subflow._seed_three_chain_postings(s, world, posted_at)
+    period = live_period()
+    _seed_cost_statement(world, services, period, posted_at, "synthetic-r5-3-v1")
+    cost_port = SyntheticWorldCostStatementPort(lambda: existing_world(runtime))
+    finance = PERSONAS_BY_KEY["finance-operator"].principal()
+    svc = _extended_service(runtime, world, cost_port=cost_port)
+
+    econ = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
+    assert econ["state"] == "complete" and econ["gaps"] == []
+    assert econ["contribution"] == "103099.99"
+    assert econ["customer_results"]["state"] == "unavailable" and econ["customer_results"]["gaps"]
+    assert econ["forecast"]["state"] == "unavailable" and econ["forecast"]["gaps"]
+
+    owner_id = str(uuid4())
+    cr_payload = {
+        "scope": "customer_results",
+        "metric": None,
+        "start": period["period_start"],
+        "end": period["period_end"],
+        "as_of": econ["period"]["as_of"],
+        "module": "M02",
+        "owner_id": owner_id,
+        "gap_summary": "缺授權客戶實績",
+        "expected_version": 1,
+        "idempotency_key": "ux5-kpi-e02-cr-001",
+    }
+
+    # Unconnected default returns not_connected (NOT 409)
+    unconn = DataGapHandoff(svc).dispatch(finance, cr_payload)
+    assert unconn.state == "not_connected" and unconn.work_id is None
+
+    # Timeout -> unknown -> same-key lookup recovers single work item
+    port = _FakeDataGapPort(finance, owner_id, expected_version=1)
+    port.timeout_once = True
+    first = DataGapHandoff(svc, {"M02": port}).dispatch(finance, cr_payload)
+    assert first.state == "unknown" and first.work_id is None
+    recovered = DataGapHandoff(svc, {"M02": port}).dispatch(finance, cr_payload)
+    assert recovered.state == "confirmed" and recovered.work_id == "gap-work-1"
+    assert port.calls == ["lookup", "execute", "lookup"]
+    assert len(port.writes) == 1
+
+    # Unauthorized roles denied before port lookup even for existing key
+    for denied_key in ("marketing", "sales-supervisor"):
+        with pytest.raises(PlatformError) as err:
+            DataGapHandoff(svc, {"M02": port}).dispatch(PERSONAS_BY_KEY[denied_key].principal(), cr_payload)
+        assert err.value.status == 403
+    assert port.calls == ["lookup", "execute", "lookup"]
+
+    # Extra metric/filter fields rejected with 422
+    for extra_key, extra_val in (
+        ("metric", "renewal_rate"), ("group", "g1"), ("source", "S01"),
+        ("service", "standard_advisory"), ("rule_version", "S01@1.1"),
+    ):
+        with pytest.raises(PlatformError) as bad:
+            DataGapHandoff(svc, {"M02": port}).dispatch(
+                finance, {**cr_payload, extra_key: extra_val, "idempotency_key": f"bad-{extra_key}"},
+            )
+        assert bad.value.status == 422 and bad.value.code == "DATA_GAP_INVALID"
+
+    # Realized financials remain untouched and complete
+    econ_check = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], econ["period"]["as_of"])
+    assert econ_check["state"] == "complete" and econ_check["contribution"] == "103099.99"
+
+    # Inject valid authorized customer_results (leave forecast unavailable!)
+    now = datetime.fromisoformat(econ["period"]["as_of"].replace("Z", "+00:00"))
+    p_obj = Period.parse(period["period_start"], period["period_end"], econ["period"]["as_of"], now)
+    valid_cr = CustomerResultSnapshot(
+        world.tenant_id, p_obj.start, p_obj.end, now, "internal_business_analysis", "complete",
+        Decimal("12500.50"), "TWD", (Evidence("M02", "verified_member_statement", "stmt-e02", now, "v1"),),
+    )
+    svc_filled = _extended_service(runtime, world, cost_port=cost_port, customer_result_port=_FakeCustomerResultPort(valid_cr))
+    econ_filled = svc_filled.economics(finance, period["period_start"], period["period_end"], period["mode"], econ["period"]["as_of"])
+    assert econ_filled["customer_results"]["state"] == "complete" and econ_filled["customer_results"]["gaps"] == []
+    assert econ_filled["forecast"]["state"] == "unavailable"
+
+    # Existing key still recovers confirmed after gap is closed
+    replayed = DataGapHandoff(svc_filled, {"M02": port}).dispatch(finance, cr_payload)
+    assert replayed.state == "confirmed" and replayed.work_id == "gap-work-1"
+
+    # New key for customer_results is rejected with 409 even though forecast is still unavailable
+    with pytest.raises(PlatformError) as closed_err:
+        DataGapHandoff(svc_filled, {"M02": port}).dispatch(
+            finance, {**cr_payload, "idempotency_key": "ux5-kpi-e02-cr-002"},
+        )
+    assert closed_err.value.status == 409 and closed_err.value.code == "DATA_GAP_NOT_PRESENT"
+
+    # Forecast scope is independently dispatchable while unavailable, and rejected once filled
+    fc_payload = {
+        **cr_payload,
+        "scope": "forecast",
+        "gap_summary": "缺獨立預測來源",
+        "idempotency_key": "ux5-kpi-e02-fc-001",
+    }
+    fc_res = DataGapHandoff(svc_filled, {"M02": port}).dispatch(finance, fc_payload)
+    assert fc_res.state == "confirmed"
+    valid_fc = ForecastSnapshot(
+        world.tenant_id, p_obj.start, p_obj.end, now, "complete",
+        Decimal("80000"), "TWD", (Evidence("M02_PRICING", "pricing_forecast", "fc-e02", now, "v1"),),
+    )
+    svc_both = _extended_service(
+        runtime, world, cost_port=cost_port,
+        customer_result_port=_FakeCustomerResultPort(valid_cr),
+        forecast_port=_FakeForecastPort(valid_fc),
+    )
+    with pytest.raises(PlatformError) as fc_closed:
+        DataGapHandoff(svc_both, {"M02": port}).dispatch(
+            finance, {**fc_payload, "idempotency_key": "ux5-kpi-e02-fc-002"},
+        )
+    assert fc_closed.value.status == 409 and fc_closed.value.code == "DATA_GAP_NOT_PRESENT"
+
+    # Top-level economics scope stays 409 when economics itself is complete
+    with pytest.raises(PlatformError) as econ_closed:
+        DataGapHandoff(svc_filled, {"M02": port}).dispatch(
+            finance, {**cr_payload, "scope": "economics", "idempotency_key": "ux5-kpi-e02-econ-001"},
+        )
+    assert econ_closed.value.status == 409 and econ_closed.value.code == "DATA_GAP_NOT_PRESENT"

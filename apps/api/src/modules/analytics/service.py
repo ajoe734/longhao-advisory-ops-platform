@@ -14,7 +14,7 @@ from .domain import (
     FORBIDDEN_CUSTOMER_RESULT_MODULES, FORBIDDEN_CUSTOMER_RESULT_RESOURCES, SCENARIOS,
     VERIFIED_CUSTOMER_RESULT_MODULES, VERIFIED_CUSTOMER_RESULT_RESOURCES, ZERO,
     AnalyticsPolicy, CostInput, Dataset, Evidence, Facts, LedgerRow, Period, Sample,
-    decimal_wire, is_valid_currency, is_valid_evidence_version, utc_now, wire,
+    decimal_wire, is_valid_currency, is_valid_evidence_version, try_decimal_wire, utc_now, wire,
 )
 
 VERSION = "ux4-kpi-v2"
@@ -364,7 +364,8 @@ class AnalyticsService:
             response["shared_cost"] = decimal_wire(top_shared) if complete else None
             cr = inputs.customer_results
             cr_gaps = list(cr.gaps) if cr and cr.gaps else ["尚未接通獲授權的客戶實績來源，不得以模型池績效代替。"]
-            if cr is not None and cr.state == "complete" and cr.value is not None and cr.sources:
+            cr_wire = try_decimal_wire(cr.value) if cr is not None else None
+            if cr is not None and cr.state == "complete" and cr.sources:
                 if any(
                     ref.module.upper() in FORBIDDEN_CUSTOMER_RESULT_MODULES
                     or ref.resource in FORBIDDEN_CUSTOMER_RESULT_RESOURCES
@@ -388,6 +389,11 @@ class AnalyticsService:
                         "state": "unavailable", "value": None, "currency": None,
                         "gaps": ["客戶實績幣別無效或缺少幣別。"], "sources": [],
                     }
+                elif cr_wire is None:
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["客戶實績數值無效或超出可序列化範圍。"], "sources": [],
+                    }
                 elif any(
                     _source_key(ref) is None or not is_valid_evidence_version(ref.version) or not _valid_revision(ref, period)
                     for ref in cr.sources
@@ -399,7 +405,7 @@ class AnalyticsService:
                 else:
                     response["customer_results"] = {
                         "state": "complete",
-                        "value": decimal_wire(cr.value),
+                        "value": cr_wire,
                         "currency": cr.currency,
                         "gaps": list(cr.gaps),
                         "sources": [ref.view(principal.roles) for ref in cr.sources],
@@ -410,7 +416,8 @@ class AnalyticsService:
             posted_refs = {(row.evidence.resource, row.evidence.id) for row in ledger}
             fc_refs = [(ref.resource, ref.id) for ref in fc.sources] if fc is not None else []
             fc_gaps = list(fc.gaps) if fc and fc.gaps else ["尚未接通獨立預測來源，已實現數字不受影響。"]
-            if fc is not None and fc.state == "complete" and fc.expected_contribution is not None and fc.sources:
+            fc_wire = try_decimal_wire(fc.expected_contribution) if fc is not None else None
+            if fc is not None and fc.state == "complete" and fc.sources:
                 if not posted_refs.isdisjoint(fc_refs):
                     response["forecast"] = {
                         "state": "unavailable", "expected_contribution": None, "currency": None,
@@ -420,6 +427,11 @@ class AnalyticsService:
                     response["forecast"] = {
                         "state": "unavailable", "expected_contribution": None, "currency": None,
                         "gaps": ["預測來源缺少有效幣別。"], "sources": [],
+                    }
+                elif fc_wire is None:
+                    response["forecast"] = {
+                        "state": "unavailable", "expected_contribution": None, "currency": None,
+                        "gaps": ["預測數值無效或超出可序列化範圍，已實現數字不受影響。"], "sources": [],
                     }
                 elif any(
                     _source_key(ref) is None or not is_valid_evidence_version(ref.version) or not _valid_revision(ref, period)
@@ -432,7 +444,7 @@ class AnalyticsService:
                 else:
                     response["forecast"] = {
                         "state": "complete",
-                        "expected_contribution": decimal_wire(fc.expected_contribution),
+                        "expected_contribution": fc_wire,
                         "currency": fc.currency,
                         "gaps": list(fc.gaps),
                         "sources": [ref.view(principal.roles) for ref in fc.sources],

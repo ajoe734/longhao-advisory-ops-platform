@@ -127,7 +127,7 @@ class Attempt {
 }
 
 export type DataGapRequestLike = {
-  scope: "metric" | "economics";
+  scope: "metric" | "economics" | "customer_results" | "forecast";
   metric: string | null;
   group?: string | null;
   source?: string | null;

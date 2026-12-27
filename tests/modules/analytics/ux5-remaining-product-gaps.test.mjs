@@ -950,3 +950,105 @@ test("S21.4 G10/G13a Proposal validate enforces 366-day observe window without b
   assert.match(msg(), /366 天/);
   assert.equal(calls, 0);
 });
+
+test("S21.4 E02 customer_results gap listed and dispatchable when economics is complete, disappears once filled, and recovers same key", async t => {
+  const makeEcon = (crState, fcState = "complete") => ({
+    period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2",
+    currency: "TWD", close_state: "synthetic_cost_statement", policy_state: "TBD", state: "complete", gaps: [],
+    consolidated: { receivable: "100", collected: "100", settled: null, psp_fee: null, prepaid: null, recognized: "100", refunded: "0", commission_paid: null },
+    chains: [
+      { id: "online_model", flows: { recognized: "100" }, costs: { shared_research: "10", ai: "5", data: "5", labor: "10", fulfilment: "10" }, total_cost: "40", direct_cost: "20", shared_cost: "20", contribution: "60" },
+      { id: "standard_advisory", flows: { recognized: "0" }, costs: { shared_research: "0", ai: "0", data: "0", labor: "0", fulfilment: "0" }, total_cost: "0", direct_cost: "0", shared_cost: "0", contribution: "0" },
+      { id: "guided_member", flows: { recognized: "0" }, costs: { shared_research: "0", ai: "0", data: "0", labor: "0", fulfilment: "0" }, total_cost: "0", direct_cost: "0", shared_cost: "0", contribution: "0" },
+    ],
+    cost_totals: { shared_research: "10", ai: "5", data: "5", labor: "10", fulfilment: "10" },
+    total_cost: "40", direct_cost: "20", shared_cost: "20", contribution: "60",
+    customer_results: crState === "complete"
+      ? { state: "complete", value: "55", currency: "TWD", gaps: [], sources: [{ module: "M02", resource: "verified_member_statement", id: "s1", at: "2026-12-10T00:00:00Z", version: "v1", link: null }] }
+      : { state: "unavailable", value: null, currency: null, gaps: ["尚未接通獲授權的客戶實績來源，不得以模型池績效代替。"], sources: [] },
+    forecast: fcState === "complete"
+      ? { state: "complete", expected_contribution: "999", currency: "TWD", gaps: [], sources: [{ module: "M02_PRICING", resource: "pricing_forecast", id: "f1", at: "2026-12-10T00:00:00Z", version: "v1", link: null }] }
+      : { state: "unavailable", expected_contribution: null, currency: null, gaps: ["尚未接通獨立預測來源，已實現數字不受影響。"], sources: [] },
+    entries: [
+      { kind: "recognized", chain: "online_model", amount: "100", currency: "TWD", source: { module: "M14", resource: "posted_revenue", id: "r1", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
+      { kind: "recognized", chain: "standard_advisory", amount: "0", currency: "TWD", source: { module: "M14", resource: "posted_revenue", id: "r2", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
+      { kind: "recognized", chain: "guided_member", amount: "0", currency: "TWD", source: { module: "M14", resource: "posted_revenue", id: "r3", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
+    ],
+    allocations: [
+      { category: "shared_research", source_cost: "10", currency: "TWD", shares: [{ chain: "online_model", amount: "10", weight: 1 }], source: { module: "SYN", resource: "cost", id: "c1", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
+      { category: "ai", source_cost: "5", currency: "TWD", shares: [{ chain: "online_model", amount: "5", weight: 1 }], source: { module: "SYN", resource: "cost", id: "c2", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
+      { category: "data", source_cost: "5", currency: "TWD", shares: [{ chain: "online_model", amount: "5", weight: 1 }], source: { module: "SYN", resource: "cost", id: "c3", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
+      { category: "labor", source_cost: "10", currency: "TWD", shares: [{ chain: "online_model", amount: "10", weight: 1 }], source: { module: "SYN", resource: "cost", id: "c4", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
+      { category: "fulfilment", source_cost: "10", currency: "TWD", shares: [{ chain: "online_model", amount: "10", weight: 1 }], source: { module: "SYN", resource: "cost", id: "c5", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
+    ],
+  });
+
+  const makeFetcher = (crState, canViewEconomics = true) => async url => {
+    if (String(url).includes("/service-economics")) return Response.json(makeEcon(crState));
+    return Response.json({ period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: canViewEconomics, metrics: [] });
+  };
+
+  // 1. Missing customer_results with complete economics is listed and dispatchable (default module M02)
+  const win = setupDom(t);
+  const sent = [];
+  const gapPort = {
+    expected_version: 1,
+    async dispatch(req) {
+      sent.push(req);
+      if (sent.length === 1) throw new TypeError("Failed to fetch");
+      return { state: "confirmed", work_id: "gap-cr-1" };
+    },
+  };
+  win.mount(makeFetcher("unavailable"), undefined, gapPort);
+  await waitFor(() => win.document.body.textContent.includes("查資料缺口") && win.document.body.textContent.includes("服務貢獻"), win.document, "econ loaded");
+  assert.match(win.document.body.textContent, /60/);
+  [...win.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => win.document.querySelector('select[name="gap_target"]'), win.document, "customer_results target");
+  const gapPanel = win.document.querySelector('section[aria-label="資料缺口"]');
+  assert.match(gapPanel.textContent, /客戶授權實績/);
+  assert.match(gapPanel.textContent, /尚未接通獲授權的客戶實績來源/);
+  assert.doesNotMatch(gapPanel.textContent, /目前可見資料未列出缺口/);
+  const opts = [...win.document.querySelectorAll('select[name="gap_target"] option')].map(o => ({ value: o.value, text: o.textContent }));
+  assert.deepEqual(opts, [{ value: "customer_results", text: "客戶授權實績（財務）" }]);
+  assert.equal(win.document.querySelector('select[name="gap_module"]').value, "M02");
+  setValue(win, win.document.querySelector('input[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+  setValue(win, win.document.querySelector('input[name="gap_summary"]'), "缺授權客戶實績");
+  await waitFor(() => [...win.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "派補資料來源" && !b.disabled), win.document, "dispatch enabled");
+  [...win.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
+  await waitFor(() => win.document.body.textContent.includes("派工結果未知"), win.document, "unknown state");
+  // Close & reopen panel -> preserves same idempotency key and recovers confirmed
+  [...win.document.querySelectorAll("button")].find(b => b.textContent === "關閉資料缺口").click();
+  await waitFor(() => !win.document.querySelector('input[name="gap_owner_id"]'), win.document, "panel closed");
+  [...win.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => [...win.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "以原鍵查回"), win.document, "reopened replay");
+  [...win.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "以原鍵查回").click();
+  await waitFor(() => win.document.body.textContent.includes("gap-cr-1"), win.document, "confirmed cr gap");
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].scope, "customer_results");
+  assert.equal(sent[0].metric, null);
+  assert.equal(sent[0].module, "M02");
+  assert.equal(sent[0].idempotency_key, sent[1].idempotency_key);
+  assert.equal(sent[0].group, undefined);
+  assert.equal(sent[0].source, undefined);
+  assert.equal(sent[0].service, undefined);
+  assert.equal(sent[0].rule_version, undefined);
+  assert.deepEqual(sent[0], sent[1]);
+
+  // 2. Once filled, no gap is listed and dispatch button disappears
+  const winFilled = setupDom(t);
+  winFilled.mount(makeFetcher("complete"), undefined, gapPort);
+  await waitFor(() => winFilled.document.body.textContent.includes("55 元"), winFilled.document, "filled cr");
+  [...winFilled.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => winFilled.document.body.textContent.includes("目前可見分析期間沒有可派補的資料缺口"), winFilled.document, "no gaps left");
+  assert.doesNotMatch(winFilled.document.querySelector('section[aria-label="資料缺口"]').textContent, /客戶授權實績|獨立預測/);
+  assert.equal(winFilled.document.querySelector(".analytics-gap-dispatch button"), null);
+
+  // 3. Without economics permission, customer_results is never listed or dispatchable
+  const winDenied = setupDom(t);
+  winDenied.mount(makeFetcher("unavailable", false), undefined, gapPort);
+  await waitFor(() => winDenied.document.body.textContent.includes("查資料缺口"), winDenied.document, "denied loaded");
+  [...winDenied.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => winDenied.document.body.textContent.includes("目前可見分析期間沒有可派補的資料缺口"), winDenied.document, "no gaps for non-finance");
+  assert.doesNotMatch(winDenied.document.querySelector('section[aria-label="資料缺口"]').textContent, /客戶授權實績/);
+  assert.equal(winDenied.document.querySelector(".analytics-gap-dispatch button"), null);
+});

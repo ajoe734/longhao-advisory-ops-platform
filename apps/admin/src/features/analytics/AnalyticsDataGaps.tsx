@@ -5,7 +5,7 @@ import { DataGapSession } from "./AnalyticsImprovementSession";
 import type { Filters, Metrics, PeriodResult, Query } from "./AnalyticsWorkbench";
 
 export type DataGapRequest = {
-  scope: "metric" | "economics";
+  scope: "metric" | "economics" | "customer_results" | "forecast";
   metric: string | null;
   group?: string | null;
   source?: string | null;
@@ -49,7 +49,7 @@ const METRIC_GAP_MODULES: Record<string, DataGapRequest["module"]> = {
 
 type DispatchTarget = {
   key: string;
-  scope: "metric" | "economics";
+  scope: "metric" | "economics" | "customer_results" | "forecast";
   metric: string | null;
   group: string | null;
   label: string;
@@ -60,11 +60,16 @@ function availableGapTargets(analysis: PeriodResult, view: CohortView): Dispatch
   const column = analysis.column;
   if (!column) return [];
   const targets: DispatchTarget[] = [];
-  if (column.data.can_view_economics) {
-    const econHasGap = analysis.economicsResult.kind === "ready"
-      && (analysis.economicsResult.value.state !== "complete" || analysis.economicsResult.value.gaps.length > 0);
-    if (econHasGap) {
+  if (column.data.can_view_economics && analysis.economicsResult.kind === "ready") {
+    const econVal = analysis.economicsResult.value;
+    if (econVal.state !== "complete" || econVal.gaps.length > 0) {
       targets.push({ key: "economics", scope: "economics", metric: null, group: null, label: "服務成本與貢獻（財務）", defaultModule: "M14" });
+    }
+    if (econVal.customer_results && (econVal.customer_results.state !== "complete" || econVal.customer_results.gaps.length > 0)) {
+      targets.push({ key: "customer_results", scope: "customer_results", metric: null, group: null, label: "客戶授權實績（財務）", defaultModule: "M02" });
+    }
+    if (econVal.forecast && (econVal.forecast.state !== "complete" || econVal.forecast.gaps.length > 0)) {
+      targets.push({ key: "forecast", scope: "forecast", metric: null, group: null, label: "獨立預測來源（財務）", defaultModule: "M02" });
     }
   }
   for (const metric of column.data.metrics) {
@@ -122,17 +127,25 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
   const fallbackTarget: DispatchTarget | undefined = existingReq ? {
     key: existingReq.scope === "economics"
       ? "economics"
-      : existingReq.group
-        ? `metric:${existingReq.metric}|group:${existingReq.group}`
-        : "metric:" + existingReq.metric,
+      : existingReq.scope === "customer_results"
+        ? "customer_results"
+        : existingReq.scope === "forecast"
+          ? "forecast"
+          : existingReq.group
+            ? `metric:${existingReq.metric}|group:${existingReq.group}`
+            : "metric:" + existingReq.metric,
     scope: existingReq.scope,
     metric: existingReq.metric,
     group: existingReq.group ?? null,
     label: existingReq.scope === "economics"
       ? "服務成本與貢獻（財務）"
-      : existingReq.group
-        ? `${existingReq.metric ?? "指標缺口"} · ${existingReq.group}`
-        : (existingReq.metric ?? "指標缺口"),
+      : existingReq.scope === "customer_results"
+        ? "客戶授權實績（財務）"
+        : existingReq.scope === "forecast"
+          ? "獨立預測來源（財務）"
+          : existingReq.group
+            ? `${existingReq.metric ?? "指標缺口"} · ${existingReq.group}`
+            : (existingReq.metric ?? "指標缺口"),
     defaultModule: existingReq.module,
   } : undefined;
   const allTargets = fallbackTarget && !targets.some(t => t.key === fallbackTarget.key)
@@ -163,6 +176,14 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
   const submitted = useSyncExternalStore(attempt.subscribe, attempt.read);
   const [ownerId, setOwnerId] = useState(() => submitted?.request.owner_id ?? "");
   const [module, setModule] = useState<DataGapRequest["module"]>(() => submitted?.request.module ?? activeTarget?.defaultModule ?? "M14");
+  const lastAutoTargetKey = useRef(activeTarget?.key ?? "");
+  useEffect(() => {
+    const nextKey = activeTarget?.key ?? "";
+    if (!submitted && activeTarget && nextKey && nextKey !== lastAutoTargetKey.current) {
+      lastAutoTargetKey.current = nextKey;
+      setModule(activeTarget.defaultModule);
+    }
+  }, [activeTarget, submitted]);
   const [summary, setSummary] = useState(() => submitted?.request.gap_summary ?? "");
   const busy = useRef(false);
 
@@ -290,6 +311,24 @@ function PeriodGaps({ period, filters, label, view, waiting }: {
     const status = readStatus(economicsResult) ?? economics?.gap;
     if (status || gaps.length) {
       rows.push(<li key="finance"><strong>服務成本與貢獻</strong> · {status}<Gaps gaps={gaps} /></li>);
+    }
+    if (economicsResult.kind === "ready") {
+      const cr = economicsResult.value.customer_results;
+      if (cr && (cr.state !== "complete" || cr.gaps.length > 0)) {
+        rows.push(<li key="customer_results">
+          <strong>客戶授權實績</strong>
+          {cr.state === "unavailable" && <> · <small>不可計算（未知）</small></>}
+          <Gaps gaps={cr.gaps} />
+        </li>);
+      }
+      const fc = economicsResult.value.forecast;
+      if (fc && (fc.state !== "complete" || fc.gaps.length > 0)) {
+        rows.push(<li key="forecast">
+          <strong>獨立預測</strong>
+          {fc.state === "unavailable" && <> · <small>不可計算（未知）</small></>}
+          <Gaps gaps={fc.gaps} />
+        </li>);
+      }
     }
   }
   if (selection) {

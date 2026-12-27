@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
@@ -189,10 +190,29 @@ def wire(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+_WIRE_DECIMAL_RE = re.compile(r"^-?\d+(?:\.\d{1,6})?$")
+
+
+def try_decimal_wire(value: Any) -> str | None:
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return None
+    try:
+        quantized = value.quantize(Decimal("0.000001"))
+        text = "0" if quantized == 0 else format(quantized.normalize(), "f")
+    except (InvalidOperation, ArithmeticError, ValueError):
+        return None
+    if len(text) > 120 or not _WIRE_DECIMAL_RE.fullmatch(text):
+        return None
+    return text
+
+
 def decimal_wire(value: Decimal | None) -> str | None:
     if value is None:
         return None
-    return format(value.quantize(Decimal("0.000001")).normalize(), "f")
+    text = try_decimal_wire(value)
+    if text is None:
+        raise ValueError("non-finite or unserializable decimal")
+    return text
 
 
 @dataclass(frozen=True)

@@ -21,7 +21,7 @@ from .domain import (
     AnalyticsPolicy, CostStatement, CustomerResultPort, CustomerResultSnapshot,
     Dataset, EconomyInput, Evidence, ForecastPort, ForecastSnapshot,
     LedgerRow, Period, Sample, decimal_wire, is_valid_currency, is_valid_evidence_version,
-    local_date_time,
+    local_date_time, try_decimal_wire,
 )
 
 from .portfolio import decisions, matching
@@ -767,35 +767,64 @@ class ModuleFacts:
 
     @staticmethod
     def _refunds(state, tenant, period):
-        events = {event.payload["refund_id"]: event for event in scoped(state.outbox, tenant)
-                  if event.event_type == "finance.refund_confirmed" and event.occurred_at <= period.as_of}
+        # Scan all confirmation events first so a post-cutoff confirmation is distinguished
+        # from a genuinely missing event at this cutoff.
+        all_events: dict[str, Any] = {}
+        for event in scoped(state.outbox, tenant):
+            if event.event_type != "finance.refund_confirmed":
+                continue
+            rid = event.payload.get("refund_id") or event.aggregate_id
+            if event.aggregate_type == "refund" and rid != event.aggregate_id:
+                continue
+            prev = all_events.get(rid)
+            if prev is None or (event.occurred_at, event.aggregate_version, event.event_id) < (
+                prev.occurred_at, prev.aggregate_version, prev.event_id
+            ):
+                all_events[rid] = event
+        approvals: dict[str, Any] = {}
+        for row in state.audit_events:
+            if (row.tenant_id == tenant and row.aggregate_type == "refund"
+                    and row.action == "m14.approve_refund" and row.outcome == "success"
+                    and row.occurred_at <= period.as_of):
+                prev = approvals.get(row.aggregate_id)
+                if prev is None or (row.occurred_at, row.id) < (prev.occurred_at, prev.id):
+                    approvals[row.aggregate_id] = row
         rows = []
         gaps = []
-        approvals = {row.aggregate_id: row for row in state.audit_events
-                     if row.tenant_id == tenant and row.aggregate_type == "refund"
-                     and row.action == "m14.approve_refund" and row.outcome == "success"
-                     and row.occurred_at <= period.as_of}
-        for item in scoped(state.refunds, tenant):
+        for item in sorted(scoped(state.refunds, tenant), key=lambda r: (r.created_at, r.id)):
             if not period.contains(item.created_at):
                 continue
-            source = record("M14", "refund_request", item, link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"}))
+            # Use immutable creation version "1" so later in-place state transitions
+            # (approval/execution/confirmation) never rewrite historical snapshots.
+            source = Evidence(
+                "M14", "refund_request", item.id, item.created_at, "1",
+                f"/finance/refunds/{item.id}", frozenset({"finance_operator"}),
+            )
             refs = (source,)
             approval = approvals.get(item.id)
             if approval and item.approved_by and item.approved_by == approval.actor_id:
-                refs += (record("M14", "refund_approval", approval, approval.occurred_at),)
+                refs += (Evidence("M14", "refund_approval", approval.id, approval.occurred_at, "1"),)
+            event = all_events.get(item.id)
             confirmed = item.confirmed_at
-            if confirmed and confirmed <= period.as_of:
-                event = events.get(item.id)
-                if event is None or confirmed < item.created_at:
+            if event is not None:
+                if event.occurred_at > period.as_of:
+                    rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="pending"))
+                elif confirmed is None or confirmed < item.created_at or confirmed > period.as_of:
                     gaps.append("退款完成時間或外部確認事件待核對。")
                     rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="pending"))
-                    continue
-                evidence = record("M14", "finance.refund_confirmed", event, event.occurred_at)
-                rows.append(Sample(item.id, item.created_at, mins(item.created_at, confirmed), Decimal(1), (*refs, evidence)))
-            elif item.status not in {"rejected", "failed"} or item.updated_at > period.as_of:
+                else:
+                    evidence = Evidence(
+                        "M14", "finance.refund_confirmed", event.event_id,
+                        event.occurred_at, str(event.aggregate_version or 1),
+                    )
+                    rows.append(Sample(item.id, item.created_at, mins(item.created_at, confirmed), Decimal(1), (*refs, evidence)))
+            elif confirmed is not None and confirmed <= period.as_of:
+                gaps.append("退款完成時間或外部確認事件待核對。")
                 rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="pending"))
-            else:
+            elif item.status in {"rejected", "failed"} and item.updated_at <= period.as_of:
                 rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="excluded"))
+            else:
+                rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="pending"))
         return Dataset("m14-refund-confirmation-v2", tuple(rows), tuple(dict.fromkeys(gaps)))
 
     def _delivery(self, tenant, period):
@@ -1751,12 +1780,14 @@ class ModuleFacts:
             return CustomerResultSnapshot(tenant, period.start, period.end, snap.recorded_at, purpose, "unavailable", None, None, (), ("客戶實績來源未經驗證或屬自述資料，不可採計。",))
         if not is_valid_currency(snap.currency):
             return CustomerResultSnapshot(tenant, period.start, period.end, snap.recorded_at, purpose, "unavailable", None, None, (), ("客戶實績幣別無效或缺少幣別。",))
-        if (snap.value is None or any(
+        if try_decimal_wire(snap.value) is None:
+            return CustomerResultSnapshot(tenant, period.start, period.end, snap.recorded_at, purpose, "unavailable", None, None, (), ("客戶實績數值無效或超出可序列化範圍。",))
+        if any(
             not isinstance(ref.id, str) or not ref.id.strip()
             or not is_valid_evidence_version(ref.version)
             or ref.at.utcoffset() is None or ref.at > period.as_of
             for ref in snap.sources
-        )):
+        ):
             return CustomerResultSnapshot(tenant, period.start, period.end, snap.recorded_at, purpose, "unavailable", None, None, (), ("客戶實績缺少數值、幣別或截止前有效證據。",))
         return snap
 
@@ -1780,7 +1811,9 @@ class ModuleFacts:
             return ForecastSnapshot(tenant, period.start, period.end, snap.recorded_at, "unavailable", None, None, (), snap.gaps or default_gap)
         if not is_valid_currency(snap.currency):
             return ForecastSnapshot(tenant, period.start, period.end, snap.recorded_at, "unavailable", None, None, (), ("預測來源缺少有效幣別。",))
-        if (snap.expected_contribution is None or not snap.sources
+        if try_decimal_wire(snap.expected_contribution) is None:
+            return ForecastSnapshot(tenant, period.start, period.end, snap.recorded_at, "unavailable", None, None, (), ("預測數值無效或超出可序列化範圍，已實現數字不受影響。",))
+        if (not snap.sources
                 or any(
                     not isinstance(ref.module, str) or not ref.module.strip()
                     or not isinstance(ref.resource, str) or not ref.resource.strip()
@@ -1813,10 +1846,21 @@ class ModuleFacts:
         services = {}
         payments = {}
         # Provider timestamps may be backdated. Only the committed outbox
-        # fact proves that the platform knew of the receipt at this cutoff.
-        confirmations = {(event.event_type, event.aggregate_id) for event in scoped(state.outbox, tenant)
-                         if event.occurred_at <= period.as_of}
-        for invoice in scoped(state.invoices, tenant):
+        # fact proves that the platform knew of the receipt at this cutoff,
+        # and its aggregate_version pins the historical version without leaking
+        # later in-place mutations on Payment or Refund.
+        confirmations: dict[tuple[str, str], Any] = {}
+        for event in scoped(state.outbox, tenant):
+            if event.occurred_at > period.as_of:
+                continue
+            key = (event.event_type, event.aggregate_id)
+            prev = confirmations.get(key)
+            if prev is None or (event.occurred_at, event.aggregate_version, event.event_id) < (
+                prev.occurred_at, prev.aggregate_version, prev.event_id
+            ):
+                confirmations[key] = event
+        sorted_invoices = sorted(scoped(state.invoices, tenant), key=lambda r: r.id)
+        for invoice in sorted_invoices:
             if invoice.created_at > period.as_of or invoice.status == "void":
                 continue
             chains = set()
@@ -1829,36 +1873,39 @@ class ModuleFacts:
                 invoice_lines[line.id] = chain
                 chains.add(chain)
             invoices[(invoice.id, invoice.customer_id)] = next(iter(chains)) if len(chains) == 1 else None
-        for item in scoped(state.invoices, tenant):
+        for item in sorted_invoices:
             at = local_date_time(item.invoice_date)
             if item.created_at <= period.as_of and period.contains(at) and item.status != "void":
                 rows.append(LedgerRow("receivable", item.id, at, item.total_amount, item.currency, record("M14", "invoice", item),
                                       invoices.get((item.id, item.customer_id))))
-        for item in scoped(state.payments, tenant):
+        for item in sorted(scoped(state.payments, tenant), key=lambda r: r.id):
             payments[item.id] = invoices.get((item.invoice_id, item.customer_id))
-            if (item.paid_at and period.contains(item.paid_at)
-                    and ("finance.payment_confirmed", item.id) in confirmations):
+            pay_ev = confirmations.get(("finance.payment_confirmed", item.id))
+            if item.paid_at and period.contains(item.paid_at) and pay_ev is not None:
+                pay_ver = str(pay_ev.aggregate_version or 1)
                 rows.append(LedgerRow("collected", item.id, item.paid_at, item.amount, item.currency,
-                                      record("M14", "confirmed_payment", item, item.paid_at), payments[item.id]))
-        for item in scoped(state.settlements, tenant):
+                                      Evidence("M14", "confirmed_payment", item.id, item.paid_at, pay_ver), payments[item.id]))
+        for item in sorted(scoped(state.settlements, tenant), key=lambda r: r.id):
             if item.created_at <= period.as_of and period.contains(item.settled_at):
                 ref = record("M14", "settlement", item, item.settled_at)
                 rows.append(LedgerRow("settled", item.id, item.settled_at, item.net_amount, item.currency, ref, payments.get(item.payment_id)))
                 rows.append(LedgerRow("psp_fee", item.id, item.settled_at, item.fee_amount, item.currency, ref, payments.get(item.payment_id)))
         recognitions_by_id = {}
-        for item in scoped(state.revenue_recognitions, tenant):
+        for item in sorted(scoped(state.revenue_recognitions, tenant), key=lambda r: r.id):
             recognitions_by_id[item.id] = item
             if period.contains(item.recognized_at):
                 rows.append(LedgerRow("recognized", item.id, item.recognized_at, item.untaxed_amount, item.currency,
                                       Evidence("M14", "posted_revenue", item.id, item.recognized_at, item.policy_version,
                                                "/finance/revenue", FINANCE),
                                       services.get((item.contract_id, item.contract_service_id))))
-        for item in scoped(state.refunds, tenant):
+        for item in sorted(scoped(state.refunds, tenant), key=lambda r: r.id):
+            ref_ev = confirmations.get(("finance.refund_confirmed", item.id))
             if (item.confirmed_at and item.approved_amount is not None and period.contains(item.confirmed_at)
-                    and ("finance.refund_confirmed", item.id) in confirmations):
+                    and ref_ev is not None):
+                ref_ver = str(ref_ev.aggregate_version or 1)
                 rows.append(LedgerRow("refunded", item.id, item.confirmed_at, item.approved_amount, item.currency,
-                                      record("M14", "confirmed_refund", item, item.confirmed_at,
-                                             link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"})),
+                                      Evidence("M14", "confirmed_refund", item.id, item.confirmed_at, ref_ver,
+                                               f"/finance/refunds/{item.id}", frozenset({"finance_operator"})),
                                       payments.get(item.original_payment_id)))
                 for idx, alloc in enumerate(item.allocations):
                     if alloc.earned_reversal_amount > ZERO:
@@ -1871,7 +1918,7 @@ class ModuleFacts:
                             "recognized", f"{item.id}:earned_reversal:{idx}", item.confirmed_at,
                             -alloc.earned_reversal_amount, alloc.currency,
                             Evidence("M14", "confirmed_refund_earned_reversal", f"{item.id}:{idx}",
-                                     item.confirmed_at, str(item.version),
+                                     item.confirmed_at, ref_ver,
                                      link=f"/finance/refunds/{item.id}", link_roles=frozenset({"finance_operator"})),
                             rev_chain,
                         ))

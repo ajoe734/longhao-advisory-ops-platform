@@ -148,7 +148,7 @@ class ComparisonResult(Model):
 
 
 class DataGapRequest(Model):
-    scope: Literal["metric", "economics"]
+    scope: Literal["metric", "economics", "customer_results", "forecast"]
     metric: str | None = Field(default=None, max_length=120)
     group: str | None = Field(default=None, max_length=200)
     source: str | None = Field(default=None, max_length=160)
@@ -749,7 +749,7 @@ class DataGapHandoff:
             if any(v is not None for v in (
                 request.metric, request.group, request.source, request.service, request.rule_version,
             )):
-                raise PlatformError(422, "DATA_GAP_INVALID", "成本缺口派工不得指定單一指標、分層或維度篩選。")
+                raise PlatformError(422, "DATA_GAP_INVALID", "財務與子來源缺口派工不得指定單一指標、分層或維度篩選。")
             source_filter = service_filter = rule_filter = None
             self.analytics._context(principal, ECON_ROLES, request.start, request.end, "module_data", request.as_of)
 
@@ -805,9 +805,28 @@ class DataGapHandoff:
             metric_version = overview["metric_version"]
         else:
             econ = self.analytics.economics(principal, request.start, request.end, "module_data", request.as_of)
-            gaps = list(econ["gaps"])
-            if econ["state"] == "complete" and not gaps:
-                raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前期間沒有待補財務或成本缺口。")
+            if request.scope == "economics":
+                gaps = list(econ["gaps"])
+                if econ["state"] == "complete" and not gaps:
+                    raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前期間沒有待補財務或成本缺口。")
+            elif request.scope == "customer_results":
+                cr = econ.get("customer_results")
+                if cr is None:
+                    raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前分析口徑未啟用客戶實績欄位或沒有待補客戶實績缺口。")
+                gaps = list(cr.get("gaps") or ())
+                if cr.get("state") == "unavailable" and not gaps:
+                    gaps.append("尚未接通獲授權的客戶實績來源，不得以模型池績效代替。")
+                if cr.get("state") == "complete" and not gaps:
+                    raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前期間已具備獲授權的客戶實績，沒有待補缺口。")
+            else:
+                fc = econ.get("forecast")
+                if fc is None:
+                    raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前分析口徑未啟用獨立預測欄位或沒有待補預測缺口。")
+                gaps = list(fc.get("gaps") or ())
+                if fc.get("state") == "unavailable" and not gaps:
+                    gaps.append("尚未接通獨立預測來源，已實現數字不受影響。")
+                if fc.get("state") == "complete" and not gaps:
+                    raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前期間已具備獨立預測來源，沒有待補缺口。")
             metric_version = econ["metric_version"]
 
         if port is None:
