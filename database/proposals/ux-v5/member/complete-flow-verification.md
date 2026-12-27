@@ -294,3 +294,17 @@ run13 -q --tb=short "$F" -k 'round6_coverage or round4_profile or round3_assembl
 ```
 
 程式 `114b69b5b70d1c6897b1e62747e68cad0500f065` 乾淨複本套用 complete-flow.patch（SHA256 `25e8453e2fc586e8be92b0da7cc568d8fcede2f98f5c663abd4f09f31e2daa26`）得 23 檔、tree `4142870d29d6fbccd4a6f3ed91a052a80eab4067`，git diff --cached --check 過。與上輪接合內容差異僅 api/build_contracts.py、api/openapi.yaml 及 module_facts.py，其餘為補丁行號及檔案次序。無事件、資料表或 migration 變更。
+
+同程式版回歸如下，所有命令 exit 0。前兩項分別在未組裝和組裝環境，後續均為組裝環境。未設定 MEMBER_CAPTURE。
+
+```bash
+run13 -q -rs --tb=short "$F" qa/test_ux_v4_member_portfolio.py -k 'round4_legacy or member_binding_rechecks or a_new_source_restores or finding3_multirole or finding6'
+run13 -v -rs --tb=short "$F" "$H" "$P" tools/ux5-member-browser/test_receipt.py -k 'round6 or round4 or round3_assembled or finding3_multirole or a_new_source_restores or uc10_b_n01 or test_receipt or finding6'
+npm run typecheck --prefix apps/admin
+node --test "$M"/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs tools/ux5-member-browser/test_member.mjs
+python scripts/check_contract_generator_parity.py
+python scripts/validate_contracts.py
+python scripts/validate_docs.py
+```
+
+raw.log 5 過。cross.log 26 過、1 略過（舊 host 專用，已在 raw 跑），含 PG 重啟、M13 開案、歷史口徑、畫面離線收據。types.log 通過、ui.log 146 過。check_contract_generator_parity.log、validate_contracts.log、validate_docs.log 通過，335 operations、657 schemas、76 events、607 正例、614 負例、257 驗收案例。未重跑全庫或完整會員套件。後續提交僅補本檔。最終候選 SHA、組裝 tree 與同版 hosted Chrome 收據由交接引用，前輪圖片不代替本輪。保留 UX5-MEMBER 的 UX5-RESEARCH 相依、operational_acceptance_sha、ux_v5_acceptance_report 及供應商驗收。
