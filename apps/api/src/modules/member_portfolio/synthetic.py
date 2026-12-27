@@ -159,6 +159,13 @@ class SyntheticMemberInputs:
             return None
         return max(candidates, key=lambda row: (row.observed_at, row.received_at, str(row.id)))
 
+    def projected_history(self, tenant_id: UUID, portfolio_ref: UUID) -> tuple[MemberDecisionReference, ...]:
+        """Only immutable, previously verified M08 projections. Never a use grant."""
+        with self._lock:
+            return tuple(row for (tenant, ref, _), row in self._decisions.items()
+                         if tenant == tenant_id and ref == portfolio_ref
+                         and (tenant, row.publication_id) in self._authorities)
+
     def decisions(self, tenant_id: UUID, member_portfolio_ref: UUID) -> tuple[MemberDecisionReference, ...]:
         with self._lock:
             candidates = [

@@ -25,6 +25,7 @@ class MemberPortfolioPolicy:
     freshness_window_seconds: int | None = None
     return_method: str = "period_return_dietz_v1"
     return_policy_approved: bool = False
+    administrative_closure: bool = False  # TBD, synthetic host opt-in only
     commercial_analysis_roles: frozenset[str] = frozenset({SUPERVISOR, ADVISOR})
     conflict_resolution_roles: frozenset[str] = frozenset({SUPERVISOR})
 

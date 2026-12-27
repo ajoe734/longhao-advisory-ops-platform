@@ -550,11 +550,23 @@ class MemberPortfolioService:
             source_shown = can_read_content and (member or status in SOURCE_COVERED)
             external_read_performed = False
 
+            history = []
             live_decisions: tuple[MemberDecisionReference, ...] = ()
             decisions: list[dict[str, Any]] = []
             if can_read_content and binding is not None:
                 external_read_performed = True
-                raw_decisions = self._decisions(binding)
+                raw_decisions = self._decisions(binding, state)
+                projected = getattr(self.inputs, "projected_history", None)
+                if projected and self.active_advisor_actions:
+                    for row in projected(binding.tenant_id, binding.member_portfolio_ref):
+                        if (row not in raw_decisions and row.customer_id == binding.customer_id
+                                and self._published_for(row, binding.customer_id)
+                                and self._decision_binding(binding, row, state) is not None):
+                            history.append({
+                                "decision_id": str(row.id), "publication_id": str(row.publication_id),
+                                "report_version_id": str(row.report_version_id),
+                                "restriction": "原發布已撤回、更正或失效，僅供查閱歷史，不得採納或追蹤。",
+                            })
                 live_decisions = tuple(
                     row for row in raw_decisions if not member or self._published_for(row, service.customer_id)
                 )
@@ -601,10 +613,19 @@ class MemberPortfolioService:
                     allowed_actions.append(SUPPLEMENT_DATA_UPDATE)
                 elif supervisor or advisor:
                     allowed_actions.append(RESOLVE_DATA_UPDATE)
-            if supervisor and can_read_reports and any(
-                row["status"] == "open" for row in _latest_by_id(state["discrepancies"])
-            ):
-                allowed_actions.append(RESOLVE_DISCREPANCY)
+            cases = self._discrepancy_views(state) if can_read_reports else []
+            if supervisor and cases:
+                for item, original in zip(cases, state["discrepancies"]):
+                    if item["status"] != "open":
+                        continue
+                    mode, _ = self._closure_path(binding, state, original, live_decisions)
+                    item["closure_mode"] = mode
+                    if mode != "verified":
+                        item.pop("evidence_ref", None)
+                        item.pop("evidence_version", None)
+                        item["restriction"] = "原授權或發布已失效，禁止調閱原成交證據。請交會員主管與資料治理人員處理。"
+                if any(row.get("closure_mode") in {"verified", "administrative"} for row in _latest_by_id(cases)):
+                    allowed_actions.append(RESOLVE_DISCREPANCY)
             if (self.active_advisor_actions and advisor and binding and can_read_content
                     and any(self._published_for(row, service.customer_id) for row in live_decisions)
                     and state["portfolio"]["advisor_id"] == str(principal.actor_id)
@@ -654,6 +675,20 @@ class MemberPortfolioService:
                 ) else [],
                 "allowed_actions": allowed_actions,
             }
+            if self.review_lookup and self._contract_reader(principal):
+                resolved = {r["review_id"] for r in state["review_resolutions"]}
+                pending = [
+                    {"review_id": r.review_id, "recorded_at": r.recorded_at, "reason": r.reason,
+                     "remaining_scopes": list(r.remaining_scopes)}
+                    for r in self.review_lookup(principal.tenant_id)
+                    if r.tenant_id == principal.tenant_id and r.contract_id == contract_id
+                    and r.review_id and r.review_id not in resolved
+                ]
+                if pending:
+                    response["remaining_reviews"] = pending
+                    allowed_actions.append(RESOLVE_REVIEW)
+            if history:
+                response["decision_history"] = history
             if can_read_content:
                 if pending_ref is not None or state.get("reference_requests"):
                     response["reference_requests"] = self._reference_views(state)
@@ -665,7 +700,7 @@ class MemberPortfolioService:
                 if state.get("data_requests"):
                     response["data_requests"] = list(state.get("data_requests", ()))
                 if can_read_reports and state["discrepancies"]:
-                    response["discrepancies"] = self._discrepancy_views(state)
+                    response["discrepancies"] = cases
             return response
         raise PlatformError(409, "MEMBER_WORKSPACE_CHANGED", "工作區於讀取期間已變更，請重試。")
 
@@ -1262,12 +1297,13 @@ class MemberPortfolioService:
             raise PlatformError(422, "MEMBER_REQUEST_INVALID", "evidence_version 需為正整數。")
         decision_id = command.payload["decision_id"]
         matched = next(
-            (row for row in self._decisions(binding)
+            (row for row in self._decisions(binding, state)
              if str(row.id) == decision_id and self._published_for(row, service.customer_id)),
             None,
         )
         if matched is None:
             raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
+        binding = self._decision_binding(binding, matched, state)
         head = self._verified_statement(principal, state, ExecutionTarget(binding, matched),
                                         evidence_ref, evidence_version, optional=True)
         record = {
@@ -1308,28 +1344,24 @@ class MemberPortfolioService:
         binding = self._binding(principal.tenant_id, service, state)
         if binding is None or not authorization or REPORTING not in authorization["scopes"]:
             raise PlatformError(409, "MEMBER_REPORTING_NOT_AUTHORIZED")
-        if original.get("_source"):
-            source = next((entry for entry in state["source_history"]
-                           if entry["source_snapshot_id"] == original["_source"]
-                           and entry["authorization_id"] == str(binding.authorization_id)
-                           and entry["profile_version"] == binding.profile_version), None)
-            if source is None:
+        mode, target = self._closure_path(binding, state, original, self._decisions(binding, state))
+        if mode == "blocked":
+            raise PlatformError(409, "MEMBER_REPORTING_NOT_AUTHORIZED")
+        if mode == "administrative":
+            if resolution != "resolved_no_change" or corrected_ver is not None:
                 raise PlatformError(409, "MEMBER_REPORTING_NOT_AUTHORIZED")
-            binding = self._active_binding(principal.tenant_id, service, {**state, "portfolio": source})
-        matches = [row for row in self._decisions(binding)
-                   if str(row.id) == original["decision_id"] and self._published_for(row, service.customer_id)]
-        if len(matches) != 1:
-            raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
-        baseline = original.get("_baseline", original.get("evidence_version"))
-        head = self._verified_statement(principal, state, ExecutionTarget(binding, matches[0]),
-                                        original.get("_digest", original.get("evidence_ref")), baseline)
-        if resolution == "resolved_corrected":
-            if type(corrected_ver) is not int or corrected_ver < 2:
-                raise PlatformError(422, "MEMBER_REQUEST_INVALID")
-            if baseline is None or corrected_ver != head.version or corrected_ver <= baseline:
-                raise PlatformError(409, "MEMBER_CORRECTED_VERSION_MISSING")
-        elif corrected_ver is not None or (baseline is not None and baseline != head.version):
-            raise PlatformError(409, "MEMBER_STATEMENT_VERSION_CHANGED")
+            resolution = "closed_administratively"
+        else:
+            baseline = original.get("_baseline", original.get("evidence_version"))
+            head = self._verified_statement(principal, state, target,
+                                            original.get("_digest", original.get("evidence_ref")), baseline)
+            if resolution == "resolved_corrected":
+                if type(corrected_ver) is not int or corrected_ver < 2:
+                    raise PlatformError(422, "MEMBER_REQUEST_INVALID")
+                if baseline is None or corrected_ver != head.version or corrected_ver <= baseline:
+                    raise PlatformError(409, "MEMBER_CORRECTED_VERSION_MISSING")
+            elif corrected_ver is not None or (baseline is not None and baseline != head.version):
+                raise PlatformError(409, "MEMBER_STATEMENT_VERSION_CHANGED")
         updated = {
             **original,
             "status": resolution,
@@ -1389,14 +1421,47 @@ class MemberPortfolioService:
         state["privacy_requests"].append(record)
         return self._outcome(state, command, "authorization", report_id=record["id"])
 
-    def _decisions(self, binding: MemberPortfolioBinding) -> tuple[MemberDecisionReference, ...]:
-        now = datetime.now(timezone.utc)
+    def _closure_path(self, binding, state, original, decisions):
+        # A new consent cannot authorize inspection of an earlier reporting period.
+        since = self._analysis_authorized_at(state, self._authorization(state))
+        matches = [row for row in decisions if str(row.id) == original["decision_id"]
+                   and self._published_for(row, binding.customer_id)
+                   and str(row.source_snapshot_id) == original.get("_source")]
+        if len(matches) == 1 and since <= parse_time(original["reported_at"]):
+            source = self._decision_binding(binding, matches[0], state)
+            if source is not None:
+                return "verified", ExecutionTarget(source, matches[0])
+        return ("administrative" if self.policy.administrative_closure else "blocked"), None
+
+    @staticmethod
+    def _decision_binding(binding, row, state):
+        if (row.tenant_id != binding.tenant_id or row.member_portfolio_ref != binding.member_portfolio_ref
+                or row.customer_id != binding.customer_id or row.agent_ref != binding.agent_ref
+                or row.authorization_id != binding.authorization_id or row.profile_version != binding.profile_version
+                or row.decision_at > datetime.now(timezone.utc)):
+            return None
+        if row.source_snapshot_id == binding.source_snapshot_id:
+            return binding if binding.bound_at <= row.decision_at else None
+        if not state or not row.publication_id:
+            return None
+        history = state["source_history"]
+        for index, source in enumerate(history):
+            if (source["source_snapshot_id"] == str(row.source_snapshot_id)
+                    and source["authorization_id"] == str(binding.authorization_id)
+                    and source["profile_version"] == binding.profile_version
+                    and source["agent_ref"] == binding.agent_ref
+                    and (index + 1 == len(history) or row.decision_at < parse_time(history[index + 1]["bound_at"]))
+                    and parse_time(source["bound_at"]) <= row.decision_at < parse_time(source["source_valid_until"])):
+                return replace(binding, source_snapshot_id=row.source_snapshot_id,
+                               source_as_of=parse_time(source["source_as_of"]),
+                               source_valid_until=parse_time(source["source_valid_until"]),
+                               bound_at=parse_time(source["bound_at"]))
+        return None
+
+    def _decisions(self, binding: MemberPortfolioBinding, state=None) -> tuple[MemberDecisionReference, ...]:
         return tuple(sorted((
             row for row in self.inputs.decisions(binding.tenant_id, binding.member_portfolio_ref)
-            if row.tenant_id == binding.tenant_id and row.member_portfolio_ref == binding.member_portfolio_ref
-            and row.customer_id == binding.customer_id and row.agent_ref == binding.agent_ref
-            and row.authorization_id == binding.authorization_id and row.profile_version == binding.profile_version
-            and row.source_snapshot_id == binding.source_snapshot_id and binding.bound_at <= row.decision_at <= now
+            if self._decision_binding(binding, row, state) is not None
             and (row.publication_id is None or self._published_for(row, binding.customer_id))
         ), key=lambda row: (row.decision_at, row.id), reverse=True))
 
@@ -1424,7 +1489,7 @@ class MemberPortfolioService:
                 and not self.eligibility.advisor_is_authorized(binding.tenant_id, principal.actor_id))
         ):
             raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
-        matches = [row for row in self._decisions(binding) if row.id == decision_id]
+        matches = [row for row in self._decisions(binding, state) if row.id == decision_id]
         if confirm_fresh:
             profile_version = self.eligibility.profile_version(principal.tenant_id, binding.customer_id)
             service = self.eligibility.contract(principal.tenant_id, contract_id)
@@ -1445,7 +1510,10 @@ class MemberPortfolioService:
                 raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         if len(matches) != 1 or not self._published_for(matches[0], binding.customer_id):
             raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
-        return ExecutionTarget(binding, matches[0]), version, state
+        source = self._decision_binding(binding, matches[0], state)
+        if source is None:
+            raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
+        return ExecutionTarget(source, matches[0]), version, state
 
     @staticmethod
     def _analysis_authorized_at(
@@ -1552,7 +1620,7 @@ class MemberPortfolioService:
             or authorization is None or REPORTING not in authorization["scopes"]
         ):
             raise PlatformError(409, "MEMBER_REPORTING_NOT_AUTHORIZED")
-        decision = next((row for row in self._decisions(binding) if str(row.id) == command.payload["decision_id"]), None)
+        decision = next((row for row in self._decisions(binding, state) if str(row.id) == command.payload["decision_id"]), None)
         if decision is None or not self._published_for(decision, service.customer_id):
             raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
         now = datetime.now(timezone.utc)

@@ -1102,6 +1102,13 @@ def test_round4_publication(portfolio, operation):
                         contract_id=p.entry["contract_id"], publication_id=pub["id"], intake_channel="phone",
                         category="research_question", subject="費用", description="核對", priority="normal"))
         assert follow.status_code == 403
+    if operation == "refresh":
+        view = p.view(MEMBER)
+        assert view["decisions"][0]["publication_id"] == pub["id"]
+        ok(p.post(MEMBER, path + "/adoption-reports", {"adoption": "adopted"}, version=view["version"]))
+        assert p.get(ADVISOR, path + "/execution-outcome")["decision_id"] == str(published.id)
+        return
+    assert p.view(MEMBER)["decision_history"][0]["publication_id"] == pub["id"]
     view = p.view(MEMBER)
     assert not view["decisions"] and "report_member_portfolio_adoption" not in view["allowed_actions"]
     assert p.post(MEMBER, path + "/adoption-reports", {"adoption": "adopted"}, version=view["version"]).status_code == 404
@@ -1132,15 +1139,20 @@ def test_round4_profile_coverage(portfolio):
     p.activate()
     assert "request_member_data_update" in p.view(ADVISOR)["allowed_actions"]
 
-    def current():
-        now = utc_now()
+    def current(now=None):
+        now = now or utc_now()
         period = Period(now.date() - timedelta(days=1), now.date() + timedelta(days=1), now)
         facts = ModuleFacts(lambda: p.world)
         result = facts._dedicated_member_metric(p.world.tenant_id, "dedicated_data_coverage_rate", period)
         return next(x.numerator for x in result.samples if x.id == p.entry["contract_id"])
 
-    assert current() == 1
+    cutoff = utc_now()
+    assert current(cutoff) == 1
     p.change_profile()
+    assert current(cutoff) == 1
+    assert current() == 0
+    p.terminate()
+    assert current(cutoff) == 1
     assert current() == 0
 
 
