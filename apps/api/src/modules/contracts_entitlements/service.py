@@ -853,31 +853,30 @@ class ContractsEntitlementsService:
         actions = response.data["allowed_actions"]
         if "record_renewal_instruction" not in actions:
             return response
-        try:
-            cleared = self._renewal_review_ready(contract, now)
-        except (DomainError, OSError):
-            cleared = False
+        cleared = self._renewal_review_ready(contract, now)
         if not cleared:
             actions.remove("record_renewal_instruction")
         candidates = [s for s in response.data["services"] if s["can_authorize_renewal"]]
-        if candidates and cleared:
-            try:
-                if self._renewal_offer_available(contract):
-                    return response
-            except (DomainError, OSError):
-                # A missing offer must not prevent filing a verified refusal.
-                pass
-        for row in candidates:
-            row["can_authorize_renewal"] = False
+        if candidates and not (cleared and self._renewal_offer_available(contract)):
+            for row in candidates:
+                row["can_authorize_renewal"] = False
         return response
 
     def _renewal_review_ready(self, contract: Contract, now: datetime) -> bool:
-        return (self._application_gates_satisfied(contract.tenant_id, contract.application_id, now)
-                and self.renewal_review_clear is not None and self.renewal_review_clear(contract) is True)
+        try:
+            return (self._application_gates_satisfied(contract.tenant_id, contract.application_id, now)
+                    and self.renewal_review_clear is not None and self.renewal_review_clear(contract) is True)
+        except (DomainError, OSError):
+            return False
 
     def _renewal_offer_available(self, contract: Contract) -> bool:
+        # Only authorization requires a positive sale decision. A verified
+        # refusal must still be possible during a catalog outage.
         guard = self.subscription_renewal_guard
-        return guard is None or guard(contract, contract.service_selections) is True
+        try:
+            return guard is not None and guard(contract, contract.service_selections) is True
+        except (DomainError, OSError):
+            return False
 
     @staticmethod
     def _renewal_terms_match(contract: Contract, period: list[ContractService]) -> bool:

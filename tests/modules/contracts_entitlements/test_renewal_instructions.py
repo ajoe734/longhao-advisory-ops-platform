@@ -27,6 +27,7 @@ def setup_contract(m02, *, two=False):
     set_gates(m02, APPLICATION_A, **gates)
     contract_id = accept_application(m02, APPLICATION_A, package, signed, **gates).data["contract_id"]
     m02["service"].renewal_review_clear = lambda *args: True
+    m02["service"].subscription_renewal_guard = lambda contract, selections: True
     return contract_id
 
 
@@ -230,6 +231,9 @@ def test_no_renewal_action_before_specialist_clearance(m02, blocked):
     detail = service.get_contract(operator_ctx(), cid).data
     assert "record_renewal_instruction" not in detail["allowed_actions"]
     assert not detail["services"][0]["can_authorize_renewal"]
+    with pytest.raises(ConflictError) as error:
+        send(m02, cid, instruction(m02, cid))
+    assert error.value.code == "renewal_specialist_required"
     assert not m02["repository"].snapshot().renewal_instructions
 
 
