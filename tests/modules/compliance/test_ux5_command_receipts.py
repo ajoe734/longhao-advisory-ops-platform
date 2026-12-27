@@ -399,6 +399,10 @@ def test_target_revision_requires_frozen_fields_even_when_snapshots_agree(platfo
         if op == POLICY_DECIDE:
             for field in ("change_summary", "applicability", "system_impact", "filing_note"):
                 check(**{field: "不同的制度提案"})
+            # Omitting optional fields from both copies cannot turn a complete
+            # revision into a verifiable text-only proposal with the same digest.
+            check(change_source=missing, applies=missing, impacts=missing)
+            check(impacts=rows[0]["impacts"][:-1])
             for field in ("document_evidence", "training_evidence", "filing_receipt"):
                 check(**{field: missing})
                 check(**{field: {**rows[0][field], "sha256": "0" * 64}})
