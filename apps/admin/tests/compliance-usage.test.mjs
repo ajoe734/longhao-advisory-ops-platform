@@ -383,6 +383,10 @@ test("S18.3 an approval waits for its prerequisites and names who owes them", as
     ...Object.fromEntries(["policy", "contract", "disclosure", "permission", "rule", "training"].flatMap(area => [
       [`${area}_affected`, area === "contract" ? "yes" : "no"], [`${area}_reference`, "UC-18"], [`${area}_detail`, "合成逐項判斷"]])) });
   await owner.until(() => /前置未完成.*必要訓練證據 · 責任 法遵審查員.*申報回執/.test(line(owner).textContent));
+  const [{ body }] = owner.posts("/policies/versions");
+  assert.deepEqual(body.change_source, { type: "product_decision", ref: "decision-synthetic" });
+  assert.equal(body.applies, true);
+  assert.deepEqual(body.impacts.map(item => item.area), ["policy", "contract", "disclosure", "permission", "rule", "training"]);
 
   const boss = await enter("compliance-supervisor");
   await boss.submit("提交制度覆核", { decision: "approve", reason: "合成核定", evidence: fresh("合成核定依據") });
@@ -662,11 +666,32 @@ test("S18.3 F2 空白來源和預設適用不得送出附件或提案", async t 
   const owner = await login(t, "contract-supervisor");
   await owner.press("制度版本");
   const label = "建立制度版本並送審";
+  const emptyImpacts = Object.fromEntries(["policy", "contract", "disclosure", "permission", "rule", "training"]
+    .flatMap(area => ["affected", "reference", "detail"].map(key => [`${area}_${key}`, ""])));
   await owner.submit(label, { summary: "合成修訂", applicability: "合成適用", impact: "合成影響", filing_note: "合成送件",
-    document: fresh("合成契約"), source_type: "", source_ref: "", applies: "yes" });
+    document: fresh("合成契約"), source_type: "", source_ref: "", ...emptyImpacts });
   await owner.until(() => owner.writes.length || owner.text().includes("請先指定變更來源與來源識別碼"));
-  assert.deepEqual(owner.writes, []);
+  assert.equal(owner.writes.length, 0);
   assert.equal(owner.button(label).form.elements.summary.value, "合成修訂");
+  await owner.submit(label, { source_type: "regulation", source_ref: "synthetic-rule" });
+  await owner.seen("請逐項確認六類影響");
+  assert.equal(owner.writes.length, 0);
+  await owner.submit(label, { applies: "no", applicability: "   " });
+  await owner.seen("請填寫適用判斷與理由");
+  assert.equal(owner.writes.length, 0);
+  const reason = "合成通知僅涉未提供之服務";
+  await owner.submit(label, { applicability: reason });
+  await owner.seen("已送交法遵主管。");
+  const [{ body }] = owner.posts("/policies/versions");
+  assert.deepEqual(body.change_source, { type: "regulation", ref: "synthetic-rule" });
+  assert.equal(body.applies, false);
+  assert.equal(body.applicability, reason);
+  assert.equal(body.impacts, undefined);
+  const boss = await login(t, "compliance-supervisor");
+  await boss.press("制度版本");
+  await boss.submit("提交制度覆核", { decision: "approve", reason: "確認不適用", evidence: fresh("合成核定") });
+  await boss.seen("不適用（留存理由）");
+  assert.ok(boss.text().includes(reason));
 });
 
 test("S18.3 F2 缺六項退回後移除來源仍只能退修，保留兩版與原收據", async t => {
