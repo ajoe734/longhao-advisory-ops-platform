@@ -77,7 +77,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     const browser = await chromium.launch({ headless: true, channel: "chrome" });
     t.after(() => browser.close());
     const failures = [];
-    const visit = async (as, route, current = progress, rightsAvailable = () => true) => {
+    const visit = async (as, route, current = progress, rightsAvailable = () => true, contractView = contract) => {
       const page = await browser.newPage({ viewport: { width, height }, locale: "zh-TW", timezoneId: "Asia/Taipei" });
       const posts = [];
       page.on("pageerror", (error) => failures.push(String(error)));
@@ -95,7 +95,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
             status: 503, code: "rights_unavailable", correlation_id: uid(81), retryable: true, detail: "權益來源暫時無法查詢",
           } });
         }
-        const body = answer(pathname, current);
+        const body = pathname === `/api/v1/contracts/${contractId}` ? contractView : answer(pathname, current);
         return request_.fulfill({ json: body, headers: body.version ? { ETag: `"${body.version}"` } : {} });
       });
       await page.goto(`https://synthetic.invalid/admin/?as=${as}#${route}`);
@@ -171,6 +171,30 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await waiting.page.getByText("內部權益有效，網站可用性待確認。").waitFor();
     assert.equal(await waiting.page.getByRole("button", { name: "恢復原開通事件" }).count(), 1);
     await check(waiting.page, "S04.1-website-unknown");
+
+    // A paid term can be declined only when the current server action permits it.
+    for (const permitted of [false, true]) {
+      const view = {
+        ...contract,
+        allowed_actions: permitted ? [...contract.allowed_actions, "record_renewal_instruction"] : contract.allowed_actions,
+        services: contract.services.map(row => ({ ...row, auto_renew: true, renewal_instruction: "authorized", can_authorize_renewal: false })),
+      };
+      const instruction = await visit("contract-operator", "/contracts/" + contractId, unavailable, () => true, view);
+      const trigger = instruction.page.getByRole("button", { name: "契約變更、續期與終止", exact: true });
+      await trigger.and(instruction.page.locator("button:enabled")).press("Enter");
+      const panel = instruction.page.getByRole("dialog", { name: "契約變更、續期與終止影響" });
+      await panel.getByLabel("自動續訂意願", { exact: true }).check();
+      const decline = panel.getByLabel("明示不續約／取消自動續訂");
+      assert.equal(await decline.isEnabled(), permitted);
+      assert.ok(await panel.getByLabel("授權自動續訂", { exact: true }).isDisabled());
+      if (permitted) await decline.check();
+      else await panel.getByText(/目前無法代登/).waitFor();
+      assert.ok(await panel.getByRole("button", { name: "登錄續訂意願" }).isDisabled());
+      await drawerFits(panel);
+      await check(instruction.page, permitted ? "S04.3-instruction" : "S04.3-instruction-denied");
+      assert.deepEqual(instruction.posts, []);
+      await instruction.page.close();
+    }
 
     // S04.3: dates in Taipei time, overlap is named and blocked, the other contract stays visible.
     let rightsAvailable = false;
