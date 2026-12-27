@@ -353,3 +353,7 @@ python3 -m pytest -q --tb=short --rootdir=. "$probe"
 python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short qa/test_ux_v4_crm.py qa/test_ux_v5_opportunity.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py tests/modules/crm tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py -k 'not test_opportunity_screens'
 python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short qa/test_ux_v5_subscriptions.py qa/test_ux_v4_finance.py tests/modules/ux5_subscription tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
 ```
+
+- 第一組退出 0，274 passed、1 deselected。包括 J1、J2 的 12 項 HTTP 斷言全過及同約 M02 開通。排除的 test_opportunity_screens 封裝已由上述 Node 指令直接執行。診斷內 4 項 test_gap 驗證既有缺口仍可重現，不代表缺口消除。
+- 第二組退出 0，113 passed、21 xfailed。分析模組的 21 項既有 SpecGap 預期失敗未計為通過。兩組各有一則 TestClient 使用 httpx 的棄用警告。
+- operational_acceptance_sha 與 ux_v5_acceptance_report 均待合併後取證。候選完整 SHA 見 PR #619 及同版 handoff。此版 ci.yml 無 quick-checks，依 candidate-lifecycle 以本機驗證交審。VM 未跑 PG、瀏覽器、完整 CI 或真實供應商。1440×900 繁中畫面沿用上文 hosted Chrome 命令。
