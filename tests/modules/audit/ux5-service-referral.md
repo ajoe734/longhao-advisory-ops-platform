@@ -5,62 +5,78 @@
 - 差異表接回行：[ux5-service-difference-table.md](../service_cases/ux5-service-difference-table.md#L33) 第 33 行（D-6 保留重開與改善關聯）、第 90 行（改善原因能回到制度）、第 101 行（D-6 重大缺失轉改善案）
 - 稽核對應：**UX5-AUDIT**（[UX5-AUDIT.md](../../../project/ux-v5-workpackets/UX5-AUDIT.md) `UC-20-B`、`UC-20-C`）
 - 接線契約提案：[service-referral-contract.md](../../../database/proposals/ux-v5/audit/service-referral-contract.md)
+- PR：#677（`antigravity/dev-fix-3b722c232dab7d9c` → `dev`）
 
 本卡**不**登錄 `UX5-SERVICE` 的驗收，**不**宣稱 HTTP、事件、資料表或畫面已接通，也**未修改** `UX5-SERVICE` 原候選、`service_cases`、`audit/service.py`、`api/*`、`events/*`、`apps/admin/*` 與共用宿主／migration 檔案。
 
 ## 1. 基準與缺口重現
 
 - 起始基線：`origin/dev` `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`（分支 `antigravity/dev-fix-3b722c232dab7d9c`）。
-- 以正式 M13 `ServiceCaseService` 建立申訴案、執行 `escalate_service_case` 與完整 `draft -> approve -> send -> worker -> receipt -> resolve -> reopen_service_case` 後核對（重現邏輯保留為 [test_ux5_service_referral.py](test_ux5_service_referral.py) 第一個案例 `test_gap_reproduction_m13_escalation_and_reopen_have_no_existing_m14_entry`）：
-  1. `AuditService` 公開方法僅有 `check_access`、`list_sources`、`read_access_requests`、`read_evidence`、`read_finding_extensions`、`read_plan`、`read_population`、`read_workpaper_responses`、`workspace`，無任何服務案轉介接收、分流或查詢入口。
+- 第一輪候選 SHA：`f852c64d17f4f43912cd93136b4b4234e9ef2f70`（Codex2 第一輪退修 F1–F6，見第 2 節）。
+- 第二輪修正基底：`f852c64d17f4f43912cd93136b4b4234e9ef2f70`（本機以普通 commit 疊加，無 rebase/amend/force push；確切 Round 2 SHA 見 PR #677 head 與 `handoff`）。
+- 以正式 M13 `ServiceCaseService` 建立申訴案、執行 `escalate_service_case` 與完整 `draft -> approve -> send -> worker -> receipt -> resolve -> reopen_service_case` 後核對（`test_gap_reproduction_m13_escalation_and_reopen_have_no_existing_m14_entry`）：
+  1. `AuditService` 公開方法無任何服務案轉介接收、分流或查詢入口。
   2. `events/registry.json` 的 `support.case_escalated.consumers` 僅為 `["M13"]`（無 `M14`）；亦無 `support.case_reopened` 或 `audit.service_referral_changed`。
-  3. 裸 `internal_auditor` 呼叫 M13 `get_service_case` 遭拒（`403 forbidden`）；`M13ServiceCaseQueryAdapter` 忠實轉拋 `403 AUDIT_SERVICE_SOURCE_FORBIDDEN`。
-  4. 即便以 `service_supervisor` 讀 M13 `get_service_case`，`SlaEvent.to_api()` 仍省略 `id`（`source_event_id`）與 `evidence_asset_ids`，且 `handoff_context_asset_id` 僅回傳給該案指定專責處理者（`apps/api/src/modules/service_cases/service.py:595`）。
+  3. 裸 `internal_auditor` 呼叫 M13 `get_service_case` 遭拒（`403 forbidden`）；`M13ServiceCaseQueryAdapter` 不自行補權，忠實轉拋 `403 AUDIT_SERVICE_SOURCE_FORBIDDEN`。
+  4. M13 `get_service_case` 的 `SlaEvent.to_api()`（`domain.py:548-557`）省略 `id`、`case_version`、`evidence_asset_ids`；`escalate_service_case`（`service.py:1172-1178`）建立 `SlaEvent` 時也未寫入 `evidence_asset_ids=[context_asset_id]`；案件層 `handoff_context_asset_id` 每次轉交會覆寫（`service.py:1164`）且僅回給指定專責處理者（`service.py:595`）。
 - 已併入契約提案：[service-referral-contract.md](../../../database/proposals/ux-v5/audit/service-referral-contract.md) 第 2–7 節。
 
-## 2. 驗收對照（`AI_COLLABORATION_GUIDE.md` §0.7）
+## 2. Codex2 第一輪退修（F1–F6）逐項修復紀錄（`AI_COLLABORATION_GUIDE.md` §0.7）
 
-全部案例位於 [test_ux5_service_referral.py](test_ux5_service_referral.py)，使用真實 M13 `ServiceCaseService` 與真實 M14 `AuditService`（僅替換時鐘與外部供應者）。**新增測試 21 項全數通過、0 敗、0 略、0 xfail。**
+第一輪候選：`f852c64d17f4f43912cd93136b4b4234e9ef2f70`（base `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`）。
 
-| 驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與證據位置 | 未驗項與具體限制 |
+| Finding | 原始碼依據與修改位置 | 舊版重現（`f852c64d`）→ 修正版結果 | 命令、退出碼與測試證據 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| 正式 M13 申訴轉交與重開可建立轉介並保留欄位 | `service_referral.py`：`M13ServiceCaseQueryAdapter`、`ServiceReferralService.receive_referral`、`derive_m13_event_id` | 舊版無接收入口 → `test_gap_reproduction_...` 證明缺口；`test_receive_referral_from_real_m13_escalation_and_reopen` 通過（含完整 7 欄提案契約驗證） | `pytest tests/modules/audit/test_ux5_service_referral.py`（21 passed, exit 0） | 現行 M13 `get_service_case` 未公開 `SlaEvent.id`、重開 `evidence_asset_ids`、非指定人員之 `handoff_context_asset_id` 與歷史 `case_version`；待 M13 補齊 |
-| 同租戶同來源事件重送／並行只有一筆，同鍵異內容拒絕 | `service_referral.py`：`referral_id_for`、`_intake_lock`、`receive_referral` | 舊版無防重 → `test_dedup_replay_payload_conflict_and_concurrent_intake` 涵蓋同鍵重送、新鍵/他人重送、5 種欄位竄改 `409 AUDIT_REFERRAL_PAYLOAD_CONFLICT`、同鍵異事件 `409 IDEMPOTENCY_PAYLOAD_CONFLICT`、6 執行緒並行僅 1 筆且 1 稽核紀錄、並行 accept/reject 1 成功 1 `412` | 同上 | PG `UNIQUE (tenant_id, source_event_id)` 尚未套用正式 migration |
-| 來源逾時或失敗保持待查，不建轉介、不顯無缺失 | `service_referral.py`：`_load_source_event`、`inspect_case_referrals` | 舊版無來源查詢 → `test_source_timeout_and_failure_keep_pending_without_creating_referral_or_claiming_no_findings` 驗證 `TimeoutError`/`OSError`/`DependencyUnavailableError` 回 `504`/`503` retryable 且零寫入，檢視回 `pending_verification`、`candidates=None`、`no_finding_confirmed=False` | 同上 | 尚未接通 HTTP／UI 顯示狀態 |
-| 重大與否由具稽核權限人員判定，不自訂門檻且標 TBD | `service_referral.py`：`POLICY_STATUS`、`POLICY_METADATA`、`accept_referral` | 舊版無政策隔離 → `test_policy_tbd_and_human_materiality_judgment_required` 驗證急件與重開維持 `pending_triage`、`policy_status="TBD"`、空白理由 `422`、僅 3 個命令無第二套結案入口 | 同上 | 重大門檻、改善期限與申報日程仍待公司核定 |
-| 接受時僅能連到同租戶且有權查看的既有計畫缺失 | `service_referral.py`：`_handle_accept` 呼叫 `AuditService.read_plan` | 舊版無分流 → `test_accept_links_existing_finding_...` 驗證未受派內稽 `404 AUDIT_PLAN_NOT_FOUND`、缺失不存在 `404`、已結案缺失 `409` | 同上 | 跨計畫授權政策如須放寬另行核定 |
-| 改善／展延／獨立複查／結案一律讀自原 UC-20-C 缺失 | `service_referral.py`：`_finding_status_from_plan`、`_view`、`list_referrals_for_finding` | 舊版無狀態回讀 → `test_accept_links_existing_finding_...` 與 `test_multiple_source_cases_linked_to_same_finding` 驗證展延、提交、退回、再改善、結案均即時讀回且轉介本身維持 `version=2` | 同上 | 無 HTTP／UI 接線 |
-| 不接受須填理由且保留原轉介與判定歷程 | `service_referral.py`：`_handle_reject` | 舊版無不接受命令 → `test_reject_requires_reason_and_preserves_original_referral_and_history` 驗證空白 `422`、核准拒絕後保留原 `source` 與 `["received", "rejected"]` 歷程 | 同上 | 無 |
-| 受限事項只顯中性狀態，不含調查內容或原因 | `service_referral.py`：`M13ServiceCaseQueryAdapter`、`_normalize_source_event`、`_handle_receive`、`_view` | 舊版無轉介投影 → `test_restricted_sla_event_...` 同時驗證真實 M13 `billing -> compliance` 與惡意帶原因/資產之來源埠，回應／讀回／清單／儲存／稽核紀錄均不含敏感字串 | 同上 | 待真實 M13 授權埠與 UI 再次驗收 |
-| 跨租戶、無權角色、服務身分、停用身分拒絕且零變動 | `service_referral.py`：`_require_auditor`、`M13ServiceCaseQueryAdapter._build_context` | 舊版無授權入口 → `test_unauthorized_roles_...` 與 `test_cross_tenant_auditor_isolated_with_zero_mutation` 驗證 7 類身分 × 7 個方法及跨租戶讀寫／直呼 bus 均拒絕且 M13／M14 零副作用 | 同上 | 無 |
-| 版本過期與無效冪等鍵零變動 | `service_referral.py`：`_require_expected_version`、`_require_idempotency_key` | `test_stale_version_and_invalid_idempotency_key_rejected_with_zero_mutation` 驗證 `412`/`422`/`428` 且零副作用 | 同上 | 無 |
-| 未登錄事件不送出 outbox | `service_referral.py`：三個 handler 固定回傳 `events=()` | `test_receive_referral_from_real_m13_escalation_and_reopen` 確認 outbox 零新增，稽核紀錄只寫固定符號 | 同上 | 待事件 steward 登錄 `audit.service_referral_changed` |
-| 契約提案列出 HTTP、事件、資料表、畫面確切檔案與欄位 | [service-referral-contract.md](../../../database/proposals/ux-v5/audit/service-referral-contract.md) | 逐節列出 M13 查詢、HTTP/OpenAPI/RBAC、events、migration DDL、admin UI 與 7 種畫面狀態 | `python3 scripts/validate_docs.py`（見下方結果） | 寫入權現由 `UX5-OPS`、`UX5-RESEARCH` 持有 |
-| `tests/modules/audit` 全數執行且無新增略過或 xfail | 見第 3 節完整執行輸出 | 補齊 21 項新案例後重跑全模組 | `pytest tests/modules/audit`（356 passed, 7 skipped, exit 0） | 既有 7 項 hosted PG 測試本機環境略過，由 hosted CI 執行 |
+| **F1** 受限判定後仍輸出自由文字 | `service_referral.py`：`_RESTRICTED_DECISION_ALLOWLIST`、`_RESTRICTED_DECISION_PLAN_ALLOWLIST`、`_RESTRICTED_HISTORY_ALLOWLIST`、`_RESTRICTED_HISTORY_PLAN_ALLOWLIST`、`_project_restricted_decision`、`_project_restricted_history`、`_view` | 舊版：`billing → escalate_restricted → reject/accept` 後，回應、`read_referral`、`list_referrals`、`list_referrals_for_finding`、`inspect_case_referrals` 均含 `F1_REJECT_MARKER`／`F1_ACCEPT_MARKER`（probe `{'reject_leaks': True, 'accept_leaks': True}`）→ 修正版：內部 `agg.state` 保留判定理由；所有對外投影（含重播、未受派讀者、受派讀者、反查缺失與稽核紀錄）僅輸出白名單欄位且不含任何自由文字標記 | `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider -rs tests/modules/audit/test_ux5_service_referral.py`（29 passed, exit 0）；案例 `test_restricted_sla_event_exposes_only_neutral_status_and_redacts_decisions_and_history`、`test_accept_links_existing_finding_...`（非受限正例） | UI 端受限渲染待寫入權釋出後依契約接線 |
+| **F2** 來源事件快照不穩定與 `handoff_context_asset_id` 錯配 | `service_referral.py`：`ServiceReferralSourceEvent`（區分 `case_version` 與 `observed_case_version`）、`SOURCE_EVENT_ID_ORIGINS`、`M13ServiceCaseQueryAdapter.list_case_events`、`_normalize_source_event`、`_sanitize_candidate`、`_view`；`service-referral-contract.md` §2/§6 | 舊版：申訴 `escalate`（v2）收件後再 `resolve_and_reopen`（v5）重送得 `(409, 'AUDIT_REFERRAL_PAYLOAD_CONFLICT')`，且案件層 `handoff_context_asset_id` 被套至歷次轉交 → 修正版：`observed_case_version` 保留首次觀測值並排除於指紋；不套用 `handoff_context_asset_id`；`source_event_id_origin` 永久保留於轉介；真實事件內容變更與事件級 `case_version` 變更仍回 `409`；契約補齊 `service_referral_event_alias` 切換防重方案 | 同上（29 passed, exit 0）；案例 `test_source_snapshot_stable_across_case_progression_repeated_escalations_and_readers`、`test_receive_referral_from_real_m13_escalation_and_reopen` | M13 尚未公開 `SlaEvent.id`、事件級 `case_version` 與 `evidence_asset_ids` |
+| **F3** 捕捉 412 未綁定新冪等鍵、`receive` 重播不一致與 `accept` 重播回過期缺失狀態 | `service_referral.py`：`ServiceReferralService._receive_key_bindings`（leaf `_binding_lock`）、`receive_referral`、`initial_snapshot`、`accept_referral`、`reject_referral` | 舊版：`K1` 收 A → `reject` → `K1` 回 `(1, 'pending_triage')`、`K2` 回 `(2, 'rejected')`，且 `K2` 收 B 竟建立成功；`accept` 同鍵重播回過期 `'open'` → 修正版：`K1`/`K2` 一致回原 `v1 pending_triage`（保留首次 `observed_case_version`）；`K2` 改送 B（含並行落敗鍵與直呼 `CommandBus`）均回 `409 IDEMPOTENCY_PAYLOAD_CONFLICT` 且零變動；`accept`/`reject` 重播一律重讀 `_view(agg.state, actor)` 取得即時 UC-20-C 缺失狀態 | 同上（29 passed, exit 0）；案例 `test_idempotency_key_binding_after_triage_and_live_uc20c_accept_replay`、`test_dedup_replay_payload_conflict_and_concurrent_intake` | 跨程序持久化綁定待 PG `core.idempotency_receipt`／migration 接線 |
+| **F4** 移除補權函式、統一權威來源驗證 | `service_referral.py`：刪除 `m13_staff_read_context`、移除 `M13ServiceCaseQueryAdapter(context_factory=...)`、`_RECEIVE_SCHEMA`、`_handle_receive` 強制呼叫 `_load_source_event`、`_fetch_case` 核對 `data["tenant_id"]` | 舊版：`m13_staff_read_context` 固定補 `service_supervisor`；直呼 `CommandBus` 可寫入偽造事件（probe `{'direct_bus_fabricated_created': True}`）→ 修正版：正向測試改採真實雙角色合成 `Principal`；保留裸內稽 `403` 拒絕測試；直呼 `CommandBus` 查無事件 `404`、內容/摘要/解遮罩不符 `409`、欄位無效 `422` 均零寫入；上游 `tenant_id` 不符回 `403 AUDIT_TENANT_MISMATCH` | 同上（29 passed, exit 0）；案例 `test_gap_reproduction_...`、`test_direct_bus_verifies_authoritative_source_and_handles_malformed_m13_and_cross_tenant`、`test_cross_tenant_auditor_isolated_with_zero_mutation` | M13 目的限定內稽唯讀埠待 M13 實作 |
+| **F5** 500/502/429 來源故障未待查 | `service_referral.py`：`_is_source_unavailable`、`_load_source_event`、`M13ServiceCaseQueryAdapter._fetch_case`、`inspect_case_referrals` | 舊版：`PlatformError(502, 'AUDIT_SERVICE_SOURCE_UNAVAILABLE', retryable=True)` 時 `inspect_case_referrals` 直接拋 `502` → 修正版：`TimeoutError`/`OSError`/`DependencyUnavailableError`/`500`/`502`/`503`/`504`/retryable `429` 均回 `source_status="pending_verification"`、`candidates=None`、`no_finding_confirmed=False` 並保留既有轉介、零新增；`403`/`404` 錯誤不吞掉 | 同上（29 passed, exit 0）；案例 `test_source_timeout_and_failure_keep_pending_without_creating_referral_or_claiming_no_findings`、`test_inspect_does_not_swallow_403_or_404_source_errors` | HTTP／UI 顯示狀態待接線 |
+| **F6** 契約提案補齊 M13 缺口、事件對應與 S14 服務人員讀回接點 | [service-referral-contract.md](../../../database/proposals/ux-v5/audit/service-referral-contract.md) §2、§4.2、§5、§6、§7 | 舊版：漏記 `service.py:1172` 未寫 `evidence_asset_ids`、`support.case_escalated` 缺 `sla_event_id` 對應，及 7 個端點均限內稽導致 S14 無接點 → 修正版：明列 `service.py:1164/1172-1178` 與 `domain.py:529-557`、`support.case_escalated.v1.schema.json` 與 `SlaEvent.id` 對應、S14 服務人員讀回方案 A/B 與中性白名單及待決事項，並更新 DDL 與 `service_referral_event_alias` | `python3 scripts/validate_docs.py`（exit 0）；`python3 scripts/validate_contracts.py`（exit 0） | 共用檔案由 `UX5-OPS`、`UX5-RESEARCH` 持有，本卡不修改 |
 
-## 3. 驗證命令與結果
+## 3. 驗收對照（Round 2 完整狀態）
 
-基準 checkout：`b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`（`origin/dev`），分支 `antigravity/dev-fix-3b722c232dab7d9c`。
+全部案例位於 [test_ux5_service_referral.py](test_ux5_service_referral.py)，使用真實 M13 `ServiceCaseService` 與真實 M14 `AuditService`（僅替換時鐘與外部供應者；正向整合測試採真實雙角色合成 `Principal`，無任何補權 helper）。**新增／更新測試 29 項全數通過、0 敗、0 略、0 xfail。**
+
+| 驗收項 | 對應測試與檔案 | 結果 | 未驗項／限制 |
+| --- | --- | --- | --- |
+| 正式 M13 申訴轉交與重開可建立轉介並保留欄位 | `test_gap_reproduction_...`、`test_receive_referral_from_real_m13_escalation_and_reopen` | PASS | M13 現行 `get_service_case` 缺 `SlaEvent.id`、`case_version`、`evidence_asset_ids` |
+| 同租戶同來源事件重送／並行只有一筆，同鍵異內容拒絕 | `test_dedup_replay_payload_conflict_and_concurrent_intake`、`test_idempotency_key_binding_after_triage_and_live_uc20c_accept_replay`、`test_source_snapshot_stable_...` | PASS | PG `UNIQUE` 與 `core.idempotency_receipt` 尚未套用正式 migration |
+| 來源逾時或失敗保持待查，不建轉介、不顯無缺失 | `test_source_timeout_and_failure_...`（8 種錯誤參數化）、`test_inspect_does_not_swallow_403_or_404_source_errors` | PASS | 尚未接通 HTTP／UI |
+| 重大與否由具稽核權限人員判定，不自訂門檻且標 TBD | `test_policy_tbd_and_human_materiality_judgment_required` | PASS | 政策門檻、期限與申報日程仍待核定 |
+| 接受時僅能連到同租戶且有權查看的既有計畫缺失 | `test_accept_links_existing_finding_...` | PASS | 無 |
+| 改善／展延／獨立複查／結案一律讀自原 UC-20-C 缺失 | `test_accept_links_existing_finding_...`、`test_idempotency_key_binding_after_triage_and_live_uc20c_accept_replay`、`test_multiple_source_cases_linked_to_same_finding` | PASS | 無 HTTP／UI 接線 |
+| 不接受須填理由且保留原轉介與判定歷程 | `test_reject_requires_reason_and_preserves_original_referral_and_history` | PASS | 無 |
+| 受限事項只顯中性狀態，不含調查內容或原因 | `test_restricted_sla_event_exposes_only_neutral_status_and_redacts_decisions_and_history` | PASS | 待真實 M13 授權埠與 UI 驗收 |
+| 跨租戶、無權角色、服務身分、停用身分拒絕且零變動 | `test_unauthorized_roles_...`、`test_cross_tenant_auditor_isolated_with_zero_mutation`、`test_direct_bus_verifies_authoritative_source_...` | PASS | 無 |
+| 契約提案列出 HTTP、事件、資料表、畫面確切檔案與欄位 | [service-referral-contract.md](../../../database/proposals/ux-v5/audit/service-referral-contract.md) | PASS | 寫入權由 `UX5-OPS`、`UX5-RESEARCH` 持有 |
+| `tests/modules/audit` 全數執行且無新增略過或 xfail | 第 4 節完整結果（364 passed, 7 pre-existing hosted PG skipped, 0 xfailed） | PASS | 既有 7 項 hosted PG 測試由 hosted CI 執行 |
+
+## 4. Round 2 驗證命令與實際結果
+
+分支：`antigravity/dev-fix-3b722c232dab7d9c`（基於 `origin/dev` `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` 與 Round 1 `f852c64d17f4f43912cd93136b4b4234e9ef2f70`）。
 
 ```bash
 export PYTHONPATH=.:apps/api/src
 python3 -m pytest -q -p no:cacheprovider -rs tests/modules/audit/test_ux5_service_referral.py
 python3 -m pytest -q -p no:cacheprovider -rs tests/modules/audit
-python3 -m pytest -q -p no:cacheprovider -rs tests/modules/service_cases/test_ux5_case_continuity.py
 python3 scripts/validate_docs.py
 python3 scripts/validate_contracts.py
-python3 scripts/check_public_repository.py
 git diff --check origin/dev...HEAD
+git diff --name-only origin/dev...HEAD
 ```
 
 | 檢查項目 | 結果 | 耗時 | 退出碼 | 備註 |
 | --- | --- | --- | --- | --- |
-| `tests/modules/audit/test_ux5_service_referral.py` | **21 passed, 0 failed, 0 skipped, 0 xfailed**（1 warning） | 20.20s | `0` | 涵蓋缺口重現、正式 M13 申訴轉交與重開、防重/並行、來源逾時、政策 TBD、UC-20-C 展延/退回/再改善/結案回讀、多案連同缺失、不接受保留歷程、受限中性遮罩、版本與冪等鍵、無權角色/停用/服務身分/跨租戶（含真實 M13 跨租戶與直呼 bus 驗證及 malformed M13 event ID 回 502）、未受派內稽隱藏計畫與缺失 ID |
-| `tests/modules/audit` | **356 passed, 0 failed, 7 skipped, 0 xfailed**（1 warning） | 1305.59s | `0` | 7 個 skip 全數為既有 hosted PostgreSQL 測試，本卡**新增 0 個 skip／xfail**（清單見下） |
-| `tests/modules/service_cases/test_ux5_case_continuity.py` | **35 passed, 0 failed, 0 skipped, 0 xfailed**（1 warning） | 412.59s | `0` | M13 既有連續性案例零回歸 |
-| `scripts/validate_docs.py` | `PASS documentation: 14 parallel modules, 321 API operations traced, 253 acceptance cases, 182 trace rows` | — | `0` | 相對連結與文件結構通過 |
+| `tests/modules/audit/test_ux5_service_referral.py` | **29 passed, 0 failed, 0 skipped, 0 xfailed**（1 warning） | 7.85s | `0` | 較 Round 1（21 passed）新增 8 項回歸案例／參數化案例，涵蓋 F1–F5 全數情境 |
+| `tests/modules/audit` | **364 passed, 0 failed, 7 skipped, 0 xfailed**（1 warning） | 835.57s (13m55s) | `0` | 7 個 skip 與 Round 1 完全相同（既有 hosted PostgreSQL 測試），**新增 0 個 skip／xfail** |
+| `scripts/validate_docs.py` | `PASS documentation: 14 parallel modules, 321 API operations traced, 253 acceptance cases, 182 trace rows` | — | `0` | 文件連結與結構通過 |
 | `scripts/validate_contracts.py` | `status: passed`（14 modules, 321 operations, 634 schemas, 76 event contracts） | — | `0` | 契約驗證通過 |
-| 本卡 4 檔秘密／檔案衛生掃描 | `OWN_FILES_HYGIENE: PASS` | — | `0` | `scripts/check_public_repository.py` 本身回 exit 1，唯一訊息為工作樹既有 untracked symlink：`apps/admin/node_modules: symlink target must not be an absolute path`（非本卡建立，未 stage） |
+| `git diff --check origin/dev...HEAD` | 無格式／空白錯誤 | — | `0` | — |
+| `git diff --name-only origin/dev...HEAD` | 僅含核准 4 檔 | — | `0` | `apps/api/src/modules/audit/service_referral.py`、`database/proposals/ux-v5/audit/service-referral-contract.md`、`tests/modules/audit/test_ux5_service_referral.py`、`tests/modules/audit/ux5-service-referral.md` |
+| 本卡 4 檔衛生掃描 | `OWN_FILES_HYGIENE: PASS` | — | `0` | 未觸碰工作樹既有 untracked `apps/admin/node_modules` symlink |
+
+> Round 1（`f852c64d`）參考紀錄：`test_ux5_service_referral.py` 21 passed (20.20s)；`tests/modules/audit` 356 passed / 7 skipped (1305.59s)；`test_ux5_case_continuity.py` 35 passed (412.59s)。Round 2 未修改 `service_cases`。
 
 `tests/modules/audit` 既有 7 個 hosted PostgreSQL skip（皆非本卡新增）：
 1. `tests/modules/audit/test_ux5_audit_migration.py:275` — normal multi-session PostgreSQL requires the authorized hosted runner
@@ -71,9 +87,9 @@ git diff --check origin/dev...HEAD
 6. `tests/modules/audit/test_ux5_persistence_recovery.py:339` — normal multi-session PostgreSQL requires the authorized hosted runner
 7. `tests/modules/audit/test_ux5_population_schema.py:56` — runtime RLS requires a normal PostgreSQL backend on an authorized runner
 
-## 4. 完整盤點與接回提醒
+## 5. 完整盤點與接回提醒
 
-- **本次已完成**：`UC-14-D` 第 6 步重大缺失轉改善案的模組內接收、分流與 UC-20-C 狀態回讀（`service_referral.py`）、真實 M13+M14 整合測試（21 項）、契約提案與本證據頁。
+- **本次已完成**：`UC-14-D` 第 6 步重大缺失轉改善案的模組內接收、分流與 UC-20-C 即時狀態回讀（`service_referral.py`）、Codex2 第一輪退修 F1–F6 修正、真實 M13+M14 整合測試（29 項）、契約提案與本證據頁。
 - **由其他卡處理**：約定顧問會議到期義務（`UX5-SUBSCRIPTION`）；重開率與準時履約率指標（`UX5-KPI`）；研究需求自動進研究佇列（`UX5-RESEARCH`）；活動後續需求自動轉入 S02（`UX5-OPPORTUNITY`）；`dev` 既有分析測試失敗（`UX5-KPI-DEV-27`，本卡未觸碰）。
-- **待外部條件**：HTTP、OpenAPI、事件登錄、資料庫 migration 與 `apps/admin` 畫面接線（寫入權釋出後依契約提案實作）；`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 由 `UX5-SERVICE` 原卡承接。
+- **待外部條件**：HTTP、OpenAPI、事件登錄、資料庫 migration、`apps/admin` 畫面接線、M13 `SlaEvent` 欄位與授權埠、S14 服務人員讀回方案 A/B（寫入權釋出後依契約提案實作）；`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 由 `UX5-SERVICE` 原卡承接。
 - **合併後**：請通知 `UX5-SERVICE` 更新 `tests/modules/service_cases/ux5-service-difference-table.md` 第 33、90、101 行之承接位置指標。
