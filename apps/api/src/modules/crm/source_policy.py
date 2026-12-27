@@ -55,7 +55,7 @@ WAITING_REASONS = frozenset({
 # The event belongs to a case already on file, open or finished. It opens nothing and is listed there.
 JOINING_REASONS = frozenset({
     "duplicate_open_opportunity", "need_already_answered", "renewal_period_closed", "already_renewed",
-    "renewal_closed_service_issue",
+    "renewal_closed_service_issue", "paid_pending_activation",
 })
 
 # Who has to act before the candidate can move. Roles, not people.

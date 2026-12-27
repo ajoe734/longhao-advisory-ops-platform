@@ -702,7 +702,9 @@ def test_d_step1_a_refusal_during_the_payment_lookup_still_counts(desk):
     desk.act(opportunity, "close_failed", outcome="declined")
     desk.feed.renewals[signal.current_contract_id] = replace(known, payment="settled")
     row, = desk.generate("S05")
-    assert (row["signal_id"], row["reason"], row["linked_opportunity_id"]) == (waiting["signal_id"], "renewal_period_closed", opportunity)
+    assert (row["signal_id"], row["reason"], row["linked_opportunity_id"]) == (waiting["signal_id"], "paid_pending_activation", opportunity)
+    assert "renewal_period_closed" in [check["reason"] for check in row["checks"]]
+    assert row["handler"] == "contract_operations" and row["waiting"]
     assert len(desk.state.opportunities) == 1
 
 

@@ -395,7 +395,8 @@ def test_f_e01_an_open_complaint_does_not_hide_the_payment_from_finance(s, contr
     assert unknown["renewal"]["payment_id"] == intent["id"]
     payment_result(s, intent, "paid")
     settled = one(s, contract, "S05", customer)
-    assert (settled["signal_id"], settled["reason"], settled["handler"]) == (signal.id, "service_restricted", "service")
+    assert (settled["signal_id"], settled["reason"], settled["handler"]) == (signal.id, "paid_pending_activation", "contract_operations")
+    assert "service_restricted" in [check["reason"] for check in settled["checks"]]
     assert not opportunities(s, customer)
 
 
