@@ -224,6 +224,7 @@ test("loading, failed and denied reads clear the old applicability until a fresh
   assert.equal(ui.summary(), null);
   assert.doesNotMatch(ui.find(".panel").textContent, /合成契約修訂|asset-/);
   await ui.reload(board(5, [first, returned]));
+  await until(ui.summary);
   assert.equal(summaryRows(ui.summary())[0], current);
 });
 

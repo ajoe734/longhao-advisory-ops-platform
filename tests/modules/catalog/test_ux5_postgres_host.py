@@ -476,3 +476,69 @@ def test_connection_lost_during_a_review_commits_nothing(pg):
         again = _review(client, listing, 1, STEPS[0], "host-review")
         assert (again.status_code, again.headers["ETag"], again.headers["Idempotency-Replayed"]) == (200, '"2"', "false")
     assert _counts(pg) == (1, 1, 2, 2, 2, 2)
+
+
+def test_configured_receipt_and_impact_use_the_verified_grant_and_survive_restart(pg, monkeypatch):
+    """Use the configured M05 host and real store. Only issuer and remote ports are doubles."""
+    from datetime import timedelta
+
+    from longhao_platform.types import utc_now
+    from modules.catalog.external_sync import CatalogSyncReceipt
+    from modules.catalog.identity import IMPACT_SCOPE
+    from modules.catalog.service_impact import ServiceLinkSnapshot
+    from modules.catalog.synthetic import SyntheticCatalogSync
+
+    class Receipts:
+        is_fake = False
+        seen = []
+
+        def read(self, request):
+            self.seen.append(request)
+            return CatalogSyncReceipt(request, "accepted", "synthetic://external/receipt", utc_now())
+
+    class Links:
+        is_fake = False
+        seen = []
+
+        def read(self, request):
+            self.seen.append(request)
+            now = utc_now()
+            return ServiceLinkSnapshot(request, 1, now, now + timedelta(minutes=10), True, ())
+
+    runtime = _runtime(pg.dsn)
+    for port in (SyntheticCatalogSync(TENANT), object(), Receipts):
+        with pytest.raises(RuntimeError):
+            runtime.catalog_external_sync = port
+        assert not runtime.routers
+    receipts = runtime.catalog_external_sync = Receipts()
+    links = runtime.catalog_service_links = Links()
+    plugin.register(runtime)
+    grants = {}
+    monkeypatch.setattr(runtime.base_authenticator, "catalog_scopes", grants.get, raising=False)
+    with TestClient(create_app(runtime)) as client:
+        listing = _post_signed(client, _source(), "configured-source").json()["id"]
+        for version, step in enumerate(STEPS[:3], 1):
+            result = _review(client, listing, version, step, f"configured-{version}")
+            assert result.status_code == 200, result.text
+        approved = result.json()
+        assert not approved["customer_visible"] and approved["external_sync_status"] == "pending"
+        path = f"{LISTINGS}/{listing}"
+        query = {"expected_version": approved["version"], "expected_portfolio_ref": approved["portfolio_ref"],
+                 "expected_source_snapshot_sha256": approved["source_snapshot_sha256"]}
+        refused = client.get(path + "/service-impact", params=query,
+                             headers=_as("product_operator", **{"X-Scopes": IMPACT_SCOPE}))
+        assert refused.status_code == 403 and not links.seen
+        grant = grants[PRINCIPALS["product_operator"]] = frozenset({IMPACT_SCOPE})
+        impact = client.get(path + "/service-impact", params=query, headers=_as("product_operator"))
+        assert impact.status_code == 200 and impact.json()["status"] == "known", impact.text
+        assert len(links.seen) == 1 and links.seen[0].context.scopes == grant
+        grants.clear()
+        assert client.get(path + "/service-impact", params=query, headers=_as("product_operator")).status_code == 403
+        assert len(links.seen) == 1
+        confirmed = client.post(path + "/sync-checks", json={}, headers=_as("product_operator", **{
+            "If-Match": '"4"', "Idempotency-Key": "configured-receipt"}))
+        assert confirmed.status_code == 200 and confirmed.json()["customer_visible"] is True, confirmed.text
+        assert len(receipts.seen) == 1 and receipts.seen[0].sync_key == approved["reviews"][-1]["id"]
+    with _client(pg.dsn) as client:
+        stored = client.get(path, headers=_as("product_operator")).json()
+        assert stored["external_sync_status"] == "accepted" and stored["customer_visible"] is True

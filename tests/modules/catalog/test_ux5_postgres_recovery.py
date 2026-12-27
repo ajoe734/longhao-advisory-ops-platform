@@ -343,7 +343,7 @@ def test_source_offset_digest_is_stored_not_recomputed(pg):
     # The database refuses a digest that does not belong to the stored text.
     columns = ("external_event_id, external_portfolio_id, snapshot_version, source_occurred_at, received_at, "
                "legal_entity_snapshot, pool_snapshot, agent_snapshot, portfolio_snapshot, risk_snapshot, "
-               "performance_snapshot, client_description, source_snapshot_text, listing_state")
+               "performance_snapshot, client_description, display_rights, source_snapshot_text, listing_state")
     with pytest.raises(psycopg.errors.CheckViolation, match="portfolio_snapshot_source_hash"):
         pg.db.execute(
             f"INSERT INTO catalog.portfolio_snapshot (id, tenant_id, source_snapshot_sha256, {columns}) "
@@ -371,8 +371,9 @@ def _refusals(fresh):
         _code(_review, fresh(), listing, 3, STEPS[2]),
         _code(_ingest, fresh(), _source(4, event=str(UUID(int=4))), "version-4"),
         _code(_ingest, fresh(), _source(3, event=str(UUID(int=5))), "version-3"),
-        _code(_review, fresh(), listing, 4, STEPS[3]),
-        _code(_review, fresh(), listing, 5, STEPS[3], "pause-again"),
+        # The quarantined v2 refused v1 approval, leaving the pending case at version 3.
+        _code(_review, fresh(), listing, 3, STEPS[3]),
+        _code(_review, fresh(), listing, 4, STEPS[3], "pause-again"),
         _code(_review, fresh(), str(UUID(int=9)), 1, STEPS[0]),
     ]
     quarantined = next(row.id for row in fresh().repository.snapshot().records.values() if row.state == "quarantined")
@@ -394,6 +395,9 @@ def test_every_refusal_keeps_the_code_of_the_local_repository(pg):
         "catalog_snapshot_quarantined",
     }
     assert ("StaleVersionError", 412, "stale_version", 2) in outcomes
+    # Both the older approval and a direct review of a quarantined row are blocked.
+    assert outcomes.count(("ConflictError", 409, "catalog_snapshot_quarantined", None)) == 2
+    assert (200, '"4"', "paused", False) in outcomes
     # Same audit trail too, including the refusal raised inside a command.
     audited = pg.db.execute(
         "SELECT action, redacted_changes->>'result', redacted_changes->>'reason_code' "
@@ -633,7 +637,7 @@ def test_source_rows_are_immutable_and_reviews_append_only(pg):
         "SELECT column_name, udt_name FROM information_schema.columns "
         "WHERE table_schema='catalog' AND table_name='portfolio_snapshot' AND is_identity='NO'").fetchall())
     fixed = sorted(types.keys() - {"listing_state", "version", "updated_at"})
-    assert len(fixed) == 18 and "source_snapshot_text" in fixed
+    assert len(fixed) == 20 and {"source_snapshot_text", "display_rights", "description_revision"} <= set(fixed)
     values = {"uuid": "gen_random_uuid()", "text": "'x'", "bpchar": "repeat('b', 64)", "int4": "7", "jsonb": "'[7]'",
               "timestamptz": "now()"}
     statements = [f"UPDATE catalog.portfolio_snapshot SET {name}={values[types[name]]}" for name in fixed]

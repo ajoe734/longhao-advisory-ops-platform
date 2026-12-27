@@ -22,6 +22,7 @@ import pytest
 
 from modules.catalog import CatalogRepository, PortfolioCatalogService
 from modules.catalog.domain import CatalogReview, utc_now
+from modules.catalog.synthetic import SyntheticCatalogSync
 from modules.catalog.service_impact import ServiceLink, ServiceLinkSnapshot
 from modules.pantheon_intake.domain import (
     ActorContext,
@@ -120,8 +121,18 @@ def catalog():
     clock = Clock()
     port = SyntheticLinks(clock)
     repo = CatalogRepository()
-    service = PortfolioCatalogService(repo, clock=clock, service_links=port)
+    port.sync = SyntheticCatalogSync(TENANT, clock=clock)
+    service = PortfolioCatalogService(repo, clock=clock, service_links=port, external_sync=port.sync)
     return service, port, clock
+
+
+def _accept(catalog, row):
+    service, port, _ = catalog
+    port.sync.acknowledge(row["id"], row["reviews"][-1]["id"])
+    receipt = service.check_external_sync(
+        STAFF_PRODUCT, row["id"], expected_version=row["version"], idempotency_key=uuid4().hex,
+    )
+    assert receipt.data["customer_visible"] is True
 
 
 def _ingest(
@@ -339,7 +350,7 @@ def test_approved_listing_confirm_risk_then_resume_restores_public_state(catalog
     assert resumed_resp.idempotency_replayed is False
     assert resumed["listing_state"] == "approved"
     assert resumed["version"] == confirmed["version"] + 1
-    assert [item["listing_version"] for item in service.list_public(MEMBER).data["items"]] == [1]
+    assert service.list_public(MEMBER).data["items"] == []
 
     # Original pause reason and full review trail are preserved.
     actions = [r["action"] for r in resumed["reviews"]]
@@ -375,6 +386,8 @@ def test_approved_listing_confirm_risk_then_resume_restores_public_state(catalog
     audits = service.repository.snapshot().audit_events
     assert len(audits) == before_audit + 1
     assert (audits[-1].action, audits[-1].result, audits[-1].aggregate_id) == ("catalog.resume", "accepted", resumed["id"])
+    _accept(catalog, resumed)
+    assert [item["listing_version"] for item in service.list_public(MEMBER).data["items"]] == [1]
 
 
 def test_compliance_reviewer_role_can_resume_with_deterministic_role(catalog):
@@ -521,6 +534,7 @@ def test_newer_approved_version_blocks_resuming_older_paused_revision(catalog):
             _resume_body(v1_confirmed, clock, service_impact_sha256="a" * 64),
         )
     assert service.repository.snapshot() == before
+    _accept(catalog, v2_approved)
     assert [item["listing_version"] for item in service.list_public(MEMBER).data["items"]] == [2]
 
 
@@ -901,6 +915,7 @@ def test_resuming_model_a_does_not_affect_model_b(catalog):
     confirmed_a, body_a = _prepare_resumable(service, clock, model_a)
     resumed_a = _call_resume(service, confirmed_a, body_a).data
     assert resumed_a["listing_state"] == "approved"
+    _accept(catalog, resumed_a)
     assert [item["portfolio_ref"] for item in service.list_public(MEMBER).data["items"]] == ["model-a"]
 
     assert service.get_staff(STAFF_COMPLIANCE, model_b["id"]).data == b_before
@@ -1099,33 +1114,24 @@ def test_failure_after_any_write_step_leaves_nothing_behind(catalog, monkeypatch
 # ------------------------------------ PostgreSQL storage as it is today
 
 
-def test_current_postgres_storage_refuses_both_commands_without_partial_rows(pg):
-    """No schema change ships here: until the contract's section 6 lands, PostgreSQL must fail closed."""
+def test_both_resume_commands_persist_in_postgres_and_replay_after_a_restart(pg):
+    """The catalogue proposal stores the resume decision, its scope and both original answers."""
     links = SyntheticLinks(SimpleNamespace(now=utc_now()))
     links.is_fake = False
-    service = PortfolioCatalogService(pg_cases._repository(pg.dsn), environment="production", service_links=links)
+
+    def restarted():
+        return PortfolioCatalogService(pg_cases._repository(pg.dsn), environment="production", service_links=links)
+
+    service = restarted()
     record = pg_cases._ingest(service, pg_cases._source()).data
     for version, step in enumerate(pg_cases.STEPS, 1):
         record = pg_cases._review(service, record["id"], version, step).data
     assert record["listing_state"] == "paused"
     research = ActorContext(pg_cases.TENANT, pg_cases.RESEARCH, frozenset({"research_supervisor"}))
-    before = pg_cases._rows(pg)
-    with pytest.raises(ConflictError) as exc:
-        _confirm_risk(service, record, actor=research)
-    assert exc.value.code == "catalog_state_not_storable"
-    assert pg_cases._rows(pg) == before
+    confirmed = _confirm_risk(service, record, actor=research, idempotency_key="confirm-risk-pg").data
+    assert confirmed["listing_state"] == "paused"
+    assert _confirm_risk(restarted(), record, actor=research, idempotency_key="confirm-risk-pg").data == confirmed
 
-    # The review row itself is storable, so seed it to reach the resume command.
-    def seed(state):
-        row = state.records[(pg_cases.TENANT, record["id"])]
-        row.version += 1
-        row.updated_at = utc_now()
-        row.reviews.append(CatalogReview(
-            str(uuid4()), pg_cases.RESEARCH, "research_supervisor", "research_verified", "risk_reverified",
-            "synthetic://research-risk-check", row.updated_at,
-        ))
-
-    service.repository.atomic(seed)
     actor = ActorContext(
         pg_cases.TENANT, pg_cases.COMPLIANCE, frozenset({"compliance_supervisor"}), scopes=frozenset({SCOPE}),
     )
@@ -1133,9 +1139,17 @@ def test_current_postgres_storage_refuses_both_commands_without_partial_rows(pg)
     body = _resume_body(
         confirmed, SimpleNamespace(now=utc_now()), service_impact_sha256=_preview_sha(service, confirmed, actor),
     )
-    before = pg_cases._rows(pg)
-    with pytest.raises(ConflictError) as exc:
-        _call_resume(service, confirmed, body, actor=actor)
-    assert exc.value.code == "catalog_persistence_rejected"
-    assert pg_cases._rows(pg) == before
-    assert service.get_staff(actor, record["id"]).data == confirmed
+    resumed = _call_resume(service, confirmed, body, actor=actor, idempotency_key="resume-pg-1")
+    after = pg_cases._rows(pg)
+    replay = _call_resume(restarted(), confirmed, body, actor=actor, idempotency_key="resume-pg-1")
+    assert replay.idempotency_replayed and replay.data == resumed.data and pg_cases._rows(pg) == after
+
+    stored = restarted().get_staff(actor, record["id"]).data
+    assert stored["listing_state"] == "approved"
+    review = stored["reviews"][-1]
+    summary = resumed.data["resume_summary"]
+    assert review["action"] == "resume" and review["id"] == summary["resume_review_id"]
+    assert review["details"] == {name: value for name, value in summary.items() if name != "resume_review_id"}
+    events = [event for event in pg_cases._repository(pg.dsn).snapshot().outbox.values()
+              if event.event_type == "portfolio.catalog_resumed"]
+    assert len(events) == 1 and events[0].payload["resumed_service_refs"] == summary["resumed_service_refs"]

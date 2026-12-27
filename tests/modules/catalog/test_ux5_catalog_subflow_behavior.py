@@ -4,25 +4,28 @@ This file is deliberately self-contained: it uses only the in-memory ``CatalogRe
 production ``PortfolioCatalogService`` / ``create_fastapi_router`` and synthetic identities /
 ``ServiceLinkPort`` doubles. It does not import any sibling ``test_ux5_*`` test module.
 
-Product gaps are marked ``@pytest.mark.xfail(strict=True, raises=AssertionError, reason=...)``.
-All setup and precondition checks inside gap tests use ``_ensure(...)`` (raising ``RuntimeError``)
-so only the final gap assertion can trigger ``AssertionError``. Detailed case mapping and
-reproduction records live in ``ux5-catalog-subflow-behavior.md``.
+UX5-CATALOG closed gaps G01-G14, so those tests are now ordinary passing cases. Setup checks use
+``_ensure(...)`` (raising ``RuntimeError``) to keep them apart from the assertion each case is about.
+The original reproduction record is ``ux5-catalog-subflow-behavior.md`` and the
+current one is ``ux5-catalog-acceptance.md``.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 import pytest
 
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
 from modules.catalog import CatalogRepository, PortfolioCatalogService
+from modules.catalog.external_sync import CatalogSyncReceipt, CatalogSyncRequest
 from modules.catalog.http import ROUTES, create_fastapi_router
 from modules.catalog.service_impact import ServiceImpactRequest, ServiceLink, ServiceLinkSnapshot
 from modules.pantheon_intake.domain import ActorContext, ForbiddenError
@@ -30,6 +33,7 @@ from modules.pantheon_intake.domain import ActorContext, ForbiddenError
 
 TENANT_ID = str(SYNTHETIC_TENANT_ID)
 IMPACT_SCOPE = frozenset({"catalog:service_impact:read"})
+EVENT_SCHEMAS = Path(__file__).resolve().parents[3] / "events" / "schemas"
 
 INTEGRATION = ActorContext(
     TENANT_ID, "00000000-0000-4000-8000-00000000c001", frozenset({"pantheon_adapter"}),
@@ -61,7 +65,7 @@ MEMBER = ActorContext(
 
 
 def _ensure(condition: bool, message: str) -> None:
-    """Guard setup/preconditions inside xfail gap tests without raising AssertionError."""
+    """Guard setup and preconditions without raising AssertionError."""
     if not condition:
         raise RuntimeError(f"gap test precondition failed: {message}")
 
@@ -130,12 +134,18 @@ def _snapshot(
             "period_end": perf_as_of,
             "return_bps": return_bps,
             "verified": verified,
+            "fee_basis": "synthetic net of fees",
+            "trade_evidence_ref": f"synthetic://trades/{portfolio_ref}-v{source_version}",
             "source_ref": _source_ref("performance_snapshot", f"{portfolio_ref}-v{source_version}"),
         },
         "client_description": {
             "version": description_version or f"description-v{source_version}",
             "risk_disclosure_version": risk_disclosure_version,
             "text": description_text,
+        },
+        "display_rights": {
+            "evidence_ref": f"synthetic://display-rights/{portfolio_ref}",
+            "source_ref": _source_ref("display_rights", portfolio_ref),
         },
     }
 
@@ -179,14 +189,30 @@ class FakeServiceLinks:
         )
 
 
+class FakeSync:
+    """Synthetic external catalogue. ``result`` is what it recorded, None while it is not known."""
+
+    def __init__(self, clock: SyntheticClock) -> None:
+        self.clock = clock
+        self.result: str | None = None
+        self.calls: list[CatalogSyncRequest] = []
+
+    def read(self, request: CatalogSyncRequest) -> CatalogSyncReceipt | None:
+        self.calls.append(request)
+        return self.result and CatalogSyncReceipt(request, self.result, f"synthetic://sync/{request.sync_key}", self.clock.now)
+
+
 class CatalogHarness:
     """Mounted FastAPI router over in-memory CatalogRepository."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, sync: bool = False) -> None:
         self.clock = SyntheticClock()
         self.repository = CatalogRepository()
         self.links = FakeServiceLinks(self.clock)
-        self.service = PortfolioCatalogService(self.repository, clock=self.clock, service_links=self.links)
+        self.sync = FakeSync(self.clock) if sync else None
+        self.service = PortfolioCatalogService(
+            self.repository, clock=self.clock, service_links=self.links, external_sync=self.sync,
+        )
         self.current_actor: ActorContext = PRODUCT
         app = FastAPI()
         app.include_router(create_fastapi_router(self.service, lambda _req: self.current_actor), prefix="/api/v1")
@@ -274,21 +300,62 @@ class CatalogHarness:
         )
 
     def confirm_resume_risk(self, record: dict[str, Any], *, actor: ActorContext = RESEARCH, key: str | None = None):
-        """Call service directly because confirm_resume_risk has no HTTP route yet (G11)."""
         pause_review_id = next(r["id"] for r in reversed(record["reviews"]) if r["action"] == "pause")
-        return self.service.confirm_resume_risk(
-            actor,
-            record["id"],
-            {
+        self._as(actor)
+        return self.client.post(
+            f"/api/v1/catalog/portfolios/{record['id']}/resume-risk-confirmations",
+            json={
+                "expected_portfolio_ref": record["portfolio_ref"],
+                "expected_source_snapshot_sha256": record["source_snapshot_sha256"],
                 "pause_review_id": pause_review_id,
                 "reason_code": "risk_cleared_after_pause",
                 "evidence_ref": f"synthetic://risk-clearance/{uuid4().hex}",
             },
-            expected_version=record["version"],
-            expected_portfolio_ref=record["portfolio_ref"],
-            expected_source_snapshot_sha256=record["source_snapshot_sha256"],
-            idempotency_key=key or f"confirm-risk-{uuid4().hex}",
+            headers={
+                "If-Match": f'"{record["version"]}"', "Idempotency-Key": key or f"confirm-risk-{uuid4().hex}",
+            },
         )
+
+    def revise_description(
+        self, record: dict[str, Any], description: dict[str, str], *, actor: ActorContext = PRODUCT, key: str | None = None,
+    ):
+        self._as(actor)
+        return self.client.post(
+            f"/api/v1/catalog/portfolios/{record['id']}/description-revisions",
+            json={
+                "client_description": description, "reason_code": "copy_corrected",
+                "evidence_ref": "synthetic://description-draft/1",
+            },
+            headers={
+                "If-Match": f'"{record["version"]}"', "Idempotency-Key": key or f"revise-{uuid4().hex}",
+            },
+        )
+
+    def check_sync(self, record: dict[str, Any], *, actor: ActorContext = PRODUCT, key: str | None = None):
+        self._as(actor)
+        return self.client.post(
+            f"/api/v1/catalog/portfolios/{record['id']}/sync-checks", json={},
+            headers={"If-Match": f'"{record["version"]}"', "Idempotency-Key": key or f"sync-{uuid4().hex}"},
+        )
+
+    def accept(self, record):
+        self.sync.result = "accepted"
+        response = self.check_sync(record)
+        assert response.status_code == 200 and response.json()["sync_check"]["result"] == "accepted", response.text
+        return self.get_staff(record["id"]).json()
+
+    def treatment(self, record: dict[str, Any], **changes: Any) -> dict[str, Any]:
+        """The plan a reviewer approves after seeing the affected services."""
+        impact = self.preview_impact(record, actor=COMPLIANCE)
+        _ensure(impact.status_code == 200, f"service-impact failed: {impact.status_code}: {impact.text}")
+        return {
+            "service_impact_sha256": impact.json()["preview_sha256"],
+            "treatment_plan": {
+                "existing_services": "manual_review", "pending_applications": "reassess",
+                "contract_basis_ref": "synthetic://contract-basis/1", "notification_plan_ref": "synthetic://notice/1",
+                **changes,
+            },
+        }
 
     def resume(
         self,
@@ -315,7 +382,9 @@ class CatalogHarness:
             },
         )
 
-    def approve_through_http(self, record: dict[str, Any], *, ensure_mode: bool = False) -> dict[str, Any]:
+    def approve_through_http(
+        self, record: dict[str, Any], *, ensure_mode: bool = False, treat: bool = False,
+    ) -> dict[str, Any]:
         """Advance a pending_product record through product, research and compliance approval."""
         steps = (
             (1, PRODUCT, "product_verified"),
@@ -324,7 +393,8 @@ class CatalogHarness:
         )
         current = record
         for expected_version, actor, action in steps:
-            resp = self.review(current["id"], expected_version, actor, action)
+            extra = self.treatment(current) if treat and action == "compliance_approved" else None
+            resp = self.review(current["id"], expected_version, actor, action, extra=extra)
             if ensure_mode:
                 _ensure(resp.status_code == 200, f"{action} returned {resp.status_code}: {resp.text}")
             else:
@@ -334,8 +404,17 @@ class CatalogHarness:
 
 
 @pytest.fixture
+def synced():
+    h = CatalogHarness(sync=True)
+    try:
+        yield h
+    finally:
+        h.client.close()
+
+
+@pytest.fixture
 def harness():
-    h = CatalogHarness()
+    h = CatalogHarness(sync=True)
     try:
         yield h
     finally:
@@ -399,6 +478,7 @@ def test_uc02_a_n01_staff_approval_preserves_frozen_source_and_audit_trail(harne
         "portfolio.catalog_approved",
     ]
 
+    harness.accept(approved)
     # Public projection strips internal review/source/integrity fields.
     public = harness.list_public()
     assert public.status_code == 200
@@ -437,6 +517,7 @@ def test_uc02_a_e01_unverified_performance_is_quarantined_and_corrected_revision
     assert good.status_code == 202
     v2 = harness.approve_through_http(good.json())
     assert v2["listing_state"] == "approved"
+    harness.accept(v2)
     public_items = harness.list_public().json()["items"]
     assert [(i["listing_version"], i["performance_verified"], i["performance_return_bps"]) for i in public_items] == [
         (2, True, 350),
@@ -481,6 +562,7 @@ def test_uc02_a_e02_returned_description_keeps_original_record_and_resubmitted_r
     v2 = harness.approve_through_http(v2_resp.json())
     assert v2["listing_state"] == "approved"
     assert v2["pool_ref"] == v1["pool_ref"]
+    harness.accept(v2)
     assert [(i["listing_version"], i["description_version"]) for i in harness.list_public().json()["items"]] == [
         (2, "desc-v2"),
     ]
@@ -492,11 +574,7 @@ def test_uc02_a_e02_returned_description_keeps_original_record_and_resubmitted_r
     assert history_items[1]["reviews"][-1]["note"] == "移除未證實報酬宣稱"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G01: review accepts compliance_approved on v1 even after newer source snapshot v2 exists",
-)
-def test_uc02_a_n01_gap_g01_newer_source_snapshot_during_review_invalidates_stale_decision(harness: CatalogHarness):
+def test_uc02_a_n01_g01_newer_source_snapshot_during_review_invalidates_stale_decision(harness: CatalogHarness):
     r1 = harness.ingest(_snapshot("model-a", source_version=1))
     _ensure(r1.status_code == 202, f"v1 intake failed: {r1.status_code}")
     v1 = r1.json()
@@ -520,28 +598,36 @@ def test_uc02_a_n01_gap_g01_newer_source_snapshot_during_review_invalidates_stal
     ), "original review reason_code must be preserved after stale decision rejection"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G02: approved listing lacks external sync status and is immediately customer-visible",
-)
-def test_uc02_a_n01_gap_g02_approval_and_external_sync_are_separated_from_customer_visibility(harness: CatalogHarness):
-    r1 = harness.ingest(_snapshot("model-a", source_version=1))
+def test_uc02_a_n01_g02_approval_and_external_sync_are_separated_from_customer_visibility(synced: CatalogHarness):
+    r1 = synced.ingest(_snapshot("model-a", source_version=1))
     _ensure(r1.status_code == 202, f"v1 intake failed: {r1.status_code}")
-    detail = harness.approve_through_http(r1.json(), ensure_mode=True)
-    pub = harness.list_public()
-    _ensure(pub.status_code == 200, f"public list failed: {pub.status_code}")
-    public_items = pub.json()["items"]
-    assert "external_sync_status" in detail and public_items == [], (
-        f"approved record lacks sync state and is immediately customer-visible "
-        f"(public_count={len(public_items)}, keys={sorted(detail)})"
-    )
+    detail = synced.approve_through_http(r1.json(), ensure_mode=True)
+    assert (detail["listing_state"], detail["external_sync_status"], detail["customer_visible"]) == ("approved", "pending", False)
+    assert synced.list_public().json()["items"] == []
+
+    # An unknown result is looked up again. It writes nothing and approves nothing twice.
+    before = synced.repository.snapshot()
+    unknown = synced.check_sync(detail)
+    assert unknown.status_code == 200
+    assert unknown.json()["sync_check"] == {"result": "unknown", "reason": "no_receipt"}
+    assert synced.repository.snapshot() == before
+    assert synced.list_public().json()["items"] == []
+
+    synced.sync.result = "accepted"
+    accepted = synced.check_sync(detail, key="sync-accepted-1")
+    assert accepted.status_code == 200, accepted.text
+    body = accepted.json()
+    assert (body["external_sync_status"], body["customer_visible"], body["version"]) == ("accepted", True, 5)
+    assert body["reviews"][-1]["evidence_ref"].startswith("synthetic://sync/")
+    # Both lookups asked about the one approval.
+    approval = next(row for row in body["reviews"] if row["action"] == "compliance_approved")
+    assert {call.sync_key for call in synced.sync.calls} == {approval["id"]}
+    assert [item["listing_version"] for item in synced.list_public().json()["items"]] == [1]
+    replay = synced.check_sync(detail, key="sync-accepted-1")
+    assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == body
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G03: review rejects effective_at; approval cannot record an effective time",
-)
-def test_uc02_a_n01_gap_g03_approval_records_effective_at(harness: CatalogHarness):
+def test_uc02_a_n01_g03_approval_records_effective_at(harness: CatalogHarness):
     r1 = harness.ingest(_snapshot("model-a", source_version=1))
     _ensure(r1.status_code == 202, f"v1 intake failed: {r1.status_code}")
     v1 = r1.json()
@@ -559,30 +645,28 @@ def test_uc02_a_n01_gap_g03_approval_records_effective_at(harness: CatalogHarnes
     )
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G14: intake rejects display_rights; no display rights evidence is recorded for review",
-)
-def test_uc02_a_n01_gap_g14_intake_records_display_rights_evidence(harness: CatalogHarness):
+def test_uc02_a_n01_g14_intake_records_display_rights_evidence(harness: CatalogHarness):
     payload = _snapshot("model-a", source_version=1)
-    payload["display_rights"] = {
-        "evidence_ref": "synthetic://display-rights/model-a-v1",
-        "source_ref": _source_ref("display_rights", "model-a"),
-    }
     resp = harness.ingest(payload)
     assert resp.status_code == 202 and "display_rights" in resp.json(), (
         f"display_rights not recorded: status={resp.status_code}, body={resp.json()}"
     )
+    assert resp.json()["display_rights"] == payload["display_rights"]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G04: intake checks only performance_snapshot.verified bool, not fee basis or trade evidence",
-)
-def test_uc02_a_e01_gap_g04_performance_intake_validates_fee_basis_and_trade_evidence(harness: CatalogHarness):
+def test_uc02_a_n01_g14_missing_display_rights_cannot_enter_review(harness: CatalogHarness):
+    payload = _snapshot("model-a", source_version=1)
+    del payload["display_rights"]
+    record = harness.ingest(payload).json()
+    assert (record["listing_state"], record["integrity_codes"]) == ("quarantined", ["missing_display_rights"])
+    assert record["allowed_actions"] == [] and "display_rights" not in record
+    refused = harness.review(record["id"], 1, PRODUCT, "product_verified")
+    assert (refused.status_code, refused.json()["code"]) == (409, "catalog_snapshot_quarantined")
+
+
+def test_uc02_a_e01_g04_performance_intake_validates_fee_basis_and_trade_evidence(harness: CatalogHarness):
     payload = _snapshot("model-a", source_version=1, verified=True)
-    _ensure("fee_basis" not in payload["performance_snapshot"], "unexpected fee_basis field")
-    _ensure("trade_evidence_ref" not in payload["performance_snapshot"], "unexpected trade_evidence_ref field")
+    del payload["performance_snapshot"]["fee_basis"], payload["performance_snapshot"]["trade_evidence_ref"]
     resp = harness.ingest(payload)
     _ensure(resp.status_code == 202, f"intake failed: {resp.status_code}")
     record = resp.json()
@@ -590,13 +674,50 @@ def test_uc02_a_e01_gap_g04_performance_intake_validates_fee_basis_and_trade_evi
         f"verified=True without fee basis or trade evidence entered {record['listing_state']} "
         f"with integrity_codes={record['integrity_codes']}"
     )
+    assert record["integrity_codes"] == ["missing_performance_fee_basis", "missing_performance_trade_evidence_ref"]
+    assert harness.review(record["id"], 1, PRODUCT, "product_verified").status_code == 409
+
+    # The source supplies the evidence as a new revision. The problem revision stays as received.
+    approved = harness.approve_through_http(harness.ingest(_snapshot("model-a", source_version=2)).json())
+    assert approved["listing_state"] == "approved"
+    harness.accept(approved)
+    assert harness.list_public().json()["items"][0]["performance_return_bps"] == 375
+    assert [(row["snapshot_version"], row["listing_state"]) for row in harness.history(record["id"]).json()["items"]] == [
+        (2, "approved"), (1, "quarantined"),
+    ]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G05: revised client description cannot be submitted without incrementing source snapshot_version",
-)
-def test_uc02_a_e02_gap_g05_returned_description_allows_draft_revision_without_rebuilding_source(harness: CatalogHarness):
+def _forget_evidence(harness: CatalogHarness, record_id: str) -> None:
+    """Turn a stored revision into one received before evidence was required."""
+    def edit(state):
+        snapshot = state.records[(TENANT_ID, record_id)].snapshot
+        del snapshot["display_rights"], snapshot["performance_snapshot"]["fee_basis"]
+    harness.repository.atomic(edit)
+
+
+def test_uc02_a_e01_g04_revision_stored_before_the_rule_cannot_move_forward(harness: CatalogHarness):
+    current = harness.ingest(_snapshot("model-a", source_version=1)).json()
+    _forget_evidence(harness, current["id"])
+    before = harness.repository.snapshot()
+    seen = harness.get_staff(current["id"]).json()
+    assert "product_verified" not in seen["allowed_actions"] and "request_changes" in seen["allowed_actions"]
+    refused = harness.review(current["id"], 1, PRODUCT, "product_verified")
+    assert (refused.status_code, refused.json()["code"]) == (409, "catalog_source_evidence_incomplete")
+    assert "display_rights, performance_fee_basis" in refused.json()["detail"]
+    assert harness.repository.snapshot() == before
+    # Returning it stays possible, so the case is not stuck.
+    assert harness.review(current["id"], 1, PRODUCT, "request_changes").status_code == 200
+
+
+def test_uc02_a_e01_unsupported_performance_of_an_older_listing_is_withheld_from_members(harness: CatalogHarness):
+    listed = harness.approve_through_http(harness.ingest(_snapshot("model-a", source_version=1)).json())
+    harness.accept(listed)
+    _forget_evidence(harness, listed["id"])
+    item, = harness.list_public().json()["items"]
+    assert (item["performance_verified"], item["performance_return_bps"]) == (False, None)
+
+
+def test_uc02_a_e02_g05_returned_description_allows_draft_revision_without_rebuilding_source(harness: CatalogHarness):
     r1 = harness.ingest(_snapshot("model-a", source_version=1, description_version="desc-v1"))
     _ensure(r1.status_code == 202, f"v1 intake failed: {r1.status_code}")
     v1 = r1.json()
@@ -605,13 +726,19 @@ def test_uc02_a_e02_gap_g05_returned_description_allows_draft_revision_without_r
     ret = harness.review(v1["id"], 2, RESEARCH, "request_changes", reason_code="copy_inaccurate")
     _ensure(ret.status_code == 200, f"request_changes failed: {ret.status_code}")
 
-    draft_resp = harness.ingest(
-        _snapshot("model-a", source_version=1, description_version="desc-v2", description_text="修正後說明"),
-    )
-    assert draft_resp.status_code in (200, 201, 202), (
-        f"unchanged source version description revision rejected: "
-        f"status={draft_resp.status_code}, code={draft_resp.json().get('code')}"
-    )
+    text = {"version": "desc-v2", "risk_disclosure_version": "risk-disclosure-v1", "text": "修正後說明"}
+    draft_resp = harness.revise_description(ret.json(), text)
+    assert draft_resp.status_code == 201, draft_resp.text
+    draft = draft_resp.json()
+    assert (draft["snapshot_version"], draft["description_revision"], draft["listing_state"]) == (1, 2, "pending_product")
+    assert (draft["pool_ref"], draft["source_refs"]) == (v1["pool_ref"], v1["source_refs"])
+    assert harness.get_staff(v1["id"]).json()["reviews"][-1]["reason_code"] == "copy_inaccurate"
+
+    approved = harness.approve_through_http(draft)
+    assert approved["published_record_id"] == draft["id"]
+    harness.accept(approved)
+    assert [(i["listing_version"], i["description_revision"], i["client_description"])
+            for i in harness.list_public().json()["items"]] == [(1, 2, "修正後說明")]
 
 
 # ------------------------------------------------------------------ UC-02-B
@@ -624,7 +751,7 @@ def test_uc02_b_n01_risk_change_preview_scopes_only_affected_model_and_approval_
     b_v1_in = harness.ingest(_snapshot("model-b", source_version=1, display_name="保守模型", risk_level="low"))
     assert a_v1_in.status_code == 202 and b_v1_in.status_code == 202
     a_v1 = harness.approve_through_http(a_v1_in.json())
-    b_v1 = harness.approve_through_http(b_v1_in.json())
+    b_v1 = harness.accept(harness.approve_through_http(b_v1_in.json()))
 
     svc_a, app_a, svc_b = uuid4(), uuid4(), uuid4()
     harness.links.set_links("model-a", (
@@ -635,6 +762,7 @@ def test_uc02_b_n01_risk_change_preview_scopes_only_affected_model_and_approval_
         ServiceLink(TENANT_ID, "model-b", "active_service", svc_b, 1),
     ))
 
+    harness.accept(a_v1)
     # Material risk update on model-a keeps v1 published while v2 is pending.
     a_v2_in = harness.ingest(
         _snapshot(
@@ -665,9 +793,10 @@ def test_uc02_b_n01_risk_change_preview_scopes_only_affected_model_and_approval_
 
     # Approving model-a v2 switches only model-a; model-b and v1 history stay intact.
     b_events_before = [e for e in snap_before_preview.outbox.values() if e.payload.get("portfolio_ref") == "model-b"]
-    a_v2_approved = harness.approve_through_http(a_v2)
+    a_v2_approved = harness.approve_through_http(a_v2, treat=True)
     assert a_v2_approved["listing_state"] == "approved"
 
+    harness.accept(a_v2_approved)
     after_pub = {item["portfolio_ref"]: (item["listing_version"], item["risk_level"]) for item in harness.list_public().json()["items"]}
     assert after_pub == {"model-a": (2, "high"), "model-b": (1, "low")}
     assert harness.get_staff(b_v1["id"]).json() == b_v1
@@ -700,6 +829,7 @@ def test_uc02_b_e01_copy_only_rename_updates_listing_without_creating_member_ree
     a_v2_approved = harness.approve_through_http(a_v2_in.json())
     assert a_v2_approved["listing_state"] == "approved"
 
+    harness.accept(a_v2_approved)
     pub_items = harness.list_public().json()["items"]
     assert [(i["listing_version"], i["portfolio_name"], i["description_version"]) for i in pub_items] == [
         (2, "平衡模型（更名）", "desc-v2"),
@@ -720,6 +850,7 @@ def test_uc02_b_e01_copy_only_rename_updates_listing_without_creating_member_ree
         "portfolio.catalog_product_verified",
         "portfolio.catalog_research_verified",
         "portfolio.catalog_approved",
+        "portfolio.catalog_sync_recorded",
     ]
     assert all("reeval" not in e.event_type and "resign" not in e.event_type for e in new_events)
 
@@ -772,11 +903,7 @@ def test_uc02_b_e02_risk_increase_can_be_paused_while_pending_preserving_prior_a
     ]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G06: approving a material risk change emits no member re-evaluation handoff event",
-)
-def test_uc02_b_n01_gap_g06_material_risk_change_approval_emits_affected_member_reevaluation_handoff(
+def test_uc02_b_n01_g06_material_risk_change_approval_emits_affected_member_reevaluation_handoff(
     harness: CatalogHarness,
 ):
     a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
@@ -795,21 +922,17 @@ def test_uc02_b_n01_gap_g06_material_risk_change_approval_emits_affected_member_
     _ensure(r2.status_code == 200, f"research_verified failed: {r2.status_code}")
 
     before_outbox = set(harness.repository.snapshot().outbox.keys())
-    c2 = harness.review(v2["id"], 3, COMPLIANCE, "compliance_approved")
-    _ensure(c2.status_code == 200, f"compliance_approved failed: {c2.status_code}")
+    c2 = harness.review(v2["id"], 3, COMPLIANCE, "compliance_approved", extra=harness.treatment(r2.json()))
+    _ensure(c2.status_code == 200, f"compliance_approved failed: {c2.status_code}: {c2.text}")
     after_snap = harness.repository.snapshot()
     new_events = [after_snap.outbox[k] for k in after_snap.outbox.keys() - before_outbox]
     assert any(
-        "reeval" in e.event_type or "suitability" in e.event_type or "affected_service_refs" in e.payload
+        e.event_type == "portfolio.catalog_reassessment_required" and e.payload["affected_service_refs"]
         for e in new_events
     ), f"material risk change approval only emitted {[(e.event_type, sorted(e.payload)) for e in new_events]}"
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G07: routine metric-only snapshot update still enters full pending_product review queue",
-)
-def test_uc02_b_n01_gap_g07_routine_snapshot_update_skips_full_reapproval_workflow(harness: CatalogHarness):
+def test_uc02_b_n01_g07_routine_snapshot_update_skips_full_reapproval_workflow(harness: CatalogHarness):
     a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate", description_version="desc-v1"))
     _ensure(a_v1_in.status_code == 202, f"v1 intake failed: {a_v1_in.status_code}")
     harness.approve_through_http(a_v1_in.json(), ensure_mode=True)
@@ -828,11 +951,7 @@ def test_uc02_b_n01_gap_g07_routine_snapshot_update_skips_full_reapproval_workfl
     )
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G08: backend catalog response omits change_classification for copy-only revision",
-)
-def test_uc02_b_e01_gap_g08_copy_only_revision_records_backend_change_classification(harness: CatalogHarness):
+def test_uc02_b_e01_g08_copy_only_revision_records_backend_change_classification(harness: CatalogHarness):
     a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, display_name="平衡模型", risk_level="moderate"))
     _ensure(a_v1_in.status_code == 202, f"v1 intake failed: {a_v1_in.status_code}")
     harness.approve_through_http(a_v1_in.json(), ensure_mode=True)
@@ -850,11 +969,7 @@ def test_uc02_b_e01_gap_g08_copy_only_revision_records_backend_change_classifica
     )
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G09: risk increase with active services can be approved without any treatment plan decision",
-)
-def test_uc02_b_e02_gap_g09_risk_increase_without_treatment_plan_blocks_approval(
+def test_uc02_b_e02_g09_risk_increase_without_treatment_plan_blocks_approval(
     harness: CatalogHarness,
 ):
     a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
@@ -943,7 +1058,7 @@ def test_uc02_c_n01_pause_model_a_keeps_model_b_live_and_conditional_resume_rest
     b_v1_in = harness.ingest(_snapshot("model-b", source_version=1, display_name="保守模型", risk_level="low"))
     assert a_v1_in.status_code == 202 and b_v1_in.status_code == 202
     a_v1 = harness.approve_through_http(a_v1_in.json())
-    b_v1 = harness.approve_through_http(b_v1_in.json())
+    b_v1 = harness.accept(harness.approve_through_http(b_v1_in.json()))
 
     svc_a, app_a, svc_b = uuid4(), uuid4(), uuid4()
     harness.links.set_links("model-a", (
@@ -989,8 +1104,8 @@ def test_uc02_c_n01_pause_model_a_keeps_model_b_live_and_conditional_resume_rest
     # Advance clock and record post-pause research clearance (keeps listing paused).
     harness.clock.advance(60)
     confirm_resp = harness.confirm_resume_risk(a_paused, actor=RESEARCH)
-    assert confirm_resp.status == 200
-    a_confirmed = confirm_resp.data
+    assert confirm_resp.status_code == 200
+    a_confirmed = confirm_resp.json()
     assert a_confirmed["version"] == 6
     assert a_confirmed["listing_state"] == "paused"
     snap_confirmed = harness.repository.snapshot()
@@ -1037,7 +1152,7 @@ def test_uc02_c_n01_pause_model_a_keeps_model_b_live_and_conditional_resume_rest
     assert summary["non_resumable_services"] == []
     assert summary["replay_stale_signals"] is False
 
-    assert {i["portfolio_ref"] for i in harness.list_public().json()["items"]} == {"model-a", "model-b"}
+    assert {i["portfolio_ref"] for i in harness.list_public().json()["items"]} == {"model-b"}
     assert harness.get_staff(b_v1["id"]).json() == b_v1
     snap_resumed = harness.repository.snapshot()
     assert [
@@ -1061,6 +1176,8 @@ def test_uc02_c_n01_pause_model_a_keeps_model_b_live_and_conditional_resume_rest
     assert replay_resp.headers["Idempotency-Replayed"] == "true"
     assert replay_resp.json() == resumed
     assert harness.repository.snapshot() == snap_resumed
+    harness.accept(resumed)
+    assert {i["portfolio_ref"] for i in harness.list_public().json()["items"]} == {"model-a", "model-b"}
 
 
 def test_uc02_c_e01_source_recovered_without_research_risk_clearance_stays_paused_until_authorized_clearance(
@@ -1100,8 +1217,7 @@ def test_uc02_c_e01_source_recovered_without_research_risk_clearance_stays_pause
     assert harness.list_public().json()["items"] == []
 
     # Non-research role cannot clear risk; denial is audited and state stays paused.
-    with pytest.raises(ForbiddenError):
-        harness.confirm_resume_risk(a_paused, actor=PRODUCT)
+    assert harness.confirm_resume_risk(a_paused, actor=PRODUCT).status_code == 403
     snap_after_denial = harness.repository.snapshot()
     assert (snap_after_denial.audit_events[-1].action, snap_after_denial.audit_events[-1].result) == (
         "catalog.confirm_resume_risk", "denied",
@@ -1135,8 +1251,8 @@ def test_uc02_c_e01_source_recovered_without_research_risk_clearance_stays_pause
 
     # Authorized research clearance followed by supervisor resume restores only model-a.
     confirm_resp = harness.confirm_resume_risk(a_paused, actor=RESEARCH)
-    assert confirm_resp.status == 200
-    a_confirmed = confirm_resp.data
+    assert confirm_resp.status_code == 200
+    a_confirmed = confirm_resp.json()
     assert a_confirmed["version"] == 6
     assert a_confirmed["listing_state"] == "paused"
     fresh_rd = harness.resume_readiness(a_confirmed, actor=SUPERVISOR)
@@ -1153,7 +1269,7 @@ def test_uc02_c_e01_source_recovered_without_research_risk_clearance_stays_pause
     assert final_resume.status_code == 200, final_resume.text
     assert final_resume.json()["version"] == 7
     assert final_resume.json()["listing_state"] == "approved"
-    assert [i["portfolio_ref"] for i in harness.list_public().json()["items"]] == ["model-a"]
+    assert harness.list_public().json()["items"] == []
     snap_final = harness.repository.snapshot()
     assert (snap_final.audit_events[-1].action, snap_final.audit_events[-1].result) == ("catalog.resume", "accepted")
     a_last_event = max(
@@ -1161,6 +1277,8 @@ def test_uc02_c_e01_source_recovered_without_research_risk_clearance_stays_pause
         key=lambda e: e.sequence_no,
     )
     assert a_last_event.event_type == "portfolio.catalog_resumed"
+    harness.accept(final_resume.json())
+    assert [i["portfolio_ref"] for i in harness.list_public().json()["items"]] == ["model-a"]
 
 
 def test_uc02_c_e02_services_ended_after_pause_leave_verified_set_and_cannot_be_resumed(
@@ -1188,7 +1306,7 @@ def test_uc02_c_e02_services_ended_after_pause_leave_verified_set_and_cannot_be_
     # All three services are verified as active when the model is paused.
     a_paused = harness.review(a_v1["id"], 4, SUPERVISOR, "pause", reason_code="source_outage").json()
     harness.clock.advance(60)
-    a_confirmed = harness.confirm_resume_risk(a_paused, actor=RESEARCH).data
+    a_confirmed = harness.confirm_resume_risk(a_paused, actor=RESEARCH).json()
     rd_at_pause = harness.resume_readiness(a_confirmed, actor=SUPERVISOR)
     assert rd_at_pause.status_code == 200
     impact_at_pause = rd_at_pause.json()["service_impact"]
@@ -1302,11 +1420,7 @@ def test_uc02_c_e02_services_ended_after_pause_leave_verified_set_and_cannot_be_
     assert harness.repository.snapshot() == snap_after
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G10: pause accepts no scope separation and service-impact omits pending_deliveries",
-)
-def test_uc02_c_n01_gap_g10_pause_separates_new_sub_and_existing_service_scope_and_projects_pending_deliveries(
+def test_uc02_c_n01_g10_pause_separates_new_sub_and_existing_service_scope_and_projects_pending_deliveries(
     harness: CatalogHarness,
 ):
     a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
@@ -1330,22 +1444,14 @@ def test_uc02_c_n01_gap_g10_pause_separates_new_sub_and_existing_service_scope_a
     )
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G11: confirm_resume_risk has no registered HTTP route",
-)
-def test_uc02_c_n01_gap_g11_confirm_resume_risk_has_registered_http_route():
+def test_uc02_c_n01_g11_confirm_resume_risk_has_registered_http_route():
     ops = [op for _, _, op in ROUTES]
     assert "confirm_resume_risk" in ops, (
         f"confirm_resume_risk has no HTTP route in ROUTES; registered operations={ops}"
     )
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G12: approving newer v2 republishes a paused model without resume scope or exclusions",
-)
-def test_uc02_c_e01_gap_g12_newer_approval_after_pause_requires_recorded_resume_scope_before_publication(
+def test_uc02_c_e01_g12_newer_approval_after_pause_requires_recorded_resume_scope_before_publication(
     harness: CatalogHarness,
 ):
     a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
@@ -1377,6 +1483,8 @@ def test_uc02_c_e01_gap_g12_newer_approval_after_pause_requires_recorded_resume_
     _ensure(c2.status_code in (200, 409), f"compliance_approved unexpected: {c2.status_code}: {c2.text}")
     v1_state = harness.get_staff(a_v1["id"]).json()["listing_state"]
     _ensure(v1_state == "paused", f"v1 left its pause: {v1_state}")
+    if c2.status_code == 200:
+        harness.accept(c2.json())
     public = harness.list_public()
     _ensure(public.status_code == 200, f"public list failed: {public.status_code}")
     public_versions = [row["listing_version"] for row in public.json()["items"]]
@@ -1390,11 +1498,70 @@ def test_uc02_c_e01_gap_g12_newer_approval_after_pause_requires_recorded_resume_
     )
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="G13: service-impact rejects contract_terminated link kind and returns status=unknown",
-)
-def test_uc02_c_e02_gap_g13_service_impact_projects_terminated_or_unsubscribed_as_non_resumable(
+def _payload(harness: CatalogHarness, event_type: str) -> dict[str, Any]:
+    """The latest payload of one event type, checked against the published event contract."""
+    payload = [e.payload for e in harness.repository.snapshot().outbox.values() if e.event_type == event_type][-1]
+    schema = json.loads((EVENT_SCHEMAS / f"{event_type}.v1.schema.json").read_text(encoding="utf-8"))
+    Draft202012Validator(schema["properties"]["payload"], format_checker=FormatChecker()).validate(payload)
+    return payload
+
+
+def test_uc02_c_n01_scheduled_reopening_tells_consumers_when_it_takes_effect(harness: CatalogHarness):
+    v1 = harness.approve_through_http(harness.ingest(_snapshot("model-a", source_version=1)).json(), ensure_mode=True)
+    paused = harness.review(v1["id"], 4, SUPERVISOR, "pause", reason_code="source_outage")
+    _ensure(paused.status_code == 200, f"pause failed: {paused.status_code}")
+    harness.clock.advance(60)
+    v2 = harness.ingest(_snapshot(
+        "model-a", source_version=2, source_occurred_at="2026-12-20T09:00:00Z",
+        risk_as_of="2026-12-20T08:00:00Z", perf_as_of="2026-12-20T08:00:00Z",
+    )).json()
+    for version, actor, action in ((1, PRODUCT, "product_verified"), (2, RESEARCH, "research_verified")):
+        _ensure(harness.review(v2["id"], version, actor, action).status_code == 200, f"{action} failed")
+    starts = harness.clock.now + timedelta(days=2)
+    approved = harness.review(
+        v2["id"], 3, COMPLIANCE, "compliance_approved", extra={"effective_at": starts.isoformat()},
+    )
+    _ensure(approved.status_code == 200, f"scheduled approval failed: {approved.text}")
+
+    harness.accept(approved.json())
+    # The model is still paused, so the event must not read as an immediate reopening.
+    assert harness.list_public().json()["items"] == []
+    stated = _payload(harness, "portfolio.catalog_approved")["effective_at"]
+    assert datetime.fromisoformat(stated.replace("Z", "+00:00")) == starts
+    assert _payload(harness, "portfolio.catalog_resumed")["effective_at"] == stated
+
+    harness.clock.advance(2 * 24 * 3600)
+    assert [row["listing_version"] for row in harness.list_public().json()["items"]] == [2]
+
+
+def test_uc02_c_n01_resuming_before_the_approved_start_keeps_that_start(harness: CatalogHarness):
+    v1 = harness.ingest(_snapshot("model-a", source_version=1)).json()
+    for version, actor, action in ((1, PRODUCT, "product_verified"), (2, RESEARCH, "research_verified")):
+        _ensure(harness.review(v1["id"], version, actor, action).status_code == 200, f"{action} failed")
+    starts = harness.clock.now + timedelta(days=2)
+    scheduled = harness.review(
+        v1["id"], 3, COMPLIANCE, "compliance_approved", extra={"effective_at": starts.isoformat()},
+    )
+    _ensure(scheduled.status_code == 200, f"scheduled approval failed: {scheduled.text}")
+    paused = harness.review(v1["id"], 4, SUPERVISOR, "pause", reason_code="source_outage")
+    _ensure(paused.status_code == 200, f"pause failed: {paused.status_code}")
+    harness.clock.advance(60)
+    confirmed = harness.confirm_resume_risk(paused.json())
+    _ensure(confirmed.status_code == 200, f"risk confirmation failed: {confirmed.text}")
+    record = confirmed.json()
+    readiness = harness.resume_readiness(record).json()
+    resumed = harness.resume(record, _resume_payload(
+        record, harness.clock, service_impact_sha256=readiness["service_impact"]["preview_sha256"],
+        resumed_service_refs=[],
+    ))
+    _ensure(resumed.status_code == 200, f"resume failed: {resumed.text}")
+
+    stated = _payload(harness, "portfolio.catalog_resumed")["effective_at"]
+    assert datetime.fromisoformat(stated.replace("Z", "+00:00")) == starts
+    assert harness.list_public().json()["items"] == []
+
+
+def test_uc02_c_e02_g13_service_impact_projects_terminated_or_unsubscribed_as_non_resumable(
     harness: CatalogHarness,
 ):
     a_v1_in = harness.ingest(_snapshot("model-a", source_version=1, risk_level="moderate"))
@@ -1515,7 +1682,7 @@ def test_negative_unauthorized_stale_version_and_idempotent_replay_across_catalo
     assert harness.repository.snapshot() == snap_b2
 
     harness.clock.advance(60)
-    a_confirmed = harness.confirm_resume_risk(a_paused, actor=RESEARCH).data
+    a_confirmed = harness.confirm_resume_risk(a_paused, actor=RESEARCH).json()
     rd_a = harness.resume_readiness(a_confirmed, actor=SUPERVISOR)
     assert rd_a.status_code == 200
     snap_a6 = harness.repository.snapshot()
@@ -1572,3 +1739,174 @@ def test_negative_unauthorized_stale_version_and_idempotent_replay_across_catalo
     assert resume_mismatch.status_code == 409
     assert resume_mismatch.json()["code"] == "idempotency_payload_mismatch"
     assert harness.repository.snapshot() == snap_a7
+
+
+@pytest.mark.parametrize("existing", ["keep_paused", "resume_verified"])
+def test_uc02_c_resume_then_copy_preserves_the_explicit_scope(harness, existing):
+    h = harness
+    service = uuid4()
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", service, 1),))
+    live = h.approve_through_http(h.ingest(_snapshot()).json())
+    paused = h.review(live["id"], live["version"], SUPERVISOR, "pause", extra={"pause_scope": {
+        "new_subscriptions": "pause", "existing_services": "manual_review", "follow_up_owner": "合成主管",
+    }}).json()
+    h.clock.advance()
+    confirmed = h.confirm_resume_risk(paused).json()
+    digest = h.resume_readiness(confirmed).json()["service_impact"]["preview_sha256"]
+    verified = existing == "resume_verified"
+    refs = [str(service)] if verified else []
+    response = h.resume(confirmed, _resume_payload(
+        confirmed, h.clock, service_impact_sha256=digest, existing_services=existing, resumed_service_refs=refs,
+    ))
+    assert response.status_code == 200, response.text
+    current = response.json()
+    limits = [current["service_restriction"]]
+    for version in ("copy-2", "copy-3"):
+        draft = h.revise_description(current, {
+            "version": version, "text": "合成修訂 " + version, "risk_disclosure_version": current["risk_disclosure_version"],
+        })
+        assert draft.status_code == 201
+        current = h.approve_through_http(draft.json())
+        limits.append(h.get_staff(current["id"]).json()["service_restriction"])
+    expected = ("keep_active", None) if verified else ("manual_review", "合成主管")
+    assert [(r["existing_services"], r["follow_up_owner"]) for r in limits] == [expected] * 3
+    assert all(r["new_subscriptions"] == "open" for r in limits)
+    resumed, = [e.payload for e in h.repository.snapshot().outbox.values() if e.event_type == "portfolio.catalog_resumed"]
+    assert resumed["resumed_service_refs"] == refs and resumed["resume_scope"]["existing_services"] == existing
+
+
+def test_uc02_b_only_effective_plans_change_inherited_scope(harness):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    h.approve_through_http(h.ingest(_snapshot()).json())
+    second = h.approve_through_http(h.ingest(_snapshot(source_version=2, risk_level="high")).json(), treat=True)
+    assert second["service_restriction"]["existing_services"] == "manual_review"
+    h.clock.advance()
+    third = h.ingest(_snapshot(source_version=3, risk_level="low")).json()
+    h.review(third["id"], 1, PRODUCT, "product_verified")
+    pending = h.review(third["id"], 2, RESEARCH, "research_verified").json()
+    starts = h.clock.now + timedelta(minutes=5)
+    scheduled = h.review(third["id"], 3, COMPLIANCE, "compliance_approved", extra={
+        **h.treatment(pending, existing_services="stop_new_advice"), "effective_at": starts.isoformat(),
+    })
+    assert scheduled.status_code == 200, scheduled.text
+    assert scheduled.json()["service_restriction"] == second["service_restriction"]
+    h.clock.advance(300)
+    current = h.get_staff(third["id"]).json()
+    assert current["service_restriction"]["existing_services"] == "stop_new_advice"
+    copy = h.revise_description(current, {
+        "version": "copy-4", "text": "合成說明修訂", "risk_disclosure_version": current["risk_disclosure_version"],
+    }).json()
+    final = h.approve_through_http(copy)
+    assert final["service_restriction"]["existing_services"] == "stop_new_advice"
+    assert len([e for e in h.repository.snapshot().outbox.values()
+                if e.event_type == "portfolio.catalog_reassessment_required"]) == 2
+
+
+def _ready_for_compliance(h: CatalogHarness, draft):
+    for actor, action in ((PRODUCT, "product_verified"), (RESEARCH, "research_verified")):
+        response = h.review(draft["id"], draft["version"], actor, action)
+        assert response.status_code == 200, response.text
+        draft = response.json()
+    return draft
+
+
+@pytest.mark.parametrize("scenario", ["plan-copy", "plan-source", "resume-copy"])
+@pytest.mark.parametrize("offset", [None, -1, 0, 60], ids=["immediate", "early", "same", "later"])
+def test_scheduled_successor_respects_the_previous_decision(harness, scenario, offset):
+    h = harness
+    service = uuid4()
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", service, 1),))
+    first = h.accept(h.approve_through_http(h.ingest(_snapshot()).json()))
+    reopening = scenario == "resume-copy"
+    if reopening:
+        first = h.review(first["id"], first["version"], SUPERVISOR, "pause", extra={"pause_scope": {
+            "new_subscriptions": "pause", "existing_services": "stop_new_advice", "follow_up_owner": "合成主管",
+            "contract_basis_ref": "synthetic://basis", "notification_plan_ref": "synthetic://notice",
+        }}).json()
+        assert first["listing_state"] == "paused"
+    h.clock.advance()
+    risk = "moderate" if reopening else "high"
+    pending = _ready_for_compliance(h, h.ingest(_snapshot(source_version=2, risk_level=risk)).json())
+    if reopening:
+        event = "portfolio.catalog_resumed"
+        decision = {
+            "service_impact_sha256": h.preview_impact(pending, actor=COMPLIANCE).json()["preview_sha256"],
+            "resume_scope": {"new_subscriptions": "resume", "existing_services": "resume_verified",
+                             "replay_stale_signals": False},
+            "resumed_service_refs": [str(service)],
+        }
+    else:
+        event = "portfolio.catalog_reassessment_required"
+        decision = h.treatment(pending, existing_services="stop_new_advice")
+    start = h.clock.now + timedelta(minutes=10)
+    scheduled = h.review(pending["id"], pending["version"], COMPLIANCE, "compliance_approved",
+                         extra={**decision, "effective_at": start.isoformat().replace("+00:00", "Z")})
+    assert scheduled.status_code == 200, scheduled.text
+    second = h.accept(scheduled.json())
+    payload = _payload(h, event)
+    assert datetime.fromisoformat(payload["effective_at"]) == start
+
+    h.clock.advance()
+    if scenario == "plan-source":
+        draft = h.ingest(_snapshot(source_version=3, risk_level=risk)).json()
+    else:
+        draft = h.revise_description(second, {
+            "version": "copy-v2-fix", "text": "合成修字", "risk_disclosure_version": second["risk_disclosure_version"],
+        }).json()
+    successor = _ready_for_compliance(h, draft)
+    assert successor["change_classification"] == "description_correction"
+    assert successor["baseline"]["record_id"] == second["id"]
+    before = h.repository.snapshot()
+    extra = {} if offset is None else {
+        "effective_at": (start + timedelta(seconds=offset)).isoformat().replace("+00:00", "Z"),
+    }
+    result = h.review(successor["id"], successor["version"], COMPLIANCE, "compliance_approved", extra=extra)
+    if offset is None or offset < 0:
+        assert (result.status_code, result.json().get("code")) == (409, "catalog_effective_at_before_scheduled")
+        assert h.repository.snapshot() == before
+        return
+
+    assert result.status_code == 200, result.text
+    approved = h.accept(result.json())
+    assert approved["service_restriction"] == first["service_restriction"]
+    assert approved.get("published_record_id") == (None if reopening else first["id"])
+    assert [item["id"] for item in h.list_public().json()["items"]] == ([] if reopening else [first["id"]])
+    for elapsed in (0, 120):
+        h.clock.now = start + timedelta(seconds=elapsed)
+        expected = second if elapsed < offset else approved
+        current = h.get_staff(approved["id"]).json()
+        assert current["published_record_id"] == expected["id"]
+        visible, = h.list_public().json()["items"]
+        assert (visible["id"], visible["risk_level"]) == (expected["id"], risk)
+        limits = current["service_restriction"]
+        assert limits["new_subscriptions"] == "open" and limits["follow_up_owner"] is None
+        assert limits["existing_services"] == ("keep_active" if reopening else "stop_new_advice")
+    assert [e.payload for e in h.repository.snapshot().outbox.values() if e.event_type in {
+        "portfolio.catalog_resumed", "portfolio.catalog_reassessment_required",
+    }] == [payload]
+
+
+def test_uc02_a_quarantine_after_a_prelisting_pause_also_blocks_copy_approval(harness):
+    """A pause can precede the first approval. A draft cannot mask a late supplier receipt."""
+    h = harness
+    candidate = h.ingest(_snapshot(source_version=2)).json()
+    paused = h.review(candidate["id"], 1, SUPERVISOR, "pause").json()
+    h.clock.advance()
+    late = h.ingest(_snapshot(source_version=1)).json()
+    assert late["integrity_codes"] == ["source_version_stale"]
+    draft = h.revise_description(paused, {
+        "version": "copy", "text": "合成修字", "risk_disclosure_version": candidate["risk_disclosure_version"],
+    }).json()
+    assert h.review(draft["id"], 1, PRODUCT, "product_verified").status_code == 200
+    assert h.review(draft["id"], 2, RESEARCH, "research_verified").status_code == 200
+    recovery = next(c for c in h.resume_readiness(paused).json()["conditions"] if c["condition"] == "source_recovery")
+    assert recovery["reason"] == "latest_source_quarantined"
+    before = h.repository.snapshot()
+    refused = h.review(draft["id"], 3, COMPLIANCE, "compliance_approved")
+    assert (refused.status_code, refused.json().get("code")) == (409, "catalog_snapshot_quarantined")
+    assert h.repository.snapshot() == before
+    repaired = h.ingest(_snapshot(source_version=3, description_version="description-v2")).json()
+    assert repaired["listing_state"] == "pending_product"
+    assert h.review(draft["id"], 3, COMPLIANCE, "compliance_approved").json()["code"] == "catalog_source_changed"
+    assert h.approve_through_http(repaired)["snapshot_version"] == 3

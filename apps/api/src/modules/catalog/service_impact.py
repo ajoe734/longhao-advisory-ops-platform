@@ -27,7 +27,9 @@ class ServiceImpactRequest:
 class ServiceLink:
     tenant_id: str
     portfolio_ref: str
-    kind: Literal["active_service", "pending_signature"]
+    kind: Literal[
+        "active_service", "pending_signature", "pending_delivery", "contract_terminated", "member_unsubscribed",
+    ]
     reference: UUID
     version: int
 
@@ -47,9 +49,13 @@ class ServiceLinkPort(Protocol):
         """Reauthorize tenant, actor, roles, scopes, purpose and model on every read.
 
         Raise ForbiddenError on denial. Return None for missing evidence. Complete
-        covers both kinds within this scope, including an authoritative empty set.
+        covers every kind within this scope, including an authoritative empty set.
         """
         ...
+
+
+_ENDED = frozenset({"contract_terminated", "member_unsubscribed"})
+_KINDS = _ENDED | {"active_service", "pending_signature", "pending_delivery"}
 
 
 def _valid_version(value: int) -> bool:
@@ -89,7 +95,7 @@ def _invalid_reason(
             not isinstance(link, ServiceLink)
             or link.tenant_id != request.context.tenant_id
             or link.portfolio_ref != request.portfolio_ref
-            or link.kind not in ("active_service", "pending_signature")
+            or link.kind not in _KINDS
             or not isinstance(link.reference, UUID)
             or not link.reference.int
             or not _valid_version(link.version)
@@ -97,7 +103,9 @@ def _invalid_reason(
         ):
             return "unverified"
         seen.add((link.kind, link.reference))
-    return None
+    # One service cannot be running and ended at the same time, nor ended for two reasons.
+    states = [link.reference for link in snapshot.links if link.kind == "active_service" or link.kind in _ENDED]
+    return None if len(set(states)) == len(states) else "unverified"
 
 
 def project_service_impact(
@@ -116,17 +124,24 @@ def project_service_impact(
     if snapshot is None or reason:
         return {
             **data, "status": "unknown", "reason": reason, "association_snapshot": None,
-            "active_services": None, "pending_applications": None, "preview_sha256": None,
+            "active_services": None, "pending_applications": None, "pending_deliveries": None,
+            "non_resumable_services": None, "preview_sha256": None,
         }
 
-    services, applications = [], []
+    services, applications, deliveries, ended = [], [], [], []
+    groups = {"active_service": services, "pending_signature": applications, "pending_delivery": deliveries}
     for link in sorted(snapshot.links, key=lambda row: row.reference):
-        items = services if link.kind == "active_service" else applications
-        items.append({"id": str(link.reference), "version": link.version})
+        item = {"id": str(link.reference), "version": link.version}
+        if link.kind in _ENDED:
+            ended.append({**item, "reason": link.kind})
+        else:
+            groups[link.kind].append(item)
     if services:
         decisions.append("existing_service_handling")
     if applications:
         decisions.append("pending_application_handling")
+    if deliveries:
+        decisions.append("pending_delivery_handling")
     data.update({
         "status": "known", "reason": None,
         "association_snapshot": {
@@ -135,6 +150,9 @@ def project_service_impact(
         },
         "active_services": {"items": services, "count": len(services)},
         "pending_applications": {"items": applications, "count": len(applications)},
+        "pending_deliveries": {"items": deliveries, "count": len(deliveries)},
+        # Ended contracts stay visible so that a resume cannot bring them back.
+        "non_resumable_services": {"items": ended, "count": len(ended)},
     })
     # A comparison key only. It never substitutes for a fresh authorized read.
     data["preview_sha256"] = canonical_hash({
