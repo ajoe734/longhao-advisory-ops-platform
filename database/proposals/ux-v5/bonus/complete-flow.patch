@@ -20080,10 +20080,10 @@ index 6c55c1ef651461a5f960420070c277c5cb677d38..7e234886a50efb554c553b4ca16a9f1e
    const before = form();
 diff --git a/tests/modules/commissions/ux5-rounding-guard.test.mjs b/tests/modules/commissions/ux5-rounding-guard.test.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003b0df22c6
+index 0000000000000000000000000000000000000000..b6a320f5076a521b16f3843d940a58729e1b112f
 --- /dev/null
 +++ b/tests/modules/commissions/ux5-rounding-guard.test.mjs
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,322 @@
 +import assert from "node:assert/strict";
 +import { createRequire } from "node:module";
 +import { before, test } from "node:test";
@@ -20217,6 +20217,7 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +        company_retained: money("0"), rule_trace_codes: flagged ? [marker] : [] }] };
 +  }
 +  await request(preview, "試算 A", "previews").respond(side("left", true), 201);
++  await until(() => notice.test(panel.textContent));
 +  assert.match(panel.textContent, notice);
 +  for (const code of [marker, assumption]) assert.ok(panel.textContent.includes(code));
 +  const compare = request(preview, "執行 A/B 並排試算", "previews");
@@ -20224,11 +20225,13 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +  await compare.respond({ preview_id: "a-b", live_payable: false, basis_sha256, snapshot: { ...period, rows: [row] },
 +    a: side("left", false), b: side("right", true), delta: money("28.15"),
 +    split_delta: { marketing_award: money("8.45"), sales_award: money("19.7"), company_retained: money("0") } }, 201);
++  await until(() => panel.querySelectorAll("thead th").length === 3);
 +  const [, a, b] = panel.querySelectorAll("thead th");
 +  assert.doesNotMatch(a.textContent, notice);
 +  assert.match(b.textContent, notice);
 +  assert.ok(b.textContent.includes(assumption) && panel.querySelector("tbody").textContent.includes(marker));
 +  await request(preview, "試算 A", "previews").respond(side("left", false), 201);
++  await until(() => panel.textContent.includes("56.3") && !notice.test(panel.textContent));
 +  assert.doesNotMatch(panel.textContent, notice);
 +});
 +
@@ -20248,6 +20251,7 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +  const rejection = await send(record, "reject");
 +  assert.notEqual(approval.init.headers["Idempotency-Key"], rejection.init.headers["Idempotency-Key"]);
 +  await rejection.respond({ ...record, version: 4, state: "rejected", allowed_actions: [] });
++  await until(() => run.textContent.includes("批次已退回"));
 +  assert.match(run.textContent, /批次已退回/);
 +  assert.equal(decision(), null);
 +  assert.equal(payout(), "");
@@ -20262,6 +20266,7 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +  const revised = { ...record, version: 4 };
 +  await request(run, "重新查詢批次", "runs/first", "GET").respond(revised);
 +  assert.equal(decision(), null);
++  await until(() => button(run,"開始核定"));
 +  const late = await send(revised, "approve");
 +  const other = { ...record, id: "other", exception_count: 0 };
 +  await open(other);
@@ -20282,6 +20287,7 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +    await open(record);
 +    await (await send(record, action)).respond(error, error.status);
 +    assert.equal(decision(), null);
++    await until(() => run.querySelector('[role="alert"]'));
 +    assert.ok(run.querySelector('[role="alert"]'));
 +    assert.doesNotMatch(run.textContent, /未獲核准|財務確認/);
 +    assert.equal(payout(), "");
@@ -20294,17 +20300,20 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +  const fields = ["trial", "2026-01-01", "2026-02-01", "2026-01-31T23:59"];
 +  fields.forEach((value, i) => fill(create.querySelectorAll("input[required]")[i], value));
 +  await request(create, "建立批次（202 受理，非完成）", "runs").respond(problem, 422);
++  await until(() => run.textContent.includes("policy_not_approved"));
 +  assert.match(run.textContent, /失敗.*policy_not_approved/);
 +  assert.equal(decision(), null);
 +  const lookup = form("查詢結算批次");
 +  fill(lookup.querySelector("input"), "wrong");
 +  await request(lookup, "查詢批次", "runs/wrong", "GET").respond(record);
++  await until(() => run.textContent.includes("無法核對"));
 +  assert.match(run.textContent, /無法核對/);
 +  assert.equal(button(run, "開始核定"), undefined);
 +  for (const change of [{ id: "wrong" }, { version: 3 }, { state: "calculated" }]) {
 +    await open(record);
 +    const command = await send(record, "approve");
 +    await command.respond({ ...record, state: "approved", version: 4, ...change });
++    await until(() => run.textContent.includes("核定結果無法核對"));
 +    assert.match(run.textContent, /核定結果無法核對/);
 +    assert.equal(decision(), null);
 +    assert.equal(payout(), "");
@@ -20323,15 +20332,18 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +    ] };
 +  fill(panel.querySelector(".m12-inline-query input"),original.id);
 +  await request(panel,"查詢","payout-batches/batch","GET").respond(original);
++  await until(() => button(panel,"查原發放"));
 +  assert.ok(create.querySelector("button").disabled);
 +  create.querySelector("button").click();
 +  const lookup = request(panel,"查原發放","payout-batches/batch/status-lookup");
 +  assert.deepEqual(JSON.parse(lookup.init.body),{external_batch_ref:"original"});
 +  await lookup.respond({status:503,code:"timeout"},503);
 +  assert.ok(create.querySelector("button").disabled);
++  await until(() => panel.textContent.includes("勿重付"));
 +  const retry = request(panel,"查原發放","payout-batches/batch/status-lookup");
 +  await retry.respond({...original,version:5,state:"acknowledged",allowed_actions:[],
 +    lines:original.lines.map((line,i)=>({...line,result:i?"rejected":"paid"}))});
++  await until(() => panel.textContent.includes("rejected"));
 +  assert.match(panel.textContent,/rejected/);
 +  button(panel,"重編拒付列（更正薪酬對映後重新送核）").click();
 +  const inputs = create.querySelectorAll("input");
@@ -20341,6 +20353,7 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +  const next = request(create,"建立批次（202 受理）","payout-batches");
 +  assert.deepEqual(JSON.parse(next.init.body),{approved_run_ids:["two"],payout_period:"2026-12",payroll_mapping_version:"corrected"});
 +  await next.respond({...original,id:"new",version:1,lines:[],state:"prepared",allowed_actions:[]},202);
++  await until(() => panel.textContent.includes("組裝中"));
 +  assert.match(panel.textContent,/組裝中/);
 +});
 +
@@ -20351,6 +20364,7 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +    policy_sha256:"e".repeat(64),unresolved_parameters:["base_pool_rate"],allowed_actions:["approve_commission_policy"]};
 +  fill(query.querySelector("input"),policy.id);
 +  await request(query,"查詢政策","policies/draft","GET").respond(policy);
++  await until(() => button(query.closest("section"),"開始核定"));
 +  button(query.closest("section"),"開始核定").click();
 +  await until(()=>form("核准或拒絕政策"));
 +  const decision = form("核准或拒絕政策");
@@ -20362,6 +20376,7 @@ index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003
 +  assert.deepEqual(JSON.parse(command.init.body),{policy_sha256:policy.policy_sha256,reason_code:"missing",
 +    decision:"request_changes",gaps:["費率"]});
 +  await command.respond({...policy,state:"returned",decision_gaps:["費率"],version:3,allowed_actions:[]});
++  await until(() => query.closest("section").textContent.includes("returned"));
 +  assert.match(query.closest("section").textContent,/returned/);
 +});
 +
