@@ -507,3 +507,65 @@ def test_lists_page_and_filter_without_leaking_other_input(desk):
     for bad in ({"limit": "0"}, {"tenant_id": str(uuid4())}, {"cursor": "nope"}):
         reply = desk.client.get("/api/v1/finance/payables", params=bad, headers={"Authorization": PERSONAS_BY_KEY[CHECKER].authorization})
         assert reply.status_code == 422, bad
+
+
+def annual_budget(desk):
+    return ok(desk.post("budgets", {"cost_center": "research", "expense_category": "data", "period_start": "2026-01-01",
+                                    "period_end": "2026-12-31", "currency": "TWD", "amount": "1500.00",
+                                    "reason_code": "annual", "evidence_asset_id": desk.proof()}), 201)
+
+
+@pytest.mark.parametrize("path", ["budgets", "assets", "deposits", "cost-allocations"])
+def test_approval_replay_after_the_preparer_changes(desk, dual_role, monkeypatch, path):
+    # A separate operator prepares the change (or the first allocation).
+    persona = PERSONAS_BY_KEY[CHECKER]
+    monkeypatch.setitem(desk.runtime.base_authenticator._principals, persona.authorization,
+                        replace(persona.principal(), roles=frozenset({"finance_operator", "finance_checker"})))
+    if path == "cost-allocations":
+        pending = ok(desk.post(path, {"payable_id": desk.approved()["payable_id"], **desk.method("1")}, CHECKER), 201)
+    else:
+        if path == "budgets":
+            row = annual_budget(desk)
+            change = {"change": "adjust", "amount": "2000.00"}
+        else:
+            fields = {"useful_life_months": None} if path == "assets" else {"maturity_date": "2027-01-01"}
+            row = ok(desk.post(path, {"custodian_id": str(uuid4()), "name": "合成資產", **fields,
+                                      "payable_id": desk.approved()["payable_id"], "reason_code": "register",
+                                      "evidence_asset_id": desk.proof()}), 201)
+            change = ({"change": "transfer", "custodian_id": str(uuid4())} if path == "assets"
+                      else {"change": "return", "amount": "100.00"})
+        approved = ok(desk.decide(path, row))
+        pending = ok(desk.step(path, approved, "changes", {**change, "reason_code": "update",
+                                                           "evidence_asset_id": desk.proof()}, CHECKER))
+    body = {"decision": "approve", "reason_code": "verified"}
+    if path == "deposits":
+        body["external_proof_id"] = desk.proof()
+    key = str(uuid4())
+    def approve(token):
+        return desk.step(path, pending, "approval", body, MAKER, key=token)
+
+    result = ok(approve(key))
+    if path == "cost-allocations":
+        ok(desk.step(path, result, "revision", desk.method("2"), MAKER))
+    before = desk.snapshot()
+    audits = len(desk.runtime.store.audits())
+    replay = approve(key)
+    assert ok(replay)["version"] == result["version"] and replay.headers["idempotency-replayed"] == "true"
+    assert desk.snapshot() == before and len(desk.runtime.store.audits()) == audits
+    refused(approve(str(uuid4())), 403, "SPENDING_SELF_APPROVAL")
+    assert desk.last_outcome() == "denied"
+
+
+def test_resubmission_rechecks_budget_after_another_commitment(desk):
+    ok(desk.decide("budgets", annual_budget(desk)))
+    payable = desk.approved()
+    desk.answers(payable, PaymentResult(status="not_executed"))
+    batch = desk.release(payable)
+    assert batch["items"][0]["status"] == "not_executed"
+    desk.approved("600.00")
+    assert desk.get("budgets")["items"][0]["position"]["over_budget"]
+    desk.answers(payable, PAID)
+    before = desk.snapshot()
+    body = {"payable_id": payable["payable_id"], "reason_code": "confirmed", "evidence_asset_id": desk.proof()}
+    refused(desk.step("payment-batches", batch, "resubmission", body), 409, "PAYMENT_OVER_BUDGET")
+    assert desk.snapshot() == before and len(desk.rail.submissions) == 1

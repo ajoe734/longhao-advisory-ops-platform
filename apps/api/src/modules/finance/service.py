@@ -167,9 +167,14 @@ class Spending:
                           correlation_id=correlation_id or uuid4())
         try:
             authorize(actor, roles)
-            if not creates:
-                self._separate(name, self.read(actor, kind, uid), actor)
-            result = self._run(command, actor)
+            try:
+                result = self._run(command, actor)
+            except PlatformError as conflict:
+                # The store checks receipts before versions. Only a stale new command
+                # misses _handle's separation check and tenant-local existence check.
+                if not creates and conflict.code == "STALE_AGGREGATE_VERSION":
+                    self._separate(name, self.read(actor, kind, uid), actor)
+                raise
         except PlatformError as exc:
             if exc.status == 403:
                 self.bus.store.record_denial(command, actor, exc.code)
@@ -180,7 +185,7 @@ class Spending:
             self._exchange(actor, uid, name, body, command.correlation_id)
             view = self.read(actor, kind, uid)
             return replace(result, version=view["version"], response=view)
-        if result.replayed:
+        if result.replayed or kind == BUDGET:
             return result
         return replace(result, response=self.read(actor, kind, uid))
 
@@ -229,7 +234,12 @@ class Spending:
             after = self._allocation(state, body, actor)
         else:
             after = self._register(kind, name.partition("_")[0], state, body, actor)
-        return self._saved(kind, command, before, after, name)
+        saved = self._saved(kind, command, before, after, name)
+        if kind == BUDGET:
+            # Keep the original position in the receipt even as commitments change.
+            response = self._view(kind, command.aggregate_id, command.expected_version + 1, after, self._spending(actor.tenant_id))
+            return replace(saved, response=response)
+        return saved
 
     @staticmethod
     def _saved(kind: str, command: Command, before: dict, after: dict, action: str) -> HandlerResult:
@@ -379,6 +389,7 @@ class Spending:
         if blocked or self.journal.sending(actor.tenant_id, item["payable_id"]):
             refuse("PAYMENT_RESEND_BLOCKED", blocked or "submitted")
         self._recheck(actor.tenant_id, item)
+        self._within_budget(actor.tenant_id, [item["payable_id"]])
         item["checks"].append(self._check(actor, "resend", "submitted", body.reason_code,
                                           self._proof(actor.tenant_id, body.evidence_asset_id)))
         item.update(status="submitted", attempts=item["attempts"] + 1)
