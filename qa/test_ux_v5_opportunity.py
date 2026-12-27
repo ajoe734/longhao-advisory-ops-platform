@@ -666,10 +666,14 @@ def test_h1_paid_without_extension(s, contract, monkeypatch, automatic):
 
 
 def test_h1_no_offer_reminder_after_payment(s, monkeypatch):
-    member, signal, invoice = paid_s05_setup(s, monkeypatch)
+    member = enrol(s, monkeypatch, "standard")
+    original, rights = originals(s, member)
+    feed(s, monkeypatch)
+    invoice = renewal_invoice(s, member, original)
     payment_result(s, payment_intent(s, member, invoice), "paid")
+    at(s, ends_at(rights) - timedelta(days=20))
     m10(s).sweep_worklists(s.world.tenant_id)
-    assert not [w for w in work_items(s, signal.customer_id) if w["action_type"] == "renewal_offer" and w["state"] == "open"]
+    assert not [w for w in work_items(s, member["customer_id"]) if w["action_type"] == "renewal_offer"]
 
 
 @pytest.mark.parametrize("kind", ["cancellation", "dissatisfaction"])

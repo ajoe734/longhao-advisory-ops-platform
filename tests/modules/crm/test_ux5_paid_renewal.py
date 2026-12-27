@@ -37,7 +37,11 @@ def test_paid_extension_retires_only_the_previous_period(harness, monkeypatch):
     facts = crm.source_inputs.renewal(tenant, cid, first.id, h.now)
     assert facts.successor_contract_id == cid and facts.payment_id == paid["payment_id"]
     _advance_clock(monkeypatch, h, period.starts_at)
+    pending = crm.source_inputs.renewal(tenant, cid, first.id, h.now)
+    assert pending.offer_blocker(h.now) == "paid_pending_activation"
     h.world.tick()
+    activated = crm.source_inputs.renewal(tenant, cid, first.id, h.now)
+    assert activated.offer_blocker(h.now) == "already_renewed"
     assert offers() == ["completed"]
     second = next(e for e in h.m02_state().entitlements.values() if e.contract_service_id == period.id)
     next_term = crm.source_inputs.renewal(tenant, cid, second.id, h.now)

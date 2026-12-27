@@ -1202,3 +1202,19 @@ def test_f_finance_hold_prevents_reconfirmation_after_complaint(desk):
     desk.feed.renewals[signal.current_contract_id] = RenewalFacts(signal.service_ends_at, "manual", "unknown", new_id())
     assert desk.case(opportunity)["allowed_actions"] == ["close_failed"]
     desk.refused("payment_result_unknown", opportunity, "record_outcome", outcome="contacted", next_step="確認")
+
+
+def test_h1_payment_hold_recovers_on_the_original_signal_and_open_case(desk):
+    signal, opportunity = desk.opened("S05")
+    contract = signal.current_contract_id
+    paid = replace(desk.feed.renewals[contract], payment="settled", payment_id=new_id())
+    desk.feed.renewals[contract] = paid
+    row = again(desk, signal)
+    assert row["reason"] == "paid_pending_activation" and row["waiting"]
+    assert desk.case(opportunity)["outreach_exclusion"] == "paid_pending_activation"
+    desk.now = paid.ends_at
+    desk.feed.renewals[contract] = replace(paid, successor_contract_id=contract)
+    resolved, = desk.generate("S05")
+    assert (resolved["signal_id"], resolved["reason"], resolved["waiting"]) == (row["signal_id"], "already_renewed", False)
+    assert desk.case(opportunity)["outreach_exclusion"] == "already_renewed"
+    assert len(desk.state.opportunities) == 1 and not desk.generate("S05")
