@@ -15,7 +15,7 @@ from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import wire_time
 
 from .sources import (
-    HANDOFF_ROLES, ORIGINAL_SIGNER, READ_ROLES, REVIEW_ROLES, WRITE_ROLES, Observation, Original, RecoverySources,
+    HANDOFF_ROLES, LOOKUP_ONLY, ORIGINAL_SIGNER, READ_ROLES, REVIEW_ROLES, WRITE_ROLES, Observation, Original, RecoverySources,
 )
 
 
@@ -77,6 +77,10 @@ class RecoveryWorkbench:
             raise PlatformError(403, "RECOVERY_ACCESS_DENIED", "查詢期間職權已變更，請重新載入。")
         return access
 
+    @staticmethod
+    def _history_only(original: Original) -> bool:
+        return original.kind in LOOKUP_ONLY and not original.prior_anomaly
+
     def _original(
         self, principal: Principal, kind: str, original_id: str, now: datetime,
     ) -> tuple[Original, str | None]:
@@ -84,7 +88,7 @@ class RecoveryWorkbench:
         rows = self.sources.read(principal, kind, now, original_id, access=access)
         # The domain read itself can span revocation. A replay skips the handler.
         self._authorize(principal, kind, previous=access)
-        if not rows:
+        if not rows or (self._history_only(rows[0]) and not self._investigation(principal, rows[0]).timeline):
             raise PlatformError(404, "RECOVERY_ORIGINAL_NOT_FOUND", "找不到可查詢的原業務物件。")
         return rows[0], self._action_role(rows[0], principal, access)
 
@@ -132,7 +136,8 @@ class RecoveryWorkbench:
         for source_kind in (kind,) if kind else READ_ROLES:
             for source in self.sources.read(principal, source_kind, now, access=access):
                 info = self._investigation(principal, source)
-                if source.state in {"succeeded", "closed"} and not source.prior_anomaly and not info.timeline:
+                if not info.timeline and (self._history_only(source) or (
+                        source.state in {"succeeded", "closed"} and not source.prior_anomaly)):
                     continue
                 role = self._action_role(source, principal, access)
                 reviewer = self._action_role(source, principal, access, REVIEW_ROLES)
@@ -233,6 +238,8 @@ class RecoveryWorkbench:
             current, current_role = self._action_target(principal, kind, str(command.aggregate_id), self._clock())
             if current_role != role:
                 raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
+            if kind in LOOKUP_ONLY and current != original:
+                raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
             if kind == "signature" and (current.related_id != original.related_id
                                         or current.owner_actor_id != original.owner_actor_id
                                         or current.key_fingerprint != original.key_fingerprint):
@@ -295,6 +302,8 @@ class RecoveryWorkbench:
     @staticmethod
     def _plans(original: Original, info: Investigation) -> list[str]:
         """Plans whose prerequisite is met by the latest look at this exact original."""
+        if original.kind in LOOKUP_ONLY:
+            return []
         found, plans = info.last_lookup, []
         if (found and not found["unavailable"] and found["state"] in ("succeeded", "failed")
                 and info.lookup_revision == original.revision):
@@ -329,6 +338,8 @@ class RecoveryWorkbench:
         # The owning domain must show the result. Neither a lookup nor an approval finishes a case.
         confirmed = finished or (original.state == "failed" and plan is not None and plan["approval"] is not None)
         involved = {info.lookup_actor, (info.plan or {}).get("proposed_by")}
+        if original.kind in LOOKUP_ONLY:
+            involved.update(entry["actor_id"] for entry in info.timeline if entry["action"] in {"query_original", "handoff"})
         if reviewer and confirmed and info.timeline and actor not in involved:
             actions.append("close")
         return actions

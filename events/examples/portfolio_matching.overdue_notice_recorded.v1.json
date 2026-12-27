@@ -1,0 +1,29 @@
+{
+  "event_id": "db64425d-946b-540d-8bc1-c7e7d4e2d280",
+  "event_type": "portfolio_matching.overdue_notice_recorded",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M03",
+  "aggregate_type": "portfolio_matching",
+  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "portfolio_matching.overdue_notice_recorded:synthetic-1",
+  "classification": "customer_confidential",
+  "payload_sha256": "9b687d80f48eba7f5b660f8c75ab3e8009684c1d62fbef1121db1faf7b2595ee",
+  "payload": {
+    "notice_id": "db9cb3df-272c-5757-9774-164c747c28a7",
+    "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+    "evaluation_version": 1,
+    "profile_valid_until": "2026-11-22T00:00:00Z",
+    "state": "queued",
+    "continuing_services_known": false,
+    "continuing_service_count": 0,
+    "template_version": "synthetic_template_version",
+    "policy_status": "TBD"
+  }
+}

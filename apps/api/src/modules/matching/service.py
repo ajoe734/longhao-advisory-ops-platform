@@ -12,6 +12,13 @@ from modules.kyc_suitability.domain import (
 from modules.kyc_suitability.repository import Repository
 
 from .domain import MatchingInputs
+from .overdue_notice import (
+    OVERDUE_POLICY_STATUS,
+    OVERDUE_SUSPENDED_SCOPE,
+    OVERDUE_TEMPLATE_VERSION,
+    OverdueNotice,
+    emit_overdue_notice_event,
+)
 from .rules import RISK_ORDER, RULE_VERSION, Decision, evaluate
 from .service_impact import (
     ContractImpactRequest, ContractLinkPort, compare_portfolios, contract_in_force, project_contract_impact, valid_version,
@@ -100,6 +107,7 @@ class Workspace:
     receipts: dict[tuple[str, str, str], tuple[tuple, dict]] = field(default_factory=dict)
     activity: list[tuple[int, str, str, datetime]] = field(default_factory=list)
     judgements: list[Judgement] = field(default_factory=list)
+    overdue_notices: list[OverdueNotice] = field(default_factory=list)
 
     def source_failed(self, run: Run) -> bool:
         """A reviewer established that this result came from missing data, so it is not a valid evaluation."""
@@ -495,15 +503,23 @@ class MatchingService:
                     continue
                 now = self.clock()
                 live = evaluate(inputs, now)
-                if current and current.runs and current.runs[-1].decision == live:
+                needs_notice = self._is_overdue(live, now) and not (
+                    current and any(row.profile_valid_until == live.profile_valid_until for row in current.overdue_notices)
+                )
+                if current and current.runs and current.runs[-1].decision == live and not needs_notice:
                     continue
+                continuing = self._read_continuing_services(subject) if needs_notice else None
 
                 def update(state):
                     observed = self._read_source(subject)
                     now = self.clock()
+                    fresh_live = evaluate(observed, now)
                     workspace = state.matching_workspaces.setdefault(subject, Workspace())
-                    if self._update(subject[0], workspace, evaluate(observed, now), now):
+                    changed = self._update(subject[0], workspace, fresh_live, now)
+                    if changed:
                         self._record(state, subject, workspace, "worker", _SYSTEM_ACTOR_ID, "refresh", new_id(), now)
+                    if needs_notice and self._is_overdue(fresh_live, now) and fresh_live.profile_valid_until == live.profile_valid_until:
+                        self._queue_overdue_notice(state, subject, workspace, fresh_live, now, continuing)
 
                 store.atomic(update)
             except PlatformError as exc:
@@ -629,6 +645,69 @@ class MatchingService:
         if handoff_id is not None:
             workspace.closed_handoffs[handoff_id] = self._read_subscribed(tenant_id, handoff_id)
             workspace.pending_handoff = None
+
+    def overdue_notices(self, subject, *, member=False):
+        self._check_display(subject[0])
+        if member:
+            self._read_source(subject)
+        else:
+            self._inputs(subject)
+        workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
+        items = list(reversed(workspace.overdue_notices[-50:])) if workspace is not None else []
+        if member:
+            return {"notices": [row.to_member_api() for row in items]}
+        return {"customer_id": subject[1], "notices": [row.to_staff_api() for row in items]}
+
+    @staticmethod
+    def _is_overdue(decision: Decision, now: datetime) -> bool:
+        return (
+            decision.reason == "profile_expired_or_incomplete"
+            and decision.profile_valid_until is not None
+            and decision.profile_valid_until <= now
+        )
+
+    def _read_continuing_services(self, subject):
+        read = getattr(self.sources, "continuing_services", None)
+        if read is None:
+            return None
+        try:
+            result = read(*subject)
+        except _SOURCE_UNAVAILABLE_ERRORS:
+            return None
+        if result is None:
+            return None
+        services, contract_ids = result
+        return tuple(sorted(set(services))), tuple(sorted(set(contract_ids)))
+
+    def _queue_overdue_notice(self, state, subject, workspace, decision, now, continuing) -> None:
+        if any(row.profile_valid_until == decision.profile_valid_until for row in workspace.overdue_notices):
+            return
+        if not workspace.runs:
+            return
+        notice = OverdueNotice(
+            notice_id=new_id(),
+            evaluation_version=workspace.runs[-1].version,
+            profile_valid_until=decision.profile_valid_until,
+            suspended_scope=OVERDUE_SUSPENDED_SCOPE,
+            continuing_services=continuing[0] if continuing is not None else (),
+            continuing_contract_ids=continuing[1] if continuing is not None else (),
+            continuing_services_known=continuing is not None,
+            template_version=OVERDUE_TEMPLATE_VERSION,
+            policy_status=OVERDUE_POLICY_STATUS,
+            state="queued",
+            idempotency_key=f"overdue_notice:{subject[1]}:{wire_time(decision.profile_valid_until)}",
+            attempts=0,
+            provider_receipt_ref=None,
+            last_error_code=None,
+            created_at=now,
+            sent_at=None,
+            updated_at=now,
+        )
+        workspace.overdue_notices.append(notice)
+        emit_overdue_notice_event(
+            state, self.catalog, subject[0], subject[1], workspace, notice,
+            actor_id=_SYSTEM_ACTOR_ID, correlation_id=new_id(), now=now,
+        )
 
     def _update(self, tenant_id, workspace, decision, now, *, renew=False) -> bool:
         if workspace.runs and workspace.runs[-1].decision == decision and not renew:

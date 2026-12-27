@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 244,
+  "module_case_count": 245,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6417,6 +6417,29 @@
       "required_evidence": [
         "合成 TestClient、OpenAPI 回應驗證與負向權限查核",
         "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-M03-018",
+      "requirement_id": "UX5-MATCH",
+      "module": "M03",
+      "title": "資料逾期重評通知與仍有效服務範圍",
+      "given": "客戶已有生效契約且投資屬性資料超過有效期",
+      "when": "背景重評偵測逾期並排入通知，再執行發送、未知恢復與重讀",
+      "expected": "暫停新匹配推薦但保留仍有效服務清單；政策與範本標 TBD；同期限不重送；未知結果先查收據不盲目重送；越權與跨租戶遭拒",
+      "operation_ids": [
+        "list_portfolio_matching_overdue_notices",
+        "list_member_portfolio_matching_overdue_notices"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 TestClient、OpenAPI 回應驗證與負向權限查核",
+        "未知結果恢復與跨期限重發回歸測試"
       ]
     },
     {

@@ -22,7 +22,7 @@ from longhao_platform.types import Principal, utc_now
 from . import privacy, security_incident, vendor
 from .cases import recorded
 from .drill_ports import DrillAccess, DrillSource
-from .privacy_ports import Original, Receipt as PrivacyReceipt, ScopeItem
+from .privacy_ports import Original, Receipt as PrivacyReceipt, ScopeItem, SyntheticExpiredContract
 from .security_incident_ports import Evidence, Impact, Notice, Receipt as IncidentReceipt
 from .synthetic_drill import SyntheticDrills
 from .vendor_ports import ExitReceipt, Terms, VendorScope
@@ -88,7 +88,10 @@ class Duties:
 class SyntheticGovernance:
     """The incident, privacy and vendor source ports, plus their receipts."""
 
-    def __init__(self, store: InMemoryAtomicStore) -> None:
+    def __init__(self, store: InMemoryAtomicStore, *, contract_until: datetime | None = None) -> None:
+        if contract_until is not None and contract_until.utcoffset() is None:
+            raise ValueError("synthetic retention requires an aware deadline")
+        self.contract_until = contract_until
         self.store = store
         self.opened = utc_now()
         self._issued: dict[tuple, Any] = {}
@@ -184,12 +187,41 @@ class SyntheticGovernance:
 
     # ---- UC-21-E
     def requests(self, tenant_id: UUID) -> tuple[UUID, ...]:
-        return tuple(self._requests) if tenant_id == TENANT else ()
+        if tenant_id != TENANT:
+            return ()
+        followup = self._expired_contract()
+        return tuple(self._requests) + ((followup.request_id,) if followup else ())
+
+    def _expired_contract(self) -> Original | None:
+        # OPS-02 TBD. Preserve the answered request. Re-evaluate only the exact retained version.
+        until = self.contract_until
+        if until is None or utc_now() < until:
+            return None
+        parent = _id("privacy", "delete")
+        state = self._state(privacy.AGGREGATE, parent)
+        if state.get("status") != "responded":
+            return None
+        original = self.read(TENANT, parent)
+        item = next(row for row in original.scope if row.category == "contract")
+        prior = state["plans"][state["processed_revision"] - 1]["material"]["items"]
+        if (item.retention != "retain" or not item.allowed
+                or privacy._decision("delete", item) not in prior):
+            return None
+        uid = _id(parent, item.version_id, item.policy_version, until.isoformat())
+        expired = SyntheticExpiredContract(
+            item.category, item.purpose, item.version_id, True, "clear", POLICY,
+            _id(uid, "expiry"), item.copy_ids, until,
+        )
+        return replace(original, request_id=uid, received_at=until, scope=(expired,),
+                       scope_evidence=_id(parent, uid), reply_sha256=_sha(uid, "preview"))
 
     def read(self, tenant_id: UUID, uid: UUID) -> Original | None:
         kind = self._requests.get(uid)
-        if tenant_id != TENANT or kind is None:
+        if tenant_id != TENANT:
             return None
+        if kind is None:
+            followup = self._expired_contract()
+            return followup if followup and uid == followup.request_id else None
 
         def item(category: str, purpose: str = "service", retention: str = "clear", copies: int = 0) -> ScopeItem:
             return ScopeItem(category, purpose, _id(uid, category), True, retention, POLICY, _id(uid, category, "basis"),
@@ -224,7 +256,7 @@ class SyntheticGovernance:
         if row["kind"] == "secure_reply":
             first = sum(item["kind"] == "secure_reply" for item in operations) == 1
             status = "sent" if not row["observations"] else (
-                "returned" if first and self._requests[uid] == "access" else "delivered")
+                "returned" if first and self._requests.get(uid) == "access" else "delivered")
         return self._once(("privacy", operation, status), lambda: PrivacyReceipt(
             TENANT, uid, operation, status, _id(operation, status), utc_now(),
             _id(operation, "version") if row["kind"] == "append_version" else None))
@@ -294,7 +326,7 @@ def synthetic_ports(store: InMemoryAtomicStore, world: SyntheticWorld, *,
     return GovernancePorts(
         incident_access=Duties(INCIDENT_DUTIES, source.knows_incident), incident_evidence=source,
         incident_receipts=source.incident_receipts,
-        privacy_access=Duties(PRIVACY_DUTIES, lambda uid: uid in source._requests), privacy_originals=source,
+        privacy_access=Duties(PRIVACY_DUTIES, lambda uid: uid in source.requests(TENANT)), privacy_originals=source,
         privacy_receipts=source.privacy_receipts,
         vendor_access=Duties(VENDOR_DUTIES, lambda uid: uid in source._vendors), vendor_scopes=source,
         vendor_assessments=source, vendor_receipts=source.vendor_receipts,

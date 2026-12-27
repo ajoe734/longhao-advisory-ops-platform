@@ -100,6 +100,8 @@ export interface Customer360 {
   customer: Customer;
   sources: SourceSlice[];
   identity_review?: { pending: boolean; case_ids: string[] };
+  /** Only whether the responsible unit is handling something. The reason is never sent. */
+  specialist_handling?: boolean;
 }
 
 export type LegendFlowRegistrationState = "unsubmitted" | "sync_failed" | "attachment_unreadable" | "data_inconsistent" | "validated";

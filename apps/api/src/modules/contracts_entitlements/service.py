@@ -10,6 +10,7 @@ from modules.compliance.gate import (
 )
 
 from .domain import (
+    CONDITION_SUSPENSION,
     AcceptanceDecision,
     AmendmentRecord,
     ApplicationSnapshot,
@@ -32,6 +33,7 @@ from .domain import (
     PreconditionRequiredError,
     SignatureSession,
     StaleVersionError,
+    SuitabilityStatus,
     ValidationError,
     canonical_hash,
     new_id,
@@ -490,7 +492,7 @@ class ContractsEntitlementsService:
                 "customer_signature_id": application.customer_signature_id,
                 "kyc_status": kyc.decision if kyc and kyc.decision in {"approved", "rejected", "refresh_required"} else "pending",
                 "kyc_submission_id": kyc.submission_id if kyc else None,
-                "suitability_status": suitability.state if suitability else "pending",
+                "suitability_status": suitability.acceptance_status() if suitability else "pending",
                 "suitability_assessment_id": suitability.assessment_id if suitability else None,
                 "business_clearance": "pending" if clearance is None else
                                       "expired" if clearance.expires_at and clearance.expires_at <= now else clearance.decision,
@@ -601,8 +603,8 @@ class ContractsEntitlementsService:
             if kyc.submission_id != str(body["kyc_submission_id"]):
                 raise StaleVersionError("a newer KYC submission supersedes this reference", code="stale_assessment")
             suitability = self.suitability.current(context.tenant_id, application_id)
-            if suitability is None or suitability.state not in {"suitable", "conditional"}:
-                raise ValidationError("suitability assessment is not satisfied", code="gate_not_satisfied")
+            if suitability is None or not suitability.ready_for_acceptance():
+                raise ValidationError(self._suitability_refusal(suitability, application), code="gate_not_satisfied")
             if suitability.assessment_id != str(body["suitability_assessment_id"]):
                 raise StaleVersionError("a newer suitability assessment supersedes this reference", code="stale_assessment")
             clearance = self.clearance.current(context.tenant_id, application_id)
@@ -1144,7 +1146,8 @@ class ContractsEntitlementsService:
                 raise ValidationError(
                     "evaluation_at must not precede the company acceptance", field_name="evaluation_at", code="effective_before_acceptance",
                 )
-            gates_ok = self._gates_satisfied(context.tenant_id, contract.application_id, now)
+            gates_ok = self._application_gates_satisfied(context.tenant_id, contract.application_id, now)
+            suitability = self.suitability.current(context.tenant_id, contract.application_id)
             services = [row for (tenant, _), row in state.contract_services.items() if tenant == context.tenant_id and row.contract_id == contract_id]
             touched_ids: list[str] = []
             snapshots: list[dict[str, Any]] = []
@@ -1157,7 +1160,10 @@ class ContractsEntitlementsService:
                 entitlement_id = state.entitlement_by_service_feature.get((context.tenant_id, service_row.id, service_row.service_code))
                 entitlement = state.entitlements[(context.tenant_id, entitlement_id)]
                 payment_ref = self.payment_ref(state, contract, service_row)
-                target = self._compute_target(entitlement, service_row, now, "terminated" if contract.termination_due(now) else contract.status, payment_ref, gates_ok)
+                target = self._compute_target(
+                    entitlement, service_row, now, "terminated" if contract.termination_due(now) else contract.status,
+                    payment_ref, gates_ok and suitability is not None and suitability.allows(service_row.service_code),
+                )
                 capability = capability_for_service_code(service_row.service_code)
                 approved, approval = True, None
                 if capability is not None:
@@ -1173,6 +1179,10 @@ class ContractsEntitlementsService:
                     overall = word
                 if target != entitlement.status:
                     entitlement.status = target
+                    if target == "suspended":
+                        entitlement.restriction_codes = sorted({*entitlement.restriction_codes, CONDITION_SUSPENSION})
+                    else:
+                        entitlement.restriction_codes = [code for code in entitlement.restriction_codes if code != CONDITION_SUSPENSION]
                     entitlement.version += 1
                     entitlement.updated_at = now
                     if target == "active":
@@ -1252,6 +1262,8 @@ class ContractsEntitlementsService:
         reason_code = str(body["reason_code"])
         if not 1 <= len(reason_code) <= 80:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
+        if reason_code == CONDITION_SUSPENSION:
+            raise ValidationError("reason_code is reserved for automatic suspensions", field_name="reason_code")
         evidence_ref = require_uuid(body["evidence_ref"], "evidence_ref")
         if not self.evidence.exists(context.tenant_id, evidence_ref):
             raise ValidationError("suspension evidence does not exist", code="evidence_not_found", field_name="evidence_ref")
@@ -1262,7 +1274,7 @@ class ContractsEntitlementsService:
         def mutate(state: StoreState) -> _Outcome:
             entitlement = self._stored_entitlement(state, context.tenant_id, entitlement_id)
             self._cas(entitlement.version, expected_version)
-            if entitlement.status == "suspended":
+            if entitlement.status == "suspended" and reason_code in entitlement.restriction_codes:
                 return _Outcome(entitlement.to_api(self._entitlement_actions(entitlement, context)), 200, "entitlement", entitlement.id, entitlement.version)
             if entitlement.status in {"expired", "revoked"}:
                 raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
@@ -1446,13 +1458,34 @@ class ContractsEntitlementsService:
             return starts_at + timedelta(days=30)
         return starts_at + timedelta(days=1)
 
+    @staticmethod
+    def _suitability_refusal(suitability: SuitabilityStatus | None, application: ApplicationSnapshot) -> str:
+        """Name the services behind the refusal. Unassessed or due services are not reported as denied."""
+        def sold(codes) -> str:
+            return ", ".join(
+                row["service_code"] for row in application.service_selections
+                if row["service_code"].strip().lower() in (codes or ())
+            )
+
+        parts = [] if suitability is None else [
+            f"{reason}: {names}" for reason, names in (
+                ("not suitable", sold(suitability.denied_services)),
+                ("not assessed", sold(suitability.unassessed_services)),
+                ("reassessment due", sold(suitability.reassessment_due_services)),
+            ) if names
+        ]
+        return "suitability assessment is not satisfied" + (f" ({'; '.join(parts)})" if parts else "")
+
     def _gates_satisfied(self, tenant_id: str, application_id: str, now: datetime) -> bool:
-        """Re-read KYC/suitability/AML live; a cached event projection is never trusted here."""
+        """Whether the whole application may be served: no service it sells is denied."""
+        suitability = self.suitability.current(tenant_id, application_id)
+        return (suitability is not None and suitability.state in {"suitable", "conditional"}
+                and self._application_gates_satisfied(tenant_id, application_id, now))
+
+    def _application_gates_satisfied(self, tenant_id: str, application_id: str, now: datetime) -> bool:
+        """Re-read KYC/AML live; a cached event projection is never trusted here. Suitability is per service."""
         kyc = self.kyc.current(tenant_id, application_id)
         if kyc is None or kyc.decision != "approved":
-            return False
-        suitability = self.suitability.current(tenant_id, application_id)
-        if suitability is None or suitability.state not in {"suitable", "conditional"}:
             return False
         clearance = self.clearance.current(tenant_id, application_id)
         if clearance is None or clearance.decision != "approved":
@@ -1467,7 +1500,7 @@ class ContractsEntitlementsService:
     ) -> str:
         if entitlement.status == "revoked":
             return "revoked"
-        if entitlement.status == "suspended":
+        if entitlement.held:
             return "suspended"
         if contract_status == "terminated":
             return "revoked"

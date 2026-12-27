@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { assessment } from "./ux5-policy-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -99,6 +100,36 @@ const first = version(1, "approved");
 const pending = version(2, "submitted");
 const returned = version(2, "returned");
 const decide = ["decide_compliance_policy"];
+
+test("S18.3 F2 待生效版缺來源或任一影響，即使舊清單為空也只可另立新版", async t => {
+  const waiting = { ...version(1, "pending_effective"), decision: first.decision };
+  const view = (number, row) => ({
+    ...board(number, [row], ["propose_compliance_policy", "activate_compliance_policy", "supplement_compliance_policy"]),
+    owned_documents: ["contract"], open_items: [],
+  });
+  const ui = await mount(t, view(3, waiting));
+  const activate = "查核前置並標為合成生效";
+  assert.match(ui.find("details").textContent, /缺少變更來源，請另立新版/);
+  assert.equal(ui.button(activate), undefined);
+  assert.ok(ui.button("建立制度版本並送審"));
+  await ui.reload(view(4, { ...waiting, ...assessment, impacts: assessment.impacts.slice(1) }));
+  assert.match(ui.find("details").textContent, /六類影響尚未逐項確認，請另立新版/);
+  assert.equal(ui.button(activate), undefined);
+  await ui.reload(view(5, { ...waiting, ...assessment }));
+  assert.ok(ui.button(activate));
+});
+
+test("S18.3 F2 核定須補過渡，明示不適用仍可核定留存理由", async t => {
+  const ui = await mount(t, board(4, [first, { ...pending, ...assessment }], decide));
+  const options = () => [...ui.find('[name="decision"]').options].map(item => item.value);
+  assert.deepEqual(options(), ["return"]);
+  assert.match(ui.find("details").textContent, /缺少過渡安排，請退回補正/);
+  await ui.reload(board(5, [first, { ...pending, ...assessment,
+    transition: { existing_contracts: "舊約沿用原版", in_flight_cases: "依送件時版本" } }], decide));
+  assert.deepEqual(options(), ["return", "approve"]);
+  await ui.reload(board(6, [first, { ...pending, applies: false, change_source: assessment.change_source }], decide));
+  assert.deepEqual(options(), ["return", "approve"]);
+});
 
 function summaryRows(summary) {
   const rows = [...summary.querySelectorAll(":scope > span")].map(row => row.textContent);

@@ -3,13 +3,16 @@
 The React App sends its real requests to the composed application. The named
 actions only stand in for LegendFlow, the object store and the member's website.
 """
+from dataclasses import replace
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/modules/customer_identity_application"))
 
-from test_ux5_profile_subflow_behavior import ADAPTER, INGRESS, Desk, _asset, missing  # noqa: E402
+from modules.customer_identity_application.domain import MergeStatement  # noqa: E402
+from test_ux5_profile_subflow_behavior import ADAPTER, INGRESS, Desk, _asset, auth, missing, post_callback, settle_aml_case  # noqa: E402
 
 
 class Website(Desk):
@@ -54,11 +57,54 @@ class Website(Desk):
         """What the website would hand over after the customer completed the identity check."""
         return _asset(self.client, self.sites[name].customer, "合成本人驗證", f"合成本人驗證 {name}")
 
+    def sign_up_proof(self, name):
+        """The stored proof the account was created with. It is all M01 had when it saw the shared phone."""
+        self.world.register_asset("合成註冊驗證", asset_id=self.sites[name].proof, content="合成註冊驗證")
+        return self.sites[name].proof
+
+    def legacy_mixed_case(self, name):
+        """Seed the invalid historical shape only. All recovery goes through the mounted routes."""
+        site = self.sites[name]
+        [case_id] = self.receipt(site.rid)["duplicate_review_case_ids"]
+        asset = self.evidence(name)["asset_id"]
+        state = self.repo.snapshot()
+        case = state.merge_cases[self.tenant, case_id]
+        case.evidence_asset_ids.append(asset)
+        case.statements.append(MergeStatement("proposal", case.proposer_id, "舊提案", None,
+                                              [site.proof, asset], datetime.now(timezone.utc)))
+        case.version += 1
+        self.repo.replace_for_test(state)
+        return {"id": case_id, "asset": asset, "proof": site.proof}
+
+    def link_account(self, target, source, actor="cms-operator"):
+        response = self.send(actor, f"/customers/{self.sites[target].customer}/identity-links",
+                             {"provider": "legendflow", "verified_proof_ref": self.sites[source].proof}, version=1)
+        return {"status": response.status_code, "code": response.json().get("code")}
+
+    def holds(self, actor, *roles):
+        """One person with the given roles, for example both the proposing and the reviewing one."""
+        issuer, marker = self.runtime.base_authenticator, auth(actor)["Authorization"]
+        person = replace(issuer._principals[marker], roles=frozenset(roles))
+        issuer._principals = {**issuer._principals, marker: person}
+        return {}
+
     def member(self):
         member = self.onboard("member-a")
         self.sites["member"] = site = self.signup(subject="synthetic:member-a")
         assert site.customer == member["customer_id"]
         return member
+
+    def screening(self, member):
+        """An application that waits for the screening provider."""
+        return self.onboard(member, stop_after="screening")
+
+    def screened(self, screening, result):
+        """The provider's signed callback, on the published route."""
+        post_callback(self.seeder, screening, result)
+        return {}
+
+    def released(self, application):
+        return settle_aml_case(self, application, "approve")
 
     def application(self, name):
         return self.apply(self.sites[name].customer).json()

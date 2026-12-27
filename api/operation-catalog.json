@@ -4536,6 +4536,38 @@
     "emits": null
   },
   {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/portfolio-matching/overdue-notices",
+    "operation_id": "list_portfolio_matching_overdue_notices",
+    "request": null,
+    "response": "PortfolioMatchingOverdueNotices",
+    "summary": "讀取客戶資料逾期重評通知與仍有效服務範圍",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/member/portfolio-matching/overdue-notices",
+    "operation_id": "list_member_portfolio_matching_overdue_notices",
+    "request": null,
+    "response": "MemberPortfolioMatchingOverdueNotices",
+    "summary": "本人讀取資料逾期通知與仍有效服務範圍",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
     "module": "M14",
     "method": "get",
     "path": "/finance/payments/{payment_id}/trace",

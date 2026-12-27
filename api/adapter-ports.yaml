@@ -200,7 +200,7 @@ ports:
     staging_evidence: [exact_draft_hash, verified_channel_binding, approval_scope, accepted_not_delivered, timeout_query_first]
   portfolio_matching_inputs:
     owner: M03
-    operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics, get_portfolio_matching_clarification, record_portfolio_matching_judgement, get_portfolio_matching_contract_impact, get_customer_available_services]
+    operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics, get_portfolio_matching_clarification, record_portfolio_matching_judgement, get_portfolio_matching_contract_impact, get_customer_available_services, list_portfolio_matching_overdue_notices, list_member_portfolio_matching_overdue_notices]
     authoritative_inputs: [tenant_customer_assessment_version, authorized_normalized_profile, effective_model_listing_version, fixed_approved_offer_version]
     authentication: tenant_customer_purpose_bound_reference
     display_gate: model_signal_subscription.customer_display
@@ -219,3 +219,11 @@ ports:
     authentication: enabled_human_in_tenant_with_effective_finance_role
     synthetic_only: true
     invariant: 僅讀同戶同一快照，來源失聯回 503。查詢與已提交收據的重播不讀來源。
+  portfolio_matching_overdue_notice:
+    owner: M03
+    operations: [list_portfolio_matching_overdue_notices, list_member_portfolio_matching_overdue_notices]
+    output_event: portfolio_matching.overdue_notice_recorded
+    provider_selection: pending_channel_configuration
+    policy_approval: TBD
+    readiness: implemented_mock_verified
+    staging_evidence: [idempotent_deadline_notice, unknown_outcome_lookup_before_resend, recovered_profile_supersedes_unsent, continuing_services_unknown_marked]
