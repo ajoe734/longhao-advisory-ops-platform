@@ -138,16 +138,21 @@ class RecoverySources:
                         or event.event_type not in {"publication.created", "publication.withdrawn", "publication.corrected"}):
                     continue
                 published = event.status == "published"
-                if not published and (event.status not in {"retry", "dead_letter"}
-                                      or event.last_error_code not in {"publisher_unknown", "local_bus_timeout"}):
+                if not published and event.status not in {"retry", "dead_letter", "leased"}:
                     continue
+                # A later rejection describes only that attempt. Keep it available
+                # to an existing investigation without opening a new one.
+                ambiguous = event.last_error_code in {"publisher_unknown", "local_bus_timeout"}
                 # OutboxPublisher increments attempts only on failure.
                 revision = event.attempt_count + 1 + int(published)
-                status = "published" if published else event.last_error_code
+                status = event.status
+                if status in {"retry", "dead_letter"} and (ambiguous or event.last_error_code == "publisher_not_accepted"):
+                    status = event.last_error_code
                 yield Original(kind, uid, revision, event.aggregate_id, "publication",
                                uid if published else None, _fingerprint(uid), event.correlation_id,
                                f"{event.event_type}:{status}", "succeeded" if published else "unknown",
-                               event.occurred_at, event.emitted_at, None, revision, revision)
+                               event.occurred_at, event.emitted_at, None, revision, revision,
+                               prior_anomaly=ambiguous and event.status in {"retry", "dead_letter"})
             return
 
         for (owner, jid), job in state.jobs.items():
@@ -161,7 +166,8 @@ class RecoverySources:
             if not request or request.tenant_id != tenant or request.id != uid:
                 continue
             sent = job.status == "completed" and request.status == "sent" and safe_ref(request.provider_reference)
-            if not sent and (job.status not in {"retry", "manual_recovery"} or request.status != job.status
+            leased = job.status == "leased" and request.status == "retry"
+            if not sent and not leased and (job.status not in {"retry", "manual_recovery"} or request.status != job.status
                              or request.provider_reference or job.last_error_code not in {
                                  "legendflow_correction_unknown", "legendflow_correction_timeout",
                                  "unconfirmed_correction_receipt"}):
@@ -169,10 +175,11 @@ class RecoverySources:
             # M01 resolves a correction once, independently of its notification.
             # Preserve the sent revision recorded by existing closures.
             result_revision = request.version - int(request.resolution is not None) if sent else 0
+            status = "sent" if sent else "leased" if leased else job.last_error_code
             yield Original(kind, uid, request.version, request.registration_id, "LegendFlow",
-                           request.provider_reference, _fingerprint(uid), None, "sent" if sent else job.last_error_code,
+                           request.provider_reference if sent else None, _fingerprint(uid), None, status,
                            "succeeded" if sent else "unknown", request.created_at, request.updated_at,
-                           None, request.version, result_revision)
+                           None, request.version, result_revision, prior_anomaly=not sent and not leased)
 
     def read(
         self, principal: Principal, kind: str, now: datetime, original_id: str | None = None,

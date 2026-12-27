@@ -49,6 +49,7 @@ def test_publication_worker(platform, mode):
             assert event.status == ("dead_letter" if attempt == 4 else "retry")
             if mode == "rejected":
                 assert event.last_error_code == "publisher_not_accepted" and uid not in rows
+                assert get(client, "publication", uid, "compliance-reviewer").status_code == 404
             else:
                 assert rows[uid]["state"] == "unknown"
                 assert rows[uid]["domain_state"] == f"{name}:{event.last_error_code}"
