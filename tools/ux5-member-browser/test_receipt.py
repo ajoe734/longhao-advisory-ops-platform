@@ -24,13 +24,16 @@ def test_journey(portfolio):
     assert "report_member_portfolio_adoption" in view["allowed_actions"]
     assert p.get(MEMBER, path + "/execution-outcome")["verified_execution"] is None
     p.get(OTHER_MEMBER, p.route, status=404)
+    snapshot = view["portfolio"]["source_snapshot_id"]
+    case_id = record.json()["id"]
+    assert p.decision(case_id).json()["member_binding"]["source_snapshot_id"] == snapshot
     assert not p.world.failures
     if os.getenv("MEMBER_CAPTURE") == "1":
         binding = dict(head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                        tree=subprocess.check_output(["git", "write-tree"], text=True).strip(),
                        run=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
-                       contract=view["contract_id"], decision=decision["decision_id"], case=record.json()["id"],
-                       snapshot=view["portfolio"]["source_snapshot_id"], version=view["version"])
+                       contract=view["contract_id"], decision=decision["decision_id"], case=case_id,
+                       snapshot=snapshot, version=view["version"])
         capture(p.client.app, binding)
         after = p.view(MEMBER)
         assert after["version"] == view["version"] + 1
@@ -39,6 +42,6 @@ def test_journey(portfolio):
 
 
 def test_reject_incomplete_receipt(tmp_path):
-    (tmp_path / "receipt.json").write_text('{"binding": {}, "images": {}}')
+    (tmp_path / "receipt.json").write_text('{"binding": {}, "writes": ["POST"], "images": {}}')
     with pytest.raises(AssertionError):
         verify(tmp_path, {})

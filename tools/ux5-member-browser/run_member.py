@@ -17,6 +17,7 @@ STATES = ("S09.1", "S09.2", "S10.1", "S10.2", "denied", "recovered")
 def verify(folder, binding):
     receipt = json.loads((folder / "receipt.json").read_text())
     assert receipt["binding"] == binding
+    assert receipt["writes"] == ["POST"]
     assert set(receipt["images"]) == set(STATES)
     for name in STATES:
         data = (folder / f"{name}.png").read_bytes()
