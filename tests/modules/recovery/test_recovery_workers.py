@@ -7,6 +7,7 @@ import pytest
 
 from modules.customer_identity_application.domain import Job, RegistrationCorrectionRequest
 from modules.publication.domain import OutboxEvent, Publication, utc_now
+from modules.publication.ports import EventLookupResult
 from qa.test_ux_v4_recovery import QUEUE, act, auth, get, platform  # noqa: F401
 from tests.modules.customer_identity_application.test_ux5_profile_subflow_behavior import Desk
 from workers.tasks.publication.tasks import LocalEventBus, OutboxPublisher
@@ -144,6 +145,58 @@ def test_worker_recovery(platform, monkeypatch, kind, actor):
     assert send.call_count == sent
 
 
+def test_publication_receipt_must_match_the_withdrawal_before_reporting_success(platform):
+    client, world = platform
+    kind, actor = "publication", "compliance-reviewer"
+    binding = world.modules["M08"]
+    bus = binding.services["publication_lookup"] = LocalEventBus()
+    uid = publication(world, "publication.withdrawn")
+    bus.failure_mode = "timeout"
+    bus.publish = Mock(wraps=bus.publish)
+    assert OutboxPublisher(binding.repository, bus).run_once("worker").retried == 1
+    expected = publication_envelope(world, uid)
+    wrong = {**expected, "aggregate_version": expected["aggregate_version"] + 1}
+
+    def observe(reply, stored):
+        bus.envelopes = {uid: stored} if stored is not None else {}
+        bus.lookup = Mock(return_value=reply)
+        response = act(client, kind, get(client, kind, uid, actor), actor)
+        assert response.status_code == 200
+        bus.lookup.assert_called_once_with(uid)
+        assert bus.publish.call_count == 1
+        body = response.json()
+        assert body["resolution"]["allowed_actions"] == []
+        assert "private-key" not in response.text
+        observation = body["last_lookup"]
+        return observation["state"], observation["unavailable"], observation["provider_ref"] == uid
+
+    accepted = EventLookupResult("accepted", envelope=expected)
+    unknown = ("unknown", False, False)
+    actual = {
+        "matching receipt": observe(accepted, expected),
+        "different version": observe("accepted", wrong),
+        "different tenant": observe("accepted", {**expected, "tenant_id": str(uuid4())}),
+        "missing local receipt": observe("accepted", None),
+        "conflicting envelope": observe(EventLookupResult("accepted", envelope=wrong), expected),
+        "conflicting local copy": observe(accepted, wrong),
+        "not found": observe("not_found", None),
+        "not sent": observe(EventLookupResult("confirmed_not_sent"), None),
+        "unavailable": observe(EventLookupResult("lookup_unavailable"), None),
+    }
+    assert actual == {
+        "matching receipt": ("succeeded", False, True),
+        "different version": unknown,
+        "different tenant": unknown,
+        "missing local receipt": unknown,
+        "conflicting envelope": unknown,
+        "conflicting local copy": unknown,
+        "not found": unknown,
+        "not sent": unknown,
+        "unavailable": ("unknown", True, False),
+    }
+    assert binding.repository.read(lambda state: state.outbox[world.tenant_id, uid].status) == "retry"
+
+
 def investigate(client, kind, uid, actor):
     assert act(client, kind, get(client, kind, uid, actor), actor).status_code == 200
     response = act(client, kind, get(client, kind, uid, actor), actor, "handoff", reason="domain_follow_up")
@@ -234,3 +287,48 @@ def test_publication_investigation(platform, outcome):
         event = binding.repository.read(lambda state: state.outbox[world.tenant_id, uid])
         assert event.last_error_code == "publisher_not_accepted"
     assert_unresolved(client, kind, uid, actor, previous)
+
+
+@pytest.mark.parametrize("code,visible", [
+    ("lookup_unavailable", "lookup_unavailable"),
+    ("broker_lookup_503", "broker_lookup_503"),
+    ("publisher_not_accepted", "lookup_unavailable"),
+    ("send_journal_locked", "lookup_unavailable"),
+    ("synthetic provider free text", "lookup_unavailable"),
+    ("legacy provider free text", "dead_letter"),
+])
+def test_withdrawal_lookup_stop_can_be_handed_off_without_resending(platform, code, visible):
+    from modules.publication import ports
+
+    client, world = platform
+    kind, actor = "publication", "compliance-reviewer"
+    binding = world.modules["M08"]
+    uid = publication(world, "publication.withdrawn")
+    bus = binding.services["publication_lookup"] = LocalEventBus()
+    bus.failure_mode = "timeout"
+    bus.publish = Mock(wraps=bus.publish)
+    clock = [utc_now()]
+    worker = OutboxPublisher(binding.repository, bus, clock=lambda: clock[0])
+    assert worker.run_once("first").retried == 1
+    assert queue(client, kind, actor)[uid]["domain_state"] == "publication.withdrawn:local_bus_timeout"
+    clock[0] += timedelta(minutes=10)
+    bus.lookup = Mock(return_value=ports.EventLookupResult(ports.LOOKUP_UNAVAILABLE, reason=code))
+    assert worker.run_once("next").dead_lettered == 1
+
+    if code == "legacy provider free text":
+        # Existing rows from before the worker filtered broker diagnostics.
+        def legacy(state):
+            state.outbox[world.tenant_id, uid].last_error_code = code
+
+        binding.repository.atomic(legacy)
+    else:
+        event = binding.repository.snapshot().outbox[world.tenant_id, uid]
+        assert event.last_error_code == visible
+    reason = f"publication.withdrawn:{visible}"
+    assert queue(client, kind, actor)[uid]["domain_state"] == reason
+    bus.lookup = Mock(side_effect=TimeoutError)
+    handed = investigate(client, kind, uid, actor)
+    assert handed["last_lookup"]["unavailable"]
+    assert handed["domain_state"] == reason
+    assert_unresolved(client, kind, uid, actor, handed)
+    bus.publish.assert_called_once_with(publication_envelope(world, uid))
