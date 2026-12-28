@@ -119,6 +119,20 @@ def test_uat_m02_004_rejecting_an_already_paid_application_queues_refund_not_pay
     assert len(jobs) == 1
     assert jobs[0].payload["application_id"] == APPLICATION_A
 
+    # M01 has not consumed the rejection yet. Even with all gates now clear,
+    # a new command must not create a contract beside the refund review.
+    gates = dict(kyc_id=new_id(), suitability_id=new_id(), clearance_id=new_id())
+    set_gates(m02, APPLICATION_A, **gates)
+    before = m02["repository"].snapshot()
+    with pytest.raises(ConflictError) as excinfo:
+        accept_application(m02, APPLICATION_A, package, signature_id, **gates)
+    assert excinfo.value.code == "application_terminal"
+    after = m02["repository"].snapshot()
+    assert after.contracts == {}
+    assert after.acceptance_decisions == before.acceptance_decisions
+    assert after.jobs == before.jobs
+    assert after.outbox == before.outbox
+
 
 def test_uat_m02_005_parallel_contracts_keep_independent_entitlements(m02):
     package, package_sha256 = create_approved_package(m02)

@@ -1985,6 +1985,37 @@ def test_uc04_b_e01_a_revision_is_refused_without_a_trace(harness):
     assert case.revise(handoff, 409).body["code"] == "application_not_revisable"
 
 
+@pytest.mark.parametrize("closed", ["accepted", "rejected", "withdrawn"])
+@pytest.mark.parametrize("attempt", ["accept", "reject", "request_changes"])
+def test_uc04_b_closed_application_cannot_be_decided_again(harness, closed, attempt):
+    case = ReturnCase(harness, reviewed=True)
+    if closed == "accepted":
+        case.accept()
+    elif closed == "rejected":
+        key = f"reject-{uuid4()}"
+        first = case.send(decision="reject", key=key)
+        replay = case.send(decision="reject", key=key)
+        assert replay.headers["Idempotency-Replayed"] == "true" and replay.body == first.body
+    else:
+        harness.call("member-a", "POST", f"/applications/{case.id}/withdrawal",
+                     {"reason_code": "start_over"}, etag=case.sheet().etag)
+    assert case.sheet().body["state"] == closed
+    before = harness.m02_state()
+    if attempt == "accept":
+        response = case.accept(409)
+    elif attempt == "reject":
+        response = case.send(409, decision="reject")
+    else:
+        response = case.send(409, correction_items=["contract_terms"])
+    assert response.body["code"] == ("contract_already_exists" if closed == "accepted" else "application_terminal")
+    after = harness.m02_state()
+    assert after.acceptance_decisions == before.acceptance_decisions
+    assert after.contracts == before.contracts
+    assert after.entitlements == before.entitlements
+    assert after.jobs == before.jobs
+    assert after.outbox == before.outbox
+
+
 @pytest.mark.parametrize("decision", ["accept", "reject"])
 def test_uc04_b_e01_a_decided_application_cannot_be_revised(harness, decision):
     case = RevisionCase(harness, item=None)

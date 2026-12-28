@@ -566,6 +566,16 @@ class ContractsEntitlementsService:
             if signature.id != application.customer_signature_id:
                 raise ConflictError("the application is not signed with this signature any more", code="customer_signature_superseded")
 
+            # A local decision can precede M01's projection. Check it in the
+            # same transaction as the new decision, after receipt replay.
+            if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
+                raise ConflictError("a contract already exists for this application", code="contract_already_exists")
+            if application.state in {"accepted", "rejected", "withdrawn"} or any(
+                owner == context.tenant_id and row.application_id == application_id and row.decision == "reject"
+                for (owner, _), row in state.acceptance_decisions.items()
+            ):
+                raise ConflictError("application can no longer be decided", code="application_terminal")
+
             if body["decision"] != "accept":
                 decision = AcceptanceDecision(
                     id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
@@ -594,8 +604,6 @@ class ContractsEntitlementsService:
             self._require_activation(
                 context.tenant_id, (*package.service_codes, *(item["service_code"] for item in application.service_selections)),
             )
-            if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
-                raise ConflictError("a contract already exists for this application", code="contract_already_exists")
             intended_effective_at = self._terms_time(body["intended_effective_at"], "intended_effective_at")
             consent = [terms["start_consent_evidence_id"]] if "start_consent_evidence_id" in terms else []
             if consent:

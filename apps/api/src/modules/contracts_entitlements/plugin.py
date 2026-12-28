@@ -75,13 +75,16 @@ def _context_resolver(runtime: Any):
 def register(runtime: Any) -> None:
     env = runtime.config.environment
     repository = InMemoryRepository()
-    applications = FakeApplicationSource()
     gates = FakeGateDirectory()
     payments = FakePaymentDirectory()
     world = world_for(runtime)
     if world is None:
+        applications = FakeApplicationSource()
         customer_data = FakeRegistrationItems()
     else:
+        from longhao_platform.synthetic_projections import current_application_snapshot
+
+        applications = FakeApplicationSource(lambda tenant, app: current_application_snapshot(world, tenant, app))
         customer_data = M01CustomerData(
             lambda: world.service("M01", "service"), str(PERSONAS_BY_KEY["entitlement-service"].id), is_fake=True)
     evidence = FakeEvidenceStore()
