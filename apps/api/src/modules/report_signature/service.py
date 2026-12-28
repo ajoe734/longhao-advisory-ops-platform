@@ -1284,6 +1284,24 @@ class ReportSignatureService:
                 if receipt.request_sha256 != fingerprint:
                     raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
                 prior = _Outcome(receipt.response_value, receipt.response_status, "replay", None, receipt.aggregate_version, receipt.error)
+                if operation == "receive_analyst_signature" and receipt.response_value.get("status") == "quarantined":
+                    from .signing import REVERIFY, may_reverify
+
+                    # Preserve the original webhook receipt. A replay supplies the original signed evidence
+                    # again, so a reconciled session can run every verification check in this transaction.
+                    verification_key = (context.tenant_id, context.actor_id, REVERIFY, key)
+                    session = state.signature_requests[context.tenant_id, request["signature_request_id"]]
+                    if verification_key not in state.idempotency and may_reverify(state, session, request, receipt):
+                        checked = mutate(state)
+                        accepted = checked.value["status"] == "accepted"
+                        self._record_audit(state, context, REVERIFY, checked.aggregate_type, checked.aggregate_id,
+                                           checked.aggregate_version, correlation_id, "succeeded" if accepted else "rejected", None)
+                        state.idempotency[verification_key] = _CommandReceipt(
+                            aggregate_id=session.id, tenant_id=context.tenant_id, actor_id=context.actor_id,
+                            operation=REVERIFY, key=key, request_sha256=fingerprint, response_status=checked.status,
+                            response_value=checked.value, error=checked.error, completed_at=self._clock(),
+                            aggregate_version=checked.aggregate_version,
+                        )
                 return prior, True
             outcome = mutate(state)
             self._record_audit(

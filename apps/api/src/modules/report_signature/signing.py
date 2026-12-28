@@ -18,6 +18,7 @@ from .repository import StoreState
 from .service import _KEY_RE, _SHA_RE, ReportSignatureService, ServiceResponse, _CommandReceipt
 
 QUERY = "query_original_signature"
+REVERIFY = "reverify_analyst_signature"
 BATCH = "request_signing_batch"
 MAX_ITEMS = 20
 _ITEM_FIELDS = {"report_version_id", "version", "report_content_sha256", "bundle_manifest_sha256", "required_review_ids"}
@@ -88,6 +89,21 @@ def _facts(state: StoreState, request: SignatureRequest) -> set[str]:
                 or request.manual_review_flagged_at is not None):
             facts.add(value["provider_state"])
     return facts
+
+
+def may_reverify(state: StoreState, request: SignatureRequest, body: dict[str, Any], receipt: _CommandReceipt) -> bool:
+    """Only a new, established lookup can unlock an identical quarantined success."""
+    return (
+        request.status == "pending" and request.manual_review_flagged_at is None
+        and body["verification_result"] == "verified" and request.provider_transaction_id == body["provider_session_ref"]
+        and not contradicted(state, request)
+        and any(
+            isinstance(row, _CommandReceipt) and row.tenant_id == request.tenant_id
+            and row.aggregate_id == request.id and row.operation == QUERY
+            and row.response_value["result"] == "established" and row.aggregate_version > receipt.aggregate_version
+            for row in state.idempotency.values()
+        )
+    )
 
 
 def late_success(request: SignatureRequest, result: str | None) -> bool:
@@ -335,7 +351,7 @@ class SigningDesk:
         receipts = sorted((
             (row.response_value.get("queried_at") or row.response_value["received_at"], row.operation, row.response_value)
             for row in state.idempotency.values() if isinstance(row, _CommandReceipt) and row.tenant_id == request.tenant_id
-            and row.aggregate_id == request.id and row.operation in {QUERY, "receive_analyst_signature"}
+            and row.aggregate_id == request.id and row.operation in {QUERY, "receive_analyst_signature", REVERIFY}
             and row.response_value.get("status") != "duplicate"
         ), key=lambda row: row[0])
         queries = [value for _, operation, value in receipts if operation == QUERY]
