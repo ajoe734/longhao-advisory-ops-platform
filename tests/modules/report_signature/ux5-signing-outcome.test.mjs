@@ -855,7 +855,7 @@ for (const size of [20, 21, 199]) test("bounded batch with blocked alternatives 
   await click(button("查詢本人簽署資格"));
   assert.equal(boxes().length, 0);
   await click(consent());
-  if (size > 20 && button("列入本批排除")) {
+  if (size > 20) {
     await click([...document.querySelectorAll(".m07-items button")].at(-1));
     assert.ok(button("確認簽署").disabled);
     assert.match(page(), new RegExp("本批範圍外 " + (size - 1) + " 件"));
@@ -879,4 +879,17 @@ test("bounded batch never confirms a 21st signature", async t => {
   await click(button("確認簽署"));
   assert.equal(server.posts[0].body.items.length, 20);
   assert.deepEqual(server.posts[0].body.exclusions, [{ report_version_id: others[19].id, reason_code: "not_reviewed" }]);
+});
+
+test("bounded batch caps explicit exclusions and the signer can replace one", async t => {
+  const others = Array.from({ length: 21 }, (_, index) => ({ ...late, id: id(500 + index) }));
+  const server = await mount(t, { others });
+  await click(button("查詢本人簽署資格"));
+  for (let n = 0; n < 20; n++) await click(button("列入本批排除"));
+  assert.ok(button("列入本批排除").disabled);
+  await click(button("移出本批"));
+  await click([...document.querySelectorAll(".m07-items button")].at(-1));
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.deepEqual(server.posts[0].body.exclusions.map(row => row.report_version_id), others.slice(1).map(row => row.id));
 });

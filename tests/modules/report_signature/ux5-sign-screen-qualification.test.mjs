@@ -469,10 +469,17 @@ test("a lost reply keeps the original request and only queries it", async t => {
   server.recovery = (_, url) => url.includes("?kind=signature&q=") ? Response.json({ items: [detail], next_after: null }) : reply(detail);
   server.row = { ...original, version: 5, state: "signature_pending", allowed_actions: [] };
   await click(button("查詢原筆簽署"));
-  assert.match(document.body.textContent, /原筆簽署尚待確認/);
+  assert.match(document.querySelector("#outcome-title").parentElement.textContent, /簽署處理中/);
+  assert.ok(button("查詢原簽署") && !button("返回簽署重試"));
+  assert.equal(JSON.parse(storage.getItem(storage.key(0))).requestId, detail.id);
   server.row = { ...original, version: 6, state: "signed", signature_id: id(62), allowed_actions: [] };
   Object.assign(detail, { version: 3, state: "succeeded", domain_state: "verified" });
-  await click(button("查詢原筆簽署"));
+  server.outcome = row => {
+    const value = outcomes(row);
+    Object.assign(value.signature, { state: "verified", can_query: false });
+    return Response.json(value);
+  };
+  await click(button("重新載入結果"));
   assert.equal(storage.length, 0);
   assert.equal(confirm().disabled, true);
   assert.equal(server.count("sign"), 1);
