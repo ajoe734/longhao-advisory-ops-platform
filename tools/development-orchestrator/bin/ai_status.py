@@ -9,7 +9,7 @@ import sys
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -50,13 +50,15 @@ from control_plane.domain.dispatch_policy import (
     failed_evidence_continuation_snapshot,
     failed_evidence_dispatch_generation,
     is_failed_evidence_request,
+    parse_timestamp,
     pending_acceptance_review,
     review_request_snapshot,
     unsettled_failed_evidence_history_entry,
 )
-from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
+from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_worker  # noqa: E402
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     claim_snapshot,
+    collection_branch,
     guard_acceptance_transfer,
     transferable_acceptance,  # noqa: F401 - management preflight
 )
@@ -657,6 +659,13 @@ def required_acceptance(task: dict[str, Any]) -> list[str]:
     return [str(value).strip() for value in values if str(value).strip()]
 
 
+def delivery_is_merged(task: dict[str, Any]) -> bool:
+    """Development of this delivery is over until its reviewer reopens it. A blocker
+    keeps the recorded merge, so blocking a collection does not reopen it."""
+    return task.get("status") in {"acceptance", "done"} or (
+        task.get("status") == "blocked" and bool(task.get("merge_sha")))
+
+
 def acceptance_complete(task: dict[str, Any]) -> bool:
     evidence = task.get("acceptance_evidence") or {}
     if not isinstance(evidence, dict):
@@ -1085,6 +1094,20 @@ def save_state(state: dict[str, Any]) -> None:
 
 def append_log(entry: dict[str, Any]) -> None:
     _append_jsonl_line(LOG_FILE, json.dumps(entry, ensure_ascii=False))
+
+
+# The activity log is shared and append-only, so an entry cannot be taken back
+# when the board is restored. A transfer is logged by sync_all, after the board.
+_UNSAVED_TRANSFER_LOGS: list[dict[str, Any]] = []
+
+
+def take_transfer_logs(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Entries of the transfers in this state. Those of a failed transaction are dropped."""
+    entries = [entry for entry in _UNSAVED_TRANSFER_LOGS
+               if (get_task(state, entry["task_id"]) or {}).get("acceptance_transfer_id")
+               == entry["acceptance_transfer_id"]]
+    _UNSAVED_TRANSFER_LOGS.clear()
+    return entries
 
 
 def ensure_agent(name: str) -> dict[str, Any]:
@@ -1890,6 +1913,7 @@ def sync_task_briefs(state: dict[str, Any]) -> None:
 
 
 def sync_all(state: dict[str, Any]) -> None:
+    transfer_logs = take_transfer_logs(state)
     sync_canonical_document_metadata(state)
     normalize_state_agents(state)
     validate_state(state)
@@ -1900,8 +1924,10 @@ def sync_all(state: dict[str, Any]) -> None:
     save_state(state)
     sync_task_briefs(state)
     logs = load_logs()
-    write_current_work(state, logs)
+    write_current_work(state, logs + transfer_logs)
     sync_dashboard()
+    for entry in transfer_logs:
+        append_log(entry)
 
 
 def mark_blockers_resolved(state: dict[str, Any], task_id: str) -> None:
@@ -2042,6 +2068,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             raise SystemExit("Only Supervisor can change owner or reviewer on an existing task")
         if task.get("status") == "review" and seat_changed:
             raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
+        if task.get("status") == "acceptance" and seat_changed:
+            raise SystemExit("Use reassign to transfer an acceptance collection; its reviewer cannot change")
         task["owner"] = owner
         task["reviewer"] = reviewer
         if title:
@@ -2124,6 +2152,7 @@ def _guard_runtime_continuation_holds(task_id: str, *, required: bool = False) -
             isinstance(loaded.get("workers"), dict)
             and all(isinstance(worker, dict) for worker in loaded["workers"].values())
             and isinstance(loaded.get("dispatch_pauses", []), list)
+            and all(isinstance(pause, dict) and "task_id" in pause for pause in loaded.get("dispatch_pauses", []))
         ):
             raise SystemExit("Cannot verify active workers: runtime state is malformed")
         workers = runtime_state.get("workers") or {}
@@ -2131,6 +2160,10 @@ def _guard_runtime_continuation_holds(task_id: str, *, required: bool = False) -
             for worker in workers.values():
                 if isinstance(worker, dict) and worker.get("task_id") == task_id and is_active_worker(worker):
                     raise SystemExit("Cannot continue engineering handoff while an active worker lease exists for this task")
+                # Only a finished attempt is known to have stopped.
+                if required and worker.get("task_id", task_id) == task_id and not is_terminal_worker(worker):
+                    raise SystemExit(
+                        f"Cannot verify that a worker of this task has stopped: status {worker.get('status')!r}")
         for pause in runtime_state.get("dispatch_pauses") or []:
             if isinstance(pause, dict) and pause.get("task_id") == task_id:
                 raise SystemExit("Task has an active dispatch pause; cannot continue engineering handoff")
@@ -2152,6 +2185,8 @@ def _guard_runtime_continuation_holds(task_id: str, *, required: bool = False) -
             if not isinstance(item, dict):
                 continue
             worker = workers.get(item.get("worker_run_id")) or {}
+            if required and not item.get("task_id") and not worker:
+                raise SystemExit("Cannot verify approvals: a pending approval names no known task")
             if task_id in (item.get("task_id"), worker.get("task_id") if isinstance(worker, dict) else None):
                 raise SystemExit("Task has a pending approval; cannot continue engineering handoff")
 
@@ -2454,6 +2489,15 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         if old_owner.strip().casefold() not in {str(v).strip().casefold() for v in prev_list}:
             prev_list.append(old_owner)
         task["previous_owners"] = prev_list
+    if transferring_acceptance:
+        # Without it the dispatcher would start a new branch named after the new owner.
+        task["execution_branch"] = collection_branch(task)
+        # Owners and seconds repeat when a task goes back and forth. This does not.
+        task["acceptance_transfer_id"] = uuid.uuid4().hex
+        previous_update = parse_timestamp(task.get("last_update"))
+        if previous_update is not None and previous_update >= parse_timestamp(timestamp):
+            later = previous_update.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+            timestamp = later.isoformat().replace("+00:00", "Z")
 
     task["owner"] = owner
     task["reviewer"] = reviewer
@@ -2514,8 +2558,11 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         log_entry.update({
             "previous_owner": old_owner,
             "claim_snapshot": claim,
-            **{key: task[key] for key in ("candidate_sha", "candidate_generation", "candidate_branch", "merge_sha")},
+            **{key: task[key] for key in ("acceptance_transfer_id", "candidate_sha", "candidate_generation",
+                                          "candidate_branch", "merge_sha")},
         })
+        _UNSAVED_TRANSFER_LOGS.append(log_entry)
+        return
     append_log(log_entry)
 
 
@@ -2772,7 +2819,7 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff before starting new work")
     if not tracked_dependencies_ready(state, task):
         raise SystemExit("Tracked delivery is no longer ready")
-    if task.get("status") in {"acceptance", "done"}:
+    if delivery_is_merged(task):
         raise SystemExit(
             f"Cannot start {task_id} from {task['status']}; use note/progress for a status report, "
             "record-acceptance for evidence, or an explicit reviewer reopen for code changes"
@@ -3067,7 +3114,7 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     unsettled = unsettled_failed_evidence_history_entry(task)
     if unsettled is not None and (actor != reviewer or task.get("status") != "review"):
         raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff before reopening")
-    if task.get("status") in {"acceptance", "done"} and actor != reviewer:
+    if delivery_is_merged(task) and actor != reviewer:
         raise SystemExit(f"Only the reviewer ({reviewer}) can reopen {task_id} from {task['status']}")
     reviewed_sha = os.environ.get("REVIEWED_SHA", "").strip()
     if reviewed_sha and reviewed_sha != str(task.get("candidate_sha") or ""):
@@ -3129,6 +3176,11 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         or unsettled_failed_evidence_history_entry(task) is not None
     ):
         raise SystemExit("Failed evidence assessment requires explicit Supervisor engineering handoff before submitting a new candidate")
+    if delivery_is_merged(task):
+        raise SystemExit(
+            f"Cannot hand off {task_id} from {task['status']}: its candidate is already merged. "
+            "Use record-acceptance for evidence, or an explicit reviewer reopen for code changes"
+        )
     if not tracked_dependencies_ready(state, task):
         raise SystemExit("Tracked delivery is no longer ready")
     if task.get("reviewer") != to_agent:

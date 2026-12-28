@@ -10,8 +10,9 @@ from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
-from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, resolve_dispatch_target
-from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
+from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, build_dispatch_event, resolve_dispatch_target
+from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES, TERMINAL_WORKER_STATUSES
+from control_plane.runtime import supervisor_runtime
 from control_plane.usecases.task_board_commands import (
     TASK_BOARD_SCRIPT,
     TaskBoardCommandExecutor,
@@ -49,7 +50,8 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         remote = self.root.parent / "origin.git"
         self.git("init", "-q", "--bare", str(remote))
         self.git("remote", "add", "origin", str(remote))
-        self.worktree = self.root.parent / "auto" / "antigravity2-ci-collect-1"
+        self.auto = self.root.parent / "auto"
+        self.worktree = self.auto / "antigravity2-ci-collect-1"
         self.git("worktree", "add", "-q", "-b", BRANCH, str(self.worktree))
         self.candidate = self.commit("candidate", self.worktree)
         self.git("push", "-q", "origin", BRANCH)
@@ -66,7 +68,8 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         self.runtime = self.root.parent / "state.json"
         self.approvals = self.root.parent / "approval-queue.json"
         self.config = {"paths": {"status_file": str(self.path), "state_file": str(self.runtime),
-                                 "approval_queue": str(self.approvals)}}
+                                 "approval_queue": str(self.approvals)},
+                       "branch_strategy": {"worker_worktrees": {"root": str(self.auto)}}}
         self.runtime.write_text(json.dumps({"workers": {}, "dispatch_pauses": []}))
         self.approvals.write_text(json.dumps({"pending": []}))
         handoff = {"owner": OLD, "reviewer": REVIEWER, "candidate_sha": self.candidate,
@@ -141,6 +144,8 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
         after = self.task()
         self.assertEqual(after["owner"], NEW)
         self.assertEqual(after["previous_owners"], [*before.get("previous_owners", []), OLD])
+        self.assertEqual(after.pop("execution_branch"), BRANCH)
+        self.assertRegex(after.pop("acceptance_transfer_id"), "^[0-9a-f]{32}$")
         for task in (before, after):
             for key in ("owner", "previous_owners", "last_update"):
                 task.pop(key, None)
@@ -245,11 +250,139 @@ class TransferTests(AcceptanceCollectionBoard):
         self.assert_refused(lambda: self.transfer(**binding), "changed after")
         self.assertEqual(self.task()["previous_owners"], [OLD, NEW])
 
-    def test_failed_save_leaves_the_previous_board(self):
-        before = self.state()
-        with mock.patch.object(self.api, "write_current_work", side_effect=OSError("disk full")):
-            self.assertFalse(self.transfer().ok)
-        self.assertEqual(self.state(), before)
+    def test_snapshot_stays_used_after_a_round_trip_within_one_second(self):
+        with mock.patch.object(self.api, "iso_now", return_value="2026-12-28T16:00:00Z"):
+            self.assertTrue(self.transfer(NEW).ok)
+            self.assertTrue(self.transfer(OLD).ok)
+            # Both names are now in previous_owners, so another round trip adds nothing to it.
+            observed, binding = self.task(), self.binding()
+            self.assertTrue(self.transfer(NEW, **binding).ok)
+            self.assertTrue(self.transfer(OLD).ok)
+            current = self.task()
+            self.assertEqual((current["owner"], current["previous_owners"], current["candidate_generation"]),
+                             (observed["owner"], observed["previous_owners"], "generation-1"))
+            self.assertNotEqual(current["acceptance_transfer_id"], observed["acceptance_transfer_id"])
+            self.assertGreater(current["last_update"], observed["last_update"])
+            self.assert_refused(lambda: self.transfer(NEW, **binding), "changed after")
+        self.assertEqual(len(self.state()["handoffs"]), 4)
+
+    def test_failed_transaction_leaves_nothing_and_the_retry_counts_once(self):
+        before, binding = self.state(), self.binding()
+        for step in ("write_current_work", "sync_dashboard", "append_log"):
+            with self.subTest(step=step):
+                with mock.patch.object(self.api, step, side_effect=OSError("disk full")):
+                    self.assertFalse(self.transfer(**binding).ok)
+                self.assertEqual(self.state(), before)
+                self.assertEqual(self.log_bytes(), b"")
+        # A later command must not write the entry of the transfer that failed.
+        self.assertTrue(self.command("sync", []).ok)
+        self.assertEqual(self.log_bytes(), b"")
+        self.assertTrue(self.transfer(TASK_CLAIM_SNAPSHOT=self.binding()["TASK_CLAIM_SNAPSHOT"]).ok)
+        entries = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([entry["type"] for entry in entries], ["reassign"])
+        self.assertEqual(entries[0]["acceptance_transfer_id"], self.task()["acceptance_transfer_id"])
+        self.assertEqual(len(self.state()["handoffs"]), 1)
+
+    def dispatch(self, owner):
+        """The workspace the dispatcher gives the owner for the event it builds from the board."""
+        task = self.task()
+        decision = resolve_dispatch_target(task, {TASK: task}, ReadyDispatchPolicy())
+        self.assertEqual((decision.target_agent, decision.reason.value), (owner, "acceptance_ready_dispatch"))
+        event = build_dispatch_event(task, decision, {TASK: task})
+        request = supervisor_runtime.DeliveryRequest(
+            agent_id=owner.lower(), provider=owner.lower(), delivery_mode="test", message="wake", task_id=TASK,
+            reason=event["reason"], metadata={"mode": "execution", "task": event["task"]})
+        workspace, branch, _base, source = supervisor_runtime.ensure_execution_workspace(self.config, request, None)
+        return workspace, branch, source
+
+    def test_dispatch_continues_the_same_branch_in_the_same_worktree(self):
+        self.assertNotIn("execution_branch", self.task())
+        self.assertEqual(self.dispatch(OLD), (self.worktree, BRANCH, "existing_worktree"))
+        self.assertTrue(self.transfer().ok)
+        self.assertEqual(self.dispatch(NEW), (self.worktree, BRANCH, "existing_worktree"))
+        self.assertEqual(self.git("branch", "--format=%(refname:short)").split(), [BRANCH, "dev"])
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count(f"branch refs/heads/{BRANCH}"), 1)
+
+        self.git("worktree", "remove", str(self.worktree))
+        workspace, branch, source = self.dispatch(NEW)
+        self.assertEqual((branch, source), (BRANCH, "created_worktree"))
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=workspace), self.candidate)
+        self.assertEqual(self.git("branch", "--format=%(refname:short)").split(), [BRANCH, "dev"])
+
+    def test_a_recorded_execution_branch_is_kept(self):
+        self.git("branch", "antigravity2/follow-up", BRANCH)
+        self.edit(execution_branch="antigravity2/follow-up")
+        self.assertTrue(self.transfer().ok)
+        self.assertEqual(self.dispatch(NEW)[1], "antigravity2/follow-up")
+
+    def test_true_merge_commit_is_accepted(self):
+        self.git("reset", "-q", "--hard", f"{self.merge}^")
+        self.commit("other")
+        self.git("merge", "-q", "--no-ff", "-m", "merged", BRANCH)
+        self.git("push", "-q", "--force", "origin", "dev")
+        self.edit(merge_sha=self.git("rev-parse", "HEAD"))
+        self.assertTrue(self.transfer().ok)
+
+    def test_approval_stays_valid_after_a_recorded_reviewer_change(self):
+        self.edit(reviewer="Claude", seat_fallbacks=[{
+            "at": "2026-12-28T13:00:00Z", "by": "Supervisor", "seat": "reviewer", "previous": REVIEWER,
+            "current": "Claude", "cause": "quota", "candidate_sha": self.candidate}])
+        result = self.transfer(reviewer="Claude")
+        self.assertTrue(result.ok, result.error)
+
+
+class OtherCommandTests(AcceptanceCollectionBoard):
+    """A collection may change hands or return to development in one checked way only."""
+
+    def as_owner(self, command, args, **env):
+        owner = self.task()["owner"]
+        return self.command(command, args, owner, ORCH_RUN_ID=f"run-{owner}", ORCH_DISPATCH_ROLE="owner",
+                            ORCH_DISPATCH_TASK_ID=TASK, ORCH_DISPATCH_AGENT=owner,
+                            ORCH_DISPATCH_CANDIDATE_GENERATION=self.task()["candidate_generation"], **env)
+
+    def request_review(self, actor):
+        snapshot = json.dumps(self.api.review_request_snapshot(self.task(), None))
+        self.assertTrue(self.command("request-acceptance-review", [TASK, "check", "docs/x.md"], actor,
+                                     ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot).ok)
+        return {"ACCEPTANCE_REVIEW_SNAPSHOT_JSON": snapshot,
+                "ACCEPTANCE_REVIEW_REQUEST_ID": self.task()["acceptance_review_request"]["request_id"]}
+
+    def test_assign_cannot_change_a_seat(self):
+        def refuse():
+            for owner, reviewer in ((NEW, "Claude"), (NEW, REVIEWER), (OLD, "Claude")):
+                with self.subTest(owner=owner, reviewer=reviewer):
+                    self.assert_refused(lambda: self.command("assign", [TASK, owner, reviewer]), "Use reassign")
+
+        self.request_review(OLD)
+        refuse()
+        self.edit(acceptance_review_request=None, manual_hold=True)
+        refuse()
+        # Metadata of the same assignment can still be maintained.
+        self.assertTrue(self.command("assign", [TASK, OLD, REVIEWER, "New title"]).ok)
+        self.assertEqual(self.task()["title"], "New title")
+
+    def test_collector_cannot_submit_the_merged_candidate_again(self):
+        self.assertTrue(self.transfer().ok)
+        self.request_review(NEW)
+        candidate = {"CANDIDATE_SHA": self.candidate, "CANDIDATE_BRANCH": BRANCH}
+        self.assert_refused(lambda: self.as_owner("handoff", [TASK, REVIEWER, "again"], **candidate), "already merged")
+        # A blocker does not turn the collection back into development.
+        self.assertTrue(self.as_owner("blocker", [TASK, "Waiting", REVIEWER]).ok)
+        self.assert_refused(lambda: self.as_owner("handoff", [TASK, REVIEWER, "again"], **candidate), "already merged")
+        self.assert_refused(lambda: self.as_owner("start", [TASK, "again"]), "Cannot start")
+        self.assert_refused(lambda: self.as_owner("reopen", [TASK, "again"]), "Only the reviewer")
+
+    def test_reviewer_reopen_restores_development(self):
+        self.assertTrue(self.transfer().ok)
+        decision = self.request_review(NEW)
+        self.assertTrue(self.command("reopen", [TASK, "repair"], REVIEWER, **decision).ok)
+        self.assertTrue(self.as_owner("start", [TASK, "repairing"]).ok)
+        repaired = self.commit("repair", self.worktree)
+        result = self.as_owner("handoff", [TASK, REVIEWER, "repaired"], CANDIDATE_SHA=repaired, CANDIDATE_BRANCH=BRANCH)
+        self.assertTrue(result.ok, result.error)
+        task = self.task()
+        self.assertEqual((task["status"], task["owner"], task["candidate_sha"], task["execution_branch"]),
+                         ("review", NEW, repaired, BRANCH))
 
 
 class RefusalTests(AcceptanceCollectionBoard):
@@ -295,11 +428,53 @@ class RefusalTests(AcceptanceCollectionBoard):
                 # Only Git can disprove a well-formed merge SHA.
                 self.assertIs(self.api.transferable_acceptance(self.task()), name == "merge_sha")
                 self.assert_refused(self.transfer, "not verified" if name == "merge_sha" else "Cannot transfer")
-        self.write({**original, "full_check_status": "success"})
-        self.assertIs(self.api.transferable_acceptance(self.task()), True)
+        for checks in ({"quick_check_status": "not_run", "full_check_status": "success"}, {"full_check_status": "success"}):
+            self.write({**original, **checks})
+            self.assertIs(self.api.transferable_acceptance(self.task()), True)
         for value in (None, [], "row", {}):
             self.assertIs(self.api.transferable_acceptance(value), False)
             self.assertIsNone(self.api.claim_snapshot(value))
+
+    def test_split_checks_need_a_recorded_full_check(self):
+        original = self.task()
+        for checks in ({"quick_check_status": "success", "quick_check_run_url": "https://example.invalid/1"},
+                       {"quick_check_status": "success", "full_check_status": "cancelled"},
+                       {"full_check_run_url": "https://example.invalid/1"}):
+            with self.subTest(checks=checks):
+                self.write({**original, **checks})
+                self.assertIs(self.api.transferable_acceptance(self.task()), False)
+                self.assert_refused(self.transfer, "full check")
+
+    def test_approval_must_be_of_this_generation_by_the_independent_reviewer(self):
+        original = self.task()
+        approval = original["worker_outcomes"]["codex-1"]
+        for change in ({"candidate_generation": "generation-0"}, {"agent": OLD}, {"role": "owner"},
+                       {"candidate_sha": "c" * 40}, {"command": "reopen"}, None):
+            with self.subTest(change=change):
+                outcomes = {} if change is None else {"codex-1": {**approval, **change}}
+                self.write({**original, "worker_outcomes": outcomes})
+                self.assertIs(self.api.transferable_acceptance(self.task()), False)
+                self.assert_refused(self.transfer, "no approval by its independent reviewer")
+
+    def test_trunk_commit_must_be_the_merge_of_this_candidate(self):
+        original = self.task()
+        later = self.commit("later")
+        self.git("commit", "-q", "--allow-empty", "-m", "empty")
+        empty = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", "origin", "dev")
+        for name, sha in {"base": f"{self.merge}^", "later": later, "empty": empty}.items():
+            with self.subTest(name=name):
+                self.write({**original, "merge_sha": self.git("rev-parse", sha)})
+                self.assert_refused(self.transfer, "is not the merge of candidate")
+        # The recorded merge stays valid while the trunk moves on.
+        self.write(original)
+        self.assertTrue(self.transfer().ok)
+
+    def test_branch_the_dispatcher_cannot_continue(self):
+        for branch in ("bad..name", "-option", "has space", "$(id)"):
+            with self.subTest(branch=branch):
+                self.edit(execution_branch=branch)
+                self.assert_refused(self.transfer, "cannot be continued")
 
     def test_eligibility_still_limits_the_new_owner(self):
         for allowed in ([OLD, REVIEWER], {"owner": [OLD], "reviewer": [REVIEWER]}):
@@ -325,20 +500,48 @@ class RefusalTests(AcceptanceCollectionBoard):
         self.assertEqual(self.task()["acceptance_review_request"], settled)
 
     def test_malformed_review_request_is_not_ignored(self):
-        for request in ("pending", {}, {"state": "unknown"}, {"kind": "failed_evidence", "state": "declined"}):
+        for request in ("pending", {}, {"state": "unknown"}, {"kind": "failed_evidence", "state": "declined"},
+                        {"state": "declined"}, {"state": "reopened"}):
             with self.subTest(request=request):
                 self.edit(acceptance_review_request=request)
                 self.assertIs(self.api.transferable_acceptance(self.task()), False)
                 self.assertFalse(self.transfer().ok)
                 self.assertEqual((self.task()["owner"], self.task()["acceptance_review_request"]), (OLD, request))
 
+    def test_settled_request_needs_the_whole_decision(self):
+        snapshot = json.dumps(self.api.review_request_snapshot(self.task(), None))
+        self.assertTrue(self.command("request-acceptance-review", [TASK, "check", "docs/x.md"], OLD,
+                                     ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot).ok)
+        request_id = self.task()["acceptance_review_request"]["request_id"]
+        self.assertTrue(self.command("decline-acceptance-review", [TASK, request_id, "No repair"], REVIEWER,
+                                     ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot).ok)
+        decided = self.task()["acceptance_review_request"]
+        cases = [{key: None} for key in decided if key != "state"]
+        cases += [{"resolved_by": OLD}, {"reviewer": OLD, "resolved_by": OLD}, {"task_id": "OTHER"},
+                  {"resolved_at": "yesterday"}, {"resolved_at": "2020-01-01T00:00:00Z"},
+                  {"candidate_generation": "generation-0"}, {"merge_sha": "c" * 40}]
+        for change in cases:
+            with self.subTest(change=change):
+                self.edit(acceptance_review_request={
+                    key: value for key, value in {**decided, **change}.items() if value is not None})
+                self.assertIs(self.api.transferable_acceptance(self.task()), False)
+                self.assert_refused(self.transfer, "no complete decision")
+        # A decision about an earlier delivery of this task stays in the record.
+        self.edit(acceptance_review_request={
+            **decided, "candidate_sha": "d" * 40, "reviewed_sha": "d" * 40, "merge_sha": "e" * 40,
+            "candidate_generation": "generation-0"})
+        self.assertTrue(self.transfer().ok)
+
     def test_human_holds_and_open_blockers(self):
         original = self.task()
         for name in ("manual_hold", "human_hold", "operator_hold", "operator_pause", "paused", "external_gate",
-                     "non_dispatchable", "dispatch_hold_reason", "pending_approval", "waiting_for"):
+                     "non_dispatchable", "dispatch_hold_reason", "pending_approval", "requires_human_approval", "waiting_for"):
             with self.subTest(name=name):
                 self.write({**original, name: REVIEWER})
                 self.assert_refused(self.transfer, name)
+        self.write({**original, "gate_status": "pending_human"})
+        self.assertIs(self.api.transferable_acceptance(self.task()), False)
+        self.assert_refused(self.transfer, "gate_status")
         self.write(original, blockers=[{"task_id": TASK, "owner": OLD, "waiting_for": REVIEWER, "status": "open",
                                         "message": "wait", "created_at": "2026-12-28T13:00:00Z"}])
         self.assert_refused(self.transfer, "open blocker")
@@ -354,11 +557,21 @@ class RefusalTests(AcceptanceCollectionBoard):
             with self.subTest(status=status):
                 runtime(workers={"w": {"task_id": TASK, "status": status}})
                 self.assert_refused(self.transfer, "active worker lease")
+        for worker in ({"task_id": TASK}, {"status": "running"}, *(
+                {"task_id": TASK, "status": status} for status in ("starting", "queued", "", None, 1, "surprise"))):
+            with self.subTest(worker=worker):
+                runtime(workers={"w": worker})
+                self.assert_refused(self.transfer, "Cannot")
+        for pause in (1, {}, None):
+            with self.subTest(pause=pause):
+                runtime(dispatch_pauses=[pause])
+                self.assert_refused(self.transfer, "Cannot verify")
         runtime(dispatch_pauses=[{"task_id": TASK}])
         self.assert_refused(self.transfer, "dispatch pause")
-        runtime(workers={"w": {"task_id": TASK, "status": "completed"}, "x": {"task_id": "OTHER", "status": "running"}},
+        runtime(workers={"w": {"task_id": TASK, "status": "completed"},
+                         **{status: {"task_id": TASK, "status": status} for status in TERMINAL_WORKER_STATUSES}, "x": {"task_id": "OTHER", "status": "running"}},
                 dispatch_pauses=[{"task_id": "OTHER"}])
-        for item in ({"task_id": TASK}, {"worker_run_id": "w"}):
+        for item in ({"task_id": TASK}, {"worker_run_id": "w"}, {"worker_run_id": "gone"}):
             with self.subTest(item=item):
                 self.approvals.write_text(json.dumps({"pending": [item]}))
                 self.assert_refused(self.transfer, "pending approval")
@@ -391,6 +604,29 @@ class RefusalTests(AcceptanceCollectionBoard):
         self.git("push", "-q", "origin", BRANCH)
         self.assertTrue(self.transfer().ok)
 
+    def test_untracked_files_hidden_by_configuration(self):
+        self.git("config", "status.showUntrackedFiles", "no")
+        (self.worktree / "evidence-draft.md").write_text("draft")
+        self.assert_refused(self.transfer, "uncommitted changes")
+        (self.worktree / "evidence-draft.md").unlink()
+        self.assertTrue(self.transfer().ok)
+
+    def test_numbered_worktree_of_the_dispatcher_is_checked(self):
+        second = supervisor_runtime._candidate_worktree_path(self.auto, OLD, TASK, "another/branch")
+        self.assertEqual(second.name, "antigravity2-ci-collect-1-2")
+        self.git("worktree", "add", "-q", "--detach", str(second), "dev")
+        (second / "evidence-draft.md").write_text("draft")
+        self.assert_refused(self.transfer, "uncommitted changes")
+        # The same directory name belongs to a task whose id ends in -2.
+        self.git("checkout", "-q", "-b", "antigravity2/ci-collect-1-2", cwd=second)
+        self.assertTrue(self.transfer().ok)
+
+    def test_first_worktree_is_still_checked_after_a_transfer(self):
+        self.assertTrue(self.transfer().ok)
+        self.git("checkout", "-q", "--detach", cwd=self.worktree)
+        (self.worktree / "evidence-draft.md").write_text("draft")
+        self.assert_refused(lambda: self.transfer("Claude"), "uncommitted changes")
+
     def test_detached_worktree_of_the_task_is_checked(self):
         self.git("checkout", "-q", "--detach", cwd=self.worktree)
         self.commit("detached", self.worktree)
@@ -404,7 +640,7 @@ class RefusalTests(AcceptanceCollectionBoard):
 
     def test_unreadable_worktree_is_not_a_clean_one(self):
         (self.worktree / ".git").write_text("gitdir: /nonexistent\n")
-        self.assert_refused(self.transfer, "Cannot verify saved work")
+        self.assert_refused(self.transfer, "Cannot verify Git")
 
     def test_development_bound_to_this_delivery_keeps_its_receipt(self):
         dependent = {"id": "CHILD", "title": "Child", "phase": "test", "owner": "Claude", "reviewer": REVIEWER,

@@ -23,7 +23,10 @@ from typing import Any
 from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_HOLD_FIELDS,
     TASK_DISPATCH_HOLD_FIELDS,
+    _candidate_review_authority,
+    _parse_aware_timestamp,
     acceptance_review_snapshot,
+    current_approval_id,
     is_failed_evidence_request,
     review_allows_current_merge,
     unsettled_failed_evidence_history_entry,
@@ -33,7 +36,7 @@ from control_plane.domain.task_records import _task_branch, task_is_dispatch_eli
 
 HOLD_FIELDS = tuple(dict.fromkeys((
     *TASK_DISPATCH_HOLD_FIELDS, *FAILED_EVIDENCE_HOLD_FIELDS,
-    "paused", "operator_authorization_required", "waiting_for",
+    "paused", "operator_authorization_required", "requires_human_approval", "waiting_for",
 )))
 CLOSED_BLOCKER_STATUSES = frozenset({"done", "closed", "resolved"})
 # Each of these asks reassign for something other than a plain owner transfer.
@@ -55,33 +58,60 @@ def claim_snapshot(task: Any) -> str | None:
     return "claim-v1:" + hashlib.sha256(record.encode("ascii")).hexdigest()
 
 
+def _is_settled_review(task: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
+    """A state name alone proves nothing. Require the assigned reviewer's recorded decision."""
+    if request.get("state") not in ("declined", "reopened") or is_failed_evidence_request(request):
+        return False
+    if any(not isinstance(request.get(key), str) or not request[key].strip() for key in (
+            "request_id", "task_id", "candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha",
+            "reviewer", "requested_by", "reason", "evidence_ref", "resolved_by", "resolution")):
+        return False
+    requested_at, resolved_at = (_parse_aware_timestamp(request.get(key)) for key in ("requested_at", "resolved_at"))
+    if requested_at is None or resolved_at is None or resolved_at < requested_at:
+        return False
+    if (request["task_id"] != task.get("id") or request["resolved_by"] != request["reviewer"]
+            or request["candidate_sha"] != request["reviewed_sha"]):
+        return False
+    # The decision is about this delivery or about an earlier one, never a mix.
+    same = [request[key] == task.get(key) for key in ("candidate_sha", "candidate_generation", "merge_sha")]
+    if any(same):
+        return all(same) and request["reviewer"] in (task.get("reviewer"), _candidate_review_authority(task))
+    return True
+
+
 def acceptance_transfer_block(task: Any) -> str | None:
     """Why this record alone rules out an owner transfer, or None."""
     if not isinstance(task, Mapping):
         return "there is no task record"
     request = task.get("acceptance_review_request")
-    if request is not None and (
-        not isinstance(request, Mapping) or is_failed_evidence_request(request)
-        or request.get("state") not in ("declined", "reopened")
-    ):
+    if isinstance(request, Mapping) and request.get("state") == "pending":
         return "an acceptance review request is outstanding; the assigned reviewer must settle it first"
+    if request is not None and not (isinstance(request, Mapping) and _is_settled_review(task, request)):
+        return "its acceptance review request has no complete decision by the assigned reviewer"
     history = task.get("acceptance_review_history")
     if (history is not None and not isinstance(history, list)
             or unsettled_failed_evidence_history_entry(task) is not None):
         return "its acceptance review history is not settled"
     if acceptance_review_snapshot(task) is None:
         return "it needs an independently reviewed, same-SHA green and merged candidate"
-    # Deliveries merged before the quick/full split carry no such field.
-    if task.get("full_check_status", "success") != "success":
+    # Before the quick/full split ci_status was the whole answer, and no such
+    # field exists. Any of them means the full check has to be recorded as well.
+    if any(str(key).startswith(("quick_check_", "full_check_")) for key in task) and (
+            task.get("full_check_status") != "success"):
         return "the full check of its candidate has not passed"
     if not isinstance(task.get("candidate_branch"), str) or not task["candidate_branch"].strip():
         return "it has no recorded candidate branch"
     if not review_allows_current_merge(task, allow_reviewer_seat_chain=True):
         return "its review does not cover the merged candidate"
+    # The seat may have moved since, but the approval belongs to the reviewer of this handoff.
+    approver = _candidate_review_authority(task)
+    if current_approval_id({**task, "reviewer": approver}) is None:
+        return "it has no approval by its independent reviewer for this candidate generation"
     previous = task.get("previous_owners") or []
     if not isinstance(previous, list) or any(not isinstance(name, str) for name in previous):
         return "its previous_owners record is malformed"
-    if task["reviewer"].strip().casefold() in {name.strip().casefold() for name in previous}:
+    if {task["reviewer"].strip().casefold(), approver.strip().casefold()} & {
+            name.strip().casefold() for name in previous}:
         return "its reviewer is a previous implementation owner"
     required = task.get("required_acceptance")
     evidence = task.get("acceptance_evidence") or {}
@@ -89,6 +119,8 @@ def acceptance_transfer_block(task: Any) -> str | None:
             or not any(str(key).strip() and not str(evidence.get(key) or "").strip() for key in required)):
         return "it has no outstanding required acceptance"
     held = [name for name in HOLD_FIELDS if task.get(name)]
+    if str(task.get("gate_status") or "").strip().lower().startswith("pending"):
+        held.append("gate_status")
     if held:
         return f"it is held by {', '.join(held)}"
     return None
@@ -98,20 +130,52 @@ def transferable_acceptance(task: Any) -> bool:
     return acceptance_transfer_block(task) is None
 
 
-def _git(root: Path, *args: str) -> str:
+def collection_branch(task: Mapping[str, Any]) -> str:
+    """The branch the collection continues on, whoever owns it."""
+    return str(task.get("execution_branch") or "").strip() or task["candidate_branch"].strip()
+
+
+def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     try:
         # Never refresh the index of a worktree that belongs to someone else.
-        result = subprocess.run(["git", "--no-optional-locks", *args], cwd=root, capture_output=True, timeout=30)
+        return subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", *args],
+                              cwd=root, capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f"Cannot verify saved work before acceptance transfer: {exc}") from exc
+        raise SystemExit(f"Cannot verify Git before acceptance transfer: {exc}") from exc
+
+
+def _git(root: Path, *args: str) -> str:
+    result = _run_git(root, *args)
     if result.returncode != 0:
         detail = os.fsdecode(result.stderr).strip()
-        raise SystemExit(f"Cannot verify saved work before acceptance transfer: git {args[0]}: {detail}")
+        raise SystemExit(f"Cannot verify Git before acceptance transfer: git {args[0]}: {detail}")
     return os.fsdecode(result.stdout)
 
 
+def merge_contains_candidate(task: Mapping[str, Any], root: Path) -> bool:
+    """Is merge_sha the trunk commit that brought in exactly this candidate?
+
+    Being on the trunk is true of every trunk commit, and a squash merge leaves
+    the candidate outside its ancestry. Repeating the merge onto the commit's
+    first parent has to produce the very same tree.
+    """
+    parents = _git(root, "rev-list", "--parents", "--max-count=1", task["merge_sha"]).split()[1:]
+    if not parents:
+        return False
+    merged, before = _git(root, "rev-parse", f"{task['merge_sha']}^{{tree}}", f"{parents[0]}^{{tree}}").split()
+    if merged == before:
+        return False
+    result = _run_git(root, "merge-tree", "--write-tree", parents[0], task["candidate_sha"])
+    if result.returncode not in (0, 1):
+        detail = os.fsdecode(result.stderr).strip()
+        raise SystemExit(f"Cannot verify Git before acceptance transfer: git merge-tree: {detail}")
+    return result.returncode == 0 and os.fsdecode(result.stdout).strip() == merged
+
+
 def _has_uncommitted_work(worktree: Path) -> bool:
-    for entry in _git(worktree, "status", "--porcelain", "-z").split("\0"):
+    # Explicit options: the worktree's own configuration may hide such files.
+    for entry in _git(worktree, "status", "--porcelain", "-z", "--untracked-files=all",
+                      "--ignore-submodules=none").split("\0"):
         if not entry:
             continue
         path = worktree / entry[3:]
@@ -122,17 +186,35 @@ def _has_uncommitted_work(worktree: Path) -> bool:
     return False
 
 
+def _is_task_worktree(name: str, checked_out: str, own_branches: set[str]) -> bool:
+    """Does the dispatcher use this directory name for one of these agents and this task?
+
+    It appends -2, -3 ... or a runtime id when the plain name is taken. A task
+    whose own id ends that way has its default branch checked out there.
+    """
+    for branch in own_branches:
+        slug = re.sub(r"[^a-z0-9._-]+", "-", branch.replace("/", "-", 1)).strip("-")
+        if name == slug:
+            return True
+        if re.fullmatch(re.escape(slug) + r"-(\d{1,2}|wt-[0-9a-z]+-[0-9a-f]+)", name, re.IGNORECASE):
+            if checked_out != branch + name[len(slug):]:
+                return True
+    return False
+
+
 def unsaved_work(task: Mapping[str, Any], root: Path) -> str | None:
-    """Work of the outgoing owner that the new owner could not see, or None."""
-    own_branch = _task_branch(task["owner"], task["id"])
-    branches = {str(name).strip() for name in (own_branch, task["candidate_branch"], task.get("execution_branch")) if name}
-    # Same directory name as the dispatcher gives this owner and task.
-    directory = re.sub(r"[^a-z0-9._-]+", "-", own_branch.replace("/", "-", 1)).strip("-")
+    """Work on this task that the new owner could not see, or None."""
+    # After an earlier transfer the collection continues in the first owner's worktree.
+    agents = {task["owner"], *(task.get("previous_owners") or [])}
+    agents.add((task.get("candidate_review_handoff") or {}).get("owner") or task["owner"])
+    own_branches = {_task_branch(agent, task["id"]) for agent in agents}
+    branches = {*own_branches, task["candidate_branch"].strip(), collection_branch(task)}
     tips = []
     for block in _git(root, "worktree", "list", "--porcelain").split("\n\n"):
         entry = dict(line.partition(" ")[::2] for line in block.splitlines())
         path = Path(entry.get("worktree") or root)
-        if path.name != directory and entry.get("branch", "").removeprefix("refs/heads/") not in branches:
+        checked_out = entry.get("branch", "").removeprefix("refs/heads/")
+        if checked_out not in branches and not _is_task_worktree(path.name, checked_out, own_branches):
             continue
         if entry.get("HEAD", "").strip("0"):
             tips.append(entry["HEAD"])
@@ -190,6 +272,13 @@ def guard_acceptance_transfer(
         refuse(f"{', '.join(bound)} develops against this delivery")
     if merge_status != "verified":
         refuse(f"merge {task['merge_sha']} is not verified on the integration trunk ({merge_status})")
+    if not merge_contains_candidate(task, root):
+        refuse(f"merge {task['merge_sha']} is not the merge of candidate {task['candidate_sha']}")
+    branch = collection_branch(task)
+    # The dispatcher and its prompt fall back to a new branch for any other name.
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch)
+            or _run_git(root, "check-ref-format", "--branch", branch).returncode != 0):
+        refuse(f"its branch {branch} cannot be continued")
     reason = unsaved_work(task, root)
     if reason:
         refuse(f"{task['owner']} still has {reason}")
