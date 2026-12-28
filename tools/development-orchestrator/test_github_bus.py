@@ -1503,7 +1503,8 @@ class FakeGitHub:
                  "conclusion": (job["conclusion"] or "").upper(), "startedAt": run["created_at"],
                  "detailsUrl": job["html_url"]}
                 for run in self.runs if run["head_sha"] == self.pr["headRefOid"] for job in self.jobs[run["id"]]
-                if job["id"] != getattr(self, "hidden_job", None)]
+                if run["id"] != getattr(self, "hidden_run", None)
+                and job["id"] != getattr(self, "hidden_job", None)]
             return ok({**self.pr, "statusCheckRollup": rollup})
         if args[:2] == ["pr", "merge"]:
             assert args[args.index("--match-head-commit") + 1] == self.pr["headRefOid"]
@@ -2605,6 +2606,43 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.premerge.assert_called_once()
         self.assertEqual(self.task()["candidate_branch"], self.BRANCH)
         self.assertEqual(self.hub.merges, 0)
+
+    def _merged_split_ci(self):
+        """#672: only the PR jobs appear in the rollup, including the unexpanded matrix."""
+        created = self.hub.now.isoformat()
+        self.hub.now += timedelta(minutes=1)
+        quick = self.hub.add_run("pull_request", {
+            "quick-checks": "success", "contracts-and-documentation": "skipped",
+            "ux5-uat": "skipped", "ux5-browser-evidence": "skipped",
+            "database-runtime-and-isolation": "skipped"})
+        self.handoff()
+        self.approve()
+        self.sync()
+        full = self.hub.runs[-1]
+        self.assertEqual(full["event"], "workflow_dispatch")
+        self.hub.finish(full, **{"quick-checks": "skipped"})
+        self.hub.hidden_run = full["id"]
+        self.assertEqual(self.shown(self.sync()), ("integrating", "success", "success", "success"))
+        for run in (quick, full):
+            repo = {"full_name": self.hub.REPO}
+            run.update(pull_requests=[], repository=repo, head_repository=repo,
+                       updated_at=self.hub.now.isoformat())
+            for job in self.hub.jobs[run["id"]]:
+                job["run_attempt"] = 1
+        github_bus._FINISHED_RUN_JOBS.clear()
+        return quick, full, self._merged_pr(5, created)
+
+    def test_merged_split_ci_settles_once_without_dispatch_rollup(self):
+        quick, full, pr = self._merged_split_ci()
+        accepted = self.sync()
+        self.assertEqual(self.shown(accepted), ("acceptance", "success", "success", "success"))
+        self.assertEqual((accepted["merge_sha"], accepted["ci_run_url"], accepted["full_check_run_url"]),
+                         (pr["merge_commit_sha"], full["html_url"], full["html_url"]))
+        for _ in range(3):
+            self.assertEqual(self.sync(), accepted)
+        self.assertEqual(quick["pull_requests"], [])
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (1, 1))
+        self.assertEqual(len(self.events("candidate_full_check_requested")), 1)
 
     def test_quick_pass_review_one_full_check_then_merge(self):
         self.hub.quick_run()
