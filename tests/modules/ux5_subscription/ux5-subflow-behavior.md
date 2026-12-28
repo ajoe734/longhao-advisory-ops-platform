@@ -2597,3 +2597,38 @@ PY
 |ux_v5_acceptance_report|缺，VM 未啟動服務、瀏覽器或容器|同版 PG16 正式儲存路徑、Windows、1440×900 繁中及 1280×800 的 L、權限拒絕、未知、重查與恢復證據。託管環境依 §8 的 subscription-layout.test.mjs 執行並記錄 SHA、run、job、原件與略過項|
 
 歷次合成樹與舊候選的測試不作這兩項登錄。新一輪僅變更 docs/modules/M02-contracts_entitlements.md、M10-crm.md、M14-finance_control.md 及本交付文件。可用 `git diff --name-status 9cc5ed18...HEAD` 查整體交付路徑。
+
+### 11.52 UC-04-D 生效前終止與 M11 缺序（未解）
+
+#688 的 `3d1c8952f2d3218cbb2344e671030dec319f290a`，對照 dev `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。使用合成身分、記憶體儲存及既有 HTTP 測試，保留正式命令、outbox、派送與消費者。以下探測只讀取案例執行後的紀錄。
+
+|觸發條件|實際結果|修復邊界與必要回歸|
+|---|---|---|
+|兩項服務承接後，付款及生效前即終止。M02 的 `terminate_contract` → `_land_termination`，正常 `SyntheticWorld.relay`。|兩項權益撤銷。M11 已記兩筆獨立的 `contract.service_ended`。contract 流只有序號 1 的 `contract.terminated`。M09、M10、M14 applied，M11 的 `M11EventConsumer._apply` 找不到服務期間而拋 NotFoundError，`_deliver` 記 failed，待重試 0。|完整訂閱仍無前一筆生效事件可補。須可稽核地接收合法終止且重放無副作用，不得虛構生效期間、建立歸屬或吞掉未知契約。|
+|續訂授權、生效、撤回、終止依序為 1 至 4。前輪 dispatch 的 M02 outbox 探測刻意反向交付。|目前 registry 僅讓 M11 收到 2、4。順送皆 applied。反送 4 failed，2 applied，M11 的 terminated_at 仍空。|M11 須驗證並記錄 1、3 的序號與稽核，保留服務、歸屬及 outbox。缺序先 retry，補送後驗終止時間、重放及 PG16。|
+
+第一列重現命令如下。原案例 1 過、93 未選，額外派送斷言得到 `['failed']`，整體退出 1。
+
+```bash
+PYTHONPATH=apps/api/src:. python3 - <<'PY'
+import pytest
+class Check:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_call(self,item):
+        yield
+        w=item.funcargs["harness"].world
+        print([(e["event_type"],e["sequence_no"]) for e in w.events if e["aggregate_type"]=="contract"])
+        print([(d.event_type,d.target,d.status,d.code) for d in w.deliveries if d.event_type.startswith("contract.")])
+        print("retries",len(w._retries))
+        self.results=[d.status for d in w.deliveries if d.event_type=="contract.terminated" and d.target=="M11"]
+check=Check()
+result=pytest.main(["-qs","tests/modules/ux5_subscription/test_ux5_subflow_behavior.py","-k","two_service_termination_before_payment"],plugins=[check])
+if result:
+    raise SystemExit(result)
+assert check.results==["applied"], check.results
+PY
+```
+
+`PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/modules/ownership_pool/test_consumer.py -k 'sequence_gap or terminated_event_for_unknown_contract'` 退出 1，1 敗、1 過、11 未選。序號 5 得 applied，預期 retry。部分訂閱令 `longhao_platform.event_ordering.is_sequence_gap` 放行。未知契約測試明確要求序號 1 拋 NotFoundError。其 fixture 與合法生效前終止都可在沒有服務期間時送來相同結構的事件。`api/build_contracts.py` 的終止 payload 沒有生效歷史欄位。不可只依序號 1 一律放行。
+
+請 Supervisor 協調 M11 owner 及事件 steward 確認如何辨識合法生效前終止，保留未知契約負向測試。若變更 payload，須同步核對所有訂閱端的欄位驗證與歷史重放。M11 consumer、測試及模組文件目前不在本卡寫入範圍。此輪只補證據，沒有修改契約或 migration。§11.51 兩項合併版驗收均仍缺。
