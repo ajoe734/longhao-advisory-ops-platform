@@ -355,3 +355,35 @@ run13 -q --tb=short tests/modules/analytics/test_ux5_remaining_product_gaps.py -
 ```
 
 未組裝整檔回歸三項各 exit 0，execution_view.log 23 過、execution_outcomes.log 13 過、member_subflow_behavior.log 31 過及 11 預期失敗（未接入 MemberPortfolioEventConsumer 時的 product_gap），合計 67 過、11 xfailed、0 skipped。未重跑全部組裝案例、PG 或全庫。未改 UI、API、事件、migration 或接合包。六流程、G1–G23 和四畫面其餘證據及限制沿用上文，最終候選由交接指向，新版 hosted 圖片、同版獨審與完整 CI 分別核對。UX5-MEMBER 的 UX5-RESEARCH 相依、operational_acceptance_sha、ux_v5_acceptance_report 與正式用途核定維持待辦。
+
+## PR #668 同步 dev 後重驗 analytics 422 與會員接合
+
+舊候選 `4a47490a956aee019e4447ed66759d44f937c2c3` 的 [CI 工作 161240458925](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52144384660/job/161240458925) 失敗。Codex2 在原分支合併 dev `2a3368bcf5ddd06321de397378f39c1f663351a5`，含 `a3738cf1d39b7f32742c4e476238ffb0b3c0000b`，得到 `b56db73b1b842c1a6902a5978eaa148fd114d63b`。合併無衝突，後續只更新本紀錄。相對 dev 的 42 個檔案見 `git diff --name-only 2a3368bc b56db73b`。沒有另改 analytics、SUBSCRIPTION、共用檔、UI 或 migration。
+
+依第三輪程序在隔離副本組裝上述合併版。complete-flow.patch SHA-256 `25e8453e2fc586e8be92b0da7cc568d8fcede2f98f5c663abd4f09f31e2daa26`，23 檔，組裝 tree `f37644630f479667e277d51a5af95959f16698c7`。正向套用、反向 --check 和兩側 diff --check 均 exit 0。最終候選含本文件，須重新計算其 tree。以下用 Python 3.12，沿用上文 run13，加 -p no:cacheprovider。工作樹記錄在 .artifacts/round9。
+
+```bash
+export PYTHONPATH=.:apps/api/src:tests/modules/member_portfolio
+A=tests/modules/analytics/test_ux5_remaining_product_gaps.py
+K=g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering
+M=tests/modules/member_portfolio
+python -m pytest -p no:cacheprovider -q --tb=short "$A" -k "$K"
+# 組裝後
+run13 -q --tb=short "$A" tests/modules/service_cases/test_ux5_service_subflow_behavior.py tests/modules/decision/test_ux5_source_{authority,recovery}.py -k "$K or test_b_e01_withdrawn_research or test_every_timeout_is_atomic or test_retain_original_cannot"
+for script in check_contract_generator_parity validate_contracts validate_docs validate_sql; do python scripts/$script.py; done
+# 兩側
+node --test "$M"/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs tools/ux5-member-browser/test_member.mjs
+npm run typecheck --prefix apps/admin
+run13 -v -rs --tb=short "$M"/test_ux5*.py qa/test_ux_v4_member_{portfolio,research}.py tools/ux5-member-browser/test_receipt.py
+```
+
+| 觸發與檢核依據 | 實測及限制 |
+| --- | --- |
+| analytics G6/G9，CRM source-case 首次 interested | old.log 1 敗 44 未選，exit 1，原測試第 1396 行 POST 422。dev 的同一測試補入 contacted_at、channel、need_summary 等欄位，new.log 1 過 52 未選，exit 0。組裝後含客服撤回與決策 A 回歸 cross.log 4 過 98 未選，exit 0 |
+| 接合包與新版 analytics/module_facts.py 共存 | 四支 scripts 各 exit 0，同名 log。產生器一致，335 操作、657 schemas、76 事件，文件與 14 個 SQL 檔語法通過 |
+| 四畫面用戶端與收據檢查 | raw、assembled 各 146 過 0 略過，型別檢查皆過，exit 0，見兩側 -node.log、-ts.log。未在 VM 啟動瀏覽器或預覽服務 |
+| UC-09-A 至 UC-10-C，30 步、14 例外與 G1–G23 | 逐案對照 [既有步驟與 G 表](../../../../tests/modules/member_portfolio/ux5-member-subflow-behavior.md)。本次 subflow_behavior 原版 31 過、G7×2、G9–15、G20、G23 共 11 xfail，組裝 42 過。兩側 G4 受限顧問工作區、G5 來源與時點皆過，PG store 各 78 過 |
+| 未組裝主機與旅程前置條件 | raw.log 整批 exit 1，232 過、17 略過（需組裝）、11 xfail、1 敗。含額外執行的組裝專用 test_receipt.py，拒絕殘缺收據通過，test_journey 第 16 行因 M02 未註冊 member_portfolio_consumer 失敗。會員與 QA 子集 231 過，未把整批視為通過 |
+| 接合主機與同一旅程 | assembled.log exit 0，260 過、1 略過（test_ux5_recorded_gap_fix.py:1178 僅舊主機）、0 xfail、0 敗。顯式接入 consumer 後旅程通過，未改測試或降低斷言 |
+
+最終 SHA、PR #668 與 hosted 原件由交接及同版執行紀錄綁定。舊版 Chrome、獨審與 CI 不沿用。共享接合仍須各 steward 接回，SUBSCRIPTION 事件由既有寫入者處理。母卡 UX5-MEMBER 保留 UX5-RESEARCH 相依、operational_acceptance_sha、ux_v5_acceptance_report、R 口徑核定及真實供應商驗收。
