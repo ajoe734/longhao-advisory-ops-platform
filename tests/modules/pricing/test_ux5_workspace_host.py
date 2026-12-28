@@ -105,8 +105,10 @@ class PlanBooks:
 class Provider:
     def __init__(self):
         self.sent, self.lookups, self.lost = {}, [], False
+        self.attempts = []
 
     def send_once(self, key, customer, document):
+        self.attempts.append(key)  # The worker catches exceptions. Count even a rejected duplicate.
         assert key not in self.sent
         self.sent[key] = (customer, document)
         if self.lost:
@@ -515,7 +517,8 @@ def test_without_company_sources_the_case_is_real_and_every_step_is_refused(tmp_
 
 
 def test_missing_assessment_source_leaves_plans_and_quotes_working(tmp_path):
-    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator())
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", admin_root=tmp_path / "no-admin"),
+                                        authenticator=TwoTenantAuthenticator())
     company = Company(existing_world(runtime).tenant_id)
     host = install_pricing(runtime, PricingSources(
         quote_repository=SQLiteQuoteRepository(tmp_path / "q.sqlite3"), plan_repository=PlanBooks(), quotes=company,
@@ -1213,7 +1216,8 @@ def test_dates_come_from_the_service_the_case_is_about(desk):
 
 def restarted(desk):
     """The same databases and provider in a new process. Nothing kept in memory survives."""
-    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator())
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", admin_root=desk.path.parent / "no-admin"),
+                                        authenticator=TwoTenantAuthenticator())
     runtime._synthetic_world = desk.world
     workers = list(desk.world.workers)
     company, assessments = desk.company, Assessments(desk.company)
@@ -1297,6 +1301,7 @@ def test_an_unresolved_delivery_stops_new_terms_until_the_original_is_found(desk
     for _ in range(2):
         restarted(desk).deliver(tenant)
     assert desk.provider.lookups.count(digest) == looked + 2
+    assert desk.provider.attempts.count(digest) == 1
     assert [entry.get("outcome") for entry in journal(desk, case)] == [None, "sent"]
     assert len(desk.provider.sent) == before + 1
     assert desk.view(case, OPS)["quote"]["standing"]["delivery"] == "confirmed"
@@ -1359,7 +1364,8 @@ def test_a_formal_platform_reports_an_unread_application_as_unknown(tmp_path):
 
     @contextmanager
     def platform(**sources):
-        runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=False),
+        runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=False,
+                                                          admin_root=tmp_path / "no-admin"),
                                             authenticator=TwoTenantAuthenticator())
         assert existing_world(runtime) is None
         supplied = PricingSources(
@@ -1801,6 +1807,7 @@ def serve(listen):
                 desk.books.down = request["on"]
             elif name == "effects":
                 return {"unchanged": unchanged and desk.business() == books, "sent": len(desk.provider.sent),
+                        "attempts": desk.provider.attempts, "lookups": desk.provider.lookups,
                         "failures": len(desk.world.failures)}
             else:
                 raise ValueError(name)

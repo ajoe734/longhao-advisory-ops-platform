@@ -338,6 +338,27 @@ const cases = [
     await ui.shot("UC-13-C-E03-revised");
     await ui.deliveries(1);
   }, shots: ["UC-13-C-E03-delivery", "UC-13-C-E03-found", "UC-13-C-E03-revised"] },
+  { id: "UC-13-C-E03-expired", sends: 1, async run(ui) {
+    const id = await ui.scenario("approved");
+    await ui.act("provider", { lost: true });
+    await ui.open("contract-operator", id);
+    await ui.press("預覽對客報價", "送出此版報價");
+    await ui.see(/已登記送出/);
+    await ui.act("receipt", { outcome: "unknown" });
+    await ui.act("later", { by: { days: 4 } });
+    await ui.act("terms", { terms: { amount: "37000.00" } });
+    await ui.act("restart");
+    await ui.open("sales", id);
+    await ui.press(READ);
+    await ui.see(/報價已過期/, /查明原件前不能改價重送或撤回/);
+    await ui.lacks("建立修訂版");
+    await ui.shot("UC-13-C-E03-expired");
+    await ui.act("provider", { lost: false });
+    await ui.act("restart");
+    await ui.press(RELOAD);
+    await ui.see(/報價已過期/, /供應端已確認收件/);
+    await ui.deliveries(1);
+  }, shots: ["UC-13-C-E03-expired"] },
   { id: "S13.3-rejected", state: "拒絕／過期", async run(ui) {
     const rejected = await ui.scenario("rejected");
     await ui.open("sales", rejected);
@@ -603,7 +624,11 @@ function recorder(exchanges, at) {
 function steps(platform, driver, exchanges, at) {
   let name, sent = 0, delivered = 0;
   const effects = () => platform.ask({ do: "effects" });
-  async function settle() { delivered += (await effects()).sent - sent; }
+  async function settle() {
+    const result = await effects();
+    assert.equal(result.attempts.length, result.sent, "duplicate delivery attempted");
+    delivered += result.sent - sent;
+  }
   return { ...driver,
     async scenario(next) {
       if (name) await settle();  // sends made while preparing the next case are not the ones under test
