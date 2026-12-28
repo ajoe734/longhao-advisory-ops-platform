@@ -509,3 +509,38 @@ def test_consumer_applies_review_revision_received_and_marks_stale_candidate_sup
             expected_version=4, idempotency_key="revision-received-sign",
         )
     assert blocked.value.code == "source_candidate_superseded"
+
+
+@pytest.mark.parametrize("source", ["worker", "query"])
+def test_verified_lookup_returning_after_concurrent_cancellation(m07, analyst, reviewer_pro, reviewer_compliance, signer, monkeypatch, source):
+    from modules.report_signature.signing import SigningDesk
+
+    version = take_to_ready_to_sign(m07, analyst, reviewer_pro, reviewer_compliance, key_prefix="race")["version"]
+    service, provider = m07["service"], m07["signature_provider"]
+    session = service.request_analyst_signature(
+        signer, version["id"], signature_request_body(version, version["required_review_ids"]),
+        expected_version=4, idempotency_key="race-reserve").data
+    desk = SigningDesk(service)
+    lookup = provider.lookup
+
+    def delayed(ref):
+        monkeypatch.setattr(provider, "lookup", lookup)
+        provider.settle(ref, "cancelled")
+        cancelled = desk.query_original(signer, version["id"], session["id"], idempotency_key="race-cancel")
+        assert cancelled.data["result"] == "cancelled"
+        return "verified"
+
+    monkeypatch.setattr(provider, "lookup", delayed)
+    if source == "worker":
+        _expire_signature_request(m07["repository"], session["id"])
+        assert SignatureExpiryReconciler(m07["repository"], provider).run_once("expire").manual_review == 1
+    else:
+        result = desk.query_original(signer, version["id"], session["id"], idempotency_key="race-verified")
+        assert result.data["result"] == "unknown"
+    outcome = desk.signature_status(signer, version["id"])
+    assert outcome["state"] == "mismatch" and not outcome["can_retry"]
+    with pytest.raises(ConflictError, match="contradictory"):
+        service.request_analyst_signature(
+            signer, version["id"], signature_request_body(version, version["required_review_ids"]),
+            expected_version=6, idempotency_key="race-resend")
+    assert len(provider._sessions) == 1
