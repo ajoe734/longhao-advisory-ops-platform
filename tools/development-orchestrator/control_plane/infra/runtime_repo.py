@@ -621,7 +621,8 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
 def _is_pinned_pruned_evidence(run_id: str, record: Mapping[str, Any]) -> bool:
     return (
         _worker_pid_alive_or_unknown(record)
-        or delivery_is_unsettled(record)
+        # A chair wake-up grants no write access, and no receipt will ever name it.
+        or (delivery_is_unsettled(record) and record.get("role") != "chair")
         or _worker_has_unresolved_deliverable(run_id, record)
     )
 

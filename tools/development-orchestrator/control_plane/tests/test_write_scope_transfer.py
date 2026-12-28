@@ -4372,7 +4372,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         with self._r5_resume(lambda: during.append(self._r4_disk_workers()["run-a"])) as spawned:
             self._r5_tick(cfg, state)
             self.assertEqual(len(spawned), 1)
-            self.assertEqual(during[0]["delivery_phase"], "delivering", "the lease must precede the process")
+            self.assertEqual(during[0].get("delivery_phase"), "delivering", "the lease must precede the process")
             lease = self._r4_disk_workers()["run-a"]
             self.assertEqual((lease["status"], lease["pid"]), ("running", os.getpid()))
             self.assertNotIn("delivery_phase", lease)
@@ -4520,13 +4520,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         # No launch record at all: only the lease id stamped on the environment ties the two together.
         cfg = self._configure_board_for_r3()
         stamps: list[str] = []
-        real_deliver = self._r4_delivery
 
         def deliver(req):
-            stamps.append(os.environ["ORCH_DISPATCH_LEASE_ID"])
+            stamps.append(os.environ.get("ORCH_DISPATCH_LEASE_ID", ""))
             raise KeyboardInterrupt
 
-        with real_deliver(deliver=deliver), self.assertRaises(KeyboardInterrupt):
+        with self._r4_delivery(deliver=deliver), self.assertRaises(KeyboardInterrupt):
             self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-ATTRIBUTION", "claude2"))
         self.assertNotIn("ORCH_DISPATCH_LEASE_ID", os.environ)
         self.assertEqual(stamps, list(self._r4_disk_workers()))
@@ -4607,6 +4606,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             runtime.retry_due_workers(cfg, late, {"providers": {}}, now)
             self.assertEqual(len(delivered), 2, delivered)
             self.assertEqual(late["workers"][parent]["status"], "retried")
+            # A rotation or fallback names the parent too, and is refused for the same reason.
+            ok, outcome, _ = self._r4_start(
+                cfg, later, self._r4_request("UX5-BONUS", "codex2"), parent_run_id=parent,
+            )
+            self.assertEqual((ok, outcome), (False, "dispatch_event_already_delivered"))
             # The same once both attempts have left the worker history.
             self._r4_reload_and_save(cfg)
             self.assertEqual(self._r4_disk_workers().get(parent), None)
