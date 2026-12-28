@@ -19,27 +19,40 @@ const { JSDOM } = require("jsdom");
 const { build } = require("vite");
 // Python verifies the full tree. Here we build only the actual admin subtree.
 const base = "423b9079a68d6175e3a73fc34d47acb5d93732ae";
-const hasBase = spawnSync("git", ["-C", root, "cat-file", "-e", base + "^{commit}"]).status === 0;
 const patch = join(root, "database/proposals/ux-v5/refund/refund-lifecycle.patch");
 const bytes = readFileSync(patch);
 assert.equal(createHash("sha256").update(bytes).digest("hex"),
   "5ec5e3269009bf1fb2d5023bca74ad5f26589151e5865c0a51ca4587a120b61c", "refund proposal integrity");
-if (!hasBase) {
-  assert.equal(execFileSync("git", ["-C", root, "rev-parse", "--is-shallow-repository"], {encoding:"utf8"}).trim(),
-    "true", "missing pinned refund baseline in full checkout");
+// Only the temporary repository receives objects, FETCH_HEAD and shallow metadata.
+const env = {...process.env, GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1"};
+for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE"]) {
+  delete env[key];
 }
+const git = (...args) => execFileSync("git", args, {cwd: tmp, env, encoding: "utf8"}).trim();
+git("init", "--quiet");
+const local = spawnSync("git", ["-C", root, "cat-file", "-e", base + "^{commit}"], {env});
+try {
+  const source = local.status === 0 ? root : git("-C", root, "remote", "get-url", "origin");
+  // Keep the origin URL out of command-line diagnostics.
+  execFileSync("git", ["fetch", "--quiet", "--no-tags", "--depth=1", "baseline", base], {
+    cwd: tmp, timeout: 90000,
+    env: {...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "remote.baseline.url", GIT_CONFIG_VALUE_0: source},
+  });
+} catch (cause) {
+  throw new Error("cannot fetch pinned refund baseline " + base, {cause});
+}
+assert.equal(git("rev-parse", "FETCH_HEAD^{commit}"), base);
+assert.equal(git("rev-parse", base + "^{tree}"), "1461d856180e6071b4fe34615fdc1ccf76a953fe");
 execFileSync("tar", ["-x", "-C", tmp], {
-  input: execFileSync("git", ["-C", root, "archive", hasBase ? base : "HEAD", "apps/admin"], {maxBuffer: 64 << 20}),
+  input: execFileSync("git", ["archive", base, "apps/admin"], {cwd: tmp, env, maxBuffer: 64 << 20}),
 });
-execFileSync("git", ["apply", "--include=apps/admin/**", "--whitespace=error"], {cwd: tmp, input: bytes});
-if (hasBase) {
-  const files = [...bytes.toString().matchAll(/^index \w+\.\.(\w+) \d+\n--- a\/apps\/admin\/.+\n\+\+\+ b\/(.+)$/gm)];
-  assert.equal(files.length, 7);
-  for (const [, hash, file] of files) {
-    assert.equal(execFileSync("git", ["hash-object", join(tmp, file)], {encoding:"utf8"}).trim(), hash, file);
-  }
+execFileSync("git", ["apply", "--include=apps/admin/**", "--whitespace=error"], {cwd: tmp, env, input: bytes});
+const files = [...bytes.toString().matchAll(/^index \w+\.\.(\w+) \d+\n--- a\/apps\/admin\/.+\n\+\+\+ b\/(.+)$/gm)];
+assert.equal(files.length, 7);
+for (const [, hash, file] of files) {
+  assert.equal(git("hash-object", "--no-filters", file), hash, file);
 }
-// Shallow CI may include unrelated CRM edits in this shared file.
 assert.doesNotMatch(readFileSync(join(admin, "src/screens/operations.tsx"), "utf8"), /\bRefundScreen\b/);
 symlinkSync(join(root, "apps/admin/node_modules"), join(admin, "node_modules"), "dir");
 writeFileSync(join(admin, "probe.tsx"), `
