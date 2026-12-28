@@ -1,6 +1,6 @@
 # UX5-LEDGER-DEV-11｜固定合併版收證與交回
 
-本卡交 Antigravity 獨審工具。母卡 UX5-LEDGER 保留 [PR 665](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/665) 與原件。C 為 `24c2c462c7b7e91c04c868c043fe0a3196e3680f`，產品 M 為 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`。工具自 dev `04403c090d633c0a865cdd1f23fa7d3928461351` 分出，精確工具 head 見 PR、handoff 及該輪 checkout.json。Git 未列出母卡工作樹，卡片為 acceptance，未列租約，無法核實已移除工作樹的未提交檔案。未動母卡分支及原件。
+本卡交 Claude 獨審工具。母卡 UX5-LEDGER 保留 [PR 665](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/665) 與原件。C 為 `24c2c462c7b7e91c04c868c043fe0a3196e3680f`，產品 M 為 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`。工具自 dev `04403c090d633c0a865cdd1f23fa7d3928461351` 分出，精確工具 head 見 PR、handoff 及該輪 checkout.json。Git 未列出母卡工作樹，卡片為 acceptance，未列租約，無法核實已移除工作樹的未提交檔案。未動母卡分支及原件。
 
 ## 盤點與判定
 
@@ -53,3 +53,17 @@ python3 -B "$D/run_ledger.py" pair "$TOOL_SHA" "$RUN_ID-$ATTEMPT" "$PG_DIR" "$PG
 
 3. 未參與者第一輪列完所有工具及原件問題，附 run、job、artifact、摘要、分母及缺件。由母卡原負責人接回 operational_acceptance_sha 與 ux_v5_acceptance_report。尚無 hosted 原件，兩鍵均未登錄。工具不變更 API、事件、產品、資料庫或驗收狀態。
 4. 真實供應商、銀行、金流及會計接收方未驗。核決金額、認列、分攤與獎金政策、付款日程及科目待公司具名核定。
+
+## PR #691 同步 #692 後的回歸
+
+[舊快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52260643743/job/161613368598) 在工具 `ae5e34e1b9474901f33d685bf9a331d983334b12` 的 G14 撤約後部分退款預覽收到 409。依 [CRM 期間定位](../../tests/modules/crm/ux5-attribution-crm-flows.md)，月底測資可沖回 125 元，低於退款 500 元。正常合併 dev `640649903569935fa3451967f363dddb0c3f2010`（#692），沿用其合成期間修正。同步後 `3510e31e0be52ccbb2e77097cc10d8a7e1d55917` 至交審 head 僅更新本文件。產品仍固定 M。
+
+```sh
+export PYTHONPATH=apps/api/src:.
+python3 -B -m pytest -q tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling
+python3 -B -m pytest -q -rs tests/modules/crm
+```
+
+Python 3.12.3 單案 1 通過，CRM 全組含該案 235 通過，均 0 失敗、0 略過、退出 0，各有一則 Starlette 棄用警告。上方工具命令重驗 Python 2、Node 22.23.5 共 4 項通過，均 0 失敗、0 略過，Vite 119 模組，三者退出 0。未重跑母卡 361 項。
+
+本輪查詢預設分支的 ux5-ledger-evidence.yml 回傳 HTTP 404。待工具獨審及原生工作流可用後再收同輪 PG16 與 Windows 原件。母卡 F-E01/F-E02 的重複收款、部分付款後超收與失敗後重試仍待裁決。G14 回歸不解除上述問題或五項畫面缺件。
