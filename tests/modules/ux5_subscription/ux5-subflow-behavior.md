@@ -3106,3 +3106,35 @@ dev 與共同基底 `640649903569935fa3451967f363dddb0c3f2010`，#688 前版 `6b
 (cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs) # D
 run_cases tests/modules/ux5_subscription qa/test_ux_v5_subscriptions.py --disable-warnings # E
 ```
+
+### 11.71 UC-04-D 續約指示在 M11 的路由與 M14 隔離結果
+
+#688 草稿，dev 基底 `640649903569935fa3451967f363dddb0c3f2010`，前版 `c6ef6df20456c51945cd05085496a477a5d706bf`，路由版 `fe479c4f56b09d3004bf8724e9d52f2077a82528`。沿用 §11.58 的環境與 run_cases，另加 --disable-warnings。使用合成身分，未啟動產品服務。
+
+#### #711 協作邊界
+
+兩檔接手時及本輪均無未提交修改。以下為 `git diff --numstat origin/dev c6ef6df2 --` 加對應路徑的結果。
+
+|檔案與差異|保留用途|
+|---|---|
+|tests/modules/refund/test_ux5_refund_subflow_behavior.py +4 / −3|Desk.end 改用 termination_request 建立綁定客戶、契約、兩個時間與退款條件的終止原件。保留 #711 付款佈置。|
+|tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py +124 / −10|B-E02 客訴已解決未結案時只移除續約操作。F-E04 分開不續約與明示終止，核對原件、拒絕稽核、版本、重放、收件、款項、原權益到期及終止在 tick 前即撤權。保留 G12。L709 精確清單仍只有 M10、M14，接合時須加 M11 applied，且保留 L707 零失敗與後續財務讀回。|
+
+#### 重現與驗證
+
+```bash
+run_cases tests/modules/contracts_entitlements/test_renewal_instructions.py -k renewal_routed # A
+python3 api/build_contracts.py && python3 scripts/validate_contracts.py # B
+python3 "$h/contract_relay_probe.py" # C
+run_cases tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04 # D
+run_cases tests/modules/ownership_pool -rs # E
+run_cases tests/modules/contracts_entitlements tests/modules/subscriptions -rs # F
+```
+
+|觸發情境|舊版與路由版、原始碼及限制|
+|---|---|
+|付款前授權，生效事件排在第二筆|前版加 A 退出 1，M11 收件為空。api/build_contracts.py 的 evt 補 M11，再生 events/registry.json。SyntheticWorld.relay 按登錄投遞，沿用 ownership_pool/plugin.py 的 _synthetic 與 workers/tasks/ownership_pool/consumer.py 的 M11EventConsumer。A 初測誤以為無政策也會分派，核對 _ensure_pool_baseline 後改驗無分派。A 1 過 29 未選，先收指示無期間，生效後才有正確客戶期間。B 退出 0，359 操作、703 schema、83 事件，656 正向及 669 負向。未改事件內容、權限或 migration。|
+|C 逆序 4、3、2、1|前版 M11 只收到 4、2，零套用。路由版來源 1 過，M10、M11 依序套用 1–4，重播均 duplicate。另以同一 ReverseDelivery 掛入 contract_source_replay 單獨核對 probe.terminated 為真及 probe.audits 依序為指示、生效、指示、終止四筆，退出 0。C 整體退出 1，AssertionError: {'M10': [1, 2, 3, 4], 'M14': [], 'M11': [1, 2, 3, 4]}。M14 第 1、3 筆 failed/ValidationError，2、4 持續 retry/sequence_gap，生效和終止均受阻。|
+|D F-E04|兩版各退出 1，明示終止 1 過，不續約 1 敗，19 未選。L707 world.failures 指向 M14，ValidationError: event type is not consumed by M14。未到達後續收件與到期斷言。M02 無法獨立合入，不交審。待 #711 合併後普通同步，重整既有 handoff/finance.patch，接同一收件與持久化路徑，重跑 C、D。|
+|E、F 模組回歸|E 277 過，含 PG 16.2、重啟、缺序及跨租戶。F 94 過，含 A。各退出 0、一則警告，無跳過。PG 使用 §11.65 的測試組裝，未驗正式部署。|
+|operational_acceptance_sha、ux_v5_acceptance_report|均缺。保留 §11.51、11.65、11.68 其餘未解項，UC-11-F 未通過。本輪無畫面變更，未執行瀏覽器或真實外部驗證。待同版獨審、完整 CI、合併及 1440×900 繁中驗收。|
