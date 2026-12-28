@@ -25,6 +25,7 @@ export interface QuoteRead extends QuoteHead {
   application_conditions?: string[];
   contract_impact?: string;
   period_conflict?: {status: string; affected_days?: number};
+  returned_fields?: string[];
 }
 
 export interface QuoteDocument {
@@ -73,10 +74,11 @@ async function request(fetcher: typeof fetch, id: string, suffix: string, init: 
   if (!response.ok) {
     const ref = response.headers.get("X-Correlation-Id") ?? value?.correlation_id;
     // Only the plan gate's own code is kept. Other details may hold provider text.
-    const block = value?.code === "QUOTE_PLAN_BLOCKED" || value?.code === "QUOTE_PREVIEW_UNAVAILABLE"
-      ? String(value.detail ?? "").split(":")[0]! : "";
+    const known = value?.code === "QUOTE_CHANGE_BLOCKED" ? changeBlocks
+      : value?.code === "QUOTE_PLAN_BLOCKED" || value?.code === "QUOTE_PREVIEW_UNAVAILABLE" ? planBlocks : {};
+    const block = String(value?.detail ?? "").split(":")[0]!;
     throw new QuoteError(response.status, value?.code, validId(ref) ? ref : undefined,
-      Object.hasOwn(planBlocks, block) ? block : "");
+      Object.hasOwn(known, block) ? block : "");
   }
   check(value?.quote_id === id && response.status === (init.method === "POST" && !suffix ? 201 : 200));
   return { value, headers: response.headers };
@@ -103,10 +105,10 @@ export async function readQuote(fetcher: typeof fetch, id: string, version?: num
   }
   check((value.delivery_requested === undefined || typeof value.delivery_requested === "boolean")
     && (value.contract_impact === undefined ||
-      ["contract_review", "application_review", "no_application", "verify_before_action"].includes(value.contract_impact))
+      Object.hasOwn(contractImpacts, value.contract_impact))
     && (value.status === undefined || statuses.includes(value.status))
     && (value.customer_reason == null || typeof value.customer_reason === "string")
-    && [value.changes, value.application_conditions].every(a => a === undefined ||
+    && [value.changes, value.application_conditions, value.returned_fields].every(a => a === undefined ||
       (Array.isArray(a) && a.every(item => typeof item === "string")))
     && (value.diff === undefined || (Array.isArray(value.diff) &&
       value.diff.every((item: {field: string; before: string; after: string}) =>
@@ -164,7 +166,12 @@ export async function checkAcceptance(fetcher: typeof fetch, current: QuoteHead)
   check(value.version === version && headers.get("ETag") === etag && typeof value.accepted === "boolean");
   const conditions: string[] = value.application_conditions ?? [];
   check(Array.isArray(conditions) && conditions.every(item => typeof item === "string"));
-  return { accepted: Boolean(value.accepted), conditions, blocked: typeof value.blocked === "string" ? value.blocked : "" };
+  const { status, application_id: application } = value as { status: QuoteStatus; application_id?: string };
+  // The answer and whatever stops it are separate facts. The server sends an application only after checking its terms.
+  check(statuses.includes(status) && (status === "accepted") === value.accepted
+    && (application === undefined || (value.accepted && validId(application))));
+  return { accepted: Boolean(value.accepted), status, conditions, application,
+    blocked: typeof value.blocked === "string" ? value.blocked.split(":")[0]! : "" };
 }
 
 // Host-provided originals. None of the document, actor, action or outcome is writable in the HTTP body.
@@ -172,7 +179,8 @@ export type QuoteWork = { document: QuoteDocument } & (
   | { operation: "create_quote"; opportunity_id: string; terms_ref: string }
   | { operation: "send_quote"; digest: string }
   | { operation: "revise_quote"; terms_ref: string }
-  | { operation: "decide_quote"; digest: string; evidence_id: string; action: "approve" | "return" | "withdraw"; reason?: string }
+  | { operation: "decide_quote"; digest: string; evidence_id: string; action: "approve" | "return" | "withdraw"; reason?: string;
+    fields?: string[]; hold?: string }
   | { operation: "receive_quote_receipt"; digest: string; evidence_id: string }
 );
 
@@ -272,7 +280,28 @@ export const planBlocks: Record<string, string> = {
   capacity_insufficient: "方案容量不足，已停止新承接", suspended: "方案已暫停新承接",
   superseded: "方案已有新版，請依現行版本修訂", expired: "方案已到期",
   terms_mismatch: "固定條件與核定方案不符，請修訂後重送",
+  contract_not_effective: "原契約已終止或尚未生效，不能據此提出、送出或承接報價",
+  source_unavailable: "容量或方案來源待確認，暫不可承接",
 };
+/** Why the terms may not change yet. Commands refuse the same cases. */
+export const changeBlocks: Record<string, string> = {
+  reply_unknown: "回執未知，請先查明原版的交付與同意，不能改價重送或撤回",
+  application_unknown: "原申辦待查，查明前不能修訂或撤回已接受的報價",
+  application_open: "已有申辦引用這份同意，請先在 UC-04 結束原申辦，再提出新條件",
+  contract_exists: "正式契約已存在，變更、終止或退款請走 UC-04／UC-16，不能以報價代替",
+};
+export const contractImpacts: Record<string, string> = {
+  contract_review: "已有契約，變更或終止請走 UC-04／UC-16", application_review: "已有申辦進行中",
+  application_closed: "原申辦已結束", no_application: "尚無申辦", verify_before_action: "申辦待查，請先核對原申辦與契約",
+};
+/** Labels of the fixed terms, for differences and returned items. */
+const termLabels: Record<string, string> = {
+  service_code: "服務代碼", service_scope: "服務內容", offer_version: "方案版本", package_version_id: "契約包版本",
+  tax_mapping_version: "稅務對照", amount: "固定費用", currency: "幣別", billing_interval: "計費週期",
+  service_start: "服務起日", service_end: "服務迄日", relationship: "與原約關係", start_condition: "開始條件",
+  withdrawal_condition: "撤回條件", valid_from: "報價起始", valid_until: "報價截止",
+};
+export const termLabel = (name: string) => termLabels[name] ?? name;
 
 export const planStates: Record<string, string> = {
   draft: "方案草案", pending_approval: "待核准", returned: "已退回", effective: "可承接", scheduled: "尚未生效",
@@ -301,10 +330,28 @@ export interface PlanReply {
   changes?: string[];
   gaps?: string[];
   review?: {actor_id: string; decided_at: string; reason: string | null};
-  selling?: {number: number; status: string};
-  capacity?: {committed: number; overloaded: boolean; next_available_on: string | null};
+  selling?: PlanRelease;
+  capacity?: PlanCapacity;
+  as_of?: string;
   history: {aggregate_version: number; evidence_id?: string; operation: PlanAction}[];
-  terms: {
+  terms: PlanTerms;
+}
+/** One valid reading of one version. The server leaves it out when it expired or belongs to another version. */
+export interface PlanCapacity {
+  committed: number;
+  overloaded: boolean;
+  next_available_on: string | null;
+  observed_at: string;
+  valid_until: string;
+}
+/** A version with its own conditions, unit and numbers. */
+export interface PlanRelease {
+  number: number;
+  status: string;
+  terms: PlanTerms;
+  capacity?: PlanCapacity;
+}
+export type PlanTerms = {
     name: string;
     service_scope: string | null;
     frequency: string | null;
@@ -316,8 +363,7 @@ export interface PlanReply {
     effective_from: string | null;
     valid_until: string | null;
     costs?: {category?: string; amount: string; currency: string; source_ref: string; allocation_ref?: string | null}[];
-  } & Partial<Record<PlanDetail, string | null>>;
-}
+} & Partial<Record<PlanDetail, string | null>>;
 /** Conditions S13.1 lists beside the price. Null means the company has not decided. */
 export const planDetails = {
   service_hours: "時數", response_scope: "回覆範圍", response_time: "回覆時效", suitability_requirement: "適合度要求",
@@ -329,6 +375,21 @@ type PlanDetail = keyof typeof planDetails;
 export const costKinds: Record<string, string> = {
   labor: "人工", shared_research: "共用研究分攤", data: "資料", platform: "平台",
 };
+function validPlanTerms(terms: PlanTerms) {
+  return terms && text(terms.name)
+    && [terms.service_scope, terms.frequency, terms.amount, terms.currency, terms.capacity_unit,
+      terms.capacity_source_ref, terms.effective_from, terms.valid_until,
+      ...(Object.keys(planDetails) as PlanDetail[]).map(name => terms[name])].every(item => item == null || text(item))
+    && (terms.capacity_limit == null || Number.isInteger(terms.capacity_limit))
+    && (terms.costs === undefined || (Array.isArray(terms.costs)
+      && terms.costs.every(cost => text(cost?.source_ref) && text(cost.amount) && text(cost.currency))));
+}
+function validCapacity(reading?: PlanCapacity) {
+  return reading === undefined || (Number.isInteger(reading?.committed) && reading.committed >= 0
+    && typeof reading.overloaded === "boolean"
+    && (reading.next_available_on === null || date(reading.next_available_on))
+    && Date.parse(reading.observed_at) < Date.parse(reading.valid_until));
+}
 export async function planRequest(fetcher: typeof fetch, source: PlanSource, commandKey?: string): Promise<PlanReply> {
   const write = commandKey !== undefined;
   const { id, operation, reference: ref, version } = source;
@@ -360,25 +421,16 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, com
     check((replayed === "true" || replayed === "false")
       && (value.version === version + 1 || (value.version === version && /^(decide|suspend|resume)_/.test(operation!))));
   } else {
-    const terms = value.terms;
-    check(terms && text(terms.name) && Array.isArray(value.history)
-      && [terms.service_scope, terms.frequency, terms.amount, terms.currency, terms.capacity_unit,
-        terms.capacity_source_ref, terms.effective_from, terms.valid_until,
-        ...Object.keys(planDetails).map(name => terms[name])].every(item => item == null || text(item))
-      && (terms.capacity_limit == null || Number.isInteger(terms.capacity_limit))
+    check(validPlanTerms(value.terms) && validCapacity(value.capacity) && Array.isArray(value.history)
+      && (value.as_of === undefined || Number.isFinite(Date.parse(value.as_of)))
       && value.history.every((row: PlanReply["history"][number]) => validVersion(row?.aggregate_version)
         && Object.hasOwn(planActions, row.operation) && (row.evidence_id == null || text(row.evidence_id)))
       && [value.changes, value.gaps].every(rows => rows === undefined || (Array.isArray(rows) && rows.every(text)))
       && (value.review === undefined || (validId(value.review?.actor_id) && text(value.review.decided_at)
         && (value.review.reason === null || text(value.review.reason))))
-      && (value.selling === undefined || (validVersion(value.selling?.number)
-        && text(value.selling.status) && Object.hasOwn(planStates, value.selling.status)))
-      && (value.capacity === undefined || (Number.isInteger(value.capacity?.committed) && value.capacity.committed >= 0
-        && typeof value.capacity.overloaded === "boolean"
-        && (value.capacity.next_available_on === null || date(value.capacity.next_available_on))))
-      && (value.terms.costs === undefined || (Array.isArray(value.terms.costs)
-        && value.terms.costs.every((cost: {source_ref: string; amount: string; currency: string}) =>
-          text(cost?.source_ref) && text(cost.amount) && text(cost.currency)))));
+      && (value.selling === undefined || (validVersion(value.selling?.number) && value.selling.number < value.number
+        && text(value.selling.status) && Object.hasOwn(planStates, value.selling.status)
+        && validPlanTerms(value.selling.terms) && validCapacity(value.selling.capacity))));
   }
   return value;
 }
@@ -411,26 +463,58 @@ export interface PricingWorkspaceView {
     service_code: string;
     contact_block: string | null;
     active_services: string[];
-    preceding_contract: {id: string; state: string; service_end: string | null} | null;
+    preceding_contract: {id: string; state: string; service_start: string | null; service_end: string | null} | null;
+    quote_kind: QuoteKind; // decided by the need M10 recorded and the original contract
   };
   plans: (PlanSource & {service_code: string})[] | null;
-  assessment: {allowed: false} | {allowed: true; case_id: string; identity_scope: string; revision: string; save: boolean} | null;
+  assessment: {allowed: false} | {allowed: true; case_id: string; identity_scope: string; revision: string; save: boolean;
+    stale: boolean} | null;
   quote: {blocked: string} | QuoteContext | null;
   unavailable: string[];
 }
-export interface QuoteContext {
+export type QuoteKind = "next_term" | "new_service";
+type Limits = {policy?: "approved" | "pending"; band?: {approver: string; exceeds: boolean}};
+/** One original the company filed for this case. A refused one belongs to another case, contract or service. */
+export type QuoteOption = {kind: QuoteKind} & ({refused: string} | (Limits & {
+  work: Extract<QuoteWork, {terms_ref: string}>;
+  diff: {field: string; before: string; after: string}[];
+}));
+export interface QuoteStanding {
+  document: QuoteDocument;
+  delivery: "queued" | "unconfirmed" | "confirmed" | null;
+  valid_from: string;
+  valid_until: string;
+  receipts: {outcome: Outcome; at: string}[];
+  customer_reason: string | null;
+  blocked: string | null;
+}
+export interface QuoteContext extends Limits {
   scope: string;
   quote_id: string;
   actor_type: "human";
   allowed_actions: ("read_quote" | "preview_quote" | "check_accepted_quote" | QuoteWork["operation"])[];
-  policy?: "approved" | "pending";
   current?: QuoteHead;
   work?: QuoteWork;
+  options?: QuoteOption[];
+  returned?: {reason: string; fields: string[]};
+  standing?: QuoteStanding;
+  hold?: string;
+  contract_impact?: string;
   status?: QuoteStatus;
-  band?: {approver: string; exceeds: boolean};
   refused?: boolean;
   application_id?: string | null;
 }
+
+const kinds: readonly QuoteKind[] = ["next_term", "new_service"];
+const validLimits = ({ policy, band }: Limits) => (policy === undefined || ["approved", "pending"].includes(policy))
+  && (band === undefined || (text(band?.approver) && typeof band.exceeds === "boolean"));
+const validDiff = (rows: {field: string; before: string; after: string}[]) => Array.isArray(rows)
+  && rows.every(row => [row?.field, row?.before, row?.after].every(v => typeof v === "string"));
+const validStanding = (row: QuoteStanding, { quote_id, current }: QuoteContext) => !!current
+  && validDocument(row?.document, quote_id, current.number) && !!instant(row.valid_from) && !!instant(row.valid_until)
+  && [null, "queued", "unconfirmed", "confirmed"].includes(row.delivery)
+  && Array.isArray(row.receipts) && row.receipts.every(r => outcomes.includes(r?.outcome) && Number.isFinite(Date.parse(r.at)))
+  && [row.customer_reason, row.blocked].every(value => value === null || text(value));
 
 export async function readWorkspace(fetcher: typeof fetch, id: string, signal: AbortSignal): Promise<PricingWorkspaceView> {
   check(validId(id));
@@ -448,7 +532,8 @@ export async function readWorkspace(fetcher: typeof fetch, id: string, signal: A
     && (item.contact_block === null || text(item.contact_block))
     && Array.isArray(item.active_services) && item.active_services.every(text)
     && (contract === null || (validId(contract?.id) && text(contract.state)
-      && (contract.service_end === null || text(contract.service_end))))
+      && [contract.service_start, contract.service_end].every(at => at === null || text(at))))
+    && kinds.includes(item.quote_kind)
     && Array.isArray(value.unavailable) && value.unavailable.every(text)
     && (plans === null || (Array.isArray(plans) && plans.every((row: PlanSource & {service_code: string}) =>
       text(row?.scope) && validId(row.id) && text(row.service_code) && text(row.summary)
@@ -456,13 +541,20 @@ export async function readWorkspace(fetcher: typeof fetch, id: string, signal: A
       && (row.operation === undefined || Object.hasOwn(planActions, row.operation)))))
     && (assessment === null || assessment?.allowed === false || (assessment?.allowed === true
       && assessment.case_id === id && text(assessment.identity_scope) && text(assessment.revision)
-      && typeof assessment.save === "boolean"))
+      && typeof assessment.save === "boolean" && typeof assessment.stale === "boolean"))
     && (quote === null || text(quote?.blocked) || (text(quote?.scope) && validId(quote.quote_id)
       && quote.actor_type === "human" && Array.isArray(quote.allowed_actions)
-      && (quote.policy === undefined || ["approved", "pending"].includes(quote.policy))
+      && validLimits(quote)
       && (quote.current === undefined || validHead(quote.current, quote.quote_id))
       && (quote.status === undefined || statuses.includes(quote.status))
-      && (quote.band === undefined || (text(quote.band?.approver) && typeof quote.band.exceeds === "boolean"))
+      && (quote.options === undefined || (Array.isArray(quote.options) && quote.options.every((row: QuoteOption) =>
+        kinds.includes(row?.kind) && ("refused" in row ? text(row.refused)
+          : validLimits(row) && validWork(quote.quote_id, row.work, quote.current) && validDiff(row.diff)))))
+      && (quote.returned === undefined || (text(quote.returned.reason) && Array.isArray(quote.returned.fields)
+        && quote.returned.fields.every(text)))
+      && (quote.standing === undefined || validStanding(quote.standing, quote))
+      && (quote.hold === undefined || Object.hasOwn(changeBlocks, quote.hold))
+      && (quote.contract_impact === undefined || Object.hasOwn(contractImpacts, quote.contract_impact))
       && (quote.application_id == null || validId(quote.application_id)))));
   return value;
 }

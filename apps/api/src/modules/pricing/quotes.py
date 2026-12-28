@@ -189,9 +189,14 @@ class VerifiedReview:
     action: Literal["approve", "return", "withdraw"]
     decided_at: datetime
     reason: str | None = None
+    fields: tuple[str, ...] = ()  # The terms a return asks to change. Empty when only the reason says so.
 
     def __post_init__(self) -> None:
         _labels(self.quote_digest, self.evidence_id, self.actor_id, self.authority_ref, self.action)
+        if (type(self.fields) is not tuple or len(set(self.fields)) != len(self.fields)
+                or any(name not in FixedTerms.__dataclass_fields__ for name in self.fields)
+                or (self.fields and self.action != "return")):
+            raise ValueError("invalid returned fields")
         _normalize_times(self, "decided_at")
         if self.action not in ("approve", "return", "withdraw"):
             raise ValueError("invalid review decision")
@@ -445,7 +450,19 @@ class Quote:
         changes = tuple(k for k, value in asdict(terms).items() if getattr(self.snapshot.terms, k) != value)
         if self.review and self.review.action == "return" and not changes:
             raise ValueError("returned terms require a change")
+        if self.review and not set(self.review.fields) <= set(changes):
+            raise ValueError("a returned field is unchanged")
         return Quote(snapshot=q, version=self.version + 1, updated_at=now, changes=changes)
+
+    @property
+    def consented(self) -> bool:
+        return any(r.outcome == "accepted" for r in self.receipts)
+
+    def reply_unknown(self, now: datetime) -> bool:
+        """An open lookup on a version the customer could still have accepted. Expiry closes it."""
+        decision = self._decision()
+        return (decision is not None and decision.outcome == "unknown"
+                and _instant(now) < self.snapshot.terms.valid_until)
 
     def _decision(self) -> VerifiedReceipt | None:
         # Do not count a read or delivery as consent. An unresolved lookup blocks

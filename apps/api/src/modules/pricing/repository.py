@@ -22,7 +22,9 @@ class QuoteReader(Protocol):
 
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None: ...
 
-    def other_refusals(self, customer: str, service: str, maker: UUID) -> set[str]: ...
+    def refusals(self, customer: str, service: str) -> set[str]:
+        """Every refusal of this service by this customer, whoever made the offer."""
+        ...
 
 
 class QuoteTransaction(QuoteReader, Protocol):
@@ -41,6 +43,13 @@ class QuoteRepository(Protocol):
     def write(self, principal: Principal, quote_id: UUID,
               apply: Callable[[QuoteTransaction], CommandResult]) -> CommandResult:
         """Run the entire authorized decision again on a retry. Return only after commit."""
+        ...
+
+    def pending_sends(self, tenant_id: UUID) -> list[tuple[UUID, int, UUID]]:
+        """Committed sends the provider has not confirmed, as (quote, version, sender).
+
+        A send stops being pending once its version is replaced, withdrawn or answered.
+        """
         ...
 
 
@@ -68,6 +77,7 @@ def _restore(document: str) -> Quote:
     for name in ("review", "withdrawal"):
         if (review := state[name]) is not None:
             review["decided_at"] = datetime.fromisoformat(review["decided_at"])
+            review["fields"] = tuple(review.get("fields", ()))
             state[name] = VerifiedReview(**review)
     for receipt in state["receipts"]:
         receipt["occurred_at"] = datetime.fromisoformat(receipt["occurred_at"])
@@ -154,6 +164,22 @@ class SQLiteQuoteRepository:
         with self._transaction(principal, quote_id, write=True) as tx:
             return apply(tx)
 
+    def pending_sends(self, tenant_id: UUID) -> list[tuple[UUID, int, UUID]]:
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            rows = db.execute("""
+                SELECT q.quote_id, q.version, json_extract(a.record,'$.actor_id')
+                FROM quote_head q
+                JOIN quote_history h USING (tenant, quote_id, version)
+                JOIN quote_audit a ON (a.tenant,a.quote_id,a.version,a.kind) = (q.tenant,q.quote_id,q.version,'quote')
+                WHERE q.tenant=? AND h.operation='send_quote' AND NOT EXISTS (
+                    SELECT 1 FROM pricing_journal j
+                    WHERE j.tenant_id=q.tenant AND j.resource_id=q.quote_id AND j.kind='delivery'
+                      AND json_extract(j.document,'$.digest')=h.digest
+                      AND json_extract(j.document,'$.outcome') IS NOT NULL)
+                ORDER BY a.sequence
+            """, (str(tenant_id),)).fetchall()
+        return [(UUID(quote_id), version, UUID(sender)) for quote_id, version, sender in rows]
+
     @contextmanager
     def _transaction(self, principal: Principal, quote_id: UUID, *, write: bool) -> Iterator[_Transaction]:
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
@@ -213,15 +239,15 @@ class _Transaction:
                            (self.tenant, ref)).fetchone() != (digest,):
             raise PlatformError(409, "QUOTE_EVIDENCE_REUSED")
 
-    def other_refusals(self, customer, service, maker):
+    def refusals(self, customer, service):
         return {row[0] for row in self.db.execute("""
             SELECT DISTINCT json_extract(r.value,'$.evidence_id')
             FROM quote_history h, json_each(h.state,'$.receipts') r
-            WHERE h.tenant=? AND h.maker<>? AND h.operation='receive_quote_receipt'
+            WHERE h.tenant=? AND h.operation='receive_quote_receipt'
               AND json_extract(h.state,'$.snapshot.customer_id')=?
               AND json_extract(h.state,'$.snapshot.terms.service_code')=?
               AND json_extract(r.value,'$.outcome')='rejected'
-        """, (self.tenant, str(maker), customer, service))}
+        """, (self.tenant, customer, service))}
 
     def _advance(self, cmd: Command, quote: Quote, maker: UUID) -> None:
         evidence_id = cmd.payload.get("evidence_id")

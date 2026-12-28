@@ -293,11 +293,14 @@ def test_read_parameters_never_select_an_unrequested_version(client, path, appro
                headers={"Authorization": who}, json={"verified": True})
 
 
-def check_acceptance(client, version, accepted):
+def check_acceptance(client, version, status):
     response = client.get(ACCEPTANCE, headers={"Authorization": "ops", "If-Match": f'"{version}"'})
     assert response.status_code == 200, response.text
     assert response.headers["etag"] == f'"{version}"'
-    assert response.json() == {"quote_id": str(QUOTE), "version": version, "accepted": accepted}
+    assert response.json() == {"quote_id": str(QUOTE), "version": version, "status": status,
+                               "accepted": status == "accepted",
+                               **({"application_conditions": ["application"], "contract_impact": "no_application"}
+                                  if status == "accepted" else {})}
 
 
 def test_internal_and_preview_projections_are_separate(client, path, service, sources, approved):
@@ -320,7 +323,7 @@ def test_internal_and_preview_projections_are_separate(client, path, service, so
     assert response.json()["version"] == 1
     for private in ("internal cost floor", "synthetic-band", approved.snapshot.digest, str(CHECKER.actor_id)):
         assert private not in response.text
-    check_acceptance(client, 2, False)
+    check_acceptance(client, 2, "awaiting_customer")
     sources.policy = None
     reject(client, path, "GET", PREVIEW, 409, "QUOTE_PREVIEW_UNAVAILABLE", headers={"Authorization": "ops"})
     assert snapshot(path) == before
@@ -346,18 +349,18 @@ def test_unknown_lookup_replay_and_expiry_do_not_confer_consent(client, path, so
     sources.receipts["unknown"] = replace(sources.receipts["accept"], evidence_id="unknown", outcome="unknown")
     unknown = client.post(RECEIPTS, headers=headers("adapter", ACCEPT), json={"evidence_id": "unknown"})
     assert unknown.json()["status"] == "unknown"
-    check_acceptance(client, 3, False)
+    check_acceptance(client, 3, "unknown")
     current = replace(ACCEPT, expected_version=3, idempotency_key=str(uuid4()))
     h = headers("adapter", current)
     response = client.post(RECEIPTS, headers=h, json=current.payload)
     assert response.json()["status"] == "accepted"
-    check_acceptance(client, 4, True)
+    check_acceptance(client, 4, "accepted")
     before = snapshot(path)
     sources.now = END
-    check_acceptance(client, 4, False)
+    check_acceptance(client, 4, "expired")
     replay = client.post(RECEIPTS, headers=h, json=current.payload)
     assert replay.json() == response.json() and replay.headers["idempotency-replayed"] == "true"
-    check_acceptance(client, 4, False)
+    check_acceptance(client, 4, "expired")
     assert snapshot(path) == before
 
 

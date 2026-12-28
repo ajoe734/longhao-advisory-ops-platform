@@ -171,9 +171,20 @@ class AssessmentService:
             records = tx.journal.entries("assessment")
         if self._current(grant.principal, grant.ref.case_id) != grant:
             raise _hidden()
-        latest = records[-1] if records else None
-        same_source = latest and latest["ref"] == json.loads(json.dumps(asdict(grant.ref), default=str))
-        return {"saved_version": len(records), "saved_choice": latest["choice"] if same_source else None}
+        current = records and self._same_source(records[-1], grant)
+        return {"saved_version": len(records), "saved_choice": records[-1]["choice"] if current else None}
+
+    @staticmethod
+    def _same_source(record: dict, grant: AssessmentGrant) -> bool:
+        return record["ref"] == json.loads(json.dumps(asdict(grant.ref), default=str))
+
+    def stale(self, grant: AssessmentGrant) -> bool:
+        """The last saved assessment was made for an earlier need or source."""
+        if self._repository is None:
+            return False
+        with self._repository.read(grant.principal, grant.ref.case_id) as tx:
+            records = tx.journal.entries("assessment")
+        return bool(records) and not self._same_source(records[-1], grant)
 
     def save(self, actor, case_id, revision, key, version, choice, authenticate, correlation):
         if not isinstance(key, str) or not IDEMPOTENCY_PATTERN.fullmatch(key):

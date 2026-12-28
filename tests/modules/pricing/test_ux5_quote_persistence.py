@@ -66,7 +66,8 @@ def authority(tenant=TENANT):
 
 
 def commands(pg, sources):
-    return QuoteCommands(PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain), sources, clock=lambda: sources.now)
+    return QuoteCommands(PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain), sources, clock=lambda: sources.now,
+                         application_progress=lambda snapshot: None)
 
 
 def test_missing_chain_or_database_fails_closed(monkeypatch):

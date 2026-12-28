@@ -154,6 +154,7 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
             "digest": snapshot.digest, "review": quote.review.action if quote.review else None,
             "reason": quote.review.reason if quote.review else None,
             "withdrawn": quote.withdrawal is not None,
+            **({"returned_fields": list(quote.review.fields)} if quote.review and quote.review.fields else {}),
             **details,
             "receipts": [receipt.outcome for receipt in quote.receipts],
         }
@@ -175,17 +176,8 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
         if request.query_params:
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
         uid, version = _quote_id(quote_id), _expected(request)
-        body = {"quote_id": str(uid), "version": version}
-        try:
-            accepted = service.accepted_for_application(actor, uid, expected_version=version)
-        except PlatformError as exc:
-            if exc.code != "QUOTE_PLAN_BLOCKED":
-                raise
-            # The customer did accept this version. Say why it cannot go on, not that consent is missing.
-            return _response({**body, "accepted": False, "blocked": exc.detail})
-        if accepted:
-            body.update(service.application(accepted.snapshot))
-        return _response({**body, "accepted": accepted is not None})
+        return _response({"quote_id": str(uid), "version": version,
+                          **service.acceptance(actor, uid, expected_version=version)})
 
     return router
 
@@ -196,7 +188,7 @@ def create_plan_router(authenticator, repository, authority, clock):
     from fastapi.encoders import jsonable_encoder
 
     from .plan_repository import PLAN_OPERATIONS, _DECISIONS
-    from .plans import Plan, PlanBlocked, VerifiedAvailability, VerifiedDecision
+    from .plans import Plan, PlanBlocked, VerifiedDecision
 
     router = APIRouter(prefix="/pricing/plans", tags=["M02"])
 
@@ -232,14 +224,23 @@ def create_plan_router(authenticator, repository, authority, clock):
             authorize(actor, uid, "read_service_plan", plan)
             if not plan:
                 raise PlatformError(404, "PLAN_NOT_FOUND")
-            now, last = clock(), plan.releases[-1]
+            last = plan.releases[-1]
+            reading = authority.availability(plan) if last.approved or plan.current(clock()) else None
+            # Sample the clock after the reading. A live reading is always taken later than the request.
+            now = clock()
             latest, selling = last.snapshot, plan.current(now)
-            reading = authority.availability(plan) if last.approved or selling else None
+
+            def capacity(number):
+                return {"capacity": {
+                    "committed": reading.committed, "overloaded": reading.overloaded,
+                    "next_available_on": reading.next_available_on, "observed_at": reading.observed_at,
+                    "valid_until": reading.valid_until}} if plan.reads(number, reading, now) else {}
+
             body = {
                 "plan_id": plan_id, "version": plan.version, "number": latest.number, "digest": latest.digest,
                 "terms": asdict(latest.terms), "changes": plan.changed_parts(latest.number) if latest.number > 1 else [],
                 "status": plan.status(latest.number, now=now, availability=reading),
-                "history": [asdict(change) for change in tx.history()],
+                "history": [asdict(change) for change in tx.history()], "as_of": now, **capacity(latest.number),
             }
             if last.submitted_at is None:
                 body["gaps"] = latest.gaps(now)
@@ -247,12 +248,10 @@ def create_plan_router(authenticator, repository, authority, clock):
                 body["review"] = {"actor_id": last.review.actor_id, "decided_at": last.review.decided_at,
                                   "reason": last.review.reason}
             if selling and selling is not last:
-                body["selling"] = {"number": selling.snapshot.number,
-                                   "status": plan.status(selling.snapshot.number, now=now, availability=reading)}
-            target = (selling or last).snapshot
-            if type(reading) is VerifiedAvailability and reading.version_digest == target.digest:
-                body["capacity"] = {"committed": reading.committed, "overloaded": reading.overloaded,
-                                    "next_available_on": reading.next_available_on}
+                # Units, limits and rules differ between versions. Never lend one version's numbers to the other.
+                number = selling.snapshot.number
+                body["selling"] = {"number": number, "terms": asdict(selling.snapshot.terms),
+                                   "status": plan.status(number, now=now, availability=reading), **capacity(number)}
             return _response(jsonable_encoder(body))
 
     @router.post("/{plan_id}/{operation}")

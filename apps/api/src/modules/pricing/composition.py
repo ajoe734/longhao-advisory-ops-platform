@@ -59,6 +59,7 @@ def compose_pricing(
 
     if delivery is not None:
         _require(delivery, "QUOTE_DELIVERY_UNAVAILABLE", "send_once", "lookup")
+        _require(quote_repository, "QUOTE_PERSISTENCE_UNAVAILABLE", "pending_sends")
     if application_progress is not None and not _synchronous(application_progress):
         raise PlatformError(503, "QUOTE_APPLICATION_UNAVAILABLE")
 
@@ -95,15 +96,22 @@ def compose_pricing(
     return services
 
 
-def subscription_progress(resolve_application, subscriptions):
-    """Resolve only a server-bound UC-04 application, never a caller-supplied application ID."""
+def subscription_progress(resolve_application, applications):
+    """Resolve only a server-bound UC-04 application, never a caller-supplied application ID.
+
+    applications.progress is the UC-04 progress. applications.service_selections is what the
+    customer applied for, which the progress does not say.
+    """
     def load(snapshot):
-        application_id = resolve_application(snapshot.tenant_id, snapshot.customer_id, snapshot.opportunity_id,
-                                             snapshot.quote_id, snapshot.digest)
+        key = (snapshot.tenant_id, snapshot.customer_id, snapshot.opportunity_id, snapshot.quote_id, snapshot.digest)
+        application_id = resolve_application(*key)
         if application_id is None:
             return None
-        reply = subscriptions.progress(snapshot.tenant_id, application_id, customer=snapshot.customer_id)
-        if not isinstance(reply, dict) or reply.get("application_id") != application_id:
+        reply = applications.progress(snapshot.tenant_id, application_id, customer=snapshot.customer_id)
+        selections = applications.service_selections(snapshot.tenant_id, application_id)
+        # Both reads and the binding must still name one application.
+        if (not isinstance(reply, dict) or reply.get("application_id") != application_id
+                or resolve_application(*key) != application_id):
             raise PlatformError(409, "QUOTE_APPLICATION_MISMATCH")
-        return reply
+        return {**reply, "service_selections": selections}
     return load

@@ -9,6 +9,8 @@ type Reply = { kind: "restricted" | "denied" | "failed" | "unknown" }
 // identityScope binds tenant, principal and session. Rotate revision on access or snapshot change.
 export type AssessmentHost = Scope & {
   allowed: boolean;
+  // The fixed terms on file. They are never derived from this trial.
+  offers?: readonly { label: string; amount: string; currency: string; start: string; end: string }[];
   save?: (scope: Scope, choice: "trial" | "proposal" | "original", key: string, version: number) => Promise<number>;
   read: (scope: Scope, signal: AbortSignal) => Promise<Reply>;
 };
@@ -37,10 +39,24 @@ function Scenario({ title, data }: { title: string; data: View["original"] }) {
   </section>;
 }
 
+const plain = (amount: string) => amount.includes(".") ? amount.replace(/0+$/, "").replace(/\.$/, "") : amount;
+
+/** Two different numbers side by side need a sentence saying which one can be offered. */
+function Relation({ trial, offers }: { trial: View["original"]; offers: NonNullable<AssessmentHost["offers"]> }) {
+  return <section className="panel" aria-label="試算與報價版本">
+    <h3>試算與報價版本</h3>
+    <p>試算提案 {trial.fee ?? "未知"} {trial.currency} · {trial.start} 至 {trial.end}，只供內部比較，不會改變報價。</p>
+    {offers.map(offer => <p key={offer.label}>{offer.label} {offer.amount} {offer.currency} · {offer.start} 至 {offer.end} ·{" "}
+      {trial.fee !== null && plain(trial.fee) === plain(offer.amount) && trial.currency === offer.currency
+        && trial.start === offer.start && trial.end === offer.end ? "與試算提案一致"
+        : "與試算提案不同，這份試算不能當作此版本的評估依據"}</p>)}
+  </section>;
+}
+
 function Details({ view, version }: { view: View; version: string }) {
   return <section className="panel" aria-label="內部價值評估" style={{ overflowWrap: "anywhere" }}>
     <h2>內部價值評估</h2>
-    <p>政策版本 {view.policy} · 政策尚未核定，僅供內部試算</p>
+    <p>評估假設版本 {view.policy} · 評估政策尚未核定，僅供內部試算</p>
     <p>資料來源：{view.source} · {view.quality} · {view.usage}</p>
     <p>來源時點：{view.at ?? "未知"} · 來源版本：{version}</p>
     <p>客戶實際投資結果：未知。不可用投資池或模型績效代替。</p>
@@ -55,7 +71,7 @@ function Details({ view, version }: { view: View; version: string }) {
 
 const denied = <StatePanel kind="denied" reference="S13.2" />;
 
-function Request({ caseId, identityScope, revision, read, save }: AssessmentHost) {
+function Request({ caseId, identityScope, revision, offers, read, save }: AssessmentHost) {
   const [state, setState] = useState<State>("loading");
   const [attempt, retry] = useState(0);
   const submitting = useRef(false);
@@ -108,6 +124,7 @@ function Request({ caseId, identityScope, revision, read, save }: AssessmentHost
     }
   }
   return <><Details {...state} />
+    {!!offers?.length && <Relation trial={state.view.proposal} offers={offers} />}
     {!!version && !state.savedChoice && <p className="notice" role="status">客戶需求或來源已變，
       已保存的版本 {version} 不適用於目前資料。舊快照保留，請更新需求後重新評估並送新版本。</p>}
     {state.savedChoice && <p>已保存版本 {version} · {state.savedChoice}</p>}

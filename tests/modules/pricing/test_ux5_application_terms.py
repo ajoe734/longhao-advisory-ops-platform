@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 
 from modules.pricing.composition import subscription_progress
+from modules.pricing.host import WorldApplications
 from test_ux5_pricing_subflow_behavior import (
     OPS,
     QUOTES,
@@ -31,6 +32,7 @@ from test_ux5_pricing_subflow_behavior import (
     untouched,
 )
 from test_ux5_plan_versions import LIVE, TERMS as PLAN_TERMS
+from test_ux5_quote_commands import application_service
 
 
 ALL_PENDING = [
@@ -49,6 +51,8 @@ _UNSET = object()
 
 def _effective_progress(case_obj, *, contract_id: str | None | object = _UNSET, **overrides) -> dict:
     base = {
+        "application_id": str(uuid4()),
+        "service_selections": [application_service(QUOTE_TERMS)],
         "preceding_contract_id": case_obj.contract,
         "package_version_id": QUOTE_TERMS.package_version_id,
         "fixed_total": {"amount": "1200.00", "currency": "TWD"},
@@ -117,7 +121,7 @@ def test_real_m02_standard_draft_accepts_legal_equivalent_fixed_fees(host, case,
     quote_member_service(case, relationship="next_term", amount=fee)
     ok(case.approved().receipt("accepted"))
     saved = case.stored()
-    applications = host.world.service("M02", "subscriptions")
+    applications = WorldApplications(host.world)
     draft = ok(
         case.send(
             "member-a",
@@ -149,7 +153,7 @@ def test_real_m02_standard_draft_marks_36000_01_mismatch_unknown(host, case, mon
     quote_member_service(case, relationship="next_term", amount="36000.01")
     ok(case.approved().receipt("accepted"))
     saved = case.stored()
-    applications = host.world.service("M02", "subscriptions")
+    applications = WorldApplications(host.world)
     draft = ok(
         case.send(
             "member-a",
@@ -179,7 +183,7 @@ def test_real_m02_progress_rejects_cross_customer_and_mismatched_digest(host, ca
     quote_member_service(case, relationship="next_term", amount="36000.00")
     ok(case.approved().receipt("accepted"))
     saved = case.stored()
-    applications = host.world.service("M02", "subscriptions")
+    applications = WorldApplications(host.world)
     draft = ok(
         case.send(
             "member-a",
@@ -196,6 +200,7 @@ def test_real_m02_progress_rejects_cross_customer_and_mismatched_digest(host, ca
 
     class _Wrapped:
         progress = staticmethod(wrong_customer_progress)
+        service_selections = applications.service_selections
 
     bound = {
         (host.world.tenant_id, case.customer, case.opportunity, case.id, case.digest): draft["application_id"]

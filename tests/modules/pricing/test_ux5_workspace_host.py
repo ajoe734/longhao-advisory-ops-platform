@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import date, timedelta
 from decimal import Decimal
+from itertools import cycle
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,9 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import CommandResult, PlatformError, utc_now
 from modules.pricing.assessment_service import AssessmentGrant, AssessmentSnapshot, DisclosurePolicy, SourceRef
-from modules.pricing.host import ApprovalBand, PricingSources, install_pricing, plan_id_for, quote_id_for
+from modules.pricing.host import (
+    ApprovalBand, PricingCase, PricingSources, TermsOriginal, install_pricing, plan_id_for, quote_id_for,
+)
 from modules.pricing.plan_repository import PlanChange
 from modules.pricing.plans import VerifiedAvailability, VerifiedDecision, _months_after
 from modules.pricing.quotes import FixedTerms, VerifiedPolicy, VerifiedReceipt, VerifiedReview
@@ -54,6 +57,9 @@ REPO = Path(__file__).resolve().parents[3]
 PATCH = "project/ux-v5-evidence/UX5-PRICING/pricing-host.patch"
 SALES, OTHER, CHECKER, OPS, ADAPTER = "sales", "sales-2", "sales-supervisor", "contract-operator", "legendflow-adapter"
 MINUTE, DAY = timedelta(minutes=1), timedelta(days=1)
+# The terms UC-04 sells today for the member's own service. Only a quote with the same terms matches an application.
+RENEWAL = {"relationship": "next_term", "offer_version": "ux4-fixed-standard_member-1", "tax_mapping_version": "tax-2026",
+           "service_scope": "共用模型訊號與標準會員服務"}
 INTERNAL = ("合成內部理由", "synthetic-band", "synthetic-policy", "draft-v3", "expected_contribution", "retention")
 
 
@@ -145,7 +151,8 @@ class Company:
         return VerifiedAvailability(**{
             "tenant_id": v.tenant_id, "plan_id": v.plan_id, "version_digest": v.digest, "evidence_id": str(uuid4()),
             "basis_ids": tuple(b.evidence_id for b in v.bases), "committed": 1, "overloaded": False,
-            "observed_at": self.now() - MINUTE, "valid_until": self.now() + MINUTE, **self.load.get(code, {})})
+            # Taken when asked, like a live system. It is always later than the request itself.
+            "observed_at": self.now(), "valid_until": self.now() + MINUTE, **self.load.get(code, {})})
 
     # S13.3
     def fixed_terms(self, scope, ref):
@@ -167,7 +174,7 @@ class Company:
         return self.cleared.get(case.opportunity_id, frozenset())
 
     def pending_terms(self, actor, scope, snapshot):
-        return self.inbox.get(("terms", scope.opportunity_id))
+        return tuple(self.inbox.get(("terms", scope.opportunity_id), ()))
 
     def pending_review(self, actor, snapshot):
         return self.inbox.get(("review", snapshot.digest))
@@ -216,6 +223,19 @@ class Assessments:
             policy_version="draft-v3")
 
 
+class ExistingApplication(SubscriptionSeeder):
+    """Runs the seed's own signature, KYC, AML and company acceptance on an application that already exists."""
+
+    def __init__(self, desk, application):
+        super().__init__(desk.client, desk.world)
+        self.originals = {"/customers": desk.member["customer_id"], "/applications": application}
+
+    def call(self, persona, method, path, body=None, **options):
+        if method == "POST" and path in self.originals:
+            return SimpleNamespace(body={"id": self.originals[path]})
+        return super().call(persona, method, path, body, **options)
+
+
 class Desk:
     """One running platform and the steps people take on it."""
 
@@ -226,7 +246,7 @@ class Desk:
                                                  authenticator=TwoTenantAuthenticator(), company_approvals=self.authority)
         self.world = existing_world(self.runtime)
         self.company = c = Company(self.world.tenant_id)
-        self.books, self.provider, self.quotes = PlanBooks(), Provider(), SQLiteQuoteRepository(path)
+        self.path, self.books, self.provider, self.quotes = path, PlanBooks(), Provider(), SQLiteQuoteRepository(path)
         assessments = Assessments(c)
         supplied = PricingSources(
             quote_repository=self.quotes, plan_repository=self.books, quotes=c, plans=PlanDesk(c),
@@ -254,13 +274,13 @@ class Desk:
         return self.client.request(method, "/api/v1/pricing" + path, json=body, headers=headers)
 
     # Cases
-    def case(self, name, owner=SALES, service=None):
+    def case(self, name, owner=SALES, service=None, contract=None):
         """A new M10 opportunity of the contracted customer, with its own service unless one is given."""
         service = service or f"svc-{name}-{uuid4().hex[:6]}"
         row = self.seed.call(owner, "POST", "/crm/opportunities", {
             "customer_id": self.member["customer_id"], "type": "new_subscription", "service_code": service,
             "reason_code": "customer_request", "owner_id": self.seed.actor(owner),
-            "due_at": synthetic_seed.iso(self.seed.now + 5 * DAY)}).body
+            "due_at": synthetic_seed.iso(self.seed.now + 5 * DAY), **({"contract_id": contract} if contract else {})}).body
         return SimpleNamespace(id=row["id"], service=service, owner=owner,
                                plan=str(plan_id_for(self.world.tenant_id, service)),
                                quote=str(quote_id_for(self.world.tenant_id, row["id"])))
@@ -313,18 +333,21 @@ class Desk:
         return self.books.plans[self.world.tenant_id, case.plan]
 
     # S13.3
-    def file_terms(self, case, *, policy=True, exceeds=False, days=3, **changes):
+    def file_terms(self, case, *, policy=True, exceeds=False, days=3, add=False, **changes):
         plan = self.books.plans[self.world.tenant_id, case.plan].current(self.company.now()).snapshot.terms
         now, start = self.company.now(), date(2027, 6, 1)
         ref = "quote-terms-" + uuid4().hex[:8]
-        self.company.terms[ref] = terms = FixedTerms(**{
+        terms = FixedTerms(**{
             **{n: getattr(plan, n) for n in ("service_code", "service_scope", "offer_version", "package_version_id",
                                              "tax_mapping_version", "amount", "currency", "billing_interval",
                                              "relationship")},
             "service_start": start, "service_end": _months_after(start, plan.term_months),
             "start_condition": "契約生效後開始", "withdrawal_condition": "成立前可撤回",
             "valid_from": now - MINUTE, "valid_until": now + days * DAY, **changes})
-        self.company.inbox["terms", case.id] = ref
+        self.company.terms[ref] = TermsOriginal(
+            tenant_id=self.world.tenant_id, customer_id=self.member["customer_id"], opportunity_id=case.id,
+            preceding_contract_id=self.member["contract_id"], terms=terms)
+        self.company.inbox["terms", case.id] = [*(self.company.inbox.get(("terms", case.id), ()) if add else ()), ref]
         key = (case.service, terms.offer_version)
         if not policy:
             self.company.policies.pop(key, None)
@@ -335,21 +358,23 @@ class Desk:
         self.company.bands[case.service] = ApprovalBand(
             authority_ref="synthetic-band-upper" if exceeds else "synthetic-band",
             approver="上級核決者（合成）" if exceeds else "業務主管（合成）", exceeds=exceeds)
+        return ref
 
     def stored(self, case):
         with self.quotes.read(principal(CHECKER), UUID(case.quote)) as tx:
             return tx.load()[0]
 
-    def sign_quote(self, case, action="approve", reason="合成內部理由", band="synthetic-band"):
+    def sign_quote(self, case, action="approve", reason="合成內部理由", band="synthetic-band", fields=()):
         ref, digest = "review-" + uuid4().hex[:8], self.stored(case).snapshot.digest
         self.company.reviews[ref] = VerifiedReview(
             quote_digest=digest, evidence_id=ref, actor_id=str(principal(CHECKER).actor_id), authority_ref=band,
-            action=action, decided_at=self.company.now(), reason=reason)
+            action=action, decided_at=self.company.now(), reason=reason, fields=tuple(fields))
         self.company.inbox["review", digest] = ref
 
-    def quote_step(self, case, persona):
+    def quote_step(self, case, persona, *, option=0):
+        """Do what the workspace offers this person. A salesperson picks one of the originals first."""
         quote = self.view(case, persona)["quote"]
-        work = quote["work"]
+        work = quote["options"][option]["work"] if "options" in quote else quote["work"]
         suffix, body = {
             "create_quote": ("", ("opportunity_id", "terms_ref")), "revise_quote": ("/revisions", ("terms_ref",)),
             "decide_quote": ("/decisions", ("evidence_id",)), "send_quote": ("/send", ("digest",)),
@@ -359,6 +384,15 @@ class Desk:
         if reply.is_success:
             self.company.inbox.pop(("terms", case.id), None)
         return reply
+
+    def propose(self, case, persona=SALES):
+        """Send the filed original directly, as a page opened before the server withdrew the offer would."""
+        [ref] = self.company.inbox["terms", case.id]
+        with self.quotes.read(principal(CHECKER), UUID(case.quote)) as tx:
+            row = tx.load()
+        if row:
+            return self.send(persona, "POST", f"/quotes/{case.quote}/revisions", {"terms_ref": ref}, version=row[0].version)
+        return self.send(persona, "POST", f"/quotes/{case.quote}", {"opportunity_id": case.id, "terms_ref": ref}, version=0)
 
     def receipt(self, case, outcome, *, quote=None, reason=None):
         """The provider posts one observation. Only the service identity may."""
@@ -373,7 +407,8 @@ class Desk:
     def offered(self, name, *, sent=True, owner=SALES, service=None, **terms):
         case = self.case(name, owner, service)
         if (self.world.tenant_id, case.plan) not in self.books.plans:
-            self.approved_plan(case)
+            renewal = {**RENEWAL, "valid_until": self.company.now() + 300 * DAY}
+            self.approved_plan(case, **(renewal if service == synthetic_seed.SERVICE_CODE else {}))
         self.file_terms(case, **terms)
         assert self.quote_step(case, owner).status_code == 201
         self.sign_quote(case)
@@ -381,6 +416,39 @@ class Desk:
         if sent:
             assert self.quote_step(case, OPS).json()["status"] == "delivery_requested"
         return case
+
+    @contextmanager
+    def stopped(self):
+        """The delivery worker is down. Commands still commit."""
+        workers = list(self.world.workers)
+        self.world.workers[:] = [row for row in workers if row[0] != "M02.pricing_delivery"]
+        try:
+            yield
+        finally:
+            self.world.workers[:] = workers
+
+    def renewal(self, name, **options):
+        """An offer for the next term of the service the member already has. UC-04 can take this one."""
+        return self.offered(name, service=synthetic_seed.SERVICE_CODE, **options)
+
+    def establish(self, case):
+        """Sign, check and accept the bound application until UC-04 creates the real contract."""
+        seed = ExistingApplication(self, self.apply_for(case))
+        contract = synthetic_seed.onboard_customer(seed, self.config, "member-a", "合成原契約會員", "+886900008620",
+                                                   stop_after="accepted")["contract_id"]
+        self.member.pop("next_application")
+        return contract
+
+    @contextmanager
+    def altered(self, module, change):
+        """Change another module's records for one check, then put them back."""
+        repository = self.world.modules[module].repository
+        original = repository.snapshot()
+        try:
+            repository.atomic(change)
+            yield
+        finally:
+            repository.replace_for_test(original)
 
     def apply_for(self, case):
         """The member opens a real UC-04 application. SUBSCRIPTION owns recording this link."""
@@ -477,7 +545,7 @@ def test_a_quote_id_the_opportunity_does_not_own_is_refused(desk):
     case = desk.case("binding")
     desk.approved_plan(case)
     desk.file_terms(case)
-    work = desk.view(case)["quote"]["work"]
+    work = desk.view(case)["quote"]["options"][0]["work"]
     refused(desk.send(SALES, "POST", f"/quotes/{uuid4()}", {"opportunity_id": case.id, "terms_ref": work["terms_ref"]},
                       version=0), 404, "QUOTE_NOT_FOUND")
     other = desk.case("foreign")
@@ -516,7 +584,10 @@ def test_a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold(desk):
     assert desk.plan_step(case, SALES).json()["number"] == 2
     plan = desk.send(SALES, "GET", "/plans/" + case.plan).json()
     assert plan["status"] == "draft" and plan["changes"] == ["fee"]
-    assert plan["selling"] == {"number": 1, "status": "effective"}
+    # The draft has no capacity of its own. The version on sale brings its full terms and its own numbers.
+    assert "capacity" not in plan and plan["terms"]["amount"] == "39000.00"
+    assert (plan["selling"]["number"], plan["selling"]["status"]) == (1, "effective")
+    assert plan["selling"]["terms"]["amount"] == "36000.00" and plan["selling"]["capacity"]["committed"] == 1
 
 
 def test_a_full_unreadable_or_stopped_plan_takes_no_new_quote(desk):
@@ -585,7 +656,7 @@ def test_an_unapproved_policy_allows_a_trial_only_and_a_higher_band_needs_its_ow
     case = desk.case("policy")
     desk.approved_plan(case)
     desk.file_terms(case, policy=False)
-    assert desk.view(case)["quote"]["policy"] == "pending"
+    assert desk.view(case)["quote"]["options"][0]["policy"] == "pending"
     assert desk.quote_step(case, SALES).json()["status"] == "internal_simulation"
     desk.sign_quote(case)
     refused(desk.quote_step(case, CHECKER), 409, "QUOTE_DECISION_INVALID")
@@ -669,23 +740,56 @@ def test_consent_to_an_old_or_expired_version_opens_nothing(desk):
 
 def test_acceptance_names_the_missing_conditions_and_changes_no_business_record(desk):
     before = desk.business()
-    case = desk.offered("accepted")
+    case = desk.renewal("accepted")
     assert desk.receipt(case, "delivered").json()["status"] == "awaiting_customer"
     assert desk.receipt(case, "accepted").json()["status"] == "accepted"
     assert desk.business() == before
-    assert desk.view(case)["quote"]["application_id"] is None
+    assert "application_id" not in desk.view(case)["quote"]
     version = desk.stored(case).version
     check = desk.send(OPS, "GET", f"/quotes/{case.quote}/acceptance", version=version).json()
     assert check["accepted"] and check["application_conditions"] == ["application"]
     application = desk.apply_for(case)
     assert desk.view(case, OPS)["quote"]["application_id"] == application
     check = desk.send(OPS, "GET", f"/quotes/{case.quote}/acceptance", version=version).json()
+    assert check["application_id"] == application
     assert {"signature", "company", "payment", "contract"} <= set(check["application_conditions"])
     contracts = desk.world.modules["M02"].repository.snapshot().contracts
-    assert [c.status for c in contracts.values()] == ["effective"]
+    assert contracts.keys() == before[0].keys()
 
 
-def test_a_refusal_closes_the_offer_and_blocks_another_salesperson_until_cleared(desk):
+@pytest.mark.parametrize("wrong", ["service", "amount", "contract", "switched", "unreadable"])
+def test_only_an_application_with_the_same_terms_is_handed_over(desk, monkeypatch, wrong):
+    """The binding names a real UC-04 application each time. Something else about it does not match."""
+    if wrong == "service":
+        case = desk.offered("wrong-service")  # the same price, a different service
+    else:
+        case = desk.renewal("wrong-" + wrong, **({"amount": "37000.00"} if wrong == "amount" else {}))
+    desk.receipt(case, "accepted")
+    application = desk.apply_for(case)
+    if wrong in ("contract", "switched", "unreadable"):
+        assert desk.view(case, OPS)["quote"]["application_id"] == application
+    if wrong == "switched":  # the binding changes while the application is being read
+        answers = cycle([application, str(uuid4())])
+        monkeypatch.setattr(desk.company, "applications", SimpleNamespace(get=lambda key: next(answers)))
+    if wrong == "unreadable":
+        def down(*args, **options):
+            raise TimeoutError()
+        monkeypatch.setattr(desk.world.service("M02", "subscriptions"), "progress", down)
+    if wrong == "contract":
+        record = desk.world.service("M02", "subscriptions").records[desk.world.tenant_id, application]
+        monkeypatch.setitem(desk.world.service("M02", "subscriptions").records, (desk.world.tenant_id, application),
+                            replace(record, preceding_contract_id=str(uuid4())))
+    version = desk.stored(case).version
+    check = desk.send(OPS, "GET", f"/quotes/{case.quote}/acceptance", version=version).json()
+    # The consent stands. Only the hand-over is unresolved, and no page links to an unverified application.
+    assert check["accepted"] is True and check["application_conditions"] == ["unknown"]
+    assert check["contract_impact"] == "verify_before_action" and "application_id" not in check
+    for persona in (OPS, SALES):
+        view = desk.view(case, persona)["quote"]
+        assert view["status"] == "accepted" and "application_id" not in view
+
+
+def test_a_refusal_closes_the_offer_for_everyone_until_a_new_request_is_verified(desk):
     before = desk.business()
     case = desk.offered("refused")
     assert desk.receipt(case, "rejected", reason="太貴").json()["status"] == "rejected"
@@ -694,13 +798,80 @@ def test_a_refusal_closes_the_offer_and_blocks_another_salesperson_until_cleared
     assert desk.view(case)["case"]["preceding_contract"]["state"] == "effective"
     assert desk.business() == before
 
+    sent, stored = len(desk.provider.sent), desk.stored(case)
     again = desk.case("again", OTHER, case.service)
-    desk.file_terms(again)
-    assert desk.view(again, OTHER)["quote"]["refused"] is True
-    assert refused(desk.quote_step(again, OTHER), 409, "QUOTE_PLAN_BLOCKED")["detail"] == "contact_restricted"
-    desk.company.cleared[again.id] = frozenset({desk.stored(case).receipts[-1].evidence_id})
-    assert "refused" not in desk.view(again, OTHER)["quote"]
-    assert desk.quote_step(again, OTHER).status_code == 201
+    for offer, owner in ((case, SALES), (again, OTHER), (desk.case("own-again", SALES, case.service), SALES)):
+        desk.file_terms(offer, amount="37000.00")
+        view = desk.view(offer, owner)["quote"]
+        assert view["refused"] is True and view["options"] == []
+        assert refused(desk.propose(offer, owner), 409, "QUOTE_PLAN_BLOCKED")["detail"] == "contact_restricted"
+    desk.world.tick()
+    assert desk.stored(case) == stored and len(desk.provider.sent) == sent
+    for offer, owner in ((case, SALES), (again, OTHER)):
+        desk.company.cleared[offer.id] = frozenset({stored.receipts[-1].evidence_id})
+        assert "refused" not in desk.view(offer, owner)["quote"]
+        assert desk.quote_step(offer, owner).is_success
+    assert desk.stored(case).snapshot.number == 2
+
+
+def test_an_unknown_reply_is_settled_before_the_terms_change(desk):
+    case = desk.offered("unknown-reply")
+    assert desk.receipt(case, "unknown").json()["status"] == "unknown"
+    stored, sent = desk.stored(case), len(desk.provider.sent)
+    desk.file_terms(case, amount="37000.00")
+    view = desk.view(case)["quote"]
+    assert view["hold"] == "reply_unknown" and view["options"] == []
+    assert refused(desk.propose(case), 409, "QUOTE_CHANGE_BLOCKED")["detail"] == "reply_unknown"
+    desk.sign_quote(case, "withdraw", "承接容量不足")
+    assert desk.view(case, CHECKER)["quote"]["work"]["hold"] == "reply_unknown"
+    assert refused(desk.quote_step(case, CHECKER), 409, "QUOTE_CHANGE_BLOCKED")["detail"] == "reply_unknown"
+    assert desk.stored(case) == stored
+    # The original was not accepted before it expired. Its consent can never be used, so new terms may start.
+    desk.company.offset += 4 * DAY
+    desk.file_terms(case, amount="37000.00")
+    assert desk.quote_step(case, SALES).json()["number"] == 2
+    assert len(desk.provider.sent) == sent
+
+
+def test_accepted_terms_stay_while_uc04_holds_an_application(desk):
+    case = desk.renewal("held")
+    desk.receipt(case, "accepted")
+    desk.file_terms(case, amount="35000.00")
+    assert "hold" not in desk.view(case)["quote"]  # nothing was applied for yet
+    application = desk.apply_for(case)
+    stored = desk.stored(case)
+    view = desk.view(case)["quote"]
+    assert view["hold"] == "application_open" and view["options"] == [] and view["application_id"] == application
+    assert refused(desk.propose(case), 409, "QUOTE_CHANGE_BLOCKED")["detail"] == "application_open"
+    assert desk.stored(case) == stored and desk.view(case)["quote"]["application_id"] == application
+
+    # An application that cannot be verified is not the same as none.
+    desk.company.applications = {key: str(uuid4()) if value == application else value
+                                 for key, value in desk.company.applications.items()}
+    assert refused(desk.propose(case), 409, "QUOTE_CHANGE_BLOCKED")["detail"] == "application_unknown"
+    desk.apply_for(case)
+
+    with desk.altered("M01", lambda state: setattr(state.applications[desk.world.tenant_id, application],
+                                                   "state", "withdrawn")):
+        assert "hold" not in desk.view(case)["quote"]
+        assert desk.quote_step(case, SALES).json()["number"] == 2
+
+
+def test_a_signed_contract_is_ended_by_uc04_and_never_by_withdrawing_the_quote(desk):
+    case = desk.renewal("signed")
+    desk.receipt(case, "accepted")
+    contract = desk.establish(case)
+    contracts = desk.world.modules["M02"].repository.snapshot().contracts
+    assert contracts[desk.world.tenant_id, contract].status == "accepted"
+    before, stored = desk.business(), desk.stored(case)
+    desk.sign_quote(case, "withdraw", "客戶要求取消")
+    assert desk.view(case, CHECKER)["quote"]["work"]["hold"] == "contract_exists"
+    assert refused(desk.quote_step(case, CHECKER), 409, "QUOTE_CHANGE_BLOCKED")["detail"] == "contract_exists"
+    desk.file_terms(case, amount="35000.00")
+    assert refused(desk.propose(case), 409, "QUOTE_CHANGE_BLOCKED")["detail"] == "contract_exists"
+    assert desk.stored(case) == stored and desk.business() == before
+    check = desk.send(OPS, "GET", f"/quotes/{case.quote}/acceptance", version=stored.version).json()
+    assert check["contract_impact"] == "contract_review" and check["application_id"]
 
 
 def test_the_contact_rules_of_m10_block_a_new_offer(desk):
@@ -722,7 +893,7 @@ def test_the_contact_rules_of_m10_block_a_new_offer(desk):
         try:
             restrict()
             assert desk.view(case)["case"]["contact_block"] == code
-            assert refused(desk.quote_step(case, SALES), 409, "QUOTE_PLAN_BLOCKED")["detail"] == "contact_restricted"
+            assert refused(desk.propose(case), 409, "QUOTE_PLAN_BLOCKED")["detail"] == "contact_restricted"
         finally:
             crm.replace_for_test(original)
     assert desk.quote_step(case, SALES).status_code == 201
@@ -730,20 +901,348 @@ def test_the_contact_rules_of_m10_block_a_new_offer(desk):
 
 def test_a_later_contract_does_not_rebind_an_existing_quote(desk):
     case = desk.offered("later", sent=False)
-    repository = desk.world.modules["M02"].repository
-    original = repository.snapshot()
 
     def later(state):
-        key = (desk.world.tenant_id, desk.member["contract_id"])
-        new = replace(state.contracts[key], id=str(uuid4()), effective_at=utc_now() + MINUTE)
+        new = replace(state.contracts[desk.world.tenant_id, desk.member["contract_id"]], id=str(uuid4()),
+                      effective_at=utc_now() + MINUTE)
         state.contracts[desk.world.tenant_id, new.id] = new
 
-    repository.atomic(later)
-    try:
+    with desk.altered("M02", later):
         assert desk.view(case)["quote"]["current"]["quote_id"] == case.quote
         assert desk.view(case)["case"]["preceding_contract"]["id"] == desk.member["contract_id"]
+
+
+# The original contract, the service and the source of the terms
+
+
+def test_a_contract_named_by_m10_is_never_replaced_by_another_one(desk):
+    named = desk.case("named", contract=desk.member["contract_id"])
+    desk.approved_plan(named)
+    desk.file_terms(named)
+    assert desk.quote_step(named, SALES).status_code == 201
+
+    foreign = str(uuid4())
+
+    def other_customer(state):
+        row = state.contracts[desk.world.tenant_id, desk.member["contract_id"]]
+        state.contracts[desk.world.tenant_id, foreign] = replace(row, id=foreign, customer_id=str(uuid4()))
+
+    with desk.altered("M02", other_customer):
+        for contract in (str(uuid4()), foreign):
+            case = desk.case("wrong-contract", contract=contract)
+            desk.approved_plan(case)
+            desk.file_terms(case)
+            body = desk.view(case)
+            assert body["case"]["preceding_contract"] is None
+            assert body["quote"] == {"blocked": "preceding_contract_mismatch"}
+            refused(desk.propose(case), 404, "QUOTE_NOT_FOUND")
+
+
+def test_terms_filed_for_another_case_or_service_open_nothing(desk):
+    first, second = desk.case("terms-a"), desk.case("terms-b")
+    twin = desk.case("terms-a-again", service=first.service)
+    desk.approved_plan(first)
+    foreign = desk.file_terms(first)
+    for other in (second, twin):
+        desk.company.inbox["terms", other.id] = [foreign]
+        assert desk.view(other)["quote"]["options"] == [{"kind": "new_service", "refused": "terms_mismatch"}]
+        refused(desk.propose(other), 409, "QUOTE_TERMS_MISMATCH")
+        refused(desk.send(SALES, "GET", "/quotes/" + other.quote), 404, "QUOTE_NOT_FOUND")
+    # Filed for the right case, but for a service it is not about or as a next term of nothing.
+    original = desk.company.terms[foreign]
+    for wrong in ({"terms": replace(original.terms, relationship="next_term")}, {"customer_id": str(uuid4())},
+                  {"preceding_contract_id": str(uuid4())}, {"tenant_id": str(uuid4())},
+                  {"terms": replace(original.terms, service_code=second.service)}):
+        desk.company.terms[foreign] = replace(original, **wrong)
+        refused(desk.propose(first), 409, "QUOTE_TERMS_MISMATCH")
+    desk.company.terms[foreign] = original
+    assert desk.quote_step(first, SALES).status_code == 201
+
+
+@pytest.mark.parametrize("ending", ["terminated", "due"])
+def test_an_ended_contract_stays_readable_and_sells_nothing(desk, ending):
+    case = desk.offered("ended-" + ending, sent=False)
+    sent = desk.offered("ended-sent-" + ending, sent=False)
+    with desk.stopped():
+        assert desk.quote_step(sent, OPS).is_success
+    delivered = len(desk.provider.sent)
+
+    def end(state):
+        row = state.contracts[desk.world.tenant_id, desk.member["contract_id"]]
+        if ending == "terminated":
+            row.status, row.terminated_at = "terminated", utc_now()
+        else:  # registered earlier, and its date has now come
+            row.termination_effective_at = utc_now() - MINUTE
+
+    with desk.altered("M02", end):
+        body = desk.view(case, OPS)
+        assert body["case"]["preceding_contract"]["state"] == "terminated"
+        assert body["quote"]["standing"]["blocked"] == "contract_not_effective"
+        assert desk.send(SALES, "GET", "/quotes/" + case.quote).json()["status"] == "awaiting_customer"
+        assert refused(desk.send(OPS, "GET", f"/quotes/{case.quote}/preview"), 409,
+                       "QUOTE_PREVIEW_UNAVAILABLE")["detail"] == "contract_not_effective"
+        assert refused(desk.quote_step(case, OPS), 409, "QUOTE_PLAN_BLOCKED")["detail"] == "contract_not_effective"
+        desk.world.tick()
+        assert len(desk.provider.sent) == delivered
+    assert desk.quote_step(case, OPS).json()["status"] == "delivery_requested"
+
+
+def test_dates_come_from_the_service_the_case_is_about(desk):
+    own = desk.case("window", service=synthetic_seed.SERVICE_CODE)
+    before = desk.view(own)["case"]
+    assert before["quote_kind"] == "next_term" and before["preceding_contract"]["service_start"]
+    new = desk.case("window-new")
+    assert desk.view(new)["case"]["quote_kind"] == "new_service"
+
+    def second_service(state):
+        row = next(s for s in state.contract_services.values() if s.contract_id == desk.member["contract_id"])
+        extra = replace(row, id=str(uuid4()), service_code="svc-longer", ends_at=row.ends_at + 200 * DAY)
+        state.contract_services[desk.world.tenant_id, extra.id] = extra
+
+    with desk.altered("M02", second_service):
+        assert desk.view(own)["case"]["preceding_contract"] == before["preceding_contract"]
+        # Two services with different ends. Nobody guesses which one a new service follows.
+        assert desk.view(new)["case"]["preceding_contract"]["service_end"] is None
+
+    early = utc_now() + 30 * DAY
+    with desk.altered("M02", lambda state: setattr(state.contracts[desk.world.tenant_id, desk.member["contract_id"]],
+                                                   "termination_effective_at", early)):
+        contract = desk.view(own)["case"]["preceding_contract"]
+        assert (contract["state"], contract["service_end"]) == ("effective", early.isoformat())
+
+
+# Delivery after a restart
+
+
+def restarted(desk):
+    """The same databases and provider in a new process. Nothing kept in memory survives."""
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator())
+    runtime._synthetic_world = desk.world
+    workers = list(desk.world.workers)
+    company, assessments = desk.company, Assessments(desk.company)
+    sources = PricingSources(quote_repository=SQLiteQuoteRepository(desk.path), plan_repository=desk.books,
+                             quotes=company, plans=PlanDesk(company), assessment_authority=assessments,
+                             assessment_source=assessments, delivery=desk.provider,
+                             application_for=company.application_for, clock=company.now)
+    host = install_pricing(runtime, sources)
+    desk.world.workers[:] = workers
+    return host
+
+
+def journal(desk, case):
+    with desk.quotes.read(principal(OPS), UUID(case.quote)) as tx:
+        return tx.journal.entries("delivery")
+
+
+def test_a_committed_send_is_delivered_by_a_new_process_exactly_once(desk):
+    case = desk.offered("restart", sent=False)
+    digest, key, tenant = desk.stored(case).snapshot.digest, str(uuid4()), UUID(desk.world.tenant_id)
+    with desk.stopped():  # the process ends between the commit and the hand-over
+        path, body = f"/quotes/{case.quote}/send", {"digest": digest}
+        assert desk.send(OPS, "POST", path, body, version=2, key=key).json()["status"] == "delivery_requested"
+        assert digest not in desk.provider.sent and journal(desk, case) == []
+        assert desk.view(case, OPS)["quote"]["standing"]["delivery"] == "queued"
+        assert desk.send(OPS, "POST", path, body, version=2, key=key).headers["idempotency-replayed"] == "true"
+        assert digest not in desk.provider.sent
+    restarted(desk).deliver(tenant)
+    assert desk.provider.sent[digest][0] == desk.member["customer_id"]
+    assert [entry.get("outcome") for entry in journal(desk, case)] == [None, "sent"]
+    looked = len(desk.provider.lookups)
+    for host in (restarted(desk), restarted(desk)):  # send_once refuses a second hand-over of one digest
+        host.deliver(tenant)
+    assert len(desk.provider.lookups) == looked
+    assert desk.view(case, OPS)["quote"]["standing"]["delivery"] == "confirmed"
+
+
+def test_a_reserved_send_is_only_looked_up_after_a_restart(desk):
+    desk.provider.lost = True
+    try:
+        case = desk.offered("reserved")
+        digest = desk.stored(case).snapshot.digest
+        restarted(desk).deliver(UUID(desk.world.tenant_id))
+        assert desk.provider.lookups[-1] == digest and len(journal(desk, case)) == 1
+        assert desk.view(case, OPS)["quote"]["standing"]["delivery"] == "unconfirmed"
     finally:
-        repository.replace_for_test(original)
+        desk.provider.lost = False
+    restarted(desk).deliver(UUID(desk.world.tenant_id))
+    assert journal(desk, case)[-1]["outcome"] == "sent"
+
+
+def test_a_replaced_version_is_never_delivered_after_a_restart(desk):
+    case = desk.offered("replaced", sent=False)
+    digest = desk.stored(case).snapshot.digest
+    with desk.stopped():
+        assert desk.quote_step(case, OPS).is_success
+        desk.file_terms(case, amount="35000.00")
+        assert desk.quote_step(case, SALES).json()["number"] == 2
+    restarted(desk).deliver(UUID(desk.world.tenant_id))
+    assert digest not in desk.provider.sent and journal(desk, case) == []
+
+
+# A platform without the synthetic world
+
+
+def test_a_formal_platform_reports_an_unread_application_as_unknown(tmp_path):
+    """No synthetic providers. M10, M02 and UC-04 answer through injected readers or not at all."""
+    company = Company(str(principal(SALES).tenant_id))
+    customer, contract, opportunity = (str(uuid4()) for _ in range(3))
+    service = "svc-formal"
+    case = SimpleNamespace(id=opportunity, service=service, owner=SALES, plan=str(plan_id_for(company.tenant, service)),
+                           quote=str(quote_id_for(company.tenant, opportunity)))
+    facts = PricingCase(
+        tenant_id=company.tenant, opportunity_id=opportunity, customer_id=customer,
+        owner_actor_id=principal(SALES).actor_id, kind="renewal", state="open", service_code=service,
+        named_contract_id=contract, preceding_contract_id=contract, preceding_state="effective",
+        preceding_services=frozenset({service}), preceding_service_start=utc_now() - 100 * DAY,
+        preceding_service_end=utc_now() + 200 * DAY, active_services=frozenset({service}), contact_block=None)
+    application = str(uuid4())
+    progress = {
+        "application_id": application, "state": "draft", "preceding_contract_id": contract, "package_version_id": "package-4",
+        "fixed_total": {"amount": "36000.00", "currency": "TWD"}, "billing_interval": "year",
+        "customer_signature": {"state": "pending"}, "company_acceptance": "pending", "payment": {"state": "pending"},
+        "checks": {"kyc": "pending", "suitability": "pending", "business_clearance": "pending"},
+        "contract_state": None, "contract_id": None}
+    selections = [{"service_code": service, "offer_version": "offer-formal", "billing_interval": "year",
+                   "tax_mapping_version": "tax-3"}]
+    reader = SimpleNamespace(progress=lambda tenant, uid, *, customer: progress,
+                             service_selections=lambda tenant, uid: selections)
+    path, books, provider = tmp_path / "q.sqlite3", PlanBooks(), Provider()
+
+    @contextmanager
+    def platform(**sources):
+        runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=False),
+                                            authenticator=TwoTenantAuthenticator())
+        assert existing_world(runtime) is None
+        supplied = PricingSources(
+            quote_repository=SQLiteQuoteRepository(path), plan_repository=books, quotes=company, plans=PlanDesk(company),
+            delivery=provider, clock=company.now,
+            cases=SimpleNamespace(find=lambda tenant, uid: facts if uid == opportunity else None), **sources)
+        if hasattr(PlatformRuntime, "pricing_sources"):
+            runtime.pricing_sources = supplied
+        host = install_pricing(runtime, supplied)
+        with TestClient(create_app(runtime)) as client:
+            desk = Desk.__new__(Desk)
+            desk.client, desk.company, desk.books, desk.provider = client, company, books, provider
+            desk.quotes, desk.world = SQLiteQuoteRepository(path), SimpleNamespace(tenant_id=company.tenant)
+            desk.config, desk.member = {"package_id": "package-4"}, {"customer_id": customer, "contract_id": contract}
+            yield desk, host
+
+    def acceptance(desk):
+        reply = desk.send(OPS, "GET", f"/quotes/{case.quote}/acceptance", version=desk.stored(case).version)
+        assert reply.status_code == 200, reply.text
+        return reply.json()
+
+    with platform() as (desk, host):
+        desk.approved_plan(case, relationship="next_term", offer_version="offer-formal")
+        desk.file_terms(case)
+        assert desk.quote_step(case, SALES).status_code == 201
+        desk.sign_quote(case)
+        assert desk.quote_step(case, CHECKER).is_success and desk.quote_step(case, OPS).is_success
+        host.deliver(UUID(company.tenant))
+        assert len(provider.sent) == 1
+        assert desk.receipt(case, "accepted").is_success
+        # No binding source and no reader. The consent is real, the application is unknown.
+        unknown = acceptance(desk)
+        assert unknown["accepted"] and unknown["application_conditions"] == ["unknown"]
+        assert "application_id" not in desk.view(case, OPS)["quote"]
+    company.applications[company.tenant, customer, opportunity, case.quote,
+                         desk.stored(case).snapshot.digest] = application
+    with platform(application_for=company.application_for) as (desk, _):  # a binding, but nothing that can read it
+        assert acceptance(desk) == unknown
+        assert desk.view(case, OPS)["quote"]["status"] == "accepted"
+    with platform(application_for=company.application_for, applications=reader) as (desk, _):
+        assert acceptance(desk)["application_id"] == application
+        assert desk.view(case, OPS)["quote"]["application_id"] == application
+
+
+# What each role can see and choose
+
+
+def test_a_reading_is_shown_with_its_own_version_and_only_while_it_is_valid(desk):
+    case = desk.case("versions")
+    desk.approved_plan(case)
+    desk.company.load[case.service] = {"committed": 3, "next_available_on": date(2027, 3, 1)}
+    desk.file_plan(case, "revise_service_plan", amount="39000.00", capacity_limit=100, capacity_unit="小時",
+                   waitlist_rule="依需求時數排序")
+    assert desk.plan_step(case, SALES).json()["number"] == 2
+    plan = desk.send(SALES, "GET", "/plans/" + case.plan).json()
+    selling = plan["selling"]
+    assert (plan["terms"]["capacity_limit"], plan["terms"]["capacity_unit"]) == (100, "小時") and "capacity" not in plan
+    assert (selling["status"], selling["capacity"]["committed"]) == ("capacity_insufficient", 3)
+    assert selling["terms"]["capacity_limit"] == 3 and selling["terms"]["capacity_unit"] == PLAN_TERMS.capacity_unit
+    assert selling["terms"]["waitlist_rule"] == PLAN_TERMS.waitlist_rule
+
+    now = desk.company.now()
+    for bad in ({"committed": 9, "observed_at": now - 2 * MINUTE, "valid_until": now - MINUTE},
+                {"committed": 9, "version_digest": "0" * 64}, {"committed": 9, "basis_ids": ()}):
+        desk.company.load[case.service] = bad
+        selling = desk.send(SALES, "GET", "/plans/" + case.plan).json()["selling"]
+        assert selling["status"] == "source_unavailable" and "capacity" not in selling
+
+
+def test_an_operator_can_tell_every_outcome_apart_without_internal_figures(desk):
+    seen = {}
+    for name, status in (("awaiting", "awaiting_customer"), ("receipt-unknown", "unknown"), ("rejected", "rejected"),
+                         ("expired", "expired"), ("accepted", "accepted")):
+        case = scenario(desk, name)
+        view = desk.view(case, OPS)
+        standing = view["quote"]["standing"]
+        check = desk.send(OPS, "GET", f"/quotes/{case.quote}/acceptance", version=desk.stored(case).version).json()
+        assert view["quote"]["status"] == check["status"] == status
+        assert check["accepted"] is (name == "accepted") and standing["delivery"] == "confirmed"
+        seen[name] = (status, tuple(r["outcome"] for r in standing["receipts"]), standing["customer_reason"])
+        text = json.dumps([view, check], ensure_ascii=False)
+        assert not [private for private in INTERNAL if private in text]
+        assert "band" not in view["quote"] and "options" not in view["quote"]
+    assert len(set(seen.values())) == 5 and seen["rejected"][2] == "太貴"
+
+    # Lost capacity after the consent is an obstacle, never a missing answer.
+    company = desk.company
+    company.load[synthetic_seed.SERVICE_CODE] = {"committed": 3}
+    try:
+        check = desk.send(OPS, "GET", f"/quotes/{case.quote}/acceptance", version=desk.stored(case).version).json()
+        assert (check["accepted"], check["blocked"]) == (True, "capacity_insufficient") and check["application_id"]
+        assert desk.view(case, OPS)["quote"]["standing"]["blocked"] == "capacity_insufficient"
+    finally:
+        company.load.clear()
+
+
+def test_sales_pick_one_filed_original_and_a_return_names_the_items_to_change(desk):
+    case = desk.case("choice", service=synthetic_seed.SERVICE_CODE)
+    if (desk.world.tenant_id, case.plan) not in desk.books.plans:
+        desk.approved_plan(case, **RENEWAL, valid_until=desk.company.now() + 300 * DAY)
+    keep = desk.file_terms(case)
+    proposal = desk.file_terms(case, amount="38000.00", add=True)
+    options = desk.view(case)["quote"]["options"]
+    assert [(o["kind"], o["work"]["terms_ref"], o["work"]["document"]["fixed_price"]["amount"]) for o in options] == [
+        ("next_term", keep, "36000.00"), ("next_term", proposal, "38000.00")]
+    assert all(o["policy"] == "approved" and o["band"] for o in options)
+    assert desk.quote_step(case, SALES, option=1).status_code == 201
+    assert desk.stored(case).snapshot.terms.amount == "38000.00"
+
+    desk.sign_quote(case, "return", "金額高於核定範圍", fields=("amount", "start_condition"))
+    assert desk.view(case, CHECKER)["quote"]["work"]["fields"] == ["amount", "start_condition"]
+    assert desk.quote_step(case, CHECKER).json()["status"] == "returned"
+    assert desk.send(SALES, "GET", "/quotes/" + case.quote).json()["returned_fields"] == ["amount", "start_condition"]
+    desk.file_terms(case, amount="37000.00")
+    refused(desk.quote_step(case, SALES), 409, "QUOTE_DECISION_INVALID")  # one named item is unchanged
+    desk.file_terms(case, amount="37000.00", start_condition="原約期滿次日開始")
+    [option] = desk.view(case)["quote"]["options"]
+    assert {d["field"]: (d["before"], d["after"]) for d in option["diff"]}["amount"] == ("38000.00", "37000.00")
+    assert desk.quote_step(case, SALES).json()["number"] == 2
+
+
+def test_a_changed_need_is_reported_until_the_assessment_is_saved_again(desk):
+    case = desk.case("need")
+    desk.assess(case, "better")
+    url = f"/opportunities/{case.id}/assessment"
+    assert desk.view(case)["assessment"]["stale"] is False
+    desk.send(SALES, "POST", url, {"choice": "proposal", "version": "0"}, version='"read-1"')
+    assert desk.view(case)["assessment"]["stale"] is False
+    desk.assess(case, "better", "read-2")
+    assert desk.view(case)["assessment"]["stale"] is True
+    assert desk.send(SALES, "POST", url, {"choice": "original", "version": "1"}, version='"read-2"').is_success
+    assert desk.view(case)["assessment"]["stale"] is False
 
 
 # Steward patch
@@ -814,8 +1313,9 @@ def scenario(desk, name):
         desk.approved_plan(case)
         desk.file_terms(case)
     elif name in ("awaiting", "accepted", "rejected", "expired", "receipt-unknown"):
-        case = desk.offered(name)
+        case = (desk.renewal if name == "accepted" else desk.offered)(name)
         if name == "expired":
+            desk.receipt(case, "delivered")
             company.offset += 4 * DAY
         else:
             desk.receipt(case, "delivered")

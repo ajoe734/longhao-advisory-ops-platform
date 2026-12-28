@@ -8,11 +8,10 @@ synthetic fallback and nothing taken from the browser.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 import logging
 from hashlib import sha256
-from types import SimpleNamespace
 from typing import Protocol
 from uuid import UUID, uuid5
 
@@ -22,7 +21,7 @@ from fastapi.responses import JSONResponse
 
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.synthetic_world import existing_world
-from longhao_platform.types import CommandResult, PlatformError, Principal, Request as PlatformRequest, utc_now
+from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest, utc_now
 from modules.crm.domain import (
     OPPORTUNITY_KIND_FROM_DB, OPPORTUNITY_OPEN_STATES, OPPORTUNITY_STATE_FROM_DB, ConflictError,
 )
@@ -33,7 +32,7 @@ from .commands import QuoteScope
 from .composition import PricingServices, compose_pricing, subscription_progress
 from .http import create_quote_router
 from .plan_repository import PLAN_OPERATIONS, PlanRepository, _DECISIONS
-from .plans import Plan, PlanTerms, VerifiedAvailability, VerifiedBasis, VerifiedDecision
+from .plans import Plan, PlanBlocked, PlanTerms, VerifiedAvailability, VerifiedBasis, VerifiedDecision
 from .quotes import FixedTerms, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview, customer_terms
 from .repository import QuoteRepository
 
@@ -68,11 +67,29 @@ class PricingCase:
     kind: str
     state: str
     service_code: str
+    named_contract_id: str | None  # The contract M10 states. It is never replaced by another one.
     preceding_contract_id: str | None
     preceding_state: str | None
+    preceding_services: frozenset[str]
+    # The window of the service this case is about, not of the whole contract. None when it is unclear.
+    preceding_service_start: datetime | None
     preceding_service_end: datetime | None
     active_services: frozenset[str]
     contact_block: str | None
+
+    @property
+    def quote_kind(self) -> str:
+        """The need M10 recorded decides this. A price change cannot be presented as an added service."""
+        return "next_term" if self.service_code in self.preceding_services else "new_service"
+
+    @property
+    def unbound(self) -> str | None:
+        """Why no quote can be tied to this case."""
+        if self.owner_actor_id is None:
+            return "owner_unassigned"
+        if self.named_contract_id not in (None, self.preceding_contract_id):
+            return "preceding_contract_mismatch"
+        return "preceding_contract_unconfirmed" if self.preceding_contract_id is None else None
 
 
 class CaseReader(Protocol):
@@ -86,6 +103,25 @@ class ApprovalBand:
     authority_ref: str
     approver: str
     exceeds: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TermsOriginal:
+    """Fixed conditions with the case the company filed them for."""
+
+    tenant_id: str
+    customer_id: str
+    opportunity_id: str
+    preceding_contract_id: str
+    terms: FixedTerms
+
+
+class ApplicationReader(Protocol):
+    """UC-04 reads. UX5-SUBSCRIPTION keeps every write, including the single use of a consent."""
+
+    def progress(self, tenant_id: str, application_id: str, *, customer: str) -> dict: ...
+
+    def service_selections(self, tenant_id: str, application_id: str) -> list[dict]: ...
 
 
 class PlanOriginals(Protocol):
@@ -105,7 +141,7 @@ class PlanOriginals(Protocol):
 
 
 class QuoteOriginals(Protocol):
-    def fixed_terms(self, scope: QuoteScope, ref: str) -> FixedTerms | None: ...
+    def fixed_terms(self, scope: QuoteScope, ref: str) -> TermsOriginal | None: ...
 
     def current_policy(self, scope: QuoteScope, terms: FixedTerms) -> VerifiedPolicy | None: ...
 
@@ -120,7 +156,9 @@ class QuoteOriginals(Protocol):
         """Refusals the company verified as reopened by a new customer request."""
         ...
 
-    def pending_terms(self, actor: Principal, scope: QuoteScope, snapshot: QuoteVersion | None) -> str | None: ...
+    def pending_terms(self, actor: Principal, scope: QuoteScope, snapshot: QuoteVersion | None) -> tuple[str, ...]:
+        """Every reviewed original this salesperson may choose from now, such as the old price and a proposal."""
+        ...
 
     def pending_review(self, actor: Principal, snapshot: QuoteVersion) -> str | None: ...
 
@@ -138,6 +176,7 @@ class PricingSources:
     delivery: object | None = None
     # (tenant, customer, opportunity, quote, digest) -> the UC-04 application that took this consent.
     application_for: Callable[[str, str, str, str, str], str | None] | None = None
+    applications: ApplicationReader | None = None
     cases: CaseReader | None = None
     clock: Callable[[], datetime] = utc_now
 
@@ -181,46 +220,90 @@ class WorldCases:
         held, services = self._world.modules["M02"].repository.read(agreements)
         # Bind the contract in force when the opportunity was opened. A contract that takes
         # effect later, such as the one this quote leads to, must not rebind the quote.
+        # Its identity stays readable after it ends. preceding_state says if it can still be sold on.
         before = [c for c in held if c.effective_at and c.effective_at <= row.created_at
                   and (c.terminated_at is None or c.terminated_at > row.created_at)]
-        named = [c for c in before if c.id == row.contract_service_id]
-        contract = next(iter(named or before)) if len(named or before) == 1 else None
-        live = contract is not None and contract.status == "effective"
-        ends = [s.ends_at for s in services if live and s.contract_id == contract.id]
-        effective = {c.id for c in held if c.status == "effective"}
+        if row.contract_service_id is not None:
+            before = [c for c in before if c.id == row.contract_service_id]
+        contract = before[0] if len(before) == 1 else None
+        code = row.target_service_code
+        own = [s for s in services if contract and s.contract_id == contract.id]
+        # A new service follows on the contract's only service. With several, only a person can say which one.
+        about = [s for s in own if s.service_code == code] or (own if len({s.service_code for s in own}) == 1 else [])
+        start, end = min((s.starts_at for s in about), default=None), max((s.ends_at for s in about), default=None)
+        state = contract and ("terminated" if contract.termination_due(now) else contract.status)
+        if end and contract.termination_effective_at:
+            end = min(end, contract.termination_effective_at)
+        effective = {c.id for c in held if c.status == "effective" and not c.termination_due(now)}
         return PricingCase(
             tenant_id=tenant_id, opportunity_id=opportunity_id, customer_id=row.customer_id,
             owner_actor_id=UUID(row.owner_actor_id) if row.owner_actor_id else None,
-            kind=OPPORTUNITY_KIND_FROM_DB[row.kind], state=OPPORTUNITY_STATE_FROM_DB[row.status], service_code=row.target_service_code,
-            preceding_contract_id=contract.id if contract else None,
-            preceding_state=contract.status if contract else None,
-            preceding_service_end=max(ends, default=None),
+            kind=OPPORTUNITY_KIND_FROM_DB[row.kind], state=OPPORTUNITY_STATE_FROM_DB[row.status], service_code=code,
+            named_contract_id=row.contract_service_id, preceding_contract_id=contract.id if contract else None,
+            preceding_state=state, preceding_services=frozenset(s.service_code for s in own),
+            preceding_service_start=start, preceding_service_end=end if state == "effective" else None,
+            # A service that has not started yet is already sold.
             active_services=frozenset(s.service_code for s in services
                                       if s.contract_id in effective and s.ends_at > now),
             contact_block=block,
         )
 
 
+class WorldApplications:
+    """Reads the UC-04 application this runtime already hosts."""
+
+    def __init__(self, world):
+        self._world = world
+
+    def progress(self, tenant_id, application_id, *, customer):
+        return self._world.service("M02", "subscriptions").progress(tenant_id, application_id, customer=customer)
+
+    def service_selections(self, tenant_id, application_id):
+        return self._world.modules["M01"].repository.read(
+            lambda state: state.applications[tenant_id, application_id].service_selections)
+
+
 class _QuoteAuthority:
     def __init__(self, cases: CaseReader, sources: PricingSources):
         self._cases, self._sources, self._originals = cases, sources, sources.quotes
 
+    def find(self, tenant_id: str, opportunity_id: str) -> PricingCase | None:
+        case = self._cases.find(tenant_id, opportunity_id)
+        return case if case and (case.tenant_id, case.opportunity_id) == (tenant_id, opportunity_id) else None
+
     def scope(self, principal, operation, quote_id, opportunity_id):
-        case = self._cases.find(str(principal.tenant_id), opportunity_id)
+        case = self.find(str(principal.tenant_id), opportunity_id)
         return self.bind(case, quote_id) if case else None
 
     def bind(self, case: PricingCase, quote_id: UUID) -> QuoteScope | None:
-        if (case.owner_actor_id is None or case.preceding_contract_id is None
-                or quote_id != quote_id_for(case.tenant_id, case.opportunity_id)):
+        """Who and what the quote belongs to. History stays readable, so this never asks if it can be sold."""
+        if case.unbound or quote_id != quote_id_for(case.tenant_id, case.opportunity_id):
             return None
         return QuoteScope(case.tenant_id, case.opportunity_id, case.customer_id, case.preceding_contract_id,
                           case.owner_actor_id, preceding_service_end=case.preceding_service_end,
                           cleared_refusals=self._originals.cleared_refusals(case))
 
-    def sale_rights(self, scope, terms):
-        case = self._cases.find(scope.tenant_id, scope.opportunity_id)
-        if case is None:
+    def _current(self, scope: QuoteScope) -> PricingCase:
+        case = self.find(scope.tenant_id, scope.opportunity_id)
+        if (case is None or case.unbound
+                or (case.customer_id, case.preceding_contract_id) != (scope.customer_id, scope.preceding_contract_id)):
             raise ValueError("opportunity unavailable")
+        return case
+
+    @staticmethod
+    def _check_need(case: PricingCase, terms: FixedTerms) -> None:
+        if terms.service_code != case.service_code:
+            raise PlanBlocked("terms_mismatch", "service_code")
+        if terms.service_code in case.active_services - case.preceding_services:
+            raise PlanBlocked("existing_service")  # Another contract holds it. This case names the wrong one.
+        if terms.relationship == "next_term" and case.quote_kind != "next_term":
+            raise PlanBlocked("terms_mismatch", "relationship")
+
+    def sale_rights(self, scope, terms):
+        case = self._current(scope)
+        self._check_need(case, terms)
+        if case.preceding_state != "effective":
+            raise PlanBlocked("contract_not_effective")
         return case.contact_block is None, case.active_services
 
     def plan(self, scope, terms):
@@ -231,7 +314,18 @@ class _QuoteAuthority:
         return plan, self._sources.plans.availability(plan) if plan else None
 
     def fixed_terms(self, scope, terms_ref):
-        return self._originals.fixed_terms(scope, terms_ref)
+        original = self._originals.fixed_terms(scope, terms_ref)
+        if original is None:
+            return None
+        if (type(original) is not TermsOriginal or type(original.terms) is not FixedTerms
+                or (original.tenant_id, original.customer_id, original.opportunity_id, original.preceding_contract_id)
+                != (scope.tenant_id, scope.customer_id, scope.opportunity_id, scope.preceding_contract_id)):
+            raise PlatformError(409, "QUOTE_TERMS_MISMATCH")
+        try:
+            self._check_need(self._current(scope), original.terms)
+        except ValueError as exc:
+            raise PlatformError(409, "QUOTE_TERMS_MISMATCH") from exc
+        return original.terms
 
     def current_policy(self, scope, terms):
         return self._originals.current_policy(scope, terms)
@@ -282,104 +376,125 @@ class _NoAssessmentSource:
         raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
 
 
-class _SendQueue:
-    """Remembers committed send requests until the provider confirms them."""
-
-    def __init__(self, inner: QuoteRepository):
-        self._inner, self.sent = inner, {}
-        self.read = inner.read
-
-    def write(self, principal, quote_id, apply):
-        result = self._inner.write(principal, quote_id, apply)
-        if (isinstance(result, CommandResult) and not result.replayed
-                and result.response.get("status") == "delivery_requested"):
-            self.sent[quote_id] = (principal, result.version)
-        return result
-
-
 class PricingHost:
-    def __init__(self, cases: CaseReader, sources: PricingSources, authority: _QuoteAuthority,
-                 plans: _PlanAuthority, assessments: _AssessmentAuthority, queue: _SendQueue, services: PricingServices):
-        self._cases, self._sources, self._authority = cases, sources, authority
-        self._plans, self._assessments, self._queue = plans, assessments, queue
+    def __init__(self, sources: PricingSources, authority: _QuoteAuthority, plans: _PlanAuthority,
+                 assessments: _AssessmentAuthority, services: PricingServices):
+        self._sources, self._authority, self._plans, self._assessments = sources, authority, plans, assessments
         self.services = services
 
-    def deliver(self) -> None:
-        """Hand committed sends to the provider. The journal turns every repeat into a lookup."""
-        for quote_id, (actor, version) in list(self._queue.sent.items()):
-            try:
-                with self._queue.read(actor, quote_id) as tx:
-                    superseded = tx.load()[0].version != version
-                outcome = None if superseded else self.services.quotes.delivery_request(actor, quote_id, version)
-            except Exception as exc:  # The result stays unknown. The next run looks up the original.
-                log.warning("quote delivery unresolved: %s", type(exc).__name__)
-                continue
-            if superseded or outcome not in (None, "unknown"):
-                self._queue.sent.pop(quote_id, None)
+    def deliver(self, tenant_id: UUID) -> None:
+        """Hand this tenant's committed sends to the provider. Safe to call again from a new process."""
+        if self._sources.delivery is not None:
+            self.services.quotes.deliver_pending(tenant_id)
 
     def quote(self, actor: Principal, case: PricingCase) -> dict:
+        if case.unbound:
+            return {"blocked": case.unbound}
         quote_id = quote_id_for(case.tenant_id, case.opportunity_id)
+        scope = self._authority.bind(case, quote_id)
         view = {"scope": _boundary(actor, case), "quote_id": str(quote_id), "actor_type": "human",
                 "allowed_actions": list(dict.fromkeys(a for r in _ACTIONS if r in actor.roles for a in _ACTIONS[r]))}
-        scope = self._authority.bind(case, quote_id)
-        if scope is None:
-            return {"blocked": "preceding_contract_unconfirmed"}
-        with self._queue.read(actor, quote_id) as tx:
-            row = tx.load()
-            quote, maker = row or (None, case.owner_actor_id)
-            service = quote.snapshot.terms.service_code if quote else case.service_code
-            refused = tx.other_refusals(case.customer_id, service, maker) - scope.cleared_refusals
-        now = self._sources.clock()
+        commands = self.services.quotes
+        with self._sources.quote_repository.read(actor, quote_id) as tx:
+            quote, maker = tx.load() or (None, case.owner_actor_id)
+            refused = tx.refusals(case.customer_id, case.service_code) - scope.cleared_refusals
+            delivery = commands.delivery_state(quote, tx.journal) if quote else None
         status = None
         if quote:
             q = quote.snapshot
-            status = quote.status(now=now, policy=self._authority.current_policy(scope, q.terms))
-            view["current"] = {"quote_id": str(quote_id), "version": quote.version, "etag": f'"{quote.version}"',
-                               "number": q.number, "digest": q.digest}
-            view["status"] = status
-        work, terms = self._quote_work(actor, scope, quote, maker, status)
-        if work:
-            view["work"] = work
-        if terms := terms or (quote and quote.snapshot.terms):
-            policy = self._authority.current_policy(scope, terms)
+            policy, now = self._authority.current_policy(scope, q.terms), self._sources.clock()
+            status = quote.status(now=now, policy=policy)
+            view |= {"current": {"quote_id": str(quote_id), "version": quote.version, "etag": f'"{quote.version}"',
+                                 "number": q.number, "digest": q.digest}, "status": status,
+                     "standing": self._standing(scope, quote, status, delivery)}
             # A trial stays a trial after the policy is approved. Only a new version can be offered.
-            trial = status in ("internal_simulation", "policy_unavailable") and (work or {}).get("operation") != "revise_quote"
-            view["policy"] = "approved" if type(policy) is VerifiedPolicy and policy.active(now) and not trial else "pending"
-            band = self._sources.quotes.band(case.tenant_id, terms)
-            if "contract_operator" not in actor.roles and type(band) is ApprovalBand:
-                view["band"] = {"approver": band.approver, "exceeds": band.exceeds}
+            view |= self._limits(actor, scope, q.terms, trial=status in ("internal_simulation", "policy_unavailable"))
+            if quote.consented:
+                application = commands.application(q)
+                view["contract_impact"] = application.get("contract_impact", "verify_before_action")
+                if "application_id" in application:
+                    view["application_id"] = application["application_id"]
         if refused:
             view["refused"] = True
-        if status == "accepted" and self._sources.application_for:
-            q = quote.snapshot
-            view["application_id"] = self._sources.application_for(
-                q.tenant_id, q.customer_id, q.opportunity_id, q.quote_id, q.digest)
+        if "sales" in actor.roles and actor.actor_id == scope.owner_actor_id:
+            hold = commands.change_hold(quote, "revise_quote") if quote else None
+            if hold:
+                view["hold"] = hold
+            if quote and quote.review and quote.review.action == "return":
+                view["returned"] = {"reason": quote.review.reason, "fields": list(quote.review.fields)}
+            view["options"] = [] if hold or refused else self._options(actor, scope, case, quote)
+        if work := self._quote_work(actor, quote, maker, status, refused):
+            view["work"] = work
         return view
 
-    def _quote_work(self, actor, scope: QuoteScope, quote: Quote | None, maker: UUID,
-                    status: str | None) -> tuple[dict | None, FixedTerms | None]:
-        originals, snapshot = self._sources.quotes, quote and quote.snapshot
-        if quote and "sales_supervisor" in actor.roles and maker != actor.actor_id:
-            ref = originals.pending_review(actor, snapshot)
+    def _limits(self, actor, scope: QuoteScope, terms: FixedTerms, *, trial: bool = False) -> dict:
+        policy = self._authority.current_policy(scope, terms)
+        approved = type(policy) is VerifiedPolicy and policy.active(self._sources.clock()) and not trial
+        band = self._sources.quotes.band(scope.tenant_id, terms)
+        shown = actor.roles & {"sales", "sales_supervisor"} and type(band) is ApprovalBand
+        return {"policy": "approved" if approved else "pending",
+                **({"band": {"approver": band.approver, "exceeds": band.exceeds}} if shown else {})}
+
+    def _standing(self, scope: QuoteScope, quote: Quote, status: str, delivery: str | None) -> dict:
+        """What every role may know about this version. No internal reason, band, cost or forecast."""
+        terms = quote.snapshot.terms
+        selling = status in ("pending_approval", "scheduled", "awaiting_customer", "accepted", "unknown")
+        return {
+            "document": quote.snapshot.document(), "delivery": delivery,
+            "valid_from": terms.valid_from.isoformat(), "valid_until": terms.valid_until.isoformat(),
+            "receipts": [{"outcome": r.outcome, "at": r.occurred_at.isoformat()} for r in quote.receipts],
+            "customer_reason": next((r.customer_reason for r in reversed(quote.receipts)
+                                     if r.outcome == "rejected"), None),
+            "blocked": self.services.quotes.sale_block(quote, scope) if selling else None,
+        }
+
+    def _options(self, actor, scope: QuoteScope, case: PricingCase, quote: Quote | None) -> list[dict]:
+        """The originals this case may be quoted from. The company filed each one, none comes from a trial."""
+        snapshot, options = quote and quote.snapshot, []
+        for ref in self._sources.quotes.pending_terms(actor, scope, snapshot):
+            try:
+                terms = self._authority.fixed_terms(scope, ref)
+            except PlatformError as exc:
+                log.warning("pricing original refused: %s", exc.code)
+                options.append({"kind": case.quote_kind, "refused": "terms_mismatch"})
+                continue
+            if terms is None:
+                continue
+            work = {"operation": "revise_quote"} if quote else {
+                "operation": "create_quote", "opportunity_id": scope.opportunity_id}
+            document = customer_terms(str(quote_id_for(scope.tenant_id, scope.opportunity_id)),
+                                      snapshot.number + 1 if snapshot else 1, terms)
+            options.append({
+                "kind": case.quote_kind, "work": {**work, "terms_ref": ref, "document": document},
+                "diff": [{"field": name, "before": str(getattr(snapshot.terms, name)), "after": str(value)}
+                         for name, value in asdict(terms).items() if getattr(snapshot.terms, name) != value]
+                        if snapshot else [],
+                **self._limits(actor, scope, terms),
+            })
+        return options
+
+    def _quote_work(self, actor, quote: Quote | None, maker: UUID, status: str | None,
+                    refused: set[str]) -> dict | None:
+        """The one decision or hand-over waiting for a supervisor or an operator."""
+        if quote is None:
+            return None
+        snapshot = quote.snapshot
+        if "sales_supervisor" in actor.roles and maker != actor.actor_id:
+            ref = self._sources.quotes.pending_review(actor, snapshot)
             review = self._authority.verified_review(actor, snapshot, ref) if ref else None
             if (type(review) is VerifiedReview and review.quote_digest == snapshot.digest
-                    and review.actor_id == str(actor.actor_id) and review not in (quote.review, quote.withdrawal)):
+                    and review.actor_id == str(actor.actor_id) and review not in (quote.review, quote.withdrawal)
+                    and not (review.action == "approve" and refused)):
+                hold = self.services.quotes.change_hold(quote, "withdraw_quote") if review.action == "withdraw" else None
                 return {"operation": "decide_quote", "digest": snapshot.digest, "evidence_id": ref,
                         "action": review.action, "document": snapshot.document(),
-                        **({"reason": review.reason} if review.reason else {})}, None
-        if "sales" in actor.roles and actor.actor_id == scope.owner_actor_id:
-            ref = originals.pending_terms(actor, scope, snapshot)
-            terms = originals.fixed_terms(scope, ref) if ref else None
-            if type(terms) is FixedTerms:
-                number = snapshot.number + 1 if snapshot else 1
-                document = customer_terms(str(quote_id_for(scope.tenant_id, scope.opportunity_id)), number, terms)
-                return ({"operation": "revise_quote"} if quote else
-                        {"operation": "create_quote", "opportunity_id": scope.opportunity_id}
-                        ) | {"terms_ref": ref, "document": document}, terms
-        if (quote and "contract_operator" in actor.roles and self._sources.delivery is not None
+                        **({"reason": review.reason} if review.reason else {}),
+                        **({"fields": list(review.fields)} if review.fields else {}),
+                        **({"hold": hold} if hold else {})}
+        if ("contract_operator" in actor.roles and self._sources.delivery is not None and not refused
                 and status == "awaiting_customer" and not quote.delivery_requested and not quote.receipts):
-            return {"operation": "send_quote", "digest": snapshot.digest, "document": snapshot.document()}, None
-        return None, None
+            return {"operation": "send_quote", "digest": snapshot.digest, "document": snapshot.document()}
+        return None
 
     def plans(self, actor: Principal, case: PricingCase) -> list[dict]:
         originals, rows = self._sources.plans, []
@@ -424,7 +539,8 @@ class PricingHost:
         if grant is None or grant.principal != actor:
             return {"allowed": False}
         return {"allowed": True, "case_id": case.opportunity_id, "identity_scope": grant.identity_scope,
-                "revision": grant.revision, "save": grant.save_allowed is True}
+                "revision": grant.revision, "save": grant.save_allowed is True,
+                "stale": self.services.assessments.stale(grant)}
 
 
 def _boundary(actor: Principal, case: PricingCase) -> str:
@@ -448,8 +564,10 @@ def _workspace_router(authenticator, cases: CaseReader | None, host: PricingHost
                 "contact_block": case.contact_block, "active_services": sorted(case.active_services),
                 "preceding_contract": {
                     "id": case.preceding_contract_id, "state": case.preceding_state,
+                    "service_start": case.preceding_service_start.isoformat() if case.preceding_service_start else None,
                     "service_end": case.preceding_service_end.isoformat() if case.preceding_service_end else None,
                 } if case.preceding_contract_id else None,
+                "quote_kind": case.quote_kind,
             },
             "plans": None, "assessment": None, "quote": None, "unavailable": [],
         }
@@ -506,25 +624,25 @@ def install_pricing(runtime: PlatformRuntime, sources: PricingSources | None = N
             runtime.include_router(router)
         return None
 
-    def progress(*args, **options):
-        return world.service("M02", "subscriptions").progress(*args, **options)
-
     def unbound(*_):
         raise PlatformError(503, "QUOTE_APPLICATION_UNAVAILABLE")
 
+    applications = sources.applications or (
+        WorldApplications(world) if world is not None and {"M01", "M02"} <= world.modules.keys() else None)
+    # Without either source the application is reported as unknown. It never reads as "no application yet".
+    linked = sources.application_for if applications else None
     authority, plans = _QuoteAuthority(cases, sources), _PlanAuthority(sources.plans)
-    assessments, queue = _AssessmentAuthority(cases, sources.assessment_authority), _SendQueue(sources.quote_repository)
+    assessments = _AssessmentAuthority(cases, sources.assessment_authority)
     services = compose_pricing(
-        runtime, quote_authority=authority, quote_repository=queue, assessment_authority=assessments,
+        runtime, quote_authority=authority, quote_repository=sources.quote_repository, assessment_authority=assessments,
         assessment_source=sources.assessment_source or _NoAssessmentSource(),
         plan_repository=sources.plan_repository, plan_authority=plans, clock=sources.clock,
-        application_progress=subscription_progress(sources.application_for or unbound,
-                                                   SimpleNamespace(progress=progress)),
+        application_progress=subscription_progress(linked or unbound, applications),
         delivery=sources.delivery,
     )
-    host = PricingHost(cases, sources, authority, plans, assessments, queue, services)
+    host = PricingHost(sources, authority, plans, assessments, services)
     runtime.include_router(_workspace_router(auth, cases, host))
     runtime._pricing_host = host
     if world is not None:
-        world.add_worker("M02.pricing_delivery", host.deliver)
+        world.add_worker("M02.pricing_delivery", lambda: host.deliver(UUID(world.tenant_id)))
     return host

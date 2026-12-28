@@ -170,11 +170,12 @@ def test_an_accepted_quote_keeps_the_answer_and_shows_the_plan_is_blocked(host, 
             status, code, detail = set_plan(state, sale.originals, host.world.tenant_id)
             reply = acceptance()
             if status == 409:
-                assert ok(reply) == {**plain, "accepted": False, "blocked": detail}
+                assert ok(reply) == {**plain, "accepted": True, "status": "accepted", "blocked": detail,
+                                     "application_conditions": ["application"], "contract_impact": "no_application"}
             else:
                 assert (reply.status_code, reply.json()["code"], reply.json()["detail"]) == (status, code, detail)
         sale.originals.service_plan, sale.originals.availability = plan_for(host.world.tenant_id), {}
-        assert ok(acceptance()) == {**plain, "accepted": True, "application_conditions": ["application"],
+        assert ok(acceptance()) == {**plain, "accepted": True, "status": "accepted", "application_conditions": ["application"],
                                     "contract_impact": "no_application"}
         assert sale.stored() == stored and sale.read()["receipts"] == ["accepted"]
 
@@ -426,7 +427,7 @@ def database(monkeypatch):
 def service(request, tmp_path, original, database):
     repository = (SQLiteQuoteRepository(tmp_path / "quotes.sqlite3") if request.param == "sqlite"
                   else PostgresQuoteRepository("dbname=synthetic", audit_chain=SyntheticChain()))
-    return QuoteCommands(repository, original, clock=lambda: original.now)
+    return QuoteCommands(repository, original, clock=lambda: original.now, application_progress=lambda snapshot: None)
 
 
 def create(original, **changes):

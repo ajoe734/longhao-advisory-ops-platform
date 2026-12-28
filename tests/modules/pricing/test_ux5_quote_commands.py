@@ -48,6 +48,15 @@ REVISE = command("revise_quote", 3, terms_ref="terms-2")
 
 
 HOUR = timedelta(hours=1)
+APPLICATION = str(uuid4())
+
+
+def application_service(terms):
+    """One UC-04 service selection with the same terms as the quote."""
+    return {name: getattr(terms, name) for name in ("service_code", "offer_version", "billing_interval",
+                                                    "tax_mapping_version")}
+
+
 PLAN = replace(PLAN_TERMS, effective_from=START, valid_until=END + timedelta(days=90), **{
     name: getattr(TERMS, name) for name in ("service_code", "service_scope", "offer_version", "package_version_id",
                                             "tax_mapping_version", "amount", "relationship")})
@@ -115,7 +124,8 @@ def path(tmp_path):
 
 
 def open_commands(path, sources):
-    return QuoteCommands(SQLiteQuoteRepository(path), sources, clock=lambda: sources.now)
+    return QuoteCommands(SQLiteQuoteRepository(path), sources, clock=lambda: sources.now,
+                         application_progress=lambda snapshot: None)
 
 
 @pytest.fixture
@@ -572,6 +582,7 @@ def test_journal_outbox_failure_rolls_back_audit_and_document(path):
 
 def _command_progress(snapshot, **overrides):
     base = {
+        "application_id": APPLICATION, "service_selections": [application_service(snapshot.terms)],
         "preceding_contract_id": snapshot.preceding_contract_id,
         "package_version_id": snapshot.terms.package_version_id,
         "fixed_total": {"amount": "1200.00", "currency": "TWD"},
@@ -602,7 +613,7 @@ def test_command_application_accepts_legal_equivalent_fixed_amounts(path, source
     holder["value"] = _command_progress(accepted.snapshot, fixed_total={"amount": amount, "currency": "TWD"})
     assert handler.application(accepted.snapshot) == {
         "application_conditions": [],
-        "contract_impact": "contract_review",
+        "contract_impact": "contract_review", "application_id": APPLICATION,
     }
     _, details = handler.details(SALES, QUOTE)
     assert details["application_conditions"] == []
@@ -622,6 +633,13 @@ def test_command_application_accepts_legal_equivalent_fixed_amounts(path, source
     lambda snap: _command_progress(snap, fixed_total={"amount": "Infinity", "currency": "TWD"}),
     lambda snap: _command_progress(snap, fixed_total={"amount": Decimal("1200.00"), "currency": "TWD"}),
     lambda snap: ["not-a-mapping"],
+    lambda snap: _command_progress(snap, application_id="application"),
+    lambda snap: _command_progress(snap, service_selections=[]),
+    lambda snap: _command_progress(snap, service_selections=None),
+    lambda snap: _command_progress(snap, service_selections=[
+        application_service(snap.terms), {**application_service(snap.terms), "service_code": "added"}]),
+    *(lambda snap, name=name: _command_progress(snap, service_selections=[
+        {**application_service(snap.terms), name: "other"}]) for name in application_service(TERMS)),
     lambda snap: _command_progress(snap, contract_id=True),
     lambda snap: _command_progress(snap, contract_id="contract-effective"),
     lambda snap: _command_progress(snap, contract_id="12345678123456781234567812345678"),
@@ -643,7 +661,9 @@ def test_command_application_accepts_legal_equivalent_fixed_amounts(path, source
 ], ids=[
     "precision_diff", "exceeds_6_decimals", "currency_mismatch", "interval_mismatch",
     "missing_fixed_total", "bool_amount", "float_amount", "nan_amount",
-    "infinity_amount", "decimal_amount", "non_mapping_progress", "bool_contract_id",
+    "infinity_amount", "decimal_amount", "non_mapping_progress", "non_uuid_application", "no_service",
+    "missing_services", "extra_service", "other_service", "other_offer_version", "other_service_interval",
+    "other_tax_mapping", "bool_contract_id",
     "non_uuid_contract_id", "compact_hex_contract_id", "braced_contract_id", "urn_contract_id",
     "newline_contract_id", "uuid_obj_contract_id", "missing_contract_id_with_state",
     "missing_contract_state_with_id", "empty_contract_state", "empty_signature_state",
@@ -696,7 +716,7 @@ def test_command_application_preserves_draft_null_contract_and_valid_non_final_e
     ]
     assert handler.application(accepted.snapshot) == {
         "application_conditions": expected_conditions,
-        "contract_impact": "application_review",
+        "contract_impact": "application_review", "application_id": APPLICATION,
     }
     _, details = handler.details(SALES, QUOTE)
     assert details["application_conditions"] == expected_conditions

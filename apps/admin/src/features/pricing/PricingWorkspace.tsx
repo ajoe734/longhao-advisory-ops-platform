@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { taipeiTime } from "../../shell/runtime";
-import { caseKind, planBlocks, QuoteError, readWorkspace, type PricingWorkspaceView, type QuoteContext } from "./api";
+import {
+  caseKind, changeBlocks, contractImpacts, planBlocks, QuoteError, readWorkspace, termLabel,
+  type PricingWorkspaceView, type QuoteContext, type QuoteKind, type QuoteOption, type QuoteStatus,
+} from "./api";
 import { createAssessmentHostRead, createAssessmentSave } from "./assessmentHost";
-import { FixedQuoteWorkbench, ServicePlanWorkbench } from "./FixedQuoteWorkbench";
+import { FixedQuoteWorkbench, outcomeText, ServicePlanWorkbench, statusText } from "./FixedQuoteWorkbench";
 import { ValueAssessmentPanel } from "./ValueAssessmentPanel";
 
 const pages = { plan: "S13.1 服務方案及容量", assessment: "S13.2 內部評估", quote: "S13.3 報價與客戶決定" };
@@ -13,6 +16,13 @@ const unavailable: Record<string, string> = {
   assessment: "內部評估的權威來源無法使用，不顯示試算。",
   quote: "固定報價的權威來源無法使用，不可核決、送出或確認同意。",
 };
+
+const unbound: Record<string, string> = {
+  preceding_contract_mismatch: "原機會指定的契約查無此客戶的有效紀錄，不會改用其他契約。請先於原機會更正契約，再提出報價。",
+  owner_unassigned: "原機會尚未指派承辦業務，請先指派後再提出報價。",
+};
+const kindText: Record<QuoteKind, string> = { next_term: "同服務下期固定報價", new_service: "新增服務" };
+type Usable = Extract<QuoteOption, { work: unknown }>;
 
 export interface PricingWorkspaceProps {
   opportunityId: string;
@@ -29,10 +39,20 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
   const [attempt, setAttempt] = useState(0);
   const [page, setPage] = useState<Page>();
   const [planId, setPlanId] = useState<string>();
-  const assessments = useMemo(() => ({ read: createAssessmentHostRead(fetcher), save: createAssessmentSave(fetcher) }), [fetcher]);
+  const [chosen, choose] = useState<string>();
+  const [reassessed, setReassessed] = useState(false);
+  const assessments = useMemo(() => {
+    const save = createAssessmentSave(fetcher);
+    return { read: createAssessmentHostRead(fetcher), save: async (...args: Parameters<typeof save>) => {
+      const version = await save(...args);
+      setReassessed(true);
+      return version;
+    } };
+  }, [fetcher]);
   useEffect(() => {
     const controller = new AbortController();
     setState({ kind: "loading" });
+    setReassessed(false);
     readWorkspace(fetcher, opportunityId, controller.signal).then(
       view => { if (!controller.signal.aborted) setState({ kind: "ready", view, at: new Date().toISOString() }); },
       cause => {
@@ -58,13 +78,23 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
   const shown = internal ? page ?? "quote" : "quote";
   const plan = plans?.find(row => row.id === planId) ?? plans?.[0];
   const context = quote && !("blocked" in quote) ? quote : undefined;
-  const application = context?.application_id;
+  const usable = (context?.options ?? []).filter((row): row is Usable => "work" in row);
+  const option = usable.find(row => row.work.terms_ref === chosen) ?? (usable.length === 1 ? usable[0] : undefined);
+  // The saved assessment was made for an earlier need. Assess again before the next version goes to review.
+  const stale = !!assessment?.allowed && assessment.stale && !reassessed;
+  const limits = option ?? context;
+  const work = option ? stale ? undefined : option.work : context?.work;
+  const current = context?.standing?.document;
+  const offers = [...(current ? [{ label: "報價條件版 " + current.version, doc: current }] : []),
+    ...(option ? [{ label: "待送核條件版 " + option.work.document.version, doc: option.work.document }] : [])]
+    .map(({ label, doc }) => ({ label, ...doc.fixed_price, start: doc.service_start, end: doc.service_end }));
   const missing = (name: string) => <section className="panel notice" role="status">{unavailable[name]}</section>;
   return <section className="workbench" aria-label="定價工作區">
     <header>
       <h2>定價工作區</h2>
       <p>原案 {view.opportunity_id} · {caseKind(item.kind)} · 目標服務 {item.service_code} · 資料時點 {taipeiTime(at)}</p>
-      <p>{contract ? <>原契約 {contract.id} · {contract.state === "effective" ? "有效" : "非有效"} · 服務迄日{" "}
+      <p>{contract ? <>原契約 {contract.id} · {contract.state === "effective" ? "有效" : "已終止或未生效，僅供查閱"} · 對應服務期間{" "}
+        {contract.service_start ? taipeiTime(contract.service_start) : "待確認"} 至{" "}
         {contract.service_end ? taipeiTime(contract.service_end) : "待確認"}</> : "原契約待確認"}</p>
       <p>未成立新契約前，現行服務與權益不變。</p>
     </header>
@@ -75,42 +105,125 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
         <button key={key} type="button" aria-pressed={key === shown} onClick={() => setPage(key)}>{pages[key]}</button>)}</nav>}
       <button type="button" onClick={reload}>重新取得原件</button>
     </div>
-    {internal && context && shown !== "plan" && <Authority quote={context} current={item.active_services} />}
+    {context?.standing && context.status && shown !== "plan" &&
+      <Standing quote={context} status={context.status} locate={reload} />}
+    {internal && limits && shown !== "plan" && (option || context?.current) &&
+      <Authority limits={limits} kind={item.quote_kind} pending={!option && context?.status === "pending_approval"} />}
     {internal && <div hidden={shown !== "plan"}>
       {plans === null ? missing("plans") : !plan ? <StatePanel kind="denied" title="無權查閱服務方案" reference="S13.1" /> : <>
         <label>方案 <select value={plan.id} onChange={event => setPlanId(event.target.value)}>
           {plans.map(row => <option key={row.id} value={row.id}>{row.service_code} · {row.version ? "狀態版 " + row.version : "尚未建立"}</option>)}
         </select></label>
-        <ServicePlanWorkbench fetcher={fetcher} source={plan} /></>}
+        <ServicePlanWorkbench fetcher={fetcher} source={plan} confirmed={at} /></>}
     </div>}
     {internal && <div hidden={shown !== "assessment"}>
       {assessment === null ? missing("assessment") : <ValueAssessmentPanel
         allowed={assessment.allowed} caseId={assessment.allowed ? assessment.case_id : ""}
         identityScope={assessment.allowed ? assessment.identity_scope : ""} revision={assessment.allowed ? assessment.revision : ""}
-        read={assessments.read} save={assessment.allowed && assessment.save ? assessments.save : undefined} />}
+        offers={offers} read={assessments.read} save={assessment.allowed && assessment.save ? assessments.save : undefined} />}
+      {context?.options && <Proposals key={at} quote={context} kind={item.quote_kind} option={option} stale={stale} choose={choose}
+        send={() => setPage("quote")} />}
     </div>}
     <div hidden={shown !== "quote"}>
       {quote === null ? missing("quote")
-        : !context ? <section className="panel notice" role="status">無法確認單一原契約，請先於原案指定契約，再提出報價。</section>
-        : <><FixedQuoteWorkbench fetcher={fetcher} source={context} onLocateOriginal={reload}
-            onViewApplication={application && onViewApplication ? () => onViewApplication(application) : undefined} />
-          {context.status === "accepted" && !application &&
-            <p role="status">接受不等於契約成立。尚未取得 UC-04 申辦引用，請由營運核對原申辦。</p>}</>}
+        : !context ? <section className="panel notice" role="status">
+          {"blocked" in quote && unbound[quote.blocked] || "無法確認單一原契約，請先於原案指定契約，再提出報價。"}</section>
+        : <>
+          {usable.length > 1 && !option && <p className="panel notice" role="status">有多份固定條件原件，請先到 S13.2 選擇要送核的一份。</p>}
+          {option && stale && <p className="panel notice" role="status">客戶需求或來源已變，請先到 S13.2 重新評估並保存，再送新版本。</p>}
+          <FixedQuoteWorkbench fetcher={fetcher} confirmed={at} onLocateOriginal={reload} onViewApplication={onViewApplication}
+            source={{ scope: context.scope, quote_id: context.quote_id, actor_type: context.actor_type,
+              allowed_actions: context.allowed_actions, policy: limits?.policy, current: context.current, work }} />
+        </>}
     </div>
   </section>;
 }
 
 /** S13.2 and S13.3 both depend on who may approve this price, if anyone may yet. */
-function Authority({ quote, current }: { quote: QuoteContext; current: string[] }) {
-  if (!quote.work && !quote.current) return null;
-  const code = quote.work?.document.service_code;
-  return <section className={"panel" + (quote.policy === "approved" && quote.band && !quote.band.exceeds ? "" : " notice")}
+function Authority({ limits, kind, pending }: {
+  limits: Pick<QuoteContext, "policy" | "band">; kind: QuoteKind; pending: boolean;
+}) {
+  const { policy, band } = limits;
+  return <section className={"panel" + (policy === "approved" && band && !band.exceeds ? "" : " notice")}
     role="status" aria-label="核決權限">
-    {quote.policy !== "approved" && <p>僅可試算 · 個別固定報價政策尚未核定，可保存內部評估，不得對客報價或建立應收。</p>}
-    {code && <p>報價類型 · {current.includes(code) ? "同服務下期固定報價" : "新增服務"}</p>}
-    <p>{!quote.band ? "授權帶尚未核定，無法核准此版。"
-      : quote.band.exceeds ? "超出授權帶 · 須由 " + quote.band.approver + " 核決，業務不可自行突破。"
-        : "授權帶內 · 核決者 " + quote.band.approver}</p>
-    {quote.status === "pending_approval" && <p>待決理由 · 尚無此版的核決原件。核准前不可對客承諾。</p>}
+    {policy === "approved" ? <p>個別固定報價政策已核定，可送核。</p>
+      : <p>僅可試算 · 個別固定報價政策尚未核定，可保存內部評估，不得對客報價或建立應收。</p>}
+    <p>報價類型 · {kindText[kind]}</p>
+    <p>{!band ? "授權帶尚未核定，無法核准此版。"
+      : band.exceeds ? "超出授權帶 · 須由 " + band.approver + " 核決，業務不可自行突破。"
+        : "授權帶內 · 核決者 " + band.approver}</p>
+    {pending && <p>待決理由 · 尚無此版的核決原件。核准前不可對客承諾。</p>}
+  </section>;
+}
+
+const guidance: Partial<Record<QuoteStatus, string>> = {
+  awaiting_customer: "等待客戶決定。已送達、已讀或未回覆都不等於同意。",
+  accepted: "客戶已接受此版。這不等於契約成立或已付款。",
+  unknown: "請查原報價的交付與同意事件。查明前不重送、不改價，也不視為同意或拒絕。",
+  rejected: "客戶已拒絕，新交易未成立，現行服務不變。取得新的有效要求後才可再提出。",
+  expired: "已過期，不接受新的同意，現行服務不變。",
+  withdrawn: "已撤回，不接受新的同意，現行服務不變。",
+};
+const deliveryText = {
+  queued: "已登記，尚未交付供應端", unconfirmed: "已交付供應端，結果待查，只查原件不重送", confirmed: "供應端已確認收件",
+};
+
+/** The same facts for every role. Operators have no other way to tell the outcomes apart. */
+function Standing({ quote, status, locate }: { quote: QuoteContext; status: QuoteStatus; locate: () => void }) {
+  const standing = quote.standing!;
+  const { document: doc, delivery, receipts } = standing;
+  return <section className="panel" aria-label="報價現況">
+    <h3>報價現況 · {statusText[status]}</h3>
+    {guidance[status] && <p>{guidance[status]}</p>}
+    <dl>
+      <dt>條件版</dt><dd>{doc.version} · {doc.service_scope} · {doc.fixed_price.amount} {doc.fixed_price.currency}</dd>
+      <dt>有效期</dt><dd>{taipeiTime(standing.valid_from)} 至 {taipeiTime(standing.valid_until)}</dd>
+      <dt>交付</dt><dd>{delivery ? deliveryText[delivery] : "尚未送出"}</dd>
+      <dt>回執</dt><dd>{receipts.length ? <ol>{receipts.map((row, index) =>
+        <li key={index}>{outcomeText[row.outcome]} · {taipeiTime(row.at)}</li>)}</ol> : "尚無回執"}</dd>
+      {status === "rejected" && <><dt>客戶理由</dt><dd>{standing.customer_reason ?? "未提供"}</dd></>}
+      {quote.contract_impact && <><dt>申辦與契約</dt><dd>{contractImpacts[quote.contract_impact]}</dd></>}
+    </dl>
+    {standing.blocked && <p className="notice">承接限制 · {planBlocks[standing.blocked] ?? "請查方案與容量"}。
+      {status === "accepted" && "客戶的同意仍保留。"}</p>}
+    {quote.hold && <p className="notice">修訂限制 · {changeBlocks[quote.hold]}。</p>}
+    <button type="button" onClick={locate}>重查原報價與回執</button>
+  </section>;
+}
+
+/** The person picks one original the company filed. No amount can be typed here. */
+function Proposals({ quote, kind, option, stale, choose, send }: {
+  quote: QuoteContext; kind: QuoteKind; option?: Usable; stale: boolean; choose: (ref: string) => void; send: () => void;
+}) {
+  const [wanted, want] = useState(kind);
+  const group = useId();
+  const rows = quote.options ?? [];
+  const usable = rows.filter((row): row is Usable => "work" in row && row.kind === wanted);
+  const returned = quote.returned;
+  return <section className="panel" aria-label="報價類型與固定條件">
+    <h3>報價類型與固定條件</h3>
+    <fieldset><legend>報價類型</legend>{(Object.keys(kindText) as QuoteKind[]).map(key =>
+      <label key={key}><input type="radio" name={group + "kind"} checked={wanted === key} onChange={() => want(key)} />
+        {kindText[key]}</label>)}</fieldset>
+    {wanted !== kind && <p className="notice" role="status">原機會記錄的需求是{kindText[kind]}，不能以{kindText[wanted]}報價。
+      需求不同時，請回原機會更正。</p>}
+    {returned && <p className="notice">主管退回 · {returned.reason}
+      {!!returned.fields.length && " · 須修改 " + returned.fields.map(termLabel).join("、")}</p>}
+    {rows.some(row => "refused" in row) && <p className="notice" role="status">有原件不屬於此案的客戶、契約或服務，已拒用。</p>}
+    {quote.hold ? <p className="notice">{changeBlocks[quote.hold]}。</p>
+      : quote.refused ? <p className="notice">{planBlocks.contact_restricted}。</p>
+      : !usable.length && wanted === kind && <p>目前沒有可送核的固定條件原件。金額與條件須由公司建檔，不能在此輸入。</p>}
+    {!!usable.length && <fieldset><legend>固定條件原件</legend>{usable.map(({ work, diff, policy, band }) => {
+      const doc = work.document;
+      return <div key={work.terms_ref}>
+        <label><input type="radio" name={group + "terms"} checked={option?.work.terms_ref === work.terms_ref}
+          onChange={() => choose(work.terms_ref)} />
+          {doc.fixed_price.amount} {doc.fixed_price.currency} · {doc.service_scope} · {doc.service_start} 至 {doc.service_end}</label>
+        <p>{policy === "approved" ? "政策已核定" : "政策未核定，僅可試算"} · {!band ? "授權帶尚未核定" : band.approver + (band.exceeds ? "（超出授權帶）" : "")}</p>
+        {diff.map(item => <p key={item.field}>與條件版 {doc.version - 1} 的差異 · {termLabel(item.field)} · {item.before} → {item.after}</p>)}
+      </div>;
+    })}</fieldset>}
+    {stale && <p className="notice" role="status">上次評估依據的需求或來源已變，請先重新評估並保存。</p>}
+    <button type="button" disabled={!option || stale || wanted !== kind || option.policy !== "approved"} onClick={send}>送固定報價核准</button>
   </section>;
 }
