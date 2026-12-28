@@ -107,10 +107,13 @@ def register(runtime: Any) -> None:
         member_portfolios = MemberPortfolioService(runtime, SyntheticMemberEligibility(world), member_inputs)
         runtime.include_router(create_member_portfolio_router(runtime, member_portfolios))
 
+        from .termination_evidence import termination_before_effect
+
         world.bind(
             MODULE_ID,
             repository,
             consumer=M02EventConsumer(repository),
+            verify_termination=lambda event: termination_before_effect(repository, world.tenant_id, event),
             evidence_sink=lambda tenant, asset_id, record: evidence.add(
                 tenant, asset_id, customer_id=record.customer_id, document_sha256=record.sha256),
             service=service,

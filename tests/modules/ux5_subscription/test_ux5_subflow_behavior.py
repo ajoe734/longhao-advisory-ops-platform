@@ -1473,6 +1473,18 @@ def _assert_termination_history(harness, contract_id, *, was_effective):
     assert (view["tenant_id"], view["id"], view["customer_id"], view["version"], view["terminated_at"]) == (
         ended.tenant_id, ended.payload["contract_id"], ended.payload["customer_id"],
         ended.aggregate_version, ended.payload["terminated_at"])
+    verify = harness.world.service("M02", "verify_termination")
+    assert callable(verify)
+    envelope = ended.envelope()
+    assert verify(envelope) is (not was_effective)
+    for field, bad in (("event_id", str(uuid4())), ("tenant_id", str(uuid4())),
+                       ("aggregate_version", ended.aggregate_version + 1),
+                       ("aggregate_id", str(uuid4())), ("sequence_no", ended.sequence_no + 1)):
+        assert not verify(dict(envelope, **{field: bad}))
+    assert not verify(dict(envelope, payload=dict(envelope["payload"], customer_id=str(uuid4()))))
+    for invalid in ({}, dict(envelope, event_id=[]), dict(envelope, sequence_no=True),
+                    dict(envelope, producer="M11"), dict(envelope, payload=None)):
+        assert not verify(invalid)
     starts = [e.payload["effective_at"] for e in stream if e.event_type == "contract.effective"]
     if was_effective:
         assert view["effective_at"] and starts == [view["effective_at"]]
