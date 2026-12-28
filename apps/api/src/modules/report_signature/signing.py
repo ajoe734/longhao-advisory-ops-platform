@@ -398,7 +398,7 @@ class SigningDesk:
     def _blocked(self, state: StoreState, context: ActorContext, version: ReportVersion) -> str | None:
         if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
             return "source_changed"
-        if version.status == "signature_pending":
+        if version.status == "signature_pending" or unresolved_conflict(state, version):
             return "signature_pending"
         if version.status != "ready_to_sign":
             return "review_incomplete"

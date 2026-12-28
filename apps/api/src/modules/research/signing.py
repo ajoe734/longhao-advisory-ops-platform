@@ -17,7 +17,7 @@ from modules.legendflow_delivery.ports import CommonReportGrant
 from modules.publication.domain import DependencyUnavailableError as PublicationUnavailable
 from modules.publication.domain import NotFoundError as PublicationNotFound
 from modules.report_signature.domain import ActorContext, DomainError, canonical_hash
-from modules.report_signature.signing import SigningDesk
+from modules.report_signature.signing import SigningDesk, unresolved_conflict
 
 from .artifacts import metadata
 from .service import PUBLICATION_SCOPE, ResearchWorkbench
@@ -170,7 +170,12 @@ class SigningView:
         rows: list[tuple[str, str, str]] = []
         if case is not None and case.status == "rejected":
             rows.append(("research_not_adopted", "本研究已不採用。", "analyst"))
-        replaced = self._read("M07", lambda state: (version.tenant_id, version.source_candidate_id) in state.superseded_candidates)
+        replaced, conflict = self._read("M07", lambda state: (
+            (version.tenant_id, version.source_candidate_id) in state.superseded_candidates,
+            unresolved_conflict(state, version),
+        ))
+        if conflict:
+            rows.append(("provider_receipt_conflict", "供應商回覆互相矛盾，請由法遵核對原簽署。查明前不可重簽。", "compliance_reviewer"))
         if replaced:
             rows.append(("source_changed", "來源已有新版，請回研究頁比較。", "analyst"))
         stop = self._decision_stop(version)
