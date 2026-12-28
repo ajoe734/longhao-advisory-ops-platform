@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import traceback
 from collections import Counter
 
 HERE = Path(__file__).resolve().parent
@@ -58,6 +59,19 @@ PROBES = {
 SAMPLES = ["UAT 未提供", "short", "long"]
 GROUPS = {"linux": ["pg16", "M08", "M09", "gaps", "restore", "dom"],
           "chrome": ["delivery", "browser"], "msedge": ["delivery", "layout", "browser"]}
+# Matrix rows that belong to a group without carrying its name.
+OWNED = {"gaps": [g.upper() for g in GAPS], "restore": ["G18"], "M09": ["UX5-UC-08-" + c for c in CASES]}
+
+# The record a follow-up commit pastes into README. Only a complete, self-consistent
+# record of all three lanes lets that commit skip a second collection.
+README = "tools/ux5-delivery-windows/README.md"
+SCREENS = sorted({state for states, _, _ in COVERAGE.values() for state in states})
+RESULTS = ["passed", "failed", "error", "skipped", "not_run"]
+COUNTS = ["total", "ran"] + RESULTS
+FIELDS = ["工具 SHA（A）", "產品 SHA", "run", "attempt", "收據 SHA-256", "collect 退出碼", "其他問題"]
+HEADS = [["欄位", "值"], ["組別", "退出碼", "總數", "實跑", "通過", "失敗", "錯誤", "略過", "未執行"],
+         ["項目", "結果", "停止位置", "歸因", "接回"],
+         ["版面樣本", "欄位", "內容寬 px", "可視寬 px", "右移後 px", "理由欄", "可查詢"]]
 
 
 def require(ok, message):
@@ -327,14 +341,16 @@ def attribute(entry, samples):
     return entry
 
 
+def owns(group, name):
+    return name.startswith(group + ":") or name in OWNED.get(group, ())
+
+
 def job_items(directory, jobs, items):
     """A red group whose own rows are all green must still show up."""
-    owned = {"gaps": [g.upper() for g in GAPS], "restore": ["G18"], "M09": ["UX5-UC-08-" + c for c in CASES]}
     for group, job in jobs.items():
         if job["exit"] == 0:
             continue
-        red = [i for i in items if i["result"] != "passed" and
-               (i["id"].startswith(group + ":") or i["id"] in owned.get(group, ()))]
+        red = [i for i in items if i["result"] != "passed" and owns(group, i["id"])]
         if job["exit"] is None:
             items.append(item(group, "not_run", TOOL, reason="未能啟動、逾時或環境不符，見原始 log"))
         elif not red:
@@ -599,18 +615,232 @@ def judge(root, metas):
     return code
 
 
+def tally(directory, group, report):
+    """Counts of one group, or None when it left nothing to count."""
+    items = [i for i in report.get("items", []) if owns(group, i["id"])]
+    if group in report.get("groups", {}):
+        data = report["groups"][group]
+        return None if data["exit"] is None else data["counts"]
+    states = Counter(i["result"] for i in items)
+    if group == "browser":
+        return dict(states, total=len(items), ran=len(items) - states["not_run"]) if items else None
+    log = directory / (group + ".log")
+    text = log.read_text(encoding="utf8", errors="replace") if log.exists() else ""
+    found = {f: re.findall(rf"^# {f} (\d+)\s*$", text, re.M) for f in
+             ("tests", "pass", "fail", "cancelled", "skipped", "todo")}
+    if any(len(v) != 1 for v in found.values()):
+        return None
+    n = {f: int(v[0]) for f, v in found.items()}
+    red, skipped = n["fail"] + n["cancelled"], n["skipped"] + n["todo"]
+    error = min(states["error"], red)
+    return dict(total=n["tests"], ran=n["tests"] - skipped, passed=n["pass"], failed=red - error,
+                error=error, skipped=skipped)
+
+
+def group_rows(lane):
+    return [r for g in GROUPS[lane] for r in ([g, g + ":pg"] if g in ("M08", "M09") else [g])]
+
+
+def record_digest(lane, tables):
+    return hashlib.sha256(json.dumps([lane, tables], ensure_ascii=False).encode()).hexdigest()
+
+
+def record(directory, meta):
+    """The README block of one lane, taken from the sealed originals."""
+    raw = (directory / "receipt.json").read_bytes()
+    receipt = json.loads(raw)
+    lane, jobs, report = meta["lane"], receipt["jobs"], receipt.get("report", {})
+    items = report.get("items", [])
+    try:
+        problems = verify(directory, meta)[1]
+        code = int(bool(problems))
+    except Exception as exc:
+        code, problems = 2, [f"UNTRUSTED {type(exc).__name__}: {exc}"]
+    # Whatever the two tables below cannot show.
+    shown = {f"{i['id']}: {i['result']}" for i in items} | {g + ": not run" for g in GROUPS[lane]}
+    red = tuple(f"{g}: exit " for g in GROUPS[lane] if jobs.get(g, {}).get("exit") != 0)
+    other = "；".join(p for p in problems if p not in shown and not p.startswith(red))[:600]
+    groups = []
+    for name in group_rows(lane):
+        group, _, pg = name.partition(":")
+        code_of = jobs.get(group, {}).get("exit")
+        counts = report.get("groups", {}).get(group, {}).get("postgres") if pg else tally(directory, group, report)
+        groups.append([name, "not_run" if code_of is None else code_of] +
+                      ([counts.get(k, 0) for k in COUNTS] if counts else ["-"] * len(COUNTS)))
+    tables = [list(zip(FIELDS, [meta["tool"], meta["product"], meta["run"], meta["attempt"],
+                                hashlib.sha256(raw).hexdigest(), code, other])), groups,
+              [[i["id"], i["result"], i.get("at"), i.get("category"), i.get("owner")] for i in items]]
+    if lane != "linux":
+        path = directory / "browser.json"
+        yes = {True: "有", False: "無"}
+        tables.append([[s["name"], "補齊" if s["complete"] else "原樣", s.get("content"), s.get("client"), s.get("left"),
+                        yes.get(s.get("reason")), yes.get(s.get("query"))]
+                       for s in (read(path)["samples"] if path.exists() else [])])
+
+    def cell(value):
+        text = "" if value is None else str(value)
+        return " ".join(text.replace("|", "／").replace("`", "'").split()) or "-"
+    tables = [[head] + [list(map(cell, row)) for row in rows] for head, rows in zip(HEADS, tables)]
+    lines = [f"<!-- evidence {lane} {record_digest(lane, tables)} -->", f"#### {lane}", ""]
+    for index, (head, *rows) in enumerate(tables):
+        lines += ["| " + " | ".join(head) + " |", "|---" * len(head) + "|"]
+        for row in rows:
+            at = 0 if index else 1
+            lines.append("| " + " | ".join(f"`{c}`" if n == at else c for n, c in enumerate(row)) + " |")
+        lines.append("")
+    return "\n".join(lines + [f"<!-- /evidence {lane} -->"])
+
+
+def read_tables(lane, body):
+    tables = []
+    for part in re.split(r"\n\s*\n", body):
+        lines = [line.strip() for line in part.splitlines() if line.strip().startswith("|")]
+        if lines:
+            require(all(line.endswith("|") for line in lines), lane + ": broken table")
+            tables.append([[c.strip().strip("`") for c in line[1:-1].split("|")] for line in lines
+                           if not re.fullmatch(r"[|\s:-]+", line)])
+    return tables
+
+
+def read_record(lane, digest, body):
+    """Reject a record that is incomplete, edited, or at odds with itself."""
+    tables = read_tables(lane, body)
+    require(record_digest(lane, tables) == digest, lane + ": record digest")
+    require([t[0] for t in tables] == HEADS[:3 if lane == "linux" else 4]
+            and all(len(row) == len(t[0]) for t in tables for row in t), lane + ": tables")
+    fields, groups, items = (t[1:] for t in tables[:3])
+    require([row[0] for row in fields] == FIELDS, lane + ": fields")
+    tool, product, run, attempt, receipt, code, other = (row[1] for row in fields)
+    identity(tool, run, attempt, lane)
+    require(product == PIN, lane + ": product SHA")
+    require(re.fullmatch("[a-f0-9]{64}", receipt), lane + ": receipt SHA-256")
+    require(code in ("0", "1"), lane + ": evidence is not trusted")
+
+    results = {row[0]: row[1] for row in items}
+    require(len(results) == len(items) and set(results.values()) <= set(RESULTS), lane + ": item rows")
+    if lane == "linux":
+        require({i for ids in OWNED.values() for i in ids} <= set(results), "linux: missing items")
+    else:
+        require(sorted(i.partition("-")[2] for i in results if owns("browser", i)) == SCREENS,
+                lane + ": missing states")
+        require(all(any(owns(g, i) for i in results) for g in GROUPS[lane]), lane + ": missing items")
+    require([row[0] for row in groups] == group_rows(lane), lane + ": group rows")
+    for name, exit_code, *cells in groups:
+        where = f"{lane}: {name}"
+        require(re.fullmatch(r"-?\d+|not_run", exit_code), where + " exit code")
+        red = [r for i, r in results.items() if owns(name, i) and r != "passed"]
+        if ":" not in name:
+            require(exit_code == "0" or red or results.get(name, "passed") != "passed", where + " has no red row")
+            require(exit_code != "0" or not {"failed", "error"} & set(red), where + " exited 0 with a red row")
+        if cells == ["-"] * len(COUNTS):
+            require(name == "pg16" or exit_code != "0", where + " has no counts")
+            continue
+        require(all(re.fullmatch(r"\d+", c) for c in cells), where + " counts")
+        n = dict(zip(COUNTS, map(int, cells)))
+        require(n["total"] == sum(n[r] for r in RESULTS) and n["passed"] <= n["ran"] <= n["total"], where + " counts")
+        # A-E02 and G18 join several cases in one row. A nested DOM test has only its parent row.
+        bad = n["total"] - n["passed"]
+        joined = {"M09": 1, "restore": 3, "dom": bad}.get(name, 0)
+        require(":" in name or len(red) >= max(min(bad, 1), bad - joined), where + " hides a red row")
+        # A case that never ran has a row but no count.
+        require(len([r for r in red if r != "not_run"]) <= bad, where + " hides a red count")
+    green = set(results.values()) == {"passed"} and all(row[1] == "0" for row in groups) and other == "-"
+    require((code == "0") == green, lane + ": exit code disagrees with the rows")
+    return dict(tool=tool, run=run, attempt=attempt, receipt=receipt, exit=code, other=other,
+                counts=dict(Counter(results.values())),
+                red=[dict(id=i[0], result=i[1], category=i[3], owner=i[4]) for i in items if i[1] != "passed"])
+
+
+def parse_readme(text):
+    blocks = re.findall(r"^<!-- evidence (\w+) ([a-f0-9]{64}) -->\s*$(.*?)^<!-- /evidence \1 -->\s*$", text, re.S | re.M)
+    require(sorted(b[0] for b in blocks) == sorted(LANES) and
+            len(re.findall("^<!-- /?evidence", text, re.M)) == 6, "README needs exactly one record for each lane")
+    lanes = {lane: read_record(lane, digest, body) for lane, digest, body in blocks}
+    require(all(len({r[k] for r in lanes.values()}) == 1 for k in ("tool", "run", "attempt")), "records of different runs")
+    require(len({r["receipt"] for r in lanes.values()}) == 3, "repeated receipt")
+    first = lanes["linux"]
+    return dict(tool=first["tool"], run=first["run"], attempt=first["attempt"], lanes={k: lanes[k] for k in LANES})
+
+
+def skip_decision(repo, head, event):
+    """Skip only a pull request head that adds nothing but README to the recorded commit."""
+    def git(*args):
+        return subprocess.run(["git", "-C", repo, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+
+    def out(*args):
+        result = git(*args)
+        require(result.returncode == 0, "git " + " ".join(args) + " failed")
+        return result.stdout.decode("utf8")
+    try:
+        require(event == "pull_request", f"event {event!r} always collects")
+        require(re.fullmatch("[a-f0-9]{40}", head), "head SHA")
+        require(out("rev-parse", "--is-shallow-repository").strip() == "false", "shallow checkout")
+        require(out("rev-parse", "HEAD").strip() == head, "checkout is not the head")
+        found = parse_readme(out("show", f"{head}:{README}"))
+        base = found["tool"]
+        require(out("cat-file", "-t", base).strip() == "commit", "recorded SHA is not a commit")
+        require(base != head and git("merge-base", "--is-ancestor", base, head).returncode == 0,
+                "recorded commit is not an ancestor")
+        changed = [f for f in out("diff", "--name-only", "--no-renames", "-z", base, head).split("\0") if f]
+        require(changed == [README], f"changed since the recorded commit: {changed}")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return dict(skip=False, head=head, reason=str(exc))
+    return dict(skip=True, head=head, reason="only README changed since the recorded commit", record=found)
+
+
+def skip_summary(decision):
+    found = decision["record"]
+    lines = ["### UX5 delivery 已略過重複收證", "", "**略過不算通過。** 本次只改 README，下列是收證提交 A 的原結果。", "",
+             f"- head（B）：`{decision['head']}`", f"- 收證提交（A）：`{found['tool']}`", f"- 產品：`{PIN}`",
+             f"- A 的 run／attempt：`{found['run']}`／`{found['attempt']}`", ""]
+    for lane, r in found["lanes"].items():
+        counts = "、".join(f"{k} {r['counts'].get(k, 0)}" for k in RESULTS)
+        lines += [f"- {lane}：collect 退出碼 `{r['exit']}`，收據 SHA-256 `{r['receipt']}`，逐項 {counts}"]
+        lines += [f"  - `{i['id']}` {i['result']}（{i['category']}，{i['owner']}）" for i in r["red"]]
+        if r["other"] != "-":
+            lines.append(f"  - 其他問題：`{r['other']}`")
+    return "\n".join(lines) + "\n"
+
+
+def append(variable, text):
+    if os.environ.get(variable):
+        with open(os.environ[variable], "a", encoding="utf8", newline="\n") as out:
+            out.write(text)
+
+
 def main(mode, *args):
-    if mode == "verify":
+    if mode in ("verify", "record"):
         tool, run, attempt, root = args
-        return judge(lambda lane: Path(root) / lane, [identity(tool, run, attempt, lane) for lane in LANES])
+        metas = [identity(tool, run, attempt, lane) for lane in LANES]
+        if mode == "verify":
+            return judge(lambda lane: Path(root) / lane, metas)
+        print("\n\n".join(record(Path(root) / meta["lane"], meta) for meta in metas))
+        return 0
+    if mode == "check-skip":
+        decision = skip_decision(HERE.parents[1], os.environ["TOOL_SHA"], os.environ.get("GITHUB_EVENT_NAME", ""))
+        print(json.dumps(decision, ensure_ascii=False, indent=1))
+        if decision["skip"]:
+            append("GITHUB_STEP_SUMMARY", skip_summary(decision))
+        append("GITHUB_OUTPUT", f"skip={'true' if decision['skip'] else 'false'}\n")
+        return 0
     meta = identity(*(os.environ[k] for k in ["TOOL_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "LANE"]))
     directory = Path("evidence").resolve()
     if mode == "preflight":
         require(os.environ["PRODUCT_SHA"] == PIN and not list(directory.iterdir()), "pin/output")
         write(directory / "preflight.json", checkout(meta))
     elif mode == "collect":
-        collect(directory, meta)
-        return judge(lambda lane: directory, [meta])
+        try:
+            collect(directory, meta)
+        except Exception:
+            traceback.print_exc()
+        code = judge(lambda lane: directory, [meta])
+        if (directory / "receipt.json").exists():
+            block = record(directory, meta)
+            print(f"\nREADME record, copy as is:\n\n{block}\n", flush=True)
+            append("GITHUB_STEP_SUMMARY", f"### {meta['lane']} 收證紀錄，原樣貼入 README\n\n````markdown\n{block}\n````\n")
+        else:
+            print("No receipt, so there is no record to copy.", file=sys.stderr)
+        return code
     else:
         raise ValueError(mode)
 

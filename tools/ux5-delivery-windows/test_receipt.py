@@ -353,3 +353,203 @@ class Integrity(unittest.TestCase):
         self.assertIn("stopped", receipt["error"])
         self.assertIn("preflight.json", receipt["files"])
         self.assertEqual(self.judge()[0], 2)
+
+
+def windows_round(directory, meta):
+    """The recorded shape of a red browser lane. The pictures are checked by test_delivery.mjs."""
+    red = "not ok 1 - {}\n  ---\n  error: 'x'\n  name: 'TimeoutError'\n  ...\n"
+    rows = [dict(name=("S08.1-" if i < 4 else "S08.2-") + s, status="passed") for i, s in enumerate(d.SCREENS)]
+    samples = [dict(name=n, complete=c, errors=[], client=1122, content=1391, left=269, reason=c, query=c)
+               for c in (False, True) for n in d.SAMPLES]
+    d.write(directory / "browser.json", dict(identity=meta, rows=rows, samples=samples))
+    jobs = {g: dict(exit=int(g != "browser"), command=[g]) for g in d.GROUPS[meta["lane"]]}
+    for group, count in [("delivery", 1), ("layout", 3)]:
+        if group in jobs:
+            (directory / (group + ".log")).write_text("{}\n" + "".join(red.format(i) for i in range(count)) +
+                f"# tests {count}\n# pass 0\n# fail {count}\n# cancelled 0\n# skipped 0\n# todo 0\n", encoding="utf8")
+    d.write(directory / "receipt.json", dict(identity=meta, jobs=jobs, report=d.windows_report(directory, meta, jobs)))
+
+
+class ReadmeOnly(unittest.TestCase):
+    """The follow-up commit may skip only on an intact record of its own ancestor."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.base = self.commit({d.README: "# first\n", "tools/ux5-delivery-windows/run_delivery.py": "1\n"})
+        self.blocks = self.records(self.base)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@t.invalid",
+                                        "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
+                                       text=True, stderr=subprocess.DEVNULL).strip()
+
+    def commit(self, files):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        return self.git("rev-parse", "HEAD")
+
+    def records(self, tool, run="99", attempt="1"):
+        blocks = {}
+        for lane in d.LANES:
+            directory = self.root / f"{tool[:7]}-{run}-{attempt}-{lane}"
+            directory.mkdir()
+            meta = d.identity(tool, run, attempt, lane)
+            if lane != "linux":
+                windows_round(directory, meta)
+                with patch.object(d, "verify", return_value=([], ["delivery: exit 1"])):
+                    blocks[lane] = d.record(directory, meta)
+                continue
+            jobs = linux_round(directory, meta)
+            data = d.read(directory / "gaps.json")
+            data["exit"] = jobs["gaps"]["exit"] = 1
+            for index, name in [(0, "G1"), (9, "G8")]:
+                data["samples"][index].update(broken(*d.PROBES[name][:3]))
+            d.write(directory / "gaps.json", data)
+            seal(directory, meta, jobs)
+            blocks[lane] = d.record(directory, meta)
+            self.linux = directory, meta, jobs
+        return blocks
+
+    def decide(self, text, event="pull_request", **files):
+        head = self.commit({d.README: text, **files})
+        return d.skip_decision(self.repo, head, event)
+
+    def readme(self, **change):
+        return "# B\n\n" + "\n\n".join({**self.blocks, **change}.values()) + "\n"
+
+    def edit(self, lane, *changes, resign=True):
+        """Edit one record. Resigned edits repair the digest, so only the content rules can object."""
+        block = self.blocks[lane]
+        for old, new in changes:
+            self.assertIn(old, block)
+            block = block.replace(old, new)
+        if resign:
+            old = block.split()[3]
+            block = block.replace(old, d.record_digest(lane, d.read_tables(lane, block)))
+        return self.readme(**{lane: block})
+
+    def test_skip_keeps_every_red_row_visible(self):
+        decision = self.decide(self.readme())
+        self.assertTrue(decision["skip"], decision["reason"])
+        summary = d.skip_summary(decision)
+        for text in ["略過不算通過", self.base, "`99`／`1`", "`G1` failed", "`G8` failed", "layout:0", "collect 退出碼 `1`",
+                     *(r["receipt"] for r in decision["record"]["lanes"].values())]:
+            self.assertIn(text, summary)
+
+    def test_other_changes_and_events_collect_again(self):
+        good = self.readme()
+        self.assertTrue(self.decide(good)["skip"])
+        for event in ["workflow_dispatch", "push", ""]:
+            self.assertIn("always collects", self.decide(good, event)["reason"])
+        for name in ["tools/ux5-delivery-windows/run_delivery.py", ".github/workflows/ux5-delivery-windows.yml", "other.md"]:
+            self.git("reset", "-q", "--hard", self.base)
+            decision = self.decide(good, **{name: "2\n"})
+            self.assertFalse(decision["skip"])
+            self.assertIn(name, decision["reason"])
+
+    def test_history_must_be_complete_and_contain_the_recorded_commit(self):
+        head = self.commit({d.README: self.readme()})
+        self.assertFalse(d.skip_decision(self.repo, self.base, "pull_request")["skip"])
+        self.assertFalse(d.skip_decision(self.repo, "HEAD", "pull_request")["skip"])
+        shallow = self.root / "shallow"
+        subprocess.check_call(["git", "clone", "-q", "--depth", "1", self.repo.as_uri(), shallow], stderr=subprocess.DEVNULL)
+        self.assertIn("shallow", d.skip_decision(shallow, head, "pull_request")["reason"])
+        # Same files as the recorded commit, on a branch that does not contain it.
+        self.git("checkout", "-q", "--orphan", "other", self.base)
+        self.assertIn("not an ancestor", self.decide(self.readme())["reason"])
+        self.blocks = self.records("c" * 40)
+        self.assertIn("cat-file", self.decide(self.readme())["reason"])
+
+    def test_missing_mixed_or_untrusted_records(self):
+        other = self.records(self.base, run="98")
+        linux, chrome, edge = (self.blocks[lane] for lane in d.LANES)
+        for text in ["", "# B\n", linux + "\n" + chrome, self.readme() + linux, self.readme(chrome=linux),
+                     self.readme(chrome=other["chrome"]), self.readme(chrome=chrome.replace("-->", "", 1))]:
+            decision = self.decide(text)
+            self.assertFalse(decision["skip"])
+        directory, meta, jobs = self.linux
+        with patch.object(d, "verify", side_effect=ValueError("artifact digest")):
+            block = d.record(directory, meta)
+        self.assertIn("UNTRUSTED ValueError: artifact digest", block)
+        self.assertIn("not trusted", self.decide(self.readme(linux=block))["reason"])
+
+    def test_edited_records_are_refused(self):
+        g8 = "| `G8` | failed |"
+        for old, new in [(g8, "| `G8` | passed |"), ("| run | `99` |", "| run | `100` |"), (self.base, "d" * 40),
+                         ("test_gaps.py:202", "test_gaps.py:203"), ("| 1122 | 269 |", "| 1391 | 0 |")]:
+            lane = "chrome" if "1122" in old else "linux"
+            self.assertIn("record digest", self.decide(self.edit(lane, (old, new), resign=False))["reason"], old)
+        gaps = "| `gaps` | 1 | 11 | 11 | 9 | 2 | 0 | 0 | 0 |"
+        for lane, changes, reason in [
+                ("linux", [(g8, "| `G8` | passed |")], "hides a red row"),
+                ("linux", [(g8, "| `G8` | passed |"), ("| `G1` | failed |", "| `G1` | passed |")], "no red row"),
+                ("linux", [(gaps, gaps.replace("| 1 |", "| 0 |"))], "exited 0"),
+                ("linux", [(gaps, gaps.replace("| 9 | 2 |", "| 11 | 0 |"))], "hides a red count"),
+                ("linux", [(gaps, gaps.replace("| 9 | 2 |", "| 9 | 1 |"))], "counts"),
+                ("linux", [("| collect 退出碼 | `1` |", "| collect 退出碼 | `0` |")], "exit code disagrees"),
+                ("linux", [("| collect 退出碼 | `1` |", "| collect 退出碼 | `2` |")], "not trusted"),
+                ("linux", [("| `G5` | passed | - | - | - |\n", "")], "missing items"),
+                ("linux", [("| `G5` | passed |", "| `G5` | skipped-ok |")], "item rows"),
+                ("linux", [("| attempt | `1` |\n", "")], "fields"),
+                ("linux", [(d.PIN, "d" * 40)], "product SHA"),
+                ("linux", [("| run | `99` |", "| run | `100` |")], "different runs"),
+                ("chrome", [("| `browser:S08.1-" + d.SCREENS[0], "| `browser:S08.1-其他")], "missing states"),
+                ("msedge", [("| `layout` | 1 |", "| `layout` | not_run |"), ("| `layout:0` | error |", "| `layout:0` | passed |")],
+                 "hides a red row")]:
+            decision = self.decide(self.edit(lane, *changes))
+            self.assertFalse(decision["skip"], changes)
+            self.assertIn(reason, decision["reason"], changes)
+
+    def test_record_shows_counts_and_measurements(self):
+        linux, chrome, edge = (self.blocks[lane] for lane in d.LANES)
+        for text in ["| `M08` | 0 | 240 | 240 | 240 | 0 | 0 | 0 | 0 |", "| `M08:pg` | 0 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |",
+                     "| `dom` | 0 | 59 | 59 | 59 | 0 | 0 | 0 | 0 |", "| `pg16` | 0 | - |", "| collect 退出碼 | `1` |",
+                     "| `G1` | failed | test_gaps.py:43 (test line 43, call) | " + d.MISSING + " | UX5-RESEARCH |"]:
+            self.assertIn(text, linux)
+        for text in ["| `layout` | 1 | 3 | 3 | 0 | 0 | 3 | 0 | 0 |", "| `browser` | 0 | 8 | 8 | 8 | 0 | 0 | 0 | 0 |",
+                     "| `long` | 補齊 | 1391 | 1122 | 269 | 有 | 有 |"]:
+            self.assertIn(text, edge)
+        self.assertIn(hashlib.sha256((self.linux[0] / "receipt.json").read_bytes()).hexdigest(), linux)
+        self.assertNotIn("layout", chrome)
+
+    def test_check_skip_command(self):
+        decision = self.decide(self.readme())
+        for skip in [True, False]:
+            files = {k: self.root / f"{k}-{skip}" for k in ["GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"]}
+            env = {**{k: str(v) for k, v in files.items()}, "TOOL_SHA": decision["head"], "GITHUB_EVENT_NAME": "pull_request"}
+            with patch.dict(d.os.environ, env), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(d, "skip_decision", return_value=decision if skip else dict(skip=False, reason="x")):
+                self.assertEqual(d.main("check-skip"), 0)
+            self.assertEqual(files["GITHUB_OUTPUT"].read_text(), f"skip={str(skip).lower()}\n")
+            self.assertEqual(files["GITHUB_STEP_SUMMARY"].exists(), skip)
+
+    def test_collect_prints_the_record_and_keeps_the_exit_code(self):
+        directory, meta, jobs = self.linux
+        work = self.root / "work"
+        work.mkdir()
+        directory.rename(work / "evidence")
+        summary = self.root / "summary"
+        env = dict(TOOL_SHA=meta["tool"], GITHUB_RUN_ID="99", GITHUB_RUN_ATTEMPT="1", LANE="linux",
+                   GITHUB_STEP_SUMMARY=str(summary))
+        def stop(folder, _):
+            d.write(folder / "receipt.json", {**d.read(folder / "receipt.json"), "error": "stopped"})
+            raise RuntimeError("stopped")
+
+        out = io.StringIO()
+        for effect, expected in [(None, 1), (stop, 2)]:
+            with patch.dict(d.os.environ, env), patch.object(d, "collect", side_effect=effect), \
+                    patch.object(d.Path, "resolve", lambda path: work / "evidence" if str(path) == "evidence" else path), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(d.main("collect"), expected)
+        self.assertIn(self.blocks["linux"], out.getvalue())
+        self.assertIn("UNTRUSTED ValueError: collector stopped: stopped", out.getvalue())
+        self.assertIn("````markdown\n" + self.blocks["linux"], summary.read_text(encoding="utf8"))
