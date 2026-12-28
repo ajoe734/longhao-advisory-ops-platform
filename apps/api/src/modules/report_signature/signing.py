@@ -71,6 +71,11 @@ def _facts(state: StoreState, request: SignatureRequest) -> set[str]:
                  or request.manual_review_flagged_at is not None)}
 
 
+def late_success(request: SignatureRequest, result: str | None) -> bool:
+    """A lookup started on a pending request and came back after another writer closed it."""
+    return request.status in {"failed", "expired"} and result in _ESTABLISHED
+
+
 def established(state: StoreState, request: SignatureRequest) -> bool:
     return bool(_facts(state, request) & _ESTABLISHED)
 
@@ -118,14 +123,13 @@ class SigningDesk:
         receipt_key = (context.tenant_id, context.actor_id, QUERY, idempotency_key)
 
         def target(state: StoreState) -> SignatureRequest:
-            rows = self._requests(state, context.tenant_id, report_version_id)
-            if not rows or rows[-1].signer_id != context.actor_id and "compliance_reviewer" not in context.roles:
+            request = state.signature_requests.get((context.tenant_id, signature_request_id))
+            if (not request or request.report_version_id != report_version_id
+                    or request.signer_id != context.actor_id and "compliance_reviewer" not in context.roles):
                 raise NotFoundError("signature request was not found")
             service._check_access(state, context, "recover_signature", {
-                "signature_request_id": rows[-1].id, "report_version_id": report_version_id})
-            if rows[-1].id != signature_request_id:
-                raise ConflictError("the displayed request is no longer current", code="signature_already_settled")
-            return rows[-1]
+                "signature_request_id": signature_request_id, "report_version_id": report_version_id})
+            return request
 
         def replay(state: StoreState) -> ServiceResponse | None:
             receipt = state.idempotency.get(receipt_key)
@@ -152,15 +156,20 @@ class SigningDesk:
             if again is not None:
                 return again
             request, now = target(state), service._clock()
-            if request.id != original.id or request.status != "pending":
+            if request.status != "pending" and not late_success(request, found):
                 raise ConflictError("the original request already has a result", code="signature_already_settled")
             used_refs = {
                 row.provider_transaction_id for (tenant, _), row in state.signature_requests.items()
                 if tenant == context.tenant_id and row.id != request.id and row.provider_transaction_id is not None
             }
             local_found, local_handle = found, handle
-            if local_handle is not None and request.provider_transaction_id is None and local_handle.provider_transaction_id in used_refs:
+            if local_handle is not None and (
+                local_handle.provider_transaction_id in used_refs
+                or request.provider_transaction_id not in {None, local_handle.provider_transaction_id}
+            ):
                 local_found, local_handle = "unavailable", None
+                if request.status != "pending":
+                    raise ConflictError("the original request already has a result", code="signature_already_settled")
             version = service._stored_version(state, context.tenant_id, report_version_id)
             if local_handle is not None and request.provider_transaction_id is None:
                 request.provider, request.provider_transaction_id = local_handle.provider, local_handle.provider_transaction_id
@@ -168,7 +177,8 @@ class SigningDesk:
             overdue = request.manual_review_flagged_at is not None or request.expires_at <= now
             was_established = established(state, request)
             already_contradicted = contradicted(state, request)
-            if (already_contradicted or (was_established and local_found in (_NOT_ESTABLISHED | {"not_found"}))
+            if (late_success(request, local_found) or already_contradicted
+                    or (was_established and local_found in (_NOT_ESTABLISHED | {"not_found"}))
                     or (local_found in _ESTABLISHED and denied_by_provider(state, request))):
                 result = "unknown"
                 audit_reason = "provider_receipt_conflict"

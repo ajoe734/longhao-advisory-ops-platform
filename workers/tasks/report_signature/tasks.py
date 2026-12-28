@@ -16,7 +16,7 @@ from modules.report_signature.domain import (
     utc_now,
 )
 from modules.report_signature.repository import InMemoryRepository, StoreState
-from modules.report_signature.signing import established, observe
+from modules.report_signature.signing import established, late_success, observe
 
 
 def _bind_tenant(component: str, repository: Any, tenant_id: str | None) -> str | None:
@@ -291,7 +291,9 @@ class SignatureExpiryReconciler:
             tenant_id = original.tenant_id
             request = state.signature_requests.get((tenant_id, original.id))
             # An established query can write a receipt without changing the request version.
-            if (request is None or request != original or request.status != "pending"
+            if request is None or request.provider_transaction_id != original.provider_transaction_id:
+                return False
+            if not late_success(request, lookup) and (request != original or request.status != "pending"
                     or request.expires_at > now or request.manual_review_flagged_at is not None
                     or established(state, request)):
                 return False
