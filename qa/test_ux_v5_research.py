@@ -1040,6 +1040,25 @@ def test_return_session_window(desk, monkeypatch, late):
     assert desk.count() == (2, int(late), int(late))
 
 
+@pytest.mark.parametrize("boundary", ["early", "future", "expired"])
+def test_callback_rejects_out_of_window_signature(desk, monkeypatch, boundary):
+    _, version = desk.ready(decision_handoff(desk.client))
+    session = desk.sign(version).json()
+    repo = desk.world.modules["M07"].repository
+    request = repo.snapshot().signature_requests[desk.world.tenant_id, session["id"]]
+    second = timedelta(seconds=1)
+    now = request.expires_at if boundary == "expired" else request.requested_at + second
+    monkeypatch.setattr(desk.world.service("M07", "service"), "_clock", lambda: now)
+    signed_at = {
+        "early": request.requested_at - second,
+        "future": now + second,
+        "expired": request.expires_at,
+    }[boundary]
+    assert desk.answer(version, session, signed_at=iso(signed_at)) == "quarantined"
+    assert any(row.reason_code == "signed_at_out_of_window" for row in repo.snapshot().audit_events)
+    assert desk.count() == (1, 0, 0)
+
+
 @pytest.mark.parametrize("source", ["worker", "cancelled", "repeat_failure"])
 def test_return_contradictions(desk, monkeypatch, source):
     from workers.tasks.report_signature import tasks
@@ -1066,6 +1085,7 @@ def test_return_contradictions(desk, monkeypatch, source):
     current = desk.get(f"/report-versions/{version['id']}")
     if source == "repeat_failure":
         assert signature["can_retry"] and desk.sign(current).status_code == 202
+        assert desk.count() == (2, 0, 0)
         return
     assert signature["state"] == "mismatch" and not signature["can_retry"]
     package = desk.get(f"/report-versions/{version['id']}/signing-package")
@@ -1092,6 +1112,7 @@ def test_return_stale_query(desk):
     assert desk.post(path, {"signature_request_id": second["id"]}, key="first-query").status_code == 409
     assert desk.outcome(version)["signature"]["state"] == "waiting"
     assert desk.ask(version).json()["result"] == "failed"
+    assert desk.count() == (2, 0, 0)
 
 
 def test_return_expired_reservation(desk, monkeypatch):
