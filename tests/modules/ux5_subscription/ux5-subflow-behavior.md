@@ -2548,3 +2548,24 @@ done
 |§11.48 壞回應|已修，matchesApplication 阻擋舊操作及錯型別|c13bc48c 八敗 → 55efb234 三檔 143 過|
 |§11.49 重查遺失客簽|已修，保留待查與原事件，拒絕重簽|85c05bb7 → bd3f9d75、224829a3，命令與結果見原節|
 |§11.50 查詢跨新事件|已修，get_customer_signature 共用一次快照與 _session_state|d0948600 一敗 → e809247b 定向四過，歷史 111 過限作者證據|
+
+#### 文件與跨卡交付
+
+- [trace.patch](../contracts_entitlements/handoff/trace.patch) 來源 `f31728bd461c2a25acf581b158e4171589315956`，blob `c0aaaef84925c25dc5b54195d52e7aa865825053`。逐段核對三份起始 blob 與 patch index 相符，限 docs/modules 套用並反向檢查成功，再補上消費端限制。M02 命令對照 OpenAPI、RBAC 與 service.py 的 record_renewal_instruction，事件列對照 _emit 和 registry，UAT-M02-015 對照 get_contract、create_contract_amendment 與 test_renewal_instructions.py。M10、M14 各一列僅記 registry 的接收契約。
+- UX5-UAT 尚缺 qa/traceability.csv 的 UC-11-F-E04 → M02 → UAT-M02-015（NOT_RUN），原 blob `e91b1ec5fd594abe154659f64182043bbedc8c80`，提案 `f07909fa461de10fb5f3ac80b862b9204420b4c8`。三操作 record_renewal_instruction、get_contract、list_customer_entitlements 對應 contract.contract、contract.contract_service、contract.entitlement。完整列見上述補丁末段。僅執行 `git apply --check --include='qa/traceability.csv' tests/modules/contracts_entitlements/handoff/trace.patch`，退出 0。CSV 與 handoff 原件相對 ed4b3c5a 均無差異。
+- UX5-ATTRIBUTION-DEV-16 #678 `580fe6a5c5964ddc82082c5283398b519593c382` 負責 attribution-dev16.patch、renewal-regressions.patch。舊 attribution.patch 僅保留歷史。UX5-LEDGER #665 `c1fe12e65abaefa108af65c4320450ae910574b8` 依序處理 finance.patch、ledger-inbox.diff、ledger-renewal.diff。這兩個 head 的 CRM 與財務模組及 worker 均未找到本續訂事件字串。
+- #665 的 qa/test_ux_v4_finance.py 有 earned_refund_window，#678 的 test_g14_a_partial_refund_after_termination_keeps_the_original_ruling 仍直接 month_close。dev 尚無該 helper。兩端正式合入後才核對 attribution-ledger-g14.patch，先查上游是否已涵蓋。原裁決 approved、促成人不變、成功 1、追調 ID 等於原退款、淨成功 0 與 500 元沖回均須保留，並與 C-E03 及財務來源餘額對帳。依 §11.47 正式路徑補驗，移除已取代的內部引用，不建雙讀。未對他卡套補丁。
+- #684 `2d24d8892db2a7c31d044fce3899b69f085b7898` 尚未進上述 dev。待合入再 fetch，核候選狀態後普通 merge origin/dev。依當時正式樹重建契約、聯集案例並重跑受影響模組，避免混收 qa/conftest.py 與模組 fixture。原分支草稿保留全量差異，未鎖候選。新 head 快檢成功後交 Antigravity2 首輪列完全部問題，作者逐項回覆，同版核准後跑必要完整 CI。
+
+#### 本輪檢查
+
+在 08050032 啟動，後續僅更新本文件。使用 §11.50 的 subscription_checks 定義，每套獨立行程。TestClient、合成身分、假供應商與 JSDOM，無真實對外操作。TestClient 有 httpx 棄用警告。
+
+|命令|結果|
+|---|---|
+|python3 scripts/validate_docs.py|退出 0，14 模組、322 操作、254 案、182 追溯列，CSV 缺列另列如上|
+|python3 scripts/validate_contracts.py|退出 0，635 schema、77 事件、587 正向與 602 負向|
+|subscription_checks tests/modules/contracts_entitlements|退出 0，84 過|
+|subscription_checks tests/modules/subscriptions|退出 0，2 過|
+|subscription_checks qa/test_ux_v5_subscriptions.py|退出 0，21 過|
+|cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs|退出 0，144 過，0 略過|
