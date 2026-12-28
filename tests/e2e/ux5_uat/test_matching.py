@@ -74,6 +74,7 @@ def exercise(client, world, width):
                           fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": str(view["version"]),
                                   "Profile 版本": view["profile_version"], "適合度評估引用": view["assessment_ref"],
                                   "評估版本": str(view["evaluation_version"]), "規則版本": view["rule_version"]},
+                          reevaluation=dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
                           visible=[[row["name"], model[4]] for row, model in zip(view["candidates"], receipt.MODELS, strict=True)],
                           reasons=[[model[0], f"{model[4]} · {model[5]}"] for model in receipt.MODELS]))
 
@@ -81,16 +82,22 @@ def exercise(client, world, width):
     before = counters()
     initial = lookup()
     assert initial.json()["stale"] is (width == 1280)
-    view = record(command(client, staff + "/evaluations", REVIEWER, initial, {"action": "evaluate"},
-                          key=f"portfolio-matching:offline-{width}")).json()
+    view = initial.json()
+    writes = int(view["stale"])
+    if writes:
+        view = record(command(client, staff + "/evaluations", REVIEWER, initial, {"action": "evaluate"},
+                              key=f"portfolio-matching:offline-{width}")).json()
+    assert not view["stale"]
     assert view["assessment_ref"] == subject["id"] and view["evaluation_version"] == 2
     assert [c["portfolio_ref"] for c in view["candidates"] if c["state"] == "eligible"] == ["model-a", "model-b"]
     display(view)
     committed = counters()
     newly_relayed = world.relay()[before["relayed_events"] - world.relay_start:]
     assert committed == dict(before, relayed_events=before["relayed_events"] + len(newly_relayed))
-    assert [event["correlation"] for event in newly_relayed if event["aggregate"] == "portfolio_matching"] == [
-        steps[2]["correlation"]]
+    assert [event["correlation"] for event in newly_relayed if event["aggregate"] == "portfolio_matching"] == (
+        [steps[2]["correlation"]] if writes else [])
+    if not writes:
+        assert committed == before
     after_command = world.snapshot()
     reloaded = lookup().json()
     assert view == reloaded
@@ -102,7 +109,7 @@ def exercise(client, world, width):
     assert committed == after
     return dict(width=width, height=900, locale="zh-TW", timezone="Asia/Taipei", brand="Google Chrome",
                 version="150.0.0.1", steps=steps, before=before, committed=committed, after=after,
-                started=started, finished=datetime.now(UTC).isoformat(), result="PASS", write_requests=1,
+                started=started, finished=datetime.now(UTC).isoformat(), result="PASS", write_requests=writes,
                 external_requests=0, screenshots={state: receipt.digest(png(width, i)) for i, state in enumerate(IMAGES)})
 
 
@@ -142,7 +149,9 @@ def artifacts(folder, trace, world):
 def test_commands_and_deliberate_reason_failure(matching_observations):
     _, _, trace, world = matching_observations
     assert world["before"]["runs"] == 1 and world["counts"]["runs"] == 2
-    assert world["counts"]["receipts"] == 3 and world["counts"]["audits"] == world["counts"]["outbox"] == 4
+    assert [item["write_requests"] for item in trace["checks"]] == [1, 0, 0]
+    assert world["counts"]["receipts"] == 1 and world["counts"]["audits"] == world["counts"]["outbox"] == 2
+    assert all("sale_status" not in c for c in world["commands"][0]["view"]["candidates"])
     module = (receipt.HERE / "matching.mjs").as_uri()
     script = f'''import {{ assertMatching }} from "{module}";
         import {{ readFileSync }} from "node:fs";
@@ -163,6 +172,7 @@ def test_commands_and_deliberate_reason_failure(matching_observations):
     "actor", "assessment", "profile", "evaluation", "rule", "candidate", "reason", "mixed_view", "if_match",
     "key", "correlation", "replayed", "action", "reload", "drawer", "leak", "denial", "writes", "external",
     "before", "committed", "after", "duplicate_event", "missing_audit", "extra_run", "missing_command",
+    "second_write", "enabled", "hidden_reason", "sale", "receipt_sale",
     "missing_trace", "missing_original", "missing_image", "image_digest", "reused_image", "skip", "false_pass",
 ])
 def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fault):
@@ -170,7 +180,7 @@ def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fa
     context, trace, world = deepcopy(binding), deepcopy(original), deepcopy(stored)
     check = trace["checks"][1]
     steps = check["steps"]
-    post = steps[2]
+    post = trace["checks"][0]["steps"][2]
     codes = dict.fromkeys((*receipt.SETUP, "matching"), 0)
     if fault == "product":
         context["product_sha"] = "0" * 40
@@ -190,6 +200,17 @@ def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fa
         trace["checks"].pop()
     elif fault == "step":
         steps.pop()
+    elif fault == "second_write":
+        steps.insert(2, deepcopy(post))
+        check["write_requests"] = 1
+    elif fault == "enabled":
+        steps[2]["reevaluation"]["disabled"] = False
+    elif fault == "hidden_reason":
+        del steps[2]["reevaluation"]["reason"]
+    elif fault == "sale":
+        steps[1]["view"]["candidates"][0]["sale_status"] = "unknown"
+    elif fault == "receipt_sale":
+        world["commands"][0]["view"]["candidates"][0]["sale_status"] = "available"
     elif fault == "actor":
         post["actor"] = "sales"
     elif fault == "assessment":
@@ -199,7 +220,7 @@ def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fa
     elif fault == "evaluation":
         post["view"]["evaluation_version"] = 1
     elif fault == "rule":
-        world["commands"][1]["view"]["rule_version"] = "old"
+        world["commands"][0]["view"]["rule_version"] = "old"
     elif fault == "candidate":
         post["view"]["candidates"].reverse()
     elif fault == "reason":
@@ -212,29 +233,29 @@ def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fa
                 if step.get("view", {}).get("candidates"):
                     step["view"]["candidates"][1]["reason"] = "market_restricted"
     elif fault == "if_match":
-        post["if_match"] = '"2"'
+        post["if_match"] = '"3"'
     elif fault == "key":
-        post["key_sha256"] = world["commands"][0]["key_sha256"]
+        post["key_sha256"] = "0" * 64
     elif fault == "correlation":
-        post["correlation"] = world["audits"][0]["correlation"]
+        post["correlation"] = world["assessment"]["id"]
     elif fault == "replayed":
         post["replayed"] = "true"
     elif fault == "action":
         post["request"]["action"] = "request_clarification"
     elif fault == "reload":
-        steps[5]["view"]["stale"] = True
+        steps[4]["view"]["stale"] = True
     elif fault == "drawer":
-        steps[6]["reasons"].pop()
+        steps[5]["reasons"].pop()
     elif fault == "leak":
-        steps[7]["matching_requests"] = 1
+        steps[6]["matching_requests"] = 1
     elif fault == "denial":
-        steps[8]["status"] = 200
+        steps[7]["status"] = 200
     elif fault in ("writes", "external"):
         check["write_requests" if fault == "writes" else "external_requests"] += 1
     elif fault in ("before", "committed", "after"):
         check[fault]["relayed_events"] += 1
     elif fault == "duplicate_event":
-        world["events"][1] = world["events"][0]
+        world["events"].append(world["events"][0])
     elif fault == "missing_audit":
         world["audits"].pop()
     elif fault == "extra_run":
@@ -328,9 +349,12 @@ def test_shared_tick_requires_proof_of_independent_delivery(tmp_path, matching_o
 
     context, rows, original, stored = matching_observations
     trace, world = deepcopy(original), deepcopy(stored)
-    check = trace["checks"][-1]
+    check = trace["checks"][0]
     check["committed"]["relayed_events"] += 1
     check["after"]["relayed_events"] += 1
+    for later in trace["checks"][1:]:
+        for phase in ("before", "committed", "after"):
+            later[phase]["relayed_events"] += 1
     additional = dict(type="delivery.status_changed", aggregate="delivery", correlation=str(uuid4()))
     if kind == "matching":
         additional = next(event for event in world["relay"] if event["aggregate"] == "portfolio_matching")

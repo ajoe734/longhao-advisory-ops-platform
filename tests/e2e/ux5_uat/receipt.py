@@ -570,7 +570,11 @@ def matching_views(world):
         for i, (ref, name, state, reason, _, _) in enumerate(MODELS)]
     current = dict(common, **latest, version=3, stale=False, reason="eligible_listings", candidates=candidates,
                    history=[latest, prior], cohort=f"{at[:7]}/{rule}")
-    return stale, current
+    # The immutable command receipt excludes sale status. Only the live response has it.
+    live = dict(current, candidates=[
+        dict(row, sale_status="available") if row["state"] == "eligible" else row for row in candidates
+    ])
+    return stale, current, live
 
 
 def matching_evidence(folder, context, trace, code, evidence):
@@ -583,13 +587,12 @@ def matching_evidence(folder, context, trace, code, evidence):
     if failure:
         return failure
 
-    count = len(WIDTHS)
     before = dict(version=2, runs=1, receipts=0, activity=1, audits=1, outbox=1, handoffs=0, clarifications=0)
-    after = dict(before, version=3, runs=2, receipts=count, activity=count + 1, audits=count + 1, outbox=count + 1)
+    after = dict(before, version=3, runs=2, receipts=1, activity=2, audits=2, outbox=2)
     require(same(world["before"], before) and same(world["counts"], after)
-            and all(isinstance(world[key], list) and len(world[key]) == count for key in ("commands", "audits", "events")),
+            and all(isinstance(world[key], list) and len(world[key]) == 1 for key in ("commands", "audits", "events")),
             "missing or duplicate matching effects")
-    stale, view = matching_views(world)
+    stale, stored, view = matching_views(world)
     subject = world["assessment"]
     reviewer, actor_id = "suitability-reviewer", "3ba11226-c035-595a-a650-055fb80ddeda"
     assessment = f"/api/v1/suitability-assessments/{subject['id']}"
@@ -601,6 +604,7 @@ def matching_evidence(folder, context, trace, code, evidence):
                    fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": "3",
                            "Profile 版本": view["profile_version"], "適合度評估引用": subject["id"],
                            "評估版本": "2", "規則版本": view["rule_version"]},
+                   reevaluation=dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
                    visible=[[name, label] for _, name, _, _, label, _ in MODELS],
                    reasons=[[ref, f"{label} · {reason}"] for ref, _, _, _, label, reason in MODELS])
     denied = dict(actor="sales", method="GET", status=403)
@@ -609,27 +613,23 @@ def matching_evidence(folder, context, trace, code, evidence):
     previous = None
     relay_start, relay = world["relay_start"], world["relay"]
     require(type(relay_start) is int and relay_start >= 0 and isinstance(relay, list), "invalid matching relay")
-    keys, correlations = set(), set()
+    command, audit, event = (world[key][0] for key in ("commands", "audits", "events"))
+    key, correlation = command["key_sha256"], audit["correlation"]
+    require(re.fullmatch("[a-f0-9]{64}", key) and str(UUID(correlation)) == correlation, "invalid matching command")
+    require(same(command, dict(actor_id=actor_id, mode="staff", key_sha256=key, action=["evaluate"], view=stored))
+            and same(audit, dict(correlation=correlation, actor_id=actor_id, action="m03.evaluate_portfolio_matching",
+                                 version=3, reason="evaluate", result="succeeded"))
+            and same(event, dict(correlation=correlation, sequence=2, version=3,
+                                 type="portfolio_matching.action_recorded", payload=payload)),
+            "wrong matching original")
+    post = dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
+                if_match='"2"', etag='"3"', replayed="false", key_sha256=key, correlation=correlation, view=view)
     for i, check in enumerate(trace["checks"]):
-        command, audit, event = (world[key][i] for key in ("commands", "audits", "events"))
-        key, correlation = command["key_sha256"], audit["correlation"]
-        require(re.fullmatch("[a-f0-9]{64}", key) and key not in keys and str(UUID(correlation)) == correlation
-                and correlation not in correlations, "duplicate matching command")
-        keys.add(key)
-        correlations.add(correlation)
-        require(same(command, dict(actor_id=actor_id, mode="staff", key_sha256=key, action=["evaluate"], view=view))
-                and same(audit, dict(correlation=correlation, actor_id=actor_id, action="m03.evaluate_portfolio_matching",
-                                     version=3, reason="evaluate", result="succeeded"))
-                and same(event, dict(correlation=correlation, sequence=i + 2, version=3,
-                                     type="portfolio_matching.action_recorded", payload=payload)),
-                "wrong matching original")
         initial = view if i else stale
         read = dict(actor=reviewer, method="GET", path=staff, status=200)
         expected = [
             opened, dict(read, etag=f'"{initial["version"]}"', view=initial),
-            dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
-                 if_match=f'"{initial["version"]}"', etag='"3"', replayed="false", key_sha256=key,
-                 correlation=correlation, view=view),
+            *([] if i else [post]),
             display, opened, dict(read, etag='"3"', view=view), display,
             dict(denied, path=assessment, code="forbidden", message="此評估不存在或不在你的授權範圍。",
                  matching_requests=0, cleared=True),
@@ -639,16 +639,16 @@ def matching_evidence(folder, context, trace, code, evidence):
         baseline = check["before"]
         committed = check["committed"]
         start, end = baseline["relayed_events"], committed["relayed_events"]
-        require(type(end) is int and relay_start <= start < end <= relay_start + len(relay)
-                and (same(previous, baseline) if i else start == relay_start)
+        require(type(end) is int and relay_start <= start <= end <= relay_start + len(relay)
+                and (same(previous, baseline) and start == end if i else start == relay_start and start < end)
                 and same(committed, dict(baseline, relayed_events=end)) and same(check["after"], committed)
-                and same([check["write_requests"], check["external_requests"]], [1, 0]),
+                and same([check["write_requests"], check["external_requests"]], [0 if i else 1, 0]),
                 "unexpected matching side effect")
         # POST advances the shared synthetic workers. Only independently correlated
         # M09 delivery retries may accompany the one matching event in this interval.
         interval = relay[start - relay_start:end - relay_start]
         matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
-        require(interval.count(matching) == 1 and all(
+        require(interval.count(matching) == (0 if i else 1) and all(
             row == matching or (row["type"] == "delivery.status_changed" and row["aggregate"] == "delivery"
                                 and str(UUID(row["correlation"])) == row["correlation"] != correlation)
             for row in interval), "unexpected matching relay")
