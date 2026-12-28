@@ -5110,10 +5110,17 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         blocked = self.transfer(transfer_id="r7-f1-reopen-0")
         self.assertFalse(blocked.ok)
         self.assertIn(run_id, blocked.error)
-        self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Reader is done", "Claude"], **reader)
-        self._r5_tick(cfg)
-        res = self.transfer(transfer_id="r7-f1-reopen-1")
-        self.assertTrue(res.ok, res.error)
+        before = self.status_file.read_bytes(), self.state_file.read_bytes()
+        for ending in (("blocker", "Claude"), ("progress",)):
+            self.status_file.write_bytes(before[0])
+            self.state_file.write_bytes(before[1])
+            self._r5_command(
+                cfg, ending[0], ["UX5-ATTRIBUTION", "Reader is done", *ending[1:]], WORKER_DELIVERY_FINAL="1", **reader
+            )
+            self._r5_tick(cfg)
+            self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Hold", "Claude"], AI_NAME="Claude2")
+            res = self.transfer(transfer_id=f"r7-f1-reopen-{ending[0]}")
+            self.assertTrue(res.ok, res.error)
 
         worker = {"run_id": "run-review", "task_id": "UX5-ATTRIBUTION", "mode": "file_inbox"}
         board = self.read_board()

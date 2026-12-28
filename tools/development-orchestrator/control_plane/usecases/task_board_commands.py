@@ -300,23 +300,25 @@ class TaskBoardCommandExecutor:
             return
         receipts = task.setdefault("worker_outcomes", {})
         previous = receipts.get(run_id) or {}
+        agent = os.environ.get("ORCH_DISPATCH_AGENT") or os.environ.get("AI_NAME", "")
+        final = (
+            # The last word of a delivery, also on a closed card, which accepts no other ending.
+            command == "progress" and os.environ.get(DELIVERY_FINAL_ENV, "").strip() == "1"
+            # A reviewer who sends the card back is done; an owner who reopens it is about to start.
+            or command == "reopen" and agent == task.get("reviewer") != task.get("owner")
+        )
         # Reopening can be the first step of the work; what the run ends with replaces it.
         if previous.get("outcome") == "advanced" and not (
-            previous.get("command") == "reopen" and outcomes[command] != "progress"
+            previous.get("command") == "reopen" and (final or outcomes[command] != "progress")
         ):
             return
         receipts[run_id] = {"outcome": outcomes[command], "command": command,
-                            "agent": os.environ.get("ORCH_DISPATCH_AGENT") or os.environ.get("AI_NAME", ""),
+                            "agent": agent,
                             "role": os.environ.get("ORCH_DISPATCH_ROLE", ""),
                             "candidate_sha": task.get("candidate_sha"),
                             "candidate_generation": task.get("candidate_generation"),
                             "summary": str(args[-1]), "at": task.get("last_update")}
-        if (
-            # The last word of a delivery, also on a closed card, which accepts no other ending.
-            command == "progress" and os.environ.get(DELIVERY_FINAL_ENV, "").strip() == "1"
-            # A reviewer who sends the card back is done; an owner who reopens it is about to start.
-            or command == "reopen" and receipts[run_id]["agent"] == task.get("reviewer") != task.get("owner")
-        ):
+        if final:
             receipts[run_id]["final"] = True
         lease_id = os.environ.get("ORCH_DISPATCH_LEASE_ID", "")
         if lease_id:
