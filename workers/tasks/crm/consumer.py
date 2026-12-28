@@ -30,6 +30,9 @@ _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
     "application.customer_signed": ("M02", "application", {"application_id", "customer_signature_id", "package_version_id", "document_sha256", "customer_signed_at"}),
     "application.company_decided": ("M02", "application", {"application_id", "acceptance_id", "decision", "contract_id"}),
     "contract.effective": ("M02", "contract", {"contract_id", "customer_id", "effective_at", "service_starts_at", "service_ends_at"}),
+    "contract.renewal_instruction_recorded": ("M02", "contract", {
+        "contract_id", "customer_id", "contract_service_ids", "decision", "service_ends_at", "recorded_at",
+    }),
     "contract.terminated": ("M02", "contract", {"contract_id", "customer_id", "terminated_at", "refund_evaluation_required"}),
     "contract.service_ended": ("M02", "contract_service", {"contract_service_id", "contract_id", "customer_id", "ended_at"}),
     "entitlement.changed": ("M02", "entitlement", {"entitlement_id", "customer_id", "contract_id", "state", "decision_id", "valid_until"}),
@@ -199,6 +202,14 @@ class M10EventConsumer:
             )
             return "contract_projection_updated"
 
+        if event_type == "contract.renewal_instruction_recorded":
+            contract = state.contracts.get((tenant_id, payload["contract_id"]))
+            if contract is not None and contract.customer_id != payload["customer_id"]:
+                raise ValidationError("renewal customer differs from contract", code="event_schema_invalid")
+            # This signal can precede contract.effective. Only the normal worklist
+            # sweep may act after rechecking the current M02 term and payment facts.
+            return "renewal_recheck_requested"
+
         if event_type == "contract.terminated":
             self.service.record_contract_terminated(state, tenant_id, payload["contract_id"], payload["customer_id"], self._time(payload["terminated_at"]))
             return "contract_termination_recorded"
@@ -286,7 +297,7 @@ class M10EventConsumer:
             "aggregate_id", "aggregate_version", "sequence_no", "occurred_at", "emitted_at", "correlation_id",
             "causation_id", "idempotency_key", "classification", "payload_sha256", "payload",
         }
-        if not isinstance(envelope, dict) or set(envelope) != required:
+        if not isinstance(envelope, dict) or set(envelope) != required or not isinstance(envelope["event_type"], str):
             raise ValidationError("event envelope fields do not match schema", code="event_schema_invalid")
         contract = _CONTRACTS.get(envelope["event_type"])
         if not contract:
@@ -303,6 +314,13 @@ class M10EventConsumer:
             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
+        if envelope["event_type"] == "contract.renewal_instruction_recorded":
+            payload = envelope["payload"]
+            service_ids = payload["contract_service_ids"]
+            if (payload["contract_id"] != envelope["aggregate_id"]
+                    or len(set(value.lower() for value in service_ids)) != len(service_ids)
+                    or self._time(payload["recorded_at"]) >= self._time(payload["service_ends_at"])):
+                raise ValidationError("renewal instruction is inconsistent", code="event_schema_invalid")
 
     @staticmethod
     def _receipt(envelope: dict[str, Any], status: str, code: str, applied_at: datetime | None) -> InboxReceipt:
