@@ -811,7 +811,7 @@ def test_acceptance_names_the_missing_conditions_and_changes_no_business_record(
 
 @pytest.mark.parametrize("wrong", ["service", "amount", "contract", "switched", "unreadable", "m02-service", "m01-price",
                                    "m01-repeated", "m01-quantity", "m01-customer", "m01-version", "both-repeated",
-                                   "both-quantity"])
+                                   "both-quantity", "m01-tenant", "m02-tenant", "m02-id", "m02-bool-quantity"])
 def test_only_an_application_with_the_same_terms_is_handed_over(desk, monkeypatch, wrong):
     """The binding names a real UC-04 application each time. Something else about it does not match."""
     if wrong == "service":
@@ -834,9 +834,12 @@ def test_only_an_application_with_the_same_terms_is_handed_over(desk, monkeypatc
     half = {**line, "quantity": 2, "quoted_price": {**line["quoted_price"], "amount": "18000.00"}}
     price = {**line, "quoted_price": {**line["quoted_price"], "amount": "37000.00"}}
     selected = {"contract": {"preceding_contract_id": str(uuid4())},
+                "m02-tenant": {"tenant_id": str(uuid4())}, "m02-id": {"application_id": str(uuid4())},
+                "m02-bool-quantity": {"selections": ({**line, "quantity": True},)},
                 "m02-service": {"selections": ({**line, "service_code": "DIFFERENT"},)},
                 "both-repeated": {"selections": (line, line)}, "both-quantity": {"selections": (half,)}}.get(wrong)
     applied = {"m01-price": {"service_selections": (price,)}, "m01-repeated": {"service_selections": (line, line)},
+               "m01-tenant": {"tenant_id": str(uuid4())},
                "m01-quantity": {"service_selections": ({**line, "quantity": 2},)},
                "m01-customer": {"customer_id": str(uuid4())}, "both-repeated": {"service_selections": (line, line)},
                "both-quantity": {"service_selections": (half,)}}.get(wrong, {})
@@ -914,8 +917,20 @@ def test_a_slow_application_read_cannot_hand_over_an_expired_consent(desk, monke
         view = desk.view(case, OPS)["quote"]
         assert (view["status"], view["contract_impact"]) == ("expired", "application_review")
         assert view["application_id"] == desk.member["next_application"] and "work" not in view
+        desk.company.offset = offset
+        assert desk.send(SALES, "GET", "/quotes/" + case.quote).json()["status"] == "expired"
     finally:
         desk.company.offset = offset
+
+
+def test_workspace_policy_and_status_use_the_same_read(desk, monkeypatch):
+    case = scenario(desk, "accepted")
+    later_policy(desk, monkeypatch, 2, "gone")
+    first, second = (desk.view(case, OPS)["quote"] for _ in range(2))
+    assert (first["status"], first["policy"]) == ("accepted", "approved")
+    assert (second["status"], second["policy"]) == ("policy_unavailable", "pending")
+    assert first["application_id"] == second["application_id"] == desk.member["next_application"]
+    assert "work" not in second
 
 
 def test_a_refusal_closes_the_offer_for_everyone_until_a_new_request_is_verified(desk):

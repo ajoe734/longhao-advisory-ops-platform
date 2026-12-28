@@ -197,21 +197,32 @@ def check_unresolved_deliveries(repository, sources, approved):
     assert provider.sent == [first] and provider.asked == [first]
     held(5, "reply_unknown")
 
-    # Expiry ends the first version, so new terms may start. Its own hand-over is still looked up.
+    # Expiry ends consent, but cannot settle a reserved delivery. Only the original
+    # digest may be looked up until the provider confirms what happened to it.
     sources.now = END
     sources.terms["terms-2"] = replace(sources.terms["terms-2"], valid_until=END + 12 * HOUR)
+    held(5, "delivery_unknown")
+    process().deliver_pending(TENANT)
+    assert pending() == [(QUOTE, 4, OPS.actor_id)]
+    assert provider.sent == [first] and provider.asked == [first, first]
+    provider.lost = False
+    process().deliver_pending(TENANT)
+    assert pending() == [] and provider.sent == [first] and provider.asked == [first] * 3
+
+    # A separately approved offer can start only after that confirmation.
+    provider.lost = True
     second = process().execute(command("revise_quote", 5, terms_ref="terms-2"), SALES).response["digest"]
     sources.reviews["second"] = replace(sources.reviews["review"], evidence_id="second", quote_digest=second,
                                         decided_at=END)
     process().execute(command("decide_quote", 6, evidence_id="second"), CHECKER)
     process().execute(command("send_quote", 7, digest=second), OPS)
-    assert pending() == [(QUOTE, 8, OPS.actor_id), (QUOTE, 4, OPS.actor_id)]
+    assert pending() == [(QUOTE, 8, OPS.actor_id)]
     process().deliver_pending(TENANT)
-    assert provider.sent == [first, second] and provider.asked == [first, first]
+    assert provider.sent == [first, second] and provider.asked == [first] * 3
     held(8, "delivery_unknown")
     provider.lost = False
     process().deliver_pending(TENANT)
-    assert provider.sent == [first, second] and sorted(provider.asked[2:]) == sorted([first, second])
+    assert provider.sent == [first, second] and provider.asked == [first] * 3 + [second]
     assert pending() == []
     asked = len(provider.asked)
     process().deliver_pending(TENANT)
