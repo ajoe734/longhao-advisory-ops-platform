@@ -260,12 +260,13 @@ index 9a4e485eebab4104e8d1ca60c5b6d8e831e5bbcc..09f8e9529cf4fc08e7b52dff244d1a78
    requested_amount: Money;
    available_payment_amount: Money;
 diff --git a/apps/admin/src/features/finance_control/RefundApproval.tsx b/apps/admin/src/features/finance_control/RefundApproval.tsx
-index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a84a1d2f7b0cd5494b9788a7fac668be34005b3d 100644
+index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a815db749d916f5e2baa5c0673e4be74f1d10b2c 100644
 --- a/apps/admin/src/features/finance_control/RefundApproval.tsx
 +++ b/apps/admin/src/features/finance_control/RefundApproval.tsx
-@@ -1,16 +1,25 @@
+@@ -1,28 +1,53 @@
 -import React, { FormEvent, useState } from "react";
 +import { type FormEvent, useRef, useState } from "react";
++import { useDraft } from "../../shell/drafts";
  import type { Refund, ViewState } from "./types";
  import { isAllowed } from "./viewState";
 
@@ -278,21 +279,28 @@ index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a84a1d2f7b0cd5494b9788a7fac668be
 +function Review({
    state,
    onDecision,
++  confirmDecision,
    onReload,
  }: {
    state: ViewState<Refund>;
 -  onDecision: (decision: "approve" | "reject" | "request_changes", reasonCode: string) => void;
++  confirmDecision: (decision: "approve" | "reject" | "request_changes") => boolean;
 +  onDecision: (decision: "approve" | "reject" | "request_changes", reasonCode: string, evidence: string) => Promise<void>;
    onReload: () => void;
  }) {
-+  const [evidence, setEvidence] = useState("");
+-  const [reasonCode, setReasonCode] = useState("");
++  const row = "value" in state && state.value;
++  const [draft, saveDraft] = useDraft(row ? `approval:${row.id}:${row.version}` : state.kind);
++  const { reasonCode, evidence }: {reasonCode: string; evidence: string} = draft ? JSON.parse(draft) : { reasonCode: "", evidence: "" };
++  function edit(reasonCode: string, evidence: string) {
++    saveDraft(reasonCode || evidence ? JSON.stringify({ reasonCode, evidence }) : "");
++  }
 +  const pending = useRef(false);
 +  const [busy, setBusy] = useState(false);
 +  const [error, setError] = useState(false);
-   const [reasonCode, setReasonCode] = useState("");
    if (state.kind === "loading") return <p role="status">退款核准頁載入中…</p>;
    if (state.kind === "denied") return <p role="alert">無權限查看此退款，或退款不存在。</p>;
-@@ -18,11 +27,19 @@ export function RefundApproval({
+   if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p>;
    if (state.kind === "empty") return <p>{state.message}</p>;
    if (state.kind === "processing") return <p role="status">退款處理中，收據：{state.receiptId}</p>;
    const refund = state.value;
@@ -303,10 +311,11 @@ index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a84a1d2f7b0cd5494b9788a7fac668be
      event.preventDefault();
 -    if (reasonCode.trim()) onDecision(decision, reasonCode.trim());
 +    if (!allowed || pending.current || !reasonCode.trim() || !evidence.trim()) return;
++    if (!confirmDecision(decision)) return;
 +    pending.current = true;
 +    setBusy(true);
 +    setError(false);
-+    void onDecision(decision, reasonCode.trim(), evidence.trim()).catch(() => {
++    void onDecision(decision, reasonCode.trim(), evidence.trim()).then(() => saveDraft("")).catch(() => {
 +      pending.current = false;
 +      setBusy(false);
 +      setError(true);
@@ -314,7 +323,7 @@ index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a84a1d2f7b0cd5494b9788a7fac668be
    };
    return (
      <section className="m14-panel" aria-labelledby="refund-title">
-@@ -62,13 +79,16 @@ export function RefundApproval({
+@@ -62,13 +87,20 @@ export function RefundApproval({
            ))}
          </tbody>
        </table>
@@ -323,13 +332,18 @@ index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a84a1d2f7b0cd5494b9788a7fac668be
 +      <form onSubmit={event => event.preventDefault()}>
          <label>
            核准理由
-           <input required maxLength={80} value={reasonCode} onChange={event => setReasonCode(event.target.value)} />
+-          <input required maxLength={80} value={reasonCode} onChange={event => setReasonCode(event.target.value)} />
++          <input name="reason" disabled={busy} required maxLength={80} value={reasonCode} onChange={event => edit(event.target.value, evidence)} />
          </label>
 -        <button disabled={!allowed || !reasonCode.trim()} onClick={submit("approve")}>核准退款</button>
 -        <button disabled={!allowed || !reasonCode.trim()} onClick={submit("reject")}>拒絕</button>
-+        <label>覆核證據 ID <input name="evidence" required value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
++        <label>覆核證據 ID <input name="evidence" disabled={busy} required value={evidence} onChange={event => edit(reasonCode, event.target.value)} /></label>
 +        <button disabled={!allowed || !reasonCode.trim() || !evidence.trim()} onClick={submit("request_changes")}>退回重算</button>
-+        <button disabled={!allowed || !reasonCode.trim() || !evidence.trim()} onClick={submit("approve")}>核准退款</button>
++        <span>核准退款：
++          <button disabled={!allowed || !reasonCode.trim() || !evidence.trim()} onClick={submit("approve")}>
++            送出覆核決定
++          </button>
++        </span>
 +        <button disabled={!allowed || !reasonCode.trim() || !evidence.trim()} onClick={submit("reject")}>拒絕</button>
          {!allowed && <p>不同製作人且具 finance_checker 權限時才可核准；受限服務要等核准後才可執行。</p>}
        </form>
@@ -351,7 +365,7 @@ index a8b35e6efa56cd21d9b547071a4225692ec46bc2..a001a0468047ce8fb11c89ee28843cad
    tenant_id: string;
    version: number;
 diff --git a/apps/admin/src/screens/finance.tsx b/apps/admin/src/screens/finance.tsx
-index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..79e31b400a73d5a0377718887b58418258d43926 100644
+index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..28c3c5ea27087a531f056f324de89232ac22a432 100644
 --- a/apps/admin/src/screens/finance.tsx
 +++ b/apps/admin/src/screens/finance.tsx
 @@ -9,6 +9,7 @@ import type { AccountingExport, Page, ReconciliationItem, Refund, RevenueRun } f
@@ -372,7 +386,7 @@ index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..79e31b400a73d5a0377718887b584182
    const needsLookup = refund && ["submitted", "reconciliation_required", "failed"].includes(refund.state);
    return <section className="panel">
      <h2>退款 {id}</h2>
-@@ -195,6 +199,21 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
+@@ -195,6 +199,29 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
          <dt>原付款</dt><dd>{refund.original_payment_id}</dd>
          <dt>外部退款編號／確認時間</dt><dd>{refund.provider_refund_ref ?? "—"} ／ {refund.confirmed_at ?? "待確認"}</dd>
        </dl>
@@ -386,6 +400,14 @@ index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..79e31b400a73d5a0377718887b584182
 +        <RefundDraft fetcher={fetcher} payment={source.value} previous={refund} />}
 +      {record?.etag && refund.state === "approval_pending" && refund.allowed_actions.includes("approve_refund") &&
 +        <RefundApproval state={{kind: "ready", value: refund}} onReload={reload}
++          confirmDecision={decision => confirmImpact({
++            subject: `退款 ${id}・原付款 ${refund.original_payment_id}（${money(impact?.source.original_payment ?? null)}）・客戶 ${refund.customer_id}・契約 ${refund.contract_id}`,
++            version: refund.version, amount: money(refund.requested_amount),
++            effective: decision === "approve" ? "核准於覆核成功時生效，實際退款日待 PSP 確認" : "覆核成功時生效",
++            consequence: decision === "approve"
++              ? "核准後進入待執行，尚未退款。PSP 確認成功後才反映調帳與契約權益。"
++              : decision === "request_changes" ? "退回製作人重算，不會送交 PSP。" : "拒絕本次退款申請，不會送交 PSP。",
++          })}
 +          onDecision={async (decision, reason, evidence) => {
 +            await financeRequest(fetcher, path + "/approval", { key: idempotencyKey("approve_refund"), etag: record.etag,
 +              body: {decision, reason_code: reason, evidence_asset_ids: [evidence]} });
@@ -394,7 +416,33 @@ index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..79e31b400a73d5a0377718887b584182
        {refund.state === "submitted" && <StatePanel kind="pending" request={refund.provider_refund_ref ?? id}
          owner={refund.prepared_by} sent="未提供" last="未提供" next="等待 PSP 回執或重查原單" query={reload} />}
        {refund.state === "reconciliation_required" && <StatePanel kind="unknown" request={refund.provider_refund_ref ?? id}
-@@ -258,12 +277,46 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
+@@ -223,25 +250,6 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
+       {!needsLookup && !refund.allowed_actions.includes("approve_refund") &&
+         !(refund.state === "approved" && refund.allowed_actions.includes("execute_refund")) &&
+         <p>僅限具備權限且案件已進入覆核或核准階段時操作。</p>}
+-      {!needsLookup && refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm key={refund.version} draftKey={`approval:${id}:${refund.version}`} label="送出覆核決定"
+-        impact={form => ({
+-          subject: `退款 ${id}・原付款 ${refund.original_payment_id}（${money(impact?.source.original_payment ?? null)}）・客戶 ${refund.customer_id}・契約 ${refund.contract_id}`,
+-          version: refund.version, amount: money(refund.requested_amount),
+-          effective: form.get("decision") === "approve" ? "核准於覆核成功時生效，實際退款日待 PSP 確認" : "覆核成功時生效",
+-          consequence: form.get("decision") === "approve"
+-            ? "核准後進入待執行，尚未退款。PSP 確認成功後才反映調帳與契約權益。"
+-            : "拒絕本次退款申請，不會送交 PSP。",
+-        })} run={async form => {
+-        await financeRequest(fetcher, path + "/approval", {
+-          body: { decision: form.get("decision"), reason_code: form.get("reason"), evidence_asset_ids: [form.get("evidence")] },
+-          key: idempotencyKey("approve_refund"), etag: record.etag,
+-        });
+-        reload();
+-      }}>
+-        <label>決定 <select name="decision"><option value="approve">核准</option><option value="reject">拒絕</option></select></label>
+-        <label>理由代碼 <input name="reason" maxLength={80} required /></label>
+-        <label>覆核證據 ID <input name="evidence" required /></label>
+-      </FinanceCommandForm>}
+       {refund.state === "approved" && refund.allowed_actions.includes("execute_refund") &&
+         <FinanceCommandForm label="向 PSP 送出已核准退款" impact={{
+           subject: `退款 ${id}・原付款 ${refund.original_payment_id}`, version: refund.version,
+@@ -258,12 +266,47 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
    </section>;
  }
 
@@ -422,7 +470,8 @@ index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..79e31b400a73d5a0377718887b584182
 +      {row.supplements?.map(item => <p key={item.notice_id}>補充通知證據 {item.notice_evidence_id}</p>)}
 +      {row.refund_receipts?.map(item => <p key={item.refund_id}>已退款 {item.refund_id} · 回執 {item.provider_refund_ref}</p>)}
 +      {row.reply && <p>回覆證據 {row.reply.asset_ids.join("、")}</p>}
-+      {row.can_reply && <FinanceCommandForm label="記錄拒付回覆" run={async data => {
++      {row.can_reply && <FinanceCommandForm key={`${row.payment_id}:${row.version}`}
++        draftKey={`dispute:${row.payment_id}:${row.notice_id}:${row.version}`} label="記錄拒付回覆" run={async data => {
 +        await financeRequest(fetcher, path + "/" + row.payment_id, {key: idempotencyKey("record_dispute"),
 +          etag: '"' + row.version + '"', body: {action: "reply", notice_id: row.notice_id, evidence_asset_ids: [data.get("asset")]}});
 +        reload();
@@ -2691,9 +2740,27 @@ index 0000000000000000000000000000000000000000..9678347d9b3dc98bc8a55ff74a99dd5e
 +    assert seen[0][1] and seen[0][2] > 0
 +    flow.check_private(refused, approved, blocked)
 diff --git a/tests/diagnostics/ux5-refund-approval-inflight.test.mjs b/tests/diagnostics/ux5-refund-approval-inflight.test.mjs
-index 53860a7557375147f1f4037049bdd627c874e4bc..f83442906fe95642f35f93f3137f8d143510e010 100644
+index 53860a7557375147f1f4037049bdd627c874e4bc..97229faf55bd85de9a793a6cd7260a02a381aa0f 100644
 --- a/tests/diagnostics/ux5-refund-approval-inflight.test.mjs
 +++ b/tests/diagnostics/ux5-refund-approval-inflight.test.mjs
+@@ -46,7 +46,7 @@ const [A, B] = [1, 2].map(i => ({
+     earned_reversal_amount: money("0"), tax_adjustment_amount: money("0"),
+   }],
+ }));
+-const labels = { approve: "核准退款", reject: "拒絕" };
++const labels = { approve: "送出覆核決定", reject: "拒絕" };
+ const caseNames = new Map([[A.id, "A"], [B.id, "B"]]);
+ const approveA = [A.id, "approve", "CHECK_A"];
+ const approveB = [B.id, "approve", "CHECK_B"];
+@@ -64,7 +64,7 @@ function mount(t) {
+
+   function render(state) {
+     act(() => root.render(createElement(RefundApproval, {
+-      state, onReload: assert.fail,
++      state, onReload: assert.fail, confirmDecision: () => true,
+       onDecision(decision, reason) {
+         // Bind the case at render time, as RefundScreen.decide closes over the route id.
+         calls.push([state.value.id, decision, reason]);
 @@ -82,6 +82,11 @@ function mount(t) {
        input.dispatchEvent(new window.Event("input", { bubbles: true }));
      });

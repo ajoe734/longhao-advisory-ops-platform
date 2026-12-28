@@ -62,6 +62,8 @@ function screen(t, role, respond, detail = false) {
   t.after(() => window.close());
   Object.defineProperties(window, {innerWidth:{value:1440}, innerHeight:{value:900}});
   window.Headers = Headers;
+  const prompts = [];
+  window.confirm = message => { prompts.push(message); return true; };
   window.eval(script);
   const calls = [];
   const fetcher = async (url, init) => {
@@ -85,7 +87,7 @@ function screen(t, role, respond, detail = false) {
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, value);
     input.dispatchEvent(new window.Event("input", {bubbles:true}));
   }
-  return {calls, find, button, until, fill, doc};
+  return {calls, prompts, find, button, until, fill, doc};
 }
 
 test("S16.1 maker selects a receipt, checker cannot start a draft", async t => {
@@ -107,23 +109,43 @@ test("S16.2 displayed version and evidence are submitted once, unknown is read-o
     if (c.method === "POST") state = {...draft, state:"reconciliation_required", allowed_actions:[]};
     return {refund:state, source, approval_evidence_asset_ids:[]};
   }, true);
-  await ui.until(() => ui.button("核准退款"));
+  await ui.until(() => ui.button("送出覆核決定"));
+  assert.equal(ui.doc.forms.length, 1);
+  assert.equal(ui.doc.querySelectorAll("input[name=evidence]").length, 1);
   ui.fill(ui.find("form input"), "checked");
-  assert.ok(ui.button("核准退款").disabled);
+  assert.ok(ui.button("送出覆核決定").disabled);
   ui.fill(ui.find("input[name=evidence]"), id);
-  ui.button("核准退款").click();
+  ui.button("送出覆核決定").click();
   ui.button("拒絕")?.click();
   await ui.until(() => ui.doc.body.textContent.includes("外部結果未知"));
   ui.button("重查進度").click();
   await ui.until(() => ui.calls.length >= 4);
-  assert.equal(ui.button("核准退款"), undefined);
+  assert.equal(ui.button("送出覆核決定"), undefined);
   const posts = ui.calls.filter(c => c.method === "POST");
   assert.equal(posts.length, 1);
+  assert.equal(ui.prompts.length, 1);
   assert.equal(posts[0].url, "/api/v1/finance/refunds/"+id+"/approval");
   assert.equal(posts[0].headers.get("If-Match"), '"3"');
   assert.ok(posts[0].headers.get("Idempotency-Key"));
   assert.deepEqual(posts[0].body, {decision:"approve", reason_code:"checked", evidence_asset_ids:[id]});
 });
+
+for (const [label, decision, consequence] of [
+  ["退回重算", "request_changes", "退回製作人重算"],
+  ["拒絕", "reject", "拒絕本次退款申請"],
+]) {
+  test("S16.2 " + decision + " confirms the selected consequence", async t => {
+    const ui = screen(t, "finance_checker", () => ({refund:draft, source, approval_evidence_asset_ids:[]}), true);
+    await ui.until(() => ui.button(label));
+    ui.fill(ui.find("input[name=reason]"), "review");
+    ui.fill(ui.find("input[name=evidence]"), id);
+    ui.button(label).click();
+    await ui.until(() => ui.calls.some(c => c.method === "POST"));
+    assert.ok(ui.prompts[0].includes(consequence));
+    assert.deepEqual(ui.calls.find(c => c.method === "POST").body,
+      {decision, reason_code:"review", evidence_asset_ids:[id]});
+  });
+}
 
 test("S16.3 reply is bound to notice and version, restricted users have no reply action", async t => {
   const row = {payment_id:id, notice_id:id, version:3, state:"open", notice_evidence_id:id,
@@ -141,12 +163,18 @@ test("S16.3 reply is bound to notice and version, restricted users have no reply
       assert.equal(ui.button("記錄拒付回覆"), undefined);
       continue;
     }
+    ui.fill(ui.find("input[name=asset]"), "proof-for-dispute-1");
+    row.version++;
+    row.notice_evidence_id = "updated-proof";
+    ui.button("重查拒付").click();
+    await ui.until(() => ui.doc.body.textContent.includes("updated-proof"));
+    assert.equal(ui.find("input[name=asset]").value, "");
     ui.fill(ui.find("input[name=asset]"), id);
     ui.button("記錄拒付回覆").click();
     await ui.until(() => ui.calls.some(c => c.method === "POST"));
     const post = ui.calls.find(c => c.method === "POST");
     assert.equal(post.url, "/api/v1/finance/disputes/"+id);
-    assert.equal(post.headers.get("If-Match"), '"3"');
+    assert.equal(post.headers.get("If-Match"), '"4"');
     assert.deepEqual(post.body, {action:"reply", notice_id:id, evidence_asset_ids:[id]});
   }
 });
