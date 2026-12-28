@@ -11,7 +11,7 @@ from longhao_platform.synthetic_seed import Seeder, spending_inbox
 from longhao_platform.synthetic_world import existing_world
 from modules.finance.ports import PaymentResult
 from modules.finance_control import plugin
-from tests.modules.ux5_ledger.test_ux5_subflow_behavior import JAN, Desk
+from tests.modules.ux5_ledger.test_ux5_subflow_behavior import EXPORTS, JAN, TAX_MAPPING_VERSION, Desk, ok
 
 for line in sys.stdin:
     message = json.loads(line)
@@ -21,6 +21,14 @@ for line in sys.stdin:
         client = TestClient(create_app(runtime))
         world = existing_world(runtime)
         reply = {"vouchers": spending_inbox(Seeder(client, world))}
+    elif "posted" in message:
+        desk = Desk(client, runtime)
+        desk.settled(desk.paid())
+        reply = {"journals": desk.posted()["journal_ids"], "tax": TAX_MAPPING_VERSION}
+    elif "accept_export" in message:
+        desk = Desk(client, runtime)
+        batch = desk.get(f"{EXPORTS}/{message['accept_export']}")
+        reply = ok(desk.acknowledge(batch, "accepted", message["journals"])[1], 202)
     elif "closed" in message:
         desk = Desk(client, runtime)
         desk.settled(desk.paid())

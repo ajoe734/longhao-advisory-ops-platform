@@ -469,3 +469,26 @@ test("close: a late invoice goes through adjustment review and posts in an open 
   assert.equal(ui.posts().at(-1).status, 200);
   assert.match(ui.text(), /原期間已鎖定（第 2 版，已重編）.*調整 1000 TWD，入帳 2026-02-03/);
 });
+
+test("close: looking up an unknown accounting receipt refreshes the same batch and period without resending", async t => {
+  const ui = await mount(t);
+  const { journals, tax } = await rpc({ posted: true });
+  await ui.open("finance-operator", "period=2026-01-01:2026-02-01", "FinanceCloseScreen");
+  const send = "匯出 " + journals.length + " 筆分錄";
+  await ui.fill({ accounts: "synthetic-accounts", tax }, ui.button(send).closest("form"));
+  await ui.click(send);
+  const [batch] = await ui.list("accounting-exports");
+  assert.match(ui.text(), /外部接收結果未知/);
+  assert.ok(!ui.button(send));
+  await ui.click(batch.id);
+  const detail = () => ui.main.querySelector('[aria-label="匯出批次明細"]');
+  await ui.click("查詢原筆", detail());
+  assert.match(detail().textContent, /相同分錄不會重新匯出/);
+  const receipt = await rpc({ accept_export: batch.id, journals });
+  await ui.click("查詢原筆", detail());
+  assert.ok(detail().textContent.includes(receipt.acknowledgement_ref));
+  assert.doesNotMatch(ui.text(), /外部接收結果未知|待外部回執/);
+  assert.match(ui.text(), /待覆核關帳版本/);
+  assert.equal(ui.posts().length, 1);
+  assert.deepEqual(await ui.list("accounting-exports"), [receipt]);
+});
