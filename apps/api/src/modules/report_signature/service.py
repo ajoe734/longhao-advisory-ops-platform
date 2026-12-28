@@ -535,6 +535,8 @@ class ReportSignatureService:
         self._cas(version.version, expected_version)
         if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
             raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
+        if version.valid_until <= self._clock():
+            raise ConflictError("the report has expired", code="expired")
         if version.status != "ready_to_sign":
             raise ConflictError("report version is not ready to sign", code="report_version_not_ready_to_sign")
         report = self._stored_report(state, context.tenant_id, version.report_id)
@@ -650,7 +652,6 @@ class ReportSignatureService:
             raise ValidationError("required_review_ids must contain 1 to 10 items", field_name="required_review_ids")
         required_review_ids = sorted(require_uuid(value, "required_review_ids") for value in required_review_ids)
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
         request_payload = {"report_version_id": report_version_id, **body}
 
         # Idempotent replay must win over every later precondition: a retried
@@ -693,6 +694,9 @@ class ReportSignatureService:
                 etag = self._etag(receipt.aggregate_version) if receipt.aggregate_version else None
                 return None, ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
             version = check_signable(state)
+            now = self._clock()
+            if version.valid_until <= now:
+                raise ConflictError("the report has expired", code="expired")
             request = SignatureRequest(
                 id=signature_request_id or new_id(), tenant_id=context.tenant_id, report_version_id=report_version_id, signer_id=context.actor_id,
                 credential_id=credential_id, bundle_sha256=bundle_manifest_sha256, provider="pending",
@@ -740,7 +744,7 @@ class ReportSignatureService:
             request.redirect_url = handle.redirect_url
             request.expires_at = handle.expires_at
             request.version += 1
-            request.updated_at = now
+            request.updated_at = self._clock()
             payload = request.to_api([])
             state.idempotency[receipt_key] = _CommandReceipt(
                 aggregate_id=request.id,
@@ -900,7 +904,7 @@ class ReportSignatureService:
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "accepted", "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
             signed_at = self._parse_time(body["signed_at"], "signed_at")
-            if signed_at < version.frozen_at or signed_at > now or signed_at >= request.expires_at or signed_at >= version.valid_until:
+            if signed_at < max(version.frozen_at, request.requested_at) or signed_at > now or signed_at >= request.expires_at or signed_at >= version.valid_until:
                 return quarantine("signed_at_out_of_window")
             denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
             if denial:

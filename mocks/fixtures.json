@@ -9540,7 +9540,9 @@
   },
   "query_original_signature": {
     "module": "M07",
-    "request": {},
+    "request": {
+      "signature_request_id": "2d0e1399-6a63-5950-ac11-360c4cbad1c9"
+    },
     "response_status": 200,
     "response": {
       "signature_request_id": "2d0e1399-6a63-5950-ac11-360c4cbad1c9",
