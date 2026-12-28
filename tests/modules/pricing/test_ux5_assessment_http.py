@@ -25,7 +25,7 @@ from test_ux5_assessment_authority import (
     authority as authority, service as reader, source as source,
 )
 from test_ux5_quote_commands import OPS, draft as draft, path as path, service as service, sources as sources
-from test_ux5_quote_http import mount, snapshot as quote_records
+from test_ux5_quote_http import UNMOUNTED, mount, snapshot as quote_records
 from test_ux5_value_assessment import compare
 
 
@@ -225,7 +225,7 @@ def test_reads_leave_quote_contract_payment_and_commands_unchanged(
     demo, _, _, active = subscription_platform
     world, client = demo.world, demo.client
     runtime = client.app.state.runtime
-    assert client.get(URL).status_code == 404
+    assert client.get(URL).status_code == UNMOUNTED
     mount(client.app, create_quote_router(runtime.authenticator, service),
           create_assessment_router(runtime.authenticator, reader))
     persona = PERSONAS_BY_KEY["sales"]

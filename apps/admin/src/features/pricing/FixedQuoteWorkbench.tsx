@@ -1,8 +1,8 @@
-import { useId, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useId, useRef, useState, useSyncExternalStore } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  checkAcceptance, publicDocument, planActions, planBlocks, planGap, planStates, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
+  checkAcceptance, costKinds, publicDocument, planActions, planBlocks, planDetails, planGap, planStates, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
   validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
@@ -526,11 +526,11 @@ function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSes
         <dt>承接上限</dt><dd>{terms.capacity_limit ?? "未定"} {terms.capacity_unit} · {terms.capacity_source_ref}</dd>
         {record.capacity && <><dt>已承接</dt><dd>{record.capacity.committed} {terms.capacity_unit}
           {record.capacity.overloaded && " · 服務超負荷"} · 可承接日期 {record.capacity.next_available_on ?? "待確認"}</dd></>}
-        <dt>候補規則</dt><dd>{terms.waitlist_rule ?? "未定"}</dd>
-        <dt>與原約關係</dt><dd>{terms.relationship_terms ?? "未定"}</dd>
+        {(Object.keys(planDetails) as (keyof typeof planDetails)[]).map(name =>
+          <Fragment key={name}><dt>{planDetails[name]}</dt><dd>{terms[name] ?? "未定"}</dd></Fragment>)}
         <dt>生效期間</dt><dd>{terms.effective_from ?? "未定"} 至 {terms.valid_until ?? "未定"}</dd>
-        <dt>成本假設</dt><dd>{terms.costs?.map((cost: {amount: string; currency: string; source_ref: string}) =>
-          <p key={cost.source_ref}>{cost.amount} {cost.currency} · {cost.source_ref}</p>)}</dd>
+        <dt>成本假設</dt><dd>{terms.costs?.map(cost => <p key={cost.source_ref}>{cost.category && costKinds[cost.category]}
+          {" "}{cost.amount} {cost.currency} · {cost.source_ref}{cost.allocation_ref && " · 分攤依據 " + cost.allocation_ref}</p>)}</dd>
       </dl>
       <p>變更欄位 · {record.changes?.join("、") || "無"}</p>
       <ol>{record.history.map((item: {aggregate_version: number; evidence_id?: string; operation: PlanAction}) =>

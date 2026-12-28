@@ -315,11 +315,20 @@ export interface PlanReply {
     capacity_source_ref: string | null;
     effective_from: string | null;
     valid_until: string | null;
-    waitlist_rule?: string | null;
-    relationship_terms?: string | null;
-    costs?: {amount: string; currency: string; source_ref: string}[];
-  };
+    costs?: {category?: string; amount: string; currency: string; source_ref: string; allocation_ref?: string | null}[];
+  } & Partial<Record<PlanDetail, string | null>>;
 }
+/** Conditions S13.1 lists beside the price. Null means the company has not decided. */
+export const planDetails = {
+  service_hours: "時數", response_scope: "回覆範圍", response_time: "回覆時效", suitability_requirement: "適合度要求",
+  required_data: "所需資料", relationship_terms: "與原約關係", contract_start_condition: "契約起始條件",
+  payment_condition: "付款條件", activation_condition: "開通條件", consent_method: "客戶同意方式",
+  waitlist_rule: "候補規則", suspension_condition: "暫停條件",
+};
+type PlanDetail = keyof typeof planDetails;
+export const costKinds: Record<string, string> = {
+  labor: "人工", shared_research: "共用研究分攤", data: "資料", platform: "平台",
+};
 export async function planRequest(fetcher: typeof fetch, source: PlanSource, commandKey?: string): Promise<PlanReply> {
   const write = commandKey !== undefined;
   const { id, operation, reference: ref, version } = source;
@@ -354,8 +363,8 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, com
     const terms = value.terms;
     check(terms && text(terms.name) && Array.isArray(value.history)
       && [terms.service_scope, terms.frequency, terms.amount, terms.currency, terms.capacity_unit,
-        terms.capacity_source_ref, terms.effective_from, terms.valid_until, terms.waitlist_rule,
-        terms.relationship_terms].every(item => item == null || text(item))
+        terms.capacity_source_ref, terms.effective_from, terms.valid_until,
+        ...Object.keys(planDetails).map(name => terms[name])].every(item => item == null || text(item))
       && (terms.capacity_limit == null || Number.isInteger(terms.capacity_limit))
       && value.history.every((row: PlanReply["history"][number]) => validVersion(row?.aggregate_version)
         && Object.hasOwn(planActions, row.operation) && (row.evidence_id == null || text(row.evidence_id)))

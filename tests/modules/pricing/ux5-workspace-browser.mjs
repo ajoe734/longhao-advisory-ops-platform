@@ -37,7 +37,7 @@ const cases = [
   { id: "S13.1-capacity", state: "容量不足", async run(ui) {
     await ui.open("sales", await ui.scenario("capacity"));
     await ui.press(PLAN, "查詢方案原件");
-    await ui.see(/· 容量不足/, /可承接日期 2027-03-01/, /依登記順序候補/, /不強制變更既有契約/);
+    await ui.see(/· 容量不足/, /可承接日期 2027-03-01/, /依登記順序候補/, /共用研究分攤 50 TWD/, /不強制變更既有契約/);
   } },
   { id: "S13.1-lapsed", state: "版本失效", async run(ui) {
     await ui.open("sales", await ui.scenario("superseded"));
@@ -90,6 +90,7 @@ const cases = [
   { id: "S13.3-pending", state: "待核准", async run(ui) {
     const id = await ui.scenario("journey");
     await ui.open("sales", id);
+    await ui.see(/報價類型 · 新增服務/);
     await ui.press("建立固定報價");
     await ui.see(/狀態版 1.* · 待核准/);
     await ui.act("clear");

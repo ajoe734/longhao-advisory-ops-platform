@@ -75,7 +75,7 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
         <button key={key} type="button" aria-pressed={key === shown} onClick={() => setPage(key)}>{pages[key]}</button>)}</nav>}
       <button type="button" onClick={reload}>重新取得原件</button>
     </div>
-    {internal && context && shown !== "plan" && <Authority quote={context} />}
+    {internal && context && shown !== "plan" && <Authority quote={context} current={item.active_services} />}
     {internal && <div hidden={shown !== "plan"}>
       {plans === null ? missing("plans") : !plan ? <StatePanel kind="denied" title="無權查閱服務方案" reference="S13.1" /> : <>
         <label>方案 <select value={plan.id} onChange={event => setPlanId(event.target.value)}>
@@ -101,11 +101,13 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
 }
 
 /** S13.2 and S13.3 both depend on who may approve this price, if anyone may yet. */
-function Authority({ quote }: { quote: QuoteContext }) {
+function Authority({ quote, current }: { quote: QuoteContext; current: string[] }) {
   if (!quote.work && !quote.current) return null;
+  const code = quote.work?.document.service_code;
   return <section className={"panel" + (quote.policy === "approved" && quote.band && !quote.band.exceeds ? "" : " notice")}
     role="status" aria-label="核決權限">
     {quote.policy !== "approved" && <p>僅可試算 · 個別固定報價政策尚未核定，可保存內部評估，不得對客報價或建立應收。</p>}
+    {code && <p>報價類型 · {current.includes(code) ? "同服務下期固定報價" : "新增服務"}</p>}
     <p>{!quote.band ? "授權帶尚未核定，無法核准此版。"
       : quote.band.exceeds ? "超出授權帶 · 須由 " + quote.band.approver + " 核決，業務不可自行突破。"
         : "授權帶內 · 核決者 " + quote.band.approver}</p>

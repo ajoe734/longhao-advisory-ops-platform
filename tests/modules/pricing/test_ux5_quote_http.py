@@ -44,6 +44,10 @@ def headers(who, cmd):
             "Idempotency-Key": cmd.idempotency_key}
 
 
+# The platform has no pricing route of its own until pricing-host.patch mounts the closed ones.
+UNMOUNTED = 401 if hasattr(PlatformRuntime, "pricing_sources") else 404
+
+
 def mount(app, *routers):
     """Serve these routes first. With pricing-host.patch, create_app already mounted the closed ones."""
     before = len(app.router.routes)
@@ -386,7 +390,7 @@ def test_full_http_flow_keeps_original_contract_and_subscription_unchanged(
     world, client = demo.world, demo.client
     subscriptions = world.service("M02", "subscriptions")
     # This app and all seeded module repositories are scoped to one test.
-    assert client.get(URL).status_code == 404
+    assert client.get(URL).status_code == UNMOUNTED
     mount(client.app, create_quote_router(client.app.state.runtime.authenticator, service))
 
     def records():

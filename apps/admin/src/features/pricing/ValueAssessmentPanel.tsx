@@ -83,8 +83,8 @@ function Request({ caseId, identityScope, revision, read, save }: AssessmentHost
   if (state === "restricted") return <p role="status">此資料用途受限，無法顯示試算。</p>;
   if (state === "denied") return denied;
   if (state === "loading") return <StatePanel kind="loading" title="內部價值評估" />;
-  if (state === "unknown") return <p role="status">內部價值評估來源未知，無可用試算。
-    請依客戶主動需求與既有核定方案評估，不推估獲利。</p>;
+  if (state === "unknown") return <><p role="status">內部價值評估來源未知，無可用試算。</p>
+    <p>請依客戶主動需求與既有核定方案評估，不推估獲利。</p></>;
   if (state === "failed") return <StatePanel kind="failed" reference="S13.2"
     title="內部價值評估載入失敗" retry={() => retry(n => n + 1)} />;
   const version = state.savedVersion;
