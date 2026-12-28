@@ -3068,3 +3068,21 @@ python3 scripts/validate_contracts.py # K
 |S04.1 簽署結果未知，重查進度變 pending 再查原件卻回 not_started|apps/admin/tests/subscription-change.test.mjs 的 F 加到 42c5aee9 後 1 敗退出 1，誤開建立客簽。修正 apps/admin/src/features/subscriptions/ProgressPanel.tsx 的 signatureHold 與 LoadedProgress，區分已有事件及僅請求失聯。F 1 過、G 通過，2855e966 H 147 過含 F、零略過，I 2 過 101 未選，均退出 0。|依 M02 service.py 的 _session_state、get_customer_signature、_settle_previous_signature 及 subscriptions/service.py 的 not_started 映射。同一畫面、身分與契約版本保持阻擋，確認逾期才重開。僅失聯且查無事件仍可恢復。DOM 替代 HTTP，後端合成 provider，部分 Python 測試有 TestClient 棄用警告。|
 |契約相容性|2855e966 K 退出 0，14 模組、359 操作、703 schema、83 事件、656 正向及 669 負向。|本輪未改 API、事件、migration 或權限。契約檢查未覆蓋 D、E 的實際收件。|
 |operational_acceptance_sha、ux_v5_acceptance_report|兩者均缺。原版 52367227754 為草稿自動快檢，不計新版。|保留 §11.51、11.65 未解項，包括容量與最早安排、轉派、主動通知及 OPS 升級、正式持久化和外部網站。待同版整合回歸、快檢、獨審、完整 CI、合併、Windows 繁中 1440×900 及原生驗收。|
+
+### 11.69 S04.2 退回補正與不承接的理由
+
+dev 基線 `640649903569935fa3451967f363dddb0c3f2010`，#688 草稿 `0cad6205b2e80b691e87e29a6e66f9e482744d03`，修正 `4ea66b8fc4e533c965bf6c5c9e187e8454410a44`。沿用 §11.65 的環境和 run_cases。
+
+```bash
+p=tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+run_cases "$p" -k nonblank_reason --disable-warnings  # A，舊版加本節測試
+run_cases "$p" -k 'nonblank_reason or a_return_that_needs_no_new_signature or a_signature_returned_for_signing_again' --disable-warnings  # B
+run_cases "$p" -k uc04_b --disable-warnings  # C
+run_cases tests/modules/contracts_entitlements --disable-warnings  # D
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)  # E
+```
+
+|觸發情境|正式依據與修正|重現與驗證|限制|
+|---|---|---|---|
+|UC-04-B 決定理由只有空格、Tab 與全形空白|S04_2 要求具體理由。AcceptanceWorkbench.submit 已檢查 trim。M02 http.py 交給 service.py 的 decide_company_acceptance，原本轉成字串後只驗長度。改在寫入前排除非字串與空白，保留原值及 80 字上限。|A 退出 1，2 敗、103 未選，兩種決定皆誤回 200。修正版 B 5 過、100 未選，含 A 的兩例均回 422，無決定及補正工作，同 ETag 補填後各僅存一筆。C 51 過、54 未選，D 87 過，E 147 過無跳過。B–E 均退出 0，B、C 各一則警告，重疊案例不累計。|CompanyAcceptanceRequest.reason_code 仍為必填字串，服務端拒絕純空白。0001_domains.sql 的 contract.acceptance_decision.safe_reason_code 為 text NOT NULL。未改 schema、migration、事件或權限。合成 HTTP 與 DOM，未驗真實網站。|
+|operational_acceptance_sha、ux_v5_acceptance_report|兩者仍缺。保留 §11.51、§11.65、§11.68 未解項。|舊版 [快檢 52372599540](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52372599540) 不計新版。|待 M11 續約路由、M14 收件與持久化、同版回歸、快檢、獨審、完整 CI、合併及 Windows 繁中 1440×900 驗收。|
