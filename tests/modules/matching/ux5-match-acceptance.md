@@ -15,6 +15,7 @@ Claude 對 #613 候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 的合併版 `
 | R1／舊鍵重播遇到兩個現行方案或矛盾上架紀錄 | `_staff_sale_view` 保留每列、每版方案的筆數。重複時回 unknown，其餘可售列仍為 available | `0afacda4` 上 `test_ambiguous_current_sale_on_replay` 退出 1，舊版把其中一筆符合版本當成可售。`03fe7f52` 兩個情境都不再顯示可申辦，重播不改寫收據 | `red-ambiguous-replay.log`、`final-flow.log`。測試先讓背景重評完成，再核對重播前後的儲存狀態 |
 | R1／S03.1 有合資格組合 | `MatchingScreen.tsx` 與 `ClarificationDrawer.tsx` 共用 `supportsEligibility`，結論與停售提示分欄，僅有效且確認可售者可篩選 | `fb0aac9a` 起保留「目前不可訂閱」，可售資料缺少或未知時不列入申辦。全停不改為無匹配 | [畫面](ux5-clarification-case.test.mjs) 的 `a pause, unknown sale` 與 `available services`。合成 API、正式 App，未驗外站 |
 | R2／UC-03-B-4，沒有新事實 | `MatchingScreen.tsx` 的 `allowed.evaluate` 與停用原因套用到頁面、抽屜。過期、未評估、撤回後 `source_unavailable` 仍可送出 | 基準 `reevaluate_enabled.mjs` 退出 1 且送出一次，`f748127e` 起退出 0、零次。原 24 項受影響測試改用可發起重評的狀態，保留結果未知、原鍵、跨身分及 412 比對。直接送無變動命令仍回 200，僅留收據、稽核及事件 | 原 `node-trial-gate.log`，本輪 `node-r2.log`、`green-admin.log`。API 另見 `test_ux5_staff_sales.py` |
+| R2／UC-03-B-E02，來源仍中斷時重複送出 | `rules._evaluate` 在缺少目錄或方案時記錄 `needs_review`。只有 `no_match` 可由 `_allowed_judgements` 允許撤回，`Workspace.conclusion` 撤回後也顯示 `source_unavailable`。`MatchingScreen.tsx` 依 `_view.history` 核對同一評次的原始狀態，舊評次的無匹配不能解鎖按鈕 | `50f00732` 來源未恢復仍送一次，無新評次但增加稽核。下方探測與 `ongoing outage` 皆退出 1。`33d52c0a` 頁面及抽屜停用並提示重新整理，持續中斷送 0 次，恢復後及撤回後各送 1 次 | `r2-unavailable-{50f00732,33d52c0a}.log`、`red-outage.log`、`green-outage.log`、`green-outage-http.log`。修後探測、Node 35 項、HTTP 3 項皆退出 0。伺服器命令與契約未變 |
 | P9／合評只否決未售服務 | `longhao_platform/synthetic_projections.py` 的 `project_suitability_gate` 在總結論否決時依已售項推算。未涵蓋、待重評及已否決仍阻擋，無法歸屬則否決全部受評項 | `f748127e` 兩例失敗，`7af1f4f6` 兩例通過。整體回歸發現延遲送達的 KYC 事件受影響，`013b50c0` 限縮到否決分支。S04.2 與承接皆核對，含 12,870 種短歷史 | `red-p9.log`、`p9.log`、`green-service.log`、`green-flow.log`。此處使用合成投影。P5 的 S04.1 仍須由 UX5-SUBSCRIPTION 處理 `subscriptions/service.py` 的 `_check` |
 | S03.2／捲動時表頭上方露出內容 | `ClarificationDrawer.tsx` 移除捲動容器上內距，將留白放進不透明固定表頭並設定堆疊順序 | `7af1f4f6` 加測計算樣式為 1em，退出 1。`21f7e45d` 起為 0px，抽屜 14 項通過 | `red-header.log`、`header.log`。JSDOM 無實際捲動排版，仍須 Windows Chrome、Edge 複驗 |
 | R2／三種寬度共用同一評次 | 舊 `tests/e2e/ux5_uat/` 每寬重評且假設已存原件等於即時回應。四檔待 Supervisor 更新寫入範圍 | `1f364763` 舊收據 `-k partial` 在 1280 失敗，退出 1。臨時副本提案只在 1280 過期時重評，1440、1600 驗證停用原因與零寫入，分開比對原件及即時回應 | `uat-current.log`、`ux5-match-uat.patch`。提案未納入分支，舊 UAT 仍不相容 |
@@ -63,6 +64,29 @@ python -m pytest -p no:cacheprovider -q --tb=short tests/e2e/ux5_uat/test_matchi
 ```bash
 node --check tests/e2e/ux5_uat/matching.mjs
 python -m pytest -p no:cacheprovider -q --tb=short tests/e2e/ux5_uat/test_matching.py tests/e2e/ux5_uat/test_runner.py::test_all_selected_share_member_fixture
+```
+
+### 持續中斷與撤回後重評
+
+從 `50f007325a7ae61063d7545d59f5b38816b3a857` 補到 `33d52c0a8e585690a69e316404739e40cdf32eb3`。實際測試見 [S03.1 與 S03.2 操作](ux5-clarification-case.test.mjs)、[抽屜重播與版本衝突](ux5-clarification-drawer.test.mjs)、[HTTP 的 B-E02 兩種來源失敗](test_ux5_matching_subflow_behavior.py)。沿用[實跑命令](#本輪實跑與重現命令)的環境變數與 `run_matching_suite`，`E` 為上節退修探測目錄。第一行額外探測把 TestClient 取得的三種評估回應交給正式管理端 App，在 JSDOM 觸發按鈕並計算送出次數。POST 回應為合成資料。
+
+```bash
+python "$E/codex-repair/r2-unavailable.py"
+node --test --test-concurrency=2 tests/modules/matching/ux5-clarification-{case,drawer}.test.mjs
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_matching_subflow_behavior.py -k b_e02
+```
+
+`33d52c0a` 重跑本次回歸所列四組 matching。第二組 68 通過，其餘三組合跑 306 通過、13 項 PostgreSQL 多連線跳過。型錄與 QA 31 通過，管理端 188 通過、零跳過，建置成功，仍有 Vite 大檔警告。各組退出 0，見 `outage-{flow,rest,qa,node,build}-33d52c0a.log`。
+
+三寬 UAT 在分支重跑上節 `-k partial`，仍因 1280 收據不符失敗 1 項，退出 1。只在隔離副本套用同一四檔提案，檔案樹 `08b590dbcc1e1817940a7f724e373e2ebe9842a4` 的語法檢查與 57 項離線驗證皆退出 0。見 `outage-uat-{branch,isolated}-33d52c0a.log`。本分支尚未取得四檔寫入範圍。
+
+Windows 工具仍固定在 #613。`tools/ux5-match-windows/match.mjs` 的 `UC-03-A-N01:filter`、`run_match.py` 的預期文字與 README 仍比對「僅列出符合資格的組合」，須同步核對「符合資格且目前可訂閱」、重評啟用條件、實際寫入次數與舊限制。不可直接採用舊版收據。
+
+[PR #700 的舊快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52303913260/job/161757493946) 在 `50f00732` 只有 CRM G14 退款預覽回 409，基準亦重現。以 `git merge-tree --write-tree 33d52c0a 483c9324` 預演 [#692](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/692)，在匯出樹 `127098c31fc41af8a6b7b3f801d0bff8d970b0e1` 執行下列兩組，各退出 0，分別 7、1 通過。見 `outage-merge-692-33d52c0a.log`。本分支未納入該修正。
+
+```bash
+python -m pytest -p no:cacheprovider --tb=short -q tests/modules/crm/test_crm_contract_worker_http.py::test_consumer_applies_every_officially_registered_m10_subscribed_event tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling tests/modules/crm/test_ux5_attribution_refund_periods.py
+python -m pytest -p no:cacheprovider --tb=short -q tests/modules/ownership_pool/test_consumer.py::test_sequence_gap_is_held_for_retry
 ```
 
 ## PR #613 合併衝突與跨卡驗證
