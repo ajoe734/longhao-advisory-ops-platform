@@ -72,6 +72,55 @@ run_matching_suite --import-mode=importlib --rootdir=. qa/test_ux_v5_subscriptio
 python -m pytest -q -ra --tb=short -p no:cacheprovider tests/modules/crm
 ```
 
+### 2026-12-29 三寬篩選、還原與轉送複核
+
+從 `3c34fc90ae5c6b7f034f3657aa595c0c09224d42` 續作，保留上節兩筆提交。基準仍為 `04403c090d633c0a865cdd1f23fa7d3928461351`。下列驗證限本機，草稿 [#700](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/700) 的已發布版本仍為 `6737bd57`。未改產品、公開 API、事件、權限、資料庫或 migration。
+
+| 觸發情境 | 依據與修正 | 驗證及限制 |
+|---|---|---|
+| R1／R2，1440 重載後缺篩選結果或抽屜的停用證據 | [matching.mjs](../../e2e/ux5_uat/matching.mjs) 的 `compare` 操作「查看可申辦服務」與「顯示全部組合」，核對前後次序。`reevaluationState` 分別讀取頁面和抽屜的實際按鈕、說明文字與 `aria-describedby`。[matching_evidence](../../e2e/ux5_uat/receipt.py) 比對兩次顯示的結果 | 舊收據未要求這兩項。下列探測前兩例在 `3c34fc90` 失敗，新版皆通過。另驗誤列暫停模型、抽屜誤啟用。僅離線驗格式，真實瀏覽器待 hosted |
+| R2，最後一寬結束後同一筆匹配事件又被轉送 | 原驗證只查各寬的計數區間。`matching_evidence` 增加整份轉送紀錄核對，同事件類型、聚合與關聯 ID 只應出現一次。保留共用工作台其他操作的紀錄 | 下列第三例在 `3c34fc90` 失敗，修後通過。原有同區間重複、獨立 M09 重試及共用情境一起通過 |
+| S03.2 開關抽屜與 S03.1 篩選還原 | [a pause, unknown sale](ux5-clarification-case.test.mjs) 保留評估後停售的列，篩選後開抽屜仍見兩項原依據且不可重評，關閉後保留篩選，再顯示全部時還原原表。零 POST | `d28bb76ade6678fca08a47d5207eddae488e7aff` 的測試內容，單測 1 通過、完整 matching Node 188 通過，0 略過，退出 0。JSDOM 無像素驗證 |
+| CRM G14 | `3c34fc90` 的退款預覽仍回 409 `refund_allocation_exceeds_source`，單測退出 1。下方 #692 預演通過，未改 CRM | 等 #692 合入 dev 才合併、重驗及普通推送。不可把預演當本分支結果 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 均未登錄 | 缺新版合併 SHA、DEV-22 更新及 1440×900 繁中 Chrome／Edge 實測。未啟動伺服器、瀏覽器或外部服務 |
+
+沿用[本輪實跑與重現命令](#本輪實跑與重現命令)的環境及 `run_matching_suite`，另設 `LONGHAO_DECISION_SQLITE_PATH=:memory:`。以下同一探測存成暫存目錄的 `test_receipt_gaps.py`。各版本分別在自己的 checkout 執行，`U=tests/e2e/ux5_uat`。使用原 `matching_observations` 的行程內 HTTP、離線樣本與正式 `receipt.report`，不需綁定 socket。
+
+```python
+from copy import deepcopy
+from test_matching import matching_observations, artifacts, SCREEN, receipt
+import pytest
+
+@pytest.mark.parametrize("fault", ["missing_filter", "missing_drawer_gate", "late_duplicate_relay"])
+def test_reject_partial_proof(matching_observations, tmp_path, fault):
+    context, rows, original, stored = matching_observations
+    trace, world = deepcopy(original), deepcopy(stored)
+    display = trace["checks"][1]["steps"][5]  # 1440 after reload
+    if fault == "late_duplicate_relay":
+        event = next(e for e in world["relay"] if e["aggregate"] == "portfolio_matching")
+        world["relay"].append(event.copy())
+    else:
+        display.pop("subscribable" if fault == "missing_filter" else "drawer_reevaluation", None)
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError):
+        receipt.report(tmp_path, context, rows, [SCREEN], dict.fromkeys((*receipt.SETUP,"matching"),0))
+```
+
+`PYTHONPATH="$PYTHONPATH:$U" run_matching_suite --rootdir=. "$probe_dir/test_receipt_gaps.py"` 在 `3c34fc90` 三例皆為 `DID NOT RAISE ValueError`，退出 1。在 `a2e6e6d678b0d817baf7b8f34576d3fe0ef77f10` 三例皆通過，退出 0。已將反例納入 [test_matching.py](../../e2e/ux5_uat/test_matching.py)。下列命令在新版收據上退出 0，Python 114 通過、0 略過。修改前的 matching 及共用工作台 57 通過。兩版另以正式 App 與 TestClient 檢查，重評次數 1／0／0、業務 GET 403、總計新增各一筆評次、收據、活動、稽核及 outbox。新版在上節 `uat-app-bridge.py` 探測中先做篩選、還原再開抽屜，重載前後三寬均為 5 → 2 → 5。
+
+```bash
+node --check "$U/matching.mjs"
+run_matching_suite "$U/test_matching.py" "$U/test_runner.py::test_all_selected_share_member_fixture" "$U/test_receipt.py" "$U/test_runner.py::test_registered_worlds_share_the_capture_contract"
+node --test --test-concurrency=2 apps/admin/tests/matching-desktop.test.mjs tests/modules/matching/*.test.mjs
+```
+
+其他組別分開列計，以下均退出 0。
+
+- `3c34fc90` 的 `run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_{staff_sales,service_scope,reassessment_invariant,matching_subflow_behavior}.py -k 'staff_sales or p9 or a_e01 or b_e02 or c_n01'` 共 22 通過、54 未選。
+- `a2e6e6d6` 再按上節以 `git merge-file -p` 核對 #569 及 #673 的 `receipt.py`。兩檔預演均可編譯，雙方所列函式及 `SERVICE_FLOW` 內容保留。
+- `git merge-tree --write-tree a2e6e6d6 ce712d23` 對 #688 新版得到 `a28c8fc4dd49f8abd44840964fb5ce4d43362146`。以 `git archive` 匯出該樹，在副本重跑上節 #688 兩條命令，契約產生器一致，12 通過、128 未選。P5 仍由訂閱分支交付。
+- `git merge-tree --write-tree a2e6e6d6 639bb8a5` 對 #692 得到 `b3442690c70f08d26b6ac6014a335e077113bdf5`。匯出副本執行 `run_matching_suite tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling tests/modules/crm/test_ux5_attribution_refund_periods.py`，6 通過。CRM 全組 235 通過是上節預演的結果。
+
 ### 本次回歸與重現
 
 使用下方[實跑命令](#本輪實跑與重現命令)的環境變數與 `run_matching_suite`。下列四組 matching 依檔案分組，`013b50c0` 共 373 通過，`03fe7f52` 分別通過 232、68、22、52 項，合計 374 通過，見 `final-*.log`。第一組另有 13 項 PostgreSQL 多連線測試跳過，需 hosted 模組工作執行。兩版型錄與 QA 各 31 通過。KYC、契約、訂閱與管理端未再修改，`013b50c0` 的 KYC 38、契約 49、訂閱選測 9 項通過。Node 187 通過、零跳過，管理端建置成功，有 Vite 大檔警告。以上命令退出 0。
@@ -388,7 +437,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | B-1 顯示無匹配與原因 | 需修改（G12） | 已符合 | 統計增加原因分布。行為 `the_statistics_explain` |
 | B-2 區分誤填與不符合 | 缺（G7、G8），按鈕停用 | 已符合 | 答案與要求並列，可保存六種判斷，更正要求交到客戶作業員。第二次更正受 M01 限制，見第 8 點。行為 `the_reviewer_sees_the_answer_next_to`、`a_requested_correction_reaches` |
 | B-3 確認無匹配 | 缺（G7） | 已符合 | 行為 `confirm_that_nothing_is_suitable`，畫面 `confirming No Match` |
-| B-4 有新事實才重評 | 需修改 | 已符合，三寬 UAT 待同步 | 行為 `b_n01_no_match_stays`，畫面 `an unchanged confirmed No Match`、三種可重評狀態與 412 恢復 |
+| B-4 有新事實才重評 | 需修改 | 已符合，三寬收據離線通過，待瀏覽器驗證 | 行為 `b_n01_no_match_stays`，畫面 `an unchanged confirmed No Match`、三種可重評狀態與 412 恢復 |
 | B-E01 強行推銷 | 需修改（G9） | 已符合 | 可提規則檢討，結論不變。行為 `an_explanation_cannot_lift`、`a_rule_review` |
 | B-E02 同步失敗 | 需修改（G11） | 已符合 | 回報後移出分母，原評估保留。行為 `caused_by_a_failed_sync` |
 | C-1 只重評受影響項 | 需修改（G15） | **部分符合**，限合成環境 | KYC 更新後逐項確認已售服務是否補評，保留原否決。規則能歸屬的否決不影響其他服務。無法歸屬時仍停掉全部受評服務，見第 7 點。行為 `a_denial_for_another_service`、`a_denial_that_no_rule_ties` |
@@ -460,7 +509,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 
 - #613 新增 4 個操作。`PortfolioMatchingMetrics` 增加 5 個欄位，事件的 `action` 增加 6 個值。理由文字不進事件。本次只為 `PortfolioMatchingCandidate` 增加選填 `sale_status`，允許 `available`、`unavailable`、`unknown`。歷史、會員、持久化原件不帶此欄。
 - 舊修訂不需要 migration 就能讀取，重新編碼後位元組相同。見[持久化契約](../../../database/proposals/ux-v5/matching/persistence-contract.md)與 `test_revisions_saved_before_the_new_fields_still_load_and_keep_their_bytes`。
-- `synthetic-match-v1` 沒有改名，因為本卡範圍外的 `receipt.py` 與 qa v4 固定比對此值。新條件只在上架版寫明要求時生效，候選會記錄上架版本。
+- `synthetic-match-v1` 沿用原規則版本，`receipt.py` 與 qa v4 固定比對此值。新條件只在上架版寫明要求時生效，候選會記錄上架版本。
 - 業務查詢沿用 M01 的範圍：`sales` 可讀同租戶客戶，沒有歸屬限制。
 - 結果未知的判斷會暫存在該分頁的 `sessionStorage`，內容包含理由文字，以便原樣重播。確認結果後即刪除。
 
