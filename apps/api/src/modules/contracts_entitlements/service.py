@@ -452,7 +452,6 @@ class ContractsEntitlementsService:
             self._emit(
                 state, event_type="application.customer_signed", tenant_id=context.tenant_id, aggregate_type="application",
                 aggregate_id=application_id, aggregate_version=1, correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:customer-signed",
                 payload={
                     "application_id": application_id, "customer_signature_id": signature.id,
                     "package_version_id": package_version_id, "document_sha256": document_sha256,
@@ -595,7 +594,6 @@ class ContractsEntitlementsService:
                 self._emit(
                     state, event_type="application.company_decided", tenant_id=context.tenant_id, aggregate_type="application",
                     aggregate_id=application_id, aggregate_version=1, correlation_id=correlation_id,
-                    idempotency_key=f"{idempotency_key}:company-decided",
                     payload={"application_id": application_id, "acceptance_id": decision.id, "decision": body["decision"], "contract_id": None},
                     now=now,
                 )
@@ -687,7 +685,6 @@ class ContractsEntitlementsService:
             self._emit(
                 state, event_type="application.company_decided", tenant_id=context.tenant_id, aggregate_type="application",
                 aggregate_id=application_id, aggregate_version=1, correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:company-decided",
                 payload={"application_id": application_id, "acceptance_id": decision.id, "decision": "accept", "contract_id": contract.id},
                 now=now,
             )
@@ -1237,7 +1234,7 @@ class ContractsEntitlementsService:
             contract.termination_reason_code = reason_code
             contract.termination_refund_evaluation = body["refund_evaluation_required"]
             if effective_at <= now:
-                self._land_termination(state, contract, idempotency_key, correlation_id, now)
+                self._land_termination(state, contract, correlation_id, now)
             else:
                 # Service continues until the agreed date; DueTerminationWorker lands it then.
                 contract.version += 1
@@ -1281,7 +1278,7 @@ class ContractsEntitlementsService:
                          "state": row.status, "decision_id": decision.id, "valid_until": wire_time(cutoff)}, now=now,
             )
 
-    def _land_termination(self, state: StoreState, contract: Contract, key: str, correlation_id: str, now: datetime) -> None:
+    def _land_termination(self, state: StoreState, contract: Contract, correlation_id: str, now: datetime) -> None:
         tenant_id = contract.tenant_id
         contract.status = "terminated"
         contract.terminated_at = contract.termination_effective_at
@@ -1309,7 +1306,6 @@ class ContractsEntitlementsService:
                 self._emit(
                     state, event_type="entitlement.changed", tenant_id=tenant_id, aggregate_type="entitlement",
                     aggregate_id=entitlement.id, aggregate_version=entitlement.version, correlation_id=correlation_id,
-                    idempotency_key=f"{key}:entitlement-{entitlement.id}",
                     payload={"entitlement_id": entitlement.id, "customer_id": entitlement.customer_id, "contract_id": contract.id,
                              "state": "revoked", "decision_id": decision_id, "valid_until": wire_time(entitlement.valid_until)},
                     now=now,
@@ -1319,7 +1315,6 @@ class ContractsEntitlementsService:
             self._emit(
                 state, event_type="contract.service_ended", tenant_id=tenant_id, aggregate_type="contract_service",
                 aggregate_id=service_row.id, aggregate_version=1, correlation_id=correlation_id,
-                idempotency_key=f"{key}:service-ended-{service_row.id}",
                 payload={"contract_service_id": service_row.id, "contract_id": contract.id, "customer_id": contract.customer_id, "ended_at": wire_time(min(service_row.ends_at, contract.termination_effective_at))},
                 now=now,
             )
@@ -1335,7 +1330,6 @@ class ContractsEntitlementsService:
         self._emit(
             state, event_type="contract.terminated", tenant_id=tenant_id, aggregate_type="contract",
             aggregate_id=contract.id, aggregate_version=contract.version, correlation_id=correlation_id,
-            idempotency_key=f"{key}:contract-terminated",
             payload={"contract_id": contract.id, "customer_id": contract.customer_id, "terminated_at": wire_time(contract.termination_effective_at),
                      "refund_evaluation_required": contract.termination_refund_evaluation},
             now=now,
@@ -1358,7 +1352,7 @@ class ContractsEntitlementsService:
             self._cas(contract.version, expected_version)
             if contract.status == "terminated" or not contract.termination_due(now):
                 raise ConflictError("no termination is due for this contract", code="termination_not_due")
-            self._land_termination(state, contract, idempotency_key, correlation_id, now)
+            self._land_termination(state, contract, correlation_id, now)
             return _Outcome({"contract_id": contract_id, "state": contract.status}, 200, "contract", contract.id, contract.version)
 
         return self._run_command(context, "complete_due_termination", idempotency_key, {"contract_id": contract_id}, correlation_id, mutate)
@@ -1483,7 +1477,6 @@ class ContractsEntitlementsService:
                     self._emit(
                         state, event_type="entitlement.changed", tenant_id=context.tenant_id, aggregate_type="entitlement",
                         aggregate_id=entitlement.id, aggregate_version=entitlement.version, correlation_id=correlation_id,
-                        idempotency_key=f"{idempotency_key}:entitlement-{entitlement.id}",
                         payload={"entitlement_id": entitlement.id, "customer_id": entitlement.customer_id, "contract_id": contract_id,
                                  "state": target, "decision_id": decision_id, "valid_until": wire_time(entitlement.valid_until)},
                         now=now, causation_id=cause_event_id,
@@ -1492,7 +1485,6 @@ class ContractsEntitlementsService:
                         self._emit(
                             state, event_type="contract.service_ended", tenant_id=context.tenant_id, aggregate_type="contract_service",
                             aggregate_id=service_row.id, aggregate_version=1, correlation_id=correlation_id,
-                            idempotency_key=f"{idempotency_key}:service-ended-{service_row.id}",
                             payload={"contract_service_id": service_row.id, "contract_id": contract_id, "customer_id": contract.customer_id, "ended_at": wire_time(service_row.ends_at)},
                             now=now, causation_id=cause_event_id,
                         )
@@ -1515,7 +1507,6 @@ class ContractsEntitlementsService:
                 self._emit(
                     state, event_type="contract.effective", tenant_id=context.tenant_id, aggregate_type="contract",
                     aggregate_id=contract_id, aggregate_version=contract.version, correlation_id=correlation_id,
-                    idempotency_key=f"{idempotency_key}:contract-effective",
                     payload={"contract_id": contract_id, "customer_id": contract.customer_id, "effective_at": wire_time(now),
                              "service_starts_at": wire_time(min(row.starts_at for row in services)) if services else wire_time(now),
                              "service_ends_at": wire_time(max(row.ends_at for row in services)) if services else wire_time(now)},
@@ -1586,7 +1577,6 @@ class ContractsEntitlementsService:
             self._emit(
                 state, event_type="entitlement.changed", tenant_id=context.tenant_id, aggregate_type="entitlement",
                 aggregate_id=entitlement.id, aggregate_version=entitlement.version, correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:entitlement-{entitlement.id}",
                 payload={"entitlement_id": entitlement.id, "customer_id": entitlement.customer_id, "contract_id": entitlement.contract_id,
                          "state": "suspended", "decision_id": decision.id, "valid_until": wire_time(until or entitlement.valid_until)},
                 now=now,
@@ -1636,12 +1626,17 @@ class ContractsEntitlementsService:
         return ServiceResponse(outcome.value, outcome.status, etag, replayed)
 
     def _emit(self, state: StoreState, *, event_type: str, tenant_id: str, aggregate_type: str, aggregate_id: str, aggregate_version: int,
-              correlation_id: str, idempotency_key: str, payload: dict[str, Any], now: datetime, causation_id: str | None = None) -> None:
+              correlation_id: str, payload: dict[str, Any], now: datetime, causation_id: str | None = None,
+              idempotency_key: str | None = None) -> None:
         sequence = 1 + max(
             (event.sequence_no for (tenant, _), event in state.outbox.items()
              if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id),
             default=0,
         )
+        # core.outbox keys are unique per tenant and producer. A request key
+        # can recur across actors/operations and may already be 128 characters.
+        if idempotency_key is None:
+            idempotency_key = f"m02:{aggregate_type}:{aggregate_id}:{sequence}"
         event = OutboxEvent(
             event_id=new_id(), event_type=event_type, tenant_id=tenant_id, aggregate_type=aggregate_type, aggregate_id=aggregate_id,
             aggregate_version=aggregate_version, sequence_no=sequence, correlation_id=correlation_id, causation_id=causation_id,
