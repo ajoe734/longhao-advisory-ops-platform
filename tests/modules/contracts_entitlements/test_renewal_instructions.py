@@ -457,3 +457,31 @@ def test_contract_source_replay_after_publish_timeout(m02):
     assert after.contracts == ended.contracts
     assert after.entitlements == ended.entitlements
     assert after.renewal_instructions == ended.renewal_instructions
+
+
+@pytest.mark.parametrize("key", ["shared-01", "x" * 128], ids=["same-command-key", "max-length"])
+def test_activation_and_termination_have_distinct_outbox_keys(m02, key):
+    """The command key is scoped by actor and operation, the outbox key by producer."""
+    cid = setup_contract(m02, two=True)
+    service, repository, clock = m02["service"], m02["repository"], m02["clock"]
+    m02["payments"].set_condition(TENANT, APPLICATION_A, "confirmed")
+    service.evaluate_entitlements(
+        entitlement_service_ctx(), cid, {"cause_event_id": new_id(), "policy_version": "policy-v1"},
+        expected_version=1, idempotency_key=key)
+    terms = {"requested_at": wire_time(clock()), "effective_at": wire_time(clock()),
+             "reason_code": "customer_withdrawal", "refund_evaluation_required": True}
+    evidence = new_id()
+    m02["evidence"].add(TENANT, evidence, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(
+        {"purpose": "contract_termination", "contract_id": cid, **terms}))
+    request = {**terms, "customer_request_evidence_id": evidence}
+    service.terminate_contract(operator_ctx(), cid, request, expected_version=2, idempotency_key=key)
+    events = repository.snapshot().outbox
+    service.terminate_contract(operator_ctx(), cid, request, expected_version=2, idempotency_key=key)
+    assert repository.snapshot().outbox == events
+    changes = [e.payload["state"] for e in events.values() if e.event_type == "entitlement.changed"]
+    assert changes == ["active", "active", "revoked", "revoked"]
+    schemas = Path(__file__).resolve().parents[3] / "events" / "schemas"
+    for event in events.values():
+        schema = json.loads((schemas / f"{event.event_type}.v1.schema.json").read_text(encoding="utf-8"))
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(event.envelope())
+    assert len({e.idempotency_key for e in events.values()}) == len(events)
