@@ -18,6 +18,22 @@ MINIMUM = {"M08": 240, "M09": 419, "gaps": 11, "restore": 4}
 GAPS = ["g1", "g2", "g3", "g4a", "g4b", "g4c", "g5", "g6", "g7", "g8", "g9"]
 CASES = [f"{flow}-{case}" for flow in "ABCD" for case in
          (["N01", "E01", "E02", "E03"] if flow == "C" else ["N01", "E01", "E02"])]
+# References are to independently observed states, not a browser pass for a whole flow.
+COVERAGE = {
+    "A-N01": (["全部成功"], "RESEARCH 正式版與 CRM 採納授權", ["g1", "g2"]),
+    "A-E01": (["權益不符"], "SUBSCRIPTION 恢復事件", ["g4a"]),
+    "A-E02": (["權益不符"], "本人目的撤回與 Profile 來源", ["g4b", "g4c"]),
+    "B-N01": (["部分未知"], "正式主管角色與通路原件", ["g3", "g18"]),
+    "B-E01": ([], "過期禁止補送與重審畫面", ["g4b"]),
+    "B-E02": (["全部成功"], "真實送達與已讀回執", []),
+    "C-N01": (["修訂待簽", "撤回完成"], "RESEARCH 更正簽署與通知接線", ["g5", "g6"]),
+    "C-E01": (["修訂待簽", "通知部分失敗"], "未簽版本與通知實際查詢", ["g5"]),
+    "C-E02": (["撤回完成"], "新決策及獨立簽署版本", []),
+    "C-E03": (["通知部分失敗"], "終止後原本人通知收據", ["g7"]),
+    "D-N01": (["報告連結不可讀"], "共通報告權威、原連結修復", ["g1", "g8"]),
+    "D-E01": (["舊連結權益不足"], "具名歷史保留政策", ["g9"]),
+    "D-E02": ([], "跨會員私密附註拒絕與調查原件", []),
+}
 LANES = ["linux", "chrome", "msedge"]
 GROUPS = {"linux": ["pg16", "M08", "M09", "gaps", "restore", "dom"],
           "chrome": ["delivery", "browser"], "msedge": ["delivery", "layout", "browser"]}
@@ -197,7 +213,10 @@ def linux_report(directory, meta):
             pg = [r for r in batch if r["pg"]]
             groups[name]["postgres"] = assess(pg)
             groups[name]["postgres_nodes"] = [r["node"] for r in pg]
-    return dict(groups=groups, matrix=matrix(rows), effects=[
+    coverage = [dict(id="UX5-UC-08-" + key, screen_references=states,
+                     probes=[g.upper() for g in gaps], external="not_run", missing=reason)
+                for key, (states, reason, gaps) in COVERAGE.items()]
+    return dict(groups=groups, matrix=matrix(rows), coverage=coverage, effects=[
         dict(node=r["node"], counts=dict(Counter(e["op"] for e in r["effects"])),
              by_key={key: dict(Counter(e["op"] for e in r["effects"] if e["key"] == key))
                      for key in sorted({e["key"] for e in r["effects"]})})
@@ -247,17 +266,20 @@ def verify(directory, meta):
     require(receipt["files"] == inventory(directory), "artifact digest")
     lane = meta["lane"]
     require(set(receipt["jobs"]) == set(GROUPS[lane]), "groups")
+    failures = []
     for group, job in receipt["jobs"].items():
         log = (directory / (group + ".log")).read_text(encoding="utf8", errors="replace")
         header, _, body = log.partition("\n")
         require(json.loads(header) == dict(identity=meta, group=group, command=job["command"]), "log binding")
-        require(job["exit"] == 0, group + " failed or not run")
-        if group in ["layout", "delivery", "dom"]:
+        if job["exit"] != 0:
+            failures.append(group)
+        elif group in ["layout", "delivery", "dom"]:
             validate_tap(body, {"layout": 3, "dom": 59}.get(group, 1))
     if lane == "linux":
         validate_linux(directory, meta, receipt["report"])
     else:
         subprocess.run(["node", HERE / "delivery.mjs", "verify", directory, json.dumps(meta)], check=True)
+    require(not failures, "failed or not run: " + ", ".join(failures))
 
 
 def collect(directory, meta):
@@ -304,6 +326,7 @@ def collect(directory, meta):
                 print("Requires isolated native PG16", flush=True)
             pytest = [sys.executable, "-m", "pytest", "-p", "run_delivery", "-p", "no:cacheprovider",
                       "--rootdir=.", "-v", "-ra", "--tb=short"]
+            # Native fixtures must see only v16. Keep collecting other evidence on failure.
             if jobs["pg16"]["exit"] == 0:
                 run("M08", pytest + [M08])
                 run("M09", pytest + [M09])
