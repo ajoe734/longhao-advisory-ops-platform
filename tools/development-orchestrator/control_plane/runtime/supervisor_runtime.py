@@ -2366,10 +2366,19 @@ def start_worker_for_request(
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
     legacy_wakeup = request.task_id and _legacy_task_wakeup(request.reason)
-    if legacy_wakeup:
-        live = task_index_from_status(config, load_status(config)).get(request.task_id) or {}
-        if _legacy_wakeup_held(live, request_metadata.get("task")):
-            return False, "dispatch_acceptance_review_changed", None
+    if request.task_id and not role:
+        live_map = task_index_from_status(config, load_status(config))
+        live_task = live_map.get(request.task_id)
+        queued_task = request_metadata.get("task")
+        if legacy_wakeup:
+            if live_task is None and live_map:
+                return False, "dispatch_acceptance_review_changed", None
+            if _legacy_wakeup_held(live_task or {}, queued_task):
+                return False, "dispatch_acceptance_review_changed", None
+            if live_task is not None and not isinstance(queued_task, Mapping):
+                return False, "dispatch_write_scope_changed", None
+        if live_task is not None and _write_scope_drifted(queued_task, live_task):
+            return False, "dispatch_write_scope_changed", None
     # A retry can retain metadata from an earlier phase. Derive access anew.
     for name in ("dispatch_access", "dispatch_merge_sha", "failed_evidence_snapshot"):
         request_metadata.pop(name, None)
@@ -2602,13 +2611,21 @@ def start_worker_for_request(
 
     delivery_failed_message: str | None = None
     with (_board_transaction(config) if request.task_id else nullcontext()):
-        if request.task_id and (legacy_wakeup or role):
+        if request.task_id:
             # Worktree I/O can outlast handoff, review, merge, or write_scope
             # transfer. Re-verify the live board once under the canonical
             # transaction lock before calling the adapter or recording a lease.
             current_map = task_index_from_status(config, load_status(config))
-            if legacy_wakeup and _legacy_wakeup_held(current_map.get(request.task_id) or {}, task_payload):
-                return False, "dispatch_acceptance_review_changed", None
+            current_live = current_map.get(request.task_id)
+            if legacy_wakeup:
+                if current_live is None and current_map:
+                    return False, "dispatch_acceptance_review_changed", None
+                if _legacy_wakeup_held(current_live or {}, task_payload):
+                    return False, "dispatch_acceptance_review_changed", None
+                if current_live is not None and not isinstance(request_metadata.get("task"), Mapping):
+                    return False, "dispatch_write_scope_changed", None
+            if not role and current_live is not None and _write_scope_drifted(request_metadata.get("task"), current_live):
+                return False, "dispatch_write_scope_changed", None
             if role:
                 error = dispatch_contract_error(current_map, target)
                 if error:
@@ -6831,11 +6848,21 @@ def orphaned_queue_event_skip_message(
 def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> str | None:
     reason = str(event.get("reason") or "")
     if reason not in TASK_DISPATCH_REASONS:
-        task = task_map.get(event.get("task_id")) or {}
+        task_id = str(event.get("task_id") or "").strip()
+        live_task = task_map.get(task_id) if task_id else None
+        metadata = event.get("metadata")
+        queued = metadata.get("task") if isinstance(metadata, dict) else None
+        if queued is None:
+            queued = event.get("task")
         if _legacy_task_wakeup(reason):
-            queued = (event.get("metadata") or {}).get("task") or event.get("task")
-            if _legacy_wakeup_held(task, queued):
+            if live_task is None and task_map:
+                return f"Skipped stale queued wake event for {task_id}: task no longer exists on board."
+            if live_task is not None and _legacy_wakeup_held(live_task, queued):
                 return "A blocked task or evidence review cannot dispatch via a watcher event."
+            if live_task is not None and not isinstance(queued, Mapping):
+                return f"Skipped stale queued wake event for {task_id}: missing or unrecognized task snapshot."
+        if live_task is not None and _write_scope_drifted(queued, live_task):
+            return f"Skipped stale queued wake event for {task_id}: write_scopes changed after the wake-up was queued."
         return orphaned_queue_event_skip_message(event, task_map)
 
     expected_key = current_dispatch_event_key(config, event, task_map)

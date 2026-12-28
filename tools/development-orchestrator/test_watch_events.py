@@ -407,5 +407,118 @@ class RenderWakeupMessageTests(unittest.TestCase):
             self.assertEqual(watch_events.build_branch_protocol_block(**kwargs), "")
 
 
+class WriteScopeSnapshotAndQueueGuardTests(unittest.TestCase):
+    def test_build_snapshot_preserves_write_scopes_and_version(self) -> None:
+        config = {
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "status_field": "status",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+                "handoffs_path": "handoffs",
+            },
+            "events": {"pending_handoff_statuses": ["pending"]},
+        }
+        scopes = ["apps/api/src/modules/commissions/"]
+        status = {
+            "tasks": [
+                {
+                    "id": "UX5-ATTRIBUTION",
+                    "status": "backlog",
+                    "owner": "Claude2",
+                    "reviewer": "Claude",
+                    "write_scopes": scopes,
+                    "write_scope_version": 3,
+                }
+            ],
+            "handoffs": [],
+        }
+        snap = watch_events.build_snapshot(config, status)
+        task_snap = snap["tasks"]["UX5-ATTRIBUTION"]
+        self.assertEqual(task_snap["write_scopes"], scopes)
+        self.assertEqual(task_snap["write_scope_version"], 3)
+        # Shallow copy isolation.
+        scopes.append("mutated/")
+        self.assertEqual(task_snap["write_scopes"], ["apps/api/src/modules/commissions/"])
+
+    def test_queue_delivery_event_rejects_drifted_write_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            status_path = tmp / "ai-status.json"
+            event_queue_path = tmp / "event-queue.jsonl"
+            status_path.write_text(
+                json.dumps(
+                    {
+                        "tasks": [
+                            {
+                                "id": "UX5-ATTRIBUTION",
+                                "status": "backlog",
+                                "owner": "Claude2",
+                                "reviewer": "Claude",
+                                "write_scopes": ["apps/api/src/modules/crm/"],
+                                "write_scope_version": 2,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = {
+                "schema": {
+                    "tasks_path": "tasks",
+                    "task_id_field": "id",
+                    "status_field": "status",
+                    "assignee_field": "owner",
+                    "reviewer_field": "reviewer",
+                    "handoffs_path": "handoffs",
+                },
+                "paths": {
+                    "status_file": str(status_path),
+                    "event_queue": str(event_queue_path),
+                    "activity_log": str(tmp / "activity.jsonl"),
+                    "task_briefs_dir": str(tmp / "task-briefs"),
+                },
+                "agents": {
+                    "claude2": {
+                        "id": "claude2",
+                        "display_name": "Claude2",
+                        "provider": "claude2",
+                        "adapter": "codex",
+                    }
+                },
+                "providers": {"claude2": {"delivery_mode": "codex"}},
+            }
+            stale_event = {
+                "key": "UX5-ATTRIBUTION:owner:Claude2:backlog",
+                "task_id": "UX5-ATTRIBUTION",
+                "target_agent": "Claude2",
+                "reason": "assignee_changed",
+                "task": {
+                    "id": "UX5-ATTRIBUTION",
+                    "status": "backlog",
+                    "owner": "Claude2",
+                    "reviewer": "Claude",
+                    "write_scopes": ["apps/api/src/modules/commissions/"],
+                    "write_scope_version": 1,
+                },
+            }
+            self.assertFalse(watch_events.queue_delivery_event(config, stale_event))
+            self.assertFalse(event_queue_path.exists())
+
+            fresh_event = {
+                **stale_event,
+                "task": {
+                    **stale_event["task"],
+                    "write_scopes": ["apps/api/src/modules/crm/"],
+                    "write_scope_version": 2,
+                },
+            }
+            self.assertTrue(watch_events.queue_delivery_event(config, fresh_event))
+            queued = [json.loads(l) for l in event_queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["metadata"]["task"]["write_scope_version"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

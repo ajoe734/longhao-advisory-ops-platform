@@ -16,12 +16,42 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 @dataclass
 class _LockState:
     lock: threading.RLock
+    owner_pid: int = 0
+    owner_thread_id: int | None = None
     depth: int = 0
     descriptor: int | None = None
 
 
 _PROCESS_LOCKS: dict[str, _LockState] = {}
 _PROCESS_LOCKS_GUARD = threading.Lock()
+_LOCKS_PID: int = os.getpid()
+
+
+def _reset_locks_after_fork() -> None:
+    """Rebuild in-process locks and drop inherited flock descriptors after fork.
+
+    Never call ``fcntl.flock(fd, LOCK_UN)`` on inherited descriptors in the
+    child: on Linux, ``flock`` locks belong to the open file description shared
+    with the parent, so unlocking in the child would release the parent's lock.
+    """
+    global _PROCESS_LOCKS, _PROCESS_LOCKS_GUARD, _LOCKS_PID
+    for state in list(_PROCESS_LOCKS.values()):
+        descriptor = state.descriptor
+        state.descriptor = None
+        state.depth = 0
+        state.owner_thread_id = None
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+    _PROCESS_LOCKS = {}
+    _PROCESS_LOCKS_GUARD = threading.Lock()
+    _LOCKS_PID = os.getpid()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_locks_after_fork)
 
 
 def task_board_lock_path(status_file: Path) -> Path:
@@ -29,11 +59,15 @@ def task_board_lock_path(status_file: Path) -> Path:
 
 
 def _lock_state(path: Path) -> _LockState:
+    global _LOCKS_PID
+    current_pid = os.getpid()
+    if _LOCKS_PID != current_pid:
+        _reset_locks_after_fork()
     key = str(path.resolve())
     with _PROCESS_LOCKS_GUARD:
         state = _PROCESS_LOCKS.get(key)
-        if state is None:
-            state = _LockState(lock=threading.RLock())
+        if state is None or state.owner_pid != current_pid:
+            state = _LockState(lock=threading.RLock(), owner_pid=current_pid)
             _PROCESS_LOCKS[key] = state
         return state
 
@@ -45,18 +79,27 @@ def task_board_transaction(status_file: Path) -> Iterator[None]:
     ``ai-status.json`` is touched by workers, the supervisor, and operator CLI
     commands. Atomic rename prevents torn files, but it does not prevent two
     writers from both reading revision N and then overwriting each other. This
-    lock covers the whole mutation transaction, allows same-thread re-entry
-    without self-deadlocking on Linux ``flock``, and serializes across both
-    threads and processes.
+    lock covers the whole mutation transaction, allows same-PID same-thread
+    re-entry without self-deadlocking on Linux ``flock``, rebuilds locks across
+    ``fork()``, and serializes across threads and processes.
     """
 
     status_file = status_file.resolve()
     lock_path = task_board_lock_path(status_file)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    current_pid = os.getpid()
+    current_tid = threading.get_ident()
     state = _lock_state(lock_path)
     with state.lock:
-        if state.depth == 0:
-            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        is_reentrant = (
+            state.depth > 0
+            and state.owner_pid == current_pid
+            and state.owner_thread_id == current_tid
+            and state.descriptor is not None
+        )
+        if not is_reentrant:
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+            descriptor = os.open(lock_path, open_flags, 0o600)
             try:
                 if fcntl is not None:
                     fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -64,17 +107,23 @@ def task_board_transaction(status_file: Path) -> Iterator[None]:
                 os.close(descriptor)
                 raise
             state.descriptor = descriptor
-        state.depth += 1
+            state.owner_pid = current_pid
+            state.owner_thread_id = current_tid
+            state.depth = 1
+        else:
+            state.depth += 1
         try:
             yield
         finally:
-            state.depth -= 1
-            if state.depth == 0:
-                descriptor = state.descriptor
-                state.descriptor = None
-                if descriptor is not None:
-                    try:
-                        if fcntl is not None:
-                            fcntl.flock(descriptor, fcntl.LOCK_UN)
-                    finally:
-                        os.close(descriptor)
+            if os.getpid() == current_pid:
+                state.depth -= 1
+                if state.depth == 0:
+                    descriptor = state.descriptor
+                    state.descriptor = None
+                    state.owner_thread_id = None
+                    if descriptor is not None:
+                        try:
+                            if fcntl is not None:
+                                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        finally:
+                            os.close(descriptor)

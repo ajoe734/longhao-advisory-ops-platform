@@ -217,6 +217,77 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
 
 
 
+_PRUNED_WORKER_EVIDENCE_LIMIT = 200
+_PRUNED_EVIDENCE_TRIGGERS = (
+    "workspace_root",
+    "worktree_path",
+    "worktree",
+    "workspace",
+    "cwd",
+    "result_path",
+    "log_path",
+    "pid",
+    "command",
+)
+_PRUNED_EVIDENCE_FIELDS = (
+    "mode",
+    "pid",
+    "workspace_root",
+    "worktree_path",
+    "worktree",
+    "workspace",
+    "cwd",
+    "base_branch",
+    "result_path",
+    "log_path",
+    "consumed_result_id",
+    "completed_at",
+    "last_event_at",
+)
+
+
+def _record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: dict[str, Any]) -> None:
+    task_id = str(worker.get("task_id") or "").strip()
+    if not task_id:
+        return
+    if not any(worker.get(key) for key in _PRUNED_EVIDENCE_TRIGGERS):
+        return
+    record: dict[str, Any] = {
+        "run_id": str(worker.get("run_id") or run_id).strip() or run_id,
+        "task_id": task_id,
+        "status": str(worker.get("status") or "").strip().lower(),
+    }
+    for key in _PRUNED_EVIDENCE_FIELDS:
+        value = worker.get(key)
+        if value is not None:
+            record[key] = value
+    command = worker.get("command")
+    if isinstance(command, list):
+        command_dirs = [
+            str(command[index + 1]).strip()
+            for index in range(len(command) - 1)
+            if command[index] == "-C" and str(command[index + 1] or "").strip()
+        ]
+        if command_dirs:
+            record["command_dirs"] = command_dirs
+    maintenance = state.setdefault("maintenance", {})
+    evidence = maintenance.setdefault("pruned_worker_evidence", {})
+    if not isinstance(evidence, dict):
+        evidence = {}
+        maintenance["pruned_worker_evidence"] = evidence
+    evidence[run_id] = record
+    if len(evidence) > _PRUNED_WORKER_EVIDENCE_LIMIT:
+        ordered = sorted(
+            evidence.items(),
+            key=lambda item: str(
+                (item[1] or {}).get("completed_at")
+                or (item[1] or {}).get("last_event_at")
+                or ""
+            ),
+        )
+        maintenance["pruned_worker_evidence"] = dict(ordered[-_PRUNED_WORKER_EVIDENCE_LIMIT:])
+
+
 def prune_worker_records(state: dict[str, Any]) -> None:
     queue_events = state.setdefault("queue", {}).setdefault("events", {})
     workers = state.setdefault("workers", {})
@@ -241,6 +312,8 @@ def prune_worker_records(state: dict[str, Any]) -> None:
             continue
         # Drop terminal workers once the queue event is settled, or the task itself is already terminal.
         if status in TERMINAL_WORKER_STATUSES:
+            if isinstance(worker, dict):
+                _record_pruned_worker_evidence(state, run_id, worker)
             continue
         keep[run_id] = worker
     state["workers"] = keep

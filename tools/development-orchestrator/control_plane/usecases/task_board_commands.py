@@ -20,11 +20,13 @@ from control_plane.usecases.write_scope_transfer import (
     TRANSFER_PAYLOAD_ENV,
     TRANSFER_WRITE_SCOPE_COMMAND,
     append_transfer_audit_log,
+    clear_pending_transfer_audit_sidecar,
     execute_write_scope_transfer,
     guard_task_board_post_mutation,
     guard_task_board_pre_mutation,
     locked_transfer_commit_guards,
     reconcile_pending_transfer_audits,
+    transfer_id_in_audit_log,
     write_pending_transfer_audit_sidecar,
 )
 
@@ -99,8 +101,23 @@ class TaskBoardCommandExecutor:
                     status_file=self.runtime.status_file,
                 )
             else:
-                result = handler(state, args)
-                guard_task_board_post_mutation(state_before, state, command, args)
+                handler_globals = getattr(handler, "__globals__", None)
+                orig_append_log = (
+                    handler_globals.get("append_log")
+                    if isinstance(handler_globals, dict) and callable(handler_globals.get("append_log"))
+                    else None
+                )
+                buffered_logs: list[Any] = []
+                if orig_append_log is not None:
+                    handler_globals["append_log"] = buffered_logs.append
+                try:
+                    result = handler(state, args)
+                    guard_task_board_post_mutation(state_before, state, command, args)
+                finally:
+                    if orig_append_log is not None:
+                        handler_globals["append_log"] = orig_append_log
+                for entry in buffered_logs:
+                    orig_append_log(entry)
             self._record_worker_outcome(state, command, args)
             if transfer_log_entry is not None:
                 self._commit_transfer(state_before, state, transfer_log_entry)
@@ -120,6 +137,8 @@ class TaskBoardCommandExecutor:
     ) -> None:
         source_id = str(transfer_log_entry.get("source_task_id") or "")
         target_id = str(transfer_log_entry.get("target_task_id") or "")
+        transfer_id = str(transfer_log_entry.get("transfer_id") or "")
+        split_observations = transfer_log_entry.pop("_split_observations", None)
         sync_globals = getattr(self.runtime.sync_all, "__globals__", None)
         can_stage = (
             isinstance(sync_globals, dict)
@@ -133,16 +152,33 @@ class TaskBoardCommandExecutor:
                 state_before,
                 state_after=state,
                 transfer_log_entry=transfer_log_entry,
+                split_observations=split_observations,
             ):
+                write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
                 try:
                     self.runtime.sync_all(state)
-                    append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
                 except Exception:
                     try:
                         self.runtime.save_state(state_before)
                     except Exception:
-                        write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
+                        pass
+                    else:
+                        clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
                     raise
+                try:
+                    append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
+                except Exception:
+                    if transfer_id and transfer_id_in_audit_log(self.runtime.status_file, transfer_id):
+                        clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                    else:
+                        try:
+                            self.runtime.save_state(state_before)
+                        except Exception:
+                            pass
+                        else:
+                            clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                    raise
+                clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
             return
 
         staged_states: list[dict[str, Any]] = []
@@ -165,16 +201,34 @@ class TaskBoardCommandExecutor:
             state_before,
             state_after=final_state,
             transfer_log_entry=transfer_log_entry,
+            split_observations=split_observations,
         ):
-            self.runtime.save_state(final_state)
+            # Persist the recovery sidecar BEFORE replacing ai-status.json so an
+            # abrupt os._exit / crash between board commit and audit append can
+            # be reconciled idempotently on the next command.
+            write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
+            try:
+                self.runtime.save_state(final_state)
+            except Exception:
+                clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                raise
             try:
                 append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
             except Exception:
-                try:
-                    self.runtime.save_state(state_before)
-                except Exception:
-                    write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
+                if transfer_id and transfer_id_in_audit_log(self.runtime.status_file, transfer_id):
+                    # Audit entry is already durable on disk (e.g. post-close OSError):
+                    # keep the committed board state consistent with the log.
+                    clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                else:
+                    try:
+                        self.runtime.save_state(state_before)
+                    except Exception:
+                        # Rollback failed; keep the recovery sidecar for reconciliation.
+                        pass
+                    else:
+                        clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
                 raise
+            clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
 
     @staticmethod
     def _guard_worker_command(state: dict[str, Any], command: str, args: list[str]) -> None:
@@ -337,15 +391,30 @@ def run_task_board_command(
         ("approval_queue", "ORCH_APPROVAL_QUEUE_FILE"),
         ("event_queue", "ORCH_EVENT_QUEUE_FILE"),
     ):
-        if env_key in command_env:
-            continue
         raw_path = paths.get(path_key)
+        configured_resolved: Path | None = None
         if raw_path:
             candidate = Path(str(raw_path)).expanduser()
-            resolved = candidate.resolve() if candidate.is_absolute() else (status_root / candidate).resolve()
-            command_env[env_key] = str(resolved)
-        else:
-            command_env[env_key] = None
+            configured_resolved = candidate.resolve() if candidate.is_absolute() else (status_root / candidate).resolve()
+        if env_key in command_env:
+            override_raw = str(command_env.get(env_key) or "").strip()
+            if override_raw and configured_resolved is not None:
+                override_candidate = Path(override_raw).expanduser()
+                override_resolved = (
+                    override_candidate.resolve()
+                    if override_candidate.is_absolute()
+                    else (status_root / override_candidate).resolve()
+                )
+                if override_resolved != configured_resolved:
+                    return TaskBoardCommandResult(
+                        1,
+                        stderr=(
+                            f"Conflicting {env_key} ({override_resolved}) does not match "
+                            f"configured paths.{path_key} ({configured_resolved})"
+                        ),
+                    )
+            continue
+        command_env[env_key] = str(configured_resolved) if configured_resolved is not None else None
     try:
         module = _load_task_board_module(status_root, script)
         with _ENVIRON_LOCK, _temporary_environ(command_env):

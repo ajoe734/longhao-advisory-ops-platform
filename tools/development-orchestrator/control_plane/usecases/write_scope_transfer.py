@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
@@ -281,10 +282,40 @@ def guard_task_board_pre_mutation(
     environ: Mapping[str, str] | None = None,
 ) -> None:
     """Enforce write_scope invariants before executing non-transfer task-board mutations."""
-    if command != "assign":
+    if not args:
         return
     env = os.environ if environ is None else environ
-    if not args:
+    task_id = str(args[0]).strip()
+    tasks = _iter_validated_tasks(state)
+    existing = next(
+        (t for t in tasks if str(t.get("id") or "").strip() == task_id),
+        None,
+    )
+
+    if command in {"reopen", "start", "resume-blocked"}:
+        if existing is not None:
+            prev_status = str(existing.get("status") or "").strip().lower()
+            raw_scopes = existing.get("write_scopes")
+            if prev_status in CLOSED_TASK_STATUSES and raw_scopes:
+                scopes = validate_write_scopes_list(
+                    raw_scopes,
+                    allow_empty=True,
+                    context=f"{task_id}.write_scopes",
+                )
+                conflicts = find_write_scope_conflicts(state, task_id, scopes)
+                if conflicts:
+                    detail = ", ".join(
+                        f"{other_id} ({req} overlaps {held})"
+                        for other_id, req, held in conflicts
+                    )
+                    raise SystemExit(
+                        f"Cannot reactivate {task_id} from {prev_status} via {command}: "
+                        f"write_scopes conflict with open task(s): {detail}. "
+                        f"Transfer or resolve write_scopes first."
+                    )
+        return
+
+    if command != "assign":
         return
     raw_meta = env.get("TASK_METADATA_JSON", "").strip()
     metadata: dict[str, Any] = {}
@@ -297,19 +328,42 @@ def guard_task_board_pre_mutation(
             return
         metadata = parsed
 
+    if "id" in metadata:
+        raise SystemExit(
+            f"Cannot modify task id via TASK_METADATA_JSON for {task_id}; "
+            "renaming tasks would detach leases, history, and single-writer bindings."
+        )
+
     protected_present = sorted(PROTECTED_WRITE_SCOPE_FIELDS.intersection(metadata))
     if protected_present:
         raise SystemExit(
             f"Cannot modify system-managed {', '.join(protected_present)} via assign"
         )
 
-    task_id = str(args[0]).strip()
-    existing = next(
-        (t for t in _iter_validated_tasks(state) if str(t.get("id") or "").strip() == task_id),
-        None,
-    )
     effective_profile = _effective_assign_write_profile(existing, metadata, env)
     effective_profile["id"] = task_id
+
+    if existing is not None and "status" in metadata:
+        prev_status = str(existing.get("status") or "").strip().lower()
+        target_status = str(metadata.get("status") or "").strip().lower()
+        if prev_status in CLOSED_TASK_STATUSES and target_status and target_status not in CLOSED_TASK_STATUSES:
+            raw_eff_scopes = metadata.get("write_scopes", existing.get("write_scopes"))
+            if raw_eff_scopes:
+                eff_scopes = validate_write_scopes_list(
+                    raw_eff_scopes,
+                    allow_empty=True,
+                    context=f"{task_id}.write_scopes",
+                )
+                conflicts = find_write_scope_conflicts(state, task_id, eff_scopes)
+                if conflicts:
+                    detail = ", ".join(
+                        f"{other_id} ({req} overlaps {held})"
+                        for other_id, req, held in conflicts
+                    )
+                    raise SystemExit(
+                        f"Cannot reactivate {task_id} from {prev_status} to {target_status} via assign: "
+                        f"write_scopes conflict with open task(s): {detail}."
+                    )
 
     if "write_scopes" not in metadata:
         if existing is not None:
@@ -323,12 +377,7 @@ def guard_task_board_pre_mutation(
                 if existing_raw is not None
                 else []
             )
-            if existing_scopes and (
-                "mutates_canonical" in metadata
-                or "task_class" in metadata
-                or env.get("TASK_MUTATES_CANONICAL") is not None
-                or str(env.get("TASK_CLASS") or "").strip()
-            ):
+            if existing_scopes:
                 _assert_task_can_hold_write_scopes(effective_profile, context="assign")
         return
 
@@ -379,6 +428,8 @@ def guard_task_board_pre_mutation(
         allow_empty=True,
         context=f"{task_id}.write_scopes",
     )
+    if candidate_scopes:
+        _assert_task_can_hold_write_scopes(effective_profile, context="assign")
     if candidate_scopes == existing_scopes:
         return
 
@@ -403,8 +454,6 @@ def guard_task_board_pre_mutation(
             f"Cannot remove or shrink write_scopes ({', '.join(removed)}) on {task_id} via assign; "
             f"use {TRANSFER_WRITE_SCOPE_COMMAND} instead."
         )
-    if candidate_scopes:
-        _assert_task_can_hold_write_scopes(effective_profile, context="assign")
     conflicts = find_write_scope_conflicts(state, task_id, candidate_scopes)
     if conflicts:
         detail = ", ".join(
@@ -415,11 +464,18 @@ def guard_task_board_pre_mutation(
             f"Write scope conflict for {task_id}: {detail}. "
             f"Use {TRANSFER_WRITE_SCOPE_COMMAND} to transfer declared write_scopes atomically."
         )
+    all_tasks_by_id = {
+        str(t.get("id") or "").strip(): t
+        for t in tasks
+        if str(t.get("id") or "").strip()
+    }
     _guard_runtime_and_approvals(
         status_file,
         (task_id, task_id),
         {task_id: existing},
         env,
+        all_tasks_by_id=all_tasks_by_id,
+        protected_scopes=candidate_scopes,
     )
 
 
@@ -457,7 +513,24 @@ def guard_task_board_post_mutation(
         for t in _iter_validated_tasks(state_before)
         if str(t.get("id") or "").strip()
     }
-    for after in _iter_validated_tasks(state_after):
+    after_tasks = _iter_validated_tasks(state_after)
+    after_by_id = {
+        str(t.get("id") or "").strip(): t
+        for t in after_tasks
+        if str(t.get("id") or "").strip()
+    }
+    archived_ids = {
+        str(x).strip()
+        for x in (state_after.get("archived_task_ids") or [])
+        if str(x).strip()
+    }
+    missing_ids = sorted((set(before_by_id) - set(after_by_id)) - archived_ids)
+    if missing_ids:
+        raise SystemExit(
+            f"Cannot rename or drop existing task ID(s) ({', '.join(missing_ids)}) via {command}"
+        )
+
+    for after in after_tasks:
         tid = str(after.get("id") or "").strip()
         if not tid:
             continue
@@ -514,35 +587,58 @@ def _resolve_runtime_guard_paths(
     env: Mapping[str, str],
 ) -> tuple[Path, Path, Path]:
     root = status_file.resolve().parent
-    cfg_paths: dict[str, Any] = {}
-    config_candidates = (
-        _REPO_DEFAULT_CONFIG,
+    default_cfg_paths: dict[str, Any] = {}
+    root_cfg_paths: dict[str, Any] = {}
+    try:
+        if _REPO_DEFAULT_CONFIG.exists():
+            data = json.loads(_REPO_DEFAULT_CONFIG.read_text(encoding="utf-8"))
+            section = data.get("paths") if isinstance(data, dict) else None
+            if isinstance(section, dict):
+                default_cfg_paths.update(section)
+    except (OSError, ValueError):
+        pass
+    for path in (
         root / ".orchestrator" / "config.json",
         root / ".orchestrator" / "config.local.json",
-    )
-    for path in config_candidates:
+    ):
         try:
             if path.exists():
                 data = json.loads(path.read_text(encoding="utf-8"))
                 section = data.get("paths") if isinstance(data, dict) else None
                 if isinstance(section, dict):
-                    cfg_paths.update(section)
+                    root_cfg_paths.update(section)
         except (OSError, ValueError):
             continue
 
+    def _norm(raw: str) -> Path:
+        candidate = Path(raw).expanduser()
+        return (candidate if candidate.is_absolute() else root / candidate).resolve()
+
     def resolve_path(env_key: str, cfg_key: str, default_name: str) -> Path:
+        raw_root_cfg = root_cfg_paths.get(cfg_key)
+        authoritative_path = (
+            _norm(raw_root_cfg.strip())
+            if isinstance(raw_root_cfg, str) and raw_root_cfg.strip()
+            else None
+        )
         if env_key in env:
             raw = str(env.get(env_key) or "").strip()
             if not raw:
                 raise SystemExit(
                     f"Cannot verify runtime guard: {env_key} is explicitly empty"
                 )
-            candidate = Path(raw).expanduser()
-            return (candidate if candidate.is_absolute() else root / candidate).resolve()
-        raw = cfg_paths.get(cfg_key)
-        if isinstance(raw, str) and raw.strip():
-            candidate = Path(raw.strip()).expanduser()
-            return (candidate if candidate.is_absolute() else root / candidate).resolve()
+            env_path = _norm(raw)
+            if authoritative_path is not None and env_path != authoritative_path:
+                raise SystemExit(
+                    f"Cannot verify runtime guard: {env_key} ({env_path}) conflicts with authoritative "
+                    f"paths.{cfg_key} ({authoritative_path})"
+                )
+            return env_path
+        if authoritative_path is not None:
+            return authoritative_path
+        raw_default = default_cfg_paths.get(cfg_key)
+        if isinstance(raw_default, str) and raw_default.strip():
+            return _norm(raw_default.strip())
         return (root / ".orchestrator" / default_name).resolve()
 
     return (
@@ -558,6 +654,12 @@ def _worker_workspace_paths(worker: Mapping[str, Any]) -> list[Path]:
         raw = str(worker.get(key) or "").strip()
         if raw:
             raw_candidates.append(raw)
+    command_dirs = worker.get("command_dirs")
+    if isinstance(command_dirs, list):
+        for entry in command_dirs:
+            raw = str(entry or "").strip()
+            if raw:
+                raw_candidates.append(raw)
     command = worker.get("command")
     if isinstance(command, list):
         for index, token in enumerate(command[:-1]):
@@ -651,6 +753,86 @@ def _verify_merge_sha_in_git(
         )
 
 
+def _verify_task_merged_candidate_attribution(
+    task: Mapping[str, Any],
+    repo_root: Path,
+    *,
+    require_git_if_repo: bool = True,
+) -> None:
+    tid = str(task.get("id") or "<unknown>").strip()
+    tstatus = str(task.get("status") or "").strip().lower()
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    merge_sha = str(task.get("merge_sha") or "").strip()
+    review_handoff = task.get("candidate_review_handoff")
+
+    if merge_sha and merge_sha != "not_applicable" and not _is_valid_full_sha(merge_sha):
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} has invalid merge_sha {merge_sha!r}"
+        )
+
+    needs_attribution = (
+        (tstatus == "acceptance" and task.get("mutates_canonical") is not False)
+        or (bool(candidate_sha) and candidate_sha != "not_applicable")
+        or (bool(merge_sha) and merge_sha != "not_applicable")
+        or (isinstance(review_handoff, dict) and bool(review_handoff))
+    )
+    if not needs_attribution:
+        return
+
+    if not _is_valid_full_sha(candidate_sha):
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} requires valid 40-hex candidate_sha for merged attribution (got {candidate_sha!r})"
+        )
+    if not _is_valid_full_sha(merge_sha):
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} has unmerged candidate deliverable {candidate_sha}"
+        )
+    generation = str(task.get("candidate_generation") or "").strip()
+    if not generation:
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} is missing candidate_generation for merged attribution"
+        )
+    owner = str(task.get("owner") or "").strip()
+    reviewer = str(task.get("reviewer") or "").strip()
+    if not owner or not reviewer or owner == reviewer:
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} requires distinct owner and reviewer for merged attribution"
+        )
+    if str(task.get("reviewed_sha") or "").strip() != candidate_sha:
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} reviewed_sha does not match candidate_sha {candidate_sha}"
+        )
+    if str(task.get("ci_sha") or "").strip() != candidate_sha:
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} ci_sha does not match candidate_sha {candidate_sha}"
+        )
+    if str(task.get("ci_status") or "").strip().lower() != "success":
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} ci_status must be 'success' for merged attribution (got {task.get('ci_status')!r})"
+        )
+    if isinstance(review_handoff, dict) and review_handoff:
+        handoff_sha = str(review_handoff.get("candidate_sha") or "").strip()
+        if handoff_sha and handoff_sha != candidate_sha:
+            raise SystemExit(
+                f"Cannot transfer write_scope: {tid} candidate_review_handoff.candidate_sha mismatch"
+            )
+        handoff_gen = str(review_handoff.get("candidate_generation") or "").strip()
+        if handoff_gen and handoff_gen != generation:
+            raise SystemExit(
+                f"Cannot transfer write_scope: {tid} candidate_review_handoff.candidate_generation mismatch"
+            )
+    evidence = task.get("acceptance_evidence")
+    if isinstance(evidence, dict):
+        for ev_key in ("dev_deploy_sha", "operational_acceptance_sha"):
+            if ev_key in evidence and str(evidence.get(ev_key) or "").strip() != merge_sha:
+                raise SystemExit(
+                    f"Cannot transfer write_scope: {tid} acceptance_evidence.{ev_key} does not match merge_sha {merge_sha}"
+                )
+    if require_git_if_repo and (repo_root / ".git").exists():
+        base_ref = _resolve_base_ref(repo_root, None, tid)
+        _verify_merge_sha_in_git(repo_root, merge_sha, base_ref, tid)
+
+
 def _check_worker_worktree_clean(
     worktree_path: Path,
     task_id: str,
@@ -711,6 +893,7 @@ def _check_worker_worktree_clean(
     if ahead > 0:
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if merge_sha and merge_sha != "not_applicable" and _is_valid_full_sha(candidate_sha):
+            _verify_task_merged_candidate_attribution(task, worktree_path, require_git_if_repo=False)
             _verify_merge_sha_in_git(worktree_path, merge_sha, base_ref, task_id)
             try:
                 head_proc = subprocess.run(
@@ -756,17 +939,26 @@ def _check_worker_deliverable_consumed(
                 raise SystemExit(
                     f"Cannot transfer write_scope: {task_id} has unreadable or malformed worker deliverable at {raw_result_path}"
                 )
+        elif not (worker.get("mode") == "antigravity" and raw_log_path and Path(raw_log_path).exists()):
+            raise SystemExit(
+                f"Cannot transfer write_scope: {task_id} worker {effective_run_id or '<unknown>'} "
+                f"deliverable file is missing at {raw_result_path}"
+            )
     if reported is None and worker.get("mode") == "antigravity" and raw_log_path:
         log_path = Path(raw_log_path)
-        if log_path.exists():
-            try:
-                with log_path.open("rb") as handle:
-                    handle.read(1)
-            except OSError as exc:
-                raise SystemExit(
-                    f"Cannot transfer write_scope: {task_id} has unreadable worker log at {raw_log_path}: {exc}"
-                ) from exc
-            reported = worker_reported_outcome({**worker_dict, "result_path": None})
+        if not log_path.exists():
+            raise SystemExit(
+                f"Cannot transfer write_scope: {task_id} worker {effective_run_id or '<unknown>'} "
+                f"log file is missing at {raw_log_path}"
+            )
+        try:
+            with log_path.open("rb") as handle:
+                handle.read(1)
+        except OSError as exc:
+            raise SystemExit(
+                f"Cannot transfer write_scope: {task_id} has unreadable worker log at {raw_log_path}: {exc}"
+            ) from exc
+        reported = worker_reported_outcome({**worker_dict, "result_path": None})
 
     if reported is not None:
         if not effective_run_id:
@@ -788,7 +980,7 @@ def _pending_handoff_key_matches(entry: Any, task_ids: AbstractSet[str]) -> bool
             return True
         body = text[len("handoff:"):] if text.startswith("handoff:") else text
         if "|" in body:
-            parts = body.split("|")
+            parts = body.split("|", 4)
             if len(parts) != 5 or not parts[0].strip():
                 return True  # Malformed watch_events.handoff_key -> fail closed
             return parts[0].strip() in task_ids
@@ -803,11 +995,244 @@ def _pending_handoff_key_matches(entry: Any, task_ids: AbstractSet[str]) -> bool
     return True  # Unknown entry shape -> fail closed
 
 
+def _effective_worker_write_scopes(
+    worker: Mapping[str, Any],
+    board_task: Mapping[str, Any] | None,
+    *,
+    run_id: str,
+) -> list[str]:
+    scopes: list[str] = []
+    snapshot = worker.get("request_snapshot")
+    if isinstance(snapshot, Mapping):
+        metadata = snapshot.get("metadata")
+        if isinstance(metadata, Mapping):
+            snap_task = metadata.get("task")
+            if isinstance(snap_task, Mapping) and snap_task.get("write_scopes") is not None:
+                scopes.extend(
+                    validate_write_scopes_list(
+                        snap_task.get("write_scopes"),
+                        allow_empty=True,
+                        context=f"worker[{run_id}].request_snapshot.write_scopes",
+                    )
+                )
+    if isinstance(board_task, Mapping) and board_task.get("write_scopes") is not None:
+        tid = str(board_task.get("id") or worker.get("task_id") or "<unknown>").strip()
+        scopes.extend(
+            validate_write_scopes_list(
+                board_task.get("write_scopes"),
+                allow_empty=True,
+                context=f"{tid}.write_scopes",
+            )
+        )
+    return list(dict.fromkeys(scopes))
+
+
+def _task_branch_matches(branch: str, task_id: str, explicit_branches: AbstractSet[str]) -> bool:
+    if not branch or branch in {"dev", "main", "master"}:
+        return False
+    if branch in explicit_branches:
+        return True
+    slug = task_id.lower()
+    return branch.lower() == slug or branch.lower().endswith(f"/{slug}")
+
+
+def _guard_task_git_workspaces_and_branches(
+    repo_root: Path,
+    task_ids: tuple[str, str],
+    tasks_by_id: Mapping[str, Mapping[str, Any]],
+    active_roots: AbstractSet[str],
+) -> None:
+    if not (repo_root / ".git").exists():
+        return
+    try:
+        wt_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Cannot enumerate registered git worktrees at {repo_root}: {exc}") from exc
+    if wt_proc.returncode != 0:
+        raise SystemExit(
+            f"Cannot enumerate registered git worktrees at {repo_root}: {(wt_proc.stderr or wt_proc.stdout).strip()}"
+        )
+
+    registered_wts: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in wt_proc.stdout.splitlines():
+        if not line.strip():
+            if current:
+                registered_wts.append(current)
+                current = {}
+            continue
+        if line.startswith("worktree "):
+            current["worktree"] = line[len("worktree "):].strip()
+        elif line.startswith("branch "):
+            ref = line[len("branch "):].strip()
+            if ref.startswith("refs/heads/"):
+                current["branch"] = ref[len("refs/heads/"):]
+            else:
+                current["branch"] = ref
+    if current:
+        registered_wts.append(current)
+
+    try:
+        br_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Cannot enumerate local git branches at {repo_root}: {exc}") from exc
+    if br_proc.returncode != 0:
+        raise SystemExit(
+            f"Cannot enumerate local git branches at {repo_root}: {(br_proc.stderr or br_proc.stdout).strip()}"
+        )
+    local_branches = [line.strip() for line in br_proc.stdout.splitlines() if line.strip()]
+
+    repo_resolved = repo_root.resolve()
+    for tid in dict.fromkeys(task_ids):
+        task = tasks_by_id[tid]
+        slug = tid.lower()
+        explicit_branches: set[str] = set()
+        for key in ("execution_branch", "candidate_branch"):
+            raw = str(task.get(key) or "").strip()
+            if raw and raw not in {"not_applicable", "dev", "main", "master"}:
+                explicit_branches.add(raw)
+        wt_name_re = re.compile(rf"^(?:[a-z0-9._-]+-)?{re.escape(slug)}(?:-\d+)?$")
+
+        for wt in registered_wts:
+            wt_raw = wt.get("worktree", "")
+            if not wt_raw:
+                continue
+            wt_path = Path(wt_raw).expanduser()
+            wt_resolved = wt_path.resolve()
+            if wt_resolved == repo_resolved:
+                continue
+            wt_branch = wt.get("branch", "")
+            name_matches = bool(wt_name_re.fullmatch(wt_path.name.lower()))
+            if not (_task_branch_matches(wt_branch, tid, explicit_branches) or name_matches):
+                continue
+            if str(wt_resolved) in active_roots:
+                raise SystemExit(
+                    f"Cannot transfer write_scope: registered worktree {wt_path} for {tid} is still held by an active worker"
+                )
+            if not wt_path.exists():
+                _verify_task_merged_candidate_attribution(task, repo_root, require_git_if_repo=True)
+                continue
+            _check_worker_worktree_clean(wt_path, tid, task, worker=None)
+
+        for branch in local_branches:
+            if not _task_branch_matches(branch, tid, explicit_branches):
+                continue
+            base_ref = _resolve_base_ref(repo_root, None, tid)
+            try:
+                rev_list = subprocess.run(
+                    ["git", "-C", str(repo_root), "rev-list", "--count", f"{base_ref}..refs/heads/{branch}"],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise SystemExit(
+                    f"Cannot verify branch {branch} for {tid} at {repo_root}: {exc}"
+                ) from exc
+            if rev_list.returncode != 0:
+                raise SystemExit(
+                    f"Cannot verify branch {branch} for {tid} at {repo_root}: {(rev_list.stderr or rev_list.stdout).strip()}"
+                )
+            try:
+                ahead = int(rev_list.stdout.strip())
+            except ValueError as exc:
+                raise SystemExit(
+                    f"Cannot parse commit count on branch {branch} for {tid}: {rev_list.stdout!r}"
+                ) from exc
+            if ahead > 0:
+                try:
+                    tip_proc = subprocess.run(
+                        ["git", "-C", str(repo_root), "rev-parse", f"refs/heads/{branch}"],
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                        timeout=15,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise SystemExit(
+                        f"Cannot inspect tip of branch {branch} for {tid}: {exc}"
+                    ) from exc
+                candidate_sha = str(task.get("candidate_sha") or "").strip()
+                if tip_proc.returncode == 0 and _is_valid_full_sha(candidate_sha) and tip_proc.stdout.strip() == candidate_sha:
+                    _verify_task_merged_candidate_attribution(task, repo_root, require_git_if_repo=True)
+                    continue
+                raise SystemExit(
+                    f"Unmerged local commits ({ahead}) exist on branch {branch} for {tid}"
+                )
+
+
+def _check_worker_evidence_entry(
+    run_id: str,
+    worker: Mapping[str, Any],
+    wtid: str,
+    task: Mapping[str, Any],
+    repo_root: Path,
+    active_roots: AbstractSet[str],
+    *,
+    require_terminal: bool,
+) -> None:
+    if require_terminal:
+        wstatus = str(worker.get("status") or "").strip().lower()
+        if is_active_worker(worker) or wstatus not in TERMINAL_WORKER_STATUSES:
+            raise SystemExit(
+                f"Cannot transfer write_scope: {wtid} has active or unknown worker lease {run_id} (status={wstatus!r})"
+            )
+    raw_pid = worker.get("pid")
+    if raw_pid is not None:
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(
+                f"Cannot verify worker PID for {wtid} lease {run_id}: {raw_pid!r}"
+            ) from exc
+        if _pid_is_alive(pid):
+            raise SystemExit(
+                f"Cannot transfer write_scope: {wtid} worker {run_id} PID {pid} is still alive"
+            )
+    _check_worker_deliverable_consumed(run_id, worker, wtid)
+    for wt_path in _worker_workspace_paths(worker):
+        resolved_wt = str(wt_path.expanduser().resolve())
+        if resolved_wt in active_roots:
+            raise SystemExit(
+                f"Cannot transfer write_scope: workspace {wt_path} for {wtid} is still held by an active worker"
+            )
+        if not wt_path.exists():
+            merge_sha = str(task.get("merge_sha") or "").strip()
+            if (
+                merge_sha
+                and merge_sha != "not_applicable"
+                and _is_valid_full_sha(merge_sha)
+                and (repo_root / ".git").exists()
+            ):
+                _verify_task_merged_candidate_attribution(task, repo_root, require_git_if_repo=True)
+                continue
+            raise SystemExit(
+                f"Cannot verify disappeared worktree {wt_path} for {wtid}"
+            )
+        _check_worker_worktree_clean(wt_path, wtid, task, worker=worker)
+
+
 def _guard_runtime_and_approvals(
     status_file: Path,
     task_ids: tuple[str, str],
     tasks_by_id: Mapping[str, Mapping[str, Any]],
     env: Mapping[str, str],
+    *,
+    all_tasks_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    protected_scopes: Sequence[str] | None = None,
 ) -> None:
     id_set = set(task_ids)
     state_file, approval_file, event_queue_file = _resolve_runtime_guard_paths(status_file, env)
@@ -834,6 +1259,8 @@ def _guard_runtime_and_approvals(
 
     active_roots = active_worker_workspace_roots(runtime_state)
     repo_root = status_file.resolve().parent
+    lookup_tasks = all_tasks_by_id if all_tasks_by_id is not None else tasks_by_id
+    norm_protected = [normalize_write_scope(s) for s in (protected_scopes or ())]
 
     for run_id, worker in workers.items():
         if not isinstance(worker, dict):
@@ -841,48 +1268,70 @@ def _guard_runtime_and_approvals(
                 f"Cannot verify worker lease {run_id!r} before write_scope transfer: malformed record"
             )
         wtid = str(worker.get("task_id") or "").strip()
-        if wtid not in id_set:
-            continue
-        wstatus = str(worker.get("status") or "").strip().lower()
-        if is_active_worker(worker) or wstatus not in TERMINAL_WORKER_STATUSES:
-            raise SystemExit(
-                f"Cannot transfer write_scope: {wtid} has active or unknown worker lease {run_id} (status={wstatus!r})"
+        if wtid in id_set:
+            _check_worker_evidence_entry(
+                run_id,
+                worker,
+                wtid,
+                tasks_by_id[wtid],
+                repo_root,
+                active_roots,
+                require_terminal=True,
             )
+            continue
+
+        # Third-party worker (even when its board card is already `done`/`superseded`):
+        # reject if an active/unknown/alive worker holds overlapping effective write_scopes.
+        wstatus = str(worker.get("status") or "").strip().lower()
+        pid_alive = False
         raw_pid = worker.get("pid")
         if raw_pid is not None:
             try:
-                pid = int(raw_pid)
+                pid_alive = _pid_is_alive(int(raw_pid))
             except (TypeError, ValueError) as exc:
                 raise SystemExit(
-                    f"Cannot verify worker PID for {wtid} lease {run_id}: {raw_pid!r}"
+                    f"Cannot verify worker PID for {wtid or '<unknown>'} lease {run_id}: {raw_pid!r}"
                 ) from exc
-            if _pid_is_alive(pid):
+        if (is_active_worker(worker) or wstatus not in TERMINAL_WORKER_STATUSES or pid_alive) and norm_protected:
+            eff_scopes = _effective_worker_write_scopes(
+                worker,
+                lookup_tasks.get(wtid),
+                run_id=run_id,
+            )
+            for eff_scope in eff_scopes:
+                for prot_scope in norm_protected:
+                    if scopes_overlap(eff_scope, prot_scope):
+                        raise SystemExit(
+                            f"Cannot transfer write_scope: active worker lease {run_id} for {wtid or '<unknown>'} "
+                            f"(status={wstatus!r}) holds overlapping scope {eff_scope!r} vs {prot_scope!r}"
+                        )
+
+    maintenance = runtime_state.get("maintenance")
+    if isinstance(maintenance, dict) and "pruned_worker_evidence" in maintenance:
+        pruned = maintenance.get("pruned_worker_evidence")
+        if not isinstance(pruned, dict):
+            raise SystemExit(
+                "Cannot verify pruned worker evidence before write_scope transfer: must be an object"
+            )
+        for run_id, worker in pruned.items():
+            if not isinstance(worker, dict):
                 raise SystemExit(
-                    f"Cannot transfer write_scope: {wtid} worker {run_id} PID {pid} is still alive"
+                    f"Cannot verify pruned worker evidence {run_id!r}: malformed record"
                 )
-        _check_worker_deliverable_consumed(run_id, worker, wtid)
-        for wt_path in _worker_workspace_paths(worker):
-            resolved_wt = str(wt_path.expanduser().resolve())
-            if resolved_wt in active_roots:
-                raise SystemExit(
-                    f"Cannot transfer write_scope: workspace {wt_path} for {wtid} is still held by an active worker"
-                )
-            if not wt_path.exists():
-                task = tasks_by_id[wtid]
-                merge_sha = str(task.get("merge_sha") or "").strip()
-                if (
-                    merge_sha
-                    and merge_sha != "not_applicable"
-                    and _is_valid_full_sha(merge_sha)
-                    and (repo_root / ".git").exists()
-                ):
-                    base_ref = _resolve_base_ref(repo_root, worker, wtid)
-                    _verify_merge_sha_in_git(repo_root, merge_sha, base_ref, wtid)
-                    continue
-                raise SystemExit(
-                    f"Cannot verify disappeared worktree {wt_path} for {wtid}"
-                )
-            _check_worker_worktree_clean(wt_path, wtid, tasks_by_id[wtid], worker=worker)
+            wtid = str(worker.get("task_id") or "").strip()
+            if wtid not in id_set:
+                continue
+            _check_worker_evidence_entry(
+                run_id,
+                worker,
+                wtid,
+                tasks_by_id[wtid],
+                repo_root,
+                active_roots,
+                require_terminal=False,
+            )
+
+    _guard_task_git_workspaces_and_branches(repo_root, task_ids, tasks_by_id, active_roots)
 
     pending_handoff_keys = runtime_state.get("pending_handoff_keys")
     if pending_handoff_keys is not None:
@@ -1048,7 +1497,7 @@ def verify_transfer_single_writer_postconditions(
         )
 
     _assert_task_can_hold_write_scopes(target, context=f"transfer commit target {target_id}")
-    validate_write_scopes_list(
+    source_scopes = validate_write_scopes_list(
         source.get("write_scopes"),
         allow_empty=False,
         context=f"{source_id}.write_scopes",
@@ -1070,10 +1519,18 @@ def verify_transfer_single_writer_postconditions(
                 f"Transfer post-condition failed: target {target_id} does not cover {req_scope!r}"
             )
 
+    for s_scope in source_scopes:
+        for t_scope in target_scopes:
+            if scopes_overlap(s_scope, t_scope):
+                raise SystemExit(
+                    f"Transfer post-condition failed: final authorization overlap between "
+                    f"{source_id} ({s_scope!r}) and {target_id} ({t_scope!r})"
+                )
+
     target_conflicts = find_write_scope_conflicts(
         state_after,
         target_id,
-        norm_transferred,
+        target_scopes,
         exclude_task_ids={target_id},
     )
     if target_conflicts:
@@ -1085,34 +1542,31 @@ def verify_transfer_single_writer_postconditions(
             f"Transfer post-condition failed: single-writer violation for {target_id}: {detail}"
         )
 
-    all_remaining: list[str] = []
+    source_conflicts = find_write_scope_conflicts(
+        state_after,
+        source_id,
+        source_scopes,
+        exclude_task_ids={source_id},
+    )
+    if source_conflicts:
+        detail = ", ".join(
+            f"{other_id} ({req} overlaps {held})"
+            for other_id, req, held in source_conflicts
+        )
+        raise SystemExit(
+            f"Transfer post-condition failed: single-writer violation for {source_id}: {detail}"
+        )
+
     if remaining_scopes_map:
         for dir_key, rem_values in remaining_scopes_map.items():
             if not isinstance(rem_values, Sequence) or isinstance(rem_values, (str, bytes)):
                 raise SystemExit(
                     f"Transfer post-condition failed: invalid remaining_scopes[{dir_key!r}]"
                 )
-            all_remaining.extend(
-                validate_write_scopes_list(
-                    list(rem_values),
-                    allow_empty=False,
-                    context=f"remaining_scopes[{dir_key}]",
-                )
-            )
-    if all_remaining:
-        source_conflicts = find_write_scope_conflicts(
-            state_after,
-            source_id,
-            all_remaining,
-            exclude_task_ids={source_id},
-        )
-        if source_conflicts:
-            detail = ", ".join(
-                f"{other_id} ({req} overlaps {held})"
-                for other_id, req, held in source_conflicts
-            )
-            raise SystemExit(
-                f"Transfer post-condition failed: remaining_scopes single-writer violation for {source_id}: {detail}"
+            validate_write_scopes_list(
+                list(rem_values),
+                allow_empty=False,
+                context=f"remaining_scopes[{dir_key}]",
             )
 
 
@@ -1126,52 +1580,83 @@ def locked_transfer_commit_guards(
     *,
     state_after: Mapping[str, Any] | None = None,
     transfer_log_entry: Mapping[str, Any] | None = None,
+    split_observations: Mapping[str, Sequence[str]] | None = None,
 ) -> Iterator[None]:
     """Acquire approval/event-queue locks and re-verify live runtime state before committing."""
     env = os.environ if environ is None else environ
     _state_file, approval_file, event_queue_file = _resolve_runtime_guard_paths(status_file, env)
-    tasks_by_id = {
+    all_tasks = {
         str(t.get("id") or "").strip(): t
         for t in _iter_validated_tasks(state)
-        if str(t.get("id") or "").strip() in {source_id, target_id}
+        if str(t.get("id") or "").strip()
     }
-    source = tasks_by_id.get(source_id)
-    target = tasks_by_id.get(target_id)
+    if state_after is not None:
+        for t in _iter_validated_tasks(state_after):
+            tid = str(t.get("id") or "").strip()
+            if tid and tid not in all_tasks:
+                all_tasks[tid] = t
+    source = all_tasks.get(source_id)
+    target = all_tasks.get(target_id)
     if source is None or target is None:
         raise SystemExit(f"Cannot verify transfer commit guards: missing {source_id} or {target_id}")
+
+    raw_transferred = (
+        transfer_log_entry.get("scopes")
+        if isinstance(transfer_log_entry, Mapping)
+        else None
+    )
+    if raw_transferred is None and state_after is not None:
+        after_target = next(
+            (
+                t
+                for t in _iter_validated_tasks(state_after)
+                if str(t.get("id") or "").strip() == target_id
+            ),
+            None,
+        )
+        raw_transferred = after_target.get("write_scopes") if after_target is not None else []
+    raw_remaining = (
+        transfer_log_entry.get("remaining_scopes")
+        if isinstance(transfer_log_entry, Mapping)
+        else None
+    )
+    if raw_remaining is not None and not isinstance(raw_remaining, Mapping):
+        raise SystemExit(
+            "Transfer post-condition failed: remaining_scopes must be a mapping"
+        )
+
+    protected_scopes: list[str] = []
+    if isinstance(raw_transferred, Sequence) and not isinstance(raw_transferred, (str, bytes)):
+        protected_scopes.extend(validate_write_scopes_list(list(raw_transferred), allow_empty=True, context="transferred_scopes"))
+    if isinstance(raw_remaining, Mapping):
+        for dir_key, rem_values in raw_remaining.items():
+            if isinstance(rem_values, Sequence) and not isinstance(rem_values, (str, bytes)):
+                protected_scopes.extend(
+                    validate_write_scopes_list(list(rem_values), allow_empty=True, context=f"remaining_scopes[{dir_key}]")
+                )
+    if state_after is not None:
+        for tid in (source_id, target_id):
+            after_task = next(
+                (t for t in _iter_validated_tasks(state_after) if str(t.get("id") or "").strip() == tid),
+                None,
+            )
+            if after_task is not None and after_task.get("write_scopes") is not None:
+                protected_scopes.extend(
+                    validate_write_scopes_list(after_task.get("write_scopes"), allow_empty=True, context=f"{tid}.write_scopes")
+                )
+
+    repo_root = status_file.resolve().parent
     with ApprovalRepository(approval_file).lock(), hold_jsonl_lock(event_queue_file):
-        _guard_board_handoffs_and_deliverables(state, source, target)
+        _guard_board_handoffs_and_deliverables(state, source, target, repo_root=repo_root)
         _guard_runtime_and_approvals(
             status_file,
             (source_id, target_id),
             {source_id: source, target_id: target},
             env,
+            all_tasks_by_id=all_tasks,
+            protected_scopes=list(dict.fromkeys(protected_scopes)),
         )
         if state_after is not None:
-            raw_transferred = (
-                transfer_log_entry.get("scopes")
-                if isinstance(transfer_log_entry, Mapping)
-                else None
-            )
-            if raw_transferred is None:
-                after_target = next(
-                    (
-                        t
-                        for t in _iter_validated_tasks(state_after)
-                        if str(t.get("id") or "").strip() == target_id
-                    ),
-                    None,
-                )
-                raw_transferred = after_target.get("write_scopes") if after_target is not None else []
-            raw_remaining = (
-                transfer_log_entry.get("remaining_scopes")
-                if isinstance(transfer_log_entry, Mapping)
-                else None
-            )
-            if raw_remaining is not None and not isinstance(raw_remaining, Mapping):
-                raise SystemExit(
-                    "Transfer post-condition failed: remaining_scopes must be a mapping"
-                )
             verify_transfer_single_writer_postconditions(
                 state_after,
                 source_id,
@@ -1179,6 +1664,30 @@ def locked_transfer_commit_guards(
                 raw_transferred,
                 raw_remaining,
             )
+        if raw_remaining:
+            norm_transferred = validate_write_scopes_list(
+                list(raw_transferred or ()),
+                allow_empty=False,
+                context="transferred_scopes",
+            )
+            for dir_key, rem_values in raw_remaining.items():
+                norm_dir = normalize_write_scope(dir_key)
+                rem_list = validate_write_scopes_list(
+                    list(rem_values),
+                    allow_empty=False,
+                    context=f"remaining_scopes[{norm_dir}]",
+                )
+                transferred_in_dir = [t for t in norm_transferred if scopes_overlap(norm_dir, t)]
+                observed_now = _verify_lossless_directory_split(repo_root, norm_dir, transferred_in_dir, rem_list)
+                if split_observations is not None and norm_dir in split_observations:
+                    expected_set = frozenset(split_observations[norm_dir])
+                    if observed_now != expected_set:
+                        added = sorted(observed_now - expected_set)
+                        removed = sorted(expected_set - observed_now)
+                        raise SystemExit(
+                            f"Directory split {norm_dir!r} changed before commit "
+                            f"(added={added[:5]}, removed={removed[:5]}); retry transfer."
+                        )
         yield
 
 
@@ -1186,6 +1695,8 @@ def _guard_board_handoffs_and_deliverables(
     state: Mapping[str, Any],
     source: Mapping[str, Any],
     target: Mapping[str, Any],
+    *,
+    repo_root: Path | None = None,
 ) -> None:
     source_id = str(source["id"])
     target_id = str(target["id"])
@@ -1217,7 +1728,6 @@ def _guard_board_handoffs_and_deliverables(
 
     for task in (source, target):
         tid = str(task["id"])
-        tstatus = str(task.get("status") or "").strip().lower()
         for field in PENDING_TASK_APPROVAL_FIELDS:
             if task.get(field):
                 raise SystemExit(
@@ -1229,26 +1739,15 @@ def _guard_board_handoffs_and_deliverables(
                 raise SystemExit(
                     f"Cannot transfer write_scope: {tid} has an unresolved acceptance_review_request"
                 )
-        candidate_sha = str(task.get("candidate_sha") or "").strip()
-        merge_sha = str(task.get("merge_sha") or "").strip()
-        if merge_sha and merge_sha != "not_applicable" and not _is_valid_full_sha(merge_sha):
-            raise SystemExit(
-                f"Cannot transfer write_scope: {tid} has invalid merge_sha {merge_sha!r}"
-            )
-        has_merge = bool(merge_sha and merge_sha != "not_applicable" and _is_valid_full_sha(merge_sha))
-        if candidate_sha and candidate_sha != "not_applicable" and not has_merge:
-            raise SystemExit(
-                f"Cannot transfer write_scope: {tid} has unmerged candidate deliverable {candidate_sha}"
-            )
-        review_handoff = task.get("candidate_review_handoff")
-        if isinstance(review_handoff, dict) and review_handoff and not has_merge:
-            raise SystemExit(
-                f"Cannot transfer write_scope: {tid} has unmerged candidate_review_handoff"
-            )
-        if tstatus == "acceptance" and task.get("mutates_canonical") is not False and not has_merge:
-            raise SystemExit(
-                f"Cannot transfer write_scope: {tid} is in acceptance without recorded merge_sha"
-            )
+        _verify_task_merged_candidate_attribution(
+            task,
+            repo_root if repo_root is not None else Path("."),
+            require_git_if_repo=repo_root is not None,
+        )
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise SystemExit(f"Cannot enumerate directory for lossless split: {exc}") from exc
 
 
 def _verify_lossless_directory_split(
@@ -1256,7 +1755,7 @@ def _verify_lossless_directory_split(
     dir_scope: str,
     transferred_in_dir: Sequence[str],
     remaining_in_dir: Sequence[str],
-) -> None:
+) -> frozenset[str]:
     rel_dir = dir_scope[:-3] if dir_scope.endswith("/**") else dir_scope.rstrip("/")
     dir_path = repo_root / rel_dir
     if not dir_path.exists() or not dir_path.is_dir():
@@ -1265,12 +1764,17 @@ def _verify_lossless_directory_split(
         )
 
     existing_files: set[str] = set()
-    for current_root, dir_names, file_names in os.walk(dir_path):
-        dir_names[:] = [d for d in dir_names if d not in {".git", "__pycache__"}]
-        current_path = Path(current_root)
-        for fname in file_names:
-            rel_path = (current_path / fname).relative_to(repo_root).as_posix()
-            existing_files.add(rel_path)
+    try:
+        for current_root, dir_names, file_names in os.walk(dir_path, onerror=_raise_walk_error):
+            dir_names[:] = [d for d in dir_names if d not in {".git", "__pycache__"}]
+            current_path = Path(current_root)
+            for fname in file_names:
+                rel_path = (current_path / fname).relative_to(repo_root).as_posix()
+                existing_files.add(rel_path)
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot enumerate directory for lossless split {dir_scope!r}: {exc}"
+        ) from exc
 
     if (repo_root / ".git").exists():
         try:
@@ -1281,13 +1785,19 @@ def _verify_lossless_directory_split(
                 check=False,
                 timeout=15,
             )
-            if ls_proc.returncode == 0:
-                for line in ls_proc.stdout.splitlines():
-                    cleaned = line.strip()
-                    if cleaned:
-                        existing_files.add(cleaned)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SystemExit(
+                f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: {exc}"
+            ) from exc
+        if ls_proc.returncode != 0:
+            raise SystemExit(
+                f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: "
+                f"{(ls_proc.stderr or ls_proc.stdout).strip()}"
+            )
+        for line in ls_proc.stdout.splitlines():
+            cleaned = line.strip()
+            if cleaned:
+                existing_files.add(cleaned)
 
     if not existing_files:
         raise SystemExit(
@@ -1303,6 +1813,7 @@ def _verify_lossless_directory_split(
         raise SystemExit(
             f"Lossless directory split failed for {dir_scope!r}: uncovered file(s): {preview}"
         )
+    return frozenset(existing_files)
 
 
 def _parse_transfer_payload(args: list[str], env: Mapping[str, str]) -> dict[str, Any]:
@@ -1451,13 +1962,7 @@ def execute_write_scope_transfer(
         raise SystemExit(f"Replay rejected: transfer_id {transfer_id!r} already exists in audit log")
 
     _assert_task_can_hold_write_scopes(target, context=f"transfer target {target_id}")
-    _guard_board_handoffs_and_deliverables(state, source, target)
-    _guard_runtime_and_approvals(
-        status_file,
-        (source_id, target_id),
-        {source_id: source, target_id: target},
-        env,
-    )
+    _guard_board_handoffs_and_deliverables(state, source, target, repo_root=status_file.resolve().parent)
 
     source_scopes = validate_write_scopes_list(
         source.get("write_scopes"),
@@ -1474,6 +1979,28 @@ def execute_write_scope_transfer(
             context=f"{target_id}.write_scopes",
         )
 
+    all_tasks_by_id = {
+        str(t.get("id") or "").strip(): t
+        for t in _iter_validated_tasks(state)
+        if str(t.get("id") or "").strip()
+    }
+    protected_for_guard = list(
+        dict.fromkeys(
+            list(transferred_scopes)
+            + [s for rem_vals in remaining_map.values() for s in rem_vals]
+            + list(target_scopes)
+            + list(source_scopes)
+        )
+    )
+    _guard_runtime_and_approvals(
+        status_file,
+        (source_id, target_id),
+        {source_id: source, target_id: target},
+        env,
+        all_tasks_by_id=all_tasks_by_id,
+        protected_scopes=protected_for_guard,
+    )
+
     for req_scope in transferred_scopes:
         if not any(scope_contains(src_scope, req_scope) for src_scope in source_scopes):
             raise SystemExit(
@@ -1485,6 +2012,7 @@ def execute_write_scope_transfer(
     used_remaining_keys: set[str] = set()
     applied_remaining: dict[str, list[str]] = {}
     all_new_remaining: list[str] = []
+    split_observations: dict[str, list[str]] = {}
 
     for src_scope in source_scopes:
         overlapping = [t for t in transferred_scopes if scopes_overlap(src_scope, t)]
@@ -1524,7 +2052,8 @@ def execute_write_scope_transfer(
                 if rem_scope not in new_source_scopes:
                     new_source_scopes.append(rem_scope)
                 all_new_remaining.append(rem_scope)
-            _verify_lossless_directory_split(repo_root, src_scope, overlapping, rem_list)
+            observed = _verify_lossless_directory_split(repo_root, src_scope, overlapping, rem_list)
+            split_observations[src_scope] = sorted(observed)
             used_remaining_keys.add(src_scope)
             applied_remaining[src_scope] = list(rem_list)
             continue
@@ -1550,29 +2079,19 @@ def execute_write_scope_transfer(
         if req_scope not in new_target_scopes:
             new_target_scopes.append(req_scope)
 
-    for rem_scope in all_new_remaining:
-        for tgt_scope in new_target_scopes:
-            if scopes_overlap(rem_scope, tgt_scope):
+    # Check the FULL final authorization sets of source and target for any overlap.
+    for s_scope in new_source_scopes:
+        for t_scope in new_target_scopes:
+            if scopes_overlap(s_scope, t_scope):
                 raise SystemExit(
-                    f"Cannot split directory: remaining scope {rem_scope!r} on {source_id} "
-                    f"overlaps target scope {tgt_scope!r} on {target_id}"
+                    f"Post-condition failed: final authorization overlap between "
+                    f"{source_id} ({s_scope!r}) overlaps target scope {t_scope!r} on {target_id}"
                 )
-
-    for split_dir in applied_remaining:
-        src_in_split = [s for s in new_source_scopes if scopes_overlap(s, split_dir)]
-        tgt_in_split = [t for t in new_target_scopes if scopes_overlap(t, split_dir)]
-        for s_scope in src_in_split:
-            for t_scope in tgt_in_split:
-                if scopes_overlap(s_scope, t_scope):
-                    raise SystemExit(
-                        f"Post-condition failed: split directory {split_dir!r} leaves overlapping "
-                        f"scope {s_scope!r} on {source_id} and {t_scope!r} on {target_id}"
-                    )
 
     target_conflicts = find_write_scope_conflicts(
         state,
         target_id,
-        transferred_scopes,
+        new_target_scopes,
         exclude_task_ids={source_id, target_id},
     )
     if target_conflicts:
@@ -1584,21 +2103,20 @@ def execute_write_scope_transfer(
             f"Cannot transfer write_scope to {target_id}: conflicts with open task(s): {detail}"
         )
 
-    if all_new_remaining:
-        source_conflicts = find_write_scope_conflicts(
-            state,
-            source_id,
-            all_new_remaining,
-            exclude_task_ids={source_id, target_id},
+    source_conflicts = find_write_scope_conflicts(
+        state,
+        source_id,
+        new_source_scopes,
+        exclude_task_ids={source_id, target_id},
+    )
+    if source_conflicts:
+        detail = ", ".join(
+            f"{other_id} ({req} overlaps {held})"
+            for other_id, req, held in source_conflicts
         )
-        if source_conflicts:
-            detail = ", ".join(
-                f"{other_id} ({req} overlaps {held})"
-                for other_id, req, held in source_conflicts
-            )
-            raise SystemExit(
-                f"Cannot retain remaining_scopes on {source_id}: conflicts with open task(s): {detail}"
-            )
+        raise SystemExit(
+            f"Cannot retain write_scopes on {source_id}: conflicts with open task(s): {detail}"
+        )
 
     for src_scope in new_source_scopes:
         for req_scope in transferred_scopes:
@@ -1673,6 +2191,8 @@ def execute_write_scope_transfer(
         "target_version_after": target_version_after,
         "message": reason,
     }
+    if split_observations:
+        log_entry["_split_observations"] = split_observations
     return receipt, log_entry
 
 
@@ -1729,11 +2249,17 @@ def _transfer_id_in_audit_log(status_file: Path, transfer_id: str) -> bool:
         return _transfer_id_exists_in_log_unlocked(log_path, transfer_id)
 
 
+def transfer_id_in_audit_log(status_file: Path, transfer_id: str) -> bool:
+    """Public check whether a transfer_id has already been durably appended to the audit log."""
+    return _transfer_id_in_audit_log(status_file, transfer_id)
+
+
 def append_transfer_audit_log(status_file: Path, entry: Mapping[str, Any]) -> None:
     """Idempotently append a single transfer audit entry after commit succeeds."""
     log_path = _audit_log_path(status_file)
     transfer_id = str(entry.get("transfer_id") or "").strip()
-    payload = (json.dumps(dict(entry), ensure_ascii=False) + "\n").encode("utf-8")
+    clean_entry = {k: v for k, v in entry.items() if not str(k).startswith("_")}
+    payload = (json.dumps(clean_entry, ensure_ascii=False) + "\n").encode("utf-8")
     with _hold_log_lock(log_path):
         if transfer_id and _transfer_id_exists_in_log_unlocked(log_path, transfer_id):
             return
@@ -1753,8 +2279,35 @@ def append_transfer_audit_log(status_file: Path, entry: Mapping[str, Any]) -> No
             os.close(fd)
 
 
+def _atomic_write_sidecar(sidecar: Path, entries: list[dict[str, Any]]) -> None:
+    if not entries:
+        try:
+            sidecar.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    tmp = sidecar.with_name(f"{sidecar.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    data = (json.dumps(entries, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        written = 0
+        while written < len(data):
+            chunk = os.write(fd, data[written:])
+            if chunk == 0:
+                raise OSError(f"short write while persisting {tmp}")
+            written += chunk
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+    os.replace(tmp, sidecar)
+
+
 def write_pending_transfer_audit_sidecar(status_file: Path, entry: Mapping[str, Any]) -> None:
-    """Persist an uncommitted audit entry if both audit append and board rollback fail."""
+    """Durably persist a recovery audit entry before committing the board mutation."""
     sidecar = _pending_audit_sidecar_path(status_file)
     existing: list[dict[str, Any]] = []
     if sidecar.exists():
@@ -1764,12 +2317,30 @@ def write_pending_transfer_audit_sidecar(status_file: Path, entry: Mapping[str, 
                 existing = [item for item in loaded if isinstance(item, dict)]
         except (OSError, ValueError):
             existing = []
-    transfer_id = str(entry.get("transfer_id") or "").strip()
+    clean_entry = {k: v for k, v in entry.items() if not str(k).startswith("_")}
+    transfer_id = str(clean_entry.get("transfer_id") or "").strip()
     if not any(str(item.get("transfer_id") or "").strip() == transfer_id for item in existing):
-        existing.append(dict(entry))
-    tmp = sidecar.with_name(f"{sidecar.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, sidecar)
+        existing.append(clean_entry)
+    _atomic_write_sidecar(sidecar, existing)
+
+
+def clear_pending_transfer_audit_sidecar(status_file: Path, transfer_id: str) -> None:
+    """Remove a resolved transfer_id from the pre-commit recovery sidecar."""
+    sidecar = _pending_audit_sidecar_path(status_file)
+    if not sidecar.exists():
+        return
+    try:
+        loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(loaded, list):
+        return
+    remaining = [
+        item
+        for item in loaded
+        if isinstance(item, dict) and str(item.get("transfer_id") or "").strip() != transfer_id
+    ]
+    _atomic_write_sidecar(sidecar, remaining)
 
 
 def reconcile_pending_transfer_audits(status_file: Path, state: Mapping[str, Any]) -> int:
@@ -1807,15 +2378,10 @@ def reconcile_pending_transfer_audits(status_file: Path, state: Mapping[str, Any
             append_transfer_audit_log(status_file, item)
             flushed += 1
         except OSError:
-            remaining.append(item)
+            if transfer_id_in_audit_log(status_file, tid):
+                flushed += 1
+            else:
+                remaining.append(item)
 
-    if remaining:
-        tmp = sidecar.with_name(f"{sidecar.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(remaining, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, sidecar)
-    else:
-        try:
-            sidecar.unlink()
-        except FileNotFoundError:
-            pass
+    _atomic_write_sidecar(sidecar, remaining)
     return flushed
