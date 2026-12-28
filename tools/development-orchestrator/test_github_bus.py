@@ -2375,7 +2375,8 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
     def _verdict(self):
         """Judge the merged PR as sync does, and prove the API rows were left alone."""
         github_bus._FINISHED_RUN_JOBS.clear()
-        observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+        number = int(self.hub.pr["url"].split("/")[-1])
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, number)
         original = copy.deepcopy(observation)
         verified = github_bus._merged_source(self.config, self.hub.REPO, self.bus(), self.task(), observation)
         result = github_bus.candidate_check_status(self.hub.REPO, verified)
@@ -2458,6 +2459,9 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         pr = self._merged_pr(5, created)
         with mock.patch.dict(extra, pull_requests=[]):
             self.assertEqual(self.sync()["status"], "integrating")
+        self._split_metadata()
+        for run in self.hub.runs:
+            run["updated_at"] = pr["merged_at"]
         accepted = self.sync()
         self.assertEqual(self.shown(accepted), ("acceptance", "success", "success", "success"))
         self.assertEqual(accepted["merge_sha"], pr["merge_commit_sha"])
@@ -2607,6 +2611,14 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.assertEqual(self.task()["candidate_branch"], self.BRANCH)
         self.assertEqual(self.hub.merges, 0)
 
+    def _split_metadata(self):
+        repo = {"full_name": self.hub.REPO}
+        for run in self.hub.runs:
+            run.update(repository=repo, head_repository=repo, updated_at=self.hub.now.isoformat())
+            for job in self.hub.jobs[run["id"]]:
+                job["run_attempt"] = run["run_attempt"]
+        github_bus._FINISHED_RUN_JOBS.clear()
+
     def _merged_split_ci(self):
         """#672: only the PR jobs appear in the rollup, including the unexpanded matrix."""
         created = self.hub.now.isoformat()
@@ -2623,13 +2635,8 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.hub.finish(full, **{"quick-checks": "skipped"})
         self.hub.hidden_run = full["id"]
         self.assertEqual(self.shown(self.sync()), ("integrating", "success", "success", "success"))
-        for run in (quick, full):
-            repo = {"full_name": self.hub.REPO}
-            run.update(pull_requests=[], repository=repo, head_repository=repo,
-                       updated_at=self.hub.now.isoformat())
-            for job in self.hub.jobs[run["id"]]:
-                job["run_attempt"] = 1
-        github_bus._FINISHED_RUN_JOBS.clear()
+        quick["pull_requests"] = []
+        self._split_metadata()
         return quick, full, self._merged_pr(5, created)
 
     def test_merged_split_ci_settles_once_without_dispatch_rollup(self):
@@ -2643,6 +2650,85 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.assertEqual(quick["pull_requests"], [])
         self.assertEqual((self.hub.dispatches, self.hub.merges), (1, 1))
         self.assertEqual(len(self.events("candidate_full_check_requested")), 1)
+
+        events = map(json.loads, (self.root / "ai-activity-log.jsonl").read_text().splitlines())
+        self.assertEqual([e["merge_sha"] for e in events
+                          if e["type"] == "candidate_reconciled" and e.get("merge_sha")], [pr["merge_commit_sha"]])
+
+    def test_merged_split_ci_links_events_history_and_superseded_quick(self):
+        quick, full, pr = self._merged_split_ci()
+        linked = [{"number": 5}]
+        old = self.hub.quick_run("failure")
+        old.update(created_at="2026-12-27T01:00:30Z", pull_requests=[])
+        extras = [self._extra_run(workflow_id=50 + n, path=f".github/workflows/extra-{n}.yml") for n in range(2)]
+        self._split_metadata()
+        for event, links, count, earlier in itertools.product(
+                ("pull_request", "workflow_dispatch"), ([], linked), range(3), (True, False)):
+            with self.subTest(event=event, links=links, extras=count, earlier=earlier):
+                self.hub.runs = [old, quick, full, *extras[:count]]
+                self.hub.history = [[pr, self._earlier_pr(pr)]] if earlier else [[pr]]
+                quick["pull_requests"] = links
+                full["event"] = event
+                dispatch = event == "workflow_dispatch"
+                self.hub.hidden_run = full["id"] if dispatch else None
+                self.hub.finish(full, **({"quick-checks": "skipped"} if dispatch else {}))
+                self.assertEqual(self._verdict(), ("success", "success"))
+        with mock.patch.dict(old, created_at=full["created_at"]):
+            self.assertNotEqual(self._verdict()[0], "success")
+        self.assertEqual(self.sync()["status"], "acceptance")
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (1, 1))
+
+    def test_merged_split_ci_rejects_missing_wrong_or_incomplete_evidence(self):
+        quick, full, pr = self._merged_split_ci()
+        foreign = {"full_name": "other/project"}
+        for links, run in itertools.product(([], [{"number": 5}]), (quick, full)):
+            quick["pull_requests"] = links
+            for change in (dict(repository=foreign), dict(head_repository=foreign), dict(head_branch="other"),
+                           dict(workflow_id=42), dict(created_at=pr["created_at"]), dict(created_at=pr["merged_at"]),
+                           dict(updated_at="2026-12-27T01:10:00Z"), dict(event="push"), dict(run_attempt=2),
+                           dict(html_url=quick["html_url"] if run is full else full["html_url"])):
+                with self.subTest(links=links, run=run["id"], change=change), mock.patch.dict(run, change):
+                    self.assertNotEqual(self._verdict()[0], "success")
+            jobs = self.hub.jobs[run["id"]]
+            for job in jobs:
+                if job["conclusion"] != "success":
+                    continue
+                for change in (dict(conclusion="skipped"), dict(conclusion="failure"), dict(head_sha="a" * 40),
+                               dict(run_attempt=2), dict(run_id=99)):
+                    with self.subTest(job=job["name"], change=change), mock.patch.dict(job, change):
+                        self.assertNotEqual(self._verdict()[0], "success")
+                with mock.patch.dict(self.hub.jobs, {run["id"]: [j for j in jobs if j is not job]}):
+                    self.assertNotEqual(self._verdict()[0], "success")
+            with mock.patch.dict(jobs[-1], name="unexpected"):
+                self.assertNotEqual(self._verdict()[0], "success")
+        self.hub.hidden_run = None
+        self.hub.hidden_job = self.hub.jobs[full["id"]][0]["id"]
+        self.assertNotEqual(self._verdict()[0], "success")
+        self.hub.hidden_job = None
+        for broken in ("history", "jobs", "runs"):
+            self.hub.broken = broken
+            github_bus._FINISHED_RUN_JOBS.clear()
+            self.assertEqual(self.sync()["status"], "integrating")
+        self.hub.broken = None
+        self.assertEqual(self.sync()["status"], "acceptance")
+
+    def test_merged_split_ci_manual_rerun_requires_matching_attempt_before_merge(self):
+        quick, full, pr = self._merged_split_ci()
+        full["run_attempt"] = 2
+        jobs = self.hub.jobs[full["id"]]
+        for job in jobs:
+            self.assertNotEqual(self._verdict()[0], "success")
+            job["run_attempt"] = 2
+        with mock.patch.dict(full, run_started_at=pr["merged_at"]):
+            self.assertNotEqual(self._verdict()[0], "success")
+        self.assertEqual(self._verdict(), ("success", "success"))
+        other = self.hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+        self._split_metadata()
+        for _ in range(2):
+            pending = self.sync()
+            self.assertEqual((pending["status"], pending["ci_run_url"]), ("integrating", full["html_url"]))
+        self.hub.runs.remove(other)
+        self.assertEqual(self.sync()["status"], "acceptance")
 
     def test_quick_pass_review_one_full_check_then_merge(self):
         self.hub.quick_run()
@@ -2666,6 +2752,8 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.hub.finish(run)
         self.assertEqual(self.shown(self.sync()), ("integrating", "success", "success", "success"))
         self.assertEqual((self.hub.dispatches, self.hub.merges), (1, 1))
+        self._merged_pr(5, "2026-12-27T00:59:00Z")
+        self._split_metadata()
         task = self.sync()
         self.assertEqual((task["status"], task["merge_sha"], task["ci_sha"], task["full_check_run_url"]),
                          ("acceptance", "e" * 40, self.sha, run["html_url"]))
@@ -2715,6 +2803,8 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.hub.finish(run)
         self.sync()
         self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
+        self._merged_pr(5, "2026-12-27T00:59:00Z")
+        self._split_metadata()
         self.assertEqual(self.sync()["status"], "acceptance")
 
     def test_a_manual_full_check_before_approval_is_adopted(self):

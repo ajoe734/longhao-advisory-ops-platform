@@ -1023,6 +1023,15 @@ def _merged_source(
     try:
         project, number = _pr_identity(observation)
         sha, branch = observation["headRefOid"], observation["headRefName"]
+        policy = load_ci_check_policy()
+        runs = _runs_by_id(observation["workflowRuns"])
+        own_branch = [row for row in runs.values() if row.get("head_branch") == branch]
+        own = [row for row in own_branch if str(row.get("path")).split("@")[0] == policy["workflow"]]
+        split = bool(entry.get("auto_merge_candidate_sha") and len(own) > 1)
+        if split:
+            # Intact PR links must not let a failed split-run verification fall
+            # back to a different full run and overwrite the retained URLs.
+            observation = dict(observation, _verified_merged_source=None)
         merge = observation["mergeCommit"]["oid"]
         identity = {key: task[key] for key in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
@@ -1040,20 +1049,15 @@ def _merged_source(
                 or not (branch == task["candidate_branch"] == entry["review_pr"]["branch"])):
             return observation
 
-        policy = load_ci_check_policy()
-        runs = _runs_by_id(observation["workflowRuns"])
-        sources = [row for row in runs.values() if row.get("head_branch") == branch
-                   and (_additional_pr_workflow(row, policy["workflow"])
-                        or (row.get("event") == "pull_request" and row.get("pull_requests") == []))]
-        if not sources or any(row.get("head_sha") != sha for row in runs.values()):
+        sources = [row for row in own_branch if _additional_pr_workflow(row, policy["workflow"])]
+        recover = split or any(row.get("event") == "pull_request" and row.get("pull_requests") == []
+                               for row in own_branch)
+        if not (sources or recover) or any(row.get("head_sha") != sha for row in runs.values()):
             return observation
 
-        missing = any(row.get("pull_requests") == [] for row in sources)
-        own = [row for row in runs.values() if row.get("head_branch") == branch
-               and str(row.get("path")).split("@")[0] == policy["workflow"]]
         full_run = None
         quick_runs = []
-        if missing:
+        if recover:
             # The recorded URLs identify one run, even when ci.yml ran several times.
             matches = [row for row in own if row["html_url"] == task["full_check_run_url"] == task["ci_run_url"]]
             if len(matches) != 1 or entry["auto_merge_candidate_sha"] != sha:
@@ -1067,8 +1071,7 @@ def _merged_source(
                     return observation
                 if row is not full_run:
                     quick_runs.append(row)
-                if row not in sources:
-                    sources.append(row)
+            sources.extend(own)
             quick_runs.sort(key=_workflow_run_order_key, reverse=True)
 
         for row in sources:
@@ -1082,7 +1085,7 @@ def _merged_source(
         full = set(policy["full_checks"])
         # GitHub reports an unexpanded matrix under the job's base name.
         inactive = full | {name.split(" (", 1)[0] for name in full}
-        for row in runs.values() if missing else sources:
+        for row in runs.values() if recover else sources:
             if row is full_run:
                 dispatch = row["event"] == "workflow_dispatch"
                 if not dispatch and row["pull_requests"] == [] and row["run_attempt"] != 1:
@@ -1136,7 +1139,8 @@ def _merged_source(
             return observation
         for row in sources:
             started, updated = timestamp(row["created_at"]), timestamp(row["updated_at"])
-            if not created < started < merged or not started <= updated <= merged:
+            attempt_start = timestamp(row.get("run_started_at", row["created_at"]))
+            if not created < started <= attempt_start < merged or not attempt_start <= updated <= merged:
                 return observation
         for earlier in history.values():
             old_sha = earlier["head"]["sha"]
@@ -1146,7 +1150,8 @@ def _merged_source(
                     or not opened <= closed < created
                     or (old_merge is not None and not opened <= timestamp(old_merge) <= closed)):
                 return observation
-        return dict(observation, _verified_merged_source=_MergedRunSource(tuple(row for row in sources if row["event"] == "pull_request"), number))
+        pr_runs = tuple(row for row in sources if row["event"] == "pull_request")
+        return dict(observation, _verified_merged_source=_MergedRunSource(pr_runs, number))
     except (GitHubBusError, GitHubBusOffline, KeyError, AttributeError, TypeError, ValueError, OverflowError):
         # Preserve the normal unknown result on incomplete or unavailable evidence.
         return observation
@@ -1413,7 +1418,8 @@ def candidate_check_evidence(
     """
     head = str(observation.get("headRefOid") or "")
     unknown = {"status": "unknown", "url": "", "detail": "GitHub Actions evidence unavailable"}
-    if not re.fullmatch(r"[0-9a-f]{40}", head) or observation.get("workflowRunLookupFailed"):
+    if (not re.fullmatch(r"[0-9a-f]{40}", head) or observation.get("workflowRunLookupFailed")
+            or observation.get("_verified_merged_source", True) is None):
         return dict(unknown), dict(unknown), set()
     try:
         rows = observation["workflowRuns"] if "workflowRuns" in observation else workflow_runs_for_head(repo, head)
