@@ -749,3 +749,23 @@ git diff --check 2a3368bc HEAD
 - `POST /report-versions/{report_version_id}/signature-query` 現在必填 UUID `signature_request_id`。舊空物件客戶端須同步升級，舊版冪等摘要不可挪到新請求；已更新後台、OpenAPI、操作目錄、合成 fixture、PG 測試及瀏覽器案例。事件格式未因本輪研究調整。沿用現有回執與報告資料型別，無新增 SQL migration，PG 儲存契約補在 `database/proposals/ux-v5/research/report-signature-persistence-contract.md`。
 - 合併後重跑上列 M07 73 passed、QA `test_return_ or uc07_d_n01 or uc07_a_n01` 11 passed（34 deselected）、DOM 387 passed（0 skipped）。版面檔語法、tsc、validate_contracts（82 事件，676 正例、681 反例）、check_contract_generator_parity、`python3 scripts/validate_docs.py`、`git diff --check 6cedab03 HEAD` 全部 exit 0。QA 全檔與研究 9 例的結果僅列於同步前。
 - `operational_acceptance_sha`、`ux_v5_acceptance_report` 待同候選正式驗收。VM 未跑 Chrome 1440×900、1280×800、PG16 重啟測試、真供應商或正式復原演練。PG16 增加兩例跨重啟矛盾，需 hosted 執行。待公司及法遵核定正式簽署方法、資格、覆核政策與證據保留期。承辦阻擋解除後仍需原供應商再次送達可核驗證據，無人工發布權限。
+
+### PR #681｜UC-07-B 跨程序待簽時間（2026-12-28）
+
+基底 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`，舊候選 `9d599d02fc0e03e99470d5e15926f51087704886`，修正 `2b3ff92fe8ffb2c1f1c97cf6cdbd538cf826a148`。交審提交僅補本紀錄，完整 SHA 見 PR 與 handoff。
+
+| 驗收項 | 依據及修正 | 重現與結果 | 未驗項 |
+| --- | --- | --- | --- |
+| 原簽署請求跨程序恢復 | `apps/api/src/modules/report_signature/service.py` 的 `request_analyst_signature.reserve` 同步寫報告 updated_at 和請求 created_at。finalize 只推進請求 updated_at。PG 各自讀取 service_updated_at。修正下列測試，以建立時間核對待簽報告，遞增時鐘另驗完成時間較晚。保留全欄位、拒絕重簽、回呼去重及撤銷檢查。 | [PG16 舊版 job](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52236260882/job/161535256298) exit 1，61 過、1 敗，報告 .023023Z 與請求 .025025Z 相差 2002 微秒。本機用 m07 記憶體 fixture、take_to_ready_to_sign、_Clock(1) 和正式 request_analyst_signature 重現，舊比對 exit 1，修正後 exit 0，報告與請求建立均 .005005Z，請求更新 .007007Z。 | VM 未啟 PG 或瀏覽器。需新 SHA hosted PG16。未改產品、契約、migration 或畫面。 |
+| operational_acceptance_sha | 仍需合併後營運驗收 | 未執行 | 真實外部與復原驗收待辦 |
+| ux_v5_acceptance_report | 沿用上方 UC-06、07 與畫面矩陣 | 未產生新報告 | 待同版 hosted 及正式驗收 |
+
+修正提交的命令（Python 3.12，Starlette TestClient 棄用警告）：
+
+```bash
+export PYTHONPATH=.:apps/api/src
+python3 -m pytest -q tests/modules/report_signature --ignore=tests/modules/report_signature/test_ux5_postgres_recovery.py  # exit 0，73 passed
+python3 -m pytest -q --collect-only tests/modules/report_signature/test_ux5_postgres_recovery.py  # 62 collected
+# hosted PG16 重現
+python3 -m pytest -q tests/modules/report_signature/test_ux5_postgres_recovery.py::test_unknown_signature_is_recovered_across_processes_without_a_second_signature
+```
