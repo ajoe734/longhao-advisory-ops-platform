@@ -1754,13 +1754,18 @@ def _merge_disk_leases(
         orphaned=orphaned_leases(config, disk_workers) if history is None else set(),
         ended=ended,
     )
+
+    def is_news(run_id: str) -> bool:
+        if run_id in opened:
+            return run_id not in workers  # What an earlier run of that name left is not about this one.
+        if run_id in disk_workers or run_id in disk_evidence or run_id in workers:
+            return True
+        return run_id not in loaded and not ended(run_id)
+
     mine = _pruned_evidence(migrated)
     evidence = _merge_evidence(
         mine, disk_evidence, history.baseline.get("evidence", {}) if history is not None else None, {*released, *opened},
-        lambda run_id: run_id not in workers if run_id in opened else (
-            run_id in disk_workers or run_id in disk_evidence or run_id in workers
-            or run_id not in loaded and not ended(run_id)
-        ),
+        is_news,
     )
     migrated["workers"] = workers
     if evidence != mine:
