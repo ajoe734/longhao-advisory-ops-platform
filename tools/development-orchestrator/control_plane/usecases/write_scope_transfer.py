@@ -36,6 +36,7 @@ from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.worker_lifecycle import (
     TERMINAL_WORKER_STATUSES,
     is_active_worker,
+    is_terminal_worker,
     worker_reported_outcome,
 )
 from control_plane.infra.approval_repo import ApprovalRepository
@@ -51,6 +52,7 @@ from control_plane.infra.runtime_repo import (
     runtime_state_lock,
     state_file_existed,
     state_file_fault,
+    worker_workspace_paths,
     worktree_registered_at,
 )
 from control_plane.infra.task_board_repo import card_id_problem, parse_single_object, refuse_ambiguous_cards
@@ -729,36 +731,6 @@ def _resolve_runtime_guard_paths(
         resolve_path("ORCH_APPROVAL_QUEUE_FILE", "approval_queue", "approval-queue.json"),
         resolve_path("ORCH_EVENT_QUEUE_FILE", "event_queue", "event-queue.jsonl"),
     )
-
-
-def _worker_workspace_paths(worker: Mapping[str, Any]) -> list[Path]:
-    raw_candidates: list[str] = []
-    for key in ("workspace_root", "worktree_path", "worktree", "workspace", "cwd"):
-        raw = str(worker.get(key) or "").strip()
-        if raw:
-            raw_candidates.append(raw)
-    command_dirs = worker.get("command_dirs")
-    if isinstance(command_dirs, list):
-        for entry in command_dirs:
-            raw = str(entry or "").strip()
-            if raw:
-                raw_candidates.append(raw)
-    command = worker.get("command")
-    if isinstance(command, list):
-        for index, token in enumerate(command[:-1]):
-            if token == "-C":
-                raw = str(command[index + 1] or "").strip()
-                if raw:
-                    raw_candidates.append(raw)
-    unique: list[Path] = []
-    seen: set[str] = set()
-    for raw in raw_candidates:
-        path = Path(raw).expanduser()
-        key = str(path.resolve())
-        if key not in seen:
-            seen.add(key)
-            unique.append(path)
-    return unique
 
 
 def _resolve_base_ref(
@@ -1587,8 +1559,7 @@ def _live_worker_pid(worker: Mapping[str, Any], label: str) -> int | None:
 
 def _delivery_still_open(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> bool:
     """A delivery no exit can end: without a known PID, only a committed receipt settles it."""
-    status = str(worker.get("status") or "").strip().lower()
-    never_observed = bool(status) and status not in TERMINAL_WORKER_STATUSES and worker.get("pid") is None
+    never_observed = not is_terminal_worker(worker) and worker.get("pid") is None
     if not (delivery_is_unsettled(worker) or never_observed):
         return False
     return delivery_receipt(run_id, worker, task) is None
@@ -1858,7 +1829,7 @@ def _check_worker_evidence_entry(
             f"{settle_delivery_hint(run_id, wtid)}"
         )
     _check_worker_deliverable_consumed(run_id, worker, wtid)
-    for wt_path in _worker_workspace_paths(worker):
+    for wt_path in worker_workspace_paths(worker):
         resolved_wt = str(wt_path.expanduser().resolve())
         if resolved_wt in active_roots:
             raise SystemExit(
@@ -1884,7 +1855,7 @@ def _check_worker_evidence_entry(
         _check_worker_worktree_clean(wt_path, wtid, task, worker=worker, repo_root=repo_root)
     # Its worktree can have been moved, and another one made where it was.
     now_at = _current_place_of_worktree(repo_root, worker)
-    if now_at is not None and now_at not in {registered_place(path.expanduser()) for path in _worker_workspace_paths(worker)}:
+    if now_at is not None and now_at not in {registered_place(path.expanduser()) for path in worker_workspace_paths(worker)}:
         if str(now_at.resolve()) in active_roots:
             raise SystemExit(
                 f"Cannot transfer write_scope: workspace {now_at} of {wtid} is still held by an active worker"

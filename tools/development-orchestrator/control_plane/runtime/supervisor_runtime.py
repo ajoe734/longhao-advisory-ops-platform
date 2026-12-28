@@ -2629,12 +2629,8 @@ def _worker_process_alive(worker: Mapping[str, Any]) -> bool:
 
 
 def _worker_may_still_run(worker: Mapping[str, Any]) -> bool:
-    status = str(worker.get("status") or "").strip().lower()
-    return (
-        is_active_worker(worker)
-        or _worker_process_alive(worker)
-        or (bool(status) and not is_terminal_worker(worker))
-    )
+    """Everything but an attempt that is known to have ended, also one that does not say how it is."""
+    return not is_terminal_worker(worker) or _worker_process_alive(worker)
 
 
 def _load_disk_leases(
@@ -6959,6 +6955,35 @@ def _launched_in_canonical_checkout(config: dict[str, Any], metadata: Mapping[st
     return not launched_in or Path(launched_in).expanduser() == config_path(config, "status_file").parent.resolve()
 
 
+def _launched_as_card_is_worked_on(
+    config: dict[str, Any],
+    launched: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+    task: Mapping[str, Any],
+    role: str | None,
+) -> bool:
+    """Whether the launch was for the class the card has now, in the kind of workspace a dispatch of it gets.
+
+    An older release took both from the mode the event named. Where the class is
+    not on record, that mode is all that tells it.
+    """
+    planned = _is_planning_card(task)
+    mode = str(launched.get("mode") or "execution").strip().lower()
+    if "task_class" in snapshot:
+        if _is_planning_card(snapshot) != planned:
+            return False
+    elif (mode == "planning") != planned or not planned and in_control_mode(launched):
+        return False
+    if not launched.get("workspace_root") or not _worker_worktrees_enabled(config):
+        return True
+    shared = _launched_in_canonical_checkout(config, launched)
+    if role == "reviewer":
+        isolated = snapshot.get("candidate_sha") not in (None, "", "not_applicable")
+        return not (shared and isolated)
+    # An owner whose worktree could not be made was sent to the main checkout, but with the card's branch.
+    return shared == planned or shared and bool(launched.get("task_branch"))
+
+
 def _workspace_is_as_launched(config: dict[str, Any], metadata: Mapping[str, Any]) -> bool:
     """Whether the recorded workspace still is this repository's worktree there, on what the launch was given.
 
@@ -7079,6 +7104,18 @@ def _awaited_approval_id(worker: Mapping[str, Any]) -> str:
     return str(worker.get("deferred_action") or "").strip()
 
 
+def _awaited_request_is_lost(worker: Mapping[str, Any], resolved: list[dict[str, Any]]) -> bool:
+    """Whether the queue has nothing on the operation this attempt waits for, and nothing else new for it either."""
+    awaited = _awaited_approval_id(worker)
+    if not resolved:
+        return bool(awaited or worker.get("deferred_tool_use"))
+    return (
+        bool(awaited)
+        and resolved[-1].get("approval_id") == worker.get("last_approval_id")
+        and awaited not in {str(item.get("approval_id") or "").strip() for item in resolved}
+    )
+
+
 def _decision_for_suspended(worker: Mapping[str, Any], resolved: list[dict[str, Any]]) -> dict[str, Any] | None:
     """What was decided about the operation this attempt waits for, or None while that cannot be told.
 
@@ -7163,7 +7200,7 @@ def _resume_refusal(
         return "dispatch_role_contract_changed"
     if _write_scope_drifted(snapshot, task) or _writability_changed(snapshot, task):
         return "dispatch_write_scope_changed"
-    if "task_class" in snapshot and _is_planning_card(snapshot) != _is_planning_card(task):
+    if not _launched_as_card_is_worked_on(config, launched, snapshot, task, role):
         return "dispatch_role_contract_changed"  # A planned card is worked on elsewhere than an implemented one.
     if role == "reviewer" and any(
         snapshot.get(key) != task.get(key) for key in ("candidate_sha", "candidate_generation")
@@ -7406,16 +7443,20 @@ def handle_worker_approval_state(
     current_status = worker.get("status")
     if current_status not in {"waiting_approval", "suspended_approval"}:
         return False, changed
-    if not alive and not resolved and _awaited_approval_id(worker) and worker_supports_approval_resume(worker):
-        # The request was on file once, so a queue without it is a new one, and nobody has decided about it.
+    if _awaited_request_is_lost(worker, resolved) and worker_supports_approval_resume(worker):
+        # The request was on file once, so a queue without it is a new or an older one, and nobody has decided about it.
+        status = "waiting_approval" if alive else "suspended_approval"
+        changed = changed or worker.get("status") != status
+        worker["status"] = status
         if worker.get("lost_approval_logged"):
             return True, changed
-        worker.update(status="suspended_approval", lost_approval_logged=True)
+        worker["lost_approval_logged"] = True
+        awaited = _awaited_approval_id(worker) or "the operation it stopped at"
         write_activity_log(config, {
             "type": "worker_approval_missing", "provider": worker.get("provider"), "task_id": worker.get("task_id"),
             "worker_run_id": worker["run_id"], "approval_id": _awaited_approval_id(worker),
             "message": (
-                f"The approval queue has no entry for {_awaited_approval_id(worker)}, which this attempt waits for. "
+                f"The approval queue has no entry for {awaited}, which this attempt waits for. "
                 "Restore the queue, or assign the card again to give the attempt up."
             ),
         })
@@ -7760,7 +7801,8 @@ def poll_workers(
             changed = _resolve_unknown_delivery(config, state, run_id, worker, task) or changed
             continue
         if worker.get("queue_event_id") and worker.get("queue_event_id") not in valid_queue_event_ids:
-            if worker.get("status") in {"running", "waiting_approval", "retry_backoff", "manual_pending", "stalled"} and not pid_is_alive(worker.get("pid")):
+            # One that waits for an approval is not waiting for its event; that one is dealt with below.
+            if worker.get("status") in {"running", "retry_backoff", "manual_pending", "stalled"} and not pid_is_alive(worker.get("pid")):
                 task_status = str(task_map.get(worker.get("task_id"), {}).get("status") or "").lower()
                 _drop_worker_record(state, run_id)
                 write_activity_log(
@@ -7953,6 +7995,12 @@ def poll_workers(
             continue  # What it waits for may be in the part that is gone; that is no decision.
         pending = pending_by_run.get(worker["run_id"], [])
         resolved = resolved_by_run.get(worker["run_id"], [])
+        if (
+            not alive and not pending and worker.get("status") in {"waiting_approval", "suspended_approval"}
+            and _awaited_request_is_lost(worker, resolved) and delivery_receipt(run_id, worker, task) is not None
+        ):
+            # Its session had the answer before the queue was lost, and has reported its end since.
+            worker.update(status="running", deferred_action=None, deferred_tool_use=None)
         stop_processing, approval_changed = handle_worker_approval_state(
             config,
             state,

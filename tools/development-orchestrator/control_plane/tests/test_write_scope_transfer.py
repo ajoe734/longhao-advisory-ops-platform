@@ -8804,15 +8804,18 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.write_raw_state(older)
         with self.assertRaises(runtime_repo.RuntimeStateIncomplete):
             runtime_repo.load_runtime_state(cfg)
-        # A marker nobody can read asks for everything, and is put right by a file that has it.
+        # With a marker nobody can read, and no other one, no file is known to be the latest.
         for text in ("", "{", '{"state_files": ["state.json"]}'):
             with self.subTest(text=text):
                 runtime_repo.state_file_marker_path(self.state_file).unlink(missing_ok=True)
                 board_marker.write_text(text, encoding="utf-8")
-                self.write_raw_state(older)
-                with self.assertRaises(runtime_repo.RuntimeStateIncomplete):
-                    runtime_repo.load_runtime_state(cfg)
-                self.write_raw_state(runtime_repo.default_state())
+                for document in (older, runtime_repo.default_state()):
+                    self.write_raw_state(document)
+                    with self.assertRaises(runtime_repo.RuntimeStateIncomplete) as refused:
+                        runtime_repo.load_runtime_state(cfg)
+                    self.assertIn(str(board_marker), str(refused.exception))
+                # Whoever knows that this one is can say so.
+                board_marker.unlink()
                 runtime_repo.load_runtime_state(cfg)
                 self.assertIn(str(self.state_file), json.loads(board_marker.read_text(encoding="utf-8"))["state_files"])
 
@@ -9536,7 +9539,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         b = "UX5-BONUS"
         self._r8_refused(cfg, "progress", [b, "Still here"], AI_NAME="Codex2", ORCH_RUN_ID="run-a")
         self._r5_command(cfg, "progress", [b, "Working"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
-        self.assertEqual(self._r4_disk_holders(), [(b, "codex2")])
+        self.assertEqual(self._r13_runs(b), [run_id])
 
     def test_r17_finding1_no_copy_brings_an_ended_run_back(self) -> None:
         for name in ("copy", "plain", "json"):
@@ -9769,10 +9772,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 "workspace_root", "worktree_path", "worktree", "workspace", "cwd",
             )},
             "command": lambda path: {"command": ["git", "-C", str(path)]},
-            "second command": lambda path: {"command": ["git", "-C", str(path.parent), "-C", str(path)]},
             "command_dirs": lambda path: {"command": None, "command_dirs": [str(path)], "log_path": "x"},
             "a directory inside": lambda path: {"cwd": str(path / "apps")},
-            "beside the main checkout": lambda path: {"workspace_root": str(path.parent), "worktree_path": str(path)},
             "request": lambda path: {"request_snapshot": {"metadata": {"workspace_root": str(path)}}},
         }.items():
             with self.subTest(name=name):
@@ -9828,6 +9829,20 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     case._r15_evict(cfg, numbers)
                     self.assertEqual(case._r4_disk_workers(), {})
                     self.assertIn(str(moved), case.transfer(transfer_id="r17-f5").error)
+
+    def test_r17_finding5_an_older_file_does_not_hide_whose_a_worktree_is(self) -> None:
+        cfg, _ = self._r13_runtime_directory()
+        legacy = self.state_file.read_bytes()
+        aside, draft = self._r17_aside()
+        self._r9_lease(cfg, "prior-run", status="completed", pid=None, worktree_path=str(aside))
+        latest = self.state_file.read_bytes()
+        self.assertIn(str(aside), self.transfer(transfer_id="r17-f5").error)
+        self.state_file.write_bytes(legacy)
+        self.assertIn("prior-run", self.transfer(transfer_id="r17-f5").error)
+        self.state_file.write_bytes(latest)
+        draft.unlink()
+        res = self.transfer(transfer_id="r17-f5")
+        self.assertTrue(res.ok, res.error)
 
     def _r17_suspended(self, **lease) -> dict:
         self.write_approval_queue({"version": 1, "pending": [], "history": []})
@@ -9921,7 +9936,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             self.assertEqual((record["status"], started), ("completed", []))
 
     def test_r17_finding7_an_attempt_resumes_only_where_its_card_is_worked_on_now(self) -> None:
-        def launched(case, cfg, *, mode, shared, task_class):
+        def launch(case, cfg, *, mode, shared, task_class):
             state = runtime_repo.load_runtime_state(cfg)
             worker = state["workers"]["run-a"]
             metadata = worker["request_snapshot"]["metadata"]
@@ -9944,11 +9959,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         case.setUp()
                         self.addCleanup(case.doCleanups)
                         cfg, _ = case._r9_resumable()
-                        launched(case, cfg, mode=mode, shared=shared, task_class=given)
+                        launch(case, cfg, mode=mode, shared=shared, task_class=given)
                         with case._r9_resume() as started:
                             for _ in range(2):
                                 case._r5_tick(cfg)
-                        fits = given != "planning" and mode in ("execution", None) and not shared
+                        fits = not shared and (given == "implementation" or given is None and mode in ("execution", None))
                         self.assertEqual(len(started), 1 if fits else 0)
                         if not fits:  # The card is free for an attempt of the kind it needs now.
                             self.assertNotIn("run-a", [
