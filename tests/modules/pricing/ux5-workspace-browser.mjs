@@ -25,6 +25,15 @@ const host = "tests/modules/pricing/test_ux5_workspace_host.py";
 const env = { ...process.env, PYTHONPATH: [".", "apps/api/src"].join(delimiter), PYTHONDONTWRITEBYTECODE: "1" };
 const PLAN = "S13.1 服務方案及容量", ASSESS = "S13.2 內部評估", QUOTE = "S13.3 報價與客戶決定";
 const READ = "讀取最新報價", RELOAD = "重新取得原件", LOCATE = "重查原報價與回執";
+const originalReads = new Map([
+  [READ, /\/pricing\/quotes\/[^/?]+$/],
+  [RELOAD, /\/pricing\/workspaces\/[^/?]+$/],
+  [LOCATE, /\/pricing\/workspaces\/[^/?]+$/],
+  ["查詢方案原件", /\/pricing\/plans\/[^/?]+$/],
+  ["重新載入", /\/pricing\/plans\/[^/?]+$/],
+  ["預覽對客報價", /\/pricing\/quotes\/[^/?]+\/preview$/],
+  ["重查接受證據", /\/pricing\/quotes\/[^/?]+\/acceptance$/],
+]);
 
 // The fifteen states of S13.1 to S13.3 by design name, then the flows and the shared negative and recovery
 // cases. sends is how many times the provider may receive a document while the case runs.
@@ -654,10 +663,10 @@ function steps(platform, driver, exchanges, at) {
         at.action = item;
         const from = exchanges.length;
         await driver.click(item);
-        if (![READ, RELOAD, LOCATE].includes(item)) continue;
+        const endpoint = originalReads.get(item);
+        if (!endpoint) continue;
         // The standing can already contain the text we expect. Wait for this click's
         // actual JSON before changing roles, otherwise navigation can discard its body.
-        const endpoint = item === READ ? /\/pricing\/quotes\/[^/?]+$/ : /\/pricing\/workspaces\/[^/?]+$/;
         for (let i = 0; ; i++) {
           const read = exchanges.slice(from).find(row => row.method === "GET" && endpoint.test(row.path));
           if (read) {
