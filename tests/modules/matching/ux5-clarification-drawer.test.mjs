@@ -113,6 +113,17 @@ test("UI-08 opens the clarification drawer from the authorized evaluation withou
   assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", path(customer)]]);
 });
 
+test("the pinned drawer header starts at the scroll edge without a work-item padding gap", async t => {
+  const ui = await mount(t);
+  const drawer = await ui.open();
+  const header = drawer.querySelector("header");
+  assert.equal(ui.window.getComputedStyle(drawer).paddingTop, "0px");
+  const pinned = ui.window.getComputedStyle(header);
+  assert.equal(pinned.position, "sticky");
+  assert.equal(pinned.top, "0px");
+  assert.equal(pinned.zIndex, "1");
+});
+
 async function dismiss(ui) {
   button(ui.dialog(), "關閉").click();
   await until(() => !ui.document.querySelector("dialog"));
