@@ -2879,3 +2879,27 @@ Python 3.12.3，pytest 9.2.0。使用 §11.58 的 export 與 run_cases。在前�
 run_cases tests/modules/subscriptions/test_restart.py -k running_http_reader # A
 run_cases tests/modules/contracts_entitlements tests/modules/subscriptions tests/modules/ux5_subscription # B
 ```
+
+### 11.61 UC-04-A、D · 跨實例付款、承接與續約核對
+
+共同基底 64e71ab37992415c4fefa7ef52a0a13a6b97f50a，觀察 dev 04403c090d633c0a865cdd1f23fa7d3928461351。前版 faf33cf08f14b75d99d2e5c2395cd4f453c78c69，程式 69784fe01096d92be2c6710695d9394349ceadb0，回歸版 1392e5f34d01b75442b114d310143914359ec57b。沿用 §11.51 差異表。未改 UI、HTTP、事件或 migration。
+
+|觸發／驗收|來源與修改位置|前版 → 回歸版|限制|
+|---|---|---|---|
+|先啟動付款讀取端，另一實例才建立模型申辦|apps/api/src/longhao_platform/synthetic_projections.py 的 project_payment_condition 呼叫 apps/api/src/modules/subscriptions/service.py 的 matches_payment。改由 binding 讀取租戶已提交的選配|tests/modules/subscriptions/test_restart.py 的 running_payment，前版接受同客戶另一份契約的付款，修後僅本約付款通過|兩實例共用合成 SQLite、M01、M02、M14 與假網站。未模擬真實入帳|
+|同條件下公司承接、續約|guard_terms、guard_renewal 和 _CatalogSales._application_available 改用 binding。M02 service.applications.get 提供 ApplicationSnapshot|running_decision 前版拒絕可承接選配，修後承接與續約皆允許，移除目錄後皆拒絕。69784fe0 首次測試直接傳 M01 物件造成誤敗，改用正式 M02 來源後重跑前後兩版|matching/synthetic.py、analytics/portfolio.py、publication/audience.py 仍直接讀 subscriptions.records 等欄位，跨實例更新待相應 owner 驗證，未改這三處|
+|跨卡接合|§11.59 七份提案|[前版快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52264922969/job/161627511956) CRM 訂閱數、G14 退款預覽、M11 記憶庫及 PG 缺序四敗，後四工作跳過|待 M10、M11、M14 與事件 steward 接合，退款 shallow patch 衝突仍待 owner|
+|operational_acceptance_sha、ux_v5_acceptance_report|均缺|未鎖候選|正式最小權限、持久化、同版快檢、獨審、完整 CI、Windows 1440×900 繁中與合併驗收待驗。VM 未啟動服務|
+
+沿用 §11.58 的 export 和 run_cases。前版 git archive 副本僅覆入回歸版 test_restart.py 執行 A，退出 1，兩敗。B 包含 A，C 按收集順序輪流分四組。
+
+```bash
+run_cases tests/modules/subscriptions/test_restart.py -k 'running_payment or running_decision' # A
+run_cases tests/modules/contracts_entitlements tests/modules/subscriptions tests/modules/catalog/test_ux5_catalog_sales.py # B
+d=$(mktemp -d)
+run_cases --collect-only tests/modules/ux5_subscription | grep '::' > "$d/list"
+split -n r/4 "$d/list" "$d/group"
+for file in "$d"/group*; do run_cases $(cat "$file"); done # C
+```
+
+回歸版 B 106 過，C 四組並行各 26、26、26、25 過，退出碼全為 0。共 209 過、0 跳過，各組一則 TestClient 的 httpx 棄用警告。
