@@ -769,3 +769,49 @@ python3 -m pytest -q --collect-only tests/modules/report_signature/test_ux5_post
 # hosted PG16 重現
 python3 -m pytest -q tests/modules/report_signature/test_ux5_postgres_recovery.py::test_unknown_signature_is_recovered_across_processes_without_a_second_signature
 ```
+
+## PR #681 獨審退修，回呼早到、補發與歷史檢視（§0.7）
+
+Codex 退回的基準為 `6cedab03d3c9bda14ef764d2d8a70116c26b909a` → `0b5bb49c015f3a632f87666c4657c117b1406595`。本輪沿用上方差異表。程式及測試至 `d1b84729765f9ac5cb68218af4511ef2916f65af`，最後文件提交的完整 SHA 以 PR head 與看板為準。計數依序為請求、簽章、發布件。
+
+| 觸發情境 | 依據及修正位置 | 舊版重現 → 回歸 |
+| --- | --- | --- |
+| 1. UC-07-B 503 後成功回呼先到，查回同工作階段卻失敗 | M07 `report_signature/service.py` 的 `receive_analyst_signature` 保存待查事件。`signing.py` 的 `observe`、`_facts`、`query_original` 依租戶及原請求留存參照、兩個摘要與證據 ID。僅供應商按原請求查回的參照可綁定。 | `test_manual_evidence_before_query[lost_failed]` 原回 failed。修正後查詢及再查為 unknown，S07.2 顯示 mismatch，單筆和批次 409，(1,0,0)。首次窄測發現重複失敗回呼影響已取消請求，`e1fbe863` 限制已結案時的觀察條件，合法取消、查無、重試均過。 |
+| 2. UC-07-B-E01 待找回或 worker 人工對帳期間收到錯摘要 | 同一觀察紀錄比對 M07 固定報告和請求摘要，`contradicted` 持續隔離。重啟沿用 `postgres_repository.py` 讀寫的 `core.idempotency_record` 與 `report.command_response`，未新增 migration。 | lost_bundle 和 worker_content 原回 established。修正後即使再查成功並補送正確回呼也維持 (1,0,0)。兩種合法遲到回呼均 (1,1,1)。PG 新增 `test_manual_callback_survives_restart_before_and_after_lookup` 三例，待 hosted PG16。 |
+| 3. UC-07-C／06-D 儲存修復時已失去決策依據 | `research/signing.py` 的 `decision_stop` 核對 M05 案件、來源、候選、事件、標的、投組與 `DecisionResearchPort.stop`。M08 原工作經 `ReplacedPackageGuard.verify`，補發經 `synthetic_projections.recover_signed_publications` 與 `bundle_ready`，S07.2 由 `_reading` 及 `_outcome_blocker` 顯示原因，保留已發布歷史與凍結受眾。 | 舊版撤回、原重試、衝突、採新版皆誤發 (1,1,1)，保留原決策正例過。修正後四例均 (1,1,0)，等待數 1，原因為 decision_ended、decision_conflict 或 decision_version_changed。修復前或後保留原決策皆只交付一次，會員可讀。後者在處置當下已補發，測試改以實際 action 驗證這項副作用。 |
+| 4. UC-06-C／D 用歷史 v1 畫面變更 v2 | `research/service.py` 的 `_view` 關閉歷史操作與簽署，歷史 ETag 使用高於兩個 PostgreSQL integer 版次總和的獨立正整數範圍，保留 OpenAPI 格式，`_step` 仍比對現行版。`ResearchPanels.tsx` 的 may 與 `ResearchWorkbench.tsx` 的 current 共同阻擋舊畫面命令。 | 舊 DOM 仍有要求補充和不採用，歷史 ETag 正式 POST 得 201。現行測試確認歷史零命令，直接退回或結案 412，重載現行退回 201 且簽署 409。首次 DOM 整體回歸發現下載舊稿遺失基底，`54cb6a5d` 保留下載來源，回現行必須比較再套入。 |
+| operational_acceptance_sha | 待同候選合併與營運驗收 | 尚未取得。 |
+| ux_v5_acceptance_report | 待同版繁中四屏 1440×900、1280×800 與正式驗收 | VM 未啟服務、瀏覽器或資料庫。合成身分、來源、簽署商及儲存故障，未驗正式供應商或法遵核定簽署方式。 |
+
+### 命令與結果
+
+Python 3.12，Node 22.23.5。舊版可在隔離副本用上述程式 SHA 的測試檔覆蓋 `0b5bb49c` 後重跑。舊版第一組 3 敗 2 過、第二組 4 敗 1 過、第三組 1 敗、DOM 歷史案例 1 敗，皆 exit 1。歷史與發布重現時 M07 已有本輪觀察紀錄修改，兩處待修產品程式仍與舊版相同。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+run_research_tests() {
+  python3 -B -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider -q --tb=short "$@"
+}
+run_research_tests qa/test_ux_v5_research.py -k manual_evidence_before_query
+run_research_tests qa/test_ux_v5_research.py -k repair_rechecks_decision
+run_research_tests qa/test_ux_v5_research.py -k history_cannot
+node --test --test-name-pattern='historical preview' tests/modules/research/ux5-research-page.test.mjs
+run_research_tests qa/test_ux_v5_research.py -k 'manual_evidence_before_query or repair_rechecks_decision or history_cannot or test_return_ or uc07_b or uc07_c'
+run_research_tests qa/test_ux_v5_research.py qa/test_ux_v4_research.py -k 'history_cannot or adjudicates or test_ux_v4_research'
+run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+run_research_tests --collect-only tests/modules/report_signature/test_ux5_postgres_recovery.py
+run_research_tests tests/modules/agora_review/test_{contract_worker_http,round2_review_regressions,security_automation,uat,ui_contract}.py
+run_research_tests tests/modules/research qa/test_ux_v4_recovery.py qa/test_ux_v5_foundation.py qa/test_ux_v5_research.py
+node --test --test-concurrency=2 tests/modules/{research,report_signature,decision}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs
+node --check apps/admin/tests/research-layout.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -p tsconfig.app.json --noEmit)
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_docs.py
+git diff --check 6cedab03 HEAD
+```
+
+- `e1fbe863` 的 M07 73 過、M06 53 過、PG 僅收集 65 例，exit 0。窄測對帳 15 過、發布 9 過。版面測試檔語法通過。
+- `54cb6a5d` 的 DOM 388 過，tsc、契約 372 操作／723 schema／82 事件、產生器一致性、文件與差異空白檢查 exit 0。
+- 跨模組阻擋來自舊 CI [52238177326](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52238177326)。本機 `54cb6a5d` 執行 `run_research_tests tests/modules/people/test_ux5_subflow_behavior.py -k expired_assignee` 兩敗，`run_research_tests tests/modules/crm/test_ux5_attribution_crm_flows.py -k g14_a_partial_refund` 一敗，皆 exit 1。People 的 at 將 M07 推後五分鐘，`qa/test_ux_v4_people.py:callback_body` 仍取實際時間，簽署早於請求。stdin probe 僅將合成回呼 signed_at 改取 seed.service("M07", "service")._clock()，兩例通過，未放寬產品時間檢查。CRM 以 500 指定首筆認列，退款預覽回 409 refund_allocation_exceeds_source。兩處不在本卡範圍，已請 Supervisor 協調。
+- `e1fbe863` 啟動的研究、恢復、基礎與研究 QA 聯測 160 過（574.05 秒）。`d1b84729` 修為數字 ETag 後重跑四項退修及既有簽署例外 31 過，含舊版研究 QA、現行退回及歷史結案防護另 7 過，DOM 388 過，皆 exit 0、0 跳過。Python 僅有 Starlette TestClient 棄用警告。各組有重疊，不相加計數。
