@@ -2957,3 +2957,46 @@ run_cases tests/diagnostics/test_ux5_subscription_persistence.py -k initial_look
 run_cases tests/diagnostics/test_ux5_subscription_persistence.py # B
 run_cases tests/modules/subscriptions qa/test_ux_v5_subscriptions.py -k 'restart or activation' # C
 ```
+
+### 11.65 UC-04-A 至 D · 續約收件、終止查證與開通並行復原
+
+#688 草稿接手版 `ce712d233869b07ca19c2b5b6300dbdca4b1a1bc`，共同基底 `64e71ab37992415c4fefa7ef52a0a13a6b97f50a`，抓取的 dev `04403c090d633c0a865cdd1f23fa7d3928461351`。本輪程式檢查點 `04cc7df516bf62e7c2849182184b4d13370d27e4`，保留全部祖先。§11.51 的 UX4 逐步、九例外及十三畫面狀態差異表沿用，以下更新其判斷及未驗範圍。未改 API、事件登錄、RBAC、正式 migration、前端、#692 四檔或財務程式。§11.59 的七份提案保留歷史用途，請勿在本版整包套用。
+
+#### 實跑入口
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5。使用 §11.58 的 `export`、`h` 和 `run_cases`。各行獨立執行。CRM 與 ownership_pool 有同名 conftest，92ea116b 一次混收匯入失敗，退出 2，分開重跑如下。表中僅計實際執行的測試，-k 排除者不列為略過。TestClient 和 telemetry 有棄用警告。
+
+```bash
+run_cases tests/modules/crm/test_crm_contract_worker_http.py tests/modules/ownership_pool/{test_consumer,test_ux5_postgres_recovery}.py -k 'officially_registered or sequence_gap_is or every_commit_reads' -rs # A 舊版
+run_cases tests/modules/crm/test_crm_contract_worker_http.py -k officially_registered # B
+run_cases tests/modules/ownership_pool/{test_consumer,test_ux5_postgres_recovery}.py -k 'sequence_gap_is or every_commit_reads' # C
+run_cases tests/modules/crm/{test_crm_contract_worker_http,test_ux5_renewal_inbox,test_ux5_renewal_instruction,test_ux5_renewal_refresh,test_ux5_paid_renewal}.py # D
+run_cases tests/modules/ownership_pool/{test_consumer,test_ux5_postgres_recovery}.py -k 'test_consumer or every_commit_reads or gap_filled or host_verifies' # E
+run_cases tests/modules/ownership_pool # F
+run_cases tests/modules/crm tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py # G
+python3 "$h/contract_relay_probe.py" # H
+run_cases tests/diagnostics/test_ux5_subscription_persistence.py # I
+run_cases tests/diagnostics/test_ux5_subscription_persistence.py -k competing_activation_workers # J
+run_cases tests/modules/contracts_entitlements tests/modules/subscriptions # K
+run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k 'two_service_termination_before_payment or parallel_addon' # L
+run_cases tests/modules/ux5_subscription qa/test_ux_v5_subscriptions.py # M
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs) # N
+python3 scripts/validate_contracts.py # O
+run_cases tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04 # P
+run_cases tests/modules/ownership_pool/{test_consumer,test_ux5_postgres_recovery}.py # Q
+node --check apps/admin/tests/subscription-layout.test.mjs # R
+```
+
+|觸發與正式入口|重現與修正結果|範圍與交接|
+|---|---|---|
+|CRM 訂閱清單、M11 記憶體與 PG 跳序|ce712d23 A 退出 1，3 敗。CRM 實際 23 種卻斷言 22，兩個 M11 均 applied 而非 retry。280698aa B 1 過、C 2 過，均退出 0|CRM 逐一載入登錄例，使用各自的 repository 排除同號事件被忽略，逐筆確認重播。M11 直接收件與共享路由分開核對。|
+|D-2、D-4 續約意願、已付款待啟用、不續約與終止|1d88f07f D 84 過，退出 0。workers/tasks/crm/consumer.py 的 M10EventConsumer 用 EventCatalog 取代手寫欄位與舊驗證器。通知只觸發重查，crm/synthetic_sources.py 依原期、服務鏈和各張發票重讀，source_policy.py 保留原 positional 欄位。service.py 與 ux_sources.py 共用結案寫入。|未明款、分期、客訴或其他權益不當成拒絕。明確拒絕只結束符合條件的續約商機，保留當期權益。CRM 驗證用合成來源，M14 正式收件待 LEDGER。|
+|A-4、D-3 生效前終止、錯租戶與缺序|4da98cfc F 275 過。6a1614d8 E 17 過。280698aa L 2 過，均退出 0。M11EventConsumer 以既有收件、稽核交易記錄續約。逆序 3、2、1 後重啟回補 2、3，重播無副作用。未知契約無證據仍拒絕。|M11Host.consumer_for 驗證 host 與來源租戶。M02 termination_evidence.py 的 PostgresTerminationEvidence 以 longhao_m02 唯讀查自身契約與原始 outbox。比對版本、客戶、完整信封、摘要、未曾生效，終止時間取不可變事件。只回布林，不將權利義務終了日當終止日。M11 測試使用獨立來源替身，M02 本身用 PG 驗證，正式 host 接線待 MATCH。|
+|C-2 至 C-5 送出前保留、首次查無回應、跨實例回補|25d23bf5 首跑一敗為例外訊息比對錯誤，改比錯誤碼。8f3e9a92 I 29 過。6a1614d8 I 31 過。280698aa I 30 過 1 敗，兩實例同時插入可能先碰主鍵，指定權益集合的衝突處理未涵蓋主鍵。04cc7df5 改用所有唯一鍵的衝突結果，I 31 過，退出 0。|Subscriptions.sync_active(repository=...) 直接呼叫 PostgresActivationRepository。首送前提交保留，版本衝突清除未提交快取，回執提交後通知。拒絕跨租戶、舊版覆寫及同時送出。測試以固定 M01/M02 權益、合成網站回應，沒有真實網站回執。|
+|資料庫邊界|I 使用 PG16、0001–0010 與 subscription-persistence.sql 提案，另有定價共存測試。Q 使用正式 M11 PostgresRepository、0001–0010 與 M11 reason code 及 attribution 的 ownership-pool-persistence.sql 提案。|已移除測試自建的開通寫入與讀回 SQL。人工重送的收據、申辦綁定、稽核及部分歷史資料仍由 fixture 建立。正式 migration、人工重送交易與 HTTP 生產組裝未驗收。開通 repository 未取代合成 SQLite。|
+|跨卡與退款|4da98cfc G 309 過 2 敗，退出 1。G14 預覽 409 refund_allocation_exceeds_source，F-E04 是 M14 拒收續約。04cc7df5 P 1 過 1 敗，明確終止成功，不續約仍卡 M14。|#692 未合併，保留 409 上限。合併後普通 merge origin/dev，再跑 G14 與退款候選測試。LEDGER 須裁決 M14 收件、付款反例及財務持久化。|
+|契約及事件轉送|6a1614d8 O 退出 0，359 操作、703 schema、83 事件，656 正向與 669 負向。1d88f07f H 的來源測試 1 過，轉送斷言退出 1。M10 依序套用 1–4，M11 與 M14 均零套用。|MATCH 需在既有產生器將 M11 加入 contract.renewal_instruction_recorded 並再生登錄。現 M11 只收到 4、2，均等待 1、3。M14 收到 1、3 卻回 ValidationError。待兩側接合重跑 H，不能將直接收件測試計為端到端成功。|
+|訂閱與所有權回歸|280698aa K 93 過。04cc7df5 J 獨立重跑三次各 1 過，Q 36 過，均退出 0。|M11 在兩實例間驗證重播與租戶隔離。來源未配置仍拒絕未知契約。重跑數不加總為新增案例。|
+|S04.1 至 S04.3|4da98cfc N 144 過 0 略過。04cc7df5 R 語法退出 0。|DOM 驗證沿用原畫面及 Foundation。S04.1 簽署、承接、效力、收款、權益、開通分列，保留款項與簽署未知、失敗重查。S04.2 更新條件保留草稿，容量不足或無權限不得承接。S04.3 同意、未到期、並行及退款待查分列。尚缺實機原件。|
+|待接合業務項|§11.51 B-4、B-5、C-E01、S04.2、S04.3|未驗無契約出款、主動通知、OPS 升級、容量權威來源與最早日期、明確轉派命令及待發內容來源。現有待授權人清單未提供轉派命令，不能私增共享契約或由財會代辦。LegendFlow 只測合成網站，外部可用性待供應端驗證。|
+|operational_acceptance_sha、ux_v5_acceptance_report|兩者均缺|仍為草稿，待 #692、MATCH 與 LEDGER 接合後重新驗證，快檢通過才鎖候選交 Antigravity2 獨審。核准後同 SHA 完整 CI、合併、受控 Windows 1440×900 繁中行為與原生登錄未完成。VM 未啟動產品、瀏覽器伺服器或容器。|
