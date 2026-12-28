@@ -965,6 +965,7 @@ def _successful_run_jobs(
 ) -> set[str]:
     """Verify the latest attempt and return only names proven successful."""
     url = f"https://github.com/{repo}/actions/runs/{run['id']}"
+    superseded_quick = superseded_quick or set()
     failed = run.get("conclusion") == "failure" and bool(superseded_quick)
     if (run.get("html_url") != url or run.get("status") != "completed"
             or (run.get("conclusion") != "success" and not failed)):
@@ -980,7 +981,9 @@ def _successful_run_jobs(
                 or job.get("status") != "completed"
                 or job.get("head_sha") != observation["headRefOid"]
                 or job.get("run_id", run["id"]) != run["id"]
+                or type(job.get("run_attempt", 1)) is not int
                 or job.get("run_attempt", 1) != run.get("run_attempt", 1)
+                or (skipped is not None and not {"id", "run_id", "run_attempt"} <= job.keys())
                 or not job_url or ("id" in job and job["id"] != int(job_url[1]))):
             raise ValueError("Unverified workflow job")
         result = job.get("conclusion")
@@ -1024,14 +1027,22 @@ def _merged_source(
         project, number = _pr_identity(observation)
         sha, branch = observation["headRefOid"], observation["headRefName"]
         policy = load_ci_check_policy()
+        if entry.get("auto_merge_candidate_sha") and not observation.get("workflowRuns"):
+            # With no visible PR jobs, a second head lookup could find just
+            # the dispatch and silently lose the quick check.
+            return dict(observation, _verified_merged_source=None)
         runs = _runs_by_id(observation["workflowRuns"])
         own_branch = [row for row in runs.values() if row.get("head_branch") == branch]
         own = [row for row in own_branch if str(row.get("path")).split("@")[0] == policy["workflow"]]
-        split = bool(entry.get("auto_merge_candidate_sha") and len(own) > 1)
+        expect_quick = task.get("quick_check_status") in {"success", "unknown"}
+        dispatch_seen = any(row.get("event") == "workflow_dispatch" for row in own)
+        split = bool(entry.get("auto_merge_candidate_sha") and (len(own) > 1 or (expect_quick and dispatch_seen)))
         if split:
             # Intact PR links must not let a failed split-run verification fall
             # back to a different full run and overwrite the retained URLs.
             observation = dict(observation, _verified_merged_source=None)
+            if len(own) < 2:
+                return observation
         merge = observation["mergeCommit"]["oid"]
         identity = {key: task[key] for key in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
@@ -1090,8 +1101,8 @@ def _merged_source(
                 dispatch = row["event"] == "workflow_dispatch"
                 if not dispatch and row["pull_requests"] == [] and row["run_attempt"] != 1:
                     return observation
-                names = _successful_run_jobs(repo, observation, row, dispatched=dispatch,
-                                             skipped=quick if dispatch else None)
+                allowed_skips = quick if dispatch else (set() if split else None)
+                names = _successful_run_jobs(repo, observation, row, dispatched=dispatch, skipped=allowed_skips)
                 if not full <= names:
                     return observation
             elif row in quick_runs:
@@ -1419,7 +1430,7 @@ def candidate_check_evidence(
     head = str(observation.get("headRefOid") or "")
     unknown = {"status": "unknown", "url": "", "detail": "GitHub Actions evidence unavailable"}
     if (not re.fullmatch(r"[0-9a-f]{40}", head) or observation.get("workflowRunLookupFailed")
-            or observation.get("_verified_merged_source", True) is None):
+            or ("_verified_merged_source" in observation and observation["_verified_merged_source"] is None)):
         return dict(unknown), dict(unknown), set()
     try:
         rows = observation["workflowRuns"] if "workflowRuns" in observation else workflow_runs_for_head(repo, head)

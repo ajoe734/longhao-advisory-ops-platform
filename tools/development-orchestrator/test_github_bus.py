@@ -1504,7 +1504,7 @@ class FakeGitHub:
                  "detailsUrl": job["html_url"]}
                 for run in self.runs if run["head_sha"] == self.pr["headRefOid"] for job in self.jobs[run["id"]]
                 if run["id"] != getattr(self, "hidden_run", None)
-                and job["id"] != getattr(self, "hidden_job", None)]
+                and job.get("id") != getattr(self, "hidden_job", -1)]
             return ok({**self.pr, "statusCheckRollup": rollup})
         if args[:2] == ["pr", "merge"]:
             assert args[args.index("--match-head-commit") + 1] == self.pr["headRefOid"]
@@ -2672,6 +2672,7 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                 dispatch = event == "workflow_dispatch"
                 self.hub.hidden_run = full["id"] if dispatch else None
                 self.hub.finish(full, **({"quick-checks": "skipped"} if dispatch else {}))
+                self._split_metadata()
                 self.assertEqual(self._verdict(), ("success", "success"))
         with mock.patch.dict(old, created_at=full["created_at"]):
             self.assertNotEqual(self._verdict()[0], "success")
@@ -2690,6 +2691,10 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                 with self.subTest(links=links, run=run["id"], change=change), mock.patch.dict(run, change):
                     self.assertNotEqual(self._verdict()[0], "success")
             jobs = self.hub.jobs[run["id"]]
+            for field in ("id", "run_id", "run_attempt"):
+                with self.subTest(missing=field), mock.patch.dict(jobs[0]):
+                    del jobs[0][field]
+                    self.assertNotEqual(self._verdict()[0], "success")
             for job in jobs:
                 if job["conclusion"] != "success":
                     continue
@@ -2710,6 +2715,17 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
             github_bus._FINISHED_RUN_JOBS.clear()
             self.assertEqual(self.sync()["status"], "integrating")
         self.hub.broken = None
+        self.assertEqual(self.sync()["status"], "acceptance")
+
+    def test_merged_split_ci_does_not_fall_back_to_dispatch_when_quick_disappears(self):
+        quick, full, _ = self._merged_split_ci()
+        for run in (quick, full):
+            with mock.patch.dict(run, head_sha="b" * 40):
+                for _ in range(2):
+                    self.assertEqual(self.sync()["status"], "integrating")
+        self.hub.hidden_run = None
+        with mock.patch.dict(quick, head_sha="b" * 40):
+            self.assertEqual(self.sync()["status"], "integrating")
         self.assertEqual(self.sync()["status"], "acceptance")
 
     def test_merged_split_ci_manual_rerun_requires_matching_attempt_before_merge(self):
