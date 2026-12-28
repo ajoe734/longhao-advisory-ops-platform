@@ -70,7 +70,13 @@ interface Props { fetcher: typeof fetch; identity: DevIdentity | null }
 export function CloseWorkspace({ fetcher, identity, period }: Props & { period: string | null }) {
   const [revision, setRevision] = useState(0);
   const { operator } = roles(identity);
+  const [exportId, setExportId] = useState("");
   const changed = () => setRevision(n => n + 1);
+  function lookupExport(id: string) {
+    // The same receipt determines the export list, journal status and close readiness.
+    setExportId(id);
+    changed();
+  }
   return <>
     <section className="panel">
       <h2>月結就緒</h2>
@@ -90,7 +96,7 @@ export function CloseWorkspace({ fetcher, identity, period }: Props & { period: 
     {operator && <NewRun fetcher={fetcher} done={changed} />}
     {period && <Period key={period + "/" + revision} fetcher={fetcher} identity={identity} period={period} changed={changed} />}
     <Corrections changed={changed} fetcher={fetcher} identity={identity} />
-    <Exports key={revision} fetcher={fetcher} />
+    <Exports key={revision} id={exportId} lookup={lookupExport} fetcher={fetcher} />
   </>;
 }
 
@@ -296,9 +302,8 @@ const exportStates: Record<string, string> = {
   acknowledged: "會計已接收", failed: "會計拒收，可重新匯出",
 };
 
-function Exports({ fetcher }: { fetcher: typeof fetch }) {
-  const [id, setId] = useState("");
-  const { record, error, reload } = useFinanceRecord<AccountingExport>(
+function Exports({ fetcher, id, lookup }: { fetcher: typeof fetch; id: string; lookup: (id: string) => void }) {
+  const { record, error } = useFinanceRecord<AccountingExport>(
     fetcher, id ? "/finance/accounting-exports/" + encodeURIComponent(id) : null,
   );
   const row = record?.value;
@@ -308,7 +313,7 @@ function Exports({ fetcher }: { fetcher: typeof fetch }) {
       <table className="m14-table-scroll">
         <thead><tr><th>匯出</th><th>期間</th><th>狀態</th><th>借貸合計</th><th>外部回執</th></tr></thead>
         <tbody>{items.map(item => <tr key={item.id}>
-          <td><button type="button" onClick={() => item.id === id ? reload() : setId(item.id)}>{item.id}</button></td>
+          <td><button type="button" onClick={() => lookup(item.id)}>{item.id}</button></td>
           <td>{item.period_start} 至 {item.period_end}</td><td>{exportStates[item.state] ?? item.state}</td>
           <td>{money(item.debit_total)} ／ {money(item.credit_total)}</td><td>{item.acknowledgement_ref ?? "待外部回執"}</td>
         </tr>)}</tbody>
@@ -319,7 +324,7 @@ function Exports({ fetcher }: { fetcher: typeof fetch }) {
     {row && <section aria-label="匯出批次明細">
       <h3>匯出 {row.id} · {exportStates[row.state] ?? row.state}</h3>
       {["prepared", "exported", "partially_acknowledged"].includes(row.state) && <StatePanel kind="unknown" request={row.id} owner="財會"
-        sent={row.created_at} last={row.updated_at} guidance="請查原批次回執，相同分錄不會重新匯出。" query={reload} />}
+        sent={row.created_at} last={row.updated_at} guidance="請查原批次回執，相同分錄不會重新匯出。" query={() => lookup(row.id)} />}
       <dl>
         <dt>筆數</dt><dd>{row.entry_count}</dd>
         <dt>科目／稅務對照</dt><dd>{row.account_mapping_version} ／ {row.tax_mapping_version}</dd>
