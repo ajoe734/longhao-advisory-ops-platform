@@ -2,6 +2,32 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
+## 2026-12-29 同步 #692 後的交審依據
+
+[PR #700](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/700) 原 head `6737bd57849a08886c7e669afcfd0ae10eb613bf` 的[快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52320090468/job/161812478130) 僅 CRM G14 失敗。從 `119d399a4881e0019730a12136faf20c23dd20e8` 普通合併已含 [#692](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/692) 的 `dev@640649903569935fa3451967f363dddb0c3f2010`，得到實測版本 `dae27d208b126db8d9f1423d3aebd151f0d007a5`。合併前後本卡 21 檔內容一致。隨後只更新本檔，最終 SHA 與對應快檢見 PR 和交審紀錄。
+
+| 驗收項 | 本次結果及對照 | 證據範圍 |
+|---|---|---|
+| CRM G14 撤約後退款 | 原版預覽回 409。#692 的 [G14](../crm/test_ux5_attribution_crm_flows.py) 限合成月結使用四週期間。原案及五個期間案例共 6 通過，CRM 全組 235 通過 | 本卡未改 CRM 或退款邏輯。與 UC-03 的契約處理建議 G14 分開計 |
+| R1／UC-03-A | [即時可售](test_ux5_staff_sales.py) 與 [型錄拒絕](../catalog/test_ux5_catalog_sales.py) 涵蓋停售、報價矛盾及來源中斷，三者皆不列入可申辦。其他合資格列、原收據與歷史仍在 | 選填 `PortfolioMatchingCandidate.sale_status` 僅附於審查人當前合資格列。產生器一致，無事件、權限或 migration 變更 |
+| R2／UC-03-B、S03.2 | 原審查探測無變動送出 0 次。持續中斷、恢復、撤回錯誤無匹配依序送出 0、1、1 次。正式 App 經 TestClient 在三寬重載前後均能篩選並還原 5 → 2 → 5 列，頁面與抽屜均說明停用原因。1280、1440、1600 重評各 1、0、0 次，切換業務均為 403 | 合計評次、原收據、活動、稽核及 outbox 各增 1。JSDOM 與行程內 HTTP 無監聽。下方[時序反例](#2026-12-29-三寬收據的讀取時序)亦納入離線收據回歸 |
+| P9／UC-03-C | [已售兩項均可承接](test_ux5_service_scope.py) 及 [無法歸屬、未評與待重評仍阻擋](test_ux5_reassessment_invariant.py) 通過。原 12,870 種含更新的短歷史照跑 | 合成投影。P5 由 UX5-SUBSCRIPTION 負責，未合入 #688 |
+| `operational_acceptance_sha` | 未登錄。待獨審、完整檢查及新版合併後，以 merge SHA 重跑 | 不沿用 #613 結果 |
+| `ux_v5_acceptance_report` | 未登錄。DEV-22 更新固定產品版與操作條件後，重收 S03.1、S03.2 繁中 Windows Chrome／Edge 1440×900 | 需核對實際篩選、拒絕、恢復及固定表頭捲動。其餘限制與待核定政策見[需要先知道的事](#需要先知道的事) |
+
+### 重跑範圍
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5。使用[既有環境與 run_matching_suite](#本輪實跑與重現命令)，另設 `LONGHAO_DECISION_SQLITE_PATH=:memory:`。下列各組獨立計數，有重疊。本節命令均已結束，退出碼 0。除另列者外，沒有失敗、略過或預期失敗。
+
+- `run_matching_suite tests/modules/crm` 用 pytest 預設匯入。G14 單組另指定 `tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling tests/modules/crm/test_ux5_attribution_refund_periods.py`。
+- [整組匹配、型錄與 QA、離線收據、Node 的命令](#2026-12-29-舊鍵重播遇到同版異動) 依序 378、31、117、188 通過。匹配另略過 13 項 PostgreSQL 多連線測試，含 migration 5 項、復原 8 項，待授權的 hosted 工作驗證。
+- `run_matching_suite tests/modules/kyc_suitability`、`run_matching_suite tests/modules/contracts_entitlements` 依序 38、49 通過。[訂閱選測](#本次回歸與重現) 9 通過、67 未選。
+- `python -B -m pytest -q -p no:cacheprovider --tb=short` 分別跑 `tests/e2e/ux5_uat/test_ci_integration.py` 和 `tests/test_run_quick_checks.py`。結構測試 50 通過，快檢選案 42 通過。
+- [原探測](#2026-12-29-三寬收據與退修複驗) 的 `reevaluate_enabled.mjs`、`r2-unavailable.py`、`uat-app-bridge.py` 通過。另在暫存探測把篩選移至開抽屜前，按「顯示全部組合」後比對原五筆名稱與次序。正式測試見 [matching.mjs](../../e2e/ux5_uat/matching.mjs) 的 `compare` 與 [抽屜回歸](ux5-clarification-case.test.mjs)。
+- `npm run typecheck --prefix apps/admin`、`npm run build --prefix apps/admin` 通過，Vite 提示主檔超過 500 kB。依[契約與文件命令](#本次回歸與重現) 驗證 358 操作、702 schema、82 事件，合成模式載入 14 模組。另跑 `python scripts/validate_sql.py` 檢查 14 個 SQL 檔、2,819 個敘述，以及 `git diff --check 64064990...HEAD`。
+
+另以 `git merge-tree --write-tree dae27d20 0cad6205b2e80b691e87e29a6e66f9e482744d03` 預演 #688，無衝突。在 `git archive` 匯出的 `4dcd3b7daeeab22504cdb8d64f9c078bbcacf2c8` 重跑[訂閱預演兩條命令](#2026-12-29-三寬收據與退修複驗)，契約產生器一致，16 通過、128 未選。這組僅供共用檔整合比對。
+
 ## 2026-12-28 合併後退修
 
 Claude 對 #613 候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 的合併版 `991d0cf8cdb4fe0717008e928b6dc0a28cfb1599` 裁決退回。以下 R1、R2 專指這次裁決。兩項在 #654 `313f3a1fdd0eb69b8635773cbe96caff33ff767c` 和本次基準 `dev@04403c090d633c0a865cdd1f23fa7d3928461351` 也成立。沿用已發布分支合併 dev，`32101069050cc91a98f6461d40b110190c268736` 的檔案樹與基準相同。第一版回歸為 `013b50c0291a72104c62bad1a4cc0cea242a17d0`。補強舊鍵重播後的產品與測試版本為 `03fe7f527541cf7290b0994c318c0f4be4238d68`，含文件的分支 SHA 見 [PR #700](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/700)。
