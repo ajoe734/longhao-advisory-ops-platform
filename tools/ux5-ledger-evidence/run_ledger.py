@@ -100,8 +100,12 @@ def capture(out, expected):
         result = subprocess.run(cmd, cwd="product", stdout=log, stderr=subprocess.STDOUT,
                                 env=dict(os.environ, PYTHONPATH=os.pathsep.join(["apps/api/src", "."]),
                                          PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", LONGHAO_DECISION_SQLITE_PATH=":memory:"))
-    if expected["lane"] == "pg" and not result.returncode:
-        write(out / "results.json", junit(out / "junit.xml"))
+    if expected["lane"] == "pg" and (out / "junit.xml").exists():
+        try:
+            results = junit(out / "junit.xml")
+        except (KeyError, ValueError, ET.ParseError) as error:
+            results = {"rejected": str(error)}
+        write(out / "results.json", results)
     write(out / "receipt.json", dict(expected, files=index(out), exit=result.returncode))
     sha = digest(out / "receipt.json")
     print(expected, "receipt SHA256", sha, flush=True)
@@ -109,6 +113,11 @@ def capture(out, expected):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["pair"]:
+        _, tool, run, pg, pg_sha, edge, edge_sha = sys.argv[1:]
+        verify(Path(pg), binding("pg", tool, run), pg_sha)
+        verify(Path(edge), binding("edge", tool, run), edge_sha)
+        sys.exit(0)
     action, folder, lane, tool, run, *args = sys.argv[1:]
     context = binding(lane, tool, run)
     if action == "capture" and not args:
