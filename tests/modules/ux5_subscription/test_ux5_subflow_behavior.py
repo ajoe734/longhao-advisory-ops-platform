@@ -1510,6 +1510,16 @@ def test_two_service_termination_before_payment_revokes_both_entitlements(harnes
     assert ended.body["state"] == "terminated"
     h.world.tick()
     _assert_termination_history(h, contract, was_effective=False)
+    binding = h.world.modules["M11"]
+    snapshot = binding.repository.snapshot()
+    event, = [e for e in h.world.events if e["event_type"] == "contract.terminated"
+              and e["aggregate_id"] == contract]
+    key = (event["tenant_id"], "M11", "M02", event["event_id"])
+    assert snapshot.inbox[key].result_code == "termination_before_effect"
+    assert (event["tenant_id"], contract) not in snapshot.contracts
+    assert (event["tenant_id"], customer) not in snapshot.current_assignment
+    assert binding.consumer.consume(event).status == "duplicate"
+    assert binding.repository.snapshot() == snapshot
     rows = h.call("member-a", "GET", f"/customers/{customer}/entitlements").body["items"]
     assert {row["service_code"]: row["state"] for row in rows if row["contract_id"] == contract} == {
         code: "revoked" for code in TWO_SERVICES

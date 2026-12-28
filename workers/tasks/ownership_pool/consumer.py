@@ -1,6 +1,7 @@
 """M11 inbound event consumer.
 
-M11 is a registered consumer (events/registry.json) of ``contract.effective`` /
+M11 processes the complete contract stream, including renewal instructions,
+``contract.effective`` /
 ``contract.terminated`` / ``contract.service_ended`` and keeps a local read-model
 of paid-service windows fed by them (``StoreState.contracts`` /
 ``service_ends``) — this is exactly the "M11需重新查全部付費服務" guidance on
@@ -21,6 +22,8 @@ redevelopment, with no sales assignment and therefore no sales award.
 """
 from __future__ import annotations
 
+from longhao_platform.contracts import EventCatalog, ROOT
+from longhao_platform.types import PlatformError
 from longhao_platform.event_ordering import is_sequence_gap
 
 from dataclasses import dataclass
@@ -54,6 +57,11 @@ _CONTRACTS: dict[str, tuple[str, str, set[str], str]] = {
         {"contract_id", "customer_id", "effective_at", "service_starts_at", "service_ends_at"},
         "customer_confidential",
     ),
+    "contract.renewal_instruction_recorded": (
+        "M02", "contract",
+        {"contract_id", "customer_id", "contract_service_ids", "decision", "service_ends_at", "recorded_at"},
+        "customer_confidential",
+    ),
     "contract.terminated": (
         "M02", "contract",
         {"contract_id", "customer_id", "terminated_at", "refund_evaluation_required"},
@@ -79,13 +87,22 @@ class ConsumeResult:
 
 
 class M11EventConsumer:
-    def __init__(self, repository: InMemoryRepository, restriction: RestrictionPort, *, clock=utc_now) -> None:
+    def __init__(self, repository: InMemoryRepository, restriction: RestrictionPort, *, clock=utc_now, verify_termination=None) -> None:
+        self._verify_termination = verify_termination
+        self._catalog = EventCatalog.load(ROOT / "events/registry.json")
         self.repository = repository
         self.restriction = restriction
         self._clock = clock
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
+        if envelope["aggregate_type"] == "contract":
+            try:
+                self._catalog.validate(envelope)
+            except PlatformError as exc:
+                raise ValidationError("invalid contract event", code="event_schema_invalid") from exc
+            if envelope["aggregate_id"] != envelope["payload"]["contract_id"]:
+                raise ValidationError("contract mismatch", code="event_schema_invalid")
         tenant_id = envelope["tenant_id"]
         event_id = envelope["event_id"]
         key = (tenant_id, "M11", envelope["producer"], event_id)
@@ -93,7 +110,10 @@ class M11EventConsumer:
         def transaction(state: StoreState) -> ConsumeResult:
             existing = state.inbox.get(key)
             if existing:
-                if existing.payload_sha256 != envelope["payload_sha256"]:
+                if (existing.payload_sha256 != envelope["payload_sha256"]
+                        or existing.sequence_no != envelope["sequence_no"]
+                        or existing.event_type != envelope["event_type"]
+                        or existing.aggregate_id != envelope["aggregate_id"]):
                     raise ConflictError("event_id was replayed with a different payload", code="inbox_payload_mismatch")
                 if existing.status != "retry":
                     return ConsumeResult("duplicate", existing.result_code)
@@ -109,7 +129,11 @@ class M11EventConsumer:
                 ),
                 default=0,
             )
-            if is_sequence_gap("M11", envelope, last_sequence):
+            # A missing renewal must never let termination overtake activation,
+            # even during a rolling upgrade of the routing registry.
+            gap = (envelope["sequence_no"] > last_sequence + 1 if envelope["aggregate_type"] == "contract"
+                   else is_sequence_gap("M11", envelope, last_sequence))
+            if gap:
                 state.inbox[key] = self._receipt(envelope, "retry", "sequence_gap", None)
                 return ConsumeResult("retry", "sequence_gap")
             if envelope["sequence_no"] <= last_sequence:
@@ -143,6 +167,10 @@ class M11EventConsumer:
         event_type = envelope["event_type"]
         payload = envelope["payload"]
         tenant_id = envelope["tenant_id"]
+        if envelope["aggregate_type"] == "contract":
+            window = state.contracts.get((tenant_id, payload["contract_id"]))
+            if window and window.customer_id != payload["customer_id"]:
+                raise ValidationError("contract customer mismatch", code="event_schema_invalid")
         if event_type == "contract.effective":
             contract_id = payload["contract_id"]
             window = ContractWindow(
@@ -162,9 +190,13 @@ class M11EventConsumer:
                 correlation_id=envelope["correlation_id"], causation_id=envelope["event_id"],
             )
             return "contract_window_recorded"
+        if event_type == "contract.renewal_instruction_recorded":
+            return "renewal_instruction_observed"
         if event_type == "contract.terminated":
             window = state.contracts.get((tenant_id, payload["contract_id"]))
             if not window:
+                if self._verify_termination and self._verify_termination(envelope):
+                    return "termination_before_effect"
                 raise NotFoundError("contract referenced by event was not found")
             window.terminated_at = self._time(payload["terminated_at"])
             return "contract_termination_recorded"
@@ -298,7 +330,7 @@ class M11EventConsumer:
                 require_uuid(envelope["causation_id"], "causation_id")
         except ValidationError as exc:
             raise ValidationError("event envelope identifiers must be UUIDs", code="event_schema_invalid", field_name=exc.field_name) from exc
-        if set(envelope["payload"]) != payload_fields:
+        if not isinstance(envelope["payload"], dict) or set(envelope["payload"]) != payload_fields:
             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")

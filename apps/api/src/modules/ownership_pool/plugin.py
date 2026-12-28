@@ -107,6 +107,10 @@ def _synthetic(runtime: Any) -> OwnershipPoolService:
         raise RuntimeError("M11 synthetic world unavailable")
     from workers.tasks.ownership_pool.consumer import M11EventConsumer
 
+    def verify_termination(envelope):
+        verify = world.service("M02", "verify_termination")
+        return verify is not None and verify(envelope)
+
     repository = InMemoryRepository()
     evidence = FakeEvidencePort()
     restriction = FakeRestrictionPort()
@@ -114,7 +118,7 @@ def _synthetic(runtime: Any) -> OwnershipPoolService:
     world.bind(
         MODULE_ID,
         repository,
-        consumer=M11EventConsumer(repository, restriction),
+        consumer=M11EventConsumer(repository, restriction, verify_termination=verify_termination),
         evidence_sink=lambda tenant, asset_id, record: evidence.register(tenant, asset_id),
         service=service,
         restriction=restriction,
