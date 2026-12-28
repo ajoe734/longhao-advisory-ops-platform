@@ -967,3 +967,29 @@ def test_expiry_after_lookup(desk, monkeypatch, race):
     assert signature["can_retry"] is ordinary
     assert desk.sign(desk.get(f"/report-versions/{version['id']}")).status_code == (202 if ordinary else 409)
     assert desk.count() == (2 if ordinary else 1, 0, 0)
+
+
+def test_analyst_adjudicates_existing_report(desk):
+    from tests.modules.research.test_ux5_review_subflow_behavior import step
+
+    path, version = desk.ready(decision_handoff(desk.client))
+    issue = {"category": "source", "description": "補充營收依據", "responsible_role": "research_ops"}
+    raised = step(desk.client, path, "return-to-source", {"issues": [issue]})
+    assert raised.status_code == 201
+    key = raised.json()["open_issues"][0]["id"]
+    body = {"issue_ids": [key], "note": "核對說明正確"}
+    for index in range(2):
+        before = workspace(desk.client, path)
+        reply = step(desk.client, path, "issue-responses", {"responses": [{"issue_id": key, "response": "補件說明"}]})
+        assert reply.status_code == 201
+        assert "resolve_issues" in reply.json()["allowed_actions"]
+        assert desk.sign(version).status_code == 409
+        assert step(desk.client, path, "issue-resolutions", body, snapshot=before).status_code == 412
+        assert step(desk.client, path, "issue-resolutions", body, actor="analyst-reviewer").status_code == 409
+        if index == 0:
+            returned = step(desk.client, path, "return-to-source", {"issues": [{**issue, "issue_id": key, "description": "補件無關"}]})
+            assert returned.status_code == 201
+            assert [(row["id"], row["state"]) for row in returned.json()["open_issues"]] == [(key, "open")]
+    resolved = step(desk.client, path, "issue-resolutions", body)
+    assert resolved.status_code == 201 and resolved.json()["stage"] == "ready_to_sign"
+    assert desk.sign(version).status_code == 202

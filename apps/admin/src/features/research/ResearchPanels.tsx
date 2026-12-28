@@ -160,6 +160,21 @@ export function IssueList({ api, snapshot, onChanged }: Panel) {
     <h3 id="research-issues">退修問題（未解決 {open.length}，已解決 {done.length}）</h3>
     {open.length > 0 && <ol className="research-issues">{open.map((row) => <li key={row.id}>
       <IssueText issue={row} />
+      {value.report && value.selected_version_id === value.report.current_version_id && value.allowed_upload &&
+        row.raised_as === "analyst" && row.state === "answered" && may(value, "resolve_issues") &&
+        <fieldset disabled={answer.busy || !!answer.retry}>
+          <legend>核對本題補件</legend>
+          <label>確認依據或再次退回原因
+            <textarea rows={2} maxLength={200} value={text[row.id] ?? ""}
+              onChange={(event) => setText((now) => ({ ...now, [row.id]: event.target.value }))} /></label>
+          <button type="button" disabled={!text[row.id]?.trim()}
+            onClick={() => void answer.send(["issue-resolutions", { issue_ids: [row.id], note: text[row.id]!.trim() }],
+              idempotencyKey("research-resolve"), "已確認本題解決。")}>確認本題已解決</button>
+          {may(value, "return_to_source") && <button type="button" disabled={!text[row.id]?.trim()}
+            onClick={() => void answer.send(["return-to-source", { issues: [{ issue_id: row.id, category: row.category,
+              responsible_role: row.responsible_role, description: text[row.id]!.trim() }] }],
+              idempotencyKey("research-return"), "已退回同一問題，待補件後再核對。")}>退回同一問題</button>}
+        </fieldset>}
       {may(value, "respond_issues") && row.state === "open" && <label>回覆與變更位置
         <textarea rows={2} maxLength={200} value={text[row.id] ?? ""} disabled={answer.busy || !!answer.retry}
           onChange={(event) => setText((now) => ({ ...now, [row.id]: event.target.value }))} /></label>}
@@ -171,7 +186,7 @@ export function IssueList({ api, snapshot, onChanged }: Panel) {
         idempotencyKey("research-answer"), "已送回原覆核點。")}>送回覆核</button>
       <span id="research-answer-rule"> 所有待回覆問題都填寫後才能送回。回覆不會自動解除問題。</span>
     </p>}
-    <CommandState command={answer} working="正在送回…" retry="重試同一筆回覆" />
+    <CommandState command={answer} working="正在送出…" retry="重試同一筆操作" />
     {done.length > 0 && <details><summary>已解決的問題（{done.length}）</summary>
       <ol className="research-issues">{done.map((row) => <li key={row.id}><IssueText issue={row} /></li>)}</ol></details>}
   </section>;

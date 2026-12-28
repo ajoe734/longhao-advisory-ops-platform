@@ -293,3 +293,19 @@ test("S06.2 private content is refused by place, and the draft and summary stay"
   assert.equal(document.querySelector('[name="change_summary"]').value, "補充");
   assert.match(page(), /研究全文/);
 });
+
+for (const resolve of [true, false]) test("analyst adjudicates a reply on an existing report: " + resolve, async t => {
+  const own = issue("來源", { raised_as: "analyst", state: "answered", responsible_role: "research_ops" });
+  const server = await mount(t, workspace({ allowed_upload: true, stage: "source_insufficient",
+    allowed_actions: ["resolve_issues", "return_to_source"], open_issues: [own, issue("其他", { state: "answered" })] }));
+  const fields = document.querySelectorAll(".research-issues textarea");
+  assert.equal(fields.length, 1);
+  assert.ok(button("確認本題已解決").disabled);
+  await type(fields[0], " 核對說明 ");
+  await click(button(resolve ? "確認本題已解決" : "退回同一問題"));
+  const [post] = server.posts;
+  assert.equal(post.etag, '"11"');
+  assert.equal(post.url, "/review-cases/case/" + (resolve ? "issue-resolutions" : "return-to-source"));
+  assert.deepEqual(post.body, resolve ? { issue_ids: ["來源"], note: "核對說明" }
+    : { issues: [{ issue_id: "來源", description: "核對說明", category: "source", responsible_role: "research_ops" }] });
+});
