@@ -2941,3 +2941,19 @@ run_cases tests/modules/ux5_subscription -k uc04_c # D
 run_cases tests/diagnostics/test_ux5_subscription_persistence.py # E
 run_cases tests/modules/subscriptions/test_restart.py qa/test_ux_v5_subscriptions.py -k 'lost_activation or bound_to_the_event' # F
 ```
+
+### 11.64 UC-04-C-E01 首次查詢網站無回應時保存查詢計畫
+
+#688 共同基底 64e71ab37992415c4fefa7ef52a0a13a6b97f50a。前版 c3d9e593298d52a818c1b71ab23650f2e421933a，重現版 4c6bfa102da41d78d3470d498e563813f85dab1d，修正版 d5f29636b89c1e7a0dcdc055ee87724028893f8d。沿用 §11.51 差異表、§11.58 的 export 和 run_cases，另設 PYTHONDONTWRITEBYTECODE=1。
+
+|觸發／驗收|位置與邊界|重現 → 修正與命令|限制|
+|---|---|---|---|
+|S04.1 首次查詢逾時，無最近回答時間|apps/api/src/modules/subscriptions/service.py 的 sync_active 留下 pending。database/proposals/ux-v5/subscriptions/ 下 subscription-persistence.sql 與 subscription-persistence-contract.md §2.2 補存排程、到期升級及首次送出保留。tests/diagnostics/test_ux5_subscription_persistence.py 的 _LiveSync、_store、_load 使用服務狀態與提案表|A 舊版兩例 last_checked_at 非空限制失敗，退出 1。修正後 A 兩過，退出 0。B 含 A 與 test_pending_first_send_rechecks_contract_after_outage 共 27 過，退出 0。未答期間零外送、拒絕人工重送，恢復後回補零送或首次一送，禁止倒退及改寫送出時間，終止後拒絕保留|隔離 PG 套用 0001..0010 與提案。測試橋接不等於正式 repository，外送數來自合成 provider。未部署 migration，正式 CAS、提交後派送、授權與稽核原子性待接合|
+|訂閱重啟、開通|未變更 API、事件、畫面或實際服務|C 18 過，9 篩除，0 跳過，退出 0，TestClient 棄用警告 1|未驗外部網站|
+|operational_acceptance_sha、ux_v5_acceptance_report|[前版快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52322892366/job/161821856249)|M10 訂閱數、G14 退款預覽 409、M11 記憶庫和 PG 缺序四敗，後四工作跳過|§11.59 跨卡提案和退款 patch 待協調，未鎖候選。兩驗收均缺，待同版快檢、獨審、完整 CI、Windows 1440×900 繁中及合併驗收|
+
+```bash
+run_cases tests/diagnostics/test_ux5_subscription_persistence.py -k initial_lookup_outage # A
+run_cases tests/diagnostics/test_ux5_subscription_persistence.py # B
+run_cases tests/modules/subscriptions qa/test_ux_v5_subscriptions.py -k 'restart or activation' # C
+```
