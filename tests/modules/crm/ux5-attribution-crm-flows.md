@@ -329,10 +329,10 @@ run_crm_regression $(awk '/^FAILED qa/{print $2}' /tmp/ux16-521386.log) qa/test_
 
 ## UX5-ATTRIBUTION-DEV-17｜撤約後退款的期間回歸
 
-本節更新 [UC-12 工作包](../../../project/ux-v5-workpackets/UX5-ATTRIBUTION.md) §4 的工程證據。前文各輪結果保留在當時版本。這次只修 G14 的合成月結，未修改正式認列、佣金、歸屬、QA helper、HTTP、事件、資料庫或畫面。無 migration 或回填。
+本節更新 [UC-12 工作包](../../../project/ux-v5-workpackets/UX5-ATTRIBUTION.md) §4 的工程證據。前文各輪結果保留在當時版本。本卡修正 G14 的合成月結及退款提案測試在淺層取碼時使用的基準，未修改正式認列、佣金、歸屬、QA helper、HTTP、事件、資料庫或畫面。無 migration 或回填。
 
 - 分支 `codex/ux5-attribution-dev-17`，基準 `origin/dev` **`04403c090d633c0a865cdd1f23fa7d3928461351`**（含 #678、#665）。
-- [G14](test_ux5_attribution_crm_flows.py) 修正 `3b2bc291a57cd660dcc82108658064320413b069`，加入[期間回歸](test_ux5_attribution_refund_periods.py) 後的測試版 **`35f404f706b407243f6d86b1616fe3eb446cddfc`**。其後只補本文。最終 head、快速檢查與交審版本見同一 PR 及本卡 handoff。兩次 checkpoint 均未交審。
+- [G14](test_ux5_attribution_crm_flows.py) 修正 `3b2bc291a57cd660dcc82108658064320413b069`，加入[期間回歸](test_ux5_attribution_refund_periods.py) 後的測試版 **`35f404f706b407243f6d86b1616fe3eb446cddfc`**。至舊候選 `483c9324` 僅補本文。完整檢查退回後新增第四檔，見下方 #692 回歸。最終 head、快速檢查與交審版本見同一 PR 及本卡 handoff。兩次 checkpoint 均未交審。
 - 2026-12-28 UTC 原案退出 1。原 `Desk.month_close` 取 `[2026-12-01, 2027-01-01)`，新契約只認列 TWD 125（`--showlocals --tb=long` 的 `_closed.recognized`）。`test_ux5_attribution_crm_flows.py:59` → `qa/test_ux_v4_finance.py:94` → `synthetic_seed.py:84`，在預覽即中止，未到歸屬斷言。
 
 ```text
@@ -421,6 +421,91 @@ with TemporaryDirectory() as tmp:
 '
 ```
 
+### PR #692 完整檢查退回後的退款提案回歸
+
+舊候選 `483c93246d73a1cf0aeacc69bf93283753849e60` 的 [run 52318781277，job 161807866281](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52318781277/job/161807866281) 首次失敗在 `ux5-uat` 第 21 步 `Run built admin and UX5 module Node and DOM tests`。Node 共 3745 過、1 敗、0 略過，退出 1。[CI](../../../.github/workflows/ci.yml) 的淺層取碼缺少退款基準，舊測試第 34 行把舊補丁套到已變動的 HEAD，五個 DOM 案例都還沒開始。
+
+```text
+error: patch failed: apps/admin/src/screens/finance.tsx:9
+error: apps/admin/src/screens/finance.tsx: patch does not apply
+Error: Command failed: git apply --include=apps/admin/** --whitespace=error
+```
+
+DEV-FIX-8EEC1887D0A0D0D6 釋出[退款提案測試](../refund/ux5-refund-candidate.test.mjs)給本卡。沿用上述基準與舊候選，只從 [#696](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/696) 的 `f8b97abcba7bae21aa2c34558159f4f5ac1f529b` 取這一檔，`git rev-parse "$source_sha:$refund"` 及 `git hash-object "$refund"` 均為 `f63017c820089142751616409ccd9adbaace5c5e`。下表測試版為舊候選加此 blob，兩個 CRM 測試檔不變。未合併 #696，退款說明文件仍歸原卡，未動產品、CI、補丁或 QA helper。
+
+- 移除 `hasBase` 及 HEAD 退路。`cat-file` 只決定從本庫或 origin 取碼。暫存庫以 `--depth=1` 抓取 `423b9079a68d6175e3a73fc34d47acb5d93732ae`，核對 FETCH_HEAD 與 tree `1461d856180e6071b4fe34615fdc1ccf76a953fe` 後才匯出其 admin 子樹。
+- 兩種歷史深度都先驗補丁 SHA-256 `5ec5e3269009bf1fb2d5023bca74ad5f26589151e5865c0a51ca4587a120b61c`。三組正例以 `GIT_TRACE2_EVENT` 各觀察到七個不同路徑執行 `git hash-object --no-filters`，結果全符補丁 index。涵蓋 finance 的 RefundDraft、TraceDetails、api，finance_control 的 RefundApproval、types，以及 screens 的 finance、operations。
+- Node 22.23.5、Git 2.43.0。以下在各 checkout 根目錄執行 `node --test "$refund"`。失敗列各為一個檔案載入失敗，零個 DOM 案例執行。正例涵蓋 S16.1 取原收據與角色限制、S16.2 版本與證據單次送出、未知結果唯讀、退回與拒絕，以及 S16.3 拒付回覆與限制。GitHub HTTPS 列是本機測試，hosted `ux5-uat` 仍待新 SHA 完整檢查。
+
+| 版本與前提 | 通過 | 失敗 | 略過 | 退出碼 | 核對結果 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 舊候選，depth=1 | 0 | 1 | 0 | 1 | 重現上述 `finance.tsx:9` 錯誤 |
+| 測試版，完整歷史 | 5 | 0 | 0 | 0 | 本庫有基準 |
+| 測試版，depth=1，file:// 本機 origin | 5 | 0 | 0 | 0 | 原淺層庫無基準 |
+| 測試版，depth=1，GitHub HTTPS origin | 5 | 0 | 0 | 0 | 透過 git-remote-https 取得指定提交，原庫仍無基準 |
+| 淺層副本的補丁末尾追加換行 | 0 | 1 | 0 | 1 | `AssertionError [ERR_ASSERTION]: refund proposal integrity`，尚未呼叫 Git |
+| 還原副本補丁，origin 改為空 bare 庫 | 0 | 1 | 0 | 1 | `cannot fetch pinned refund baseline 423b9079a68d6175e3a73fc34d47acb5d93732ae` |
+
+每次新版 Node 測試前後分別保存 `checkout_state` 輸出，`cmp` 均退出 0。完整庫保持非淺層，副本保持淺層，HEAD、索引內容與檔案摘要、shallow 及 FETCH_HEAD 均未變。本輪以 `git restore --source="$source_sha" --worktree -- "$refund"` 取檔。以下重現命令使用兩份暫存副本，以便分支前進後仍可比對同一舊版。從含上述提交及 admin 相依的完整庫執行。
+
+```bash
+set -e
+refund=tests/modules/refund/ux5-refund-candidate.test.mjs
+patch_path=database/proposals/ux-v5/refund/refund-lifecycle.patch
+source_sha=f8b97abcba7bae21aa2c34558159f4f5ac1f529b
+probe=$(mktemp -d)
+checkout_state() {
+  git rev-parse HEAD --is-shallow-repository
+  git ls-files -s | sha256sum
+  for component in index shallow FETCH_HEAD; do
+    path=$(git rev-parse --git-path "$component")
+    if test -f "$path"; then sha256sum "$path"; else echo "$component absent"; fi
+  done
+}
+check_refund() (
+  cd "$probe/$1" || exit 1
+  checkout_state > "$probe/$2.before"
+  result=0
+  GIT_TRACE2_EVENT="$probe/$2.trace" node --test "$refund" || result=$?
+  checkout_state > "$probe/$2.after"
+  echo "$2 exit=$result"
+  cmp "$probe/$2.before" "$probe/$2.after" && test "$result" = "$3"
+)
+git clone --no-checkout --local . "$probe/full"
+git -C "$probe/full" checkout --detach 483c93246d73a1cf0aeacc69bf93283753849e60
+git clone --depth=1 "file://$probe/full" "$probe/shallow"
+for mode in full shallow; do
+  ln -s "$PWD/apps/admin/node_modules" "$probe/$mode/apps/admin/node_modules"
+done
+check_refund shallow old 1
+git show "$source_sha:$refund" > "$probe/full/$refund"
+cp "$probe/full/$refund" "$probe/shallow/$refund"
+check_refund full full 0
+check_refund shallow shallow 0
+git -C "$probe/shallow" remote set-url origin https://github.com/ajoe734/longhao-advisory-ops-platform.git
+check_refund shallow ghshallow 0
+printf '\n' >> "$probe/shallow/$patch_path"
+check_refund shallow corrupt 1
+git -C "$probe/shallow" restore --worktree -- "$patch_path"
+git init --bare --quiet "$probe/empty.git"
+git -C "$probe/shallow" remote set-url origin "file://$probe/empty.git"
+check_refund shallow unavailable 1
+```
+
+本輪沿用上方 `run_crm_regression`、`run_g14_day` 和五個固定日期，各列有重疊，均無 xfail。基準以 `git archive origin/dev` 解至獨立目錄。CRM 全組耗時 366.72 秒，含原有 S11 jsdom 測試，只有一則 Starlette TestClient 棄用警告。
+
+| 版本與命令 | 通過 | 失敗 | 略過 | 未選 | 退出碼 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 基準 `run_crm_regression "$G14"`，預覽 409 `refund_allocation_exceeds_source` | 0 | 1 | 0 | 0 | 1 |
+| 測試版 `run_crm_regression "$G14"` | 1 | 0 | 0 | 0 | 0 |
+| `run_g14_day "$day"`，五日各跑一案 | 5 | 0 | 0 | 0 | 各 0 |
+| `run_crm_regression "$DATES"`，中斷與下一次曆月 | 5 | 0 | 0 | 0 | 0 |
+| `run_crm_regression qa/test_ux_v4_finance.py::test_earned_refund_window_restores_calendar_close_after_interruption` | 5 | 0 | 0 | 0 | 0 |
+| `run_crm_regression qa/test_ux_v4_finance.py` | 11 | 0 | 0 | 0 | 0 |
+| `run_crm_regression tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py::test_c_e03_refund_and_termination_only_add_an_adjustment` | 1 | 0 | 0 | 0 | 0 |
+| `run_crm_regression tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 1 | 0 | 0 | 49 | 0 |
+| `run_crm_regression tests/modules/crm` | 235 | 0 | 0 | 0 | 0 |
+
 ### UC-12 交付沿革與剩餘工作索引
 
 下列四個 merge 均在本次基準內。歷史來源為原卡工作包、各 PR、同卡 `show` 的 candidate／reviewed／merge 欄及本文前段，首輪審查可由各列定位。
@@ -476,7 +561,8 @@ A、O、W 的完整測試名見上文「DEV-16 本輪提交與逐案測試索引
 | S12.4 F1–6、A5 | `/ownership/pool`、`/ownership/transfers`，接預覽、正式回收、唯一認領及原機會。核對 `operations.tsx` 的 CompanyPoolContent.claim 仍攔截錯誤，須接回 409/412/503 分類及重查 | 有效自助、只可模擬、仍有年約、受限待處理、認領衝突或服務更新 |
 
 - UX5-SUBSCRIPTION 保留 M10/M11/M14 正式事件消費及持久化接合。DEV-FIX-2B0E7D8C6C906E9E 負責合法寫入範圍移交與現役入口支援。觀察期、品質門檻、獎金率、扣回、回收及寬限須由具名業務治理核定，未核定維持版本化配置、模擬或禁用。
-- 本卡只交三檔。Antigravity 首輪一次列出本交付全部問題與同類反例，退修逐項接續本節。快速檢查通過後交審。核准後由 GitHub bus 在同一 head 跑 [六項必要 CI](../../../config/ci-check-policy.json)，換版須重審重驗。合併後以本卡 merge 記錄將 G14 證據交回 UX4-UAT-DEV-9 [#625](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/625)、audit [#677](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/677)（保留 `e4ed46af5d36b0e502c6dc15199ef5ec41008e47` 與四檔）、訂閱 [#688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 及同因失敗候選。各 owner 自行同步，本卡不處理另一路退款畫面 patch 衝突，不代推、重跑、簽核、整合或轉交憑證。
+- [#692](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/692) 快速檢查通過後交 Claude 獨審，首輪列全四檔問題與同類反例，退修逐項接續本節。舊版核准及 CI 不沿用。快檢不執行 `ux5-uat`。核准後由派工器在同一 SHA 跑一次[完整檢查](../../../config/ci-check-policy.json)，六項必要工作全過才合併。
+- 合併後由 DEV-FIX-8EEC1887D0A0D0D6 普通合併 origin/dev 並核對同一 blob，僅留文件及盤點，記錄合併版本與 `ux5-uat` 結果後再交 Claude。#625、#677、#681、#688、#691、#673 等由各 owner 同步並重驗，新 SHA 重新獨審。保留 audit [#677](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/677) 的 `e4ed46af5d36b0e502c6dc15199ef5ec41008e47` 與四檔，不代推、重跑、簽核或整合。
 - `operational_acceptance_sha` 留待母卡合併後在母卡 merge SHA 驗證。`ux_v5_acceptance_report` 須附同版 1440×900 繁中 Windows 瀏覽器、共用狀態、欄位與 CTA、越權／跨租戶、過期版本、結果未知及恢復、原件與副作用，以及 [E2E-03、E2E-06](../../../project/reviews/2026-12-15-ux5/e2e-acceptance-plan.md) 跨模組證據。本機合成回歸未驗正式 PG、外部供應者或業務政策，兩鍵均未代填。
 
 ### DEV-17 驗收對照
@@ -487,6 +573,6 @@ A、O、W 的完整測試名見上文「DEV-16 本輪提交與逐案測試索引
 | 2 呼叫盤點 | 見呼叫表與 git grep。A 唯一同類準備已沿用 QA helper | 其餘事件與一般月結保留 |
 | 3 金額與歸屬 | 日期表五次完整 G14 及 P c_e03，核對原決定、一次沖回和淨額 | 公開調整欄位仍待整合 |
 | 4 中斷還原 | 新檔五次實際 M14 前後讀回，加 QA helper 五例，均退出 0 | 無跨案共享時鐘 |
-| 5 完整回歸 | CRM 235 過，無新增略過或預期失敗，其他卡的三個反例獨立列示 | 僅 S11 jsdom |
-| 6 範圍及審查 | 僅 A、新檔與本文。測試版 `python3 scripts/validate_contracts.py` 退出 0，358 操作、702 schema、82 事件、653 正例、664 反例 | 最終 diff、快速檢查見 PR，獨審及同版完整 CI 由候選流程記錄 |
+| 5 完整回歸 | CRM 235 過，無新增略過或預期失敗，其他卡的三個反例獨立列示 | S11 與退款提案 S16 僅驗 jsdom |
+| 6 範圍及審查 | A、期間回歸、本文與退款提案測試共四檔。`git diff --check origin/dev`、`python3 scripts/validate_docs.py`、`python3 scripts/validate_contracts.py` 均退出 0，358 操作、702 schema、82 事件、653 正例、664 反例 | 最終 diff、快速檢查見 PR，獨審及同版完整 CI 由候選流程記錄 |
 | 7 母卡責任 | G01 至 G27 與四畫面索引保留原分工及相依 | 正式契約、畫面、跨模組與兩項驗收仍由母卡接回 |
