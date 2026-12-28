@@ -118,7 +118,7 @@ def callback_body(s, actor, version, request, content):
         "provider_session_ref": request.body["provider_session_ref"], "report_version_id": version,
         "report_content_sha256": content["report_content_sha256"], "bundle_manifest_sha256": content["bundle_manifest_sha256"],
         "verification_result": "verified", "signed_asset_id": signed.asset_id, "signed_file_sha256": signed.sha256,
-        "signer_subject_ref": f"subject:{s.actor(actor)}", "signed_at": iso(datetime.now(timezone.utc)),
+        "signer_subject_ref": f"subject:{s.actor(actor)}", "signed_at": iso(s.service("M07", "service")._clock()),
         "verification_evidence_asset_id": s.asset("people synthetic verification evidence").asset_id,
     }
 
