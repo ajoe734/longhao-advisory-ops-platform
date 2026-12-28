@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.contracts import PlatformConfig
+from longhao_platform.contracts import EventCatalog, PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_world import existing_world
 from modules.finance_control import plugin
@@ -134,6 +134,7 @@ def test_failure_does_not_authorize_retry_but_allows_a_new_command(billing):
     [failure] = billing.state.outbox.values()
     assert (failure.event_type, failure.aggregate_id) == ("finance.payment_failed", uid)
     assert failure.payload["retry_allowed"] is False
+    EventCatalog.load(PlatformConfig().event_registry_path).validate(failure.envelope())
     replacement = billing.open()
     assert replacement != uid and billing.notify(replacement) == "accepted"
     assert billing.state.invoices[TENANT, billing.invoice].paid_amount == 24000
@@ -238,15 +239,17 @@ def test_late_capture_keeps_the_cash_and_one_owned_difference(billing, first_amo
 
 
 def test_held_third_party_receipt_blocks_checkout_and_uses_the_same_capture_guard(billing):
-    first = billing.open()
+    first = billing.open("12000")
     held = historical_checkout(billing, first)
     assert billing.notify(held, payer_ref="synthetic-other") == "quarantined"
     assert billing.notify(first) == "accepted"
     billing.restart()
     [item] = billing.state.reconciliation_items.values()
     assert (item.difference_type, item.payment_id, item.status) == ("third_party_payer", held, "open")
-    assert billing.state.payments[TENANT, held].status == "pending"
-    blocked = billing.intent()
+    state = billing.state
+    assert state.payments[TENANT, held].status == "pending"
+    assert state.invoices[TENANT, billing.invoice].paid_amount == 12000
+    blocked = billing.intent("12000")
     assert blocked.status_code == 409 and held in blocked.json()["detail"]
     assert len(billing.state.payments) == 2
 
@@ -257,9 +260,9 @@ def test_held_third_party_receipt_blocks_checkout_and_uses_the_same_capture_guar
         "payment_id": held, "decision": "match", "reason_code": "verified", "evidence_asset_id": ASSET})
     assert result.status_code == 200, result.text
     state = billing.state
-    assert state.invoices[TENANT, billing.invoice].paid_amount == 48000
+    assert state.invoices[TENANT, billing.invoice].paid_amount == 36000
     assert {(r.difference_type, r.status) for r in state.reconciliation_items.values()} == {
-        ("third_party_payer", "resolved"), ("duplicate", "open")}
+        ("third_party_payer", "resolved"), ("amount_mismatch", "open")}
 
 
 def test_failure_leaves_existing_contract_and_entitlements_unchanged(s, monkeypatch):
