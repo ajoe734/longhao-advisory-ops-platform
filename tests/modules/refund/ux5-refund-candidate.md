@@ -332,7 +332,28 @@ done
 snap | diff "$d/source.pre" -
 ```
 
-同類盤點以舊版的 `git grep -nE 'archive|cat-file|is-shallow-repository|checkout|HEAD' -- tests apps/admin/tests tools` 對照補丁重建呼叫。ux5-uat 的 Node 測試中只發現本檔舊行 22、27–40 有缺基準改用 HEAD 的退路。以下也依賴歷史物件，缺件會失敗，未修改。
+### ux5-uat 的 Node 測試盤點
+
+在 #696 的 `36913956f3c73046ddf19a8967dd641733926d9b` 按 CI 第 299–302 行展開 143 個入口。以下 Bash 列出每檔命中或未命中，供同步 dev 後重查。這是靜態盤點，未執行整套 UAT。
+
+```bash
+files=(apps/admin/tests/*.test.mjs apps/admin/tests/{workbench-return-focus,recovery-return-focus,research-revision-validation}.mjs tests/modules/*/ux5-*.test.mjs)
+pattern='\bgit\b|\bHEAD\b|\barchive\b|cat-file|is-shallow-repository'
+grep -El "$pattern" "${files[@]}"
+grep -EL "$pattern" "${files[@]}"
+```
+
+| 命中檔案 | 用途與淺層 checkout 判斷 |
+| --- | --- |
+| `apps/admin/tests/catalog-layout.test.mjs:32` | HEAD 標記診斷與截圖路徑，不讀歷史。 |
+| `apps/admin/tests/compliance-usage.test.mjs:736` | HEAD 標記視窗量測與截圖，不讀歷史。 |
+| `apps/admin/tests/opportunity-layout.test.mjs:20` | 有 UX5_SHA 時比對當前 HEAD，不讀歷史。 |
+| `tests/modules/aml_cft/ux5-filing-workbench.test.mjs:581` | 證據輸出前核對 HEAD 與 UX5_SHA，不讀歷史。 |
+| `tests/modules/analytics/ux5-period-comparison.test.mjs:508` | 證據輸出前核對 HEAD 與 UX5_SHA，不讀歷史。 |
+| `tests/modules/report_signature/ux5-sign-screen-host.test.mjs:24–54` | 複製隨庫的 sign-screen-host.before.tsx 至暫存副本再 git apply，無須舊提交。 |
+| `tests/modules/refund/ux5-refund-candidate.test.mjs` | 唯一須取歷史提交的入口。舊行 22、27–40 的 HEAD 退路已移除，缺件時按上表取得固定版或失敗。 |
+
+其餘 136 檔未命中。另以 `git grep -nE 'archive|cat-file|is-shallow-repository|checkout|HEAD' -- tests apps/admin/tests tools` 擴查。下列檔案在上述 Node 清單之外，未修改。
 
 - `tests/diagnostics/ux5-acceptance-host-patch.test.mjs:26`、`tests/diagnostics/ux5-sales-row-host-patch.test.mjs:17`、`tests/diagnostics/test_ux5_bonus_complete_flow.py:22`、`tests/diagnostics/test_ux5_governance_events_patch.py:65` 直接 archive 固定版。
 - `tests/diagnostics/test_ux5_payables_contracts_patch.py:63–65`、`tests/modules/refund/refund_candidate.py:26–27,53–54` 在副本 checkout 指定提交。`tools/ux4-uat-operations-windows/run_operations.py:1054–1056` 淺層時拒絕略過檢查，未替換重建基準。
