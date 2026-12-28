@@ -42,6 +42,9 @@ const checker = {
   scope: "synthetic-checker", quote_id: id, actor_type: "human", policy: "approved",
   allowed_actions: ["read_quote", "decide_quote"], current: head, work,
 };
+// The version a plan step acts on, as the server names it.
+const target = (number, changes) => ({ number, digest: null, name: "合成服務", offer_version: "offer-" + number,
+  amount: "1200", currency: "TWD", effective_from: "2027-01-01", valid_until: "2028-01-01", ...changes });
 const application = "00000000-0000-4000-8000-0000000000a1";
 const internal = (changes = {}, etag) => {
   const { etag: _, ...body } = { ...head, review: null, reason: null, withdrawn: false, receipts: [], ...changes };
@@ -149,6 +152,23 @@ function changeVersion(ui, version) {
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
 }
+
+test("the status now, not an old receipt, decides whether a new version may start", async t => {
+  const revise = { ...checker, scope: "synthetic-sales", allowed_actions: ["read_quote", "revise_quote"],
+    work: { operation: "revise_quote", document: { ...terms, version: 3 }, terms_ref: "terms-3" } };
+  const observed = { review: "approve", receipts: ["delivered", "unknown"] };
+  const cases = [["unknown", observed, false], ["policy_unavailable", observed, false], ["expired", observed, true],
+    ["accepted", { review: "approve", receipts: ["accepted"] }, false],
+    ["expired", { review: "approve", receipts: ["accepted"] }, true]];
+  for (const [status, read, open] of cases) {
+    await t.test(status + " after " + read.receipts.at(-1), async t => {
+      const ui = await mount(t, revise, internal({ ...read, status }));
+      await ui.click("讀取最新報價");
+      assert.equal(Boolean(ui.button("建立修訂版")), open);
+      assert.match(ui.text(), /回執順序/);  // the original receipts stay visible either way
+    });
+  }
+});
 
 test("history is requested by aggregate, never writable, malformed input sends nothing", async t => {
   const ui = await mount(t, checker, internal({ version: 3 }), internal());
@@ -974,7 +994,8 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
         costs: [{source_ref:"cost-v1", amount:"100", currency:"TWD"}] } },
       { headers: { ETag: '"2"' } });
   };
-  const source = { id, scope: "test", version: 2, operation: "suspend_service_plan", reference: "stop-1", summary: "超載" };
+  const source = { id, scope: "test", version: 2, operation: "suspend_service_plan", reference: "stop-1", summary: "超載",
+    target: target(1, { digest: head.digest }) };
   await act(async () => root.render(createElement(compiled.ServicePlanWorkbench, { source, fetcher })));
   assert.equal(main.querySelectorAll("button").length, 1);
   await act(async () => main.querySelector("button").click());
@@ -991,7 +1012,8 @@ test("S13.1 clears costs on fetcher change and locks unknown writes through remo
   const main = document.querySelector("main");
   const root = createRoot(main);
   t.after(() => act(() => root.unmount()));
-  const source = { id, scope:"session", version:2, operation:"submit_service_plan", summary:"送審" };
+  const source = { id, scope:"session", version:2, operation:"submit_service_plan", summary:"送審",
+    target:target(1, {digest:head.digest}) };
   let writes = 0;
   const fetcher = async (_, init) => {
     if (init.method === "POST") { writes++; throw Error("timeout"); }
@@ -1020,7 +1042,8 @@ test("S13.1 create survives GET 404, confirms impact and validates the receipt",
   const main = document.querySelector("main");
   const root = createRoot(main);
   t.after(() => act(() => root.unmount()));
-  const source = {id, scope:"sales", version:0, operation:"create_service_plan", reference:"terms", summary:"服務甲"};
+  const source = {id, scope:"sales", version:0, operation:"create_service_plan", reference:"terms", summary:"服務甲",
+    target:target(1)};
   const calls = [];
   const fetcher = async (_, init) => {
     calls.push(init);
@@ -1052,8 +1075,8 @@ test("S13.1 shows each version with its own unit and hides a reading when it lap
   const source = {id, scope:"session", version:5, summary:"目前沒有待處理的方案原件"};
   const plan = (unit, limit) => ({name:"合成服務", capacity_unit:unit, capacity_limit:limit, waitlist_rule:unit + "候補規則"});
   const asOf = "2027-01-01T00:00:00.000Z", until = "2027-01-01T00:00:00.300Z";
-  const reply = capacity => Response.json({plan_id:id, number:2, version:5, digest:head.digest, status:"draft", history:[],
-    as_of:asOf, terms:plan("小時", 100), selling:{number:1, status:"capacity_insufficient", terms:plan("位客戶", 3),
+  const reply = (capacity, state = "capacity_insufficient") => Response.json({plan_id:id, number:2, version:5, digest:head.digest, status:"draft", history:[],
+    as_of:asOf, terms:plan("小時", 100), selling:{number:1, status:state, terms:plan("位客戶", 3),
       capacity}}, {headers:{ETag:'"5"'}});
   const good = {committed:3, overloaded:false, next_available_on:null, observed_at:"2026-12-31T23:59:59Z", valid_until:until};
   const replies = [reply(good), reply({...good, valid_until:good.observed_at})];
@@ -1070,7 +1093,45 @@ test("S13.1 shows each version with its own unit and hides a reading when it lap
   assert.doesNotMatch(part("現行銷售版本"), /已承接3/);
   await read();  // a reading that could never have been valid is not accepted at all
   assert.ok(main.querySelector('[data-state="failed"]'));
+  // The state came from the same reading, so "can take business" goes away with it.
+  replies.push(reply(good, "effective"));
+  await read();
+  assert.match(part("現行銷售版本"), /第 1 版 · 可承接業務可選用/);
+  await act(() => new Promise(resolve => setTimeout(resolve, 400)));
+  assert.match(part("現行銷售版本"), /第 1 版 · 容量來源待確認無法確認有效價格與容量，不可提出新報價/);
+  assert.doesNotMatch(part("現行銷售版本"), /業務可選用|· 可承接(?!日期)/);
 });
+
+for (const [operation, name, status] of [["suspend_service_plan", "暫停新承接", "suspended"],
+  ["resume_service_plan", "恢復新承接", "effective"]]) {
+  test("S13.1 " + operation + " confirms the version it names, not the newest draft", async t => {
+    const main = document.querySelector("main");
+    const root = createRoot(main);
+    t.after(() => act(() => root.unmount()));
+    const sold = target(1, {digest:"b".repeat(64), amount:"36000.00"}), asked = [];
+    window.confirm = text => { asked.push(text); return true; };
+    const source = {id, scope:operation, version:4, operation, reference:"control", summary:name, target:sold};
+    const plan = amount => ({name:"合成服務", amount, currency:"TWD", effective_from:"2027-01-01", valid_until:"2028-01-01"});
+    // The second answer is about the draft. Nobody confirmed that one.
+    const answers = [{number:1, digest:sold.digest}, {number:2, digest:head.digest}];
+    const fetcher = async (_, init) => init.method === "POST"
+      ? Response.json({plan_id:id, version:5, status, ...answers.shift()},
+        {headers:{ETag:'"5"', "Idempotency-Replayed":"false"}})
+      : Response.json({plan_id:id, number:2, version:4, digest:head.digest, status:"draft", history:[], terms:plan("39000.00"),
+        selling:{number:1, status:"effective", terms:plan("36000.00"),
+          review:{actor_id:id, decided_at:"2026-12-31T00:00:00Z", reason:null}}}, {headers:{ETag:'"4"'}});
+    for (const scope of ["first", "second"]) {
+      await act(async () => root.render(createElement(compiled.ServicePlanWorkbench,{source:{...source, scope},fetcher})));
+      await act(async () => main.querySelector("button").click());
+      assert.match(main.querySelector('[aria-label="現行銷售版本"]').textContent, new RegExp("核定人 " + id));
+      assert.match(main.textContent, /對象第 1 版 · 合成服務 · 36000\.00 TWD · 生效 2027-01-01/);
+      await act(async () => main.querySelector("footer button").click());
+      assert.match(asked.at(-1), /版本：狀態版 4 · 第 1 版（offer-1）\n金額：36000\.00 TWD\n有效日：2027-01-01/);
+      assert.doesNotMatch(asked.at(-1), /39000/);
+      assert.match(main.textContent, scope === "first" ? new RegExp("已登記，請查閱最新方案 · 第 1 版") : /結果未知/);
+    }
+  });
+}
 
 for (const invalid of [{delivery_requested:1}, {contract_impact:"invented"}, {period_conflict:{status:"break"}}]) {
   test("reject forged quote field " + Object.keys(invalid)[0], async t => {
@@ -1085,7 +1146,8 @@ test("S13.1 keeps the prior summary on read failure and clears it on denial", as
   const main = document.querySelector("main");
   const root = createRoot(main);
   t.after(() => act(() => root.unmount()));
-  const source = {id, scope:"session", version:2, operation:"submit_service_plan", summary:"確認"};
+  const source = {id, scope:"session", version:2, operation:"submit_service_plan", summary:"確認",
+    target:target(1)};
   const replies = [
     Response.json({plan_id:id, number:1, version:2, digest:head.digest, status:"draft", history:[],
       terms:{name:"合成成本"}}, {headers:{ETag:'"2"'}}),
@@ -1111,7 +1173,8 @@ for (const bad of ["replay", "digest", "status"]) {
     const root = createRoot(main);
     t.after(() => act(() => root.unmount()));
     window.confirm = () => true;
-    const source = {id, scope:"session", version:0, operation:"create_service_plan", reference:"draft", summary:"草案"};
+    const source = {id, scope:"session", version:0, operation:"create_service_plan", reference:"draft", summary:"草案",
+      target:target(1)};
     const fetcher = async () => Response.json({plan_id:id, number:1, version:1,
       digest:bad === "digest" ? "x" : head.digest, status:bad === "status" ? "invented" : "draft"},
       {status:201, headers:{ETag:'"1"', "Idempotency-Replayed":bad === "replay" ? "yes" : "false"}});

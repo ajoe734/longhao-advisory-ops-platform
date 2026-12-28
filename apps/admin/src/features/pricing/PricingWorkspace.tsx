@@ -6,7 +6,7 @@ import {
   type PricingWorkspaceView, type QuoteContext, type QuoteKind, type QuoteOption, type QuoteStatus,
 } from "./api";
 import { createAssessmentHostRead, createAssessmentSave } from "./assessmentHost";
-import { FixedQuoteWorkbench, outcomeText, ServicePlanWorkbench, statusText } from "./FixedQuoteWorkbench";
+import { FixedQuoteWorkbench, outcomeText, ServicePlanWorkbench, statusText, Terms } from "./FixedQuoteWorkbench";
 import { ValueAssessmentPanel } from "./ValueAssessmentPanel";
 
 const pages = { plan: "S13.1 服務方案及容量", assessment: "S13.2 內部評估", quote: "S13.3 報價與客戶決定" };
@@ -19,6 +19,7 @@ const unavailable: Record<string, string> = {
 
 const unbound: Record<string, string> = {
   preceding_contract_mismatch: "原機會指定的契約查無此客戶的有效紀錄，不會改用其他契約。請先於原機會更正契約，再提出報價。",
+  quote_binding_mismatch: "原機會目前指定的客戶或契約，與已存報價不同。為避免混用兩案資料，不顯示原報價、申辦或操作。請先於原機會查明並更正。",
   owner_unassigned: "原機會尚未指派承辦業務，請先指派後再提出報價。",
 };
 const kindText: Record<QuoteKind, string> = { next_term: "同服務下期固定報價", new_service: "新增服務" };
@@ -106,7 +107,7 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
       <button type="button" onClick={reload}>重新取得原件</button>
     </div>
     {context?.standing && context.status && shown !== "plan" &&
-      <Standing quote={context} status={context.status} locate={reload} />}
+      <Standing key={at} quote={context} status={context.status} locate={reload} track={onViewApplication} />}
     {internal && limits && shown !== "plan" && (option || context?.current) &&
       <Authority limits={limits} kind={item.quote_kind} pending={!option && context?.status === "pending_approval"} />}
     {internal && <div hidden={shown !== "plan"}>
@@ -121,6 +122,8 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
         allowed={assessment.allowed} caseId={assessment.allowed ? assessment.case_id : ""}
         identityScope={assessment.allowed ? assessment.identity_scope : ""} revision={assessment.allowed ? assessment.revision : ""}
         offers={offers} read={assessments.read} save={assessment.allowed && assessment.save ? assessments.save : undefined} />}
+      {assessment?.allowed && assessment.need_only && <p className="panel notice" role="status">
+        上次評估不適用於目前的需求或來源，且目前無法重新試算。新版本改以原機會現行需求及核定方案為據，金額仍以公司建檔的原件為準。</p>}
       {context?.options && <Proposals key={at} quote={context} kind={item.quote_kind} option={option} stale={stale} choose={choose}
         send={() => setPage("quote")} />}
     </div>}
@@ -168,9 +171,17 @@ const deliveryText = {
   queued: "已登記，尚未交付供應端", unconfirmed: "已交付供應端，結果待查，只查原件不重送", confirmed: "供應端已確認收件",
 };
 
+const unclear = {
+  superseded: "與目前條件版不符", expired: "該版當時已過期", withdrawn: "該版當時已撤回",
+};
+
 /** The same facts for every role. Operators have no other way to tell the outcomes apart. */
-function Standing({ quote, status, locate }: { quote: QuoteContext; status: QuoteStatus; locate: () => void }) {
+function Standing({ quote, status, locate, track }: {
+  quote: QuoteContext; status: QuoteStatus; locate: () => void; track?: (applicationId: string) => void;
+}) {
+  const [opened, open] = useState<string>();
   const standing = quote.standing!;
+  const application = quote.application_id;
   const { document: doc, delivery, receipts } = standing;
   return <section className="panel" aria-label="報價現況">
     <h3>報價現況 · {statusText[status]}</h3>
@@ -187,6 +198,16 @@ function Standing({ quote, status, locate }: { quote: QuoteContext; status: Quot
     {standing.blocked && <p className="notice">承接限制 · {planBlocks[standing.blocked] ?? "請查方案與容量"}。
       {status === "accepted" && "客戶的同意仍保留。"}</p>}
     {quote.hold && <p className="notice">修訂限制 · {changeBlocks[quote.hold]}。</p>}
+    {standing.clarifications.map(item => <div key={item.evidence_id} className="notice">
+      <p>同意待澄清 · 客戶於 {taipeiTime(item.at)} 同意的是條件版 {item.document.version}，{unclear[item.reason]}。
+        此同意不推進報價，也不可移用到其他版本。原件 {item.evidence_id}</p>
+      <button type="button" aria-expanded={opened === item.evidence_id}
+        onClick={() => open(opened === item.evidence_id ? undefined : item.evidence_id)}>查原件 · 條件版 {item.document.version}</button>
+      {opened === item.evidence_id && <Terms doc={item.document} />}
+    </div>)}
+    {application && status !== "accepted" && track && quote.allowed_actions.includes("check_accepted_quote") && <p>
+      這份同意已不能用於新交易。原先開立的申辦仍可查閱進度。{" "}
+      <button type="button" onClick={() => track(application)}>追蹤既有申辦</button></p>}
     <button type="button" onClick={locate}>重查原報價與回執</button>
   </section>;
 }

@@ -2,7 +2,7 @@ import { Fragment, useEffect, useId, useRef, useState, useSyncExternalStore, typ
 import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  changeBlocks, checkAcceptance, contractImpacts, costKinds, publicDocument, planActions, planBlocks, planDetails, planGap, planStates, planRequest, termLabel, type PlanRelease, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
+  changeBlocks, checkAcceptance, contractImpacts, costKinds, publicDocument, planActions, planBlocks, planDetails, planGap, planStates, planRequest, termLabel, type PlanRelease, type PlanSource, type PlanAction, type PlanReview, validTarget, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
   validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
@@ -49,7 +49,7 @@ function label(work: QuoteWork) {
   }
 }
 
-function Terms({ doc }: { doc: QuoteDocument }) {
+export function Terms({ doc }: { doc: QuoteDocument }) {
   const interval = { month: "每月", year: "每年", one_time: "一次性" }[doc.billing_interval];
   const relationship = { parallel: "並行", replace: "取代", next_term: "下期切換" }[doc.relationship];
   return <dl>
@@ -257,7 +257,9 @@ function Case({ fetcher, source, slot, renderedSource, confirmed, onLocateOrigin
     && view.error.status === 409 && view.error.code === "QUOTE_PREVIEW_UNAVAILABLE";
   const conflict = error && !previewUnavailable && [409, 412].includes(error.status);
   const uncertain = failure && uncertainWrite(failure);
-  const unknown = uncertain || (latest ? observation(latest) === "unknown" : result?.status === "unknown");
+  // The reply to an expired version stays in its history. It no longer stops a new version.
+  const unknown = uncertain || (latest ? observation(latest) === "unknown" && latest.status !== "expired"
+    : result?.status === "unknown");
 
   async function query(kind: QueryResult["kind"], load: () => Promise<QueryResult>) {
     if (reading.current || slot.get().last?.kind === "pending") return;
@@ -328,6 +330,7 @@ function Case({ fetcher, source, slot, renderedSource, confirmed, onLocateOrigin
       return null;
     }
     if (human && current && !latest) return "請先讀取最新報價，核對狀態版與條件版。";
+    if (work.operation === "revise_quote" && latest?.status === "accepted") return changeBlocks.accepted_open + "。";
     if (work.operation === "create_quote" && latest) return "已有報價，請重新檢視版本。";
     if (work.operation === "decide_quote" && latest?.status &&
         ["expired", "conflict", "rejected", "withdrawn", "returned"].includes(latest.status)) {
@@ -473,12 +476,18 @@ export function ServicePlanWorkbench(props: PlanProps) {
   return <ServicePlan key={session.id + JSON.stringify(source)} {...props} session={session} />;
 }
 
+function Reviewed({ review, returned }: { review: PlanReview; returned: boolean }) {
+  return <p>{returned ? "退回人" : "核定人"} {review.actor_id} · {review.decided_at}{review.reason && " · " + review.reason}</p>;
+}
+
 /** One version with its own conditions, unit and numbers. asOf is the server time of the reading. */
 function PlanVersion({ title, release, asOf, children }: {
   title: string; release: PlanRelease; asOf?: string; children?: ReactNode;
 }) {
   const { terms, status, capacity } = release;
   const [lapsed, lapse] = useState(false);
+  // Without a live reading nobody knows that this version can still take business.
+  const state = lapsed && ["effective", "capacity_insufficient"].includes(status) ? "source_unavailable" : status;
   const life = capacity && asOf ? Date.parse(capacity.valid_until) - Date.parse(asOf) : undefined;
   useEffect(() => {
     if (life === undefined) return;
@@ -486,8 +495,9 @@ function PlanVersion({ title, release, asOf, children }: {
     return () => clearTimeout(timer);
   }, [life]);
   return <section className="panel" aria-label={title}>
-    <h3>{title} · {terms.name} · 第 {release.number} 版 · {planStates[status] ?? "待確認"}</h3>
-    <p>{planGuidance[status]}</p>
+    <h3>{title} · {terms.name} · 第 {release.number} 版 · {planStates[state] ?? "待確認"}</h3>
+    <p>{planGuidance[state]}</p>
+    {release.review && <Reviewed review={release.review} returned={status === "returned"} />}
     {children}
     <dl>
       <dt>服務與頻率</dt><dd>{terms.service_scope} · {terms.frequency ?? "未定"}</dd>
@@ -513,21 +523,22 @@ function ServicePlan({ fetcher, source, confirmed, session }: PlanProps & {sessi
   const [failure, fail] = useState<"failed" | "denied" | "changed" | "unknown">();
   const [readAt, timestamp] = useState("");
   const running = useRef(false);
-  const { operation, version } = source;
+  const { operation, version, target } = source;
   const token = JSON.stringify([source.scope, source.id, version]);
   const creating = operation === "create_service_plan" && version === 0;
   const attempted = session.attempted.get(token);
   const locked = attempted && !(attempted.refused && attempted.confirmed !== confirmed);
-  const ready = !failure && !busy && !locked && operation
+  const ready = !failure && !busy && !locked && operation && validTarget(target)
     && Object.hasOwn(planActions, operation) && (creating ? !record : record?.version === version);
-  const terms = record?.terms, current = record?.selling;
+  const current = record?.selling;
   async function request(write: boolean) {
     if (running.current || (write && !ready)) return;
     if (write) {
-      if (!operation) return;
-      if (!confirmImpact({subject: source.id + " · " + source.summary, version,
-        amount: terms?.amount ? terms.amount + " " + terms.currency : "依方案原件",
-        effective: terms?.effective_from ?? "依方案原件",
+      if (!operation || !target) return;
+      // A decision can be about the version on sale while a newer draft is open. Confirm the one it names.
+      if (!confirmImpact({subject: source.id + " · " + source.summary,
+        version: `狀態版 ${version} · 第 ${target.number} 版（${target.offer_version ?? "版本未定"}）`,
+        amount: target.amount ? target.amount + " " + target.currency : "未定", effective: target.effective_from ?? "未定",
         consequence: planActions[operation] + "，不變更現有契約。"})) return;
       session.attempted.set(token, {key: idempotencyKey(operation), sent: new Date().toISOString(), confirmed});
     }
@@ -537,7 +548,7 @@ function ServicePlan({ fetcher, source, confirmed, session }: PlanProps & {sessi
     report("");
     try {
       const result = await planRequest(fetcher, source, write ? session.attempted.get(token)!.key : undefined);
-      if (write) report("已登記，請查閱最新方案");
+      if (write) report(`已登記，請查閱最新方案 · 第 ${result.number} 版 · ${planStates[result.status]}`);
       else {
         show(result);
         timestamp(new Date().toISOString());
@@ -576,8 +587,6 @@ function ServicePlan({ fetcher, source, confirmed, session }: PlanProps & {sessi
     {record && <p>上次查詢 · {readAt}</p>}
     {record && <PlanVersion key={readAt + "latest"} title={current ? "修訂中版本" : "方案版本"} release={record} asOf={record.as_of}>
       {!!record.gaps?.length && <p>尚缺 · {record.gaps.map(planGap).join("、")}</p>}
-      {record.review && <p>{record.status === "returned" ? "退回人" : "核定人"} {record.review.actor_id} · {record.review.decided_at}
-        {record.review.reason && " · " + record.review.reason}</p>}
       <p>變更欄位 · {record.changes?.join("、") || "無"}</p>
     </PlanVersion>}
     {current && <PlanVersion key={readAt + "selling"} title="現行銷售版本" release={current} asOf={record?.as_of} />}
@@ -585,7 +594,8 @@ function ServicePlan({ fetcher, source, confirmed, session }: PlanProps & {sessi
       <ol>{record.history.map((item: {aggregate_version: number; evidence_id?: string; operation: PlanAction}) =>
         <li key={item.aggregate_version}>{item.aggregate_version} · {planActions[item.operation]} · {item.evidence_id}</li>)}</ol>
     </section>}
-    {ready && <p>待核對原件 · {source.summary} · 狀態版 {version}</p>}
+    {ready && target && <p>待核對原件 · {source.summary} · 狀態版 {version} · 對象第 {target.number} 版 · {target.name} ·{" "}
+      {target.amount ?? "費用未定"} {target.currency} · 生效 {target.effective_from ?? "未定"}</p>}
     <ActionBar primary={ready && operation ? {label: planActions[operation], run: () => request(true)} : undefined}
       condition="請核對最新方案與授權，原操作不會重送。" />
   </section>;

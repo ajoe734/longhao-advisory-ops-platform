@@ -68,7 +68,33 @@ const cases = [
     await ui.see(/現行銷售版本.*容量來源待確認/);
     await ui.hides("9 位客戶");
     await ui.shot("S13.1-reading-lapsed");
-  }, shots: ["S13.1-versions", "S13.1-reading-lapsed"] },
+    // The reading runs out while the page is open. The state it supported goes with it.
+    await ui.act("load", { committed: 1, seconds: 3 });
+    await ui.press("查詢方案原件");
+    await ui.see(/現行銷售版本[^。]*第 1 版 · 可承接/, /業務可選用/);
+    await ui.see(/現行銷售版本[^。]*第 1 版 · 容量來源待確認/, /讀值已失效，請重新查詢/);
+    await ui.hides("業務可選用");
+    await ui.shot("S13.1-reading-ran-out");
+  }, shots: ["S13.1-versions", "S13.1-reading-lapsed", "S13.1-reading-ran-out"] },
+  { id: "S13.1-target", async run(ui) {
+    const id = await ui.scenario("effective");
+    await ui.act("plan", { operation: "revise_service_plan", terms: { amount: "39000.00" } });
+    await ui.open("sales", id);
+    await ui.press(PLAN, "查詢方案原件", "建立修訂版");
+    await ui.confirmed(/第 2 版/, /金額：39000\.00 TWD/);
+    await ui.see(/已登記，請查閱最新方案 · 第 2 版 · 方案草案/);
+    for (const [action, name, state] of [["suspend", "暫停新承接", "暫停新承接"], ["resume", "恢復新承接", "可承接"]]) {
+      await ui.act("sign_plan", { action });
+      await ui.open("sales-supervisor", id);
+      await ui.press(PLAN, "查詢方案原件");
+      await ui.see(/修訂中版本[^。]*第 2 版 · 方案草案/, /現行銷售版本.*核定人/, /對象第 1 版 · .*36000\.00 TWD/);
+      await ui.shot("S13.1-target-" + action);
+      await ui.press(name);
+      await ui.confirmed(/第 1 版/, /金額：36000\.00 TWD/);
+      await ui.see(new RegExp("已登記，請查閱最新方案 · 第 1 版 · " + state));
+      await ui.act("clear");
+    }
+  }, shots: ["S13.1-target-suspend", "S13.1-target-resume"] },
   { id: "UC-13-A", async run(ui) {
     const id = await ui.scenario("new-plan");
     const plan = async (persona, ...names) => {
@@ -219,6 +245,99 @@ const cases = [
     await ui.application();
     await ui.shot("S13.3-application");
   }, shots: ["S13.3-accepted", "S13.3-accepted-blocked", "S13.3-application"] },
+  { id: "S13.3-accepted-original", async run(ui) {
+    // This page was opened while the customer was still deciding.
+    const id = await ui.scenario("awaiting");
+    await ui.act("terms", { terms: { amount: "37000.00" } });
+    await ui.open("sales", id);
+    await ui.act("receipt", { outcome: "accepted" });
+    await ui.press(READ);
+    await ui.see(/回執順序：已送達 → 接受回執/);
+    await ui.lacks("建立修訂版");
+    await ui.press(RELOAD, READ);
+    await ui.see(/客戶已接受此版，請回原案續辦。撤回、到期或原申辦結束前，不另發新報價/);
+    await ui.lacks("建立修訂版");
+    await ui.shot("S13.3-accepted-original");
+  }, shots: ["S13.3-accepted-original"] },
+  { id: "UC-13-D-tracking", async run(ui) {
+    await ui.open("contract-operator", await ui.scenario("accepted"));
+    await ui.press("重查接受證據");
+    await ui.see(/同版接受證據有效/);
+    await ui.act("later", { by: { days: 4 } });
+    await ui.press("重查接受證據");
+    await ui.see(/沒有有效的同版接受證據 · 報價已過期/);
+    await ui.lacks("查看申辦");
+    await ui.press(RELOAD);
+    await ui.see(/報價現況 · 報價已過期/, /這份同意已不能用於新交易。原先開立的申辦仍可查閱進度/);
+    await ui.lacks("查看申辦", "送出此版報價");
+    await ui.shot("UC-13-D-tracking");
+    await ui.track();
+  }, shots: ["UC-13-D-tracking"] },
+  { id: "UC-13-C-E02", async run(ui) {
+    const id = await ui.scenario("awaiting");
+    await ui.act("terms", { terms: { amount: "35000.00" } });
+    await ui.act("step", { persona: "sales" });
+    const refused = { status: 409, code: "QUOTE_DECISION_INVALID", advanced: false };
+    assert.deepEqual(await ui.act("consent", { answered: 3 }), refused);
+    await ui.open("contract-operator", id);
+    await ui.see(/報價現況 · 待核准/, /同意待澄清 · .*同意的是條件版 1，與目前條件版不符。.*此同意不推進報價/, /尚無回執/);
+    await ui.press("查原件 · 條件版 1");
+    await ui.see(/每年 36000\.00 TWD/);
+    for (const secret of ["合成內部理由", "synthetic-band", "核決者"]) await ui.hides(secret);
+    await ui.lacks("查看申辦", "送出此版報價");
+    await ui.shot("UC-13-C-E02-old");
+
+    await ui.act("sign");
+    await ui.act("step", { persona: "sales-supervisor" });
+    await ui.act("later", { by: { days: 4 } });
+    assert.deepEqual(await ui.act("consent", { answered: 6 }), refused);
+    await ui.press(RELOAD);
+    await ui.see(/報價現況 · 報價已過期/, /同意的是條件版 2，該版當時已過期/, /尚無回執/);
+    await ui.press("重查接受證據");
+    await ui.see(/沒有有效的同版接受證據 · 報價已過期/);
+    await ui.lacks("查看申辦");
+    await ui.shot("UC-13-C-E02-expired");
+  }, shots: ["UC-13-C-E02-old", "UC-13-C-E02-expired"] },
+  { id: "UC-13-C-E03", sends: 1, async run(ui) {
+    const id = await ui.scenario("approved");
+    await ui.act("provider", { lost: true });
+    await ui.open("contract-operator", id);
+    await ui.press("預覽對客報價", "送出此版報價");
+    await ui.see(/已登記送出/);
+    await ui.deliveries(1);
+    await ui.press(RELOAD);
+    await ui.see(/已交付供應端，結果待查，只查原件不重送/);
+    await ui.lacks("送出此版報價");
+    await ui.shot("UC-13-C-E03-delivery");
+    await ui.act("terms", { terms: { amount: "37000.00" } });
+    await ui.open("sales", id);
+    await ui.press(READ);
+    await ui.see(/修訂限制 · 這一版已交付供應端但結果待查，查明原件前不能改價重送或撤回/);
+    await ui.lacks("建立修訂版");
+    await ui.act("sign", { action: "withdraw", reason: "承接容量不足" });
+    await ui.open("sales-supervisor", id);
+    await ui.press(READ);
+    await ui.see(/查明原件前不能改價重送或撤回/);
+    await ui.lacks("撤回此版");
+
+    await ui.act("receipt", { outcome: "unknown" });
+    await ui.act("provider", { lost: false });
+    await ui.act("restart");
+    await ui.deliveries(1);
+    await ui.open("contract-operator", id);
+    await ui.see(/報價現況 · 回執未知/, /供應端已確認收件/);
+    await ui.shot("UC-13-C-E03-found");
+    // The version expires with its reply still unknown. Its receipts stay, and new terms may start.
+    await ui.act("later", { by: { days: 4 } });
+    await ui.act("terms", { terms: { amount: "37000.00" } });
+    await ui.open("sales", id);
+    await ui.press(READ);
+    await ui.see(/報價已過期/, /回執順序：回執未知/);
+    await ui.press("建立修訂版");
+    await ui.see(/條件版 2 · 待核准/);
+    await ui.shot("UC-13-C-E03-revised");
+    await ui.deliveries(1);
+  }, shots: ["UC-13-C-E03-delivery", "UC-13-C-E03-found", "UC-13-C-E03-revised"] },
   { id: "S13.3-rejected", state: "拒絕／過期", async run(ui) {
     const rejected = await ui.scenario("rejected");
     await ui.open("sales", rejected);
@@ -359,6 +478,38 @@ const cases = [
     await ui.see(/原契約待確認/, /原機會指定的契約查無此客戶的有效紀錄，不會改用其他契約/);
     await ui.lacks(READ);
   } },
+  { id: "moved-contract", async run(ui) {
+    const id = await ui.scenario("accepted");
+    await ui.act("contract", { moved: true });
+    for (const persona of ["contract-operator", "sales", "sales-supervisor"]) {
+      await ui.open(persona, id);
+      await ui.see(/原機會目前指定的客戶或契約，與已存報價不同/);
+      await ui.lacks(READ, "重查接受證據", "查看申辦", "追蹤既有申辦");
+      await ui.hides("報價現況");
+    }
+    await ui.shot("moved-contract");
+    await ui.act("contract", { moved: false });
+    await ui.open("contract-operator", id);
+    await ui.see(/報價現況 · 收到接受回執/);
+  }, shots: ["moved-contract"] },
+  { id: "S13.2-stale-page", async run(ui) {
+    // The need changes after this page was opened. The server stops the version, not only the page.
+    await ui.open("sales", await ui.scenario("assessed"));
+    await ui.act("assess", { state: "better", revision: "read-2" });
+    await ui.press("建立固定報價");
+    await ui.see(/客戶需求或評估來源已變，請由承辦業務重新評估並送新版本/);
+    await ui.lacks("建立固定報價");
+    await ui.shot("S13.2-stale-page");
+    await ui.press(RELOAD);
+    await ui.see(/請先到 S13\.2 重新評估並保存/);
+    // No result can be assessed any more. The recorded need and the approved plan take over, and the page says so.
+    await ui.act("assess", { state: "unknown", revision: "read-3" });
+    await ui.press(RELOAD, ASSESS);
+    await ui.see(/上次評估不適用於目前的需求或來源，且目前無法重新試算。新版本改以原機會現行需求及核定方案為據/);
+    await ui.shot("S13.2-need-only");
+    await ui.press(QUOTE, "建立固定報價");
+    await ui.see(/狀態版 1.* · 待核准/);
+  }, shots: ["S13.2-stale-page", "S13.2-need-only"] },
   { id: "restricted", async run(ui) {
     await ui.open("sales", await ui.scenario("restricted"));
     await ui.press(ASSESS);
@@ -508,6 +659,16 @@ function steps(platform, driver, exchanges, at) {
       assert.deepEqual([original.status, original.response.body.fixed_total.amount, original.response.body.contract_id],
         [200, "36000.00", null]);
     },
+    /** A consent that has ended still leads to the application opened with it, for reading only. */
+    async track() {
+      at.action = "追蹤既有申辦";
+      const { application_id: id } = exchanges.findLast(row => row.path.includes("/workspaces/")).response.body.quote;
+      await driver.click("追蹤既有申辦");
+      await driver.at(new RegExp("#/applications/" + id + "$"));
+      await driver.see(new RegExp(id), /標準會員/);
+    },
+    /** What the last confirmation asked the person to agree to. */
+    async confirmed(...patterns) { assert.deepEqual(check(patterns, driver.asked.at(-1) ?? ""), []); },
     async reload(version) {
       await this.press(RELOAD);
       await driver.see(new RegExp("工作來源 · 狀態版 " + version + "（"));
@@ -521,7 +682,8 @@ async function domDriver(copy, platform, record) {
   const dom = new JSDOM("<!doctype html><main></main>", { url: "http://127.0.0.1/admin/" });
   const { window } = dom;
   Object.assign(globalThis, { window, document: window.document });
-  window.confirm = () => true;
+  const asked = [];
+  window.confirm = text => { asked.push(text); return true; };
   const { createElement } = require("react");
   const { createRoot } = require("react-dom/client");
   const [bundle] = await require("vite").build({ root: admin, configFile: false, logLevel: "error",
@@ -553,7 +715,7 @@ async function domDriver(copy, platform, record) {
     }
     assert.fail(describe() + "\n" + text());
   }
-  return {
+  return { asked,
     async open(persona, id) {
       root?.unmount();
       dom.reconfigure({ url: `http://127.0.0.1/admin/?as=${persona}#/crm/opportunities/${id}` });
@@ -588,7 +750,8 @@ async function chromeDriver(platform, record, folder, images) {
   page.setDefaultTimeout(15000);
   const problems = [];
   page.on("pageerror", error => problems.push(error.name));
-  page.on("dialog", dialog => dialog.accept());
+  const asked = [];
+  page.on("dialog", dialog => { asked.push(dialog.message()); return dialog.accept(); });
   const reading = new Set();
   page.on("response", response => {
     const request = response.request(), url = new URL(response.url());
@@ -608,7 +771,7 @@ async function chromeDriver(platform, record, folder, images) {
   }
   const button = async name => (await area()).getByRole("button", { name, exact: true });
   let last;
-  return { problems,
+  return { asked, problems,
     async open(persona, id) {
       // A hash change alone keeps the previous identity. Load the entry again for each person.
       await page.goto("about:blank");
@@ -679,6 +842,8 @@ async function main(mode, folder) {
         await ui.total();
         failed.push({ id: item.id, state: item.state ?? null, error: String(error?.message ?? error).slice(0, 1500) });
         await platform.ask({ do: "outage", on: false });
+        await platform.ask({ do: "provider", lost: false });
+        await platform.ask({ do: "contract", moved: false });
       }
     }
     const effects = await platform.ask({ do: "effects" });

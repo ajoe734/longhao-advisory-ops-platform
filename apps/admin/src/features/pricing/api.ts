@@ -280,12 +280,15 @@ export const planBlocks: Record<string, string> = {
   capacity_insufficient: "方案容量不足，已停止新承接", suspended: "方案已暫停新承接",
   superseded: "方案已有新版，請依現行版本修訂", expired: "方案已到期",
   terms_mismatch: "固定條件與核定方案不符，請修訂後重送",
+  need_changed: "客戶需求或評估來源已變，請由承辦業務重新評估並送新版本",
   contract_not_effective: "原契約已終止或尚未生效，不能據此提出、送出或承接報價",
   source_unavailable: "容量或方案來源待確認，暫不可承接",
 };
 /** Why the terms may not change yet. Commands refuse the same cases. */
 export const changeBlocks: Record<string, string> = {
   reply_unknown: "回執未知，請先查明原版的交付與同意，不能改價重送或撤回",
+  delivery_unknown: "這一版已交付供應端但結果待查，查明原件前不能改價重送或撤回",
+  accepted_open: "客戶已接受此版，請回原案續辦。撤回、到期或原申辦結束前，不另發新報價",
   application_unknown: "原申辦待查，查明前不能修訂或撤回已接受的報價",
   application_open: "已有申辦引用這份同意，請先在 UC-04 結束原申辦，再提出新條件",
   contract_exists: "正式契約已存在，變更、終止或退款請走 UC-04／UC-16，不能以報價代替",
@@ -322,19 +325,39 @@ export interface PlanSource {
   operation?: PlanAction;
   reference?: string;
   summary: string;
+  target?: PlanTarget; // always present with an operation
 }
+/** The one version a plan step acts on, which can be older than the newest draft. */
+export interface PlanTarget {
+  number: number;
+  digest: string | null; // null until the content is stored
+  name: string;
+  offer_version: string | null;
+  amount: string | null;
+  currency: string | null;
+  effective_from: string | null;
+  valid_until: string | null;
+}
+export const validTarget = (row?: PlanTarget) => !!row && validVersion(row.number) && text(row.name)
+  && (row.digest === null || /^[a-f0-9]{64}$/.test(row.digest))
+  && [row.offer_version, row.amount, row.currency, row.effective_from, row.valid_until].every(item => item === null || text(item));
 export interface PlanReply {
   version: number;
   number: number;
   status: string;
   changes?: string[];
   gaps?: string[];
-  review?: {actor_id: string; decided_at: string; reason: string | null};
+  review?: PlanReview;
   selling?: PlanRelease;
   capacity?: PlanCapacity;
   as_of?: string;
   history: {aggregate_version: number; evidence_id?: string; operation: PlanAction}[];
   terms: PlanTerms;
+}
+export interface PlanReview {
+  actor_id: string;
+  decided_at: string;
+  reason: string | null;
 }
 /** One valid reading of one version. The server leaves it out when it expired or belongs to another version. */
 export interface PlanCapacity {
@@ -349,6 +372,7 @@ export interface PlanRelease {
   number: number;
   status: string;
   terms: PlanTerms;
+  review?: PlanReview;
   capacity?: PlanCapacity;
 }
 export type PlanTerms = {
@@ -384,6 +408,8 @@ function validPlanTerms(terms: PlanTerms) {
     && (terms.costs === undefined || (Array.isArray(terms.costs)
       && terms.costs.every(cost => text(cost?.source_ref) && text(cost.amount) && text(cost.currency))));
 }
+const validReview = (review?: PlanReview) => review === undefined || (validId(review?.actor_id)
+  && text(review.decided_at) && (review.reason === null || text(review.reason)));
 function validCapacity(reading?: PlanCapacity) {
   return reading === undefined || (Number.isInteger(reading?.committed) && reading.committed >= 0
     && typeof reading.overloaded === "boolean"
@@ -400,7 +426,7 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, com
     check(operation && Object.hasOwn(planActions, operation) && (operation === "create_service_plan") === (version === 0));
     check(commandKey.startsWith(operation + ":") && validId(commandKey.slice(operation.length + 1)));
     const submit = operation === "submit_service_plan";
-    check(submit || reference(ref ?? ""));
+    check((submit || reference(ref ?? "")) && validTarget(source.target));
     url += "/" + operation;
     init.method = "POST";
     init.headers = { "If-Match": `"${version}"`, "Idempotency-Key": commandKey,
@@ -418,7 +444,9 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, com
     && value.number <= value.version);
   if (write) {
     const replayed = response.headers.get("Idempotency-Replayed");
-    check((replayed === "true" || replayed === "false")
+    // The server must have changed the version the person confirmed.
+    check((replayed === "true" || replayed === "false") && value.number === source.target!.number
+      && (source.target!.digest === null || value.digest === source.target!.digest)
       && (value.version === version + 1 || (value.version === version && /^(decide|suspend|resume)_/.test(operation!))));
   } else {
     check(validPlanTerms(value.terms) && validCapacity(value.capacity) && Array.isArray(value.history)
@@ -426,8 +454,7 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, com
       && value.history.every((row: PlanReply["history"][number]) => validVersion(row?.aggregate_version)
         && Object.hasOwn(planActions, row.operation) && (row.evidence_id == null || text(row.evidence_id)))
       && [value.changes, value.gaps].every(rows => rows === undefined || (Array.isArray(rows) && rows.every(text)))
-      && (value.review === undefined || (validId(value.review?.actor_id) && text(value.review.decided_at)
-        && (value.review.reason === null || text(value.review.reason))))
+      && validReview(value.review) && validReview(value.selling?.review)
       && (value.selling === undefined || (validVersion(value.selling?.number) && value.selling.number < value.number
         && text(value.selling.status) && Object.hasOwn(planStates, value.selling.status)
         && validPlanTerms(value.selling.terms) && validCapacity(value.selling.capacity))));
@@ -468,7 +495,7 @@ export interface PricingWorkspaceView {
   };
   plans: (PlanSource & {service_code: string})[] | null;
   assessment: {allowed: false} | {allowed: true; case_id: string; identity_scope: string; revision: string; save: boolean;
-    stale: boolean} | null;
+    stale: boolean; need_only: boolean} | null; // need_only: the saved assessment no longer applies and none can replace it
   quote: {blocked: string} | QuoteContext | null;
   unavailable: string[];
 }
@@ -487,6 +514,15 @@ export interface QuoteStanding {
   receipts: {outcome: Outcome; at: string}[];
   customer_reason: string | null;
   blocked: string | null;
+  clarifications: QuoteClarification[];
+}
+/** A consent that answered another or an ended version. It never counts for the current one. */
+export interface QuoteClarification {
+  version: number;
+  evidence_id: string;
+  at: string;
+  reason: "superseded" | "withdrawn" | "expired";
+  document: QuoteDocument;
 }
 export interface QuoteContext extends Limits {
   scope: string;
@@ -514,7 +550,11 @@ const validStanding = (row: QuoteStanding, { quote_id, current }: QuoteContext) 
   && validDocument(row?.document, quote_id, current.number) && !!instant(row.valid_from) && !!instant(row.valid_until)
   && [null, "queued", "unconfirmed", "confirmed"].includes(row.delivery)
   && Array.isArray(row.receipts) && row.receipts.every(r => outcomes.includes(r?.outcome) && Number.isFinite(Date.parse(r.at)))
-  && [row.customer_reason, row.blocked].every(value => value === null || text(value));
+  && [row.customer_reason, row.blocked].every(value => value === null || text(value))
+  && Array.isArray(row.clarifications) && row.clarifications.every(item => validVersion(item?.version)
+    && text(item.evidence_id) && Number.isFinite(Date.parse(item.at))
+    && ["superseded", "withdrawn", "expired"].includes(item.reason)
+    && validDocument(item.document, quote_id, item.document?.version) && item.document.version <= current.number);
 
 export async function readWorkspace(fetcher: typeof fetch, id: string, signal: AbortSignal): Promise<PricingWorkspaceView> {
   check(validId(id));
@@ -538,10 +578,11 @@ export async function readWorkspace(fetcher: typeof fetch, id: string, signal: A
     && (plans === null || (Array.isArray(plans) && plans.every((row: PlanSource & {service_code: string}) =>
       text(row?.scope) && validId(row.id) && text(row.service_code) && text(row.summary)
       && (row.version === 0 || validVersion(row.version))
-      && (row.operation === undefined || Object.hasOwn(planActions, row.operation)))))
+      && (row.operation === undefined || (Object.hasOwn(planActions, row.operation) && validTarget(row.target))))))
     && (assessment === null || assessment?.allowed === false || (assessment?.allowed === true
       && assessment.case_id === id && text(assessment.identity_scope) && text(assessment.revision)
-      && typeof assessment.save === "boolean" && typeof assessment.stale === "boolean"))
+      && typeof assessment.save === "boolean" && typeof assessment.stale === "boolean"
+      && typeof assessment.need_only === "boolean"))
     && (quote === null || text(quote?.blocked) || (text(quote?.scope) && validId(quote.quote_id)
       && quote.actor_type === "human" && Array.isArray(quote.allowed_actions)
       && validLimits(quote)
