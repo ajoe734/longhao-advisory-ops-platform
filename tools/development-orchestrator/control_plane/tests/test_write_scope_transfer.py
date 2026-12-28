@@ -9675,6 +9675,20 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 case._r4_reload_and_save(cfg)
                 self.assertIn(run_id, case.transfer(transfer_id="r17-f3").error)
                 case._r5_command(cfg, "progress", [a, "Going on"], AI_NAME="Claude2", ORCH_RUN_ID=run_id)
+                self.assertEqual([path for path in case.root.rglob("*.tmp")], [])
+
+    def test_r17_finding3_an_uncounted_file_starts_with_one_marker_left(self) -> None:
+        cfg, _ = self._r13_runtime_directory()
+        self._r17_break(runtime_repo.board_state_marker_path(self.status_file))
+        runtime_repo.state_file_marker_path(self.state_file).unlink(missing_ok=True)
+        # Nobody can tell whether the board has had a later one.
+        with self.assertRaises(runtime_repo.RuntimeStateIncomplete):
+            runtime_repo.load_runtime_state(cfg)
+        runtime_repo.board_state_marker_path(self.status_file).rmdir()
+        runtime_repo.load_runtime_state(cfg)
+        self._r17_break(runtime_repo.board_state_marker_path(self.status_file))
+        self._r5_tick(cfg)
+        self.assertTrue(self.transfer(transfer_id="r17-f3").ok)
 
     def test_r17_finding3_nothing_starts_when_no_marker_can_tell_of_it(self) -> None:
         a = "UX5-ATTRIBUTION"

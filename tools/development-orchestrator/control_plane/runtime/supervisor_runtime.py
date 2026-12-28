@@ -7343,6 +7343,7 @@ def handle_worker_approval_state(
         return True, True
 
     changed = False
+    request_is_lost = _awaited_request_is_lost(worker, resolved)  # Before a new decision becomes the last one.
     if worker.get("status") in {"waiting_approval", "suspended_approval"} and resolved:
         latest = resolved[-1] if alive or not worker_supports_approval_resume(worker) else _decision_for_suspended(worker, resolved)
         if latest is None:
@@ -7443,7 +7444,7 @@ def handle_worker_approval_state(
     current_status = worker.get("status")
     if current_status not in {"waiting_approval", "suspended_approval"}:
         return False, changed
-    if _awaited_request_is_lost(worker, resolved) and worker_supports_approval_resume(worker):
+    if request_is_lost and worker_supports_approval_resume(worker):
         # The request was on file once, so a queue without it is a new or an older one, and nobody has decided about it.
         status = "waiting_approval" if alive else "suspended_approval"
         changed = changed or worker.get("status") != status

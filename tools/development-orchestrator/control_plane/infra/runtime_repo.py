@@ -413,12 +413,13 @@ def _latest_marked_leases(state_path: Path, status_file: Path | None) -> _Marked
         else:
             known = leases if isinstance(leases, dict) else {}
             marks += [(board_marker, known.get(name)) for name in sorted(names & set(files))]
-    latest = _MarkedLeases()
+    latest, readable = _MarkedLeases(), False
     for path, mark in marks:
         revision = _lease_revision(mark)
         if revision is None:
             unreadable.append(path)
             continue
+        readable = True
         if revision > latest.revision:
             latest = _MarkedLeases(revision)
         if revision == latest.revision:
@@ -427,7 +428,7 @@ def _latest_marked_leases(state_path: Path, status_file: Path | None) -> _Marked
             latest.open |= {str(name) for name in opened}
             known = _handoff_digests(latest.handoffs)
             latest.handoffs += [key for key in handoffs if _record_digest(key) not in known]
-    if not latest.revision:
+    if not readable:
         latest.unreadable = list(dict.fromkeys(unreadable))
     return latest
 
@@ -485,7 +486,8 @@ def _mark_state_file_created(state_path: Path, document: Any, status_file: Path 
     """
     for path, wanted in _marker_updates(state_path, document, status_file):
         try:
-            write_json(path, wanted)
+            if not path.is_dir():  # Each attempt to replace that would leave a temporary file behind.
+                write_json(path, wanted)
         except OSError:
             pass  # A read-only reader; the next load or save by the supervisor leaves it.
 
