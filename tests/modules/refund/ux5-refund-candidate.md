@@ -206,3 +206,28 @@ python3 -m pytest -q tests/modules/refund -k 'receipt_of_another or settled_invo
 S16.1 操作員選取收據、覆核者不能製單。S16.2 畫面綁定版本與證據且只送一次，未知結果唯讀，另由復原入口查證。S16.3 回覆綁定通知與版本，無權者沒有回覆動作。前端以 Vite 與 JSDOM 執行，合成 HTTP 回應。VM 禁止啟動產品、瀏覽器預覽服務或 Playwright。尚無 Chrome、Edge 實機畫面、鍵盤、視覺版面及對真實後端的瀏覽器紀錄。需於授權環境將同版重建樹接入 S16.1–3 驗收流程，執行原卡瀏覽器矩陣，直接跑未套用補丁的分支不會驗到候選。
 
 同版 CI、Claude 獨立審查、合併與正式宿主接回由既有流程記錄。未知金額政策、外部提供者驗證、拒付損失與會計政策詳見付款資格提案。保留 UX5-REFUND 的 operational_acceptance_sha 和 ux_v5_acceptance_report 給母卡驗收。
+
+## PR #660 同步後重驗（2026-12-28）
+
+舊候選 `2f89d0abf6ec647911f2e63e6151fd9151ff2f9f`、generation `23589e9f9b7947229ebb8f43808c9720` 的 Claude 通過紀錄保留於主庫 `.artifacts/ux5-refund-dev-5-review-2f89d0ab/README.md`。同首期多發票及保留款後續 lost 仍依該紀錄交母卡與 LEDGER 釐清。舊 [CI 失敗收據](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52099435958/job/161096647432) 的 analytics 單例在合併後以 `PYTHONPATH=.:apps/api/src PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering` 重跑 1 pass。正常合併 dev `2a3368bcf5ddd06321de397378f39c1f663351a5`（含 `a3738cf1d39b7f32742c4e476238ffb0b3c0000b`）產生 `98ec366428998be44e49fc4f7b81ca3f7dfc31c4`，未另改 analytics 或退款補丁。
+
+合併版跑上方 S16 Node 命令在載入畫面前 exit 1。#619 的 OpportunityScreen、OpportunityRoute 及 SalesFunnel 與退款共用 operations.tsx，原輸出 c2ca98db 與整合後 905fb8a7 不同。以空目錄重播相反順序核對兩個輸出，從工作樹根執行：
+
+```bash
+f=apps/admin/src/screens/operations.tsx
+d=$(mktemp -d)
+p="$PWD/database/proposals/ux-v5/refund/refund-lifecycle.patch"
+git archive 423b9079 "$f" | tar -x -C "$d"
+git diff 423b9079 98ec3664 -- "$f" > "$d/crm.diff"
+(cd "$d" && git apply --include="$f" "$p" && git hash-object "$f" &&
+ git apply crm.diff && git hash-object "$f")
+```
+
+`714772ea6bfbca2f594ccb134f30a9bea9280ae4` 的 Node 測試只對該檔、指定補丁輸出及指定 HEAD 來源核對整合結果。一般與 `git clone --depth=1 --no-local` 副本（連結 admin 相依）各 3 pass。只在暫存淺副本把補丁 c2ca98db…ff9 末碼改成 8，原命令如期在該檔 exit 1。S16.1–3 角色限制、送出契約與未知唯讀為 DOM 結果，未取得隔離樹 1440×900 瀏覽器原件。
+
+上方來源與再現命令分組執行，非 PG 業務套件沿用「歷史版本與測試」的 CSafeLoader 與停用外掛方式。合併版及測試修正版重建同一 tree `b2fe594d490caaad284be11d4cd3a031b55b7631`，補丁 SHA-256 `d878a350e40e293154e3823fd3633b976b307c2f6ae3bcb09f7e4fdae8148920`。本機原始輸出在 `/tmp/refund660-0DUiE5/`，以下成功組 exit 0，無 skip。
+
+- before.log 固定基準 15 pass、21 SpecGap fail，exit 1。rebuild.log 1 pass。refund.log 整套 98 pass、1 strict xfail（G2），涵蓋前表 UC-16-A/B/C、未知防重、拒付互斥、收入與服務保留及歷輪退修。finance.log 70 pass，aml.log 53 pass（含跨付款及送出重查），qa.log 24 pass、3 deselected，cross.log 依歷史版本第一條跨模組命令 20 pass、179 deselected。
+- pg.log 以原 --postgres 命令跑 M04 8 pass、31 deselected，LEDGER 1 pass。PG16 核對遷移前後原案、寫入例外回滾、強制重啟回讀核准版本與證據、兩程序送出次數 [0,1]、再次重啟保留未知狀態及原鍵。隔離實驗使用假通路，LEDGER 探針注入資格結果。
+- node.log 舊前端 23 pass，tsc.log 通過。contracts.log 與 build.log 依 b2fe594d 實測命令通過 14 模組、321 操作、627 schemas、76 事件、584 正例、597 反例，重新產生無差異，git diff --cached --check 及 write-tree 通過。其餘收據為 analytics、dom、domfixed、shallow、tampered 各 .log。
+- 新候選完整 SHA 以本節文件提交後的 PR head 與 handoff 為準。舊審查及舊 CI 不沿用。此版 ci.yml 無獨立 quick-checks，新獨審、CI、合併與母卡驗收仍分開記錄。
