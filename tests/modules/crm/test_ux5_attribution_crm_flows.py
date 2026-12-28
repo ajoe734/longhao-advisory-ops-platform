@@ -7,7 +7,7 @@ from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from modules.crm.domain import ActorContext, ConflictError
 from longhao_platform.synthetic_seed import iso, onboard_customer, seed_business_configuration, seed_configuration
-from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
+from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, earned_refund_window, refund_body, send_callback
 from tests.modules.ownership_pool.test_ux5_attribution_subflow_behavior import (
     WINDOWS, CHECKER, S01, SUPERVISOR, clock, claimed, desk, enact, rule, rule_step, source_deal,
 )
@@ -53,20 +53,28 @@ def test_g14_a_partial_refund_after_termination_keeps_the_original_ruling(desk):
     deal = source_deal(desk)
     ruling, path = claimed(desk, deal)
     desk.call(SUPERVISOR, "POST", path, desk.ruling("approve", deal["seller"]), etag=ruling.etag)
-    _closed, entries = desk.month_close(deal["business"])
+    # A calendar close can leave less than TWD 500 earned on a new contract.
+    with earned_refund_window():
+        closed, entries = desk.month_close(deal["business"])
+    assert closed["period"] == [desk.now.date().isoformat(), (desk.now.date() + timedelta(days=28)).isoformat()]
     desk.terminate(deal)
     request = refund_body(desk, deal, 500, recognition=entries[0]["calculation"]["recognition_id"], earned=500)
     _path, refund, _key = approve_and_send(desk, request)
-    send_callback(desk, confirmed_callback(desk, refund, 500)[0])
+    assert send_callback(desk, confirmed_callback(desk, refund, 500)[0])["status"] == "accepted"
     desk.m10._clock = lambda: now() + timedelta(days=8)
     case = desk.read(SUPERVISOR, deal["opportunity"] + "/source-case")
     shown = case["conversion"]["state"], case["facilitator_id"], desk.cohorts()[0]["successes"]
     assert shown == ("approved", desk.actor(deal["seller"]), 1)
+    assert case["conversion"]["id"] == ruling.body["id"]
     assert "refund_adjustment" not in case and "net_successes" not in desk.cohorts()[0]
     case = desk.m10.attribution_preview().get_source_case(
         actor_context(desk, SUPERVISOR), deal["opportunity"].split("/")[-1], correlation_id=str(uuid4())).data
     assert case["refund_adjustment"]["refund_id"] == refund
-    assert cohort_preview(desk)["cohorts"][0]["net_successes"] == 0
+    assert case["refund_adjustment"]["conversion_id"] == ruling.body["id"]
+    assert case["refund_adjustment"]["state"] == "reversed"
+    batch = cohort_preview(desk)["cohorts"][0]
+    assert (batch["original_denominator"], batch["denominator"]) == (6, 6)
+    assert (batch["successes"], batch["refund_adjustments"], batch["net_successes"]) == (1, 1, 0)
 
 
 def test_g19_a_returned_draft_does_not_delay_the_corrected_one(desk, clock):
