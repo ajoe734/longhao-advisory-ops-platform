@@ -9,11 +9,14 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 import pytest
 
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_world import existing_world
+from modules.finance_control import plugin
 from tests.modules.finance_control.test_ux5_postgres_persistence import (
     API, APPLICATION, ASSET, CONTRACT_ID, CUSTOMER, MAKER, SERVICE, TENANT,
-    cluster, desk, headers, history, host, money, pg, start,  # noqa: F401 (PostgreSQL fixtures)
+    HostAuthenticator, cluster, desk, headers, history, host, money, pg,  # noqa: F401 (PostgreSQL fixtures)
 )
 
 INTENTS = f"{API}/finance/payment-intents"
@@ -35,13 +38,14 @@ class Collections:
         self.invoice = response.json()["id"]
 
     def connect(self):
+        config = PlatformConfig(environment="test", synthetic_providers=self.durable is None)
+        runtime = PlatformRuntime.bootstrap(config, discover_modules=False, authenticator=HostAuthenticator())
         if self.durable:
-            runtime, status = start(host(self.durable))
-            assert status == "loaded"
+            runtime.m14_host = host(self.durable)
+        plugin.register(runtime)
+        if self.durable:
             service = runtime.m14_finance_control
         else:
-            runtime, status = start(None, environment="test", synthetic=True)
-            assert status == "loaded"
             service = existing_world(runtime).service("M14", "service")
             service.evidence.add(TENANT, ASSET)
             service.tax_mappings.approve(TENANT, "TW_VAT_5", "tax-v1")

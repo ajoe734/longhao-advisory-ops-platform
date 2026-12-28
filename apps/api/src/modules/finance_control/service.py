@@ -313,10 +313,19 @@ class FinanceControlService:
                 invoice = state.invoices.get((context.tenant_id, invoice_id))
                 if invoice is None:
                     raise NotFoundError("invoice was not found")
+                # A checkout can expire while the provider still owes us a result.
+                for (tenant, _), existing in state.payments.items():
+                    if (tenant == context.tenant_id and existing.invoice_id == invoice_id
+                            and existing.status in {"pending", "authorized"}):
+                        raise ConflictError(f"check unresolved payment {existing.id} before collecting again",
+                                            code="invoice_payment_unresolved")
                 if invoice.currency != currency:
                     raise ValidationError("amount currency must match the invoice currency", field_name="amount")
-                if invoice.status not in {"issued"}:
+                if invoice.status != "issued":
                     raise ConflictError("invoice is not payable", code="invoice_not_payable")
+                if amount > invoice.total_amount - invoice.paid_amount:
+                    raise ConflictError("amount exceeds the remaining invoice balance",
+                                        code="payment_exceeds_invoice_balance", field_name="amount")
                 customer_id = invoice.customer_id
             else:
                 customer_id = applicant or self._placeholder_customer_id(context.tenant_id, application_id)
@@ -447,7 +456,7 @@ class FinanceControlService:
                         "payment_id": payment.id,
                         "application_id": payment.application_id or self._placeholder_application_id(payment.id),
                         "customer_id": payment.customer_id,
-                        "retry_allowed": True,
+                        "retry_allowed": False,  # No automatic retry policy has been approved.
                         "customer_safe_reason_code": "payment_not_authorized",
                     },
                     now=now,
