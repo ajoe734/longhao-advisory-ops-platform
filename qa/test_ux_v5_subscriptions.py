@@ -293,7 +293,7 @@ def test_activation_retry_is_bound_to_the_event_the_operator_saw(harness, monkey
     refused = h.call("contract-operator", "POST", retry, stale, key=key, expect=(409,))
     assert refused.body["code"] == "activation_event_changed"
     assert provider.not_executed[scope] == "not-executed-new" and scope not in provider.receipts
-    assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+    assert not any(row.action == "m02.retry_subscription_activation" for row in h.m02_state().audit_events)
     h.call("member-a", "POST", retry, latest, expect=(403,))
     result = h.call("contract-operator", "POST", retry, latest, key=key, expect=(202,))
     assert result.body["legendflow"]["event_ref"] == event
@@ -302,7 +302,7 @@ def test_activation_retry_is_bound_to_the_event_the_operator_saw(harness, monkey
     conflict = h.call("contract-operator", "POST", retry, stale, key=key, expect=(409,))
     assert conflict.body["code"] == "idempotency_conflict"
     assert len(h.submissions_for(app)) == 2
-    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_activation_sync"] == ["resent"]
+    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_subscription_activation"] == ["resent"]
 
 
 def test_activation_retry_needs_a_valid_unused_non_execution_reference(harness, monkeypatch):
@@ -330,7 +330,7 @@ def test_activation_retry_needs_a_valid_unused_non_execution_reference(harness, 
         provider.not_executed[scope] = ref
         h.call("contract-operator", "POST", retry, body, expect=(409,))
     assert sent == [(*scope, ("model-a",))]
-    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_activation_sync"] == ["resent"]
+    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_subscription_activation"] == ["resent"]
 
 
 @pytest.mark.parametrize("backfill", [False, True], ids=["resend", "backfill"])
@@ -359,7 +359,7 @@ def test_activation_retry_preserves_original_event_when_audit_commit_fails(harne
     def fail_commit(write):
         def rollback(state):
             write(state)
-            assert state.audit_events[-1].action == "m02.retry_activation_sync"
+            assert state.audit_events[-1].action == "m02.retry_subscription_activation"
             raise OSError("synthetic commit failure")
         return atomic(rollback)
 
@@ -367,7 +367,7 @@ def test_activation_retry_preserves_original_event_when_audit_commit_fails(harne
         fault.setattr(repository, "atomic", fail_commit)
         with pytest.raises(OSError, match="synthetic commit failure"):
             service.retry_activation(actor, app, **request)
-    assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+    assert not any(row.action == "m02.retry_subscription_activation" for row in h.m02_state().audit_events)
     assert service.activations[scope] == original == service.sync[tenant, app]
     assert not inputs.subscribed_portfolios(tenant, handoff)
     if not backfill:
@@ -376,7 +376,7 @@ def test_activation_retry_preserves_original_event_when_audit_commit_fails(harne
     assert service.retry_activation(actor, app, **request)
     assert service.activations[scope]["state"] == "acknowledged"
     assert inputs.subscribed_portfolios(tenant, handoff) == {"model-a"}
-    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_activation_sync"] == [
+    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_subscription_activation"] == [
         "receipt_backfilled" if backfill else "resent"]
 
 
@@ -411,7 +411,7 @@ def test_invalid_activation_receipt_stays_unknown_until_the_original_is_verified
         assert current["waiting_on"] == "website" and current["contract_id"] == contract
         assert current["entitlement"]["active_ids"] == [right]
         assert not h.service("M03", "matching_inputs").subscribed_portfolios(scope[0], before["handoff_id"])
-        assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+        assert not any(row.action == "m02.retry_subscription_activation" for row in h.m02_state().audit_events)
 
     provider.receipts[scope] = valid
     if manual:
@@ -475,7 +475,7 @@ def test_activation_lookup_rechecks_contract_version_even_when_right_ids_stay_ac
         assert changed["legendflow"]["last_checked_at"] >= expected["last_checked_at"]
         expected["last_checked_at"] = changed["legendflow"]["last_checked_at"]
     assert changed["legendflow"] == expected
-    assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+    assert not any(row.action == "m02.retry_subscription_activation" for row in h.m02_state().audit_events)
     if manual:
         assert (response.status, response.body["code"]) == (409, "activation_not_recoverable")
         h.call("contract-operator", "POST", retry, reason, key=key, expect=(202,))
@@ -519,7 +519,7 @@ def test_activation_expiring_during_receipt_lookup_cannot_confirm_the_old_period
     assert ended["contract_id"] == contract and ended["entitlement"] == {"state": "expired", "active_ids": []}
     assert ended["legendflow"] == {"state": "stopped", "receipt": None}
     assert len(h.submissions_for(app)) == 1
-    assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+    assert not any(row.action == "m02.retry_subscription_activation" for row in h.m02_state().audit_events)
 
 
 def test_reassessment_due_blocks_the_same_service_in_the_matrix_and_the_decision_sheet(harness):

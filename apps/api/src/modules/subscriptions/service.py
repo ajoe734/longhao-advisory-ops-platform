@@ -993,7 +993,7 @@ class Subscriptions:
     def _audit_retry(self, context, contract, correlation: str, result: str, reason: str) -> None:
         m02 = self.world.service("M02", "service")
         m02.repository.atomic(lambda state: m02._audit(
-            state, context, "retry_activation_sync", "contract", contract.id, contract.version, correlation, result, reason))
+            state, context, "retry_subscription_activation", "contract", contract.id, contract.version, correlation, result, reason))
 
     @staticmethod
     def _invoice_periods(contract: Contract, periods: dict[str, ContractService], payment, invoice) -> tuple[str, ...]:

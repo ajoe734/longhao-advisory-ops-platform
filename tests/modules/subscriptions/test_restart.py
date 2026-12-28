@@ -155,7 +155,7 @@ def test_activation_recovery_requires_operator_even_on_replay(checkpoint, harnes
             assert (denied.value.status, denied.value.code) == (403, "subscription_access_denied")
 
     def audits():
-        return [row for row in harness.m02_state().audit_events if row.action == "m02.retry_activation_sync"]
+        return [row for row in harness.m02_state().audit_events if row.action == "m02.retry_subscription_activation"]
 
     assert_denied(live)
     assert not audits() and not live.sync_retries

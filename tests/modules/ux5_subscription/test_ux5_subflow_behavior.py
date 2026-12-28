@@ -2303,7 +2303,7 @@ def test_uc04_c_n01_retry_resends_the_original_event_only_after_the_provider_con
     assert len(harness.m02_state().contracts) == contracts_before
     assert len(harness.m14_state().payments) == payments_before
     assert done.body["contract_id"] == contract_id and done.body["entitlement"]["active_ids"] == [ent_id]
-    audits = [row for row in harness.m02_state().audit_events if row.action == "m02.retry_activation_sync"]
+    audits = [row for row in harness.m02_state().audit_events if row.action == "m02.retry_subscription_activation"]
     assert [(row.result, row.reason_code) for row in audits] == [("resent", reason["reason_code"])]
 
 
