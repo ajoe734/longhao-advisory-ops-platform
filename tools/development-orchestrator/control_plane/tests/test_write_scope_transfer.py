@@ -4667,8 +4667,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
     # -- Round 6 -----------------------------------------------------------
 
-    def _r6_reaped_inbox(self, cfg: dict) -> tuple[str, Path]:
-        """A's inbox fallback after its provider recovered; returns (run id, payload)."""
+    def _r6_reaped_inbox(self, cfg: dict) -> str:
+        """Reap A's inbox fallback after its provider recovered, with the payload open; returns its run id."""
         report = {"providers": {"claude": {"auth_ready": True, "local_cli_worker_supported": True}}}
         with self._r5_inbox(cfg) as delivered:
             state = runtime_repo.load_runtime_state(cfg)
@@ -4682,7 +4682,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         runtime.prune_event_queue(cfg, state)
         runtime_repo.save_runtime_state(cfg, state)
         self.assertNotIn(run_id, self._r4_disk_workers())
-        return run_id, Path(worker["payload_path"])
+        self.assertTrue(Path(worker["payload_path"]).exists(), "it stays the one valid delivery of this card")
+        return run_id
 
     def test_r6_finding1_same_seat_waits_for_the_original_inbox_receipt(self) -> None:
         for name in ("unread", "read"):
@@ -4693,7 +4694,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 runtime._FALLBACK_REAP_COUNTS.clear()
                 self.addCleanup(runtime._FALLBACK_REAP_COUNTS.clear)
                 cfg = self._configure_board_for_r3()
-                run_id, _ = self._r6_reaped_inbox(cfg)
+                run_id = self._r6_reaped_inbox(cfg)
                 reader = {
                     "AI_NAME": "Claude2", "ORCH_RUN_ID": run_id, "ORCH_DISPATCH_TASK_ID": "UX5-ATTRIBUTION",
                     "ORCH_DISPATCH_AGENT": "Claude2", "ORCH_DISPATCH_ROLE": "owner",
