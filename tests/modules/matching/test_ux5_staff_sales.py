@@ -1,5 +1,6 @@
 """UC-03-A-E01. The current catalogue affects new sales, never the suitability record."""
 from copy import deepcopy
+from dataclasses import replace
 
 from qa.test_ux_v5_catalog import MODEL, pause
 from tests.modules.catalog.test_ux5_catalog_sales import _prepare_catalog_checkout
@@ -72,3 +73,24 @@ def test_all_paused_and_sale_outage_keep_staff_conclusion_and_rows(platform, mon
     restored = desk.command({"action": "evaluate"}, key="staff-offline")
     assert restored.headers["Idempotency-Replayed"] == "true"
     assert sales(restored.json()) == {MODEL: "available", other: "available"}
+
+
+def test_ambiguous_current_sale_on_replay(platform):
+    desk = Desk(platform)
+    _, _, *_, other = _prepare_catalog_checkout(platform)
+    inputs = desk.inputs.read(desk.world.tenant_id, desk.customer)
+    body = {"action": "evaluate"}
+    before = desk.command(body, key="before-ambiguity").json()
+    found = []
+    for listings, offers in [
+        (inputs.listings, (*inputs.offers, replace(inputs.offers[0], offer_version="second-active"))),
+        ((*inputs.listings, replace(inputs.listings[0], state="paused")), inputs.offers),
+    ]:
+        desk.inputs.set_catalog(listings, offers)
+        desk.world.tick()
+        saved = desk.saved()
+        replay = desk.send(desk.path + "/evaluations", body, version=before["version"], key="before-ambiguity")
+        assert replay.headers["Idempotency-Replayed"] == "true"
+        found.append(sales(replay.json()))
+        assert desk.saved() == saved
+    assert found == [{MODEL: "unknown", other: "available"}] * 2

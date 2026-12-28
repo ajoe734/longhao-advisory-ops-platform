@@ -436,13 +436,17 @@ class MatchingService:
         except _SOURCE_UNAVAILABLE_ERRORS:
             blocked = None
 
-        available = set()
-        if blocked is not None and inputs.exists and inputs.listings is not None and inputs.offers is not None:
-            approved = {item.portfolio_ref for item in inputs.listings if item.state == "approved"
-                        and versions.get(item.portfolio_ref) == (item.listing_version, item.description_version)}
+        # Preserve multiplicity. Conflicting listings or two active prices cannot
+        # prove an old offer is still available, even when one version matches.
+        listings, offers = {}, {}
+        complete = inputs is not None and inputs.exists and inputs.listings is not None and inputs.offers is not None
+        if blocked is not None and complete:
+            for item in inputs.listings:
+                listings.setdefault(item.portfolio_ref, []).append(item)
             now = self.clock()
-            available = {(offer.portfolio_ref, offer.listing_version, offer.offer_version) for offer in inputs.offers
-                         if offer.portfolio_ref in approved and offer.valid_from <= now < offer.valid_until}
+            for offer in inputs.offers:
+                if offer.valid_from <= now < offer.valid_until:
+                    offers.setdefault((offer.portfolio_ref, offer.listing_version), []).append(offer.offer_version)
 
         def status(row):
             ref = row["portfolio_ref"]
@@ -450,10 +454,15 @@ class MatchingService:
                 return "unknown"
             if ref in blocked:
                 return "unavailable"
-            if not inputs.exists or inputs.listings is None or inputs.offers is None:
+            current = listings.get(ref, ())
+            active = offers.get((ref, row["listing_version"]), ())
+            if not complete or len(current) > 1 or len(active) > 1:
                 return "unknown"
-            key = (ref, row["listing_version"], row["offer"]["offer_version"])
-            return "available" if key in available else "unavailable"
+            if not current or current[0].state != "approved" or not active:
+                return "unavailable"
+            if versions[ref] != (current[0].listing_version, current[0].description_version):
+                return "unavailable"
+            return "available" if active[0] == row["offer"]["offer_version"] else "unavailable"
 
         return dict(view, candidates=[
             dict(row, sale_status=status(row)) if row["state"] == "eligible" else row
