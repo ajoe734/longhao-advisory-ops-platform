@@ -1282,3 +1282,120 @@ def test_history_cannot_return_current_version(desk):
     result = submit(workspace(desk.client, path))
     assert result.status_code == 201 and result.json()["open_issues"][0]["version_number"] == 2
     assert desk.sign(version).status_code == 409
+
+
+def test_repair_return_retry_and_sign_order(desk, monkeypatch):
+    from tests.modules.research.test_ux5_review_subflow_behavior import step
+
+    path, version = desk.ready(decision_handoff(desk.client))
+    before = workspace(desk.client, path)
+    issue = {"category": "source", "description": "補充營收依據", "responsible_role": "research_ops"}
+    other = TestClient(desk.client.app, raise_server_exceptions=False)
+
+    def send():
+        return step(other, path, "return-to-source", {"issues": [issue]}, snapshot=before, key="review-issue-save-001")
+
+    register = desk.world.register_asset
+
+    def outage(label, **kwargs):
+        if label == "ux5-research-issues":
+            raise TimeoutError()
+        return register(label, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.world, "register_asset", outage)
+        assert send().status_code in (500, 503)
+    assert send().status_code == 201
+    assert len(send().json()["open_issues"]) == 1
+    assert desk.sign(version).status_code == 409
+    assert desk.count() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("failure", ["lineage", "timeout"])
+def test_repair_scope_retry(desk, monkeypatch, failure):
+    path, *_ = make_case(desk.client, desk.world)
+    before = workspace(desk.client, path)
+    draft = desk.client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before),
+                             json=adoption(before)).json()["versions"][0]
+    checked = desk.approve(path, draft)
+    if failure == "lineage":
+        assert desk.scope(path, draft, checked, "合成對客建議更新", action="update",
+                          supersedes_recommendation_version_id=str(uuid4())).status_code == 422
+    else:
+        service = desk.world.service("M08", "service")
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "create_recommendation_version", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError()))
+            patch.setattr(desk, "client", TestClient(desk.client.app, raise_server_exceptions=False))
+            failed = desk.scope(path, draft, checked, "合成對客建議進場")
+            assert failed.status_code in (500, 503)
+    assert len(workspace(desk.client, path).json()["versions"]) == 1
+    if failure == "timeout":
+        request = failed.request
+        scoped = desk.client.post(request.url, headers=request.headers, content=request.content)
+    else:
+        scoped = desk.scope(path, draft, checked, "合成對客建議進場")
+    assert scoped.status_code == 201, scoped.text
+    desk.approve(path, scoped.json()["versions"][0])
+    version = desk.freeze(path)
+    assert desk.answer(version, desk.sign(version).json()) == "accepted"
+    assert desk.count() == (1, 1, 1)
+
+
+def test_repair_missing_link(desk):
+    _, version = desk.ready(decision_handoff(desk.client))
+    repo = desk.world.modules["M08"].repository
+    broken = repo.snapshot()
+    broken.versions.clear()
+    repo.replace_for_test(broken)
+    assert desk.get(f"/report-versions/{version['id']}/signing-package")["blockers"]
+    assert desk.sign(version).status_code == 409
+    assert desk.post("/signing-batches", {"items": [item(version)], "credential_id": desk.credential,
+                     "signing_intent_confirmed": True, "exclusions": []}).status_code == 409
+    assert desk.count() == (0, 0, 0)
+
+
+def test_repair_original_callback(desk, monkeypatch):
+    _, version = desk.ready(decision_handoff(desk.client))
+    desk.provider.failure_mode = "lost_response"
+    assert desk.sign(version).status_code == 503
+    desk.provider.failure_mode = None
+    request, = desk.world.modules["M07"].repository.snapshot().signature_requests.values()
+    ref, = desk.provider._sessions
+    desk.provider.settle(ref, "verified")
+    sent = []
+    post = desk.client.post
+
+    def capture(url, **kwargs):
+        sent.append((url, kwargs["json"], kwargs["headers"]["Idempotency-Key"]))
+        return post(url, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.client, "post", capture)
+        assert desk.answer(version, {"id": request.id, "provider_session_ref": ref}) == "quarantined"
+    assert desk.ask(version).json()["result"] == "established"
+    assert desk.count() == (1, 0, 0)
+    (url, body, key), = sent
+    for _ in range(2):
+        response = post(url, json=body, headers={
+            **auth("signature-adapter"), **desk.seed.webhook_headers("m07-signature-provider", signature="valid"),
+            "Idempotency-Key": key})
+        assert response.status_code == 202 and response.headers["Idempotency-Replayed"] == "true"
+        desk.world.tick()
+        assert desk.count() == (1, 1, 1)
+
+
+def test_repair_reading_outage(desk, monkeypatch):
+    from modules.legendflow_delivery.domain import DependencyUnavailableError
+
+    _, version = desk.ready(decision_handoff(desk.client))
+    assert desk.answer(version, desk.sign(version).json()) == "accepted"
+    for error in (TimeoutError(), DependencyUnavailableError("synthetic outage")):
+        def unavailable(*args):
+            raise error
+
+        with monkeypatch.context() as patch:
+            patch.setattr(desk.world.service("M09", "report_access"), "content_sha256", unavailable)
+            outcome = desk.outcome(version)
+            assert outcome["signature"]["state"] == "verified" and outcome["reading"]["state"] == "blocked"
+    assert desk.outcome(version)["reading"]["state"] == "readable"
+    assert desk.count() == (1, 1, 1)
