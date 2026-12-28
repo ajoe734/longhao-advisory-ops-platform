@@ -71,6 +71,7 @@ const pendingOutcome = {
     attempts: [{ ...outcome.signature.attempts[0], state: "unknown" }] },
   reading: { ...outcome.reading, state: "not_ready", failure_code: null },
 };
+const signPath = `/api/v1/report-versions/${versionId}/signature`;
 const queryPath = `/api/v1/report-versions/${versionId}/signature-query`;
 
 function answer(path, state) {
@@ -84,7 +85,7 @@ function answer(path, state) {
       if (state.pending) return report(versionId, "MODEL-SYN-01", { version: 6, state: "signature_pending", allowed_actions: [] });
       return state.signed ? report(versionId, "MODEL-SYN-01", { version: 7, state: "signed", signature_id: uid(71), signed_at: at, allowed_actions: [] }) : report(versionId, "MODEL-SYN-01");
     case `/api/v1/report-versions/${versionId}/signing-package`: return packaged;
-    case `/api/v1/report-versions/${versionId}/signing-candidates`: return { items: [{ ...report(uid(22), "MODEL-SYN-02"), title: "同一研究的另一筆合成決策", blocked_reason: null }] };
+    case `/api/v1/report-versions/${versionId}/signing-candidates`: return { items: state.single ? [] : [{ ...report(uid(22), "MODEL-SYN-02"), title: "同一研究的另一筆合成決策", blocked_reason: null }] };
     case `/api/v1/report-versions/${versionId}/signing-outcome`: return state.pending ? pendingOutcome : outcome;
     case "/api/v1/people/work-items": return { items: [], policy: {}, signing_qualification: { qualified: true, blocking_reason: null, tenant_id: uid(2), actor_id: uid(1), report_version_id: versionId, report_revision: 5,
       credential_id: uid(3), valid_until: until, service_scope: { role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential", resource_id: versionId } } };
@@ -111,6 +112,11 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
       if (pathname.startsWith("/admin/")) return route.fulfill({ path: fileURLToPath(new URL(pathname.slice("/admin/".length), dist)) });
       if (request.method() === "POST") {
         posts.push(pathname);
+        if (pathname === signPath) {
+          state.pending = true;
+          state.correlation = request.headers()["x-correlation-id"];
+          return route.fulfill({ status: 503, json: { status: 503, code: "signature_session_unconfirmed", retryable: true } });
+        }
         if (pathname === queryPath && state.pending) {
           state.pending = false;
           state.signed = true;
@@ -118,7 +124,15 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
         }
         return route.fulfill({ json: {} });
       }
-      return route.fulfill({ json: answer(pathname, state), headers: { ETag: '"5"' } });
+      if (pathname.startsWith("/api/v1/operations/recovery")) {
+        const detail = { kind: "signature", related_id: versionId, id: uid(70), correlation_id: state.correlation,
+          allowed_actions: [], timeline: [], version: 2, ...(state.pending
+            ? { domain_state: "pending", state: "unknown" } : { domain_state: "verified", state: "succeeded" }) };
+        return route.fulfill({ json: pathname.endsWith("/recovery") ? { items: [detail], next_after: null } : detail,
+          headers: { ETag: '"2"' } });
+      }
+      const json = answer(pathname, state);
+      return route.fulfill({ json, headers: { ETag: JSON.stringify(String(json.version ?? 5)) } });
     });
     const image = async (name) => {
       if (process.env.RESEARCH_SCREENSHOTS) await page.screenshot({ path: join(process.env.RESEARCH_SCREENSHOTS, `${name}-${width}.png`), fullPage: true });
@@ -157,12 +171,16 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     const sign = page.getByRole("button", { name: "確認簽署（簽署後自動發布）" });
     assert.ok(await sign.isDisabled());
     await fits("S07.1");
+    state.single = true;
+    await page.getByRole("button", { name: "重新查詢簽署資格" }).click();
+    await page.getByText("本次共簽署 1 件，排除 1 件").waitFor({ state: "hidden" });
+    await page.getByRole("heading", { name: /^整包預覽/ }).waitFor();
     await page.getByLabel(/^我已檢視此版本/).focus();
     await page.keyboard.press("Space");
     assert.ok(await sign.isEnabled());
 
-    state.pending = true;
-    await page.reload();
+    await sign.click();
+    await page.getByRole("button", { name: "查詢原筆簽署" }).click();
     await page.getByRole("heading", { name: "簽署結果與發布" }).waitFor();
     assert.equal(await page.locator("[data-fact]").count(), 3);
     await page.locator('[data-fact="signature"]').getByText("結果未知", { exact: true }).waitFor();
@@ -175,7 +193,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     assert.equal(await page.getByRole("button", { name: "查詢原簽署" }).count(), 0);
     assert.ok(await page.getByRole("button", { name: /確認簽署/ }).isDisabled());
     await fits("S07.2");
-    assert.deepEqual(posts, [`/api/v1/report-versions/${versionId}/freeze`, queryPath]);
+    assert.deepEqual(posts, [`/api/v1/report-versions/${versionId}/freeze`, signPath, queryPath]);
     assert.deepEqual(failures, []);
   });
 }
