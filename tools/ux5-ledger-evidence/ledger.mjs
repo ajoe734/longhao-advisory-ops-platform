@@ -1116,15 +1116,24 @@ async function capture(out, context) {
     const calls = [],
       errors = [];
     let actor, drop, hold, release, people, search;
+    // The document can already be idle when a later form starts its request.
+    // Wait through the response and React's follow-up reads before switching identities.
+    const pending = new Set();
+    page.on("request", (request) => pending.add(request));
+    page.on("requestfinished", (request) => pending.delete(request));
+    page.on("requestfailed", (request) => pending.delete(request));
     page.on("pageerror", (e) => errors.push(e.message));
     page.on("dialog", (d) => d.accept());
     const button = (label, scope = page) => scope.getByRole("button", { name: label, exact: true });
     const field = (key, scope = page) => scope.locator('[name="' + key + '"]');
     const wait = async () => {
-      await page.evaluate(
-        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
-      );
-      await page.waitForLoadState("networkidle");
+      const deadline = Date.now() + 7000;
+      let idleFrames = 0;
+      while (idleFrames < 3) {
+        assert(Date.now() < deadline, name + " did not settle");
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => done())));
+        idleFrames = pending.size ? 0 : idleFrames + 1;
+      }
       assert.deepEqual(errors, []);
     };
     const click = async (label, scope) => {
