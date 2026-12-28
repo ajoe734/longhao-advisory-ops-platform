@@ -90,9 +90,10 @@ python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
 | 操作 | 必要證據 |
 |---|---|
 | 審查員由 `/admin/?as=suitability-reviewer#/suitability/assessments/:id` 進入 | `App` 的 UI-08 掛載 [SuitabilityMatchingScreen](../../../apps/admin/src/screens/suitabilityMatching.tsx)。以評估的客戶 ID 查詢，核對評估引用、問卷與規則版本。首寬先見過期結果 |
-| 每寬按一次「重新評估」並開啟「檢視需釐清事項」 | 核對 `POST /api/v1/customers/{id}/portfolio-matching/evaluations` 的 `evaluate`、If-Match、回應版本、重播旗標、冪等鍵摘要與關聯 ID。比對第 2 次評估、匹配版本 3、Profile 和規則版本。低風險及平衡符合資格，待確認缺固定方案，跨境受市場限制，已暫停未開放。比對畫面和原件的次序、版本與原因 |
+| 只在首寬按「重新評估」，三寬都開啟「檢視需釐清事項」 | 核對 `POST /api/v1/customers/{id}/portfolio-matching/evaluations` 的 `evaluate`、If-Match、回應版本、重播旗標、冪等鍵摘要與關聯 ID。比對第 2 次評估、匹配版本 3、Profile 和規則版本。每寬在有效評次及重載時都核對「重新評估」已停用及無新資料的原因。低風險及平衡符合資格，待確認缺固定方案，跨境受市場限制，已暫停未開放。比對畫面和原件的次序、版本與原因 |
+| 有效評次與重載後各操作一次「查看可申辦服務」 | 實際讀回低風險及平衡模型，按「顯示全部組合」恢復原五列與次序。分別核對頁面和釐清抽屜的「重新評估」停用狀態與按鈕關聯的說明。整份轉送紀錄只可出現一次該命令的匹配事件 |
 | 整頁重載後重新查詢，再切換為業務 | 重載先見空查詢，重查結果與原回應一致。業務讀評估與另查匹配都得到 403，畫面移除資料和操作，不自動發匹配查詢。重載與拒絕均無額外寫入 |
-| 對照 `matching-world.json` 和 `matching.json` | 三個相異命令各有一筆稽核與 outbox，總評估次數只從 1 增至 2。每段轉送須有一次對應的匹配事件，僅容許另有獨立關聯的 M09 交付重試。沒有交接、釐清或外站請求。只保留合成紀錄與必要摘要 |
+| 對照 `matching-world.json` 和 `matching.json` | 1280 首次重評新增一筆收據、稽核與 outbox，總評估次數從 1 增至 2。僅該次轉送容許一筆匹配事件與獨立關聯的 M09 交付重試。1440 及 1600 只查詢，寫入和轉送皆為零。HTTP 合資格列另核對即時 sale_status，原收據保留當時結論。沒有交接、釐清或外站請求。只保留合成紀錄與必要摘要 |
 
 候選 CI 的 `ux5-uat` 在字型檢查成功後獨立執行 `matching`，run ID 為 `ci-<run_id>-<run_attempt>-matching`。下載同輪的 `matching.exit`、`matching.log`、`matching/receipt.json`、兩份原件及 `matching-{result,reasons,reload,denied}-<width>.png`。失敗時保留階段與可取得的失敗截圖。以 Actions 的 SHA、run ID 和收據摘要重驗。各 CI 探測分開選案，不能拼成一次 `--all`。
 
