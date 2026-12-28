@@ -594,8 +594,9 @@ def test_unknown_signature_is_recovered_across_processes_without_a_second_signat
     assert [item.id for item in restarted.reviews.values()] == review_ids
     assert [item.decision for item in restarted.reviews.values()] == ["request_changes", "approve", "approve"]
     stored = restarted.versions[TENANT, version["id"]]
-    # Requesting the signature moved the status on; the frozen content did not change.
-    moved = {"state": "signature_pending", "version": 6, "updated_at": original.data["updated_at"]}
+    # Reserve moves the report to pending. Finalizing the provider session updates only the request.
+    assert original.data["created_at"] < original.data["updated_at"]  # _Clock advances on each call.
+    moved = {"state": "signature_pending", "version": 6, "updated_at": original.data["created_at"]}
     assert stored.to_api([]) == {**version, "allowed_actions": [], **moved}
     assert stored.required_review_ids == review_ids[1:]
     request = restarted.signature_requests[TENANT, original.data["id"]]
