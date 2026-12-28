@@ -16,6 +16,7 @@ from modules.legendflow_delivery.domain import (
     CHANNEL_PROVIDER_NAME, ActorContext as DeliveryActor, DomainError as DeliveryError,
 )
 from modules.people.policy import RecoveryAccess, SIGNING_ROLE
+from modules.publication.ports import EventLookupResult, LOOKUP_ACCEPTED, LOOKUP_UNAVAILABLE, receipt_matches
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
 
@@ -142,17 +143,22 @@ class RecoverySources:
                     continue
                 # A later rejection describes only that attempt. Keep it available
                 # to an existing investigation without opening a new one.
-                ambiguous = event.last_error_code in {"publisher_unknown", "local_bus_timeout"}
+                stopped = event.status in {"retry", "dead_letter"}
+                error = event.last_error_code
+                ambiguous = stopped and bool(error) and error != "publisher_not_accepted"
                 # OutboxPublisher increments attempts only on failure.
                 revision = event.attempt_count + 1 + int(published)
                 status = event.status
-                if status in {"retry", "dead_letter"} and (ambiguous or event.last_error_code == "publisher_not_accepted"):
-                    status = event.last_error_code
+                # M08 can retain a broker-specific lookup code. Keep machine
+                # codes within the 80-character domain_state, never provider prose.
+                if (stopped and isinstance(error, str) and len(event.event_type) + 1 + len(error) <= 80
+                        and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", error)):
+                    status = error
                 yield Original(kind, uid, revision, event.aggregate_id, "publication",
                                uid if published else None, _fingerprint(uid), event.correlation_id,
                                f"{event.event_type}:{status}", "succeeded" if published else "unknown",
                                event.occurred_at, event.emitted_at, None, revision, revision,
-                               prior_anomaly=ambiguous and event.status in {"retry", "dead_letter"})
+                               prior_anomaly=ambiguous)
             return
 
         for (owner, jid), job in state.jobs.items():
@@ -373,6 +379,26 @@ class RecoverySources:
             row.tenant_id == tenant and row.source_type == "refund" and row.source_id == original.id
             and row.reverses_id is None for row in state.journals.values()))
 
+    def _publication_lookup(self, tenant: str, original: Original, adapter: Any) -> Observation:
+        """Match M08's broker evidence without changing the outbox or invoking publish."""
+        event = self._repository("publication").read(lambda state: state.outbox.get((tenant, original.id)))
+        if (event is None or event.tenant_id != tenant or event.event_id != original.id
+                or event.aggregate_type != "publication" or event.aggregate_id != original.related_id):
+            return Observation("unknown", unavailable=True)
+        reply = adapter.lookup(original.id)
+        if isinstance(reply, EventLookupResult):
+            status, supplied = reply.status, reply.envelope
+        elif isinstance(reply, str):
+            status, supplied = reply, None
+        else:
+            return Observation("unknown")
+        if status != LOOKUP_ACCEPTED:
+            return Observation("unknown", unavailable=status == LOOKUP_UNAVAILABLE)
+
+        if not receipt_matches(event.envelope(), supplied, getattr(adapter, "envelopes", None)):
+            return Observation("unknown")
+        return Observation("succeeded", original.id)
+
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
         if original.kind in LOOKUP_ONLY:
@@ -383,12 +409,10 @@ class RecoverySources:
             self._require_synthetic(adapter)
             try:
                 if publication:
-                    if adapter.lookup(original.id) == "accepted":
-                        return Observation("succeeded", original.id)
-                else:
-                    ref = adapter.lookup_correction(original.id)
-                    if isinstance(ref, str) and safe_ref(ref):
-                        return Observation("succeeded", ref)
+                    return self._publication_lookup(tenant, original, adapter)
+                ref = adapter.lookup_correction(original.id)
+                if isinstance(ref, str) and safe_ref(ref):
+                    return Observation("succeeded", ref)
             except Exception:
                 # A failed lookup never proves the original failed.
                 return Observation("unknown", unavailable=True)
