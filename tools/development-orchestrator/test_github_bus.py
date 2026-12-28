@@ -2394,6 +2394,42 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         with mock.patch.dict(extras[0], created_at=pr["created_at"]):
             self.assertEqual(self._verdict()[0], "running")
 
+    def test_merged_extra_workflow_cannot_disappear_from_the_rollup(self):
+        previous, current, pr = self._closed_run_without_links()
+        self.hub.runs.remove(previous)
+        linked = [{"number": pr["number"]}]
+        current["pull_requests"] = linked
+        extra = self._extra_run(jobs=())
+        for links, status in itertools.product(([], linked), ("queued", "in_progress", "completed")):
+            with self.subTest(links=links, status=status), mock.patch.dict(
+                    extra, pull_requests=links, status=status, conclusion="success" if status == "completed" else None):
+                pending = self.sync()
+                self.assertEqual(self.shown(pending), ("integrating", "running", "not_run", "success"))
+                self.assertFalse(pending.get("merge_sha"))
+        self.hub.set_jobs(extra, {"chrome": "success", "edge": "success"})
+        accepted = self.sync()
+        self.assertEqual(accepted["merge_sha"], pr["merge_commit_sha"])
+        self.assertEqual(self.sync(), accepted)
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
+
+    def test_merged_extra_workflow_with_a_link_still_needs_its_own_proof(self):
+        previous, current, pr = self._closed_run_without_links()
+        self.hub.runs.remove(previous)
+        linked = [{"number": pr["number"]}]
+        extra = self._extra_run(pull_requests=linked)
+        foreign = {"full_name": "other/project"}
+        for links in ([], linked):
+            current["pull_requests"] = links
+            for change in (dict(repository=foreign), dict(head_repository=foreign),
+                           dict(created_at=pr["created_at"]), dict(created_at=pr["merged_at"]),
+                           dict(run_attempt=2), dict(pull_requests=[{"number": 623}])):
+                with self.subTest(links=links, change=change), mock.patch.dict(extra, change):
+                    self.assertEqual(self._verdict()[0], "running")
+            self.hub.hidden_job = self.hub.jobs[extra["id"]][0]["id"]
+            self.assertEqual(self._verdict()[0], "running")
+            self.hub.hidden_job = None
+            self.assertEqual(self._verdict(), ("success", "success"))
+
     def test_deleted_link_of_another_workflow_needs_its_own_proof(self):
         previous, _, pr = self._closed_run_without_links()
         self.hub.runs.remove(previous)
