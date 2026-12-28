@@ -23,6 +23,7 @@ from control_plane.usecases.write_scope_transfer import (
     append_transfer_audit_log,
     clear_pending_transfer_audit_sidecar,
     execute_write_scope_transfer,
+    guard_ended_run_reuse,
     guard_task_board_post_mutation,
     guard_task_board_pre_mutation,
     locked_transfer_commit_guards,
@@ -89,6 +90,7 @@ class TaskBoardCommandExecutor:
                 reconcile_pending_transfer_audits(self.runtime.status_file, state)
             state_before = deepcopy(state)
             self._guard_worker_command(state, command, args)
+            guard_ended_run_reuse(state, command, status_file=self.runtime.status_file)
             guard_task_board_pre_mutation(
                 state,
                 command,

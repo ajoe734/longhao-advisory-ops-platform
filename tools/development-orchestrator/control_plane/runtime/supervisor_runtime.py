@@ -138,8 +138,10 @@ from control_plane.infra.runtime_repo import (
     persist_worker_lease,
     queue_event_record,
     record_pruned_worker_evidence,
+    refuse_incomplete_state,
     release_worker_lease,
     retain_evicted_workers,
+    runtime_state_lock,
     runtime_state_lost,
     save_runtime_state,
     upsert_dispatch_pause,
@@ -263,7 +265,13 @@ from provider_permissions import (
     write_provider_capabilities,
 )
 from control_plane.runtime import codex_quota
-from watch_events import build_task_status_event, queue_delivery_event, run_scan, trim_seen_events
+from watch_events import (
+    build_task_status_event,
+    queue_delivery_event,
+    render_wakeup_message,
+    run_scan,
+    trim_seen_events,
+)
 
 
 # Reserved prefix: a worker cannot override it on its status commands.
@@ -2400,6 +2408,37 @@ def _legacy_wakeup_misrouted(
     }
 
 
+def _legacy_wakeup_decision(
+    config: dict[str, Any], target: str | None, live: Mapping[str, Any], task_map: Mapping[str, Mapping[str, Any]],
+) -> tuple[DomainDispatchDecision | None, str | None]:
+    """The dispatch a watcher event stands for, or why its seat may not work on the card now.
+
+    The event only says that something changed. What the woken seat may do, and
+    whether it may do anything, follows from the card like for any other dispatch.
+    """
+    decision = resolve_domain_dispatch_target(live, task_map, ReadyDispatchPolicy.from_config(config))
+    if decision is None:
+        return None, "dispatch_acceptance_review_changed"
+    seat = display_name_for(config, str(target or "")) or str(target or "")
+    role = task_role_for_dispatch_reason(decision.reason.value)
+    if (
+        normalize_agent_id(decision.target_agent) != normalize_agent_id(seat)
+        or not task_is_dispatch_eligible_for_agent(dict(live), decision.target_agent, role)
+    ):
+        return None, "dispatch_role_contract_changed"
+    return decision, None
+
+
+_DEVELOPMENT_REASONS = frozenset(
+    {DomainDispatchReason.OWNED_READY.value, DomainDispatchReason.OWNED_IN_PROGRESS.value}
+)
+
+
+def _same_dispatch_phase(given: str | None, current: str) -> bool:
+    """An owner's own ``start`` moves a card from ready to in progress; anything else is another job."""
+    return given == current or {given, current} <= _DEVELOPMENT_REASONS
+
+
 def _write_scope_is_missing(task: Mapping[str, Any], task_map: Mapping[str, Mapping[str, Any]]) -> bool:
     """True for a writable card without scopes on a board that divides writes by scope.
 
@@ -2479,6 +2518,7 @@ def _load_disk_leases(
         disk = {}
     if not isinstance(disk, dict):
         raise ValueError("runtime state is not a JSON object")
+    refuse_incomplete_state(config_path(config, "state_file"), disk)
     queue = disk.get("queue") if isinstance(disk.get("queue"), dict) else {}
     return _dict_records(disk.get("workers")), _dict_records(queue.get("events")), _pruned_worker_evidence(disk)
 
@@ -2862,6 +2902,7 @@ def start_worker_for_request(
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
     legacy_wakeup = request.task_id and _legacy_task_wakeup(request.reason)
+    wakeup_reason = request.reason
     exclude_run_ids = frozenset({parent_run_id}) if due_retry_parent is not None and parent_run_id else frozenset()
     if request.task_id and not role:
         live_map = task_index_from_status(config, load_status(config))
@@ -2878,6 +2919,21 @@ def start_worker_for_request(
                 return False, "dispatch_write_scope_changed", None
         if _write_scope_drifted(queued_task, live_task) or _writability_changed(queued_task, live_task):
             return False, "dispatch_write_scope_changed", None
+        if legacy_wakeup and live_task is not None:
+            # From here on it is the dispatch the card calls for, with that role's
+            # workspace, access and checks. The event itself carries no authority.
+            decision, error = _legacy_wakeup_decision(config, request.agent_id, live_task, live_map)
+            if decision is None:
+                return False, error, None
+            request.reason = decision.reason.value
+            role = task_role_for_dispatch_reason(request.reason)
+            if role == "reviewer":  # The queued text may still tell an owner to branch and commit.
+                request.message = render_wakeup_message(
+                    config,
+                    {"task_id": request.task_id, "reason": request.reason, "task": queued_task},
+                    request.agent_id,
+                    status=load_status(config),
+                )
         scope_conflict = _task_write_scope_delivery_conflict(
             config,
             state,
@@ -3146,10 +3202,16 @@ def start_worker_for_request(
                     return False, "dispatch_acceptance_review_changed", None
                 if _legacy_wakeup_held(current_live or {}, task_payload):
                     return False, "dispatch_acceptance_review_changed", None
-                if _legacy_wakeup_misrouted(config, request.reason, request.agent_id, current_live):
+                if _legacy_wakeup_misrouted(config, wakeup_reason, request.agent_id, current_live):
                     return False, "dispatch_role_contract_changed", None
                 if current_live is not None and not isinstance(request_metadata.get("task"), Mapping):
                     return False, "dispatch_write_scope_changed", None
+                if current_live is not None:
+                    decision, error = _legacy_wakeup_decision(config, request.agent_id, current_live, current_map)
+                    if decision is None:
+                        return False, error, None
+                    if not _same_dispatch_phase(request.reason, decision.reason.value):
+                        return False, "dispatch_acceptance_review_changed", None
             if not role and current_live is not None and _write_scope_drifted(request_metadata.get("task"), current_live):
                 return False, "dispatch_write_scope_changed", None
             if role:
@@ -6527,6 +6589,39 @@ def finalize_exited_worker(
     return True
 
 
+def _resume_keeps_phase(
+    config: dict[str, Any],
+    request: DeliveryRequest,
+    snapshot: Mapping[str, Any],
+    task: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+) -> bool:
+    """Whether the card still asks for the job this attempt was given, on the same candidate and evidence.
+
+    A process resumes with the access of its first launch. If the card has moved
+    on, the same seat may be due again, but for a different job with other access.
+    """
+    decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
+    if decision is None or not _same_dispatch_phase(request.reason, decision.reason.value):
+        return False
+    if any(
+        (snapshot.get(key) or None) != (task.get(key) or None)
+        for key in ("candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha", "acceptance_review_request")
+    ):
+        return False
+    review_request = task.get("acceptance_review_request")
+    if task.get("status") != "acceptance" and not is_failed_evidence_request(review_request):
+        return True
+    if task.get("mutates_canonical") is False and request.reason == DomainDispatchReason.ACCEPTANCE_READY.value:
+        return True
+    evidence, metadata = review_request_snapshot(task, review_request), request.metadata or {}
+    if evidence is None or metadata.get("dispatch_access") != "evidence_only":
+        return False
+    if is_failed_evidence_request(evidence):
+        return metadata.get("failed_evidence_snapshot") == evidence
+    return metadata.get("dispatch_merge_sha") == evidence["merge_sha"]
+
+
 def _resume_refusal(
     config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any], approval: Mapping[str, Any],
 ) -> str | None:
@@ -6582,6 +6677,8 @@ def _resume_refusal(
         snapshot.get(key) != task.get(key) for key in ("candidate_sha", "candidate_generation")
     ):
         return "dispatch_candidate_changed"
+    if not _resume_keeps_phase(config, request, snapshot, task, task_map):
+        return "dispatch_acceptance_review_changed"
     is_read_only = _request_is_read_only(request, role)
     return _same_task_delivery_conflict(
         config, state, request, queue_event_id=None, parent_run_id=run_id, is_read_only=is_read_only,
@@ -6937,6 +7034,35 @@ def _find_delivered_process(
     return None
 
 
+def _delivery_resolved_elsewhere(
+    config: dict[str, Any], state: dict[str, Any], lease_id: str, worker: dict[str, Any],
+) -> bool:
+    """Follow another copy of the state that already decided this write-ahead lease.
+
+    The lease is on disk before the launch and stays there until someone decides
+    it. That one also removed the launch record, so this copy would decide with
+    less. Hold the runtime lock from here until the own decision is written.
+    """
+    if not (config.get("paths") or {}).get("state_file"):
+        return False
+    lease = _load_disk_leases(config, required=True)[0].get(lease_id)
+    if lease is None:
+        state["workers"].pop(lease_id, None)  # Replaced by the run it launched, which a save brings in.
+        return True
+    if lease.get("delivery_phase") == "delivering":
+        return False
+    worker.clear()
+    worker.update(lease)
+    return True
+
+
+def _runtime_lock(config: dict[str, Any]) -> Any:
+    return (
+        runtime_state_lock(config_path(config, "state_file"))
+        if (config.get("paths") or {}).get("state_file") else nullcontext()
+    )
+
+
 def _resolve_unknown_delivery(
     config: dict[str, Any], state: dict[str, Any], lease_id: str, worker: dict[str, Any], task: dict[str, Any],
 ) -> bool:
@@ -6948,7 +7074,11 @@ def _resolve_unknown_delivery(
     delivery the lease stays and keeps its scopes.
     """
     workers = state["workers"]
+    # The record goes only after the decision is on disk, so read it first: whatever
+    # is missing here because of another copy, that copy's decision shows below.
     launched = _load_launch_record(config, lease_id)
+    if _delivery_resolved_elsewhere(config, state, lease_id, worker):
+        return True
     if launched is None:
         # It names the run whose result is still to be checked; deciding without it would skip that.
         if worker.get("unreadable_launch_logged"):
@@ -6968,9 +7098,12 @@ def _resolve_unknown_delivery(
         record = dict(record)
         for key in ("delivery_phase", "unknown_delivery_logged", "unreadable_launch_logged"):
             record.pop(key, None)
-        persist_worker_lease(
-            config, state, record["run_id"], record, replace_run_id=lease_id, save_fn=save_runtime_state
-        )
+        with _runtime_lock(config):
+            if _delivery_resolved_elsewhere(config, state, lease_id, worker):
+                return True
+            persist_worker_lease(
+                config, state, record["run_id"], record, replace_run_id=lease_id, save_fn=save_runtime_state
+            )
         workers.pop(lease_id, None)
         workers[record["run_id"]] = record
         _drop_launch_record(config, lease_id)
@@ -7016,7 +7149,10 @@ def _resolve_unknown_delivery(
         _account_for_result_file(ended, str(receipt["outcome"]))
         # On disk first: until then the launch record is the only place that knows the run id,
         # and this lease has to stay open so that the next poll tries again.
-        persist_worker_lease(config, state, lease_id, ended, save_fn=save_runtime_state)
+        with _runtime_lock(config):
+            if _delivery_resolved_elsewhere(config, state, lease_id, worker):
+                return True
+            persist_worker_lease(config, state, lease_id, ended, save_fn=save_runtime_state)
         worker.clear()
         worker.update(ended)
         retire_superseded_redispatches(workers, completed=worker)
@@ -7841,6 +7977,10 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
                 return f"Skipped stale queued wake event for {task_id}: its seat is no longer {event.get('target_agent')}."
             if live_task is not None and not isinstance(queued, Mapping):
                 return f"Skipped stale queued wake event for {task_id}: missing or unrecognized task snapshot."
+            if live_task is not None and _legacy_wakeup_decision(
+                config, event.get("target_agent"), live_task, task_map
+            )[0] is None:
+                return f"Skipped stale queued wake event for {task_id}: {event.get('target_agent')} may not work on it now."
         if live_task is not None and _write_scope_drifted(queued, live_task):
             return f"Skipped stale queued wake event for {task_id}: write_scopes changed after the wake-up was queued."
         if task_id and live_task is not None:

@@ -71,6 +71,10 @@ def _enrich_task_snapshot(raw_task: dict[str, Any], snap: dict[str, Any]) -> dic
         snap["write_scopes"] = list(raw_scopes) if isinstance(raw_scopes, list) else raw_scopes
     raw_version = raw_task.get("write_scope_version")
     snap["write_scope_version"] = 0 if raw_version is None else raw_version
+    # The delivery compares these with the card, as it does for a scheduled dispatch.
+    for key in ("reviewed_sha", "merge_sha", "acceptance_review_request", "execution_branch"):
+        if key in raw_task:
+            snap[key] = raw_task[key]
     return snap
 
 
@@ -104,9 +108,16 @@ def _is_legacy_watch_reason(reason: Any) -> bool:
     return text.startswith("status:") or text in {"handoff_pending", "assignee_changed", "reviewer_changed"}
 
 
+_DISPATCH_BINDING_FIELDS = (
+    "task_class", "mutates_canonical", "eligible_agents", "candidate_sha", "candidate_generation", "candidate_branch",
+    "reviewed_sha", "merge_sha", "acceptance_review_request", "execution_branch",
+)
+
+
 def _attach_scope_snapshot(task_payload: dict[str, Any], task_snap: Any) -> dict[str, Any]:
     if not isinstance(task_snap, dict):
         return task_payload
+    task_payload.update({key: task_snap[key] for key in _DISPATCH_BINDING_FIELDS if key in task_snap})
     if "write_scopes" in task_snap:
         raw_scopes = task_snap.get("write_scopes")
         task_payload["write_scopes"] = list(raw_scopes) if isinstance(raw_scopes, list) else raw_scopes

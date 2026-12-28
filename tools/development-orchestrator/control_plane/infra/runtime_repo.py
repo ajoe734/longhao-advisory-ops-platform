@@ -17,7 +17,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
-from common import config_path, load_json, parse_iso_utc, utc_now, write_json_if_changed
+from common import config_path, load_json, parse_iso_utc, utc_now, write_json, write_json_if_changed
 from control_plane.domain.worker_lifecycle import (
     ACTIVE_WORKER_STATUSES,
     TERMINAL_WORKER_STATUSES,
@@ -206,24 +206,95 @@ class RuntimeStateLost(FileNotFoundError):
     """The runtime state file existed and is gone, so nobody knows which leases it held."""
 
 
+class RuntimeStateIncomplete(RuntimeStateLost):
+    """The runtime state file no longer has a section that held leases or their evidence."""
+
+
+# Where leases, the events that started them and the deliveries they still owe are recorded.
+_LEASE_SECTIONS = {
+    "workers": ("workers",),
+    "queue.events": ("queue", "events"),
+    "maintenance.pruned_worker_evidence": ("maintenance", "pruned_worker_evidence"),
+}
+
+
+def _lease_sections_in(document: Any) -> set[str]:
+    present = set()
+    for name, path in _LEASE_SECTIONS.items():
+        value = document
+        for key in path:
+            value = value.get(key) if isinstance(value, Mapping) else None
+        if isinstance(value, Mapping):
+            present.add(name)
+    return present
+
+
 def state_file_marker_path(state_path: Path) -> Path:
-    """Left beside the state file once it exists; a first start is the only time it is absent."""
+    """Left beside the state file once it exists; a first start is the only time it is absent.
+
+    It names the lease sections the file has had, so that losing one is noticed
+    while a file from an older release, which never had it, still migrates.
+    """
     return state_path.with_name(f".{state_path.name}.created")
 
 
-def _mark_state_file_created(state_path: Path) -> None:
-    marker = state_file_marker_path(state_path)
+def _marked_sections(state_path: Path) -> set[str] | None:
+    """The sections the marker names, or None if there is no marker or it says nothing."""
     try:
-        if not marker.exists():
-            marker.touch()
+        marked = load_json(state_file_marker_path(state_path), default=None)
+    except (OSError, ValueError):
+        return None
+    sections = marked.get("sections") if isinstance(marked, dict) else None
+    return {str(name) for name in sections} & set(_LEASE_SECTIONS) if isinstance(sections, list) else None
+
+
+def _mark_state_file_created(state_path: Path, document: Any) -> None:
+    marked = _marked_sections(state_path)
+    sections = (marked or set()) | _lease_sections_in(document)
+    try:
+        if sections != marked:
+            write_json(state_file_marker_path(state_path), {"sections": sorted(sections)})
     except OSError:
         pass  # A read-only reader; the next load or save by the supervisor leaves it.
 
 
+def missing_lease_sections(state_path: Path, document: Any) -> list[str]:
+    """Lease sections this document of ``state_path`` should have and does not.
+
+    They count once the file has had them. Every release that saved a state gave
+    it a ``version`` and ``workers``, so those two go together even without a marker.
+    """
+    required = _marked_sections(state_path)
+    if required is None:
+        required = {"workers"} if state_file_marker_path(state_path).exists() else set()
+    if isinstance(document, Mapping) and document.get("version") is not None:
+        required = required | {"workers"}
+    return sorted(required - _lease_sections_in(document))
+
+
+def refuse_incomplete_state(state_path: Path, document: Any) -> None:
+    """Never fill a lost section in from defaults: that reads as "no lease was open"."""
+    missing = missing_lease_sections(state_path, document)
+    if missing:
+        raise RuntimeStateIncomplete(
+            f"runtime state file {state_path} has lost {', '.join(missing)}; restore it. Only after confirming that "
+            f"no worker, inbox delivery or approval is outstanding, delete it together with "
+            f"{state_file_marker_path(state_path)} and restart to begin with an empty state"
+        )
+
+
 def runtime_state_lost(config: dict[str, Any], state: Any = None) -> bool:
-    """Whether the state file is missing although it, or ``state`` read from it, existed before."""
+    """Whether the state file, or a lease section it had, is gone since it or ``state`` was written."""
     state_path = _state_file_path(config)
-    return state_path is not None and _state_file_lost(state_path, state)
+    if state_path is None:
+        return False
+    if _state_file_lost(state_path, state):
+        return True
+    try:
+        document = load_json(state_path, default=None)
+    except (OSError, ValueError):
+        return True  # Nobody can tell what it still holds.
+    return document is not None and bool(missing_lease_sections(state_path, document))
 
 
 def _state_file_lost(state_path: Path, state: Any = None) -> bool:
@@ -265,6 +336,7 @@ def default_state() -> dict[str, Any]:
         },
         "maintenance": {
             "worker_workspace_cleanup": {},
+            "pruned_worker_evidence": {},
         },
         "provider_pauses": {},
         "provider_pause_schema": 3,
@@ -345,6 +417,7 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     state["approvals"].setdefault("last_reconciled_at", None)
     state.setdefault("maintenance", {})
     state["maintenance"].setdefault("worker_workspace_cleanup", {})
+    state["maintenance"].setdefault("pruned_worker_evidence", {})
     state.setdefault("provider_pauses", {})
     state["provider_pause_schema"] = 3
     if not isinstance(state.get("deadlock_recovery"), dict):
@@ -527,6 +600,20 @@ def mark_delivery_unsettled(worker: dict[str, Any]) -> None:
         worker.setdefault("delivery_phase", "outstanding")
 
 
+def receipt_is_ending(receipt: Any, *, reviewer: bool) -> bool:
+    """Whether this receipt is the last word of its run.
+
+    ``progress`` is written in the middle of an attempt, and closing the card
+    afterwards does not turn it into an ending. ``reopen`` can be how an owner
+    starts. Either one counts only when the command recorded it as ``final``.
+    """
+    if not isinstance(receipt, Mapping):
+        return False
+    if receipt.get("outcome") in {"advanced", "blocked"} and (receipt.get("command") != "reopen" or reviewer):
+        return True
+    return receipt.get("outcome") in {"advanced", "progress"} and receipt.get("final") is True
+
+
 def delivery_receipt(
     run_id: str,
     worker: Mapping[str, Any],
@@ -537,10 +624,6 @@ def delivery_receipt(
     A receipt counts when it carries the run id of the delivery, the run id its
     launch reported, or the lease id its environment was stamped with. The card
     and seat alone do not identify it: another attempt has the same ones.
-
-    ``progress`` is written in the middle of an attempt, and closing the card
-    afterwards does not turn it into an ending. ``reopen`` can be how an owner
-    starts. Either one counts only when the command recorded it as ``final``.
     """
     receipts = task.get("worker_outcomes") if isinstance(task, Mapping) else None
     if not isinstance(receipts, Mapping):
@@ -550,12 +633,7 @@ def delivery_receipt(
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
 
     def accepted(receipt: Any) -> bool:
-        if not isinstance(receipt, Mapping):
-            return False
-        ended = receipt.get("outcome") in {"advanced", "blocked"} and (
-            receipt.get("command") != "reopen" or metadata.get("dispatch_role") == "reviewer"
-        )
-        if not ended and not (receipt.get("outcome") in {"advanced", "progress"} and receipt.get("final") is True):
+        if not receipt_is_ending(receipt, reviewer=metadata.get("dispatch_role") == "reviewer"):
             return False
         # Only a dispatched process has a role; an operator closing the delivery has none.
         return not receipt.get("role") or all(
@@ -830,7 +908,8 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     raw = load_json(state_path, default=None)
     on_disk = raw is not None
     if on_disk:
-        _mark_state_file_created(state_path)
+        refuse_incomplete_state(state_path, raw)
+        _mark_state_file_created(state_path, raw)
     else:
         _refuse_lost_state_file(state_path)
     raw = raw if on_disk else default_state()
@@ -957,6 +1036,7 @@ def _read_disk_state(state_path: Path) -> dict[str, Any] | None:
     loaded = load_json(state_path, default=None)
     if not isinstance(loaded, dict):
         raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
+    refuse_incomplete_state(state_path, loaded)
     return loaded
 
 
@@ -987,8 +1067,9 @@ def _merge_lease_records(
         theirs = disk.get(key)
         unchanged = key in known and _record_digest(record) == known[key]
         if theirs is None:
-            # Someone else settled and removed a record this state never touched.
-            if not (unchanged and not _record_is_live(record)):
+            # Someone else settled or replaced a record this state had loaded. Whatever
+            # this copy changed in it since is about a lease that no longer exists.
+            if key not in known or _record_is_live(record):
                 merged[key] = record
         elif unchanged:
             merged[key] = theirs
@@ -1079,7 +1160,10 @@ def _merge_disk_leases(state: dict[str, Any], migrated: dict[str, Any], disk: Ma
     known = baseline.get("evidence", {}) if baseline is not None else {}
     for run_id, record in disk_evidence.items():
         if run_id in mine:
-            if known.get(run_id) == _record_digest(mine[run_id]):
+            # An end another writer accounted for stays accounted for.
+            if known.get(run_id) == _record_digest(mine[run_id]) or (
+                delivery_is_unsettled(mine[run_id]) and not delivery_is_unsettled(record)
+            ):
                 evidence[run_id] = record
         elif run_id not in released and known.get(run_id) != _record_digest(record):
             evidence[run_id] = record
@@ -1104,6 +1188,8 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     is minutes old, so the merge belongs here and not in the callers. A copy may
     create the file once; it cannot stand in for one that went missing.
     """
+    if isinstance(state, RuntimeState) and not isinstance(state.get("workers"), Mapping):
+        raise RuntimeStateIncomplete("this copy of the runtime state has lost its workers; load it again")
     prune_expired_reassignment_guards(state)
     migrated = migrate_state(state)
     state_path = _state_file_path(config)
@@ -1119,7 +1205,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
         # Called unconditionally on every tick, not only when something changed, so
         # an unchanged document must cost nothing. See write_json_if_changed.
         write_json_if_changed(state_path, migrated)
-        _mark_state_file_created(state_path)
+        _mark_state_file_created(state_path, migrated)
         write_state_digest(config, migrated)
     if isinstance(state, RuntimeState):
         state.on_disk = True

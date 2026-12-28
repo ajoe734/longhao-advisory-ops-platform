@@ -38,11 +38,13 @@ from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
     late_result_state,
+    missing_lease_sections,
+    receipt_is_ending,
     result_is_consumed,
     runtime_state_lock,
+    state_file_marker_path,
 )
 from control_plane.infra.worktree_maintenance import _pid_is_alive, active_worker_workspace_roots
-from control_plane.usecases.chair_review_policy import pending_approval_items
 
 
 TRANSFER_WRITE_SCOPE_COMMAND = "transfer-write-scope"
@@ -1344,6 +1346,13 @@ def _guard_task_git_workspaces_and_branches(
                     f"Cannot transfer write_scope: registered worktree {wt_path} for {tid} is still held by an active worker"
                 )
             if not wt_path.exists():
+                # The attribution check accepts a card that never had a candidate, but then
+                # nothing accounts for what this worktree held.
+                if not _is_valid_full_sha(str(task.get("merge_sha") or "").strip()):
+                    raise SystemExit(
+                        f"Cannot verify disappeared worktree {wt_path} for {tid}: it is still registered and no merge "
+                        "accounts for its work. Restore it, or once nothing in it is needed run git worktree prune"
+                    )
                 _verify_task_merged_candidate_attribution(task, repo_root, require_git_if_repo=True)
                 continue
             _check_worker_worktree_clean(wt_path, tid, task, worker=None, repo_root=repo_root)
@@ -1425,6 +1434,86 @@ def settle_delivery_hint(run_id: str, task_id: str) -> str:
         f"ORCH_RUN_ID={run_id} ai-status.sh blocker {task_id} <reason> <waiting-for>, or on a closed card "
         f"{DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} ai-status.sh progress {task_id} <reason>"
     )
+
+
+def _ended_run_record(
+    state_file: Path, run_id: str, lease_id: str, tasks_by_id: Mapping[str, Mapping[str, Any]],
+) -> bool | None:
+    """Whether the runtime state has this run as ended (True) or as a live process (False)."""
+    try:
+        runtime_state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(runtime_state, dict):
+        return None
+    maintenance = runtime_state.get("maintenance")
+    pruned = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, dict) else None
+    ended: bool | None = None
+    for records, tracked in ((runtime_state.get("workers"), True), (pruned, False)):
+        for key, record in (records.items() if isinstance(records, dict) else ()):
+            if not isinstance(record, Mapping):
+                continue
+            names = {key, record.get("run_id"), record.get("launched_run_id")}
+            if run_id not in names and (not lease_id or lease_id not in names):
+                continue
+            if _live_worker_pid(record, f"run {run_id}") is not None:
+                return False
+            task = tasks_by_id.get(_extract_worker_task_ids(record)[0])
+            closed = not tracked or str(record.get("status") or "").strip().lower() in TERMINAL_WORKER_STATUSES
+            if closed and not delivery_is_unsettled(record) or delivery_receipt(key, record, task) is not None:
+                ended = True
+    return ended
+
+
+def guard_ended_run_reuse(
+    state: Mapping[str, Any],
+    command: str,
+    *,
+    status_file: Path,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Refuse a run that already reported its end; its scopes may belong to someone else by now.
+
+    Only a process the supervisor still tracks keeps its lease past a receipt.
+    Everything else, above all someone reading an old inbox payload, needs a new
+    dispatch, which takes a new lease under a new run id.
+    """
+    env = os.environ if environ is None else environ
+    run_id = str(env.get("ORCH_RUN_ID") or "").strip()
+    if not run_id or (
+        # Not the run itself: the supervisor records what a finished process left behind.
+        command == "system-block"
+        and env.get("AI_NAME") == "Supervisor"
+        and env.get("AI_STATUS_PRODUCER") == "worker_result_recovery"
+    ):
+        return
+    lease_id = str(env.get("ORCH_DISPATCH_LEASE_ID") or "").strip()
+    tasks_by_id = {
+        str(task.get("id") or "").strip(): task
+        for task in state.get("tasks") or [] if isinstance(task, Mapping)
+    }
+    reported = any(
+        receipt_is_ending(receipt, reviewer=receipt.get("role") == "reviewer")
+        for task in tasks_by_id.values()
+        for key, receipt in (
+            task["worker_outcomes"].items() if isinstance(task.get("worker_outcomes"), Mapping) else ()
+        )
+        if isinstance(receipt, Mapping)
+        and (key == run_id or lease_id and lease_id in {key, receipt.get("lease_id")})
+    )
+    try:
+        state_file = _resolve_runtime_guard_paths(status_file, env)[0]
+    except SystemExit:
+        ended = None  # Which runtime state applies is unclear; the receipts on the board still count.
+    else:
+        ended = _ended_run_record(state_file, run_id, lease_id, tasks_by_id)
+        if reported and not state_file.exists() and not state_file_marker_path(state_file).exists():
+            return  # A board without a supervisor has no leases to protect.
+    if ended or (reported and ended is None):
+        raise SystemExit(
+            f"Run {run_id} already reported its end and holds no lease any more. Wait for a new dispatch; "
+            "it comes with its own ORCH_RUN_ID"
+        )
 
 
 def _check_worker_evidence_entry(
@@ -1638,6 +1727,12 @@ def _guard_runtime_and_approvals(
         raise SystemExit(
             "Cannot verify active worker leases before write_scope transfer: expected JSON object"
         )
+    lost_sections = missing_lease_sections(state_file, runtime_state)
+    if lost_sections:
+        raise SystemExit(
+            f"Cannot verify active worker leases before write_scope transfer: {', '.join(lost_sections)} "
+            f"must be an object in {state_file}"
+        )
     workers = runtime_state.get("workers")
     if not isinstance(workers, dict):
         raise SystemExit(
@@ -1829,40 +1924,20 @@ def _guard_runtime_and_approvals(
         _p_wtid, worker_tids = _extract_worker_task_ids(worker) if isinstance(worker, dict) else ("", set())
         worker_matched = sorted(worker_tids & id_set)
         is_unattributable = not item_task_id and (not worker_run_id or not isinstance(worker, dict))
-        if norm_status == "pending" and not item.get("decision"):
-            if item_task_id in id_set:
-                raise SystemExit(
-                    f"Cannot transfer write_scope: {item_task_id} has a pending approval"
-                )
-            if worker_matched:
-                raise SystemExit(
-                    f"Cannot transfer write_scope: {worker_matched[0]} has a pending approval via worker {worker_run_id}"
-                )
-            if is_unattributable:
-                raise SystemExit(
-                    "Cannot transfer write_scope: unattributable pending approval exists in approval queue"
-                )
-        elif norm_status not in TERMINAL_APPROVAL_STATUSES:
+        if norm_status != "pending" and norm_status not in TERMINAL_APPROVAL_STATUSES:
             raise SystemExit(
                 f"Cannot transfer write_scope: approval queue contains entry with unknown status {raw_status!r}"
             )
-
-    # Also ensure compatibility with canonical pending_approval_items filter.
-    for item in pending_approval_items(approval_state):
-        item_task_id = str(item.get("task_id") or "").strip()
-        worker_run_id = str(item.get("worker_run_id") or "").strip()
+        # resolve_approval decides whatever is in this list, no matter what the entry says about itself.
         if item_task_id in id_set:
             raise SystemExit(
                 f"Cannot transfer write_scope: {item_task_id} has a pending approval"
             )
-        worker = workers.get(worker_run_id) if worker_run_id else None
-        _p_wtid, worker_tids = _extract_worker_task_ids(worker) if isinstance(worker, dict) else ("", set())
-        worker_matched = sorted(worker_tids & id_set)
         if worker_matched:
             raise SystemExit(
                 f"Cannot transfer write_scope: {worker_matched[0]} has a pending approval via worker {worker_run_id}"
             )
-        if not item_task_id and (not worker_run_id or not isinstance(worker, dict)):
+        if is_unattributable:
             raise SystemExit(
                 "Cannot transfer write_scope: unattributable pending approval exists in approval queue"
             )
