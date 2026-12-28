@@ -37,7 +37,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
@@ -841,6 +841,7 @@ class Sweep:
         report_dir: Path | None = None,
         state_file: Path | None = None,
         status_file: Path | None = None,
+        _proc_entry_provider: Callable[[Path], Iterable[Path]] | None = None,
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
@@ -854,6 +855,7 @@ class Sweep:
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
+        self._proc_entry_provider = _proc_entry_provider
         self.log_dir = log_dir
         self.report_dir = report_dir if report_dir is not None else log_dir
         self._state = state
@@ -899,8 +901,14 @@ class Sweep:
         }
         self.active_runs = self._active_runs_from_state(state)
         self._active_run_recheck_ctx: dict[str, Any] | None = None
-        self._busy: tuple[float, set[str], bool] = (float("-inf"), set(), False)
+        self._busy: tuple[float, set[str], bool, tuple[dict[str, Any], ...]] = (
+            float("-inf"),
+            set(),
+            False,
+            (),
+        )
         self._busy_unreadable = False
+        self._unreadable_procs: tuple[dict[str, Any], ...] = ()
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
@@ -1320,30 +1328,205 @@ class Sweep:
         self._open_doc_paths_cache[text] = result
         return result
 
-    def busy(self, *, refresh: bool = False) -> set[str]:
-        """Names under the root that a live process refers to, at most 30s old."""
-        taken, names, cached_unreadable = self._busy
-        if not refresh and time.monotonic() - taken < 30.0:
-            self._busy_unreadable = cached_unreadable
-            return names
-        names = set()
-        unreadable = False
+    @property
+    def unreadable_procs(self) -> tuple[dict[str, Any], ...]:
+        """Safe diagnostic metadata for unreadable processes observed during busy()."""
+        return self._unreadable_procs
+
+    @staticmethod
+    def _format_unreadable_proc_record(
+        pid: str,
+        entry: str,
+        exc: OSError,
+        status: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "pid": pid,
+            "entry": entry,
+            "errno": exc.errno,
+            "name": (status or {}).get("Name", ""),
+        }
+
+    def _iter_proc_entries(self) -> list[Path]:
+        if self._proc_entry_provider is not None:
+            return list(self._proc_entry_provider(self.proc))
+        return list(self.proc.iterdir())
+
+    @classmethod
+    def probe_verified_session_daemon_pids(
+        cls,
+        proc: Path = Path("/proc"),
+        *,
+        uid: int | None = None,
+        root_aliases: tuple[str, ...] = (),
+    ) -> tuple[int, ...]:
+        """Return live same-user PIDs matching Sweep's verified session daemon rules."""
+        probe = cls.__new__(cls)
+        probe.proc = proc
+        probe.uid = os.getuid() if uid is None else uid
+        probe._root_aliases = root_aliases
         own = str(os.getpid())
-        root_prefix = f"{self.root}/"
+        matched: list[int] = []
         try:
-            processes = list(self.proc.iterdir())
+            processes = list(proc.iterdir())
         except OSError:
-            unreadable = True
-            processes = []
+            return ()
         for process in processes:
             if not process.name.isdigit() or process.name == own:
                 continue
             try:
                 proc_stat = process.lstat()
+            except OSError:
+                continue
+            status = probe._parse_proc_status(process)
+            if status is None or probe._proc_is_dead_state(status):
+                continue
+            same_user = (proc_stat.st_uid == probe.uid) or (
+                probe.uid in probe._proc_status_uids(status)
+            )
+            if not same_user:
+                continue
+            try:
+                cmdline_bytes = (process / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if probe._is_verified_non_dumpable_session_daemon(process, status, cmdline_bytes):
+                matched.append(int(process.name))
+        return tuple(sorted(matched))
+
+    @classmethod
+    def probe_unreadable_procs(
+        cls,
+        proc: Path = Path("/proc"),
+        *,
+        uid: int | None = None,
+        root_aliases: tuple[str, ...] = (),
+    ) -> tuple[dict[str, Any], ...]:
+        """Read-only diagnostic probe for unknown unreadable same-user processes.
+
+        Never reads any bytes from `environ` or `maps`: it only calls open(..., "rb")
+        to observe kernel EACCES/permission errors and reuses Sweep's exact
+        fail-closed classification rules.
+        """
+        probe = cls.__new__(cls)
+        probe.proc = proc
+        probe.uid = os.getuid() if uid is None else uid
+        probe._root_aliases = root_aliases
+        own = str(os.getpid())
+        records: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _record(
+            pid: str,
+            entry: str,
+            exc: OSError,
+            status: dict[str, str] | None = None,
+        ) -> None:
+            key = (pid, entry)
+            if key in seen:
+                return
+            seen.add(key)
+            records.append(cls._format_unreadable_proc_record(pid, entry, exc, status))
+
+        try:
+            processes = list(proc.iterdir())
+        except OSError as exc:
+            _record("*", "iterdir", exc)
+            return tuple(records)
+
+        for process in processes:
+            if not process.name.isdigit() or process.name == own:
+                continue
+            pid = process.name
+            try:
+                proc_stat = process.lstat()
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            except OSError:
-                unreadable = True
+            except OSError as exc:
+                _record(pid, "lstat", exc)
+                continue
+            status = probe._parse_proc_status(process)
+            if status is None and not process.exists():
+                continue
+            if probe._proc_is_dead_state(status):
+                continue
+            same_user = (proc_stat.st_uid == probe.uid) or (
+                probe.uid in probe._proc_status_uids(status)
+            )
+            if not same_user:
+                continue
+            cmdline_bytes: bytes | None = None
+            try:
+                cmdline_bytes = (process / "cmdline").read_bytes()
+            except OSError as exc:
+                if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                    _record(pid, "cmdline", exc, status)
+            for entry_name in ("environ", "maps"):
+                try:
+                    with open(process / entry_name, "rb"):
+                        pass
+                except OSError as exc:
+                    if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                        _record(pid, entry_name, exc, status)
+            links: list[tuple[str, Path]] = [("cwd", process / "cwd"), ("exe", process / "exe")]
+            fd_dir = process / "fd"
+            try:
+                for fd_entry in fd_dir.iterdir():
+                    links.append((f"fd/{fd_entry.name}", fd_entry))
+            except OSError as exc:
+                if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                    _record(pid, "fd", exc, status)
+            for link_label, link_path in links:
+                try:
+                    os.readlink(link_path)
+                except OSError as exc:
+                    if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                        _record(pid, link_label, exc, status)
+        return tuple(records)
+
+    def busy(self, *, refresh: bool = False) -> set[str]:
+        """Names under the root that a live process refers to, at most 30s old."""
+        taken, names, cached_unreadable, cached_unreadable_procs = self._busy
+        if not refresh and time.monotonic() - taken < 30.0:
+            self._busy_unreadable = cached_unreadable
+            self._unreadable_procs = cached_unreadable_procs
+            return names
+        names = set()
+        unreadable = False
+        unreadable_records: list[dict[str, Any]] = []
+        seen_unreadable: set[tuple[str, str]] = set()
+
+        def _record_unreadable(
+            pid: str,
+            entry: str,
+            exc: OSError,
+            status: dict[str, str] | None = None,
+        ) -> None:
+            nonlocal unreadable
+            unreadable = True
+            key = (pid, entry)
+            if key in seen_unreadable:
+                return
+            seen_unreadable.add(key)
+            unreadable_records.append(self._format_unreadable_proc_record(pid, entry, exc, status))
+
+        own = str(os.getpid())
+        root_prefix = f"{self.root}/"
+        try:
+            processes = self._iter_proc_entries()
+        except OSError as exc:
+            _record_unreadable("*", "iterdir", exc)
+            processes = []
+        for process in processes:
+            if not process.name.isdigit() or process.name == own:
+                continue
+            pid = process.name
+            try:
+                proc_stat = process.lstat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as exc:
+                _record_unreadable(pid, "lstat", exc)
                 continue
             status = self._parse_proc_status(process)
             if status is None and not process.exists():
@@ -1363,7 +1546,7 @@ class Sweep:
                 if same_user and self._proc_entry_error_is_unknown(
                     process, exc, status, cmdline_bytes
                 ):
-                    unreadable = True
+                    _record_unreadable(pid, "cmdline", exc, status)
             env_target = process / "environ"
             try:
                 texts.append(env_target.read_bytes().decode("utf-8", "replace"))
@@ -1371,7 +1554,7 @@ class Sweep:
                 if same_user and self._proc_entry_error_is_unknown(
                     process, exc, status, cmdline_bytes
                 ):
-                    unreadable = True
+                    _record_unreadable(pid, "environ", exc, status)
             links = [process / "cwd", process / "exe"]
             fd_dir = process / "fd"
             try:
@@ -1380,7 +1563,7 @@ class Sweep:
                 if same_user and self._proc_entry_error_is_unknown(
                     process, exc, status, cmdline_bytes
                 ):
-                    unreadable = True
+                    _record_unreadable(pid, "fd", exc, status)
             for link in links:
                 try:
                     target_path = os.readlink(link)
@@ -1388,7 +1571,11 @@ class Sweep:
                     if same_user and self._proc_entry_error_is_unknown(
                         process, exc, status, cmdline_bytes
                     ):
-                        unreadable = True
+                        try:
+                            rel_entry = link.relative_to(process).as_posix()
+                        except ValueError:
+                            rel_entry = link.name
+                        _record_unreadable(pid, rel_entry, exc, status)
                     continue
                 cleaned_target = target_path.removesuffix(" (deleted)")
                 texts.append(cleaned_target)
@@ -1402,7 +1589,7 @@ class Sweep:
                 if same_user and self._proc_entry_error_is_unknown(
                     process, exc, status, cmdline_bytes
                 ):
-                    unreadable = True
+                    _record_unreadable(pid, "maps", exc, status)
             else:
                 for mapped_path in self._parse_proc_maps_paths(maps_text):
                     texts.append(mapped_path)
@@ -1414,7 +1601,8 @@ class Sweep:
         names |= self._registered_worktrees()
         self._mounts = self._read_mounts()
         self._busy_unreadable = unreadable
-        self._busy = (time.monotonic(), names, unreadable)
+        self._unreadable_procs = tuple(unreadable_records)
+        self._busy = (time.monotonic(), names, unreadable, self._unreadable_procs)
         return names
 
     def _registered_worktrees(self) -> set[str]:
