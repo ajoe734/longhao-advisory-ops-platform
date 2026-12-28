@@ -397,7 +397,7 @@ CREATE TABLE contract.subscription_activation_sync (
     application_id uuid NOT NULL,
     version integer NOT NULL DEFAULT 1 CHECK (version > 0),
     sync_idempotency_key text NOT NULL CHECK (sync_idempotency_key ~ '^[A-Za-z0-9._:-]{8,128}$'),
-    state text NOT NULL CHECK (state IN ('unknown', 'acknowledged')),
+    state text NOT NULL CHECK (state IN ('pending', 'unknown', 'acknowledged')),
     entitlement_ids jsonb NOT NULL CHECK (
         jsonb_typeof(entitlement_ids) = 'array' AND jsonb_array_length(entitlement_ids) > 0
     ),
@@ -405,7 +405,7 @@ CREATE TABLE contract.subscription_activation_sync (
     submission_count smallint NOT NULL DEFAULT 1 CHECK (submission_count IN (0, 1)),
     lookup_count integer NOT NULL DEFAULT 0 CHECK (lookup_count >= 0),
     first_submitted_at timestamptz,
-    last_checked_at timestamptz NOT NULL,
+    last_checked_at timestamptz,
     next_check_at timestamptz NOT NULL,
     escalation_required_at timestamptz,
     backfilled_at timestamptz,
@@ -419,7 +419,8 @@ CREATE TABLE contract.subscription_activation_sync (
     UNIQUE (tenant_id, application_id, entitlement_ids),
     UNIQUE (tenant_id, sync_idempotency_key),
     FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_application (tenant_id, application_id),
-    -- submission_count = 0: a receipt already existed before anything was sent from here.
+    CHECK ((state = 'pending') = (last_checked_at IS NULL)),
+    CHECK (state <> 'pending' OR (submission_count = 0 AND lookup_count = 0)),
     CHECK ((submission_count = 1) = (first_submitted_at IS NOT NULL)),
     -- An escalated case always has a later lookup planned.
     CHECK (escalation_required_at < next_check_at),
@@ -438,9 +439,9 @@ CREATE TABLE contract.subscription_activation_sync (
         false
     ))
 );
-CREATE INDEX ix_subscription_activation_sync_unknown
+CREATE INDEX ix_subscription_activation_sync_due
     ON contract.subscription_activation_sync (tenant_id, next_check_at)
-    WHERE state = 'unknown';
+    WHERE state IN ('pending', 'unknown');
 
 -- 5. Subscriptions.sync_retries: one append-only row per accepted retry command.
 -- A second resend adds a row, so the evidence behind the first one is never overwritten.
@@ -612,11 +613,20 @@ BEGIN
         RAISE EXCEPTION 'submission_count records the first submission only; a resend is a subscription_activation_retry row'
             USING ERRCODE = '23514';
     END IF;
+    IF OLD.state <> 'pending' AND NEW.state = 'pending' THEN
+        RAISE EXCEPTION 'answered activation cannot return to pending' USING ERRCODE = '23514';
+    END IF;
+    -- A successful empty lookup allows exactly one initial reservation.
+    -- Workers cannot set the submission counter themselves.
+    IF OLD.state = 'pending' AND NEW.state = 'unknown' AND NEW.first_submitted_at IS NOT NULL THEN
+        NEW.submission_count := 1;
+    ELSIF NEW.first_submitted_at IS DISTINCT FROM OLD.first_submitted_at THEN
+        RAISE EXCEPTION 'immutable first submission timestamp' USING ERRCODE = '23514';
+    END IF;
     IF NEW.entitlement_ids <> OLD.entitlement_ids
        OR NEW.portfolio_refs <> OLD.portfolio_refs
-       OR NEW.first_submitted_at IS DISTINCT FROM OLD.first_submitted_at
        OR NEW.created_at <> OLD.created_at THEN
-        RAISE EXCEPTION 'immutable sync scope and submission timestamp'
+        RAISE EXCEPTION 'immutable sync scope'
             USING ERRCODE = '23514';
     END IF;
     IF NEW.lookup_count < OLD.lookup_count THEN
@@ -633,6 +643,7 @@ BEGIN
     -- A resend recorded in this transaction plans the lookup of its own result instead.
     IF NEW.next_check_at < OLD.next_check_at
        OR (NEW.next_check_at > OLD.next_check_at
+           AND NOT (OLD.state = 'pending' AND NEW.submission_count = 1)
            AND (NEW.escalation_required_at IS NULL OR OLD.next_check_at > pg_catalog.clock_timestamp())
            AND NOT EXISTS (
                SELECT 1 FROM contract.subscription_activation_retry r
@@ -651,6 +662,10 @@ END $$;
 CREATE TRIGGER guard_subscription_activation_sync_bi
     BEFORE INSERT ON contract.subscription_activation_sync
     FOR EACH ROW EXECUTE FUNCTION contract.guard_subscription_activation_sync_insert();
+CREATE TRIGGER guard_subscription_activation_sync_answer
+    BEFORE UPDATE ON contract.subscription_activation_sync
+    FOR EACH ROW WHEN (OLD.state = 'pending' AND NEW.state <> 'pending')
+    EXECUTE FUNCTION contract.guard_subscription_activation_sync_insert();
 CREATE TRIGGER guard_subscription_activation_sync_bu
     BEFORE UPDATE ON contract.subscription_activation_sync
     FOR EACH ROW EXECUTE FUNCTION contract.guard_subscription_activation_sync_update();
@@ -747,7 +762,7 @@ CREATE TRIGGER guard_row
 
 COMMENT ON TABLE contract.subscription_activation_sync IS 'UC-04 每一申辦依排序後的權益 ID 集合分期保存 LegendFlow 開通狀態與不可變回執；unknown 重連後保留原 sync_idempotency_key，沒有 subscription_activation_retry 重送列不得再次送出。';
 COMMENT ON COLUMN contract.subscription_activation_sync.sync_idempotency_key IS '租戶內唯一且不可變的外送冪等鍵。';
-COMMENT ON COLUMN contract.subscription_activation_sync.submission_count IS '首次送出次數，建立後不可變更；0 表示送出前已查到回執，本系統從未送出。重送次數由 subscription_activation_retry 計算。';
+COMMENT ON COLUMN contract.subscription_activation_sync.submission_count IS '首次送出次數，離開 pending 後不可變更；0 表示等待首次查詢結果或送出前已查到回執，本系統從未送出。重送次數由 subscription_activation_retry 計算。';
 COMMENT ON COLUMN contract.subscription_activation_sync.last_checked_at IS '來源最近一次有回應的查詢時間；查詢失敗時不更新。';
 COMMENT ON COLUMN contract.subscription_activation_sync.next_check_at IS '下次計畫查詢時間，間隔由服務提供（正式值 TBD）；只有到期查詢或重送可往後移。';
 COMMENT ON COLUMN contract.subscription_activation_sync.escalation_required_at IS '首次到期仍未確認的時間；寫入後不可清除或改寫。';
@@ -817,6 +832,7 @@ GRANT SELECT, INSERT, UPDATE (
     version,
     state,
     lookup_count,
+    first_submitted_at,
     last_checked_at,
     next_check_at,
     escalation_required_at,

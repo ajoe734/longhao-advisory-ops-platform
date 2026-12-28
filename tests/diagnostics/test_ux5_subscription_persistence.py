@@ -1776,7 +1776,7 @@ def _resend(db, tenant, actor_id, app_id, *, key: str, evidence: str, at: dateti
 
 
 def _store(db, tenant, app_id, sync: dict) -> None:
-    """Write one in-memory sync entry: insert it when new, otherwise its plan first and then its receipt."""
+    """Write one in-memory sync entry: insert it when new, otherwise update plan and receipt together."""
     entitlements, portfolios = sync["command"]
     stored = db.execute(
         "SELECT sync_idempotency_key FROM contract.subscription_activation_sync "
@@ -1802,21 +1802,15 @@ def _store(db, tenant, app_id, sync: dict) -> None:
     db.execute(
         """
         UPDATE contract.subscription_activation_sync
-           SET last_checked_at = %s, next_check_at = %s, escalation_required_at = %s, lookup_count = lookup_count + 1
+           SET state = %s, first_submitted_at = %s, last_checked_at = %s, next_check_at = %s,
+               escalation_required_at = %s, lookup_count = lookup_count + (last_checked_at IS DISTINCT FROM %s)::int,
+               backfilled_at = %s, receipt_ref = %s, receipt_received_at = %s, adapter_name = %s, receipt_payload = %s::jsonb
          WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
         """,
-        (sync.get("last_checked_at"), sync["next_check_at"], sync.get("escalation_required_at"), tenant, app_id, stored[0]),
+        (sync["state"], sync.get("submitted_at"), sync.get("last_checked_at"), sync["next_check_at"],
+         sync.get("escalation_required_at"), sync.get("last_checked_at"), sync.get("backfilled_at"),
+         *saved_receipt, tenant, app_id, stored[0]),
     )
-    if receipt:
-        db.execute(
-            """
-            UPDATE contract.subscription_activation_sync
-               SET state = 'acknowledged', backfilled_at = %s,
-                   receipt_ref = %s, receipt_received_at = %s, adapter_name = %s, receipt_payload = %s::jsonb
-             WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
-            """,
-            (sync.get("backfilled_at"), *saved_receipt, tenant, app_id, stored[0]),
-        )
 
 
 def _load(pg_env, tenant, app_id, active=None) -> dict:
@@ -2496,3 +2490,22 @@ def test_initial_lookup_outage_keeps_pending_plan_until_answer(pg_env, clock, mo
     with pytest.raises(CheckViolation), _worker_tx(pg_env["worker_dsn"], tenant) as db:
         db.execute("UPDATE contract.subscription_activation_sync SET state='pending', last_checked_at=NULL "
                    "WHERE tenant_id=%s AND application_id=%s", (tenant, app_id))
+    with pytest.raises(CheckViolation), _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        db.execute("UPDATE contract.subscription_activation_sync SET first_submitted_at=clock_timestamp() "
+                   "WHERE tenant_id=%s AND application_id=%s", (tenant, app_id))
+
+
+def test_pending_first_send_rechecks_contract_after_outage(pg_env, clock):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app_id, entitlement, contract = _bound_application(pg_env)
+    pending = {"state": "pending", "command": ((entitlement,), MODEL_REFS),
+               "next_check_at": clock.at + RECHECK_INTERVAL}
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _store(db, tenant, app_id, pending)
+    with closing(psycopg.connect(pg_env["admin_dsn"], autocommit=True)) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant),))
+        admin.execute("UPDATE contract.contract SET status='terminated' WHERE tenant_id=%s AND id=%s", (tenant, contract))
+    with pytest.raises(CheckViolation, match="effective same-tenant contract"), _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _store(db, tenant, app_id, dict(pending, state="unknown", submitted_at=clock.at, last_checked_at=clock.at))
+    assert _load(pg_env, tenant, app_id) == pending
