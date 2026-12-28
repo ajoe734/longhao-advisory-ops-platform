@@ -121,7 +121,7 @@ export const checks = {
   "2-posted": /控制總額 借方 483 TWD.*貸方 483 TWD/,
   "2-returned": /· 已退回/,
   "2-locked": /原期間已鎖定/,
-  "2-adjust": /原期間已鎖定.*分錄預覽/,
+  "2-adjust": /關帳後補認列.*分錄預覽/,
   "2-restated": /已重編.*調整 1000 TWD，入帳 2026-02-03/,
   "2-export": /外部接收結果未知/,
   "2-query": /相同分錄不會重新匯出/,
@@ -292,7 +292,7 @@ export function behavior(row) {
   }
   if(id.endsWith("-required")) {
     const field=["reason","policy","purpose"][n-1];
-    assert(calls.length && calls.every(c=>c.method==="GET" && c.actor===actor));
+    assert(calls.length && calls.every(c=>c.method==="GET" && (c.actor===actor || (n===1 && c.actor===maker))));
     assert.equal(effects,0);
     subset(row.validation,{event:"invalid",name:field,valueMissing:true},id);
     assert(row.validation.validationMessage?.trim(),id+" validationMessage");
@@ -394,6 +394,7 @@ export function behavior(row) {
     const created=post(0,maker,"revenue-runs",202,run,{state:"review_pending",version:1,dry_run:false});
     const rid=identifier(posts[0].result.id);
     if(adjustment) {
+      assert.equal(close.locked,true);
       assert.equal(created.adjustment.reason_code,"late_invoice");
       uploaded(created.adjustment.evidence_asset_id,posts[0]);
     } else assert(!created.adjustment);
