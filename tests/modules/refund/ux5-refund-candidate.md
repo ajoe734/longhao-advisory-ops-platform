@@ -231,3 +231,31 @@ git diff 423b9079 98ec3664 -- "$f" > "$d/crm.diff"
 - pg.log 以原 --postgres 命令跑 M04 8 pass、31 deselected，LEDGER 1 pass。PG16 核對遷移前後原案、寫入例外回滾、強制重啟回讀核准版本與證據、兩程序送出次數 [0,1]、再次重啟保留未知狀態及原鍵。隔離實驗使用假通路，LEDGER 探針注入資格結果。
 - node.log 舊前端 23 pass，tsc.log 通過。contracts.log 與 build.log 依 b2fe594d 實測命令通過 14 模組、321 操作、627 schemas、76 事件、584 正例、597 反例，重新產生無差異，git diff --cached --check 及 write-tree 通過。其餘收據為 analytics、dom、domfixed、shallow、tampered 各 .log。
 - 新候選完整 SHA 以本節文件提交後的 PR head 與 handoff 為準。舊審查及舊 CI 不沿用。此版 ci.yml 無獨立 quick-checks，新獨審、CI、合併與母卡驗收仍分開記錄。
+
+## PR #660 獨審 d43ce0a8 退修（U1–U3）
+
+來源為 `.artifacts/ux5-refund-dev-5-review-d43ce0a8/README.md`，舊版 `d43ce0a81c1d957dec34825b53fbbb5f7c640e93`、代次 `90dd389309cc481f818c57c89fe9553b`。沿用固定基準 `423b9079a68d6175e3a73fc34d47acb5d93732ae`。修補錨點 `52ddb75562a1011980635dc68f8a23a73985af88` 與 `2a23bede21962ef08bdb1917f4125980faa96871`，交審 SHA 見同版 handoff。重建 46 檔，tree `b603dde7536d012b7cd3062b2321af9fe836a6f1`，補丁 SHA-256 `5ec5e3269009bf1fb2d5023bca74ad5f26589151e5865c0a51ca4587a120b61c`。下列收據在 worker 的 `/tmp/ux5d5-d43c/`，重跑用本文「來源與再現」命令。
+
+| 項目 | 正式入口與修改 | 舊版 → 修正版與證據 |
+| --- | --- | --- |
+| U1 在途雙送、草稿與確認 | `finance.tsx` 的 RefundDetails 移除重複的 FinanceCommandForm。RefundApproval 依案號及版本用 shell 的 useDraft，換人由 shell 換 store。三種決定共用 confirmImpact、同步鎖與單一 POST，確認取消不進 busy。 | `probe-before` exit 1，2 個 form。`full` exit 0，單一表單及證據欄、證據必填、核准後未知唯讀、If-Match、冪等鍵與三種決定 payload。`legacy` exit 0，17 項在途及切案測試加 6 項原意圖測試。隔離診斷只同步按鈕文字並注入同意確認，取消與重試由未修改的 foundation 正式畫面測試覆蓋。 |
+| U2 共享 operations.tsx 漂移 | `ux5-refund-candidate.test.mjs` 先核對整份補丁摘要。有基準就 archive 基準並核對 7 個 admin blob。缺基準只允許淺複製從 HEAD 套用，兩路皆檢查舊 RefundScreen 已移除。 | `shbefore` exit 1，無關註解造成 blob 不符。新測試 `full`、`shafter`、`shfinal` 各 5 pass，exit 0。淺副本補丁末尾加 `# tamper` 後 `tamper` exit 1，命中 refund proposal integrity。 |
+| U3 拒付升版 | DisputeQueue 的表單 key 含付款及版本，draftKey 另含通知 ID。 | `probe-before` 舊欄位仍有 proof-for-dispute-1。新版 S16.3 重查等新證據出現，v3→v4 欄位清空，再輸入後以 v4 回覆。無權限者無按鈕。 |
+
+淺複製重現於舊版與新錨點各執行一次，從已裝相依的 checkout 執行下列命令。最後一步預期失敗。
+
+```bash
+copy=$(mktemp -d)
+git clone --depth=1 --no-local . "$copy"
+ln -s "$(realpath apps/admin/node_modules)" "$copy/apps/admin/node_modules"
+cd "$copy"
+echo '// unrelated' >>apps/admin/src/screens/operations.tsx
+git commit -am unrelated
+node --test tests/modules/refund/ux5-refund-candidate.test.mjs
+echo '# tamper' >>database/proposals/ux-v5/refund/refund-lifecycle.patch
+node --test tests/modules/refund/ux5-refund-candidate.test.mjs
+```
+
+Node 22.23.5 在新舊重建根目錄跑 `npm run build --prefix apps/admin && node --test apps/admin/tests/foundation.test.mjs`，`before` 107 pass、2 fail（第 5、6 案）、1 skip，exit 1。新版 `fbuild`、`fafter` exit 0，109 pass、0 fail、1 skip。VM 禁啟 Chrome 與測試伺服器，未驗重建樹實機版面或截圖。`python3 -m pytest -q tests/modules/refund/test_ux5_refund_candidate.py`（專案 .venv）1 pass，`py` exit 0。重建樹 `git diff --cached --check` 通過。
+
+與前輪 tree `b2fe594d490caaad284be11d4cd3a031b55b7631` 比對，隔離差異僅 RefundApproval.tsx、finance.tsx、ux5-refund-approval-inflight.test.mjs。API、事件、SQL、後端與 PG 夾具無變更，本輪未重跑整套後端或 PG16，歷史結果見前節。G2、正式宿主、政策、母卡 UX5-REFUND 的 operational_acceptance_sha 與 ux_v5_acceptance_report 保留原接回位置與驗收責任。新候選獨審與 CI 由同版 lifecycle 記錄。
