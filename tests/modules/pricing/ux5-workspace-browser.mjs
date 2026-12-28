@@ -2,13 +2,14 @@
 //
 //   node tests/modules/pricing/ux5-workspace-browser.mjs dom [new output directory]
 //   node tests/modules/pricing/ux5-workspace-browser.mjs chrome <new output directory>   (hosted runner only)
+//   node tests/modules/pricing/ux5-workspace-browser.mjs verify <downloaded pair/pricing directory>
 //
 // Both run the same cases. dom mounts App in jsdom over an in-process client and proves behaviour, not
 // layout. chrome uses the built admin site, a loopback server and real HTTP, and keeps the screenshots.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -17,6 +18,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
+const patch = "project/ux-v5-evidence/UX5-PRICING/pricing-host.patch";
+const git = (...args) => execFileSync("git", args, { cwd: repo });
+const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const host = "tests/modules/pricing/test_ux5_workspace_host.py";
 const env = { ...process.env, PYTHONPATH: [".", "apps/api/src"].join(delimiter), PYTHONDONTWRITEBYTECODE: "1" };
 const PLAN = "S13.1 服務方案及容量", ASSESS = "S13.2 內部評估", QUOTE = "S13.3 報價與客戶決定";
@@ -836,13 +840,58 @@ async function chromeDriver(platform, record, folder, images) {
       await (await found.count() ? found : whole).evaluate(node => node.scrollIntoView({ block: "center" }));
       const bytes = await page.screenshot({ path: join(folder, `work-${id}.png`) });
       assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [1440, 900]);
-      images[id] = createHash("sha256").update(bytes).digest("hex");
+      images[id] = sha256(bytes);
     },
     async close() { await browser.close(); },
   };
 }
 
+// Re-read the actual artifact files. A DOM receipt can never satisfy a Chrome verification.
+function verify(folder, mode) {
+  const receipt = JSON.parse(readFileSync(join(folder, "receipt.json"), "utf8"));
+  const bytes = readFileSync(join(folder, "browser.json"));
+  const rows = JSON.parse(bytes.toString("utf8"));
+  assert.equal(receipt.head, git("rev-parse", "HEAD").toString().trim());
+  assert.equal(receipt.patch, sha256(git("show", "HEAD:" + patch)));
+  assert.equal(receipt.http_sha256, sha256(bytes));
+  assert.equal(receipt.mode, mode);
+  assert.deepEqual([receipt.total, receipt.states, receipt.passed, receipt.failed, receipt.skipped, receipt.not_run],
+    [cases.length, 15, cases.length, 0, 0, 0]);
+  assert.deepEqual([receipt.problems, receipt.failures], [[], []]);
+  assert.equal(receipt.requests, rows.length);
+  assert.equal(receipt.cases.length, cases.length);
+  assert.equal(new Set(cases.map(c => c.id)).size, cases.length);
+  assert.ok(rows.every(row => row.persona && row.action && row.response?.body != null));
+  const { attempts, lookups, sent, failures, unchanged } = receipt.effects;
+  assert.deepEqual([attempts.length, new Set(attempts).size, failures, unchanged], [sent, sent, 0, true]);
+  assert.ok(lookups.length && lookups.every(key => attempts.includes(key)));
+  const expected = [];
+  let count = 0;
+  for (const [i, item] of cases.entries()) {
+    const seen = rows.filter(row => row.case === item.id);
+    count += seen.length;
+    const images = item.shots ?? [item.id];
+    assert.ok(seen.length, item.id);
+    assert.deepEqual(receipt.cases[i], { id: item.id, state: item.state ?? null, requests: seen.length,
+      commands: seen.filter(row => row.method === "POST").length, deliveries: item.sends ?? 0, images });
+    if (mode === "chrome") expected.push(...images);
+  }
+  assert.equal(count, rows.length);
+  assert.equal(receipt.viewport, mode === "chrome" ? "1440x900" : null);
+  assert.deepEqual(Object.keys(receipt.images).sort(), expected.sort());
+  assert.deepEqual(readdirSync(folder).filter(n => /^work-.*\.png$/.test(n)).sort(),
+    expected.map(id => `work-${id}.png`).sort());
+  for (const id of expected) {
+    const png = readFileSync(join(folder, `work-${id}.png`));
+    assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1440, 900]);
+    assert.equal(sha256(png), receipt.images[id], id);
+  }
+  console.log("verified", mode, receipt.head, "cases", cases.length, "HTTP", count, "PNG", expected.length);
+}
+
 async function main(mode, folder) {
+  if (mode === "verify") return verify(folder, "chrome");
   assert.ok(["dom", "chrome"].includes(mode) && (mode === "dom" || folder), "usage: dom [directory] | chrome <directory>");
   const chrome = mode === "chrome";
   assert.ok(!chrome || (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted"),
@@ -854,6 +903,10 @@ async function main(mode, folder) {
   let platform, driver;
   try {
     execFileSync("python3", ["-B", host, "assemble", copy], { cwd: repo, env, stdio: "inherit" });
+    if (folder) {
+      assert.equal(sha256(readFileSync(join(copy, patch))), sha256(git("show", "HEAD:" + patch)));
+      git("diff", "--exit-code", "--quiet", "HEAD", "--", "apps", "tests/modules/pricing");
+    }
     if (chrome) execFileSync("npm", ["run", "build", "--prefix", "apps/admin", "--", "--outDir", join(copy, "pricing-admin")],
       { cwd: copy, stdio: "inherit" });
     platform = await bridge(copy, chrome);
@@ -883,17 +936,18 @@ async function main(mode, folder) {
     const summary = { mode, total: cases.length, states: 15, passed: passed.length, failed: failed.length, skipped: 0,
       not_run: 0, requests: exchanges.length, effects, problems: driver.problems ?? [] };
     if (folder) {
-      const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
-      writeFileSync(join(folder, "browser.json"), JSON.stringify(exchanges, null, 2));
-      writeFileSync(join(folder, "receipt.json"), JSON.stringify({ ...summary, head: git("rev-parse", "HEAD"),
-        patch: createHash("sha256").update(execFileSync("git", ["show", "HEAD:project/ux-v5-evidence/UX5-PRICING/pricing-host.patch"],
-          { cwd: repo })).digest("hex"), run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
+      const http = JSON.stringify(exchanges, null, 2);
+      writeFileSync(join(folder, "browser.json"), http);
+      writeFileSync(join(folder, "receipt.json"), JSON.stringify({ ...summary, head: git("rev-parse", "HEAD").toString().trim(),
+        patch: sha256(readFileSync(join(copy, patch))), http_sha256: sha256(http),
+        run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
         viewport: chrome ? "1440x900" : null, cases: passed, failures: failed, images }, null, 2));
     }
     console.log(JSON.stringify({ ...summary, failures: failed }, null, 2));
     assert.deepEqual(failed, []);
     assert.deepEqual(summary.problems, []);
     assert.deepEqual([effects.unchanged, effects.failures], [true, 0]);
+    if (folder) verify(folder, mode);
   } finally {
     await driver?.close();
     await platform?.close();
