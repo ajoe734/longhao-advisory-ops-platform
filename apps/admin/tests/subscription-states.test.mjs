@@ -249,6 +249,26 @@ test("a closed application is not described as a lost entitlement", async t => {
   assert.doesNotMatch(text(), /不可恢復/);
 });
 
+test("activation retry history stays with the original event while still unknown and after backfill", async t => {
+  const retry = { ...unknown, retried_at: "2026-12-01T00:10:00Z" };
+  const pending = await progress(t, { legendflow: retry });
+  assert.match(pending.text(), /最近重送 2026年12月1日.*8:10（臺北）/);
+  assert.match(pending.text(), /網站可用性待確認/);
+  const confirmed = {
+    ...retry, state: "acknowledged", next_check_at: null, backfilled_at: "2026-12-01T00:20:00Z",
+    receipt: { receipt_ref: "synthetic-legendflow:2", received_at: "2026-12-01T00:12:00Z", portfolio_refs: [] },
+  };
+  const staff = await progress(t, { legendflow: confirmed });
+  const row = [...staff.document.querySelectorAll("tbody tr")].find(item => item.textContent.includes("LegendFlow 同步"));
+  assert.ok(row.textContent.includes(unknown.event_ref));
+  assert.match(row.textContent, /最近重送 2026年12月1日.*8:10（臺北）/);
+  assert.match(row.textContent, /synthetic-legendflow:2.*本地回補/);
+  assert.doesNotMatch(staff.text(), /下一次自動查詢/);
+  const member = await progress(t, { legendflow: confirmed }, true);
+  assert.match(member.text(), /synthetic-legendflow:2/);
+  assert.doesNotMatch(member.text(), /最近重送|本地回補|legendflow-activation/);
+});
+
 test("a recovered receipt shows the provider time and the local backfill time", async t => {
   const { text } = await progress(t, { legendflow: {
     ...unknown, state: "acknowledged", next_check_at: null, backfilled_at: "2026-12-01T00:20:00Z",

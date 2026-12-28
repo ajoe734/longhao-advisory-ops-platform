@@ -212,8 +212,12 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
         ? <>權益 {entitlement.active_ids.join("、")}</> : "依契約、條件及服務期間計算",
       next: entitlement.state === "eligible" ? "到期自動重驗後啟用，不需手動開通" : undefined },
     { name: "LegendFlow 同步", state: label(legendflow.state), owner: member ? "系統" : "資訊維運",
-      basis: legendflow.receipt ? <>{legendflow.receipt.receipt_ref}<span> · {legendflow.receipt.received_at}</span>
-        {legendflow.backfilled_at && <span> · 本地回補 {taipei(legendflow.backfilled_at)}</span>}</> : "網站可用回執",
+      basis: <>
+        {!member && legendflow.receipt && legendflow.event_ref && <div>原開通事件 {legendflow.event_ref}</div>}
+        {!member && legendflow.retried_at && <div>最近重送 {taipei(legendflow.retried_at)}</div>}
+        {legendflow.receipt ? <>{legendflow.receipt.receipt_ref}<span> · {legendflow.receipt.received_at}</span>
+          {!member && legendflow.backfilled_at && <span> · 本地回補 {taipei(legendflow.backfilled_at)}</span>}</> : "網站可用回執"}
+      </>,
       blocking: awaitingWebsite,
       next: !awaitingWebsite ? undefined : member ? "等待網站確認" : "查原開通事件" },
   ];
