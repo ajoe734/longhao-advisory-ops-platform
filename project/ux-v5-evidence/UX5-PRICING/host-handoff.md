@@ -2,18 +2,21 @@
 
 接回原卡 [UX5-PRICING](../../ux-v5-workpackets/UX5-PRICING.md) 的 W01–W05、UC-13-A 至 E、S13.1–S13.3。
 
-**S13.1–S13.3 已能從正式管理介面入口連續操作，但要先由 steward 套用 [pricing-host.patch](pricing-host.patch)，正式主線目前沒有接線。真實 Chrome 截圖尚未產生。** 原卡的驗收、狀態與候選都沒有更動，本文不是原卡的通過證明。
+**接線範圍**　正式 App 與 create_app 在隔離副本套 [pricing-host.patch](pricing-host.patch) 後驗證。共用三檔仍由 steward 接回。這份交接不登錄母卡驗收。
 
-## 版本
+## 版本與接回
 
-| 項目 | 值 |
+| 項目 | 版本或位置 |
 | --- | --- |
-| base | `04403c090d633c0a865cdd1f23fa7d3928461351`（本機 `origin/dev` 仍指向此版，本輪 worker 不能做網路查詢，未核對遠端是否前進） |
-| 分支 | `claude/ux5-pricing-dev-20` |
-| 首輪候選（舊） | `bb6765d8aaba441700aa8988fbbeae5603184ccd` |
-| 本輪受測版（新） | `75f53f03d9c243df4212b7862009e2624cfa3182`。其後只改本目錄與 `tests/modules/pricing/*.md` |
-| head | 以 handoff 的 `candidate_sha` 為準 |
-| 補丁 SHA-256 | `df12b029c7a70ea022e2c3a38d2a1a635325a38086da199e745d1d276e502baf`，本輪未修改 |
+| dev | `640649903569935fa3451967f363dddb0c3f2010`，含 #692 |
+| 舊基準 | `04403c090d633c0a865cdd1f23fa7d3928461351`，三個補丁目標的 blob 到本輪均未變 |
+| 首輪及第二輪退修 | `bb6765d8aaba441700aa8988fbbeae5603184ccd`、`0cf2c15870c252b5ab00f5d0d9b6b9f3be995fd6`，Codex 分別於 2026-12-28 16:30、19:57 UTC reopen |
+| 接手 | #706 原 head `3cfe851595cb294f4a7053c52f6dd1d5a3089bc8` 已在本機同步版 `b7043ef8f4f79957a22376f6b2eae5134bf4760e` 內，專用分支快轉保留兩者 |
+| 程式與收證入口 | `b22b12507e6b099ec1f80ef72382a6239c00c396`。下表標明各次執行版本，之後的交接文件提交以 Git 精確比對 |
+| 最終候選 | `codex/ux5-pricing-dev-20` 與 [原 PR #706](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/706) 的 `claude/ux5-pricing-dev-20` 必須指向同一 SHA。以 handoff 的 candidate_sha 與 PR head 核對，審查者 Claude2 |
+| 補丁 SHA-256 | `df12b029c7a70ea022e2c3a38d2a1a635325a38086da199e745d1d276e502baf`，保留原補丁 |
+
+DEV-1 至 DEV-19 沿用定價歷史 `b52f5acd` 至 `0e49e6dc`。DEV-1、5、8、9、11、12 提供試算、精度、授權與面板往返，DEV-2–4、6、7 提供版本、命令、HTTP、儲存與工作頁，DEV-10 組裝，DEV-13、14、16、17 提供方案、容量、期間與儲存，DEV-15、18、19 提供子流程、保存、交付、澄清與申辦條款驗證。既有 assessment_http_bridge.py 繼續負責評估的 HTTP 測試。本卡工作區從正式路由讀寫，不使用該測試橋接器作為資料來源。
 
 ## 本次交付
 
@@ -47,34 +50,45 @@
 | 4 | 送出後、交付前重啟 | 供應端未收到 | 新程序交付一次 | `pending_sends`、`QuoteCommands.deliver_pending`，移除 `_SendQueue` | host:a_committed_send_is_delivered_by_a_new_process_exactly_once 等三例 |
 | 5 | 原業務被拒後改價 | 200 | 409 `contact_restricted` | `refusals`，兩個 repository 不再排除原業務 | host:a_refusal_closes_the_offer_for_everyone_until_a_new_request_is_verified |
 | 5 | 回執未知時改價或撤回 | 200 | 409 `reply_unknown` | `QuoteCommands.change_hold` | host:an_unknown_reply_is_settled_before_the_terms_change |
-| 5 | 已有申辦仍改價、已有契約仍撤回 | 200 | 409 `application_open`、`contract_exists` | 同上 | host:accepted_terms_stay_while_uc04_holds_an_application<br>host:a_signed_contract_is_ended_by_uc04_and_never_by_withdrawing_the_quote |
+| 5 | 已有申辦仍改價、已有契約仍撤回 | 200 | 409 `application_open`、`contract_exists` | `QuoteCommands.change_hold` | host:accepted_terms_stay_while_uc04_holds_an_application<br>host:a_signed_contract_is_ended_by_uc04_and_never_by_withdrawing_the_quote |
 | 6 | v2 草案搭 v1 已承接數、過期讀值 9、即時讀值 | 顯示 3、顯示 9、判為不可用 | 分版顯示、不顯示、可承接 | `Plan.reads`、`create_plan_router`、`PlanVersion` | host:a_reading_is_shown_with_its_own_version_and_only_while_it_is_valid<br>ui:S13.1-versions |
 | 7 | 營運開四種狀態、接受後容量不足 | 畫面相同、`accepted: false` | 各自顯示回執、限制與原筆查詢，`accepted: true` 另附 `blocked` | `PricingHost._standing`、`QuoteCommands.acceptance`、`Standing` | host:an_operator_can_tell_every_outcome_apart_without_internal_figures |
 | 8 | 未建先讀得 404、同版失敗、版本衝突 | 建立按鈕不再出現 | 重新取得原件後可再操作，真正拒權與未知命令仍鎖住 | `FixedQuoteWorkbench` 的 `confirmed`、`refusedWrite` | Node 三例，舊元件全部失敗<br>ui:conflict、refused-then-recovered |
 | 9 | 試算 1200 與政策 48000 並列、沒有選件 | 只推斷單一待辦 | 說明兩者關係，從公司原件選件，退回可指名條件並比較差異 | `PricingHost._options`、`VerifiedReview.fields`、`Proposals` | host:sales_pick_one_filed_original_and_a_return_names_the_items_to_change<br>ui:UC-13-B-D、S13.2-band |
-| 10 | 收證缺口 | 19 案 | 26 案，記錄每步角色、動作、請求、完整回應與交付次數 | `ux5-workspace-browser.mjs` | 見實跑結果 |
+| 10 | 收證缺口 | 19 案 | 首輪 26 案，本輪 34 案，記錄每步角色、動作、請求、完整回應與交付次數 | `ux5-workspace-browser.mjs` | 見實跑結果 |
 
-判斷取捨：
+## 第二輪退修與接手回歸
 
-- 回執未知的報價過期後可以另提新版。過期的同意不能再用，否則此案會永久鎖住。
-- 尚無契約時仍可撤回已有申辦的報價，UC-04 必須在消費同意時重查。改價則要先結束原申辦。
-- 供應端收到交付但始終查無結果時，系統不會重送，須由人查明。
-- 需求變更後未重新評估，只有畫面擋下送核。試算是內部參考，不作為命令端的授權依據。
+以 `git archive 0cf2c158` 建立隔離副本，只覆入本輪的 test_ux5_workspace_host.py。確認匯入副本的 modules.pricing.commands。下列十例在舊版退出 1，覆蓋八組問題。新結果與首輪回歸見實跑表。以下 `host` 測試名稱省略 test_ 前綴。
 
-### 重現方式
-
-項 1 至 7 的舊、新結果由同一支探針分別在兩個版本的根目錄執行，呼叫正式 router，只替換公司來源與供應端。主要步驟：
-
-```python
-desk.offered("rejected"); desk.receipt(case, "rejected"); desk.file_terms(case, amount="37000.00")
-desk.send(SALES, "POST", f"/quotes/{case.quote}/revisions", {"terms_ref": ref}, version=version)   # 舊 200，新 409
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+T=tests/modules/pricing
+python -m pytest -q --tb=short "$T/test_ux5_workspace_host.py" -k 'a_case_moved_to_another_contract or m02-service or m01-price or m01-repeated or a_slow_application_read or an_unresolved_delivery or accepted_terms_stay_while or a_plan_decision_names or consent_to_an_old_or_expired or terms_never_rest_on'
 ```
 
-項 8 的重現是把本輪的 `ux5-fixed-quote-workbench.test.mjs` 複製到舊版副本，以 `--test-name-pattern` 選新增六例執行：舊版六例全敗，新版全過。探針檔沒有提交，同樣的觸發已寫成上表的回歸案例。
+| 項 | 0cf2c158 重現 | 修正邊界與驗證 |
+| --- | --- | --- |
+| 1 原案改綁 | 換成同客另一原約仍顯示舊申辦 | host.PricingHost.quote 與 QuoteCommands._scope 共用 same_case。矛盾阻擋，無關後約不改綁，終止後保留唯讀。host a_case_moved_to_another_contract_shows_nothing_of_the_earlier_quote、moved-contract |
+| 2 申辦明細 | M02 改服務、M01 改單價或重複明細均仍給進度 | WorldApplications.records、subscription_progress 與 QuoteCommands.application 比對同案完整明細及金額。讀取中換案、資料不符或缺正式讀端均保留同意但不給連結。host only_an_application_with_the_same_terms_is_handed_over、UC-13-D-mismatch |
+| 3 時點 | 等申辦時跨期仍回 accepted | acceptance、details、PricingHost.quote 在慢速申辦讀取後取政策與時點。工作區用同一筆申辦判斷修訂與撤回。過期不交新交易，已綁相符申辦由營運唯讀追蹤。host a_slow_application_read_cannot_hand_over_an_expired_consent、UC-13-D-tracking |
+| 4 未知交付 | 交付已保留但回應遺失時無修訂限制 | 兩個 pending_sends 及 delivery_request 依 journal 區分尚未交付與已保留。保留後跨重啟及新增回執都只查原摘要，過期也不能再發。未保留已換版不送。host an_unresolved_delivery_stops_new_terms_until_the_original_is_found、UC-13-C-E03 兩案 |
+| 5 終態 | 接受但尚無申辦時可改價 | change_block 與 FixedQuoteWorkbench 擋重發。交付已確認且只剩未知的客戶決定，過期後才可重提。保留原回執與已成立契約。host accepted_terms_stay_while_uc04_holds_an_application、S13.3-accepted-original、UC-13-E-withdraw |
+| 6 方案核決 | 沒有 target，舊確認框混用草案 | _plan_work、PlanBooks.save 與 ServicePlanWorkbench 皆按核決摘要確認 v1 36000，保留 v2 39000。失效讀值不顯示可承接。host a_plan_decision_names_the_version_it_acts_on、S13.1-target、S13.1-versions |
+| 7 營運澄清 | standing 缺 clarifications | QuoteCommands.clarifications、Standing 顯示版本及客戶文件。舊版與過期同意皆為 409，當前版本不變。host consent_to_an_old_or_expired_version_opens_nothing、UC-13-C-E02 |
+| 8 需求變更 | read-1 換 read-2 後仍可送核 | AssessmentService.reliance、holds 及 QuoteCommands._check_need 重驗評估依據。可重評時先重評，來源故障拒絕，無實績且有合法需求時另按核准方案處理。host terms_never_rest_on_a_need_that_has_changed、S13.2-stale-page |
+
+### 接手後的最小重現
+
+同一命令在 `81ca1efe2e3dc613b670ca9f5506610f5306bb62` 七例全敗，`606f50079544370f0a3f9b71fabc41287acf579a` 七例全過（退出 1 → 0）。M01、M02 各自換租戶，M02 改申辦 ID 或以布林值冒充數量一，原先都可取得連結。修正後四例回 unknown／verify_before_action。正式讀端須由各自儲存紀錄提供 tenant_id 與 application_id，不能用查詢參數回填。另三例為慢查申辦時業務讀到過期的有效同意、工作區同次回 accepted 與 pending、交付未明卻過期改價。保留已確認交付後的新版本正例。SQLite 與 PG16 使用相同的 check_unresolved_deliveries。
+
+```bash
+python -m pytest -q --tb=short "$T/test_ux5_workspace_host.py" "$T/test_ux5_quote_commands.py" -k 'm01-tenant or m02-tenant or m02-id or m02-bool or workspace_policy_and_status or a_slow_application or a_document_handed_over'
+```
 
 ## 來源責任
 
-缺少任何一項時，相關步驟回 503 或拒絕，畫面顯示來源無法使用，不會以合成值代替。
+必要來源缺失時，對應步驟拒絕或明示未知。確認另一項來源仍可用後，才可繼續該項操作。
 
 | 來源 | 提供者 | 現況 |
 | --- | --- | --- |
@@ -93,64 +107,61 @@ desk.send(SALES, "POST", f"/quotes/{case.quote}/revisions", {"terms_ref": ref}, 
 
 | 共用檔 | 基準 blob | 修改 | 消費者 |
 | --- | --- | --- | --- |
-| `apps/api/src/longhao_platform/app.py` | 見補丁 index 行 | 增加 `pricing_sources` 屬性，預設 None | 啟動平台的可信程序 |
-| `apps/api/src/longhao_platform/http.py` | 同上 | `create_app` 掛載路由前呼叫 `install_pricing` | 全部 API 使用者。已自行組裝的宿主保留原組裝 |
-| `apps/admin/src/screens/operations.tsx` | 同上 | UI-20 機會頁掛上工作區，契約作業員只看定價 | 業務、主管、契約作業員 |
+| `apps/api/src/longhao_platform/app.py` | `68c7e7bd7d2ec8d52aaf87bdc5b01bf1aec47c85` | 增加 `pricing_sources` 屬性，預設 None | 啟動平台的可信程序 |
+| `apps/api/src/longhao_platform/http.py` | `7f2e60028fa2c656cce945075fdb469426706a93` | `create_app` 掛載路由前呼叫 `install_pricing` | 全部 API 使用者。已自行組裝的宿主保留原組裝 |
+| `apps/admin/src/screens/operations.tsx` | `5f0d8311b78455144f4dc67cffcbae03c5e1b49d` | UI-20 機會頁掛上工作區，契約作業員只看定價 | 業務、主管、契約作業員 |
 
 1. 由這三個檔案目前的寫入者執行 `git apply project/ux-v5-evidence/UX5-PRICING/pricing-host.patch`。若與現役候選衝突，保留本補丁並交原卡協調。
 2. registry、OpenAPI、RBAC、事件與 migration 都沒有修改。新路由仍須由 API steward 登錄。
 3. 可信程序在 `create_app` 前設定 `runtime.pricing_sources = PricingSources(...)`。
-4. 正式平台的 outbox 消費者對每個租戶呼叫 `PricingHost.deliver(tenant_id)`。可重複呼叫，重啟後也由此續送。合成平台已自動接上。
+4. 正式平台的 outbox 消費者對每個租戶呼叫 `PricingHost.deliver(tenant_id)`。尚未保留時可交付，已保留但結果未知時重啟也只查原摘要。合成平台已自動接上。
 
-已核對：遠端 MATCH 與 SUBSCRIPTION 分支沒有修改這三檔。analytics 與 refund 的既有提案補丁各改到其中一檔的其他段落。其他 worker 尚未推送的修改無法查核。
+補丁以正式 OpportunityScreen 進入 PricingWorkspace，再由原 FixedQuoteWorkbench、ServicePlanWorkbench 與 ValueAssessmentPanel 操作既有命令。只增加工作區讀取。申辦按鈕沿用 /applications/{id}。不另建付款、契約、權益或業績寫入入口。移除接線可回到原入口，既有證據及資料表不動。
+
+## 快速檢查與失敗定位
+
+兩個乾淨副本使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5 與專案 .venv。設 PYTHONPATH=.:apps/api/src、PYTHONDONTWRITEBYTECODE=1，未設 GITHUB_ACTIONS。確認 run_module_tests、run_quick_checks 都從對應副本 scripts 匯入，modules.pricing.commands 亦為該副本 apps/api/src。用 scripts/run_quick_checks.py 的 changes 與 select 對實際 Git 差異選案。
+
+| 檢查 | 64064990 相對 04403c09 | b7043ef8 相對 64064990 |
+| --- | --- | --- |
+| 正式選案 | 4 檔，含共用路徑，33 組全選、略過 0 | 33 檔，產品相依不封閉，33 組全選、略過 0 |
+| python -m pytest -q tests/test_run_quick_checks.py | 42 過，退出 0 | 42 過，退出 0 |
+| python -m pytest -q tests/test_run_module_tests.py | 18 過，退出 0 | 17 過 1 敗，退出 1 |
+| tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling | 1 過，退出 0 | 1 過，退出 0 |
+
+- [舊 PR 快檢 52384907578](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52384907578/job/162034550948) 在 3cfe8515 只敗 CRM G14。#692 已合入 64064990，連同 refund 測試基準修正一起保留。[#692 快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52334035226/job/161860140736) 位於 639bb8a5，與基準的 Git tree 同為 0d5c179c5f428478d8dce9ca0a8e3d625e4e13d3。這兩份舊結果只用來定位。新候選仍須獨立執行 `env -u GITHUB_ACTIONS python scripts/run_quick_checks.py --base "$BASE" --candidate "$CANDIDATE"`。
+- [舊完整檢查 52384897587](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52384897587/job/162034527677) 與乾淨接手版都在 tests/test_run_module_tests.py:163 的 test_only_the_customer_suite_writes_the_shared_admin_build 失敗。首個 traceback 為 `AssertionError: Extra items in the left set: 'tests/modules/pricing/test_ux5_workspace_host.py'`。原第 1708 行指定共用建置路徑。49e4d46a 改為 API 與 DOM 使用空目錄，Chrome 只讀隔離副本的 pricing-admin。原守門單例退出 0，共用檔未改。
+- 另外在四個共用名額均被占用時，乾淨 64064990 的同檔第一例重跑退出 1。首個 traceback 為 tests/test_run_module_tests.py:53 → :40 → subprocess.py:1253，`waiting for shared pytest slot: alpha` 與 beta 後 `subprocess.TimeoutExpired ... timed out after 120 seconds`。名額空出時的同一基準 18 過。共用名額機制由 HOST-MODULE-TESTS-SHARED-SLOTS-20261226（Codex2，#610，92074126）引入，兩個 runner 檔案自該提交未變。未調整名額、逾時、測試或略過規則。舊終端的 FFFF 沒有 traceback，無法直接歸因。
+- 87168fb2 執行同一 runner 測試時 13 過 5 敗，退出 1。首例同上，另四例為 failure、fixture error、import error、crash，均列出等待名額後 TimeoutExpired 120 秒。確認名額釋出，以 b22b1250 原參數重跑（只差瀏覽器等待條件，runner、選案與 Python 未改），18 過 0 敗。正式選案測試 42 過 0 敗，皆退出 0。
+- [舊 Chrome 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52384897587/job/162034527575) 的 artifact 18088227715 僅 31/33 過。browser.json 第 111、166 筆為 GET 報價 200 但內容為 null，角色已切到下一位。UC-13-C-E03 與 UC-13-E-withdraw 都未取得完整回應。49e4d46a 先等讀取結束再切換。87168fb2 加入逐案反查後，在 UC-13-A 發現摘要 27 筆、原件 28 筆。b22b1250 讓查詢方案、預覽與同意也等本次 GET 回應，逐筆核對通過。
 
 ## 實跑結果
 
-隔離副本由 `test_ux5_workspace_host.py assemble` 建立，補丁只套在副本。T 為 `tests/modules/pricing`。
+T 為 tests/modules/pricing。未改共用檔，補丁只在臨時副本套用。套用、型別、正式建置在 87168fb2 執行，與 b22b1250 只差收證等待條件。
 
-| 範圍 | 命令 | 通過 | 失敗 | 略過 | 未通過但預期 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 工作樹 Python | `python3 -m pytest -q $T` | 735 | 0 | 100 | 3 xfail |
-| 工作樹 Node | `PRICING_DOM=1 node --test $T/*.test.mjs` | 116 | 0 | 1 | 0 |
-| DOM 畫面案例 | `node $T/ux5-workspace-browser.mjs dom <新目錄>` | 26 | 0 | 0 | 0 |
-| 副本 Python | 同第一列，於副本執行 | 734 | 0 | 101 | 3 xfail |
-| 副本共用畫面 | `node --test` 七檔：評估往返、foundation、opportunity 兩檔、subscription 三檔 | 183 | 0 | 4 | 0 |
-| 副本 QA | `qa/test_platform_runtime.py`、`test_ui_registry.py`、`test_ux_v5_foundation.py`、`test_ux_v4_subscriptions.py`、`test_ux_v4_crm.py` | 60 | 0 | 1 | 0 |
-| 副本型別與 build | `tsc --noEmit`、`vite build` | 均退出 0 | 0 | 0 | 0 |
+```bash
+git diff --check 64064990 HEAD
+git apply --check project/ux-v5-evidence/UX5-PRICING/pricing-host.patch
+copy=$(mktemp -d)
+python -B "$T/test_ux5_workspace_host.py" assemble "$copy"
+(cd "$copy" && npm run typecheck --prefix apps/admin && npm run build --prefix apps/admin -- --outDir "$copy/pricing-admin")
+python -m pytest -q --tb=short -ra "$T" --junitxml="$copy/pricing.xml"
+PRICING_DOM=1 node --test "$T"/*.test.mjs
+node "$T/ux5-workspace-browser.mjs" dom "$copy/dom"
+```
 
-- 前三列在 `75f53f03` 執行。四個副本列在 `50a949b9` 執行，兩版只差 `commands.py` 的交付顯示判斷與對應測試。
-- Python 略過的 100 例需要 hosted PostgreSQL 16，包含本輪新增的重啟續送與拒絕兩例。**兩段新的 PostgreSQL 查詢因此尚未實跑**，同一流程只在 SQLite 通過。
-- 副本另略過 1 例，是因為不重複組裝。QA 略過 1 例是副本沒有 git 歷史。Node 略過的都需要 hosted Chrome。
-- 3 個 xfail 是既有缺口：G9 申辦引用（SUBSCRIPTION）、G10 無契約開票（LEDGER）、G15 回寫原機會（OPPORTUNITY）。
-- DOM 26 案共 151 個請求、28 個命令，每個請求都留有回應內容。操作期間供應端收到 2 份文件，出現在兩個完整送出流程，各一次。契約、權益、財會與歸屬紀錄不變。
+| 範圍 | 實際結果 |
+| --- | --- |
+| 空白、補丁、組裝、型別、build | 退出 0。三個基準 blob 相符，產物含定價工作區。Vite 提示輸出目錄位於前端專案外及大於 500 kB 的分塊 |
+| Python | e156561b 退出 0。共 878，774 過、0 敗、101 略過（plan_persistence 61、quote_persistence 40）、3 個既有嚴格 xfail（G9 申辦承接、G10 財務契約識別、G15 回寫原機會）。含隔離副本正式入口與 PG16 離線單程序套用，雙連線另計。兩個相依套件棄用警告 |
+| Node | b22b1250 退出 0。125 項，124 過、0 敗，僅略過限 hosted 的 Chrome 1 項 |
+| 正式 App DOM | b22b1250 退出 0，34 過、0 敗、0 略過。203 個 HTTP 請求均有回應，含 36 筆 POST，操作觸發交付 4 份。連同建案共 19 次送出，19 個不同摘要，查原件 5 次。契約、權益、財會與歸屬紀錄未因畫面操作改變 |
+| Chrome 與 PG16 雙連線 | 本機未執行。VM 禁止瀏覽器測試伺服器，資料庫 fixture 限 hosted。不可用 DOM 或舊版報告換算 |
+| 新候選 PR 快檢、Claude2 獨審、完整 CI | 依同一 candidate_sha 的 #706 與機器交接紀錄核對。快檢通過交獨審，核准後由 GitHub bus 啟動完整檢查 |
 
-### 快速檢查
-
-執行 `python3 scripts/run_quick_checks.py --base origin/dev --candidate HEAD`（`e52650eb`，本機 refs）。空白、文件、契約、型別均過。**模組測試整體退出 1**，原因是我漏設 `PYTHONPATH=.:apps/api/src`，11 組在蒐集階段匯入失敗，另有 finance 與 crm 各一例失敗。補設後在 `75f53f03` 逐組重跑：
-
-| 組別 | 通過 | 失敗 | 略過 | xfail |
-| --- | ---: | ---: | ---: | ---: |
-| pricing | 735 | 0 | 100 | 3 |
-| people | 170 | 0 | 0 | 0 |
-| matching | 369 | 0 | 13 | 0 |
-| audit | 335 | 0 | 7 | 0 |
-| compliance | 156 | 0 | 7 | 0 |
-| catalog | 419 | 0 | 0 | 0 |
-| research | 20 | 0 | 0 | 10 |
-| payables | 123 | 0 | 0 | 0 |
-| ux5_ledger | 49 | 0 | 0 | 0 |
-| finance | 94 | 0 | 0 | 0 |
-| crm | 229 | 1 | 0 | 0 |
-| analytics | 388 | 0 | 0 | 13 |
-| recovery | 877 | 0 | 19 | 0 |
-
-- crm 的失敗是 `test_g14_a_partial_refund_after_termination_keeps_the_original_ruling`。首輪已在乾淨的 base `04403c09` 重現同一例，屬既有問題，PR 的快速檢查可能因此失敗。
-- finance 首次失敗的是資料庫停機案例 `test_a_stopped_database_is_an_outage_and_not_an_empty_list`，重跑通過，原因未查。
-- `tests/e2e/ux5_uat/test_ci_integration.py` 50 過。
-- 其餘 20 組在首次執行時退出 0，但同樣漏設環境變數，只供參考。這些組別沒有引用定價模組。以 PR 的快速檢查為準。
 ## 畫面狀態
 
-分母是十五個專屬狀態、四個共用狀態與七個流程案例，共 26 案。DOM 欄以完整 App、正式 `create_app` 與實際路由逐案操作，不代表排版已驗。「請求／命令／交付」是該案的 HTTP 請求數、寫入命令數與供應端收到的文件數。
+十五個專屬狀態、四個共用情境與十五個流程及恢復案例。每列顯示 DOM 實際請求、POST、交付次數。各案的預期截圖 ID 在 [host-coverage.json](host-coverage.json) 的 expected_images。DOM 零張圖，Chrome 應有 62 張。
 
 | 畫面 | 狀態或流程 | 案例 | 請求／命令／交付 | DOM | Chrome 1440×900 |
 | --- | --- | --- | --- | --- | --- |
@@ -173,22 +184,27 @@ desk.send(SALES, "POST", f"/quotes/{case.quote}/revisions", {"terms_ref": ref}, 
 | S13 | 資料用途受限 | `restricted` | 2／0／0 | 通過 | 未跑 |
 | S13 | 他人已修改 | `conflict` | 7／2／0 | 通過 | 未跑 |
 | S13 | 聯絡限制 | `contact` | 3／1／0 | 通過 | 未跑 |
-| 流程 | 方案建立、更新、送核、退回、修訂、核准、暫停與恢復 | `UC-13-A` | 27／9／0 | 通過 | 未跑 |
-| 流程 | 修訂中與現行版本分列，過期讀值不顯示 | `S13.1-versions` | 3／0／0 | 通過 | 未跑 |
+| 流程 | 方案建立、更新、送核、退回、修訂、核准、暫停與恢復 | `UC-13-A` | 28／9／0 | 通過 | 未跑 |
+| 流程 | 修訂中與現行版本分列，過期讀值不顯示 | `S13.1-versions` | 4／0／0 | 通過 | 未跑 |
 | 流程 | 同服務下期從選件、退回重評、送出到查看相符申辦 | `UC-13-B-D` | 24／7／1 | 通過 | 未跑 |
 | 流程 | 同意保留、申辦條款不符時不交接 | `UC-13-D-mismatch` | 2／0／0 | 通過 | 未跑 |
 | 流程 | 未成立可撤回，已有契約時拒絕 | `UC-13-E-withdraw` | 8／1／0 | 通過 | 未跑 |
 | 流程 | 原機會指定的契約不符時不改用其他契約 | `wrong-contract` | 1／0／0 | 通過 | 未跑 |
 | 流程 | 同版被拒後重新取得原件可再操作 | `refused-then-recovered` | 4／2／0 | 通過 | 未跑 |
+| 流程 | 主管確認暫停與恢復的生效版，保留另一份草稿 | `S13.1-target` | 9／3／0 | 通過 | 未跑 |
+| 流程 | 接受但尚無申辦，舊頁與重新開啟均不可重發 | `S13.3-accepted-original` | 4／0／0 | 通過 | 未跑 |
+| 流程 | 有效時查看申辦，過期後僅追蹤相符的既有申辦 | `UC-13-D-tracking` | 5／0／0 | 通過 | 未跑 |
+| 流程 | 舊版與過期同意均未推進，營運可查待澄清原件 | `UC-13-C-E02` | 3／0／0 | 通過 | 未跑 |
+| 流程 | 交付逾時、插入未知回執、重啟查原摘要、確認交付後原版過期另提新版 | `UC-13-C-E03` | 12／2／1 | 通過 | 未跑 |
+| 流程 | 交付未明即使過期仍禁止改價，重啟只查原摘要 | `UC-13-C-E03-expired` | 6／1／1 | 通過 | 未跑 |
+| 流程 | 原案改綁，營運、業務與主管都看不到舊報價或申辦 | `moved-contract` | 4／0／0 | 通過 | 未跑 |
+| 流程 | 變更需求後舊頁送核被拒，無實績可改依可信需求 | `S13.2-stale-page` | 8／2／0 | 通過 | 未跑 |
 
-```bash
-node tests/modules/pricing/ux5-workspace-browser.mjs dom [新目錄]
-node tests/modules/pricing/ux5-workspace-browser.mjs chrome <新目錄>   # 僅限 hosted runner
-```
+### 同 SHA 原件核對
 
-**Chrome 未跑的原因：** 本 VM 沒有 Chrome，也禁止啟動瀏覽器測試伺服器。本輪 worker 不能做網路查詢，無法自行觸發 hosted workflow。
-
-**取得方式：** 完整檢查的 `ux5-uat` 工作會以候選 SHA 執行同一批案例。成品 `ux5-uat-<run>-<attempt>` 的 `pair/pricing/` 內有 `work-*.png` 原圖、`browser.json` 的逐步角色、動作、請求與回應，以及 `receipt.json` 的 SHA、補丁摘要、案例分母與圖檔雜湊。任一案失敗，該工作就失敗。Chrome 路徑從未實跑，首次執行可能需要修正。
+1. 完整 ci.yml 的 ux5-uat 在 hosted Chrome 使用 zh-TW、Asia/Taipei、1440×900 與本卡同一批案例。下載 `ux5-uat-<run>-<attempt>`。於同一 Git SHA 執行 `node tests/modules/pricing/ux5-workspace-browser.mjs verify <解壓目錄>/pair/pricing`。逐案重算 browser.json、核對 receipt.json 的 head、補丁、HTTP 雜湊、失敗與略過、圖檔清單、PNG 尺寸及每張 SHA-256。DOM 收據不能通過此命令。
+2. 下載同一次的 `pg16-module-storage-<run>-<attempt>`。核對 test_ux5_plan_persistence.py 及 test_ux5_quote_persistence.py 各自的 JUnit、PG16-JUNIT 計數及失敗、錯誤與略過。確認 test_a_document_handed_over_is_only_looked_up_until_its_result_is_known 實跑。使用正式 migration 加定價提案，非正式部署。保留完整 CI 分母及其他模組失敗。
+3. 由 Claude2 對上述兩輪、七個反例、W01–W05、41 步、15 狀態與七項驗收一次列出問題。不得沿用 0cf2c158 審查。完整檢查結果及後續合併另記於 machine truth，不回寫鎖定的候選提交。
 
 ## UX4 差異表
 
@@ -199,28 +215,28 @@ node tests/modules/pricing/ux5-workspace-browser.mjs chrome <新目錄>   # 僅�
 | UC-13-A-1 | S13.1 | 列出具體服務與頻率 | 缺。固定目錄 PLANS，沒有方案維護畫面 | 已符合・待 steward 接線 | 內容來自伺服器原件 PlanOriginals.content，瀏覽器只送 terms_ref | host:a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold<br>ui:S13.1-draft<br>ui:UC-13-A |
 | UC-13-A-2 | S13.1 | 估算服務成本及承接容量 | 缺 | 已符合・待 steward 接線 | 四類成本與共用研究分攤分列，缺項逐項列出 | host:a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold<br>test_ux5_plan_versions.py |
 | UC-13-A-3 | S13.1 | 明確與原契約關係 | 需修改。只有 preceding_contract_id | 已符合・待 steward 接線 | relationship 與 relationship_terms 為必要欄位。起迄日取自本案對應的契約服務，不取整份契約最晚日 | ui:S13.1-effective<br>host:dates_come_from_the_service_the_case_is_about |
-| UC-13-A-4 | S13.1 | 核准固定費用及生效日 | 缺 | 已符合・待 steward 接線 | 主管本人、非製作人、同版摘要 | host:a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold<br>ui:UC-13-A |
-| UC-13-A-5 | S13.1 | 發出新有效版本 | 缺 | 已符合・待 steward 接線 | 修訂中與現行銷售版本各自顯示完整條件、單位與容量，讀值不跨版 | host:a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold<br>host:a_reading_is_shown_with_its_own_version_and_only_while_it_is_valid<br>ui:S13.1-versions |
+| UC-13-A-4 | S13.1 | 核准固定費用及生效日 | 缺 | 已符合・待 steward 接線 | 方案核決原件指明作用版與摘要。草案 v2 並存時，暫停、恢復均確認生效 v1 的金額和期間。 | host:a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold<br>ui:UC-13-A<br>host:a_plan_decision_names_the_version_it_acts_on<br>ui:S13.1-target |
+| UC-13-A-5 | S13.1 | 發出新有效版本 | 缺 | 已符合・待 steward 接線 | 修訂中與現行銷售版本各自顯示完整條件、單位與容量，讀值不跨版 | host:a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold<br>host:a_reading_is_shown_with_its_own_version_and_only_while_it_is_valid<br>ui:S13.1-versions<br>host:a_plan_decision_names_the_version_it_acts_on<br>ui:S13.1-target |
 | UC-13-A-E01 | S13.1 | 成本或容量缺依據 | 缺 | 已符合・待 steward 接線 | 停在草案，補件後回原草案。主管退回後以修訂版重送 | host:a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold<br>ui:S13.1-draft<br>ui:UC-13-A |
 | UC-13-A-E02 | S13.1 | 要求提高價格但內容未改 | 缺 | 已符合・待 steward 接線 | 變更欄位只列 fee | host:a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold |
-| UC-13-A-E03 | S13.1 | 服務品質超負荷 | 缺 | 已符合・待 steward 接線 | 滿額、讀值失效、暫停都拒絕新報價，恢復後才放行。讀取後才取時間驗證有效期，失效時不顯示數值 | host:a_full_unreadable_or_stopped_plan_takes_no_new_quote<br>ui:S13.1-capacity<br>host:a_reading_is_shown_with_its_own_version_and_only_while_it_is_valid<br>ui:UC-13-A<br>ui:S13.1-versions |
-| UC-13-B-1 | S13.2 | 查看實際結果與資料品質 | 缺 | 已符合・待 steward 接線 | 用途授權須同時符合 M10 現在的客戶與承辦 | host:the_assessment_stays_inside_and_a_changed_need_keeps_the_old_snapshot<br>ui:S13.2-unknown<br>ui:S13.2-declining |
+| UC-13-A-E03 | S13.1 | 服務品質超負荷 | 缺 | 已符合・待 steward 接線 | 滿額、讀值失效、暫停都拒絕新報價，恢復後才放行。讀取後才取時間驗證有效期，失效時不顯示數值 | host:a_full_unreadable_or_stopped_plan_takes_no_new_quote<br>ui:S13.1-capacity<br>host:a_reading_is_shown_with_its_own_version_and_only_while_it_is_valid<br>ui:UC-13-A<br>ui:S13.1-versions<br>ui:S13.1-target |
+| UC-13-B-1 | S13.2 | 查看實際結果與資料品質 | 缺 | 已符合・待 steward 接線 | 用途授權須同時符合 M10 現在的客戶與承辦 | host:the_assessment_stays_inside_and_a_changed_need_keeps_the_old_snapshot<br>ui:S13.2-unknown<br>ui:S13.2-declining<br>host:an_unreadable_assessment_source_is_no_permission_to_go_on<br>ui:S13.2-changed |
 | UC-13-B-2 | S13.2 | 選報價類型 | 缺 | 已符合・待 steward 接線 | 類型由 M10 記錄的需求服務與原契約決定。業務從公司建檔的原件中選一份，選錯類型會說明原因，不能輸入金額 | test_ux5_pricing_subflow_behavior.py<br>test_ux5_quote_period_gap.py<br>ui:S13.3-pending<br>host:sales_pick_one_filed_original_and_a_return_names_the_items_to_change<br>ui:UC-13-B-D |
 | UC-13-B-3 | S13.2 | 比較固定費用、留存與成本情境 | 缺 | 已符合・待 steward 接線 | 保存選擇不改價。畫面說明試算提案與報價版本是否一致 | host:the_assessment_stays_inside_and_a_changed_need_keeps_the_old_snapshot<br>ui:S13.2-trial<br>ui:S13.2-band<br>ui:UC-13-B-D |
 | UC-13-B-4 | S13.2 | 檢視整體預期效益 | 缺 | 已符合・待 steward 接線 | 下降時提示比較原價與其他方案 | ui:S13.2-declining |
-| UC-13-B-5 | S13.2 | 送固定報價核准 | 缺 | 已符合・待 steward 接線 | 以同一原案送核。需求或來源變更後，畫面須先重新評估並保存。評估是內部參考，命令端不以它擋下送核 | ui:S13.3-pending<br>host:a_changed_need_is_reported_until_the_assessment_is_saved_again<br>ui:UC-13-B-D |
+| UC-13-B-5 | S13.2 | 送固定報價核准 | 缺 | 已符合・待 steward 接線 | 已保存評估所依賴的需求或來源變更時，伺服器拒絕舊頁送核，核准、預覽、送出與首次交付也重查。先重評另送新版，無可用實績時可改依已記錄需求與核定方案，金額只取公司原件。 | ui:S13.3-pending<br>host:a_changed_need_is_reported_until_the_assessment_is_saved_again<br>ui:UC-13-B-D<br>host:terms_never_rest_on_a_need_that_has_changed<br>host:an_unreadable_assessment_source_is_no_permission_to_go_on<br>ui:S13.2-stale-page<br>ui:S13.2-changed |
 | UC-13-B-E01 | S13.2 | 資料用途未涵蓋商業評估 | 缺 | 已符合・待 steward 接線 | 不顯示試算 | host:the_assessment_stays_inside_and_a_changed_need_keeps_the_old_snapshot<br>ui:restricted |
-| UC-13-B-E02 | S13.2 | 實績未知／只是客戶自述 | 缺 | 已符合・待 steward 接線 | 不以投資池或模型績效代替 | ui:S13.2-unknown |
+| UC-13-B-E02 | S13.2 | 實績未知／只是客戶自述 | 缺 | 已符合・待 steward 接線 | 缺可靠實績不推算，仍可依可信需求與核定方案提出固定條件。來源故障與資料未知分開。 | ui:S13.2-unknown<br>host:a_recorded_need_is_enough_when_no_result_can_be_assessed<br>host:an_unreadable_assessment_source_is_no_permission_to_go_on<br>ui:S13.2-stale-page |
 | UC-13-B-E03 | S13.2 | 個別固定報價政策未核定 | 缺 | 已符合・待 steward 接線 | 可存試算，不能核准、預覽或送出，核定後須出新版本 | host:an_unapproved_policy_allows_a_trial_only_and_a_higher_band_needs_its_own_approver<br>ui:S13.2-trial |
-| UC-13-C-1 | S13.3 | 檢視價格內容與容量 | 缺 | 已符合・待 steward 接線 | 條件原件須屬於同一租戶、客戶、案件、原契約與服務，授權帶由伺服器原件決定 | host:an_unapproved_policy_allows_a_trial_only_and_a_higher_band_needs_its_own_approver<br>ui:S13.2-band<br>host:terms_filed_for_another_case_or_service_open_nothing<br>host:a_contract_named_by_m10_is_never_replaced_by_another_one<br>ui:wrong-contract |
+| UC-13-C-1 | S13.3 | 檢視價格內容與容量 | 缺 | 已符合・待 steward 接線 | 核對租戶、原案、客戶、契約、服務與已存快照。改綁時不顯示舊報價、申辦或操作。 | host:an_unapproved_policy_allows_a_trial_only_and_a_higher_band_needs_its_own_approver<br>ui:S13.2-band<br>host:terms_filed_for_another_case_or_service_open_nothing<br>host:a_contract_named_by_m10_is_never_replaced_by_another_one<br>ui:wrong-contract<br>host:a_case_moved_to_another_contract_shows_nothing_of_the_earlier_quote<br>host:a_later_contract_does_not_rebind_an_existing_quote<br>host:only_the_assigned_people_can_open_the_case<br>host:without_company_sources_the_case_is_real_and_every_step_is_refused<br>ui:moved-contract<br>ui:denied |
 | UC-13-C-2 | S13.3 | 核准或退回具體欄位 | 缺 | 已符合・待 steward 接線 | 退回附理由，可指名須修改的條件。指名的條件未改時，修訂會被拒絕 | host:a_returned_quote_comes_back_as_a_new_version_and_customers_see_no_internal_reason<br>ui:S13.3-pending<br>host:sales_pick_one_filed_original_and_a_return_names_the_items_to_change<br>ui:UC-13-B-D |
 | UC-13-C-3 | S13.3 | 預覽對客完整條件 | 缺 | 已符合・待 steward 接線 | 逐字檢查不含內部理由、授權帶與留存資訊 | host:a_returned_quote_comes_back_as_a_new_version_and_customers_see_no_internal_reason<br>ui:S13.3-pending |
-| UC-13-C-4 | S13.3 | 送既有 LegendFlow 接受流程 | 缺 | 已符合・待 steward 接線 | 由已提交的送出紀錄找回待交付件，重啟後可續送。保留後逾時只查原件，已被取代的版本不送。正式供應端仍未接 | host:send_reaches_the_provider_once_and_a_lost_reply_is_only_looked_up<br>ui:S13.3-pending<br>ui:S13.3-awaiting<br>host:a_committed_send_is_delivered_by_a_new_process_exactly_once<br>host:a_reserved_send_is_only_looked_up_after_a_restart<br>host:a_replaced_version_is_never_delivered_after_a_restart<br>ui:UC-13-B-D |
-| UC-13-C-5 | S13.3 | 檢查接受版本與有效期 | 缺 | 已符合・待 steward 接線 | 同意、狀態與承接障礙分欄回覆，只回可否交 UC-04，不建申辦 | host:acceptance_names_the_missing_conditions_and_changes_no_business_record<br>ui:S13.3-accepted<br>host:an_operator_can_tell_every_outcome_apart_without_internal_figures |
+| UC-13-C-4 | S13.3 | 送既有 LegendFlow 接受流程 | 缺 | 已符合・待 steward 接線 | 由已提交的送出紀錄找回待交付件，重啟後可續送。保留後逾時只查原件，已被取代的版本不送。正式供應端仍未接 | host:send_reaches_the_provider_once_and_a_lost_reply_is_only_looked_up<br>ui:S13.3-pending<br>ui:S13.3-awaiting<br>host:a_committed_send_is_delivered_by_a_new_process_exactly_once<br>host:a_reserved_send_is_only_looked_up_after_a_restart<br>host:a_replaced_version_is_never_delivered_after_a_restart<br>ui:UC-13-B-D<br>host:a_receipt_before_the_hand_over_does_not_lose_the_document<br>host:an_unresolved_delivery_stops_new_terms_until_the_original_is_found<br>ui:UC-13-C-E03 |
+| UC-13-C-5 | S13.3 | 檢查接受版本與有效期 | 缺 | 已符合・待 steward 接線 | 申辦與方案讀取後判定有效政策及時點。有效同意與承接限制分欄。已失效的同意不授權新交易，僅提供相符既有申辦的進度。 | host:acceptance_names_the_missing_conditions_and_changes_no_business_record<br>ui:S13.3-accepted<br>host:an_operator_can_tell_every_outcome_apart_without_internal_figures<br>host:one_reply_never_accepts_a_consent_it_calls_ended<br>host:a_slow_application_read_cannot_hand_over_an_expired_consent<br>host:workspace_policy_and_status_use_the_same_read<br>ui:UC-13-D-tracking<br>ui:S13.3-accepted-original |
 | UC-13-C-E01 | S13.3 | 主管退回價格或內容 | 缺 | 已符合・待 steward 接線 | 新版本重送，原核決歷史保留 | ui:S13.3-pending |
-| UC-13-C-E02 | S13.3 | 客戶接受舊版或過期版 | 缺 | 已符合・待 steward 接線 | 另存待澄清原件，不推進報價 | host:consent_to_an_old_or_expired_version_opens_nothing |
-| UC-13-C-E03 | S13.3 | 送達／接受回執未知 | 缺 | 已符合・待 steward 接線 | 業務與營運都能查原件。未知期間不能改價或撤回，也不重送 | host:send_reaches_the_provider_once_and_a_lost_reply_is_only_looked_up<br>ui:S13.3-unknown<br>host:an_unknown_reply_is_settled_before_the_terms_change |
-| UC-13-D-1 | S13.3 | 開啟 UC-04 原申辦 | 需修改。申辦沒有報價引用 | 已符合・待 steward 接線 | 伺服器重查客戶、案件、原契約、摘要、服務與條款，全部相符才提供連結。不符時保留同意並標示待查。唯一消費同意與寫入引用屬 UX5-SUBSCRIPTION | host:acceptance_names_the_missing_conditions_and_changes_no_business_record<br>ui:S13.3-accepted<br>host:only_an_application_with_the_same_terms_is_handed_over<br>host:a_formal_platform_reports_an_unread_application_as_unknown<br>ui:UC-13-B-D<br>ui:UC-13-D-mismatch |
+| UC-13-C-E02 | S13.3 | 客戶接受舊版或過期版 | 缺 | 已符合・待 steward 接線 | 舊版或過期同意回 409，保存待澄清的原文件與原因。營運可查原件，不能推進或取得內部理由。 | host:consent_to_an_old_or_expired_version_opens_nothing<br>ui:UC-13-C-E02 |
+| UC-13-C-E03 | S13.3 | 送達／接受回執未知 | 缺 | 已符合・待 steward 接線 | 交付已保留但供應端結果未知時，即使過期也只查原摘要，不重送、不改價、不撤回。交付已確認而客戶決定仍未知，過期後才可另提新版。 | host:send_reaches_the_provider_once_and_a_lost_reply_is_only_looked_up<br>ui:S13.3-unknown<br>host:an_unknown_reply_is_settled_before_the_terms_change<br>host:an_unresolved_delivery_stops_new_terms_until_the_original_is_found<br>ui:UC-13-C-E03<br>ui:UC-13-C-E03-expired<br>test_ux5_quote_commands.py::test_a_document_handed_over_is_only_looked_up_until_its_result_is_known<br>test_ux5_quote_persistence.py::test_a_document_handed_over_is_only_looked_up_until_its_result_is_known |
+| UC-13-D-1 | S13.3 | 開啟 UC-04 原申辦 | 需修改。申辦沒有報價引用 | 已符合・待 steward 接線 | 同租戶、客戶、原案、原約、報價摘要、申辦、版本、套件、服務明細、數量、單價與總額都相符才連結。錯配保留同意並標示待查。UC-04 唯一消費與寫入屬 UX5-SUBSCRIPTION。 | host:acceptance_names_the_missing_conditions_and_changes_no_business_record<br>ui:S13.3-accepted<br>host:only_an_application_with_the_same_terms_is_handed_over<br>host:a_formal_platform_reports_an_unread_application_as_unknown<br>ui:UC-13-B-D<br>ui:UC-13-D-mismatch<br>host:a_slow_application_read_cannot_hand_over_an_expired_consent<br>host:a_case_moved_to_another_contract_shows_nothing_of_the_earlier_quote<br>ui:UC-13-D-tracking<br>ui:moved-contract<br>test_ux5_pricing_composition.py::test_subscription_progress_binds_application_to_identity_and_digest |
 | UC-13-D-2 | UC-04 | 完成契約及必要檢核條件 | 已符合（UX4-SUBSCRIPTION） | 缺・他卡負責 | UX5-SUBSCRIPTION。定價只讀 progress 並列出尚缺條件 | host:acceptance_names_the_missing_conditions_and_changes_no_business_record |
 | UC-13-D-3 | UC-04 | 建立新服務及原權益關係 | 已符合（UX4-SUBSCRIPTION） | 缺・他卡負責 | UX5-SUBSCRIPTION | 無 |
 | UC-13-D-4 | UC-15 | 確認款項、預收與收入排程 | 需修改 | 缺・他卡負責 | UX5-LEDGER。發票仍可能引用無契約的編號（G10 strict xfail） | test_ux5_pricing_subflow_behavior.py |
@@ -229,9 +245,9 @@ node tests/modules/pricing/ux5-workspace-browser.mjs chrome <新目錄>   # 僅�
 | UC-13-D-E01 | UC-04 | 付款未知或必要條件未齊 | 需修改 | 已符合・待 steward 接線 | 逐項列出尚缺條件，不倒退契約 | host:acceptance_names_the_missing_conditions_and_changes_no_business_record |
 | UC-13-D-E02 | S13.3 | 升級取代日期與原契約衝突 | 缺 | 已符合・待 steward 接線 | 報價端列重疊、空窗與待核費用。契約端修正屬 UX5-SUBSCRIPTION | test_ux5_quote_period_gap.py |
 | UC-13-D-E03 | S13.3 | 服務容量臨時不足 | 缺 | 已符合・待 steward 接線 | 接受後失去容量時保留同意，另列承接限制。已成立契約的替代與退費屬 UC-04／UC-16 | host:a_full_unreadable_or_stopped_plan_takes_no_new_quote<br>host:an_operator_can_tell_every_outcome_apart_without_internal_figures<br>ui:S13.3-accepted |
-| UC-13-E-1 | S13.3 | 辨識尚在報價或已簽契約 | 缺 | 已符合・待 steward 接線 | 修訂或撤回已接受的報價前先查申辦與契約。已有契約時命令端與畫面都拒絕，導向 UC-04／UC-16 | test_ux5_pricing_subflow_behavior.py<br>host:accepted_terms_stay_while_uc04_holds_an_application<br>host:a_signed_contract_is_ended_by_uc04_and_never_by_withdrawing_the_quote<br>ui:UC-13-E-withdraw |
+| UC-13-E-1 | S13.3 | 辨識尚在報價或已簽契約 | 缺 | 已符合・待 steward 接線 | 接受但未成立時回原案，不重發。修訂或撤回前重查，查不明先停止，已有契約導向 UC-04／UC-16。 | test_ux5_pricing_subflow_behavior.py<br>host:accepted_terms_stay_while_uc04_holds_an_application<br>host:a_signed_contract_is_ended_by_uc04_and_never_by_withdrawing_the_quote<br>ui:UC-13-E-withdraw<br>host:an_accepted_version_makes_room_for_new_terms_only_once_it_has_ended<br>ui:S13.3-accepted-original<br>ui:UC-13-D-tracking |
 | UC-13-E-2 | S13.3 | 記錄真實拒絕原因 | 缺 | 已符合・待 steward 接線 | 客戶原因與內部理由分欄，可未提供 | host:a_refusal_closes_the_offer_for_everyone_until_a_new_request_is_verified<br>ui:S13.3-rejected |
-| UC-13-E-3 | S13.2 | 比較原價保留或其他實際方案 | 缺 | 已符合・待 steward 接線 | 替代條件須為新版本並重取同意。被拒絕後須先有經核實的新需求 | host:consent_to_an_old_or_expired_version_opens_nothing<br>host:a_refusal_closes_the_offer_for_everyone_until_a_new_request_is_verified |
+| UC-13-E-3 | S13.2 | 比較原價保留或其他實際方案 | 缺 | 已符合・待 steward 接線 | 替代條件須為新版本並重取同意。被拒絕後須先有經核實的新需求 | host:consent_to_an_old_or_expired_version_opens_nothing<br>host:a_refusal_closes_the_offer_for_everyone_until_a_new_request_is_verified<br>host:an_unknown_reply_is_settled_before_the_terms_change<br>ui:S13.3-rejected<br>ui:UC-13-C-E03 |
 | UC-13-E-4 | S13.3 | 維持原有效契約及權益 | 已符合（UX4-SUBSCRIPTION） | 已符合・待 steward 接線 | 契約、權益、財會與歸屬快照不變 | host:a_refusal_closes_the_offer_for_everyone_until_a_new_request_is_verified<br>ui:S13.3-rejected |
 | UC-13-E-5 | S12.3 | 回寫原批次結果 | 缺 | 缺・他卡負責 | UX5-OPPORTUNITY（G15 strict xfail） | test_ux5_pricing_subflow_behavior.py |
 | UC-13-E-E01 | S13.3 | 公司已核准但容量突然不足 | 缺 | 已符合・待 steward 接線 | 核准、預覽、送出與交付前都重查容量。已送者在報價現況標示承接限制 | host:a_full_unreadable_or_stopped_plan_takes_no_new_quote<br>test_ux5_pricing_subflow_behavior.py<br>host:an_ended_contract_stays_readable_and_sells_nothing |

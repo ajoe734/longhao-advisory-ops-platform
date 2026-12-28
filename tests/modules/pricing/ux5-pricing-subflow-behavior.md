@@ -301,11 +301,11 @@ UI 衝突後驗證查詢及比較兩個操作，無提交入口。偽造欄位�
 - `git diff --exit-code ff0771ef HEAD -- apps/api apps/admin 'tests/modules/pricing/*.py' 'tests/modules/pricing/*.mjs' 'database/proposals/ux-v5/pricing/*.sql'`
   退出 0。最後只更新文字與 DOM 證據。前端 104 項通過及 TypeScript 結果見工作頁證據。
 
-## DEV-20 首輪退修後的行為差異
+## DEV-20 兩輪退修後的行為
 
-以下規則取代本檔較早的紀錄，依據與案例見 [host-handoff.md](../../../project/ux-v5-evidence/UX5-PRICING/host-handoff.md)。
+早期測試數與缺口只記錄當時狀態。兩輪逐項結果、現有邊界與原件核對見 [host-handoff.md](../../../project/ux-v5-evidence/UX5-PRICING/host-handoff.md)。
 
-- 客戶拒絕同一服務後，原業務也不能再報價，須先有經核實的新需求。原本只擋其他業務。
-- 已有契約時不能撤回報價，回 409 `QUOTE_CHANGE_BLOCKED`。原本可撤回並顯示契約影響。
-- 回執未知、申辦進行中或申辦待查時不能改價。申辦待查或回執未知時也不能撤回。
-- 申辦進度須附申辦編號與服務內容，並與報價相符，否則標示未知。
+- 客戶拒絕同一服務後，原業務也須有經核實的新需求才能再報價。機會改綁不能沿用舊報價、申辦或同意。
+- 已有契約時撤回報價回 409 `QUOTE_CHANGE_BLOCKED`。申辦進行中或待查時不能改價，申辦待查也不能撤回。
+- 交付結果未明時，即使條件過期也不能撤回或改價。重啟只查已保留的原摘要。確認交付後另按回執及有效期限判定。
+- 申辦進度須與 M01、M02 的租戶、申辦、客戶、原契約、方案和逐項服務一致，否則標示未知。過期同意不能開新交易，營運仍可唯讀追蹤已綁定且相符的申辦。
