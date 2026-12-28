@@ -1393,16 +1393,26 @@ def test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering(
 
     # 1. 09:10 interested
     m10._clock = lambda: t_int
-    r1 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "interested", "next_step": "call back"},
-                etag=s.call(owner, "GET", path).etag)
+    r1 = s.call(owner, "POST", path, {
+        "action": "record_outcome",
+        "outcome": "interested",
+        "contacted_at": iso(t_int),
+        "channel": "phone",
+        "need_summary": "合成客戶詢問研究方案內容",
+        "next_step": "call back",
+    }, etag=s.call(owner, "GET", path).etag)
     assert r1.status == 200
     assert outcome_at(t0 + timedelta(minutes=5)) == "uncontacted"
     assert outcome_at(t_mid) == "interested"
 
     # 2. 09:20 deferred -> 09:15 snapshot MUST STILL be interested!
     m10._clock = lambda: t_def
-    r2 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "deferred", "next_step": "next week"},
-                etag=s.call(owner, "GET", path).etag)
+    r2 = s.call(owner, "POST", path, {
+        "action": "record_outcome",
+        "outcome": "deferred",
+        "next_step": "next week",
+        "next_step_due_at": iso(t_def + timedelta(days=7)),
+    }, etag=s.call(owner, "GET", path).etag)
     assert r2.status == 200
     assert outcome_at(t_mid) == "interested"
     assert outcome_at(t_after_def) == "deferred"
