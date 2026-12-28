@@ -435,7 +435,13 @@ class Subscriptions:
                 and record.selections == app.service_selections and app.state not in {"withdrawn", "rejected"}
                 and self._permits(app.tenant_id, plan, permission))
 
+    def _reader(self):
+        return self._checkpoint.snapshot(self) if self._checkpoint else self
+
     def progress(self, tenant: str, application_id: str, *, customer: str | None = None) -> dict:
+        return self._reader()._progress(tenant, application_id, customer=customer)
+
+    def _progress(self, tenant: str, application_id: str, *, customer: str | None = None) -> dict:
         record = self.records.get((tenant, application_id))
         if record is None or (customer is not None and record.customer_id != customer):
             raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
@@ -578,13 +584,16 @@ class Subscriptions:
         return None if progress["legendflow"]["state"] == "acknowledged" else "website"
 
     def applications(self, tenant: str, *, view: str | None, limit: int, cursor: str | None) -> dict:
+        return self._reader()._applications(tenant, view=view, limit=limit, cursor=cursor)
+
+    def _applications(self, tenant: str, *, view: str | None, limit: int, cursor: str | None) -> dict:
         """Cases by who has to act next. Counts cover every case, not only this page."""
         rows = []
         for (owner, app_id), record in tuple(self.records.items()):
             app = self._read("M01", lambda state: state.applications.get((owner, app_id)))
             if owner != tenant or app is None:
                 continue
-            progress = self.progress(tenant, app_id)
+            progress = self._progress(tenant, app_id)
             waiting_on, work_view = progress["waiting_on"], WORK_VIEWS[progress["waiting_on"]]
             if waiting_on == "correction":
                 items = set(progress["company_decision"]["correction_items"])

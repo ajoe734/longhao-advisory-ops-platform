@@ -86,3 +86,23 @@ def test_revised_binding_replays_only_its_own_terms_after_restart(checkpoint, ha
     assert restored.replaced == live.replaced
     assert case.m01().version == version + 1
     assert not case.contracts()
+
+
+def test_running_http_reader_sees_worker_confirmation(checkpoint, harness):
+    app, _, right = _unknown_activation(harness)
+    live = harness.service("M02", "subscriptions")
+    tenant = harness.world.tenant_id
+    worker = Subscriptions(harness.world, live.runtime, live.legendflow, checkpoint_path=checkpoint)
+    path = "/subscriptions/applications"
+
+    def technical():
+        page = harness.call("contract-operator", "GET", path + "?view=technical").body
+        return {row["application_id"] for row in page["items"]}
+
+    assert app in technical()
+    live.legendflow.acknowledge(tenant, app, (right,), ("model-a",))
+    worker.sync_active()
+    assert worker.sync[tenant, app]["state"] == "acknowledged"
+    detail = harness.call("contract-operator", "GET", f"{path}/{app}").body
+    assert detail["legendflow"]["state"] == "acknowledged"
+    assert app not in technical()

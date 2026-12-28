@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from copy import copy
 from dataclasses import asdict
 from datetime import datetime
 import json
@@ -80,6 +81,17 @@ class Checkpoint:
             "SELECT revision, payload FROM subscriptions WHERE tenant=?", (self.tenant,)
         ).fetchone()
         _restore(service, self.payload, self.tenant)
+
+    def snapshot(self, service):
+        """Read one committed tenant revision without touching an in-flight writer."""
+        reader = copy(service)
+        reader._checkpoint = None
+        with closing(sqlite3.connect(self.path)) as db:
+            payload, = db.execute(
+                "SELECT payload FROM subscriptions WHERE tenant=?", (self.tenant,)
+            ).fetchone()
+        _restore(reader, payload, self.tenant)
+        return reader
 
     def save(self, service):
         payload = _encode(service)
