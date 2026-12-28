@@ -959,3 +959,29 @@ def test_pg16_mixed_batch_evaluation_preview_and_live_agree_with_no_partial_writ
     )
     assert live.status == 202 and live.data["eligible_count"] == 2
     assert sum(1 for e in open_repository(pg).snapshot().pool_entries.values() if e.entry_reason == "paid_service_lapse") == 2
+
+
+def test_contract_gap_filled_by_renewal_survives_worker_restart(pg):
+    from conftest import _envelope
+
+    customer, contract = new_customer(pg), str(uuid4())
+    end = NOW + timedelta(days=365)
+    effective = contract_effective_envelope(customer, contract, starts_at=NOW, ends_at=end)
+    renewal = _envelope(
+        event_type="contract.renewal_instruction_recorded", producer="M02", aggregate_type="contract",
+        aggregate_id=contract, aggregate_version=2, sequence_no=2,
+        payload={"contract_id": contract, "customer_id": customer, "decision": "authorized",
+                 "contract_service_ids": [str(uuid4())], "service_ends_at": wire_time(end),
+                 "recorded_at": wire_time(NOW)},
+    )
+    terminated = contract_terminated_envelope(customer, contract, terminated_at=end, sequence_no=3)
+    for event in (terminated, renewal):
+        assert start(pg).consumer.consume(event).status == "retry"
+    assert start(pg).consumer.consume(effective).status == "applied"
+    assert start(pg).consumer.consume(renewal).result_code == "renewal_instruction_observed"
+    assert start(pg).consumer.consume(terminated).status == "applied"
+    state = start(pg).repository.snapshot()
+    assert state.contracts[TENANT, contract].terminated_at == end
+    for event in (effective, renewal, terminated):
+        assert start(pg).consumer.consume(event).status == "duplicate"
+    assert start(pg).repository.snapshot() == state
