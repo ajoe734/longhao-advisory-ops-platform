@@ -177,6 +177,11 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     try {
       const [found, rows] = await Promise.all([api.getSigningPackage(value.id), api.listSigningCandidates(value.id)]);
       if (found.report_version_id !== value.id || found.version !== value.version) return "整包預覽與目前版本不符，請重載版本";
+      const ids = value.recommendation_version_ids;
+      if (!ids.length || found.decisions.length !== ids.length ||
+        ids.some(id => !found.decisions.some(decision => decision.recommendation_version_id === id && decision.messages.length))) {
+        return "建議版本不完整，請回研究頁核對發布範圍";
+      }
       return { value: found, others: rows.filter((row) => row.id !== value.id) };
     } catch { return "整包預覽暫時無法載入，請重新查詢"; }
   };
@@ -193,7 +198,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   const blocker = preview?.value.blockers[0]?.detail ?? (preview && preview.value.report_text === null ? "無法讀取報告原件" : undefined);
 
   const sign = async () => {
-    if (overLimit || !approved || !reviewed || !actorId || deadline === null) return;
+    if (blocker || !preview || overLimit || !approved || !reviewed || !actorId || deadline === null) return;
     if (Date.now() >= deadline) return drop(expired);
     const { value, etag } = reviewed;
     const current = ++attempt.current;

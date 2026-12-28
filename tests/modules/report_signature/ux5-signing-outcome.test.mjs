@@ -165,6 +165,14 @@ test("S07.1 an unreadable package cannot be confirmed", async t => {
   assert.match(document.querySelector("#sign-blocked").textContent, /與目前版本不符/);
 });
 
+test("S07.1 refuses a package with no concrete advice", async t => {
+  const server = await mount(t, { package: packaged(main, { decisions: [] }) });
+  await click(button("查詢本人簽署資格"));
+  assert.match(page(), /建議版本不完整/);
+  assert.ok(button("確認簽署").disabled);
+  assert.equal(server.posts.length, 0);
+});
+
 const second = { ...version(40, "MODEL-乙"), title: "乙決策", blocked_reason: null };
 const third = { ...version(41, "MODEL-丙"), title: "丙決策", blocked_reason: null };
 const late = { ...version(42, "MODEL-丁", { state: "in_review" }), title: "丁決策", blocked_reason: "review_incomplete" };
