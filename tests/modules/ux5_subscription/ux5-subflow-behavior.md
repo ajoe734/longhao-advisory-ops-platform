@@ -2753,3 +2753,36 @@ if code:
 assert check.first == "retry", check.first
 PY
 ```
+
+### 11.57 UC-04-A、D 同一請求鍵啟用及終止，生效歷史對帳
+
+#688 前版 `80a7441330ab311e29fb7ae030fd6a1d16050784` 的 [run 52226061048](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52226061048) 四過兩敗，已結束。PG16 job 161502830897 的 M11 test_every_commit_reads_back_identically_in_a_new_repository 預期 retry 卻得 applied。job 161502830937 另有 M10 清單、M11 缺序與重啟、商機五例。§11.55–56 在 #688 PR 本文。因 #678 直接影響 M10 收件與商機回歸，普通合併 dev `e387f25eb416adcd5584625d7ddde341617442c0` 得 `61dbcae4f3dbbef32ff7b3e3489368a3fca49230`。後續 #671 僅匹配驗收工具，未併入。
+
+|觸發或驗收|正式依據與修正|結果與限制|
+|---|---|---|
+|兩項服務付款啟用後終止，兩命令共用 shared-01|M02 service.py 的 _run_command 依 tenant、actor、operation、key 去重，database/migrations/0001_domains.sql 的 core.outbox 卻要求 tenant、producer、key 唯一。_emit 改用 m02、aggregate_type、aggregate_id、sequence_no，保留續訂及預定截止的既有專用鍵。未改已儲存事件、HTTP 鍵或命令收據。|測試版 10 筆只有 8 鍵，修正版 10 筆 10 鍵。兩筆 active、兩筆 revoked，重送原終止命令 outbox 不變。記憶庫實測，未執行 PG。|
+|128 字元合法命令鍵|原有權益後綴令事件鍵超過 v1 的 160 字元。涵蓋 _land_termination 立即及排程入口、評估、暫停、簽署及決定的 _emit 呼叫調整。|測試版 schema 拒絕，修正版啟用與終止案例全數事件通過正式 schema。未改 API、事件定義或 migration。|
+|§11.52 合法生效前終止及生效後終止|test_ux5_subflow_behavior.py 的 _assert_termination_history 以 contract-operator 查 get_contract，對 M02 outbox 核對 tenant、contract、customer、version、terminated_at。|兩服務未付款終止時 effective_at 為空且無生效事件。並行增購終止時仍保留原生效時間，與唯一生效事件相符。兩例通過。|
+|§11.52、56 消費端|沿用原探測，使用下方記憶庫環境及 CSafeLoader。兩個來源主例各 1 過，額外斷言各退出 1。|生效前終止 M11 failed / NotFoundError，重試 0。逆序 4 到 1 後三次 relay，M10、M14 對 3、1 ValidationError，2、4 持續 retry。M11 對 4 NotFoundError，僅套用 2。|
+|operational_acceptance_sha、ux_v5_acceptance_report|均缺。未鎖候選。|仍需接合 M10、M11、M14、事件 steward，重驗 PG16、Windows 繁中 1440×900 訂閱畫面、獨審、CI 與合併驗收。未啟動 VM 服務。|
+
+M11 仍須完整訂閱並驗證續訂事件，保留未知契約拒絕。可由 M02 對確切終止事件提供最小範圍的驗證結果供 M11 辨識未生效終止，須先協調授權及正式介面。config/rbac-matrix.csv 的 get_contract 不授予 M11 營運身分。Contract.for_read 可在到期時先呈現終止，不能單憑狀態當作 worker 已提交。不可用序號、請求鍵或代入營運身分放行。本輪未改消費端。
+
+Python 3.12.3、pytest 9.2.0。測試版 `798949a24fb602692e41fb3ed4f981f5fd88a84e` 僅加第一組回歸，2 敗退出 1。修正版 `76cbc9606284b0c461fb0102e38b10c419adf891` 2 過，含於 M02 87 過。訂閱 2 過，Node 22.23.5 DOM 144 過無跳過，契約 322 操作、635 schema、77 事件、587 正向及 602 負向，均退出 0。新增對帳版 `f197bd2d3b88b983ec37af534b23534fef761025` 僅補最後一組測試，2 過退出 0。TestClient 有 httpx 棄用警告，合成身分與付款，不代表外部服務驗收。
+
+```bash
+export PYTHONPATH=apps/api/src:.
+python3 -m pytest -q tests/modules/contracts_entitlements/test_renewal_instructions.py -k distinct_outbox --tb=short
+python3 -m pytest -q tests/modules/contracts_entitlements --tb=short
+export LONGHAO_DECISION_SQLITE_PATH=:memory:
+python3 -m pytest -q tests/modules/subscriptions
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+python3 scripts/validate_contracts.py
+f=tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+python3 -m pytest -q --tb=short "$f" -k 'termination or scheduled_cutoff or parallel_addon'
+# §11.54 A–D 各自執行
+python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short "$f" -k 'two_service_termination_before_payment or parallel_addon'
+git diff --check e387f25e f197bd2d
+```
+
+修正版終止及並行案例 18 過、85 未選，退出 0。§11.54 A 1 過退出 0，B 仍 23 對 22，1 敗退出 1。C 缺序 applied、未知契約拒絕，1 敗 1 過退出 1。D 自動續約一例及不續約四例失敗，5 敗 4 過退出 1。合併 #678 後，git apply --check tests/modules/contracts_entitlements/handoff/attribution-dev16.patch 退出 0，finance.patch 對本樹 finance_control/service.py 仍無法直接套用，須與 #665 協調。未將提案套入產品。
