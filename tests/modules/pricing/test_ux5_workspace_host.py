@@ -1066,6 +1066,11 @@ def test_a_reserved_send_is_only_looked_up_after_a_restart(desk):
         restarted(desk).deliver(UUID(desk.world.tenant_id))
         assert desk.provider.lookups[-1] == digest and len(journal(desk, case)) == 1
         assert desk.view(case, OPS)["quote"]["standing"]["delivery"] == "unconfirmed"
+        answered = desk.offered("answered")
+        desk.receipt(answered, "unknown")
+        assert desk.view(answered, OPS)["quote"]["standing"]["delivery"] == "unconfirmed"
+        desk.receipt(answered, "delivered")
+        assert desk.view(answered, OPS)["quote"]["standing"]["delivery"] == "confirmed"
     finally:
         desk.provider.lost = False
     restarted(desk).deliver(UUID(desk.world.tenant_id))

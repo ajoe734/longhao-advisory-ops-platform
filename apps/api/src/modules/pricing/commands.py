@@ -355,7 +355,10 @@ class QuoteCommands:
         if not quote.delivery_requested:
             return None
         entries = [item for item in journal.entries("delivery") if item["digest"] == quote.snapshot.digest]
-        return "confirmed" if any("outcome" in item for item in entries) else "unconfirmed" if entries else "queued"
+        # A receipt about this version also proves the hand-over, even if the reply to the send itself was lost.
+        if any("outcome" in item for item in entries) or any(r.outcome != "unknown" for r in quote.receipts):
+            return "confirmed"
+        return "unconfirmed" if entries else "queued"
 
     def application(self, snapshot):
         if self._progress is None:
