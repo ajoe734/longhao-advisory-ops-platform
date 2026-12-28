@@ -67,6 +67,8 @@ class PostgresActivationRepository:
                   sync["next_check_at"], sync.get("escalation_required_at"), sync.get("backfilled_at"), *answer)
         identity = (tenant, application, json.dumps(rights), json.dumps(portfolios))
         if version == 0:
+            # Concurrent reservations can collide on either the deterministic key
+            # or the unique entitlement set. Both must lose before submission.
             row = db.execute("""
                 INSERT INTO contract.subscription_activation_sync
                     (tenant_id, application_id, entitlement_ids, portfolio_refs, sync_idempotency_key,
@@ -74,7 +76,7 @@ class PostgresActivationRepository:
                      escalation_required_at, backfilled_at, receipt_ref, receipt_received_at,
                      adapter_name, receipt_payload)
                 VALUES (%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
-                ON CONFLICT (tenant_id, application_id, entitlement_ids) DO NOTHING RETURNING version
+                ON CONFLICT DO NOTHING RETURNING version
             """, (*identity, "sync-" + canonical_hash(scope), int(values[1] is not None), *values)).fetchone()
         else:
             row = db.execute("""
