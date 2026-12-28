@@ -17,6 +17,7 @@ import time
 import traceback
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -146,6 +147,7 @@ from control_plane.infra.runtime_repo import (
     runtime_state_lock,
     runtime_state_lost,
     save_runtime_state,
+    state_file_marker_path,
     upsert_dispatch_pause,
 )
 from control_plane.infra.worker_failure_detector import (
@@ -2339,6 +2341,24 @@ def _missing_card_refusal(task_map: Mapping[str, Any]) -> str:
     return "dispatch_acceptance_review_changed" if task_map else "resource_admission:board_unreadable"
 
 
+def _card_is_required(config: dict[str, Any], request: DeliveryRequest) -> bool:
+    """Whether a delivery that names a card needs that card on the board.
+
+    Only a place that has neither a board nor a supervisor's state yet can take a
+    direct call for a card nobody recorded, and then not one that claims scopes.
+    """
+    task = (request.metadata or {}).get("task")
+    if isinstance(task, Mapping) and (task.get("write_scopes") or task.get("write_scope_version")):
+        return True
+    paths = (config.get("paths") or {}) if isinstance(config, dict) else {}
+    if paths.get("status_file") and config_path(config, "status_file").exists():
+        return True
+    if not paths.get("state_file"):
+        return False
+    state_file = config_path(config, "state_file")
+    return state_file.exists() or state_file_marker_path(state_file).exists()
+
+
 def _parse_write_scope_version(task: Mapping[str, Any]) -> int | None:
     raw = task.get("write_scope_version")
     if raw is None:
@@ -2952,7 +2972,9 @@ def start_worker_for_request(
             or str(request_metadata.get("mode") or "").lower() in {"planning", "coordination"}
         )
         takes_current_scopes = _wakeup_without_scopes(request.reason, queued_task)
-        if live_task is None and not is_control_run and (queue_event_id or parent_run_id or live_map):
+        if live_task is None and not is_control_run and (
+            queue_event_id or parent_run_id or live_map or _card_is_required(config, request)
+        ):
             return False, _missing_card_refusal(live_map), None
         if legacy_wakeup:
             if live_task is None:
@@ -3015,7 +3037,7 @@ def start_worker_for_request(
             # bound request must not outlive its board entry.
             if queue_event_id or parent_run_id or task_map or request_metadata.get("dispatch_task_id"):
                 return "dispatch_acceptance_review_changed"
-            return None
+            return _missing_card_refusal(task_map) if _card_is_required(config, request) else None
         if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
             return "dispatch_role_contract_changed"
         if _write_scope_drifted(request_metadata.get("task"), task):
@@ -3269,6 +3291,10 @@ def start_worker_for_request(
                     return False, error, None
                 if not _same_dispatch_phase(request.reason, decision.reason.value):
                     return False, "dispatch_acceptance_review_changed", None
+            if not role and current_live is None and not is_control_run and (
+                queue_event_id or parent_run_id or current_map or live_map or _card_is_required(config, request)
+            ):
+                return False, _missing_card_refusal(current_map), None
             if not role and current_live is not None and _write_scope_drifted(request_metadata.get("task"), current_live):
                 return False, "dispatch_write_scope_changed", None
             if role:
@@ -6716,20 +6742,55 @@ def _resume_keeps_phase(
     return metadata.get("dispatch_merge_sha") == evidence["merge_sha"]
 
 
-def _workspace_is_as_launched(config: dict[str, Any], metadata: Mapping[str, Any]) -> bool:
-    """Whether the recorded workspace still has the branch, or the locked candidate, of the launch.
+def _launched_in_canonical_checkout(config: dict[str, Any], metadata: Mapping[str, Any]) -> bool:
+    """Whether the launch itself was given the shared checkout, whatever its path leads to now.
 
-    A worktree can be moved and another one put in its place, so the path alone
-    does not say whose work is in there. The canonical checkout is shared and was
-    never on the card's branch to begin with.
+    The launch recorded the path with every link resolved.
     """
+    launched_in = str(metadata.get("workspace_root") or "").strip()
+    return not launched_in or Path(launched_in).expanduser() == config_path(config, "status_file").parent.resolve()
+
+
+def _workspace_is_as_launched(config: dict[str, Any], metadata: Mapping[str, Any]) -> bool:
+    """Whether the recorded workspace still is a worktree with the branch, or the locked candidate, of the launch.
+
+    A worktree can be moved and another one, a link or a plain directory put in
+    its place, so the path alone does not say whose work is in there. The
+    canonical checkout is shared and was never on the card's branch to begin with.
+    """
+    if _launched_in_canonical_checkout(config, metadata):
+        return True
     workspace = delivery_workspace_root(config, dict(metadata))
     if workspace == config_path(config, "status_file").parent.resolve():
-        return True
+        return False
+    toplevel = _git_capture(workspace, ["rev-parse", "--show-toplevel"])
+    if toplevel.returncode != 0 or Path((toplevel.stdout or "").rstrip("\n")).resolve() != workspace:
+        return False  # Git would find the checkout around a plain directory and answer for that one.
     launched_on = str(metadata.get("task_branch") or "").strip()
     if not launched_on:
         return not metadata.get("dispatch_task_id")  # Only a run without a card has a workspace without either.
     return launched_on == (_current_branch(workspace) or _current_commit(workspace))
+
+
+def _workspace_is_in_use(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    run_id: str,
+    workspace: Path,
+    task_map: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Whether another attempt, of any card, may still be at work in this worktree."""
+    disk_workers, _, disk_evidence = _load_disk_leases(config, required=True)
+    return any(
+        other_id != run_id
+        and (
+            _worker_may_still_run(other)
+            or _delivery_unaccounted(other_id, other, task_map.get(_worker_task_id(other)))
+        )
+        and delivery_workspace_root(config, _launch_metadata(config, other)) == workspace
+        for records in (_dict_records(state.get("workers")), disk_workers, disk_evidence)
+        for other_id, other in records.items()
+    )
 
 
 def _resume_refusal(
@@ -6797,6 +6858,17 @@ def _resume_refusal(
         return "dispatch_candidate_changed"
     if not _resume_keeps_phase(config, request, snapshot, task, task_map):
         return "dispatch_acceptance_review_changed"
+    if not _launched_in_canonical_checkout(config, launched):
+        if role != "reviewer" and launched.get("task_branch"):
+            # The card can have moved to another branch, and left this one and its worktree to someone else.
+            now = replace(request, metadata={**(request.metadata or {}), "task": task})
+            if _execution_branch(config_path(config, "status_file").parent.resolve(), now) != launched["task_branch"]:
+                return "resume_workspace_changed"
+        try:
+            if _workspace_is_in_use(config, state, run_id, delivery_workspace_root(config, launched), task_map):
+                return "resource_admission:workspace_in_use"
+        except (OSError, ValueError):
+            return "resource_admission:runtime_state_unreadable"
     is_read_only = _request_is_read_only(request, role)
     return _same_task_delivery_conflict(
         config, state, request, queue_event_id=None, parent_run_id=run_id, is_read_only=is_read_only,

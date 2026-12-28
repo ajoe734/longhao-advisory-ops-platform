@@ -49,6 +49,7 @@ from control_plane.infra.runtime_repo import (
     runtime_state_lock,
     state_file_marker_path,
 )
+from control_plane.infra.task_board_repo import parse_single_object
 from control_plane.infra.worktree_maintenance import _pid_is_alive, active_worker_workspace_roots
 
 
@@ -1342,6 +1343,45 @@ def _refuse_missing_registered_worktree(path: Path, task_id: str) -> None:
     )
 
 
+def _check_shared_checkout_saved(repo_root: Path, task_id: str, branch: str, scopes: Sequence[str]) -> None:
+    """The canonical checkout is on the card's branch, so unsaved files under ``scopes`` are the card's work.
+
+    Everyone uses that checkout and the control plane keeps its own files there,
+    so nothing outside the scopes says anything about the card.
+    """
+    try:
+        status_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"],
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Cannot verify unsaved files of {task_id} at {repo_root}: {exc}") from exc
+    if status_proc.returncode != 0:
+        raise SystemExit(
+            f"Cannot verify unsaved files of {task_id} at {repo_root}: {os.fsdecode(status_proc.stderr).strip()}"
+        )
+    in_scope = _landing_in_scope()
+    for entry in status_proc.stdout.split(b"\0"):
+        path = os.fsdecode(entry[3:])
+        # A repository inside this one is listed as a directory, whatever it holds.
+        if path and any(
+            in_scope(path, scope) or path.endswith("/") and _directory_meets_scope(path, scope) for scope in scopes
+        ):
+            raise SystemExit(
+                f"Unsaved uncommitted changes for {task_id} in the canonical checkout {repo_root}, which is on its "
+                f"branch {branch}: {path!r}"
+            )
+
+
+def _directory_meets_scope(directory: str, scope: str) -> bool:
+    try:
+        return scopes_overlap(directory, scope)
+    except SystemExit:
+        return True  # A name that is no valid scope could still hold the files of one.
+
+
 def _guard_task_git_workspaces_and_branches(
     repo_root: Path,
     task_ids: tuple[str, str],
@@ -1368,6 +1408,13 @@ def _guard_task_git_workspaces_and_branches(
     local_branches = [line.strip() for line in br_proc.stdout.splitlines() if line.strip()]
 
     repo_resolved = repo_root.resolve()
+    both_scopes = [
+        scope
+        for tid in dict.fromkeys(task_ids)
+        for scope in validate_write_scopes_list(
+            tasks_by_id[tid].get("write_scopes") or [], allow_empty=True, context=f"{tid}.write_scopes"
+        )
+    ]
     for tid in dict.fromkeys(task_ids):
         task = tasks_by_id[tid]
         explicit_branches: set[str] = set()
@@ -1383,9 +1430,11 @@ def _guard_task_git_workspaces_and_branches(
                 continue
             wt_path = Path(wt_raw).expanduser()
             wt_resolved = wt_path.resolve()
-            if wt_resolved == repo_resolved:
-                continue
             wt_branch = wt.get("branch", "")
+            if wt_resolved == repo_resolved:
+                if _task_branch_matches(wt_branch, tid, explicit_branches):
+                    _check_shared_checkout_saved(repo_root, tid, wt_branch, both_scopes)
+                continue
             name_matches = bool(wt_name_re.fullmatch(wt_path.name.lower()))
             if not (_task_branch_matches(wt_branch, tid, explicit_branches) or name_matches):
                 continue
@@ -1583,8 +1632,12 @@ def guard_run_lease(
     *,
     status_file: Path,
     environ: Mapping[str, str] | None = None,
-) -> None:
+) -> bool:
     """Refuse a run without a lease, on another card than its lease is for, or on scopes that moved since.
+
+    Returns whether this command may only record that its run is over: the scopes
+    moved, so the run has no say about the card any more, but its delivery still
+    has to be settled.
 
     A run that has ended has no lease; its scopes may belong to someone else by
     now. Receipts and worker history are bounded, so finding no trace of a run
@@ -1602,7 +1655,7 @@ def guard_run_lease(
         and env.get("AI_NAME") == "Supervisor"
         and env.get("AI_STATUS_PRODUCER") == "worker_result_recovery"
     ):
-        return
+        return False
     lease_id = str(env.get("ORCH_DISPATCH_LEASE_ID") or "").strip()
     tasks_by_id = {
         str(task.get("id") or "").strip(): task
@@ -1619,7 +1672,7 @@ def guard_run_lease(
     )
     state_file = _resolve_runtime_guard_paths(status_file, env)[0]
     if not state_file.exists() and not state_file_marker_path(state_file).exists():
-        return  # A board without a supervisor has no leases to protect.
+        return False  # A board without a supervisor has no leases to protect.
     try:
         runtime_state = read_state_document(state_file)
         if runtime_state is None:
@@ -1640,21 +1693,45 @@ def guard_run_lease(
         )
     leased_ids = _extract_worker_task_ids(lease)[1]
     if _lease_is_for_coordination(lease) or not leased_ids:
-        return
+        return False
     task_id = str(args[0]).strip() if args else ""
     if task_id not in leased_ids:
         raise SystemExit(
             f"Run {run_id} was dispatched for {', '.join(sorted(leased_ids))} and cannot mutate a different task"
         )
-    # Recording that the delivery is over takes no scope and is the only way to settle it.
-    is_closing = command == "progress" and str(env.get(DELIVERY_FINAL_ENV) or "").strip() == "1"
     card = tasks_by_id.get(task_id)
-    if card is not None and not is_closing and not _lease_scopes_are_current(lease, card):
+    if card is None or _lease_scopes_are_current(lease, card):
+        return False
+    if command != "progress" or str(env.get(DELIVERY_FINAL_ENV) or "").strip() != "1":
         raise SystemExit(
             f"Run {run_id} was dispatched before the write_scopes of {task_id} changed and may not work on it any "
             f"more. Wait for a new dispatch; to report this one as over, set {DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} "
             f"for ai-status.sh progress {task_id} <reason>"
         )
+    return True
+
+
+def close_superseded_run(
+    state: Mapping[str, Any], args: Sequence[str], *, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Check the closing ``progress`` of a run whose scopes moved; returns its log entry and leaves the card alone.
+
+    An ordinary ``progress`` would put the card back to work, drop its candidate
+    and answer its handoffs. The receipt is all this run may still leave.
+    """
+    env = os.environ if environ is None else environ
+    if len(args) < 2:
+        raise SystemExit("Usage: progress <task-id> <message>")
+    task_id, message = str(args[0]).strip(), args[1]
+    validate_next_text(message)
+    actor = str(env.get("AI_NAME") or "").strip()
+    owner = next((task.get("owner") for task in _iter_validated_tasks(state) if task.get("id") == task_id), None)
+    if not actor or owner != actor:
+        raise SystemExit(f"Only the owner ({owner}) can close a run of {task_id}")
+    return {
+        "ts": _iso_now(), "agent": actor, "type": "delivery_closed", "task_id": task_id, "message": message,
+        "worker_run_id": str(env.get("ORCH_RUN_ID") or "").strip(),
+    }
 
 
 def _check_worker_evidence_entry(
@@ -2049,15 +2126,11 @@ def _guard_runtime_and_approvals(
             f"Cannot verify pending approvals before write_scope transfer: approval queue file is missing at {approval_file}"
         )
     try:
-        approval_state = json.loads(approval_file.read_text(encoding="utf-8"))
+        approval_state = parse_single_object(approval_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise SystemExit(
             f"Cannot verify pending approvals before write_scope transfer: {exc}"
         ) from exc
-    if not isinstance(approval_state, dict):
-        raise SystemExit(
-            "Cannot verify pending approvals before write_scope transfer: expected JSON object"
-        )
     raw_pending = approval_state.get("pending")
     if not isinstance(raw_pending, list):
         raise SystemExit(
@@ -2117,15 +2190,11 @@ def _guard_runtime_and_approvals(
         if not stripped:
             continue
         try:
-            event = json.loads(stripped)
+            event = parse_single_object(stripped)
         except ValueError as exc:
             raise SystemExit(
-                f"Cannot verify event queue before write_scope transfer: malformed JSON at line {line_no}"
+                f"Cannot verify event queue before write_scope transfer: malformed JSON at line {line_no}: {exc}"
             ) from exc
-        if not isinstance(event, dict):
-            raise SystemExit(
-                f"Cannot verify event queue before write_scope transfer: expected object at line {line_no}"
-            )
         primary_etid, ev_task_ids = _extract_event_task_ids(event)
         event_id = str(event.get("event_id") or "").strip()
         record = queue_events.get(event_id) if event_id else None
@@ -2389,7 +2458,11 @@ def _guard_board_handoffs_and_deliverables(
             if not isinstance(handoff, dict):
                 raise SystemExit("Cannot verify board handoffs: malformed handoff entry")
             htid = _task_id_text(handoff.get("task_id"), "a board handoff")
-            if htid in id_set and str(handoff.get("status") or "").strip().lower() != "done":
+            if str(handoff.get("status") or "").strip().lower() == "done":
+                continue
+            if not htid:
+                raise SystemExit("Cannot verify board handoffs: a pending handoff does not name its card")
+            if htid in id_set:
                 raise SystemExit(
                     f"Cannot transfer write_scope: {htid} has a pending board handoff"
                 )
@@ -2521,11 +2594,9 @@ def _parse_transfer_payload(args: list[str], env: Mapping[str, str]) -> dict[str
             f"[payload-json] (or set {TRANSFER_PAYLOAD_ENV})"
         )
     try:
-        payload = json.loads(raw)
+        payload = parse_single_object(raw)
     except ValueError as exc:
         raise SystemExit(f"Invalid transfer payload JSON: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise SystemExit("Transfer payload must decode to a JSON object")
     extra_keys = sorted(set(payload.keys()) - ALLOWED_PAYLOAD_KEYS)
     if extra_keys:
         raise SystemExit(f"Unknown field(s) in transfer payload: {', '.join(extra_keys)}")
@@ -2979,10 +3050,8 @@ def transfer_committed_on_disk(status_file: Path, transfer_id: str) -> bool | No
     if not status_file.exists():
         return False
     try:
-        data = json.loads(status_file.read_text(encoding="utf-8"))
+        data = parse_single_object(status_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
         return None
     tasks = data.get("tasks")
     if not isinstance(tasks, list):

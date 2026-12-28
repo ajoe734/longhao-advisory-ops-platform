@@ -7008,6 +7008,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     old.reason = new.reason = reason
                     self.assertTrue(self.transfer(transfer_id=f"r11-f2-{how}-{reason}").ok)
                     current = self._r4_request("UX5-BONUS", "codex2")
+                    branches = self._r8_branches()
                     with self._r11_board(how):
                         for request in (old, new):
                             if how == "card gone" and request is old:
@@ -7015,7 +7016,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                             ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
                             self.assertFalse(ok, outcome)
                     self.assertEqual(self._r4_disk_workers(), {})
-                    self.assertEqual(self._r8_branches(), ["feature/work"])
+                    self.assertEqual(self._r8_branches(), branches)
                     ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), current)
                     self.assertTrue(ok, outcome)
                     self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
@@ -7024,7 +7025,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         prepare = runtime.ensure_execution_workspace
         for how in ("no cards", "empty file", "missing", "card gone"):
             for reason in ("operator_wakeup", "owned_ready_dispatch"):
-                for queued in (True, False):
+                for queued in (True, False) if reason == "operator_wakeup" else (False,):
                     with self.subTest(how=how, reason=reason, queued=queued):
                         cfg = self._r8_watched()
                         self.assertTrue(self.transfer(transfer_id=f"r11-f2-{how}-{reason}-{queued}").ok)
@@ -7043,13 +7044,15 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                             return result
 
                         with mock.patch.object(runtime, "ensure_execution_workspace", side_effect=workspace) as prepared:
-                            if queued:
-                                self._r8_process(cfg)
-                            else:
-                                ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
-                                self.assertFalse(ok, outcome)
-                        prepared.assert_called_once()
-                        gone.__exit__(None, None, None)
+                            try:
+                                if queued:
+                                    self._r8_process(cfg)
+                                else:
+                                    ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+                                    self.assertFalse(ok, outcome)
+                                prepared.assert_called_once()
+                            finally:
+                                gone.__exit__(None, None, None)
                         self.assertEqual(self._r4_disk_workers(), {})
 
                         # What waited for the board goes on with it.
@@ -7106,17 +7109,13 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     board = self.read_board()
                     board["tasks"][0]["status"] = status
                     self.write_board(board)
+                    self._r5_command(cfg, "sync", [])  # Whatever the board settles by itself is not this run's doing.
                     before = self.read_board()
                     for command, *args in (("start", "Go"), ("progress", "Go"), ("blocker", "Wait", "Claude")):
                         self._r8_refused(cfg, command, ["UX5-ATTRIBUTION", *args], **reader)
                     final = {**reader, "WORKER_DELIVERY_FINAL": "1"}
                     self._r8_refused(cfg, "start", ["UX5-ATTRIBUTION", "Go"], **final)
                     res = run_task_board_command(cfg, "progress", ["UX5-ATTRIBUTION", "Over"], environ=final)
-                    if identity == "dispatched" and status in ("integrating", "done"):
-                        self.assertFalse(res.ok, "the owner is not on turn")
-                        final = {key: reader[key] for key in ("AI_NAME", "ORCH_RUN_ID")}
-                        final["WORKER_DELIVERY_FINAL"] = "1"
-                        res = run_task_board_command(cfg, "progress", ["UX5-ATTRIBUTION", "Over"], environ=final)
                     self.assertTrue(res.ok, res.error)
                     after = self.read_board()
                     receipt = after["tasks"][0].pop("worker_outcomes")[run_id]

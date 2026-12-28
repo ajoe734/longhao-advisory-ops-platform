@@ -12,7 +12,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping
 
-from control_plane.infra.task_board_repo import task_board_transaction
+from control_plane.infra.task_board_repo import TaskBoardUnreadable, read_task_board, task_board_transaction
 from control_plane.domain.dispatch_policy import current_approval_id
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.usecases.write_scope_transfer import (
@@ -22,6 +22,7 @@ from control_plane.usecases.write_scope_transfer import (
     TRANSFER_WRITE_SCOPE_COMMAND,
     append_transfer_audit_log,
     clear_pending_transfer_audit_sidecar,
+    close_superseded_run,
     execute_write_scope_transfer,
     guard_run_lease,
     guard_task_board_post_mutation,
@@ -86,12 +87,18 @@ class TaskBoardCommandExecutor:
             raise SystemExit(f"Unknown command: {command}")
 
         with task_board_transaction(self.runtime.status_file):
+            try:
+                # The loader below takes the last of two equal keys. Which one is current cannot
+                # be told, and saving, or settling an audit by it, would make the choice final.
+                read_task_board(self.runtime.status_file)
+            except TaskBoardUnreadable as exc:
+                raise SystemExit(str(exc)) from exc
             state = self.runtime.load_state()
             if (self.runtime.status_file.resolve().parent / PENDING_AUDIT_SIDECAR_NAME).exists():
                 reconcile_pending_transfer_audits(self.runtime.status_file, state)
             state_before = deepcopy(state)
             self._guard_worker_command(state, command, args)
-            guard_run_lease(state, command, args, status_file=self.runtime.status_file)
+            only_closes_run = guard_run_lease(state, command, args, status_file=self.runtime.status_file)
             guard_task_board_pre_mutation(
                 state,
                 command,
@@ -116,13 +123,18 @@ class TaskBoardCommandExecutor:
                 if orig_append_log is not None:
                     handler_globals["append_log"] = buffered_logs.append
                 try:
-                    result = handler(state, args)
+                    if only_closes_run:
+                        result = None
+                        buffered_logs.append(close_superseded_run(state, args))
+                    else:
+                        result = handler(state, args)
                     guard_task_board_post_mutation(state_before, state, command, args)
                 finally:
                     if orig_append_log is not None:
                         handler_globals["append_log"] = orig_append_log
-                for entry in buffered_logs:
-                    orig_append_log(entry)
+                if orig_append_log is not None:
+                    for entry in buffered_logs:
+                        orig_append_log(entry)
             self._record_worker_outcome(state, command, args, status_file=self.runtime.status_file)
             if transfer_log_entry is not None:
                 self._commit_transfer(state_before, state, transfer_log_entry)
