@@ -304,10 +304,39 @@ test("an unchanged confirmed No Match explains the disabled action on both surfa
   assert.equal(ui.posts().length, 0);
 });
 
+const originalRun = (evaluation_version, state) => ({
+  evaluation_version, state, rule_version: view.rule_version, evaluated_at: view.evaluated_at,
+});
+
+test("an ongoing outage cannot be retried as a withdrawn No Match from an earlier evaluation", async t => {
+  let current = { ...view, reason: "source_unavailable", candidates: [],
+    history: [originalRun(4, "needs_review"), originalRun(3, "no_match")] };
+  const ui = await mount(t, ({ url, method }) => method === "POST" ? receipt({ ...noMatch, version: 12 })
+    : Response.json(url.endsWith("/clarification") ? record : current));
+  const check = root => {
+    const action = button(root, "重新評估");
+    assert.ok(action.disabled);
+    assert.match(root.querySelector("#" + action.getAttribute("aria-describedby")).textContent, /來源恢復後.*重新整理/);
+    action.click();
+  };
+  check(ui.panel());
+  check(await ui.open());
+  button(ui.dialog(), "關閉").click();
+  await until(() => !ui.dialog());
+  assert.equal(ui.posts().length, 0);
+  current = { ...current, stale: true, reason: "evaluation_stale" };
+  button(ui.panel(), "重新整理").click();
+  await until(() => ui.panel().textContent.includes("結果已過期"));
+  button(ui.panel(), "重新評估").click();
+  await until(() => ui.panel().textContent.includes("目前無可提供的合適組合"));
+  assert.equal(ui.posts().length, 1);
+  assert.deepEqual(JSON.parse(ui.posts()[0].body), { action: "evaluate" });
+});
+
 for (const [trigger, change] of [
   ["first evaluation", { evaluation_version: null, evaluated_at: null, reason: "evaluation_pending", candidates: [] }],
   ["new inputs", { stale: true, reason: "evaluation_stale" }],
-  ["withdrawn evidence", { reason: "source_unavailable", stale: false, candidates: [] }],
+  ["withdrawn evidence", { reason: "source_unavailable", stale: false, candidates: [], history: [originalRun(4, "no_match")] }],
 ]) {
   test(trigger + " enables a single evaluation until new facts arrive", async t => {
     const ui = await mount(t, ({ url, method }) => method === "POST" ? receipt({ ...noMatch, version: 12 })

@@ -287,7 +287,11 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   const eligible = view && !view.stale && requestedRun === null && view.state === "eligible" && view.reason === "eligible_listings"
     ? view.candidates.filter(row => row.sale_status === "available" && supportsEligibility(view, row)) : [];
   const needsReview = !!view && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
-  const canReevaluate = view && (view.stale || view.evaluation_version === null || view.reason === "source_unavailable");
+  // Only a withdrawn No Match can be renewed with unchanged inputs. An
+  // unavailable catalogue also yields source_unavailable, but its run was needs_review.
+  const withdrawnNoMatch = view?.reason === "source_unavailable" && view.history.some(run =>
+    run.evaluation_version === view.evaluation_version && run.state === "no_match");
+  const canReevaluate = view && (view.stale || view.evaluation_version === null || withdrawnNoMatch);
   const allowed = {
     evaluate: editable && canReevaluate,
     // The customer can dispute a No Match too. The clarification itself changes no conclusion.
@@ -505,7 +509,9 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
             aria-describedby={editable && !canReevaluate ? "matching-evaluate-reason" : undefined}
             onClick={() => void command("evaluate")}>重新評估</button>
           {editable && !canReevaluate && <small id="matching-evaluate-reason">
-            尚無新資料、新規則或核定重評事件，暫不需重新評估。
+            {view.reason === "source_unavailable"
+              ? "來源仍無法取得，請在來源恢復後按「重新整理」確認最新資料。"
+              : "尚無新資料、新規則或核定重評事件，暫不需重新評估。"}
           </small>}
           <button type="button" className="worklist-reload" disabled={!allowed.request_clarification}
             onClick={() => void command("request_clarification")}>請求釐清</button>

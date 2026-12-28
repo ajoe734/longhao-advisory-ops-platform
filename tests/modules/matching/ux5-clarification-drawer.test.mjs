@@ -32,7 +32,10 @@ const view = {
     risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],
 };
 // A withdrawn result permits recovery from the drawer even though it is not stale.
-const withdrawn = { ...view, reason: "source_unavailable", candidates: [] };
+const withdrawnRun = evaluation_version => ({
+  evaluation_version, state: "no_match", rule_version: view.rule_version, evaluated_at: view.evaluated_at,
+});
+const withdrawn = { ...view, reason: "source_unavailable", candidates: [], history: [withdrawnRun(4)] };
 
 // The drawer also reads its own clarification record. These cases cover the evaluation,
 // so answer with an empty record of the same version and leave that read out of the request list.
@@ -310,7 +313,7 @@ test("412 comparison survives opening the drawer and never enables a fresh inten
   let current = view;
   const ui = await mount(t, ({ method }) => {
     if (method === "GET") return Response.json(current);
-    current = { ...withdrawn, version: 13, evaluation_version: 5, clarification_requested: true };
+    current = { ...withdrawn, version: 13, evaluation_version: 5, history: [withdrawnRun(5)], clarification_requested: true };
     return new Response(null, { status: 412 });
   });
   button(await ui.open(), "請求釐清").click();
