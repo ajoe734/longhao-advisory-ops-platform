@@ -1,5 +1,7 @@
 # UX5-PRICING-DEV-15　UC-13 五條子流程逐案行為驗證
 
+> DEV-20 的宿主、畫面串接與逐步差異表見 [host-handoff.md](../../../project/ux-v5-evidence/UX5-PRICING/host-handoff.md)。
+
 > DEV-18 的最新逐項結果及實跑版本見本文末節。以下保留歷史基線。
 > **後續更新**：
 > - **DEV-16（`b6e802fe55aaae57e93d9c9aae2c5d161d998947`）** 已修復 **G2**（5 例），詳見 [ux5-recorded-gap-fix.md](ux5-recorded-gap-fix.md)。
