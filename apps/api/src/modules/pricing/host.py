@@ -125,7 +125,8 @@ class ApplicationReader(Protocol):
     def records(self, tenant_id: str, application_id: str) -> tuple[dict, dict]:
         """The application in M01, with its application_version, and the selection M02 priced.
 
-        Both hold customer_id, package_version_id, preceding_contract_id and the complete service_selections.
+        Both give the stored tenant_id, application_id, customer_id, package_version_id,
+        preceding_contract_id and complete service_selections. Never echo a lookup key as proof.
         """
         ...
 
@@ -198,7 +199,7 @@ class WorldCases:
 
         def opportunity(state):
             row = state.opportunities.get((tenant_id, opportunity_id))
-            if row is None:
+            if row is None or (row.tenant_id, row.id) != (tenant_id, opportunity_id):
                 return None
             if row.status not in OPPORTUNITY_OPEN_STATES:
                 return row, "opportunity_terminal"
@@ -265,17 +266,19 @@ class WorldApplications:
         return self._world.service("M02", "subscriptions").progress(tenant_id, application_id, customer=customer)
 
     def records(self, tenant_id, application_id):
-        def terms(row, lines):
-            return {**{name: getattr(row, name) for name in ("customer_id", "package_version_id",
+        def terms(row, stored_id, lines):
+            return {"application_id": stored_id,
+                    **{name: getattr(row, name) for name in ("tenant_id", "customer_id", "package_version_id",
                                                              "preceding_contract_id")},
                     "service_selections": deepcopy(list(lines))}
 
         def applied(state):
             row = state.applications[tenant_id, application_id]
-            return {**terms(row, row.service_selections), "application_version": row.version}
+            return {**terms(row, row.id, row.service_selections), "application_version": row.version}
 
         selected = self._world.service("M02", "subscriptions").records[tenant_id, application_id]
-        return self._world.modules["M01"].repository.read(applied), terms(selected, selected.selections)
+        return self._world.modules["M01"].repository.read(applied), terms(
+            selected, selected.application_id, selected.selections)
 
 
 def _find(cases: CaseReader, tenant_id: str, opportunity_id: str) -> PricingCase | None:

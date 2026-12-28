@@ -369,14 +369,18 @@ def test_subscription_progress_binds_application_to_identity_and_digest():
 
     snapshot = SimpleNamespace(tenant_id="t", customer_id="c", opportunity_id="o", quote_id="q", digest="v1")
     bindings = {("t", "c", "o", "q", "v1"): "app"}
-    terms = {"customer_id": "c", "package_version_id": "p", "preceding_contract_id": "k", "service_selections": ["line"]}
+    line = {"service_code": "a", "quantity": 1}
+    terms = {"tenant_id": "t", "application_id": "app", "customer_id": "c", "package_version_id": "p",
+             "preceding_contract_id": "k", "service_selections": [line]}
     held = {"applied": {**terms, "application_version": 1}, "selected": terms}
     lookup = subscription_progress(lambda *args: bindings.get(args), SimpleNamespace(
         progress=progress, records=lambda tenant, application: (held["applied"], held["selected"])))
     assert lookup(snapshot)["application_id"] == "app"
-    assert lookup(snapshot)["service_selections"] == ["line"]
+    assert lookup(snapshot)["service_selections"] == [line]
     # M01 and M02 must hold the same application, in the version the progress was read from.
-    for side, change in (("applied", {"service_selections": ["line", "line"]}), ("selected", {"service_selections": []}),
+    for side, change in (("applied", {"service_selections": [line, line]}), ("selected", {"service_selections": []}),
+                         ("applied", {"tenant_id": "other"}), ("selected", {"application_id": "other"}),
+                         ("applied", {"application_version": True}),
                          ("applied", {"customer_id": "other"}), ("selected", {"customer_id": "other"}),
                          ("applied", {"application_version": 2}), ("applied", {"package_version_id": "q"}),
                          ("selected", {"preceding_contract_id": "other"})):

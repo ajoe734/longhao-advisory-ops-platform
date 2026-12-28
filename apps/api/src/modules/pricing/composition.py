@@ -20,7 +20,8 @@ from .repository import QuoteRepository
 
 
 _COMPOSITION_LOCK = Lock()
-_APPLIED = ("customer_id", "package_version_id", "preceding_contract_id", "service_selections")
+_APPLIED = ("tenant_id", "application_id", "customer_id", "package_version_id", "preceding_contract_id",
+            "service_selections")
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,11 +112,18 @@ def subscription_progress(resolve_application, applications):
         if application_id is None:
             return None
         applied, selected = applications.records(snapshot.tenant_id, application_id)
-        reply = applications.progress(snapshot.tenant_id, application_id, customer=snapshot.customer_id)
         terms = {name: applied[name] for name in _APPLIED}
-        if (not isinstance(reply, dict) or reply.get("application_id") != application_id
+        if ((terms["tenant_id"], terms["application_id"], terms["customer_id"])
+                != (snapshot.tenant_id, application_id, snapshot.customer_id)
                 or terms != {name: selected[name] for name in _APPLIED}
-                or applied["customer_id"] != snapshot.customer_id
+                or type(applied["application_version"]) is not int or applied["application_version"] < 1
+                # Python considers True and 1 equal. Check the stored types on both sides.
+                or any(type(line["quantity"]) is not int for row in (applied, selected)
+                       for line in row["service_selections"])):
+            raise PlatformError(409, "QUOTE_APPLICATION_MISMATCH")
+        reply = applications.progress(snapshot.tenant_id, application_id, customer=snapshot.customer_id)
+        if (not isinstance(reply, dict) or reply.get("application_id") != application_id
+                or type(reply.get("application_version")) is not int
                 or any(reply[name] != applied[name] for name in ("application_version", "package_version_id",
                                                                  "preceding_contract_id"))
                 # The progress, both records and the binding must still be about one version of one application.

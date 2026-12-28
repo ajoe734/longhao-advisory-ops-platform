@@ -1348,7 +1348,8 @@ def test_a_formal_platform_reports_an_unread_application_as_unknown(tmp_path):
         "customer_signature": {"state": "pending"}, "company_acceptance": "pending", "payment": {"state": "pending"},
         "checks": {"kyc": "pending", "suitability": "pending", "business_clearance": "pending"},
         "contract_state": None, "contract_id": None}
-    held = {"customer_id": customer, "package_version_id": "package-4", "preceding_contract_id": contract,
+    held = {"tenant_id": company.tenant, "application_id": application,
+            "customer_id": customer, "package_version_id": "package-4", "preceding_contract_id": contract,
             "service_selections": [{"service_code": service, "offer_version": "offer-formal", "billing_interval": "year",
                                     "tax_mapping_version": "tax-3", "quantity": 1,
                                     "quoted_price": {"amount": "36000.00", "currency": "TWD"}}]}
