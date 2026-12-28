@@ -2921,3 +2921,23 @@ run_cases qa/test_ux_v5_subscriptions.py -k activation # C
 run_cases tests/modules/ux5_subscription -k uc04_c # D
 run_cases tests/diagnostics/test_ux5_subscription_persistence.py # E
 ```
+
+### 11.63 UC-04-C · 恢復開通的稽核與同鍵異內容
+
+#688 共同基底 64e71ab37992415c4fefa7ef52a0a13a6b97f50a，dev 04403c090d633c0a865cdd1f23fa7d3928461351。沿用 §11.51 差異表與 §11.58 的 export、run_cases。以下 SHA 均為本分支檢查點，未鎖候選。
+
+|觸發或驗收|依據與修改位置|重現 → 修正|限制|
+|---|---|---|---|
+|S04.1 依公開稽核名稱查不到恢復紀錄|api/openapi.yaml 的 x-audit-action、contracts_entitlements/service.py 的 _audit 會加 m02 前綴。apps/api/src/modules/subscriptions/service.py 的 _audit_retry 改用 retry_subscription_activation，B、C、D 改核對發布名稱|acfc2f0ccf78a0861eb60649973c4b21e1221cdd 僅替換 tests/modules/subscriptions/test_restart.py 的稽核名稱，A 看見 0 筆，1 敗退出 1。4e500b5f6475fa7d34330bcda3bea1ee353f1a31 看見 1 筆，1 過退出 0|保留歷史稽核原名。未更改 OpenAPI、RBAC、事件或畫面|
+|同鍵改原因、移除或改變事件|OpenAPI IdempotencyKey、docs/09-api-events.md 第 70 行要求異內容 409。subscriptions/http.py 傳入原因與可選事件。service.py 的 retry_activation 在權限檢查後比對 activation_retry_digest，送出前保存摘要，補登亦保存。checkpoint.py v2 讀 v1 保留原事件，缺摘要拒絕重播|ed04715887ef3b68f3708eb46a701e313056d402 的 F 改原因仍回 202，SQLite 重啟後也未拒絕，2 敗退出 1。1efd91ddfe38a40a11b0351a2f202ff8da6a63ae 的 F 2 過退出 0。同內容可重播，異內容 409，未增加外送與稽核|合成網站與 SQLite。v1 升級後無摘要須查原結果，舊版程式不能讀 v2。未驗外部網站|
+|重啟與 PG|f2596a32364bdaa9b6e617daa6b298523f3715e7 的 B 加 v1 升級。database/proposals/ux-v5/subscriptions/ 的 subscription-persistence.sql 僅更新欄位註解，subscription-persistence-contract.md §2.3 修正舊提案只看申辦的說明。E 使用正式摘要函式|B 6、C 12、D 12、E 24，共 54 過，均退出 0，無跳過。C、D 分別篩除 9、91 例，B–D 各一則 TestClient 棄用警告|E 為隔離 PG 提案驗證，未部署 migration。正式 repository、最小權限、稽核與保留跨庫原子性待整合|
+|跨卡與 operational_acceptance_sha、ux_v5_acceptance_report|[acfc2f0c 快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52301780411/job/161750200719)|M10 訂閱數、G14 退款預覽 409、M11 記憶庫及 PG 缺序四敗，後四工作跳過|§11.59 七提案接合與退款 shallow patch 未解。兩驗收均缺，待同版快檢、獨審、完整 CI、Windows 1440×900 繁中與合併驗收|
+
+```bash
+run_cases tests/modules/subscriptions/test_restart.py -k requires_operator # A
+run_cases tests/modules/subscriptions # B
+run_cases qa/test_ux_v5_subscriptions.py -k activation # C
+run_cases tests/modules/ux5_subscription -k uc04_c # D
+run_cases tests/diagnostics/test_ux5_subscription_persistence.py # E
+run_cases tests/modules/subscriptions/test_restart.py qa/test_ux_v5_subscriptions.py -k 'lost_activation or bound_to_the_event' # F
+```

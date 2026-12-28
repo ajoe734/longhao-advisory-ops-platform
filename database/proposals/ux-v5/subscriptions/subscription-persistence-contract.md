@@ -132,9 +132,9 @@
 
 ### 2.3 人員恢復開通（`retry_activation`）
 
-`request_sha256` 為 `{"application_id": "<uuid>"}` 緊湊 JSON 的 SHA-256。與現行程式相同，原因碼不在摘要內：同鍵、同申辦、不同原因仍是重播。
+依 OpenAPI 的 IdempotencyKey 規則，`activation_retry_digest` 將路徑的 `application_id`、命令的 `reason_code` 與 `event_ref`（省略時用 JSON null）組成物件。依鍵名排序、緊湊 JSON、UTF-8、不轉義非 ASCII 字元計算 SHA-256，將小寫十六進位結果存入 `request_sha256`。追蹤用的 correlation ID 不參與摘要。
 
-1. 先以 `(tenant_id, actor_id, idempotency_key)` 查 `contract.subscription_activation_retry`。同一申辦回 `replayed = true`；不同申辦回 `409 idempotency_conflict`。
+1. 先核對員工與契約作業員權限，再以 `(tenant_id, actor_id, idempotency_key)` 查 `contract.subscription_activation_retry`。摘要相同才回 `replayed = true`。摘要不同或舊紀錄無法核對時回 `409 idempotency_conflict`，保留原紀錄，禁止再次送出。合成 SQLite v2 可讀 v1，舊保留紀錄沒有原命令摘要，須查詢原開通結果。寫入 v2 後，舊讀取端不支援此格式。
 2. 契約或權益失效回 `activation_not_recoverable`。依當期完整權益集合核對，沒有同步列回 `activation_not_submitted`，相符回執已確認回 `activation_already_confirmed`。
 3. 在交易外呼叫 `lookup()` 與 `not_executed_ref()`。來源失敗回 `503`，不寫任何資料。
    - 沒有回執也沒有證據：回 `409 activation_result_unknown`。只更新 `last_checked_at` 與 `lookup_count` 並先 commit，不留收據或重送列，原鍵之後仍可使用。
@@ -146,7 +146,7 @@
    - 同鍵並行：收據唯一鍵只讓一筆成立。不同鍵並行：`UNIQUE (tenant_id, application_id, not_executed_ref)` 讓同一份證據只能重送一次。落敗者收到 `23505`，**不得**呼叫 `submit()`，應另開交易從步驟 1 重讀。
    - `resent` 列若沒有在同一交易把 `next_check_at` 排到 `retried_at` 之後，`COMMIT` 時由延遲觸發器拒絕。否則下一輪查詢會以舊請求的到期時間誤升級。
 5. **重送保留後、送出前中斷**：與首次送出相同，重送列已成立但外部可能沒收到。原證據已用過，須取得來源新的未執行證據才能再送。
-6. **比現行程式嚴格之處**：現行合成來源可重複提出相同字串的證據；資料庫要求每次未執行的證據編號不同。正式來源是否提供逐次唯一的編號，待外部契約確認（TBD）；未確認前不得以固定字串代替。
+6. 合成服務及資料庫都要求同一申辦每次未執行的證據編號不同。正式來源是否提供逐次唯一的編號，待外部契約確認（TBD）；未確認前不得以固定字串代替。
 
 ### 2.4 租戶隔離與最小權限
 
