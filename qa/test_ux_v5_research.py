@@ -1304,14 +1304,14 @@ def test_repair_return_retry_and_sign_order(desk, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(desk.world, "register_asset", outage)
-        assert send().status_code in (500, 503)
+        assert send().status_code == 503
     assert send().status_code == 201
     assert len(send().json()["open_issues"]) == 1
     assert desk.sign(version).status_code == 409
     assert desk.count() == (0, 0, 0)
 
 
-@pytest.mark.parametrize("failure", ["lineage", "timeout"])
+@pytest.mark.parametrize("failure", ["lineage", "timeout", "lost_reply"])
 def test_repair_scope_retry(desk, monkeypatch, failure):
     path, *_ = make_case(desk.client, desk.world)
     before = workspace(desk.client, path)
@@ -1323,19 +1323,40 @@ def test_repair_scope_retry(desk, monkeypatch, failure):
                           supersedes_recommendation_version_id=str(uuid4())).status_code == 422
     else:
         service = desk.world.service("M08", "service")
+        create = service.create_recommendation_version
+
+        def interrupted(*args, **kwargs):
+            if failure == "lost_reply":
+                create(*args, **kwargs)
+            raise TimeoutError()
+
         with monkeypatch.context() as patch:
-            patch.setattr(service, "create_recommendation_version", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError()))
+            patch.setattr(service, "create_recommendation_version", interrupted)
             patch.setattr(desk, "client", TestClient(desk.client.app, raise_server_exceptions=False))
             failed = desk.scope(path, draft, checked, "合成對客建議進場")
-            assert failed.status_code in (500, 503)
+            assert failed.status_code == 503
     assert len(workspace(desk.client, path).json()["versions"]) == 1
-    if failure == "timeout":
+    if failure != "lineage":
         request = failed.request
         scoped = desk.client.post(request.url, headers=request.headers, content=request.content)
     else:
         scoped = desk.scope(path, draft, checked, "合成對客建議進場")
     assert scoped.status_code == 201, scoped.text
-    desk.approve(path, scoped.json()["versions"][0])
+    approved = desk.approve(path, scoped.json()["versions"][0]).json()["versions"][0]
+    repo = desk.world.modules["M08"].repository
+    intact = repo.snapshot()
+    assert len(intact.versions) == 1
+    if failure == "lineage":
+        broken = repo.snapshot()
+        next(iter(broken.versions.values())).supporting_report_version_ids.clear()
+        repo.replace_for_test(broken)
+        assert not workspace(desk.client, path).json()["signing"]["can_freeze"]
+        blocked = desk.post(f"/report-versions/{approved['id']}/freeze", {
+            "report_content_sha256": approved["report_content_sha256"], "bundle_manifest_sha256": approved["bundle_manifest_sha256"],
+            "required_review_ids": [row["id"] for row in approved["reviews"]], "canonicalization": "RFC8785",
+        }, actor="analyst", etag=f'"{approved["version"]}"')
+        assert blocked.status_code == 409 and blocked.json()["code"] == "research_recommendation_missing"
+        repo.replace_for_test(intact)
     version = desk.freeze(path)
     assert desk.answer(version, desk.sign(version).json()) == "accepted"
     assert desk.count() == (1, 1, 1)
@@ -1348,13 +1369,15 @@ def test_repair_missing_link(desk):
     broken.versions.clear()
     repo.replace_for_test(broken)
     assert desk.get(f"/report-versions/{version['id']}/signing-package")["blockers"]
+    assert desk.get(f"/report-versions/{version['id']}/signing-candidates")["items"][0]["blocked_reason"] == "research_blocked"
     assert desk.sign(version).status_code == 409
     assert desk.post("/signing-batches", {"items": [item(version)], "credential_id": desk.credential,
                      "signing_intent_confirmed": True, "exclusions": []}).status_code == 409
     assert desk.count() == (0, 0, 0)
 
 
-def test_repair_original_callback(desk, monkeypatch):
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_repair_original_callback(desk, monkeypatch, mismatch):
     _, version = desk.ready(decision_handoff(desk.client))
     desk.provider.failure_mode = "lost_response"
     assert desk.sign(version).status_code == 503
@@ -1371,8 +1394,9 @@ def test_repair_original_callback(desk, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(desk.client, "post", capture)
-        assert desk.answer(version, {"id": request.id, "provider_session_ref": ref}) == "quarantined"
-    assert desk.ask(version).json()["result"] == "established"
+        changes = {"bundle_manifest_sha256": "f" * 64} if mismatch else {}
+        assert desk.answer(version, {"id": request.id, "provider_session_ref": ref}, **changes) == "quarantined"
+    assert desk.ask(version).json()["result"] == ("unknown" if mismatch else "established")
     assert desk.count() == (1, 0, 0)
     (url, body, key), = sent
     for _ in range(2):
@@ -1380,8 +1404,13 @@ def test_repair_original_callback(desk, monkeypatch):
             **auth("signature-adapter"), **desk.seed.webhook_headers("m07-signature-provider", signature="valid"),
             "Idempotency-Key": key})
         assert response.status_code == 202 and response.headers["Idempotency-Replayed"] == "true"
+        assert response.json()["status"] == "quarantined"
         desk.world.tick()
-        assert desk.count() == (1, 1, 1)
+        assert desk.count() == ((1, 0, 0) if mismatch else (1, 1, 1))
+    outcome = desk.outcome(version)
+    assert outcome["signature"]["state"] == ("mismatch" if mismatch else "verified")
+    receipts = outcome["signature"]["attempts"][0]["receipts"]
+    assert sum(row["result"] == "accepted" for row in receipts) == (0 if mismatch else 1)
 
 
 def test_repair_reading_outage(desk, monkeypatch):
@@ -1406,39 +1435,30 @@ def test_repair_reading_outage(desk, monkeypatch):
 
 @pytest.mark.parametrize("first", ["return", "sign"])
 def test_repair_concurrent_return(desk, monkeypatch, first):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
+    from tests.modules.research.test_ux5_lock_order import Watch, race
     from tests.modules.research.test_ux5_review_subflow_behavior import step
 
     path, version = desk.ready(decision_handoff(desk.client))
     before = workspace(desk.client, path)
     issue = {"category": "source", "description": "補充營收依據", "responsible_role": "research_ops"}
     other = TestClient(desk.client.app)
+    watch = Watch(desk.world)
 
     def send():
         return step(other, path, "return-to-source", {"issues": [issue]}, snapshot=before)
 
+    def sign():
+        return desk.sign(version)
+
     if first == "sign":
-        signed = desk.sign(version)
-        assert send().status_code in (409, 412)
+        signed, returned = race(monkeypatch, watch, desk.world.service("M07", "service"), "_record_audit",
+                                sign, send, when=lambda args: args[2] == "request_analyst_signature")
+        assert returned.status_code in (409, 412)
         assert desk.answer(version, signed.json()) == "accepted"
         assert not workspace(desk.client, path).json()["open_issues"]
-        return
-    entered, release = Event(), Event()
-    register = desk.world.register_asset
-
-    def pause(label, **kwargs):
-        if label == "ux5-research-issues":
-            entered.set()
-            assert release.wait(10)
-        return register(label, **kwargs)
-
-    monkeypatch.setattr(desk.world, "register_asset", pause)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        returned = pool.submit(send)
-        assert entered.wait(10)
-        signing = pool.submit(desk.sign, version)
-        release.set()
-        assert returned.result(timeout=10).status_code == 201
-        assert signing.result(timeout=10).status_code == 409
-    assert desk.count() == (0, 0, 0)
+    else:
+        returned, signed = race(monkeypatch, watch, desk.world, "register_asset", send, sign,
+                                when=lambda args: args[0] == "ux5-research-issues")
+        assert returned.status_code == 201 and signed.status_code == 409
+        assert desk.count() == (0, 0, 0)
+    assert watch.inverted() == []

@@ -142,15 +142,16 @@ def end(desk, entry, decision, path):
 
 
 def race(monkeypatch, watch, stop_at, name, first, second, *, when=lambda args: True):
-    """``first`` runs to ``stop_at.name`` and stays there until ``second`` is finished or waits for M07."""
+    """``first`` runs to ``stop_at.name`` and stays there until ``second`` is finished or waits for M08 or M07."""
     reached, original, state = Event(), getattr(stop_at, name), {"done": None}
 
     def paused(*args, **kwargs):
         if not reached.is_set() and when(args):
+            watch.waiting["M08"].clear()
             watch.waiting["M07"].clear()
             reached.set()
             for _ in range(int(WAIT / 0.01)):
-                if watch.waiting["M07"].wait(0.01) or state["done"] is not None and state["done"].done():
+                if watch.waiting["M08"].is_set() or watch.waiting["M07"].wait(0.01) or state["done"] is not None and state["done"].done():
                     break
         return original(*args, **kwargs)
 
