@@ -133,6 +133,7 @@ from control_plane.infra.runtime_repo import (
     lease_was_loaded,
     load_runtime_state,
     mark_delivery_unsettled,
+    report_agrees,
     persist_worker_lease,
     queue_event_record,
     record_pruned_worker_evidence,
@@ -2560,7 +2561,9 @@ def _same_task_delivery_conflict(
             return "dispatch_event_already_delivered"
     elif queue_event_id and any(
         worker.get("queue_event_id") == queue_event_id
-        for worker in [*workers.values(), *disk_workers.values()]
+        for worker in [
+            *workers.values(), *disk_workers.values(), *disk_evidence.values(), *_pruned_worker_evidence(state).values(),
+        ]
         if isinstance(worker, Mapping)
     ):
         return "dispatch_event_already_delivered"
@@ -6334,7 +6337,7 @@ def _account_for_result_file(worker: dict[str, Any], settled_as: str) -> None:
     unaccounted for, and so does a file that changes later.
     """
     reported = worker_reported_outcome(worker)
-    if reported and reported["outcome"] in {settled_as, "advanced", "progress"}:
+    if reported and report_agrees(settled_as, reported):
         worker["consumed_report_id"] = outcome_id(str(worker.get("run_id") or ""), reported)
 
 
@@ -6950,12 +6953,21 @@ def _resolve_unknown_delivery(
     settled = delivery_receipt(lease_id, {**worker, "launched_run_id": run_id}, task)
     if settled is not None:
         receipt_id, receipt = settled
+        # An operator closes the delivery under its lease id, but an earlier receipt
+        # of the attempt itself can still tell which run id it had.
+        launched_id = run_id or next(
+            (key for key, item in _dict_records(task.get("worker_outcomes")).items() if item.get("lease_id") == lease_id),
+            receipt_id,
+        )
         # The receipt decides the outcome; a result file the attempt left behind
-        # still has to agree with it before the delivery counts as consumed.
-        result_path = worker_result_path(config, run_id or receipt_id)
+        # still has to agree with it before the delivery counts as consumed. The
+        # file may also come later, so whoever checks then needs to know its path.
+        result_path = Path(launched.get("result_path") or worker_result_path(config, launched_id))
         if result_path.exists():
             worker["result_path"] = str(result_path)
-        worker["launched_run_id"] = run_id or receipt_id
+        else:
+            worker.update(expected_result_path=str(result_path), settled_outcome=str(receipt["outcome"]))
+        worker["launched_run_id"] = launched_id
         worker.pop("delivery_phase", None)
         consume_worker_result(worker, receipt, completed_at=utc_now(), workers=workers)
         _account_for_result_file(worker, str(receipt["outcome"]))

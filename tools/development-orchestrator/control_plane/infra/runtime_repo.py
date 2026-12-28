@@ -187,6 +187,12 @@ def _pruned_evidence(state: Any) -> dict[str, Any]:
     return evidence if isinstance(evidence, dict) else {}
 
 
+def _queue_records(state: Any) -> dict[str, Any]:
+    queue = state.get("queue") if isinstance(state, Mapping) else None
+    events = queue.get("events") if isinstance(queue, Mapping) else None
+    return events if isinstance(events, dict) else {}
+
+
 def _state_file_path(config: dict[str, Any]) -> Path | None:
     if not isinstance(config, dict):
         return None
@@ -433,6 +439,9 @@ _PRUNED_EVIDENCE_FIELDS = (
     "delivery_phase",
     "parent_run_id",
     "settled_by_run_id",
+    "launched_run_id",
+    "expected_result_path",
+    "settled_outcome",
     "consumed_result_id",
     "consumed_report_id",
     "completed_at",
@@ -526,7 +535,33 @@ def result_is_consumed(worker: Mapping[str, Any], run_id: str, reported: Mapping
     return outcome_id(run_id, reported) in (worker.get("consumed_result_id"), worker.get("consumed_report_id"))
 
 
+def report_agrees(settled_as: Any, reported: Mapping[str, Any]) -> bool:
+    """A result file adds nothing to the receipt unless it reports a blocker or failure the receipt lacks."""
+    return reported["outcome"] in {settled_as, "advanced", "progress"}
+
+
+def late_result_state(worker: Mapping[str, Any]) -> str | None:
+    """The result file of an attempt whose receipt arrived first: "awaited", "conflicting" or "settled".
+
+    The CLI writes its last message after the receipt, so the file can appear at
+    any later time, also after the worker record has been pruned.
+    """
+    expected = str(worker.get("expected_result_path") or "").strip()
+    if not expected:
+        return None
+    try:
+        os.stat(expected)
+    except FileNotFoundError:
+        return "awaited"
+    except OSError:
+        return "conflicting"
+    reported = worker_reported_outcome({"result_path": expected})
+    return "settled" if reported and report_agrees(worker.get("settled_outcome"), reported) else "conflicting"
+
+
 def _worker_has_unresolved_deliverable(run_id: str, worker: Mapping[str, Any]) -> bool:
+    if late_result_state(worker) in {"awaited", "conflicting"}:
+        return True
     effective_run_id = str(worker.get("run_id") or run_id).strip()
     raw_result_path = str(worker.get("result_path") or "").strip()
     raw_log_path = str(worker.get("log_path") or "").strip()
@@ -749,6 +784,7 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     baseline = {
         "workers": _record_digests(raw.get("workers") if isinstance(raw, Mapping) else None),
         "evidence": _record_digests(_pruned_evidence(raw)),
+        "queue": _record_digests(_queue_records(raw)),
     }
     state = RuntimeState(migrate_state(raw), baseline=baseline, on_disk=on_disk)
     queued_events = load_event_queue(config)
@@ -875,7 +911,11 @@ def _latest_state(state_path: Path, fallback: dict[str, Any]) -> RuntimeState:
     """The current document as a state of its own, for a targeted change under the lock."""
     disk = _read_disk_state(state_path)
     source = disk if disk is not None else fallback
-    baseline = {"workers": _record_digests(source.get("workers")), "evidence": _record_digests(_pruned_evidence(source))}
+    baseline = {
+        "workers": _record_digests(source.get("workers")),
+        "evidence": _record_digests(_pruned_evidence(source)),
+        "queue": _record_digests(_queue_records(source)),
+    }
     return RuntimeState(migrate_state(source), baseline=baseline)
 
 
@@ -927,6 +967,36 @@ def _merge_lease_records(
         else:
             dropped[key] = theirs
     return merged, dropped
+
+
+_SETTLED_QUEUE_STATUSES = {"completed", "failed", "done"}
+
+
+def _queue_record_is_settled(record: Any) -> bool:
+    return isinstance(record, Mapping) and record.get("status") in _SETTLED_QUEUE_STATUSES
+
+
+def _merge_queue_records(state: dict[str, Any], migrated: dict[str, Any], disk: Mapping[str, Any]) -> None:
+    """Keep what other writers recorded about queue events this copy did not know about.
+
+    An event another writer settled stays settled, or this copy would deliver it
+    again. Only a state that had seen it settled can queue it once more.
+    """
+    known = state.baseline.get("queue", {}) if isinstance(state, RuntimeState) else {}
+    mine = _queue_records(migrated)
+    merged = dict(mine)
+    for event_id, theirs in _queue_records(disk).items():
+        if known.get(event_id) == _record_digest(theirs):
+            continue
+        if event_id not in mine:
+            if isinstance(state, RuntimeState):
+                merged[event_id] = theirs
+        elif known.get(event_id) == _record_digest(mine[event_id]) or (
+            _queue_record_is_settled(theirs) and not _queue_record_is_settled(mine[event_id])
+        ):
+            merged[event_id] = theirs
+    if merged != mine:
+        migrated["queue"] = {**migrated["queue"], "events": merged}
 
 
 def _is_launching(record: Any) -> bool:
@@ -987,6 +1057,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
         disk = _read_disk_state(state_path)
         if disk is not None:
             _merge_disk_leases(state, migrated, disk)
+            _merge_queue_records(state, migrated, disk)
         # Called unconditionally on every tick, not only when something changed, so
         # an unchanged document must cost nothing. See write_json_if_changed.
         write_json_if_changed(state_path, migrated)
@@ -995,6 +1066,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
         state.on_disk = True
         _advance_baseline(state, "workers", state.get("workers") or {}, migrated["workers"])
         _advance_baseline(state, "evidence", _pruned_evidence(state), _pruned_evidence(migrated))
+        _advance_baseline(state, "queue", _queue_records(state), _queue_records(migrated))
 
 
 def _advance_baseline(state: RuntimeState, name: str, mine: Mapping[str, Any], written: Mapping[str, Any]) -> None:

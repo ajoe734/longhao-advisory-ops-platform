@@ -36,6 +36,7 @@ from control_plane.infra.approval_repo import ApprovalRepository
 from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
+    late_result_state,
     result_is_consumed,
     runtime_state_lock,
 )
@@ -1110,6 +1111,11 @@ def _check_worker_deliverable_consumed(
     task_id: str,
 ) -> None:
     effective_run_id = str(worker.get("run_id") or run_id).strip()
+    if late_result_state(worker) == "conflicting":
+        raise SystemExit(
+            f"Cannot transfer write_scope: {task_id} worker {effective_run_id or '<unknown>'} left a result at "
+            f"{worker.get('expected_result_path')} after its receipt that is unreadable or does not match it"
+        )
     raw_result_path = str(worker.get("result_path") or "").strip()
     raw_log_path = str(worker.get("log_path") or "").strip()
     worker_dict = dict(worker)
@@ -1838,7 +1844,7 @@ def _guard_runtime_and_approvals(
             f"Cannot verify event queue before write_scope transfer: event queue file is missing at {event_queue_file}"
         )
     try:
-        lines = event_queue_file.read_text(encoding="utf-8").splitlines()
+        lines = event_queue_file.read_text(encoding="utf-8").split("\n")
     except OSError as exc:
         raise SystemExit(
             f"Cannot verify event queue before write_scope transfer: {exc}"
@@ -2728,11 +2734,12 @@ def _transfer_id_exists_in_log_unlocked(log_path: Path, transfer_id: str) -> boo
         return False
     try:
         # A writer can die inside a multi-byte character; that must not hide the other records.
-        lines = log_path.read_bytes().decode("utf-8", errors="replace").splitlines()
+        # Only LF separates records: str.splitlines() would also cut inside a JSON string.
+        lines = log_path.read_bytes().split(b"\n")
     except FileNotFoundError:
         return False
     for line in lines:
-        for item in _decode_json_objects_from_line(line):
+        for item in _decode_json_objects_from_line(line.decode("utf-8", errors="replace")):
             if (
                 item.get("type") == "write_scope_transfer"
                 and item.get("transfer_id") == transfer_id
@@ -2764,8 +2771,20 @@ def _transfer_id_archived_in(status_file: Path, transfer_id: str) -> str | None:
 
 
 def _archive_needle(transfer_id: str) -> bytes:
-    # Both writers use ensure_ascii=False, so an id appears in its plain JSON form.
+    # The task archive uses ensure_ascii=False, so an id appears in its plain JSON form.
     return json.dumps(transfer_id, ensure_ascii=False).encode("utf-8")
+
+
+_LINE_SEPARATORS_IN_JSON = {ord(char): f"\\u{ord(char):04x}" for char in "\x85\u2028\u2029"}
+
+
+def _jsonl_text(value: Any) -> str:
+    """JSON on one line for every reader, including those that use str.splitlines().
+
+    json.dumps escapes the control characters below U+0020 but leaves these three
+    as they are. They can only occur inside strings, where the escape means the same.
+    """
+    return json.dumps(value, ensure_ascii=False).translate(_LINE_SEPARATORS_IN_JSON)
 
 
 def _commit_archived_in(status_file: Path, transfer_id: str) -> str | None:
@@ -2795,7 +2814,7 @@ def _audit_archived_in(status_file: Path, transfer_id: str) -> str | None:
         try:
             for source in sorted(source.glob(f"{log_path.stem}-*{log_path.suffix}.gz")):
                 with gzip.open(source, "rb") as handle:
-                    for record in _records_mentioning(handle, _archive_needle(transfer_id)):
+                    for record in _records_mentioning(handle, _jsonl_text(transfer_id).encode("utf-8")):
                         if record.get("type") == "write_scope_transfer" and record.get("transfer_id") == transfer_id:
                             return source.name
         except (OSError, EOFError, zlib.error) as exc:
@@ -2810,7 +2829,7 @@ def transfer_id_in_audit_log(status_file: Path, transfer_id: str) -> bool:
 
 def _audit_line(entry: Mapping[str, Any]) -> bytes:
     clean_entry = {k: v for k, v in entry.items() if not str(k).startswith("_")}
-    return json.dumps(clean_entry, ensure_ascii=False).encode("utf-8")
+    return _jsonl_text(clean_entry).encode("utf-8")
 
 
 def _is_json_object(raw: bytes) -> bool:
