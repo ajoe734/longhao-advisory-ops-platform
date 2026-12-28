@@ -625,10 +625,17 @@ function steps(platform, driver, exchanges, at) {
         at.action = item;
         const from = exchanges.length;
         await driver.click(item);
-        if (![RELOAD, LOCATE].includes(item)) continue;
-        // The page still shows the old case until the new one arrives. Never act on the old buttons.
-        for (let i = 0; !exchanges.slice(from).some(row => row.path.includes("/workspaces/")); i++) {
-          assert.ok(i < 400, "the case was not read again");
+        if (![READ, RELOAD, LOCATE].includes(item)) continue;
+        // The standing can already contain the text we expect. Wait for this click's
+        // actual JSON before changing roles, otherwise navigation can discard its body.
+        const endpoint = item === READ ? /\/pricing\/quotes\/[^/?]+$/ : /\/pricing\/workspaces\/[^/?]+$/;
+        for (let i = 0; ; i++) {
+          const read = exchanges.slice(from).find(row => row.method === "GET" && endpoint.test(row.path));
+          if (read) {
+            assert.notEqual(read.response.body, null, item + " lost its response");
+            break;
+          }
+          assert.ok(i < 400, item + " did not read the original");
           await delay(25);
         }
         await driver.see(/定價工作區/);
@@ -822,7 +829,8 @@ async function main(mode, folder) {
   let platform, driver;
   try {
     execFileSync("python3", ["-B", host, "assemble", copy], { cwd: repo, env, stdio: "inherit" });
-    if (chrome) execFileSync("npm", ["run", "build", "--prefix", "apps/admin"], { cwd: copy, stdio: "inherit" });
+    if (chrome) execFileSync("npm", ["run", "build", "--prefix", "apps/admin", "--", "--outDir", join(copy, "pricing-admin")],
+      { cwd: copy, stdio: "inherit" });
     platform = await bridge(copy, chrome);
     driver = chrome ? await chromeDriver(platform, record, folder, images) : await domDriver(copy, platform, record);
     const ui = steps(platform, driver, exchanges, at);

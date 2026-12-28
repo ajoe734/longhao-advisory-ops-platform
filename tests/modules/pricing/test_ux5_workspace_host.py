@@ -243,8 +243,9 @@ class Desk:
 
     def __init__(self, path, *, sources=True, admin_root=None):
         self.authority = CompanyAuthorityFixture()
-        config = PlatformConfig(environment="test")
-        self.runtime = PlatformRuntime.bootstrap(replace(config, admin_root=admin_root) if admin_root else config,
+        # API and DOM cases must never probe another module's concurrent admin build.
+        config = PlatformConfig(environment="test", admin_root=admin_root or path.parent / "no-admin")
+        self.runtime = PlatformRuntime.bootstrap(config,
                                                  authenticator=TwoTenantAuthenticator(), company_approvals=self.authority)
         self.world = existing_world(self.runtime)
         self.company = c = Company(self.world.tenant_id)
@@ -1705,7 +1706,10 @@ def serve(listen):
         raise SystemExit("a listener is allowed only on a hosted runner")
     assert ROOT == REPO and hasattr(PlatformRuntime, "pricing_sources"), "run inside the assembled copy"
     with TemporaryDirectory() as folder, socket.socket() as sock:
-        desk = Desk(Path(folder) / "quotes.sqlite3", admin_root=REPO / "apps/admin/dist")
+        admin = REPO / "pricing-admin" if listen else None
+        if listen:
+            assert admin.resolve().parent == REPO and (admin / "index.html").is_file()
+        desk = Desk(Path(folder) / "quotes.sqlite3", admin_root=admin)
         assert desk.formal
         cases, origin, server, moved = {}, "", None, None
         if listen:
