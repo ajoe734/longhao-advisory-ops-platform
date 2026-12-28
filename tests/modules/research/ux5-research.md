@@ -689,3 +689,54 @@ git diff --check 2a3368bc HEAD
 - Python 兩組合跑時同名 conftest 匯入衝突，收集 exit 2。拆開後簽章組 71 passed。QA 組在新增 B 前開始收集，35 passed，B 另列。兩組均在 1f22be1e 的後端程式上執行，exit 0。Starlette TestClient 有棄用警告。
 - DOM 首輪 383 passed、1 failed、2 skipped（exit 1）。`ux5-sign-screen-qualification.test.mjs` 原要求留在 S07.1，`21b1b1ac` 更新為檢查 S07.2、原筆鎖與核驗後清理。重跑含最後單筆邊界案例共 386 passed、2 skipped、0 failed。TypeScript、畫面案例語法、契約驗證（335 操作、654 schema、76 事件）、產生器一致性與 diff 檢查均 exit 0。
 - `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 均待同版正式驗收。VM 禁啟服務與瀏覽器，`apps/admin/tests/research-layout.test.mjs` 的 1440×900、1280×800 繁中 Chrome 案例跳過，已改為實際按送簽並模擬 503 後查詢。未跑 PG、外部供應商、正式發布或復原演練。本輪沿用原 API、事件與資料型別，沒有新增 migration，資料庫仍為提案。正式簽章方法、資格與覆核政策仍待公司及法遵核定。
+
+## PR #681｜64db9d1c 獨審退修（2026-12-28）
+
+本輪依 dispatch `8ca5c8a64a4a470abc5c41638319ae9e` 的完整退修與 `440793a2` 的 UC-06、UC-07、S06.1 至 S07.2 核對。承接上節 `3222d4a8` 的已修回歸。PR 共同基底 `2a3368bcf5ddd06321de397378f39c1f663351a5`，退回候選 `64db9d1c5e6c9b19972ddb4f4d2c534549bcef14`。同步 dev 前的程式及測試到 `236ac523d8248f587fc1f0920f06a2a0618952a1`。正式候選取 [PR #681](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/681) 與同版 handoff。路徑可用 `git diff --name-only 64db9d1c 236ac523` 核對。
+
+### 正式入口重現與邊界
+
+下表後端路徑相對於 `apps/api/src/modules/`，元件相對於 `apps/admin/src/features/`。QA 為 `qa/test_ux_v5_research.py` 的正式 TestClient 路由及記憶體 repository，身分、資料、資格及簽署供應商為合成。數字依序為簽署請求、簽章、發布。DOM 以 JSDOM 載入正式元件並攔截 HTTP，另由 QA 驗證正式路由。
+
+| 獨審觸發情境 | 依據與修正 | 舊版重現 → 修正後回歸 |
+| --- | --- | --- |
+| 1 UC-06-D 送出後承辦出現標的衝突 | `report_signature/service.py` 的 `receive_analyst_signature` 在建立簽章前以原請求的簽署人和服務身分重查 `research/service.py` 的 `_gate`、`signing_stop`、`_takeover`。待查時主管可改派，接手人限確認現行包 | `test_return_assignee_conflict_before_callback` 原為 accepted。修後衝突、改派未接手兩次回呼均隔離，1／0／0。保留原工作階段和證據參照，確認接手後由供應商再次送達證據並完整重驗，1／1／1 |
+| 2 UC-07-A/B 同版重送 B，帶入 A 時間 | `report_signature/service.py` 核對 signed_at 不早於凍結與本次 requested_at，且早於工作階段和報告到期 | `test_return_session_window` 原 accepted → 早於 B 隔離，2／0／0。時窗內簽署，回呼晚到兩小時仍有效，2／1／1 |
+| 3a UC-07-B 逾期 worker 查得 verified 後人工查得 failed | `workers/tasks/report_signature/tasks.py` 的 `_reconcile` 與 `report_signature/signing.py` 的 `observe`、`contradicted` 依租戶和原請求合併事實，`postgres_repository.py` 載回內部回執 | `test_return_contradictions[worker]` 原回 failed → unknown、S07.2 mismatch。保留前輪 `after_lookup` 的一般逾期及競態檢查 |
+| 3b UC-07-B 取消後同筆成功回呼 | `receive_analyst_signature` 已關閉分支保留相符工作階段的回呼事實。`_signable_version` 拒絕未釐清的矛盾，`research/signing.py` 的 `_blockers` 和 `SigningDesk._blocked` 同步阻擋預覽及候選 | `test_return_contradictions[cancelled]` 原顯示 failed 可重送 → mismatch、禁重送。3a、3b 單筆與獨立批次均 409，1／0／0。無矛盾時重複失敗仍可重試 |
+| 4 UC-07-B 舊頁 A 查到新 B | `report_signature/SigningOutcome.tsx` 和 `api.ts` 送顯示的請求 ID，查詢鍵依 ID 保留。`report_signature/http.py` 和 `SigningDesk.query_original` 要求 ID，核對租戶、版、權限與冪等摘要，查詢前及落盤時均定位原筆 | `test_return_stale_query` 原 200 改 B 為 failed → 空命令 422、已取消 A 新查詢 409、跨請求沿用鍵 409，B 仍 waiting。B 本身可查回 failed。同筆重放與 503 重查保留 |
+| 5 UC-07-A/D 已到期才預留 | `_signable_version` 與 `request_analyst_signature.reserve` 於初驗及交易內按時鐘核對 valid_until，批次逐項走同一路徑 | `test_return_expired_reservation` 原 202 → 409、零供應商工作階段。`test_return_batch_expires_between_reservations` 首筆後跨過期限，第一筆待查、第二筆 not_sent，只有一個工作階段 |
+| 6 UC-06-D 歷史 v1 可確認現行 v2 | `research/ResearchPanels.tsx` 只在所選與現行版一致時掛載 Takeover，`research/service.py` 的 `_case_actions` 同步限縮，保留歷史預覽與比較 | `ux5-research-page.test.mjs` 原歷史頁有接手按鈕 → 無按鈕與輸入欄，切回 v2 後只送 v2 的確認。保留 ETag 與後端目前版本重驗 |
+
+補查 3 的反向競態。worker 或人工查詢開始後另一頁先查回取消，較晚到達的 verified 仍屬原請求。`d456da42` 的 `test_verified_lookup_returning_after_concurrent_cancellation` 兩例失敗（worker skipped、人工丟棄結果）。`93d0971b` 的 `late_success` 保留原筆矛盾，兩例通過且未開第二個工作階段。另在 `6c4eaf23` 確認 S07.1 取消後遇矛盾仍回空 blockers，`236ac523` 補齊預覽及候選。
+
+### 可重跑命令
+
+```bash
+export PYTHONPATH=.:apps/api/src
+# 329b59c7 只加測試，產品程式與 64db9d1c 相同
+python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py -k test_return_
+node --test --test-name-pattern='historical version cannot|unknown keeps' tests/modules/{research/ux5-research-page,report_signature/ux5-signing-outcome}.test.mjs
+# 補查及回歸
+python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/report_signature/test_m07_contract_worker_http.py -k verified_lookup_returning
+python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py -k 'return_contradictions and cancelled'
+python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/research/test_ux5_review_subflow_behavior.py -k 'uc06_d or signature_pending'
+python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py
+python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py -k return_batch_expires
+python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py -k 'return_stale or return_contradictions or after_lookup or lost_answer or second_attempt_timeout or contradictory_provider'
+python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py -k 'test_return_ or uc07_d_n01 or uc07_a_n01'
+node --test --test-concurrency=2 tests/modules/{research,report_signature,decision}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs
+node --check apps/admin/tests/research-layout.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -p tsconfig.app.json --noEmit)
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+python3 -B -m pytest -p no:cacheprovider -q --tb=short --collect-only tests/modules/report_signature/test_ux5_postgres_recovery.py
+git diff --check 2a3368bc HEAD
+```
+
+### 同步 dev 前的實測紀錄
+
+- `329b59c7` 的 QA 6 failed、2 passed，DOM 2 failed（測試 exit 1）。`c4bc3824` 加上 takeover 正向的 DOM 4 passed。`0d9fd517` 舊頁與第二筆逾時 2 passed，`0ee7d2a7` 到期與時間窗 3 passed，`8337b6a7` 矛盾與前輪競態 8 passed，`f6ddd478` 改派前後 2 passed。
+- `f6ddd478` DOM 387 passed、無跳過。研究版面檔僅 node 語法檢查。tsc、契約（335 操作、655 schema、76 事件）、產生器一致性通過。`8694bcbd` QA 全檔當時 44 passed，`97588d03` 增補的批次跨時限 1 passed、研究子流程 9 passed。PG 僅收集 62 例，未啟動資料庫。
+- `d456da42` 競態兩例及 `6c4eaf23` 預覽一例均曾 exit 1。`93d0971b` 競態 2 passed、M07 73 passed、查詢組 12 passed。`236ac523` 退修與正常發布、批次組 11 passed。上述通過項均 exit 0，重疊測試未加總。Python 有 Starlette TestClient 棄用警告。
