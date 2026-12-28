@@ -121,6 +121,43 @@ node --test --test-concurrency=2 apps/admin/tests/matching-desktop.test.mjs test
 - `git merge-tree --write-tree a2e6e6d6 ce712d23` 對 #688 新版得到 `a28c8fc4dd49f8abd44840964fb5ce4d43362146`。以 `git archive` 匯出該樹，在副本重跑上節 #688 兩條命令，契約產生器一致，12 通過、128 未選。P5 仍由訂閱分支交付。
 - `git merge-tree --write-tree a2e6e6d6 639bb8a5` 對 #692 得到 `b3442690c70f08d26b6ac6014a335e077113bdf5`。匯出副本執行 `run_matching_suite tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling tests/modules/crm/test_ux5_attribution_refund_periods.py`，6 通過。CRM 全組 235 通過是上節預演的結果。
 
+### 2026-12-29 舊鍵重播遇到同版異動
+
+基準 `04403c090d633c0a865cdd1f23fa7d3928461351`，修正前 `e2b95b1525d924bbb5ab0af189c39242b6e4cbd7`，本機修正 `29470d608e72d6f160c12bd57da2c93f530725be`。合成來源沿用版號時，審查人不能把舊評次的方案視為現行報價。此項追蹤 R1／UC-03-A-E01。
+
+| 觸發情境 | 修正與實際行為 | 驗證與限制 |
+|---|---|---|
+| 已有新評次，同一 `fixed-v1` 方案的月費從 TWD 1,200 變成 2,700 | 舊版依版號比對，原鍵重播顯示 1,200 且 `available`。新版保留收據原金額，該列為 `unknown`，另一個組合及新版報價仍為 `available` | [重播反例](test_ux5_staff_sales.py) 使用正式評估 API、合成來源及 TestClient。舊版 3 項失敗，退出 1。新版含原有停售、來源中斷、重複來源與評估期間停售，共 7 通過、39 未選，退出 0 |
+| 契約文件包或上架說明更動，版號不變 | [Workspace.eligible_at 與 MatchingService._staff_sale_view](../../../apps/api/src/modules/matching/service.py) 取原評次的 `Listing`、`Offer` 全欄位，包含不在回應內的文件包識別碼。版本相同但內容矛盾時用既有 `unknown`。已停售、失效或版本已換仍為 `unavailable` | 逐案比對整份回應及重播前後的儲存狀態。僅即時可售標記改變，未改歷史、收據、稽核、outbox 或其他組合。沿用 S03.1「可售狀態待確認，暫不可申辦」與原篩選條件 |
+| 送出重評後、回應前才改價 | [test_repricing_during_evaluation_and_restoring_original_terms](test_ux5_staff_sales.py) 在合成來源第一次讀取後換價。初次 POST 保留 1,200 且標為待確認。下一次 GET 顯示新評次 2,700 可售。還原原價及條件後，以原鍵取回完整原結果 | 在兩個獨立副本重跑下方四例。僅替換合成目錄輸入，正式 HTTP、判定、事件與儲存流程照常執行。確認重播無額外寫入 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 兩項未登錄。原 #613 證據不適用新版 | 待新版合併、DEV-22 更新及 1440×900 繁中 Chrome／Edge 實機重收 |
+
+沿用[本輪環境與函式](#本輪實跑與重現命令)。舊版在獨立匯出目錄只帶入上述測試檔即可重現。此修正沒有新增 API 欄位、事件或 migration。
+
+```bash
+# e2b95b15 加入 29470d60 的測試檔
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_staff_sales.py -k changed_terms
+# 29470d60
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_{staff_sales,matching_subflow_behavior}.py -k 'staff_sales or a_e01'
+```
+
+`22fc39580364142fbe6d9f942f4bce9981a9a65e` 僅補評估途中改價案例，測試檔 SHA-256 為 `1a19462e6aa43cac15f1225c28e845b32cafcc8bad0b4a19b93171ff28968a9a`。分別以 `git archive` 匯出 `e2b95b15`、`29470d60`，僅放入同一份 `tests/modules/matching/test_ux5_staff_sales.py`。在各自根目錄以 `run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_staff_sales.py -k 'repricing or changed_terms'` 重跑，修正前 4 失敗、3 未選，退出 1。修正後 4 通過、3 未選，退出 0。 在 `22fc3958` 執行 `run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_staff_sales.py`，7 通過，退出 0。
+
+在 `29470d60` 重跑下列各組，均退出 0。匹配全組 377 通過，PostgreSQL 多連線 13 略過（migration 5、復原 8，待 hosted）。型錄與 QA 31 通過，三寬收據與共用情境 114 通過，管理端 Node 188 通過。契約產生器一致，358 操作、702 schema、82 事件驗證通過。另以[三寬收據與退修複驗](#2026-12-29-三寬收據與退修複驗)的 `uat-app-bridge.py` 接正式 App 與 TestClient，在 JSDOM 的 1280、1440、1600 三寬均從 5 列篩至 2 列，重評 POST 依序 1、0、0 次，業務讀取均回 403。合計只新增 1 評次、1 收據、1 活動、1 稽核及 1 outbox。未執行瀏覽器。
+
+```bash
+U=tests/e2e/ux5_uat
+node --check "$U/matching.mjs"
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/catalog/test_ux5_catalog_sales.py qa/test_ux_v{4,5}_matching.py
+run_matching_suite "$U/test_matching.py" "$U/test_runner.py::test_all_selected_share_member_fixture" "$U/test_receipt.py" "$U/test_runner.py::test_registered_worlds_share_the_capture_contract"
+node --test --test-concurrency=2 apps/admin/tests/matching-desktop.test.mjs tests/modules/matching/*.test.mjs
+python scripts/check_contract_generator_parity.py
+python scripts/validate_contracts.py
+```
+
+隔離副本預演 #688 的 `ce712d233869b07ca19c2b5b6300dbdca4b1a1bc` 及 #692 的 `639bb8a5ec6aa7efaab7a5d53ebc6682585a5134`。從 `29470d60` 分別用 `git merge-tree --write-tree` 得到 `f0ab5596d420a6eee6e4e1d09441297f2926b83f` 及 `59c9b7f0dbf64bbef386f0771243a8955bb3726c`，皆無衝突。將前者載入暫存索引，套用 #692 基於 `04403c09` 的四檔差異，結果為 `d09ca3a7af426fc233a37d5baad4afcdc622d270`。核對後者的 matching、CRM 及退款候選測試檔均無差異。匯出三方檔案樹後，依[三寬收據與退修複驗](#2026-12-29-三寬收據與退修複驗)的 #688 指令做契約重建與訂閱、匹配選測，契約一致且 15 通過、128 未選。再用[三寬篩選、還原與轉送複核](#2026-12-29-三寬篩選還原與轉送複核)的 G14 與退款期間指令，6 通過。各組皆退出 0。未合入兩張 PR，CRM 全組仍待 #692 合入後重跑。
+
 ### 本次回歸與重現
 
 使用下方[實跑命令](#本輪實跑與重現命令)的環境變數與 `run_matching_suite`。下列四組 matching 依檔案分組，`013b50c0` 共 373 通過，`03fe7f52` 分別通過 232、68、22、52 項，合計 374 通過，見 `final-*.log`。第一組另有 13 項 PostgreSQL 多連線測試跳過，需 hosted 模組工作執行。兩版型錄與 QA 各 31 通過。KYC、契約、訂閱與管理端未再修改，`013b50c0` 的 KYC 38、契約 49、訂閱選測 9 項通過。Node 187 通過、零跳過，管理端建置成功，有 Vite 大檔警告。以上命令退出 0。
