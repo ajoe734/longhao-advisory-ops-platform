@@ -567,6 +567,55 @@ test("unknown customer signature survives a pending projection until verified", 
   assert.deepEqual(ui.posts, []);
 });
 
+test("a known signature cannot disappear after a pending refresh and an empty lookup", async t => {
+  const states = ["unknown", "pending"];
+  const session = { provider_session_ref: "original-signing", created_at: at, expires_at: at };
+  const replies = [
+    { state: "not_started", provider_state: null, session: null },
+    { state: "expired", provider_state: "expired", session },
+  ];
+  const ui = openCase(t, { identity: member, routes: {
+    ["GET " + progressUrl]: () => Response.json({
+      ...progress, state: "draft", package_sha256: "a".repeat(64),
+      customer_signature: { state: states.shift(), at: null, id: null },
+    }),
+    ["GET " + appUrl + "/customer-signature"]: () => Response.json({
+      application_id: appId, checked_at: at, ...replies.shift(),
+    }),
+  } });
+  await ui.waitFor("簽署結果待查");
+  const previous = ui.button("重新查詢");
+  previous.click();
+  await until(() => !previous.isConnected && ui.button("查詢原簽署"), "pending projection");
+  ui.button("查詢原簽署").click();
+  await until(() => /無法核對原簽署|尚無簽署事件/.test(ui.text()), "empty lookup");
+  assert.equal(Boolean(ui.button("建立契約客簽")), false);
+  assert.match(ui.text(), /無法核對原簽署/);
+  ui.button("查詢原簽署").click();
+  await ui.waitFor("建立契約客簽");
+  assert.match(ui.text(), /原簽署事件 original-signing/);
+  assert.deepEqual(ui.posts, []);
+});
+
+test("a lost request with no known signature can recover when lookup confirms no session", async t => {
+  const ui = openCase(t, { identity: member, value: {
+    state: "draft", package_sha256: "a".repeat(64), customer_signature: { state: "pending", at: null, id: null },
+  }, routes: {
+    ["POST " + appUrl + "/customer-signature"]: () => { throw new TypeError("lost"); },
+    ["GET " + appUrl + "/customer-signature"]: () => Response.json({
+      application_id: appId, checked_at: at, state: "not_started", provider_state: null, session: null,
+    }),
+  } });
+  await ui.waitFor("建立契約客簽");
+  ui.type("電子簽署同意證據 ID", uuid(73));
+  ui.button("建立契約客簽").click();
+  await ui.waitFor("簽署結果待查");
+  ui.button("查詢原簽署").click();
+  await ui.waitFor("尚無簽署事件");
+  assert.ok(ui.button("建立契約客簽"));
+  assert.equal(ui.posts.length, 1);
+});
+
 test("lost customer signature response requires an original session lookup before a new attempt", async t => {
   const session = { provider_session_ref: "original-signing", created_at: at, expires_at: at };
   const replies = ["pending", "failed"];

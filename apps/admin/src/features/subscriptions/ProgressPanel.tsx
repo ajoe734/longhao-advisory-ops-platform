@@ -71,7 +71,7 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
   const source = useMemo(() => ({ id, fetcher, member, canRecover, roles, revision }), [id, fetcher, member, canRecover, roles, revision]);
   const [attempt, setAttempt] = useState(0);
   // Refresh unmounts LoadedProgress. A draft projection cannot settle an outstanding signature.
-  const [signatureHold, setSignatureHold] = useState<{ source: PanelProps; packageId: string }>();
+  const [signatureHold, setSignatureHold] = useState<{ source: PanelProps; packageId: string; known: boolean }>();
   const [read, setRead] = useState<ReadResult>();
   const reload = () => setAttempt(value => value + 1);
 
@@ -115,7 +115,7 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
     if (!member || read?.source !== source || read.kind !== "ready") return;
     const progress = read.progress;
     if (progress.customer_signature.state === "unknown") {
-      setSignatureHold({ source, packageId: progress.package_version_id });
+      setSignatureHold({ source, packageId: progress.package_version_id, known: true });
     } else if (progress.customer_signature.state === "verified" && !progress.can_revise) {
       setSignatureHold(undefined);
     }
@@ -136,8 +136,13 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
   const held = signatureHold?.source === source && signatureHold.packageId === packageId;
   return <LoadedProgress {...source} progress={read.progress} reload={reload}
     held={held && (read.progress.customer_signature.state !== "verified" || !!read.progress.can_revise)}
-    holdSignature={hold => setSignatureHold(previous => hold ? { source, packageId }
-      : previous?.source === source && previous.packageId === packageId ? undefined : previous)} />;
+    knownSession={held && signatureHold.known}
+    holdSignature={hold => setSignatureHold(previous => {
+      const same = previous?.source === source && previous.packageId === packageId;
+      if (!hold) return same ? undefined : previous;
+      // An inconclusive request cannot erase evidence that a session exists.
+      return { source, packageId, known: hold === "known" || (same && previous.known) };
+    })} />;
 }
 
 function ActivationNotice({ progress, member }: { progress: Progress; member: boolean }) {
@@ -275,8 +280,8 @@ function matchesSignature(value: SignatureLookup, id: string) {
     && Number.isFinite(Date.parse(value.session.created_at));
 }
 
-function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, progress, reload, held, holdSignature }: PanelProps & {
-  progress: Progress; reload: () => void; held: boolean; holdSignature: (hold: boolean) => void;
+function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, progress, reload, held, knownSession, holdSignature }: PanelProps & {
+  progress: Progress; reload: () => void; held: boolean; knownSession: boolean; holdSignature: (hold: false | "known" | "uncertain") => void;
 }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -324,12 +329,12 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
         });
         if (!result.value?.redirect_url) throw new Error("未取得簽署連結，請查詢原簽署。");
         setLookup(null);
-        holdSignature(true);
+        holdSignature("known");
         setSigningUrl(result.value.redirect_url);
       } catch (failure) {
         if (!(failure instanceof SubscriptionApiError) || failure.status >= 500 || failure.status === 409) {
           setLookup(null);
-          holdSignature(true);
+          holdSignature("uncertain");
           setSignatureUncertain(true);
         }
         throw failure;
@@ -364,14 +369,14 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
     <EndedNotice progress={progress} linkRefund={!member && canReadRefund(roles)} />
     {canLookUp && <button type="button" disabled={busy} onClick={() => void invoke(async () => {
       setLookup(null);
-      holdSignature(true);
+      holdSignature("uncertain");
       setSignatureUncertain(true);
       const { value } = await request<SignatureLookup>(fetcher, path + "/customer-signature");
-      if (!matchesSignature(value, id) || (progress.customer_signature.state === "unknown" && !value.session)) {
+      if (!matchesSignature(value, id) || ((knownSession || progress.customer_signature.state === "unknown") && !value.session)) {
         throw new Error("無法核對原簽署，請重新查詢。");
       }
       if (value.state !== "pending") setSigningUrl(null);
-      holdSignature(!["not_started", "failed", "expired"].includes(value.state));
+      holdSignature(["not_started", "failed", "expired"].includes(value.state) ? false : "known");
       setLookup(value);
       setSignatureUncertain(false);
     })}>查詢原簽署</button>}
