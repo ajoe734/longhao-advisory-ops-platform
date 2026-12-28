@@ -42,7 +42,7 @@ export function StopPanels({ api, snapshot, onChanged }: Panel) {
       <a href={`#/reviews/${value.continued_from.review_case_id}`}>開啟前一版研究案</a>，舊結論可供參考，不能沿用確認。</p>}
     <Eligibility api={api} snapshot={snapshot} onChanged={onChanged} />
     {value.source_changes && <SourceChanges api={api} snapshot={snapshot} onChanged={onChanged} />}
-    {value.takeover?.required && <Takeover api={api} snapshot={snapshot} onChanged={onChanged} />}
+    {value.takeover?.required && value.selected_version_id && value.selected_version_id === value.report?.current_version_id && <Takeover key={value.selected_version_id} api={api} snapshot={snapshot} onChanged={onChanged} />}
   </>;
 }
 

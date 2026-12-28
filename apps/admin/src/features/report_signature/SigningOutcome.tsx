@@ -49,7 +49,7 @@ export function SigningOutcome({ api, reportVersionId, revision, onState, onRetr
   const [querying, setQuerying] = useState(false);
   const [message, setMessage] = useState("");
   // An unanswered query keeps its key, so asking again reads the same receipt.
-  const key = useRef<string | null>(null);
+  const key = useRef<{ request: string, value: string } | null>(null);
   // An answer that arrives after the signer went back to S07.1 must not bring S07.2 back.
   const live = useRef(true);
   useEffect(() => {
@@ -65,12 +65,12 @@ export function SigningOutcome({ api, reportVersionId, revision, onState, onRetr
   const { signature, reading, delivery, blocker } = value;
   const last = signature.attempts.at(-1);
 
-  async function query() {
+  async function query(request: string) {
     setQuerying(true);
     setMessage("");
-    key.current ??= idempotencyKey("query_original_signature");
+    if (key.current?.request !== request) key.current = { request, value: idempotencyKey("query_original_signature") };
     try {
-      const { result } = await api.queryOriginalSignature(reportVersionId, key.current);
+      const { result } = await api.queryOriginalSignature(reportVersionId, request, key.current.value);
       if (!live.current) return;
       key.current = null;
       setMessage(events[`query_${result}`] ?? "已查詢原筆。");
@@ -123,7 +123,7 @@ export function SigningOutcome({ api, reportVersionId, revision, onState, onRetr
         {reading.state === "blocked" && blocker.code !== "package_replaced" && "簽署保留有效，修復後由系統以原簽署包自動發布一次，同一內容不需重簽。須修改研究內容時，請回研究頁建立新版並重新簽署。"}</p></section>}
     <p role="status">{message}</p>
     <div className="m07-actions">
-      {signature.can_query && <button type="button" disabled={querying} aria-busy={querying} onClick={() => void query()}>查詢原簽署</button>}
+      {signature.can_query && last && <button type="button" disabled={querying} aria-busy={querying} onClick={() => void query(last.signature_request_id)}>查詢原簽署</button>}
       {signature.can_retry && <button type="button" onClick={onRetry}>返回簽署重試</button>}
       {signature.state === "not_requested" && <button type="button" onClick={onRetry}>返回簽署</button>}
       {blocker && <a href={blocker.open === "decision" ? `#/research/candidates/decision-inbox?case=${blocker.target_id}`

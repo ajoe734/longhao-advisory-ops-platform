@@ -118,6 +118,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
           return route.fulfill({ status: 503, json: { status: 503, code: "signature_session_unconfirmed", retryable: true } });
         }
         if (pathname === queryPath && state.pending) {
+          assert.deepEqual(request.postDataJSON(), { signature_request_id: uid(70) });
           state.pending = false;
           state.signed = true;
           return route.fulfill({ json: { result: "established" } });

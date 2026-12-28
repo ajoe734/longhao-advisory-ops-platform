@@ -30,7 +30,7 @@ export interface M07Api {
   getSigningPackage(reportVersionId: string): Promise<SigningPackage>;
   getSigningOutcome(reportVersionId: string): Promise<SigningOutcomeModel>;
   listSigningCandidates(reportVersionId: string): Promise<SigningCandidate[]>;
-  queryOriginalSignature(reportVersionId: string, key: string): Promise<{ result: string }>;
+  queryOriginalSignature(reportVersionId: string, requestId: string, key: string): Promise<{ result: string }>;
   requestSigningBatch(body: Record<string, unknown>, key: string): Promise<SigningBatch>;
   findSigningBatch(key: string): Promise<SigningBatch>;
   getSigningBatch(id: string): Promise<SigningBatch>;
@@ -105,8 +105,8 @@ export class FetchM07Api implements M07Api {
     return (await this.fresh<{ items: SigningCandidate[] }>(`/report-versions/${encodeURIComponent(reportVersionId)}/signing-candidates`)).items;
   }
   /** Asks about the request already sent. It never opens another signing session. */
-  async queryOriginalSignature(reportVersionId: string, key: string) {
-    return (await this.command<{ result: string }>("POST", `/report-versions/${encodeURIComponent(reportVersionId)}/signature-query`, {}, key)).value;
+  async queryOriginalSignature(reportVersionId: string, requestId: string, key: string) {
+    return (await this.command<{ result: string }>("POST", `/report-versions/${encodeURIComponent(reportVersionId)}/signature-query`, { signature_request_id: requestId }, key)).value;
   }
   async requestSigningBatch(body: Record<string, unknown>, key: string) {
     return (await this.command<SigningBatch>("POST", "/signing-batches", body, key)).value;
