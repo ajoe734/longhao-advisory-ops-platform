@@ -307,3 +307,22 @@ run_crm_regression $(awk '/^FAILED qa/{print $2}' /tmp/ux16-521386.log) qa/test_
 - `1927832c09d54bc8253510b8efa9deb3db099737` 執行 `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering`，退出 1，公司名單 22 過，分析 1 失敗。
 - 第一輪公開投影版另跑 `qa/test_ux_v5_opportunity.py qa/test_ux_v4_crm.py`，退出 0，110 過。`tests/modules/analytics` 退出 1，379 過、13 xfailed、1 失敗，僅上述同案。最終程式版 f2c62969 重跑 `tests/modules/crm`，退出 0，230 過。
 - `python scripts/validate_docs.py`、`python scripts/validate_contracts.py` 均退出 0，321 操作、634 schemas、76 事件、584 正例、597 反例。未改共用 API、事件、migration 或畫面。服務投影限制見 [增量提案](../../../database/proposals/ux-v5/attribution/crm-attribution-contract.md)。此次沒有啟動瀏覽器或外部驗收。PR #678 新候選須由 Claude 獨審及同版 CI 驗證，母卡接回範圍不變。
+
+## PR #678 同步 #684 後的回歸與重新交審
+
+舊候選 `580fe6a5c5964ddc82082c5283398b519593c382` 的 [CI 52149002298](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52149002298/job/161255283330) 有一項失敗。Antigravity 對該版的核准只保留為歷史。原工作樹無已追蹤檔案修改，既有 apps/admin/node_modules 連結未提交。以舊候選為第一父版本，正常合併 `origin/dev` 的 `2a3368bcf5ddd06321de397378f39c1f663351a5`（含 `a3738cf1d39b7f32742c4e476238ffb0b3c0000b` 及 #619），產生 `09ab7aaaadbd90d3a1472f53d75c2aab42538a39`。相對 dev 的 15 檔均在本卡範圍內。合併未改 CRM 程式與測試，以下驗證後只補本文。
+
+原反例為 `tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering`。舊版第一筆 interested 在 synthetic_seed.py 的 call 收到 422，錯誤欄位為 contacted_at。#684 補上 contacted_at、channel、need_summary 及 deferred 的 next_step_due_at。相同命令現已驗到收據反序後歷史仍依序顯示 interested、deferred、declined。本卡未重套分析修正或放寬斷言。
+
+沿用上文 run_crm_regression，以 python3（3.12.3）執行，將 --tb=short 替換為 --tb=line。下表每列獨立執行，除首列前後對照外均為合併版，無 skip。預期失敗另列。
+
+| run_crm_regression 參數 | 退出碼 | 結果 |
+| --- | --- | --- |
+| tests/modules/analytics/test_ux5_remaining_product_gaps.py -k g6_g9_historical | 1 → 0 | 舊版 1 失敗、44 未選，合併版 1 過、52 未選 |
+| tests/modules/crm | 0 | 230 過，包含本文 G01–G11、G14、G17–G20、G24、G26 對照、公開契約重送及 jsdom |
+| tests/modules/ownership_pool | 0 | 274 過，含 PG 認領競爭及租戶隔離 |
+| tests/modules/analytics | 0 | 388 過、13 xfailed |
+| tests/modules/bonus/test_ux5_bonus_subflow_behavior.py | 0 | 8 過、12 xfailed |
+| qa/test_ux_v5_opportunity.py qa/test_ux_v4_crm.py qa/test_ux_v4_uat.py qa/test_ux_v4_finance.py qa/test_synthetic_world.py tests/diagnostics/test_ux5_bonus_refund_chain.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py | 0 | 155 過，包含前輪 18 個公開契約反例 |
+
+`python3 scripts/validate_docs.py` 與 `python3 scripts/validate_contracts.py` 均退出 0，涵蓋 321 操作、634 schemas、76 事件、584 正例、597 反例。未新增 migration 或正式 HTTP 欄位。上限、冷卻期與審核角色仍待核定。Antigravity 前輪提醒 _comparison_limits 在同月多客群可能額外列出跨群 multiple_changes，留母卡正式整合時確認。UX5-ATTRIBUTION 仍接回公開契約、實際畫面、跨模組及外部驗收。本機未跑瀏覽器或外部服務。新候選需重新審查，保留 Claude 獨審要求，資格及容量交由原生入口核定。同版完整 CI 由 PR 觸發，結果另見候選紀錄。
