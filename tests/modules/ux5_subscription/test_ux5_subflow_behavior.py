@@ -1463,6 +1463,23 @@ def test_uc04_b_the_decision_sheet_agrees_with_acceptance_for_two_services(harne
         assert reply.body["code"] == "gate_not_satisfied"
 
 
+def _assert_termination_history(harness, contract_id, *, was_effective):
+    """Check the authoritative read against the actual events, including the landing version."""
+    view = harness.call("contract-operator", "GET", f"/contracts/{contract_id}").body
+    assert view["state"] == "terminated"
+    stream = [e for e in harness.m02_state().outbox.values()
+              if e.aggregate_type == "contract" and e.aggregate_id == contract_id]
+    ended, = [e for e in stream if e.event_type == "contract.terminated"]
+    assert (view["tenant_id"], view["id"], view["customer_id"], view["version"], view["terminated_at"]) == (
+        ended.tenant_id, ended.payload["contract_id"], ended.payload["customer_id"],
+        ended.aggregate_version, ended.payload["terminated_at"])
+    starts = [e.payload["effective_at"] for e in stream if e.event_type == "contract.effective"]
+    if was_effective:
+        assert view["effective_at"] and starts == [view["effective_at"]]
+    else:
+        assert view["effective_at"] is None and not starts
+
+
 def test_two_service_termination_before_payment_revokes_both_entitlements(harness):
     """UC-03-C / UC-04. A customer's original notice also applies before either service starts."""
     h = harness
@@ -1480,6 +1497,7 @@ def test_two_service_termination_before_payment_revokes_both_entitlements(harnes
                    {**terms, "customer_request_evidence_id": original.asset_id}, etag=current.etag, expect=(200,))
     assert ended.body["state"] == "terminated"
     h.world.tick()
+    _assert_termination_history(h, contract, was_effective=False)
     rows = h.call("member-a", "GET", f"/customers/{customer}/entitlements").body["items"]
     assert {row["service_code"]: row["state"] for row in rows if row["contract_id"] == contract} == {
         code: "revoked" for code in TWO_SERVICES
@@ -2590,11 +2608,7 @@ def test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_cont
     assert term.body["state"] == "terminated" and term.body["version"] == 4
     harness.world.tick()
 
-    term_events = [
-        e for e in harness.m02_state().outbox.values()
-        if e.event_type == "contract.terminated" and e.payload.get("contract_id") == contract_b
-    ]
-    assert len(term_events) == 1
+    _assert_termination_history(harness, contract_b, was_effective=True)
     refund_jobs = [
         j for j in harness.m02_state().jobs.values()
         if j.kind == "refund_review" and j.payload.get("contract_id") == contract_b
