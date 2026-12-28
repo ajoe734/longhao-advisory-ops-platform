@@ -320,7 +320,14 @@ test("without capacity nothing can be accepted, and a later start needs the cust
   assert.ok(submitButton(ui).disabled);
   ui.pick("目前無合格容量，客戶已同意較晚起始");
   await ui.waitFor("客戶同意新起始的證據 ID");
-  ui.type("約定服務起始", "2027-02-01T09:00");
+  ui.type("約定服務起始", "2020-02-01T09:00");
+  ui.type("客戶同意新起始的證據 ID", uuid(61));
+  await delay(20);
+  assert.ok(submitButton(ui).disabled, "a past date cannot be a later start");
+  await ui.waitFor("延後起始必須選擇未來時間");
+  submitButton(ui).click();
+  assert.equal(ui.posts.length, 0);
+  ui.type("約定服務起始", "2099-02-01T09:00");
   await delay(20);
   assert.ok(submitButton(ui).disabled, "consent evidence is missing");
   ui.type("客戶同意新起始的證據 ID", "invalid");
@@ -331,12 +338,24 @@ test("without capacity nothing can be accepted, and a later start needs the cust
   assert.equal(ui.posts.length, 0);
   ui.type("客戶同意新起始的證據 ID", uuid(62));
   await until(() => !submitButton(ui).disabled, "consented later start");
-  ui.type("約定服務起始", "2027-02-02T09:00");
+  const clock = t.mock.method(ui.document.defaultView.Date, "now", () => Date.parse("2099-02-01T01:00:00Z"));
+  try {
+    submitButton(ui).click();
+    await until(() => submitButton(ui).disabled && !ui.field("客戶同意新起始的證據 ID").value, "start elapsed while open");
+    assert.equal(ui.posts.length, 0);
+  } finally {
+    clock.mock.restore();
+  }
+  ui.type("約定服務起始", "2099-02-01T10:00");
+  ui.type("客戶同意新起始的證據 ID", uuid(64));
+  await until(() => !submitButton(ui).disabled, "replacement start and evidence");
+  ui.type("約定服務起始", "2099-02-02T09:00");
   await until(() => submitButton(ui).disabled && !ui.field("客戶同意新起始的證據 ID").value, "date change clears consent");
   ui.type("客戶同意新起始的證據 ID", uuid(63));
   await until(() => !submitButton(ui).disabled, "new date consent");
   submitButton(ui).click();
   await until(() => ui.posts.length === 1, "acceptance");
+  assert.equal(ui.posts[0].body.intended_effective_at, "2099-02-02T01:00:00.000Z");
   assert.equal(ui.posts[0].body.service_capacity, "later_start");
   assert.equal(ui.posts[0].body.start_consent_evidence_id, uuid(63));
 });

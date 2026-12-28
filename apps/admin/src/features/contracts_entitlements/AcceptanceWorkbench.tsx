@@ -110,13 +110,20 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
   const asksCustomer = decision === "request_changes" && items.includes("customer_data");
   // A list read again can have lost an item that was chosen before.
   const fields = chosen.filter(code => returnable?.some(row => row.code === code));
-  const agreedStart = startsAt ? new Date(startsAt + ":00+08:00").toISOString() : undefined;
+  const startMs = Date.parse(startsAt + "+08:00");
+  const agreedStart = Number.isFinite(startMs) ? new Date(startMs).toISOString() : undefined;
+  const invalidStart = !!startsAt && (!agreedStart || (capacity === "later_start" && startMs <= Date.now()));
   const validConsent = evidenceUuid.test(consentId.trim());
   const ready = decision === "accept"
-    ? allGatesPass && (capacity === "confirmed" || (capacity === "later_start" && !!agreedStart && validConsent))
+    ? allGatesPass && !invalidStart && (capacity === "confirmed" || (capacity === "later_start" && !!agreedStart && validConsent))
     : decision === "request_changes" ? items.length > 0 && (!asksCustomer || noReceipt || (fields.length > 0 && fields.length <= 20)) : decision === "reject";
   const submit = async () => {
     if (submitting.current || !canDecide || !decision || !ready || !reasonCode.trim()) return;
+    // The agreed time may have passed while the drawer was open.
+    if (decision === "accept" && capacity === "later_start" && startMs <= Date.now()) {
+      setConsentId("");
+      return;
+    }
     submitting.current = true;
     setBusy(true);
     try {
@@ -202,6 +209,9 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
             : !allGatesPass && <p role="alert">尚有必要審查未通過，無法承接；仍可退回補正或不承接。</p>}
           <label>約定服務起始（臺北時間{capacity === "later_start" ? "" : "，留空為承接時"}）
             <input type="datetime-local" readOnly={locked || !capacity || capacity === "none"} required={capacity === "later_start"} value={startsAt} onChange={event => { setStartsAt(event.target.value); setConsentId(""); }} /></label>
+          {invalidStart && <p role="alert">{capacity === "later_start"
+            ? "延後起始必須選擇未來時間。請與客戶重新約定，並提供新日期的同意證據。"
+            : "請核對約定服務起始時間。"}</p>}
           {capacity === "later_start" && <label>客戶同意新起始的證據 ID
             <input readOnly={locked} required value={consentId} onChange={event => setConsentId(event.target.value)} /></label>}
           {capacity === "later_start" && consentId && !validConsent && <p role="alert">請核對新起始同意證據的 UUID 格式。</p>}
