@@ -5572,16 +5572,18 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self._r5_tick(cfg, late)
         self.assertIn(run_id, self.transfer(transfer_id="r8-f2").error)
 
-    def test_r8_finding2_a_copy_without_its_workers_is_not_saved(self) -> None:
+    def test_r8_finding2_a_copy_that_lost_a_section_is_not_saved(self) -> None:
         cfg = self._configure_board_for_r3()
-        with self._r5_inbox(cfg):
-            self._r5_dispatch(cfg, runtime_repo.load_runtime_state(cfg), limit=1)
-        state = runtime_repo.load_runtime_state(cfg)
+        run_id = self._r6_reaped_inbox(cfg)
         before = self.state_file.read_bytes()
-        del state["workers"]
-        with self.assertRaises(runtime_repo.RuntimeStateLost):
-            runtime_repo.save_runtime_state(cfg, state)
-        self.assertEqual(self.state_file.read_bytes(), before)
+        for section in ("workers", "queue", "maintenance"):
+            with self.subTest(section=section):
+                state = runtime_repo.load_runtime_state(cfg)
+                del state[section]
+                with self.assertRaises(runtime_repo.RuntimeStateLost):
+                    runtime_repo.save_runtime_state(cfg, state)
+                self.assertEqual(self.state_file.read_bytes(), before)
+        self.assertIn(run_id, self.transfer(transfer_id="r8-f2-copy").error)
 
     def test_r8_finding2_state_from_an_older_release_is_still_migrated(self) -> None:
         cfg = self._configure_board_for_r3()

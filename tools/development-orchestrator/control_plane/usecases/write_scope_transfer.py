@@ -1472,7 +1472,7 @@ def guard_ended_run_reuse(
     status_file: Path,
     environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Refuse a run that already reported its end; its scopes may belong to someone else by now.
+    """Refuse a run that has already ended; its scopes may belong to someone else by now.
 
     Only a process the supervisor still tracks keeps its lease past a receipt.
     Everything else, above all someone reading an old inbox payload, needs a new
@@ -1511,7 +1511,7 @@ def guard_ended_run_reuse(
             return  # A board without a supervisor has no leases to protect.
     if ended or (reported and ended is None):
         raise SystemExit(
-            f"Run {run_id} already reported its end and holds no lease any more. Wait for a new dispatch; "
+            f"Run {run_id} has already ended and holds no lease any more. Wait for a new dispatch; "
             "it comes with its own ORCH_RUN_ID"
         )
 

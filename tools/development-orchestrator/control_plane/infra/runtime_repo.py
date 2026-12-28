@@ -1188,8 +1188,9 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     is minutes old, so the merge belongs here and not in the callers. A copy may
     create the file once; it cannot stand in for one that went missing.
     """
-    if isinstance(state, RuntimeState) and not isinstance(state.get("workers"), Mapping):
-        raise RuntimeStateIncomplete("this copy of the runtime state has lost its workers; load it again")
+    lost = set(_LEASE_SECTIONS) - _lease_sections_in(state) if isinstance(state, RuntimeState) else set()
+    if lost:  # The merge would read it as "removed on purpose".
+        raise RuntimeStateIncomplete(f"this copy of the runtime state has lost {', '.join(sorted(lost))}; load it again")
     prune_expired_reassignment_guards(state)
     migrated = migrate_state(state)
     state_path = _state_file_path(config)
