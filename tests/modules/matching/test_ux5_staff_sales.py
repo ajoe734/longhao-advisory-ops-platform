@@ -125,3 +125,42 @@ def test_replay_cannot_offer_changed_terms_under_the_same_version(platform, chan
     expected = deepcopy(before)
     next(row for row in expected["candidates"] if row["portfolio_ref"] == MODEL)["sale_status"] = "unknown"
     assert replay.json() == expected
+
+
+def test_repricing_during_evaluation_and_restoring_original_terms(platform, monkeypatch):
+    desk = Desk(platform)
+    _, _, *_, other = _prepare_catalog_checkout(platform)
+    before = desk.staff()
+    read = desk.inputs.read
+    inputs = read(desk.world.tenant_id, desk.customer)
+    original = inputs.offers[0]
+    assert original.portfolio_ref == MODEL and original.amount == "1200.00"
+
+    def post():
+        return desk.send(desk.path + "/evaluations", {"action": "evaluate"},
+                         version=before["version"], key="price-race")
+
+    def reprice_after_read(*subject):
+        snapshot = read(*subject)
+        patch.undo()
+        desk.inputs.set_catalog(inputs.listings, (replace(original, amount="2700.00"), *inputs.offers[1:]))
+        return snapshot
+
+    def amount(view):
+        return next(row["offer"]["amount"] for row in view["candidates"] if row["portfolio_ref"] == MODEL)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.inputs, "read", reprice_after_read)
+        first = post()
+    assert first.status_code == 200 and first.headers["Idempotency-Replayed"] == "false"
+    assert amount(first.json()) == original.amount
+    assert sales(first.json()) == {MODEL: "unknown", other: "available"}
+    latest = desk.staff()
+    assert amount(latest) == "2700.00" and sales(latest) == {MODEL: "available", other: "available"}
+
+    desk.inputs.set_catalog(inputs.listings, inputs.offers)
+    desk.world.tick()
+    saved = desk.saved()
+    restored = post()
+    assert restored.headers["Idempotency-Replayed"] == "true" and restored.json() == before
+    assert desk.saved() == saved
