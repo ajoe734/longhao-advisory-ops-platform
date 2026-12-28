@@ -743,12 +743,19 @@ for (const [name, reply, message] of [
   ["a changed case", () => problem(412, "stale_version"), /申辦內容已改變（原版本 7）/],
   ["a lost response", () => { throw new TypeError("synthetic disconnect"); }, /決策結果未知，勿重送。原版本 7/],
 ]) test(name + " keeps the draft and blocks another decision", async t => {
-  const ui = await open(t, { routes: { [acceptance]: reply } });
+  let assessment = review.suitability_assessment_id;
+  const ui = await open(t, { routes: { [acceptance]: reply,
+    ["GET " + appUrl + "/company-acceptance"]: () =>
+      Response.json({ ...review, suitability_assessment_id: assessment }, { headers: { ETag: '"7"' } }) } });
   ui.pick("不承接");
   ui.type("理由代碼", "CASE_CHECK");
   await until(() => !submitButton(ui).disabled, "refusal");
   submitButton(ui).click();
   await until(() => message.test(ui.text()), String(message));
+  assessment = uuid(92);
+  ui.button(name === "a changed case" ? "重載版本" : "查詢原筆").click();
+  await ui.waitFor(assessment);
+  assert.match(ui.text(), message);
   assert.equal(ui.field("理由代碼").value, "CASE_CHECK");
   assert.ok(ui.field("不承接").checked && submitButton(ui).disabled);
   submitButton(ui).click();
