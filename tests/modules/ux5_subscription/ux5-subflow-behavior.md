@@ -2903,3 +2903,21 @@ for file in "$d"/group*; do run_cases $(cat "$file"); done # C
 ```
 
 回歸版 B 106 過，C 四組並行各 26、26、26、25 過，退出碼全為 0。共 209 過、0 跳過，各組一則 TestClient 的 httpx 棄用警告。
+
+### 11.62 UC-04-C · 恢復開通命令與重播的員工權限
+
+#688 共同基底 64e71ab37992415c4fefa7ef52a0a13a6b97f50a，dev 04403c090d633c0a865cdd1f23fa7d3928461351。舊版 6a858abe5bd0be71607f00d5a07421c732dc2751，程式與測試 6adb2cbf8920abfa682c131ad7bfb3d30e1cd847。沿用 §11.51 差異表與 §11.58 的 export、run_cases。未改畫面、事件、API、migration 或 RBAC。
+
+|觸發／驗收|依據與修改|重現與結果|限制|
+|---|---|---|---|
+|直接要求恢復開通，或撤權後以相同身分與鍵重播|api/openapi.yaml retry_subscription_activation、config/rbac-matrix.csv 與 subscriptions/http.py 原有限制。apps/api/src/modules/subscriptions/service.py 的 retry_activation 在讀取重播紀錄前檢查 M02 ActorContext 的 staff 與 contract_operator|tests/modules/subscriptions/test_restart.py 的 A 在舊版加該例後，company_acceptor 未被拒絕，1 敗退出 1。修後 A 1 過退出 0。首次操作及 SQLite 重啟後重播均拒絕非作業員及 customer、service、integration。合法作業員成功且重播後仍僅一筆恢復稽核|測試用合成身分、假網站。未發現原 HTTP 入口可繞過授權|
+|開通及持久化回歸|tests/diagnostics/test_ux5_subscription_persistence.py 的 _LiveSync.retry 改用正式角色物件|B 6、C 12、D 12、E 24，共 54 過，均退出 0，無跳過。C、D 分別篩除 9、91 例。B–D 各一則 TestClient 棄用警告|E 使用隔離 PG 與提案 SQL，未部署正式持久化。OpenAPI 稽核名稱 m02.retry_subscription_activation 與既有服務 m02.retry_activation_sync 不一致，待契約 steward 核對|
+|跨卡與 operational_acceptance_sha、ux_v5_acceptance_report|[前版快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52283377787/job/161688819078)|M10 訂閱數與 G14 預覽 409、M11 記憶庫及 PG 缺序共四敗，四項後續工作跳過|§11.59 依賴仍在，兩驗收均缺。待同版快檢、獨審、完整 CI、Windows 1440×900 繁中與合併驗收|
+
+```bash
+run_cases tests/modules/subscriptions/test_restart.py -k requires_operator # A
+run_cases tests/modules/subscriptions # B
+run_cases qa/test_ux_v5_subscriptions.py -k activation # C
+run_cases tests/modules/ux5_subscription -k uc04_c # D
+run_cases tests/diagnostics/test_ux5_subscription_persistence.py # E
+```
