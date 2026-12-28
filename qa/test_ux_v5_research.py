@@ -1095,3 +1095,20 @@ def test_return_expired_reservation(desk, monkeypatch):
     monkeypatch.setattr(desk.world.service("M07", "service"), "_clock", lambda: utc_now() + timedelta(minutes=6))
     assert desk.sign(version).status_code == 409
     assert not desk.provider._sessions and desk.count() == (0, 0, 0)
+
+
+def test_return_batch_expires_between_reservations(desk, monkeypatch):
+    first, second = same_text_pair(desk)
+    service = desk.world.service("M07", "service")
+
+    def advance():
+        monkeypatch.setattr(service, "_clock", lambda: utc_now() + timedelta(days=31))
+
+    between_sends(desk, monkeypatch, advance)
+    batch = desk.post("/signing-batches", {
+        "items": [item(first), item(second)], "exclusions": [],
+        "credential_id": desk.credential, "signing_intent_confirmed": True,
+    })
+    assert batch.status_code == 202, batch.text
+    assert [row["state"] for row in batch.json()["items"]] == ["unknown", "not_sent"]
+    assert len(desk.provider._sessions) == 1 and desk.count() == (1, 0, 0)

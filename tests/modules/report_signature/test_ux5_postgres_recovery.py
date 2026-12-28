@@ -1783,3 +1783,35 @@ def test_parked_requests_do_not_starve_later_expiries(pg):
     result = SignatureExpiryReconciler(_repository(pg.dsn), later.provider, tenant_id=TENANT).run_once("worker-1", limit=1)
     assert (result.expired, result.manual_review) == (1, 0)
     assert _repository(pg.dsn).snapshot().signature_requests[TENANT, session["id"]].status == "expired"
+
+
+@pytest.mark.parametrize("source", ["worker", "callback"])
+def test_provider_conflict_remains_fenced_across_restarts(pg, source):
+    provider = _Provider(ttl=timedelta(seconds=-1), status="verified") if source == "worker" else _Provider(status="cancelled")
+    first = _Desk(pg.dsn, provider=provider)
+    version = first.frozen()
+    session = first.sign(version).data
+    if source == "worker":
+        assert SignatureExpiryReconciler(first.repository, provider, tenant_id=TENANT).run_once("expiry").manual_review == 1
+    else:
+        cancelled = SigningDesk(first.service).query_original(
+            first.signer, version["id"], session["id"], idempotency_key="cancelled-query")
+        assert cancelled.data["result"] == "cancelled"
+
+    second = _Desk(pg.dsn, offset=60, provider=_Provider(status="failed"))
+    if source == "worker":
+        conflict = SigningDesk(second.service).query_original(
+            second.signer, version["id"], session["id"], idempotency_key="after-worker")
+        assert conflict.data["result"] == "unknown"
+    else:
+        assert second.callback(session, version).data["status"] == "quarantined"
+
+    third = _Desk(pg.dsn, offset=120)
+    result = SigningDesk(third.service).signature_status(third.signer, version["id"])
+    assert result["state"] == "mismatch" and not result["can_retry"]
+    expected = third.repository.snapshot().versions[TENANT, version["id"]].version
+    with pytest.raises(ConflictError) as stopped:
+        third.sign(version, "retry-forbidden", expected=expected)
+    assert stopped.value.code == "provider_receipt_conflict"
+    counts = _counts(pg)
+    assert (counts["report.signature_request"], counts["report.signature"]) == (1, 0)
