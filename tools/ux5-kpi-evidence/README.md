@@ -39,3 +39,35 @@ python3 -B tools/ux5-kpi-evidence/run_kpi.py --pair "$RUN_ID-$ATTEMPT" "$TOOL_SH
 ## 首輪實跑與修正
 
 [52322203248 第 1 輪](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52322203248) 工具 229dd0ed0b57102a12138ca691d63ecae13bdd91。Chrome、Windows Edge 各 7 通過、6 失敗、3 未執行，原件檢查通過，完整性退出 1。兩邊 E01、N01-1、N01-3、E02、control、cost-drill、restricted 通過。N01-2 同期成本不足，N01-4、dispatch、N01-5 無正式入口，replenished 無補件，競爭、未知、恢復無原請求。denied 已見銷售 403 與提示，但等待整頁 networkidle 超時，尚未操作重試。本次修正 kpi.mjs open 與 denied，改等拒絕提示及實際重試回應，run_kpi.py denial 要求兩個相異 correlation、同範圍、同角色、同 403。新輪獨立核對，不沿用舊圖。
+
+## PR #701 第二輪與 G14 退修
+
+工具 `b50352666742146ae6e32e844536b541fa12f47a` 的 [52322942583 第 1 次執行](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52322942583) 保留兩份獨立判決。Chrome 和 Windows Edge 各 8 passed、5 failed、3 not_run。每份 13 張圖。依上方命令以 `52322942583-1` 與下列日誌摘要重驗，兩份原件、清單和配對一致，完整流程以 `incomplete UC-21-H` 退出 1。denied 的 403 與重試均已核實，其餘七項通過列同首輪。
+
+| 通道 | Receipt SHA256 |
+|---|---|
+| chrome | `86f6810996abb627855101604dca4fa900f3f8609864277a57cf7d5190e5597e` |
+| msedge | `bd7553c156dfae2cde6e788f49109f297e971bc9959fa841e0d9a69819f8d672` |
+
+以下逐項交回 UX5-KPI，由母卡協調來源卡。此表不變更來源卡狀態。
+
+| 列 | 實測結果與接回位置 |
+|---|---|
+| N01-2 | failed，正式同期成本 unavailable。LEDGER、BONUS 核清冊與追調，SERVICE 補服務成本來源 |
+| N01-4 | failed，無正式改善承接入口。KPI 接改善 port，ATTRIBUTION、SERVICE 接目標工作 |
+| dispatch | failed，無正式派補入口。KPI 接資料缺口 port，來源模組承接責任人 |
+| replenished | failed，補件後來源仍 unavailable。LEDGER、BONUS、SERVICE 供正式來源後由 KPI 重查 |
+| N01-5 | failed，無改善工作回讀入口。KPI 依工作識別碼接 ATTRIBUTION、SERVICE 的同群組結果及帳務來源 |
+| conflict | not_run，工作建立後才有競爭版本，由 KPI 及目標模組重驗 |
+| unknown | not_run，缺可送出的正式請求，由 KPI 與 FOUNDATION 驗證結果未知狀態 |
+| recover | not_run，缺合法原請求，由 KPI 與 FOUNDATION 驗證原鍵、版本及內容重送 |
+
+[原 quick-checks](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52322942548/job/161822191271) 在 G14 退款預覽收到 409。合併提交 `effa855ae525222b1742404255a09a513a870d35` 保留原工具提交，納入 [#692](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/692) 的 dev `640649903569935fa3451967f363dddb0c3f2010`。CRM 的 earned_refund_window 使月末認列足以退款，未改固定產品 SHA。原失敗單測重跑 1 passed，退出 0。重驗命令如下。
+
+```sh
+export PYTHONPATH=.:apps/api/src
+python3 -B -m pytest -q tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling --tb=short
+python3 -B -m pytest -q tests/modules/crm --tb=short
+```
+
+新工具候選由 PR head 與當輪 receipt 綁定。逐張獨審須取新輪兩份原件。舊輪、合成對照與 G14 通過均不能補足產品或治理缺件。
