@@ -144,7 +144,7 @@ test("an unknown signature is looked up at its source and never re-signed from h
   ui.button("查詢原簽署").click();
   await ui.waitFor("原簽署事件 synthetic-session-1");
   assert.match(ui.text(), /最後查詢 2026年12月21日.*結果查明前不可要求客戶重新簽署/);
-  assert.equal(ui.button("建立契約客簽"), undefined);
+  assert.equal(Boolean(ui.button("建立契約客簽")), false);
   assert.deepEqual(ui.posts, []);
 });
 
@@ -524,6 +524,28 @@ for (const revision of [false, true]) test("unknown customer signature blocks a 
   assert.equal(Boolean(ui.button(label)), false);
   assert.match(matrix(ui, "客簽").textContent, /等待客戶簽署/);
   assert.deepEqual(ui.posts.map(row => [row.url, row.etag]), [[appUrl + "/customer-signature", '"7"']]);
+});
+
+test("unknown customer signature survives a pending projection until verified", async t => {
+  const states = ["unknown", "pending", "verified"];
+  const ui = openCase(t, { identity: member, routes: {
+    ["GET " + progressUrl]: () => {
+      const state = states.shift();
+      return Response.json(state === "verified" ? progress : {
+        ...progress, state: "draft", package_sha256: "a".repeat(64), customer_signature: { state, at: null, id: null },
+      });
+    },
+  } });
+  await ui.waitFor("簽署結果待查");
+  const previous = ui.button("重新查詢");
+  previous.click();
+  await until(() => !previous.isConnected && ui.button("查詢原簽署"), "pending projection");
+  assert.equal(Boolean(ui.button("建立契約客簽")), false);
+  assert.match(ui.text(), /簽署結果待查/);
+  ui.button("重新查詢").click();
+  await until(() => matrix(ui, "客簽")?.textContent.includes("已驗證"), "verified signature");
+  assert.doesNotMatch(ui.text(), /簽署結果待查/);
+  assert.deepEqual(ui.posts, []);
 });
 
 test("lost customer signature response requires an original session lookup before a new attempt", async t => {

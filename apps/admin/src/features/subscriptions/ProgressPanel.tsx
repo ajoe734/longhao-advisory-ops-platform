@@ -111,6 +111,16 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
     return () => { active = false; };
   }, [source, attempt]);
 
+  useEffect(() => {
+    if (!member || read?.source !== source || read.kind !== "ready") return;
+    const progress = read.progress;
+    if (progress.customer_signature.state === "unknown") {
+      setSignatureHold({ source, packageId: progress.package_version_id });
+    } else if (progress.customer_signature.state === "verified" && !progress.can_revise) {
+      setSignatureHold(undefined);
+    }
+  }, [member, read, source]);
+
   if (read?.source !== source || read.attempt !== attempt) return <StatePanel kind="loading" title="訂閱進度" />;
   if (read.kind === "absent") return null;
   if (read.kind === "denied") return <StatePanel kind="denied" title="目前無權查看訂閱進度" reference={read.reference} />;
