@@ -13,6 +13,7 @@ from typing import Any
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.agora_review.domain import wire_time
+from modules.legendflow_delivery.domain import DependencyUnavailableError as DeliveryUnavailable
 from modules.legendflow_delivery.ports import CommonReportGrant
 from modules.publication.domain import DependencyUnavailableError as PublicationUnavailable
 from modules.publication.domain import NotFoundError as PublicationNotFound
@@ -205,10 +206,10 @@ class SigningView:
         published = {row.recommendation_version_id for row in publications if row.state == "published"}
         readable, linked = False, False
         if signature["state"] == "verified" and published:
-            linked = self.world.service("M08", "service").readable_publication(version, kind, ref, now) is not None
             try:
+                linked = self.world.service("M08", "service").readable_publication(version, kind, ref, now) is not None
                 stored = self.world.service("M09", "report_access").content_sha256(tenant, version.id)
-            except (LookupError, AttributeError):
+            except (LookupError, AttributeError, TimeoutError, DeliveryUnavailable, PublicationUnavailable):
                 stored = None
             readable = linked and stored == version.report_content_sha256
         text = self._text(version) is not None
@@ -373,7 +374,7 @@ def bundle_ready(world: SyntheticWorld, version) -> bool:
     bundles, tenant = world.service("M08", "report_bundles"), version.tenant_id
     content = world.modules["M08"].repository.read(lambda state: {
         key: state.versions[tenant, key].content_sha256 for key in version.recommendation_version_ids if (tenant, key) in state.versions})
-    if bundles is None or not content:
+    if bundles is None or not content or set(content) != set(version.recommendation_version_ids):
         return False
     try:
         found = [bundles.verify(tenant, version.id, key, digest) for key, digest in content.items()]

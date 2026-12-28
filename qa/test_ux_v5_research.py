@@ -1389,6 +1389,7 @@ def test_repair_reading_outage(desk, monkeypatch):
 
     _, version = desk.ready(decision_handoff(desk.client))
     assert desk.answer(version, desk.sign(version).json()) == "accepted"
+    evidence = desk.outcome(version)["signature"]["evidence"]
     for error in (TimeoutError(), DependencyUnavailableError("synthetic outage")):
         def unavailable(*args):
             raise error
@@ -1397,6 +1398,8 @@ def test_repair_reading_outage(desk, monkeypatch):
             patch.setattr(desk.world.service("M09", "report_access"), "content_sha256", unavailable)
             outcome = desk.outcome(version)
             assert outcome["signature"]["state"] == "verified" and outcome["reading"]["state"] == "blocked"
+            assert outcome["signature"]["evidence"] == evidence and not outcome["reading"]["readable"]
+            assert outcome["blocker"]["code"] == "report_not_readable" and outcome["blocker"]["open"] == "publication"
     assert desk.outcome(version)["reading"]["state"] == "readable"
     assert desk.count() == (1, 1, 1)
 
