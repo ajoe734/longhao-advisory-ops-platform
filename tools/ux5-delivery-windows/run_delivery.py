@@ -84,12 +84,28 @@ def pytest_collection_finish(session):
 
 def observer(row, code):
     target = None
+    partial = code.co_name.startswith("test_uc08_b_n01_")
+    seen = {"send": 0, "lookup": 0}
+
+    def snapshot(frame):
+        # TestClient performs reconciliation on another thread. Read the same
+        # call histories used by the product assertions after each test step.
+        port = frame.f_locals.get("port")
+        if port is None:
+            return
+        for op, index in [("send", 2), ("lookup", 1)]:
+            calls = getattr(getattr(port, op), "call_args_list", ())
+            for call in calls[seen[op]:]:
+                row["effects"].append(dict(op=op, key=str(call.args[index]), line=row["lines"][-1]))
+                seen[op] += 1
 
     def trace(frame, event, result):
         nonlocal target
         if frame.f_code is code:
             target = frame
-            if event == "return" and code.co_name.startswith("test_uc08_b_n01_"):
+            if partial and event in ("line", "return") and row["lines"]:
+                snapshot(frame)
+            if event == "return" and partial:
                 row["keys"] = {label: str(frame.f_locals.get("key_" + suffix, ""))
                                for suffix, label in zip("abc", ("delivered", "unknown", "failed"))}
             if event == "line":
@@ -106,7 +122,8 @@ def observer(row, code):
                     key=req.headers.get("idempotency-key"), version=req.headers.get("if-match"),
                     replay=result.headers.get("idempotency-replayed"), line=target.f_lineno))
             return trace
-        if event == "call" and name == "_increment_mock_call":
+        # G18 resets the lookup mock mid-test. Observe each synchronous call.
+        if not partial and event == "call" and name == "_increment_mock_call":
             local = target.f_locals
             port = local.get("port") or local.get("channel")
             if port is not None:

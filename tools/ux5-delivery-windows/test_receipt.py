@@ -7,6 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import run_delivery as d
@@ -90,6 +91,29 @@ class Integrity(unittest.TestCase):
         row["effects"][1]["key"] = "wrong"
         with self.assertRaises(ValueError):
             d.check_effects(row)
+
+    def test_http_worker_lookups_are_counted(self):
+        def test_uc08_b_n01_threaded():
+            key_a, key_b, key_c = "a", "b", "c"
+            port = SimpleNamespace(send=Mock(), lookup=Mock())
+            port.send("ch", "message", key_b)
+            for _ in range(5):
+                port.lookup("ch", key_b)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for _ in range(2):
+                    pool.submit(port.lookup, "ch", key_b).result()
+            return port.lookup.call_count
+
+        row = dict(lines=[], effects=[])
+        old = sys.gettrace()
+        try:
+            sys.settrace(d.observer(row, test_uc08_b_n01_threaded.__code__))
+            actual = test_uc08_b_n01_threaded()
+        finally:
+            sys.settrace(old)
+        self.assertEqual(actual, 7)
+        self.assertEqual([e["op"] for e in row["effects"]], ["send"] + ["lookup"] * actual)
+        self.assertEqual(row["keys"]["unknown"], "b")
 
     def test_recovery_order_and_replay(self):
         events = [dict(key=key, op=op) for key, ops in [
