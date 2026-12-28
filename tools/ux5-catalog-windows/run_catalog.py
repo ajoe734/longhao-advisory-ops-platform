@@ -226,13 +226,32 @@ def check_trace(root, meta, name):
         require(s["sha256"] == image_hash(root, label), label + " PNG digest")
 
 
-def check_tap(text, expected):
+def check_tap(text, expected, exit_code):
+    """Attribute a failing case only when the entire TAP and exit agree."""
     lines = text.splitlines()
-    require([line for line in lines if re.match(r"^(?:not )?ok \d+", line)] ==
-            [f"ok {i} - {title}" for i, title in enumerate(expected, 1)], "TAP cases")
-    for key, count in dict(tests=len(expected), pass_=len(expected), fail=0, skipped=0, cancelled=0, todo=0).items():
+    cases = [line for line in lines if re.match(r"^(?:not )?ok \d+", line)]
+    failures = {}
+    for i, (name, title) in enumerate(expected.items(), 1):
+        ok = f"ok {i} - {title}"
+        line = cases[i - 1] if i <= len(cases) else "missing " + ok
+        if line == "not " + ok:
+            block = text.split(line, 1)[1].split("# Subtest:", 1)[0]
+            error = re.search(r"^\s*error: *([^\r\n]+)", block, re.M)
+            source = re.search(r"(?:catalog-layout\.test|catalog)\.mjs:\d+:\d+", block)
+            failures[name] = " · ".join(filter(None, [line, error and error[1], source and source[0]]))
+        else:
+            require(line == ok, "TAP case " + line)
+    first = next(iter(failures.values()), "")
+    prefix = first + " · " if first else ""
+    require(len(cases) == len(expected) and [s for s in lines if s.startswith("1..")] == [f"1..{len(expected)}"],
+            prefix + "TAP plan")
+    for key, count in dict(tests=len(expected), pass_=len(expected) - len(failures),
+                           fail=len(failures), skipped=0, cancelled=0, todo=0).items():
         key = key.rstrip("_")
-        require([line for line in lines if line.startswith("# " + key + " ")] == [f"# {key} {count}"], "TAP " + key)
+        require([line for line in lines if line.startswith("# " + key + " ")] == [f"# {key} {count}"],
+                prefix + "TAP " + key)
+    require(exit_code == (1 if failures else 0), prefix + f"exit {exit_code}")
+    return failures
 
 
 def check_browser(root, meta, kind):
@@ -247,27 +266,53 @@ def check_browser(root, meta, kind):
     return actual
 
 
-def check_main(root, meta):
-    text = (root / "catalog.tap").read_text(encoding="utf8")
-    check_tap(text, [LAYOUT])
+EVIDENCE_ERRORS = (ValueError, OSError, KeyError, IndexError, TypeError)
+
+
+def check_main(root, meta, text):
     requests = read(root / "layout-requests.json")
     require(requests["run"] == meta and requests["calls"] and
             all(200 <= c["status"] < 300 for c in requests["calls"]), "layout requests")
     require(sum(c["path"].endswith("/sync-checks") for c in requests["calls"]) == 4, "layout lookups")
+    failures = {}
     for label in MAIN:
-        require(text.count(f"{PRODUCT} {label} 1440×900 zh-TW page/screen ") == 1, label + " TAP")
-        require(image_hash(root, label, full=True) == requests["hashes"][label + ".png"], label + " layout digest")
+        try:
+            require(text.count(f"{PRODUCT} {label} 1440×900 zh-TW page/screen ") == 1, label + " TAP")
+            require(image_hash(root, label, full=True) == requests["hashes"][label + ".png"], label + " layout digest")
+        except EVIDENCE_ERRORS as exc:
+            failures[label] = str(exc)
+    return failures
 
 
-def results(root, meta):
-    errors = {}
+def results(root, meta, exits):
+    # All nine flows depend on one indivisible layout case. Only its individual
+    # originals and the named supplement tests have finer-grained ownership.
+    errors, browsers = {}, {}
+    suites = {"layout": ("catalog.tap", {"layout": LAYOUT}),
+              "supplement": ("supplement.tap", {name: "catalog " + name for name in TEXT})}
+    for kind, (filename, expected) in suites.items():
+        try:
+            text = (root / filename).read_text(encoding="utf8")
+            failures = check_tap(text, expected, exits[kind])
+            for key, reason in failures.items():
+                errors[key] = ("failed", f"{filename} · {reason}")
+            browsers[kind] = check_browser(root, meta, kind)
+            if kind == "layout" and not failures:
+                for label, reason in check_main(root, meta, text).items():
+                    errors[label] = ("failed", f"catalog.tap · {label} · {reason}")
+        except EVIDENCE_ERRORS as exc:
+            errors.setdefault(kind, ("failed", f"{filename} · {exc}"))
+    if len(browsers) == 2 and browsers["layout"] != browsers["supplement"]:
+        errors["supplement"] = ("failed", "mixed browsers")
     for name in TEXT:
+        if name in errors:
+            continue
         if not (root / (name + ".json")).exists():
             errors[name] = ("not_run", f"缺 {name} 的 catalog-host 操作資料，見 supplement.tap")
             continue
         try:
             check_trace(root, meta, name)
-        except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
+        except EVIDENCE_ERRORS as exc:
             errors[name] = ("failed", str(exc))
 
     def row(key, name, labels, *, flow):
@@ -278,15 +323,13 @@ def results(root, meta):
             images.extend(TEXT[name])
         if "access" in groups:
             images.extend(TEXT["access"])
-        status, reason = next((errors[g] for g in groups if g in errors), ("passed", ""))
-        if flow and status == "passed":
-            for label in labels:
-                if not (root / (label + ".png")).exists():
-                    status, reason = "failed", f"主案缺 {label}，見 catalog.tap"
-                    break
+        dependencies = (["layout", *labels] if flow else []) + ["supplement", *groups]
+        status, reason = next((errors[g] for g in dependencies if g in errors), ("passed", ""))
         return dict(id=key, status=status, reason=reason, traces=files, images=[s + ".png" for s in images])
 
-    return dict(rows=[row(key, *value, flow=True) for key, value in ROWS.items()],
+    return dict(run=meta, exit=exits, browser=browsers.get("layout"),
+                errors=[f"{key} · {reason}" for key, (_, reason) in errors.items()],
+                rows=[row(key, *value, flow=True) for key, value in ROWS.items()],
                 states=[row(key, *value, flow=False) for key, value in STATES.items()])
 
 
@@ -302,15 +345,10 @@ def verify(root, expected, console):
     require(re.fullmatch("[a-f0-9]{32}", meta["round"]) and meta == {**expected, "round": meta["round"]}, "round")
     require(receipt["files"] == inventory(root), "originals changed")
     require(receipt["exit"] == {"layout": 0, "supplement": 0} and not receipt["errors"], "failed run")
-    require(check_browser(root, meta, "layout") == check_browser(root, meta, "supplement") == receipt["browser"],
-            "mixed browsers")
-    check_main(root, meta)
-    check_tap((root / "supplement.tap").read_text(encoding="utf8"), ["catalog " + name for name in TEXT])
-    result = results(root, meta)
-    for group, rows in result.items():
-        require(rows == receipt[group], group + " mismatch")
-        for row in rows:
-            require(row["status"] == "passed", f'{row["id"]} {row["status"]} {row["reason"]}')
+    result = results(root, meta, receipt["exit"])
+    require(not result["errors"], str(result["errors"]))
+    require(receipt == dict(result, files=receipt["files"]), "receipt mismatch")
+    require((root / "report.md").read_text(encoding="utf8") == report(root, result), "report mismatch")
     print("Verified", expected, receipt["browser"], "9 flows, 8 states", flush=True)
 
 
@@ -329,15 +367,21 @@ def execute(cmd, log, env, timeout):
 
 def report(root, receipt):
     lines = ["# UX5-CATALOG", "", str(receipt["run"]), str(receipt.get("browser")), "",
-             "[主案](catalog.tap) · [主案請求](layout-requests.json) · [補測](supplement.tap)", "",
-             "|流程或狀態|結果|證據|原因|", "|---|---|---|---|"]
+             "[主案](catalog.tap) · [主案請求](layout-requests.json) · [補測](supplement.tap)", ""]
+    if receipt["errors"]:
+        lines.extend(["## 首個失敗步驟", "", receipt["errors"][0], "",
+                      "重跑同庫 PR 的 ux5-catalog-windows.yml 全部工作，核對相同工具與產品 SHA。"
+                      "Collect 步驟由 run_catalog.py 依序執行 apps/admin/tests/catalog-layout.test.mjs "
+                      "和 tools/ux5-catalog-windows/catalog.mjs。保留原輪次，勿拼接證據。", ""])
+    lines.extend(["|流程或狀態|結果|證據|原因|", "|---|---|---|---|"])
     for row in receipt["rows"] + receipt["states"]:
         links = " ".join(f"[{p}]({p})" for p in row["traces"] + row["images"] if (root / p).is_file())
-        reason = row["reason"].splitlines()[0] if row["reason"] else ""
+        reason = row["reason"].splitlines()[0].replace("|", "\\|") if row["reason"] else ""
         lines.append(f'|{row["id"]}|{row["status"]}|{links}|{reason}|')
-        print(row["id"], row["status"], reason)
-    lines.extend(receipt["errors"])
-    (root / "report.md").write_text("\n".join(lines) + "\n", encoding="utf8")
+    if receipt["errors"]:
+        lines.extend(["", "## 失敗與缺件", ""])
+        lines.extend("- " + error for error in receipt["errors"])
+    return "\n".join(lines) + "\n"
 
 
 def collect(root, expected):
@@ -350,22 +394,14 @@ def collect(root, expected):
     layout = execute([*node, "--import=" + driver.as_uri(), "apps/admin/tests/catalog-layout.test.mjs"],
                      root / "catalog.tap", env, 300)
     supplement = execute([*node, str(driver)], root / "supplement.tap", env, 1000)
-    receipt = dict(run=meta, exit=dict(layout=layout, supplement=supplement), errors=[], **results(root, meta))
-    for kind in ("layout", "supplement"):
-        try:
-            actual = check_browser(root, meta, kind)
-            require(receipt.setdefault("browser", actual) == actual, "browser changed")
-            if kind == "layout":
-                check_main(root, meta)
-            else:
-                check_tap((root / "supplement.tap").read_text(encoding="utf8"), ["catalog " + name for name in TEXT])
-        except (ValueError, OSError, KeyError, TypeError) as exc:
-            receipt["errors"].append(f"{kind}: {exc}")
+    receipt = results(root, meta, dict(layout=layout, supplement=supplement))
     try:
         checkouts(meta)
     except (ValueError, subprocess.CalledProcessError) as exc:
         receipt["errors"].append(str(exc))
-    report(root, receipt)
+    for row in receipt["rows"] + receipt["states"]:
+        print(row["id"], row["status"], row["reason"])
+    (root / "report.md").write_text(report(root, receipt), encoding="utf8")
     receipt["files"] = inventory(root)
     dump(root / "receipt.json", receipt)
     console = digest(root / "receipt.json")

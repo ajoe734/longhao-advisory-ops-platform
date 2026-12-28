@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 import run_catalog as run
@@ -21,7 +22,7 @@ def png(width=1440, height=900):
 
 def tap(titles):
     return "\n".join(["TAP version 13", *[f"ok {i} - {title}" for i, title in enumerate(titles, 1)],
-                      f"# tests {len(titles)}", f"# pass {len(titles)}", "# fail 0", "# skipped 0",
+                      f"1..{len(titles)}", f"# tests {len(titles)}", f"# pass {len(titles)}", "# fail 0", "# skipped 0",
                       "# cancelled 0", "# todo 0", ""])
 
 
@@ -100,8 +101,8 @@ class Receipt(unittest.TestCase):
                                   after=1, sha256=run.digest(path)))
             run.dump(self.root / (name + ".json"), dict(run=self.meta, name=name, calls=requests(name),
                                                        shots=shots, status="passed", errors=[]))
-        self.receipt = dict(run=self.meta, browser=browser, exit=dict(layout=0, supplement=0), errors=[],
-                            **run.results(self.root, self.meta))
+        self.receipt = run.results(self.root, self.meta, dict(layout=0, supplement=0))
+        (self.root / "report.md").write_text(run.report(self.root, self.receipt), encoding="utf8")
         self.console = self.seal()
         self.verify(self.console)
 
@@ -114,6 +115,76 @@ class Receipt(unittest.TestCase):
     def verify(self, console):
         with redirect_stdout(io.StringIO()):
             run.verify(self.root, self.expected, console)
+
+    def collect_fixture(self, layout=0, supplement=0, *, success=False):
+        # Replace the hosted process boundary only. Use the real collector, report and verifier.
+        with (patch.object(run, "sys", platform="win32"),
+              patch.object(run.uuid, "uuid4", return_value=run.uuid.UUID(self.meta["round"])),
+              patch.object(run, "execute", side_effect=[layout, supplement]),
+              patch.object(run, "checkouts"), redirect_stdout(io.StringIO())):
+            if success:
+                run.collect(self.root, self.expected)
+            else:
+                with self.assertRaises(ValueError):
+                    run.collect(self.root, self.expected)
+        receipt = run.read(self.root / "receipt.json")
+        report = (self.root / "report.md").read_text(encoding="utf8")
+        for row in receipt["rows"] + receipt["states"]:
+            self.assertIn(f'|{row["id"]}|{row["status"]}|', report)
+        return receipt, report
+
+    def test_collect_after_last_layout_shot(self):
+        path = self.root / "catalog.tap"
+        text = path.read_text(encoding="utf8")
+        path.write_text(text.replace("ok 1 - ", "not ok 1 - ").replace("# pass 1", "# pass 0")
+                        .replace("# fail 0", "# fail 1") + "  error: handoffs differ\n", encoding="utf8")
+        receipt, report = self.collect_fixture(layout=1)
+        self.assertEqual([r["status"] for r in receipt["rows"]], ["failed"] * 9)
+        self.assertIn("not ok 1", receipt["rows"][0]["reason"])
+        self.assertIn("handoffs differ", report)
+        self.assertIn("catalog-layout.test.mjs", report)
+
+    def test_collect_layout_summary_skip_and_exit(self):
+        path = self.root / "catalog.tap"
+        text = path.read_text(encoding="utf8")
+        for replacement, code in [(text.replace("# pass 1", "# pass 0"), 0),
+                                  (text.replace(run.LAYOUT, run.LAYOUT + " # SKIP")
+                                   .replace("# skipped 0", "# skipped 1").replace("# pass 1", "# pass 0"), 0),
+                                  (text, 1)]:
+            with self.subTest(tap=replacement.splitlines()[1], code=code):
+                path.write_text(replacement, encoding="utf8")
+                receipt, report = self.collect_fixture(layout=code)
+                self.assertTrue(all(r["status"] == "failed" and r["reason"] for r in receipt["rows"]))
+                self.assertIn("catalog.tap", report)
+
+    def test_collect_layout_originals(self):
+        receipt, _ = self.collect_fixture(success=True)
+        self.assertTrue(all(r["status"] == "passed" for r in receipt["rows"] + receipt["states"]))
+        path = self.root / "S02.2-limited.png"
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    path.unlink()
+                else:
+                    path.write_bytes(png(1440, 901))
+                receipt, report = self.collect_fixture()
+                self.assertEqual([r["id"] for r in receipt["rows"] if r["status"] == "failed"],
+                                 ["UC-02-C-N01", "UC-02-C-E01"])
+                self.assertIn("S02.2-limited", receipt["rows"][-2]["reason"])
+                self.assertIn("重跑", report)
+
+    def test_collect_supplement_tap_overrides_passed_json(self):
+        path = self.root / "supplement.tap"
+        text = path.read_text(encoding="utf8")
+        path.write_text(text.replace("ok 7 - ", "not ok 7 - ").replace("# pass 10", "# pass 9")
+                        .replace("# fail 0", "# fail 1"), encoding="utf8")
+        receipt, report = self.collect_fixture(supplement=1)
+        self.assertEqual([r["status"] for r in receipt["rows"]], ["passed"] * 6 + ["failed"] * 3)
+        self.assertEqual(receipt["states"][3]["status"], "failed")
+        self.assertIn("not ok 7 - catalog recovery", report)
+        path.write_text(text.replace("# skipped 0", "# skipped 1"), encoding="utf8")
+        receipt, _ = self.collect_fixture()
+        self.assertTrue(all(r["status"] == "failed" for r in receipt["rows"] + receipt["states"]))
 
     def mutate(self, name, change):
         path = self.root / (name + ".json")
@@ -200,7 +271,7 @@ class Receipt(unittest.TestCase):
     def test_missing_data_and_failed_assertion(self):
         (self.root / "returned.json").unlink()
         run.dump(self.root / "evidence.json", dict(run=self.meta, name="evidence", status="failed", failure="step 2"))
-        rows = run.results(self.root, self.meta)["rows"]
+        rows = run.results(self.root, self.meta, self.receipt["exit"])["rows"]
         self.assertEqual([r["status"] for r in rows[:3]], ["passed", "failed", "not_run"])
         self.assertIn("returned", rows[2]["reason"])
         self.assertEqual(rows[1]["reason"], "step 2")
