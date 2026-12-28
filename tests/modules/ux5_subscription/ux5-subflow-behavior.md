@@ -2862,3 +2862,20 @@ python3 api/build_contracts.py
 # 在副本重跑 E、D、A 後執行 F
 run_cases tests/modules/crm/test_ux5_attribution_crm_flows.py -k g14_a_partial # F
 ```
+
+### 11.60 UC-04-C 第 3、5 步 · S04.1 執行中服務未讀到另一實例的回補
+
+分支與 dev 的共同基底 64e71ab37992415c4fefa7ef52a0a13a6b97f50a，觀察 dev 04403c090d633c0a865cdd1f23fa7d3928461351。前版 3189305caaeeb863bb97917d9c43d4d604cc31e8，本輪程式與測試 812d0d49b3e00baa5a7a3f3dd7715b0316069552。沿用 §11.51 差異表與 §11.59 未解項。
+
+|觸發或驗收|原始碼依據與修改|舊版與修正結果|證據與限制|
+|---|---|---|---|
+|原開通未知，另一實例查得回執並提交，原 HTTP 服務仍顯示待查|apps/api/src/modules/subscriptions/http.py 的 get_progress、list_applications 呼叫 service.py 的 progress、applications。checkpoint.py 的 Checkpoint.snapshot 按租戶讀取已提交的 SQLite 資料，還原到獨立讀取副本，同頁共用一份訂閱資料，不覆寫寫入端|A 在前版加新測試退出 1，worker 已 acknowledged，GET 仍 unknown。本輪 A 退出 0，GET 已 acknowledged 且案件離開 technical 清單。B 退出 0，193 過、0 跳過，TestClient 的 httpx 棄用警告一則|tests/modules/subscriptions/test_restart.py 的 test_running_http_reader_sees_worker_confirmation。兩實例共用合成 M01、M02 與假 LegendFlow。HTTP 契約、事件與 migration 無變更，未驗正式 PG 與外站|
+|跨卡接合|§11.59 七份提案及原修正邊界|前版 [快速檢查](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52253896619/job/161591346469) 訂閱 103 過，CRM 訂閱數、G14 退款預覽 409、M11 記憶庫與 PG 缺序共四敗，後四個工作跳過|未修改跨卡 consumer，仍待 Supervisor 協調。退款 shallow 衝突未重驗|
+|operational_acceptance_sha、ux_v5_acceptance_report|兩者均缺|未鎖候選|待正式權限、持久化、跨卡接合、同版 CI、獨審、Windows 1440×900 繁中訂閱與合併驗收。VM 禁啟瀏覽器服務|
+
+Python 3.12.3，pytest 9.2.0。使用 §11.58 的 export 與 run_cases。在前版隔離副本先從程式版取出上述 test_restart.py 再跑 A。
+
+```bash
+run_cases tests/modules/subscriptions/test_restart.py -k running_http_reader # A
+run_cases tests/modules/contracts_entitlements tests/modules/subscriptions tests/modules/ux5_subscription # B
+```
