@@ -1305,7 +1305,17 @@ def test_repair_return_retry_and_sign_order(desk, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(desk.world, "register_asset", outage)
         assert send().status_code == 503
-    assert send().status_code == 201
+    assert workspace(desk.client, path).headers["etag"] == before.headers["etag"]
+    review_service = desk.world.service("M06", "service")
+    record = review_service.record_research_step
+
+    def lost_reply(*args, **kwargs):
+        record(*args, **kwargs)
+        raise TimeoutError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_service, "record_research_step", lost_reply)
+        assert send().status_code == 201
     assert len(send().json()["open_issues"]) == 1
     assert desk.sign(version).status_code == 409
     assert desk.count() == (0, 0, 0)

@@ -1249,21 +1249,28 @@ class ResearchWorkbench:
             # The relay and all readers of this case are held by hold_research.
             # Stage issue evidence before committing M06. Discard it on a failed CAS or asset write.
             staged = label == issue_log.LABEL
+            context = self._review_context(principal)
+            step_key = f"research-step:{command}"
             try:
                 if staged:
                     self._file(scope, principal, label, record, asset_id, correlation)
                 self._review_service().record_research_step(
-                    self._review_context(principal), case_id, M06_STEPS[name], asset_id,
-                    expected_version=scope.case.version, idempotency_key=f"research-step:{command}", correlation_id=correlation)
+                    context, case_id, M06_STEPS[name], asset_id, expected_version=scope.case.version,
+                    idempotency_key=step_key, correlation_id=correlation)
             except Exception as exc:
-                if staged:
-                    self.world.assets.pop(asset_id, None)
-                    self._member_assets.pop((case_id, asset_id), None)
-                if isinstance(exc, ReviewDomainError):
-                    raise PlatformError(exc.status, exc.code, "研究案件未接受此操作，請重新載入。") from exc
-                if isinstance(exc, TimeoutError):
-                    raise PlatformError(503, "RESEARCH_STEP_UNAVAILABLE", "暫時無法儲存，請重試原操作。", retryable=True) from exc
-                raise
+                # A lost acknowledgement after commit must never erase an open issue.
+                receipt_key = (context.tenant_id, context.actor_id, "record_research_step", step_key)
+                receipt = self._binding("M06").repository.read(lambda state: state.idempotency.get(receipt_key))
+                committed = receipt and not receipt.error and receipt.aggregate_version == scope.case.version + 1
+                if not committed:
+                    if staged:
+                        self.world.assets.pop(asset_id, None)
+                        self._member_assets.pop((case_id, asset_id), None)
+                    if isinstance(exc, ReviewDomainError):
+                        raise PlatformError(exc.status, exc.code, "研究案件未接受此操作，請重新載入。") from exc
+                    if isinstance(exc, TimeoutError):
+                        raise PlatformError(503, "RESEARCH_STEP_UNAVAILABLE", "暫時無法儲存，請重試原操作。", retryable=True) from exc
+                    raise
             if not staged:
                 self._file(scope, principal, label, record, asset_id, correlation)
             case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, case_id])
