@@ -197,6 +197,7 @@ from control_plane.usecases.write_scope_transfer import (
     scopes_overlap,
     settle_delivery_hint,
     validate_write_scopes_list,
+    worktree_registered_at,
 )
 from control_plane.infra.task_board_repo import parse_single_object, read_task_board, task_board_transaction
 from control_plane.usecases.dispatch_runtime import (
@@ -2634,7 +2635,8 @@ def _load_disk_leases(
         if required or runtime_state_lost(config):
             raise FileNotFoundError("runtime state file is missing")
         disk = {}
-    refuse_incomplete_state(config_path(config, "state_file"), disk)
+    status_file = config_path(config, "status_file") if config["paths"].get("status_file") else None
+    refuse_incomplete_state(config_path(config, "state_file"), disk, status_file)
     queue = disk.get("queue") if isinstance(disk.get("queue"), dict) else {}
     return _dict_records(disk.get("workers")), _dict_records(queue.get("events")), _pruned_worker_evidence(disk)
 
@@ -3058,6 +3060,11 @@ def start_worker_for_request(
         return False, "dispatch_card_not_named", None
     if request_metadata.get("control_role") == "chair" and (role or watched):
         return False, "dispatch_role_contract_changed", None  # The chair looks after the board; it is nobody's owner.
+    # A retry can retain metadata from an earlier phase, and an event can bring any. Derive access anew.
+    for name in ("dispatch_access", "dispatch_merge_sha", "failed_evidence_snapshot"):
+        request_metadata.pop(name, None)
+    if request_metadata.get("dispatch_role") != role:
+        request_metadata.pop("dispatch_role", None)
     if role:
         _use_mode_of_role(request_metadata)
     exclude_run_ids = frozenset({parent_run_id}) if due_retry_parent is not None and parent_run_id else frozenset()
@@ -3090,21 +3097,22 @@ def start_worker_for_request(
         ):
             return False, "dispatch_write_scope_changed", None
         if needs_seat:
+            if request_metadata.get("control_role") == "chair":
+                return False, "dispatch_role_contract_changed", None
             decision, error = wakeup_decision(config, request.agent_id, live_task, live_map)
             if decision is None:
                 return False, error, None
-            woken_for = decision.reason.value
-        if woken_for and (watched or not is_control_run):
-            # From here on it is the dispatch the card calls for, with that role's
+            # From here on it is the dispatch the card calls for, with that role's mode,
             # workspace, access and checks. The event itself carries no authority.
-            request.reason = woken_for
+            request.reason = woken_for = decision.reason.value
             role = task_role_for_dispatch_reason(request.reason)
             if takes_current_scopes:
                 queued_task = build_dispatch_event(live_task, decision.target_agent, request.reason, live_map)["task"]
                 request_metadata["task"] = queued_task
             _use_mode_of_role(request_metadata)
-            # The queued text may still tell an owner to branch and commit, or quote scopes the card had then.
-            if role == "reviewer" or takes_current_scopes:
+            # The queued text may still tell an owner to branch and commit, quote scopes the card had
+            # then, or be about looking after the board.
+            if role == "reviewer" or takes_current_scopes or is_control_run:
                 request.message = render_wakeup_message(
                     config,
                     {"task_id": request.task_id, "reason": request.reason, "task": queued_task},
@@ -3119,14 +3127,11 @@ def start_worker_for_request(
             queued_task,
             live_map,
             role=role,
-            is_read_only=is_control_run and _request_is_read_only(request, role),
+            is_read_only=not role and is_control_run and _request_is_read_only(request, role),
             exclude_run_ids=exclude_run_ids,
         )
         if scope_conflict:
             return False, scope_conflict, None
-    # A retry can retain metadata from an earlier phase. Derive access anew.
-    for name in ("dispatch_access", "dispatch_merge_sha", "failed_evidence_snapshot"):
-        request_metadata.pop(name, None)
     acceptance_review_dispatch = False
     acceptance_owner_dispatch = request.reason == "acceptance_ready_dispatch"
     development_owner_dispatch = role == "owner" and not acceptance_owner_dispatch
@@ -3322,7 +3327,7 @@ def start_worker_for_request(
     )
     attach_workspace_metadata(config, request, workspace_root, task_branch, base_branch, workspace_source)
     provisioned = _directory_identity(workspace_root)
-    request.metadata["workspace_git_dir"] = _worktree_registration(config, workspace_root)
+    request.metadata.update(_registration_of_workspace(config, workspace_root))
 
     task_payload = request_metadata.get("task")
     task_payload = task_payload if isinstance(task_payload, dict) else {}
@@ -3515,6 +3520,7 @@ def start_worker_for_request(
                 "canonical_root": str(config_path(config, "status_file").parents[0].resolve()),
                 "task_branch": task_branch,
                 "workspace_git_dir": request.metadata.get("workspace_git_dir"),
+                "workspace_registered_at": request.metadata.get("workspace_registered_at"),
                 "workspace_source": workspace_source,
                 "request_snapshot": request_snapshot(request),
                 "parent_run_id": parent_run_id,
@@ -3585,6 +3591,7 @@ def start_worker_for_request(
                 "canonical_root": str(config_path(config, "status_file").parents[0].resolve()),
                 "task_branch": task_branch,
                 "workspace_git_dir": request.metadata.get("workspace_git_dir"),
+                "workspace_registered_at": request.metadata.get("workspace_registered_at"),
                 "workspace_source": workspace_source,
                 "request_snapshot": request_snapshot(request),
                 "parent_run_id": parent_run_id,
@@ -6417,7 +6424,7 @@ def _launch_metadata(config: dict[str, Any], worker: Mapping[str, Any]) -> dict[
     reported = worker.get("metadata") if isinstance(worker.get("metadata"), Mapping) else {}
     given = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
     metadata = {**reported, **{key: value for key, value in given.items() if value is not None}}
-    for key in ("workspace_root", "task_branch", "workspace_git_dir"):
+    for key in ("workspace_root", "task_branch", "workspace_git_dir", "workspace_registered_at"):
         metadata[key] = metadata.get(key) or worker.get(key)
     task_id = _worker_task_id(worker)
     role = metadata.get("dispatch_role") or task_role_for_dispatch_reason(snapshot.get("reason"))
@@ -6887,7 +6894,8 @@ def _workspace_is_as_launched(config: dict[str, Any], metadata: Mapping[str, Any
 
     That is the branch, or the locked candidate. A worktree can be moved and
     another one, a link, another repository or a plain directory put in its place,
-    so neither the path nor the branch says whose work is in there. The canonical
+    so neither the path nor the branch says whose work is in there; what Git
+    registered at the launch does. The canonical
     checkout is shared and was never on the card's branch to begin with.
     """
     if _launched_in_canonical_checkout(config, metadata):
@@ -6897,6 +6905,9 @@ def _workspace_is_as_launched(config: dict[str, Any], metadata: Mapping[str, Any
         return False
     if not is_registered_worktree(config_path(config, "status_file").parent.resolve(), Path(str(metadata["workspace_root"]))):
         return False
+    here = _registration_of_workspace(config, workspace)
+    if any(metadata.get(key) not in (None, "", found) for key, found in here.items()):
+        return False  # Another worktree, on the same branch by now; what this launch wrote is not in it.
     launched_on = str(metadata.get("task_branch") or "").strip()
     if not launched_on:
         return not metadata.get("dispatch_task_id")  # Only a run without a card has a workspace without either.
@@ -6934,6 +6945,15 @@ def _worktree_registration(config: dict[str, Any], workspace: Path) -> str | Non
     result = _git_capture(workspace, ["rev-parse", "--absolute-git-dir"])
     found = (result.stdout or "").strip()
     return str(Path(found).resolve()) if result.returncode == 0 and found else None
+
+
+def _registration_of_workspace(config: dict[str, Any], workspace: Path) -> dict[str, Any]:
+    """What a launch records to tell its worktree from any other one that may take its place."""
+    registration = _worktree_registration(config, workspace)
+    return {
+        "workspace_git_dir": registration,
+        "workspace_registered_at": worktree_registered_at(registration) if registration else None,
+    }
 
 
 def _is_same_workspace(config: dict[str, Any], one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
@@ -7188,8 +7208,11 @@ def handle_worker_approval_state(
                 worker["deferred_action"] = approval.get("approval_id")
                 return True, True
             return True, False
+        # A live session moves on to its next operation. One that has exited still
+        # stands at the one it was seen waiting for, whatever else is pending.
+        awaited = _awaited_approval_id(worker) if worker.get("status") in {"waiting_approval", "suspended_approval"} else ""
         worker["status"] = next_status
-        worker["deferred_action"] = approval.get("approval_id")
+        worker["deferred_action"] = approval.get("approval_id") if alive or not awaited else awaited
         worker["last_event_at"] = approval.get("created_at") or worker.get("last_event_at") or utc_now()
         write_activity_log(
             config,
@@ -7198,12 +7221,12 @@ def handle_worker_approval_state(
                 "provider": worker.get("provider"),
                 "task_id": worker.get("task_id"),
                 "message": (
-                    f"Worker suspended for approval {approval.get('approval_id')}"
+                    f"Worker suspended for approval {worker['deferred_action']}"
                     if next_status == "suspended_approval"
-                    else f"Worker waiting on approval {approval.get('approval_id')}"
+                    else f"Worker waiting on approval {worker['deferred_action']}"
                 ),
                 "worker_run_id": worker["run_id"],
-                "approval_id": approval.get("approval_id"),
+                "approval_id": worker["deferred_action"],
             },
         )
         if worker.get("queue_event_id"):

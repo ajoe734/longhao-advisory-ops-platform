@@ -1241,6 +1241,9 @@ def _pending_handoff_key_matches(entry: Any, task_ids: AbstractSet[str]) -> bool
         if not text:
             return True
         body = text[len("handoff:"):] if text.startswith("handoff:") else text
+        # The board may not have had this rule for ids when the key was written.
+        if any(key.startswith(f"{task_id}|") for key in (text, body) for task_id in task_ids):
+            return True
         if "|" in body:
             parts = body.split("|", 4)
             if len(parts) != 5 or not parts[0].strip():
@@ -1393,6 +1396,38 @@ def is_registered_worktree(repo_root: Path, path: Path) -> bool:
     return registered_place((git_dir / registered).parent) == place
 
 
+def worktree_registered_at(registration: str | Path) -> int | None:
+    """When Git made this registration; moving the worktree or changing its branch leaves that alone.
+
+    A removed worktree's directory name goes to the next one made at that place,
+    so the name alone does not say which of the two it is.
+    """
+    try:
+        return (Path(registration) / "commondir").stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _current_place_of_worktree(repo_root: Path, worker: Mapping[str, Any]) -> Path | None:
+    """Where the worktree this attempt was given is registered now, or None if that is not known or it was removed."""
+    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    given = next((known for known in (worker, metadata) if known.get("workspace_git_dir")), None)
+    if given is None or not (repo_root / ".git").exists():
+        return None
+    registration = Path(str(given["workspace_git_dir"]))
+    if not registration.is_dir():
+        return None
+    made_at = given.get("workspace_registered_at")
+    if made_at is not None and made_at != worktree_registered_at(registration):
+        return None
+    try:
+        registered = (registration / "gitdir").read_text(encoding="utf-8").rstrip("\n")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot tell where the worktree registered as {registration} is: {exc}") from exc
+    return registered_place((registration / registered).parent)
+
+
 def _refuse_missing_registered_worktree(path: Path, task_id: str) -> None:
     """A merge accounts for its candidate, not for what else the worktree held or was given later."""
     raise SystemExit(
@@ -1497,15 +1532,7 @@ def _guard_task_git_workspaces_and_branches(
                 raise SystemExit(
                     f"Cannot transfer write_scope: registered worktree {wt_path} for {tid} is still held by an active worker"
                 )
-            if not wt_path.exists():
-                _refuse_missing_registered_worktree(wt_path, tid)
-            if not is_registered_worktree(repo_root, wt_path):
-                raise SystemExit(
-                    f"Cannot verify registered worktree {wt_path} for {tid}: something else is in its place, so nothing "
-                    "accounts for unsaved work in it. Put it back, or once nothing in it is needed remove what is there "
-                    "and run git worktree prune"
-                )
-            _check_worker_worktree_clean(wt_path, tid, task, worker=None, repo_root=repo_root)
+            _check_registered_worktree_saved(repo_root, wt_path, tid, task)
 
         for branch in local_branches:
             if not _task_branch_matches(branch, tid, explicit_branches):
@@ -1642,7 +1669,10 @@ def receipts_awaiting_settlement(
         runtime_state = read_state_document(state_file)
     except (OSError, ValueError):
         return {str(run_id) for run_id in receipts}  # Nobody can tell which ones are still needed.
-    if runtime_state is None and state_file_existed(state_file, status_file):
+    if (
+        state_file_existed(state_file, status_file) if runtime_state is None
+        else missing_lease_sections(state_file, runtime_state, status_file)
+    ):
         return {str(run_id) for run_id in receipts}
     maintenance = (runtime_state or {}).get("maintenance")
     awaiting: set[str] = set()
@@ -1736,7 +1766,7 @@ def guard_run_lease(
         runtime_state = read_state_document(state_file)
         if runtime_state is None:
             raise ValueError(f"{state_file} is missing or empty")
-        refuse_incomplete_state(state_file, runtime_state)
+        refuse_incomplete_state(state_file, runtime_state, status_file)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Cannot verify the lease of run {run_id}: {exc}") from exc
     standing, lease = _run_lease(state_file, runtime_state, run_id, lease_id, tasks_by_id)
@@ -1798,6 +1828,20 @@ def close_superseded_run(
     }
 
 
+def _check_registered_worktree_saved(
+    repo_root: Path, path: Path, task_id: str, task: Mapping[str, Any], worker: Mapping[str, Any] | None = None,
+) -> None:
+    if not path.exists():
+        _refuse_missing_registered_worktree(path, task_id)
+    if not is_registered_worktree(repo_root, path):
+        raise SystemExit(
+            f"Cannot verify registered worktree {path} for {task_id}: something else is in its place, so nothing "
+            "accounts for unsaved work in it. Put it back, or once nothing in it is needed remove what is there "
+            "and run git worktree prune"
+        )
+    _check_worker_worktree_clean(path, task_id, task, worker=worker, repo_root=repo_root)
+
+
 def _check_worker_evidence_entry(
     run_id: str,
     worker: Mapping[str, Any],
@@ -1849,6 +1893,14 @@ def _check_worker_evidence_entry(
                 f"Cannot verify disappeared worktree {wt_path} for {wtid}"
             )
         _check_worker_worktree_clean(wt_path, wtid, task, worker=worker, repo_root=repo_root)
+    # Its worktree can have been moved, and another one made where it was.
+    now_at = _current_place_of_worktree(repo_root, worker)
+    if now_at is not None and now_at not in {registered_place(path.expanduser()) for path in _worker_workspace_paths(worker)}:
+        if str(now_at.resolve()) in active_roots:
+            raise SystemExit(
+                f"Cannot transfer write_scope: workspace {now_at} of {wtid} is still held by an active worker"
+            )
+        _check_registered_worktree_saved(repo_root, now_at, wtid, task, worker)
 
 
 def _extract_worker_task_ids(worker: Mapping[str, Any]) -> tuple[str, set[str]]:
@@ -2011,7 +2063,7 @@ def _guard_runtime_and_approvals(
         raise SystemExit(
             f"Cannot verify active worker leases before write_scope transfer: {state_file} is empty"
         )
-    lost_sections = missing_lease_sections(state_file, runtime_state)
+    lost_sections = missing_lease_sections(state_file, runtime_state, status_file)
     if lost_sections:
         raise SystemExit(
             f"Cannot verify active worker leases before write_scope transfer: {', '.join(lost_sections)} "

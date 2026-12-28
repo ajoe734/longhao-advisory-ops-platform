@@ -154,6 +154,14 @@ class RuntimeState(dict):
         # Leases this state withdrew on purpose, with nothing left to account for.
         self.released: set[str] = set()
 
+    def copy(self) -> RuntimeState:
+        """A copy is as old as its original, so it has to know as much about the file."""
+        copied = RuntimeState(self, baseline=self.baseline, on_disk=self.on_disk)
+        copied.released = set(self.released)
+        return copied
+
+    __copy__ = copy
+
 
 def _record_digest(record: Any) -> str:
     encoded = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
@@ -164,12 +172,14 @@ def lease_started_elsewhere(state: Mapping[str, Any], run_id: str, record: Mappi
     """Whether an on-disk lease missing from ``state`` is news to it.
 
     A loaded state that already saw this exact record removed it on purpose. A
-    state without load history cannot tell the two apart, so for that one only a
-    running process or an unresolved launch counts.
+    state without load history cannot have done that, so for that one every
+    lease counts until its attempt and its delivery are over.
     """
     if _worker_pid_alive_or_unknown(record) or record.get("delivery_phase") == "delivering":
         return True
-    return isinstance(state, RuntimeState) and state.baseline.get("workers", {}).get(run_id) != _record_digest(record)
+    if not isinstance(state, RuntimeState):
+        return not is_terminal_worker(record) or delivery_is_unsettled(record)
+    return state.baseline.get("workers", {}).get(run_id) != _record_digest(record)
 
 
 def lease_was_loaded(state: Mapping[str, Any], run_id: str) -> bool:
@@ -273,10 +283,11 @@ def state_file_marker_path(state_path: Path) -> Path:
 
 
 def board_state_marker_path(status_file: Path) -> Path:
-    """Left beside the task board, and names every state file that has held leases for it.
+    """Left beside the task board, and names every state file that has held leases for it, with its sections.
 
     The marker beside the state file goes with it when the whole directory is
-    lost. The board is what those leases are about, so this one stays with it.
+    lost, and whatever is put there instead has none. The board is what those
+    leases are about, so this one stays with it.
     """
     return status_file.with_name(f".{status_file.name}.runtime-state")
 
@@ -286,14 +297,27 @@ def _state_file_names(state_path: Path) -> set[str]:
     return {os.path.abspath(state_path), str(state_path.resolve())}
 
 
-def _marked_state_files(status_file: Path) -> set[str] | None:
-    """The state files the board's marker names, or None if it cannot be read."""
+def _marked_state_files(status_file: Path) -> dict[str, set[str]] | None:
+    """The state files the board's marker names and the sections each has had, or None if it cannot be read."""
+    path = board_state_marker_path(status_file)
     try:
-        marked = read_state_document(board_state_marker_path(status_file))
+        marked = read_state_document(path)
     except (OSError, ValueError):
         return None
-    names = (marked or {}).get("state_files", [])
-    return set(names) if isinstance(names, list) and all(isinstance(name, str) for name in names) else None
+    if marked is None:
+        return None if path.exists() else {}
+    files = marked.get("state_files")
+    if not isinstance(files, dict) or not all(isinstance(sections, list) for sections in files.values()):
+        return None
+    return {name: {str(section) for section in sections} & set(_LEASE_SECTIONS) for name, sections in files.items()}
+
+
+def _sections_marked_on_board(state_path: Path, status_file: Path | None) -> set[str]:
+    """What the board says this state file has had; everything, if nobody can read what it says."""
+    marked = _marked_state_files(status_file) if status_file is not None else {}
+    if marked is None:
+        return set(_LEASE_SECTIONS)
+    return set().union(*(marked.get(name, set()) for name in _state_file_names(state_path)))
 
 
 def state_file_existed(state_path: Path, status_file: Path | None) -> bool:
@@ -303,7 +327,7 @@ def state_file_existed(state_path: Path, status_file: Path | None) -> bool:
     if status_file is None:
         return False
     marked = _marked_state_files(status_file)
-    return marked is None or bool(marked & _state_file_names(state_path))
+    return marked is None or bool(set(marked) & _state_file_names(state_path))
 
 
 def _marked_sections(state_path: Path) -> set[str] | None:
@@ -318,40 +342,52 @@ def _marked_sections(state_path: Path) -> set[str] | None:
 
 def _mark_state_file_created(state_path: Path, document: Any, status_file: Path | None) -> None:
     marked = _marked_sections(state_path)
-    sections = (marked or set()) | _lease_sections_in(document)
+    sections = (marked or set()) | _sections_marked_on_board(state_path, status_file) | _lease_sections_in(document)
     try:
         if sections != marked:
             write_json(state_file_marker_path(state_path), {"sections": sorted(sections)})
         if status_file is not None and status_file.exists():
-            known, names = _marked_state_files(status_file) or set(), _state_file_names(state_path)
-            if not names <= known:
-                write_json(board_state_marker_path(status_file), {"state_files": sorted(known | names)})
+            known = _marked_state_files(status_file)
+            files = {**(known or {}), **{name: sections for name in _state_file_names(state_path)}}
+            if files != known:
+                write_json(
+                    board_state_marker_path(status_file),
+                    {"state_files": {name: sorted(files[name]) for name in sorted(files)}},
+                )
     except OSError:
         pass  # A read-only reader; the next load or save by the supervisor leaves it.
 
 
-def missing_lease_sections(state_path: Path, document: Any) -> list[str]:
+def missing_lease_sections(state_path: Path, document: Any, status_file: Path | None) -> list[str]:
     """Lease sections this document of ``state_path`` should have and does not.
 
-    They count once the file has had them. Every release that saved a state gave
-    it a ``version`` and ``workers``, so those two go together even without a marker.
+    They count once the file has had them, by either marker. Every release that
+    saved a state gave it a ``version`` and ``workers``, so those two go together
+    even without a marker.
     """
     required = _marked_sections(state_path)
     if required is None:
         required = {"workers"} if state_file_marker_path(state_path).exists() else set()
+    required = required | _sections_marked_on_board(state_path, status_file)
     if isinstance(document, Mapping) and document.get("version") is not None:
         required = required | {"workers"}
     return sorted(required - _lease_sections_in(document))
 
 
-def refuse_incomplete_state(state_path: Path, document: Any) -> None:
+def _marker_paths(state_path: Path, status_file: Path | None) -> str:
+    """Everything that has to go before a start counts as the first one."""
+    markers = [state_file_marker_path(state_path), *([board_state_marker_path(status_file)] if status_file else [])]
+    return " and ".join(map(str, markers))
+
+
+def refuse_incomplete_state(state_path: Path, document: Any, status_file: Path | None) -> None:
     """Never fill a lost section in from defaults: that reads as "no lease was open"."""
-    missing = missing_lease_sections(state_path, document)
+    missing = missing_lease_sections(state_path, document, status_file)
     if missing:
         raise RuntimeStateIncomplete(
             f"runtime state file {state_path} has lost {', '.join(missing)}; restore it. Only after confirming that "
             f"no worker, inbox delivery or approval is outstanding, delete it together with "
-            f"{state_file_marker_path(state_path)} and restart to begin with an empty state"
+            f"{_marker_paths(state_path, status_file)} and restart to begin with an empty state"
         )
 
 
@@ -371,7 +407,7 @@ def runtime_state_lost(config: dict[str, Any], state: Any = None) -> bool:
         document = read_state_document(state_path)
     except (OSError, ValueError):
         return True  # Nobody can tell what it still holds.
-    return document is not None and bool(missing_lease_sections(state_path, document))
+    return document is not None and bool(missing_lease_sections(state_path, document, _status_file_path(config)))
 
 
 def _state_file_lost(state_path: Path, status_file: Path | None, state: Any = None) -> bool:
@@ -387,10 +423,9 @@ def _state_file_lost(state_path: Path, status_file: Path | None, state: Any = No
 def _refuse_lost_state_file(state_path: Path, status_file: Path | None, state: Any = None) -> None:
     """Never start over from nothing, or from an old copy, once leases may have been recorded."""
     if _state_file_lost(state_path, status_file, state):
-        markers = [state_file_marker_path(state_path), *([board_state_marker_path(status_file)] if status_file else [])]
         raise RuntimeStateLost(
             f"runtime state file {state_path} existed and is missing or empty; restore it. Only after confirming that "
-            f"no worker, inbox delivery or approval is outstanding, delete {' and '.join(map(str, markers))} "
+            f"no worker, inbox delivery or approval is outstanding, delete {_marker_paths(state_path, status_file)} "
             "and restart to begin with an empty state"
         )
 
@@ -637,6 +672,7 @@ _PRUNED_EVIDENCE_FIELDS = (
     "workspace",
     "cwd",
     "workspace_git_dir",
+    "workspace_registered_at",
     "task_branch",
     "base_branch",
     "result_path",
@@ -1003,7 +1039,7 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     raw = read_state_document(state_path)
     on_disk = raw is not None
     if on_disk:
-        refuse_incomplete_state(state_path, raw)
+        refuse_incomplete_state(state_path, raw, _status_file_path(config))
         _mark_state_file_created(state_path, raw, _status_file_path(config))
     else:
         _refuse_lost_state_file(state_path, _status_file_path(config))
@@ -1125,16 +1161,16 @@ def write_state_digest(config: dict[str, Any], state: dict[str, Any]) -> None:
     write_json_if_changed(state_digest_path(config), build_state_digest(state))
 
 
-def _read_disk_state(state_path: Path) -> dict[str, Any] | None:
+def _read_disk_state(state_path: Path, status_file: Path | None) -> dict[str, Any] | None:
     loaded = read_state_document(state_path)
     if loaded is not None:
-        refuse_incomplete_state(state_path, loaded)
+        refuse_incomplete_state(state_path, loaded, status_file)
     return loaded
 
 
 def _latest_state(config: dict[str, Any], state_path: Path, fallback: dict[str, Any]) -> RuntimeState:
     """The current document as a state of its own, for a targeted change under the lock."""
-    disk = _read_disk_state(state_path)
+    disk = _read_disk_state(state_path, _status_file_path(config))
     if disk is None:
         _refuse_lost_state_file(state_path, _status_file_path(config), fallback)
     source = disk if disk is not None else fallback
@@ -1187,10 +1223,10 @@ def _merge_lease_records(
             else:
                 dropped[key] = theirs
         elif baseline is not None or not isinstance(theirs, Mapping) or (
-            _record_is_live(theirs) or delivery_is_unsettled(theirs)
+            _record_is_live(theirs) or not is_terminal_worker(theirs) or delivery_is_unsettled(theirs)
         ):
             # Not loaded, or changed since: another writer's lease. A document built
-            # from scratch has no history, so it only yields to provable activity.
+            # from scratch has no history, so it only outranks attempts that are over.
             merged[key] = theirs
         else:
             dropped[key] = theirs
@@ -1295,7 +1331,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     if state_path is None:
         return
     with _state_transaction(config, state_path, state):
-        disk = _read_disk_state(state_path)
+        disk = _read_disk_state(state_path, _status_file_path(config))
         if disk is None:
             _refuse_lost_state_file(state_path, _status_file_path(config), state)
         else:
@@ -1365,7 +1401,7 @@ def save_watcher_state(
         writer(config, watcher_state)
         return watcher_state
     with _state_transaction(config, state_path, watcher_state):
-        raw_disk = _read_disk_state(state_path)
+        raw_disk = _read_disk_state(state_path, _status_file_path(config))
         if raw_disk is None:
             writer(config, watcher_state)
             return watcher_state
