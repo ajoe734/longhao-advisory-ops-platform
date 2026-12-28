@@ -2337,10 +2337,12 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                 self.assertFalse(self.task().get("merge_sha"))
         extra.update(event="workflow_dispatch", pull_requests=[], path=".github/workflows/ux5-foundation-windows.yml")
         for status, result in (("completed", "failure"), ("queued", None)):
-            with self.subTest(dispatch=status), mock.patch.dict(extra, status=status, conclusion=result):
+            # Unlike a PR run, a separate dispatch must have a rollup row to count.
+            self.hub.set_jobs(extra, {"evidence": result}, status=status, conclusion=result)
+            with self.subTest(dispatch=status):
                 self.assertEqual(self.sync()["status"], "integrating")
                 self.assertFalse(self.task().get("merge_sha"))
-        self.hub.runs.remove(extra)
+        self.hub.set_jobs(extra, {})
         self.assertEqual(self.sync()["status"], "acceptance")
 
     def _extra_run(self, jobs=("chrome", "edge"), **fields):
@@ -2689,6 +2691,10 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
             hub.broken = None
             with mock.patch.dict(full, repository={"full_name": "other/project"}):
                 self.assertEqual(self.sync()["status"], "integrating")
+        self._assert_settles_once(pr, full, quick, expected)
+
+    def _assert_settles_once(self, pr, full, quick, expected=(0, 1)):
+        hub = self.hub
         results = [self.sync() for _ in range(5)]
         accepted = results[0]
         self.assertEqual(self.shown(accepted), ("acceptance", "success", quick, "success"))
@@ -2699,6 +2705,105 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         events = map(json.loads, (self.root / "ai-activity-log.jsonl").read_text().splitlines())
         self.assertEqual([e["merge_sha"] for e in events
                           if e["type"] == "candidate_reconciled" and e.get("merge_sha")], [pr["merge_commit_sha"]])
+
+    def test_merged_check_matrix(self):
+        """Each row must first pass OPEN, then settle the same run with either link state."""
+        others = [
+            ("workflow_dispatch", "off-rollup", result)
+            for result in ("success", "failure", "cancelled", "running")
+        ] + [
+            ("workflow_dispatch", "visible", "success"),
+            ("pull_request", "visible", "success"),
+            ("pull_request", "visible", "skipped"),
+            ("pull_request", "visible", "partial-skip"),
+            ("pull_request", "superseded", "failure"),
+            ("pull_request", "superseded", "cancelled"),
+            ("pull_request", "full", "success"),
+            ("workflow_dispatch", "full", "success"),
+        ]
+        for quick, other, unlink in itertools.product(
+                ("success", "failure", "cancelled", "running", "not_run"), others, (False, True)):
+            with self.subTest(quick=quick, other=other, unlink=unlink):
+                fixture = FullCheckAfterApprovalTests()
+                fixture.setUp()
+                try:
+                    fixture._check_merge_matrix(quick, *other, unlink)
+                finally:
+                    fixture.doCleanups()
+
+    def _check_merge_matrix(self, quick, event, visibility, result, unlink):
+        hub = self.hub
+        created = hub.now.isoformat()
+        hub.now += timedelta(minutes=1)
+        if quick == "running":
+            pending = hub.add_run("pull_request", {**dict.fromkeys(QUICK), **dict.fromkeys(FULL, "skipped")},
+                                  run_status="in_progress")
+        elif quick != "not_run":
+            hub.quick_run(quick)
+        full = hub.add_run(event if visibility == "full" else "workflow_dispatch", dict.fromkeys(FULL, "success"))
+        if visibility != "full":
+            hub.hidden_run = full["id"]
+            workflow = dict(workflow_id=41, path=".github/workflows/ux5-member-browser.yml"
+                            if event == "pull_request" else ".github/workflows/ux5-ops-windows.yml")
+            if result == "partial-skip":
+                extra = hub.add_run(event, {"probe": "success", "journey": "skipped"}, **workflow)
+            else:
+                extra = hub.add_run(event, {"journey": None if result == "running" else result},
+                                    run_status="in_progress" if result == "running" else "completed",
+                                    conclusion=result, **workflow)
+            if visibility == "off-rollup":
+                hub.hidden_job = hub.jobs[extra["id"]][0]["id"]
+            if visibility == "superseded":
+                hub.now += timedelta(seconds=10)
+                hub.add_run(event, {"journey": "success"}, **workflow)
+        self.handoff()
+        self.approve()
+        self.assertEqual(self.shown(self.sync()), ("integrating", "success", quick, "success"))
+        self.assertEqual((hub.dispatches, hub.merges), (0, 1))
+        pr = self._merged_pr(5, created)
+        self._split_metadata()
+        if unlink:
+            for run in hub.runs:
+                run["pull_requests"] = []
+        if quick == "running":
+            self.assertEqual(self.sync()["status"], "integrating")
+            quick = "success"
+            hub.set_jobs(pending, {**dict.fromkeys(QUICK, quick), **dict.fromkeys(FULL, "skipped")},
+                         status="completed", conclusion=quick, updated_at=hub.now.isoformat())
+            for job in hub.jobs[pending["id"]]:
+                job["run_attempt"] = pending["run_attempt"]
+        self._assert_settles_once(pr, full, quick)
+
+    def test_other_workflow_cannot_supply_or_override_ci_evidence(self):
+        quick, full, pr = self._merged_split_ci()
+        hub = self.hub
+        for event, links in itertools.product(("pull_request", "workflow_dispatch"), ([], [{"number": 5}])):
+            quick["pull_requests"] = links
+            extra = hub.add_run(event, workflow_id=41, path=".github/workflows/extra.yml",
+                                created_at=quick["created_at"])
+            for result in ("failure", "cancelled", None):
+                hub.set_jobs(extra, {"probe": result}, status="completed" if result else "in_progress",
+                             conclusion=result)
+                self._split_metadata()
+                if event == "pull_request":
+                    extra["pull_requests"] = links
+                with self.subTest(event=event, result=result, links=links):
+                    self.assertNotEqual(self._verdict()[0], "success")
+            hub.runs.remove(extra)
+        for links in ([], [{"number": 5}]):
+            quick["pull_requests"] = links
+            for change in ("failure", "cancelled"):
+                with self.subTest(links=links, regression=change), mock.patch.dict(quick), mock.patch.dict(hub.jobs):
+                    hub.set_jobs(quick, dict.fromkeys(QUICK, change), conclusion=change)
+                    self._split_metadata()
+                    self.assertNotEqual(self._verdict()[0], "success")
+        # An unrelated, invisible dispatch cannot replace a missing recorded full check.
+        hub.runs.remove(full)
+        other = hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"), workflow_id=41,
+                            path=".github/workflows/extra.yml", created_at=quick["created_at"])
+        hub.hidden_run = other["id"]
+        self._split_metadata()
+        self.assertNotEqual(self._verdict()[0], "success")
 
     def test_only_older_unsuccessful_dispatch_can_be_superseded(self):
         quick, full, pr = self._merged_split_ci()
