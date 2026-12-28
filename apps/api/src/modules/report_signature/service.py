@@ -891,6 +891,10 @@ class ReportSignatureService:
             if not hashes_match:
                 return quarantine("signature_payload_mismatch")
             if verification_result == "failed":
+                from .signing import established
+
+                if established(state, request):
+                    return quarantine("provider_receipt_conflict")
                 self._reopen_for_retry(request, version, now)
                 self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", "provider_verification_failed")
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "accepted", "received_at": wire_time(now), "correlation_id": correlation_id}

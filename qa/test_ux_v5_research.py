@@ -916,3 +916,54 @@ def test_the_second_review_is_asked_for_only_when_the_policy_needs_it(desk):
     assert review(desk.client, path, scoped.json()["versions"][0], "approve").status_code == 201
     frozen = desk.freeze(path)
     assert desk.sign(frozen).status_code == 202
+
+
+@pytest.mark.parametrize("traced", [True, False])
+def test_failed_callback_after_lookup(desk, traced):
+    _, version = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(version).json()
+    if traced:
+        desk.provider.settle(request["provider_session_ref"], "verified")
+        assert desk.ask(version).json()["result"] == "established"
+    assert desk.answer(version, request, result="failed") == ("quarantined" if traced else "accepted")
+    signature = desk.outcome(version)["signature"]
+    assert signature["can_retry"] is not traced
+    if traced:
+        assert signature["state"] == "mismatch"
+        assert signature["attempts"][0]["reason_code"] == "provider_receipt_conflict"
+        assert desk.answer(version, request) == "quarantined"
+    assert desk.sign(desk.get(f"/report-versions/{version['id']}")).status_code == (409 if traced else 202)
+    assert desk.count() == (1 if traced else 2, 0, 0)
+
+
+@pytest.mark.parametrize("race", ["established", "conflict", "ordinary"])
+def test_expiry_after_lookup(desk, monkeypatch, race):
+    from workers.tasks.report_signature import tasks
+
+    _, version = desk.ready(decision_handoff(desk.client))
+    desk.sign(version).raise_for_status()
+    repo = desk.world.modules["M07"].repository
+    request, = repo.snapshot().signature_requests.values()
+    monkeypatch.setattr(tasks, "utc_now", lambda: request.expires_at + timedelta(seconds=1))
+    lookup = desk.provider.lookup
+
+    def delayed(ref):
+        stale = lookup(ref)
+        monkeypatch.setattr(desk.provider, "lookup", lookup)
+        if race != "ordinary":
+            desk.provider.settle(ref, "verified")
+            assert desk.ask(version).json()["result"] == "established"
+            if race == "conflict":
+                desk.provider.settle(ref, "failed")
+                assert desk.ask(version).json()["result"] == "unknown"
+        return stale
+
+    monkeypatch.setattr(desk.provider, "lookup", delayed)
+    result = tasks.SignatureExpiryReconciler(repo, desk.provider).run_once("expiry")
+    ordinary = race == "ordinary"
+    assert (result.expired, result.skipped) == ((1, 0) if ordinary else (0, 1))
+    signature = desk.outcome(version)["signature"]
+    assert signature["state"] == {"ordinary": "expired", "conflict": "mismatch", "established": "established"}[race]
+    assert signature["can_retry"] is ordinary
+    assert desk.sign(desk.get(f"/report-versions/{version['id']}")).status_code == (202 if ordinary else 409)
+    assert desk.count() == (2 if ordinary else 1, 0, 0)
