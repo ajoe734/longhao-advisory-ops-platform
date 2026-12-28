@@ -2442,3 +2442,37 @@ done
 git apply --check tests/modules/contracts_entitlements/handoff/trace.patch
 (cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
 ```
+
+### 11.50 UC-04-A E01 查詢原客簽期間建立新事件
+
+Owner 自查 S04.1。共同基底 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480，舊版 d09486009b1959097c11612598d391d0ad214160，修正 e809247ba00df33a47620e718094fa573fedbb3f。沿用 API、事件、RBAC 與資料表，無 migration。
+
+| 情境 | 依據與修正 | 驗證及限制 |
+|---|---|---|
+| GET 查原事件時客戶剛建立簽署 | apps/api/src/modules/contracts_entitlements/service.py 的 get_customer_signature 先取 session，再經 signature_state 重讀。兩次讀取跨過 POST 時，ProgressPanel.matchesSignature 無法核對回應。改由 _session_state 依第一次取得的事件判斷，訂閱總覽共用相同逾期規則。 | test_ux5_subflow_behavior.py 的 one_session_snapshot 用真實 POST 前取得的快照重播第一次讀取，其後讀取走正式 repository。舊版 pending 搭配空事件，1 敗退出 1。修正後第一次 not_started，下一次 pending 且事件 ID 正確。含他人查詢、重簽拒絕、逾期與恢復共 4 過。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | §11.47 跨卡接回待協調，#678 580fe6a5 與 #665 c1fe12e6 仍開啟。trace.patch 僅檢查可套用。 | 未鎖候選。PG16、Windows、1440×900 繁中實機、完整 CI、合併及外部驗收待驗。 |
+
+Python 3.12.3，TestClient、合成身分與假簽署商。首次三套合跑因 qa/conftest.py 遮蔽契約 fixture，收集錯誤 4 項。分行程重跑契約 84、訂閱 2、QA 21 均通過。連同定向 4 項共 111 過，無略過。dev 合成樹 07a8296be36ffbcda52b4f4f2fd0bd038e3e3352 另跑定向 4 過。各成功命令退出 0，TestClient 有 httpx 棄用警告。
+
+```bash
+set -eo pipefail
+subscription_checks() {
+  PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short "$@"
+}
+f=tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+subscription_checks "$f" -k uc04_a_e01
+for suite in tests/modules/contracts_entitlements tests/modules/subscriptions qa/test_ux_v5_subscriptions.py; do
+  subscription_checks "$suite"
+done
+git apply --check tests/modules/contracts_entitlements/handoff/trace.patch
+for rev in d0948600 $(git merge-tree --write-tree e809247b b922c77e); do
+  d=$(mktemp -d)
+  git archive "$rev" | tar -xC "$d"
+  git show e809247b:"$f" > "$d/$f"
+  if [ "$rev" = d0948600 ]; then
+    (cd "$d" && subscription_checks "$f" -k one_session_snapshot) || echo "exit=$?"
+  else
+    (cd "$d" && subscription_checks "$f" -k uc04_a_e01)
+  fi
+done
+```
