@@ -18,9 +18,59 @@ Claude 對 #613 候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 的合併版 `
 | R2／UC-03-B-E02，來源仍中斷時重複送出 | `rules._evaluate` 在缺少目錄或方案時記錄 `needs_review`。只有 `no_match` 可由 `_allowed_judgements` 允許撤回，`Workspace.conclusion` 撤回後也顯示 `source_unavailable`。`MatchingScreen.tsx` 依 `_view.history` 核對同一評次的原始狀態，舊評次的無匹配不能解鎖按鈕 | `50f00732` 來源未恢復仍送一次，無新評次但增加稽核。下方探測與 `ongoing outage` 皆退出 1。`33d52c0a` 頁面及抽屜停用並提示重新整理，持續中斷送 0 次，恢復後及撤回後各送 1 次 | `r2-unavailable-{50f00732,33d52c0a}.log`、`red-outage.log`、`green-outage.log`、`green-outage-http.log`。修後探測、Node 35 項、HTTP 3 項皆退出 0。伺服器命令與契約未變 |
 | P9／合評只否決未售服務 | `longhao_platform/synthetic_projections.py` 的 `project_suitability_gate` 在總結論否決時依已售項推算。未涵蓋、待重評及已否決仍阻擋，無法歸屬則否決全部受評項 | `f748127e` 兩例失敗，`7af1f4f6` 兩例通過。整體回歸發現延遲送達的 KYC 事件受影響，`013b50c0` 限縮到否決分支。S04.2 與承接皆核對，含 12,870 種短歷史 | `red-p9.log`、`p9.log`、`green-service.log`、`green-flow.log`。此處使用合成投影。P5 的 S04.1 仍須由 UX5-SUBSCRIPTION 處理 `subscriptions/service.py` 的 `_check` |
 | S03.2／捲動時表頭上方露出內容 | `ClarificationDrawer.tsx` 移除捲動容器上內距，將留白放進不透明固定表頭並設定堆疊順序 | `7af1f4f6` 加測計算樣式為 1em，退出 1。`21f7e45d` 起為 0px，抽屜 14 項通過 | `red-header.log`、`header.log`。JSDOM 無實際捲動排版，仍須 Windows Chrome、Edge 複驗 |
-| R2／三種寬度共用同一評次 | 舊 `tests/e2e/ux5_uat/` 每寬重評且假設已存原件等於即時回應。四檔待 Supervisor 更新寫入範圍 | `1f364763` 舊收據 `-k partial` 在 1280 失敗，退出 1。臨時副本提案只在 1280 過期時重評，1440、1600 驗證停用原因與零寫入，分開比對原件及即時回應 | `uat-current.log`、`ux5-match-uat.patch`。提案未納入分支，舊 UAT 仍不相容 |
+| R2／三種寬度共用同一評次 | `tests/e2e/ux5_uat/` 原先每寬重評且假設已存原件等於即時回應。改為只在 1280 過期時重評，1440、1600 驗證停用原因與零寫入，分開比對原件及即時回應 | `1f364763`、`6737bd57` 舊收據 `-k partial` 在 1280 失敗，退出 1。`bfce9eac` 通過 | 見[三寬收據與退修複驗](#2026-12-29-三寬收據與退修複驗)。待 hosted 瀏覽器驗證 |
 | `operational_acceptance_sha` | 待新版合併後以 merge SHA 核對實際操作與跨模組結果 | 未登錄 | 本機無多連線 PG、瀏覽器及真實外部服務驗收 |
 | `ux_v5_acceptance_report` | 待新版 Windows 1440×900 繁中重收 S03.1、S03.2，含停用、停售、拒絕與恢復 | 未登錄，#613 截圖僅作修正前對照 | `tools/ux5-match-windows/` 固定版、點擊條件與已知限制待 Supervisor 指派更新 |
+
+### 2026-12-29 三寬收據與退修複驗
+
+基準 `origin/dev@04403c090d633c0a865cdd1f23fa7d3928461351`。起點 `6737bd57849a08886c7e669afcfd0ae10eb613bf` 與遠端分支及草稿 #700 一致。從原裁決目錄的 `codex-repair/verification-6737bd57.md` 取得重現命令。補丁經 `sha256sum` 與 `git apply --check` 核對，套用後提交 `bfce9eacb06849ea99614e25e2a03f6889fdadd4`。該提交的 `git diff 6737bd57 bfce9eac --binary | sha256sum` 與原件同為 `ac1c3f139193d85c9dd3186629a6401986112afdb5372a15717380cf606722b6`。變更限於 [matching.mjs](../../e2e/ux5_uat/matching.mjs)、[receipt.py](../../e2e/ux5_uat/receipt.py) 的 `matching_views` 與 `matching_evidence`、[test_matching.py](../../e2e/ux5_uat/test_matching.py) 及 [README 的 matching 表格](../../e2e/ux5_uat/README.md#L88)。
+
+| 項目 | 同版實測與證據 | 未驗或受限範圍 |
+|---|---|---|
+| R1 當時結論與目前可售狀態 | `MatchingWorld.snapshot` 的原收據沒有 `sale_status`，審查員 HTTP 回應的兩筆合資格列均為 `available`。正式 App 顯示 5 列，已暫停模型標示「目前不可訂閱」，篩選只餘低風險及平衡。離線核對拒絕更動即時狀態或在原件補上即時狀態 | 當次合格後才停售、原鍵重播、全部停售及來源失敗由 [staff_sales](test_ux5_staff_sales.py) 和 [畫面](ux5-clarification-case.test.mjs) 覆蓋。合成目錄與身分 |
+| R2 無變動重評 | `6737bd57` 的 `partial` 在 1280 報 `invalid matching assertions`，1 失敗、50 未選、退出 1。`bfce9eac` 同命令 1 通過、55 未選。1280 過期時 POST 一次，If-Match 2 → ETag 3，1440、1600 各零次。全程只新增 1 評次、1 收據、1 活動、1 稽核、1 outbox。重載後及另兩寬核對停用原因，業務 GET 403。收據拒絕額外 POST、缺原因、誤啟用、缺原件與缺圖 | App 測試用 JSDOM 與 FastAPI TestClient，禁止綁定 socket。離線 UI 樣本和 PNG 只驗格式 |
+| R2 恢復、P9、S03.2 | Claude 的無變動探測為 0 POST。來源持續中斷、恢復及撤回錯誤無匹配，分別 0、1、1 POST。保留未知結果的原鍵重播與 412 比對。P9 驗證只否決未售項時承接成功、無法歸屬時全部受評服務受限。抽屜檢查上內距 0、固定表頭位置及堆疊順序 | 來源探測使用正式 GET 與合成 POST 回應。實際捲動待 Windows |
+| CRM G14 | 同版單測 1 失敗、0 略過、退出 1，`POST /finance/refunds/preview` 回 409 `refund_allocation_exceeds_source`。下方 #692 預演單測通過 | 未改 CRM，未重跑已知失敗的 PR 快檢 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 兩項均未登錄 | 本卡新合併 SHA 與 DEV-22 整合完成後，由 Supervisor 排定更新 Windows 固定版、篩選文字及點擊條件，重收 1440×900 繁中 Chrome／Edge。舊圖只供對照 |
+
+使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5 與[既有環境及函式](#本輪實跑與重現命令)。各組有重疊，不加總。除另註外均為 0 失敗、0 略過、退出 0。
+
+- matching 收據與共用工作台 57 通過，另跑通用收據與共用擷取契約 52 通過。桌面及釐清選測 36 通過，含該組的完整 matching Node 188 通過。
+- matching 374 通過、13 略過（需授權的 hosted PostgreSQL 多連線工作），KYC 38 通過，契約權益 49 通過。型錄與 QA 31 通過，訂閱選測 9 通過、67 未選。
+- `node --check`、管理端型別檢查與建置、契約產生器一致性、契約與文件檢查、14 模組合成載入及差異格式均通過。Vite 提示 bundle 大於 500 kB。358 操作、702 schema、82 事件、653 正例、664 反例。本補丁未改契約或 migration。
+
+保留[本次回歸](#本次回歸與重現)的型錄、QA、KYC、契約、訂閱、Node、建置及驗證命令。此次 matching 以整個目錄一次執行。另跑下列命令，`E` 內探測只供原裁決環境使用。`uat-app-bridge.py` 的 SHA-256 為 `35e66ec9848198c9c28216630e597515169ad4391134c2dce7b3f03dea02d67d`。
+
+```bash
+E="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.orchestrator/evidence/ux5-match-991d0cf8cdb4"
+U=tests/e2e/ux5_uat
+node --check "$U/matching.mjs"
+python -m pytest -p no:cacheprovider -q --tb=short "$U/test_matching.py" -k partial
+python -m pytest -p no:cacheprovider -q --tb=short "$U/test_matching.py" "$U/test_runner.py::test_all_selected_share_member_fixture"
+python -m pytest -p no:cacheprovider -q --tb=short "$U/test_receipt.py" "$U/test_runner.py::test_registered_worlds_share_the_capture_contract"
+python -u "$E/codex-repair/uat-app-bridge.py"
+python "$E/codex-repair/r2-unavailable.py"
+node "$E/reevaluate_enabled.mjs"
+node --test --test-concurrency=2 apps/admin/tests/matching-desktop.test.mjs tests/modules/matching/ux5-clarification-{case,drawer}.test.mjs
+npm run typecheck --prefix apps/admin
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching
+run_matching_suite --import-mode=importlib --rootdir=. tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling
+```
+
+以下跨卡預演均在隔離副本進行，未合入本分支，不作正式驗收。
+
+- `receipt.py` 分別以 #569 `23c3eb11`、#673 `5ed0c694` 及各自共同祖先做 `git merge-file -p`。兩次合併及 Python 編譯退出 0。比對原始碼，`catalog_originals`、`service_fields`、`SERVICE_FLOW`、`service_evidence` 均保留對方內容，兩個 matching 函式保留本卡內容。僅驗該檔。
+- `git merge-tree --write-tree bfce9eac c3d9e593` 與 #688 得到 `f2bcdf6e2c16fb6528ae01cce9490dd710d81a05`。匯出樹的契約產生器一致。下列選測 12 通過、128 未選，P5 由 UX5-SUBSCRIPTION 交付。
+- `git merge-tree --write-tree bfce9eac 639bb8a5` 與 #692 得到 `57b6b78017ce8f170b0196bec74639f738434e62`。在隔離副本以該樹同版綁定工具與產品，語法檢查、57 項收據及共用工作台、G14 單測均通過。CRM 全組首用 `--import-mode=importlib`，因同目錄的 `envelope` 及 `test_crm_contract_worker_http` 無法匯入而有 4 項收集錯誤、退出 2。依 CRM 文件改用 pytest 預設匯入模式，235 通過、0 失敗、0 略過、退出 0。仍待 #692 合入 dev 後在本分支重驗。
+
+```bash
+# #688 匯出樹
+python scripts/check_contract_generator_parity.py
+run_matching_suite --import-mode=importlib --rootdir=. qa/test_ux_v5_subscriptions.py::test_reassessment_due_blocks_the_same_service_in_the_matrix_and_the_decision_sheet tests/modules/matching/test_ux5_{service_scope,reassessment_invariant,staff_sales}.py tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k "reassessment_due_blocks or p9 or staff_sales or decision_sheet_agrees_with_acceptance_for_two_services"
+# #692 隔離副本
+python -m pytest -q -ra --tb=short -p no:cacheprovider tests/modules/crm
+```
 
 ### 本次回歸與重現
 
@@ -78,7 +128,7 @@ run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/te
 
 `33d52c0a` 重跑本次回歸所列四組 matching。第二組 68 通過，其餘三組合跑 306 通過、13 項 PostgreSQL 多連線跳過。型錄與 QA 31 通過，管理端 188 通過、零跳過，建置成功，仍有 Vite 大檔警告。各組退出 0，見 `outage-{flow,rest,qa,node,build}-33d52c0a.log`。
 
-三寬 UAT 在分支重跑上節 `-k partial`，仍因 1280 收據不符失敗 1 項，退出 1。只在隔離副本套用同一四檔提案，檔案樹 `08b590dbcc1e1817940a7f724e373e2ebe9842a4` 的語法檢查與 57 項離線驗證皆退出 0。見 `outage-uat-{branch,isolated}-33d52c0a.log`。本分支尚未取得四檔寫入範圍。
+三寬 UAT 在分支重跑上節 `-k partial`，仍因 1280 收據不符失敗 1 項，退出 1。只在隔離副本套用同一四檔提案，檔案樹 `08b590dbcc1e1817940a7f724e373e2ebe9842a4` 的語法檢查與 57 項離線驗證皆退出 0。見 `outage-uat-{branch,isolated}-33d52c0a.log`。當時尚未取得四檔寫入範圍，後於 `bfce9eac` 納入。
 
 Windows 工具仍固定在 #613。`tools/ux5-match-windows/match.mjs` 的 `UC-03-A-N01:filter`、`run_match.py` 的預期文字與 README 仍比對「僅列出符合資格的組合」，須同步核對「符合資格且目前可訂閱」、重評啟用條件、實際寫入次數與舊限制。不可直接採用舊版收據。
 
