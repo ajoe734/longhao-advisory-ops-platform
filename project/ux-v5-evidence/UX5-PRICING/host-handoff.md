@@ -75,10 +75,19 @@
 | 副本 QA | `qa/test_platform_runtime.py`、`test_ui_registry.py`、`test_ux_v5_foundation.py`、`test_ux_v4_subscriptions.py`、`test_ux_v4_crm.py` | 61 | 0 | 0 | 0 |
 | 副本型別與 build | `tsc --noEmit`、`vite build` | 均退出 0 | 0 | 0 | 0 |
 
-- 工作樹 Python 是在 `fc0c129a` 之前兩個 commit 執行，之後改過的測試已在副本重跑。候選版另由快速檢查重跑。
+- 工作樹 Python 是在 `fc0c129a` 之前兩個 commit 執行，之後改過的測試已在副本重跑。候選版的結果見下方快速檢查。
 - 略過的 98 例需要 hosted PostgreSQL 16，另 1 例是副本內不重複組裝。Node 略過的都需要 hosted Chrome。
 - 3 個 xfail 是既有缺口：G9 申辦引用（SUBSCRIPTION）、G10 無契約開票（LEDGER）、G15 回寫原機會（OPPORTUNITY）。
 - 副本的 foundation 首次在 build 之前執行，因缺 `dist` 失敗 109 例。build 後重跑即上表結果。
+
+### 快速檢查
+
+在 `5da32416b7611b942ffe1927dedd95d65ab22492` 本機執行 `python scripts/run_quick_checks.py --base origin/dev --candidate HEAD`，其後只補本節文字。
+
+- **整體退出 1。** 格式、文件、契約、型別均過。33 組中 28 組通過，定價組通過。
+- compliance、payables、finance、finance_control 四組的失敗發生在過長的 `TMPDIR`。compliance 的錯誤是 PostgreSQL 無法啟動，socket 路徑 195 字元。四組改用短路徑後全部通過，依序 156、123、94、80 例，compliance 另略過 7 例。
+- crm 改用短路徑後 229 過、1 敗：`test_g14_a_partial_refund_after_termination_keeps_the_original_ruling`，退款預覽回 409 `refund_allocation_exceeds_source`。乾淨的 base `04403c09` 單獨執行同一例，以同一代碼失敗，屬既有問題。原因未查，本卡未修改，PR 的快速檢查可能因此失敗。
+- `tests/e2e/ux5_uat/test_ci_integration.py` 50 過。定價 Node 105 過、1 略過。
 
 ## 畫面狀態
 
