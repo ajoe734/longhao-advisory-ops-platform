@@ -175,6 +175,7 @@ def test_commands_and_deliberate_reason_failure(matching_observations):
     "actor", "assessment", "profile", "evaluation", "rule", "candidate", "reason", "mixed_view", "if_match",
     "key", "correlation", "replayed", "action", "reload", "drawer", "leak", "denial", "writes", "external",
     "before", "committed", "after", "duplicate_event", "missing_audit", "extra_run", "missing_command",
+    "before_reassessment", "overlapping_widths", "missing_offset",
     "second_write", "enabled", "hidden_reason", "sale", "receipt_sale",
     "missing_filter", "paused_in_filter", "missing_drawer_gate", "drawer_enabled", "late_duplicate_relay",
     "missing_trace", "missing_original", "missing_image", "image_digest", "reused_image", "skip", "false_pass",
@@ -204,6 +205,13 @@ def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fa
         trace["checks"].pop()
     elif fault == "step":
         steps.pop()
+    elif fault == "before_reassessment":
+        check["started"] = check["finished"] = post["view"]["history"][-1]["evaluated_at"]
+    elif fault == "overlapping_widths":
+        trace["checks"][2]["started"] = check["started"]
+    elif fault == "missing_offset":
+        for field in ("started", "finished"):
+            check[field] = datetime.fromisoformat(check[field]).replace(tzinfo=None).isoformat()
     elif fault == "second_write":
         steps.insert(2, deepcopy(post))
         check["write_requests"] = 1

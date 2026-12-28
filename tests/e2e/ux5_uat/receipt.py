@@ -630,6 +630,8 @@ def matching_evidence(folder, context, trace, code, evidence):
     # They must never cause a second relay of the same matching command.
     matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
     require(relay.count(matching) == 1, "unexpected matching relay")
+    evaluated_at = datetime.fromisoformat(view["evaluated_at"])
+    previous_end = None
     for i, check in enumerate(trace["checks"]):
         initial = view if i else stale
         read = dict(actor=reviewer, method="GET", path=staff, status=200)
@@ -659,8 +661,14 @@ def matching_evidence(folder, context, trace, code, evidence):
             for row in interval), "unexpected matching relay")
         previous = committed
         start, end = (datetime.fromisoformat(check[key]) for key in ("started", "finished"))
-        require(start <= end and (i or start <= datetime.fromisoformat(view["evaluated_at"]) <= end),
-                "wrong matching evaluation time")
+        require(start.tzinfo is not None and end.tzinfo is not None and start <= end,
+                "invalid matching interval")
+        if previous_end is None:
+            require(evaluated_at.tzinfo is not None and start <= evaluated_at <= end,
+                    "wrong matching evaluation time")
+        else:
+            require(previous_end <= start, "out-of-order matching observations")
+        previous_end = end
     return None
 
 
