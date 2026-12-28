@@ -2535,3 +2535,45 @@ def test_competing_activation_workers_only_one_can_submit(pg_env, clock):
         results = [pool.submit(poll) for _ in range(2)]
         assert sorted(job.result() for job in results) == ["activation_version_conflict", "unknown"]
     assert len(sends) == 1
+
+
+@pytest.mark.parametrize("was_effective", [False, True])
+def test_termination_source_requires_exact_m02_outbox_and_no_effect(pg_env, was_effective):
+    from modules.contracts_entitlements.domain import OutboxEvent
+    from modules.contracts_entitlements.termination_evidence import PostgresTerminationEvidence
+
+    fixture = pg_env["a"]
+    tenant = str(fixture["tenant_id"])
+    now = datetime.now(timezone.utc)
+    with psycopg.connect(pg_env["admin_dsn"]) as db:
+        db.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        app = _create_application(db, fixture, selections=[MODEL_SELECTION_1])
+        made = _make_effective_contract_and_entitlement(
+            db, fixture, app, contract_status="effective" if was_effective else "accepted", entitlement_status="locked",
+        )
+        contract = str(made["contract_id"])
+        version = db.execute(
+            "UPDATE contract.contract SET status = 'terminated', effective_at = CASE WHEN %s THEN effective_at END "
+            "WHERE tenant_id = %s AND id = %s RETURNING version", (was_effective, tenant, contract),
+        ).fetchone()[0]
+        event = OutboxEvent(
+            str(uuid4()), "contract.terminated", tenant, "contract", contract, version, 1, str(uuid4()), None,
+            f"terminated:{contract}", "customer_confidential",
+            {"customer_id": str(fixture["customer_1"]), "contract_id": contract, "terminated_at": wire_time(now),
+             "refund_evaluation_required": False}, now, now,
+        ).envelope()
+        db.execute("""
+            INSERT INTO core.outbox (tenant_id, event_id, event_type, producer, aggregate_type, aggregate_id,
+                aggregate_version, sequence_no, correlation_id, idempotency_key, classification, payload,
+                payload_sha256, occurred_at, emitted_at)
+            VALUES (%(tenant_id)s, %(event_id)s, %(event_type)s, %(producer)s, %(aggregate_type)s, %(aggregate_id)s,
+                %(aggregate_version)s, %(sequence_no)s, %(correlation_id)s, %(idempotency_key)s, %(classification)s,
+                %(payload)s::jsonb, %(payload_sha256)s, %(occurred_at)s, %(emitted_at)s)
+        """, dict(event, payload=json.dumps(event["payload"])))
+
+    source = PostgresTerminationEvidence(lambda: psycopg.connect(pg_env["worker_dsn"]), tenant)
+    assert source.verify_termination(event) is (not was_effective)
+    for change in ({"tenant_id": str(pg_env["b"]["tenant_id"])}, {"event_id": str(uuid4())},
+                   {"aggregate_id": str(uuid4())}, {"aggregate_version": version + 1}, {"sequence_no": True},
+                   {"payload": dict(event["payload"], customer_id=str(uuid4()))}):
+        assert not source.verify_termination(dict(event, **change))
