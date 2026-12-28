@@ -123,3 +123,34 @@ def test_recovery_reauthorizes_actor_and_all_compared_files(revision, monkeypatc
             assert first["preview"] not in denied.text and body["change_summary"] not in denied.text
     assert client.post(url, json=body, headers=headers).headers["idempotency-replayed"] == "true"
     assert len(world.modules["M07"].repository.snapshot().versions) == 2
+
+
+def test_foreign_base_with_current_etag_preserves_both_cases_and_all_files(revision):
+    client, world, path, first, body, headers = revision
+    other_path, *_ = make_case(client, world, instrument="2317")
+    other = upload(client, other_path, workspace(client, other_path), "另一案原稿", instrument="2317")
+    assert other.status_code == 201
+    foreign = other.json()["versions"][0]
+    before = world.modules["M07"].repository.snapshot()
+    assets = set(world.assets)
+    url = path + "/research-versions"
+    denied = client.post(url, headers=headers, json={**body, "base_version_id": foreign["id"]})
+    assert denied.status_code == 409 and denied.json()["code"] == "RESEARCH_BASE_MISMATCH"
+    assert world.modules["M07"].repository.snapshot() == before
+    assert set(world.assets) == assets
+    assert workspace(client, path).json() == first
+
+    # Correct only the base. The refused attempt must not consume the upload key.
+    accepted = client.post(url, headers=headers, json=body)
+    assert accepted.status_code == 201
+    current, previous = accepted.json()["versions"]
+    assert previous == first["versions"][0]
+    assert current["reviews"] == [] and current["publication_scope_pending"]
+    assert workspace(client, other_path).json() == other.json()
+    for case, version, content in (
+        (path, previous, first["preview"]), (path, current, body["content"]), (other_path, foreign, "另一案原稿"),
+    ):
+        artifact = version["artifact"]
+        response = client.get(f"{case}/research-artifacts/{artifact['id']}", headers=auth("analyst"))
+        assert response.status_code == 200 and response.content == content.encode()
+        assert sha256(response.content).hexdigest() == artifact["sha256"] == version["report_content_sha256"]
