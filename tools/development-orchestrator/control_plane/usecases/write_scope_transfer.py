@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import threading
+import unicodedata
 import uuid
 import zlib
 from contextlib import contextmanager, nullcontext
@@ -46,6 +47,8 @@ from control_plane.usecases.chair_review_policy import pending_approval_items
 
 TRANSFER_WRITE_SCOPE_COMMAND = "transfer-write-scope"
 TRANSFER_PAYLOAD_ENV = "WRITE_SCOPE_TRANSFER_JSON"
+# Set to 1 on ``progress`` to record it as the end of the delivery named by ORCH_RUN_ID.
+DELIVERY_FINAL_ENV = "WORKER_DELIVERY_FINAL"
 PENDING_AUDIT_SIDECAR_NAME = ".write-scope-transfer-pending-audit.json"
 
 CLOSED_TASK_STATUSES = frozenset({"done", "superseded"})
@@ -129,7 +132,8 @@ def normalize_write_scope(raw: Any) -> str:
         raise SystemExit(f"Invalid write_scope (expected string): {raw!r}")
     if not raw or raw != raw.strip():
         raise SystemExit(f"Invalid write_scope (empty or surrounding whitespace): {raw!r}")
-    if "\x00" in raw or "\\" in raw:
+    # Dispatch hands scopes on through JSONL files whose readers split at every Unicode line break.
+    if "\\" in raw or any(unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in raw):
         raise SystemExit(f"Invalid write_scope (forbidden character): {raw!r}")
     if raw.startswith("/"):
         raise SystemExit(f"Invalid write_scope (absolute path not allowed): {raw!r}")
@@ -1024,15 +1028,32 @@ def _verify_task_merged_candidate_attribution(
         _verify_candidate_and_merge_in_git(repo_root, candidate_sha, merge_sha, base_ref, tid)
 
 
+def _is_provisioned_node_modules_link(worktree_path: Path, relative: str, repo_root: Path) -> bool:
+    """A dependency link the supervisor put into the worktree, pointing at the same place in the canonical checkout.
+
+    ``.gitignore`` lists ``node_modules/``, which matches directories but not
+    links, so git reports it as untracked. The link holds no work of its own.
+    """
+    parts = relative.split("/")
+    if parts[-1] != "node_modules" or not (len(parts) == 1 or len(parts) == 3 and parts[0] in {"apps", "packages"}):
+        return False
+    try:
+        return os.readlink(worktree_path / relative) == str(repo_root / relative)
+    except OSError:
+        return False
+
+
 def _check_worker_worktree_clean(
     worktree_path: Path,
     task_id: str,
     task: Mapping[str, Any],
     worker: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path,
 ) -> None:
     try:
         status_proc = subprocess.run(
-            ["git", "-C", str(worktree_path), "status", "--porcelain"],
+            ["git", "-C", str(worktree_path), "status", "--porcelain", "-z", "--untracked-files=all"],
             text=True,
             capture_output=True,
             check=False,
@@ -1047,7 +1068,13 @@ def _check_worker_worktree_clean(
             f"Cannot verify worktree cleanliness for {task_id} at {worktree_path}: "
             f"{(status_proc.stderr or status_proc.stdout).strip()}"
         )
-    if status_proc.stdout.strip():
+    if any(
+        entry and not (
+            entry.startswith("?? ")
+            and _is_provisioned_node_modules_link(worktree_path, entry[3:], repo_root.resolve())
+        )
+        for entry in status_proc.stdout.split("\0")
+    ):
         raise SystemExit(
             f"Unsaved uncommitted changes in worktree for {task_id} at {worktree_path}"
         )
@@ -1319,7 +1346,7 @@ def _guard_task_git_workspaces_and_branches(
             if not wt_path.exists():
                 _verify_task_merged_candidate_attribution(task, repo_root, require_git_if_repo=True)
                 continue
-            _check_worker_worktree_clean(wt_path, tid, task, worker=None)
+            _check_worker_worktree_clean(wt_path, tid, task, worker=None, repo_root=repo_root)
 
         for branch in local_branches:
             if not _task_branch_matches(branch, tid, explicit_branches):
@@ -1392,10 +1419,11 @@ def _delivery_still_open(run_id: str, worker: Mapping[str, Any], task: Mapping[s
     return delivery_receipt(run_id, worker, task) is None
 
 
-def _settle_delivery_hint(run_id: str, task_id: str) -> str:
+def settle_delivery_hint(run_id: str, task_id: str) -> str:
     return (
         f"once it is confirmed finished, the owner of the card records its outcome with "
-        f"ORCH_RUN_ID={run_id} ai-status.sh blocker {task_id} <reason> <waiting-for>"
+        f"ORCH_RUN_ID={run_id} ai-status.sh blocker {task_id} <reason> <waiting-for>, or on a closed card "
+        f"{DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} ai-status.sh progress {task_id} <reason>"
     )
 
 
@@ -1423,7 +1451,7 @@ def _check_worker_evidence_entry(
     if _delivery_still_open(run_id, worker, task):
         raise SystemExit(
             f"Cannot transfer write_scope: {wtid} delivery {run_id} has no recorded end; "
-            f"{_settle_delivery_hint(run_id, wtid)}"
+            f"{settle_delivery_hint(run_id, wtid)}"
         )
     _check_worker_deliverable_consumed(run_id, worker, wtid)
     for wt_path in _worker_workspace_paths(worker):
@@ -1445,7 +1473,7 @@ def _check_worker_evidence_entry(
             raise SystemExit(
                 f"Cannot verify disappeared worktree {wt_path} for {wtid}"
             )
-        _check_worker_worktree_clean(wt_path, wtid, task, worker=worker)
+        _check_worker_worktree_clean(wt_path, wtid, task, worker=worker, repo_root=repo_root)
 
 
 def _extract_worker_task_ids(worker: Mapping[str, Any]) -> tuple[str, set[str]]:

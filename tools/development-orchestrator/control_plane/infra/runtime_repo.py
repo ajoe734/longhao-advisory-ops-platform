@@ -202,6 +202,50 @@ def _state_file_path(config: dict[str, Any]) -> Path | None:
     return config_path(config, "state_file")
 
 
+class RuntimeStateLost(FileNotFoundError):
+    """The runtime state file existed and is gone, so nobody knows which leases it held."""
+
+
+def state_file_marker_path(state_path: Path) -> Path:
+    """Left beside the state file once it exists; a first start is the only time it is absent."""
+    return state_path.with_name(f".{state_path.name}.created")
+
+
+def _mark_state_file_created(state_path: Path) -> None:
+    marker = state_file_marker_path(state_path)
+    try:
+        if not marker.exists():
+            marker.touch()
+    except OSError:
+        pass  # A read-only reader; the next load or save by the supervisor leaves it.
+
+
+def runtime_state_lost(config: dict[str, Any], state: Any = None) -> bool:
+    """Whether the state file is missing although it, or ``state`` read from it, existed before."""
+    state_path = _state_file_path(config)
+    return state_path is not None and _state_file_lost(state_path, state)
+
+
+def _state_file_lost(state_path: Path, state: Any = None) -> bool:
+    try:
+        with state_path.open("rb") as handle:
+            if handle.read(4096).strip():
+                return False
+    except FileNotFoundError:
+        pass
+    return (isinstance(state, RuntimeState) and state.on_disk) or state_file_marker_path(state_path).exists()
+
+
+def _refuse_lost_state_file(state_path: Path, state: Any = None) -> None:
+    """Never start over from nothing, or from an old copy, once leases may have been recorded."""
+    if _state_file_lost(state_path, state):
+        raise RuntimeStateLost(
+            f"runtime state file {state_path} existed and is missing or empty; restore it. Only after confirming that "
+            f"no worker, inbox delivery or approval is outstanding, delete {state_file_marker_path(state_path)} "
+            "and restart to begin with an empty state"
+        )
+
+
 def default_state() -> dict[str, Any]:
     return {
         "version": 6,
@@ -494,20 +538,24 @@ def delivery_receipt(
     launch reported, or the lease id its environment was stamped with. The card
     and seat alone do not identify it: another attempt has the same ones.
 
-    ``progress`` can be written in the middle of an attempt, so it only counts
-    on a closed card, where it is the one receipt the board still accepts.
+    ``progress`` is written in the middle of an attempt, and closing the card
+    afterwards does not turn it into an ending. ``reopen`` can be how an owner
+    starts. Either one counts only when the command recorded it as ``final``.
     """
     receipts = task.get("worker_outcomes") if isinstance(task, Mapping) else None
     if not isinstance(receipts, Mapping):
         return None
-    closed = str(task.get("status") or "").strip().lower() in {"done", "superseded"}
-    conclusive = {"advanced", "blocked", "progress"} if closed else {"advanced", "blocked"}
 
     snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
 
     def accepted(receipt: Any) -> bool:
-        if not isinstance(receipt, Mapping) or receipt.get("outcome") not in conclusive:
+        if not isinstance(receipt, Mapping):
+            return False
+        ended = receipt.get("outcome") in {"advanced", "blocked"} and (
+            receipt.get("command") != "reopen" or metadata.get("dispatch_role") == "reviewer"
+        )
+        if not ended and not (receipt.get("outcome") in {"advanced", "progress"} and receipt.get("final") is True):
             return False
         # Only a dispatched process has a role; an operator closing the delivery has none.
         return not receipt.get("role") or all(
@@ -778,8 +826,13 @@ def prune_worker_records(state: dict[str, Any]) -> None:
 
 
 def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
-    raw = load_json(config_path(config, "state_file"), default=None)
+    state_path = config_path(config, "state_file")
+    raw = load_json(state_path, default=None)
     on_disk = raw is not None
+    if on_disk:
+        _mark_state_file_created(state_path)
+    else:
+        _refuse_lost_state_file(state_path)
     raw = raw if on_disk else default_state()
     baseline = {
         "workers": _record_digests(raw.get("workers") if isinstance(raw, Mapping) else None),
@@ -910,6 +963,8 @@ def _read_disk_state(state_path: Path) -> dict[str, Any] | None:
 def _latest_state(state_path: Path, fallback: dict[str, Any]) -> RuntimeState:
     """The current document as a state of its own, for a targeted change under the lock."""
     disk = _read_disk_state(state_path)
+    if disk is None:
+        _refuse_lost_state_file(state_path, fallback)
     source = disk if disk is not None else fallback
     baseline = {
         "workers": _record_digests(source.get("workers")),
@@ -1046,7 +1101,8 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     """Persist ``state`` without erasing leases it was never told about.
 
     Every saver goes through here, including operator tools holding a copy that
-    is minutes old, so the merge belongs here and not in the callers.
+    is minutes old, so the merge belongs here and not in the callers. A copy may
+    create the file once; it cannot stand in for one that went missing.
     """
     prune_expired_reassignment_guards(state)
     migrated = migrate_state(state)
@@ -1055,12 +1111,15 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
         return
     with runtime_state_lock(state_path):
         disk = _read_disk_state(state_path)
-        if disk is not None:
+        if disk is None:
+            _refuse_lost_state_file(state_path, state)
+        else:
             _merge_disk_leases(state, migrated, disk)
             _merge_queue_records(state, migrated, disk)
         # Called unconditionally on every tick, not only when something changed, so
         # an unchanged document must cost nothing. See write_json_if_changed.
         write_json_if_changed(state_path, migrated)
+        _mark_state_file_created(state_path)
         write_state_digest(config, migrated)
     if isinstance(state, RuntimeState):
         state.on_disk = True

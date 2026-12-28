@@ -548,6 +548,21 @@ def build_branch_protocol_block(
     )
 
 
+def _without_line_breaks_inside_records(value: Any) -> Any:
+    """Turn the Unicode line breaks JSON leaves unescaped into spaces.
+
+    The queue is read with ``str.splitlines()``, so one of them inside a handoff
+    text would cut its record in two and stop every later queue read.
+    """
+    if isinstance(value, str):
+        return re.sub("[\u0085\u2028\u2029]", " ", value)
+    if isinstance(value, dict):
+        return {key: _without_line_breaks_inside_records(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without_line_breaks_inside_records(item) for item in value]
+    return value
+
+
 def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
     target_agent = event.get("target_agent")
     if not target_agent:
@@ -651,7 +666,7 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
                 "mode": event_mode_bucket(event),
             },
         }
-        enqueue_event(config, queue_payload)
+        enqueue_event(config, _without_line_breaks_inside_records(queue_payload))
     write_activity_log(
         config,
         {
