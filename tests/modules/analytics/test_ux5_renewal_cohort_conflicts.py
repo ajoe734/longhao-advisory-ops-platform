@@ -14,7 +14,7 @@ from modules.analytics.domain import TAIPEI
 from modules.analytics.improvement_handoff import ImprovementHandoff
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
-from modules.contracts_entitlements.domain import Contract, Entitlement
+from modules.contracts_entitlements.domain import Contract, ContractService, Entitlement
 from modules.contracts_entitlements.repository import InMemoryRepository as Entitlements
 from modules.crm.domain import ActorContext, Conversion, new_id
 from modules.crm.ports import FakeEvidencePort
@@ -187,6 +187,12 @@ def generated_batch(*, switch_rule=False, replay=True, split_at=None, before_sec
     def populate(state):
         state.entitlements[TENANT, item.id] = item
         state.contracts[TENANT, contract.id] = contract
+        # The renewal source needs the actual service period behind this entitlement.
+        state.contract_services[TENANT, item.contract_service_id] = ContractService(
+            item.contract_service_id, TENANT, contract.id, item.feature_code, "chain",
+            item.valid_from, item.valid_until, "12000.00", "synthetic-tax", {},
+            created_at=AT, updated_at=AT,
+        )
 
     contracts.atomic(populate)
     world = SimpleNamespace(tenant_id=TENANT, modules={"M02": SimpleNamespace(repository=contracts)})
