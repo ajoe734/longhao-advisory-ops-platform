@@ -16,7 +16,7 @@ def _encode(service):
         return [*key, service.activations[key]]
 
     return json.dumps({
-        "version": 1,
+        "version": 2,
         "bindings": [[asdict(row) for row in (*service.replaced.get(key, ()), current)]
                      for key, current in service.records.items()],
         "requests": list(service.requests.items()),
@@ -32,7 +32,7 @@ def _restore(service, payload, tenant):
     from .service import Selection
 
     data = json.loads(payload)
-    if data["version"] != 1:
+    if data["version"] not in (1, 2):
         raise ValueError("Unknown subscription checkpoint format")
 
     def binding(row):
@@ -61,7 +61,11 @@ def _restore(service, payload, tenant):
     service.handoffs = {tuple(key): app for key, app in data["handoffs"]}
     service.activations = activations
     service.sync = {(key[0], key[1]): activations[scope(key)] for key in data["current"]}
-    service.sync_retries = {tuple(key): scope(value) for key, value in data["retries"]}
+    # A v1 reservation still prevents another send, but cannot prove payload equality.
+    if data["version"] == 1:
+        service.sync_retries = {tuple(key): (scope(value), None) for key, value in data["retries"]}
+    else:
+        service.sync_retries = {tuple(key): (scope(value), digest) for key, (value, digest) in data["retries"]}
     service.consumed_non_execution = set(map(tuple, data["consumed"]))
 
 

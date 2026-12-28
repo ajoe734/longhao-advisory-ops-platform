@@ -755,7 +755,7 @@ COMMENT ON COLUMN contract.subscription_activation_sync.backfilled_at IS '事後
 COMMENT ON COLUMN contract.subscription_activation_sync.receipt_payload IS '外部回執原件 JSON；須與 application_id、receipt_ref、adapter、entitlement_ids、portfolio_refs、received_at 精確一致，缺鍵即拒絕。';
 COMMENT ON TABLE contract.subscription_activation_retry IS '人員恢復開通命令的防重紀錄與重送證據；每次一列，只能新增。';
 COMMENT ON COLUMN contract.subscription_activation_retry.receipt_id IS '指向同租戶 core.idempotency_record(tenant_id, id)，operation 須為 retry_subscription_activation。';
-COMMENT ON COLUMN contract.subscription_activation_retry.request_sha256 IS '正規化 application_id 之 SHA-256 十六進位小寫摘要。';
+COMMENT ON COLUMN contract.subscription_activation_retry.request_sha256 IS '正規化 application_id、reason_code 與 event_ref（省略時為 null）之 SHA-256 十六進位小寫摘要。';
 COMMENT ON COLUMN contract.subscription_activation_retry.result IS 'resent：以原事件重送；receipt_backfilled：恢復時查到原回執，沒有重送。與稽核結果相同。';
 COMMENT ON COLUMN contract.subscription_activation_retry.not_executed_ref IS '來源確認原請求未執行的證據；僅 resent 必填，同一申辦的一份證據只能用於一次重送。';
 COMMENT ON COLUMN contract.subscription_activation_retry.retried_at IS '服務處理恢復命令的時間；對外的 retried_at 取最近一筆 resent。';

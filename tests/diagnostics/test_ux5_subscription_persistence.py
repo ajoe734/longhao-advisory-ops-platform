@@ -41,7 +41,7 @@ from modules.contracts_entitlements.domain import ActorContext, wire_time
 from modules.matching.domain import Listing, Offer
 from modules.matching.rules import Candidate, Decision
 from modules.matching.service import Handoff, Run
-from modules.subscriptions.service import PLANS, RECHECK_INTERVAL, Selection, Subscriptions, SyntheticLegendFlow
+from modules.subscriptions.service import PLANS, RECHECK_INTERVAL, Selection, Subscriptions, SyntheticLegendFlow, activation_retry_digest
 
 REPO = Path(__file__).resolve().parents[2]
 DB = REPO / "database"
@@ -1740,7 +1740,7 @@ def _reserve_sync(db, tenant, app_id, entitlement_id, at: datetime, *, submitted
 
 
 def _retry_digest(app_id) -> str:
-    return sha256(json.dumps({"application_id": str(app_id)}, separators=(",", ":")).encode()).hexdigest()
+    return activation_retry_digest(str(app_id), "provider_confirmed_not_executed", None)
 
 
 def _insert_retry(db, tenant, actor_id, app_id, *, key: str, evidence: str | None, at: datetime, result: str = "resent", scope: str | None = None) -> None:

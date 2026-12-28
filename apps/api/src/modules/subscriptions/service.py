@@ -90,6 +90,10 @@ class Selection:
 ActivationKey = tuple[str, str, tuple[str, ...]]
 
 
+def activation_retry_digest(application_id: str, reason: str, event_ref: str | None) -> str:
+    return canonical_hash({"application_id": application_id, "reason_code": reason, "event_ref": event_ref})
+
+
 @dataclass(frozen=True)
 class ActivationSnapshot:
     """A future termination can shorten rights without changing the event key."""
@@ -154,7 +158,7 @@ class Subscriptions:
         self.activations: dict[ActivationKey, dict] = {}
         # Current row for publication/analytics readers, referencing the same period record.
         self.sync: dict[tuple[str, str], dict] = {}
-        self.sync_retries: dict[tuple[str, str, str], ActivationKey] = {}
+        self.sync_retries: dict[tuple[str, str, str], tuple[ActivationKey, str | None]] = {}
         self.consumed_non_execution: set[tuple[str, str, str]] = set()
         self._lock = RLock()
         self._checkpoint = Checkpoint(checkpoint_path, world.tenant_id, self) if checkpoint_path else None
@@ -930,13 +934,12 @@ class Subscriptions:
             raise PlatformError(403, "subscription_access_denied", "此身分無權恢復網站開通。")
         tenant = context.tenant_id
         request_key = (tenant, context.actor_id, key)
+        digest = activation_retry_digest(application_id, reason, event_ref)
         with self._lock, self._transaction():
             replayed = self.sync_retries.get(request_key)
             if replayed is not None:
-                if replayed[1] != application_id or (
-                    event_ref is not None and event_ref != activation_ref(application_id, replayed[2])
-                ):
-                    raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的開通事件。")
+                if replayed[1] != digest:
+                    raise PlatformError(409, "idempotency_conflict", "無法確認與原開通命令相同，請查詢原結果。")
                 return True
             record = self.records.get((tenant, application_id))
             if record is None:
@@ -973,7 +976,7 @@ class Subscriptions:
                 self._audit_retry(context, contract, correlation, "resent", reason)
                 self.consumed_non_execution.add((tenant, application_id, evidence))
                 sync.update(last_checked_at=now, retried_at=now, not_executed_ref=evidence, next_check_at=now + RECHECK_INTERVAL)
-                self.sync_retries[request_key] = scope
+                self.sync_retries[request_key] = (scope, digest)
                 self._reserve_send()
                 try:
                     receipt = self.legendflow.submit(tenant, application_id, active, portfolios)
@@ -987,7 +990,7 @@ class Subscriptions:
                 self._audit_retry(context, contract, correlation, "receipt_backfilled", reason)
                 sync["last_checked_at"] = now
                 self._record_confirmation(record, active, receipt, now)
-            self.sync_retries[request_key] = scope
+            self.sync_retries[request_key] = (scope, digest)
             return False
 
     def _audit_retry(self, context, contract, correlation: str, result: str, reason: str) -> None:
