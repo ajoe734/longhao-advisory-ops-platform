@@ -6913,6 +6913,417 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         ]
         self.assertEqual(holders, ["UX5-BONUS"])
 
+    # -- Round 11 ----------------------------------------------------------
+
+    @staticmethod
+    def _r11_repeat(text: str, key: str, value) -> str:
+        """The one JSON object ``text`` is, with ``key`` in it a second time."""
+        return f"{text.rstrip()[:-1]}, {json.dumps(key)}: {json.dumps(value)}}}"
+
+    def test_r11_finding1_no_command_runs_on_a_board_with_a_repeated_key(self) -> None:
+        cfg = self._r7_reset()
+        source_version, target_version = self.versions()
+        before, after = self._r10_boards(cfg, "first")
+        old_tasks = json.loads(before)["tasks"]
+        first = next(e for e in self.read_logs() if e.get("transfer_id") == "first")
+        nested = after.replace('"write_scopes"', '"write_scopes": [], "write_scopes"', 1)
+        self.assertNotEqual(nested, after)
+        logs = self.log_file.read_bytes()
+        for name, text in (("section", self._r11_repeat(after, "tasks", old_tasks)), ("inside a card", nested)):
+            for pending_audit in (False, True):
+                with self.subTest(name=name, pending_audit=pending_audit):
+                    sidecar = self.root / PENDING_AUDIT_SIDECAR_NAME
+                    if pending_audit:
+                        # Recovery would drop or write an audit record by what the board says.
+                        write_pending_transfer_audit_sidecar(self.status_file, {**first, "transfer_id": "unknown"})
+                    kept = sidecar.read_bytes() if pending_audit else None
+                    with self._r10_board_reads(text):
+                        res = self.transfer(
+                            transfer_id="second", scopes=[self.COMMISSIONS],
+                            expected_source_version=source_version, expected_target_version=target_version,
+                        )
+                        self.assertFalse(res.ok, "nobody can tell which version is the current one")
+                        self.assertIn("twice", res.error)
+                        for command, *args in (("start", "Go"), ("progress", "Go"), ("note", "Go"), ("sync",)):
+                            res = run_task_board_command(
+                                cfg, command, ["UX5-ATTRIBUTION", *args] if args else [], environ={"AI_NAME": "Claude2"}
+                            )
+                            self.assertFalse(res.ok, command)
+                    self.assertEqual(self.status_file.read_text(encoding="utf-8"), after)
+                    self.assertEqual(self.log_file.read_bytes(), logs)
+                    if pending_audit:
+                        self.assertEqual(sidecar.read_bytes(), kept)
+                        sidecar.unlink()
+        res = self.transfer(
+            transfer_id="back", source_id="UX5-BONUS", target_id="UX5-ATTRIBUTION", scopes=[self.COMMISSIONS]
+        )
+        self.assertTrue(res.ok, res.error)
+
+    def test_r11_finding1_other_records_are_read_as_strictly(self) -> None:
+        self._r7_reset()
+        pending = [{"approval_id": "a", "status": "pending", "task_id": "UX5-ATTRIBUTION"}]
+        self.approval_file.write_text(
+            self._r11_repeat(json.dumps({"version": 1, "pending": pending, "history": []}), "pending", []),
+            encoding="utf-8",
+        )
+        self.assertIn("pending approvals", self.transfer(transfer_id="r11-f1-approval").error)
+        self.write_approval_queue({"version": 1, "pending": [], "history": []})
+        event = {"event_id": "e", "task_id": "UX5-ATTRIBUTION", "reason": "owned_ready_dispatch"}
+        self.event_queue_file.write_text(self._r11_repeat(json.dumps(event), "task_id", "OTHER") + "\n", encoding="utf-8")
+        self.assertIn("event queue", self.transfer(transfer_id="r11-f1-event").error)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        source_version, target_version = self.versions()
+        payload = json.dumps({
+            "scopes": COMMISSIONS_SCOPES, "expected_source_version": source_version,
+            "expected_target_version": target_version,
+        })
+        for text, allowed in ((self._r11_repeat(payload, "scopes", [self.COMMISSIONS]), False), (payload, True)):
+            res = run_task_board_command(
+                self.config, TRANSFER_WRITE_SCOPE_COMMAND, ["UX5-ATTRIBUTION", "UX5-BONUS", "Move"],
+                environ={"AI_NAME": "Supervisor", TRANSFER_PAYLOAD_ENV: text},
+            )
+            self.assertEqual(res.ok, allowed, res.error)
+
+    @contextmanager
+    def _r11_board(self, how: str):
+        """The board without its cards, in one of the ways it can lose them."""
+        if how in ("no cards", "empty file"):
+            with self._r10_board_reads('{"tasks":[]}' if how == "no cards" else ""):
+                yield
+            return
+        restore = self._r9_without_board(how)
+        try:
+            yield
+        finally:
+            restore()
+
+    def test_r11_finding2_no_first_delivery_for_a_card_that_is_not_there(self) -> None:
+        for how in ("no cards", "empty file", "missing", "card gone"):
+            for reason in ("owned_ready_dispatch", "operator_wakeup"):
+                with self.subTest(how=how, reason=reason):
+                    cfg = self._r8_watched()
+                    cfg["agents"]["claude2"]["adapter"] = "file_inbox"
+                    old = self._r4_request("UX5-ATTRIBUTION", "claude2")
+                    new = self._r4_request("UX5-BONUS", "codex2")
+                    old.reason = new.reason = reason
+                    self.assertTrue(self.transfer(transfer_id=f"r11-f2-{how}-{reason}").ok)
+                    current = self._r4_request("UX5-BONUS", "codex2")
+                    with self._r11_board(how):
+                        for request in (old, new):
+                            if how == "card gone" and request is old:
+                                continue  # Only B is gone; A's request is refused for its old scopes.
+                            ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+                            self.assertFalse(ok, outcome)
+                    self.assertEqual(self._r4_disk_workers(), {})
+                    self.assertEqual(self._r8_branches(), ["feature/work"])
+                    ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), current)
+                    self.assertTrue(ok, outcome)
+                    self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
+
+    def test_r11_finding2_card_vanishes_while_the_workspace_is_made(self) -> None:
+        prepare = runtime.ensure_execution_workspace
+        for how in ("no cards", "empty file", "missing", "card gone"):
+            for reason in ("operator_wakeup", "owned_ready_dispatch"):
+                for queued in (True, False):
+                    with self.subTest(how=how, reason=reason, queued=queued):
+                        cfg = self._r8_watched()
+                        self.assertTrue(self.transfer(transfer_id=f"r11-f2-{how}-{reason}-{queued}").ok)
+                        request = self._r4_request("UX5-BONUS", "codex2")
+                        request.reason = reason
+                        if queued:
+                            self.assertTrue(watch_events.queue_delivery_event(cfg, {
+                                "key": "operator-wake", "task_id": "UX5-BONUS", "target_agent": "Codex2",
+                                "reason": reason, "task": self.read_task("UX5-BONUS"),
+                            }))
+                        gone = self._r11_board(how)
+
+                        def workspace(*args):
+                            result = prepare(*args)
+                            gone.__enter__()
+                            return result
+
+                        with mock.patch.object(runtime, "ensure_execution_workspace", side_effect=workspace) as prepared:
+                            if queued:
+                                self._r8_process(cfg)
+                            else:
+                                ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+                                self.assertFalse(ok, outcome)
+                        prepared.assert_called_once()
+                        gone.__exit__(None, None, None)
+                        self.assertEqual(self._r4_disk_workers(), {})
+
+                        # What waited for the board goes on with it.
+                        state = runtime_repo.load_runtime_state(cfg)
+                        for record in state["queue"]["events"].values():
+                            record.pop("next_retry_at", None)
+                        runtime_repo.save_runtime_state(cfg, state)
+                        if queued and next(iter(state["queue"]["events"].values()))["status"] == "waiting_capacity":
+                            self._r8_process(cfg)
+                        else:
+                            request.metadata = {"mode": "execution", "task": self.read_task("UX5-BONUS")}
+                            ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+                            self.assertTrue(ok, outcome)
+                        self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
+
+    def test_r11_finding2_coordination_needs_no_card(self) -> None:
+        for task_id in (None, "UX5-BONUS"):
+            with self.subTest(task_id=task_id):
+                cfg = self._r8_watched()
+                request = runtime.DeliveryRequest(
+                    agent_id="codex2", provider="codex", delivery_mode="file_inbox", message="Look after the board",
+                    task_id=task_id, reason="chair_review", metadata={"mode": "coordination", "control_role": "chair"},
+                )
+                with self._r11_board("no cards"):
+                    ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+                self.assertTrue(ok, outcome)
+
+    def _r11_superseded_run(self, cfg: dict) -> dict[str, str]:
+        """A's inbox run whose card lost scopes, locked a candidate and got a handoff since."""
+        run_id = self._r6_reaped_inbox(cfg)
+        board = self.read_board()
+        source, target = board["tasks"]
+        source.update(
+            write_scopes=list(ATTRIBUTION_OWN_SCOPES), write_scope_version=1, status="backlog", next="Waiting",
+            candidate_sha="c" * 40, candidate_branch="claude2/ux5-attribution", reviewed_sha="c" * 40,
+        )
+        target.update(write_scopes=[*BONUS_OWN_SCOPES, *COMMISSIONS_SCOPES], write_scope_version=1)
+        board["handoffs"] = [{
+            "task_id": "UX5-ATTRIBUTION", "from": "Claude", "to": "Claude2", "status": "pending", "message": "Look",
+            "created_at": "2026-12-28T02:43:00Z",
+        }]
+        self.write_board(board)
+        return self._r7_reader(run_id)
+
+    def test_r11_finding3_closing_a_superseded_run_only_leaves_its_receipt(self) -> None:
+        for status in ("backlog", "todo", "integrating", "in_progress", "acceptance", "done"):
+            for identity in ("dispatched", "operator"):
+                with self.subTest(status=status, identity=identity):
+                    cfg = self._r7_reset()
+                    reader = self._r11_superseded_run(cfg)
+                    run_id = reader["ORCH_RUN_ID"]
+                    if identity == "operator":
+                        reader = {key: reader[key] for key in ("AI_NAME", "ORCH_RUN_ID")}
+                    board = self.read_board()
+                    board["tasks"][0]["status"] = status
+                    self.write_board(board)
+                    before = self.read_board()
+                    for command, *args in (("start", "Go"), ("progress", "Go"), ("blocker", "Wait", "Claude")):
+                        self._r8_refused(cfg, command, ["UX5-ATTRIBUTION", *args], **reader)
+                    final = {**reader, "WORKER_DELIVERY_FINAL": "1"}
+                    self._r8_refused(cfg, "start", ["UX5-ATTRIBUTION", "Go"], **final)
+                    res = run_task_board_command(cfg, "progress", ["UX5-ATTRIBUTION", "Over"], environ=final)
+                    if identity == "dispatched" and status in ("integrating", "done"):
+                        self.assertFalse(res.ok, "the owner is not on turn")
+                        final = {key: reader[key] for key in ("AI_NAME", "ORCH_RUN_ID")}
+                        final["WORKER_DELIVERY_FINAL"] = "1"
+                        res = run_task_board_command(cfg, "progress", ["UX5-ATTRIBUTION", "Over"], environ=final)
+                    self.assertTrue(res.ok, res.error)
+                    after = self.read_board()
+                    receipt = after["tasks"][0].pop("worker_outcomes")[run_id]
+                    self.assertEqual((receipt["outcome"], receipt["final"], receipt["summary"]), ("progress", True, "Over"))
+                    self.assertEqual(after["tasks"], before["tasks"])
+                    self.assertEqual(after["handoffs"], before["handoffs"])
+                    self.assertEqual(
+                        [e["worker_run_id"] for e in self.read_logs() if e.get("type") == "delivery_closed"][-1:], [run_id]
+                    )
+                    # It is over now, for every command and for the supervisor.
+                    for command, *args in (("start", "Go"), ("progress", "Go"), ("blocker", "Wait", "Claude")):
+                        self._r8_refused(cfg, command, ["UX5-ATTRIBUTION", *args], **reader)
+                    self._r8_refused(cfg, "progress", ["UX5-ATTRIBUTION", "Again"], **final)
+                    self._r5_tick(cfg)
+                    evidence = self._r4_reload_and_save(cfg)["maintenance"]["pruned_worker_evidence"][run_id]
+                    self.assertEqual(evidence["settled_by_run_id"], run_id)
+
+    def test_r11_finding3_only_the_owner_closes_and_new_work_starts(self) -> None:
+        cfg = self._r7_reset()
+        reader = self._r11_superseded_run(cfg)
+        final = {"ORCH_RUN_ID": reader["ORCH_RUN_ID"], "WORKER_DELIVERY_FINAL": "1"}
+        self.assertIn("owner", self._r8_refused(cfg, "progress", ["UX5-ATTRIBUTION", "Over"], AI_NAME="Codex", **final))
+        self._r8_refused(cfg, "progress", ["UX5-ATTRIBUTION"], AI_NAME="Claude2", **final)
+        self._r8_refused(cfg, "progress", ["UX5-ATTRIBUTION", "x" * 5000], AI_NAME="Claude2", **final)
+        with self._r4_delivery(self.root / "wt-attribution") as delivered:
+            self._r5_dispatch(cfg, self._r5_tick(cfg))
+            self.assertEqual(delivered, [], "the old payload may still be acted on")
+            self._r5_command(cfg, "progress", ["UX5-ATTRIBUTION", "Over"], AI_NAME="Claude2", **final)
+            board = self.read_board()
+            board["handoffs"] = []
+            self.write_board(board)
+            self._r5_dispatch(cfg, self._r5_tick(cfg))
+        self.assertEqual(sorted(d[0] for d in delivered), ["UX5-ATTRIBUTION", "UX5-BONUS"])
+        self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
+        new_run = next(r for r, w in self._r4_disk_workers().items() if w["task_id"] == "UX5-ATTRIBUTION")
+        self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "New work"], **self._r7_reader(new_run))
+        # A run that still has its scopes reports its last progress like any other.
+        self._r5_command(
+            cfg, "progress", ["UX5-ATTRIBUTION", "Done for now"], **self._r7_reader(new_run), WORKER_DELIVERY_FINAL="1"
+        )
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["next"], "Done for now")
+
+    def test_r11_finding4_resume_does_not_follow_a_replaced_worktree(self) -> None:
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+        for name in ("linked to the main checkout", "linked to the main checkout on its branch", "plain directory"):
+            with self.subTest(name=name):
+                cfg, worktree = self._r9_resumable()
+                aside = worktree.with_name("moved-aside")
+                self._r10_move_worktree(worktree, aside)
+                if name != "linked to the main checkout":
+                    # The branch alone looks right: Git finds the main checkout from both places.
+                    git("switch", "--ignore-other-worktrees", "claude2/ux5-attribution")
+                if name == "plain directory":
+                    worktree.mkdir()
+                else:
+                    worktree.symlink_to(self.root, target_is_directory=True)
+                with self._r9_resume() as started:
+                    for _ in range(2):
+                        self._r5_tick(cfg)
+                self.assertEqual(started, [])
+                self.assertNotEqual(self._r4_disk_workers().get("run-a", {}).get("status"), "running")
+                if name == "plain directory":
+                    worktree.rmdir()
+                else:
+                    worktree.unlink()
+                git("switch", "--ignore-other-worktrees", "feature/work")
+                self._r10_move_worktree(aside, worktree)
+
+    def test_r11_finding4_an_attempt_from_the_main_checkout_resumes_there(self) -> None:
+        cfg, _ = self._r9_resumable()
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        worker = state["workers"]["run-a"]
+        root = str(self.root.resolve())
+        worker["workspace_root"] = worker["request_snapshot"]["metadata"]["workspace_root"] = root
+        self.write_runtime_state(state)
+        with self._r9_resume() as started:
+            self._r5_tick(cfg)
+        self.assertEqual([str(item["cwd"]) for item in started], [root])
+
+    def test_r11_finding4_resume_needs_the_branch_the_card_has_now(self) -> None:
+        cfg, worktree = self._r9_resumable()
+        cfg["agents"]["claude2"]["adapter"] = "file_inbox"
+        branch = "claude2/ux5-attribution"
+        self._r7_assign(cfg, "UX5-ATTRIBUTION", "Claude2", "Claude", execution_branch=f"{branch}-v2")
+        self._r7_assign(cfg, "UX5-BONUS", "Claude2", "Claude", execution_branch=branch)
+        ok, outcome, _ = self._r4_start(
+            cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-BONUS", "claude2")
+        )
+        self.assertTrue(ok, outcome)
+        bonus = next(w for w in self._r4_disk_workers().values() if w["task_id"] == "UX5-BONUS")
+        self.assertEqual(Path(bonus["workspace_root"]).resolve(), worktree.resolve())
+        with self._r9_resume() as started:
+            for _ in range(2):
+                self._r5_tick(cfg)
+        self.assertEqual(started, [])
+        self.assertNotIn("run-a", {r for r, w in self._r4_disk_workers().items() if w["status"] in ACTIVE_WORKER_STATUSES})
+
+    def test_r11_finding4_resume_waits_while_someone_else_has_the_worktree(self) -> None:
+        cfg, worktree = self._r9_resumable()
+        cfg["agents"]["claude2"]["adapter"] = "file_inbox"
+        # The branch is still A's, but B was sent to it as well.
+        self._r7_assign(cfg, "UX5-BONUS", "Claude2", "Claude", execution_branch="claude2/ux5-attribution")
+        ok, run_id, _ = self._r4_start(
+            cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-BONUS", "claude2")
+        )
+        self.assertTrue(ok, run_id)
+        with self._r9_resume() as started:
+            for _ in range(2):
+                self._r5_tick(cfg)
+            self.assertEqual(started, [])
+            self.assertEqual(self._r4_disk_workers()["run-a"]["status"], "suspended_approval")
+            self._r5_command(cfg, "blocker", ["UX5-BONUS", "Over", "Claude"], AI_NAME="Claude2", ORCH_RUN_ID=run_id)
+            for _ in range(2):
+                self._r5_tick(cfg)
+        self.assertEqual([Path(item["cwd"]).resolve() for item in started], [worktree.resolve()])
+
+    def test_r11_finding5_unsaved_files_in_the_main_checkout_of_a_card(self) -> None:
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-C", str(self.root), *args],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        kept = f"{self.COMMISSIONS}kept.py"
+        for holder, name in (
+            ("UX5-ATTRIBUTION", "untracked"), ("UX5-ATTRIBUTION", "staged"), ("UX5-ATTRIBUTION", "modified"),
+            ("UX5-ATTRIBUTION", "deleted"), ("UX5-ATTRIBUTION", "moved out"), ("UX5-ATTRIBUTION", "own scope"),
+            ("UX5-ATTRIBUTION", "repository inside"), ("UX5-BONUS", "untracked"),
+        ):
+            with self.subTest(holder=holder, name=name):
+                cfg = self._r7_reset()
+                self.make_git_worktree(".")
+                self.create_commissions_files(["kept.py"])
+                git("add", kept)
+                git("commit", "--allow-empty", "-m", "kept")
+                git("update-ref", "refs/remotes/origin/dev", "HEAD")
+                owner = "Claude2" if holder == "UX5-ATTRIBUTION" else "Codex2"
+                self._r7_assign(cfg, holder, owner, "Claude", execution_branch="feature/work")
+                later = self.root / self.COMMISSIONS / "later.py"
+                affected = later
+                if name in ("untracked", "staged"):
+                    later.write_text("work\n", encoding="utf-8")
+                    if name == "staged":
+                        git("add", str(later))
+                elif name == "modified":
+                    (self.root / kept).write_text("work\n", encoding="utf-8")
+                elif name == "deleted":
+                    (self.root / kept).unlink()
+                elif name == "moved out":
+                    git("mv", kept, "elsewhere.py")
+                elif name == "own scope":
+                    affected = self.root / ATTRIBUTION_OWN_SCOPES[0] / "[id].py"
+                    affected.parent.mkdir(parents=True, exist_ok=True)
+                    affected.write_text("work\n", encoding="utf-8")
+                else:
+                    (self.root / "apps/api/src/modules/commissions/inner").mkdir()
+                    git("init", str(self.root / "apps/api/src/modules/commissions/inner"))
+                    affected = self.root / "apps/api/src/modules/commissions/inner/x.py"
+                    affected.write_text("work\n", encoding="utf-8")
+                board = self.status_file.read_bytes()
+                transfer_id = f"r11-f5-{holder}-{name}"
+                res = self.transfer(transfer_id=transfer_id)
+                self.assertFalse(res.ok, "nobody has saved what is in there")
+                self.assertIn(holder, res.error)
+                self.assertIn(self.COMMISSIONS if name != "own scope" else "[id].py", res.error)
+                self.assertEqual(self.status_file.read_bytes(), board)
+                git("reset", "--hard")
+                if name == "repository inside":
+                    subprocess.run(["rm", "-rf", str(affected.parent)], check=True)
+                affected.unlink(missing_ok=True)
+                # Control files, and work outside both cards, are none of the transfer's business.
+                (self.root / "notes.txt").write_text("someone else's\n", encoding="utf-8")
+                self.assertIn("ai-status.json", git("status", "--porcelain"))
+                res = self.transfer(transfer_id=transfer_id)
+                self.assertTrue(res.ok, res.error)
+
+    def test_r11_finding5_another_branch_in_the_main_checkout_is_not_this_cards(self) -> None:
+        self._r7_reset()
+        self.make_git_worktree(".")
+        self.create_commissions_files(["later.py"])
+        res = self.transfer(transfer_id="r11-f5")
+        self.assertTrue(res.ok, res.error)
+
+    def test_r11_finding6_an_open_handoff_must_name_its_card(self) -> None:
+        missing = object()
+        for value in (missing, None, "", " \t", "UX5-ATTRIBUTION", " UX5-BONUS ", "OTHER"):
+            for status in ("pending", None, "done"):
+                if value is missing and status == "done":
+                    continue  # ai_status.py cannot render that one.
+                with self.subTest(value=value, status=status):
+                    self._r7_reset()
+                    handoff = {
+                        "task_id": value, "from": "Claude", "to": "Claude2", "status": status, "message": "await",
+                        "created_at": "2026-12-28T02:43:00Z",
+                    }
+                    if value is missing:
+                        del handoff["task_id"]
+                    self.write_board({**self.read_board(), "handoffs": [handoff]})
+                    before = self.status_file.read_bytes()
+                    res = self.transfer(transfer_id=f"r11-f6-{value}-{status}")
+                    self.assertEqual(res.ok, status == "done" or value == "OTHER", res.error)
+                    if not res.ok:
+                        self.assertIn("handoff", res.error)
+                        self.assertEqual(self.status_file.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
