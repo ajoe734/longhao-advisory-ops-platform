@@ -1,22 +1,35 @@
 # UX5-LEDGER-DEV-11｜固定合併版收證與交回
 
-本卡交 Claude 獨審工具。母卡 UX5-LEDGER 保留 [PR 665](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/665) 與原件。C 為 `24c2c462c7b7e91c04c868c043fe0a3196e3680f`，產品 M 為 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`。工具自 dev `04403c090d633c0a865cdd1f23fa7d3928461351` 分出，精確工具 head 見 PR、handoff 及該輪 checkout.json。Git 未列出母卡工作樹，卡片為 acceptance，未列租約，無法核實已移除工作樹的未提交檔案。未動母卡分支及原件。
+本卡交 Claude 獨審工具。母卡 UX5-LEDGER 保留 [PR 665](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/665) 與原件。C 為 `24c2c462c7b7e91c04c868c043fe0a3196e3680f`，產品 M 為 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`。工具 [PR #691](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/691) 合併基準為 dev `640649903569935fa3451967f363dddb0c3f2010`（#692）。本輪依 Claude 對 `377ad6cf288b130e7d923c5580951a14fc7dba14` 的 reopen 修正。可執行檔版本 `399fc3460e15ce5895ffa486e1acfc984fc7fada`，交審 head 另含本文件，以 PR、handoff 與同輪 checkout.json 為準。母卡為 acceptance，未列租約，Git 未列母卡專用工作樹，無法核實已移除工作樹的未提交檔案。未動母卡分支、原件及兩項驗收鍵。
 
 ## 盤點與判定
 
 對照 [M 差異表](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/6cedab03d3c9bda14ef764d2d8a70116c26b909a/tests/modules/finance/ux5-ledger-difference.md) 及 [設計表](../../project/reviews/2026-12-15-ux5/screen-acceptance.json)。共同入口為 M 的 apps/admin/src/screens/finance.tsx。ledger.mjs 的 bundle 以 Vite 掛載原元件與 styles.css，沿用 expenditure.test.mjs 的 props、ledger_bridge.py、合成身分、TestClient、Desk 和假出款端。Edge 用合成同源攔截，不向銀行或外部網站傳輸。證據限元件與實際 HTTP handler，未測登入或整個 shell。
 
-| 範圍 | M 依據與操作證據 | 失敗判準與限制 |
+本輪依據為固定 M 的 `apps/admin/src/features/finance/`、`apps/admin/src/features/payables/PayableWorkbench.tsx`、`apps/admin/tests/ledger_bridge.py`、`apps/api/src/modules/{finance,finance_control}/service.py` 及 `tests/modules/ux5_ledger/test_ux5_subflow_behavior.py`。原介面、角色、正式 migration、API 及事件契約均未修改。
+
+| Claude 退修及範圍 | 舊版重現或缺漏 | 本輪工具與可複驗結果 |
 | --- | --- | --- |
-| UC-15-A / S15.1 | Differences，三方短收 50、非覆核員不可決定、原單理由與附件、競爭 412、比較與重套、丟失回應後查詢原筆 | 同一決定兩次 POST 的鍵、版本、本文須一致，版本僅加一。查明中保留原案 |
-| UC-15-B / S15.2 | PeriodClose.NewRun、Run，未核定版本拒絕、終止日 1/16、預收沖轉 483 TWD、異人核准入帳或退回 | 政策拒絕後期間數為零。未證明未核定政策可保存試算 |
-| UC-15-F / S15.2 | 已關帳補認列、重編第 2 版、外部接收未知、查原匯出、合成回執、待覆核 | accounting-exports 僅一次 POST，重讀同一批次，接收後只留一筆 |
-| UC-15-C / S15.3 | Expenditure、PayableWorkbench，待補憑證、舊畫面重請已付原件、原批次連結、製單人不能放行、退回、同鍵恢復、銀行查原 | 重複憑證 409，批次建立丟回應仍一筆。未知出款兩次 inquiry，最終仍只送一次且有 bank-77 |
-| UC-15-E / S15.3 | 成本缺使用量、重算 8000 + 4000、異人覆核，預算不足阻擋付款 | 409 PAYMENT_OVER_BUDGET，零批次及零出款。資產與保證金由 spending PG 既有共用案例覆蓋 |
+| 1 · UC-15-A/B/C/F | 直接傳入 behavior，3-returned 409 或僅 GET、3-inquiry 僅 GET、2-returned 無身分且 409、2-restated 僅 GET、2-policy 403 或 422 都誤過。1-conflict 缺重套後版本 | ledger.mjs 的 observationTarget、visibleText、outcome、behavior 及 verifyRows 綁定目標明細或列、操作者、請求路徑與本文、狀態碼和結果。排除選項及未展開內容。退回須同批次 return、200、returned 及零出款。1-conflict 412 後由 1-reapplied 連續保存第 2 版重送、第 3 版查回。七個舊反例均被拒 |
+| 2 · UC-15-C | 漏列應付案件版本競爭 | PayableWorkbench 舊版核對 412 STALE_AGGREGATE_VERSION。3-conflict、3-compared 記原版本 1、重查已核對版本 2 和比較後的送核入口。未自動送核 |
+| 3 · UC-15-C/E | 只測超預算，漏換帳戶 | run_ledger.py 的 bridge 沿用 M 的 spending_inbox 與 supplier_accounts。核准後換合成帳戶 v2，建批看「核准後帳戶已變更」，再換 v3 放行收到 409 PAYMENT_ACCOUNT_CHANGED，原指令零送出。另測 409 PAYMENT_OVER_BUDGET、零批次及零出款 |
+| 4 · UC-15-B | 2-policy 誤把任意錯誤視為通過，states 將拒絕當作已證明試算 | NewRun 送 not-approved 須回 409 recognition_policy_not_approved、零期間。TestClient 已知方法 dry_run=true 為 202 calculated，畫面固定 false，保存試算仍缺 |
+| 5 · 三頁表單 | 未送出也符合 input:invalid，缺跨欄操作 | 點送出時以表單 invalid 事件記錄 reason、policy、purpose 的 valueMissing 和 validationMessage，無命令。1-cross 金額不符 409，2-cross 期間倒置 422 validation_failed 且欄位 period_end，3-cross 預算倒置 422 SPENDING_INPUT_INVALID |
+| 6 · 原件拒絕 | 舊 Node 四項未攔截七處驗證被移除 | test_ledger.mjs 以完整合成資料及可解碼 1440×900 PNG 先通過 verifyObservations，再逐項破壞並核對錯因。暫存副本每次移除一處再跑 node --test，移除 PNG 摘要、failures、row.status、Windows UA、behavior 呼叫、states 重算時第 3 項失敗，移除設計全過條件時第 2 項失敗。七次均如期退出 1 |
+| 7 · UC-15-A | 缺第三人付款 | 1-payer 收中性受限檢核提示、轉介入口與 aml_payer_check，不送外部轉介。另收短收 50 TWD、非覆核員不可決定、回應丟失後同鍵查原，僅增加一版 |
+| 7 · UC-15-B/F | 缺製單人不可自核、鎖定與拒收後重送 | 2-self 檢查製單人無 approve_revenue_run、無自核按鈕，2-review 由覆核員讀取。終止 1/16、認列 483 TWD、退回、補認列重編第 2 版。2-export/query/ack 三次查同一匯出、一次送出，2-signed 異人核准並鎖定。獨立 2-rejected/reexport 經 Desk.acknowledge 拒收後原分錄另建匯出 |
+| 7 · UC-15-C/E | 缺原指令重送、資產處分及保證金退回 | 3-rail/inquiry/paid 兩次查原，出款一次。3-unexecuted/resent 先確認未執行，附證明後同一指令送出兩次、銀行 bank-2。3-disposed/refunded 展開異動歷史，查外部證明與終態。另測重複憑證 409、原批次、製單人不可放行、同鍵建批恢復、分攤 8000 + 4000 與異人覆核 |
 
-Edge 計畫 44 個觀察點，含三頁載入、成功空清單、故障與重查、必填欄位、sales 拒絕。results.json 的 rows 列 ID、身分、查詢、繁中文字、請求狀態、丟回應、關鍵副作用數和同名 PNG 摘要。failures 保留錯誤，summary 分列實際觀察與設計狀態。states 逐一對應 3 × (4 專屬 + 11 共用)，同一狀態可需多張圖。觀察點通過僅指所列行為，顯示內容及適用性仍須人工對照原設計。
+Edge 計畫 **61 個觀察點**。results.json 的 rows 列出 ID、身分、查詢、文字範圍、HTTP 摘要、丟失回應、相關副作用與同名 PNG 摘要。failures 保存錯誤，summary 分列觀察與設計狀態。所有觀察均通過時，三頁各 11 個共用及 4 個專屬狀態中，41 項具備對應觀察，**4 項 not_run**。另有 **2 項付款批次操作 not_run**，以 batchGaps 分列。六項缺件均保留，嚴格 verify 不會通過。以上為收證設計分母，Windows 實跑分母尚未取得。
 
-**固定 M 仍有五項 not_run，整體驗證會拒絕。** S15.1 差異與 S15.3 批次各缺撤回或終止入口，S15.2 月結與 S15.3 付款各缺他人改版後的比較與重套入口。S15.3 超預算已有 budget、blocked，但 spending_inbox 固定已驗證帳戶，bridge 缺更換供應商帳戶命令。不可把 PG 帳戶變更測試當作畫面證據。設計適用性未裁定前保留缺件。
+| 缺件 | 確切邊界 |
+| --- | --- |
+| S15.1 不採用／撤回／終止 | Differences 的退回查明仍在處理中，未見撤回決定入口 |
+| S15.2 他人已修改 | CloseWorkspace 未提供關帳版本比較及重套 |
+| S15.2 不採用／撤回／終止 | Run 未提供撤回或終止認列批次。契約終止日僅證明認列區間 |
+| S15.2 政策待核定 | 缺畫面保存試算，2-policy 只有拒絕證據 |
+| S15.3 付款批次版本競爭 | BatchDetail 無比較與重套。應付案件另有 3-compared |
+| S15.3 付款批次撤回／終止 | BatchDetail 退回補正仍可重新入批。資產處分、保證金全退只對應各自終態 |
 
 ## PG16
 
@@ -35,14 +48,31 @@ run_ledger.py 的 SUITES 對應 tests/modules 下列六檔。沿用 tests/module
 
 ## 離線結果與接回
 
-本分支 d17c4d41 起建立 PG 驗證，第二次收集發現 proposal 的隨機 UUID，b9b7a2e9 正規化後重收六檔命中 142 個 ID。d7b01e2c 起建立 Edge 工具。b9b7a2e9 以現有 TestClient 合成探針核對四個清單的 sales 403、checker 200，以及重複請款及超預算 409。未啟動伺服器。下列離線命令均退出 0，Python 2 項、Node 4 項，Vite 119 個模組。bundle 需既有 admin 相依套件。最後候選以 PR head 與機器交接紀錄為準。
+在 Node 22.23.5、Python 3.12.3 執行下列檢查。Python 2 過，Node 5 過，無失敗、略過，退出 0。git diff --check 通過。
 
 ```sh
-D=tools/ux5-ledger-evidence
+D="$PWD/tools/ux5-ledger-evidence"
 python3 -B "$D/test_receipt.py"
 node --test "$D/test_ledger.mjs"
-node "$D/ledger.mjs" bundle
+git diff --check 640649903569935fa3451967f363dddb0c3f2010
 ```
+
+以下從同一工具目錄對固定 M 隔離副本操作。Vite 8.3.8 打包 119 模組，--dom 包含上方 Node 五項及一項整體測試，共 6 過，0 敗、0 略過，退出 0。61 個觀察均經 jsdom 和合成 TestClient 重演，含 option、收合文字排除及原件序列核對。jsdom 不驗排版、實際瀏覽器焦點、原生提示語系或截圖，未啟動服務。TestClient 有一則 Starlette 棄用警告。
+
+```sh
+M=6cedab03d3c9bda14ef764d2d8a70116c26b909a
+P=$(mktemp -d)
+git archive "$M" | tar -x -C "$P"
+ln -s "$(realpath apps/admin/node_modules)" "$P/apps/admin/node_modules"
+(
+  cd "$P" || exit 1
+  export PYTHONPATH=apps/api/src:. LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+  node "$D/ledger.mjs" bundle
+  node "$D/test_ledger.mjs" --dom
+)
+```
+
+**退修 8 待 Supervisor 決定。** 本輪未新增 PR 自動收證。工作流僅有 workflow_dispatch，origin/main 未含此檔，僅合入 dev 仍無法手動派送。可由人工升版 main，或經定案後按 dev 與 paths 限定同庫 PR 並使 checkout、tool_sha 及原件名使用 PR head SHA。未代行外部操作。
 
 1. 同候選快檢後獨審，依原生流程完成必要 CI。經審查的 workflow 可供 dispatch 後由母卡安排單次同庫手動執行。兩個矩陣工作依序執行，失敗仍上傳。禁止拼接重跑的 attempt。
 2. 下載同輪 ledger-pg 與 ledger-edge 原件至不同目錄，從可信 Actions 日誌分別取得 receipt SHA256。以同一工具 SHA 及 run_id-run_attempt 驗證，勿從待驗檔案自行取得期望摘要。
@@ -54,9 +84,9 @@ python3 -B "$D/run_ledger.py" pair "$TOOL_SHA" "$RUN_ID-$ATTEMPT" "$PG_DIR" "$PG
 3. 未參與者第一輪列完所有工具及原件問題，附 run、job、artifact、摘要、分母及缺件。由母卡原負責人接回 operational_acceptance_sha 與 ux_v5_acceptance_report。尚無 hosted 原件，兩鍵均未登錄。工具不變更 API、事件、產品、資料庫或驗收狀態。
 4. 真實供應商、銀行、金流及會計接收方未驗。核決金額、認列、分攤與獎金政策、付款日程及科目待公司具名核定。
 
-## PR #691 同步 #692 後的回歸
+## 前輪紀錄 · PR #691 同步 #692 後的回歸
 
-[舊快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52260643743/job/161613368598) 在工具 `ae5e34e1b9474901f33d685bf9a331d983334b12` 的 G14 撤約後部分退款預覽收到 409。依 [CRM 期間定位](../../tests/modules/crm/ux5-attribution-crm-flows.md)，月底測資可沖回 125 元，低於退款 500 元。正常合併 dev `640649903569935fa3451967f363dddb0c3f2010`（#692），沿用其合成期間修正。同步後 `3510e31e0be52ccbb2e77097cc10d8a7e1d55917` 至交審 head 僅更新本文件。產品仍固定 M。
+[舊快檢](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52260643743/job/161613368598) 在工具 `ae5e34e1b9474901f33d685bf9a331d983334b12` 的 G14 撤約後部分退款預覽收到 409。依 [CRM 期間定位](../../tests/modules/crm/ux5-attribution-crm-flows.md)，月底測資可沖回 125 元，低於退款 500 元。正常合併 dev `640649903569935fa3451967f363dddb0c3f2010`（#692），沿用其合成期間修正。同步後 `3510e31e0be52ccbb2e77097cc10d8a7e1d55917` 至前輪 `377ad6cf` 僅更新本文件。產品仍固定 M。
 
 ```sh
 export PYTHONPATH=apps/api/src:.
@@ -66,4 +96,4 @@ python3 -B -m pytest -q -rs tests/modules/crm
 
 Python 3.12.3 單案 1 通過，CRM 全組含該案 235 通過，均 0 失敗、0 略過、退出 0，各有一則 Starlette 棄用警告。上方工具命令重驗 Python 2、Node 22.23.5 共 4 項通過，均 0 失敗、0 略過，Vite 119 模組，三者退出 0。未重跑母卡 361 項。
 
-本輪查詢預設分支的 ux5-ledger-evidence.yml 回傳 HTTP 404。待工具獨審及原生工作流可用後再收同輪 PG16 與 Windows 原件。母卡 F-E01/F-E02 的重複收款、部分付款後超收與失敗後重試仍待裁決。G14 回歸不解除上述問題或五項畫面缺件。
+母卡 F-E01/F-E02 的重複收款、部分付款後超收與失敗後重試仍待裁決。G14 回歸未解決上述問題。
