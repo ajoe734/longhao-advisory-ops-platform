@@ -75,6 +75,7 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
         <button key={key} type="button" aria-pressed={key === shown} onClick={() => setPage(key)}>{pages[key]}</button>)}</nav>}
       <button type="button" onClick={reload}>重新取得原件</button>
     </div>
+    {internal && context && shown !== "plan" && <Authority quote={context} />}
     {internal && <div hidden={shown !== "plan"}>
       {plans === null ? missing("plans") : !plan ? <StatePanel kind="denied" title="無權查閱服務方案" reference="S13.1" /> : <>
         <label>方案 <select value={plan.id} onChange={event => setPlanId(event.target.value)}>
@@ -91,8 +92,7 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
     <div hidden={shown !== "quote"}>
       {quote === null ? missing("quote")
         : !context ? <section className="panel notice" role="status">無法確認單一原契約，請先於原案指定契約，再提出報價。</section>
-        : <><Authority quote={context} internal={internal} />
-          <FixedQuoteWorkbench fetcher={fetcher} source={context}
+        : <><FixedQuoteWorkbench fetcher={fetcher} source={context} onLocateOriginal={reload}
             onViewApplication={application && onViewApplication ? () => onViewApplication(application) : undefined} />
           {context.status === "accepted" && !application &&
             <p role="status">接受不等於契約成立。尚未取得 UC-04 申辦引用，請由營運核對原申辦。</p>}</>}
@@ -100,8 +100,9 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
   </section>;
 }
 
-function Authority({ quote, internal }: { quote: QuoteContext; internal: boolean }) {
-  if (!internal || !(quote.work || quote.current)) return null;
+/** S13.2 and S13.3 both depend on who may approve this price, if anyone may yet. */
+function Authority({ quote }: { quote: QuoteContext }) {
+  if (!quote.work && !quote.current) return null;
   return <section className={"panel" + (quote.policy === "approved" && quote.band && !quote.band.exceeds ? "" : " notice")}
     role="status" aria-label="核決權限">
     {quote.policy !== "approved" && <p>僅可試算 · 個別固定報價政策尚未核定，可保存內部評估，不得對客報價或建立應收。</p>}

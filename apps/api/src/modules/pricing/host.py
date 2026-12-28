@@ -23,7 +23,9 @@ from fastapi.responses import JSONResponse
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import CommandResult, PlatformError, Principal, Request as PlatformRequest, utc_now
-from modules.crm.domain import ConflictError
+from modules.crm.domain import (
+    OPPORTUNITY_KIND_FROM_DB, OPPORTUNITY_OPEN_STATES, OPPORTUNITY_STATE_FROM_DB, ConflictError,
+)
 
 from .assessment_http import create_assessment_router
 from .assessment_service import AssessmentAuthority, AssessmentGrant, AssessmentSource
@@ -153,12 +155,17 @@ class WorldCases:
             row = state.opportunities.get((tenant_id, opportunity_id))
             if row is None:
                 return None
+            if row.status not in OPPORTUNITY_OPEN_STATES:
+                return row, "opportunity_terminal"
+            # The checks M10 runs before set_next_action. It has no public query for them,
+            # and asking its own rules beats copying them.
+            now = crm._clock()
             try:
-                # M10 has no public query for its contact rule. Asking the rule beats copying it.
-                crm._require_outreach(state, row, crm._clock())
+                crm._require_outreach(state, row, now)
             except ConflictError as exc:
                 return row, exc.code
-            return row, None
+            blocked, _ = crm._sales_push_blocked(state, tenant_id, row.customer_id, now)
+            return row, "outreach_suppressed" if blocked else None
 
         found = self._world.modules["M10"].repository.read(opportunity)
         if found is None:
@@ -184,7 +191,7 @@ class WorldCases:
         return PricingCase(
             tenant_id=tenant_id, opportunity_id=opportunity_id, customer_id=row.customer_id,
             owner_actor_id=UUID(row.owner_actor_id) if row.owner_actor_id else None,
-            kind=row.kind, state=row.status, service_code=row.target_service_code,
+            kind=OPPORTUNITY_KIND_FROM_DB[row.kind], state=OPPORTUNITY_STATE_FROM_DB[row.status], service_code=row.target_service_code,
             preceding_contract_id=contract.id if contract else None,
             preceding_state=contract.status if contract else None,
             preceding_service_end=max(ends, default=None),
