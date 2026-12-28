@@ -1399,3 +1399,43 @@ def test_repair_reading_outage(desk, monkeypatch):
             assert outcome["signature"]["state"] == "verified" and outcome["reading"]["state"] == "blocked"
     assert desk.outcome(version)["reading"]["state"] == "readable"
     assert desk.count() == (1, 1, 1)
+
+
+@pytest.mark.parametrize("first", ["return", "sign"])
+def test_repair_concurrent_return(desk, monkeypatch, first):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from tests.modules.research.test_ux5_review_subflow_behavior import step
+
+    path, version = desk.ready(decision_handoff(desk.client))
+    before = workspace(desk.client, path)
+    issue = {"category": "source", "description": "補充營收依據", "responsible_role": "research_ops"}
+    other = TestClient(desk.client.app)
+
+    def send():
+        return step(other, path, "return-to-source", {"issues": [issue]}, snapshot=before)
+
+    if first == "sign":
+        signed = desk.sign(version)
+        assert send().status_code in (409, 412)
+        assert desk.answer(version, signed.json()) == "accepted"
+        assert not workspace(desk.client, path).json()["open_issues"]
+        return
+    entered, release = Event(), Event()
+    register = desk.world.register_asset
+
+    def pause(label, **kwargs):
+        if label == "ux5-research-issues":
+            entered.set()
+            assert release.wait(10)
+        return register(label, **kwargs)
+
+    monkeypatch.setattr(desk.world, "register_asset", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        returned = pool.submit(send)
+        assert entered.wait(10)
+        signing = pool.submit(desk.sign, version)
+        release.set()
+        assert returned.result(timeout=10).status_code == 201
+        assert signing.result(timeout=10).status_code == 409
+    assert desk.count() == (0, 0, 0)

@@ -1178,9 +1178,9 @@ class ResearchWorkbench:
     def step(self, principal: Principal, case_id: str, name: str, body: dict, expected: int, key: str, correlation: str):
         """One return, answer, resolution, takeover or end, with the same receipt rules as every other command."""
         run = partial(self._step, principal, case_id, name, body, expected, key, correlation)
-        if name != "not_adopt":
+        if name not in {"not_adopt", "return_to_source", "respond_issues", "resolve_issues"}:
             return run()
-        # An end and a signature exclude each other, also for research without a decision case.
+        # Hold the signing reservation and verification locks through both the case CAS and issue filing.
         with self._lock:
             return hold_research(self.world, run)
 
@@ -1229,13 +1229,26 @@ class ResearchWorkbench:
             asset_id = str(uuid5(NAMESPACE_URL, f"longhao:research-step-asset:{principal.tenant_id}:{principal.actor_id}:{command}"))
             if name == "not_adopt":
                 self._stop_decision(principal, scope, body["reason"], command, correlation)
+            # The relay and all readers of this case are held by hold_research.
+            # Stage issue evidence before committing M06. Discard it on a failed CAS or asset write.
+            staged = label == issue_log.LABEL
             try:
+                if staged:
+                    self._file(scope, principal, label, record, asset_id, correlation)
                 self._review_service().record_research_step(
                     self._review_context(principal), case_id, M06_STEPS[name], asset_id,
                     expected_version=scope.case.version, idempotency_key=f"research-step:{command}", correlation_id=correlation)
-            except ReviewDomainError as exc:
-                raise PlatformError(exc.status, exc.code, "研究案件未接受此操作，請重新載入。") from exc
-            self._file(scope, principal, label, record, asset_id, correlation)
+            except Exception as exc:
+                if staged:
+                    self.world.assets.pop(asset_id, None)
+                    self._member_assets.pop((case_id, asset_id), None)
+                if isinstance(exc, ReviewDomainError):
+                    raise PlatformError(exc.status, exc.code, "研究案件未接受此操作，請重新載入。") from exc
+                if isinstance(exc, TimeoutError):
+                    raise PlatformError(503, "RESEARCH_STEP_UNAVAILABLE", "暫時無法儲存，請重試原操作。", retryable=True) from exc
+                raise
+            if not staged:
+                self._file(scope, principal, label, record, asset_id, correlation)
             case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, case_id])
             value, etag = self._view(principal, replace(scope, case=case, origin=self._origin(case)))
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
