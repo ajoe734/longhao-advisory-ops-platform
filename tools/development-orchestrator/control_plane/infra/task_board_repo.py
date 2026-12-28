@@ -88,7 +88,8 @@ def read_task_board(status_file: Path) -> dict[str, Any]:
         return {}
     except ValueError as exc:
         raise TaskBoardUnreadable(
-            f"task board {status_file} is damaged ({exc}); nothing is dispatched or changed until it is one JSON object again"
+            f"task board {status_file} is damaged ({exc}); nothing is dispatched or changed until it is one JSON "
+            "object again"
         ) from exc
 
 
