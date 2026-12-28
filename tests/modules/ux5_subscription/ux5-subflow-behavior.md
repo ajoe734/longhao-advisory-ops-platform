@@ -3023,3 +3023,21 @@ run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k without
 ```
 
 §11.65 其餘未解項保留，包括容量權威來源、最早安排、轉派、MATCH、LEDGER 與 #692 接合。尚無 Windows 1440×900 實機證據、operational_acceptance_sha 或 ux_v5_acceptance_report。此版為檢查點，未交審。
+
+### 11.67 UC-04-C · S04.1 原事件重送與回補紀錄
+
+#688 草稿前版 `642959fc18abfd6a51034dbb078ca8d05a9f3788`，與 origin/dev `04403c090d633c0a865cdd1f23fa7d3928461351` 共同基底 `64e71ab37992415c4fefa7ef52a0a13a6b97f50a`。修正及案例 `85bc2bcbdac1ef8b2d78a96d7d0e24ebb1ff37ef`。依 UC_04 C-2 至 C-5 及 S04_1 唯讀依據，核對 apps/api/src/modules/subscriptions/service.py 的 retry_activation、_record_confirmation、_activation 與 apps/admin/src/features/subscriptions/api.ts 的 Progress.legendflow。最近重送時間 retried_at 為職員欄位，不代表來源已執行。
+
+|觸發與修改位置|舊版重現與修正結果|範圍|
+|---|---|---|
+|apps/admin/src/features/subscriptions/ProgressPanel.tsx 的 conditions 未呈現最近重送時點，收到回執後 ActivationNotice 不再顯示原事件|apps/admin/tests/subscription-states.test.mjs 首行案例加到前版，待查時缺最近重送，1 敗退出 1。修正後 1 過。待查保留原事件與下次查詢，回補後職員可核對事件、最近重送、來源回執與本地回補。會員即使收到多餘欄位也不顯示內部事件、重送與回補時間。|DOM 僅替代 HTTP 回應。沿用既有 API，未更改重送權限、命令、契約、事件或 migration。|
+|回歸|以下四行在修正版均退出 0，依序 1 過、145 過含首例且零略過、型別檢查通過、12 過 91 未選及 TestClient 棄用警告。末行沿用 §11.58 環境及函式。|後端使用合成供應商，含無權限、重送後仍未知、已終止、查回及重播。|
+
+```bash
+(cd apps/admin && node --test --test-name-pattern='activation retry history' tests/subscription-states.test.mjs)
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+(cd apps/admin && node_modules/.bin/tsc -b)
+run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k uc04_c_
+```
+
+§11.51、11.65–66 未解項保留。故障升級仍只有提示，未接 OPS 通知。#692 尚未合併。無 Windows 繁中 1440×900、operational_acceptance_sha 或 ux_v5_acceptance_report。前版 run 52365767644 不計入本版，未鎖候選。
