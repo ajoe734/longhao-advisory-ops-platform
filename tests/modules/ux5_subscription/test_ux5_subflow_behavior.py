@@ -953,6 +953,31 @@ def test_uc04_a_e01_missing_or_mismatched_signature_blocks_and_recovers_with_his
     assert recovered["customer_signature"]["id"] == sig_id
 
 
+def test_uc04_a_e01_signature_lookup_uses_one_session_snapshot(harness, monkeypatch):
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
+    app_id = created["application_id"]
+    path = f"/applications/{app_id}/customer-signature"
+    service = harness.service("M02", "service")
+    latest = service._latest_session
+    # Replay the first read from just before a concurrent POST committed.
+    snapshot = latest(harness.world.tenant_id, app_id)
+    started = harness.start_signature(
+        "member-a", active["customer_id"], app_id, harness.model_package_id, harness.model_package_sha256,
+    ).body
+
+    def first_read(tenant_id, application_id):
+        assert (tenant_id, application_id) == (harness.world.tenant_id, app_id)
+        monkeypatch.setattr(service, "_latest_session", latest)
+        return snapshot
+
+    monkeypatch.setattr(service, "_latest_session", first_read)
+    before = harness.call("contract-operator", "GET", path).body
+    assert (before["state"], before["session"], before["provider_state"]) == ("not_started", None, None)
+    after = harness.call("contract-operator", "GET", path).body
+    assert (after["state"], after["session"]["id"], after["provider_state"]) == ("pending", started["id"], "pending")
+
+
 def test_uc04_a_e01_unknown_signature_is_looked_up_before_signing_again(harness):
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))

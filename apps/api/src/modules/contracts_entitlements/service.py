@@ -347,11 +347,14 @@ class ContractsEntitlementsService:
         self.repository.atomic(close)
 
     def signature_state(self, tenant_id: str, application_id: str, *, now: datetime | None = None) -> str:
+        return self._session_state(self._latest_session(tenant_id, application_id), now or self._clock())
+
+    @staticmethod
+    def _session_state(session: SignatureSession | None, now: datetime) -> str:
         """Our recorded state only; an open session past its expiry has no confirmed result."""
-        session = self._latest_session(tenant_id, application_id)
         if session is None:
             return "not_started"
-        if session.status == "pending" and session.expires_at <= (now or self._clock()):
+        if session.status == "pending" and session.expires_at <= now:
             return "unknown"
         return session.status
 
@@ -363,7 +366,7 @@ class ContractsEntitlementsService:
         correlation_id = self._correlation(correlation_id)
         session = self._latest_session(context.tenant_id, application_id)
         now = self._clock()
-        state = self.signature_state(context.tenant_id, application_id, now=now)
+        state = self._session_state(session, now)
         provider_state = self._provider_signature_state(session) if session else None
         if session and session.status == "pending" and provider_state != "pending":
             # Read only. A provider's "signed" still requires a verified callback.
