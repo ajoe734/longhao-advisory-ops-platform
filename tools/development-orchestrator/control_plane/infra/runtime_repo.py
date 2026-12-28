@@ -153,6 +153,18 @@ def _record_digest(record: Any) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def lease_started_elsewhere(state: Mapping[str, Any], run_id: str, record: Mapping[str, Any]) -> bool:
+    """Whether an on-disk lease missing from ``state`` is news to it.
+
+    A loaded state that already saw this exact record removed it on purpose. A
+    state without load history cannot tell the two apart, so for that one only a
+    running process or an unresolved launch counts.
+    """
+    if _worker_pid_alive_or_unknown(record) or record.get("delivery_phase") == "delivering":
+        return True
+    return isinstance(state, RuntimeState) and state.baseline.get("workers", {}).get(run_id) != _record_digest(record)
+
+
 def _record_digests(records: Any) -> dict[str, str]:
     if not isinstance(records, Mapping):
         return {}
@@ -889,8 +901,10 @@ def _merge_lease_records(
             else:
                 dropped[key] = theirs
         elif baseline is not None or not isinstance(theirs, Mapping) or (
-            is_active_worker(theirs) or _record_is_live(theirs) or delivery_is_unsettled(theirs)
+            _record_is_live(theirs) or delivery_is_unsettled(theirs)
         ):
+            # Not loaded, or changed since: another writer's lease. A document built
+            # from scratch has no history, so it only yields to provable activity.
             merged[key] = theirs
         else:
             dropped[key] = theirs

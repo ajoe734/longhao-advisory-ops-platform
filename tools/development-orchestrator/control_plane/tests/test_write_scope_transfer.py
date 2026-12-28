@@ -3656,12 +3656,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
     def test_r4_finding1_second_writer_waits_and_due_retry_still_runs(self) -> None:
         cfg = self._configure_board_for_r3()
+        cfg["ready_dispatcher"] = {"max_tasks_per_agent": 2}
         with self._r4_delivery() as delivered:
-            state = runtime_repo.load_runtime_state(cfg)
+            state, blind = runtime_repo.load_runtime_state(cfg), runtime_repo.load_runtime_state(cfg)
             ok, run_id, _ = self._r4_start(cfg, state, self._r4_request("UX5-BONUS", "codex2"))
             self.assertTrue(ok, run_id)
             # Same card, other state that never saw the lease: refused, but retryable.
-            blind = {"workers": {}, "queue": {"events": {}}}
             ok, outcome, _ = self._r4_start(cfg, blind, self._r4_request("UX5-BONUS", "codex2"))
             self.assertFalse(ok)
             self.assertTrue(str(outcome).startswith("resource_admission:"), outcome)
@@ -3693,9 +3693,13 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertIn(run_id, disk["workers"])
         self.assertFalse(self.transfer(transfer_id="r4-f2-after").ok)
 
-        # A plain dict without load history cannot drop an active lease either.
+        # A document built without loading cannot drop a running process either.
+        disk["workers"][run_id]["pid"] = os.getpid()
+        self.write_runtime_state(disk)
         runtime_repo.save_runtime_state(cfg, {"workers": {}, "queue": {"events": {}}})
         self.assertIn(run_id, self._r4_disk_workers())
+        disk["workers"][run_id]["pid"] = None
+        self.write_runtime_state(disk)
 
         # An unchanged older copy does not roll a newer record back, and a real change still lands.
         older = runtime_repo.load_runtime_state(cfg)
