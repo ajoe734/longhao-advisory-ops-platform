@@ -1,0 +1,55 @@
+import copy
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import run_kpi as k
+
+
+class Receipt(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.binding = k.binding("chrome", "123-1", "a"*40)
+        self.rows = [dict(id=name, binding=self.binding, result="not_run", reason="fixture unavailable",
+                          assertions=list(checks)) for name, checks in k.PLAN.items()]
+
+    def test_inventory_is_closed_even_on_failure(self):
+        k.inventory(self.rows, self.binding)
+        for rows in (self.rows[:-1], self.rows + self.rows[:1], self.rows[::-1]):
+            with self.assertRaises(ValueError):
+                k.inventory(rows, self.binding)
+        for field in ("product", "tool", "round", "channel"):
+            rows = copy.deepcopy(self.rows)
+            rows[0]["binding"] = dict(self.binding, **{field: "b"*40})
+            with self.assertRaises(ValueError):
+                k.inventory(rows, self.binding)
+        self.rows[0]["assertions"].pop()
+        with self.assertRaises(ValueError):
+            k.inventory(self.rows, self.binding)
+
+    def test_population(self):
+        ids = list("abcdef")
+        records = [dict(id=i, denominator="1", sources=[
+            dict(module="M10", resource=r, id=i+r, version="S01@1.1")
+            for r in ("source_assignment", "source_generation")]) for i in ids]
+        k.population(records, ids)
+        for corrupt in [records[:-1], records[:-1]+records[:1], records+records[:1]]:
+            with self.assertRaises(ValueError):
+                k.population(corrupt, ids)
+        records[0]["sources"][0]["module"] = "MOCK"
+        with self.assertRaises(ValueError):
+            k.population(records, ids)
+
+    def test_originals(self):
+        file = self.root / "E01.png"
+        file.write_bytes(b"original")
+        manifest = k.files(self.root)
+        k.originals(self.root, manifest)
+        file.write_bytes(b"replacement")
+        with self.assertRaises(ValueError):
+            k.originals(self.root, manifest)
+        file.unlink()
+        with self.assertRaises(ValueError):
+            k.originals(self.root, manifest)
