@@ -83,7 +83,8 @@ function inView(row: PortfolioCatalogRecord, view: CatalogView) {
   switch (view) {
     case "all": return true;
     case "pending": return isPending(row);
-    case "open": return isPublished(row) && (!limit || limit.new_subscriptions === "open");
+    // While a new approval awaits its receipt, members may still see its predecessor.
+    case "open": return row.customer_visible === true && limit?.new_subscriptions === "open";
     case "existing": return paused && limit?.existing_services === "keep_active";
     case "paused": return paused;
   }
