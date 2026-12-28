@@ -2685,8 +2685,10 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                 run["pull_requests"] = []
         if case == "no_quick":
             hub.broken = "runs"
-            self.assertEqual(self.sync()["status"], "integrating")
+            self.assertEqual(self.shown(self.sync()), ("integrating", "running", "not_run", "unknown"))
             hub.broken = None
+            with mock.patch.dict(full, repository={"full_name": "other/project"}):
+                self.assertEqual(self.sync()["status"], "integrating")
         results = [self.sync() for _ in range(5)]
         accepted = results[0]
         self.assertEqual(self.shown(accepted), ("acceptance", "success", quick, "success"))
@@ -2697,6 +2699,20 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         events = map(json.loads, (self.root / "ai-activity-log.jsonl").read_text().splitlines())
         self.assertEqual([e["merge_sha"] for e in events
                           if e["type"] == "candidate_reconciled" and e.get("merge_sha")], [pr["merge_commit_sha"]])
+
+    def test_only_older_unsuccessful_dispatch_can_be_superseded(self):
+        quick, full, pr = self._merged_split_ci()
+        prior = self.hub.add_run("workflow_dispatch", {FULL[0]: "failure"}, conclusion="failure",
+                                 created_at=quick["created_at"])
+        self._split_metadata()
+        self.assertEqual(self._verdict(), ("success", "success"))
+        for change in (dict(status="in_progress"), dict(conclusion="success"), dict(conclusion=None),
+                       dict(created_at=full["created_at"]), dict(updated_at="2026-12-27T01:10:00Z"),
+                       dict(repository={"full_name": "other/project"}), dict(workflow_id=42),
+                       dict(run_attempt=2, run_started_at=pr["merged_at"])):
+            with self.subTest(change=change), mock.patch.dict(prior, change):
+                self.assertNotEqual(self._verdict()[0], "success")
+        self.assertEqual(self.sync()["status"], "acceptance")
 
     def test_merged_split_ci_settles_once_without_dispatch_rollup(self):
         quick, full, pr = self._merged_split_ci()
