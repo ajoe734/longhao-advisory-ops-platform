@@ -893,3 +893,15 @@ test("bounded batch caps explicit exclusions and the signer can replace one", as
   await click(button("確認簽署"));
   assert.deepEqual(server.posts[0].body.exclusions.map(row => row.report_version_id), others.slice(1).map(row => row.id));
 });
+
+test("bounded batch can sign the sole eligible item beside 21 unreviewed candidates", async t => {
+  const others = Array.from({ length: 21 }, (_, index) => ({ ...late, id: id(500 + index) }));
+  const server = await mount(t, { others });
+  await click(button("查詢本人簽署資格"));
+  await click(consent());
+  await click(button("確認簽署"));
+  const [post] = server.posts;
+  assert.equal(post.path, "/signing-batches");
+  assert.deepEqual(post.body.items.map(row => row.report_version_id), [main.id]);
+  assert.equal(post.body.exclusions.length, 0);
+});
