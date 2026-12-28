@@ -79,13 +79,33 @@ def parse_single_object(text: str) -> dict[str, Any]:
     return document
 
 
-def _refuse_repeated_cards(board: Mapping[str, Any], schema: Mapping[str, Any]) -> None:
+def card_id_problem(card_id: Any) -> str | None:
+    """Why this cannot be the id of a card, or None.
+
+    Commands compare ids as they are, leases and handoffs without the blanks
+    around them. An id with blanks, or with something nobody can see, would be
+    one card to the first and another one, or none, to the others.
+    """
+    if not isinstance(card_id, str) or not card_id:
+        return "a card id must be text"
+    if not card_id.isprintable() or any(char.isspace() for char in card_id):
+        return f"card id {card_id!r} contains blanks or invisible characters"
+    return None
+
+
+def refuse_ambiguous_cards(board: Mapping[str, Any], schema: Mapping[str, Any] | None = None) -> None:
     """Two records of one card cannot both be current, and each reader would pick its own."""
+    schema = schema or {}
     cards = board.get(str(schema.get("tasks_path") or "tasks"))
     seen: set[str] = set()
     for card in cards if isinstance(cards, list) else []:
-        card_id = str((card.get(str(schema.get("task_id_field") or "id")) if isinstance(card, dict) else None) or "").strip()
-        if card_id and card_id in seen:
+        card_id = card.get(str(schema.get("task_id_field") or "id")) if isinstance(card, dict) else None
+        if card_id in (None, ""):
+            continue
+        problem = card_id_problem(card_id)
+        if problem:
+            raise ValueError(problem)
+        if card_id in seen:
             raise ValueError(f"card {card_id} appears twice")
         seen.add(card_id)
 
@@ -95,14 +115,14 @@ def read_task_board(status_file: Path, schema: Mapping[str, Any] | None = None) 
     try:
         text = status_file.read_text(encoding="utf-8")
         board = parse_single_object(text) if text.strip() else {}
-        _refuse_repeated_cards(board, schema or {})
+        refuse_ambiguous_cards(board, schema)
         return board
     except FileNotFoundError:
         return {}
     except ValueError as exc:
         raise TaskBoardUnreadable(
             f"task board {status_file} is damaged ({exc}); nothing is dispatched or changed until it is one JSON "
-            "object with every card once"
+            "object with every card once, under an id without blanks"
         ) from exc
 
 

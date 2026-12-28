@@ -27,6 +27,8 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 from branch_routing import route_task
 from common import activity_log_archive_dir, deep_merge, hold_jsonl_lock
 from control_plane.domain.dispatch_policy import (
+    claims_write_scopes,
+    in_control_mode,
     is_failed_evidence_request,
     review_allows_current_merge,
 )
@@ -48,9 +50,9 @@ from control_plane.infra.runtime_repo import (
     refuse_incomplete_state,
     result_is_consumed,
     runtime_state_lock,
-    state_file_marker_path,
+    state_file_existed,
 )
-from control_plane.infra.task_board_repo import parse_single_object
+from control_plane.infra.task_board_repo import card_id_problem, parse_single_object, refuse_ambiguous_cards
 from control_plane.infra.worktree_maintenance import _pid_is_alive, active_worker_workspace_roots
 
 
@@ -357,6 +359,10 @@ def guard_task_board_pre_mutation(
     if not args:
         return
     env = os.environ if environ is None else environ
+    if command == "assign":
+        problem = card_id_problem(args[0])
+        if problem:
+            raise SystemExit(f"Cannot assign: {problem}")
     task_id = str(args[0]).strip()
     tasks = _iter_validated_tasks(state)
     existing = next(
@@ -579,6 +585,10 @@ def guard_task_board_post_mutation(
     del args
     if command == TRANSFER_WRITE_SCOPE_COMMAND:
         return
+    try:
+        refuse_ambiguous_cards(state_after)
+    except ValueError as exc:
+        raise SystemExit(f"Cannot save the board after {command}: {exc}") from exc
 
     before_by_id = {
         str(t.get("id") or "").strip(): t
@@ -1632,6 +1642,8 @@ def receipts_awaiting_settlement(
         runtime_state = read_state_document(state_file)
     except (OSError, ValueError):
         return {str(run_id) for run_id in receipts}  # Nobody can tell which ones are still needed.
+    if runtime_state is None and state_file_existed(state_file, status_file):
+        return {str(run_id) for run_id in receipts}
     maintenance = (runtime_state or {}).get("maintenance")
     awaiting: set[str] = set()
     for records in (
@@ -1651,16 +1663,12 @@ def receipts_awaiting_settlement(
 
 
 def _lease_is_for_coordination(lease: Mapping[str, Any]) -> bool:
-    """A chair or planning run looks after the board; its lease is for no card in particular."""
+    """A chair or planning run looks after the board; without a card's scopes its lease is for no card in particular."""
     snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    if metadata.get("dispatch_role") in {"owner", "reviewer"}:
+    if metadata.get("dispatch_role") in {"owner", "reviewer"} or claims_write_scopes(_extract_snapshot_task(snapshot)):
         return False
-    return (
-        lease.get("role") == "chair"
-        or metadata.get("control_role") == "chair"
-        or str(metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
-    )
+    return in_control_mode(metadata, lease.get("role"))
 
 
 def _lease_scopes_are_current(lease: Mapping[str, Any], card: Mapping[str, Any]) -> bool:
@@ -1722,7 +1730,7 @@ def guard_run_lease(
         and (key == run_id or lease_id and lease_id in {key, receipt.get("lease_id")})
     )
     state_file = _resolve_runtime_guard_paths(status_file, env)[0]
-    if not state_file.exists() and not state_file_marker_path(state_file).exists():
+    if not state_file.exists() and not state_file_existed(state_file, status_file):
         return False  # A board without a supervisor has no leases to protect.
     try:
         runtime_state = read_state_document(state_file)
@@ -1751,7 +1759,12 @@ def guard_run_lease(
             f"Run {run_id} was dispatched for {', '.join(sorted(leased_ids))} and cannot mutate a different task"
         )
     card = tasks_by_id.get(task_id)
-    if card is None or _lease_scopes_are_current(lease, card):
+    if card is None:
+        snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+        if claims_write_scopes(_extract_snapshot_task(snapshot)):
+            raise SystemExit(f"Run {run_id} was dispatched for {task_id}, which is not on the board")
+        return False
+    if _lease_scopes_are_current(lease, card):
         return False
     if command != "progress" or str(env.get(DELIVERY_FINAL_ENV) or "").strip() != "1":
         raise SystemExit(
@@ -1907,17 +1920,15 @@ def _guard_third_party_activity(
     protected_scopes: Sequence[str],
     label: str,
 ) -> None:
-    norm_role = str(role or "").strip().lower()
-    norm_control = str(control_role or "").strip().lower()
-    norm_mode = str(mode or "").strip().lower()
+    controls = in_control_mode(
+        {"control_role": str(control_role or "").strip().lower(), "mode": mode}, str(role or "").strip().lower()
+    )
     norm_dispatch_role = str(dispatch_role or "").strip().lower()
     norm_access = str(dispatch_access or "").strip().lower()
     norm_reason = str(reason or "").strip().lower()
 
     if (
-        norm_role == "chair"
-        or norm_control == "chair"
-        or norm_mode in {"planning", "coordination"}
+        controls and not claims_write_scopes(snap_task)
         or norm_dispatch_role == "reviewer"
         or norm_reason == "review_ready_dispatch"
         or norm_access == "evidence_only"
@@ -2499,8 +2510,8 @@ def _guard_board_handoffs_and_deliverables(
     *,
     repo_root: Path | None = None,
 ) -> None:
-    source_id = str(source["id"])
-    target_id = str(target["id"])
+    source_id = str(source["id"]).strip()
+    target_id = str(target["id"]).strip()
     id_set = {source_id, target_id}
 
     handoffs = state.get("handoffs")

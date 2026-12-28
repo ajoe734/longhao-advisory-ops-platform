@@ -807,6 +807,25 @@ def resolve_dispatch_target(
     return None
 
 
+def claims_write_scopes(task: Any) -> bool:
+    """Whether the card a delivery brings says what may be written."""
+    return isinstance(task, Mapping) and bool(task.get("write_scopes") or task.get("write_scope_version"))
+
+
+def in_control_mode(metadata: Any, role: Any = None) -> bool:
+    """A chair, planning or coordination run.
+
+    It looks after the board and writes nothing, as long as it was given no
+    card's scopes. With those it holds them like any other run, whatever its mode.
+    """
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    return (
+        role == "chair"
+        or metadata.get("control_role") == "chair"
+        or str(metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
+    )
+
+
 def misnamed_card(
     task_id: Any, task: Any, handoff: Any = None, bound_task_id: Any = None, *, required: bool = False,
 ) -> str | None:
