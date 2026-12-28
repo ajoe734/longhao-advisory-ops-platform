@@ -276,8 +276,9 @@ def check_tap(text, expected, exit_code):
         line = cases[i - 1] if i <= len(cases) else "missing " + ok
         if line == "not " + ok:
             block = text.split(line, 1)[1].split("# Subtest:", 1)[0]
-            error = re.search(r"^\s*error: *([^\r\n]+)", block, re.M)
-            source = re.search(r"(?:catalog-layout\.test|catalog)\.mjs:\d+:\d+", block)
+            error = re.search(r"^\s*error: *(?:[|>][-+]?\s+)?([^\r\n]+)", block, re.M)
+            # Node's location is the test declaration. Prefer the failing stack frame.
+            source = re.search(r"(?:catalog-layout\.test|catalog)\.mjs:\d+:\d+", block.split("stack:", 1)[-1])
             failures[name] = " · ".join(filter(None, [line, error and error[1], source and source[0]]))
         else:
             require(line == ok, "TAP case " + line)
@@ -387,6 +388,7 @@ def verify(root, expected, console):
     require(receipt["exit"] == {"layout": 0, "supplement": 0} and not receipt["errors"], "failed run")
     result = results(root, meta, receipt["exit"])
     require(not result["errors"], str(result["errors"]))
+    require(all(row["status"] == "passed" for row in result["rows"] + result["states"]), "incomplete results")
     require(receipt == dict(result, files=receipt["files"]), "receipt mismatch")
     require((root / "report.md").read_text(encoding="utf8") == report(root, result), "report mismatch")
     print("Verified", expected, receipt["browser"], "9 flows, 8 states", flush=True)
@@ -406,14 +408,26 @@ def execute(cmd, log, env, timeout):
 
 
 def report(root, receipt):
-    lines = ["# UX5-CATALOG", "", str(receipt["run"]), str(receipt.get("browser")), "",
-             "[主案](catalog.tap) · [主案請求](layout-requests.json) · [補測](supplement.tap)", ""]
+    lines = ["# UX5-CATALOG 合成行為收證", "", str(receipt["run"]), "", str(receipt.get("browser")), "",
+             "[主案](catalog.tap) · [主案請求](layout-requests.json) · [補測](supplement.tap)", "",
+             "passed 僅表示該列的合成操作與必要證據通過檢查。畫面待處理，交回 UX5-CATALOG 複核。"
+             "正式身分、真實供應商與公司政策未驗。", ""]
     if receipt["errors"]:
         lines.extend(["## 首個失敗步驟", "", receipt["errors"][0], "",
                       "重跑同庫 PR 的 ux5-catalog-windows.yml 全部工作，核對相同工具與產品 SHA。"
                       "Collect 步驟由 run_catalog.py 依序執行 apps/admin/tests/catalog-layout.test.mjs "
                       "和 tools/ux5-catalog-windows/catalog.mjs。保留原輪次，勿拼接證據。", ""])
-    lines.extend(["|流程或狀態|結果|證據|原因|", "|---|---|---|---|"])
+    lines.extend(["## 固定產品的畫面差異與合成限制", "",
+                  "首輪 52388679387/1 兩端均觀察到以下問題。本輪須獨立核對原圖與操作紀錄。", "",
+                  "- S02_2.txt 權限不足要求只顯示審查摘要。denied.png 和 S02.2-denied.png 的提示下仍有"
+                  "「選擇退回修正」「選擇評估暫停影響」。不能據提示判定唯讀。核對 approval.json、"
+                  "denied-return.png 和 denied-pause.png。兩項操作開啟後取消，另以產品營運身分測試"
+                  "核定拒絕（預期 403），研究核對後由法遵核定（預期 200）。",
+                  "- unscoped.png 的服務影響預覽和中欄說明重疊，提示在 x 約 712 遮擋兩個下拉箭頭。"
+                  "risk.png、pending-plan.png、S02.2-risk.png 也有跨欄現象。請複核三欄表單與預覽的交界。",
+                  "- 主案全頁與 outsider.png 頁首顯示 undefined/14。catalog-host.mjs 合成的 /health/ready "
+                  "缺少 App.tsx 讀取的 loaded_modules，無法據此判定平台就緒。", "",
+                  "## 合成行為結果", "", "|流程或狀態|結果|證據|原因|", "|---|---|---|---|"])
     for row in receipt["rows"] + receipt["states"]:
         links = " ".join(f"[{p}]({p})" for p in row["traces"] + row["images"] if (root / p).is_file())
         reason = row["reason"].splitlines()[0].replace("|", "\\|") if row["reason"] else ""
@@ -437,8 +451,12 @@ def collect(root, expected):
     receipt = results(root, meta, dict(layout=layout, supplement=supplement))
     try:
         checkouts(meta)
-    except (ValueError, subprocess.CalledProcessError) as exc:
-        receipt["errors"].append(str(exc))
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        reason = f"checkout · {exc}"
+        receipt["errors"].append(reason)
+        for row in receipt["rows"] + receipt["states"]:
+            if row["status"] == "passed":
+                row.update(status="failed", reason=reason)
     for row in receipt["rows"] + receipt["states"]:
         print(row["id"], row["status"], row["reason"])
     (root / "report.md").write_text(report(root, receipt), encoding="utf8")

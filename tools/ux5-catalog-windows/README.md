@@ -1,6 +1,8 @@
 # UX5-CATALOG-DEV-16 · Windows 合成收證
 
-接回 UX5-CATALOG。基底 `04403c090d633c0a865cdd1f23fa7d3928461351`，受測產品固定為 [#654 合併版](https://github.com/ajoe734/longhao-advisory-ops-platform/tree/313f3a1fdd0eb69b8635773cbe96caff33ff767c)。依 [原驗收紀錄](../../tests/modules/catalog/ux5-catalog-acceptance.md)、[UC-02](../../docs/ux-v5/text/UC_02.txt)、[S02.1](../../docs/ux-v5/text/S02_1.txt) 與 [S02.2](../../docs/ux-v5/text/S02_2.txt) 核對。產品的 `apps/admin/tests/catalog-layout.test.mjs` 留存全頁原圖，補測以同版 `catalog-host.mjs#backend` 走建置後的 App 與正式 HTTP handler。下表列收證要求，實際結果以同一輪兩瀏覽器的收據為準。
+接回 UX5-CATALOG。本輪工具基底為 `dev@640649903569935fa3451967f363dddb0c3f2010`，歷史起點為 `04403c090d633c0a865cdd1f23fa7d3928461351`。受測產品固定為 [#654 合併版 313f3a1fdd0eb69b8635773cbe96caff33ff767c](https://github.com/ajoe734/longhao-advisory-ops-platform/tree/313f3a1fdd0eb69b8635773cbe96caff33ff767c)。工具完整 SHA、代管執行與相鄰候選的驗證紀錄見 [PR #697](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/697)。
+
+依 [原驗收紀錄](../../tests/modules/catalog/ux5-catalog-acceptance.md)、[UC-02](../../docs/ux-v5/text/UC_02.txt)、[S02.1](../../docs/ux-v5/text/S02_1.txt) 與 [S02.2](../../docs/ux-v5/text/S02_2.txt) 核對。產品的 `apps/admin/tests/catalog-layout.test.mjs` 留存全頁原圖，補測以同版 `catalog-host.mjs#backend` 走建置後的 App 與正式 HTTP handler。下表列收證要求，實際結果以同一輪兩瀏覽器的收據為準。
 
 | UC-02 | 主案檢查點 | 補測動作與判定 |
 | --- | --- | --- |
@@ -22,7 +24,7 @@
 | S02.1 暫停新訂閱 | new-subscriptions-limited，既有服務待人工評估、歷史可查 |
 | S02.2 可核定 | approvable，法遵可選核定或退回，核對差異與影響 |
 | S02.2 來源改變 | source-changed，送審後來源已變更，舊件不能核定，保留 409 |
-| S02.2 權限不足 | denied，只顯示審查摘要。另由缺 scope 身分讀服務影響，保留拒絕狀態 |
+| S02.2 權限不足 | denied 的提示稱只顯示摘要，產品營運仍可開啟退修及暫停評估（denied-return、denied-pause）。檢查清單、選擇及確認均無核定入口。獨立核定請求預期 403，另驗證工作區與服務影響範圍拒絕 |
 | S02.2 同步未知 | 原產品由 S02.2 核定，S02.1 的 ListingOverview 顯示 sync-unknown 與查原目錄同步。並取同筆 S02.2 核准摘要及查回前後原圖，區分畫面位置 |
 
 本卡不更動產品、測試、契約、migration 或公司設定。正式身分、外部固定實作、供應商與公司政策仍待驗。母卡依獨審與同版結果處理 `operational_acceptance_sha` 和 `ux_v5_acceptance_report`，本工具不登錄驗收。
@@ -44,10 +46,22 @@ python3 -B -m unittest -v test_receipt
    python3 -B /path/to/tool/tools/ux5-catalog-windows/run_catalog.py "$CHANNEL" "$RUN" "$ATTEMPT" "$TOOL_SHA" --verify "$CONSOLE_SHA256"
    ```
 2. 開啟 `evidence/313f3a1fdd0eb69b8635773cbe96caff33ff767c/report.md`。每列連回操作 JSON、原件與斷言，`receipt.json` 封存各檔摘要。主案保留 1440×900 視窗的全頁 PNG，補測另外拍攝 1440×900 原圖。核對文字、按鈕、繁中字形、遮擋、裁切及版本。S02.2 核准摘要須與 S02.1 的查原筆狀態成對閱讀。補測的績效缺值只在回傳清單投影為 null，其餘決定、授權及拒絕均由產品執行。身分、時點、來源、服務關聯、對外回執及記憶體儲存為合成環境。
-3. 主案和補測各自完成才可採認。任何失敗、略過、缺件、名單或摘要不符均使工作失敗。依 `catalog.tap`、`supplement.tap` 首個 not ok、對應 JSON 的 failure、最後一次請求及失敗圖定位。若缺少補測操作資料，逐列標記 not_run 並附缺件原因。保留原件交回 UX5-CATALOG，禁止改寫產品斷言。
+3. 主案和補測各自完成才可採認。任何失敗、略過、缺件、名單或摘要不符均使工作失敗。依報告首個失敗步驟、`catalog.tap`、`supplement.tap`、對應 JSON 的 failure、最後一次請求及失敗圖定位。主案只有一個案例，整案失敗時九列都失敗。圖檔錯誤按共用標籤歸入各列。補測能從完整 TAP 和退出碼確定失敗案例時，該案所有關聯列及狀態失敗，即使 JSON 先寫了 passed。無法定位時該組相依結果都失敗。缺少補測操作資料且無已知失敗時標記 not_run 並附原因。保留原件交回 UX5-CATALOG，重跑同庫 PR 同版工作流的全部工作。
 4. Linux 的 `regression.json` 列出 `qa/test_ux_v5_catalog.py`、`tests/modules/catalog` 的獨立 pytest 結果及 DOM TAP。組裝、權限、復原、PG16 是同批 JUnit 子集合，不能加總。PG16 由原 cluster fixture 載入正式 migration 與提案，核對實際 server_version、host、重啟及恢復測試。比對 Regression SHA256、原始 JUnit、TAP 及退出碼。
 
 ## §0.7 開發證據
+
+### #697 首輪退修與產品差異
+
+Codex2 審查候選 `12e884dcf2dfe6ea1db0844c8920e38ec06379db`，原件取自 [52388679387 第 1 次執行](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52388679387) 的 Chrome 18086804964、Edge 18089397128。以下舊版重現使用原件的暫存副本。新版以同一工具 SHA 的收據和 PR §0.7 結果為準。
+
+| 觸發與依據 | 舊版重現與修正 | 回歸與接回 |
+| --- | --- | --- |
+| ① `catalog-layout.test.mjs:324–335` 在 S02.2-recheck 後仍核對核定、交接及失敗清單 | 兩端保留全部 PNG，主案改為 not ok 1、pass 0、fail 1、退出 1，舊版 collect 仍報九列 passed。補測 JSON 先寫 passed 也會誤報。修正於 `e37caf1a06e2051dd17cfd3c0b93638eb7a93621`，收集與驗證共用 results，兩端同一反例均九列 failed | `python3 -B -m unittest -v test_receipt -k test_collect` 的前四案在舊版共七個失敗，退出 1，修後全過。另驗主案摘要、略過、退出碼、共用缺圖與錯圖、補測、正常收據。報告與原件一併驗證 |
+| ② `CatalogWorkbench.reviewActions`、`CatalogReviewConfirmation` 與 `PortfolioCatalogService._allowed_actions` | 兩端副本在送審與重讀回應加入 compliance_approved、提示下加入「選擇核定此版本」，舊版 check_trace 接受。修正於 `ae4159da081e6726ae40c5239623e1abb311a978`，approval 匹配真實清單與表單按鈕並開啟兩項可用動作後取消。另經合成 HTTP 驗證產品營運核定收到 forbidden 403，研究仍從相同版本接手，再由法遵核定一次 | `test_catalog.mjs` 與 `test_product_cannot_approve_from_either_entry` 檢查錯誤入口、權限回應、版本及角色。S02_2.txt 要求只顯示審查摘要，實際仍可退修及評估暫停。提示與設計差異交回母卡，未觀察到越權核定 |
+| ③ 畫面待處理與合成限制 | `features/catalog/styles.css:9–18` 三欄交界處，unscoped.png 預覽與中欄文字重疊，x 約 712 遮住兩個下拉箭頭。risk.png、pending-plan.png 與 S02.2-risk.png 也有跨欄。主案全頁與 outsider.png 頁首 undefined/14，`catalog-host.mjs:125` 的合成 ready 缺少 `App.tsx:132` 讀取的 loaded_modules | `report.md` 分列合成行為與待處理畫面。保留原圖，請 UX5-CATALOG 核對提示、欄寬與合成資料，並由獨審逐張檢查新版。未修改產品、主案或原圖 |
+
+### 歷史開發紀錄
 
 | 觸發條件 | 實作與核對 | 結果與限制 |
 | --- | --- | --- |

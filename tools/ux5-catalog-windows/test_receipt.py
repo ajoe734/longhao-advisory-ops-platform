@@ -141,12 +141,12 @@ class Receipt(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             run.verify(self.root, self.expected, console)
 
-    def collect_fixture(self, layout=0, supplement=0, *, success=False):
+    def collect_fixture(self, layout=0, supplement=0, *, success=False, checkout_error=None):
         # Replace the hosted process boundary only. Use the real collector, report and verifier.
         with (patch.object(run, "sys", platform="win32"),
               patch.object(run.uuid, "uuid4", return_value=run.uuid.UUID(self.meta["round"])),
               patch.object(run, "execute", side_effect=[layout, supplement]),
-              patch.object(run, "checkouts"), redirect_stdout(io.StringIO())):
+              patch.object(run, "checkouts", side_effect=checkout_error), redirect_stdout(io.StringIO())):
             if success:
                 run.collect(self.root, self.expected)
             else:
@@ -162,12 +162,32 @@ class Receipt(unittest.TestCase):
         path = self.root / "catalog.tap"
         text = path.read_text(encoding="utf8")
         path.write_text(text.replace("ok 1 - ", "not ok 1 - ").replace("# pass 1", "# pass 0")
-                        .replace("# fail 0", "# fail 1") + "  error: handoffs differ\n", encoding="utf8")
+                        .replace("# fail 0", "# fail 1") + "  location: catalog-layout.test.mjs:15:1\n"
+                        "  error: |-\n    handoffs differ\n  stack: |-\n    at catalog-layout.test.mjs:334:10\n",
+                        encoding="utf8")
         receipt, report = self.collect_fixture(layout=1)
         self.assertEqual([r["status"] for r in receipt["rows"]], ["failed"] * 9)
         self.assertIn("not ok 1", receipt["rows"][0]["reason"])
         self.assertIn("handoffs differ", report)
-        self.assertIn("catalog-layout.test.mjs", report)
+        self.assertIn("catalog-layout.test.mjs:334:10", report)
+
+    def test_collect_shared_failures_and_report(self):
+        receipt, report = self.collect_fixture(success=True)
+        self.assertFalse(receipt["errors"])
+        self.assertNotIn("首個失敗步驟", report)
+        path = self.root / "report.md"
+        path.write_text(report.replace("undefined/14", "14/14"), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "report mismatch"):
+            self.verify(self.seal())
+        receipt, _ = self.collect_fixture(checkout_error=ValueError("product dirty"))
+        self.assertTrue(all(r["status"] == "failed" for r in receipt["rows"] + receipt["states"]))
+        path = self.root / "layout-requests.json"
+        requests = run.read(path)
+        requests["calls"][0]["status"] = 500
+        run.dump(path, requests)
+        receipt, _ = self.collect_fixture()
+        self.assertTrue(all(r["status"] == "failed" for r in receipt["rows"]))
+        self.assertTrue(all(r["status"] == "passed" for r in receipt["states"]))
 
     def test_collect_layout_summary_skip_and_exit(self):
         path = self.root / "catalog.tap"
