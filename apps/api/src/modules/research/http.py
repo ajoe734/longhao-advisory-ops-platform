@@ -207,8 +207,6 @@ def _preconditions(request: Request) -> tuple[int, str]:
     match, key = request.headers.get("if-match"), request.headers.get("idempotency-key")
     if match is None or key is None:
         raise PlatformError(428, "RESEARCH_PRECONDITION_REQUIRED", "操作需要 If-Match 及 Idempotency-Key。")
-    if match.startswith('"history-'):
-        raise PlatformError(412, "RESEARCH_VERSION_STALE", "歷史版本只能閱讀，請回到現行版本重新確認。")
     if not re.fullmatch(r'"[1-9][0-9]{0,17}"', match) or not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
         raise PlatformError(422, "RESEARCH_PRECONDITION_INVALID", "版次或冪等鍵格式不正確。")
     return int(match[1:-1]), key
@@ -224,7 +222,7 @@ async def _payload(request: Request, model: type[StrictModel]) -> dict:
         raise PlatformError(422, "RESEARCH_INPUT_INVALID", "請檢查必要欄位或文件格式。") from exc
 
 
-def _versioned(value: dict, version: int | str, replay: bool | None = None, status: int = 200) -> JSONResponse:
+def _versioned(value: dict, version: int, replay: bool | None = None, status: int = 200) -> JSONResponse:
     headers = {"ETag": f'"{version}"'}
     if replay is not None:
         headers["Idempotency-Replayed"] = str(replay).lower()
@@ -263,8 +261,6 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
         actor = principal(request)
         value, etag = service.get(actor, _uuid(review_case_id), _uuid(request.query_params.get("version_id")),
                                   _uuid(request.query_params.get("compare_from_asset_id")))
-        if value["report"] and value["selected_version_id"] != value["report"]["current_version_id"]:
-            return _versioned(value, f"history-{value['selected_version_id']}-{etag}")
         return _versioned(value, etag)
 
     @router.get("/research-artifacts/{asset_id}", operation_id="download_research_artifact")

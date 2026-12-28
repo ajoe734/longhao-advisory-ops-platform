@@ -1243,7 +1243,12 @@ def test_history_cannot_return_current_version(desk):
             **auth("analyst"), "If-Match": view.headers["etag"], "Idempotency-Key": f"history-{uuid4()}",
         }, json={"issues": [issue]})
 
+    assert old.headers["etag"].strip('"').isdecimal() and old.headers["etag"] != current.headers["etag"]
     assert submit(old).status_code == 412
+    closed = desk.client.post(f"{path}/not-adopt", headers={
+        **auth("analyst"), "If-Match": old.headers["etag"], "Idempotency-Key": f"history-{uuid4()}",
+    }, json={"reason": "舊版檢視不應結案"})
+    assert closed.status_code == 412
     assert old.json()["allowed_actions"] == [] and not old.json()["allowed_upload"]
     assert old.json()["signing"] is None
     assert not workspace(desk.client, path).json()["open_issues"]

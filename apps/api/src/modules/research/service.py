@@ -700,7 +700,10 @@ class ResearchWorkbench:
                 value["adoption"] = self._adoption(principal, scope, preview=True)
             except PlatformError as exc:
                 value["adoption_blocker"] = exc.detail
-        return value, self._etag(scope, report)
+        # The wire contract requires a positive decimal ETag. Historical views use a
+        # separate range above any sum of the two PostgreSQL integer row versions.
+        etag = self._etag(scope, report)
+        return value, etag if selected is current else 10**17 + etag
 
     def _may_write(self, principal: Principal, scope: Scope) -> bool:
         actor = str(principal.actor_id)
