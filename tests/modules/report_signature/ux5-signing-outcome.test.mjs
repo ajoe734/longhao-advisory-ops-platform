@@ -848,3 +848,35 @@ test("single lost response enters S07.2 without reload and releases only the can
   assert.ok(!consent().checked && button("確認簽署").disabled);
   assert.deepEqual(server.posts.map(row => row.path.split("/").at(-1)), ["signature", "signature-query"]);
 });
+
+for (const size of [20, 21, 199]) test("bounded batch with blocked alternatives " + size, async t => {
+  const others = Array.from({ length: size }, (_, index) => ({ ...late, id: id(500 + index) }));
+  const server = await mount(t, { others });
+  await click(button("查詢本人簽署資格"));
+  assert.equal(boxes().length, 0);
+  await click(consent());
+  if (size > 20 && button("列入本批排除")) {
+    await click([...document.querySelectorAll(".m07-items button")].at(-1));
+    assert.ok(button("確認簽署").disabled);
+    assert.match(page(), new RegExp("本批範圍外 " + (size - 1) + " 件"));
+    await click(consent());
+  }
+  await click(button("確認簽署"));
+  const [post] = server.posts;
+  assert.equal(post.path, "/signing-batches");
+  assert.deepEqual(post.body.items.map(row => row.report_version_id), [main.id]);
+  assert.deepEqual(post.body.exclusions, (size > 20 ? others.slice(-1) : others)
+    .map(row => ({ report_version_id: row.id, reason_code: "review_incomplete" })));
+});
+
+test("bounded batch never confirms a 21st signature", async t => {
+  const others = Array.from({ length: 20 }, (_, index) => ({ ...second, id: id(500 + index) }));
+  const server = await mount(t, { others });
+  await click(button("查詢本人簽署資格"));
+  for (const box of boxes().slice(0, 19)) await click(box);
+  assert.ok(boxes()[19].disabled);
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.equal(server.posts[0].body.items.length, 20);
+  assert.deepEqual(server.posts[0].body.exclusions, [{ report_version_id: others[19].id, reason_code: "not_reviewed" }]);
+});

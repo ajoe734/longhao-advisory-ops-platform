@@ -52,6 +52,13 @@ export function SigningPackage({ value }: { value: Package }) {
 }
 
 export type Selection = Record<string, { include: boolean; reason: ExclusionReason }>;
+export const batchLimit = 20;
+export function batchScope(rows: SigningCandidate[], selection: Selection) {
+  const chosen = rows.filter(row => !row.blocked_reason && selection[row.id]?.include);
+  const excluded = rows.filter(row => !chosen.includes(row) && (rows.length <= batchLimit || selection[row.id]));
+  return { chosen, excluded, outside: rows.length - chosen.length - excluded.length };
+}
+
 const choosable: ExclusionReason[] = ["not_reviewed", "not_applicable", "insufficient_data"];
 
 /** Other decisions on the same research. Each is read and chosen on its own. */
@@ -59,12 +66,22 @@ export function BatchList({ rows, selection, changed, disabled, onChange }: {
   rows: SigningCandidate[]; selection: Selection; changed: string[]; disabled: boolean; onChange: (selection: Selection) => void;
 }) {
   if (!rows.length) return null;
-  const chosen = rows.filter((row) => selection[row.id]?.include).length;
+  const { chosen, excluded, outside } = batchScope(rows, selection);
+  const large = rows.length > batchLimit;
+  const remove = (id: string) => {
+    const next = { ...selection };
+    delete next[id];
+    onChange(next);
+  };
   return <section aria-labelledby="sign-batch-title">
     <h2 id="sign-batch-title">同一研究的其他建議（{rows.length} 件）</h2>
-    <p>逐項檢視後才納入本次確認。本次共簽署 {chosen + 1} 件，排除 {rows.length - chosen} 件。簽署後新增的決策不會自動加入，也不預先授權未來內容。</p>
+    <p>逐項檢視後才納入本次確認。本次共簽署 {chosen.length + 1} 件，排除 {excluded.length} 件。簽署後新增的決策不會自動加入，也不預先授權未來內容。</p>
+    <p>含主報告最多簽署 20 件，另可記錄 20 件排除理由。
+      {large && <>本批範圍外 {outside} 件，不送出也不記入排除清單。請逐項選擇要簽署或記錄排除的建議。</>}</p>
     <ul className="m07-items">{rows.map((row) => {
-      const state = selection[row.id] ?? { include: false, reason: "not_reviewed" as const };
+      const included = chosen.includes(row);
+      const recorded = excluded.includes(row);
+      const reason = selection[row.id]?.reason ?? "not_reviewed";
       const scope = row.decision_scope;
       const directionText = row.recommendation_actions?.length
         ? row.recommendation_actions.map((action) => actions[action] ?? action).join("、")
@@ -84,13 +101,19 @@ export function BatchList({ rows, selection, changed, disabled, onChange }: {
         <p>具體方向：{directionText} · 閱讀範圍：{readingScope}</p>
         {changed.includes(row.id) && <p role="alert">此項在確認後已有變動，須回研究頁重新檢視。其他項目不受影響。</p>}
         {row.blocked_reason ? <p>不能納入：{exclusionLabels[row.blocked_reason]}</p> : <>
-          <label className="m07-check"><input type="checkbox" checked={state.include} disabled={disabled}
-            onChange={(event) => onChange({ ...selection, [row.id]: { ...state, include: event.target.checked } })} />已檢視內容與條件，納入本次簽署</label>
-          {!state.include && <label>排除理由<select value={state.reason} disabled={disabled}
+          <label className="m07-check"><input type="checkbox" checked={included}
+            disabled={disabled || (!included && chosen.length + 1 >= batchLimit)}
+            onChange={(event) => !event.target.checked && large ? remove(row.id)
+              : onChange({ ...selection, [row.id]: { include: event.target.checked, reason } })} />已檢視內容與條件，納入本次簽署</label>
+          {recorded && <label>排除理由<select value={reason} disabled={disabled}
             onChange={(event) => onChange({ ...selection, [row.id]: { include: false, reason: event.target.value as ExclusionReason } })}>
-            {(choosable.includes(state.reason) ? choosable : [state.reason, ...choosable]).map((reason) => <option key={reason} value={reason}>{exclusionLabels[reason]}</option>)}
+            {(choosable.includes(reason) ? choosable : [reason, ...choosable]).map((code) => <option key={code} value={code}>{exclusionLabels[code]}</option>)}
           </select></label>}
         </>}
+        {large && !included && (recorded
+          ? <p>本批排除 <button type="button" disabled={disabled} onClick={() => remove(row.id)}>移出本批</button></p>
+          : <p>本批範圍外 <button type="button" disabled={disabled || excluded.length >= batchLimit}
+            onClick={() => onChange({ ...selection, [row.id]: { include: false, reason } })}>列入本批排除</button></p>)}
       </li>;
     })}</ul>
   </section>;

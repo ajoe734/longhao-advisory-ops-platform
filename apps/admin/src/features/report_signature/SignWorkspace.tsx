@@ -6,7 +6,7 @@ import { FetchM07Api, M07ApiError, SignatureRequestUnknown, type Versioned } fro
 import { hasOriginal } from "./signatureRequestRecovery";
 import { SignatureConfirmation, type SigningCredential } from "./SignatureConfirmation";
 import { signatureStates, SigningOutcome } from "./SigningOutcome";
-import { BatchList, SigningPackage, exclusionLabels, type Selection } from "./SigningPackage";
+import { batchLimit, batchScope, BatchList, SigningPackage, exclusionLabels, type Selection } from "./SigningPackage";
 import { querySigningQualification, type SigningQualification } from "./signingQualification";
 import type { ReportVersion, SignatureOutcomeState, SigningBatch, SigningCandidate, SigningPackage as Package, ViewState } from "./types";
 import { failedState } from "./viewState";
@@ -98,6 +98,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     refreshBatch();
     drop();
     setPreview(null);
+    setSelection({});
     setUnknown(false);
     setError(null);
     reread();
@@ -187,11 +188,12 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     return () => { live = false; };
   }, [api, waiting]);
 
-  const chosen = preview?.others.filter((row) => !row.blocked_reason && selection[row.id]?.include) ?? [];
+  const { chosen, excluded } = batchScope(preview?.others ?? [], selection);
+  const overLimit = chosen.length + 1 > batchLimit || excluded.length > batchLimit;
   const blocker = preview?.value.blockers[0]?.detail ?? (preview && preview.value.report_text === null ? "無法讀取報告原件" : undefined);
 
   const sign = async () => {
-    if (!approved || !reviewed || !actorId || deadline === null) return;
+    if (overLimit || !approved || !reviewed || !actorId || deadline === null) return;
     if (Date.now() >= deadline) return drop(expired);
     const { value, etag } = reviewed;
     const current = ++attempt.current;
@@ -248,7 +250,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
           report_version_id: row.id, version: row.version, report_content_sha256: row.report_content_sha256,
           bundle_manifest_sha256: row.bundle_manifest_sha256, required_review_ids: row.required_review_ids,
         })),
-        exclusions: preview!.others.filter((row) => !chosen.includes(row)).map((row) => ({
+        exclusions: excluded.map((row) => ({
           report_version_id: row.id, reason_code: row.blocked_reason ?? selection[row.id]?.reason ?? "not_reviewed" })),
       }, key);
       store.write(null);
@@ -337,7 +339,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     credentialId: approved?.credentialId ?? (credentialId || "（請輸入資格憑證 ID）"),
     qualificationStatus: approved && !blocker && !lostBatch ? "qualified" : "unknown",
     validUntil: approved?.validUntil,
-    blockingReason: lostBatch ? "批次簽署結果待查，請先查詢原批次" : unknown ? "簽署結果待查，請先查詢原筆" : check.kind === "loading" ? "正在查詢本人簽署資格，暫不能簽署"
+    blockingReason: overLimit ? "簽署或排除清單超過 20 件，請移出部分項目" : lostBatch ? "批次簽署結果待查，請先查詢原批次" : unknown ? "簽署結果待查，請先查詢原筆" : check.kind === "loading" ? "正在查詢本人簽署資格，暫不能簽署"
       : check.kind === "blocked" ? check.reason : reviewMissing ? "缺任一必要覆核，暫不能簽署" : blocker,
   };
   const sent = outcomeOnly || view.kind === "ready" && (outcome || SENT.includes(view.value.state));
@@ -372,7 +374,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         </section>
         <ActionError error={error} />
         <SignatureConfirmation state={view} signer={signer} onConfirmSign={sign} onReload={reload}
-          scope={JSON.stringify([preview?.value, chosen, selection])}>
+          scope={JSON.stringify([preview?.value, chosen, excluded, selection])}>
           {preview && <>
             <SigningPackage value={preview.value} />
             <BatchList rows={preview.others} selection={selection} changed={changed} disabled={pending} onChange={setSelection} />
