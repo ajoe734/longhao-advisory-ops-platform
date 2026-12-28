@@ -2827,3 +2827,38 @@ run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k 'two_se
 ```
 
 合併樹另跑 run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k 'termination or scheduled_cutoff or parallel_addon'，18 過、85 未選，退出 0。
+
+### 11.59 UC-04-D 生效前終止的 M02 來源核對與 M11 缺序復驗
+
+#688 草稿基底 64e71ab37992415c4fefa7ef52a0a13a6b97f50a。舊版 aa77d2584749f5858aed1aed2d33a569214930f9 的 [run 52244645483](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52244645483) 3 過 3 敗。161561791625 中 ux5_subscription 103 過，CRM 2 敗、M11 2 敗、商機 5 敗。161561791225 的 PG16 唯一失敗為 M11 缺序。161561791821 在退款候選測試套用舊 patch 失敗，三個成功的瀏覽器工作僅涵蓋退款與診斷。dev 04403c090d633c0a865cdd1f23fa7d3928461351 僅變更 CI 與相關文件、測試，未同步。
+
+本輪程式版 95ea6882c13750693873134d1bc336d02dfedfdc。apps/api/src/modules/contracts_entitlements/plugin.py 僅對 SyntheticWorld 綁定 verify_termination。termination_evidence.py 在單一 repository.read 比對租戶、原始 outbox 完整事件、契約與客戶、終止版本及時間、從未生效，僅回布林。未新增 HTTP、跨模組資料表存取、migration 或更動 v1 事件。tests/modules/contracts_entitlements/handoff/ownership-renewal.patch 已移除本輪落地部分，保留 M11、事件登錄和下游收件斷言供協調。
+
+|觸發／驗收|原始碼與測試|舊版 → 本輪|命令與退出碼|未解|
+|---|---|---|---|---|
+|兩服務付款前終止、並行契約生效後終止|test_ux5_subflow_behavior.py 的 _assert_termination_history 和上述 M02 來源|舊版加本輪斷言兩例均缺介面。再套舊提案 M02 部分，陣列 event_id 觸發 TypeError。現兩例通過，含錯租戶、錯契約、錯客戶、版本、布林序號、錯來源拒絕|A 舊 1、舊提案只跑首例 1、本輪 0。B 89 過、C 18 過，均 0|未配置正式權限與持久來源，未授權營運角色讀取|
+|M11 缺序|test_consumer.py:127、test_ux5_postgres_recovery.py:374，M11EventConsumer.consume|本輪 applied 而非 retry，隔離副本兩例過，pgserver PostgreSQL 16.2|D 分支 2 敗退出 1，副本 2 過退出 0|副本只驗這兩例，正式 M11 未接合|
+|M10/M11/M14 逆序、G14|§11.58 探測與 §11.47 月結|分支 M10、M14 零套用，M11 只套用 2。副本三端皆補齊 1–4，兩項終止及 G14 通過|E 分支 1，副本 E、A、F 各 0|§11.54 商機五例、CRM 訂閱數與 G14 仍待跨卡接合，副本不計正式通過|
+|退款 UAT|tests/modules/refund/ux5-refund-candidate.test.mjs 缺 pinned base 時套用 HEAD|分支 G 重現 finance.tsx:9 衝突，該檔與共同基底無差異|G 退出 1|請退款 owner 協調 shallow checkout 與提案版本|
+|operational_acceptance_sha、ux_v5_acceptance_report|§11.51 差異表|均缺|無合併驗收 SHA|待正式跨卡接合、同版 CI、獨審、Windows 1440×900 繁中訂閱與合併驗收|
+
+沿用 §11.58 的環境、h 與 run_cases。Python 3.12.3，pytest 9.2.0，TestClient 有 httpx 棄用警告。分支和隔離副本分開執行。
+
+```bash
+t=tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+run_cases "$t" -k 'two_service_termination_before_payment or parallel_addon' # A
+run_cases tests/modules/contracts_entitlements tests/modules/subscriptions # B
+run_cases "$t" -k 'termination or scheduled_cutoff or parallel_addon' # C
+run_cases tests/modules/ownership_pool/test_consumer.py tests/modules/ownership_pool/test_ux5_postgres_recovery.py -k 'sequence_gap or every_commit_reads' # D
+python3 "$h/contract_relay_probe.py" # E
+git apply --check --include='apps/admin/**' database/proposals/ux-v5/refund/refund-lifecycle.patch # G
+d=$(mktemp -d)
+git archive 95ea6882 | tar -xC "$d"
+cd "$d" || exit 1
+for p in finance.patch ledger-inbox.diff ledger-renewal.diff renewal-regressions.patch attribution-dev16.patch ownership-renewal.patch attribution-ledger-g14.patch; do
+  git apply "$h/$p" || exit 1
+done
+python3 api/build_contracts.py
+# 在副本重跑 E、D、A 後執行 F
+run_cases tests/modules/crm/test_ux5_attribution_crm_flows.py -k g14_a_partial # F
+```
