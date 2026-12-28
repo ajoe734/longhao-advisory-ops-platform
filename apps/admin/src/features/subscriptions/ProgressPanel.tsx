@@ -70,6 +70,8 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
   // App binds the authorized fetcher to the selected identity.
   const source = useMemo(() => ({ id, fetcher, member, canRecover, roles, revision }), [id, fetcher, member, canRecover, roles, revision]);
   const [attempt, setAttempt] = useState(0);
+  // Refresh unmounts LoadedProgress. A draft projection cannot settle an outstanding signature.
+  const [signatureHold, setSignatureHold] = useState<{ source: PanelProps; packageId: string }>();
   const [read, setRead] = useState<ReadResult>();
   const reload = () => setAttempt(value => value + 1);
 
@@ -120,7 +122,12 @@ export function ProgressPanel({ id, fetcher, member, canRecover = false, roles =
     </time>・申辦版本 {read.last.version}・{label(read.last.state)}</p>}
     <button type="button" onClick={reload}>重新查詢</button>
   </section>;
-  return <LoadedProgress {...source} progress={read.progress} reload={reload} />;
+  const packageId = read.progress.package_version_id;
+  const held = signatureHold?.source === source && signatureHold.packageId === packageId;
+  return <LoadedProgress {...source} progress={read.progress} reload={reload}
+    held={held && (read.progress.customer_signature.state !== "verified" || !!read.progress.can_revise)}
+    holdSignature={hold => setSignatureHold(previous => hold ? { source, packageId }
+      : previous?.source === source && previous.packageId === packageId ? undefined : previous)} />;
 }
 
 function ActivationNotice({ progress, member }: { progress: Progress; member: boolean }) {
@@ -254,12 +261,14 @@ function matchesSignature(value: SignatureLookup, id: string) {
     && Number.isFinite(Date.parse(value.session.created_at));
 }
 
-function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, progress, reload }: PanelProps & { progress: Progress; reload: () => void }) {
+function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, progress, reload, held, holdSignature }: PanelProps & {
+  progress: Progress; reload: () => void; held: boolean; holdSignature: (hold: boolean) => void;
+}) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [signingUrl, setSigningUrl] = useState<string | null>(null);
   const [lookup, setLookup] = useState<SignatureLookup | null>(null);
-  const [signatureUncertain, setSignatureUncertain] = useState(false);
+  const [signatureUncertain, setSignatureUncertain] = useState(held);
   const [revising, setRevising] = useState(false);
   // A lost response has to be retried as the same request.
   const [retryKey] = useState(() => idempotencyKey("retry_subscription_activation"));
@@ -301,10 +310,12 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
         });
         if (!result.value?.redirect_url) throw new Error("未取得簽署連結，請查詢原簽署。");
         setLookup(null);
+        holdSignature(true);
         setSigningUrl(result.value.redirect_url);
       } catch (failure) {
         if (!(failure instanceof SubscriptionApiError) || failure.status >= 500 || failure.status === 409) {
           setLookup(null);
+          holdSignature(true);
           setSignatureUncertain(true);
         }
         throw failure;
@@ -339,12 +350,14 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
     <EndedNotice progress={progress} linkRefund={!member && canReadRefund(roles)} />
     {canLookUp && <button type="button" disabled={busy} onClick={() => void invoke(async () => {
       setLookup(null);
+      holdSignature(true);
       setSignatureUncertain(true);
       const { value } = await request<SignatureLookup>(fetcher, path + "/customer-signature");
       if (!matchesSignature(value, id) || (progress.customer_signature.state === "unknown" && !value.session)) {
         throw new Error("無法核對原簽署，請重新查詢。");
       }
       if (value.state !== "pending") setSigningUrl(null);
+      holdSignature(!["not_started", "failed", "expired"].includes(value.state));
       setLookup(value);
       setSignatureUncertain(false);
     })}>查詢原簽署</button>}

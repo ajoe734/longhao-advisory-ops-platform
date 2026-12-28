@@ -543,9 +543,18 @@ test("lost customer signature response requires an original session lookup befor
   ui.button("建立契約客簽").click();
   await ui.waitFor("簽署結果待查");
   assert.equal(Boolean(ui.button("建立契約客簽")), false);
+  const refresh = async () => {
+    const previous = ui.button("重新查詢");
+    previous.click();
+    await until(() => !previous.isConnected && ui.button("查詢原簽署"), "progress reloaded");
+    assert.equal(Boolean(ui.button("建立契約客簽")), false);
+    assert.match(ui.text(), /簽署結果待查/);
+  };
+  await refresh();
   ui.button("查詢原簽署").click();
   await ui.waitFor("原簽署事件 original-signing");
   assert.equal(Boolean(ui.button("建立契約客簽")), false);
+  await refresh();
   ui.button("查詢原簽署").click();
   await ui.waitFor("建立契約客簽");
   assert.equal(ui.posts.length, 1);
