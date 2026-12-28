@@ -2426,6 +2426,11 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         linked = [{"number": pr["number"]}]
         extra = self._extra_run(pull_requests=linked)
         foreign = {"full_name": "other/project"}
+        # The standalone rollup reports visible checks without authorizing a merge.
+        current["pull_requests"] = linked
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, pr["number"])
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
+        self.assertEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["ci_status"], "running")
         for links in ([], linked):
             current["pull_requests"] = links
             for change in (dict(repository=foreign), dict(head_repository=foreign),

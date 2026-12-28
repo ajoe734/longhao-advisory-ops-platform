@@ -995,8 +995,8 @@ def _merged_source(
     Keep the original API rows unchanged. A same-SHA rollup is commit-wide, so it
     cannot bind a run to a PR on its own. Only recover missing links after the
     bus merged the head with a uniquely identified full check. Links can
-    disappear independently. A remaining PR number cannot
-    substitute for a matching repository, job list, attempt or time interval.
+    disappear independently. A remaining PR number cannot substitute for
+    a matching repository, job list, attempt or time interval.
     """
     if (observation.get("state") != "MERGED" or task.get("status") != "integrating"
             or observation.get("workflowRunLookupFailed")):
@@ -1157,9 +1157,10 @@ def latest_workflow_checks(
         if any(check.get("workflowName") or check.get("name") in action_names for check in unlinked):
             raise ValueError("Missing workflow check source")
     by_id = _runs_by_id(observation.get("workflowRuns", []))
-    if observation.get("state") == "MERGED":
-        # A queued or empty workflow has no CheckRun in the rollup. Check the
-        # head response before reducing it to the IDs visible in the rollup.
+    if full is not None and observation.get("state") == "MERGED":
+        # Only the merge decision has the full check and verified sources.
+        # Check the head response before reducing it to the rollup, where a
+        # queued or empty workflow has no CheckRun.
         source = observation.get("_verified_merged_source")
         workflow = load_ci_check_policy()["workflow"]
         for run in by_id.values():
