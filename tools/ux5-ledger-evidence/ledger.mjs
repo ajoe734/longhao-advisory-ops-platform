@@ -21,19 +21,18 @@ const specific = [
 ];
 // Each cell references actual observations. A missing fixture cannot satisfy a state.
 const mapping = [
-  ["required","conflict","pending","lost","resolved","resolved",null,"pending","empty error","lost","conflict"],
-  ["required",null,"export","export","returned","ack","terminated","review","policy","locked","export"],
-  ["required",null,"rail","batch-lost","returned","paid",null,"draft",null,"rail",null],
+  ["conflict","pending","lost","resolved","resolved",null,"pending","empty error","lost resolved","conflict"],
+  [null,"export","export","returned","ack","terminated","review posted","policy","locked adjust restated","export query ack"],
+  [null,"rail","batch-lost","returned","paid",null,"draft",null,"rail inquiry paid","duplicate original paid"],
 ];
 const missing = {
   "1-他人已修改":"CloseWorkspace 缺可比較他人關帳版次並重新套用的入口",
   "2-他人已修改":"付款批次缺競爭後比較與重套入口",
-  "2-超預算／帳戶變更":"spending_inbox 固定 budget_cleared、account_verified，bridge 無變更供應商或預算命令",
-  "2-已付款／重複憑證":"已付款另見 paid，spending_inbox 三筆獨立供應商，無重複憑證種子",
+  "2-超預算／帳戶變更":"超預算見 budget、blocked。spending_inbox 固定帳戶，bridge 未提供更換收款帳戶命令",
 };
 export function states(rows) {
   return routes.flatMap((route,i) => [...common,...specific[i]].map((state,j) => {
-    const refs = ["loading","empty","error","required","denied",...mapping[i].slice(1)][j];
+    const refs = ["loading","empty","error","required","denied",...mapping[i]][j];
     const shots = refs?.split(" ").map(x => (i+1)+"-"+x) ?? [];
     const reason = missing[i+"-"+state] ?? route+" 未提供此筆撤回／終止操作或對應 bridge 事件";
     const status = !refs ? "not_run" : shots.every(id => rows.some(r=>r.id===id && r.status==="passed")) ? "passed":"failed";
@@ -82,8 +81,12 @@ const checks = {
   "2-required": /認列政策版本/, "2-policy": /操作失敗/,
   "2-review": /分錄預覽.*483 TWD/, "2-terminated": /終止生效 2026-01-16/,
   "2-posted": /控制總額 借方 483 TWD.*貸方 483 TWD/, "2-returned": /已退回|認列批次遭退回/,
-  "2-locked": /原期間已鎖定/, "2-adjust": /送出認列覆核|late_invoice|原期間已鎖定/,
+  "2-locked": /原期間已鎖定/, "2-adjust": /原期間已鎖定.*分錄預覽/, "2-restated": /已重編.*調整 1000 TWD，入帳 2026-02-03/,
   "2-export": /外部接收結果未知/, "2-query": /相同分錄不會重新匯出/, "2-ack": /待覆核關帳版本/,
+  "3-budget": /超出核定預算。獨立核准調整前/,
+  "3-blocked": /超出核定預算.*PAYMENT_OVER_BUDGET/,
+  "3-duplicate": /操作失敗.*PAYABLE_DUPLICATE_VOUCHER/,
+  "3-original": /已付款原批次/,
   "3-required": /具體用途/, "3-draft": /待補憑證或驗收.*待歸集/,
   "3-batch-lost": /結果未知.*不可重送/, "3-batch-back": /建立付款批次/,
   "3-maker": /等待非製單人/, "3-returned": /已退回/,
@@ -109,6 +112,13 @@ export function behavior(row) {
   } else if(!id.endsWith("-loading")) {
     assert(calls.length && calls.every(c=>Number.isInteger(c.status) && c.status>=200 && c.status<500));
   }
+  if(id==="1-pending" || id==="3-maker") assert.equal(actor,maker);
+  if(id==="1-resolved" || id==="3-paid" || id==="2-posted") assert.equal(actor,checker);
+  if(id==="1-lost" || id==="3-batch-lost") {
+    assert.equal(posts.length,1);
+    assert(posts[0].lost && posts[0].key && posts[0].status<300);
+    assert.equal(effects,1);
+  }
   if(id.endsWith("-required")) assert.equal(posts.length,0);
   if(id.endsWith("-error")) assert(calls.some(c=>c.lost) && !text.includes(empty[Number(id[0])-1]));
   if(id.endsWith("-empty")) assert(calls.some(c=>!c.lost && c.status===200));
@@ -116,17 +126,42 @@ export function behavior(row) {
   if(id==="1-resolved") replay(calls,"/resolution",effects);
   if(id==="3-batch-back") replay(calls,"/payment-batches",effects);
   if(id==="2-policy") assert(posts.length===1 && posts[0].status>=400 && effects===0);
+  if(id==="2-export" || id==="2-query" || id==="2-ack"){
+    assert.equal(posts.length,1);
+    assert(posts[0].status<300 && posts[0].key);
+    assert.equal(effects,1);
+  }
   if(id==="2-ack"){
+    const reads=calls.filter(c=>c.method==="GET" && c.path.startsWith(base+"accounting-exports/"));
+    assert.equal(reads.length,3);
+    assert(reads.every(c=>c.path===reads[0].path && c.status===200));
     assert.equal(posts.length,1);
     assert.equal(posts[0].path,base+"accounting-exports");
     assert.equal(effects,1);
     assert(!/外部接收結果未知|待外部回執/.test(text));
   }
+  if(id==="3-duplicate" || id==="3-blocked"){
+    assert.equal(posts.at(-1).status,409);
+    assert.equal(effects,id==="3-duplicate"?1:0);
+  }
   if(id==="3-paid"){
+    assert.equal(posts.length,4);
+    assert(posts.every(c=>c.status<300 && c.key));
+    assert.equal(new Set(posts.slice(1).map(c=>c.path.split("/").at(-2))).size,1);
     assert.equal(posts.filter(c=>c.path.endsWith("/approval")).length,1);
     assert.equal(posts.filter(c=>c.path.endsWith("/inquiry")).length,2);
     assert.equal(effects,1);
   }
+}
+
+export function original(out,row) {
+  const bytes=readFileSync(join(out,row.id+".png"));
+  assert.equal(sha(bytes),row.sha256);
+  png(bytes);
+}
+
+export function inventory(rows) {
+  assert.deepEqual(rows.map(r=>r.id).sort(),Object.keys(checks).sort());
 }
 
 export function verify(out,data,expected) {
@@ -134,16 +169,20 @@ export function verify(out,data,expected) {
   assert.deepEqual(data.failures,[]);
   assert.match(data.ua,/Windows NT.*Edg\/\d+/);
   assert.equal(data.lang,"zh-TW");
-  assert.deepEqual(data.rows.map(r=>r.id).sort(),Object.keys(checks).sort());
+  inventory(data.rows);
   for(const row of data.rows){
     assert.equal(row.status,"passed",row.id);
     behavior(row);
-    const bytes=readFileSync(join(out,row.id+".png"));
-    assert.equal(sha(bytes),row.sha256);
-    png(bytes);
+    original(out,row);
   }
   assert.deepEqual(data.states,states(data.rows));
+  assert.deepEqual(data.summary,summary(data.rows,data.states));
   assert(data.states.every(s=>s.status==="passed"),"required design states missing");
+}
+
+function summary(rows,design){
+  const count=items=>Object.fromEntries(["passed","failed","not_run"].map(status=>[status,items.filter(r=>r.status===status).length]));
+  return {observations:count(rows),design:count(design)};
 }
 
 async function bundle() {
@@ -200,6 +239,7 @@ async function capture(out,context){
   const data={context,rows:[],failures:[],edge:browser.version()};
   const save=()=>{
     data.states=states(data.rows);
+    data.summary=summary(data.rows,data.states);
     writeFileSync(join(out,"results.json"),JSON.stringify(data,null,2));
   };
   async function scenario(n,name,run){
@@ -240,6 +280,7 @@ async function capture(out,context){
     const shot=async(label,effects,focus)=>{
       const id=n+"-"+label;
       if(focus) await page.getByText(focus,{exact:false}).first().scrollIntoViewIfNeeded();
+      assert.equal(await page.locator("html").getAttribute("lang"),"zh-TW");
       const text=(await page.locator("main").textContent()).replaceAll("\n"," ");
       const bytes=await page.screenshot({path:join(out,id+".png"),fullPage:false});
       const row={id,actor,search,text,effects,calls:structuredClone(calls),sha256:sha(bytes),status:"failed"};
@@ -382,13 +423,13 @@ async function scenarios(scenario,rpc){
     await u.fill({policy:dates.policy,reason:"late_invoice"},scope);
     await u.click(proof,scope);
     await u.click(label);
-    await u.shot("adjust");
+    await u.shot("adjust",undefined,"分錄預覽");
     await u.open(checker,period);
     const review="送出認列覆核",reviewForm=form(u.button,review);
     await u.fill({date:"2026-02-03",reason:"verified"},reviewForm);
     await u.click(proof,reviewForm);
     await u.click(review);
-    assert.match(await u.page.locator("main").textContent(),/已重編.*調整 1000 TWD，入帳 2026-02-03/);
+    await u.shot("restated",undefined,"調整 1000 TWD");
   });
   await scenario(2,"export",async u=>{
     const {journals,tax}=await rpc({posted:true});
@@ -398,11 +439,11 @@ async function scenarios(scenario,rpc){
     await u.click(send);
     const [batch]=await u.api("accounting-exports");
     assert.equal(await u.button(send).count(),0);
-    await u.shot("export",1,"外部接收結果未知");
+    await u.shot("export",(await u.api("accounting-exports")).length,"外部接收結果未知");
     await u.click(batch.id);
     const detail=u.page.locator('[aria-label="匯出批次明細"]');
     await u.click("查詢原筆",detail);
-    await u.shot("query",1,"相同分錄不會重新匯出");
+    await u.shot("query",(await u.api("accounting-exports")).length,"相同分錄不會重新匯出");
     const receipt=await rpc({accept_export:batch.id,journals});
     await u.click("查詢原筆",detail);
     assert((await detail.textContent()).includes(receipt.acknowledgement_ref));
@@ -439,6 +480,43 @@ async function spending(scenario,rpc){
     await u.api(path+"/approval",{},3);
     return p.payable_id;
   }
+  await scenario(3,"duplicate",async u=>{
+    // Keep the original list open while a second session pays the same voucher.
+    await u.open(maker);
+    const card=u.page.locator("article").filter({hasText:"data ·"});
+    await u.fill({purpose:"舊頁再次請款"},card);
+    const id=await approved(u,0);
+    const batch=await u.api("payment-batches",{payable_ids:[id],planned_payment_date:"2026-12-31"},0,maker);
+    await u.api("payment-batches/"+batch.id+"/approval",{decision:"approve",reason_code:"reviewed"},1);
+    await u.click("建立請款草稿",card);
+    const originals=await u.api("payables");
+    assert.equal(originals[0].payable_id,id);
+    await u.shot("duplicate",originals.length,"PAYABLE_DUPLICATE_VOUCHER");
+    await u.open(maker,"item="+id);
+    const link=await u.page.getByRole("link",{name:"原批次",exact:true}).first().getAttribute("href");
+    assert(link.endsWith("item="+batch.id));
+    await u.shot("original",(await u.api("payment-batches")).length);
+  });
+  await scenario(3,"budget",async u=>{
+    const id=await approved(u,0);
+    const [p]=await u.api("payables");
+    await u.open(maker,"tab=budgets");
+    await u.fill({center:p.cost_center,category:p.expense_category,start:p.period_start,end:p.period_end,
+      amount:"100.00",reason:"annual"});
+    await u.click("登錄合成附件");
+    await u.click("送核預算");
+    await u.open(checker,"tab=budgets");
+    await u.fill({reason:"reviewed"});
+    await u.click("送出覆核決定");
+    await u.shot("budget");
+    await u.open(maker,"tab=batches");
+    await u.field("pay:"+id).check();
+    await u.fill({date:"2026-12-31"});
+    await u.click("建立付款批次並送覆核");
+    const {submissions}=await rpc({rail:{status:"unknown"}});
+    assert.equal(submissions.length,0);
+    await u.shot("blocked",(await u.api("payment-batches")).length,"PAYMENT_OVER_BUDGET");
+  });
   for(const mode of ["lost","return","rail"]) await scenario(3,mode,async u=>{
     const id=await approved(u,2);
     await u.open(maker,"tab=batches");
@@ -490,6 +568,7 @@ async function spending(scenario,rpc){
     await u.click("建立分攤並送核");
     await u.shot("cost",undefined,"待歸集，缺依據");
     const card=u.page.locator("article").first();
+    await card.getByText("補來源並重算").click();
     await u.fill({quantity1:"1"},card);
     await u.click("登錄合成附件",card);
     await u.click("另立方法版本",card);

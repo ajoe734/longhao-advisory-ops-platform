@@ -15,7 +15,7 @@ SUITES = {
     "finance/test_ux5_spending_postgres": (46, "2dcd99412bacdeaa22f4e0153228faae367c202f0917b1aa5f886ae06bca8725"),
     "finance_control/test_ux5_postgres_persistence": (27, "e58d9fcd03c89dad3a5b1501d356b19ff28a70af6786f55cc83f34b9c12171dd"),
     "payables/test_payables_migration": (4, "cb89b6eade3463850108a88d79a3f3e45d71672d6152815264ab5bd6276333c3"),
-    "payables/test_postgres_proposal": (43, "7dd1791332e921e718516695cadce429d0d46c3a52f2ad454964fb0f0008a813"),
+    "payables/test_postgres_proposal": (43, "ef465b7d809b65514e3d6427575cd19ef5fa343a7341266f4d975eb7cc0e83a8"),
     "payables/test_persistent_composition": (19, "56cf75b6a1a91885c83d521e5728fc4029b91f4954285f2176ec4ca0a8399c60"),
     "payables/test_postgres_recovery": (3, "9d258e527d193aca25004bf18d83b342e99db76e39ad2dda4ce07079c95d6a82"),
 }
@@ -48,7 +48,8 @@ def junit(path, suites=SUITES):
     for name, cases in groups.items():
         count, fingerprint = suites[name]
         require(count > 0 and len(cases) == len(set(cases)) == count, name)
-        require(hashlib.sha256("\n".join(sorted(cases)).encode()).hexdigest() == fingerprint, name)
+        names = [re.sub(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", "UUID", case) for case in cases]
+        require(hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest() == fingerprint, name)
     totals = dict(tests=len(suite), failures=0, errors=0, skipped=0)
     require(len(suite) and all(suite.get(k) == str(v) for k, v in totals.items()), "totals")
     return dict(totals, cases=groups)
