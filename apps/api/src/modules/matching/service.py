@@ -175,7 +175,7 @@ class MatchingService:
         view = self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
         if member:
             return self._sale_view(workspace, view, self._blocked_for_sale(subject[0], inputs))
-        return view if run_version is not None else self._staff_sale_view(subject[0], view)
+        return view if run_version is not None else self._staff_sale_view(subject, view, inputs)
 
     def contract_impact(self, context: ActorContext, customer_id, *, previous_version, current_version):
         """Compare two committed evaluations and the contracts they reach. Never writes or ends a contract."""
@@ -421,23 +421,42 @@ class MatchingService:
         return {row["portfolio_ref"]: (row["listing_version"], row["description_version"])
                 for row in view["candidates"]}
 
-    def _staff_sale_view(self, tenant_id, view):
-        """Annotate the returned versions only. A pause never changes the run or its receipt."""
-        if not view["candidates"]:
+    def _staff_sale_view(self, subject, view, inputs=None):
+        """Annotate returned versions only. A pause never changes a run or its receipt."""
+        if not any(row["state"] == "eligible" for row in view["candidates"]):
             return view
+        versions = self._candidate_versions(view)
         check = getattr(self.sources, "blocked_for_sale", None)
         try:
-            blocked = check(tenant_id, self._candidate_versions(view)) if check is not None else None
+            # POST has already committed. Re-read the catalogue in case it moved
+            # during evaluation, and compare a replay against its original versions.
+            if inputs is None:
+                inputs = self.sources.read(*subject)
+            blocked = check(subject[0], versions) if check is not None else None
         except _SOURCE_UNAVAILABLE_ERRORS:
             blocked = None
 
-        def status(ref):
+        available = set()
+        if blocked is not None and inputs.exists and inputs.listings is not None and inputs.offers is not None:
+            approved = {item.portfolio_ref for item in inputs.listings if item.state == "approved"
+                        and versions.get(item.portfolio_ref) == (item.listing_version, item.description_version)}
+            now = self.clock()
+            available = {(offer.portfolio_ref, offer.listing_version, offer.offer_version) for offer in inputs.offers
+                         if offer.portfolio_ref in approved and offer.valid_from <= now < offer.valid_until}
+
+        def status(row):
+            ref = row["portfolio_ref"]
             if blocked is None:
                 return "unknown"
-            return "unavailable" if ref in blocked else "available"
+            if ref in blocked:
+                return "unavailable"
+            if not inputs.exists or inputs.listings is None or inputs.offers is None:
+                return "unknown"
+            key = (ref, row["listing_version"], row["offer"]["offer_version"])
+            return "available" if key in available else "unavailable"
 
         return dict(view, candidates=[
-            dict(row, sale_status=status(row["portfolio_ref"])) if row["state"] == "eligible" else row
+            dict(row, sale_status=status(row)) if row["state"] == "eligible" else row
             for row in view["candidates"]
         ])
 
@@ -687,7 +706,7 @@ class MatchingService:
 
         response, replayed = self.repository.for_tenant(subject[0]).atomic(run)
         if mode == "staff":
-            response = self._staff_sale_view(subject[0], response)
+            response = self._staff_sale_view(subject, response)
         return response, replayed
 
     def _record(self, state, subject, workspace, mode, actor_id, action, correlation_id, now):

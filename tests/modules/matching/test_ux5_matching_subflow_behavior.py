@@ -236,7 +236,12 @@ CONCLUSION = ("evaluated_at", "rule_version", "state", "reason", "candidates", "
 def assert_unchanged(desk, *evaluations):
     for old in evaluations:
         again = desk.staff(old["evaluation_version"])
-        assert {name: again[name] for name in CONCLUSION} == {name: old[name] for name in CONCLUSION}
+        # Only the live sale overlay is absent from a historical evaluation.
+        expected = {name: old[name] for name in CONCLUSION}
+        expected["candidates"] = [
+            {key: value for key, value in row.items() if key != "sale_status"} for row in old["candidates"]
+        ]
+        assert {name: again[name] for name in CONCLUSION} == expected
 
 
 def refused(response, status, code):
@@ -267,6 +272,9 @@ def test_a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old
     evaluated = desk.send(desk.path + "/evaluations", {"action": "evaluate"}, version=stale["version"])
     monkeypatch.undo()
     assert evaluated.status_code == 200 and rows(evaluated.json())["model-a"][0] == "eligible"
+
+    assert {row["portfolio_ref"]: row["sale_status"] for row in evaluated.json()["candidates"]
+            if row["state"] == "eligible"} == {"model-a": "unavailable", "model-b": "available"}
 
     # The result was out of date once it was saved. The next run reads the catalog again.
     current = desk.staff()
