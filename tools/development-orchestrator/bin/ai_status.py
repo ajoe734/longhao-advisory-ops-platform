@@ -3517,6 +3517,10 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     expected_generation = os.environ.get("EXPECTED_CANDIDATE_GENERATION", "").strip()
     if expected_generation and str(task.get("candidate_generation") or "").strip() != expected_generation:
         return
+    if merged_review_outstanding(task):
+        # What happens to the branch or pull request after the merge cannot
+        # settle the reviewer's decision or drop the delivery it is about.
+        return
     head_sha = os.environ.get("CANDIDATE_HEAD_SHA", "").strip()
     ci_status = os.environ.get("CANDIDATE_CI_STATUS", "").strip().lower()
     merge_sha = os.environ.get("MERGE_SHA", "").strip()

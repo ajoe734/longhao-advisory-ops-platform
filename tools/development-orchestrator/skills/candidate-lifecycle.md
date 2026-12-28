@@ -97,6 +97,12 @@ approve a candidate or grant acceptance credit. Scope is merged canonical
 
 Invalid/stale pending requests hold dispatch closed; never change task status,
 global `review_statuses`, or another worker's task/fence to route a review.
+A blocker does not settle a pending request on a merged task. While both exist, `assign`
+cannot change a seat, `resume-blocked` refuses every status, a finished unblock helper
+leaves the task as it is, and later pull request observations are ignored. The assigned
+reviewer can still decide from `blocked` with the exact snapshot and request ID. After a
+decline, Supervisor restores `acceptance` through the ordinary checked resume. The
+dispatcher does not wake a reviewer for a blocked task, so Supervisor has to ask for it.
 Requests and decisions are recorded in the existing append-only activity log.
 `done` reopen permissions and all review/CI/merge/acceptance gates stay intact.
 
@@ -127,28 +133,40 @@ board and activity log unchanged, when:
 - `merge_sha` is not on the integration trunk, or is not the merge of this candidate.
   Merging the candidate into that commit's first parent must give the same tree, which
   holds for a squash merge and for a merge commit;
-- the new owner is outside `eligible_agents`, or the reviewer is a previous owner;
+- the new owner is outside `eligible_agents`, or the reviewer is a previous owner or the
+  owner who submitted the candidate;
 - an acceptance review request is outstanding or has no complete reviewer decision. A
   pending request stays, and the assigned reviewer settles it first;
-- a hold, `requires_human_approval`, a pending `gate_status`, `waiting_for`, an open
-  blocker, a dispatch pause or a pending approval exists;
-- a worker of this task is not in a terminal status, or the runtime state or approval
-  queue cannot be read or attributed;
+- a hold, any human, credential, production, deployment or external data gate,
+  `requires_human_approval`, a pending `gate_status`, a completion track in
+  `external_wait`, `waiting_for`, an open blocker, a dispatch pause or a pending approval
+  exists;
+- a worker of this task is not in a terminal status. Workers, pauses and approvals belong
+  to every task named by the record, its worker or that worker's request snapshot. One
+  that names no task counts as this task's, unless it is coordination work;
+- the runtime state or approval queue cannot be read;
 - a worktree of this task has uncommitted or untracked files, or a task branch has
   commits that were never pushed. This includes the dispatcher's numbered directories,
   detached worktrees and the worktrees of earlier owners;
 - the branch name cannot be used by the dispatcher;
+- the branch is checked out where the dispatcher would not continue: outside its worktree
+  root, in the reviewers' directory, in more than one worktree, or in a registered
+  worktree whose directory is missing. It would otherwise add a second writable checkout;
 - another unfinished task has a `dependency-track` on this delivery. That receipt names
   the implementation owner, so a transfer would stop the dependent work.
 
-The transfer records the candidate branch as `execution_branch` unless one is already
-set, so the new owner is dispatched to the same branch and worktree. It also records a
-new `acceptance_transfer_id`. `candidate_generation` does not change. The activity log
-entry is written after the board is saved, so a failed transfer has no entry.
+The transfer adds the old owner to `previous_owners` and records a new
+`owner_transfer_id`. Native management compares every candidate, acceptance, merge and
+branch field before and after the command and rejects any change, so
+`candidate_generation` and `execution_branch` stay as they were. The dispatcher sends the
+owner of a transferred collection to its `execution_branch`, or to its `candidate_branch`
+when none is set. The activity log entry is written after the board is saved. A failed
+transfer or a failed append leaves no entry and no part of one.
 
 The new owner collects evidence only. While the merged delivery is in `acceptance` or
 `done`, or is blocked, its owner cannot use `start`, `reopen` or `handoff` for new
-development. The reviewer's `reopen` starts it, on the same branch.
+development. The reviewer's `reopen` starts it. That records the same branch as `execution_branch`,
+because it clears the candidate.
 
 After a transfer, `candidate_review_handoff` still names the owner who submitted the
 candidate, and `previous_owners` includes them. For this reason a new development

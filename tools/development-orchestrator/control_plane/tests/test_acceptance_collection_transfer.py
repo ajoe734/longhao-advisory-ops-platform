@@ -542,6 +542,17 @@ class OtherCommandTests(AcceptanceCollectionBoard):
             **decision, "ACCEPTANCE_REVIEW_REQUEST_ID": "other"}), "request changed")
         self.assertEqual(self.task()["acceptance_review_request"], request)
 
+    def test_later_pull_request_observations_keep_the_pending_request(self):
+        self.blocked_with_request()
+        for status in ("blocked", "acceptance"):
+            self.edit(status=status)
+            before = self.task()
+            for observed in ({"CANDIDATE_HEAD_SHA": self.merge}, {"CANDIDATE_CI_STATUS": "closed"},
+                             {"CANDIDATE_CI_STATUS": "failure", "CANDIDATE_HEAD_SHA": self.candidate}):
+                with self.subTest(status=status, observed=observed):
+                    self.assertTrue(self.command("reconcile-candidate", [TASK], **observed).ok)
+                    self.assertEqual(self.task(), before)
+
     def test_a_finished_helper_does_not_release_a_pending_request(self):
         self.blocked_with_request()
         parent = self.task()
