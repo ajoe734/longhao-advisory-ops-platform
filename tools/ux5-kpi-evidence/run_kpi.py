@@ -18,19 +18,19 @@ GROUP = "S01／online@offer-2026.11／1／2026-12／初次接觸／合成來源�
 PLAN = {
     "E01": ["成熟有效樣本未達規則門檻 3 筆。", "觀測 6 · 待結果 6", "不可計算"],
     "N01-1": [GROUP, "觀測 6 · 待結果 0", "成熟有效候選 6", "清除群組篩選"],
+    "N01-2": ["已認列收入", "實收", "已退款", "共用研究", "履約", "服務貢獻", "客戶授權實績", "獨立預測"],
     "N01-3": ["共 6 筆授權紀錄", "M10 source_generation", "M10 source_assignment"],
     "N01-4": ["改善提案", "已確認改善工作"],
     "conflict": ["版本或來源不一致，請重新套用查詢。"],
     "unknown": ["結果未知", "以原提案查回並續辦"],
     "recover": ["已確認改善工作"],
-    "N01-2": ["已認列收入", "實收", "已退款", "共用研究", "履約", "服務貢獻", "客戶授權實績", "獨立預測"],
     "E02": ["每戶服務成本", "不可計算", "尚缺完整成本清冊及可核對的同期有效服務戶。"],
     "dispatch": ["派補資料來源", "資料責任人 UUID"],
-    "replenished": ["客戶授權實績", "獨立預測", "服務貢獻"],
     "control": ["合成對帳情境 · 固定測試資料 · 公司制度待核定", "124.175 元", "已認列收入", "已退款"],
     "cost-drill": ["共 1 筆授權紀錄", "248.35 / 2", "MOCK"],
     "restricted": ["每戶服務成本", "124.175 元"],
     "denied": ["目前身分無權查看此資料。", "重試"],
+    "replenished": ["客戶授權實績", "獨立預測", "服務貢獻"],
     "N01-5": ["比較觀察期結果", "留存", "客訴", "退款", "貢獻"],
 }
 
@@ -156,3 +156,170 @@ def validate_sources(world):
     require(all(v["metric_version"] == EXTENDED for v in ext.values()), "extended version")
     cr = ext["economics"]["customer_results"]
     require(cr["value"] is None and not cr["sources"] and cr["state"] != "complete", "unknown replaced")
+
+
+def validate_row(root, row, trace, world):
+    name = row["id"]
+    if row["result"] == "not_run":
+        return
+    png = root / (name + ".png")
+    require(row["png"] == digest(png) and png.read_bytes()[:24] ==
+            bytes.fromhex("89504e470d0a1a0a0000000d49484452000005a000000384"), "wrong screenshot " + name)
+    require(row["missing"] == [s for s in PLAN[name] if s not in row["text"]], "missing assertions")
+    if row["result"] != "passed":
+        return
+    require(not row["missing"] and row["controls"], name)
+    exchanges = [r for r in trace["http"] if r["step"] == name]
+    phase = trace["phase"]
+    data = world[phase]
+
+    def get(actor, path="metrics", status=200, mock=False, **params):
+        query = dict(period_start="2026-12-10", period_end="2026-12-11", mode="module_data")
+        if mock:
+            query.update(period_start="2026-12-01", period_end="2027-01-01", mode="mock_reconciliation")
+        if path != "metrics":
+            query["as_of"] = CLOCKS[phase]
+        hits = [r for r in exchanges if r["method"] == "GET" and r["path"] == "/api/v1/analytics/" + path
+                and r["actor"] == actor and r["status"] == status and r["query"] == {**query, **params}]
+        require(hits and hits[-1]["correlation"], "missing browser GET " + name)
+        return hits[-1]["response"]
+
+    sales, finance = "sales-supervisor", "finance-operator"
+    if name in ("E01", "N01-1", "N01-3"):
+        require(get(sales) == data["summary"], "different snapshot")
+        for field, value in zip(("source", "offer", "rule"), GROUP.split("／")[:3]):
+            require(any(k == field and v == value for k, _, v, _ in row["controls"]), field)
+        if name == "N01-3":
+            page = get(sales, "metrics/rule_conversion_rate/records", group=GROUP, offset="0")
+            require(page == data["records"], "wrong drill")
+            for record in page["records"]:
+                require(all(s["id"] in row["text"] and s["version"] in row["text"]
+                            for s in record["sources"]), "invisible source")
+    elif name == "E02":
+        money = get(finance, "service-economics")
+        require(money == data["economics"] and money["contribution"] is None, name)
+    elif name == "control":
+        money = get(finance, "service-economics", mock=True)
+        require(money["total_cost"] == "800.01" and money["contribution"] == "4999.99"
+                and money["consolidated"]["recognized"] == "5800" and money["consolidated"]["collected"] == "10200"
+                and money["consolidated"]["refunded"] == "300" and len(money["allocations"]) == 5
+                and all(r["source"]["module"] == "MOCK" for r in money["entries"] + money["allocations"]), name)
+    elif name == "cost-drill":
+        page = get(finance, "metrics/service_cost_per_customer/records", mock=True, group="online_model", offset="0")
+        detail, = page["records"]
+        require(detail["numerator"] == "248.35" and detail["denominator"] == "2"
+                and [s["id"] for s in detail["sources"]] == ["model-1", "model-2", "shared-study-1",
+                    "ai-invoice-1", "data-license-1", "platform-invoice-1"]
+                and all(s["module"] == "MOCK" and s["id"] in row["text"] for s in detail["sources"]), name)
+    elif name == "restricted":
+        body = get("service-agent", mock=True)
+        require(not body["can_view_economics"] and not any(m["can_drill"] for m in body["metrics"]
+                if m["id"] == "service_cost_per_customer") and "shared-study-1" not in row["text"], name)
+    elif name == "denied":
+        require(get("sales", status=403)["code"] == "ANALYTICS_ACCESS_DENIED" and
+                all(r["status"] == 403 for r in exchanges), name)
+    else:
+        # This exact host has no published write adapters, work reader or official cost provider.
+        # Accepting any claimed successful write on it would validate another product.
+        raise ValueError("unsupported successful claim on pinned host: " + name)
+    require(row["before"] == row["after"] and all(r["method"] == "GET" for r in exchanges), "side effect")
+
+
+def verify(root, expected, fingerprint):
+    receipt = root / "receipt.json"
+    require(digest(receipt) == fingerprint, "console digest")
+    manifest = read(receipt)
+    originals(root, manifest["files"])
+    require(manifest["binding"] == expected, "wrong candidate or run")
+    world = read(root / "world.json")
+    require(world["binding"] == expected, "world binding")
+    validate_sources(world)
+    rows = []
+    for phase, clock in CLOCKS.items():
+        trace = read(root / (phase + ".json"))
+        edge = expected["channel"] == "msedge"
+        browser = trace["browser"]
+        require(trace["binding"] == expected and trace["clock"] == clock and trace["phase"] == phase
+                and trace["platform"] == ("win32" if edge else "linux") and trace["headed"] is edge
+                and browser["viewport"] == [1440, 900] and browser["locale"] == "zh-TW"
+                and browser["zone"] == "Asia/Taipei" and not trace["errors"]
+                and any(b["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
+                        and re.fullmatch(r"\d+(\.\d+){3}", b["version"]) for b in browser["brands"]), phase)
+        for row in trace["rows"]:
+            validate_row(root, row, trace, world)
+            rows.append(row)
+    inventory(rows, expected)
+    require(rows == manifest["rows"], "summary mismatch")
+    require(all(r["result"] == "passed" for r in rows), "incomplete UC-21-H")
+
+
+def collect(root, expected, offline):
+    import time_machine
+    with time_machine.travel("2026-12-10T04:00:00Z") as tm:
+        ctx = seed()
+        world = dict(binding=expected, outcomes=ctx["outcomes"])
+        server = None
+        try:
+            if not offline:
+                import uvicorn
+                sock = socket.socket()
+                sock.bind(("127.0.0.1", 0))
+                origin = "http://127.0.0.1:" + str(sock.getsockname()[1])
+                server = uvicorn.Server(uvicorn.Config(ctx["app"], log_level="warning", access_log=False))
+                thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+                thread.start()
+            for phase, clock in CLOCKS.items():
+                tm.move_to(clock, tick=False)
+                world[phase] = sources(ctx, phase)
+                if offline:
+                    continue
+                save(root / "world.json", world)
+                spec = dict(binding=expected, phase=phase, clock=clock, origin=origin, folder=str(root), plan=PLAN)
+                result = subprocess.run(["node", HERE / "kpi.mjs"], input=json.dumps(spec).encode(), timeout=360)
+                print(phase, "browser exit", result.returncode, flush=True)
+                require(result.returncode == 0, "browser failure")
+            validate_sources(world)
+            print("S01 synthetic source controls passed")
+        finally:
+            if server:
+                server.should_exit = True
+                thread.join(15)
+                sock.close()
+
+
+def main():
+    mode, *args = sys.argv[1:]
+    root = Path("evidence").resolve()
+    if mode == "--verify":
+        return verify(root, binding(*args[:3]), args[3])
+    offline = mode == "--sources"
+    require(offline or mode == "--collect", "unknown mode")
+    expected = None if offline else binding(*args)
+    if not offline:
+        require(os.getenv("GITHUB_ACTIONS") == "true", "hosted only")
+        for directory, sha in ((HERE, expected["tool"]), (Path.cwd(), PRODUCT)):
+            require(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory).decode().strip() == sha,
+                    "checkout mismatch")
+        root.mkdir()
+    sys.path[:0] = [str(Path.cwd()), str(Path("apps/api/src").resolve()), str(Path("tests/e2e/ux5_uat").resolve())]
+    from run import environment
+    env = environment()
+    os.environ.clear()
+    os.environ.update(env, LONGHAO_ADMIN_ROOT=str(Path("apps/admin/dist").resolve()))
+    try:
+        collect(root, expected, offline)
+    finally:
+        if not offline:
+            rows = []
+            for phase in CLOCKS:
+                path = root / (phase + ".json")
+                if path.exists():
+                    rows.extend(read(path)["rows"])
+            for row in rows:
+                print(row["id"], row["result"], row.get("reason", ""))
+            save(root / "receipt.json", dict(binding=expected, files=files(root), rows=rows))
+            print("Receipt SHA256", digest(root / "receipt.json"), flush=True)
+
+
+if __name__ == "__main__":
+    main()
