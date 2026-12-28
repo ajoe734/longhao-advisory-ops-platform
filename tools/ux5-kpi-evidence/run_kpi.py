@@ -25,7 +25,7 @@ PLAN = {
     "unknown": ["結果未知", "以原提案查回並續辦"],
     "recover": ["已確認改善工作"],
     "E02": ["每戶服務成本", "不可計算", "尚缺完整成本清冊及可核對的同期有效服務戶。"],
-    "dispatch": ["派補資料來源", "資料責任人 UUID"],
+    "dispatch": ["派補資料來源", "資料責任人 UUID", "已建立補件工作"],
     "control": ["合成對帳情境 · 固定測試資料 · 公司制度待核定", "124.175 元", "已認列收入", "已退款"],
     "cost-drill": ["共 1 筆授權紀錄", "248.35 / 2", "MOCK"],
     "restricted": ["每戶服務成本", "124.175 元"],
@@ -158,6 +158,30 @@ def validate_sources(world):
     require(cr["value"] is None and not cr["sources"] and cr["state"] != "complete", "unknown replaced")
 
 
+def write_evidence(name, row, exchanges, trace):
+    dispatch = name == "dispatch"
+    endpoint = "/api/v1/analytics/" + ("data-gaps/dispatch" if dispatch else "improvements/submit")
+    request, = [r for r in exchanges if r["path"] == endpoint and r["method"] == "POST"]
+    payload = json.loads(request["body"])
+    require(request["key"] and request["key"] == payload["idempotency_key"]
+            and request["match"] == f'"{payload["expected_version"]}"'
+            and request["actor"] == ("finance-operator" if dispatch else "sales-supervisor"), name)
+    if name == "conflict":
+        require(request["status"] in (409, 412) and row["before"] == row["after"], "stale write")
+        return
+    result = request["response"]
+    require(request["status"] == 200 and result["state"] == "confirmed" and result["work_id"], name)
+    if name == "recover":
+        first, = [r for r in trace["http"] if r.get("lost")]
+        require(all(first[k] == request[k] for k in ("path", "actor", "body", "key", "match", "response"))
+                and row["before"] == row["after"], "replay differs")
+    else:
+        require(set(row["after"]["outbox"]) > set(row["before"]["outbox"]), "no observed side effect")
+    require(request.get("lost", False) == (name == "unknown"), "unexpected response loss")
+    if name != "unknown":
+        require(result["work_id"] in row["text"], "missing work receipt")
+
+
 def validate_row(root, row, trace, world):
     name = row["id"]
     if row["result"] == "not_run":
@@ -218,10 +242,23 @@ def validate_row(root, row, trace, world):
     elif name == "denied":
         require(get("sales", status=403)["code"] == "ANALYTICS_ACCESS_DENIED" and
                 all(r["status"] == 403 for r in exchanges), name)
+    elif name in ("N01-4", "dispatch", "conflict", "unknown", "recover"):
+        return write_evidence(name, row, exchanges, trace)
+    elif name in ("N01-2", "replenished"):
+        money = get(finance, "service-economics")
+        require(money == data["economics"] and money["state"] == "complete" and money["entries"]
+                and money["allocations"] and money["customer_results"]["value"] is None
+                and all(r["source"]["module"] == "M14" for r in money["entries"]), name)
+    elif name == "N01-5":
+        comparison, = [r for r in exchanges if r["path"] == "/api/v1/analytics/improvements/compare"]
+        result = comparison["response"]
+        require(comparison["status"] == 200 and result["comparable"] and result["state"] == "comparable"
+                and result["work_id"] == json.loads(comparison["body"])["work_id"]
+                and result["baseline_value"] == "0" and result["followup_value"] is not None
+                and world["after"]["economics"]["contribution"] is not None, name)
+        return
     else:
-        # This exact host has no published write adapters, work reader or official cost provider.
-        # Accepting any claimed successful write on it would validate another product.
-        raise ValueError("unsupported successful claim on pinned host: " + name)
+        raise ValueError(name)
     require(row["before"] == row["after"] and all(r["method"] == "GET" for r in exchanges), "side effect")
 
 
@@ -250,7 +287,15 @@ def verify(root, expected, fingerprint):
             rows.append(row)
     inventory(rows, expected)
     require(rows == manifest["rows"], "summary mismatch")
-    require(all(r["result"] == "passed" for r in rows), "incomplete UC-21-H")
+    print("Verified original files and inventory", expected["channel"])
+    return world, all(r["result"] == "passed" for r in rows)
+
+
+def pair(left, right):
+    a, b = left["binding"], right["binding"]
+    require(a["channel"] == "chrome" and b == dict(a, channel="msedge"), "cross-run pair")
+    require(not set(left["outcomes"]).intersection(right["outcomes"]), "reused world")
+    require(sorted(left["outcomes"].values()) == sorted(right["outcomes"].values()), "different populations")
 
 
 def collect(root, expected, offline):
@@ -291,7 +336,14 @@ def main():
     mode, *args = sys.argv[1:]
     root = Path("evidence").resolve()
     if mode == "--verify":
-        return verify(root, binding(*args[:3]), args[3])
+        _, complete = verify(root, binding(*args[:3]), args[3])
+        return require(complete, "incomplete UC-21-H")
+    if mode == "--pair":
+        run, tool, chrome, first, edge, second = args
+        left, a = verify(Path(chrome), binding("chrome", run, tool), first)
+        right, b = verify(Path(edge), binding("msedge", run, tool), second)
+        pair(left, right)
+        return require(a and b, "incomplete UC-21-H")
     offline = mode == "--sources"
     require(offline or mode == "--collect", "unknown mode")
     expected = None if offline else binding(*args)

@@ -1,0 +1,37 @@
+# UX5-KPI-DEV-28 · S21.4 收證與母卡接回
+
+產品與基準固定 `04403c090d633c0a865cdd1f23fa7d3928461351`。工具版本取 PR head 完整 SHA，見 workflow 摘要及 receipt.json。接回 [UX5-KPI W01–W06](../../project/ux-v5-workpackets/UX5-KPI.md) §4–5。只新增本目錄五檔與 [同庫工作流程](../../.github/workflows/ux5-kpi-evidence.yml)。沒有產品、共享 runner、契約或 migration 變更。移除工具即可回退。原卡候選不動。
+
+## 差異及接回位置
+
+[UC-21-H](../../docs/ux-v5/text/UC_21.txt) 第 334–377 行。UX4 的 qa/test_ux_v4_analytics.py 與 tests/e2e/ux5_uat/receipt.py 的 analytics_steps、analytics_evidence 保留。後者只驗十項唯讀觀察（缺口摘要及經濟、合成摘要及經濟、成本明細、受限摘要、兩個明細拒絕、銷售畫面及 API 拒絕），並要求零寫入。下表「已符合」限所列能力。瀏覽器實測結果以本 PR 同輪兩份原件為準，未產出前均未測。
+
+|項目／狀態|UX4 與固定版差異|實測與受限範圍|
+|---|---|---|
+|N01-1 資料可比|需修改，既有只看合成成本|AnalyticsCohortFilter 選 S01、online@offer-2026.11、規則 1、12/10。離線核六筆有效指派，含退款、拒絕、無法聯絡、申辦失敗、未聯絡、已聯絡。原價續約及流失不在這批，SUBSCRIPTION 仍須另驗|
+|N01-2 收入與品質|需修改，合成對帳已符合|control 獨立核實收 10200、認列 5800、退款 300、五類成本 800.01、貢獻 4999.99。正式同期清冊缺，不能據此認定正式淨貢獻。客戶實績未知，擴充政策另讀|
+|N01-3 來源|已符合成本合成下鑽，案件需修改|cost-drill 六個 MOCK 來源與 N01-3 六個 M10 案件分開。核批次、指派 ID、版本、分母及畫面來源。結果上下文仍待擴充契約|
+|N01-4 建立|缺正式承接|FunnelScreen 只傳 fetcher。AnalyticsImprovementHandoff 可開草稿，無 port 時不可核對及送出。未成立就無合法競爭版本或原鍵，conflict、unknown、recover 留 not_run|
+|N01-5 期後比較|缺正式回讀|12/28 另查原母體，檢查比較入口。沒有 work_id 即無改善前後留存、客訴、退款及貢獻結論。退款前後快照不計改善成果|
+|E01 未成熟／不足|需修改|早期門檻 3、六筆待結果、無排名，成熟再選原群組。離線分母六、退款後分子零。無獨立排名按鈕可測停用|
+|E02 成本或實績不足|已符合缺口提示，缺派補與恢復|AnalyticsDataGaps 未接 dataGapPort。dispatch 檢查責任人與派補，replenished 再查已接通資料。沒有來源不得回填|
+|權限受限及共用恢復|已符合唯讀隔離，寫入未測|service-agent 無成本下鑽，sales 403、重試及無明細。未接通時不得宣稱寫入權限、版本或未知結果恢復通過|
+
+## 重跑及證據
+
+在產品根使用 Python 3.12、requirements-dev.txt、可編輯安裝 apps/api、time-machine==2.19.0 及 Node 22。授權 hosted 環境才可啟動服務。VM 只跑以下無監聽檢查。
+
+```sh
+(cd tools/ux5-kpi-evidence && python3 -B -m unittest test_receipt && node --test test_kpi.mjs)
+python3 -B tools/ux5-kpi-evidence/run_kpi.py --sources
+```
+
+本機以上依序 5、2 項通過及 S01 synthetic source controls passed，退出 0。來源使用 DEV-25 的 _build_s01_six_outcome_cohort，拒絕替換宿主 constructor。固定建置起點 12/10 04:00 UTC，建置期間保留事件先後（全凍結導致 M10 422 evidence_insufficient）。三次查詢各凍在 CLOCKS 所示時間。正式 create_app、TestClient、記憶體合成來源。DEV-24 成本 port 保持宿主原狀。DEV-26/27 的 _extended_service 只做擴充政策與沖回前後對照，未套 remaining-contracts.patch。v4_published 為 ux4-kpi-v2，擴充版本見 EXTENDED。沒有正式外部供應端或 PG 驗證。
+
+同庫 PR 觸發 Chrome 與 Windows headed Edge 各自獨立世界。下載同輪 kpi-chrome-* 及 kpi-msedge-*，各保留 console.txt、product/evidence 下 world.json、early/mature/after.json、原始 PNG 與 receipt.json。用 Actions 日誌的 Receipt SHA256 各自作外部錨點。逐列看 result、reason、missing、controls、text、before/after 及 http 的身分、路徑、查詢、版本、鍵、本文與回應，不存授權標頭。failed 或 not_run 皆退出非零，即使原件完整。配對驗證命令如下。
+
+```sh
+python3 -B tools/ux5-kpi-evidence/run_kpi.py --pair "$RUN_ID-$ATTEMPT" "$TOOL_SHA" chrome/product/evidence "$CHROME_DIGEST" edge/product/evidence "$EDGE_DIGEST"
+```
+
+請 Claude 同 SHA 首輪逐圖核對遮擋、可讀性、欄位、按鈕及原件，集中列全缺陷。保留 UX5-FOUNDATION、ATTRIBUTION、SERVICE、LEDGER、BONUS 及母卡其他相依。正式來源、派補、改善、讀回交既有責任卡。qa/test_ux_v5_analytics.py 或 apps/admin/tests/ 的正式測試位置仍由原責任人完成。兩項 required_acceptance 保留，合併、完整 CI、獨審及治理核定前不登錄。權限矩陣、緊急處置、服務水準、備援目標、通報及保存政策仍缺具名核定。

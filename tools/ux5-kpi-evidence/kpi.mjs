@@ -52,7 +52,7 @@ async function main() {
     const world = await read("/internal/platform/world", admin);
     const outbox = await read("/internal/platform/outbox", admin);
     return {tenant:world.tenant_id, events:world.relayed_events, assets:world.assets.length,
-      pending:world.pending_retries.length, outbox:outbox.items.map(item => item.id)};
+      pending:world.pending_retries.length, outbox:outbox.items.map(item => item.event_id)};
   }
   const browser = await load("playwright").chromium.launch({channel:binding.channel,headless:!edge,
     args:["--no-proxy-server"]});

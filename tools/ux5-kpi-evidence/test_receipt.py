@@ -53,3 +53,26 @@ class Receipt(unittest.TestCase):
         file.unlink()
         with self.assertRaises(ValueError):
             k.originals(self.root, manifest)
+
+    def test_pair(self):
+        a = dict(binding=self.binding, outcomes={"a": "declined"})
+        b = dict(binding=dict(self.binding, channel="msedge"), outcomes={"b": "declined"})
+        k.pair(a, b)
+        for other in (a, dict(b, outcomes=a["outcomes"]), dict(b, binding=dict(b["binding"], round="123-2"))):
+            with self.assertRaises(ValueError):
+                k.pair(a, other)
+
+    def test_replay(self):
+        original = dict(path="/api/v1/analytics/improvements/submit", actor="sales-supervisor",
+                        body='{"expected_version":1,"idempotency_key":"test-key-01"}',
+                        match='"1"', key="test-key-01", lost=True, method="POST", status=200,
+                        response=dict(state="confirmed", work_id="test-work"))
+        trace = dict(http=[original])
+        row = dict(text="已確認改善工作 test-work", before={"count":1}, after={"count":1})
+        replay = dict(original, lost=False)
+        k.write_evidence("recover", row, [replay], trace)
+        for key in ("body", "key", "match", "actor"):
+            with self.assertRaises(ValueError):
+                k.write_evidence("recover", row, [dict(replay, **{key:"changed"})], trace)
+        with self.assertRaises(ValueError):
+            k.write_evidence("recover", dict(row, after={"count":2}), [replay], trace)
