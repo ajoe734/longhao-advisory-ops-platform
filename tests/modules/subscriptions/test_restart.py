@@ -131,3 +131,37 @@ def test_running_decision_reader_checks_current_model_binding(checkpoint, harnes
     harness.service("M03", "matching_inputs").set_catalog(None, None)
     assert not worker.guard_renewal(contract, contract.service_selections)
     assert not worker.guard_terms(application, contract.package_version_id, "service_activation")
+
+
+def test_activation_recovery_requires_operator_even_on_replay(checkpoint, harness):
+    app, _, right = _unknown_activation(harness)
+    tenant = harness.world.tenant_id
+    live = harness.service("M02", "subscriptions")
+    scope = tenant, app, (right,)
+    actor = harness.actor_id("contract-operator")
+    operator = ActorContext(tenant, actor, frozenset({"contract_operator"}))
+    command = dict(reason="provider_confirmed_not_executed", key="operator-recovery", correlation="synthetic")
+    live.legendflow.not_executed[scope] = "synthetic-not-executed"
+
+    def assert_denied(service):
+        for context in (
+            ActorContext(tenant, actor, frozenset({"company_acceptor"})),
+            ActorContext(tenant, actor, operator.roles, principal_type="service"),
+            ActorContext(tenant, actor, operator.roles, principal_type="customer"),
+            ActorContext(tenant, actor, operator.roles, principal_type="integration"),
+        ):
+            with pytest.raises(PlatformError) as denied:
+                service.retry_activation(context, app, **command)
+            assert (denied.value.status, denied.value.code) == (403, "subscription_access_denied")
+
+    def audits():
+        return [row for row in harness.m02_state().audit_events if row.action == "m02.retry_activation_sync"]
+
+    assert_denied(live)
+    assert not audits() and not live.sync_retries
+    assert live.legendflow.not_executed[scope] == "synthetic-not-executed"
+    assert not live.retry_activation(operator, app, **command)
+    restored = Subscriptions(harness.world, live.runtime, live.legendflow, checkpoint_path=checkpoint)
+    assert_denied(restored)
+    assert restored.retry_activation(operator, app, **command)
+    assert len(audits()) == 1

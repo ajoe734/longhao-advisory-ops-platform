@@ -37,7 +37,7 @@ from psycopg.errors import (
 )
 import pytest
 
-from modules.contracts_entitlements.domain import wire_time
+from modules.contracts_entitlements.domain import ActorContext, wire_time
 from modules.matching.domain import Listing, Offer
 from modules.matching.rules import Candidate, Decision
 from modules.matching.service import Handoff, Run
@@ -1691,7 +1691,7 @@ class _LiveSync(Subscriptions):
         self.audits.append((result, reason))
 
     def retry(self, key: str) -> bool:
-        context = SimpleNamespace(tenant_id=self.key[0], actor_id=ACTOR)
+        context = ActorContext(self.key[0], ACTOR, frozenset({"contract_operator"}))
         return self.retry_activation(context, self.key[1], reason="provider_confirmed_not_executed", key=key, correlation="c")
 
 

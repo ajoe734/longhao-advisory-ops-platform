@@ -12,6 +12,7 @@ from threading import RLock
 from typing import Protocol
 
 from longhao_platform.types import PlatformError, utc_now
+from modules.contracts_entitlements.domain import ActorContext as ContractActor
 from modules.contracts_entitlements.domain import Contract, ContractService, canonical_hash, wire_time
 from modules.customer_identity_application.domain import ActorContext
 from modules.matching.domain import Inputs
@@ -922,9 +923,11 @@ class Subscriptions:
         if match_inputs and record.handoff_id:
             match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])
 
-    def retry_activation(self, context, application_id: str, *, reason: str, key: str, correlation: str,
+    def retry_activation(self, context: ContractActor, application_id: str, *, reason: str, key: str, correlation: str,
                          event_ref: str | None = None) -> bool:
         """Resend the original activation once the provider confirms it never ran and the service is still valid."""
+        if context.principal_type != "staff" or "contract_operator" not in context.roles:
+            raise PlatformError(403, "subscription_access_denied", "此身分無權恢復網站開通。")
         tenant = context.tenant_id
         request_key = (tenant, context.actor_id, key)
         with self._lock, self._transaction():
