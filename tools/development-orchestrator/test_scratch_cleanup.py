@@ -84,6 +84,7 @@ class ScratchCase(unittest.TestCase):
         open_documents=(),
         apply=True,
         expect_errors: bool = False,
+        proc_entry_provider=None,
         **settings,
     ):
         self.offset = hours * 3600.0
@@ -97,12 +98,68 @@ class ScratchCase(unittest.TestCase):
             apply=apply,
             proc=self.proc,
             report_dir=self.report_dir,
+            _proc_entry_provider=proc_entry_provider,
         )
         report = sweep.run()
         self._last_sweep = sweep
         if not expect_errors:
             self.assertEqual(report["errors"], [])
         return report
+
+    def spawn_idle_control_child(self) -> subprocess.Popen:
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            cwd=str(self.repo.parent),
+            stdin=subprocess.PIPE,
+        )
+
+        def _cleanup_child() -> None:
+            if child.stdin is not None and not child.stdin.closed:
+                child.stdin.close()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=10)
+
+        self.addCleanup(_cleanup_child)
+        return child
+
+    @staticmethod
+    def controlled_real_proc_provider(pids_fn):
+        def _provider(proc_root: Path) -> list[Path]:
+            return [proc_root / str(pid) for pid in pids_fn()]
+
+        return _provider
+
+    def run_cli_in_controlled_proc(
+        self,
+        argv: list[str],
+        *,
+        proc_entry_provider,
+    ) -> tuple[int, str, str]:
+        spec = importlib.util.spec_from_file_location("scratch_cleanup_cli_controlled", scratch.LAUNCHER)
+        assert spec is not None and spec.loader is not None
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        real_sweep = scratch.Sweep
+
+        class _ControlledSweep(real_sweep):
+            def __init__(self, *args, **kwargs):
+                kwargs.setdefault("_proc_entry_provider", proc_entry_provider)
+                super().__init__(*args, **kwargs)
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(cli.os, "nice", return_value=0),
+            mock.patch.object(cli, "Sweep", _ControlledSweep),
+            redirect_stdout(stdout_buf),
+            redirect_stderr(stderr_buf),
+        ):
+            exit_code = cli.main()
+        return exit_code, stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
 class SweepTests(ScratchCase):
@@ -165,11 +222,21 @@ class SweepTests(ScratchCase):
 
     def test_real_process_table_is_understood(self) -> None:
         path = self.entry("live")
+        control = self.spawn_idle_control_child()
         child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=path, stdin=subprocess.PIPE)
-        self.addCleanup(child.wait)
-        self.addCleanup(child.stdin.close)
+        self.addCleanup(lambda: (child.stdin.close() if child.stdin and not child.stdin.closed else None, child.wait(timeout=10)))
         self.proc = Path("/proc")
-        self.assertEqual(self.sweep(hours=999)["kept"], {"in_use": 1})
+        provider = self.controlled_real_proc_provider(lambda: [control.pid, child.pid])
+        self.assertEqual(self.sweep(hours=999, proc_entry_provider=provider)["kept"], {"in_use": 1})
+        self.assertFalse(self._last_sweep._busy_unreadable)
+        self.assertTrue(path.exists())
+        assert child.stdin is not None
+        child.stdin.close()
+        self.assertEqual(child.wait(timeout=10), 0)
+        after = self.sweep(hours=999, proc_entry_provider=provider)
+        self.assertEqual(after["removed"], 1)
+        self.assertFalse(self._last_sweep._busy_unreadable)
+        self.assertFalse(path.exists())
 
     def test_registered_worktree_is_kept_however_old(self) -> None:
         nested = self.root / "holder" / "tree"
@@ -532,6 +599,45 @@ class SweepTests(ScratchCase):
             idle_hours=0,
             protected_idle_hours=0,
         )
+        control = self.spawn_idle_control_child()
+        cli_argv = [
+            str(scratch.LAUNCHER),
+            "--settings", json.dumps(settings),
+            "--repo-root", str(self.repo),
+            "--state-file", str(self.repo / ".orchestrator/state.json"),
+            "--status-file", str(self.repo / "ai-status.json"),
+            "--report-dir", str(cli_report_dir),
+            "--apply",
+        ]
+        rc_ctrl, _stdout_ctrl, stderr_ctrl = self.run_cli_in_controlled_proc(
+            cli_argv,
+            proc_entry_provider=self.controlled_real_proc_provider(lambda: [control.pid]),
+        )
+        self.assertEqual(rc_ctrl, 0, stderr_ctrl)
+        cli_report = json.loads((cli_report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(cli_report["kept"].get("open_task"), 1)
+        self.assertEqual(cli_report["removed"], 1)
+        self.assertTrue(cli_open.exists())
+        self.assertFalse(cli_closed.exists())
+        scratch.Sweep._remove(cli_open)
+
+        # Unmodified CLI subprocess against real host /proc
+        cli_sub_open = self.entry("cli-sub-open-ref")
+        cli_sub_closed = self.entry("cli-sub-closed-ref")
+        (self.repo / "ai-status.json").write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "OPEN-CLI-SUB", "status": "in_progress", "next": f"keep {cli_sub_open}"},
+                        {"id": "DONE-CLI-SUB", "status": "done", "next": f"old {cli_sub_closed}"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cli_sub_report_dir = self.repo / ".orchestrator/scratch-cleanup-sub"
+        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
         result = subprocess.run(
             [
                 sys.executable,
@@ -540,7 +646,7 @@ class SweepTests(ScratchCase):
                 "--repo-root", str(self.repo),
                 "--state-file", str(self.repo / ".orchestrator/state.json"),
                 "--status-file", str(self.repo / "ai-status.json"),
-                "--report-dir", str(cli_report_dir),
+                "--report-dir", str(cli_sub_report_dir),
                 "--apply",
             ],
             capture_output=True,
@@ -549,11 +655,17 @@ class SweepTests(ScratchCase):
             timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        cli_report = json.loads((cli_report_dir / "last-report.json").read_text(encoding="utf-8"))
-        self.assertEqual(cli_report["kept"].get("open_task"), 1)
-        self.assertEqual(cli_report["removed"], 1)
-        self.assertTrue(cli_open.exists())
-        self.assertFalse(cli_closed.exists())
+        sub_report = json.loads((cli_sub_report_dir / "last-report.json").read_text(encoding="utf-8"))
+        if host_unreadable:
+            self.assertEqual(sub_report["removed"], 0)
+            self.assertEqual(sub_report["kept"], {"in_use": 2})
+            self.assertTrue(cli_sub_open.exists())
+            self.assertTrue(cli_sub_closed.exists())
+        else:
+            self.assertEqual(sub_report["kept"].get("open_task"), 1)
+            self.assertEqual(sub_report["removed"], 1)
+            self.assertTrue(cli_sub_open.exists())
+            self.assertFalse(cli_sub_closed.exists())
 
     def test_expired_unsaved_git_is_archived_verified_and_restorable(self) -> None:
         (self.repo / "tracked.txt").write_text("line1\nline2\n", encoding="utf-8")
@@ -1080,6 +1192,37 @@ class SupervisorTests(ScratchCase):
     def test_child_process_sweeps_and_the_next_tick_collects_its_report(self) -> None:
         old = self.entry("round-1")
         self.config["supervisor"]["scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
+        control = self.spawn_idle_control_child()
+
+        # Phase A: controllable real /proc executes the exact argv built by _start_sweep.
+        captured_cmds: list[list[str]] = []
+
+        def capture_launch(cmd, *args, **kwargs):
+            captured_cmds.append(list(cmd))
+            return SimpleNamespace(pid=12345)
+
+        state: dict = {}
+        with mock.patch.object(scratch.subprocess, "Popen", side_effect=capture_launch):
+            scratch.maintain_scratch_cleanup(self.config, state)
+        self.assertEqual(len(captured_cmds), 1)
+        report_dir = self.repo / ".orchestrator/scratch-cleanup"
+        rc_a, _stdout_a, stderr_a = self.run_cli_in_controlled_proc(
+            captured_cmds[0][1:],
+            proc_entry_provider=self.controlled_real_proc_provider(lambda: [control.pid]),
+        )
+        self.assertEqual(rc_a, 0, stderr_a)
+        self.assertFalse(old.exists())
+        self.assertTrue(scratch.maintain_scratch_cleanup(self.config, state))
+        self.assertEqual(state["disk_guard"]["scratch_cleanup"]["last_report"]["removed"], 1)
+        self.assertFalse(scratch.maintain_scratch_cleanup(self.config, state))
+        self.assertIn("scratch_cleanup", (self.repo / "ai-activity-log.jsonl").read_text())
+        self.assertIn("round-1", next(report_dir.glob("[0-9]*.jsonl")).read_text())
+
+        # Phase B: real unmodified subprocess.Popen child against real host /proc.
+        old_sub = self.entry("round-1-sub")
+        last_report_path = report_dir / "last-report.json"
+        last_report_path.unlink(missing_ok=True)
+        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
         started: list[subprocess.Popen] = []
         real = subprocess.Popen
 
@@ -1087,17 +1230,19 @@ class SupervisorTests(ScratchCase):
             started.append(real(*args, **kwargs))
             return started[-1]
 
-        state: dict = {}
+        state_sub: dict = {}
         with mock.patch.object(scratch.subprocess, "Popen", side_effect=launch):
-            scratch.maintain_scratch_cleanup(self.config, state)
-        report_dir = self.repo / ".orchestrator/scratch-cleanup"
+            scratch.maintain_scratch_cleanup(self.config, state_sub)
         self.assertEqual(started[0].wait(timeout=60), 0, (report_dir / "stderr.log").read_text())
-        self.assertFalse(old.exists())
-        self.assertTrue(scratch.maintain_scratch_cleanup(self.config, state))
-        self.assertEqual(state["disk_guard"]["scratch_cleanup"]["last_report"]["removed"], 1)
-        self.assertFalse(scratch.maintain_scratch_cleanup(self.config, state))
-        self.assertIn("scratch_cleanup", (self.repo / "ai-activity-log.jsonl").read_text())
-        self.assertIn("round-1", next(report_dir.glob("[0-9]*.jsonl")).read_text())
+        self.assertTrue(scratch.maintain_scratch_cleanup(self.config, state_sub))
+        sub_report = state_sub["disk_guard"]["scratch_cleanup"]["last_report"]
+        if host_unreadable:
+            self.assertTrue(old_sub.exists())
+            self.assertEqual(sub_report["removed"], 0)
+            self.assertEqual(sub_report["kept"], {"in_use": 1})
+        else:
+            self.assertFalse(old_sub.exists())
+            self.assertEqual(sub_report["removed"], 1)
 
     def test_overlapping_sweep_skips_spawn_and_preserves_stderr_log(self) -> None:
         report_dir = self.repo / ".orchestrator/scratch-cleanup"
@@ -1167,9 +1312,20 @@ class SupervisorTests(ScratchCase):
             "--report-dir", str(report_dir),
             "--apply",
         ]
+        control = self.spawn_idle_control_child()
+        provider = self.controlled_real_proc_provider(lambda: [control.pid])
+        real_sweep = scratch.Sweep
+
+        class _ControlledSweep(real_sweep):
+            def __init__(self, *args, **kwargs):
+                kwargs.setdefault("_proc_entry_provider", provider)
+                super().__init__(*args, **kwargs)
+
         with mock.patch.object(sys, "argv", argv), mock.patch.object(
             cli.os, "nice", return_value=0
-        ), mock.patch.object(scratch.Sweep, "inspect", failing_inspect), redirect_stdout(
+        ), mock.patch.object(cli, "Sweep", _ControlledSweep), mock.patch.object(
+            scratch.Sweep, "inspect", failing_inspect
+        ), redirect_stdout(
             io.StringIO()
         ), redirect_stderr(io.StringIO()):
             exit_code = cli.main()
@@ -1361,16 +1517,22 @@ class RunPgDataCleanupTests(ScratchCase):
             [sys.executable, "-c", "import sys; sys.stdin.read()"],
             stdin=subprocess.PIPE,
         )
-        self.addCleanup(child.wait)
-        self.addCleanup(child.stdin.close)
+        self.addCleanup(lambda: (child.stdin.close() if child.stdin and not child.stdin.closed else None, child.wait(timeout=10)))
         pg_c = self._make_pg_dir(run_c / "m05-c" / "data", dead_pid=child.pid)
         orig_proc = self.proc
         self.proc = Path("/proc")
         try:
-            report_c = self.sweep(hours=7, state=state_c, apply=True)
+            report_c = self.sweep(
+                hours=7,
+                state=state_c,
+                apply=True,
+                proc_entry_provider=self.controlled_real_proc_provider(lambda: [child.pid]),
+            )
         finally:
             self.proc = orig_proc
         self.assertEqual(report_c["removed"], 0)
+        self.assertEqual(report_c["kept"], {"unsaved_git": 1})
+        self.assertFalse(self._last_sweep._busy_unreadable)
         self.assertTrue((pg_c / "PG_VERSION").exists())
 
     def test_negative_process_in_use_keeps_pg_dir(self) -> None:
@@ -1601,7 +1763,7 @@ class RunPgDataCleanupTests(ScratchCase):
         )
         self.assertGreater(self._last_sweep.entries[0]["bytes"], 0)
 
-        # CLI dry-run (without --apply)
+        # CLI dry-run (without --apply) in controlled real /proc
         (self.repo / ".orchestrator").mkdir(exist_ok=True)
         (self.repo / ".orchestrator/state.json").write_text(json.dumps(state), encoding="utf-8")
         (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
@@ -1610,6 +1772,32 @@ class RunPgDataCleanupTests(ScratchCase):
             run_dir_idle_hours=0,
             protected_idle_hours=720,
         )
+        control = self.spawn_idle_control_child()
+        cli_argv = [
+            str(scratch.LAUNCHER),
+            "--settings", json.dumps(settings),
+            "--repo-root", str(self.repo),
+            "--state-file", str(self.repo / ".orchestrator/state.json"),
+            "--status-file", str(self.repo / "ai-status.json"),
+        ]
+        rc_ctrl, stdout_ctrl, stderr_ctrl = self.run_cli_in_controlled_proc(
+            cli_argv,
+            proc_entry_provider=self.controlled_real_proc_provider(lambda: [control.pid]),
+        )
+        self.assertEqual(rc_ctrl, 0, stderr_ctrl)
+        lines = [json.loads(line) for line in stdout_ctrl.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        entry_out, report_out = lines
+        self.assertEqual(entry_out["kind"], "pg_data_dir")
+        self.assertEqual(entry_out["name"], pg.relative_to(self.root).as_posix())
+        self.assertGreater(entry_out["bytes"], 0)
+        self.assertFalse(report_out["applied"])
+        self.assertEqual(report_out["removed"], 1)
+        self.assertGreater(report_out["bytes"], 0)
+        self.assertTrue((pg / "PG_VERSION").exists())
+
+        # Unmodified CLI dry-run subprocess against real host /proc
+        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
         cli = subprocess.run(
             [
                 sys.executable,
@@ -1625,15 +1813,16 @@ class RunPgDataCleanupTests(ScratchCase):
             timeout=30,
         )
         self.assertEqual(cli.returncode, 0, cli.stderr)
-        lines = [json.loads(line) for line in cli.stdout.splitlines() if line.strip()]
-        self.assertEqual(len(lines), 2)
-        entry_out, report_out = lines
-        self.assertEqual(entry_out["kind"], "pg_data_dir")
-        self.assertEqual(entry_out["name"], pg.relative_to(self.root).as_posix())
-        self.assertGreater(entry_out["bytes"], 0)
-        self.assertFalse(report_out["applied"])
-        self.assertEqual(report_out["removed"], 1)
-        self.assertGreater(report_out["bytes"], 0)
+        sub_lines = [json.loads(line) for line in cli.stdout.splitlines() if line.strip()]
+        if host_unreadable:
+            self.assertEqual(len(sub_lines), 1)
+            self.assertFalse(sub_lines[0]["applied"])
+            self.assertEqual(sub_lines[0]["removed"], 0)
+            self.assertEqual(sub_lines[0]["kept"], {"in_use": 1})
+        else:
+            self.assertEqual(len(sub_lines), 2)
+            self.assertEqual(sub_lines[0]["kind"], "pg_data_dir")
+            self.assertEqual(sub_lines[1]["removed"], 1)
         self.assertTrue((pg / "PG_VERSION").exists())
 
     def test_pre_delete_recheck_aborts_on_late_changes(self) -> None:
@@ -1688,9 +1877,14 @@ class RunPgDataCleanupTests(ScratchCase):
                 orig_proc = self.proc
                 forked_pid: int | None = None
                 stop_w_fd: int | None = None
+                observed_pids: list[int] = []
+                proc_provider = None
 
                 if scenario == "late_real_non_dumpable_fd":
                     self.proc = Path("/proc")
+                    control = self.spawn_idle_control_child()
+                    observed_pids.append(control.pid)
+                    proc_provider = self.controlled_real_proc_provider(lambda: list(observed_pids))
                 if scenario in ("late_active_run_state_file", "late_corrupt_state_file"):
                     orch_dir.mkdir(exist_ok=True)
                     state_file.write_text(json.dumps(state), encoding="utf-8")
@@ -1838,6 +2032,7 @@ class RunPgDataCleanupTests(ScratchCase):
                             os.close(r_ready)
                             forked_pid = child
                             stop_w_fd = w_stop
+                            observed_pids.append(child)
                             if not msg.endswith(":0"):
                                 raise AssertionError(f"prctl(PR_SET_DUMPABLE, 0) failed: {msg!r}")
                         elif scenario == "late_mmap":
@@ -1869,6 +2064,7 @@ class RunPgDataCleanupTests(ScratchCase):
                             state=state,
                             open_documents=in_memory_open_docs,
                             apply=True,
+                            proc_entry_provider=proc_provider,
                         )
                 finally:
                     self.proc = orig_proc
@@ -1888,6 +2084,12 @@ class RunPgDataCleanupTests(ScratchCase):
                 self.assertEqual(report["bytes"], 0)
                 self.assertEqual(report["errors"], [])
                 self.assertEqual(report["kept"], {"unsaved_git": 1})
+                if scenario == "late_real_non_dumpable_fd":
+                    self.assertIsNotNone(forked_pid)
+                    self.assertTrue(self._last_sweep._busy_unreadable)
+                    self.assertTrue(
+                        any(r["pid"] == str(forked_pid) for r in self._last_sweep.unreadable_procs)
+                    )
                 if scenario == "late_symlink":
                     self.assertTrue(pg.is_symlink())
                     self.assertTrue((backup / "PG_VERSION").exists())
@@ -2084,19 +2286,51 @@ class RunPgDataCleanupTests(ScratchCase):
             scratch.Sweep._remove(self.proc / "7173")
             scratch.Sweep._remove(run3)
 
-        # Real /proc positive test: non-dumpable session daemons do not block valid reclamation.
+        # Real /proc positive test: verified non-dumpable session daemons do not block valid reclamation.
         run_real_proc, state_real_proc = self._make_ended_run("run-pg-real-proc-ok")
         pg_ok = self._make_pg_dir(run_real_proc / "m05-a" / "data", dead_pid=999999)
+        daemon_pids = scratch.Sweep.probe_verified_session_daemon_pids(Path("/proc"))
+        control = self.spawn_idle_control_child()
         orig_proc = self.proc
         self.proc = Path("/proc")
         try:
-            r_ok = self.sweep(hours=7, state=state_real_proc, apply=True)
+            r_ok = self.sweep(
+                hours=7,
+                state=state_real_proc,
+                apply=True,
+                proc_entry_provider=self.controlled_real_proc_provider(
+                    lambda: [control.pid, *daemon_pids]
+                ),
+            )
         finally:
             self.proc = orig_proc
         self.assertEqual(r_ok["removed"], 1)
         self.assertEqual(r_ok["errors"], [])
+        self.assertFalse(self._last_sweep._busy_unreadable)
         self.assertFalse(pg_ok.exists())
         scratch.Sweep._remove(run_real_proc)
+
+        # Unfiltered real host /proc check: fail closed if host has unknown unreadable process.
+        run_host, state_host = self._make_ended_run("run-pg-real-proc-host")
+        pg_host = self._make_pg_dir(run_host / "m05-a" / "data", dead_pid=999999)
+        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
+        self.proc = Path("/proc")
+        try:
+            r_host = self.sweep(hours=7, state=state_host, apply=True)
+        finally:
+            self.proc = orig_proc
+        if host_unreadable:
+            self.assertEqual(r_host["removed"], 0)
+            self.assertEqual(r_host["errors"], [])
+            self.assertEqual(r_host["kept"], {"in_use": 1})
+            self.assertTrue(self._last_sweep._busy_unreadable)
+            self.assertGreaterEqual(len(self._last_sweep.unreadable_procs), 1)
+            self.assertTrue(pg_host.exists())
+        else:
+            self.assertEqual(r_host["removed"], 1)
+            self.assertEqual(r_host["errors"], [])
+            self.assertFalse(pg_host.exists())
+        scratch.Sweep._remove(run_host)
 
     def test_cli_resolves_state_and_status_files_for_live_refresh(self) -> None:
         custom_state = self.repo.parent / "custom-state.json"
@@ -2114,7 +2348,7 @@ class RunPgDataCleanupTests(ScratchCase):
         self.assertEqual(resolved_state, custom_state)
         self.assertEqual(resolved_status, custom_status)
 
-        # End-to-end CLI --apply refreshes state/status files and reclaims valid PG dir.
+        # End-to-end CLI --apply in controlled real /proc refreshes state/status files and reclaims valid PG dir.
         run_dir, state = self._make_ended_run("run-pg-cli-apply")
         pg = self._make_pg_dir(run_dir / "m05-cli" / "data")
         custom_state.write_text(json.dumps(state), encoding="utf-8")
@@ -2124,6 +2358,36 @@ class RunPgDataCleanupTests(ScratchCase):
             run_dir_idle_hours=0,
             protected_idle_hours=720,
         )
+        control = self.spawn_idle_control_child()
+        cli_argv = [
+            str(scratch.LAUNCHER),
+            "--settings", json.dumps(settings),
+            "--repo-root", str(self.repo),
+            "--state-file", str(custom_state),
+            "--status-file", str(custom_status),
+            "--report-dir", str(cli_report_dir),
+            "--apply",
+        ]
+        rc_ctrl, _stdout_ctrl, stderr_ctrl = self.run_cli_in_controlled_proc(
+            cli_argv,
+            proc_entry_provider=self.controlled_real_proc_provider(lambda: [control.pid]),
+        )
+        self.assertEqual(rc_ctrl, 0, stderr_ctrl)
+        report_out = json.loads((cli_report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(report_out["applied"])
+        self.assertEqual(report_out["removed"], 1)
+        self.assertEqual(report_out["errors"], [])
+        self.assertFalse(pg.exists())
+        self.assertTrue((run_dir / "receipt.json").exists())
+        self.assertTrue((run_dir / "patch.diff").exists())
+        scratch.Sweep._remove(run_dir)
+
+        # Unmodified CLI --apply subprocess against real host /proc.
+        run_sub, state_sub = self._make_ended_run("run-pg-cli-apply-sub")
+        pg_sub = self._make_pg_dir(run_sub / "m05-cli-sub" / "data")
+        custom_state.write_text(json.dumps(state_sub), encoding="utf-8")
+        cli_sub_report_dir = self.repo.parent / "cli-report-sub"
+        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
         cli = subprocess.run(
             [
                 sys.executable,
@@ -2132,7 +2396,7 @@ class RunPgDataCleanupTests(ScratchCase):
                 "--repo-root", str(self.repo),
                 "--state-file", str(custom_state),
                 "--status-file", str(custom_status),
-                "--report-dir", str(cli_report_dir),
+                "--report-dir", str(cli_sub_report_dir),
                 "--apply",
             ],
             capture_output=True,
@@ -2141,13 +2405,15 @@ class RunPgDataCleanupTests(ScratchCase):
             timeout=30,
         )
         self.assertEqual(cli.returncode, 0, cli.stderr)
-        report_out = json.loads((cli_report_dir / "last-report.json").read_text(encoding="utf-8"))
-        self.assertTrue(report_out["applied"])
-        self.assertEqual(report_out["removed"], 1)
-        self.assertEqual(report_out["errors"], [])
-        self.assertFalse(pg.exists())
-        self.assertTrue((run_dir / "receipt.json").exists())
-        self.assertTrue((run_dir / "patch.diff").exists())
+        sub_report = json.loads((cli_sub_report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(sub_report["applied"])
+        if host_unreadable:
+            self.assertEqual(sub_report["removed"], 0)
+            self.assertEqual(sub_report["kept"], {"in_use": 1})
+            self.assertTrue(pg_sub.exists())
+        else:
+            self.assertEqual(sub_report["removed"], 1)
+            self.assertFalse(pg_sub.exists())
 
     @staticmethod
     def _find_pg_bin_dir() -> Path | None:
@@ -2518,6 +2784,8 @@ class RunPgDataCleanupTests(ScratchCase):
             stdout=subprocess.PIPE,
             text=True,
         )
+        control = self.spawn_idle_control_child()
+        maps_provider = self.controlled_real_proc_provider(lambda: [control.pid, child.pid])
         orig_proc = self.proc
         try:
             assert child.stdin is not None and child.stdout is not None
@@ -2532,10 +2800,13 @@ class RunPgDataCleanupTests(ScratchCase):
             ]
             self.assertEqual(fd_hits, [])
             self.proc = Path("/proc")
-            report_live = self.sweep(hours=7, state=state_real, apply=True)
+            report_live = self.sweep(
+                hours=7, state=state_real, apply=True, proc_entry_provider=maps_provider
+            )
             self.assertEqual(report_live["removed"], 0)
             self.assertEqual(report_live["errors"], [])
             self.assertEqual(report_live["kept"], {"in_use": 1})
+            self.assertFalse(self._last_sweep._busy_unreadable)
             self.assertTrue((pg_real / "PG_VERSION").exists())
         finally:
             self.proc = orig_proc
@@ -2547,11 +2818,14 @@ class RunPgDataCleanupTests(ScratchCase):
         # Once the mapping process has exited, the PG dir is cleanly reclaimed.
         self.proc = Path("/proc")
         try:
-            report_after = self.sweep(hours=7, state=state_real, apply=True)
+            report_after = self.sweep(
+                hours=7, state=state_real, apply=True, proc_entry_provider=maps_provider
+            )
         finally:
             self.proc = orig_proc
         self.assertEqual(report_after["removed"], 1)
         self.assertEqual(report_after["errors"], [])
+        self.assertFalse(self._last_sweep._busy_unreadable)
         self.assertFalse(pg_real.exists())
         scratch.Sweep._remove(run_real)
 
@@ -2684,16 +2958,21 @@ class RunPgDataCleanupTests(ScratchCase):
 
         before_tree = self._tree_digest(run_dir, exclude=(pg_single, pg_ctl_dir))
         before_git = self._git_state(run_dir / "repo")
+        control = self.spawn_idle_control_child()
+        initdb_provider = self.controlled_real_proc_provider(lambda: [control.pid])
         orig_proc = self.proc
         self.proc = Path("/proc")
         try:
-            report = self.sweep(hours=7, state=state, apply=True)
+            report = self.sweep(
+                hours=7, state=state, apply=True, proc_entry_provider=initdb_provider
+            )
         finally:
             self.proc = orig_proc
         self.assertEqual(report["removed"], 2)
         self.assertGreater(report["bytes"], 0)
         self.assertEqual(report["errors"], [])
         self.assertEqual(report["kept"], {"unsaved_git": 1})
+        self.assertFalse(self._last_sweep._busy_unreadable)
         self.assertFalse(pg_single.exists())
         self.assertFalse(pg_ctl_dir.exists())
         self.assertEqual(self._tree_digest(run_dir), before_tree)
@@ -2712,11 +2991,15 @@ class RunPgDataCleanupTests(ScratchCase):
         before_dirty = self._tree_digest(run_dir)
         self.proc = Path("/proc")
         try:
-            report_dirty = self.sweep(hours=7, state=state, apply=True)
+            report_dirty = self.sweep(
+                hours=7, state=state, apply=True, proc_entry_provider=initdb_provider
+            )
         finally:
             self.proc = orig_proc
         self.assertEqual(report_dirty["removed"], 0)
         self.assertEqual(report_dirty["errors"], [])
+        self.assertEqual(report_dirty["kept"], {"unsaved_git": 1})
+        self.assertFalse(self._last_sweep._busy_unreadable)
         self.assertEqual(self._tree_digest(run_dir), before_dirty)
 
     def test_real_non_dumpable_same_user_fd_keeps_in_dry_run_and_apply_then_reclaims_after_exit(self) -> None:
@@ -2760,11 +3043,13 @@ class RunPgDataCleanupTests(ScratchCase):
             os.waitpid(pid, 0)
 
         # (a) Exact Codex2 R3 repro #3 + apply + reclaim after child exits
+        control = self.spawn_idle_control_child()
         run_dir, state = self._make_ended_run("review-fd")
         pg = self._make_pg_dir(run_dir / "m05-a" / "data")
         orig_proc = self.proc
         self.proc = Path("/proc")
         pid, held_fd, prctl_rc, w_stop = _spawn_holding_child(pg / "PG_VERSION")
+        fd_provider = self.controlled_real_proc_provider(lambda: [control.pid, pid])
         try:
             self.assertEqual(prctl_rc, 0)
             proc_dir = Path(f"/proc/{pid}")
@@ -2775,17 +3060,25 @@ class RunPgDataCleanupTests(ScratchCase):
                 with self.assertRaises(PermissionError) as ctx:
                     os.readlink(fd_dir / str(held_fd))
                 self.assertEqual(ctx.exception.errno, errno.EACCES)
-            dry_report = self.sweep(hours=7, state=state, apply=False)
+            dry_report = self.sweep(
+                hours=7, state=state, apply=False, proc_entry_provider=fd_provider
+            )
             self.assertEqual(dry_report["removed"], 0)
             self.assertEqual(dry_report["bytes"], 0)
             self.assertEqual(dry_report["errors"], [])
             self.assertEqual(dry_report["kept"], {"in_use": 1})
+            self.assertTrue(self._last_sweep._busy_unreadable)
+            self.assertTrue(any(r["pid"] == str(pid) for r in self._last_sweep.unreadable_procs))
             self.assertTrue(pg.exists())
-            apply_report = self.sweep(hours=7, state=state, apply=True)
+            apply_report = self.sweep(
+                hours=7, state=state, apply=True, proc_entry_provider=fd_provider
+            )
             self.assertEqual(apply_report["removed"], 0)
             self.assertEqual(apply_report["bytes"], 0)
             self.assertEqual(apply_report["errors"], [])
             self.assertEqual(apply_report["kept"], {"in_use": 1})
+            self.assertTrue(self._last_sweep._busy_unreadable)
+            self.assertTrue(any(r["pid"] == str(pid) for r in self._last_sweep.unreadable_procs))
             self.assertTrue(pg.exists())
         finally:
             _stop_child(pid, w_stop)
@@ -2793,13 +3086,16 @@ class RunPgDataCleanupTests(ScratchCase):
 
         self.proc = Path("/proc")
         try:
-            after_report = self.sweep(hours=7, state=state, apply=True)
+            after_report = self.sweep(
+                hours=7, state=state, apply=True, proc_entry_provider=fd_provider
+            )
         finally:
             self.proc = orig_proc
         self.assertEqual(after_report["removed"], 1)
         self.assertGreater(after_report["bytes"], 0)
         self.assertEqual(after_report["errors"], [])
         self.assertEqual(after_report["kept"], {"unsaved_git": 1})
+        self.assertFalse(self._last_sweep._busy_unreadable)
         self.assertFalse(pg.exists())
         scratch.Sweep._remove(run_dir)
 
@@ -2810,13 +3106,18 @@ class RunPgDataCleanupTests(ScratchCase):
         pid_s, _held_s, rc_s, w_stop_s = _spawn_holding_child(
             pg_spoof / "PG_VERSION", spoof_comm=b"gpg-agent\0"
         )
+        spoof_provider = self.controlled_real_proc_provider(lambda: [control.pid, pid_s])
         try:
             self.assertEqual(rc_s, 0)
-            rep_spoof = self.sweep(hours=7, state=state_spoof, apply=False)
+            rep_spoof = self.sweep(
+                hours=7, state=state_spoof, apply=False, proc_entry_provider=spoof_provider
+            )
             self.assertEqual(rep_spoof["removed"], 0)
             self.assertEqual(rep_spoof["bytes"], 0)
             self.assertEqual(rep_spoof["errors"], [])
             self.assertEqual(rep_spoof["kept"], {"in_use": 1})
+            self.assertTrue(self._last_sweep._busy_unreadable)
+            self.assertTrue(any(r["pid"] == str(pid_s) for r in self._last_sweep.unreadable_procs))
             self.assertTrue(pg_spoof.exists())
         finally:
             _stop_child(pid_s, w_stop_s)
