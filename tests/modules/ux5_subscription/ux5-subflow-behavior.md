@@ -2569,3 +2569,31 @@ done
 |subscription_checks tests/modules/subscriptions|退出 0，2 過|
 |subscription_checks qa/test_ux_v5_subscriptions.py|退出 0，21 過|
 |cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs|退出 0，144 過，0 略過|
+|subscription_checks tests/modules/ux5_subscription/test_ux5_subflow_behavior.py|退出 0，94 過，307.12 秒|
+
+以下在 `2f8836b01424eb42a8e15eb9d0ec9dee3f6e76e4` 檢查。python3 scripts/check_contract_generator_parity.py 在暫存副本重建比對退出 0。python3 scripts/validate_sql.py 退出 0，14 檔 2819 句，未包含提案。另以 pglast.parse_sql 解析 database/proposals/ux-v5/subscriptions 下 subscription-persistence.sql 108 句、renewal-instructions.sql 38 句，退出 0。未新增或執行正式 migration，未驗 PG16 持久化、重啟及 RLS。
+
+對上述 dev 做逐筆內容、唯一鍵與增量檢查，退出 0。操作 321 → 322、schema 634 → 635、事件 76 → 77、案例 253 → 254，增量各一。此結果不含尚未合入的跨卡版本。根目錄重現命令如下。
+
+```bash
+python3 - <<'PY'
+import json,subprocess
+for path,root,key in [('api/operation-catalog.json',None,'operation_id'),('api/schema-index.json','schemas',None),('events/registry.json',None,'event_type'),('qa/test-catalog.json','tests','id')]:
+ def load(ref):
+  d=json.loads(subprocess.check_output(['git','show',ref+':'+path]))
+  rows=d[root] if root else d
+  result={r[key] if key else r:r for r in rows}
+  assert len(result)==len(rows)
+  return result
+ dev,head=map(load,['b922c77e','HEAD'])
+ assert all(head[k]==v for k,v in dev.items())
+ print(path,len(dev),len(head),sorted(head.keys()-dev.keys()))
+PY
+```
+
+|待驗項|本輪狀態|必要證據|
+|---|---|---|
+|operational_acceptance_sha|缺，未交審或合併|正式合併 SHA 對應的營運實測與恢復收據|
+|ux_v5_acceptance_report|缺，VM 未啟動服務、瀏覽器或容器|同版 PG16 正式儲存路徑、Windows、1440×900 繁中及 1280×800 的 L、權限拒絕、未知、重查與恢復證據。託管環境依 §8 的 subscription-layout.test.mjs 執行並記錄 SHA、run、job、原件與略過項|
+
+歷次合成樹與舊候選的測試不作這兩項登錄。新一輪僅變更 docs/modules/M02-contracts_entitlements.md、M10-crm.md、M14-finance_control.md 及本交付文件。可用 `git diff --name-status 9cc5ed18...HEAD` 查整體交付路徑。
