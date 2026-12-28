@@ -475,8 +475,18 @@ class PremergeScratchIsolationTests(unittest.TestCase):
         state_file.write_text("{}", encoding="utf-8")
         status_file.write_text("{}", encoding="utf-8")
 
-        for bad_flag in ("--proc", "--proc-dir", "--ignore-unreadable", "--skip-proc"):
-            with self.subTest(flag=bad_flag):
+        flag_cases = (
+            ("--proc", ["--proc", "/tmp/fake-proc"]),
+            ("--proc", ["--proc=/tmp/fake-proc"]),
+            ("--proc-dir", ["--proc-dir", "/tmp/fake-proc"]),
+            ("--proc-dir", ["--proc-dir=/tmp/fake-proc"]),
+            ("--ignore-unreadable", ["--ignore-unreadable"]),
+            ("--ignore-unreadable", ["--ignore-unreadable=1"]),
+            ("--skip-proc", ["--skip-proc"]),
+            ("--skip-proc", ["--skip-proc=1"]),
+        )
+        for bad_flag, flag_args in flag_cases:
+            with self.subTest(flag=bad_flag, args=flag_args):
                 res = subprocess.run(
                     [
                         sys.executable,
@@ -485,8 +495,7 @@ class PremergeScratchIsolationTests(unittest.TestCase):
                         "--repo-root", str(self.repo),
                         "--state-file", str(state_file),
                         "--status-file", str(status_file),
-                        bad_flag,
-                        "/tmp/fake-proc",
+                        *flag_args,
                     ],
                     capture_output=True,
                     text=True,
@@ -494,6 +503,8 @@ class PremergeScratchIsolationTests(unittest.TestCase):
                     timeout=30,
                 )
                 self.assertEqual(res.returncode, 2)
+                self.assertIn("unrecognized arguments", res.stderr)
+                self.assertIn(bad_flag, res.stderr)
 
         spec = importlib.util.spec_from_file_location("scratch_cleanup_cli_env_check", scratch.LAUNCHER)
         assert spec is not None and spec.loader is not None
@@ -600,32 +611,226 @@ class PremergeScratchIsolationTests(unittest.TestCase):
             idle_hours=0,
             protected_idle_hours=0,
         )
-        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
-        res = subprocess.run(
-            [
-                sys.executable,
-                str(scratch.LAUNCHER),
-                "--settings", json.dumps(settings),
-                "--repo-root", str(self.repo),
-                "--state-file", str(state_file),
-                "--status-file", str(status_file),
-                "--report-dir", str(report_dir),
-                "--apply",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        nd_pid, nd_stop = _spawn_non_dumpable_child(self.repo / ".git/HEAD")
+        try:
+            probe_records = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(scratch.LAUNCHER),
+                    "--settings", json.dumps(settings),
+                    "--repo-root", str(self.repo),
+                    "--state-file", str(state_file),
+                    "--status-file", str(status_file),
+                    "--report-dir", str(report_dir),
+                    "--apply",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        finally:
+            _stop_forked_child(nd_pid, nd_stop)
+        self.assertTrue(any(r["pid"] == str(nd_pid) for r in probe_records))
         self.assertEqual(res.returncode, 0, res.stderr)
         report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
-        if host_unreadable:
-            self.assertEqual(report["removed"], 0)
-            self.assertEqual(report["kept"], {"in_use": 1})
-            self.assertTrue(victim.exists())
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], {"in_use": 1})
+        self.assertTrue(victim.exists())
+
+        # In-process unfiltered real /proc sweep must match its own observation, not a prior probe.
+        victim_self = self._entry("host-self-consistent-victim")
+        scratch.Sweep._remove(victim)
+        rep, sw = self._sweep(
+            hours=999,
+            proc=Path("/proc"),
+            state_file=state_file,
+            status_file=status_file,
+        )
+        if sw._busy_unreadable:
+            self.assertGreaterEqual(len(sw.unreadable_procs), 1)
+            self.assertEqual(rep["removed"], 0)
+            self.assertEqual(rep["kept"], {"in_use": 1})
+            self.assertTrue(victim_self.exists())
         else:
-            self.assertEqual(report["removed"], 1)
-            self.assertFalse(victim.exists())
+            self.assertEqual(sw.unreadable_procs, ())
+            self.assertEqual(rep["removed"], 1)
+            self.assertFalse(victim_self.exists())
+
+    def test_proc_unreadable_transitions_between_probe_and_sweep_and_mid_sweep(self) -> None:
+        orch_dir = self.repo / ".orchestrator"
+        orch_dir.mkdir(exist_ok=True)
+        state_file = orch_dir / "state.json"
+        status_file = self.repo / "ai-status.json"
+        state_file.write_text("{}", encoding="utf-8")
+        status_file.write_text("{}", encoding="utf-8")
+        control = self._spawn_idle_child()
+        real_iterdir = Path.iterdir
+
+        # Sub-case A: readable at probe time -> unreadable at sweep time.
+        target_a = self._entry("transition-r2u")
+        visible_a = [control.pid]
+
+        def _iterdir_a(path_self: Path):
+            if path_self == Path("/proc"):
+                return iter([Path("/proc") / str(p) for p in visible_a])
+            return real_iterdir(path_self)
+
+        with mock.patch.object(Path, "iterdir", _iterdir_a):
+            probe_a = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
+            self.assertEqual(probe_a, ())
+            nd_a, stop_a = _spawn_non_dumpable_child(self.repo / ".git/HEAD")
+            visible_a.append(nd_a)
+            try:
+                rep_a, sw_a = self._sweep(
+                    hours=999,
+                    proc=Path("/proc"),
+                    state_file=state_file,
+                    status_file=status_file,
+                )
+            finally:
+                _stop_forked_child(nd_a, stop_a)
+        self.assertTrue(sw_a._busy_unreadable)
+        self.assertTrue(any(r["pid"] == str(nd_a) for r in sw_a.unreadable_procs))
+        self.assertEqual(rep_a["removed"], 0)
+        self.assertEqual(rep_a["kept"], {"in_use": 1})
+        self.assertTrue(target_a.exists())
+        scratch.Sweep._remove(target_a)
+
+        # Sub-case B: unreadable at probe time -> readable at sweep time.
+        target_b = self._entry("transition-u2r")
+        nd_b, stop_b = _spawn_non_dumpable_child(self.repo / ".git/HEAD")
+        visible_b = [control.pid, nd_b]
+
+        def _iterdir_b(path_self: Path):
+            if path_self == Path("/proc"):
+                return iter([Path("/proc") / str(p) for p in visible_b])
+            return real_iterdir(path_self)
+
+        try:
+            with mock.patch.object(Path, "iterdir", _iterdir_b):
+                probe_b = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
+                self.assertTrue(any(r["pid"] == str(nd_b) for r in probe_b))
+                _stop_forked_child(nd_b, stop_b)
+                nd_b = -1
+                visible_b[:] = [control.pid]
+                rep_b, sw_b = self._sweep(
+                    hours=999,
+                    proc=Path("/proc"),
+                    state_file=state_file,
+                    status_file=status_file,
+                )
+        finally:
+            if nd_b != -1:
+                _stop_forked_child(nd_b, stop_b)
+        self.assertFalse(sw_b._busy_unreadable)
+        self.assertEqual(sw_b.unreadable_procs, ())
+        self.assertEqual(rep_b["removed"], 1)
+        self.assertFalse(target_b.exists())
+
+        # Sub-case C: readable on initial busy() -> unreadable on pre-delete busy(refresh=True).
+        target_c = self._entry("transition-mid-r2u")
+        state_c = {"calls": 0, "nd": None}
+
+        def _iterdir_c(path_self: Path):
+            if path_self == Path("/proc"):
+                state_c["calls"] += 1
+                if state_c["calls"] == 2 and state_c["nd"] is None:
+                    state_c["nd"] = _spawn_non_dumpable_child(self.repo / ".git/HEAD")
+                pids = [control.pid]
+                if state_c["nd"] is not None:
+                    pids.append(state_c["nd"][0])
+                return iter([Path("/proc") / str(p) for p in pids])
+            return real_iterdir(path_self)
+
+        try:
+            with mock.patch.object(Path, "iterdir", _iterdir_c):
+                rep_c, sw_c = self._sweep(
+                    hours=999,
+                    proc=Path("/proc"),
+                    state_file=state_file,
+                    status_file=status_file,
+                )
+        finally:
+            if state_c["nd"] is not None:
+                _stop_forked_child(*state_c["nd"])
+                nd_mid_pid = state_c["nd"][0]
+            else:
+                nd_mid_pid = None
+        self.assertIsNotNone(nd_mid_pid)
+        self.assertGreaterEqual(state_c["calls"], 2)
+        self.assertTrue(sw_c._busy_unreadable)
+        self.assertTrue(any(r["pid"] == str(nd_mid_pid) for r in sw_c.unreadable_procs))
+        self.assertEqual(rep_c["removed"], 0)
+        self.assertEqual(rep_c["kept"], {"in_use": 1})
+        self.assertTrue(target_c.exists())
+
+    def test_pg_cleanup_without_postmaster_pid_is_isolated_from_unrelated_host_pid_999999(self) -> None:
+        orch_dir = self.repo / ".orchestrator"
+        orch_dir.mkdir(exist_ok=True)
+        state_file = orch_dir / "state.json"
+        status_file = self.repo / "ai-status.json"
+        status_file.write_text("{}", encoding="utf-8")
+        control = self._spawn_idle_child()
+
+        def _make_ended_pg(run_id: str, *, with_postmaster_pid: int | None = None) -> tuple[Path, Path, dict]:
+            run_dir = scratch.run_scratch_dir(self.root, run_id)
+            run_dir.mkdir(parents=True, mode=0o700)
+            repo_dir = run_dir / "repo"
+            _git(self.repo, "clone", "-q", str(self.repo), str(repo_dir))
+            (repo_dir / "unsaved.txt").write_text("keep\n", encoding="utf-8")
+            pg_dir = run_dir / "m05-a" / "data"
+            for sub in ("global", "base/5"):
+                (pg_dir / sub).mkdir(parents=True)
+            (pg_dir / "PG_VERSION").write_text("16\n", encoding="utf-8")
+            if with_postmaster_pid is not None:
+                (pg_dir / "postmaster.pid").write_text(
+                    f"{with_postmaster_pid}\n{pg_dir}\n1700000000\n5432\n/tmp\n",
+                    encoding="utf-8",
+                )
+            run_state = {"workers": {run_id: {"status": "completed"}}}
+            return run_dir, pg_dir, run_state
+
+        real_exists = Path.exists
+
+        def _fake_exists(path_self: Path) -> bool:
+            if path_self == Path("/proc/999999"):
+                return True
+            return real_exists(path_self)
+
+        run_no_pm, pg_no_pm, state_no_pm = _make_ended_pg("r2-no-pm")
+        state_file.write_text(json.dumps(state_no_pm), encoding="utf-8")
+        with mock.patch.object(Path, "exists", _fake_exists):
+            rep_no_pm, sw_no_pm = self._sweep(
+                hours=7,
+                state=state_no_pm,
+                proc=Path("/proc"),
+                proc_entry_provider=lambda root: [root / str(control.pid)],
+                state_file=state_file,
+                status_file=status_file,
+            )
+        self.assertEqual(rep_no_pm["removed"], 1)
+        self.assertEqual(rep_no_pm["kept"], {"unsaved_git": 1})
+        self.assertFalse(sw_no_pm._busy_unreadable)
+        self.assertFalse(pg_no_pm.exists())
+        scratch.Sweep._remove(run_no_pm)
+
+        run_pm, pg_pm, state_pm = _make_ended_pg("r2-with-pm", with_postmaster_pid=999999)
+        state_file.write_text(json.dumps(state_pm), encoding="utf-8")
+        with mock.patch.object(Path, "exists", _fake_exists):
+            rep_pm, sw_pm = self._sweep(
+                hours=7,
+                state=state_pm,
+                proc=Path("/proc"),
+                proc_entry_provider=lambda root: [root / str(control.pid)],
+                state_file=state_file,
+                status_file=status_file,
+            )
+        self.assertEqual(rep_pm["removed"], 0)
+        self.assertEqual(rep_pm["kept"], {"unsaved_git": 1})
+        self.assertFalse(sw_pm._busy_unreadable)
+        self.assertTrue(pg_pm.exists())
 
 
 if __name__ == "__main__":

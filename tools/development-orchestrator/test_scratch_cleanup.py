@@ -8,6 +8,7 @@ commits that exist nowhere else.
 """
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import errno
 import getpass
@@ -124,6 +125,59 @@ class ScratchCase(unittest.TestCase):
 
         self.addCleanup(_cleanup_child)
         return child
+
+    def spawn_non_dumpable_control_child(self, target: Path | None = None):
+        held_target = target if target is not None else self.repo / ".git/HEAD"
+        r_ready, w_ready = os.pipe()
+        r_stop, w_stop = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(r_ready)
+                os.close(w_stop)
+                held = os.open(str(held_target), os.O_RDONLY)
+                rc = ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 0
+                os.write(w_ready, f"{held}:{rc}\n".encode("ascii"))
+                os.read(r_stop, 1)
+                os.close(held)
+                os._exit(0)
+            except BaseException:
+                os._exit(2)
+        os.close(w_ready)
+        os.close(r_stop)
+        msg = os.read(r_ready, 64).decode("ascii").strip()
+        os.close(r_ready)
+        if not msg.endswith(":0"):
+            try:
+                os.write(w_stop, b"x")
+            except OSError:
+                pass
+            try:
+                os.close(w_stop)
+            except OSError:
+                pass
+            os.waitpid(pid, 0)
+            raise AssertionError(f"prctl(PR_SET_DUMPABLE, 0) failed: {msg!r}")
+
+        stopped = False
+
+        def _stop() -> None:
+            nonlocal stopped
+            if stopped:
+                return
+            stopped = True
+            try:
+                os.write(w_stop, b"x")
+            except OSError:
+                pass
+            try:
+                os.close(w_stop)
+            except OSError:
+                pass
+            os.waitpid(pid, 0)
+
+        self.addCleanup(_stop)
+        return pid, _stop
 
     @staticmethod
     def controlled_real_proc_provider(pids_fn):
@@ -637,35 +691,32 @@ class SweepTests(ScratchCase):
             encoding="utf-8",
         )
         cli_sub_report_dir = self.repo / ".orchestrator/scratch-cleanup-sub"
-        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(scratch.LAUNCHER),
-                "--settings", json.dumps(settings),
-                "--repo-root", str(self.repo),
-                "--state-file", str(self.repo / ".orchestrator/state.json"),
-                "--status-file", str(self.repo / "ai-status.json"),
-                "--report-dir", str(cli_sub_report_dir),
-                "--apply",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        _nd_pid, stop_nd = self.spawn_non_dumpable_control_child()
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(scratch.LAUNCHER),
+                    "--settings", json.dumps(settings),
+                    "--repo-root", str(self.repo),
+                    "--state-file", str(self.repo / ".orchestrator/state.json"),
+                    "--status-file", str(self.repo / "ai-status.json"),
+                    "--report-dir", str(cli_sub_report_dir),
+                    "--apply",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        finally:
+            stop_nd()
         self.assertEqual(result.returncode, 0, result.stderr)
         sub_report = json.loads((cli_sub_report_dir / "last-report.json").read_text(encoding="utf-8"))
-        if host_unreadable:
-            self.assertEqual(sub_report["removed"], 0)
-            self.assertEqual(sub_report["kept"], {"in_use": 2})
-            self.assertTrue(cli_sub_open.exists())
-            self.assertTrue(cli_sub_closed.exists())
-        else:
-            self.assertEqual(sub_report["kept"].get("open_task"), 1)
-            self.assertEqual(sub_report["removed"], 1)
-            self.assertTrue(cli_sub_open.exists())
-            self.assertFalse(cli_sub_closed.exists())
+        self.assertEqual(sub_report["removed"], 0)
+        self.assertEqual(sub_report["kept"], {"in_use": 2})
+        self.assertTrue(cli_sub_open.exists())
+        self.assertTrue(cli_sub_closed.exists())
 
     def test_expired_unsaved_git_is_archived_verified_and_restorable(self) -> None:
         (self.repo / "tracked.txt").write_text("line1\nline2\n", encoding="utf-8")
@@ -1222,7 +1273,6 @@ class SupervisorTests(ScratchCase):
         old_sub = self.entry("round-1-sub")
         last_report_path = report_dir / "last-report.json"
         last_report_path.unlink(missing_ok=True)
-        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
         started: list[subprocess.Popen] = []
         real = subprocess.Popen
 
@@ -1231,18 +1281,19 @@ class SupervisorTests(ScratchCase):
             return started[-1]
 
         state_sub: dict = {}
-        with mock.patch.object(scratch.subprocess, "Popen", side_effect=launch):
-            scratch.maintain_scratch_cleanup(self.config, state_sub)
-        self.assertEqual(started[0].wait(timeout=60), 0, (report_dir / "stderr.log").read_text())
+        _nd_pid, stop_nd = self.spawn_non_dumpable_control_child()
+        try:
+            with mock.patch.object(scratch.subprocess, "Popen", side_effect=launch):
+                scratch.maintain_scratch_cleanup(self.config, state_sub)
+            child_rc = started[0].wait(timeout=60)
+        finally:
+            stop_nd()
+        self.assertEqual(child_rc, 0, (report_dir / "stderr.log").read_text())
         self.assertTrue(scratch.maintain_scratch_cleanup(self.config, state_sub))
         sub_report = state_sub["disk_guard"]["scratch_cleanup"]["last_report"]
-        if host_unreadable:
-            self.assertTrue(old_sub.exists())
-            self.assertEqual(sub_report["removed"], 0)
-            self.assertEqual(sub_report["kept"], {"in_use": 1})
-        else:
-            self.assertFalse(old_sub.exists())
-            self.assertEqual(sub_report["removed"], 1)
+        self.assertTrue(old_sub.exists())
+        self.assertEqual(sub_report["removed"], 0)
+        self.assertEqual(sub_report["kept"], {"in_use": 1})
 
     def test_overlapping_sweep_skips_spawn_and_preserves_stderr_log(self) -> None:
         report_dir = self.repo / ".orchestrator/scratch-cleanup"
@@ -1489,8 +1540,12 @@ class RunPgDataCleanupTests(ScratchCase):
         self.assertEqual(report_a["removed"], 0)
         self.assertEqual(report_a["kept"], {"unsaved_git": 1})
         self.assertTrue((pg_a / "PG_VERSION").exists())
-        scratch.Sweep._remove(run_a)
         (self.proc / "424242").rmdir()
+        report_a_dead = self.sweep(hours=7, state=state_a, apply=True)
+        self.assertEqual(report_a_dead["removed"], 1)
+        self.assertEqual(report_a_dead["kept"], {"unsaved_git": 1})
+        self.assertFalse(pg_a.exists())
+        scratch.Sweep._remove(run_a)
 
         # (b) Corrupt / empty / symlink postmaster.pid (fail-closed)
         for case in ("garbage", "empty", "symlink"):
@@ -1797,32 +1852,30 @@ class RunPgDataCleanupTests(ScratchCase):
         self.assertTrue((pg / "PG_VERSION").exists())
 
         # Unmodified CLI dry-run subprocess against real host /proc
-        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
-        cli = subprocess.run(
-            [
-                sys.executable,
-                str(scratch.LAUNCHER),
-                "--settings", json.dumps(settings),
-                "--repo-root", str(self.repo),
-                "--state-file", str(self.repo / ".orchestrator/state.json"),
-                "--status-file", str(self.repo / "ai-status.json"),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        _nd_pid, stop_nd = self.spawn_non_dumpable_control_child()
+        try:
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(scratch.LAUNCHER),
+                    "--settings", json.dumps(settings),
+                    "--repo-root", str(self.repo),
+                    "--state-file", str(self.repo / ".orchestrator/state.json"),
+                    "--status-file", str(self.repo / "ai-status.json"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        finally:
+            stop_nd()
         self.assertEqual(cli.returncode, 0, cli.stderr)
         sub_lines = [json.loads(line) for line in cli.stdout.splitlines() if line.strip()]
-        if host_unreadable:
-            self.assertEqual(len(sub_lines), 1)
-            self.assertFalse(sub_lines[0]["applied"])
-            self.assertEqual(sub_lines[0]["removed"], 0)
-            self.assertEqual(sub_lines[0]["kept"], {"in_use": 1})
-        else:
-            self.assertEqual(len(sub_lines), 2)
-            self.assertEqual(sub_lines[0]["kind"], "pg_data_dir")
-            self.assertEqual(sub_lines[1]["removed"], 1)
+        self.assertEqual(len(sub_lines), 1)
+        self.assertFalse(sub_lines[0]["applied"])
+        self.assertEqual(sub_lines[0]["removed"], 0)
+        self.assertEqual(sub_lines[0]["kept"], {"in_use": 1})
         self.assertTrue((pg / "PG_VERSION").exists())
 
     def test_pre_delete_recheck_aborts_on_late_changes(self) -> None:
@@ -2288,7 +2341,7 @@ class RunPgDataCleanupTests(ScratchCase):
 
         # Real /proc positive test: verified non-dumpable session daemons do not block valid reclamation.
         run_real_proc, state_real_proc = self._make_ended_run("run-pg-real-proc-ok")
-        pg_ok = self._make_pg_dir(run_real_proc / "m05-a" / "data", dead_pid=999999)
+        pg_ok = self._make_pg_dir(run_real_proc / "m05-a" / "data")
         daemon_pids = scratch.Sweep.probe_verified_session_daemon_pids(Path("/proc"))
         control = self.spawn_idle_control_child()
         orig_proc = self.proc
@@ -2310,25 +2363,24 @@ class RunPgDataCleanupTests(ScratchCase):
         self.assertFalse(pg_ok.exists())
         scratch.Sweep._remove(run_real_proc)
 
-        # Unfiltered real host /proc check: fail closed if host has unknown unreadable process.
+        # Unfiltered real host /proc check: match the sweep's own observation, never a prior probe.
         run_host, state_host = self._make_ended_run("run-pg-real-proc-host")
-        pg_host = self._make_pg_dir(run_host / "m05-a" / "data", dead_pid=999999)
-        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
+        pg_host = self._make_pg_dir(run_host / "m05-a" / "data")
         self.proc = Path("/proc")
         try:
             r_host = self.sweep(hours=7, state=state_host, apply=True)
         finally:
             self.proc = orig_proc
-        if host_unreadable:
-            self.assertEqual(r_host["removed"], 0)
-            self.assertEqual(r_host["errors"], [])
-            self.assertEqual(r_host["kept"], {"in_use": 1})
-            self.assertTrue(self._last_sweep._busy_unreadable)
+        self.assertEqual(r_host["errors"], [])
+        if self._last_sweep._busy_unreadable:
             self.assertGreaterEqual(len(self._last_sweep.unreadable_procs), 1)
+            self.assertEqual(r_host["removed"], 0)
+            self.assertIn(r_host["kept"], ({"in_use": 1}, {"unsaved_git": 1}))
             self.assertTrue(pg_host.exists())
         else:
+            self.assertEqual(self._last_sweep.unreadable_procs, ())
             self.assertEqual(r_host["removed"], 1)
-            self.assertEqual(r_host["errors"], [])
+            self.assertEqual(r_host["kept"], {"unsaved_git": 1})
             self.assertFalse(pg_host.exists())
         scratch.Sweep._remove(run_host)
 
@@ -2387,33 +2439,32 @@ class RunPgDataCleanupTests(ScratchCase):
         pg_sub = self._make_pg_dir(run_sub / "m05-cli-sub" / "data")
         custom_state.write_text(json.dumps(state_sub), encoding="utf-8")
         cli_sub_report_dir = self.repo.parent / "cli-report-sub"
-        host_unreadable = scratch.Sweep.probe_unreadable_procs(Path("/proc"))
-        cli = subprocess.run(
-            [
-                sys.executable,
-                str(scratch.LAUNCHER),
-                "--settings", json.dumps(settings),
-                "--repo-root", str(self.repo),
-                "--state-file", str(custom_state),
-                "--status-file", str(custom_status),
-                "--report-dir", str(cli_sub_report_dir),
-                "--apply",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        _nd_pid, stop_nd = self.spawn_non_dumpable_control_child()
+        try:
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(scratch.LAUNCHER),
+                    "--settings", json.dumps(settings),
+                    "--repo-root", str(self.repo),
+                    "--state-file", str(custom_state),
+                    "--status-file", str(custom_status),
+                    "--report-dir", str(cli_sub_report_dir),
+                    "--apply",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        finally:
+            stop_nd()
         self.assertEqual(cli.returncode, 0, cli.stderr)
         sub_report = json.loads((cli_sub_report_dir / "last-report.json").read_text(encoding="utf-8"))
         self.assertTrue(sub_report["applied"])
-        if host_unreadable:
-            self.assertEqual(sub_report["removed"], 0)
-            self.assertEqual(sub_report["kept"], {"in_use": 1})
-            self.assertTrue(pg_sub.exists())
-        else:
-            self.assertEqual(sub_report["removed"], 1)
-            self.assertFalse(pg_sub.exists())
+        self.assertEqual(sub_report["removed"], 0)
+        self.assertEqual(sub_report["kept"], {"in_use": 1})
+        self.assertTrue(pg_sub.exists())
 
     @staticmethod
     def _find_pg_bin_dir() -> Path | None:
