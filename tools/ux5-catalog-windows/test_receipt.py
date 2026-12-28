@@ -75,13 +75,17 @@ class Receipt(unittest.TestCase):
         browser = dict(name="Google Chrome", executable="chrome.exe", version="138.1.2.3")
         for kind in ("layout", "supplement"):
             run.dump(self.root / (kind + "-browser.json"), dict(run=self.meta, actual=browser))
-        run.dump(self.root / "layout-requests.json", dict(run=self.meta, calls=requests("approval") * 2))
-        (self.root / "catalog.tap").write_text(tap([run.LAYOUT]) + "".join(
+        def marker(kind):
+            return f'# {kind} {browser["name"]} {browser["version"]} {self.meta["round"]}\n'
+
+        (self.root / "catalog.tap").write_text(tap([run.LAYOUT]) + marker("layout") + "".join(
             f"# {run.PRODUCT} {label} 1440×900 zh-TW page/screen [[1440,1440]]\n" for label in run.MAIN), encoding="utf8")
-        (self.root / "supplement.tap").write_text(tap(["catalog " + name for name in run.TEXT]), encoding="utf8")
+        (self.root / "supplement.tap").write_text(tap(["catalog " + name for name in run.TEXT]) + marker("supplement"), encoding="utf8")
         pixel = png()
         for label in run.MAIN:
             (self.root / (label + ".png")).write_bytes(pixel)
+        hashes = {p.name: run.digest(p) for p in self.root.glob("*.png")}
+        run.dump(self.root / "layout-requests.json", dict(run=self.meta, calls=requests("approval") * 2, hashes=hashes))
         for name, text in run.TEXT.items():
             shots = []
             for label, phrases in text.items():
@@ -152,6 +156,7 @@ class Receipt(unittest.TestCase):
     def test_console_and_image(self):
         with self.assertRaisesRegex(ValueError, "console"):
             self.verify("f" * 64)
+        self.mutate("layout-requests", lambda data: data["hashes"].update({"S02.1-source.png": "b" * 64}))
         self.mutate("access", lambda data: data["shots"][0].update(sha256="a" * 64))
         path = self.root / "denied.png"
         path.write_bytes(png(1440, 901))
@@ -178,7 +183,7 @@ class Receipt(unittest.TestCase):
         for key in ("catalog", "supplement"):
             path = self.root / (key + ".tap")
             original = path.read_text(encoding="utf8")
-            for text in (original.replace("# skipped 0", "# skipped 1"), original.replace("ok 1 - ", "ok 1 - other ")):
+            for text in (original.replace(self.meta["round"], "e" * 32), original.replace("# skipped 0", "# skipped 1"), original.replace("ok 1 - ", "ok 1 - other ")):
                 path.write_text(text, encoding="utf8")
                 with self.assertRaises(ValueError):
                     self.verify(self.seal())

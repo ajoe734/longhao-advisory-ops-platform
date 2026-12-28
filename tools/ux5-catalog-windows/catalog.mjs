@@ -2,7 +2,7 @@
 // Resolve both Playwright and the synthetic host from the *product* checkout.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, join, resolve, win32 } from "node:path";
 import test from "node:test";
@@ -53,7 +53,11 @@ function instrument(kind) {
           });
           return page;
         };
-        browser.on("disconnected", () => save("layout-requests", { calls }));
+        browser.on("disconnected", () => {
+          const originals = readdirSync(output).filter(file => file.endsWith(".png"));
+          save("layout-requests", { calls, hashes: Object.fromEntries(originals.map(file =>
+            [file, sha256(readFileSync(join(output, file)))])) });
+        });
       }
       return browser;
     } catch (error) {
@@ -310,7 +314,7 @@ async function revise({ server, open, row, click, read, field, decide, submit, r
   assert.deepEqual(await server.run('result = payloads("portfolio.catalog_reassessment_required")'), []);
 }
 
-async function risk({ server, open, row, click, read, field, review, details, submit, pause, research, capture }, pending) {
+async function risk({ server, open, row, click, read, field, review, details, submit, pause, capture }, pending) {
   await server.run(affected + "\n" + riskier);
   await open("product");
   await submit(2);

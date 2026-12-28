@@ -54,3 +54,7 @@ python3 -B -m unittest -v test_receipt
 | 新增工具，基底無既有收證器 | 上表對應 `catalog.mjs` 的十組操作、`run_catalog.py` 的 ROWS、STATES、TEXT、check_requests、check_main | `74feb562400b55bcfb2e9e1f089a0bcea6b1da3b` 上列離線命令退出 0，Node 3 過、Python 7 過，無略過。離線合成收據只驗工具 |
 | 缺列、重複、錯版、混入不同輪次、變造圖或刪文字 | test_receipt 連外層摘要重算再驗結構。另查 403、409、查原核定、限制與終止排除。test_catalog 驗證通道、請求與畫面缺字 | 初跑 Python 6 過 1 敗，前一變造未還原收據，已逐例重封、重跑。VM 未啟動服務、瀏覽器或 PG |
 | 正式驗收與獨審 | [代管工作](../../.github/workflows/ux5-catalog-windows.yml)，由 Codex2 逐張檢查並一次列出所有問題 | 同工具 SHA 的 PR 紀錄補列代管結果，完整 CI、審查與合併另由候選流程核對。此檔不宣告兩項母卡驗收通過 |
+
+### #697 代管環境修正
+
+[52279550651](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52279550651) 的工具 `c68333446be3f7f1193c8179dfecae66b87ea09c` 在兩台 Windows 都於 npm install 退出 127。使用 --prefix 時 npm 在 checkout 上層找 package.json，兩個瀏覽器均未執行。改以 product/apps/admin 為安裝與建置工作目錄並保留日誌。另檢查兩份 TAP 內的實際輪次及主案關閉瀏覽器時留存的全頁摘要。刪除或替換其一再重算外層摘要，離線驗證仍拒絕。修正後離線 Node 3、Python 7 過，退出 0。

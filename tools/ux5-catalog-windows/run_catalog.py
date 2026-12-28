@@ -233,6 +233,9 @@ def check_browser(root, meta, kind):
     channel = meta["channel"]
     require(data["run"] == meta and actual["name"] == BROWSERS[channel] and actual["executable"] == channel + ".exe"
             and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", actual["version"]), kind + " browser")
+    tap = "catalog.tap" if kind == "layout" else "supplement.tap"
+    marker = f'# {kind} {actual["name"]} {actual["version"]} {meta["round"]}'
+    require((root / tap).read_text(encoding="utf8").splitlines().count(marker) == 1, kind + " TAP round")
     return actual
 
 
@@ -245,7 +248,7 @@ def check_main(root, meta):
     require(sum(c["path"].endswith("/sync-checks") for c in requests["calls"]) == 4, "layout lookups")
     for label in MAIN:
         require(text.count(f"{PRODUCT} {label} 1440×900 zh-TW page/screen ") == 1, label + " TAP")
-        image_hash(root, label, full=True)
+        require(image_hash(root, label, full=True) == requests["hashes"][label + ".png"], label + " layout digest")
 
 
 def results(root, meta):

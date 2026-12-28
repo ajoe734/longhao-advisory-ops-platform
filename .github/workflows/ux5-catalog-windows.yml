@@ -70,9 +70,12 @@ jobs:
         run: |
           cp -r product/apps/api "$RUNNER_TEMP/catalog-api"
           python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/catalog-api"
-          npm install --prefix product/apps/admin --ignore-scripts --no-package-lock --no-audit --no-fund
+      - name: Install admin dependencies at the product manifest
+        working-directory: product/apps/admin
+        run: npm install --ignore-scripts --no-package-lock --no-audit --no-fund 2>&1 | tee ../../../install.txt
       - name: Resolve catalog-host's python3 and build the pinned App
         if: runner.os == 'Windows'
+        working-directory: product/apps/admin
         run: |
           python -c '
           import pathlib, shutil, subprocess, sys
@@ -81,7 +84,7 @@ jobs:
           if not target.exists():
               shutil.copy2(python, target)
           subprocess.run(["python3", "-c", "import fastapi, pytest, sys; print(sys.executable); assert sys.version_info[:2] == (3, 12)"], check=True)'
-          npm run build --prefix product/apps/admin
+          npm run build 2>&1 | tee ../../../build.txt
       - name: Pin the disposable cluster binaries used by the catalog fixtures
         if: runner.os == 'Linux'
         run: |
@@ -97,11 +100,12 @@ jobs:
           done
           /usr/lib/postgresql/16/bin/postgres --version
       - name: Collect on the fixed product
+        id: collect
         run: |
           set -euo pipefail
           python -B tool/tools/ux5-catalog-windows/run_catalog.py "$CHANNEL" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$TOOL_SHA" 2>&1 | tee console.txt
       - name: Verify the browser receipt against the console
-        if: always() && runner.os == 'Windows'
+        if: always() && runner.os == 'Windows' && steps.collect.outcome != 'skipped'
         run: |
           set -euo pipefail
           digest=$(sed -n 's/^Receipt SHA256 \([a-f0-9]\{64\}\)\r\{0,1\}$/\1/p' console.txt)
@@ -120,5 +124,7 @@ jobs:
           name: catalog-${{ matrix.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           path: |
+            install.txt
+            build.txt
             console.txt
             evidence/
