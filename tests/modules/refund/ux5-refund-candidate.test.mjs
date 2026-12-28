@@ -1,7 +1,8 @@
 // Isolated, listener-free S16 screen checks. DOM assertions do not certify browser layout.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,26 +17,30 @@ const admin = join(tmp, "apps/admin");
 const require = createRequire(join(root, "apps/admin/package.json"));
 const { JSDOM } = require("jsdom");
 const { build } = require("vite");
-// Browser CI has a shallow clone. Use only the admin subtree and verify each
-// proposed output blob. The full-tree rebuild is checked separately by Python.
-const git = (...args) => execFileSync("git", ["-C", root, ...args]);
+// Python verifies the full tree. Here we build only the actual admin subtree.
+const base = "423b9079a68d6175e3a73fc34d47acb5d93732ae";
+const hasBase = spawnSync("git", ["-C", root, "cat-file", "-e", base + "^{commit}"]).status === 0;
 const patch = join(root, "database/proposals/ux-v5/refund/refund-lifecycle.patch");
-execFileSync("tar", ["-x", "-C", tmp], {
-  input: execFileSync("git", ["-C", root, "archive", "HEAD", "apps/admin"], {maxBuffer: 64 << 20}),
-});
-execFileSync("git", ["apply", "--include=apps/admin/**", "--whitespace=error", patch], {cwd: tmp});
-const {readFileSync} = await import("node:fs");
-const files = [...readFileSync(patch, "utf8").matchAll(/^index \w+\.\.(\w+) \d+\n--- a\/apps\/admin\/.+\n\+\+\+ b\/(.+)$/gm)];
-assert.ok(files.length > 0);
-for (const [, hash, file] of files) {
-  // #619 changed two unrelated CRM screens in the recovery screen's file.
-  // Pin both inputs and the independently replayed result for shallow CI.
-  const withCrm = file === "apps/admin/src/screens/operations.tsx" &&
-    hash === "c2ca98db9191134b6e2675c138373aa00a4d7ff9" &&
-    git("rev-parse", "HEAD:" + file).toString().trim() === "5f0d8311b78455144f4dc67cffcbae03c5e1b49d";
-  const expected = withCrm ? "905fb8a7053bacae46ca30e2aa1b2ecc9a89731c" : hash;
-  assert.equal(git("hash-object", join(tmp, file)).toString().trim(), expected, file);
+const bytes = readFileSync(patch);
+assert.equal(createHash("sha256").update(bytes).digest("hex"),
+  "5ec5e3269009bf1fb2d5023bca74ad5f26589151e5865c0a51ca4587a120b61c", "refund proposal integrity");
+if (!hasBase) {
+  assert.equal(execFileSync("git", ["-C", root, "rev-parse", "--is-shallow-repository"], {encoding:"utf8"}).trim(),
+    "true", "missing pinned refund baseline in full checkout");
 }
+execFileSync("tar", ["-x", "-C", tmp], {
+  input: execFileSync("git", ["-C", root, "archive", hasBase ? base : "HEAD", "apps/admin"], {maxBuffer: 64 << 20}),
+});
+execFileSync("git", ["apply", "--include=apps/admin/**", "--whitespace=error"], {cwd: tmp, input: bytes});
+if (hasBase) {
+  const files = [...bytes.toString().matchAll(/^index \w+\.\.(\w+) \d+\n--- a\/apps\/admin\/.+\n\+\+\+ b\/(.+)$/gm)];
+  assert.equal(files.length, 7);
+  for (const [, hash, file] of files) {
+    assert.equal(execFileSync("git", ["hash-object", join(tmp, file)], {encoding:"utf8"}).trim(), hash, file);
+  }
+}
+// Shallow CI may include unrelated CRM edits in this shared file.
+assert.doesNotMatch(readFileSync(join(admin, "src/screens/operations.tsx"), "utf8"), /\bRefundScreen\b/);
 symlinkSync(join(root, "apps/admin/node_modules"), join(admin, "node_modules"), "dir");
 writeFileSync(join(admin, "probe.tsx"), `
   import { createRoot } from "react-dom/client";
