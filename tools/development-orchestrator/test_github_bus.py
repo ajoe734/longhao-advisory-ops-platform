@@ -2117,13 +2117,17 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         repo = {"full_name": self.hub.REPO}
         current.update(pull_requests=[], repository=repo, head_repository=repo,
                        updated_at=self.hub.now.isoformat())
-        pr = {"number": 638, "html_url": self.hub.pr["url"], "state": "closed", "draft": False,
-              "created_at": previous["created_at"], "merged_at": self.hub.now.isoformat(),
+        return previous, current, self._merged_pr(638, previous["created_at"])
+
+    def _merged_pr(self, number, created_at):
+        repo = {"full_name": self.hub.REPO}
+        pr = {"number": number, "html_url": self.hub.pr["url"], "state": "closed", "draft": False,
+              "created_at": created_at, "merged_at": self.hub.now.isoformat(),
               "merge_commit_sha": self.hub.pr["mergeCommit"]["oid"],
               "base": {"ref": "dev", "repo": repo},
               "head": {"ref": self.BRANCH, "sha": self.sha, "repo": repo}}
         self.hub.history = [[pr]]
-        return previous, current, pr
+        return pr
 
     def _earlier_pr(self, pr, number=575):
         return dict(pr, number=number, html_url=f"https://github.com/{self.hub.REPO}/pull/{number}",
@@ -2360,6 +2364,10 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
             self.assertEqual(self.sync(), accepted)
         self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
         self.assertEqual(len(self.events("candidate_auto_merge_requested")), 1)
+        board_events = map(json.loads, (self.root / "ai-activity-log.jsonl").read_text().splitlines())
+        reconciled = [event["merge_sha"] for event in board_events
+                      if event["type"] == "candidate_reconciled" and event.get("merge_sha")]
+        self.assertEqual(reconciled, [pr["merge_commit_sha"]])
         self.assertEqual([run["pull_requests"] for run in (current, extra)], [[], []])
         self.assertEqual(github_bus.candidate_pr_observation(self.hub.REPO, pr["number"]), original)
 
@@ -2429,6 +2437,25 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
             self.assertEqual(self._verdict()[0], "running")
             self.hub.hidden_job = None
             self.assertEqual(self._verdict(), ("success", "success"))
+
+    def test_linked_extra_workflow_preserves_quick_and_dispatched_full_checks(self):
+        created = self.hub.now.isoformat()
+        self.hub.now += timedelta(minutes=1)
+        self.hub.quick_run()
+        extra = self._extra_run(pull_requests=[{"number": 5}])
+        self.handoff()
+        self.approve()
+        self.sync()
+        self.assertEqual(self.hub.dispatches, 1)
+        self.hub.finish(self.hub.runs[-1])
+        self.assertEqual(self.shown(self.sync()), ("integrating", "success", "success", "success"))
+        pr = self._merged_pr(5, created)
+        with mock.patch.dict(extra, pull_requests=[]):
+            self.assertEqual(self.sync()["status"], "integrating")
+        accepted = self.sync()
+        self.assertEqual(self.shown(accepted), ("acceptance", "success", "success", "success"))
+        self.assertEqual(accepted["merge_sha"], pr["merge_commit_sha"])
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (1, 1))
 
     def test_deleted_link_of_another_workflow_needs_its_own_proof(self):
         previous, _, pr = self._closed_run_without_links()
