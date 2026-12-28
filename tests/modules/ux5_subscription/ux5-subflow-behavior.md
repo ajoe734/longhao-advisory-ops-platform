@@ -3000,3 +3000,10 @@ node --check apps/admin/tests/subscription-layout.test.mjs # R
 |S04.1 至 S04.3|4da98cfc N 144 過 0 略過。04cc7df5 R 語法退出 0。|DOM 驗證沿用原畫面及 Foundation。S04.1 簽署、承接、效力、收款、權益、開通分列，保留款項與簽署未知、失敗重查。S04.2 更新條件保留草稿，容量不足或無權限不得承接。S04.3 同意、未到期、並行及退款待查分列。尚缺實機原件。|
 |待接合業務項|§11.51 B-4、B-5、C-E01、S04.2、S04.3|未驗無契約出款、主動通知、OPS 升級、容量權威來源與最早日期、明確轉派命令及待發內容來源。現有待授權人清單未提供轉派命令，不能私增共享契約或由財會代辦。LegendFlow 只測合成網站，外部可用性待供應端驗證。|
 |operational_acceptance_sha、ux_v5_acceptance_report|兩者均缺|仍為草稿，待 #692、MATCH 與 LEDGER 接合後重新驗證，快檢通過才鎖候選交 Antigravity2 獨審。核准後同 SHA 完整 CI、合併、受控 Windows 1440×900 繁中行為與原生登錄未完成。VM 未啟動產品、瀏覽器伺服器或容器。|
+
+#### 跨模組呼叫端複驗
+
+- 04cc7df5 的 `run_cases tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py` 43 過 45 敗，退出 1。generated_batch 只建立權益與契約，缺少權益指向的 ContractService，來源無法證明續約期，因此沒有產生 S05 商機。02de52a2a92bb0f6e43bbddf3db48d008c6bee68 補原期服務資料，保留全部斷言及來源規則，同命令 88 過，退出 0。
+- 04cc7df5 的 `run_cases tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py -k termin` 1 過，`run_cases tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py -k termin` 3 過，均退出 0。僅驗終止權益隔離和合成投遞，未連外。
+- 同版 `run_cases tests/modules/refund/test_ux5_refund_subflow_behavior.py -k termin` 1 xfail，未計通過。02de52a2 加 `--runxfail` 確認 G2 一敗，退出 1。M02 的 refund_review 為 pending，/finance/refunds、/finance/reconciliation-items、/finance/period-closes 均零筆。交 LEDGER 與退款流程接合。這是終止後財務清單探測，#692 後的退款候選測試仍待跑。
+- 25d23bf53624566af0feea62023c26a27e6c6c36 啟動的 M 於 748.98 秒完成，124 過、零失敗、零略過，退出 0。涵蓋 UC-04-A 至 D 及 S04.1–3 合成 API 的權限、狀態未知與恢復。執行期間本工作樹另有後續提交，此數只作本機回歸，仍須在最後候選固定 SHA 上重驗。草稿推送衍生的快速檢查不計入本表。
