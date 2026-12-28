@@ -29,6 +29,7 @@ from control_plane.domain.worker_lifecycle import (
     worker_reported_outcome,
 )
 from control_plane.infra.queue_repo import load_event_queue
+from control_plane.infra.task_board_repo import parse_single_object
 from control_plane.infra.worktree_maintenance import _pid_is_alive
 
 
@@ -214,13 +215,6 @@ class RuntimeStateUnreadable(RuntimeStateLost, ValueError):
     """The runtime state file is not the one JSON object it was written as."""
 
 
-def _refuse_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    document = dict(pairs)
-    if len(document) != len(pairs):
-        raise ValueError("a key appears twice in one object")
-    return document
-
-
 def read_state_document(state_path: Path) -> dict[str, Any] | None:
     """The state file as written, or None if it is missing or empty.
 
@@ -233,9 +227,7 @@ def read_state_document(state_path: Path) -> dict[str, Any] | None:
         text = state_path.read_text(encoding="utf-8")
         if not text.strip():
             return None
-        document = json.loads(text, object_pairs_hook=_refuse_repeated_keys)
-        if not isinstance(document, dict):
-            raise ValueError("not a JSON object")
+        document = parse_single_object(text)
     except FileNotFoundError:
         return None
     except ValueError as exc:
@@ -1194,8 +1186,14 @@ def _merge_disk_leases(state: dict[str, Any], migrated: dict[str, Any], disk: Ma
         released,
     )
     mine = _pruned_evidence(migrated)
-    evidence = dict(mine)
     known = baseline.get("evidence", {}) if baseline is not None else {}
+    loaded = {*known, *(baseline.get("workers", {}) if baseline is not None else ())}
+    evidence = {
+        # Loaded, and on file neither here nor as a worker any more: only what was
+        # settled is ever evicted, so this copy's version of it is out of date.
+        run_id: record for run_id, record in mine.items()
+        if run_id not in loaded or run_id in disk_evidence or run_id in disk_workers or _record_is_live(record)
+    }
     for run_id, record in disk_evidence.items():
         if run_id in mine:
             # An end another writer accounted for stays accounted for.
@@ -1260,6 +1258,8 @@ def _advance_baseline(state: RuntimeState, name: str, mine: Mapping[str, Any], w
         digest = _record_digest(record)
         if key in written and _record_digest(written[key]) == digest:
             baseline[key] = digest
+        elif key not in written:  # The file no longer has it; saving again must not bring it back.
+            baseline.setdefault(key, digest)
     for key in [key for key in baseline if key not in mine and key not in written]:
         del baseline[key]
 

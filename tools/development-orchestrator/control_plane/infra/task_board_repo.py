@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 try:
     import fcntl
@@ -52,6 +53,43 @@ def _reset_locks_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_locks_after_fork)
+
+
+class TaskBoardUnreadable(ValueError):
+    """The board file is not the one JSON object it was written as."""
+
+
+def _refuse_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise ValueError("a key appears twice in one object")
+    return document
+
+
+def parse_single_object(text: str) -> dict[str, Any]:
+    """The one JSON object ``text`` consists of.
+
+    ``common.load_json`` repairs what people type by hand and takes the first of
+    several documents. Machine truth has to be read as written: which of two
+    documents is the current one cannot be told.
+    """
+    document = json.loads(text, object_pairs_hook=_refuse_repeated_keys)
+    if not isinstance(document, dict):
+        raise ValueError("not a JSON object")
+    return document
+
+
+def read_task_board(status_file: Path) -> dict[str, Any]:
+    """The board as written; empty if the file is missing or empty."""
+    try:
+        text = status_file.read_text(encoding="utf-8")
+        return parse_single_object(text) if text.strip() else {}
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise TaskBoardUnreadable(
+            f"task board {status_file} is damaged ({exc}); nothing is dispatched until it is one JSON object again"
+        ) from exc
 
 
 def task_board_lock_path(status_file: Path) -> Path:

@@ -21,7 +21,6 @@ from common import (
     config_path,
     display_name_for,
     load_config,
-    load_status,
     new_runtime_id,
     relpath,
     render_template,
@@ -36,7 +35,7 @@ from common import (
 from branch_routing import route_task
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state, save_watcher_state
-from control_plane.infra.task_board_repo import task_board_transaction
+from control_plane.infra.task_board_repo import TaskBoardUnreadable, read_task_board, task_board_transaction
 
 CLOSED_TASK_STATUSES = frozenset({"done", "superseded"})
 
@@ -59,6 +58,11 @@ def handoff_key(handoff: dict[str, Any]) -> str:
         str(handoff.get("message") or ""),
     ]
     return "|".join(parts)
+
+
+def load_status(config: dict[str, Any]) -> dict[str, Any]:
+    """The task board; raises ``TaskBoardUnreadable`` if it is not one JSON object."""
+    return read_task_board(config_path(config, "status_file"))
 
 
 def enqueue_runtime_events_enabled(config: dict[str, Any]) -> bool:
@@ -597,7 +601,14 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
             lock_ctx = task_board_transaction(status_path)
 
     with lock_ctx:
-        status = load_status(config)
+        try:
+            status = load_status(config)
+        except TaskBoardUnreadable as exc:
+            write_activity_log(
+                config,
+                {"type": "wake_skipped", "task_id": event.get("task_id"), "message": f"Skipped wake-up: {exc}."},
+            )
+            return False
         schema = config.get("schema") if isinstance(config.get("schema"), dict) else {}
         tasks_path = str(schema.get("tasks_path") or "tasks")
         task_id_field = str(schema.get("task_id_field") or "id")
@@ -703,9 +714,12 @@ def trim_seen_events(state: dict[str, Any], max_entries: int) -> None:
 
 
 def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> bool:
-    status = load_status(config)
+    try:
+        status = load_status(config)
+    except TaskBoardUnreadable:
+        status = {}
     if not status:
-        return False  # A missing board is not one without cards; keep what the last scan saw.
+        return False  # A missing or damaged board is not one without cards; keep what the last scan saw.
     snapshot = build_snapshot(config, status)
     is_first_run = not state.get("initialized_at")
     if is_first_run and not replay and not config.get("watcher", {}).get("replay_on_start", False):

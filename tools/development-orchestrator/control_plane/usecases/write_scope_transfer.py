@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -14,8 +15,9 @@ import zlib
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import AbstractSet, Any, Iterable, Iterator, Mapping, Sequence
+from typing import AbstractSet, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 try:
     import fcntl
@@ -81,6 +83,7 @@ ALLOWED_PAYLOAD_KEYS = frozenset(
 _GLOB_CHARS = frozenset({"*", "?", "["})
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "project.config.json"
+_RELAY_TOOL = Path(__file__).resolve().parents[2] / "bin" / "cloud_relay_tool.py"
 
 
 def _iso_now() -> str:
@@ -237,6 +240,17 @@ def scopes_overlap(left: str, right: str) -> bool:
     # Glob wildcards in cloud_relay_tool.in_scope use fnmatch where '*' crosses '/'.
     # Treat overlapping static prefixes involving any wildcard as conflicting.
     return True
+
+
+@lru_cache(maxsize=1)
+def _landing_in_scope() -> Callable[[str, str], bool]:
+    """The rule relay landing applies to every changed file, from the tool that applies it."""
+    spec = importlib.util.spec_from_file_location("_landing_cloud_relay_tool", _RELAY_TOOL)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"Cannot load the landing rule for write_scopes from {_RELAY_TOOL}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.in_scope
 
 
 def task_scope_version(task: Mapping[str, Any]) -> str:
@@ -1200,6 +1214,15 @@ def _check_worker_deliverable_consumed(
             )
 
 
+def _task_id_text(value: Any, where: str) -> str:
+    """An identifier as text. Anything else names nobody, and ``str()`` would make it look like another card."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise SystemExit(f"Cannot verify {where}: its identifier {value!r} must be text")
+    return value.strip()
+
+
 def _pending_handoff_key_matches(entry: Any, task_ids: AbstractSet[str]) -> bool:
     if isinstance(entry, str):
         text = entry.strip()
@@ -1215,7 +1238,7 @@ def _pending_handoff_key_matches(entry: Any, task_ids: AbstractSet[str]) -> bool
             return True
         return True  # Unrecognized format -> fail closed
     if isinstance(entry, Mapping):
-        tid = str(entry.get("task_id") or "").strip()
+        tid = _task_id_text(entry.get("task_id"), "a pending handoff key")
         if not tid:
             return True
         return tid in task_ids
@@ -1261,6 +1284,15 @@ def _task_branch_matches(branch: str, task_id: str, explicit_branches: AbstractS
         return True
     slug = task_id.lower()
     return branch.lower() == slug or branch.lower().endswith(f"/{slug}")
+
+
+def _task_worktree_name_re(task_id: str) -> re.Pattern[str]:
+    """Names the supervisor gives the worktrees of a card, for its owner and for reviews of a candidate."""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", task_id.lower()).strip("-")
+    return re.compile(
+        rf"^(?:[a-z0-9._-]+-)?{re.escape(slug)}(?:-[0-9a-f]{{12}})?"
+        r"(?:-\d+|-(?:wt|rev)-\d{8}t\d{6}z-[0-9a-f]{8})?$"
+    )
 
 
 def _registered_worktrees(repo_root: Path) -> list[dict[str, str]]:
@@ -1338,13 +1370,12 @@ def _guard_task_git_workspaces_and_branches(
     repo_resolved = repo_root.resolve()
     for tid in dict.fromkeys(task_ids):
         task = tasks_by_id[tid]
-        slug = tid.lower()
         explicit_branches: set[str] = set()
         for key in ("execution_branch", "candidate_branch"):
             raw = str(task.get(key) or "").strip()
             if raw and raw not in {"not_applicable", "dev", "main", "master"}:
                 explicit_branches.add(raw)
-        wt_name_re = re.compile(rf"^(?:[a-z0-9._-]+-)?{re.escape(slug)}(?:-\d+)?$")
+        wt_name_re = _task_worktree_name_re(tid)
 
         for wt in registered_wts:
             wt_raw = wt.get("worktree", "")
@@ -1485,6 +1516,66 @@ def _run_lease(
     return standing, found
 
 
+def receipts_awaiting_settlement(
+    task: Mapping[str, Any], *, status_file: Path, environ: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Receipts of ``task`` the runtime state has not taken over yet.
+
+    Dropping one of those would make its ended run look open again, for good: the
+    supervisor settles a delivery by its receipt.
+    """
+    receipts = task.get("worker_outcomes")
+    if not isinstance(receipts, Mapping):
+        return set()
+    state_file = _resolve_runtime_guard_paths(status_file, os.environ if environ is None else environ)[0]
+    try:
+        runtime_state = read_state_document(state_file)
+    except (OSError, ValueError):
+        return {str(run_id) for run_id in receipts}  # Nobody can tell which ones are still needed.
+    maintenance = (runtime_state or {}).get("maintenance")
+    awaiting: set[str] = set()
+    for records in (
+        (runtime_state or {}).get("workers"),
+        maintenance.get("pruned_worker_evidence") if isinstance(maintenance, Mapping) else None,
+    ):
+        for run_id, record in (records.items() if isinstance(records, Mapping) else ()):
+            if not isinstance(record, Mapping) or not (
+                delivery_is_unsettled(record)
+                or str(record.get("status") or "").strip().lower() not in TERMINAL_WORKER_STATUSES
+            ):
+                continue
+            settled = delivery_receipt(run_id, record, task)
+            if settled is not None:
+                awaiting.add(settled[0])
+    return awaiting
+
+
+def _lease_is_for_coordination(lease: Mapping[str, Any]) -> bool:
+    """A chair or planning run looks after the board; its lease is for no card in particular."""
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    if metadata.get("dispatch_role") in {"owner", "reviewer"}:
+        return False
+    return (
+        lease.get("role") == "chair"
+        or metadata.get("control_role") == "chair"
+        or str(metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
+    )
+
+
+def _lease_scopes_are_current(lease: Mapping[str, Any], card: Mapping[str, Any]) -> bool:
+    """Whether the card still grants all it did when this lease was taken.
+
+    Scopes only change while nobody holds the card, so a lease from before a
+    change has ended, whatever became of its receipt and its record.
+    """
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    given = _extract_snapshot_task(snapshot) or {}
+    if (given.get("write_scope_version") or 0) != (card.get("write_scope_version") or 0):
+        return False
+    return all(scope in (card.get("write_scopes") or []) for scope in given.get("write_scopes") or [])
+
+
 def guard_run_lease(
     state: Mapping[str, Any],
     command: str,
@@ -1493,7 +1584,7 @@ def guard_run_lease(
     status_file: Path,
     environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Refuse a run without a lease, or on another card than its lease is for.
+    """Refuse a run without a lease, on another card than its lease is for, or on scopes that moved since.
 
     A run that has ended has no lease; its scopes may belong to someone else by
     now. Receipts and worker history are bounded, so finding no trace of a run
@@ -1547,14 +1638,22 @@ def guard_run_lease(
             f"Run {run_id} holds no lease: it ended long ago or was never dispatched. Wait for a new dispatch, "
             "or leave ORCH_RUN_ID out if this is not a dispatched run"
         )
-    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
-    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
     leased_ids = _extract_worker_task_ids(lease)[1]
-    if metadata.get("dispatch_role") in {"owner", "reviewer"} and leased_ids and (
-        not args or str(args[0]).strip() not in leased_ids
-    ):
+    if _lease_is_for_coordination(lease) or not leased_ids:
+        return
+    task_id = str(args[0]).strip() if args else ""
+    if task_id not in leased_ids:
         raise SystemExit(
             f"Run {run_id} was dispatched for {', '.join(sorted(leased_ids))} and cannot mutate a different task"
+        )
+    # Recording that the delivery is over takes no scope and is the only way to settle it.
+    is_closing = command == "progress" and str(env.get(DELIVERY_FINAL_ENV) or "").strip() == "1"
+    card = tasks_by_id.get(task_id)
+    if card is not None and not is_closing and not _lease_scopes_are_current(lease, card):
+        raise SystemExit(
+            f"Run {run_id} was dispatched before the write_scopes of {task_id} changed and may not work on it any "
+            f"more. Wait for a new dispatch; to report this one as over, set {DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} "
+            f"for ai-status.sh progress {task_id} <reason>"
         )
 
 
@@ -1615,7 +1714,7 @@ def _extract_worker_task_ids(worker: Mapping[str, Any]) -> tuple[str, set[str]]:
     candidates: list[str] = []
 
     def add(val: Any) -> None:
-        text = str(val or "").strip()
+        text = _task_id_text(val, f"the card of worker {worker.get('run_id') or '<unknown>'}")
         if text and text not in candidates:
             candidates.append(text)
 
@@ -1640,7 +1739,7 @@ def _extract_event_task_ids(event: Mapping[str, Any]) -> tuple[str, set[str]]:
     candidates: list[str] = []
 
     def add(val: Any) -> None:
-        text = str(val or "").strip()
+        text = _task_id_text(val, f"the card of queued event {event.get('event_id') or '<no-id>'}")
         if text and text not in candidates:
             candidates.append(text)
 
@@ -1921,7 +2020,7 @@ def _guard_runtime_and_approvals(
                     raise SystemExit(
                         f"Cannot verify runtime queue event {event_id!r}: malformed record"
                     )
-                rtid = str(record.get("task_id") or "").strip()
+                rtid = _task_id_text(record.get("task_id"), f"runtime queue event {event_id!r}")
                 rstatus = str(record.get("status") or "").strip().lower()
                 if rstatus not in {"completed", "failed"}:
                     if rtid in id_set:
@@ -1971,8 +2070,8 @@ def _guard_runtime_and_approvals(
             )
         raw_status = item.get("status")
         norm_status = str(raw_status or "pending").strip().lower()
-        item_task_id = str(item.get("task_id") or "").strip()
-        worker_run_id = str(item.get("worker_run_id") or "").strip()
+        item_task_id = _task_id_text(item.get("task_id"), "whose a pending approval is")
+        worker_run_id = _task_id_text(item.get("worker_run_id"), "whose a pending approval is")
         worker_tids: set[str] = set()
         if worker_run_id:
             for record in leases.get(worker_run_id, ()):
@@ -2289,7 +2388,7 @@ def _guard_board_handoffs_and_deliverables(
         for handoff in handoffs:
             if not isinstance(handoff, dict):
                 raise SystemExit("Cannot verify board handoffs: malformed handoff entry")
-            htid = str(handoff.get("task_id") or "").strip()
+            htid = _task_id_text(handoff.get("task_id"), "a board handoff")
             if htid in id_set and str(handoff.get("status") or "").strip().lower() != "done":
                 raise SystemExit(
                     f"Cannot transfer write_scope: {htid} has a pending board handoff"
@@ -2392,14 +2491,18 @@ def _verify_lossless_directory_split(
             f"Cannot prove lossless directory split for {dir_scope!r}: directory has no files to verify coverage"
         )
 
+    # A file name can hold pattern characters. Landing reads those in a scope as a
+    # pattern, so a scope that spells such a name out does not cover the file.
+    in_scope = _landing_in_scope()
     partition = list(transferred_in_dir) + list(remaining_in_dir)
     uncovered = sorted(
-        path for path in existing_files if not any(scope_contains(scope, path) for scope in partition)
+        path for path in existing_files if not any(in_scope(path, scope) for scope in partition)
     )
     if uncovered:
         preview = ", ".join(uncovered[:10])
         raise SystemExit(
-            f"Lossless directory split failed for {dir_scope!r}: uncovered file(s): {preview}"
+            f"Lossless directory split failed for {dir_scope!r}: uncovered file(s): {preview}. "
+            "A name with *, ? or [ is only covered by a scope for a directory above it"
         )
     return frozenset(existing_files)
 

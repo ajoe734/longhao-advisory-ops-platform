@@ -28,6 +28,7 @@ from control_plane.usecases.write_scope_transfer import (
     guard_task_board_pre_mutation,
     locked_transfer_commit_guards,
     reconcile_pending_transfer_audits,
+    receipts_awaiting_settlement,
     transfer_committed_on_disk,
     transfer_id_in_audit_log,
     write_pending_transfer_audit_sidecar,
@@ -122,7 +123,7 @@ class TaskBoardCommandExecutor:
                         handler_globals["append_log"] = orig_append_log
                 for entry in buffered_logs:
                     orig_append_log(entry)
-            self._record_worker_outcome(state, command, args)
+            self._record_worker_outcome(state, command, args, status_file=self.runtime.status_file)
             if transfer_log_entry is not None:
                 self._commit_transfer(state_before, state, transfer_log_entry)
             else:
@@ -288,7 +289,9 @@ class TaskBoardCommandExecutor:
                 raise SystemExit("Engineering generation changed; discard stale attempt")
 
     @staticmethod
-    def _record_worker_outcome(state: dict[str, Any], command: str, args: list[str]) -> None:
+    def _record_worker_outcome(
+        state: dict[str, Any], command: str, args: list[str], *, status_file: Path | None = None,
+    ) -> None:
         # Store evidence with the canonical transaction, never infer success from
         # the activity log (which may survive a rolled-back command).
         outcomes = {"handoff": "advanced", "approve": "advanced", "reopen": "advanced",
@@ -329,7 +332,7 @@ class TaskBoardCommandExecutor:
         # A long external wait must not evict the only same-generation
         # approval needed to verify an integrated development dependency.
         if len(receipts) > 32:
-            keep_ids: set[str] = set()
+            keep_ids = {run_id}
             if task.get("status") == "acceptance":
                 approval_id = current_approval_id(task)
                 if approval_id:
@@ -337,6 +340,9 @@ class TaskBoardCommandExecutor:
             req = task.get("acceptance_review_request")
             if isinstance(req, dict) and req.get("system_block_run_id"):
                 keep_ids.add(str(req["system_block_run_id"]))
+            if status_file is not None:
+                # Until the supervisor has settled a delivery, its receipt is all that says it ended.
+                keep_ids |= receipts_awaiting_settlement(task, status_file=status_file)
             while len(receipts) > 32:
                 evict = next((key for key in receipts if key not in keep_ids), None)
                 if evict is None:

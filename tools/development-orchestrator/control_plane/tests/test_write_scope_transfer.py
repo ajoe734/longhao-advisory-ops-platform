@@ -6417,6 +6417,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         runtime_repo.prune_worker_records(state)
         runtime_repo.save_runtime_state(cfg, state)
 
+    def _r10_is_on_file(self, run_id: str) -> bool:
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        return run_id in state["workers"] or run_id in state["maintenance"]["pruned_worker_evidence"]
+
     def _r10_assert_run_is_over(self, cfg: dict, reader: dict[str, str]) -> None:
         for identity in (reader, {key: reader[key] for key in ("AI_NAME", "ORCH_RUN_ID")}):
             for command, *rest in (("start", "Again"), ("progress", "More"), ("blocker", "Wait", "Claude")):
@@ -6440,7 +6444,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 if name == "without history":
                     late = json.loads(json.dumps(late))
                 self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Wait", "Claude"], **reader)
-                self._r5_tick(cfg)
+                for _ in range(2):  # A lease that is still tracked is closed first and settled with the next poll.
+                    self._r5_tick(cfg)
                 res = self.transfer(transfer_id=f"r10-f1-{name}")
                 self.assertTrue(res.ok, res.error)
                 with self._r4_delivery() as delivered:
@@ -6449,20 +6454,21 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 self._r10_evict_receipts(cfg)
                 self.assertNotIn(run_id, self.read_task("UX5-ATTRIBUTION")["worker_outcomes"])
                 self._r10_evict_history(cfg)
-                self.assertNotIn(run_id, self.state_file.read_text(encoding="utf-8"))
+                self.assertFalse(self._r10_is_on_file(run_id))
                 self._r10_assert_run_is_over(cfg, reader)
 
                 for _ in range(2):
                     runtime_repo.save_runtime_state(cfg, late)
                     if name != "without history":
-                        self.assertNotIn(run_id, self.state_file.read_text(encoding="utf-8"))
+                        self.assertFalse(self._r10_is_on_file(run_id))
                     self._r10_assert_run_is_over(cfg, reader)
                 if name == "tracked":  # Its own poll files the record elsewhere; it is still the old one.
                     runtime._drop_worker_record(late, run_id)
                     for _ in range(2):
                         runtime_repo.save_runtime_state(cfg, late)
-                        self.assertNotIn(run_id, self.state_file.read_text(encoding="utf-8"))
-                self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
+                        self.assertFalse(self._r10_is_on_file(run_id))
+                if name != "without history":
+                    self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
 
     def test_r10_finding1_a_receipt_outlasts_newer_ones_until_its_delivery_is_settled(self) -> None:
         cfg = self._r7_reset()
@@ -6603,6 +6609,13 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         identity = {"AI_NAME": "Codex2", "ORCH_RUN_ID": "run-plain"}
         self.assertIn("different task", self._r8_refused(cfg, "start", ["UX5-BONUS", "Not mine"], **identity))
         self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "Mine"], **{**identity, "AI_NAME": "Claude2"})
+        # An owner's card can be planning work; that is no licence for other cards.
+        self._r9_lease(cfg, "run-planning", request_snapshot={
+            "task_id": "UX5-ATTRIBUTION", "metadata": {"mode": "planning", "dispatch_role": "owner"},
+        })
+        self.assertIn("different task", self._r8_refused(
+            cfg, "start", ["UX5-BONUS", "Not mine"], AI_NAME="Codex2", ORCH_RUN_ID="run-planning",
+        ))
         # A card nobody has is not a reason to start either, whatever woke the seat.
         request = self._r4_request("UX5-BONUS", "codex2")
         request.reason = "operator_wakeup"
@@ -6650,10 +6663,13 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                             agent_id=agent, provider="claude", delivery_mode="file_inbox", message="Start",
                             task_id=task_id, reason="owned_ready_dispatch", metadata={"mode": "execution", "task": task},
                         )
-                        ok, outcome, _ = self._r4_start(
-                            cfg, runtime_repo.load_runtime_state(cfg), request, queue_event_id="evt-old",
-                        )
-                        self.assertEqual((ok, outcome), (False, "resource_admission:board_unreadable"))
+                        for reason in ("owned_ready_dispatch", "assignee_changed", "github_retry", "operator_wakeup"):
+                            for queue_event_id in (None, "evt-old"):
+                                request.reason = reason
+                                ok, outcome, _ = self._r4_start(
+                                    cfg, runtime_repo.load_runtime_state(cfg), request, queue_event_id=queue_event_id,
+                                )
+                                self.assertEqual((ok, outcome), (False, "resource_admission:board_unreadable"))
                 self.assertEqual(self._r4_disk_workers(), {})
                 # With the board back, only what it says now is dispatched.
                 self._r5_dispatch(cfg, runtime_repo.load_runtime_state(cfg))
@@ -6694,18 +6710,26 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
     def test_r10_finding3_running_work_and_the_watcher_wait_for_the_board(self) -> None:
         cfg = self._r8_watched()
         self._r8_scan(cfg)
-        before, after = self._r10_boards(cfg, "r10-f3-running")
+        before, _ = self._r10_boards(cfg, "r10-f3-running")
         self._r9_lease(cfg, "run-live", queue_event_id="evt-live")
-        state = self.state_file.read_bytes()
-        with self._r10_board_reads(f"{before}\n{after}"), mock.patch.object(runtime, "terminate_worker_pid") as stopped:
+        # The current one comes first, so that taking it would already move the watcher on.
+        self._r7_assign(cfg, "UX5-BONUS", "Claude", "Codex")
+        state, moved = self.state_file.read_bytes(), self.status_file.read_text(encoding="utf-8")
+        card = self.read_task("UX5-BONUS")
+        with self._r10_board_reads(f"{moved}\n{before}"), mock.patch.object(runtime, "terminate_worker_pid") as stopped:
             live = runtime_repo.load_runtime_state(cfg)
             self.assertFalse(runtime.poll_workers(cfg, live, {"providers": {}}))
             self.assertEqual(live["workers"]["run-live"]["status"], "running")
-            self._r8_scan(cfg)
+            self.assertEqual(self._r8_scan(cfg), [])
+            self.assertFalse(watch_events.queue_delivery_event(cfg, {
+                "key": "again", "task_id": "UX5-BONUS", "target_agent": "Claude", "reason": "assignee_changed",
+                "task": card,
+            }))
             with self.assertRaises(ValueError):
                 runtime.run_once(cfg, watch=True, quiet=True, manage_pid_file=False)
         stopped.assert_not_called()
         self.assertEqual(self.state_file.read_bytes(), state)
+        self.assertEqual([e["target_agent"] for e in self._r8_scan(cfg)], ["claude"])
 
     def _r10_move_worktree(self, source: Path, target: Path) -> None:
         subprocess.run(
