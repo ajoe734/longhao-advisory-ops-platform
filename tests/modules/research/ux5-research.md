@@ -613,3 +613,38 @@ agora_review 158、research 58、report_signature 131、qa 627 均全數通過�
 exit 0。沿用 UX5-KPI-DEV-27 修復，未移入其程式或變更驗證、契約、migration、正式設定。
 本次只記錄證據。待 #684 修正合入 dev 後同步、回歸、快檢及重新交審。
 `operational_acceptance_sha`、`ux_v5_acceptance_report` 仍待驗收，未執行真實外部整合。
+
+### #681 同步後複驗與新候選交接
+
+原候選 `4392779ecab8ccaaf7913ca142753fb4842d9db5`、舊失敗與接手點
+`f5773e2e0c69615856875e793d4b8f6bf1ac57a7` 都在歷史中。
+正常合併 `origin/dev@2a3368bcf5ddd06321de397378f39c1f663351a5`（含 `a3738cf1`）得
+`bfee6f6dd00a1367533cfb10154ea796f2c83161`。與此基底相比 analytics 程式和測試零差異。
+本輪僅增加模組測試及證據，無契約、資料庫遷移或正式設定變更。前文的逐步差異及歷次退修表保留。
+
+| 項目 | 本輪核對與結果 | 仍需查證 |
+| --- | --- | --- |
+| #681 CRM 422、#609 改派與隔離 | 原失敗命令中的歷史快照、會員改派及兩組承辦授權案例在本輪 QA 通過。CRM 修復來自 #684 | 同候選完整 CI |
+| UC-06-A | E2E `uc06_a_n01`、`second_review` 通過。原稿不改，依版本政策覆核，合成供應者回傳後自動發布一次 | 第二覆核政策核定 |
+| UC-06-B | `ResearchWorkbench.upload`、`download` 走正式 HTTP。原有解析、過舊、無變更、私密內容、差異與重播通過。新增 `test_foreign_base_with_current_etag_preserves_both_cases_and_all_files`，另一案件的有效版本搭配正確 ETag 仍回 409，M07 和檔案清單不變。改回正確基底可用同一鍵成功，逐一下載兩案三份文件核對完整位元組與兩種摘要。新增覆蓋，未發現產品缺陷 | 正式檔案持久化與隱私政策 |
+| UC-06-C、D | SUB G1–G11、LOCK、E2E `uc06_d` 通過。退回問題待原職務解除，拒絕版本可再修，不採用結案。新資訊、資格或衝突改變時阻擋舊確認，接手須重看 | 見前文正式主機取鎖條件 |
+| UC-07-A、B | E2E `uc07_a`、`uc07_b` 與 SIGN 通過。核對版本、簽署證據和建議連結，逾時只查原筆，明確未成立才可重試，摘要衝突隔離 | BIZ-SIG-01 公司及法遵具名決議、供應者查詢契約 |
+| UC-07-C、D | E2E `uc07_c`、`uc07_d` 與 SIGN 通過。阻塞保留簽署，原件恢復後只發布一次，改版不沿用。批次固定項目與排除理由，拒絕混案、重複及欠缺意思確認 | 正式可讀端與供應者未驗 |
+| S06.1、S06.2、S07.1、S07.2 | PAGE、QUAL、SIGN 與診斷 DOM 回歸通過，含拒絕、改版與待查。1440 測試新增 `SigningOutcome.query` → `SignWorkspace.refresh`，待查不能重簽，僅可 POST 原版 signature-query，核驗與發布阻塞分列。TAP 標示 UX5_SHA | Chrome zh-TW 1440×900、1280×800 由同 SHA 的 ux5-uat 執行，本機兩項跳過。HTTP 回覆為合成資料，不能代替正式環境 |
+| operational_acceptance_sha | 待獨審、CI 與合併後依原生流程收證 | 不以分支 SHA 代填 |
+| ux_v5_acceptance_report | 待同版實測及逐項引用，以上為回歸紀錄 | 另列 Windows、正式簽署方法、外部服務與儲存缺件 |
+
+重現時設 `export PYTHONPATH=.:apps/api/src`。以下 Python 測試使用
+`python3 -m pytest -q --tb=short`，各目錄分開執行。模組及 QA 組於 `bfee6f6d` 開始收集，
+新增測試另跑。各組均有 Starlette TestClient 棄用警告。
+
+| 命令或 pytest 參數 | 版本、結果（均 exit 0） |
+| --- | --- |
+| `tests/modules/{research,agora_review,report_signature,decision}` 各跑一次 | `bfee6f6d` 依序 58、158、131、169 passed，Decision 包含 PostgreSQL 160002 的 20 例 |
+| `tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering qa/test_ux_v{4_recovery,5_foundation,5_research}.py` | `bfee6f6d` 76 passed |
+| `tests/modules/research/test_ux5_upload_recovery.py -k foreign` | `5d7f758d` 測試內容，1 passed、3 deselected |
+| `tests/modules/research/test_ux5_upload_recovery.py` 加上前述 CRM 單例 | `39e59425fabc1b8f62875b53c62d756c1c9b43fc` 5 passed，與前列重複者不累計 |
+| `node --test --test-concurrency=1 tests/modules/{research,report_signature,decision}/ux5-*.test.mjs apps/admin/tests/research-layout.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs` | `5d7f758d` 的 DOM 內容，377 passed、2 skipped。更新 1440 後另跑 `node --check apps/admin/tests/research-layout.test.mjs` 通過及 `node --test apps/admin/tests/research-layout.test.mjs` 2 skipped |
+| `python3 scripts/validate_docs.py`、`python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 -m longhao_platform.main --check` | `39e59425` 通過，335 個操作、654 個 schema、76 個事件、14 個 SQL 檔語法、14 個模組載入。未執行正式 migration |
+
+候選的最後提交只更新本表。完整 SHA、同版 CI 與交接紀錄見 [PR #681](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/681) 及原生候選紀錄。
