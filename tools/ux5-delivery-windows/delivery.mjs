@@ -1,3 +1,4 @@
+import { crc32, inflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -65,6 +66,30 @@ export function fixture(name) {
   return { index, route, row, lookup, answer, actor };
 }
 
+function checkPng(png) {
+  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  assert.equal(png.toString("ascii", 12, 16), "IHDR");
+  assert.equal(png.readUInt32BE(16), 1440);
+  assert.equal(png.readUInt32BE(20), 900);
+  assert.equal(png[24], 8);
+  assert.ok([2, 6].includes(png[25]));
+  const parts = [];
+  for (let offset = 8; offset < png.length;) {
+    const end = offset + 8 + png.readUInt32BE(offset);
+    const type = png.toString("ascii", offset + 4, offset + 8);
+    assert.equal(crc32(png.subarray(offset + 4, end)), png.readUInt32BE(end));
+    if (type === "IDAT") parts.push(png.subarray(offset + 8, end));
+    offset = end + 4;
+    if (type === "IEND") {
+      assert.equal(offset, png.length);
+      const size = 900 * (1 + 1440 * (png[25] === 2 ? 3 : 4));
+      assert.equal(inflateSync(Buffer.concat(parts), { maxOutputLength: size }).length, size);
+      return;
+    }
+  }
+  assert.fail("truncated PNG");
+}
+
 export function validate(record, identity, dir) {
   assert.deepEqual(record.identity, identity);
   assert.match(record.version, /^\d+\.\d+\.\d+\.\d+$/);
@@ -80,14 +105,14 @@ export function validate(record, identity, dir) {
     for (const phrase of r.assertions) assert.ok(r.text.includes(phrase), phrase);
     const png = readFileSync(join(dir, r.name + ".png"));
     assert.equal(sha(png), r.digest);
-    assert.equal(png.readUInt32BE(16), 1440);
-    assert.equal(png.readUInt32BE(20), 900);
+    checkPng(png);
     images.add(r.digest);
     const i = names.indexOf(r.name);
     const api = i === 4 || i === 5 ? "/api/v1/publications/" : "/api/v1/deliveries";
     assert.ok(r.requests.some(x => x.path.startsWith(api) && x.method === "GET"));
     assert.ok(r.requests.every(x => x.status === 200 || x.status === 202));
     if (i === 7) assert.ok(r.requests.some(x => x.path.includes("check_delivery_id=" + r.id)));
+    assert.deepEqual(r.counts, requestCounts(r.requests));
     const writes = r.requests.filter(x => x.method !== "GET");
     assert.equal(writes.length, i === 1 ? 1 : 0);
     if (i === 1) {
@@ -102,6 +127,11 @@ export function validate(record, identity, dir) {
     }
   }
   assert.equal(images.size, 8);
+}
+
+function requestCounts(requests) {
+  return { lookups: requests.filter(x => x.path.endsWith("/reconciliation")).length,
+    redrives: requests.filter(x => x.path.endsWith("/redrive")).length };
 }
 
 async function capture(browser, name, identity, dist, dir) {
@@ -153,6 +183,7 @@ async function capture(browser, name, identity, dist, dir) {
     } catch (e) { r.errors.push(String(e)); r.status = "failed"; }
     await page.close();
   }
+  r.counts = requestCounts(r.requests);
   return r;
 }
 
