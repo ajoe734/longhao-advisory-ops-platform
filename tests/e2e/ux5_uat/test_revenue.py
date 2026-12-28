@@ -1,6 +1,7 @@
 """S15.2 socket-free API and App replay. Offline samples cannot grant browser credit."""
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
 from functools import cache
 import json
 import os
@@ -21,6 +22,13 @@ ENTRY = "/admin/?as=finance-operator#/finance/revenue"
 PHASES = ("list", "calculated", "posted", "denied", "denied_detail")
 COMMANDS = dict.fromkeys((*receipt.SETUP, "revenue"), 0)
 image = cache(png)
+
+
+def share_of(entry, month_end):
+    """UC-15-B by hand: a year billed at 34285.71 TWD untaxed, by days served in the first month, in whole TWD."""
+    first, last = date.fromisoformat(entry["service_period_start"]), date.fromisoformat(entry["service_period_end"])
+    amount = int(Decimal("34285.71") * (date.fromisoformat(month_end) - first).days / (last - first).days)
+    return str(amount), str(Decimal("34285.71") - amount)
 
 
 def exercise(client, actors, width):
@@ -66,10 +74,17 @@ def exercise(client, actors, width):
         row, = [r for r in rows if r["state"] == phase]
         path = base + "/" + row["id"]
         detail = read(path)
-        assert detail["body"] == row and detail["etag"] == f'"{row["version"]}"'
+        assert row.items() <= detail["body"].items() and detail["etag"] == f'"{row["version"]}"'
+        assert set(detail["body"]) - set(row) == {"entries", "exceptions", "superseded"}
+        assert detail["body"]["exceptions"] == [] and detail["body"]["superseded"] is False
         step(phase, [detail], ["Tab"] * (1 + rows.index(row)) + ["Enter"])
-    assert row["recognized_untaxed_total"] == dict(amount="34285.71", currency="TWD")
-    assert row["deferred_remaining"] == dict(amount="1714.29", currency="TWD")
+    entry, = detail["body"]["entries"]
+    share, deferred = share_of(entry, row["period_end"])
+    assert 0 < int(share) < 34285.71 / 11
+    assert row["recognized_untaxed_total"] == entry["amount"] == dict(amount=share, currency="TWD")
+    assert row["deferred_remaining"] == entry["prepayment_remaining"] == dict(amount=deferred, currency="TWD")
+    assert entry["collected"] == dict(amount="36000", currency="TWD")
+    assert (entry["recognized_from"], entry["recognized_to"]) == (entry["service_period_start"], row["period_end"])
     assert row["entry_count"] == len(row["journal_ids"]) == 1
     step("denied", [read(listing, "sales"), read(metrics, "sales")], [])
     step("denied_detail", [read(path, "sales")], ["Enter"])
@@ -244,7 +259,7 @@ for (const check of trace.checks) {
       samples.push(view);
       requests.steps.push(step);
       if (phase === "posted") {
-        const forged = { ...row, deferred_remaining: { amount: "1714.290001", currency: "TWD" } };
+        const forged = { ...row, deferred_remaining: { ...row.deferred_remaining, amount: row.deferred_remaining.amount + "0001" } };
         assert.ok(!matchesRevenue(view, rows, forged, problems, lookup));
       }
       if (denied) {
@@ -397,7 +412,10 @@ def test_display_error_must_fail(mounted, phase, field):
     check = checks[-1]
     view = check["steps"][PHASES.index(phase)]["view"]
     if field == "fields":
-        view[field][0] = view[field][0].replace("1714.29 TWD", "1714.290001 TWD")
+        posted, = [r for r in world["rows"] if r["state"] == "posted"]
+        deferred = posted["deferred_remaining"]["amount"]
+        assert deferred + " TWD" in view[field][0]
+        view[field][0] = view[field][0].replace(deferred + " TWD", deferred + "0001 TWD")
     elif field == "deniedText":
         view[field] += world["journal"]
     else:
@@ -409,16 +427,20 @@ def test_display_error_must_fail(mounted, phase, field):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("recognized_untaxed_total", dict(amount="34285.710001", currency="TWD")),
-    ("recognized_untaxed_total", dict(amount=34285.71, currency="TWD")),
-    ("deferred_remaining", dict(amount="1714.29000000000001", currency="TWD")),
-    ("deferred_remaining", dict(amount="1714.29", currency="USD")),
+    # The whole prepayment, which was wrongly recognized in the first month before UC-15-B was applied.
+    ("recognized_untaxed_total", lambda m: dict(m, amount="34285.71")),
+    ("recognized_untaxed_total", lambda m: dict(m, amount=m["amount"] + ".000001")),
+    ("recognized_untaxed_total", lambda m: dict(m, amount=float(m["amount"]))),
+    ("deferred_remaining", lambda m: dict(m, amount=m["amount"] + "000000000000001")),
+    ("deferred_remaining", lambda m: dict(m, currency="USD")),
     ("recognition_policy_version", "other"), ("version", 1), ("entry_count", True),
-    ("period_start", "2000-01-01"), ("calculation_manifest_sha256", "0" * 64), ("journal_ids", []),
+    ("period_start", "2000-01-01"), ("accounting_date", "2000-01-01"), ("policy_status", "approved"), ("dry_run", True),
+    ("calculation_manifest_sha256", "0" * 64), ("journal_ids", []),
 ])
 def test_detail_must_match_original_even_with_new_digest(mounted, field, value):
     context, _, trace, world = deepcopy(mounted)
     http = trace["checks"][0]["steps"][2]["http"][0]
+    value = value(http["body"][field]) if callable(value) else value
     http["body"][field] = value
     world["http"][4]["sha256"] = receipt.canonical(http)
     with pytest.raises(ValueError, match="wrong revenue request"):
@@ -433,6 +455,7 @@ def test_detail_must_match_original_even_with_new_digest(mounted, field, value):
     "extra", "missing", "unbound", "snapshot", "as_of", "metrics", "economics", "analytics denied",
     "extra denied", "audit", "reused", "stale", "actor", "etag", "keys", "ledger", "cross tenant",
     "denied data", "denied status", "write", "external", "reads", "swapped", "summary", "currency",
+    "service days", "billed source", "unknown policy",
 ])
 def test_reads_are_closed_and_bound(mounted, fault):
     context, _, trace, world = deepcopy(mounted)
@@ -470,7 +493,7 @@ def test_reads_are_closed_and_bound(mounted, fault):
     elif fault == "keys":
         posted["keys"] = ["Enter"]
     elif fault == "ledger":
-        world["lines"][1][2] = "34285.72"
+        world["lines"][1][2] += ".01"
     elif fault == "cross tenant":
         world["denials"][0]["tenant"] = receipt.TENANT
     elif fault == "denied data":
@@ -485,6 +508,14 @@ def test_reads_are_closed_and_bound(mounted, fault):
         page["body"]["items"].pop()
     elif fault == "currency":
         page["body"]["items"][0]["recognized_untaxed_total"]["currency"] = "USD"
+    elif fault == "service days":
+        posted["http"][0]["body"]["entries"][0]["recognized_to"] = "2000-01-01"
+    elif fault == "billed source":
+        posted["http"][0]["body"]["entries"][0]["collected"]["amount"] = "34285.71"
+    elif fault == "unknown policy":
+        for row in (*world["rows"], *page["body"]["items"], calculated["http"][0]["body"]):
+            if row["state"] == "calculated":
+                row["recognition_policy_version"] = "synthetic-unapproved"
     else:
         pytest.fail(fault)
     # Re-hash changed HTTP to exercise semantic checks as well as the ASGI binding.

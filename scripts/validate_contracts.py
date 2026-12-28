@@ -70,7 +70,17 @@ def main():
         parameters = [p.get("$ref", "") for p in operation["parameters"]]
         if op["method"] != "get":
             require("#/components/parameters/IdempotencyKey" in parameters, "Mutation missing replay protection")
-        if op["compare_and_set"]:
+        if op["method"] == "post" and operation.get("x-synthetic-only"):
+            create = op["operation_id"].startswith("create_")
+            name = "PayableCreateIfMatch" if create else "PayableIfMatch"
+            require(op["compare_and_set"] and f"#/components/parameters/{name}" in parameters, "Payable missing CAS")
+            header = spec["components"]["parameters"][name]
+            require(header["in"] == "header" and header["name"] == "If-Match" and header["required"],
+                    "Payable CAS must be a required If-Match header")
+            version = Draft202012Validator(header["schema"])
+            require(version.is_valid('"0"') == create and version.is_valid('"1"') != create
+                    and not version.is_valid('W/"1"'), "Payable requires a strong, operation-specific version")
+        elif op["compare_and_set"]:
             require("#/components/parameters/IfMatch" in parameters, "Mutation missing CAS")
         fixture = fixtures[op["operation_id"]]
         for side in ("request", "response"):

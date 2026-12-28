@@ -14,7 +14,7 @@ HTTP status fails the run instead of hiding behind the xfail.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -2650,7 +2650,9 @@ def test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_cont
     }).body
     assert rev_run["entry_count"] == 1
     assert rev_run["exception_count"] == 1
-    assert rev_run["recognized_untaxed_total"]["amount"] == active["untaxed"]
+    # The run covers the first 40 service days, booked in whole dollars.
+    start, end = (date.fromisoformat(active[f"service_period_{side}"][:10]) for side in ("start", "end"))
+    assert Decimal(rev_run["recognized_untaxed_total"]["amount"]) == Decimal(active["untaxed"]) * 40 // (end - start).days
 
 
 def test_uc04_d_n01_future_termination_keeps_the_service_until_its_effective_date(harness, monkeypatch):

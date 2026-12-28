@@ -1,0 +1,507 @@
+name: UX5 Match Windows and PG16 evidence
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux5-match-windows.yml"
+      - "tools/ux5-match-windows/**"
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Windows browser evidence scope"
+        type: choice
+        default: full
+        options:
+          - pilot
+          - full
+
+permissions:
+  contents: read
+
+jobs:
+  ux5-match-windows:
+    # Uses only synthetic identities and 127.0.0.1 inside this hosted runner.
+    # Never run for forks or with secrets.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [chrome, msedge]
+    runs-on: windows-latest
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      SCOPE: ${{ inputs.scope || 'full' }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Keep checked out bytes and long paths unchanged
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Check out tool candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TOOL_SHA }}
+          path: tool
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out pinned product revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tool and product full SHAs separately
+        run: |
+          set -euo pipefail
+          actual_tool=$(git -C tool rev-parse HEAD)
+          actual_product=$(git -C product rev-parse HEAD)
+          echo "tool_sha=$actual_tool expected=$TOOL_SHA"
+          echo "product_sha=$actual_product expected=$PRODUCT_SHA"
+          test "$actual_tool" = "$TOOL_SHA"
+          test "$actual_product" = "$PRODUCT_SHA"
+          test "$actual_tool" != "$actual_product"
+          test -z "$(git -C product status --porcelain)"
+          {
+            echo "### UX5 Match Windows evidence (${{ matrix.channel }})"
+            echo
+            echo "- Run \`$GITHUB_RUN_ID\`, attempt \`$GITHUB_RUN_ATTEMPT\`"
+            echo "- Scope: \`$SCOPE\`"
+            echo "- Product SHA (pinned): \`$actual_product\`"
+            echo "- Tool SHA: \`$actual_tool\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.23.5"
+          package-manager-cache: false
+
+      - name: Normalize Windows long paths and confirm browser binary
+        env:
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          set -euo pipefail
+          test -z "$(env | grep -i '^LONGHAO_' || true)"
+          python -X utf8 -B -c '
+          import os, platform, sys
+          from pathlib import Path
+          assert sys.platform == "win32" and platform.system() == "Windows"
+          assert sys.version_info[:2] == (3, 12) and sys.maxsize > 2**32
+          runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          local_appdata = Path(os.environ["LOCALAPPDATA"]).resolve()
+          for name, path in (("TEMP", runner_temp), ("TMP", runner_temp), ("LOCALAPPDATA", local_appdata)):
+              assert path.is_dir() and "~" not in str(path) and path == path.resolve(), (name, path)
+          channel = os.environ["CHANNEL"]
+          if channel == "msedge":
+              roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), str(local_appdata)]
+              paths = [Path(r) / "Microsoft/Edge/Application/msedge.exe" for r in roots if r]
+          else:
+              roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), str(local_appdata)]
+              paths = [Path(r) / "Google/Chrome/Application/chrome.exe" for r in roots if r]
+          found = next((p for p in paths if p.is_file()), None)
+          assert found is not None, f"{channel} binary not found in {paths}"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"TEMP={runner_temp}\nTMP={runner_temp}\nLOCALAPPDATA={local_appdata}\n")
+          print("Windows:", platform.system(), platform.version())
+          print("Browser:", found)
+          '
+          echo "Node: $(node --version)"
+
+      - name: Run offline tool checks
+        working-directory: tool/tools/ux5-match-windows
+        run: |
+          set -euo pipefail
+          node --check match.mjs
+          node --test test_match.mjs
+          python -X utf8 -B -m py_compile run_match.py test_receipt.py
+          python -X utf8 -B -m unittest discover -s . -p 'test_receipt.py' -v
+
+      - name: Install pinned product Python dependencies
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/api-pkg"
+          cp -r product/apps/api "$RUNNER_TEMP/api-pkg"
+          python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/api-pkg"
+
+      - name: Build pinned product admin app
+        working-directory: product/apps/admin
+        run: |
+          set -euo pipefail
+          npm install --ignore-scripts --no-package-lock --no-audit --no-fund
+          npm run build
+
+      - name: Collect UC-03 and S03.1/S03.2 evidence in headed browser
+        id: collect
+        timeout-minutes: 35
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/ux5-match-${{ matrix.channel }}"
+          mkdir -p "$out"
+          status=0
+          python -X utf8 -B tool/tools/ux5-match-windows/run_match.py collect \
+            --product-dir product \
+            --runtime-dir "$out/runtime" \
+            --output "$out/evidence" \
+            --channel "${{ matrix.channel }}" \
+            --product-sha "$PRODUCT_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --scope "$SCOPE" 2>&1 | tee "$out/console.txt" || status=$?
+          digest=$(sed -n 's/^Receipt SHA256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$out/console.txt" | head -n 1)
+          echo "receipt=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "- \`run_match.py collect\` exit code: \`$status\`"
+            echo "- Receipt SHA-256 (console): \`${digest:-missing}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 0 ] && [ -z "$digest" ]; then
+            echo "Error: collector exited 0 but console Receipt SHA256 missing" >&2
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Confirm product checkout stayed clean
+        if: always()
+        run: |
+          set -euo pipefail
+          dirty=$(git -C product status --porcelain --ignored=no)
+          if [ -n "$dirty" ]; then
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
+
+      - name: Verify receipt integrity with console digest
+        if: always() && steps.collect.outputs.receipt != ''
+        env:
+          RECEIPT_SHA: ${{ steps.collect.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5-match-${{ matrix.channel }}"
+          python -X utf8 -B tool/tools/ux5-match-windows/run_match.py verify \
+            --output "$out/evidence" \
+            --channel "${{ matrix.channel }}" \
+            --product-sha "$PRODUCT_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --scope "$SCOPE" \
+            --sha256 "$RECEIPT_SHA" \
+            --allow-item-failures 2>&1 | tee "$out/verify.txt"
+
+      - name: Upload all original evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ux5-match-${{ matrix.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/ux5-match-${{ matrix.channel }}/console.txt
+            ${{ runner.temp }}/ux5-match-${{ matrix.channel }}/verify.txt
+            ${{ runner.temp }}/ux5-match-${{ matrix.channel }}/evidence/
+
+  ux5-match-linux-operational:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-disposable-only
+          POSTGRES_DB: longhao_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d longhao_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      PRODUCT_SHA: 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      LONGHAO_TEST_DATABASE_URL: postgresql://postgres:ci-disposable-only@localhost:5432/longhao_test
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check out tool candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TOOL_SHA }}
+          path: tool
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out pinned product revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tool and product full SHAs separately
+        run: |
+          set -euo pipefail
+          actual_tool=$(git -C tool rev-parse HEAD)
+          actual_product=$(git -C product rev-parse HEAD)
+          test "$actual_tool" = "$TOOL_SHA"
+          test "$actual_product" = "$PRODUCT_SHA"
+          test "$actual_tool" != "$actual_product"
+          test -z "$(git -C product status --porcelain)"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned product Python dependencies
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/api-pkg"
+          cp -r product/apps/api "$RUNNER_TEMP/api-pkg"
+          python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/api-pkg"
+
+      - name: Pin PostgreSQL 16 toolchain and verify versions
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          sudo systemctl stop postgresql || true
+          if [ ! -x /usr/lib/postgresql/16/bin/initdb ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends postgresql-16
+            sudo systemctl stop postgresql || true
+          fi
+          for dir in /usr/lib/postgresql/*; do
+            [ -d "$dir" ] || continue
+            ver="$(basename "$dir")"
+            if [ "$ver" != "16" ]; then
+              sudo rm -rf "/tmp/disabled-postgresql-$ver"
+              sudo mv "$dir" "/tmp/disabled-postgresql-$ver"
+            fi
+          done
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          out="$RUNNER_TEMP/ux5-match-operational"
+          mkdir -p "$out"
+          python - <<'PY'
+          import importlib.util, os, subprocess
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import psycopg
+
+          assert importlib.util.find_spec("pgserver") is None
+          with psycopg.connect(os.environ["LONGHAO_TEST_DATABASE_URL"], autocommit=True) as conn:
+              svc_num = int(conn.execute("SHOW server_version_num").fetchone()[0])
+              svc_ver = conn.execute("SELECT version()").fetchone()[0]
+          assert 160000 <= svc_num < 170000, svc_ver
+          pg_bin = Path("/usr/lib/postgresql/16/bin")
+          env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+          env["LC_ALL"] = "C"
+          with TemporaryDirectory(prefix="pg16-ver-") as root:
+              data = Path(root) / "data"
+              subprocess.run(
+                  [str(pg_bin / "initdb"), "-D", str(data), "-U", "postgres", "-A", "trust", "-E", "UTF8", "--no-locale"],
+                  check=True, env=env,
+              )
+              ctl = [str(pg_bin / "pg_ctl"), "-D", str(data), "-w"]
+              subprocess.run([*ctl, "-o", f"-h '' -k {root}", "-l", str(Path(root) / "server.log"), "start"], check=True, env=env)
+              try:
+                  with psycopg.connect(host=root, user="postgres", dbname="postgres", autocommit=True) as conn:
+                      initdb_num = int(conn.execute("SHOW server_version_num").fetchone()[0])
+                      initdb_ver = conn.execute("SELECT version()").fetchone()[0]
+              finally:
+                  subprocess.run([*ctl, "-m", "fast", "stop"], check=True, env=env)
+          assert 160000 <= initdb_num < 170000, initdb_ver
+          out = Path(os.environ["RUNNER_TEMP"]) / "ux5-match-operational"
+          lines = [
+              f"service server_version_num={svc_num} version={svc_ver}",
+              f"initdb server_version_num={initdb_num} version={initdb_ver}",
+          ]
+          (out / "pg-version.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+
+      - name: Run operational suites and PG16 zero-skip matching storage
+        id: op
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/ux5-match-operational"
+          status=0
+          python -X utf8 -B tool/tools/ux5-match-windows/run_match.py operational \
+            --product-dir product \
+            --output "$out/evidence" \
+            --product-sha "$PRODUCT_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --pg-version-file "$out/pg-version.txt" 2>&1 | tee "$out/console.txt" || status=$?
+          digest=$(sed -n 's/^Operational Receipt SHA256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$out/console.txt" | head -n 1)
+          echo "receipt=$digest" >> "$GITHUB_OUTPUT"
+          if [ "$status" -eq 0 ] && [ -z "$digest" ]; then
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Confirm product checkout stayed clean
+        if: always()
+        run: |
+          set -euo pipefail
+          dirty=$(git -C product status --porcelain --ignored=no)
+          if [ -n "$dirty" ]; then
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
+
+      - name: Verify operational receipt integrity
+        if: always() && steps.op.outputs.receipt != ''
+        env:
+          RECEIPT_SHA: ${{ steps.op.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5-match-operational"
+          python -X utf8 -B tool/tools/ux5-match-windows/run_match.py verify-operational \
+            --output "$out/evidence" \
+            --product-sha "$PRODUCT_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --sha256 "$RECEIPT_SHA" \
+            --allow-failures 2>&1 | tee "$out/verify.txt"
+
+      - name: Upload operational originals
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ux5-match-operational-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/ux5-match-operational/console.txt
+            ${{ runner.temp }}/ux5-match-operational/verify.txt
+            ${{ runner.temp }}/ux5-match-operational/pg-version.txt
+            ${{ runner.temp }}/ux5-match-operational/evidence/
+
+  ux5-match-catalog-junction:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PRODUCT_SHA: 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599
+      CATALOG_SHA: 313f3a1fdd0eb69b8635773cbe96caff33ff767c
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check out tool candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TOOL_SHA }}
+          path: tool
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out catalog junction merge commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.CATALOG_SHA }}
+          path: catalog_product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify SHAs and ancestor relationship
+        run: |
+          set -euo pipefail
+          actual_tool=$(git -C tool rev-parse HEAD)
+          actual_catalog=$(git -C catalog_product rev-parse HEAD)
+          test "$actual_tool" = "$TOOL_SHA"
+          test "$actual_catalog" = "$CATALOG_SHA"
+          test "$actual_tool" != "$actual_catalog"
+          test -z "$(git -C catalog_product status --porcelain)"
+          git -C catalog_product merge-base --is-ancestor "$PRODUCT_SHA" "$CATALOG_SHA"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install catalog junction Python dependencies
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/catalog-api-pkg"
+          cp -r catalog_product/apps/api "$RUNNER_TEMP/catalog-api-pkg"
+          python -m pip install -r catalog_product/requirements-dev.txt "$RUNNER_TEMP/catalog-api-pkg"
+
+      - name: Run catalog pause junction checks
+        id: cat
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/ux5-match-catalog"
+          mkdir -p "$out"
+          status=0
+          python -X utf8 -B tool/tools/ux5-match-windows/run_match.py catalog-junction \
+            --catalog-dir catalog_product \
+            --output "$out/evidence" \
+            --product-sha "$PRODUCT_SHA" \
+            --catalog-sha "$CATALOG_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --attempt "$GITHUB_RUN_ATTEMPT" 2>&1 | tee "$out/console.txt" || status=$?
+          digest=$(sed -n 's/^Catalog Junction Receipt SHA256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$out/console.txt" | head -n 1)
+          echo "receipt=$digest" >> "$GITHUB_OUTPUT"
+          if [ "$status" -eq 0 ] && [ -z "$digest" ]; then
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Confirm catalog product checkout stayed clean
+        if: always()
+        run: |
+          set -euo pipefail
+          dirty=$(git -C catalog_product status --porcelain --ignored=no)
+          if [ -n "$dirty" ]; then
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
+
+      - name: Verify catalog junction receipt integrity
+        if: always() && steps.cat.outputs.receipt != ''
+        env:
+          RECEIPT_SHA: ${{ steps.cat.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5-match-catalog"
+          python -X utf8 -B tool/tools/ux5-match-windows/run_match.py verify-catalog-junction \
+            --output "$out/evidence" \
+            --product-sha "$PRODUCT_SHA" \
+            --catalog-sha "$CATALOG_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --sha256 "$RECEIPT_SHA" \
+            --allow-failures 2>&1 | tee "$out/verify.txt"
+
+      - name: Upload catalog junction originals
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ux5-match-catalog-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 90
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/ux5-match-catalog/console.txt
+            ${{ runner.temp }}/ux5-match-catalog/verify.txt
+            ${{ runner.temp }}/ux5-match-catalog/evidence/

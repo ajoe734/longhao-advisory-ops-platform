@@ -919,13 +919,20 @@ def _pr_identity(observation: dict[str, Any]) -> tuple[str, int]:
 
 
 class _MergedRunSource(NamedTuple):
-    run: dict[str, Any]
+    runs: tuple[dict[str, Any], ...]
     number: int
+
+    def contains(self, run: dict[str, Any]) -> bool:
+        return any(verified is run for verified in self.runs)
+
+
+def _additional_pr_workflow(run: dict[str, Any], workflow: str) -> bool:
+    return run.get("event") == "pull_request" and str(run.get("path")).split("@")[0] != workflow
 
 
 def _run_pr_number(observation: dict[str, Any], run: dict[str, Any]) -> int:
     source = observation.get("_verified_merged_source")
-    if isinstance(source, _MergedRunSource) and source.run is run and run.get("pull_requests") == []:
+    if isinstance(source, _MergedRunSource) and run.get("pull_requests") == [] and source.contains(run):
         return source.number
     prs = run.get("pull_requests")
     if not isinstance(prs, list) or len(prs) != 1 or not isinstance(prs[0], dict):
@@ -983,11 +990,13 @@ def _merged_source(
     config: dict[str, Any], repo: str, entry: dict[str, Any], task: dict[str, Any],
     observation: dict[str, Any],
 ) -> dict[str, Any]:
-    """Recheck a deleted PR link only after this bus has merged the reviewed head.
+    """Verify additional PR workflows and recover deleted links on the reviewed head.
 
     Keep the original API rows unchanged. A same-SHA rollup is commit-wide, so it
-    cannot bind a run to a PR on its own. Require both retained run URLs and
-    exclude reuse of this head or overlapping PRs on the source branch.
+    cannot bind a run to a PR on its own. Only recover missing links after the
+    bus merged the head with a uniquely identified full check. Links can
+    disappear independently. A remaining PR number cannot substitute for
+    a matching repository, job list, attempt or time interval.
     """
     if (observation.get("state") != "MERGED" or task.get("status") != "integrating"
             or observation.get("workflowRunLookupFailed")):
@@ -1008,30 +1017,49 @@ def _merged_source(
                 or observation["url"] != task["pr_url"] or observation["url"] != entry["review_pr"]["url"]
                 or entry["review_pr"]["number"] != number
                 or not (sha == task["candidate_sha"] == task["reviewed_sha"] == task["ci_sha"]
-                        == entry["auto_merge_candidate_sha"] == entry["review_pr"]["head_sha"])
+                        == entry["review_pr"]["head_sha"])
                 or not (branch == task["candidate_branch"] == entry["review_pr"]["branch"])):
             return observation
 
         policy = load_ci_check_policy()
         runs = _runs_by_id(observation["workflowRuns"])
-        own = [run for run in runs.values()
-               if run.get("head_branch") == branch and str(run.get("path")).split("@")[0] == policy["workflow"]]
-        if len(own) != 1 or own[0].get("pull_requests") != []:
+        sources = [row for row in runs.values() if row.get("head_branch") == branch
+                   and (_additional_pr_workflow(row, policy["workflow"])
+                        or (row.get("event") == "pull_request" and row.get("pull_requests") == []))]
+        if not sources or any(row.get("head_sha") != sha for row in runs.values()):
             return observation
-        run = own[0]
-        # The retained URLs identify a run, not the attempt of a rerun.
-        if (run.get("event") != "pull_request" or run.get("path") != policy["workflow"]
-                or type(run.get("run_attempt")) is not int or run["run_attempt"] != 1
-                or not (run["html_url"] == task["full_check_run_url"] == task["ci_run_url"])
-                or run["repository"]["full_name"] != repo or run["head_repository"]["full_name"] != repo
-                or any(row.get("head_sha") != sha for row in runs.values())):
-            return observation
+
+        # With intact links candidate_check_evidence selects the full check
+        # as usual, including when a dispatch followed a quick PR check.
+        full_run = None
+        if any(row.get("pull_requests") == [] for row in sources):
+            own = [row for row in runs.values() if row.get("head_branch") == branch
+                   and str(row.get("path")).split("@")[0] == policy["workflow"]]
+            if len(own) != 1 or entry["auto_merge_candidate_sha"] != sha:
+                return observation
+            full_run = own[0]
+            if (full_run.get("event") != "pull_request" or full_run.get("path") != policy["workflow"]
+                    or not (full_run["html_url"] == task["full_check_run_url"] == task["ci_run_url"])):
+                return observation
+
+        for row in sources:
+            if (row["repository"]["full_name"] != repo or row["head_repository"]["full_name"] != repo
+                    or type(row.get("run_attempt")) is not int or row["run_attempt"] < 1
+                    or (row.get("pull_requests") != [] and _run_pr_number(observation, row) != number)):
+                return observation
 
         # Even a completed workflow can have a partial rollup. Check every job
         # against the API before trusting the commit-wide view.
-        for row in runs.values():
+        for row in runs.values() if full_run is not None else sources:
             names = _successful_run_jobs(repo, observation, row)
-            if row is run and not set(policy["full_checks"]) <= names:
+            if row is full_run and not set(policy["full_checks"]) <= names:
+                return observation
+        for row in sources:
+            # The retained URLs identify the full check's run, not the attempt of a
+            # rerun. Any other rerun needs every job to name the attempt it belongs to.
+            if row["run_attempt"] != 1 and (row is full_run or any(
+                    job.get("run_attempt") != row["run_attempt"]
+                    for job in workflow_run_jobs(repo, row, observation))):
                 return observation
 
         head = quote(f"{repo.split('/')[0]}:{branch}", safe="")
@@ -1066,11 +1094,13 @@ def _merged_source(
 
         pr = history.pop(number)
         created, merged = timestamp(pr["created_at"]), timestamp(pr["merged_at"])
-        started, updated = timestamp(run["created_at"]), timestamp(run["updated_at"])
         if (pr["html_url"] != observation["url"] or pr["draft"] is not False
-                or pr["merge_commit_sha"] != merge or pr["head"]["sha"] != sha
-                or not created < started < merged or not started <= updated <= merged):
+                or pr["merge_commit_sha"] != merge or pr["head"]["sha"] != sha):
             return observation
+        for row in sources:
+            started, updated = timestamp(row["created_at"]), timestamp(row["updated_at"])
+            if not created < started < merged or not started <= updated <= merged:
+                return observation
         for earlier in history.values():
             old_sha = earlier["head"]["sha"]
             opened, closed = timestamp(earlier["created_at"]), timestamp(earlier["closed_at"])
@@ -1079,7 +1109,7 @@ def _merged_source(
                     or not opened <= closed < created
                     or (old_merge is not None and not opened <= timestamp(old_merge) <= closed)):
                 return observation
-        return dict(observation, _verified_merged_source=_MergedRunSource(run, number))
+        return dict(observation, _verified_merged_source=_MergedRunSource(tuple(sources), number))
     except (GitHubBusError, GitHubBusOffline, KeyError, AttributeError, TypeError, ValueError, OverflowError):
         # Preserve the normal unknown result on incomplete or unavailable evidence.
         return observation
@@ -1127,6 +1157,16 @@ def latest_workflow_checks(
         if any(check.get("workflowName") or check.get("name") in action_names for check in unlinked):
             raise ValueError("Missing workflow check source")
     by_id = _runs_by_id(observation.get("workflowRuns", []))
+    if full is not None and observation.get("state") == "MERGED":
+        # Only the merge decision has the full check and verified sources.
+        # Check the head response before reducing it to the rollup, where a
+        # queued or empty workflow has no CheckRun.
+        source = observation.get("_verified_merged_source")
+        workflow = load_ci_check_policy()["workflow"]
+        for run in by_id.values():
+            if _additional_pr_workflow(run, workflow) and (
+                    not isinstance(source, _MergedRunSource) or not source.contains(run)):
+                raise ValueError("Unverified additional PR workflow")
     foreign = set()
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
     for run_id in observed_ids:
@@ -1287,7 +1327,9 @@ def workflow_run_jobs(repo: str, run: dict[str, Any], observation: dict[str, Any
         jobs = _api_rows(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", "jobs")
         if any(not isinstance(job, dict) for job in jobs):
             raise GitHubBusError(f"GitHub returned invalid jobs for run {run['id']}")
-        if any(job.get("status") != "completed" for job in jobs):
+        # The run can finish before its jobs become visible. Retry empty
+        # responses on the next poll instead of caching a permanent gap.
+        if not jobs or any(job.get("status") != "completed" for job in jobs):
             return jobs
         while len(_FINISHED_RUN_JOBS) >= MAX_FINISHED_RUN_JOBS:
             _FINISHED_RUN_JOBS.pop(next(iter(_FINISHED_RUN_JOBS)))
