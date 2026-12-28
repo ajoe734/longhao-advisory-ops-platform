@@ -2417,3 +2417,28 @@ done
 git apply --check tests/modules/contracts_entitlements/handoff/trace.patch
 (cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-{change,states}.test.mjs "../../$f")
 ```
+
+### 11.49 S04.1 重新查詢申辦時保留未查明的客簽
+
+Owner 自查 UC-04-A/B。共同基底 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480，前版 85c05bb71d6d4b661b040ef998a9c89b623f7dd3，修正 bd3f9d7540f953665e3c08501610a1fe15bcdcdc、224829a31d19ce405f3efe62ea1955db16b821e5。沿用 SubscriptionProgress、get_customer_signature 與既有命令。無 API、事件、RBAC 或 migration 異動。
+
+| 觸發情境 | 依據與修正 | 驗證及限制 |
+|---|---|---|
+| 客簽 POST 回應遺失，或原事件仍 pending，再按「重新查詢」 | apps/admin/src/features/subscriptions/ProgressPanel.tsx 在讀取期間卸載 LoadedProgress，先前遺失鎖定。改由 ProgressPanel 依資料來源和契約包版本保留。 | apps/admin/tests/subscription-change.test.mjs 舊版重現按鈕重新出現，修正後兩次重查均不開放，原事件 failed 後恢復，全程一筆 POST。 |
+| 首讀 unknown，同版本重查只回 pending | 同一元件收到 unknown 也保留鎖定，沿用 M02 service.py 的 get_customer_signature 查原事件。 | 前版再次開放，修正後維持待查，verified 後正常顯示已驗證，零 POST。範圍限同一畫面內重查，未新增跨頁或瀏覽器重啟儲存。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | §11.47 跨卡接回仍待協調，trace.patch 僅檢查可套用。 | 未鎖候選，PG16、Windows、1440×900 繁中實機、完整 CI 及合併驗收待驗。 |
+
+Node v22.23.5、JSDOM、Vite 記憶體建置正式畫面，以合成 HTTP 模擬回應。前版定向 2 過 2 敗退出 1，dev 合成樹 0af84c93530ca192fce9cceac7aee1299956f18b 定向 4 過退出 0，修正版套用檢查與 tsc 退出 0，三檔 144 過退出 0，均無跳過。
+
+```bash
+set -eo pipefail
+for rev in 85c05bb7 $(git merge-tree --write-tree 224829a3 b922c77e); do
+  d=$(mktemp -d)
+  git archive "$rev" apps/admin | tar -xC "$d"
+  git show 224829a3:apps/admin/tests/subscription-change.test.mjs > "$d/apps/admin/tests/subscription-change.test.mjs"
+  ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+  node --test --test-name-pattern='customer signature' "$d/apps/admin/tests/subscription-change.test.mjs" || echo "exit=$?"
+done
+git apply --check tests/modules/contracts_entitlements/handoff/trace.patch
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+```
