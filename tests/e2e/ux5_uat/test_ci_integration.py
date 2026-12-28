@@ -53,7 +53,25 @@ def test_one_candidate_job_without_path_routing():
     # No change classifier: tool-only, product-only and mixed PRs share one execution.
     assert CI["on"]["pull_request"] == ""
     assert JOB, "no candidate-bound UX5 job"
-    assert not {"if", "needs", "strategy", "continue-on-error"}.intersection(JOB)
+    assert not {"needs", "strategy", "continue-on-error"}.intersection(JOB)
+    assert CI["on"]["push"] == {"branches": ["main"]}
+    assert CI["on"]["workflow_dispatch"] == ""
+    quick = CI["jobs"]["quick-checks"]
+    assert quick["if"] == "github.event_name == 'pull_request'"
+    assert not {"needs", "strategy", "continue-on-error"}.intersection(quick)
+    assert quick["env"]["BASE"] == "${{ github.event.pull_request.base.sha }}"
+    assert quick["env"]["CANDIDATE"] == "${{ github.event.pull_request.head.sha }}"
+    clone, = [s for s in quick["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+    assert clone["with"] == {"fetch-depth": "0", "ref": quick["env"]["CANDIDATE"],
+                             "persist-credentials": "false"}
+    assert all("continue-on-error" not in step for step in quick["steps"])
+    assert quick["steps"][-1] == {
+        "run": 'env -u GITHUB_ACTIONS python scripts/run_quick_checks.py --base "$BASE" --candidate "$CANDIDATE"'
+    }
+    for name, job in CI["jobs"].items():
+        if name != "quick-checks":
+            assert job["if"] == "github.event_name != 'pull_request'"
+            assert not {"needs", "continue-on-error"}.intersection(job)
     assert JOB["env"]["UX5_SHA"] == "${{ github.event.pull_request.head.sha || github.sha }}"
     checkout, = [s for s in JOB["steps"] if s.get("uses", "").startswith("actions/checkout@")]
     assert checkout["with"]["ref"] == "${{ env.UX5_SHA }}"
@@ -108,7 +126,9 @@ def test_the_merge_gate_lists_exactly_the_full_check_jobs():
     # or renamed here and not in the list would run without anybody waiting for it.
     policy = json.loads((receipt.ROOT / "config/ci-check-policy.json").read_text())
     assert policy["workflow"] == ".github/workflows/ci.yml"
+    assert policy["quick_checks"] == ["quick-checks"]
     names = list(check_names(CI["jobs"]))
+    assert set(policy["quick_checks"]) <= set(names)
     assert len(names) == len(set(names))
     assert sorted(set(names) - set(policy["quick_checks"])) == sorted(policy["full_checks"])
     for change in ("added", "renamed"):

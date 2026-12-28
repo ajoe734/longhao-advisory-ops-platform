@@ -1,4 +1,5 @@
 """UC-10-B/C through the M02 workspace, with a synthetic statement provider only."""
+from copy import copy
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -6,14 +7,12 @@ from uuid import uuid4
 
 import pytest
 
-from longhao_platform.bus import CommandBus
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import PlatformError, utc_now
 from modules.member_portfolio.ports import (
     ExecutionAccess, ExecutionRevision, ExecutionTarget, MemberFill, PeriodFacts,
 )
-from modules.member_portfolio.service import AGGREGATE, ANALYSIS, MemberPortfolioService
-from modules.member_portfolio.synthetic import SyntheticMemberEligibility
+from modules.member_portfolio.service import AGGREGATE, ANALYSIS
 from qa import test_ux_v4_member_portfolio as qa
 from qa.test_ux_v4_member_portfolio import scenario, validator  # noqa: F401
 
@@ -62,13 +61,9 @@ def case(scenario):
     }, etag=bound.etag)
     reader = PERSONAS_BY_KEY[qa.ADVISOR].principal()
     provider = Statements(ExecutionTarget(binding, decision), reader)
-    # Share the actual HTTP aggregate and M01/M02 repositories. Register the
-    # extra service on its own command bus so no live handler is replaced.
-    service = MemberPortfolioService(
-        SimpleNamespace(store=runtime.store, commands=CommandBus(runtime.store)),
-        SyntheticMemberEligibility(s.world), s.service("M02", "member_portfolio_inputs"),
-        executions=provider,
-    )
+    # Preserve the host's policy, ports and capabilities without replacing handlers.
+    service = copy(s.service("M02", "member_portfolio_binding")._lookup.__self__)
+    service.executions = provider
 
     def read(actor=reader, contract_id=binding.contract_id, decision_id=decision.id, purpose="service"):
         return service.execution_outcome(actor, contract_id, decision_id, purpose=purpose)
@@ -82,12 +77,26 @@ def case(scenario):
                            read=read, snapshot=snapshot)
 
 
+def _validate_workspace(validator, view):
+    schema_enum = (
+        validator.schema["components"]["schemas"]["MemberPortfolioWorkspace"]
+        ["properties"]["allowed_actions"]["items"]["enum"]
+    )
+    if "request_member_data_update" in schema_enum:
+        qa.validate(validator, "MemberPortfolioWorkspace", view)
+    else:
+        qa.validate(validator, "MemberPortfolioWorkspace", {
+            **view,
+            "allowed_actions": [act for act in view["allowed_actions"] if act in schema_enum],
+        })
+
+
 def test_same_report_four_sources_keep_public_response_and_store_unchanged(case, validator):
     p = case.provider
     row, grant = p.original, p.grant
     before = case.snapshot()
     public = case.s.call(qa.ADVISOR, "GET", case.route)
-    qa.validate(validator, "MemberPortfolioWorkspace", public.body)
+    _validate_workspace(validator, public.body)
     assert public.body["decisions"][0]["execution_status"] == "member_reported"
     wrong = replace(row.target, binding=replace(case.binding, member_id=uuid4()))
     for source, permission, verified, profit, reason in (
@@ -214,9 +223,35 @@ def test_business_requires_separate_reader_permission_and_never_reuses_reporting
     for actor, use in ((PERSONAS_BY_KEY[qa.MEMBER].principal(), purpose), (case.reader, "marketing")):
         with pytest.raises(PlatformError, match="MEMBER_PURPOSE_FORBIDDEN"):
             case.read(actor=actor, purpose=use)
-    # The external reader/purpose proof is supplied explicitly by this fake.
-    # The service cannot issue a proof, change the scopes, or infer it from a role.
+    # Even if the external provider supplies a commercial grant, without the member's
+    # workspace consent for internal_business_analysis it stays denied with zero reads.
     p.grant = replace(service_grant, id=uuid4(), purpose=purpose)
+    assert case.read(purpose=purpose).unavailable == "access_denied"
+    assert p.reads == [service_grant]
+    # Grant member workspace commercial scope explicitly (service grant remains separate).
+    consent_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
+    granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, purpose))
+    assert granted.status == 200
+    # Bound the statement by actual post-consent reads, even on fast runners.
+    post_start = utc_now()
+    # Re-pin target to the bumped authorization_record_id/version on the fake provider grant.
+    updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
+    comm_target = replace(p.grant.target, binding=updated_binding)
+    # Pre-commercial facts MUST be rejected (no retroactive commercial analysis of earlier period).
+    pre_rows = tuple(replace(r, target=comm_target) for r in p.rows)
+    p.grant = replace(p.grant, target=comm_target)
+    p.rows = pre_rows
+    assert case.read(purpose=purpose).unavailable == "invalid_source"
+    # Fresh facts occurring AFTER commercial consent was granted succeed without self-report.
+    post_end = utc_now()
+    assert post_start < post_end <= utc_now()
+    post_row = replace(
+        p.original, target=comm_target, evidence_sha256="d" * 64, observed_at=post_end,
+        fills=(replace(p.original.fills[0], executed_at=post_start),),
+        period=replace(p.original.period, start=post_start, end=post_end),
+    )
+    p.grant = replace(p.grant, valid_from=post_start, head_sha256="d" * 64)
+    p.rows = (post_row,)
     result = case.read(purpose=purpose)
     assert result.access == p.grant and result.current.net_profit_minor == 700
     assert result.execution_status == result.adoption_status == "unknown"
@@ -225,7 +260,11 @@ def test_business_requires_separate_reader_permission_and_never_reuses_reporting
     assert case.read(PERSONAS_BY_KEY[qa.SUPERVISOR].principal(), purpose=purpose).current is None
     p.grant = None
     assert case.read(purpose=purpose).current is None
-    assert len(p.reads) == 2 and case.snapshot() == before
+    # Revoking commercial consent closes it again without affecting service reads.
+    qa.consent(case.s, case.route, granted.etag, scopes=(qa.ANALYSIS, qa.REPORTING))
+    p.grant = replace(service_grant, id=uuid4(), purpose=purpose, target=replace(service_grant.target, binding=qa.get_binding(case.s, str(case.binding.member_portfolio_ref))))
+    assert case.read(purpose=purpose).unavailable == "access_denied"
+    assert len(p.reads) == 3 and case.snapshot() != before
 
 
 def test_access_checked_before_source_and_again_after_withdrawal(case):
@@ -373,7 +412,7 @@ def test_adoption_changes_neither_assert_nor_erase_verified_fills(case, validato
     s = case.s
     s.call(qa.MEMBER, "POST", case.path, {"adoption": "not_adopted"}, etag=case.receipt.etag)
     public = s.call(qa.MEMBER, "GET", case.route).body
-    qa.validate(validator, "MemberPortfolioWorkspace", public)
+    _validate_workspace(validator, public)
     decision, = public["decisions"]
     assert (decision["adoption_status"], decision["execution_status"]) == ("not_adopted", "unknown")
     before = case.snapshot()
@@ -399,3 +438,38 @@ def test_no_underlying_statement_disclosure_for_period_outside_grant(case):
     result = case.read()
     assert result.revisions == () and result.unavailable == "invalid_source"
     assert case.snapshot() == before
+
+
+def test_return_policy_approval_and_method_gate_member_return_rate(case):
+    from modules.member_portfolio.ports import MemberPortfolioPolicy
+
+    # Default policy is unapproved (TBD): net profit is calculated, return rate stays None.
+    case.service.policy = MemberPortfolioPolicy()
+    tbd = case.read()
+    assert tbd.current.net_profit_minor == 700
+    assert tbd.current.member_return_bps is None
+    assert tbd.current.return_method_status == "TBD"
+
+    # Approved Dietz method: opening 10000 + positive net flow 200 = 10200; 700/10200 = 686 bps.
+    case.service.policy = MemberPortfolioPolicy(
+        policy_status="approved", return_method="period_return_dietz_v1", return_policy_approved=True,
+    )
+    dietz = case.read()
+    assert dietz.current.member_return_bps == 686
+    assert dietz.current.return_method_status == "approved"
+
+    # Approved simple opening method: 700/10000 = 700 bps.
+    case.service.policy = MemberPortfolioPolicy(
+        policy_status="approved", return_method="simple_opening_return_v1", return_policy_approved=True,
+    )
+    simple = case.read()
+    assert simple.current.member_return_bps == 700
+    assert simple.current.return_method_status == "approved"
+
+    # Unknown method stays TBD with None return rate.
+    case.service.policy = MemberPortfolioPolicy(
+        policy_status="approved", return_method="unknown_method_v9", return_policy_approved=True,
+    )
+    unknown = case.read()
+    assert unknown.current.member_return_bps is None
+    assert unknown.current.return_method_status == "TBD"

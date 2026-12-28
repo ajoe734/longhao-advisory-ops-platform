@@ -415,3 +415,11 @@ S10.1、S10.2 正式畫面／瀏覽器、外部提供者契約、目的與計算
 保存、消費端整合及最終驗收。本機沒有正式來源、瀏覽器或外部驗收結果。未
 修改原卡、舊候選、共享產生器、既有公開回應、其他卡檔案或本專用工作區
 `subscriptions` 草稿。
+
+---
+
+## UX5-MEMBER-DEV-13 更新
+
+- `execution_view.py` 擴充 G17（`member_return_bps`、`return_method_status="TBD"`、`model_reference`、`pool_reference`）與 G19（`original_version`、`original_net_profit_minor`、`original_period_start`、`original_period_end`、`previous_net_profit_minor`、`previous_period_start`、`previous_period_end`），維持去識別化與不洩漏原始自由文字／成交 UUID。
+- `test_ux5_execution_view.py` 5 項商業用途投影測試同步補齊工作區 `COMMERCIAL` 授權前提，保留未授權前 `access_denied` 負向驗證。
+- `execution_outcomes` + `execution_view` + `execution_outcome_http` + `http_preconditions` 實跑見 `complete-flow-verification.md`（修正 `_analysis_authorized_at` 後 `partial_withdrawal` 與 `business_requires_separate` 皆通過，2 passed, 0 failed）。
