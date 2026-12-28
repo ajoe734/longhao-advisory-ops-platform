@@ -1,16 +1,78 @@
 """Offline only. These records exercise the verifier, never the product."""
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import run_delivery as d
+
+GREEN = dict(setup="passed", call="passed", teardown="passed")
+RED = dict(setup="passed", call="failed", teardown="passed")
+
+
+def probe_source():
+    repo = d.HERE.parents[2] / "product"
+    source = subprocess.check_output(["git", "show", d.PIN + ":" + d.M09 + "/ux5-delivery-subflow-behavior.md"],
+                                     cwd=repo if (repo / ".git").exists() else d.HERE)
+    return source.split(b"```python\n")[1].split(b"```")[0]
+
+
+def broken(line, message, status=403, kind="AssertionError", raised=None, phase="call"):
+    """The recorded shape of one red probe."""
+    return dict(phases=RED if phase == "call" else dict(setup="failed", teardown="passed"),
+                errors=[dict(phase=phase, type=kind, line=line, raised=raised or f"test_gaps.py:{line}",
+                             message=message)],
+                requests=[dict(method="GET", path="/api/v1/deliveries", status=status, line=line)])
+
+
+def linux_round(directory, meta):
+    """A complete synthetic Linux round in which every row is green."""
+    def row(node, **extra):
+        return dict(node=node, phases=GREEN, errors=[], requests=[], effects=[], lines=[1], pg=False,
+                    duration=0.1, **extra)
+
+    uc = [row(f"{d.M09}/test_ux5_delivery_subflow_behavior.py::test_uc08_{c.lower().replace('-', '_')}_x{v}")
+          for c in d.CASES for v in (["[consent_withdrawn]", "[profile_changed]"] if c == "A-E02" else [""])]
+    partial = next(r for r in uc if "_b_n01_" in r["node"])
+    partial["keys"] = dict(delivered="a", unknown="b", failed="c")
+    partial["effects"] = [dict(op=op, key=key) for key, ops in
+                          [("a", ["send"]), ("b", ["send"] + ["lookup"] * 7), ("c", ["send"] * 6)] for op in ops]
+    partial["requests"] = [dict(method="POST", path="/row/" + op, key=str(min(i, 4)), version='"4"',
+                                status=403 if i < 2 else 202, replay="true" if i == 5 else None)
+                           for i, op in enumerate(["reconciliation", "redrive"] + ["reconciliation"] * 2 +
+                                                  ["redrive"] * 2)]
+    restore = [row(f"probe.py::test_g18_x[{v}]") for v in ["original", "unknown", "wrong_key", "wrong_reference"]]
+    for r in restore:
+        r["effects"] = [dict(op=op, key="a") for op in ["send"] + ["lookup"] * (1 if "original" in r["node"] else 2)]
+    groups = dict(M08=[row(f"{d.M08}/test_a.py::test_{i}") for i in range(240)],
+                  M09=uc + [row(f"{d.M09}/test_a.py::test_{i}") for i in range(419 - len(uc))],
+                  gaps=[row(f"::test_{g}_x") for g in d.GAPS], restore=restore)
+    groups["M08"][0]["pg"] = groups["M09"][-1]["pg"] = True
+    d.write(directory / "preflight.json", meta)
+    for name, rows in groups.items():
+        d.write(directory / (name + ".json"), dict(identity=meta, exit=0, collection=[], samples=rows))
+    (directory / "test_gaps.py").write_bytes(probe_source())
+    tap = "ok 1 - a\n# tests 59\n# pass 59\n# fail 0\n# skipped 0\n# todo 0\n# cancelled 0\n"
+    jobs = {g: dict(exit=0, command=[g]) for g in d.GROUPS["linux"]}
+    for group in jobs:
+        body = "postgres (PostgreSQL) 16.9\n" if group == "pg16" else tap if group == "dom" else ""
+        (directory / (group + ".log")).write_text(
+            json.dumps(dict(identity=meta, group=group, command=[group])) + "\n" + body)
+    seal(directory, meta, jobs)
+    return jobs
+
+
+def seal(directory, meta, jobs):
+    d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs=jobs,
+            report=d.linux_report(directory, meta, jobs), files=d.inventory(directory)))
 
 
 class Integrity(unittest.TestCase):
@@ -42,7 +104,7 @@ class Integrity(unittest.TestCase):
             d.identity("abcd", "1", "1", "linux")
 
     def test_missing_duplicate_failure_skip_and_empty(self):
-        phases = dict(setup="passed", call="passed", teardown="passed")
+        phases = GREEN
         rows = [dict(node="test_uc08_" + case.lower().replace("-", "_") + "_sample" + str(i),
                      duration=0.1, phases=phases)
                 for case in d.CASES for i in range(2 if case == "A-E02" else 1)]
@@ -53,13 +115,13 @@ class Integrity(unittest.TestCase):
         for bad in [[], rows[1:], rows + rows[:1], rows[:-1], rows[:3] + rows[4:]]:
             self.assertIn("not_run", [r["status"] for r in d.matrix(bad)])
         for state in ["failed", "skipped"]:
-            rows[0]["phases"] = {**phases, "call": state}
+            rows[0].update(phases={**phases, "call": state}, errors=[dict(phase="call", type="AssertionError")])
             self.assertEqual(d.matrix(rows)[0]["status"], state)
-        d.write(self.dir / "M09.json", dict(identity=self.meta, samples=rows + rows[:1], exit=0))
+        d.write(self.dir / "M09.json", dict(identity=self.meta, samples=rows + rows[:1], exit=0, collection=[]))
         with self.assertRaisesRegex(ValueError, "duplicate"):
-            d.linux_report(self.dir, self.meta)
+            d.linux_report(self.dir, self.meta, {})
         with self.assertRaisesRegex(ValueError, "M09"):
-            d.linux_report(self.dir, {**self.meta, "attempt": "3"})
+            d.linux_report(self.dir, {**self.meta, "attempt": "3"}, {})
 
     def test_tap_zero_skipped_and_failure(self):
         good = "# tests 3\n# pass 3\n# fail 0\n# skipped 0\n# todo 0\n# cancelled 0\n"
@@ -134,10 +196,160 @@ class Integrity(unittest.TestCase):
             item[key] = saved
 
     def test_pinned_markdown_extraction(self):
-        source = subprocess.check_output(["git", "show", d.PIN + ":" + d.M09 +
-                                          "/ux5-delivery-subflow-behavior.md"],
-                                         cwd=d.HERE.parents[2] / "product"
-                                         if (d.HERE.parents[2] / "product/.git").exists() else d.HERE)
-        probe = source.split(b"```python\n")[1].split(b"```")[0]
+        probe = probe_source()
         self.assertEqual(hashlib.sha256(probe).hexdigest(), d.PROBE_SHA)
         compile(probe, "test_gaps.py", "exec")
+
+    def test_only_an_assertion_in_the_test_counts_as_failed(self):
+        self.assertEqual(d.outcome(broken(43, "x")), "failed")
+        for row in [broken(43, "x", kind="KeyError"), broken(43, "x", phase="setup"), dict(phases=RED),
+                    dict(phases=RED, errors=[])]:
+            self.assertEqual(d.outcome(row), "error")
+        node = "test_g1_x"
+        self.assertEqual(d.matrix([dict(broken(43, "x", kind="KeyError"), node=node, duration=1)])[13]["status"], "error")
+
+    def test_exception_position_is_recorded(self):
+        def helper():
+            raise RuntimeError("boom")
+
+        try:
+            helper()
+        except RuntimeError as exc:
+            frames, tb = [], exc.__traceback__
+            while tb:
+                frames.append(SimpleNamespace(path=tb.tb_frame.f_code.co_filename, lineno=tb.tb_lineno - 1))
+                tb = tb.tb_next
+            frames.append(SimpleNamespace(path="/elsewhere/seed.py", lineno=8))
+            call = SimpleNamespace(excinfo=SimpleNamespace(typename="RuntimeError", value=exc, traceback=frames))
+        d.samples["n"] = dict(errors=[])
+        self.addCleanup(d.samples.clear)
+        self.addCleanup(d.collection.clear)
+        d.pytest_exception_interact(SimpleNamespace(nodeid="n", path=__file__), call, SimpleNamespace(when="call"))
+        d.pytest_exception_interact(SimpleNamespace(nodeid="other"), call, SimpleNamespace())
+        error, = d.samples["n"]["errors"]
+        self.assertEqual((error["phase"], error["type"], error["raised"], error["line"]),
+                         ("call", "RuntimeError", "seed.py:9", frames[-2].lineno + 1))
+        self.assertEqual(d.collection[0]["phase"], "collect")
+
+    def test_probe_attribution_needs_the_exact_signature(self):
+        lines = probe_source().decode().splitlines()
+        for name, (line, text, status, category, owner, reason) in d.PROBES.items():
+            self.assertTrue(lines[line - 1].strip().startswith("assert "), name)
+            good = dict(broken(line, text, status), node="::test_x")
+            row = dict(id=name, status="failed", nodes=["::test_x"])
+            self.assertEqual(d.probe_item(row, [good])["category"], category)
+            self.assertTrue(owner and reason)
+            for bad in [broken(line + 1, text, status), broken(line, "other", status), broken(line, text, 500),
+                        broken(line, text, status, raised="synthetic_seed.py:9"), broken(line, "", status),
+                        dict(broken(line, text, status), requests=[]),
+                        broken(line, text, status, kind="KeyError"), broken(line, text, status, phase="setup")]:
+                bad["node"] = "::test_x"
+                red = d.probe_item(dict(row, status=d.outcome(bad)), [bad])
+                self.assertEqual((red["category"], red["result"] == "passed"), (d.UNKNOWN, False))
+        self.assertEqual(d.probe_item(dict(id="G1", status="not_run", nodes=[]), [])["category"], d.UNKNOWN)
+
+    def test_ui_attribution_needs_facts_of_the_same_round(self):
+        def facts(content=1122, left=0, **change):
+            return [dict(name=n, complete=c, errors=[], client=1122, content=1391 if n == "long" else content,
+                         left=269 if n == "long" else left, reason=c, query=c, **change)
+                    for c in (False, True) for n in d.SAMPLES]
+
+        def tap(name, line, error, kind="TimeoutError"):
+            file = "delivery" if name == "delivery" else "delivery-monitor-layout"
+            body = f"not ok 1 - {name}\n  ---\n  location: 'C:\\\\{file}.mjs:1:1'\n  error: '{error}'\n"
+            if kind == "AssertionError":
+                body = (f"# AssertionError [ERR_ASSERTION]: page text\n#     at wait (C:\\{file}.mjs:43:10)\n"
+                        f"#     at async <anonymous> (C:\\{file}.mjs:{line}:1) {{\n" + body)
+            else:
+                body += f"  name: '{kind}'\n  stack: |-\n    T (C:\\{file}.mjs:{line}:16)\n"
+            entry, = d.tap_items("x", body + "  ...\n1..1\n")
+            return entry
+
+        scroll, find = "page.waitForFunction: Timeout 1ms", "locator.waitFor: Timeout 1ms"
+        title = "Edge 1440×900 {} keeps labels readable, scroll local"
+        script = tap("delivery", 64, "test failed", "AssertionError")
+        short, long = tap(title.format("short"), 124, scroll), tap(title.format("long"), 161, find)
+        self.assertEqual([script["result"], script["at"], short["result"], long["at"]],
+                         ["failed", "delivery.mjs:64", "error", "delivery-monitor-layout.mjs:161"])
+        for entry in [script, short, long]:
+            self.assertEqual(d.attribute(entry, facts())["category"], d.MISSING)
+            for bad in [[], facts()[:5], facts() + facts()[:1], facts()[:5] + facts()[:1],
+                        [dict(f, errors=["closed"]) for f in facts()]]:
+                self.assertEqual(d.attribute(entry, bad)["category"], d.UNKNOWN)
+        self.assertEqual(d.attribute(short, facts(content=1200))["category"], d.PRODUCT)
+        self.assertEqual(d.attribute(short, facts(content=1200, left=40))["category"], d.UNKNOWN)
+        inert = [dict(f, reason=False, query=False) for f in facts()]
+        for entry in [script, long]:
+            self.assertEqual(d.attribute(entry, inert)["category"], d.UNKNOWN)
+        for entry in [tap("delivery", 71, "test failed", "AssertionError"), tap(title.format("short"), 120, scroll),
+                      tap(title.format("other"), 124, scroll), tap(title.format("long"), 161, find, "TypeError")]:
+            self.assertEqual(d.attribute(entry, facts())["category"], d.UNKNOWN)
+            self.assertNotEqual(d.attribute(entry, facts())["result"], "passed")
+
+    def test_red_group_without_a_red_row_is_listed(self):
+        jobs = dict(gaps=dict(exit=2), M09=dict(exit=None), dom=dict(exit=0))
+        rows = d.job_items(self.dir, jobs, [d.item("G18", "failed")])[1:]
+        self.assertEqual([(r["id"], r["result"], r["category"]) for r in rows],
+                         [("gaps", "error", d.UNKNOWN), ("M09", "not_run", d.TOOL)])
+        self.assertEqual(len(d.job_items(self.dir, jobs, [d.item("G1", "failed")])), 2)
+
+    def judge(self, lanes=("linux",)):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = d.judge(lambda lane: self.dir, [{**self.meta, "lane": lane} for lane in lanes])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_whole_round_green_red_and_untrusted(self):
+        jobs = linux_round(self.dir, self.meta)
+        self.assertEqual(self.judge()[0], 0)
+        self.assertEqual(self.judge(["linux", "chrome"])[0], 2)
+
+        # Every red row is listed, not only the first group that stops.
+        data = d.read(self.dir / "gaps.json")
+        data["exit"] = jobs["gaps"]["exit"] = 1
+        for i, name in [(0, "G1"), (9, "G8")]:
+            line, text, status = d.PROBES[name][:3]
+            data["samples"][i].update(broken(line, text, status))
+        data["samples"][4].update(broken(9, "boom", kind="KeyError"))
+        d.write(self.dir / "gaps.json", data)
+        restore = d.read(self.dir / "restore.json")
+        restore["samples"][1]["effects"].append(dict(op="send", key="a"))
+        d.write(self.dir / "restore.json", restore)
+        seal(self.dir, self.meta, jobs)
+        code, out, err = self.judge()
+        self.assertEqual(code, 1)
+        for text in ["| G1 | failed | test_gaps.py:43 (test line 43, call) |", d.PRODUCT, d.MISSING,
+                     "| G4B | error |", d.UNKNOWN]:
+            self.assertIn(text, out)
+        for text in ["gaps: exit 1", "G8: failed", "G4B: error", "restore order"]:
+            self.assertIn(text, err)
+
+        # A receipt may not hide or relabel a red row, and a stopped collector is never trusted.
+        receipt = d.read(self.dir / "receipt.json")
+        at = next(i for i, row in enumerate(receipt["report"]["items"]) if row["id"] == "G1")
+        for change in [lambda r: r["report"]["items"].pop(at), lambda r: r["report"]["items"][at].update(result="passed"),
+                       lambda r: r["report"]["items"][at].update(category=d.TOOL), lambda r: r.update(error="stopped")]:
+            copy = json.loads(json.dumps(receipt))
+            change(copy)
+            d.write(self.dir / "receipt.json", copy)
+            self.assertEqual(self.judge()[0], 2)
+
+    def test_missing_group_and_early_stop(self):
+        jobs = linux_round(self.dir, self.meta)
+        for name in ["M08.json", "M08.log"]:
+            (self.dir / name).unlink()
+        del jobs["M08"]
+        seal(self.dir, self.meta, jobs)
+        code, _, err = self.judge()
+        self.assertEqual(code, 1)
+        self.assertIn("M08: not run", err)
+
+    def test_collector_failure_still_writes_a_receipt(self):
+        d.write(self.dir / "preflight.json", self.meta)
+        with patch.object(d, "checkout", return_value=self.meta), \
+                patch.object(d, "run_groups", side_effect=RuntimeError("stopped")), self.assertRaises(RuntimeError):
+            d.collect(self.dir, self.meta)
+        receipt = d.read(self.dir / "receipt.json")
+        self.assertIn("stopped", receipt["error"])
+        self.assertIn("preflight.json", receipt["files"])
+        self.assertEqual(self.judge()[0], 2)
