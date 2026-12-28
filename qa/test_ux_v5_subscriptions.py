@@ -299,8 +299,9 @@ def test_activation_retry_is_bound_to_the_event_the_operator_saw(harness, monkey
     assert result.body["legendflow"]["event_ref"] == event
     assert result.body["legendflow"]["receipt"]["entitlement_ids"] == list(scope[2])
     assert h.call("contract-operator", "POST", retry, latest, key=key).headers["Idempotency-Replayed"] == "true"
-    conflict = h.call("contract-operator", "POST", retry, stale, key=key, expect=(409,))
-    assert conflict.body["code"] == "idempotency_conflict"
+    for changed in (stale, {**latest, "reason_code": "changed_reason"}, {"reason_code": latest["reason_code"]}):
+        conflict = h.call("contract-operator", "POST", retry, changed, key=key, expect=(409,))
+        assert conflict.body["code"] == "idempotency_conflict"
     assert len(h.submissions_for(app)) == 2
     assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_subscription_activation"] == ["resent"]
 

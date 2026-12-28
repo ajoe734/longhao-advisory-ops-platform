@@ -55,6 +55,9 @@ def test_bound_application_and_lost_activation_survive_restart(checkpoint, harne
     again = restart()
     assert again.retry_activation(context, app, **command) is True
     assert (tenant, app, "synthetic-not-executed") in again.consumed_non_execution
+    with pytest.raises(PlatformError) as conflict:
+        again.retry_activation(context, app, **{**command, "reason": "changed_reason"})
+    assert (conflict.value.status, conflict.value.code) == (409, "idempotency_conflict")
     assert len(calls) == first + 1
     provider.acknowledge(*scope, ("model-a",))
     again.sync_active()
