@@ -1,0 +1,74 @@
+"""UC-03-A-E01. The current catalogue affects new sales, never the suitability record."""
+from copy import deepcopy
+
+from qa.test_ux_v5_catalog import MODEL, pause
+from tests.modules.catalog.test_ux5_catalog_sales import _prepare_catalog_checkout
+from tests.modules.matching.test_ux5_matching_subflow_behavior import Desk, impact, platform, rows  # noqa: F401
+
+
+def sales(view):
+    return {row["portfolio_ref"]: row.get("sale_status") for row in view["candidates"]}
+
+
+def test_staff_reads_and_replays_check_sale_without_changing_the_evaluation(platform):
+    desk = Desk(platform)
+    catalog, listing, *_, other = _prepare_catalog_checkout(platform)
+    initial = desk.staff()
+    version = initial["evaluation_version"]
+    historical = desk.staff(version)
+    previous = desk.staff(version - 1)
+    comparison = impact(desk, previous, initial)
+    assert comparison.status_code == 200
+    counts, services = desk.counts(initial["cohort"]), desk.services()
+    action = {"action": "evaluate"}
+    first = desk.command(action, key="staff-before-pause")
+    assert first.status_code == 200
+    before = deepcopy(desk.saved())
+
+    pause(catalog, listing)
+    desk.world.tick()
+    assert MODEL not in catalog.public() and not catalog.events("portfolio.catalog_reassessment_required")
+    replay = desk.send(desk.path + "/evaluations", action, version=initial["version"], key="staff-before-pause")
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert desk.saved() == before
+    current = desk.staff()
+    fresh = desk.command(action)
+    assert fresh.status_code == 200
+    assert sales(first.json()) == sales(initial) == {MODEL: "available", other: "available"}
+    for view in (current, replay.json(), fresh.json()):
+        assert sales(view) == {MODEL: "unavailable", other: "available"}
+        assert rows(view) == rows(initial) and view["state"] == "eligible" and not view["stale"]
+        assert view["evaluation_version"] == version
+    assert desk.staff(version) == historical and desk.staff(version - 1) == previous
+    assert all("sale_status" not in row for row in historical["candidates"])
+    assert impact(desk, previous, current).json()["portfolios"] == comparison.json()["portfolios"]
+    assert desk.counts(initial["cohort"]) == counts and desk.services() == services
+    assert set(rows(desk.member())) == {other}
+    assert desk.select(MODEL).status_code == 409
+    workspace, audits, events = desk.saved()
+    assert workspace.runs == before[0].runs and workspace.handoffs == before[0].handoffs
+    assert (len(audits), len(events)) == (len(before[1]) + 1, len(before[2]) + 1)
+    assert all(workspace.receipts[key] == value for key, value in before[0].receipts.items())
+
+
+def test_all_paused_and_sale_outage_keep_staff_conclusion_and_rows(platform, monkeypatch):
+    desk = Desk(platform)
+    _, _, *_, other = _prepare_catalog_checkout(platform)
+    initial = desk.staff()
+    source = desk.matching.sources
+    with monkeypatch.context() as patch:
+        patch.setattr(source, "blocked_for_sale", lambda tenant, versions: frozenset(versions))
+        blocked = desk.staff()
+        assert sales(blocked) == {MODEL: "unavailable", other: "unavailable"}
+        assert blocked["state"] == "eligible" and rows(blocked) == rows(initial)
+
+        def offline(tenant, versions):
+            raise TimeoutError
+
+        patch.setattr(source, "blocked_for_sale", offline)
+        for view in (desk.staff(), desk.command({"action": "evaluate"}, key="staff-offline").json()):
+            assert sales(view) == {MODEL: "unknown", other: "unknown"}
+            assert view["state"] == "eligible" and rows(view) == rows(initial)
+    restored = desk.command({"action": "evaluate"}, key="staff-offline")
+    assert restored.headers["Idempotency-Replayed"] == "true"
+    assert sales(restored.json()) == {MODEL: "available", other: "available"}

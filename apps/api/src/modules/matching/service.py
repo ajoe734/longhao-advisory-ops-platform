@@ -173,7 +173,9 @@ class MatchingService:
                 raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
             return self._pending(member)
         view = self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
-        return self._sale_view(workspace, view, self._blocked_for_sale(subject[0], inputs)) if member else view
+        if member:
+            return self._sale_view(workspace, view, self._blocked_for_sale(subject[0], inputs))
+        return view if run_version is not None else self._staff_sale_view(subject[0], view)
 
     def contract_impact(self, context: ActorContext, customer_id, *, previous_version, current_version):
         """Compare two committed evaluations and the contracts they reach. Never writes or ends a contract."""
@@ -414,6 +416,30 @@ class MatchingService:
                               "assessment_ref": run.decision.assessment_ref})
         return {"tenant_id": context.tenant_id, "items": items}
 
+    @staticmethod
+    def _candidate_versions(view):
+        return {row["portfolio_ref"]: (row["listing_version"], row["description_version"])
+                for row in view["candidates"]}
+
+    def _staff_sale_view(self, tenant_id, view):
+        """Annotate the returned versions only. A pause never changes the run or its receipt."""
+        if not view["candidates"]:
+            return view
+        check = getattr(self.sources, "blocked_for_sale", None)
+        try:
+            blocked = check(tenant_id, self._candidate_versions(view)) if check is not None else None
+        except _SOURCE_UNAVAILABLE_ERRORS:
+            blocked = None
+
+        def status(ref):
+            if blocked is None:
+                return "unknown"
+            return "unavailable" if ref in blocked else "available"
+
+        return dict(view, candidates=[
+            dict(row, sale_status=status(row["portfolio_ref"])) for row in view["candidates"]
+        ])
+
     def _blocked_for_sale(self, tenant_id, inputs, saved=None):
         # Sale restrictions are read on demand, outside the assessment digest.
         check = getattr(self.sources, "blocked_for_sale", None)
@@ -422,10 +448,7 @@ class MatchingService:
         # Use the versions the customer saw on replay. M05 checks only its
         # own models so other providers keep their original receipt rules.
         if saved is not None:
-            versions = {
-                row["portfolio_ref"]: (row["listing_version"], row["description_version"])
-                for row in saved["candidates"]
-            }
+            versions = self._candidate_versions(saved)
         else:
             versions = {row.portfolio_ref: (row.listing_version, row.description_version)
                         for row in inputs.listings or ()}
@@ -661,7 +684,10 @@ class MatchingService:
             workspace.receipts[receipt] = (payload, response)
             return response, False
 
-        return self.repository.for_tenant(subject[0]).atomic(run)
+        response, replayed = self.repository.for_tenant(subject[0]).atomic(run)
+        if mode == "staff":
+            response = self._staff_sale_view(subject[0], response)
+        return response, replayed
 
     def _record(self, state, subject, workspace, mode, actor_id, action, correlation_id, now):
         """Record one accepted command or material automatic re-evaluation in the caller's transaction."""
