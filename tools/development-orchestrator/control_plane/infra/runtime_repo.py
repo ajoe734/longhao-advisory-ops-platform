@@ -17,7 +17,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
-from common import config_path, load_json, parse_iso_utc, utc_now, write_json, write_json_if_changed
+from common import config_path, parse_iso_utc, utc_now, write_json, write_json_if_changed
 from control_plane.domain.worker_lifecycle import (
     ACTIVE_WORKER_STATUSES,
     TERMINAL_WORKER_STATUSES,
@@ -384,7 +384,8 @@ def _latest_marked_leases(state_path: Path, status_file: Path | None) -> tuple[i
     marks = [_marker_document(state_file_marker_path(state_path))]
     if status_file is not None:
         leases = _marker_document(board_state_marker_path(status_file)).get("leases")
-        marks += [leases[name] for name in _state_file_names(state_path) if name in leases] if isinstance(leases, dict) else []
+        if isinstance(leases, dict):
+            marks += [leases[name] for name in _state_file_names(state_path) if name in leases]
     revision, opened = 0, set()
     for mark in marks:
         marked = _lease_revision(mark)

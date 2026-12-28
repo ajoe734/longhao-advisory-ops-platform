@@ -3484,8 +3484,10 @@ def start_worker_for_request(
                 error = dispatch_contract_error(current_map, target)
                 if error:
                     return False, error, None
-                if current_live is not None and _is_planning_card(current_live) != (request_metadata.get("mode") == "planning"):
-                    return False, "resource_admission:task_class_changed", None  # The workspace is the one for the other class.
+                planned = request_metadata.get("mode") == "planning"
+                if current_live is not None and _is_planning_card(current_live) != planned:
+                    # The workspace is the one for the other class; the next attempt gets its own.
+                    return False, "resource_admission:task_class_changed", None
                 current_task_check = current_map.get(request.task_id)
                 if (
                     role == "reviewer"
