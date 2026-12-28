@@ -26,3 +26,31 @@
 | S02.2 同步未知 | 原產品由 S02.2 核定，S02.1 的 ListingOverview 顯示 sync-unknown 與查原目錄同步。並取同筆 S02.2 核准摘要及查回前後原圖，區分畫面位置 |
 
 本卡不更動產品、測試、契約、migration 或公司設定。正式身分、外部固定實作、供應商與公司政策仍待驗。母卡依獨審與同版結果處理 `operational_acceptance_sha` 和 `ux_v5_acceptance_report`，本工具不登錄驗收。
+
+## 重跑與核對
+
+在本目錄以 Node 22、Python 3.12 執行下列離線檢查。無需啟動網站、瀏覽器或資料庫。
+
+```sh
+node --check catalog.mjs
+node --test test_catalog.mjs
+python3 -B -m unittest -v test_receipt
+```
+
+代管執行限同庫對 dev 的 PR。兩份 checkout 分別核對 PR head 與產品完整 SHA。Windows 在產品目錄執行 `node --test --test-reporter=tap --import=<catalog.mjs 的 file URL> apps/admin/tests/catalog-layout.test.mjs`，預載器只選擇瀏覽器通道、讀出實際執行檔與版本、記錄請求。主案與補測各有獨立 TAP，同次收集綁定 channel、run、attempt、兩份版本及隨機輪次。重新收集須整輪執行，不從失敗輪次挑圖補件。
+
+1. 從同一 run 及 attempt 下載三個 `catalog-CHANNEL-RUN-ATTEMPT` artifact。對照 GitHub checkout 日誌、PR head 和收據。從各 Windows 工作的 Collect 日誌取 `Receipt SHA256`，不要從下載檔重算作為信任依據。在各自解壓根目錄，以該工具完整 SHA 的腳本驗證。
+   ```sh
+   python3 -B /path/to/tool/tools/ux5-catalog-windows/run_catalog.py "$CHANNEL" "$RUN" "$ATTEMPT" "$TOOL_SHA" --verify "$CONSOLE_SHA256"
+   ```
+2. 開啟 `evidence/313f3a1fdd0eb69b8635773cbe96caff33ff767c/report.md`。每列連回操作 JSON、原件與斷言，`receipt.json` 封存各檔摘要。主案保留 1440×900 視窗的全頁 PNG，補測另外拍攝 1440×900 原圖。核對文字、按鈕、繁中字形、遮擋、裁切及版本。S02.2 核准摘要須與 S02.1 的查原筆狀態成對閱讀。補測的績效缺值只在回傳清單投影為 null，其餘決定、授權及拒絕均由產品執行。身分、時點、來源、服務關聯、對外回執及記憶體儲存為合成環境。
+3. 主案和補測各自完成才可採認。任何失敗、略過、缺件、名單或摘要不符均使工作失敗。依 `catalog.tap`、`supplement.tap` 首個 not ok、對應 JSON 的 failure、最後一次請求及失敗圖定位。若缺少補測操作資料，逐列標記 not_run 並附缺件原因。保留原件交回 UX5-CATALOG，禁止改寫產品斷言。
+4. Linux 的 `regression.json` 列出 `qa/test_ux_v5_catalog.py`、`tests/modules/catalog` 的獨立 pytest 結果及 DOM TAP。組裝、權限、復原、PG16 是同批 JUnit 子集合，不能加總。PG16 由原 cluster fixture 載入正式 migration 與提案，核對實際 server_version、host、重啟及恢復測試。比對 Regression SHA256、原始 JUnit、TAP 及退出碼。
+
+## §0.7 開發證據
+
+| 觸發條件 | 實作與核對 | 結果與限制 |
+| --- | --- | --- |
+| 新增工具，基底無既有收證器 | 上表對應 `catalog.mjs` 的十組操作、`run_catalog.py` 的 ROWS、STATES、TEXT、check_requests、check_main | `74feb562400b55bcfb2e9e1f089a0bcea6b1da3b` 上列離線命令退出 0，Node 3 過、Python 7 過，無略過。離線合成收據只驗工具 |
+| 缺列、重複、錯版、混入不同輪次、變造圖或刪文字 | test_receipt 連外層摘要重算再驗結構。另查 403、409、查原核定、限制與終止排除。test_catalog 驗證通道、請求與畫面缺字 | 初跑 Python 6 過 1 敗，前一變造未還原收據，已逐例重封、重跑。VM 未啟動服務、瀏覽器或 PG |
+| 正式驗收與獨審 | [代管工作](../../.github/workflows/ux5-catalog-windows.yml)，由 Codex2 逐張檢查並一次列出所有問題 | 同工具 SHA 的 PR 紀錄補列代管結果，完整 CI、審查與合併另由候選流程核對。此檔不宣告兩項母卡驗收通過 |
