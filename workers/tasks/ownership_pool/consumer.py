@@ -73,6 +73,8 @@ class M11EventConsumer:
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
+        if getattr(self.repository, "tenant_id", tenant_id) != tenant_id:
+            raise ValidationError("event tenant mismatch", code="event_schema_invalid")
         event_id = envelope["event_id"]
         key = (tenant_id, "M11", envelope["producer"], event_id)
 

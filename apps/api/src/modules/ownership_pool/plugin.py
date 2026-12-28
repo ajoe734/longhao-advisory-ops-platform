@@ -43,6 +43,16 @@ class M11Host:
     evidence: EvidencePort
     restriction: RestrictionPort
 
+    def consumer_for(self, tenant_id: str, termination_source):
+        """Build a tenant-specific worker without granting M11 contract read access."""
+        from workers.tasks.ownership_pool.consumer import M11EventConsumer
+
+        _trusted(termination_source, "verify_termination")
+        repository = next((r for r in self.repositories if r.tenant_id == tenant_id), None)
+        if repository is None or getattr(termination_source, "tenant_id", None) != tenant_id:
+            raise RuntimeError("M11 termination source tenant mismatch")
+        return M11EventConsumer(repository, self.restriction, verify_termination=termination_source.verify_termination)
+
     def validate(self, runtime: Any) -> None:
         from longhao_platform.app import SyntheticAuthenticator
 
