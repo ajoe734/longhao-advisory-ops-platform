@@ -284,15 +284,18 @@ def guard_task_board_pre_mutation(
     if command != "assign":
         return
     env = os.environ if environ is None else environ
+    if not args:
+        return
     raw_meta = env.get("TASK_METADATA_JSON", "").strip()
-    if not raw_meta or not args:
-        return
-    try:
-        metadata = json.loads(raw_meta)
-    except ValueError:
-        return
-    if not isinstance(metadata, dict):
-        return
+    metadata: dict[str, Any] = {}
+    if raw_meta:
+        try:
+            parsed = json.loads(raw_meta)
+        except ValueError:
+            return
+        if not isinstance(parsed, dict):
+            return
+        metadata = parsed
 
     protected_present = sorted(PROTECTED_WRITE_SCOPE_FIELDS.intersection(metadata))
     if protected_present:
@@ -300,17 +303,36 @@ def guard_task_board_pre_mutation(
             f"Cannot modify system-managed {', '.join(protected_present)} via assign"
         )
 
-    if "write_scopes" not in metadata:
-        return
-
     task_id = str(args[0]).strip()
     existing = next(
         (t for t in _iter_validated_tasks(state) if str(t.get("id") or "").strip() == task_id),
         None,
     )
-    raw_candidate = metadata["write_scopes"]
     effective_profile = _effective_assign_write_profile(existing, metadata, env)
     effective_profile["id"] = task_id
+
+    if "write_scopes" not in metadata:
+        if existing is not None:
+            existing_raw = existing.get("write_scopes")
+            existing_scopes = (
+                validate_write_scopes_list(
+                    existing_raw,
+                    allow_empty=True,
+                    context=f"{task_id}.write_scopes",
+                )
+                if existing_raw is not None
+                else []
+            )
+            if existing_scopes and (
+                "mutates_canonical" in metadata
+                or "task_class" in metadata
+                or env.get("TASK_MUTATES_CANONICAL") is not None
+                or str(env.get("TASK_CLASS") or "").strip()
+            ):
+                _assert_task_can_hold_write_scopes(effective_profile, context="assign")
+        return
+
+    raw_candidate = metadata["write_scopes"]
 
     if existing is None:
         if raw_candidate is None:
@@ -734,7 +756,7 @@ def _check_worker_deliverable_consumed(
                 raise SystemExit(
                     f"Cannot transfer write_scope: {task_id} has unreadable or malformed worker deliverable at {raw_result_path}"
                 )
-    elif worker.get("mode") == "antigravity" and raw_log_path:
+    if reported is None and worker.get("mode") == "antigravity" and raw_log_path:
         log_path = Path(raw_log_path)
         if log_path.exists():
             try:
@@ -744,7 +766,7 @@ def _check_worker_deliverable_consumed(
                 raise SystemExit(
                     f"Cannot transfer write_scope: {task_id} has unreadable worker log at {raw_log_path}: {exc}"
                 ) from exc
-            reported = worker_reported_outcome(worker_dict)
+            reported = worker_reported_outcome({**worker_dict, "result_path": None})
 
     if reported is not None:
         if not effective_run_id:
@@ -1005,6 +1027,95 @@ def _guard_runtime_and_approvals(
             )
 
 
+def verify_transfer_single_writer_postconditions(
+    state_after: Mapping[str, Any],
+    source_id: str,
+    target_id: str,
+    transferred_scopes: Sequence[str],
+    remaining_scopes_map: Mapping[str, Sequence[str]] | None = None,
+) -> None:
+    """Re-verify single-writer invariants on the post-transfer state right before commit."""
+    tasks_by_id = {
+        str(t.get("id") or "").strip(): t
+        for t in _iter_validated_tasks(state_after)
+        if str(t.get("id") or "").strip() in {source_id, target_id}
+    }
+    source = tasks_by_id.get(source_id)
+    target = tasks_by_id.get(target_id)
+    if source is None or target is None:
+        raise SystemExit(
+            f"Transfer post-condition failed: missing {source_id} or {target_id} in post-transfer state"
+        )
+
+    _assert_task_can_hold_write_scopes(target, context=f"transfer commit target {target_id}")
+    validate_write_scopes_list(
+        source.get("write_scopes"),
+        allow_empty=False,
+        context=f"{source_id}.write_scopes",
+    )
+    target_scopes = validate_write_scopes_list(
+        target.get("write_scopes"),
+        allow_empty=False,
+        context=f"{target_id}.write_scopes",
+    )
+    norm_transferred = validate_write_scopes_list(
+        list(transferred_scopes),
+        allow_empty=False,
+        context="transferred_scopes",
+    )
+
+    for req_scope in norm_transferred:
+        if not any(scope_contains(tgt_scope, req_scope) for tgt_scope in target_scopes):
+            raise SystemExit(
+                f"Transfer post-condition failed: target {target_id} does not cover {req_scope!r}"
+            )
+
+    target_conflicts = find_write_scope_conflicts(
+        state_after,
+        target_id,
+        norm_transferred,
+        exclude_task_ids={target_id},
+    )
+    if target_conflicts:
+        detail = ", ".join(
+            f"{other_id} ({req} overlaps {held})"
+            for other_id, req, held in target_conflicts
+        )
+        raise SystemExit(
+            f"Transfer post-condition failed: single-writer violation for {target_id}: {detail}"
+        )
+
+    all_remaining: list[str] = []
+    if remaining_scopes_map:
+        for dir_key, rem_values in remaining_scopes_map.items():
+            if not isinstance(rem_values, Sequence) or isinstance(rem_values, (str, bytes)):
+                raise SystemExit(
+                    f"Transfer post-condition failed: invalid remaining_scopes[{dir_key!r}]"
+                )
+            all_remaining.extend(
+                validate_write_scopes_list(
+                    list(rem_values),
+                    allow_empty=False,
+                    context=f"remaining_scopes[{dir_key}]",
+                )
+            )
+    if all_remaining:
+        source_conflicts = find_write_scope_conflicts(
+            state_after,
+            source_id,
+            all_remaining,
+            exclude_task_ids={source_id},
+        )
+        if source_conflicts:
+            detail = ", ".join(
+                f"{other_id} ({req} overlaps {held})"
+                for other_id, req, held in source_conflicts
+            )
+            raise SystemExit(
+                f"Transfer post-condition failed: remaining_scopes single-writer violation for {source_id}: {detail}"
+            )
+
+
 @contextmanager
 def locked_transfer_commit_guards(
     status_file: Path,
@@ -1012,6 +1123,9 @@ def locked_transfer_commit_guards(
     target_id: str,
     state: Mapping[str, Any],
     environ: Mapping[str, str] | None = None,
+    *,
+    state_after: Mapping[str, Any] | None = None,
+    transfer_log_entry: Mapping[str, Any] | None = None,
 ) -> Iterator[None]:
     """Acquire approval/event-queue locks and re-verify live runtime state before committing."""
     env = os.environ if environ is None else environ
@@ -1033,6 +1147,38 @@ def locked_transfer_commit_guards(
             {source_id: source, target_id: target},
             env,
         )
+        if state_after is not None:
+            raw_transferred = (
+                transfer_log_entry.get("scopes")
+                if isinstance(transfer_log_entry, Mapping)
+                else None
+            )
+            if raw_transferred is None:
+                after_target = next(
+                    (
+                        t
+                        for t in _iter_validated_tasks(state_after)
+                        if str(t.get("id") or "").strip() == target_id
+                    ),
+                    None,
+                )
+                raw_transferred = after_target.get("write_scopes") if after_target is not None else []
+            raw_remaining = (
+                transfer_log_entry.get("remaining_scopes")
+                if isinstance(transfer_log_entry, Mapping)
+                else None
+            )
+            if raw_remaining is not None and not isinstance(raw_remaining, Mapping):
+                raise SystemExit(
+                    "Transfer post-condition failed: remaining_scopes must be a mapping"
+                )
+            verify_transfer_single_writer_postconditions(
+                state_after,
+                source_id,
+                target_id,
+                raw_transferred,
+                raw_remaining,
+            )
         yield
 
 

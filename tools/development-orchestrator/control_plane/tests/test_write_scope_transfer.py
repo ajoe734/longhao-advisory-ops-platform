@@ -6,8 +6,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -15,8 +17,9 @@ from orchestrator_test_support import DispatchEnvironmentIsolation
 
 from adapters.base import DeliveryResult
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES, outcome_id
+from control_plane.infra.task_board_repo import task_board_lock_path, task_board_transaction
 from control_plane.runtime import supervisor_runtime as runtime
-from control_plane.usecases import task_board_commands
+from control_plane.usecases import task_board_commands, write_scope_transfer
 from control_plane.usecases.task_board_commands import (
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
@@ -1307,6 +1310,9 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
         # Also test non-failing write_current_work that queues an event for A:
         # locked pre-commit re-check must abort BEFORE ai-status.json is overwritten.
+        # Reset runtime state before testing the non-failing pre-commit queue-event abort
+        # (the interleaved dispatch above persisted active worker run-1 to state.json).
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
         self.event_queue_file.write_text("", encoding="utf-8")
 
         def interleaved_enqueue(_state, _logs):
@@ -1535,6 +1541,554 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertTrue(any(cloud_relay_tool.in_scope(commissions_file, s) for s in by_task["UX5-BONUS"]))
         self.assertFalse(any(cloud_relay_tool.in_scope(commissions_file, s) for s in by_task["UX5-ATTRIBUTION"]))
         self.assertTrue(any(cloud_relay_tool.in_scope(crm_file, s) for s in by_task["UX5-ATTRIBUTION"]))
+
+    def test_finding1_same_second_transfer_invalidates_dispatch_signature_and_stale_queue(self) -> None:
+        dir_scope = "apps/api/src/modules/commissions/"
+        board = self.read_board()
+        board["tasks"][1]["owner"] = "Codex2"
+        board["tasks"][1]["reviewer"] = "Codex"
+        self.write_board(board)
+
+        src_before = self.read_task("UX5-ATTRIBUTION")
+        fixed_ts = src_before["last_update"]
+        old_event = runtime.build_dispatch_event(
+            src_before,
+            "Claude2",
+            "owned_ready_dispatch",
+            {t["id"]: t for t in self.read_board()["tasks"]},
+        )
+        self.assertEqual(old_event["task"]["write_scopes"], src_before["write_scopes"])
+        self.assertIsNone(old_event["task"].get("write_scope_version"))
+        old_sig = runtime.ready_dispatch_signature(
+            src_before,
+            "owned_ready_dispatch",
+            {t["id"]: t for t in self.read_board()["tasks"]},
+        )
+
+        # Transfer in the exact same second as A.last_update.
+        with mock.patch.object(write_scope_transfer, "_iso_now", return_value=fixed_ts):
+            xfer = self.transfer(transfer_id="xfer-f1-same-second")
+        self.assertTrue(xfer.ok, xfer.error)
+
+        after_tasks = {t["id"]: t for t in self.read_board()["tasks"]}
+        src_after = after_tasks["UX5-ATTRIBUTION"]
+        self.assertEqual(src_after["last_update"], fixed_ts)
+        self.assertEqual(src_after["write_scope_version"], 1)
+        new_sig = runtime.ready_dispatch_signature(src_after, "owned_ready_dispatch", after_tasks)
+        self.assertNotEqual(new_sig, old_sig)
+
+        stale_event_record = {
+            "event_id": "evt-stale-a",
+            "created_at": fixed_ts,
+            "event_key": old_event["key"],
+            "task_id": "UX5-ATTRIBUTION",
+            "target_agent": "claude2",
+            "target_display_name": "Claude2",
+            "provider": "claude",
+            "reason": "owned_ready_dispatch",
+            "message": "Stale wake-up for UX5-ATTRIBUTION",
+            "metadata": {"task": old_event["task"], "mode": "execution"},
+        }
+        self.assertIsNotNone(runtime.stale_dispatch_skip_message(self.config, stale_event_record, after_tasks))
+
+        # Process the queued stale event: must skip without invoking adapter.deliver.
+        self.event_queue_file.write_text(json.dumps(stale_event_record) + "\n", encoding="utf-8")
+        rt_state: dict = {"workers": {}, "queue": {"events": {}}}
+        delivered: list[tuple[str | None, list[str]]] = []
+
+        def fake_deliver(request):
+            task_meta = (request.metadata or {}).get("task") or {}
+            delivered.append((request.task_id, list(task_meta.get("write_scopes") or [])))
+            return DeliveryResult(
+                True, "codex", request.agent_id, request.agent_id, True, False, run_id=f"run-{len(delivered)}"
+            )
+
+        with (
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = fake_deliver
+            runtime.process_queue(self.config, rt_state, {"providers": {}})
+            self.assertEqual(delivered, [])
+            self.assertEqual(rt_state["queue"]["events"]["evt-stale-a"]["status"], "completed")
+            self.assertEqual(rt_state["queue"]["events"]["evt-stale-a"]["skip_reason"], "stale_dispatch_event")
+
+            # Next tick dispatches B with D and A without D — never two writers.
+            runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}})
+            runtime.process_queue(self.config, rt_state, {"providers": {}})
+
+        holders = [tid for tid, scopes in delivered if any(scopes_overlap(dir_scope, s) for s in scopes)]
+        self.assertEqual(holders, ["UX5-BONUS"])
+        attr_scopes = next(scopes for tid, scopes in delivered if tid == "UX5-ATTRIBUTION")
+        self.assertEqual(attr_scopes, ATTRIBUTION_OWN_SCOPES)
+
+    def test_finding1_pre_enqueue_transfer_aborts_stale_enqueue_in_dispatch_ready_tasks(self) -> None:
+        dir_scope = "apps/api/src/modules/commissions/"
+        board = self.read_board()
+        board["tasks"][1]["owner"] = "Codex2"
+        board["tasks"][1]["reviewer"] = "Codex"
+        self.write_board(board)
+        fixed_ts = self.read_task("UX5-ATTRIBUTION")["last_update"]
+
+        orig_build = runtime.build_dispatch_event
+        calls_for_a = 0
+
+        def build_and_race(task, target_agent, reason, task_map):
+            nonlocal calls_for_a
+            event = orig_build(task, target_agent, reason, task_map)
+            if task.get("id") == "UX5-ATTRIBUTION":
+                calls_for_a += 1
+                if calls_for_a == 2:
+                    with mock.patch.object(write_scope_transfer, "_iso_now", return_value=fixed_ts):
+                        xfer = self.transfer(transfer_id="xfer-f1-pre-enqueue")
+                    self.assertTrue(xfer.ok, xfer.error)
+            return event
+
+        rt_state: dict = {"workers": {}, "queue": {"events": {}}}
+        delivered: list[tuple[str | None, list[str]]] = []
+
+        def fake_deliver(request):
+            task_meta = (request.metadata or {}).get("task") or {}
+            delivered.append((request.task_id, list(task_meta.get("write_scopes") or [])))
+            return DeliveryResult(
+                True, "codex", request.agent_id, request.agent_id, True, False, run_id=f"run-{len(delivered)}"
+            )
+
+        with (
+            mock.patch.object(runtime, "build_dispatch_event", side_effect=build_and_race),
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = fake_deliver
+            runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}})
+            runtime.process_queue(self.config, rt_state, {"providers": {}})
+
+        self.assertGreaterEqual(calls_for_a, 2)
+        queued_a = [e for e in runtime.load_event_queue(self.config) if e.get("task_id") == "UX5-ATTRIBUTION"]
+        self.assertEqual(queued_a, [])
+        # Both A's and B's pre-transfer snapshots are stale after the atomic transfer,
+        # so tick 1 must not deliver either stale snapshot.
+        holders = [tid for tid, scopes in delivered if any(scopes_overlap(dir_scope, s) for s in scopes)]
+        self.assertEqual(holders, [])
+
+        # Next tick reads the fresh board and dispatches B with D and A with only its remaining scopes.
+        with (
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = fake_deliver
+            runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}})
+            runtime.process_queue(self.config, rt_state, {"providers": {}})
+
+        holders_after = [tid for tid, scopes in delivered if any(scopes_overlap(dir_scope, s) for s in scopes)]
+        self.assertEqual(holders_after, ["UX5-BONUS"])
+        attr_delivered = [scopes for tid, scopes in delivered if tid == "UX5-ATTRIBUTION"]
+        self.assertEqual(attr_delivered, [ATTRIBUTION_OWN_SCOPES])
+
+    def test_finding1_post_workspace_drift_and_retry_settlement(self) -> None:
+        dir_scope = "apps/api/src/modules/commissions/"
+        board = self.read_board()
+        board["tasks"][1]["owner"] = "Codex2"
+        board["tasks"][1]["reviewer"] = "Codex"
+        self.write_board(board)
+
+        # Sub-case A: write_scopes drift during ensure_execution_workspace refuses delivery & fails queue event.
+        rt_state: dict = {"workers": {}, "queue": {"events": {}}}
+        with mock.patch.object(
+            runtime,
+            "ensure_execution_workspace",
+            return_value=(self.root, "dev", "dev", "existing_worktree"),
+        ):
+            self.assertTrue(runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}}))
+        events_by_task = {e["task_id"]: e for e in runtime.load_event_queue(self.config)}
+        evt_a_id = events_by_task["UX5-ATTRIBUTION"]["event_id"]
+
+        def workspace_with_drift(_cfg, req, _routing):
+            if req.task_id == "UX5-ATTRIBUTION":
+                cur_board = self.read_board()
+                for t in cur_board["tasks"]:
+                    if t["id"] == "UX5-ATTRIBUTION":
+                        t["write_scopes"] = list(ATTRIBUTION_OWN_SCOPES)
+                        t["write_scope_version"] = 1
+                    elif t["id"] == "UX5-BONUS":
+                        t["write_scopes"] = list(BONUS_OWN_SCOPES + COMMISSIONS_SCOPES)
+                        t["write_scope_version"] = 1
+                self.write_board(cur_board)
+            return (self.root, "dev", "dev", "existing_worktree")
+
+        delivered: list[tuple[str | None, list[str]]] = []
+
+        def fake_deliver(request):
+            task_meta = (request.metadata or {}).get("task") or {}
+            delivered.append((request.task_id, list(task_meta.get("write_scopes") or [])))
+            return DeliveryResult(
+                True, "codex", request.agent_id, request.agent_id, True, False, run_id=f"run-{len(delivered)}"
+            )
+
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", side_effect=workspace_with_drift),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = fake_deliver
+            runtime.process_queue(self.config, rt_state, {"providers": {}})
+
+        self.assertEqual(rt_state["queue"]["events"][evt_a_id]["status"], "failed")
+        self.assertEqual(rt_state["queue"]["events"][evt_a_id]["error"], "dispatch_write_scope_changed")
+        self.assertFalse(any(tid == "UX5-ATTRIBUTION" for tid, _ in delivered))
+        self.assertFalse(
+            any(w.get("task_id") == "UX5-ATTRIBUTION" and w.get("status") == "running" for w in rt_state["workers"].values())
+        )
+
+        # Sub-case B: retry_due_workers settles stale retry_backoff attempt and queue record.
+        self.write_board(board)
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        old_task = self.read_task("UX5-ATTRIBUTION")
+        old_req = runtime.DeliveryRequest(
+            agent_id="claude2",
+            provider="claude",
+            delivery_mode="codex",
+            message="Retry stale UX5-ATTRIBUTION",
+            task_id="UX5-ATTRIBUTION",
+            reason="owned_ready_dispatch",
+            metadata={"mode": "execution", "task": old_task, "dispatch_role": "owner", "dispatch_agent": "Claude2"},
+        )
+        due_time = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+        retry_state: dict = {
+            "workers": {
+                "w-retry-a": {
+                    "run_id": "w-retry-a",
+                    "task_id": "UX5-ATTRIBUTION",
+                    "agent_id": "claude2",
+                    "provider": "claude",
+                    "status": "retry_backoff",
+                    "queue_event_id": "evt-retry-a",
+                    "attempt_count": 1,
+                    "retry_count": 1,
+                    "next_retry_at": "2026-12-28T11:59:00Z",
+                    "request_snapshot": runtime.request_snapshot(old_req),
+                }
+            },
+            "queue": {"events": {"evt-retry-a": {"status": "started", "attempt_count": 1, "run_id": "w-retry-a"}}},
+        }
+        xfer_retry = self.transfer(transfer_id="xfer-f1-retry")
+        self.assertTrue(xfer_retry.ok, xfer_retry.error)
+
+        retry_delivered: list[tuple[str | None, list[str]]] = []
+
+        def fake_retry_deliver(request):
+            task_meta = (request.metadata or {}).get("task") or {}
+            retry_delivered.append((request.task_id, list(task_meta.get("write_scopes") or [])))
+            return DeliveryResult(
+                True, "codex", request.agent_id, request.agent_id, True, False, run_id=f"run-r-{len(retry_delivered)}"
+            )
+
+        with (
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = fake_retry_deliver
+            self.assertTrue(runtime.retry_due_workers(self.config, retry_state, {"providers": {}}, due_time))
+            self.assertEqual(retry_delivered, [])
+            self.assertEqual(retry_state["workers"]["w-retry-a"]["status"], "failed")
+            self.assertEqual(retry_state["workers"]["w-retry-a"]["last_error"], "dispatch_write_scope_changed")
+            self.assertEqual(retry_state["queue"]["events"]["evt-retry-a"]["status"], "failed")
+            self.assertEqual(retry_state["queue"]["events"]["evt-retry-a"]["error"], "dispatch_write_scope_changed")
+
+            # Now B receives D cleanly and A receives only remaining scopes.
+            runtime.dispatch_ready_tasks(self.config, retry_state, {"providers": {}})
+            runtime.process_queue(self.config, retry_state, {"providers": {}})
+
+        holders = [tid for tid, scopes in retry_delivered if any(scopes_overlap(dir_scope, s) for s in scopes)]
+        self.assertEqual(holders, ["UX5-BONUS"])
+
+    def test_task_board_transaction_same_thread_reentrancy_and_cross_process_race(self) -> None:
+        lock_file = task_board_lock_path(self.status_file.resolve())
+        probe_script = (
+            "import fcntl, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "try:\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "except BlockingIOError:\n"
+            "    sys.exit(42)\n"
+            "else:\n"
+            "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "    sys.exit(0)\n"
+            "finally:\n"
+            "    os.close(fd)\n"
+        )
+
+        # Sub-case A: nested same-thread entry does not deadlock and keeps flock held until outermost exits.
+        with task_board_transaction(self.status_file):
+            with task_board_transaction(self.status_file):
+                inner_probe = subprocess.run([sys.executable, "-c", probe_script, str(lock_file)], check=False)
+                self.assertEqual(inner_probe.returncode, 42)
+            outer_probe = subprocess.run([sys.executable, "-c", probe_script, str(lock_file)], check=False)
+            self.assertEqual(outer_probe.returncode, 42)
+        released_probe = subprocess.run([sys.executable, "-c", probe_script, str(lock_file)], check=False)
+        self.assertEqual(released_probe.returncode, 0)
+
+        # Sub-case B1: real ai_status.py transfer subprocess racing with start_worker_for_request delivery.
+        board = self.read_board()
+        board["tasks"][1]["owner"] = "Codex2"
+        board["tasks"][1]["reviewer"] = "Codex"
+        self.write_board(board)
+        src_v, tgt_v = self.versions()
+        race_payload = {
+            "scopes": COMMISSIONS_SCOPES,
+            "expected_source_version": src_v,
+            "expected_target_version": tgt_v,
+            "transfer_id": "xfer-cross-proc-race-1",
+        }
+        race_env = {
+            **os.environ,
+            "AI_STATUS_ROOT": str(self.root),
+            "ORCH_STATUS_ROOT": str(self.root),
+            "ORCH_STATE_FILE": str(self.state_file),
+            "ORCH_APPROVAL_QUEUE_FILE": str(self.approval_file),
+            "ORCH_EVENT_QUEUE_FILE": str(self.event_queue_file),
+            "AI_NAME": "Supervisor",
+            TRANSFER_PAYLOAD_ENV: json.dumps(race_payload),
+        }
+        racing_proc: list[subprocess.Popen[str]] = []
+
+        def deliver_and_spawn_transfer(request):
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(AI_STATUS_SCRIPT),
+                    TRANSFER_WRITE_SCOPE_COMMAND,
+                    "UX5-ATTRIBUTION",
+                    "UX5-BONUS",
+                    "Race against active delivery",
+                ],
+                env=race_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            racing_proc.append(proc)
+            time.sleep(0.15)
+            # Must still be blocked on task_board_transaction flock while delivery is in flight.
+            self.assertIsNone(proc.poll(), "transfer subprocess bypassed task_board_transaction lock")
+            return DeliveryResult(True, "codex", request.agent_id, request.agent_id, True, False, run_id="run-race-1")
+
+        req_a = runtime.DeliveryRequest(
+            agent_id="claude2",
+            provider="claude",
+            delivery_mode="codex",
+            message="Start UX5-ATTRIBUTION",
+            task_id="UX5-ATTRIBUTION",
+            reason="owned_ready_dispatch",
+            metadata={"mode": "execution", "task": self.read_task("UX5-ATTRIBUTION")},
+        )
+        rt_state_1: dict = {"workers": {}, "queue": {"events": {}}}
+        with (
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = deliver_and_spawn_transfer
+            ok, outcome, _ = runtime.start_worker_for_request(
+                self.config,
+                rt_state_1,
+                {"providers": {}},
+                req_a,
+                queue_event_id=None,
+                attempt_count=1,
+                event_id_for_log=None,
+            )
+        self.assertTrue(ok, outcome)
+        self.assertEqual(len(racing_proc), 1)
+        _out, err = racing_proc[0].communicate(timeout=30)
+        self.assertNotEqual(racing_proc[0].returncode, 0, "transfer must reject after lease persisted")
+        self.assertIn("active or unknown worker lease", err)
+        self.assertIn("apps/api/src/modules/commissions/", self.read_task("UX5-ATTRIBUTION")["write_scopes"])
+        self.assertNotIn("apps/api/src/modules/commissions/", self.read_task("UX5-BONUS")["write_scopes"])
+
+        # Sub-case B2: real ai_status.py transfer commits during ensure_execution_workspace;
+        # start_worker_for_request refuses stale delivery and B becomes the sole writer.
+        self.write_board(board)
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        src_v2, tgt_v2 = self.versions()
+        race_env_2 = {
+            **race_env,
+            TRANSFER_PAYLOAD_ENV: json.dumps(
+                {
+                    "scopes": COMMISSIONS_SCOPES,
+                    "expected_source_version": src_v2,
+                    "expected_target_version": tgt_v2,
+                    "transfer_id": "xfer-cross-proc-race-2",
+                }
+            ),
+        }
+
+        def workspace_runs_transfer(_cfg, req, _routing):
+            if req.task_id == "UX5-ATTRIBUTION":
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(AI_STATUS_SCRIPT),
+                        TRANSFER_WRITE_SCOPE_COMMAND,
+                        "UX5-ATTRIBUTION",
+                        "UX5-BONUS",
+                        "Commit transfer during workspace creation",
+                    ],
+                    env=race_env_2,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            return (self.root, "dev", "dev", "existing_worktree")
+
+        req_a2 = runtime.DeliveryRequest(
+            agent_id="claude2",
+            provider="claude",
+            delivery_mode="codex",
+            message="Start stale UX5-ATTRIBUTION",
+            task_id="UX5-ATTRIBUTION",
+            reason="owned_ready_dispatch",
+            metadata={"mode": "execution", "task": self.read_task("UX5-ATTRIBUTION")},
+        )
+        rt_state_2: dict = {"workers": {}, "queue": {"events": {}}}
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", side_effect=workspace_runs_transfer),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            ok2, outcome2, _ = runtime.start_worker_for_request(
+                self.config,
+                rt_state_2,
+                {"providers": {}},
+                req_a2,
+                queue_event_id=None,
+                attempt_count=1,
+                event_id_for_log=None,
+            )
+            self.assertFalse(ok2)
+            self.assertEqual(outcome2, "dispatch_write_scope_changed")
+            adapter.return_value.deliver.assert_not_called()
+
+    def test_legal_dispatch_positive_paths_before_and_after_transfer(self) -> None:
+        dir_scope = "apps/api/src/modules/commissions/"
+        board = self.read_board()
+        board["tasks"][1]["owner"] = "Codex2"
+        board["tasks"][1]["reviewer"] = "Codex"
+        self.write_board(board)
+
+        def collect_dispatch() -> dict[str, list[str]]:
+            rt_state: dict = {"workers": {}, "queue": {"events": {}}}
+            delivered: dict[str, list[str]] = {}
+
+            def fake_deliver(request):
+                task_meta = (request.metadata or {}).get("task") or {}
+                delivered[str(request.task_id)] = list(task_meta.get("write_scopes") or [])
+                return DeliveryResult(
+                    True, "codex", request.agent_id, request.agent_id, True, False, run_id=f"run-{request.task_id}"
+                )
+
+            with (
+                mock.patch.object(
+                    runtime,
+                    "ensure_execution_workspace",
+                    return_value=(self.root, "dev", "dev", "existing_worktree"),
+                ),
+                mock.patch.object(runtime, "build_adapter") as adapter,
+            ):
+                adapter.return_value.deliver.side_effect = fake_deliver
+                runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}})
+                runtime.process_queue(self.config, rt_state, {"providers": {}})
+            return delivered
+
+        # Before transfer: both tasks dispatch cleanly; only A holds commissions/.
+        before = collect_dispatch()
+        self.assertEqual(set(before), {"UX5-ATTRIBUTION", "UX5-BONUS"})
+        self.assertTrue(any(scopes_overlap(dir_scope, s) for s in before["UX5-ATTRIBUTION"]))
+        self.assertFalse(any(scopes_overlap(dir_scope, s) for s in before["UX5-BONUS"]))
+
+        # Reset runtime state (as if prior runs exited cleanly), transfer, and verify both still dispatch.
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        res = self.transfer(transfer_id="xfer-legal-positive")
+        self.assertTrue(res.ok, res.error)
+
+        after = collect_dispatch()
+        self.assertEqual(set(after), {"UX5-ATTRIBUTION", "UX5-BONUS"})
+        self.assertEqual(after["UX5-ATTRIBUTION"], ATTRIBUTION_OWN_SCOPES)
+        self.assertEqual(after["UX5-BONUS"], BONUS_OWN_SCOPES + COMMISSIONS_SCOPES)
+        for s_scope in after["UX5-ATTRIBUTION"]:
+            for t_scope in after["UX5-BONUS"]:
+                self.assertFalse(scopes_overlap(s_scope, t_scope))
+
+    def test_f4_f5_edge_case_hardening(self) -> None:
+        # F4: assign changing mutates_canonical=False or task_class=report on a task with write_scopes is rejected.
+        before_bytes = self.status_file.read_bytes()
+        for env_patch in (
+            {"TASK_METADATA_JSON": json.dumps({"mutates_canonical": False})},
+            {"TASK_METADATA_JSON": json.dumps({"task_class": "report"})},
+            {"TASK_MUTATES_CANONICAL": "false"},
+            {"TASK_CLASS": "report"},
+        ):
+            with self.subTest(env_patch=env_patch):
+                res = run_task_board_command(
+                    self.config,
+                    "assign",
+                    ["UX5-ATTRIBUTION", "Claude2", "Claude"],
+                    environ={"AI_NAME": "Supervisor", **env_patch},
+                )
+                self.assertFalse(res.ok)
+                self.assertIn("non-writable task", res.error)
+                self.assert_board_unchanged(before_bytes)
+
+        # F5: Antigravity worker with nonexistent result_path AND unconsumed log_path is rejected.
+        valid_outcome = {
+            "outcome": "progress",
+            "summary": "Saved work",
+            "task_status_written": "progress",
+            "blocker": None,
+            "verification": ["ok"],
+        }
+        agy_log = self.root / "agy-missing-result.jsonl"
+        agy_log.write_text(
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": valid_outcome}}) + "\n",
+            encoding="utf-8",
+        )
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "agy-miss": {
+                        "run_id": "agy-miss",
+                        "task_id": "UX5-ATTRIBUTION",
+                        "mode": "antigravity",
+                        "status": "completed",
+                        "result_path": str(self.root / "does-not-exist.json"),
+                        "log_path": str(agy_log),
+                    }
+                }
+            }
+        )
+        res_agy = self.transfer()
+        self.assertFalse(res_agy.ok)
+        self.assertIn("unconsumed or mismatched worker deliverable", res_agy.error)
 
 
 if __name__ == "__main__":

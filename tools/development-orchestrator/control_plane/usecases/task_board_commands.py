@@ -118,21 +118,31 @@ class TaskBoardCommandExecutor:
         state: dict[str, Any],
         transfer_log_entry: dict[str, Any],
     ) -> None:
+        source_id = str(transfer_log_entry.get("source_task_id") or "")
+        target_id = str(transfer_log_entry.get("target_task_id") or "")
         sync_globals = getattr(self.runtime.sync_all, "__globals__", None)
         can_stage = (
             isinstance(sync_globals, dict)
             and sync_globals.get("save_state") is self.runtime.save_state
         )
         if not can_stage:
-            try:
-                self.runtime.sync_all(state)
-                append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
-            except Exception:
+            with locked_transfer_commit_guards(
+                self.runtime.status_file,
+                source_id,
+                target_id,
+                state_before,
+                state_after=state,
+                transfer_log_entry=transfer_log_entry,
+            ):
                 try:
-                    self.runtime.save_state(state_before)
+                    self.runtime.sync_all(state)
+                    append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
                 except Exception:
-                    write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
-                raise
+                    try:
+                        self.runtime.save_state(state_before)
+                    except Exception:
+                        write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
+                    raise
             return
 
         staged_states: list[dict[str, Any]] = []
@@ -148,13 +158,13 @@ class TaskBoardCommandExecutor:
             sync_globals["save_state"] = original_save
 
         final_state = staged_states[-1] if staged_states else deepcopy(state)
-        source_id = str(transfer_log_entry.get("source_task_id") or "")
-        target_id = str(transfer_log_entry.get("target_task_id") or "")
         with locked_transfer_commit_guards(
             self.runtime.status_file,
             source_id,
             target_id,
             state_before,
+            state_after=final_state,
+            transfer_log_entry=transfer_log_entry,
         ):
             self.runtime.save_state(final_state)
             try:
