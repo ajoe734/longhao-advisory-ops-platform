@@ -1634,24 +1634,24 @@ class RemainingReceiptTests(unittest.TestCase):
             )["summary"]
 
         if path:
-            # Historical R3 artifact 17936393794 has the pre-fix UC-16.exception
-            # role race, literal SHA-256 checks on UC-20, and R4/R5/PR625 missing DOM checks.
-            with self.assertRaisesRegex(ValueError, "reordered HTTP responses|missing or ambiguous DOM check"):
+            # R3 lacks the delivery evidence now required before HTTP ordering
+            # is checked. Keep the original bundle intact and rejected.
+            with self.assertRaisesRegex(
+                ValueError, r"^KPI-valid_delivery_rate: missing required visible DOM assertion.*"
+                            r"kpi_bound_source_visible.*kpi_receipt_dom_count",
+            ):
                 validate(original)
-            # Isolate the earlier DOM regression on an in-memory fixture only.
-            fixture = deepcopy(original)
-            for item in fixture["items"]:
-                for position, row in enumerate(item["http_responses"], 1):
-                    row["sequence"] = position
-            with self.assertRaisesRegex(ValueError, "KPI-|UC-16.exception|UC-20|F01"):
-                validate(fixture)
-            item_ok = next(i for i in fixture["items"] if i["id"] == "UC-15.normal")
-            # R5 also rejects the historical R3 trace_version == entity_id collision;
-            # confirm that, then normalize the version key to test UC-15 DOM mutations.
+            # Isolate the settlement page so earlier KPI failures cannot
+            # mask the version, sequence or amount checks on UC-15.
+            item_ok = deepcopy(next(i for i in original["items"] if i["id"] == "UC-15.normal"))
             with self.assertRaisesRegex(ValueError, "cannot equal entity ID"):
                 ro._validate_item(item_ok, {"UC-15.normal"}, original["images"], None, {})
             item_ok["original_ids"].pop("trace_version", None)
             item_ok["original_ids"]["invoice_version"] = 1
+            with self.assertRaisesRegex(ValueError, r"^UC-15\.normal: reordered HTTP responses"):
+                ro._validate_item(item_ok, {"UC-15.normal"}, original["images"], None, {})
+            for position, row in enumerate(item_ok["http_responses"], 1):
+                row["sequence"] = position
             self.assertEqual(ro._validate_item(item_ok, {"UC-15.normal"}, original["images"], None, {}), ("UC-15.normal", "passed"))
             for case, value in [
                 ("self", "0"), ("tenfold", label + "360000 TWD ／ 7200 TWD ／ 352800 TWD"),
