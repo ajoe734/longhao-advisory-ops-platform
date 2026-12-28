@@ -11,7 +11,7 @@
 | base | `04403c090d633c0a865cdd1f23fa7d3928461351`（本機 `origin/dev` 仍指向此版，本輪 worker 不能做網路查詢，未核對遠端是否前進） |
 | 分支 | `claude/ux5-pricing-dev-20` |
 | 首輪候選（舊） | `bb6765d8aaba441700aa8988fbbeae5603184ccd` |
-| 本輪受測版（新） | `50a949b95c11ff6253a7cf95f4caf1c5e9c19d68`。其後只改本目錄與 `tests/modules/pricing/*.md` |
+| 本輪受測版（新） | `75f53f03d9c243df4212b7862009e2624cfa3182`。其後只改本目錄與 `tests/modules/pricing/*.md` |
 | head | 以 handoff 的 `candidate_sha` 為準 |
 | 補丁 SHA-256 | `df12b029c7a70ea022e2c3a38d2a1a635325a38086da199e745d1d276e502baf`，本輪未修改 |
 
@@ -34,7 +34,7 @@
 
 ## 首輪退修逐項回應
 
-「舊」是 `bb6765d8`，以 `git archive` 取出副本執行；「新」是 `50a949b9`。`host:` 與 `ui:` 的意義見差異表。
+「舊」是 `bb6765d8`，以 `git archive` 取出副本執行；「新」是 `50a949b9`，交審的 `75f53f03` 另修正已有回執時仍顯示交付待查，不影響下列結果。`host:` 與 `ui:` 的意義見差異表。
 
 | 項 | 觸發 | 舊版 | 新版 | 修改位置 | 證據 |
 | --- | --- | --- | --- | --- | --- |
@@ -118,13 +118,36 @@ desk.send(SALES, "POST", f"/quotes/{case.quote}/revisions", {"terms_ref": ref}, 
 | 副本 QA | `qa/test_platform_runtime.py`、`test_ui_registry.py`、`test_ux_v5_foundation.py`、`test_ux_v4_subscriptions.py`、`test_ux_v4_crm.py` | 60 | 0 | 1 | 0 |
 | 副本型別與 build | `tsc --noEmit`、`vite build` | 均退出 0 | 0 | 0 | 0 |
 
-- 工作樹 Python 在提交前執行，內容與 `50a949b9` 相同。其餘在 `50a949b9` 執行。
+- 前三列在 `75f53f03` 執行。四個副本列在 `50a949b9` 執行，兩版只差 `commands.py` 的交付顯示判斷與對應測試。
 - Python 略過的 100 例需要 hosted PostgreSQL 16，包含本輪新增的重啟續送與拒絕兩例。**兩段新的 PostgreSQL 查詢因此尚未實跑**，同一流程只在 SQLite 通過。
 - 副本另略過 1 例，是因為不重複組裝。QA 略過 1 例是副本沒有 git 歷史。Node 略過的都需要 hosted Chrome。
 - 3 個 xfail 是既有缺口：G9 申辦引用（SUBSCRIPTION）、G10 無契約開票（LEDGER）、G15 回寫原機會（OPPORTUNITY）。
 - DOM 26 案共 151 個請求、28 個命令，每個請求都留有回應內容。操作期間供應端收到 2 份文件，出現在兩個完整送出流程，各一次。契約、權益、財會與歸屬紀錄不變。
 
-快速檢查結果於候選前補記。
+### 快速檢查
+
+執行 `python3 scripts/run_quick_checks.py --base origin/dev --candidate HEAD`（`e52650eb`，本機 refs）。空白、文件、契約、型別均過。**模組測試整體退出 1**，原因是我漏設 `PYTHONPATH=.:apps/api/src`，11 組在蒐集階段匯入失敗，另有 finance 與 crm 各一例失敗。補設後在 `75f53f03` 逐組重跑：
+
+| 組別 | 通過 | 失敗 | 略過 | xfail |
+| --- | ---: | ---: | ---: | ---: |
+| pricing | 735 | 0 | 100 | 3 |
+| people | 170 | 0 | 0 | 0 |
+| matching | 369 | 0 | 13 | 0 |
+| audit | 335 | 0 | 7 | 0 |
+| compliance | 156 | 0 | 7 | 0 |
+| catalog | 419 | 0 | 0 | 0 |
+| research | 20 | 0 | 0 | 10 |
+| payables | 123 | 0 | 0 | 0 |
+| ux5_ledger | 49 | 0 | 0 | 0 |
+| finance | 94 | 0 | 0 | 0 |
+| crm | 229 | 1 | 0 | 0 |
+| analytics | 388 | 0 | 0 | 13 |
+| recovery | 877 | 0 | 19 | 0 |
+
+- crm 的失敗是 `test_g14_a_partial_refund_after_termination_keeps_the_original_ruling`。首輪已在乾淨的 base `04403c09` 重現同一例，屬既有問題，PR 的快速檢查可能因此失敗。
+- finance 首次失敗的是資料庫停機案例 `test_a_stopped_database_is_an_outage_and_not_an_empty_list`，重跑通過，原因未查。
+- `tests/e2e/ux5_uat/test_ci_integration.py` 50 過。
+- 其餘 20 組在首次執行時退出 0，但同樣漏設環境變數，只供參考。這些組別沒有引用定價模組。以 PR 的快速檢查為準。
 ## 畫面狀態
 
 分母是十五個專屬狀態、四個共用狀態與七個流程案例，共 26 案。DOM 欄以完整 App、正式 `create_app` 與實際路由逐案操作，不代表排版已驗。「請求／命令／交付」是該案的 HTTP 請求數、寫入命令數與供應端收到的文件數。
