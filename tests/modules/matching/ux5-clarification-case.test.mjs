@@ -227,10 +227,21 @@ test("a pause, unknown sale and missing sale data preserve the assessment but ca
     url.endsWith("/clarification") ? record : { ...current, candidates }));
   const ui = await mountRows([paused, other]);
   const table = () => ui.panel().querySelector("table").textContent;
-  assert.match(table(), /合成模型甲.*符合資格.*目前不可訂閱.*合成模型丙/);
+  const all = table();
+  assert.match(all, /合成模型甲.*符合資格.*目前不可訂閱.*合成模型丙/);
   button(ui.panel(), "查看可申辦服務").click();
   await until(() => !table().includes("合成模型甲"));
   assert.match(table(), /合成模型丙/);
+  const filtered = table();
+  const drawer = await ui.open();
+  assert.match(drawer.querySelector("table").textContent, /合成模型甲.*合成模型丙/);
+  assert.ok(button(drawer, "重新評估").disabled);
+  button(drawer, "關閉").click();
+  await until(() => !ui.dialog());
+  assert.equal(table(), filtered);
+  button(ui.panel(), "顯示全部組合").click();
+  await until(() => button(ui.panel(), "查看可申辦服務"));
+  assert.equal(table(), all);
   for (const row of [paused, { ...eligible, sale_status: "unknown" }, eligible]) {
     const single = await mountRows([row]);
     assert.equal(single.panel().querySelector("h4[aria-live]").textContent, "符合資格");
