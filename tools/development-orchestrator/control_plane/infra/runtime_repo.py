@@ -22,6 +22,7 @@ from control_plane.domain.worker_lifecycle import (
     ACTIVE_WORKER_STATUSES,
     TERMINAL_WORKER_STATUSES,
     is_active_worker,
+    is_terminal_worker,
     outcome_id,
     retire_superseded_redispatches,
     worker_event_time,
@@ -881,10 +882,12 @@ def _merge_lease_records(
                 merged[key] = record
         elif unchanged:
             merged[key] = theirs
-        elif _record_is_live(theirs) and not _record_is_live(record) and (
-            baseline is None or _record_digest(theirs) != known.get(key)
+        elif _record_digest(theirs) != known.get(key) and (
+            (_record_is_live(theirs) and not _record_is_live(record))
+            or (baseline is not None and is_terminal_worker(theirs) and is_active_worker(record))
         ):
-            # Both changed it, and the other side has a process running.
+            # Both changed it. A process the other side started outranks this copy,
+            # and a finished attempt stays finished.
             merged[key] = theirs
         else:
             merged[key] = record

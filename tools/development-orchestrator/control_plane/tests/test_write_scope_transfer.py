@@ -3669,9 +3669,44 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             # The attempt's own backoff retry is not a second writer.
             worker = state["workers"][run_id]
             worker.update(status="retry_backoff", next_retry_at="2020-01-01T00:00:00Z", retry_count=1)
-            self.assertTrue(runtime.retry_due_workers(cfg, state, {"providers": {}}, datetime.now(timezone.utc)))
+            runtime_repo.save_runtime_state(cfg, state)
+            late, now = runtime_repo.load_runtime_state(cfg), datetime.now(timezone.utc)
+            self.assertTrue(runtime.retry_due_workers(cfg, state, {"providers": {}}, now))
             self.assertEqual(worker["status"], "retried")
             self.assertEqual(len(delivered), 2)
+            runtime_repo.save_runtime_state(cfg, state)
+            # A copy loaded before that retry neither repeats it nor revives the finished attempt.
+            runtime.retry_due_workers(cfg, late, {"providers": {}}, now)
+            runtime_repo.save_runtime_state(cfg, late)
+            self.assertEqual(len(delivered), 2)
+            self.assertEqual(self._r4_disk_workers()[run_id]["status"], "retried")
+
+    def test_r4_finding1_reassigned_card_waits_for_the_previous_writer(self) -> None:
+        cfg = self._configure_board_for_r3()
+        self.assertTrue(self.transfer(transfer_id="r4-f1-wait").ok)
+
+        def dispatch(state: dict) -> None:
+            runtime.dispatch_ready_tasks(cfg, state, {"providers": {}})
+            runtime.process_queue(cfg, state, {"providers": {}})
+            runtime_repo.save_runtime_state(cfg, state)
+
+        with self._r4_delivery():
+            dispatch(runtime_repo.load_runtime_state(cfg))
+            res = run_task_board_command(
+                cfg, "assign", ["UX5-BONUS", "Claude", "Codex"], environ={"AI_NAME": "Supervisor"}
+            )
+            self.assertTrue(res.ok, res.error)
+            state = runtime_repo.load_runtime_state(cfg)
+            dispatch(state)
+            self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
+            # The queued work is kept and reaches the new seat once the old attempt has ended.
+            for worker in state["workers"].values():
+                if worker["task_id"] == "UX5-BONUS":
+                    worker["status"] = "superseded"
+            for record in state["queue"]["events"].values():
+                record.pop("next_retry_at", None)
+            dispatch(state)
+            self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "claude")])
 
     def test_r4_finding2_every_saver_preserves_leases_it_never_loaded(self) -> None:
         cfg = self._configure_board_for_r3()
@@ -3869,24 +3904,30 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 "last_event_at": "2026-01-01T00:00:00Z", "result_path": str(self.root / "gone.json"),
             },
         }
-        self.write_runtime_state({"workers": workers})
-        self.assertFalse(self.transfer(transfer_id="r4-f4-trim-0").ok)
-        state = runtime_repo.load_runtime_state(self.config)
-        state["workers"]["w-a-lost"] = dict(workers["w-a-lost"])
-        for i in range(200):
-            state["workers"][f"w-new-{i}"] = {
-                "run_id": f"w-new-{i}", "task_id": "OTHER", "status": "completed",
-                "last_event_at": f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}Z",
-            }
-        runtime.supervisor_tick_ports().trim_worker_history(state, 200)
-        runtime_repo.save_runtime_state(self.config, state)
-        self.assertIn("w-c-live", self._r4_disk_workers())
-        evidence = json.loads(self.state_file.read_text(encoding="utf-8"))["maintenance"]["pruned_worker_evidence"]
-        self.assertIn("w-a-lost", evidence)
-        self.assertFalse(self.transfer(transfer_id="r4-f4-trim-1").ok)
-        self._r4_reload_and_save(self.config)
-        blocked = self.transfer(transfer_id="r4-f4-trim-2")
-        self.assertFalse(blocked.ok)
+        # The tick's port, and the bare domain function followed only by a save.
+        for name, trim in (
+            ("tick", runtime.supervisor_tick_ports().trim_worker_history),
+            ("domain", runtime.trim_worker_history),
+        ):
+            with self.subTest(trim=name):
+                self.write_runtime_state({"workers": workers})
+                self.assertFalse(self.transfer(transfer_id=f"r4-f4-{name}-0").ok)
+                state = runtime_repo.load_runtime_state(self.config)
+                state["workers"]["w-a-lost"] = dict(workers["w-a-lost"])
+                for i in range(200):
+                    state["workers"][f"w-new-{i}"] = {
+                        "run_id": f"w-new-{i}", "task_id": "OTHER", "status": "completed",
+                        "last_event_at": f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                    }
+                trim(state, 200)
+                runtime_repo.save_runtime_state(self.config, state)
+                self.assertIn("w-c-live", self._r4_disk_workers())
+                evidence = json.loads(self.state_file.read_text(encoding="utf-8"))["maintenance"]["pruned_worker_evidence"]
+                self.assertIn("w-a-lost", evidence)
+                self.assertFalse(self.transfer(transfer_id=f"r4-f4-{name}-1").ok)
+                self._r4_reload_and_save(self.config)
+                blocked = self.transfer(transfer_id=f"r4-f4-{name}-2")
+                self.assertFalse(blocked.ok)
 
     def test_r4_finding5_unscoped_writer_is_not_delivered(self) -> None:
         for scopes in ([], None):
