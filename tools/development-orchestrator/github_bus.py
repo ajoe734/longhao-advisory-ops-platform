@@ -1051,7 +1051,8 @@ def _verify_additional_pr_jobs(repo: str, observation: dict[str, Any], run: dict
         return
     if conclusion == "success" and results <= {"success", "skipped"}:
         return
-    if conclusion in FAILED_CONCLUSIONS | {"cancelled"} and conclusion in results:
+    if (conclusion in FAILED_CONCLUSIONS | {"cancelled"} and conclusion in results
+            and results <= FAILED_CONCLUSIONS | {"success", "skipped", "cancelled"}):
         return
     raise ValueError("Additional workflow and job conclusions disagree")
 
@@ -1087,8 +1088,13 @@ def _merged_source(
         own = [row for row in own_branch if str(row.get("path")).split("@")[0] == policy["workflow"]]
         recorded_quick = task.get("quick_check_status")
         expect_quick = recorded_quick in {"success", "failure", "cancelled", "running", "queued"}
-        dispatch_seen = any(row.get("event") == "workflow_dispatch" for row in own)
-        split = auto_merged and (missing_rollup or len(own) > 1 or dispatch_seen)
+        # Only a single PR run can use the original linked-PR verification.
+        # A changed event must not bypass the recorded full-run binding.
+        single_pr = len(own) == 1 and own[0].get("event") == "pull_request"
+        split = auto_merged and (missing_rollup or not single_pr)
+        if auto_merged and single_pr and own[0].get("pull_requests") and not (
+                own[0].get("html_url") == task.get("full_check_run_url") == task.get("ci_run_url")):
+            return dict(observation, _verified_merged_source=None)
         if split:
             # Intact PR links must not let a failed split-run verification fall
             # back to a different full run and overwrite the retained URLs.
@@ -1153,12 +1159,14 @@ def _merged_source(
             sources.extend(own)
             quick_runs.sort(key=_workflow_run_order_key, reverse=True)
 
-        workflow_paths = {}
+        workflow_paths: dict[int, str] = {}
         for row in sources:
             _workflow_context(row)
+            path = row["path"]
+            if not isinstance(path, str) or not path or workflow_paths.setdefault(row["workflow_id"], path) != path:
+                return observation
             if (row["repository"]["full_name"] != repo or row["head_repository"]["full_name"] != repo
                     or type(row.get("run_attempt")) is not int or row["run_attempt"] < 1
-                    or not row["path"] or workflow_paths.setdefault(row["workflow_id"], row["path"]) != row["path"]
                     or (row.get("pull_requests") != [] and _run_pr_number(observation, row) != number)):
                 return observation
 
@@ -1228,7 +1236,8 @@ def _merged_source(
             attempt_start = timestamp(row.get("run_started_at", row["created_at"]))
             if ((row["event"] == "pull_request" and started <= created)
                     or not started <= attempt_start < merged or updated < attempt_start
-                    or (updated > merged and row is not pending_quick)):
+                    or (updated > merged and (row is not pending_quick
+                                              or (row["run_attempt"] > 1 and not row.get("run_started_at"))))):
                 return observation
         # Manual runs can precede PR creation. For a bus-bound dispatch
         # retain the same clock tolerance used by record_full_check_run.

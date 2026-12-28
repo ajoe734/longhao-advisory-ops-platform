@@ -1830,6 +1830,22 @@ class CheckEvidenceTests(unittest.TestCase):
                 self.assertEqual(self.read()["ci_status"], expected)
                 self.hub.runs.remove(other)
 
+    def test_open_gate_for_visible_and_hidden_extra_workflows(self):
+        self.hub.quick_run()
+        full = self.hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+        for event, visible, result in itertools.product(
+                ("pull_request", "workflow_dispatch"), (True, False), ("success", "failure", "cancelled", None)):
+            with self.subTest(event=event, visible=visible, result=result):
+                extra = self.hub.add_run(event, {"probe": result}, conclusion=result, workflow_id=41,
+                                         path=".github/workflows/extra.yml",
+                                         run_status="completed" if result else "in_progress")
+                self.hub.hidden_run = None if visible else extra["id"]
+                checks = self.read()
+                expected = "success" if not visible or result == "success" else ("failure" if result else "running")
+                self.assertEqual(checks["ci_status"], expected)
+                self.assertEqual(checks["full"]["url"], full["html_url"])
+                self.hub.runs.remove(extra)
+
     def test_a_finished_run_is_read_once_per_attempt(self):
         run = self.hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "failure"), conclusion="failure")
         jobs = ["api", f"repos/{self.hub.REPO}/actions/runs/1/jobs?filter=latest&per_page=100"]
@@ -2855,6 +2871,27 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         hub.hidden_run = other["id"]
         self._split_metadata()
         self.assertNotEqual(self._verdict()[0], "success")
+
+    def test_visible_manual_full_check_alone_is_still_bound_to_the_merge(self):
+        created = self.hub.now.isoformat()
+        self.hub.now += timedelta(minutes=1)
+        full = self.hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+        self.handoff()
+        self.approve()
+        self.sync()
+        pr = self._merged_pr(5, created)
+        self._split_metadata()
+        for change in (dict(event="push"), dict(repository={"full_name": "other/project"}),
+                       dict(updated_at="2026-12-27T01:10:00Z")):
+            with self.subTest(change=change), mock.patch.dict(full, change):
+                self.assertNotEqual(self._verdict()[0], "success")
+        for key in ("ci_run_url", "full_check_run_url"):
+            with self.subTest(key=key):
+                observation = github_bus.candidate_pr_observation(self.hub.REPO, 5)
+                task = {**self.task(), key: full["html_url"] + "0"}
+                verified = github_bus._merged_source(self.config, self.hub.REPO, self.bus(), task, observation)
+                self.assertNotEqual(github_bus.candidate_check_status(self.hub.REPO, verified)["ci_status"], "success")
+        self._assert_settles_once(pr, full, "not_run")
 
     def test_only_older_unsuccessful_dispatch_can_be_superseded(self):
         quick, full, pr = self._merged_split_ci()
