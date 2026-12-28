@@ -320,10 +320,15 @@ def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) ->
         if all(item.assessment.id != assessment_id for item in decided.values()):
             return
         denials = [item.assessment for item in decided.values() if item.status == "not_suitable"]
+        # The envelope can include a rejected upgrade the application does not sell.
+        # Only the standing decisions for the sold services determine the gate.
+        statuses = {item.status for item in decided.values()}
         if denials:
             assessment_id, state = max(denials, key=lambda row: row.version).id, "not_suitable"
-        elif unassessed:
+        elif unassessed or not statuses <= {"suitable", "conditional"}:
             state = "pending"
+        else:
+            state = "conditional" if "conditional" in statuses else "suitable"
         denied = frozenset(code for code, row in decided.items() if row.status == "not_suitable")
         unassessed_set = frozenset(unassessed)
         due = frozenset(code for code, row in decided.items() if row.status == "reassessment_due")
