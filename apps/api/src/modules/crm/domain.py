@@ -259,6 +259,9 @@ class Opportunity:
     open_reason_code: str | None = None
     loss_reason_code: str | None = None
     converted_at: datetime | None = None
+    source_pool_entry_id: str | None = None
+    claim_assignment_id: str | None = None
+    owner_since: datetime | None = None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
@@ -275,6 +278,8 @@ class Opportunity:
             "state": OPPORTUNITY_STATE_FROM_DB[self.status],
             "contract_id": self.contract_service_id,
             "due_at": wire_time(self.due_at),
+            **({"source_pool_entry_id": self.source_pool_entry_id, "claim_assignment_id": self.claim_assignment_id}
+               if self.source_pool_entry_id else {}),
             "converted_at": wire_time(self.converted_at) if self.converted_at else None,
         }
 
@@ -302,6 +307,8 @@ class SalesActivity:
     late_entry: bool = False
     late_entry_approved_by: str | None = None
     late_entry_approved_at: datetime | None = None
+    promise_review: str | None = None
+    owner_since: datetime | None = None
 
     def attribution_review_reason(self) -> str | None:
         if self.qualifies_for_claim:
@@ -324,6 +331,8 @@ class SalesActivity:
             "customer_id": self.customer_id,
             "actor_id": self.actor_id,
             "activity_type": self.activity_type,
+            **({"promise_review": self.promise_review, "review_state": "pending", "review_role": "TBD",
+                "renewed_consent_required": True} if self.promise_review else {}),
             "occurred_at": wire_time(self.occurred_at),
             "evidence_asset_id": self.evidence_asset_id,
             "qualifies_for_attribution": self.qualifies_for_claim,
@@ -378,6 +387,8 @@ class Conversion:
     decision_at: datetime | None = None
     attribution_id: str | None = None
     policy_version: str = "m10-conversion-policy-v1"
+    original_decision: dict | None = None
+    refund_id: str | None = None
 
     def api_state(self) -> str:
         if self.decision_status == "proposed" and len(self.claim_history) > 1:
@@ -537,6 +548,8 @@ class OwnershipProjection:
     state: str
     updated_at: datetime
     in_company_pool: bool = False
+    assignment_id: str | None = None
+    effective_at: datetime | None = None
 
 
 @dataclass
