@@ -1,0 +1,185 @@
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index f687db0..315c604 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -2408,7 +2408,7 @@ evt('application.revised','M01','M02','application',{'application_id':U,'custome
+ evt('application.customer_signed','M02','M01,M03,M04,M10','application',{'application_id':U,'customer_signature_id':U,'package_version_id':U,'document_sha256':SHA,'customer_signed_at':T},'customer_confidential')
+ evt('application.company_decided','M02','M01,M10,M14','application',{'application_id':U,'acceptance_id':U,'decision':enum('accept','reject','request_changes'),'contract_id':nullable(U)},'customer_confidential')
+ evt('contract.effective','M02','M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'effective_at':T,'service_starts_at':T,'service_ends_at':T},'customer_confidential')
+-evt('contract.renewal_instruction_recorded','M02','M10,M14','contract',{
++evt('contract.renewal_instruction_recorded','M02','M10,M11,M14','contract',{
+     'contract_id':U,'customer_id':U,'contract_service_ids':renewal_services,'decision':enum(*renewal_decisions),
+     'service_ends_at':T,'recorded_at':T,
+ },'customer_confidential','更新該契約指定服務期的續約意願。消費端核對最新版本，保留已付權益，不據此直接收款。')
+diff --git a/apps/api/src/modules/contracts_entitlements/plugin.py b/apps/api/src/modules/contracts_entitlements/plugin.py
+index 7f5817c..fd2895c 100644
+--- a/apps/api/src/modules/contracts_entitlements/plugin.py
++++ b/apps/api/src/modules/contracts_entitlements/plugin.py
+@@ -107,10 +107,13 @@ def register(runtime: Any) -> None:
+         member_portfolios = MemberPortfolioService(runtime, SyntheticMemberEligibility(world), member_inputs)
+         runtime.include_router(create_member_portfolio_router(runtime, member_portfolios))
+
++        from .termination_evidence import termination_before_effect
++
+         world.bind(
+             MODULE_ID,
+             repository,
+             consumer=M02EventConsumer(repository),
++            verify_termination=lambda event: termination_before_effect(repository, world.tenant_id, event),
+             evidence_sink=lambda tenant, asset_id, record: evidence.add(
+                 tenant, asset_id, customer_id=record.customer_id, document_sha256=record.sha256),
+             service=service,
+diff --git a/apps/api/src/modules/ownership_pool/plugin.py b/apps/api/src/modules/ownership_pool/plugin.py
+index 50d98dc..5acb3fd 100644
+--- a/apps/api/src/modules/ownership_pool/plugin.py
++++ b/apps/api/src/modules/ownership_pool/plugin.py
+@@ -107,6 +107,11 @@ def _synthetic(runtime: Any) -> OwnershipPoolService:
+         raise RuntimeError("M11 synthetic world unavailable")
+     from workers.tasks.ownership_pool.consumer import M11EventConsumer
+
++    def verify_termination(envelope):
++        verify = world.service("M02", "verify_termination")
++        return verify is not None and verify(envelope)
++
++
+     repository = InMemoryRepository()
+     evidence = FakeEvidencePort()
+     restriction = FakeRestrictionPort()
+@@ -114,7 +119,7 @@ def _synthetic(runtime: Any) -> OwnershipPoolService:
+     world.bind(
+         MODULE_ID,
+         repository,
+-        consumer=M11EventConsumer(repository, restriction),
++        consumer=M11EventConsumer(repository, restriction, verify_termination=verify_termination),
+         evidence_sink=lambda tenant, asset_id, record: evidence.register(tenant, asset_id),
+         service=service,
+         restriction=restriction,
+diff --git a/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py b/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+index 18c7f4c..6eb6889 100644
+--- a/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
++++ b/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+@@ -1473,6 +1473,14 @@ def _assert_termination_history(harness, contract_id, *, was_effective):
+     assert (view["tenant_id"], view["id"], view["customer_id"], view["version"], view["terminated_at"]) == (
+         ended.tenant_id, ended.payload["contract_id"], ended.payload["customer_id"],
+         ended.aggregate_version, ended.payload["terminated_at"])
++    verify = harness.world.service("M02", "verify_termination")
++    envelope = ended.envelope()
++    assert verify(envelope) is (not was_effective)
++    for field, bad in (("event_id", str(uuid4())), ("tenant_id", str(uuid4())),
++                       ("aggregate_version", ended.aggregate_version + 1),
++                       ("aggregate_id", str(uuid4())), ("sequence_no", ended.sequence_no + 1)):
++        assert not verify(dict(envelope, **{field: bad}))
++    assert not verify(dict(envelope, payload=dict(envelope["payload"], customer_id=str(uuid4()))))
+     starts = [e.payload["effective_at"] for e in stream if e.event_type == "contract.effective"]
+     if was_effective:
+         assert view["effective_at"] and starts == [view["effective_at"]]
+@@ -1498,6 +1506,16 @@ def test_two_service_termination_before_payment_revokes_both_entitlements(harnes
+     assert ended.body["state"] == "terminated"
+     h.world.tick()
+     _assert_termination_history(h, contract, was_effective=False)
++    binding = h.world.modules["M11"]
++    snapshot = binding.repository.snapshot()
++    event, = [e for e in h.world.events if e["event_type"] == "contract.terminated"
++              and e["aggregate_id"] == contract]
++    key = (event["tenant_id"], "M11", "M02", event["event_id"])
++    assert snapshot.inbox[key].result_code == "termination_before_effect"
++    assert (event["tenant_id"], contract) not in snapshot.contracts
++    assert (event["tenant_id"], customer) not in snapshot.current_assignment
++    assert binding.consumer.consume(event).status == "duplicate"
++    assert binding.repository.snapshot() == snapshot
+     rows = h.call("member-a", "GET", f"/customers/{customer}/entitlements").body["items"]
+     assert {row["service_code"]: row["state"] for row in rows if row["contract_id"] == contract} == {
+         code: "revoked" for code in TWO_SERVICES
+diff --git a/workers/tasks/ownership_pool/consumer.py b/workers/tasks/ownership_pool/consumer.py
+index dbd6756..64e46ef 100644
+--- a/workers/tasks/ownership_pool/consumer.py
++++ b/workers/tasks/ownership_pool/consumer.py
+@@ -21,6 +21,8 @@ redevelopment, with no sales assignment and therefore no sales award.
+ """
+ from __future__ import annotations
+
++from longhao_platform.contracts import EventCatalog, ROOT
++from longhao_platform.types import PlatformError
+ from longhao_platform.event_ordering import is_sequence_gap
+
+ from dataclasses import dataclass
+@@ -54,6 +56,11 @@ _CONTRACTS: dict[str, tuple[str, str, set[str], str]] = {
+         {"contract_id", "customer_id", "effective_at", "service_starts_at", "service_ends_at"},
+         "customer_confidential",
+     ),
++    "contract.renewal_instruction_recorded": (
++        "M02", "contract",
++        {"contract_id", "customer_id", "contract_service_ids", "decision", "service_ends_at", "recorded_at"},
++        "customer_confidential",
++    ),
+     "contract.terminated": (
+         "M02", "contract",
+         {"contract_id", "customer_id", "terminated_at", "refund_evaluation_required"},
+@@ -79,13 +86,22 @@ class ConsumeResult:
+
+
+ class M11EventConsumer:
+-    def __init__(self, repository: InMemoryRepository, restriction: RestrictionPort, *, clock=utc_now) -> None:
++    def __init__(self, repository: InMemoryRepository, restriction: RestrictionPort, *, clock=utc_now, verify_termination=None) -> None:
++        self._verify_termination = verify_termination
++        self._catalog = EventCatalog.load(ROOT / "events/registry.json")
+         self.repository = repository
+         self.restriction = restriction
+         self._clock = clock
+
+     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
+         self._validate_envelope(envelope)
++        if envelope["event_type"] in {"contract.renewal_instruction_recorded", "contract.terminated"}:
++            try:
++                self._catalog.validate(envelope)
++            except PlatformError as exc:
++                raise ValidationError("invalid contract event", code="event_schema_invalid") from exc
++            if envelope["aggregate_id"] != envelope["payload"]["contract_id"]:
++                raise ValidationError("contract mismatch", code="event_schema_invalid")
+         tenant_id = envelope["tenant_id"]
+         event_id = envelope["event_id"]
+         key = (tenant_id, "M11", envelope["producer"], event_id)
+@@ -162,9 +178,13 @@ class M11EventConsumer:
+                 correlation_id=envelope["correlation_id"], causation_id=envelope["event_id"],
+             )
+             return "contract_window_recorded"
++        if event_type == "contract.renewal_instruction_recorded":
++            return "renewal_instruction_observed"
+         if event_type == "contract.terminated":
+             window = state.contracts.get((tenant_id, payload["contract_id"]))
+             if not window:
++                if self._verify_termination and self._verify_termination(envelope):
++                    return "termination_before_effect"
+                 raise NotFoundError("contract referenced by event was not found")
+             window.terminated_at = self._time(payload["terminated_at"])
+             return "contract_termination_recorded"
+diff --git a/apps/api/src/modules/contracts_entitlements/termination_evidence.py b/apps/api/src/modules/contracts_entitlements/termination_evidence.py
+new file mode 100644
+index 0000000..82c83b1
+--- /dev/null
++++ b/apps/api/src/modules/contracts_entitlements/termination_evidence.py
+@@ -0,0 +1,24 @@
++"""Read-only proof for the tenant's internal contract event subscriber."""
++from .domain import wire_time
++
++
++def termination_before_effect(repository, tenant_id, envelope):
++    if envelope.get("tenant_id") != tenant_id or envelope.get("event_type") != "contract.terminated":
++        return False
++
++    def verify(state):
++        event = state.outbox.get((tenant_id, envelope["event_id"]))
++        if not event or event.envelope() != envelope:
++            return False
++        contract = state.contracts.get((tenant_id, event.aggregate_id))
++        return bool(
++            contract and contract.tenant_id == tenant_id
++            and contract.id == event.payload["contract_id"]
++            and contract.customer_id == event.payload["customer_id"]
++            and contract.version == event.aggregate_version
++            and contract.status == "terminated" and contract.effective_at is None
++            and contract.terminated_at is not None
++            and wire_time(contract.terminated_at) == event.payload["terminated_at"]
++        )
++
++    return repository.read(verify)
