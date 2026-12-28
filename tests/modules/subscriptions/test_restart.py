@@ -124,7 +124,7 @@ def test_running_decision_reader_checks_current_model_binding(checkpoint, harnes
     worker = Subscriptions(harness.world, live.runtime, live.legendflow, checkpoint_path=checkpoint)
     tenant = harness.world.tenant_id
     app, contract_id, _ = _unknown_activation(harness)
-    application = harness.m01_state().applications[tenant, app]
+    application = harness.service("M02", "service").applications.get(tenant, app)
     contract = harness.m02_state().contracts[tenant, contract_id]
     assert worker.guard_terms(application, contract.package_version_id, "service_activation")
     assert worker.guard_renewal(contract, contract.service_selections)
