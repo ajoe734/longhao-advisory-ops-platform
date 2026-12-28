@@ -9518,6 +9518,468 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                             record = state["workers"].get("run-a") or state["maintenance"]["pruned_worker_evidence"]["run-a"]
                             self.assertEqual(record["status"], "failed")
 
+    # -- Round 17 ----------------------------------------------------------
+
+    def _r17_superseded(self, name: str, **lease) -> tuple[dict, dict, str]:
+        """B's lost run given up for a new one, and what a state loaded before that remembers."""
+        b = "UX5-BONUS"
+        cfg = self._r13_inbox_board()
+        self.assertTrue(self.transfer(transfer_id=f"r17-{name}").ok)
+        self._r9_lease(cfg, "run-a", b, pid=None, agent_id="codex2", queue_event_id="evt-gone", **lease)
+        late = runtime_repo.load_runtime_state(cfg)
+        ok, run_id, _ = self._r4_start(cfg, runtime_repo.default_state(), self._r4_request(b, "codex2"))
+        self.assertTrue(ok, run_id)
+        self.assertEqual(self._r4_disk_workers()["run-a"]["status"], "superseded")
+        return cfg, late, run_id
+
+    def _r17_assert_only_writer(self, cfg: dict, run_id: str) -> None:
+        b = "UX5-BONUS"
+        self._r8_refused(cfg, "progress", [b, "Still here"], AI_NAME="Codex2", ORCH_RUN_ID="run-a")
+        self._r5_command(cfg, "progress", [b, "Working"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
+        self.assertEqual(self._r4_disk_holders(), [(b, "codex2")])
+
+    def test_r17_finding1_no_copy_brings_an_ended_run_back(self) -> None:
+        for name in ("copy", "plain", "json"):
+            for writer in ("state", "watcher", "lease"):
+                for pruned in (False, True):
+                    with self.subTest(name=name, writer=writer, pruned=pruned):
+                        cfg, late, run_id = self._r17_superseded(f"f1-{name}-{writer}-{pruned}")
+                        late = self._r14_copies(late)[name]
+                        if pruned:
+                            self._r4_reload_and_save(cfg)
+                            self.assertNotIn("run-a", self._r4_disk_workers())
+                        for _ in range(2):
+                            if writer == "state":
+                                runtime_repo.save_runtime_state(cfg, late)
+                            elif writer == "watcher":
+                                runtime_repo.save_watcher_state(cfg, late)
+                            else:
+                                runtime_repo.persist_worker_lease(cfg, late, "run-x", {
+                                    "run_id": "run-x", "task_id": "UX5-THIRD", "status": "completed",
+                                })
+                            self._r17_assert_only_writer(cfg, run_id)
+
+    def test_r17_finding1_an_older_copy_does_not_undo_what_a_lease_went_through(self) -> None:
+        for name in ("plain", "json"):
+            with self.subTest(name=name):
+                cfg = self._r13_inbox_board()
+                self._r9_lease(cfg, "run-a", status="suspended_approval", pid=None, deferred_action="approval-1")
+                late = self._r14_copies(runtime_repo.load_runtime_state(cfg))[name]
+                self._r9_lease(
+                    cfg, "run-a", deferred_action="approval-2", last_approval_id="approval-1", resume_count=1,
+                    last_event_at="2026-12-28T03:00:00Z",
+                )
+                runtime_repo.save_runtime_state(cfg, late)
+                lease = self._r4_disk_workers()["run-a"]
+                self.assertEqual((lease["deferred_action"], lease["resume_count"]), ("approval-2", 1))
+                # What such a state knows later than the file still counts.
+                late = json.loads(json.dumps(runtime_repo.load_runtime_state(cfg)))
+                late["workers"]["run-a"].update(status="completed", last_event_at="2026-12-28T04:00:00Z")
+                runtime_repo.save_runtime_state(cfg, late)
+                self.assertEqual(self._r4_disk_workers()["run-a"]["status"], "completed")
+
+    def test_r17_finding2_a_lease_that_does_not_say_how_it_is_may_still_run(self) -> None:
+        b = "UX5-BONUS"
+        for status in (None, "", "  \t", "unidentified", "running"):
+            for start in ("queue", "from scratch", "loaded"):
+                with self.subTest(status=status, start=start):
+                    cfg = self._r13_inbox_board()
+                    self.assertTrue(self.transfer(transfer_id=f"r17-f2-{status}-{start}").ok)
+                    self._r9_lease(cfg, "run-a", b, pid=None, agent_id="codex2", status=status)
+                    reader = {"AI_NAME": "Codex2", "ORCH_RUN_ID": "run-a"}
+                    self._r5_command(cfg, "progress", [b, "Working"], **reader)
+                    if start == "queue":
+                        self.assertTrue(self._r12_wake(cfg, b, "Codex2", self.read_task(b)))
+                        self._r8_process(cfg)
+                    else:
+                        state = runtime_repo.default_state() if start == "from scratch" else runtime_repo.load_runtime_state(cfg)
+                        ok, outcome, _ = self._r4_start(cfg, state, self._r4_request(b, "codex2"))
+                        self.assertEqual((ok, outcome), (False, "resource_admission:task_writer_active"))
+                    self.assertEqual(list(self._r4_disk_workers()), ["run-a"])
+                    self._r5_command(cfg, "progress", [b, "Going on"], **reader)
+                    self.assertFalse(self.transfer(
+                        source_id=b, target_id="UX5-ATTRIBUTION", transfer_id=f"r17-f2-back-{status}-{start}",
+                    ).ok)
+                    self._r9_end_lease(cfg, "run-a")
+                    ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(b, "codex2"))
+                    self.assertTrue(ok, outcome)
+
+    def _r17_assert_state_refused(self, cfg: dict, late: dict, transfer_id: str, *error: str) -> None:
+        """Nothing is moved, dispatched or saved on this state file."""
+        before = self.state_file.read_bytes()
+        res = self.transfer(transfer_id=transfer_id)
+        self.assertFalse(res.ok)
+        for text in error:
+            self.assertIn(text, res.error)
+        for card, agent in (("UX5-ATTRIBUTION", "claude2"), ("UX5-BONUS", "codex2")):
+            for state in (late, runtime_repo.default_state()):
+                ok, outcome, _ = self._r4_start(cfg, state, self._r4_request(card, agent))
+                self.assertEqual((ok, outcome), (False, "resource_admission:runtime_state_unreadable"))
+        for write in (
+            lambda: runtime_repo.load_runtime_state(cfg),
+            lambda: runtime_repo.save_runtime_state(cfg, late),
+            lambda: runtime_repo.save_runtime_state(cfg, runtime_repo.default_state()),
+            lambda: runtime_repo.save_watcher_state(cfg, {"watcher": {}, "seen_event_keys": {}}),
+        ):
+            with self.assertRaises(runtime_repo.RuntimeStateLost):
+                write()
+        self.assertEqual(self.state_file.read_bytes(), before)
+
+    def test_r17_finding3_the_latest_revision_has_to_name_what_is_open(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        cfg, _ = self._r13_runtime_directory()
+        self._r4_reload_and_save(cfg)
+        ok, run_id, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(a, "claude2"))
+        self.assertTrue(ok, run_id)
+        late, latest = runtime_repo.load_runtime_state(cfg), self.state_file.read_bytes()
+        self.write_raw_state({**json.loads(latest), "workers": {}})
+        self._r17_assert_state_refused(cfg, late, "r17-f3", run_id)
+        self._r8_refused(cfg, "progress", [a, "Still here"], AI_NAME="Claude2", ORCH_RUN_ID=run_id)
+        self.state_file.write_bytes(latest)
+        self._r4_reload_and_save(cfg)
+        self.assertFalse(self.transfer(transfer_id="r17-f3").ok)
+        self._r5_command(cfg, "blocker", [a, "Over", "Claude"], AI_NAME="Claude2", ORCH_RUN_ID=run_id)
+        self._r5_tick(cfg)
+        res = self.transfer(transfer_id="r17-f3")
+        self.assertTrue(res.ok, res.error)
+
+    @staticmethod
+    def _r17_break(marker: Path) -> None:
+        marker.unlink(missing_ok=True)
+        marker.mkdir()
+
+    def test_r17_finding3_each_marker_is_written_for_itself(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        for broken in ("beside the state file", "beside the board"):
+            with self.subTest(broken=broken):
+                case = WriteScopeTransferTests()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                cfg, _ = case._r13_runtime_directory()
+                case._r4_reload_and_save(cfg)
+                old = case.state_file.read_bytes()
+                case._r17_break(
+                    runtime_repo.state_file_marker_path(case.state_file) if broken == "beside the state file"
+                    else runtime_repo.board_state_marker_path(case.status_file)
+                )
+                ok, run_id, _ = case._r4_start(cfg, runtime_repo.load_runtime_state(cfg), case._r4_request(a, "claude2"))
+                self.assertTrue(ok, run_id)
+                late, latest = runtime_repo.load_runtime_state(cfg), case.state_file.read_bytes()
+                case.state_file.write_bytes(old)
+                case._r17_assert_state_refused(cfg, late, "r17-f3", "older")
+                # The latest one is enough to go on from.
+                case.state_file.write_bytes(latest)
+                case._r4_reload_and_save(cfg)
+                self.assertIn(run_id, case.transfer(transfer_id="r17-f3").error)
+                case._r5_command(cfg, "progress", [a, "Going on"], AI_NAME="Claude2", ORCH_RUN_ID=run_id)
+
+    def test_r17_finding3_nothing_starts_when_no_marker_can_tell_of_it(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        cfg, _ = self._r13_runtime_directory()
+        self._r4_reload_and_save(cfg)
+        state, before = runtime_repo.load_runtime_state(cfg), self.state_file.read_bytes()
+        markers = runtime_repo.state_file_marker_path(self.state_file), runtime_repo.board_state_marker_path(self.status_file)
+        write_json = runtime_repo.write_json
+
+        def full_disk(path, payload):
+            if path in markers:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            write_json(path, payload)
+
+        with mock.patch.object(runtime_repo, "write_json", full_disk), self._r4_delivery() as delivered:
+            ok, outcome, _ = self._r4_start(cfg, state, self._r4_request(a, "claude2"))
+            self.assertEqual((ok, outcome), (False, "resource_admission:runtime_state_unreadable"))
+            self.assertEqual((delivered, self.state_file.read_bytes()), ([], before))
+            self._r4_reload_and_save(cfg)  # What changes no lease needs no new marker.
+        # With space again everything goes on.
+        ok, run_id, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(a, "claude2"))
+        self.assertTrue(ok, run_id)
+        # And without one that can be read nobody can say whether this is the latest file.
+        latest = self.state_file.read_bytes()
+        kept = [marker.read_bytes() for marker in markers]
+        late = runtime_repo.load_runtime_state(cfg)
+        for marker in markers:
+            self._r17_break(marker)
+        for content in (before, latest):
+            self.state_file.write_bytes(content)
+            self._r17_assert_state_refused(cfg, late, "r17-f3", *map(str, markers))
+        for marker, content in zip(markers, kept):
+            marker.rmdir()
+            marker.write_bytes(content)
+            self._r4_reload_and_save(cfg)
+        self.assertEqual(self._r13_runs(a), [run_id])
+
+    def test_r17_finding4_a_pending_handoff_is_not_lost_with_the_file(self) -> None:
+        cfg, _ = self._r13_runtime_directory()
+        legacy = self.state_file.read_bytes()
+        self._r4_reload_and_save(cfg)
+        seen = runtime_repo.load_runtime_state(cfg)
+        seen["pending_handoff_keys"] = [self.HANDOFF]
+        runtime_repo.save_watcher_state(cfg, seen)
+        self.assertIn("pending handoff", self.transfer(transfer_id="r17-f4").error)
+        late, latest = runtime_repo.load_runtime_state(cfg), self.state_file.read_bytes()
+        document = json.loads(latest)
+        without_field = {key: value for key, value in document.items() if key != "pending_handoff_keys"}
+        without_revision = {key: value for key, value in document.items() if key != "lease_revision"}
+        for name, content in (
+            ("from before the handoff", legacy),
+            ("without the field", without_field),
+            ("nothing in the field", {**document, "pending_handoff_keys": None}),
+            ("without the entry", {**document, "pending_handoff_keys": []}),
+            ("without the entry or a revision", {**without_revision, "pending_handoff_keys": []}),
+        ):
+            with self.subTest(name=name):
+                self.state_file.write_bytes(content) if isinstance(content, bytes) else self.write_raw_state(content)
+                self._r17_assert_state_refused(cfg, late, "r17-f4", "handoff")
+        # The latest file still has it, also as a release without revisions writes it.
+        for content in (without_revision, document):
+            self.write_raw_state(content)
+            self.assertIn("pending handoff", self.transfer(transfer_id="r17-f4").error)
+        # Only the scan that no longer finds it settles it.
+        self._r4_reload_and_save(cfg)
+        self.assertIn("pending handoff", self.transfer(transfer_id="r17-f4").error)
+        answered = runtime_repo.load_runtime_state(cfg)
+        answered["pending_handoff_keys"] = []
+        runtime_repo.save_watcher_state(cfg, answered)
+        res = self.transfer(transfer_id="r17-f4")
+        self.assertTrue(res.ok, res.error)
+
+    def test_r17_finding4_a_file_that_never_had_the_field_starts(self) -> None:
+        cfg, _ = self._r13_runtime_directory()
+        self.write_raw_state({"version": 6, "workers": {}, "queue": {"events": {}}, "maintenance": {}})
+        for _ in range(2):
+            self._r5_tick(cfg)
+        self.assertEqual(self._r15_pending(), [])
+        res = self.transfer(transfer_id="r17-f4")
+        self.assertTrue(res.ok, res.error)
+
+    def _r17_aside(self) -> tuple[Path, Path]:
+        """A worktree with a draft that nothing but the record of the attempt ties to A."""
+        aside = self.root / "aside"
+        self._r12_git("worktree", "add", "-b", "other/work", str(aside), "origin/dev")
+        draft = aside / self.COMMISSIONS / "draft.py"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("x = 1\n", encoding="utf-8")
+        return aside, draft
+
+    def test_r17_finding5_every_way_a_record_names_a_worktree_keeps_it(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        for name, fields in {
+            **{key: lambda path, key=key: {key: str(path)} for key in (
+                "workspace_root", "worktree_path", "worktree", "workspace", "cwd",
+            )},
+            "command": lambda path: {"command": ["git", "-C", str(path)]},
+            "second command": lambda path: {"command": ["git", "-C", str(path.parent), "-C", str(path)]},
+            "command_dirs": lambda path: {"command": None, "command_dirs": [str(path)], "log_path": "x"},
+            "a directory inside": lambda path: {"cwd": str(path / "apps")},
+            "beside the main checkout": lambda path: {"workspace_root": str(path.parent), "worktree_path": str(path)},
+            "request": lambda path: {"request_snapshot": {"metadata": {"workspace_root": str(path)}}},
+        }.items():
+            with self.subTest(name=name):
+                case = WriteScopeTransferTests()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                cfg = case._r13_inbox_board()
+                aside, draft = case._r17_aside()
+                case._r9_lease(cfg, "prior-run", status="completed", pid=None, **fields(aside))
+                case._r4_reload_and_save(cfg)
+                self.assertIn(str(aside), case.transfer(transfer_id="r17-f5").error)
+                case._r15_evict(cfg, range(200))
+                self.assertIn(str(aside), case.transfer(transfer_id="r17-f5").error)
+                # Once the work is dealt with, the scopes can move; once the worktree is gone, so can its record.
+                draft.unlink()
+                if name == "a directory inside":
+                    (aside / "apps").mkdir(exist_ok=True)
+                res = case.transfer(transfer_id="r17-f5")
+                self.assertTrue(res.ok, res.error)
+                case._r12_git("worktree", "remove", "--force", str(aside))
+                case._r15_evict(cfg, range(200, 201))
+                evidence = json.loads(case.state_file.read_text(encoding="utf-8"))["maintenance"]["pruned_worker_evidence"]
+                self.assertNotIn("prior-run", evidence)
+        self.assertEqual(self.read_task(a)["id"], a)
+
+    def test_r17_finding5_what_only_the_request_knows_of_the_worktree_stays(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        for kept in ("both", "lease", "request"):
+            with self.subTest(kept=kept):
+                case = WriteScopeTransferTests()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                cfg = case._r13_inbox_board()
+                self.assertTrue(case._r12_wake(cfg, a, "Claude2", case.read_task(a)))
+                ((run_id, worker),) = case._r8_process(cfg)["workers"].items()
+                worktree = Path(worker["workspace_root"])
+                draft = worktree / self.COMMISSIONS / "later.py"
+                draft.parent.mkdir(parents=True)
+                draft.write_text("x = 1\n", encoding="utf-8")
+                case._r5_command(cfg, "blocker", [a, "Over", "Claude"], AI_NAME="Claude2", ORCH_RUN_ID=run_id)
+                case._r5_tick(cfg)
+                state = runtime_repo.load_runtime_state(cfg)
+                record = state["workers"].get(run_id) or state["maintenance"]["pruned_worker_evidence"][run_id]
+                for name, where in (("lease", record), ("request", record["request_snapshot"]["metadata"])):
+                    if kept not in ("both", name):
+                        for key in ("workspace_git_dir", "workspace_registered_at"):
+                            where.pop(key, None)
+                runtime_repo.save_runtime_state(cfg, state)
+                moved = case._r14_swap_worktree(worktree, worker["task_branch"])
+                self.assertIn(str(moved), case.transfer(transfer_id="r17-f5").error)
+                case.event_queue_file.write_text("", encoding="utf-8")
+                for numbers in (range(0), range(200), range(200, 401)):
+                    case._r15_evict(cfg, numbers)
+                    self.assertEqual(case._r4_disk_workers(), {})
+                    self.assertIn(str(moved), case.transfer(transfer_id="r17-f5").error)
+
+    def _r17_suspended(self, **lease) -> dict:
+        self.write_approval_queue({"version": 1, "pending": [], "history": []})
+        cfg, _ = self._r9_resumable()
+        self._r9_lease(cfg, "run-a", **lease)
+        return cfg
+
+    def _r17_decide(self, decision: str) -> None:
+        queue = json.loads(self.approval_file.read_text(encoding="utf-8"))
+        queue["history"][0].update(decision=decision, status="resolved")
+        self.write_approval_queue(queue)
+
+    def _r17_assert_decided_once(self, cfg: dict, started: list, resumed: int) -> None:
+        for _ in range(3):
+            state = self._r5_tick(cfg)
+        self.assertEqual(len(started), resumed)
+        if not resumed:
+            record = state["workers"].get("run-a") or state["maintenance"]["pruned_worker_evidence"]["run-a"]
+            self.assertEqual(record["status"], "failed")
+
+    def test_r17_finding6_an_attempt_without_its_event_still_waits_for_the_decision(self) -> None:
+        for before in ("waiting_approval", "suspended_approval"):
+            for how in ("made anew", "missing", "no history"):
+                for between in ("tick", "from scratch", "json"):
+                    for decision, resumed in (("allow", 1), ("deny", 0)):
+                        with self.subTest(before=before, how=how, between=between, decision=decision):
+                            cfg = self._r17_suspended(status=before, queue_event_id="gone", pid=2**22 + 1)
+                            self._r17_decide(decision)
+                            with self._r9_resume() as started:
+                                with self._r15_without_approvals(how):
+                                    for _ in range(2):
+                                        if between == "tick":
+                                            self._r5_tick(cfg)
+                                        else:
+                                            state = self._r14_copies(runtime_repo.load_runtime_state(cfg))[between]
+                                            runtime_repo.save_runtime_state(cfg, state)
+                                        lease = self._r4_disk_workers()["run-a"]
+                                        self.assertIn(lease["status"], ("waiting_approval", "suspended_approval"))
+                                        self.assertEqual(lease["deferred_action"], "approval-1")
+                                        self.assertFalse(self.transfer(
+                                            source_id="UX5-BONUS", target_id="UX5-ATTRIBUTION", transfer_id="reverse",
+                                        ).ok)
+                                self._r17_assert_decided_once(cfg, started, resumed)
+
+    def test_r17_finding6_a_live_attempt_whose_request_is_lost_keeps_waiting_for_it(self) -> None:
+        for how in ("made anew", "missing", "older"):
+            for decision, resumed in (("allow", 1), ("deny", 0)):
+                with self.subTest(how=how, decision=decision):
+                    cfg = self._r17_suspended(status="waiting_approval", pid=os.getpid(), last_approval_id="approval-0")
+                    self._r17_decide(decision)
+                    whole = self.approval_file.read_bytes()
+                    with self._r9_resume() as started:
+                        with self._r15_without_approvals("made anew" if how == "older" else how):
+                            if how == "older":  # From before the request, with the decision about the one before it.
+                                queue = json.loads(whole)
+                                queue["history"][0]["approval_id"] = "approval-0"
+                                self.write_approval_queue(queue)
+                            for _ in range(2):
+                                self._r5_tick(cfg)
+                                lease = self._r4_disk_workers()["run-a"]
+                                self.assertEqual(
+                                    (lease["status"], lease["deferred_action"]), ("waiting_approval", "approval-1"),
+                                )
+                            self._r9_lease(cfg, "run-a", pid=None)
+                            self._r5_tick(cfg)
+                            self.assertEqual(self._r4_disk_workers()["run-a"]["deferred_action"], "approval-1")
+                        self._r17_assert_decided_once(cfg, started, resumed)
+
+    def test_r17_finding6_a_live_attempt_goes_on_once_the_decision_is_back(self) -> None:
+        for decision in ("allow", "deny"):
+            with self.subTest(decision=decision):
+                cfg = self._r17_suspended(status="waiting_approval", pid=os.getpid())
+                self._r17_decide(decision)
+                with self._r9_resume() as started:
+                    with self._r15_without_approvals("made anew"):
+                        self._r5_tick(cfg)
+                    self._r5_tick(cfg)
+                    lease = self._r4_disk_workers()["run-a"]
+                self.assertEqual((lease["status"], lease["deferred_action"], started), ("running", None, []))
+
+    def test_r17_finding6_an_attempt_that_reported_its_end_is_over(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        cfg = self._r17_suspended(status="waiting_approval", pid=os.getpid())
+        with self._r9_resume() as started, self._r15_without_approvals("made anew"):
+            self._r5_tick(cfg)
+            # It got its answer from the broker before the queue was lost, and has finished.
+            self._r5_command(cfg, "blocker", [a, "Over", "Claude"], AI_NAME="Claude2", ORCH_RUN_ID="run-a")
+            self._r9_lease(cfg, "run-a", pid=None)
+            state = self._r5_tick(cfg)
+            record = state["workers"].get("run-a") or state["maintenance"]["pruned_worker_evidence"]["run-a"]
+            self.assertEqual((record["status"], started), ("completed", []))
+
+    def test_r17_finding7_an_attempt_resumes_only_where_its_card_is_worked_on_now(self) -> None:
+        def launched(case, cfg, *, mode, shared, task_class):
+            state = runtime_repo.load_runtime_state(cfg)
+            worker = state["workers"]["run-a"]
+            metadata = worker["request_snapshot"]["metadata"]
+            metadata["task"].pop("task_class", None)
+            if task_class:
+                metadata["task"]["task_class"] = task_class
+            metadata["mode"] = mode
+            if mode is None:
+                del metadata["mode"]
+            if shared:
+                metadata.update(workspace_root=str(case.root), task_branch=None)
+                worker.update(workspace_root=str(case.root))
+            runtime_repo.save_runtime_state(cfg, state)
+
+        for given in ("implementation", "planning", None):
+            for mode in ("execution", "planning", "coordination", None):
+                for shared in (False, True):
+                    with self.subTest(given=given, mode=mode, shared=shared):
+                        case = WriteScopeTransferTests()
+                        case.setUp()
+                        self.addCleanup(case.doCleanups)
+                        cfg, _ = case._r9_resumable()
+                        launched(case, cfg, mode=mode, shared=shared, task_class=given)
+                        with case._r9_resume() as started:
+                            for _ in range(2):
+                                case._r5_tick(cfg)
+                        fits = given != "planning" and mode in ("execution", None) and not shared
+                        self.assertEqual(len(started), 1 if fits else 0)
+                        if not fits:  # The card is free for an attempt of the kind it needs now.
+                            self.assertNotIn("run-a", [
+                                run_id for run_id, worker in case._r4_disk_workers().items()
+                                if worker["status"] in ACTIVE_WORKER_STATUSES
+                            ])
+
+    def test_r17_finding7_a_planning_card_resumes_in_the_main_checkout(self) -> None:
+        for mode, shared, resumed in (("planning", True, 1), ("planning", False, 0), ("execution", True, 0)):
+            with self.subTest(mode=mode, shared=shared):
+                case = WriteScopeTransferTests()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                cfg, _ = case._r9_resumable()
+                board = case.read_board()
+                board["tasks"][0]["task_class"] = "planning"
+                case.write_board(board)
+                state = runtime_repo.load_runtime_state(cfg)
+                worker = state["workers"]["run-a"]
+                metadata = worker["request_snapshot"]["metadata"]
+                metadata["task"].pop("task_class", None)
+                metadata["mode"] = mode
+                if shared:
+                    metadata.update(workspace_root=str(case.root), task_branch=None)
+                    worker.update(workspace_root=str(case.root))
+                runtime_repo.save_runtime_state(cfg, state)
+                with case._r9_resume() as started:
+                    for _ in range(2):
+                        case._r5_tick(cfg)
+                self.assertEqual(len(started), resumed)
+
 
 if __name__ == "__main__":
     unittest.main()
