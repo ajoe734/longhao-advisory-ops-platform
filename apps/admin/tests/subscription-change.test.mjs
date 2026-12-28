@@ -755,6 +755,33 @@ for (const [name, reply, message] of [
   assert.equal(ui.posts.length, 1);
 });
 
+test("a new assessment at the same application version requires review and then allows confirmation", async t => {
+  let assessment = review.suitability_assessment_id;
+  const ui = await open(t, { routes: { [acceptance]: () => receipt("accept"),
+    ["GET " + appUrl + "/company-acceptance"]: () =>
+      Response.json({ ...review, suitability_assessment_id: assessment }, { headers: { ETag: '"7"' } }) } });
+  ui.pick("確認承接");
+  await ui.waitFor("服務負責人與容量");
+  ui.pick("已確認合資格人員與容量");
+  ui.type("理由代碼", "REVIEW");
+  await until(() => !submitButton(ui).disabled, "ready");
+  assessment = uuid(91);
+  submitButton(ui).click();
+  await ui.waitFor("申辦內容已改變");
+  assert.ok(submitButton(ui).disabled);
+  assert.equal(ui.posts.length, 0);
+  ui.button("重載版本").click();
+  await ui.waitFor(assessment);
+  assert.equal(ui.field("理由代碼").value, "REVIEW");
+  await until(() => !submitButton(ui).disabled, "reconfirm updated assessment");
+  assert.equal(ui.posts.length, 0);
+  submitButton(ui).click();
+  await ui.waitFor("本次公司決策：確認承接");
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.posts[0].etag, '"7"');
+  assert.equal(ui.posts[0].body.suitability_assessment_id, assessment);
+});
+
 test("without the acceptor role the drawer has no decision controls", async t => {
   const ui = openCase(t, { identity: { ...staff, roles: ["contract_operator", "cms_operator"] } });
   await ui.waitFor("待授權承接人處理");

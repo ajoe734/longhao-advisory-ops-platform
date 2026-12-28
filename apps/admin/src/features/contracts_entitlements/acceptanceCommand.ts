@@ -8,6 +8,7 @@ type Marker = {
   decision: CompanyAcceptance["decision"];
   key: string;
   reference?: string;
+  gatesOnly?: boolean;
 };
 export type AcceptanceHold = Marker | { kind: "busy" | "blocked" };
 
@@ -40,7 +41,12 @@ export function useAcceptanceHold(scope: string | null, actor: string) {
 export function reconcile(row: AcceptanceReview, actor: string) {
   const scope = scopeOf(row);
   const marker = decode(snapshot(scope), actor);
-  if (marker && "version" in marker && row.version > marker.version &&
+  if (!marker || !("version" in marker)) return;
+  // Gate providers can advance independently of the application ETag.
+  // Only a preflight read can set gatesOnly. A POST conflict still needs a newer version.
+  if (marker.kind === "changed" && marker.gatesOnly === true && row.version === marker.version) {
+    clearReservation(scope);
+  } else if (row.version > marker.version &&
       (marker.kind === "changed" || (marker.kind === "confirmed" && marker.decision === "request_changes"))) {
     clearReservation(scope);
   }

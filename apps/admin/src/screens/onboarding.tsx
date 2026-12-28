@@ -356,10 +356,11 @@ export function AcceptanceScreen({ path, template, fetcher, identity, onDecided 
         setState({ kind: "denied" });
         return reservation.finish();
       }
-      if (value.version !== application.version || value.package_version_id !== application.package_version_id
+      const applicationChanged = value.version !== application.version || value.package_version_id !== application.package_version_id
           || value.state !== application.state || value.company_accepted_at || value.contract_id
-          || JSON.stringify(gatesFrom(value)) !== JSON.stringify(gatesFrom(application))) {
-        reservation.save({ ...original, kind: "changed" });
+          || value.customer_signature_id !== application.customer_signature_id;
+      if (applicationChanged || JSON.stringify(gatesFrom(value)) !== JSON.stringify(gatesFrom(application))) {
+        reservation.save({ ...original, kind: "changed", gatesOnly: !applicationChanged });
         return reservation.finish();
       }
       if (!value.customer_signature_id) throw new Error("申請尚無客戶簽署紀錄，無法送出公司決策。");
