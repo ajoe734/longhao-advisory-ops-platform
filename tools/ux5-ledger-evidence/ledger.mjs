@@ -200,9 +200,9 @@ export function visibleText(root) {
     const node = walker.currentNode, el = node.parentElement;
     if (el.closest("option,select,script,style,[hidden],[aria-hidden=true]")) continue;
     if (!el.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
-    if (node.textContent.trim()) words.push(node.textContent.trim());
+    words.push(node.textContent);
   }
-  return words.join(" ").replace(/\s+/g, " ").replace(/ ([，。）、：／（])/g, "$1");
+  return words.join("").replace(/\s+/g, " ").replace(/ ([，。）、：／（])/g, "$1");
 }
 
 // Keep the fields needed to replay the assertions. Never serialize identity headers.
@@ -683,6 +683,7 @@ async function capture(out, context) {
   const data = { context, rows: [], failures: [], edge: browser.version() };
   const save = () => {
     data.states = states(data.rows);
+    data.batchGaps = batchGaps;
     data.summary = summary(data.rows, data.states);
     writeFileSync(join(out, "results.json"), JSON.stringify(data, null, 2));
   };
@@ -735,16 +736,28 @@ async function capture(out, context) {
       if (pause) await page.getByText("載入中…", { exact: true }).first().waitFor();
       else await wait();
     };
-    const shot = async (label, effects, focus) => {
+    const shot = async (label, effects, focus, extra={}) => {
       const id = n + "-" + label;
-      if (focus) await page.getByText(focus, { exact: false }).first().scrollIntoViewIfNeeded();
+      const scope=scopeFor(id);
+      let target=page.locator(scope);
+      if(id==="3-duplicate") target=target.filter({hasText:"PAYABLE_DUPLICATE_VOUCHER"});
+      if(id==="2-adjust") target=target.filter({hasText:"分錄預覽"});
+      if(id==="2-reexport") target=target.filter({hasText:focus});
+      if(id.endsWith("-error")) target=target.filter({has:page.locator(".action-error")});
+      if(id.endsWith("-empty")) target=target.filter({hasText:empty[n-1]});
+      if(id.endsWith("-loading")||id.endsWith("-denied")||id==="3-required") target=target.first();
+      await target.waitFor();
+      const anchor=focus?target.getByText(focus,{exact:false}).first():target;
+      await anchor.scrollIntoViewIfNeeded();
       assert.equal(await page.locator("html").getAttribute("lang"), "zh-TW");
-      const text = (await page.locator("main").textContent()).replaceAll("\n", " ");
+      const text = await target.evaluate(visibleText);
       const bytes = await page.screenshot({ path: join(out, id + ".png"), fullPage: false });
       const row = {
         id,
         actor,
         search,
+        scope,
+        ...extra,
         text,
         effects,
         calls: structuredClone(calls),
@@ -809,13 +822,14 @@ async function capture(out, context) {
             version: headers["if-match"],
             body,
             status: answer.status,
+            result: outcome(answer.body),
             lost,
           });
           if (lost) return await route.abort("failed");
           await route.fulfill({
             status: answer.status,
             json: answer.body,
-            headers: answer.headers.etag ? { etag: answer.headers.etag } : {},
+            headers: Object.fromEntries(["etag","idempotency-replayed"].filter(k=>answer.headers[k]).map(k=>[k,answer.headers[k]])),
           });
         } catch (e) {
           errors.push(String(e));
@@ -826,6 +840,13 @@ async function capture(out, context) {
       data.lang = await page.evaluate(() => navigator.language);
       await run({
         world,
+        makerId: people[maker].actor_id,
+        proof: async () => {
+          const r=await rpc({method:"POST",path:assetPath,headers:{Authorization:people[maker].authorization,"Content-Type":"application/json"},
+            body:JSON.stringify({label:"setup",classification:"internal"})});
+          assert.equal(r.status,201);
+          return r.body.asset_id;
+        },
         page,
         api,
         button,
@@ -870,13 +891,13 @@ async function capture(out, context) {
 }
 
 async function scenarios(scenario, rpc) {
-  const period = "period=2026-01-01:2026-02-01";
-  const dates = { start: "2026-01-01", end: "2026-02-01", policy: "service_period_straight_line_v1" };
+  const period = "period="+periodKey;
+  const dates = { start: "2026-01-01", end: "2026-02-01", policy };
   const proof = "登錄合成附件";
   const form = (button, label) => button(label).locator("xpath=ancestor::form");
   for (const n of [1, 2, 3]) {
     await scenario(n, "list-" + n, async (u) => {
-      const list = ["reconciliation-items", "period-closes", "budgets"][n - 1];
+      const list = lists[n - 1];
       u.drop((m, path) => path.startsWith(base + list + "?"));
       await u.open(maker, n === 3 ? "tab=budgets" : "", true);
       await u.shot("loading");
@@ -896,6 +917,16 @@ async function scenarios(scenario, rpc) {
       await u.shot("denied", 0);
     });
   }
+  for(const payer of [true,false]) await scenario(1,payer?"third-party":"amount-mismatch",async u=>{
+    await rpc({receipt:payer?"1050":"1000",payer});
+    const [item]=await u.api("reconciliation-items");
+    await u.open(checker,"item="+item.id);
+    if(payer) return u.shot("payer",0,"核實前不入帳");
+    await u.fill({decision:"match",reason:"try_match"});
+    await u.click(proof);
+    await u.click("提交處理決定");
+    await u.shot("cross",(await u.api("reconciliation-items"))[0].version-item.version,"reconciliation_payment_mismatch");
+  });
   for (const conflict of [false, true])
     await scenario(1, conflict ? "competition" : "resolution", async (u) => {
       await rpc({ receipt: conflict ? "1100" : "1000" });
@@ -920,7 +951,9 @@ async function scenarios(scenario, rpc) {
         await u.shot("conflict", 0, "competing_review");
         await u.click("重新套入仍有效內容");
         await u.click(submit);
-        assert.equal((await u.api("reconciliation-items"))[0].version, 3);
+        const [updated]=await u.api("reconciliation-items");
+        assert.equal(updated.version,3);
+        await u.shot("reapplied",updated.version-2,"第 3 版");
       } else {
         assert(await u.button(submit).isDisabled());
         const [saved] = await u.api("reconciliation-items");
@@ -931,8 +964,15 @@ async function scenarios(scenario, rpc) {
         await u.shot("resolved", saved.version - row.version);
       }
     });
+  await scenario(2,"period-order",async u=>{
+    await u.open(maker);
+    await u.fill({...dates,start:"2026-03-01"});
+    await u.click("試算並送核");
+    await u.shot("cross",(await u.api("period-closes")).length,"validation_failed");
+  });
   await scenario(2, "policy", async (u) => {
     await u.open(maker);
+    await u.fill({start:dates.start,end:dates.end});
     await required(u, "試算並送核");
     await u.fill({ ...dates, policy: "not-approved" });
     await u.click("試算並送核");
@@ -944,6 +984,11 @@ async function scenarios(scenario, rpc) {
       await u.open(maker);
       await u.fill(dates);
       await u.click("試算並送核");
+      if(!reject) {
+        await u.open(maker,period);
+        assert.equal(await u.button("送出認列覆核").count(),0);
+        await u.shot("self",0,"分錄預覽");
+      }
       await u.open(checker, period);
       const label = "送出認列覆核",
         scope = form(u.button, label);
@@ -975,7 +1020,7 @@ async function scenarios(scenario, rpc) {
     await u.click(review);
     await u.shot("restated", undefined, "調整 1000 TWD");
   });
-  await scenario(2, "export", async (u) => {
+  for(const rejected of [true,false]) await scenario(2, rejected?"reexport":"export", async (u) => {
     const { journals, tax } = await rpc({ posted: true });
     await u.open(maker, period);
     const send = "匯出 " + journals.length + " 筆分錄";
@@ -983,6 +1028,18 @@ async function scenarios(scenario, rpc) {
     await u.click(send);
     const [batch] = await u.api("accounting-exports");
     assert.equal(await u.button(send).count(), 0);
+    if(rejected){
+      const failed=await rpc({reject_export:batch.id,journals});
+      assert.equal(failed.state,"failed");
+      await u.click(batch.id);
+      await u.shot("rejected",(await u.api("accounting-exports")).length,"會計拒收");
+      await u.fill({accounts:"synthetic-accounts",tax},form(u.button,send));
+      await u.click(send);
+      const batches=await u.api("accounting-exports");
+      const again=batches.find(r=>r.id!==batch.id);
+      await u.shot("reexport",batches.length,again.id);
+      return;
+    }
     await u.shot("export", (await u.api("accounting-exports")).length, "外部接收結果未知");
     await u.click(batch.id);
     const detail = u.page.locator('[aria-label="匯出批次明細"]');
@@ -994,13 +1051,27 @@ async function scenarios(scenario, rpc) {
     const batches = await u.api("accounting-exports");
     assert.deepEqual(batches, [receipt]);
     await u.shot("ack", batches.length, "待覆核關帳版本");
+    await u.open(checker,period);
+    const label="核准並鎖定關帳版本",sign=form(u.button,label);
+    await u.fill({reason:"checked"},sign);
+    await u.click(proof,sign);
+    await u.click(label,sign);
+    await u.shot("signed",(await u.api("accounting-exports")).length,"原期間已鎖定");
   });
   await spending(scenario, rpc);
 }
 async function required(u, label) {
-  await u.button(label).first().click();
-  assert(await u.page.locator("input:invalid").count());
-  await u.shot("required", 0);
+  const submit=u.button(label).first();
+  await submit.evaluate(button=>{
+    button.form.addEventListener("invalid",event=>{
+      const field=event.target;
+      button.validation={event:event.type,name:field.name,validationMessage:field.validationMessage,valueMissing:field.validity.valueMissing};
+    },{capture:true,once:true});
+  });
+  await submit.click();
+  const validation=await submit.evaluate(button=>button.validation);
+  await u.wait();
+  await u.shot("required",0,undefined,{validation});
 }
 
 async function spending(scenario, rpc) {
@@ -1013,7 +1084,7 @@ async function spending(scenario, rpc) {
     const [p] = await u.api("payables");
     assert.equal(p.purpose, "合成資料授權");
     await u.open(maker, "item=" + p.payable_id);
-    await u.shot("draft");
+    await u.shot("draft",(await u.api("payables")).length);
   });
   async function approved(u, index) {
     const voucher = (await u.api("payable-vouchers")).find((r) => r.voucher_id === u.world.vouchers[index]);
@@ -1058,7 +1129,7 @@ async function spending(scenario, rpc) {
     await u.open(maker, "item=" + id);
     const link = await u.page.getByRole("link", { name: "原批次", exact: true }).first().getAttribute("href");
     assert(link.endsWith("item=" + batch.id));
-    await u.shot("original", (await u.api("payment-batches")).length);
+    await u.shot("original", (await u.api("payment-batches")).length,undefined,{originalBatch:batch.id});
   });
   await scenario(3, "budget", async (u) => {
     const id = await approved(u, 0);
@@ -1084,11 +1155,58 @@ async function spending(scenario, rpc) {
     await u.click("建立付款批次並送覆核");
     const { submissions } = await rpc({ rail: { status: "unknown" } });
     assert.equal(submissions.length, 0);
-    await u.shot("blocked", (await u.api("payment-batches")).length, "PAYMENT_OVER_BUDGET");
+    await u.shot("blocked", (await u.api("payment-batches")).length, "PAYMENT_OVER_BUDGET",{submissions});
   });
-  for (const mode of ["lost", "return", "rail"])
+  await scenario(3,"budget-order",async u=>{
+    await u.open(maker,"tab=budgets");
+    await u.fill({center:"research",category:"data",start:"2026-02-01",end:"2026-01-01",amount:"100.00",reason:"annual"});
+    await u.click("登錄合成附件");
+    await u.click("送核預算");
+    await u.shot("cross",(await u.api("budgets")).length,"SPENDING_INPUT_INVALID");
+  });
+  await scenario(3,"stale-payable",async u=>{
+    const [v]=await u.api("payable-vouchers");
+    const p=await u.api("payables",{voucher_id:v.voucher_id,voucher_version:1,purpose:"合成競爭"},0,maker);
+    await u.open(maker,"item="+p.payable_id);
+    const verification={voucher_version:1,acceptance_id:v.acceptance.acceptance_id,acceptance_version:1};
+    await u.page.getByLabel("驗收 ID",{exact:true}).fill(verification.acceptance_id);
+    await u.page.getByLabel("驗收版次",{exact:true}).fill("1");
+    await u.api("payables/"+p.payable_id+"/verification",verification,1,maker);
+    await u.click("核對憑證與驗收");
+    await u.shot("conflict",0,"應付案件已變版");
+    await u.click("查詢原筆");
+    assert.equal(await u.button("送核請款").count(),0);
+    await u.click("比較差異");
+    await u.shot("compared",0,"請依上方最新原件重新判斷");
+  });
+  for(const asset of [true,false]) await scenario(3,asset?"asset":"deposit",async u=>{
+    const kind=asset?"assets":"deposits", tab="tab="+kind;
+    const made=await u.api(kind,{payable_id:await approved(u,2),name:asset?"合成資產":"合成保證金",
+      custodian_id:u.makerId,...(asset?{useful_life_months:null}:{maturity_date:"2027-01-31"}),
+      reason_code:"register",evidence_asset_id:await u.proof()},0,maker);
+    await u.api(kind+"/"+made.id+"/approval",{decision:"approve",reason_code:"reviewed"},1);
+    await u.open(maker,tab);
+    const card=u.page.locator("article").first();
+    await card.getByText("申請異動").click();
+    if(asset) await card.locator("select").selectOption("dispose");
+    await u.fill({reason:"lease_end",...(!asset?{amount:"52500.00"}:{})},card);
+    await u.click("登錄合成附件",card);
+    await u.click("送核異動",card);
+    await u.open(checker,tab);
+    await u.fill({reason:"checked"},card);
+    await u.click("登錄合成附件",card);
+    await u.click("送出覆核決定",card);
+    await card.getByText("歷次事件").click();
+    const [final]=await u.api(kind);
+    await u.shot(asset?"disposed":"refunded", final.events.filter(e=>e.action===(asset?"dispose":"return")&&e.decision==="approve").length,"外部證明");
+  });
+  for (const mode of ["lost", "return", "rail","resend","account"])
     await scenario(3, mode, async (u) => {
       const id = await approved(u, 2);
+      const [p]=await u.api("payables");
+      const accountVersions=[];
+      const rotate=async()=>accountVersions.push((await rpc({change_account:p.supplier_id})).supplier_version);
+      if(mode==="account") await rotate();
       await u.open(maker, "tab=batches");
       await u.field("pay:" + id).check();
       await u.fill({ date: "2026-12-31" });
@@ -1109,19 +1227,41 @@ async function spending(scenario, rpc) {
       if (mode === "rail") {
         await u.open(maker, search);
         assert.equal(await u.button(decide).count(), 0);
-        await u.shot("maker", 0, "等待非製單人");
+        await u.shot("maker", 0, "等待非製單人",await rpc({rail:{status:"unknown"}}));
       }
       await u.open(checker, search);
+      if(mode==="account"){
+        await u.shot("account",0,"核准後帳戶已變更",{accountVersions:[...accountVersions],...await rpc({rail:{status:"unknown"}})});
+        await rotate();
+      }
       await u.fill({ decision: mode === "return" ? "return" : "approve", reason: "reviewed" });
       await u.click(decide);
+      if(mode==="account"){
+        const {submissions}=await rpc({rail:{status:"unknown"}});
+        await u.shot("changed",submissions.length,"PAYMENT_ACCOUNT_CHANGED",{submissions,accountVersions});
+        return;
+      }
       if (mode === "return") {
         const { submissions } = await rpc({ rail: { status: "unknown" } });
         assert.equal(submissions.length, 0);
-        await u.shot("returned", submissions.length);
+        await u.shot("returned", submissions.length,"已退回",{submissions});
         return;
       }
       assert.equal((await u.button(decide).count()) + (await u.button("以原指令重送").count()), 0);
-      await u.shot("rail", undefined, "不可再次付款");
+      if(mode==="resend"){
+        const first=await rpc({rail:{status:"not_executed"}});
+        await u.click("查原出款");
+        await u.shot("unexecuted",first.submissions.length,"確認未執行",first);
+        await u.fill({reason:"rail_no_action"});
+        await u.click("登錄合成附件");
+        await rpc({rail:{status:"confirmed",reference:"r-2",bank_line_ref:"bank-2",settled_on:"2026-12-31"}});
+        await u.click("以原指令重送");
+        const after=await rpc({rail:{status:"unknown"}});
+        await u.shot("resent",after.submissions.length,"銀行 bank-2",after);
+        return;
+      }
+      const rail=await rpc({rail:{status:"unknown"}});
+      await u.shot("rail",rail.submissions.length,"不可再次付款",rail);
       await u.click("查原出款");
       const confirmed = {
         status: "confirmed",
@@ -1131,11 +1271,11 @@ async function spending(scenario, rpc) {
       };
       const first = await rpc({ rail: confirmed });
       assert.equal(first.submissions.length, 1);
-      await u.shot("inquiry", first.submissions.length, "不可再次付款");
+      await u.shot("inquiry", first.submissions.length, "不可再次付款",first);
       await u.click("查原出款");
       const after = await rpc({ rail: confirmed });
       assert.deepEqual(first.submissions, after.submissions);
-      await u.shot("paid", after.submissions.length, "銀行 bank-77");
+      await u.shot("paid", after.submissions.length, "銀行 bank-77",after);
     });
   await scenario(3, "cost", async (u) => {
     const id = await approved(u, 0);
