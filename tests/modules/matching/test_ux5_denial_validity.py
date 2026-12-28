@@ -202,7 +202,10 @@ def test_expiry_reevaluates_once_and_keeps_history_without_restoring_handoff(sce
         history = client.get(path, headers=auth(REVIEWER), params={"evaluation_version": old["evaluation_version"]})
         saved = validated(history, schema, "PortfolioMatchingStaffView")
         for field in ("assessment_ref", "profile_version", "rule_version", "evaluated_at", "state", "reason",
-                      "candidates", "clarification_requested"):
+                      "clarification_requested"):
             assert saved[field] == old[field]
+        assert saved["candidates"] == [
+            {key: value for key, value in row.items() if key != "sale_status"} for row in old["candidates"]
+        ]
     assert_checkout_blocked("expired-handoff")
     assert not world.failures
