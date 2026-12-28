@@ -533,9 +533,9 @@ class ContractsEntitlementsService:
             raise ValidationError("decision is not supported", field_name="decision")
         package_version_id = require_uuid(body["package_version_id"], "package_version_id")
         customer_signature_id = require_uuid(body["customer_signature_id"], "customer_signature_id")
-        reason_code = str(body["reason_code"])
-        if not 1 <= len(reason_code) <= 80:
-            raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
+        reason_code = body["reason_code"]
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
+            raise ValidationError("請填寫具體決定理由，最多 80 字。", field_name="reason_code")
         if body["decision"] == "accept":
             for field_name in ("kyc_submission_id", "suitability_assessment_id", "business_clearance_id", "intended_effective_at", "payment_condition_version"):
                 if field_name not in body:

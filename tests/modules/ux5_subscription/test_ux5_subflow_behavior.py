@@ -1588,6 +1588,17 @@ def _unavailable(*_, **__):
     raise RuntimeError("synthetic M01 outage")
 
 
+@pytest.mark.parametrize("decision", ["request_changes", "reject"])
+def test_uc04_b_company_decision_requires_nonblank_reason(case, decision):
+    details = {"correction_items": ["service_capacity"]} if decision == "request_changes" else {}
+    sheet = case.sheet()
+    case.send(422, decision=decision, reason_code=" \t　", etag=sheet.etag, **details)
+    assert case.recorded() == ([], [])
+    case.send(decision=decision, reason_code="capacity_unavailable", etag=sheet.etag, **details)
+    decisions, _ = case.recorded()
+    assert [(row.decision, row.safe_reason_code) for row in decisions] == [(decision, "capacity_unavailable")]
+
+
 def test_uc04_b_n01_a_customer_data_return_names_the_items_to_correct(case):
     case.publish()
     sheet = case.sheet().body
