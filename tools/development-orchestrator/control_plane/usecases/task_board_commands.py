@@ -16,11 +16,16 @@ from control_plane.infra.task_board_repo import task_board_transaction
 from control_plane.domain.dispatch_policy import current_approval_id
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.usecases.write_scope_transfer import (
+    PENDING_AUDIT_SIDECAR_NAME,
     TRANSFER_PAYLOAD_ENV,
     TRANSFER_WRITE_SCOPE_COMMAND,
     append_transfer_audit_log,
     execute_write_scope_transfer,
-    guard_assign_write_scopes,
+    guard_task_board_post_mutation,
+    guard_task_board_pre_mutation,
+    locked_transfer_commit_guards,
+    reconcile_pending_transfer_audits,
+    write_pending_transfer_audit_sidecar,
 )
 
 
@@ -76,10 +81,16 @@ class TaskBoardCommandExecutor:
 
         with task_board_transaction(self.runtime.status_file):
             state = self.runtime.load_state()
+            if (self.runtime.status_file.resolve().parent / PENDING_AUDIT_SIDECAR_NAME).exists():
+                reconcile_pending_transfer_audits(self.runtime.status_file, state)
             state_before = deepcopy(state)
             self._guard_worker_command(state, command, args)
-            if command == "assign":
-                guard_assign_write_scopes(state, args)
+            guard_task_board_pre_mutation(
+                state,
+                command,
+                args,
+                status_file=self.runtime.status_file,
+            )
             transfer_log_entry: dict[str, Any] | None = None
             if builtin_transfer:
                 result, transfer_log_entry = execute_write_scope_transfer(
@@ -89,15 +100,71 @@ class TaskBoardCommandExecutor:
                 )
             else:
                 result = handler(state, args)
+                guard_task_board_post_mutation(state_before, state, command, args)
             self._record_worker_outcome(state, command, args)
+            if transfer_log_entry is not None:
+                self._commit_transfer(state_before, state, transfer_log_entry)
+            else:
+                try:
+                    self.runtime.sync_all(state)
+                except Exception:
+                    self.runtime.save_state(state_before)
+                    raise
+        return result
+
+    def _commit_transfer(
+        self,
+        state_before: dict[str, Any],
+        state: dict[str, Any],
+        transfer_log_entry: dict[str, Any],
+    ) -> None:
+        sync_globals = getattr(self.runtime.sync_all, "__globals__", None)
+        can_stage = (
+            isinstance(sync_globals, dict)
+            and sync_globals.get("save_state") is self.runtime.save_state
+        )
+        if not can_stage:
             try:
                 self.runtime.sync_all(state)
-            except Exception:
-                self.runtime.save_state(state_before)
-                raise
-            if transfer_log_entry is not None:
                 append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
-        return result
+            except Exception:
+                try:
+                    self.runtime.save_state(state_before)
+                except Exception:
+                    write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
+                raise
+            return
+
+        staged_states: list[dict[str, Any]] = []
+        original_save = sync_globals["save_state"]
+
+        def staged_save(payload: dict[str, Any]) -> None:
+            staged_states.append(deepcopy(payload))
+
+        sync_globals["save_state"] = staged_save
+        try:
+            self.runtime.sync_all(state)
+        finally:
+            sync_globals["save_state"] = original_save
+
+        final_state = staged_states[-1] if staged_states else deepcopy(state)
+        source_id = str(transfer_log_entry.get("source_task_id") or "")
+        target_id = str(transfer_log_entry.get("target_task_id") or "")
+        with locked_transfer_commit_guards(
+            self.runtime.status_file,
+            source_id,
+            target_id,
+            state_before,
+        ):
+            self.runtime.save_state(final_state)
+            try:
+                append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
+            except Exception:
+                try:
+                    self.runtime.save_state(state_before)
+                except Exception:
+                    write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
+                raise
 
     @staticmethod
     def _guard_worker_command(state: dict[str, Any], command: str, args: list[str]) -> None:
@@ -194,9 +261,13 @@ TASK_BOARD_SCRIPT = Path(__file__).resolve().parents[2] / "bin" / "ai_status.py"
 
 
 @contextmanager
-def _temporary_environ(values: Mapping[str, str]) -> Iterator[None]:
+def _temporary_environ(values: Mapping[str, str | None]) -> Iterator[None]:
     previous = {key: os.environ.get(key) for key in values}
-    os.environ.update(values)
+    for key, value in values.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
     try:
         yield
     finally:
@@ -250,7 +321,7 @@ def run_task_board_command(
     if not script.exists():
         return TaskBoardCommandResult(2, stderr=f"Status command module not found at {script}")
 
-    command_env = {str(key): str(value) for key, value in (environ or {}).items()}
+    command_env: dict[str, str | None] = {str(key): str(value) for key, value in (environ or {}).items()}
     for path_key, env_key in (
         ("state_file", "ORCH_STATE_FILE"),
         ("approval_queue", "ORCH_APPROVAL_QUEUE_FILE"),
@@ -259,7 +330,12 @@ def run_task_board_command(
         if env_key in command_env:
             continue
         raw_path = paths.get(path_key)
-        command_env[env_key] = str(Path(str(raw_path)).expanduser().resolve()) if raw_path else ""
+        if raw_path:
+            candidate = Path(str(raw_path)).expanduser()
+            resolved = candidate.resolve() if candidate.is_absolute() else (status_root / candidate).resolve()
+            command_env[env_key] = str(resolved)
+        else:
+            command_env[env_key] = None
     try:
         module = _load_task_board_module(status_root, script)
         with _ENVIRON_LOCK, _temporary_environ(command_env):

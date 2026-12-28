@@ -14,8 +14,9 @@ from unittest import mock
 from orchestrator_test_support import DispatchEnvironmentIsolation
 
 from adapters.base import DeliveryResult
-from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
+from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES, outcome_id
 from control_plane.runtime import supervisor_runtime as runtime
+from control_plane.usecases import task_board_commands
 from control_plane.usecases.task_board_commands import (
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
@@ -24,12 +25,16 @@ from control_plane.usecases.task_board_commands import (
     transfer_write_scope,
 )
 from control_plane.usecases.write_scope_transfer import (
+    PENDING_AUDIT_SIDECAR_NAME,
     TRANSFER_PAYLOAD_ENV,
     TRANSFER_WRITE_SCOPE_COMMAND,
+    append_transfer_audit_log,
     normalize_write_scope,
+    reconcile_pending_transfer_audits,
     scope_contains,
     scopes_overlap,
     task_scope_version,
+    write_pending_transfer_audit_sidecar,
 )
 
 
@@ -108,7 +113,9 @@ class IsolatedTransferBoardCase(DispatchEnvironmentIsolation, unittest.TestCase)
         self.status_file = self.root / "ai-status.json"
         self.state_file = self.root / "state.json"
         self.approval_file = self.root / "approval-queue.json"
-        self.event_queue_file = self.root / "events.jsonl"
+        self.event_queue_file = self.root / ".orchestrator" / "event-queue.jsonl"
+        self.event_queue_file.parent.mkdir(parents=True, exist_ok=True)
+        self.event_queue_file.write_text("", encoding="utf-8")
         self.log_file = self.root / "ai-activity-log.jsonl"
         self.config = {
             "paths": {
@@ -129,6 +136,10 @@ class IsolatedTransferBoardCase(DispatchEnvironmentIsolation, unittest.TestCase)
             "supervisor": {"helper_claim": {"enabled": False}},
             "branch_strategy": {"worker_worktrees": {"enabled": True}},
         }
+        (self.root / ".orchestrator" / "config.json").write_text(
+            json.dumps(self.config, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
         self.initial_board = {
             "sprint": "isolated-test",
             "objective": "Verify native atomic write_scope transfer",
@@ -235,11 +246,43 @@ class IsolatedTransferBoardCase(DispatchEnvironmentIsolation, unittest.TestCase)
         self.assertEqual(self.status_file.read_bytes(), snapshot_bytes)
         self.assertEqual(len(self.read_logs()), log_count)
 
+    def create_commissions_files(self, names: Sequence[str] | list[str]) -> Path:
+        commissions_dir = self.root / "apps/api/src/modules/commissions"
+        commissions_dir.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            target = commissions_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"# {name}\n", encoding="utf-8")
+        return commissions_dir
+
+    def make_git_worktree(self, name: str = "wt-attribution", *, create_base_ref: bool = True) -> tuple[Path, str]:
+        wt = self.root / name
+        wt.mkdir(parents=True, exist_ok=True)
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                cwd=wt,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        git("init", "-b", "feature/work")
+        (wt / "README.md").write_text("base\n", encoding="utf-8")
+        git("add", "README.md")
+        git("commit", "-m", "base")
+        base_sha = git("rev-parse", "HEAD")
+        if create_base_ref:
+            git("update-ref", "refs/remotes/origin/dev", base_sha)
+        return wt, base_sha
+
 
 class WriteScopeTransferTests(IsolatedTransferBoardCase):
     def test_reproduce_refusal_then_atomic_transfer_and_single_writer(self) -> None:
-        # Reproduce original refusal: ATTRIBUTION is backlog with no active writer,
-        # yet BONUS (updating scopes) and a new card are rejected for commissions/.
+        # Note: on base b922c77ee1, `assign` had no write_scope conflict guard at all.
+        # Here we verify the new guard rejects direct overlapping `assign` when
+        # ATTRIBUTION is backlog with no active writer and directs callers to transfer-write-scope.
         before_bytes = self.status_file.read_bytes()
         refused_bonus = run_task_board_command(
             self.config,
@@ -290,14 +333,17 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
         # Single-writer enforcement: assigning commissions/ back to source or a third card fails.
         after_bytes = self.status_file.read_bytes()
-        for task_id in ("UX5-ATTRIBUTION", "UX5-THIRD"):
+        for task_id, requested_scopes in (
+            ("UX5-ATTRIBUTION", ATTRIBUTION_OWN_SCOPES + ["apps/api/src/modules/commissions/"]),
+            ("UX5-THIRD", ["apps/api/src/modules/commissions/"]),
+        ):
             refused = run_task_board_command(
                 self.config,
                 "assign",
                 [task_id, "Codex2", "Codex"],
                 environ={
                     "AI_NAME": "Supervisor",
-                    "TASK_METADATA_JSON": json.dumps({"write_scopes": ["apps/api/src/modules/commissions/"]}),
+                    "TASK_METADATA_JSON": json.dumps({"write_scopes": requested_scopes}),
                 },
             )
             self.assertFalse(refused.ok)
@@ -330,6 +376,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         sub_bonus = "apps/api/src/modules/commissions/bonus.py"
         sub_split = "apps/api/src/modules/commissions/split.py"
         sub_policy = "apps/api/src/modules/commissions/policy.py"
+        self.create_commissions_files(["bonus.py", "split.py", "policy.py"])
         before_bytes = self.status_file.read_bytes()
 
         # 1. Missing remaining_scopes rejected.
@@ -363,7 +410,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         res = self.transfer(
             scopes=[sub_bonus],
             remaining_scopes={
-                dir_scope: [sub_split],
+                dir_scope: [sub_split, sub_policy],
                 "apps/api/src/modules/crm/": ["apps/api/src/modules/crm/service.py"],
             },
         )
@@ -386,7 +433,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertIn("does not own requested scope", res.error)
         self.assert_board_unchanged(before_bytes)
 
-        # 8. Valid split succeeds with zero overlap and preserves all unrelated scopes.
+        # 8. Valid lossless split succeeds with zero overlap and preserves all unrelated scopes.
         res = self.transfer(
             scopes=[sub_bonus],
             remaining_scopes={dir_scope: [sub_split, sub_policy]},
@@ -406,7 +453,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
     def test_glob_scope_rules(self) -> None:
         board = self.read_board()
-        board["tasks"][0]["write_scopes"] = ["apps/api/src/modules/commissions/*.py"]
+        board["tasks"][0]["write_scopes"] = [
+            "apps/api/src/modules/crm/",
+            "apps/api/src/modules/commissions/*.py",
+        ]
         self.write_board(board)
         before_bytes = self.status_file.read_bytes()
 
@@ -419,11 +469,120 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertIn("does not own requested scope", res.error)
         self.assert_board_unchanged(before_bytes)
 
-        # Exact glob transfer succeeds.
+        # Exact glob transfer succeeds while source retains unrelated scope.
         res = self.transfer(scopes=["apps/api/src/modules/commissions/*.py"])
         self.assertTrue(res.ok, res.error)
-        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scopes"], [])
+        self.assertEqual(self.read_task("UX5-ATTRIBUTION")["write_scopes"], ["apps/api/src/modules/crm/"])
         self.assertIn("apps/api/src/modules/commissions/*.py", self.read_task("UX5-BONUS")["write_scopes"])
+
+    def test_finding3_directory_split_overlap_and_uncovered_files_rejected(self) -> None:
+        dir_scope = "apps/api/src/modules/commissions/"
+        calc = f"{dir_scope}calculation.py"
+        domain = f"{dir_scope}domain.py"
+        service = f"{dir_scope}service.py"
+
+        # Case 1: Both A and B already hold D; splitting D transfers calculation.py
+        # with remaining=[domain.py], which overlaps B's existing D -> REJECTED.
+        self.create_commissions_files(["calculation.py", "domain.py"])
+        board = deepcopy(self.initial_board)
+        board["tasks"][0]["write_scopes"] = ATTRIBUTION_OWN_SCOPES + [dir_scope]
+        board["tasks"][1]["write_scopes"] = BONUS_OWN_SCOPES + [dir_scope]
+        self.write_board(board)
+        res = self.transfer(scopes=[calc], remaining_scopes={dir_scope: [domain]})
+        self.assertFalse(res.ok)
+        self.assertIn("overlaps target scope", res.error)
+
+        # Case 2: Only A holds D, repo has service.py too; omitting service.py loses coverage -> REJECTED.
+        self.create_commissions_files(["calculation.py", "domain.py", "service.py"])
+        board_only_a = deepcopy(self.initial_board)
+        board_only_a["tasks"][0]["write_scopes"] = ATTRIBUTION_OWN_SCOPES + [dir_scope]
+        board_only_a["tasks"][1]["write_scopes"] = list(BONUS_OWN_SCOPES)
+        self.write_board(board_only_a)
+        res_loss = self.transfer(scopes=[calc], remaining_scopes={dir_scope: [domain]})
+        self.assertFalse(res_loss.ok)
+        self.assertIn("uncovered file", res_loss.error)
+        self.assertIn(service, res_loss.error)
+
+        # Case 3: Missing directory on disk cannot prove lossless coverage -> REJECTED.
+        import shutil
+
+        shutil.rmtree(self.root / "apps/api/src/modules/commissions")
+        res_missing = self.transfer(scopes=[calc], remaining_scopes={dir_scope: [domain, service]})
+        self.assertFalse(res_missing.ok)
+        self.assertIn("directory does not exist", res_missing.error)
+
+        # Case 4: Valid lossless split covering all 3 files succeeds and dispatches disjointly.
+        self.create_commissions_files(["calculation.py", "domain.py", "service.py"])
+        res_ok = self.transfer(scopes=[calc], remaining_scopes={dir_scope: [domain, service]})
+        self.assertTrue(res_ok.ok, res_ok.error)
+        src_scopes = self.read_task("UX5-ATTRIBUTION")["write_scopes"]
+        tgt_scopes = self.read_task("UX5-BONUS")["write_scopes"]
+        self.assertIn(domain, src_scopes)
+        self.assertIn(service, src_scopes)
+        self.assertNotIn(calc, src_scopes)
+        self.assertIn(calc, tgt_scopes)
+        for unrelated in ATTRIBUTION_OWN_SCOPES:
+            self.assertIn(unrelated, src_scopes)
+
+    def test_finding4_refuses_emptying_source_and_non_writable_target(self) -> None:
+        dir_scope = "apps/api/src/modules/commissions/"
+        # 1. Emptying source's last write_scope is rejected.
+        board = deepcopy(self.initial_board)
+        board["tasks"][0]["write_scopes"] = [dir_scope]
+        self.write_board(board)
+        before_bytes = self.status_file.read_bytes()
+        res = self.transfer(scopes=[dir_scope])
+        self.assertFalse(res.ok)
+        self.assertIn("Cannot empty write_scopes", res.error)
+        self.assert_board_unchanged(before_bytes)
+
+        # Confirm why: cloud_relay_tool.land treats scopes=[] as unchecked (ok=True, scopes_checked=False).
+        sys.path.insert(0, str(TOOL_ROOT / "bin"))
+        import cloud_relay_tool  # noqa: E402
+
+        fake_sha = "a" * 40
+
+        def fake_git(*args: str, timeout: float = 120.0):
+            if args[0] == "rev-parse" and args[1].startswith("refs/remotes/origin/"):
+                return subprocess.CompletedProcess(args, 0, stdout=fake_sha + "\n", stderr="")
+            if args[0] == "rev-parse" and args[1] == "--abbrev-ref":
+                return subprocess.CompletedProcess(args, 0, stdout="feature/a\n", stderr="")
+            if args[0] == "diff":
+                return subprocess.CompletedProcess(args, 0, stdout=f"{dir_scope}payout.py\n", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with mock.patch.object(cloud_relay_tool, "_git", side_effect=fake_git):
+            land_result = cloud_relay_tool.land("feature/a", "dev", fake_sha, [])
+        self.assertTrue(land_result["ok"])
+        self.assertFalse(land_result["scopes_checked"])
+
+        # 2. Target with mutates_canonical=False / task_class="report" cannot receive write_scopes.
+        board_report = deepcopy(self.initial_board)
+        board_report["tasks"][1]["mutates_canonical"] = False
+        board_report["tasks"][1]["task_class"] = "report"
+        self.write_board(board_report)
+        res_report = self.transfer()
+        self.assertFalse(res_report.ok)
+        self.assertIn("non-writable task", res_report.error)
+
+        # 3. Assign cannot create a non-writable task with write_scopes either.
+        res_assign_report = run_task_board_command(
+            self.config,
+            "assign",
+            ["UX5-REPORT", "Codex2", "Codex", "Read-only report"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "TASK_METADATA_JSON": json.dumps(
+                    {
+                        "mutates_canonical": False,
+                        "task_class": "report",
+                        "write_scopes": ["docs/reports/"],
+                    }
+                ),
+            },
+        )
+        self.assertFalse(res_assign_report.ok)
+        self.assertIn("non-writable task", res_assign_report.error)
 
     def test_preserves_candidate_approval_history_deps_acceptance_and_status(self) -> None:
         board = self.read_board()
@@ -573,7 +732,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         )
         res = self.transfer()
         self.assertFalse(res.ok)
-        self.assertIn("unconsumed worker deliverable", res.error)
+        self.assertIn("worker deliverable", res.error)
         self.assert_board_unchanged(before_bytes)
 
         # Missing or malformed state.json and approval-queue.json.
@@ -603,9 +762,14 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.write_board(b)
         self.assertFalse(self.transfer().ok)
 
-        # pending_handoff_keys.
+        # pending_handoff_keys using canonical watch_events.handoff_key pipe format.
         self.write_board(base_board)
-        self.write_runtime_state({"workers": {}, "pending_handoff_keys": ["handoff:UX5-BONUS:Claude2"]})
+        self.write_runtime_state(
+            {
+                "workers": {},
+                "pending_handoff_keys": ["UX5-BONUS|Claude|Claude2|2026-12-27T02:43:00Z|Review"],
+            }
+        )
         self.assertFalse(self.transfer().ok)
 
         # Pending queue.events entry.
@@ -614,13 +778,13 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         )
         self.assertFalse(self.transfer().ok)
 
-        # Queued event in events.jsonl without terminal record.
+        # Queued event in event-queue.jsonl without terminal record.
         self.write_runtime_state({"workers": {}, "queue": {"events": {}}})
         self.event_queue_file.write_text(
             json.dumps({"event_id": "evt-9", "task_id": "UX5-BONUS"}) + "\n", encoding="utf-8"
         )
         self.assertFalse(self.transfer().ok)
-        self.event_queue_file.unlink()
+        self.event_queue_file.write_text("", encoding="utf-8")
 
         # Pending approvals: direct task_id, indirect worker_run_id, and unattributable.
         self.write_runtime_state({"workers": {"w1": {"task_id": "UX5-ATTRIBUTION", "status": "completed"}}})
@@ -696,6 +860,229 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         git("reset", "--hard", base_sha)
         res = self.transfer()
         self.assertTrue(res.ok, res.error)
+
+    def test_finding5_worktree_pid_base_ref_merge_sha_and_deliverable_identity(self) -> None:
+        # 1. Dirty worktree recorded in supervisor_runtime's workspace_root field -> REJECTED.
+        wt, base_sha = self.make_git_worktree("wt-ws-root")
+        (wt / "dirty.txt").write_text("uncommitted", encoding="utf-8")
+        self.write_runtime_state(
+            {"workers": {"w1": {"task_id": "UX5-ATTRIBUTION", "status": "completed", "workspace_root": str(wt)}}}
+        )
+        res = self.transfer()
+        self.assertFalse(res.ok)
+        self.assertIn("Unsaved uncommitted changes", res.error)
+        (wt / "dirty.txt").unlink()
+
+        # 2. Completed worker with still-alive PID -> REJECTED.
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w1": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "completed",
+                        "workspace_root": str(wt),
+                        "pid": os.getpid(),
+                    }
+                }
+            }
+        )
+        res_pid = self.transfer()
+        self.assertFalse(res_pid.ok)
+        self.assertIn("still alive", res_pid.error)
+
+        # 3. Workspace still held in active_worker_workspace_roots -> REJECTED.
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w1": {"task_id": "UX5-ATTRIBUTION", "status": "completed", "workspace_root": str(wt)},
+                    "w2": {"task_id": "UX5-OTHER", "status": "running", "workspace_root": str(wt)},
+                }
+            }
+        )
+        res_held = self.transfer()
+        self.assertFalse(res_held.ok)
+        self.assertIn("still held by an active worker", res_held.error)
+
+        # 4. Disappeared worktree path -> REJECTED.
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w1": {
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "completed",
+                        "workspace_root": str(self.root / "nonexistent-wt"),
+                    }
+                }
+            }
+        )
+        res_gone = self.transfer()
+        self.assertFalse(res_gone.ok)
+        self.assertIn("disappeared worktree", res_gone.error)
+
+        # 5. Worktree without provable base ref -> REJECTED.
+        wt_no_base, _ = self.make_git_worktree("wt-no-base", create_base_ref=False)
+        self.write_runtime_state(
+            {"workers": {"w1": {"task_id": "UX5-ATTRIBUTION", "status": "completed", "workspace_root": str(wt_no_base)}}}
+        )
+        res_nobase = self.transfer()
+        self.assertFalse(res_nobase.ok)
+        self.assertIn("Cannot prove base ref", res_nobase.error)
+
+        # 6. Arbitrary merge_sha="unknown" -> REJECTED.
+        board_bad_sha = deepcopy(self.initial_board)
+        board_bad_sha["tasks"][0]["merge_sha"] = "unknown"
+        self.write_board(board_bad_sha)
+        self.write_runtime_state({"workers": {}})
+        res_sha = self.transfer()
+        self.assertFalse(res_sha.ok)
+        self.assertIn("invalid merge_sha", res_sha.error)
+        self.write_board(self.initial_board)
+
+        # 7. Antigravity log_path unconsumed result -> REJECTED; exact consumed_result_id -> ALLOWED.
+        valid_outcome = {
+            "outcome": "progress",
+            "summary": "Saved work",
+            "task_status_written": "progress",
+            "blocker": None,
+            "verification": ["ok"],
+        }
+        agy_log = self.root / "agy.jsonl"
+        agy_log.write_text(
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": valid_outcome}}) + "\n",
+            encoding="utf-8",
+        )
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "agy-1": {
+                        "run_id": "agy-1",
+                        "task_id": "UX5-ATTRIBUTION",
+                        "mode": "antigravity",
+                        "status": "completed",
+                        "log_path": str(agy_log),
+                    }
+                }
+            }
+        )
+        res_agy = self.transfer()
+        self.assertFalse(res_agy.ok)
+        self.assertIn("unconsumed or mismatched worker deliverable", res_agy.error)
+
+        # 8. Codex result_path with mismatched consumed_result_id -> REJECTED; exact match -> ALLOWED.
+        codex_result = self.root / "codex-result.json"
+        codex_result.write_text(json.dumps(valid_outcome), encoding="utf-8")
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "codex-1": {
+                        "run_id": "codex-1",
+                        "task_id": "UX5-BONUS",
+                        "status": "completed",
+                        "result_path": str(codex_result),
+                        "consumed_result_id": "outcome:codex-1:stale",
+                    }
+                }
+            }
+        )
+        res_codex_bad = self.transfer()
+        self.assertFalse(res_codex_bad.ok)
+        self.assertIn("unconsumed or mismatched worker deliverable", res_codex_bad.error)
+
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "agy-1": {
+                        "run_id": "agy-1",
+                        "task_id": "UX5-ATTRIBUTION",
+                        "mode": "antigravity",
+                        "status": "completed",
+                        "log_path": str(agy_log),
+                        "consumed_result_id": outcome_id("agy-1", valid_outcome),
+                    },
+                    "codex-1": {
+                        "run_id": "codex-1",
+                        "task_id": "UX5-BONUS",
+                        "status": "completed",
+                        "result_path": str(codex_result),
+                        "consumed_result_id": outcome_id("codex-1", valid_outcome),
+                    },
+                }
+            }
+        )
+        res_ok = self.transfer(transfer_id="xfer-f5-ok")
+        self.assertTrue(res_ok.ok, res_ok.error)
+        self.assertTrue(base_sha)
+
+    def test_finding6_canonical_handoff_keys_approval_status_and_event_queue_paths(self) -> None:
+        # 1. Canonical watch_events.handoff_key pipe format blocks matching task; malformed blocks fail-closed.
+        for bad_key in (
+            "UX5-ATTRIBUTION|Claude|Claude2|2026-12-27T02:43:00Z|Review",
+            "UX5-BONUS|Claude|Claude2|2026-12-27T02:43:00Z|Review",
+            "handoff:UX5-BONUS:Claude2",
+            "not-a-valid-key",
+        ):
+            with self.subTest(bad_key=bad_key):
+                self.write_runtime_state({"workers": {}, "pending_handoff_keys": [bad_key]})
+                res = self.transfer()
+                self.assertFalse(res.ok)
+                self.assertIn("pending handoff key", res.error)
+
+        # Unrelated task in valid canonical pipe format is allowed.
+        self.write_runtime_state(
+            {
+                "workers": {},
+                "pending_handoff_keys": ["UX5-OTHER|Claude|Claude2|2026-12-27T02:43:00Z|Unrelated"],
+            }
+        )
+
+        # 2. Unknown status in approval-queue pending list -> REJECTED.
+        for unknown_status in ("in_review", "mystery"):
+            with self.subTest(unknown_status=unknown_status):
+                self.write_approval_queue(
+                    {"version": 1, "pending": [{"task_id": "UX5-BONUS", "status": unknown_status}]}
+                )
+                res = self.transfer()
+                self.assertFalse(res.ok)
+                self.assertIn("unknown status", res.error)
+        self.write_approval_queue({"version": 1, "pending": []})
+
+        # 3. Missing event queue file -> REJECTED.
+        self.event_queue_file.unlink()
+        res_missing = self.transfer()
+        self.assertFalse(res_missing.ok)
+        self.assertIn("event queue file is missing", res_missing.error)
+
+        # 4. Explicit empty ORCH_EVENT_QUEUE_FILE -> REJECTED.
+        res_empty_env = self.transfer(environ={"ORCH_EVENT_QUEUE_FILE": ""})
+        self.assertFalse(res_empty_env.ok)
+        self.assertIn("explicitly empty", res_empty_env.error)
+
+        # 5. Omitting paths.event_queue falls back to authoritative .orchestrator/event-queue.jsonl.
+        self.event_queue_file.write_text(
+            json.dumps({"event_id": "evt-a", "task_id": "UX5-ATTRIBUTION"}) + "\n"
+            + json.dumps({"event_id": "evt-b", "task_id": "UX5-BONUS"}) + "\n",
+            encoding="utf-8",
+        )
+        cfg_no_queue = deepcopy(self.config)
+        cfg_no_queue["paths"].pop("event_queue")
+        src_v, tgt_v = self.versions()
+        res_omitted = transfer_write_scope(
+            cfg_no_queue,
+            source_task_id="UX5-ATTRIBUTION",
+            target_task_id="UX5-BONUS",
+            scopes=COMMISSIONS_SCOPES,
+            expected_source_version=src_v,
+            expected_target_version=tgt_v,
+            reason="Should inspect default event-queue.jsonl",
+            environ={"AI_NAME": "Supervisor"},
+        )
+        self.assertFalse(res_omitted.ok)
+        self.assertIn("not yet terminal", res_omitted.error)
+
+        # Clear event queue and confirm unrelated pipe handoff key passes.
+        self.event_queue_file.write_text("", encoding="utf-8")
+        res_ok = self.transfer(transfer_id="xfer-f6-ok")
+        self.assertTrue(res_ok.ok, res_ok.error)
 
     def test_rejects_third_open_task_conflict_ignores_closed(self) -> None:
         board = self.read_board()
@@ -874,6 +1261,212 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             json.loads(self.status_file.read_text(encoding="utf-8"))["tasks"],
             json.loads(before_bytes.decode("utf-8"))["tasks"],
         )
+
+    def test_finding2a_interleaved_dispatch_during_sync_cannot_see_uncommitted_transfer(self) -> None:
+        board = self.read_board()
+        board["tasks"][1]["owner"] = "Codex2"
+        board["tasks"][1]["reviewer"] = "Codex"
+        self.write_board(board)
+        before_tasks = self.read_board()["tasks"]
+
+        module = _load_task_board_module(self.root, AI_STATUS_SCRIPT)
+        delivered: list[tuple[str | None, list[str]]] = []
+
+        def fake_deliver(request):
+            task_meta = (request.metadata or {}).get("task") or {}
+            delivered.append((request.task_id, list(task_meta.get("write_scopes") or [])))
+            return DeliveryResult(True, "codex", request.agent_id, request.agent_id, True, False, run_id=f"run-{len(delivered)}")
+
+        def interleaved_fail(_state, _logs):
+            rt_state = {"workers": {}, "queue": {"events": {}}}
+            with (
+                mock.patch.object(
+                    runtime,
+                    "ensure_execution_workspace",
+                    return_value=(self.root, "dev", "dev", "existing_worktree"),
+                ),
+                mock.patch.object(runtime, "build_adapter") as adapter,
+            ):
+                adapter.return_value.deliver.side_effect = fake_deliver
+                runtime.dispatch_ready_tasks(self.config, rt_state, {"providers": {}})
+                runtime.process_queue(self.config, rt_state, {"providers": {}})
+            raise OSError("disk full after interleaved dispatch")
+
+        with mock.patch.object(module, "write_current_work", side_effect=interleaved_fail):
+            res = self.transfer(transfer_id="xfer-2a-fail")
+        self.assertFalse(res.ok)
+        self.assertIn("disk full after interleaved dispatch", res.error)
+        self.assertEqual(self.read_board()["tasks"], before_tasks)
+        self.assertEqual(
+            [entry for entry in self.read_logs() if entry.get("type") == "write_scope_transfer"],
+            [],
+        )
+        for task_id, scopes in delivered:
+            if task_id == "UX5-BONUS":
+                self.assertNotIn("apps/api/src/modules/commissions/", scopes)
+
+        # Also test non-failing write_current_work that queues an event for A:
+        # locked pre-commit re-check must abort BEFORE ai-status.json is overwritten.
+        self.event_queue_file.write_text("", encoding="utf-8")
+
+        def interleaved_enqueue(_state, _logs):
+            self.event_queue_file.write_text(
+                json.dumps({"event_id": "evt-race-a", "task_id": "UX5-ATTRIBUTION"}) + "\n",
+                encoding="utf-8",
+            )
+
+        with mock.patch.object(module, "write_current_work", side_effect=interleaved_enqueue):
+            res_abort = self.transfer(transfer_id="xfer-2a-precommit-abort")
+        self.assertFalse(res_abort.ok)
+        self.assertIn("not yet terminal", res_abort.error)
+        self.assertEqual(self.read_board()["tasks"], before_tasks)
+        self.assertEqual(
+            [entry for entry in self.read_logs() if entry.get("type") == "write_scope_transfer"],
+            [],
+        )
+
+    def test_finding2b_audit_failure_rollback_retry_idempotency_and_recovery(self) -> None:
+        before_tasks = self.read_board()["tasks"]
+        src_v, tgt_v = self.versions()
+
+        # 1. Audit append failure rolls back board, writes 0 audit logs, allows clean retry with same transfer_id.
+        with mock.patch.object(task_board_commands, "append_transfer_audit_log", side_effect=OSError("audit disk full")):
+            failed = self.transfer(
+                transfer_id="xfer-2b-retry",
+                expected_source_version=src_v,
+                expected_target_version=tgt_v,
+            )
+        self.assertFalse(failed.ok)
+        self.assertIn("audit disk full", failed.error)
+        self.assertEqual(self.read_board()["tasks"], before_tasks)
+        self.assertEqual(len(self.read_logs()), 0)
+
+        retried = self.transfer(
+            transfer_id="xfer-2b-retry",
+            expected_source_version=src_v,
+            expected_target_version=tgt_v,
+        )
+        self.assertTrue(retried.ok, retried.error)
+        logs = self.read_logs()
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["transfer_id"], "xfer-2b-retry")
+
+        # 2. Idempotent append ignores duplicate transfer_id.
+        append_transfer_audit_log(self.status_file, logs[0])
+        self.assertEqual(len(self.read_logs()), 1)
+
+        # 3. Double-fault recovery sidecar flushes committed transfer exactly once and removes sidecar.
+        self.log_file.unlink()
+        write_pending_transfer_audit_sidecar(self.status_file, logs[0])
+        sidecar = self.root / PENDING_AUDIT_SIDECAR_NAME
+        self.assertTrue(sidecar.exists())
+        flushed = reconcile_pending_transfer_audits(self.status_file, self.read_board())
+        self.assertEqual(flushed, 1)
+        self.assertFalse(sidecar.exists())
+        self.assertEqual(len(self.read_logs()), 1)
+
+    def test_finding7_assign_and_reopen_guards_preserve_single_writer_and_history(self) -> None:
+        # 1. A has a running lease; neither non-Supervisor nor Supervisor may clear/shrink A via assign.
+        self.write_runtime_state({"workers": {"w-run": {"task_id": "UX5-ATTRIBUTION", "status": "running"}}})
+        before_bytes = self.status_file.read_bytes()
+
+        for actor in ("Claude2", "Supervisor"):
+            for bad_scopes in ([], None, ATTRIBUTION_OWN_SCOPES):
+                with self.subTest(actor=actor, bad_scopes=bad_scopes):
+                    res = run_task_board_command(
+                        self.config,
+                        "assign",
+                        ["UX5-ATTRIBUTION", "Claude2", "Claude"],
+                        environ={
+                            "AI_NAME": actor,
+                            "TASK_METADATA_JSON": json.dumps({"write_scopes": bad_scopes}),
+                        },
+                    )
+                    self.assertFalse(res.ok)
+                    self.assert_board_unchanged(before_bytes)
+
+        # 2. Neither non-Supervisor nor Supervisor may reset write_scope_version or write_scope_transfer_history.
+        self.write_runtime_state({"workers": {}})
+        for actor in ("Claude2", "Supervisor"):
+            for tamper in ({"write_scope_version": 0}, {"write_scope_transfer_history": []}):
+                with self.subTest(actor=actor, tamper=tamper):
+                    res = run_task_board_command(
+                        self.config,
+                        "assign",
+                        ["UX5-ATTRIBUTION", "Claude2", "Claude"],
+                        environ={
+                            "AI_NAME": actor,
+                            "TASK_METADATA_JSON": json.dumps(tamper),
+                        },
+                    )
+                    self.assertFalse(res.ok)
+                    self.assertIn("system-managed", res.error)
+                    self.assert_board_unchanged(before_bytes)
+
+        # 3. Done third card holding D cannot be formally reopened by its reviewer after D transfers to B.
+        board = self.read_board()
+        board["tasks"].append(
+            {
+                "id": "UX5-DONE",
+                "title": "Done card",
+                "phase": "UX v5",
+                "owner": "Codex2",
+                "reviewer": "Codex",
+                "status": "done",
+                "depends_on": [],
+                "artifacts": list(COMMISSIONS_SCOPES),
+                "acceptance": ["Done"],
+                "write_scopes": list(COMMISSIONS_SCOPES),
+                "last_update": "2026-12-27T01:00:00Z",
+                "candidate_lifecycle_version": 1,
+                "task_class": "implementation",
+                "mutates_canonical": True,
+            }
+        )
+        self.write_board(board)
+        self.assertTrue(self.transfer(transfer_id="xfer-f7-1").ok)
+
+        reopen_conflict = run_task_board_command(
+            self.config,
+            "reopen",
+            ["UX5-DONE", "Need rework"],
+            environ={"AI_NAME": "Codex"},
+        )
+        self.assertFalse(reopen_conflict.ok)
+        self.assertIn("UX5-BONUS", reopen_conflict.error)
+        self.assertEqual(self.read_task("UX5-DONE")["status"], "done")
+
+        # 4. Legitimate assign and reopen on non-conflicting tasks remain allowed.
+        assign_ok = run_task_board_command(
+            self.config,
+            "assign",
+            ["UX5-NEW", "Codex2", "Codex", "Independent task"],
+            environ={
+                "AI_NAME": "Claude2",
+                "TASK_METADATA_JSON": json.dumps({"write_scopes": ["apps/api/src/modules/audit/"]}),
+            },
+        )
+        self.assertTrue(assign_ok.ok, assign_ok.error)
+        note_assign_ok = run_task_board_command(
+            self.config,
+            "assign",
+            ["UX5-NEW", "Codex2", "Codex", "Updated title"],
+            environ={
+                "AI_NAME": "Codex2",
+                "TASK_METADATA_JSON": json.dumps({"evidence_refs": ["evidence/ok.md"]}),
+            },
+        )
+        self.assertTrue(note_assign_ok.ok, note_assign_ok.error)
+        board2 = self.read_board()
+        next(t for t in board2["tasks"] if t["id"] == "UX5-NEW")["status"] = "done"
+        self.write_board(board2)
+        reopen_ok = run_task_board_command(
+            self.config,
+            "reopen",
+            ["UX5-NEW", "Legitimate rework"],
+            environ={"AI_NAME": "Codex"},
+        )
+        self.assertTrue(reopen_ok.ok, reopen_ok.error)
 
     def test_post_transfer_formal_dispatch_and_cli_entry(self) -> None:
         # Execute via direct ai_status.py CLI (same canonical transaction).
