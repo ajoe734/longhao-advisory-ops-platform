@@ -197,6 +197,13 @@ class IsolatedTransferBoardCase(DispatchEnvironmentIsolation, unittest.TestCase)
         self.write_board(self.initial_board)
         self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
         self.write_approval_queue({"version": 1, "pending": [], "history": []})
+        # Processes started here belong to this board, also when a dispatched worker runs the tests.
+        env_patch = mock.patch.dict(os.environ, {
+            "ORCH_STATUS_ROOT": str(self.root), "AI_STATUS_ROOT": str(self.root),
+            "ORCH_CANONICAL_ROOT": str(self.root), "ORCH_TASK_ID": "",
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def write_board(self, board: dict) -> None:
         self.status_file.write_text(json.dumps(board, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -5895,6 +5902,482 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 subprocess.run(
                     ["git", "-C", str(self.root), "worktree", "remove", str(worktree)], check=True, capture_output=True,
                 )
+
+
+    # -- Round 9 -----------------------------------------------------------
+
+    def _r9_lease(self, cfg: dict, run_id: str, task_id: str = "UX5-ATTRIBUTION", **fields) -> None:
+        """Put a running lease for ``run_id`` on disk, or change the one that is there."""
+        state = runtime_repo.load_runtime_state(cfg)
+        lease = state["workers"].setdefault(run_id, {
+            "run_id": run_id, "task_id": task_id, "agent_id": "claude2", "mode": "codex", "status": "running",
+            "pid": os.getpid(), "last_event_at": "2026-12-28T01:00:00Z",
+        })
+        lease.update(fields)
+        runtime_repo.save_runtime_state(cfg, state)
+
+    def _r9_end_lease(self, cfg: dict, run_id: str) -> None:
+        self._r9_lease(cfg, run_id, status="completed", pid=None, completed_at="2026-12-28T02:00:00Z")
+
+    def _r9_settled_inbox(self, cfg: dict) -> dict[str, str]:
+        """A's inbox run after it reported its end; returns the identity its old reader still has."""
+        run_id = self._r6_reaped_inbox(cfg)
+        reader = self._r7_reader(run_id)
+        self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "Reading the inbox"], **reader)
+        self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Wait", "Claude"], **reader)
+        evidence = self._r5_tick(cfg)["maintenance"]["pruned_worker_evidence"][run_id]
+        self.assertEqual(evidence["settled_by_run_id"], run_id)
+        return reader
+
+    def test_r9_finding1_ended_run_stays_ended_after_both_histories_dropped_it(self) -> None:
+        cfg = self._r7_reset()
+        reader = self._r9_settled_inbox(cfg)
+        run_id = reader["ORCH_RUN_ID"]
+        res = self.transfer(transfer_id="r9-f1")
+        self.assertTrue(res.ok, res.error)
+        with self._r4_delivery(self.root / "wt-attribution") as delivered:
+            self._r5_dispatch(cfg, runtime_repo.load_runtime_state(cfg))
+            self.assertEqual([d[0] for d in delivered], ["UX5-BONUS"])
+
+            for number in range(32):
+                newer = f"run-newer-{number}"
+                self._r9_lease(cfg, newer)
+                self._r5_command(
+                    cfg, "progress", ["UX5-ATTRIBUTION", "More"], AI_NAME="Claude2", ORCH_RUN_ID=newer
+                )
+                self._r9_end_lease(cfg, newer)
+            self.assertNotIn(run_id, self.read_task("UX5-ATTRIBUTION")["worker_outcomes"])
+            state = runtime_repo.load_runtime_state(cfg)
+            for number in range(200):
+                state["workers"][f"other-{number}"] = {
+                    "task_id": "OTHER", "status": "completed", "mode": "codex",
+                    "request_snapshot": {"task_id": "OTHER"}, "completed_at": runtime.utc_now(),
+                }
+            runtime_repo.prune_worker_records(state)
+            runtime_repo.save_runtime_state(cfg, state)
+            self.assertNotIn(run_id, self.state_file.read_text(encoding="utf-8"))
+
+            without_role = {"AI_NAME": "Claude2", "ORCH_RUN_ID": run_id}
+            for identity in (reader, without_role, {**reader, "ORCH_DISPATCH_LEASE_ID": run_id}):
+                for command, *rest in (
+                    ("start", "Again"), ("progress", "More"), ("note", "More"), ("blocker", "Wait", "Claude"),
+                ):
+                    self.assertIn(
+                        run_id, self._r8_refused(cfg, command, ["UX5-ATTRIBUTION", *rest], **identity)
+                    )
+            self.assertIn(run_id, self._r8_refused(cfg, "start", ["UX5-BONUS", "Again"], **without_role))
+
+            # A new dispatch brings its own lease and works.
+            self._r5_command(cfg, "unblock", ["UX5-ATTRIBUTION", "Go on"], AI_NAME="Supervisor")
+            self._r5_dispatch(cfg, runtime_repo.load_runtime_state(cfg))
+            self.assertEqual([d[0] for d in delivered], ["UX5-BONUS", "UX5-ATTRIBUTION"])
+            self.assertFalse(any(scopes_overlap(self.COMMISSIONS, scope) for scope in delivered[1][2]))
+            fresh = next(r for r, w in self._r4_disk_workers().items() if w["task_id"] == "UX5-ATTRIBUTION")
+            self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "New dispatch"], **{**reader, "ORCH_RUN_ID": fresh})
+            self._r5_command(cfg, "progress", ["UX5-ATTRIBUTION", "Working"], **{**reader, "ORCH_RUN_ID": fresh})
+
+    def test_r9_finding1_a_run_needs_a_lease_and_only_for_its_own_card(self) -> None:
+        cfg = self._configure_board_for_r3()
+        unknown = {"AI_NAME": "Claude2", "ORCH_RUN_ID": "run-unknown"}
+        self.assertIn("run-unknown", self._r8_refused(cfg, "start", ["UX5-ATTRIBUTION", "Hello"], **unknown))
+        # Even without a role in its environment, the lease says which card it is for.
+        self._r9_lease(cfg, "run-leased", request_snapshot={
+            "task_id": "UX5-ATTRIBUTION", "reason": "owned_ready_dispatch",
+            "metadata": {"dispatch_role": "owner", "dispatch_task_id": "UX5-ATTRIBUTION"},
+        })
+        leased = {"AI_NAME": "Codex2", "ORCH_RUN_ID": "run-leased"}
+        self.assertIn("different task", self._r8_refused(cfg, "start", ["UX5-BONUS", "Hello"], **leased))
+        self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "Hello"], **{**leased, "AI_NAME": "Claude2"})
+
+        # Whether a run still has its lease cannot be told from a state file nobody can read.
+        content = self.state_file.read_bytes()
+        for broken in (content + b"\n" + content, b"", None):
+            with self.subTest(broken=broken and len(broken)):
+                self.state_file.unlink() if broken is None else self.state_file.write_bytes(broken)
+                self._r8_refused(cfg, "progress", ["UX5-ATTRIBUTION", "More"], **leased)
+        self.state_file.write_bytes(content)
+        self._r5_command(cfg, "progress", ["UX5-ATTRIBUTION", "More"], **leased)
+        # Someone at the keyboard has no run, and needs none.
+        self._r5_command(cfg, "note", ["UX5-ATTRIBUTION", "By hand"], AI_NAME="Claude2")
+
+    def test_r9_finding1_a_chair_run_has_its_lease_before_its_first_command(self) -> None:
+        cfg = self._configure_board_for_r3()
+        request = runtime.DeliveryRequest(
+            agent_id="claude2", provider="claude", delivery_mode="codex", message="Review the board", task_id=None,
+            reason="chair_review", metadata={"control_role": "chair", "mode": "coordination"},
+        )
+        seen: list[bool] = []
+
+        def deliver(_req):
+            # Whatever the new process writes to the board has to wait for its lease.
+            seen.append(self._r9_board_is_locked())
+            return DeliveryResult(True, "codex", "claude2", "claude2", True, False, run_id="run-chair", pid=os.getpid())
+
+        with self._r4_delivery(deliver=deliver):
+            ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+        self.assertEqual((ok, outcome, seen), (True, "run-chair", [True]))
+        self._r5_command(cfg, "note", ["UX5-BONUS", "Looked at it"], AI_NAME="Claude2", ORCH_RUN_ID="run-chair")
+
+    def _r9_board_is_locked(self) -> bool:
+        import fcntl
+
+        with task_board_lock_path(self.status_file).open("a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return False
+
+    def _r9_assert_state_refused(self, cfg: dict, late: dict, transfer_id: str) -> None:
+        """Nothing loads, saves, dispatches or transfers on this state file, and nothing changes it."""
+        content = self.state_file.read_bytes()
+        lease = {"run_id": "run-x", "task_id": "UX5-BONUS", "status": "running"}
+        watcher = {"initialized_at": "2026-12-28T00:00:00Z", "watcher": {}, "seen_event_keys": {}}
+        for write in (
+            lambda: runtime_repo.load_runtime_state(cfg),
+            lambda: self._r5_tick(cfg),
+            lambda: self._r5_tick(cfg, late),
+            lambda: runtime_repo.save_runtime_state(cfg, late),
+            lambda: runtime_repo.save_runtime_state(cfg, {"workers": {}}),
+            lambda: runtime_repo.save_watcher_state(cfg, watcher),
+            lambda: runtime_repo.persist_worker_lease(cfg, late, "run-x", lease),
+            lambda: runtime_repo.release_worker_lease(cfg, late, "run-x"),
+            lambda: runtime.run_once(cfg, watch=True, quiet=True, manage_pid_file=False),
+        ):
+            with self.assertRaises(runtime_repo.RuntimeStateLost):
+                write()
+        with self._r4_delivery() as delivered:
+            for state in (late, {"workers": {}, "queue": {"events": {}}}):
+                ok, outcome, _ = self._r4_start(cfg, state, self._r4_request("UX5-BONUS", "codex2"))
+                self.assertEqual((ok, outcome), (False, "resource_admission:runtime_state_unreadable"))
+        self.assertEqual(delivered, [])
+        self.assertFalse(self.transfer(transfer_id=transfer_id).ok)
+        self.assertEqual(self.state_file.read_bytes(), content, "the file is the only record of its leases")
+
+    def test_r9_finding2_state_file_with_two_documents_is_refused_everywhere(self) -> None:
+        cfg = self._configure_board_for_r3()
+        late = runtime_repo.load_runtime_state(cfg)
+        self._r4_reload_and_save(cfg)
+        without_run = self.state_file.read_text(encoding="utf-8")
+        run_id = self._r6_reaped_inbox(cfg)
+        with_run = self.state_file.read_text(encoding="utf-8")
+        for name, content in (
+            ("older first", f"{without_run}\n{with_run}"), ("newer first", f"{with_run}\n{without_run}"),
+            ("no line break", without_run.strip() + with_run.strip()), ("a list behind it", f"{without_run}[]"),
+            ("cut off", with_run[: len(with_run) // 2]), ("commented", f"// restored\n{with_run}"),
+            ("not text", None), ("a list", "[]"), ("a repeated section", '{"workers": {}, ' + with_run.lstrip()[1:]),
+        ):
+            with self.subTest(name=name):
+                self.state_file.write_bytes(b"\xff\xfe{}" if content is None else content.encode("utf-8"))
+                self._r9_assert_state_refused(cfg, late, f"r9-f2-{name}")
+                self._r8_refused(cfg, "start", ["UX5-ATTRIBUTION", "Again"], **self._r7_reader(run_id))
+        self.state_file.write_text(with_run, encoding="utf-8")
+        self._r5_tick(cfg, late)
+        self.assertIn(run_id, self.transfer(transfer_id="r9-f2").error)
+
+    def _r9_without_board(self, how: str):
+        """Take the board away; returns what brings it back."""
+        content = self.status_file.read_bytes()
+        if how == "missing":
+            self.status_file.unlink()
+        elif how == "empty":
+            self.write_board({**self.read_board(), "tasks": []})
+        else:
+            board = self.read_board()
+            self.write_board({**board, "tasks": [t for t in board["tasks"] if t["id"] != "UX5-BONUS"]})
+        return lambda: self.status_file.write_bytes(content)
+
+    def _r9_reviewer_event(self, cfg: dict, transfer_id: str) -> dict:
+        self.assertTrue(self.transfer(transfer_id=transfer_id).ok)
+        self._r8_scan(cfg)
+        self._r7_assign(cfg, "UX5-BONUS", "Codex2", "Claude")
+        events = self._r8_scan(cfg)
+        self.assertEqual([e["reason"] for e in events], ["reviewer_changed"])
+        return events[0]
+
+    def test_r9_finding3_watcher_event_is_not_delivered_without_its_card(self) -> None:
+        for how in ("missing", "empty", "card gone"):
+            with self.subTest(how=how):
+                cfg = self._r8_watched()
+                event = self._r9_reviewer_event(cfg, f"r9-f3-{how}")
+                restore = self._r9_without_board(how)
+                for queue_event_id in (event["event_id"], None):
+                    ok, outcome, _ = self._r4_start(
+                        cfg, runtime_repo.load_runtime_state(cfg), runtime.build_request(cfg, event),
+                        queue_event_id=queue_event_id, from_queue=queue_event_id is not None,
+                    )
+                    self.assertFalse(ok, outcome)
+                self.assertEqual(self._r8_process(cfg)["workers"], {})
+                # Nothing new is queued for a card that is not there.
+                self.assertFalse(watch_events.queue_delivery_event(cfg, {
+                    "key": "again", "task_id": "UX5-BONUS", "target_agent": "Claude", "reason": "reviewer_changed",
+                    "task": event["metadata"]["task"],
+                }))
+                self.assertEqual(len(runtime.load_event_queue(cfg)), 1)
+                self.assertNotIn("claude/ux5-bonus", self._r8_branches())
+                restore()
+
+    def test_r9_finding3_board_vanishes_during_workspace_io(self) -> None:
+        for how in ("missing", "empty", "card gone"):
+            with self.subTest(how=how):
+                cfg = self._r8_watched()
+                self._r8_scan(cfg)
+                self._r7_assign(cfg, "UX5-BONUS", "Claude", "Codex")
+                request = runtime.build_request(cfg, self._r8_scan(cfg)[0])
+                state = runtime_repo.load_runtime_state(cfg)
+
+                def workspace(*_args):
+                    self._r9_without_board(how)
+                    return self.root, "dev", "dev", "existing_worktree"
+
+                with self._r4_delivery() as delivered:
+                    runtime.ensure_execution_workspace.side_effect = workspace
+                    ok, outcome, _ = self._r4_start(cfg, state, request)
+                self.assertEqual((ok, delivered), (False, []), outcome)
+
+    def test_r9_finding3_retry_waits_for_the_board(self) -> None:
+        cfg = self._r8_watched()
+        self._r8_scan(cfg)
+        self._r7_assign(cfg, "UX5-BONUS", "Claude", "Codex")
+        self._r8_scan(cfg)
+        run_id = next(iter(self._r8_process(cfg)["workers"]))
+        state = runtime_repo.load_runtime_state(cfg)
+        state["workers"][run_id].update(status="retry_backoff", next_retry_at="2020-01-01T00:00:00Z")
+        for how in ("missing", "empty", "card gone"):
+            with self.subTest(how=how), self._r4_delivery() as delivered:
+                attempt = deepcopy(state)
+                restore = self._r9_without_board(how)
+                runtime.retry_due_workers(cfg, attempt, {"providers": {}}, datetime.now(timezone.utc))
+                self.assertEqual(delivered, [])
+                self.assertEqual(list(attempt["workers"]), [run_id])
+                self.assertEqual(
+                    attempt["workers"][run_id]["status"], "failed" if how == "card gone" else "retry_backoff"
+                )
+                restore()
+
+    def test_r9_finding3_pending_review_outlasts_a_missing_board(self) -> None:
+        for how in ("missing", "empty"):
+            with self.subTest(how=how):
+                cfg = self._r8_watched()
+                candidate = subprocess.run(
+                    ["git", "-C", str(self.root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                board = self.read_board()
+                board["tasks"][1].update(
+                    status="review", candidate_sha=candidate, candidate_generation="gen-1",
+                    candidate_branch="feature/work",
+                )
+                self.write_board(board)
+                self._r8_scan(cfg)
+                board["tasks"][1]["reviewer"] = "Claude"
+                self.write_board(board)
+                event = self._r8_scan(cfg)[0]
+                restore = self._r9_without_board(how)
+                state = self._r8_process(cfg)
+                self.assertEqual(state["workers"], {})
+                record = state["queue"]["events"][event["event_id"]]
+                self.assertEqual(
+                    (record["status"], record["error"]), ("waiting_capacity", "resource_admission:board_unreadable")
+                )
+                if how == "missing":
+                    # The scan must not take the missing file for a board without cards.
+                    self._r8_scan(cfg)
+                    snapshots = runtime_repo.load_runtime_state(cfg)["watcher"]["task_snapshots"]
+                    self.assertEqual(snapshots["UX5-BONUS"]["reviewer"], "Claude")
+                restore()
+                state = runtime_repo.load_runtime_state(cfg)
+                state["queue"]["events"][event["event_id"]]["next_retry_at"] = "2020-01-01T00:00:00Z"
+                runtime_repo.save_runtime_state(cfg, state)
+                worker = next(iter(self._r8_process(cfg)["workers"].values()))
+                self.assertEqual((worker["agent_id"], worker["status"]), ("claude", "manual_pending"))
+                self.assertTrue(runtime._worker_is_read_only(worker))
+
+    def _r9_resumable(self, **snapshot) -> tuple[dict, Path]:
+        """A's approved attempt with the worker record a real delivery leaves, on a board where Claude2 owns B too."""
+        cfg = self._r7_reset()
+        self._r7_assign(cfg, "UX5-BONUS", "Claude2", "Claude")
+        self.assertTrue(self.transfer(transfer_id=f"r9-f4-{len(self.read_logs())}").ok)
+        worktree = self.make_git_worktree()[0]
+        cfg = self._r5_suspended(cfg)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        worker = state["workers"]["run-a"]
+        worker.update(workspace_root=str(worktree), metadata={"execution": "local", "worker_unit": "unit.service"})
+        worker["request_snapshot"]["metadata"].update({
+            "workspace_root": str(worktree), "task_branch": "claude2/ux5-attribution", "dispatch_candidate_sha": "",
+            "dispatch_candidate_generation": "", **snapshot,
+        })
+        self.write_runtime_state(state)
+        return cfg, worktree
+
+    @contextmanager
+    def _r9_resume(self):
+        """Resume with the real identity stamping; yields what each process was started with."""
+        import common as common_mod
+
+        started: list[dict] = []
+
+        def spawn(_command, **kwargs):
+            started.append(kwargs)
+            return mock.Mock(), None
+
+        with self._r5_resume():
+            runtime.apply_worker_unit_env.side_effect = common_mod.apply_worker_unit_env
+            runtime.spawn_background_process.side_effect = spawn
+            yield started
+
+    def test_r9_finding4_resumed_attempt_keeps_identity_and_workspace(self) -> None:
+        for name, snapshot in (("complete", {}), ("from an older release", {"dispatch_role": None, "dispatch_agent": None})):
+            with self.subTest(name=name):
+                cfg, worktree = self._r9_resumable(**snapshot)
+                with self._r9_resume() as started:
+                    self._r5_tick(cfg)
+                self.assertEqual(len(started), 1)
+                env = started[0]["env"]
+                self.assertEqual(Path(started[0]["cwd"]).resolve(), worktree.resolve())
+                self.assertEqual(
+                    [env.get(f"ORCH_DISPATCH_{key}") for key in ("ROLE", "TASK_ID", "AGENT")],
+                    ["owner", "UX5-ATTRIBUTION", "Claude2"],
+                )
+                self.assertEqual(Path(env["ORCH_WORKSPACE_ROOT"]).resolve(), worktree.resolve())
+                self.assertEqual(env["ORCH_TASK_BRANCH"], "claude2/ux5-attribution")
+                self.assertEqual(Path(env["ORCH_STATUS_ROOT"]).resolve(), self.root.resolve())
+                resumed = {key: value for key, value in env.items() if key.startswith("ORCH_")}
+                resumed.update(AI_NAME="Claude2")
+                for command in ("start", "progress"):
+                    self._r8_refused(cfg, command, ["UX5-BONUS", "Not mine"], **resumed)
+                    self._r5_command(cfg, command, ["UX5-ATTRIBUTION", "Going on"], **resumed)
+                self.assertNotIn("run-a", self.read_task("UX5-BONUS").get("worker_outcomes") or {})
+                self.assertIn("run-a", self.read_task("UX5-ATTRIBUTION")["worker_outcomes"])
+
+    def test_r9_finding4_candidate_and_access_are_restored_too(self) -> None:
+        cfg, _ = self._r9_resumable(dispatch_candidate_sha="c" * 40, dispatch_candidate_generation="gen-7")
+        cfg["providers"]["claude"]["runtime"].update(
+            execution="cloud", cloud={"environment_id": "env-1", "repo_url": "https://example.invalid/repo"}
+        )
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        state["workers"]["run-a"]["metadata"]["execution"] = "cloud_relay"
+        self.write_runtime_state(state)
+        with self._r9_resume() as started:
+            self._r5_tick(cfg)
+        env = started[0]["env"]
+        self.assertEqual(env["ORCH_DISPATCH_CANDIDATE_SHA"], "c" * 40)
+        self.assertEqual(env["ORCH_DISPATCH_CANDIDATE_GENERATION"], "gen-7")
+        # The marker is what keeps a relay from editing files here.
+        self.assertEqual((env["ORCH_EXECUTION"], env["ORCH_CLOUD_ENVIRONMENT_ID"]), ("cloud_relay", "env-1"))
+
+    def test_r9_finding4_no_resume_without_the_workspace(self) -> None:
+        cfg, worktree = self._r9_resumable()
+        worktree.rename(worktree.with_name("moved-elsewhere"))
+        with self._r9_resume() as started:
+            for _ in range(2):
+                self._r5_tick(cfg)
+        self.assertEqual(started, [])
+        self.assertNotEqual(self._r4_disk_workers().get("run-a", {}).get("status"), "running")
+
+    def test_r9_finding5_an_approval_must_belong_to_one_known_card(self) -> None:
+        import approval_queue
+
+        cfg = self._r7_reset()
+        reader = self._r9_settled_inbox(cfg)
+        ended = reader["ORCH_RUN_ID"]
+        state = runtime_repo.load_runtime_state(cfg)
+        state["workers"].update({
+            "m": {"run_id": "m", "status": "completed", "mode": "codex"},
+            "other": {"run_id": "other", "status": "completed", "mode": "codex", "task_id": "OTHER"},
+            "torn": {
+                "run_id": "torn", "status": "completed", "mode": "codex", "task_id": "OTHER",
+                "request_snapshot": {"task_id": "THIRD"},
+            },
+        })
+        # Loading drops finished records without a card, so keep them on disk only.
+        self.write_runtime_state(json.loads(json.dumps(state)))
+        self.assertIn("m", self._r4_disk_workers())
+        for name, allowed, fields in (
+            ("worker without a card", False, {"worker_run_id": "m"}),
+            ("unknown worker", False, {"worker_run_id": "nobody"}),
+            ("neither", False, {}),
+            ("ended run of the source under another card", False, {"task_id": "OTHER", "worker_run_id": ended}),
+            ("ended run of the source", False, {"worker_run_id": ended}),
+            ("another card than its worker's", False, {"task_id": "THIRD", "worker_run_id": "other"}),
+            ("worker with two cards", False, {"worker_run_id": "torn"}),
+            ("another card", True, {"task_id": "OTHER"}),
+            ("another card and its worker", True, {"task_id": "OTHER", "worker_run_id": "other"}),
+            ("another card through its worker", True, {"worker_run_id": "other"}),
+        ):
+            with self.subTest(name=name):
+                board = self.status_file.read_bytes()
+                approval = approval_queue.create_approval(cfg, {"provider": "codex", "tool_name": "test", **fields})
+                res = self.transfer(transfer_id=f"r9-f5-{name}")
+                self.assertEqual(res.ok, allowed, res.error)
+                if not allowed:
+                    self.assertIn("approval", res.error)
+                self.status_file.write_bytes(board)
+                approval_queue.resolve_approval(cfg, approval["approval_id"], decision="deny")
+
+    def test_r9_finding6_a_merge_does_not_account_for_later_work(self) -> None:
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                cfg = self._r7_reset()
+                _, sha = self.make_git_worktree(".")
+
+                def git(*args: str) -> None:
+                    subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+                if detached:
+                    # Found through the attempt that worked in it; neither its name nor a branch tells.
+                    worktree = self.root / ".artifacts" / "scratch-copy"
+                    git("worktree", "add", "--detach", str(worktree))
+                    self._r9_lease(cfg, "run-merged", workspace_root=str(worktree))
+                    self._r9_end_lease(cfg, "run-merged")
+                else:
+                    worktree = runtime.ensure_execution_workspace(
+                        cfg, self._r4_request("UX5-ATTRIBUTION", "claude2"), None
+                    )[0]
+                acceptance = self._r8_acceptance(**dict.fromkeys(("candidate_sha", "reviewed_sha", "ci_sha", "merge_sha"), sha))
+                acceptance["candidate_review_handoff"]["candidate_sha"] = sha
+                self._r8_update_source(**acceptance)
+                later = worktree / self.COMMISSIONS / "later.py"
+                later.parent.mkdir(parents=True)
+                later.write_text("work\n", encoding="utf-8")
+                self.assertFalse(self.transfer(transfer_id="r9-f6-0").ok)
+                aside = worktree.with_name("moved-elsewhere")
+                worktree.rename(aside)
+                res = self.transfer(transfer_id="r9-f6-1")
+                self.assertFalse(res.ok, "the merge does not contain what was written after it")
+                self.assertIn(str(worktree), res.error)
+                # Cleaned up the regular way, there is nothing left to account for.
+                aside.rename(worktree)
+                later.unlink()
+                git("worktree", "remove", str(worktree))
+                res = self.transfer(transfer_id=f"r9-f6-{detached}")
+                self.assertTrue(res.ok, res.error)
+
+    def test_r9_finding7_directory_links_are_part_of_a_split(self) -> None:
+        directory = self.COMMISSIONS
+        self.make_git_worktree(".")
+        commissions = self.create_commissions_files(["calc.py", "keep.py"])
+        for name in ("shared-templates", "shared-cache"):
+            (self.root / name).mkdir()
+        (self.root / "shared-templates" / "outside.txt").write_text("not part of the split\n", encoding="utf-8")
+        for link, target in (("templates", "shared-templates"), ("__pycache__", "shared-cache"), ("gone", "nowhere")):
+            with self.subTest(link=link):
+                (commissions / link).symlink_to(self.root / target, target_is_directory=True)
+                for listed in ([], [f"{directory}{link}/"]):  # The link is an entry of its own, not a directory.
+                    res = self.transfer(
+                        transfer_id=f"r9-f7-{link}", scopes=[f"{directory}calc.py"],
+                        remaining_scopes={directory: [f"{directory}keep.py", *listed]},
+                    )
+                    self.assertFalse(res.ok, "nobody would hold the link afterwards")
+                    self.assertIn(f"{directory}{link}", res.error)
+                if link != "templates":
+                    (commissions / link).unlink()
+        res = self.transfer(
+            transfer_id="r9-f7", scopes=[f"{directory}calc.py"],
+            remaining_scopes={directory: [f"{directory}keep.py", f"{directory}templates"]},
+        )
+        self.assertTrue(res.ok, res.error)
+        self.assertIn(f"{directory}templates", self.read_task("UX5-ATTRIBUTION")["write_scopes"])
 
 
 if __name__ == "__main__":
