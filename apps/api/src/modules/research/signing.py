@@ -147,24 +147,6 @@ class SigningView:
                         for number, _ in enumerate(origin.event["evidence"], 1))
         return rows
 
-    def _decision_stop(self, version) -> tuple[str, str, str] | None:
-        scope = version.decision_scope
-        inbox = self.world.service("M05", "delivery_decisions")
-        if not scope or inbox is None:
-            return None
-        origin = inbox.repository.read(lambda store: store.cases.get(scope["decision_case_id"]))
-        if origin is None:
-            return "decision_missing", "查無原決策案件。", "research_supervisor"
-        if origin.terminal:
-            return "decision_ended", "決策來源已失效或本案不採用。", "analyst"
-        if origin.conflict_pending:
-            return "decision_conflict", "決策來源有未處置的版本衝突。", "research_supervisor"
-        if origin.event["payload_sha256"] != scope["event_sha256"]:
-            return "decision_version_changed", "決策來源已採用新版，請以新版重新覆核。", "analyst"
-        if origin.source_blocked:
-            return "decision_source_unknown", "決策來源待查。", "research_supervisor"
-        return None
-
     def _blockers(self, version, report, case, last: dict[str, str], needed: list[str]) -> list[dict[str, str]]:
         """Every missing item with the person who handles it. None of them can be ticked away."""
         rows: list[tuple[str, str, str]] = []
@@ -178,7 +160,7 @@ class SigningView:
             rows.append(("provider_receipt_conflict", "供應商回覆互相矛盾，請由法遵核對原簽署。查明前不可重簽。", "compliance_reviewer"))
         if replaced:
             rows.append(("source_changed", "來源已有新版，請回研究頁比較。", "analyst"))
-        stop = self._decision_stop(version)
+        stop = decision_stop(self.world, version)
         if stop:
             rows.append(stop)
         if case is not None and (stopped := self.workbench.signing_stop(case, version, signing=True)):
@@ -238,7 +220,7 @@ class SigningView:
             state = "not_ready"
         elif readable and text and published == set(version.recommendation_version_ids):
             state = "readable"
-        elif not published and replaced_package(self.world, version):
+        elif not published and (replaced_package(self.world, version) or decision_stop(self.world, version)):
             state = "blocked"
         else:
             state = "publishing" if working else "blocked"
@@ -293,7 +275,7 @@ class SigningView:
                     "owner_role": "compliance_reviewer", "open": "recovery", "target_id": None}
         if reading["state"] != "blocked":
             return None
-        stop = self._decision_stop(version)
+        stop = decision_stop(self.world, version)
         if stop:
             return {"code": stop[0], "detail": f"已簽署但未發布。{stop[1]}", "owner_role": stop[2],
                     "open": "decision", "target_id": version.decision_scope["decision_case_id"]}
@@ -325,6 +307,34 @@ class SigningView:
         return [{"at": at, "event": event, "ref": ref} for at, event, ref in sorted(rows, key=lambda row: row[0])]
 
 
+def decision_stop(world: SyntheticWorld, version) -> tuple[str, str, str] | None:
+    """Check the signed scope against M05 without replacing the frozen audience."""
+    from modules.decision.research_port import DecisionResearchPort
+
+    scope = version.decision_scope
+    if not scope:
+        return None
+    inbox = world.service("M05", "delivery_decisions")
+    origin = inbox.repository.read(lambda store: store.cases.get(scope["decision_case_id"])) if inbox else None
+    if origin is None or origin.source.tenant_id != version.tenant_id:
+        return "decision_missing", "查無原決策案件。", "research_supervisor"
+    if origin.terminal:
+        return "decision_ended", "決策來源已失效或本案不採用。", "analyst"
+    if origin.conflict_pending:
+        return "decision_conflict", "決策來源有未處置的版本衝突。", "research_supervisor"
+    if (origin.state != "handed_off" or origin.candidate_id != version.source_candidate_id
+            or (origin.source.kind, origin.source.portfolio_ref) != (scope["portfolio_kind"], scope["portfolio_ref"])
+            or origin.event["event_id"] != scope["event_id"] or origin.event["instrument"] != scope["instrument"]
+            or origin.event["payload_sha256"] != scope["event_sha256"]):
+        return "decision_version_changed", "決策來源已變更，請以現行決策重新覆核。", "analyst"
+    if origin.source_blocked:
+        return "decision_source_unknown", "決策來源待查。", "research_supervisor"
+    stopped = DecisionResearchPort(inbox).stop(origin, inbox._clock())
+    if stopped:
+        return ("decision_source_unknown" if stopped[2] else "decision_ended", stopped[1], "research_supervisor")
+    return None
+
+
 def replaced_package(world: SyntheticWorld, version) -> bool:
     """A later revision answers for this research now. Repairing the old one must not release it."""
     return world.modules["M07"].repository.read(lambda state: any(
@@ -350,14 +360,15 @@ class ReplacedPackageGuard:
         version = self._world.modules["M07"].repository.read(lambda state: state.versions.get((tenant_id, report_version_id)))
         published = self._world.modules["M08"].repository.read(
             lambda state: (tenant_id, recommendation_version_id) in state.publications_by_version)
-        if version is not None and not published and replaced_package(self._world, version):
-            raise PublicationNotFound("a newer signed package replaces this one")
+        if version is not None and not published and (
+                replaced_package(self._world, version) or decision_stop(self._world, version)):
+            raise PublicationNotFound("the signed package is no longer eligible for publication")
         return self._bundles.verify(tenant_id, report_version_id, recommendation_version_id, expected_content_sha256)
 
 
 def bundle_ready(world: SyntheticWorld, version) -> bool:
     """The signed package may still go out and is registered for every advice in it, with the digests that were signed."""
-    if replaced_package(world, version):
+    if replaced_package(world, version) or decision_stop(world, version):
         return False
     bundles, tenant = world.service("M08", "report_bundles"), version.tenant_id
     content = world.modules["M08"].repository.read(lambda state: {

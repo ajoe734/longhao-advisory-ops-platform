@@ -851,7 +851,9 @@ class ReportSignatureService:
                 # Keep late evidence on its original attempt, even after a cancellation or worker lookup.
                 reason = ("signature_request_pending_manual_review" if request.status == "pending"
                           else "signature_request_already_closed")
-                if request.provider_transaction_id in {None, provider_session_ref}:
+                if request.provider_transaction_id in {None, provider_session_ref} and (
+                    request.status == "pending" or verification_result == "verified" or established(state, request)
+                ):
                     request.manual_review_flagged_at = request.manual_review_flagged_at or now
                     request.version += 1
                     request.updated_at = now

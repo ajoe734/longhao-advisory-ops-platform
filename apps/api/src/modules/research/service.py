@@ -671,7 +671,7 @@ class ResearchWorkbench:
                 before_channel_texts=base_version.channel_texts if base_version is not None else (),
                 after_channel_texts=selected.channel_texts if selected is not None else (),
             ) if base and preview else None,
-            "allowed_upload": self._may_write(principal, scope),
+            "allowed_upload": selected is current and self._may_write(principal, scope),
             "allowed_reviews": self._review_types(principal, scope, current, current_reviews) if current and selected == current else [],
             "allowed_publication_scope": bool(
                 current and selected == current and current.research_intake_only
@@ -689,11 +689,12 @@ class ResearchWorkbench:
             "takeover": takeover,
             "eligibility": self._eligibility(principal, scope),
             "review_requirement": self._requirement(current, current_reviews),
-            "signing": self._signing(principal, scope, current, current_reviews),
+            "signing": self._signing(principal, scope, current, current_reviews) if selected is current else None,
             "closure": self._closure(scope),
         }
         value["stage"] = self._stage(value, scope, current)
-        value["allowed_actions"] = self._case_actions(principal, scope, current, value, self._version_states(versions))
+        value["allowed_actions"] = self._case_actions(
+            principal, scope, current, value, self._version_states(versions)) if selected is current else []
         if not report and not scope.customer_id:
             try:
                 value["adoption"] = self._adoption(principal, scope, preview=True)

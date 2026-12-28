@@ -30,8 +30,8 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
   const selected = workspace?.versions.find((row) => row.id === workspace.selected_version_id);
   const denied = result.state === "error" && result.error instanceof ResearchProblem
     && [401, 403, 404].includes(result.error.status);
-  const canKeepDraft = !denied && (!snapshot || snapshot.value.allowed_upload);
   const current = workspace?.report && selected?.id !== workspace.report.current_version_id ? null : snapshot;
+  const canKeepDraft = !denied && (!current || current.value.allowed_upload);
   useEffect(() => {
     if (!canKeepDraft) setUploadBase(null);
     else if (current) setUploadBase((previous) => previous ?? current);
@@ -55,10 +55,10 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-      if (snapshot?.value.allowed_upload) {
+      if (current?.value.allowed_upload) {
         // A later reference download cannot change the base of an existing edit.
         setUploadBase((previous) => !previous || previous.editing
-          ? previous : { ...snapshot, downloadedVersion: versionId });
+          ? previous : { ...current, downloadedVersion: versionId });
       }
     } catch (error) {
       setDownloadError(errorText(error));
@@ -138,15 +138,15 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
           accept: (next) => setUploadBase({ ...next, editing: true }) }}
         onChanged={(message) => { setUploadBase(null); reload(message); }} />
     </details>}
-    {selected && workspace && workspace.allowed_reviews.length > 0 &&
+    {current && selected && workspace && workspace.allowed_reviews.length > 0 &&
       <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
         types={workspace.allowed_reviews} issues={workspace.open_issues} draft={reviewDraft} onDraft={setReviewDraft} onChanged={reload} />}
-    {selected && snapshot && workspace?.allowed_publication_scope &&
+    {current && selected && snapshot && workspace?.allowed_publication_scope &&
       <PublicationScopeForm key={`scope:${selected.id}:${snapshot.etag}`} api={api} version={selected}
         etag={snapshot.etag} shared={workspace.decision?.portfolio_kind !== "member"} onChanged={reload} />}
     {snapshot && selected?.id === workspace?.report?.current_version_id &&
       <ConfirmContent key={`confirm:${snapshot.etag}:${selected?.version}`} api={api} snapshot={snapshot} onChanged={reload} />}
-    {snapshot && <CaseChoices key={`choices:${snapshot.etag}`} api={api} snapshot={snapshot} onChanged={reload} />}
+    {current && <CaseChoices key={`choices:${current.etag}`} api={api} snapshot={current} onChanged={reload} />}
   </section>;
 }
 

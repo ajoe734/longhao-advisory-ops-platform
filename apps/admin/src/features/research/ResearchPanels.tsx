@@ -11,7 +11,8 @@ import {
 
 type Panel = { api: ResearchApi; snapshot: Snapshot; onChanged: (text: string) => void };
 const may = (workspace: Workspace, action: NonNullable<Workspace["allowed_actions"]>[number]) =>
-  workspace.allowed_actions?.includes(action) ?? false;
+  (!workspace.report || workspace.selected_version_id === workspace.report.current_version_id)
+  && (workspace.allowed_actions?.includes(action) ?? false);
 
 /** Object, state, owner, next step, deadline and data time, in the order of the design. */
 export function WorkSummary({ workspace, selected }: { workspace: Workspace; selected?: Revision }) {

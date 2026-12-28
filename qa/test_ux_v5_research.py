@@ -1219,9 +1219,34 @@ def test_repair_rechecks_decision(desk, action, block):
         assert outcome["delivery"]["waiting_count"] == 1
         if action != "conflict":
             return
-        decide("retain_original")
+        from qa.test_ux_v4_decision import action as resolve
+
+        # The command also drives the relay, so this time one publication is expected.
+        kept = resolve(client, read(client, accepted["decision_case_id"], SUPERVISOR), "retain_original",
+                       actor=SUPERVISOR, reason="已核對原決策")
+        assert kept.status_code == 200, kept.text
         for _ in range(3):
             world.tick()
     assert desk.count() == (1, 1, 1)
     assert desk.outcome(version)["delivery"]["items"][0]["delivered"] == 1
     assert desk.get(f"/member/reports/{version['id']}/access", "member-a")
+
+
+def test_history_cannot_return_current_version(desk):
+    path, version = desk.ready(decision_handoff(desk.client))
+    current = workspace(desk.client, path)
+    old = workspace(desk.client, path, version_id=current.json()["versions"][-1]["id"])
+    issue = {"category": "source", "description": "來源缺漏請補正", "responsible_role": "research_ops"}
+
+    def submit(view):
+        return desk.client.post(f"{path}/return-to-source", headers={
+            **auth("analyst"), "If-Match": view.headers["etag"], "Idempotency-Key": f"history-{uuid4()}",
+        }, json={"issues": [issue]})
+
+    assert submit(old).status_code == 412
+    assert old.json()["allowed_actions"] == [] and not old.json()["allowed_upload"]
+    assert old.json()["signing"] is None
+    assert not workspace(desk.client, path).json()["open_issues"]
+    result = submit(workspace(desk.client, path))
+    assert result.status_code == 201 and result.json()["open_issues"][0]["version_number"] == 2
+    assert desk.sign(version).status_code == 409

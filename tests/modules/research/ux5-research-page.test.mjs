@@ -322,3 +322,20 @@ test("UC-06-D historical version cannot confirm takeover for current report", as
   await click(button("確認目前版本"));
   assert.deepEqual(server.posts.map(p => p.body), [{ report_version_id: "v2", note: "核對現行版本" }]);
 });
+
+test("UC-06-C historical preview cannot change the current case, even with stale permissions", async t => {
+  const server = await mount(t, workspace({
+    report: { id: "report", current_version_id: "v2" }, versions: [version(2), version(1)],
+    allowed_actions: ["return_to_source", "not_adopt", "respond_issues"], open_issues: [issue("來源")],
+  }));
+  assert.match(page(), /目前檢視歷史版本/);
+  assert.ok(!button("要求補充") && !button("不採用並結束研究"));
+  assert.equal(document.querySelectorAll(".research-issues textarea").length, 0);
+  assert.deepEqual(server.posts, []);
+  server.value = { ...server.value, selected_version_id: "v2" };
+  await type(document.querySelector("select"), "v2");
+  assert.ok(button("不採用並結束研究"));
+  await type(labelled("須補充或修正的內容"), "第二版的來源缺漏請補正");
+  await click(button("要求補充"));
+  assert.deepEqual(server.posts.map(p => p.url), ["/review-cases/case/return-to-source"]);
+});
