@@ -847,3 +847,51 @@ git diff --check 6cedab03 HEAD
 | UC-07-D uc07_d_n01_and_e01 | 明列批次及排除 → 冪等重播 → 一成功一失敗 | 2/0/0 → 2/1/1，排除項未送 |
 
 其餘退修逐項對照：3222d4a8 #4 analyst_adjudicates_existing_report 與 analyst adjudicates 驗原問題退回、跨職務拒絕及確認後可簽。#5 bounded batch 驗 20、21、199 個其他候選及替換排除。64db9d1c #6 historical version cannot 驗歷史頁不能接手新版。0b5bb49c #4 history_cannot_return_current_version 與 historical preview 驗歷史頁無命令、舊 ETag 退回或結案均 412，現行退回後不可送簽。
+
+反向補查（`311e992abb3c448c1600add8fb415423151fdaba`）：manual_evidence_before_query 的 lost_failure_first 及 worker_failure_first 分別在回應遺失、worker 轉人工後，讓失敗回呼先於人工成功查詢。兩次查詢仍 unknown，正確成功回呼仍隔離，單筆和批次重送均 409，均為 1/0/0。此組 7 過。
+
+### 候選增量差異與未驗原件
+
+沿用文首逐步差異、例外和畫面狀態表，以下為本次重跑後的判定。「已符合」限合成環境及元件行為。產品程式與原候選相同。
+
+| 範圍 | 判定 | 本輪覆核 |
+| --- | --- | --- |
+| UC-06-A | 已符合 | DEV-6 直接採用、必要覆核、原稿簽發及 G1 退回來源 |
+| UC-06-B | 已符合 | G2 下載稽核、G3 關鍵差異、G4 私密資料阻擋、舊基底與版本保存 |
+| UC-06-C | 已符合 | G5–G8 退補、未解問題延續、再覆核、拒絕該版及整案不採用終態 |
+| UC-06-D | 已符合 | G9–G11 重大變更、衝突、改派與確認接手。People 測試時鐘原需修改，已修正 |
+| UC-07-A | 已符合 | 本人確認、確切版本、簽章與發布各一次、可讀及權限隔離 |
+| UC-07-B | 已符合 | 上表雙向矛盾、未知、原筆查詢及安全重試 |
+| UC-07-C | 已符合 | 儲存或決策阻塞、恢復不重簽、改版不補發舊包 |
+| UC-07-D | 已符合 | 具名批次、排除理由、重播、未送項及部分失敗 |
+| S06.1 | 行為已符合，缺 Windows 原件 | 原稿、來源不足、第二覆核、版本更新、資格／衝突 |
+| S06.2 | 行為已符合，缺 Windows 原件 | 解析失敗、舊基底、無實質差異、私密範圍不符 |
+| S07.1 | 行為已符合，缺 Windows 原件 | 準備、驗證失敗、版本變更、資格／覆核不足 |
+| S07.2 | 行為已符合，缺 Windows 原件 | 成功、未知、失敗／取消、發布阻塞與恢復 |
+
+### 本輪命令及實測
+
+Python 3.12 使用前節定義的 run_research_tests，逐路徑分程序執行，PG 測試使用既有 pgserver 0.1.4 的 PostgreSQL 16.2 隔離 fixture、正式 migrations 及各模組 proposals。Node 22.23.5 使用 JSDOM，無瀏覽器伺服器。八組最後結果共 613 過，皆 exit 0，無失敗、錯誤或略過，僅 TestClient 棄用警告。
+
+| run_research_tests 參數 | 執行版 | 過／敗／略過 |
+| --- | --- | --- |
+| tests/modules/people | ec0d76f0 | 170/0/0 |
+| qa/test_ux_v5_people.py | ec0d76f0 | 10/0/0 |
+| qa/test_ux_v4_people.py | ec0d76f0 | 12/0/0 |
+| qa/test_ux_v5_research.py | 311e992a | 61/0/0 |
+| qa/test_ux_v4_research.py | ec0d76f0 | 5/0/0 |
+| tests/modules/research | ec0d76f0 | 59/0/0 |
+| tests/modules/report_signature | ec0d76f0 | 138/0/0 |
+| tests/modules/agora_review | ec0d76f0 | 158/0/0 |
+
+研究 v5 QA 原 ec0d76f0 為 56 過，`8bff50e39f59817a1672c925c8557740d55238e2` 59 過，最終 61 過，不重複加總。ec0d76f0 後僅研究 v5 QA 和本文變更。下列第一行 ec0d76f0 實跑 388/0/0，第二行 311e992a 僅語法檢查，均 exit 0。
+
+```bash
+node --test --test-concurrency=2 tests/modules/{research,report_signature,decision}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs
+node --check apps/admin/tests/research-layout.test.mjs
+```
+
+合併前唯一同步等待項為 UX5-ATTRIBUTION-DEV-17 的 PR #692，未改 CRM。以上為本地提交，未鎖交審 SHA。同步後須核對 PR #681 head 與快速檢查，再由 Codex 一輪列齊發現，核准後同版完整檢查。正式簽署方式、真實供應商、第二覆核適用條件仍 TBD，合成核驗不代表法遵核定。
+
+- `operational_acceptance_sha` 缺。須在本卡合併後以 merge SHA 重跑受影響的營運驗收。
+- `ux_v5_acceptance_report` 缺。上述四屏各缺合併版 Windows 繁中 1440×900 與 1280×800 原件。本 VM 未啟動瀏覽器或產品服務，待合併後在 PR 逐項附 SHA 和驗收結果再登錄。
