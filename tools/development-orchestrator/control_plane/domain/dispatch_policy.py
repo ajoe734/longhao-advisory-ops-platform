@@ -807,6 +807,47 @@ def resolve_dispatch_target(
     return None
 
 
+def claims_write_scopes(task: Any) -> bool:
+    """Whether the card a delivery brings says what may be written."""
+    return isinstance(task, Mapping) and bool(task.get("write_scopes") or task.get("write_scope_version"))
+
+
+def in_control_mode(metadata: Any, role: Any = None) -> bool:
+    """A chair, planning or coordination run.
+
+    It looks after the board and writes nothing, as long as it was given no
+    card's scopes. With those it holds them like any other run, whatever its mode.
+    """
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    return (
+        role == "chair"
+        or metadata.get("control_role") == "chair"
+        or str(metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
+    )
+
+
+def misnamed_card(
+    task_id: Any, task: Any, handoff: Any = None, bound_task_id: Any = None, *, required: bool = False,
+) -> str | None:
+    """Why a delivery does not say whose card it carries, or None.
+
+    The checks, the lease and the workspace all go by the card a delivery names.
+    One that brings a card, or scopes, under no name or under another one would
+    get past them, so whatever it brings has to agree with that name.
+    ``required`` is for a delivery that is about a card even if it brings none.
+    """
+    if task and not isinstance(task, Mapping):
+        return "its card is not a record"
+    brought = [
+        source.get(key) for source, key in ((task, "id"), (handoff, "task_id")) if isinstance(source, Mapping)
+    ] + [bound_task_id]
+    names = [name for name in brought if name not in (None, "")]
+    if not isinstance(task_id, str) or not task_id.strip():
+        return "it names no card" if required or task or names else None
+    others = [name for name in names if name != task_id]
+    return f"it names {task_id} and brings {others[0]!r}" if others else None
+
+
 def ready_dispatch_signature(
     task: TaskRecord | Mapping[str, Any],
     reason: DispatchReason | str,
@@ -817,11 +858,19 @@ def ready_dispatch_signature(
         "candidate_sha": record.raw.get("candidate_sha"),
         "dependency_signature": dependency_signature(record, tasks_by_id),
         "last_update": record.last_update,
+        "mutates_canonical": record.raw.get("mutates_canonical") is not False,
         "owner": record.owner or None,
         "reason": str(reason.value if isinstance(reason, DispatchReason) else reason),
         "reviewer": record.reviewer or None,
         "status": record.status,
+        "task_class": record.raw.get("task_class"),
         "task_id": record.id,
+        "write_scope_version": record.raw.get("write_scope_version"),
+        "write_scopes": (
+            list(record.raw["write_scopes"])
+            if isinstance(record.raw.get("write_scopes"), list)
+            else record.raw.get("write_scopes")
+        ),
     }
     if record.raw.get("candidate_generation") is not None:
         payload["candidate_generation"] = record.raw.get("candidate_generation")
@@ -853,6 +902,7 @@ def material_task_fingerprint(
     payload = {
         "acceptance_evidence": evidence if isinstance(evidence, Mapping) else None,
         "required_acceptance": raw.get("required_acceptance"),
+        "write_scope_version": raw.get("write_scope_version"),
         "write_scopes": raw.get("write_scopes"),
         "dispatch_hold_reason": raw.get("dispatch_hold_reason"),
         "non_dispatchable": raw.get("non_dispatchable"),
@@ -905,6 +955,7 @@ def build_dispatch_event(
         "candidate_generation",
         "task_spec_ref",
         "write_scopes",
+        "write_scope_version",
         "required_acceptance",
         "eligible_agents",
         "auto_created_by",
@@ -916,7 +967,11 @@ def build_dispatch_event(
         "acceptance_review_request",
     ):
         if key in record.raw:
-            task_payload[key] = record.raw.get(key)
+            value = record.raw.get(key)
+            if key == "write_scopes" and isinstance(value, list):
+                task_payload[key] = list(value)
+            else:
+                task_payload[key] = value
     event = {
         "key": f"dispatcher:{decision.target_agent}:{record.id}:{decision.reason.value}:{signature}",
         "task_id": record.id,
