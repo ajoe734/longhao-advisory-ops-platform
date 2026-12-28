@@ -985,3 +985,38 @@ def test_contract_gap_filled_by_renewal_survives_worker_restart(pg):
     for event in (effective, renewal, terminated):
         assert start(pg).consumer.consume(event).status == "duplicate"
     assert start(pg).repository.snapshot() == state
+
+
+def test_host_verifies_unseen_termination_only_for_its_tenant(pg):
+    from modules.ownership_pool.plugin import M11Host
+    from test_ux5_postgres_composition import HostPorts, bare_runtime
+
+    ports = HostPorts()
+    runtime = bare_runtime(ports)
+    host = M11Host((open_repository(pg, protection=ports),), ports, ports)
+    event = contract_terminated_envelope(new_customer(pg), str(uuid4()), terminated_at=NOW, sequence_no=1)
+    checked = []
+
+    def verify(row):
+        checked.append(row)
+        return row == event
+
+    source = SimpleNamespace(is_fake=False, tenant_id=TENANT, verify_termination=verify)
+    with pytest.raises(RuntimeError, match="tenant mismatch"):
+        host.consumer_for(runtime, OTHER_TENANT, source)
+    with pytest.raises(RuntimeError, match="trusted adapters"):
+        host.consumer_for(runtime, TENANT, SimpleNamespace(is_fake=True, verify_termination=verify))
+    consumer = host.consumer_for(runtime, TENANT, source)
+    with pytest.raises(ValidationError):
+        consumer.consume(dict(event, tenant_id=OTHER_TENANT))
+    assert not checked
+    with pytest.raises(NotFoundError):
+        consumer.consume(dict(event, event_id=str(uuid4())))
+    assert not consumer.repository.snapshot().inbox
+    assert consumer.consume(event).result_code == "termination_before_effect"
+    restarted = M11Host((open_repository(pg, protection=ports),), ports, ports)
+    assert restarted.consumer_for(runtime, TENANT, source).consume(event).status == "duplicate"
+    assert len(checked) == 2
+    state = consumer.repository.snapshot()
+    assert not state.contracts and not state.current_assignment
+    assert len(state.inbox) == 1

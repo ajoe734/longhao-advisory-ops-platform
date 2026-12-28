@@ -164,7 +164,7 @@ class M11EventConsumer:
             return "renewal_instruction_observed"
         if event_type == "contract.terminated":
             if not previous:
-                if self._verify_termination and self._verify_termination(envelope):
+                if self._verify_termination and self._verify_termination(envelope) is True:
                     return "termination_before_effect"
                 raise NotFoundError("contract referenced by event was not found")
             previous.terminated_at = self._time(payload["terminated_at"])
