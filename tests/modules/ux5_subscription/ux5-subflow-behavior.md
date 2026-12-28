@@ -2632,3 +2632,44 @@ PY
 `PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/modules/ownership_pool/test_consumer.py -k 'sequence_gap or terminated_event_for_unknown_contract'` 退出 1，1 敗、1 過、11 未選。序號 5 得 applied，預期 retry。部分訂閱令 `longhao_platform.event_ordering.is_sequence_gap` 放行。未知契約測試明確要求序號 1 拋 NotFoundError。其 fixture 與合法生效前終止都可在沒有服務期間時送來相同結構的事件。`api/build_contracts.py` 的終止 payload 沒有生效歷史欄位。不可只依序號 1 一律放行。
 
 請 Supervisor 協調 M11 owner 及事件 steward 確認如何辨識合法生效前終止，保留未知契約負向測試。若變更 payload，須同步核對所有訂閱端的欄位驗證與歷史重放。M11 consumer、測試及模組文件目前不在本卡寫入範圍。此輪只補證據，沒有修改契約或 migration。§11.51 兩項合併版驗收均仍缺。
+
+### 11.53 UC-04-B S04.2 結案後不得再次決定
+
+原版 #688 `225e276f8ffb71d8266121b65b810f46dd9f47a8`，修正版 `671d2627bc89a764b9657faa8471b0d264305cf7`，共同基底 `9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6`。設計同 §11.51。以下為本輪作者發現與修正，保留 §11.51 的退修與 §11.52 的未解項。
+
+`AcceptanceWorkbench.canDecide` 已限制申辦狀態。直接呼叫 `POST /applications/{application_id}/company-acceptance` 時，原 `ContractsEntitlementsService.decide_company_acceptance` 只在承接分支查既有契約。M01 `withdraw_application` 不發申辦事件，原合成投影也可能保留撤回前的版本。沿用正式 HTTP、M01 與 M02 命令、記憶體交易、合成身分與假供應商。沒有呼叫外部網站或實際收付款。
+
+|觸發|原版加本輪測試|修正版|
+|---|---|---|
+|已承接或已拒絕，再拒絕或退回條款補正|四例均收到 200，可覆寫申辦結論|在 M02 的 mutate 內對三種決定共用既有契約與終態檢查，均 409。原鍵拒絕重放仍回原決定|
+|已拒絕再承接、已承接再承接|前者因方案不可用回 409，後者已擋|前者明確回 application_terminal，後者保留 contract_already_exists|
+|已簽署再撤回，重讀決策抽屜並嘗試三種決定|三例讀到 customer_signed，停在讀取斷言，未推定舊版 POST 結果|M02 plugin 對已投影申辦透過 FakeApplicationSource.get 和 synthetic_projections.current_application_snapshot 重讀同租戶 M01 版本與狀態，抽屜讀到 withdrawn，三種命令均 409|
+|已收款並拒絕，M01 尚未收到決定，改用新鍵承接|M02-004 未拋 ConflictError，退出 1|交易內查同租戶同申辦的拒絕紀錄，保留原退款工作，不建契約，不增加決定或 outbox|
+
+Python 3.12.3、pytest 9.2.0。重現原版時在原碼上只加兩個測試檔的差異。首次試探的 customer_data 未指定欄位得到 422，已換成有效的 contract_terms，僅以下正式案例列入結果。
+
+```bash
+export PYTHONPATH=apps/api/src:.
+f=tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+python3 -m pytest -q tests/modules/contracts_entitlements/test_uat.py -k m02_004 --tb=short
+python3 -m pytest -q "$f" -k closed_application_cannot --tb=short
+```
+
+原版分別 1 敗 33 未選、8 敗 1 過 94 未選，均退出 1。修正版分別 1 過 33 未選、9 過 94 未選，均退出 0。檢查決定、契約、權益、工作及 outbox 未變。重放仍須通過既有權限與版本檢查。
+
+修正版回歸均退出 0。M02 84 過、subscriptions 2 過、UX4 5 過。其餘 UC-04 與 QA 分批 30、25、30、30 過，合計 115，連同上列九例共 124。M02-004 已含於 84。TestClient 的 httpx 棄用警告仍在。Node 22.23.5 的 DOM 測試 144 過、0 略過。契約驗證涵蓋 322 操作、635 schema、77 事件、587 正向與 602 負向，未改 API、事件或 migration。
+
+```bash
+export PYTHONPATH=apps/api/src:.
+python3 -m pytest -q tests/modules/contracts_entitlements
+python3 -m pytest -q tests/modules/subscriptions
+python3 -m pytest -q qa/test_ux_v4_subscriptions.py --tb=short
+64675
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+python3 scripts/validate_contracts.py
+git diff --check 225e276f 671d2627
+```
+
+§11.51 的 operational_acceptance_sha 和 ux_v5_acceptance_report 均缺。尚未驗跨模組並發撤回、正式持久化與 PG16 重啟、Windows 及 1440×900 繁中訂閱畫面。§11.52 的 M11 兩項仍須協調 owner 與事件 steward，未修改該模組。G14 的原 500 沖回、DEV-16 與 LEDGER 事件接合、主動通知仍待驗或未接合。
+
+原版 [run 52211992213](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52211992213) 已結束，4 過 2 敗。job 161457813620 在 analytics G6/G9 的 source-case 收到 422，M10 訂閱清單不符，M11 缺序兩例失敗，qa/test_ux_v5_opportunity.py 自動續約一例及不續約四例失敗。job 161457814103 的 PG16 M11 重啟案例同樣預期 retry 卻收到 applied，45 過 1 敗。其餘工作為 UX5 UAT、退款兩個瀏覽器及診斷一個瀏覽器，均不替代訂閱畫面驗收。此 run 不涵蓋 671d2627。原版以 gh run view 52211992213 --json jobs,headSha,status,conclusion 及 gh api repos/ajoe734/longhao-advisory-ops-platform/actions/jobs/{job_id}/logs 核讀。
