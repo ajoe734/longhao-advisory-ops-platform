@@ -32,7 +32,7 @@ class Receipt(unittest.TestCase):
     def test_population(self):
         ids = list("abcdef")
         records = [dict(id=i, denominator="1", sources=[
-            dict(module="M10", resource=r, id=i+r, version="S01@1.1")
+            dict(module="M10", resource=r, id=i, version="S01@1.1" if r=="source_generation" else "offer-2026.11")
             for r in ("source_assignment", "source_generation")]) for i in ids]
         k.population(records, ids)
         for corrupt in [records[:-1], records[:-1]+records[:1], records+records[:1]]:
