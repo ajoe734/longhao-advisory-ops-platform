@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import re
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from common import (
     ROOT,
     agent_config_for,
     build_task_brief,
+    config_path,
     display_name_for,
     load_config,
     load_status,
@@ -33,7 +35,10 @@ from common import (
 )
 from branch_routing import route_task
 from control_plane.infra.queue_repo import enqueue_event
-from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state, save_watcher_state
+from control_plane.infra.task_board_repo import task_board_transaction
+
+CLOSED_TASK_STATUSES = frozenset({"done", "superseded"})
 
 
 def parse_args() -> argparse.Namespace:
@@ -60,12 +65,62 @@ def enqueue_runtime_events_enabled(config: dict[str, Any]) -> bool:
     return bool(config.get("events", {}).get("enqueue_runtime_events", False))
 
 
+def _enrich_task_snapshot(raw_task: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
+    if "write_scopes" in raw_task:
+        raw_scopes = raw_task.get("write_scopes")
+        snap["write_scopes"] = list(raw_scopes) if isinstance(raw_scopes, list) else raw_scopes
+    raw_version = raw_task.get("write_scope_version")
+    snap["write_scope_version"] = 0 if raw_version is None else raw_version
+    return snap
+
+
+def _parse_write_scope_version(task: dict[str, Any]) -> int | None:
+    raw = task.get("write_scope_version")
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw
+
+
+def _write_scope_drifted(snapshot_task_data: Any, live_task: dict[str, Any] | None) -> bool:
+    if live_task is None:
+        return False
+    if not isinstance(snapshot_task_data, dict):
+        return bool(live_task.get("write_scopes")) or (
+            live_task.get("write_scope_version") not in (None, 0)
+        )
+    if snapshot_task_data.get("write_scopes") != live_task.get("write_scopes"):
+        return True
+    snap_ver = _parse_write_scope_version(snapshot_task_data)
+    live_ver = _parse_write_scope_version(live_task)
+    if snap_ver is None or live_ver is None or snap_ver != live_ver:
+        return True
+    return False
+
+
+def _is_legacy_watch_reason(reason: Any) -> bool:
+    text = str(reason or "")
+    return text.startswith("status:") or text in {"handoff_pending", "assignee_changed", "reviewer_changed"}
+
+
+def _attach_scope_snapshot(task_payload: dict[str, Any], task_snap: Any) -> dict[str, Any]:
+    if not isinstance(task_snap, dict):
+        return task_payload
+    if "write_scopes" in task_snap:
+        raw_scopes = task_snap.get("write_scopes")
+        task_payload["write_scopes"] = list(raw_scopes) if isinstance(raw_scopes, list) else raw_scopes
+    if "write_scope_version" in task_snap:
+        task_payload["write_scope_version"] = task_snap.get("write_scope_version")
+    return task_payload
+
+
 def build_snapshot(config: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
     schema = config["schema"]
     tasks_path = schema["tasks_path"]
     handoffs_path = schema["handoffs_path"]
     tasks = {
-        task.get(schema["task_id_field"]): snapshot_task(task, schema)
+        task.get(schema["task_id_field"]): _enrich_task_snapshot(task, snapshot_task(task, schema))
         for task in status.get(tasks_path, [])
         if task.get(schema["task_id_field"])
     }
@@ -150,18 +205,24 @@ def compute_replay_events(current: dict[str, Any], config: dict[str, Any]) -> li
             events.append(event)
 
     if config.get("events", {}).get("watch_handoffs", True):
+        current_tasks = current.get("tasks", {})
         for handoff in current.get("pending_handoffs", []):
+            handoff_task_id = handoff.get("task_id")
+            handoff_task_payload = _attach_scope_snapshot(
+                {
+                    "id": handoff_task_id,
+                    "artifacts": [],
+                    "next": handoff.get("message"),
+                },
+                current_tasks.get(handoff_task_id),
+            )
             events.append(
                 {
                     "key": f"handoff:{handoff_key(handoff)}",
-                    "task_id": handoff.get("task_id"),
+                    "task_id": handoff_task_id,
                     "target_agent": handoff.get("to"),
                     "reason": "handoff_pending",
-                    "task": {
-                        "id": handoff.get("task_id"),
-                        "artifacts": [],
-                        "next": handoff.get("message"),
-                    },
+                    "task": handoff_task_payload,
                     "handoff": handoff,
                 }
             )
@@ -179,7 +240,16 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
         if not old_task:
             continue
 
-        if config.get("events", {}).get("watch_assignee_changes", True) and task.get("owner") != old_task.get("owner") and task.get("owner"):
+        new_status = str(task.get("status") or "")
+        old_status = str(old_task.get("status") or "")
+        task_closed = new_status.strip().lower() in CLOSED_TASK_STATUSES
+
+        if (
+            not task_closed
+            and config.get("events", {}).get("watch_assignee_changes", True)
+            and task.get("owner") != old_task.get("owner")
+            and task.get("owner")
+        ):
             events.append(
                 {
                     "key": f"{task_id}:owner:{task.get('owner')}:{task.get('status')}",
@@ -190,7 +260,12 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
                 }
             )
 
-        if config.get("events", {}).get("watch_reviewer_changes", False) and task.get("reviewer") != old_task.get("reviewer") and task.get("reviewer"):
+        if (
+            not task_closed
+            and config.get("events", {}).get("watch_reviewer_changes", False)
+            and task.get("reviewer") != old_task.get("reviewer")
+            and task.get("reviewer")
+        ):
             events.append(
                 {
                     "key": f"{task_id}:reviewer:{task.get('reviewer')}:{task.get('status')}",
@@ -201,8 +276,6 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
                 }
             )
 
-        new_status = str(task.get("status") or "")
-        old_status = str(old_task.get("status") or "")
         if new_status == old_status:
             continue
 
@@ -216,17 +289,22 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
             key = handoff_key(handoff)
             if key in previous_pending:
                 continue
+            handoff_task_id = handoff.get("task_id")
+            handoff_task_payload = _attach_scope_snapshot(
+                {
+                    "id": handoff_task_id,
+                    "artifacts": [],
+                    "next": handoff.get("message"),
+                },
+                current_tasks.get(handoff_task_id),
+            )
             events.append(
                 {
                     "key": f"handoff:{key}",
-                    "task_id": handoff.get("task_id"),
+                    "task_id": handoff_task_id,
                     "target_agent": handoff.get("to"),
                     "reason": "handoff_pending",
-                    "task": {
-                        "id": handoff.get("task_id"),
-                        "artifacts": [],
-                        "next": handoff.get("message"),
-                    },
+                    "task": handoff_task_payload,
                     "handoff": handoff,
                 }
             )
@@ -484,41 +562,96 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         return False
 
     agent = agent_config_for(config, target_agent)
-    status = load_status(config)
-    task_payload = event.get("task", {}) if isinstance(event.get("task"), dict) else {}
-    message = render_wakeup_message(config, event, target_agent, status=status)
-    context_files = []
-    for path in selected_shared_files(
-        config,
-        mode=event_mode_bucket(event),
-        task=task_payload,
-        status=status,
-    ):
-        label = relpath(path)
-        if label.startswith(".orchestrator/generated/task-briefs/"):
-            continue
-        context_files.append(label)
-    raw_target_files = event.get("target_files") if "target_files" in event else task_payload.get("artifacts")
-    target_files, _skipped_external_targets = repo_scoped_target_files(raw_target_files or [])
-    queue_payload = {
-        "event_id": new_runtime_id("evt"),
-        "created_at": utc_now(),
-        "event_key": event.get("key"),
-        "task_id": event.get("task_id"),
-        "target_agent": agent["id"],
-        "target_display_name": display_name_for(config, agent["id"]),
-        "provider": agent.get("provider", agent["id"]),
-        "reason": event.get("reason"),
-        "message": message,
-        "context_files": context_files,
-        "target_files": target_files,
-        "metadata": {
-            "handoff": event.get("handoff"),
-            "task": task_payload,
-            "mode": event_mode_bucket(event),
-        },
-    }
-    enqueue_event(config, queue_payload)
+    task_id = str(event.get("task_id") or "").strip()
+    has_status_file = isinstance(config.get("paths"), dict) and bool(config["paths"].get("status_file"))
+    lock_ctx = nullcontext()
+    if task_id and has_status_file:
+        status_path = config_path(config, "status_file")
+        if status_path.exists() or status_path.parent.exists():
+            lock_ctx = task_board_transaction(status_path)
+
+    with lock_ctx:
+        status = load_status(config)
+        schema = config.get("schema") if isinstance(config.get("schema"), dict) else {}
+        tasks_path = str(schema.get("tasks_path") or "tasks")
+        task_id_field = str(schema.get("task_id_field") or "id")
+        board_tasks = status.get(tasks_path, []) if isinstance(status, dict) else []
+        if task_id and isinstance(board_tasks, list):
+            live_task = next(
+                (
+                    t
+                    for t in board_tasks
+                    if isinstance(t, dict) and str(t.get(task_id_field) or "").strip() == task_id
+                ),
+                None,
+            )
+            if live_task is not None and str(live_task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped stale wake-up for {task_id}: task is closed ({live_task.get('status')}).",
+                    },
+                )
+                return False
+            if live_task is not None and _write_scope_drifted(event.get("task"), live_task):
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped stale wake-up for {task_id}: write_scopes changed before enqueue ({event.get('reason')}).",
+                    },
+                )
+                return False
+            if live_task is None and board_tasks and _is_legacy_watch_reason(event.get("reason")):
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped stale wake-up for {task_id}: task no longer exists on board ({event.get('reason')}).",
+                    },
+                )
+                return False
+
+        task_payload = dict(event.get("task", {})) if isinstance(event.get("task"), dict) else {}
+        if isinstance(task_payload.get("write_scopes"), list):
+            task_payload["write_scopes"] = list(task_payload["write_scopes"])
+        message = render_wakeup_message(config, event, target_agent, status=status)
+        context_files = []
+        for path in selected_shared_files(
+            config,
+            mode=event_mode_bucket(event),
+            task=task_payload,
+            status=status,
+        ):
+            label = relpath(path)
+            if label.startswith(".orchestrator/generated/task-briefs/"):
+                continue
+            context_files.append(label)
+        raw_target_files = event.get("target_files") if "target_files" in event else task_payload.get("artifacts")
+        target_files, _skipped_external_targets = repo_scoped_target_files(raw_target_files or [])
+        queue_payload = {
+            "event_id": new_runtime_id("evt"),
+            "created_at": utc_now(),
+            "event_key": event.get("key"),
+            "task_id": event.get("task_id"),
+            "target_agent": agent["id"],
+            "target_display_name": display_name_for(config, agent["id"]),
+            "provider": agent.get("provider", agent["id"]),
+            "reason": event.get("reason"),
+            "message": message,
+            "context_files": context_files,
+            "target_files": target_files,
+            "metadata": {
+                "handoff": event.get("handoff"),
+                "task": task_payload,
+                "mode": event_mode_bucket(event),
+            },
+        }
+        enqueue_event(config, queue_payload)
     write_activity_log(
         config,
         {
@@ -553,7 +686,12 @@ def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> boo
         state.setdefault("watcher", {})["task_snapshots"] = snapshot["tasks"]
         state.pop("tasks", None)
         state["pending_handoff_keys"] = snapshot["pending_handoff_keys"]
-        save_runtime_state(config, state)
+        save_watcher_state(
+            config,
+            state,
+            max_seen_events=int(config.get("watcher", {}).get("max_seen_events", 2000)),
+            save_fn=save_runtime_state,
+        )
         return False
 
     events = compute_events(state, snapshot, config)
@@ -583,8 +721,14 @@ def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> boo
     state.setdefault("watcher", {})["task_snapshots"] = snapshot["tasks"]
     state.pop("tasks", None)
     state["pending_handoff_keys"] = snapshot["pending_handoff_keys"]
-    trim_seen_events(state, int(config.get("watcher", {}).get("max_seen_events", 2000)))
-    save_runtime_state(config, state)
+    max_seen_events = int(config.get("watcher", {}).get("max_seen_events", 2000))
+    trim_seen_events(state, max_seen_events)
+    save_watcher_state(
+        config,
+        state,
+        max_seen_events=max_seen_events,
+        save_fn=save_runtime_state,
+    )
     return changed
 
 

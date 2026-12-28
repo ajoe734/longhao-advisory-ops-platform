@@ -822,6 +822,12 @@ def ready_dispatch_signature(
         "reviewer": record.reviewer or None,
         "status": record.status,
         "task_id": record.id,
+        "write_scope_version": record.raw.get("write_scope_version"),
+        "write_scopes": (
+            list(record.raw["write_scopes"])
+            if isinstance(record.raw.get("write_scopes"), list)
+            else record.raw.get("write_scopes")
+        ),
     }
     if record.raw.get("candidate_generation") is not None:
         payload["candidate_generation"] = record.raw.get("candidate_generation")
@@ -853,6 +859,7 @@ def material_task_fingerprint(
     payload = {
         "acceptance_evidence": evidence if isinstance(evidence, Mapping) else None,
         "required_acceptance": raw.get("required_acceptance"),
+        "write_scope_version": raw.get("write_scope_version"),
         "write_scopes": raw.get("write_scopes"),
         "dispatch_hold_reason": raw.get("dispatch_hold_reason"),
         "non_dispatchable": raw.get("non_dispatchable"),
@@ -905,6 +912,7 @@ def build_dispatch_event(
         "candidate_generation",
         "task_spec_ref",
         "write_scopes",
+        "write_scope_version",
         "required_acceptance",
         "eligible_agents",
         "auto_created_by",
@@ -916,7 +924,11 @@ def build_dispatch_event(
         "acceptance_review_request",
     ):
         if key in record.raw:
-            task_payload[key] = record.raw.get(key)
+            value = record.raw.get(key)
+            if key == "write_scopes" and isinstance(value, list):
+                task_payload[key] = list(value)
+            else:
+                task_payload[key] = value
     event = {
         "key": f"dispatcher:{decision.target_agent}:{record.id}:{decision.reason.value}:{signature}",
         "task_id": record.id,

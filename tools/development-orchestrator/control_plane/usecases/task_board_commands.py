@@ -15,6 +15,21 @@ from typing import Any, Callable, Iterator, Mapping
 from control_plane.infra.task_board_repo import task_board_transaction
 from control_plane.domain.dispatch_policy import current_approval_id
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
+from control_plane.usecases.write_scope_transfer import (
+    PENDING_AUDIT_SIDECAR_NAME,
+    TRANSFER_PAYLOAD_ENV,
+    TRANSFER_WRITE_SCOPE_COMMAND,
+    append_transfer_audit_log,
+    clear_pending_transfer_audit_sidecar,
+    execute_write_scope_transfer,
+    guard_task_board_post_mutation,
+    guard_task_board_pre_mutation,
+    locked_transfer_commit_guards,
+    reconcile_pending_transfer_audits,
+    transfer_committed_on_disk,
+    transfer_id_in_audit_log,
+    write_pending_transfer_audit_sidecar,
+)
 
 
 TaskBoardHandler = Callable[[dict[str, Any], list[str]], Any]
@@ -63,21 +78,164 @@ class TaskBoardCommandExecutor:
             return handler(self.runtime.load_state(), args)
 
         handler = self.runtime.mutation_commands.get(command)
-        if handler is None:
+        builtin_transfer = handler is None and command == TRANSFER_WRITE_SCOPE_COMMAND
+        if handler is None and not builtin_transfer:
             raise SystemExit(f"Unknown command: {command}")
 
         with task_board_transaction(self.runtime.status_file):
             state = self.runtime.load_state()
+            if (self.runtime.status_file.resolve().parent / PENDING_AUDIT_SIDECAR_NAME).exists():
+                reconcile_pending_transfer_audits(self.runtime.status_file, state)
             state_before = deepcopy(state)
             self._guard_worker_command(state, command, args)
-            result = handler(state, args)
+            guard_task_board_pre_mutation(
+                state,
+                command,
+                args,
+                status_file=self.runtime.status_file,
+            )
+            transfer_log_entry: dict[str, Any] | None = None
+            if builtin_transfer:
+                result, transfer_log_entry = execute_write_scope_transfer(
+                    state,
+                    args,
+                    status_file=self.runtime.status_file,
+                )
+            else:
+                handler_globals = getattr(handler, "__globals__", None)
+                orig_append_log = (
+                    handler_globals.get("append_log")
+                    if isinstance(handler_globals, dict) and callable(handler_globals.get("append_log"))
+                    else None
+                )
+                buffered_logs: list[Any] = []
+                if orig_append_log is not None:
+                    handler_globals["append_log"] = buffered_logs.append
+                try:
+                    result = handler(state, args)
+                    guard_task_board_post_mutation(state_before, state, command, args)
+                finally:
+                    if orig_append_log is not None:
+                        handler_globals["append_log"] = orig_append_log
+                for entry in buffered_logs:
+                    orig_append_log(entry)
             self._record_worker_outcome(state, command, args)
-            try:
-                self.runtime.sync_all(state)
-            except Exception:
-                self.runtime.save_state(state_before)
-                raise
+            if transfer_log_entry is not None:
+                self._commit_transfer(state_before, state, transfer_log_entry)
+            else:
+                try:
+                    self.runtime.sync_all(state)
+                except Exception:
+                    self.runtime.save_state(state_before)
+                    raise
         return result
+
+    def _commit_transfer(
+        self,
+        state_before: dict[str, Any],
+        state: dict[str, Any],
+        transfer_log_entry: dict[str, Any],
+    ) -> None:
+        source_id = str(transfer_log_entry.get("source_task_id") or "")
+        target_id = str(transfer_log_entry.get("target_task_id") or "")
+        transfer_id = str(transfer_log_entry.get("transfer_id") or "")
+        split_observations = transfer_log_entry.pop("_split_observations", None)
+        sync_globals = getattr(self.runtime.sync_all, "__globals__", None)
+        can_stage = (
+            isinstance(sync_globals, dict)
+            and sync_globals.get("save_state") is self.runtime.save_state
+        )
+        if not can_stage:
+            with locked_transfer_commit_guards(
+                self.runtime.status_file,
+                source_id,
+                target_id,
+                state_before,
+                state_after=state,
+                transfer_log_entry=transfer_log_entry,
+                split_observations=split_observations,
+            ):
+                write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
+                try:
+                    self.runtime.sync_all(state)
+                except Exception:
+                    try:
+                        self.runtime.save_state(state_before)
+                    except Exception:
+                        pass
+                    else:
+                        if transfer_committed_on_disk(self.runtime.status_file, transfer_id) is False:
+                            clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                    raise
+                try:
+                    append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
+                except Exception:
+                    if transfer_id and transfer_id_in_audit_log(self.runtime.status_file, transfer_id):
+                        clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                    else:
+                        try:
+                            self.runtime.save_state(state_before)
+                        except Exception:
+                            pass
+                        else:
+                            if transfer_committed_on_disk(self.runtime.status_file, transfer_id) is False:
+                                clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                    raise
+                clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+            return
+
+        staged_states: list[dict[str, Any]] = []
+        original_save = sync_globals["save_state"]
+
+        def staged_save(payload: dict[str, Any]) -> None:
+            staged_states.append(deepcopy(payload))
+
+        sync_globals["save_state"] = staged_save
+        try:
+            self.runtime.sync_all(state)
+        finally:
+            sync_globals["save_state"] = original_save
+
+        final_state = staged_states[-1] if staged_states else deepcopy(state)
+        with locked_transfer_commit_guards(
+            self.runtime.status_file,
+            source_id,
+            target_id,
+            state_before,
+            state_after=final_state,
+            transfer_log_entry=transfer_log_entry,
+            split_observations=split_observations,
+        ):
+            # Persist the recovery sidecar BEFORE replacing ai-status.json so an
+            # abrupt os._exit / crash between board commit and audit append can
+            # be reconciled idempotently on the next command.
+            write_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_log_entry)
+            try:
+                self.runtime.save_state(final_state)
+            except Exception:
+                # Only drop the recovery sidecar if we can prove the board did
+                # NOT commit on disk (a late OSError may fire after os.replace).
+                if transfer_committed_on_disk(self.runtime.status_file, transfer_id) is False:
+                    clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                raise
+            try:
+                append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
+            except Exception:
+                if transfer_id and transfer_id_in_audit_log(self.runtime.status_file, transfer_id):
+                    # Audit entry is already durable on disk (e.g. post-close OSError):
+                    # keep the committed board state consistent with the log.
+                    clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                else:
+                    try:
+                        self.runtime.save_state(state_before)
+                    except Exception:
+                        # Rollback failed; keep the recovery sidecar for reconciliation.
+                        pass
+                    else:
+                        if transfer_committed_on_disk(self.runtime.status_file, transfer_id) is False:
+                            clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                raise
+            clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
 
     @staticmethod
     def _guard_worker_command(state: dict[str, Any], command: str, args: list[str]) -> None:
@@ -169,13 +327,18 @@ class TaskBoardCommandExecutor:
 
 _MODULE_CACHE: dict[tuple[str, str], ModuleType] = {}
 _MODULE_CACHE_LOCK = threading.Lock()
+_ENVIRON_LOCK = threading.RLock()
 TASK_BOARD_SCRIPT = Path(__file__).resolve().parents[2] / "bin" / "ai_status.py"
 
 
 @contextmanager
-def _temporary_environ(values: Mapping[str, str]) -> Iterator[None]:
+def _temporary_environ(values: Mapping[str, str | None]) -> Iterator[None]:
     previous = {key: os.environ.get(key) for key in values}
-    os.environ.update(values)
+    for key, value in values.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
     try:
         yield
     finally:
@@ -201,7 +364,7 @@ def _load_task_board_module(status_root: Path, script: Path) -> ModuleType:
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
         try:
-            with _temporary_environ({"AI_STATUS_ROOT": str(status_root)}):
+            with _ENVIRON_LOCK, _temporary_environ({"AI_STATUS_ROOT": str(status_root)}):
                 spec.loader.exec_module(module)
         except Exception:
             sys.modules.pop(module_name, None)
@@ -229,18 +392,39 @@ def run_task_board_command(
     if not script.exists():
         return TaskBoardCommandResult(2, stderr=f"Status command module not found at {script}")
 
-    command_env = {str(key): str(value) for key, value in (environ or {}).items()}
+    command_env: dict[str, str | None] = {str(key): str(value) for key, value in (environ or {}).items()}
     for path_key, env_key in (
         ("state_file", "ORCH_STATE_FILE"),
         ("approval_queue", "ORCH_APPROVAL_QUEUE_FILE"),
+        ("event_queue", "ORCH_EVENT_QUEUE_FILE"),
     ):
-        if env_key in command_env:
-            continue
         raw_path = paths.get(path_key)
-        command_env[env_key] = str(Path(str(raw_path)).expanduser().resolve()) if raw_path else ""
+        configured_resolved: Path | None = None
+        if raw_path:
+            candidate = Path(str(raw_path)).expanduser()
+            configured_resolved = candidate.resolve() if candidate.is_absolute() else (status_root / candidate).resolve()
+        if env_key in command_env:
+            override_raw = str(command_env.get(env_key) or "").strip()
+            if override_raw and configured_resolved is not None:
+                override_candidate = Path(override_raw).expanduser()
+                override_resolved = (
+                    override_candidate.resolve()
+                    if override_candidate.is_absolute()
+                    else (status_root / override_candidate).resolve()
+                )
+                if override_resolved != configured_resolved:
+                    return TaskBoardCommandResult(
+                        1,
+                        stderr=(
+                            f"Conflicting {env_key} ({override_resolved}) does not match "
+                            f"configured paths.{path_key} ({configured_resolved})"
+                        ),
+                    )
+            continue
+        command_env[env_key] = str(configured_resolved) if configured_resolved is not None else None
     try:
         module = _load_task_board_module(status_root, script)
-        with _temporary_environ(command_env):
+        with _ENVIRON_LOCK, _temporary_environ(command_env):
             payload = module.execute_command(command, list(map(str, args)))
         return TaskBoardCommandResult(0, payload=payload)
     except SystemExit as exc:
@@ -249,3 +433,38 @@ def run_task_board_command(
         return TaskBoardCommandResult(code, stderr=message)
     except Exception as exc:
         return TaskBoardCommandResult(1, stderr=f"{type(exc).__name__}: {exc}")
+
+
+def transfer_write_scope(
+    config: dict[str, Any],
+    *,
+    source_task_id: str,
+    target_task_id: str,
+    scopes: list[str] | tuple[str, ...],
+    expected_source_version: str,
+    expected_target_version: str,
+    reason: str,
+    remaining_scopes: Mapping[str, list[str] | tuple[str, ...]] | None = None,
+    transfer_id: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> TaskBoardCommandResult:
+    """Invoke the atomic write_scope transfer strictly through run_task_board_command."""
+    import json
+
+    payload: dict[str, Any] = {
+        "scopes": list(scopes),
+        "expected_source_version": expected_source_version,
+        "expected_target_version": expected_target_version,
+    }
+    if remaining_scopes is not None:
+        payload["remaining_scopes"] = {k: list(v) for k, v in remaining_scopes.items()}
+    if transfer_id is not None:
+        payload["transfer_id"] = transfer_id
+    command_env = {str(key): str(value) for key, value in (environ or {}).items()}
+    command_env[TRANSFER_PAYLOAD_ENV] = json.dumps(payload, ensure_ascii=False)
+    return run_task_board_command(
+        config,
+        TRANSFER_WRITE_SCOPE_COMMAND,
+        [source_task_id, target_task_id, reason],
+        environ=command_env,
+    )
