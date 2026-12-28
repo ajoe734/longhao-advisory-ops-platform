@@ -410,13 +410,20 @@ def test_lost_outbox_lease_does_not_stop_or_repeat_the_other_events(pg, monkeypa
         ("leased", "rival", 0), ("leased", "rival", 0), ("published", None, 0),
     ]
 
-    # After the rival stops, a restarted publisher only handles its two events.
+    # Only the second event had reached the broker before the takeover.
+    assert [rows[key].last_error_code for key in batch] == [
+        "send_journal_preclaim_takeover", "publisher_unknown", None,
+    ]
     app.clock.advance(31)
     sent.clear()
+    queried, lookup = [], bus.lookup
     monkeypatch.setattr(bus, "publish", lambda envelope: sent.append(envelope["event_id"]) or publish(envelope))
+    monkeypatch.setattr(bus, "lookup", lambda event_id: queried.append(event_id) or lookup(event_id))
+    bus.lookup_mode = "confirmed_not_sent"  # Only the missing first event may be sent.
     restarted = OutboxPublisher(_repository(pg.dsn), bus, clock=app.clock)
-    assert restarted.run_once("restarted").processed == 2 and sorted(sent) == sorted(key[1] for key in batch[:2])
+    assert restarted.run_once("restarted").processed == 2
     assert restarted.run_once("restarted").processed == 0
+    assert sent == [batch[0][1]] and queried == [batch[0][1], batch[1][1]]
     assert set(bus.envelopes) == {event_id for _, event_id in batch}
 
 
@@ -459,7 +466,7 @@ def test_other_errors_still_stop_the_batch(m08, monkeypatch, error):
         register_bundle_for(m08, created.data["id"], report_id)
     M08EventConsumer(service).consume(signature_event(report_id, str(uuid4())))
 
-    def fail(*_):
+    def fail(*_, **__):
         raise error
 
     with monkeypatch.context() as patched:
@@ -471,7 +478,8 @@ def test_other_errors_still_stop_the_batch(m08, monkeypatch, error):
     assert PublicationWorker(service).run_once("worker").processed == 2
 
     bus = LocalEventBus()
-    monkeypatch.setattr(bus, "publish", fail)
+    outbox = OutboxPublisher(m08["repository"], bus, clock=m08["clock"])
+    monkeypatch.setattr(outbox, "_deliver", fail)
     with pytest.raises(type(error)) as caught:
-        OutboxPublisher(m08["repository"], bus, clock=m08["clock"]).run_once("worker")
+        outbox.run_once("worker")
     assert caught.value is error
