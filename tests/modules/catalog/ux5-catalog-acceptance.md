@@ -2,7 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
-本輪見 [§0.7 三項回歸與跨模組停售檢查](#sales-integrated)，保留 [#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
+本輪見 [#654 合併後退修與 S02.1 驗證](#post654)。保留 [§0.7 三項回歸與跨模組停售檢查](#sales-integrated)、[#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -1316,3 +1316,85 @@ PY
 - 本次 dispatch 由 `1a4c7d5c` 接續，除正常同步 dev 外，僅新增兩個服務的停售判斷、停售測試與本文件。共用投影、HTTP、畫面均沿用前輪內容。合成環境透過 `bind_catalog_matching`、`bind_catalog_subscriptions` 組裝。正式 host 需由可信來源提供 M05 的即時可售查詢，未綁目錄的來源沿用其原規則。外部供應商、跨程序一致性、正式新鮮度政策與公司授權仍待核對。
 - `operational_acceptance_sha` 待 Antigravity 獨審、同一候選必要 CI、合併及新合併 SHA 的營運複驗。此版 `ci.yml` 無獨立 `quick-checks` 工作，依 candidate lifecycle 在本機驗證後交審。完整 CI 結果以同一 SHA 實際工作紀錄為準。
 - `ux_v5_acceptance_report` 待同一合併 SHA 的 Windows 1440×900 繁中 S02.1、S02.2 原圖與 TAP。依[本檔 Windows 取證命令](#歷次退修與本輪驗收責任)保存來源、權限不足、未知查原筆、限制、恢復與排程畫面。VM 未啟動伺服器、瀏覽器或容器。既有 Edge S02.1 唯讀探測與 Linux 行為測試均無法涵蓋兩畫面正式驗收。
+
+<a id="post654"></a>
+
+## §0.7 S02.1 可訂閱版本與現行限制（2026-12-28）
+
+Antigravity 依驗收請求 `323652e43f2641169ba990cb7d035b4a` 退回 [#654](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/654)。
+原候選 `f3bff930de0a67f3ac773db142d4ff988e077f97` 與合併版 `313f3a1fdd0eb69b8635773cbe96caff33ff767c` 的目錄元件、測試與後端相同。
+本輪在 `codex/ux5-catalog` 正常合併 `dev`，`267cd9cbcd80dbb59db293ae7e7ae2cf771e0d05` 與基準 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` 的檔案樹相同。
+
+### 修正位置與驗證
+
+`apps/admin/src/screens/catalog.tsx` 讀取員工清單，`checkSync` 查原決定，收到確認後重讀。
+`CatalogWorkbench.tsx` 的「型錄篩選」把所選視圖交給 `apps/admin/src/features/catalog/modelStatus.ts` 的 `filterRows → inView`。內部核定版仍由 `isPublished` 標示。
+`apps/api/src/modules/catalog/listing.py` 的 `staff_facts` 以 `customer_record` 逐筆給出 `customer_visible`，與 `service.py` 的會員查詢 `list_public`、停售檢查 `blocked_for_sale` 共用判斷。
+下表 A2 代表 `model-a` 快照 v2，其餘類推。
+
+| 退修情境 | 修正依據與行為 | 原候選實測 → 修正版實測 | 回歸位置 |
+| --- | --- | --- | --- |
+| ① A-5、B-4、C-5 對外拒收、待同步或未取得回執 | 「可新訂閱」須有 `customer_visible === true` 且新訂閱為 `open`。新版等待回執時，仍可列出會員看得到的前版 | 原列 A2、C1、D2、E1 → 只列 A2、D1，與會員目錄及停售查詢相符。C1 拒收，D2 待同步，E1 查無回執 | UI `S02.1 views follow` 核對會員的來源版與說明版、畫面的模型及快照 |
+| ① C-5 排程直接恢復 | 以恢復事件的 `effective_at` 固定時鐘，分別查到期前、到期查無回執、查原筆確認後 | UI／會員筆數 0/0、1/0、1/1 → 0/0、0/0、1/1。提前取得回執也須等到期，僅一次恢復命令 | UI `scheduled direct resume` 兩種既有服務範圍 |
+| ② C-3、C-5 新版復售後仍有舊暫停紀錄 | `hasCurrentPause` 核對新售仍受限，且本列 `pause` 的 ID 等於 `service_restriction.review_id`。「僅既有服務」另須 `keep_active`。無限制資料且未曾核定時才用該列暫停狀態 | 兩視圖都列 A1、B1 → 都只列 B1。全部七列保留。再暫停 A2 後「暫停」為 A2、B1，「僅既有服務」仍只有 B1。首次核定前暫停只入「暫停」 | UI `S02.1 views follow`、`S02.1 views retain` |
+| C-N01 跨模型對照 | 原測試只設定供應者的下一次回答。改在該案例中對 A、B 各呼叫 `h.accept` 經正式同步查詢取得回執 | 限制前兩列均可新訂閱，停止 A 新售後只剩 B，會員清單為 B1、`description-v1` | UI `UC-02-C-N01`，原契約依據、影響摘要與清除篩選斷言保留 |
+
+### 重現與回歸命令
+
+Node 22.23.5、Python 3.12.3、pytest 9.2.0。由專案根目錄執行。UI 是 `apps/admin/tests/catalog-subflows.test.mjs`，透過 `catalog-host.mjs` 掛載正式 App、JSDOM、行程內 HTTP 路由及目錄服務。僅使用合成身分、來源、服務關聯、外部同步及記憶體儲存。會員查詢使用會員身分，員工清單使用產品營運身分。
+
+在原候選與 `5735053efacb2dc7be9c146db0778c124f5239c2` 各以 `node --input-type=module` 重跑上述請求內的兩個原探針，2 敗退出 1 → 2 過退出 0。以下在臨時副本只換入新測試，可獨立重現相同差異，不切換工作樹。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+from subprocess import check_output, run
+from tempfile import TemporaryDirectory
+with TemporaryDirectory() as work:
+    archive = check_output(["git","archive","f3bff930de0a67f3ac773db142d4ff988e077f97"])
+    run(["tar","-x","-C",work],input=archive,check=True)
+    ui = "apps/admin/tests/catalog-subflows.test.mjs"
+    (Path(work)/ui).write_bytes(check_output(["git","show","65953931:"+ui]))
+    deps = Path("apps/admin/node_modules")
+    (Path(work)/deps).symlink_to(deps.resolve(), target_is_directory=True)
+    raise SystemExit(run(["node","--test",r"--test-name-pattern=S02\.1 views|UC-02-C-N01|scheduled direct resume",ui],cwd=work).returncode)
+PY
+```
+
+以下五例在上述原版副本及純測試提交 `65953931c6fdeec66fe53a4e6be1f92b738bec14` 均為 3 過 2 敗，退出 1。
+僅修正①的 `7a3369b3c72e61751957b8f6dc397bf75ee8ac21` 為 4 過 1 敗，退出 1，僅餘兩視圖多列 A1。
+修正②後 `5735053e` 為 5 過，退出 0。
+
+```bash
+node --test --test-name-pattern='S02\.1 views|UC-02-C-N01|scheduled direct resume' apps/admin/tests/catalog-subflows.test.mjs
+```
+
+另驗證 C-N01 的前置條件。以上述臨時副本命令把 `git archive` 版本改為 `5735053e`、`git show` 版本改為 `f3bff930`，只選 `--test-name-pattern=UC-02-C-N01`。舊測試期待 B，實際無可訂閱列，1 敗退出 1。兩個模型各取得回執後，同版產品碼通過此例。
+
+```bash
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+node --test --test-name-pattern='catalog' apps/admin/tests/foundation.test.mjs
+node --check apps/admin/tests/catalog-layout.test.mjs
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/catalog/ \
+  --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
+  --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres' qa/test_ux_v{4,5}_catalog.py
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/e2e/ux5_uat/test_catalog.py
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+git diff --check origin/dev...HEAD
+```
+
+| 版本與檢查 | 結果 |
+| --- | --- |
+| `5735053e` 管理端 | TypeScript、Vite 建置退出 0，Vite 提醒主檔最小化後大於 500 kB。目錄 App／JSDOM 140 過，含上述五例、UC-02 A/B/C、拒權、衝突及未知查原筆，0 跳過，退出 0 |
+| `5735053e` 啟動的 Python 目錄及 QA4/5 | 422 過、3 項 PG 未選、退出 0，含 14 項跨模組停售測試。此組與離線收據各有一次 Starlette TestClient 相依套件棄用警告。排除兩份 PG 檔。執行中僅新增下列瀏覽器測試步驟，Python、App 與 JSDOM 測試檔未變 |
+| `a851d80c8506afd77f41bf8cae2060615499d959` | 共用介面的目錄衝突及撤權 3 過，離線收據 75 過。契約 321 操作、634 schema、76 事件、584 正例、597 反例及產生器比對通過。`node --check`、`git diff --check` 通過，各命令退出 0 |
+
+### 交審與正式驗收
+
+- 僅修改 `modelStatus.ts`、`apps/admin/tests/catalog-subflows.test.mjs`、`apps/admin/tests/catalog-layout.test.mjs` 及本文件。沿用 `types.ts` 的 `CatalogFacts` 與 OpenAPI，沒有變更 API、事件、權限、資料表、migration、歷史資料或後端停售判斷。目錄核定不替代分析師逐次確認。未連真實 Pantheon、LegendFlow 或 Agora／Servant，正式授權與新鮮度政策沿用前述待核事項。
+- `operational_acceptance_sha` 待 Antigravity 獨審、同一候選 CI 及實際合併後，依新合併 SHA 重跑目錄與停售整合驗收。PR 及 handoff 記錄最後候選 SHA。此版 CI 無獨立 `quick-checks`。
+- `ux_v5_acceptance_report` 待同一合併版的 [Windows 取證](#歷次退修與本輪驗收責任)。瀏覽器腳本新增 `S02.1-open-unknown`、`S02.1-open-confirmed`，核對拒權、限制、恢復及舊版仍可查。保留 1440×900 繁中 S02.1、S02.2 原圖與 TAP。此 VM 只驗腳本語法，沒有啟動瀏覽器、伺服器或 PG。
