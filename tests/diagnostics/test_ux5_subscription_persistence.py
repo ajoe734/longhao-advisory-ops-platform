@@ -41,6 +41,7 @@ from modules.contracts_entitlements.domain import ActorContext, wire_time
 from modules.matching.domain import Listing, Offer
 from modules.matching.rules import Candidate, Decision
 from modules.matching.service import Handoff, Run
+from modules.subscriptions.postgres_repository import PostgresActivationRepository
 from modules.subscriptions.service import PLANS, RECHECK_INTERVAL, Selection, Subscriptions, SyntheticLegendFlow, activation_retry_digest
 
 REPO = Path(__file__).resolve().parents[2]
@@ -1775,68 +1776,34 @@ def _resend(db, tenant, actor_id, app_id, *, key: str, evidence: str, at: dateti
     _replan(db, tenant, app_id, at)
 
 
+def _repository(pg_env):
+    return PostgresActivationRepository(lambda: psycopg.connect(pg_env["worker_dsn"]))
+
+
 def _store(db, tenant, app_id, sync: dict) -> None:
-    """Write one in-memory sync entry: insert it when new, otherwise update plan and receipt together."""
-    entitlements, portfolios = sync["command"]
-    stored = db.execute(
-        "SELECT sync_idempotency_key FROM contract.subscription_activation_sync "
+    """Use the same connection as the retry fixture, including its uncommitted rows."""
+    rights = sync["command"][0]
+    prior = db.execute(
+        "SELECT version FROM contract.subscription_activation_sync "
         "WHERE tenant_id = %s AND application_id = %s AND entitlement_ids = %s::jsonb",
-        (tenant, app_id, json.dumps(entitlements)),
+        (tenant, app_id, json.dumps(rights)),
     ).fetchone()
-    receipt = sync.get("receipt")
-    saved_receipt = (receipt["receipt_ref"], receipt["received_at"], receipt["adapter"], json.dumps(receipt)) if receipt else (None,) * 4
-    if stored is None:
-        db.execute(
-            """
-            INSERT INTO contract.subscription_activation_sync
-              (tenant_id, application_id, sync_idempotency_key, state, entitlement_ids, portfolio_refs, submission_count,
-               first_submitted_at, last_checked_at, next_check_at, escalation_required_at, backfilled_at,
-               receipt_ref, receipt_received_at, adapter_name, receipt_payload)
-            VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-            """,
-            (tenant, app_id, f"sync-{uuid4().hex}", sync["state"], json.dumps(entitlements), json.dumps(portfolios),
-             int("submitted_at" in sync), sync.get("submitted_at"), sync.get("last_checked_at"), sync["next_check_at"],
-             sync.get("escalation_required_at"), sync.get("backfilled_at"), *saved_receipt),
-        )
-        return
-    db.execute(
-        """
-        UPDATE contract.subscription_activation_sync
-           SET state = %s, first_submitted_at = %s, last_checked_at = %s, next_check_at = %s,
-               escalation_required_at = %s, lookup_count = lookup_count + (last_checked_at IS DISTINCT FROM %s)::int,
-               backfilled_at = %s, receipt_ref = %s, receipt_received_at = %s, adapter_name = %s, receipt_payload = %s::jsonb
-         WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
-        """,
-        (sync["state"], sync.get("submitted_at"), sync.get("last_checked_at"), sync["next_check_at"],
-         sync.get("escalation_required_at"), sync.get("last_checked_at"), sync.get("backfilled_at"),
-         *saved_receipt, tenant, app_id, stored[0]),
+    PostgresActivationRepository.save_in_transaction(
+        db, (str(tenant), str(app_id), rights), sync, prior[0] if prior else 0,
     )
 
 
 def _load(pg_env, tenant, app_id, active=None) -> dict:
-    """Rebuild the in-memory entry on a new connection. Keys without a value are left out."""
-    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-        row = db.execute(
-            """
-            SELECT s.state, s.entitlement_ids, s.portfolio_refs, s.first_submitted_at, s.last_checked_at, s.next_check_at,
-                   s.escalation_required_at, s.backfilled_at, s.receipt_payload, r.retried_at, r.not_executed_ref
-              FROM contract.subscription_activation_sync s
-              LEFT JOIN LATERAL (
-                   SELECT x.retried_at, x.not_executed_ref
-                     FROM contract.subscription_activation_retry x
-                    WHERE x.tenant_id = s.tenant_id AND x.application_id = s.application_id
-                      AND x.sync_idempotency_key = s.sync_idempotency_key AND x.result = 'resent'
-                    ORDER BY x.retried_at DESC, x.created_at DESC
-                    LIMIT 1) r ON true
-             WHERE s.tenant_id = %s AND s.application_id = %s
-               AND s.entitlement_ids = COALESCE(%s::jsonb, s.entitlement_ids)
-            """,
-            (tenant, app_id, json.dumps(active) if active else None),
-        ).fetchone()
-    names = ("submitted_at", "last_checked_at", "next_check_at", "escalation_required_at", "backfilled_at",
-             "receipt", "retried_at", "not_executed_ref")
-    loaded = {"state": row[0], "command": (tuple(row[1]), tuple(row[2])), **dict(zip(names, row[3:], strict=True))}
-    return {name: value for name, value in loaded.items() if value is not None}
+    if active is None:
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            (rights,) = db.execute(
+                "SELECT entitlement_ids FROM contract.subscription_activation_sync "
+                "WHERE tenant_id = %s AND application_id = %s", (tenant, app_id),
+            ).fetchall()
+            active = tuple(rights[0])
+    version, result = _repository(pg_env).load((str(tenant), str(app_id), active))
+    assert version > 0
+    return result
 
 
 def _in_memory(service: _LiveSync) -> dict:
@@ -1851,9 +1818,7 @@ def test_lookup_schedule_and_escalation_survive_reconnect_and_cannot_be_rewritte
     service.legendflow.mode = "unknown"
 
     def check():
-        service.sync_active()
-        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-            _store(db, tenant, app_id, service.sync[service.key])
+        service.sync_active(repository=_repository(pg_env))
         assert _load(pg_env, tenant, app_id) == _in_memory(service)
         return dict(service.sync[service.key])
 
@@ -1928,9 +1893,7 @@ def test_backfilled_receipt_is_kept_apart_from_one_returned_by_the_submission(pg
         return _LiveSync(tenant, fa["customer_1"], app_id, entitlement_id), app_id, (entitlement_id,)
 
     def poll(service, app_id):
-        service.sync_active()
-        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-            _store(db, tenant, app_id, service.sync[service.key])
+        service.sync_active(repository=_repository(pg_env))
         loaded = _load(pg_env, tenant, app_id)
         assert loaded == _in_memory(service)
         return loaded
@@ -1990,9 +1953,7 @@ def test_resend_history_survives_reconnect_and_cannot_be_rewritten(pg_env, clock
     app_id, entitlement_id, _ = _bound_application(pg_env)
     service = _LiveSync(tenant, fa["customer_1"], app_id, entitlement_id)
     service.legendflow.mode = "unknown"
-    service.sync_active()
-    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-        _store(db, tenant, app_id, service.sync[service.key])
+    service.sync_active(repository=_repository(pg_env))
     submitted_at = service.sync[service.key]["submitted_at"]
 
     def resend(evidence: str, mode: str):
@@ -2044,9 +2005,7 @@ def test_retry_that_finds_the_receipt_is_stored_as_backfill_without_resend_evide
     app_id, entitlement_id, _ = _bound_application(pg_env)
     service = _LiveSync(tenant, fa["customer_1"], app_id, entitlement_id)
     service.legendflow.mode = "unknown"
-    service.sync_active()
-    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-        _store(db, tenant, app_id, service.sync[service.key])
+    service.sync_active(repository=_repository(pg_env))
     service.legendflow.acknowledge(*service.key, (entitlement_id,), MODEL_REFS)
     clock.at += timedelta(minutes=5)
     key = f"retry-{uuid4().hex}"
@@ -2462,9 +2421,7 @@ def test_initial_lookup_outage_keeps_pending_plan_until_answer(pg_env, clock, mo
         raise ConnectionError("synthetic outage")
 
     def check():
-        service.sync_active()
-        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-            _store(db, tenant, app_id, service.sync[service.key])
+        service.sync_active(repository=_repository(pg_env))
         saved = _load(pg_env, tenant, app_id)
         assert saved == _in_memory(service)
         return saved
@@ -2512,16 +2469,12 @@ def test_pending_first_send_rechecks_contract_after_outage(pg_env, clock):
 
 
 def test_worker_repository_reserves_before_send_and_recovers_across_instances(pg_env, clock):
-    from modules.subscriptions.postgres_repository import PostgresActivationRepository
     from longhao_platform.types import PlatformError
 
     fa = pg_env["a"]
     tenant = fa["tenant_id"]
     app_id, right, _ = _bound_application(pg_env)
     scope = str(tenant), str(app_id), (right,)
-
-    def repository():
-        return PostgresActivationRepository(lambda: psycopg.connect(pg_env["worker_dsn"]))
 
     def instance():
         return _LiveSync(tenant, fa["customer_1"], app_id, right)
@@ -2531,32 +2484,31 @@ def test_worker_repository_reserves_before_send_and_recovers_across_instances(pg
     sends = []
 
     def lost_response(*args):
-        version, saved = repository().load(scope)
+        version, saved = _repository(pg_env).load(scope)
         assert version == 1 and saved["state"] == "unknown"
         sends.append(args)
         raise TimeoutError
 
     first.legendflow.submit = lost_response
-    first.sync_active(repository=repository())
+    first.sync_active(repository=_repository(pg_env))
     assert len(sends) == 1
-    version, unanswered = repository().load(scope)
+    version, unanswered = _repository(pg_env).load(scope)
     assert unanswered == _in_memory(first)
-    assert repository().load((str(pg_env["b"]["tenant_id"]), *scope[1:])) == (0, {})
+    assert _repository(pg_env).load((str(pg_env["b"]["tenant_id"]), *scope[1:])) == (0, {})
     second.legendflow.acknowledge(*sends[0])
-    second.sync_active(repository=repository())
+    second.sync_active(repository=_repository(pg_env))
     assert not second.legendflow.submissions
     assert _in_memory(second)["state"] == "acknowledged"
     for stale in (0, version):
         with pytest.raises(PlatformError) as conflict:
-            repository().save(scope, unanswered, stale)
+            _repository(pg_env).save(scope, unanswered, stale)
         assert conflict.value.code == "activation_version_conflict"
-    first.sync_active(repository=repository())
-    assert _in_memory(first) == _in_memory(second) == repository().load(scope)[1]
+    first.sync_active(repository=_repository(pg_env))
+    assert _in_memory(first) == _in_memory(second) == _repository(pg_env).load(scope)[1]
     assert len(sends) == 1
 
 
 def test_competing_activation_workers_only_one_can_submit(pg_env, clock):
-    from modules.subscriptions.postgres_repository import PostgresActivationRepository
     from longhao_platform.types import PlatformError
 
     fa = pg_env["a"]
@@ -2572,7 +2524,7 @@ def test_competing_activation_workers_only_one_can_submit(pg_env, clock):
         service = _LiveSync(tenant, fa["customer_1"], app, right)
         service.legendflow.lookup = lookup
         service.legendflow.submit = lambda *args: sends.append(args)
-        repository = PostgresActivationRepository(lambda: psycopg.connect(pg_env["worker_dsn"]))
+        repository = _repository(pg_env)
         try:
             service.sync_active(repository=repository)
         except PlatformError as error:

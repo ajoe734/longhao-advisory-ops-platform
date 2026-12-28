@@ -47,6 +47,12 @@ class PostgresActivationRepository:
         return row[0], dict(sync, state=row[1], command=(rights, tuple(row[2])))
 
     def save(self, scope, sync, version):
+        with self._transaction(scope[0]) as db:
+            return self.save_in_transaction(db, scope, sync, version)
+
+    @staticmethod
+    def save_in_transaction(db, scope, sync, version):
+        """Also usable in the transaction recording an operator's retry receipt."""
         tenant, application, rights = scope
         active, portfolios = sync["command"]
         if active != rights:
@@ -57,27 +63,26 @@ class PostgresActivationRepository:
         values = (sync["state"], sync.get("submitted_at"), sync.get("last_checked_at"),
                   sync["next_check_at"], sync.get("escalation_required_at"), sync.get("backfilled_at"), *answer)
         identity = (tenant, application, json.dumps(rights), json.dumps(portfolios))
-        with self._transaction(tenant) as db:
-            if version == 0:
-                row = db.execute("""
-                    INSERT INTO contract.subscription_activation_sync
-                        (tenant_id, application_id, entitlement_ids, portfolio_refs, sync_idempotency_key,
-                         submission_count, state, first_submitted_at, last_checked_at, next_check_at,
-                         escalation_required_at, backfilled_at, receipt_ref, receipt_received_at,
-                         adapter_name, receipt_payload)
-                    VALUES (%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
-                    ON CONFLICT (tenant_id, application_id, entitlement_ids) DO NOTHING RETURNING version
-                """, (*identity, "sync-" + canonical_hash(scope), int(values[1] is not None), *values)).fetchone()
-            else:
-                row = db.execute("""
-                    UPDATE contract.subscription_activation_sync
-                       SET state = %s, first_submitted_at = %s, last_checked_at = %s, next_check_at = %s,
-                           escalation_required_at = %s, backfilled_at = %s, receipt_ref = %s,
-                           receipt_received_at = %s, adapter_name = %s, receipt_payload = %s::jsonb,
-                           lookup_count = lookup_count + (last_checked_at IS DISTINCT FROM %s)::int
-                     WHERE tenant_id = %s AND application_id = %s AND entitlement_ids = %s::jsonb
-                       AND portfolio_refs = %s::jsonb AND version = %s RETURNING version
-                """, (*values, sync.get("last_checked_at"), *identity, version)).fetchone()
-            if not row:
-                raise PlatformError(409, "activation_version_conflict", "開通紀錄已更新，請重新查詢。", retryable=True)
-            return row[0]
+        if version == 0:
+            row = db.execute("""
+                INSERT INTO contract.subscription_activation_sync
+                    (tenant_id, application_id, entitlement_ids, portfolio_refs, sync_idempotency_key,
+                     submission_count, state, first_submitted_at, last_checked_at, next_check_at,
+                     escalation_required_at, backfilled_at, receipt_ref, receipt_received_at,
+                     adapter_name, receipt_payload)
+                VALUES (%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
+                ON CONFLICT (tenant_id, application_id, entitlement_ids) DO NOTHING RETURNING version
+            """, (*identity, "sync-" + canonical_hash(scope), int(values[1] is not None), *values)).fetchone()
+        else:
+            row = db.execute("""
+                UPDATE contract.subscription_activation_sync
+                   SET state = %s, first_submitted_at = %s, last_checked_at = %s, next_check_at = %s,
+                       escalation_required_at = %s, backfilled_at = %s, receipt_ref = %s,
+                       receipt_received_at = %s, adapter_name = %s, receipt_payload = %s::jsonb,
+                       lookup_count = lookup_count + (last_checked_at IS DISTINCT FROM %s)::int
+                 WHERE tenant_id = %s AND application_id = %s AND entitlement_ids = %s::jsonb
+                   AND portfolio_refs = %s::jsonb AND version = %s RETURNING version
+            """, (*values, sync.get("last_checked_at"), *identity, version)).fetchone()
+        if not row:
+            raise PlatformError(409, "activation_version_conflict", "開通紀錄已更新，請重新查詢。", retryable=True)
+        return row[0]
