@@ -100,6 +100,50 @@ global `review_statuses`, or another worker's task/fence to route a review.
 Requests and decisions are recorded in the existing append-only activity log.
 `done` reopen permissions and all review/CI/merge/acceptance gates stay intact.
 
+### Transferring an acceptance collection to another owner
+
+A merged task in `acceptance` can change its owner through the ordinary `reassign`
+command. The reviewer, status, candidate, generation, branches, CI, merge and all
+acceptance requirements and evidence stay as recorded. Changing the reviewer in
+`acceptance` is not supported.
+
+Native management does this with `reassign <new-owner> <same-reviewer> <message>`.
+From the CLI, read the task, then bind that exact record:
+
+```sh
+export AI_NAME=Supervisor
+CLAIM="$("$STATUS_CLI" show "$TASK_ID" --claim-snapshot)"
+TASK_EXPECTED_OWNER="$OWNER" TASK_EXPECTED_REVIEWER="$REVIEWER" TASK_CLAIM_SNAPSHOT="$CLAIM" \
+  "$STATUS_CLI" reassign "$TASK_ID" "$NEW_OWNER" "$REVIEWER" "$REASON"
+```
+
+One board transaction checks everything before it writes. It refuses, and leaves the
+board and activity log unchanged, when:
+
+- a binding is missing or the task changed since the snapshot, even by a note;
+- review, CI and merge do not cover the same candidate, the merge is not on the
+  integration trunk, or no required acceptance is outstanding;
+- the new owner is outside `eligible_agents`, or the reviewer is a previous owner;
+- an acceptance review request is outstanding. The request stays pending, and the
+  assigned reviewer settles it first;
+- a hold, `waiting_for`, an open blocker, a dispatch pause, an active worker or a
+  pending approval exists, or the runtime state or approval queue cannot be read;
+- the outgoing owner's worktree has uncommitted changes, or a task branch has commits
+  that were never pushed;
+- another unfinished task has a `dependency-track` on this delivery. That receipt names
+  the implementation owner, so a transfer would stop the dependent work.
+
+After a transfer, `candidate_review_handoff` still names the owner who submitted the
+candidate, and `previous_owners` includes them. For this reason a new development
+`dependency-track` cannot be bound to the delivery. Dependents wait for its completion.
+
+`next` keeps the current collection instructions. The message is stored with the handoff
+and in the activity log. Use `note` afterwards if the instructions must change. A used
+snapshot never matches again, so repeating the command cannot hand the task over twice.
+
+`TASK_CLAIM_SNAPSHOT` also binds an ordinary `reassign` when it is supplied, and `next`
+is then kept in the same way. Without it, ordinary reassignment works as before.
+
 ### Continuing a declined failed-evidence review
 
 For an in-progress task, Supervisor can use the existing
