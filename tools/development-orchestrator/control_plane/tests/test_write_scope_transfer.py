@@ -3552,7 +3552,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
     @contextmanager
     def _r4_delivery(self, workspace: Path | None = None, deliver=None):
-        """Replace only the workspace and the external adapter; record every delivery."""
+        """Replace only the workspace and the external adapter; record every delivery.
+
+        ``workspace`` is A's; another card gets one of its own, as it would from the real thing.
+        """
         delivered: list[tuple[str, str, list[str]]] = []
 
         def default_deliver(req):
@@ -3568,12 +3571,14 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 delivered.append((str(req.task_id), req.agent_id, scopes))
             return result
 
+        def provide(_config, request, _routing):
+            path = workspace or self.root
+            if workspace and request.task_id not in (None, "UX5-ATTRIBUTION"):
+                path = self.make_git_worktree(f"wt-{request.task_id.lower()}")[0]
+            return path, "dev", "dev", "existing_worktree"
+
         with (
-            mock.patch.object(
-                runtime,
-                "ensure_execution_workspace",
-                return_value=(workspace or self.root, "dev", "dev", "existing_worktree"),
-            ),
+            mock.patch.object(runtime, "ensure_execution_workspace", side_effect=provide),
             mock.patch.object(runtime, "build_adapter") as adapter,
         ):
             adapter.return_value.deliver.side_effect = record
@@ -6692,6 +6697,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
         torn = self._r10_board_reads(f"{before}\n{after}")
         with self._r4_delivery() as delivered:
+            provide = runtime.ensure_execution_workspace.side_effect
+
             def workspace(*_args):
                 torn.__enter__()
                 return self.root, "dev", "dev", "existing_worktree"
@@ -6702,7 +6709,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             torn.__exit__(None, None, None)
             self.assertEqual(delivered, [])
             self.assertEqual(record["error"], "resource_admission:board_unreadable")
-            runtime.ensure_execution_workspace.side_effect = None
+            runtime.ensure_execution_workspace.side_effect = provide
             record.pop("next_retry_at")
             runtime.process_queue(cfg, state, {"providers": {}})
         self.assertEqual([d[0] for d in delivered], [event["task_id"]])
@@ -7204,9 +7211,18 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         branch = "claude2/ux5-attribution"
         self._r7_assign(cfg, "UX5-ATTRIBUTION", "Claude2", "Claude", execution_branch=f"{branch}-v2")
         self._r7_assign(cfg, "UX5-BONUS", "Claude2", "Claude", execution_branch=branch)
-        ok, outcome, _ = self._r4_start(
-            cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-BONUS", "claude2")
-        )
+
+        def start_bonus():
+            return self._r4_start(
+                cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-BONUS", "claude2")
+            )[:2]
+
+        # A's attempt may have left unsaved work there, until it is settled that it will not go on.
+        self.assertEqual(start_bonus(), (False, "resource_admission:workspace_in_use"))
+        with self._r9_resume() as started:
+            self._r5_tick(cfg)
+        self.assertEqual(started, [])
+        ok, outcome = start_bonus()
         self.assertTrue(ok, outcome)
         bonus = next(w for w in self._r4_disk_workers().values() if w["task_id"] == "UX5-BONUS")
         self.assertEqual(Path(bonus["workspace_root"]).resolve(), worktree.resolve())
@@ -7221,9 +7237,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         cfg["agents"]["claude2"]["adapter"] = "file_inbox"
         # The branch is still A's, but B was sent to it as well.
         self._r7_assign(cfg, "UX5-BONUS", "Claude2", "Claude", execution_branch="claude2/ux5-attribution")
-        ok, run_id, _ = self._r4_start(
-            cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-BONUS", "claude2")
-        )
+        # An older release let B in beside A; no dispatch does that any more.
+        with mock.patch.object(runtime, "_workspace_is_in_use", return_value=False):
+            ok, run_id, _ = self._r4_start(
+                cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-BONUS", "claude2")
+            )
         self.assertTrue(ok, run_id)
         with self._r9_resume() as started:
             for _ in range(2):
@@ -7436,6 +7454,25 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertEqual(self._r12_holders(cfg), [("UX5-BONUS", "codex2")])
         self.assertEqual({w["agent_id"] for w in self._r4_disk_workers().values()}, {"claude2", "codex2"})
 
+    def test_r12_finding1_an_attempt_without_a_name_is_not_resumed(self) -> None:
+        for name, named in (("no name", None), ("another card", "UX5-BONUS")):
+            with self.subTest(name=name):
+                cfg, _ = self._r9_resumable()
+                state = json.loads(self.state_file.read_text(encoding="utf-8"))
+                worker = state["workers"]["run-a"]
+                worker["task_id"] = worker["request_snapshot"]["task_id"] = named
+                self.write_runtime_state(state)
+                queue = json.loads(self.approval_file.read_text(encoding="utf-8"))
+                queue["history"][0]["task_id"] = named
+                self.write_approval_queue(queue)
+                approval = queue["history"][0]
+                state = runtime_repo.load_runtime_state(cfg)
+                with self._r9_resume() as started:
+                    refusal, _ = runtime._resume_approved_worker(
+                        cfg, state, {"providers": {}}, state["workers"]["run-a"], approval,
+                    )
+                self.assertEqual((refusal, started), ("dispatch_card_not_named", []))
+
     def _r12_split_repo(self) -> dict:
         """dev has kept.py in the directory; the main checkout is on a branch that has nothing to do with the cards."""
         cfg = self._r7_reset()
@@ -7646,12 +7683,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertTrue(self.transfer(transfer_id="r12-f4-shared").ok)
         branch = "claude2/ux5-attribution"
         self._r7_assign(cfg, b, "Codex2", "Codex", execution_branch=branch)
-        ok, run_id, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(a, "claude2"))
-        self.assertTrue(ok, run_id)
-        self._r12_enqueue(cfg, b, "codex2", self.read_task(b), "assignee_changed")
+        self._r12_enqueue(cfg, a, "claude2", self.read_task(a), "assignee_changed")
+        event_id = self._r12_enqueue(cfg, b, "codex2", self.read_task(b), "assignee_changed")
         state = self._r8_process(cfg)
         self.assertEqual(self._r12_workspaces(), {a: branch})
-        (record,) = state["queue"]["events"].values()
+        (run_id,) = state["workers"]
+        record = state["queue"]["events"][event_id]
         self.assertEqual((record["status"], record["error"]), ("waiting_capacity", "resource_admission:workspace_in_use"))
         self._r5_command(cfg, "blocker", [a, "Over", "Claude"], AI_NAME="Claude2", ORCH_RUN_ID=run_id)
         self._r5_tick(cfg)
@@ -7768,6 +7805,49 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-ATTRIBUTION", "claude2")
         )
         self.assertTrue(ok, outcome)
+
+    def test_r12_finding5_the_workspace_is_replaced_before_the_lock(self) -> None:
+        """With a repository, and in a place without one, where only the directory itself can be compared."""
+        for repository in (True, False):
+            for how in ("linked to the main checkout", "plain directory", "another repository"):
+                with self.subTest(repository=repository, how=how):
+                    case = WriteScopeTransferTests()
+                    case.setUp()
+                    self.addCleanup(case.doCleanups)
+                    cfg = case._r12_inbox_board() if repository else case._r7_reset()
+                    cfg["agents"]["claude2"]["adapter"] = "file_inbox"
+                    request = case._r4_request("UX5-ATTRIBUTION", "claude2")
+                    if repository:
+                        made = runtime.ensure_execution_workspace(cfg, request, None)
+                    else:
+                        made = (case.root / "made" / "workspace", "claude2/ux5-attribution", "dev", "existing_worktree")
+                        made[0].mkdir(parents=True)
+                    replaced = case._r12_replaced(made[0], how)
+
+                    def provision(*_args):
+                        return made
+
+                    lock = runtime._board_transaction
+
+                    @contextmanager
+                    def replaced_before_the_lock(config):
+                        replaced.__enter__()
+                        with lock(config):
+                            yield
+
+                    with (
+                        mock.patch.object(runtime, "ensure_execution_workspace", side_effect=provision),
+                        mock.patch.object(runtime, "_board_transaction", replaced_before_the_lock),
+                    ):
+                        ok, outcome, _ = case._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+                    self.assertEqual((ok, outcome), (False, "resource_admission:workspace_changed"))
+                    self.assertEqual(case._r4_disk_workers(), {})
+                    replaced.__exit__(None, None, None)
+                    with mock.patch.object(runtime, "ensure_execution_workspace", side_effect=provision):
+                        ok, outcome, _ = case._r4_start(
+                            cfg, runtime_repo.load_runtime_state(cfg), case._r4_request("UX5-ATTRIBUTION", "claude2")
+                        )
+                    self.assertTrue(ok, outcome)
 
     def test_r12_finding5_a_card_can_work_on_dev_itself(self) -> None:
         for holder, owner in (("UX5-ATTRIBUTION", "Claude2"), ("UX5-BONUS", "Codex2")):

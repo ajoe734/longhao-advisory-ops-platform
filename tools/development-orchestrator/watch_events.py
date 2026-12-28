@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
@@ -22,6 +22,7 @@ from common import (
     display_name_for,
     load_config,
     new_runtime_id,
+    normalize_agent_id,
     relpath,
     render_template,
     resolve_source_path,
@@ -33,7 +34,15 @@ from common import (
     write_activity_log,
 )
 from branch_routing import route_task
+from control_plane.domain.dispatch_policy import (
+    DispatchDecision,
+    ReadyDispatchPolicy,
+    misnamed_card,
+    resolve_dispatch_target,
+)
+from control_plane.domain.task_records import task_index_from_status, task_role_for_dispatch_reason
 from control_plane.infra.queue_repo import enqueue_event
+from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state, save_watcher_state
 from control_plane.infra.task_board_repo import TaskBoardUnreadable, read_task_board, task_board_transaction
 
@@ -61,8 +70,8 @@ def handoff_key(handoff: dict[str, Any]) -> str:
 
 
 def load_status(config: dict[str, Any]) -> dict[str, Any]:
-    """The task board; raises ``TaskBoardUnreadable`` if it is not one JSON object."""
-    return read_task_board(config_path(config, "status_file"))
+    """The task board; raises ``TaskBoardUnreadable`` if it is not one JSON object with every card once."""
+    return read_task_board(config_path(config, "status_file"), config.get("schema"))
 
 
 def enqueue_runtime_events_enabled(config: dict[str, Any]) -> bool:
@@ -110,6 +119,45 @@ def _write_scope_drifted(snapshot_task_data: Any, live_task: dict[str, Any] | No
 def _is_legacy_watch_reason(reason: Any) -> bool:
     text = str(reason or "")
     return text.startswith("status:") or text in {"handoff_pending", "assignee_changed", "reviewer_changed"}
+
+
+def wakeup_decision(
+    config: dict[str, Any], target: str | None, live: Mapping[str, Any], task_map: Mapping[str, Mapping[str, Any]],
+) -> tuple[DispatchDecision | None, str | None]:
+    """The dispatch a wake-up without a role stands for, or why its seat may not work on the card now.
+
+    The event only says that something changed, or that someone wants the seat to
+    go on. What the seat may do, and whether it may do anything, follows from the
+    card like for any other dispatch.
+    """
+    decision = resolve_dispatch_target(live, task_map, ReadyDispatchPolicy.from_config(config))
+    if decision is None:
+        return None, "dispatch_acceptance_review_changed"
+    seat = display_name_for(config, str(target or "")) or str(target or "")
+    role = task_role_for_dispatch_reason(decision.reason.value)
+    if (
+        normalize_agent_id(decision.target_agent) != normalize_agent_id(seat)
+        or not task_is_dispatch_eligible_for_agent(dict(live), decision.target_agent, role)
+    ):
+        return None, "dispatch_role_contract_changed"
+    return decision, None
+
+
+def wakeup_needs_seat(reason: Any, metadata: Any, live: Mapping[str, Any] | None) -> bool:
+    """Whether only the seat a card is waiting for may be woken for it.
+
+    A role has its own contract. Planning and coordination look after cards of
+    others, but have no use for what a card may write, so they get none with scopes.
+    """
+    if live is None or task_role_for_dispatch_reason(reason):
+        return False
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    looks_after = (
+        metadata.get("control_role") == "chair"
+        or str(reason or "").startswith("planning:")
+        or str(metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
+    )
+    return not looks_after or bool(live.get("write_scopes"))
 
 
 _DISPATCH_BINDING_FIELDS = (
@@ -593,6 +641,22 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
 
     agent = agent_config_for(config, target_agent)
     task_id = str(event.get("task_id") or "").strip()
+    reason = event.get("reason")
+    watched = _is_legacy_watch_reason(reason)
+    misnamed = misnamed_card(
+        event.get("task_id"), event.get("task"), event.get("handoff"),
+        required=watched or task_role_for_dispatch_reason(reason) is not None,
+    )
+    if misnamed:
+        write_activity_log(
+            config,
+            {
+                "type": "wake_skipped",
+                "task_id": event.get("task_id"),
+                "message": f"Skipped wake-up of {target_agent} for reason {reason}: {misnamed}.",
+            },
+        )
+        return False
     has_status_file = isinstance(config.get("paths"), dict) and bool(config["paths"].get("status_file"))
     lock_ctx = nullcontext()
     if task_id and has_status_file:
@@ -642,7 +706,23 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
                     },
                 )
                 return False
-            if live_task is None and _is_legacy_watch_reason(event.get("reason")):
+            # What the watcher saw is judged when it is delivered; nobody looks again at what someone asked for.
+            if (
+                live_task is not None
+                and not watched
+                and wakeup_needs_seat(reason, event.get("metadata"), live_task)
+                and wakeup_decision(config, target_agent, live_task, task_index_from_status(config, status))[0] is None
+            ):
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped wake-up for {task_id}: {target_agent} may not work on it now ({reason}).",
+                    },
+                )
+                return False
+            if live_task is None and watched:
                 write_activity_log(
                     config,
                     {

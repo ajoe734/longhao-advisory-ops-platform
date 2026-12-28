@@ -41,6 +41,7 @@ from control_plane.domain.dispatch_policy import (
     failed_evidence_dispatch_generation,
     is_failed_evidence_request,
     material_task_fingerprint,
+    misnamed_card,
     pending_acceptance_review,
     review_request_snapshot,
     resolve_dispatch_target as resolve_domain_dispatch_target,
@@ -187,12 +188,14 @@ from control_plane.usecases.task_board_commands import run_task_board_command
 from control_plane.usecases.write_scope_transfer import (
     CLOSED_TASK_STATUSES,
     find_write_scope_conflicts,
+    is_registered_worktree,
     normalize_write_scope,
+    registered_place,
     scopes_overlap,
     settle_delivery_hint,
     validate_write_scopes_list,
 )
-from control_plane.infra.task_board_repo import read_task_board, task_board_transaction
+from control_plane.infra.task_board_repo import parse_single_object, read_task_board, task_board_transaction
 from control_plane.usecases.dispatch_runtime import (
     active_worker_agent_counts,
     active_worker_indexes,
@@ -276,6 +279,8 @@ from watch_events import (
     render_wakeup_message,
     run_scan,
     trim_seen_events,
+    wakeup_decision,
+    wakeup_needs_seat,
 )
 
 
@@ -1019,12 +1024,13 @@ def _worktree_for_branch(
     excluded_parent = exclude_within.resolve() if exclude_within else None
     for entry in _worktree_entries(repo_root):
         if entry.get("branch") == ref and entry.get("worktree"):
-            path = Path(entry["worktree"]).resolve()
+            # Where it was registered, not where a link that has taken its place leads.
+            path = registered_place(Path(entry["worktree"]))
             if excluded is not None and path == excluded:
                 continue
-            if required_parent is not None and not _path_is_within(path, required_parent):
+            if required_parent is not None and not _path_is_within(path.parent, required_parent):
                 continue
-            if excluded_parent is not None and _path_is_within(path, excluded_parent):
+            if excluded_parent is not None and _path_is_within(path.parent, excluded_parent):
                 continue
             return path
     return None
@@ -1708,6 +1714,30 @@ def summarize_runtime(state: dict[str, Any], approval_state: dict[str, Any]) -> 
     }
 
 
+def _read_approvals(config: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """The approval queue as written; raises ``ValueError`` if it can be read in more than one way.
+
+    ``load_approval_state`` repairs what it can and takes the last of two equal
+    keys, so it can miss a request that is still open.
+    """
+    try:
+        text = config_path(config, "approval_queue").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    document = parse_single_object(text) if text.strip() else {}
+    approvals: dict[str, list[dict[str, Any]]] = {}
+    for section in ("pending", "history"):
+        items = document.get(section, [])
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ValueError(f"approval queue section {section} is not a list of records")
+        for item in items:
+            for key in ("approval_id", "worker_run_id", "task_id"):
+                if not isinstance(item.get(key), (str, type(None))):
+                    raise ValueError(f"approval queue: {key} {item.get(key)!r} is not text")
+        approvals[section] = items
+    return approvals
+
+
 def safe_load_approval_state(config: dict[str, Any]) -> dict[str, Any]:
     try:
         state = load_approval_state(config)
@@ -2288,8 +2318,8 @@ def _failed_review_available(
 
 
 def load_status(config: dict[str, Any]) -> dict[str, Any]:
-    """The task board; raises ``TaskBoardUnreadable`` (a ``ValueError``) if it is not one JSON object."""
-    return read_task_board(config_path(config, "status_file"))
+    """The task board; raises ``TaskBoardUnreadable`` (a ``ValueError``) if it is not one JSON object with every card once."""
+    return read_task_board(config_path(config, "status_file"), config.get("schema"))
 
 
 def _load_dispatch_board(config: dict[str, Any]) -> dict[str, Any] | None:
@@ -2464,27 +2494,6 @@ def _legacy_wakeup_misrouted(
     return wanted not in {
         normalize_agent_id(display_name_for(config, str(seat)) or str(seat)) for seat in seats if seat
     }
-
-
-def _legacy_wakeup_decision(
-    config: dict[str, Any], target: str | None, live: Mapping[str, Any], task_map: Mapping[str, Mapping[str, Any]],
-) -> tuple[DomainDispatchDecision | None, str | None]:
-    """The dispatch a watcher event stands for, or why its seat may not work on the card now.
-
-    The event only says that something changed. What the woken seat may do, and
-    whether it may do anything, follows from the card like for any other dispatch.
-    """
-    decision = resolve_domain_dispatch_target(live, task_map, ReadyDispatchPolicy.from_config(config))
-    if decision is None:
-        return None, "dispatch_acceptance_review_changed"
-    seat = display_name_for(config, str(target or "")) or str(target or "")
-    role = task_role_for_dispatch_reason(decision.reason.value)
-    if (
-        normalize_agent_id(decision.target_agent) != normalize_agent_id(seat)
-        or not task_is_dispatch_eligible_for_agent(dict(live), decision.target_agent, role)
-    ):
-        return None, "dispatch_role_contract_changed"
-    return decision, None
 
 
 _DEVELOPMENT_REASONS = frozenset(
@@ -2918,6 +2927,30 @@ def _drop_launch_record(config: dict[str, Any], lease_id: str) -> None:
         console_log(f"unable to remove the launch record of {lease_id}: {exc}", quiet=SUPERVISOR_LOG_QUIET)
 
 
+def _misnamed_request(request: DeliveryRequest) -> str | None:
+    metadata = request.metadata if isinstance(request.metadata, Mapping) else {}
+    return misnamed_card(
+        request.task_id, metadata.get("task"), metadata.get("handoff"), metadata.get("dispatch_task_id"),
+        required=bool(task_role_for_dispatch_reason(request.reason)) or _legacy_task_wakeup(request.reason),
+    )
+
+
+def _execution_branch_changed(config: dict[str, Any], request: DeliveryRequest, live_task: Mapping[str, Any]) -> bool:
+    """Whether the card has moved to another branch since this request was made.
+
+    The branch the request names, and the worktree on it, can be another card's by now.
+    """
+    if task_role_for_dispatch_reason(request.reason) == "reviewer":
+        return False  # A review goes by its locked candidate.
+    metadata = request.metadata if isinstance(request.metadata, dict) else {}
+    given = metadata.get("task") if isinstance(metadata.get("task"), Mapping) else {}
+    if given.get("execution_branch") == live_task.get("execution_branch"):
+        return False
+    repo_root = config_path(config, "status_file").parent.resolve()
+    now = replace(request, metadata={**metadata, "task": live_task})
+    return _execution_branch(repo_root, request) != _execution_branch(repo_root, now)
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -2957,8 +2990,13 @@ def start_worker_for_request(
 
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
-    legacy_wakeup = request.task_id and _legacy_task_wakeup(request.reason)
+    watched = _legacy_task_wakeup(request.reason)
     wakeup_reason = request.reason
+    woken_for: str | None = None
+    misnamed = _misnamed_request(request)
+    if misnamed:
+        console_log(f"refused delivery to {agent['id']} ({request.reason}): {misnamed}", quiet=SUPERVISOR_LOG_QUIET)
+        return False, "dispatch_card_not_named", None
     exclude_run_ids = frozenset({parent_run_id}) if due_retry_parent is not None and parent_run_id else frozenset()
     if request.task_id and not role:
         live_status = _load_dispatch_board(config)
@@ -2976,7 +3014,8 @@ def start_worker_for_request(
             queue_event_id or parent_run_id or live_map or _card_is_required(config, request)
         ):
             return False, _missing_card_refusal(live_map), None
-        if legacy_wakeup:
+        needs_seat = watched or wakeup_needs_seat(request.reason, request_metadata, live_task)
+        if needs_seat:
             if live_task is None:
                 return False, _missing_card_refusal(live_map), None
             if _legacy_wakeup_held(live_task, queued_task):
@@ -2989,13 +3028,15 @@ def start_worker_for_request(
             _write_scope_drifted(queued_task, live_task) or _writability_changed(queued_task, live_task)
         ):
             return False, "dispatch_write_scope_changed", None
-        if legacy_wakeup:
-            # From here on it is the dispatch the card calls for, with that role's
-            # workspace, access and checks. The event itself carries no authority.
-            decision, error = _legacy_wakeup_decision(config, request.agent_id, live_task, live_map)
+        if needs_seat:
+            decision, error = wakeup_decision(config, request.agent_id, live_task, live_map)
             if decision is None:
                 return False, error, None
-            request.reason = decision.reason.value
+            woken_for = decision.reason.value
+        if woken_for and (watched or not is_control_run):
+            # From here on it is the dispatch the card calls for, with that role's
+            # workspace, access and checks. The event itself carries no authority.
+            request.reason = woken_for
             role = task_role_for_dispatch_reason(request.reason)
             if takes_current_scopes:
                 queued_task = build_dispatch_event(live_task, decision.target_agent, request.reason, live_map)["task"]
@@ -3042,6 +3083,8 @@ def start_worker_for_request(
             return "dispatch_role_contract_changed"
         if _write_scope_drifted(request_metadata.get("task"), task):
             return "dispatch_write_scope_changed"
+        if _execution_branch_changed(config, request, task):
+            return "dispatch_branch_changed"
         if development_owner_dispatch:
             if _writability_changed(request_metadata.get("task"), task):
                 return "dispatch_write_scope_changed"
@@ -3216,6 +3259,7 @@ def start_worker_for_request(
         routing,
     )
     attach_workspace_metadata(config, request, workspace_root, task_branch, base_branch, workspace_source)
+    provisioned = _directory_identity(workspace_root)
 
     task_payload = request_metadata.get("task")
     task_payload = task_payload if isinstance(task_payload, dict) else {}
@@ -3277,7 +3321,12 @@ def start_worker_for_request(
                 return False, "resource_admission:board_unreadable", None
             current_map = task_index_from_status(config, current_status)
             current_live = current_map.get(request.task_id)
-            if legacy_wakeup:
+            misnamed = _misnamed_request(request)
+            if misnamed:
+                return False, "dispatch_card_not_named", None
+            if woken_for is None and wakeup_needs_seat(request.reason, request_metadata, current_live):
+                return False, "dispatch_acceptance_review_changed", None  # The card was not there a moment ago.
+            if woken_for:
                 if current_live is None:
                     return False, _missing_card_refusal(current_map), None
                 if _legacy_wakeup_held(current_live, task_payload):
@@ -3286,10 +3335,10 @@ def start_worker_for_request(
                     return False, "dispatch_role_contract_changed", None
                 if not isinstance(request_metadata.get("task"), Mapping):
                     return False, "dispatch_write_scope_changed", None
-                decision, error = _legacy_wakeup_decision(config, request.agent_id, current_live, current_map)
+                decision, error = wakeup_decision(config, request.agent_id, current_live, current_map)
                 if decision is None:
                     return False, error, None
-                if not _same_dispatch_phase(request.reason, decision.reason.value):
+                if not _same_dispatch_phase(woken_for, decision.reason.value):
                     return False, "dispatch_acceptance_review_changed", None
             if not role and current_live is None and not is_control_run and (
                 queue_event_id or parent_run_id or current_map or live_map or _card_is_required(config, request)
@@ -3331,6 +3380,17 @@ def start_worker_for_request(
             )
             if scope_conflict:
                 return False, scope_conflict, None
+            if not _workspace_is_as_provisioned(config, request.metadata, provisioned):
+                return False, "resource_admission:workspace_changed", None
+            if not _launched_in_canonical_checkout(config, request.metadata):
+                try:
+                    in_use = _workspace_is_in_use(
+                        config, state, parent_run_id, workspace_root, current_map, beside_task_id=request.task_id,
+                    )
+                except (OSError, ValueError):
+                    return False, "resource_admission:runtime_state_unreadable", None
+                if in_use:
+                    return False, "resource_admission:workspace_in_use", None
             if acceptance_owner_dispatch or acceptance_review_dispatch:
                 current_task = current_map.get(request.task_id) or {}
                 current_decision = resolve_domain_dispatch_target(
@@ -6252,6 +6312,7 @@ def retry_due_workers(
                 # old attempt when the dispatcher next looks for evidence work.
                 if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed",
                                "dispatch_write_scope_changed", "dispatch_write_scope_missing",
+                               "dispatch_branch_changed", "dispatch_card_not_named",
                                "acceptance_redispatch_deferred"):
                     finalize_queue_event_record(config, state, worker, "failed", outcome)
         changed = True
@@ -6752,37 +6813,69 @@ def _launched_in_canonical_checkout(config: dict[str, Any], metadata: Mapping[st
 
 
 def _workspace_is_as_launched(config: dict[str, Any], metadata: Mapping[str, Any]) -> bool:
-    """Whether the recorded workspace still is a worktree with the branch, or the locked candidate, of the launch.
+    """Whether the recorded workspace still is this repository's worktree there, on what the launch was given.
 
-    A worktree can be moved and another one, a link or a plain directory put in
-    its place, so the path alone does not say whose work is in there. The
-    canonical checkout is shared and was never on the card's branch to begin with.
+    That is the branch, or the locked candidate. A worktree can be moved and
+    another one, a link, another repository or a plain directory put in its place,
+    so neither the path nor the branch says whose work is in there. The canonical
+    checkout is shared and was never on the card's branch to begin with.
     """
     if _launched_in_canonical_checkout(config, metadata):
         return True
     workspace = delivery_workspace_root(config, dict(metadata))
     if workspace == config_path(config, "status_file").parent.resolve():
         return False
-    toplevel = _git_capture(workspace, ["rev-parse", "--show-toplevel"])
-    if toplevel.returncode != 0 or Path((toplevel.stdout or "").rstrip("\n")).resolve() != workspace:
-        return False  # Git would find the checkout around a plain directory and answer for that one.
+    if not is_registered_worktree(config_path(config, "status_file").parent.resolve(), Path(str(metadata["workspace_root"]))):
+        return False
     launched_on = str(metadata.get("task_branch") or "").strip()
     if not launched_on:
         return not metadata.get("dispatch_task_id")  # Only a run without a card has a workspace without either.
     return launched_on == (_current_branch(workspace) or _current_commit(workspace))
 
 
+def _directory_identity(path: Path) -> tuple[int, int, int] | None:
+    """What is at ``path`` itself, not where a link there leads; None if there is nothing."""
+    try:
+        found = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return found.st_dev, found.st_ino, found.st_mode
+
+
+def _workspace_is_as_provisioned(
+    config: dict[str, Any], metadata: Mapping[str, Any], provisioned: tuple[int, int, int] | None,
+) -> bool:
+    """Whether a first dispatch or a retry still gets the workspace that was made for it.
+
+    Only a repository has worktrees to compare with. Without one no isolated
+    workspace can be provisioned here, so one that was named by someone else has
+    to be the very same directory it was then.
+    """
+    if (config_path(config, "status_file").parent / ".git").exists():
+        return _workspace_is_as_launched(config, metadata)
+    return _directory_identity(Path(str(metadata["workspace_root"]))) == provisioned
+
+
 def _workspace_is_in_use(
     config: dict[str, Any],
     state: Mapping[str, Any],
-    run_id: str,
+    run_id: str | None,
     workspace: Path,
     task_map: Mapping[str, Mapping[str, Any]],
+    *,
+    beside_task_id: str | None = None,
 ) -> bool:
-    """Whether another attempt, of any card, may still be at work in this worktree."""
-    disk_workers, _, disk_evidence = _load_disk_leases(config, required=True)
+    """Whether another attempt, of any card, may still be at work in this worktree.
+
+    With ``beside_task_id`` only a writer of another card counts; what the card's
+    own attempts allow is judged by ``_same_task_delivery_conflict``.
+    """
+    disk_workers, _, disk_evidence = _load_disk_leases(
+        config, required=beside_task_id is None or isinstance(state, RuntimeState) and state.on_disk
+    )
     return any(
         other_id != run_id
+        and not (beside_task_id and (_worker_task_id(other) == beside_task_id or _worker_is_read_only(other)))
         and (
             _worker_may_still_run(other)
             or _delivery_unaccounted(other_id, other, task_map.get(_worker_task_id(other)))
@@ -6817,21 +6910,30 @@ def _resume_refusal(
         return "attempt_ended_elsewhere"
     try:
         with approval_repository(config).lock():
-            approvals = load_approval_state(config)
+            approvals = _read_approvals(config)
     except (OSError, ValueError):
         return "resource_admission:approval_state_unreadable"
     history = [item for item in approvals["history"] if item.get("worker_run_id") == run_id]
     if (
-        any(item.get("worker_run_id") == run_id for item in approvals["pending"])
+        # An open request that does not say whose it is could be this attempt's.
+        any(
+            item.get("worker_run_id") in (None, "", run_id) or item.get("approval_id") in (None, "", approval_id)
+            for item in approvals["pending"]
+        )
         or not history
         or history[-1].get("approval_id") != approval_id
-        or history[-1].get("decision") != "allow"
+        or any(
+            item.get("decision") != "allow" or item.get("worker_run_id") != run_id
+            for item in approvals["history"] if item.get("approval_id") == approval_id
+        )
     ):
         return "resource_admission:approval_changed"  # The next poll reads the new decision.
     task_id = str(worker.get("task_id") or "")
     if history[-1].get("task_id") not in (None, "", task_id):
         return "approval_for_another_task"
     launched = _launch_metadata(config, worker)
+    if misnamed_card(worker.get("task_id"), _snapshot_task(worker), launched.get("handoff"), launched.get("dispatch_task_id")):
+        return "dispatch_card_not_named"
     if not delivery_workspace_root(config, launched).is_dir():
         return "resume_workspace_missing"
     if not _workspace_is_as_launched(config, launched):
@@ -7375,6 +7477,13 @@ def poll_workers(
     changed = False
     if runtime_state_lost(config, state):
         return False  # What this copy remembers may be over; the save says why nothing moves.
+    try:
+        _read_approvals(config)
+    except KeyError:
+        pass  # No approval queue is configured.
+    except (OSError, ValueError) as exc:
+        console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
+        return False
     approval_state = load_approval_state(config)
     status = _load_dispatch_board(config)
     if status is None:
@@ -8158,10 +8267,17 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
     queued = metadata.get("task") if isinstance(metadata, dict) else None
     if queued is None:
         queued = event.get("task")
+    watched = _legacy_task_wakeup(reason)
+    misnamed = misnamed_card(
+        event.get("task_id"), queued, metadata.get("handoff") if isinstance(metadata, dict) else None,
+        required=watched or reason in TASK_DISPATCH_REASONS,
+    )
+    if misnamed:
+        return f"Skipped queued wake event for {event.get('target_agent')} ({reason}): {misnamed}."
     if live_task is not None and str(live_task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES:
         return f"Skipped stale queued wake event for {task_id}: task is closed ({live_task.get('status')})."
     if reason not in TASK_DISPATCH_REASONS:
-        if _legacy_task_wakeup(reason):
+        if watched or wakeup_needs_seat(reason, metadata, live_task):
             if live_task is None and task_map:
                 return f"Skipped stale queued wake event for {task_id}: task no longer exists on board."
             if live_task is not None and _legacy_wakeup_held(live_task, queued):
@@ -8170,7 +8286,7 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
                 return f"Skipped stale queued wake event for {task_id}: its seat is no longer {event.get('target_agent')}."
             if live_task is not None and not isinstance(queued, Mapping):
                 return f"Skipped stale queued wake event for {task_id}: missing or unrecognized task snapshot."
-            if live_task is not None and _legacy_wakeup_decision(
+            if live_task is not None and wakeup_decision(
                 config, event.get("target_agent"), live_task, task_map
             )[0] is None:
                 return f"Skipped stale queued wake event for {task_id}: {event.get('target_agent')} may not work on it now."

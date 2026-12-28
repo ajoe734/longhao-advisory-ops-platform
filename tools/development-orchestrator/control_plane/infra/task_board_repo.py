@@ -6,7 +6,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 try:
     import fcntl
@@ -79,17 +79,30 @@ def parse_single_object(text: str) -> dict[str, Any]:
     return document
 
 
-def read_task_board(status_file: Path) -> dict[str, Any]:
-    """The board as written; empty if the file is missing or empty."""
+def _refuse_repeated_cards(board: Mapping[str, Any], schema: Mapping[str, Any]) -> None:
+    """Two records of one card cannot both be current, and each reader would pick its own."""
+    cards = board.get(str(schema.get("tasks_path") or "tasks"))
+    seen: set[str] = set()
+    for card in cards if isinstance(cards, list) else []:
+        card_id = str((card.get(str(schema.get("task_id_field") or "id")) if isinstance(card, dict) else None) or "").strip()
+        if card_id and card_id in seen:
+            raise ValueError(f"card {card_id} appears twice")
+        seen.add(card_id)
+
+
+def read_task_board(status_file: Path, schema: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The board as written, with every card once; empty if the file is missing or empty."""
     try:
         text = status_file.read_text(encoding="utf-8")
-        return parse_single_object(text) if text.strip() else {}
+        board = parse_single_object(text) if text.strip() else {}
+        _refuse_repeated_cards(board, schema or {})
+        return board
     except FileNotFoundError:
         return {}
     except ValueError as exc:
         raise TaskBoardUnreadable(
             f"task board {status_file} is damaged ({exc}); nothing is dispatched or changed until it is one JSON "
-            "object again"
+            "object with every card once"
         ) from exc
 
 

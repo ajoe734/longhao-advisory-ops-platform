@@ -807,6 +807,28 @@ def resolve_dispatch_target(
     return None
 
 
+def misnamed_card(
+    task_id: Any, task: Any, handoff: Any = None, bound_task_id: Any = None, *, required: bool = False,
+) -> str | None:
+    """Why a delivery does not say whose card it carries, or None.
+
+    The checks, the lease and the workspace all go by the card a delivery names.
+    One that brings a card, or scopes, under no name or under another one would
+    get past them, so whatever it brings has to agree with that name.
+    ``required`` is for a delivery that is about a card even if it brings none.
+    """
+    if task and not isinstance(task, Mapping):
+        return "its card is not a record"
+    brought = [
+        source.get(key) for source, key in ((task, "id"), (handoff, "task_id")) if isinstance(source, Mapping)
+    ] + [bound_task_id]
+    names = [name for name in brought if name not in (None, "")]
+    if not isinstance(task_id, str) or not task_id.strip():
+        return "it names no card" if required or task or names else None
+    others = [name for name in names if name != task_id]
+    return f"it names {task_id} and brings {others[0]!r}" if others else None
+
+
 def ready_dispatch_signature(
     task: TaskRecord | Mapping[str, Any],
     reason: DispatchReason | str,

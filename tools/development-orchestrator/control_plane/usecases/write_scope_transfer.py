@@ -24,7 +24,8 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
-from common import activity_log_archive_dir, hold_jsonl_lock
+from branch_routing import route_task
+from common import activity_log_archive_dir, deep_merge, hold_jsonl_lock
 from control_plane.domain.dispatch_policy import (
     is_failed_evidence_request,
     review_allows_current_merge,
@@ -1278,11 +1279,16 @@ def _effective_worker_write_scopes(
     return list(dict.fromkeys(scopes))
 
 
+def _explicit_task_branches(task: Mapping[str, Any]) -> set[str]:
+    named = {str(task.get(key) or "").strip() for key in ("execution_branch", "candidate_branch")}
+    return named - {"", "not_applicable"}
+
+
 def _task_branch_matches(branch: str, task_id: str, explicit_branches: AbstractSet[str]) -> bool:
-    if not branch or branch in {"dev", "main", "master"}:
-        return False
-    if branch in explicit_branches:
+    if branch and branch in explicit_branches:
         return True
+    if not branch or branch in {"dev", "main", "master"}:
+        return False  # Everyone's, unless the card itself was sent there.
     slug = task_id.lower()
     return branch.lower() == slug or branch.lower().endswith(f"/{slug}")
 
@@ -1333,6 +1339,48 @@ def _registered_worktrees(repo_root: Path) -> list[dict[str, str]]:
     if current:
         registered_wts.append(current)
     return registered_wts
+
+
+def registered_place(path: Path) -> Path:
+    """``path`` with its directory resolved, but not what it may itself be a link to."""
+    return path.parent.resolve() / path.name
+
+
+def is_registered_worktree(repo_root: Path, path: Path) -> bool:
+    """Whether what is at ``path`` is the worktree this repository registered there.
+
+    A link, another repository or a plain directory can stand in its place while
+    the worktree and whatever is unsaved in it are somewhere else. Git answers
+    for whatever it finds, so ask it which repository, which registration, and
+    where that one belongs.
+    """
+    def git_dirs(directory: Path) -> tuple[Path, Path, Path] | None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(directory), "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"],
+                capture_output=True, check=False, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        lines = os.fsdecode(proc.stdout).splitlines()
+        if proc.returncode != 0 or len(lines) != 3:
+            return None
+        return Path(lines[0]).resolve(), Path(lines[1]).resolve(), (directory / lines[2]).resolve()
+
+    place = registered_place(path)
+    if place.is_symlink() or not place.is_dir():
+        return False
+    found, ours = git_dirs(place), git_dirs(repo_root)
+    if found is None or ours is None:
+        return False
+    toplevel, git_dir, common_dir = found
+    if toplevel != place or common_dir != ours[2] or git_dir == common_dir:
+        return False
+    try:
+        registered = (git_dir / "gitdir").read_text(encoding="utf-8").rstrip("\n")
+    except (OSError, ValueError):
+        return False
+    return registered_place((git_dir / registered).parent) == place
 
 
 def _refuse_missing_registered_worktree(path: Path, task_id: str) -> None:
@@ -1417,11 +1465,7 @@ def _guard_task_git_workspaces_and_branches(
     ]
     for tid in dict.fromkeys(task_ids):
         task = tasks_by_id[tid]
-        explicit_branches: set[str] = set()
-        for key in ("execution_branch", "candidate_branch"):
-            raw = str(task.get(key) or "").strip()
-            if raw and raw not in {"not_applicable", "dev", "main", "master"}:
-                explicit_branches.add(raw)
+        explicit_branches = _explicit_task_branches(task)
         wt_name_re = _task_worktree_name_re(tid)
 
         for wt in registered_wts:
@@ -1431,7 +1475,8 @@ def _guard_task_git_workspaces_and_branches(
             wt_path = Path(wt_raw).expanduser()
             wt_resolved = wt_path.resolve()
             wt_branch = wt.get("branch", "")
-            if wt_resolved == repo_resolved:
+            # By where it was registered: a link may lead here from the place of a worktree that is gone.
+            if registered_place(wt_path) == repo_resolved:
                 if _task_branch_matches(wt_branch, tid, explicit_branches):
                     _check_shared_checkout_saved(repo_root, tid, wt_branch, both_scopes)
                 continue
@@ -1444,6 +1489,12 @@ def _guard_task_git_workspaces_and_branches(
                 )
             if not wt_path.exists():
                 _refuse_missing_registered_worktree(wt_path, tid)
+            if not is_registered_worktree(repo_root, wt_path):
+                raise SystemExit(
+                    f"Cannot verify registered worktree {wt_path} for {tid}: something else is in its place, so nothing "
+                    "accounts for unsaved work in it. Put it back, or once nothing in it is needed remove what is there "
+                    "and run git worktree prune"
+                )
             _check_worker_worktree_clean(wt_path, tid, task, worker=None, repo_root=repo_root)
 
         for branch in local_branches:
@@ -2426,7 +2477,9 @@ def locked_transfer_commit_guards(
                     context=f"remaining_scopes[{norm_dir}]",
                 )
                 transferred_in_dir = [t for t in norm_transferred if scopes_overlap(norm_dir, t)]
-                observed_now = _verify_lossless_directory_split(repo_root, norm_dir, transferred_in_dir, rem_list)
+                observed_now = _verify_lossless_directory_split(
+                    repo_root, norm_dir, transferred_in_dir, rem_list, _worker_commits(repo_root, (source, target)),
+                )
                 if split_observations is not None and norm_dir in split_observations:
                     expected_set = frozenset(split_observations[norm_dir])
                     if observed_now != expected_set:
@@ -2502,11 +2555,85 @@ def _raise_walk_error(exc: OSError) -> None:
     raise SystemExit(f"Cannot enumerate directory for lossless split: {exc}") from exc
 
 
+def _git_listed_files(repo_root: Path, dir_scope: str, command: Sequence[str]) -> set[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), *command], capture_output=True, check=False, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: {exc}") from exc
+    if proc.returncode != 0:
+        err_text = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+        raise SystemExit(f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: {err_text}")
+    files: set[str] = set()
+    for raw_entry in proc.stdout.split(b"\x00"):
+        try:
+            files.add(raw_entry.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise SystemExit(
+                f"Cannot decode git-tracked path for lossless split {dir_scope!r}: {raw_entry!r}"
+            ) from exc
+    return files - {""}
+
+
+def _worker_commits(repo_root: Path, tasks: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The commits a worker of one of these cards can be started on.
+
+    A dispatch takes the card's branch if there is one, here or on origin, and
+    the integration branch otherwise. The main checkout is on whatever someone
+    last needed there, so its files say little about what a worker will find.
+    """
+    if not (repo_root / ".git").exists():
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "for-each-ref", "--format=%(objectname) %(refname)",
+             "refs/heads", "refs/remotes/origin"],
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Cannot enumerate the branches workers start on at {repo_root}: {exc}") from exc
+    if proc.returncode != 0:
+        raise SystemExit(f"Cannot enumerate the branches workers start on at {repo_root}: {proc.stderr.strip()}")
+    local: dict[str, str] = {}
+    published: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        commit, _, ref = line.partition(" ")
+        if ref.startswith("refs/heads/"):
+            local[ref[len("refs/heads/"):]] = commit
+        else:
+            published[ref[len("refs/remotes/origin/"):]] = commit
+
+    config: dict[str, Any] = {}
+    for name in ("config.json", "config.local.json"):
+        path = repo_root / ".orchestrator" / name
+        try:
+            config = deep_merge(config, json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Cannot tell which branch workers start on from {path}: {exc}") from exc
+    commits: list[str] = []
+    for task in tasks:
+        task_id = str(task.get("id") or "").strip()
+        base = route_task(task_id, config=config).base_branch
+        commits.append(published.get(base) or local.get(base) or "")
+        explicit = _explicit_task_branches(task)
+        commits.extend(
+            commit
+            for branches in (local, published)
+            for branch, commit in branches.items()
+            if _task_branch_matches(branch, task_id, explicit)
+        )
+    return [commit for commit in dict.fromkeys(commits) if commit]
+
+
 def _verify_lossless_directory_split(
     repo_root: Path,
     dir_scope: str,
     transferred_in_dir: Sequence[str],
     remaining_in_dir: Sequence[str],
+    worker_commits: Sequence[str],
 ) -> frozenset[str]:
     rel_dir = dir_scope[:-3] if dir_scope.endswith("/**") else dir_scope.rstrip("/")
     dir_path = repo_root / rel_dir
@@ -2531,33 +2658,15 @@ def _verify_lossless_directory_split(
         ) from exc
 
     if (repo_root / ".git").exists():
-        try:
-            ls_proc = subprocess.run(
-                ["git", "-C", str(repo_root), "ls-files", "-z", "--", rel_dir],
-                capture_output=True,
-                check=False,
-                timeout=15,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise SystemExit(
-                f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: {exc}"
-            ) from exc
-        if ls_proc.returncode != 0:
-            err_text = (ls_proc.stderr or ls_proc.stdout or b"").decode("utf-8", errors="replace").strip()
-            raise SystemExit(
-                f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: {err_text}"
-            )
-        for raw_entry in ls_proc.stdout.split(b"\x00"):
-            if not raw_entry:
-                continue
-            try:
-                decoded = raw_entry.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise SystemExit(
-                    f"Cannot decode git-tracked path for lossless split {dir_scope!r}: {raw_entry!r}"
-                ) from exc
-            if decoded:
-                existing_files.add(decoded)
+        existing_files |= _git_listed_files(repo_root, dir_scope, ["ls-files", "-z", "--", rel_dir])
+        for commit in worker_commits:
+            existing_files |= {
+                path
+                for path in _git_listed_files(
+                    repo_root, dir_scope, ["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit, "--", f"{rel_dir}/"]
+                )
+                if path.startswith(f"{rel_dir}/")
+            }
 
     if not existing_files:
         raise SystemExit(
@@ -2823,7 +2932,9 @@ def execute_write_scope_transfer(
                 if rem_scope not in new_source_scopes:
                     new_source_scopes.append(rem_scope)
                 all_new_remaining.append(rem_scope)
-            observed = _verify_lossless_directory_split(repo_root, src_scope, overlapping, rem_list)
+            observed = _verify_lossless_directory_split(
+                repo_root, src_scope, overlapping, rem_list, _worker_commits(repo_root, (source, target)),
+            )
             split_observations[src_scope] = sorted(observed)
             used_remaining_keys.add(src_scope)
             applied_remaining[src_scope] = list(rem_list)
