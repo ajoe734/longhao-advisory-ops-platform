@@ -1795,7 +1795,7 @@ def _store(db, tenant, app_id, sync: dict) -> None:
             VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
             """,
             (tenant, app_id, f"sync-{uuid4().hex}", sync["state"], json.dumps(entitlements), json.dumps(portfolios),
-             int("submitted_at" in sync), sync.get("submitted_at"), sync["last_checked_at"], sync["next_check_at"],
+             int("submitted_at" in sync), sync.get("submitted_at"), sync.get("last_checked_at"), sync["next_check_at"],
              sync.get("escalation_required_at"), sync.get("backfilled_at"), *saved_receipt),
         )
         return
@@ -1805,7 +1805,7 @@ def _store(db, tenant, app_id, sync: dict) -> None:
            SET last_checked_at = %s, next_check_at = %s, escalation_required_at = %s, lookup_count = lookup_count + 1
          WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
         """,
-        (sync["last_checked_at"], sync["next_check_at"], sync.get("escalation_required_at"), tenant, app_id, stored[0]),
+        (sync.get("last_checked_at"), sync["next_check_at"], sync.get("escalation_required_at"), tenant, app_id, stored[0]),
     )
     if receipt:
         db.execute(
@@ -2453,3 +2453,46 @@ def test_period_receipts_and_retries_are_isolated_across_reconnect(pg_env, clock
     assert _load(pg_env, tenant, app, (original,)) == old
     assert _load(pg_env, tenant, app, service.active) == _in_memory(service)
     assert _in_memory(service)["receipt"]["entitlement_ids"] == [str(entitlement)]
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+def test_initial_lookup_outage_keeps_pending_plan_until_answer(pg_env, clock, monkeypatch, backfill):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app_id, entitlement, _ = _bound_application(pg_env)
+    service = _LiveSync(tenant, fa["customer_1"], app_id, entitlement)
+    provider = service.legendflow
+    provider.mode = "unknown"
+
+    def unavailable(*_):
+        raise ConnectionError("synthetic outage")
+
+    def check():
+        service.sync_active()
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            _store(db, tenant, app_id, service.sync[service.key])
+        saved = _load(pg_env, tenant, app_id)
+        assert saved == _in_memory(service)
+        return saved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "lookup", unavailable)
+        first = check()
+        assert first["state"] == "pending" and "last_checked_at" not in first
+        clock.at = first["next_check_at"]
+        due = check()
+        assert due["escalation_required_at"] == clock.at and due["next_check_at"] > clock.at
+        assert not provider.submissions
+        with pytest.raises(CheckViolation), _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            _insert_retry(db, tenant, fa["actor_id"], app_id, key="premature-retry", evidence="early", at=clock.at)
+
+    clock.at += timedelta(minutes=1)
+    if backfill:
+        provider.acknowledge(*service.key, service.active, MODEL_REFS)
+    answered = check()
+    assert answered["state"] == ("acknowledged" if backfill else "unknown")
+    assert answered["escalation_required_at"] == due["escalation_required_at"]
+    assert len(provider.submissions) == int(not backfill)
+    with pytest.raises(CheckViolation), _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        db.execute("UPDATE contract.subscription_activation_sync SET state='pending', last_checked_at=NULL "
+                   "WHERE tenant_id=%s AND application_id=%s", (tenant, app_id))
