@@ -1388,8 +1388,8 @@ def _delivery_still_open(run_id: str, worker: Mapping[str, Any], task: Mapping[s
 
 def _settle_delivery_hint(run_id: str, task_id: str) -> str:
     return (
-        f"once it is confirmed finished, record its outcome with "
-        f"ORCH_RUN_ID={run_id} ai-status.sh blocker {task_id} ..."
+        f"once it is confirmed finished, the owner of the card records its outcome with "
+        f"ORCH_RUN_ID={run_id} ai-status.sh blocker {task_id} <reason> <waiting-for>"
     )
 
 
@@ -2729,7 +2729,7 @@ def _transfer_id_exists_in_log_unlocked(log_path: Path, transfer_id: str) -> boo
     try:
         # A writer can die inside a multi-byte character; that must not hide the other records.
         lines = log_path.read_bytes().decode("utf-8", errors="replace").splitlines()
-    except OSError:
+    except FileNotFoundError:
         return False
     for line in lines:
         for item in _decode_json_objects_from_line(line):
@@ -2760,26 +2760,42 @@ def _transfer_id_archived_in(status_file: Path, transfer_id: str) -> str | None:
     log into compressed segments. An archive that cannot be read may hold the
     id, so it refuses the transfer instead of passing for a clean search.
     """
-    root = status_file.resolve().parent
-    log_path = _audit_log_path(status_file)
+    return _commit_archived_in(status_file, transfer_id) or _audit_archived_in(status_file, transfer_id)
+
+
+def _archive_needle(transfer_id: str) -> bytes:
     # Both writers use ensure_ascii=False, so an id appears in its plain JSON form.
-    needle = json.dumps(transfer_id, ensure_ascii=False).encode("utf-8")
-    task_archive = root / "ai-task-archive.jsonl"
+    return json.dumps(transfer_id, ensure_ascii=False).encode("utf-8")
+
+
+def _commit_archived_in(status_file: Path, transfer_id: str) -> str | None:
+    """Name the task archive if a card in it carries this transfer in its history."""
+    task_archive = status_file.resolve().parent / "ai-task-archive.jsonl"
+    try:
+        if not task_archive.exists():
+            return None
+        with task_archive.open("rb") as handle:
+            for record in _records_mentioning(handle, _archive_needle(transfer_id)):
+                history = record.get("write_scope_transfer_history")
+                if isinstance(history, list) and any(
+                    isinstance(item, Mapping) and item.get("transfer_id") == transfer_id for item in history
+                ):
+                    return task_archive.name
+    except OSError as exc:
+        raise SystemExit(f"Cannot verify transfer_id against archive {task_archive}: {exc}") from exc
+    return None
+
+
+def _audit_archived_in(status_file: Path, transfer_id: str) -> str | None:
+    """Name the rotated activity-log segment that holds the audit record of this transfer."""
+    log_path = _audit_log_path(status_file)
+    source = activity_log_archive_dir(log_path)
     # Rotation runs under the log lock; holding it keeps the segment list stable.
     with _hold_log_lock(log_path):
-        source = task_archive
         try:
-            if task_archive.exists():
-                with task_archive.open("rb") as handle:
-                    for record in _records_mentioning(handle, needle):
-                        history = record.get("write_scope_transfer_history")
-                        if isinstance(history, list) and any(
-                            isinstance(item, Mapping) and item.get("transfer_id") == transfer_id for item in history
-                        ):
-                            return task_archive.name
-            for source in sorted(activity_log_archive_dir(log_path).glob(f"{log_path.stem}-*{log_path.suffix}.gz")):
+            for source in sorted(source.glob(f"{log_path.stem}-*{log_path.suffix}.gz")):
                 with gzip.open(source, "rb") as handle:
-                    for record in _records_mentioning(handle, needle):
+                    for record in _records_mentioning(handle, _archive_needle(transfer_id)):
                         if record.get("type") == "write_scope_transfer" and record.get("transfer_id") == transfer_id:
                             return source.name
         except (OSError, EOFError, zlib.error) as exc:
@@ -2923,10 +2939,11 @@ def write_pending_transfer_audit_sidecar(status_file: Path, entry: Mapping[str, 
     if sidecar.exists():
         try:
             loaded = json.loads(sidecar.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                existing = [item for item in loaded if isinstance(item, dict)]
-        except (OSError, ValueError):
-            existing = []
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Cannot keep pending transfer audits at {sidecar}: {exc}") from exc
+        if not isinstance(loaded, list):
+            raise SystemExit(f"Cannot keep pending transfer audits at {sidecar}: expected a list")
+        existing = [item for item in loaded if isinstance(item, dict)]
     clean_entry = {k: v for k, v in entry.items() if not str(k).startswith("_")}
     transfer_id = str(clean_entry.get("transfer_id") or "").strip()
     if not any(str(item.get("transfer_id") or "").strip() == transfer_id for item in existing):
@@ -2954,7 +2971,12 @@ def clear_pending_transfer_audit_sidecar(status_file: Path, transfer_id: str) ->
 
 
 def reconcile_pending_transfer_audits(status_file: Path, state: Mapping[str, Any]) -> int:
-    """Flush any committed transfer audit entries recorded in the recovery sidecar."""
+    """Flush any committed transfer audit entries recorded in the recovery sidecar.
+
+    Retention may have moved the cards or the audit record into an archive since.
+    An entry leaves the sidecar only once its audit record is found, or neither
+    the board nor the task archive knows the transfer.
+    """
     sidecar = _pending_audit_sidecar_path(status_file)
     if not sidecar.exists():
         return 0
@@ -2984,17 +3006,19 @@ def reconcile_pending_transfer_audits(status_file: Path, state: Mapping[str, Any
         if not isinstance(item, dict):
             continue
         tid = str(item.get("transfer_id") or "").strip()
-        if not tid or tid not in committed_ids:
-            # Transfer was rolled back or entry is unattributable; drop safely.
+        if not tid:
             continue
         try:
+            # Records only move from the live log to a segment, so this order cannot miss one in between.
+            if _transfer_id_in_audit_log(status_file, tid) or _audit_archived_in(status_file, tid):
+                flushed += 1
+                continue
+            if tid not in committed_ids and _commit_archived_in(status_file, tid) is None:
+                continue  # The board write was rolled back.
             append_transfer_audit_log(status_file, item)
             flushed += 1
-        except OSError:
-            if transfer_id_in_audit_log(status_file, tid):
-                flushed += 1
-            else:
-                remaining.append(item)
+        except (OSError, SystemExit):
+            remaining.append(item)  # Unknown is not settled; the next command tries again.
 
     _atomic_write_sidecar(sidecar, remaining)
     return flushed
