@@ -326,3 +326,167 @@ run_crm_regression $(awk '/^FAILED qa/{print $2}' /tmp/ux16-521386.log) qa/test_
 | qa/test_ux_v5_opportunity.py qa/test_ux_v4_crm.py qa/test_ux_v4_uat.py qa/test_ux_v4_finance.py qa/test_synthetic_world.py tests/diagnostics/test_ux5_bonus_refund_chain.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py | 0 | 155 過，包含前輪 18 個公開契約反例 |
 
 `python3 scripts/validate_docs.py` 與 `python3 scripts/validate_contracts.py` 均退出 0，涵蓋 321 操作、634 schemas、76 事件、584 正例、597 反例。未新增 migration 或正式 HTTP 欄位。上限、冷卻期與審核角色仍待核定。Antigravity 前輪提醒 _comparison_limits 在同月多客群可能額外列出跨群 multiple_changes，留母卡正式整合時確認。UX5-ATTRIBUTION 仍接回公開契約、實際畫面、跨模組及外部驗收。本機未跑瀏覽器或外部服務。新候選需重新審查，保留 Claude 獨審要求，資格及容量交由原生入口核定。同版完整 CI 由 PR 觸發，結果另見候選紀錄。
+
+## UX5-ATTRIBUTION-DEV-17｜撤約後退款的期間回歸
+
+本節更新 [UC-12 工作包](../../../project/ux-v5-workpackets/UX5-ATTRIBUTION.md) §4 的工程證據。前文各輪結果保留在當時版本。這次只修 G14 的合成月結，未修改正式認列、佣金、歸屬、QA helper、HTTP、事件、資料庫或畫面。無 migration 或回填。
+
+- 分支 `codex/ux5-attribution-dev-17`，基準 `origin/dev` **`04403c090d633c0a865cdd1f23fa7d3928461351`**（含 #678、#665）。
+- [G14](test_ux5_attribution_crm_flows.py) 修正 `3b2bc291a57cd660dcc82108658064320413b069`，加入[期間回歸](test_ux5_attribution_refund_periods.py) 後的測試版 **`35f404f706b407243f6d86b1616fe3eb446cddfc`**。其後只補本文。最終 head、快速檢查與交審版本見同一 PR 及本卡 handoff。兩次 checkpoint 均未交審。
+- 2026-12-28 UTC 原案退出 1。原 `Desk.month_close` 取 `[2026-12-01, 2027-01-01)`，新契約只認列 TWD 125（`--showlocals --tb=long` 的 `_closed.recognized`）。`test_ux5_attribution_crm_flows.py:59` → `qa/test_ux_v4_finance.py:94` → `synthetic_seed.py:84`，在預覽即中止，未到歸屬斷言。
+
+```text
+SeedError: finance-operator POST  /finance/refunds/preview -> 409
+code = refund_allocation_exceeds_source
+detail = refund exceeds original recognition balance
+retryable = false
+```
+
+`synthetic_seed.close_month` 把 `_month(s.now)` 送往 M14 及 M12。M14 `recognition.select` 依服務期間交集按日計算，`traceability.validate_refund_allocations` 依原認列餘額限制已賺取沖回。比照 [公司名單 C-E03](../ownership_pool/test_ux5_attribution_subflow_behavior.py)，只有月結使用 [earned_refund_window](../../../qa/test_ux_v4_finance.py) 的四週輸入。實際截止時間、服務規則及核決程序不變。
+
+### 呼叫盤點與斷言
+
+在基準與測試版各核對 `git grep -niE 'month_close|close_month|_month\b|seed_app|recogn[i]|revenue|earned|refund|reversal|reversed|approve_and_send|send_callback|termination_request|\.terminate\(|認列|退款|沖回' -- tests/modules/crm`。A、O、W 沿用 DEV-16 縮寫。
+
+| 入口 | 判斷與結果 |
+| --- | --- |
+| A `test_g14_a_partial_refund_after_termination_keeps_the_original_ruling` | 原組唯一先認列再退已賺取款項的案例。S01 成交、主管核定、四週月結，離開 context 後撤約。按原 `recognition_id` 預覽 500、`earned=500`、異人覆核、假供應者執行、500 回呼 `accepted`。公開原成交 ID、approved、促成人、成功 1 保留，不洩漏提案欄位。內部 `attribution_preview()` 核對同一退款與成交、reversed、原與有效分母均 6、成功 1、沖回 1、淨成功 0。 |
+| 新檔 `test_interrupted_refund_close_restores_the_next_calendar_run` | 每日兩次 `Desk.month_close`。首次使用同一 helper，第二次刻意走一般曆月。空白合成世界以實際 POST 建立收入批次，只在收集覆核證據的 `desk.asset` 注入中斷。確認原函式身分已還原，再按不同 ID 從 GET /finance/revenue-runs 讀回兩組起訖。這五例驗證輸入與隔離，完整退款另跑下表的 G14。 |
+| W `test_refund_confirmed_reverses_an_approved_conversion`、`test_refund_confirmed_for_unknown_contract_is_a_no_op` | 直接送 `finance.refund_confirmed` 至 consumer，核對一次沖回、重送去重與未知契約。沒有收入批次或退款申請。 |
+| `test_crm_uat.py` 兩個 UAT-011 終止事件、`test_ux5_paid_renewal.py` 的 nonrenewal、`termination.py` | 前三處均為 `refund_evaluation_required=False`。共用 notice 只傳旗標與終止證據。續期付款不做認列。O 的 registered termination 驗停止招攬，`test_published_contract_rejects_proposal_writes_and_projects_shared_receipts` 驗公開欄位隔離。均不套用期間。 |
+| 範圍外比對 | 公司名單 C-E03 是先退後撤，已限月結套用 helper。C-N01、C-E01、F-N01、F-E05 只讀獎金或受領人。DEV-13 文件內的舊 G14 是歷史反例。財務 QA 的 platform 已套用 helper，另驗超額 409、原交易不變、供應者零新增提交與回呼去重。未修改這些入口。 |
+
+### 日期對照與可重跑命令
+
+每格都是獨立行程跑同一 G14，全程經合成身分、行程內 TestClient、正式 M10/M14 命令與回呼。固定時鐘只用於本機比對，採 [LEDGER 的臨時時鐘套件](../finance/ux5-ledger-difference.md) `time-machine==3.6.0`，未新增專案相依。失敗均為上述預覽 409。每次明選一案，均零略過、零未選、零 xfail。
+
+| UTC 起日 | 基準結果／退出碼 | 測試版結果／退出碼 | 修正後不含迄日 | 中斷後下一次一般月結 |
+| --- | --- | --- | --- | --- |
+| 2024-02-29 | 1 敗／1 | 1 過／0 | 2024-03-28 | 02-01 至 03-01 |
+| 2025-02-28 | 1 敗／1 | 1 過／0 | 2025-03-28 | 02-01 至 03-01 |
+| 2026-12-31 | 1 敗／1 | 1 過／0 | 2027-01-28 | 12-01 至次年 01-01 |
+| 2027-01-01 | 1 過／0 | 1 過／0 | 2027-01-29 | 01-01 至 02-01 |
+| 2027-04-30 | 1 敗／1 | 1 過／0 | 2027-05-28 | 04-01 至 05-01 |
+
+使用專案虛擬環境 Python 3.12.3、pytest 9.2.0、Node 22.23.5。於各版本根目錄執行，`clock_dir` 指臨時安裝目錄。日期迴圈逐筆讀取 pytest 退出碼。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+G14=tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling
+DATES=tests/modules/crm/test_ux5_attribution_refund_periods.py
+run_crm_regression() { python3 -m pytest -q -ra --tb=short -p no:cacheprovider "$@"; }
+run_crm_regression "$G14"
+# 如需重建本機固定時鐘環境
+# clock_dir=$(mktemp -d)
+# python3 -m pip install --target "$clock_dir" time-machine==3.6.0
+run_g14_day() {
+  PYTHONPATH="$clock_dir:$PYTHONPATH" python3 -c '
+import sys, time_machine, pytest
+with time_machine.travel(sys.argv[1]+"T08:00:00+00:00", tick=True):
+    sys.exit(pytest.main(["-q","-ra","--tb=short","-p","no:cacheprovider",sys.argv[2]]))
+' "$1" "$G14"
+}
+for day in 2026-12-31 2027-01-01 2024-02-29 2025-02-28 2027-04-30; do
+  run_g14_day "$day"
+  echo "$day exit=$?"
+done
+```
+
+下表每列以 `run_crm_regression` 加所列參數獨立執行。除標示外版本為 `35f404f7`，各列有重疊，不加總。全部 0 skip、0 xfail，無收集錯誤。FastAPI 兩則棄用警告，固定時鐘另有 pytest 已匯入套件的 assertion rewrite 警告。
+
+| 驗收／命令參數 | 通過 | 失敗 | 未選 | 退出碼 |
+| --- | ---: | ---: | ---: | ---: |
+| `"$G14"`，原基準 → `3b2bc291`，未換時鐘 | 0 → 1 | 1 → 0 | 0 | 1 → 0 |
+| `"$DATES"`，新增五例，提交前與測試版內容相同 | 5 | 0 | 0 | 0 |
+| `tests/modules/crm` 完整實跑 387.74 秒，含上述六例及 S11 jsdom | 235 | 0 | 0 | 0 |
+| `qa/test_ux_v4_finance.py::test_earned_refund_window_restores_calendar_close_after_interruption` | 5 | 0 | 0 | 0 |
+| `qa/test_ux_v4_finance.py` 含上述五例與 UC16 超額拒絕 | 11 | 0 | 0 | 0 |
+| `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py::test_c_e03_refund_and_termination_only_add_an_adjustment` | 1 | 0 | 0 | 0 |
+| `tests/modules/ownership_pool/test_ux5_{attribution_subflow_behavior,recorded_gap_fix,pool_policy_lifecycle}.py` | 64 | 0 | 0 | 0 |
+| `tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 1 | 0 | 49 | 0 |
+| `tests/modules/analytics/test_ux5_improvement_handoff_http.py::test_submit_without_target`（G16 負例） | 1 | 0 | 0 | 0 |
+| `tests/modules/ux5_ledger/test_ux5_subflow_behavior.py::test_fixed_b_n01_an_annual_prepayment_is_not_earned_in_its_first_month` 與同檔 `::test_b_n01_forty_days_across_two_closes_reconcile_to_the_payment` | 2 | 0 | 0 | 0 |
+| 下方另抽 DEV-13 文件反例，非 CRM 套件。G27 過，G12、G13、G15 仍敗 | 1 | 3 | 25 | 1 |
+
+```bash
+python3 -c '
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import sys, pytest
+md = Path("tests/modules/ownership_pool/ux5-attribution-subflow-behavior.md").read_text()
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "test_uc12.py"
+    path.write_text(md.split("```python\n")[1].split("```")[0])
+    sys.exit(pytest.main(["-q", "-ra", "--tb=short", "-p", "no:cacheprovider", "--rootdir=.", str(path), "-k", "g12 or g13 or g15 or g27"]))
+'
+```
+
+### UC-12 交付沿革與剩餘工作索引
+
+下列四個 merge 均在本次基準內。歷史來源為原卡工作包、各 PR、同卡 `show` 的 candidate／reviewed／merge 欄及本文前段，首輪審查可由各列定位。
+
+| 來源 | 獨審候選 → merge | 交付與退修邊界 |
+| --- | --- | --- |
+| [DEV-13 #503](../ownership_pool/ux5-attribution-subflow-behavior.md) | Claude `4f0e3d54c7bb0befc6c52005cb7090cf4a7c605e` → `cd25ea24ffd08972b46bbf59b096714790803c0f` | 六正常、二十例外對照，22 個新測試。G01–G27 原始缺口中，文件探針當時 29 敗，G16 另測；不能把舊介面直接當現況。 |
+| [DEV-14 #524](../ownership_pool/ux5-recorded-gap-fix.md) | Antigravity2 `50799a558383067ab2ca866082a523b886a8d5de` → `b5437d063c807591f95df925000bb54d2dda9246` | G25 由舊認領 201 改為 409，依新測試保留原版本、歷史及競爭證據。原探針已無可認領列可取。 |
+| [DEV-15 #629](../ownership_pool/ux5-pool-policy-lifecycle.md) | Claude `0424944b823af2c21a15cf865da050ff74995554` → `11b71a98245df5eada29bdf0d4fb805ab79a22a2` | `ad9f8f62` 的 B1–B5、M1、M3 與混合批次修正見該文 §2。M2 的 S12.4 宿主錯誤處理仍待接回。 |
+| DEV-16 [#678](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/678) | Antigravity `d96f159f6661b2ab6c278c98ecf13edc03973e34` → `e387f25eb416adcd5584625d7ddde341617442c0` | 前文保留交易證據與時序修補。CI `dae8aace` 的 18 個公開欄位反例由投影隔離處理，`580fe6a5` 的分析聯絡輸入由 #684 接回。#665 改為按日認列後，本卡補 G14 月底前提。 |
+
+A、O、W 的完整測試名見上文「DEV-16 本輪提交與逐案測試索引」。P 指 DEV-13 的 `test_ux5_attribution_subflow_behavior.py`，L 指 DEV-15 的 `test_ux5_pool_policy_lifecycle.py`。N 為 N01，E 為同子流程例外。以下「內部」只涵蓋服務層，公開欄位、命令、重送與事件仍須按 [M10 提案](../../../database/proposals/ux-v5/attribution/crm-attribution-contract.md) 及 [M11 提案](../../../database/proposals/ux-v5/attribution/pool-evaluation-contract.md) 經 steward 整合。
+
+| 缺口／流程 | 現行證據 | 剩餘工作與責任 |
+| --- | --- | --- |
+| G01 A-N | O g01_g04 預覽分群、承接量且零派案 | 內部 workloads，母卡接 S12.1 分層與容量 |
+| G02 A-N/E01 | O g02_g05、g02_g10 轉交待辦，保留原指派，拒絕交接前補登 | 內部 transfer，母卡接轉交原因與原案 |
+| G03 A-E01 | A g03a/b、O g03、L g03b/B2/B3 驗離職拒派、撤權與非空區間 | PEOPLE、OPPORTUNITY 與母卡驗正式離職事件及代理交接 |
+| G04 A-E02 | O g01_g04 容量 1+2，三筆待派，補派不重複 | 內部 capacity，待接正式承辦來源 |
+| G05 A-E03 | O g02_g05 更正後原分母 1、有效 0 | 內部 confirmed_duplicate，待公開申請、異人覆核及原因 |
+| G06 A-N | A g06、W assignment_close_after_successor_and_redelivery，晚到結束事件不覆蓋現任 | SUBSCRIPTION 接正式事件、重放與持久化 |
+| G07 B-N/E01 | #619 O contact_results_carry_their_own_facts、P b_n01/b_e01，暫緩須有約定，停止聯絡後須重新同意 | OPPORTUNITY、母卡驗 S11.2 原案恢復及必要通知隔離 |
+| G08 B-E02 | O g08_g09、P b_e02，未核准承諾不能推薦或計促成 | 內部送審，待核角色、解除與重新同意 |
+| G09 B-E03 | O g08_g09、P b_e03，未接通只計次，原批不重置 | 上限、冷卻期及自動處置待核 |
+| G10 C-E01 | A g10、O g02_g10、P c_e01，本人事前證據及異人裁定，拒絕他人或逾時活動 | 母卡接真實證據選取、爭議補件及凍結 |
+| G11 C-N/E02 | A g11、P c_e02，交易或客戶不符拒絕，付款待查後沿原主張續辦 | SUBSCRIPTION、LEDGER 接申辦、有效契約與付款權威投影 |
+| G12 C-E01 | DEV-13 原探針仍敗，爭議時已建三列，狀態 approved、業務獎金 0 | UX5-BONUS 於裁定前保留、裁定後重算，核對 M12 `_compute_lines` |
+| G13 C-N | 原探針仍敗，換截止時間後同一認列出現兩批，各 26.25 | UX5-BONUS 在 `create_commission_run`／`run_calculation_job` 驗跨批防重 |
+| G14 C-E03 | A g14 及新檔涵蓋撤約後退款，P c_e03 涵蓋先退後撤，W 驗沖回事件去重 | 本卡修測資。母卡接 S12.2 原始／調整／淨額，BONUS 與 LEDGER 驗原批一次追調 |
+| G15 D-N/E01–03 | P d_n01/d_e03 驗完整分母及小樣本。原探針仍缺 expected_contribution、realized_contribution、customer_results | UX5-KPI 接凍結預期、成本暫估、未知實績、樣本限制與品質下鑽 |
+| G16 D-N 步驟 5 | `test_submit_without_target` 實回 not_connected、work_id 為空 | UX5-KPI 接 `analytics.http.improvement_ports` 真實責任人與恢復 |
+| G17 E-N/E02 | O g17_g20 提案假設與模擬差異，P e_e02 保留舊版 | 內部 hypothesis、examples，母卡接 S11.3 人工抽查誤判 |
+| G18 E-E01 | A g18、P e_e01，多重變動不作直接歸因 | 母卡核對同月多客群 `_comparison_limits` 可能額外列出跨群差異 |
+| G19 E-E02/E03 | A g19、O g19、P e_e02/e_e03，排除退回版，保留送審及核准版時序 | 母卡驗未來生效、回復、歷史批次 |
+| G20 E-E03 | O g17_g20 停新派且舊批不變 | 內部 stop，待接核定版本恢復與逐案更正 |
+| G21 F-E01 | L g21、P f_e01，有效年約阻擋回收，正式拒絕未來時間 | 母卡接多約聯集時間軸與正式服務同步 |
+| G22 F-E02 | L g22/B4/B5、P f_e02，正式核對生效與現行核定版，草稿只模擬 | 政策待核，保留歷史引用 |
+| G23 F-E02 | L g23、mixed_batch，模擬候選及原因，預覽與執行邊界一致 | M11 公開結果尚缺候選細節，母卡接 S12.4 |
+| G24 F-E03 | L g24/B1/M3 限制未知即阻擋，O g24 已投影高優先客訴阻擋開案與聯絡 | UX5-SERVICE 接真實客訴及退款限制，OPPORTUNITY 與母卡驗中性狀態和解除後重查 |
+| G25 F-E04 | DEV-14 `test_a_resumed_service_refuses_the_outdated_claim`、L g25、P f_e04，服務恢復拒絕舊認領，競爭只留一人 | 復訂連續性、再中斷起算及畫面提示待核 |
+| G26 F-N/E04/E05 | A g26、O g26、P f_n01/f_e05，拒絕敗方與偽造收據，認領本身不計獎 | 內部來源與承辦引用，母卡接真實後續介入及前任歷史 |
+| G27 C-N/F 效益 | #665 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`，舊年約探針已過，跨兩期 40 天合計 3757 | UX5-LEDGER 保留正式財務來源、退款分攤及認列證據，仍需對帳與驗收 |
+
+### 母卡接回與驗收門檻
+
+母卡 UX5-ATTRIBUTION 保留 UX5-FOUNDATION、UX5-OPPORTUNITY 相依與 [26 案逐案證據](../ownership_pool/ux5-attribution-subflow-behavior.md)。沿用 [UX4-CRM 與 #619 對照](ux5-opportunity-acceptance.md)，依 [UC-12](../../../project/ux-v5-workpackets/UX5-ATTRIBUTION.md) 逐步驗正常、阻擋、退回與恢復。以下路由均為候選入口，本次沒有 S12 正式畫面驗收。
+
+| 畫面與流程 | 工程接回點 | 母卡仍須驗證的狀態 |
+| --- | --- | --- |
+| S12.1 A1–5、B1–4 | `/crm/worklists`，串 S11.2 分層預覽、分派、聯絡、轉交與分母更正 | 待分派、無可用承辦、轉交中、更正申請、讀取失敗 |
+| S12.2 C1–5、F7 | `/crm/opportunities/:id`，OpportunityDetail 仍有手填 ID。須由原案帶入交易與活動，拆分來源、維護、承辦、促成及受領，接補證、裁定與 UC-15/16 原批 | 待確認交易、爭議、補證、生效後退費、裁定權限不足、計獎政策未核定 |
+| S12.3 B5、D1–5、E1–5 | `/crm/funnel`，接整批比較、貢獻下鑽、品質與 S11.3 修訂、回復 | 成熟、未成熟、資料缺漏、小樣本或不可比、不同來源合計 |
+| S12.4 F1–6、A5 | `/ownership/pool`、`/ownership/transfers`，接預覽、正式回收、唯一認領及原機會。核對 `operations.tsx` 的 CompanyPoolContent.claim 仍攔截錯誤，須接回 409/412/503 分類及重查 | 有效自助、只可模擬、仍有年約、受限待處理、認領衝突或服務更新 |
+
+- UX5-SUBSCRIPTION 保留 M10/M11/M14 正式事件消費及持久化接合。DEV-FIX-2B0E7D8C6C906E9E 負責合法寫入範圍移交與現役入口支援。觀察期、品質門檻、獎金率、扣回、回收及寬限須由具名業務治理核定，未核定維持版本化配置、模擬或禁用。
+- 本卡只交三檔。Antigravity 首輪一次列出本交付全部問題與同類反例，退修逐項接續本節。快速檢查通過後交審。核准後由 GitHub bus 在同一 head 跑 [六項必要 CI](../../../config/ci-check-policy.json)，換版須重審重驗。合併後以本卡 merge 記錄將 G14 證據交回 UX4-UAT-DEV-9 [#625](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/625)、audit [#677](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/677)（保留 `e4ed46af5d36b0e502c6dc15199ef5ec41008e47` 與四檔）、訂閱 [#688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 及同因失敗候選。各 owner 自行同步，本卡不處理另一路退款畫面 patch 衝突，不代推、重跑、簽核、整合或轉交憑證。
+- `operational_acceptance_sha` 留待母卡合併後在母卡 merge SHA 驗證。`ux_v5_acceptance_report` 須附同版 1440×900 繁中 Windows 瀏覽器、共用狀態、欄位與 CTA、越權／跨租戶、過期版本、結果未知及恢復、原件與副作用，以及 [E2E-03、E2E-06](../../../project/reviews/2026-12-15-ux5/e2e-acceptance-plan.md) 跨模組證據。本機合成回歸未驗正式 PG、外部供應者或業務政策，兩鍵均未代填。
+
+### DEV-17 驗收對照
+
+| 項目 | 依據與結果 | 未驗或接回 |
+| --- | --- | --- |
+| 1 原錯 | 基準 A G14，125 元不足沖回 500，409／退出 1。修正後同案退出 0 | 只調整合成期間 |
+| 2 呼叫盤點 | 見呼叫表與 git grep。A 唯一同類準備已沿用 QA helper | 其餘事件與一般月結保留 |
+| 3 金額與歸屬 | 日期表五次完整 G14 及 P c_e03，核對原決定、一次沖回和淨額 | 公開調整欄位仍待整合 |
+| 4 中斷還原 | 新檔五次實際 M14 前後讀回，加 QA helper 五例，均退出 0 | 無跨案共享時鐘 |
+| 5 完整回歸 | CRM 235 過，無新增略過或預期失敗，其他卡的三個反例獨立列示 | 僅 S11 jsdom |
+| 6 範圍及審查 | 僅 A、新檔與本文。測試版 `python3 scripts/validate_contracts.py` 退出 0，358 操作、702 schema、82 事件、653 正例、664 反例 | 最終 diff、快速檢查見 PR，獨審及同版完整 CI 由候選流程記錄 |
+| 7 母卡責任 | G01 至 G27 與四畫面索引保留原分工及相依 | 正式契約、畫面、跨模組與兩項驗收仍由母卡接回 |
