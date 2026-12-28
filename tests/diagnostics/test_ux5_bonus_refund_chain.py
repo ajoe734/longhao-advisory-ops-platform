@@ -1,5 +1,6 @@
 """Two earned refunds through authenticated M14 commands, relay and M12 approval."""
 import sys
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -20,7 +21,7 @@ from qa.test_ux_v4_finance import confirmed_callback, money, refund_body, send_c
 
 
 @pytest.fixture
-def account():
+def account(monkeypatch):
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=True))
     with TestClient(create_app(runtime)) as client:
         demo = seed.Seeder(client, existing_world(runtime))
@@ -28,7 +29,19 @@ def account():
         business = seed.seed_business_configuration(demo)
         customer = seed.onboard_customer(demo, config, "member-a", "合成甲", "+886900000101", salesperson="sales")
         seed.assign_owner(demo, customer["customer_id"], "sales")
-        month = seed.close_month(demo, business)
+        # Use four service weeks even across month-end. Cover both confirmed
+        # refunds (500 + 300) and the intervening 100 TWD attempt.
+        contract = demo.call("contract-operator", "GET", f"/contracts/{customer['contract_id']}").body
+        service, = [row for row in contract["services"] if row["contract_service_id"] == customer["contract_service_id"]]
+        start = datetime.fromisoformat(service["service_period_start"]).date()
+        service_end = datetime.fromisoformat(service["service_period_end"]).date()
+        end = start + timedelta(days=28)
+        with monkeypatch.context() as period:
+            period.setattr(seed, "_month", lambda now: (start.isoformat(), end.isoformat()))
+            month = seed.close_month(demo, business)
+        recognition, = demo.world.modules["M14"].repository.snapshot().revenue_recognitions.values()
+        assert (recognition.period_start, recognition.period_end) == (start, end)
+        assert recognition.untaxed_amount == Decimal("34285.71") * 28 // (service_end - start).days == Decimal("2630")
         yield demo, customer, month
 
 

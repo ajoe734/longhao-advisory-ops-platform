@@ -23,7 +23,9 @@ ALTER TABLE customer.correction_request
 -- version, not whichever one is the latest by then.
 ALTER TABLE customer.registration_event ADD COLUMN event_version bigint NOT NULL CHECK (event_version > 0);
 
--- What each person said about a proposed pair. merge_case.reason_code keeps the first reason only.
+-- What each person said about a proposed pair. merge_case.reason_code changes with the review, so
+-- it never tells where evidence came from. A case without a 'proposal' row only holds the sign-up
+-- proof M01 cited for a contact or link conflict, and has no identity evidence.
 CREATE TABLE customer.merge_case_statement (
     tenant_id uuid NOT NULL,
     merge_case_id uuid NOT NULL,
@@ -38,6 +40,19 @@ CREATE TABLE customer.merge_case_statement (
     FOREIGN KEY (tenant_id, merge_case_id) REFERENCES customer.merge_case(tenant_id, id),
     FOREIGN KEY (tenant_id, actor_id) REFERENCES core.actor(tenant_id, id),
     CHECK (role = 'review' OR jsonb_array_length(evidence_asset_ids) > 0)
+);
+
+-- A contact hint only holds the source. If an explicit link is attempted to
+-- the target, hold that side too until this pair is resolved. Do not change
+-- a prior review, its version, or its immutable statements to record the link.
+CREATE TABLE customer.merge_link_hold (
+    tenant_id uuid NOT NULL,
+    merge_case_id uuid NOT NULL,
+    requested_by uuid NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, merge_case_id),
+    FOREIGN KEY (tenant_id, merge_case_id) REFERENCES customer.merge_case(tenant_id, id),
+    FOREIGN KEY (tenant_id, requested_by) REFERENCES core.actor(tenant_id, id)
 );
 
 -- A company decision in M02 that named the customer's own data. The question about
@@ -157,7 +172,7 @@ CREATE UNIQUE INDEX m01_open_investigation ON customer.sync_investigation(tenant
 DO $m01$
 DECLARE name text;
 BEGIN
-    FOREACH name IN ARRAY ARRAY['merge_case_statement','company_return','registration_review','registration_check','registration_conflict','sync_investigation'] LOOP
+    FOREACH name IN ARRAY ARRAY['merge_case_statement','merge_link_hold','company_return','registration_review','registration_check','registration_conflict','sync_investigation'] LOOP
         EXECUTE format('ALTER TABLE customer.%I ENABLE ROW LEVEL SECURITY', name);
         EXECUTE format('ALTER TABLE customer.%I FORCE ROW LEVEL SECURITY', name);
         EXECUTE format('CREATE POLICY tenant_isolation ON customer.%I USING (tenant_id = core.current_tenant_id()) WITH CHECK (tenant_id = core.current_tenant_id())', name);
@@ -170,7 +185,7 @@ BEGIN
 END
 $m01$;
 
-GRANT SELECT, INSERT ON customer.merge_case_statement, customer.company_return, customer.registration_review,
+GRANT SELECT, INSERT ON customer.merge_case_statement, customer.merge_link_hold, customer.company_return, customer.registration_review,
     customer.registration_check, customer.registration_conflict, customer.sync_investigation TO longhao_m01;
 GRANT UPDATE (resolution, resolution_ref, resolved_by, resolved_at) ON customer.correction_request TO longhao_m01;
 GRANT UPDATE (status, resolution_reason, resolved_by, resolved_at) ON customer.sync_investigation TO longhao_m01;

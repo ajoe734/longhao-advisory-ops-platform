@@ -96,8 +96,7 @@ def due(row: Mapping[str, Any], now: datetime) -> bool:
 
 
 def missing_change_source(row: Mapping[str, Any]) -> bool:
-    """A structured assessment cannot opt out of the impact checks by dropping its source."""
-    return row.get("change_source") is None and any(name in row for name in ("applies", "impacts", "effective_from"))
+    return row.get("change_source") is None
 
 
 def transition_required(versions: list[dict], row: Mapping[str, Any]) -> bool:
@@ -108,12 +107,14 @@ def transition_required(versions: list[dict], row: Mapping[str, Any]) -> bool:
 
 def assessment_gaps(versions: list[dict], row: Mapping[str, Any]) -> list[str]:
     """What still prevents a decision on the assessment itself, as opposed to its later prerequisites."""
+    gaps = ["change_source"] if missing_change_source(row) else []
+    # Only an explicit finding of non-applicability excuses the impact assessment.
     if row.get("applies") is False:
-        return []
-    gaps = ["transition"] if transition_required(versions, row) and row.get("transition") is None else []
-    if row.get("change_source") is not None:
-        named = [item["area"] for item in row.get("impacts", ())]
-        gaps += [f"impact:{area}" for area in AREAS if area not in named]
+        return gaps
+    if transition_required(versions, row) and row.get("transition") is None:
+        gaps.append("transition")
+    named = {item["area"] for item in row.get("impacts", ())}
+    gaps.extend(f"impact:{area}" for area in AREAS if area not in named)
     return gaps
 
 

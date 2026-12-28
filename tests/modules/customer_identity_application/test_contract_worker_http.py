@@ -292,6 +292,24 @@ def incoming(event_type: str, producer: str, aggregate_type: str, aggregate_id: 
     }
 
 
+def test_consumer_refuses_account_proofs_in_clearance_events_without_writes(m01, operator):
+    create_customer(m01["service"], operator, PROOF_A, "consumer-one")
+    create_customer(m01["service"], operator, PROOF_B, "consumer-two")
+    consumer = M01EventConsumer(m01["repository"])
+    clearance = str(uuid4())
+    event = incoming("business_clearance.changed", "M04", "business_clearance", clearance, 1, {
+        "clearance_id": clearance, "application_id": str(uuid4()), "decision": "approved", "expires_at": None,
+        "evidence_asset_ids": [PROOF_A],
+    })
+    before = m01["repository"].snapshot()
+    assert len(before.merge_cases) == 1
+    for _ in range(2):
+        with pytest.raises(ValidationError) as error:
+            consumer.consume(event)
+        assert error.value.code == "event_schema_invalid"
+        assert m01["repository"].snapshot() == before
+
+
 def test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap(m01, operator):
     customer = create_customer(m01["service"], operator, PROOF_A, "consumer-create-001").data
     app = m01["service"].create_application(customer_context(customer["id"]), application_body(customer["id"]), idempotency_key="consumer-app-001").data

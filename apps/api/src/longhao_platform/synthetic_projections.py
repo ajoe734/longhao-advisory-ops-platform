@@ -11,14 +11,16 @@ facts visible to the next module.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Callable
+from uuid import UUID
 
 from longhao_platform.synthetic_world import SyntheticWorld
 
 if TYPE_CHECKING:
     from modules.aml_cft.ports import OriginalPayment
+    from modules.finance_control.closing import OpenLedger
     from modules.kyc_suitability.domain import ServiceAssessment
 
 
@@ -361,10 +363,55 @@ class SyntheticOriginalPaymentAccess:
     def confirmed_payment(self, tenant_id: str, payment_id: str) -> OriginalPayment | None:
         from modules.aml_cft.ports import OriginalPayment
 
-        payment = _read(self.world, "M14", lambda state: state.payments.get((tenant_id, payment_id)))
-        if payment is None or payment.paid_at is None or payment.application_id is None:
+        def received(state):
+            payment = state.payments.get((tenant_id, payment_id))
+            held = any(tenant == tenant_id and row.payment_id == payment_id and row.held_receipt and row.status != "resolved"
+                       for (tenant, _), row in state.reconciliation_items.items())
+            # A receipt from another payer reached the provider but is not booked until this check clears it.
+            return payment if payment is not None and (payment.paid_at is not None or held) else None
+
+        payment = _read(self.world, "M14", received)
+        if payment is None or payment.application_id is None:
             return None
         return OriginalPayment(application_id=payment.application_id, customer_id=payment.customer_id)
+
+
+class SyntheticPayerChecks:
+    """Tell M14 only whether the restricted case on a payment ended in clearance."""
+
+    is_fake = True
+
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.world = world
+
+    def cleared(self, tenant_id: str, payment_id: str) -> bool:
+        def decided(state):
+            case = state.cases.get((tenant_id, state.case_id_by_payment.get((tenant_id, payment_id), "")))
+            return case is not None and case.state == "cleared"
+
+        return bool(_read(self.world, "M04", decided))
+
+
+class SyntheticLedgers:
+    """Report to the month close what payables, unpaid approvals and commission runs still have open."""
+
+    is_fake = True
+
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.world = world
+
+    def open_items(self, tenant_id: str, period_start: date, period_end: date) -> list[OpenLedger]:
+        from modules.finance_control.closing import OpenLedger
+
+        spending = self.world.modules["M14"].services["spending"]
+        found = spending.open_items(UUID(tenant_id), period_start.isoformat(), period_end.isoformat())
+        ledgers = [OpenLedger(name, tuple(ids)) for name, ids in found.items()]
+        # Without M12 in this process the close keeps naming the ledger as not connected.
+        runs = _read(self.world, "M12", lambda state: tuple(
+            run.id for (tenant, _), run in state.runs.items()
+            if tenant == tenant_id and run.state not in {"exported", "rejected", "failed"}
+            and run.period_start < period_end and period_start < run.period_end))
+        return ledgers if runs is None else [*ledgers, OpenLedger("commission_payouts", runs)]
 
 
 def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
@@ -809,6 +856,64 @@ def bind_catalog_events(world, registry):
     )
 
 
+class _CatalogSales:
+    """Add M05's live sale restriction to M02's existing handoff and contract checks."""
+
+    def __init__(self, catalog, matching, subscriptions, contracts):
+        self.catalog = catalog
+        self.matching = matching
+        self.subscriptions = subscriptions
+        self.terms = contracts.subscription_terms_guard
+        self.renewal = contracts.subscription_renewal_guard
+
+    def _available(self, tenant_id, portfolios):
+        versions = {
+            row["portfolio_ref"]: (row["listing_version"], row["description_version"])
+            for row in portfolios
+        }
+        return bool(versions) and len(versions) == len(portfolios) and not self.catalog.blocked_for_sale(tenant_id, versions)
+
+    def subscription_input(self, tenant_id, customer_id, handoff_id):
+        handoff = self.matching.subscription_input(tenant_id, customer_id, handoff_id)
+        if not handoff or not self._available(tenant_id, handoff["portfolios"]):
+            return None
+        return handoff
+
+    def _application_available(self, tenant_id, customer_id, application_id):
+        # The initial handoff can close during due diligence. Use the fixed
+        # selection bound to the application for acceptance and new periods.
+        record = self.subscriptions.records.get((tenant_id, application_id))
+        if record is None or record.handoff_id is None:
+            return True  # M02 alone owns legacy contracts and non-model plans.
+        return record.customer_id == customer_id and self._available(tenant_id, record.portfolios)
+
+    def guard_terms(self, application, package_id, permission):
+        return self.terms(application, package_id, permission) and self._application_available(
+            application.tenant_id, application.customer_id, application.id,
+        )
+
+    def guard_renewal(self, contract, selections):
+        return self.renewal(contract, selections) and self._application_available(
+            contract.tenant_id, contract.customer_id, contract.application_id,
+        )
+
+
+def bind_catalog_subscriptions(world: SyntheticWorld) -> None:
+    """Install after UC04 has bound its own guards. Rebuilding the app must not stack them."""
+    catalog = world.service("M05", "catalog")
+    subscriptions = world.service("M02", "subscriptions")
+    contracts = world.service("M02", "service")
+    if catalog is None or subscriptions is None or contracts is None:
+        return
+    matching = subscriptions.matching or world.service("M03", "matching")
+    if matching is None or isinstance(matching, _CatalogSales):
+        return
+    sales = _CatalogSales(catalog, matching, subscriptions, contracts)
+    subscriptions.matching = sales
+    contracts.subscription_terms_guard = sales.guard_terms
+    contracts.subscription_renewal_guard = sales.guard_renewal
+
+
 class _CatalogMatchingInputs:
     """Project a UC-02 batch into the affected subjects' UC-03 input only.
 
@@ -822,7 +927,10 @@ class _CatalogMatchingInputs:
         self.world = world
         self.matching = matching
         self.base = matching.sources
-        self.catalog = catalog
+        self.catalog = catalog.repository
+        # Check new sales on demand. A pause alone must not change the
+        # suitability inputs hashed by M03 or schedule another assessment.
+        self.blocked_for_sale = catalog.blocked_for_sale
         self._lock = RLock()
         self._changes = {}
 
@@ -874,12 +982,14 @@ class _CatalogMatchingInputs:
         with self._lock:
             for subject in subjects:
                 changes = self._changes.setdefault((tenant, subject), {})
-                changes[payload["review_id"]] = (_parse(payload["effective_at"]), payload["portfolio_ref"])
+                changes[payload["review_id"]] = (
+                    _parse(payload["effective_at"]), payload["portfolio_ref"], payload["portfolio_catalog_id"],
+                )
         return "catalog_reassessment_scheduled" if subjects else "no_active_subjects"
 
     def read(self, tenant_id, customer_id):
         from dataclasses import replace
-        from modules.catalog.listing import deciding_revision, sync_receipt
+        from modules.catalog.listing import reassessment_revision, sync_receipt
 
         inputs = self.base.read(tenant_id, customer_id)
         if not inputs.exists or not inputs.listings:
@@ -887,17 +997,19 @@ class _CatalogMatchingInputs:
         now = self.matching.clock()
         with self._lock:
             changes = self._changes.get((tenant_id, customer_id), {})
-            due = {model for effective, model in changes.values() if effective <= now}
+            due: dict[str, set[tuple[str, str]]] = {}
+            for review_id, (effective, model, record_id) in changes.items():
+                if effective <= now:
+                    due.setdefault(model, set()).add((record_id, review_id))
         if not due:
             return inputs
 
         def current_revisions(state):
-            # The original batch fixes who and when. A correction can supersede
-            # that approval without another batch. Never fall back to an older
-            # receipt when the deciding revision is stopped or unconfirmed.
             return {
-                model: deciding_revision([state.records[tenant_id, key] for key in state.lineage[tenant_id, model]], now)
-                for model in due
+                model: reassessment_revision(
+                    [state.records[tenant_id, key] for key in state.lineage[tenant_id, model]], reviews, now,
+                )
+                for model, reviews in due.items()
             }
 
         latest = self.catalog.read(current_revisions)
@@ -933,7 +1045,7 @@ def bind_catalog_matching(runtime):
     if matching is None or catalog is None:
         return
     binding = world.modules["M03"]
-    projection = _CatalogMatchingInputs(world, matching, catalog.repository)
+    projection = _CatalogMatchingInputs(world, matching, catalog)
     matching.sources = binding.services["matching_inputs"] = projection
     binding.consumer = CatalogConsumer(registry=runtime.catalog, tenant_id=world.tenant_id, target="M03",
                                        other=binding.consumer, apply=projection.receive)

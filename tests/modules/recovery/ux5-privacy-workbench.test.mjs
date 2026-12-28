@@ -67,22 +67,25 @@ async function mount(t, who, respond) {
   return { window, find, button, text, requests };
 }
 
-test("UI-34 opens S21.3 and returns to the filtered four-domain queue without preloading privacy data", async t => {
-  const { window, find, button, requests } = await mount(t, "mixed");
-  const select = find(".recovery-filters select");
-  assert.deepEqual([...select.options].map(o => o.value), ["", "signature", "delivery", "refund", "payment"]);
-  change(select, "delivery");
-  assert.ok(button("個資請求"), "missing privacy mode at OperationsScreen");
-  button("個資請求").click();
-  await until(() => find("#privacy-id"));
-  assert.equal(find("#recovery-queue"), null);
-  assert.equal(window.document.activeElement, find("#privacy-id"));
-  button("返回恢復清單").click();
-  await until(() => find("#recovery-queue"));
-  assert.equal(find(".recovery-filters select").value, "delivery");
-  assert.equal(window.document.activeElement, button("個資請求"));
-  assert.deepEqual(requests, []);
-});
+for (const kind of ["delivery", "publication", "legendflow_sync"]) {
+  test(`UI-34 returns from S21.3 to the ${kind} filter without preloading privacy data`, async t => {
+    const { window, find, button, requests } = await mount(t, "mixed");
+    const select = find(".recovery-filters select");
+    assert.deepEqual([...select.options].map(o => o.value),
+      ["", "signature", "delivery", "refund", "payment", "publication", "legendflow_sync"]);
+    change(select, kind);
+    assert.ok(button("個資請求"), "missing privacy mode at OperationsScreen");
+    button("個資請求").click();
+    await until(() => find("#privacy-id"));
+    assert.equal(find("#recovery-queue"), null);
+    assert.equal(window.document.activeElement, find("#privacy-id"));
+    button("返回恢復清單").click();
+    await until(() => find("#recovery-queue"));
+    assert.equal(find(".recovery-filters select").value, kind);
+    assert.equal(window.document.activeElement, button("個資請求"));
+    assert.deepEqual(requests, []);
+  });
+}
 
 // Reuse DEV-4 synthetic ports and DEV-5 TestClient without opening a socket.
 // Each scenario gets a new store. "shared" uses the untouched shared App instead.

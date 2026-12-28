@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID, uuid4
 
 
@@ -604,8 +604,31 @@ class SyncInvestigation:
 CLOSED_APPLICATIONS = {"accepted", "rejected", "withdrawn"}
 # M01 opened this case itself because two accounts share a phone or an email.
 CONTACT_MATCH = "verified_contact_match_requires_review"
+LINK_CONFLICT = "external_subject_conflict"
 # Stored reason of a review that asked for more evidence. Proposers cannot use this prefix.
 EVIDENCE_REQUESTED = "request_changes:"
+
+
+@dataclass(frozen=True)
+class MergeEvidencePolicy:
+    """Account assertions can identify a single account, never a pair of customers."""
+
+    linked_proofs: frozenset[str]
+    issued_for_account: Callable[[str], bool]
+
+    def accepts(self, assets: list[str]) -> bool:
+        # Reject the entire submission, including mixed lists. A new assertion for an
+        # existing subject may never have been saved as an external_identity.
+        return self.linked_proofs.isdisjoint(assets) and all(
+            self.issued_for_account(asset) is False for asset in assets
+        )
+
+    def validate(self, assets: list[str]) -> None:
+        if not self.accepts(assets):
+            raise ValidationError(
+                "帳號註冊時的驗證紀錄只能說明該帳號，不能作為本人驗證依據",
+                code="sign_up_proof_not_evidence", field_name="evidence_asset_ids",
+            )
 
 
 @dataclass(frozen=True)
@@ -659,10 +682,14 @@ class MergeCase:
         """Everyone who submitted evidence for the proposal, not only the first proposer."""
         return {self.proposer_id, *(row.actor_id for row in self.statements if row.role == "proposal")}
 
-    @property
-    def contact_hint_only(self) -> bool:
-        """Nobody has added identity evidence to the case M01 opened for a shared contact."""
-        return self.reason_code == CONTACT_MATCH and not any(row.role == "proposal" for row in self.statements)
+    def proposal_evidence(self, policy: MergeEvidencePolicy) -> set[str]:
+        # Recheck old statements too. Earlier link conflicts wrote a proposal containing
+        # just an account proof. Changing the reason or adding a review must never qualify it.
+        return {asset for row in self.statements if row.role == "proposal" and policy.accepts(row.evidence_asset_ids)
+                for asset in row.evidence_asset_ids}
+
+    def identity_evidence_required(self, policy: MergeEvidencePolicy) -> bool:
+        return not self.proposal_evidence(policy)
 
     @property
     def api_status(self) -> str:

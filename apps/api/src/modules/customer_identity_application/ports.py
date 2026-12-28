@@ -28,6 +28,9 @@ class IdentityProviderPort(Protocol):
 
     def verify(self, proof_ref: str) -> VerifiedIdentity: ...
 
+    def is_account_proof(self, tenant_id: str, asset_id: str) -> bool:
+        """Local provenance lookup, including renewed and expired assertions. No network I/O."""
+
 
 class EvidencePort(Protocol):
     is_fake: bool
@@ -78,6 +81,9 @@ class FakeIdentityProvider:
         if mode not in {"timeout", "forged"}:
             raise ValueError("unsupported synthetic failure mode")
         self._proofs[proof_ref] = mode
+
+    def is_account_proof(self, tenant_id: str, asset_id: str) -> bool:
+        return asset_id in self._proofs
 
     def verify(self, proof_ref: str) -> VerifiedIdentity:
         value = self._proofs.get(proof_ref)

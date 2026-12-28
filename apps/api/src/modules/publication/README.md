@@ -20,6 +20,20 @@ inbox payload-hash 去重，同一事件只發布一次（REQ-M08-008）；撤�
 deadletter；過期訊息一律 blocked，不會被重送當作新建議（REQ-M08-011）。`source_candidate_id` 與
 `valid_from/valid_until` 讓建議時間與來源 Persona 交易時間分列（REQ-M08-012）。
 
+Outbox 外送由 `workers/tasks/publication/tasks.py::OutboxPublisher` 與還原範圍外的
+`send_journal.py::SendJournal` 共同保證防重送與接手查原：`_emit` 在業務交易提交前登記不可變信封與
+`(tenant_id, recommendation_version_id, aggregate_version)` 業務槽位；`OutboxPublisher._deliver` 送出前
+先於同一交易核對租約（含 `lease_until`）並寫待查標記、取得原子 `claim` 並驗證 `ticket`（`verify_send_ticket`）；
+所有過期租約接手、逾時（含 `local_bus_timeout`）、非預期 `Exception`、中斷、異常回執與 DB 還原一律先呼叫 `lookup`
+（單一事件例外不中止整批）。唯有權威回覆 `confirmed_not_sent` 且無矛盾時，才以查詢前觀察到的 `ticket` 透過
+`reclaim_for_confirmed_resend` CAS 換票後單次再送；`unconfirmed`、`lookup_unavailable`、信封不符或登記缺損／遺失／
+矛盾（含 DB 已嘗試但 `m08_started` 缺失）一律停止重送並留可查錯誤碼。`claim` 前暫時性鎖定／不可用在解除後可安全恢復；
+命令寫入端遭鎖定則會留為 `send_journal_unreserved` 且不會自動補送。既有 DB 上線盤點、人工處置與雙重倒退 SOP 見
+`workers/tasks/publication/RUNBOOK.md`。
+正式宿主 `M08Host` 要求 `PostgresPublicationRepository` 綁定持久 `SendJournal`（`send_journal_path` 或
+`send_journal`）；缺配置時仍可記錄撤回／更正，但拒絕啟動外送。維運與雙重倒退SOP見
+`workers/tasks/publication/RUNBOOK.md`。
+
 外部狀態：M07 簽章 bundle、M02 權益、M09 通路均為 `NOT_CONNECTED`；本模組只有 adapter port
 （`ContentAssetPort`／`ReportBundlePort`／`EntitlementAudiencePort`／`EvidencePort`）與 local fake，沒有
 修改或呼叫外部 repository／production endpoint。

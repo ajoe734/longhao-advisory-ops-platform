@@ -19,12 +19,14 @@ supervisor tick may. It therefore runs as a child process
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import fnmatch
 import getpass
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -35,13 +37,242 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 
 RUN_DIR_PREFIX = "orch-"
 RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
+
+_PG_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+_PG_DATA_TOP_DIRS: frozenset[str] = frozenset({
+    "base",
+    "global",
+    "log",
+    "pg_clog",
+    "pg_commit_ts",
+    "pg_dynshmem",
+    "pg_log",
+    "pg_logical",
+    "pg_multixact",
+    "pg_notify",
+    "pg_replslot",
+    "pg_serial",
+    "pg_snapshots",
+    "pg_stat",
+    "pg_stat_tmp",
+    "pg_subtrans",
+    "pg_tblspc",
+    "pg_twophase",
+    "pg_wal",
+    "pg_xact",
+    "pg_xlog",
+})
+_PG_DATA_TOP_FILES: frozenset[str] = frozenset({
+    "PG_VERSION",
+    "pg_hba.conf",
+    "pg_ident.conf",
+    "postgresql.conf",
+    "postgresql.auto.conf",
+    "postmaster.pid",
+    "postmaster.opts",
+    "current_logfiles",
+    "backup_label",
+    "backup_label.old",
+    "backup_manifest",
+    "tablespace_map",
+    "tablespace_map.old",
+    "standby.signal",
+    "recovery.signal",
+    "recovery.conf",
+    "recovery.done",
+    "log",
+    "pg.log",
+    "postgres.log",
+    "server.log",
+    ".handle_pids.json",
+    ".handle_pids.json.lock",
+})
+_PG_SOCKET_LOCK_RE = re.compile(r"^\.s\.PGSQL\.[0-9]+\.lock$")
+_PG_SOCKET_RE = re.compile(r"^\.s\.PGSQL\.[0-9]+$")
+_PG_OID_RE = re.compile(r"^[0-9]+$")
+_PG_REL_FILE_RE = re.compile(r"^(?:t[0-9]+_)?[0-9]+(?:_(?:fsm|vm|init))?(?:\.[0-9]+)?$")
+_PG_INTERNAL_INIT_RE = re.compile(r"^pg_internal\.init(?:\.[0-9]+)?$")
+_PG_TMP_FILE_RE = re.compile(r"^pgsql_tmp[0-9]+\.[0-9]+$")
+_PG_HEX_FILE_RE = re.compile(r"^[0-9A-F]{4,16}$")
+_PG_WAL_SEG_RE = re.compile(r"^[0-9A-F]{24}(?:\.partial)?$")
+_PG_WAL_BACKUP_RE = re.compile(r"^[0-9A-F]{24}\.[0-9A-F]{8}\.backup$")
+_PG_WAL_HISTORY_RE = re.compile(r"^[0-9A-F]{8}\.history$")
+_PG_WAL_TMP_RE = re.compile(r"^xlogtemp\.[0-9]+$")
+_PG_WAL_ARCHIVE_STATUS_RE = re.compile(
+    r"^(?:[0-9A-F]{24}(?:\.partial)?|[0-9A-F]{24}\.[0-9A-F]{8}\.backup|[0-9A-F]{8}\.history)\.(?:ready|done)$"
+)
+_PG_WAL_SUMMARY_RE = re.compile(r"^[0-9A-F]{40}\.summary$")
+_PG_STAT_FILE_RE = re.compile(r"^(?:pgstat\.stat|pgstat\.tmp|global\.stat|db_[0-9]+\.stat)$")
+_PG_DYNSHMEM_FILE_RE = re.compile(r"^mmap\.[0-9]+$")
+_PG_SNAPSHOT_FILE_RE = re.compile(r"^[0-9A-F]+-[0-9A-F]+-[0-9]+$")
+_PG_LOGICAL_MAPPING_RE = re.compile(r"^map-[0-9A-F]+-[0-9A-F]+$")
+_PG_LOGICAL_SNAPSHOT_RE = re.compile(r"^[0-9A-F]+-[0-9A-F]+\.snap$")
+_PG_REPLSLOT_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+_PG_LOG_FILE_RE = re.compile(
+    r"^postgresql-(?:"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:_[0-9]{6})?"
+    r"|[0-9]{8}(?:_[0-9]{6})?"
+    r"|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+    r"|[0-9]{2}"
+    r")\.(?:log|csv)$"
+)
+
+_OPEN_PATH_TOKEN_RE = re.compile(
+    r"[^\s\"'`:,;=\(\)\[\]\{\}<>\\\x00!?*|\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+"
+)
+_OPEN_QUOTED_SPAN_RE = re.compile(r'"([^"\r\n]+)"|\'([^\'\r\n]+)\'|`([^`\r\n]+)`')
+_PAIRED_OPEN_PATH_WRAPPERS: tuple[tuple[str, str], ...] = (
+    ("**", "**"),
+    ("*", "*"),
+    ("~~", "~~"),
+    ("~", "~"),
+    ("__", "__"),
+    ("_", "_"),
+    ("`", "`"),
+    ('"', '"'),
+    ("'", "'"),
+)
+
+
+def _expand_open_path_candidates(raw: str) -> list[str]:
+    """Expand a candidate token by unwrapping only paired Markdown/quote wrappers."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+
+    cur = raw.strip()
+    while cur:
+        _add(cur)
+        no_dot = cur.rstrip(".")
+        _add(no_dot)
+        next_cur = no_dot
+        for open_tok, close_tok in _PAIRED_OPEN_PATH_WRAPPERS:
+            if (
+                len(next_cur) > len(open_tok) + len(close_tok)
+                and next_cur.startswith(open_tok)
+                and next_cur.endswith(close_tok)
+            ):
+                inner = next_cur[len(open_tok):-len(close_tok)].strip()
+                if inner:
+                    next_cur = inner
+                    break
+        if next_cur == cur:
+            break
+        cur = next_cur
+    return out
+
+
+def _is_allowed_pg_entry(rel_parts: tuple[str, ...], mode: int) -> bool:
+    if not rel_parts or stat.S_ISLNK(mode):
+        return False
+    if len(rel_parts) == 1:
+        name = rel_parts[0]
+        if stat.S_ISDIR(mode):
+            return name in _PG_DATA_TOP_DIRS
+        if stat.S_ISREG(mode):
+            return name in _PG_DATA_TOP_FILES or bool(_PG_SOCKET_LOCK_RE.fullmatch(name))
+        if stat.S_ISSOCK(mode):
+            return bool(_PG_SOCKET_RE.fullmatch(name))
+        return False
+    is_dir = stat.S_ISDIR(mode)
+    is_reg = stat.S_ISREG(mode)
+    if not (is_dir or is_reg):
+        return False
+    top = rel_parts[0]
+    depth = len(rel_parts)
+    if top == "base":
+        p1 = rel_parts[1]
+        if depth == 2:
+            return is_dir and (bool(_PG_OID_RE.fullmatch(p1)) or p1 == "pgsql_tmp")
+        if depth == 3:
+            p2 = rel_parts[2]
+            if not is_reg:
+                return False
+            if p1 == "pgsql_tmp":
+                return bool(_PG_TMP_FILE_RE.fullmatch(p2))
+            if _PG_OID_RE.fullmatch(p1):
+                return (
+                    p2 in {"PG_VERSION", "pg_filenode.map", "pg_filenode.map.tmp"}
+                    or bool(_PG_INTERNAL_INIT_RE.fullmatch(p2))
+                    or bool(_PG_REL_FILE_RE.fullmatch(p2))
+                )
+        return False
+    if top == "global":
+        if depth == 2 and is_reg:
+            p1 = rel_parts[1]
+            return (
+                p1 in {"pg_control", "pg_filenode.map", "pg_filenode.map.tmp"}
+                or bool(_PG_INTERNAL_INIT_RE.fullmatch(p1))
+                or bool(_PG_REL_FILE_RE.fullmatch(p1))
+            )
+        return False
+    if top in {"pg_wal", "pg_xlog"}:
+        p1 = rel_parts[1]
+        if depth == 2:
+            if is_dir:
+                return p1 in {"archive_status", "summaries"}
+            return bool(
+                _PG_WAL_SEG_RE.fullmatch(p1)
+                or _PG_WAL_BACKUP_RE.fullmatch(p1)
+                or _PG_WAL_HISTORY_RE.fullmatch(p1)
+                or _PG_WAL_TMP_RE.fullmatch(p1)
+            )
+        if depth == 3 and is_reg:
+            p2 = rel_parts[2]
+            if p1 == "archive_status":
+                return bool(_PG_WAL_ARCHIVE_STATUS_RE.fullmatch(p2))
+            if p1 == "summaries":
+                return bool(_PG_WAL_SUMMARY_RE.fullmatch(p2))
+        return False
+    if top in {"pg_xact", "pg_clog", "pg_subtrans", "pg_commit_ts", "pg_serial", "pg_notify", "pg_twophase"}:
+        return depth == 2 and is_reg and bool(_PG_HEX_FILE_RE.fullmatch(rel_parts[1]))
+    if top == "pg_multixact":
+        p1 = rel_parts[1]
+        if depth == 2:
+            return is_dir and p1 in {"members", "offsets"}
+        if depth == 3:
+            return is_reg and p1 in {"members", "offsets"} and bool(_PG_HEX_FILE_RE.fullmatch(rel_parts[2]))
+        return False
+    if top == "pg_logical":
+        p1 = rel_parts[1]
+        if depth == 2:
+            if is_dir:
+                return p1 in {"mappings", "snapshots"}
+            return p1 in {"replorigin_checkpoint", "replorigin_checkpoint.tmp"}
+        if depth == 3 and is_reg:
+            p2 = rel_parts[2]
+            if p1 == "mappings":
+                return bool(_PG_LOGICAL_MAPPING_RE.fullmatch(p2))
+            if p1 == "snapshots":
+                return bool(_PG_LOGICAL_SNAPSHOT_RE.fullmatch(p2))
+        return False
+    if top in {"pg_stat", "pg_stat_tmp"}:
+        return depth == 2 and is_reg and bool(_PG_STAT_FILE_RE.fullmatch(rel_parts[1]))
+    if top == "pg_dynshmem":
+        return depth == 2 and is_reg and bool(_PG_DYNSHMEM_FILE_RE.fullmatch(rel_parts[1]))
+    if top == "pg_snapshots":
+        return depth == 2 and is_reg and bool(_PG_SNAPSHOT_FILE_RE.fullmatch(rel_parts[1]))
+    if top == "pg_replslot":
+        p1 = rel_parts[1]
+        if depth == 2:
+            return is_dir and bool(_PG_REPLSLOT_NAME_RE.fullmatch(p1))
+        if depth == 3:
+            return is_reg and bool(_PG_REPLSLOT_NAME_RE.fullmatch(p1)) and rel_parts[2] in {"state", "state.tmp"}
+        return False
+    if top in {"log", "pg_log"}:
+        return depth == 2 and is_reg and bool(_PG_LOG_FILE_RE.fullmatch(rel_parts[1]))
+    return False
 
 # Owned by something else: the desktop, the login session, an agent CLI's live
 # session store, or the worktree maintenance in this package.
@@ -608,14 +839,38 @@ class Sweep:
         proc: Path = Path("/proc"),
         log_dir: Path | None = None,
         report_dir: Path | None = None,
+        state_file: Path | None = None,
+        status_file: Path | None = None,
+        _proc_entry_provider: Callable[[Path], Iterable[Path]] | None = None,
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
+        raw_root_norm = posixpath.normpath(str(settings["root"]))
+        aliases: list[str] = []
+        for candidate in (str(self.root), raw_root_norm):
+            if candidate.startswith("/") and candidate != "/" and candidate not in aliases:
+                aliases.append(candidate)
+        self._root_aliases: tuple[str, ...] = tuple(aliases)
+        self._open_doc_paths_cache: dict[str, frozenset[PurePosixPath]] = {}
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
+        self._proc_entry_provider = _proc_entry_provider
         self.log_dir = log_dir
         self.report_dir = report_dir if report_dir is not None else log_dir
+        self._state = state
+        self._state_file: Path | None = state_file
+        self._status_file: Path | None = status_file
+        if self._state_file is None or self._status_file is None:
+            cli_state, cli_status = self._cli_file_paths()
+            if self._state_file is None:
+                self._state_file = cli_state
+            if self._status_file is None:
+                self._status_file = cli_status
+        if self._state_file is None:
+            self._state_file = self._discover_state_file()
+        if self._status_file is None:
+            self._status_file = self._discover_status_file()
         self._logged_count = 0
         self._logged_failure_count = 0
         self._mounts: tuple[Path, ...] | None = None
@@ -626,12 +881,17 @@ class Sweep:
         )
         self._name = re.compile(
             re.escape(str(self.root))
-            + r"/([^/\s\"'`:,;(\[\{<)\]}>\\\x00\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+)"
+            + r"/([^/\s\"'`:,;(\[\{<)\]}>\\\x00*|\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+)"
         )
         self._run_name = re.compile(re.escape(str(self.root)) + r"/(pytest-of-[^/\s]+/pytest-\d+)")
+        self._initial_open_documents: tuple[str, ...] = tuple(open_documents)
+        self._open_documents_source: list[str] | None = (
+            open_documents if isinstance(open_documents, list) else None
+        )
+        self._open_documents: tuple[str, ...] = self._initial_open_documents
         self.open_mentioned = {
             name
-            for text in open_documents
+            for text in self._open_documents
             for name in (*self._extract_names(text), *self._run_name.findall(text))
         }
         self.mentioned = {
@@ -639,13 +899,16 @@ class Sweep:
             for text in documents
             for name in (*self._extract_names(text), *self._run_name.findall(text))
         }
-        self.active_runs = {
-            run_scratch_dir(self.root, run_id).name
-            for run_id, worker in (state.get("workers") or {}).items()
-            if isinstance(worker, dict)
-            and str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES
-        }
-        self._busy: tuple[float, set[str]] = (float("-inf"), set())
+        self.active_runs = self._active_runs_from_state(state)
+        self._active_run_recheck_ctx: dict[str, Any] | None = None
+        self._busy: tuple[float, set[str], bool, tuple[dict[str, Any], ...]] = (
+            float("-inf"),
+            set(),
+            False,
+            (),
+        )
+        self._busy_unreadable = False
+        self._unreadable_procs: tuple[dict[str, Any], ...] = ()
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
@@ -654,6 +917,104 @@ class Sweep:
         self.archived = 0
         self.bytes = 0
         self.truncated = False
+
+    @staticmethod
+    def _cli_file_paths() -> tuple[Path | None, Path | None]:
+        try:
+            argv0 = Path(sys.argv[0]).resolve(strict=False)
+        except (IndexError, OSError, ValueError):
+            return None, None
+        if argv0 != LAUNCHER.resolve(strict=False):
+            return None, None
+        state_file: Path | None = None
+        status_file: Path | None = None
+        cfg_file: Path | None = None
+        args = sys.argv[1:]
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            value: str | None = None
+            flag: str | None = None
+            for candidate in ("--state-file", "--status-file", "--config"):
+                if arg == candidate and idx + 1 < len(args):
+                    flag = candidate
+                    value = args[idx + 1]
+                    idx += 1
+                    break
+                if arg.startswith(f"{candidate}="):
+                    flag = candidate
+                    value = arg.partition("=")[2]
+                    break
+            if flag == "--state-file" and value:
+                state_file = Path(value)
+            elif flag == "--status-file" and value:
+                status_file = Path(value)
+            elif flag == "--config" and value:
+                cfg_file = Path(value)
+            idx += 1
+        if cfg_file is not None and (state_file is None or status_file is None):
+            try:
+                from common import load_config
+
+                cfg = load_config(cfg_file)
+                if state_file is None:
+                    state_file = config_path(cfg, "state_file")
+                if status_file is None:
+                    status_file = config_path(cfg, "status_file")
+            except (KeyError, OSError, TypeError, ValueError):
+                pass
+        return state_file, status_file
+
+    def _discover_state_file(self) -> Path | None:
+        candidates: list[Path] = []
+        if self.report_dir is not None:
+            candidates.append(self.report_dir.parent / "state.json")
+        candidates.append(self.repo_root / ".orchestrator" / "state.json")
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def _discover_status_file(self) -> Path | None:
+        candidate = self.repo_root / "ai-status.json"
+        if candidate.is_file():
+            return candidate
+        return None
+
+    def _active_runs_from_state(self, state_obj: Any) -> set[str]:
+        if not isinstance(state_obj, dict):
+            raise ValueError("state root must be a JSON object")
+        return {
+            run_scratch_dir(self.root, run_id).name
+            for run_id, worker in (state_obj.get("workers") or {}).items()
+            if isinstance(worker, dict)
+            and str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES
+        }
+
+    def _refresh_protection(self) -> None:
+        fresh_active: set[str] = set()
+        if isinstance(self._state, dict):
+            fresh_active |= self._active_runs_from_state(self._state)
+        state_file = self._state_file if self._state_file is not None else self._discover_state_file()
+        if state_file is not None:
+            parsed_state = json.loads(state_file.read_text(encoding="utf-8"))
+            if not isinstance(parsed_state, dict):
+                raise ValueError("state file root must be a JSON object")
+            fresh_active |= self._active_runs_from_state(parsed_state)
+
+        fresh_open_docs: list[str] = list(self._initial_open_documents)
+        if self._open_documents_source is not None:
+            fresh_open_docs.extend(self._open_documents_source)
+        status_file = self._status_file if self._status_file is not None else self._discover_status_file()
+        if status_file is not None:
+            open_docs, _ = partition_status_documents(status_file.read_text(encoding="utf-8"))
+            fresh_open_docs.extend(open_docs)
+
+        self.active_runs |= fresh_active
+        self._open_documents = tuple(dict.fromkeys((*self._open_documents, *fresh_open_docs)))
+        for text in fresh_open_docs:
+            self.open_mentioned.update(self._extract_names(text))
+            self.open_mentioned.update(self._run_name.findall(text))
 
     def _extract_names(self, text: str) -> set[str]:
         found: set[str] = set()
@@ -669,11 +1030,17 @@ class Sweep:
     def _unescape_mount_path(raw: str) -> str:
         return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), raw)
 
-    def _read_mounts(self) -> tuple[Path, ...]:
+    def _read_mounts(self, *, strict: bool = False) -> tuple[Path, ...]:
         mountinfo = self.proc / "self" / "mountinfo"
         try:
             text = mountinfo.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            if strict and self.proc == Path("/proc"):
+                raise
+            return ()
         except OSError:
+            if strict:
+                raise
             return ()
         prefix = f"{self.root}/"
         mounts: list[Path] = []
@@ -698,42 +1065,544 @@ class Sweep:
 
     # -- evidence that something still needs an entry
 
-    def busy(self, *, refresh: bool = False) -> set[str]:
-        """Names under the root that a live process refers to, at most 30s old."""
-        taken, names = self._busy
-        if not refresh and time.monotonic() - taken < 30.0:
-            return names
-        names = set()
+    @staticmethod
+    def _parse_proc_status(process: Path) -> dict[str, str] | None:
+        try:
+            text = (process / "status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        parsed: dict[str, str] = {}
+        for line in text.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                parsed[key.strip()] = value.strip()
+        return parsed
+
+    @staticmethod
+    def _proc_status_uids(status: dict[str, str] | None) -> tuple[int, ...]:
+        if not status:
+            return ()
+        raw = status.get("Uid", "")
+        uids: list[int] = []
+        for token in raw.split():
+            try:
+                uids.append(int(token))
+            except ValueError:
+                return ()
+        return tuple(uids)
+
+    @staticmethod
+    def _proc_is_dead_state(status: dict[str, str] | None) -> bool:
+        if not status:
+            return False
+        state = status.get("State", "")
+        return state.startswith(("Z", "X"))
+
+    @staticmethod
+    def _proc_systemd_cgroup_path(process: Path) -> str | None:
+        try:
+            text = (process / "cgroup").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            parts = line.strip().split(":", 2)
+            if len(parts) != 3:
+                continue
+            hierarchy_id, controllers, cgroup_path = parts
+            if (hierarchy_id == "0" and controllers == "") or controllers == "name=systemd":
+                return cgroup_path
+        return None
+
+    def _is_verified_systemd_user_manager(self, ppid: int) -> bool:
+        if ppid <= 1:
+            return False
+        parent = self.proc / str(ppid)
+        try:
+            if parent.lstat().st_uid != self.uid:
+                return False
+            parent_status = self._parse_proc_status(parent)
+            if not parent_status or parent_status.get("PPid") != "1":
+                return False
+            parent_uids = self._proc_status_uids(parent_status)
+            if not parent_uids or not all(uid == self.uid for uid in parent_uids):
+                return False
+            raw_cmd = (parent / "cmdline").read_bytes()
+        except OSError:
+            return False
+        argv = [part for part in raw_cmd.decode("utf-8", "replace").split("\x00") if part]
+        return (
+            len(argv) >= 2
+            and argv[0] in {"/usr/lib/systemd/systemd", "/lib/systemd/systemd"}
+            and "--user" in argv[1:]
+        )
+
+    def _is_verified_non_dumpable_session_daemon(
+        self,
+        process: Path,
+        status: dict[str, str] | None,
+        cmdline_bytes: bytes | None,
+    ) -> bool:
+        if not status or not cmdline_bytes:
+            return False
+        cmdline_text = cmdline_bytes.decode("utf-8", "replace")
+        if RUN_DIR_PREFIX in cmdline_text or any(
+            alias in cmdline_text for alias in self._root_aliases
+        ):
+            return False
+        argv = [part for part in cmdline_text.split("\x00") if part]
+        if not argv:
+            return False
+        uids = self._proc_status_uids(status)
+        if not uids or not all(uid == self.uid for uid in uids):
+            return False
+        try:
+            ppid = int(status.get("PPid", "0"))
+        except ValueError:
+            return False
+        if not self._is_verified_systemd_user_manager(ppid):
+            return False
+        cgroup_path = self._proc_systemd_cgroup_path(process)
+        user_service_marker = f"/user@{self.uid}.service/"
+        if not cgroup_path or user_service_marker not in cgroup_path:
+            return False
+        comm = status.get("Name", "")
+        if (
+            comm == "(sd-pam)"
+            and argv == ["(sd-pam)"]
+            and cgroup_path.endswith(f"{user_service_marker}init.scope")
+        ):
+            return True
+        if (
+            comm == "gpg-agent"
+            and argv[0]
+            in {"/usr/bin/gpg-agent", "/usr/lib/gnupg/gpg-agent", "/usr/libexec/gpg-agent"}
+            and cgroup_path.endswith("/gpg-agent.service")
+        ):
+            return True
+        if (
+            comm in {"ssh-agent", "gcr-ssh-agent"}
+            and argv[0]
+            in {
+                "/usr/bin/ssh-agent",
+                "/usr/libexec/gcr-ssh-agent",
+                "/usr/lib/gcr-ssh-agent",
+                "/usr/lib/openssh/ssh-agent",
+            }
+            and cgroup_path.endswith(("/ssh-agent.service", "/gcr-ssh-agent.service"))
+        ):
+            return True
+        if (
+            comm in {"gnome-keyring-d", "gnome-keyring-daemon"}
+            and argv[0] == "/usr/bin/gnome-keyring-daemon"
+            and cgroup_path.endswith("/gnome-keyring-daemon.service")
+        ):
+            return True
+        if (
+            comm in {"keyboxd", "dirmngr"}
+            and argv[0]
+            in {"/usr/lib/gnupg/keyboxd", "/usr/bin/dirmngr", "/usr/lib/gnupg/dirmngr"}
+            and cgroup_path.endswith(("/keyboxd.service", "/dirmngr.service"))
+        ):
+            return True
+        return False
+
+    def _proc_entry_error_is_unknown(
+        self,
+        process: Path,
+        exc: OSError,
+        status: dict[str, str] | None,
+        cmdline_bytes: bytes | None,
+    ) -> bool:
+        if isinstance(exc, (FileNotFoundError, ProcessLookupError)) or getattr(
+            exc, "errno", None
+        ) in (errno.ENOENT, errno.ESRCH):
+            return False
+        if not process.exists():
+            return False
+        fresh_status = self._parse_proc_status(process)
+        if fresh_status is None and not process.exists():
+            return False
+        if self._proc_is_dead_state(fresh_status):
+            return False
+        if self._is_verified_non_dumpable_session_daemon(
+            process, fresh_status or status, cmdline_bytes
+        ):
+            return False
+        return process.exists()
+
+    def _is_busy_or_unknown(self, name: str, *, refresh: bool = False) -> bool:
+        names = self.busy(refresh=refresh)
+        return self._busy_unreadable or name in names
+
+    @staticmethod
+    def _parse_proc_maps_paths(maps_text: str) -> list[str]:
+        paths: list[str] = []
+        for line in maps_text.splitlines():
+            parts = line.rstrip("\r\n").split(None, 5)
+            if len(parts) < 6:
+                continue
+            pathname = parts[5]
+            if not pathname.startswith("/"):
+                continue
+            paths.append(pathname.removesuffix(" (deleted)"))
+        return paths
+
+    def _normalize_scratch_rel_path(self, raw_path: str) -> PurePosixPath | None:
+        if not raw_path or "\x00" in raw_path:
+            return None
+        if raw_path.startswith("/"):
+            collapsed = re.sub(r"^/+", "/", raw_path)
+            norm = posixpath.normpath(collapsed)
+            for alias in self._root_aliases:
+                prefix = f"{alias}/"
+                if norm.startswith(prefix):
+                    rel = norm[len(prefix):]
+                    if rel and rel not in (".", "..") and not rel.startswith("../"):
+                        return PurePosixPath(rel)
+            return None
+        norm = posixpath.normpath(raw_path)
+        if not norm or norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+            return None
+        return PurePosixPath(norm)
+
+    def _extract_open_mentioned_paths(self, text: str) -> frozenset[PurePosixPath]:
+        cached = self._open_doc_paths_cache.get(text)
+        if cached is not None:
+            return cached
+        if RUN_DIR_PREFIX not in text:
+            empty: frozenset[PurePosixPath] = frozenset()
+            self._open_doc_paths_cache[text] = empty
+            return empty
+        chunks: list[str] = []
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            chunks.append(text)
+        else:
+            stack: list[Any] = [parsed]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, str):
+                    chunks.append(item)
+                elif isinstance(item, dict):
+                    stack.extend(item.keys())
+                    stack.extend(item.values())
+                elif isinstance(item, list):
+                    stack.extend(item)
+        ws_aliases = [alias for alias in self._root_aliases if any(ch.isspace() for ch in alias)]
+        found: set[PurePosixPath] = set()
+        for chunk in chunks:
+            if RUN_DIR_PREFIX not in chunk:
+                continue
+            candidates: list[str] = []
+            stripped = chunk.strip()
+            if stripped:
+                candidates.extend(_expand_open_path_candidates(stripped))
+            for match in _OPEN_QUOTED_SPAN_RE.finditer(chunk):
+                span = match.group(1) or match.group(2) or match.group(3)
+                if span:
+                    candidates.extend(_expand_open_path_candidates(span))
+            for match in _OPEN_PATH_TOKEN_RE.finditer(chunk):
+                candidates.extend(_expand_open_path_candidates(match.group(0)))
+            for alias in ws_aliases:
+                needle = f"{alias}/"
+                if needle not in chunk:
+                    continue
+                for match in re.finditer(
+                    re.escape(needle)
+                    + r"[^\r\n\"'`:,;=\(\)\[\]\{\}<>\\\x00!?*|\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+",
+                    chunk,
+                ):
+                    seg = match.group(0).strip()
+                    candidates.extend(_expand_open_path_candidates(seg))
+                    first_tok = seg.split()[0] if seg else ""
+                    if first_tok and first_tok != seg:
+                        candidates.extend(_expand_open_path_candidates(first_tok))
+            for cand in candidates:
+                if RUN_DIR_PREFIX not in cand:
+                    continue
+                rel = self._normalize_scratch_rel_path(cand)
+                if rel is not None and rel.parts and RUN_DIR_PATTERN.fullmatch(rel.parts[0]):
+                    found.add(rel)
+        result = frozenset(found)
+        self._open_doc_paths_cache[text] = result
+        return result
+
+    @property
+    def unreadable_procs(self) -> tuple[dict[str, Any], ...]:
+        """Safe diagnostic metadata for unreadable processes observed during busy()."""
+        return self._unreadable_procs
+
+    @staticmethod
+    def _format_unreadable_proc_record(
+        pid: str,
+        entry: str,
+        exc: OSError,
+        status: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "pid": pid,
+            "entry": entry,
+            "errno": exc.errno,
+            "name": (status or {}).get("Name", ""),
+        }
+
+    def _iter_proc_entries(self) -> list[Path]:
+        if self._proc_entry_provider is not None:
+            return list(self._proc_entry_provider(self.proc))
+        return list(self.proc.iterdir())
+
+    @classmethod
+    def probe_verified_session_daemon_pids(
+        cls,
+        proc: Path = Path("/proc"),
+        *,
+        uid: int | None = None,
+        root_aliases: tuple[str, ...] = (),
+    ) -> tuple[int, ...]:
+        """Return live same-user PIDs matching Sweep's verified session daemon rules."""
+        probe = cls.__new__(cls)
+        probe.proc = proc
+        probe.uid = os.getuid() if uid is None else uid
+        probe._root_aliases = root_aliases
         own = str(os.getpid())
-        for process in self.proc.iterdir():
+        matched: list[int] = []
+        try:
+            processes = list(proc.iterdir())
+        except OSError:
+            return ()
+        for process in processes:
             if not process.name.isdigit() or process.name == own:
                 continue
-            texts: list[str] = []
-            for name in ("cmdline", "environ"):
-                try:
-                    texts.append((process / name).read_bytes().decode("utf-8", "replace"))
-                except OSError:
-                    pass
-            links = [process / "cwd", process / "exe"]
             try:
-                links.extend((process / "fd").iterdir())
+                proc_stat = process.lstat()
             except OSError:
-                pass
+                continue
+            status = probe._parse_proc_status(process)
+            if status is None or probe._proc_is_dead_state(status):
+                continue
+            same_user = (proc_stat.st_uid == probe.uid) or (
+                probe.uid in probe._proc_status_uids(status)
+            )
+            if not same_user:
+                continue
+            try:
+                cmdline_bytes = (process / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if probe._is_verified_non_dumpable_session_daemon(process, status, cmdline_bytes):
+                matched.append(int(process.name))
+        return tuple(sorted(matched))
+
+    @classmethod
+    def probe_unreadable_procs(
+        cls,
+        proc: Path = Path("/proc"),
+        *,
+        uid: int | None = None,
+        root_aliases: tuple[str, ...] = (),
+    ) -> tuple[dict[str, Any], ...]:
+        """Read-only diagnostic probe for unknown unreadable same-user processes.
+
+        Never reads any bytes from `environ` or `maps`: it only calls open(..., "rb")
+        to observe kernel EACCES/permission errors and reuses Sweep's exact
+        fail-closed classification rules.
+        """
+        probe = cls.__new__(cls)
+        probe.proc = proc
+        probe.uid = os.getuid() if uid is None else uid
+        probe._root_aliases = root_aliases
+        own = str(os.getpid())
+        records: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _record(
+            pid: str,
+            entry: str,
+            exc: OSError,
+            status: dict[str, str] | None = None,
+        ) -> None:
+            key = (pid, entry)
+            if key in seen:
+                return
+            seen.add(key)
+            records.append(cls._format_unreadable_proc_record(pid, entry, exc, status))
+
+        try:
+            processes = list(proc.iterdir())
+        except OSError as exc:
+            _record("*", "iterdir", exc)
+            return tuple(records)
+
+        for process in processes:
+            if not process.name.isdigit() or process.name == own:
+                continue
+            pid = process.name
+            try:
+                proc_stat = process.lstat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as exc:
+                _record(pid, "lstat", exc)
+                continue
+            status = probe._parse_proc_status(process)
+            if status is None and not process.exists():
+                continue
+            if probe._proc_is_dead_state(status):
+                continue
+            same_user = (proc_stat.st_uid == probe.uid) or (
+                probe.uid in probe._proc_status_uids(status)
+            )
+            if not same_user:
+                continue
+            cmdline_bytes: bytes | None = None
+            try:
+                cmdline_bytes = (process / "cmdline").read_bytes()
+            except OSError as exc:
+                if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                    _record(pid, "cmdline", exc, status)
+            for entry_name in ("environ", "maps"):
+                try:
+                    with open(process / entry_name, "rb"):
+                        pass
+                except OSError as exc:
+                    if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                        _record(pid, entry_name, exc, status)
+            links: list[tuple[str, Path]] = [("cwd", process / "cwd"), ("exe", process / "exe")]
+            fd_dir = process / "fd"
+            try:
+                for fd_entry in fd_dir.iterdir():
+                    links.append((f"fd/{fd_entry.name}", fd_entry))
+            except OSError as exc:
+                if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                    _record(pid, "fd", exc, status)
+            for link_label, link_path in links:
+                try:
+                    os.readlink(link_path)
+                except OSError as exc:
+                    if probe._proc_entry_error_is_unknown(process, exc, status, cmdline_bytes):
+                        _record(pid, link_label, exc, status)
+        return tuple(records)
+
+    def busy(self, *, refresh: bool = False) -> set[str]:
+        """Names under the root that a live process refers to, at most 30s old."""
+        taken, names, cached_unreadable, cached_unreadable_procs = self._busy
+        if not refresh and time.monotonic() - taken < 30.0:
+            self._busy_unreadable = cached_unreadable
+            self._unreadable_procs = cached_unreadable_procs
+            return names
+        names = set()
+        unreadable = False
+        unreadable_records: list[dict[str, Any]] = []
+        seen_unreadable: set[tuple[str, str]] = set()
+
+        def _record_unreadable(
+            pid: str,
+            entry: str,
+            exc: OSError,
+            status: dict[str, str] | None = None,
+        ) -> None:
+            nonlocal unreadable
+            unreadable = True
+            key = (pid, entry)
+            if key in seen_unreadable:
+                return
+            seen_unreadable.add(key)
+            unreadable_records.append(self._format_unreadable_proc_record(pid, entry, exc, status))
+
+        own = str(os.getpid())
+        root_prefix = f"{self.root}/"
+        try:
+            processes = self._iter_proc_entries()
+        except OSError as exc:
+            _record_unreadable("*", "iterdir", exc)
+            processes = []
+        for process in processes:
+            if not process.name.isdigit() or process.name == own:
+                continue
+            pid = process.name
+            try:
+                proc_stat = process.lstat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as exc:
+                _record_unreadable(pid, "lstat", exc)
+                continue
+            status = self._parse_proc_status(process)
+            if status is None and not process.exists():
+                continue
+            if self._proc_is_dead_state(status):
+                continue
+            same_user = (proc_stat.st_uid == self.uid) or (
+                self.uid in self._proc_status_uids(status)
+            )
+            texts: list[str] = []
+            cmdline_bytes: bytes | None = None
+            cmdline_target = process / "cmdline"
+            try:
+                cmdline_bytes = cmdline_target.read_bytes()
+                texts.append(cmdline_bytes.decode("utf-8", "replace"))
+            except OSError as exc:
+                if same_user and self._proc_entry_error_is_unknown(
+                    process, exc, status, cmdline_bytes
+                ):
+                    _record_unreadable(pid, "cmdline", exc, status)
+            env_target = process / "environ"
+            try:
+                texts.append(env_target.read_bytes().decode("utf-8", "replace"))
+            except OSError as exc:
+                if same_user and self._proc_entry_error_is_unknown(
+                    process, exc, status, cmdline_bytes
+                ):
+                    _record_unreadable(pid, "environ", exc, status)
+            links = [process / "cwd", process / "exe"]
+            fd_dir = process / "fd"
+            try:
+                links.extend(fd_dir.iterdir())
+            except OSError as exc:
+                if same_user and self._proc_entry_error_is_unknown(
+                    process, exc, status, cmdline_bytes
+                ):
+                    _record_unreadable(pid, "fd", exc, status)
             for link in links:
                 try:
-                    target = os.readlink(link)
-                except OSError:
+                    target_path = os.readlink(link)
+                except OSError as exc:
+                    if same_user and self._proc_entry_error_is_unknown(
+                        process, exc, status, cmdline_bytes
+                    ):
+                        try:
+                            rel_entry = link.relative_to(process).as_posix()
+                        except ValueError:
+                            rel_entry = link.name
+                        _record_unreadable(pid, rel_entry, exc, status)
                     continue
-                texts.append(target)
-                if target.startswith(f"{self.root}/"):
+                cleaned_target = target_path.removesuffix(" (deleted)")
+                texts.append(cleaned_target)
+                if cleaned_target.startswith(root_prefix):
                     # A real path, so unlike free text it may contain spaces.
-                    names.add(target[len(str(self.root)) + 1:].split("/", 1)[0])
+                    names.add(cleaned_target[len(root_prefix):].split("/", 1)[0])
+            maps_file = process / "maps"
+            try:
+                maps_text = maps_file.read_bytes().decode("utf-8", "replace")
+            except OSError as exc:
+                if same_user and self._proc_entry_error_is_unknown(
+                    process, exc, status, cmdline_bytes
+                ):
+                    _record_unreadable(pid, "maps", exc, status)
+            else:
+                for mapped_path in self._parse_proc_maps_paths(maps_text):
+                    texts.append(mapped_path)
+                    if mapped_path.startswith(root_prefix):
+                        names.add(mapped_path[len(root_prefix):].split("/", 1)[0])
             for text in texts:
                 names.update(self._extract_names(text))
                 names.update(self._run_name.findall(text))
         names |= self._registered_worktrees()
         self._mounts = self._read_mounts()
-        self._busy = (time.monotonic(), names)
+        self._busy_unreadable = unreadable
+        self._unreadable_procs = tuple(unreadable_records)
+        self._busy = (time.monotonic(), names, unreadable, self._unreadable_procs)
         return names
 
     def _registered_worktrees(self) -> set[str]:
@@ -972,10 +1841,379 @@ class Sweep:
             except OSError:
                 pass
 
+    # -- PostgreSQL data directories inside ended orch-* runs
+
+    @staticmethod
+    def _has_pg_data_structure(candidate: Path) -> bool:
+        try:
+            if not stat.S_ISDIR(candidate.lstat().st_mode):
+                return False
+            ver_path = candidate / "PG_VERSION"
+            ver_info = ver_path.lstat()
+            if not stat.S_ISREG(ver_info.st_mode) or ver_info.st_size > 32:
+                return False
+            if not _PG_VERSION_RE.fullmatch(ver_path.read_text(encoding="utf-8").strip()):
+                return False
+            if not stat.S_ISDIR((candidate / "global").lstat().st_mode):
+                return False
+            if not stat.S_ISDIR((candidate / "base").lstat().st_mode):
+                return False
+        except OSError:
+            return False
+        return True
+
+    def _inspect_run_idle(
+        self,
+        run_dir: Path,
+        limit_ns: int,
+        *,
+        own_mutated_parents: dict[Path, tuple[int, int]] | None = None,
+    ) -> tuple[int, bool]:
+        """Inspect entire `run_dir` for newest activity or mounts, failing closed on OSError."""
+        info = run_dir.lstat()
+        parent_dev = run_dir.parent.lstat().st_dev
+        ignored = own_mutated_parents or {}
+        if (info.st_mtime_ns, info.st_ctime_ns) != ignored.get(run_dir):
+            newest_ns = max(info.st_mtime_ns, info.st_ctime_ns)
+        else:
+            newest_ns = 0
+        if info.st_dev != parent_dev or self._holds_mount(run_dir):
+            return newest_ns, True
+        if not stat.S_ISDIR(info.st_mode):
+            return newest_ns, False
+        pending = [run_dir]
+        while pending and newest_ns <= limit_ns:
+            directory = pending.pop()
+            with os.scandir(directory) as it:
+                for child in it:
+                    cinfo = child.stat(follow_symlinks=False)
+                    if cinfo.st_dev != info.st_dev:
+                        return newest_ns, True
+                    cpath = Path(child.path)
+                    if stat.S_ISDIR(cinfo.st_mode):
+                        if (cinfo.st_mtime_ns, cinfo.st_ctime_ns) != ignored.get(cpath):
+                            newest_ns = max(newest_ns, cinfo.st_mtime_ns, cinfo.st_ctime_ns)
+                        pending.append(cpath)
+                    else:
+                        newest_ns = max(newest_ns, cinfo.st_mtime_ns, cinfo.st_ctime_ns)
+        return newest_ns, False
+
+    def _is_pg_dir_open_mentioned(self, pg_dir: Path, run_dir: Path) -> bool:
+        if not self._open_documents:
+            return False
+        pg_rel = self._normalize_scratch_rel_path(str(pg_dir))
+        run_rel = self._normalize_scratch_rel_path(str(run_dir))
+        if pg_rel is None or run_rel is None:
+            return True
+        pg_parts = pg_rel.parts
+        run_parts = run_rel.parts
+        if len(pg_parts) < len(run_parts) or pg_parts[:len(run_parts)] != run_parts:
+            return True
+        for text in self._open_documents:
+            for ref in self._extract_open_mentioned_paths(text):
+                ref_parts = ref.parts
+                ref_len = len(ref_parts)
+                if len(run_parts) <= ref_len <= len(pg_parts):
+                    if pg_parts[:ref_len] == ref_parts:
+                        return True
+                elif ref_len > len(pg_parts):
+                    if ref_parts[:len(pg_parts)] == pg_parts:
+                        return True
+        return False
+
+    def _pid_alive_or_unknown(self, pid: int) -> bool:
+        if pid <= 0 or not self.proc.is_dir():
+            return True
+        if (self.proc / str(pid)).exists():
+            return True
+        if self.proc == Path("/proc"):
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return True
+        return False
+
+    def _postmaster_alive_or_unknown(self, pg_dir: Path) -> bool:
+        pid_file = pg_dir / "postmaster.pid"
+        if not os.path.lexists(pid_file):
+            return False
+        try:
+            pinfo = pid_file.lstat()
+            if not stat.S_ISREG(pinfo.st_mode):
+                return True
+            lines = pid_file.read_text(encoding="utf-8").splitlines()
+            if not lines:
+                return True
+            pid = abs(int(lines[0].strip()))
+            if pid <= 0:
+                return True
+            return self._pid_alive_or_unknown(pid)
+        except (OSError, ValueError):
+            return True
+
+    def _discover_pg_dirs(self, run_dir: Path, run_dev: int) -> list[Path]:
+        if os.path.lexists(run_dir / ".git"):
+            return []
+        candidates: list[Path] = []
+        pending = [run_dir]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as it:
+                    children = list(it)
+            except OSError:
+                continue
+            for child in children:
+                try:
+                    child_info = child.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (
+                    not stat.S_ISDIR(child_info.st_mode)
+                    or child_info.st_uid != self.uid
+                    or child_info.st_dev != run_dev
+                ):
+                    continue
+                child_path = Path(child.path)
+                if self._is_mountpoint(child_path):
+                    continue
+                if os.path.lexists(child_path / ".git"):
+                    continue
+                if self._has_pg_data_structure(child_path):
+                    candidates.append(child_path)
+                else:
+                    pending.append(child_path)
+        return sorted(candidates, key=str)
+
+    def _evaluate_pg_dir(
+        self,
+        pg_dir: Path,
+        run_dir: Path,
+        run_name: str,
+        run_dev: int,
+        cutoff: float,
+        *,
+        refresh_busy: bool,
+    ) -> tuple[bool, float, int, str | None]:
+        try:
+            if refresh_busy:
+                self._refresh_protection()
+            if not RUN_DIR_PATTERN.fullmatch(run_name) or run_name in self.active_runs:
+                return False, 0.0, 0, "active_run"
+            if pg_dir == run_dir:
+                return False, 0.0, 0, "incomplete"
+            rel_parts = pg_dir.relative_to(run_dir).parts
+            cur = run_dir
+            for part in (None, *rel_parts):
+                if part is not None:
+                    cur = cur / part
+                cinfo = cur.lstat()
+                if (
+                    not stat.S_ISDIR(cinfo.st_mode)
+                    or cinfo.st_uid != self.uid
+                    or cinfo.st_dev != run_dev
+                ):
+                    return False, 0.0, 0, "mount" if cinfo.st_dev != run_dev else "symlink"
+                if part is None or cur != pg_dir:
+                    if os.path.lexists(cur / ".git"):
+                        return False, 0.0, 0, "contains_git"
+            resolved_run = run_dir.resolve(strict=True)
+            resolved_pg = pg_dir.resolve(strict=True)
+            if resolved_run not in resolved_pg.parents:
+                return False, 0.0, 0, "symlink"
+            if not self._has_pg_data_structure(pg_dir):
+                return False, 0.0, 0, "incomplete"
+            if self._is_pg_dir_open_mentioned(pg_dir, run_dir):
+                return False, 0.0, 0, "open_task"
+            if refresh_busy:
+                self._mounts = self._read_mounts(strict=True)
+            if self._holds_mount(run_dir) or self._holds_mount(pg_dir):
+                return False, 0.0, 0, "mount"
+            if refresh_busy:
+                ctx = self._active_run_recheck_ctx
+                idle_hours = (
+                    float(ctx["idle_hours"])
+                    if ctx is not None
+                    else float(self.settings["run_dir_idle_hours"])
+                )
+                recheck_cutoff_ns = int((time.time() - idle_hours * 3600.0) * 1e9)
+                cutoff_ns = int(cutoff * 1e9)
+                initial_run_newest_ns = (
+                    int(ctx["initial_run_newest_ns"]) if ctx is not None else cutoff_ns
+                )
+                own_mutated = ctx["own_mutated_parents"] if ctx is not None else None
+                limit_ns = min(initial_run_newest_ns, cutoff_ns, recheck_cutoff_ns)
+                run_newest_ns, run_mounted = self._inspect_run_idle(
+                    run_dir, limit_ns, own_mutated_parents=own_mutated
+                )
+                if run_mounted:
+                    return False, 0.0, 0, "mount"
+                if (
+                    run_newest_ns > initial_run_newest_ns
+                    or run_newest_ns > cutoff_ns
+                    or run_newest_ns > recheck_cutoff_ns
+                ):
+                    return False, 0.0, 0, "run_recent"
+            pg_info = pg_dir.lstat()
+            pg_newest = max(pg_info.st_mtime, pg_info.st_ctime)
+            pg_size = pg_info.st_blocks * 512
+            stack: list[tuple[Path, tuple[str, ...]]] = [(pg_dir, ())]
+            while stack:
+                directory, rel_parts = stack.pop()
+                with os.scandir(directory) as it:
+                    for child in it:
+                        child_info = child.stat(follow_symlinks=False)
+                        if child_info.st_dev != run_dev:
+                            return False, pg_newest, pg_size, "mount"
+                        if child_info.st_uid != self.uid:
+                            return False, pg_newest, pg_size, "unowned"
+                        if child.name == ".git":
+                            return False, pg_newest, pg_size, "contains_git"
+                        if stat.S_ISLNK(child_info.st_mode):
+                            return False, pg_newest, pg_size, "symlink"
+                        child_rel = (*rel_parts, child.name)
+                        if not _is_allowed_pg_entry(child_rel, child_info.st_mode):
+                            return False, pg_newest, pg_size, "unexpected_entry"
+                        pg_newest = max(pg_newest, child_info.st_mtime, child_info.st_ctime)
+                        pg_size += child_info.st_blocks * 512
+                        if stat.S_ISDIR(child_info.st_mode):
+                            stack.append((Path(child.path), child_rel))
+            if pg_newest > cutoff:
+                return False, pg_newest, pg_size, "recent"
+            if self._postmaster_alive_or_unknown(pg_dir):
+                return False, pg_newest, pg_size, "postmaster"
+            if self._is_busy_or_unknown(run_name, refresh=refresh_busy):
+                return False, pg_newest, pg_size, "in_use"
+            if refresh_busy:
+                self._mounts = self._read_mounts(strict=True)
+                if self._holds_mount(run_dir) or self._holds_mount(pg_dir):
+                    return False, pg_newest, pg_size, "mount"
+            return True, pg_newest, pg_size, None
+        except (OSError, ValueError, TypeError):
+            return False, 0.0, 0, "unreadable"
+
+    def _is_run_open_mentioned(self, run_name: str, *, include_descendants: bool) -> bool:
+        if run_name in self.open_mentioned:
+            return True
+        if not self._open_documents or not RUN_DIR_PATTERN.fullmatch(run_name):
+            return False
+        for text in self._open_documents:
+            for ref in self._extract_open_mentioned_paths(text):
+                if not ref.parts or ref.parts[0] != run_name:
+                    continue
+                if include_descendants or len(ref.parts) == 1:
+                    return True
+        return False
+
+    def _reclaim_run_pg_dirs(
+        self,
+        run_dir: Path,
+        run_name: str,
+        now: float,
+        cutoff: float,
+        *,
+        idle_hours: float | None = None,
+    ) -> None:
+        try:
+            self._refresh_protection()
+        except (OSError, ValueError, TypeError):
+            return
+        if not RUN_DIR_PATTERN.fullmatch(run_name) or run_name in self.active_runs:
+            return
+        if self._is_run_open_mentioned(run_name, include_descendants=False):
+            return
+        try:
+            run_info = run_dir.lstat()
+            root_dev = self.root.lstat().st_dev
+        except OSError:
+            return
+        if (
+            not stat.S_ISDIR(run_info.st_mode)
+            or run_info.st_uid != self.uid
+            or run_info.st_dev != root_dev
+            or self._holds_mount(run_dir)
+        ):
+            return
+        effective_idle_hours = (
+            float(self.settings["run_dir_idle_hours"])
+            if idle_hours is None
+            else float(idle_hours)
+        )
+        try:
+            initial_run_newest_ns, run_mounted = self._inspect_run_idle(
+                run_dir, int(cutoff * 1e9)
+            )
+        except OSError:
+            return
+        if run_mounted or initial_run_newest_ns > int(cutoff * 1e9):
+            return
+        own_mutated_parents: dict[Path, tuple[int, int]] = {}
+        self._active_run_recheck_ctx = {
+            "initial_run_newest_ns": initial_run_newest_ns,
+            "idle_hours": effective_idle_hours,
+            "own_mutated_parents": own_mutated_parents,
+        }
+        try:
+            for pg_dir in self._discover_pg_dirs(run_dir, run_info.st_dev):
+                if self._out_of_time():
+                    return
+                ok, initial_newest, _, _ = self._evaluate_pg_dir(
+                    pg_dir, run_dir, run_name, run_info.st_dev, cutoff, refresh_busy=False
+                )
+                if not ok:
+                    continue
+                ok2, newest2, size2, reason2 = self._evaluate_pg_dir(
+                    pg_dir, run_dir, run_name, run_info.st_dev, cutoff, refresh_busy=True
+                )
+                if not ok2 or newest2 > initial_newest or newest2 > cutoff:
+                    if reason2 in {
+                        "active_run",
+                        "in_use",
+                        "open_task",
+                        "run_recent",
+                        "mount",
+                        "unreadable",
+                    }:
+                        return
+                    continue
+                rel_name = pg_dir.relative_to(self.root).as_posix()
+                if self.apply:
+                    self._remove(pg_dir)
+                    if os.path.lexists(pg_dir):
+                        self.errors.append(f"{rel_name}: not fully removed")
+                        continue
+                    try:
+                        pinfo = pg_dir.parent.lstat()
+                        own_mutated_parents[pg_dir.parent] = (
+                            pinfo.st_mtime_ns,
+                            pinfo.st_ctime_ns,
+                        )
+                    except OSError:
+                        return
+                self.removed += 1
+                self.bytes += size2
+                entry: dict[str, Any] = {
+                    "name": rel_name,
+                    "kind": "pg_data_dir",
+                    "bytes": size2,
+                    "idle_hours": round((now - newest2) / 3600, 1),
+                }
+                self.entries.append(entry)
+                if self.log_dir is not None:
+                    _append_sweep_entries(self.log_dir, [self.entries[-1]], applied=self.apply)
+                    self._logged_count = len(self.entries)
+        finally:
+            self._active_run_recheck_ctx = None
+
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""
         now = time.time()
-        if name in self.busy():
+        if self._is_busy_or_unknown(name):
             return self.keep("in_use")
         cutoff = now - idle_hours * 3600.0
         newest, size, repos, mounted = self.inspect(path, cutoff)
@@ -985,15 +2223,25 @@ class Sweep:
             return self.keep("mount")
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
-        if name in self.open_mentioned:
+        if self._is_run_open_mentioned(name, include_descendants=False):
             return self.keep("open_task")
         protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
         if protected and name in self.mentioned:
             return self.keep("mentioned")
         unsaved_repos = [repo.parent for repo in repos if self.unsaved_git(repo.parent)]
         if protected and unsaved_repos:
+            if RUN_DIR_PATTERN.fullmatch(name) and name not in self.active_runs:
+                self._reclaim_run_pg_dirs(path, name, now, cutoff, idle_hours=idle_hours)
             return self.keep("unsaved_git")
-        if name in self.busy(refresh=True):
+        try:
+            self._refresh_protection()
+        except (OSError, ValueError, TypeError):
+            return self.keep("unreadable")
+        if RUN_DIR_PATTERN.fullmatch(name) and name in self.active_runs:
+            return self.keep("active_run")
+        if self._is_run_open_mentioned(name, include_descendants=True):
+            return self.keep("open_task")
+        if self._is_busy_or_unknown(name, refresh=True):
             return self.keep("in_use")
         if self._holds_mount(path):
             return self.keep("mount")
@@ -1004,7 +2252,18 @@ class Sweep:
                 self._record_archive_failure(name, error or "archive failed")
                 return self.keep("archive_failed")
             try:
-                if name in self.busy(refresh=True):
+                try:
+                    self._refresh_protection()
+                except (OSError, ValueError, TypeError):
+                    self._remove(archived_to)
+                    return self.keep("unreadable")
+                if RUN_DIR_PATTERN.fullmatch(name) and name in self.active_runs:
+                    self._remove(archived_to)
+                    return self.keep("active_run")
+                if self._is_run_open_mentioned(name, include_descendants=True):
+                    self._remove(archived_to)
+                    return self.keep("open_task")
+                if self._is_busy_or_unknown(name, refresh=True):
                     self._remove(archived_to)
                     return self.keep("in_use")
                 if self._holds_mount(path):

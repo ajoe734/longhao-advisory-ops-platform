@@ -37,6 +37,7 @@ from qa.test_ux_v4_compliance import (
     asset,
     draft,
     platform,
+    policy_assessment,
     problem,
     read,
     target,
@@ -241,7 +242,7 @@ def committed_commands(platform):
     # 6. PROPOSE (note public board version=1 -> command expected_version=0)
     selector = {"service_scope": "model_signal_subscription", "document": "contract"}
     propose_payload = {
-        **selector,
+        **policy_assessment(), **selector,
         "change_summary": "合成制度提案",
         "applicability": "合成適用範圍",
         "system_impact": "合成系統影響",
@@ -398,6 +399,10 @@ def test_target_revision_requires_frozen_fields_even_when_snapshots_agree(platfo
         if op == POLICY_DECIDE:
             for field in ("change_summary", "applicability", "system_impact", "filing_note"):
                 check(**{field: "不同的制度提案"})
+            # Omitting optional fields from both copies cannot turn a complete
+            # revision into a verifiable text-only proposal with the same digest.
+            check(change_source=missing, applies=missing, impacts=missing)
+            check(impacts=rows[0]["impacts"][:-1])
             for field in ("document_evidence", "training_evidence", "filing_receipt"):
                 check(**{field: missing})
                 check(**{field: {**rows[0][field], "sha256": "0" * 64}})
@@ -631,7 +636,7 @@ def test_wrong_object_operation_version_or_payload_returns_unknown_without_write
 
     selector = {"service_scope": "model_signal_subscription", "document": "contract"}
     propose_payload = {
-        **selector, "change_summary": "初版", "applicability": "全體", "system_impact": "無", "filing_note": "送件",
+        **policy_assessment(), **selector, "change_summary": "初版", "applicability": "全體", "system_impact": "無", "filing_note": "送件",
         "document_asset_id": asset(client, "doc", REVIEWER)["asset_id"],
         "training_asset_id": asset(client, "trn", REVIEWER)["asset_id"],
         "filing_receipt_asset_id": asset(client, "rcp", REVIEWER)["asset_id"],
@@ -796,7 +801,7 @@ def test_cross_actor_cross_tenant_and_role_revocation_deny_without_writes(multi_
 
     selector = {"service_scope": "model_signal_subscription", "document": "contract"}
     p_prop = {
-        **selector, "change_summary": "制度改版", "applicability": "適用", "system_impact": "影響", "filing_note": "送件",
+        **policy_assessment(), **selector, "change_summary": "制度改版", "applicability": "適用", "system_impact": "影響", "filing_note": "送件",
         "document_asset_id": asset(client, "doc", REVIEWER)["asset_id"],
         "training_asset_id": asset(client, "trn", REVIEWER)["asset_id"],
         "filing_receipt_asset_id": asset(client, "rcp", REVIEWER)["asset_id"],

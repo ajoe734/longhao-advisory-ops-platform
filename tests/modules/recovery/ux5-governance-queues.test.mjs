@@ -33,12 +33,31 @@ for line in sys.stdin:
     r = json.loads(line)
     if r.get("reset"):
         client = TestClient(create_app(PlatformRuntime.bootstrap(PlatformConfig(environment="test"))))
+        if r.get("publication"):
+            from datetime import timedelta
+            from test_recovery_workers import publication, publication_envelope, utc_now, LocalEventBus, OutboxPublisher
+            world = existing_world(client.app.state.runtime)
+            binding = world.modules["M08"]
+            bus = binding.services["publication_lookup"] = LocalEventBus()
+            for name in ("publication.created", "publication.corrected", "publication.withdrawn"):
+                uid = publication(world, name)
+            now = utc_now()
+            publisher = OutboxPublisher(binding.repository, bus, clock=lambda: now)
+            bus.failure_mode = "timeout"
+            publisher.run_once("worker")
+            bus.envelopes[uid] = publication_envelope(world, uid)
         if r.get("refund"):
             original = refund(client, existing_world(client.app.state.runtime), pytest.MonkeyPatch())
             provider_says(original, "confirmed")
         if r.get("delivery"):
             original = delivery(client, existing_world(client.app.state.runtime), pytest.MonkeyPatch())
             receive = receipts(original)
+        result = {}
+    elif r.get("publish"):
+        now += timedelta(minutes=10)
+        bus.failure_mode = None
+        bus.lookup_mode = "confirmed_not_sent"
+        publisher.run_once("worker")
         result = {}
     elif r.get("receipt"):
         receive(r["receipt"])
@@ -370,4 +389,34 @@ test("delivery progress keeps the closure, and a later failure reopens the case 
   await ui.see("本案已重開");
   assert.match(ui.text(), /已由交付主管 .* 結案。根因 回呼遺失，後續工作 要求供應商改善/);
   assert.doesNotMatch(ui.text(), /恢復完成/);
+});
+
+test("1440 · S21.2 distinguishes publication events and preserves an investigation for independent closure", async t => {
+  await call({ reset: true, publication: true });
+  const ui = await mount(t, "compliance-reviewer");
+  await ui.see("撤回 ");
+  assert.ok(ui.button("發布 ") && ui.button("更正 "));
+  await ui.click("撤回 ");
+  await ui.click("查詢原始結果");
+  await ui.see("供應商已回報成功");
+  const pick = (label, value) => {
+    const select = [...ui.document.querySelectorAll(".recovery-detail label")].find(node => node.textContent.startsWith(label)).querySelector("select");
+    Object.getOwnPropertyDescriptor(ui.window.HTMLSelectElement.prototype, "value").set.call(select, value);
+    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+  };
+  pick("交接給", "domain_follow_up");
+  await ui.click("開啟人工核對");
+  await ui.see("已交接，請追蹤原業務模組");
+  assert.doesNotMatch(ui.text(), /請先查原筆或交接|驗證結果並結案/);
+  await call({ publish: true });
+  await ui.as("compliance-reviewer-2");
+  await ui.click("撤回 ");
+  await ui.see("查詢與交接紀錄（2 筆）");
+  assert.equal(ui.button("更正 "), undefined);
+  assert.equal(ui.button("發布 "), undefined);
+  pick("根因", "provider_timeout");
+  pick("後續工作", "provider_improvement");
+  await ui.click("驗證結果並結案");
+  await ui.see("原業務成立 1 次");
+  assert.deepEqual(ui.posts.map(post => JSON.parse(post.body).action), ["query_original", "handoff", "close"]);
 });

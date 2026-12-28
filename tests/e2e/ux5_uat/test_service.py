@@ -3,7 +3,7 @@ from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
 import json
 import os
@@ -538,6 +538,20 @@ FLOW_FAULTS = {
     "stale_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][0].update(at=t["checks"][0]["started"])),
     "write_actor": ("wrong service flow write", lambda t, w: w["flow"]["http"][4].update(actor="service-agent")),
     "wrong_target": ("wrong service flow write", lambda t, w: w["flow"]["http"][9].update(path=w["flow"]["http"][11]["path"])),
+    "wrong_endpoint": ("wrong service flow write", lambda t, w: w["flow"]["http"][9].update(path=w["flow"]["http"][10]["path"])),
+    "wrong_correction": ("wrong service flow write", lambda t, w: w["flow"]["http"][8].update(
+        path=w["flow"]["http"][7]["path"] + "/missing/corrections")),
+    "missing_source": ("wrong service time records", lambda t, w: w["flow"].pop("time_records")),
+    "wrong_source": ("wrong service time records", lambda t, w: w["flow"]["time_records"][1].__setitem__(1, None)),
+    "reused_source": ("wrong service time records", lambda t, w: w["flow"]["time_records"][1].__setitem__(
+        0, w["flow"]["time_records"][0][0])),
+    "other_fulfillment": ("wrong service flow write", lambda t, w: w["flow"]["http"][8].update(
+        path=w["flow"]["http"][7]["path"] + "/a1b2c3d4-2322-4123-a777-949449309067/corrections")),
+    "wrong_version": ("wrong service flow write", lambda t, w: w["flow"]["http"][4].update(etag='"3"')),
+    "reverse_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][10].update(at=w["flow"]["http"][8]["at"])),
+    "naive_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][4].update(
+        at=datetime.fromisoformat(w["flow"]["http"][4]["at"]).replace(tzinfo=None).isoformat())),
+    "naive_start": ("invalid service flow", lambda t, w: t["flow"].update(started=t["flow"]["started"].removesuffix("Z"))),
     "due_moved": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(due_kept=False)),
     "second_duty": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["review"].update(cases=2)),
     "counted_as_done": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(fulfillments=1)),
@@ -555,6 +569,32 @@ FLOW_FAULTS = {
 def test_reject_flow_evidence(tmp_path, observations, fault):
     reason, change = FLOW_FAULTS[fault]
     refuse_flow(tmp_path, observations, reason, lambda trace, world: after if callable(after := change(trace, world)) else None)
+
+
+@pytest.mark.parametrize("index", range(len(receipt.SERVICE_WRITES)))
+def test_reject_flow_write(tmp_path, observations, index):
+    """Every write is bound to its whole path, its version and its place in time, not only the rows named above."""
+    def alter(change):
+        return lambda trace, world: change(world["flow"]["http"][index], trace["flow"], world["flow"])
+
+    def early(row, flow, world):
+        before = world["http"][index - 1]["at"] if index else flow["started"]
+        row["at"] = (datetime.fromisoformat(before) - timedelta(microseconds=1)).isoformat()
+
+    faults = dict(
+        endpoint=lambda row, *_: row.update(path=row["path"].rpartition("/")[0] + "/other"),
+        longer=lambda row, *_: row.update(path=row["path"] + "/other"),
+        target=lambda row, _, world: row.update(path=row["path"].replace(row["path"].split("/")[4], world["ids"]["desk"]["served"])),
+        version=lambda row, *_: row.update(etag=f'"{int(row["etag"].strip(chr(34))) + 1}"'),
+        early=early,
+        naive=lambda row, *_: row.update(at=datetime.fromisoformat(row["at"]).replace(tzinfo=None).isoformat()),
+    )
+    for name, change in faults.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        # The refused write and the one it conflicts with are compared with each other first.
+        conflict = name == "version" and index in (5, 6)
+        refuse_flow(folder, observations, "wrong service flow " + ("conflict" if conflict else "write"), alter(change))
 
 
 def test_interrupted_flow_is_a_failure(tmp_path, observations):

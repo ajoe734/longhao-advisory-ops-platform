@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import copy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import NAMESPACE_URL, uuid5
@@ -9,17 +10,27 @@ from uuid import NAMESPACE_URL, uuid5
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 
 from .domain import ConflictError, DependencyUnavailableError, wire_time
-from .source_policy import AnnualObligation, FixedOffer, RuleSettings, SOURCE_CONDITIONS, SourceRule, SourceSignal
+from .source_policy import (
+    GUIDED_SERVICE, AnnualObligation, Capacity, DataItem, DataUse, DemandEvidence, FixedOffer, RenewalFacts, RuleSettings,
+    SOURCE_CONDITIONS, SOURCE_FIELDS, TARGET_ASSESSMENT, SourceRule, SourceSignal,
+)
 
 
+# Test values only. The company has not decided any of them.
+WINDOWS = {"observation_window_days": 90, "contact_cooldown_days": 7}
 SETTINGS = {
-    "S01": RuleSettings(7, 3, 1),
-    "S02": RuleSettings(10, 3, 1),
-    "S03": RuleSettings(14, 3, 2),
-    "S04": RuleSettings(21, 3, 2),
-    "S05": RuleSettings(14, 3, 1, renewal_window_days=45),
-    "S06": RuleSettings(21, 3, 1),
-    "S07": RuleSettings(7, 3, 1),
+    "S01": RuleSettings(7, 3, 1, **WINDOWS),
+    "S02": RuleSettings(10, 3, 1, **WINDOWS),
+    "S03": RuleSettings(14, 3, 2, **WINDOWS),
+    "S04": RuleSettings(21, 3, 2, **WINDOWS),
+    "S05": RuleSettings(14, 3, 1, renewal_window_days=45, **WINDOWS),
+    "S06": RuleSettings(21, 3, 1, **WINDOWS),
+    "S07": RuleSettings(7, 3, 1, **WINDOWS),
+}
+
+SYNTHETIC_DEMAND = {
+    "S03": "合成提問：希望每月有人說明研究方法與風險",
+    "S04": "合成提問：希望有人一起討論個別配置",
 }
 
 # Explicit synthetic contract terms, independent of the sales catalogue.
@@ -39,6 +50,14 @@ def synthetic_id(label: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"https://synthetic.invalid/ux4-crm/{label}"))
 
 
+# Legacy seed contracts can extend only their exact accepted terms (M02
+# guard_renewal). Keep their fixed offer distinct from new sales versions.
+SEED_RENEWALS = {
+    f"{level}@offer-2026.11": replace(OFFERS[level], version="offer-2026.11")
+    for level in ("standard", "guided")
+}
+
+
 class SyntheticSourceInputs:
     is_fake = True
 
@@ -46,6 +65,9 @@ class SyntheticSourceInputs:
         self.world = world
         self.start = start
         self.signal_records: dict[str, SourceSignal] = {}
+        # Approved plan and current reading by service code, as M02 pricing supplies them.
+        # A service without one is a plain synthetic "available".
+        self.plans: dict[str, tuple] = {}
         self._make_sample_feed()
 
     def _make_sample_feed(self):
@@ -101,12 +123,18 @@ class SyntheticSourceInputs:
                 condition, _, purpose = SOURCE_CONDITIONS[source]
                 received_at = max(self.start, entitlement.valid_from)
                 if source == "S05":
+                    period = state.contract_services.get((tenant, entitlement.contract_service_id))
+                    version = period.features_snapshot.get("offer_version") if period else None
+                    if f"{level}@{version}" in SEED_RENEWALS:
+                        target = f"{level}@{version}"
                     received_at = max(received_at, entitlement.valid_until - timedelta(days=SETTINGS[source].renewal_window_days))
                 result.append(SourceSignal(
                     synthetic_id(f"{entitlement_id}/{source}"), source, entitlement.customer_id,
                     received_at, condition, f"現有{OFFERS[level].title}", "合成履約訊號",
                     target, purpose, synthetic_id(f"{entitlement_id}/{purpose}"), True, 2,
                     level, entitlement.contract_id, entitlement_id, entitlement.valid_until,
+                    demand=DemandEvidence(synthetic_id(f"{entitlement_id}/{source}/demand"), "question",
+                                          SYNTHETIC_DEMAND[source], received_at) if source in SYNTHETIC_DEMAND else None,
                 ))
             return tuple(result)
 
@@ -172,12 +200,18 @@ class SyntheticSourceInputs:
         return result.data
 
     def offer(self, tenant_id, code, at):
-        return OFFERS.get(code) if tenant_id == self.world.tenant_id else None
+        return (OFFERS.get(code) or SEED_RENEWALS.get(code)) if tenant_id == self.world.tenant_id else None
 
     def assignees(self, tenant_id, at):
         if tenant_id != self.world.tenant_id:
             return ()
-        return tuple(str(PERSONAS_BY_KEY[key].id) for key in ("sales", "sales-2"))
+        return tuple(str(PERSONAS_BY_KEY[key].id) for key in ("sales", "sales-2")
+                     if not self.departed(tenant_id, str(PERSONAS_BY_KEY[key].id), at))
+
+    def departed(self, tenant_id, actor_id, at):
+        return bool(self._read("M11", lambda state: any(
+            row.tenant_id == tenant_id and row.employee_id == actor_id and row.effective_at <= at
+            for row in state.departures.values())))
 
     def current_service_active(self, tenant_id, signal, at):
         if tenant_id != self.world.tenant_id:
@@ -194,6 +228,177 @@ class SyntheticSourceInputs:
                         and entitlement.status == "active" and entitlement.valid_from <= at < entitlement.valid_until)
 
         return bool(self._read("M02", read))
+
+    @staticmethod
+    def _continues(period, previous):
+        return (period.contract_id == previous.contract_id
+                and period.predecessor_service_id == previous.contract_service_id
+                and period.service_code == previous.feature_code and period.starts_at == previous.valid_until)
+
+    def renewal(self, tenant_id, contract_id, entitlement_id, at):
+        if tenant_id != self.world.tenant_id:
+            return None
+
+        def read(state):
+            rows = [row for (tenant, key), row in state.entitlements.items()
+                    if tenant == tenant_id and row.contract_id == contract_id and entitlement_id in (None, key)]
+            if not rows:
+                return None
+            # The unscoped reminder comes from contract.effective (the initial term).
+            # An unpaid amendment already has its own, later entitlement.
+            if entitlement_id is None:
+                rows = [item for item in rows
+                        if (period := state.contract_services.get((tenant_id, item.contract_service_id)))
+                        and period.predecessor_service_id is None]
+                if not rows:
+                    return None
+            row = max(rows, key=lambda item: item.valid_until)
+            service = state.contract_services.get((tenant_id, row.contract_service_id))
+            # An upgrade also names the contract before it. Only the same service continues this one.
+            successor = next((key for (tenant, key), later in sorted(state.contracts.items())
+                              if tenant == tenant_id and later.preceding_contract_id == contract_id
+                              and later.customer_id == row.customer_id
+                              and later.status in {"accepted", "effective", "terminated", "expired"}
+                              # A cancellation at the boundary leaves no part of the next term covered.
+                              and (later.termination_effective_at is None or later.termination_effective_at > row.valid_until)
+                              and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
+            extensions = [period.id for (tenant, _), period in state.contract_services.items()
+                          if tenant == tenant_id and self._continues(period, row)]
+            contract = state.contracts.get((tenant_id, contract_id))
+            # A notice belongs to the ending term even after the worker revokes its rights.
+            stopping = bool(contract and contract.termination_effective_at
+                            and contract.termination_effective_at <= row.valid_until)
+            # M02 sets payment_condition_ref only on activation and retains it on
+            # revocation. A revoked right alone may never have been activated.
+            activated = {item.contract_service_id for (tenant, _), item in state.entitlements.items()
+                         if tenant == tenant_id and item.contract_service_id in extensions
+                         and item.feature_code == row.feature_code
+                         and (item.status == "active" or item.payment_condition_ref)}
+            return row, bool(service and service.auto_renew), successor, extensions, stopping, activated
+
+        found = self._read("M02", read)
+        if not found:
+            return None
+        entitlement, automatic, successor, extensions, stopping, activated = found
+
+        def payments(state):
+            rows = []
+            for (tenant, _), payment in state.payments.items():
+                invoice = state.invoices.get((tenant_id, payment.invoice_id))
+                # Before amendment, finance can bill the next term on the current
+                # service ID. After amendment it uses the direct successor ID.
+                if (tenant == tenant_id and invoice and invoice.contract_id == contract_id
+                        and invoice.customer_id == entitlement.customer_id
+                        and any(line.service_code == entitlement.feature_code
+                                and line.contract_service_id in (entitlement.contract_service_id, *extensions)
+                                and line.service_period_start == entitlement.valid_until.date()
+                                for line in invoice.lines)):
+                    # M14 may accept multiple payments on one invoice. Never
+                    # pool amounts across invoices or equate an instalment with settlement.
+                    status = payment.status
+                    if status == "paid" and invoice.paid_amount < invoice.total_amount:
+                        status = "partial"
+                    rows.append((payment.created_at, payment.id, status, invoice.id))
+            return sorted(rows)
+
+        rows = self._read("M14", payments) or []
+        # One unanswered payment outranks any other result: nobody may assume it failed.
+        open_rows = [row for row in rows if row[2] in {"pending", "authorized", "unknown"}]
+        # A confirmed period receipt resolves the extension, but cannot resolve
+        # another outstanding payment attempt on that term.
+        mode = "automatic" if automatic else "manual"
+        if open_rows:
+            return RenewalFacts(entitlement.valid_until, mode, "unknown", open_rows[-1][1], successor, stopping)
+        # A paid sibling invoice does not clear another invoice's balance.
+        partial = {invoice for _, _, status, invoice in rows if status == "partial"}
+        if partial:
+            outstanding = [row for row in rows if row[3] in partial and row[2] in {"partial", "failed"}]
+            failed = [row for row in outstanding if row[2] == "failed"]
+            return RenewalFacts(entitlement.valid_until, mode, "failed", (failed or outstanding)[-1][1], successor, stopping)
+        for period_id in sorted(extensions, key=lambda key: (key in activated, key)):
+            receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
+            if receipt:
+                return RenewalFacts(entitlement.valid_until, mode, "settled", receipt, contract_id, stopping,
+                                    activation_missing=(entitlement.valid_until <= at
+                                                        and period_id not in activated))
+        paid_rows = [row for row in rows if row[2] == "paid"]
+        failed_rows = [row for row in rows if row[2] == "failed"]
+        # For an outstanding balance, finance needs the failed attempt if one exists.
+        latest = (paid_rows or failed_rows or rows)[-1] if rows else None
+        status = "settled" if paid_rows else "failed" if rows else "none"
+        return RenewalFacts(entitlement.valid_until, mode, status, latest[1] if latest else None, successor, stopping)
+
+    def held_entitlement(self, tenant_id, customer_id, service_code, at):
+        if tenant_id != self.world.tenant_id:
+            return None
+        return self._read("M02", lambda state: next(
+            (key for (tenant, key), row in sorted(state.entitlements.items())
+             if tenant == tenant_id and row.customer_id == customer_id and row.feature_code == service_code
+             and row.status == "active" and row.valid_from <= at < row.valid_until), None))
+
+    def data_items(self, tenant_id, signal, offer, at):
+        """M03 owns the assessment. CRM reads its state and never fills in an answer."""
+        def read(state):
+            return [row for (tenant, _), row in state.assessments.items()
+                    if tenant == tenant_id and row.customer_id == signal.customer_id and row.assessed_at]
+
+        rows = (self._read("M03", read) or []) if tenant_id == self.world.tenant_id else []
+        latest = max(rows, key=lambda row: row.assessed_at, default=None)
+        if latest is None:
+            status = "missing"
+        elif latest.status == "not_suitable":
+            status = "unsuitable"
+        elif latest.status not in {"suitable", "conditional"} or (latest.next_review_due_at and latest.next_review_due_at <= at):
+            status = "expired"
+        else:
+            status = "valid"
+        covered = status == "valid" and offer.service_code in latest.service_codes
+        items = [
+            DataItem("suitability_assessment", "確認會員投資屬性仍有效", status, version=latest.rule_version if latest else None),
+            DataItem(TARGET_ASSESSMENT, "確認目標服務適合會員，報價前完成", "valid" if covered else "missing", required=False),
+        ]
+        if offer.service_code == GUIDED_SERVICE:
+            items.append(DataItem("portfolio_holdings", "親帶服務討論個別配置，未提供時不得假定持倉", "missing", required=False))
+        return tuple(items)
+
+    def capacity(self, tenant_id, offer, at):
+        if tenant_id != self.world.tenant_id:
+            return Capacity("unknown")
+        if offer.service_code not in self.plans:
+            return Capacity("available")
+        plan, reading = self.plans[offer.service_code]
+        release = plan.current(at)
+        state = plan.status(release.snapshot.number, now=at, availability=reading) if release else "source_unavailable"
+        if state == "effective":
+            return Capacity("available")
+        if state == "capacity_insufficient":
+            return Capacity("full", reading.next_available_on)
+        return Capacity("unknown")
+
+    def data_uses(self, tenant_id, source, at):
+        if tenant_id != self.world.tenant_id:
+            return ()
+        purpose = SOURCE_CONDITIONS[source][2]
+        return (*(DataUse(name, purpose, True, "synthetic-1") for name in SOURCE_FIELDS[source]),
+                DataUse("portfolio_profit", purpose, False, "synthetic-1", "獲利資料未核准用於篩選業務機會"))
+
+    def open_service_case(self, tenant_id, opportunity_id, signal, reason, at, correlation_id):
+        from modules.service_cases.domain import ActorContext, DomainError
+
+        service = self.world.service("M13", "service") if tenant_id == self.world.tenant_id else None
+        if not hasattr(service, "create_service_case"):
+            raise DependencyUnavailableError("M13 case intake unavailable")
+        receiver = copy(service)
+        receiver._clock = lambda: at
+        context = ActorContext(tenant_id, synthetic_id("misfiled-relay"), frozenset({"service_agent"}), principal_type="service")
+        body = {"customer_id": signal.customer_id, "intake_channel": "web", "category": "other", "priority": "normal",
+                "subject": "業務機會改列服務案件", "description": f"來源事件 {signal.id}。更正原因：{reason}"}
+        try:
+            result = receiver.create_service_case(context, body, idempotency_key=f"crm-misfiled-{opportunity_id}",
+                                                  correlation_id=correlation_id)
+        except DomainError as exc:
+            raise DependencyUnavailableError("M13 case intake unavailable") from exc
+        return result.data["id"]
 
     def conversion_progress(self, tenant_id, assignment, conversion, at):
         progress = dict(accepted=False, paid=False, active=False)
@@ -215,11 +420,23 @@ class SyntheticSourceInputs:
             entitlement = state.entitlements.get((tenant_id, entitlement_id))
             selection = service.features_snapshot if service else {}
             prior = assignment.signal.current_contract_id
+            if not contract:
+                return False, False
+            if assignment.source == "S05" and contract.id == prior:
+                # The original acceptance survives a renewal amendment. The new
+                # service records when it was agreed and when its term begins.
+                previous = state.entitlements.get((tenant_id, assignment.signal.current_entitlement_id))
+                if not previous or not self._continues(service, previous):
+                    return False, False
+                agreed_at, effective_at = service.created_at, service.starts_at
+            else:
+                if prior is not None and contract.preceding_contract_id != prior:
+                    return False, False
+                agreed_at, effective_at = contract.created_at, contract.effective_at
             accepted = bool(
-                contract and contract.status in {"accepted", "effective"} and contract.customer_id == assignment.signal.customer_id
+                contract.status in {"accepted", "effective"} and contract.customer_id == assignment.signal.customer_id
                 and contract.application_id == conversion.application_id
-                and contract.company_acceptance_id and contract.created_at >= assignment.recommended_at
-                and (prior is None or contract.preceding_contract_id == prior)
+                and contract.company_acceptance_id and assignment.recommended_at <= agreed_at <= at
                 and service.service_code == offer.service_code
                 and selection.get("offer_version") == offer.version and selection.get("quantity") == 1
                 and selection.get("billing_interval") == offer.billing_interval
@@ -227,8 +444,8 @@ class SyntheticSourceInputs:
                 and Decimal(selection.get("quoted_price", {}).get("amount", "0")) == Decimal(offer.amount)
             )
             active = bool(
-                accepted and contract.status == "effective" and contract.effective_at
-                and assignment.recommended_at <= contract.effective_at <= at
+                accepted and contract.status == "effective" and effective_at
+                and assignment.recommended_at <= effective_at <= at
                 and entitlement and entitlement.customer_id == contract.customer_id and entitlement.status == "active"
                 and progress["paid"] and entitlement.payment_condition_ref == payment.id
                 and entitlement.valid_from <= at < entitlement.valid_until
@@ -237,6 +454,40 @@ class SyntheticSourceInputs:
 
         progress["accepted"], progress["active"] = self._read("M02", read) or (False, False)
         return progress
+
+    def current_claim(self, tenant_id, customer_id, at):
+        def read(state):
+            return next(((row.owner_actor_id, row.id, row.source_pool_entry_id)
+                         for (tenant, _), row in state.assignments.items()
+                         if tenant == tenant_id and row.customer_id == customer_id and row.source_pool_entry_id
+                         and row.valid_from <= at and (row.valid_until is None or row.valid_until > at)), None)
+        return self._read("M11", read)
+
+    def transaction_at(self, tenant_id, conversion, service_code, at):
+        application = self._read("M01", lambda state: state.applications.get((tenant_id, conversion.application_id)))
+        if not application or application.customer_id != conversion.customer_id:
+            return None
+        payment = self._read("M14", lambda state: state.payments.get((tenant_id, conversion.finance_transaction_ref)))
+        if not (payment and payment.status == "paid" and payment.customer_id == conversion.customer_id
+                and payment.application_id == conversion.application_id and payment.paid_at and payment.paid_at <= at):
+            return None
+
+        def read(state):
+            service = state.contract_services.get((tenant_id, conversion.contract_service_id))
+            if not service or service.service_code != service_code:
+                return None
+            contract = state.contracts.get((tenant_id, service.contract_id))
+            if not (contract and contract.customer_id == conversion.customer_id and contract.company_acceptance_id
+                    and contract.application_id == conversion.application_id and contract.status == "effective"
+                    and contract.effective_at and contract.effective_at <= at):
+                return None
+            if any(t == tenant_id and row.contract_service_id == service.id and row.customer_id == contract.customer_id
+                   and row.status == "active" and row.payment_condition_ref == payment.id and row.valid_from <= at < row.valid_until
+                   for (t, _), row in state.entitlements.items()):
+                return min(contract.effective_at, payment.paid_at)
+            return None
+
+        return self._read("M02", read)
 
     def conversion_matches(self, tenant_id, assignment, conversion, at):
         return all(self.conversion_progress(tenant_id, assignment, conversion, at).values())

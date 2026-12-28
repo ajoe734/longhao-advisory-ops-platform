@@ -800,7 +800,7 @@ class ReconciliationWorld(FinanceWorld):
     """Use the unmatched settlement already imported by synthetic_seed.finance_operations."""
 
     prefix = "/api/v1/finance/reconciliation-items"
-    startup = prefix + "?limit=30"
+    startup = prefix + "?limit=30&state=open"
 
     def __init__(self, app, summary, refund):
         from fastapi.testclient import TestClient
@@ -1184,7 +1184,7 @@ class ServiceFlow:
 
     def evidence(self):
         """What the modules stored, read from their repositories rather than from any screen or response."""
-        reviews, cases = {}, {}
+        reviews, cases, time_records = {}, {}, []
         for name, seed in self.seeds.items():
             receipt.require(not seed.world.failures, "synthetic flow relay failed")
             state = seed.world.modules["M13"].repository.snapshot()
@@ -1204,13 +1204,15 @@ class ServiceFlow:
                     resolutions=[r.resolution_code for r in state.case_resolutions.values() if r.case_id == case.id],
                     minutes=[[f.minutes_spent, f.source_minutes, f.correction_reason] for f in state.fulfillments.values()
                              if f.case_id == case.id])
+            # Which stored entry each correction replaces. The receipt checks the correction's path against it.
+            time_records = [[f.id, f.corrects_id] for f in state.fulfillments.values() if f.case_id == self.ids[name]["done"]]
             activity, = (row for row in state.activities.values() if row.id == self.ids[name]["activity"])
             person, = activity.participants
             refund = seed.world.modules["M14"].repository.snapshot().refunds[receipt.TENANT, self.ids[name]["refund_id"]]
             cases["activity"] = dict(attendance=person.attendance, follow_up=person.follow_up, revisions=len(person.revisions),
                                      sales_unchanged=self.sales_effects(seed) == self.sales[name])
             cases["refund"]["refund"] = refund.status
-        return dict(ids=self.ids, http=self.http, reviews=reviews, cases=cases)
+        return dict(ids=self.ids, http=self.http, reviews=reviews, cases=cases, time_records=time_records)
 
 
 class ServiceWorld:
@@ -1385,9 +1387,14 @@ class RevenueWorld(ReadOnlyWorld):
             previous, _ = seed._month(demo.now.replace(day=1) - timedelta(days=1))
             cutoff = seed.iso(datetime.now(UTC))
             # A distinct, unposted control makes a stale selection observable in either list order.
+            # Bind the control to this capture without inventing a policy (UC-15-B E01).
+            # The receipt verifier independently derives the same instant from its own context.
+            micros = int(receipt.canonical(binding)[:16], 16) % 86_400_000_000
+            control = datetime.fromisoformat(previous).replace(tzinfo=UTC) + timedelta(microseconds=micros)
             demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
-                period_start=previous, period_end=start, dry_run=True, cutoff_at=cutoff,
-                recognition_policy_version="synthetic-" + receipt.canonical(binding)))
+                period_start=previous, period_end=start, dry_run=True,
+                cutoff_at=control.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                recognition_policy_version="service_period_straight_line_v1"))
             pending = demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
                 period_start=start, period_end=end, dry_run=False, cutoff_at=cutoff,
                 recognition_policy_version="service_period_straight_line_v1"))
@@ -1413,8 +1420,13 @@ class RevenueWorld(ReadOnlyWorld):
                         and posted.currency == journal.currency == recognition.currency == "TWD"
                         and posted.recognition_policy_version == recognition.policy_version
                         and posted.recognized_untaxed_total == recognition.untaxed_amount, "unlinked revenue posting")
+        schedule = self.before.service_schedules[receipt.TENANT, recognition.schedule_id]
+        invoice = self.before.invoices[receipt.TENANT, schedule.invoice_id]
         self.originals = dict(
             rows=[row.to_api([]) for _, row in sorted(self.before.revenue_runs.items())],
+            service=dict(contract=invoice.contract_id, contract_service=schedule.contract_service_id, invoice=invoice.id,
+                         start=schedule.period_start.isoformat(), end=schedule.period_end.isoformat(),
+                         untaxed=str(schedule.untaxed_amount), collected=format(invoice.paid_amount.normalize(), "f")),
             cutoff=wire_time(posted.cutoff_at), schedule=recognition.schedule_id,
             recognition=recognition.id, journal=journal.id,
             lines=[[line.account_code, str(line.debit), str(line.credit)] for line in journal.lines])
@@ -1645,6 +1657,10 @@ def build_worlds(directory):
 
             repository = catalog.CatalogRepository()
             setup.enter_context(patch.object(catalog, "CatalogRepository", lambda: repository))
+        if names & {"refund", "recovery"}:
+            from qa.test_ux_v4_finance import earned_refund_window
+
+            setup.enter_context(earned_refund_window())
         finance = names & {"refund", "reconciliation"}
         if finance or names & {"matching", "member", "service", "delivery", "recovery"}:
             app, summary = seeded_workbench(matching="matching" in names, member="member" in names,

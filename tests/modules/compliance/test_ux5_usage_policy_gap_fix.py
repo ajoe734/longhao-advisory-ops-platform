@@ -23,6 +23,7 @@ from qa.test_ux_v4_compliance import (
     checked,
     draft,
     platform,
+    policy_assessment,
     problem,
     read,
     schemas,
@@ -63,6 +64,7 @@ def _delta(runtime, before: tuple[int, int, int, int]) -> tuple[int, int, int, i
 def _proposal(client, document: str, *, actor: str = REVIEWER, filing: bool = True, **overrides) -> dict:
     tag = uuid4()
     body = {
+        **policy_assessment(),
         "service_scope": SCOPE,
         "document": document,
         "change_summary": f"合成修訂 {document} {tag}",

@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { assessment, assessmentFields } from "./ux5-policy-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -24,7 +25,7 @@ const material = {
   effective_revision: null, allowed_actions: ["decide_compliance_material"], uses: [], metrics_by_source: [],
 };
 const policy = {
-  ...revision, service_scope: scope, document: "contract", change_summary: "合成修訂",
+  ...revision, ...assessment, service_scope: scope, document: "contract", change_summary: "合成修訂",
   document_evidence: evidence(0), training_evidence: evidence(8), filing_receipt: null, decision: null,
 };
 const line = { service_scope: scope, document: "contract", company_status: "TBD", versions: [policy] };
@@ -321,7 +322,7 @@ test("even the same policy, actor and all three attachments cannot confirm the p
   const { model, submit, click, posts, uploads, text, button, reads } = await mount(t, {
     policy: true, roles: ["compliance_reviewer"], "/policies": view,
   });
-  const values = { summary: "修訂", applicability: "適用", impact: "制度影響", filing_note: "送件依據",
+  const values = { ...assessmentFields, summary: "修訂", applicability: "適用", impact: "制度影響", filing_note: "送件依據",
     document: "文件", training: "訓練", filing: "回執" };
   submit("建立制度版本並送審", values);
   await until(() => button("查詢原筆"));

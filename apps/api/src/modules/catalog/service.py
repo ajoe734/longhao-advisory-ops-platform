@@ -714,8 +714,7 @@ class PortfolioCatalogService:
                 "pause_review_id": parsed["pause_review_id"],
                 "research_review_id": parsed["research_review_id"],
                 "resume_review_id": resume_review.id,
-                # A listing paused before its approved start still opens at that start.
-                "effective_at": wire_time(max(now, record.effective_at() or now)),
+                "effective_at": wire_time(verdict["effective_at"]),
                 "service_impact_sha256": service_impact["preview_sha256"],
                 "resume_scope": dict(parsed["resume_scope"]),
                 "resumed_service_refs": scope_result["resumed_service_refs"],
@@ -826,6 +825,28 @@ class PortfolioCatalogService:
                     latest_approved.append(visible)
             latest_approved.sort(key=lambda row: row.snapshot["portfolio"]["display_name"])
             return ServiceResponse({"items": [row.to_public_api() for row in latest_approved], "next_cursor": None, "as_of": self._time(), "total_estimate": len(latest_approved)})
+        return self.repository.read(read)
+
+    def blocked_for_sale(self, tenant_id: str, versions: dict[str, tuple[int, str]]) -> frozenset[str]:
+        """Check a handoff against one snapshot of the member catalogue.
+
+        Only M05-owned models are constrained here. Other providers still have
+        to pass the matching service's own offer and eligibility checks.
+        """
+        def read(state: CatalogStore) -> frozenset[str]:
+            now = self._clock()
+            blocked = set()
+            for model, version in versions.items():
+                ids = state.lineage.get((tenant_id, model))
+                if ids is None:
+                    continue
+                visible = customer_record([state.records[tenant_id, key] for key in ids], now)
+                if visible is None or (
+                    visible.snapshot_version, visible.snapshot["client_description"]["version"]
+                ) != version:
+                    blocked.add(model)
+            return frozenset(blocked)
+
         return self.repository.read(read)
 
     # -------------------------------------------------------------- internals

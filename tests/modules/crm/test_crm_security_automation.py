@@ -11,6 +11,9 @@ from uuid import uuid4
 
 import pytest
 
+from test_crm_contract_worker_http import confirmed_transaction
+from envelope import on_file
+
 from modules.crm.automation import CrmAutomationService, LocalContactDraftAssistant
 from modules.crm.domain import ActorContext, ConflictError, ForbiddenError, ValidationError
 
@@ -39,7 +42,7 @@ def test_marketing_cannot_create_opportunity(service, actors):
     with pytest.raises(ForbiddenError):
         service.create_opportunity(
             actors.marketing(), {
-                "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+                "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
                 "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
             }, idempotency_key="sec-create-00000001",
         )
@@ -48,7 +51,7 @@ def test_marketing_cannot_create_opportunity(service, actors):
 def test_sales_cannot_decide_conversion(service, actors, evidence):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="sec-decide-opp-00000001",
     )
@@ -80,7 +83,7 @@ def test_sales_cannot_decide_conversion(service, actors, evidence):
 def test_sales_supervisor_cannot_claim_conversion(service, actors):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="sec-sup-claim-00000001",
     )
@@ -97,7 +100,7 @@ def test_sales_supervisor_cannot_claim_conversion(service, actors):
 def test_sales_cannot_access_another_sales_persons_opportunity(service, actors):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="sec-crossowner-00000001",
     )
@@ -109,7 +112,7 @@ def test_sales_cannot_access_another_sales_persons_opportunity(service, actors):
 def test_sales_supervisor_can_access_any_opportunity(service, actors):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="sec-superaccess-00000001",
     )
@@ -120,7 +123,7 @@ def test_sales_supervisor_can_access_any_opportunity(service, actors):
 def test_sales_cannot_claim_credit_for_a_colleague(service, actors):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="sec-selfclaim-00000001",
     )
@@ -142,7 +145,7 @@ def test_disabled_actor_cannot_create_opportunity(service, actors):
     with pytest.raises(ForbiddenError):
         service.create_opportunity(
             outsider, {
-                "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+                "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
                 "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
             }, idempotency_key="sec-noroles-00000001",
         )
@@ -168,7 +171,7 @@ def test_pre_command_role_denial_is_audited(service, actors):
     with pytest.raises(ForbiddenError):
         service.create_opportunity(
             actors.marketing(), {
-                "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+                "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
                 "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
             }, idempotency_key="audit-role-denial-00000001",
         )
@@ -185,7 +188,7 @@ def test_cross_owner_opportunity_access_denial_is_audited(service, actors):
     own to catch and audit the DomainError)."""
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="audit-owner-denial-opp-00000001",
     )
@@ -294,7 +297,7 @@ def test_reclaim_after_supervisor_rejection_is_blocked_not_reset_to_proposed(ser
     silently reset the row back to "proposed" and wipe decided_by/decision_at."""
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="reclaim-reject-opp-00000001",
     )
@@ -354,7 +357,7 @@ def test_claim_conversion_on_a_terminal_opportunity_is_rejected(service, actors,
     transaction must be rejected, not silently accepted."""
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="terminal-claim-opp-00000001",
     )
@@ -369,7 +372,7 @@ def test_claim_conversion_on_a_terminal_opportunity_is_rejected(service, actors,
     )
     first_claim = service.claim_conversion(
         actors.sales(), opp.data["id"], {
-            "application_id": _uuid(), "contract_id": _uuid(), "finance_transaction_ref": _uuid(),
+            **confirmed_transaction(service, actors, opp.data["customer_id"]),
             "sales_activity_ids": [activity.data["id"]], "conversion_type": "renewal",
             "claimed_salesperson_id": actors.sales_id, "reason_code": "x",
         }, expected_version=2, idempotency_key="terminal-claim-first-claim-00000001",

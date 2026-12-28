@@ -1,4 +1,4 @@
-export const kinds = ["signature", "delivery", "refund", "payment"] as const;
+export const kinds = ["signature", "delivery", "refund", "payment", "publication", "legendflow_sync"] as const;
 export const states = ["waiting", "unknown", "failed", "succeeded", "closed"] as const;
 export type Kind = typeof kinds[number];
 export type State = typeof states[number];

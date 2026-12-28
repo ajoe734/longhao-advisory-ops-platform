@@ -125,13 +125,21 @@ class M10EventConsumer:
         if existing:
             if existing.payload_sha256 != envelope["payload_sha256"]:
                 raise ConflictError("event_id was replayed with a different payload", code="inbox_payload_mismatch")
+            if (existing.event_type, existing.aggregate_id, existing.sequence_no) != (
+                    envelope["event_type"], envelope["aggregate_id"], envelope["sequence_no"]):
+                raise ConflictError("event stream changed", code="inbox_envelope_mismatch")
             if existing.status != "retry":
                 return "duplicate", existing.result_code
         tenant_id = envelope["tenant_id"]
+        if any(row.tenant_id == tenant_id and row.consumer == "M10" and row.event_id == envelope["event_id"]
+               and row.producer != envelope["producer"] for row in state.inbox.values()):
+            raise ConflictError("event producer changed", code="inbox_envelope_mismatch")
         last_sequence = max(
             (
                 receipt.sequence_no for receipt in state.inbox.values()
                 if receipt.tenant_id == tenant_id
+                and receipt.consumer == "M10" and receipt.event_type in _CONTRACTS
+                and _CONTRACTS[receipt.event_type][1] == envelope["aggregate_type"]
                 and receipt.producer == envelope["producer"]
                 and receipt.aggregate_id == envelope["aggregate_id"]
                 and receipt.status == "applied"
@@ -206,7 +214,8 @@ class M10EventConsumer:
             return "entitlement_projection_updated"
 
         if event_type == "ownership.assignment_changed":
-            self.service.record_ownership_assignment_changed(state, tenant_id, payload["customer_id"], payload["salesperson_id"], payload["state"], now)
+            self.service.record_ownership_assignment_changed(state, tenant_id, payload["customer_id"], payload["salesperson_id"], payload["state"], now,
+                assignment_id=payload["assignment_id"], effective_at=self._time(payload["effective_at"]))
             return "ownership_assignment_recorded"
 
         if event_type == "ownership.pool_entered":
@@ -241,7 +250,7 @@ class M10EventConsumer:
             return "payment_failure_worklist_updated"
 
         if event_type == "finance.refund_confirmed":
-            return self.service.reverse_conversion_for_refund(state, tenant_id, payload["contract_id"], now, envelope["correlation_id"])
+            return self.service.reverse_conversion_for_refund(state, tenant_id, payload["contract_id"], now, envelope["correlation_id"], refund_id=payload["refund_id"])
 
         if event_type == "kyc.refresh_required":
             self.service.record_kyc_refresh_required(state, tenant_id, payload["customer_id"], payload["refresh_case_id"], self._time(payload["due_at"]), now)

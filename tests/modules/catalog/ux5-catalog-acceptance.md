@@ -2,7 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
-本輪以 [§0.7 PR #634 合併後退修](#post634) 為準，另保留 [#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
+本輪見 [§0.7 三項回歸與跨模組停售檢查](#sales-integrated)，保留 [#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -27,14 +27,14 @@
 | B-1 由現行版建立草稿 | S02.1 | 缺 | 說明新版；一般指標快照只留存、不開案（G05、G07） | SF `b_n01_g07_...`；UI `UC-02-B-E01` |
 | B-2 判定是否影響適合度與契約 | S02.2 | 缺 | 系統比對分類，研究主管可調升、不可調降（G08） | SF `b_e01_g08_...`；UI `UC-02-B-N01` |
 | B-3 核定新版及處理方式 | S02.2 | 需修改 | 有受影響對象時必須有處理方案與最新影響摘要（G09） | SF `b_e02_g09_...`；QA5 `uc02_b_material_change_...` |
-| B-4 生效並交重評 | S02.1 | 缺 | M05 轉送核定批次，M03 到生效時間才針對有效服務或待簽申辦重評（G06） | SF `b_n01_g06_...`、QA5 `composed_material_change_reassesses_only_linked_customers_at_effective_time` |
+| B-4 生效並交重評 | S02.1 | 缺 | M05 轉送核定批次，M03 到期才對該次指定的有效服務或待簽申辦重評，不沿用舊受眾（G06） | SF `b_n01_g06_...`、QA5 `composed_material_change_reassesses_only_linked_customers_at_effective_time`、`composed_reassessment_boundary` |
 | B 例外 1 只改名稱或文字 | S02.2 | 已符合 | 補後端分類，仍不產生客戶工作 | QA5 `composed_catalog_relay_preserves_intake_and_does_not_reassess_copy`、UI `UC-02-B-E01` |
 | B 例外 2 處理方案未決 | S02.1／S02.2 | 需修改 | 不能核定；可先限制新推薦，既有服務另行評估 | UI `UC-02-B-E02`；SF `b_e02_...` 兩項 |
 | C-1 評估暫停影響 | S02.1 | 需修改 | 依當次職務與明確授權列出申辦、有效服務、待交付與已終止項目（G10、G13） | QA5 `service_impact_lists_only_the_selected_model`、`composed_scopes_and_people_revocation`、UI `UC-02-C-N01` |
 | C-2 分別指定新訂閱與既有服務 | S02.2 | 缺 | 兩者分欄；影響未查證時須明示緊急限制（G10） | SF `c_n01_g10_...`；UI `UC-02-C-N01`、`access` |
-| C-3 限制生效並保留歷史 | S02.1 | 已符合 | 顯示限制範圍與後續責任人 | UI `UC-02-C-N01` |
+| C-3 限制生效並保留歷史 | S02.1 | 需修改 | 列限制範圍與責任人。選配、交接、建單、修訂、送簽、承接及續期均核對可售版本。保留歷史及有效權益 | UI `UC-02-C-N01`、[退修①③與多選、重送、退補正反例](#sales-integrated) |
 | C-4 確認新鮮度、風險與展示權利 | S02.2 | 需修改 | 風險確認有正式入口（G11） | SF `c_n01_g11_...`；UI `UC-02-C-E01`；QA5 `uc02_c_resume_...` |
-| C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 保留恢復範圍與排除名單，不補發過時訊號，恢復決定另查回執（G12） | SF `c_e01_g12_...`、QA5 `composed_resume` |
+| C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 排程到期前維持原限制。到期後依範圍與排除名單恢復，不補發過時訊號，另查回執（G12） | SF `c_e01_g12_...`、`scheduled_direct_resume`、QA5 `composed_resume` |
 | C 例外 1 來源恢復但風險未釐清 | S02.2 | 需修改 | 原案需確認風險，另有送審稿也須在暫停後重新核對 | SF `c_e01_...`、QA5 `pre_pause_research`、UI `UC-02-C-E01`、`pre-pause research` |
 | C 例外 2 契約終止或已退訂 | S02.2 | 需修改 | 影響表標示不可恢復，恢復命令拒絕（G13） | SF `c_e02_...` 兩項；QA5 `uc02_c_resume_...` |
 
@@ -45,7 +45,7 @@
 | S02.1 | 待審 | 需修改 | 標示待核定版本、負責角色與缺項 | UI `UC-02-A-N01` |
 | S02.1 | 資料暫不可得 | 缺 | 顯示「來源資料載入失敗」與最後可靠時點，不以零代替 | UI `performance unavailable` |
 | S02.1 | 來源未驗證 | 需修改 | 列出缺少的法人、權利或績效依據，禁止送審 | UI `UC-02-A-E01` |
-| S02.1 | 暫停新訂閱 | 缺 | 新訂閱與既有服務分列，歷史仍可查 | UI `UC-02-B-E02`、`UC-02-C-N01` |
+| S02.1 | 暫停新訂閱 | 缺 | 新訂閱與既有服務分列，歷史仍可查。排程恢復前篩選仍顯示暫停版 | UI `UC-02-B-E02`、`UC-02-C-N01`、`scheduled direct resume` |
 | S02.2 | 可核定 | 需修改 | 顯示差異、影響與生效範圍後才可決定 | UI `approvable`、`UC-02-B-N01` |
 | S02.2 | 來源改變 | 缺 | 顯示「送審後來源已變更」，不能核定 | UI `source changed` |
 | S02.2 | 權限不足 | 缺 | 只顯示審查摘要與待決角色 | UI `UC-02-A-N01`、`access` |
@@ -866,3 +866,453 @@ git diff --check origin/dev...HEAD
 - 權威來源仍為員工身分及 `catalog:service_impact:read`，合成關聯由 M01／M02 投影。沿用 `PortfolioCatalogReviewRequest`、`If-Match`、冪等鍵與原事件格式。研究復查新增一筆 `research_verified`，不覆蓋原核對，目錄核定不授權分析師簽署或發布。
 - 無 schema、RBAC、事件、fixture 或 migration 變更。依 `database/proposals/ux-v5/catalog/catalog-persistence.sql`、`postgres_repository.py` 既有 `received_no`、`review_no`、`decided_at`（timestamptz）與 `details`（JSONB）讀回。回復涉及應用程式版本，無歷史資料回填。本機未執行 PG、RLS、服務、容器或瀏覽器。
 - 僅在本平台使用合成身分、來源、服務關聯及回執。未連接或修改外部專案。真實供應商契約、獨立排程持久化、正式公司授權與時間門檻仍待確認。
+
+<a id="post641"></a>
+
+## §0.7　PR #641 合併後退修（2026-12-27）
+
+Antigravity 依 `d239a5848f084aa3a6ad57eeb7d5e694` 退回三項新反例。原候選 `7737dafc7e494f193c2b016890253c96c457e338`，合併版 `fdf453d0aaa6e8f1ef8df690ddaa90c6aa851c3c`。
+`codex/ux5-catalog` 合入 `dev` 的 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41` 後，`5bed2ee9c7694f6c5d1a65ba568171b107154edc` 與此基準的 tree 相同。沿用文首 UC-02-A/B/C 步驟、例外及 S02.1/S02.2 差異表。
+
+| 退修與判定 | 程式依據 | 舊行為與驗證 | 邊界 |
+| --- | --- | --- | --- |
+| ① C-3/4/5，排程版暫停後直接恢復 | `PortfolioCatalogService.resume` 以暫停及研究核對的 ID、來源及服務影響摘要核對原命令。恢復事件生效時間取核定起點與命令時間較晚者。`catalog/listing.py` 的 `_scheduled_pause`、`deciding_revision`、`published_record`、`service_restriction`、`_existing_services` 讀取該次暫停 | 舊版於 T 前回到 v1、開放新訂閱、丟失責任人。SF 的 `scheduled_direct_resume` 在 `fe1a2c57` 4 敗，退出 1。`2792e774` 連同排程及修字 27 過，退出 0。命令收據、兩版員工清單與會員讀回都納入測試 | T 前一微秒仍依原暫停 ID 保留 `stop_new_advice` 及主管。T 起 `keep_paused` 保留原限制與責任人，`resume_verified` 只列核定有效服務。已終止者排除，過時訊號不補發。早到回執不會提早開放，晚到回執確認前仍不對客 |
+| ① S02.1、S02.2，主管確認與篩選 | `CatalogResumePanel.tsx` 依原生效時間、限制及恢復收據顯示排程或已受理結果。`modelStatus.ts` 比對暫停決定 ID，避免把同模型的舊版列為暫停中的版本 | UI 的 `scheduled direct resume` 在 `fe1a2c57` 2 敗，退出 1。`2792e774` 首次修復含立即恢復對照 3 過。追加暫停篩選後以 `cfe479cb` 產品碼重現 2 敗，退出 1。`8c5bf85e` 的 UC-02-C 4 過，退出 0 | 正式 App 用主管身分送出兩種範圍，確認 POST 內容。重新載入後僅暫停篩選列 v2，可新訂閱無 v1。過 T 再查含晚到回執的會員清單 |
+| ② B-3/4、B-E01，過往受眾不可套用新決定 | `synthetic_projections.py::_CatalogMatchingInputs.receive/read` 用 M05 已提交的原事件核對 M02 有效服務與 M01 未簽申辦歸屬，依租戶、客戶保存核定及記錄 ID、模型和生效時間。`catalog/listing.py::reassessment_revision` 按來源順序取該客戶已到期的指定核定 | QA5 的 `reassessment_boundary` 在 `ddfa62e2` 重現同申辦改 hold、另一位客戶與一般修字越界，3 敗，重新指派及晚回執兩例通過，退出 1。`813b3a79` 連同原組裝案例 11 過，退出 0。`73cadf58` 另補無受眾及排程修字再暫停恢復 | 同來源同時生效的修字、暫停後核准的修字及原筆晚回執可跟進。新來源或另一重大核定須另有指派。比較兩位客戶全部歷史、稽核與 outbox，驗證原事件重送去重 |
+| ③ C-3，無重評事件的停售 | `MatchingService.member_command`、`subscription_input` 到 `Subscriptions._terms`、`guard_terms`、`_eligible_after_review`、`guard_renewal`。即時新售要依 M05 `customer_record` 和版本判斷，與 M03 的評估摘要分開 | 原補件兩例回建單 201、送簽 202。`cfe479cb` 新增 `test_ux5_catalog_sales.py`，5 敗，退出 1。另見新續期 201、審後資格仍真、修訂草稿重送 200 | 待協調 M03、M02 寫入範圍。需同時檢查新售拒絕、其他模型、歷史權益、已承接的重送及取得復售回執後的新續期 |
+| `operational_acceptance_sha` | 需本輪審查、CI 與合併後的 SHA | 未取得 | 前輪合併版不可沿用 |
+| `ux_v5_acceptance_report` | 同一新合併版的 Windows 1440×900 繁中 S02.1、S02.2 | 未執行 | 包含權限不足、同步未知、原件查證及恢復原圖與 TAP。JSDOM 僅驗證行為 |
+
+### 重現與回歸
+
+於個別提交的乾淨副本根目錄執行，使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5，安裝專案相依套件。舊行為重現用含回歸測試、尚未加入對應修復的提交，無需移動工作分支。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+sf=tests/modules/catalog/test_ux5_catalog_subflow_behavior.py
+qa=qa/test_ux_v5_catalog.py
+ui=apps/admin/tests/catalog-subflows.test.mjs
+sales=tests/modules/catalog/test_ux5_catalog_sales.py
+catalog_pytest() {
+  python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q -p no:cacheprovider --tb=short -rs "$@"
+}
+# ① fe1a2c57，2792e774
+python3 -m pytest -q --tb=short "$sf" -k scheduled_direct_resume
+python3 -m pytest -q --tb=short "$sf" -k 'scheduled or stopped_schedule or resume_then_copy'
+node --test --test-name-pattern='scheduled direct resume' "$ui"
+node --test --test-name-pattern='scheduled direct resume|UC-02-C-E01' "$ui"
+# 暫停篩選反例在 cfe479cb 副本先 git restore --source=8c5bf85e -- "$ui"，修正對照用 8c5bf85e
+node --test --test-name-pattern='scheduled direct resume|UC-02-C' "$ui"
+# ② ddfa62e2，813b3a79，再以 73cadf58 覆蓋新增的兩例
+catalog_pytest "$qa" -k 'reassessment_boundary or unconfirmed'
+catalog_pytest "$qa" -k 'reassessment_boundary or composed_material_change'
+# ③ cfe479cb
+catalog_pytest "$sales"
+# 整體回歸
+catalog_pytest qa/test_ux_v4_catalog.py "$qa"
+catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres'
+node --test --test-concurrency=2 "$ui" tests/modules/catalog/ux5-*.test.mjs
+npm run build --prefix apps/admin
+node --check apps/admin/tests/catalog-layout.test.mjs
+for check in validate_docs validate_contracts check_contract_generator_parity validate_sql; do
+  python3 "scripts/$check.py"
+done
+git diff --check origin/dev...HEAD
+```
+
+- `73cadf58e35b3f22b3ce02e7962a2fcc6777f5b4` 啟動 QA4 與 QA5，44 過，退出 0。包含空受眾、同一來源修字排在 T 後一分鐘且再次暫停、直接恢復與早到回執。T 時 M03 仍不可用，T 後兩分鐘只增加一筆評估、稽核與 outbox。另驗證晚回執後再次 tick 不會重評。Python 提示 OpenTelemetry 和 Starlette TestClient 的既有棄用警告。
+- `813b3a79` 啟動目錄模組回歸，362 過、3 項 PostgreSQL 案例未選，退出 0。排除兩個 PostgreSQL 檔。未包含 `cfe479cb` 才加入的五項停售案例。
+- `2792e774`、`8c5bf85eec303236e945c2adf2b588aec4a090a8` 各自啟動 App 及 JSDOM 回歸，兩次皆 138 過、0 跳過，退出 0。畫面腳本語法檢查通過。`2792e774` 與 `8c5bf85e` 的 TypeScript 與 Vite 建置均退出 0，Vite 提示壓縮後區塊超過 500 kB。
+- `d7c938ed5708551fe6cfa52c4d405016b305ae5c` 文件、契約、產物一致性、SQL 語法及差異空白檢查均退出 0。契約涵蓋 14 模組、319 操作、623 schema、75 事件，581 個正例及 594 個反例。SQL 共 14 檔、2819 個敘述，未驗 PostgreSQL 執行及 RLS。
+- ③ 至 `cd92072b7d508d680437b036f9b6a13683a34488` 未套用跨模組修補。`cfe479cb388c387e2faf9f5a4ce813c68a7994f7` 的五例及該階段後續提交沒有更改 M03、M02。原提案涉及 `apps/api/src/modules/matching/{domain,rules,service}.py`、`apps/api/src/modules/subscriptions/service.py`。合成驗證副本的修補 SHA-256 為 `9a52a9a941b31a1be15639eb2366c7fd1eb2945eb0fab12d6c07fa6cfed42376`，只做補丁相容性與 tree 校驗。獨立副本的結果不計入本分支通過數。未鎖定新候選。
+- 僅使用行程內 HTTP、合成身分、記憶體儲存庫、合成來源及外部回執。未啟動伺服器、瀏覽器或容器。正式供應商與跨服務一致性、獨立持久排程、正式授權及資料新鮮度政策仍待驗證。
+- 沿用現有 OpenAPI、事件、RBAC 及 `database/proposals/ux-v5/catalog/catalog-persistence.sql` 的 `review_no`、`decided_at` 與 JSONB `details`。沒有 migration 或回填，沒有修改其他專案。
+
+<a id="sales641"></a>
+
+### ③ 停售後的選配與訂閱（接續 #641 合併後退修）
+
+基準仍為 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`。本次實作為 `1fbf9d0b82102effa5ca67c5e07d7e0d40323d7b`，`ab28d6230d217e856974507f0dd48c57507adf09` 再補兩個測試的多入口核對。以下結果限於合成環境。未送新候選。
+
+| 觸發與責任入口 | 舊結果 → 本次分支結果 | 仍需核對 |
+| --- | --- | --- |
+| 單一選配後停售、多選中一個停售、只變更說明版或只變更來源版 | `cd92072b` 單一建單 201。`3fa06c69` 多選三例皆 201，僅選無關模型的對照通過。`1fbf9d0b` 前四種建單均回 409 `match_handoff_unavailable`。只選無關模型仍 201。多選拒絕沒有建立部分申辦或記住失敗的鍵，四例中評估、稽核及 outbox 均未異動 | M03 自身仍回舊交接 |
+| 建單後停售，首次送簽、完成審查後承接、退補原件再簽 | 首次送簽由 202 變 409。`4aa2cd66` 確認公司承接原會回 200 並建契約。`1fbf9d0b` 承接及退補重簽都回 409 `subscription_terms_unavailable`，未新增契約、核決或重簽 session。業務代客建單 403，重送鍵內容不同 409 `idempotency_conflict` | `Subscriptions._eligible_after_review` 仍回真，和契約層的最後檢查不一致。測試保留此失敗斷言並在檢查實際命令後才比對 |
+| 已生效、已付款服務，停售後要求新一期 | 原為 201。`1fbf9d0b` 停售中及核准恢復但尚無回執時都回 409，回執確認後同鍵續期 201，僅新權益為 locked。原契約、已付權益、網站回執與評估沒有改寫。已生效申辦同鍵或新鍵均取回原筆 | 尚無正式外部回執與跨服務併發證據 |
+| M03 會員和業務查詢、選配重送及重新選擇 | `ab28d623` 仍可讀到停售模型及原交接，同鍵重送 200、舊 ETag 新鍵 412、目前 ETag 新鍵 200，改選另一模型 409 `matching_handoff_pending`。預期停售選配均回 409 `matching_selection_ineligible`，僅保留可售模型可選 | `apps/api/src/modules/matching/service.py` 的 `get`、`available_services`、`_command`、`member_command`、`subscription_input`。保留已確認訂閱、退訂意向、歷史與原鍵衝突判斷 |
+| M02 未簽草稿建單或修訂重送 | `ab28d623` 建單同鍵及相同交接新鍵皆 201，`1fbf9d0b` 修訂同鍵 200。兩者回傳原草稿。預期皆為 409 `match_handoff_unavailable` | `apps/api/src/modules/subscriptions/service.py` 的 `create` 和 `revise` 在 `_terms` 前返回，須於核對 fingerprint 後重查未簽草稿。不應阻擋已承接原件查詢 |
+
+**程式邊界**　`apps/api/src/modules/catalog/service.py::blocked_for_sale` 依租戶與模型，在同次讀取用 M05 時鐘及會員目錄的 `customer_record` 核對來源版和說明版。未由 M05 接管的模型沿用來源原判斷。`apps/api/src/longhao_platform/synthetic_projections.py::_CatalogSales` 透過現有 `MatchingPort`、`subscription_terms_guard` 和 `subscription_renewal_guard` 保留 M03、M02 的原檢查。原交接已因審查關閉時，改查申辦綁定的選配。只影響新交易，不以停售改動評估摘要或發出重評。
+
+`da34925e` 在模組探索時接線過早，訂閱服務尚未建立，六項窄測為一過五敗。`1fbf9d0b` 在 `apps/api/src/longhao_platform/http.py::create_app` 完成 `install_subscriptions` 後接線。未更動正式供應商、HTTP 契約、事件、RBAC 或資料表。原先的整份隔離補件已有重疊邏輯，後續應按本分支逐處接合。最小額外寫入範圍為表內兩個 `service.py`，待 Supervisor 依 §0.7 協調 UX5-MATCH 與 UX5-SUBSCRIPTION。
+
+沿用上方 `catalog_pytest`、`sales` 及環境變數。非零退出為實際失敗。
+
+```bash
+# cd92072b，原五項皆失敗，退出 1
+catalog_pytest "$sales"
+# 3fa06c69，1 過 3 敗，退出 1
+catalog_pytest "$sales" -k checkout_checks_every_selected_version
+# da34925e，1 過 5 敗，退出 1
+catalog_pytest "$sales" -k 'checkout_checks_every_selected_version or prevents_new_subscription or blocks_starting_signature'
+# 4aa2cd66，1 敗，退出 1
+catalog_pytest "$sales" -k reviewed_but_not_accepted
+# 1fbf9d0b，5 過 4 敗，退出 1
+catalog_pytest "$sales"
+# ab28d623，2 敗 7 未選，退出 1
+catalog_pytest -vv "$sales" -k 'prevents_new_subscription or blocks_starting_signature'
+# 1fbf9d0b，另跑原目錄模組 362 過 3 未選，退出 0
+catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
+  --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py --ignore="$sales" -k 'not postgres'
+# 1fbf9d0b，QA4 與 QA5 共 69 過，退出 0
+catalog_pytest qa/test_ux_v{4,5}_{catalog,matching,subscriptions}.py
+# 1fbf9d0b 開始檢查，ab28d623 僅更新停售測試。下列檢查皆退出 0
+python3 -m longhao_platform.main --check
+for check in validate_docs validate_contracts check_contract_generator_parity validate_sql; do
+  python3 "scripts/$check.py"
+done
+git diff --check origin/dev...HEAD
+# ab28d623，JSDOM 138 過，0 跳過，退出 0
+node --test --test-concurrency=2 "$ui" tests/modules/catalog/ux5-*.test.mjs
+```
+
+合成環境載入 14 個模組，契約檢查涵蓋 319 個操作、623 個 schema、75 種事件、581 個正例與 594 個反例。SQL 語法為 14 檔、2819 個敘述。Python 仍有 OpenTelemetry 與 Starlette TestClient 兩則棄用提示。`7c9dbde45a9c079e8b3fe12d2f86e66698bd7a83` 另跑文件檢查，將該版以暫存索引 `git read-tree HEAD`、`git checkout-index --all` 匯出後執行 `python3 scripts/check_public_repository.py`，2556 檔通過。兩項退出 0。未追蹤的 `apps/admin/node_modules` 既有連結未列入提交。
+
+同版以 `git merge-tree --write-tree HEAD` 分別檢查 `dev` 的 `870e7e3bcab049627989d224ba0ce38f68d7652d` 與 UX5-MATCH #613 的 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916`，均退出 0。只確認無文字衝突，沒有合併或在組合版執行驗收。四項失敗未解除，`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 仍待新候選獨審、CI、合併及 Windows 1440×900 繁中原圖與 TAP。未啟動伺服器、容器或瀏覽器，未執行 PG、外部供應商或正式環境驗證。
+
+<a id="replay641"></a>
+
+### ③ 選配重送時核對原件版本（接續 #641，2026-12-27）
+
+分支 `codex/ux5-catalog`，與 `origin/dev` 的共同基準為 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`。接續 [停售後的選配與訂閱](#sales641)。本輪從 `bfce475f54d7d10a0472e96d9a3708e2b8483aa5` 開始。產品改動限於 `apps/api/src/longhao_platform/synthetic_projections.py`，測試為 `tests/modules/catalog/test_ux5_catalog_sales.py`。沒有變更 HTTP、事件、角色、資料表或 migration。
+
+| UC-02-C-3 情境 | 原始碼、觀察與版本 | 尚待修復或驗收 |
+| --- | --- | --- |
+| 無重評批次時讀取新售限制 | `da44e0c9ad4f65e257d94fc3822c971f7ba225ed` 從組裝環境的 M03 來源取不到 `blocked_for_sale`。在 `6d257b322eaf7dbca64ca7cfd98b018f1326b422`，`bind_catalog_matching` 交給 `_CatalogMatchingInputs` 的 M05 服務提供同一個 `PortfolioCatalogService.blocked_for_sale`。清單刷新、同來源只換說明、停售及不同租戶對照均通過。未改動 M03 輸入、評估、稽核或 outbox，沒有新增重評事件 | 可售性由 M05 的 `customer_record` 與來源、說明版本共同決定。未接管的模型仍由其來源判定 |
+| 停售後會員換選、業務查詢與草稿重送 | `bfce475f` 的四項失敗在 `522bcad61db24c266a1bfac8794296708e4f7673` 仍存在。同鍵改送「原模型加其他模型」或「只換其他模型」正確回 409 `matching_idempotency_conflict`。相同內容仍回舊選配。會員、業務及 M03 交接仍可見停售模型。M02 未簽草稿建單重送 201、修訂重送 200、審後資格為真 | `MatchingService.get/available_services/member_command/_command/subscription_input` 及 `Subscriptions.create/revise/_eligible_after_review` 須消費新售查詢。先核對同鍵內容，再查未簽草稿綁定的版本。已承接原件、現有權益與無關模型仍須可讀 |
+| M03 已關閉交接，會員以舊鍵和舊 ETag 重送 | `522bcad6` 的 `selection_replay` 三例先經 M05 主管暫停或核定修字，再變更合成來源，經 `world.tick()` 確認舊交接已關閉。當前 GET 已移除模型、標示來源不可用或顯示 copy-v2，但同鍵 POST 仍全數回 200 | 同鍵重送應按原收據中的模型、來源版及說明版重新核對。僅讀目前 `Inputs.listings` 會漏掉已移除或換版的舊選配。清單可為 None。會員應能看到待確認狀態，舊選配應回 409 `matching_selection_ineligible`，不能新增評估、稽核或事件 |
+
+沿用 [前節](#post641) 的 `catalog_pytest`、`sales` 與環境設定。各版本使用同一個工作分支的順序提交，Python 3.12.3、pytest 9.2.0，合成身分、記憶體資料及進程內 TestClient。
+
+```bash
+# bfce475f，5 過 4 敗，退出 1
+python3 -m pytest -q --tb=short "$sales"
+# da44e0c9，2 敗 8 未選，退出 1
+catalog_pytest "$sales" -k 'sale_lookup or prevents_new_subscription' -vv
+# 6d257b32，1 過 9 未選，退出 0
+catalog_pytest "$sales" -k sale_lookup
+# 522bcad6，3 敗 10 未選，退出 1
+catalog_pytest "$sales" -k selection_replay --tb=short -vv
+# 522bcad6，6 過 7 敗，退出 1
+catalog_pytest "$sales" --tb=line
+# 522bcad6，以下皆退出 0
+python3 -m longhao_platform.main --check
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+git diff --check origin/dev...HEAD
+```
+
+模組載入 14/14。契約驗證涵蓋 319 個操作、623 個 schema、75 種事件、581 正例及 594 反例。原契約重生後語意相同。
+
+#### 隔離驗證與協調邊界
+
+本機協作補件位於 `.artifacts/ux5-merge-1227-16/catalog/`，不在 Git。以暫存 Git 索引、暫存物件庫驗證樹，再以 `git checkout-index --all --prefix` 匯出獨立快照。未把 M03、M02 補件寫入工作分支。
+
+- 舊補件從 `bfce475f` 套 `scoped.patch`，核對樹 `1d3dcec008ba2561736d0102ddd5ee68c26c6aca` 後只換入 `522bcad6` 的停售測試。執行 `catalog_pytest -vv "$sales" -k 'selection_replay or sale_lookup or prevents_new_subscription or blocks_starting_signature or reviewed_but_not_accepted or revised_draft' --tb=short`，5 過、3 敗、5 未選，退出 1。移除及換版仍回 200。來源缺失時在會員 GET 的 `matching/service.py:414` 迭代 None 引發 TypeError。
+- 新補件從 `522bcad6` 對應 `current-services.patch`，分拆為 `current-matching.patch` 與 `subscriptions.patch`。以 `python3 -IB "$PACKET/verify.py" current-split` 核對樹 `5f9dfe343e96c1af40161b07c1ad544e48ae7611`，退出 0。此處 `PACKET` 指上層 `ux5-merge-1227-16`。先前校驗期間 README 更新導致總和不符，更新後重跑通過。
+- 以臨時索引在 UX5-MATCH #613 的 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 執行 `git apply --cached --check` 核對匹配補件成功。UX5-SUBSCRIPTION 的 `f26c8a12fbdc89ecb78e62deb4fa9794ec079f37` 已匯入 ContractService，訂閱補件直接套用失敗。以 `522bcad6` 為共同原檔，兩份 service.py 分別用 `git merge-file -p` 比對同模組分支、原檔、上述新補件，兩份輸出經 Python `ast.parse` 皆成功。這只驗證兩個檔案的文字相容性，未合併其他分支或執行三方組合測試。
+- 以 `522bcad6`、`current-services.patch` 核對同一樹 `5f9dfe34` 後匯出，執行 `catalog_pytest "$sales" --tb=short -vv`，13 過、0 跳過、1 則 Starlette TestClient 棄用提示，退出 0。重送使用已存收據版本，原始清單不存在時會員 GET 仍為待確認。這是隔離補件的結果，本分支仍有上表七項失敗。
+- 待 Supervisor 依 §0.7 協調 `apps/api/src/modules/matching/service.py` 與 `apps/api/src/modules/subscriptions/service.py`。尚未 handoff。`operational_acceptance_sha` 待新候選獨審、CI 與合併。`ux_v5_acceptance_report` 待同一合併版 Windows 1440×900 繁中 S02.1、S02.2 權限不足、結果未知與恢復原圖及 TAP。本輪未執行 PG、實際瀏覽器或外部供應商驗收。
+
+#### 非 M05 收據對照與本輪回歸
+
+上面的 `current-services.patch` 僅供重現。新增的交接重送案例與先前的非 M05 回歸必須同時通過。
+
+| 版本與核對點 | 重現命令與實際結果 |
+| --- | --- |
+| 分支 `522bcad6`，目錄、匹配、訂閱 QA4/5 | `catalog_pytest qa/test_ux_v{4,5}_{catalog,matching,subscriptions}.py --tb=short`，69 過、0 跳過、1 則 Starlette 棄用提示，退出 0。這六檔不含停售專檔。其 7 敗仍待處理 |
+| 分支 `00869c9b678e1b1e68108820f78f340a452be9be`，只補前節驗收紀錄 | `python3 scripts/validate_docs.py` 與匯出提交快照後的 `python3 -IB scripts/check_public_repository.py` 皆退出 0，檢查 2556 個版本檔案。未納入既有的 node_modules 連結 |
+| 隔離樹 `5f9dfe34`，非 M05 模型換版前已拒絕選配 | `catalog_pytest qa/test_ux_v4_matching.py -k decline_survives -vv`，1 敗、7 未選，退出 1。第 443 行舊選配查回缺 `Idempotency-Replayed`。若對所有來源套用最新匹配清單比對，會誤拒其他來源的合法收據 |
+| 隔離樹 `c51fd4e98fd0cbe1b86e9752f1c0854130caa6cf`，由 `522bcad6` 與 `final-services.patch` 組成 | `catalog_pytest "$sales" qa/test_ux_v4_matching.py -k 'selection_replay or decline_survives or prevents_new_subscription' -vv`，5 過、16 未選，退出 0。重送按原收據版本查 M05，保留非 M05 收據規則。協作端的 `catalog/current-catalog.txt` 及 `catalog/current-matching.txt` 分別記載此樹 13 過及 7 過，不重複計入本輪分支成績 |
+
+`python3 -IB "$PACKET/verify.py" final-services final-split for-matching for-subscriptions` 核對四種組合皆退出 0。後續協調使用 `final-services.patch`，或分拆為 `final-matching.patch` 和 `subscriptions.patch`。兩個平行版本另有 `for-matching-911cf34c.patch`、`for-subscriptions-f26c8a12.patch`。補件以外的分支未因此取得實作、獨審或驗收結果。
+
+<a id="freshness641"></a>
+
+### ① 排程恢復當下的資料有效期限與③停售整合核對（2026-12-27）
+
+接續 Antigravity 對 [#641 的退修](#post641) 與[選配重送](#replay641)。本輪起點 `fe039d5e0514ddc54aba24f4bd8e324c74316fb0`，共同基準 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`。重現版 `449f3c5085b1d93bdc2a86a5f9fc2f3119372010` 僅加測試。修正版 `60d78e6a30baa082977fc0c6a76d02304cb97966` 已普通推送至 `codex/ux5-catalog`。以上均為工作提交。
+
+| 觸發與驗收項 | 對應原始碼與核對結果 | 證據及限制 |
+| --- | --- | --- |
+| ① UC-02-C-4/5，送出時資料有效，原核准生效時刻 T 卻已到期 | `apps/api/src/modules/catalog/resume_readiness.py::evaluate_resume_command` 在原子交易內取命令時間與原核准時間較晚者，`service.py::PortfolioCatalogService.resume` 用同一時間寫入 `portfolio.catalog_resumed.effective_at`。沿用既有到期即失效規則，不指定有效天數 | 下方 SF 於 `449f3c50` 5 過 2 敗，退出 1。期限為 T 前一微秒或正好 T 都誤回 200。`60d78e6a` 7 過，退出 0。兩案均回 409 `catalog_resume_conditions_unmet`，詳情為 `data_freshness:source_freshness_not_valid_at_resume`。版本、稽核、outbox、冪等紀錄均未改變。改為 T 後一微秒可用同版本同鍵送出，確認同步後到 T 才對客可見 |
+| ① S02.1、S02.2 主管恢復流程 | `apps/admin/src/features/catalog/CatalogResumePanel.tsx::prepare` 比對台北時間與 `record.effective_at`。伺服器拒絕時亦有對應繁中原因。兩種既有服務處理均驗證 | 下方 UI 在 `449f3c50` 兩案都誤入確認頁，退出 1。`60d78e6a` 兩案過，退出 0。五分鐘後到期、十分鐘後生效時留在表單、指出期限欄位且零 POST。修正後送出並驗證原限制、責任人與早到或晚到回執 |
+| ② UC-02-B-3/4 批次及恢復對照 | `qa/test_ux_v5_catalog.py` 的 `composed_reassessment_boundary`、`composed_material_change` 與直接恢復組裝案例 | `60d78e6a` 選測 15 過、20 未選，退出 0。涵蓋同批修字、晚回執、下一批 hold、空受眾、改派他人及同一人重新指派 |
+| ③ 停新售後的重送與審後資格 | `fe039d5e` 的 `test_ux5_catalog_sales.py` 6 過 7 敗，退出 1。M03 仍對會員與業務顯示停售選配、保留交接，清單移除、不可讀或換說明版後舊鍵仍回 200。M02 未簽草稿建單重送 201、修訂重送 200，審後資格仍為真 | 本輪未改兩個服務。依 §0.7 待 Supervisor 核對 UX5-MATCH #613 與 UX5-SUBSCRIPTION 後，將 `apps/api/src/modules/matching/service.py` 與 `apps/api/src/modules/subscriptions/service.py` 加入本卡 `write_scopes`。下方隔離檢查單列 |
+| `operational_acceptance_sha` | 仍待新候選獨審、CI、合併及該合併版重跑 | 不沿用 #641 的合併版 |
+| `ux_v5_acceptance_report` | 待同一合併版 Windows 1440×900 繁中 S02.1、S02.2、權限、未知結果查原件與恢復原圖及 TAP | 本機使用合成身分、行程內 TestClient、記憶體資料庫及 JSDOM。未啟動產品伺服器、容器或瀏覽器，未驗 PG、真實供應商及正式 TTL 政策 |
+
+#### 分支重現與回歸
+
+沿用 [#641 重現與回歸](#post641) 的環境變數和 `catalog_pytest`。SF 為 `tests/modules/catalog/test_ux5_catalog_subflow_behavior.py`，UI 為 `apps/admin/tests/catalog-subflows.test.mjs`。原「兩天後生效」正例改為生效後一小時到期，使測試證據涵蓋核准時間，生效時間與不提前公開的斷言不變。
+
+```bash
+# fe039d5e
+catalog_pytest "$sales"
+# 449f3c50 與 60d78e6a
+catalog_pytest "$sf" -k 'scheduled_direct_resume or resuming_before_the_approved_start'
+node --test --test-name-pattern='scheduled direct resume' "$ui"
+# 60d78e6a
+catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
+  --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py --ignore="$sales" -k 'not postgres'
+catalog_pytest qa/test_ux_v5_catalog.py -k 'composed_reassessment_boundary or composed_material_change or composed_resume or uc02_c_resume'
+node --test --test-concurrency=2 "$ui" tests/modules/catalog/ux5-*.test.mjs
+npm run build --prefix apps/admin
+python3 -m longhao_platform.main --check
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+git diff --check origin/dev...HEAD
+```
+
+目錄模組 364 過，3 個 PG 案例未選，另排除上列兩個 PG 檔與停售專檔。App/JSDOM 138 過，0 略過。聚焦案例已包含在各自回歸數字內。建置成功，Vite 提示有壓縮後超過 500 kB 的區塊。合成環境載入 14 個模組，契約涵蓋 319 操作、623 schema、75 事件、581 正例及 594 反例。契約產生器語意一致，以上回歸及差異檢查皆退出 0。Python 測試提示 OpenTelemetry 和 Starlette TestClient 的棄用警告。本輪沿用 `PortfolioResumeRequest` 的日期欄位、既有 409 回應、事件及資料表，無 migration 或回填。
+
+#### 與 dev 的隔離核對
+
+`git merge-tree --write-tree` 以 `60d78e6a` 及 `9c7fd41f6c243b59aca86644fd5c0671ff007de7` 產生無衝突樹 `e72379d51992d6dbaf0c0106ec69ffc71e7ef105`。協作補件 `final-services.patch` 的 SHA-256 為 `7f4567f0ebbe0ea734a26f7ec0cbef8b46af3f2d5d951417855f6f773bab64bb`。校驗清單後只在臨時索引套用，差異限上表兩個服務檔，匯出樹 `70a41d60c98a8be561348f209d35a1f5cd07e939`。在該樹選測停售 13 項、非 M05 拒絕收據 1 項、排程直接恢復 6 項，共 20 過、62 未選、2 則警告，退出 0。此結果只適用於隔離副本，未計入分支成績。
+
+在持有協作補件的主機上，`PACKET` 指向專案根目錄下 `.artifacts/ux5-merge-1227-16/catalog` 的絕對路徑，`PYTHON` 為專案 Python 絕對路徑。以全新暫存目錄 `tmp` 執行下列命令。
+
+```bash
+set -eu
+(cd "$PACKET" && sha256sum -c --quiet SHA256SUMS)
+base=$(git merge-tree --write-tree 60d78e6a 9c7fd41f)
+(
+  mkdir "$tmp/objects" "$tmp/tree"
+  export GIT_INDEX_FILE="$tmp/index"
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES="$(git rev-parse --path-format=absolute --git-path objects)"
+  export GIT_OBJECT_DIRECTORY="$tmp/objects"
+  git read-tree "$base"
+  git apply --cached --check "$PACKET/final-services.patch"
+  git apply --cached "$PACKET/final-services.patch"
+  git write-tree
+  git diff --name-only --cached "$base"
+  git checkout-index --all --prefix="$tmp/tree/"
+)
+(cd "$tmp/tree" && PYTHON="$PYTHON" bash "$PACKET/test.sh" "$sales" qa/test_ux_v4_matching.py "$sf" \
+  -k 'sales or decline_survives or scheduled_direct_resume')
+```
+
+協作補件屬本機暫存證據。若以平行分支 `911cf34c`、`f26c8a12` 為底，應分別核對 `for-matching-911cf34c.patch` 與 `for-subscriptions-f26c8a12.patch`，避免覆蓋其餘變動。未使用舊的 `current-services.patch`，未合併、未送審。
+
+<a id="match613"></a>
+
+#### ③ 接入 #613 後的分支與補件（2026-12-27）
+
+GitHub 已合併 [UX5-MATCH #613](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/613)，候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916`，合併版 `991d0cf8cdb4fe0717008e928b6dc0a28cfb1599`。由於 `project_suitability_gate` 與 `MatchingService.refresh_tracked` 已變動，確認目錄分支無進行中的 PR、候選或 CI 後，自 `ce8dde5d2472c90c3dff34f127debd9ac0f53bd7` 一般合併 `origin/dev`。目錄工作提交 `69561ad7f5fa94c23db66d4f934d5902571a9743` 已普通推送，樹 `a89921240908b596287fb9321b488047364f3ae5` 與合併前預查一致。相對 `991d0cf8` 的 12 個目錄差異檔均在本卡範圍。
+
+| 執行位置 | 內容與結果 |
+| --- | --- |
+| 分支 `69561ad7` | 選測 18 過、7 敗、92 未選、2 則警告，退出 1。排程直接恢復 6、重評批次 5、非 M05 收據 1 均通過。停售專檔 6 過 7 敗，仍為上表 M03 選配與交接 4 項及 M02 草稿與審後資格 3 項 |
+| 同版其他檢查 | 管理端建置成功，有 500 kB 區塊提示。JSDOM 直接恢復兩種範圍及 C-E01 共 3 過。合成環境載入 14 個模組。文件、契約與產生器一致性都通過，共 321 操作、627 schema、76 事件、584 正例、597 反例。上述檢查與 `git diff --check` 均退出 0 |
+| 隔離樹 `4a5d6153d56a6356c682db696a3b67e78fbef67c` | 同版只套用下述兩檔補件後，停售 13 項與非 M05 收據 1 項全過，7 未選、2 則警告，退出 0。補件只在匯出的副本驗證，未納入本卡分支 |
+
+```bash
+# 沿用前節設定，於 69561ad7 執行
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 catalog_pytest "$sales" qa/test_ux_v5_catalog.py qa/test_ux_v4_matching.py "$sf" \
+  -k 'sales or composed_reassessment_boundary or decline_survives or scheduled_direct_resume' --tb=line -v
+npm run build --prefix apps/admin
+node --test --test-name-pattern='scheduled direct resume|UC-02-C-E01' "$ui"
+python3 -m longhao_platform.main --check
+python3 scripts/validate_docs.py
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+git diff --check 991d0cf8...69561ad7
+```
+
+本版核對 `git rev-parse 69561ad7:apps/api/src/modules/matching/service.py` 與 `911cf34c` 同檔均為 `f00697fa`，訂閱的 `service.py` 與 `522bcad6` 同為 `6c140945`。要重建隔離樹，沿用前節的臨時索引與匯出流程，改用 `base=$(git rev-parse 69561ad7^{tree})`。兩次 `git apply --cached` 都將單一補件換成 `"$PACKET/for-matching-911cf34c.patch" "$PACKET/subscriptions.patch"`。匯出後在該副本執行下列指令。
+
+```bash
+PYTHON="$PYTHON" bash "$PACKET/test.sh" "$sales" qa/test_ux_v4_matching.py -k 'sales or decline_survives'
+```
+
+目前分支尚未包含 UX5-SUBSCRIPTION 的 `f26c8a12`。若後續版本已包含該變更，須重新核對 M02 原檔，當時的專用補件為 `for-subscriptions-f26c8a12.patch`。兩個服務檔的正式修復仍待 Supervisor 依 §0.7 協調原卡範圍。#613 的合併紀錄不計入本卡 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`，本卡仍待獨審、CI、合併及 Windows 同版驗收。
+
+<a id="sales-integrated"></a>
+
+## §0.7 三項回歸與跨模組停售檢查（2026-12-27）
+
+本輪接續 [Antigravity 對 #641 的三項裁決](#post641)（原候選 `7737dafc7e494f193c2b016890253c96c457e338`，合併版 `fdf453d0aaa6e8f1ef8df690ddaa90c6aa851c3c`，請求 `d239a5848f084aa3a6ad57eeb7d5e694`）。
+[子流程步驟](#子流程步驟)對照 UX4 的 14 步、6 個例外，[畫面專屬狀態](#畫面專屬狀態)對照 8 個狀態。請逐項核對下表與原表，首輪一併列出同類入口的問題。
+
+| 版本 | 用途 |
+| --- | --- |
+| `1a4c7d5c104bede887738bd480f9201ea105184a` | 原分支、原 13 例重現。①② 已在此版，③ 尚缺兩個服務 |
+| `81385aaff4a56fd060ce2e20a0c5af4f2775c396` | 正常合入 `origin/dev@5be3f5a444ff74f5df0a9fc0d9a275f8443db629`。兩個服務與重現版相同 |
+| `af7cef76d64f417c2b9496697251a60aeba86fc2` | 只改 `apps/api/src/modules/matching/service.py`、`apps/api/src/modules/subscriptions/service.py`。不再以舊收據或單獨的適合度結論放行新售 |
+| `7923ec197ab71ce63250f889a782dc66a8b08ec3` | 只增強 `tests/modules/catalog/test_ux5_catalog_sales.py`。原 13 例中的 4 例增加重送斷言，另加 1 例首次修訂。後續驗收文件提交的完整候選 SHA 以 PR head 和 handoff 為準 |
+
+### 缺陷、正式入口與重跑結果
+
+| 退修與範圍 | 原始碼及判斷 | 舊版 → 修正版、命令對照 | 仍需驗收 |
+| --- | --- | --- | --- |
+| ① C-3/4/5、C-E01，排程版直接恢復 | `catalog/listing.py::_scheduled_pause`、`service_restriction` 及 `resume_readiness.py::evaluate_resume_command` 沿用暫停決定、負責人，按實際恢復時刻驗新鮮度。兩種既有服務處置由 `CatalogResumePanel` 顯示 | [原 T 前誤開新售](#post641)與[期限反例](#freshness641) → B 中 `scheduled_direct_resume` 6 過，含早到與晚到回執、維持暫停與只恢復核定服務。T 前不回退 v1，過時訊號不補發 | 同版 Windows 兩畫面 |
+| ② B-3/4、B-E01，重大變更與舊受眾 | `_CatalogMatchingInputs.receive/read` 與 `catalog/listing.py::reassessment_revision` 依租戶、客戶、決定、記錄及到期時間選批次 | [舊批次跨越 hold、換人或改文案](#post641) → B 中 `composed_reassessment_boundary` 5 過。比對評估、稽核及 outbox，保留同批晚回執與再次指派 | 正式排程與持久化 |
+| ③ C-3，會員、業務與交接 | `matching/http.py` 由驗證身分取得租戶及會員。會員 GET 與業務 `available_services` 都經 `_sale_view`，沒有可售項目顯示無匹配。內部歷史查詢和評估摘要保留。M02 取得 `MatchingService.subscription_input` 前同時驗評估與所有選取版本 | A 中停售仍可交接、選配重送 200、舊 ETag 新鍵 412、目前 ETag 新鍵 200 → B 的 `prevents_new_subscription` 三種選配皆 409 `matching_selection_ineligible`，建單 409 `match_handoff_unavailable`。可另選其他模型，原交接失效 | 跨程序同時寫入未驗 |
+| ③ C-3，重送與關閉交接 | `_command` 先驗同鍵內容，再按原收據的來源與說明版本查 `PortfolioCatalogService.blocked_for_sale`。後者按租戶讀 `customer_record`，只判定 M05 持有的模型。會員可用新選擇替代停售的未訂閱交接 | A 的來源移除、不可讀、換說明三例均重送 200 → B 的 `selection_replay` 三例均 409，改內容仍為鍵衝突。非 M05 的 `decline_survives` 原拒絕意向與收據保留。C 中多選含停售、換來源或換文案皆整筆拒絕，單選其他模型可查原交接且不再顯示失效版本 | 非 M05 仍依原來源規則 |
+| ③ C-3，建單、退補與修訂 | `subscriptions/http.py` 限會員本人，`Subscriptions._terms` 取可信交接。兩個 `create` 重送入口與 `revise` 先驗指紋，再由 `_check_draft_replay` 查 M01 未簽稿與 M02 綁定項目，拒絕時不消耗新鍵 | A 建單同鍵、同交接新鍵均 201，修訂重送 200 → B 均 409 `match_handoff_unavailable`，篡改內容 409 `idempotency_conflict`，業務代辦 403。C 首次修訂遭拒，原稿、版本與請求紀錄不變，改選其他模型才另存變更前原件 | 合成會員及契約 |
+| ③ C-3/5，送簽、承接、續期與歷史權益 | `contracts_entitlements/service.py` 的送簽與承接呼叫 `guard_terms`，續期呼叫 `guard_renewal`。交接關閉後 `_eligible_after_review` 經 `_sale_inputs` 檢查申辦原選配、最新適合度、原價格及契約包。既有 `_CatalogSales` 在組裝邊界保留最後檢查 | [原建單 201、送簽 202](#sales641)，A 中契約層已拒絕但審後資格仍為真 → B 資格為假，首次送簽、退補再簽、公司承接及新續期皆 409 `subscription_terms_unavailable`。既有效申辦可查回，原權益、網站回執和歷史不變。復售回執後同鍵只建下一期鎖定權益 | 真實網站回執未驗 |
+
+本輪只在兩個服務檔消費既有查詢，沿用兩份 HTTP 路由與共用投影。未改寫研究審查、簽署或發布權限。M05 上架決定只約束服務範圍，對客建議仍須分析師逐次確認。
+
+### 可重跑的分支檢查
+
+在各版乾淨副本的根目錄執行。Python 3.12.3、pytest 9.2.0、Node 22.23.5。測試均用合成對象與外部替身，實際命令走行程內 TestClient 與正式服務。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+sales=tests/modules/catalog/test_ux5_catalog_sales.py
+sf=tests/modules/catalog/test_ux5_catalog_subflow_behavior.py
+catalog_pytest() {
+  python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q -p no:cacheprovider --tb=short -rs "$@"
+}
+# A · 1a4c7d5c，6 過 7 敗，退出 1
+catalog_pytest "$sales" -v
+# B · af7cef76，25 過 92 未選，退出 0。停售 13、非 M05 1、排程 6、批次 5
+catalog_pytest "$sales" qa/test_ux_v4_matching.py "$sf" qa/test_ux_v5_catalog.py \
+  -k 'sales or composed_reassessment_boundary or decline_survives or scheduled_direct_resume' -vv --tb=line
+# C · 7923ec19，5 過 9 未選，退出 0。四例與 B 重疊
+catalog_pytest "$sales" -k 'returned_application or checkout_checks_every_selected_version' -vv
+```
+
+### 補件校驗與隔離接合
+
+原分支在 `81385aaf` 的 M03 與 `911cf34c` 同為 `f00697fa`，M02 與 `522bcad6` 同為 `6c140945`。
+在本機補件目錄 `.artifacts/ux5-merge-1227-16/catalog` 執行 `sha256sum -c SHA256SUMS` 全數相符。用 `git apply --check` 確認適用後，僅納入下表前兩檔。未使用舊合併補件。
+
+| 補件 | SHA-256 | 接合後的 Git blob |
+| --- | --- | --- |
+| `for-matching-911cf34c.patch` | `23204c8809d032cce2d35f14cee26f0b60c5e56f719573f54dd4365248bde3f7` | `6fe889300f1c6585a8ea388166c4e11efa48d06a` |
+| `subscriptions.patch` | `99851b176d2bbf8b5cee876fa8db157700494935ef05b046ed7737f42e75c4c2` | `19d8112790836370bd8cd148af934126a23cb874` |
+| `for-subscriptions-f26c8a12.patch`（只在臨時索引核對） | `cded6d1f59115de3c3fd4671b4bcf06942609ca7cab6adfc6e4eee65bc96677d` | `aeb1f9c207ec9afdc6b4a99fc64d550bf327a330` |
+
+**隔離結果單列**　以 `af7cef76` 加上 M02 相依的七檔產生樹 `605b1f42d6af213c56715e9931cdbe0bfa1f35e5`，原停售 13 項與非 M05 收據 1 項通過，7 未選，退出 0。未計入正式分支，也不代表 SUBSCRIPTION 整卡可合併。
+
+無策略的 `git merge-tree --write-tree af7cef76 f26c8a12` 退出 1。四處檔案衝突分別在共用投影、契約 domain、契約 service 與 UC-04 子流程測試。隔離時保留本卡的投影、測試與逐服務判斷，另取對方契約 domain 的 `Entitlement.for_read` 供延後終止的查詢使用。未改兩邊工作樹或分支指標，這些衝突仍需由 SUBSCRIPTION 復工時正式接合。兩個停售服務檔無文字衝突。
+
+M02 的 `subscriptions/service.py` 原差異與接合後差異均為 211 行新增、82 行刪除。原始 `--full-index` 差異 SHA-256 為 `bf6182c86a973f6cf04d31471864137e623d8d587e339707f6a8a3537b3755b4`。下方兩次比對增刪行的 SHA-256 均為 `0fb530afa984094fa47468841df8a5bb692c288c6a40dd1da452e1287f59da2e`。
+
+在有上述 Git 物件及補件的主機，設定 `P` 為補件目錄、`PYTHON` 為專案直譯器的絕對路徑，沿用前述 `sales`。重跑不需要切換分支。
+
+```bash
+set -eu
+v=af7cef76d64f417c2b9496697251a60aeba86fc2
+f=f26c8a12fbdc89ecb78e62deb4fa9794ec079f37
+s=apps/api/src/modules/subscriptions/service.py
+tmp=$(mktemp -d)
+(cd "$P" && sha256sum -c --quiet SHA256SUMS)
+git diff --full-index "$v^" "$f" -- "$s" > "$tmp/f26-subscription-original.patch"
+sha256sum "$tmp/f26-subscription-original.patch"
+a=$(git merge-tree --write-tree -Xours "$v" "$f")
+b=$(git merge-tree --write-tree -Xtheirs "$v" "$f")
+(
+  export GIT_INDEX_FILE="$tmp/index"
+  git read-tree "$f"
+  git apply --cached --check "$P/for-subscriptions-f26c8a12.patch"
+  git apply --cached "$P/for-subscriptions-f26c8a12.patch"
+  test "$(git rev-parse ":$s")" = "$(git rev-parse "$a:$s")"
+  git read-tree "$v"
+  git restore --staged --source="$a" -- api/openapi.yaml \
+    apps/api/src/modules/{subscriptions,contracts_entitlements}/{service,http}.py \
+    workers/tasks/contracts_entitlements/tasks.py
+  git restore --staged --source="$b" -- apps/api/src/modules/contracts_entitlements/domain.py
+  git write-tree
+  git diff --cached --numstat "$v" -- "$s"
+  git diff --cached "$v" -- "$s" | grep '^[+-]' | sha256sum
+  git diff 522bcad6 "$f" -- "$s" | grep '^[+-]' | sha256sum
+  git checkout-index --all --prefix="$tmp/tree/"
+)
+(cd "$tmp/tree" && PYTHON="$PYTHON" bash "$P/test.sh" "$sales" qa/test_ux_v4_matching.py -k 'sales or decline_survives')
+```
+
+### 受影響回歸與審查範圍
+
+`af7cef76` 以後兩個服務均未再修改。`edfccdf3edfc2b4bbd8cbbc280f1c07f27b0a9ce` 和 `1296ead1217b86c348e38d635d0d87000bf01b6d` 只更新本文件。以下在上節環境分組執行。各組列出起跑 SHA，重複選測不加總。
+
+```bash
+# 目錄
+catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
+  --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py --ignore="$sales" -k 'not postgres' -v
+catalog_pytest qa/test_ux_v{4,5}_catalog.py -v
+catalog_pytest "$sales" qa/test_ux_v4_matching.py -k 'sales or decline_survives' -vv
+# 匹配
+catalog_pytest tests/modules/matching --ignore=tests/modules/matching/test_ux5_postgres_recovery.py \
+  --ignore=tests/modules/matching/test_ux5_matching_migration.py \
+  -k 'not configured_postgres_host and not rebuilt_postgres_repository' -v
+catalog_pytest qa/test_ux_v{4,5}_matching.py -v
+# 申辦與退補
+catalog_pytest tests/modules/ux5_subscription/ -v
+catalog_pytest tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k an_unknown_result_is_looked_up -vv --durations=2
+catalog_pytest qa/test_ux_v{4,5}_subscriptions.py -v
+catalog_pytest tests/modules/ux5_subscription/ -vv --durations=3
+# 離線收據與法遵
+catalog_pytest tests/e2e/ux5_uat/test_catalog.py qa/test_ux_v4_compliance.py -v
+catalog_pytest tests/e2e/ux5_uat/test_catalog.py -vv
+# 管理端與契約
+node --test --test-concurrency=2 apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+node --check apps/admin/tests/catalog-layout.test.mjs
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 apps/admin/tests/matching-desktop.test.mjs tests/modules/matching/ux5-*.test.mjs
+node --test --test-concurrency=1 apps/admin/tests/subscription-{change,states}.test.mjs
+python3 -m longhao_platform.main --check
+for check in validate_sql validate_contracts check_contract_generator_parity validate_docs; do
+  python3 "scripts/$check.py"
+done
+git diff --check 5be3f5a4...HEAD
+```
+
+| 項目 | 實際結果 |
+| --- | --- |
+| 目錄 | `af7cef76` 364 過、3 項 PG 未選。另排除兩份 PG 檔及單獨執行的停售檔。`7923ec19` QA4/5 共 44 過。`1296ead1` 全部停售 14 項與非 M05 拒絕收據 1 項同跑，15 過、7 未選。皆退出 0 |
+| UI 與建置 | `af7cef76` 目錄 App/JSDOM 138 過，含 S02.1、S02.2、兩種排程恢復、權限、版本衝突、同步未知與查原筆。`edfccdf3` 匹配 181 過、畫面腳本語法、TypeScript 和 Vite 建置成功。`1296ead1` 申辦 45 過。均退出 0，三組行為測試均 0 跳過 |
+| 組裝及契約 | `7923ec19` 載入 14 模組。`edfccdf3` SQL 語法 14 檔、2819 敘述，契約 321 操作、627 schema、76 事件、584 正例、597 反例。`1296ead1` 產生器一致，文件 253 個驗收案例、182 列追蹤，均退出 0 |
+| 法遵與離線收據 | `7923ec19` 起跑，期間 HEAD 前進到 `edfccdf3`，85 過 3 敗，退出 1。法遵 13 過，離線 `test_catalog_dispatch_and_cli` 三例均因 `wrong tool checkout` 拒收。固定 `edfccdf3` 原樣重跑整份收據，75 過、退出 0。沒有鬆綁版本檢查，也未執行瀏覽器 |
+| 匹配 | `af7cef76` 模組 364 過、2 個 PG 案例未選，另排除 PG 復原及 migration 檔。`1296ead1` QA4/5 共 17 過。兩組退出 0 |
+| 申辦 | `af7cef76` 首跑 75 過、1 敗，退出 1。下節記錄時間差及同版對照。`1296ead1` 全套重新執行 76 過，QA4/5 共 8 過，兩組退出 0。未改原測試或延長重試時間 |
+
+### UC-04 退補計數的時間差
+
+`af7cef76` 首跑第 30 例 `an_unknown_result_is_looked_up_before_the_return_is_sent_again[False]` 在 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py:1630` 回報工作已完成但計數 1，預期 2。單獨重跑兩種情境在 `edfccdf3` 均通過，74 未選、退出 0。
+
+在 `1a4c7d5c` 及 `1296ead1` 的乾淨副本各執行下列診斷，皆在原第 1630 行退出 1。兩版同樣觀察到 `retry 1` → `gate_not_satisfied done correction_requested [1, 1]`。第一次超時後，`TaskRunner.fail` 排定兩秒後再試。測試在裝上第二個計數器前先以 POST 嘗試承接。若到達重試時間，`correlation_middleware` 的 `world.tick()` 已讓 `CompanyReturnWorker` 查原筆並完成更正請求。M02 先因 KYC 擋下承接，未走到本次服務條款檢查。各一筆退回及更正請求，沒有重複送出。本卡未改 UC-04 測試、計時器或重試邏輯。建議 SUBSCRIPTION 在首次退補前固定測試時鐘，以免重試早於計數。
+
+```bash
+python3 - <<'PY'
+from contextlib import closing
+from datetime import datetime, timezone
+from time import sleep
+import pytest, yaml
+yaml.SafeLoader = yaml.CSafeLoader
+from tests.modules.ux5_subscription import test_ux5_subflow_behavior as u
+with pytest.MonkeyPatch.context() as m, closing(u.harness.__wrapped__(m)) as fixture:
+    h = next(fixture)
+    accept = u.ReturnCase.accept
+    def after_deadline(case, *args, **kwargs):
+        job, = case.recorded()[1]
+        print("before", job.status, job.attempt_count, flush=True)
+        sleep(max(0, (job.next_attempt_at - datetime.now(timezone.utc)).total_seconds()) + .1)
+        result = accept(case, *args, **kwargs)
+        job, = case.recorded()[1]
+        print("after", result.body["code"], job.status, job.result["state"], [len(rows) for rows in case.asked()], flush=True)
+        return result
+    m.setattr(u.ReturnCase, "accept", after_deadline)
+    u.test_uc04_b_n01_an_unknown_result_is_looked_up_before_the_return_is_sent_again(h, u.m01.__wrapped__(h), m, False)
+PY
+```
+
+### 契約、上線限制與兩項正式驗收
+
+- 沿用 `PortfolioCatalogReviewRequest`、`PortfolioResumeRequest`、`SubscriptionCreate`、`SubscriptionRevision`、版本標頭及冪等鍵。M05 依租戶、模型讀現有來源版與說明版。未更動 API、事件、權限矩陣、fixture、資料表或 migration，無歷史回填。SQL 檢查不含 PostgreSQL 實跑及 RLS。
+- 本次 dispatch 由 `1a4c7d5c` 接續，除正常同步 dev 外，僅新增兩個服務的停售判斷、停售測試與本文件。共用投影、HTTP、畫面均沿用前輪內容。合成環境透過 `bind_catalog_matching`、`bind_catalog_subscriptions` 組裝。正式 host 需由可信來源提供 M05 的即時可售查詢，未綁目錄的來源沿用其原規則。外部供應商、跨程序一致性、正式新鮮度政策與公司授權仍待核對。
+- `operational_acceptance_sha` 待 Antigravity 獨審、同一候選必要 CI、合併及新合併 SHA 的營運複驗。此版 `ci.yml` 無獨立 `quick-checks` 工作，依 candidate lifecycle 在本機驗證後交審。完整 CI 結果以同一 SHA 實際工作紀錄為準。
+- `ux_v5_acceptance_report` 待同一合併 SHA 的 Windows 1440×900 繁中 S02.1、S02.2 原圖與 TAP。依[本檔 Windows 取證命令](#歷次退修與本輪驗收責任)保存來源、權限不足、未知查原筆、限制、恢復與排程畫面。VM 未啟動伺服器、瀏覽器或容器。既有 Edge S02.1 唯讀探測與 Linux 行為測試均無法涵蓋兩畫面正式驗收。

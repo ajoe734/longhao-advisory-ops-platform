@@ -9,11 +9,15 @@ import "./styles.css";
 
 const ANALYSIS: Purpose = "member_portfolio_analysis";
 const REPORTING: Purpose = "member_execution_reporting";
+const COMMERCIAL: Purpose = "internal_business_analysis";
 
 const STATE: Record<WorkspaceState, string> = {
   service_inactive: "親帶權益未生效或已停止",
   authorization_required: "待會員確認資料用途",
   source_required: "待主管關聯來源與 Agent",
+  mapping_pending: "映射待查（外部參照建立結果未知）",
+  reference_confirmed: "外部參照已確認，待關聯來源並啟用",
+  source_conflict: "來源矛盾，新建議已暫停",
   source_stale: "來源已到期，待更新",
   active: "專屬投組可使用",
 };
@@ -29,8 +33,32 @@ const ERROR_TEXT: Record<string, string> = {
   MEMBER_SOURCE_NOT_FOUND: "找不到屬於本會員的已驗證資料來源。",
   MEMBER_SOURCE_STALE_OR_UNVERIFIED: "來源、Profile 版本或資料時點需要重新確認。",
   MEMBER_SOURCE_OUT_OF_ORDER: "新來源早於已關聯的資料時點，請確認最新資料。",
+  MEMBER_SOURCE_CONFLICT_APPROVAL_REQUIRED: "來源矛盾尚未經核定解除，需提供核定理由並綁定較新可信快照。",
+  MEMBER_SOURCE_PRECEDES_REAUTHORIZATION: "撤回期間或重授權前取得之資料快照不可於重新授權後回溯使用。",
   MEMBER_REPORTING_NOT_AUTHORIZED: "目前沒有有效的回報授權。",
   MEMBER_EXECUTION_TIME_INVALID: "執行時間需在專屬決策發布後，且早於目前時間。",
+  MEMBER_AGENT_REF_CONFLICT: "此專屬外部參照已歸屬其他會員，不可共用。",
+  MEMBER_REFERENCE_REQUEST_PENDING: "原建立請求結果待查，請查原請求，勿重複建立。",
+  MEMBER_REFERENCE_ALREADY_EXISTS: "本契約已建立專屬外部參照。",
+  MEMBER_REFERENCE_OWNER_MISMATCH: "外部參照回執與本會員歸屬不符，已阻擋。",
+  MEMBER_REFERENCE_PROVIDER_UNAVAILABLE: "外部參照來源暫時無法連線，請稍後查詢原請求。",
+};
+
+function latestById<T extends { id: string }>(rows?: T[]): T[] {
+  const latest = new Map<string, T>();
+  for (const row of rows ?? []) {
+    latest.set(row.id, row);
+  }
+  return [...latest.values()];
+}
+
+const DELIVERY_STAGE_TEXT: Record<string, string> = {
+  queued: "排隊待送出",
+  accepted: "已接受（尚未送達）",
+  delivered: "已送達",
+  unknown: "交付結果未知（待查原交付）",
+  failed: "交付失敗（待查原交付）",
+  suppressed: "已停止發送",
 };
 
 type View<T> = { kind: "loading" } | { kind: "ready"; data: T } | { kind: "failed"; error: unknown };
@@ -417,6 +445,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
     {contract
       ? <WorkspaceDetail key={contract}
           api={api} fetcher={fetcher} contract={contract} session={session} state={state}
+          isMember={showWithdrawal}
           onBack={() => { setContract(null); refreshPage(); }} />
       : <>
         <CommandResults api={api} session={session} state={state} visibleRows={currentPage?.items} />
@@ -499,7 +528,24 @@ function WithdrawalPanel({ api, session, state }: SessionProps) {
           const pending = state.pendingBySlot[key];
           const busy = !!state.busyBySlot[key];
           const locked = row.version < requiredVersion(state, row.contract_id);
+          const action = slotKey(row.contract_id, "action");
           return <li key={row.contract_id}>
+            <details key={row.version}>
+              <summary>另案申請刪除歷史資料</summary>
+              <form className="lookup" onSubmit={event => {
+                event.preventDefault();
+                const reason = (event.currentTarget.elements.namedItem("reason") as HTMLInputElement).value.trim();
+                if (reason) void session.run(api, row.contract_id, {
+                  path: "/privacy-requests", version: row.version, key: idempotencyKey("member_privacy_deletion"),
+                  body: { kind: "delete", reason },
+                });
+              }}>
+                <label>申請原因（依保存規範另案核定）<input name="reason" maxLength={500} required /></label>
+                <button disabled={locked || busy || !!state.pendingBySlot[action] || !!state.busyBySlot[action]}>
+                  送出歷史資料刪除申請
+                </button>
+              </form>
+            </details>
             {withdrawalUnverified(state, row.contract_id, row.version) || locked
               ? <p>契約 {row.contract_id} · 授權現況待核對</p>
               : reportingUnverified(state, row.contract_id, row.version, row.scopes)
@@ -546,6 +592,14 @@ function WithdrawalPanel({ api, session, state }: SessionProps) {
 function operation(command: Mutation) {
   if (isWithdrawal(command)) return "撤回資料授權";
   if (command.path === "/authorization") return "確認授權用途";
+  if (command.path === "/privacy-requests") return "提出刪除歷史資料請求";
+  if (command.path === "/reference-requests") return "申請外部參照";
+  if (command.path.endsWith("/reconcile")) return "查原建立結果";
+  if (command.path === "/data-requests") return "請求資料更新";
+  if (command.path.endsWith("/supplement")) return "補件資料更新請求";
+  if (command.path.includes("/data-requests/") && command.path.endsWith("/resolve")) return "結案資料更新請求";
+  if (command.path.includes("/discrepancies/") && command.path.endsWith("/resolve")) return "核定資料差異";
+  if (command.path.endsWith("/discrepancies")) return "提出資料差異";
   return command.path === "/portfolio" ? "關聯來源" : "本人回報";
 }
 
@@ -620,8 +674,8 @@ function CommandResults({ api, session, state, contract, execute, visibleRows, c
   </section>;
 }
 
-function WorkspaceDetail({ api, fetcher, session, state, contract, onBack }: SessionProps & {
-  fetcher: typeof fetch; contract: string; onBack: () => void;
+function WorkspaceDetail({ api, fetcher, session, state, contract, isMember, onBack }: SessionProps & {
+  fetcher: typeof fetch; contract: string; isMember: boolean; onBack: () => void;
 }) {
   const read = useMemo(() => () => session.read(api, contract), [api, contract, session]);
   const [view, refresh] = useMemberResource(session, read);
@@ -664,6 +718,7 @@ function WorkspaceDetail({ api, fetcher, session, state, contract, onBack }: Ses
       data={view.data}
       api={api}
       fetcher={fetcher}
+      isMember={isMember}
       onExpired={() => session.expireLogin()}
       onWorkspaceChanged={refresh}
       sourceEditor={canBind ? { draft, edit: next => session.setSourceDraft(contract, next) } : undefined}
@@ -680,6 +735,8 @@ function WorkspaceDetail({ api, fetcher, session, state, contract, onBack }: Ses
 function SourceBindingForm({ data, draft, disabled, edit, submit }: SourceEditor & {
   data: Workspace; disabled: boolean; submit: (body: object) => void;
 }) {
+  const [resolutionReason, setResolutionReason] = useState("");
+  const hasActiveConflict = !!data.source_conflict && !data.source_conflict.resolved_at;
   if (draft && draft.version !== data.version) {
     return <StatePanel kind="changed" viewed={String(draft.version)} current={String(data.version)}
       differences={<dl className="member-fields">
@@ -693,39 +750,162 @@ function SourceBindingForm({ data, draft, disabled, edit, submit }: SourceEditor
   }
   const { version } = data;
   const { source, advisor } = draft ?? { source: "", advisor: data.portfolio?.advisor_id ?? "" };
-  const canSubmit = !disabled && !!source.trim() && !!advisor.trim();
+  const canSubmit = !disabled && !!source.trim() && !!advisor.trim() && (!hasActiveConflict || !!resolutionReason.trim());
   return <form className="lookup" onSubmit={event => {
     event.preventDefault();
-    if (canSubmit) submit({ source_snapshot_id: source.trim(), advisor_id: advisor.trim() });
+    if (canSubmit) submit({
+      source_snapshot_id: source.trim(),
+      advisor_id: advisor.trim(),
+      ...(hasActiveConflict && resolutionReason.trim() ? { conflict_resolution_reason: resolutionReason.trim() } : {}),
+    });
   }}>
     <label>已驗證來源快照 ID<input value={source} onChange={event => edit({ version, source: event.target.value, advisor })} required disabled={disabled} /></label>
     <label>指派顧問 ID<input value={advisor} onChange={event => edit({ version, source, advisor: event.target.value })} required disabled={disabled} /></label>
-    <button type="submit" disabled={!canSubmit}>儲存來源與 Agent 關聯</button>
+    {hasActiveConflict && <label>解除來源矛盾核定理由<input value={resolutionReason} onChange={event => setResolutionReason(event.target.value)} required disabled={disabled} /></label>}
+    <button type="submit" disabled={!canSubmit}>{hasActiveConflict ? "核定解除矛盾並關聯來源" : "儲存來源與 Agent 關聯"}</button>
   </form>;
 }
 
-function WorkspaceContent({ data, api, fetcher, onExpired, onWorkspaceChanged, sourceEditor, stale, reportingPending, disabled, submit }: {
-  api: MemberPortfolioApi; fetcher: typeof fetch; onExpired: () => void; onWorkspaceChanged: () => void;
+function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspaceChanged, sourceEditor, stale, reportingPending, disabled, submit }: {
+  api: MemberPortfolioApi; fetcher: typeof fetch; isMember: boolean; onExpired: () => void; onWorkspaceChanged: () => void;
   sourceEditor?: SourceEditor;
   data: Workspace; stale: boolean; reportingPending: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
   const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
+  const [commercial, setCommercial] = useState(data.authorization?.scopes.includes(COMMERCIAL) ?? false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [dataRequestReason, setDataRequestReason] = useState("");
+  const [privacyReason, setPrivacyReason] = useState("");
+  const [refAdvisorId, setRefAdvisorId] = useState(data.portfolio?.advisor_id ?? "");
   const evidence = useReportEvidence(fetcher, stale ? null : data, onExpired);
   const outcomes = useExecutionOutcome(api, stale ? null : data, onExpired);
   const canViewOutcome = !stale && !reportingPending && (data.authorization?.scopes.includes(REPORTING) ?? false);
+  const latestRefs = latestById(data.reference_requests);
+  const pendingRef = [...latestRefs].reverse().find(row => row.status === "pending_unknown" || row.status === "mismatch");
+  const confirmedRef = [...latestRefs].reverse().find(row => row.status === "confirmed");
+  const lastRef = latestRefs[latestRefs.length - 1];
+  const latestDataRequests = latestById(data.data_requests);
+  const latestDiscrepancies = latestById(data.discrepancies);
+  const canRequestRef = !stale && !pendingRef && !confirmedRef
+    && data.allowed_actions.includes("request_member_external_reference");
+  const canReconcileRef = !stale && !!pendingRef
+    && data.allowed_actions.includes("reconcile_member_external_reference");
+  const canRequestDataUpdate = !stale
+    && data.allowed_actions.includes("request_member_data_update");
+  const canReportDiscrepancy = !stale
+    && data.allowed_actions.includes("report_member_execution_discrepancy");
+  const canBind = !stale && data.allowed_actions.includes("bind_member_portfolio_source");
+  const canResolveDiscrepancy = !stale && data.allowed_actions.includes("resolve_member_execution_discrepancy");
+  const canUpdate = !stale && data.allowed_actions.includes(isMember ? "supplement_member_data_update" : "resolve_member_data_update");
   const updateAuthorization = (scopes: Purpose[]) => submit("/authorization", {
     scopes, policy_version: data.policy_version, policy_sha256: data.policy_sha256,
   });
+  const selectedScopes = (): Purpose[] => {
+    const next: Purpose[] = [ANALYSIS];
+    if (reporting) next.push(REPORTING);
+    if (commercial) next.push(COMMERCIAL);
+    return next;
+  };
+  const showEmptyService = data.status === "service_inactive" && !data.entitlement_id;
+  const drawerStatus = pendingRef?.status === "mismatch" ? "回執錯配待查" : data.status === "mapping_pending"
+    ? "建立結果未知"
+    : data.status === "reference_confirmed" || (!!confirmedRef && data.status !== "active")
+      ? "外部參照已確認，待關聯來源並確認啟用"
+      : data.status === "authorization_required"
+        ? "授權不足"
+        : data.status === "active"
+          ? "可啟用／運作中"
+          : data.status === "source_conflict" || data.status === "source_stale"
+            ? "撤回／限制待處理"
+            : lastRef?.status === "not_found"
+              ? "原請求查無建立結果，可重新申請參照"
+              : "尚未申請參照";
 
   return <>
     <p role="status">{stale ? "資料已過時，僅供比對" : STATE[data.status]}・工作區版本 {data.version}</p>
     {data.entitlement_valid_until && <p>親帶權益效期 <time>{data.entitlement_valid_until}</time></p>}
+    {!stale && data.allowed_actions.includes("resolve_member_remaining_review") && data.remaining_reviews?.map(review =>
+      <section className="panel member-workspace" key={review.review_id}>
+        <h3>剩餘服務評估</h3>
+        <p>{review.recorded_at}・{({
+          member_declined_initial_consent: "未同意授權", member_withdrew_consent: "撤回授權",
+          member_partially_withdrew_consent: "撤回部分用途", explicit_deletion_request: "申請刪除資料",
+          service_suspended: "暫停服務", service_terminated: "契約終止",
+        } as Record<string, string>)[review.reason] ?? "需核對服務範圍"}</p>
+        <p>剩餘用途：{review.remaining_scopes.map(scope => ({
+          member_portfolio_analysis: "投組分析", member_execution_reporting: "執行回報",
+          internal_business_analysis: "內部商業分析",
+        })[scope]).join("、") || "無"}</p>
+        <CaseResponse kind="review" disabled={disabled}
+          submit={body => submit("/remaining-review-resolutions", { ...body, review_id: review.review_id })} />
+      </section>)}
+    {showEmptyService && <div className="member-banner member-banner-warning" role="status">
+      沒有專屬服務：目前僅有既有模型訂閱或未生效，不可建立獨立 Agent。
+    </div>}
+    {data.fresh_source_notice && data.status === "authorization_required" && <div className="member-banner member-banner-warning" role="status">
+      <strong>資料新鮮但使用權限不足</strong>・來源類型 {data.fresh_source_notice.source_kind === "member_self_report" ? "會員自行提供" : "會員授權來源"}・資料時點 {data.fresh_source_notice.observed_at}・效期 {data.fresh_source_notice.valid_until}・尚不可使用（需本人授權）。
+    </div>}
+    {data.source_conflict && !data.source_conflict.resolved_at && <div className="member-banner member-banner-danger" role="alert">
+      <strong>來源矛盾，新建議已暫停</strong>・資料時點 {data.source_conflict.source_as_of}・衝突快照：{data.source_conflict.source_snapshot_ids.join("、")}。
+    </div>}
+    {pendingRef && <div className="member-banner member-banner-warning" role="status">
+      <strong>{pendingRef.status === "mismatch" ? "回執錯配待查" : "映射待查"}</strong>・原建立請求 {pendingRef.id} 結果未知；已鎖住重複建立，請查原建立結果。
+    </div>}
+    <div className="member-actions">
+      <button type="button" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
+        {drawerOpen ? "關閉啟用條件抽屜" : "檢視啟用條件"}
+      </button>
+      {canReconcileRef && pendingRef && <button type="button" disabled={disabled}
+        onClick={() => submit(`/reference-requests/${encodeURIComponent(pendingRef.id)}/reconcile`, {})}>
+        查原建立結果
+      </button>}
+      {!isMember && ["active", "source_stale", "source_conflict"].includes(data.status) && <button type="button" onClick={() => setDrawerOpen(true)}>
+        檢視／限制資料使用
+      </button>}
+    </div>
+    {drawerOpen && <aside className="member-drawer" aria-label="S09.2 專屬服務啟用與授權變更抽屜">
+      <div className="member-actions">
+        <h3>專屬服務啟用與授權變更抽屜</h3>
+        <button type="button" onClick={() => setDrawerOpen(false)}>關閉</button>
+      </div>
+      <dl className="member-fields">
+        <div><dt>啟用／變更狀態</dt><dd>{drawerStatus}</dd></div>
+        <div><dt>投資條件／Profile 版本</dt><dd>{data.portfolio?.investment_condition_ref ?? "待確認條件版本"}・Profile v{data.authorization?.profile_version ?? "未取得"}</dd></div>
+        <div><dt>專業負責人與資格</dt><dd>{data.portfolio?.advisor_id ?? lastRef?.advisor_id ?? "未指派"}{data.portfolio || confirmedRef ? "（已指派）" : "（待指派合格負責人）"}</dd></div>
+        <div><dt>使用權範圍</dt><dd>僅限分析建議與資料讀取；無券商密碼、無交易執行權限、與投資公司 pool 分欄。</dd></div>
+        <div><dt>資料更新門檻</dt><dd>政策 {data.policy_status === "approved" ? "已核定" : `待核定（${data.policy_status}）`}，未核定前不自造固定小時數。</dd></div>
+        {confirmedRef && <div><dt>已確認外部參照</dt><dd>{confirmedRef.agent_ref ?? confirmedRef.id}（請求 {confirmedRef.id}）</dd></div>}
+      </dl>
+      {canRequestRef && <form className="lookup" onSubmit={event => {
+        event.preventDefault();
+        if (refAdvisorId.trim()) submit("/reference-requests", { advisor_id: refAdvisorId.trim() });
+      }}>
+        <label>負責分析師 ID<input value={refAdvisorId} onChange={event => setRefAdvisorId(event.target.value)} required disabled={disabled} /></label>
+        <button type="submit" disabled={disabled || !refAdvisorId.trim()}>確認資料並申請參照</button>
+      </form>}
+      {canReconcileRef && pendingRef && <button type="button" disabled={disabled}
+        onClick={() => submit(`/reference-requests/${encodeURIComponent(pendingRef.id)}/reconcile`, {})}>
+        查原建立結果
+      </button>}
+      {!stale && data.status === "reference_confirmed" && canBind && <p role="status">外部參照已確認，請於「Agent 與資料來源」表單關聯已驗證來源並確認啟用。</p>}
+      {canRequestDataUpdate && <button type="button" disabled={disabled}
+        onClick={() => submit("/data-requests", {
+          reason: data.status === "source_conflict" ? "退回資料釐清：來源矛盾待確認" : "退回資料釐清：請更新或確認最新來源",
+          ...(data.portfolio?.source_snapshot_id ? { source_snapshot_id: data.portfolio.source_snapshot_id } : {}),
+        })}>
+        退回資料釐清
+      </button>}
+      {!isMember && ["source_conflict", "source_stale", "authorization_required"].includes(data.status) && <p role="status">
+        確認限制：新建議已立即限制；歷史法定證據維持保存，不可由營運一鍵刪除。
+      </p>}
+    </aside>}
     <section className="panel member-workspace">
       <h3>資料授權</h3>
       <p>{data.policy_text} 正式政策待核定（{data.policy_status}）。</p>
       <dl className="member-fields">
         <div><dt>{stale ? "歷史授權用途" : "授權用途"}</dt><dd>{data.authorization?.scopes.includes(ANALYSIS) ? "專屬投組分析" : "尚無有效用途授權"}
-          {reportingPending ? "、會員執行回報待核對" : data.authorization?.scopes.includes(REPORTING) ? "、會員執行回報" : ""}</dd></div>
+          {reportingPending ? "、會員執行回報待核對" : data.authorization?.scopes.includes(REPORTING) ? "、會員執行回報" : ""}
+          {data.authorization?.scopes.includes(COMMERCIAL) ? "、內部商業分析（獨立用途）" : ""}</dd></div>
         <div><dt>政策版次</dt><dd>{data.policy_version}</dd></div>
         {data.authorization && <>
           <div><dt>授權版本</dt><dd>{data.authorization.version}</dd></div>
@@ -736,20 +916,39 @@ function WorkspaceContent({ data, api, fetcher, onExpired, onWorkspaceChanged, s
       {data.allowed_actions.includes("set_member_portfolio_authorization") && <div className="member-workspace">
         <label><input type="checkbox" disabled={disabled} checked={!reportingPending && reporting} onChange={(event) => setReporting(event.target.checked)} />
           同時允許本人回報採納與執行狀態</label>
+        <label><input type="checkbox" disabled={disabled} checked={commercial} onChange={(event) => setCommercial(event.target.checked)} />
+          另行同意內部商業分析用途（未核定政策 TBD，可不勾選）</label>
         <div className="member-actions">
-          {data.entitlement_id && <button disabled={disabled} onClick={() => updateAuthorization(reporting ? [ANALYSIS, REPORTING] : [ANALYSIS])}>確認授權用途</button>}
+          {data.entitlement_id && <button disabled={disabled} onClick={() => updateAuthorization(selectedScopes())}>確認授權用途</button>}
+          {!data.authorization && <button disabled={disabled} onClick={() => updateAuthorization([])}>不提供資料授權</button>}
           {!!data.authorization?.scopes.length && <button disabled={disabled} onClick={() => updateAuthorization([])}>撤回資料授權</button>}
         </div>
+        <form className="lookup" onSubmit={event => {
+          event.preventDefault();
+          if (privacyReason.trim()) {
+            submit("/privacy-requests", { kind: "delete", reason: privacyReason.trim() });
+            setPrivacyReason("");
+          }
+        }}>
+          <label>提出刪除歷史資料權利請求原因（另案交權責單位依保存規範核定）<input value={privacyReason} disabled={disabled}
+            onChange={event => setPrivacyReason(event.target.value)} /></label>
+          <button type="submit" disabled={disabled || !privacyReason.trim()}>提出刪除資料請求</button>
+        </form>
       </div>}
       {data.authorization_history.length > 0 && <details>
         <summary>授權履歷</summary>
         <ul>{[...data.authorization_history].reverse().map((row) => <li key={row.id}>
-          版本 {row.version}・{row.recorded_at}・{!row.scopes.length ? "撤回" : row.scopes.includes(REPORTING) ? "分析與回報" : "分析"}
+          版本 {row.version}・{row.recorded_at}・{!row.scopes.length ? "撤回／不提供" : [
+            row.scopes.includes(ANALYSIS) ? "分析" : null,
+            row.scopes.includes(REPORTING) ? "回報" : null,
+            row.scopes.includes(COMMERCIAL) ? "商業分析" : null,
+          ].filter(Boolean).join("與")}
         </li>)}</ul>
       </details>}
     </section>
     <section className="panel member-workspace">
       <h3>Agent 與資料來源</h3>
+      {!stale && data.portfolio && <p>本會員使用專屬 Agent（非 pool）。</p>}
       {stale ? <p>請重新讀取以核對目前來源。</p> : data.portfolio ? <dl className="member-fields">
         <div><dt>Member Portfolio reference</dt><dd>{data.portfolio.member_portfolio_ref}</dd></div>
         <div><dt>Pantheon Agent reference</dt><dd>{data.portfolio.agent_ref}</dd></div>
@@ -768,16 +967,62 @@ function WorkspaceContent({ data, api, fetcher, onExpired, onWorkspaceChanged, s
       </details>}
       {sourceEditor && <SourceBindingForm {...sourceEditor} data={data} disabled={disabled}
         submit={body => submit("/portfolio", body)} />}
+      {canRequestDataUpdate && <form className="lookup" onSubmit={event => {
+        event.preventDefault();
+        if (dataRequestReason.trim()) {
+          submit("/data-requests", {
+            reason: dataRequestReason.trim(),
+            ...(data.portfolio?.source_snapshot_id ? { source_snapshot_id: data.portfolio.source_snapshot_id } : {}),
+          });
+          setDataRequestReason("");
+        }
+      }}>
+        <label>請求資料更新原因<input value={dataRequestReason} disabled={disabled}
+          onChange={event => setDataRequestReason(event.target.value)} required /></label>
+        <button type="submit" disabled={disabled || !dataRequestReason.trim()}>請求資料更新</button>
+      </form>}
+      {latestDataRequests.length > 0 && <details open>
+        <summary>資料更新請求紀錄</summary>
+        <ul>{[...latestDataRequests].reverse().map(req => <li key={req.id}>
+          {req.requested_at}・{req.reason}・{req.status}
+          {req.supplement_note && `・補件：${req.supplement_note}`}
+          {req.resolution_note && `・結案：${req.resolution_note}`}
+          {canUpdate && req.status !== "resolved" && <CaseResponse
+            kind={isMember ? "supplement" : "resolve"} disabled={disabled}
+            submit={body => submit(`/data-requests/${encodeURIComponent(req.id)}/${isMember ? "supplement" : "resolve"}`, body)} />}
+        </li>)}</ul>
+      </details>}
     </section>
     <section className="panel member-workspace">
       <h3>專屬決策與採納回報</h3>
       {stale && <p>請重新讀取以核對目前決策。</p>}
       {!stale && !data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
-      {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row} evidence={evidence}
-        outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged} canViewOutcome={canViewOutcome && !!row.publication_id}
+      {!stale && data.decision_history?.map(item => <p key={item.decision_id}>
+        歷史決策 {item.decision_id}・原報告版本 {item.report_version_id}・{item.restriction}
+      </p>)}
+      {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row}
+        api={api} customerId={data.customer_id} contractId={data.contract_id} isMember={isMember}
+        evidence={evidence} outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged}
+        canViewOutcome={canViewOutcome && !!row.publication_id}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
+        canFollowUp={!!row.publication_id && row.follow_up_allowed === true && data.allowed_actions.includes("open_member_follow_up")}
+        canReconcileDelivery={data.allowed_actions.includes("reconcile_delivery")}
+        canReportDiscrepancy={canReportDiscrepancy && !!row.publication_id}
         disabled={disabled}
-        submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)} />)}
+        submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)}
+        submitDiscrepancy={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/discrepancies`, body)} />)}
+      {latestDiscrepancies.length > 0 && <details open>
+        <summary>資料差異回報紀錄</summary>
+        <ul>{[...latestDiscrepancies].reverse().map(item => <li key={item.id}>
+          {item.reported_at}・決策 {item.decision_id}・{item.reason}・{item.status === "closed_administratively" ? "已行政結案" : item.status}
+          {item.resolution_note && `・處理：${item.resolution_note}`}
+          {item.corrected_evidence_version && `・更正版次 ${item.corrected_evidence_version}`}
+          {item.restriction && <p>{item.restriction}</p>}
+          {canResolveDiscrepancy && item.status === "open" && item.closure_mode !== "blocked" &&
+            <CaseResponse kind={item.closure_mode === "administrative" ? "administrative" : "discrepancy"} disabled={disabled}
+            submit={body => submit(`/discrepancies/${encodeURIComponent(item.id)}/resolve`, body)} />}
+        </li>)}</ul>
+      </details>}
       {!!data.adoption_reports.length && <details>
         <summary>回報歷史</summary>
         <ul>{[...data.adoption_reports].reverse().map((row) => <li key={row.id}>
@@ -792,21 +1037,163 @@ function WorkspaceContent({ data, api, fetcher, onExpired, onWorkspaceChanged, s
   </>;
 }
 
-function DecisionCard({ row, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, disabled, submit }: {
+function CaseResponse({ kind, disabled, submit }: {
+  kind: "supplement" | "resolve" | "discrepancy" | "administrative" | "review";
+  disabled: boolean;
+  submit: (body: object) => void;
+}) {
+  const [note, setNote] = useState("");
+  const [snapshot, setSnapshot] = useState("");
+  const [corrected, setCorrected] = useState(false);
+  const [version, setVersion] = useState("");
+  const supplement = kind === "supplement";
+  const discrepancy = kind === "discrepancy";
+  const valid = !disabled && !!note.trim() && (!corrected || (Number.isSafeInteger(+version) && +version >= 2));
+  return <form className="lookup" onSubmit={event => {
+    event.preventDefault();
+    if (!valid) return;
+    if (discrepancy || kind === "administrative") {
+      submit({
+        resolution: corrected ? "resolved_corrected" : "resolved_no_change",
+        resolution_note: note.trim(),
+        ...(corrected ? { corrected_evidence_version: +version } : {}),
+      });
+    } else {
+      submit({
+        [supplement ? "note" : "resolution_note"]: note.trim(),
+        ...(snapshot.trim() ? { [supplement ? "source_snapshot_id" : "resolved_source_snapshot_id"]: snapshot.trim() } : {}),
+      });
+    }
+  }}>
+    <label>{supplement ? "補件說明" : "核對及結案說明"}
+      <input required maxLength={500} disabled={disabled} value={note} onChange={event => setNote(event.target.value)} />
+    </label>
+    {discrepancy ? <>
+      <label>核對結果<select disabled={disabled} value={corrected ? "correct" : "keep"}
+        onChange={event => setCorrected(event.target.value === "correct")}>
+        <option value="keep">維持原版</option><option value="correct">確認更正版</option>
+      </select></label>
+      {corrected && <label>已核對的更正版次<input type="number" min={2} required disabled={disabled}
+        value={version} onChange={event => setVersion(event.target.value)} /></label>}
+    </> : kind === "review" || kind === "administrative" ? null : <label>來源快照 ID（選填）<input disabled={disabled} value={snapshot}
+      onChange={event => setSnapshot(event.target.value)} /></label>}
+    <button type="submit" disabled={!valid}>{kind === "review" ? "核定剩餘服務" : kind === "administrative" ? "行政結案（未核對成交）" : supplement ? "回報補件完成" : discrepancy ? "結案差異" : "結案更新請求"}</button>
+  </form>;
+}
+
+function DecisionCard({ row, api, customerId, contractId, isMember, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, canReportDiscrepancy, canFollowUp, canReconcileDelivery, disabled, submit, submitDiscrepancy }: {
+  api: MemberPortfolioApi;
+  customerId: string;
+  contractId: string;
+  isMember: boolean;
   evidence: ReturnType<typeof useReportEvidence>;
   outcomes: ReturnType<typeof useExecutionOutcome>;
   onWorkspaceChanged: () => void;
-  row: DecisionReference; canViewOutcome: boolean; canReport: boolean; disabled: boolean; submit: (body: object) => void;
+  row: DecisionReference; canViewOutcome: boolean; canReport: boolean; canReportDiscrepancy: boolean; disabled: boolean;
+  submit: (body: object) => void;
+  canFollowUp: boolean;
+  canReconcileDelivery: boolean;
+  submitDiscrepancy: (body: object) => void;
 }) {
   const [adoption, setAdoption] = useState<AdoptionStatus>("adopted");
   const [executedAt, setExecutedAt] = useState("");
+  const [discrepancyReason, setDiscrepancyReason] = useState("");
+  const [deliveryNotice, setDeliveryNotice] = useState("");
+  const [followUpSubject, setFollowUpSubject] = useState("");
+  const [followUpNotice, setFollowUpNotice] = useState("");
+  const deliveredUnread = !!row.delivered_at && !row.read_at;
+  const deliveryUnknown = row.delivery_state === "unknown" || row.delivery_state === "failed";
+
+  const handleReconcileDelivery = async () => {
+    if (!canReconcileDelivery || !row.delivery_id || !row.delivery_version || disabled) return;
+    setDeliveryNotice("正在查詢原交付狀態…");
+    try {
+      const result = await api.reconcileDelivery(row.delivery_id, row.delivery_version, idempotencyKey("reconcile_delivery"));
+      setDeliveryNotice(`已查詢原交付 ${result.id}，狀態：${DELIVERY_STAGE_TEXT[result.state] ?? result.state}`);
+    } catch (error) {
+      setDeliveryNotice(error instanceof MemberWorkspaceError && error.status === 403
+        ? "目前角色無權執行交付對帳，請洽交付作業員查詢原交付。"
+        : "查原交付暫時失敗，請稍後再試或由交付作業員處理。");
+    }
+  };
+
+  const handleOpenFollowUp = async () => {
+    if (!followUpSubject.trim()) return;
+    setFollowUpNotice("正在建立／續接服務後續案件…");
+    try {
+      const result = await api.openFollowUpCase({
+        customer_id: customerId,
+        contract_id: contractId,
+        publication_id: row.publication_id,
+        intake_channel: "phone",
+        category: "research_question",
+        subject: followUpSubject.trim(),
+        description: `決策 ${row.decision_id} 之專業問題後續追蹤`,
+        priority: "normal",
+      }, idempotencyKey("member_followup"));
+      setFollowUpNotice(`已${result.continued ? "續接既有案件" : "建立新案件"}：${result.id}`);
+      setFollowUpSubject("");
+    } catch (error) {
+      setFollowUpNotice(error instanceof MemberWorkspaceError && error.status === 403
+        ? "無權限建立此客戶之服務後續案件。"
+        : "建立服務後續案件失敗，請稍後再試。");
+    }
+  };
 
   return <article className="member-decision">
     <h4>決策 {row.decision_id}</h4>
     <p>決策時間 {row.decided_at}</p>
+    {row.delivery_state && <ul className="member-stage-list" aria-label="交付分階回執">
+      <li className="member-stage-chip">
+        狀態：{DELIVERY_STAGE_TEXT[row.delivery_state] ?? row.delivery_state}
+      </li>
+      <li className={`member-stage-chip${row.accepted_at ? " member-stage-chip-ok" : ""}`}>
+        已接受：{row.accepted_at ?? (deliveryUnknown ? "結果未知（待查原交付）" : "未提供")}
+      </li>
+      <li className={`member-stage-chip${row.delivered_at ? " member-stage-chip-ok" : ""}`}>
+        已送達：{row.delivered_at ?? (deliveryUnknown ? "交付結果未知（待查原交付）" : "未送達")}
+      </li>
+      <li className={`member-stage-chip${row.read_at ? " member-stage-chip-ok" : ""}`}>
+        {deliveredUnread ? "送達未讀（非失敗）" : `已讀：${row.read_at ?? (deliveryUnknown ? "未知" : "未讀")}`}
+      </li>
+    </ul>}
+    {deliveryUnknown && row.delivery_id && !isMember && <div className="member-actions">
+      {canReconcileDelivery && row.delivery_version
+        ? <button type="button" disabled={disabled} onClick={() => void handleReconcileDelivery()}>查原交付</button>
+        : <p>請洽交付作業員查詢原交付，請勿重送。</p>}
+    </div>}
+    {deliveryNotice && <p role="status">{deliveryNotice}</p>}
     <ReportEvidencePanel row={row} evidence={evidence} />
     <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
-    {canViewOutcome && <ExecutionOutcomesPanel row={row} outcome={outcomes} onWorkspaceChanged={onWorkspaceChanged} />}
+    {canViewOutcome && <ExecutionOutcomesPanel row={row} outcome={outcomes} onWorkspaceChanged={onWorkspaceChanged} showCommercial={!isMember} />}
+    {row.follow_up_allowed === false && <p>來源已更新，無法用這份舊報告建立或續接服務案。</p>}
+    {canFollowUp && <form className="lookup" onSubmit={(event) => {
+      event.preventDefault();
+      void handleOpenFollowUp();
+    }}>
+      <label>專業問題後續主旨<input value={followUpSubject} disabled={disabled}
+        onChange={event => setFollowUpSubject(event.target.value)} /></label>
+      <button type="submit" disabled={disabled || !followUpSubject.trim()}>建立／續接專業問題服務案</button>
+      {followUpNotice && <p role="status">{followUpNotice}</p>}
+    </form>}
+    {canReportDiscrepancy && <form className="lookup" onSubmit={(event) => {
+      event.preventDefault();
+      if (discrepancyReason.trim()) {
+        const selected = outcomes.selection;
+        const statement = selected?.row === row && selected.purpose === "service" && selected.view.kind === "ready"
+          ? selected.view.outcome : undefined;
+        submitDiscrepancy({
+          reason: discrepancyReason.trim(),
+          ...(statement?.evidence_ref && statement.version
+            ? { evidence_ref: statement.evidence_ref, evidence_version: statement.version } : {}),
+        });
+        setDiscrepancyReason("");
+      }
+    }}>
+      <label>資料差異說明<input value={discrepancyReason} disabled={disabled}
+        onChange={event => setDiscrepancyReason(event.target.value)} required /></label>
+      <button type="submit" disabled={disabled || !discrepancyReason.trim()}>提出資料差異</button>
+    </form>}
     {canReport && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();
       submit({

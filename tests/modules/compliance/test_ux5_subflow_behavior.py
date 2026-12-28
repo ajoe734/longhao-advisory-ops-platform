@@ -21,7 +21,8 @@ from modules.compliance.service import (
 )
 from modules.compliance.usage_review import CLOSE, ESCALATE, FILE, RECHECK, TAKEDOWN, VERIFY
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, draft, platform, problem, read, schemas, target, use, write,
+    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, draft, platform, policy_assessment, problem, read,
+    schemas, target, use, write,
 )
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_postgres_recovery import counts, lookup
@@ -363,12 +364,12 @@ TRANSITION = {"existing_contracts": "合成過渡：舊契約沿用原版至期�
 
 
 def policy(site, document, impact="合成影響：舊契約沿用原版至期滿，在途案件依送件時版本。", actor=REVIEWER, *,
-           transition=TRANSITION):
+           transition=TRANSITION, assessed=True):
     files = {name: asset(site.client, f"{document} {name} {uuid4()}", actor)["asset_id"]
              for name in ("document_asset_id", "training_asset_id", "filing_receipt_asset_id")}
     return {"service_scope": SCOPE, "document": document, "change_summary": f"合成修訂 {document}",
             "applicability": "合成新訂閱", "system_impact": impact, "filing_note": "合成送件紀錄", **files,
-            **({"transition": transition} if transition else {})}
+            **(policy_assessment() if assessed else {}), **({"transition": transition} if transition else {})}
 
 
 def propose(site, board, body, actor=REVIEWER):
@@ -814,10 +815,76 @@ IMPACTS = [{"area": area, "affected": area == "contract", "reference": "UC-18", 
            for area in ("policy", "contract", "disclosure", "permission", "rule", "training")]
 
 
+@pytest.mark.parametrize("returned_first", [False, True], ids=["new", "resubmitted"])
+def test_f2_omitting_the_entire_assessment_never_permits_approval(desk, schemas, returned_first):
+    owner = "contract-supervisor"
+    board = board_of(desk)
+    bare = policy(desk, "contract", actor=owner, transition=None, assessed=False)
+    impacts = [f"impact:{item['area']}" for item in IMPACTS]
+
+    def reject_approval(submitted, code):
+        row = versions(submitted)[-1]
+        decision = ruling(desk, row, "approve", "合成核定", SUPERVISOR, service_scope=SCOPE, document="contract")
+        refuse(desk, "/policies/decisions", decision, SUPERVISOR, submitted["version"], 409, code)
+        assert board_of(desk)["lines"] == submitted["lines"] and gates_closed(desk)
+
+    if returned_first:
+        first, _ = propose(desk, board, {**bare, "change_source": SOURCE, "applies": True}, owner)
+        assert [item["code"] for item in first["open_items"]] == impacts
+        reject_approval(first, "COMPLIANCE_POLICY_IMPACT_INCOMPLETE")
+        board = judged(desk, first, "contract", "return", "請補六類影響")[0]
+
+    submitted, key = propose(desk, board, bare, owner)
+    reject_approval(submitted, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
+    visible = checked(read(desk.client, "/policies", SUPERVISOR), 200, schemas, "CompliancePolicyBoard")
+    assert POLICY_DECIDE in visible["allowed_actions"] and ACTIVATE not in visible["allowed_actions"]
+    assert visible["open_items"] == submitted["open_items"] == [
+        {"service_scope": SCOPE, "document": "contract", "revision": len(versions(submitted)),
+         "code": code, "responsible_role": "contract_supervisor"} for code in ["change_source", *impacts]]
+    returned, return_key, body = judged(desk, submitted, "contract", "return", "請補來源與六類影響")
+    corrected, _ = propose(desk, returned, {**bare, "change_source": SOURCE, "applies": True, "impacts": IMPACTS}, owner)
+    final = judged(desk, corrected, "contract", "approve")[0]
+    *history, current = versions(final)
+    assert history == versions(returned) and all(row["state"] == "returned" and not row["effective_at"] for row in history)
+    assert current["state"] == "approved" and current["effective_at"] and not final["open_items"]
+    original(desk, PROPOSE, TENANT, board["version"] - 1, bare, owner, submitted, key)
+    original(desk, POLICY_DECIDE, TENANT, submitted["version"] - 1, body, SUPERVISOR, returned, return_key)
+
+
+@pytest.mark.parametrize("assessment,code", [
+    ({}, "COMPLIANCE_CHANGE_SOURCE_REQUIRED"),
+    ({"change_source": SOURCE, "impacts": IMPACTS[:-1]}, "COMPLIANCE_POLICY_IMPACT_INCOMPLETE"),
+])
+def test_f2_incomplete_legacy_pending_version_cannot_activate(desk, schemas, assessment, code):
+    body = {**policy(desk, "contract", assessed=False), **assessment}
+    submitted, key = propose(desk, board_of(desk), body)
+    # Model the prior release's pending state in the memory store. Keep the submitted
+    # fields and digest intact, with all prerequisite attachments available.
+    row = versions(desk.store._aggregates[TENANT, service.POLICY, TENANT].state)[0]
+    row["state"] = "pending_effective"
+    evidence = asset(desk.client, "合成舊版核定依據", SUPERVISOR)
+    row["decision"] = {"decision": "approve", "reason": "合成舊版核定", "at": row["created_at"],
+                       "actor_id": str(Issuer._principals[f"Bearer synthetic-{SUPERVISOR}"].actor_id),
+                       "evidence": {name: evidence[name] for name in ("asset_id", "label", "sha256")}}
+    board = checked(read(desk.client, "/policies", SUPERVISOR), 200, schemas, "CompliancePolicyBoard")
+    assert ACTIVATE not in board["allowed_actions"]
+    assert board["open_items"] == submitted["open_items"]
+    confirm = {"service_scope": SCOPE, "document": "contract", **target(row), "reason": "合成生效查核",
+               "evidence_asset_id": asset(desk.client, "合成生效查核依據", SUPERVISOR)["asset_id"]}
+    refuse(desk, "/policies/activations", confirm, SUPERVISOR, board["version"], 409, code)
+    assert board_of(desk)["lines"] == board["lines"]
+    replacement, _ = propose(desk, board, policy(desk, "contract"))
+    previous, current = versions(judged(desk, replacement, "contract", "approve")[0])
+    assert previous["state"] == "superseded" and previous["effective_at"] is None
+    assert current["state"] == "approved" and current["effective_at"]
+    original(desk, PROPOSE, TENANT, 0, body, REVIEWER, submitted, key)
+
+
 def test_a_change_that_does_not_apply_keeps_its_reason_and_the_version_in_force(desk):
     board = enacted(desk, ("contract",))
     [first] = versions(board)
-    body = {**policy(desk, "contract", transition=None), "applies": False}
+    body = {**policy(desk, "contract", transition=None, assessed=False), "applies": False,
+            "applicability": "合成決策只調整未提供的服務，現行契約不受影響。"}
     refuse(desk, "/policies/versions", body, REVIEWER, board["version"], 422, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
     board, _ = propose(desk, board, {**body, "change_source": SOURCE})
     assert board["open_items"] == []
@@ -829,7 +896,7 @@ def test_a_change_that_does_not_apply_keeps_its_reason_and_the_version_in_force(
 
 
 def test_structured_assessment_cannot_drop_its_source_to_skip_impacts(desk, monkeypatch):
-    body = policy(desk, "contract")
+    body = policy(desk, "contract", assessed=False)
     for extra in ({"impacts": IMPACTS[:1]}, {"applies": True}, {"effective_from": stamp(NOW)}):
         refuse(desk, "/policies/versions", {**body, **extra}, REVIEWER, 1, 422, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
 

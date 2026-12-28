@@ -95,7 +95,7 @@ export function matchesRevenue(view, rows, row, problems, lookup) {
     inputs: [["id", lookup]], title: row ? ["批次 " + row.id] : [], fields,
     digest: row ? [row.calculation_manifest_sha256] : [], alerts, hidden: 0,
     economics: alerts.length ? [] : ["三條服務鏈的收入與成本"],
-    deniedText: alerts.length ? "收款與對帳退款案件收入認列月結與匯出獎金調整經營分析與單位服務經濟" +
+    deniedText: alerts.length ? "收款與對帳退款案件收入認列月結與匯出支出與應付獎金調整經營分析與單位服務經濟" +
       "資料模式已接通的模組資料合成對帳情境分析起始日分析結束日（不含）基準起日基準迄日（不含）套用" +
       "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。查資料缺口目前身分無權查看此資料。重試" +
       "期間收入認列認列批次 ID查詢重新整理" + alerts.join("") : null,
@@ -215,7 +215,10 @@ async function revenue(page, trace, check, actors) {
       for (const item of rows) assert.match(item.id, /^[0-9a-f-]{36}$/);
     }
     if (row) {
-      assert.deepEqual(http[0].body, row);
+      // The detail repeats the list row and adds the service days behind it. receipt.py recomputes those.
+      const { entries, exceptions, superseded, ...summary } = http[0].body;
+      assert.deepEqual(summary, row);
+      assert.deepEqual([entries.length, exceptions, superseded], [row.entry_count, [], false]);
       assert.equal(http[0].etag, '"' + row.version + '"');
     }
     if (denied) problems.push(http[0].body);
