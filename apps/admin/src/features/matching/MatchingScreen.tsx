@@ -287,8 +287,9 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   const eligible = view && !view.stale && requestedRun === null && view.state === "eligible" && view.reason === "eligible_listings"
     ? view.candidates.filter(row => row.sale_status === "available" && supportsEligibility(view, row)) : [];
   const needsReview = !!view && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
+  const canReevaluate = view && (view.stale || view.evaluation_version === null || view.reason === "source_unavailable");
   const allowed = {
-    evaluate: editable,
+    evaluate: editable && canReevaluate,
     // The customer can dispute a No Match too. The clarification itself changes no conclusion.
     request_clarification: editable && (needsReview || view.state === "no_match") && !view.stale
       && view.evaluation_version !== null && !view.clarification_requested,
@@ -501,7 +502,11 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         onJudge={editable ? judgement => void command(judgement.action, undefined, judgement) : undefined}>
         {requestedRun === null && <>
           <button type="button" className="worklist-reload" disabled={!allowed.evaluate}
+            aria-describedby={editable && !canReevaluate ? "matching-evaluate-reason" : undefined}
             onClick={() => void command("evaluate")}>重新評估</button>
+          {editable && !canReevaluate && <small id="matching-evaluate-reason">
+            尚無新資料、新規則或核定重評事件，暫不需重新評估。
+          </small>}
           <button type="button" className="worklist-reload" disabled={!allowed.request_clarification}
             onClick={() => void command("request_clarification")}>請求釐清</button>
         </>}

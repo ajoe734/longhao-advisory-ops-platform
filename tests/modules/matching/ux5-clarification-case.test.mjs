@@ -288,3 +288,39 @@ test("sales reads the available services without a reason, and has no command", 
   assert.doesNotMatch(section().textContent, /合成模型丙/);
   assert.equal(ui.posts().length, 0);
 });
+
+test("an unchanged confirmed No Match explains the disabled action on both surfaces and sends nothing", async t => {
+  const confirmed = { ...record, progress: "no_match_confirmed", judgements: [{ ...saved, action: "confirm_no_match" }] };
+  const ui = await mount(t, ({ url }) => Response.json(url.endsWith("/clarification") ? confirmed : noMatch));
+  const check = root => {
+    const action = button(root, "重新評估");
+    assert.ok(action.disabled);
+    const reason = root.querySelector("#" + action.getAttribute("aria-describedby"));
+    assert.match(reason.textContent, /尚無新資料、新規則或核定重評事件/);
+    action.click();
+  };
+  check(ui.panel());
+  check(await ui.open());
+  assert.equal(ui.posts().length, 0);
+});
+
+for (const [trigger, change] of [
+  ["first evaluation", { evaluation_version: null, evaluated_at: null, reason: "evaluation_pending", candidates: [] }],
+  ["new inputs", { stale: true, reason: "evaluation_stale" }],
+  ["withdrawn evidence", { reason: "source_unavailable", stale: false, candidates: [] }],
+]) {
+  test(trigger + " enables a single evaluation until new facts arrive", async t => {
+    const ui = await mount(t, ({ url, method }) => method === "POST" ? receipt({ ...noMatch, version: 12 })
+      : Response.json(url.endsWith("/clarification") ? record : { ...view, ...change }));
+    const action = button(ui.panel(), "重新評估");
+    assert.equal(action.disabled, false);
+    action.click();
+    await until(() => ui.panel().textContent.includes("目前無可提供的合適組合"));
+    const again = button(ui.panel(), "重新評估");
+    assert.ok(again.disabled);
+    again.click();
+    assert.equal(ui.posts().length, 1);
+    assert.deepEqual(JSON.parse(ui.posts()[0].body), { action: "evaluate" });
+    assert.equal(ui.posts()[0].headers.get("If-Match"), '"11"');
+  });
+}
