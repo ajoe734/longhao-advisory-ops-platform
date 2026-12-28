@@ -28,6 +28,7 @@ from modules.pricing.postgres_repository import PostgresQuoteRepository
 from modules.pricing.quotes import VerifiedReceipt, VerifiedReview
 from test_ux5_quote_commands import (
     ACCEPT, ADAPTER, CHECKER, CREATE, OPS, QUOTE, REVIEW, REVISE, SALES, START, TENANT, Sources, command, denied,
+    check_accepted_terms_stay, check_unresolved_deliveries, uc04,
 )
 
 DB = Path(__file__).resolve().parents[3] / "database"
@@ -67,7 +68,7 @@ def authority(tenant=TENANT):
 
 def commands(pg, sources):
     return QuoteCommands(PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain), sources, clock=lambda: sources.now,
-                         application_progress=lambda snapshot: None)
+                         application_progress=uc04(sources))
 
 
 def test_missing_chain_or_database_fails_closed(monkeypatch):
@@ -227,6 +228,7 @@ def test_restart_history_replay_and_live_scope(pg, service, sources, approved):
     result = service.execute(ACCEPT, ADAPTER)
     accepted = service.get(SALES, QUOTE)
     assert service.accepted_for_application(OPS, QUOTE, expected_version=3).consent == sources.receipts["accept"]
+    check_accepted_terms_stay(service, sources)
     service.execute(REVISE, SALES)
     sources.receipts.clear()
     restarted = commands(pg, sources)
@@ -667,6 +669,10 @@ def test_committed_sends_are_found_again_until_confirmed_or_replaced(pg, sources
     process().execute(command("revise_quote", 6, terms_ref="terms-1"), SALES)
     process().deliver_pending(TENANT)
     assert pending(TENANT) == [] and provider.sent == [digest]
+
+
+def test_a_document_handed_over_is_only_looked_up_until_its_result_is_known(pg, sources, approved):
+    check_unresolved_deliveries(lambda: PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain), sources, approved)
 
 
 def test_a_refusal_binds_whoever_made_the_offer(pg, service, sources, approved):

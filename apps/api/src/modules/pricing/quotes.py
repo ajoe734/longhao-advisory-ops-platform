@@ -387,6 +387,8 @@ class Quote:
     changes: tuple[str, ...] = ()
     plan: PlanEvidence | None = None  # None only for rows stored before the plan was checked
     period_conflict: PeriodConflict | None = None  # None for parallel or rows stored before period check
+    # The assessed need and source these terms rest on. None rests on the recorded need and the approved plan alone.
+    assessment: str | None = None
 
     def __post_init__(self) -> None:
         q = self.snapshot
@@ -398,6 +400,8 @@ class Quote:
         if (type(self.delivery_requested) is not bool or type(self.changes) is not tuple
                 or any(name not in FixedTerms.__dataclass_fields__ for name in self.changes)):
             raise ValueError("invalid delivery or revision history")
+        if self.assessment is not None:
+            _labels(self.assessment)
         created, updated = q.created_at, self.updated_at
         if updated < created or type(self.receipts) is not tuple or type(self.plan) not in (PlanEvidence, type(None)):
             raise ValueError("invalid quote history")
@@ -458,11 +462,15 @@ class Quote:
     def consented(self) -> bool:
         return any(r.outcome == "accepted" for r in self.receipts)
 
+    def answerable(self, now: datetime) -> bool:
+        """The customer's answer to this version still counts. Withdrawal, refusal and expiry end that."""
+        return (self.withdrawal is None and all(r.outcome != "rejected" for r in self.receipts)
+                and _instant(now) < self.snapshot.terms.valid_until)
+
     def reply_unknown(self, now: datetime) -> bool:
         """An open lookup on a version the customer could still have accepted. Expiry closes it."""
         decision = self._decision()
-        return (decision is not None and decision.outcome == "unknown"
-                and _instant(now) < self.snapshot.terms.valid_until)
+        return decision is not None and decision.outcome == "unknown" and self.answerable(now)
 
     def _decision(self) -> VerifiedReceipt | None:
         # Do not count a read or delivery as consent. An unresolved lookup blocks

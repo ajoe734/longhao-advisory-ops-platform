@@ -200,7 +200,7 @@ def test_real_m02_progress_rejects_cross_customer_and_mismatched_digest(host, ca
 
     class _Wrapped:
         progress = staticmethod(wrong_customer_progress)
-        service_selections = applications.service_selections
+        records = applications.records
 
     bound = {
         (host.world.tenant_id, case.customer, case.opportunity, case.id, case.digest): draft["application_id"]
@@ -439,7 +439,9 @@ def test_http_zero_fee_accepts_legal_equivalents(host, case, amount):
     _set_quoted_amount(case, "0.00")
     ok(case.approved().receipt("accepted"))
     saved = case.stored()
-    case.originals.progress = _effective_progress(case, fixed_total={"amount": amount, "currency": "TWD"})
+    price = {"amount": amount, "currency": "TWD"}
+    case.originals.progress = _effective_progress(
+        case, fixed_total=price, service_selections=[{**application_service(QUOTE_TERMS), "quoted_price": price}])
     with untouched(host):
         result = _acceptance(case)
         assert result["accepted"] is True

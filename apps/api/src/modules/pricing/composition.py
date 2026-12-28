@@ -20,6 +20,7 @@ from .repository import QuoteRepository
 
 
 _COMPOSITION_LOCK = Lock()
+_APPLIED = ("customer_id", "package_version_id", "preceding_contract_id", "service_selections")
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,9 +64,11 @@ def compose_pricing(
     if application_progress is not None and not _synchronous(application_progress):
         raise PlatformError(503, "QUOTE_APPLICATION_UNAVAILABLE")
 
+    assessed = AssessmentService(assessment_authority, assessment_source, repository=quote_repository, clock=clock)
     services = PricingServices(
-        QuoteCommands(quote_repository, quote_authority, clock=clock, application_progress=application_progress, delivery=delivery),
-        AssessmentService(assessment_authority, assessment_source, repository=quote_repository, clock=clock),
+        QuoteCommands(quote_repository, quote_authority, clock=clock, application_progress=application_progress,
+                      delivery=delivery, assessments=assessed),
+        assessed,
     )
     quotes = create_quote_router(auth, services.quotes)
     assessments = create_assessment_router(auth, services.assessments)
@@ -99,19 +102,25 @@ def compose_pricing(
 def subscription_progress(resolve_application, applications):
     """Resolve only a server-bound UC-04 application, never a caller-supplied application ID.
 
-    applications.progress is the UC-04 progress. applications.service_selections is what the
-    customer applied for, which the progress does not say.
+    applications.progress is the UC-04 progress. applications.records is what M01 and M02 each hold for
+    it. One application only counts when both name the same owner, contract, package and service lines.
     """
     def load(snapshot):
         key = (snapshot.tenant_id, snapshot.customer_id, snapshot.opportunity_id, snapshot.quote_id, snapshot.digest)
         application_id = resolve_application(*key)
         if application_id is None:
             return None
+        applied, selected = applications.records(snapshot.tenant_id, application_id)
         reply = applications.progress(snapshot.tenant_id, application_id, customer=snapshot.customer_id)
-        selections = applications.service_selections(snapshot.tenant_id, application_id)
-        # Both reads and the binding must still name one application.
+        terms = {name: applied[name] for name in _APPLIED}
         if (not isinstance(reply, dict) or reply.get("application_id") != application_id
+                or terms != {name: selected[name] for name in _APPLIED}
+                or applied["customer_id"] != snapshot.customer_id
+                or any(reply[name] != applied[name] for name in ("application_version", "package_version_id",
+                                                                 "preceding_contract_id"))
+                # The progress, both records and the binding must still be about one version of one application.
+                or applications.records(snapshot.tenant_id, application_id) != (applied, selected)
                 or resolve_application(*key) != application_id):
             raise PlatformError(409, "QUOTE_APPLICATION_MISMATCH")
-        return {**reply, "service_selections": selections}
+        return {**reply, "service_selections": applied["service_selections"]}
     return load

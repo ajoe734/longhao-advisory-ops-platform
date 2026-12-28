@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal, utc_now
 
+from .assessment_service import AssessmentService
 from .plans import Plan, PlanBlocked, VerifiedAvailability, _AMOUNT
 from .quotes import (
     AcceptedQuote, FixedTerms, PlanEvidence, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt,
@@ -42,6 +43,13 @@ class QuoteScope:
                 type(ref) is not str or not ref or ref.strip() != ref for ref in self.cleared_refusals):
             raise ValueError("invalid refusal clearance")
         object.__setattr__(self, "preceding_service_end", _service_date(self.preceding_service_end))
+
+
+def same_case(snapshot: QuoteVersion, scope: QuoteScope, quote_id: UUID) -> bool:
+    """A stored version belongs to the case as M10 and M02 state it now."""
+    return ((snapshot.quote_id, snapshot.tenant_id, snapshot.opportunity_id, snapshot.customer_id,
+             snapshot.preceding_contract_id)
+            == (str(quote_id), scope.tenant_id, scope.opportunity_id, scope.customer_id, scope.preceding_contract_id))
 
 
 class QuoteAuthority(Protocol):
@@ -151,8 +159,10 @@ def _fixed_amount_matches(actual: object, expected: str) -> bool:
 
 class QuoteCommands:
     def __init__(self, repository: QuoteRepository, authority: QuoteAuthority,
-                 *, clock: Callable[[], datetime] = utc_now, application_progress=None, delivery=None):
+                 *, clock: Callable[[], datetime] = utc_now, application_progress=None, delivery=None,
+                 assessments: AssessmentService | None = None):
         self._progress = application_progress
+        self._assessments = assessments
         self._delivery = delivery
         self._repository = repository
         self._authority = authority
@@ -164,10 +174,7 @@ class QuoteCommands:
         if (type(binding) is not QuoteScope or binding.tenant_id != str(actor.tenant_id)
                 or binding.opportunity_id != opportunity_id):
             raise PlatformError(404, "QUOTE_NOT_FOUND")
-        if snapshot and (snapshot.quote_id != str(quote_id) or snapshot.tenant_id != binding.tenant_id
-                         or snapshot.opportunity_id != binding.opportunity_id
-                         or snapshot.customer_id != binding.customer_id
-                         or snapshot.preceding_contract_id != binding.preceding_contract_id):
+        if snapshot and not same_case(snapshot, binding, quote_id):
             raise PlatformError(404, "QUOTE_NOT_FOUND")
         own_only = operation in ("create_quote", "revise_quote") or (
             operation == "read_quote" and "sales_supervisor" not in actor.roles
@@ -204,12 +211,15 @@ class QuoteCommands:
             if cmd.name == "revise_quote":
                 maker = principal.actor_id
             try:
-                if cmd.name == "revise_quote" and (hold := self.change_hold(current, "revise_quote")):
+                if cmd.name == "revise_quote" and (
+                        hold := self.change_hold(current, "revise_quote", tx.journal)):
                     raise PlatformError(409, "QUOTE_CHANGE_BLOCKED", hold)
-                quote, status = self._apply(cmd, principal, scope, current)
+                quote, status = self._apply(cmd, principal, scope, current, tx.journal)
                 if cmd.name in ("create_quote", "revise_quote", "send_quote") or (
                         cmd.name == "decide_quote" and status in ("awaiting_customer", "scheduled")):
                     self._check_refusals(tx, scope, quote.snapshot.terms)
+                    if cmd.name in ("decide_quote", "send_quote"):
+                        self._check_need(scope, quote)
             except PlanBlocked as exc:
                 raise PlatformError(409, "QUOTE_PLAN_BLOCKED", str(exc)) from exc
             except ValueError as exc:
@@ -231,10 +241,45 @@ class QuoteCommands:
         if tx.refusals(scope.customer_id, terms.service_code) - scope.cleared_refusals:
             raise PlanBlocked("contact_restricted")
 
-    def change_hold(self, quote: Quote, operation: str) -> str | None:
+    def _relies_on(self, actor: Principal, scope: QuoteScope) -> str | None:
+        """The assessed need and source new terms rest on. No amount is taken from an assessment."""
+        if self._assessments is None:
+            return None
+        with self._assessment_source():
+            state, basis = self._assessments.reliance(actor, UUID(scope.opportunity_id))
+        if state == "changed":
+            raise PlanBlocked("need_changed")
+        return basis
+
+    def _check_need(self, scope: QuoteScope, quote: Quote) -> None:
+        """A version drafted for an earlier need is never sold. A new version has to rest on the current one."""
+        if quote.assessment is None or self._assessments is None:
+            return
+        # Reviewers and operators cannot read assessments. Read as the case, not as one of them.
+        owner = Principal(scope.owner_actor_id, UUID(scope.tenant_id), "pricing-host", frozenset({"sales"}),
+                          actor_type="service")
+        with self._assessment_source():
+            holds = self._assessments.holds(owner, UUID(scope.opportunity_id), quote.assessment)
+        if not holds:
+            raise PlanBlocked("need_changed")
+
+    @staticmethod
+    @contextmanager
+    def _assessment_source() -> Iterator[None]:
+        try:
+            yield
+        except PlatformError as exc:
+            if exc.status == 412:  # The source moved while it was being read.
+                raise PlanBlocked("need_changed") from exc
+            raise PlatformError(503, "QUOTE_AUTHORITY_UNAVAILABLE", "source_unavailable", retryable=True) from exc
+
+    def change_hold(self, quote: Quote, operation: str, journal) -> str | None:
         """Why this version cannot be revised or withdrawn yet. UC-04 still rechecks when it takes the consent."""
-        if quote.reply_unknown(self._clock()):
+        now = self._clock()
+        if quote.reply_unknown(now):
             return "reply_unknown"
+        if quote.answerable(now) and self.delivery_state(quote, journal) == "unconfirmed":
+            return "delivery_unknown"
         if not quote.consented:
             return None
         impact = self.application(quote.snapshot).get("contract_impact", "verify_before_action")
@@ -242,8 +287,12 @@ class QuoteCommands:
             return "contract_exists"
         if impact == "verify_before_action":
             return "application_unknown"
-        # Withdrawing the offer leaves the original application to UC-04. New terms would orphan it.
-        return "application_open" if impact == "application_review" and operation == "revise_quote" else None
+        if operation != "revise_quote":
+            return None  # Withdrawing the offer leaves the original application to UC-04.
+        if impact == "application_review":
+            return "application_open"  # New terms would orphan it.
+        # An accepted version goes back to its own case. Only withdrawal, expiry or a closed application ends it.
+        return "accepted_open" if impact == "no_application" and quote.answerable(now) else None
 
     def sale_block(self, quote: Quote, scope: QuoteScope) -> str | None:
         """Why this version cannot be sold now, or None. It never changes what the customer answered."""
@@ -251,6 +300,8 @@ class QuoteCommands:
         try:
             plan = self._authority.plan(scope, terms)
             self._gate(scope, terms, self._clock(), plan)
+            if not quote.delivery_requested and not quote.receipts:
+                self._check_need(scope, quote)
         except PlanBlocked as exc:
             return exc.code
         except PlatformError as exc:
@@ -289,8 +340,28 @@ class QuoteCommands:
                     return True
         return self._repository.write(actor, cmd.aggregate_id, preserve)
 
+    @staticmethod
+    def clarifications(tx: QuoteReader, quote: Quote) -> list[dict]:
+        """Consents that answered another or an ended version, each with the document the customer saw.
+
+        They stay outside the live consent and never advance the quote.
+        """
+        rows = []
+        for item in tx.journal.entries("clarification"):
+            if item["head"] > quote.version:
+                continue
+            answered, head = tx.load(item["version"])[0].snapshot, tx.load(item["head"])[0]
+            rows.append({
+                "version": item["version"], "evidence_id": item["receipt"]["evidence_id"],
+                "at": datetime.fromisoformat(item["receipt"]["occurred_at"]).isoformat(),
+                "reason": "superseded" if answered.number != head.snapshot.number
+                else "withdrawn" if head.withdrawal else "expired",
+                "document": answered.document(),
+            })
+        return rows
+
     def delivery_request(self, actor, quote_id, version, *, recover=False):
-        """Consume a committed outbox request. Recovery is lookup-only, even on timeout."""
+        """Consume a committed outbox request. A reserved one is only looked up, whatever happened to it since."""
         _authorize(actor, "send_quote")
         if not isinstance(quote_id, UUID) or type(version) is not int:
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
@@ -301,14 +372,14 @@ class QuoteCommands:
                 raise PlatformError(404, "QUOTE_NOT_FOUND")
             quote = row[0]
             scope = self._scope(actor, "send_quote", quote_id, quote.snapshot.opportunity_id, quote.snapshot)
-            if recover and self._delivery is not None:
+            key = quote.snapshot.digest
+            if self._delivery is not None:
                 for item in tx.journal.entries("delivery"):
-                    if item["version"] == version:
+                    if item["version"] == version or (quote.version == version and item["digest"] == key):
                         return item["digest"], None, None
             if not quote.delivery_requested or quote.version != version or self._delivery is None:
                 raise PlatformError(409, "QUOTE_DELIVERY_UNAVAILABLE")
-            key = quote.snapshot.digest
-            if recover or any(item["digest"] == key for item in tx.journal.entries("delivery")):
+            if recover:
                 return key, None, None
             terms = quote.snapshot.terms
             plan = self._authority.plan(scope, terms)
@@ -316,7 +387,11 @@ class QuoteCommands:
             try:
                 self._gate(scope, terms, now, plan)
                 self._check_refusals(tx, scope, terms)
-                document = quote.customer_preview(now=now, policy=policy)
+                self._check_need(scope, quote)
+                # An unknown reply does not prove a hand-over. The missing reservation proves there was none.
+                if quote.status(now=now, policy=policy) not in ("awaiting_customer", "unknown"):
+                    raise ValueError("quote is not available for delivery")
+                document = quote.snapshot.document()
             except ValueError as exc:
                 raise PlatformError(409, "QUOTE_DELIVERY_UNAVAILABLE") from exc
             tx.journal.append("delivery", "send:" + key, None, {"digest": key, "version": version},
@@ -340,8 +415,9 @@ class QuoteCommands:
     def deliver_pending(self, tenant_id: UUID) -> None:
         """Hand every committed send to the provider. Any process may call this again after a restart.
 
-        The committed command is the authority to send, so its sender is only recorded here. Case,
-        contract, policy, capacity and contact rules are all read again before the first hand-over.
+        The committed command is the authority to send, so its sender is only recorded here. Case, contract,
+        need, policy, capacity and contact rules are all read again before the first hand-over. A document
+        that was handed over is looked up by its own digest until the provider confirms it.
         """
         for quote_id, version, sender in self._repository.pending_sends(tenant_id):
             actor = Principal(sender, tenant_id, "pricing-delivery", frozenset({"contract_operator"}))
@@ -375,10 +451,17 @@ class QuoteCommands:
             # must still match the charge the customer accepted for each interval.
             terms = snapshot.terms
             total, services = result["fixed_total"], result["service_selections"]
+            # A quote is one service at one price. Another line, quantity or unit price is another deal,
+            # even when the total happens to agree.
+            if type(services) not in (list, tuple) or len(services) != 1:
+                return unavailable
+            [line] = services
+            price = line["quoted_price"]
             if (not isinstance(total, Mapping) or not _is_uuid(result["application_id"])
-                    or type(services) not in (list, tuple)
-                    or {tuple(row[name] for name in _SERVICE_TERMS) for row in services}
-                    != {tuple(getattr(terms, name) for name in _SERVICE_TERMS)}
+                    or any(line[name] != getattr(terms, name) for name in _SERVICE_TERMS)
+                    or type(line["quantity"]) is not int or line["quantity"] != 1
+                    or price["currency"] != terms.currency
+                    or not _fixed_amount_matches(price["amount"], terms.amount)
                     or type(result["preceding_contract_id"]) is not str
                     or result["preceding_contract_id"] != snapshot.preceding_contract_id
                     or type(result["package_version_id"]) is not str
@@ -495,11 +578,13 @@ class QuoteCommands:
         return PlanEvidence(plan_digest=offer.release.snapshot.digest, plan_version=offer.plan_version,
                             reading_id=offer.availability.evidence_id)
 
-    def _apply(self, cmd: Command, actor: Principal, scope: QuoteScope, current: Quote | None) -> tuple[Quote, str]:
+    def _apply(self, cmd: Command, actor: Principal, scope: QuoteScope, current: Quote | None,
+               journal) -> tuple[Quote, str]:
         if current is None or cmd.name == "revise_quote":
             terms = self._authority.fixed_terms(scope, cmd.payload["terms_ref"])
             if type(terms) is not FixedTerms:
                 raise PlatformError(422, "QUOTE_TERMS_UNAVAILABLE")
+            basis = self._relies_on(actor, scope)
             plan = self._authority.plan(scope, terms)
             policy, now = self._policy_and_time(scope, terms)
             if current is None:
@@ -512,7 +597,7 @@ class QuoteCommands:
             else:
                 quote = current.revise(terms=terms, policy=policy, now=now, expected_version=cmd.expected_version)
             quote = replace(
-                quote, plan=self._gate(scope, terms, now, plan),
+                quote, plan=self._gate(scope, terms, now, plan), assessment=basis,
                 period_conflict=assess_period_conflict(terms, scope.preceding_service_end),
             )
         elif cmd.name == "send_quote":
@@ -534,7 +619,7 @@ class QuoteCommands:
                     or review.evidence_id != ref):
                 raise PlatformError(403, "QUOTE_REVIEW_UNVERIFIED")
             if review.action == "withdraw" and review != current.withdrawal and (
-                    hold := self.change_hold(current, "withdraw_quote")):
+                    hold := self.change_hold(current, "withdraw_quote", journal)):
                 raise PlatformError(409, "QUOTE_CHANGE_BLOCKED", hold)
             terms = current.snapshot.terms
             approving = review.action == "approve"
@@ -588,6 +673,7 @@ class QuoteCommands:
                 document = quote.customer_preview(now=now, policy=policy)
                 self._gate(scope, terms, now, plan)
                 self._check_refusals(tx, scope, terms)
+                self._check_need(scope, quote)
                 return document
             except PlanBlocked as exc:
                 raise PlatformError(409, "QUOTE_PREVIEW_UNAVAILABLE", str(exc)) from exc
@@ -616,20 +702,26 @@ class QuoteCommands:
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION") from exc
 
     def acceptance(self, principal: Principal, quote_id: UUID, *, expected_version: int) -> dict:
-        """What an operator needs to continue: the answer, then what still stops it. They are never merged."""
-        blocked = None
-        try:
-            consent = self.accepted_for_application(principal, quote_id, expected_version=expected_version)
-        except PlatformError as exc:
-            if exc.code != "QUOTE_PLAN_BLOCKED":
-                raise
-            consent, blocked = None, exc.detail
-        with self._read(principal, quote_id, "check_accepted_quote") as (quote, scope, _tx, _maker):
+        """What an operator needs to continue: the answer, then what still stops it. They are never merged.
+
+        The slow lookups come first. One reading of policy and clock after them decides the whole reply,
+        so a consent that has just lapsed is never handed over.
+        """
+        with self._read(principal, quote_id, "check_accepted_quote") as (quote, scope, tx, _maker):
             if quote.version != expected_version:
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION")
-            policy, now = self._policy_and_time(scope, quote.snapshot.terms)
-            body = {"accepted": consent is not None or blocked is not None,
-                    "status": quote.status(now=now, policy=policy)}
-        if blocked:
-            body["blocked"] = blocked
-        return {**body, **self.application(quote.snapshot)} if body["accepted"] else body
+            terms = quote.snapshot.terms
+            application = self.application(quote.snapshot) if quote.consented else {}
+            plan = self._authority.plan(scope, terms) if quote.consented else None
+            policy, now = self._policy_and_time(scope, terms)
+            try:
+                status = quote.status(now=now, policy=policy)
+                if status != "accepted":
+                    return {"accepted": False, "status": status}
+                self._gate(scope, terms, now, plan)
+                self._check_refusals(tx, scope, terms)
+            except PlanBlocked as exc:
+                return {"accepted": True, "status": status, "blocked": str(exc), **application}
+            except ValueError as exc:
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION") from exc
+        return {"accepted": True, "status": status, **application}

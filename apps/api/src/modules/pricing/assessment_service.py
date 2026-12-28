@@ -4,7 +4,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 from datetime import UTC, datetime
-from typing import Protocol
+from hashlib import sha256
+from typing import Literal, Protocol
 from uuid import UUID
 
 from longhao_platform.types import PlatformError, Principal, utc_now
@@ -62,9 +63,15 @@ class AssessmentSnapshot:
     policy_version: str
 
 
+Reliance = Literal["none", "current", "changed", "need_only"]
+
+
 class AssessmentAuthority(Protocol):
     def current(self, actor: Principal, case_id: UUID) -> AssessmentGrant | None:
-        """Recheck session, assignment, case, customer and commercial purpose. None hides the case."""
+        """Recheck session, assignment, case, customer and commercial purpose. None hides the case.
+
+        Before a quote is approved or sent the case is also read as its owner, with actor_type "service".
+        """
         ...
 
 
@@ -178,13 +185,41 @@ class AssessmentService:
     def _same_source(record: dict, grant: AssessmentGrant) -> bool:
         return record["ref"] == json.loads(json.dumps(asdict(grant.ref), default=str))
 
-    def stale(self, grant: AssessmentGrant) -> bool:
-        """The last saved assessment was made for an earlier need or source."""
+    @staticmethod
+    def _basis(grant: AssessmentGrant) -> str:
+        return sha256(json.dumps(asdict(grant.ref), sort_keys=True, default=str).encode()).hexdigest()
+
+    def reliance(self, actor: Principal, case_id: UUID) -> tuple[Reliance, str | None]:
+        """What a new quote for this case may rest on, with the identity of the assessed need and source.
+
+        "changed" means the saved assessment has to be made again first. "need_only" means that is
+        impossible with today's source or purpose, so only the recorded need and the approved plan count.
+        """
         if self._repository is None:
-            return False
-        with self._repository.read(grant.principal, grant.ref.case_id) as tx:
+            return "none", None
+        with self._repository.read(actor, case_id) as tx:
             records = tx.journal.entries("assessment")
-        return bool(records) and not self._same_source(records[-1], grant)
+        if not records:
+            return "none", None
+        try:
+            grant = self._current(actor, case_id)
+            if self._same_source(records[-1], grant):
+                return "current", self._basis(grant)
+            usable = self.read(actor, case_id, expected_revision=grant.revision).result is not None
+        except PlatformError as exc:
+            if exc.status not in (403, 404):
+                raise
+            usable = False
+        return ("changed" if usable else "need_only"), None
+
+    def holds(self, actor: Principal, case_id: UUID, basis: str) -> bool:
+        """The need and source an earlier version rested on are still the current ones."""
+        try:
+            return self._basis(self._current(actor, case_id)) == basis
+        except PlatformError as exc:
+            if exc.status not in (403, 404):
+                raise
+            return False
 
     def save(self, actor, case_id, revision, key, version, choice, authenticate, correlation):
         if not isinstance(key, str) or not IDEMPOTENCY_PATTERN.fullmatch(key):

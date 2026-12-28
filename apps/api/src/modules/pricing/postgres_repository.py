@@ -97,21 +97,36 @@ class PostgresQuoteRepository:
         try:
             with self._transaction(reader, tenant_id, write=False) as tx:
                 # The receipt of the committed command is the only M02 record that names its sender.
-                return tx.db.execute("""
+                waiting = tx.db.execute("""
                     SELECT q.id, q.version, r.actor_id
                     FROM contract.quote q
                     JOIN contract.quote_history h
                       ON (h.tenant_id,h.quote_id,h.aggregate_version) = (q.tenant_id,q.id,q.version)
+                    JOIN contract.quote_history s
+                      ON (s.tenant_id,s.quote_id,s.digest) = (q.tenant_id,q.id,h.digest) AND s.operation='send_quote'
                     JOIN core.idempotency_record r
-                      ON r.tenant_id=q.tenant_id AND r.operation=h.operation AND r.completed_at IS NOT NULL
+                      ON r.tenant_id=q.tenant_id AND r.operation=s.operation AND r.completed_at IS NOT NULL
                      AND r.redacted_response->>'aggregate_id'=q.id::text
-                     AND r.redacted_response->>'version'=q.version::text
-                    WHERE q.tenant_id=%s AND h.operation='send_quote' AND NOT EXISTS (
+                     AND r.redacted_response->>'version'=s.aggregate_version::text
+                    WHERE q.tenant_id=%s AND h.state->>'withdrawal' IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(h.state->'receipts') o
+                        WHERE o->>'outcome'<>'unknown') AND NOT EXISTS (
                         SELECT 1 FROM contract.pricing_journal j
                         WHERE j.tenant_id=q.tenant_id AND j.resource_id=q.id AND j.kind='delivery'
-                          AND j.document::jsonb->>'digest'=h.digest AND j.document::jsonb ? 'outcome')
-                    ORDER BY h.occurred_at, q.id
+                          AND j.document::jsonb->>'digest'=h.digest)
+                    ORDER BY s.occurred_at, q.id
                 """, (tenant_id,)).fetchall()
+                handed_over = tx.db.execute("""
+                    SELECT j.resource_id, (j.document::jsonb->>'version')::integer, j.actor_id
+                    FROM contract.pricing_journal j
+                    WHERE j.tenant_id=%s AND j.kind='delivery' AND NOT j.document::jsonb ? 'outcome' AND NOT EXISTS (
+                        SELECT 1 FROM contract.pricing_journal d
+                        WHERE (d.tenant_id,d.resource_id,d.kind) = (j.tenant_id,j.resource_id,j.kind)
+                          AND d.document::jsonb->>'digest'=j.document::jsonb->>'digest'
+                          AND d.document::jsonb ? 'outcome')
+                    ORDER BY j.recorded_at, j.resource_id
+                """, (tenant_id,)).fetchall()
+                return [*waiting, *handed_over]
         except psycopg.Error:
             raise _unavailable() from None
 

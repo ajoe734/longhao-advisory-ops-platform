@@ -8,6 +8,7 @@ synthetic fallback and nothing taken from the browser.
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import logging
@@ -28,7 +29,7 @@ from modules.crm.domain import (
 
 from .assessment_http import create_assessment_router
 from .assessment_service import AssessmentAuthority, AssessmentGrant, AssessmentSource
-from .commands import QuoteScope
+from .commands import QuoteScope, same_case
 from .composition import PricingServices, compose_pricing, subscription_progress
 from .http import create_quote_router
 from .plan_repository import PLAN_OPERATIONS, PlanRepository, _DECISIONS
@@ -121,7 +122,12 @@ class ApplicationReader(Protocol):
 
     def progress(self, tenant_id: str, application_id: str, *, customer: str) -> dict: ...
 
-    def service_selections(self, tenant_id: str, application_id: str) -> list[dict]: ...
+    def records(self, tenant_id: str, application_id: str) -> tuple[dict, dict]:
+        """The application in M01, with its application_version, and the selection M02 priced.
+
+        Both hold customer_id, package_version_id, preceding_contract_id and the complete service_selections.
+        """
+        ...
 
 
 class PlanOriginals(Protocol):
@@ -258,9 +264,23 @@ class WorldApplications:
     def progress(self, tenant_id, application_id, *, customer):
         return self._world.service("M02", "subscriptions").progress(tenant_id, application_id, customer=customer)
 
-    def service_selections(self, tenant_id, application_id):
-        return self._world.modules["M01"].repository.read(
-            lambda state: state.applications[tenant_id, application_id].service_selections)
+    def records(self, tenant_id, application_id):
+        def terms(row, lines):
+            return {**{name: getattr(row, name) for name in ("customer_id", "package_version_id",
+                                                             "preceding_contract_id")},
+                    "service_selections": deepcopy(list(lines))}
+
+        def applied(state):
+            row = state.applications[tenant_id, application_id]
+            return {**terms(row, row.service_selections), "application_version": row.version}
+
+        selected = self._world.service("M02", "subscriptions").records[tenant_id, application_id]
+        return self._world.modules["M01"].repository.read(applied), terms(selected, selected.selections)
+
+
+def _find(cases: CaseReader, tenant_id: str, opportunity_id: str) -> PricingCase | None:
+    case = cases.find(tenant_id, opportunity_id)
+    return case if case and (case.tenant_id, case.opportunity_id) == (tenant_id, opportunity_id) else None
 
 
 class _QuoteAuthority:
@@ -268,8 +288,7 @@ class _QuoteAuthority:
         self._cases, self._sources, self._originals = cases, sources, sources.quotes
 
     def find(self, tenant_id: str, opportunity_id: str) -> PricingCase | None:
-        case = self._cases.find(tenant_id, opportunity_id)
-        return case if case and (case.tenant_id, case.opportunity_id) == (tenant_id, opportunity_id) else None
+        return _find(self._cases, tenant_id, opportunity_id)
 
     def scope(self, principal, operation, quote_id, opportunity_id):
         case = self.find(str(principal.tenant_id), opportunity_id)
@@ -363,7 +382,7 @@ class _AssessmentAuthority:
     def current(self, actor, case_id):
         if self._inner is None:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
-        case = self._cases.find(str(actor.tenant_id), str(case_id))
+        case = _find(self._cases, str(actor.tenant_id), str(case_id))
         grant = self._inner.current(actor, case_id)
         if (case is None or type(grant) is not AssessmentGrant or grant.owner_actor_id != case.owner_actor_id
                 or str(grant.ref.customer_id) != case.customer_id):
@@ -397,33 +416,39 @@ class PricingHost:
         commands = self.services.quotes
         with self._sources.quote_repository.read(actor, quote_id) as tx:
             quote, maker = tx.load() or (None, case.owner_actor_id)
+            if quote and not same_case(quote.snapshot, scope, quote_id):
+                # The commands refuse this quote too. Show no document, application or step of the other case.
+                return {"blocked": "quote_binding_mismatch"}
             refused = tx.refusals(case.customer_id, case.service_code) - scope.cleared_refusals
             delivery = commands.delivery_state(quote, tx.journal) if quote else None
+            clarifications = commands.clarifications(tx, quote) if quote else []
+            holds = {name: commands.change_hold(quote, name, tx.journal) for name in ("revise_quote", "withdraw_quote")
+                     } if quote and actor.roles & {"sales", "sales_supervisor"} else {}
         status = None
         if quote:
             q = quote.snapshot
+            # Read the slow source first, so the status below is never older than what is linked.
+            application = commands.application(q) if quote.consented else {}
             policy, now = self._authority.current_policy(scope, q.terms), self._sources.clock()
             status = quote.status(now=now, policy=policy)
             view |= {"current": {"quote_id": str(quote_id), "version": quote.version, "etag": f'"{quote.version}"',
                                  "number": q.number, "digest": q.digest}, "status": status,
-                     "standing": self._standing(scope, quote, status, delivery)}
+                     "standing": self._standing(scope, quote, status, delivery, clarifications)}
             # A trial stays a trial after the policy is approved. Only a new version can be offered.
             view |= self._limits(actor, scope, q.terms, trial=status in ("internal_simulation", "policy_unavailable"))
             if quote.consented:
-                application = commands.application(q)
                 view["contract_impact"] = application.get("contract_impact", "verify_before_action")
                 if "application_id" in application:
                     view["application_id"] = application["application_id"]
         if refused:
             view["refused"] = True
         if "sales" in actor.roles and actor.actor_id == scope.owner_actor_id:
-            hold = commands.change_hold(quote, "revise_quote") if quote else None
-            if hold:
+            if hold := holds.get("revise_quote"):
                 view["hold"] = hold
             if quote and quote.review and quote.review.action == "return":
                 view["returned"] = {"reason": quote.review.reason, "fields": list(quote.review.fields)}
             view["options"] = [] if hold or refused else self._options(actor, scope, case, quote)
-        if work := self._quote_work(actor, quote, maker, status, refused):
+        if work := self._quote_work(actor, quote, maker, status, refused, holds.get("withdraw_quote")):
             view["work"] = work
         return view
 
@@ -435,7 +460,8 @@ class PricingHost:
         return {"policy": "approved" if approved else "pending",
                 **({"band": {"approver": band.approver, "exceeds": band.exceeds}} if shown else {})}
 
-    def _standing(self, scope: QuoteScope, quote: Quote, status: str, delivery: str | None) -> dict:
+    def _standing(self, scope: QuoteScope, quote: Quote, status: str, delivery: str | None,
+                  clarifications: list[dict]) -> dict:
         """What every role may know about this version. No internal reason, band, cost or forecast."""
         terms = quote.snapshot.terms
         selling = status in ("pending_approval", "scheduled", "awaiting_customer", "accepted", "unknown")
@@ -446,6 +472,7 @@ class PricingHost:
             "customer_reason": next((r.customer_reason for r in reversed(quote.receipts)
                                      if r.outcome == "rejected"), None),
             "blocked": self.services.quotes.sale_block(quote, scope) if selling else None,
+            "clarifications": clarifications,
         }
 
     def _options(self, actor, scope: QuoteScope, case: PricingCase, quote: Quote | None) -> list[dict]:
@@ -474,7 +501,7 @@ class PricingHost:
         return options
 
     def _quote_work(self, actor, quote: Quote | None, maker: UUID, status: str | None,
-                    refused: set[str]) -> dict | None:
+                    refused: set[str], hold: str | None) -> dict | None:
         """The one decision or hand-over waiting for a supervisor or an operator."""
         if quote is None:
             return None
@@ -485,12 +512,11 @@ class PricingHost:
             if (type(review) is VerifiedReview and review.quote_digest == snapshot.digest
                     and review.actor_id == str(actor.actor_id) and review not in (quote.review, quote.withdrawal)
                     and not (review.action == "approve" and refused)):
-                hold = self.services.quotes.change_hold(quote, "withdraw_quote") if review.action == "withdraw" else None
                 return {"operation": "decide_quote", "digest": snapshot.digest, "evidence_id": ref,
                         "action": review.action, "document": snapshot.document(),
                         **({"reason": review.reason} if review.reason else {}),
                         **({"fields": list(review.fields)} if review.fields else {}),
-                        **({"hold": hold} if hold else {})}
+                        **({"hold": hold} if hold and review.action == "withdraw" else {})}
         if ("contract_operator" in actor.roles and self._sources.delivery is not None and not refused
                 and status == "awaiting_customer" and not quote.delivery_requested and not quote.receipts):
             return {"operation": "send_quote", "digest": snapshot.digest, "document": snapshot.document()}
@@ -512,35 +538,52 @@ class PricingHost:
     def _plan_work(self, actor, plan_id: UUID, code: str, plan: Plan | None) -> dict:
         originals = self._sources.plans
         operation, ref = originals.pending(actor, plan_id, code, plan) or (None, None)
+        latest = plan.releases[-1] if plan else None
         if operation is None:
-            latest = plan.releases[-1] if plan else None
             if latest is None or latest.submitted_at or latest.snapshot.gaps(self._sources.clock()):
                 return {}
             operation = "submit_service_plan"
-        if (operation not in PLAN_OPERATIONS or originals.allowed(actor, plan_id, operation) is not True
+        if (operation not in PLAN_OPERATIONS or (latest is None and operation != "create_service_plan")
+                or originals.allowed(actor, plan_id, operation) is not True
                 or (operation in _DECISIONS and "sales_supervisor" not in actor.roles)):
             return {}
         if operation == "submit_service_plan":
-            return {"operation": operation, "summary": "內容、成本、容量與契約依據已齊"}
+            return {"operation": operation, "summary": "內容、成本、容量與契約依據已齊",
+                    "target": _target(latest.snapshot.number, latest.snapshot.terms, latest.snapshot.digest)}
         if operation in _DECISIONS:
             evidence = originals.decision(actor, plan, ref)
             if (type(evidence) is not VerifiedDecision or evidence.action not in _DECISIONS[operation]
                     or evidence.actor_id != str(actor.actor_id)):
                 return {}
+            # The original names one version by digest. That one is acted on, not the newest draft.
+            named = next((r.snapshot for r in plan.releases if r.snapshot.digest == evidence.version_digest), None)
+            if named is None:
+                return {}
             action = {"approve": "核准", "return": "退回", "suspend": "暫停新承接", "resume": "恢復承接"}[evidence.action]
-            return {"operation": operation, "reference": ref,
+            return {"operation": operation, "reference": ref, "target": _target(named.number, named.terms, named.digest),
                     "summary": action + (" · " + evidence.reason if evidence.reason else "")}
         terms, _ = self._plans.content(actor, plan_id, ref)
         fee = f"{terms.amount} {terms.currency}" if terms.amount and terms.currency else "固定費用待核定"
-        return {"operation": operation, "reference": ref, "summary": f"{terms.name} · {terms.offer_version} · {fee}"}
+        number = latest.snapshot.number + (operation == "revise_service_plan") if latest else 1
+        return {"operation": operation, "reference": ref, "summary": f"{terms.name} · {terms.offer_version} · {fee}",
+                "target": _target(number, terms)}
 
     def assessment(self, actor: Principal, case: PricingCase) -> dict | None:
         grant = self._assessments.current(actor, UUID(case.opportunity_id))
         if grant is None or grant.principal != actor:
             return {"allowed": False}
+        # The commands ask the same question, so a page opened earlier cannot get around it.
+        reliance, _ = self.services.assessments.reliance(actor, UUID(case.opportunity_id))
         return {"allowed": True, "case_id": case.opportunity_id, "identity_scope": grant.identity_scope,
                 "revision": grant.revision, "save": grant.save_allowed is True,
-                "stale": self.services.assessments.stale(grant)}
+                "stale": reliance == "changed", "need_only": reliance == "need_only"}
+
+
+def _target(number: int, terms: PlanTerms, digest: str | None = None) -> dict:
+    """The version and conditions one plan step acts on, for the person to confirm."""
+    return {"number": number, "digest": digest, "name": terms.name, "offer_version": terms.offer_version,
+            "amount": terms.amount, "currency": terms.currency,
+            **{name: at.isoformat() if (at := getattr(terms, name)) else None for name in ("effective_from", "valid_until")}}
 
 
 def _boundary(actor: Principal, case: PricingCase) -> str:
@@ -553,7 +596,7 @@ def _workspace_router(authenticator, cases: CaseReader | None, host: PricingHost
     router = APIRouter(prefix="/pricing/workspaces", tags=["M02"])
 
     def view(actor: Principal, opportunity_id: str) -> dict:
-        case = cases.find(str(actor.tenant_id), opportunity_id)
+        case = _find(cases, str(actor.tenant_id), opportunity_id)
         sales_only = actor.roles.isdisjoint({"sales_supervisor", "contract_operator"})
         if case is None or (sales_only and case.owner_actor_id != actor.actor_id):
             raise PlatformError(404, "PRICING_CASE_NOT_FOUND")

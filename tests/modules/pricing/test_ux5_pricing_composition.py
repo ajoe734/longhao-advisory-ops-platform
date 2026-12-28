@@ -28,7 +28,7 @@ from test_ux5_assessment_authority import (
 )
 import test_ux5_assessment_http as assessment
 from test_ux5_quote_commands import (
-    ACCEPT, CHECKER, CREATE, END, QUOTE, REVIEW, REVISE, SALES, START, TERMS, counts,
+    ACCEPT, CHECKER, CREATE, END, QUOTE, REVIEW, REVISE, SALES, START, TERMS, counts, uc04,
     path as path, sources as sources,
 )
 import test_ux5_quote_http as quote
@@ -54,8 +54,8 @@ def ports(path, sources, authority, source):
 
 
 @pytest.fixture
-def client(runtime, ports):
-    compose_pricing(runtime, **ports, application_progress=lambda snapshot: None)
+def client(runtime, ports, sources):
+    compose_pricing(runtime, **ports, application_progress=uc04(sources))
     with TestClient(create_app(runtime)) as client:
         yield client
 
@@ -208,6 +208,9 @@ def test_quote_review_preview_receipt_and_revision_use_the_same_store(client, pa
     receipt = client.post(quote.RECEIPTS, headers=quote.headers("adapter", ACCEPT), json=ACCEPT.payload)
     assert receipt.status_code == 200 and receipt.json()["status"] == "accepted"
     quote.check_acceptance(client, 3, "accepted")
+    quote.reject(client, path, "POST", quote.REVISIONS, 409, "QUOTE_CHANGE_BLOCKED",
+                 headers=quote.headers("sales", REVISE), json=REVISE.payload)
+    sources.application_ended = True
     revised = client.post(quote.REVISIONS, headers=quote.headers("sales", REVISE), json=REVISE.payload)
     assert revised.status_code == 200 and revised.json()["number"] == 2
     quote.check_acceptance(client, 4, "pending_approval")
@@ -361,14 +364,27 @@ def test_subscription_progress_binds_application_to_identity_and_digest():
 
     def progress(tenant, application, *, customer):
         calls.append((tenant, application, customer))
-        return {"application_id": application, "contract_state": None}
+        return {"application_id": application, "contract_state": None, "application_version": 1,
+                "package_version_id": "p", "preceding_contract_id": "k"}
 
     snapshot = SimpleNamespace(tenant_id="t", customer_id="c", opportunity_id="o", quote_id="q", digest="v1")
     bindings = {("t", "c", "o", "q", "v1"): "app"}
+    terms = {"customer_id": "c", "package_version_id": "p", "preceding_contract_id": "k", "service_selections": ["line"]}
+    held = {"applied": {**terms, "application_version": 1}, "selected": terms}
     lookup = subscription_progress(lambda *args: bindings.get(args), SimpleNamespace(
-        progress=progress, service_selections=lambda tenant, application: [(tenant, application)]))
+        progress=progress, records=lambda tenant, application: (held["applied"], held["selected"])))
     assert lookup(snapshot)["application_id"] == "app"
-    assert lookup(snapshot)["service_selections"] == [("t", "app")]
-    calls.pop()
+    assert lookup(snapshot)["service_selections"] == ["line"]
+    # M01 and M02 must hold the same application, in the version the progress was read from.
+    for side, change in (("applied", {"service_selections": ["line", "line"]}), ("selected", {"service_selections": []}),
+                         ("applied", {"customer_id": "other"}), ("selected", {"customer_id": "other"}),
+                         ("applied", {"application_version": 2}), ("applied", {"package_version_id": "q"}),
+                         ("selected", {"preceding_contract_id": "other"})):
+        kept = held[side]
+        held[side] = {**kept, **change}
+        with pytest.raises(PlatformError, match="QUOTE_APPLICATION_MISMATCH"):
+            lookup(snapshot)
+        held[side] = kept
+    calls[:] = calls[:1]
     snapshot.digest = "v2"
     assert lookup(snapshot) is None and calls == [("t", "app", "c")]

@@ -48,7 +48,8 @@ class QuoteRepository(Protocol):
     def pending_sends(self, tenant_id: UUID) -> list[tuple[UUID, int, UUID]]:
         """Committed sends the provider has not confirmed, as (quote, version, sender).
 
-        A send stops being pending once its version is replaced, withdrawn or answered.
+        One that was never handed over stops being pending once its version is replaced, withdrawn or
+        answered. One that was handed over stays until its own result is recorded, whatever came later.
         """
         ...
 
@@ -166,19 +167,33 @@ class SQLiteQuoteRepository:
 
     def pending_sends(self, tenant_id: UUID) -> list[tuple[UUID, int, UUID]]:
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
-            rows = db.execute("""
+            waiting = db.execute("""
                 SELECT q.quote_id, q.version, json_extract(a.record,'$.actor_id')
                 FROM quote_head q
                 JOIN quote_history h USING (tenant, quote_id, version)
-                JOIN quote_audit a ON (a.tenant,a.quote_id,a.version,a.kind) = (q.tenant,q.quote_id,q.version,'quote')
-                WHERE q.tenant=? AND h.operation='send_quote' AND NOT EXISTS (
+                JOIN quote_history s ON (s.tenant,s.quote_id,s.digest) = (q.tenant,q.quote_id,h.digest)
+                                    AND s.operation='send_quote'
+                JOIN quote_audit a ON (a.tenant,a.quote_id,a.version,a.kind) = (s.tenant,s.quote_id,s.version,'quote')
+                WHERE q.tenant=? AND json_extract(h.state,'$.withdrawal') IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM json_each(h.state,'$.receipts') r
+                    WHERE json_extract(r.value,'$.outcome')<>'unknown') AND NOT EXISTS (
                     SELECT 1 FROM pricing_journal j
                     WHERE j.tenant_id=q.tenant AND j.resource_id=q.quote_id AND j.kind='delivery'
-                      AND json_extract(j.document,'$.digest')=h.digest
-                      AND json_extract(j.document,'$.outcome') IS NOT NULL)
+                      AND json_extract(j.document,'$.digest')=h.digest)
                 ORDER BY a.sequence
             """, (str(tenant_id),)).fetchall()
-        return [(UUID(quote_id), version, UUID(sender)) for quote_id, version, sender in rows]
+            handed_over = db.execute("""
+                SELECT j.resource_id, json_extract(j.document,'$.version'), j.actor_id
+                FROM pricing_journal j
+                WHERE j.tenant_id=? AND j.kind='delivery' AND json_extract(j.document,'$.outcome') IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM pricing_journal d
+                    WHERE (d.tenant_id,d.resource_id,d.kind) = (j.tenant_id,j.resource_id,j.kind)
+                      AND json_extract(d.document,'$.digest')=json_extract(j.document,'$.digest')
+                      AND json_extract(d.document,'$.outcome') IS NOT NULL)
+                ORDER BY j.recorded_at, j.resource_id
+            """, (str(tenant_id),)).fetchall()
+        return [(UUID(quote_id), version, UUID(sender)) for quote_id, version, sender in [*waiting, *handed_over]]
 
     @contextmanager
     def _transaction(self, principal: Principal, quote_id: UUID, *, write: bool) -> Iterator[_Transaction]:

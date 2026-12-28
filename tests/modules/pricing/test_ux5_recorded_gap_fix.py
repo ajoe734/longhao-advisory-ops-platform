@@ -33,7 +33,7 @@ from test_ux5_pricing_subflow_behavior import (
 )
 from test_ux5_quote_commands import (
     ACCEPT, ADAPTER, CHECKER as REVIEWER, CREATE, OPS as OPERATOR, QUOTE, REVIEW, REVISE, SALES as MAKER, TENANT,
-    command,
+    check_accepted_terms_stay, command, uc04,
 )
 
 
@@ -427,7 +427,7 @@ def database(monkeypatch):
 def service(request, tmp_path, original, database):
     repository = (SQLiteQuoteRepository(tmp_path / "quotes.sqlite3") if request.param == "sqlite"
                   else PostgresQuoteRepository("dbname=synthetic", audit_chain=SyntheticChain()))
-    return QuoteCommands(repository, original, clock=lambda: original.now, application_progress=lambda snapshot: None)
+    return QuoteCommands(repository, original, clock=lambda: original.now, application_progress=uc04(original))
 
 
 def create(original, **changes):
@@ -470,6 +470,7 @@ def test_both_repositories_refuse_and_continue_alike(service, original):
     suspend(original)
     assert refused(service.accepted_for_application, OPERATOR, QUOTE, expected_version=3) == (*BLOCKED, "suspended")
     assert refused(service.preview, OPERATOR, QUOTE)[:2] == (409, "QUOTE_PREVIEW_UNAVAILABLE")
+    check_accepted_terms_stay(service, original)
     assert refused(service.execute, REVISE, MAKER) == (*BLOCKED, "suspended")
     assert service.execute(ACCEPT, ADAPTER).replayed and service.get(MAKER, QUOTE) == quote
 

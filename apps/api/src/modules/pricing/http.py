@@ -244,13 +244,16 @@ def create_plan_router(authenticator, repository, authority, clock):
             }
             if last.submitted_at is None:
                 body["gaps"] = latest.gaps(now)
-            if last.review:
-                body["review"] = {"actor_id": last.review.actor_id, "decided_at": last.review.decided_at,
-                                  "reason": last.review.reason}
+
+            def review(release):
+                r = release.review
+                return {"review": {"actor_id": r.actor_id, "decided_at": r.decided_at, "reason": r.reason}} if r else {}
+
+            body |= review(last)
             if selling and selling is not last:
                 # Units, limits and rules differ between versions. Never lend one version's numbers to the other.
                 number = selling.snapshot.number
-                body["selling"] = {"number": number, "terms": asdict(selling.snapshot.terms),
+                body["selling"] = {"number": number, "terms": asdict(selling.snapshot.terms), **review(selling),
                                    "status": plan.status(number, now=now, availability=reading), **capacity(number)}
             return _response(jsonable_encoder(body))
 
