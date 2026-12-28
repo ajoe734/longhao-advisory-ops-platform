@@ -1,6 +1,10 @@
 """UC-11 F-E04. The source document, one paid period and the next sale are different facts."""
 from dataclasses import replace
 from datetime import timedelta
+import json
+from pathlib import Path
+
+from jsonschema import Draft202012Validator, FormatChecker
 
 import pytest
 
@@ -8,7 +12,7 @@ from modules.contracts_entitlements.domain import (
     ClearanceStatus, ConflictError, ForbiddenError, StaleVersionError, ValidationError,
     canonical_hash, new_id, wire_time,
 )
-from workers.tasks.contracts_entitlements.tasks import DueStartWorker
+from workers.tasks.contracts_entitlements.tasks import DueStartWorker, LocalEventBus, OutboxPublisher
 from conftest import (
     APPLICATION_A, CUSTOMER_ACTOR, TENANT, accept_application, create_approved_package,
     customer_ctx, entitlement_service_ctx, operator_ctx, register_application, service_selection,
@@ -407,3 +411,49 @@ def test_payment_timeout_blocks_authorization_but_keeps_refusal_available(m02, m
     assert restored["renewal_instruction"] == "declined"
     assert restored["auto_renew"] is False
     assert restored["can_authorize_renewal"]
+
+
+def test_contract_source_replay_after_publish_timeout(m02):
+    """A retry must publish the original instructions even after termination."""
+    cid = setup_contract(m02)
+    service, repository, clock = m02["service"], m02["repository"], m02["clock"]
+    send(m02, cid, instruction(m02, cid, "authorized"))
+    m02["payments"].set_condition(TENANT, APPLICATION_A, "confirmed")
+    service.evaluate_entitlements(
+        entitlement_service_ctx(), cid, {"cause_event_id": new_id(), "policy_version": "policy-v1"},
+        expected_version=2, idempotency_key="payments-01")
+    send(m02, cid, instruction(m02, cid), version=3, key="withdraw-0001")
+    bus = LocalEventBus()
+    publisher = OutboxPublisher(repository, bus, clock=clock)
+    bus.failure_mode = "timeout"
+    before = repository.snapshot()
+    assert publisher.run_once("first").retried == len(before.outbox)
+    assert not bus.envelopes
+
+    terms = {"requested_at": wire_time(clock()), "effective_at": wire_time(clock()),
+             "reason_code": "customer_withdrawal", "refund_evaluation_required": True}
+    evidence = new_id()
+    m02["evidence"].add(TENANT, evidence, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(
+        {"purpose": "contract_termination", "contract_id": cid, **terms}))
+    service.terminate_contract(operator_ctx(), cid, {**terms, "customer_request_evidence_id": evidence},
+                               expected_version=4, idempotency_key="terminate-0001")
+    ended = repository.snapshot()
+    bus.failure_mode = None
+    clock.advance(seconds=10)
+    assert publisher.run_once("replacement").processed == len(ended.outbox)
+    assert publisher.run_once("again").processed == 0
+    stream = [e for e in bus.envelopes.values() if e["aggregate_type"] == "contract" and e["aggregate_id"] == cid]
+    assert [(e["sequence_no"], e["event_type"]) for e in stream] == [
+        (1, "contract.renewal_instruction_recorded"), (2, "contract.effective"),
+        (3, "contract.renewal_instruction_recorded"), (4, "contract.terminated"),
+    ]
+    schemas = Path(__file__).resolve().parents[3] / "events" / "schemas"
+    for event in stream:
+        schema = json.loads((schemas / f'{event["event_type"]}.v1.schema.json').read_text(encoding="utf-8"))
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(event)
+        source = before if event["sequence_no"] < 4 else ended
+        assert event == source.outbox[TENANT, event["event_id"]].envelope()
+    after = repository.snapshot()
+    assert after.contracts == ended.contracts
+    assert after.entitlements == ended.entitlements
+    assert after.renewal_instructions == ended.renewal_instructions
