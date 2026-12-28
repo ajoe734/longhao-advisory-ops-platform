@@ -115,6 +115,7 @@ OpenAPI是wire contract權威；完整required欄位、錯誤、headers、auth�
 | application.customer_signed | ／接收 | M02 | M01,M03,M04,M10 | customer_confidential | 1.0.0 |
 | application.company_decided | ／接收 | M02 | M01,M10,M14 | customer_confidential | 1.0.0 |
 | contract.effective | ／接收 | M02 | M10,M11,M14 | customer_confidential | 1.0.0 |
+| contract.renewal_instruction_recorded | ／接收（登錄契約，消費端待接合） | M02 | M10,M14 | customer_confidential | 1.0.0 |
 | contract.terminated | ／接收 | M02 | M09,M10,M11,M14 | customer_confidential | 1.0.0 |
 | entitlement.changed | ／接收 | M02 | M08,M09,M10 | customer_confidential | 1.0.0 |
 | ownership.assignment_changed | ／接收 | M11 | M10,M12,M13 | customer_confidential | 1.0.0 |

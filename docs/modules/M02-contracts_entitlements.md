@@ -103,6 +103,7 @@ Pantheon、Agora／Servant、LegendFlow均為外部系統。本次僅建立串�
 | decide_company_acceptance | POST /applications/{application_id}/company-acceptance | CompanyAcceptanceRequest | CompanyAcceptance | company_acceptor | If-Match 必須 |
 | get_contract | GET /contracts/{contract_id} | — | Contract | contract_operator | 依OpenAPI |
 | create_contract_amendment | POST /contracts/{contract_id}/amendments | AmendmentRequest | Application | contract_operator | If-Match 必須 |
+| record_renewal_instruction | POST /contracts/{contract_id}/renewal-instructions | RenewalInstructionRequest | Contract | contract_operator | If-Match 與 Idempotency-Key 必須 |
 | terminate_contract | POST /contracts/{contract_id}/termination | TerminationRequest | Contract | contract_operator | If-Match 必須 |
 | list_customer_entitlements | GET /customers/{customer_id}/entitlements | — | EntitlementPage | contract_operator | 依OpenAPI |
 | evaluate_entitlements | POST /contracts/{contract_id}/entitlement-evaluations | EntitlementEvaluationRequest | EntitlementDecision | entitlement_service | If-Match 必須 |
@@ -117,6 +118,7 @@ OpenAPI是wire contract權威；完整required欄位、錯誤、headers、auth�
 | application.customer_signed | 發出 | M02 | M01,M03,M04,M10 | customer_confidential | 1.0.0 |
 | application.company_decided | 發出 | M02 | M01,M10,M14 | customer_confidential | 1.0.0 |
 | contract.effective | 發出 | M02 | M10,M11,M14 | customer_confidential | 1.0.0 |
+| contract.renewal_instruction_recorded | 發出 | M02 | M10,M14 | customer_confidential | 1.0.0 |
 | contract.terminated | 發出 | M02 | M09,M10,M11,M14 | customer_confidential | 1.0.0 |
 | entitlement.changed | 發出 | M02 | M08,M09,M10 | customer_confidential | 1.0.0 |
 | contract.service_ended | 發出 | M02 | M11,M10,M14 | customer_confidential | 1.0.0 |
@@ -265,6 +267,16 @@ OpenAPI是wire contract權威；完整required欄位、錯誤、headers、auth�
 - 預期：停止對應服務；仍可稽核契約及簽署原件；不刪除受保全物件
 - API：`terminate_contract`, `get_contract`
 - 證據：`contract.contract`、audit/correlation與適用外部receipt。
+
+### UAT-M02-015 · [客戶明示不續約後保留已付期間](../ux-v5/text/UC_11.txt)
+
+- 客服收到意願後轉契約營運核對本人原件、契約版本、原件時點及同一期完整服務。遇申訴或 AML 限制先交專責。
+- 付款前依授權原件登記 `authorized`，以 M02 確認全組可授權為準。依不續約原件登記 `declined`，包括從未授權的客戶。沒有登記時不得依 `auto_renew=false` 推定拒絕。
+- 結果未知時以 `get_contract` 及原 `X-Contract-Change-Operation`、`X-Contract-Change-Key` 查核本人收據。驗證同鍵重送不重複發送事件，缺少同組服務、原件不符及無權角色均遭拒。
+- M10、M14 消費端接合後，另按事件所指服務期驗證提案結束及續訂意願。核對原契約及已付權益至期末仍有效，登記操作不得觸發終止、退款、收款或開通。事件不得帶出原件。
+- 證據包括原件摘要、受影響的服務識別、操作與版本、稽核、事件及期末前後的權益紀錄。
+
+同期指示須核對客戶要求時間，早於最近一筆意願的原件不能覆蓋後來的決定。另行改約時，如承接的服務已登記不續約，新的改約同意摘要還須包含當前 `contract_version` 及最近一次拒絕的原件識別 `after_nonrenewal`。前次同意即使金額相同也不得沿用。
 
 ## 15. 可觀測性與營運交付
 
