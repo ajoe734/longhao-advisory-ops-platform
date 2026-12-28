@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import concurrent.futures
+import importlib.util
 import json
 import multiprocessing
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3515,6 +3517,593 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertTrue(res_ok.ok, res_ok.error)
         self.assertIn("apps/api/src/modules/commissions/獎金.py", self.read_task("UX5-ATTRIBUTION")["write_scopes"])
         self.assertIn("apps/api/src/modules/commissions/calculation.py", self.read_task("UX5-BONUS")["write_scopes"])
+
+
+    # -- Round 4 -----------------------------------------------------------
+
+    COMMISSIONS = "apps/api/src/modules/commissions/"
+
+    def _r4_request(self, task_id: str, agent_id: str, **metadata):
+        return runtime.DeliveryRequest(
+            agent_id=agent_id,
+            provider=self.config["agents"][agent_id]["provider"],
+            delivery_mode="codex",
+            message=f"Start {task_id}",
+            task_id=task_id,
+            reason="owned_ready_dispatch",
+            metadata={"mode": "execution", "task": self.read_task(task_id), **metadata},
+        )
+
+    @contextmanager
+    def _r4_delivery(self, workspace: Path | None = None, deliver=None):
+        """Replace only the workspace and the external adapter; record every delivery."""
+        delivered: list[tuple[str, str, list[str]]] = []
+
+        def default_deliver(req):
+            return DeliveryResult(
+                True, "codex", req.agent_id, req.agent_id, True, False,
+                run_id=f"run-{req.task_id}-{req.agent_id}-{len(delivered)}",
+            )
+
+        def record(req):
+            result = (deliver or default_deliver)(req)
+            scopes = list(((req.metadata or {}).get("task") or {}).get("write_scopes") or [])
+            if result.ok:
+                delivered.append((str(req.task_id), req.agent_id, scopes))
+            return result
+
+        with (
+            mock.patch.object(
+                runtime,
+                "ensure_execution_workspace",
+                return_value=(workspace or self.root, "dev", "dev", "existing_worktree"),
+            ),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = record
+            yield delivered
+
+    def _r4_start(self, cfg: dict, state: dict, request, **kwargs):
+        return runtime.start_worker_for_request(
+            cfg, state, {"providers": {}}, request,
+            queue_event_id=kwargs.pop("queue_event_id", None),
+            attempt_count=1, event_id_for_log=None, **kwargs,
+        )
+
+    def _r4_disk_workers(self) -> dict:
+        return json.loads(self.state_file.read_text(encoding="utf-8")).get("workers") or {}
+
+    def _r4_disk_holders(self, scope: str = COMMISSIONS) -> list[tuple[str, str]]:
+        """(task, agent) of every active on-disk lease whose snapshot can write scope."""
+        holders = []
+        for worker in self._r4_disk_workers().values():
+            if worker.get("status") not in ACTIVE_WORKER_STATUSES:
+                continue
+            task = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
+            if any(scopes_overlap(scope, item) for item in task.get("write_scopes") or []):
+                holders.append((worker.get("task_id"), worker.get("agent_id")))
+        return holders
+
+    def _r4_reload_and_save(self, cfg: dict) -> dict:
+        state = runtime_repo.load_runtime_state(cfg)
+        runtime_repo.save_runtime_state(cfg, state)
+        return state
+
+    def _r4_third_card(self, task_id: str, status: str, scopes, **extra) -> None:
+        board = self.read_board()
+        board["tasks"].append(
+            {
+                "id": task_id, "title": task_id, "phase": "UX v5", "owner": "Claude", "reviewer": "Codex",
+                "status": status, "depends_on": [], "artifacts": [], "acceptance": [task_id],
+                "write_scopes": scopes, "last_update": "2026-12-27T01:00:00Z",
+                "candidate_lifecycle_version": 1, "task_class": "implementation", "mutates_canonical": True,
+                **extra,
+            }
+        )
+        self.write_board(board)
+
+    def test_r4_finding1_same_event_from_two_loads_delivers_once(self) -> None:
+        cfg = self._configure_board_for_r3()
+        self.assertTrue(self.transfer(transfer_id="r4-f1").ok)
+        with self._r4_delivery() as delivered:
+            seed = runtime_repo.load_runtime_state(cfg)
+            runtime.dispatch_ready_tasks(cfg, seed, {"providers": {}})
+            first, second = runtime_repo.load_runtime_state(cfg), runtime_repo.load_runtime_state(cfg)
+            runtime.process_queue(cfg, first, {"providers": {}})
+            runtime.process_queue(cfg, second, {"providers": {}})
+            self.assertEqual([d[0] for d in delivered].count("UX5-BONUS"), 1, delivered)
+            self.assertEqual([d[0] for d in delivered].count("UX5-ATTRIBUTION"), 1, delivered)
+            # The late state adopts the running attempt instead of losing track of it.
+            bonus = [w for w in second["workers"].values() if w.get("task_id") == "UX5-BONUS"]
+            self.assertEqual(len(bonus), 1)
+            runtime_repo.save_runtime_state(cfg, second)
+            self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
+
+            # A settled event is not replayed by a state that still lists it as queued.
+            stale = runtime_repo.load_runtime_state(cfg)
+            done = runtime_repo.load_runtime_state(cfg)
+            for record in stale["queue"]["events"].values():
+                record["status"] = "queued"
+            stale["workers"].clear()
+            for worker in done["workers"].values():
+                worker.update(status="completed", last_event_at="2026-12-28T09:00:00Z")
+            runtime.reconcile_queue_records(cfg, done)
+            runtime_repo.save_runtime_state(cfg, done)
+            self._r4_reload_and_save(cfg)
+            before = len(delivered)
+            runtime.process_queue(cfg, stale, {"providers": {}})
+            self.assertEqual(len(delivered), before, delivered)
+
+    def test_r4_finding1_reassigned_wakeups_deliver_only_to_the_current_seat(self) -> None:
+        cfg = self._configure_board_for_r3()
+        cfg["events"]["enqueue_runtime_events"] = True
+        self.assertTrue(self.transfer(transfer_id="r4-f1-seat").ok)
+        state = runtime_repo.load_runtime_state(cfg)
+        with mock.patch.dict(os.environ, {"ORCH_STATUS_ROOT": str(self.root)}, clear=False):
+            watch_events.run_scan(cfg, state, replay=False)
+            for owner in ("Claude", "Codex2"):
+                res = run_task_board_command(
+                    cfg, "assign", ["UX5-BONUS", owner, "Codex"], environ={"AI_NAME": "Supervisor"}
+                )
+                self.assertTrue(res.ok, res.error)
+                watch_events.run_scan(cfg, state, replay=False)
+        state = runtime_repo.load_runtime_state(cfg)
+        self.assertEqual(len(state["queue"]["events"]), 2)
+        with self._r4_delivery() as delivered:
+            runtime.process_queue(cfg, state, {"providers": {}})
+        self.assertEqual([(d[0], d[1]) for d in delivered], [("UX5-BONUS", "codex2")])
+        self.assertEqual(self._r4_disk_holders(), [("UX5-BONUS", "codex2")])
+
+    def test_r4_finding1_second_writer_waits_and_due_retry_still_runs(self) -> None:
+        cfg = self._configure_board_for_r3()
+        with self._r4_delivery() as delivered:
+            state = runtime_repo.load_runtime_state(cfg)
+            ok, run_id, _ = self._r4_start(cfg, state, self._r4_request("UX5-BONUS", "codex2"))
+            self.assertTrue(ok, run_id)
+            # Same card, other state that never saw the lease: refused, but retryable.
+            blind = {"workers": {}, "queue": {"events": {}}}
+            ok, outcome, _ = self._r4_start(cfg, blind, self._r4_request("UX5-BONUS", "codex2"))
+            self.assertFalse(ok)
+            self.assertTrue(str(outcome).startswith("resource_admission:"), outcome)
+            self.assertEqual(len(delivered), 1)
+            # The attempt's own backoff retry is not a second writer.
+            worker = state["workers"][run_id]
+            worker.update(status="retry_backoff", next_retry_at="2020-01-01T00:00:00Z", retry_count=1)
+            self.assertTrue(runtime.retry_due_workers(cfg, state, {"providers": {}}, datetime.now(timezone.utc)))
+            self.assertEqual(worker["status"], "retried")
+            self.assertEqual(len(delivered), 2)
+
+    def test_r4_finding2_every_saver_preserves_leases_it_never_loaded(self) -> None:
+        cfg = self._configure_board_for_r3()
+        seeded = runtime_repo.load_runtime_state(cfg)
+        seeded["provider_pauses"] = {"lane:claude": {"scope": "lane", "lane_id": "claude", "kind": "auth"}}
+        runtime_repo.save_runtime_state(cfg, seeded)
+        spec = importlib.util.spec_from_file_location("r4_provider_pause", TOOL_ROOT / "bin" / "provider-pause.py")
+        provider_pause = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(provider_pause)
+
+        fresh, stale = runtime_repo.load_runtime_state(cfg), runtime_repo.load_runtime_state(cfg)
+        with self._r4_delivery():
+            ok, run_id, _ = self._r4_start(cfg, fresh, self._r4_request("UX5-ATTRIBUTION", "claude2"))
+        self.assertTrue(ok, run_id)
+        self.assertFalse(self.transfer(transfer_id="r4-f2-before").ok)
+        self.assertEqual(provider_pause.command_clear(cfg, stale, {"providers": {}}, "claude"), 0)
+        disk = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(disk["provider_pauses"], {}, "the legitimate clear must still land")
+        self.assertIn(run_id, disk["workers"])
+        self.assertFalse(self.transfer(transfer_id="r4-f2-after").ok)
+
+        # A plain dict without load history cannot drop an active lease either.
+        runtime_repo.save_runtime_state(cfg, {"workers": {}, "queue": {"events": {}}})
+        self.assertIn(run_id, self._r4_disk_workers())
+
+        # An unchanged older copy does not roll a newer record back, and a real change still lands.
+        older = runtime_repo.load_runtime_state(cfg)
+        newer = runtime_repo.load_runtime_state(cfg)
+        newer["workers"][run_id]["session_id"] = "fresh-session"
+        runtime_repo.save_runtime_state(cfg, newer)
+        runtime_repo.save_runtime_state(cfg, older)
+        self.assertEqual(self._r4_disk_workers()[run_id]["session_id"], "fresh-session")
+
+        # Deliberate settlement by the state that owns the record is honoured, then saves go idle.
+        owner = runtime_repo.load_runtime_state(cfg)
+        owner["workers"][run_id].update(status="completed", last_event_at="2026-12-28T09:00:00Z")
+        runtime_repo.save_runtime_state(cfg, owner)
+        self._r4_reload_and_save(cfg)
+        self.assertEqual(self._r4_disk_workers(), {})
+        idle = runtime_repo.load_runtime_state(cfg)
+        runtime_repo.save_runtime_state(cfg, idle)
+        stamp = self.state_file.stat().st_mtime_ns
+        runtime_repo.save_runtime_state(cfg, idle)
+        self.assertEqual(self.state_file.stat().st_mtime_ns, stamp, "idle save must not rewrite")
+
+    def _r4_unknown_delivery(self, cfg: dict) -> str:
+        """Deliver A, then fail to record it: only the write-ahead lease is on disk."""
+        import common as common_mod
+
+        worktree, _ = self.make_git_worktree()
+        real_write = common_mod.atomic_write_text
+        launched = {"done": False}
+
+        def deliver(req):
+            launched["done"] = True
+            return DeliveryResult(True, "codex", req.agent_id, req.agent_id, True, False, run_id="run-r4-lost")
+
+        def failing_write(path, content, *args, **kwargs):
+            if launched["done"] and Path(path).resolve() == self.state_file.resolve():
+                raise OSError(errno.ENOSPC, "no space left on device")
+            return real_write(path, content, *args, **kwargs)
+
+        with (
+            self._r4_delivery(worktree, deliver),
+            mock.patch.object(common_mod, "atomic_write_text", side_effect=failing_write),
+            self.assertRaises(OSError),
+        ):
+            self._r4_start(
+                cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-ATTRIBUTION", "claude2")
+            )
+        leases = self._r4_disk_workers()
+        self.assertEqual(len(leases), 1)
+        return next(iter(leases))
+
+    def test_r4_finding3_unknown_delivery_survives_poll_and_shutdown(self) -> None:
+        cfg = self._configure_board_for_r3()
+        lease_id = self._r4_unknown_delivery(cfg)
+        self.assertFalse(self.transfer(transfer_id="r4-f3-0").ok)
+        for _ in range(2):
+            state = runtime_repo.load_runtime_state(cfg)
+            runtime.poll_workers(cfg, state, {"providers": {}})
+            runtime_repo.save_runtime_state(cfg, state)
+            self.assertIn(self._r4_disk_workers()[lease_id]["status"], ACTIVE_WORKER_STATUSES)
+            self.assertFalse(self.transfer(transfer_id="r4-f3-poll").ok)
+        self.assertTrue(runtime.mark_supervisor_stopped(cfg, reason="test stop"))
+        self.assertIn(self._r4_disk_workers()[lease_id]["status"], ACTIVE_WORKER_STATUSES)
+        self.assertFalse(self.transfer(transfer_id="r4-f3-stop").ok)
+        # Neither the same card nor a second writer starts while the delivery is unknown.
+        with self._r4_delivery() as delivered:
+            state = runtime_repo.load_runtime_state(cfg)
+            runtime.dispatch_ready_tasks(cfg, state, {"providers": {}})
+            runtime.process_queue(cfg, state, {"providers": {}})
+        self.assertNotIn("UX5-ATTRIBUTION", [d[0] for d in delivered])
+
+    def test_r4_finding3_unknown_delivery_released_by_committed_receipt(self) -> None:
+        cfg = self._configure_board_for_r3()
+        lease_id = self._r4_unknown_delivery(cfg)
+        # The lost attempt commits its own outcome under the run id the adapter gave it.
+        blocked = run_task_board_command(
+            cfg, "blocker", ["UX5-ATTRIBUTION", "Waiting for scope", "Claude"],
+            environ={"AI_NAME": "Claude2", "ORCH_RUN_ID": "run-r4-lost", "ORCH_DISPATCH_AGENT": "Claude2"},
+        )
+        self.assertTrue(blocked.ok, blocked.error)
+        state = runtime_repo.load_runtime_state(cfg)
+        self.assertTrue(runtime.poll_workers(cfg, state, {"providers": {}}))
+        self.assertEqual(state["workers"][lease_id]["status"], "completed")
+        res = self.transfer(transfer_id="r4-f3-released")
+        self.assertTrue(res.ok, res.error)
+
+    def test_r4_finding3_running_process_of_unknown_delivery_is_tracked_again(self) -> None:
+        cfg = self._configure_board_for_r3()
+        lease_id = self._r4_unknown_delivery(cfg)
+        env = {
+            **os.environ,
+            "ORCH_RUN_ID": "run-r4-lost",
+            "ORCH_DISPATCH_TASK_ID": "UX5-ATTRIBUTION",
+            "ORCH_DISPATCH_AGENT": "Claude2",
+        }
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env=env)
+        try:
+            deadline = time.time() + 10
+            while b"run-r4-lost" not in Path(f"/proc/{proc.pid}/environ").read_bytes() and time.time() < deadline:
+                time.sleep(0.05)
+            state = runtime_repo.load_runtime_state(cfg)
+            runtime.poll_workers(cfg, state, {"providers": {}})
+            self.assertNotIn(lease_id, state["workers"])
+            self.assertEqual(state["workers"]["run-r4-lost"]["pid"], proc.pid)
+            self.assertEqual(state["workers"]["run-r4-lost"]["status"], "running")
+            self.assertEqual(set(self._r4_disk_workers()), {"run-r4-lost"})
+            self.assertFalse(self.transfer(transfer_id="r4-f3-adopted").ok)
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    def test_r4_finding4_reaped_inbox_delivery_blocks_until_receipt(self) -> None:
+        from adapters.file_inbox import FileInboxAdapter
+
+        for path in ("reload", "poll", "stop"):
+            with self.subTest(path=path):
+                self.write_board(self.initial_board)
+                self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+                cfg = self._configure_board_for_r3()
+                worktree = self.root / f"wt-{path}"
+                self.make_git_worktree(worktree.name)
+                with self._r4_delivery(worktree, FileInboxAdapter(cfg, {}).deliver):
+                    state = runtime_repo.load_runtime_state(cfg)
+                    ok, run_id, _ = self._r4_start(
+                        cfg, state, self._r4_request("UX5-ATTRIBUTION", "claude2"),
+                        queue_event_id="evt-gone" if path == "poll" else None,
+                    )
+                self.assertTrue(ok, run_id)
+                self.assertEqual(state["workers"][run_id]["status"], "manual_pending")
+                payload = Path(state["workers"][run_id]["payload_path"])
+                self.assertFalse(self.transfer(transfer_id=f"r4-f4-{path}-0").ok)
+                if path == "reload":
+                    self._r4_reload_and_save(cfg)
+                elif path == "poll":
+                    runtime.poll_workers(cfg, state, {"providers": {}})
+                    runtime_repo.save_runtime_state(cfg, state)
+                else:
+                    state["workers"][run_id]["queue_event_id"] = "evt-live"
+                    runtime_repo.save_runtime_state(cfg, state)
+                    self.event_queue_file.write_text(
+                        json.dumps({"event_id": "evt-live", "task_id": "OTHER"}) + "\n", encoding="utf-8"
+                    )
+                    runtime.mark_supervisor_stopped(cfg, reason="test stop")
+                    self.event_queue_file.write_text("", encoding="utf-8")
+                self._r4_reload_and_save(cfg)
+                self.assertTrue(payload.exists())
+                self.assertNotIn(run_id, self._r4_disk_workers())
+                blocked = self.transfer(transfer_id=f"r4-f4-{path}-1")
+                self.assertFalse(blocked.ok, "an outstanding inbox payload still carries the old scopes")
+                receipt = run_task_board_command(
+                    cfg, "blocker", ["UX5-ATTRIBUTION", "Inbox item closed", "Claude"],
+                    environ={"AI_NAME": "Claude2", "ORCH_RUN_ID": run_id},
+                )
+                self.assertTrue(receipt.ok, receipt.error)
+                res = self.transfer(transfer_id=f"r4-f4-{path}-2")
+                self.assertTrue(res.ok, res.error)
+
+    def test_r4_finding4_history_trim_keeps_live_pid_and_unconsumed_result(self) -> None:
+        self._r4_third_card("UX5-C-TRIM", "done", list(COMMISSIONS_SCOPES))
+        workers = {
+            "w-c-live": {
+                "run_id": "w-c-live", "task_id": "UX5-C-TRIM", "status": "completed", "pid": os.getpid(),
+                "last_event_at": "2026-01-01T00:00:00Z",
+                "request_snapshot": {"metadata": {"task": {"id": "UX5-C-TRIM", "write_scopes": list(COMMISSIONS_SCOPES)}}},
+            },
+            "w-a-lost": {
+                "run_id": "w-a-lost", "task_id": "UX5-ATTRIBUTION", "status": "completed", "mode": "codex",
+                "last_event_at": "2026-01-01T00:00:00Z", "result_path": str(self.root / "gone.json"),
+            },
+        }
+        self.write_runtime_state({"workers": workers})
+        self.assertFalse(self.transfer(transfer_id="r4-f4-trim-0").ok)
+        state = runtime_repo.load_runtime_state(self.config)
+        state["workers"]["w-a-lost"] = dict(workers["w-a-lost"])
+        for i in range(200):
+            state["workers"][f"w-new-{i}"] = {
+                "run_id": f"w-new-{i}", "task_id": "OTHER", "status": "completed",
+                "last_event_at": f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}Z",
+            }
+        runtime.supervisor_tick_ports().trim_worker_history(state, 200)
+        runtime_repo.save_runtime_state(self.config, state)
+        self.assertIn("w-c-live", self._r4_disk_workers())
+        evidence = json.loads(self.state_file.read_text(encoding="utf-8"))["maintenance"]["pruned_worker_evidence"]
+        self.assertIn("w-a-lost", evidence)
+        self.assertFalse(self.transfer(transfer_id="r4-f4-trim-1").ok)
+        self._r4_reload_and_save(self.config)
+        blocked = self.transfer(transfer_id="r4-f4-trim-2")
+        self.assertFalse(blocked.ok)
+
+    def test_r4_finding5_unscoped_writer_is_not_delivered(self) -> None:
+        for scopes in ([], None):
+            with self.subTest(scopes=scopes):
+                self.write_board(self.initial_board)
+                self.event_queue_file.write_text("", encoding="utf-8")
+                self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+                cfg = self._configure_board_for_r3()
+                self._r4_third_card("UX5-C-OPEN", "backlog", scopes)
+                self._r4_third_card(
+                    "UX5-RO", "backlog", [], owner="Codex", reviewer="Claude",
+                    task_class="report", mutates_canonical=False,
+                )
+                res = self.transfer(transfer_id=f"r4-f5-{scopes}")
+                self.assertTrue(res.ok, res.error)
+                with self._r4_delivery() as delivered:
+                    state = runtime_repo.load_runtime_state(cfg)
+                    runtime.dispatch_ready_tasks(cfg, state, {"providers": {}})
+                    runtime.process_queue(cfg, state, {"providers": {}})
+                    self.assertEqual({d[0] for d in delivered}, {"UX5-ATTRIBUTION", "UX5-BONUS", "UX5-RO"})
+                    # A request that bypasses the scheduler is refused at the delivery end too.
+                    ok, outcome, _ = self._r4_start(
+                        cfg, {"workers": {}, "queue": {"events": {}}}, self._r4_request("UX5-C-OPEN", "claude")
+                    )
+                    self.assertFalse(ok)
+                    self.assertEqual(outcome, "dispatch_write_scope_missing")
+                logs = [e for e in self.read_logs() if e.get("type") == "dispatch_blocked_missing_write_scope"]
+                self.assertTrue(any(e.get("task_id") == "UX5-C-OPEN" for e in logs))
+
+    def test_r4_finding6_consumed_receipt_matches_result_file(self) -> None:
+        cfg = self._configure_board_for_r3()
+        worktree, _ = self.make_git_worktree()
+        result_path = self.root / "result.json"
+        reported = {
+            "outcome": "blocked", "summary": "Waiting for scope", "task_status_written": None,
+            "blocker": "Waiting for scope", "verification": None,
+        }
+        result_path.write_text(json.dumps(reported), encoding="utf-8")
+
+        def deliver(req):
+            return DeliveryResult(
+                True, "codex", req.agent_id, req.agent_id, True, False, run_id="run-r4-f6",
+                metadata={"result_path": str(result_path)},
+            )
+
+        with self._r4_delivery(worktree, deliver):
+            state = runtime_repo.load_runtime_state(cfg)
+            ok, run_id, _ = self._r4_start(cfg, state, self._r4_request("UX5-BONUS", "codex2"))
+        self.assertTrue(ok, run_id)
+        unconsumed = deepcopy(json.loads(self.state_file.read_text(encoding="utf-8")))
+        res = run_task_board_command(
+            cfg, "blocker", ["UX5-BONUS", "Waiting for scope", "Claude"],
+            environ={"AI_NAME": "Codex2", "ORCH_RUN_ID": run_id, "ORCH_DISPATCH_AGENT": "Codex2"},
+        )
+        self.assertTrue(res.ok, res.error)
+        runtime.poll_workers(cfg, state, {"providers": {}})
+        worker = state["workers"][run_id]
+        self.assertEqual(worker["status"], "completed")
+        self.assertEqual(
+            worker["consumed_result_id"], outcome_id(run_id, self.read_task("UX5-BONUS")["worker_outcomes"][run_id])
+        )
+        board_bytes, consumed_state = self.status_file.read_bytes(), self.state_file.read_bytes()
+        for reload_first in (False, True):
+            with self.subTest(reload_first=reload_first):
+                self.status_file.write_bytes(board_bytes)
+                self.state_file.write_bytes(consumed_state)
+                if reload_first:
+                    self._r4_reload_and_save(cfg)
+                    self.assertEqual(self._r4_disk_workers(), {})
+                # A result rewritten after consumption is a different deliverable.
+                result_path.write_text(json.dumps({**reported, "summary": "Changed later"}), encoding="utf-8")
+                self.assertFalse(self.transfer(transfer_id=f"r4-f6-changed-{reload_first}").ok)
+                result_path.write_text(json.dumps(reported), encoding="utf-8")
+                ok_res = self.transfer(transfer_id=f"r4-f6-ok-{reload_first}")
+                self.assertTrue(ok_res.ok, ok_res.error)
+        # The same file without any consumption stays refused.
+        self.status_file.write_bytes(board_bytes)
+        unconsumed["workers"][run_id]["status"] = "completed"
+        self.write_runtime_state(unconsumed)
+        self.assertFalse(self.transfer(transfer_id="r4-f6-unconsumed").ok)
+
+    def _r4_crash_mid_audit(self, transfer_id: str, reason: str, stop_at: bytes) -> None:
+        """Commit the board, write the audit line up to stop_at's first byte, and die."""
+        src_v, tgt_v = self.versions()
+        script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from control_plane.usecases import task_board_commands as t\n"
+            "log = os.path.realpath(sys.argv[4]); stop = bytes.fromhex(sys.argv[5]); fds = set()\n"
+            "real_open, real_write = os.open, os.write\n"
+            "def spy_open(path, *a, **k):\n"
+            "    fd = real_open(path, *a, **k)\n"
+            "    if os.path.realpath(path) == log: fds.add(fd)\n"
+            "    return fd\n"
+            "def spy_write(fd, data):\n"
+            "    if fd in fds:\n"
+            "        real_write(fd, bytes(data)[: bytes(data).index(stop) + 1]); os._exit(76)\n"
+            "    return real_write(fd, data)\n"
+            "os.open, os.write = spy_open, spy_write\n"
+            "mod = t._load_task_board_module(Path(sys.argv[2]), Path(sys.argv[3]))\n"
+            "mod.execute_command('transfer-write-scope', ['UX5-ATTRIBUTION', 'UX5-BONUS', sys.argv[6]])\n"
+        )
+        env = {
+            **os.environ,
+            "AI_STATUS_ROOT": str(self.root), "ORCH_STATUS_ROOT": str(self.root),
+            "ORCH_STATE_FILE": str(self.state_file), "ORCH_APPROVAL_QUEUE_FILE": str(self.approval_file),
+            "ORCH_EVENT_QUEUE_FILE": str(self.event_queue_file), "AI_NAME": "Supervisor",
+            TRANSFER_PAYLOAD_ENV: json.dumps(
+                {
+                    "scopes": COMMISSIONS_SCOPES, "expected_source_version": src_v,
+                    "expected_target_version": tgt_v, "transfer_id": transfer_id,
+                }
+            ),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(TOOL_ROOT), str(self.root), str(AI_STATUS_SCRIPT),
+             str(self.log_file), stop_at.hex(), reason],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 76, proc.stderr)
+        self.assertIn(self.COMMISSIONS, self.read_task("UX5-BONUS")["write_scopes"])
+
+    def test_r4_finding7_torn_utf8_audit_tail_is_repaired(self) -> None:
+        import common as common_mod
+
+        first_byte = "移".encode("utf-8")[:1]
+        # (existing log, what another writer does before the next board command)
+        intact = json.dumps({"ts": "2026-12-28T00:00:00Z", "type": "note", "message": "保留"}, ensure_ascii=False)
+        for name, existing, glued in (
+            ("empty", "", False),
+            ("after-record", intact + "\n", False),
+            ("record-without-newline", intact, False),
+            ("glued-append", intact + "\n", True),
+        ):
+            with self.subTest(name=name):
+                self.write_board(self.initial_board)
+                self.log_file.write_text(existing, encoding="utf-8")
+                self._r4_crash_mid_audit(f"torn-{name}", "移交授權", first_byte)
+                self.assertTrue((self.root / PENDING_AUDIT_SIDECAR_NAME).exists())
+                with self.assertRaises(UnicodeDecodeError):
+                    self.log_file.read_text(encoding="utf-8")
+                if glued:
+                    common_mod.write_activity_log(self.config, {"type": "tick", "message": "同時寫入"})
+                sync = run_task_board_command(self.config, "sync", [], environ={"AI_NAME": "Supervisor"})
+                self.assertTrue(sync.ok, sync.error)
+                note = run_task_board_command(
+                    self.config, "note", ["UX5-BONUS", "after repair"], environ={"AI_NAME": "Supervisor"}
+                )
+                self.assertTrue(note.ok, note.error)
+                logs = self.read_logs()  # every line must be valid JSON
+                self.assertEqual([e.get("transfer_id") for e in logs].count(f"torn-{name}"), 1)
+                self.assertEqual([e.get("message") for e in logs].count("保留"), 1 if existing else 0)
+                self.assertEqual([e.get("message") for e in logs].count("同時寫入"), 1 if glued else 0)
+                self.assertFalse(self.transfer(transfer_id=f"torn-{name}").ok)
+                self.assertEqual([e.get("transfer_id") for e in self.read_logs()].count(f"torn-{name}"), 1)
+
+    def test_r4_finding8_replay_rejected_across_both_archives(self) -> None:
+        import common as common_mod
+
+        cfg = deepcopy(self.config)
+        cfg["supervisor"]["task_keep_count"] = 0
+        (self.root / ".orchestrator" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        for task_id, scopes in (("X", ["xx/", "xx2/"]), ("Y", ["yy/"])):
+            self._r4_third_card(task_id, "backlog", scopes)
+        self.assertTrue(self.transfer(transfer_id="重複-1").ok)
+        board = self.read_board()
+        for task in board["tasks"][:2]:
+            task["status"] = "done"
+        self.write_board(board)
+        sync = run_task_board_command(cfg, "sync", [], environ={"AI_NAME": "Supervisor"})
+        self.assertTrue(sync.ok, sync.error)
+        self.assertEqual({t["id"] for t in self.read_board()["tasks"]}, {"X", "Y"})
+        common_mod.write_activity_log(cfg, {"type": "tick", "message": "one"})
+        with (
+            mock.patch.object(common_mod, "ACTIVITY_LOG_MAX_BYTES", 1),
+            mock.patch.object(common_mod, "ACTIVITY_LOG_KEEP_LINES", 1),
+        ):
+            common_mod.write_activity_log(cfg, {"type": "tick", "message": "two"})
+        self.assertNotIn("重複-1", self.log_file.read_text(encoding="utf-8"))
+        task_archive = self.root / "ai-task-archive.jsonl"
+        gz_files = list((self.root / "ai-activity-log-archive").glob("*.gz"))
+        self.assertEqual(len(gz_files), 1)
+        gz_bytes, archive_bytes = gz_files[0].read_bytes(), task_archive.read_bytes()
+
+        def reuse(transfer_id: str):
+            return self.transfer(
+                source_id="X", target_id="Y", scopes=["xx/"], transfer_id=transfer_id, reason="Reuse id"
+            )
+
+        before = self.status_file.read_bytes()
+        for name in ("both", "task-archive-only", "activity-archive-only", "unreadable-archive"):
+            with self.subTest(name=name):
+                gz_files[0].write_bytes(gz_bytes)
+                task_archive.write_bytes(archive_bytes)
+                if name == "task-archive-only":
+                    gz_files[0].unlink()
+                elif name == "activity-archive-only":
+                    task_archive.unlink()
+                elif name == "unreadable-archive":
+                    task_archive.unlink()
+                    gz_files[0].write_bytes(gz_bytes[: len(gz_bytes) // 2])
+                self.assertFalse(reuse("重複-1").ok)
+                self.assertEqual(self.status_file.read_bytes(), before)
+        gz_files[0].write_bytes(gz_bytes)
+        res = reuse("fresh-id")
+        self.assertTrue(res.ok, res.error)
+
+    def test_r4_absent_mutates_canonical_follows_the_board_default(self) -> None:
+        # The live cards omit the key; every reader treats absent as canonical. An explicit null stays unknown.
+        board = deepcopy(self.initial_board)
+        for task in board["tasks"]:
+            task.pop("mutates_canonical")
+        self.write_board(board)
+        res = self.transfer(transfer_id="r4-default")
+        self.assertTrue(res.ok, res.error)
+        for patch in ({"mutates_canonical": None}, {"task_class": "mystery"}):
+            broken = deepcopy(board)
+            broken["tasks"][1].update(patch)
+            self.write_board(broken)
+            self.assertFalse(self.transfer(transfer_id="r4-default-unknown").ok)
 
 
 if __name__ == "__main__":
