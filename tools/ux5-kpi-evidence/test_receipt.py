@@ -76,3 +76,13 @@ class Receipt(unittest.TestCase):
                 k.write_evidence("recover", row, [dict(replay, **{key:"changed"})], trace)
         with self.assertRaises(ValueError):
             k.write_evidence("recover", dict(row, after={"count":2}), [replay], trace)
+
+    def test_denied_requires_distinct_retry(self):
+        first = dict(method="GET", path="/api/v1/analytics/metrics", actor="sales", status=403,
+                     response=dict(code="ANALYTICS_ACCESS_DENIED"), query=dict(period_start="2026-12-10"),
+                     correlation="initial")
+        retry = dict(first, correlation="retry")
+        k.denial([first, retry])
+        for rows in ([first], [first, first], [first, dict(retry, status=200)], [first, dict(retry, actor="sales-supervisor")]):
+            with self.assertRaises(ValueError):
+                k.denial(rows)

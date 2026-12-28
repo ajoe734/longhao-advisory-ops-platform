@@ -182,6 +182,16 @@ def write_evidence(name, row, exchanges, trace):
         require(result["work_id"] in row["text"], "missing work receipt")
 
 
+def denial(exchanges):
+    requests = [r for r in exchanges if r["query"].get("period_start") == "2026-12-10"]
+    require(len(requests) == 2 and all(
+        r["method"] == "GET" and r["actor"] == "sales" and r["path"] == "/api/v1/analytics/metrics"
+        and r["status"] == 403 and r["response"]["code"] == "ANALYTICS_ACCESS_DENIED"
+        for r in exchanges), "denial or retry missing")
+    require(requests[0]["query"] == requests[1]["query"]
+            and requests[0]["correlation"] != requests[1]["correlation"], "wrong retry")
+
+
 def validate_row(root, row, trace, world):
     name = row["id"]
     if row["result"] == "not_run":
@@ -240,6 +250,7 @@ def validate_row(root, row, trace, world):
         require(not body["can_view_economics"] and not any(m["can_drill"] for m in body["metrics"]
                 if m["id"] == "service_cost_per_customer") and "shared-study-1" not in row["text"], name)
     elif name == "denied":
+        denial(exchanges)
         require(get("sales", status=403)["code"] == "ANALYTICS_ACCESS_DENIED" and
                 all(r["status"] == 403 for r in exchanges), name)
     elif name in ("N01-4", "dispatch", "conflict", "unknown", "recover"):

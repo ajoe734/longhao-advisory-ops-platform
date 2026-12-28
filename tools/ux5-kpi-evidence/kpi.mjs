@@ -115,7 +115,10 @@ async function main() {
         zone:Intl.DateTimeFormat().resolvedOptions().timeZone,
         brands:(await navigator.userAgentData.getHighEntropyValues(["fullVersionList"])).fullVersionList
       }));
-      await page.waitForLoadState("networkidle");
+      // A 403 is rendered without consuming the stream. Wait for the mounted
+      // panel, since unrelated requests can keep the page busy indefinitely.
+      if (role==="sales") await panel.getByRole("alert").waitFor();
+      else await page.waitForLoadState("networkidle");
       await panel.getByLabel("資料模式").selectOption(mock?"mock_reconciliation":"module_data");
       await panel.getByLabel("分析起始日").fill(mock?"2026-12-01":"2026-12-10");
       await panel.getByLabel("分析結束日").fill(mock?"2027-01-01":"2026-12-11");
@@ -252,7 +255,10 @@ async function main() {
       });
       await step("denied",async ()=>{
         await open("sales");
-        await button("重試").click();
+        await Promise.all([
+          page.waitForResponse(r=>r.url().startsWith(origin+api+"metrics?") && r.status()===403),
+          button("重試").click()
+        ]);
         await panel.getByRole("alert").waitFor();
         await focus(panel.getByRole("alert"));
         assert.equal(await panel.locator("table,.analytics-drill,.analytics-economics").count(),0);
