@@ -648,3 +648,44 @@ exit 0。沿用 UX5-KPI-DEV-27 修復，未移入其程式或變更驗證、契�
 | `python3 scripts/validate_docs.py`、`python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 -m longhao_platform.main --check` | `39e59425` 通過，335 個操作、654 個 schema、76 個事件、14 個 SQL 檔語法、14 個模組載入。未執行正式 migration |
 
 候選的最後提交只更新本表。完整 SHA、同版 CI 與交接紀錄見 [PR #681](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/681) 及原生候選紀錄。
+
+## PR #681 第 3222d4a8 版獨審退回後的修正（2026-12-28）
+
+基底 `2a3368bcf5ddd06321de397378f39c1f663351a5`，退回候選 `3222d4a89242f3b16f9cb235bc7465f6c523e49e`。
+來源為 UX5-RESEARCH dispatch（generation `129b8ed35d8c4f0699c34e38c92a2e71`）所列獨審五項。
+程式及測試到 `b87f67bc8f52151ae748573f6ab2ad768a22517d`，後續只補本文件。
+交審 SHA 見 [PR #681](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/681) 與同版 handoff。
+
+| 觸發情境 | 修改與邊界 | 退回版 → 修正後的行為 |
+| --- | --- | --- |
+| 1 UC-07-B 成立後收到失敗回呼 | `apps/api/src/modules/report_signature/service.py` 的 `receive_analyst_signature` 以同租戶與原請求的 `established` 收據裁定 | 舊版 accepted → `1f22be1e` quarantined，S07.2 顯示 mismatch 與 provider_receipt_conflict。後續成功回呼仍隔離，新送簽 409，請求／簽章／發布為 1／0／0。無矛盾時可重新確認送簽 202 |
+| 2 UC-07-B 逾期查詢取得舊 pending | `workers/tasks/report_signature/tasks.py` 的 `SignatureExpiryReconciler._reconcile` 在同一交易核對原請求、狀態、到期、人工隔離與成立收據。只計入有實際轉移者 | 成立及矛盾兩種競態原均 expired=1 → `1f22be1e` 均 skipped=1，維持 established 或 mismatch，重送 409、1／0／0。一般逾期 expired=1，允許 202 |
+| 3 UC-07-B 單筆回應遺失 | `apps/admin/src/features/report_signature/SignWorkspace.tsx` 的 recover 在 `signatureRequestRecovery.ts` 核對原筆後開啟 S07.2。終態再依原關聯查授權詳情、核對版本並清鎖 | 舊版沒有查詢原簽署按鈕 → `f8ffa53d` 未重整即查原筆，取消後可重新查資格，確認框清空。等待、查詢失敗時保留鎖定，成功後不能重簽 |
+| 4 UC-06-C 已有報告且分析師收到補件 | `apps/admin/src/features/research/ResearchPanels.tsx` 的 IssueList 限現行版、可編修且有 resolve_issues 的分析師處理己方 answered 問題。沿用 useStep、If-Match、冪等鍵與後端職務裁定 | 舊版兩個情境均無輸入欄 → `150d6a88` 每題帶原 ID 送 issue-resolutions 或 return-to-source。正式路由驗證無關補件退回同題，跨職務 409、舊版 412、未解送簽 409，確認後 ready_to_sign、送簽 202 |
+| 5 UC-07-D 大量候選 | `SigningPackage.tsx` 的 batchScope、BatchList 與 `SignWorkspace.tsx` 的 signBatch 共用同一清單。其他候選至多 20 件時保留既有排除理由。超過時逐項標示本批範圍外，可指定簽署、排除或移出。任一修改須再確認 | 舊版主報告加 21 筆排除 → `57241e18` 起僅主報告、零排除，明選的排除才送 ID 與理由。測 20、21、199 個其他候選、含主報告至多 20 簽及 20 排除、替換其中一筆 |
+
+### 重現、回歸與限制
+
+在對應版本執行下列命令。舊版可用獨立的 git archive 解出退回候選，只覆蓋下列新增案例所屬測試檔，使用相同 admin 依賴。舊版 Python A 有 3 failed、2 passed，舊版 DOM C 分兩次跑（sole eligible 另跑），8 failed、1 passed，失敗均 exit 1。C 使用正式元件、合成 HTTP 及身分。A、B 使用 TestClient 正式路由、記憶體 repository 與假簽章供應商。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+# A、B、C
+python3 -B -m pytest -q --tb=short qa/test_ux_v5_research.py -k after_lookup
+python3 -B -m pytest -q --tb=short qa/test_ux_v5_research.py -k analyst_adjudicates
+node --test --test-name-pattern='analyst adjudicates|single lost|bounded batch' tests/modules/{research/ux5-research-page,report_signature/ux5-signing-outcome}.test.mjs
+# 回歸分組執行
+python3 -B -m pytest -q --tb=short tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+python3 -B -m pytest -q --tb=short qa/test_ux_v5_research.py
+node --test --test-concurrency=2 tests/modules/{research,report_signature,decision}/ux5-*.test.mjs apps/admin/tests/research-layout.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -p tsconfig.app.json --noEmit)
+node --check apps/admin/tests/research-layout.test.mjs
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+git diff --check 2a3368bc HEAD
+```
+
+- A 在 `1f22be1e` 5 passed，B 在 `150d6a88` 1 passed，C 在 `b87f67bc` 9 passed。另以臨時 stdin/stdout 將 JSDOM SignScreen 接上 TestClient（`48da3896`），lost_response 503、查回取消 200、重查資格，只有 signature 與 signature-query 各一次，1／0／0，exit 0。
+- Python 兩組合跑時同名 conftest 匯入衝突，收集 exit 2。拆開後簽章組 71 passed。QA 組在新增 B 前開始收集，35 passed，B 另列。兩組均在 1f22be1e 的後端程式上執行，exit 0。Starlette TestClient 有棄用警告。
+- DOM 首輪 383 passed、1 failed、2 skipped（exit 1）。`ux5-sign-screen-qualification.test.mjs` 原要求留在 S07.1，`21b1b1ac` 更新為檢查 S07.2、原筆鎖與核驗後清理。重跑含最後單筆邊界案例共 386 passed、2 skipped、0 failed。TypeScript、畫面案例語法、契約驗證（335 操作、654 schema、76 事件）、產生器一致性與 diff 檢查均 exit 0。
+- `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 均待同版正式驗收。VM 禁啟服務與瀏覽器，`apps/admin/tests/research-layout.test.mjs` 的 1440×900、1280×800 繁中 Chrome 案例跳過，已改為實際按送簽並模擬 503 後查詢。未跑 PG、外部供應商、正式發布或復原演練。本輪沿用原 API、事件與資料型別，沒有新增 migration，資料庫仍為提案。正式簽章方法、資格與覆核政策仍待公司及法遵核定。
