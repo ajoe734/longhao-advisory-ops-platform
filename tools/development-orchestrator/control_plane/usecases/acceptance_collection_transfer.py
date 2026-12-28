@@ -32,11 +32,14 @@ from control_plane.domain.dispatch_policy import (
     unsettled_failed_evidence_history_entry,
 )
 from control_plane.domain.task_records import _task_branch, task_is_dispatch_eligible_for_agent
+from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_worker
+from control_plane.usecases.chair_review_policy import pending_approval_items
 
 
 HOLD_FIELDS = tuple(dict.fromkeys((
     *TASK_DISPATCH_HOLD_FIELDS, *FAILED_EVIDENCE_HOLD_FIELDS,
     "paused", "operator_authorization_required", "requires_human_approval", "waiting_for",
+    "human_gate", "credential_gate", "credentials_gate", "production_gate", "deployment_gate", "external_data_gate",
 )))
 CLOSED_BLOCKER_STATUSES = frozenset({"done", "closed", "resolved"})
 # Each of these asks reassign for something other than a plain owner transfer.
@@ -79,6 +82,21 @@ def _is_settled_review(task: Mapping[str, Any], request: Mapping[str, Any]) -> b
     return True
 
 
+def _holds(task: Mapping[str, Any]) -> list[str]:
+    """What this record leaves to a person or an outside party."""
+    held = [name for name in HOLD_FIELDS if task.get(name)]
+    if str(task.get("gate_status") or "").strip().lower().startswith("pending"):
+        held.append("gate_status")
+    if task.get("task_class") in ("human_gate", "external"):
+        held.append("task_class")
+    tracks = task.get("completion_tracks") or {}
+    if not isinstance(tracks, Mapping) or any(
+            (track.get("status") if isinstance(track, Mapping) else track) == "external_wait"
+            for track in tracks.values()):
+        held.append("completion_tracks")
+    return held
+
+
 def acceptance_transfer_block(task: Any) -> str | None:
     """Why this record alone rules out an owner transfer, or None."""
     if not isinstance(task, Mapping):
@@ -110,17 +128,17 @@ def acceptance_transfer_block(task: Any) -> str | None:
     previous = task.get("previous_owners") or []
     if not isinstance(previous, list) or any(not isinstance(name, str) for name in previous):
         return "its previous_owners record is malformed"
+    # A seat may have moved without previous_owners. The handoff still names the author.
+    author = (task.get("candidate_review_handoff") or {}).get("owner") or task["owner"]
     if {task["reviewer"].strip().casefold(), approver.strip().casefold()} & {
-            name.strip().casefold() for name in previous}:
+            name.strip().casefold() for name in (*previous, author)}:
         return "its reviewer is a previous implementation owner"
     required = task.get("required_acceptance")
     evidence = task.get("acceptance_evidence") or {}
     if (not isinstance(required, list) or not isinstance(evidence, Mapping)
             or not any(str(key).strip() and not str(evidence.get(key) or "").strip() for key in required)):
         return "it has no outstanding required acceptance"
-    held = [name for name in HOLD_FIELDS if task.get(name)]
-    if str(task.get("gate_status") or "").strip().lower().startswith("pending"):
-        held.append("gate_status")
+    held = _holds(task)
     if held:
         return f"it is held by {', '.join(held)}"
     return None
@@ -133,6 +151,63 @@ def transferable_acceptance(task: Any) -> bool:
 def collection_branch(task: Mapping[str, Any]) -> str:
     """The branch the collection continues on, whoever owns it."""
     return str(task.get("execution_branch") or "").strip() or task["candidate_branch"].strip()
+
+
+def _named_tasks(record: Mapping[str, Any], workers: Mapping[str, Any]) -> set[str] | None:
+    """Every task a worker, pause or approval belongs to.
+
+    Coordination work has no task and gives an empty set. None means the record
+    does not say, so it may belong to any task.
+    """
+    run = record.get("worker_run_id")
+    if run is not None and not isinstance(run, str):
+        return None
+    names, coordination = [], False
+    for source in (record, workers.get(run) or {}):
+        snapshot = source.get("request_snapshot")
+        metadata = snapshot.get("metadata") if isinstance(snapshot, Mapping) else None
+        if (snapshot is not None and not isinstance(snapshot, Mapping)
+                or metadata is not None and not isinstance(metadata, Mapping)):
+            return None
+        snapshot, metadata = snapshot or {}, metadata or {}
+        payload = metadata.get("task")
+        names += [source.get("task_id"), snapshot.get("task_id"), metadata.get("dispatch_task_id"),
+                  payload.get("id") if isinstance(payload, Mapping) else None]
+        coordination |= str(metadata.get("mode") or "").strip().lower() in ("coordination", "planning")
+    if any(name is not None and not isinstance(name, str) for name in names):
+        return None
+    tasks = {name.strip() for name in names if name and name.strip()}
+    return tasks if tasks or coordination else None
+
+
+def guard_idle_runtime(task_id: str, state_file: Path | None, approval_file: Path | None) -> None:
+    """Refuse unless the dispatcher's own records show that nobody works on this task."""
+    loaded = []
+    for path in (state_file, approval_file):
+        if path is None or not path.is_file():
+            raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is missing")
+        try:
+            loaded.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Cannot verify active workers and approvals: {path.name}: {exc}") from exc
+    runtime, approvals = (value if isinstance(value, dict) else {} for value in loaded)
+    workers, pauses, pending = runtime.get("workers"), runtime.get("dispatch_pauses", []), approvals.get("pending")
+    if (not isinstance(workers, dict) or not isinstance(pauses, list) or not isinstance(pending, list)
+            or any(not isinstance(row, dict) for row in (*workers.values(), *pauses, *pending))):
+        raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is malformed")
+    # Only a finished attempt is known to have stopped.
+    running = [worker for worker in workers.values() if not is_terminal_worker(worker)]
+    for kind, rows in (("worker", running), ("dispatch pause", pauses),
+                       ("pending approval", pending_approval_items(approvals))):
+        for row in rows:
+            named = _named_tasks(row, workers)
+            if named is None:
+                raise SystemExit(f"Cannot verify that {task_id} is idle: a {kind} names no known task")
+            if task_id in named:
+                if kind == "worker":
+                    kind = "active worker lease" if is_active_worker(row) else (
+                        f"worker that is not known to have stopped, status {row.get('status')!r}")
+                raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has a {kind}")
 
 
 def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -202,6 +277,30 @@ def _is_task_worktree(name: str, checked_out: str, own_branches: set[str]) -> bo
     return False
 
 
+def _worktrees(root: Path) -> list[dict[str, str]]:
+    return [dict(line.partition(" ")[::2] for line in block.splitlines())
+            for block in _git(root, "worktree", "list", "--porcelain").split("\n\n") if block.strip()]
+
+
+def second_checkout(branch: str, root: Path, worktree_root: Path) -> str | None:
+    """Why the dispatcher would check this branch out again, or None.
+
+    It continues only in a worktree under its own root, outside the reviewers'
+    directory. Any other checkout stays writable beside the one it then adds.
+    """
+    used = [Path(entry["worktree"]).resolve() for entry in _worktrees(root)
+            if entry.get("branch") == f"refs/heads/{branch}"]
+    for path in used:
+        if not path.is_dir():
+            return f"the worktree {path} of its branch {branch} is missing but still registered"
+        if (path == root.resolve() or not path.is_relative_to(worktree_root)
+                or path.is_relative_to(worktree_root / "review")):
+            return f"its branch {branch} is checked out in {path}, where the new owner would not continue"
+    if len(used) > 1:
+        return f"its branch {branch} is checked out in {len(used)} worktrees"
+    return None
+
+
 def unsaved_work(task: Mapping[str, Any], root: Path) -> str | None:
     """Work on this task that the new owner could not see, or None."""
     # After an earlier transfer the collection continues in the first owner's worktree.
@@ -210,8 +309,7 @@ def unsaved_work(task: Mapping[str, Any], root: Path) -> str | None:
     own_branches = {_task_branch(agent, task["id"]) for agent in agents}
     branches = {*own_branches, task["candidate_branch"].strip(), collection_branch(task)}
     tips = []
-    for block in _git(root, "worktree", "list", "--porcelain").split("\n\n"):
-        entry = dict(line.partition(" ")[::2] for line in block.splitlines())
+    for entry in _worktrees(root):
         path = Path(entry.get("worktree") or root)
         checked_out = entry.get("branch", "").removeprefix("refs/heads/")
         if checked_out not in branches and not _is_task_worktree(path.name, checked_out, own_branches):
@@ -237,6 +335,7 @@ def guard_acceptance_transfer(
     reviewer: str,
     merge_status: str,
     root: Path,
+    worktree_root: Path,
 ) -> None:
     """Refuse unless only the owner of an idle, fully merged collection changes."""
     task_id = task["id"]
@@ -282,3 +381,6 @@ def guard_acceptance_transfer(
     reason = unsaved_work(task, root)
     if reason:
         refuse(f"{task['owner']} still has {reason}")
+    reason = second_checkout(branch, root, worktree_root)
+    if reason:
+        refuse(reason)

@@ -55,11 +55,12 @@ from control_plane.domain.dispatch_policy import (
     review_request_snapshot,
     unsettled_failed_evidence_history_entry,
 )
-from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_worker  # noqa: E402
+from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
 from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
     claim_snapshot,
     collection_branch,
     guard_acceptance_transfer,
+    guard_idle_runtime,
     transferable_acceptance,  # noqa: F401 - management preflight
 )
 from control_plane.usecases.chair_review_policy import pending_approval_items  # noqa: E402
@@ -222,12 +223,19 @@ def _append_jsonl_line(path: Path, line: str) -> None:
     with _hold_jsonl_lock(path):
         fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
         try:
-            written = 0
-            while written < len(payload):
-                chunk = os.write(fd, payload[written:])
-                if chunk == 0:
-                    raise OSError(f"short write while appending {path}")
-                written += chunk
+            written, start = 0, os.fstat(fd).st_size
+            try:
+                while written < len(payload):
+                    chunk = os.write(fd, payload[written:])
+                    if chunk == 0:
+                        raise OSError(f"short write while appending {path}")
+                    written += chunk
+            except BaseException:
+                # Part of a line can already read as a whole entry, and the next
+                # entry would join it. Take back these bytes and nobody else's.
+                if written and os.fstat(fd).st_size == start + written:
+                    os.ftruncate(fd, start)
+                raise
         finally:
             os.close(fd)
 
@@ -666,6 +674,23 @@ def delivery_is_merged(task: dict[str, Any]) -> bool:
         task.get("status") == "blocked" and bool(task.get("merge_sha")))
 
 
+def merged_review_outstanding(task: dict[str, Any]) -> bool:
+    """The assigned reviewer of a merged delivery still owes a decision. Blocking the
+    task does not settle it. Anything but a recorded decision counts as outstanding."""
+    request = task.get("acceptance_review_request")
+    return (
+        bool(task.get("merge_sha")) and request is not None and not is_failed_evidence_request(request)
+        and not (isinstance(request, dict) and request.get("state") in ("declined", "reopened"))
+    )
+
+
+def acceptance_review_view(task: dict[str, Any]) -> dict[str, Any]:
+    """The record an acceptance review is bound to. A blocker changes the status only."""
+    if task.get("status") == "blocked" and merged_review_outstanding(task):
+        return {**task, "status": "acceptance"}
+    return task
+
+
 def acceptance_complete(task: dict[str, Any]) -> bool:
     evidence = task.get("acceptance_evidence") or {}
     if not isinstance(evidence, dict):
@@ -753,6 +778,10 @@ def clear_candidate_evidence(task: dict[str, Any], *, preserve_failed_sha: bool 
         # A new candidate cannot inherit pending routing for invalidated source.
         # The original request remains in the append-only activity log.
         task.pop("acceptance_review_request", None)
+    if task.get("merge_sha") and task.get("owner_transfer_id"):
+        # Development after a transfer stays on the branch of the delivery. Until
+        # now its candidate_branch named it.
+        task["execution_branch"] = collection_branch(task)
     candidate_sha = task.get("candidate_sha") if preserve_failed_sha else None
     for key in (
         "candidate_sha",
@@ -944,6 +973,7 @@ def load_state() -> dict[str, Any]:
         state = default_state()
     else:
         state = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+    state = BoardState(state)
     state["status_authority_version"] = STATUS_AUTHORITY_VERSION
     state["status_authority_handshake"] = STATUS_AUTHORITY_HANDSHAKE
     sync_canonical_document_metadata(state)
@@ -1096,18 +1126,16 @@ def append_log(entry: dict[str, Any]) -> None:
     _append_jsonl_line(LOG_FILE, json.dumps(entry, ensure_ascii=False))
 
 
-# The activity log is shared and append-only, so an entry cannot be taken back
-# when the board is restored. A transfer is logged by sync_all, after the board.
-_UNSAVED_TRANSFER_LOGS: list[dict[str, Any]] = []
+class BoardState(dict):
+    """The board of one transaction and the log entries that wait until it is saved.
 
+    The shared log is append-only, so an entry cannot simply be taken back when
+    the board is restored. Entries of an abandoned transaction go with its state.
+    """
 
-def take_transfer_logs(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """Entries of the transfers in this state. Those of a failed transaction are dropped."""
-    entries = [entry for entry in _UNSAVED_TRANSFER_LOGS
-               if (get_task(state, entry["task_id"]) or {}).get("acceptance_transfer_id")
-               == entry["acceptance_transfer_id"]]
-    _UNSAVED_TRANSFER_LOGS.clear()
-    return entries
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.unsaved_logs: list[dict[str, Any]] = []
 
 
 def ensure_agent(name: str) -> dict[str, Any]:
@@ -1296,7 +1324,8 @@ def unblock_parent_resolution_fields(
     if not parent_id:
         return
     parent = get_task(state, parent_id)
-    if parent is None or parent.get("status") != "blocked" or parent.get("external_gate"):
+    if (parent is None or parent.get("status") != "blocked" or parent.get("external_gate")
+            or merged_review_outstanding(parent)):
         return
 
     resume_status = (
@@ -1913,7 +1942,6 @@ def sync_task_briefs(state: dict[str, Any]) -> None:
 
 
 def sync_all(state: dict[str, Any]) -> None:
-    transfer_logs = take_transfer_logs(state)
     sync_canonical_document_metadata(state)
     normalize_state_agents(state)
     validate_state(state)
@@ -1924,10 +1952,11 @@ def sync_all(state: dict[str, Any]) -> None:
     save_state(state)
     sync_task_briefs(state)
     logs = load_logs()
-    write_current_work(state, logs + transfer_logs)
+    unsaved_logs = getattr(state, "unsaved_logs", [])
+    write_current_work(state, logs + unsaved_logs)
     sync_dashboard()
-    for entry in transfer_logs:
-        append_log(entry)
+    while unsaved_logs:
+        append_log(unsaved_logs.pop(0))
 
 
 def mark_blockers_resolved(state: dict[str, Any], task_id: str) -> None:
@@ -2070,6 +2099,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
         if task.get("status") == "acceptance" and seat_changed:
             raise SystemExit("Use reassign to transfer an acceptance collection; its reviewer cannot change")
+        if merged_review_outstanding(task) and seat_changed:
+            raise SystemExit(f"{old_reviewer} must settle the pending acceptance review before a seat can change")
         task["owner"] = owner
         task["reviewer"] = reviewer
         if title:
@@ -2135,10 +2166,23 @@ def _runtime_guard_paths() -> tuple[Path | None, Path | None]:
     )
 
 
-def _guard_runtime_continuation_holds(task_id: str, *, required: bool = False) -> None:
+def _worker_worktree_root() -> Path:
+    """Where the dispatcher looks for the worktree in which a task continues."""
+    from common import load_json
+
+    settings: dict[str, Any] = {}
+    for name in ("config.json", "config.local.json"):
+        try:
+            data = load_json(ROOT / ".orchestrator" / name, default={})
+            settings.update((data.get("branch_strategy") or {}).get("worker_worktrees") or {})
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise SystemExit(f"Cannot verify where worktrees are kept: {name}: {exc}") from exc
+    # An absolute setting replaces ROOT here.
+    return (ROOT / Path(str(settings.get("root") or ".artifacts/worktrees/auto").strip()).expanduser()).resolve()
+
+
+def _guard_runtime_continuation_holds(task_id: str) -> None:
     state_file, approval_file = _runtime_guard_paths()
-    if required and any(path is None or not path.is_file() for path in (state_file, approval_file)):
-        raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is missing")
     runtime_state: dict[str, Any] = {}
     if state_file is not None and state_file.exists():
         try:
@@ -2148,22 +2192,11 @@ def _guard_runtime_continuation_holds(task_id: str, *, required: bool = False) -
         if not isinstance(loaded, dict):
             raise SystemExit("Cannot verify runtime state before engineering continuation: expected JSON object")
         runtime_state = loaded
-        if required and not (
-            isinstance(loaded.get("workers"), dict)
-            and all(isinstance(worker, dict) for worker in loaded["workers"].values())
-            and isinstance(loaded.get("dispatch_pauses", []), list)
-            and all(isinstance(pause, dict) and "task_id" in pause for pause in loaded.get("dispatch_pauses", []))
-        ):
-            raise SystemExit("Cannot verify active workers: runtime state is malformed")
         workers = runtime_state.get("workers") or {}
         if isinstance(workers, dict):
             for worker in workers.values():
                 if isinstance(worker, dict) and worker.get("task_id") == task_id and is_active_worker(worker):
                     raise SystemExit("Cannot continue engineering handoff while an active worker lease exists for this task")
-                # Only a finished attempt is known to have stopped.
-                if required and worker.get("task_id", task_id) == task_id and not is_terminal_worker(worker):
-                    raise SystemExit(
-                        f"Cannot verify that a worker of this task has stopped: status {worker.get('status')!r}")
         for pause in runtime_state.get("dispatch_pauses") or []:
             if isinstance(pause, dict) and pause.get("task_id") == task_id:
                 raise SystemExit("Task has an active dispatch pause; cannot continue engineering handoff")
@@ -2175,18 +2208,11 @@ def _guard_runtime_continuation_holds(task_id: str, *, required: bool = False) -
             raise SystemExit(f"Cannot verify approval queue before engineering continuation: {exc}") from exc
         if not isinstance(approval_state, dict):
             raise SystemExit("Cannot verify approval queue before engineering continuation: expected JSON object")
-        if required and not (
-            isinstance(approval_state.get("pending"), list)
-            and all(isinstance(item, dict) for item in approval_state["pending"])
-        ):
-            raise SystemExit("Cannot verify approvals: approval queue is malformed")
         workers = runtime_state.get("workers") if isinstance(runtime_state.get("workers"), dict) else {}
         for item in pending_approval_items(approval_state):
             if not isinstance(item, dict):
                 continue
             worker = workers.get(item.get("worker_run_id")) or {}
-            if required and not item.get("task_id") and not worker:
-                raise SystemExit("Cannot verify approvals: a pending approval names no known task")
             if task_id in (item.get("task_id"), worker.get("task_id") if isinstance(worker, dict) else None):
                 raise SystemExit("Task has a pending approval; cannot continue engineering handoff")
 
@@ -2428,8 +2454,9 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         guard_acceptance_transfer(
             state, task, owner=owner, reviewer=reviewer,
             merge_status=merge_reachability(str(task.get("merge_sha") or "")), root=ROOT,
+            worktree_root=_worker_worktree_root(),
         )
-        _guard_runtime_continuation_holds(task_id, required=True)
+        guard_idle_runtime(task_id, *_runtime_guard_paths())
         handoff_from, handoff_to = old_owner, owner
     elif continuing_failed_evidence:
         _, handoff_from, handoff_to = _validate_failed_evidence_continuation(
@@ -2490,10 +2517,10 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             prev_list.append(old_owner)
         task["previous_owners"] = prev_list
     if transferring_acceptance:
-        # Without it the dispatcher would start a new branch named after the new owner.
-        task["execution_branch"] = collection_branch(task)
-        # Owners and seconds repeat when a task goes back and forth. This does not.
-        task["acceptance_transfer_id"] = uuid.uuid4().hex
+        # Owners and seconds repeat when a task goes back and forth. This does not. It
+        # also tells the dispatcher to continue on the candidate branch. Management
+        # reads execution_branch and every *_acceptance_* field as delivery facts.
+        task["owner_transfer_id"] = uuid.uuid4().hex
         previous_update = parse_timestamp(task.get("last_update"))
         if previous_update is not None and previous_update >= parse_timestamp(timestamp):
             later = previous_update.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
@@ -2558,11 +2585,12 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         log_entry.update({
             "previous_owner": old_owner,
             "claim_snapshot": claim,
-            **{key: task[key] for key in ("acceptance_transfer_id", "candidate_sha", "candidate_generation",
+            **{key: task[key] for key in ("owner_transfer_id", "candidate_sha", "candidate_generation",
                                           "candidate_branch", "merge_sha")},
         })
-        _UNSAVED_TRANSFER_LOGS.append(log_entry)
-        return
+        if isinstance(state, BoardState):
+            state.unsaved_logs.append(log_entry)
+            return
     append_log(log_entry)
 
 
@@ -2586,6 +2614,11 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("status") != "blocked":
         raise SystemExit(f"{task_id} is not blocked")
+    if merged_review_outstanding(task):
+        raise SystemExit(
+            f"{canonical_agent_name(task.get('reviewer'))} must settle the pending acceptance review "
+            f"before {task_id} can resume"
+        )
     if not resume_basis:
         _guard_failed_evidence_review(task)
     request = task.get("acceptance_review_request")
@@ -3012,7 +3045,7 @@ def _require_acceptance_review_snapshot(
         supplied_snapshot = parse_json_env("ACCEPTANCE_REVIEW_SNAPSHOT_JSON")
     except (ValueError, TypeError) as exc:
         raise SystemExit(f"Invalid ACCEPTANCE_REVIEW_SNAPSHOT_JSON: {exc}") from exc
-    snapshot = review_request_snapshot(task, supplied_snapshot)
+    snapshot = review_request_snapshot(acceptance_review_view(task), supplied_snapshot)
     if snapshot is None:
         raise SystemExit("Review requires a locked acceptance candidate or a current failed evidence handoff")
     if supplied_snapshot != snapshot:
@@ -3053,7 +3086,7 @@ def command_request_acceptance_review(state: dict[str, Any], args: list[str]) ->
             if (blocker.get("task_id") == task_id and blocker.get("status") == "open"
                     and (blocker.get("owner"), blocker.get("waiting_for")) != (task["owner"], task["reviewer"])):
                 raise SystemExit("A different open blocker is holding this task")
-    if pending_acceptance_review(task):
+    if pending_acceptance_review(acceptance_review_view(task)):
         raise SystemExit("An acceptance review request is already pending; await the assigned reviewer")
     request = {
         **snapshot, "request_id": uuid.uuid4().hex, "state": "pending",
@@ -3066,7 +3099,7 @@ def command_request_acceptance_review(state: dict[str, Any], args: list[str]) ->
 
 def _require_pending_acceptance_review(task: dict[str, Any], request_id: str) -> dict[str, Any]:
     snapshot = _require_acceptance_review_snapshot(task)
-    request = pending_acceptance_review(task)
+    request = pending_acceptance_review(acceptance_review_view(task))
     if (request is None or request_id != request["request_id"]
             or any(request.get(k) != v for k, v in snapshot.items())):
         raise SystemExit("Acceptance review request changed; discard stale decision")
@@ -3120,7 +3153,7 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     if reviewed_sha and reviewed_sha != str(task.get("candidate_sha") or ""):
         raise SystemExit("REVIEWED_SHA must match the candidate being reopened")
     request = task.get("acceptance_review_request")
-    if task.get("status") == "acceptance" and request is not None:
+    if acceptance_review_view(task).get("status") == "acceptance" and request is not None:
         if not isinstance(request, dict) or request.get("state") not in ("declined", "reopened"):
             request = _require_pending_acceptance_review(task, os.environ.get("ACCEPTANCE_REVIEW_REQUEST_ID", ""))
             _resolve_acceptance_review(task, request, "reopened", message)
@@ -4187,6 +4220,10 @@ class _StatusCommandExecutor(TaskBoardCommandExecutor):
             task = get_task(state, args[0]) or {}
             if is_failed_evidence_request(task.get("acceptance_review_request")):
                 raise SystemExit("This worker was not dispatched for the failed evidence request")
+        if command == "reopen" and args:
+            # A blocker does not relax who may consume a pending acceptance review.
+            state = {**state, "tasks": [
+                acceptance_review_view(task) if task.get("id") == args[0] else task for task in state["tasks"]]}
         TaskBoardCommandExecutor._guard_worker_command(state, command, args)
 
 
