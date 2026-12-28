@@ -55,6 +55,11 @@ from control_plane.domain.dispatch_policy import (
     unsettled_failed_evidence_history_entry,
 )
 from control_plane.domain.worker_lifecycle import is_active_worker  # noqa: E402
+from control_plane.usecases.acceptance_collection_transfer import (  # noqa: E402
+    claim_snapshot,
+    guard_acceptance_transfer,
+    transferable_acceptance,  # noqa: F401 - management preflight
+)
 from control_plane.usecases.chair_review_policy import pending_approval_items  # noqa: E402
 from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
@@ -2102,8 +2107,10 @@ def _runtime_guard_paths() -> tuple[Path | None, Path | None]:
     )
 
 
-def _guard_runtime_continuation_holds(task_id: str) -> None:
+def _guard_runtime_continuation_holds(task_id: str, *, required: bool = False) -> None:
     state_file, approval_file = _runtime_guard_paths()
+    if required and any(path is None or not path.is_file() for path in (state_file, approval_file)):
+        raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is missing")
     runtime_state: dict[str, Any] = {}
     if state_file is not None and state_file.exists():
         try:
@@ -2113,6 +2120,12 @@ def _guard_runtime_continuation_holds(task_id: str) -> None:
         if not isinstance(loaded, dict):
             raise SystemExit("Cannot verify runtime state before engineering continuation: expected JSON object")
         runtime_state = loaded
+        if required and not (
+            isinstance(loaded.get("workers"), dict)
+            and all(isinstance(worker, dict) for worker in loaded["workers"].values())
+            and isinstance(loaded.get("dispatch_pauses", []), list)
+        ):
+            raise SystemExit("Cannot verify active workers: runtime state is malformed")
         workers = runtime_state.get("workers") or {}
         if isinstance(workers, dict):
             for worker in workers.values():
@@ -2129,6 +2142,11 @@ def _guard_runtime_continuation_holds(task_id: str) -> None:
             raise SystemExit(f"Cannot verify approval queue before engineering continuation: {exc}") from exc
         if not isinstance(approval_state, dict):
             raise SystemExit("Cannot verify approval queue before engineering continuation: expected JSON object")
+        if required and not (
+            isinstance(approval_state.get("pending"), list)
+            and all(isinstance(item, dict) for item in approval_state["pending"])
+        ):
+            raise SystemExit("Cannot verify approvals: approval queue is malformed")
         workers = runtime_state.get("workers") if isinstance(runtime_state.get("workers"), dict) else {}
         for item in pending_approval_items(approval_state):
             if not isinstance(item, dict):
@@ -2346,18 +2364,24 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"{task_id} owner changed before reassignment")
     if expected_reviewer and expected_reviewer != old_reviewer:
         raise SystemExit(f"{task_id} reviewer changed before reassignment")
+    claim = os.environ.get("TASK_CLAIM_SNAPSHOT")
+    if claim is not None and claim != claim_snapshot(task):
+        raise SystemExit(f"{task_id} changed after the claim snapshot was taken")
 
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
     status = str(task.get("status") or "").lower()
-    if owner_changed and status not in {"backlog", "todo", "in_progress"}:
+    transferring_acceptance = status == "acceptance" and not reviewer_changed
+    if owner_changed and not transferring_acceptance and status not in {"backlog", "todo", "in_progress"}:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
     if reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
         raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is {status}")
 
     request = task.get("acceptance_review_request")
     supplied_snapshot_raw = os.environ.get("ACCEPTANCE_REVIEW_SNAPSHOT_JSON", "").strip()
-    continuing_failed_evidence = is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
+    continuing_failed_evidence = not transferring_acceptance and (
+        is_failed_evidence_request(request) or bool(supplied_snapshot_raw)
+    )
 
     handoff_to = ""
     handoff_from = ""
@@ -2365,7 +2389,14 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     previous_generation: str | None = None
     new_generation: str | None = None
 
-    if continuing_failed_evidence:
+    if transferring_acceptance:
+        guard_acceptance_transfer(
+            state, task, owner=owner, reviewer=reviewer,
+            merge_status=merge_reachability(str(task.get("merge_sha") or "")), root=ROOT,
+        )
+        _guard_runtime_continuation_holds(task_id, required=True)
+        handoff_from, handoff_to = old_owner, owner
+    elif continuing_failed_evidence:
         _, handoff_from, handoff_to = _validate_failed_evidence_continuation(
             state,
             task,
@@ -2418,11 +2449,11 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             owner=owner,
             reviewer=reviewer,
         )
-        if owner_changed and old_owner:
-            prev_list = list(task.get("previous_owners", []) or [])
-            if old_owner.strip().casefold() not in {str(v).strip().casefold() for v in prev_list}:
-                prev_list.append(old_owner)
-            task["previous_owners"] = prev_list
+    if (continuing_failed_evidence or transferring_acceptance) and owner_changed and old_owner:
+        prev_list = list(task.get("previous_owners", []) or [])
+        if old_owner.strip().casefold() not in {str(v).strip().casefold() for v in prev_list}:
+            prev_list.append(old_owner)
+        task["previous_owners"] = prev_list
 
     task["owner"] = owner
     task["reviewer"] = reviewer
@@ -2430,7 +2461,10 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         task["status"] = "todo"
         clear_candidate_evidence(task)
     task["last_update"] = timestamp
-    task["next"] = message
+    # A claim-bound transfer hands over the current instructions unchanged.
+    # Its message stays in the activity log.
+    if claim is None or continuing_failed_evidence or not task.get("next"):
+        task["next"] = message
     task.setdefault("candidate_lifecycle_version", 1)
 
     evidence_ref = os.environ.get("TASK_EVIDENCE_REF", "").strip()
@@ -2475,6 +2509,12 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             "candidate_generation": new_generation,
             "candidate_sha": task.get("candidate_sha"),
             "candidate_branch": task.get("candidate_branch"),
+        })
+    if transferring_acceptance:
+        log_entry.update({
+            "previous_owner": old_owner,
+            "claim_snapshot": claim,
+            **{key: task[key] for key in ("candidate_sha", "candidate_generation", "candidate_branch", "merge_sha")},
         })
     append_log(log_entry)
 
@@ -3972,13 +4012,15 @@ def command_prompt(state: dict[str, Any], _args: list[str]) -> None:
 def command_show(state: dict[str, Any], args: list[str]) -> None:
     """Print ONE task as JSON. Cheap alternative to ``Read ai-status.json``
     (which is ~2 MB and burns ~500K input tokens every time a worker reads
-    it). Usage: ``show <TASK-ID>``."""
+    it). Usage: ``show <TASK-ID>``. With ``--claim-snapshot`` it prints only
+    the value that binds a later ``reassign`` to this exact record."""
     if not args:
-        raise SystemExit("Usage: show <task-id>")
+        raise SystemExit("Usage: show <task-id> [--claim-snapshot]")
     task_id = args[0].strip()
     for task in state.get("tasks", []) or []:
         if str(task.get("id") or "").strip() == task_id:
-            print(json.dumps(task, ensure_ascii=False, indent=2))
+            print(claim_snapshot(task) if "--claim-snapshot" in args[1:]
+                  else json.dumps(task, ensure_ascii=False, indent=2))
             return
     raise SystemExit(f"Task not found: {task_id}")
 
