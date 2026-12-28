@@ -108,7 +108,7 @@ const ok = (body) => Response.json(body);
 const failed = (code, status) => Response.json({ code }, { status });
 const lost = () => { throw new TypeError("synthetic network failure"); };
 
-async function setupScreen(t, { showWithdrawal = false, detail, authorization, withdrawable, portfolio, decision, list } = {}) {
+async function setupScreen(t, { showWithdrawal = false, detail, authorization, withdrawable, portfolio, decision, list, privacy, review } = {}) {
   const dom = new JSDOM("<main></main>");
   const { window } = dom;
   Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -144,9 +144,11 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
   // that merely happened to both land).
   const decisionKeys = [];
   const fetcher = async (url, options = {}) => {
+    if (url === `${BASE}/${CONTRACT}/remaining-review-resolutions` && review) return review(options);
     if (url === BASE) { calls.list++; return listQueue(); }
     if (url === `${BASE}/withdrawable-authorizations`) { calls.withdrawable++; return withdrawableQueue(); }
     if (url === `${BASE}/${CONTRACT}`) { calls.detail++; return detailQueue(); }
+    if (url === `${BASE}/${CONTRACT}/privacy-requests` && privacy) return privacy(options);
     if (url === `${BASE}/${CONTRACT}/authorization`) {
       calls.authorization++;
       authorizationKeys.push(options.headers["Idempotency-Key"]);
@@ -2419,3 +2421,59 @@ for (const access of ["owned", "empty", "refused"]) {
     assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
   });
 }
+
+test("the independent owner list submits a deletion request without an active service read", async t => {
+  const row = { contract_id: CONTRACT, version: 7, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
+  const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
+  const empty = () => ok({ items: [], next_cursor: null });
+  const posts = [];
+  await setupScreen(t, {
+    showWithdrawal: true, list: [empty, empty],
+    withdrawable: [() => ok(page), () => ok({ ...page, items: [{ ...row, version: 8 }] })],
+    privacy: options => {
+      posts.push(options);
+      return ok({ contract_id: CONTRACT, version: 8 });
+    },
+  });
+  await until(() => button("送出歷史資料刪除申請"));
+  const input = find("input[name=reason]");
+  await act(async () => input.closest("details").querySelector("summary").click());
+  input.value = "  契約已終止  ";
+  await click("送出歷史資料刪除申請");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].headers["If-Match"], '"7"');
+  assert.ok(posts[0].headers["Idempotency-Key"]);
+  assert.deepEqual(JSON.parse(posts[0].body), { kind: "delete", reason: "契約已終止" });
+});
+
+test("contract review retains the exact resolution, workspace version and key after receipt loss", async t => {
+  const posts = [];
+  const review = { review_id: "withdrawal-v3", reason: "member_withdrew_consent", recorded_at: "2026-12-27", remaining_scopes: [] };
+  await setupScreen(t, {
+    detail: [
+      () => ok(workspace(5, null, { allowed_actions: ["resolve_member_remaining_review"], remaining_reviews: [review] })),
+      () => ok(workspace(6, null, { allowed_actions: [] })),
+    ],
+    review: options => {
+      posts.push(options);
+      return posts.length === 1 ? lost() : ok({ contract_id: CONTRACT, version: 6 });
+    },
+  });
+  await openWorkspaceDetail();
+  await until(() => button("核定剩餘服務"));
+  const input = button("核定剩餘服務").form.querySelector("input");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, "保留訂閱");
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await click("核定剩餘服務");
+  await until(() => button("重送原請求"));
+  await click("重送原請求");
+  await until(() => !button("核定剩餘服務"));
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].headers["If-Match"], '"5"');
+  assert.ok(posts[0].headers["Idempotency-Key"]);
+  assert.deepEqual(posts[1].headers, posts[0].headers);
+  assert.equal(posts[1].body, posts[0].body);
+  assert.deepEqual(JSON.parse(posts[0].body), { review_id: review.review_id, resolution_note: "保留訂閱" });
+});

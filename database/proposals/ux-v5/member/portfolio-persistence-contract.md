@@ -83,3 +83,20 @@ runtime.include_router(create_member_portfolio_router(runtime, service))
 - 保存期限與刪除政策。收據目前設為不過期，清理須先協調。
 - `longhao_audit` 是否需要讀取這四張表。本提案沒有授予。
 - 工作區清單每個契約各讀一次資料庫。契約量大時應改成批次讀取，這需要修改 `service.py`。
+
+## UX5-MEMBER-DEV-13 擴充（尚未套用）
+
+- `contract.member_portfolio_authorization` 的 `scopes` CHECK 擴充允許 `'internal_business_analysis'`（G16）。
+- `contract.member_portfolio_workspace` 新增可空 `source_conflict jsonb` 欄位並授予 `longhao_m02` INSERT/UPDATE（G8）。
+- 新增 `contract.member_portfolio_agent_claim`（`PRIMARY KEY (tenant_id, agent_ref)`），在資料庫交易層阻止跨會員並行共用同一專屬 `agent_ref`（G2）。
+- 新增三張僅追加（append-only）歷史表，皆啟用強制 RLS 與不可變觸發器並計入 `workspace_version` 連續性核對：`contract.member_portfolio_reference_request`（G21）、`contract.member_portfolio_data_request`（G6）、`contract.member_portfolio_discrepancy`（G18）。
+- `PostgresRepository._connection` 檢查的強制 RLS 表數由 8 增為 12。
+
+### DEV-13 第四輪增補
+
+最終提案覆蓋 15 張強制 RLS 表。除上述表外，會員刪除請求進入 `member_portfolio_privacy_request`，契約側待辦進入 `member_portfolio_remaining_review`，契約角色核定的結果進入 `member_portfolio_review_resolution`。最後一張表按租戶及 review_id 唯一，引用原待辦，與工作區版本、稽核、outbox、冪等回執同一交易。核定不會刪除原評估或代替隱私案件的審核。
+
+- 服務暫停或終止各依事件 ID 產生獨立交接。重放相同事件沿用原交接。既存交接不重編。
+- 工作區 `source_conflict.history` 保存較早的核定與來源 ID。只向畫面傳目前矛盾。差異案 payload 的私有欄位保存來源快照及當時讀者可驗的對帳版次和摘要，HTTP 投影排除私有欄位。未知基準不得直接核成更正版。
+- 未知建立回執及錯配均阻止重新建立，查詢仍待定不寫入新版本。既有錯配資料應先核對原建立請求，勿重發。
+- 僅用於從既有 migration 起建的隔離測試庫。已部署舊提案的庫需要 steward 另行核對升級與歷史回填，不能重跑整份提案。
