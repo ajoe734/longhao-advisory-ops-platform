@@ -413,7 +413,7 @@ class SigningDesk:
             **version.to_api([]), "title": title, "blocked_reason": blocked,
             "recommendation_actions": list(service.recommendation_actions(version.tenant_id, version.recommendation_version_ids))
             if service.recommendation_actions else [],
-        } for version, title, blocked in service.repository.read(read)]
+        } for version, title, blocked in service.with_recommendations(lambda: service.repository.read(read))]
 
     def _blocked(self, state: StoreState, context: ActorContext, version: ReportVersion) -> str | None:
         if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
@@ -487,7 +487,7 @@ class SigningDesk:
 
         service._verify_qualification(context, credential_id, correlation_id)
         try:
-            _, replayed = service.repository.atomic(freeze)
+            _, replayed = service.with_recommendations(lambda: service.repository.atomic(freeze))
         except DomainError as exc:
             service._audit_failure(context, BATCH, correlation_id, exc.code)
             raise

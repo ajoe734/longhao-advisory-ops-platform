@@ -246,6 +246,8 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
         m07_service = world.service("M07", "service")
         if m07_service is not None and "M08" in world.modules:
             m08_repo = world.modules["M08"].repository
+            # M08 can read M07 on publication. Always take these locks in that order.
+            m07_service.with_recommendations = lambda command: m08_repo.read(lambda _: command())
             m07_service.recommendation_actions = lambda tenant, ids: m08_repo.read(
                 lambda state: [state.versions[tenant, key].action for key in ids if (tenant, key) in state.versions]
             )

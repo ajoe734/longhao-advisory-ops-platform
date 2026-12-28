@@ -142,6 +142,8 @@ class ReportSignatureService:
         # BIZ-RES-01 is pending. Until a policy is approved every report needs the second review.
         self.requires_compliance_review = requires_compliance_review or (lambda report, decision_scope: True)
         self.recommendation_actions = recommendation_actions
+        # Composition may hold the publication snapshot outside the report transaction.
+        self.with_recommendations = lambda command: command()
         self.assets = assets
         self.review_cases = review_cases
         self.candidates = candidates
@@ -195,7 +197,7 @@ class ReportSignatureService:
         """Check the target before object lookups or provider calls, then again at commit."""
         if self.report_access is not None:
             try:
-                self.repository.read(lambda state: self._check_access(state, context, operation, request))
+                self.with_recommendations(lambda: self.repository.read(lambda state: self._check_access(state, context, operation, request)))
             except DomainError as exc:
                 self._audit_failure(context, operation, correlation_id, exc.code)
                 raise
@@ -255,6 +257,7 @@ class ReportSignatureService:
         idempotency_key: str,
         correlation_id: str | None = None,
         research_intake_only: bool = False,
+        link_recommendations: Callable[[str], None] | None = None,
     ) -> ServiceResponse:
         report_id = require_uuid(report_id, "report_id")
         self._authorize_staff(context, {"analyst"})
@@ -342,8 +345,17 @@ class ReportSignatureService:
                     superseded.updated_at = now
             version_number = 1 + sum(1 for (tenant, _), item in state.versions.items() if tenant == context.tenant_id and item.report_id == report_id)
             bundle_manifest_asset_id, bundle_manifest_sha256 = self.assets.write(context.tenant_id, bundle_manifest)
+            # The same scope retry must reference the same report even after a lost M08 response.
+            version_id = new_id()
+            if link_recommendations is not None:
+                from uuid import NAMESPACE_URL, uuid5
+
+                version_id = str(uuid5(NAMESPACE_URL, f"longhao:scope:{context.tenant_id}:{report_id}:{idempotency_key}"))
+                if (context.tenant_id, version_id) in state.versions:
+                    raise ConflictError("report version already exists", code="version_conflict")
+                link_recommendations(version_id)
             version = ReportVersion(
-                id=new_id(), tenant_id=context.tenant_id, report_id=report_id, version_number=version_number,
+                id=version_id, tenant_id=context.tenant_id, report_id=report_id, version_number=version_number,
                 source_candidate_id=source_candidate_id, source_artifact_ref=source_artifact_ref,
                 report_asset_id=report_asset_id, report_content_sha256=report_content_sha256,
                 bundle_manifest_asset_id=bundle_manifest_asset_id, bundle_manifest=bundle_manifest,
@@ -576,7 +588,7 @@ class ReportSignatureService:
             self._check_access(state, context, "request_analyst_signature", {"report_version_id": report_version_id})
             return self._signable_version(state, context, report_version_id, expected_version)
 
-        version = self.repository.read(target)
+        version = self.with_recommendations(lambda: self.repository.read(target))
         status = self._preview_qualification(context, version, credential_id)
 
         def result(state: StoreState) -> ServiceResponse:
@@ -597,7 +609,7 @@ class ReportSignatureService:
                 "required_review_ids": current.required_review_ids,
             }, etag=self._etag(current.version))
 
-        return self.repository.read(result)
+        return self.with_recommendations(lambda: self.repository.read(result))
 
     def _preview_qualification(self, context: ActorContext, version: ReportVersion, credential_id: str) -> str:
         if self.eligibility is None or self.qualifications is None:
@@ -718,7 +730,7 @@ class ReportSignatureService:
             return request.id, None
 
         try:
-            reserved_id, replay = self.repository.atomic(reserve)
+            reserved_id, replay = self.with_recommendations(lambda: self.repository.atomic(reserve))
         except DomainError as exc:
             self._audit_failure(context, "request_analyst_signature", correlation_id, exc.code)
             raise
@@ -1287,7 +1299,7 @@ class ReportSignatureService:
             return outcome, False
 
         try:
-            outcome, replayed = self.repository.atomic(transaction)
+            outcome, replayed = self.with_recommendations(lambda: self.repository.atomic(transaction))
         except DomainError as exc:
             self._audit_failure(context, operation, correlation_id, exc.code)
             raise
@@ -1316,7 +1328,7 @@ class ReportSignatureService:
             self._check_access(state, context, operation, request)
             return state.idempotency.get(receipt_key)
 
-        receipt = self.repository.read(lookup)
+        receipt = self.with_recommendations(lambda: self.repository.read(lookup))
         if not receipt:
             return None
         if receipt.request_sha256 != fingerprint:

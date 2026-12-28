@@ -317,12 +317,29 @@ class ResearchWorkbench:
         if stop:
             raise ConflictError(stop[1], code=stop[0])
 
+    def _linked_recommendations(self, version) -> bool:
+        ids = set(version.recommendation_version_ids)
+        if not ids or ids != {key for message in version.channel_texts for key in message["recommendation_version_ids"]}:
+            return False
+
+        def linked(state):
+            return all(
+                (row := state.versions.get((version.tenant_id, key))) is not None
+                and (row.tenant_id, row.id, row.source_candidate_id) == (version.tenant_id, key, version.source_candidate_id)
+                and version.id in row.supporting_report_version_ids
+                for key in ids
+            )
+
+        return self._binding("M08").repository.read(linked)
+
     def signing_stop(self, case, version, *, signing: bool) -> tuple[str, str] | None:
         """What on the research page still stands between this version and a signature."""
         open_issues = [row for row in issue_log.unresolved(self._issues(case)) if version is None
                        or row["version_number"] is None or row["version_number"] <= version.version_number]
         if open_issues:
             return "research_issues_open", f"仍有 {len(open_issues)} 項退修問題未解決，請回研究頁處理。"
+        if version and not version.research_intake_only and not self._linked_recommendations(version):
+            return "research_recommendation_missing", "建議版本或報告連結不完整，請回研究頁核對發布範圍。"
         if version is None or case.assignee_id is None:
             return None
         if self._takeover(case, version)["required"]:
@@ -1411,6 +1428,23 @@ class ResearchWorkbench:
             publication_context = PublicationActorContext(
                 str(principal.tenant_id), str(principal.actor_id), principal.roles, purpose="research_publication_scope",
             )
+
+            def link_recommendations(report_version_id: str) -> None:
+                recommendation = publication_service.create_recommendation_version(
+                    publication_context, series["id"], {
+                        "action": body["action"], "rationale": body["rationale"],
+                        "client_version_id": reserved_recommendation_id,
+                        "supporting_report_version_ids": [report_version_id],
+                        "valid_from": body["valid_from"], "valid_until": body["valid_until"],
+                        "source_candidate_id": scope.case.candidate_id,
+                        **({"supersedes_version_id": body["supersedes_recommendation_version_id"]}
+                           if body.get("supersedes_recommendation_version_id") else {}),
+                    }, expected_version=series["version"], idempotency_key=f"research-publication-version:{fingerprint}",
+                    correlation_id=correlation,
+                ).data
+                if recommendation["id"] != reserved_recommendation_id:
+                    raise PlatformError(503, "RESEARCH_PUBLICATION_LINK_UNCONFIRMED", "發布版本未保留簽章包的建議版次。", retryable=True)
+
             try:
                 series = publication_service.create_recommendation_series(publication_context, {
                     "instrument_ref": {**instrument, "instrument_type": self._report_instrument_type(report)},
@@ -1436,24 +1470,12 @@ class ResearchWorkbench:
                     **({"common_reading": body["common_reading"]} if body.get("common_reading") else {}),
                     "valid_from": body["valid_from"], "valid_until": body["valid_until"],
                     "supersedes_version_id": version.id,
-                }, expected_version=report.version, idempotency_key=f"research-publication-report:{fingerprint}",
+                }, expected_version=report.version, idempotency_key=f"research-publication-report:{fingerprint}", link_recommendations=link_recommendations,
                     correlation_id=correlation)).data
-                recommendation = publication_service.create_recommendation_version(
-                    publication_context, series["id"], {
-                        "action": body["action"], "rationale": body["rationale"],
-                        "client_version_id": reserved_recommendation_id,
-                        "supporting_report_version_ids": [formal["id"]],
-                        "valid_from": body["valid_from"], "valid_until": body["valid_until"],
-                        "source_candidate_id": scope.case.candidate_id,
-                        **({"supersedes_version_id": body["supersedes_recommendation_version_id"]}
-                           if body.get("supersedes_recommendation_version_id") else {}),
-                    }, expected_version=series["version"], idempotency_key=f"research-publication-version:{fingerprint}",
-                    correlation_id=correlation,
-                ).data
+            except TimeoutError as exc:
+                raise PlatformError(503, "RESEARCH_PUBLICATION_LINK_UNCONFIRMED", "建議版本待確認，請重試原操作。", retryable=True) from exc
             except (DomainError, PublicationDomainError) as exc:
                 raise PlatformError(exc.status, exc.code, "正式發布範圍未被接受。", retryable=exc.retryable) from exc
-            if recommendation["id"] != reserved_recommendation_id:
-                raise PlatformError(503, "RESEARCH_PUBLICATION_LINK_UNCONFIRMED", "發布版本未保留簽章包的建議版次。", retryable=True)
             value, etag = self._view(principal, scope, formal["id"])
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
             return value, etag, False
