@@ -262,7 +262,7 @@ Node 22.23.5 在新舊重建根目錄跑 `npm run build --prefix apps/admin && n
 
 ## DEV-FIX-8EEC1887D0A0D0D6 釘選畫面重建
 
-接回 UX4-UAT-DEV-9 的 `.github/workflows/ci.yml:125–128,299–305`。ux5-uat 預設淺取且不保留憑證，DOM 命令收錄本測試。原卡候選與外部驗收不變。以下為 Node 22.23.5、Git 2.43.0 的本機結果，舊版 `04403c090d633c0a865cdd1f23fa7d3928461351`，實作錨點 `ac55dd9e22067f01b23bc18227fddddacdf4bb20`。最終候選依 PR head 與 handoff，Codex 獨審和必要 CI 另由同版 lifecycle 記錄。
+接回 UX4-UAT-DEV-9 的 `.github/workflows/ci.yml:125–128,299–305`。ux5-uat 預設淺取且不保留憑證，DOM 命令收錄本測試。原卡候選與外部驗收不變。以下為 Node 22.23.5、Git 2.43.0 的本機結果，舊版 `04403c090d633c0a865cdd1f23fa7d3928461351`，實作錨點 `ac55dd9e22067f01b23bc18227fddddacdf4bb20`。最終候選依 PR head 與 handoff，Claude 獨審和必要 CI 另由同版 lifecycle 記錄。
 
 舊版深度 1 缺少基準，`hasBase` 選用已漂移的 HEAD，且七檔核對受條件限制。修正前 TAP 節錄（exit 1）如下。
 
@@ -334,7 +334,7 @@ snap | diff "$d/source.pre" -
 
 ### ux5-uat 的 Node 測試盤點
 
-在 #696 的 `36913956f3c73046ddf19a8967dd641733926d9b` 按 CI 第 299–302 行展開 143 個入口。以下 Bash 列出每檔命中或未命中，供同步 dev 後重查。這是靜態盤點，未執行整套 UAT。
+在 #696 的合併版 `df717454337b25874f9256b0a460cfa8ff92fc21` 按 CI 第 299–302 行展開 143 個入口。以下 Bash 列出每檔命中或未命中，供同步 dev 後重查。這是靜態盤點，未執行整套 UAT。
 
 ```bash
 files=(apps/admin/tests/*.test.mjs apps/admin/tests/{workbench-return-focus,recovery-return-focus,research-revision-validation}.mjs tests/modules/*/ux5-*.test.mjs)
@@ -357,3 +357,28 @@ grep -EL "$pattern" "${files[@]}"
 
 - `tests/diagnostics/ux5-acceptance-host-patch.test.mjs:26`、`tests/diagnostics/ux5-sales-row-host-patch.test.mjs:17`、`tests/diagnostics/test_ux5_bonus_complete_flow.py:22`、`tests/diagnostics/test_ux5_governance_events_patch.py:65` 直接 archive 固定版。
 - `tests/diagnostics/test_ux5_payables_contracts_patch.py:63–65`、`tests/modules/refund/refund_candidate.py:26–27,53–54` 在副本 checkout 指定提交。`tools/ux4-uat-operations-windows/run_operations.py:1054–1056` 淺層時拒絕略過檢查，未替換重建基準。
+
+### #696 同步 #692 後的逐項複驗
+
+從 `f8b97abcba7bae21aa2c34558159f4f5ac1f529b` 普通合併 dev `640649903569935fa3451967f363dddb0c3f2010`，得到 `df717454337b25874f9256b0a460cfa8ff92fc21`。以 `git merge-base --is-ancestor` 核對 dev（exit 0）。`git rev-parse HEAD:tests/modules/refund/ux5-refund-candidate.test.mjs origin/dev:tests/modules/refund/ux5-refund-candidate.test.mjs` 兩者均為 `f63017c820089142751616409ccd9adbaace5c5e`，與 #692 最終 head 相同。相對 dev 僅本文件有差異。
+
+- #692 舊版 `483c93246d73a1cf0aeacc69bf93283753849e60` 的 [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52318781277/job/161807866281) 曾在 finance.tsx:9 失敗。最終 head `639bb8a5ec6aa7efaab7a5d53ebc6682585a5134` 的 [完整檢查 52358703905](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52358703905) 成功，6 個 job 成功、0 失敗、quick-checks 略過。[ux5-uat 161944796219](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52358703905/job/161944796219) 成功，DOM TAP 3750 pass、0 fail、0 skip、0 todo。查核命令為 `gh run view 52358703905 --json headSha,conclusion,jobs` 及 `gh run view 52358703905 --job 161944796219 --log`。
+- 在合併版執行上方 Bash（本機 origin，整段 exit 0）。舊淺副本重現上列 finance.tsx:9 錯誤。基準不可得、補丁末尾追加文字分別命中上表錯誤。三次各 0 pass、1 fail、0 skip、exit 1。完整與 depth=1 各 5 pass、0 fail、0 skip、exit 0，涵蓋 S16.1 收據選取與角色限制、S16.2 單次送出與未知狀態唯讀、補件確認、拒絕確認、S16.3 通知版本與回覆權限。兩份 trace 各 7 次 hash-object，補丁摘要及固定 tree 斷言均通過。來源、完整、淺層三處 snap 比對均 exit 0，淺層旗標依序維持 false、false、true。
+- `python3 -m pytest -q tests/modules/refund/test_ux5_refund_candidate.py` 為 1 pass、0 fail、0 skip、exit 0。#696 新候選的獨審與完整 CI 結果尚未知，依同 SHA 記錄。合入後由 UX4-UAT-DEV-9 接回 ux5-uat 及原外部驗收。
+
+### 歷史提交依賴擴查
+
+合併版以 `git ls-files '*.mjs' '*.test.js' '*.test.ts'` 列出 209 檔，再用 `git grep -lE '\bgit\b' -- '*.mjs' '*.test.js' '*.test.ts'` 命中 15 檔。上表 7 檔中僅退款直接讀歷史。其餘 8 檔逐檔核對如下。
+
+| 入口 | Git 用途及缺少歷史時的影響 |
+| --- | --- |
+| `tests/diagnostics/ux5-acceptance-host-patch.test.mjs:26` | archive `593d15abe76e1d1dad681184af57789ed136bd7f` 的 admin 與原測試。缺物件即失敗，沒有補取。 |
+| `tests/diagnostics/ux5-sales-row-host-patch.test.mjs:17` | archive 同一固定提交的 admin 原始碼、套件清單與原測試。缺物件即失敗，沒有補取。 |
+| `tests/diagnostics/ux5-catalog-screen-host-patch.test.mjs:26` | 在副本 git apply，無歷史依賴。 |
+| `tests/diagnostics/ux5-payout-batch-host-patch.test.mjs:33,51` | hash-object 核對檔案後 git apply，固定值是 blob，無須舊提交。 |
+| `tests/diagnostics/ux5-subscription-load-recovery.mjs:226` | 只記錄 HEAD。 |
+| `tools/ux4-uat-operations-uc08-14/test_operations.mjs:617–650` | 暫存庫自行建立 A、B 等提交，不依賴來源庫歷史。 |
+| `tools/ux4-uat-operations-windows/test_operations.mjs:490–561` | 在測試庫建提交及 checkout 自建版本，不依賴來源庫歷史。 |
+| `tools/ux5-foundation-windows/acceptance.mjs:908` | 記錄 HEAD 與工作樹狀態。 |
+
+兩個直接 archive 的診斷檔均未列入上述 ux5-uat 指令，其他執行環境的歷史深度未知。此處只做靜態盤點，未改動或執行這些診斷。
