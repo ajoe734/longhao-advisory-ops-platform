@@ -70,11 +70,14 @@ def exercise(client, world, width):
 
     def display(view):
         # Illustrative DOM fields only. Hosted Chrome must read these from the actual App.
+        disabled = dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。")
         steps.append(dict(profile=f"Profile 版本 {view['profile_version']} · 評估 {view['evaluation_version']}",
                           fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": str(view["version"]),
                                   "Profile 版本": view["profile_version"], "適合度評估引用": view["assessment_ref"],
                                   "評估版本": str(view["evaluation_version"]), "規則版本": view["rule_version"]},
-                          reevaluation=dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
+                          reevaluation=disabled, drawer_reevaluation=disabled.copy(),
+                          subscribable=[row["name"] for row in view["candidates"]
+                                        if row["state"] == "eligible" and row.get("sale_status") == "available"],
                           visible=[[row["name"], model[4]] for row, model in zip(view["candidates"], receipt.MODELS, strict=True)],
                           reasons=[[model[0], f"{model[4]} · {model[5]}"] for model in receipt.MODELS]))
 
@@ -173,6 +176,7 @@ def test_commands_and_deliberate_reason_failure(matching_observations):
     "key", "correlation", "replayed", "action", "reload", "drawer", "leak", "denial", "writes", "external",
     "before", "committed", "after", "duplicate_event", "missing_audit", "extra_run", "missing_command",
     "second_write", "enabled", "hidden_reason", "sale", "receipt_sale",
+    "missing_filter", "paused_in_filter", "missing_drawer_gate", "drawer_enabled", "late_duplicate_relay",
     "missing_trace", "missing_original", "missing_image", "image_digest", "reused_image", "skip", "false_pass",
 ])
 def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fault):
@@ -211,6 +215,16 @@ def test_reject_incomplete_or_mixed_matching(tmp_path, matching_observations, fa
         steps[1]["view"]["candidates"][0]["sale_status"] = "unknown"
     elif fault == "receipt_sale":
         world["commands"][0]["view"]["candidates"][0]["sale_status"] = "available"
+    elif fault == "missing_filter":
+        del steps[5]["subscribable"]
+    elif fault == "paused_in_filter":
+        steps[2]["subscribable"].append("已暫停模型")
+    elif fault == "missing_drawer_gate":
+        del steps[5]["drawer_reevaluation"]
+    elif fault == "drawer_enabled":
+        steps[2]["drawer_reevaluation"]["disabled"] = False
+    elif fault == "late_duplicate_relay":
+        world["relay"].append(next(row for row in world["relay"] if row["aggregate"] == "portfolio_matching"))
     elif fault == "actor":
         post["actor"] = "sales"
     elif fault == "assessment":

@@ -600,11 +600,13 @@ def matching_evidence(folder, context, trace, code, evidence):
     entry = trace["entry"].replace(":id", subject["id"])
     opened = dict(actor=reviewer, method="GET", path=assessment, status=200, etag='"1"', assessment=subject,
                   entry=entry, lookup="")
+    disabled = dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。")
     display = dict(profile=f"Profile 版本 {view['profile_version']} · 評估 2",
                    fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": "3",
                            "Profile 版本": view["profile_version"], "適合度評估引用": subject["id"],
                            "評估版本": "2", "規則版本": view["rule_version"]},
-                   reevaluation=dict(disabled=True, reason="尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
+                   reevaluation=disabled, drawer_reevaluation=disabled,
+                   subscribable=[name for _, name, state, *_ in MODELS if state == "eligible"],
                    visible=[[name, label] for _, name, _, _, label, _ in MODELS],
                    reasons=[[ref, f"{label} · {reason}"] for ref, _, _, _, label, reason in MODELS])
     denied = dict(actor="sales", method="GET", status=403)
@@ -624,6 +626,10 @@ def matching_evidence(folder, context, trace, code, evidence):
             "wrong matching original")
     post = dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
                 if_match='"2"', etag='"3"', replayed="false", key_sha256=key, correlation=correlation, view=view)
+    # Other probes can keep the shared world running after our last viewport.
+    # They must never cause a second relay of the same matching command.
+    matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
+    require(relay.count(matching) == 1, "unexpected matching relay")
     for i, check in enumerate(trace["checks"]):
         initial = view if i else stale
         read = dict(actor=reviewer, method="GET", path=staff, status=200)
@@ -647,7 +653,6 @@ def matching_evidence(folder, context, trace, code, evidence):
         # POST advances the shared synthetic workers. Only independently correlated
         # M09 delivery retries may accompany the one matching event in this interval.
         interval = relay[start - relay_start:end - relay_start]
-        matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
         require(interval.count(matching) == (0 if i else 1) and all(
             row == matching or (row["type"] == "delivery.status_changed" and row["aggregate"] == "delivery"
                                 and str(UUID(row["correlation"])) == row["correlation"] != correlation)
