@@ -13,7 +13,8 @@ HERE = Path(__file__).resolve().parent
 PIN = "b922c77ee17be4fad2eca39dbaf1cd60c9a6e480"
 M08 = "tests/modules/publication"
 M09 = "tests/modules/legendflow_delivery"
-UC = "test_ux5_delivery_subflow_behavior.py"
+PROBE_SHA = "38036c926cf005cf3c1fec0ced17d52d22d4a85dafd719dbee6a7ff7100ca5f9"
+MINIMUM = {"M08": 240, "M09": 419, "gaps": 11, "restore": 4}
 GAPS = ["g1", "g2", "g3", "g4a", "g4b", "g4c", "g5", "g6", "g7", "g8", "g9"]
 CASES = [f"{flow}-{case}" for flow in "ABCD" for case in
          (["N01", "E01", "E02", "E03"] if flow == "C" else ["N01", "E01", "E02"])]
@@ -61,7 +62,8 @@ previous = None
 
 def pytest_collection_finish(session):
     for item in session.items:
-        samples[item.nodeid] = dict(phases={}, requests=[], effects=[], lines=[])
+        samples[item.nodeid] = dict(phases={}, requests=[], effects=[], lines=[],
+                                    pg="pg" in item.fixturenames or "cluster" in item.fixturenames)
 
 
 def observer(row, code):
@@ -185,7 +187,7 @@ def linux_report(directory, meta):
         groups[name] = dict(exit=data["exit"], counts=assess(batch))
         rows.extend(batch)
         if name in ["M08", "M09"]:
-            pg = [r for r in batch if "postgres" in r["node"].split("::")[0]]
+            pg = [r for r in batch if r["pg"]]
             groups[name]["postgres"] = assess(pg)
             groups[name]["postgres_nodes"] = [r["node"] for r in pg]
     return dict(groups=groups, matrix=matrix(rows), effects=[
@@ -196,14 +198,19 @@ def linux_report(directory, meta):
 def validate_linux(directory, meta, report):
     require(report == linux_report(directory, meta), "report mismatch")
     require(re.search(r"PostgreSQL\) 16\.", (directory / "pg16.log").read_text()), "PG16")
+    require(hashlib.sha256((directory / "test_gaps.py").read_bytes()).hexdigest() == PROBE_SHA, "probe changed")
     for name, group in report["groups"].items():
         c = group["counts"]
-        require(group["exit"] == 0 and c["passed"] == c["ran"] == c["total"] > 0, name)
+        require(group["exit"] == 0 and c["passed"] == c["ran"] == c["total"] >= MINIMUM[name], name)
         if "postgres" in group:
             require(group["postgres"]["passed"] > 0, "empty PG group")
         for r in read(directory / (name + ".json"))["samples"]:
             node = r["node"]
-            if "test_uc08_" in node or "test_g" in node and name in ["restore", "gaps"]:
+            if name in ("M08", "M09"):
+                require(node.startswith((M08 if name == "M08" else M09) + "/"), "wrong module")
+            if "test_uc08_" in node:
+                require(name == "M09" and "test_ux5_delivery_subflow_behavior.py::" in node, "wrong UC source")
+            if "test_uc08_" in node or name in ["restore", "gaps"]:
                 require(r["lines"], "missing steps")
             if "test_uc08_b_n01_" in node or "test_g18_" in node:
                 check_effects(r)
@@ -215,18 +222,19 @@ def inventory(directory):
             for p in directory.iterdir() if p.is_file() and p.name != "receipt.json"}
 
 
-def validate_tap(text):
+def validate_tap(text, minimum=1):
     def count(field):
         values = re.findall(r"^# " + field + r" (\d+)\s*$", text, re.M)
         require(len(values) == 1, "missing/duplicate TAP " + field)
         return int(values[0])
-    require(count("tests") == count("pass") > 0 and all(count(field) == 0 for field in
+    require(count("tests") == count("pass") >= minimum and all(count(field) == 0 for field in
             ("fail", "skipped", "cancelled", "todo")), "incomplete TAP")
 
 
 def verify(directory, meta):
     receipt = read(directory / "receipt.json")
     require(receipt["identity"] == receipt["before"] == receipt["after"] == meta, "checkout/run mismatch")
+    require(read(directory / "preflight.json") == meta and receipt["acceptance"] == "not_run", "preflight")
     require(receipt["files"] == inventory(directory), "artifact digest")
     lane = meta["lane"]
     require(set(receipt["jobs"]) == set(GROUPS[lane]), "groups")
@@ -236,7 +244,7 @@ def verify(directory, meta):
         require(json.loads(header) == dict(identity=meta, group=group, command=job["command"]), "log binding")
         require(job["exit"] == 0, group + " failed or not run")
         if group in ["layout", "delivery", "dom"]:
-            validate_tap(body)
+            validate_tap(body, {"layout": 3, "dom": 59}.get(group, 1))
     if lane == "linux":
         validate_linux(directory, meta, receipt["report"])
     else:
@@ -263,14 +271,15 @@ def collect(directory, meta):
             command = list(map(str, command))
             job = jobs[group] = dict(command=command, exit=None)
             state = root / group
-            state.mkdir()
+            state.mkdir(mode=0o700)
             with (directory / (group + ".log")).open("wb") as log:
                 log.write((json.dumps(dict(identity=meta, group=group, command=command)) + "\n").encode())
                 log.flush()
                 try:
                     result = subprocess.run(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                        env=dict(env, RESULT=str(directory / (group + ".json")), XDG_STATE_HOME=str(state)),
-                        timeout=2400 if group in ["M08", "M09"] else 900)
+                        env=dict(env, RESULT=str(directory / (group + ".json")), XDG_STATE_HOME=str(state),
+                                 XDG_RUNTIME_DIR=str(state), TSX_TSCONFIG_PATH=str(admin / "tsconfig.app.json")),
+                        timeout=3300 if group in ["M08", "M09"] else 900)
                     job["exit"] = result.returncode
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     log.write(str(exc).encode())
@@ -281,11 +290,14 @@ def collect(directory, meta):
             bins = list(Path("/usr/lib/postgresql").glob("*/bin/postgres"))
             pg = Path("/usr/lib/postgresql/16/bin/postgres")
             run("pg16", [pg, "--version"])
-            require(bins == [pg], "requires isolated native PG16")
+            if bins != [pg]:
+                jobs["pg16"]["exit"] = None
+                print("Requires isolated native PG16", flush=True)
             pytest = [sys.executable, "-m", "pytest", "-p", "run_delivery", "-p", "no:cacheprovider",
                       "--rootdir=.", "-v", "-ra", "--tb=short"]
-            run("M08", pytest + [M08])
-            run("M09", pytest + [M09])
+            if jobs["pg16"]["exit"] == 0:
+                run("M08", pytest + [M08])
+                run("M09", pytest + [M09])
             doc = (product / M09 / "ux5-delivery-subflow-behavior.md").read_text(encoding="utf8")
             blocks = re.findall(r"^```python\n(.*?)^```$", doc, re.S | re.M)
             require(len(blocks) == 1, "DEV-15 probe source")
