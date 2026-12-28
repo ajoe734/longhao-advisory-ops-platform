@@ -1816,3 +1816,37 @@ def test_provider_conflict_remains_fenced_across_restarts(pg, source):
     assert stopped.value.code == "provider_receipt_conflict"
     counts = _counts(pg)
     assert (counts["report.signature_request"], counts["report.signature"]) == (1, 0)
+
+
+@pytest.mark.parametrize("case", ["lost_failed", "lost_bundle", "worker_bundle"])
+def test_manual_callback_survives_restart_before_and_after_lookup(pg, case):
+    worker = case == "worker_bundle"
+    provider = _Provider(ttl=timedelta(seconds=-1), status="verified") if worker else _TimeoutCreateProvider()
+    first = _Desk(pg.dsn, provider=provider)
+    version = first.frozen()
+    if worker:
+        session = first.sign(version).data
+        assert SignatureExpiryReconciler(first.repository, provider, tenant_id=TENANT).run_once("expiry").manual_review == 1
+    else:
+        with pytest.raises(DependencyUnavailableError):
+            first.sign(version)
+        request, = first.repository.snapshot().signature_requests.values()
+        session = {"id": request.id, "provider_session_ref": f"lost-{uuid4()}"}
+    changes = {} if case == "lost_failed" else {"bundle_manifest_sha256": "f" * 64}
+    assert first.callback(session, version, **changes).data["status"] == "quarantined"
+
+    class Recovered(_Provider):
+        def find_session(self, *, signature_request_id, **kwargs):
+            assert signature_request_id == session["id"]
+            return SignatureSessionHandle("synthetic-signature-provider", session["provider_session_ref"],
+                                          "https://signature-provider.invalid/recovered", utc_now() + timedelta(hours=1))
+
+    for index, status in enumerate(("failed" if case == "lost_failed" else "verified", "verified"), 1):
+        desk = _Desk(pg.dsn, offset=60 * index, provider=Recovered(status=status))
+        answer = SigningDesk(desk.service).query_original(
+            desk.signer, version["id"], session["id"], idempotency_key=f"after-restart-{index}")
+        assert answer.data["result"] == "unknown"
+    last = _Desk(pg.dsn, offset=180)
+    assert last.callback(session, version, "corrected-callback", event_id=str(uuid4())).data["status"] == "quarantined"
+    assert SigningDesk(last.service).signature_status(last.signer, version["id"])["state"] == "mismatch"
+    assert _counts(pg)["report.signature"] == 0

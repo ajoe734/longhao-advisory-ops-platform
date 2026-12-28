@@ -53,7 +53,8 @@ def observe(
     if callback is not None:
         # Retain the evidence references for reconciliation, never the provider's subject or redirect URL.
         value.update({field: callback[field] for field in (
-            "event_id", "signed_asset_id", "verification_evidence_asset_id", "signed_file_sha256", "signed_at",
+            "event_id", "provider_session_ref", "report_content_sha256", "bundle_manifest_sha256",
+            "signed_asset_id", "verification_evidence_asset_id", "signed_file_sha256", "signed_at",
             "certificate_chain_asset_id", "trusted_timestamp_asset_id",
         ) if field in callback})
     state.idempotency[request.tenant_id, actor_id, OBSERVATION, key] = _CommandReceipt(
@@ -64,11 +65,29 @@ def observe(
 
 
 def _facts(state: StoreState, request: SignatureRequest) -> set[str]:
-    return {row.response_value["provider_state"] for row in state.idempotency.values()
-            if isinstance(row, _CommandReceipt) and row.tenant_id == request.tenant_id
-            and row.aggregate_id == request.id and row.operation in {QUERY, OBSERVATION}
-            and (row.response_value["provider_state"] != "not_found" or row.response_value.get("result") != "unknown"
-                 or request.manual_review_flagged_at is not None)}
+    facts = set()
+    for row in state.idempotency.values():
+        if (not isinstance(row, _CommandReceipt) or row.tenant_id != request.tenant_id
+                or row.aggregate_id != request.id or row.operation not in {QUERY, OBSERVATION}):
+            continue
+        value = row.response_value
+        if ref := value.get("provider_session_ref"):
+            # A callback cannot bind the session. Only a request-specific provider lookup can do so.
+            if request.provider_transaction_id is None:
+                if value["provider_state"] == "verified":
+                    facts.add("unbound_success")
+                continue
+            if request.provider_transaction_id != ref:
+                continue
+            version = state.versions[request.tenant_id, request.report_version_id]
+            if (value["report_content_sha256"] != version.report_content_sha256
+                    or value["bundle_manifest_sha256"] != request.bundle_sha256
+                    or request.bundle_sha256 != version.bundle_manifest_sha256):
+                facts.add("payload_mismatch")
+        if (value["provider_state"] != "not_found" or value.get("result") != "unknown"
+                or request.manual_review_flagged_at is not None):
+            facts.add(value["provider_state"])
+    return facts
 
 
 def late_success(request: SignatureRequest, result: str | None) -> bool:
@@ -85,7 +104,8 @@ def denied_by_provider(state: StoreState, request: SignatureRequest) -> bool:
 
 
 def contradicted(state: StoreState, request: SignatureRequest) -> bool:
-    return established(state, request) and (
+    facts = _facts(state, request)
+    return "payload_mismatch" in facts or bool(facts & (_ESTABLISHED | {"unbound_success"})) and (
         denied_by_provider(state, request)
         or (request.status in {"failed", "expired"} and request.manual_review_flagged_at is not None)
     )
@@ -175,7 +195,7 @@ class SigningDesk:
                 request.provider, request.provider_transaction_id = local_handle.provider, local_handle.provider_transaction_id
                 request.redirect_url, request.expires_at = local_handle.redirect_url, local_handle.expires_at
             overdue = request.manual_review_flagged_at is not None or request.expires_at <= now
-            was_established = established(state, request)
+            was_established = established(state, request) or "unbound_success" in _facts(state, request)
             already_contradicted = contradicted(state, request)
             if (late_success(request, local_found) or already_contradicted
                     or (was_established and local_found in (_NOT_ESTABLISHED | {"not_found"}))

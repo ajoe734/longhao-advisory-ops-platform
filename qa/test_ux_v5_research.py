@@ -1116,3 +1116,112 @@ def test_return_batch_expires_between_reservations(desk, monkeypatch):
     assert batch.status_code == 202, batch.text
     assert [row["state"] for row in batch.json()["items"]] == ["unknown", "not_sent"]
     assert len(desk.provider._sessions) == 1 and desk.count() == (1, 0, 0)
+
+
+@pytest.mark.parametrize("case", ["lost_failed", "lost_bundle", "worker_content", "lost_ok", "worker_ok"])
+def test_manual_evidence_before_query(desk, monkeypatch, case):
+    from workers.tasks.report_signature import tasks
+
+    _, version = desk.ready(decision_handoff(desk.client))
+    repo = desk.world.modules["M07"].repository
+    if case.startswith("lost"):
+        desk.provider.failure_mode = "lost_response"
+        assert desk.sign(version).status_code == 503
+        desk.provider.failure_mode = None
+    else:
+        assert desk.sign(version).status_code == 202
+    request, = repo.snapshot().signature_requests.values()
+    ref, = desk.provider._sessions
+    session = {"id": request.id, "provider_session_ref": ref}
+    signed_at = iso(utc_now())
+    desk.provider.settle(ref, "verified")
+    if case.startswith("worker"):
+        monkeypatch.setattr(tasks, "utc_now", lambda: request.expires_at + timedelta(seconds=1))
+        monkeypatch.setattr(desk.world.service("M07", "service"), "_clock", tasks.utc_now)
+        assert tasks.SignatureExpiryReconciler(repo, desk.provider).run_once("expiry").manual_review == 1
+    changes = {"lost_bundle": {"bundle_manifest_sha256": "f" * 64},
+               "worker_content": {"report_content_sha256": "f" * 64}}
+    assert desk.answer(version, session, signed_at=signed_at, **changes.get(case, {})) == "quarantined"
+    if case == "lost_failed":
+        desk.provider.settle(ref, "failed")
+    if case.endswith("_ok"):
+        assert desk.ask(version).json()["result"] == "established"
+        assert desk.answer(version, session, signed_at=signed_at) == "accepted"
+        assert desk.count() == (1, 1, 1)
+        return
+    assert desk.ask(version).json()["result"] == "unknown"
+    desk.provider.settle(ref, "verified")
+    assert desk.ask(version).json()["result"] == "unknown"
+    assert desk.answer(version, session, signed_at=signed_at) == "quarantined"
+    signature = desk.outcome(version)["signature"]
+    assert signature["state"] == "mismatch" and not signature["can_retry"]
+    current = desk.get(f"/report-versions/{version['id']}")
+    assert desk.sign(current).status_code == 409
+    assert desk.post("/signing-batches", {"items": [item(current)], "exclusions": [],
+                                         "credential_id": desk.credential, "signing_intent_confirmed": True}).status_code == 409
+    assert desk.count() == (1, 0, 0)
+
+
+@pytest.mark.parametrize("action,block", [
+    ("withdrawn", "decision_ended"), ("retry", "decision_ended"),
+    ("conflict", "decision_conflict"), ("adopt_version", "decision_version_changed"),
+    ("retain_original", None),
+])
+def test_repair_rechecks_decision(desk, action, block):
+    from qa.test_ux_v4_decision import event_from
+    from qa.test_ux_v5_decision import (
+        SERVICE_CODE, SUPERVISOR, commit, confirm, handed_off, isolate, notify, onboard_customer,
+        read, seed_configuration, subscribe,
+    )
+
+    client, world = desk.client, desk.world
+    event = event_from(client, "model")
+    if action != "retry":
+        customer = onboard_customer(desk.seed, seed_configuration(desk.seed), "member-a", "合成會員甲", "+886900008720")
+        subscribe(world, desk.seed, customer, event["portfolio"]["portfolio_ref"])
+    accepted, assigned = handed_off(client, world, event)
+    _, version = desk.ready(assigned.json(), audience_policy={
+        "policy_id": str(uuid4()), "policy_version": "v5-audience-1", "service_codes": [SERVICE_CODE],
+        "restriction_policy_version": "v5-restriction-1"})
+    bundles = world.service("M08", "report_bundles")
+    bundles.fail(world.tenant_id, version["id"], version["recommendation_version_ids"][0], "timeout")
+    assert desk.answer(version, desk.sign(version).json()) == "accepted"
+    assert desk.count() == (1, 1, 0)
+
+    def repair_queue(state):
+        for job in state.jobs.values():
+            if action == "retry":
+                job.next_attempt_at = None
+            else:
+                job.status, job.last_error_code = "dead_letter", "report_bundle_timeout"
+
+    def decide(choice):
+        commit(client, world, read(client, accepted["decision_case_id"], SUPERVISOR), choice,
+               SUPERVISOR, reason="已核對來源")
+
+    if action in {"withdrawn", "retry"}:
+        notify(world, event, "withdrawn")
+        world.service("M05", "delivery_decisions").apply_source_notices()
+    else:
+        newer = {**event, "event_version": 2, "rationale": "來源更正後的理由（合成）"}
+        confirm(world, newer)
+        isolate(client, world, newer)
+        if action != "conflict":
+            decide(action)
+    world.modules["M08"].repository.atomic(repair_queue)
+    bundles._failures.clear()
+    for _ in range(3):
+        world.tick()
+    if block:
+        assert desk.count() == (1, 1, 0)
+        outcome = desk.outcome(version)
+        assert outcome["reading"]["state"] == "blocked" and outcome["blocker"]["code"] == block
+        assert outcome["delivery"]["waiting_count"] == 1
+        if action != "conflict":
+            return
+        decide("retain_original")
+        for _ in range(3):
+            world.tick()
+    assert desk.count() == (1, 1, 1)
+    assert desk.outcome(version)["delivery"]["items"][0]["delivered"] == 1
+    assert desk.get(f"/member/reports/{version['id']}/access", "member-a")
