@@ -2,8 +2,8 @@
 """Regression tests for DEV-FIX-6AB09F75249C24E2 pre-merge scratch isolation.
 
 Ensures:
-1. Unreadable same-user sshd/sshd-session processes are NEVER exempted by name,
-   title, cgroup, or ancestry — Sweep must keep failing closed.
+1. An open SSH login does not stop the sweep, but only when root's own sshd
+   processes vouch for it. Any other unreadable process still fails closed.
 2. Five-way falsifiable controls distinguish valid board references, readable
    live processes, exited processes, unreadable processes, and pre-delete
    state/status mutations.
@@ -167,83 +167,130 @@ class PremergeScratchIsolationTests(unittest.TestCase):
         )
         return sw.run(), sw
 
-    def test_sshd_session_with_unreadable_proc_is_never_exempted_even_with_valid_ancestry_and_cgroup(self) -> None:
+    def _ssh_login(self, comm="sshd", *, session=None, parent=None, listener=None, sockets=""):
+        """A fake login: root's listener 776, root's [priv] 800, the user's half 900."""
         uid = os.getuid()
-        real_iterdir = Path.iterdir
-        real_lstat = Path.lstat
+        scope = f"/user.slice/user-{uid}.slice/session-958.scope"
+        spec = {
+            "776": dict(name="sshd", ppid=1, uid=0, cgroup="/system.slice/ssh.service",
+                        cmd="sshd: /usr/sbin/sshd -D [listener]"),
+            "800": dict(name=comm, ppid=776, uid=0, cgroup=scope, cmd=f"{comm}: alice [priv]"),
+            "900": dict(name=comm, ppid=800, uid=uid, cgroup=scope, cmd=f"{comm}: alice@notty"),
+        }
+        for pid, change in (("776", listener), ("800", parent), ("900", session)):
+            spec[pid].update(change or {})
+        for pid, row in spec.items():
+            entry = self.proc / pid
+            (entry / "fd").mkdir(parents=True)
+            (entry / "cmdline").write_bytes(row["cmd"].encode() + b"\0")
+            uids = "\t".join([str(row["uid"])] * 4)
+            (entry / "status").write_text(
+                f"Name:\t{row['name']}\nState:\tS (sleeping)\nPPid:\t{row['ppid']}\nUid:\t{uids}\n",
+                encoding="utf-8",
+            )
+            (entry / "cgroup").write_text(f"0::{row['cgroup']}\n", encoding="utf-8")
+        if sockets is not None:
+            (self.proc / "net").mkdir()
+            (self.proc / "net" / "unix").write_text(
+                "Num       RefCount Protocol Flags    Type St Inode Path\n" + sockets, encoding="utf-8"
+            )
+        return {pid: row["uid"] for pid, row in spec.items()}
 
-        class _RootStat:
-            def __init__(self, wrapped):
-                self._wrapped = wrapped
-                self.st_uid = 0
+    def _sweep_with_login(self, owners, *, denied=("900",), owner_override=None):
+        """Sweep while `denied` refuse inspection and /proc shows `owners`."""
+        owners = {**owners, **(owner_override or {})}
+        real_iterdir, real_lstat = Path.iterdir, Path.lstat
+        proc = self.proc
+
+        class Owned:
+            def __init__(self, wrapped, uid):
+                self._wrapped, self.st_uid = wrapped, uid
 
             def __getattr__(self, name):
                 return getattr(self._wrapped, name)
 
-        for comm, title in (
-            ("sshd", "sshd: alice@notty"),
-            ("sshd", "sshd: alice@pts/0"),
-            ("sshd-session", "sshd-session: alice@notty"),
-            ("sshd-session", "sshd-session: alice@pts/3"),
-        ):
-            with self.subTest(comm=comm, title=title):
-                target = self._entry(f"sshd-target-{comm}-{abs(hash(title)) % 10000}")
-                grandparent = self.proc / "776"
-                parent = self.proc / "2874895"
-                session = self.proc / "2874980"
-                for d in (grandparent, parent, session / "fd"):
-                    d.mkdir(parents=True, exist_ok=True)
-                (grandparent / "cmdline").write_bytes(b"sshd: /usr/sbin/sshd -D [listener]\x00")
-                (grandparent / "status").write_text(
-                    f"Name:\t{comm}\nState:\tS (sleeping)\nPPid:\t1\nUid:\t0\t0\t0\t0\n",
-                    encoding="utf-8",
-                )
-                (grandparent / "cgroup").write_text("0::/system.slice/ssh.service\n", encoding="utf-8")
-                (parent / "cmdline").write_bytes(f"{comm}: alice [priv]\x00".encode("utf-8"))
-                (parent / "status").write_text(
-                    f"Name:\t{comm}\nState:\tS (sleeping)\nPPid:\t776\nUid:\t0\t0\t0\t0\n",
-                    encoding="utf-8",
-                )
-                (parent / "cgroup").write_text(
-                    f"0::/user.slice/user-{uid}.slice/session-958.scope\n", encoding="utf-8"
-                )
-                (session / "cmdline").write_bytes(title.encode("utf-8") + b"\x00")
-                (session / "status").write_text(
-                    f"Name:\t{comm}\nState:\tS (sleeping)\nPPid:\t2874895\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
-                    encoding="utf-8",
-                )
-                (session / "cgroup").write_text(
-                    f"0::/user.slice/user-{uid}.slice/session-958.scope\n", encoding="utf-8"
-                )
+        def iterdir(path):
+            if path.name == "fd" and path.parent.parent == proc and path.parent.name in denied:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_iterdir(path)
 
-                def _fake_iterdir(path_self: Path):
-                    if path_self == session / "fd":
-                        raise PermissionError(errno.EACCES, "Permission denied", str(path_self))
-                    return real_iterdir(path_self)
+        def lstat(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            return Owned(info, owners[path.name]) if path.parent == proc and path.name in owners else info
 
-                def _fake_lstat(path_self: Path, *args, **kwargs):
-                    st = real_lstat(path_self, *args, **kwargs)
-                    if path_self in (grandparent, parent):
-                        return _RootStat(st)
-                    return st
+        with mock.patch.object(Path, "iterdir", iterdir), mock.patch.object(Path, "lstat", lstat):
+            return self._sweep(hours=999)
 
-                with (
-                    mock.patch.object(Path, "iterdir", _fake_iterdir),
-                    mock.patch.object(Path, "lstat", _fake_lstat),
-                ):
-                    report, sw = self._sweep(hours=999)
+    def _reset_proc(self) -> None:
+        scratch.Sweep._remove(self.proc)
+        self.proc.mkdir()
 
-                self.assertEqual(report["removed"], 0)
-                self.assertEqual(report["errors"], [])
-                self.assertEqual(report["kept"], {"in_use": 1})
+    def test_an_open_ssh_login_does_not_stop_the_sweep(self) -> None:
+        for comm in ("sshd", "sshd-session"):
+            with self.subTest(comm=comm):
+                litter = self._entry(f"litter-{comm}")
+                report, sw = self._sweep_with_login(self._ssh_login(comm))
+                self.assertEqual((report["removed"], report["kept"], report["errors"]), (1, {}, []))
+                self.assertFalse(sw._busy_unreadable)
+                self.assertFalse(litter.exists())
+                self._reset_proc()
+
+    def test_anything_short_of_a_verified_ssh_login_still_stops_the_sweep(self) -> None:
+        uid = os.getuid()
+        other = "/user.slice/user-{0}.slice/session-7.scope".format(uid)
+        cases = {
+            "child of the login, e.g. internal-sftp": dict(session={"ppid": 901}),
+            "parent belongs to the user": dict(owner_override={"800": uid}),
+            "parent has one non-root uid": dict(parent={"uid": uid}, owner_override={"800": 0}),
+            "parent is another root program": dict(parent={"name": "sudo", "cmd": "sudo -u alice x"}),
+            "parent is init": dict(session={"ppid": 1}),
+            "parent in another session": dict(parent={"cgroup": other}),
+            "listener belongs to the user": dict(owner_override={"776": uid}),
+            "listener outside the ssh service": dict(listener={"cgroup": "/user.slice/x.scope"}),
+            "listener not started by init": dict(listener={"ppid": 4242}),
+            "process outside a login session": dict(
+                session={"cgroup": f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/a.service"}),
+            "another program": dict(session={"name": "python3"}),
+            "title names a run directory": dict(session={"cmd": "sshd: orch-0123456789"}),
+            "title names the root": dict(session={"cmd": f"sshd: {self.root}/x"}),
+            "bound sockets cannot be listed": dict(sockets=None),
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                override = change.pop("owner_override", None)
+                litter = self._entry("litter")
+                report, sw = self._sweep_with_login(self._ssh_login(**change), owner_override=override)
+                self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
                 self.assertTrue(sw._busy_unreadable)
-                self.assertTrue(
-                    any(r["pid"] == "2874980" and r["entry"] == "fd" for r in sw.unreadable_procs)
-                )
-                self.assertTrue(target.exists())
-                for d in (session, parent, grandparent):
-                    scratch.Sweep._remove(d)
-                scratch.Sweep._remove(target)
+                self.assertTrue(litter.exists())
+                scratch.Sweep._remove(litter)
+                self._reset_proc()
+
+    def test_an_unreadable_process_beside_a_login_still_stops_the_sweep(self) -> None:
+        litter = self._entry("litter")
+        owners = self._ssh_login()
+        stranger = self.proc / "901"
+        (stranger / "fd").mkdir(parents=True)
+        uid = os.getuid()
+        (stranger / "cmdline").write_bytes(b"sshd: alice@internal-sftp\0")
+        (stranger / "status").write_text(
+            f"Name:\tsshd\nState:\tS (sleeping)\nPPid:\t900\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+            encoding="utf-8",
+        )
+        (stranger / "cgroup").write_text((self.proc / "900" / "cgroup").read_text(), encoding="utf-8")
+        report, sw = self._sweep_with_login(owners, denied=("900", "901"))
+        self.assertEqual((report["removed"], report["kept"]), (0, {"in_use": 1}))
+        self.assertEqual({row["pid"] for row in sw.unreadable_procs}, {"901"})
+        self.assertTrue(litter.exists())
+
+    def test_sockets_bound_by_a_login_keep_their_directory(self) -> None:
+        agent, litter = self._entry("forwarded-Ab12"), self._entry("litter")
+        line = "0000000000000000: 00000002 00000000 00010000 0001 01 4242 {0}\n"
+        sockets = line.format(f"{agent}/agent.900") + line.format("@abstract") + line.format("/run/x.sock")
+        report, _ = self._sweep_with_login(self._ssh_login(sockets=sockets))
+        self.assertEqual((report["removed"], report["kept"]), (1, {"in_use": 1}))
+        self.assertTrue(agent.exists())
+        self.assertFalse(litter.exists())
 
     def test_falsifiable_controls_board_readable_exited_unreadable_and_pre_delete_mutation(self) -> None:
         orch_dir = self.repo / ".orchestrator"

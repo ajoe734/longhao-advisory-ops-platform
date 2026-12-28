@@ -45,6 +45,9 @@ from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 RUN_DIR_PREFIX = "orch-"
 RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
 
+SSHD_NAMES = frozenset({"sshd", "sshd-session"})
+SSH_SERVICE_CGROUPS = frozenset({"/system.slice/ssh.service", "/system.slice/sshd.service"})
+
 _PG_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 _PG_DATA_TOP_DIRS: frozenset[str] = frozenset({
     "base",
@@ -1206,6 +1209,83 @@ class Sweep:
             return True
         return False
 
+    def _is_root_process(self, process: Path, status: dict[str, str] | None) -> bool:
+        """Owned by root in every uid, which no unprivileged process can arrange."""
+        try:
+            owner = process.lstat().st_uid
+        except OSError:
+            return False
+        uids = self._proc_status_uids(status)
+        return owner == 0 and len(uids) == 4 and all(uid == 0 for uid in uids)
+
+    def _is_verified_ssh_session(
+        self,
+        process: Path,
+        status: dict[str, str] | None,
+        cmdline_bytes: bytes | None,
+    ) -> bool:
+        """The unprivileged half of a login that the system SSH service forked.
+
+        One is open whenever anybody is connected, and none can be read, so
+        without this a single login stops every sweep.
+
+        Its own name and title prove nothing: any process can set those. What
+        decides is the parent. Only root's `sshd [priv]` can have this child, and
+        only root's listener in ssh.service can have forked that parent. An orphan
+        is adopted by init or `systemd --user`, never by sshd. Whatever runs in
+        the login, internal-sftp included, is a child of this process, so it does
+        not match and is still inspected or fails closed.
+
+        A session holds sockets, pipes and /dev/null. Sockets it binds under the
+        root, such as a forwarded agent, are kept by `_bound_socket_names`.
+        """
+        if not status or not cmdline_bytes:
+            return False
+        name = status.get("Name", "")
+        if name not in SSHD_NAMES:
+            return False
+        title = cmdline_bytes.decode("utf-8", "replace")
+        if not title.startswith(f"{name}: ") or RUN_DIR_PREFIX in title or any(
+            alias in title for alias in self._root_aliases
+        ):
+            return False
+        uids = self._proc_status_uids(status)
+        if len(uids) != 4 or not all(uid == self.uid for uid in uids):
+            return False
+        session = re.fullmatch(
+            rf"/user\.slice/user-{self.uid}\.slice/session-[0-9a-z]+\.scope",
+            self._proc_systemd_cgroup_path(process) or "",
+        )
+        if session is None:
+            return False
+        parent = self.proc / status.get("PPid", "0")
+        parent_status = self._parse_proc_status(parent)
+        if (
+            not self._is_root_process(parent, parent_status)
+            or (parent_status or {}).get("Name") not in SSHD_NAMES
+            or self._proc_systemd_cgroup_path(parent) != session.group(0)
+        ):
+            return False
+        listener = self.proc / (parent_status or {}).get("PPid", "0")
+        listener_status = self._parse_proc_status(listener)
+        return (
+            self._is_root_process(listener, listener_status)
+            and (listener_status or {}).get("Name") == "sshd"
+            and (listener_status or {}).get("PPid") == "1"
+            and self._proc_systemd_cgroup_path(listener) in SSH_SERVICE_CGROUPS
+        )
+
+    def _bound_socket_names(self) -> set[str]:
+        """Names under the root holding a bound unix socket, whoever owns it."""
+        names: set[str] = set()
+        text = (self.proc / "net" / "unix").read_text(encoding="utf-8", errors="replace")
+        for line in text.splitlines()[1:]:
+            path = line.split(maxsplit=7)[7:]
+            for alias in self._root_aliases:
+                if path and path[0].startswith(f"{alias}/"):
+                    names.add(path[0][len(alias) + 1:].split("/", 1)[0])
+        return names
+
     def _proc_entry_error_is_unknown(
         self,
         process: Path,
@@ -1227,6 +1307,8 @@ class Sweep:
         if self._is_verified_non_dumpable_session_daemon(
             process, fresh_status or status, cmdline_bytes
         ):
+            return False
+        if self._is_verified_ssh_session(process, fresh_status or status, cmdline_bytes):
             return False
         return process.exists()
 
@@ -1495,6 +1577,7 @@ class Sweep:
         unreadable = False
         unreadable_records: list[dict[str, Any]] = []
         seen_unreadable: set[tuple[str, str]] = set()
+        ssh_sessions = False
 
         def _record_unreadable(
             pid: str,
@@ -1598,6 +1681,14 @@ class Sweep:
             for text in texts:
                 names.update(self._extract_names(text))
                 names.update(self._run_name.findall(text))
+            if same_user and self._is_verified_ssh_session(process, status, cmdline_bytes):
+                ssh_sessions = True
+        if ssh_sessions:
+            # Their descriptors cannot be read, but the kernel lists what they bind.
+            try:
+                names |= self._bound_socket_names()
+            except OSError as exc:
+                _record_unreadable("*", "net/unix", exc)
         names |= self._registered_worktrees()
         self._mounts = self._read_mounts()
         self._busy_unreadable = unreadable
