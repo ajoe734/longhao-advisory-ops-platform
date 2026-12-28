@@ -425,8 +425,7 @@ class PricingHost:
             refused = tx.refusals(case.customer_id, case.service_code) - scope.cleared_refusals
             delivery = commands.delivery_state(quote, tx.journal) if quote else None
             clarifications = commands.clarifications(tx, quote) if quote else []
-            holds = {name: commands.change_hold(quote, name, tx.journal) for name in ("revise_quote", "withdraw_quote")
-                     } if quote and actor.roles & {"sales", "sales_supervisor"} else {}
+        holds = {}
         status = None
         if quote:
             q = quote.snapshot
@@ -434,11 +433,14 @@ class PricingHost:
             application = commands.application(q) if quote.consented else {}
             policy, now = self._authority.current_policy(scope, q.terms), self._sources.clock()
             status = quote.status(now=now, policy=policy)
+            if actor.roles & {"sales", "sales_supervisor"}:
+                holds = {name: commands.change_block(quote, name, delivery, application, now)
+                         for name in ("revise_quote", "withdraw_quote")}
             view |= {"current": {"quote_id": str(quote_id), "version": quote.version, "etag": f'"{quote.version}"',
                                  "number": q.number, "digest": q.digest}, "status": status,
                      "standing": self._standing(scope, quote, status, delivery, clarifications)}
             # A trial stays a trial after the policy is approved. Only a new version can be offered.
-            view |= self._limits(actor, scope, q.terms, trial=status in ("internal_simulation", "policy_unavailable"))
+            view |= self._limits(actor, scope, q.terms, policy if policy == q.policy else None, now)
             if quote.consented:
                 view["contract_impact"] = application.get("contract_impact", "verify_before_action")
                 if "application_id" in application:
@@ -455,9 +457,8 @@ class PricingHost:
             view["work"] = work
         return view
 
-    def _limits(self, actor, scope: QuoteScope, terms: FixedTerms, *, trial: bool = False) -> dict:
-        policy = self._authority.current_policy(scope, terms)
-        approved = type(policy) is VerifiedPolicy and policy.active(self._sources.clock()) and not trial
+    def _limits(self, actor, scope: QuoteScope, terms: FixedTerms, policy: VerifiedPolicy | None, now: datetime) -> dict:
+        approved = type(policy) is VerifiedPolicy and policy.active(now)
         band = self._sources.quotes.band(scope.tenant_id, terms)
         shown = actor.roles & {"sales", "sales_supervisor"} and type(band) is ApprovalBand
         return {"policy": "approved" if approved else "pending",
@@ -499,7 +500,7 @@ class PricingHost:
                 "diff": [{"field": name, "before": str(getattr(snapshot.terms, name)), "after": str(value)}
                          for name, value in asdict(terms).items() if getattr(snapshot.terms, name) != value]
                         if snapshot else [],
-                **self._limits(actor, scope, terms),
+                **self._limits(actor, scope, terms, self._authority.current_policy(scope, terms), self._sources.clock()),
             })
         return options
 

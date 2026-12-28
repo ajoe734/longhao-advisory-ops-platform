@@ -275,14 +275,19 @@ class QuoteCommands:
 
     def change_hold(self, quote: Quote, operation: str, journal) -> str | None:
         """Why this version cannot be revised or withdrawn yet. UC-04 still rechecks when it takes the consent."""
-        now = self._clock()
+        application = self.application(quote.snapshot) if quote.consented else {}
+        return self.change_block(quote, operation, self.delivery_state(quote, journal), application, self._clock())
+
+    @staticmethod
+    def change_block(quote: Quote, operation: str, delivery: str | None, application: dict, now: datetime) -> str | None:
         if quote.reply_unknown(now):
             return "reply_unknown"
-        if quote.answerable(now) and self.delivery_state(quote, journal) == "unconfirmed":
+        # Expiry can end consent. It cannot resolve an outstanding provider reservation.
+        if delivery == "unconfirmed":
             return "delivery_unknown"
         if not quote.consented:
             return None
-        impact = self.application(quote.snapshot).get("contract_impact", "verify_before_action")
+        impact = application.get("contract_impact", "verify_before_action")
         if impact == "contract_review":
             return "contract_exists"
         if impact == "verify_before_action":
@@ -514,6 +519,7 @@ class QuoteCommands:
 
     def details(self, principal: Principal, quote_id: UUID, version: int | None = None) -> tuple[Quote, dict]:
         with self._read(principal, quote_id, "read_quote", version) as (quote, scope, tx, _maker):
+            application = self.application(quote.snapshot) if quote.consented else {}
             policy, now = self._policy_and_time(scope, quote.snapshot.terms)
             details = {"status": quote.status(now=now, policy=policy), "changes": list(quote.changes),
                        "delivery_requested": quote.delivery_requested,
@@ -530,7 +536,7 @@ class QuoteCommands:
                         ]
                         break
             if quote.consented:
-                details.update(self.application(quote.snapshot))
+                details.update(application)
                 if not quote.withdrawal:
                     details.pop("contract_impact", None)
             rejected = [r for r in quote.receipts if r.outcome == "rejected"]
