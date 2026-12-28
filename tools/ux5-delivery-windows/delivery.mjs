@@ -194,12 +194,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (mode === "collect") {
     assert.equal(process.platform, "win32");
     const admin = resolve("apps/admin");
+    const result = { identity, version: null, rows: names.map(name => ({
+      name, identity, status: "not_run", reason: "Browser or capture unavailable. See browser.log",
+    })) };
+    writeFileSync(file, JSON.stringify(result, null, 2));
     const { chromium } = createRequire(join(admin, "package.json"))("playwright");
     const browser = await chromium.launch({ channel: identity.lane });
-    const result = { identity, version: browser.version(), rows: [] };
+    result.version = browser.version();
     try {
       for (const name of names) {
-        result.rows.push(await capture(browser, name, identity, join(admin, "dist"), dir));
+        try {
+          result.rows[names.indexOf(name)] = await capture(browser, name, identity, join(admin, "dist"), dir);
+        } catch (error) {
+          result.rows[names.indexOf(name)].reason = String(error);
+        }
         writeFileSync(file, JSON.stringify(result, null, 2));
       }
     } finally { await browser.close(); }

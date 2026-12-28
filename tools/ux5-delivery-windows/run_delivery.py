@@ -243,6 +243,10 @@ def validate_linux(directory, meta, report):
             if "test_uc08_b_n01_" in node or "test_g18_" in node:
                 check_effects(r)
     require(all(r["status"] == "passed" for r in report["matrix"]), "incomplete UC/gap matrix")
+    for case, variants in {"UX5-UC-08-A-E02": {"consent_withdrawn", "profile_changed"},
+                           "G18": {"original", "unknown", "wrong_key", "wrong_reference"}}.items():
+        row = next(r for r in report["matrix"] if r["id"] == case)
+        require({n.rsplit("[", 1)[-1].rstrip("]") for n in row["nodes"]} == variants, case)
 
 
 def inventory(directory):
