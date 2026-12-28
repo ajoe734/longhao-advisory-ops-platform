@@ -3028,7 +3028,7 @@ def start_worker_for_request(
         if repeated:
             return False, repeated, None
         ensure_task_brief(config, task=(request.metadata or {}).get("task"), task_id=request.task_id)
-    elif runtime_state_lost(config, state):
+    elif runtime_state_lost(config):
         return False, "resource_admission:runtime_state_unreadable", None
     # OPS-GIT-WORKFLOW-006: refuse dispatch when a fragile-surface diff is
     # uncommitted, so the next dispatch cannot quietly stash design-intent
@@ -6613,6 +6613,7 @@ def _resume_approved_worker(
         refusal = _resume_refusal(config, state, worker, approval)
         if refusal:
             return refusal, None
+        worker["agent_id"] = worker.get("agent_id") or normalize_agent_id(_worker_seat(worker))
         worker["last_approval_id"] = approval.get("approval_id")
         before = dict(worker)
         persist_worker_lease(
