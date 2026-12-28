@@ -22,7 +22,9 @@ ENDED = "00000000-0000-0000-0000-000000000004"
 TEXT = {
     "approval": {
         "pending-review": ["待審", "待核定版本 v1", "產品營運", "必要資料齊備"],
-        "denied": ["權限不足，只顯示審查摘要", "待研究主管決定"],
+        "denied": ["權限不足，只顯示審查摘要", "待研究主管決定", "選擇退回修正", "選擇評估暫停影響"],
+        "denied-return": ["具體退修項目", "確認退回修正", "取消"],
+        "denied-pause": ["待交付建議 0 件", "新訂閱處理", "既有訂閱處理", "確認限制範圍", "取消"],
         "approvable": ["可審查", "核對差異與影響後決定", "選擇核定此版本", "選擇退回修正", "待法遵核准"],
         "approved-summary": ["已核准上架", "上架審查與服務影響確認", "description-v1", "model-a"],
         "sync-unknown": ["結果未知，對外目錄尚無回執", "目錄核定已保存，外部是否更新待查", "查原目錄同步", "不會重建核定版本"],
@@ -83,7 +85,7 @@ STATES = {
     "S02.1 暫停新訂閱": ("recovery", ["new-subscriptions-limited"]),
     "S02.2 可核定": ("approval", ["approvable"]),
     "S02.2 來源改變": ("change", ["source-changed"]),
-    "S02.2 權限不足": ("approval", ["denied"]),
+    "S02.2 權限不足": ("approval", ["denied", "denied-return", "denied-pause"]),
     "S02.2 同步未知": ("approval", ["approved-summary", "sync-unknown", "sync-accepted"]),
 }
 MAIN = sorted({label for _, labels in ROWS.values() for label in labels})
@@ -95,7 +97,7 @@ COPY = ("product", "description-revisions", 201)
 LOOKUP = ("compliance", "sync-checks", 200)
 DECISIONS = [SUBMIT, RESEARCH, APPROVE]
 WRITES = {
-    "approval": DECISIONS + [LOOKUP, LOOKUP],
+    "approval": [SUBMIT, ("product", "compliance_approved", 403), RESEARCH, APPROVE, LOOKUP, LOOKUP],
     "evidence": DECISIONS,
     "returned": [SUBMIT, ("research", "request_changes", 200), COPY] + DECISIONS,
     "material": DECISIONS,
@@ -149,7 +151,55 @@ def image_hash(root, label, full=False):
     return sha256(data).hexdigest()
 
 
-def check_requests(name, calls):
+def check_approval(calls, shots):
+    submit, refusal, research, approve, first, last = [c for c in calls if c["method"] == "POST"]
+    pending = submit["response"]
+    path = ROOT + "/" + pending["id"]
+    denied = shots["denied"]
+    require(denied["controls"] == dict(row=["退回修正", "評估暫停影響"],
+                                       review=["選擇退回修正", "選擇評估暫停影響"], approvals=0)
+            and "核定此版本" not in denied["text"], "denied approval entry")
+    require(calls.index(submit) < denied["after"] <= shots["denied-return"]["after"]
+            < shots["denied-pause"]["after"] <= calls.index(refusal), "denied steps")
+    visible = calls[denied["after"] - 1]
+    require(visible["method"] == "GET" and visible["role"] == "product" and visible["path"] == ROOT
+            and visible["response"]["items"] == [pending], "denied reload")
+    require(pending["listing_state"] == "pending_research"
+            and pending["allowed_actions"] == ["request_changes", "pause"]
+            and [r["action"] for r in pending["reviews"]] == ["product_verified"], "denied allowed_actions")
+    preview = calls[shots["denied-pause"]["after"] - 1]
+    require(preview["role"] == "product" and preview["method"] == "GET" and preview["status"] == 200
+            and preview["path"].startswith(path + "/service-impact?")
+            and preview["response"]["status"] == "known"
+            and preview["response"]["pending_deliveries"]["count"] == 0, "denied pause preview")
+    require(submit["path"] == refusal["path"] == research["path"] == approve["path"] == path + "/reviews"
+            and refusal["version"] == research["version"] == f'"{pending["version"]}"'
+            and refusal["response"]["code"] == "forbidden", "product approval refusal")
+    authorized = calls[shots["approvable"]["after"] - 1]
+    require(authorized["role"] == "compliance" and authorized["path"] == ROOT
+            and authorized["method"] == "GET", "approvable reload")
+    record = authorized["response"]["items"][0]
+    original = approve["response"]
+    require(record["id"] == pending["id"] and record["listing_state"] == "pending_compliance"
+            and "compliance_approved" in record["allowed_actions"]
+            and approve["version"] == f'"{record["version"]}"'
+            and record["reviews"] == research["response"]["reviews"] == original["reviews"][:-1]
+            and [(r["role"], r["action"]) for r in original["reviews"]] == [
+                ("product_operator", "product_verified"), ("research_supervisor", "research_verified"),
+                ("compliance_reviewer", "compliance_approved")]
+            and original["listing_state"] == "approved", "authorized approval")
+    require(first["path"] == last["path"] == path + "/sync-checks"
+            and first["version"] == last["version"] == f'"{original["version"]}"'
+            and first["body"] == last["body"] == {}, "original lookup")
+    for call, result, reason in ((first, "unknown", "no_receipt"), (last, "accepted", None)):
+        response = call["response"]
+        require(response["sync_check"] == {"result": result, "reason": reason}
+                and response["customer_visible"] is (result == "accepted")
+                and [r["id"] for r in response["reviews"] if r["action"] == "compliance_approved"]
+                == [original["reviews"][-1]["id"]], "sync decision")
+
+
+def check_requests(name, calls, shots):
     require(calls and all(c["path"].startswith(ROOT) and c["method"] in ("GET", "POST") for c in calls), name)
     posts = [c for c in calls if c["method"] == "POST"]
     actions = []
@@ -167,17 +217,7 @@ def check_requests(name, calls):
     require(failures == ([("outsider", "portfolios", 403), ("unscoped", "service-impact", 403)]
                          if name == "access" else []), name + " access")
     if name == "approval":
-        approve, first, last = posts[-3:]
-        original = approve["response"]
-        require(first["path"] == last["path"] == ROOT + "/" + original["id"] + "/sync-checks"
-                and first["version"] == last["version"] == f'"{original["version"]}"'
-                and first["body"] == last["body"] == {}, "original lookup")
-        for call, result, reason in ((first, "unknown", "no_receipt"), (last, "accepted", None)):
-            response = call["response"]
-            require(response["sync_check"] == {"result": result, "reason": reason}
-                    and response["customer_visible"] is (result == "accepted")
-                    and [r["id"] for r in response["reviews"] if r["action"] == "compliance_approved"]
-                    == [original["reviews"][-1]["id"]], "sync decision")
+        check_approval(calls, shots)
     elif name in ("change", "evidence"):
         lists = [c for c in gets if c["path"] == ROOT]
         require(len(lists) >= 2 and {row["snapshot_version"] for row in lists[-1]["response"]["items"]} == {1, 2},
@@ -216,7 +256,6 @@ def check_trace(root, meta, name):
     data = read(root / (name + ".json"))
     require(data["run"] == meta and data["name"] == name, name + " round")
     require(data["status"] == "passed" and not data["errors"], data.get("failure", name))
-    check_requests(name, data["calls"])
     require([s["label"] for s in data["shots"]] == list(TEXT[name]), name + " checkpoints")
     for s in data["shots"]:
         label = s["label"]
@@ -224,6 +263,7 @@ def check_trace(root, meta, name):
         require(s["phrases"] == expected and all(p in s["text"] for p in expected), label + " assertions")
         require(s["facts"] == [1440, 900, "zh-TW"] and 0 < s["after"] <= len(data["calls"]), label + " screen")
         require(s["sha256"] == image_hash(root, label), label + " PNG digest")
+    check_requests(name, data["calls"], {s["label"]: s for s in data["shots"]})
 
 
 def check_tap(text, expected, exit_code):

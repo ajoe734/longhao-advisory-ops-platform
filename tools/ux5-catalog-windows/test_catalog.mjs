@@ -1,7 +1,18 @@
 // VM-safe checks of the real evidence helpers. No Playwright or product import.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertText, browserInfo, requestEvidence } from "./catalog.mjs";
+import { assertDeniedActions, assertText, browserInfo, requestEvidence } from "./catalog.mjs";
+
+test("a denied operator has no approval entry even before a decision is selected", () => {
+  const allowed = ["request_changes", "pause"];
+  const controls = { row: ["退回修正", "評估暫停影響"], review: ["選擇退回修正", "選擇評估暫停影響"], approvals: 0 };
+  assertDeniedActions(allowed, controls);
+  assert.throws(() => assertDeniedActions([...allowed, "compliance_approved"], controls));
+  assert.throws(() => assertDeniedActions(allowed, { ...controls, row: ["核定此版本", ...controls.row] }));
+  assert.throws(() => assertDeniedActions(allowed, { ...controls, review: ["選擇核定此版本", ...controls.review] }));
+  assert.throws(() => assertDeniedActions(allowed, { ...controls, approvals: 1 }));
+  assert.throws(() => assertDeniedActions(allowed, { ...controls, review: [] }));
+});
 
 test("identify the executable actually running, including a wrong channel", () => {
   const edge = ["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", "--headless"];

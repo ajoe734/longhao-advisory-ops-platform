@@ -42,8 +42,8 @@ def requests(name):
             body["action"] = action
             route = "reviews"
         if route == "sync-checks":
-            response.update(sync_check=dict(result="accepted" if i == 4 else "unknown", reason=None if i == 4 else "no_receipt"),
-                            customer_visible=i == 4)
+            response.update(sync_check=dict(result="accepted" if i == 5 else "unknown", reason=None if i == 5 else "no_receipt"),
+                            customer_visible=i == 5)
         if name == "change" and status == 409:
             response = dict(code="catalog_source_changed")
         if name in ("material", "pending") and action == "compliance_approved":
@@ -63,6 +63,25 @@ def requests(name):
                                                non_resumable_services=[dict(service_ref=run.ENDED, reason="contract_terminated")])
         calls.append(dict(method="POST", role=role, path=path + "/" + route, status=status, body=body,
                           key=f"request-{i}", version='"4"', response=response))
+    if name == "approval":
+        _, submit, refusal, research, approve, first, last = calls
+        reviews = [dict(id="submission", role="product_operator", action="product_verified"),
+                   dict(id="research", role="research_supervisor", action="research_verified"),
+                   dict(id="original", role="compliance_reviewer", action="compliance_approved")]
+        submit.update(version='"1"')
+        submit["response"].update(version=2, reviews=reviews[:1], listing_state="pending_research",
+                                  allowed_actions=["request_changes", "pause"])
+        refusal.update(version='"2"', response=dict(code="forbidden"))
+        research.update(version='"2"')
+        research["response"].update(version=3, reviews=reviews[:2], listing_state="pending_compliance")
+        approve.update(version='"3"')
+        approve["response"].update(listing_state="approved", reviews=reviews)
+        reload = dict(method="GET", role="product", path=run.ROOT, status=200, response=dict(items=[submit["response"]]))
+        preview = dict(method="GET", role="product", path=path + "/service-impact?expected_version=2", status=200,
+                       response=dict(status="known", pending_deliveries=dict(count=0)))
+        authorized = dict(method="GET", role="compliance", path=run.ROOT, status=200,
+                          response=dict(items=[dict(research["response"], allowed_actions=["compliance_approved"])]))
+        calls = [calls[0], submit, reload, preview, refusal, research, authorized, approve, first, last]
     if name in ("change", "evidence"):
         calls[0]["response"] = dict(items=[dict(snapshot_version=1, listing_state="quarantined")])
         calls[-1]["response"]["snapshot_version"] = 2
@@ -91,7 +110,8 @@ class Receipt(unittest.TestCase):
         for label in run.MAIN:
             (self.root / (label + ".png")).write_bytes(pixel)
         hashes = {p.name: run.digest(p) for p in self.root.glob("*.png")}
-        run.dump(self.root / "layout-requests.json", dict(run=self.meta, calls=requests("approval") * 2, hashes=hashes))
+        layout = [c for c in requests("approval") if c["status"] == 200]
+        run.dump(self.root / "layout-requests.json", dict(run=self.meta, calls=layout * 2, hashes=hashes))
         for name, text in run.TEXT.items():
             shots = []
             for label, phrases in text.items():
@@ -99,6 +119,11 @@ class Receipt(unittest.TestCase):
                 path.write_bytes(pixel)
                 shots.append(dict(label=label, phrases=phrases, text="。".join(phrases), facts=[1440, 900, "zh-TW"],
                                   after=1, sha256=run.digest(path)))
+            if name == "approval":
+                for shot, after in zip(shots, [1, 3, 3, 4, 7, 9, 9, 10], strict=True):
+                    shot["after"] = after
+                shots[1]["controls"] = dict(row=["退回修正", "評估暫停影響"],
+                                            review=["選擇退回修正", "選擇評估暫停影響"], approvals=0)
             run.dump(self.root / (name + ".json"), dict(run=self.meta, name=name, calls=requests(name),
                                                        shots=shots, status="passed", errors=[]))
         self.receipt = run.results(self.root, self.meta, dict(layout=0, supplement=0))
@@ -257,6 +282,23 @@ class Receipt(unittest.TestCase):
         self.mutate("approval", lambda data: data["calls"][-1]["response"]["reviews"][0].update(id="recreated"))
         self.mutate("recovery", lambda data: data["calls"][-1]["response"]["resume_summary"].update(resumed_service_refs=[run.ENDED]))
         self.mutate("pending", lambda data: data["calls"][-1]["body"].update(excluded_service_refs=[]))
+
+    def test_product_cannot_approve_from_either_entry(self):
+        for scope, label in [("row", "核定此版本"), ("review", "選擇核定此版本")]:
+            self.mutate("approval", lambda d: d["shots"][1]["controls"][scope].append(label))
+        self.mutate("approval", lambda d: d["shots"][1]["controls"].update(approvals=1))
+        self.mutate("approval", lambda d: d["shots"][1].update(text=d["shots"][1]["text"] + "選擇核定此版本"))
+        self.mutate("approval", lambda d: d["shots"][1].pop("controls"))
+        self.mutate("approval", lambda d: d["shots"][3].update(after=3))
+        self.mutate("approval", lambda d: d["calls"][1]["response"]["allowed_actions"].append("compliance_approved"))
+        self.mutate("approval", lambda d: d["calls"][2]["response"]["items"][0]["allowed_actions"].pop())
+        self.mutate("approval", lambda d: d["calls"][3]["response"].update(status="unknown"))
+        self.mutate("approval", lambda d: d["calls"][4].update(status=200))
+        self.mutate("approval", lambda d: d["calls"][4]["response"].update(code="wrong_reason"))
+        self.mutate("approval", lambda d: d["calls"][4].update(version='"1"'))
+        self.mutate("approval", lambda d: d["calls"][6]["response"]["items"][0].update(allowed_actions=[]))
+        self.mutate("approval", lambda d: d["calls"][7]["response"]["reviews"][-1].update(role="product_operator"))
+        self.mutate("approval", lambda d: d["calls"][7].update(role="product"))
 
     def test_no_skipped_or_wrong_target(self):
         for key in ("catalog", "supplement"):

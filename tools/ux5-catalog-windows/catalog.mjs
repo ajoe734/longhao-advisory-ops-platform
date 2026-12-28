@@ -86,6 +86,13 @@ export function assertText(text, required) {
   for (const phrase of required) assert.ok(text.includes(phrase), "missing rendered text: " + phrase);
 }
 
+export function assertDeniedActions(allowed, controls) {
+  assert.deepEqual(allowed, ["request_changes", "pause"]);
+  assert.deepEqual(controls.row, ["退回修正", "評估暫停影響"]);
+  assert.deepEqual(controls.review, ["選擇退回修正", "選擇評估暫停影響"]);
+  assert.equal(controls.approvals, 0, "unexpected approval entry or confirmation");
+}
+
 async function scenario(t, browser, name, required, run) {
   const { backend } = await import(pathToFileURL(join(admin, "tests/catalog-host.mjs")));
   const server = await backend(t);
@@ -157,7 +164,7 @@ async function scenario(t, browser, name, required, run) {
     await click(row(), "核對詳情");
   }
 
-  async function capture(label, scope) {
+  async function capture(label, scope, controls) {
     const phrases = required[label];
     await read(scope, phrases[0]);
     await page.evaluate(() => document.fonts.ready);
@@ -171,12 +178,12 @@ async function scenario(t, browser, name, required, run) {
     assert.ok(box && box.y >= 0 && box.y + box.height <= 900 && box.x >= 0 && box.x + box.width <= 1440, label);
     const png = await page.screenshot({ path: join(output, label + ".png") });
     assertText(await scope.innerText(), phrases);
-    shots.push({ label, phrases, text, facts, sha256: sha256(png), after: calls.length });
+    shots.push({ label, phrases, text, facts, sha256: sha256(png), after: calls.length, controls });
   }
 
   const record = { name, calls, shots, errors, status: "failed" };
   try {
-    await run({ server, page, open, reloadSource, row, button, click, field, read, state, capture, decide, research, submit,
+    await run({ server, page, calls, open, reloadSource, row, button, click, field, read, state, capture, decide, research, submit,
       pause, details, review, resume, revision: panel("revision") });
     assert.deepEqual(errors, []);
     assert.deepEqual(shots.map(s => s.label), Object.keys(required));
@@ -193,14 +200,47 @@ async function scenario(t, browser, name, required, run) {
 const affected = 'approved()\napproved("model-b")\nlinks("model-a", ("active_service", 1), ("pending_signature", 2), ("pending_delivery", 3), ("contract_terminated", 4))\nlinks("model-b", ("active_service", 5))';
 const riskier = 'source("model-a", 2, risk_level="high", risk_disclosure_version="risk-disclosure-v2")';
 
-async function approval({ server, open, row, click, read, button, state, capture, decide, research, review, details }) {
+async function approval({ server, page, calls, open, row, click, read, button, state, capture, decide, research, review, details }) {
   await server.run("source()");
   await open("product");
   await click(row(), "核對詳情");
   await capture("pending-review", state("pending-review"));
   await decide(1, "送出上架審查", "待研究核對");
-  await capture("denied", state("denied"));
+  await state("denied").waitFor();
+  const submitted = calls.find(c => c.method === "POST");
+  const controls = {
+    row: await row().locator(".catalog-actions button").allInnerTexts(),
+    review: await review.locator("form button").allInnerTexts(),
+    approvals: await page.getByRole("button", { name: /核定此版本/ }).count(),
+  };
+  assertDeniedActions(submitted.response.allowed_actions, controls);
+  assert.equal(await button(row(), "核定此版本").count(), 0);
+  assert.equal(await button(review, "選擇核定此版本").count(), 0);
   assert.equal(await button(review, "確認核定此版本").count(), 0);
+  await capture("denied", review, controls);
+  // The notice says "summary only", yet these two actions really open. Cancel both.
+  await click(review, "選擇退回修正");
+  await capture("denied-return", review);
+  await click(review, "取消");
+  await click(details, "查看上架審查");
+  await click(review, "選擇評估暫停影響");
+  await capture("denied-pause", review);
+  await click(review, "取消");
+  assert.equal(calls.filter(c => c.method === "POST").length, 1);
+
+  // Separate HTTP authorization check on the synthetic host, not a UI submission.
+  const refusal = await page.evaluate(async ({ path, version }) => {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { Authorization: "product", "Content-Type": "application/json",
+        "If-Match": '"' + version + '"', "Idempotency-Key": crypto.randomUUID() },
+      body: JSON.stringify({ action: "compliance_approved", reason_code: "catalog_review_completed",
+        evidence_ref: "synthetic://catalog/denied" }),
+    });
+    return [response.status, (await response.json()).code];
+  }, { path: submitted.path, version: submitted.response.version });
+  assert.deepEqual(refusal, [403, "forbidden"]);
+  assert.deepEqual(await server.run('result = payloads("portfolio.catalog_approved")'), []);
   await research();
   await open("compliance");
   await click(row(), "核對詳情");
@@ -210,6 +250,7 @@ async function approval({ server, open, row, click, read, button, state, capture
   await read(review, "每次對客建議仍須分析師確認");
   await click(review, "確認核定此版本");
   await read(row(), "已核准上架");
+  assert.equal((await server.run('result = payloads("portfolio.catalog_approved")')).length, 1);
   await click(row(), "核對詳情");
   await click(details, "查原目錄同步");
   await read(details, "結果未知，對外目錄尚無回執");
