@@ -208,3 +208,128 @@ def validate_linux(directory, meta, report):
             if "test_uc08_b_n01_" in node or "test_g18_" in node:
                 check_effects(r)
     require(all(r["status"] == "passed" for r in report["matrix"]), "incomplete UC/gap matrix")
+
+
+def inventory(directory):
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in directory.iterdir() if p.is_file() and p.name != "receipt.json"}
+
+
+def validate_tap(text):
+    def count(field):
+        values = re.findall(r"^# " + field + r" (\d+)\s*$", text, re.M)
+        require(len(values) == 1, "missing/duplicate TAP " + field)
+        return int(values[0])
+    require(count("tests") == count("pass") > 0 and all(count(field) == 0 for field in
+            ("fail", "skipped", "cancelled", "todo")), "incomplete TAP")
+
+
+def verify(directory, meta):
+    receipt = read(directory / "receipt.json")
+    require(receipt["identity"] == receipt["before"] == receipt["after"] == meta, "checkout/run mismatch")
+    require(receipt["files"] == inventory(directory), "artifact digest")
+    lane = meta["lane"]
+    require(set(receipt["jobs"]) == set(GROUPS[lane]), "groups")
+    for group, job in receipt["jobs"].items():
+        log = (directory / (group + ".log")).read_text(encoding="utf8", errors="replace")
+        header, _, body = log.partition("\n")
+        require(json.loads(header) == dict(identity=meta, group=group, command=job["command"]), "log binding")
+        require(job["exit"] == 0, group + " failed or not run")
+        if group in ["layout", "delivery", "dom"]:
+            validate_tap(body)
+    if lane == "linux":
+        validate_linux(directory, meta, receipt["report"])
+    else:
+        subprocess.run(["node", HERE / "delivery.mjs", "verify", directory, json.dumps(meta)], check=True)
+
+
+def collect(directory, meta):
+    lane = meta["lane"]
+    product = Path("product").resolve()
+    admin = product / "apps/admin"
+    jobs = {}
+    receipt = dict(identity=meta, source="synthetic", jobs=jobs, before=checkout(meta),
+                   acceptance="not_run", missing=["UX5-RESEARCH", "UX5-SUBSCRIPTION",
+                   "LegendFlow pinned contract and channel receipts", "approved historical reading policy"])
+    require(read(directory / "preflight.json") == meta, "preflight missing or changed")
+    require(not any((directory / (k + ".log")).exists() for k in GROUPS[lane]), "reused output")
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "LONGHAO_", "M08_", "M09_"))}
+        env.update(PYTHONPATH=os.pathsep.join(map(str, (product, product / "apps/api/src", HERE))),
+                   META=json.dumps(meta), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+
+        def run(group, command, cwd=product):
+            command = list(map(str, command))
+            job = jobs[group] = dict(command=command, exit=None)
+            state = root / group
+            state.mkdir()
+            with (directory / (group + ".log")).open("wb") as log:
+                log.write((json.dumps(dict(identity=meta, group=group, command=command)) + "\n").encode())
+                log.flush()
+                try:
+                    result = subprocess.run(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                        env=dict(env, RESULT=str(directory / (group + ".json")), XDG_STATE_HOME=str(state)),
+                        timeout=2400 if group in ["M08", "M09"] else 900)
+                    job["exit"] = result.returncode
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    log.write(str(exc).encode())
+            print(group, job["exit"], flush=True)
+
+        node = ["node", "--test", "--test-reporter=tap"]
+        if lane == "linux":
+            bins = list(Path("/usr/lib/postgresql").glob("*/bin/postgres"))
+            pg = Path("/usr/lib/postgresql/16/bin/postgres")
+            run("pg16", [pg, "--version"])
+            require(bins == [pg], "requires isolated native PG16")
+            pytest = [sys.executable, "-m", "pytest", "-p", "run_delivery", "-p", "no:cacheprovider",
+                      "--rootdir=.", "-v", "-ra", "--tb=short"]
+            run("M08", pytest + [M08])
+            run("M09", pytest + [M09])
+            doc = (product / M09 / "ux5-delivery-subflow-behavior.md").read_text(encoding="utf8")
+            blocks = re.findall(r"^```python\n(.*?)^```$", doc, re.S | re.M)
+            require(len(blocks) == 1, "DEV-15 probe source")
+            probe = directory / "test_gaps.py"
+            probe.write_text(blocks[0], encoding="utf8")
+            run("gaps", pytest + ["--import-mode=importlib", probe])
+            run("restore", pytest + ["tests/modules/recovery/probe_ux5_open_gaps.py", "-k", "test_g18"])
+            run("dom", node + sorted(p for mod in (M08, M09) for p in (product / mod).glob("*.test.mjs")), admin)
+            receipt["report"] = linux_report(directory, meta)
+        else:
+            run("browser", ["node", HERE / "delivery.mjs", "collect", directory, json.dumps(meta)])
+            run("delivery", node + ["--import", "tsx", "tests/delivery.mjs"], admin)
+            if lane == "msedge":
+                run("layout", node + ["tests/delivery-monitor-layout.mjs"], admin)
+    try:
+        receipt["after"] = checkout(meta)
+    finally:
+        receipt["files"] = inventory(directory)
+        write(directory / "receipt.json", receipt)
+    verify(directory, meta)
+
+
+def main(mode, *args):
+    if mode == "verify":
+        tool, run, attempt, root = args
+        errors = []
+        for lane in LANES:
+            try:
+                verify(Path(root) / lane, identity(tool, run, attempt, lane))
+            except Exception as exc:
+                errors.append(f"{lane}: {exc}")
+        require(not errors, "\n".join(errors))
+        print("Synthetic checks only. UX5-DELIVERY external acceptance not run.")
+        return
+    meta = identity(*(os.environ[k] for k in ["TOOL_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "LANE"]))
+    directory = Path("evidence").resolve()
+    if mode == "preflight":
+        require(os.environ["PRODUCT_SHA"] == PIN and not list(directory.iterdir()), "pin/output")
+        write(directory / "preflight.json", checkout(meta))
+    elif mode == "collect":
+        collect(directory, meta)
+    else:
+        raise ValueError(mode)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
