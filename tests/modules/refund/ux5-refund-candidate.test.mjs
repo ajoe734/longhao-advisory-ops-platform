@@ -27,7 +27,15 @@ execFileSync("git", ["apply", "--include=apps/admin/**", "--whitespace=error", p
 const {readFileSync} = await import("node:fs");
 const files = [...readFileSync(patch, "utf8").matchAll(/^index \w+\.\.(\w+) \d+\n--- a\/apps\/admin\/.+\n\+\+\+ b\/(.+)$/gm)];
 assert.ok(files.length > 0);
-for (const [, hash, file] of files) assert.equal(git("hash-object", join(tmp, file)).toString().trim(), hash);
+for (const [, hash, file] of files) {
+  // #619 changed two unrelated CRM screens in the recovery screen's file.
+  // Pin both inputs and the independently replayed result for shallow CI.
+  const withCrm = file === "apps/admin/src/screens/operations.tsx" &&
+    hash === "c2ca98db9191134b6e2675c138373aa00a4d7ff9" &&
+    git("rev-parse", "HEAD:" + file).toString().trim() === "5f0d8311b78455144f4dc67cffcbae03c5e1b49d";
+  const expected = withCrm ? "905fb8a7053bacae46ca30e2aa1b2ecc9a89731c" : hash;
+  assert.equal(git("hash-object", join(tmp, file)).toString().trim(), expected, file);
+}
 symlinkSync(join(root, "apps/admin/node_modules"), join(admin, "node_modules"), "dir");
 writeFileSync(join(admin, "probe.tsx"), `
   import { createRoot } from "react-dom/client";
