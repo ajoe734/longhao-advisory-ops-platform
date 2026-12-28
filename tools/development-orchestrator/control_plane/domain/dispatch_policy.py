@@ -817,10 +817,12 @@ def ready_dispatch_signature(
         "candidate_sha": record.raw.get("candidate_sha"),
         "dependency_signature": dependency_signature(record, tasks_by_id),
         "last_update": record.last_update,
+        "mutates_canonical": record.raw.get("mutates_canonical") is not False,
         "owner": record.owner or None,
         "reason": str(reason.value if isinstance(reason, DispatchReason) else reason),
         "reviewer": record.reviewer or None,
         "status": record.status,
+        "task_class": record.raw.get("task_class"),
         "task_id": record.id,
         "write_scope_version": record.raw.get("write_scope_version"),
         "write_scopes": (

@@ -307,6 +307,10 @@ class TaskBoardCommandExecutor:
                             "candidate_sha": task.get("candidate_sha"),
                             "candidate_generation": task.get("candidate_generation"),
                             "summary": str(args[-1]), "at": task.get("last_update")}
+        lease_id = os.environ.get("ORCH_DISPATCH_LEASE_ID", "")
+        if lease_id:
+            # Names the delivery even if the supervisor never recorded this run id.
+            receipts[run_id]["lease_id"] = lease_id
         # A long external wait must not evict the only same-generation
         # approval needed to verify an integrated development dependency.
         if len(receipts) > 32:

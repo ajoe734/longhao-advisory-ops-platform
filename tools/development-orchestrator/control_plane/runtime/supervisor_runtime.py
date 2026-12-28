@@ -80,7 +80,7 @@ from control_plane.domain.chair_policy import (
     normalize_review_defaults as normalize_domain_review_defaults,
     open_blocker_fingerprint,
 )
-from control_plane.infra.approval_repo import load_approval_state
+from control_plane.infra.approval_repo import approval_repository, load_approval_state
 from control_plane.infra.review_source import _source_independent, task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import (
     _has_dispatchable_backlog,
@@ -125,10 +125,12 @@ from control_plane.infra.queue_repo import (
     queue_repository,
 )
 from control_plane.infra.runtime_repo import (
+    RuntimeState,
     clear_dispatch_pause,
     delivery_is_unsettled,
     delivery_receipt,
     lease_started_elsewhere,
+    lease_was_loaded,
     load_runtime_state,
     mark_delivery_unsettled,
     persist_worker_lease,
@@ -176,6 +178,7 @@ from control_plane.usecases.task_board_commands import run_task_board_command
 from control_plane.usecases.write_scope_transfer import (
     CLOSED_TASK_STATUSES,
     find_write_scope_conflicts,
+    normalize_write_scope,
     scopes_overlap,
     validate_write_scopes_list,
 )
@@ -235,6 +238,7 @@ from common import (
     utc_now,
     worker_result_path,
     write_activity_log,
+    write_json,
 )
 from github_bus import (
     GitHubBusError,
@@ -257,6 +261,9 @@ from provider_permissions import (
 from control_plane.runtime import codex_quota
 from watch_events import build_task_status_event, queue_delivery_event, run_scan, trim_seen_events
 
+
+# Reserved prefix: a worker cannot override it on its status commands.
+LAUNCH_LEASE_ENV = "ORCH_DISPATCH_LEASE_ID"
 
 SESSION_ID_PATTERNS = [
     re.compile(r'"session_id"\s*:\s*"([^"]+)"'),
@@ -2306,6 +2313,16 @@ def _write_scope_drifted(snapshot_task: Any, live_task: Mapping[str, Any] | None
     return False
 
 
+def _writability_changed(snapshot_task: Any, live_task: Mapping[str, Any] | None) -> bool:
+    """A card can turn writable, or stop being so, while its scopes stay the same."""
+    return (
+        live_task is not None
+        and isinstance(snapshot_task, Mapping)
+        and "mutates_canonical" in snapshot_task
+        and (snapshot_task["mutates_canonical"] is False) != (live_task.get("mutates_canonical") is False)
+    )
+
+
 def _enqueue_verified_dispatch_event(
     config: dict[str, Any],
     event: dict[str, Any],
@@ -2441,19 +2458,50 @@ def _worker_may_still_run(worker: Mapping[str, Any]) -> bool:
     )
 
 
-def _load_disk_leases(config: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Workers and queue records other writers persisted since this state was loaded."""
+def _load_disk_leases(
+    config: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Workers, queue records and pruned-worker evidence other writers persisted since this state was loaded."""
     if not isinstance(config, dict) or not (config.get("paths") or {}).get("state_file"):
-        return {}, {}
+        return {}, {}, {}
     disk = load_json(config_path(config, "state_file"), default={})
     if not isinstance(disk, dict):
         raise ValueError("runtime state is not a JSON object")
-
-    def records(value: Any) -> dict[str, dict[str, Any]]:
-        return {str(key): item for key, item in value.items() if isinstance(item, dict)} if isinstance(value, dict) else {}
-
     queue = disk.get("queue") if isinstance(disk.get("queue"), dict) else {}
-    return records(disk.get("workers")), records(queue.get("events"))
+    return _dict_records(disk.get("workers")), _dict_records(queue.get("events")), _pruned_worker_evidence(disk)
+
+
+def _dict_records(value: Any) -> dict[str, dict[str, Any]]:
+    return {str(key): item for key, item in value.items() if isinstance(item, dict)} if isinstance(value, dict) else {}
+
+
+def _pruned_worker_evidence(state: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    maintenance = state.get("maintenance") if isinstance(state.get("maintenance"), dict) else {}
+    return _dict_records(maintenance.get("pruned_worker_evidence"))
+
+
+def _delivery_unaccounted(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> bool:
+    """An inbox payload or unrecorded launch that nobody has reported the end of."""
+    return delivery_is_unsettled(worker) and delivery_receipt(run_id, worker, task) is None
+
+
+def _unaccounted_deliveries(
+    state: Mapping[str, Any],
+    disk_workers: Mapping[str, dict[str, Any]],
+    disk_evidence: Mapping[str, dict[str, Any]],
+    task_map: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Writers whose end nobody reported, including ones the lifecycle already closed or dropped."""
+    found: dict[str, dict[str, Any]] = {}
+    for records in (disk_evidence, disk_workers, _pruned_worker_evidence(state), _dict_records(state.get("workers"))):
+        for run_id, record in records.items():
+            # Later sources know more: this state's own record outranks the file it was loaded from.
+            found.pop(run_id, None)
+            if not _worker_is_read_only(record) and _delivery_unaccounted(
+                run_id, record, task_map.get(_worker_task_id(record))
+            ):
+                found[run_id] = record
+    return found
 
 
 def _request_is_read_only(request: DeliveryRequest, role: str | None) -> bool:
@@ -2477,34 +2525,40 @@ def _same_task_delivery_conflict(
     parent_run_id: str | None,
     is_read_only: bool,
     from_queue: bool,
+    task_map: Mapping[str, Mapping[str, Any]],
 ) -> str | None:
     """Refuse a second attempt for an event or a card that already has one.
 
     ``state`` can be older than the file, so an attempt another copy started is
     only visible on disk. A retry, rotation or fallback names its parent, which
-    must have ended before its successor starts.
+    must have ended without a successor before this one starts. A resumed attempt
+    is its own parent.
     """
     try:
-        disk_workers, disk_events = _load_disk_leases(config)
+        raw_disk_workers, disk_events, disk_evidence = _load_disk_leases(config)
     except (OSError, ValueError):
         return "resource_admission:runtime_state_unreadable"
     workers = state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
     disk_workers = {
-        run_id: worker for run_id, worker in disk_workers.items()
+        run_id: worker for run_id, worker in raw_disk_workers.items()
         if run_id in workers or lease_started_elsewhere(state, run_id, worker)
     }
-    if queue_event_id and parent_run_id is None:
-        if any(
-            worker.get("queue_event_id") == queue_event_id
-            for worker in [*workers.values(), *disk_workers.values()]
-            if isinstance(worker, Mapping)
+    if parent_run_id is not None:
+        if _attempt_already_followed(
+            state, parent_run_id, raw_disk_workers, {**disk_evidence, **_pruned_worker_evidence(state)}
         ):
             return "dispatch_event_already_delivered"
-        if from_queue and (
-            str(disk_events.get(queue_event_id, {}).get("status") or "") in {"completed", "failed"}
-            or not any(event.get("event_id") == queue_event_id for event in load_event_queue(config))
-        ):
-            return "dispatch_event_already_delivered"
+    elif queue_event_id and any(
+        worker.get("queue_event_id") == queue_event_id
+        for worker in [*workers.values(), *disk_workers.values()]
+        if isinstance(worker, Mapping)
+    ):
+        return "dispatch_event_already_delivered"
+    if queue_event_id and (from_queue or lease_was_loaded(state, str(parent_run_id))) and (
+        str(disk_events.get(queue_event_id, {}).get("status") or "") in {"completed", "failed"}
+        or not any(event.get("event_id") == queue_event_id for event in load_event_queue(config))
+    ):
+        return "dispatch_event_already_delivered"
     if is_read_only:
         return None
     for run_id in {**disk_workers, **workers}:
@@ -2521,13 +2575,109 @@ def _same_task_delivery_conflict(
             running, worker = _worker_may_still_run(theirs), theirs
         if running and _worker_task_id(worker) == request.task_id and not _worker_is_read_only(worker):
             return "resource_admission:task_writer_active"
+    task = task_map.get(str(request.task_id)) or _snapshot_task({"request_snapshot": {"metadata": request.metadata}})
+    unaccounted = _unaccounted_deliveries(state, disk_workers, disk_evidence, task_map)
+    unaccounted.pop(str(parent_run_id), None)
+    if _delivery_in_the_way(unaccounted, str(request.task_id), task, request.agent_id, task_map):
+        return "resource_admission:delivery_unsettled"
     return None
+
+
+def _delivery_in_the_way(
+    unaccounted: Mapping[str, dict[str, Any]],
+    task_id: str,
+    task: Mapping[str, Any],
+    agent_id: str,
+    task_map: Mapping[str, Mapping[str, Any]],
+) -> str | None:
+    """The delivery that may still write what ``agent_id`` would be given with this card."""
+    for run_id, record in unaccounted.items():
+        other_id = _worker_task_id(record)
+        if other_id == task_id:
+            if not _replaceable_by(record, agent_id, task):
+                return run_id
+            continue
+        theirs = [
+            scope for source in (_snapshot_task(record), task_map.get(other_id) or {})
+            for scope in source.get("write_scopes") or []
+        ]
+        ours = task.get("write_scopes") or []
+        try:
+            if ours and not theirs or any(
+                scopes_overlap(normalize_write_scope(left), normalize_write_scope(right))
+                for left in ours for right in theirs
+            ):
+                return run_id
+        except (SystemExit, TypeError):
+            return run_id  # Unreadable scopes could be any path.
+    return None
+
+
+def _attempt_already_followed(
+    state: Mapping[str, Any],
+    parent_run_id: str,
+    disk_workers: Mapping[str, Mapping[str, Any]],
+    evidence: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Whether another copy of the state already closed this attempt or started its successor.
+
+    Only a loaded state can be such a copy; the file says nothing about one that
+    was never read from it.
+    """
+    workers = _dict_records(state.get("workers"))
+    if not isinstance(state, RuntimeState):
+        disk_workers, evidence = {}, {}
+    if any(
+        record.get("parent_run_id") == parent_run_id
+        for record in [*workers.values(), *disk_workers.values(), *evidence.values()]
+    ):
+        return True
+    parent = disk_workers.get(parent_run_id)
+    if parent is not None:
+        return is_terminal_worker(parent)
+    # Loaded from the file and gone since: whoever removed it had settled it.
+    return parent_run_id in evidence or lease_was_loaded(state, parent_run_id)
+
+
+def _replaceable_by(record: Mapping[str, Any], agent_id: str, live_task: Mapping[str, Any] | None) -> bool:
+    """The seat that owned a withdrawn payload may continue the same grant itself.
+
+    No other seat may: whoever read the payload before it was taken back still
+    acts for the old one.
+    """
+    return bool(
+        record.get("withdrawn_at")
+        and normalize_agent_id(str(record.get("agent_id") or "")) == normalize_agent_id(agent_id)
+        and not _write_scope_drifted(_snapshot_task(record), live_task)
+        and not _writability_changed(_snapshot_task(record), live_task)
+    )
+
+
+def _snapshot_task(worker: Mapping[str, Any]) -> Mapping[str, Any]:
+    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    return metadata.get("task") if isinstance(metadata.get("task"), Mapping) else {}
+
+
+def _follow_other_copy(config: dict[str, Any], worker: dict[str, Any], message: str) -> None:
+    """Take over what another copy of the state recorded for this attempt."""
+    try:
+        theirs = _load_disk_leases(config)[0].get(str(worker.get("run_id") or ""))
+    except (OSError, ValueError):
+        theirs = None
+    if theirs is not None and (
+        is_terminal_worker(theirs) or theirs.get("delivery_phase") or _worker_process_alive(theirs)
+    ):
+        worker.clear()
+        worker.update(theirs)
+        return
+    worker.update(status="superseded", last_event_at=utc_now(), last_error=message)
 
 
 def _adopt_delivered_attempt(config: dict[str, Any], state: dict[str, Any], event_id: str) -> dict[str, Any] | None:
     """Bring the attempt another state started for this event into ``state``."""
     workers = state.setdefault("workers", {})
-    disk_workers, _ = _load_disk_leases(config)
+    disk_workers, _, _ = _load_disk_leases(config)
     for run_id, worker in disk_workers.items():
         if worker.get("queue_event_id") == event_id and is_active_worker(worker):
             return workers.setdefault(run_id, worker)
@@ -2576,37 +2726,26 @@ def _task_write_scope_delivery_conflict(
         return "dispatch_write_scope_changed"
 
     # Also check active/alive workers held in memory and on disk for any other task.
-    workers_to_check: list[tuple[str, Mapping[str, Any]]] = []
-    mem_workers = state.get("workers") if isinstance(state, Mapping) else None
-    if isinstance(mem_workers, Mapping):
-        for rid, w in mem_workers.items():
-            if isinstance(w, Mapping):
-                workers_to_check.append((str(rid), w))
-    if isinstance(config, dict) and (config.get("paths") or {}).get("state_file"):
-        state_file = config_path(config, "state_file")
-        if state_file.exists():
-            try:
-                disk = load_json(state_file, default=None)
-            except (OSError, ValueError):
-                return "dispatch_write_scope_changed"
-            if isinstance(disk, Mapping) and isinstance(disk.get("workers"), Mapping):
-                for rid, w in disk["workers"].items():
-                    if isinstance(w, Mapping):
-                        workers_to_check.append((str(rid), w))
-
+    try:
+        disk_workers, _, _ = _load_disk_leases(config)
+    except (OSError, ValueError):
+        return "dispatch_write_scope_changed"
+    workers_to_check = [
+        (run_id, worker)
+        for records in (_dict_records(state.get("workers")), disk_workers)
+        for run_id, worker in records.items()
+        if _worker_may_still_run(worker)
+    ]
     for rid, worker in workers_to_check:
-        if rid in exclude_run_ids:
+        if rid in exclude_run_ids or _worker_is_read_only(worker):
             continue
-        if not _worker_may_still_run(worker) or _worker_is_read_only(worker):
-            continue
-        snap = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
-        snap_meta = snap.get("metadata") if isinstance(snap.get("metadata"), Mapping) else {}
-        snap_task = snap_meta.get("task") if isinstance(snap_meta.get("task"), Mapping) else {}
+        snap_task = _snapshot_task(worker)
         other_tid = _worker_task_id(worker)
         if other_tid == task_id:
             continue  # _same_task_delivery_conflict judges this card's own attempts.
         other_board_task = task_map.get(other_tid) if other_tid else None
-        if isinstance(other_board_task, Mapping) and other_board_task.get("mutates_canonical") is False:
+        # What the attempt was given decides; the card may have turned read-only since.
+        if not snap_task and isinstance(other_board_task, Mapping) and other_board_task.get("mutates_canonical") is False:
             continue
         other_scopes: list[str] = []
         for src in (snap_task, other_board_task):
@@ -2624,6 +2763,49 @@ def _task_write_scope_delivery_conflict(
                 if scopes_overlap(ours, theirs):
                     return "dispatch_write_scope_changed"
     return None
+
+
+@contextmanager
+def _launch_identity(lease_id: str | None) -> Iterator[None]:
+    """Stamp the lease id on the process an adapter launches and on the receipts it commits.
+
+    Adapters choose their own run id and copy this environment. If the supervisor
+    dies before recording that run id, the stamp is what still ties the two together.
+    """
+    if lease_id is None:
+        yield
+        return
+    previous = os.environ.get(LAUNCH_LEASE_ENV)
+    os.environ[LAUNCH_LEASE_ENV] = lease_id
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(LAUNCH_LEASE_ENV, None)
+        else:
+            os.environ[LAUNCH_LEASE_ENV] = previous
+
+
+def _launch_record_path(config: dict[str, Any], lease_id: str) -> Path:
+    return config_path(config, "state_file").parent / "unrecorded-launches" / f"{lease_id}.json"
+
+
+def _keep_launch_record(config: dict[str, Any], lease_id: str | None, worker_record: dict[str, Any]) -> None:
+    """Put a launch the state file refused where the next poll can find it."""
+    try:
+        path = _launch_record_path(config, str(lease_id))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(path, worker_record)
+    except OSError as exc:
+        console_log(f"unable to keep the launch record of {lease_id}: {exc}", quiet=SUPERVISOR_LOG_QUIET)
+
+
+def _load_launch_record(config: dict[str, Any], lease_id: str) -> dict[str, Any]:
+    try:
+        record = load_json(_launch_record_path(config, lease_id), default=None)
+    except (OSError, ValueError, KeyError):
+        return {}
+    return record if isinstance(record, dict) and record.get("run_id") else {}
 
 
 def start_worker_for_request(
@@ -2680,7 +2862,7 @@ def start_worker_for_request(
                 return False, "dispatch_role_contract_changed", None
             if live_task is not None and not isinstance(queued_task, Mapping):
                 return False, "dispatch_write_scope_changed", None
-        if live_task is not None and _write_scope_drifted(queued_task, live_task):
+        if _write_scope_drifted(queued_task, live_task) or _writability_changed(queued_task, live_task):
             return False, "dispatch_write_scope_changed", None
         scope_conflict = _task_write_scope_delivery_conflict(
             config,
@@ -2718,6 +2900,8 @@ def start_worker_for_request(
         if _write_scope_drifted(request_metadata.get("task"), task):
             return "dispatch_write_scope_changed"
         if development_owner_dispatch:
+            if _writability_changed(request_metadata.get("task"), task):
+                return "dispatch_write_scope_changed"
             # A todo can become in_progress before retry. Configuration may
             # narrow these routes, but cannot unlock a later lifecycle phase.
             if task.get("status") not in ("backlog", "todo", "in_progress"):
@@ -2825,6 +3009,7 @@ def start_worker_for_request(
         repeated = _same_task_delivery_conflict(
             config, state, request, queue_event_id=queue_event_id, parent_run_id=parent_run_id,
             is_read_only=_request_is_read_only(request, role), from_queue=from_queue,
+            task_map=task_map if role else live_map,
         )
         if repeated:
             return False, repeated, None
@@ -2968,7 +3153,7 @@ def start_worker_for_request(
             is_read_only_delivery = acceptance_review_dispatch or _request_is_read_only(request, role)
             repeated = _same_task_delivery_conflict(
                 config, state, request, queue_event_id=queue_event_id, parent_run_id=parent_run_id,
-                is_read_only=is_read_only_delivery, from_queue=from_queue,
+                is_read_only=is_read_only_delivery, from_queue=from_queue, task_map=current_map,
             )
             if repeated:
                 return False, repeated, None
@@ -3008,6 +3193,15 @@ def start_worker_for_request(
                 if acceptance_owner_dispatch and _ready_dispatch_must_wait(
                         state, request.task_id, current_task, current_map, agent["id"]):
                     return False, "acceptance_redispatch_deferred", None
+            if _writability_changed(task_payload, current_live):
+                return False, "dispatch_write_scope_changed", None
+            if is_read_only_delivery and (
+                not task_payload.get("write_scopes")
+                or (current_live or task_payload).get("mutates_canonical") is False
+            ):
+                # Landing checks paths only against declared scopes, so without any it takes
+                # every path. The relay needs a branch to land on; without one the run stays local.
+                request.metadata.pop("task_branch", None)
 
         can_persist_lease = bool(
             request.task_id
@@ -3030,8 +3224,6 @@ def start_worker_for_request(
                 "status": "started",
                 "delivery_phase": "delivering",
                 "adapter": adapter_name,
-                # A receipt that is not listed here was committed by this attempt.
-                "known_receipts": sorted((current_live or {}).get("worker_outcomes") or {}),
                 "last_event_at": utc_now(),
                 "attempt_count": attempt_count,
                 "queue_event_id": queue_event_id,
@@ -3056,7 +3248,8 @@ def start_worker_for_request(
             state.setdefault("workers", {})[provisional_run_id] = provisional_worker
 
         adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
-        result = adapter.deliver(request)
+        with _launch_identity(provisional_run_id):
+            result = adapter.deliver(request)
         if not result.ok:
             if provisional_run_id is not None:
                 state.setdefault("workers", {}).pop(provisional_run_id, None)
@@ -3121,17 +3314,29 @@ def start_worker_for_request(
             if provisional_run_id is not None and provisional_run_id != worker_run_id:
                 state.setdefault("workers", {}).pop(provisional_run_id, None)
             state.setdefault("workers", {})[worker_run_id] = worker_record
+            for record in _pruned_worker_evidence(state).values():
+                if (
+                    _worker_task_id(record) == request.task_id
+                    and not is_read_only_delivery
+                    and delivery_is_unsettled(record)
+                    and _replaceable_by(record, agent["id"], task_payload)
+                ):
+                    record["replaced_by_run_id"] = worker_run_id
             clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
             if can_persist_lease:
-                persist_worker_lease(
-                    config,
-                    state,
-                    worker_run_id,
-                    worker_record,
-                    replace_run_id=provisional_run_id,
-                    clear_pause_task_id=request.task_id,
-                    save_fn=save_runtime_state,
-                )
+                try:
+                    persist_worker_lease(
+                        config,
+                        state,
+                        worker_run_id,
+                        worker_record,
+                        replace_run_id=provisional_run_id,
+                        clear_pause_task_id=request.task_id,
+                        save_fn=save_runtime_state,
+                    )
+                except BaseException:
+                    _keep_launch_record(config, provisional_run_id, worker_record)
+                    raise
     if delivery_failed_message is not None:
         write_activity_log(
             config,
@@ -3978,6 +4183,9 @@ def maybe_rotate_antigravity_lane(
             f"antigravity rotation: {agent_id} {slot}->{other} redispatch run={outcome}",
             quiet=SUPERVISOR_LOG_QUIET,
         )
+        return True
+    if outcome == "dispatch_event_already_delivered":
+        _follow_other_copy(config, worker, "Rotation skipped: this attempt already ended or was already followed.")
         return True
 
     # Re-dispatch itself failed — fall back to a bounded capacity pause so the
@@ -5505,6 +5713,9 @@ def maybe_trigger_retry_or_fallback(
                     raw_ref=evidence_ref,
                 )
                 return True, True
+            if outcome == "dispatch_event_already_delivered":
+                _follow_other_copy(config, worker, "Fallback skipped: this attempt already ended or was already followed.")
+                return True, True
     return False, False
 
 
@@ -5854,6 +6065,8 @@ def retry_due_workers(
             worker["status"] = "retried"
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
+        elif outcome == "dispatch_event_already_delivered":
+            _follow_other_copy(config, worker, "Retry skipped: this attempt already ended or was already retried.")
         else:
             if str(outcome or "").startswith("resource_admission:"):
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
@@ -6293,6 +6506,102 @@ def finalize_exited_worker(
     return True
 
 
+def _resume_refusal(
+    config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any], approval: Mapping[str, Any],
+) -> str | None:
+    """Why this approval may not start the suspended attempt again. Call with the board locked.
+
+    ``state`` can be older than the file and the board. A ``resource_admission:``
+    reason passes with time; any other one ends the attempt.
+    """
+    run_id, approval_id = str(worker.get("run_id") or ""), approval.get("approval_id")
+    try:
+        lease = _load_disk_leases(config)[0].get(run_id)
+    except (OSError, ValueError):
+        return "resource_admission:runtime_state_unreadable"
+    if (
+        lease is None
+        or not is_active_worker(lease)
+        or lease.get("delivery_phase")
+        or _worker_process_alive(lease)
+        or lease.get("last_approval_id") == approval_id
+        or int(lease.get("resume_count") or 0) != int(worker.get("resume_count") or 0)
+    ):
+        return "attempt_ended_elsewhere"
+    try:
+        with approval_repository(config).lock():
+            approvals = load_approval_state(config)
+    except (OSError, ValueError):
+        return "resource_admission:approval_state_unreadable"
+    history = [item for item in approvals["history"] if item.get("worker_run_id") == run_id]
+    if (
+        any(item.get("worker_run_id") == run_id for item in approvals["pending"])
+        or not history
+        or history[-1].get("approval_id") != approval_id
+        or history[-1].get("decision") != "allow"
+    ):
+        return "resource_admission:approval_changed"  # The next poll reads the new decision.
+    task_id = str(worker.get("task_id") or "")
+    if history[-1].get("task_id") not in (None, "", task_id):
+        return "approval_for_another_task"
+    if not task_id:
+        return None
+    task_map = task_index_from_status(config, load_status(config))
+    task, request = task_map.get(task_id), request_for_worker(config, worker)
+    if task is None or request is None:
+        return "dispatch_acceptance_review_changed"
+    if not worker_matches_current_assignment(config, worker, task_map):
+        return "dispatch_role_contract_changed"
+    snapshot, role = _snapshot_task(worker), task_role_for_dispatch_reason(request.reason)
+    if _write_scope_drifted(snapshot, task) or _writability_changed(snapshot, task):
+        return "dispatch_write_scope_changed"
+    if role == "reviewer" and any(
+        snapshot.get(key) != task.get(key) for key in ("candidate_sha", "candidate_generation")
+    ):
+        return "dispatch_candidate_changed"
+    is_read_only = _request_is_read_only(request, role)
+    return _same_task_delivery_conflict(
+        config, state, request, queue_event_id=None, parent_run_id=run_id, is_read_only=is_read_only,
+        from_queue=False, task_map=task_map,
+    ) or _task_write_scope_delivery_conflict(
+        config, state, task_id, task, snapshot, task_map, role=role, is_read_only=is_read_only,
+        exclude_run_ids=frozenset({run_id}),
+    )
+
+
+def _resume_approved_worker(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any],
+    worker: dict[str, Any],
+    approval: dict[str, Any],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Resume a suspended attempt under the same lock and lease rules as a delivery.
+
+    Returns (refusal, resumed process). The lease is on disk before the process
+    starts, so a transfer or another dispatcher cannot slip in between.
+    """
+    paths = (config.get("paths") or {}) if isinstance(config, dict) else {}
+    if not paths.get("state_file") or not config_path(config, "state_file").exists():
+        worker["last_approval_id"] = approval.get("approval_id")
+        return None, resume_claude_worker(config, worker, provider_report, approval=approval)
+    run_id = str(worker["run_id"])
+    with _board_transaction(config):
+        refusal = _resume_refusal(config, state, worker, approval)
+        if refusal:
+            return refusal, None
+        worker["last_approval_id"] = approval.get("approval_id")
+        before = dict(worker)
+        persist_worker_lease(
+            config, state, run_id,
+            {**worker, "status": "started", "delivery_phase": "delivering", "pid": None, "last_event_at": utc_now()},
+            save_fn=save_runtime_state,
+        )
+        resumed = resume_claude_worker(config, worker, provider_report, approval=approval)
+        persist_worker_lease(config, state, run_id, worker if resumed else before, save_fn=save_runtime_state)
+    return None, resumed
+
+
 def handle_worker_approval_state(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -6391,13 +6700,34 @@ def handle_worker_approval_state(
                     changed = worker.get("status") != "suspended_approval"
                     worker["status"] = "suspended_approval"
                     return True, changed
+                refusal, resumed = _resume_approved_worker(config, state, provider_report, worker, latest)
+                if str(refusal or "").startswith("resource_admission:"):
+                    changed = worker.get("status") != "suspended_approval"
+                    worker["status"] = "suspended_approval"
+                    return True, changed
+                if refusal:
+                    message = f"Approval {latest.get('approval_id')} came too late to resume this attempt: {refusal}"
+                    _follow_other_copy(config, worker, message)
+                    if is_terminal_worker(worker):
+                        finalize_queue_event_record(config, state, worker, "completed", message)
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "worker_superseded",
+                            "provider": worker.get("provider"),
+                            "task_id": worker.get("task_id"),
+                            "message": message,
+                            "worker_run_id": worker.get("run_id"),
+                            "approval_id": latest.get("approval_id"),
+                        },
+                    )
+                    return True, True
             worker["last_approval_id"] = latest.get("approval_id")
             # A live worker consumes the broker's approval itself. Launching a
             # second process can collide with its existing systemd unit and
             # replace the live worker's stdout path with a failed launch log.
             # Only an exited, resumable session needs a replacement process.
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
-                resumed = resume_claude_worker(config, worker, provider_report, approval=latest)
                 write_activity_log(
                     config,
                     {
@@ -6516,35 +6846,75 @@ def _drop_worker_record(state: dict[str, Any], run_id: str) -> None:
 
 
 def _settle_reaped_deliveries(state: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> bool:
-    """Close the books on reaped inbox deliveries whose outcome reached the board."""
-    evidence = (state.get("maintenance") or {}).get("pruned_worker_evidence")
+    """Close the books on finished or reaped deliveries whose outcome reached the board."""
+    finished = {
+        run_id: worker for run_id, worker in _dict_records(state.get("workers")).items() if is_terminal_worker(worker)
+    }
     changed = False
-    for run_id, record in (evidence if isinstance(evidence, dict) else {}).items():
-        if not isinstance(record, dict) or not delivery_is_unsettled(record):
+    for run_id, record in [*finished.items(), *_pruned_worker_evidence(state).items()]:
+        if not delivery_is_unsettled(record):
             continue
-        settled = delivery_receipt(run_id, record, task_map.get(str(record.get("task_id") or "")), evidence)
+        settled = delivery_receipt(run_id, record, task_map.get(_worker_task_id(record)))
         if settled is not None:
             record.pop("delivery_phase", None)
-            record["status"] = "completed"
+            record["settled_by_run_id"] = settled[0]
+            if run_id not in finished:
+                record["status"] = "completed"
             changed = True
     return changed
 
 
-def _find_delivered_process(task_id: str, agent: str, known_run_ids: set[str]) -> dict[str, str] | None:
-    """Find the root process of an attempt for this seat that no lease records."""
+def _withdraw_inbox_payload(worker: dict[str, Any]) -> bool:
+    """Take a wake-up out of the inbox before the same seat is dispatched again.
+
+    Someone may have read it already, so the delivery stays unsettled for every
+    other seat and card until its replacement reports an outcome.
+    """
+    payload = str(worker.get("payload_path") or "").strip()
+    if not payload:
+        return True  # Nothing is known to be lying in the inbox.
+    try:
+        os.replace(payload, f"{payload}.withdrawn")
+    except OSError:
+        return False
+    worker["withdrawn_at"] = utc_now()
+    return True
+
+
+def _find_delivered_process(
+    config: dict[str, Any], lease_id: str, run_id: str | None, worker: Mapping[str, Any],
+) -> dict[str, str] | None:
+    """Find the root process of exactly this delivery.
+
+    The run id its launch reported or the lease id stamped on it identifies the
+    process. Its card, seat, role and board must not contradict the lease.
+    """
+    metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
+    root = config_path(config, "status_file").parent.resolve()
+    expected = {
+        "ORCH_DISPATCH_TASK_ID": worker.get("task_id"),
+        "ORCH_TASK_ID": worker.get("task_id"),
+        "ORCH_DISPATCH_AGENT": metadata.get("dispatch_agent"),
+        "ORCH_DISPATCH_ROLE": metadata.get("dispatch_role"),
+    }
     matches: dict[int, dict[str, str]] = {}
     for entry in Path("/proc").glob("[0-9]*/environ"):
         try:
-            pairs = (item.partition(b"=") for item in entry.read_bytes().split(b"\0") if item.startswith(b"ORCH_"))
+            pairs = (
+                item.partition(b"=") for item in entry.read_bytes().split(b"\0")
+                if item.startswith((b"ORCH_", b"AI_STATUS_ROOT="))
+            )
             env = {os.fsdecode(key): os.fsdecode(value) for key, _, value in pairs}
         except OSError:
             continue  # Exited, or another user's process.
         if (
-            task_id
-            and env.get("ORCH_DISPATCH_TASK_ID") == task_id
-            and env.get("ORCH_DISPATCH_AGENT") == agent
-            and env.get("ORCH_RUN_ID")
-            and env["ORCH_RUN_ID"] not in known_run_ids
+            env.get("ORCH_RUN_ID")
+            and (env["ORCH_RUN_ID"] in {lease_id, run_id} or env.get(LAUNCH_LEASE_ENV) == lease_id)
+            and all(not env.get(name) or not value or env[name] == value for name, value in expected.items())
+            and all(
+                not env.get(name) or Path(env[name]).resolve() == root
+                for name in ("ORCH_STATUS_ROOT", "AI_STATUS_ROOT", "ORCH_CANONICAL_ROOT")
+            )
         ):
             matches[int(entry.parent.name)] = env
     if len({env["ORCH_RUN_ID"] for env in matches.values()}) != 1:
@@ -6566,41 +6936,56 @@ def _resolve_unknown_delivery(
     """Decide a write-ahead lease whose launch result was never recorded.
 
     The launch either left a process, which is tracked again under its own run
-    id, or committed an outcome. A missing PID is not evidence that it ended:
-    without either sign the lease stays and keeps its scopes.
+    id, or committed an outcome. A missing PID is not evidence that it ended,
+    and neither is an outcome of another attempt: without a sign of exactly this
+    delivery the lease stays and keeps its scopes.
     """
     workers = state["workers"]
-    evidence = (state.get("maintenance") or {}).get("pruned_worker_evidence") or {}
-    known = {str(item) for item in worker.get("known_receipts") or []} | set(workers) | set(evidence)
-    metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
-    found = _find_delivered_process(
-        str(worker.get("task_id") or ""), str(metadata.get("dispatch_agent") or ""), known
-    )
-    if found is not None:
-        run_id = found["ORCH_RUN_ID"]
-        adopted = {**worker, "run_id": run_id, "pid": int(found["pid"]), "status": "running",
-                   "last_event_at": utc_now(), "worker_unit": found.get("ORCH_WORKER_UNIT") or None}
-        for key in ("delivery_phase", "known_receipts", "unknown_delivery_logged"):
-            adopted.pop(key, None)
-        if worker.get("adapter") == "codex":
-            adopted.update(mode="codex", result_path=str(worker_result_path(config, run_id)))
+    launched = _load_launch_record(config, lease_id)
+    run_id = str(launched.get("run_id") or "") or None
+
+    def track(record: dict[str, Any], message: str) -> bool:
+        record = dict(record)
+        for key in ("delivery_phase", "unknown_delivery_logged"):
+            record.pop(key, None)
         persist_worker_lease(
-            config, state, run_id, adopted, replace_run_id=lease_id, save_fn=save_runtime_state
+            config, state, record["run_id"], record, replace_run_id=lease_id, save_fn=save_runtime_state
         )
         workers.pop(lease_id, None)
-        workers[run_id] = adopted
+        workers[record["run_id"]] = record
+        _launch_record_path(config, lease_id).unlink(missing_ok=True)
         write_activity_log(config, {
-            "type": "worker_delivery_recovered", "task_id": worker.get("task_id"), "worker_run_id": run_id,
-            "message": f"Tracking the running process of delivery {lease_id} again.",
+            "type": "worker_delivery_recovered", "task_id": worker.get("task_id"), "worker_run_id": record["run_id"],
+            "message": message,
         })
         return True
-    settled = delivery_receipt(lease_id, worker, task, known)
+
+    recorded = (workers.get(run_id) or _pruned_worker_evidence(state).get(run_id)) if run_id else None
+    if recorded is not None:
+        return track(recorded, f"Delivery {lease_id} had been recorded after all.")
+    if launched.get("pid") or launched.get("status") == "manual_pending":
+        return track(launched, f"Recorded delivery {lease_id} from the launch result kept beside the state file.")
+    found = _find_delivered_process(config, lease_id, run_id, worker)
+    if found is not None:
+        adopted = {**worker, "run_id": found["ORCH_RUN_ID"], "pid": int(found["pid"]), "status": "running",
+                   "last_event_at": utc_now(), "worker_unit": found.get("ORCH_WORKER_UNIT") or None}
+        if worker.get("adapter") == "codex":
+            adopted.update(mode="codex", result_path=str(worker_result_path(config, adopted["run_id"])))
+        return track(adopted, f"Tracking the running process of delivery {lease_id} again.")
+    settled = delivery_receipt(lease_id, {**worker, "launched_run_id": run_id}, task)
     if settled is not None:
         receipt_id, receipt = settled
+        # The receipt decides the outcome; a result file the attempt left behind
+        # still has to agree with it before the delivery counts as consumed.
+        result_path = worker_result_path(config, run_id or receipt_id)
+        if result_path.exists():
+            worker["result_path"] = str(result_path)
+        worker["launched_run_id"] = run_id or receipt_id
         worker.pop("delivery_phase", None)
-        worker.pop("known_receipts", None)
         consume_worker_result(worker, receipt, completed_at=utc_now(), workers=workers)
+        _account_for_result_file(worker, str(receipt["outcome"]))
         finalize_queue_event_record(config, state, worker, "completed")
+        _launch_record_path(config, lease_id).unlink(missing_ok=True)
         write_activity_log(config, {
             "type": "worker_completed", "task_id": worker.get("task_id"), "worker_run_id": lease_id,
             "message": f"Unrecorded delivery ended with the committed outcome of {receipt_id}: {receipt.get('command')}",
@@ -6613,8 +6998,8 @@ def _resolve_unknown_delivery(
         "type": "worker_delivery_unknown", "task_id": worker.get("task_id"), "worker_run_id": lease_id,
         "message": (
             "The launch result was never recorded and no process or committed outcome was found. The card and its "
-            "write_scopes stay reserved. After confirming that nothing is running, release it with "
-            f"ORCH_RUN_ID={lease_id} ai-status.sh blocker {worker.get('task_id')} <reason>."
+            "write_scopes stay reserved. After confirming that nothing is running, its owner releases it with "
+            f"ORCH_RUN_ID={lease_id} ai-status.sh blocker {worker.get('task_id')} <reason> <waiting-for>."
         ),
     })
     return True
@@ -6808,7 +7193,7 @@ def poll_workers(
             and provider_info.get("auth_ready")
             and provider_info.get("local_cli_worker_supported")
         )
-        if _fallback_reap_eligible and _fallback_reap_seen < _fallback_reap_cap:
+        if _fallback_reap_eligible and _fallback_reap_seen < _fallback_reap_cap and _withdraw_inbox_payload(worker):
             if _fallback_reap_key:
                 _fallback_reap_counts[_fallback_reap_key] = _fallback_reap_seen + 1
             _drop_worker_record(state, run_id)
@@ -6831,10 +7216,11 @@ def poll_workers(
             )
             changed = True
             continue
-        if _fallback_reap_eligible and _fallback_reap_seen >= _fallback_reap_cap:
-            # Capped: stop dropping the fallback. Let the file_inbox delivery stand
-            # so the task can complete via the inbox path, and stop the redispatch
-            # storm. Log once per worker so the condition is visible.
+        if _fallback_reap_eligible:
+            # Capped, or the payload could not be taken back: stop dropping the
+            # fallback. Let the file_inbox delivery stand so the task can complete
+            # via the inbox path, and stop the redispatch storm. Log once per
+            # worker so the condition is visible.
             if not worker.get("fallback_reap_capped_logged"):
                 worker["fallback_reap_capped_logged"] = True
                 write_activity_log(
@@ -6844,8 +7230,12 @@ def poll_workers(
                         "provider": worker.get("provider"),
                         "task_id": worker.get("task_id"),
                         "message": (
-                            f"Fallback reap/redispatch oscillation capped at {_fallback_reap_cap}; "
-                            "keeping file_inbox delivery to break the loop."
+                            (
+                                f"Fallback reap/redispatch oscillation capped at {_fallback_reap_cap}; "
+                                "keeping file_inbox delivery to break the loop."
+                            )
+                            if _fallback_reap_seen >= _fallback_reap_cap
+                            else "Keeping file_inbox delivery: its payload could not be withdrawn."
                         ),
                         "worker_run_id": worker.get("run_id"),
                     },
@@ -9982,6 +10372,31 @@ def _note_missing_write_scope(config: dict[str, Any], seen: dict[str, Any], task
     return True
 
 
+def _note_unsettled_delivery(
+    config: dict[str, Any], seen: dict[str, Any], task: Mapping[str, Any], run_id: str,
+) -> bool:
+    """Say once which delivery keeps a ready card waiting, and how to close it."""
+    key = f"{task.get('id')}:delivery_unsettled:{run_id}"
+    if key in seen:
+        return False
+    seen[key] = utc_now()
+    write_activity_log(
+        config,
+        {
+            "type": "dispatch_blocked_unsettled_delivery",
+            "task_id": task.get("id"),
+            "target_agent": task.get("owner"),
+            "worker_run_id": run_id,
+            "message": (
+                f"Not dispatched: delivery {run_id} was handed out and nobody reported its end, so its reader may "
+                "still be writing. Once it is confirmed finished, the owner of its card records that with "
+                f"ORCH_RUN_ID={run_id} ai-status.sh blocker <task> <reason> <waiting-for>."
+            ),
+        },
+    )
+    return True
+
+
 def dispatch_ready_tasks(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -10024,6 +10439,7 @@ def dispatch_ready_tasks(
     agent_loads = agent_dispatch_loads(config, state, active_statuses)
     helper_settings = helper_claim_settings(config)
     seen = state.setdefault("seen_event_keys", {})
+    unaccounted = _unaccounted_deliveries(state, {}, {}, task_map)
     changed = False
     dispatches = 0
     last_dispatched_agent_id: str | None = None
@@ -10091,6 +10507,13 @@ def dispatch_ready_tasks(
                     if task_owner == target_agent:
                         changed = _note_missing_write_scope(config, seen, task) or changed
                     continue
+                if task_status in {"backlog", "todo", "in_progress"} and task.get("mutates_canonical") is not False:
+                    # Queueing it would only occupy the lane until someone reports the old delivery.
+                    held_by = _delivery_in_the_way(unaccounted, task_id, task, agent_id, task_map)
+                    if held_by:
+                        if task_owner == target_agent:
+                            changed = _note_unsettled_delivery(config, seen, task, held_by) or changed
+                        continue
 
                 normalized_task = {
                     **task,

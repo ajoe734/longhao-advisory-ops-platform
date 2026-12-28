@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 try:
     import fcntl
@@ -164,6 +164,11 @@ def lease_started_elsewhere(state: Mapping[str, Any], run_id: str, record: Mappi
     if _worker_pid_alive_or_unknown(record) or record.get("delivery_phase") == "delivering":
         return True
     return isinstance(state, RuntimeState) and state.baseline.get("workers", {}).get(run_id) != _record_digest(record)
+
+
+def lease_was_loaded(state: Mapping[str, Any], run_id: str) -> bool:
+    """Whether the file held this lease when ``state`` was loaded or last saved."""
+    return isinstance(state, RuntimeState) and run_id in state.baseline.get("workers", {})
 
 
 def _record_digests(records: Any) -> dict[str, str]:
@@ -422,7 +427,10 @@ _PRUNED_EVIDENCE_FIELDS = (
     "log_path",
     "payload_path",
     "delivery_phase",
-    "known_receipts",
+    "parent_run_id",
+    "withdrawn_at",
+    "replaced_by_run_id",
+    "settled_by_run_id",
     "consumed_result_id",
     "consumed_report_id",
     "completed_at",
@@ -453,12 +461,9 @@ def delivery_is_unsettled(worker: Mapping[str, Any]) -> bool:
     """
     if worker.get("delivery_phase"):
         return True
-    status = str(worker.get("status") or "").strip().lower()
-    return (
-        status not in TERMINAL_WORKER_STATUSES
-        and (status == "manual_pending" or worker.get("mode") == "file_inbox")
-        and worker.get("pid") is None
-    )
+    if worker.get("pid") is not None or worker.get("settled_by_run_id") or worker.get("consumed_result_id"):
+        return False
+    return worker.get("mode") == "file_inbox" or str(worker.get("status") or "").strip().lower() == "manual_pending"
 
 
 def mark_delivery_unsettled(worker: dict[str, Any]) -> None:
@@ -471,9 +476,13 @@ def delivery_receipt(
     run_id: str,
     worker: Mapping[str, Any],
     task: Mapping[str, Any] | None,
-    known_run_ids: Iterable[str] = (),
 ) -> tuple[str, dict[str, Any]] | None:
-    """The committed outcome that ends an unsettled delivery, as (run id, receipt).
+    """The committed outcome that ends exactly this delivery, as (run id, receipt).
+
+    A receipt counts when it carries the run id of the delivery, the run id its
+    launch reported, the lease id its environment was stamped with, or the run
+    that replaced a withdrawn payload. The card and seat alone do not identify
+    it: another attempt has the same ones.
 
     ``progress`` can be written in the middle of an attempt, so it only counts
     on a closed card, where it is the one receipt the board still accepts.
@@ -484,25 +493,27 @@ def delivery_receipt(
     closed = str(task.get("status") or "").strip().lower() in {"done", "superseded"}
     conclusive = {"advanced", "blocked", "progress"} if closed else {"advanced", "blocked"}
 
-    def accepted(key: str) -> bool:
-        receipt = receipts.get(key)
-        return isinstance(receipt, Mapping) and receipt.get("outcome") in conclusive
+    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+
+    def accepted(receipt: Any) -> bool:
+        if not isinstance(receipt, Mapping) or receipt.get("outcome") not in conclusive:
+            return False
+        # Only a dispatched process has a role; an operator closing the delivery has none.
+        return not receipt.get("role") or all(
+            not metadata.get(f"dispatch_{key}") or receipt.get(key) == metadata[f"dispatch_{key}"]
+            for key in ("role", "agent")
+        )
 
     own_id = str(worker.get("run_id") or run_id)
-    if accepted(own_id):
-        return own_id, dict(receipts[own_id])
-    before = worker.get("known_receipts")
-    if worker.get("delivery_phase") != "delivering" or not isinstance(before, list):
-        return None
-    # The adapter chose the run id, but recording it failed. A card has at most
-    # one writer, so the only new receipt of this seat belongs to that attempt.
-    seat = str(((worker.get("request_snapshot") or {}).get("metadata") or {}).get("dispatch_agent") or "")
-    known = {str(item) for item in before} | {str(item) for item in known_run_ids}
-    fresh = [
-        key for key in receipts
-        if key not in known and accepted(key) and seat and receipts[key].get("agent") == seat
-    ]
-    return (fresh[0], dict(receipts[fresh[0]])) if len(fresh) == 1 else None
+    for key in (own_id, worker.get("launched_run_id"), worker.get("replaced_by_run_id")):
+        if key and accepted(receipts.get(key)):
+            return str(key), dict(receipts[key])
+    if worker.get("delivery_phase") == "delivering":
+        for key, receipt in receipts.items():
+            if accepted(receipt) and receipt.get("lease_id") == own_id:
+                return str(key), dict(receipt)
+    return None
 
 
 def result_is_consumed(worker: Mapping[str, Any], run_id: str, reported: Mapping[str, Any]) -> bool:
@@ -883,7 +894,7 @@ def _merge_lease_records(
         elif unchanged:
             merged[key] = theirs
         elif _record_digest(theirs) != known.get(key) and (
-            (_record_is_live(theirs) and not _record_is_live(record))
+            ((_record_is_live(theirs) or _is_launching(theirs)) and not _record_is_live(record))
             or (baseline is not None and is_terminal_worker(theirs) and is_active_worker(record))
         ):
             # Both changed it. A process the other side started outranks this copy,
@@ -912,6 +923,10 @@ def _merge_lease_records(
         else:
             dropped[key] = theirs
     return merged, dropped
+
+
+def _is_launching(record: Any) -> bool:
+    return isinstance(record, Mapping) and record.get("delivery_phase") == "delivering"
 
 
 def _record_is_live(record: Any) -> bool:
