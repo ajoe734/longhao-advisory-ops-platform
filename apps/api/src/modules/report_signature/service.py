@@ -845,7 +845,7 @@ class ReportSignatureService:
             if request.status == "verified":
                 receipt = {"receipt_id": request.last_receipt_id, "event_id": event_id, "status": "duplicate", "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
-            from .signing import contradicted, established, observe, unresolved_conflict
+            from .signing import contradicted, denied_by_provider, established, observe, unresolved_conflict
 
             if request.status in {"failed", "expired"} or request.manual_review_flagged_at is not None:
                 # Keep late evidence on its original attempt, even after a cancellation or worker lookup.
@@ -857,7 +857,7 @@ class ReportSignatureService:
                     request.manual_review_flagged_at = request.manual_review_flagged_at or now
                     request.version += 1
                     request.updated_at = now
-                    observe(state, request, context.actor_id, "callback", verification_result, now)
+                    observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
                     if contradicted(state, request):
                         reason = "provider_receipt_conflict"
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
@@ -908,7 +908,7 @@ class ReportSignatureService:
             )
             if not hashes_match:
                 return quarantine("signature_payload_mismatch")
-            if unresolved_conflict(state, version):
+            if unresolved_conflict(state, version) or (verification_result == "verified" and denied_by_provider(state, request)):
                 return quarantine("provider_receipt_conflict")
             if verification_result == "failed":
                 if established(state, request):
@@ -948,7 +948,7 @@ class ReportSignatureService:
             except ConflictError as stop:
                 request.version += 1
                 request.updated_at = now
-                observe(state, request, context.actor_id, "callback", verification_result, now)
+                observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
                 self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
                                    request.version, correlation_id, "rejected", stop.code)
                 receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
@@ -1547,6 +1547,7 @@ class ReportSignatureService:
     @staticmethod
     def _reopen_for_retry(request: SignatureRequest, version: ReportVersion, now: datetime) -> None:
         request.status = "failed"
+        request.manual_review_flagged_at = None
         request.version += 1
         request.updated_at = now
         version.status = "ready_to_sign"

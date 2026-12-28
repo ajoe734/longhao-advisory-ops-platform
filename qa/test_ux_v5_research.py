@@ -1035,7 +1035,7 @@ def test_return_session_window(desk, monkeypatch, late):
     second = desk.sign(desk.get(f"/report-versions/{version['id']}")).json()
     within = iso(utc_now())
     if late:
-        monkeypatch.setattr(desk.world.service("M07", "service"), "_clock", lambda: utc_now() + timedelta(minutes=30))
+        monkeypatch.setattr(desk.world.service("M07", "service"), "_clock", lambda: utc_now() + timedelta(hours=2))
     assert desk.answer(version, second, signed_at=within if late else before) == ("accepted" if late else "quarantined")
     assert desk.count() == (2, int(late), int(late))
 
@@ -1082,6 +1082,7 @@ def test_return_stale_query(desk):
     second = desk.sign(desk.get(f"/report-versions/{version['id']}")).json()
     desk.provider.settle(second["provider_session_ref"], "failed")
     path = f"/report-versions/{version['id']}/signature-query"
+    assert desk.post(path, {}).status_code == 422
     stale = desk.post(path, {"signature_request_id": first["id"]})
     assert stale.status_code == 409, stale.text
     assert desk.post(path, {"signature_request_id": second["id"]}, key="first-query").status_code == 409

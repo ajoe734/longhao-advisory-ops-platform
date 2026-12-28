@@ -6,6 +6,7 @@ changed or failed item never carries another. Nothing here signs, verifies or pu
 from __future__ import annotations
 
 import inspect
+from datetime import datetime
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -42,10 +43,19 @@ class SigningBatchChanged(ConflictError):
 OBSERVATION = "signature_provider_observation"
 
 
-def observe(state: StoreState, request: SignatureRequest, actor_id: str, source: str, result: str, now) -> None:
+def observe(
+    state: StoreState, request: SignatureRequest, actor_id: str, source: str, result: str, now: datetime,
+    *, callback: dict[str, Any] | None = None,
+) -> None:
     """Persist provider facts alongside command receipts. Audit history alone is not loaded on restart."""
     key = f"{source}:{request.id}:{request.version}"
     value = {"source": source, "provider_state": result, "observed_at": wire_time(now)}
+    if callback is not None:
+        # Retain the evidence references for reconciliation, never the provider's subject or redirect URL.
+        value.update({field: callback[field] for field in (
+            "event_id", "signed_asset_id", "verification_evidence_asset_id", "signed_file_sha256", "signed_at",
+            "certificate_chain_asset_id", "trusted_timestamp_asset_id",
+        ) if field in callback})
     state.idempotency[request.tenant_id, actor_id, OBSERVATION, key] = _CommandReceipt(
         aggregate_id=request.id, tenant_id=request.tenant_id, actor_id=actor_id, operation=OBSERVATION,
         key=key, request_sha256=canonical_hash(value), response_status=200, response_value=value,
@@ -65,9 +75,15 @@ def established(state: StoreState, request: SignatureRequest) -> bool:
     return bool(_facts(state, request) & _ESTABLISHED)
 
 
+def denied_by_provider(state: StoreState, request: SignatureRequest) -> bool:
+    return bool(_facts(state, request) & (_NOT_ESTABLISHED | {"not_found"}))
+
+
 def contradicted(state: StoreState, request: SignatureRequest) -> bool:
-    facts = _facts(state, request)
-    return bool(facts & _ESTABLISHED and (facts & (_NOT_ESTABLISHED | {"not_found"}) or request.status in {"failed", "expired"}))
+    return established(state, request) and (
+        denied_by_provider(state, request)
+        or (request.status in {"failed", "expired"} and request.manual_review_flagged_at is not None)
+    )
 
 
 def unresolved_conflict(state: StoreState, version: ReportVersion) -> bool:
@@ -153,7 +169,7 @@ class SigningDesk:
             was_established = established(state, request)
             already_contradicted = contradicted(state, request)
             if (already_contradicted or (was_established and local_found in (_NOT_ESTABLISHED | {"not_found"}))
-                    or (local_found in _ESTABLISHED and _facts(state, request) & _NOT_ESTABLISHED)):
+                    or (local_found in _ESTABLISHED and denied_by_provider(state, request))):
                 result = "unknown"
                 audit_reason = "provider_receipt_conflict"
                 request.manual_review_flagged_at = request.manual_review_flagged_at or now
@@ -297,13 +313,11 @@ class SigningDesk:
         is_contradicted = contradicted(state, request)
         reason = next((
             row.reason_code for row in reversed(state.audit_events)
-            if row.aggregate_id == request.id and (
+            if row.tenant_id == request.tenant_id and row.aggregate_id == request.id and (
                 (row.action == "m07.receive_analyst_signature" and row.reason_code)
                 or (row.action == f"m07.{QUERY}" and row.reason_code == "provider_receipt_conflict")
             )
         ), None)
-        if reason is None and is_contradicted:
-            reason = "provider_receipt_conflict"
         if is_contradicted:
             shown = "mismatch"
             reason = "provider_receipt_conflict"
