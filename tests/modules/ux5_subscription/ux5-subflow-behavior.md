@@ -3086,3 +3086,23 @@ run_cases tests/modules/contracts_entitlements --disable-warnings  # D
 |---|---|---|---|
 |UC-04-B 決定理由只有空格、Tab 與全形空白|S04_2 要求具體理由。AcceptanceWorkbench.submit 已檢查 trim。M02 http.py 交給 service.py 的 decide_company_acceptance，原本轉成字串後只驗長度。改在寫入前排除非字串與空白，保留原值及 80 字上限。|A 退出 1，2 敗、103 未選，兩種決定皆誤回 200。修正版 B 5 過、100 未選，含 A 的兩例均回 422，無決定及補正工作，同 ETag 補填後各僅存一筆。C 51 過、54 未選，D 87 過，E 147 過無跳過。B–E 均退出 0，B、C 各一則警告，重疊案例不累計。|CompanyAcceptanceRequest.reason_code 仍為必填字串，服務端拒絕純空白。0001_domains.sql 的 contract.acceptance_decision.safe_reason_code 為 text NOT NULL。未改 schema、migration、事件或權限。合成 HTTP 與 DOM，未驗真實網站。|
 |operational_acceptance_sha、ux_v5_acceptance_report|兩者仍缺。保留 §11.51、§11.65、§11.68 未解項。|舊版 [快檢 52372599540](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52372599540) 不計新版。|待 M11 續約路由、M14 收件與持久化、同版回歸、快檢、獨審、完整 CI、合併及 Windows 繁中 1440×900 驗收。|
+
+### 11.70 UC-04-A、B · S04.2 同版申辦的評估更新
+
+dev 與共同基底 `640649903569935fa3451967f363dddb0c3f2010`，#688 前版 `6b97d1afa4f16226e98c5e0efc281b6772201fed` 的 [快檢 52386233371](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52386233371) 通過，四個完整工作跳過。修正 `98c09d57a652a94b7ce56d7ef084896330bbc53d`，含負向重載案例的測試版 `5ea970c459f0dd152bef453f535ce2043b9dd758`。
+
+|觸發情境|依據與修改|結果及邊界|
+|---|---|---|
+|承接前重讀時，申辦版本仍為 7，適合度評估原件已換|M02 service.py 的 get_company_acceptance_review 分別查 applications.get 與 suitability.current。apps/admin/src/screens/onboarding.tsx 的 AcceptanceScreen.decide 原本把外部條件更新視為申辦升版。apps/admin/src/features/contracts_entitlements/acceptanceCommand.ts 的 reconcile 只在同一決定人重新讀取同案且版本相同時，額外解除送出前的 gatesOnly 標記。客簽、方案或申辦本身有異動仍須升版。|前版加 A 案例後退出 1，看到新評估仍無法再次確認。修正後未送出舊評估，保留理由，重載並手動確認後僅一筆 POST，If-Match 為原版本，使用新評估 ID。|
+|POST 已回 412 或失去回應，重載同版也看到新評估|apps/admin/tests/subscription-change.test.mjs 實際渲染 AcceptanceWorkbench，替代 HTTP，檢查送出內容及按鈕。|B 3 過含 A，兩種已送出情境仍保留阻擋且無第二筆。C 編譯成功，D 148 過零略過。E 126 過一警告，使用合成來源。B–E 退出 0。未改 API、事件、權限或 migration。|
+|operational_acceptance_sha、ux_v5_acceptance_report|兩者仍缺，保留 §11.51、11.65、11.68 未解項。|待 MATCH／事件 steward 協調 M11 路由與組裝、LEDGER 接 M14 F-E04 收件及持久化。待同版快檢、獨審、完整 CI、合併、Windows 繁中 1440×900 及外部驗證。|
+
+以下 E 使用 §11.58 的環境及 run_cases。
+
+```bash
+(cd apps/admin && node --test --test-name-pattern='new assessment at' tests/subscription-change.test.mjs) # A
+(cd apps/admin && node --test --test-name-pattern='new assessment at|^a changed case|^a lost response' tests/subscription-change.test.mjs) # B
+(cd apps/admin && node_modules/.bin/tsc -b) # C
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs) # D
+run_cases tests/modules/ux5_subscription qa/test_ux_v5_subscriptions.py --disable-warnings # E
+```
