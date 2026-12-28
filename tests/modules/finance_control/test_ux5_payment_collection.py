@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from threading import Barrier
+from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -14,6 +15,9 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_world import existing_world
 from modules.finance_control import plugin
+from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import (
+    enrol, originals, payment_intent, payment_result, renewal_invoice, s,  # noqa: F401 (synthetic application fixture)
+)
 from tests.modules.finance_control.test_ux5_postgres_persistence import (
     API, APPLICATION, ASSET, CONTRACT_ID, CUSTOMER, MAKER, SERVICE, TENANT,
     HostAuthenticator, cluster, desk, headers, history, host, money, pg,  # noqa: F401 (PostgreSQL fixtures)
@@ -49,6 +53,7 @@ class Collections:
             service = existing_world(runtime).service("M14", "service")
             service.evidence.add(TENANT, ASSET)
             service.tax_mappings.approve(TENANT, "TW_VAT_5", "tax-v1")
+        self.service = service
         self.store = service.repository.for_tenant(TENANT)
         self.client = TestClient(create_app(runtime))
 
@@ -132,3 +137,131 @@ def test_failure_does_not_authorize_retry_but_allows_a_new_command(billing):
     replacement = billing.open()
     assert replacement != uid and billing.notify(replacement) == "accepted"
     assert billing.state.invoices[TENANT, billing.invoice].paid_amount == 24000
+
+
+def test_expired_checkout_is_still_pending_and_only_visible_to_its_tenant(billing):
+    assert billing.intent("24000.01").status_code == 409
+    uid = billing.open()
+
+    def expire_checkout(state):
+        row = state.payments[TENANT, uid]
+        row.expires_at = row.created_at - timedelta(minutes=1)
+        row.version += 1
+
+    billing.store.atomic(expire_checkout)
+    assert billing.state.payments[TENANT, uid].intent_state == "expired"
+    for who, expected in (("other", 404), ("sales", 403)):
+        denied = billing.intent(who=who)
+        assert denied.status_code == expected and uid not in denied.text
+    refused = billing.intent()
+    assert refused.status_code == 409 and uid in refused.json()["detail"]
+    assert len(billing.state.payments) == 1
+
+
+@pytest.mark.parametrize("same_key", [False, True])
+def test_simultaneous_checkouts_and_replay(billing, same_key):
+    barrier = Barrier(2)
+    key = str(uuid4())
+    keys = [key, key if same_key else str(uuid4())]
+
+    def submit(token):
+        # Separate clients give the synchronous command handlers independent event loops.
+        with TestClient(billing.client.app) as client:
+            barrier.wait(timeout=20)
+            return billing.intent(key=token, client=client)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(submit, keys))
+    assert sorted(r.status_code for r in responses) == [201, 201 if same_key else 409]
+    [original] = [r for r in responses if r.headers.get("Idempotency-Replayed") == "false"]
+    uid = original.json()["id"]
+    if same_key:
+        assert responses[0].json() == responses[1].json()
+        assert {r.headers["Idempotency-Replayed"] for r in responses} == {"true", "false"}
+    else:
+        [conflict] = [r for r in responses if r.status_code == 409]
+        assert uid in conflict.json()["detail"]
+    winning_key = keys[responses.index(original)]
+    billing.restart()
+    replay = billing.intent(key=winning_key)
+    assert replay.status_code == 201 and replay.json() == original.json()
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert billing.intent("1", key=winning_key).json()["code"] == "idempotency_conflict"
+    assert list(billing.state.payments) == [(TENANT, uid)]
+
+
+def historical_checkout(billing, original):
+    """Only the second pre-existing intent is seeded. Both captures must go through HTTP."""
+    uid, ref = str(uuid4()), str(uuid4())
+
+    def seed(state):
+        payment = state.payments[TENANT, original]
+        state.payments[TENANT, uid] = replace(
+            payment, id=uid, amount=Decimal("24000"), provider_transaction_id=ref,
+            checkout_url=f"https://payments.example.invalid/checkout/{ref}")
+        state.payment_provider_index[TENANT, payment.provider, ref] = uid
+
+    billing.store.atomic(seed)
+    return uid
+
+
+@pytest.mark.parametrize("first_amount,kind", [("24000", "duplicate"), ("12000", "amount_mismatch")])
+def test_late_capture_keeps_the_cash_and_one_owned_difference(billing, first_amount, kind):
+    first = billing.open(first_amount)
+    late = historical_checkout(billing, first)
+    assert billing.notify(first) == "accepted"
+    blocked = billing.intent()
+    assert blocked.status_code == 409 and late in blocked.json()["detail"]
+    event = str(uuid4())
+    assert billing.notify(late, event=event) == "accepted"
+    billing.restart()
+    assert billing.notify(late, event=event) == "duplicate"
+    assert billing.notify(late) == "duplicate"
+    state = billing.state
+    assert state.invoices[TENANT, billing.invoice].paid_amount == 24000 + Decimal(first_amount)
+    assert sorted(e.aggregate_id for e in state.outbox.values() if e.event_type == "finance.payment_confirmed") == sorted([first, late])
+    assert not state.refunds and not state.revenue_recognitions
+    [item] = billing.client.get(ITEMS, headers=headers("operator")).json()["items"]
+    assert (item["payment_id"], item["difference_type"], item["state"]) == (late, kind, "open")
+    assert (item["owner_role"], item["owner_id"], item["business_date"]) == ("finance_operator", MAKER, "2026-01-02")
+    assert item["expected_amount"] == money(str(24000 - int(first_amount)))
+    assert item["actual_amount"] == money("24000") and item["difference_amount"] == money(first_amount)
+    trace = billing.client.get(f"{ITEMS}/{item['id']}/source", headers=headers("checker")).json()["original_payment"]
+    assert (trace["payment_id"], trace["payment_state"], trace["invoice"]["id"]) == (late, "paid", billing.invoice)
+    assert trace["provider_transaction_ref"] == f"capture-{late}" and trace["payment_evidence_asset_id"] == ASSET
+
+
+def test_held_third_party_receipt_blocks_checkout_and_uses_the_same_capture_guard(billing):
+    first = billing.open()
+    held = historical_checkout(billing, first)
+    assert billing.notify(held, payer_ref="synthetic-other") == "quarantined"
+    assert billing.notify(first) == "accepted"
+    billing.restart()
+    [item] = billing.state.reconciliation_items.values()
+    assert (item.difference_type, item.payment_id, item.status) == ("third_party_payer", held, "open")
+    assert billing.state.payments[TENANT, held].status == "pending"
+    blocked = billing.intent()
+    assert blocked.status_code == 409 and held in blocked.json()["detail"]
+    assert len(billing.state.payments) == 2
+
+    # Only the restricted payer check is external. The checker still uses the real resolution command.
+    billing.service.payer_checks = SimpleNamespace(cleared=lambda tenant, uid: (tenant, uid) == (TENANT, held))
+    result = billing.client.post(f"{ITEMS}/{item.id}/resolution", headers={
+        **headers("checker", str(uuid4())), "If-Match": '"1"'}, json={
+        "payment_id": held, "decision": "match", "reason_code": "verified", "evidence_asset_id": ASSET})
+    assert result.status_code == 200, result.text
+    state = billing.state
+    assert state.invoices[TENANT, billing.invoice].paid_amount == 48000
+    assert {(r.difference_type, r.status) for r in state.reconciliation_items.values()} == {
+        ("third_party_payer", "resolved"), ("duplicate", "open")}
+
+
+def test_failure_leaves_existing_contract_and_entitlements_unchanged(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    before = originals(s, member)
+    intent = payment_intent(s, member, renewal_invoice(s, member, before[0]))
+    assert payment_result(s, intent, "failed")["status"] == "accepted"
+    s.world.tick()
+    assert originals(s, member) == before
+    [event] = [row for row in s.world.events if row["event_type"] == "finance.payment_failed"]
+    assert event["payload"]["payment_id"] == intent["id"] and event["payload"]["retry_allowed"] is False
