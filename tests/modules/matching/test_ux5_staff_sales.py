@@ -2,6 +2,8 @@
 from copy import deepcopy
 from dataclasses import replace
 
+import pytest
+
 from qa.test_ux_v5_catalog import MODEL, pause
 from tests.modules.catalog.test_ux5_catalog_sales import _prepare_catalog_checkout
 from tests.modules.matching.test_ux5_matching_subflow_behavior import Desk, impact, platform, rows  # noqa: F401
@@ -94,3 +96,32 @@ def test_ambiguous_current_sale_on_replay(platform):
         found.append(sales(replay.json()))
         assert desk.saved() == saved
     assert found == [{MODEL: "unknown", other: "available"}] * 2
+
+
+@pytest.mark.parametrize("change", ["amount", "package", "description"])
+def test_replay_cannot_offer_changed_terms_under_the_same_version(platform, change):
+    desk = Desk(platform)
+    _, _, *_, other = _prepare_catalog_checkout(platform)
+    inputs = desk.inputs.read(desk.world.tenant_id, desk.customer)
+    body = {"action": "evaluate"}
+    before = desk.command(body, key="before-change").json()
+    assert sales(before) == {MODEL: "available", other: "available"}
+    listing, offer = inputs.listings[0], inputs.offers[0]
+    assert listing.portfolio_ref == offer.portfolio_ref == MODEL
+    if change == "amount":
+        offer = replace(offer, amount="2700.00")
+    elif change == "package":
+        offer = replace(offer, package_version_id="44c87506-d4a8-42c0-826b-a2ef286f7541")
+    else:
+        listing = replace(listing, description="異動後的合成說明")
+    desk.inputs.set_catalog((listing, *inputs.listings[1:]), (offer, *inputs.offers[1:]))
+    desk.world.tick()
+    latest = desk.staff()
+    assert latest["evaluation_version"] > before["evaluation_version"] and sales(latest) == sales(before)
+    saved = desk.saved()
+    replay = desk.send(desk.path + "/evaluations", body, version=before["version"], key="before-change")
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert desk.saved() == saved
+    expected = deepcopy(before)
+    next(row for row in expected["candidates"] if row["portfolio_ref"] == MODEL)["sale_status"] = "unknown"
+    assert replay.json() == expected

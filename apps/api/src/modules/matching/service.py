@@ -109,6 +109,12 @@ class Workspace:
     judgements: list[Judgement] = field(default_factory=list)
     overdue_notices: list[OverdueNotice] = field(default_factory=list)
 
+    def eligible_at(self, version: int | None):
+        """Resolve the receipt's evaluation, even when newer runs exist."""
+        if version is None or not 1 <= version <= len(self.runs):
+            return {}
+        return self.runs[version - 1].decision.eligible
+
     def source_failed(self, run: Run) -> bool:
         """A reviewer established that this result came from missing data, so it is not a valid evaluation."""
         return any(row.evaluation_version == run.version and row.action == "report_source_failure"
@@ -175,7 +181,9 @@ class MatchingService:
         view = self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
         if member:
             return self._sale_view(workspace, view, self._blocked_for_sale(subject[0], inputs))
-        return view if run_version is not None else self._staff_sale_view(subject, view, inputs)
+        if run_version is not None:
+            return view
+        return self._staff_sale_view(subject, view, workspace.eligible_at(view["evaluation_version"]), inputs)
 
     def contract_impact(self, context: ActorContext, customer_id, *, previous_version, current_version):
         """Compare two committed evaluations and the contracts they reach. Never writes or ends a contract."""
@@ -421,7 +429,7 @@ class MatchingService:
         return {row["portfolio_ref"]: (row["listing_version"], row["description_version"])
                 for row in view["candidates"]}
 
-    def _staff_sale_view(self, subject, view, inputs=None):
+    def _staff_sale_view(self, subject, view, evaluated, inputs=None):
         """Annotate returned versions only. A pause never changes a run or its receipt."""
         if not any(row["state"] == "eligible" for row in view["candidates"]):
             return view
@@ -446,7 +454,7 @@ class MatchingService:
             now = self.clock()
             for offer in inputs.offers:
                 if offer.valid_from <= now < offer.valid_until:
-                    offers.setdefault((offer.portfolio_ref, offer.listing_version), []).append(offer.offer_version)
+                    offers.setdefault((offer.portfolio_ref, offer.listing_version), []).append(offer)
 
         def status(row):
             ref = row["portfolio_ref"]
@@ -462,7 +470,14 @@ class MatchingService:
                 return "unavailable"
             if versions[ref] != (current[0].listing_version, current[0].description_version):
                 return "unavailable"
-            return "available" if active[0] == row["offer"]["offer_version"] else "unavailable"
+            if active[0].offer_version != row["offer"]["offer_version"]:
+                return "unavailable"
+            # A reused version can mask different terms, including the contract
+            # package which the staff response does not expose.
+            original = evaluated.get(ref)
+            if original is None or current[0] != original.listing or active[0] != original.offer:
+                return "unknown"
+            return "available"
 
         return dict(view, candidates=[
             dict(row, sale_status=status(row)) if row["state"] == "eligible" else row
@@ -694,7 +709,8 @@ class MatchingService:
                 response = saved[1]
                 if mode == "member":
                     response = self._sale_view(workspace, response, blocked)
-                return response if display else self._exit_view(response), True
+                evaluated = workspace.eligible_at(response["evaluation_version"]) if mode == "staff" else None
+                return response if display else self._exit_view(response), True, evaluated
             if workspace.version != expected:
                 raise PlatformError(412, "matching_version_conflict", "匹配版本已更新，請重新載入。")
             now = self.clock()
@@ -711,11 +727,11 @@ class MatchingService:
             if not display:
                 response = self._exit_view(response)
             workspace.receipts[receipt] = (payload, response)
-            return response, False
+            return response, False, live.eligible if mode == "staff" else None
 
-        response, replayed = self.repository.for_tenant(subject[0]).atomic(run)
+        response, replayed, evaluated = self.repository.for_tenant(subject[0]).atomic(run)
         if mode == "staff":
-            response = self._staff_sale_view(subject, response)
+            response = self._staff_sale_view(subject, response, evaluated)
         return response, replayed
 
     def _record(self, state, subject, workspace, mode, actor_id, action, correlation_id, now):
