@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from longhao_platform.event_ordering import is_sequence_gap
-
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import json
-from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator, FormatChecker
+from longhao_platform.contracts import EventCatalog, ROOT
+from longhao_platform.event_ordering import is_sequence_gap
+from longhao_platform.types import PlatformError
 
 from modules.crm.domain import (
     AuditEvent,
@@ -20,59 +18,6 @@ from modules.crm.domain import (
 )
 from modules.crm.repository import InMemoryRepository, StoreState
 from modules.crm.service import CrmService
-
-
-#: event_type -> (producer, aggregate_type, required payload fields)
-_CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
-    "customer.created": ("M01", "customer", {"customer_id", "marketing_attribution_id"}),
-    "customer.consent_changed": ("M01", "customer", {"customer_id", "consent_id", "purpose", "granted"}),
-    "application.created": ("M01", "application", {"application_id", "customer_id", "package_version_id", "intent"}),
-    "application.customer_signed": ("M02", "application", {"application_id", "customer_signature_id", "package_version_id", "document_sha256", "customer_signed_at"}),
-    "application.company_decided": ("M02", "application", {"application_id", "acceptance_id", "decision", "contract_id"}),
-    "contract.effective": ("M02", "contract", {"contract_id", "customer_id", "effective_at", "service_starts_at", "service_ends_at"}),
-    "contract.renewal_instruction_recorded": ("M02", "contract", {
-        "contract_id", "customer_id", "contract_service_ids", "decision", "service_ends_at", "recorded_at",
-    }),
-    "contract.terminated": ("M02", "contract", {"contract_id", "customer_id", "terminated_at", "refund_evaluation_required"}),
-    "contract.service_ended": ("M02", "contract_service", {"contract_service_id", "contract_id", "customer_id", "ended_at"}),
-    "entitlement.changed": ("M02", "entitlement", {"entitlement_id", "customer_id", "contract_id", "state", "decision_id", "valid_until"}),
-    "ownership.assignment_changed": ("M11", "maintenance_assignment", {"assignment_id", "customer_id", "salesperson_id", "effective_at", "state"}),
-    "ownership.pool_entered": ("M11", "pool_entry", {"pool_entry_id", "customer_id", "entry_reason", "policy_version"}),
-    "ownership.employee_departed": ("M11", "employee", {"employee_id", "departure_id", "effective_at"}),
-    "support.case_opened": ("M13", "service_case", {"case_id", "customer_id", "category", "priority"}),
-    "support.case_resolved": ("M13", "service_case", {"case_id", "customer_id", "resolution_record_id"}),
-    "finance.payment_confirmed": ("M14", "payment", {"payment_id", "application_id", "invoice_id", "confirmed_at", "evidence_snapshot_id"}),
-    "finance.payment_failed": ("M14", "payment", {"payment_id", "application_id", "customer_id", "retry_allowed", "customer_safe_reason_code"}),
-    "finance.refund_confirmed": ("M14", "refund", {"refund_id", "contract_id", "original_payment_id", "allocation_snapshot_id", "confirmed_at"}),
-    "kyc.refresh_required": ("M03", "kyc_submission", {"customer_id", "submission_id", "refresh_case_id", "due_at"}),
-    "crm.opportunity_changed": ("M10", "opportunity", {"opportunity_id", "customer_id", "state", "owner_id"}),
-    "crm.suppression_changed": ("M10", "suppression", {"suppression_id", "customer_id", "scope", "active"}),
-    "crm.source_rule_changed": ("M10", "crm_source_rule", {"crm_source_rule_id", "source", "rule_number", "revision", "status", "effective_from"}),
-    "crm.source_generation_recorded": ("M10", "crm_source_generation", {"crm_source_generation_id", "source", "rule_number", "rule_revision", "source_event_count", "assigned_count", "excluded_count", "generated_at"}),
-}
-
-_ROOT = Path(__file__).resolve().parents[3]
-_SCHEMA_DIR = _ROOT / "events" / "schemas"
-_SCHEMA_VALIDATORS: dict[str, Draft202012Validator] = {}
-
-
-def _validator_for(event_type: str) -> Draft202012Validator:
-    """Authoritative per-event validator built from the canonical ``events/schemas``.
-
-    Reuses the exact contract schemas (uuid/enum/date-time formats, classification
-    consts, additionalProperties:false) instead of re-deriving a weaker, hand-rolled
-    check that can drift from the published contract.
-    """
-    validator = _SCHEMA_VALIDATORS.get(event_type)
-    if validator is None:
-        schema_path = _SCHEMA_DIR / f"{event_type}.v1.schema.json"
-        try:
-            schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValidationError("event schema could not be loaded", code="event_schema_invalid") from exc
-        validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        _SCHEMA_VALIDATORS[event_type] = validator
-    return validator
 
 
 @dataclass(frozen=True)
@@ -97,6 +42,7 @@ class M10EventConsumer:
     """
 
     def __init__(self, repository: InMemoryRepository, service: CrmService) -> None:
+        self._catalog = EventCatalog.load(ROOT / "events/registry.json")
         self.repository = repository
         self.service = service
 
@@ -104,7 +50,6 @@ class M10EventConsumer:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
         event_id = envelope["event_id"]
-        event_type = envelope["event_type"]
         key = (tenant_id, "M10", envelope["producer"], event_id)
 
         def transaction(state: StoreState) -> ConsumeResult:
@@ -141,8 +86,8 @@ class M10EventConsumer:
             (
                 receipt.sequence_no for receipt in state.inbox.values()
                 if receipt.tenant_id == tenant_id
-                and receipt.consumer == "M10" and receipt.event_type in _CONTRACTS
-                and _CONTRACTS[receipt.event_type][1] == envelope["aggregate_type"]
+                and receipt.consumer == "M10" and (definition := self._catalog.get(receipt.event_type))
+                and definition.aggregate_type == envelope["aggregate_type"]
                 and receipt.producer == envelope["producer"]
                 and receipt.aggregate_id == envelope["aggregate_id"]
                 and receipt.status == "applied"
@@ -292,26 +237,15 @@ class M10EventConsumer:
         raise ValidationError("event type is not consumed by M10", code="unsupported_event_type")
 
     def _validate_envelope(self, envelope: dict[str, Any]) -> None:
-        required = {
-            "event_id", "event_type", "schema_version", "tenant_id", "producer", "aggregate_type",
-            "aggregate_id", "aggregate_version", "sequence_no", "occurred_at", "emitted_at", "correlation_id",
-            "causation_id", "idempotency_key", "classification", "payload_sha256", "payload",
-        }
-        if not isinstance(envelope, dict) or set(envelope) != required or not isinstance(envelope["event_type"], str):
-            raise ValidationError("event envelope fields do not match schema", code="event_schema_invalid")
-        contract = _CONTRACTS.get(envelope["event_type"])
-        if not contract:
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("event_type"), str):
+            raise ValidationError("invalid event envelope", code="event_schema_invalid")
+        definition = self._catalog.get(envelope["event_type"])
+        if not definition or "M10" not in definition.consumers:
             raise ValidationError("event type is not consumed by M10", code="unsupported_event_type")
-        producer, aggregate_type, payload_fields = contract
-        # Authoritative structural/type/enum/uuid/classification check against
-        # the same JSON Schema published in events/schemas for this event type.
-        errors = sorted(_validator_for(envelope["event_type"]).iter_errors(envelope), key=lambda error: list(error.absolute_path))
-        if errors:
-            raise ValidationError("event envelope fields do not match schema", code="event_schema_invalid")
-        if envelope["schema_version"] != "1.0.0" or envelope["producer"] != producer or envelope["aggregate_type"] != aggregate_type:
-            raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
-        if set(envelope["payload"]) != payload_fields:
-            raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
+        try:
+            self._catalog.validate(envelope)
+        except PlatformError as exc:
+            raise ValidationError("invalid event envelope", code="event_schema_invalid") from exc
         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
         if envelope["event_type"] == "contract.renewal_instruction_recorded":
