@@ -19,8 +19,8 @@ from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import (
     enrol, originals, payment_intent, payment_result, renewal_invoice, s,  # noqa: F401 (synthetic application fixture)
 )
 from tests.modules.finance_control.test_ux5_postgres_persistence import (
-    API, APPLICATION, ASSET, CONTRACT_ID, CUSTOMER, MAKER, SERVICE, TENANT,
-    HostAuthenticator, cluster, desk, headers, history, host, money, pg,  # noqa: F401 (PostgreSQL fixtures)
+    API, APPLICATION, ASSET, CONTRACT_ID, CUSTOMER, MAKER, OTHER, SERVICE, TENANT,
+    HostAuthenticator, cluster, desk, headers, history, host, insert, money, pg,  # noqa: F401 (PostgreSQL fixtures)
 )
 
 INTENTS = f"{API}/finance/payment-intents"
@@ -140,6 +140,12 @@ def test_failure_does_not_authorize_retry_but_allows_a_new_command(billing):
 
 
 def test_expired_checkout_is_still_pending_and_only_visible_to_its_tenant(billing):
+    if billing.durable:
+        # The central seed has the other tenant but no actor for its denial audit.
+        db = billing.durable.pg
+        with db.cluster.connect(db.name) as conn:
+            insert(conn, "core.actor", tenant_id=OTHER, id=MAKER, subject_ref="synthetic:other",
+                   actor_type="human", display_label="Other operator", role_codes=["finance_operator"])
     assert billing.intent("24000.01").status_code == 409
     uid = billing.open()
 
@@ -152,7 +158,7 @@ def test_expired_checkout_is_still_pending_and_only_visible_to_its_tenant(billin
     assert billing.state.payments[TENANT, uid].intent_state == "expired"
     for who, expected in (("other", 404), ("sales", 403)):
         denied = billing.intent(who=who)
-        assert denied.status_code == expected and uid not in denied.text
+        assert denied.status_code == expected and uid not in denied.text, denied.text
     refused = billing.intent()
     assert refused.status_code == 409 and uid in refused.json()["detail"]
     assert len(billing.state.payments) == 1
