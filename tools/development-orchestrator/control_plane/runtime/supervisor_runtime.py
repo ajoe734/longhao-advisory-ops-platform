@@ -6985,8 +6985,8 @@ def _launched_as_card_is_worked_on(
             return False
     elif (mode == "planning") != planned or not planned and in_control_mode(launched):
         return False
-    if not _worker_worktrees_enabled(config):
-        return True
+    if not launched.get("workspace_root") or not _worker_worktrees_enabled(config):
+        return True  # Without a place named, _launch_place_is_unknown has the say.
     shared = _launched_in_canonical_checkout(config, launched)
     if role == "reviewer":
         isolated = snapshot.get("candidate_sha") not in (None, "", "not_applicable")

@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Any, Mapping
 
 from .models import TaskRecord
+from .worker_lifecycle import is_terminal_worker
 
 
 class DispatchReason(str, Enum):
@@ -880,7 +881,7 @@ def lease_fault(lease: Any) -> str | None:
         cards = cards_of_lease(lease)
     except CardNotNamed as exc:
         return f"does not say whose it is: {exc}"
-    if cards:
+    if cards or is_terminal_worker(lease):  # An older release left ended ones behind that never had a card.
         return None
     request = _named_section(lease, "request_snapshot")
     metadata = _named_section(request, "metadata")

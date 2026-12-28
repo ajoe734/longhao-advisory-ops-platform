@@ -242,10 +242,15 @@ def _pruned_evidence(state: Any) -> dict[str, Any]:
     return evidence if isinstance(evidence, dict) else {}
 
 
+def _run_mark(run_id: str) -> str:
+    """How the list of ended runs names one; that is all it takes to know it again."""
+    return hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:16]
+
+
 def _ended_runs(state: Any) -> list[str]:
     maintenance = state.get("maintenance") if isinstance(state, Mapping) else None
     ended = maintenance.get("ended_runs") if isinstance(maintenance, Mapping) else None
-    return [str(run_id) for run_id in ended] if isinstance(ended, list) else []
+    return [str(mark) for mark in ended] if isinstance(ended, list) else []
 
 
 def _ended_on_file(disk: Mapping[str, Any]) -> Callable[[str], bool]:
@@ -254,9 +259,9 @@ def _ended_on_file(disk: Mapping[str, Any]) -> Callable[[str], bool]:
     Once the list is full it has forgotten some of them, so then every run it
     does not name may be one, and only a dispatch can say otherwise.
     """
-    listed = _ended_runs(disk)
-    ended = {*listed, *_pruned_evidence(disk)}
-    return lambda run_id: len(listed) >= _ENDED_RUNS_LIMIT or run_id in ended
+    marks = set(_ended_runs(disk))
+    evidence = _pruned_evidence(disk)
+    return lambda run_id: len(marks) >= _ENDED_RUNS_LIMIT or run_id in evidence or _run_mark(run_id) in marks
 
 
 def _queue_records(state: Any) -> dict[str, Any]:
@@ -730,7 +735,7 @@ def default_state() -> dict[str, Any]:
         "maintenance": {
             "worker_workspace_cleanup": {},
             "pruned_worker_evidence": {},
-            # Runs whose record is gone from both histories, oldest first.
+            # Marks of the runs whose record is gone from both histories, oldest first.
             "ended_runs": [],
         },
         "provider_pauses": {},
@@ -1649,12 +1654,15 @@ def _merge_evidence(
     disk: Mapping[str, Any],
     baseline: Mapping[str, str] | None,
     released: set[str],
-    on_file: set[str],
+    is_news: Callable[[str], bool],
 ) -> dict[str, Any]:
-    """What is left of the runs that ended. As with the leases, a copy only knows something about runs on file."""
+    """What is left of the runs that ended.
+
+    Only what was settled is ever evicted, so a copy that still has something the
+    file has dropped is out of date.
+    """
     known = baseline or {}
-    # On file neither here nor as a lease: only what was settled is ever evicted, so this copy's version is out of date.
-    evidence = {run_id: record for run_id, record in mine.items() if run_id in on_file}
+    evidence = {run_id: record for run_id, record in mine.items() if is_news(run_id)}
     for run_id, theirs in disk.items():
         if run_id not in mine:
             if run_id not in released and known.get(run_id) != _lease_digest(theirs):
@@ -1735,6 +1743,8 @@ def _merge_disk_leases(
     disk_workers = disk.get("workers") if isinstance(disk.get("workers"), Mapping) else {}
     disk_evidence = _pruned_evidence(disk)
     released, opened = (history.released, history.opened) if history is not None else (set(), set())
+    loaded = {*history.baseline.get("workers", {}), *history.baseline.get("evidence", {})} if history is not None else set()
+    ended = _ended_on_file(disk)
     workers, dropped = _merge_lease_records(
         migrated.get("workers") or {},
         disk_workers,
@@ -1742,12 +1752,15 @@ def _merge_disk_leases(
         released,
         opened,
         orphaned=orphaned_leases(config, disk_workers) if history is None else set(),
-        ended=_ended_on_file(disk),
+        ended=ended,
     )
     mine = _pruned_evidence(migrated)
     evidence = _merge_evidence(
         mine, disk_evidence, history.baseline.get("evidence", {}) if history is not None else None, {*released, *opened},
-        {*disk_workers, *disk_evidence, *workers} - opened,
+        lambda run_id: run_id not in workers if run_id in opened else (
+            run_id in disk_workers or run_id in disk_evidence or run_id in workers
+            or run_id not in loaded and not ended(run_id)
+        ),
     )
     migrated["workers"] = workers
     if evidence != mine:
@@ -1787,11 +1800,10 @@ def _mark_leases(state: Mapping[str, Any], migrated: dict[str, Any], disk: Mappi
     migrated["workers"] = marked(migrated["workers"])
     maintenance = dict(migrated["maintenance"])
     maintenance["pruned_worker_evidence"] = marked(_pruned_evidence(migrated))
-    kept = {*migrated["workers"], *maintenance["pruned_worker_evidence"]}
+    seen = map(_run_mark, (*disk_workers, *disk_evidence, *(state.get("workers") or {})))
+    kept = set(map(_run_mark, (*migrated["workers"], *maintenance["pruned_worker_evidence"])))
     maintenance["ended_runs"] = list(dict.fromkeys(
-        run_id for run_id in (
-            *_ended_runs(on_file), *_ended_runs(migrated), *disk_workers, *disk_evidence, *(state.get("workers") or {}),
-        ) if run_id not in kept
+        mark for mark in (*_ended_runs(on_file), *_ended_runs(migrated), *seen) if mark not in kept
     ))[-_ENDED_RUNS_LIMIT:]
     migrated["maintenance"] = maintenance
 
@@ -1953,15 +1965,16 @@ def open_worker_lease(
     with _state_transaction(config, state_path, state):
         disk_state = _latest_state(config, state_path, state)
         workers = disk_state.setdefault("workers", {})
-        if disk_state.on_disk and not replace_run_id and run_id in {
-            *workers, *_pruned_evidence(disk_state), *_ended_runs(disk_state),
-        }:
+        if disk_state.on_disk and not replace_run_id and (
+            run_id in workers or run_id in _pruned_evidence(disk_state) or _run_mark(run_id) in _ended_runs(disk_state)
+        ):
             raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
         if disk_state.on_disk and replace_run_id and not _is_launching(workers.get(replace_run_id)):
             raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
         if replace_run_id and replace_run_id != run_id:
-            theirs = workers.get(run_id)
-            if theirs is not None and not is_terminal_worker(theirs) and card_of_lease(theirs) != card_of_lease(worker_record):
+            theirs = workers.get(run_id) or _pruned_evidence(disk_state).get(run_id) or {}
+            going_on = bool(theirs) and (not is_terminal_worker(theirs) or delivery_is_unsettled(theirs))
+            if going_on and card_of_lease(theirs) != card_of_lease(worker_record):
                 raise RunAlreadyKnown(f"run {run_id} is on file for another card and has not ended")
             workers.pop(replace_run_id, None)
             disk_state.released.add(replace_run_id)

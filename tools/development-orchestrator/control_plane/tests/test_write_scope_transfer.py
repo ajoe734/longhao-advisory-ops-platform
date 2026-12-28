@@ -5240,7 +5240,9 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         marker = runtime_repo.state_file_marker_path(self.state_file)
         self.assertFalse(marker.exists())
         first, second = (runtime_repo.load_runtime_state(cfg) for _ in range(2))
-        first["workers"]["run-first"] = {"run_id": "run-first", "status": "running", "pid": os.getpid()}
+        first["workers"]["run-first"] = {
+            "run_id": "run-first", "task_id": "UX5-ATTRIBUTION", "status": "running", "pid": os.getpid(),
+        }
         runtime_repo.save_runtime_state(cfg, first)
         runtime_repo.save_runtime_state(cfg, second)
         self.assertEqual(list(self._r4_disk_workers()), ["run-first"])
@@ -9434,7 +9436,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 for name, registration in registered.items():
                     known = {
                         "workspace_git_dir": str(registration),
-                        "workspace_registered_at": write_scope_transfer.worktree_registered_at(registration),
+                        "workspace_registered_at": runtime_repo.worktree_registered_at(registration),
                     }
                     if number == 5:  # A release that did not record when it was made.
                         known.pop("workspace_registered_at")
@@ -10141,6 +10143,63 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         runtime_repo.save_runtime_state(cfg, copies[2])
         self.assertEqual(self._r13_runs(b), [newer])
 
+    def test_r18_finding1_a_full_list_of_ended_runs_lets_no_copy_add_one(self) -> None:
+        with mock.patch.object(runtime_repo, "_ENDED_RUNS_LIMIT", 20):
+            cfg, late, run_id = self._r17_superseded("r18-f1-full")
+            for numbers in (range(200), range(200, 400)):
+                self._r15_evict(cfg, numbers)
+            ended = json.loads(self.state_file.read_text())["maintenance"]["ended_runs"]
+            self.assertEqual(len(ended), 20)
+            self.assertNotIn(runtime_repo._run_mark("run-a"), ended)  # Forgotten, and still not taken for a new one.
+            for name, copy in self._r14_copies(late).items():
+                if name == "from scratch":
+                    continue
+                for writer in ("state", "lease"):
+                    with self.subTest(name=name, writer=writer):
+                        self._r18_write(cfg, copy, writer)
+                        self._r17_assert_only_writer(cfg, run_id)
+            a = "UX5-ATTRIBUTION"
+            ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(a, "claude2"))
+            self.assertTrue(ok, outcome)
+            self.assertIn(outcome, self._r4_disk_workers())
+
+    def test_r18_finding1_the_list_of_ended_runs_is_not_lost_unnoticed(self) -> None:
+        cfg, late, _ = self._r17_superseded("r18-f1-list")
+        self._r15_evict(cfg, range(300))
+        latest = json.loads(self.state_file.read_bytes())
+        self.assertIn(runtime_repo._run_mark("run-a"), latest["maintenance"]["ended_runs"])
+        for ended in ([], None, {}, "run-a"):
+            with self.subTest(ended=ended):
+                self.write_raw_state({**latest, "maintenance": {**latest["maintenance"], "ended_runs": ended}})
+                self._r17_assert_state_refused(cfg, late, "r18-f1-list-lost")
+        self.write_raw_state(latest)
+        runtime_repo.load_runtime_state(cfg)
+
+    def test_r18_finding1_only_an_open_reservation_proves_a_launch(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        cfg, late, run_id = self._r17_superseded("r18-f1-reservation")
+        ended = deepcopy(late["workers"]["run-a"])
+        load, reserve = runtime_repo.load_runtime_state, runtime_repo.open_worker_lease
+        for where in ("on file", "evicted"):
+            self._r18_leave(cfg, where)
+            for name, replaced in (("none", None), ("unknown", "lease-0"), ("its own name", "run-a"), ("a run", run_id)):
+                with self.subTest(where=where, name=name):
+                    before = self.state_file.read_bytes()
+                    with self.assertRaises(runtime_repo.RunAlreadyKnown):
+                        reserve(cfg, load(cfg), "run-a", ended, replace_run_id=replaced)
+                    self.assertEqual(self.state_file.read_bytes(), before)
+                    self._r17_assert_only_writer(cfg, run_id)
+        # A reservation is good for one launch, and not under the name of a run that another card still has.
+        launch = {**ended, "task_id": a, "request_snapshot": {"task_id": a}, "pid": os.getpid()}
+        reserve(cfg, load(cfg), "lease-1", {**launch, "run_id": "lease-1", "pid": None, "delivery_phase": "delivering"})
+        with self.assertRaises(runtime_repo.RunAlreadyKnown):
+            reserve(cfg, load(cfg), run_id, {**launch, "run_id": run_id}, replace_run_id="lease-1")
+        reserve(cfg, load(cfg), "run-b", {**launch, "run_id": "run-b"}, replace_run_id="lease-1")
+        with self.assertRaises(runtime_repo.RunAlreadyKnown):
+            reserve(cfg, load(cfg), "run-c", {**launch, "run_id": "run-c"}, replace_run_id="lease-1")
+        self.assertEqual((self._r13_runs(a), self._r13_runs("UX5-BONUS")), (["run-b"], [run_id]))
+        self._r17_assert_only_writer(cfg, run_id)
+
     R18_NAMED = {
         "the card at the top of the request": lambda card: {"request_snapshot": {"task": card}},
         "the card in the metadata": lambda card: {"request_snapshot": {"metadata": {"task": card}}},
@@ -10230,6 +10289,18 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     runtime_repo.load_runtime_state(cfg)
                     self._r5_command(cfg, "progress", [b, "Going on"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
                     self.assertEqual(self._r13_runs(b), [run_id])
+
+    def test_r18_finding3_an_ended_run_that_never_had_a_card_stops_nothing(self) -> None:
+        cfg = self._r13_inbox_board()
+        self.write_runtime_state({
+            "workers": {"m": {"run_id": "m", "status": "completed", "mode": "codex"}}, "pending_handoff_keys": [],
+            "queue": {"events": {}},
+        })
+        self._r8_refused(cfg, "progress", ["UX5-ATTRIBUTION", "Hello"], AI_NAME="Claude2", ORCH_RUN_ID="m")
+        ok, outcome, _ = self._r4_start(
+            cfg, runtime_repo.load_runtime_state(cfg), self._r4_request("UX5-ATTRIBUTION", "claude2"),
+        )
+        self.assertTrue(ok, outcome)
 
     def test_r18_finding3_a_lease_that_names_two_cards_works_on_neither(self) -> None:
         a, b = "UX5-ATTRIBUTION", "UX5-BONUS"
