@@ -740,3 +740,12 @@ git diff --check 2a3368bc HEAD
 - `329b59c7` 的 QA 6 failed、2 passed，DOM 2 failed（測試 exit 1）。`c4bc3824` 加上 takeover 正向的 DOM 4 passed。`0d9fd517` 舊頁與第二筆逾時 2 passed，`0ee7d2a7` 到期與時間窗 3 passed，`8337b6a7` 矛盾與前輪競態 8 passed，`f6ddd478` 改派前後 2 passed。
 - `f6ddd478` DOM 387 passed、無跳過。研究版面檔僅 node 語法檢查。tsc、契約（335 操作、655 schema、76 事件）、產生器一致性通過。`8694bcbd` QA 全檔當時 44 passed，`97588d03` 增補的批次跨時限 1 passed、研究子流程 9 passed。PG 僅收集 62 例，未啟動資料庫。
 - `d456da42` 競態兩例及 `6c4eaf23` 預覽一例均曾 exit 1。`93d0971b` 競態 2 passed、M07 73 passed、查詢組 12 passed。`236ac523` 退修與正常發布、批次組 11 passed。上述通過項均 exit 0，重疊測試未加總。Python 有 Starlette TestClient 棄用警告。
+
+### 同步帳務契約與交審
+
+退修期間 PR 顯示 CONFLICTING，故在新候選鎖定前普通合併 dev。新基底 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`，合併與程式 head `916d1b5b0028c2b8604811e4694a090a738a24d1`，交審再加本文件。
+
+- `api/build_contracts.py` 同時保留 close_key 與 request_key 的格式，執行 `python3 api/build_contracts.py` 重建 OpenAPI、schema-index 與相關產物。合併 `config/rbac-matrix.csv` 兩側權限及 `qa/test-catalog.json` 兩組案例。比對合併兩親的 operation_id、schema 名與驗收 ID 聯集，372 操作、723 schema、263 案例無遺漏。操作和案例每列均與至少一側相同。
+- `POST /report-versions/{report_version_id}/signature-query` 現在必填 UUID `signature_request_id`。舊空物件客戶端須同步升級，舊版冪等摘要不可挪到新請求；已更新後台、OpenAPI、操作目錄、合成 fixture、PG 測試及瀏覽器案例。事件格式未因本輪研究調整。沿用現有回執與報告資料型別，無新增 SQL migration，PG 儲存契約補在 `database/proposals/ux-v5/research/report-signature-persistence-contract.md`。
+- 合併後重跑上列 M07 73 passed、QA `test_return_ or uc07_d_n01 or uc07_a_n01` 11 passed（34 deselected）、DOM 387 passed（0 skipped）。版面檔語法、tsc、validate_contracts（82 事件，676 正例、681 反例）、check_contract_generator_parity、`python3 scripts/validate_docs.py`、`git diff --check 6cedab03 HEAD` 全部 exit 0。QA 全檔與研究 9 例的結果僅列於同步前。
+- `operational_acceptance_sha`、`ux_v5_acceptance_report` 待同候選正式驗收。VM 未跑 Chrome 1440×900、1280×800、PG16 重啟測試、真供應商或正式復原演練。PG16 增加兩例跨重啟矛盾，需 hosted 執行。待公司及法遵核定正式簽署方法、資格、覆核政策與證據保留期。承辦阻擋解除後仍需原供應商再次送達可核驗證據，無人工發布權限。
