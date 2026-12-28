@@ -2946,10 +2946,38 @@ class RemainingReceiptTests(unittest.TestCase):
         for iid in ro.SCOPES["remaining-all"]:
             self.assertIn(f"`{iid}`", clause_md)
         self.assertIn("`passed`", clause_md)
-        state_md = ro.format_screen_state_coverage_markdown({"F02": "passed"})
+        state_md = ro.format_screen_state_coverage_markdown()
         for iid in ro.SCREEN_STATE_COVERAGE:
             self.assertIn(f"`{iid}`", state_md)
         self.assertIn("不得宣稱已完整涵蓋 7 種狀態", state_md)
+
+    def test_render_screen_states_preserves_unobserved_and_partial_states(self) -> None:
+        ops, _, _ = _build_bundle(self.tmp, "remaining-all")
+        items = {it["id"]: it for it in ops["items"]}
+        for iid in ("F06", "F07", "F11"):
+            item = items[iid]
+            item.update(status="not_run", missing_prerequisites=["fixture"], not_run_reason="fixture")
+            if iid != "F11":
+                item["assertions"] = []
+            item["screen_state_coverage"] = ro._build_default_screen_state_coverage(
+                iid, item["status"], item["assertions"])
+        path = self.tmp / "operations.json"
+        path.write_text(json.dumps(ops), encoding="utf-8")
+        args = ["--render-screen-states", "--ops-json", str(path), "--runner-sha", RUNNER_SHA]
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(ro.run_cli(args), 0)
+        rows = {line.split(" | ")[0]: line for line in output.getvalue().splitlines()}
+        for iid in ("F06", "F07"):
+            self.assertIn("| `not_run` | 無 | **正常**（本輪項目狀態為 not_run", rows[f"| `{iid}`"])
+        self.assertIn("| `not_run` | **正常**", rows["| `F11`"])
+        self.assertIn("| `passed` | **正常**", rows["| `F02`"])
+        with patch("sys.stderr", new_callable=io.StringIO) as errors:
+            self.assertEqual(ro.run_cli([*args[:-1], "1" * 40]), 1)
+            self.assertIn("runner_sha mismatch", errors.getvalue())
+            ops["items"].append(items["F06"])
+            path.write_text(json.dumps(ops), encoding="utf-8")
+            self.assertEqual(ro.run_cli(args), 1)
+            self.assertIn("duplicate item id", errors.getvalue())
 
     def test_pr625_r3_abc_verifier_negatives_and_kpi_uuid_swap(self) -> None:
         with tempfile.TemporaryDirectory() as td:

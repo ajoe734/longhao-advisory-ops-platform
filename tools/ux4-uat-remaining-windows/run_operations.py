@@ -4547,18 +4547,31 @@ def format_expected_clauses_markdown(item_statuses: dict[str, str] | None = None
     return "\n".join(lines)
 
 
-def format_screen_state_coverage_markdown(item_statuses: dict[str, str] | None = None) -> str:
+def format_screen_state_coverage_markdown(coverage: dict[str, dict] | None = None) -> str:
+    """Render the validated observations, or a labelled plan without a run."""
     lines = [
-        "> 以下 15 個 F 項的 `action` 要求「逐驗適用狀態 正常、空清單、載入中、權限不足、例外、結果未知、恢復」。**未驗狀態均寫入收據與本表，不得宣稱已完整涵蓋 7 種狀態。**",
+        "> 逐驗適用狀態（正常、空清單、載入中、權限不足、例外、結果未知、恢復）。**不得宣稱已完整涵蓋 7 種狀態。**",
         "",
-        "| 畫面 | 項目狀態 | 已驗狀態 | 未驗狀態與具體原因 |",
+        ("| 畫面 | 項目狀態 | 已驗狀態 | 未驗狀態與具體原因 |" if coverage is not None
+         else "| 畫面 | 項目狀態 | 預定驗證 | 預期限制 |"),
         "| --- | --- | --- | --- |",
     ]
     for item_id in sorted(SCREEN_STATE_COVERAGE):
         spec = SCREEN_STATE_COVERAGE[item_id]
-        st = f"`{item_statuses[item_id]}`" if item_statuses and item_id in item_statuses else "-"
-        ver_txt = "；".join(f"**{k}**（{v['summary']}）" for k, v in spec["verified"].items()) or "無"
-        unv_txt = "；".join(f"**{k}**（{v}）" for k, v in spec["unverified"].items()) or "無"
+        if coverage is None:
+            st = "計畫"
+            verified = spec["verified"]
+            unverified = spec["unverified"]
+        elif item_id in coverage:
+            observed = coverage[item_id]
+            st = f"`{observed['status']}`"
+            verified = observed["verified"]
+            unverified = observed["unverified"]
+        else:
+            lines.append(f"| `{item_id}` | 缺項 | 無 | 本批無此畫面原件 |")
+            continue
+        ver_txt = "；".join(f"**{k}**（{spec['verified'][k]['summary']}）" for k in verified) or "無"
+        unv_txt = "；".join(f"**{k}**（{v}）" for k, v in unverified.items()) or "無"
         lines.append(f"| `{item_id}` | {st} | {ver_txt} | {unv_txt} |")
     return "\n".join(lines)
 
@@ -5911,7 +5924,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     mode.add_argument("--render-clause-table", action="store_true")
     mode.add_argument("--render-screen-states", action="store_true")
 
-    parser.add_argument("--ops-json", type=Path, help="Optional operations.json for status column in rendered markdown tables")
+    parser.add_argument("--ops-json", type=Path, help="Render observed results from operations.json with --runner-sha and the matching --scope")
     parser.add_argument("--tool-root", type=Path)
     parser.add_argument("--folder", type=Path)
     parser.add_argument("--candidate-sha", default=EXPECTED_TOOL_SHA)
@@ -5934,20 +5947,17 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     try:
         if args.render_clause_table or args.render_screen_states:
-            statuses = None
+            checked = None
             if args.ops_json is not None:
                 ops_raw = decode_json(check_regular_file(args.ops_json.resolve(), args.ops_json.name))
-                items = ops_raw.get("items") if isinstance(ops_raw, dict) else None
-                if isinstance(items, list):
-                    statuses = {
-                        str(it["id"]): str(it["status"])
-                        for it in items
-                        if isinstance(it, dict) and "id" in it and "status" in it
-                    }
+                checked = validate_operations_data(
+                    ops_raw, expected_ids=SCOPES[args.scope], candidate_sha=args.candidate_sha,
+                    product_sha=args.product_sha, uat_pr=args.uat_pr, runner_sha=args.runner_sha,
+                )
             if args.render_clause_table:
-                print(format_expected_clauses_markdown(statuses))
+                print(format_expected_clauses_markdown(checked["item_statuses"] if checked else None))
             else:
-                print(format_screen_state_coverage_markdown(statuses))
+                print(format_screen_state_coverage_markdown(checked["screen_state_coverage"] if checked else None))
             return 0
         if args.validate_ops is not None:
             check_sha_binding(args.candidate_sha, args.product_sha, args.uat_pr, runner_sha=args.runner_sha)
