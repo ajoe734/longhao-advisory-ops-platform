@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+from test_crm_contract_worker_http import confirmed_transaction
 from envelope import on_file
 
 
@@ -61,7 +62,7 @@ def test_terminal_opportunity_has_no_allowed_actions(service, actors, evidence):
     )
     claim = service.claim_conversion(
         actors.sales(), opp.data["id"], {
-            "application_id": _uuid(), "contract_id": _uuid(), "finance_transaction_ref": _uuid(),
+            **confirmed_transaction(service, actors, opp.data["customer_id"]),
             "sales_activity_ids": [activity.data["id"]], "conversion_type": "renewal",
             "claimed_salesperson_id": actors.sales_id, "reason_code": "x",
         }, expected_version=2, idempotency_key="ui-terminal-claim-00000001",
