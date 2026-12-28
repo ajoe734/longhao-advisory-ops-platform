@@ -2459,12 +2459,20 @@ def _worker_may_still_run(worker: Mapping[str, Any]) -> bool:
 
 
 def _load_disk_leases(
-    config: dict[str, Any],
+    config: dict[str, Any], *, required: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Workers, queue records and pruned-worker evidence other writers persisted since this state was loaded."""
+    """Workers, queue records and pruned-worker evidence other writers persisted since this state was loaded.
+
+    ``required`` says that the file is known to have existed, so its absence
+    hides leases instead of meaning that there are none.
+    """
     if not isinstance(config, dict) or not (config.get("paths") or {}).get("state_file"):
         return {}, {}, {}
-    disk = load_json(config_path(config, "state_file"), default={})
+    disk = load_json(config_path(config, "state_file"), default=None)
+    if disk is None:
+        if required:
+            raise FileNotFoundError("runtime state file is missing")
+        disk = {}
     if not isinstance(disk, dict):
         raise ValueError("runtime state is not a JSON object")
     queue = disk.get("queue") if isinstance(disk.get("queue"), dict) else {}
@@ -2535,7 +2543,9 @@ def _same_task_delivery_conflict(
     is its own parent.
     """
     try:
-        raw_disk_workers, disk_events, disk_evidence = _load_disk_leases(config)
+        raw_disk_workers, disk_events, disk_evidence = _load_disk_leases(
+            config, required=isinstance(state, RuntimeState) and state.on_disk
+        )
     except (OSError, ValueError):
         return "resource_admission:runtime_state_unreadable"
     workers = state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
@@ -2577,8 +2587,7 @@ def _same_task_delivery_conflict(
             return "resource_admission:task_writer_active"
     task = task_map.get(str(request.task_id)) or _snapshot_task({"request_snapshot": {"metadata": request.metadata}})
     unaccounted = _unaccounted_deliveries(state, disk_workers, disk_evidence, task_map)
-    unaccounted.pop(str(parent_run_id), None)
-    if _delivery_in_the_way(unaccounted, str(request.task_id), task, request.agent_id, task_map):
+    if _delivery_in_the_way(unaccounted, str(request.task_id), task, task_map):
         return "resource_admission:delivery_unsettled"
     return None
 
@@ -2587,16 +2596,17 @@ def _delivery_in_the_way(
     unaccounted: Mapping[str, dict[str, Any]],
     task_id: str,
     task: Mapping[str, Any],
-    agent_id: str,
     task_map: Mapping[str, Mapping[str, Any]],
 ) -> str | None:
-    """The delivery that may still write what ``agent_id`` would be given with this card."""
+    """The delivery that may still write what this card grants.
+
+    The seat does not matter: whoever read the old payload acts for the old run,
+    also when the next one would go to the same seat.
+    """
     for run_id, record in unaccounted.items():
         other_id = _worker_task_id(record)
         if other_id == task_id:
-            if not _replaceable_by(record, agent_id, task):
-                return run_id
-            continue
+            return run_id
         theirs = [
             scope for source in (_snapshot_task(record), task_map.get(other_id) or {})
             for scope in source.get("write_scopes") or []
@@ -2637,20 +2647,6 @@ def _attempt_already_followed(
         return is_terminal_worker(parent)
     # Loaded from the file and gone since: whoever removed it had settled it.
     return parent_run_id in evidence or lease_was_loaded(state, parent_run_id)
-
-
-def _replaceable_by(record: Mapping[str, Any], agent_id: str, live_task: Mapping[str, Any] | None) -> bool:
-    """The seat that owned a withdrawn payload may continue the same grant itself.
-
-    No other seat may: whoever read the payload before it was taken back still
-    acts for the old one.
-    """
-    return bool(
-        record.get("withdrawn_at")
-        and normalize_agent_id(str(record.get("agent_id") or "")) == normalize_agent_id(agent_id)
-        and not _write_scope_drifted(_snapshot_task(record), live_task)
-        and not _writability_changed(_snapshot_task(record), live_task)
-    )
 
 
 def _snapshot_task(worker: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -3314,14 +3310,6 @@ def start_worker_for_request(
             if provisional_run_id is not None and provisional_run_id != worker_run_id:
                 state.setdefault("workers", {}).pop(provisional_run_id, None)
             state.setdefault("workers", {})[worker_run_id] = worker_record
-            for record in _pruned_worker_evidence(state).values():
-                if (
-                    _worker_task_id(record) == request.task_id
-                    and not is_read_only_delivery
-                    and delivery_is_unsettled(record)
-                    and _replaceable_by(record, agent["id"], task_payload)
-                ):
-                    record["replaced_by_run_id"] = worker_run_id
             clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
             if can_persist_lease:
                 try:
@@ -4643,19 +4631,23 @@ def clear_failure_streak(state: dict[str, Any], task_id: str, role: str | None =
     registry.pop(failure_streak_key(task_id, role), None)
 
 
+def _worker_seat_ids(config: dict[str, Any], worker: Mapping[str, Any]) -> set[str]:
+    """Names of the seat this attempt was given to.
+
+    Several seats share a provider, so the provider only stands in for records
+    that name no agent.
+    """
+    seat = str(worker.get("agent_id") or worker.get("provider") or "")
+    return {normalize_agent_id(seat), normalize_agent_id(display_name_for(config, seat))} - {""}
+
+
 def worker_assignment_role(config: dict[str, Any], worker: dict[str, Any], task: dict[str, Any] | None) -> str | None:
     role = task_role_for_dispatch_reason(((worker.get("request_snapshot") or {}).get("reason")))
     if role:
         return role
     if not task:
         return None
-    agent_name = display_name_for(config, str(worker.get("agent_id") or worker.get("provider") or ""))
-    agent_ids = {
-        normalize_agent_id(str(worker.get("agent_id") or "")),
-        normalize_agent_id(str(worker.get("provider") or "")),
-        normalize_agent_id(agent_name),
-    }
-    agent_ids.discard("")
+    agent_ids = _worker_seat_ids(config, worker)
     task_status = str(task.get("status") or "").lower()
     if task_status == "review" and normalize_agent_id(str(task.get("reviewer") or "")) in agent_ids:
         return "reviewer"
@@ -6516,7 +6508,7 @@ def _resume_refusal(
     """
     run_id, approval_id = str(worker.get("run_id") or ""), approval.get("approval_id")
     try:
-        lease = _load_disk_leases(config)[0].get(run_id)
+        lease = _load_disk_leases(config, required=True)[0].get(run_id)
     except (OSError, ValueError):
         return "resource_admission:runtime_state_unreadable"
     if (
@@ -6582,7 +6574,7 @@ def _resume_approved_worker(
     starts, so a transfer or another dispatcher cannot slip in between.
     """
     paths = (config.get("paths") or {}) if isinstance(config, dict) else {}
-    if not paths.get("state_file") or not config_path(config, "state_file").exists():
+    if not paths.get("state_file"):  # Nothing is persisted, so there is no lease to check against.
         worker["last_approval_id"] = approval.get("approval_id")
         return None, resume_claude_worker(config, worker, provider_report, approval=approval)
     run_id = str(worker["run_id"])
@@ -6862,23 +6854,6 @@ def _settle_reaped_deliveries(state: dict[str, Any], task_map: dict[str, dict[st
                 record["status"] = "completed"
             changed = True
     return changed
-
-
-def _withdraw_inbox_payload(worker: dict[str, Any]) -> bool:
-    """Take a wake-up out of the inbox before the same seat is dispatched again.
-
-    Someone may have read it already, so the delivery stays unsettled for every
-    other seat and card until its replacement reports an outcome.
-    """
-    payload = str(worker.get("payload_path") or "").strip()
-    if not payload:
-        return True  # Nothing is known to be lying in the inbox.
-    try:
-        os.replace(payload, f"{payload}.withdrawn")
-    except OSError:
-        return False
-    worker["withdrawn_at"] = utc_now()
-    return True
 
 
 def _find_delivered_process(
@@ -7193,7 +7168,14 @@ def poll_workers(
             and provider_info.get("auth_ready")
             and provider_info.get("local_cli_worker_supported")
         )
-        if _fallback_reap_eligible and _fallback_reap_seen < _fallback_reap_cap and _withdraw_inbox_payload(worker):
+        if _fallback_reap_eligible and _fallback_reap_seen < _fallback_reap_cap:
+            # This frees the lane for other cards. The payload stays valid: it may have
+            # been read already, and nothing can take that back. So this card is not
+            # dispatched again until the delivery's own outcome is on the board.
+            message = (
+                "Released the lane of an inbox fallback after provider auth recovered; the card is dispatched again "
+                f"once ORCH_RUN_ID={worker.get('run_id')} has recorded an outcome."
+            )
             if _fallback_reap_key:
                 _fallback_reap_counts[_fallback_reap_key] = _fallback_reap_seen + 1
             _drop_worker_record(state, run_id)
@@ -7202,7 +7184,7 @@ def poll_workers(
                 state,
                 worker,
                 "completed",
-                "Dropped inbox fallback after provider auth recovered; task will be redispatched automatically.",
+                message,
             )
             write_activity_log(
                 config,
@@ -7210,17 +7192,16 @@ def poll_workers(
                     "type": "worker_reaped",
                     "provider": worker.get("provider"),
                     "task_id": worker.get("task_id"),
-                    "message": "Dropped inbox fallback after provider auth recovered; task will be redispatched automatically.",
+                    "message": message,
                     "worker_run_id": worker.get("run_id"),
                 },
             )
             changed = True
             continue
         if _fallback_reap_eligible:
-            # Capped, or the payload could not be taken back: stop dropping the
-            # fallback. Let the file_inbox delivery stand so the task can complete
-            # via the inbox path, and stop the redispatch storm. Log once per
-            # worker so the condition is visible.
+            # Capped: stop dropping the fallback. Let the file_inbox delivery stand so
+            # the task can complete via the inbox path, and stop the redispatch
+            # storm. Log once per worker so the condition is visible.
             if not worker.get("fallback_reap_capped_logged"):
                 worker["fallback_reap_capped_logged"] = True
                 write_activity_log(
@@ -7230,12 +7211,8 @@ def poll_workers(
                         "provider": worker.get("provider"),
                         "task_id": worker.get("task_id"),
                         "message": (
-                            (
-                                f"Fallback reap/redispatch oscillation capped at {_fallback_reap_cap}; "
-                                "keeping file_inbox delivery to break the loop."
-                            )
-                            if _fallback_reap_seen >= _fallback_reap_cap
-                            else "Keeping file_inbox delivery: its payload could not be withdrawn."
+                            f"Fallback reap/redispatch oscillation capped at {_fallback_reap_cap}; "
+                            "keeping file_inbox delivery to break the loop."
                         ),
                         "worker_run_id": worker.get("run_id"),
                     },
@@ -7710,12 +7687,6 @@ def worker_matches_current_assignment(
     if not task:
         return False
     agent_name = display_name_for(config, str(worker.get("agent_id") or ""))
-    agent_ids = {
-        normalize_agent_id(str(worker.get("agent_id") or "")),
-        normalize_agent_id(str(worker.get("provider") or "")),
-        normalize_agent_id(agent_name),
-    }
-    agent_ids.discard("")
     request = task.get("acceptance_review_request")
     queued = (((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}).get(
         "acceptance_review_request"
@@ -7730,7 +7701,11 @@ def worker_matches_current_assignment(
         # delivery may overlap it, including a retry of this old request.
         return agent_name in (task.get("owner"), task.get("reviewer"))
     decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
-    return decision is not None and normalize_agent_id(decision.target_agent) in agent_ids
+    if decision is None or normalize_agent_id(decision.target_agent) not in _worker_seat_ids(config, worker):
+        return False
+    # The same seat can hold the other role after a reassignment; that is another dispatch.
+    given = task_role_for_dispatch_reason((worker.get("request_snapshot") or {}).get("reason"))
+    return given is None or given == task_role_for_dispatch_reason(decision.reason.value)
 
 
 # Staleness is only defined for task-bound dispatch events: the check asks
@@ -10509,7 +10484,7 @@ def dispatch_ready_tasks(
                     continue
                 if task_status in {"backlog", "todo", "in_progress"} and task.get("mutates_canonical") is not False:
                     # Queueing it would only occupy the lane until someone reports the old delivery.
-                    held_by = _delivery_in_the_way(unaccounted, task_id, task, agent_id, task_map)
+                    held_by = _delivery_in_the_way(unaccounted, task_id, task, task_map)
                     if held_by:
                         if task_owner == target_agent:
                             changed = _note_unsettled_delivery(config, seen, task, held_by) or changed

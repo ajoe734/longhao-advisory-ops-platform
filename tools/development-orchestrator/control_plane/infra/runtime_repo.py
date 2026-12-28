@@ -142,8 +142,12 @@ class RuntimeState(dict):
     and an old copy would erase a worker that started in the meantime.
     """
 
-    def __init__(self, *args: Any, baseline: Mapping[str, dict[str, str]] | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, baseline: Mapping[str, dict[str, str]] | None = None, on_disk: bool = False, **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
+        # The file existed when this state was loaded or saved, so its absence is a fault.
+        self.on_disk = on_disk
         self.baseline: dict[str, dict[str, str]] = {name: dict(ids) for name, ids in (baseline or {}).items()}
         # Leases this state withdrew on purpose, with nothing left to account for.
         self.released: set[str] = set()
@@ -428,8 +432,6 @@ _PRUNED_EVIDENCE_FIELDS = (
     "payload_path",
     "delivery_phase",
     "parent_run_id",
-    "withdrawn_at",
-    "replaced_by_run_id",
     "settled_by_run_id",
     "consumed_result_id",
     "consumed_report_id",
@@ -480,9 +482,8 @@ def delivery_receipt(
     """The committed outcome that ends exactly this delivery, as (run id, receipt).
 
     A receipt counts when it carries the run id of the delivery, the run id its
-    launch reported, the lease id its environment was stamped with, or the run
-    that replaced a withdrawn payload. The card and seat alone do not identify
-    it: another attempt has the same ones.
+    launch reported, or the lease id its environment was stamped with. The card
+    and seat alone do not identify it: another attempt has the same ones.
 
     ``progress`` can be written in the middle of an attempt, so it only counts
     on a closed card, where it is the one receipt the board still accepts.
@@ -506,7 +507,7 @@ def delivery_receipt(
         )
 
     own_id = str(worker.get("run_id") or run_id)
-    for key in (own_id, worker.get("launched_run_id"), worker.get("replaced_by_run_id")):
+    for key in (own_id, worker.get("launched_run_id")):
         if key and accepted(receipts.get(key)):
             return str(key), dict(receipts[key])
     if worker.get("delivery_phase") == "delivering":
@@ -742,12 +743,14 @@ def prune_worker_records(state: dict[str, Any]) -> None:
 
 
 def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
-    raw = load_json(config_path(config, "state_file"), default=default_state())
+    raw = load_json(config_path(config, "state_file"), default=None)
+    on_disk = raw is not None
+    raw = raw if on_disk else default_state()
     baseline = {
         "workers": _record_digests(raw.get("workers") if isinstance(raw, Mapping) else None),
         "evidence": _record_digests(_pruned_evidence(raw)),
     }
-    state = RuntimeState(migrate_state(raw), baseline=baseline)
+    state = RuntimeState(migrate_state(raw), baseline=baseline, on_disk=on_disk)
     queued_events = load_event_queue(config)
     _rebuild_queue_records(state, queued_events)
 
@@ -989,6 +992,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
         write_json_if_changed(state_path, migrated)
         write_state_digest(config, migrated)
     if isinstance(state, RuntimeState):
+        state.on_disk = True
         _advance_baseline(state, "workers", state.get("workers") or {}, migrated["workers"])
         _advance_baseline(state, "evidence", _pruned_evidence(state), _pruned_evidence(migrated))
 
