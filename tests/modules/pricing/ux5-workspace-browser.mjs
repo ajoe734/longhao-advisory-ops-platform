@@ -1,6 +1,6 @@
 // S13.1 to S13.3 from the formal admin entry, in a copy with pricing-host.patch applied.
 //
-//   node tests/modules/pricing/ux5-workspace-browser.mjs dom
+//   node tests/modules/pricing/ux5-workspace-browser.mjs dom [new output directory]
 //   node tests/modules/pricing/ux5-workspace-browser.mjs chrome <new output directory>   (hosted runner only)
 //
 // Both run the same cases. dom mounts App in jsdom over an in-process client and proves behaviour, not
@@ -20,19 +20,20 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const host = "tests/modules/pricing/test_ux5_workspace_host.py";
 const env = { ...process.env, PYTHONPATH: [".", "apps/api/src"].join(delimiter), PYTHONDONTWRITEBYTECODE: "1" };
 const PLAN = "S13.1 服務方案及容量", ASSESS = "S13.2 內部評估", QUOTE = "S13.3 報價與客戶決定";
-const READ = "讀取最新報價", RELOAD = "重新取得原件";
+const READ = "讀取最新報價", RELOAD = "重新取得原件", LOCATE = "重查原報價與回執";
 
-// The fifteen states of S13.1 to S13.3 by design name, then the shared negative and recovery cases.
+// The fifteen states of S13.1 to S13.3 by design name, then the flows and the shared negative and recovery
+// cases. sends is how many times the provider may receive a document while the case runs.
 const cases = [
   { id: "S13.1-draft", state: "草案", async run(ui) {
     await ui.open("sales", await ui.scenario("draft"));
     await ui.press(PLAN, "查詢方案原件");
-    await ui.see(/方案草案/, /草案不能對客採用/, /尚缺 · .*承接上限/);
+    await ui.see(/方案草案/, /草案不能對客採用/, /尚缺 · .*承接上限/, /無此版的有效讀值/);
   } },
   { id: "S13.1-effective", state: "有效", async run(ui) {
     await ui.open("sales", await ui.scenario("effective"));
     await ui.press(PLAN, "查詢方案原件");
-    await ui.see(/· 可承接/, /核定人/, /業務可選用/, /生效期間/);
+    await ui.see(/· 可承接/, /核定人/, /業務可選用/, /生效期間/, /已承接 ?1 位客戶/, /有效至/);
   } },
   { id: "S13.1-capacity", state: "容量不足", async run(ui) {
     await ui.open("sales", await ui.scenario("capacity"));
@@ -56,13 +57,63 @@ const cases = [
     await ui.see(/· 可承接/);
     await ui.shot("S13.1-recovered");
   }, shots: ["S13.1-failed", "S13.1-recovered"] },
+  { id: "S13.1-versions", async run(ui) {
+    await ui.open("sales", await ui.scenario("versions"));
+    await ui.press(PLAN, "查詢方案原件");
+    await ui.see(/修訂中版本.*方案草案.*100 小時.*無此版的有效讀值.*依需求時數排序/,
+      /現行銷售版本.*容量不足.*3 位客戶.*已承接 ?3 位客戶.*依登記順序候補/);
+    await ui.shot("S13.1-versions");
+    await ui.act("load", { committed: 9, lapsed: true });
+    await ui.press("查詢方案原件");
+    await ui.see(/現行銷售版本.*容量來源待確認/);
+    await ui.hides("9 位客戶");
+    await ui.shot("S13.1-reading-lapsed");
+  }, shots: ["S13.1-versions", "S13.1-reading-lapsed"] },
+  { id: "UC-13-A", async run(ui) {
+    const id = await ui.scenario("new-plan");
+    const plan = async (persona, ...names) => {
+      await ui.open(persona, id);
+      await ui.press(PLAN, ...names);
+      await ui.see(/已登記，請查閱最新方案/);
+      await ui.act("clear");
+    };
+    await plan("sales", "建立方案草案");
+    await ui.act("plan", { operation: "edit_service_plan" });
+    await plan("sales", "查詢方案原件", "更新方案草案");
+    await plan("sales", "查詢方案原件", "送方案核准");
+    await ui.act("sign_plan", { action: "return", reason: "容量依據須更新" });
+    await plan("sales-supervisor", "查詢方案原件", "登錄核決原件");
+    await ui.act("plan", { operation: "revise_service_plan" });
+    await ui.open("sales", id);
+    await ui.press(PLAN, "查詢方案原件");
+    await ui.see(/已退回/, /容量依據須更新/, /請依退回理由建立修訂版/);
+    await ui.shot("UC-13-A-returned");
+    await ui.press("建立修訂版");
+    await ui.see(/已登記/);
+    await ui.act("clear");
+    await plan("sales", "查詢方案原件", "送方案核准");
+    await ui.act("sign_plan", { action: "approve" });
+    await plan("sales-supervisor", "查詢方案原件", "登錄核決原件");
+    await ui.act("later", { by: { minutes: 11 } });
+    await ui.act("sign_plan", { action: "suspend", reason: "服務品質超負荷" });
+    await plan("sales-supervisor", "查詢方案原件", "暫停新承接");
+    await ui.press("查詢方案原件");
+    await ui.see(/暫停新承接/, /既有契約繼續履行/);
+    await ui.shot("UC-13-A-suspended");
+    await ui.act("sign_plan", { action: "resume" });
+    await plan("sales-supervisor", "查詢方案原件", "恢復新承接");
+    await ui.press("查詢方案原件");
+    await ui.see(/· 可承接/, /第 2 版/);
+    await ui.shot("UC-13-A-effective");
+  }, shots: ["UC-13-A-returned", "UC-13-A-suspended", "UC-13-A-effective"] },
   { id: "S13.2-trial", state: "僅可試算", async run(ui) {
     await ui.open("sales", await ui.scenario("trial"));
     await ui.press(ASSESS);
-    await ui.see(/僅可試算 · 個別固定報價政策尚未核定/, /預期貢獻差額/, /保存本次假設與選擇/);
+    await ui.see(/僅可試算 · 個別固定報價政策尚未核定/, /預期貢獻差額/, /保存本次假設與選擇/, /政策未核定，僅可試算/);
     await ui.press("保存試算");
     await ui.see(/已保存內部試算 · 版本 1/);
     await ui.shot("S13.2-trial");
+    await ui.lacks("送固定報價核准");
     await ui.press(QUOTE);
     await ui.see(/個別報價政策未核定，僅供內部試算/);
     await ui.lacks("建立固定報價");
@@ -70,7 +121,7 @@ const cases = [
   { id: "S13.2-unknown", state: "資料未知", async run(ui) {
     await ui.open("sales", await ui.scenario("unknown"));
     await ui.press(ASSESS);
-    await ui.see(/來源未知，無可用試算/, /客戶主動需求/);
+    await ui.see(/來源未知，無可用試算/, /客戶主動需求/, /報價類型與固定條件/);
   } },
   { id: "S13.2-declining", state: "預期效益下降", async run(ui) {
     await ui.open("sales", await ui.scenario("declining"));
@@ -80,18 +131,22 @@ const cases = [
   { id: "S13.2-band", state: "超出授權帶", async run(ui) {
     await ui.open("sales", await ui.scenario("band"));
     await ui.press(ASSESS);
-    await ui.see(/超出授權帶 · 須由 上級核決者（合成） 核決，業務不可自行突破/);
+    await ui.see(/超出授權帶 · 須由 上級核決者（合成） 核決，業務不可自行突破/, /個別固定報價政策已核定/,
+      /待送核條件版 1 48000\.00 TWD.*與試算提案不同，這份試算不能當作此版本的評估依據/);
+    await ui.hides("個別固定報價政策尚未核定");
   } },
   { id: "S13.2-changed", state: "客戶需求已變", async run(ui) {
     await ui.open("sales", await ui.scenario("changed"));
     await ui.press(ASSESS);
     await ui.see(/客戶需求或來源已變/, /版本 1 不適用於目前資料。舊快照保留/);
   } },
-  { id: "S13.3-pending", state: "待核准", async run(ui) {
+  { id: "S13.3-pending", state: "待核准", sends: 1, async run(ui) {
     const id = await ui.scenario("journey");
     await ui.open("sales", id);
     await ui.see(/報價類型 · 新增服務/);
-    await ui.press("建立固定報價");
+    await ui.press(READ);
+    await ui.see(/此案尚未建立報價，可核對下列原件後建立/);
+    await ui.press(RELOAD, "建立固定報價");
     await ui.see(/狀態版 1.* · 待核准/);
     await ui.act("clear");
     await ui.reload(1);
@@ -99,20 +154,22 @@ const cases = [
     await ui.see(/授權帶內 · 核決者 業務主管（合成）/, /待決理由 · 尚無此版的核決原件/, /尚無核決紀錄/);
     await ui.shot("S13.3-pending");
 
-    await ui.act("sign", { action: "return", reason: "金額與內容不符" });
+    await ui.act("sign", { action: "return", reason: "金額與內容不符", fields: ["amount"] });
     await ui.open("sales-supervisor", id);
-    await ui.press(READ, "退回修訂");
+    await ui.press(READ);
+    await ui.see(/須修改 · 固定費用/);
+    await ui.press("退回修訂");
     await ui.see(/狀態版 2.*已退回，請修訂新版本/);
     await ui.shot("S13.3-returned");
 
-    await ui.act("terms", { amount: "37000.00" });
+    await ui.act("terms", { terms: { amount: "37000.00" } });
     await ui.open("sales", id);
     await ui.press(READ, "建立修訂版");
     await ui.see(/條件版 2 · 待核准/);
     await ui.act("clear");
     await ui.reload(3);
     await ui.press(READ);
-    await ui.see(/amount · 36000\.00 → 37000\.00/);
+    await ui.see(/固定費用 · 36000\.00 → 37000\.00/);
     await ui.shot("S13.3-revised");
 
     await ui.act("sign");
@@ -126,47 +183,180 @@ const cases = [
     await ui.see(/對客報價預覽/, /每年 37000\.00 TWD/);
     for (const secret of ["合成內部理由", "synthetic-band", "核決者", "留存機率", "預期貢獻"]) await ui.hides(secret);
     await ui.shot("S13.3-preview");
+    await ui.deliveries(0);
     await ui.press("送出此版報價");
     await ui.see(/已登記送出，待核對原回執/);
     await ui.shot("S13.3-sent");
+    await ui.deliveries(1);
+    await ui.press(RELOAD);
+    await ui.see(/供應端已確認收件/);
+    await ui.lacks("送出此版報價");
   }, shots: ["S13.3-pending", "S13.3-returned", "S13.3-revised", "S13.3-preview", "S13.3-sent"] },
   { id: "S13.3-awaiting", state: "待客戶決定", async run(ui) {
-    await ui.open("sales", await ui.scenario("awaiting"));
+    const id = await ui.scenario("awaiting");
+    await ui.open("sales", id);
     await ui.press(READ);
     await ui.see(/待客戶決定/, /回執順序：已送達/, /尚無接受回執/);
-  } },
-  { id: "S13.3-accepted", state: "接受但尚未成立", async run(ui) {
-    const id = await ui.scenario("accepted");
+    await ui.shot("S13.3-awaiting");
     await ui.open("contract-operator", id);
+    await ui.see(/報價現況 · 待客戶決定/, /已送達、已讀或未回覆都不等於同意/, /供應端已確認收件/, /回執 ?已送達/, /有效期/);
     await ui.press("重查接受證據");
-    await ui.see(/同版接受證據有效，待 UC-04 重驗/, /尚待確認 · .*客戶簽署.*公司承接.*付款條件.*契約生效/);
+    await ui.see(/目前沒有有效的同版接受證據 · 待客戶決定/);
+    await ui.shot("S13.3-awaiting-operator");
+  }, shots: ["S13.3-awaiting", "S13.3-awaiting-operator"] },
+  { id: "S13.3-accepted", state: "接受但尚未成立", async run(ui) {
+    await ui.open("contract-operator", await ui.scenario("accepted"));
+    await ui.press("重查接受證據");
+    await ui.see(/同版接受證據有效，待 UC-04 重驗/, /尚待確認 · .*客戶簽署.*公司承接.*付款條件.*契約生效/,
+      /不等於契約成立或已付款/, /已有申辦進行中/);
     await ui.shot("S13.3-accepted");
-    await ui.press("查看申辦");
-    await ui.at(/#\/applications\/[0-9a-f-]{36}$/);
-  }, shots: ["S13.3-accepted"] },
+    await ui.act("load", { committed: 3 });
+    await ui.press("重查接受證據");
+    await ui.see(/同版接受證據有效.*客戶已同意，但目前無法承接 · 方案容量不足/);
+    await ui.shot("S13.3-accepted-blocked");
+    await ui.act("load", { committed: 1 });
+    await ui.press("重查接受證據");
+    await ui.application();
+    await ui.shot("S13.3-application");
+  }, shots: ["S13.3-accepted", "S13.3-accepted-blocked", "S13.3-application"] },
   { id: "S13.3-rejected", state: "拒絕／過期", async run(ui) {
-    await ui.open("sales", await ui.scenario("rejected"));
+    const rejected = await ui.scenario("rejected");
+    await ui.open("sales", rejected);
     await ui.press(READ);
     await ui.see(/客戶已拒絕/, /客戶拒絕理由：太貴/, /現行服務與權益不變/);
     await ui.shot("S13.3-rejected");
-    await ui.open("sales", await ui.scenario("expired"));
+    await ui.open("contract-operator", rejected);
+    await ui.press("重查接受證據");
+    await ui.see(/報價現況 · 客戶已拒絕/, /客戶理由 ?太貴/, /沒有有效的同版接受證據 · 客戶已拒絕/);
+    await ui.shot("S13.3-rejected-operator");
+    // The company files another price. Without a new request nobody can offer it.
+    await ui.act("terms", { terms: { amount: "35000.00" } });
+    await ui.open("sales", rejected);
+    await ui.press(READ);
+    await ui.see(/客戶已拒絕同一服務或設有聯絡限制/);
+    await ui.lacks("建立修訂版");
+
+    const expired = await ui.scenario("expired");
+    await ui.open("sales", expired);
     await ui.press(READ);
     await ui.see(/報價已過期/, /現行服務與權益不變/);
     await ui.shot("S13.3-expired");
-  }, shots: ["S13.3-rejected", "S13.3-expired"] },
+    await ui.open("contract-operator", expired);
+    await ui.press("重查接受證據");
+    await ui.see(/報價現況 · 報價已過期/, /沒有有效的同版接受證據 · 報價已過期/);
+    await ui.shot("S13.3-expired-operator");
+  }, shots: ["S13.3-rejected", "S13.3-rejected-operator", "S13.3-expired", "S13.3-expired-operator"] },
   { id: "S13.3-unknown", state: "回執未知", async run(ui) {
-    await ui.open("sales", await ui.scenario("receipt-unknown"));
+    const id = await ui.scenario("receipt-unknown");
+    await ui.act("terms", { terms: { amount: "37000.00" } });
+    await ui.open("sales", id);
     await ui.press(READ);
-    await ui.see(/結果未知/, /確認未成立前不可重送/, /查詢原筆/);
+    await ui.see(/結果未知/, /確認未成立前不可重送/, /查詢原筆/, /回執未知，請先查明原版的交付與同意，不能改價重送或撤回/);
+    await ui.lacks("建立修訂版");
     await ui.shot("S13.3-unknown");
+    await ui.act("clear");
+    await ui.open("contract-operator", id);
+    await ui.lacks("送出此版報價");
+    await ui.press("重查接受證據");
+    await ui.see(/報價現況 · 回執未知/, /回執未知不等於拒絕。請查原報價的交付與同意事件，勿重送/);
+    await ui.shot("S13.3-unknown-operator");
     await ui.act("receipt", { outcome: "accepted" });
-    await ui.reload(6);
+    await ui.press(LOCATE, "重查接受證據");
+    await ui.see(/同版接受證據有效/, /尚待確認 · 申辦/);
+    await ui.lacks("查看申辦");
+    await ui.shot("S13.3-unknown-resolved");
+  }, shots: ["S13.3-unknown", "S13.3-unknown-operator", "S13.3-unknown-resolved"] },
+  { id: "UC-13-B-D", sends: 1, async run(ui) {
+    const id = await ui.scenario("renewal");
+    await ui.open("sales", id);
+    await ui.see(/有多份固定條件原件，請先到 S13\.2 選擇/);
+    await ui.lacks("建立固定報價");
+    await ui.press(ASSESS, "保存試算");
+    await ui.see(/已保存內部試算 · 版本 1/);
+    await ui.choose("新增服務");
+    await ui.see(/原機會記錄的需求是同服務下期固定報價，不能以新增服務報價/);
+    await ui.lacks("送固定報價核准");
+    await ui.choose("同服務下期固定報價");
+    await ui.choose("38000.00 TWD");
+    await ui.see(/待送核條件版 1 38000\.00 TWD.*與試算提案不同/);
+    await ui.shot("UC-13-B-choice");
+    await ui.press("送固定報價核准", "建立固定報價");
+    await ui.see(/狀態版 1.* · 待核准/);
+    await ui.act("clear");
+
+    await ui.act("sign", { action: "return", reason: "請改回原價", fields: ["amount"] });
+    await ui.open("sales-supervisor", id);
+    await ui.press(READ, "退回修訂");
+    await ui.see(/已退回，請修訂新版本/);
+    await ui.act("terms", { terms: {} });
+    await ui.act("assess", { state: "better", revision: "read-2" });
+    await ui.open("sales", id);
+    await ui.see(/客戶需求或來源已變，請先到 S13\.2 重新評估/);
+    await ui.lacks("建立修訂版");
+    await ui.press(ASSESS);
+    await ui.see(/主管退回 · 請改回原價 · 須修改 固定費用/, /與條件版 1 的差異 · 固定費用 · 38000\.00 → 36000\.00/,
+      /上次評估依據的需求或來源已變/);
+    await ui.lacks("送固定報價核准");
+    await ui.shot("UC-13-B-returned");
+    await ui.press("保存試算");
+    await ui.see(/已保存內部試算 · 版本 2/);
+    await ui.press("送固定報價核准", READ, "建立修訂版");
+    await ui.see(/條件版 2 · 待核准/);
+    await ui.act("clear");
+
+    await ui.act("sign");
+    await ui.open("sales-supervisor", id);
+    await ui.press(READ, "核准此版");
+    await ui.see(/待客戶決定/);
+    await ui.open("contract-operator", id);
+    await ui.press("預覽對客報價");
+    await ui.see(/每年 36000\.00 TWD/, /下期切換/);
+    await ui.press("送出此版報價");
+    await ui.see(/已登記送出/);
+    await ui.act("receipt", { outcome: "delivered" });
+    await ui.act("receipt", { outcome: "accepted" });
+    await ui.press(RELOAD, "重查接受證據");
+    await ui.see(/尚待確認 · 申辦/);
+    await ui.lacks("查看申辦");
+    await ui.act("apply");
+    await ui.press("重查接受證據");
+    await ui.application();
+    await ui.shot("UC-13-D-application");
+  }, shots: ["UC-13-B-choice", "UC-13-B-returned", "UC-13-D-application"] },
+  { id: "UC-13-D-mismatch", async run(ui) {
+    await ui.open("contract-operator", await ui.scenario("mismatched"));
+    await ui.press("重查接受證據");
+    await ui.see(/同版接受證據有效/, /待查原申辦/, /尚未核對到條件相符的申辦，不提供連結。同意仍保留/);
+    await ui.lacks("查看申辦");
+  } },
+  { id: "UC-13-E-withdraw", async run(ui) {
+    const open = await ui.scenario("awaiting");
+    await ui.act("sign", { action: "withdraw", reason: "承接容量不足" });
+    await ui.open("sales-supervisor", open);
+    await ui.press(READ, "撤回此版");
+    await ui.see(/報價已撤回/);
+    await ui.shot("UC-13-E-withdrawn");
+    const signed = await ui.scenario("signed");
+    await ui.open("sales-supervisor", signed);
     await ui.press(READ);
-    await ui.see(/收到接受回執/);
-  }, shots: ["S13.3-unknown"] },
+    await ui.see(/正式契約已存在，變更、終止或退款請走 UC-04／UC-16/);
+    await ui.lacks("撤回此版");
+    await ui.shot("UC-13-E-signed");
+    await ui.open("sales", signed);
+    await ui.press(READ);
+    await ui.see(/修訂限制 · 正式契約已存在/, /原契約 .* · 有效/);
+    await ui.lacks("建立修訂版");
+    await ui.open("contract-operator", signed);
+    await ui.see(/已有契約，變更或終止請走 UC-04／UC-16/);
+  }, shots: ["UC-13-E-withdrawn", "UC-13-E-signed"] },
   { id: "denied", async run(ui) {
     await ui.open("sales-2", await ui.scenario("awaiting"));
     await ui.see(/無權查閱此案的定價資料，或查無此案/);
+    await ui.lacks(READ);
+  } },
+  { id: "wrong-contract", async run(ui) {
+    await ui.open("sales", await ui.scenario("wrong-contract"));
+    await ui.see(/原契約待確認/, /原機會指定的契約查無此客戶的有效紀錄，不會改用其他契約/);
     await ui.lacks(READ);
   } },
   { id: "restricted", async run(ui) {
@@ -175,17 +365,50 @@ const cases = [
     await ui.see(/此資料用途受限，無法顯示試算/);
   } },
   { id: "conflict", async run(ui) {
-    await ui.open("sales", await ui.scenario("awaiting"));
-    await ui.act("receipt", { outcome: "read" });
+    const id = await ui.scenario("journey");
+    await ui.act("step", { persona: "sales" });
+    await ui.act("sign");
+    await ui.open("sales-supervisor", id);
     await ui.press(READ);
+    // Somebody else revises the terms while this page still shows version 1.
+    await ui.act("terms", { terms: { amount: "35000.00" } });
+    await ui.act("step", { persona: "sales" });
+    await ui.press("核准此版");
+    await ui.see(/版本、有效期或原件衝突/);
+    await ui.lacks("核准此版");
+    await ui.press("查詢原筆");
     await ui.see(/他人已修改此物件/);
-  } },
+    await ui.shot("conflict");
+    await ui.act("sign");
+    await ui.reload(2);
+    await ui.press(READ, "核准此版");
+    await ui.see(/狀態版 3.*待客戶決定/);
+    await ui.shot("conflict-recovered");
+  }, shots: ["conflict", "conflict-recovered"] },
+  { id: "refused-then-recovered", async run(ui) {
+    await ui.open("sales", await ui.scenario("journey"));
+    await ui.act("load", { committed: 3 });
+    await ui.press("建立固定報價");
+    await ui.see(/方案容量不足，已停止新承接。 參考代碼/);
+    await ui.lacks("建立固定報價");
+    await ui.shot("refused");
+    await ui.act("load", { committed: 1 });
+    await ui.press(RELOAD, "建立固定報價");
+    await ui.see(/狀態版 1.* · 待核准/);
+    await ui.shot("refused-recovered");
+  }, shots: ["refused", "refused-recovered"] },
   { id: "contact", async run(ui) {
     await ui.open("sales-2", await ui.scenario("refused"));
     await ui.see(/客戶已拒絕同一服務或設有聯絡限制/);
+    await ui.lacks("建立固定報價");
+    await ui.shot("contact");
+    // This page was opened before the customer refused the other salesperson. The server still stops it.
+    await ui.open("sales-2", await ui.scenario("refused-late"));
+    await ui.act("receipt", { outcome: "rejected", reason: "無新增需求" });
     await ui.press("建立固定報價");
     await ui.see(/合併重複機會，取得新的有效要求後再提出。 參考代碼/);
-  } },
+    await ui.shot("contact-late");
+  }, shots: ["contact", "contact-late"] },
 ];
 
 function check(patterns, text) {
@@ -216,22 +439,82 @@ async function bridge(cwd, listen) {
     } };
 }
 
-function steps(platform, driver, exchanges) {
-  let name;
-  return { ...driver, exchanges,
+// Every request is kept with the person and the action behind it, and what the server really answered.
+function recorder(exchanges, at) {
+  return ({ method, path, headers, body, status, reply, response }) => {
+    if (!/\/(pricing|subscriptions)\//.test(path)) return;
+    const pick = (from, ...names) => Object.fromEntries(names.filter(name => from[name] != null).map(name => [name, from[name]]));
+    exchanges.push({ ...at, method, path, request: { headers: pick(headers, "if-match", "idempotency-key"), body: body ?? null },
+      status, response: { headers: pick(reply, "etag", "idempotency-replayed", "x-correlation-id"), body: response } });
+  };
+}
+
+function steps(platform, driver, exchanges, at) {
+  let name, sent = 0, delivered = 0;
+  const effects = () => platform.ask({ do: "effects" });
+  async function settle() { delivered += (await effects()).sent - sent; }
+  return { ...driver,
     async scenario(next) {
+      if (name) await settle();  // sends made while preparing the next case are not the ones under test
       name = next;
-      return (await platform.ask({ do: "scenario", name })).id;
+      const made = await platform.ask({ do: "scenario", name });
+      sent = made.sent;
+      return made.id;
     },
-    act: (action, options) => platform.ask({ do: action, name, ...options }),
-    async press(...names) { for (const item of names) await driver.click(item); },
+    act(action, options) {
+      at.action = "outside: " + action;
+      return platform.ask({ do: action, name, ...options });
+    },
+    async open(persona, id) {
+      Object.assign(at, { persona, action: "open" });
+      await driver.open(persona, id);
+    },
+    async press(...names) {
+      for (const item of names) {
+        at.action = item;
+        const from = exchanges.length;
+        await driver.click(item);
+        if (![RELOAD, LOCATE].includes(item)) continue;
+        // The page still shows the old case until the new one arrives. Never act on the old buttons.
+        for (let i = 0; !exchanges.slice(from).some(row => row.path.includes("/workspaces/")); i++) {
+          assert.ok(i < 400, "the case was not read again");
+          await delay(25);
+        }
+        await driver.see(/定價工作區/);
+      }
+    },
+    async choose(label) {
+      at.action = "choose " + label;
+      await driver.pick(label);
+    },
+    async deliveries(count) { assert.equal((await effects()).sent - sent, count, "documents handed to the provider"); },
+    /** All documents the provider received since start(), from this case alone. */
+    async total() {
+      await settle();
+      const count = delivered;
+      name = undefined;
+      delivered = 0;
+      return count;
+    },
+    /** Follow the link and prove that UC-04 shows the application this consent was checked against. */
+    async application() {
+      at.action = "查看申辦";
+      await driver.click("查看申辦");
+      const check = exchanges.findLast(row => row.path.endsWith("/acceptance")).response.body;
+      assert.equal(check.contract_impact, "application_review");
+      await driver.at(new RegExp("#/applications/" + check.application_id + "$"));
+      await driver.see(new RegExp(check.application_id), /標準會員/, /36000\.00 TWD/);
+      const original = exchanges.findLast(row => row.path === "/api/v1/subscriptions/applications/" + check.application_id);
+      assert.deepEqual([original.status, original.response.body.fixed_total.amount, original.response.body.contract_id],
+        [200, "36000.00", null]);
+    },
     async reload(version) {
-      await driver.click(RELOAD);
+      await this.press(RELOAD);
       await driver.see(new RegExp("工作來源 · 狀態版 " + version + "（"));
     } };
 }
 
-async function domDriver(copy, platform, exchanges) {
+async function domDriver(copy, platform, record) {
   const admin = join(copy, "apps/admin");
   const require = createRequire(join(repo, "apps/admin/package.json"));
   const { JSDOM } = require("jsdom");
@@ -249,8 +532,10 @@ async function domDriver(copy, platform, exchanges) {
   globalThis.fetch = async (path, init = {}) => {
     const headers = Object.fromEntries(new Headers(init.headers));
     const wire = await platform.ask({ do: "http", method: init.method ?? "GET", path, headers, body: init.body });
-    if (path.includes("/pricing/")) exchanges.push({ method: init.method ?? "GET", path, status: wire.status });
-    return new Response(Buffer.from(wire.body, "base64"), { status: wire.status, headers: wire.headers });
+    const reply = new Response(Buffer.from(wire.body, "base64"), { status: wire.status, headers: wire.headers });
+    record({ method: init.method ?? "GET", path, headers, body: init.body, status: wire.status,
+      reply: Object.fromEntries(reply.headers), response: await reply.clone().json().catch(() => null) });
+    return reply;
   };
   let root;
   const area = () => window.document.querySelector('[aria-label="定價工作區"]') ?? window.document.querySelector("#main");
@@ -280,6 +565,12 @@ async function domDriver(copy, platform, exchanges) {
       await until(() => button(name), () => "no enabled button " + name);
       button(name).click();
     },
+    async pick(label) {
+      const input = () => [...(area()?.querySelectorAll("label") ?? [])]
+        .find(node => visible(node) && node.textContent.trim().startsWith(label))?.querySelector("input:not(:disabled)");
+      await until(input, () => "no choice " + label);
+      input().click();
+    },
     see: (...patterns) => until(() => !check(patterns, text()).length, () => "missing " + check(patterns, text()).join(" ")),
     async lacks(...names) { for (const name of names) assert.ok(!button(name), "unexpected button " + name); },
     async hides(secret) { assert.ok(!text().includes(secret), "exposed " + secret); },
@@ -289,7 +580,7 @@ async function domDriver(copy, platform, exchanges) {
   };
 }
 
-async function chromeDriver(platform, exchanges, folder, images) {
+async function chromeDriver(platform, record, folder, images) {
   const require = createRequire(join(repo, "apps/admin/package.json"));
   const browser = await require("playwright").chromium.launch({ channel: "chrome", args: ["--no-proxy-server"] });
   const page = await browser.newPage({ locale: "zh-TW", timezoneId: "Asia/Taipei", serviceWorkers: "block",
@@ -298,13 +589,13 @@ async function chromeDriver(platform, exchanges, folder, images) {
   const problems = [];
   page.on("pageerror", error => problems.push(error.name));
   page.on("dialog", dialog => dialog.accept());
-  page.on("response", async response => {
+  const reading = new Set();
+  page.on("response", response => {
     const request = response.request(), url = new URL(response.url());
-    if (!url.pathname.includes("/pricing/")) return;
-    const entry = { method: request.method(), path: url.pathname + url.search, status: response.status(),
-      request: request.postData(), response: null };
-    exchanges.push(entry);
-    entry.response = await response.json().catch(() => null);
+    const task = response.json().catch(() => null).then(body => record({ method: request.method(),
+      path: url.pathname + url.search, headers: request.headers(), body: request.postData(), status: response.status(),
+      reply: response.headers(), response: body })).finally(() => reading.delete(task));
+    reading.add(task);
   });
   await page.route("**/*", route => {
     if (new URL(route.request().url()).origin === platform.origin) return route.continue();
@@ -325,8 +616,11 @@ async function chromeDriver(platform, exchanges, folder, images) {
       await page.getByText(/^定價工作區$|無權查閱此案的定價資料/).first().waitFor();
     },
     click: async name => (await button(name)).click(),
+    pick: async label => (await area()).locator("label").filter({ hasText: new RegExp("^\\s*" + label.replaceAll(".", "\\.")) })
+      .locator("input").first().check(),
     async see(...patterns) {
       for (let i = 0; ; i++) {
+        await Promise.all(reading);  // a page can show an answer before its body was recorded
         const missing = check(patterns, (await (await area()).innerText()).replace(/\s*\n\s*/g, " "));
         if (!missing.length) break;
         assert.ok(i < 60, "missing " + missing.join(" "));
@@ -334,7 +628,12 @@ async function chromeDriver(platform, exchanges, folder, images) {
       }
       last = patterns[0];
     },
-    async lacks(...names) { for (const name of names) assert.equal(await (await button(name)).count(), 0, "unexpected button " + name); },
+    async lacks(...names) {
+      for (const name of names) {
+        const found = await button(name);
+        assert.ok(!await found.count() || await found.isDisabled(), "unexpected button " + name);
+      }
+    },
     async hides(secret) { assert.ok(!(await (await area()).innerText()).includes(secret), "exposed " + secret); },
     at: pattern => page.waitForURL(pattern),
     async shot(id) {
@@ -349,44 +648,49 @@ async function chromeDriver(platform, exchanges, folder, images) {
 }
 
 async function main(mode, folder) {
-  assert.ok(["dom", "chrome"].includes(mode), "usage: dom | chrome <directory>");
+  assert.ok(["dom", "chrome"].includes(mode) && (mode === "dom" || folder), "usage: dom [directory] | chrome <directory>");
   const chrome = mode === "chrome";
   assert.ok(!chrome || (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted"),
     "the browser and its loopback server run only on a hosted runner");
   assert.equal(new Set(cases.filter(item => item.state).map(item => item.state)).size, 15);
-  if (chrome) mkdirSync(folder, { recursive: true });
+  if (folder) mkdirSync(folder, { recursive: true });
   const copy = mkdtempSync(join(tmpdir(), "pricing-host-"));
-  const exchanges = [], images = {}, passed = [], failed = [];
+  const exchanges = [], images = {}, passed = [], failed = [], at = {}, record = recorder(exchanges, at);
   let platform, driver;
   try {
     execFileSync("python3", ["-B", host, "assemble", copy], { cwd: repo, env, stdio: "inherit" });
     if (chrome) execFileSync("npm", ["run", "build", "--prefix", "apps/admin"], { cwd: copy, stdio: "inherit" });
     platform = await bridge(copy, chrome);
-    driver = chrome ? await chromeDriver(platform, exchanges, folder, images) : await domDriver(copy, platform, exchanges);
-    const ui = steps(platform, driver, exchanges);
+    driver = chrome ? await chromeDriver(platform, record, folder, images) : await domDriver(copy, platform, record);
+    const ui = steps(platform, driver, exchanges, at);
     for (const item of cases) {
       const from = exchanges.length;
+      at.case = item.id;
       try {
         await item.run(ui);
         if (!item.shots) await ui.shot(item.id);
-        assert.ok(exchanges.length > from, "no pricing request was observed");
-        passed.push({ id: item.id, state: item.state ?? null, requests: exchanges.length - from,
-          images: item.shots ?? [item.id] });
+        const seen = exchanges.slice(from), delivered = await ui.total();
+        assert.ok(seen.length, "no pricing request was observed");
+        assert.ok(seen.every(row => row.response.body !== null), "a response was not recorded");
+        assert.equal(delivered, item.sends ?? 0, "documents handed to the provider");
+        passed.push({ id: item.id, state: item.state ?? null, requests: seen.length,
+          commands: seen.filter(row => row.method === "POST").length, deliveries: delivered, images: item.shots ?? [item.id] });
       } catch (error) {
+        await ui.total();
         failed.push({ id: item.id, state: item.state ?? null, error: String(error?.message ?? error).slice(0, 1500) });
         await platform.ask({ do: "outage", on: false });
       }
     }
     const effects = await platform.ask({ do: "effects" });
     const summary = { mode, total: cases.length, states: 15, passed: passed.length, failed: failed.length, skipped: 0,
-      not_run: 0, effects, problems: driver.problems ?? [] };
-    if (chrome) {
+      not_run: 0, requests: exchanges.length, effects, problems: driver.problems ?? [] };
+    if (folder) {
       const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
       writeFileSync(join(folder, "browser.json"), JSON.stringify(exchanges, null, 2));
       writeFileSync(join(folder, "receipt.json"), JSON.stringify({ ...summary, head: git("rev-parse", "HEAD"),
         patch: createHash("sha256").update(execFileSync("git", ["show", "HEAD:project/ux-v5-evidence/UX5-PRICING/pricing-host.patch"],
           { cwd: repo })).digest("hex"), run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
-        viewport: "1440x900", cases: passed, failures: failed, images }, null, 2));
+        viewport: chrome ? "1440x900" : null, cases: passed, failures: failed, images }, null, 2));
     }
     console.log(JSON.stringify({ ...summary, failures: failed }, null, 2));
     assert.deepEqual(failed, []);

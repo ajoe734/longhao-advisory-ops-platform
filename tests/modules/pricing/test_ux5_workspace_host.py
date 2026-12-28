@@ -332,6 +332,11 @@ class Desk:
         self.company.offset += 11 * MINUTE
         return self.books.plans[self.world.tenant_id, case.plan]
 
+    def member_plan(self, case):
+        """The one plan of the service the member has. It outlives every clock change in this file."""
+        if (self.world.tenant_id, case.plan) not in self.books.plans:
+            self.approved_plan(case, **RENEWAL, valid_until=self.company.now() + 300 * DAY)
+
     # S13.3
     def file_terms(self, case, *, policy=True, exceeds=False, days=3, add=False, **changes):
         plan = self.books.plans[self.world.tenant_id, case.plan].current(self.company.now()).snapshot.terms
@@ -407,8 +412,7 @@ class Desk:
     def offered(self, name, *, sent=True, owner=SALES, service=None, **terms):
         case = self.case(name, owner, service)
         if (self.world.tenant_id, case.plan) not in self.books.plans:
-            renewal = {**RENEWAL, "valid_until": self.company.now() + 300 * DAY}
-            self.approved_plan(case, **(renewal if service == synthetic_seed.SERVICE_CODE else {}))
+            self.member_plan(case) if service == synthetic_seed.SERVICE_CODE else self.approved_plan(case)
         self.file_terms(case, **terms)
         assert self.quote_step(case, owner).status_code == 201
         self.sign_quote(case)
@@ -1209,8 +1213,7 @@ def test_an_operator_can_tell_every_outcome_apart_without_internal_figures(desk)
 
 def test_sales_pick_one_filed_original_and_a_return_names_the_items_to_change(desk):
     case = desk.case("choice", service=synthetic_seed.SERVICE_CODE)
-    if (desk.world.tenant_id, case.plan) not in desk.books.plans:
-        desk.approved_plan(case, **RENEWAL, valid_until=desk.company.now() + 300 * DAY)
+    desk.member_plan(case)
     keep = desk.file_terms(case)
     proposal = desk.file_terms(case, amount="38000.00", add=True)
     options = desk.view(case)["quote"]["options"]
@@ -1331,6 +1334,38 @@ def scenario(desk, name):
         desk.receipt(first, "rejected", reason="無新增需求")
         case = desk.case(name, OTHER, first.service)
         desk.file_terms(case)
+    elif name == "refused-late":
+        first = desk.offered(name)
+        case = desk.case(name, OTHER, first.service)
+        case.first = first
+        desk.file_terms(case)
+    elif name == "new-plan":
+        case = desk.case(name)
+        desk.file_plan(case, capacity_limit=None)
+    elif name == "versions":
+        case = desk.case(name)
+        desk.approved_plan(case)
+        company.load[case.service] = {"committed": 3}
+        desk.file_plan(case, "revise_service_plan", capacity_limit=100, capacity_unit="小時", waitlist_rule="依需求時數排序")
+        desk.plan_step(case, SALES)
+    elif name == "renewal":
+        case = desk.case(name, service=synthetic_seed.SERVICE_CODE)
+        desk.member_plan(case)
+        desk.assess(case, "better")
+        desk.file_terms(case)
+        desk.file_terms(case, amount="38000.00", add=True)
+    elif name == "signed":
+        case = desk.renewal(name)
+        desk.receipt(case, "accepted")
+        desk.establish(case)
+        desk.sign_quote(case, "withdraw", "客戶要求取消")
+        desk.file_terms(case, amount="35000.00")
+    elif name == "mismatched":
+        case = desk.renewal(name, amount="37000.00")
+        desk.receipt(case, "accepted")
+        desk.apply_for(case)
+    elif name == "wrong-contract":
+        case = desk.case(name, contract=str(uuid4()))
     else:
         raise ValueError(name)
     return case
@@ -1351,13 +1386,17 @@ def serve(listen):
             origin = "http://127.0.0.1:%d" % sock.getsockname()[1]
             server = uvicorn.Server(uvicorn.Config(desk.app, access_log=False, lifespan="off", log_level="warning"))
             Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True).start()
-        before = desk.business()
+        books, unchanged = desk.business(), True
 
         def act(request):
+            nonlocal books, unchanged
             name = request["do"]
             if name == "scenario":
+                # Preparing a signed contract changes M02 on purpose. Only what people do on screen is compared.
+                unchanged = unchanged and desk.business() == books
                 case = cases[request["name"]] = scenario(desk, request["name"])
-                return vars(case)
+                books = desk.business()
+                return {"id": case.id, "quote": case.quote, "sent": len(desk.provider.sent)}
             case = cases.get(request.get("name"))
             if name == "http":
                 reply = desk.client.request(request["method"], request["path"], headers=request["headers"],
@@ -1365,17 +1404,35 @@ def serve(listen):
                 return {"status": reply.status_code, "headers": reply.headers.multi_items(),
                         "body": b64encode(reply.content).decode()}
             if name == "sign":
-                desk.sign_quote(case, request.get("action", "approve"), request.get("reason", "合成內部理由"))
+                desk.sign_quote(case, request.get("action", "approve"), request.get("reason", "合成內部理由"),
+                                fields=request.get("fields", ()))
             elif name == "terms":
-                desk.file_terms(case, amount=request["amount"])
+                desk.file_terms(case, **request["terms"])
+            elif name == "step":  # the same case on somebody else's screen
+                assert desk.quote_step(case, request["persona"]).is_success
             elif name == "clear":
                 desk.company.inbox.pop(("terms", case.id), None)
+                desk.company.plan_inbox.pop(case.service, None)
+            elif name == "plan":
+                desk.file_plan(case, request["operation"], **request.get("terms", {}))
+            elif name == "sign_plan":
+                desk.sign_plan(case, request["action"], request.get("reason"))
+            elif name == "later":
+                desk.company.offset += timedelta(**request["by"])
+            elif name == "load":
+                now = desk.company.now()
+                desk.company.load[case.service] = {"committed": request["committed"], **(
+                    {"observed_at": now - 2 * MINUTE, "valid_until": now - MINUTE} if request.get("lapsed") else {})}
+            elif name == "assess":
+                desk.assess(case, request["state"], request["revision"])
+            elif name == "apply":
+                return {"application": desk.apply_for(case)}
             elif name == "receipt":
-                assert desk.receipt(case, request["outcome"]).is_success
+                assert desk.receipt(getattr(case, "first", case), request["outcome"], reason=request.get("reason")).is_success
             elif name == "outage":
                 desk.books.down = request["on"]
             elif name == "effects":
-                return {"unchanged": desk.business() == before, "sent": len(desk.provider.sent),
+                return {"unchanged": unchanged and desk.business() == books, "sent": len(desk.provider.sent),
                         "failures": len(desk.world.failures)}
             else:
                 raise ValueError(name)

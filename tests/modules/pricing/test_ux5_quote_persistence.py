@@ -27,7 +27,7 @@ from modules.pricing.commands import QuoteCommands
 from modules.pricing.postgres_repository import PostgresQuoteRepository
 from modules.pricing.quotes import VerifiedReceipt, VerifiedReview
 from test_ux5_quote_commands import (
-    ACCEPT, ADAPTER, CHECKER, CREATE, OPS, QUOTE, REVIEW, REVISE, SALES, START, TENANT, Sources, denied,
+    ACCEPT, ADAPTER, CHECKER, CREATE, OPS, QUOTE, REVIEW, REVISE, SALES, START, TENANT, Sources, command, denied,
 )
 
 DB = Path(__file__).resolve().parents[3] / "database"
@@ -625,6 +625,58 @@ def test_serialization_retry_rechecks_permission_and_is_bounded(pg, service, sou
     denied(404, service.execute, CREATE_PG, SALES)
     assert len(pg.chain.connections) == 4 and pg.chain.connections[-1].closed
     assert counts(pg) == (0, 0, 0, 0, 0, 0)
+
+
+def test_committed_sends_are_found_again_until_confirmed_or_replaced(pg, sources, approved):
+    class Provider:
+        sent, lost = [], True
+
+        def send_once(self, key, customer, document):
+            self.sent.append(key)
+            if self.lost:
+                raise TimeoutError()
+            return "sent"
+
+        def lookup(self, key):
+            return "unknown" if self.lost else "sent"
+
+    def process():  # a new process keeps nothing from the last one
+        return QuoteCommands(PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain), sources, clock=lambda: sources.now,
+                             application_progress=lambda snapshot: None, delivery=provider)
+
+    provider, digest = Provider(), approved.snapshot.digest
+    pending = PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain).pending_sends
+    assert pending(TENANT) == []
+    process().execute(command("send_quote", 2, digest=digest), OPS)
+    assert pending(TENANT) == [(QUOTE, 3, OPS.actor_id)] and pending(OTHER) == []
+    process().deliver_pending(TENANT)  # handed over, but the reply is lost
+    assert pending(TENANT) == [(QUOTE, 3, OPS.actor_id)]
+    process().deliver_pending(TENANT)
+    provider.lost = False
+    process().deliver_pending(TENANT)
+    assert pending(TENANT) == [] and provider.sent == [digest]
+
+    provider.lost = True
+    process().execute(REVISE, SALES)
+    current = process().get(SALES, QUOTE)
+    sources.reviews["second"] = replace(sources.reviews["review"], evidence_id="second",
+                                        quote_digest=current.snapshot.digest)
+    process().execute(command("decide_quote", 4, evidence_id="second"), CHECKER)
+    process().execute(command("send_quote", 5, digest=current.snapshot.digest), OPS)
+    assert pending(TENANT) == [(QUOTE, 6, OPS.actor_id)]
+    process().execute(command("revise_quote", 6, terms_ref="terms-1"), SALES)
+    process().deliver_pending(TENANT)
+    assert pending(TENANT) == [] and provider.sent == [digest]
+
+
+def test_a_refusal_binds_whoever_made_the_offer(pg, service, sources, approved):
+    sources.receipts["refusal"] = replace(sources.receipts["accept"], evidence_id="refusal", outcome="rejected")
+    service.execute(command("receive_quote_receipt", 2, evidence_id="refusal"), ADAPTER)
+    with pytest.raises(PlatformError) as error:
+        service.execute(REVISE, SALES)
+    assert (error.value.code, error.value.detail) == ("QUOTE_PLAN_BLOCKED", "contact_restricted")
+    sources.binding = replace(sources.binding, cleared_refusals=frozenset({"refusal"}))
+    assert service.execute(REVISE, SALES).version == 4
 
 
 def test_journal_is_atomic_with_core_audit_and_outbox(pg):
