@@ -815,3 +815,35 @@ git diff --check 6cedab03 HEAD
 - `54cb6a5d` 的 DOM 388 過，tsc、契約 372 操作／723 schema／82 事件、產生器一致性、文件與差異空白檢查 exit 0。
 - 跨模組阻擋來自舊 CI [52238177326](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52238177326)。本機 `54cb6a5d` 執行 `run_research_tests tests/modules/people/test_ux5_subflow_behavior.py -k expired_assignee` 兩敗，`run_research_tests tests/modules/crm/test_ux5_attribution_crm_flows.py -k g14_a_partial_refund` 一敗，皆 exit 1。People 的 at 將 M07 推後五分鐘，`qa/test_ux_v4_people.py:callback_body` 仍取實際時間，簽署早於請求。stdin probe 僅將合成回呼 signed_at 改取 seed.service("M07", "service")._clock()，兩例通過，未放寬產品時間檢查。CRM 以 500 指定首筆認列，退款預覽回 409 refund_allocation_exceeds_source。兩處不在本卡範圍，已請 Supervisor 協調。
 - `e1fbe863` 啟動的研究、恢復、基礎與研究 QA 聯測 160 過（574.05 秒）。`d1b84729` 修為數字 ETag 後重跑四項退修及既有簽署例外 31 過，含舊版研究 QA、現行退回及歷史結案防護另 7 過，DOM 388 過，皆 exit 0、0 跳過。Python 僅有 Starlette TestClient 棄用警告。各組有重疊，不相加計數。
+
+## PR #681｜§0.7 People 回呼時鐘與三輪退修交叉驗證
+
+原候選 `4b25ed41907315fe20236898c18da92ec8da79d3`，共同基底 `6cedab03d3c9bda14ef764d2d8a70116c26b909a`。接手時分支、遠端、PR 同版，只有本工作樹的 Codex2 寫入，未追蹤的 apps/admin/node_modules 連結保留。以下增量只動 QA 和本文，產品、契約、migration 均未改。前面各輪的原始反例與修正位置仍適用。
+
+### 四處時鐘核對
+
+- `tests/modules/people/test_ux5_subflow_behavior.py:223` 的 expired_assignee 先用 at 前移五分鐘，再改派並送簽。舊版執行 `PYTHONPATH=apps/api/src:. python3 -m pytest -q tests/modules/people -k expired_assignee --tb=short`，PEOPLE_TRAINING_EXPIRED_OR_MISSING、PEOPLE_INSTRUMENT_CONFLICT 均為 `AssertionError: assert 'quarantined' == 'accepted'`，2 failed, 168 deselected，exit 1。因簽署時間落在替代人請求之前，`qa/test_ux_v4_people.py:callback_body` 只取 M07 service._clock()。同選項用下方 run_research_tests 重驗 2 passed, 168 deselected，exit 0，提交 `ec0d76f090f6b1ec5d5044c505886f8155ee6c4a`。資格失效案例仍先製作回呼再前移時鐘，回呼時重查資格。
+- `qa/test_ux_v4_research.py:251` 的 test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle 在同一個預設時鐘的 platform 送簽及回呼，沒有前移。
+- `tests/modules/research/test_ux5_review_subflow_behavior.py` 在 dev:1014、本分支:1370 的 uc06_d_e01 先刻意回填凍結前時間並驗隔離，重新送簽後成功回呼用 utc_now()，未前移 M07。
+- `apps/api/src/longhao_platform/synthetic_seed.py:516` 的 publish_research 在預設時鐘連續送簽與回呼。People 的 frozen_report 在送簽前就攔截並離開，前移後另走 callback_body。完整 demo 使用新 fixture。未發現現有呼叫在該行配合前移 M07 的情況，若未來直接在前移宿主執行完整 seed，仍有偏差風險。以上三處保留原碼。
+- `apps/api/src/modules/report_signature/service.py:receive_analyst_signature` 仍要求不早於凍結與本次請求、不晚於服務時間、嚴格早於工作階段及報告期限。新增 `qa/test_ux_v5_research.py:test_callback_rejects_out_of_window_signature`。初測三例取值漏租戶鍵，KeyError，改按正式 (tenant_id, request_id) 取值後三例過，未將測試錯誤計作產品重現。
+
+### 交叉順序與退修逐項重驗
+
+數字依序為 M07 signature_requests、signatures、M08 publications 的筆數。Desk.count 讀兩個 repository 的快照。查詢成立仍須驗證回呼。測試名省略 test_ 前綴，人工查詢和 worker 查詢各自走正式入口，供應商為合成。
+
+| 原退修與案例 | 先後順序 | 結果與筆數 |
+| --- | --- | --- |
+| 3222d4a8 #1 failed_callback_after_lookup | 查成立 → 失敗回呼 → 成功回呼 → 重送 | 矛盾隔離，409，1/0/0。未查成立且只有失敗回呼，重新確認後 2/0/0 |
+| 3222d4a8 #2 expiry_after_lookup | worker 取得舊 pending → 人工查成立或成立再失敗 → worker 寫回 | 兩種均跳過，1/0/0。一般逾期可重送，2/0/0 |
+| 3222d4a8 #3 uc07_b_n01、single lost | 回應遺失 → 查詢逾時 → 查成立 → 成功回呼 | 原筆 1/0/0 → 1/1/1。查無、失敗或取消後明確重新確認並成功為 2/1/1 |
+| 64db9d1c #1 return_assignee_conflict_before_callback | 送簽 → 承辦衝突 → 成功回呼 → 改派未接手再回呼 → 接手確認再回呼 | 前兩次隔離 1/0/0，確認後重驗 1/1/1。People eligibility_expires 在請求後資格失效仍隔離，1/0/0 |
+| 64db9d1c #2 return_session_window、out_of_window_signature | A 取消 → B 帶 A 時間，或 B 時窗內簽署但回呼晚兩小時 | 前者 2/0/0，後者 2/1/1。單次送簽前一秒、超前服務一秒、恰到期各 1/0/0 且 signed_at_out_of_window |
+| 64db9d1c #3 return_contradictions | worker 查成立 → 人工查失敗，或查取消 → 成功回呼 | 單筆及批次不可再送，1/0/0。取消後重複失敗無矛盾，可確認再送 2/0/0。反向競態由 M07 verified_lookup_returning_after_concurrent_cancellation 的人工及 worker 兩例驗證 |
+| 64db9d1c #4 return_stale_query | 取消 A → 送 B → 舊頁查 A、沿用 A 鍵查 B → 正確查 B | 空命令 422，舊筆與錯鍵 409，B 維持等待直到查回失敗，2/0/0 |
+| 64db9d1c #5 return_expired_reservation、return_batch_expires | 預留前過期，或批次第一筆後過期 | 0/0/0 或 1/0/0，第二筆未送 |
+| 0b5bb49c #1–2 manual_evidence_before_query | 回應遺失 → 先到成功回呼 → 查失敗，或遺失／worker 待查 → 整包／正文摘要錯 → 查成功再補正 | 三種矛盾均持續隔離 1/0/0。兩種相符回呼在找回原筆並重驗後 1/1/1 |
+| 0b5bb49c #3 repair_rechecks_decision | 成功回呼 → 儲存阻塞 → 撤回、原重試、衝突或採新版 → 儲存修復 | 四例維持 1/1/0。保留原決策可恢復至 1/1/1 |
+| UC-07-D uc07_d_n01_and_e01 | 明列批次及排除 → 冪等重播 → 一成功一失敗 | 2/0/0 → 2/1/1，排除項未送 |
+
+其餘退修逐項對照：3222d4a8 #4 analyst_adjudicates_existing_report 與 analyst adjudicates 驗原問題退回、跨職務拒絕及確認後可簽。#5 bounded batch 驗 20、21、199 個其他候選及替換排除。64db9d1c #6 historical version cannot 驗歷史頁不能接手新版。0b5bb49c #4 history_cannot_return_current_version 與 historical preview 驗歷史頁無命令、舊 ETag 退回或結案均 412，現行退回後不可送簽。
