@@ -10,13 +10,22 @@ const roleNames: Record<string, string> = {
 };
 
 const missing: Record<string, string> = {
+  change_source: "變更來源",
   transition: "舊契約與在途案件的過渡規則", training_evidence: "必要訓練證據", filing_receipt: "申報回執", effective_from: "核定生效日尚未到",
 };
 const owed = (code: string) => missing[code]
   ?? `${areas[code.replace("impact:", "") as keyof typeof areas] ?? code}影響尚未判斷`;
 const matches = (saved: Evidence | null, sent: Evidence | null) => sent ? !!saved && sameEvidence(saved, sent) : saved === null;
-const missingSource = (row: PolicyVersion) => !row.change_source
-  && (row.applies !== undefined || !!row.impacts || !!row.effective_from);
+const missingSource = (row: PolicyVersion) => !row.change_source || !Object.hasOwn(changeSources, row.change_source.type)
+  || typeof row.change_source.ref !== "string" || !row.change_source.ref.trim();
+
+// Older boards may have no open items even when a submitted or pending assessment is incomplete.
+function assessmentIssue(row: PolicyVersion, versions: PolicyVersion[]) {
+  if (missingSource(row)) return "缺少變更來源";
+  if (row.applies === false) return;
+  if (Object.keys(areas).some(area => !row.impacts?.some(item => item.area === area))) return "六類影響尚未逐項確認";
+  if (!row.transition && versions.some(item => item.revision < row.revision && item.effective_at)) return "缺少過渡安排";
+}
 
 function VersionSummary({ row }: { row: PolicyVersion }) {
   return <>
@@ -38,6 +47,7 @@ function DocumentLine({ commands, board, line, actorId }: {
   const [current] = approved;
   // Returned revisions stay in history. Only the latest can still need attention.
   const latest = line.versions.at(-1);
+  const issue = latest && assessmentIssue(latest, line.versions);
   const revision = latest && ["submitted", "returned", "pending_effective", "not_applicable"].includes(latest.state) ? latest : undefined;
   const owing = (view: PolicyBoard) => (view.open_items ?? []).filter(item =>
     item.service_scope === line.service_scope && item.document === line.document);
@@ -57,14 +67,15 @@ function DocumentLine({ commands, board, line, actorId }: {
   const prepares = (view: PolicyBoard, action: string) => view.allowed_actions.includes(action)
     && view.owned_documents?.includes(line.document) === true;
   const pending = (view: PolicyBoard) => {
-    const row = versions(view)?.at(-1);
-    return actorId && row?.state === "pending_effective" ? row : undefined;
+    const rows = versions(view);
+    const row = rows?.at(-1);
+    return actorId && rows && row?.state === "pending_effective" && !assessmentIssue(row, rows) ? row : undefined;
   };
   const canSupplement = (view: PolicyBoard) => !!pending(view) && prepares(view, "supplement_compliance_policy")
     && owing(view).some(item => ["training_evidence", "filing_receipt"].includes(item.code));
   const canActivate = (view: PolicyBoard) => {
     const row = pending(view);
-    return !!row && !missingSource(row) && view.allowed_actions.includes("activate_compliance_policy") && !!view.open_items && !owing(view).length
+    return !!row && view.allowed_actions.includes("activate_compliance_policy") && !!view.open_items && !owing(view).length
       && ![row.created_by, ...(row.supplements ?? []).map(item => item.actor_id)].some(id => id === actorId);
   };
   const canDecide = (view: PolicyBoard) => {
@@ -87,8 +98,8 @@ function DocumentLine({ commands, board, line, actorId }: {
       <dt>責任職務</dt><dd>{roleNames[line.responsible_role] ?? line.responsible_role}</dd></dl>
     {latest?.state === "pending_effective" && <p role="status">v{latest.revision} 已核定但尚未生效。{
       current ? "現行版本繼續適用。" : "目前沒有適用版本。"}</p>}
-    {latest && missingSource(latest) && ["submitted", "pending_effective"].includes(latest.state) &&
-      <p role="alert">缺少變更來源，請{latest.state === "submitted" ? "退回補正" : "另立新版"}後重新送審。</p>}
+    {latest && issue && ["submitted", "pending_effective"].includes(latest.state) &&
+      <p role="alert">{issue}，請{latest.state === "submitted" ? "退回補正" : "另立新版"}後重新送審。</p>}
     {open.length > 0 && <section aria-label="前置未完成"><h5>前置未完成</h5><ul>{open.map(item => <li key={item.code}>
       v{item.revision} 缺 {owed(item.code)} · 責任 {roleNames[item.responsible_role] ?? item.responsible_role}</li>)}</ul></section>}
     {line.versions.slice().reverse().map((row) => <details key={row.revision} open={row === latest || undefined}>
@@ -169,8 +180,10 @@ function DocumentLine({ commands, board, line, actorId }: {
         subject={subject} describe={describe} path="/policies/decisions"
         reapply={{ fields: ["reason"], allowed: next => canDecide(next) && sameVersion(next) }}
         prepare={async data => {
+          const decision = value(data, "decision");
+          if (issue && decision !== "return") throw new Incomplete(`${issue}，請退回補正`);
           const evidence = await api.evidence(`${documents[line.document]}覆核`, value(data, "evidence"));
-          const body = { ...selector, ...target(latest), decision: value(data, "decision"),
+          const body = { ...selector, ...target(latest), decision,
             reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
           return { body, verifyResult: (next, actor) => {
             const row = versions(next)?.at(-1);
@@ -184,7 +197,7 @@ function DocumentLine({ commands, board, line, actorId }: {
               && record.reason === body.reason && sameEvidence(record.evidence, evidence);
           } };
       }}>
-        <Choices name="decision" label="覆核結果" options={missingSource(latest)
+        <Choices name="decision" label="覆核結果" options={issue
           ? { return: "退回補正" } : { return: "退回補正", approve: "合成核准" }} />
         <Notes name="reason" label="決定依據或補正要求" />
         <Notes name="evidence" label="合成覆核證據" />
@@ -236,11 +249,11 @@ function DocumentLine({ commands, board, line, actorId }: {
 function Assessment({ latest, revising }: { latest?: PolicyVersion; revising: boolean }) {
   const impact = (area: string) => latest?.impacts?.find(item => item.area === area);
   return <>
-    <Choices name="source_type" label="變更來源" options={{ "": "未指定來源", ...changeSources }} initial={latest?.change_source?.type} />
-    <Text name="source_ref" label="來源文件或決策識別碼" initial={latest?.change_source?.ref} required={false} />
-    <Choices name="applies" label="適用結論（理由填於適用判斷，不適用須指定來源）" options={{ yes: "適用", no: "不適用，留存理由" }}
+    <Choices name="source_type" label="變更來源（必填）" options={{ "": "未指定來源", ...changeSources }} initial={latest?.change_source?.type} />
+    <Text name="source_ref" label="來源文件或決策識別碼（必填）" initial={latest?.change_source?.ref} required={false} />
+    <Choices name="applies" label="適用結論（理由填於適用判斷）" options={{ yes: "適用", no: "不適用，留存理由" }}
       initial={latest?.applies === false ? "no" : "yes"} />
-    <fieldset><legend>影響清單（指定來源時須逐項判斷）</legend>
+    <fieldset><legend>影響清單（適用時須逐項判斷）</legend>
       {Object.entries(areas).map(([area, name]) => {
         const saved = impact(area);
         return <div key={area}>
@@ -258,12 +271,14 @@ function Assessment({ latest, revising }: { latest?: PolicyVersion; revising: bo
   </>;
 }
 
-// Unanswered areas are left out, so the reviewer sees them as missing rather than as "none".
 function assessment(data: FormData) {
   const type = value(data, "source_type") as keyof typeof changeSources | "";
   const source_ref = value(data, "source_ref");
-  const change_source = together("變更來源與來源識別碼須一併填寫", type, source_ref) && type ? { type, ref: source_ref } : undefined;
+  if (!together("變更來源與來源識別碼須一併填寫", type, source_ref) || !type) {
+    throw new Incomplete("請先指定變更來源與來源識別碼");
+  }
   const applies = value(data, "applies") !== "no";
+  if (!value(data, "applicability")) throw new Incomplete("請填寫適用判斷與理由");
   const impacts = (Object.keys(areas) as Array<keyof typeof areas>).flatMap(area => {
     const affected = value(data, `${area}_affected`);
     const reference = value(data, `${area}_reference`), detail = value(data, `${area}_detail`);
@@ -271,14 +286,12 @@ function assessment(data: FormData) {
   });
   const existing_contracts = value(data, "existing_contracts"), in_flight_cases = value(data, "in_flight_cases");
   const effective_from = moment(data, "effective_from");
-  if (!change_source && (!applies || impacts.length || effective_from)) {
-    throw new Incomplete("請先指定變更來源與來源識別碼");
-  }
+  const transition = together("舊契約與在途案件的適用版本須一併填寫", existing_contracts, in_flight_cases)
+    ? { existing_contracts, in_flight_cases } : undefined;
+  if (applies && impacts.length !== Object.keys(areas).length) throw new Incomplete("請逐項確認六類影響");
   return {
-    change_source, impacts: impacts.length ? impacts : undefined, effective_from,
-    applies: change_source ? applies : undefined,
-    transition: together("舊契約與在途案件的適用版本須一併填寫", existing_contracts, in_flight_cases)
-      ? { existing_contracts, in_flight_cases } : undefined,
+    change_source: { type, ref: source_ref }, applies, impacts: impacts.length ? impacts : undefined,
+    effective_from, transition,
   };
 }
 

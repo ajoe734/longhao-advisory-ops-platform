@@ -24,6 +24,7 @@ from .domain import (
     SuitabilityAssessment,
     ValidationError,
     canonical_hash,
+    mark_standing_assessments_reassessment_due,
     new_id,
     require_uuid,
     utc_now,
@@ -626,11 +627,10 @@ class KycSuitabilityService:
                 updated_at=now,
             )
             state.refresh_cases[(context.tenant_id, case.id)] = case
-            assessment = self._latest_assessment_for_application(state, context.tenant_id, submission.application_id)
-            if assessment and assessment.status in {"suitable", "conditional"}:
-                assessment.status = "reassessment_due"
-                assessment.version += 1
-                assessment.updated_at = now
+            mark_standing_assessments_reassessment_due(
+                self._assessments_for_application(state, context.tenant_id, submission.application_id),
+                now,
+            )
             self._emit(
                 state,
                 event_type="kyc.refresh_required",
@@ -1064,6 +1064,10 @@ class KycSuitabilityService:
     def _is_latest_submission(self, state: StoreState, tenant_id: str, submission: KycSubmission) -> bool:
         latest = self._latest_submission(state, tenant_id, submission.application_id)
         return latest is not None and latest.id == submission.id
+
+    @staticmethod
+    def _assessments_for_application(state: StoreState, tenant_id: str, application_id: str) -> list[SuitabilityAssessment]:
+        return [row for (tenant, _), row in state.assessments.items() if tenant == tenant_id and row.application_id == application_id]
 
     @staticmethod
     def _latest_assessment_for_application(state: StoreState, tenant_id: str, application_id: str) -> SuitabilityAssessment | None:

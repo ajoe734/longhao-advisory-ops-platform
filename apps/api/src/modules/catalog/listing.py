@@ -53,14 +53,24 @@ def is_scheduled(record: PortfolioCatalogRecord, now: datetime) -> bool:
     return record.state in PUBLIC_CATALOG_STATES and effective_at is not None and effective_at > now
 
 
+def _scheduled_pause(row: PortfolioCatalogRecord, now: datetime) -> CatalogReview | None:
+    """A direct resume is scheduled with the listing. Its pause took effect immediately."""
+    if not is_scheduled(row, now):
+        return None
+    decision = listing_decision(row)
+    if decision and decision.action == "resume":
+        return next((review for review in reversed(row.reviews) if review.action == "pause"), None)
+    return None
+
+
 def deciding_revision(rows: Rows, now: datetime) -> PortfolioCatalogRecord | None:
-    """The approval in force now. One that is only scheduled leaves its predecessor in force."""
-    return next((row for row in approvals(rows) if not is_scheduled(row, now)), None)
+    """The revision controlling the model, including an active pause pending a scheduled resume."""
+    return next((row for row in approvals(rows) if not is_scheduled(row, now) or _scheduled_pause(row, now)), None)
 
 
 def published_record(rows: Rows, now: datetime) -> PortfolioCatalogRecord | None:
     row = deciding_revision(rows, now)
-    return row if row and row.state in PUBLIC_CATALOG_STATES else None
+    return row if row and row.state in PUBLIC_CATALOG_STATES and not is_scheduled(row, now) else None
 
 
 def customer_record(rows: Rows, now: datetime) -> PortfolioCatalogRecord | None:
@@ -138,6 +148,37 @@ def change_of(rows: Rows, record: PortfolioCatalogRecord) -> tuple[str | None, l
     return classification, fields
 
 
+def reassessment_revision(
+    rows: Rows, assigned: set[tuple[str, str]], now: datetime,
+) -> PortfolioCatalogRecord | None:
+    """Follow an assigned approval through corrections only while its batch is unresolved."""
+    history = approvals(rows)
+    # Source order also breaks ties between approvals with the same start.
+    for index, row in enumerate(history):
+        if any((row.id, review.id) in assigned and review.action == "compliance_approved" for review in row.reviews):
+            break
+    else:
+        return None
+
+    for successor in reversed(history[:index]):
+        # Another source snapshot or a material revision needs its own
+        # assignment, even when it had no affected services and no event.
+        if successor.snapshot_version != row.snapshot_version or change_of(rows, successor)[0] == MATERIAL:
+            break
+        approval = next((r for r in successor.reviews if r.action == "compliance_approved"), None)
+        start = successor.effective_at()
+        if not approval or not start or start > now:
+            break
+        # Only a correction approved for the same launch, or one reopening
+        # a stopped version, belongs to this batch. A late receipt can still
+        # settle the selected decision without admitting later copy edits.
+        if row.state in PUBLIC_CATALOG_STATES:
+            if start != row.effective_at() or approval.decided_at >= start:
+                break
+        row = successor
+    return row
+
+
 def unresolved_quarantine(rows: Rows) -> PortfolioCatalogRecord | None:
     """Only a source receipt can resolve a quarantine. Staff text is never a receipt."""
     receipts = [row for row in rows if row.description_revision == 1]
@@ -187,9 +228,11 @@ def source_change(rows: Rows, record: PortfolioCatalogRecord) -> PortfolioCatalo
 def _existing_services(history: Rows, through: datetime) -> tuple[str, str | None]:
     """Walk back to the decision that actually set the existing-service scope."""
     for row in history:
+        reviews = row.reviews
         if is_scheduled(row, through):
-            continue
-        for review in reversed(row.reviews):
+            pause = _scheduled_pause(row, through)
+            reviews = [pause] if pause else []
+        for review in reversed(reviews):
             if review.decided_at > through:
                 continue  # later edits to a superseded listing do not affect its successor
             details = review.details or {}
@@ -221,10 +264,10 @@ def _existing_services(history: Rows, through: datetime) -> tuple[str, str | Non
 def service_restriction(rows: Rows, now: datetime) -> dict[str, Any] | None:
     """New sales follow the live listing. Existing services follow their last explicit decision."""
     history = approvals(rows)
-    holder = next((row for row in history if not is_scheduled(row, now)), None)
+    holder = deciding_revision(rows, now)
     if holder is None:
         return None
-    decision = listing_decision(holder)
+    decision = _scheduled_pause(holder, now) or listing_decision(holder)
     new = "open"
     if decision and decision.action == "pause":
         new = ((decision.details or {}).get("pause_scope") or DEFAULT_PAUSE_SCOPE)["new_subscriptions"]

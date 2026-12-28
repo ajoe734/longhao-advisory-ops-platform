@@ -180,7 +180,16 @@ def test_expiry_reevaluates_once_and_keeps_history_without_restoring_handoff(sce
     assert workspace.runs[-1].decision.source_digest == previous.runs[-1].decision.source_digest
     assert previous.runs[-1].decision.valid_evaluation and not workspace.runs[-1].decision.valid_evaluation
     assert len(workspace.receipts) == len(previous.receipts) + 1
-    assert len(after_audits) == len(audits) + 1 and len(after_events) == len(events) + 1
+    action_audits = [row for row in after_audits if row.action != "m03.record_overdue_notice"]
+    prev_action_audits = [row for row in audits if row.action != "m03.record_overdue_notice"]
+    action_events = [row for row in after_events if row.event_type == "portfolio_matching.action_recorded"]
+    prev_action_events = [row for row in events if row.event_type == "portfolio_matching.action_recorded"]
+    assert len(action_audits) == len(prev_action_audits) + 1
+    assert len(action_events) == len(prev_action_events) + 1
+    notice_events = [row for row in after_events if row.event_type == "portfolio_matching.overdue_notice_recorded"]
+    notice_audits = [row for row in after_audits if row.action == "m03.record_overdue_notice"]
+    assert [row.payload["state"] for row in sorted(notice_events, key=lambda r: r.sequence_no)] == ["queued", "sent"]
+    assert [row.reason_code for row in notice_audits] == ["overdue_notice_queued", "overdue_notice_sent"]
     replay = reevaluate()
     assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == current
     matching.refresh_tracked()

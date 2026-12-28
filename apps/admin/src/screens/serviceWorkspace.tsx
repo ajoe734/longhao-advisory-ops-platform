@@ -4,7 +4,9 @@ import type { Page, ServiceCase, ViewState } from "../features/service_cases/typ
 import { failedState } from "../features/service_cases/viewState";
 import { CaseIntake } from "../features/service/CaseIntake";
 import { ServiceWorkspaceApi, type PagePosition, type ServiceQueue } from "../features/service/api";
+import { ServiceActivities } from "../features/service/ServiceActivities";
 import { ServiceFulfillmentWorkbench } from "../features/service/ServiceFulfillmentWorkbench";
+import { ServiceSchedule } from "../features/service/ServiceSchedule";
 import { navigate, routeParam } from "../shell/runtime";
 import { IdLookup, type ScreenProps } from "./common";
 import { SupportCaseScreen } from "./operations";
@@ -16,8 +18,27 @@ const QUEUES: { queue: ServiceQueue; label: string }[] = [
   { queue: "support", label: "行政客服與申訴" },
 ];
 
+type Area = "cases" | "schedule" | "activities";
+const AREAS: Record<Area, string> = { cases: "案件佇列", schedule: "履約日程", activities: "會員活動" };
+
 export function ServiceWorkspaceQueueScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new ServiceWorkspaceApi(fetcher), [fetcher]);
+  const [area, setArea] = useState<Area>("cases");
+  const agent = !!identity?.roles.includes("service_agent");
+  const staff = agent || !!identity?.roles.includes("service_supervisor");
+  return <div className="ux-service-stack" id="ux4-14">
+    <h2>服務與客服</h2>
+    <nav aria-label="服務工作區" className="ux-service-actions">
+      {(Object.keys(AREAS) as Area[]).filter(key => key !== "activities" || staff).map(key =>
+        <button key={key} type="button" aria-pressed={key === area} onClick={() => setArea(key)}>{AREAS[key]}</button>)}
+    </nav>
+    {area === "cases" && <CaseQueues api={api} identity={identity} />}
+    {area === "schedule" && <ServiceSchedule api={api} canArrange={staff} />}
+    {area === "activities" && <ServiceActivities api={api} canManage={agent} />}
+  </div>;
+}
+
+function CaseQueues({ api, identity }: Pick<ScreenProps, "identity"> & { api: ServiceWorkspaceApi }) {
   const storageKey = `m13-workspace-queue:${identity?.key ?? "default"}`;
   const [queue, setQueue] = useState<ServiceQueue>(() => {
     try { return sessionStorage.getItem(storageKey) === "advisory" ? "advisory" : "support"; }
@@ -40,8 +61,7 @@ export function ServiceWorkspaceQueueScreen({ fetcher, identity }: ScreenProps) 
   }, [api, queue, position, reload]);
 
   const page = view.kind === "ready" ? view.value : null;
-  return <div className="ux-service-stack" id="ux4-14">
-    <h2>服務與客服</h2>
+  return <div className="ux-service-stack">
     <nav aria-label="工作佇列" className="ux-service-actions">
       {QUEUES.map((tab) => <button key={tab.queue} type="button" aria-pressed={tab.queue === queue} onClick={() => {
         setQueue(tab.queue);

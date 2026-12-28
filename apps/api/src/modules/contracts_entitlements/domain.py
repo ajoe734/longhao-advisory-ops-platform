@@ -152,6 +152,34 @@ class SuitabilityStatus:
     assessment_id: str
     state: str
     version: int
+    # Lower-cased service codes whose own latest decision is a denial. None when the source only states one
+    # decision for the whole application.
+    denied_services: frozenset[str] | None = None
+    unassessed_services: frozenset[str] = frozenset()
+    reassessment_due_services: frozenset[str] = frozenset()
+
+    def allows(self, service_code: str) -> bool:
+        if self.denied_services is None:
+            return self.state in {"suitable", "conditional"}
+        if self.state == "not_suitable" and not self.denied_services:
+            return False
+        return service_code.strip().lower() not in (self.denied_services | self.unassessed_services)
+
+    def ready_for_acceptance(self) -> bool:
+        return (
+            self.state in {"suitable", "conditional"}
+            and not (self.denied_services or frozenset())
+            and not self.unassessed_services
+            and not self.reassessment_due_services
+        )
+
+    def acceptance_status(self) -> str:
+        """Application-level status matching ``ready_for_acceptance`` for the S04.2 decision sheet."""
+        if self.state == "not_suitable" or self.denied_services:
+            return "not_suitable"
+        if self.unassessed_services or self.reassessment_due_services:
+            return "pending"
+        return self.state if self.state in {"pending", "suitable", "conditional"} else "pending"
 
 
 @dataclass(frozen=True)
@@ -417,6 +445,10 @@ class ContractService:
         }
 
 
+# Marks a suspension that a failed condition caused. Only these may end once the conditions are met again.
+CONDITION_SUSPENSION = "condition_not_met"
+
+
 @dataclass
 class Entitlement:
     id: str
@@ -434,6 +466,11 @@ class Entitlement:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+
+    @property
+    def held(self) -> bool:
+        """Suspended by hand, or before the cause was recorded. Conditions alone never lift it."""
+        return self.status == "suspended" and self.restriction_codes != [CONDITION_SUSPENSION]
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {

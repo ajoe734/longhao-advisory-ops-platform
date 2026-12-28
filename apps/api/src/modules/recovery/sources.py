@@ -16,6 +16,7 @@ from modules.legendflow_delivery.domain import (
     CHANNEL_PROVIDER_NAME, ActorContext as DeliveryActor, DomainError as DeliveryError,
 )
 from modules.people.policy import RecoveryAccess, SIGNING_ROLE
+from modules.publication.ports import EventLookupResult, LOOKUP_ACCEPTED, LOOKUP_UNAVAILABLE, receipt_matches
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
 
@@ -24,28 +25,33 @@ from .cases import inventory
 
 # Internal command capability, never a directory or login role.
 ORIGINAL_SIGNER = "signature_recovery_owner"
+# TBD OPS-02: duty to investigate only, never a grant to publish or send.
+LOOKUP_ONLY = {"publication": "compliance_reviewer", "legendflow_sync": "delivery_operator"}
 READ_ROLES = {
+    **{kind: frozenset({role}) for kind, role in LOOKUP_ONLY.items()},
     "signature": frozenset({SIGNING_ROLE, "analyst_reviewer", "compliance_reviewer"}),
     "delivery": frozenset({"delivery_operator", "delivery_supervisor"}),
     "refund": frozenset({"finance_operator", "finance_checker"}),
     "payment": frozenset({"finance_operator", "finance_checker"}),
 }
 WRITE_ROLES = {
+    **{kind: (role,) for kind, role in LOOKUP_ONLY.items()},
     "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_operator",),
     "refund": ("finance_operator", "finance_checker"),
     "payment": ("finance_operator", "finance_checker"),
 }
-HANDOFF_ROLES = {"signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker",
+HANDOFF_ROLES = {**LOOKUP_ONLY, "signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker",
                  "payment": "finance_checker"}
 # Who may approve a recovery plan or close a case. Always a different person. Pending rights-matrix approval.
 REVIEW_ROLES = {
+    **{kind: (role,) for kind, role in LOOKUP_ONLY.items()},  # TBD OPS-02, independent peer
     "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_supervisor", "delivery_operator"),
     "refund": ("finance_checker", "finance_operator"),
     "payment": ("finance_checker", "finance_operator"),
 }
-MODULES = {"signature": "M07", "delivery": "M09", "refund": "M14", "payment": "M14"}
+MODULES = {"publication": "M08", "legendflow_sync": "M01", "signature": "M07", "delivery": "M09", "refund": "M14", "payment": "M14"}
 STATE_TABLE = {"delivery": "deliveries", "refund": "refunds", "payment": "payments"}
 # The customer's payment was collected. A later refund or dispute is known too, and never undoes that fact.
 COLLECTED = frozenset({"paid", "refund_pending", "refunded", "disputed"})
@@ -122,6 +128,65 @@ class RecoverySources:
             raise PlatformError(503, "RECOVERY_SOURCE_UNAVAILABLE", "原業務模組暫時無法查詢。", retryable=True)
         return service
 
+    @staticmethod
+    def _integration_rows(state: Any, tenant: str, kind: str, original_id: str | None):
+        """Read the worker's original result. A lookup alone never confirms completion."""
+        if kind == "publication":
+            for (owner, uid), event in state.outbox.items():
+                if (owner != tenant or event.tenant_id != tenant or uid != event.event_id
+                        or original_id is not None and original_id != uid
+                        or event.aggregate_type != "publication"
+                        or event.event_type not in {"publication.created", "publication.withdrawn", "publication.corrected"}):
+                    continue
+                published = event.status == "published"
+                if not published and event.status not in {"retry", "dead_letter", "leased"}:
+                    continue
+                # A later rejection describes only that attempt. Keep it available
+                # to an existing investigation without opening a new one.
+                stopped = event.status in {"retry", "dead_letter"}
+                error = event.last_error_code
+                ambiguous = stopped and bool(error) and error != "publisher_not_accepted"
+                # OutboxPublisher increments attempts only on failure.
+                revision = event.attempt_count + 1 + int(published)
+                status = event.status
+                # M08 can retain a broker-specific lookup code. Keep machine
+                # codes within the 80-character domain_state, never provider prose.
+                if (stopped and isinstance(error, str) and len(event.event_type) + 1 + len(error) <= 80
+                        and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", error)):
+                    status = error
+                yield Original(kind, uid, revision, event.aggregate_id, "publication",
+                               uid if published else None, _fingerprint(uid), event.correlation_id,
+                               f"{event.event_type}:{status}", "succeeded" if published else "unknown",
+                               event.occurred_at, event.emitted_at, None, revision, revision,
+                               prior_anomaly=ambiguous)
+            return
+
+        for (owner, jid), job in state.jobs.items():
+            if (owner != tenant or job.tenant_id != tenant or job.id != jid
+                    or job.kind != "legendflow_correction_request"):
+                continue
+            uid = job.payload.get("correction_request_id")
+            if original_id is not None and uid != original_id:
+                continue
+            request = state.correction_requests.get((tenant, uid))
+            if not request or request.tenant_id != tenant or request.id != uid:
+                continue
+            sent = job.status == "completed" and request.status == "sent" and safe_ref(request.provider_reference)
+            leased = job.status == "leased" and request.status == "retry"
+            if not sent and not leased and (job.status not in {"retry", "manual_recovery"} or request.status != job.status
+                             or request.provider_reference or job.last_error_code not in {
+                                 "legendflow_correction_unknown", "legendflow_correction_timeout",
+                                 "unconfirmed_correction_receipt"}):
+                continue
+            # M01 resolves a correction once, independently of its notification.
+            # Preserve the sent revision recorded by existing closures.
+            result_revision = request.version - int(request.resolution is not None) if sent else 0
+            status = "sent" if sent else "leased" if leased else job.last_error_code
+            yield Original(kind, uid, request.version, request.registration_id, "LegendFlow",
+                           request.provider_reference if sent else None, _fingerprint(uid), None, status,
+                           "succeeded" if sent else "unknown", request.created_at, request.updated_at,
+                           None, request.version, result_revision, prior_anomaly=not sent and not leased)
+
     def read(
         self, principal: Principal, kind: str, now: datetime, original_id: str | None = None,
         *, access: RecoveryAccess | None = None,
@@ -149,6 +214,8 @@ class RecoverySources:
             ]
 
         def project(state: Any) -> list[Original]:
+            if kind in LOOKUP_ONLY:
+                return list(self._integration_rows(state, tenant, kind, original_id))
             rows = getattr(state, STATE_TABLE[kind])
             if original_id is not None:
                 row = rows.get((tenant, original_id))
@@ -280,6 +347,13 @@ class RecoverySources:
     def effects(self, principal: Principal, original: Original) -> int:
         """How many times the original took effect, counted in the owning module's own records."""
         tenant = str(principal.tenant_id)
+        if original.kind in LOOKUP_ONLY:
+            def confirmed(state: Any) -> int:
+                rows = list(self._integration_rows(state, tenant, original.kind, original.id))
+                if original not in rows:
+                    raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
+                return sum(row.state == "succeeded" for row in rows)
+            return self._repository(original.kind).read(confirmed)
         if original.kind == "delivery":
             def delivered(state: Any) -> int:
                 accepted = [row.provider_message_id for row in state.attempts.values()
@@ -305,8 +379,44 @@ class RecoverySources:
             row.tenant_id == tenant and row.source_type == "refund" and row.source_id == original.id
             and row.reverses_id is None for row in state.journals.values()))
 
+    def _publication_lookup(self, tenant: str, original: Original, adapter: Any) -> Observation:
+        """Match M08's broker evidence without changing the outbox or invoking publish."""
+        event = self._repository("publication").read(lambda state: state.outbox.get((tenant, original.id)))
+        if (event is None or event.tenant_id != tenant or event.event_id != original.id
+                or event.aggregate_type != "publication" or event.aggregate_id != original.related_id):
+            return Observation("unknown", unavailable=True)
+        reply = adapter.lookup(original.id)
+        if isinstance(reply, EventLookupResult):
+            status, supplied = reply.status, reply.envelope
+        elif isinstance(reply, str):
+            status, supplied = reply, None
+        else:
+            return Observation("unknown")
+        if status != LOOKUP_ACCEPTED:
+            return Observation("unknown", unavailable=status == LOOKUP_UNAVAILABLE)
+
+        if not receipt_matches(event.envelope(), supplied, getattr(adapter, "envelopes", None)):
+            return Observation("unknown")
+        return Observation("succeeded", original.id)
+
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
+        if original.kind in LOOKUP_ONLY:
+            publication = original.kind == "publication"
+            adapter = self.world.service(MODULES[original.kind], "publication_lookup" if publication else "correction_adapter")
+            if adapter is None:
+                return Observation("unknown", unavailable=True)
+            self._require_synthetic(adapter)
+            try:
+                if publication:
+                    return self._publication_lookup(tenant, original, adapter)
+                ref = adapter.lookup_correction(original.id)
+                if isinstance(ref, str) and safe_ref(ref):
+                    return Observation("succeeded", ref)
+            except Exception:
+                # A failed lookup never proves the original failed.
+                return Observation("unknown", unavailable=True)
+            return Observation("unknown")
         if original.kind == "payment":
             # M14 has no payment status port yet. The result stays unknown until a verified callback arrives.
             return Observation("unknown", unavailable=True)
@@ -460,7 +570,11 @@ class GovernanceProjections:
         return _read(incident.Evidence, self.sources.incident_evidence.evidence, tenant_id, uid, action, version)
 
     def read(self, tenant_id: UUID, uid: UUID) -> personal.Original | None:
-        return _read(personal.Original, self.sources.privacy_originals.read, tenant_id, uid)
+        value = _read(personal.Original, self.sources.privacy_originals.read, tenant_id, uid)
+        if value is not None and not self.test_fixture and any(
+                isinstance(item, personal.SyntheticExpiredContract) for item in value.scope):
+            raise PlatformError(403, "PRIVACY_ACCESS_DENIED")
+        return value
 
     def scope(self, tenant_id: UUID, uid: UUID) -> vendor.VendorScope | None:
         value = _read(vendor.VendorScope, self.sources.vendor_scopes.scope, tenant_id, uid)

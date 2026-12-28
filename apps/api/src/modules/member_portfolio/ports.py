@@ -6,6 +6,28 @@ from uuid import UUID
 
 ADVISOR = "member_portfolio_advisor"
 SUPERVISOR = "member_portfolio_supervisor"
+CONTRACT_OPERATOR = "contract_operator"
+CONTRACT_SUPERVISOR = "contract_supervisor"
+
+
+@dataclass(frozen=True)
+class MemberPortfolioPolicy:
+    """Configurable draft policy parameters for UC-09 / UC-10.
+
+    Business thresholds, freshness windows, commercial-use policies, and return
+    calculation methods remain unapproved (`TBD`) until signed off by named
+    governance owners. Commercial workspace consent is mandatory and never
+    configurable off.
+    """
+
+    policy_status: Literal["TBD", "approved"] = "TBD"
+    version: str = "synthetic-member-portfolio-v1"
+    freshness_window_seconds: int | None = None
+    return_method: str = "period_return_dietz_v1"
+    return_policy_approved: bool = False
+    administrative_closure: bool = False  # TBD, synthetic host opt-in only
+    commercial_analysis_roles: frozenset[str] = frozenset({SUPERVISOR, ADVISOR})
+    conflict_resolution_roles: frozenset[str] = frozenset({SUPERVISOR})
 
 
 @dataclass(frozen=True)
@@ -40,6 +62,7 @@ class MemberSourceSnapshot:
     valid_until: datetime
     evidence_sha256: str
     investment_condition_ref: str
+    holdings_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +125,73 @@ class MemberInputPort(Protocol):
 
     def source(self, tenant_id: UUID, source_id: UUID) -> MemberSourceSnapshot | None: ...
     def decisions(self, tenant_id: UUID, member_portfolio_ref: UUID) -> tuple[MemberDecisionReference, ...]: ...
+
+
+@dataclass(frozen=True)
+class ExternalReferenceReceipt:
+    """Receipt from an external dedicated-member reference provider (G21)."""
+
+    request_id: UUID
+    tenant_id: UUID
+    contract_id: UUID
+    customer_id: UUID
+    status: Literal["created", "pending", "not_found", "mismatch"]
+    agent_ref: str | None = None
+    provider_ref: str | None = None
+    observed_at: datetime | None = None
+
+
+class ExternalReferencePort(Protocol):
+    """Create or query the original dedicated member reference request.
+
+    A lost receipt raises ``OSError``. Callers must query ``query_reference``
+    with the original ``request_id`` rather than issuing a second creation.
+    """
+
+    def create_reference(
+        self, tenant_id: UUID, contract_id: UUID, customer_id: UUID, request_id: UUID,
+    ) -> ExternalReferenceReceipt: ...
+
+    def query_reference(
+        self, tenant_id: UUID, contract_id: UUID, customer_id: UUID, request_id: UUID,
+    ) -> ExternalReferenceReceipt: ...
+
+
+@dataclass(frozen=True)
+class DeliveryStageSnapshot:
+    """Read-only M09 delivery receipt stages for a member decision (G13)."""
+
+    delivery_id: str
+    state: str
+    accepted_at: str | None
+    delivered_at: str | None
+    read_at: str | None
+    version: int | None = None
+
+
+class DeliveryStagePort(Protocol):
+    def stage_for(
+        self, tenant_id: UUID, publication_id: UUID, customer_id: UUID,
+    ) -> DeliveryStageSnapshot | None: ...
+
+
+@dataclass(frozen=True)
+class BenchmarkReference:
+    """Read-only model or pool comparison metadata; never substitutes for member returns (G17)."""
+
+    kind: Literal["model", "pool"]
+    reference_id: str
+    label: str
+    period_start: str | None
+    period_end: str | None
+    return_bps: int | None
+    policy_status: Literal["TBD"] = "TBD"
+
+
+class BenchmarkReferencePort(Protocol):
+    def references_for(
+        self, target: "ExecutionTarget", period_start: datetime | None, period_end: datetime | None,
+    ) -> tuple[BenchmarkReference | None, BenchmarkReference | None]: ...
 
 
 ExecutionPurpose = Literal["service", "internal_business_analysis"]

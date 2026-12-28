@@ -6,6 +6,7 @@ business defect and the implementation must make them pass.
 """
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from uuid import uuid4
 
@@ -581,13 +582,13 @@ def test_uat_m14_008_unbalanced_journal_rejected_from_accounting_export(m14, ope
     def seed(state):
         state.journals[(TENANT, balanced_id)] = Journal(
             id=balanced_id, tenant_id=TENANT, journal_number="JNL-UAT-008-OK", source_type="revenue", source_id=str(uuid4()), currency="TWD",
-            accounting_date=utc_now().date(), prepared_by=str(uuid4()),
+            accounting_date=date(2026, 2, 1), prepared_by=str(uuid4()),
             lines=[JournalLine(1, "deferred_revenue_liability", Decimal("100"), Decimal("0")), JournalLine(2, "service_revenue", Decimal("0"), Decimal("100"))],
             status="posted", approved_by=str(uuid4()), posted_at=utc_now(),
         )
         state.journals[(TENANT, unbalanced_id)] = Journal(
             id=unbalanced_id, tenant_id=TENANT, journal_number="JNL-UAT-008-BAD", source_type="revenue", source_id=str(uuid4()), currency="TWD",
-            accounting_date=utc_now().date(), prepared_by=str(uuid4()),
+            accounting_date=date(2026, 1, 31), prepared_by=str(uuid4()),
             lines=[JournalLine(1, "deferred_revenue_liability", Decimal("100.01"), Decimal("0")), JournalLine(2, "service_revenue", Decimal("0"), Decimal("100"))],
             status="posted", approved_by=str(uuid4()), posted_at=utc_now(),
         )
@@ -603,7 +604,7 @@ def test_uat_m14_008_unbalanced_journal_rejected_from_accounting_export(m14, ope
 
     ok = service.create_accounting_export(
         operator,
-        {"period_start": "2026-01-01", "period_end": "2026-02-01", "journal_ids": [balanced_id], "account_mapping_version": "v1", "tax_mapping_version": "v1", "export_format": "json_v1"},
+        {"period_start": "2026-02-01", "period_end": "2026-03-01", "journal_ids": [balanced_id], "account_mapping_version": "v1", "tax_mapping_version": "v1", "export_format": "json_v1"},
         idempotency_key="idem-export-008-ok",
     ).data
     assert ok["debit_total"]["amount"] == "100" and ok["credit_total"]["amount"] == "100"
@@ -618,7 +619,7 @@ def test_uat_m14_009_accounting_export_ack_resend_is_idempotent(m14, operator, a
     def seed(state):
         state.journals[(TENANT, journal_id)] = Journal(
             id=journal_id, tenant_id=TENANT, journal_number="JNL-UAT-009", source_type="revenue", source_id=str(uuid4()), currency="TWD",
-            accounting_date=utc_now().date(), prepared_by=str(uuid4()),
+            accounting_date=date(2026, 1, 31), prepared_by=str(uuid4()),
             lines=[JournalLine(1, "deferred_revenue_liability", Decimal("500"), Decimal("0")), JournalLine(2, "service_revenue", Decimal("0"), Decimal("500"))],
             status="posted", approved_by=str(uuid4()), posted_at=utc_now(),
         )

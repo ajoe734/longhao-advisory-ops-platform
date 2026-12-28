@@ -3,7 +3,7 @@ import { StatePanel, confirmImpact } from "../../shell/states";
 import { idempotencyKey } from "../../shell/runtime";
 import { RecoveryProblem } from "./api";
 import type { Command, FollowUp, Plan, RecoveryApi, RootCause, Step, Versioned } from "./api";
-import { errorText, followUps, kindLabel, planLabel, roleLabel, rootCauses, stateLabel, time } from "./view";
+import { errorText, followUps, originalLabel, planLabel, roleLabel, rootCauses, stateLabel, time } from "./view";
 
 const prerequisites: Record<Plan, string> = {
   attach_receipt: "供應商已有明確結果，本地缺正式回執", replay_event: "供應商確認原筆未成立",
@@ -37,7 +37,7 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
       const detail = step.action === "propose_plan" ? planLabel[step.plan]
         : step.action === "close" ? `${rootCauses[step.root_cause]} · ${followUps[step.follow_up]}` : planLabel[plan!.plan];
       if (!confirmImpact({
-        subject: `${kindLabel[value.kind]} ${value.id} · ${steps[step.action]} · ${detail}`, version: value.version,
+        subject: `${originalLabel(value)} ${value.id} · ${steps[step.action]} · ${detail}`, version: value.version,
         amount: "依原業務，不在此變更", effective: "核定後由原業務模組執行",
         consequence: step.action === "close" ? "核對原業務只成立一次後記錄根因與後續工作並結案。" : "只記錄方案與核定，不重送、不付款、不通知。",
       })) return;
@@ -73,7 +73,7 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
     {closure && <p role={closure.current ? "status" : undefined}>已由{roleLabel[closure.actor_role]} {closure.actor_id} 於 {time(closure.at)} 結案。根因 {rootCauses[closure.root_cause]}，後續工作 {followUps[closure.follow_up]}，
       原業務成立 {closure.effects} 次，結案時狀態 {closure.domain_state}{closure.domain_state !== value.domain_state && `，目前狀態 ${value.domain_state}`}。</p>}
     {closure?.current ? <>
-      {value.state === "succeeded" && <StatePanel kind="recovered" restored={kindLabel[value.kind] + " " + value.id}
+      {value.state === "succeeded" && <StatePanel kind="recovered" restored={originalLabel(value) + " " + value.id}
         stopped="原筆以外的重送" failedAt={time(value.started_at)} recoveredAt={time(closure.at)} />}
     </> : <>
       {plan ? <dl className="recovery-facts">
@@ -81,7 +81,12 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
         <dt>提案</dt><dd>{roleLabel[plan.proposed_role]} {plan.proposed_by} · {time(plan.proposed_at)}</dd>
         <dt>前置證據</dt><dd>{plan.evidence ? `${stateLabel[plan.evidence.state]} · ${time(plan.evidence.at)} · ${plan.evidence.correlation_id}` : "依交接紀錄"}</dd>
         <dt>核定</dt><dd>{plan.approval ? `${roleLabel[plan.approval.actor_role]} ${plan.approval.actor_id} · ${time(plan.approval.at)}` : "待另一人核定"}</dd>
-      </dl> : <p>{plans.length ? "可依前置證據提出方案，並由另一人核定。" : "結果未明前不能提出重播或補件，請先查原筆或交接。"}</p>}
+      </dl> : value.kind === "publication" || value.kind === "legendflow_sync" ? (
+        <p>{value.state === "succeeded"
+          ? "原業務已恢復，請由未參與查詢或交接的另一人核對結果並結案。結案職務待核定。"
+          : (value.responsible_role ? "已交接，請追蹤原業務模組的處理結果。" : "請交接業務負責人核對原案。")
+            + "本頁無法補寫回執或重送，原業務確認前不能結案。"}</p>
+      ) : <p>{plans.length ? "可依前置證據提出方案，並由另一人核定。" : "結果未明前不能提出重播或補件，請先查原筆或交接。"}</p>}
       {plan?.approval && plan.current && !allowed.includes("close") && <p>方案已核定。請由原業務模組執行，結果確認後由非提案人結案。</p>}
     </>}
     {error && <p role="alert">{error}</p>}

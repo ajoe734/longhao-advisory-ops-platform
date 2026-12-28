@@ -197,6 +197,18 @@ def router_for(service, resolve_context):
             raise PlatformError(422, "UNSUPPORTED_WORK_ITEM_QUERY")
         return service.work_items(context)
 
+    @router.get(staff_path + "/overdue-notices", operation_id="list_portfolio_matching_overdue_notices")
+    def staff_overdue_notices(request: Request, customer_id: str):
+        context = resolve_context(request)
+        _staff(context)
+        return service.overdue_notices((context.tenant_id, _customer_id(customer_id)), member=False)
+
+    @router.get(member_path + "/overdue-notices", operation_id="list_member_portfolio_matching_overdue_notices")
+    def member_overdue_notices(request: Request):
+        context = resolve_context(request)
+        _member(context)
+        return service.overdue_notices((context.tenant_id, context.customer_id), member=True)
+
     @router.get("/portfolio-matching/metrics", operation_id="get_portfolio_matching_metrics")
     def metrics(request: Request):
         context = resolve_context(request)

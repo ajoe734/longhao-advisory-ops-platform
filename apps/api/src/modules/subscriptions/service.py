@@ -12,6 +12,7 @@ from typing import Protocol
 from longhao_platform.types import PlatformError, utc_now
 from modules.contracts_entitlements.domain import Contract, canonical_hash, wire_time
 from modules.customer_identity_application.domain import ActorContext
+from modules.matching.domain import Inputs
 from modules.matching.rules import evaluate
 
 
@@ -213,6 +214,29 @@ class Subscriptions:
                 raise PlatformError(409, "match_terms_unavailable", "模型交接的固定方案版本或價格不一致。")
         return match["package_version_id"], tuple(selections), tuple(portfolios), match["evaluation_version"]
 
+    def _sale_inputs(self, record: Selection) -> Inputs | None:
+        source = self.world.service("M03", "matching_inputs")
+        if source is None:
+            return None
+        # After review the matching handoff can be closed. Check the fixed
+        # versions in the application even when a newer description is visible.
+        check = getattr(source, "blocked_for_sale", None)
+        if check is not None and record.handoff_id:
+            versions = {row["portfolio_ref"]: (row["listing_version"], row["description_version"])
+                        for row in record.portfolios}
+            if not versions or len(versions) != len(record.portfolios) or check(record.tenant_id, versions):
+                return None
+        return source.read(record.tenant_id, record.customer_id)
+
+    def _check_draft_replay(self, record: Selection) -> None:
+        # A replay returns the current application. Only an unsigned model draft
+        # is still a checkout, even when the request originally created it.
+        if not record.handoff_id:
+            return
+        app = self._read("M01", lambda state: state.applications.get((record.tenant_id, record.application_id)))
+        if app and app.state == "draft" and self._sale_inputs(record) is None:
+            raise PlatformError(409, "match_handoff_unavailable", "模型選擇已變更、失效或尚未同步。")
+
     def create(self, tenant: str, customer: str, actor: str, *, plan_id: str, handoff: str | None,
                preceding: str | None, key: str, correlation: str) -> tuple[str, bool]:
         fingerprint = (plan_id, handoff, preceding)
@@ -222,12 +246,14 @@ class Subscriptions:
             if previous:
                 if previous[0] != fingerprint:
                     raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的申辦。")
+                self._check_draft_replay(self.records[(tenant, previous[1])])
                 return previous[1], True
             if handoff and (tenant, customer, handoff) in self.handoffs:
                 app_id = self.handoffs[(tenant, customer, handoff)]
                 record = self.records[(tenant, app_id)]
                 if (record.plan_id, record.preceding_contract_id) != (plan_id, preceding):
                     raise PlatformError(409, "match_handoff_already_used", "此模型選擇已用於另一項申辦。")
+                self._check_draft_replay(record)
                 self.requests[request_key] = (fingerprint, app_id)
                 return app_id, True
             if preceding:
@@ -270,6 +296,7 @@ class Subscriptions:
             if previous:
                 if previous[0] != fingerprint:
                     raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的申辦。")
+                self._check_draft_replay(self.records[(tenant, application_id)])
                 return True
             record = self.records.get((tenant, application_id))
             if record is None or record.customer_id != customer:
@@ -297,11 +324,11 @@ class Subscriptions:
     def _eligible_after_review(self, record: Selection) -> bool:
         # A fresh M03 assessment closes the pre-signature handoff. Re-evaluate
         # the signed set against that assessment without changing any terms.
-        source = self.world.service("M03", "matching_inputs")
         suitability = self.world.service("M02", "service").suitability.current(record.tenant_id, record.application_id)
-        if not source or not suitability:
+        inputs = self._sale_inputs(record) if suitability else None
+        if not inputs:
             return False
-        decision = evaluate(source.read(record.tenant_id, record.customer_id), utc_now())
+        decision = evaluate(inputs, utc_now())
         if decision.assessment_ref != suitability.assessment_id:
             return False
         for row, selected in zip(record.portfolios, record.selections, strict=True):

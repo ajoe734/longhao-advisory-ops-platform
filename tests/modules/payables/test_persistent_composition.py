@@ -7,6 +7,7 @@ than silently skipping or relaxing an assertion.
 """
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -33,7 +34,7 @@ from longhao_platform.types import PlatformError
 from modules.payables.composition import compose_payables
 from modules.payables.domain import AGGREGATE, APPROVE, CREATE, EVENT, SUBMIT, VERIFY, payable_id
 from modules.payables.postgres_repository import PostgresConfig
-from test_commands import CHECKER, MAKER, TENANT, Source, proposal
+from test_commands import CHECKER, MAKER, TENANT, Source
 from test_http import OPERATOR, REVIEWER, ROOT as API_ROOT, headers, problem, write
 from tests.modules.audit.verify_population_schema import binaries
 
@@ -116,9 +117,28 @@ def counts(db, uid, tenant=TENANT):
     """, {"t": tenant, "u": uid, "us": str(uid)}).fetchone()
 
 
+def registry(tmp_path, *, reject_approval=False, missing=False):
+    """The central registry, or a copy without the payable event or without its ``approved`` status."""
+    config = PlatformConfig(environment="test")
+    if not reject_approval and not missing:
+        return config
+    path = config.event_registry_path
+    rows = [{**row, "schema": str(path.parent / row["schema"])} for row in json.loads(path.read_text())]
+    [row] = [row for row in rows if row["event_type"] == EVENT]
+    if missing:
+        rows.remove(row)
+    else:
+        schema = json.loads(Path(row["schema"]).read_text())
+        schema["properties"]["payload"]["properties"]["status"]["enum"].remove("approved")
+        row["schema"] = str(tmp_path / "payable.json")
+        Path(row["schema"]).write_text(json.dumps(schema))
+    (tmp_path / "registry.json").write_text(json.dumps(rows))
+    return replace(config, event_registry_path=tmp_path / "registry.json")
+
+
 def build(tmp_path, root, *, tenant=TENANT, user=APP, reject_approval=False):
     """A fresh runtime wired to the durable store -- the same compose_payables entry point."""
-    config = proposal(tmp_path, reject_approval=reject_approval)
+    config = registry(tmp_path, reject_approval=reject_approval)
     runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
     source = Source()
     if tenant != TENANT:
@@ -476,7 +496,7 @@ def test_composing_persistence_twice_on_the_same_runtime_is_a_duplicate(tmp_path
     way a second in-memory composition already does (test_commands.py), not silently
     build a second CommandBus and mount a second router."""
     root, _ = cluster
-    config = proposal(tmp_path)
+    config = PlatformConfig(environment="test")
     runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
     compose_payables(runtime, source=Source(), persistence=storage(root))
     assert len(runtime.routers) == 1
@@ -551,14 +571,12 @@ def test_cross_tenant_http_read_returns_not_found(case, client, cluster, tmp_pat
     assert other_touched == []
 
 
-def test_missing_event_contract_rolls_back_already_inserted_audit(cluster):
-    """The real central event registry has no finance.payable_changed contract --
-    PostgresRepository._outbox's catalog.require() fails after _audit() already
+def test_missing_event_contract_rolls_back_already_inserted_audit(tmp_path, cluster):
+    """With no finance.payable_changed contract, PostgresRepository._outbox's catalog.require() fails after _audit() already
     inserted a success row in this same connection's transaction; the whole command
     must still roll back atomically."""
     root, db = cluster
-    config = PlatformConfig(environment="test")
-    runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
+    runtime = PlatformRuntime.bootstrap(registry(tmp_path, missing=True), discover_modules=False)
     source = Source()
     compose_payables(runtime, source=source, persistence=storage(root))
     uid = payable_id(TENANT, source.voucher.voucher_id)

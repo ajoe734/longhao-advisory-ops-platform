@@ -1,7 +1,8 @@
 """Source-bound UX5 coverage and offline verification. No product acceptance authority."""
 import argparse
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_DOWN, Decimal
 import hashlib
 import json
 from pathlib import Path
@@ -933,6 +934,7 @@ def service_digest(exchange):
 
 SERVICE_AGENT = "9bcee7e0-5886-55b0-912b-441d98ff7cb9"
 SERVICE_BASE = "/api/v1/service-cases"
+SERVICE_STAGES = {"review-full", "review-outage", "review-due", "invited", "desk"}
 SERVICE_READS = {"queue": "list_service_cases", "detail": "get_service_case",
                  "interactions": "list_case_interactions", "responses": "list_case_responses",
                  "fulfillments": "list_service_fulfillments"}
@@ -962,16 +964,67 @@ def service_cases(world):
     return initial, other
 
 
+def service_context(row, held, source):
+    """Rebuild what the detail adds to the queue row, and what holds the case open, from the owners' own records."""
+    records = source["originals"]
+    stamp = lambda at: at and at.replace("+00:00", "Z")
+    case, = (r for r in records["cases"] if r["id"] == row["id"])
+    waiting = row["id"] == held["id"]
+    words, trail = (("請問年費的服務期間從哪一天開始計算？", [("started", "case_opened"), ("assigned", "billing_queue")])
+                    if waiting else ("合成客服來源摘要", [("started", "case_opened")]))
+    require(case["description"] == words and case["contract_id"] == row["linked_contract_id"]
+            and all(case[k] == row[k] for k in ("customer_id", "subject", "category"))
+            and not any(case[k] for k in ("payment_id", "publication_id", "delivery_id", "activity_id",
+                                          "joined_to_case_id", "original_content_asset_id", "research")),
+            "wrong original service case")
+    events = sorted((r for r in records["events"] if r["case_id"] == row["id"]), key=lambda r: r["occurred_at"])
+    require([(e["action"], e["reason_code"]) for e in events] == trail and not any(
+        e[k] for e in events for k in ("target_queue", "restricted", "note", "next_step", "next_step_due_at")),
+            "wrong original service events")
+    contract, = (r for r in records["contracts"] if r["id"] == source["contract"])
+    require(same(contract, dict(id=source["contract"], customer_id=source["customer"], status="effective",
+                                terminated_at=None)), "wrong original contract")
+    # M14 holds one refund. It was opened for the member's own case and nobody has approved it.
+    # The other case has the same customer and contract, but that refund is not its business.
+    refund, = records["refunds"]
+    require(same(refund, dict(id=refund["id"], case_id=held["id"], customer_id=source["customer"],
+                              contract_id=source["contract"], original_payment_id=source["payment"],
+                              status="approval_pending")), "wrong original refund")
+    related = sorted((r for r in records["cases"] if r["id"] != row["id"] and r["customer_id"] == row["customer_id"]
+                      and r["category"] == row["category"]), key=lambda r: r["created_at"], reverse=True)
+    require(len(related) == 13 and not any(r["joined_to_case_id"] for r in related), "wrong original related cases")
+    context = dict(
+        description=words, original_content_asset_id=None, resolutions=[], progress=None, payment=None, delivery=None,
+        research=None, activity=None, work_sessions=[],
+        events=[dict(action=e["action"], occurred_at=stamp(e["occurred_at"]), actor_id=e["actor_id"], target_queue=None,
+                     restricted=False, reason_code=e["reason_code"], note=None, next_step=None, next_step_due_at=None)
+                for e in events],
+        contract=dict(id=contract["id"], state="effective", ended_at=None) if row["linked_contract_id"] else None,
+        refund=dict(id=refund["id"], state="approval_pending") if waiting else None,
+        related_cases=[dict(id=r["id"], case_number=r["case_number"], relation="possible_duplicate", subject=r["subject"],
+                            state=r["status"], intake_channel=r["intake_channel"], created_at=stamp(r["created_at"]))
+                       for r in related])
+    return context, "refund_outcome_pending" if waiting else "notice_required"
+
+
+def taipei_time(at):
+    """The words staff read, computed here rather than copied from the page."""
+    local = datetime.fromisoformat(at).astimezone(timezone(timedelta(hours=8)))
+    part = next(name for hour, name in ((19, "晚上"), (13, "下午"), (12, "中午"), (8, "上午"), (5, "清晨"), (0, "凌晨"))
+                if local.hour >= hour)
+    return f"{local.year}年{local.month}月{local.day}日 {part}{(local.hour - 1) % 12 + 1}:{local.minute:02}（臺北）"
+
+
 def service_fields(row, tab, http):
     assignee = row["assignee_id"]
     if tab == "queue":
         return dict(cells=[row["subject"], "web", "客戶 …" + row["customer_id"][-6:], "billing", "normal",
-                           row["resolution_due_at"], "承辦 …" + assignee[-6:] if assignee else "未指派", "待受理"])
+                           taipei_time(row["resolution_due_at"]), "承辦 …" + assignee[-6:] if assignee else "未指派", "待受理"])
     version = f'案件版本 v{row["version"]}'
     contract = row["linked_contract_id"]
     if tab == "work":
         header = [row["subject"], "行政客服與申訴・" + ("已指派" if assignee else "新受理"),
-                  f'承辦人 {assignee or "未指派"}・首次回應期限 {row["first_response_due_at"]}']
+                  f'承辦人 {assignee or "未指派"}・首次回應期限 {taipei_time(row["first_response_due_at"])}']
         if contract:
             header.append("關聯契約 " + contract)
         return dict(header=header, version=version)
@@ -979,12 +1032,12 @@ def service_fields(row, tab, http):
     responses = ["尚無回覆流程紀錄。"]
     if contract:
         note, = http["interactions"]["body"]["items"]
-        notes = [f'web · internal · {note["occurred_at"]}', "內部筆記：核對合成契約期間"]
+        notes = [f'web · internal · {taipei_time(note["occurred_at"])}', "內部筆記：核對合成契約期間"]
     else:
         draft, approval, dispatch = http["responses"]["body"]["items"]
-        responses = [draft["occurred_at"] + " · 回覆草稿", "狀態：drafted",
-                     approval["occurred_at"] + " · 草稿核定", "approve · human_reviewed",
-                     dispatch["occurred_at"] + " · email 回覆", "送達狀態：accepted"]
+        responses = [taipei_time(draft["occurred_at"]) + " · 回覆草稿", "狀態：drafted",
+                     taipei_time(approval["occurred_at"]) + " · 草稿核定", "approve · human_reviewed",
+                     taipei_time(dispatch["occurred_at"]) + " · email 回覆", "送達狀態：accepted"]
     return dict(header=[row["subject"], f'{row["id"]} · {row["state"]} · normal'], version=version,
                 refs=["契約：" + (contract or "（未揭露或未連結）"), "研究引用：（未揭露或未連結）",
                       "退款：（尚未由 M14 確認）"], notes=notes, responses=responses,
@@ -1014,16 +1067,177 @@ def service_timeline(row, source, http):
                 and r["sent_at"] is None and r["delivered_at"] is None, "mixed service response")
 
 
+# One 1440x900 walk through S14.1 to S14.3. Each row is what a person must see at that moment: image, stage, actor,
+# case, words shown, words that must not appear, buttons that must be off. Written from S14_1/2/3.txt and UC_14.txt.
+SERVICE_FLOW = (
+    ("schedule-full", "review-full", "service-agent", None, ["顧問已無可約時段", "原承諾仍保留", "容量已滿"], [], ["安排服務"]),
+    ("schedule-outage", "review-outage", "service-agent", None, ["到期義務清單未完整載入", "實際到期件數未知"],
+     ["目前沒有待安排的到期義務"], []),
+    ("schedule-denied", "review-due", "sales", None, ["目前無權查看履約日程"], ["契約年度回顧", "共0筆"], []),
+    ("schedule-empty", "desk", "service-agent", None, ["目前沒有待安排的到期義務", "沒有義務時不另建例行關懷"], ["未完整載入"], []),
+    ("schedule-due", "review-due", "service-agent", None,
+     ["契約年度回顧・待安排", "（改期不會改寫）", "資格有效", "尚無約定紀錄", "有可約時段"], [], ["安排服務"]),
+    ("schedule-unknown", "review-due", "service-agent", None, ["結果未知", "安排服務只能沿用原請求確認結果，不會重複建立"],
+     ["已約定"], ["安排服務"]),
+    ("schedule-booked", "review-due", "service-agent", None, ["契約年度回顧・已約定", "約定・", "已完成0次"], ["結果未知"],
+     ["調整約定時間", "記錄客戶未回覆"]),
+    ("schedule-unanswered", "invited", "service-agent", None, ["契約年度回顧・客戶未回覆", "已送達，客戶未回覆・", "已完成0次"], [],
+     ["調整約定時間"]),
+    ("schedule-moved", "invited", "service-agent", None, ["契約年度回顧・已改期", "原因：客戶改約次日", "（改期不會改寫）"], [],
+     ["調整約定時間"]),
+    ("case-unknown", "desk", "analyst-signer", "question", ["儲存處理（原案v2）結果尚未確認", "請先重讀原案件"],
+     ["作業已記錄。", "約定下一步："], ["儲存處理", "結案"]),
+    ("case-progress", "desk", "analyst-signer", "question",
+     ["作業已記錄。", "約定下一步：回覆風險假設", "原始問題（不可改寫）", "研究報告・有效"], ["結果尚未確認"], ["結案"]),
+    ("case-load-failed", "desk", "service-agent", "handed", ["原案未完整載入，無法確認原問題與前次承諾"],
+     ["Failedtofetch", "案件版本", "合成登入問題"], []),
+    ("case-waiting", "desk", "service-agent", "handed",
+     ["交接佇列資訊", "轉交至資訊・理由login_provider_check", "仍待技術結果，請資訊人員確認原修復任務"], [], ["結案"]),
+    ("case-conflict", "desk", "service-agent", "handed",
+     ["案件已更新，請核對新版本後再送出。", "約定下一步：等待修復證據"], ["不應覆寫", "作業已記錄。"], ["結案"]),
+    ("case-withdrawn", "desk", "service-agent", "withdrawn",
+     ["研究已撤回，不能用於新的回覆", "撤回原因source_data_error", "原引用會保留"], [], ["結案"]),
+    ("case-restricted", "desk", "service-agent", "restricted", ["此事項由專責人員處理中", "專責處理中"],
+     ["synthetic_sensitive_reason", "合成受限事證"], ["結案"]),
+    ("close-refund", "desk", "compliance-reviewer", "refund", ["退款結果待查，財會查原筆", "仍待退款結果，請財會核對並連結原退款"],
+     ["已確認退款"], ["結案"]),
+    ("close-time", "desk", "service-agent", "done", ["（來源紀錄）", "與來源不同的理由", "尚無履約紀錄"], [], ["結案"]),
+    ("time-corrected", "desk", "service-agent", "done",
+     ["15分鐘", "已由校正後紀錄取代，不計入成本", "來源紀錄18分鐘・校正理由：扣除等待轉接三分鐘", "14分鐘",
+      "來源紀錄18分鐘・校正理由：再扣除誤計一分鐘", "校正工時"], ["尚無履約紀錄", "結果尚未確認"], ["結案"]),
+    ("close-ready", "desk", "service-agent", "done",
+     ["14分鐘", "來源紀錄18分鐘・校正理由：再扣除誤計一分鐘", "本輪通知・已送達", "（臺北）・滿意度未知"], ["本案已結案"], ["結案", "重開案件"]),
+    ("close-unknown", "desk", "service-agent", "done", ["結果未知", "→目前v5（已結案）", "新版已不提供原操作"], ["沿用原請求重試"], ["結案"]),
+    ("closed", "desk", "service-agent", "done", ["本案已結案。", "各次處置結果", "已說明原問題與限制"], ["結果未知"], ["結案", "重開案件"]),
+    ("reopened", "desk", "service-agent", "done",
+     ["行政客服與申訴・已重開", "重開・理由same_problem_recurred", "帳單期間再次顯示錯誤", "已說明原問題與限制"], ["本案已結案。"], ["結案"]),
+    ("close-silent", "desk", "service-agent", "silent", ["本案已結案。", "結案・理由customer_no_response", "滿意度未知"], [], ["結案"]),
+    ("cost-estimated", "desk", "service-supervisor", "served",
+     ["暫估成本1160TWD（費用未結，非實際成本）", "預算900", "實際未結"],
+     # The analyst did this work. Someone else reading it is never offered a correction.
+     ["實際成本1160", "校正工時"], []),
+    ("activity", "desk", "service-agent", None, ["已出席・不同意・依現場簽到", "僅保存履約成果，不派銷售案"], ["可受理活動後聯絡"], []),
+)
+# The whole path of each command. "source" is the stored work entry that a correction replaces.
+SERVICE_PATHS = dict(
+    update_annual_review=SERVICE_BASE + "/{id}/annual-review",
+    save_case_progress=SERVICE_BASE + "/{id}/progress",
+    record_service_fulfillment=SERVICE_BASE + "/{id}/fulfillments",
+    correct_fulfillment_time=SERVICE_BASE + "/{id}/fulfillments/{source}/corrections",
+    resolve_service_case=SERVICE_BASE + "/{id}/resolution",
+    reopen_service_case=SERVICE_BASE + "/{id}/reopen",
+    record_activity_attendance="/api/v1/service-activities/{id}/attendance",
+)
+# Every write the server received: stage, actor, operation, target, version it was based on, status, replay of the row before it.
+SERVICE_WRITES = (
+    ("review-due", "service-agent", "update_annual_review", "review", 2, 200, False),
+    ("review-due", "service-agent", "update_annual_review", "review", 2, 200, True),
+    ("invited", "service-agent", "update_annual_review", "invited", 4, 200, False),
+    ("invited", "service-agent", "update_annual_review", "invited", 5, 200, False),
+    ("desk", "analyst-signer", "save_case_progress", "question", 2, 200, False),
+    ("desk", "service-agent", "save_case_progress", "handed", 2, 200, False),
+    ("desk", "service-agent", "save_case_progress", "handed", 2, 412, False),
+    ("desk", "service-agent", "record_service_fulfillment", "done", 2, 201, False),
+    ("desk", "service-agent", "correct_fulfillment_time", "done", 3, 201, False),
+    ("desk", "service-agent", "resolve_service_case", "done", 4, 200, False),
+    ("desk", "service-agent", "reopen_service_case", "done", 5, 200, False),
+    ("desk", "service-agent", "resolve_service_case", "silent", 2, 200, False),
+    ("desk", "service-agent", "record_activity_attendance", "activity", 1, 200, False),
+)
+SERVICE_FAULTS = [["lost", "POST", "/annual-review"], ["dropped", "POST", "/progress"],
+                  ["dropped", "GET", "/interactions?limit=25"], ["lost", "POST", "/resolution"]]
+
+
+def service_outcomes():
+    """What M13, M10 and M14 must have stored afterwards. Untouched cases stay exactly as seeded."""
+    def case(state, progress=(), resolutions=(), minutes=(), **extra):
+        return dict(state=state, progress=list(progress), resolutions=list(resolutions), minutes=list(minutes), **extra)
+
+    def review(status, *steps):
+        return dict(cases=1, status=status, due_kept=True, steps=list(map(list, steps)), fulfillments=0, sales_unchanged=True)
+
+    return dict(
+        reviews=dict(review=review("scheduled", ("scheduled", None)),
+                     invited=review("rescheduled", ("scheduled", None), ("no_response", None), ("rescheduled", "客戶改約次日"))),
+        cases=dict(question=case("assigned", ["回覆風險假設"]), handed=case("waiting_internal", ["等待修復證據"]),
+                   restricted=case("waiting_internal"), withdrawn=case("new"),
+                   refund=case("assigned", refund="reconciliation_required"),
+                   done=case("reopened", resolutions=["service_provided"], minutes=[[15, 18, "扣除等待轉接三分鐘"], [14, 18, "再扣除誤計一分鐘"]]),
+                   silent=case("resolved", resolutions=["customer_no_response"]),
+                   activity=dict(attendance="attended", follow_up="declined", revisions=1, sales_unchanged=True)))
+
+
+def service_flow(folder, trace, world, evidence):
+    require(isinstance(trace, dict) and isinstance(world, dict), "missing service flow")
+    if trace["result"] == "FAIL":
+        require(trace["stage"] and trace["failure"] in ("timeout", "interaction"), "invalid service flow failure")
+        return f'1440 flow {trace["stage"]} {trace["failure"]}'
+    start, end = (datetime.fromisoformat(trace[k]) for k in ("started", "finished"))
+    require(set(trace) == {"width", "height", "started", "finished", "shots", "faults", "confirms", "external_requests", "result"}
+            and same([trace["width"], trace["height"], trace["external_requests"], trace["result"]], [1440, 900, 0, "PASS"])
+            and start.utcoffset() is not None and end.utcoffset() is not None and start < end, "invalid service flow")
+    # Two confirmations: the first booking and the move. The repeated request must not ask again.
+    require(same(trace["faults"], SERVICE_FAULTS) and same(trace["confirms"], 2), "missing service interruption or confirmation")
+    ids = world["ids"]
+    require([shot["name"] for shot in trace["shots"]] == [row[0] for row in SERVICE_FLOW], "missing service flow screen")
+    images = set()
+    for shot, (name, stage, actor, case, shown, hidden, off) in zip(trace["shots"], SERVICE_FLOW, strict=True):
+        require(set(shot) == {"name", "text", "enabled", "disabled", "entry", "actor", "covered", "overflow", "image"}, f"invalid {name} screen")
+        route = "/support" + ("/" + ids["desk"][case] if case else "")
+        require(shot["actor"] == actor and shot["entry"] == f"/admin/?as={actor}#{route}", f"wrong {name} entry")
+        require(all(words in shot["text"] for words in shown) and not any(words in shot["text"] for words in hidden),
+                f"wrong {name} words")
+        require(set(off) <= set(shot["disabled"]) and not set(off) & set(shot["enabled"]), f"wrong {name} controls")
+        require(same(shot["overflow"], 0), f"{name} is wider than the window")
+        require(same(shot["covered"], []), f"{name} covers a neighbouring field")
+        path = f"service-{name}-1440.png"
+        evidence[path] = screenshot(folder, path, 1440)
+        require(shot["image"] == evidence[path] and evidence[path] not in images, f"wrong {name} screenshot")
+        images.add(evidence[path])
+    # The two stored work entries of the corrected case, in order: its own ID and the entry it replaces.
+    records = world.get("time_records")
+    require(isinstance(records, list) and len(records) == 2 and all(isinstance(row, list) and len(row) == 2 for row in records),
+            "wrong service time records")
+    (source, replaces), (entry, corrected) = records
+    require(all(isinstance(key, str) and str(UUID(key)) == key for key in (source, entry))
+            and source != entry and replaces is None and corrected == source, "wrong service time records")
+    keys = {}
+    require(len(world["http"]) == len(SERVICE_WRITES), "wrong service flow writes")
+    conflicting, refused = world["http"][5:7]
+    require(conflicting["etag"] == refused["etag"], "wrong service flow conflict")
+    earliest = start
+    for i, (row, (stage, actor, operation, target, version, status, replayed)) in enumerate(zip(world["http"], SERVICE_WRITES)):
+        case = ids["desk" if stage == "desk" else target]["case" if stage != "desk" else target]
+        at = datetime.fromisoformat(row["at"])
+        require([row[k] for k in ("stage", "actor", "method", "operation", "status")] == [stage, actor, "POST", operation, status]
+                and row["replayed"] is replayed and row["path"] == SERVICE_PATHS[operation].format(id=case, source=source)
+                and row["key"] and row["etag"] == f'"{version}"'
+                and at.utcoffset() is not None and earliest <= at <= end, "wrong service flow write")
+        earliest = at
+        previous = world["http"][i - 1]
+        require(row["key"] not in keys if not replayed else keys.get(row["key"]) == i - 1
+                and all(row[k] == previous[k] for k in ("path", "etag", "actor")), "wrong service flow replay")
+        keys[row["key"]] = i
+    require(same({k: world[k] for k in ("reviews", "cases")}, service_outcomes()), "wrong service flow outcome")
+    return None
+
+
 def service_evidence(folder, context, trace, code, evidence):
     raw = artifact(folder, "service-world.json")
     evidence["service-world.json"] = digest(raw)
     world = decode(raw)
     require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed service world")
-    failure = screen_evidence(folder, trace, code, evidence, "service",
+    walk = trace.get("flow")
+    interrupted = isinstance(walk, dict) and walk["result"] == "FAIL"
+    require(not interrupted or code == 1, "browser exit mismatch")
+    reads_failed = any(check["result"] == "FAIL" for check in trace["checks"])
+    failure = screen_evidence(folder, {k: v for k, v in trace.items() if k != "flow"},
+                              code if reads_failed or not interrupted else 0, evidence, "service",
                               {"queue", "initial", "switch", "reload", "denied"})
     if failure:
         return failure
     initial, other = service_cases(world)
+    contexts = {row["id"]: service_context(row, other, world["source"]) for row in (initial, other)}
     # The outer HTTP middleware sets its own correlation header. M13's
     # problem ID is independent. Match each App response to the server copy.
     originals = iter(world["http"])
@@ -1076,7 +1290,7 @@ def service_evidence(folder, context, trace, code, evidence):
                 body = item["body"]
                 expected = dict(actor=actor, actor_id=actor_id, method="GET", path=path, body=body,
                                 status=403 if refusal else 200, correlation=cid,
-                                etag=f'"{row["version"]}"' if detail else None, block="notice_required" if detail else None)
+                                etag=f'"{row["version"]}"' if detail else None, block=contexts[row["id"]][1] if detail else None)
                 require(same(item, expected), "wrong service HTTP identity, route or ETag")
                 if refusal:
                     problem = body["correlation_id"]
@@ -1092,7 +1306,8 @@ def service_evidence(folder, context, trace, code, evidence):
                                    case=None if tab == "queue" else row["id"], result="succeeded",
                                    version=None if tab == "queue" else row["version"]))
                 if detail:
-                    require(same(body, row), "service detail differs from fixture")
+                    require("context" not in row and same(body, dict(row, context=contexts[row["id"]][0])),
+                            "service detail differs from the originals")
                     continue
                 items = body["items"]
                 at = datetime.fromisoformat(body["as_of"])
@@ -1123,7 +1338,7 @@ def service_evidence(folder, context, trace, code, evidence):
         require(not list(steps), "unexpected service assertion")
     require(not list(originals) and sorted(map(service_digest, audits)) == sorted(map(service_digest, world["audits"])),
             "unexpected service HTTP or read audits")
-    return None
+    return service_flow(folder, walk, world.get("flow"), evidence)
 
 
 PEOPLE_BASE = "/api/v1/people/staff"
@@ -1595,36 +1810,47 @@ def refund_evidence(folder, context, trace, code, evidence):
 
 RECONCILIATION_PHASES = ("list", "source", "linked", "reload", "denied")
 RECONCILIATION_BASE = "/api/v1/finance/reconciliation-items"
-RECONCILIATION_LIST = RECONCILIATION_BASE + "?limit=30"
+RECONCILIATION_LIST = RECONCILIATION_BASE + "?limit=30&state=open"
 
 
 def reconciliation_view(phase, source, problems):
-    """Reconstruct UI-28, including the empty payment lookup and both denial alerts."""
+    """Reconstruct UI-28: the open queue, the three-source detail, the empty payment lookup and both denial alerts."""
     def money(value):
         return value["amount"] + " " + value["currency"]
 
     item = source["item"]
     denied = phase == "denied"
     alerts = [f'操作失敗：{p["code"]}：{p["detail"]}（{p["correlation_id"]}）' for p in problems]
-    view = dict(heading=["PSP 與銀行差異"], headers=[], rows=[], title=[], fields=[], sha256=[],
-                buttons=[["查詢", False], ["重新整理", False]], inputs=[["id", ""]], forms=1,
-                records=0, hidden=0, alerts=alerts, deniedText=None)
+    lookup = ["查詢", False]
+    view = dict(heading=["收款對帳差異"], headers=[], rows=[], title=[], fields=[], sha256=[],
+                buttons=[["重新整理", False], ["重查原交易", False], lookup],
+                inputs=[["", ""], ["", "open"], ["id", ""]], forms=1, records=0, hidden=0, alerts=alerts, deniedText=None)
     if denied:
-        view["deniedText"] = "收款與對帳退款案件收入認列月結與匯出獎金調整原付款 ID查詢PSP 與銀行差異重新整理" + "".join(alerts)
+        view["deniedText"] = (
+            "收款與對帳退款案件收入認列月結與匯出支出與應付獎金調整收款對帳差異"
+            "差異類型 全部未配對短溢收與費用第三人付款重複結算時差處理狀態 全部待處理查明中已轉其他流程已結案重新整理"
+            + "".join(alerts) + "重查原交易原付款 ID查詢")
         return view
-    view.update(headers=["差異", "應收", "實收", "狀態", "明細"], records=1,
-                rows=[[item["difference_type"], money(item["expected_amount"]), money(item["actual_amount"]),
-                       item["state"], "查看來源"]])
-    view["buttons"].append(["查看來源", False])
+    difference = money(item["difference_amount"])
+    view.update(headers=["差異", "應收", "實收", "差額", "日期", "狀態", "負責人", "明細"], records=1,
+                rows=[["結算未配對", money(item["expected_amount"]), money(item["actual_amount"]), difference,
+                       item["business_date"], "待處理", "財務作業員", "查看來源"]],
+                buttons=[["重新整理", False], ["查看來源", False], lookup])
     if phase == "list":
         return view
     line = source["statement_line"]
-    return dict(view, records=3, title=["差異 " + item["id"], f'狀態 {item["state"]} · 覆核人 尚未覆核'],
-                fields=[["PSP／批次", line["provider"] + " · " + line["batch_ref"]],
-                        ["PSP 原交易", line["provider_transaction_ref"]],
-                        ["銀行入帳", line["settlement_date"] + " · " + line["bank_line_ref"]],
-                        ["清算總額／費用／淨額", " ／ ".join(money(line[k]) for k in ("gross", "fee", "net"))],
-                        ["清算附件及 SHA-256", line["statement_asset_id"] + line["statement_sha256"]]],
+    return dict(view, records=3, heading=["收款對帳差異", "結算未配對 · 待處理"],
+                headers=[*view["headers"], "項目", "契約應收", "金流交易", "銀行結算"],
+                buttons=[*view["buttons"][:2], ["查原交易", False], lookup],
+                title=[f"差額 {difference}（系統計算） · 負責 財務作業員",
+                       f'差異 {item["id"]} · 第 {item["version"]} 版 · 覆核人 尚未覆核',
+                       "會計科目與成本中心：無核定對照表，待設定。", "須由匯入人以外的財務覆核員決定。"],
+                fields=[["識別", "尚未連到應收", "查無原付款",
+                         f'{line["provider"]} · {line["batch_ref"]}金流編號 {line["provider_transaction_ref"]}{line["bank_line_ref"]}'],
+                        ["金額", "—未稅 — ／ 稅 —", f'通知實收 {money(item["actual_amount"])}已退款 —',
+                         f'總額 {money(line["gross"])}費用 {money(line["fee"])} ／ 淨額 {money(line["net"])}'],
+                        ["時點與依據", "—", "尚未確認收款附件 —",
+                         f'{line["settlement_date"]}附件 {line["statement_asset_id"]}SHA-256 {line["statement_sha256"]}']],
                 sha256=[line["statement_sha256"]])
 
 
@@ -1646,7 +1872,9 @@ def reconciliation_original(world, selected):
     row = dict(id=item["id"], tenant_id=TENANT, version=1, created_at=item["created_at"],
                updated_at=item["created_at"], allowed_actions=[], settlement_id=item["settlement_id"],
                payment_id=None, difference_type="unmatched_settlement", expected_amount=twd(0),
-               actual_amount=twd(1200), state="open", owner_id=None, resolved_by=None)
+               actual_amount=twd(1200), state="open", owner_id=FINANCE_OPERATOR, resolved_by=None,
+               difference_amount=twd(1200), business_date=date, owner_role="finance_operator",
+               reason_code=None, case_handoff=None)
     line = dict(import_id=batch["id"], provider="synthetic_payment_provider", batch_ref=batch["ref"],
                 settlement_date=date, statement_asset_id=batch["asset"], statement_sha256=batch["sha256"],
                 provider_transaction_ref="ptx-unknown01", bank_line_ref="bank-line-0002",
@@ -1775,8 +2003,32 @@ def revenue_period(day):
     return start.isoformat(), (start + timedelta(days=31)).replace(day=1).isoformat()
 
 
+def revenue_control_cutoff(previous, context):
+    """An instant inside the control period that only this capture would choose. It enters the run key and manifest."""
+    offset = int(canonical(context)[:16], 16) % (24 * 3600 * 10**6)
+    start = datetime.fromisoformat(previous).replace(tzinfo=timezone.utc)
+    return (start + timedelta(microseconds=offset)).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def revenue_share(world, start, end):
+    """UC-15-B: the served days of this month, cumulative and cut to whole TWD, never the collected prepayment."""
+    service = world["service"]
+    first, last = date.fromisoformat(service["start"]), date.fromisoformat(service["end"])
+    low, high = max(first, date.fromisoformat(start)), min(last, date.fromisoformat(end))
+    billed = Decimal(service["untaxed"])
+    require(service["untaxed"] == "34285.71" and service["collected"] == "36000" and first < last and low < high,
+            "wrong revenue service or billed amount")
+
+    def earned(day):
+        served = (day - first).days
+        return billed if day == last else (billed * served / (last - first).days).to_integral_value(ROUND_DOWN)
+
+    amount = earned(high) - earned(low)
+    return low.isoformat(), high.isoformat(), format(amount, "f"), format(billed - amount, "f")
+
+
 def revenue_originals(world, context, seen):
-    """Recompute both manifests from the synthetic schedules, policy, cutoff and exact wire amounts."""
+    """Recompute both manifests from the synthetic service days, policy, cutoffs and exact wire amounts."""
     counts = dict(runs=2, recognitions=1, journals=1, payments=1, refunds=0, commands=6, outbox=2,
                   payables=0, adjustments=0, payout_batches=0, payout_lines=0,
                   platform_commands=0, platform_outbox=0, platform_audits=0)
@@ -1784,33 +2036,56 @@ def revenue_originals(world, context, seen):
             and world["unchanged"] is True and same(world["writes"], 0), "revenue ledger or payment changed")
     for key in ("schedule", "recognition", "journal"):
         finance_reference(seen, world[key])
-    require(world["lines"] == [["deferred_revenue_liability", "34285.71", "0"],
-                               ["service_revenue", "0", "34285.71"]], "wrong revenue journal lines")
     rows = world["rows"]
     require(isinstance(rows, list) and len(rows) == 2 and rows[0]["id"] < rows[1]["id"]
             and {row["state"] for row in rows} == {"calculated", "posted"}, "missing revenue runs")
     cutoff = datetime.fromisoformat(world["cutoff"])
     start, end = revenue_period(cutoff.date())
     previous, _ = revenue_period(cutoff.date().replace(day=1) - timedelta(days=1))
+    low, high, share, deferred = revenue_share(world, start, end)
+    require(world["lines"] == [["deferred_revenue_liability", share, "0"], ["service_revenue", "0", share]],
+            "wrong revenue journal lines")
+    policy = "service_period_straight_line_v1"
     for row in rows:
         posted = row["state"] == "posted"
-        policy = "service_period_straight_line_v1" if posted else "synthetic-" + canonical(context)
-        total = "34285.71" if posted else "0"
+        total = share if posted else "0"
         key = dict(period_start=start if posted else previous, period_end=end if posted else start,
-                   policy=policy, cutoff_at=world["cutoff"], dry_run=not posted)
-        manifest = canonical(dict(included=[world["schedule"]] if posted else [], excluded=[],
-                                  total=total, run_key=canonical(key)))
+                   policy=policy, dry_run=not posted,
+                   cutoff_at=world["cutoff"] if posted else revenue_control_cutoff(previous, context))
+        entry = f'{world["schedule"]}:{low}:{high}:{Decimal(share).normalize()}'
+        manifest = canonical(dict(entries=[entry] if posted else [], excluded=[],
+                                  total=str(Decimal(total).normalize()), run_key=canonical(key)))
         expected = dict(id=finance_reference(seen, row["id"]), tenant_id=TENANT, version=2 if posted else 1,
                         state=row["state"], created_at=row["created_at"], allowed_actions=[],
                         updated_at=row["updated_at"] if posted else row["created_at"],
                         period_start=key["period_start"], period_end=key["period_end"],
                         recognition_policy_version=policy, entry_count=int(posted), exception_count=0,
                         recognized_untaxed_total=dict(amount=total, currency="TWD"),
-                        deferred_remaining=dict(amount="1714.29" if posted else "0", currency="TWD"),
-                        calculation_manifest_sha256=manifest, journal_ids=[world["journal"]] if posted else [])
+                        deferred_remaining=dict(amount=deferred if posted else "0", currency="TWD"),
+                        calculation_manifest_sha256=manifest, journal_ids=[world["journal"]] if posted else [],
+                        dry_run=not posted, policy_status="TBD", prepared_by=FINANCE_OPERATOR,
+                        approved_by=FINANCE_CHECKER if posted else None, posted_at=row["updated_at"] if posted else None,
+                        accounting_date=(date.fromisoformat(end) - timedelta(days=1)).isoformat() if posted else None,
+                        adjusts_close_id=None)
         require(same(row, expected) and cutoff <= datetime.fromisoformat(row["created_at"])
                 <= datetime.fromisoformat(row["updated_at"]), "wrong revenue original or manifest")
     return {r["state"]: r for r in rows}
+
+
+def revenue_detail(world, row):
+    """A detail adds the service days and billed source behind each entry to its list row."""
+    entries = []
+    if row["state"] == "posted":
+        service = world["service"]
+        low, high, share, deferred = revenue_share(world, row["period_start"], row["period_end"])
+        entries.append(dict(
+            schedule_id=world["schedule"], contract_id=service["contract"], contract_service_id=service["contract_service"],
+            invoice_id=service["invoice"], service_period_start=service["start"], service_period_end=service["end"],
+            service_ended_on=None, recognized_from=low, recognized_to=high,
+            **{name: dict(amount=amount, currency="TWD") for name, amount in dict(
+                billed_untaxed=service["untaxed"], amount=share, collected=service["collected"],
+                prepayment_remaining=deferred).items()}))
+    return dict(row, entries=entries, exceptions=[], superseded=False)
 
 
 def revenue_view(rows, row, problems, lookup):
@@ -1827,7 +2102,7 @@ def revenue_view(rows, row, problems, lookup):
                 economics=["三條服務鏈的收入與成本"], deniedText=None)
     if problems:
         view.update(economics=[], deniedText=(
-            "收款與對帳退款案件收入認列月結與匯出獎金調整經營分析與單位服務經濟"
+            "收款與對帳退款案件收入認列月結與匯出支出與應付獎金調整經營分析與單位服務經濟"
             "資料模式已接通的模組資料合成對帳情境分析起始日分析結束日（不含）基準起日基準迄日（不含）套用"
             "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。查資料缺口目前身分無權查看此資料。重試"
             "期間收入認列認列批次 ID查詢重新整理" + "".join(alerts)))
@@ -1942,7 +2217,7 @@ def revenue_observations(world, context, checks):
                         id=audit_id, at=audit["at"], actor=FINANCE_OPERATOR, tenant=TENANT, action=action,
                         result="success", subject=row["id"] if row else audit_id)), "wrong revenue read audit")
                     if row:
-                        body, etag = row, f'"{row["version"]}"'
+                        body, etag = revenue_detail(world, row), f'"{row["version"]}"'
                     else:
                         stamp = http["body"]["as_of"]
                         require(start <= datetime.fromisoformat(stamp) <= at, "stale revenue list")

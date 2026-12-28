@@ -68,6 +68,12 @@ def test_every_new_response_follows_the_published_contract(evaluated, schema):
     services = client.get(f"/api/v1/customers/{customer['customer_id']}/available-services", headers=auth("sales"))
     assert validated(services, schema, "CustomerAvailableServices")["state"] == "none"
 
+    staff_notices = client.get(path + "/overdue-notices", headers=auth(REVIEWER))
+    assert validated(staff_notices, schema, "PortfolioMatchingOverdueNotices") == {
+        "customer_id": customer["customer_id"], "notices": []}
+    member_notices = client.get("/api/v1/member/portfolio-matching/overdue-notices", headers=auth("member-a"))
+    assert validated(member_notices, schema, "MemberPortfolioMatchingOverdueNotices") == {"notices": []}
+
     # An unknown impact follows its own closed schema and carries no list.
     world.service("M03", "matching").contract_links = None
     unknown = validated(client.get(path + "/contract-impact", headers=auth(REVIEWER), params=versions),
@@ -110,17 +116,18 @@ def test_another_tenant_and_a_withdrawn_approval_read_and_write_nothing(evaluate
             client.get(path + "/clarification", headers=auth(REVIEWER, prefix)),
             judge(client, path, second, body, prefix=prefix, key="confirm-once"),
             client.get(services, headers=auth("sales", prefix)),
+            client.get(path + "/overdue-notices", headers=auth(REVIEWER, prefix)),
             client.get(WORK, headers=auth("cms-operator", prefix)),
         ]
 
     approval = authority.rows[MODEL_SIGNAL_SUBSCRIPTION]
     authority.rows[MODEL_SIGNAL_SUBSCRIPTION] = replace(approval, tenant_id=OTHER_TENANT)
     *refused, work = attempts("qa-other-tenant ")
-    assert [row.status_code for row in refused] == [404] * 3
+    assert [row.status_code for row in refused] == [404] * 4
     assert work.status_code == 200 and work.json() == {"tenant_id": str(OTHER_TENANT), "items": []}
-    assert [row.json()["code"] for row in attempts()] == ["COMPANY_CAPABILITY_NOT_APPROVED"] * 4
+    assert [row.json()["code"] for row in attempts()] == ["COMPANY_CAPABILITY_NOT_APPROVED"] * 5
     authority.rows[MODEL_SIGNAL_SUBSCRIPTION] = approval
-    assert [row.status_code for row in attempts("qa-disabled ")] == [403] * 4
+    assert [row.status_code for row in attempts("qa-disabled ")] == [403] * 5
     assert world.modules["M03"].repository.snapshot().matching_workspaces == before
     replay = judge(client, path, second, body, key="confirm-once")
     assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == first_try.json()

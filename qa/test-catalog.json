@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 233,
+  "module_case_count": 245,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6420,6 +6420,29 @@
       ]
     },
     {
+      "id": "UAT-M03-018",
+      "requirement_id": "UX5-MATCH",
+      "module": "M03",
+      "title": "資料逾期重評通知與仍有效服務範圍",
+      "given": "客戶已有生效契約且投資屬性資料超過有效期",
+      "when": "背景重評偵測逾期並排入通知，再執行發送、未知恢復與重讀",
+      "expected": "暫停新匹配推薦但保留仍有效服務清單；政策與範本標 TBD；同期限不重送；未知結果先查收據不盲目重送；越權與跨租戶遭拒",
+      "operation_ids": [
+        "list_portfolio_matching_overdue_notices",
+        "list_member_portfolio_matching_overdue_notices"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 TestClient、OpenAPI 回應驗證與負向權限查核",
+        "未知結果恢復與跨期限重發回歸測試"
+      ]
+    },
+    {
       "id": "UAT-UX4-FINANCE-01",
       "requirement_id": "REQ-UX4-FINANCE-01",
       "module": "M14",
@@ -6809,6 +6832,149 @@
       ]
     },
     {
+      "id": "UAT-M13-016",
+      "requirement_id": "REQ-M13-016",
+      "module": "M13",
+      "title": "到期契約義務安排、改期與客戶回覆不改原到期日",
+      "given": "M02 年度回顧義務到期且已指派合資格顧問",
+      "when": "客服查日程、約定可用時段、改期或記錄未回覆",
+      "expected": "同一義務只有一件工作；原到期日不變；容量不足、資格失效或來源不完整時明確顯示且不報零工作；未回覆不算已服務",
+      "operation_ids": [
+        "list_service_schedule",
+        "get_annual_review",
+        "update_annual_review"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-017",
+      "requirement_id": "REQ-M13-017",
+      "module": "M13",
+      "title": "同一問題保留一件原案並記錄查明事實與下一步",
+      "given": "同一客戶跨通路回報同一問題",
+      "when": "客服儲存處理、確認後關聯原案，主管指出缺漏退回",
+      "expected": "系統只提示可能同案；併入後保留各自原話與收件時間；儲存不結案；退回未補正前不得結案",
+      "operation_ids": [
+        "save_case_progress",
+        "return_service_case",
+        "link_original_case"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-018",
+      "requirement_id": "REQ-M13-018",
+      "module": "M13",
+      "title": "新個別建議須待正式研究發布才可回覆與結案",
+      "given": "指派顧問判斷客戶需要新的個別建議",
+      "when": "顧問送研究確認，再以發布版本說明",
+      "expected": "發布前擋下結案與舊研究說明；答覆版本須晚於提問；原收到版本仍可查",
+      "operation_ids": [
+        "request_case_research"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-019",
+      "requirement_id": "REQ-M13-019",
+      "module": "M13",
+      "title": "實際工時校正保留原值且成本分預算、暫估與實際",
+      "given": "案件已有履約或行政客服工時",
+      "when": "原執行人附理由校正，主管查成本",
+      "expected": "原值與理由保留且不重複計入；費用未結只顯示暫估；沒有成本權限者不得讀取",
+      "operation_ids": [
+        "correct_fulfillment_time",
+        "get_service_costs"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-020",
+      "requirement_id": "REQ-M13-020",
+      "module": "M13",
+      "title": "會員活動出席、缺席與後續聯絡意願分開記錄",
+      "given": "核定研究與已簽約會員名單",
+      "when": "客服建立活動、登錄簽到與意願、停止不適當安排",
+      "expected": "邀請名單不當作出席；無同意不建立後續聯絡；修正保留歷次紀錄；已有人出席不得取消",
+      "operation_ids": [
+        "create_service_activity",
+        "list_service_activities",
+        "record_activity_attendance",
+        "cancel_service_activity"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
       "id": "UAT-UX5-AUDIT-01",
       "requirement_id": "UC-20-A",
       "task_id": "UX5-AUDIT",
@@ -6911,6 +7077,180 @@
         "qa/test_ux_v5_audit.py 與 apps/admin/tests/audit-ux5.test.mjs 實測結果",
         "同版 hosted CI、PG16 與合併後實際畫面驗收"
       ]
+    },
+    {
+      "id": "UAT-UX5-LEDGER-01",
+      "requirement_id": "UC-15-A",
+      "module": "M14",
+      "title": "收款差異的責任、異人覆核與第三人付款",
+      "given": "已建立契約應收，金流與銀行檔有短溢收、重複檔及第三人付款",
+      "when": "匯入、重送同檔、轉介第三人付款並由覆核人處置差異",
+      "expected": "同檔只有一次匯入；匯入人不能自行核定；已結案差異不可改寫；第三人付款核實前不入帳",
+      "operation_ids": [
+        "import_settlement",
+        "receive_payment_webhook",
+        "resolve_reconciliation_item",
+        "get_reconciliation_source"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-02",
+      "requirement_id": "UC-15-B",
+      "module": "M14",
+      "title": "依履約期間認列與終止調整",
+      "given": "全年預收、期中終止及缺生效依據的契約",
+      "when": "試算、補件重算、異人核准並比對預收",
+      "expected": "各期金額加總等於原未稅額；終止後不認列；未核定政策不能送核；批次與付款軌跡的預收一致",
+      "operation_ids": [
+        "run_revenue_recognition",
+        "approve_revenue_run",
+        "get_revenue_run",
+        "get_payment_trace"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-03",
+      "requirement_id": "UC-15-F",
+      "module": "M14",
+      "title": "關帳版本、匯出回執與原期更正",
+      "given": "本期分錄已過帳，另有未結算收款與遲到的更正證據",
+      "when": "覆核控制總額、匯出、外部拒收後重送，關帳後更正原期",
+      "expected": "製單人不能核准關帳；鎖定期間拒絕補過帳；拒收後新批次引用原批次；更正新增版本且原版本不變",
+      "operation_ids": [
+        "get_period_close",
+        "approve_period_close",
+        "create_accounting_export",
+        "acknowledge_accounting_export",
+        "request_period_correction",
+        "approve_period_correction",
+        "list_period_corrections"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-PAYABLE",
+      "requirement_id": "UC-15-C",
+      "task_id": "UX5-LEDGER",
+      "module": "M14",
+      "title": "應付核對與異人核准合成演練",
+      "given": "同租戶原憑證、驗收與試算政策，兩位不同的有效人員",
+      "when": "建立、核對、送核、異人核准及讀回，另驗自核、撤權、跨戶、改版與重播",
+      "expected": "逐版保存狀態、收據、稽核及事件。拒絕不當寫入，缺契約回滾，不啟動付款。",
+      "operation_ids": [
+        "create_payable",
+        "verify_payable",
+        "submit_payable",
+        "approve_payable",
+        "get_payable"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "四版請款與同交易證據",
+        "合成隔離、版本、權限與冪等負例"
+      ]
+    },
+    {
+      "id": "UAT-UX5-LEDGER-04",
+      "requirement_id": "UC-15-C",
+      "module": "M14",
+      "title": "付款批次異人放行與原指令查詢",
+      "given": "已核准應付、已核實帳戶與合成付款端",
+      "when": "建立批次、異人放行、逾時後查原筆、確認未執行後重送",
+      "expected": "同一應付只有一筆有效指令；結果未知時不能再次付款；重送沿用原指令；銀行入帳後才標示已付款",
+      "operation_ids": [
+        "list_payables",
+        "list_payable_vouchers",
+        "list_payment_batches",
+        "get_payment_batch",
+        "create_payment_batch",
+        "decide_payment_batch",
+        "query_payment_batch",
+        "resend_supplier_payment"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-05",
+      "requirement_id": "UC-15-E",
+      "module": "M14",
+      "title": "成本單次歸集、預算三層與資產保證金異動",
+      "given": "已核准支出與核定預算",
+      "when": "分攤、補使用量重算、調整預算、處分資產及退回保證金",
+      "expected": "分攤加總等於來源成本；同筆支出只有一種成本紀錄；核准與外部證明齊備前異動不生效；歷次版本保留",
+      "operation_ids": [
+        "list_cost_allocations",
+        "create_cost_allocation",
+        "revise_cost_allocation",
+        "decide_cost_allocation",
+        "list_finance_budgets",
+        "create_finance_budget",
+        "revise_finance_budget",
+        "change_finance_budget",
+        "decide_finance_budget",
+        "list_finance_assets",
+        "create_finance_asset",
+        "revise_finance_asset",
+        "change_finance_asset",
+        "decide_finance_asset",
+        "list_finance_deposits",
+        "create_finance_deposit",
+        "revise_finance_deposit",
+        "change_finance_deposit",
+        "decide_finance_deposit"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
     }
   ]
 }

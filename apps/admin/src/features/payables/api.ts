@@ -1,4 +1,4 @@
-// DEV-3 proposal. The host supplies the authenticated transport. There is no create or payment client.
+// The host supplies the authenticated transport. Claims and payments are created in features/finance/Expenditure.
 interface Money { amount: string; currency: string }
 interface Voucher {
   tenant_id: string; voucher_id: string; version: number; supplier_id: string; supplier_version: number;
@@ -22,9 +22,15 @@ export interface Review {
   policy: Policy | null;
   submitted_by: string | null;
 }
-export interface Payable extends Review {
+const paymentStatuses = ["not_initiated", "in_batch", "unknown", "not_executed", "failed", "paid"] as const;
+const costStatuses = ["pending", "basis_recorded", "assigned"] as const;
+export interface FollowUp {
+  payment_status: typeof paymentStatuses[number]; payment_batch_id: string | null;
+  cost_status: typeof costStatuses[number]; similar_payable_ids: string[];
+}
+export interface Payable extends Review, FollowUp {
   payable_id: string; purpose: string; created_by: string; approved_by: string | null;
-  previous_reviews: Review[]; simulation_only: true; payment_status: "not_initiated";
+  previous_reviews: Review[]; simulation_only: true;
   etag: string;
 }
 export type Decision =
@@ -84,7 +90,11 @@ async function request(fetcher: typeof fetch, tenant: string, id: string, init: 
   const etag = response.headers.get("etag");
   const row: Payable = body;
   if (response.status !== 200 || row?.payable_id !== id || !etag || etag !== `"${row.version}"`
-    || row.simulation_only !== true || row.payment_status !== "not_initiated"
+    || row.simulation_only !== true
+    || !paymentStatuses.includes(row.payment_status) || !costStatuses.includes(row.cost_status)
+    || (row.payment_status === "not_initiated") !== (row.payment_batch_id === null)
+    || (row.status !== "approved" && row.payment_status !== "not_initiated")
+    || !Array.isArray(row.similar_payable_ids) || !row.similar_payable_ids.every(other => validId(other) && other !== id)
     || !validId(row.created_by) || typeof row.purpose !== "string" || !row.purpose.trim()
     || !consistent(row, row, tenant) || !Array.isArray(row.previous_reviews)
     || !row.previous_reviews.every(r => consistent(r, row, tenant) && r.version < row.version && r.status !== "approved")

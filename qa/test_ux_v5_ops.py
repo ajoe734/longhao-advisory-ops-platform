@@ -524,3 +524,38 @@ def test_a_non_synthetic_runtime_keeps_every_workbench_closed():
             assert response.status_code in (403, 503) and "items" not in response.json(), kind
             response = client.get(f"{BASE}{kind}/{uuid4()}", headers=headers)
             assert (response.status_code, response.json()["code"]) == (403, denial)
+
+
+def test_expired_contract_gets_one_separate_review_without_replaying_the_reply(desk, monkeypatch):
+    from datetime import timedelta
+    from modules.recovery import synthetic
+
+    case, parent = privacy(desk, "delete")
+    source = desk.runtime._recovery_services.privacy.originals
+    deadline = synthetic.utc_now() - timedelta(minutes=1)
+    source.contract_until = deadline
+    monkeypatch.setattr(synthetic, "utc_now", lambda: deadline - timedelta(seconds=1))
+    case.act(OWNER, "receive")
+    approve(case)
+    case.act(OWNER, "process")
+    settle(case)
+    original = answer(case)
+
+    def followups():
+        return [r for r in rows(desk, "privacy-requests", OWNER, "list_privacy_requests")
+                if r["kind"] == "delete" and r["request_id"] != parent["request_id"]]
+
+    assert not followups()
+    monkeypatch.setattr(synthetic, "utc_now", lambda: deadline)
+    row, = followups()
+    review = Item(desk, "privacy-requests", row["request_id"], "privacy_request", OWNER)
+    review.act(OWNER, "receive")
+    approve(review)
+    preview = review.act(OWNER, "process")
+    operation, = preview["operations"]
+    contract = next(i for i in original["decisions"] if i["category"] == "contract")
+    assert (operation["version_id"], operation["kind"]) == (contract["version_id"], "deletion_preview")
+    assert settle(review) == 1
+    answer(review)
+    assert case.view() == original
+    assert [r["request_id"] for r in followups()] == [row["request_id"]]

@@ -1,0 +1,887 @@
+// Hosted UC-03 / S03.1 / S03.2 real-browser collector for Windows Chrome and Edge.
+// Every staff action goes through the product UI. Only upstream synthetic fixtures
+// (assessment, catalog, website correction, clock, timeout, reviewer revocation) use /__harness/*.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { release } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+
+const VIEWPORT = { width: 1440, height: 900 };
+const BRANDS = { chrome: "Google Chrome", msedge: "Microsoft Edge" };
+const REVIEWER = "suitability-reviewer";
+const SALES = "sales";
+const PHASE_ORDER = [
+  "phase_1_eligible",
+  "phase_2_missing_data",
+  "phase_3_no_match",
+  "phase_4_source_failure",
+  "phase_5_impact",
+  "phase_6_upgrade_denied",
+  "phase_7_overdue",
+  "phase_8_recovery_unknown",
+];
+
+const sha256 = data => createHash("sha256").update(data).digest("hex");
+const button = (root, name) => root.getByRole("button", { name, exact: true });
+const exactText = (root, text) => root.getByText(text, { exact: true });
+
+export function checkTarget(target, expected, width = VIEWPORT.width, height = VIEWPORT.height, { drawerOpen = false } = {}) {
+  assert.deepEqual(target.viewport, [width, height], "unexpected viewport");
+  assert.equal(target.horizontal_overflow, false, `horizontal overflow while checking ${expected}`);
+  assert.ok(String(target.actual ?? "").includes(expected), `missing text '${expected}' in '${target.actual}'`);
+  assert.equal(target.visible, true, `target obscured: ${expected}`);
+  const { x, y, width: w, height: h } = target.box ?? {};
+  assert.ok(
+    Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)
+      && x >= -1 && y >= -1 && w > 0 && h > 0 && x + w <= width + 1 && y + h <= height + 1,
+    `target outside ${width}x${height} viewport: ${JSON.stringify(target.box)}`,
+  );
+  if (drawerOpen) {
+    assert.equal(target.drawer_open, true, `drawer expected open for ${expected}`);
+    assert.equal(target.root_inert, true, `root must be inert while drawer is open for ${expected}`);
+  }
+}
+
+export function inspectTarget(el) {
+  const { x, y, width, height } = el.getBoundingClientRect();
+  const insideInert = Boolean(el.closest?.("[inert]"));
+  const visible = el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    && width > 0 && height > 0
+    && [0.05, 0.5, 0.95].every(dx => [0.1, 0.5, 0.9].every(dy => {
+      const hit = document.elementFromPoint(x + dx * width, y + dy * height);
+      return hit !== null && (el.contains(hit) || (insideInert && hit.contains(el)));
+    }));
+  const root = document.getElementById("root");
+  const drawer = document.querySelector("dialog.matching-clarification[open]");
+  const actual = el.tagName === "SELECT" ? el.selectedOptions[0]?.text ?? "" : (el.innerText ?? el.textContent ?? "");
+  return {
+    actual,
+    box: { x, y, width, height },
+    visible,
+    viewport: [innerWidth, innerHeight],
+    horizontal_overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+    lang: document.documentElement.lang,
+    drawer_open: Boolean(drawer),
+    root_inert: Boolean(root?.hasAttribute("inert")),
+  };
+}
+
+export function recordWrites(page, writes, requests = null) {
+  const pending = new Map();
+  const inFlight = new Set();
+  const waiters = new Set();
+  const notify = () => {
+    if (inFlight.size === 0) {
+      for (const fn of waiters) fn();
+      waiters.clear();
+    }
+  };
+  page.on("request", req => {
+    const url = req.url();
+    if (!url.includes("/api/v1/")) return;
+    const headers = req.headers();
+    const method = req.method();
+    const row = {
+      method,
+      url,
+      ...(method === "GET" ? {} : {
+        body: req.postData() ?? "",
+        match: headers["if-match"] ?? null,
+        key: headers["idempotency-key"] ?? null,
+      }),
+    };
+    pending.set(req, row);
+    inFlight.add(req);
+    if (requests) requests.push(row);
+    if (method !== "GET") writes.push(row);
+  });
+  page.on("response", res => {
+    const req = res.request();
+    const row = pending.get(req);
+    if (!row) return;
+    row.status = res.status();
+    row.replayed = res.headers()["idempotency-replayed"] ?? null;
+    row.etag = res.headers().etag ?? null;
+    row.correlation_id = res.headers()["x-correlation-id"] ?? null;
+    inFlight.delete(req);
+    notify();
+  });
+  page.on("requestfailed", req => {
+    const row = pending.get(req);
+    if (row) {
+      row.failure = req.failure()?.errorText ?? "failed";
+      inFlight.delete(req);
+      notify();
+    }
+  });
+  return {
+    waitSettled(timeoutMs = 5000) {
+      if (inFlight.size === 0) return Promise.resolve();
+      return new Promise(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          waiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, timeoutMs);
+        waiters.add(done);
+      });
+    },
+  };
+}
+
+export function verifyReplayContract(replayCheck, writes = null) {
+  assert.ok(replayCheck && typeof replayCheck === "object", "missing replayCheck");
+  assert.equal(replayCheck.auth_revoked_post_count, 0, "must not POST while reviewer permission is revoked");
+  const { lost, replay } = replayCheck;
+  assert.ok(lost && replay, "missing lost or replay write");
+  assert.ok(lost.failure, "lost write must record network failure");
+  assert.equal(lost.upstream_status, 200, "lost write must have committed upstream with 200");
+  assert.equal(lost.upstream_replayed, "false", "lost write must be fresh upstream commit (Idempotency-Replayed: false)");
+  assert.equal(replay.status, 200, "replay must return 200");
+  assert.equal(replay.replayed, "true", "replay must include Idempotency-Replayed: true");
+  for (const field of ["url", "match", "key", "body"]) {
+    assert.ok(lost[field], `lost.${field} required`);
+    assert.equal(replay[field], lost[field], `replay.${field} must match lost.${field}`);
+  }
+  if (writes !== null) {
+    assert.equal(writes.length, 2, `replay phase must have exactly 2 POST writes, got ${writes.length}`);
+    const [wLost, wReplay] = writes;
+    assert.equal(wLost.status, undefined, "writes[0] lost request must not have HTTP status");
+    for (const field of ["url", "match", "key", "body", "failure"]) {
+      assert.equal(wLost[field], lost[field], `writes[0].${field} must match lost.${field}`);
+    }
+    for (const field of ["url", "match", "key", "body", "status", "replayed"]) {
+      assert.equal(wReplay[field], replay[field], `writes[1].${field} must match replay.${field}`);
+    }
+  }
+}
+
+async function harnessCall(origin, token, action, payload) {
+  const res = await fetch(`${origin}/__harness/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Harness-Token": token },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(120000),
+  });
+  const text = await res.text();
+  assert.equal(res.status, 200, `harness ${action} failed (${res.status}): ${text}`);
+  return JSON.parse(text);
+}
+
+export async function waitReady(origin, binding, fetchImpl = fetch, { maxAttempts = 20, intervalMs = 250 } = {}) {
+  assert.match(origin, /^http:\/\/127\.0\.0\.1:[1-9]\d{3,4}$/);
+  let lastStatus = "unreachable";
+  for (let i = 0; i < maxAttempts; i++) {
+    const res = await fetchImpl(`${origin}/health/ready`, { signal: AbortSignal.timeout(5000) }).catch(err => {
+      lastStatus = String(err?.message ?? err);
+      return null;
+    });
+    if (res) {
+      lastStatus = `HTTP ${res.status}`;
+      if (res.status === 200) {
+        const body = await res.json();
+        assert.equal(body.status, "ready");
+        assert.equal(body.environment, "test");
+        assert.equal(body.provider_mode, "synthetic");
+        assert.equal(body.loaded_modules, 14);
+        const idsRes = await fetchImpl(`${origin}/internal/platform/dev-identities`, { signal: AbortSignal.timeout(5000) });
+        assert.equal(idsRes.status, 200, `dev-identities returned ${idsRes.status}`);
+        const ids = await idsRes.json();
+        assert.equal(ids.tenant_id, binding.tenant_id);
+        return;
+      }
+    }
+    if (i + 1 < maxAttempts) await delay(intervalMs);
+  }
+  throw new Error(`fixture did not become ready (${lastStatus})`);
+}
+
+async function waitPaint(page) {
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+}
+
+async function capture(page, output, phase, rowId, locator, expected, { drawerOpen = false } = {}) {
+  phase.stage = `${rowId}:capture:${expected.slice(0, 24)}`;
+  await locator.waitFor({ state: "visible" });
+  await locator.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await waitPaint(page);
+  const target = await locator.evaluate(inspectTarget);
+  checkTarget(target, expected, VIEWPORT.width, VIEWPORT.height, { drawerOpen });
+  const file = `${phase.id}-${rowId}-${phase.shots.length}.png`;
+  const bytes = await page.screenshot({ path: join(output, file), animations: "disabled", timeout: 15000 });
+  const after = await locator.evaluate(inspectTarget);
+  assert.deepEqual(after, target, `target moved during screenshot for ${rowId}: ${expected}`);
+  phase.shots.push({ row_id: rowId, file, sha256: sha256(bytes), expected, ...target });
+}
+
+async function openAndQuery(page, origin, subject, actor = REVIEWER) {
+  const entry = `${origin}/admin/?as=${actor}#/suitability/assessments/${subject.id}`;
+  if (page.url() === entry) {
+    await page.reload({ waitUntil: "domcontentloaded" });
+  } else {
+    await page.goto(entry, { waitUntil: "domcontentloaded" });
+  }
+  const panel = page.getByRole("region", { name: "投資屬性與模型組合匹配" });
+  await panel.getByLabel("客戶 ID").waitFor({ state: "visible" });
+  await panel.getByLabel("客戶 ID").fill(subject.customer_id);
+  const staffPath = `${origin}/api/v1/customers/${subject.customer_id}/portfolio-matching`;
+  const [res] = await Promise.all([
+    page.waitForResponse(r => r.url() === staffPath && r.request().method() === "GET"),
+    button(panel, "查詢").click(),
+  ]);
+  assert.equal(res.status(), 200, `staff GET expected 200, got ${res.status()}`);
+  const body = await res.json();
+  await panel.getByRole("heading", { level: 4 }).first().waitFor({ state: "visible" });
+  return { panel, body, staffPath };
+}
+
+async function refreshMatching(page, panel, staffUrl) {
+  const [res] = await Promise.all([
+    page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
+    button(panel, "重新整理").click(),
+  ]);
+  assert.equal(res.status(), 200, `refresh GET expected 200, got ${res.status()}`);
+  return res.json();
+}
+
+async function clickAndWaitPost(page, trigger, urlSuffix, expectedStatus = 200) {
+  const [res] = await Promise.all([
+    page.waitForResponse(r => r.url().endsWith(urlSuffix) && r.request().method() === "POST"),
+    trigger(),
+  ]);
+  assert.equal(res.status(), expectedStatus, `POST ${urlSuffix} expected ${expectedStatus}, got ${res.status()}`);
+  const body = await res.json().catch(() => ({}));
+  return { res, body };
+}
+
+async function openDrawer(page, panel) {
+  const reviewBtn = panel.locator("button").filter({ hasText: /^檢視(需釐清事項|評估依據)$/ }).first();
+  await reviewBtn.waitFor({ state: "visible" });
+  await reviewBtn.click();
+  const dialog = page.getByRole("dialog", { name: "適合度釐清與重大變動處理" });
+  await dialog.waitFor({ state: "visible" });
+  await waitPaint(page);
+  return dialog;
+}
+
+async function closeDrawer(dialog) {
+  await button(dialog, "關閉").click();
+  await dialog.waitFor({ state: "detached" });
+}
+
+async function submitJudgement(page, dialog, action, reason) {
+  const select = dialog.getByLabel("判斷結論");
+  await select.waitFor({ state: "visible" });
+  await select.selectOption(action);
+  await dialog.getByLabel("理由與依據").fill(reason);
+  const submit = dialog.locator('form button[type="submit"]');
+  await submit.waitFor({ state: "visible" });
+  return clickAndWaitPost(page, () => submit.click(), "/clarification", 200);
+}
+
+async function runPhase(page, origin, token, output, phase, scope, reset) {
+  const { subject } = reset;
+  phase.subject = subject;
+  const staffUrl = `${origin}/api/v1/customers/${subject.customer_id}/portfolio-matching`;
+
+  if (phase.id === "phase_1_eligible") {
+    phase.stage = "S03.1-eligible:open";
+    const { panel } = await openAndQuery(page, origin, subject);
+    phase.stage = "S03.1-eligible:evaluate";
+    const evalRes = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
+    assert.equal(evalRes.body.state, "eligible");
+    const heading = panel.getByRole("heading", { name: "符合資格", exact: true });
+    await heading.waitFor({ state: "visible" });
+    await capture(page, output, phase, "S03.1-eligible", heading, "符合資格");
+    const table = panel.getByRole("table", { name: "模型組合比較", exact: true });
+    await capture(page, output, phase, "S03.1-eligible", table.locator("caption"), "模型組合比較");
+    if (scope === "pilot") return;
+
+    phase.stage = "UC-03-A-N01:filter";
+    await button(panel, "查看可申辦服務").click();
+    const filterNote = exactText(panel, "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
+    await capture(page, output, phase, "UC-03-A-N01", filterNote, "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
+
+    phase.stage = "UC-03-A-N01:drawer";
+    const dialog = await openDrawer(page, panel);
+    const eligibleCell = dialog.getByRole("table", { name: "逐項評估依據" }).locator("tbody td", { hasText: "符合資格 · 符合該次評估規則" }).first();
+    await capture(page, output, phase, "UC-03-A-N01", eligibleCell, "符合資格 · 符合該次評估規則", { drawerOpen: true });
+    await closeDrawer(dialog);
+
+    // Member selects model-a so we later verify old choice is invalidated on pause.
+    phase.stage = "UC-03-A-N01:member_select";
+    await harnessCall(origin, token, "transition", { action: "member_select", portfolio_refs: ["model-a"] });
+
+    phase.stage = "UC-03-A-N01:sales_view";
+    await page.goto(`${origin}/admin/?as=${SALES}#/customers/${subject.customer_id}`, { waitUntil: "domcontentloaded" });
+    const servicesRegion = page.getByRole("region", { name: "可申辦服務" });
+    await servicesRegion.waitFor({ state: "visible" });
+    await button(servicesRegion, "查詢可申辦服務").click();
+    const availStatus = servicesRegion.getByRole("status").filter({ hasText: "有可申辦的既有組合" });
+    await availStatus.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-A-N01", availStatus, "有可申辦的既有組合");
+    const salesNote = servicesRegion.getByText("最終選擇由會員在網站決定，業務不能解除限制。", { exact: false });
+    await capture(page, output, phase, "UC-03-A-N01", salesNote, "最終選擇由會員在網站決定，業務不能解除限制。");
+    assert.equal(await servicesRegion.locator("text=meets_versioned_rules").count(), 0, "sales view must not leak reasons");
+
+    phase.stage = "AUTH-DENIED:switch_sales";
+    await page.goto(`${origin}/admin/?as=${REVIEWER}#/suitability/assessments/${subject.id}`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("region", { name: "投資屬性與模型組合匹配" }).waitFor({ state: "visible" });
+    const [deniedRes] = await Promise.all([
+      page.waitForResponse(r => r.url().includes(`/api/v1/suitability-assessments/${subject.id}`) && r.status() === 403),
+      page.locator(".identity select").selectOption(SALES),
+    ]);
+    assert.equal(deniedRes.status(), 403);
+    const deniedText = exactText(page, "此評估不存在或不在你的授權範圍。");
+    await deniedText.waitFor({ state: "visible" });
+    await capture(page, output, phase, "AUTH-DENIED", deniedText, "此評估不存在或不在你的授權範圍。");
+    assert.equal(await page.locator("#matching-title").count(), 0, "matching region must disappear on 403");
+
+    phase.stage = "S03.1-stale:pause";
+    await harnessCall(origin, token, "transition", { action: "pause_model_a" });
+    const staleRes = await openAndQuery(page, origin, subject, REVIEWER);
+    assert.equal(staleRes.body.stale, true);
+    const staleHeading = staleRes.panel.getByRole("heading", { name: "結果已過期", exact: true });
+    await capture(page, output, phase, "S03.1-stale", staleHeading, "結果已過期");
+    const staleNote = exactText(staleRes.panel, "此結果不可供新申辦，請先核對目前評估。");
+    await capture(page, output, phase, "S03.1-stale", staleNote, "此結果不可供新申辦，請先核對目前評估。");
+
+    phase.stage = "UC-03-A-E01:re_evaluate";
+    const afterPause = await clickAndWaitPost(page, () => button(staleRes.panel, "重新評估").click(), "/evaluations", 200);
+    assert.equal(afterPause.body.candidates.find(c => c.portfolio_ref === "model-a").state, "excluded");
+    assert.equal(afterPause.body.candidates.find(c => c.portfolio_ref === "model-b").state, "eligible");
+    const pausedDialog = await openDrawer(page, staleRes.panel);
+    const basisRows = pausedDialog.getByRole("table", { name: "逐項評估依據" }).locator("tbody tr");
+    const modelARow = basisRows.filter({ has: exactText(page, "model-a") }).first();
+    const pausedReason = modelARow.locator("td", { hasText: "已排除 · 型錄未開放新訂閱" }).first();
+    await capture(page, output, phase, "UC-03-A-E01", pausedReason, "已排除 · 型錄未開放新訂閱", { drawerOpen: true });
+    const modelBRow = basisRows.filter({ has: exactText(page, "model-b") }).first();
+    const modelBRef = modelBRow.locator("th div", { hasText: /^model-b$/ }).first();
+    await capture(page, output, phase, "UC-03-A-E01", modelBRef, "model-b", { drawerOpen: true });
+    const modelBStatus = modelBRow.locator("td", { hasText: "符合資格 · 符合該次評估規則" }).first();
+    await capture(page, output, phase, "UC-03-A-E01", modelBStatus, "符合資格 · 符合該次評估規則", { drawerOpen: true });
+    await closeDrawer(pausedDialog);
+
+    phase.stage = "UC-03-A-E01:verify_old_handoff_invalidated";
+    const handoffCheck = await harnessCall(origin, token, "transition", {
+      action: "verify_old_handoff_invalidated",
+      check_select_paused: true,
+    });
+    assert.ok(handoffCheck.old_handoff_id, "old_handoff_id required");
+    assert.equal(handoffCheck.member_handoff_id, null, "old member handoff must be cleared after pause");
+    assert.deepEqual(handoffCheck.member_candidates, ["model-b"], "only model-b may remain selectable");
+    assert.equal(handoffCheck.checkout_status, 409, "checkout with old handoff must return 409");
+    assert.equal(handoffCheck.checkout_code, "match_handoff_unavailable");
+    assert.equal(handoffCheck.select_paused_status, 409, "re-selecting paused model-a must return 409");
+    assert.equal(handoffCheck.select_paused_code, "matching_selection_ineligible");
+    return;
+  }
+
+  if (phase.id === "phase_2_missing_data") {
+    phase.stage = "S03.2-clarifiable:open";
+    const { panel } = await openAndQuery(page, origin, subject);
+    const dialog = await openDrawer(page, panel);
+    const clarifiable = dialog.getByRole("status").filter({ hasText: "可釐清" }).first();
+    await clarifiable.waitFor({ state: "visible" });
+    await capture(page, output, phase, "S03.2-clarifiable", clarifiable, "可釐清", { drawerOpen: true });
+    const reqPair = dialog.getByRole("table", { name: "逐項評估依據" }).getByText("投資期限：要求 至少 12 個月／客戶 尚未回答", { exact: false }).first();
+    await capture(page, output, phase, "S03.2-clarifiable", reqPair, "投資期限：要求 至少 12 個月／客戶 尚未回答", { drawerOpen: true });
+    const missingReason = dialog.getByRole("table", { name: "逐項評估依據" }).locator("tbody td", { hasText: "需釐清 · 客戶尚未提供投資期限" }).first();
+    await capture(page, output, phase, "UC-03-A-E02", missingReason, "需釐清 · 客戶尚未提供投資期限", { drawerOpen: true });
+    await closeDrawer(dialog);
+
+    phase.stage = "UC-03-A-E02:request_clarification";
+    await clickAndWaitPost(page, () => button(panel, "請求釐清").click(), "/evaluations", 200);
+    const clarNote = exactText(panel, "已登記釐清。");
+    await capture(page, output, phase, "UC-03-A-E02", clarNote, "已登記釐清。");
+
+    phase.stage = "UC-03-A-E02:provide_and_re_evaluate";
+    await harnessCall(origin, token, "transition", { action: "provide_horizon" });
+    await refreshMatching(page, panel, staffUrl);
+    const afterData = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
+    assert.equal(afterData.body.state, "eligible");
+    const eligHeading = panel.getByRole("heading", { name: "符合資格", exact: true });
+    await capture(page, output, phase, "UC-03-A-E02", eligHeading, "符合資格");
+    return;
+  }
+
+  if (phase.id === "phase_3_no_match") {
+    phase.stage = "S03.1-no_match:open";
+    const { panel } = await openAndQuery(page, origin, subject);
+    const nmHeading = panel.getByRole("heading", { name: "目前無可提供的合適組合", exact: true });
+    await nmHeading.waitFor({ state: "visible" });
+    await capture(page, output, phase, "S03.1-no_match", nmHeading, "目前無可提供的合適組合");
+    const reasonDist = panel.getByText("無匹配原因 投資期限短於模型要求 1 人", { exact: false });
+    await reasonDist.waitFor({ state: "visible" });
+    await capture(page, output, phase, "S03.1-no_match", reasonDist, "無匹配原因 投資期限短於模型要求 1 人");
+
+    phase.stage = "S03.2-rule_conflict:explain";
+    let dialog = await openDrawer(page, panel);
+    await submitJudgement(page, dialog, "explain", "合成說明不可覆蓋硬性限制");
+    await dialog.waitFor({ state: "detached" });
+    dialog = await openDrawer(page, panel);
+    const conflictNote = dialog.getByRole("status").filter({ hasText: "判斷與規則衝突" }).first();
+    await conflictNote.waitFor({ state: "visible" });
+    await capture(page, output, phase, "S03.2-rule_conflict", conflictNote, "判斷與規則衝突", { drawerOpen: true });
+
+    phase.stage = "UC-03-B-E01:propose_rule_review";
+    await submitJudgement(page, dialog, "propose_rule_review", "合成規則檢討需求");
+    const savedRuleReview = panel.getByRole("status").filter({ hasText: "已保存：提出產品或規則檢討。規則結果與契約不變。" }).first();
+    await savedRuleReview.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-B-E01", savedRuleReview, "已保存：提出產品或規則檢討。規則結果與契約不變。");
+
+    phase.stage = "S03.2-waiting_customer:open_correction";
+    await harnessCall(origin, token, "transition", { action: "open_website_correction" });
+    await refreshMatching(page, panel, staffUrl);
+    dialog = await openDrawer(page, panel);
+    const waiting = dialog.getByRole("status").filter({ hasText: "等待客戶" }).first();
+    await waiting.waitFor({ state: "visible" });
+    await capture(page, output, phase, "S03.2-waiting_customer", waiting, "等待客戶", { drawerOpen: true });
+    const corrItem = dialog.getByText("項目 answers_version · 客戶尚未回覆", { exact: false }).first();
+    await capture(page, output, phase, "S03.2-waiting_customer", corrItem, "項目 answers_version · 客戶尚未回覆", { drawerOpen: true });
+    await closeDrawer(dialog);
+
+    phase.stage = "UC-03-B-N01:customer_reply";
+    await harnessCall(origin, token, "transition", { action: "customer_reply_correction" });
+    await refreshMatching(page, panel, staffUrl);
+    dialog = await openDrawer(page, panel);
+    const replied = dialog.getByRole("status").filter({ hasText: "已回覆待重評" }).first();
+    await replied.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-B-N01", replied, "已回覆待重評", { drawerOpen: true });
+    await closeDrawer(dialog);
+
+    phase.stage = "UC-03-B-N01:re_evaluate_confirm_no_match";
+    await harnessCall(origin, token, "transition", { action: "assess_still_short" });
+    await refreshMatching(page, panel, staffUrl);
+    const second = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
+    assert.equal(second.body.state, "no_match");
+    dialog = await openDrawer(page, panel);
+    await submitJudgement(page, dialog, "confirm_no_match", "確認新資料後仍無合適組合");
+    await dialog.waitFor({ state: "detached" });
+    dialog = await openDrawer(page, panel);
+    const confirmed = dialog.getByRole("status").filter({ hasText: "已確認無可提供方案" }).first();
+    await confirmed.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-B-N01", confirmed, "已確認無可提供方案", { drawerOpen: true });
+    await closeDrawer(dialog);
+    return;
+  }
+
+  if (phase.id === "phase_4_source_failure") {
+    phase.stage = "UC-03-B-E02:report_source_failure";
+    const { panel } = await openAndQuery(page, origin, subject);
+    await panel.getByRole("heading", { name: "目前無可提供的合適組合", exact: true }).waitFor({ state: "visible" });
+    const dialog = await openDrawer(page, panel);
+    await submitJudgement(page, dialog, "report_source_failure", "合成空型錄同步失敗");
+    const unavailHeading = panel.getByRole("heading", { name: "暫時無法評估 · 型錄或固定方案來源暫不可用", exact: true });
+    await unavailHeading.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-B-E02", unavailHeading, "暫時無法評估 · 型錄或固定方案來源暫不可用");
+    const zeroDenom = panel.getByText("0／0", { exact: false }).first();
+    await zeroDenom.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-B-E02", zeroDenom, "0／0");
+
+    phase.stage = "S03.1-source_unavailable:timeout";
+    await harnessCall(origin, token, "transition", { action: "set_source_timeout", enabled: true });
+    const [failRes] = await Promise.all([
+      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
+      button(panel, "重新整理").click(),
+    ]);
+    assert.equal(failRes.status(), 503);
+    const failedPanel = panel.locator('[data-state="failed"]');
+    await failedPanel.waitFor({ state: "visible" });
+    await capture(page, output, phase, "S03.1-source_unavailable", failedPanel.getByRole("heading", { name: "暫時無法評估", exact: true }), "暫時無法評估");
+    await capture(page, output, phase, "S03.1-source_unavailable", failedPanel.getByText("此區資料無法取得", { exact: false }), "此區資料無法取得");
+    await capture(page, output, phase, "S03.1-source_unavailable", failedPanel.getByText("舊結果已過期，不可供新申辦", { exact: false }), "舊結果已過期，不可供新申辦");
+
+    phase.stage = "UC-03-B-E02:restore_and_evaluate";
+    await harnessCall(origin, token, "transition", { action: "restore_catalog" });
+    const [reloadRes] = await Promise.all([
+      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
+      button(panel, "重新載入").click(),
+    ]);
+    assert.equal(reloadRes.status(), 200);
+    await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
+    const recoveredRate = panel.getByText("100%（1／1）", { exact: false }).first();
+    await recoveredRate.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-B-E02", recoveredRate, "100%（1／1）");
+    return;
+  }
+
+  if (phase.id === "phase_5_impact") {
+    phase.stage = "S03.2-existing_service_pending:raise_risk";
+    const { panel, body: beforeImpact } = await openAndQuery(page, origin, subject);
+    await harnessCall(origin, token, "transition", { action: "raise_model_b_risk" });
+    const ev2 = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
+    assert.equal(ev2.body.evaluation_version, beforeImpact.evaluation_version + 1);
+    const impactBtn = button(panel, "查詢受影響契約");
+    await impactBtn.waitFor({ state: "visible" });
+    const [impactRes] = await Promise.all([
+      page.waitForResponse(r => r.url().includes("/contract-impact") && r.request().method() === "GET"),
+      impactBtn.click(),
+    ]);
+    assert.equal(impactRes.status(), 200);
+    const pendingLine = panel.getByRole("status").filter({ hasText: "既有服務待決" }).first();
+    await pendingLine.waitFor({ state: "visible" });
+    await capture(page, output, phase, "S03.2-existing_service_pending", pendingLine, "既有服務待決");
+    await capture(page, output, phase, "S03.2-existing_service_pending", pendingLine, "受影響契約 1 件");
+
+    phase.stage = "UC-03-C-N01:propose_handling";
+    const beforeSnap = await harnessCall(origin, token, "transition", { action: "snapshot_contracts", label: "before_proposal" });
+    const form = panel.getByRole("form", { name: "既有服務處理建議" });
+    await form.waitFor({ state: "visible" });
+    const impactData = await impactRes.json();
+    const affectedId = impactData.affected_contracts.items[0].id;
+    await form.getByLabel(/^契約/).selectOption(affectedId);
+    await form.getByLabel(/^建議處理/).selectOption("continue");
+    await form.getByLabel("建議理由").fill("合成續行原服務建議");
+    await clickAndWaitPost(page, () => button(form, "提出處理建議").click(), "/clarification", 200);
+    const savedHandling = panel.getByRole("status").filter({ hasText: "已保存：既有服務處理建議。規則結果與契約不變。" }).first();
+    await savedHandling.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-N01", savedHandling, "已保存：既有服務處理建議。規則結果與契約不變。");
+
+    phase.stage = "UC-03-C-N01:history";
+    const firstHistoryBtn = panel.locator("ul li button", { hasText: "第 1 次" }).first();
+    await firstHistoryBtn.click();
+    const histHeading = panel.getByRole("heading", { name: "歷史評估 · 唯讀", exact: true });
+    await histHeading.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-N01", histHeading, "歷史評估 · 唯讀");
+
+    phase.stage = "UC-03-C-N01:contract_operator_work_item";
+    const [workRes] = await Promise.all([
+      page.waitForResponse(r => r.url().includes("/api/v1/work-items") && r.request().method() === "GET"),
+      page.goto(`${origin}/admin/?as=contract-operator#/work`, { waitUntil: "domcontentloaded" }),
+    ]);
+    assert.equal(workRes.status(), 200, `work-items GET expected 200, got ${workRes.status()}`);
+    const workArticle = page.locator(`article.work-item[id="matching-handling:${affectedId}"]`);
+    await workArticle.waitFor({ state: "visible" });
+    const workTitle = workArticle.getByRole("heading", { level: 3 }).locator("button", { hasText: "契約處理建議・續行原服務" }).first();
+    await capture(page, output, phase, "UC-03-C-N01", workTitle, "契約處理建議・續行原服務");
+    const workReason = workArticle.locator("dd", { hasText: "合成續行原服務建議" }).first();
+    await capture(page, output, phase, "UC-03-C-N01", workReason, "合成續行原服務建議");
+
+    phase.stage = "UC-03-C-N01:verify_unchanged_contracts";
+    const afterSnap = await harnessCall(origin, token, "transition", { action: "snapshot_contracts", label: "after_proposal" });
+    assert.ok(beforeSnap.contracts.length > 0, "expected contracts before proposal");
+    assert.ok(beforeSnap.entitlements.length > 0, "expected entitlements before proposal");
+    assert.deepEqual(afterSnap.contracts, beforeSnap.contracts, "contracts must not change after handling proposal");
+    assert.deepEqual(afterSnap.entitlements, beforeSnap.entitlements, "entitlements must not change after handling proposal");
+    assert.ok(
+      afterSnap.contract_work_items.some(
+        item => item.work_item_id === `matching-handling:${affectedId}`
+          && item.title.includes("續行原服務")
+          && item.reason.includes("合成續行原服務建議"),
+      ),
+      "contract-operator must receive matching-handling work item",
+    );
+    assert.deepEqual(afterSnap.non_contract_operator_handling_items, [], "handling item must not leak to other roles");
+    return;
+  }
+
+  if (phase.id === "phase_6_upgrade_denied") {
+    phase.stage = "UC-03-C-E02:open";
+    const { panel } = await openAndQuery(page, origin, subject);
+    const dialog = await openDrawer(page, panel);
+    const deniedSummary = dialog.getByText("無匹配 · 適合度未通過，停止推薦", { exact: false }).first();
+    await deniedSummary.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-E02", deniedSummary, "無匹配 · 適合度未通過，停止推薦", { drawerOpen: true });
+    const deniedServices = dialog.locator("dt", { hasText: "不合適的服務" }).first();
+    await deniedServices.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-E02", deniedServices, "不合適的服務", { drawerOpen: true });
+    const deniedServiceValue = dialog.locator("dl div").filter({ has: page.locator("dt", { hasText: "不合適的服務" }) }).locator("dd").first();
+    await deniedServiceValue.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-E02", deniedServiceValue, "leveraged_fx", { drawerOpen: true });
+    await closeDrawer(dialog);
+
+    phase.stage = "UC-03-C-E02:contract_impact";
+    const impactBtn = button(panel, "查詢受影響契約");
+    await impactBtn.waitFor({ state: "visible" });
+    const [impactRes] = await Promise.all([
+      page.waitForResponse(r => r.url().includes("/contract-impact") && r.request().method() === "GET"),
+      impactBtn.click(),
+    ]);
+    assert.equal(impactRes.status(), 200, `contract-impact GET expected 200, got ${impactRes.status()}`);
+    const impactData = await impactRes.json();
+    assert.equal(impactData.status, "known");
+    assert.equal(impactData.other_contracts.count, 1);
+    assert.equal(impactData.other_contracts.items[0].status, "effective");
+    assert.ok(impactData.other_contracts.items[0].service_codes.includes("RESEARCH_ACCESS"));
+    assert.equal(impactData.upgrade_requests.count, 1);
+    assert.equal(impactData.upgrade_requests.items[0].portfolios[0].follow_up, "upgrade_not_supported");
+
+    const upgradeFollowUp = panel.getByRole("table", { name: /^升級申辦/ }).locator("tbody td", { hasText: "升級申辦不符合，原契約另行判斷" }).first();
+    await upgradeFollowUp.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-E02", upgradeFollowUp, "升級申辦不符合，原契約另行判斷");
+    const otherContractNote = panel.getByText("未使用模型的契約 1 件，依原契約條件另行判斷。", { exact: true }).first();
+    await otherContractNote.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-E02", otherContractNote, "未使用模型的契約 1 件，依原契約條件另行判斷。");
+    const otherContractItem = panel.locator("li", { hasText: "生效中 · RESEARCH_ACCESS" }).first();
+    await otherContractItem.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-E02", otherContractItem, "生效中 · RESEARCH_ACCESS");
+    return;
+  }
+
+  if (phase.id === "phase_7_overdue") {
+    phase.stage = "UC-03-C-E01:advance_and_tick";
+    const { panel } = await openAndQuery(page, origin, subject);
+    await harnessCall(origin, token, "transition", { action: "advance_overdue" });
+    const overdueTick = await harnessCall(origin, token, "transition", { action: "run_overdue_tick" });
+    assert.equal(overdueTick.overdue_notices_status, 200);
+    assert.equal(overdueTick.member_overdue_notices_status, 200);
+    assert.equal(overdueTick.overdue_notice_count, 1);
+    assert.equal(overdueTick.notice_state, "sent");
+    assert.equal(overdueTick.suspended_scope, "new_matching_recommendations");
+    assert.ok(overdueTick.continuing_services.includes("RESEARCH_ACCESS"));
+    assert.equal(overdueTick.policy_status, "TBD");
+    assert.equal(overdueTick.member_handoff_id, null);
+    assert.equal(overdueTick.old_handoff_checkout_status, 409);
+    assert.equal(overdueTick.old_handoff_checkout_code, "match_handoff_unavailable");
+
+    const [ovRes] = await Promise.all([
+      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
+      button(panel, "重新整理").click(),
+    ]);
+    assert.equal(ovRes.status(), 200);
+    const dialog = await openDrawer(page, panel);
+    const ovReason = dialog.getByText("需釐清 · 投資屬性已到期或資料不足", { exact: false }).first();
+    await ovReason.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-E01", ovReason, "需釐清 · 投資屬性已到期或資料不足", { drawerOpen: true });
+    await closeDrawer(dialog);
+    const ovMetric = panel.getByText("逾期未重評 1", { exact: false }).first();
+    await ovMetric.waitFor({ state: "visible" });
+    await capture(page, output, phase, "UC-03-C-E01", ovMetric, "逾期未重評 1");
+
+    phase.stage = "UC-03-C-E01:renew_and_re_evaluate";
+    await harnessCall(origin, token, "transition", { action: "renew_overdue_profile" });
+    await refreshMatching(page, panel, staffUrl);
+    const renewed = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
+    assert.equal(renewed.body.state, "eligible");
+    const sortedHistory = [...renewed.body.history].sort((a, b) => a.evaluation_version - b.evaluation_version);
+    for (let i = 1; i < sortedHistory.length; i++) {
+      assert.ok(
+        Date.parse(sortedHistory[i].evaluated_at) >= Date.parse(sortedHistory[i - 1].evaluated_at),
+        `history timestamps must be monotonic: ${JSON.stringify(sortedHistory)}`,
+      );
+    }
+    const eligHeading = panel.getByRole("heading", { name: "符合資格", exact: true });
+    await capture(page, output, phase, "UC-03-C-E01", eligHeading, "符合資格");
+    const postRenewal = await harnessCall(origin, token, "transition", {
+      action: "verify_old_handoff_invalidated",
+      target: "post_renewal_handoff_check",
+    });
+    assert.equal(postRenewal.member_handoff_id, null, "renewal must not resurrect old handoff");
+    assert.equal(postRenewal.checkout_status, 409);
+    assert.equal(postRenewal.checkout_code, "match_handoff_unavailable");
+    return;
+  }
+
+  if (phase.id === "phase_8_recovery_unknown") {
+    phase.stage = "RECOVERY-UNKNOWN:open";
+    const { panel } = await openAndQuery(page, origin, subject);
+    const dialog = await openDrawer(page, panel);
+
+    phase.stage = "RECOVERY-UNKNOWN:inject_lost_response";
+    let lost = null;
+    const failedPostPromise = page.waitForEvent("requestfailed", {
+      predicate: req => req.url() === `${staffUrl}/clarification` && req.method() === "POST",
+      timeout: 20000,
+    });
+    await page.route(`${staffUrl}/clarification`, async route => {
+      const req = route.request();
+      if (req.method() !== "POST") return route.continue();
+      const fetched = await route.fetch({ maxRedirects: 0 });
+      lost = {
+        url: req.url(),
+        match: req.headers()["if-match"] ?? null,
+        key: req.headers()["idempotency-key"] ?? null,
+        body: req.postData() ?? "",
+        upstream_status: fetched.status(),
+        upstream_replayed: fetched.headers()["idempotency-replayed"] ?? null,
+        failure: null,
+      };
+      await route.abort("failed");
+    }, { times: 1 });
+
+    await dialog.getByLabel("判斷結論").selectOption("confirm_no_match");
+    await dialog.getByLabel("理由與依據").fill("合成未知結果原鍵重播");
+    await dialog.locator('form button[type="submit"]').click();
+    const failedPostReq = await failedPostPromise;
+    const realFailure = failedPostReq.failure()?.errorText ?? "";
+    assert.ok(realFailure, "lost request must report a real requestfailed errorText");
+    const unknownPanel = panel.locator('[data-state="unknown"]');
+    await unknownPanel.waitFor({ state: "visible" });
+    assert.ok(lost && lost.upstream_status === 200 && lost.upstream_replayed === "false", "upstream commit failed");
+    lost.failure = realFailure;
+    await capture(page, output, phase, "RECOVERY-UNKNOWN", unknownPanel.getByRole("heading", { name: "結果未知", exact: true }), "結果未知");
+
+    phase.stage = "RECOVERY-UNKNOWN:first_lookup";
+    const [lookupRes] = await Promise.all([
+      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
+      button(panel, "查詢原筆").click(),
+    ]);
+    assert.equal(lookupRes.status(), 200, `first lookup GET expected 200, got ${lookupRes.status()}`);
+    const lookupBody = await lookupRes.json();
+    assert.ok(Number.isSafeInteger(lookupBody.version) && lookupBody.version >= 1, "first lookup version must be >= 1");
+    await button(panel, "以原鍵重播").waitFor({ state: "visible" });
+    const replayHint = panel.getByText("目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。", { exact: false }).first();
+    await replayHint.waitFor({ state: "visible" });
+    await capture(page, output, phase, "RECOVERY-UNKNOWN", replayHint, "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。");
+
+    phase.stage = "RECOVERY-UNKNOWN:revoke_and_block_replay";
+    await harnessCall(origin, token, "transition", { action: "set_revoke_reviewer", revoked: true });
+    const writesBeforeRevoked = phase.writes.length;
+    const [revokedRes] = await Promise.all([
+      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
+      button(panel, "以原鍵重播").click(),
+    ]);
+    assert.equal(revokedRes.status(), 403);
+    const deniedPanel = panel.locator('[data-state="denied"]');
+    await deniedPanel.waitFor({ state: "visible" });
+    const authRevokedPostCount = phase.writes.slice(writesBeforeRevoked).filter(w => w.method === "POST").length;
+    assert.equal(authRevokedPostCount, 0, "no POST permitted while reviewer revoked");
+    assert.equal(await panel.locator("text=合成未知結果原鍵重播").count(), 0, "revoked screen must hide reason text");
+    await capture(page, output, phase, "RECOVERY-UNKNOWN", deniedPanel.getByRole("heading", { name: "無權限或找不到評估", exact: true }), "無權限或找不到評估");
+
+    phase.stage = "RECOVERY-UNKNOWN:restore_and_replay";
+    await harnessCall(origin, token, "transition", { action: "set_revoke_reviewer", revoked: false });
+    await panel.getByLabel("客戶 ID").fill(subject.customer_id);
+    const [restoredRes] = await Promise.all([
+      page.waitForResponse(r => r.url() === staffUrl && r.request().method() === "GET"),
+      button(panel, "查詢").click(),
+    ]);
+    assert.equal(restoredRes.status(), 200, `restored GET expected 200, got ${restoredRes.status()}`);
+    await button(panel, "以原鍵重播").waitFor({ state: "visible" });
+    const { res: replayRes } = await clickAndWaitPost(page, () => button(panel, "以原鍵重播").click(), "/clarification", 200);
+    const replayReq = replayRes.request();
+    const replayInfo = {
+      url: replayReq.url(),
+      match: replayReq.headers()["if-match"] ?? null,
+      key: replayReq.headers()["idempotency-key"] ?? null,
+      body: replayReq.postData() ?? "",
+      status: replayRes.status(),
+      replayed: replayRes.headers()["idempotency-replayed"] ?? null,
+    };
+    const replayCheck = { auth_revoked_post_count: authRevokedPostCount, lost, replay: replayInfo };
+    verifyReplayContract(replayCheck, phase.writes);
+    phase.replay_check = replayCheck;
+    const savedNotice = panel.getByRole("status").filter({ hasText: "已保存：確認無可提供方案。規則結果與契約不變。" }).first();
+    await savedNotice.waitFor({ state: "visible" });
+    await capture(page, output, phase, "RECOVERY-UNKNOWN", savedNotice, "已保存：確認無可提供方案。規則結果與契約不變。");
+    assert.equal(await page.evaluate(() => sessionStorage.length), 0, "sessionStorage must be cleared after confirmed replay");
+  }
+}
+
+async function main() {
+  const [origin, output] = process.argv.slice(2);
+  const { binding, token } = JSON.parse(readFileSync(0, "utf8"));
+  assert.ok(BRANDS[binding.channel], `unsupported channel ${binding.channel}`);
+  const { chromium } = createRequire(resolve("apps/admin/package.json"))("playwright");
+  const browser = await chromium.launch({
+    channel: binding.channel,
+    headless: false,
+    args: ["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"],
+  });
+  const trace = {
+    binding,
+    platform: process.platform,
+    os_version: release(),
+    headed: true,
+    browser: {},
+    phases: [],
+  };
+  const phaseIds = binding.scope === "pilot" ? ["phase_1_eligible"] : PHASE_ORDER;
+  try {
+    for (const phaseId of phaseIds) {
+      const context = await browser.newContext({
+        viewport: VIEWPORT,
+        locale: "zh-TW",
+        timezoneId: "Asia/Taipei",
+        serviceWorkers: "block",
+        acceptDownloads: false,
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(20000);
+      const phase = {
+        id: phaseId,
+        result: "failed",
+        stage: "init",
+        readiness_checked: false,
+        writes: [],
+        requests: [],
+        shots: [],
+        errors: [],
+      };
+      trace.phases.push(phase);
+      const recorder = recordWrites(page, phase.writes, phase.requests);
+      page.on("pageerror", err => phase.errors.push(String(err)));
+      await page.route("**/*", route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname.startsWith("/__harness/")) return route.abort();
+        if (
+          url.pathname.startsWith("/admin/")
+          || url.pathname.startsWith("/api/v1/")
+          || url.pathname.startsWith("/health/")
+          || url.pathname === "/internal/platform/dev-identities"
+        ) {
+          return route.continue();
+        }
+        return route.abort();
+      });
+      try {
+        phase.stage = "reset";
+        const reset = await harnessCall(origin, token, "reset", { phase_id: phaseId });
+        phase.stage = "wait_ready";
+        await waitReady(origin, binding);
+        phase.readiness_checked = true;
+        await runPhase(page, origin, token, output, phase, binding.scope, reset);
+        await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+        await recorder.waitSettled(5000);
+        if (!trace.browser.version) {
+          const info = await page.evaluate(async brand => ({
+            brand,
+            version: (await Reflect.get(navigator, "userAgentData")?.getHighEntropyValues(["fullVersionList"]))
+              ?.fullVersionList?.find(item => item.brand === brand)?.version ?? "",
+            viewport: [innerWidth, innerHeight],
+            locale: navigator.language,
+            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            lang: document.documentElement.lang,
+          }), BRANDS[binding.channel]);
+          trace.browser = info;
+        }
+        assert.equal(phase.errors.length, 0, `page errors: ${phase.errors.join("; ")}`);
+        phase.result = "passed";
+        delete phase.stage;
+      } catch (err) {
+        phase.result = "failed";
+        phase.first_failed_step = phase.stage;
+        phase.error = String(err?.message ?? err);
+        const failFile = `${phaseId}-failure.png`;
+        try {
+          const bytes = await page.screenshot({ path: join(output, failFile), animations: "disabled" });
+          phase.failure_screenshot = { file: failFile, sha256: sha256(bytes) };
+        } catch {
+          // Best-effort failure capture.
+        }
+        console.error(`[FAIL] ${phaseId} @ ${phase.first_failed_step}: ${phase.error}`);
+        process.exitCode = 1;
+      } finally {
+        await recorder.waitSettled(2000);
+        await context.close();
+        writeFileSync(join(output, "receipt.json"), JSON.stringify(trace, null, 2));
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main().catch(err => {
+    console.error(`S03 collector fatal: ${err?.stack ?? err}`);
+    process.exitCode = 2;
+  });
+}

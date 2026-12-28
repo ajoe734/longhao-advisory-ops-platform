@@ -32,6 +32,21 @@ def _last_review(record: PortfolioCatalogRecord, action: str) -> CatalogReview |
     return next((review for review in reversed(record.reviews) if review.action == action), None)
 
 
+def _after_pause(moment: datetime, pause: CatalogReview | None) -> bool:
+    return pause is not None and moment > pause.decided_at
+
+
+def reopening_reviews(
+    paused: PortfolioCatalogRecord, successor: PortfolioCatalogRecord,
+) -> tuple[CatalogReview, CatalogReview] | None:
+    """Research must cover this exact successor and follow the active pause."""
+    pause = _last_review(paused, "pause")
+    research = _last_review(successor, "research_verified")
+    if not pause or not research or research.role != "research_supervisor" or not _after_pause(research.decided_at, pause):
+        return None
+    return pause, research
+
+
 def project_resume_readiness(
     paused: PortfolioCatalogRecord, approval: PortfolioCatalogRecord | None,
     latest_usable: PortfolioCatalogRecord, quarantined: PortfolioCatalogRecord | None,
@@ -44,10 +59,6 @@ def project_resume_readiness(
     A late older receipt blocks recovery without replacing a newer usable case.
     """
     pause = _last_review(paused, "pause")
-    paused_at = pause.decided_at if pause else None
-
-    def after_pause(moment: datetime) -> bool:
-        return paused_at is not None and moment > paused_at
 
     newer = source_order(latest_usable) > source_order(paused)
     candidate = latest_usable
@@ -82,7 +93,7 @@ def project_resume_readiness(
 
     if quarantined:
         add("source_recovery", "unmet", _QUARANTINED, quarantined, role="product_operator")
-    elif after_pause(latest_usable.received_at):
+    elif _after_pause(latest_usable.received_at, pause):
         add("source_recovery", "satisfied", None, latest_usable)
     else:
         add("source_recovery", "unknown", "no_source_after_pause", latest_usable, role="product_operator")
@@ -98,7 +109,7 @@ def project_resume_readiness(
             refused[action] = (f"revision_{candidate.state}", review)
         elif review is None:
             refused[action] = ("no_review_after_pause", None)
-        elif not after_pause(review.decided_at):
+        elif not _after_pause(review.decided_at, pause):
             refused[action] = ("review_predates_pause", review)
         else:
             reviews[action] = review
@@ -113,7 +124,7 @@ def project_resume_readiness(
         risk_status, risk_reason = "unknown", "no_approved_baseline"
     elif current_level != approved_level:
         risk_status, risk_reason = "unmet", "risk_level_changed"
-    elif not after_pause(candidate.received_at):
+    elif not _after_pause(candidate.received_at, pause):
         risk_status, risk_reason = "unknown", "no_source_after_pause"
     add(
         "risk_level", risk_status, risk_reason, candidate, review=research,
@@ -245,6 +256,9 @@ def evaluate_resume_command(
     if links_row["status"] != "satisfied":
         blockers.append(("service_links", links_row["reason"]))
 
+    # The pause takes effect immediately, but a scheduled approval still sets
+    # the earliest possible resumption. Validate the evidence at that instant.
+    effective_at = max(now, paused.effective_at() or now)
     freshness_details = by_condition["data_freshness"]["details"]
     if not data_freshness_decision_ref:
         blockers.append(("data_freshness", "pending_approval"))
@@ -260,6 +274,8 @@ def evaluate_resume_command(
             blockers.append(("data_freshness", "source_freshness_expired"))
         elif source_freshness_valid_until <= latest_source_time:
             blockers.append(("data_freshness", "source_freshness_window_invalid"))
+        elif source_freshness_valid_until <= effective_at:
+            blockers.append(("data_freshness", "source_freshness_not_valid_at_resume"))
 
     if not display_rights_decision_ref:
         blockers.append(("display_rights", "pending_approval"))
@@ -273,6 +289,7 @@ def evaluate_resume_command(
     return {
         "ok": not blockers,
         "blockers": blockers,
+        "effective_at": effective_at,
         "restored_state": restored_state,
         "pause_review": pause_row["review"],
         "research_review": research_row["review"],

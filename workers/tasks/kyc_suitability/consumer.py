@@ -15,6 +15,7 @@ from modules.kyc_suitability.domain import (
     SignedApplicationProjection,
     ValidationError,
     canonical_hash,
+    mark_standing_assessments_reassessment_due,
     new_id,
     utc_now,
 )
@@ -146,11 +147,10 @@ class M03EventConsumer:
                 updated_at=now,
             )
             state.refresh_cases[(tenant_id, case.id)] = case
-            assessment = self._latest_assessment_for_application(state, tenant_id, submission.application_id)
-            if assessment and assessment.status in {"suitable", "conditional"}:
-                assessment.status = "reassessment_due"
-                assessment.version += 1
-                assessment.updated_at = now
+            mark_standing_assessments_reassessment_due(
+                self._assessments_for_application(state, tenant_id, submission.application_id),
+                now,
+            )
             self._emit_refresh_required(state, tenant_id, submission.id, submission.version, customer_id, case.id, case.due_at, envelope["correlation_id"], now)
             return "risk_change_refresh_created"
         raise ValidationError("event type is not consumed by M03", code="unsupported_event_type")
@@ -164,12 +164,11 @@ class M03EventConsumer:
         return max(rows, key=lambda row: row.created_at) if rows else None
 
     @staticmethod
-    def _latest_assessment_for_application(state: StoreState, tenant_id: str, application_id: str):
-        rows = [
+    def _assessments_for_application(state: StoreState, tenant_id: str, application_id: str):
+        return [
             row for (tenant, _), row in state.assessments.items()
             if tenant == tenant_id and row.application_id == application_id
         ]
-        return max(rows, key=lambda row: row.version) if rows else None
 
     @staticmethod
     def _emit_refresh_required(

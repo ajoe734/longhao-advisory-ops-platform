@@ -1,6 +1,6 @@
 # UX5-LEDGER-DEV-3｜M14 供應商請款至異人核准的契約提案
 
-[原卡 UX5-LEDGER](../../../../project/ux-v5-workpackets/UX5-LEDGER.md) 的 W03、W05，對應 UC-15-C 步驟 1、2 與 S15.3。[實測紀錄](../../../../tests/modules/payables/ux5-payables.md)。本提案尚未晉升中央契約。DEV-8 已將資料表及其授權納入[正式 0009](../../../migrations/0009_payables.sql)，[正式遷移與驗證紀錄](../../../../tests/modules/payables/ux5-payables-migration.md)分列本機和 hosted 結果。
+[原卡 UX5-LEDGER](../../../../project/ux-v5-workpackets/UX5-LEDGER.md) 的 W03、W05，對應 UC-15-C 步驟 1、2 與 S15.3。[實測紀錄](../../../../tests/modules/payables/ux5-payables.md)。API、事件與 RBAC 已由母卡晉升到中央契約，合成組裝由 `finance_control/plugin.py` 掛載一次，見[差異表](../../../../tests/modules/finance/ux5-ledger-difference.md)。以下保留 DEV-3 當時的提案內容。DEV-8 已將資料表及其授權納入[正式 0009](../../../migrations/0009_payables.sql)，[正式遷移與驗證紀錄](../../../../tests/modules/payables/ux5-payables-migration.md)分列本機和 hosted 結果。
 
 ## 唯一接線位置與權威來源
 

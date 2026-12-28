@@ -36,4 +36,12 @@ python3 scripts/check_contract_generator_parity.py
 npm run build --prefix apps/admin
 ```
 
+## UX5-KPI-DEV-26 單一正式分析路徑與政策開關
+
+在保留既有 `v4_published` 公開契約相容性（`api/openapi.yaml`、`qa/test_ux_v4_analytics.py`、`test_ux5_renewal_cohort_conflicts.py`、`test_ux5_improvement_handoff_http.py`）的前提下，本模組以版本化不可變 `AnalyticsPolicy`（`domain.py`）統一驅動單一分析、改善交接與缺口派工路徑：
+
+- **預設（`DEFAULT_POLICY`）即啟用且相容 v4 契約**：`source`/`service`/`rule_version` 讀取前篩選（G5a–c）、指派群組退款前歷史快照重建（G7）、指派紀錄逐案商機連結（G9a）、未分組指標（`research_basis_completeness` → `M06`、`automatic_reconciliation_rate` → `M14`）改善交接（G10a–b）、已確認 `earned_reversal_amount` 自已認列收入扣除且不重複計算（G14）、獨立資料缺口派工 `POST /analytics/data-gaps/dispatch`（G4）與改善觀察期比較 `POST /analytics/improvements/compare`（G13a）。
+- **擴充契約與可配置治理選項（`UX5_EXTENDED_POLICY`，待 steward 整合與治理核定）**：S05 續約 `minimum_sample` 適用範圍（G1）、授權客戶實績 `CustomerResultPort` 隔離模型池（G2）、獨立預測 `ForecastPort`（G3）、紀錄 `outcome` 與 `context`（G6a–c、G9b–c）、直接／共用成本分類與守恆（G8）、M13 品質指標（`complaint_rate`、`first_contact_resolution_rate`、`obligation_completion_rate`）、M13 年度回顧不可還原收件表示驗證來源 `AnnualReviewReceiptPort`（`annual_review_receipt_source`；同 `(tenant, event_id)` 的 `inbox` 與所有成功 `receive_annual_review_due` 冪等收據須嚴格符合 `[0-9a-f]{64}` 且摘要一致；未提供或回 `None` 時非標準表示維持 `unavailable`，僅既有收據可直接確證之標準表示走 `_obligation_digest_matches`；查詢拋錯或證據無效／跨租戶／逾期／超界時間則立即 fail-closed 絕不回退）與 M02 留存率治理閘門（`retention_rate`，預設未核定維持 `unavailable`）（G12a–d），以及 `policy_state`（僅當 `module_data`、政策核定且成本清冊具核定分攤政策時為 `approved`，`mock_reconciliation` 恆為 `TBD`）（G13b）。
+- **契約增量提案**：集中於 [remaining-contracts.md](../../../../../database/proposals/ux-v5/analytics/remaining-contracts.md) 與 `remaining-contracts.patch`。正式外部來源與母卡 `UX5-KPI` 驗收狀態仍待上游模組、共享整合、Windows Edge 與治理核定完成。
+
 PR #70 記錄候選 SHA 與執行結果。VM 僅做 in-process TestClient、合約和建置檢查。候選尚需 Antigravity 同 SHA 審查、hosted CI 及正常合併。合併後另以 merge SHA 重驗並填 operational_acceptance_sha、ux_v4_acceptance_report。Windows Edge、OPS 原驗收及真實外部供應端均不由本機測試替代。

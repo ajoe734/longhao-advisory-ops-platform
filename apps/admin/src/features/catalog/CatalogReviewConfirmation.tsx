@@ -66,7 +66,8 @@ export function CatalogReviewConfirmation({ record, records, baseline, action, i
     else onConfirm(draft);
   }
 
-  const role = reviewingRole(record);
+  const role = reviewingRole(record, baseline);
+  const recheck = record.listing_state === "pending_compliance" && role === "research_supervisor";
   const waiting = role ? roleLabels[role] : undefined;
   const forward = record.allowed_actions.some(item => item !== "request_changes" && item !== "pause");
   return <section className="panel worklist-state work-item catalog-review" aria-labelledby="catalog-review-title">
@@ -87,6 +88,7 @@ export function CatalogReviewConfirmation({ record, records, baseline, action, i
     </dl>
     {record.source_change
       ? <SourceChangeNotice record={record} records={records} />
+      : recheck ? <p role="status">暫停後須由研究主管重新核對本版來源、風險與展示權利，法遵才能核定。原限制仍有效。</p>
       : !action && isPending(record) && (forward
         ? <p role="status" data-state="approvable"><strong>可審查</strong>，請核對差異與影響後決定。</p>
         : <StatePanel kind="denied" title="權限不足，只顯示審查摘要"

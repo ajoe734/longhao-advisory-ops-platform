@@ -43,7 +43,7 @@ export function ListingOverview({ record, records, sync, syncing, onCheckSync, i
   const gaps = evidenceGaps(record);
   const missing = [...sourceGaps(record), ...gaps.map(gap => gap + "缺漏")];
   const limit = record.service_restriction;
-  const role = reviewingRole(record);
+  const role = reviewingRole(record, records.find(row => row.id === record.baseline?.record_id));
   const returned = record.listing_state === "changes_requested"
     ? record.reviews?.findLast(review => review.action === "request_changes") : undefined;
   const performanceKnown = record.performance_return_bps != null && Number.isFinite(Date.parse(record.performance_as_of));
@@ -51,7 +51,9 @@ export function ListingOverview({ record, records, sync, syncing, onCheckSync, i
   return <div className="catalog-overview work-item">
     {isPending(record) && <p role="status" data-state="pending-review"><strong>待審</strong>，待核定版本 {revisionLabel(record)}，
       由{role ? roleLabels[role] : "權責人員"}處理。{missing.length ? `缺項：${missing.join("、")}。`
-        : record.source_change ? "請核對來源異動。" : "必要資料齊備。"}
+        : record.source_change ? "請核對來源異動。"
+          : record.listing_state === "pending_compliance" && role === "research_supervisor"
+            ? "暫停後須重新核對本版風險與展示權利。" : "必要資料齊備。"}
       可補資料，或以「退回修正」撤回草稿。</p>}
     {!performanceKnown && <p role="status" data-state="performance-unavailable"><strong>來源資料載入失敗</strong>，
       最後可靠時點 {formatTime(lastReliable(record, records))}。請向來源查證，不以零報酬或零持倉代替。</p>}

@@ -210,11 +210,25 @@ def test_versioned_routes_reject_duplicates_before_transaction(m13, agent, agent
         }),
         "resolve_service_case": (agent, _resolve_body()),
         "reopen_service_case": (agent, {"reason_code": "same_problem_recurred"}),
+        "update_annual_review": (agent, {"action": "scheduled", "appointment_at": wire_time(NOW)}),
+        "save_case_progress": (agent, {"note": "合成事實", "next_step": "合成下一步"}),
+        "return_service_case": (supervisor, {"reason_code": "missing_evidence", "note": "合成缺漏"}),
+        "link_original_case": (agent, {"original_case_id": str(uuid4()), "reason_code": "same_problem"}),
+        "request_case_research": (agent, {"question": "合成問題", "scope": "合成範圍"}),
+        "correct_fulfillment_time": (agent, {"minutes_spent": 5, "reason": "合成理由"}),
+        "create_service_activity": (agent, {
+            "title": "合成活動", "scheduled_at": wire_time(NOW), "publication_id": str(uuid4()),
+            "budget": {"amount": "1", "currency": "TWD"}, "participants": [{"customer_id": str(uuid4()), "contract_id": str(uuid4())}],
+        }),
+        "record_activity_attendance": (agent, {
+            "customer_id": str(uuid4()), "attendance": "absent", "follow_up": "unknown", "evidence_asset_id": str(uuid4()), "reason": "x",
+        }),
+        "cancel_service_activity": (agent, {"reason": "x"}),
     }
     paths = {op: path for method, path, op in ROUTES if method == "POST"}
     assert paths.keys() == commands.keys() | {"create_service_case", "receive_service_response_receipt"}
     for operation, (actor, body) in commands.items():
-        path = paths[operation].format(case_id=case["id"], draft_id=approval.draft_id)
+        path = paths[operation].format(case_id=case["id"], draft_id=approval.draft_id, fulfillment_id=uuid4(), activity_id=uuid4())
         target = before.cases[TENANT, case["id"]]
         if "{draft_id}" in paths[operation]:
             target = before.response_drafts[TENANT, approval.draft_id]

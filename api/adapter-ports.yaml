@@ -82,7 +82,12 @@ ports:
   crm_source_inputs:
     owner: M10
     operations: [get_crm_source, generate_crm_source, get_crm_source_cohorts, get_crm_source_case, change_crm_source_case]
-    capabilities: [list_source_signals, resolve_fixed_offer, list_eligible_salespeople, current_service_active]
+    capabilities: [list_source_signals, resolve_fixed_offer, list_eligible_salespeople, current_service_active,
+      read_contract_renewal, read_held_entitlement, read_customer_data_state, read_service_capacity, read_data_use_approval,
+      open_misfiled_service_case]
+    fact_owners: {contract_renewal: M02 契約與 M14 原付款, held_entitlement: M02, customer_data_state: M03,
+      service_capacity: M02 方案容量, data_use_approval: 治理登錄待定, misfiled_service_case: M13}
+    unavailable_rule: 讀不到容量或資料時不得視為可承接，候選保留等待並以原事件重評
     input_events: [customer.consent_changed, contract.effective, entitlement.changed, support.case_opened]
     provider_selection: pending_approved_source_system_mapping
     staging_evidence: [source_event_identity, consent_and_exclusion, fixed_offer_only, same_source_fair_assignment]
@@ -200,7 +205,7 @@ ports:
     staging_evidence: [exact_draft_hash, verified_channel_binding, approval_scope, accepted_not_delivered, timeout_query_first]
   portfolio_matching_inputs:
     owner: M03
-    operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics, get_portfolio_matching_clarification, record_portfolio_matching_judgement, get_portfolio_matching_contract_impact, get_customer_available_services]
+    operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics, get_portfolio_matching_clarification, record_portfolio_matching_judgement, get_portfolio_matching_contract_impact, get_customer_available_services, list_portfolio_matching_overdue_notices, list_member_portfolio_matching_overdue_notices]
     authoritative_inputs: [tenant_customer_assessment_version, authorized_normalized_profile, effective_model_listing_version, fixed_approved_offer_version]
     authentication: tenant_customer_purpose_bound_reference
     display_gate: model_signal_subscription.customer_display
@@ -210,3 +215,20 @@ ports:
     handoff_output: [evaluation_version, portfolios, package_version_id, service_selections]
     readiness: implemented_mock_verified
     staging_evidence: [catalog_effective_listing, profile_purpose_scope, subscription_receipt, stale_handoff_denial, revoked_display_denies_replay_and_handoff]
+  payable_source:
+    owner: M14
+    operations: [create_payable, verify_payable, submit_payable, approve_payable]
+    implementation: modules.payables.ports.PayableSource.current
+    inbound: [tenant_id, voucher_id, acceptance_id_or_null]
+    outbound: [voucher, acceptance_or_null, trial_policy_or_null]
+    authentication: enabled_human_in_tenant_with_effective_finance_role
+    synthetic_only: true
+    invariant: 僅讀同戶同一快照，來源失聯回 503。查詢與已提交收據的重播不讀來源。
+  portfolio_matching_overdue_notice:
+    owner: M03
+    operations: [list_portfolio_matching_overdue_notices, list_member_portfolio_matching_overdue_notices]
+    output_event: portfolio_matching.overdue_notice_recorded
+    provider_selection: pending_channel_configuration
+    policy_approval: TBD
+    readiness: implemented_mock_verified
+    staging_evidence: [idempotent_deadline_notice, unknown_outcome_lookup_before_resend, recovered_profile_supersedes_unsent, continuing_services_unknown_marked]

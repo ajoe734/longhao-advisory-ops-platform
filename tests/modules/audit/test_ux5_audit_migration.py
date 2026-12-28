@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from hashlib import sha256
@@ -36,26 +37,29 @@ def offline(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
     env["LC_ALL"] = "C"
     data = tmp_path / "data"
-    subprocess.run([pg / "initdb", "-D", data, "-U", "postgres", "-A", "trust",
-                    "--no-locale", "-E", "UTF8"], check=True, env=env, capture_output=True)
+    try:
+        subprocess.run([pg / "initdb", "-D", data, "-U", "postgres", "-A", "trust",
+                        "--no-locale", "-E", "UTF8"], check=True, env=env, capture_output=True)
 
-    def execute(*parts, refusal=None):
-        # Separate complete files by blank lines, retaining transaction boundaries.
-        script = "\n\n".join("\n".join(line for line in part.splitlines() if line.strip())
-                              for part in parts) + "\n\n"
-        result = subprocess.run(
-            [pg / "postgres", "--single", "-j", "-D", data, "-c", "log_min_messages=notice",
-             "-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap", "postgres"],
-            input=script, text=True, check=True, capture_output=True, env=env,
-        )
-        errors = [line for line in result.stderr.splitlines() if re.search(r"\b(ERROR|FATAL|PANIC):", line)]
-        if refusal:
-            assert len(errors) == 1 and refusal in errors[0], errors
-        else:
-            assert not errors, errors
-        return result.stderr
+        def execute(*parts, refusal=None):
+            # Separate complete files by blank lines, retaining transaction boundaries.
+            script = "\n\n".join("\n".join(line for line in part.splitlines() if line.strip())
+                                  for part in parts) + "\n\n"
+            result = subprocess.run(
+                [pg / "postgres", "--single", "-j", "-D", data, "-c", "log_min_messages=notice",
+                 "-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap", "postgres"],
+                input=script, text=True, check=True, capture_output=True, env=env,
+            )
+            errors = [line for line in result.stderr.splitlines() if re.search(r"\b(ERROR|FATAL|PANIC):", line)]
+            if refusal:
+                assert len(errors) == 1 and refusal in errors[0], errors
+            else:
+                assert not errors, errors
+            return result.stderr
 
-    return execute
+        yield execute
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
 
 
 def test_numbered_install_supports_repository(offline):
