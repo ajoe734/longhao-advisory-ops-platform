@@ -2547,9 +2547,39 @@ def test_worker_repository_reserves_before_send_and_recovers_across_instances(pg
     assert not second.legendflow.submissions
     assert _in_memory(second)["state"] == "acknowledged"
     for stale in (0, version):
-        with pytest.raises(PlatformError, match="開通紀錄") as conflict:
+        with pytest.raises(PlatformError) as conflict:
             repository().save(scope, unanswered, stale)
         assert conflict.value.code == "activation_version_conflict"
     first.sync_active(repository=repository())
     assert _in_memory(first) == _in_memory(second) == repository().load(scope)[1]
+    assert len(sends) == 1
+
+
+def test_competing_activation_workers_only_one_can_submit(pg_env, clock):
+    from modules.subscriptions.postgres_repository import PostgresActivationRepository
+    from longhao_platform.types import PlatformError
+
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app, right, _ = _bound_application(pg_env)
+    gate = Barrier(2)
+    sends = []
+
+    def lookup(*scope):
+        gate.wait(timeout=10)
+
+    def poll():
+        service = _LiveSync(tenant, fa["customer_1"], app, right)
+        service.legendflow.lookup = lookup
+        service.legendflow.submit = lambda *args: sends.append(args)
+        repository = PostgresActivationRepository(lambda: psycopg.connect(pg_env["worker_dsn"]))
+        try:
+            service.sync_active(repository=repository)
+        except PlatformError as error:
+            return error.code
+        return service.sync[service.key]["state"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(poll) for _ in range(2)]
+        assert sorted(job.result() for job in results) == ["activation_version_conflict", "unknown"]
     assert len(sends) == 1
