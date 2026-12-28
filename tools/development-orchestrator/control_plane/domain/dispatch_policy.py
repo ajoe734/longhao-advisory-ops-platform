@@ -812,6 +812,105 @@ def claims_write_scopes(task: Any) -> bool:
     return isinstance(task, Mapping) and bool(task.get("write_scopes") or task.get("write_scope_version"))
 
 
+class CardNotNamed(ValueError):
+    """A lease, or an event, that does not say in so many words whose card it is for."""
+
+
+def _named_section(record: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    section = record.get(key)
+    if section is not None and not isinstance(section, Mapping):
+        raise CardNotNamed(f"its {key} is not a record")
+    return section or {}
+
+
+def cards_named_in(request: Mapping[str, Any]) -> list[str]:
+    """Every card a request, or a queued event, names."""
+    metadata = _named_section(request, "metadata")
+    named = [
+        request.get("task_id"), metadata.get("dispatch_task_id"),
+        _named_section(metadata, "task").get("id"), _named_section(request, "task").get("id"),
+    ]
+    for name in named:
+        if name is not None and not isinstance(name, str):
+            raise CardNotNamed(f"its card {name!r} is not text")
+    return list(dict.fromkeys(name.strip() for name in named if name and name.strip()))
+
+
+def cards_of_lease(lease: Mapping[str, Any]) -> list[str]:
+    """Every card a lease names, in the order in which the places it can be in count.
+
+    The state file, the dispatcher and the commands of a run all ask this one, so
+    that a lease is for the same card to each of them.
+    """
+    return cards_named_in({"task_id": lease.get("task_id")}) + [
+        card for card in cards_named_in(_named_section(lease, "request_snapshot"))
+        if card != str(lease.get("task_id") or "").strip()
+    ]
+
+
+def card_of_lease(lease: Mapping[str, Any]) -> str:
+    """The card a lease is for; empty for one that is about none, or does not say."""
+    try:
+        return next(iter(cards_of_lease(lease)), "")
+    except CardNotNamed:
+        return ""
+
+
+def task_given_to(request: Any) -> Mapping[str, Any] | None:
+    """The card as a request, or a queued event, brought it."""
+    request = request if isinstance(request, Mapping) else {}
+    metadata = request.get("metadata")
+    for source in (metadata, request):
+        if isinstance(source, Mapping) and isinstance(source.get("task"), Mapping):
+            return source["task"]
+    return None
+
+
+def lease_fault(lease: Any) -> str | None:
+    """Why a lease cannot be acted on, because it does not say whose it is; None for one that can.
+
+    Work that is about no card is all right as long as its request says so: it
+    looks after the board, or was made without a card and without a role on one.
+    """
+    if not isinstance(lease, Mapping):
+        return "is not a record"
+    try:
+        cards = cards_of_lease(lease)
+    except CardNotNamed as exc:
+        return f"does not say whose it is: {exc}"
+    if len(cards) > 1:
+        return f"names more than one card: {', '.join(cards)}"
+    if cards:
+        return None
+    request = _named_section(lease, "request_snapshot")
+    metadata = _named_section(request, "metadata")
+    if not claims_write_scopes(task_given_to(request)) and (
+        in_control_mode(metadata, lease.get("role"))
+        or "task_id" in request and not metadata.get("dispatch_role")
+        and request.get("reason") not in {reason.value for reason in DispatchReason}
+    ):
+        return None
+    return "does not say whose it is"
+
+
+def branch_continued_by_owner(task: Any) -> str | None:
+    """The branch the owner of this card was told to work on, or None for the one named after the seat.
+
+    That is the one on record. Without one, whoever takes over the acceptance of
+    a merged delivery goes on where it was made. A reviewer goes by the locked
+    candidate and never by this. The value is as the card has it; whether Git and
+    a shell take it as a name is for the caller to check.
+    """
+    task = task if isinstance(task, Mapping) else {}
+    branch = task.get("execution_branch")
+    if branch is not None and str(branch).strip():
+        return branch.strip() if isinstance(branch, str) else None
+    if any(task.get(key) in (None, "", "not_applicable") for key in ("owner_transfer_id", "merge_sha", "candidate_branch")):
+        return None
+    branch = task["candidate_branch"]
+    return branch.strip() or None if isinstance(branch, str) else None
+
+
 def in_control_mode(metadata: Any, role: Any = None) -> bool:
     """A chair, planning or coordination run.
 
@@ -960,6 +1059,7 @@ def build_dispatch_event(
         "eligible_agents",
         "auto_created_by",
         "execution_branch",
+        "owner_transfer_id",
         "candidate_sha",
         "candidate_branch",
         "reviewed_sha",

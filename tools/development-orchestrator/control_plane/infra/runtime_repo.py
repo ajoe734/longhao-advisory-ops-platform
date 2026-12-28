@@ -28,7 +28,7 @@ from control_plane.domain.worker_lifecycle import (
     worker_event_time,
     worker_reported_outcome,
 )
-from control_plane.domain.dispatch_policy import claims_write_scopes
+from control_plane.domain.dispatch_policy import card_of_lease, claims_write_scopes, lease_fault, task_given_to
 from control_plane.infra.queue_repo import load_event_queue
 from control_plane.infra.task_board_repo import parse_single_object
 from control_plane.infra.worktree_maintenance import _pid_is_alive
@@ -153,11 +153,14 @@ class RuntimeState(dict):
         self.baseline: dict[str, dict[str, str]] = {name: dict(ids) for name, ids in (baseline or {}).items()}
         # Leases this state withdrew on purpose, with nothing left to account for.
         self.released: set[str] = set()
+        # Runs a dispatch starts with this very save. Every other run a state brings has to be on file.
+        self.opened: set[str] = set()
 
     def copy(self) -> RuntimeState:
         """A copy is as old as its original, so it has to know as much about the file."""
         copied = RuntimeState(self, baseline=self.baseline, on_disk=self.on_disk)
         copied.released = set(self.released)
+        copied.opened = set(self.opened)
         return copied
 
     __copy__ = copy
@@ -166,6 +169,15 @@ class RuntimeState(dict):
 def _record_digest(record: Any) -> str:
     encoded = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _lease_digest(record: Any) -> str:
+    """What a lease says, without what only the saves add to it."""
+    if isinstance(record, Mapping):
+        record = {key: value for key, value in record.items() if key != _WORKTREE_MARKS}
+        if card_of_lease(record):
+            record["task_id"] = card_of_lease(record)
+    return _record_digest(record)
 
 
 def lease_started_elsewhere(state: Mapping[str, Any], run_id: str, record: Mapping[str, Any]) -> bool:
@@ -179,7 +191,7 @@ def lease_started_elsewhere(state: Mapping[str, Any], run_id: str, record: Mappi
         return True
     if not isinstance(state, RuntimeState):
         return lease_is_owed(record)
-    return state.baseline.get("workers", {}).get(run_id) != _record_digest(record)
+    return state.baseline.get("workers", {}).get(run_id) != _lease_digest(record)
 
 
 def lease_is_owed(record: Mapping[str, Any]) -> bool:
@@ -218,16 +230,22 @@ def lease_was_loaded(state: Mapping[str, Any], run_id: str) -> bool:
     return isinstance(state, RuntimeState) and run_id in state.baseline.get("workers", {})
 
 
-def _record_digests(records: Any) -> dict[str, str]:
+def _record_digests(records: Any, digest: Callable[[Any], str] = _record_digest) -> dict[str, str]:
     if not isinstance(records, Mapping):
         return {}
-    return {str(key): _record_digest(record) for key, record in records.items()}
+    return {str(key): digest(record) for key, record in records.items()}
 
 
 def _pruned_evidence(state: Any) -> dict[str, Any]:
     maintenance = state.get("maintenance") if isinstance(state, Mapping) else None
     evidence = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, Mapping) else None
     return evidence if isinstance(evidence, dict) else {}
+
+
+def _ended_runs(state: Any) -> list[str]:
+    maintenance = state.get("maintenance") if isinstance(state, Mapping) else None
+    ended = maintenance.get("ended_runs") if isinstance(maintenance, Mapping) else None
+    return [str(run_id) for run_id in ended] if isinstance(ended, list) else []
 
 
 def _queue_records(state: Any) -> dict[str, Any]:
@@ -260,6 +278,10 @@ class RuntimeStateIncomplete(RuntimeStateLost):
 
 class RuntimeStateUnmarked(RuntimeStateLost):
     """Nothing beside the runtime state file could be made to tell this save from an older copy."""
+
+
+class RunAlreadyKnown(RuntimeStateLost):
+    """A lease can only be opened for a run nobody has heard of; any other one goes on, or is over."""
 
 
 class RuntimeStateUnreadable(RuntimeStateLost, ValueError):
@@ -391,7 +413,10 @@ class _MarkedLeases:
     """What the markers say of the last document written: its lease revision and what it was not to lose."""
 
     revision: int = 0
-    open: set[str] = field(default_factory=set)
+    # What the leases, queue events, evidence and handoffs of that document amount to.
+    digests: set[str] = field(default_factory=set)
+    # The open runs, each with the card it is for.
+    open: dict[str, str] = field(default_factory=dict)
     handoffs: list[Any] = field(default_factory=list)
     # Markers that are there and do not say; they count once no other one does.
     unreadable: list[Path] = field(default_factory=list)
@@ -424,8 +449,10 @@ def _latest_marked_leases(state_path: Path, status_file: Path | None) -> _Marked
             latest = _MarkedLeases(revision)
         if revision == latest.revision:
             # Both were written from the same document, one of them perhaps a little later.
-            opened, handoffs = (mark[key] if isinstance(mark.get(key), list) else [] for key in ("open", "handoffs"))
-            latest.open |= {str(name) for name in opened}
+            opened = mark["open"] if isinstance(mark.get("open"), dict) else {}
+            handoffs = mark["handoffs"] if isinstance(mark.get("handoffs"), list) else []
+            latest.open |= {str(name): str(card or "") for name, card in opened.items()}
+            latest.digests |= {str(mark["digest"])} if mark.get("digest") else set()
             known = _handoff_digests(latest.handoffs)
             latest.handoffs += [key for key in handoffs if _record_digest(key) not in known]
     if not readable:
@@ -433,22 +460,33 @@ def _latest_marked_leases(state_path: Path, status_file: Path | None) -> _Marked
     return latest
 
 
-def _open_leases(document: Mapping[str, Any]) -> set[str]:
-    """Runs a copy of the file has to know of: one may still write, or left a worktree only its record ties to a card."""
+def _open_leases(document: Mapping[str, Any]) -> dict[str, str]:
+    """Runs a copy of the file has to know of, and whose they are.
+
+    One of those may still write, left a result nobody has taken over, or left a
+    worktree that only its record ties to a card.
+    """
     workers = document.get("workers") if isinstance(document.get("workers"), Mapping) else {}
     return {
-        str(run_id) for records, tracked in ((workers, True), (_pruned_evidence(document), False))
+        str(run_id): card_of_lease(record) for records, tracked in ((_pruned_evidence(document), False), (workers, True))
         for run_id, record in records.items()
         if isinstance(record, Mapping) and (
             _record_is_live(record) or (lease_is_owed(record) if tracked else delivery_is_unsettled(record))
-            or _held_worktrees(record)
+            or _worker_has_unresolved_deliverable(str(run_id), record) or _held_worktrees(record)
         )
     }
 
 
 def _handoff_list(keys: Any) -> list[Any]:
-    # What is no list counts as one thing that was seen there, unlike an entry of a list.
-    return keys if isinstance(keys, list) else [[keys]] if keys else []
+    # What is no list, however empty it looks, counts as one thing that was seen there, unlike an entry of a list.
+    return keys if isinstance(keys, list) else [] if keys is None else [[keys]]
+
+
+def _leases_digest(document: Mapping[str, Any]) -> str:
+    """Everything a save counts as a change of a lease."""
+    return _record_digest([
+        document.get("workers"), _queue_records(document), _pruned_evidence(document), document.get("pending_handoff_keys"),
+    ])
 
 
 def _marker_updates(state_path: Path, document: Any, status_file: Path | None) -> list[tuple[Path, dict[str, Any]]]:
@@ -460,8 +498,10 @@ def _marker_updates(state_path: Path, document: Any, status_file: Path | None) -
     known = document if isinstance(document, Mapping) else {}
     lease = {
         "lease_revision": known_revision if revision is None else revision,
-        "open": sorted(_open_leases(known)),
+        "open": dict(sorted(_open_leases(known).items())),
         "handoffs": _handoff_list(known.get("pending_handoff_keys")),
+        # A document that does not count its saves is held against what was open, not against its content.
+        "digest": None if revision is None else _leases_digest(known),
     }
     marked = _marked_sections(state_path)
     sections = (marked or set()) | _sections_marked_on_board(state_path, status_file) | _lease_sections_in(document)
@@ -539,6 +579,8 @@ def _leases_behind(document: Any, marked: _MarkedLeases) -> str | None:
             "(remove what is there once it is certain that this is the latest one)"
         )
     revision = _lease_revision(document)
+    if revision is not None and revision == marked.revision and marked.digests - {_leases_digest(document)}:
+        return f"is not what was last written, or damaged: its leases are others at the same lease revision {revision}"
     if revision is not None and revision < marked.revision:
         return f"is older than the last one written (lease revision {revision} instead of {marked.revision})"
     if revision is not None and revision > marked.revision:
@@ -547,10 +589,10 @@ def _leases_behind(document: Any, marked: _MarkedLeases) -> str | None:
     known = document if isinstance(document, Mapping) else {}
     records = [*known["workers"].items(), *_pruned_evidence(known).items()] if isinstance(known.get("workers"), Mapping) else []
     named = {
-        str(name) for run_id, record in records
-        for name in (run_id, *((record.get("run_id"), record.get("launched_run_id")) if isinstance(record, Mapping) else ()))
+        str(name): card_of_lease(record) for run_id, record in records if isinstance(record, Mapping)
+        for name in (record.get("launched_run_id"), record.get("run_id"), run_id)
     }
-    unknown = [f"run {name}" for name in sorted(marked.open - named)]
+    unknown = [f"run {name}" for name in sorted(marked.open) if named.get(name) != marked.open[name]]
     keys = known.get("pending_handoff_keys")
     if keys is None or isinstance(keys, list):
         kept = _handoff_digests(keys)
@@ -558,11 +600,29 @@ def _leases_behind(document: Any, marked: _MarkedLeases) -> str | None:
     return f"is older than the last one written, or damaged: it does not know of {', '.join(unknown)}" if unknown else None
 
 
+def _unusable_records(document: Any) -> str | None:
+    """The first lease in this document nobody could hold anyone to, and what is wrong with it."""
+    known = document if isinstance(document, Mapping) else {}
+    workers = known.get("workers") if isinstance(known.get("workers"), Mapping) else {}
+    for records in (workers, _pruned_evidence(known)):
+        for run_id, record in records.items():
+            fault = lease_fault(record)
+            if fault:
+                return f"run {run_id} {fault}"
+    return next(
+        (f"queue event {event_id} is not a record" for event_id, record in _queue_records(known).items()
+         if not isinstance(record, Mapping)), None,
+    )
+
+
 def state_file_fault(state_path: Path, document: Any, status_file: Path | None) -> str | None:
     """What is wrong with this document of ``state_path``: a lost section, or leases written to the file since."""
     missing = missing_lease_sections(state_path, document, status_file)
     if missing:
         return f"has lost {', '.join(missing)}"
+    unusable = _unusable_records(document)
+    if unusable:
+        return f"is damaged: {unusable}"
     marked = _latest_marked_leases(state_path, status_file)
     behind = _leases_behind(document, marked)
     if behind is not None:
@@ -658,6 +718,8 @@ def default_state() -> dict[str, Any]:
         "maintenance": {
             "worker_workspace_cleanup": {},
             "pruned_worker_evidence": {},
+            # Runs whose record is gone from both histories, oldest first.
+            "ended_runs": [],
         },
         "provider_pauses": {},
         "provider_pause_schema": 3,
@@ -740,6 +802,12 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     state.setdefault("maintenance", {})
     state["maintenance"].setdefault("worker_workspace_cleanup", {})
     state["maintenance"].setdefault("pruned_worker_evidence", {})
+    state["maintenance"].setdefault("ended_runs", [])
+    # Everyone after this looks in one place for the card of a lease.
+    for records in (state["workers"], state["maintenance"]["pruned_worker_evidence"]):
+        for record in records.values() if isinstance(records, dict) else ():
+            if isinstance(record, dict) and not str(record.get("task_id") or "").strip() and card_of_lease(record):
+                record["task_id"] = card_of_lease(record)
     state.setdefault("provider_pauses", {})
     state["provider_pause_schema"] = 3
     if not isinstance(state.get("deadlock_recovery"), dict):
@@ -843,6 +911,9 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
 
 
 _PRUNED_WORKER_EVIDENCE_LIMIT = 200
+_ENDED_RUNS_LIMIT = 2000
+# Which registration each place a record names had when it was first saved: [Git's directory for it, when it was made].
+_WORKTREE_MARKS = "worktree_registrations"
 _PRUNED_EVIDENCE_TRIGGERS = (
     "workspace_root",
     "worktree_path",
@@ -874,6 +945,7 @@ _PRUNED_EVIDENCE_FIELDS = (
     "cwd",
     "workspace_git_dir",
     "workspace_registered_at",
+    _WORKTREE_MARKS,
     "task_branch",
     "base_branch",
     "result_path",
@@ -1044,33 +1116,6 @@ def _worker_has_unresolved_deliverable(run_id: str, worker: Mapping[str, Any]) -
     return False
 
 
-def _extract_worker_task_id(worker: Mapping[str, Any]) -> str:
-    direct = str(worker.get("task_id") or "").strip()
-    if direct:
-        return direct
-    snapshot = worker.get("request_snapshot")
-    if isinstance(snapshot, Mapping):
-        snap_tid = str(snapshot.get("task_id") or "").strip()
-        if snap_tid:
-            return snap_tid
-        metadata = snapshot.get("metadata")
-        if isinstance(metadata, Mapping):
-            dispatch_tid = str(metadata.get("dispatch_task_id") or "").strip()
-            if dispatch_tid:
-                return dispatch_tid
-            snap_task = metadata.get("task")
-            if isinstance(snap_task, Mapping):
-                nested = str(snap_task.get("id") or "").strip()
-                if nested:
-                    return nested
-        top_task = snapshot.get("task")
-        if isinstance(top_task, Mapping):
-            nested = str(top_task.get("id") or "").strip()
-            if nested:
-                return nested
-    return ""
-
-
 def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] | None:
     snapshot = worker.get("request_snapshot")
     if not isinstance(snapshot, Mapping):
@@ -1079,6 +1124,8 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
     for key in ("task_id", "reason"):
         if snapshot.get(key) is not None:
             compact[key] = snapshot.get(key)
+    if "task_id" in snapshot:
+        compact.setdefault("task_id", None)  # Says that the request was about no card.
     metadata = snapshot.get("metadata")
     if isinstance(metadata, Mapping):
         compact_meta: dict[str, Any] = {}
@@ -1109,17 +1156,13 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
     return compact or None
 
 
-def _was_given_scopes(record: Mapping[str, Any]) -> bool:
-    snapshot = record.get("request_snapshot") if isinstance(record.get("request_snapshot"), Mapping) else {}
-    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    return claims_write_scopes(metadata.get("task")) or claims_write_scopes(snapshot.get("task"))
-
-
 def _is_pinned_pruned_evidence(run_id: str, record: Mapping[str, Any]) -> bool:
     return (
         _worker_pid_alive_or_unknown(record)
         # A chair wake-up without a card's scopes grants no write access, and no receipt will ever name it.
-        or (delivery_is_unsettled(record) and (record.get("role") != "chair" or _was_given_scopes(record)))
+        or (delivery_is_unsettled(record) and (
+            record.get("role") != "chair" or claims_write_scopes(task_given_to(record.get("request_snapshot")))
+        ))
         or _worker_has_unresolved_deliverable(run_id, record)
     )
 
@@ -1179,36 +1222,74 @@ def _command_dirs(command: Any) -> list[str]:
     ]
 
 
-def _held_worktrees(record: Mapping[str, Any]) -> set[tuple[str, str]]:
-    """The card and each worktree this attempt was given or worked in, while Git still has that worktree.
-
-    It can be anywhere by now, on any branch and with unsaved work in it. This
-    record is all that says whose that is.
-    """
-    task_id = _extract_worker_task_id(record)
-    if not task_id:
-        return set()
+def _given_worktrees(record: Mapping[str, Any]) -> tuple[dict[str, Any], set[str]]:
+    """The registrations a launch recorded, with when they were made, and the places it recorded them for."""
     snapshot = record.get("request_snapshot") if isinstance(record.get("request_snapshot"), Mapping) else {}
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    given = next((known for known in (record, metadata) if known.get("workspace_git_dir")), {})
-    registration = str(given.get("workspace_git_dir") or "")
-    # The one it was given is known by its registration; another one can have taken its name, or its place, since.
-    given_at = {
+    given: dict[str, Any] = {}
+    for known in (record, metadata):
+        if known.get("workspace_git_dir"):
+            registration = str(known["workspace_git_dir"])
+            given[registration] = given.get(registration) or known.get("workspace_registered_at")
+    places = {
         str(Path(str(known["workspace_root"])).expanduser().resolve())
-        for known in (record, metadata) if registration and known.get("workspace_root")
+        for known in (record, metadata) if given and known.get("workspace_root")
     }
-    held = {
-        _registration_at(path) for path in worker_workspace_paths(record) if str(path.resolve()) not in given_at
-    } - {"", registration}
-    made_at = given.get("workspace_registered_at")
-    if registration and (made_at is None or worktree_registered_at(registration) in (made_at, None)):
-        held.add(registration)
-    return {(task_id, name) for name in held if os.path.lexists(name)}
+    return given, places
+
+
+def _worktree_marks(record: Any) -> dict[str, list[Any]]:
+    marks = record.get(_WORKTREE_MARKS) if isinstance(record, Mapping) else None
+    return {
+        str(place): mark for place, mark in marks.items() if isinstance(mark, list) and len(mark) == 2
+    } if isinstance(marks, Mapping) else {}
+
+
+def _mark_worktrees(record: Any, *on_file: Any) -> Any:
+    """``record`` with the registration of the worktree at each place it names, as first seen.
+
+    A worktree can be moved after that. Then its place says nothing any more, or
+    leads to another one, while Git keeps the registration as long as the
+    worktree is not removed.
+    """
+    if not isinstance(record, Mapping):
+        return record
+    marks = _worktree_marks(record)
+    for known in reversed(on_file):
+        marks.update(_worktree_marks(known))
+    _, given_places = _given_worktrees(record)
+    for path in worker_workspace_paths(record):
+        # What the launch recorded for its own place is better than what is there by now.
+        if str(path) not in marks and str(path.resolve()) not in given_places:
+            registration = _registration_at(path)
+            if registration:
+                marks[str(path)] = [registration, worktree_registered_at(registration)]
+    return record if marks == _worktree_marks(record) else {**record, _WORKTREE_MARKS: marks}
+
+
+def worktrees_of_attempt(record: Mapping[str, Any]) -> list[str]:
+    """Git's registration of each worktree this attempt was given or worked in, as long as Git still has that worktree.
+
+    It can be anywhere by now and on any branch. Another one can have taken its
+    name since, or its place; that one says nothing about this attempt.
+    """
+    given, _ = _given_worktrees(record)
+    known = [*given.items(), *(tuple(mark) for mark in _worktree_marks(_mark_worktrees(record)).values())]
+    return sorted({
+        str(registration) for registration, made_at in known
+        if os.path.lexists(str(registration)) and (made_at is None or worktree_registered_at(registration) in (made_at, None))
+    })
+
+
+def _held_worktrees(record: Mapping[str, Any]) -> set[tuple[str, str]]:
+    """The card and each worktree of this attempt; this record is all that says whose unsaved work is in there."""
+    task_id = card_of_lease(record)
+    return {(task_id, registration) for registration in worktrees_of_attempt(record)} if task_id else set()
 
 
 def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: dict[str, Any]) -> None:
     """Leave the accountable part of a worker record behind when the record is dropped."""
-    task_id = _extract_worker_task_id(worker)
+    task_id = card_of_lease(worker)
     if not task_id and not _is_pinned_pruned_evidence(run_id, worker):
         return
     if not any(worker.get(key) for key in _PRUNED_EVIDENCE_TRIGGERS):
@@ -1452,8 +1533,8 @@ def _handoff_digests(keys: Any) -> dict[str, str]:
 
 def _baseline_of(document: Mapping[str, Any]) -> dict[str, dict[str, str]]:
     return {
-        "workers": _record_digests(document.get("workers")),
-        "evidence": _record_digests(_pruned_evidence(document)),
+        "workers": _record_digests(document.get("workers"), _lease_digest),
+        "evidence": _record_digests(_pruned_evidence(document), _lease_digest),
         "queue": _record_digests(_queue_records(document)),
         "handoffs": _handoff_digests(document.get("pending_handoff_keys")),
     }
@@ -1462,13 +1543,8 @@ def _baseline_of(document: Mapping[str, Any]) -> dict[str, dict[str, str]]:
 def _next_lease_revision(
     migrated: Mapping[str, Any], disk: Mapping[str, Any] | None, state_path: Path, status_file: Path | None,
 ) -> int:
-    def leases(document: Mapping[str, Any]) -> str:
-        return _record_digest([
-            document.get("workers"), _queue_records(document), _pruned_evidence(document), document.get("pending_handoff_keys"),
-        ])
-
     written = _lease_revision(disk)
-    if written is not None and leases(disk) == leases(migrated):
+    if written is not None and _leases_digest(disk) == _leases_digest(migrated):
         return written
     return max(written or 0, _latest_marked_leases(state_path, status_file).revision) + 1
 
@@ -1486,7 +1562,27 @@ def _latest_state(config: dict[str, Any], state_path: Path, fallback: dict[str, 
     if disk is None:
         _refuse_lost_state_file(state_path, _status_file_path(config), fallback)
     source = disk if disk is not None else fallback
-    return RuntimeState(migrate_state(source), baseline=_baseline_of(source))
+    return RuntimeState(migrate_state(source), baseline=_baseline_of(source), on_disk=disk is not None)
+
+
+def _current_lease(mine: Any, theirs: Any, known: str | None) -> Any:
+    """Which of two records of a run on file is the current one: that of a writer, or the one on file.
+
+    ``known`` is the digest of the record the writer has loaded, if it has. The
+    end of a run is final, whoever has seen it running since.
+    """
+    if is_terminal_worker(theirs) and not is_terminal_worker(mine):
+        return theirs
+    if known == _lease_digest(theirs):
+        return mine
+    # Someone else changed it. A process they started outranks this copy, and so does whatever happened later.
+    if (
+        known == _lease_digest(mine)
+        or (_record_is_live(theirs) or _is_launching(theirs)) and not _record_is_live(mine)
+        or worker_event_time(theirs) > worker_event_time(mine)
+    ):
+        return theirs
+    return mine
 
 
 def _merge_lease_records(
@@ -1494,56 +1590,62 @@ def _merge_lease_records(
     disk: Mapping[str, Any],
     baseline: Mapping[str, str] | None,
     released: set[str],
+    opened: set[str],
     *,
     orphaned: set[str],
-    evidence: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Three-way merge by record; returns (records to write, records dropped from disk)."""
+    """Three-way merge by run; returns (records to write, records dropped from disk).
+
+    Only a dispatch adds a run. Any other one this copy has and the file does not
+    is over: its record went where the runs that ended go, or never was a lease.
+    """
     known = baseline or {}
-    merged: dict[str, Any] = {}
-    for key, record in mine.items():
-        theirs = disk.get(key)
-        unchanged = key in known and _record_digest(record) == known[key]
-        if theirs is None:
-            # Someone else settled or replaced a record this state had loaded. Whatever
-            # this copy changed in it since is about a lease that no longer exists.
-            # A copy without a history finds that out from what a finished one leaves.
-            if _record_is_live(record) or key not in known and not (baseline is None and key in evidence):
-                merged[key] = record
-        elif unchanged:
-            merged[key] = theirs
-        elif _record_digest(theirs) != known.get(key) and (
-            ((_record_is_live(theirs) or _is_launching(theirs)) and not _record_is_live(record))
-            or (is_terminal_worker(theirs) and not is_terminal_worker(record))
-            # Without a history there is no telling who changed it, only which is the later one.
-            or (baseline is None and worker_event_time(theirs) > worker_event_time(record))
-        ):
-            # Both changed it. A process the other side started outranks this copy,
-            # and a finished attempt stays finished.
-            merged[key] = theirs
-        else:
-            merged[key] = record
+    merged = {
+        key: _current_lease(record, disk[key], known.get(key)) if key in disk else record
+        for key, record in mine.items() if key in disk or key in opened
+    }
     dropped: dict[str, Any] = {}
     for key, theirs in disk.items():
         if key in merged or key in released:
             continue
-        if key in mine:
-            dropped[key] = theirs
-        elif baseline is not None and known.get(key) == _record_digest(theirs):
+        if baseline is not None and known.get(key) == _lease_digest(theirs):
             # Loaded, then removed by this state. A running process outranks that.
             if _record_is_live(theirs):
                 merged[key] = theirs
             else:
                 dropped[key] = theirs
-        elif baseline is not None or not isinstance(theirs, Mapping) or (
-            _record_is_live(theirs) or lease_is_owed(theirs) and key not in orphaned
-        ):
+        elif baseline is not None or _record_is_live(theirs) or lease_is_owed(theirs) and key not in orphaned:
             # Not loaded, or changed since: another writer's lease. A document built
             # from scratch has no history, so it only yields to what is still going on or owed.
             merged[key] = theirs
         else:
             dropped[key] = theirs
     return merged, dropped
+
+
+def _merge_evidence(
+    mine: Mapping[str, Any],
+    disk: Mapping[str, Any],
+    baseline: Mapping[str, str] | None,
+    released: set[str],
+    on_file: set[str],
+) -> dict[str, Any]:
+    """What is left of the runs that ended. As with the leases, a copy only knows something about runs on file."""
+    known = baseline or {}
+    # On file neither here nor as a lease: only what was settled is ever evicted, so this copy's version is out of date.
+    evidence = {run_id: record for run_id, record in mine.items() if run_id in on_file}
+    for run_id, theirs in disk.items():
+        if run_id not in mine:
+            if run_id not in released and known.get(run_id) != _lease_digest(theirs):
+                evidence[run_id] = theirs
+            continue
+        record = mine[run_id]
+        # An end another writer accounted for stays accounted for.
+        if known.get(run_id) == _lease_digest(record) or known.get(run_id) != _lease_digest(theirs) and (
+            _is_pinned_pruned_evidence(run_id, record) or not _is_pinned_pruned_evidence(run_id, theirs)
+        ):
+            evidence[run_id] = theirs
+    return evidence
 
 
 _SETTLED_QUEUE_STATUSES = {"completed", "failed", "done"}
@@ -1583,7 +1685,9 @@ def _merged_handoffs(state: Mapping[str, Any], disk: Mapping[str, Any]) -> Any:
     recorded cannot say that there is none. What is no list says nothing at all
     and stays for the transfer to refuse, until a scan that saw it replaces it.
     """
-    mine, theirs = state.get("pending_handoff_keys") or [], disk.get("pending_handoff_keys") or []
+    mine, theirs = ([] if keys is None else keys for keys in (
+        state.get("pending_handoff_keys"), disk.get("pending_handoff_keys"),
+    ))
     known = state.baseline.get("handoffs", {}) if isinstance(state, RuntimeState) else {}
     if not isinstance(mine, list) or not isinstance(theirs, list):
         return deepcopy(mine if isinstance(mine, list) and _record_digest([theirs]) in known else theirs)
@@ -1606,36 +1710,23 @@ def _merge_disk_leases(
     config: dict[str, Any], state: dict[str, Any], migrated: dict[str, Any], disk: Mapping[str, Any],
 ) -> None:
     """Carry the leases and evidence other writers persisted into ``migrated``."""
-    baseline = state.baseline if isinstance(state, RuntimeState) else None
+    history = state if isinstance(state, RuntimeState) else None
     disk_workers = disk.get("workers") if isinstance(disk.get("workers"), Mapping) else {}
-    released = state.released if isinstance(state, RuntimeState) else set()
     disk_evidence = _pruned_evidence(disk)
+    released, opened = (history.released, history.opened) if history is not None else (set(), set())
     workers, dropped = _merge_lease_records(
         migrated.get("workers") or {},
         disk_workers,
-        baseline.get("workers", {}) if baseline is not None else None,
+        history.baseline.get("workers", {}) if history is not None else None,
         released,
-        orphaned=orphaned_leases(config, disk_workers) if baseline is None else set(),
-        evidence=disk_evidence,
+        opened,
+        orphaned=orphaned_leases(config, disk_workers) if history is None else set(),
     )
     mine = _pruned_evidence(migrated)
-    known = baseline.get("evidence", {}) if baseline is not None else {}
-    loaded = {*known, *(baseline.get("workers", {}) if baseline is not None else ())}
-    evidence = {
-        # Loaded, and on file neither here nor as a worker any more: only what was
-        # settled is ever evicted, so this copy's version of it is out of date.
-        run_id: record for run_id, record in mine.items()
-        if run_id not in loaded or run_id in disk_evidence or run_id in disk_workers or _record_is_live(record)
-    }
-    for run_id, record in disk_evidence.items():
-        if run_id in mine:
-            # An end another writer accounted for stays accounted for.
-            if known.get(run_id) == _record_digest(mine[run_id]) or (
-                delivery_is_unsettled(mine[run_id]) and not delivery_is_unsettled(record)
-            ):
-                evidence[run_id] = record
-        elif run_id not in released and known.get(run_id) != _record_digest(record):
-            evidence[run_id] = record
+    evidence = _merge_evidence(
+        mine, disk_evidence, history.baseline.get("evidence", {}) if history is not None else None, released,
+        {*disk_workers, *disk_evidence, *opened},
+    )
     migrated["workers"] = workers
     if evidence != mine:
         maintenance = dict(migrated.get("maintenance") or {})
@@ -1652,8 +1743,40 @@ def _merge_disk_leases(
             record_pruned_worker_evidence(migrated, run_id, worker)
 
 
+def _refuse_unusable_records(state: Mapping[str, Any]) -> None:
+    """A lease that lost its card would be nobody's, and its card free for the next one."""
+    unusable = _unusable_records(state)
+    if unusable:
+        raise RuntimeStateIncomplete(f"this copy of the runtime state is damaged: {unusable}; load it again")
+
+
+def _mark_leases(migrated: dict[str, Any], disk: Mapping[str, Any] | None) -> None:
+    """Add what a lease alone does not keep: where Git has its worktrees, and that it was there once its record is gone."""
+    on_file = disk or {}
+    disk_workers = on_file.get("workers") if isinstance(on_file.get("workers"), Mapping) else {}
+    disk_evidence = _pruned_evidence(on_file)
+
+    def marked(records: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            run_id: _mark_worktrees(record, disk_workers.get(run_id), disk_evidence.get(run_id))
+            for run_id, record in records.items()
+        }
+
+    migrated["workers"] = marked(migrated["workers"])
+    maintenance = dict(migrated["maintenance"])
+    maintenance["pruned_worker_evidence"] = marked(_pruned_evidence(migrated))
+    gone = [
+        run_id for run_id in (*disk_workers, *disk_evidence)
+        if run_id not in migrated["workers"] and run_id not in maintenance["pruned_worker_evidence"]
+    ]
+    maintenance["ended_runs"] = list(
+        dict.fromkeys([*_ended_runs(on_file), *_ended_runs(migrated), *gone])
+    )[-_ENDED_RUNS_LIMIT:]
+    migrated["maintenance"] = maintenance
+
+
 def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
-    """Persist ``state`` without erasing leases it was never told about.
+    """Persist ``state`` without erasing leases it was never told about, or adding any.
 
     Every saver goes through here, including operator tools holding a copy that
     is minutes old, so the merge belongs here and not in the callers. A copy may
@@ -1662,6 +1785,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     lost = set(_LEASE_SECTIONS) - _lease_sections_in(state) if isinstance(state, RuntimeState) else set()
     if lost:  # The merge would read it as "removed on purpose".
         raise RuntimeStateIncomplete(f"this copy of the runtime state has lost {', '.join(sorted(lost))}; load it again")
+    _refuse_unusable_records(state)
     prune_expired_reassignment_guards(state)
     migrated = migrate_state(state)
     state_path = _state_file_path(config)
@@ -1675,6 +1799,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
             _merge_disk_leases(config, state, migrated, disk)
             _merge_queue_records(state, migrated, disk)
             migrated["pending_handoff_keys"] = _merged_handoffs(state, disk)
+        _mark_leases(migrated, disk)
         migrated["lease_revision"] = _next_lease_revision(migrated, disk, state_path, _status_file_path(config))
         before = state_path.read_text(encoding="utf-8") if state_path.exists() else None
         # Called unconditionally on every tick, not only when something changed, so
@@ -1691,18 +1816,21 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
         write_state_digest(config, migrated)
     if isinstance(state, RuntimeState):
         state.on_disk = True
-        _advance_baseline(state, "workers", state.get("workers") or {}, migrated["workers"])
-        _advance_baseline(state, "evidence", _pruned_evidence(state), _pruned_evidence(migrated))
-        _advance_baseline(state, "queue", _queue_records(state), _queue_records(migrated))
+        state.opened.clear()
+        _advance_baseline(state, "workers", state.get("workers") or {}, migrated["workers"], _lease_digest)
+        _advance_baseline(state, "evidence", _pruned_evidence(state), _pruned_evidence(migrated), _lease_digest)
+        _advance_baseline(state, "queue", _queue_records(state), _queue_records(migrated), _record_digest)
         state.baseline["handoffs"] = _handoff_digests(state.get("pending_handoff_keys"))
 
 
-def _advance_baseline(state: RuntimeState, name: str, mine: Mapping[str, Any], written: Mapping[str, Any]) -> None:
+def _advance_baseline(
+    state: RuntimeState, name: str, mine: Mapping[str, Any], written: Mapping[str, Any], digest_of: Callable[[Any], str],
+) -> None:
     """After a save, "unchanged" means unchanged since what this state just wrote."""
     baseline = state.baseline.setdefault(name, {})
     for key, record in mine.items():
-        digest = _record_digest(record)
-        if key in written and _record_digest(written[key]) == digest:
+        digest = digest_of(record)
+        if key in written and digest_of(written[key]) == digest:
             baseline[key] = digest
         elif key not in written:  # The file no longer has it; saving again must not bring it back.
             baseline.setdefault(key, digest)
@@ -1779,7 +1907,7 @@ def save_watcher_state(
         return disk_state
 
 
-def persist_worker_lease(
+def open_worker_lease(
     config: dict[str, Any],
     state: dict[str, Any],
     run_id: str,
@@ -1789,7 +1917,12 @@ def persist_worker_lease(
     clear_pause_task_id: str | None = None,
     save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
-    """Persist a single worker lease under lock without overwriting unrelated disk state."""
+    """Put the lease of a new run on file; the only way to get one there.
+
+    A dispatch reserves it before the launch. Afterwards ``replace_run_id`` names
+    that reservation, and the run it became takes its place. Both have to be new:
+    a run that is on file, or was, is not started a second time.
+    """
     writer = save_fn or save_runtime_state
     state_path = _state_file_path(config)
     if state_path is None:
@@ -1797,13 +1930,59 @@ def persist_worker_lease(
     with _state_transaction(config, state_path, state):
         disk_state = _latest_state(config, state_path, state)
         workers = disk_state.setdefault("workers", {})
+        if disk_state.on_disk and run_id != replace_run_id and run_id in {
+            *workers, *_pruned_evidence(disk_state), *_ended_runs(disk_state),
+        }:
+            raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
         if replace_run_id and replace_run_id != run_id:
+            if disk_state.on_disk and not _is_launching(workers.get(replace_run_id)):
+                raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
             workers.pop(replace_run_id, None)
             disk_state.released.add(replace_run_id)
         workers[run_id] = deepcopy(worker_record)
+        disk_state.opened.add(run_id)
         if clear_pause_task_id:
             clear_dispatch_pause(disk_state, task_id=clear_pause_task_id, worker_run_id=run_id)
         writer(config, disk_state)
+        _lease_is_known(state, run_id, worker_record)
+
+
+def persist_worker_lease(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    run_id: str,
+    worker_record: dict[str, Any],
+    *,
+    save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+) -> bool:
+    """Persist what became of a run on file, without overwriting unrelated disk state.
+
+    Returns whether that is the current record now. It is not if the run is not
+    on file any more, has ended, or went on since ``state`` was loaded.
+    """
+    writer = save_fn or save_runtime_state
+    state_path = _state_file_path(config)
+    if state_path is None:
+        return False
+    with _state_transaction(config, state_path, state):
+        disk_state = _latest_state(config, state_path, state)
+        workers = disk_state.setdefault("workers", {})
+        if run_id not in workers:
+            return False
+        _refuse_unusable_records({"workers": {run_id: worker_record}})
+        known = state.baseline.get("workers", {}).get(run_id) if isinstance(state, RuntimeState) else None
+        if _current_lease(worker_record, workers[run_id], known) is not worker_record:
+            return False
+        workers[run_id] = deepcopy(worker_record)
+        writer(config, disk_state)
+        _lease_is_known(state, run_id, worker_record)
+    return True
+
+
+def _lease_is_known(state: dict[str, Any], run_id: str, record: Mapping[str, Any]) -> None:
+    """``state`` has just written this record itself, so it is no news to it."""
+    if isinstance(state, RuntimeState):
+        state.baseline.setdefault("workers", {})[run_id] = _lease_digest(record)
 
 
 def release_worker_lease(

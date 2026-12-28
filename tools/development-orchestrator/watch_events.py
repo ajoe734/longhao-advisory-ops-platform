@@ -37,6 +37,7 @@ from branch_routing import route_task
 from control_plane.domain.dispatch_policy import (
     DispatchDecision,
     ReadyDispatchPolicy,
+    branch_continued_by_owner,
     misnamed_card,
     resolve_dispatch_target,
 )
@@ -85,7 +86,7 @@ def _enrich_task_snapshot(raw_task: dict[str, Any], snap: dict[str, Any]) -> dic
     raw_version = raw_task.get("write_scope_version")
     snap["write_scope_version"] = 0 if raw_version is None else raw_version
     # The delivery compares these with the card, as it does for a scheduled dispatch.
-    for key in ("reviewed_sha", "merge_sha", "acceptance_review_request", "execution_branch"):
+    for key in ("reviewed_sha", "merge_sha", "acceptance_review_request", "execution_branch", "owner_transfer_id"):
         if key in raw_task:
             snap[key] = raw_task[key]
     return snap
@@ -162,7 +163,7 @@ def wakeup_needs_seat(reason: Any, metadata: Any, live: Mapping[str, Any] | None
 
 _DISPATCH_BINDING_FIELDS = (
     "task_class", "mutates_canonical", "eligible_agents", "candidate_sha", "candidate_generation", "candidate_branch",
-    "reviewed_sha", "merge_sha", "acceptance_review_request", "execution_branch",
+    "reviewed_sha", "merge_sha", "acceptance_review_request", "execution_branch", "owner_transfer_id",
 )
 
 
@@ -427,10 +428,7 @@ def _is_safe_execution_branch(branch: str) -> bool:
 def execution_branch_for_task(task_payload: dict[str, Any], lane: str, task_id_kebab: str) -> str:
     """Return a task override when it is safe for the generated shell commands."""
     fallback = f"{lane}/{task_id_kebab}"
-    configured_branch = task_payload.get("execution_branch")
-    if not isinstance(configured_branch, str):
-        return fallback
-    branch = configured_branch.strip()
+    branch = branch_continued_by_owner(task_payload)
     return branch if branch and _is_safe_execution_branch(branch) else fallback
 
 

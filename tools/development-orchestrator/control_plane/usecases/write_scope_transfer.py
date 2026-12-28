@@ -27,10 +27,15 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 from branch_routing import route_task
 from common import activity_log_archive_dir, deep_merge, hold_jsonl_lock
 from control_plane.domain.dispatch_policy import (
+    CardNotNamed,
+    card_of_lease,
+    cards_named_in,
+    cards_of_lease,
     claims_write_scopes,
     in_control_mode,
     is_failed_evidence_request,
     review_allows_current_merge,
+    task_given_to,
 )
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.worker_lifecycle import (
@@ -53,7 +58,7 @@ from control_plane.infra.runtime_repo import (
     state_file_existed,
     state_file_fault,
     worker_workspace_paths,
-    worktree_registered_at,
+    worktrees_of_attempt,
 )
 from control_plane.infra.task_board_repo import card_id_problem, parse_single_object, refuse_ambiguous_cards
 from control_plane.infra.worktree_maintenance import _pid_is_alive, active_worker_workspace_roots
@@ -1233,38 +1238,6 @@ def _pending_handoff_key_matches(entry: Any, task_ids: AbstractSet[str]) -> bool
     return True  # Unknown entry shape -> fail closed
 
 
-def _effective_worker_write_scopes(
-    worker: Mapping[str, Any],
-    board_task: Mapping[str, Any] | None,
-    *,
-    run_id: str,
-) -> list[str]:
-    scopes: list[str] = []
-    snapshot = worker.get("request_snapshot")
-    if isinstance(snapshot, Mapping):
-        metadata = snapshot.get("metadata")
-        if isinstance(metadata, Mapping):
-            snap_task = metadata.get("task")
-            if isinstance(snap_task, Mapping) and snap_task.get("write_scopes") is not None:
-                scopes.extend(
-                    validate_write_scopes_list(
-                        snap_task.get("write_scopes"),
-                        allow_empty=True,
-                        context=f"worker[{run_id}].request_snapshot.write_scopes",
-                    )
-                )
-    if isinstance(board_task, Mapping) and board_task.get("write_scopes") is not None:
-        tid = str(board_task.get("id") or worker.get("task_id") or "<unknown>").strip()
-        scopes.extend(
-            validate_write_scopes_list(
-                board_task.get("write_scopes"),
-                allow_empty=True,
-                context=f"{tid}.write_scopes",
-            )
-        )
-    return list(dict.fromkeys(scopes))
-
-
 def _explicit_task_branches(task: Mapping[str, Any]) -> set[str]:
     named = {str(task.get(key) or "").strip() for key in ("execution_branch", "candidate_branch")}
     return named - {"", "not_applicable"}
@@ -1369,24 +1342,21 @@ def is_registered_worktree(repo_root: Path, path: Path) -> bool:
     return registered_place((git_dir / registered).parent) == place
 
 
-def _current_place_of_worktree(repo_root: Path, worker: Mapping[str, Any]) -> Path | None:
-    """Where the worktree this attempt was given is registered now, or None if that is not known or it was removed."""
-    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
-    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    given = next((known for known in (worker, metadata) if known.get("workspace_git_dir")), None)
-    if given is None or not (repo_root / ".git").exists():
-        return None
-    registration = Path(str(given["workspace_git_dir"]))
-    if not registration.is_dir():
-        return None
-    made_at = given.get("workspace_registered_at")
-    if made_at is not None and made_at != worktree_registered_at(registration):
-        return None
-    try:
-        registered = (registration / "gitdir").read_text(encoding="utf-8").rstrip("\n")
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f"Cannot tell where the worktree registered as {registration} is: {exc}") from exc
-    return registered_place((registration / registered).parent)
+def _current_places_of_worktrees(repo_root: Path, worker: Mapping[str, Any]) -> list[Path]:
+    """Where the worktrees of this attempt are registered now; nothing for one that is not known or was removed."""
+    if not (repo_root / ".git").exists():
+        return []
+    places: list[Path] = []
+    for name in worktrees_of_attempt(worker):
+        registration = Path(name)
+        if not registration.is_dir():
+            continue
+        try:
+            registered = (registration / "gitdir").read_text(encoding="utf-8").rstrip("\n")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Cannot tell where the worktree registered as {registration} is: {exc}") from exc
+        places.append(registered_place((registration / registered).parent))
+    return places
 
 
 def _refuse_missing_registered_worktree(path: Path, task_id: str) -> None:
@@ -1604,7 +1574,7 @@ def _run_lease(
                 continue
             if _live_worker_pid(record, f"run {run_id}") is not None:
                 return "live", record
-            task = tasks_by_id.get(_extract_worker_task_ids(record)[0])
+            task = tasks_by_id.get(card_of_lease(record))
             closed = not tracked or str(record.get("status") or "").strip().lower() in TERMINAL_WORKER_STATUSES
             if closed and not delivery_is_unsettled(record) or delivery_receipt(key, record, task) is not None:
                 standing, found = "ended", record
@@ -1656,7 +1626,7 @@ def _lease_is_for_coordination(lease: Mapping[str, Any]) -> bool:
     """A chair or planning run looks after the board; without a card's scopes its lease is for no card in particular."""
     snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    if metadata.get("dispatch_role") in {"owner", "reviewer"} or claims_write_scopes(_extract_snapshot_task(snapshot)):
+    if metadata.get("dispatch_role") in {"owner", "reviewer"} or claims_write_scopes(task_given_to(snapshot)):
         return False
     return in_control_mode(metadata, lease.get("role"))
 
@@ -1667,8 +1637,7 @@ def _lease_scopes_are_current(lease: Mapping[str, Any], card: Mapping[str, Any])
     Scopes only change while nobody holds the card, so a lease from before a
     change has ended, whatever became of its receipt and its record.
     """
-    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
-    given = _extract_snapshot_task(snapshot) or {}
+    given = task_given_to(lease.get("request_snapshot")) or {}
     if (given.get("write_scope_version") or 0) != (card.get("write_scope_version") or 0):
         return False
     return all(scope in (card.get("write_scopes") or []) for scope in given.get("write_scopes") or [])
@@ -1740,7 +1709,7 @@ def guard_run_lease(
             f"Run {run_id} holds no lease: it ended long ago or was never dispatched. Wait for a new dispatch, "
             "or leave ORCH_RUN_ID out if this is not a dispatched run"
         )
-    leased_ids = _extract_worker_task_ids(lease)[1]
+    leased_ids = _cards_of(lease, f"the card of run {run_id}")
     if _lease_is_for_coordination(lease) or not leased_ids:
         return False
     task_id = str(args[0]).strip() if args else ""
@@ -1750,8 +1719,7 @@ def guard_run_lease(
         )
     card = tasks_by_id.get(task_id)
     if card is None:
-        snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
-        if claims_write_scopes(_extract_snapshot_task(snapshot)):
+        if claims_write_scopes(task_given_to(lease.get("request_snapshot"))):
             raise SystemExit(f"Run {run_id} was dispatched for {task_id}, which is not on the board")
         return False
     if _lease_scopes_are_current(lease, card):
@@ -1829,7 +1797,17 @@ def _check_worker_evidence_entry(
             f"{settle_delivery_hint(run_id, wtid)}"
         )
     _check_worker_deliverable_consumed(run_id, worker, wtid)
-    for wt_path in worker_workspace_paths(worker):
+    named = worker_workspace_paths(worker)
+    # Its worktree can have been moved, and another one made where it was.
+    for now_at in _current_places_of_worktrees(repo_root, worker):
+        if now_at in {registered_place(path.expanduser()) for path in named}:
+            continue
+        if str(now_at.resolve()) in active_roots:
+            raise SystemExit(
+                f"Cannot transfer write_scope: workspace {now_at} of {wtid} is still held by an active worker"
+            )
+        _check_registered_worktree_saved(repo_root, now_at, wtid, task, worker)
+    for wt_path in named:
         resolved_wt = str(wt_path.expanduser().resolve())
         if resolved_wt in active_roots:
             raise SystemExit(
@@ -1853,70 +1831,12 @@ def _check_worker_evidence_entry(
                 f"Cannot verify disappeared worktree {wt_path} for {wtid}"
             )
         _check_worker_worktree_clean(wt_path, wtid, task, worker=worker, repo_root=repo_root)
-    # Its worktree can have been moved, and another one made where it was.
-    now_at = _current_place_of_worktree(repo_root, worker)
-    if now_at is not None and now_at not in {registered_place(path.expanduser()) for path in worker_workspace_paths(worker)}:
-        if str(now_at.resolve()) in active_roots:
-            raise SystemExit(
-                f"Cannot transfer write_scope: workspace {now_at} of {wtid} is still held by an active worker"
-            )
-        _check_registered_worktree_saved(repo_root, now_at, wtid, task, worker)
 
-
-def _extract_worker_task_ids(worker: Mapping[str, Any]) -> tuple[str, set[str]]:
-    candidates: list[str] = []
-
-    def add(val: Any) -> None:
-        text = _task_id_text(val, f"the card of worker {worker.get('run_id') or '<unknown>'}")
-        if text and text not in candidates:
-            candidates.append(text)
-
-    add(worker.get("task_id"))
-    snapshot = worker.get("request_snapshot")
-    if isinstance(snapshot, Mapping):
-        add(snapshot.get("task_id"))
-        metadata = snapshot.get("metadata")
-        if isinstance(metadata, Mapping):
-            add(metadata.get("dispatch_task_id"))
-            snap_task = metadata.get("task")
-            if isinstance(snap_task, Mapping):
-                add(snap_task.get("id"))
-        top_task = snapshot.get("task")
-        if isinstance(top_task, Mapping):
-            add(top_task.get("id"))
-    primary = candidates[0] if candidates else ""
-    return primary, set(candidates)
-
-
-def _extract_event_task_ids(event: Mapping[str, Any]) -> tuple[str, set[str]]:
-    candidates: list[str] = []
-
-    def add(val: Any) -> None:
-        text = _task_id_text(val, f"the card of queued event {event.get('event_id') or '<no-id>'}")
-        if text and text not in candidates:
-            candidates.append(text)
-
-    add(event.get("task_id"))
-    metadata = event.get("metadata")
-    if isinstance(metadata, Mapping):
-        add(metadata.get("dispatch_task_id"))
-        meta_task = metadata.get("task")
-        if isinstance(meta_task, Mapping):
-            add(meta_task.get("id"))
-    top_task = event.get("task")
-    if isinstance(top_task, Mapping):
-        add(top_task.get("id"))
-    primary = candidates[0] if candidates else ""
-    return primary, set(candidates)
-
-
-def _extract_snapshot_task(obj: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    metadata = obj.get("metadata")
-    if isinstance(metadata, Mapping) and isinstance(metadata.get("task"), Mapping):
-        return metadata["task"]
-    if isinstance(obj.get("task"), Mapping):
-        return obj["task"]
-    return None
+def _cards_of(record: Mapping[str, Any], where: str, *, names: Callable[[Mapping[str, Any]], list[str]] = cards_of_lease) -> list[str]:
+    try:
+        return names(record)
+    except CardNotNamed as exc:
+        raise SystemExit(f"Cannot verify {where}: {exc}") from exc
 
 
 def _guard_third_party_activity(
@@ -2045,8 +1965,9 @@ def _guard_runtime_and_approvals(
             raise SystemExit(
                 f"Cannot verify worker lease {run_id!r} before write_scope transfer: malformed record"
             )
-        primary_wtid, all_wtids = _extract_worker_task_ids(worker)
-        matched_ids = sorted(all_wtids & id_set)
+        all_wtids = _cards_of(worker, f"the card of worker {run_id}")
+        primary_wtid = next(iter(all_wtids), "")
+        matched_ids = sorted(id_set.intersection(all_wtids))
         if matched_ids:
             for wtid in matched_ids:
                 _check_worker_evidence_entry(
@@ -2073,8 +1994,8 @@ def _guard_runtime_and_approvals(
         if holds_scope and norm_protected:
             snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
             snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-            snap_task = _extract_snapshot_task(snapshot)
-            board_matches = [lookup_tasks[tid] for tid in sorted(all_wtids) if tid in lookup_tasks]
+            snap_task = task_given_to(snapshot)
+            board_matches = [lookup_tasks[tid] for tid in all_wtids if tid in lookup_tasks]
             _guard_third_party_activity(
                 snap_task,
                 board_matches,
@@ -2100,8 +2021,9 @@ def _guard_runtime_and_approvals(
                 raise SystemExit(
                     f"Cannot verify pruned worker evidence {run_id!r}: malformed record"
                 )
-            primary_wtid, all_wtids = _extract_worker_task_ids(worker)
-            matched_ids = sorted(all_wtids & id_set)
+            all_wtids = _cards_of(worker, f"the card of worker {run_id}")
+            primary_wtid = next(iter(all_wtids), "")
+            matched_ids = sorted(id_set.intersection(all_wtids))
             if matched_ids:
                 for wtid in matched_ids:
                     _check_worker_evidence_entry(
@@ -2123,8 +2045,8 @@ def _guard_runtime_and_approvals(
             if holds_scope and norm_protected:
                 snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
                 snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-                snap_task = _extract_snapshot_task(snapshot)
-                board_matches = [lookup_tasks[tid] for tid in sorted(all_wtids) if tid in lookup_tasks]
+                snap_task = task_given_to(snapshot)
+                board_matches = [lookup_tasks[tid] for tid in all_wtids if tid in lookup_tasks]
                 _guard_third_party_activity(
                     snap_task,
                     board_matches,
@@ -2222,7 +2144,7 @@ def _guard_runtime_and_approvals(
         worker_tids: set[str] = set()
         if worker_run_id:
             for record in leases.get(worker_run_id, ()):
-                worker_tids |= _extract_worker_task_ids(record)[1]
+                worker_tids.update(_cards_of(record, f"the card of worker {worker_run_id}"))
             # A card with a receipt of this run had it too, also after the run left the history.
             worker_tids |= {
                 tid for tid, card in lookup_tasks.items()
@@ -2269,21 +2191,21 @@ def _guard_runtime_and_approvals(
             raise SystemExit(
                 f"Cannot verify event queue before write_scope transfer: malformed JSON at line {line_no}: {exc}"
             ) from exc
-        primary_etid, ev_task_ids = _extract_event_task_ids(event)
+        ev_task_ids = _cards_of(event, f"the card of queued event {event.get('event_id') or '<no-id>'}", names=cards_named_in)
         event_id = str(event.get("event_id") or "").strip()
         record = queue_events.get(event_id) if event_id else None
         rstatus = str(record.get("status") or "").strip().lower() if isinstance(record, dict) else ""
         if rstatus in {"completed", "failed"}:
             continue
-        matched_etids = sorted(ev_task_ids & id_set)
+        matched_etids = sorted(id_set.intersection(ev_task_ids))
         if matched_etids:
             raise SystemExit(
                 f"Cannot transfer write_scope: {matched_etids[0]} has queued event {event_id or '<no-id>'} not yet terminal"
             )
         if norm_protected:
             ev_meta = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
-            ev_snap_task = _extract_snapshot_task(event)
-            board_matches = [lookup_tasks[tid] for tid in sorted(ev_task_ids) if tid in lookup_tasks]
+            ev_snap_task = task_given_to(event)
+            board_matches = [lookup_tasks[tid] for tid in ev_task_ids if tid in lookup_tasks]
             _guard_third_party_activity(
                 ev_snap_task,
                 board_matches,
@@ -2293,7 +2215,7 @@ def _guard_runtime_and_approvals(
                 dispatch_access=str(ev_meta.get("dispatch_access") or ""),
                 reason=str(event.get("reason") or ""),
                 protected_scopes=norm_protected,
-                label=f"queued event {event_id or '<no-id>'} for {primary_etid or '<unknown>'}",
+                label=f"queued event {event_id or '<no-id>'} for {next(iter(ev_task_ids), '<unknown>')}",
             )
 
 

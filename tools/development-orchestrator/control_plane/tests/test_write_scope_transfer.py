@@ -5936,6 +5936,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
     def _r9_lease(self, cfg: dict, run_id: str, task_id: str = "UX5-ATTRIBUTION", **fields) -> None:
         """Put a running lease for ``run_id`` on disk, or change the one that is there."""
         state = runtime_repo.load_runtime_state(cfg)
+        if run_id not in state["workers"]:
+            state.opened.add(run_id)  # As a dispatch does; no other save adds a run.
         lease = state["workers"].setdefault(run_id, {
             "run_id": run_id, "task_id": task_id, "agent_id": "claude2", "mode": "codex", "status": "running",
             "pid": os.getpid(), "last_event_at": "2026-12-28T01:00:00Z",
@@ -8292,14 +8294,14 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         cfg, directory = self._r13_runtime_directory()
         self.assertTrue(self.transfer(transfer_id="r13-f3-lease").ok)
         state = runtime_repo.load_runtime_state(cfg)
-        persist = runtime.persist_worker_lease
+        reserve = runtime.open_worker_lease
 
         def lost_before_the_lease(*args, **kwargs):
             directory.rename(self.root / "aside")
-            return persist(*args, **kwargs)
+            return reserve(*args, **kwargs)
 
         with self._r4_delivery() as delivered, mock.patch.object(
-            runtime, "persist_worker_lease", side_effect=lost_before_the_lease
+            runtime, "open_worker_lease", side_effect=lost_before_the_lease
         ):
             ok, outcome, _ = self._r4_start(cfg, state, self._r4_request("UX5-BONUS", "codex2"))
         self.assertEqual((ok, outcome), (False, "resource_admission:runtime_state_unreadable"))
@@ -8936,11 +8938,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         )
         self._r12_git("worktree", "add", str(worktree), worker["task_branch"])
         known = self._r4_disk_workers()[run_id]
-        self.assertIsNone(write_scope_transfer._current_place_of_worktree(self.root, known))
+        self.assertEqual(write_scope_transfer._current_places_of_worktrees(self.root, known), [])
         known.pop("workspace_registered_at")
         known["request_snapshot"]["metadata"].pop("workspace_registered_at", None)
         self.assertEqual(
-            write_scope_transfer._current_place_of_worktree(self.root, known), elsewhere.resolve() / worktree.name,
+            write_scope_transfer._current_places_of_worktrees(self.root, known), [elsewhere.resolve() / worktree.name],
         )
 
     def test_r14_finding5_a_launch_records_its_worktree(self) -> None:
@@ -9366,6 +9368,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         """Settled history of other cards, newer than anything here."""
         state = runtime_repo.load_runtime_state(cfg)
         for number in numbers:
+            state.opened.add(f"o{number}")
             runtime_repo.record_pruned_worker_evidence(state, f"o{number}", {
                 "task_id": "OTHER", "status": "completed", "last_event_at": "2099-01-01T00:00:00Z",
                 "workspace_root": str(self.root),
@@ -10120,11 +10123,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             [sys.executable, "-c", (
                 "import json, sys; from control_plane.infra import runtime_repo as repo; cfg = json.loads(sys.argv[1]); "
                 "state = repo.load_runtime_state(cfg); repo.save_runtime_state(cfg, state); "
-                "print(json.dumps(sorted(state['workers'])))"
+                "print(json.dumps([*state['workers'], *state['maintenance']['pruned_worker_evidence']]))"
             ), json.dumps(cfg)],
             cwd=Path(runtime_repo.__file__).parents[2], capture_output=True, text=True, check=True,
         )
-        self.assertEqual(json.loads(restarted.stdout), [run_id])
+        self.assertIn(run_id, json.loads(restarted.stdout))
+        self.assertNotIn("run-a", json.loads(restarted.stdout))
         b = "UX5-BONUS"
         self._r5_command(cfg, "blocker", [b, "Over", "Claude"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
         self._r5_command(cfg, "assign", [b, "Codex2", "Codex"], TASK_METADATA_JSON=json.dumps({"status": "todo"}))
@@ -10220,8 +10224,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         self.write_raw_state(damaged)
                     self._r17_assert_state_refused(cfg, late, "r18-f3")
                     self._r8_refused(cfg, "progress", [b, "Still here"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
-                    self.write_raw_state(latest)
-                    self._r4_reload_and_save(cfg)
+                    self.write_raw_state(latest)  # The whole file is enough to go on from.
+                    runtime_repo.load_runtime_state(cfg)
                     self._r5_command(cfg, "progress", [b, "Going on"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
                     self.assertEqual(self._r13_runs(b), [run_id])
 
@@ -10334,6 +10338,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     case._r12_git("worktree", "remove", "--force", str(moved))
                     case._r12_git("worktree", "add", "--detach", str(moved), "origin/dev")
                     (moved / "someone-elses.py").write_text("x = 1\n", encoding="utf-8")
+                    (aside / "apps").mkdir(exist_ok=True)
                     res = case.transfer(transfer_id="r18-f5")
                     self.assertTrue(res.ok, res.error)
 
