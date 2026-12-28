@@ -73,6 +73,9 @@ def observer(row, code):
         nonlocal target
         if frame.f_code is code:
             target = frame
+            if event == "return" and code.co_name.startswith("test_uc08_b_n01_"):
+                row["keys"] = {label: str(frame.f_locals.get("key_" + suffix, ""))
+                               for suffix, label in zip("abc", ("delivered", "unknown", "failed"))}
             if event == "line":
                 row["lines"].append(frame.f_lineno)
             return trace
@@ -162,12 +165,16 @@ def check_effects(row):
         expected = 1 if "[original]" in row["node"] else 2
         require(list(operations.values()) == [["send"] + ["lookup"] * expected], "restore order")
     else:
-        require(sorted(operations.values(), key=len) ==
-                [["send"], ["send"] * 6, ["send"] + ["lookup"] * 7], "unsafe resend")
+        keys = row["keys"]
+        require(len(operations) == 3 and operations == {
+            keys["delivered"]: ["send"], keys["unknown"]: ["send"] + ["lookup"] * 7,
+            keys["failed"]: ["send"] * 6}, "unsafe resend")
         requests = [x for x in row["requests"] if x["method"] == "POST" and
                     x["path"].endswith(("/reconciliation", "/redrive"))]
         require([x["status"] for x in requests] == [403, 403, 202, 202, 202, 202], "recovery responses")
         require(all(x["key"] and x["version"] for x in requests), "command headers")
+        require(requests[2]["path"].endswith("/reconciliation") and requests[4]["path"].endswith("/redrive"),
+                "query before redrive")
         require(requests[-1]["replay"] == "true" and requests[-1]["key"] == requests[-2]["key"]
                 and requests[0]["path"] == requests[2]["path"] == requests[3]["path"]
                 and requests[1]["path"] == requests[4]["path"] == requests[5]["path"], "wrong original")
@@ -191,7 +198,9 @@ def linux_report(directory, meta):
             groups[name]["postgres"] = assess(pg)
             groups[name]["postgres_nodes"] = [r["node"] for r in pg]
     return dict(groups=groups, matrix=matrix(rows), effects=[
-        dict(node=r["node"], counts=dict(Counter(e["op"] for e in r["effects"])))
+        dict(node=r["node"], counts=dict(Counter(e["op"] for e in r["effects"])),
+             by_key={key: dict(Counter(e["op"] for e in r["effects"] if e["key"] == key))
+                     for key in sorted({e["key"] for e in r["effects"]})})
         for r in rows if "test_uc08_b_n01_" in r["node"] or "test_g18_" in r["node"]])
 
 

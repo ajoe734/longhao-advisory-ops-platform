@@ -63,6 +63,13 @@ jobs:
               sudo apt-get update
               sudo apt-get install -y postgresql-16
             fi
+            sudo systemctl stop postgresql || true
+            for dir in /usr/lib/postgresql/*; do
+              if [[ -d "$dir" && "$dir" != /usr/lib/postgresql/16 ]]; then
+                sudo mv "$dir" "$RUNNER_TEMP/disabled-pg-${dir##*/}"
+              fi
+            done
+            echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
             cp -r product/apps/api "$RUNNER_TEMP/api-pkg"
             python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/api-pkg"
           } 2>&1 | tee evidence/linux-install.log

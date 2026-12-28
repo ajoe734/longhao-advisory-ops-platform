@@ -1,7 +1,6 @@
 """Offline only. These records exercise the verifier, never the product."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -99,7 +98,8 @@ class Integrity(unittest.TestCase):
         requests = [dict(method="POST", version='"4"', path="/row/" + op, key=str(min(i, 4)),
                          status=403 if i < 2 else 202, replay="true" if i == 5 else None)
                     for i, op in enumerate(["reconciliation", "redrive"] + ["reconciliation"] * 2 + ["redrive"] * 2)]
-        row = dict(node="test_uc08_b_n01_sample", requests=requests, effects=events)
+        row = dict(node="test_uc08_b_n01_sample", requests=requests, effects=events,
+                   keys=dict(delivered="success", unknown="unknown", failed="failed"))
         d.check_effects(row)
         for item, key, bad in [(requests[0], "status", 202), (requests[-1], "key", "wrong"),
                                (requests[3], "version", None), (events[2], "op", "send")]:
@@ -111,7 +111,9 @@ class Integrity(unittest.TestCase):
 
     def test_pinned_markdown_extraction(self):
         source = subprocess.check_output(["git", "show", d.PIN + ":" + d.M09 +
-                                          "/ux5-delivery-subflow-behavior.md"], cwd=d.HERE)
+                                          "/ux5-delivery-subflow-behavior.md"],
+                                         cwd=d.HERE.parents[2] / "product"
+                                         if (d.HERE.parents[2] / "product/.git").exists() else d.HERE)
         probe = source.split(b"```python\n")[1].split(b"```")[0]
         self.assertEqual(hashlib.sha256(probe).hexdigest(), d.PROBE_SHA)
         compile(probe, "test_gaps.py", "exec")
