@@ -848,7 +848,10 @@ class Subscriptions:
             return {**sync, "state": "unknown", "receipt": None}
         return sync
 
-    def sync_active(self) -> None:
+    def sync_active(self, *, repository=None) -> None:
+        """Use the worker repository only for automatic activation, never alongside SQLite."""
+        if repository is not None and self._checkpoint:
+            raise ValueError("multiple activation stores")
         with self._lock, self._transaction():
             for key, record in tuple(self.records.items()):
                 tenant, app_id = key
@@ -857,6 +860,14 @@ class Subscriptions:
                 if not active:
                     continue
                 scope = (tenant, app_id, active)
+                if repository is not None:
+                    version, stored = repository.load(scope)
+                    if stored and stored["command"][1] != self._portfolio_refs(record):
+                        raise PlatformError(409, "activation_event_changed", "開通內容已變更，請核對原紀錄。")
+                    if stored:
+                        self.activations[scope] = stored
+                    else:
+                        self.activations.pop(scope, None)
                 previous = self._period_sync(record, active)
                 if previous:
                     self.sync[key] = previous
@@ -890,16 +901,25 @@ class Subscriptions:
                     if receipt is None:
                         previous["submitted_at"] = now
                         previous["next_check_at"] = now + RECHECK_INTERVAL
-                        self._reserve_send()
+                        if repository is None:
+                            self._reserve_send()
+                        else:
+                            version = repository.save(scope, previous, version)
                         try:
                             receipt = self.legendflow.submit(*scope, portfolios)
                         except Exception:
                             receipt = None  # A lost response is queried under this same period key.
                         backfilled_at = None
-                if not self._confirm(record, receipt, snapshot, portfolios, backfilled_at) and now >= previous["next_check_at"]:
+                confirmed = self._confirm(record, receipt, snapshot, portfolios, backfilled_at,
+                                          notify=repository is None)
+                if not confirmed and now >= previous["next_check_at"]:
                     # Only a scheduled check moves the plan; extra polls must not postpone the escalation.
                     previous.setdefault("escalation_required_at", now)
                     previous["next_check_at"] = now + RECHECK_INTERVAL
+                if repository is not None:
+                    repository.save(scope, self.activations[scope], version)
+                    if confirmed:
+                        self._notify_confirmation(record)
 
     @staticmethod
     def _portfolio_refs(record: Selection) -> tuple[str, ...]:
@@ -907,22 +927,26 @@ class Subscriptions:
         return (shared,) if shared else tuple(sorted(row["portfolio_ref"] for row in record.portfolios))
 
     def _confirm(self, record: Selection, receipt: dict | None, snapshot: ActivationSnapshot,
-                 portfolios: tuple[str, ...], backfilled_at) -> bool:
+                 portfolios: tuple[str, ...], backfilled_at, *, notify=True) -> bool:
         active = snapshot.active
         if not self._matches_receipt(record, receipt, active, portfolios):
             return False
         # A provider may also return the receipt directly from a slow submission.
         if backfilled_at is None and self._activation_snapshot(record) != snapshot:
             return False
-        self._record_confirmation(record, active, receipt, backfilled_at)
+        self._record_confirmation(record, active, receipt, backfilled_at, notify=notify)
         return True
 
-    def _record_confirmation(self, record: Selection, active: tuple[str, ...], receipt: dict, backfilled_at) -> None:
+    def _record_confirmation(self, record: Selection, active: tuple[str, ...], receipt: dict, backfilled_at, *, notify=True) -> None:
         key = (record.tenant_id, record.application_id)
         sync = self.activations[(*key, active)]
         self.activations[(*key, active)] = self.sync[key] = {
             **sync, "state": "acknowledged", "receipt": deepcopy(receipt), "backfilled_at": backfilled_at,
         }
+        if notify:
+            self._notify_confirmation(record)
+
+    def _notify_confirmation(self, record: Selection) -> None:
         match_inputs = self.world.service("M03", "matching_inputs")
         if match_inputs and record.handoff_id:
             match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])

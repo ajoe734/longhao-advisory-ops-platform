@@ -2509,3 +2509,47 @@ def test_pending_first_send_rechecks_contract_after_outage(pg_env, clock):
     with pytest.raises(CheckViolation, match="effective same-tenant contract"), _worker_tx(pg_env["worker_dsn"], tenant) as db:
         _store(db, tenant, app_id, dict(pending, state="unknown", submitted_at=clock.at, last_checked_at=clock.at))
     assert _load(pg_env, tenant, app_id) == pending
+
+
+def test_worker_repository_reserves_before_send_and_recovers_across_instances(pg_env, clock):
+    from modules.subscriptions.postgres_repository import PostgresActivationRepository
+    from longhao_platform.types import PlatformError
+
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app_id, right, _ = _bound_application(pg_env)
+    scope = str(tenant), str(app_id), (right,)
+
+    def repository():
+        return PostgresActivationRepository(lambda: psycopg.connect(pg_env["worker_dsn"]))
+
+    def instance():
+        return _LiveSync(tenant, fa["customer_1"], app_id, right)
+
+    first, second = instance(), instance()
+    first.legendflow.mode = "unknown"
+    sends = []
+
+    def lost_response(*args):
+        version, saved = repository().load(scope)
+        assert version == 1 and saved["state"] == "unknown"
+        sends.append(args)
+        raise TimeoutError
+
+    first.legendflow.submit = lost_response
+    first.sync_active(repository=repository())
+    assert len(sends) == 1
+    version, unanswered = repository().load(scope)
+    assert unanswered == _in_memory(first)
+    assert repository().load((str(pg_env["b"]["tenant_id"]), *scope[1:])) == (0, {})
+    second.legendflow.acknowledge(*sends[0])
+    second.sync_active(repository=repository())
+    assert not second.legendflow.submissions
+    assert _in_memory(second)["state"] == "acknowledged"
+    for stale in (0, version):
+        with pytest.raises(PlatformError, match="開通紀錄") as conflict:
+            repository().save(scope, unanswered, stale)
+        assert conflict.value.code == "activation_version_conflict"
+    first.sync_active(repository=repository())
+    assert _in_memory(first) == _in_memory(second) == repository().load(scope)[1]
+    assert len(sends) == 1
