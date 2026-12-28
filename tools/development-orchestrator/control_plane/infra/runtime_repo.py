@@ -173,13 +173,25 @@ def lease_started_elsewhere(state: Mapping[str, Any], run_id: str, record: Mappi
 
     A loaded state that already saw this exact record removed it on purpose. A
     state without load history cannot have done that, so for that one every
-    lease counts until its attempt and its delivery are over.
+    lease counts that someone may still act on.
     """
     if _worker_pid_alive_or_unknown(record) or record.get("delivery_phase") == "delivering":
         return True
     if not isinstance(state, RuntimeState):
-        return not is_terminal_worker(record) or delivery_is_unsettled(record)
+        return lease_is_owed(record)
     return state.baseline.get("workers", {}).get(run_id) != _record_digest(record)
+
+
+def lease_is_owed(record: Mapping[str, Any]) -> bool:
+    """Whether something is still to come of a lease without a process: a report, a decision or a retry.
+
+    A process that is gone counts as well until its exit has been dealt with.
+    """
+    return (
+        delivery_is_unsettled(record)
+        or str(record.get("status") or "").strip().lower() in {"retry_backoff", "waiting_approval", "suspended_approval"}
+        or record.get("pid") is not None and is_active_worker(record)
+    )
 
 
 def lease_was_loaded(state: Mapping[str, Any], run_id: str) -> bool:
@@ -1223,10 +1235,10 @@ def _merge_lease_records(
             else:
                 dropped[key] = theirs
         elif baseline is not None or not isinstance(theirs, Mapping) or (
-            _record_is_live(theirs) or not is_terminal_worker(theirs) or delivery_is_unsettled(theirs)
+            _record_is_live(theirs) or lease_is_owed(theirs)
         ):
             # Not loaded, or changed since: another writer's lease. A document built
-            # from scratch has no history, so it only outranks attempts that are over.
+            # from scratch has no history, so it only yields to what is still going on or owed.
             merged[key] = theirs
         else:
             dropped[key] = theirs

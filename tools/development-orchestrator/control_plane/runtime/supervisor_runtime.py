@@ -2727,9 +2727,13 @@ def _same_task_delivery_conflict(
         if isinstance(worker, Mapping)
     ):
         return "dispatch_event_already_delivered"
-    if queue_event_id and (from_queue or lease_was_loaded(state, str(parent_run_id))) and (
-        str(disk_events.get(queue_event_id, {}).get("status") or "") in {"completed", "failed"}
-        or not any(event.get("event_id") == queue_event_id for event in load_event_queue(config))
+    event_status = str(disk_events.get(queue_event_id, {}).get("status") or "")
+    known = from_queue or lease_was_loaded(state, str(parent_run_id))
+    if queue_event_id and (
+        event_status in {"completed", "failed"} and (known or parent_run_id in raw_disk_workers)
+        # Without a history of its own the state cannot have put the event back into the queue.
+        or from_queue and not isinstance(state, RuntimeState) and event_status in {"started", "manual_pending"}
+        or known and not any(event.get("event_id") == queue_event_id for event in load_event_queue(config))
     ):
         return "dispatch_event_already_delivered"
     if is_read_only and not _is_unscoped_planning_owner(request.reason, request.metadata or {}):
@@ -2796,12 +2800,18 @@ def _attempt_already_followed(
 ) -> bool:
     """Whether another copy of the state already closed this attempt or started its successor.
 
-    Only a loaded state can be such a copy; the file says nothing about one that
-    was never read from it.
+    An attempt that was pruned is over for everyone. Otherwise only a loaded
+    state can be an older copy of what the file says is over; one that was never
+    read from it still gives way to a successor someone may be working on.
     """
     workers = _dict_records(state.get("workers"))
+    if parent_run_id in evidence:
+        return True
     if not isinstance(state, RuntimeState):
-        disk_workers, evidence = {}, {}
+        disk_workers, evidence = (
+            {run_id: record for run_id, record in records.items() if lease_started_elsewhere(state, run_id, record)}
+            for records in (disk_workers, evidence)
+        )
     if any(
         record.get("parent_run_id") == parent_run_id
         for record in [*workers.values(), *disk_workers.values(), *evidence.values()]
@@ -2811,7 +2821,7 @@ def _attempt_already_followed(
     if parent is not None:
         return is_terminal_worker(parent)
     # Loaded from the file and gone since: whoever removed it had settled it.
-    return parent_run_id in evidence or lease_was_loaded(state, parent_run_id)
+    return lease_was_loaded(state, parent_run_id)
 
 
 def _snapshot_task(worker: Mapping[str, Any]) -> Mapping[str, Any]:
