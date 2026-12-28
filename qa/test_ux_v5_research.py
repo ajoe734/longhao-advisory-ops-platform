@@ -1139,7 +1139,10 @@ def test_return_batch_expires_between_reservations(desk, monkeypatch):
     assert len(desk.provider._sessions) == 1 and desk.count() == (1, 0, 0)
 
 
-@pytest.mark.parametrize("case", ["lost_failed", "lost_bundle", "worker_content", "lost_ok", "worker_ok"])
+@pytest.mark.parametrize("case", [
+    "lost_failed", "lost_bundle", "worker_content", "lost_ok", "worker_ok",
+    "lost_failure_first", "worker_failure_first",
+])
 def test_manual_evidence_before_query(desk, monkeypatch, case):
     from workers.tasks.report_signature import tasks
 
@@ -1162,7 +1165,10 @@ def test_manual_evidence_before_query(desk, monkeypatch, case):
         assert tasks.SignatureExpiryReconciler(repo, desk.provider).run_once("expiry").manual_review == 1
     changes = {"lost_bundle": {"bundle_manifest_sha256": "f" * 64},
                "worker_content": {"report_content_sha256": "f" * 64}}
-    assert desk.answer(version, session, signed_at=signed_at, **changes.get(case, {})) == "quarantined"
+    if case.endswith("_failure_first"):
+        assert desk.answer(version, session, result="failed") == "quarantined"
+    else:
+        assert desk.answer(version, session, signed_at=signed_at, **changes.get(case, {})) == "quarantined"
     if case == "lost_failed":
         desk.provider.settle(ref, "failed")
     if case.endswith("_ok"):
