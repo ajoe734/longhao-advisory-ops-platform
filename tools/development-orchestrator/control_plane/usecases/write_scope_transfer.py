@@ -44,13 +44,14 @@ from control_plane.infra.runtime_repo import (
     delivery_receipt,
     late_result_state,
     launch_record_path,
-    missing_lease_sections,
     read_state_document,
     receipt_is_ending,
     refuse_incomplete_state,
     result_is_consumed,
     runtime_state_lock,
     state_file_existed,
+    state_file_fault,
+    worktree_registered_at,
 )
 from control_plane.infra.task_board_repo import card_id_problem, parse_single_object, refuse_ambiguous_cards
 from control_plane.infra.worktree_maintenance import _pid_is_alive, active_worker_workspace_roots
@@ -1396,18 +1397,6 @@ def is_registered_worktree(repo_root: Path, path: Path) -> bool:
     return registered_place((git_dir / registered).parent) == place
 
 
-def worktree_registered_at(registration: str | Path) -> int | None:
-    """When Git made this registration; moving the worktree or changing its branch leaves that alone.
-
-    A removed worktree's directory name goes to the next one made at that place,
-    so the name alone does not say which of the two it is.
-    """
-    try:
-        return (Path(registration) / "commondir").stat().st_mtime_ns
-    except OSError:
-        return None
-
-
 def _current_place_of_worktree(repo_root: Path, worker: Mapping[str, Any]) -> Path | None:
     """Where the worktree this attempt was given is registered now, or None if that is not known or it was removed."""
     snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
@@ -1671,7 +1660,7 @@ def receipts_awaiting_settlement(
         return {str(run_id) for run_id in receipts}  # Nobody can tell which ones are still needed.
     if (
         state_file_existed(state_file, status_file) if runtime_state is None
-        else missing_lease_sections(state_file, runtime_state, status_file)
+        else state_file_fault(state_file, runtime_state, status_file)
     ):
         return {str(run_id) for run_id in receipts}
     maintenance = (runtime_state or {}).get("maintenance")
@@ -2063,11 +2052,11 @@ def _guard_runtime_and_approvals(
         raise SystemExit(
             f"Cannot verify active worker leases before write_scope transfer: {state_file} is empty"
         )
-    lost_sections = missing_lease_sections(state_file, runtime_state, status_file)
-    if lost_sections:
+    fault = state_file_fault(state_file, runtime_state, status_file)
+    if fault:
         raise SystemExit(
-            f"Cannot verify active worker leases before write_scope transfer: {', '.join(lost_sections)} "
-            f"must be an object in {state_file}"
+            f"Cannot verify active worker leases before write_scope transfer: {state_file} {fault}; "
+            "each section must be an object and the file the latest one written"
         )
     workers = runtime_state.get("workers")
     if not isinstance(workers, dict):

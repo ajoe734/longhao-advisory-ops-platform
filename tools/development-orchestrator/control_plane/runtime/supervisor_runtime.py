@@ -143,6 +143,7 @@ from control_plane.infra.runtime_repo import (
     persist_worker_lease,
     queue_event_record,
     launch_record_path,
+    orphaned_leases,
     read_state_document,
     record_pruned_worker_evidence,
     refuse_incomplete_state,
@@ -1445,13 +1446,16 @@ def ensure_execution_workspace(
         workspace, branch, base_branch, source = ensure_coordination_workspace(config, request)
         _provision_worktree_node_modules(repo_root, workspace)
         return workspace, branch, base_branch, source
-    if not request.task_id or mode == "planning":
+    is_reviewer = task_role_for_dispatch_reason(request.reason) == "reviewer"
+    candidate = _snapshot_task({"request_snapshot": {"metadata": request.metadata}}).get("candidate_sha")
+    # A locked candidate is reviewed in a checkout of its own, also on a planning card.
+    if not request.task_id or mode == "planning" and not (is_reviewer and candidate not in (None, "", "not_applicable")):
         return repo_root, None, None, None
 
     base_branch = routing.base_branch if routing else "dev"
     base = _worker_worktree_base(config, repo_root)
 
-    if task_role_for_dispatch_reason(request.reason) == "reviewer":
+    if is_reviewer:
         return ensure_reviewer_review_workspace(config, repo_root, request, base, base_branch)
 
     branch = _execution_branch(repo_root, request)
@@ -1719,33 +1723,46 @@ def summarize_runtime(state: dict[str, Any], approval_state: dict[str, Any]) -> 
     }
 
 
+_APPROVAL_IDENTIFIERS = ("approval_id", "worker_run_id", "task_id")
+
+
 def _read_approvals(config: dict[str, Any], *, complete: bool = False) -> dict[str, list[dict[str, Any]]]:
     """The approval queue as written; raises ``ValueError`` if it can be read in more than one way.
 
     ``load_approval_state`` repairs what it can and takes the last of two equal
     keys, so it can miss a request that is still open. ``complete`` also refuses
-    a file without one of its sections, which says nothing about what was in it.
-    Identifiers come back without blanks around them.
+    a file that is missing, blank or without one of its sections, which says
+    nothing about what was in it. Identifiers come back without blanks around them.
     """
     try:
         text = config_path(config, "approval_queue").read_text(encoding="utf-8")
     except FileNotFoundError:
         text = ""
-    document = parse_single_object(text) if text.strip() else {"pending": [], "history": []}
+    document = parse_single_object(text) if text.strip() else {}
     approvals: dict[str, list[dict[str, Any]]] = {}
     for section in ("pending", "history"):
         items = document.get(section, None if complete else [])
         if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
             raise ValueError(f"approval queue section {section} is not a list of records")
         for item in items:
-            for key in ("approval_id", "worker_run_id", "task_id"):
+            for key in _APPROVAL_IDENTIFIERS:
                 if not isinstance(item.get(key), (str, type(None))):
                     raise ValueError(f"approval queue: {key} {item.get(key)!r} is not text")
         approvals[section] = [
-            {**item, **{key: (item.get(key) or "").strip() for key in ("approval_id", "worker_run_id", "task_id")}}
-            for item in items
+            {**item, **{key: (item.get(key) or "").strip() for key in _APPROVAL_IDENTIFIERS}} for item in items
         ]
     return approvals
+
+
+def _approvals_by_run(items: Any) -> dict[str, list[dict[str, Any]]]:
+    """Entries of the approval queue by the attempt they are about, with the identifiers as everyone else reads them."""
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    for item in items or []:
+        plain = {**item, **{key: item[key].strip() for key in _APPROVAL_IDENTIFIERS if isinstance(item.get(key), str)}}
+        if plain.get("worker_run_id"):
+            # Deciding about an entry takes its identifier as it was written.
+            by_run.setdefault(plain["worker_run_id"], []).append({**plain, "recorded_approval_id": item.get("approval_id")})
+    return by_run
 
 
 def _approvals_are_complete(config: dict[str, Any]) -> bool:
@@ -2710,13 +2727,16 @@ def _same_task_delivery_conflict(
     except (OSError, ValueError):
         return "resource_admission:runtime_state_unreadable"
     workers = state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
+    given_up = _orphaned_leases(config, state, raw_disk_workers)
     disk_workers = {
         run_id: worker for run_id, worker in raw_disk_workers.items()
-        if run_id in workers or lease_started_elsewhere(state, run_id, worker)
+        if run_id in workers or run_id not in given_up and lease_started_elsewhere(state, run_id, worker)
     }
     if parent_run_id is not None:
         if _attempt_already_followed(
-            state, parent_run_id, raw_disk_workers, {**disk_evidence, **_pruned_worker_evidence(state)}
+            state, parent_run_id,
+            {run_id: worker for run_id, worker in raw_disk_workers.items() if run_id not in given_up},
+            {**disk_evidence, **_pruned_worker_evidence(state)},
         ):
             return "dispatch_event_already_delivered"
     elif queue_event_id and any(
@@ -2757,6 +2777,31 @@ def _same_task_delivery_conflict(
     if _delivery_in_the_way(unaccounted, str(request.task_id), task, task_map):
         return "resource_admission:delivery_unsettled"
     return None
+
+
+def _orphaned_leases(
+    config: dict[str, Any], state: Mapping[str, Any], disk_workers: Mapping[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Leases ``poll_workers`` would drop, for a state that was never loaded and so was not polled either."""
+    given_up = set() if isinstance(state, RuntimeState) else orphaned_leases(config, disk_workers)
+    return {run_id: disk_workers[run_id] for run_id in given_up}
+
+
+def _give_up_orphaned_leases(config: dict[str, Any], state: dict[str, Any], task_id: str) -> None:
+    """End them on file before the next lease of the card is: only one run may write to the board for it."""
+    for run_id, worker in _orphaned_leases(config, state, _load_disk_leases(config)[0]).items():
+        if _worker_task_id(worker) != task_id:
+            continue
+        message = "Dropped orphaned worker after its queue event disappeared; its card is dispatched again."
+        persist_worker_lease(
+            config, state, run_id,
+            {**worker, "status": "superseded", "last_event_at": utc_now(), "last_error": message},
+            save_fn=save_runtime_state,
+        )
+        write_activity_log(config, {
+            "type": "worker_reaped", "provider": worker.get("provider"), "task_id": task_id, "message": message,
+            "worker_run_id": run_id,
+        })
 
 
 def _delivery_in_the_way(
@@ -3015,11 +3060,20 @@ def _execution_branch_changed(config: dict[str, Any], request: DeliveryRequest, 
     return _execution_branch(repo_root, request) != _execution_branch(repo_root, now)
 
 
-def _use_mode_of_role(request_metadata: dict[str, Any]) -> None:
-    """An owner or reviewer works on the card, whatever mode the event named; only planning cards are planned."""
-    if in_control_mode(request_metadata):
-        task = request_metadata.get("task") if isinstance(request_metadata.get("task"), Mapping) else {}
-        request_metadata["mode"] = "planning" if str(task.get("task_class") or "").lower() == "planning" else "execution"
+def _is_planning_card(task: Mapping[str, Any]) -> bool:
+    return str(task.get("task_class") or "").strip().lower() == "planning"
+
+
+def _use_mode_of_card(request_metadata: dict[str, Any], live_task: Mapping[str, Any] | None) -> None:
+    """An owner or reviewer works on the card as it is now, whatever mode and class the event named."""
+    given = request_metadata.get("task")
+    if live_task is not None and isinstance(given, Mapping) and given.get("task_class") != live_task.get("task_class"):
+        request_metadata["task"] = {**given, "task_class": live_task.get("task_class")}
+    task = live_task if live_task is not None else given if isinstance(given, Mapping) else {}
+    if _is_planning_card(task):
+        request_metadata["mode"] = "planning"
+    elif in_control_mode(request_metadata):
+        request_metadata["mode"] = "execution"
 
 
 def start_worker_for_request(
@@ -3075,8 +3129,6 @@ def start_worker_for_request(
         request_metadata.pop(name, None)
     if request_metadata.get("dispatch_role") != role:
         request_metadata.pop("dispatch_role", None)
-    if role:
-        _use_mode_of_role(request_metadata)
     exclude_run_ids = frozenset({parent_run_id}) if due_retry_parent is not None and parent_run_id else frozenset()
     if request.task_id and not role:
         live_status = _load_dispatch_board(config)
@@ -3119,10 +3171,12 @@ def start_worker_for_request(
             if takes_current_scopes:
                 queued_task = build_dispatch_event(live_task, decision.target_agent, request.reason, live_map)["task"]
                 request_metadata["task"] = queued_task
-            _use_mode_of_role(request_metadata)
+            reclassified = _is_planning_card(queued_task) != _is_planning_card(live_task)
+            _use_mode_of_card(request_metadata, live_task)
+            queued_task = request_metadata["task"]
             # The queued text may still tell an owner to branch and commit, quote scopes the card had
             # then, or be about looking after the board.
-            if role == "reviewer" or takes_current_scopes or is_control_run:
+            if role == "reviewer" or takes_current_scopes or is_control_run or reclassified:
                 request.message = render_wakeup_message(
                     config,
                     {"task_id": request.task_id, "reason": request.reason, "task": queued_task},
@@ -3182,6 +3236,7 @@ def start_worker_for_request(
             return False, "resource_admission:board_unreadable", None
         task_map = task_index_from_status(config, status)
         task = task_map.get(request.task_id)
+        _use_mode_of_card(request_metadata, task)
         snapshot_task = request_metadata.get("task") or {}
         if task is None and (acceptance_owner_dispatch or snapshot_task.get("acceptance_review_request") is not None):
             return False, "dispatch_acceptance_review_changed", None
@@ -3429,6 +3484,8 @@ def start_worker_for_request(
                 error = dispatch_contract_error(current_map, target)
                 if error:
                     return False, error, None
+                if current_live is not None and _is_planning_card(current_live) != (request_metadata.get("mode") == "planning"):
+                    return False, "resource_admission:task_class_changed", None  # The workspace is the one for the other class.
                 current_task_check = current_map.get(request.task_id)
                 if (
                     role == "reviewer"
@@ -3540,6 +3597,7 @@ def start_worker_for_request(
                 "publish_branch": routing.publish_branch if routing else None,
             }
             try:
+                _give_up_orphaned_leases(config, state, request.task_id)
                 persist_worker_lease(
                     config,
                     state,
@@ -7103,6 +7161,8 @@ def _resume_refusal(
         return "dispatch_role_contract_changed"
     if _write_scope_drifted(snapshot, task) or _writability_changed(snapshot, task):
         return "dispatch_write_scope_changed"
+    if "task_class" in snapshot and _is_planning_card(snapshot) != _is_planning_card(task):
+        return "dispatch_role_contract_changed"  # A planned card is worked on elsewhere than an implemented one.
     if role == "reviewer" and any(
         snapshot.get(key) != task.get(key) for key in ("candidate_sha", "candidate_generation")
     ):
@@ -7184,7 +7244,7 @@ def handle_worker_approval_state(
             worker["last_event_at"] = utc_now()
             worker["last_error"] = "Worker exited while waiting for approval."
             for approval in pending:
-                approval_id = approval.get("approval_id")
+                approval_id = approval.get("recorded_approval_id") or approval.get("approval_id")
                 if not approval_id:
                     continue
                 try:
@@ -7344,6 +7404,20 @@ def handle_worker_approval_state(
     current_status = worker.get("status")
     if current_status not in {"waiting_approval", "suspended_approval"}:
         return False, changed
+    if not alive and not resolved and _awaited_approval_id(worker) and worker_supports_approval_resume(worker):
+        # The request was on file once, so a queue without it is a new one, and nobody has decided about it.
+        if worker.get("lost_approval_logged"):
+            return True, changed
+        worker.update(status="suspended_approval", lost_approval_logged=True)
+        write_activity_log(config, {
+            "type": "worker_approval_missing", "provider": worker.get("provider"), "task_id": worker.get("task_id"),
+            "worker_run_id": worker["run_id"], "approval_id": _awaited_approval_id(worker),
+            "message": (
+                f"The approval queue has no entry for {_awaited_approval_id(worker)}, which this attempt waits for. "
+                "Restore the queue, or assign the card again to give the attempt up."
+            ),
+        })
+        return True, True
 
     worker["deferred_action"] = None
     worker["deferred_tool_use"] = None
@@ -7654,16 +7728,8 @@ def poll_workers(
     redispatch_statuses = redispatch_candidate_statuses(config)
     active_worker_statuses = set(ACTIVE_RUNTIME_STATUSES)
     approvals_complete = _approvals_are_complete(config)
-    pending_by_run: dict[str, list[dict[str, Any]]] = {}
-    resolved_by_run: dict[str, list[dict[str, Any]]] = {}
-    for item in approval_state.get("pending", []):
-        run_id = str(item.get("worker_run_id") or "").strip()
-        if run_id:
-            pending_by_run.setdefault(run_id, []).append(item)
-    for item in approval_state.get("history", []):
-        run_id = item.get("worker_run_id")
-        if run_id:
-            resolved_by_run.setdefault(run_id, []).append(item)
+    pending_by_run = _approvals_by_run(approval_state.get("pending"))
+    resolved_by_run = _approvals_by_run(approval_state.get("history"))
 
     stall_after = float(config.get("supervisor", {}).get("stall_after_seconds", 300))
     now = datetime.now(timezone.utc)
@@ -7881,7 +7947,7 @@ def poll_workers(
                     },
                 )
             continue
-        if worker.get("status") == "suspended_approval" and not approvals_complete:
+        if worker.get("status") in {"waiting_approval", "suspended_approval"} and not approvals_complete:
             continue  # What it waits for may be in the part that is gone; that is no decision.
         pending = pending_by_run.get(worker["run_id"], [])
         resolved = resolved_by_run.get(worker["run_id"], [])
