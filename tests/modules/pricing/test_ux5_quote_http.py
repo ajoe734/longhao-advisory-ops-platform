@@ -44,11 +44,19 @@ def headers(who, cmd):
             "Idempotency-Key": cmd.idempotency_key}
 
 
+def mount(app, *routers):
+    """Serve these routes first. With pricing-host.patch, create_app already mounted the closed ones."""
+    before = len(app.router.routes)
+    for router in routers:
+        app.include_router(router, prefix="/api/v1")
+    app.router.routes[:] = app.router.routes[before:] + app.router.routes[:before]
+
+
 def isolated_app(issuer, commands):
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=issuer,
                                         discover_modules=False)
     app = create_app(runtime)
-    app.include_router(create_quote_router(runtime.authenticator, commands), prefix="/api/v1")
+    mount(app, create_quote_router(runtime.authenticator, commands))
     return app
 
 
@@ -379,7 +387,7 @@ def test_full_http_flow_keeps_original_contract_and_subscription_unchanged(
     subscriptions = world.service("M02", "subscriptions")
     # This app and all seeded module repositories are scoped to one test.
     assert client.get(URL).status_code == 404
-    client.app.include_router(create_quote_router(client.app.state.runtime.authenticator, service), prefix="/api/v1")
+    mount(client.app, create_quote_router(client.app.state.runtime.authenticator, service))
 
     def records():
         return (tuple(world.modules[m].repository.snapshot() for m in ("M01", "M02", "M10", "M12", "M14")),

@@ -1014,3 +1014,22 @@ for (const bad of ["replay", "digest", "status"]) {
     assert.equal(main.querySelector("footer button"), null);
   });
 }
+
+// The same nineteen cases from the formal admin entry, with the steward patch applied to a copy.
+const journey = mode => new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, [fileURLToPath(new URL("ux5-workspace-browser.mjs", import.meta.url)), ...mode],
+    { stdio: ["ignore", "inherit", "inherit"] });
+  child.once("error", reject);
+  child.once("close", resolve);
+});
+
+test("the assembled admin app walks every S13 state and command", { timeout: 300_000 }, async () => {
+  assert.equal(await journey(["dom"]), 0);
+});
+
+const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+test("Chrome shows and captures every S13 state at 1440 by 900",
+  { timeout: 600_000, skip: hosted ? false : "needs a hosted runner with Chrome" }, async () => {
+    // ci.yml keeps work-*.png, browser.json and receipt.json from each directory under ux5/pair.
+    assert.equal(await journey(["chrome", process.env.RUNNER_TEMP + "/ux5/pair/pricing"]), 0);
+  });

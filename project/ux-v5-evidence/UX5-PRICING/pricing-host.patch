@@ -1,0 +1,56 @@
+Base-commit: 04403c090d633c0a865cdd1f23fa7d3928461351
+
+diff --git a/apps/admin/src/screens/operations.tsx b/apps/admin/src/screens/operations.tsx
+index 5f0d8311b78455144f4dc67cffcbae03c5e1b49d..053859cf07d42cd7340f6ff1dc6ab962491c21c5 100644
+--- a/apps/admin/src/screens/operations.tsx
++++ b/apps/admin/src/screens/operations.tsx
+@@ -12,6 +12,7 @@
+ import { SourceCasePanel } from "../features/crm/SourceCasePanel";
+ import { useSourceQuery, type SourceCase } from "../features/crm/sourceApi";
+ import { M10ApiError } from "../features/crm/api";
++import { PricingWorkspace } from "../features/pricing/PricingWorkspace";
+ import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
+ import { CompanyPoolWorkbench, FetchM11Api, M11ApiError, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
+ import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
+@@ -79,7 +80,12 @@
+ export function OpportunityScreen({ path, template, fetcher, identity }: ScreenProps) {
+   const id = routeParam(path, template);
+   if (!id) return <IdLookup label="業務機會 ID" base="/crm/opportunities" hint="也可以從業務機會中心開啟。" />;
+-  return <OpportunityRoute id={id} fetcher={fetcher} identity={identity} />;
++  const hasRole = (...roles: string[]) => Boolean(identity?.roles.some(role => roles.includes(role)));
++  // A contract operator previews and sends the approved quote but has no M10 access.
++  return <>{!(hasRole("contract_operator") && !hasRole("sales", "sales_supervisor"))
++      && <OpportunityRoute id={id} fetcher={fetcher} identity={identity} />}
++    {hasRole("sales", "sales_supervisor", "contract_operator") && <PricingWorkspace opportunityId={id} fetcher={fetcher}
++      onViewApplication={application => navigate(`/applications/${application}`)} />}</>;
+ }
+ 
+ function OpportunityRoute({ id, fetcher, identity }: { id: string } & Pick<ScreenProps, "fetcher" | "identity">) {
+diff --git a/apps/api/src/longhao_platform/app.py b/apps/api/src/longhao_platform/app.py
+index 68c7e7bd7d2ec8d52aaf87bdc5b01bf1aec47c85..93205649fa09f4d5e96a97d057b093392944058a 100644
+--- a/apps/api/src/longhao_platform/app.py
++++ b/apps/api/src/longhao_platform/app.py
+@@ -78,6 +78,8 @@
+ 
+     # UC-18 read-back of what a channel actually shows. Trusted hosts supply it once.
+     compliance_usage_source: UsageSourcePort | None = None
++    # UC-13 company originals. A trusted host sets modules.pricing.host.PricingSources before create_app.
++    pricing_sources: Any | None = None
+ 
+     def __init__(
+         self, config: PlatformConfig, catalog: EventCatalog, authenticator: Authenticator,
+diff --git a/apps/api/src/longhao_platform/http.py b/apps/api/src/longhao_platform/http.py
+index 7f2e60028fa2c656cce945075fdb469426706a93..3d5ba4764f8758a57e74ed00da787efa4d063aab 100644
+--- a/apps/api/src/longhao_platform/http.py
++++ b/apps/api/src/longhao_platform/http.py
+@@ -180,6 +180,10 @@
+ 
+     app.include_router(people_router(runtime.people, current_principal), prefix="/api/v1")
+ 
++    from modules.pricing.host import install_pricing
++
++    install_pricing(runtime, runtime.pricing_sources)
++
+     capability_gate = Depends(service_capability_dependency(runtime))
+     for router in runtime.routers:
+         app.include_router(router, prefix="/api/v1", dependencies=[capability_gate])
