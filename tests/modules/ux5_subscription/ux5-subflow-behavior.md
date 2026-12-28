@@ -2786,3 +2786,44 @@ git diff --check e387f25e f197bd2d
 ```
 
 修正版終止及並行案例 18 過、85 未選，退出 0。§11.54 A 1 過退出 0，B 仍 23 對 22，1 敗退出 1。C 缺序 applied、未知契約拒絕，1 敗 1 過退出 1。D 自動續約一例及不續約四例失敗，5 敗 4 過退出 1。合併 #678 後，git apply --check tests/modules/contracts_entitlements/handoff/attribution-dev16.patch 退出 0，finance.patch 對本樹 finance_control/service.py 仍無法直接套用，須與 #665 協調。未將提案套入產品。
+
+### 11.58 UC-04-D 已合併財務版與 M11 終止驗證提案
+
+[草稿 #688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 前版 `55fbe5e1374459e5bfa0bdc119f36007e3af149a` 的 [run 52235340669](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52235340669) 已結束，4 過 2 敗。job 161532263098 在 PG16 的 test_every_commit_reads_back_identically_in_a_new_repository 得 applied，預期 retry。161532263199 同案、M11 缺序、M10 事件清單、商機五例共八敗。成功的瀏覽器工作是退款和診斷。
+
+#665 已進 dev `64e71ab37992415c4fefa7ef52a0a13a6b97f50a`。普通合併得 `a4e81f251aaf1e8ce7e1d9ee6194d6f0f1451ae7`。synthetic_projections.py 保留 ApplicationSnapshot 與 OpenLedger，qa/test-catalog.json 兩側 ID 聯集 246 模組加 14 E2E。python3 api/build_contracts.py 重建 schema-index.json，修正 openapi.yaml 自動合併時三處錯指的 YAML 引用。未更動消費者、RBAC 或 migration。探測與提案版 `a7503a0d1477d6799b06527aeae6e6f9e5466c73`，下表「副本」只在隔離目錄套用提案。原差異表及未解項沿用 §11.51–57。
+
+|觸發及正式路徑|合併樹|副本結果與接合邊界|
+|---|---|---|
+|§11.54 A–D，CRM、歸屬及商機|A 1 過，B 23 對 22 失敗，C 1 過 1 敗，D 4 過 5 敗。退出依序 0、1、1、1|B 1 過，M11 test_consumer 全檔 13 過，含未知契約拒絕、缺序等待。商機更新後以 F-E04 及 L1 篩選，9 過。皆退出 0。初次誤用 test_f_n01_or_no 未選案例退出 5，不計入。|
+|contract_relay_probe.py，使用 §11.57 正式 M02 命令與 outbox，SyntheticWorld 逆序派送與三輪 relay|來源測試 1 過，探測退出 1。M10、M14 各拒 1、3，2、4 持續 retry。M11 只套用 2，4 NotFoundError|只接 CRM、財務時 §11.56 探測兩端已依序套用，M11 仍缺 4。加 ownership-renewal.patch 後新探測退出 0，三端皆套用 1–4，重送 duplicate，M11 終止時間與來源相同，四筆稽核無重複。|
+|§11.52 生效前合法終止與曾生效並行契約|前版 M11 對前者 NotFoundError，§11.57 仍未解|副本兩案 2 過退出 0。M02 termination_before_effect 在綁定租戶內核對 outbox 原事件、契約版本、客戶與落地時間，僅回傳布林。改租戶、事件、版本、契約、序號、客戶及曾生效均拒絕。M11 無服務期間時僅憑此驗證記收件與稽核，重放無變化，沒有新增期間及歸屬。|
+|operational_acceptance_sha、ux_v5_acceptance_report|均缺，未鎖候選|待 Supervisor 協調事件 steward 及 M10、M11、M14，重跑正式 PG16、訂閱 Windows 繁中 1440×900、獨審、CI、合併及驗收。|
+
+ownership-renewal.patch 只供協調。api/build_contracts.py 提議 M11 完整訂閱 contract 流，v1 payload 不變。M11EventConsumer 使用 EventCatalog 驗證續訂與終止，續訂只記收件與稽核。驗證器只在合成組裝接線，未配置時仍拒絕未知契約。正式接合須確認 M11 接收續訂資料的權限、原事件保留期間、正式來源可用性和 PG 重啟，不能以營運角色讀取整份契約。財務 ledger_renewal_probe.py 退出 0，僅驗 SQL 綁定與讀回，未連 DB。未啟動 VM 服務或呼叫真實供應商。
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5。合併樹按 §11.57 跑 M02 87 過、訂閱 2 過、DOM 144 過，契約 359 操作、703 schema、83 事件、656 正向及 669 負向，均退出 0。整輪使用 LONGHAO_DECISION_SQLITE_PATH=:memory:，Python 跨卡案例可用下方 run_cases 分開執行，TestClient 有 httpx 棄用警告。以下從探測版執行，副本已核對六份提案依序可套用及生成 registry 相同。
+
+```bash
+export PYTHONPATH=apps/api/src:. LONGHAO_DECISION_SQLITE_PATH=:memory:
+h=tests/modules/contracts_entitlements/handoff
+run_cases() {
+  python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short "$@"
+}
+python3 "$h/contract_relay_probe.py"  # 合併樹預期退出 1
+d=$(mktemp -d)
+git archive a7503a0d | tar -xC "$d"
+cd "$d" || exit 1
+for p in finance.patch ledger-inbox.diff ledger-renewal.diff renewal-regressions.patch attribution-dev16.patch ownership-renewal.patch; do
+  git apply "$h/$p" || exit 1
+done
+python3 api/build_contracts.py
+python3 "$h/ledger_renewal_probe.py"
+python3 "$h/contract_relay_probe.py"
+run_cases tests/modules/ownership_pool/test_consumer.py
+run_cases tests/modules/crm/test_crm_contract_worker_http.py -k consumer_applies_every
+run_cases qa/test_ux_v5_opportunity.py -k 'test_f_n01 or test_l1_stop or test_f_e04'
+run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k 'two_service_termination_before_payment or parallel_addon'
+```
+
+合併樹另跑 run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k 'termination or scheduled_cutoff or parallel_addon'，18 過、85 未選，退出 0。
