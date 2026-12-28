@@ -485,3 +485,35 @@ def test_activation_and_termination_have_distinct_outbox_keys(m02, key):
         schema = json.loads((schemas / f"{event.event_type}.v1.schema.json").read_text(encoding="utf-8"))
         Draft202012Validator(schema, format_checker=FormatChecker()).validate(event.envelope())
     assert len({e.idempotency_key for e in events.values()}) == len(events)
+
+
+def test_renewal_routed_before_effect_to_ownership_pool(m02):
+    """An instruction must fill the M11 sequence without assigning a customer."""
+    from types import SimpleNamespace
+
+    from longhao_platform.synthetic_world import SyntheticWorld
+    from modules.ownership_pool.plugin import _synthetic
+
+    world = SyntheticWorld()
+    world.bind("M02", m02["repository"])
+    _synthetic(SimpleNamespace(
+        config=SimpleNamespace(environment="test", synthetic_providers=True),
+        _synthetic_world=world,
+    ))
+    snapshot = world.modules["M11"].repository.snapshot
+    cid = setup_contract(m02)
+    send(m02, cid, instruction(m02, cid, "authorized"))
+    world.relay()
+    assert [(d.status, d.code) for d in world.deliveries if d.target == "M11"] == [
+        ("applied", "renewal_instruction_observed"),
+    ]
+    assert not snapshot().contracts and not snapshot().current_assignment
+
+    m02["payments"].set_condition(TENANT, APPLICATION_A, "confirmed")
+    m02["service"].evaluate_entitlements(
+        entitlement_service_ctx(), cid, {"cause_event_id": new_id(), "policy_version": "policy-v1"},
+        expected_version=2, idempotency_key="payments-01")
+    world.relay()
+    assert not world.failures
+    assert snapshot().contracts[TENANT, cid].customer_id == CUSTOMER_ACTOR
+    assert not snapshot().current_assignment  # No active ownership policy in this world.

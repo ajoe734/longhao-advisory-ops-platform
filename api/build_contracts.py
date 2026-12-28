@@ -2408,7 +2408,7 @@ evt('application.revised','M01','M02','application',{'application_id':U,'custome
 evt('application.customer_signed','M02','M01,M03,M04,M10','application',{'application_id':U,'customer_signature_id':U,'package_version_id':U,'document_sha256':SHA,'customer_signed_at':T},'customer_confidential')
 evt('application.company_decided','M02','M01,M10,M14','application',{'application_id':U,'acceptance_id':U,'decision':enum('accept','reject','request_changes'),'contract_id':nullable(U)},'customer_confidential')
 evt('contract.effective','M02','M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'effective_at':T,'service_starts_at':T,'service_ends_at':T},'customer_confidential')
-evt('contract.renewal_instruction_recorded','M02','M10,M14','contract',{
+evt('contract.renewal_instruction_recorded','M02','M10,M11,M14','contract',{
     'contract_id':U,'customer_id':U,'contract_service_ids':renewal_services,'decision':enum(*renewal_decisions),
     'service_ends_at':T,'recorded_at':T,
 },'customer_confidential','更新該契約指定服務期的續約意願。消費端核對最新版本，保留已付權益，不據此直接收款。')

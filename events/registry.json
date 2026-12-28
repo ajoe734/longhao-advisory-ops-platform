@@ -126,6 +126,7 @@
     "producer": "M02",
     "consumers": [
       "M10",
+      "M11",
       "M14"
     ],
     "aggregate_type": "contract",
