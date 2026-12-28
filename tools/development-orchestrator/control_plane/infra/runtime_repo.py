@@ -153,7 +153,7 @@ class RuntimeState(dict):
         self.baseline: dict[str, dict[str, str]] = {name: dict(ids) for name, ids in (baseline or {}).items()}
         # Leases this state withdrew on purpose, with nothing left to account for.
         self.released: set[str] = set()
-        # Runs a dispatch starts with this very save. Every other run a state brings has to be on file.
+        # Runs a dispatch starts with this very save. No other save brings back a run that ended.
         self.opened: set[str] = set()
 
     def copy(self) -> RuntimeState:
@@ -246,6 +246,17 @@ def _ended_runs(state: Any) -> list[str]:
     maintenance = state.get("maintenance") if isinstance(state, Mapping) else None
     ended = maintenance.get("ended_runs") if isinstance(maintenance, Mapping) else None
     return [str(run_id) for run_id in ended] if isinstance(ended, list) else []
+
+
+def _ended_on_file(disk: Mapping[str, Any]) -> Callable[[str], bool]:
+    """Whether a run that is not on file as a lease has ended.
+
+    Once the list is full it has forgotten some of them, so then every run it
+    does not name may be one, and only a dispatch can say otherwise.
+    """
+    listed = _ended_runs(disk)
+    ended = {*listed, *_pruned_evidence(disk)}
+    return lambda run_id: len(listed) >= _ENDED_RUNS_LIMIT or run_id in ended
 
 
 def _queue_records(state: Any) -> dict[str, Any]:
@@ -413,7 +424,7 @@ class _MarkedLeases:
     """What the markers say of the last document written: its lease revision and what it was not to lose."""
 
     revision: int = 0
-    # What the leases, queue events, evidence and handoffs of that document amount to.
+    # What the leases, queue events, evidence and ended runs of that document amount to.
     digests: set[str] = field(default_factory=set)
     # The open runs, each with the card it is for.
     open: dict[str, str] = field(default_factory=dict)
@@ -483,9 +494,8 @@ def _handoff_list(keys: Any) -> list[Any]:
 
 
 def _leases_digest(document: Mapping[str, Any]) -> str:
-    """Everything a save counts as a change of a lease."""
     return _record_digest([
-        document.get("workers"), _queue_records(document), _pruned_evidence(document), document.get("pending_handoff_keys"),
+        document.get("workers"), _queue_records(document), _pruned_evidence(document), _ended_runs(document),
     ])
 
 
@@ -579,8 +589,6 @@ def _leases_behind(document: Any, marked: _MarkedLeases) -> str | None:
             "(remove what is there once it is certain that this is the latest one)"
         )
     revision = _lease_revision(document)
-    if revision is not None and revision == marked.revision and marked.digests - {_leases_digest(document)}:
-        return f"is not what was last written, or damaged: its leases are others at the same lease revision {revision}"
     if revision is not None and revision < marked.revision:
         return f"is older than the last one written (lease revision {revision} instead of {marked.revision})"
     if revision is not None and revision > marked.revision:
@@ -597,7 +605,11 @@ def _leases_behind(document: Any, marked: _MarkedLeases) -> str | None:
     if keys is None or isinstance(keys, list):
         kept = _handoff_digests(keys)
         unknown += [f"handoff {key}" for key in marked.handoffs if _record_digest(key) not in kept]
-    return f"is older than the last one written, or damaged: it does not know of {', '.join(unknown)}" if unknown else None
+    if unknown:
+        return f"is older than the last one written, or damaged: it does not know of {', '.join(unknown)}"
+    if revision is not None and marked.digests - {_leases_digest(document)}:
+        return f"is not what was last written, or damaged: its leases are others at the same lease revision {revision}"
+    return None
 
 
 def _unusable_records(document: Any) -> str | None:
@@ -1544,7 +1556,10 @@ def _next_lease_revision(
     migrated: Mapping[str, Any], disk: Mapping[str, Any] | None, state_path: Path, status_file: Path | None,
 ) -> int:
     written = _lease_revision(disk)
-    if written is not None and _leases_digest(disk) == _leases_digest(migrated):
+    if written is not None and all(
+        _record_digest(of(disk)) == _record_digest(of(migrated))
+        for of in (_leases_digest, lambda document: document.get("pending_handoff_keys"))
+    ):
         return written
     return max(written or 0, _latest_marked_leases(state_path, status_file).revision) + 1
 
@@ -1593,16 +1608,22 @@ def _merge_lease_records(
     opened: set[str],
     *,
     orphaned: set[str],
+    ended: Callable[[str], bool],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Three-way merge by run; returns (records to write, records dropped from disk).
 
-    Only a dispatch adds a run. Any other one this copy has and the file does not
-    is over: its record went where the runs that ended go, or never was a lease.
+    What a dispatch opens is written as it is. Any other run only goes on: one
+    this copy has loaded and the file does not have any more is over, and so is
+    one the file knows as ended. One nobody has heard of cannot join a run that
+    already has its card.
     """
     known = baseline or {}
+    taken = {card_of_lease(record) for record in disk.values() if not is_terminal_worker(record)} - {""}
     merged = {
-        key: _current_lease(record, disk[key], known.get(key)) if key in disk else record
-        for key, record in mine.items() if key in disk or key in opened
+        key: _current_lease(record, disk[key], known.get(key)) if key in disk and key not in opened else record
+        for key, record in mine.items() if key in disk or key in opened or (
+            key not in known and not ended(key) and (is_terminal_worker(record) or card_of_lease(record) not in taken)
+        )
     }
     dropped: dict[str, Any] = {}
     for key, theirs in disk.items():
@@ -1721,11 +1742,12 @@ def _merge_disk_leases(
         released,
         opened,
         orphaned=orphaned_leases(config, disk_workers) if history is None else set(),
+        ended=_ended_on_file(disk),
     )
     mine = _pruned_evidence(migrated)
     evidence = _merge_evidence(
-        mine, disk_evidence, history.baseline.get("evidence", {}) if history is not None else None, released,
-        {*disk_workers, *disk_evidence, *opened},
+        mine, disk_evidence, history.baseline.get("evidence", {}) if history is not None else None, {*released, *opened},
+        {*disk_workers, *disk_evidence, *workers} - opened,
     )
     migrated["workers"] = workers
     if evidence != mine:
@@ -1750,7 +1772,7 @@ def _refuse_unusable_records(state: Mapping[str, Any]) -> None:
         raise RuntimeStateIncomplete(f"this copy of the runtime state is damaged: {unusable}; load it again")
 
 
-def _mark_leases(migrated: dict[str, Any], disk: Mapping[str, Any] | None) -> None:
+def _mark_leases(state: Mapping[str, Any], migrated: dict[str, Any], disk: Mapping[str, Any] | None) -> None:
     """Add what a lease alone does not keep: where Git has its worktrees, and that it was there once its record is gone."""
     on_file = disk or {}
     disk_workers = on_file.get("workers") if isinstance(on_file.get("workers"), Mapping) else {}
@@ -1765,18 +1787,17 @@ def _mark_leases(migrated: dict[str, Any], disk: Mapping[str, Any] | None) -> No
     migrated["workers"] = marked(migrated["workers"])
     maintenance = dict(migrated["maintenance"])
     maintenance["pruned_worker_evidence"] = marked(_pruned_evidence(migrated))
-    gone = [
-        run_id for run_id in (*disk_workers, *disk_evidence)
-        if run_id not in migrated["workers"] and run_id not in maintenance["pruned_worker_evidence"]
-    ]
-    maintenance["ended_runs"] = list(
-        dict.fromkeys([*_ended_runs(on_file), *_ended_runs(migrated), *gone])
-    )[-_ENDED_RUNS_LIMIT:]
+    kept = {*migrated["workers"], *maintenance["pruned_worker_evidence"]}
+    maintenance["ended_runs"] = list(dict.fromkeys(
+        run_id for run_id in (
+            *_ended_runs(on_file), *_ended_runs(migrated), *disk_workers, *disk_evidence, *(state.get("workers") or {}),
+        ) if run_id not in kept
+    ))[-_ENDED_RUNS_LIMIT:]
     migrated["maintenance"] = maintenance
 
 
 def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
-    """Persist ``state`` without erasing leases it was never told about, or adding any.
+    """Persist ``state`` without erasing leases it was never told about, or bringing back any that ended.
 
     Every saver goes through here, including operator tools holding a copy that
     is minutes old, so the merge belongs here and not in the callers. A copy may
@@ -1799,7 +1820,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
             _merge_disk_leases(config, state, migrated, disk)
             _merge_queue_records(state, migrated, disk)
             migrated["pending_handoff_keys"] = _merged_handoffs(state, disk)
-        _mark_leases(migrated, disk)
+        _mark_leases(state, migrated, disk)
         migrated["lease_revision"] = _next_lease_revision(migrated, disk, state_path, _status_file_path(config))
         before = state_path.read_text(encoding="utf-8") if state_path.exists() else None
         # Called unconditionally on every tick, not only when something changed, so
@@ -1917,11 +1938,13 @@ def open_worker_lease(
     clear_pause_task_id: str | None = None,
     save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
-    """Put the lease of a new run on file; the only way to get one there.
+    """Put the lease of a run a dispatch starts on file.
 
-    A dispatch reserves it before the launch. Afterwards ``replace_run_id`` names
-    that reservation, and the run it became takes its place. Both have to be new:
-    a run that is on file, or was, is not started a second time.
+    A dispatch reserves it before the launch, under a name nobody has used. Then
+    ``replace_run_id`` names that reservation, and the run it became takes its
+    place under the name the launch gave it. What proves that it was started now
+    is the open reservation; without one, a run that is on file, or was, is not
+    started a second time.
     """
     writer = save_fn or save_runtime_state
     state_path = _state_file_path(config)
@@ -1930,13 +1953,16 @@ def open_worker_lease(
     with _state_transaction(config, state_path, state):
         disk_state = _latest_state(config, state_path, state)
         workers = disk_state.setdefault("workers", {})
-        if disk_state.on_disk and run_id != replace_run_id and run_id in {
+        if disk_state.on_disk and not replace_run_id and run_id in {
             *workers, *_pruned_evidence(disk_state), *_ended_runs(disk_state),
         }:
             raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
+        if disk_state.on_disk and replace_run_id and not _is_launching(workers.get(replace_run_id)):
+            raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
         if replace_run_id and replace_run_id != run_id:
-            if disk_state.on_disk and not _is_launching(workers.get(replace_run_id)):
-                raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
+            theirs = workers.get(run_id)
+            if theirs is not None and not is_terminal_worker(theirs) and card_of_lease(theirs) != card_of_lease(worker_record):
+                raise RunAlreadyKnown(f"run {run_id} is on file for another card and has not ended")
             workers.pop(replace_run_id, None)
             disk_state.released.add(replace_run_id)
         workers[run_id] = deepcopy(worker_record)

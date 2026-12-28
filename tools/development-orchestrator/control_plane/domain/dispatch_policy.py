@@ -832,7 +832,7 @@ def cards_named_in(request: Mapping[str, Any]) -> list[str]:
     ]
     for name in named:
         if name is not None and not isinstance(name, str):
-            raise CardNotNamed(f"its card {name!r} is not text")
+            raise CardNotNamed(f"its identifier {name!r} must be text")
     return list(dict.fromkeys(name.strip() for name in named if name and name.strip()))
 
 
@@ -869,6 +869,8 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
 def lease_fault(lease: Any) -> str | None:
     """Why a lease cannot be acted on, because it does not say whose it is; None for one that can.
 
+    One that names several cards says too much, not too little: it stands in the
+    way of each of them, and the run may work on none.
     Work that is about no card is all right as long as its request says so: it
     looks after the board, or was made without a card and without a role on one.
     """
@@ -878,8 +880,6 @@ def lease_fault(lease: Any) -> str | None:
         cards = cards_of_lease(lease)
     except CardNotNamed as exc:
         return f"does not say whose it is: {exc}"
-    if len(cards) > 1:
-        return f"names more than one card: {', '.join(cards)}"
     if cards:
         return None
     request = _named_section(lease, "request_snapshot")

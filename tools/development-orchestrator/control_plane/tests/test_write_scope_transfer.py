@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import concurrent.futures
 import importlib.util
+import itertools
 import json
 import multiprocessing
 import os
@@ -10091,7 +10092,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self._r18_write(cfg, late, writer)
                     lease = self._r4_disk_workers()["run-a"]
                     self.assertEqual((lease["deferred_action"], lease.get("resume_count")), ("approval-2", 1))
-                    # A run the file has never had was not started by the dispatcher.
+                    # A run the file has never had was not started by the dispatcher; the card is taken.
                     stranger = {**late["workers"]["run-a"], "run_id": "run-z", "pid": os.getpid()}
                     late["workers"]["run-z"] = stranger
                     self._r18_write(cfg, late, writer, "run-z")
@@ -10133,6 +10134,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self._r5_command(cfg, "blocker", [b, "Over", "Claude"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
         self._r5_command(cfg, "assign", [b, "Codex2", "Codex"], TASK_METADATA_JSON=json.dumps({"status": "todo"}))
         self._r9_end_lease(cfg, run_id)
+        self._r5_tick(cfg)
+        self.assertEqual(self._r13_runs(b), [])
         ok, newer, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(b, "codex2"))
         self.assertTrue(ok, newer)
         runtime_repo.save_runtime_state(cfg, copies[2])
@@ -10200,7 +10203,6 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         },
         "a number": lambda worker: {**worker, "task_id": 5},
         "a number in the request": lambda worker: {**worker, "request_snapshot": {"task": {"id": 5}}},
-        "another card in the request": lambda worker: {**worker, "request_snapshot": {"task_id": "UX5-ATTRIBUTION"}},
         "no request record": lambda worker: {**worker, "task_id": None, "request_snapshot": "UX5-BONUS"},
     }
 
@@ -10228,6 +10230,24 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     runtime_repo.load_runtime_state(cfg)
                     self._r5_command(cfg, "progress", [b, "Going on"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
                     self.assertEqual(self._r13_runs(b), [run_id])
+
+    def test_r18_finding3_a_lease_that_names_two_cards_works_on_neither(self) -> None:
+        a, b = "UX5-ATTRIBUTION", "UX5-BONUS"
+        cfg = self._r13_inbox_board()
+        self.assertTrue(self.transfer(transfer_id="r18-f3-two").ok)
+        for first, second in ((a, b), (b, a)):
+            with self.subTest(first=first):
+                self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+                self._r9_lease(cfg, "run-a", first, pid=None, request_snapshot={"task_id": second, "metadata": {}})
+                for card, seat, agent in ((a, "Claude2", "claude2"), (b, "Codex2", "codex2")):
+                    self._r8_refused(cfg, "progress", [card, "Mine?"], AI_NAME=seat, ORCH_RUN_ID="run-a")
+                    for state in (runtime_repo.load_runtime_state(cfg), runtime_repo.default_state()):
+                        ok, outcome, _ = self._r4_start(cfg, state, self._r4_request(card, agent))
+                        self.assertEqual((ok, outcome), (False, "resource_admission:task_writer_active"))
+                self.assertFalse(self.transfer(source_id=b, target_id=a, transfer_id=f"r18-f3-{first}").ok)
+                self._r9_end_lease(cfg, "run-a")
+                ok, outcome, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(b, "codex2"))
+                self.assertTrue(ok, outcome)
 
     def test_r18_finding3_a_copy_cannot_put_such_a_lease_on_file(self) -> None:
         b = "UX5-BONUS"
@@ -10275,30 +10295,19 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     runtime_repo.save_watcher_state(cfg, seen)
                     late, latest = runtime_repo.load_runtime_state(cfg), json.loads(self.state_file.read_bytes())
                     damaged = {**latest, "pending_handoff_keys": value}
+                    old = [late, *self._r14_copies(late).values()]
                     if not counted:
                         del damaged["lease_revision"]
                     self.write_raw_state(damaged) if counted else self.write_runtime_state(damaged)
-                    before = self.state_file.read_bytes()
                     self.assertFalse(self.transfer(transfer_id="r18-f4").ok)
-                    copies = [late, *self._r14_copies(late).values()]
-                    if not counted:  # Nobody can tell that from what the file had; the kind stays what it is.
-                        copies.append(runtime_repo.load_runtime_state(cfg))
-                        copies += self._r14_copies(copies[-1]).values()
-                    for copy in copies:
+                    # Nobody can tell that from what the file had, so the kind stays what it is.
+                    fresh = runtime_repo.load_runtime_state(cfg)
+                    for copy in (*old, fresh, *self._r14_copies(fresh).values()):
                         for write in (runtime_repo.save_runtime_state, runtime_repo.save_watcher_state):
-                            if write is runtime_repo.save_watcher_state and "watcher" not in copy:
-                                continue
-                            if counted:
-                                with self.assertRaises(runtime_repo.RuntimeStateLost):
-                                    write(cfg, deepcopy(copy))
-                                self.assertEqual(self.state_file.read_bytes(), before)
-                            else:
-                                write(cfg, copy)
-                                self.assertEqual(self._r15_pending(), value)
-                                self.assertIs(type(self._r15_pending()), type(value))
+                            write(cfg, deepcopy(copy))
+                            self.assertEqual(self._r15_pending(), value)
+                            self.assertIs(type(self._r15_pending()), type(value))
                             self.assertFalse(self.transfer(transfer_id="r18-f4").ok)
-                    if counted:
-                        self.write_raw_state(latest)
                     # The scan that finds nothing any more settles it.
                     scanned = runtime_repo.load_runtime_state(cfg)
                     scanned["pending_handoff_keys"] = []
@@ -10324,8 +10333,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     aside, _ = case._r17_aside()
                     case._r9_lease(cfg, "prior", status="completed", pid=None, **fields(aside))
                     stale = case._r14_copies(runtime_repo.load_runtime_state(cfg))["json"]
-                    self.assertIn("draft.py", case.transfer(transfer_id="r18-f5").error + "draft.py")
-                    self.assertFalse(case.transfer(transfer_id="r18-f5").ok)
+                    self.assertIn(str(aside), case.transfer(transfer_id="r18-f5").error)
                     if history == "evicted":
                         case._r15_evict(cfg, range(200))
                     moved = case._r14_swap_worktree(aside, "other/work", "moved")
@@ -10376,10 +10384,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         res = self.transfer(transfer_id="r18-f5")
         self.assertTrue(res.ok, res.error)
 
-    def _r18_next_request(self, cfg: dict, *, looked: bool) -> None:
+    def _r18_next_request(self, cfg: dict, *, looked: bool, answer: str = "allow") -> None:
         """A live attempt that has had its answer to approval-0 and asks for approval-1, which is then lost."""
         a = "UX5-ATTRIBUTION"
-        first = {"approval_id": "approval-0", "worker_run_id": "run-a", "task_id": a, "decision": "allow", "status": "resolved"}
+        first = {"approval_id": "approval-0", "worker_run_id": "run-a", "task_id": a, "decision": answer, "status": "resolved"}
         second = {"approval_id": "approval-1", "worker_run_id": "run-a", "task_id": a, "status": "pending"}
         self.write_approval_queue({"version": 1, "pending": [], "history": [first]})
         if looked:
@@ -10393,12 +10401,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
     def test_r18_finding6_a_lost_request_is_not_answered_by_the_one_before_it(self) -> None:
         a = "UX5-ATTRIBUTION"
-        for looked in (False, True):
+        for looked, answer in itertools.product((False, True), ("allow", "deny")):
             for decision, resumed in (("allow", 1), ("deny", 0)):
-                with self.subTest(looked=looked, decision=decision):
+                with self.subTest(looked=looked, answer=answer, decision=decision):
                     cfg = self._r17_suspended(status="waiting_approval", pid=os.getpid(), deferred_action="approval-0")
                     with self._r9_resume() as started:
-                        self._r18_next_request(cfg, looked=looked)
+                        self._r18_next_request(cfg, looked=looked, answer=answer)
                         for pid in (os.getpid(), None):
                             self._r9_lease(cfg, "run-a", pid=pid)
                             for _ in range(2):

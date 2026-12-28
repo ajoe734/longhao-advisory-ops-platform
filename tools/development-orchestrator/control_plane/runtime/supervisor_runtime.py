@@ -36,6 +36,7 @@ from branch_routing import route_task
 from control_plane.domain.dispatch_policy import (
     branch_continued_by_owner,
     card_of_lease,
+    cards_of_lease,
     claims_write_scopes,
     in_control_mode,
     DispatchDecision as DomainDispatchDecision,
@@ -2723,7 +2724,7 @@ def _same_task_delivery_conflict(
     except (OSError, ValueError):
         return "resource_admission:runtime_state_unreadable"
     workers = state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
-    if any(lease_fault(worker) for worker in workers.values()):
+    if any(lease_fault(record) for records in (workers, _pruned_worker_evidence(state)) for record in records.values()):
         return "resource_admission:runtime_state_unreadable"
     given_up = _orphaned_leases(config, state, raw_disk_workers)
     disk_workers = {
@@ -2768,7 +2769,7 @@ def _same_task_delivery_conflict(
             worker = mine
         else:
             running, worker = _worker_may_still_run(theirs), theirs
-        if running and card_of_lease(worker) == request.task_id and _worker_occupies_card(worker):
+        if running and request.task_id in cards_of_lease(worker) and _worker_occupies_card(worker):
             return "resource_admission:task_writer_active"
     task = task_map.get(str(request.task_id)) or task_given_to({"metadata": request.metadata}) or {}
     unaccounted = _unaccounted_deliveries(state, disk_workers, disk_evidence, task_map)
@@ -2788,7 +2789,7 @@ def _orphaned_leases(
 def _give_up_orphaned_leases(config: dict[str, Any], state: dict[str, Any], task_id: str) -> None:
     """End them on file before the next lease of the card is: only one run may write to the board for it."""
     for run_id, worker in _orphaned_leases(config, state, _load_disk_leases(config)[0]).items():
-        if card_of_lease(worker) != task_id:
+        if task_id not in cards_of_lease(worker):
             continue
         message = "Dropped orphaned worker after its queue event disappeared; its card is dispatched again."
         persist_worker_lease(
@@ -2815,7 +2816,7 @@ def _delivery_in_the_way(
     """
     for run_id, record in unaccounted.items():
         other_id = card_of_lease(record)
-        if other_id == task_id:
+        if task_id in cards_of_lease(record):
             return run_id
         if _worker_is_read_only(record):
             continue
@@ -2949,7 +2950,7 @@ def _task_write_scope_delivery_conflict(
             continue
         snap_task = _task_given_to(worker)
         other_tid = card_of_lease(worker)
-        if other_tid == task_id:
+        if task_id in cards_of_lease(worker):
             continue  # _same_task_delivery_conflict judges this card's own attempts.
         other_board_task = task_map.get(other_tid) if other_tid else None
         # What the attempt was given decides; the card may have turned read-only since.
@@ -7098,7 +7099,7 @@ def _workspace_is_in_use(
     )
     return any(
         other_id != run_id
-        and not (beside_task_id and (card_of_lease(other) == beside_task_id or _worker_is_read_only(other)))
+        and not (beside_task_id and (beside_task_id in cards_of_lease(other) or _worker_is_read_only(other)))
         and (
             _worker_may_still_run(other)
             or _delivery_unaccounted(other_id, other, task_map.get(card_of_lease(other)))
@@ -7114,15 +7115,23 @@ def _awaited_approval_id(worker: Mapping[str, Any]) -> str:
     return str(worker.get("deferred_action") or "").strip()
 
 
+def _denied_since(worker: Mapping[str, Any], resolved: list[dict[str, Any]]) -> bool:
+    """Whether the last decision is a denial this attempt has not had yet. That one stops it, whatever it waits for."""
+    return (
+        bool(resolved) and resolved[-1].get("decision") == "deny"
+        and resolved[-1].get("approval_id") != worker.get("last_approval_id")
+    )
+
+
 def _awaited_request_is_lost(worker: Mapping[str, Any], resolved: list[dict[str, Any]]) -> bool:
     """Whether the queue has nothing on the operation this attempt waits for.
 
-    What was decided about any other one, before or since, is no answer to it.
+    That another one was allowed, before or since, is no answer to it.
     """
     awaited = _awaited_approval_id(worker)
     if not awaited:
         return not resolved and bool(worker.get("deferred_tool_use"))
-    return awaited not in {str(item.get("approval_id") or "").strip() for item in resolved}
+    return awaited not in {str(item.get("approval_id") or "").strip() for item in resolved} and not _denied_since(worker, resolved)
 
 
 def _decision_for_suspended(worker: Mapping[str, Any], resolved: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -7132,11 +7141,9 @@ def _decision_for_suspended(worker: Mapping[str, Any], resolved: list[dict[str, 
     came last ends the attempt, whichever operation it was about.
     """
     awaited = _awaited_approval_id(worker)
-    if not awaited:
+    if not awaited or _denied_since(worker, resolved):
         return resolved[-1]
     decisions = [item for item in resolved if str(item.get("approval_id") or "").strip() == awaited]
-    if decisions and resolved[-1].get("decision") == "deny":
-        return resolved[-1]
     return decisions[0] if len(decisions) == 1 else None
 
 
@@ -7189,7 +7196,11 @@ def _resume_refusal(
     if decisions[0]["task_id"] not in ("", task_id):
         return "approval_for_another_task"
     launched = _launch_metadata(config, worker)
-    if misnamed_card(worker.get("task_id"), _task_given_to(worker), launched.get("handoff"), launched.get("dispatch_task_id")):
+    asked = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+    if len(cards_of_lease(worker)) > 1 or misnamed_card(
+        asked.get("task_id", worker.get("task_id")), _task_given_to(worker), launched.get("handoff"),
+        launched.get("dispatch_task_id"),
+    ):
         return "dispatch_card_not_named"
     if _launch_place_is_unknown(config, launched):
         return "resume_workspace_unknown"
@@ -7332,6 +7343,8 @@ def handle_worker_approval_state(
             if alive and _awaited_approval_id(worker) not in {str(item.get("approval_id") or "") for item in pending}:
                 # The live session has had its answer to the last one and asks for the next.
                 worker["deferred_action"] = approval.get("approval_id")
+                if resolved:
+                    worker["last_approval_id"] = resolved[-1].get("approval_id")
                 return True, True
             return True, False
         # A live session moves on to its next operation. One that has exited still
@@ -7339,6 +7352,9 @@ def handle_worker_approval_state(
         awaited = _awaited_approval_id(worker) if worker.get("status") in {"waiting_approval", "suspended_approval"} else ""
         worker["status"] = next_status
         worker["deferred_action"] = approval.get("approval_id") if alive or not awaited else awaited
+        if resolved and (alive or not awaited):
+            # It went on after these, or it would not have come to ask for this one.
+            worker["last_approval_id"] = resolved[-1].get("approval_id")
         worker["last_event_at"] = approval.get("created_at") or worker.get("last_event_at") or utc_now()
         write_activity_log(
             config,

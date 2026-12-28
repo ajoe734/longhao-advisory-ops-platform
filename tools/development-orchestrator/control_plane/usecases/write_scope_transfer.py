@@ -1712,10 +1712,12 @@ def guard_run_lease(
     leased_ids = _cards_of(lease, f"the card of run {run_id}")
     if _lease_is_for_coordination(lease) or not leased_ids:
         return False
+    if len(leased_ids) > 1:
+        raise SystemExit(f"Run {run_id} was dispatched for {' and '.join(leased_ids)}, so nobody can say which one it may work on")
     task_id = str(args[0]).strip() if args else ""
     if task_id not in leased_ids:
         raise SystemExit(
-            f"Run {run_id} was dispatched for {', '.join(sorted(leased_ids))} and cannot mutate a different task"
+            f"Run {run_id} was dispatched for {leased_ids[0]} and cannot mutate a different task"
         )
     card = tasks_by_id.get(task_id)
     if card is None:
