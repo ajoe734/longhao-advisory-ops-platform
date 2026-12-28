@@ -378,7 +378,7 @@ class Subscriptions:
     def guard_renewal(self, contract: Contract, selections: list[dict]) -> bool:
         """Recheck the company's fixed offer. A customer consent cannot authorize a price."""
         tenant = contract.tenant_id
-        record = self.records.get((tenant, contract.application_id))
+        record = self.binding(tenant, contract.application_id)
         if record is None:
             # Legacy contracts have no catalog binding. Only their accepted terms can be extended.
             return selections == contract.service_selections
@@ -402,7 +402,7 @@ class Subscriptions:
 
     def guard_terms(self, app, package_id: str, permission: str) -> bool:
         """Used by the existing M02 signing and company acceptance handlers."""
-        record = self.records.get((app.tenant_id, app.id))
+        record = self.binding(app.tenant_id, app.id)
         if record is None:
             # Preserve the pre-UC04 annual demo package used by compliance.
             # Its fixed terms cannot be used to quote arbitrary model offers.
@@ -437,6 +437,10 @@ class Subscriptions:
 
     def _reader(self):
         return self._checkpoint.snapshot(self) if self._checkpoint else self
+
+    def binding(self, tenant: str, application_id: str) -> Selection | None:
+        """Use committed terms even when another instance created or revised the application."""
+        return self._reader().records.get((tenant, application_id))
 
     def progress(self, tenant: str, application_id: str, *, customer: str | None = None) -> dict:
         return self._reader()._progress(tenant, application_id, customer=customer)
@@ -1025,7 +1029,7 @@ class Subscriptions:
         return self._read("M14", query) or ()
 
     def matches_payment(self, tenant: str, app_id: str, payment_id: str) -> bool:
-        record = self.records.get((tenant, app_id))
+        record = self.binding(tenant, app_id)
         if record is None:
             return True
         contract, entitlements = self._contract_status(record)

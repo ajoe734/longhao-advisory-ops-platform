@@ -892,7 +892,7 @@ class _CatalogSales:
     def _application_available(self, tenant_id, customer_id, application_id):
         # The initial handoff can close during due diligence. Use the fixed
         # selection bound to the application for acceptance and new periods.
-        record = self.subscriptions.records.get((tenant_id, application_id))
+        record = self.subscriptions.binding(tenant_id, application_id)
         if record is None or record.handoff_id is None:
             return True  # M02 alone owns legacy contracts and non-model plans.
         return record.customer_id == customer_id and self._available(tenant_id, record.portfolios)

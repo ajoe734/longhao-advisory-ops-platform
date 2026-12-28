@@ -106,3 +106,28 @@ def test_running_http_reader_sees_worker_confirmation(checkpoint, harness):
     detail = harness.call("contract-operator", "GET", f"{path}/{app}").body
     assert detail["legendflow"]["state"] == "acknowledged"
     assert app not in technical()
+
+
+def test_running_payment_reader_checks_the_bound_invoice(checkpoint, harness):
+    live = harness.service("M02", "subscriptions")
+    worker = Subscriptions(harness.world, live.runtime, live.legendflow, checkpoint_path=checkpoint)
+    tenant = harness.world.tenant_id
+    app, _, _ = _unknown_activation(harness)
+    payment = harness.service("M02", "payments").condition_ref(tenant, app)
+    other, = [pid for owner, pid in harness.m14_state().payments if owner == tenant and pid != payment]
+    assert worker.matches_payment(tenant, app, payment)
+    assert not worker.matches_payment(tenant, app, other)
+
+
+def test_running_decision_reader_checks_current_model_binding(checkpoint, harness):
+    live = harness.service("M02", "subscriptions")
+    worker = Subscriptions(harness.world, live.runtime, live.legendflow, checkpoint_path=checkpoint)
+    tenant = harness.world.tenant_id
+    app, contract_id, _ = _unknown_activation(harness)
+    application = harness.m01_state().applications[tenant, app]
+    contract = harness.m02_state().contracts[tenant, contract_id]
+    assert worker.guard_terms(application, contract.package_version_id, "service_activation")
+    assert worker.guard_renewal(contract, contract.service_selections)
+    harness.service("M03", "matching_inputs").set_catalog(None, None)
+    assert not worker.guard_renewal(contract, contract.service_selections)
+    assert not worker.guard_terms(application, contract.package_version_id, "service_activation")
