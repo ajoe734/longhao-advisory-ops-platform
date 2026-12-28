@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import gzip
 import hashlib
 import json
 import os
@@ -8,18 +9,19 @@ import re
 import subprocess
 import threading
 import uuid
+import zlib
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import AbstractSet, Any, Iterator, Mapping, Sequence
+from typing import AbstractSet, Any, Iterable, Iterator, Mapping, Sequence
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
-from common import hold_jsonl_lock
+from common import activity_log_archive_dir, hold_jsonl_lock
 from control_plane.domain.dispatch_policy import (
     is_failed_evidence_request,
     review_allows_current_merge,
@@ -28,11 +30,15 @@ from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.worker_lifecycle import (
     TERMINAL_WORKER_STATUSES,
     is_active_worker,
-    outcome_id,
     worker_reported_outcome,
 )
 from control_plane.infra.approval_repo import ApprovalRepository
-from control_plane.infra.runtime_repo import runtime_state_lock
+from control_plane.infra.runtime_repo import (
+    delivery_is_unsettled,
+    delivery_receipt,
+    result_is_consumed,
+    runtime_state_lock,
+)
 from control_plane.infra.worktree_maintenance import _pid_is_alive, active_worker_workspace_roots
 from control_plane.usecases.chair_review_policy import pending_approval_items
 
@@ -90,7 +96,9 @@ def _assert_task_can_hold_write_scopes(
     norm_class = raw_class.strip().lower() if isinstance(raw_class, str) else ""
 
     if require_explicit:
-        if mutates is not True:
+        # The board's own rule is "canonical unless false": older cards omit the key.
+        # An explicit null, or a class nobody recognizes, is still unknown.
+        if has_mutates and mutates is not True:
             raise SystemExit(
                 f"Cannot assign or transfer write_scopes to non-writable task {tid} (unknown or false eligibility) "
                 f"(context={context}, mutates_canonical={mutates!r}, task_class={raw_class!r})"
@@ -1147,8 +1155,7 @@ def _check_worker_deliverable_consumed(
             raise SystemExit(
                 f"Cannot transfer write_scope: {task_id} worker deliverable has no run_id to verify consumption"
             )
-        expected_id = outcome_id(effective_run_id, reported)
-        if worker.get("consumed_result_id") != expected_id:
+        if not result_is_consumed(worker, effective_run_id, reported):
             raise SystemExit(
                 f"Cannot transfer write_scope: {task_id} worker {effective_run_id} "
                 "has unconsumed or mismatched worker deliverable"
@@ -1356,6 +1363,36 @@ def _guard_task_git_workspaces_and_branches(
                 )
 
 
+def _live_worker_pid(worker: Mapping[str, Any], label: str) -> int | None:
+    """PID of the worker's process if it still runs, including one a stopped supervisor set aside."""
+    for raw_pid in (worker.get("pid"), worker.get("stopped_pid")):
+        if raw_pid is None:
+            continue
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"Cannot verify worker PID for {label}: {raw_pid!r}") from exc
+        if _pid_is_alive(pid):
+            return pid
+    return None
+
+
+def _delivery_still_open(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> bool:
+    """A delivery no exit can end: without a known PID, only a committed receipt settles it."""
+    status = str(worker.get("status") or "").strip().lower()
+    never_observed = bool(status) and status not in TERMINAL_WORKER_STATUSES and worker.get("pid") is None
+    if not (delivery_is_unsettled(worker) or never_observed):
+        return False
+    return delivery_receipt(run_id, worker, task) is None
+
+
+def _settle_delivery_hint(run_id: str, task_id: str) -> str:
+    return (
+        f"once it is confirmed finished, record its outcome with "
+        f"ORCH_RUN_ID={run_id} ai-status.sh blocker {task_id} ..."
+    )
+
+
 def _check_worker_evidence_entry(
     run_id: str,
     worker: Mapping[str, Any],
@@ -1372,18 +1409,16 @@ def _check_worker_evidence_entry(
             raise SystemExit(
                 f"Cannot transfer write_scope: {wtid} has active or unknown worker lease {run_id} (status={wstatus!r})"
             )
-    raw_pid = worker.get("pid")
-    if raw_pid is not None:
-        try:
-            pid = int(raw_pid)
-        except (TypeError, ValueError) as exc:
-            raise SystemExit(
-                f"Cannot verify worker PID for {wtid} lease {run_id}: {raw_pid!r}"
-            ) from exc
-        if _pid_is_alive(pid):
-            raise SystemExit(
-                f"Cannot transfer write_scope: {wtid} worker {run_id} PID {pid} is still alive"
-            )
+    pid = _live_worker_pid(worker, f"{wtid} lease {run_id}")
+    if pid is not None:
+        raise SystemExit(
+            f"Cannot transfer write_scope: {wtid} worker {run_id} PID {pid} is still alive"
+        )
+    if _delivery_still_open(run_id, worker, task):
+        raise SystemExit(
+            f"Cannot transfer write_scope: {wtid} delivery {run_id} has no recorded end; "
+            f"{_settle_delivery_hint(run_id, wtid)}"
+        )
     _check_worker_deliverable_consumed(run_id, worker, wtid)
     for wt_path in _worker_workspace_paths(worker):
         resolved_wt = str(wt_path.expanduser().resolve())
@@ -1603,16 +1638,14 @@ def _guard_runtime_and_approvals(
         # Third-party worker (even when its board card is already `done`/`superseded`):
         # reject if an active/unknown/alive worker holds overlapping OR unknown/unrestricted write_scopes.
         wstatus = str(worker.get("status") or "").strip().lower()
-        pid_alive = False
-        raw_pid = worker.get("pid")
-        if raw_pid is not None:
-            try:
-                pid_alive = _pid_is_alive(int(raw_pid))
-            except (TypeError, ValueError) as exc:
-                raise SystemExit(
-                    f"Cannot verify worker PID for {primary_wtid or '<unknown>'} lease {run_id}: {raw_pid!r}"
-                ) from exc
-        if (is_active_worker(worker) or wstatus not in TERMINAL_WORKER_STATUSES or pid_alive) and norm_protected:
+        board_task = lookup_tasks.get(primary_wtid)
+        holds_scope = (
+            is_active_worker(worker)
+            or wstatus not in TERMINAL_WORKER_STATUSES
+            or _live_worker_pid(worker, f"{primary_wtid or '<unknown>'} lease {run_id}") is not None
+            or _delivery_still_open(run_id, worker, board_task)
+        )
+        if holds_scope and norm_protected:
             snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
             snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
             snap_task = _extract_snapshot_task(snapshot)
@@ -1658,16 +1691,11 @@ def _guard_runtime_and_approvals(
                 continue
 
             wstatus = str(worker.get("status") or "").strip().lower()
-            pid_alive = False
-            raw_pid = worker.get("pid")
-            if raw_pid is not None:
-                try:
-                    pid_alive = _pid_is_alive(int(raw_pid))
-                except (TypeError, ValueError) as exc:
-                    raise SystemExit(
-                        f"Cannot verify pruned worker PID for {primary_wtid or '<unknown>'} lease {run_id}: {raw_pid!r}"
-                    ) from exc
-            if (pid_alive or (wstatus and wstatus not in TERMINAL_WORKER_STATUSES)) and norm_protected:
+            holds_scope = (
+                _live_worker_pid(worker, f"{primary_wtid or '<unknown>'} pruned lease {run_id}") is not None
+                or _delivery_still_open(run_id, worker, lookup_tasks.get(primary_wtid))
+            )
+            if holds_scope and norm_protected:
                 snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
                 snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
                 snap_task = _extract_snapshot_task(snapshot)
@@ -2350,6 +2378,10 @@ def execute_write_scope_transfer(
                 raise SystemExit(f"Replay rejected: transfer_id {transfer_id!r} already recorded on {tid}")
     if transfer_id_raw is not None and _transfer_id_in_audit_log(status_file, transfer_id):
         raise SystemExit(f"Replay rejected: transfer_id {transfer_id!r} already exists in audit log")
+    if transfer_id_raw is not None:
+        archived_in = _transfer_id_archived_in(status_file, transfer_id)
+        if archived_in is not None:
+            raise SystemExit(f"Replay rejected: transfer_id {transfer_id!r} already exists in {archived_in}")
     if transfer_id_raw is not None and _transfer_id_in_sidecar(status_file, transfer_id):
         raise SystemExit(f"Replay rejected: transfer_id {transfer_id!r} is pending in recovery sidecar")
 
@@ -2655,10 +2687,10 @@ def _transfer_id_in_sidecar(status_file: Path, transfer_id: str) -> bool:
         return False
     try:
         loaded = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot verify pending transfer audits at {sidecar}: {exc}") from exc
     if not isinstance(loaded, list):
-        return False
+        raise SystemExit(f"Cannot verify pending transfer audits at {sidecar}: expected a list")
     return any(
         isinstance(item, dict) and str(item.get("transfer_id") or "").strip() == transfer_id
         for item in loaded
@@ -2695,7 +2727,8 @@ def _transfer_id_exists_in_log_unlocked(log_path: Path, transfer_id: str) -> boo
     if not transfer_id or not log_path.exists():
         return False
     try:
-        lines = log_path.read_text(encoding="utf-8").splitlines()
+        # A writer can die inside a multi-byte character; that must not hide the other records.
+        lines = log_path.read_bytes().decode("utf-8", errors="replace").splitlines()
     except OSError:
         return False
     for line in lines:
@@ -2714,17 +2747,113 @@ def _transfer_id_in_audit_log(status_file: Path, transfer_id: str) -> bool:
         return _transfer_id_exists_in_log_unlocked(log_path, transfer_id)
 
 
+def _records_mentioning(lines: Iterable[bytes], needle: bytes) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        if needle in line:
+            yield from _decode_json_objects_from_line(line.decode("utf-8", errors="replace"))
+
+
+def _transfer_id_archived_in(status_file: Path, transfer_id: str) -> str | None:
+    """Name the archive that already records transfer_id, or None.
+
+    Retention moves done cards to ai-task-archive.jsonl and rotates the activity
+    log into compressed segments. An archive that cannot be read may hold the
+    id, so it refuses the transfer instead of passing for a clean search.
+    """
+    root = status_file.resolve().parent
+    log_path = _audit_log_path(status_file)
+    # Both writers use ensure_ascii=False, so an id appears in its plain JSON form.
+    needle = json.dumps(transfer_id, ensure_ascii=False).encode("utf-8")
+    task_archive = root / "ai-task-archive.jsonl"
+    # Rotation runs under the log lock; holding it keeps the segment list stable.
+    with _hold_log_lock(log_path):
+        source = task_archive
+        try:
+            if task_archive.exists():
+                with task_archive.open("rb") as handle:
+                    for record in _records_mentioning(handle, needle):
+                        history = record.get("write_scope_transfer_history")
+                        if isinstance(history, list) and any(
+                            isinstance(item, Mapping) and item.get("transfer_id") == transfer_id for item in history
+                        ):
+                            return task_archive.name
+            for source in sorted(activity_log_archive_dir(log_path).glob(f"{log_path.stem}-*{log_path.suffix}.gz")):
+                with gzip.open(source, "rb") as handle:
+                    for record in _records_mentioning(handle, needle):
+                        if record.get("type") == "write_scope_transfer" and record.get("transfer_id") == transfer_id:
+                            return source.name
+        except (OSError, EOFError, zlib.error) as exc:
+            raise SystemExit(f"Cannot verify transfer_id against archive {source}: {exc}") from exc
+    return None
+
+
 def transfer_id_in_audit_log(status_file: Path, transfer_id: str) -> bool:
     """Public check whether a transfer_id has already been durably appended to the audit log."""
     return _transfer_id_in_audit_log(status_file, transfer_id)
+
+
+def _audit_line(entry: Mapping[str, Any]) -> bytes:
+    clean_entry = {k: v for k, v in entry.items() if not str(k).startswith("_")}
+    return json.dumps(clean_entry, ensure_ascii=False).encode("utf-8")
+
+
+def _is_json_object(raw: bytes) -> bool:
+    try:
+        return isinstance(json.loads(raw), dict)
+    except ValueError:  # includes UnicodeDecodeError
+        return False
+
+
+def _without_torn_audit(line: bytes, audit_lines: Sequence[bytes]) -> bytes:
+    """Remove the cut start of a pending audit record from one log line.
+
+    Another writer may already have appended its own record right behind the cut;
+    that record is returned whole. A line that is not ours is returned as is.
+    """
+    for audit in audit_lines:
+        shared = 0
+        for ours, found in zip(audit, line):
+            if ours != found:
+                break
+            shared += 1
+        # The next record can agree with the audit for a few bytes past the cut.
+        for cut in range(shared, 0, -1):
+            rest = line[cut:]
+            if (cut == len(line) and cut < len(audit)) or _is_json_object(rest):
+                return rest
+    return line
+
+
+def _repair_torn_audit_log(status_file: Path, entries: Sequence[Mapping[str, Any]]) -> None:
+    """Drop audit records that a crash cut short; the sidecar still holds them in full.
+
+    Every other line survives. One that is not ours but does not decode either
+    gets replacement characters, which readers can skip instead of failing.
+    """
+    log_path = _audit_log_path(status_file)
+    if not log_path.exists():
+        return
+    audit_lines = [_audit_line(entry) for entry in entries]
+    with _hold_log_lock(log_path):
+        original = log_path.read_bytes()
+        repaired: list[bytes] = []
+        for line in original.split(b"\n"):
+            if line.strip() and not _is_json_object(line):
+                line = _without_torn_audit(line, audit_lines)
+                line = line.decode("utf-8", errors="replace").encode("utf-8")
+                if not line:
+                    continue
+            repaired.append(line)
+        content = b"\n".join(repaired)
+        if content != original:
+            _atomic_write_bytes(log_path, content, mode=log_path.stat().st_mode & 0o777)
 
 
 def append_transfer_audit_log(status_file: Path, entry: Mapping[str, Any]) -> None:
     """Idempotently append a single transfer audit entry after commit succeeds."""
     log_path = _audit_log_path(status_file)
     transfer_id = str(entry.get("transfer_id") or "").strip()
-    clean_entry = {k: v for k, v in entry.items() if not str(k).startswith("_")}
-    payload = (json.dumps(clean_entry, ensure_ascii=False) + "\n").encode("utf-8")
+    payload = _audit_line(entry) + b"\n"
     with _hold_log_lock(log_path):
         if transfer_id and _transfer_id_exists_in_log_unlocked(log_path, transfer_id):
             return
@@ -2760,10 +2889,13 @@ def _atomic_write_sidecar(sidecar: Path, entries: list[dict[str, Any]]) -> None:
         except FileNotFoundError:
             pass
         return
-    sidecar.parent.mkdir(parents=True, exist_ok=True)
-    tmp = sidecar.with_name(f"{sidecar.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    data = (json.dumps(entries, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    _atomic_write_bytes(sidecar, (json.dumps(entries, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
         try:
             written = 0
@@ -2775,7 +2907,7 @@ def _atomic_write_sidecar(sidecar: Path, entries: list[dict[str, Any]]) -> None:
             _fsync_fd(fd)
         finally:
             os.close(fd)
-        os.replace(tmp, sidecar)
+        os.replace(tmp, path)
     except BaseException:
         try:
             tmp.unlink()
@@ -2842,6 +2974,9 @@ def reconcile_pending_transfer_audits(status_file: Path, state: Mapping[str, Any
                     tid = str(item.get("transfer_id") or "").strip()
                     if tid:
                         committed_ids.add(tid)
+
+    # A crash inside the append leaves a cut line that later readers cannot decode.
+    _repair_torn_audit_log(status_file, [item for item in loaded if isinstance(item, dict)])
 
     flushed = 0
     remaining: list[dict[str, Any]] = []

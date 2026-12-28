@@ -3816,7 +3816,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 cfg = self._configure_board_for_r3()
                 worktree = self.root / f"wt-{path}"
                 self.make_git_worktree(worktree.name)
-                with self._r4_delivery(worktree, FileInboxAdapter(cfg, {}).deliver):
+                with self._r4_delivery(worktree, FileInboxAdapter(config=cfg, provider_capabilities={}).deliver):
                     state = runtime_repo.load_runtime_state(cfg)
                     ok, run_id, _ = self._r4_start(
                         cfg, state, self._r4_request("UX5-ATTRIBUTION", "claude2"),
@@ -4011,7 +4011,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
         first_byte = "移".encode("utf-8")[:1]
         # (existing log, what another writer does before the next board command)
-        intact = json.dumps({"ts": "2026-12-28T00:00:00Z", "type": "note", "message": "保留"}, ensure_ascii=False)
+        intact = json.dumps({"ts": "2026-12-28T00:00:00Z", "agent": "Codex", "type": "note", "message": "保留"}, ensure_ascii=False)
         for name, existing, glued in (
             ("empty", "", False),
             ("after-record", intact + "\n", False),

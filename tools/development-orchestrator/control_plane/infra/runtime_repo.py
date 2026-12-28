@@ -5,10 +5,12 @@ from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 try:
     import fcntl
@@ -129,6 +131,38 @@ def runtime_state_lock(state_file: Path) -> Iterator[None]:
                                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                         finally:
                             os.close(descriptor)
+
+
+class RuntimeState(dict):
+    """A loaded runtime document that remembers which leases it was loaded with.
+
+    Several processes load, change and save the same file. Without the load-time
+    baseline a saver cannot tell "I removed this lease" from "I never saw it",
+    and an old copy would erase a worker that started in the meantime.
+    """
+
+    def __init__(self, *args: Any, baseline: Mapping[str, dict[str, str]] | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.baseline: dict[str, dict[str, str]] = {name: dict(ids) for name, ids in (baseline or {}).items()}
+        # Leases this state withdrew on purpose, with nothing left to account for.
+        self.released: set[str] = set()
+
+
+def _record_digest(record: Any) -> str:
+    encoded = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _record_digests(records: Any) -> dict[str, str]:
+    if not isinstance(records, Mapping):
+        return {}
+    return {str(key): _record_digest(record) for key, record in records.items()}
+
+
+def _pruned_evidence(state: Any) -> dict[str, Any]:
+    maintenance = state.get("maintenance") if isinstance(state, Mapping) else None
+    evidence = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, Mapping) else None
+    return evidence if isinstance(evidence, dict) else {}
 
 
 def _state_file_path(config: dict[str, Any]) -> Path | None:
@@ -350,6 +384,8 @@ _PRUNED_EVIDENCE_TRIGGERS = (
     "cwd",
     "result_path",
     "log_path",
+    "payload_path",
+    "delivery_phase",
     "pid",
     "command",
     "request_snapshot",
@@ -361,6 +397,8 @@ _PRUNED_EVIDENCE_FIELDS = (
     "provider",
     "agent_id",
     "pid",
+    "stopped_pid",
+    "queue_event_id",
     "workspace_root",
     "worktree_path",
     "worktree",
@@ -369,21 +407,98 @@ _PRUNED_EVIDENCE_FIELDS = (
     "base_branch",
     "result_path",
     "log_path",
+    "payload_path",
+    "delivery_phase",
+    "known_receipts",
     "consumed_result_id",
+    "consumed_report_id",
     "completed_at",
     "last_event_at",
 )
 
 
 def _worker_pid_alive_or_unknown(worker: Mapping[str, Any]) -> bool:
-    raw_pid = worker.get("pid")
-    if raw_pid is None:
-        return False
-    try:
-        pid = int(raw_pid)
-    except (TypeError, ValueError):
+    # A stopped supervisor moves the PID aside; the process may still outlive it.
+    for raw_pid in (worker.get("pid"), worker.get("stopped_pid")):
+        if raw_pid is None:
+            continue
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            return True
+        if _pid_is_alive(pid):
+            return True
+    return False
+
+
+def delivery_is_unsettled(worker: Mapping[str, Any]) -> bool:
+    """True when a delivery left no process whose exit could prove that it ended.
+
+    That is a launch whose outcome was never recorded, or an inbox payload that
+    someone may still act on. Neither a missing PID nor a terminal status that
+    the supervisor assigned itself is evidence; only a committed receipt is.
+    """
+    if worker.get("delivery_phase"):
         return True
-    return _pid_is_alive(pid)
+    status = str(worker.get("status") or "").strip().lower()
+    return (
+        status not in TERMINAL_WORKER_STATUSES
+        and (status == "manual_pending" or worker.get("mode") == "file_inbox")
+        and worker.get("pid") is None
+    )
+
+
+def mark_delivery_unsettled(worker: dict[str, Any]) -> None:
+    """Keep an outstanding delivery accountable after its status turns terminal."""
+    if delivery_is_unsettled(worker):
+        worker.setdefault("delivery_phase", "outstanding")
+
+
+def delivery_receipt(
+    run_id: str,
+    worker: Mapping[str, Any],
+    task: Mapping[str, Any] | None,
+    known_run_ids: Iterable[str] = (),
+) -> tuple[str, dict[str, Any]] | None:
+    """The committed outcome that ends an unsettled delivery, as (run id, receipt).
+
+    ``progress`` can be written in the middle of an attempt, so it only counts
+    on a closed card, where it is the one receipt the board still accepts.
+    """
+    receipts = task.get("worker_outcomes") if isinstance(task, Mapping) else None
+    if not isinstance(receipts, Mapping):
+        return None
+    closed = str(task.get("status") or "").strip().lower() in {"done", "superseded"}
+    conclusive = {"advanced", "blocked", "progress"} if closed else {"advanced", "blocked"}
+
+    def accepted(key: str) -> bool:
+        receipt = receipts.get(key)
+        return isinstance(receipt, Mapping) and receipt.get("outcome") in conclusive
+
+    own_id = str(worker.get("run_id") or run_id)
+    if accepted(own_id):
+        return own_id, dict(receipts[own_id])
+    before = worker.get("known_receipts")
+    if worker.get("delivery_phase") != "delivering" or not isinstance(before, list):
+        return None
+    # The adapter chose the run id, but recording it failed. A card has at most
+    # one writer, so the only new receipt of this seat belongs to that attempt.
+    seat = str(((worker.get("request_snapshot") or {}).get("metadata") or {}).get("dispatch_agent") or "")
+    known = {str(item) for item in before} | {str(item) for item in known_run_ids}
+    fresh = [
+        key for key in receipts
+        if key not in known and accepted(key) and seat and receipts[key].get("agent") == seat
+    ]
+    return (fresh[0], dict(receipts[fresh[0]])) if len(fresh) == 1 else None
+
+
+def result_is_consumed(worker: Mapping[str, Any], run_id: str, reported: Mapping[str, Any]) -> bool:
+    """The result file still is the one the supervisor accounted for.
+
+    An attempt that committed its own receipt is consumed by that receipt, whose
+    identity differs from the file's; the file identity is kept beside it.
+    """
+    return outcome_id(run_id, reported) in (worker.get("consumed_result_id"), worker.get("consumed_report_id"))
 
 
 def _worker_has_unresolved_deliverable(run_id: str, worker: Mapping[str, Any]) -> bool:
@@ -413,7 +528,7 @@ def _worker_has_unresolved_deliverable(run_id: str, worker: Mapping[str, Any]) -
     if reported is not None:
         if not effective_run_id:
             return True
-        return worker.get("consumed_result_id") != outcome_id(effective_run_id, reported)
+        return not result_is_consumed(worker, effective_run_id, reported)
     return False
 
 
@@ -455,7 +570,7 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
     metadata = snapshot.get("metadata")
     if isinstance(metadata, Mapping):
         compact_meta: dict[str, Any] = {}
-        for key in ("mode", "control_role", "dispatch_role", "dispatch_access", "dispatch_task_id"):
+        for key in ("mode", "control_role", "dispatch_role", "dispatch_access", "dispatch_task_id", "dispatch_agent"):
             if metadata.get(key) is not None:
                 compact_meta[key] = metadata.get(key)
         snap_task = metadata.get("task")
@@ -480,12 +595,17 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
 
 
 def _is_pinned_pruned_evidence(run_id: str, record: Mapping[str, Any]) -> bool:
-    return _worker_pid_alive_or_unknown(record) or _worker_has_unresolved_deliverable(run_id, record)
+    return (
+        _worker_pid_alive_or_unknown(record)
+        or delivery_is_unsettled(record)
+        or _worker_has_unresolved_deliverable(run_id, record)
+    )
 
 
-def _record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: dict[str, Any]) -> None:
+def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: dict[str, Any]) -> None:
+    """Leave the accountable part of a worker record behind when the record is dropped."""
     task_id = _extract_worker_task_id(worker)
-    if not task_id and not _worker_pid_alive_or_unknown(worker) and not _worker_has_unresolved_deliverable(run_id, worker):
+    if not task_id and not _is_pinned_pruned_evidence(run_id, worker):
         return
     if not any(worker.get(key) for key in _PRUNED_EVIDENCE_TRIGGERS):
         return
@@ -519,30 +639,47 @@ def _record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: d
         evidence = {}
         maintenance["pruned_worker_evidence"] = evidence
     evidence[run_id] = record
-    if len(evidence) > _PRUNED_WORKER_EVIDENCE_LIMIT:
-        pinned = {
-            rid: rec
-            for rid, rec in evidence.items()
-            if isinstance(rec, Mapping) and _is_pinned_pruned_evidence(rid, rec)
-        }
-        evictable = [
-            (rid, rec)
-            for rid, rec in evidence.items()
-            if rid not in pinned
-        ]
-        evictable_ordered = sorted(
-            evictable,
-            key=lambda item: str(
-                (item[1] or {}).get("completed_at")
-                or (item[1] or {}).get("last_event_at")
-                or ""
-            ),
-        )
-        keep_evictable = max(0, _PRUNED_WORKER_EVIDENCE_LIMIT - len(pinned))
-        kept = dict(pinned)
-        if keep_evictable > 0:
-            kept.update(dict(evictable_ordered[-keep_evictable:]))
-        maintenance["pruned_worker_evidence"] = kept
+    maintenance["pruned_worker_evidence"] = _bounded_evidence(evidence)
+
+
+def _bounded_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
+    """Evict only settled evidence, oldest first, once past the limit."""
+    if len(evidence) <= _PRUNED_WORKER_EVIDENCE_LIMIT:
+        return evidence
+    pinned = {
+        rid: rec
+        for rid, rec in evidence.items()
+        if isinstance(rec, Mapping) and _is_pinned_pruned_evidence(rid, rec)
+    }
+    evictable = sorted(
+        ((rid, rec) for rid, rec in evidence.items() if rid not in pinned),
+        key=lambda item: str(
+            (item[1] or {}).get("completed_at")
+            or (item[1] or {}).get("last_event_at")
+            or ""
+        ),
+    )
+    keep_evictable = max(0, _PRUNED_WORKER_EVIDENCE_LIMIT - len(pinned))
+    kept = dict(pinned)
+    if keep_evictable > 0:
+        kept.update(dict(evictable[-keep_evictable:]))
+    return kept
+
+
+def retain_evicted_workers(state: dict[str, Any], before: Mapping[str, Any]) -> None:
+    """Account for the records a history limit just dropped from ``state``.
+
+    A process that is still running keeps its full record; anything else leaves
+    the same evidence as an ordinary prune.
+    """
+    workers = state.setdefault("workers", {})
+    for run_id, worker in before.items():
+        if run_id in workers or not isinstance(worker, dict):
+            continue
+        if _worker_pid_alive_or_unknown(worker):
+            workers[run_id] = worker
+        else:
+            record_pruned_worker_evidence(state, run_id, worker)
 
 
 def prune_worker_records(state: dict[str, Any]) -> None:
@@ -573,13 +710,19 @@ def prune_worker_records(state: dict[str, Any]) -> None:
         # Drop terminal workers once the queue event is settled, or the task itself is already terminal.
         if status in TERMINAL_WORKER_STATUSES:
             if isinstance(worker, dict):
-                _record_pruned_worker_evidence(state, run_id, worker)
+                record_pruned_worker_evidence(state, run_id, worker)
             continue
         keep[run_id] = worker
     state["workers"] = keep
 
+
 def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
-    state = migrate_state(load_json(config_path(config, "state_file"), default=default_state()))
+    raw = load_json(config_path(config, "state_file"), default=default_state())
+    baseline = {
+        "workers": _record_digests(raw.get("workers") if isinstance(raw, Mapping) else None),
+        "evidence": _record_digests(_pruned_evidence(raw)),
+    }
+    state = RuntimeState(migrate_state(raw), baseline=baseline)
     queued_events = load_event_queue(config)
     _rebuild_queue_records(state, queued_events)
 
@@ -595,7 +738,7 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     for run_id in stale_manual_workers:
         popped = workers.pop(run_id, None)
         if isinstance(popped, dict):
-            _record_pruned_worker_evidence(state, run_id, popped)
+            record_pruned_worker_evidence(state, run_id, popped)
 
     prune_worker_records(state)
     return state
@@ -691,17 +834,141 @@ def write_state_digest(config: dict[str, Any], state: dict[str, Any]) -> None:
     write_json_if_changed(state_digest_path(config), build_state_digest(state))
 
 
+def _read_disk_state(state_path: Path) -> dict[str, Any] | None:
+    if not state_path.exists() or not state_path.read_text(encoding="utf-8").strip():
+        return None
+    loaded = load_json(state_path, default=None)
+    if not isinstance(loaded, dict):
+        raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
+    return loaded
+
+
+def _latest_state(state_path: Path, fallback: dict[str, Any]) -> RuntimeState:
+    """The current document as a state of its own, for a targeted change under the lock."""
+    disk = _read_disk_state(state_path)
+    source = disk if disk is not None else fallback
+    baseline = {"workers": _record_digests(source.get("workers")), "evidence": _record_digests(_pruned_evidence(source))}
+    return RuntimeState(migrate_state(source), baseline=baseline)
+
+
+def _merge_lease_records(
+    mine: Mapping[str, Any],
+    disk: Mapping[str, Any],
+    baseline: Mapping[str, str] | None,
+    released: set[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Three-way merge by record; returns (records to write, records dropped from disk)."""
+    known = baseline or {}
+    merged: dict[str, Any] = {}
+    for key, record in mine.items():
+        theirs = disk.get(key)
+        unchanged = key in known and _record_digest(record) == known[key]
+        if theirs is None:
+            # Someone else settled and removed a record this state never touched.
+            if not (unchanged and not _record_is_live(record)):
+                merged[key] = record
+        elif unchanged:
+            merged[key] = theirs
+        elif _record_is_live(theirs) and not _record_is_live(record) and (
+            baseline is None or _record_digest(theirs) != known.get(key)
+        ):
+            # Both changed it, and the other side has a process running.
+            merged[key] = theirs
+        else:
+            merged[key] = record
+    dropped: dict[str, Any] = {}
+    for key, theirs in disk.items():
+        if key in merged or key in released:
+            continue
+        if key in mine:
+            dropped[key] = theirs
+        elif baseline is not None and known.get(key) == _record_digest(theirs):
+            # Loaded, then removed by this state. A running process outranks that.
+            if _record_is_live(theirs):
+                merged[key] = theirs
+            else:
+                dropped[key] = theirs
+        elif baseline is not None or not isinstance(theirs, Mapping) or (
+            is_active_worker(theirs) or _record_is_live(theirs) or delivery_is_unsettled(theirs)
+        ):
+            merged[key] = theirs
+        else:
+            dropped[key] = theirs
+    return merged, dropped
+
+
+def _record_is_live(record: Any) -> bool:
+    return isinstance(record, Mapping) and _worker_pid_alive_or_unknown(record)
+
+
+def _merge_disk_leases(state: dict[str, Any], migrated: dict[str, Any], disk: Mapping[str, Any]) -> None:
+    """Carry the leases and evidence other writers persisted into ``migrated``."""
+    baseline = state.baseline if isinstance(state, RuntimeState) else None
+    released = state.released if isinstance(state, RuntimeState) else set()
+    disk_workers = disk.get("workers") if isinstance(disk.get("workers"), Mapping) else {}
+    disk_evidence = _pruned_evidence(disk)
+    workers, dropped = _merge_lease_records(
+        migrated.get("workers") or {},
+        disk_workers,
+        baseline.get("workers", {}) if baseline is not None else None,
+        released,
+    )
+    mine = _pruned_evidence(migrated)
+    evidence = dict(mine)
+    known = baseline.get("evidence", {}) if baseline is not None else {}
+    for run_id, record in disk_evidence.items():
+        if run_id in mine:
+            if known.get(run_id) == _record_digest(mine[run_id]):
+                evidence[run_id] = record
+        elif run_id not in released and known.get(run_id) != _record_digest(record):
+            evidence[run_id] = record
+    migrated["workers"] = workers
+    if evidence != mine:
+        maintenance = dict(migrated.get("maintenance") or {})
+        maintenance["pruned_worker_evidence"] = _bounded_evidence(evidence)
+        migrated["maintenance"] = maintenance
+    for run_id, worker in dropped.items():
+        if isinstance(worker, dict) and run_id not in evidence and _is_pinned_pruned_evidence(run_id, worker):
+            # record_pruned_worker_evidence writes in place; do not touch the caller's section.
+            maintenance = dict(migrated.get("maintenance") or {})
+            maintenance["pruned_worker_evidence"] = dict(_pruned_evidence(migrated))
+            migrated["maintenance"] = maintenance
+            record_pruned_worker_evidence(migrated, run_id, worker)
+
+
 def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
+    """Persist ``state`` without erasing leases it was never told about.
+
+    Every saver goes through here, including operator tools holding a copy that
+    is minutes old, so the merge belongs here and not in the callers.
+    """
     prune_expired_reassignment_guards(state)
     migrated = migrate_state(state)
     state_path = _state_file_path(config)
     if state_path is None:
         return
     with runtime_state_lock(state_path):
+        disk = _read_disk_state(state_path)
+        if disk is not None:
+            _merge_disk_leases(state, migrated, disk)
         # Called unconditionally on every tick, not only when something changed, so
         # an unchanged document must cost nothing. See write_json_if_changed.
         write_json_if_changed(state_path, migrated)
         write_state_digest(config, migrated)
+    if isinstance(state, RuntimeState):
+        _advance_baseline(state, "workers", state.get("workers") or {}, migrated["workers"])
+        _advance_baseline(state, "evidence", _pruned_evidence(state), _pruned_evidence(migrated))
+
+
+def _advance_baseline(state: RuntimeState, name: str, mine: Mapping[str, Any], written: Mapping[str, Any]) -> None:
+    """After a save, "unchanged" means unchanged since what this state just wrote."""
+    baseline = state.baseline.setdefault(name, {})
+    for key, record in mine.items():
+        digest = _record_digest(record)
+        if key in written and _record_digest(written[key]) == digest:
+            baseline[key] = digest
+    for key in [key for key in baseline if key not in mine and key not in written]:
+        del baseline[key]
 
 
 def _merge_seen_event_keys(
@@ -743,12 +1010,7 @@ def save_watcher_state(
         writer(config, watcher_state)
         return watcher_state
     with runtime_state_lock(state_path):
-        raw_disk: dict[str, Any] | None = None
-        if state_path.exists() and state_path.read_text(encoding="utf-8").strip():
-            loaded = load_json(state_path, default=None)
-            if not isinstance(loaded, dict):
-                raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
-            raw_disk = loaded
+        raw_disk = _read_disk_state(state_path)
         if raw_disk is None:
             writer(config, watcher_state)
             return watcher_state
@@ -792,16 +1054,11 @@ def persist_worker_lease(
     if state_path is None:
         return
     with runtime_state_lock(state_path):
-        if state_path.exists() and state_path.read_text(encoding="utf-8").strip():
-            loaded = load_json(state_path, default=None)
-            if not isinstance(loaded, dict):
-                raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
-            disk_state = migrate_state(loaded)
-        else:
-            disk_state = migrate_state(state)
+        disk_state = _latest_state(state_path, state)
         workers = disk_state.setdefault("workers", {})
         if replace_run_id and replace_run_id != run_id:
             workers.pop(replace_run_id, None)
+            disk_state.released.add(replace_run_id)
         workers[run_id] = deepcopy(worker_record)
         if clear_pause_task_id:
             clear_dispatch_pause(disk_state, task_id=clear_pause_task_id, worker_run_id=run_id)
@@ -821,14 +1078,9 @@ def release_worker_lease(
     if state_path is None:
         return
     with runtime_state_lock(state_path):
-        if state_path.exists() and state_path.read_text(encoding="utf-8").strip():
-            loaded = load_json(state_path, default=None)
-            if not isinstance(loaded, dict):
-                raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
-            disk_state = migrate_state(loaded)
-        else:
-            disk_state = migrate_state(state)
+        disk_state = _latest_state(state_path, state)
         disk_state.setdefault("workers", {}).pop(run_id, None)
+        disk_state.released.add(run_id)
         writer(config, disk_state)
 
 
