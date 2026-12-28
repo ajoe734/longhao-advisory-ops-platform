@@ -535,6 +535,10 @@ class ReportSignatureService:
         self._cas(version.version, expected_version)
         if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
             raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
+        from .signing import unresolved_conflict
+
+        if unresolved_conflict(state, version):
+            raise ConflictError("contradictory provider evidence", code="provider_receipt_conflict")
         if version.valid_until <= self._clock():
             raise ConflictError("the report has expired", code="expired")
         if version.status != "ready_to_sign":
@@ -841,15 +845,25 @@ class ReportSignatureService:
             if request.status == "verified":
                 receipt = {"receipt_id": request.last_receipt_id, "event_id": event_id, "status": "duplicate", "received_at": wire_time(now), "correlation_id": correlation_id}
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
-            if request.status in {"failed", "expired"}:
-                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": wire_time(now), "correlation_id": correlation_id}
-                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", "signature_request_already_closed")
-                return _Outcome(receipt, 202, "signature_request", request.id, request.version)
-            if request.manual_review_flagged_at is not None:
-                # Flagged for manual reconciliation after an unexplained provider state; a
-                # callback must not silently resolve it either way until a human clears it.
-                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": wire_time(now), "correlation_id": correlation_id}
-                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id, request.version, correlation_id, "rejected", "signature_request_pending_manual_review")
+            from .signing import contradicted, established, observe, unresolved_conflict
+
+            if request.status in {"failed", "expired"} or request.manual_review_flagged_at is not None:
+                # Keep late evidence on its original attempt, even after a cancellation or worker lookup.
+                reason = ("signature_request_pending_manual_review" if request.status == "pending"
+                          else "signature_request_already_closed")
+                if provider_session_ref == request.provider_transaction_id and (
+                    verification_result == "verified" or established(state, request)
+                ):
+                    request.manual_review_flagged_at = request.manual_review_flagged_at or now
+                    request.version += 1
+                    request.updated_at = now
+                    observe(state, request, context.actor_id, "callback", verification_result, now)
+                    if contradicted(state, request):
+                        reason = "provider_receipt_conflict"
+                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
+                           "received_at": wire_time(now), "correlation_id": correlation_id}
+                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
+                                   request.version, correlation_id, "rejected", reason)
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
 
             if request.provider_transaction_id is None:
@@ -894,9 +908,9 @@ class ReportSignatureService:
             )
             if not hashes_match:
                 return quarantine("signature_payload_mismatch")
+            if unresolved_conflict(state, version):
+                return quarantine("provider_receipt_conflict")
             if verification_result == "failed":
-                from .signing import established
-
                 if established(state, request):
                     return quarantine("provider_receipt_conflict")
                 self._reopen_for_retry(request, version, now)

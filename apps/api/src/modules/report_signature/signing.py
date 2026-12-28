@@ -39,23 +39,41 @@ class SigningBatchChanged(ConflictError):
         self.items = items
 
 
+OBSERVATION = "signature_provider_observation"
+
+
+def observe(state: StoreState, request: SignatureRequest, actor_id: str, source: str, result: str, now) -> None:
+    """Persist provider facts alongside command receipts. Audit history alone is not loaded on restart."""
+    key = f"{source}:{request.id}:{request.version}"
+    value = {"source": source, "provider_state": result, "observed_at": wire_time(now)}
+    state.idempotency[request.tenant_id, actor_id, OBSERVATION, key] = _CommandReceipt(
+        aggregate_id=request.id, tenant_id=request.tenant_id, actor_id=actor_id, operation=OBSERVATION,
+        key=key, request_sha256=canonical_hash(value), response_status=200, response_value=value,
+        error=None, completed_at=now, aggregate_version=request.version,
+    )
+
+
+def _facts(state: StoreState, request: SignatureRequest) -> set[str]:
+    return {row.response_value["provider_state"] for row in state.idempotency.values()
+            if isinstance(row, _CommandReceipt) and row.tenant_id == request.tenant_id
+            and row.aggregate_id == request.id and row.operation in {QUERY, OBSERVATION}
+            and (row.response_value["provider_state"] != "not_found" or row.response_value.get("result") != "unknown"
+                 or request.manual_review_flagged_at is not None)}
+
+
 def established(state: StoreState, request: SignatureRequest) -> bool:
-    """The provider has confirmed this session was signed. Only its evidence is still missing."""
-    return any(row.operation == QUERY and row.tenant_id == request.tenant_id and isinstance(row, _CommandReceipt)
-               and row.aggregate_id == request.id and row.response_value["result"] == "established"
-               for row in state.idempotency.values())
+    return bool(_facts(state, request) & _ESTABLISHED)
 
 
 def contradicted(state: StoreState, request: SignatureRequest) -> bool:
-    """The provider first reported the session signed, then contradicted itself with a non-established state."""
-    if not established(state, request):
-        return False
-    return any(
-        row.operation == QUERY and row.tenant_id == request.tenant_id and isinstance(row, _CommandReceipt)
-        and row.aggregate_id == request.id
-        and row.response_value.get("provider_state") in (_NOT_ESTABLISHED | {"not_found"})
-        for row in state.idempotency.values()
-    )
+    facts = _facts(state, request)
+    return bool(facts & _ESTABLISHED and (facts & (_NOT_ESTABLISHED | {"not_found"}) or request.status in {"failed", "expired"}))
+
+
+def unresolved_conflict(state: StoreState, version: ReportVersion) -> bool:
+    return any(row.tenant_id == version.tenant_id and row.report_version_id == version.id
+               and row.manual_review_flagged_at is not None and contradicted(state, row)
+               for row in state.signature_requests.values())
 
 
 def batch_request_id(batch_id: str, number: int) -> str:
@@ -134,7 +152,8 @@ class SigningDesk:
             overdue = request.manual_review_flagged_at is not None or request.expires_at <= now
             was_established = established(state, request)
             already_contradicted = contradicted(state, request)
-            if already_contradicted or (was_established and local_found in (_NOT_ESTABLISHED | {"not_found"})):
+            if (already_contradicted or (was_established and local_found in (_NOT_ESTABLISHED | {"not_found"}))
+                    or (local_found in _ESTABLISHED and _facts(state, request) & _NOT_ESTABLISHED)):
                 result = "unknown"
                 audit_reason = "provider_receipt_conflict"
                 request.manual_review_flagged_at = request.manual_review_flagged_at or now
@@ -227,6 +246,8 @@ class SigningDesk:
             attempts = [self._attempt(state, row) for row in requests]
             latest = attempts[-1] if attempts else None
             current = "revoked" if revoked else "verified" if signature else latest["state"] if latest else "not_requested"
+            if not signature and unresolved_conflict(state, version):
+                current = "mismatch"
             return {
                 "state": current, "attempts": attempts,
                 "evidence": {
@@ -240,8 +261,8 @@ class SigningDesk:
                 "can_query": bool(latest and latest["state"] in {"waiting", "unknown", "established"}
                                   and (requests[-1].signer_id == context.actor_id and "analyst_signer" in context.roles
                                        or "compliance_reviewer" in context.roles)),
-                "can_retry": bool(latest and latest["state"] in {"failed", "cancelled", "not_found", "expired"}
-                                  and version.status == "ready_to_sign"
+                "can_retry": bool(latest and current in {"failed", "cancelled", "not_found", "expired"}
+                                  and version.status == "ready_to_sign" and version.valid_until > service._clock()
                                   and report.current_version_id == version.id
                                   and "analyst_signer" in context.roles),
             }
@@ -283,13 +304,14 @@ class SigningDesk:
         ), None)
         if reason is None and is_contradicted:
             reason = "provider_receipt_conflict"
-        if request.status in {"verified", "expired"}:
+        if is_contradicted:
+            shown = "mismatch"
+            reason = "provider_receipt_conflict"
+        elif request.status in {"verified", "expired"}:
             shown = request.status
         elif request.status == "failed":
             shown = last[2]["result"] if last and last[1] == QUERY else (
                 "mismatch" if request.manual_review_flagged_at is not None and last and last[2]["status"] == "quarantined" else "failed")
-        elif is_contradicted:
-            shown = "mismatch"
         elif established(state, request):
             shown = "established"
         elif request.manual_review_flagged_at is not None or request.expires_at <= self.service._clock():

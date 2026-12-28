@@ -39,7 +39,7 @@ T = TypeVar("T")
 _COMMANDS = [
     "create_report", "create_report_version", "record_report_review", "freeze_report_version",
     "request_analyst_signature", "receive_analyst_signature", "revoke_signature",
-    "query_original_signature", "request_signing_batch",
+    "query_original_signature", "request_signing_batch", "signature_provider_observation",
 ]
 _REQUESTED = "m07.request_analyst_signature"
 _DECISIONS = {"approve": "approved", "request_changes": "changes_requested", "reject": "rejected"}

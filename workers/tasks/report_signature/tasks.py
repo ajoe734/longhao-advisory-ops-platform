@@ -16,7 +16,7 @@ from modules.report_signature.domain import (
     utc_now,
 )
 from modules.report_signature.repository import InMemoryRepository, StoreState
-from modules.report_signature.signing import established
+from modules.report_signature.signing import established, observe
 
 
 def _bind_tenant(component: str, repository: Any, tenant_id: str | None) -> str | None:
@@ -266,7 +266,7 @@ class SignatureExpiryReconciler:
         expired = manual = skipped = 0
         for tenant_id, request_id in due:
             request = self.repository.read(lambda state: state.signature_requests[(tenant_id, request_id)])
-            reason = None
+            reason = lookup = None
             if not request.provider_transaction_id:
                 reason = "provider_session_unconfirmed"
             else:
@@ -277,7 +277,7 @@ class SignatureExpiryReconciler:
                     continue
                 if lookup not in {"pending", "not_found"}:
                     reason = "provider_reports_non_pending_after_expiry"
-            if not self._reconcile(request, reason):
+            if not self._reconcile(request, reason, lookup):
                 skipped += 1
             elif reason:
                 manual += 1
@@ -285,7 +285,7 @@ class SignatureExpiryReconciler:
                 expired += 1
         return ReconcileResult(expired, manual, skipped)
 
-    def _reconcile(self, original: SignatureRequest, reason_code: str | None) -> bool:
+    def _reconcile(self, original: SignatureRequest, reason_code: str | None, lookup: str | None) -> bool:
         def transition(state: StoreState) -> bool:
             now = utc_now()
             tenant_id = original.tenant_id
@@ -308,6 +308,8 @@ class SignatureExpiryReconciler:
             request.manual_review_flagged_at = now
             request.version += 1
             request.updated_at = now
+            if lookup is not None:
+                observe(state, request, "00000000-0000-0000-0000-000000000002", "expiry", lookup, now)
             state.audit_events.append(
                 AuditEvent(
                     id=new_id(), tenant_id=tenant_id, actor_id="00000000-0000-0000-0000-000000000002", purpose="operations",
