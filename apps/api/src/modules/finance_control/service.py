@@ -431,7 +431,7 @@ class FinanceControlService:
                         business_date=provider_occurred_at.date(), held_receipt=held, created_at=now, updated_at=now,
                     )
                     return quarantine()
-                self._confirm_payment(state, payment, held, correlation_id, idempotency_key, now)
+                self._confirm_payment(state, payment, held, context.actor_id, correlation_id, idempotency_key, now)
             elif incoming_status == "failed":
                 if payment.status == "failed":
                     # the same business fact redelivered under a new event_id; already
@@ -476,7 +476,7 @@ class FinanceControlService:
 
         return self._run_command(context, "receive_payment_webhook", idempotency_key, body, correlation_id, mutate)
 
-    def _confirm_payment(self, state: StoreState, payment: Payment, receipt: dict[str, Any], correlation_id: str,
+    def _confirm_payment(self, state: StoreState, payment: Payment, receipt: dict[str, Any], recorded_by: str, correlation_id: str,
                          idempotency_key: str, now: datetime) -> None:
         paid_at = parse_time(receipt["provider_occurred_at"], "provider_occurred_at")
         payment.version += 1
@@ -490,6 +490,21 @@ class FinanceControlService:
         if payment.invoice_id:
             invoice = state.invoices.get((payment.tenant_id, payment.invoice_id))
             if invoice:
+                # A second intent from before the guard may still settle. Keep the
+                # entire capture and flag only this payment's excess, once.
+                remaining = max(invoice.total_amount - invoice.paid_amount, Decimal("0"))
+                if payment.amount > remaining:
+                    # create_invoice records the billing operator on each schedule.
+                    owner = next((row.approved_by for (tenant, _), row in state.service_schedules.items()
+                                  if tenant == payment.tenant_id and row.invoice_id == invoice.id), recorded_by)
+                    item_id = new_id()
+                    state.reconciliation_items[payment.tenant_id, item_id] = ReconciliationItem(
+                        id=item_id, tenant_id=payment.tenant_id, settlement_id=new_id(), payment_id=payment.id,
+                        difference_type="duplicate" if remaining == 0 else "amount_mismatch",
+                        expected_amount=remaining, actual_amount=payment.amount, currency=payment.currency,
+                        business_date=paid_at.date(), owner_id=owner, created_by=recorded_by,
+                        created_at=now, updated_at=now,
+                    )
                 invoice.paid_amount += payment.amount
                 invoice.updated_at = now
                 if invoice.status == "issued" and invoice.paid_amount >= invoice.total_amount:
@@ -765,7 +780,7 @@ class FinanceControlService:
                 raise ConflictError("this difference was already decided; its evidence is kept", code="reconciliation_item_resolved")
             decision = body["decision"]
             if item.difference_type == "third_party_payer":
-                self._decide_third_party(state, item, decision, payment_id, correlation_id, idempotency_key, now)
+                self._decide_third_party(state, item, decision, payment_id, context.actor_id, correlation_id, idempotency_key, now)
             elif decision == "match":
                 payment = state.payments.get((context.tenant_id, payment_id))
                 if payment is None:
@@ -794,7 +809,7 @@ class FinanceControlService:
         return self._run_command(context, "resolve_reconciliation_item", idempotency_key, {"item_id": item_id, **body}, correlation_id, mutate)
 
     def _decide_third_party(self, state: StoreState, item: ReconciliationItem, decision: str, payment_id: str | None,
-                            correlation_id: str, idempotency_key: str, now: datetime) -> None:
+                            recorded_by: str, correlation_id: str, idempotency_key: str, now: datetime) -> None:
         """The held receipt is booked only after the restricted check cleared the payer. The answer stays neutral."""
         if decision in {"reject", "escalate"}:
             return
@@ -807,7 +822,7 @@ class FinanceControlService:
         payment = state.payments[(item.tenant_id, item.payment_id)]
         if payment.status not in {"pending", "authorized"}:
             raise ConflictError("the payment already has another result", code="reconciliation_payment_mismatch")
-        self._confirm_payment(state, payment, item.held_receipt, correlation_id, idempotency_key, now)
+        self._confirm_payment(state, payment, item.held_receipt, recorded_by, correlation_id, idempotency_key, now)
 
     @staticmethod
     def _link_reconciled_settlement(state: StoreState, item: ReconciliationItem, payment: Payment, now: datetime) -> None:

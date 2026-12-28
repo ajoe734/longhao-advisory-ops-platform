@@ -5,6 +5,7 @@ changes only in its own module, so every case also counts provider submissions a
 """
 import hmac
 import json
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -363,7 +364,17 @@ def test_a_closed_payment_keeps_its_closure_when_it_is_refunded(bill):
 
 
 def test_two_collections_on_one_invoice_block_closure_until_one_is_refunded(bill):
-    first, second = bill.intent(), bill.intent()
+    first, second = bill.intent(), str(uuid4())
+
+    def historical_intent(state):
+        # A second checkout already existed when duplicate collection was blocked.
+        original = state.payments[str(TENANT), first]
+        ref = str(uuid4())
+        state.payments[original.tenant_id, second] = replace(
+            original, id=second, provider_transaction_id=ref, checkout_url=f"https://payments.example.invalid/checkout/{ref}")
+        state.payment_provider_index[original.tenant_id, original.provider, ref] = second
+
+    bill.world.modules["M14"].repository.atomic(historical_intent)
     case = bill.case(first)
     for uid in (first, second):
         bill.callback(uid, "paid")
