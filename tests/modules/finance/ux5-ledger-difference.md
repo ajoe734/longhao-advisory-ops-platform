@@ -6,6 +6,52 @@
 
 測試代號：**S** 是 [test_ux5_subflow_behavior.py](../ux5_ledger/test_ux5_subflow_behavior.py)，**Q** 是 [test_ux_v5_ledger.py](../../../qa/test_ux_v5_ledger.py)，**D** 是 [expenditure.test.mjs](../../../apps/admin/tests/expenditure.test.mjs)，**P** 是 [test_ux5_spending_postgres.py](test_ux5_spending_postgres.py)。Q 的 UC-15-C、E、F 案例也在 P 以 PostgreSQL 重跑。
 
+## PR #665 合併 dev 後複驗（2026-12-28）
+
+沿用 `c1fe12e65abaefa108af65c4320450ae910574b8`，正常合併 `origin/dev` 的 `2a3368bcf5ddd06321de397378f39c1f663351a5`（含 `a3738cf1`），合併提交 `ffbb7293730b2cb8ba98bd8408aa7859a3e9785a`。相對 dev 的 104 個檔案均在本卡範圍。合併後僅修改下列 S15.2 三檔及本表，未編輯共享契約、遷移或其他卡的測試。候選完整 SHA 見 PR head 與 handoff，末次提交只補本表。
+
+| 觸發與依據 | 舊版與修正 | 驗證與限制 |
+| --- | --- | --- |
+| G6/G9 歷史 CRM 快照 | [c1fe12e6 的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52114179417/job/161143839022) 同樣失敗。dev #684 已修正合成輸入，ffbb7293 原測試 1 過、52 未選，退出 0 | 直接執行下節原案，未使用探針或修改 CRM |
+| UC-15-F、S15.2 外部入帳未知 | `44fd8d611bd519e1fc16ae722c5deb1bb3e9d235` 的 D「unknown accounting」退出 1。透過 `apps/admin/tests/ledger_bridge.py` 的 Desk.acknowledge 送入合成接收證據後，明細有回執，月結仍顯示未知 | `0ed6aa473b3197044a17dc9967e06bb6bcbb994b` 的 `apps/admin/src/features/finance/PeriodClose.tsx` 由 CloseWorkspace.lookupExport 保留原批次並同步重查清單、明細及關帳檢核。D 驗證待回執時不能重送、查原兩次、僅一次 POST、接收後待覆核，完整 DOM 43 過 |
+| UC-15-A、B、F 與 F2–F4、F6 | S 覆核三方來源、差異責任、期間、幣別、預收及終止、關帳版本、拒收重送及更正限額。D 驗證 S15.1 查原與版本競爭、S15.2 政策拒絕及補認列 | PG 驗證崩潰後原版本與更正、匯出檔、回執及稽核。會計接收方為合成身分 |
+| UC-15-C、E 與 F1、F5 | Q、P、應付測試及 D 核對 S15.3 權限、退回、預算重驗、唯一支付、單次成本歸集、分攤改版、資產及保證金 | PG 測試涵蓋 0009 升級及拒絕覆蓋、回滾、重啟、併發與查原。測試資料庫未部署至正式環境 |
+| operational_acceptance_sha | 尚待獨審、同版 CI、合併及有效實測 | 未填 |
+| ux_v5_acceptance_report | 1440×900 zh-TW 為 jsdom 互動測試。VM 禁止瀏覽器測試服務。ci.yml diagnostics 列出 S15.1、S15.2，未列 S15.3 | 尚缺同版三頁實機及負向恢復原件。未填。公司核決金額、認列／分攤／獎金政策、付款日程及會計科目仍待核定 |
+
+### 本輪命令與結果
+
+Python 3.12.3、Node 22.23.5、pgserver PostgreSQL 16.2。各組退出 0，合計 Python 756 過、33 預期失敗、0 非預期失敗、0 略過。DOM 43 過、0 敗、0 略過。離線 Python 從 ffbb7293 起跑，PG 與最終 DOM 在 0ed6aa47 執行。前後沒有變更受測 Python 產品碼或 Python 測試套件。唯一新增的 Python 是 DOM 用的 bridge。FastAPI TestClient 有棄用警告。
+
+| 分組（順序同下） | 通過 | 預期失敗 |
+| --- | --- | --- |
+| analytics 原反例 | 1 | 0 |
+| 財控、支出、應付、UC-15 離線 | 53、48、54、49 | 0 |
+| 退款、歸屬、獎金、訂閱、退款獎金鏈 | 19、22、9、76、2 | 退款 21、獎金 12 |
+| QA5、QA4、收入收據、對帳收據、runner | 28、11、99、107、36 | 0 |
+| 財控、支出、應付 PG 組 | 27、46、69 | 0 |
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/analytics/test_ux5_remaining_product_gaps.py -k g6_g9_historical --tb=short
+export PYTHONPATH=apps/api/src:. LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+check_offline() { python3 -B -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider --tb=short --show-capture=no -q "$@"; }
+for suite in tests/modules/{finance_control,finance,payables,ux5_ledger,refund,ownership_pool/test_ux5_attribution_subflow_behavior.py,bonus/test_ux5_bonus_subflow_behavior.py,ux5_subscription/test_ux5_subflow_behavior.py} tests/diagnostics/test_ux5_bonus_refund_chain.py qa/test_ux_v{5_ledger,4_finance}.py tests/e2e/ux5_uat/test_{revenue,reconciliation,runner}.py; do
+  check_offline --ignore-glob='*postgres*' --ignore-glob='*test_payables_migration.py' --ignore-glob='*test_persistent_composition.py' "$suite"
+done
+check_offline tests/modules/finance_control/*postgres*.py
+check_offline tests/modules/finance/*postgres*.py
+check_offline tests/modules/payables/*postgres*.py tests/modules/payables/test_{payables_migration,persistent_composition}.py
+node --test --test-name-pattern='unknown accounting' apps/admin/tests/expenditure.test.mjs
+node --test apps/admin/tests/expenditure.test.mjs tests/modules/payables/ux5-payable-workbench.test.mjs
+./apps/admin/node_modules/.bin/tsc -p apps/admin/tsconfig.json --noEmit
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_sql.py
+git diff --check 2a3368bc..HEAD
+```
+
+契約 358 操作、702 schema、82 事件、653 正例及 664 反例。產生器比對通過。SQL 語法 14 檔 2819 敘述。上列單案命令用於 44fd8d61 重現，修正後以完整 DOM 套件驗證。
+
 ## PR #665 第二輪完整檢查失敗定位（2026-12-27）
 
 Antigravity 複審通過的 `e5ce2ebc25372f4ebb2bb04b52c110e1c08bed42` 在 [完整檢查 52104246986](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52104246986/job/161112123423) 只有 contracts-and-documentation 失敗。模組測試中 finance 94、finance_control 80、payables 123、ux5_ledger 49、qa 630 皆通過。analytics 379 通過、13 預期失敗、1 失敗。
