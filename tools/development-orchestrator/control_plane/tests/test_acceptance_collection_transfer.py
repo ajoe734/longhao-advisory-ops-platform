@@ -261,9 +261,9 @@ class TransferTests(AcceptanceCollectionBoard):
             current = self.task()
             self.assertEqual((current["owner"], current["previous_owners"], current["candidate_generation"]),
                              (observed["owner"], observed["previous_owners"], "generation-1"))
-            self.assertNotEqual(current["acceptance_transfer_id"], observed["acceptance_transfer_id"])
-            self.assertGreater(current["last_update"], observed["last_update"])
             self.assert_refused(lambda: self.transfer(NEW, **binding), "changed after")
+            self.assertGreater(current["last_update"], observed["last_update"])
+            self.assertNotEqual(current["acceptance_transfer_id"], observed["acceptance_transfer_id"])
         self.assertEqual(len(self.state()["handoffs"]), 4)
 
     def test_failed_transaction_leaves_nothing_and_the_retry_counts_once(self):

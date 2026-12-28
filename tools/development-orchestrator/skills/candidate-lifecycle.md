@@ -105,7 +105,7 @@ Requests and decisions are recorded in the existing append-only activity log.
 A merged task in `acceptance` can change its owner through the ordinary `reassign`
 command. The reviewer, status, candidate, generation, branches, CI, merge and all
 acceptance requirements and evidence stay as recorded. Changing the reviewer in
-`acceptance` is not supported.
+`acceptance` is not supported. `assign` cannot change either role in `acceptance`.
 
 Native management does this with `reassign <new-owner> <same-reviewer> <message>`.
 From the CLI, read the task, then bind that exact record:
@@ -121,17 +121,34 @@ One board transaction checks everything before it writes. It refuses, and leaves
 board and activity log unchanged, when:
 
 - a binding is missing or the task changed since the snapshot, even by a note;
-- review, CI and merge do not cover the same candidate, the merge is not on the
-  integration trunk, or no required acceptance is outstanding;
+- review, CI and merge do not cover the same candidate, or no required acceptance is
+  outstanding. Review needs the independent reviewer's `approve` receipt for this
+  generation. A task with any quick or full check field needs `full_check_status=success`;
+- `merge_sha` is not on the integration trunk, or is not the merge of this candidate.
+  Merging the candidate into that commit's first parent must give the same tree, which
+  holds for a squash merge and for a merge commit;
 - the new owner is outside `eligible_agents`, or the reviewer is a previous owner;
-- an acceptance review request is outstanding. The request stays pending, and the
-  assigned reviewer settles it first;
-- a hold, `waiting_for`, an open blocker, a dispatch pause, an active worker or a
-  pending approval exists, or the runtime state or approval queue cannot be read;
-- the outgoing owner's worktree has uncommitted changes, or a task branch has commits
-  that were never pushed;
+- an acceptance review request is outstanding or has no complete reviewer decision. A
+  pending request stays, and the assigned reviewer settles it first;
+- a hold, `requires_human_approval`, a pending `gate_status`, `waiting_for`, an open
+  blocker, a dispatch pause or a pending approval exists;
+- a worker of this task is not in a terminal status, or the runtime state or approval
+  queue cannot be read or attributed;
+- a worktree of this task has uncommitted or untracked files, or a task branch has
+  commits that were never pushed. This includes the dispatcher's numbered directories,
+  detached worktrees and the worktrees of earlier owners;
+- the branch name cannot be used by the dispatcher;
 - another unfinished task has a `dependency-track` on this delivery. That receipt names
   the implementation owner, so a transfer would stop the dependent work.
+
+The transfer records the candidate branch as `execution_branch` unless one is already
+set, so the new owner is dispatched to the same branch and worktree. It also records a
+new `acceptance_transfer_id`. `candidate_generation` does not change. The activity log
+entry is written after the board is saved, so a failed transfer has no entry.
+
+The new owner collects evidence only. While the merged delivery is in `acceptance` or
+`done`, or is blocked, its owner cannot use `start`, `reopen` or `handoff` for new
+development. The reviewer's `reopen` starts it, on the same branch.
 
 After a transfer, `candidate_review_handoff` still names the owner who submitted the
 candidate, and `previous_owners` includes them. For this reason a new development
