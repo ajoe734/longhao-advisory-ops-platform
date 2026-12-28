@@ -300,3 +300,12 @@ UI 衝突後驗證查詢及比較兩個操作，無提交入口。偽造欄位�
   共用契約檢查 295 操作、555 schemas、74 事件，未把定價提案當作已登錄契約。
 - `git diff --exit-code ff0771ef HEAD -- apps/api apps/admin 'tests/modules/pricing/*.py' 'tests/modules/pricing/*.mjs' 'database/proposals/ux-v5/pricing/*.sql'`
   退出 0。最後只更新文字與 DOM 證據。前端 104 項通過及 TypeScript 結果見工作頁證據。
+
+## DEV-20 首輪退修後的行為差異
+
+以下規則取代本檔較早的紀錄，依據與案例見 [host-handoff.md](../../../project/ux-v5-evidence/UX5-PRICING/host-handoff.md)。
+
+- 客戶拒絕同一服務後，原業務也不能再報價，須先有經核實的新需求。原本只擋其他業務。
+- 已有契約時不能撤回報價，回 409 `QUOTE_CHANGE_BLOCKED`。原本可撤回並顯示契約影響。
+- 回執未知、申辦進行中或申辦待查時不能改價。申辦待查或回執未知時也不能撤回。
+- 申辦進度須附申辦編號與服務內容，並與報價相符，否則標示未知。
