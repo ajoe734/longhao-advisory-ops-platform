@@ -2731,7 +2731,7 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                 finally:
                     fixture.doCleanups()
 
-    def _check_merge_matrix(self, quick, event, visibility, result, unlink):
+    def _check_merge_matrix(self, quick, event, visibility, result, unlink, *, finish="success"):
         hub = self.hub
         created = hub.now.isoformat()
         hub.now += timedelta(minutes=1)
@@ -2767,12 +2767,63 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                 run["pull_requests"] = []
         if quick == "running":
             self.assertEqual(self.sync()["status"], "integrating")
-            quick = "success"
+            quick = finish
             hub.set_jobs(pending, {**dict.fromkeys(QUICK, quick), **dict.fromkeys(FULL, "skipped")},
                          status="completed", conclusion=quick, updated_at=hub.now.isoformat())
             for job in hub.jobs[pending["id"]]:
                 job["run_attempt"] = pending["run_attempt"]
+            with mock.patch.dict(full, updated_at=pending["updated_at"]):
+                self.assertNotEqual(self._verdict()[0], "success")
+            with mock.patch.dict(pending, run_started_at=pr["merged_at"]):
+                self.assertNotEqual(self._verdict()[0], "success")
         self._assert_settles_once(pr, full, quick)
+
+    def test_pending_quick_reports_its_final_nonpassing_result(self):
+        for result, unlink in itertools.product(("failure", "cancelled"), (False, True)):
+            with self.subTest(result=result, unlink=unlink):
+                fixture = FullCheckAfterApprovalTests()
+                fixture.setUp()
+                try:
+                    fixture._check_merge_matrix("running", "workflow_dispatch", "full", "success",
+                                                unlink, finish=result)
+                finally:
+                    fixture.doCleanups()
+
+    def test_additional_pr_supersession_requires_same_verified_context(self):
+        quick, full, pr = self._merged_split_ci()
+        old = self._extra_run(jobs=("probe",), created_at=quick["created_at"])
+        self.hub.set_jobs(old, {"probe": "failure"}, conclusion="failure")
+        self._split_metadata()
+        pending = self.sync()
+        self.assertEqual(pending["status"], "integrating")
+        self.assertEqual((pending["ci_run_url"], pending["full_check_run_url"]), (full["html_url"],) * 2)
+        new = self._extra_run(jobs=("probe",), pull_requests=[{"number": 5}], created_at=full["created_at"],
+                              updated_at=pr["merged_at"])
+        for change in (dict(workflow_id=42), dict(path=".github/workflows/other.yml"),
+                       dict(pull_requests=[{"number": 6}]), dict(head_branch="other")):
+            with self.subTest(change=change), mock.patch.dict(new, change):
+                self.assertNotEqual(self._verdict()[0], "success")
+        for hidden in (old, new):
+            with self.subTest(hidden=hidden["id"]):
+                self.hub.hidden_job = self.hub.jobs[hidden["id"]][0]["id"]
+                self.assertNotEqual(self._verdict()[0], "success")
+        self.hub.hidden_job = None
+        self._assert_settles_once(pr, full, "success", (1, 1))
+
+    def test_hidden_hosted_run_does_not_replace_a_visible_dispatch(self):
+        quick, full, pr = self._merged_split_ci()
+        workflow = dict(workflow_id=41, path=".github/workflows/ux5-ops-windows.yml")
+        visible = self.hub.add_run("workflow_dispatch", {"probe": "success"}, **workflow)
+        other = self.hub.add_run("workflow_dispatch", {"probe": "failure"}, conclusion="failure", **workflow)
+        self.hub.hidden_job = self.hub.jobs[other["id"]][0]["id"]
+        for linked in (True, False):
+            quick["pull_requests"] = [{"number": 5}] if linked else []
+            with self.subTest(linked=linked):
+                self.assertEqual(self._verdict(), ("success", "success"))
+                self.hub.hidden_job = self.hub.jobs[visible["id"]][0]["id"]
+                self.assertNotEqual(self._verdict()[0], "success")
+                self.hub.hidden_job = self.hub.jobs[other["id"]][0]["id"]
+        self._assert_settles_once(pr, full, "success", (1, 1))
 
     def test_other_workflow_cannot_supply_or_override_ci_evidence(self):
         quick, full, pr = self._merged_split_ci()
