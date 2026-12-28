@@ -2,7 +2,7 @@ import { useId, useRef, useState, useSyncExternalStore } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  checkAcceptance, publicDocument, planActions, planStates, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
+  checkAcceptance, publicDocument, planActions, planBlocks, planGap, planStates, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
   validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
@@ -122,6 +122,7 @@ function uncertainWrite(error: QuoteError) {
 function message(error: QuoteError) {
   if (error.status === 401 || error.status === 403) return "身分失效或無權操作，請由授權人員核對原件。";
   if (error.status === 404) return "查無報價或此版本不可見，請核對原案件。";
+  if (error.detail && planBlocks[error.detail]) return planBlocks[error.detail] + "。";
   if (error.status === 409 || error.status === 412) return "版本、有效期或原件衝突，請重新檢視最新報價與核定條件。";
   if (error.code === "QUOTE_ORIGINAL_CHANGED") return "原件、固定條件或核決理由已變更，請重新取得原件並核對。";
   if (error.code === "QUOTE_AUTHORITY_UNAVAILABLE") return "權威來源目前無法使用，請稍後查原報價。";
@@ -374,7 +375,7 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     {error && !loading && (accessDenied(error) && error.status !== 404
       ? <StatePanel kind="denied" title={message(error)} reference={error.reference} />
       : <p className="panel error" role="alert">
-        {previewUnavailable ? "目前無法預覽，只有待客戶決定的報價可供預覽。" : message(error)} 參考代碼：{error.reference}
+        {previewUnavailable && !error.detail ? "目前無法預覽，只有待客戶決定的報價可供預覽。" : message(error)} 參考代碼：{error.reference}
       </p>)}
     {view?.kind === "failed" && view.previous && <p className="notice">舊資料 · {view.previous}</p>}
     {mismatch && <StatePanel kind="changed" viewed={version(compared)} current={version(latest)}
@@ -419,6 +420,19 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
       condition={busy ? "正在核對，請勿重送。" : blocked ?? ""} />
   </section>;
 }
+
+const planGuidance: Record<string, string> = {
+  draft: "草案不能對客採用，可繼續修改與試算成本。",
+  pending_approval: "等待核決，核准前業務不可選用。",
+  returned: "請依退回理由建立修訂版，既有契約不變。",
+  scheduled: "已核准，生效前業務不可選用。",
+  effective: "業務可選用。已核准內容不可直接修改，變更請建立修訂版。",
+  suspended: "已停止新承接，既有契約繼續履行。",
+  capacity_insufficient: "已停止新承接，不強制變更既有契約。",
+  expired: "舊報價依有效期與撤銷政策判斷，已簽契約不會因方案下架自動終止。",
+  superseded: "舊報價依有效期與撤銷政策判斷，已簽契約不會因方案下架自動終止。",
+  source_unavailable: "無法確認有效價格與容量，不可提出新報價，請重取原版本。",
+};
 
 type PlanProps = { fetcher: typeof fetch; source: PlanSource };
 
@@ -492,6 +506,7 @@ function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSes
     {busy && <StatePanel kind="loading" title="正在核對方案原件" />}
     {failure === "denied" && <StatePanel kind="denied" reference="S13.1" />}
     {failure === "failed" && <StatePanel kind="failed" title="方案查詢失敗" reference="S13.1" retry={() => request(false)} />}
+    {failure === "failed" && <p role="status">無法確認有效價格與容量，取得原版本前不可提出新報價。</p>}
     {failure === "changed" && <StatePanel kind="changed" viewed={String(version)}
       current={record && record.version !== version ? String(record.version) : "待重查"} differences={source.summary} />}
     {failure === "unknown" && <StatePanel kind="unknown" owner="原承辦人" request={source.id}
@@ -500,10 +515,19 @@ function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSes
     {record && <p>上次查詢 · {readAt}</p>}
     {record && terms && <section className="panel">
       <h3>{terms.name} · 第 {record.number} 版 · {planStates[record.status] ?? "待確認"}</h3>
+      <p>{planGuidance[record.status]}</p>
+      {record.selling && <p>現行版本 · 第 {record.selling.number} 版 · {planStates[record.selling.status]}</p>}
+      {!!record.gaps?.length && <p>尚缺 · {record.gaps.map(planGap).join("、")}</p>}
+      {record.review && <p>{record.status === "returned" ? "退回人" : "核定人"} {record.review.actor_id} · {record.review.decided_at}
+        {record.review.reason && " · " + record.review.reason}</p>}
       <dl>
         <dt>服務與頻率</dt><dd>{terms.service_scope} · {terms.frequency ?? "未定"}</dd>
         <dt>固定價格</dt><dd>{terms.amount ?? "未定"} {terms.currency}</dd>
         <dt>承接上限</dt><dd>{terms.capacity_limit ?? "未定"} {terms.capacity_unit} · {terms.capacity_source_ref}</dd>
+        {record.capacity && <><dt>已承接</dt><dd>{record.capacity.committed} {terms.capacity_unit}
+          {record.capacity.overloaded && " · 服務超負荷"} · 可承接日期 {record.capacity.next_available_on ?? "待確認"}</dd></>}
+        <dt>候補規則</dt><dd>{terms.waitlist_rule ?? "未定"}</dd>
+        <dt>與原約關係</dt><dd>{terms.relationship_terms ?? "未定"}</dd>
         <dt>生效期間</dt><dd>{terms.effective_from ?? "未定"} 至 {terms.valid_until ?? "未定"}</dd>
         <dt>成本假設</dt><dd>{terms.costs?.map((cost: {amount: string; currency: string; source_ref: string}) =>
           <p key={cost.source_ref}>{cost.amount} {cost.currency} · {cost.source_ref}</p>)}</dd>

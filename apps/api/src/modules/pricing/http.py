@@ -196,7 +196,7 @@ def create_plan_router(authenticator, repository, authority, clock):
     from fastapi.encoders import jsonable_encoder
 
     from .plan_repository import PLAN_OPERATIONS, _DECISIONS
-    from .plans import Plan, PlanBlocked, VerifiedDecision
+    from .plans import Plan, PlanBlocked, VerifiedAvailability, VerifiedDecision
 
     router = APIRouter(prefix="/pricing/plans", tags=["M02"])
 
@@ -232,14 +232,28 @@ def create_plan_router(authenticator, repository, authority, clock):
             authorize(actor, uid, "read_service_plan", plan)
             if not plan:
                 raise PlatformError(404, "PLAN_NOT_FOUND")
-            availability = authority.availability(plan) if plan.releases[-1].approved else None
-            latest = plan.releases[-1].snapshot
-            return _response(jsonable_encoder({
+            now, last = clock(), plan.releases[-1]
+            latest, selling = last.snapshot, plan.current(now)
+            reading = authority.availability(plan) if last.approved or selling else None
+            body = {
                 "plan_id": plan_id, "version": plan.version, "number": latest.number, "digest": latest.digest,
                 "terms": asdict(latest.terms), "changes": plan.changed_parts(latest.number) if latest.number > 1 else [],
-                "status": plan.status(latest.number, now=clock(), availability=availability),
+                "status": plan.status(latest.number, now=now, availability=reading),
                 "history": [asdict(change) for change in tx.history()],
-            }))
+            }
+            if last.submitted_at is None:
+                body["gaps"] = latest.gaps(now)
+            if last.review:
+                body["review"] = {"actor_id": last.review.actor_id, "decided_at": last.review.decided_at,
+                                  "reason": last.review.reason}
+            if selling and selling is not last:
+                body["selling"] = {"number": selling.snapshot.number,
+                                   "status": plan.status(selling.snapshot.number, now=now, availability=reading)}
+            target = (selling or last).snapshot
+            if type(reading) is VerifiedAvailability and reading.version_digest == target.digest:
+                body["capacity"] = {"committed": reading.committed, "overloaded": reading.overloaded,
+                                    "next_available_on": reading.next_available_on}
+            return _response(jsonable_encoder(body))
 
     @router.post("/{plan_id}/{operation}")
     async def change_plan(request: Request, plan_id: str, operation: str, actor=Depends(identity)):

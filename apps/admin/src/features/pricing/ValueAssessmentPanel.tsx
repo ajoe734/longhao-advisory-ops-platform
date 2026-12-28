@@ -47,6 +47,7 @@ function Details({ view, version }: { view: View; version: string }) {
     <p role="status">預期貢獻差額（提案減原方案）：
       {view.delta === null ? "未知" : view.delta + " " + view.original.currency}
       {view.declining && " · 預期效益下降"}</p>
+    {view.declining && <p className="notice">提高費用後的留存風險超過收益。請比較原價與其他核定方案，主管核決時仍須附具體理由。</p>}
     <Scenario title="原方案" data={view.original} />
     <Scenario title="提案" data={view.proposal} />
   </section>;
@@ -82,7 +83,8 @@ function Request({ caseId, identityScope, revision, read, save }: AssessmentHost
   if (state === "restricted") return <p role="status">此資料用途受限，無法顯示試算。</p>;
   if (state === "denied") return denied;
   if (state === "loading") return <StatePanel kind="loading" title="內部價值評估" />;
-  if (state === "unknown") return <p role="status">內部價值評估來源未知，無可用試算。</p>;
+  if (state === "unknown") return <p role="status">內部價值評估來源未知，無可用試算。
+    請依客戶主動需求與既有核定方案評估，不推估獲利。</p>;
   if (state === "failed") return <StatePanel kind="failed" reference="S13.2"
     title="內部價值評估載入失敗" retry={() => retry(n => n + 1)} />;
   const version = state.savedVersion;
@@ -106,6 +108,8 @@ function Request({ caseId, identityScope, revision, read, save }: AssessmentHost
     }
   }
   return <><Details {...state} />
+    {!!version && !state.savedChoice && <p className="notice" role="status">客戶需求或來源已變，
+      已保存的版本 {version} 不適用於目前資料。舊快照保留，請更新需求後重新評估並送新版本。</p>}
     {state.savedChoice && <p>已保存版本 {version} · {state.savedChoice}</p>}
     {save && version !== undefined && <>
       <section className="panel"><fieldset disabled={!!locked}>

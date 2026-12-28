@@ -72,7 +72,11 @@ async function request(fetcher: typeof fetch, id: string, suffix: string, init: 
   const value = await response.json().catch(() => null);
   if (!response.ok) {
     const ref = response.headers.get("X-Correlation-Id") ?? value?.correlation_id;
-    throw new QuoteError(response.status, value?.code, validId(ref) ? ref : undefined);
+    // Only the plan gate's own code is kept. Other details may hold provider text.
+    const block = value?.code === "QUOTE_PLAN_BLOCKED" || value?.code === "QUOTE_PREVIEW_UNAVAILABLE"
+      ? String(value.detail ?? "").split(":")[0]! : "";
+    throw new QuoteError(response.status, value?.code, validId(ref) ? ref : undefined,
+      Object.hasOwn(planBlocks, block) ? block : "");
   }
   check(value?.quote_id === id && response.status === (init.method === "POST" && !suffix ? 201 : 200));
   return { value, headers: response.headers };
@@ -261,6 +265,15 @@ export async function submitQuote(fetcher: typeof fetch, command: QuoteRequest):
   return { ...result, replayed: replayed === "true" };
 }
 
+export const planBlocks: Record<string, string> = {
+  contact_restricted: "客戶已拒絕同一服務或設有聯絡限制，請合併重複機會，取得新的有效要求後再提出",
+  existing_service: "客戶已有同一服務，調價請改用下期或取代，不得當成新增服務",
+  not_found: "找不到此服務的核定方案", not_effective: "方案尚未核准或尚未生效",
+  capacity_insufficient: "方案容量不足，已停止新承接", suspended: "方案已暫停新承接",
+  superseded: "方案已有新版，請依現行版本修訂", expired: "方案已到期",
+  terms_mismatch: "固定條件與核定方案不符，請修訂後重送",
+};
+
 export const planStates: Record<string, string> = {
   draft: "方案草案", pending_approval: "待核准", returned: "已退回", effective: "可承接", scheduled: "尚未生效",
   suspended: "暫停新承接", capacity_insufficient: "容量不足", expired: "已到期",
@@ -286,6 +299,10 @@ export interface PlanReply {
   number: number;
   status: string;
   changes?: string[];
+  gaps?: string[];
+  review?: {actor_id: string; decided_at: string; reason: string | null};
+  selling?: {number: number; status: string};
+  capacity?: {committed: number; overloaded: boolean; next_available_on: string | null};
   history: {aggregate_version: number; evidence_id?: string; operation: PlanAction}[];
   terms: {
     name: string;
@@ -298,6 +315,8 @@ export interface PlanReply {
     capacity_source_ref: string | null;
     effective_from: string | null;
     valid_until: string | null;
+    waitlist_rule?: string | null;
+    relationship_terms?: string | null;
     costs?: {amount: string; currency: string; source_ref: string}[];
   };
 }
@@ -335,14 +354,106 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, com
     const terms = value.terms;
     check(terms && text(terms.name) && Array.isArray(value.history)
       && [terms.service_scope, terms.frequency, terms.amount, terms.currency, terms.capacity_unit,
-        terms.capacity_source_ref, terms.effective_from, terms.valid_until].every(item => item == null || text(item))
+        terms.capacity_source_ref, terms.effective_from, terms.valid_until, terms.waitlist_rule,
+        terms.relationship_terms].every(item => item == null || text(item))
       && (terms.capacity_limit == null || Number.isInteger(terms.capacity_limit))
       && value.history.every((row: PlanReply["history"][number]) => validVersion(row?.aggregate_version)
         && Object.hasOwn(planActions, row.operation) && (row.evidence_id == null || text(row.evidence_id)))
-      && (value.changes === undefined || (Array.isArray(value.changes) && value.changes.every(text)))
+      && [value.changes, value.gaps].every(rows => rows === undefined || (Array.isArray(rows) && rows.every(text)))
+      && (value.review === undefined || (validId(value.review?.actor_id) && text(value.review.decided_at)
+        && (value.review.reason === null || text(value.review.reason))))
+      && (value.selling === undefined || (validVersion(value.selling?.number)
+        && text(value.selling.status) && Object.hasOwn(planStates, value.selling.status)))
+      && (value.capacity === undefined || (Number.isInteger(value.capacity?.committed) && value.capacity.committed >= 0
+        && typeof value.capacity.overloaded === "boolean"
+        && (value.capacity.next_available_on === null || date(value.capacity.next_available_on))))
       && (value.terms.costs === undefined || (Array.isArray(value.terms.costs)
         && value.terms.costs.every((cost: {source_ref: string; amount: string; currency: string}) =>
           text(cost?.source_ref) && text(cost.amount) && text(cost.currency)))));
   }
+  return value;
+}
+
+const planGaps: Record<string, string> = {
+  service_scope: "服務項目", frequency: "頻率", service_hours: "時數", response_scope: "回覆範圍", response_time: "回覆時效",
+  suitability_requirement: "適合度要求", required_data: "所需資料", amount: "固定費用", currency: "幣別",
+  billing_interval: "計費週期", tax_mapping_version: "稅務對照", capacity_unit: "容量單位", capacity_limit: "承接上限",
+  capacity_source_ref: "容量來源", waitlist_rule: "候補規則", suspension_condition: "暫停條件",
+  package_version_id: "契約包版本", contract_template_ref: "契約模板", term_months: "服務期間",
+  contract_start_condition: "契約起始條件", payment_condition: "付款條件", activation_condition: "開通條件",
+  relationship: "與原約關係", relationship_terms: "原約關係條款", consent_method: "客戶同意方式",
+  effective_from: "生效日", valid_until: "截止日", "cost.labor": "人工成本", "cost.shared_research": "共用研究成本",
+  "cost.shared_research.allocation": "共用研究分攤依據", "cost.data": "資料成本", "cost.platform": "平台成本",
+  "approval.fee": "費用核定", "approval.cost": "成本核定", "approval.capacity": "容量核定", "approval.contract": "契約核定",
+};
+export const planGap = (name: string) => planGaps[name] ?? name;
+
+const caseKinds: Record<string, string> = {
+  new_subscription: "新申辦", renewal: "續約", upgrade: "升級", retention: "留存", reactivation: "重新啟用",
+};
+export const caseKind = (kind: string) => caseKinds[kind] ?? "其他";
+
+/** S13.1 to S13.3 context of one opportunity. The server binds every reference in it to this person. */
+export interface PricingWorkspaceView {
+  opportunity_id: string;
+  case: {
+    kind: string;
+    state: string;
+    service_code: string;
+    contact_block: string | null;
+    active_services: string[];
+    preceding_contract: {id: string; state: string; service_end: string | null} | null;
+  };
+  plans: (PlanSource & {service_code: string})[] | null;
+  assessment: {allowed: false} | {allowed: true; case_id: string; identity_scope: string; revision: string; save: boolean} | null;
+  quote: {blocked: string} | QuoteContext | null;
+  unavailable: string[];
+}
+export interface QuoteContext {
+  scope: string;
+  quote_id: string;
+  actor_type: "human";
+  allowed_actions: ("read_quote" | "preview_quote" | "check_accepted_quote" | QuoteWork["operation"])[];
+  policy?: "approved" | "pending";
+  current?: QuoteHead;
+  work?: QuoteWork;
+  status?: QuoteStatus;
+  band?: {approver: string; exceeds: boolean};
+  refused?: boolean;
+  application_id?: string | null;
+}
+
+export async function readWorkspace(fetcher: typeof fetch, id: string, signal: AbortSignal): Promise<PricingWorkspaceView> {
+  check(validId(id));
+  const response = await fetcher("/api/v1/pricing/workspaces/" + id, {
+    method: "GET", cache: "no-store", redirect: "error", credentials: "same-origin", signal,
+  });
+  const value = await response.json().catch(() => null);
+  if (!response.ok) {
+    const ref = response.headers.get("X-Correlation-Id") ?? value?.correlation_id;
+    throw new QuoteError(response.status, value?.code, validId(ref) ? ref : undefined);
+  }
+  const { case: item, plans, assessment, quote } = value ?? {};
+  const contract = item?.preceding_contract;
+  check(value?.opportunity_id === id && [item?.kind, item?.state, item?.service_code].every(text)
+    && (item.contact_block === null || text(item.contact_block))
+    && Array.isArray(item.active_services) && item.active_services.every(text)
+    && (contract === null || (validId(contract?.id) && text(contract.state)
+      && (contract.service_end === null || text(contract.service_end))))
+    && Array.isArray(value.unavailable) && value.unavailable.every(text)
+    && (plans === null || (Array.isArray(plans) && plans.every((row: PlanSource & {service_code: string}) =>
+      text(row?.scope) && validId(row.id) && text(row.service_code) && text(row.summary)
+      && (row.version === 0 || validVersion(row.version))
+      && (row.operation === undefined || Object.hasOwn(planActions, row.operation)))))
+    && (assessment === null || assessment?.allowed === false || (assessment?.allowed === true
+      && assessment.case_id === id && text(assessment.identity_scope) && text(assessment.revision)
+      && typeof assessment.save === "boolean"))
+    && (quote === null || text(quote?.blocked) || (text(quote?.scope) && validId(quote.quote_id)
+      && quote.actor_type === "human" && Array.isArray(quote.allowed_actions)
+      && (quote.policy === undefined || ["approved", "pending"].includes(quote.policy))
+      && (quote.current === undefined || validHead(quote.current, quote.quote_id))
+      && (quote.status === undefined || statuses.includes(quote.status))
+      && (quote.band === undefined || (text(quote.band?.approver) && typeof quote.band.exceeds === "boolean"))
+      && (quote.application_id == null || validId(quote.application_id)))));
   return value;
 }

@@ -161,6 +161,22 @@ class QuoteVersion:
         payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), default=lambda d: d.isoformat())
         return sha256(payload.encode()).hexdigest()
 
+    def document(self) -> dict:
+        """The conditions a customer may see. Policy, opportunity and contract references stay inside."""
+        return customer_terms(self.quote_id, self.number, self.terms)
+
+
+def customer_terms(quote_id: str, number: int, t: FixedTerms) -> dict:
+    return {
+        "quote_id": quote_id, "version": number,
+        "service_code": t.service_code, "service_scope": t.service_scope,
+        "fixed_price": {"amount": t.amount, "currency": t.currency},
+        "billing_interval": t.billing_interval, "relationship": t.relationship,
+        "service_start": t.service_start.isoformat(), "service_end": t.service_end.isoformat(),
+        "start_condition": t.start_condition, "withdrawal_condition": t.withdrawal_condition,
+        "valid_from": t.valid_from.isoformat(), "valid_until": t.valid_until.isoformat(),
+    }
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VerifiedReview:
@@ -484,16 +500,7 @@ class Quote:
     def customer_preview(self, *, now: datetime, policy: VerifiedPolicy | None) -> dict:
         if self.status(now=now, policy=policy) != "awaiting_customer":
             raise ValueError("quote is not available for presentation")
-        q, t = self.snapshot, self.snapshot.terms
-        return {
-            "quote_id": q.quote_id, "version": q.number,
-            "service_code": t.service_code, "service_scope": t.service_scope,
-            "fixed_price": {"amount": t.amount, "currency": t.currency},
-            "billing_interval": t.billing_interval, "relationship": t.relationship,
-            "service_start": t.service_start.isoformat(), "service_end": t.service_end.isoformat(),
-            "start_condition": t.start_condition, "withdrawal_condition": t.withdrawal_condition,
-            "valid_from": t.valid_from.isoformat(), "valid_until": t.valid_until.isoformat(),
-        }
+        return self.snapshot.document()
 
     def receive(self, receipt: VerifiedReceipt, *, expected_version: int, now: datetime,
                 policy: VerifiedPolicy | None) -> Quote:
