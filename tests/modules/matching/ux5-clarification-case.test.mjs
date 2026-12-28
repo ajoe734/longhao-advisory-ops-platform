@@ -205,7 +205,7 @@ test("available services are filtered on request, and the member still decides",
   const offer = { offer_version: "fixed-1", service_name: "合成方案", term_months: 12, amount: "100.00",
     currency: "TWD", billing_interval: "year" };
   const eligible = { ...candidate, portfolio_ref: "synthetic-c", name: "合成模型丙", state: "eligible",
-    reason: "meets_versioned_rules", offer };
+    reason: "meets_versioned_rules", sale_status: "available", offer };
   const ui = await mount(t, () => Response.json({ ...view, state: "eligible", reason: "eligible_listings",
     candidates: [eligible, ...view.candidates] }));
   const names = () => [...ui.panel().querySelectorAll("tbody strong")].map(node => node.textContent);
@@ -214,6 +214,31 @@ test("available services are filtered on request, and the member still decides",
   await until(() => names().length === 1);
   assert.deepEqual(names(), ["合成模型丙"]);
   assert.match(ui.panel().textContent, /最終選擇由會員在網站決定，選擇時會再次驗證/);
+});
+
+test("a pause, unknown sale and missing sale data preserve the assessment but cannot be offered", async t => {
+  const offer = { offer_version: "fixed-1", service_name: "合成方案", term_months: 12, amount: "100.00",
+    currency: "TWD", billing_interval: "year" };
+  const eligible = { ...candidate, state: "eligible", reason: "meets_versioned_rules", offer };
+  const paused = { ...eligible, sale_status: "unavailable" };
+  const other = { ...eligible, portfolio_ref: "synthetic-c", name: "合成模型丙", sale_status: "available" };
+  const current = { ...view, state: "eligible", reason: "eligible_listings" };
+  const mountRows = candidates => mount(t, ({ url }) => Response.json(
+    url.endsWith("/clarification") ? record : { ...current, candidates }));
+  const ui = await mountRows([paused, other]);
+  const table = () => ui.panel().querySelector("table").textContent;
+  assert.match(table(), /合成模型甲.*符合資格.*目前不可訂閱.*合成模型丙/);
+  button(ui.panel(), "查看可申辦服務").click();
+  await until(() => !table().includes("合成模型甲"));
+  assert.match(table(), /合成模型丙/);
+  for (const row of [paused, { ...eligible, sale_status: "unknown" }, eligible]) {
+    const single = await mountRows([row]);
+    assert.equal(single.panel().querySelector("h4[aria-live]").textContent, "符合資格");
+    assert.match(single.panel().querySelector("table").textContent, row === paused ? /目前不可訂閱/ : /可售狀態待確認/);
+    assert.equal(button(single.panel(), "查看可申辦服務"), undefined);
+    assert.equal(single.posts().length, 0);
+  }
+  assert.equal(ui.posts().length, 0);
 });
 
 test("a handling is proposed for one contract and does not change it", async t => {

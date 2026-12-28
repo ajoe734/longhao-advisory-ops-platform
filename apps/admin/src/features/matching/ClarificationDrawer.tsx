@@ -55,7 +55,7 @@ export function marketRisk({ market, risk_level }: Candidate) {
 }
 
 // Guard positive display only. Command authorization still uses the server state.
-function supportsEligibility(view: MatchingView, row: Candidate) {
+export function supportsEligibility(view: MatchingView, row: Candidate) {
   return Boolean(row.state === "eligible" && row.reason === "meets_versioned_rules"
     && view.evaluation_version && view.rule_version?.trim() && view.profile_version?.trim()
     && view.assessment_ref?.trim() && view.evaluated_at && Number.isFinite(Date.parse(view.evaluated_at))

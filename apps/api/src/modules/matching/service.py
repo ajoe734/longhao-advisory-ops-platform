@@ -437,7 +437,8 @@ class MatchingService:
             return "unavailable" if ref in blocked else "available"
 
         return dict(view, candidates=[
-            dict(row, sale_status=status(row["portfolio_ref"])) for row in view["candidates"]
+            dict(row, sale_status=status(row["portfolio_ref"])) if row["state"] == "eligible" else row
+            for row in view["candidates"]
         ])
 
     def _blocked_for_sale(self, tenant_id, inputs, saved=None):
