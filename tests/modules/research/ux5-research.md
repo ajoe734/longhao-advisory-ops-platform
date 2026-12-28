@@ -895,3 +895,48 @@ node --check apps/admin/tests/research-layout.test.mjs
 
 - `operational_acceptance_sha` 缺。須在本卡合併後以 merge SHA 重跑受影響的營運驗收。
 - `ux_v5_acceptance_report` 缺。上述四屏各缺合併版 Windows 繁中 1440×900 與 1280×800 原件。本 VM 未啟動瀏覽器或產品服務，待合併後在 PR 逐項附 SHA 和驗收結果再登錄。
+
+## PR #681，Codex 對 81ce8e17 的四項退修
+
+本輪沿用前面的 UX4 差異表與 S06.1、S06.2、S07.1、S07.2 驗收項。審查基準 dev `640649903569935fa3451967f363dddb0c3f2010`，退回候選 `81ce8e17cd6c4f0ccab8a49a980d0282839a7b00`。本輪最後程式與測試為 `0ce455e0b039337fb9829b879dee459bfd90241a`，交審 SHA 以本節所在提交與同版 handoff 為準。所有筆數依序為 M07 請求、M07 簽章、M08 發布。記憶體測試使用 TestClient、合成帳號、合成供應商與正式命令，故障以中斷存檔、回應、可讀服務或破壞測試庫連結注入。
+
+| 退修觸發與畫面 | 程式依據和修正 | 原版重現 → 修後證據 |
+| --- | --- | --- |
+| 1　UC06-C、07-A 退修問題未落檔或與送簽交錯 | `research/service.py` 的 `step`、`_step` 用既有 `hold_research` 序列化問題寫入與 M07 預留、核驗。先存問題，再由 M06 檢查承辦人、CAS 與提交。失敗時依租戶、操作者、命令鍵和版本查 M06 收據，未提交才撤銷暫存問題。 | `test_repair_return_retry_and_sign_order` 原鍵原快照 412 → 存檔逾時 503、原 ETag 不變、重送 201。另在 fa9f7df2 注入 M06 提交後遺失回應，原為 503，0ce455e0 核對收據後 201。S06.1 僅有一個未解問題。兩種順序由 `test_repair_concurrent_return` 暫停正式命令並觀察競爭鎖，退修先行送簽 409、0/0/0，送簽先行退修被拒且核驗通過。 |
+| 2　UC06-A、07-A/D 前版不存在、M08 寫入中斷或建議缺失 | `research/service.py` 的 `set_publication_scope` 將連結寫入交給 `report_signature/service.py:create_report_version` 在報告提交前呼叫。M08 驗證同系列前版，固定報告與建議 ID 供原操作恢復。`research/http.py` 在 M07 外層持有 M08，`_linked_recommendations` 核對所有建議、來源、通路、租戶和反向報告連結。涵蓋凍結、資格預覽、單筆、`report_signature/signing.py` 候選與批次、回呼核驗。`SignWorkspace.tsx` 比對具體建議和訊息，`research/signing.py:bundle_ready` 檢查完整集合。 | `test_repair_scope_retry` 原 422 或逾時都留兩版 → 保留一版可修正，亦覆蓋 M08 已寫入但回應遺失，恢復後僅一建議、1/1/1。錯連結凍結 409，合法延續通過。`test_repair_missing_link` 原空包無阻擋 → S07.1 顯示阻擋，候選 research_blocked，單筆和批次 409、0/0/0。JSDOM 空包未曾阻擋 → 無法確認。 |
+| 3　UC07-B 已隔離的成功回呼原鍵重送 | `report_signature/signing.py:may_reverify` 要求原請求仍待確認、同 session、無矛盾及後續查回成立。`service.py:_run_command` 先驗原鍵與完整請求雜湊，重跑相同核驗流程，原回應維持 quarantined，另存 reverify_analyst_signature 收據與稽核。`postgres_repository.py` 讀取該操作。 | `test_repair_original_callback` 原兩次重送仍 1/0/0 → lookup 單獨仍 1/0/0，原事件、證據、鍵搭配新 webhook 認證重送兩次後 S07.2 verified，僅一筆 accepted、1/1/1。錯摘要持續 mismatch、1/0/0。需實際重送原證據，查詢本身不能發布。 |
+| 4　UC07-C 已簽後讀取服務故障 | `research/signing.py:_reading` 處理 M08 與 M09 查讀逾時、依賴不可用，保留既有 `_outcome_blocker` 的處理角色與發布入口。 | `test_repair_reading_outage` 原 TimeoutError 穿透 HTTP → TimeoutError 與 M09 DependencyUnavailableError 均保留 S07.2 verified、原證據、blocked、report_not_readable，恢復後 readable，1/1/1。 |
+
+### 重跑與結果
+
+從本工作樹根目錄執行。舊版 Python 重現用 `c5af1f84cea6c6e26e47f926d5601f7f5226fa83`（81ce8e17 只加案例），UI 重現用 c31a2717 加 000a83d1 的測試檔。各輪案例有重疊，勿加總。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+run_research_tests() {
+  python3 -B -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider -q --tb=short "$@"
+}
+run_research_tests qa/test_ux_v5_research.py -k test_repair
+node --test --test-name-pattern='no concrete advice' tests/modules/report_signature/ux5-signing-outcome.test.mjs
+run_research_tests qa/test_ux_v5_research.py -k 'repair_return or repair_concurrent' -p tests.modules.research.lock_trace
+run_research_tests qa/test_ux_v5_research.py -k 'repair_scope or repair_missing or changed_content_needs' -p tests.modules.research.lock_trace
+run_research_tests qa/test_ux_v5_research.py -k repair_original_callback
+run_research_tests qa/test_ux_v5_research.py -k repair_reading_outage
+run_research_tests qa/test_ux_v5_research.py tests/modules/research/test_ux5_lock_order.py -k '(test_repair and not rechecks_decision) or every_research_step' -p tests.modules.research.lock_trace
+run_research_tests qa/test_ux_v5_research.py -k repair_return_retry
+run_research_tests qa/test_ux_v5_research.py tests/modules/research/test_ux5_review_subflow_behavior.py -k 'repair_return_retry or repair_concurrent or analyst_adjudicates or return_supplement_rereview or manual_evidence_before_query'
+run_research_tests qa/test_ux_v4_research.py qa/test_ux_v4_member_research.py
+run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+node --test --test-concurrency=2 tests/modules/{research,report_signature,decision}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs
+(cd apps/admin && ./node_modules/.bin/tsc -b)
+python3 -B scripts/validate_contracts.py
+python3 -B scripts/validate_sql.py
+python3 -B scripts/validate_docs.py
+git diff --check 81ce8e17
+```
+
+- 修前 Python 6 失敗、5 過、56 未選，exit 1，預設 SafeLoader 與 CSafeLoader 結果一致。UI 空包 1 失敗，exit 1。額外 M06 遺失回應案例以 fa9f7df2 程式加 0ce455e0 的測試重現，1 失敗、70 未選，exit 1。
+- 窄測依序為 6da3c2a4 三例、c31a2717 四例、74e1b7c7 一例、f800688c 一例，均 exit 0。fa9f7df2 合跑回歸及鎖序 11 過、76 未選，97 組鎖序、0 循環。M07 73 過。000a83d1 Node 389 過，含 S07.1 空包。均無失敗或略過。
+- 0ce455e0 的退修、M06 遺失回應、雙向鎖序、問題解除和原筆對帳 12 過、90 未選，UX4 研究與會員權限 10 過，兩組均 exit 0，無失敗或略過。
+- TypeScript、文件、契約（372 操作、723 schemas、82 事件）、SQL 語法（14 檔、2819 敘述）、差異空白檢查皆 exit 0。公開 API、事件與資料表無變更，既有 `0001_domains.sql` 的收據唯一鍵包含 operation。未執行 PG、RLS、跨程序重啟或真實外部供應商驗收。M07 與 M08 在此為本地組裝，遺失回應依同一操作恢復，未驗跨庫分散式交易。正式簽署方法及第二覆核政策仍待核定。
+- `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 均待合併後同版驗收。本 VM 禁止啟動產品及瀏覽器測試服務，未取 1440×900、1280×800 四屏實機證據。JSDOM 只驗互動，完整 CI、合併和驗收由候選流程登錄。
