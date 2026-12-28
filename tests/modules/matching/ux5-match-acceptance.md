@@ -158,6 +158,26 @@ python scripts/validate_contracts.py
 
 隔離副本預演 #688 的 `ce712d233869b07ca19c2b5b6300dbdca4b1a1bc` 及 #692 的 `639bb8a5ec6aa7efaab7a5d53ebc6682585a5134`。從 `29470d60` 分別用 `git merge-tree --write-tree` 得到 `f0ab5596d420a6eee6e4e1d09441297f2926b83f` 及 `59c9b7f0dbf64bbef386f0771243a8955bb3726c`，皆無衝突。將前者載入暫存索引，套用 #692 基於 `04403c09` 的四檔差異，結果為 `d09ca3a7af426fc233a37d5baad4afcdc622d270`。核對後者的 matching、CRM 及退款候選測試檔均無差異。匯出三方檔案樹後，依[三寬收據與退修複驗](#2026-12-29-三寬收據與退修複驗)的 #688 指令做契約重建與訂閱、匹配選測，契約一致且 15 通過、128 未選。再用[三寬篩選、還原與轉送複核](#2026-12-29-三寬篩選還原與轉送複核)的 G14 與退款期間指令，6 通過。各組皆退出 0。未合入兩張 PR，CRM 全組仍待 #692 合入後重跑。
 
+### 2026-12-29 三寬收據的讀取時序
+
+[matching.mjs](../../e2e/ux5_uat/matching.mjs) 逐一開啟 1280、1440、1600 三個寬度，只有第一次會重評。原本 [matching_evidence](../../e2e/ux5_uat/receipt.py) 只確認首寬涵蓋評估時間，後兩寬即使在評估發生前就讀到新評次也能通過。修正後各次起訖須帶時區且依次完成，沿用首寬原有的評估時間檢查。未改產品、契約、資料庫或其他畫面的驗證。
+
+| R2 情境 | 舊版 `280ce6581295ec706b52c5560e1ec234a0bec4f0` | 修正 `197a54778981a9608ede2897e391a2ecf8f49b64` |
+|---|---|---|
+| 1440 在重評前已讀到新結果、1600 與 1440 重疊、1440 起訖無時區 | [同一測試檔](../../e2e/ux5_uat/test_matching.py) 僅改各項時間欄位。正式 `receipt.report` 均未拒絕，3 失敗、61 未選，退出 1 | 三項均拒絕，加正常 `partial` 共 4 通過、60 未選，退出 0 |
+| 正常流程與共用收據 | 既有 114 通過。另跑停售及 P9 選測 9 通過。正式 App 在 JSDOM 連 TestClient 三寬 5 → 2 列，重評 POST 1／0／0 次，業務 403，評次、收據、活動、稽核與 outbox 各增一筆。G14 單測仍回 409，退出 1 | 離線收據與共用工作台 117 通過，Node 188 通過，均無略過。腳本語法、契約重建一致性、契約驗證、文件及差異檢查均退出 0。與 #569 `23c3eb11`、#673 `5ed0c694` 預演合併 `receipt.py`，語法及三方修改函式的 AST 相符 |
+
+在舊版獨立工作樹使用下列前四行重現，在修正版跑末兩行。沿用[環境與測試函式](#本輪實跑與重現命令)及上節 Node、契約指令。兩版測試檔 SHA-256 均為 `3484b242a0bff6e9338dd0c280a5a9006164299fa4f15efd751438b1118c051a`。離線收據只驗證合成資料及觀察紀錄。兩項正式驗收仍待新版合併、DEV-22 更新與 Windows 繁中 Chrome／Edge 重收。
+
+```bash
+U=tests/e2e/ux5_uat
+probe_dir=$(mktemp -d)
+git show 197a5477:"$U/test_matching.py" > "$probe_dir/test_matching.py"
+PYTHONPATH="$PYTHONPATH:$U" run_matching_suite --rootdir=. "$probe_dir/test_matching.py" -k 'before_reassessment or overlapping_widths or missing_offset'
+run_matching_suite "$U/test_matching.py" -k 'before_reassessment or overlapping_widths or missing_offset or partial'
+run_matching_suite "$U/test_matching.py" "$U/test_runner.py::test_all_selected_share_member_fixture" "$U/test_receipt.py" "$U/test_runner.py::test_registered_worlds_share_the_capture_contract"
+```
+
 ### 本次回歸與重現
 
 使用下方[實跑命令](#本輪實跑與重現命令)的環境變數與 `run_matching_suite`。下列四組 matching 依檔案分組，`013b50c0` 共 373 通過，`03fe7f52` 分別通過 232、68、22、52 項，合計 374 通過，見 `final-*.log`。第一組另有 13 項 PostgreSQL 多連線測試跳過，需 hosted 模組工作執行。兩版型錄與 QA 各 31 通過。KYC、契約、訂閱與管理端未再修改，`013b50c0` 的 KYC 38、契約 49、訂閱選測 9 項通過。Node 187 通過、零跳過，管理端建置成功，有 Vite 大檔警告。以上命令退出 0。
