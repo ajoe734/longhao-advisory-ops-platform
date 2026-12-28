@@ -3,6 +3,7 @@ import { idempotencyKey, navigate, useViewState, type DevIdentity } from "../../
 import { ActionError, describe } from "../../screens/common";
 import { RecoveryLink } from "../recovery/RecoveryWorkbench";
 import { FetchM07Api, M07ApiError, SignatureRequestUnknown, type Versioned } from "./api";
+import { hasOriginal } from "./signatureRequestRecovery";
 import { SignatureConfirmation, type SigningCredential } from "./SignatureConfirmation";
 import { signatureStates, SigningOutcome } from "./SigningOutcome";
 import { BatchList, SigningPackage, exclusionLabels, type Selection } from "./SigningPackage";
@@ -305,12 +306,10 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     try {
       const original = await api.recoverSignatureRequest(id);
       if (current !== attempt.current) return;
-      if (!original) return reload();
-      if (original.state !== "waiting" && original.state !== "unknown") {
-        setOutcome(true); // The result is shown before anyone confirms again.
-        return reload();
-      }
-      setError("原筆簽署尚待確認，請稍後再查。");
+      // Recovery has checked the tenant, package and original correlation. S07.2
+      // can now query a waiting session without sending a second signature.
+      if (original) setOutcome(true);
+      return reload();
     } catch (failure) {
       if (current !== attempt.current) return;
       if (failedState(failure).kind === "denied") return reload(); // The request went out, so the outcome page answers.
@@ -318,6 +317,20 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     }
     setPending(false);
   };
+
+  // Recheck the authorized recovery detail before releasing a tab's interlock,
+  // including when the signer opened S07.2 again after losing the response.
+  useEffect(() => {
+    if (!signature || !["verified", "failed", "cancelled", "expired", "not_found"].includes(signature)) return;
+    let live = true;
+    if (!reviewed) return;
+    void (async () => {
+      if (hasOriginal(reviewed.value)) await api.recoverSignatureRequest(id);
+    })().catch((failure) => {
+      if (live) setError(describe(failure));
+    });
+    return () => { live = false; };
+  }, [api, id, signature, outcomeRevision, reviewed?.value.id]);
 
   const signer: SigningCredential = {
     signerDisplayName: identity?.label ?? "未登入",

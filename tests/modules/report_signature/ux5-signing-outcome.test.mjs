@@ -91,6 +91,7 @@ async function mount(t, options = {}) {
       if (path === base + "/signature" && server.sign) return server.sign(post);
       throw new Error("unexpected POST " + path);
     }
+    if (path.startsWith("/operations/recovery") && server.recovery) return server.recovery(path);
     if (path === base && server.closed) return problem(404, "resource_not_found");
     if (path === base && server.readVersion) return server.readVersion();
     if (path === base) return Response.json(server.row, { headers: { ETag: `"${server.row.version}"` } });
@@ -813,4 +814,37 @@ test("S07.2 a report that was never sent says so and leads back to S07.1", async
   assert.ok(!document.querySelector("#outcome-title"));
   assert.ok(!button("查詢本人簽署資格").disabled && button("確認簽署").disabled);
   assert.equal(server.posts.length, 0);
+});
+
+test("single lost response enters S07.2 without reload and releases only the cancelled request", async t => {
+  const server = await mount(t);
+  server.sign = () => {
+    server.row = { ...main, state: "signature_pending", version: 5 };
+    return problem(503, "signature_session_unconfirmed");
+  };
+  server.recovery = path => {
+    const original = JSON.parse(window.sessionStorage.getItem(window.sessionStorage.key(0)));
+    const detail = { kind: "signature", related_id: main.id, id: id(30), correlation_id: original.correlation,
+      version: 2, allowed_actions: [], timeline: [], ...(server.row.version === 5 ? { domain_state: "pending", state: "unknown" } : { domain_state: "failed", state: "failed" }) };
+    return path.includes("recovery?") ? Response.json({ items: [detail], next_after: null })
+      : Response.json(detail, { headers: { ETag: '"2"' } });
+  };
+  server.query = () => {
+    settle(server, "cancelled");
+    return Response.json({ result: "cancelled" });
+  };
+  await click(button("查詢本人簽署資格"));
+  await click(consent());
+  await click(button("確認簽署"));
+  await click(button("查詢原筆簽署"));
+  assert.ok(button("查詢原簽署"), "S07.2 must allow querying the pending original");
+  assert.ok(!button("返回簽署重試"));
+  assert.equal(window.sessionStorage.length, 1);
+  await click(button("查詢原簽署"));
+  assert.match(fact("signature"), /取消/);
+  assert.equal(window.sessionStorage.length, 0);
+  await click(button("返回簽署重試"));
+  await click(button("查詢本人簽署資格"));
+  assert.ok(!consent().checked && button("確認簽署").disabled);
+  assert.deepEqual(server.posts.map(row => row.path.split("/").at(-1)), ["signature", "signature-query"]);
 });
