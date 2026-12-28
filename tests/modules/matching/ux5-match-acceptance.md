@@ -4,7 +4,7 @@
 
 ## 2026-12-28 合併後退修
 
-Claude 對 #613 候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 的合併版 `991d0cf8cdb4fe0717008e928b6dc0a28cfb1599` 裁決退回。以下 R1、R2 專指這次裁決。兩項在 #654 `313f3a1fdd0eb69b8635773cbe96caff33ff767c` 和本次基準 `dev@04403c090d633c0a865cdd1f23fa7d3928461351` 也成立。沿用已發布分支合併 dev，`32101069050cc91a98f6461d40b110190c268736` 的檔案樹與基準相同。以下產品與回歸版本為 `013b50c0291a72104c62bad1a4cc0cea242a17d0`，含文件的完整分支 SHA 見新 PR。
+Claude 對 #613 候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 的合併版 `991d0cf8cdb4fe0717008e928b6dc0a28cfb1599` 裁決退回。以下 R1、R2 專指這次裁決。兩項在 #654 `313f3a1fdd0eb69b8635773cbe96caff33ff767c` 和本次基準 `dev@04403c090d633c0a865cdd1f23fa7d3928461351` 也成立。沿用已發布分支合併 dev，`32101069050cc91a98f6461d40b110190c268736` 的檔案樹與基準相同。第一版回歸為 `013b50c0291a72104c62bad1a4cc0cea242a17d0`。補強舊鍵重播後的產品與測試版本為 `03fe7f527541cf7290b0994c318c0f4be4238d68`，含文件的分支 SHA 見 [PR #700](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/700)。
 
 原裁決和探測在本機 `.orchestrator/evidence/ux5-match-991d0cf8cdb4/review.md` 同目錄，本輪紀錄在其 `codex-repair/`。下文 #613 的各輪結果只供追溯。現行[子流程](#子流程差異表)、[畫面狀態](#畫面狀態差異表)與[欄位操作](#畫面欄位與操作差異表)已同步。
 
@@ -12,6 +12,7 @@ Claude 對 #613 候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 的合併版 `
 |---|---|---|---|
 | R1／UC-03-A-E01，M05 只停售、未發重評事件 | `modules/matching/service.py` 的 `get`、`_command` 以 `_staff_sale_view` 分開查租戶、原上架版、說明版與有效方案。只對最新查詢、命令及重播的合資格列加選填 `sale_status`。會員仍用原過濾流程 | 基準 `paused_listing.py` 退出 1，`paused_replay.py` 讀到舊結論且無可售欄位。新 [staff_sales](test_ux5_staff_sales.py) 兩例在基準失敗，`92bb09b7` 通過。最新回應和舊鍵重播保留合資格列，含全停、來源逾時、恢復。歷史、儲存收據、評次、統計、契約影響、權益不變 | `r1.log`、`green-flow.log`、`green-catalog.log` 退出 0。原探測把結論變動當成唯一解法，修後用新測試同時斷言結論和可售狀態 |
 | R1／評估讀取後才停售 | `_command` 在交易完成後重讀可售來源。查無依據時禁止列為可申辦 | `21f7e45d` 加強 `a_e01` 後仍回 available，退出 1。`1f364763` 以原方案版本重新比對，停售列 unavailable，另一列 available | `race-red.log`、`race.log`，窄測 3 通過。#654 舊選配、建單、送簽、原權益回歸在 [catalog sales](../catalog/test_ux5_catalog_sales.py) |
+| R1／舊鍵重播遇到兩個現行方案或矛盾上架紀錄 | `_staff_sale_view` 保留每列、每版方案的筆數。重複時回 unknown，其餘可售列仍為 available | `0afacda4` 上 `test_ambiguous_current_sale_on_replay` 退出 1，舊版把其中一筆符合版本當成可售。`03fe7f52` 兩個情境都不再顯示可申辦，重播不改寫收據 | `red-ambiguous-replay.log`、`final-flow.log`。測試先讓背景重評完成，再核對重播前後的儲存狀態 |
 | R1／S03.1 有合資格組合 | `MatchingScreen.tsx` 與 `ClarificationDrawer.tsx` 共用 `supportsEligibility`，結論與停售提示分欄，僅有效且確認可售者可篩選 | `fb0aac9a` 起保留「目前不可訂閱」，可售資料缺少或未知時不列入申辦。全停不改為無匹配 | [畫面](ux5-clarification-case.test.mjs) 的 `a pause, unknown sale` 與 `available services`。合成 API、正式 App，未驗外站 |
 | R2／UC-03-B-4，沒有新事實 | `MatchingScreen.tsx` 的 `allowed.evaluate` 與停用原因套用到頁面、抽屜。過期、未評估、撤回後 `source_unavailable` 仍可送出 | 基準 `reevaluate_enabled.mjs` 退出 1 且送出一次，`f748127e` 起退出 0、零次。原 24 項受影響測試改用可發起重評的狀態，保留結果未知、原鍵、跨身分及 412 比對。直接送無變動命令仍回 200，僅留收據、稽核及事件 | 原 `node-trial-gate.log`，本輪 `node-r2.log`、`green-admin.log`。API 另見 `test_ux5_staff_sales.py` |
 | P9／合評只否決未售服務 | `longhao_platform/synthetic_projections.py` 的 `project_suitability_gate` 在總結論否決時依已售項推算。未涵蓋、待重評及已否決仍阻擋，無法歸屬則否決全部受評項 | `f748127e` 兩例失敗，`7af1f4f6` 兩例通過。整體回歸發現延遲送達的 KYC 事件受影響，`013b50c0` 限縮到否決分支。S04.2 與承接皆核對，含 12,870 種短歷史 | `red-p9.log`、`p9.log`、`green-service.log`、`green-flow.log`。此處使用合成投影。P5 的 S04.1 仍須由 UX5-SUBSCRIPTION 處理 `subscriptions/service.py` 的 `_check` |
@@ -22,7 +23,7 @@ Claude 對 #613 候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 的合併版 `
 
 ### 本次回歸與重現
 
-使用下方[實跑命令](#本輪實跑與重現命令)的環境變數與 `run_matching_suite`。下列四組 matching 依檔案分組，分別通過 232、67、22、52 項，合計 373 通過。第一組另有 13 項 PostgreSQL 多連線測試跳過，需 hosted 模組工作執行。型錄與 QA 31、KYC 38、契約 49、訂閱選測 9 項通過。Node 187 通過、零跳過，管理端建置成功，有 Vite 大檔警告。以上命令退出 0。
+使用下方[實跑命令](#本輪實跑與重現命令)的環境變數與 `run_matching_suite`。下列四組 matching 依檔案分組，`013b50c0` 共 373 通過，`03fe7f52` 分別通過 232、68、22、52 項，合計 374 通過，見 `final-*.log`。第一組另有 13 項 PostgreSQL 多連線測試跳過，需 hosted 模組工作執行。兩版型錄與 QA 各 31 通過。KYC、契約、訂閱與管理端未再修改，`013b50c0` 的 KYC 38、契約 49、訂閱選測 9 項通過。Node 187 通過、零跳過，管理端建置成功，有 Vite 大檔警告。以上命令退出 0。
 
 ```bash
 run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/test_ux5_{service_scope,reassessment_invariant,contract_impact,contract_impact_http,matching_migration,postgres_recovery,persistent_composition}.py
@@ -42,11 +43,11 @@ python -m longhao_platform.main --check
 git diff --check 04403c09...HEAD
 ```
 
-`api/build_contracts.py` 重建 `api/openapi.yaml`，只擴充選填欄位。事件、權限、資料庫與 migration 未變。產生器、契約、文件與 14 模組合成載入均退出 0，358 操作、702 schema、82 事件、653 正例、664 反例。與 #688 `6a858abe5bd0be71607f00d5a07421c732dc2751` 以 `git merge-tree --write-tree 6a858abe 013b50c0` 預演無衝突，匯出樹 `92e6230fe3310281803d66db0c40b8dd820d1c97` 的產生器一致性及 `test_ux5_{service_scope,reassessment_invariant}.py -k p9` 兩例退出 0，見 `preview.log`。
+`api/build_contracts.py` 重建 `api/openapi.yaml`，只擴充選填欄位。事件、權限、資料庫與 migration 未變。產生器、契約、文件與 14 模組合成載入均退出 0，358 操作、702 schema、82 事件、653 正例、664 反例。與 #688 `6a858abe5bd0be71607f00d5a07421c732dc2751` 以 `git merge-tree --write-tree 6a858abe 013b50c0` 預演無衝突，匯出樹 `92e6230fe3310281803d66db0c40b8dd820d1c97` 的產生器一致性及 `test_ux5_{service_scope,reassessment_invariant}.py -k p9` 兩例退出 0，見 `preview.log`。#688 更新後以 `git merge-tree --write-tree acfc2f0c 03fe7f52` 預演亦無衝突，在匯出樹 `9a451ecbf6aa0f7da015bf4e214bf4b821a68c36` 重跑產生器與 `test_ux5_{service_scope,reassessment_invariant,staff_sales}.py -k "p9 or ambiguous_current_sale"`，3 通過，見 `preview-latest.log`。
 
 ### 退修探測與三寬工具
 
-在基準匯出副本執行原探測，並將本輪 `test_ux5_staff_sales.py` 放入同一路徑驗證缺少即時狀態。R2 原探測也在修後重跑。舊工具失敗與提案驗證分開記錄。
+在基準匯出副本執行原探測，並將 `013b50c0` 的 `test_ux5_staff_sales.py` 放入同一路徑驗證缺少即時狀態，見 `baseline-probes.log`。R2 原探測也在修後重跑。舊工具失敗與提案驗證分開記錄。
 
 ```bash
 E="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.orchestrator/evidence/ux5-match-991d0cf8cdb4"
@@ -57,7 +58,7 @@ run_matching_suite --import-mode=importlib --rootdir=. tests/modules/matching/te
 python -m pytest -p no:cacheprovider -q --tb=short tests/e2e/ux5_uat/test_matching.py -k partial
 ```
 
-僅在 `013b50c0` 的臨時副本加入 `matching.mjs`、`receipt.py`、`test_matching.py`、`README.md` 提案，補丁 SHA-256 為 `ac1c3f139193d85c9dd3186629a6401986112afdb5372a15717380cf606722b6`。首次共用測試缺 jsdom，補齊既有依賴後重跑。副本 `cc04c64e45d5b5424b35e5eaea791dd397689494` 下列命令退出 0，57 通過，見 `uat-final.log`。以 TestClient 和合成畫面核對收據，未啟動瀏覽器，未把副本結果計入本分支。
+僅在 `013b50c0` 與 `03fe7f52` 的臨時副本加入 `matching.mjs`、`receipt.py`、`test_matching.py`、`README.md` 提案，補丁 SHA-256 為 `ac1c3f139193d85c9dd3186629a6401986112afdb5372a15717380cf606722b6`。首次共用測試缺 jsdom，補齊既有依賴後重跑。副本 `cc04c64e45d5b5424b35e5eaea791dd397689494` 與 `794a405ab3a87ce569f13d2ea8953eef80aa6d21` 下列命令各退出 0，各 57 通過，見 `uat-final.log` 與 `uat-latest.log`。以 TestClient 和合成畫面核對收據，未啟動瀏覽器，未把副本結果計入本分支。
 
 ```bash
 node --check tests/e2e/ux5_uat/matching.mjs
