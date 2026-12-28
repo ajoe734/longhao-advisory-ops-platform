@@ -3007,3 +3007,19 @@ node --check apps/admin/tests/subscription-layout.test.mjs # R
 - 04cc7df5 的 `run_cases tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py -k termin` 1 過，`run_cases tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py -k termin` 3 過，均退出 0。僅驗終止權益隔離和合成投遞，未連外。
 - 同版 `run_cases tests/modules/refund/test_ux5_refund_subflow_behavior.py -k termin` 1 xfail，未計通過。02de52a2 加 `--runxfail` 確認 G2 一敗，退出 1。M02 的 refund_review 為 pending，/finance/refunds、/finance/reconciliation-items、/finance/period-closes 均零筆。交 LEDGER 與退款流程接合。這是終止後財務清單探測，#692 後的退款候選測試仍待跑。
 - 25d23bf53624566af0feea62023c26a27e6c6c36 啟動的 M 於 748.98 秒完成，124 過、零失敗、零略過，退出 0。涵蓋 UC-04-A 至 D 及 S04.1–3 合成 API 的權限、狀態未知與恢復。執行期間本工作樹另有後續提交，此數只作本機回歸，仍須在最後候選固定 SHA 上重驗。草稿推送衍生的快速檢查不計入本表。
+
+### 11.66 UC-04-B · S04.2 延後起始已過與重新取得同意
+
+接手 #688 草稿 `e17f08613569361fd11dd29ec28e69a6d33d6ab7`，共同基底及 origin/dev 同 §11.65。程式與案例 `c9f945fd251f7773992fb373e2b7f77ecc8c2f2b`。原稿 S04_2 暫無合格容量要求客戶接受新期間。M02 service.py 已對 later_start 要求 intended_effective_at 晚於伺服器現在時間，並查同意人、客簽與日期。onboarding.tsx 沿用原版本與冪等鍵送件。本次只修 apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx，沒有改 API、權限、資料庫或事件。
+
+- apps/admin/tests/subscription-change.test.mjs 在舊版加入過去日期與格式正確的 UUID 後，按鈕仍可送出，首行命令 1 敗，退出 1。新版在輸入時阻擋，若畫面開啟期間已到約定時刻，送出時也攔下並清除舊證據。測試先前誤調 Node 時鐘而未改到 JSDOM，退出 1，改在實際視窗調時，驗證零 POST。重新約定及更換證據後只有一筆 POST，臺北 2099-02-02 09:00 對應 01:00Z。畫面使用裝置時間，後端仍獨立驗證。已確認容量留空仍以承接時為準。
+- 以下依序 1 過、144 過零略過（含首例）、型別檢查通過、1 過 102 未選，均退出 0。末行沿用 §11.58 環境及函式，有 TestClient 棄用警告。DOM 代替外部 HTTP 回應，後端另以合成申辦驗證。
+
+```bash
+(cd apps/admin && node --test --test-name-pattern='without capacity' tests/subscription-change.test.mjs)
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+(cd apps/admin && node_modules/.bin/tsc -b)
+run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k without_capacity
+```
+
+§11.65 其餘未解項保留，包括容量權威來源、最早安排、轉派、MATCH、LEDGER 與 #692 接合。尚無 Windows 1440×900 實機證據、operational_acceptance_sha 或 ux_v5_acceptance_report。此版為檢查點，未交審。
