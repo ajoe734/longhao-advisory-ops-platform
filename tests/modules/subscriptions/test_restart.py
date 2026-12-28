@@ -1,5 +1,9 @@
 """Restart just the UC04 service against the same M01, M02 and synthetic provider."""
 
+import json
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from longhao_platform.types import PlatformError
@@ -168,3 +172,20 @@ def test_activation_recovery_requires_operator_even_on_replay(checkpoint, harnes
     assert_denied(restored)
     assert restored.retry_activation(operator, app, **command)
     assert len(audits()) == 1
+
+    # v1 persisted only the reserved scope. Upgrade without losing the reservation
+    # or inventing a reason for a command whose body can no longer be verified.
+    with closing(sqlite3.connect(checkpoint)) as db, db:
+        payload, = db.execute("SELECT payload FROM subscriptions WHERE tenant=?", (tenant,)).fetchone()
+        data = json.loads(payload)
+        data["version"] = 1
+        data["retries"] = [[[tenant, actor, command["key"]], scope]]
+        db.execute("UPDATE subscriptions SET payload=? WHERE tenant=?", (json.dumps(data), tenant))
+    before = list(live.legendflow.submissions)
+    legacy = Subscriptions(harness.world, live.runtime, live.legendflow, checkpoint_path=checkpoint)
+    legacy.sync_active()
+    upgraded = Subscriptions(harness.world, live.runtime, live.legendflow, checkpoint_path=checkpoint)
+    with pytest.raises(PlatformError) as conflict:
+        upgraded.retry_activation(operator, app, **command)
+    assert (conflict.value.status, conflict.value.code) == (409, "idempotency_conflict")
+    assert len(audits()) == 1 and live.legendflow.submissions == before
