@@ -5,7 +5,7 @@
 - 差異表接回行：[ux5-service-difference-table.md](../service_cases/ux5-service-difference-table.md#L33) 第 33 行（D-6 保留重開與改善關聯）、第 90 行（改善原因能回到制度）、第 101 行（D-6 重大缺失轉改善案）
 - 稽核對應：**UX5-AUDIT**（[UX5-AUDIT.md](../../../project/ux-v5-workpackets/UX5-AUDIT.md) `UC-20-B`、`UC-20-C`）
 - 接線契約提案：[service-referral-contract.md](../../../database/proposals/ux-v5/audit/service-referral-contract.md)
-- PR：#677（`antigravity/dev-fix-3b722c232dab7d9c` → `dev`）
+- PR：#677（`antigravity/dev-fix-3b722c232dab7d9c` → `dev`，保留為歷史）；Round 7 起由 `claude2/dev-fix-3b722c232dab7d9c` 另開 PR 接續（編號與確切 SHA 見 `handoff`）
 
 本卡**不**登錄 `UX5-SERVICE` 的驗收，**不**宣稱 HTTP、事件、資料表或畫面已接通，也**未修改** `UX5-SERVICE` 原候選、`service_cases`、`audit/service.py`、`api/*`、`events/*`、`apps/admin/*` 與共用宿主／migration 檔案。
 
@@ -18,6 +18,7 @@
 - 第四輪候選 SHA：`5fc20c1e7864737999a4c17ef6eeb6a73b4afa55`（Codex2 第四輪退修 3 項：直連來源埠收件／重播整批衝突驗證、DTO 缺漏 `restricted` 旗標、跨批 `target_queue` 指紋不一致，見第 2.1 節）。
 - 第五輪候選 SHA：`926e53d82ac9a5f4572819a455c0bfb22056192d`（Codex2 第五輪唯讀獨審核准；完整 CI run `52151547639` 中 `ux5-uat` job `161263510016` step 20 因 PG 測試檔傳遞匯入探索失敗，見第 2.1 節）。
 - 第六輪修正基底：`926e53d82ac9a5f4572819a455c0bfb22056192d`（本機以普通 commit 疊加，無 rebase/amend/force push；確切 Round 6 SHA 見 PR #677 head 與 `handoff`）。
+- 第六輪候選 SHA：`e4ed46af5d36b0e502c6dc15199ef5ec41008e47`（Codex2 核准；完整 CI run `52237293637` 的 `contracts-and-documentation` 因 crm 群組 G14 失敗，見第 2.1 節 Round 7）。
 - 以正式 M13 `ServiceCaseService` 建立申訴案、執行 `escalate_service_case` 與完整 `draft -> approve -> send -> worker -> receipt -> resolve -> reopen_service_case` 後核對（`test_gap_reproduction_m13_escalation_and_reopen_have_no_existing_m14_entry`）：
   1. `AuditService` 公開方法無任何服務案轉介接收、分流或查詢入口。
   2. `events/registry.json` 的 `support.case_escalated.consumers` 僅為 `["M13"]`（無 `M14`）；亦無 `support.case_reopened` 或 `audit.service_referral_changed`。
@@ -74,6 +75,28 @@
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現（`926e53d8`）→ 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
 | **CI `ux5-uat` step 20** `test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests` 失敗：`unregistered=['tests/modules/audit/test_ux5_service_referral.py'], stale=[]` | [test_ux5_service_referral.py](test_ux5_service_referral.py)：移除對 `tests.modules.audit.test_ux5_finding_extension` 的匯入（該檔匯入 `test_ux5_persistence_recovery`，觸發 `discover_module_postgres_test_files()` 的 AST 傳遞 PG 分類）；改由正式模組 [finding_extension.py](../../../apps/api/src/modules/audit/finding_extension.py#L18-L19) 匯入 `DECIDE_EXTENSION as DECIDE`、`REQUEST_EXTENSION as REQUEST`。未修改 `service_referral.py`、`service-referral-contract.md`、`.github/workflows/ci.yml` 或 `test_ci_integration.py` | 舊版（`926e53d8`）：本機重現 `test_ci_integration.py:527 AssertionError: unregistered=['tests/modules/audit/test_ux5_service_referral.py'], stale=[]`（1 failed, 8.50s, exit 1），hosted CI job `161263510016` step 20 失敗 → 修正版：`test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests` 通過（1 passed, 7.02s, exit 0）；`test_ci_integration.py` 全檔通過（50 passed, 0 failed, 0 skipped, 95.93s, exit 0）；`test_ux5_service_referral.py` 維持 37 passed（17.88s, exit 0）；`tests/modules/audit` 全數 372 passed / 7 既有 hosted PG skipped（803.76s, exit 0） | Hosted CI：`run 52151547639` / job `161263510016`（failure）；本機命令與結果見第 4 節（`926e53d8` + 本修正工作樹） | `contracts-and-documentation`（run `52151547639`）尚在執行；`dev` 既有分析測試失敗依任務說明 §五 由 `UX5-KPI-DEV-27` 處理，本卡不觸碰 |
+
+#### Round 7：Claude2 接手，納入 G14 修正（`e4ed46af` → Round 7）
+
+第六輪候選：`e4ed46af5d36b0e502c6dc15199ef5ec41008e47`。完整 CI run `52237293637` 六項必要工作中五項成功；`contracts-and-documentation` 失敗於 crm 群組（230 項中 1 敗），同一 run 的 audit 群組為 379 passed、0 skipped、0 xfailed。
+
+| 失敗項 | 原始碼依據與修改位置 | 舊版 → 新版結果 | 命令與退出碼 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `tests/modules/crm/test_ux5_attribution_crm_flows.py::test_g14_a_partial_refund_after_termination_keeps_the_original_ruling`：`/finance/refunds/preview` 回 `409` | 退款測資期間問題，不在本卡範圍；由 `UX5-ATTRIBUTION-DEV-17`（#692，`640649903569935fa3451967f363dddb0c3f2010`）修正。本卡以普通 merge `8074d62e74a3e5dff7f0a0f3c183c1b001f333f4` 納入，未 cherry-pick、未改 crm 檔案 | `e4ed46af` 於 hosted CI 為 1 failed；納入後所在檔案與 #692 新增的期間回歸共 27 passed | `python3 -m pytest -q tests/modules/crm/test_ux5_attribution_crm_flows.py tests/modules/crm/test_ux5_attribution_refund_periods.py`，exit 0（315.66s） | 本機未跑 crm 整組；由 hosted 快檢與完整 CI 執行 |
+
+合併後 `service_referral.py`、`test_ux5_service_referral.py` 與契約提案的內容和 `e4ed46af` 相同；本輪只更新本文件。以下結果在 merge `8074d62e` 上取得（`PYTHONPATH=.:apps/api/src`、Python 3.12）：
+
+| 檢查項目 | 結果 | 退出碼 |
+| --- | --- | --- |
+| `tests/modules/audit/test_ux5_service_referral.py` | 37 passed, 0 failed, 0 skipped, 0 xfailed（28.02s） | `0` |
+| `tests/modules/audit` | 372 passed, 0 failed, 7 skipped, 0 xfailed（2702.01s）；7 個 skip 與第 4 節清單的檔案、行號、原因相同，新增 0 個 | `0` |
+| `tests/e2e/ux5_uat/test_ci_integration.py` 與 `tests/test_run_quick_checks.py` | 91 passed, 1 failed（357.01s） | `1` |
+| 上列失敗項 `test_checkout_and_pair_across_tool_product_and_mixed_commits` 與 PG 登錄檢查，改用轉呼 venv 的 `python3` wrapper | 2 passed（83.22s） | `0` |
+| `scripts/validate_docs.py`、`scripts/validate_contracts.py`、`npm run typecheck --prefix apps/admin`、`git diff --check origin/dev HEAD` | 全部通過 | `0` |
+
+上列 1 項失敗是本機環境造成：該測試將 `python3` 做成 symlink，venv 直譯器因此找不到 `pytest`（`ModuleNotFoundError`）。測試碼未修改；hosted 的 `ux5-uat` 於 `e4ed46af` 為成功。
+
+全部模組的正式快檢由 PR 的 `quick-checks` 執行，本機未重跑；其 run 與結論記於 `handoff`。完整 CI 於 Codex2 核准後對同一 SHA 執行。
 
 ## 3. 驗收對照（Round 6 完整狀態）
 
