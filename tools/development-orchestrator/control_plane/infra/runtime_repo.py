@@ -2,18 +2,142 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+import os
+from pathlib import Path
+import threading
+from typing import Any, Callable, Iterator, Mapping
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 
 from common import config_path, load_json, parse_iso_utc, utc_now, write_json_if_changed
 from control_plane.domain.worker_lifecycle import (
     ACTIVE_WORKER_STATUSES,
     TERMINAL_WORKER_STATUSES,
     is_active_worker,
+    outcome_id,
     retire_superseded_redispatches,
     worker_event_time,
+    worker_reported_outcome,
 )
 from control_plane.infra.queue_repo import load_event_queue
+from control_plane.infra.worktree_maintenance import _pid_is_alive
+
+
+@dataclass
+class _RuntimeLockState:
+    lock: threading.RLock
+    owner_pid: int = 0
+    owner_thread_id: int | None = None
+    depth: int = 0
+    descriptor: int | None = None
+
+
+_RUNTIME_LOCKS: dict[str, _RuntimeLockState] = {}
+_RUNTIME_LOCKS_GUARD = threading.Lock()
+_RUNTIME_LOCKS_PID: int = os.getpid()
+
+
+def _reset_runtime_locks_after_fork() -> None:
+    """Rebuild in-process locks and close inherited flock fds without unlocking."""
+    global _RUNTIME_LOCKS, _RUNTIME_LOCKS_GUARD, _RUNTIME_LOCKS_PID
+    for lock_state in list(_RUNTIME_LOCKS.values()):
+        descriptor = lock_state.descriptor
+        lock_state.descriptor = None
+        lock_state.depth = 0
+        lock_state.owner_thread_id = None
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+    _RUNTIME_LOCKS = {}
+    _RUNTIME_LOCKS_GUARD = threading.Lock()
+    _RUNTIME_LOCKS_PID = os.getpid()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_runtime_locks_after_fork)
+
+
+def runtime_state_lock_path(state_file: Path) -> Path:
+    return state_file.with_name(f".{state_file.name}.lock")
+
+
+def _runtime_lock_state(path: Path) -> _RuntimeLockState:
+    global _RUNTIME_LOCKS_PID
+    current_pid = os.getpid()
+    if _RUNTIME_LOCKS_PID != current_pid:
+        _reset_runtime_locks_after_fork()
+    key = str(path.resolve())
+    with _RUNTIME_LOCKS_GUARD:
+        lock_state = _RUNTIME_LOCKS.get(key)
+        if lock_state is None or lock_state.owner_pid != current_pid:
+            lock_state = _RuntimeLockState(lock=threading.RLock(), owner_pid=current_pid)
+            _RUNTIME_LOCKS[key] = lock_state
+        return lock_state
+
+
+@contextmanager
+def runtime_state_lock(state_file: Path) -> Iterator[None]:
+    """Serialize runtime state read-modify-write operations safely across threads, processes, and fork."""
+    resolved = state_file.resolve()
+    lock_path = runtime_state_lock_path(resolved)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    current_pid = os.getpid()
+    current_tid = threading.get_ident()
+    lock_state = _runtime_lock_state(lock_path)
+    with lock_state.lock:
+        is_reentrant = (
+            lock_state.depth > 0
+            and lock_state.owner_pid == current_pid
+            and lock_state.owner_thread_id == current_tid
+            and lock_state.descriptor is not None
+        )
+        if not is_reentrant:
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+            descriptor = os.open(lock_path, open_flags, 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(descriptor)
+                raise
+            lock_state.descriptor = descriptor
+            lock_state.owner_pid = current_pid
+            lock_state.owner_thread_id = current_tid
+            lock_state.depth = 1
+        else:
+            lock_state.depth += 1
+        try:
+            yield
+        finally:
+            if os.getpid() == current_pid:
+                lock_state.depth -= 1
+                if lock_state.depth == 0:
+                    descriptor = lock_state.descriptor
+                    lock_state.descriptor = None
+                    lock_state.owner_thread_id = None
+                    if descriptor is not None:
+                        try:
+                            if fcntl is not None:
+                                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        finally:
+                            os.close(descriptor)
+
+
+def _state_file_path(config: dict[str, Any]) -> Path | None:
+    if not isinstance(config, dict):
+        return None
+    paths = config.get("paths")
+    if not isinstance(paths, dict) or not paths.get("state_file"):
+        return None
+    return config_path(config, "state_file")
 
 
 def default_state() -> dict[str, Any]:
@@ -228,9 +352,14 @@ _PRUNED_EVIDENCE_TRIGGERS = (
     "log_path",
     "pid",
     "command",
+    "request_snapshot",
+    "write_scopes",
 )
 _PRUNED_EVIDENCE_FIELDS = (
     "mode",
+    "role",
+    "provider",
+    "agent_id",
     "pid",
     "workspace_root",
     "worktree_path",
@@ -246,21 +375,135 @@ _PRUNED_EVIDENCE_FIELDS = (
 )
 
 
+def _worker_pid_alive_or_unknown(worker: Mapping[str, Any]) -> bool:
+    raw_pid = worker.get("pid")
+    if raw_pid is None:
+        return False
+    try:
+        pid = int(raw_pid)
+    except (TypeError, ValueError):
+        return True
+    return _pid_is_alive(pid)
+
+
+def _worker_has_unresolved_deliverable(run_id: str, worker: Mapping[str, Any]) -> bool:
+    effective_run_id = str(worker.get("run_id") or run_id).strip()
+    raw_result_path = str(worker.get("result_path") or "").strip()
+    raw_log_path = str(worker.get("log_path") or "").strip()
+    worker_dict = dict(worker)
+
+    reported: dict[str, Any] | None = None
+    if raw_result_path:
+        result_path = Path(raw_result_path)
+        if not result_path.exists():
+            if not (worker.get("mode") == "antigravity" and raw_log_path and Path(raw_log_path).exists()):
+                return True
+        else:
+            reported = worker_reported_outcome(worker_dict)
+            if reported is None:
+                return True
+    if reported is None and worker.get("mode") == "antigravity" and raw_log_path:
+        log_path = Path(raw_log_path)
+        if not log_path.exists():
+            return True
+        reported = worker_reported_outcome({**worker_dict, "result_path": None})
+        if reported is None:
+            return True
+
+    if reported is not None:
+        if not effective_run_id:
+            return True
+        return worker.get("consumed_result_id") != outcome_id(effective_run_id, reported)
+    return False
+
+
+def _extract_worker_task_id(worker: Mapping[str, Any]) -> str:
+    direct = str(worker.get("task_id") or "").strip()
+    if direct:
+        return direct
+    snapshot = worker.get("request_snapshot")
+    if isinstance(snapshot, Mapping):
+        snap_tid = str(snapshot.get("task_id") or "").strip()
+        if snap_tid:
+            return snap_tid
+        metadata = snapshot.get("metadata")
+        if isinstance(metadata, Mapping):
+            dispatch_tid = str(metadata.get("dispatch_task_id") or "").strip()
+            if dispatch_tid:
+                return dispatch_tid
+            snap_task = metadata.get("task")
+            if isinstance(snap_task, Mapping):
+                nested = str(snap_task.get("id") or "").strip()
+                if nested:
+                    return nested
+        top_task = snapshot.get("task")
+        if isinstance(top_task, Mapping):
+            nested = str(top_task.get("id") or "").strip()
+            if nested:
+                return nested
+    return ""
+
+
+def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] | None:
+    snapshot = worker.get("request_snapshot")
+    if not isinstance(snapshot, Mapping):
+        return None
+    compact: dict[str, Any] = {}
+    for key in ("task_id", "reason"):
+        if snapshot.get(key) is not None:
+            compact[key] = snapshot.get(key)
+    metadata = snapshot.get("metadata")
+    if isinstance(metadata, Mapping):
+        compact_meta: dict[str, Any] = {}
+        for key in ("mode", "control_role", "dispatch_role", "dispatch_access", "dispatch_task_id"):
+            if metadata.get(key) is not None:
+                compact_meta[key] = metadata.get(key)
+        snap_task = metadata.get("task")
+        if isinstance(snap_task, Mapping):
+            compact_task: dict[str, Any] = {}
+            for key in ("id", "write_scopes", "write_scope_version", "mutates_canonical", "task_class"):
+                if key in snap_task:
+                    compact_task[key] = deepcopy(snap_task.get(key))
+            if compact_task:
+                compact_meta["task"] = compact_task
+        if compact_meta:
+            compact["metadata"] = compact_meta
+    top_task = snapshot.get("task")
+    if isinstance(top_task, Mapping):
+        compact_top: dict[str, Any] = {}
+        for key in ("id", "write_scopes", "write_scope_version", "mutates_canonical", "task_class"):
+            if key in top_task:
+                compact_top[key] = deepcopy(top_task.get(key))
+        if compact_top:
+            compact["task"] = compact_top
+    return compact or None
+
+
+def _is_pinned_pruned_evidence(run_id: str, record: Mapping[str, Any]) -> bool:
+    return _worker_pid_alive_or_unknown(record) or _worker_has_unresolved_deliverable(run_id, record)
+
+
 def _record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: dict[str, Any]) -> None:
-    task_id = str(worker.get("task_id") or "").strip()
-    if not task_id:
+    task_id = _extract_worker_task_id(worker)
+    if not task_id and not _worker_pid_alive_or_unknown(worker) and not _worker_has_unresolved_deliverable(run_id, worker):
         return
     if not any(worker.get(key) for key in _PRUNED_EVIDENCE_TRIGGERS):
         return
     record: dict[str, Any] = {
         "run_id": str(worker.get("run_id") or run_id).strip() or run_id,
-        "task_id": task_id,
         "status": str(worker.get("status") or "").strip().lower(),
     }
+    if task_id:
+        record["task_id"] = task_id
     for key in _PRUNED_EVIDENCE_FIELDS:
         value = worker.get(key)
         if value is not None:
             record[key] = value
+    compact_snapshot = _extract_pruned_snapshot_slice(worker)
+    if compact_snapshot is not None:
+        record["request_snapshot"] = compact_snapshot
+    if "write_scopes" in worker and worker.get("write_scopes") is not None:
+        record["write_scopes"] = deepcopy(worker.get("write_scopes"))
     command = worker.get("command")
     if isinstance(command, list):
         command_dirs = [
@@ -277,15 +520,29 @@ def _record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: d
         maintenance["pruned_worker_evidence"] = evidence
     evidence[run_id] = record
     if len(evidence) > _PRUNED_WORKER_EVIDENCE_LIMIT:
-        ordered = sorted(
-            evidence.items(),
+        pinned = {
+            rid: rec
+            for rid, rec in evidence.items()
+            if isinstance(rec, Mapping) and _is_pinned_pruned_evidence(rid, rec)
+        }
+        evictable = [
+            (rid, rec)
+            for rid, rec in evidence.items()
+            if rid not in pinned
+        ]
+        evictable_ordered = sorted(
+            evictable,
             key=lambda item: str(
                 (item[1] or {}).get("completed_at")
                 or (item[1] or {}).get("last_event_at")
                 or ""
             ),
         )
-        maintenance["pruned_worker_evidence"] = dict(ordered[-_PRUNED_WORKER_EVIDENCE_LIMIT:])
+        keep_evictable = max(0, _PRUNED_WORKER_EVIDENCE_LIMIT - len(pinned))
+        kept = dict(pinned)
+        if keep_evictable > 0:
+            kept.update(dict(evictable_ordered[-keep_evictable:]))
+        maintenance["pruned_worker_evidence"] = kept
 
 
 def prune_worker_records(state: dict[str, Any]) -> None:
@@ -300,6 +557,9 @@ def prune_worker_records(state: dict[str, Any]) -> None:
         status = str(worker.get("status") or "")
         event_id = worker.get("queue_event_id")
         if is_active_worker(worker):
+            keep[run_id] = worker
+            continue
+        if isinstance(worker, Mapping) and _worker_pid_alive_or_unknown(worker):
             keep[run_id] = worker
             continue
         if status == "completed" and str(worker.get("redispatch_after") or "").strip():
@@ -328,10 +588,14 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     stale_manual_workers = [
         run_id
         for run_id, worker in workers.items()
-        if worker.get("status") == "manual_pending" and worker.get("queue_event_id") not in valid_pending_event_ids
+        if worker.get("status") == "manual_pending"
+        and worker.get("queue_event_id") not in valid_pending_event_ids
+        and not (isinstance(worker, Mapping) and _worker_pid_alive_or_unknown(worker))
     ]
     for run_id in stale_manual_workers:
-        workers.pop(run_id, None)
+        popped = workers.pop(run_id, None)
+        if isinstance(popped, dict):
+            _record_pruned_worker_evidence(state, run_id, popped)
 
     prune_worker_records(state)
     return state
@@ -430,10 +694,142 @@ def write_state_digest(config: dict[str, Any], state: dict[str, Any]) -> None:
 def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     prune_expired_reassignment_guards(state)
     migrated = migrate_state(state)
-    # Called unconditionally on every tick, not only when something changed, so
-    # an unchanged document must cost nothing. See write_json_if_changed.
-    write_json_if_changed(config_path(config, "state_file"), migrated)
-    write_state_digest(config, migrated)
+    state_path = _state_file_path(config)
+    if state_path is None:
+        return
+    with runtime_state_lock(state_path):
+        # Called unconditionally on every tick, not only when something changed, so
+        # an unchanged document must cost nothing. See write_json_if_changed.
+        write_json_if_changed(state_path, migrated)
+        write_state_digest(config, migrated)
+
+
+def _merge_seen_event_keys(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+    *,
+    max_entries: int,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(existing)
+    for key, value in incoming.items():
+        if key not in merged:
+            merged[key] = value
+            continue
+        prev = merged[key]
+        prev_dt = parse_iso_utc(prev)
+        new_dt = parse_iso_utc(value)
+        if prev_dt is not None and new_dt is not None:
+            if new_dt >= prev_dt:
+                merged[key] = value
+        elif str(value or "") >= str(prev or ""):
+            merged[key] = value
+    if max_entries > 0 and len(merged) > max_entries:
+        ordered = sorted(merged.items(), key=lambda item: str(item[1] or ""))
+        merged = dict(ordered[-max_entries:])
+    return merged
+
+
+def save_watcher_state(
+    config: dict[str, Any],
+    watcher_state: dict[str, Any],
+    *,
+    max_seen_events: int = 2000,
+    save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Persist only watcher-owned fields without clobbering concurrent leases or runtime state."""
+    writer = save_fn or save_runtime_state
+    state_path = _state_file_path(config)
+    if state_path is None:
+        writer(config, watcher_state)
+        return watcher_state
+    with runtime_state_lock(state_path):
+        raw_disk: dict[str, Any] | None = None
+        if state_path.exists() and state_path.read_text(encoding="utf-8").strip():
+            loaded = load_json(state_path, default=None)
+            if not isinstance(loaded, dict):
+                raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
+            raw_disk = loaded
+        if raw_disk is None:
+            writer(config, watcher_state)
+            return watcher_state
+        disk_state = migrate_state(raw_disk)
+        disk_state["initialized_at"] = disk_state.get("initialized_at") or watcher_state.get("initialized_at")
+        disk_state["last_scan_at"] = watcher_state.get("last_scan_at")
+        watcher_section = watcher_state.get("watcher") if isinstance(watcher_state.get("watcher"), dict) else {}
+        disk_state.setdefault("watcher", {})["task_snapshots"] = deepcopy(
+            watcher_section.get("task_snapshots") or {}
+        )
+        disk_state.pop("tasks", None)
+        disk_state["pending_handoff_keys"] = deepcopy(watcher_state.get("pending_handoff_keys") or [])
+        disk_seen = disk_state.get("seen_event_keys") if isinstance(disk_state.get("seen_event_keys"), Mapping) else {}
+        incoming_seen = (
+            watcher_state.get("seen_event_keys")
+            if isinstance(watcher_state.get("seen_event_keys"), Mapping)
+            else {}
+        )
+        disk_state["seen_event_keys"] = _merge_seen_event_keys(
+            disk_seen,
+            incoming_seen,
+            max_entries=max_seen_events,
+        )
+        writer(config, disk_state)
+        return disk_state
+
+
+def persist_worker_lease(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    run_id: str,
+    worker_record: dict[str, Any],
+    *,
+    replace_run_id: str | None = None,
+    clear_pause_task_id: str | None = None,
+    save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+) -> None:
+    """Persist a single worker lease under lock without overwriting unrelated disk state."""
+    writer = save_fn or save_runtime_state
+    state_path = _state_file_path(config)
+    if state_path is None:
+        return
+    with runtime_state_lock(state_path):
+        if state_path.exists() and state_path.read_text(encoding="utf-8").strip():
+            loaded = load_json(state_path, default=None)
+            if not isinstance(loaded, dict):
+                raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
+            disk_state = migrate_state(loaded)
+        else:
+            disk_state = migrate_state(state)
+        workers = disk_state.setdefault("workers", {})
+        if replace_run_id and replace_run_id != run_id:
+            workers.pop(replace_run_id, None)
+        workers[run_id] = deepcopy(worker_record)
+        if clear_pause_task_id:
+            clear_dispatch_pause(disk_state, task_id=clear_pause_task_id, worker_run_id=run_id)
+        writer(config, disk_state)
+
+
+def release_worker_lease(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    run_id: str,
+    *,
+    save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+) -> None:
+    """Remove a provisionally reserved worker lease after an explicit delivery failure."""
+    writer = save_fn or save_runtime_state
+    state_path = _state_file_path(config)
+    if state_path is None:
+        return
+    with runtime_state_lock(state_path):
+        if state_path.exists() and state_path.read_text(encoding="utf-8").strip():
+            loaded = load_json(state_path, default=None)
+            if not isinstance(loaded, dict):
+                raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
+            disk_state = migrate_state(loaded)
+        else:
+            disk_state = migrate_state(state)
+        disk_state.setdefault("workers", {}).pop(run_id, None)
+        writer(config, disk_state)
 
 
 def queue_event_record(state: dict[str, Any], event_id: str) -> dict[str, Any]:

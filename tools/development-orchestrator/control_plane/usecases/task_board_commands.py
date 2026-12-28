@@ -26,6 +26,7 @@ from control_plane.usecases.write_scope_transfer import (
     guard_task_board_pre_mutation,
     locked_transfer_commit_guards,
     reconcile_pending_transfer_audits,
+    transfer_committed_on_disk,
     transfer_id_in_audit_log,
     write_pending_transfer_audit_sidecar,
 )
@@ -163,7 +164,8 @@ class TaskBoardCommandExecutor:
                     except Exception:
                         pass
                     else:
-                        clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                        if transfer_committed_on_disk(self.runtime.status_file, transfer_id) is False:
+                            clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
                     raise
                 try:
                     append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
@@ -176,7 +178,8 @@ class TaskBoardCommandExecutor:
                         except Exception:
                             pass
                         else:
-                            clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                            if transfer_committed_on_disk(self.runtime.status_file, transfer_id) is False:
+                                clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
                     raise
                 clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
             return
@@ -210,7 +213,10 @@ class TaskBoardCommandExecutor:
             try:
                 self.runtime.save_state(final_state)
             except Exception:
-                clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                # Only drop the recovery sidecar if we can prove the board did
+                # NOT commit on disk (a late OSError may fire after os.replace).
+                if transfer_committed_on_disk(self.runtime.status_file, transfer_id) is False:
+                    clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
                 raise
             try:
                 append_transfer_audit_log(self.runtime.status_file, transfer_log_entry)
@@ -226,7 +232,8 @@ class TaskBoardCommandExecutor:
                         # Rollback failed; keep the recovery sidecar for reconciliation.
                         pass
                     else:
-                        clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
+                        if transfer_committed_on_disk(self.runtime.status_file, transfer_id) is False:
+                            clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
                 raise
             clear_pending_transfer_audit_sidecar(self.runtime.status_file, transfer_id)
 

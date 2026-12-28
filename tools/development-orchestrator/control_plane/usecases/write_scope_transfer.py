@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -7,7 +8,7 @@ import re
 import subprocess
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,10 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
 from common import hold_jsonl_lock
+from control_plane.domain.dispatch_policy import (
+    is_failed_evidence_request,
+    review_allows_current_merge,
+)
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.worker_lifecycle import (
     TERMINAL_WORKER_STATUSES,
@@ -27,6 +32,7 @@ from control_plane.domain.worker_lifecycle import (
     worker_reported_outcome,
 )
 from control_plane.infra.approval_repo import ApprovalRepository
+from control_plane.infra.runtime_repo import runtime_state_lock
 from control_plane.infra.worktree_maintenance import _pid_is_alive, active_worker_workspace_roots
 from control_plane.usecases.chair_review_policy import pending_approval_items
 
@@ -39,6 +45,7 @@ CLOSED_TASK_STATUSES = frozenset({"done", "superseded"})
 ALLOWED_SOURCE_STATUSES = frozenset({"backlog", "todo", "blocked", "acceptance"})
 ALLOWED_TARGET_STATUSES = frozenset({"backlog", "todo", "blocked", "in_progress"})
 NON_WRITABLE_TASK_CLASSES = frozenset({"report", "verification", "audit", "analysis"})
+WRITABLE_TASK_CLASSES = frozenset({"implementation", "documentation", "unblock", "release"})
 PROTECTED_WRITE_SCOPE_FIELDS = frozenset({"write_scope_version", "write_scope_transfer_history"})
 TERMINAL_APPROVAL_STATUSES = frozenset({"resolved", "approved", "denied", "expired", "cancelled", "timeout"})
 PENDING_TASK_APPROVAL_FIELDS = (
@@ -69,14 +76,41 @@ def _is_valid_full_sha(value: str) -> bool:
     return bool(_FULL_SHA_RE.fullmatch(value))
 
 
-def _assert_task_can_hold_write_scopes(task: Mapping[str, Any], *, context: str) -> None:
+def _assert_task_can_hold_write_scopes(
+    task: Mapping[str, Any],
+    *,
+    context: str,
+    require_explicit: bool = False,
+) -> None:
     tid = str(task.get("id") or "<unknown>").strip()
+    has_mutates = "mutates_canonical" in task
     mutates = task.get("mutates_canonical")
-    task_class = str(task.get("task_class") or "").strip().lower()
-    if mutates is False or task_class in NON_WRITABLE_TASK_CLASSES:
+    has_class = "task_class" in task
+    raw_class = task.get("task_class")
+    norm_class = raw_class.strip().lower() if isinstance(raw_class, str) else ""
+
+    if require_explicit:
+        if mutates is not True:
+            raise SystemExit(
+                f"Cannot assign or transfer write_scopes to non-writable task {tid} (unknown or false eligibility) "
+                f"(context={context}, mutates_canonical={mutates!r}, task_class={raw_class!r})"
+            )
+        if norm_class not in WRITABLE_TASK_CLASSES:
+            raise SystemExit(
+                f"Cannot assign or transfer write_scopes to non-writable task {tid} (unknown or disallowed class) "
+                f"(context={context}, mutates_canonical={mutates!r}, task_class={raw_class!r})"
+            )
+        return
+
+    if has_mutates and mutates is not True:
         raise SystemExit(
-            f"Cannot assign or transfer write_scopes to non-writable task {tid} "
-            f"(context={context}, mutates_canonical={mutates!r}, task_class={task_class!r})"
+            f"Cannot assign or transfer write_scopes to non-writable task {tid} (unknown or false eligibility) "
+            f"(context={context}, mutates_canonical={mutates!r}, task_class={raw_class!r})"
+        )
+    if has_class and norm_class not in WRITABLE_TASK_CLASSES:
+        raise SystemExit(
+            f"Cannot assign or transfer write_scopes to non-writable task {tid} (unknown or disallowed class) "
+            f"(context={context}, mutates_canonical={mutates!r}, task_class={raw_class!r})"
         )
 
 
@@ -258,19 +292,23 @@ def _effective_assign_write_profile(
     env: Mapping[str, str],
 ) -> dict[str, Any]:
     task_id = str((existing or {}).get("id") or metadata.get("id") or "").strip()
-    mutates = metadata.get("mutates_canonical", (existing or {}).get("mutates_canonical"))
+    profile: dict[str, Any] = {"id": task_id}
+    if "mutates_canonical" in metadata:
+        profile["mutates_canonical"] = metadata["mutates_canonical"]
+    elif existing is not None and "mutates_canonical" in existing:
+        profile["mutates_canonical"] = existing["mutates_canonical"]
     env_mutates = _parse_bool_env_value(env.get("TASK_MUTATES_CANONICAL"))
     if env_mutates is not None:
-        mutates = env_mutates
-    task_class = metadata.get("task_class", (existing or {}).get("task_class"))
+        profile["mutates_canonical"] = env_mutates
+
+    if "task_class" in metadata:
+        profile["task_class"] = metadata["task_class"]
+    elif existing is not None and "task_class" in existing:
+        profile["task_class"] = existing["task_class"]
     env_task_class = str(env.get("TASK_CLASS") or "").strip()
     if env_task_class:
-        task_class = env_task_class
-    return {
-        "id": task_id,
-        "mutates_canonical": mutates,
-        "task_class": task_class,
-    }
+        profile["task_class"] = env_task_class
+    return profile
 
 
 def guard_task_board_pre_mutation(
@@ -753,6 +791,134 @@ def _verify_merge_sha_in_git(
         )
 
 
+def _git_patch_id(repo_root: Path, base_sha: str, tip_sha: str) -> str:
+    try:
+        diff_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--binary", base_sha, tip_sha],
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if diff_proc.returncode != 0 or not diff_proc.stdout:
+        return ""
+    try:
+        pid_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "patch-id", "--stable"],
+            input=diff_proc.stdout,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if pid_proc.returncode != 0:
+        return ""
+    first_line = pid_proc.stdout.decode("utf-8", errors="ignore").strip().splitlines()
+    if not first_line:
+        return ""
+    return first_line[0].split()[0] if first_line[0].split() else ""
+
+
+def _verify_candidate_and_merge_in_git(
+    repo_dir: Path,
+    candidate_sha: str,
+    merge_sha: str,
+    base_ref: str,
+    task_id: str,
+) -> None:
+    _verify_merge_sha_in_git(repo_dir, merge_sha, base_ref, task_id)
+    if not _is_valid_full_sha(candidate_sha):
+        raise SystemExit(f"Invalid candidate_sha {candidate_sha!r} on {task_id}")
+    try:
+        cand_exists = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{candidate_sha}^{{commit}}"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"Cannot verify candidate_sha {candidate_sha} for {task_id} at {repo_dir}: {exc}"
+        ) from exc
+    if cand_exists.returncode != 0:
+        raise SystemExit(
+            f"Cannot verify candidate_sha {candidate_sha} for {task_id}: commit not found at {repo_dir}"
+        )
+    if candidate_sha == merge_sha:
+        return
+    try:
+        anc = subprocess.run(
+            ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", candidate_sha, merge_sha],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"Cannot verify candidate_sha {candidate_sha} merge relationship for {task_id}: {exc}"
+        ) from exc
+    if anc.returncode == 0:
+        return
+
+    # Squash-merge proof: merge commit must have a parent, and either the trees
+    # match or the stable patch-ids against the parent/merge-base match.
+    try:
+        parent_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{merge_sha}^"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(
+            f"Cannot verify squash-merge parent for {merge_sha} on {task_id}: {exc}"
+        ) from exc
+    parent_sha = parent_proc.stdout.strip()
+    if parent_proc.returncode == 0 and _is_valid_full_sha(parent_sha):
+        cand_tree = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{candidate_sha}^{{tree}}"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        merge_tree = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{merge_sha}^{{tree}}"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        if (
+            cand_tree.returncode == 0
+            and merge_tree.returncode == 0
+            and cand_tree.stdout.strip()
+            and cand_tree.stdout.strip() == merge_tree.stdout.strip()
+        ):
+            return
+        mb_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "merge-base", candidate_sha, parent_sha],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        if mb_proc.returncode == 0 and _is_valid_full_sha(mb_proc.stdout.strip()):
+            cand_patch = _git_patch_id(repo_dir, mb_proc.stdout.strip(), candidate_sha)
+            merge_patch = _git_patch_id(repo_dir, parent_sha, merge_sha)
+            if cand_patch and merge_patch and cand_patch == merge_patch:
+                return
+
+    raise SystemExit(
+        f"Cannot prove candidate_sha {candidate_sha} belongs to merge_sha {merge_sha} for {task_id}"
+    )
+
+
 def _verify_task_merged_candidate_attribution(
     task: Mapping[str, Any],
     repo_root: Path,
@@ -810,6 +976,22 @@ def _verify_task_merged_candidate_attribution(
         raise SystemExit(
             f"Cannot transfer write_scope: {tid} ci_status must be 'success' for merged attribution (got {task.get('ci_status')!r})"
         )
+    request = task.get("acceptance_review_request")
+    if request is not None:
+        if is_failed_evidence_request(request):
+            raise SystemExit(
+                f"Cannot transfer write_scope: {tid} has a failed_evidence acceptance_review_request"
+            )
+        if isinstance(request, Mapping) and request.get("state") == "declined":
+            req_tid = str(request.get("task_id") or "").strip()
+            if req_tid and req_tid != tid:
+                raise SystemExit(
+                    f"Cannot transfer write_scope: {tid} acceptance_review_request.task_id mismatch"
+                )
+    if not review_allows_current_merge(task, allow_reviewer_seat_chain=True):
+        raise SystemExit(
+            f"Cannot transfer write_scope: {tid} current merge is rejected by review_allows_current_merge"
+        )
     if isinstance(review_handoff, dict) and review_handoff:
         handoff_sha = str(review_handoff.get("candidate_sha") or "").strip()
         if handoff_sha and handoff_sha != candidate_sha:
@@ -830,7 +1012,7 @@ def _verify_task_merged_candidate_attribution(
                 )
     if require_git_if_repo and (repo_root / ".git").exists():
         base_ref = _resolve_base_ref(repo_root, None, tid)
-        _verify_merge_sha_in_git(repo_root, merge_sha, base_ref, tid)
+        _verify_candidate_and_merge_in_git(repo_root, candidate_sha, merge_sha, base_ref, tid)
 
 
 def _check_worker_worktree_clean(
@@ -894,7 +1076,7 @@ def _check_worker_worktree_clean(
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if merge_sha and merge_sha != "not_applicable" and _is_valid_full_sha(candidate_sha):
             _verify_task_merged_candidate_attribution(task, worktree_path, require_git_if_repo=False)
-            _verify_merge_sha_in_git(worktree_path, merge_sha, base_ref, task_id)
+            _verify_candidate_and_merge_in_git(worktree_path, candidate_sha, merge_sha, base_ref, task_id)
             try:
                 head_proc = subprocess.run(
                     ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
@@ -1225,6 +1407,140 @@ def _check_worker_evidence_entry(
         _check_worker_worktree_clean(wt_path, wtid, task, worker=worker)
 
 
+def _extract_worker_task_ids(worker: Mapping[str, Any]) -> tuple[str, set[str]]:
+    candidates: list[str] = []
+
+    def add(val: Any) -> None:
+        text = str(val or "").strip()
+        if text and text not in candidates:
+            candidates.append(text)
+
+    add(worker.get("task_id"))
+    snapshot = worker.get("request_snapshot")
+    if isinstance(snapshot, Mapping):
+        add(snapshot.get("task_id"))
+        metadata = snapshot.get("metadata")
+        if isinstance(metadata, Mapping):
+            add(metadata.get("dispatch_task_id"))
+            snap_task = metadata.get("task")
+            if isinstance(snap_task, Mapping):
+                add(snap_task.get("id"))
+        top_task = snapshot.get("task")
+        if isinstance(top_task, Mapping):
+            add(top_task.get("id"))
+    primary = candidates[0] if candidates else ""
+    return primary, set(candidates)
+
+
+def _extract_event_task_ids(event: Mapping[str, Any]) -> tuple[str, set[str]]:
+    candidates: list[str] = []
+
+    def add(val: Any) -> None:
+        text = str(val or "").strip()
+        if text and text not in candidates:
+            candidates.append(text)
+
+    add(event.get("task_id"))
+    metadata = event.get("metadata")
+    if isinstance(metadata, Mapping):
+        add(metadata.get("dispatch_task_id"))
+        meta_task = metadata.get("task")
+        if isinstance(meta_task, Mapping):
+            add(meta_task.get("id"))
+    top_task = event.get("task")
+    if isinstance(top_task, Mapping):
+        add(top_task.get("id"))
+    primary = candidates[0] if candidates else ""
+    return primary, set(candidates)
+
+
+def _extract_snapshot_task(obj: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    metadata = obj.get("metadata")
+    if isinstance(metadata, Mapping) and isinstance(metadata.get("task"), Mapping):
+        return metadata["task"]
+    if isinstance(obj.get("task"), Mapping):
+        return obj["task"]
+    return None
+
+
+def _guard_third_party_activity(
+    snap_task: Mapping[str, Any] | None,
+    board_tasks: Sequence[Mapping[str, Any]],
+    *,
+    role: str = "",
+    control_role: str = "",
+    mode: str = "",
+    dispatch_role: str = "",
+    dispatch_access: str = "",
+    reason: str = "",
+    protected_scopes: Sequence[str],
+    label: str,
+) -> None:
+    norm_role = str(role or "").strip().lower()
+    norm_control = str(control_role or "").strip().lower()
+    norm_mode = str(mode or "").strip().lower()
+    norm_dispatch_role = str(dispatch_role or "").strip().lower()
+    norm_access = str(dispatch_access or "").strip().lower()
+    norm_reason = str(reason or "").strip().lower()
+
+    if (
+        norm_role == "chair"
+        or norm_control == "chair"
+        or norm_mode in {"planning", "coordination"}
+        or norm_dispatch_role == "reviewer"
+        or norm_reason == "review_ready_dispatch"
+        or norm_access == "evidence_only"
+    ):
+        return
+
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(snap_task, Mapping):
+        sources.append(snap_task)
+    sources.extend(t for t in board_tasks if isinstance(t, Mapping))
+
+    if sources and all(src.get("mutates_canonical") is False for src in sources):
+        for src in sources:
+            raw = src.get("write_scopes")
+            if isinstance(raw, list) and raw:
+                for s in validate_write_scopes_list(raw, allow_empty=True, context=f"{label}.write_scopes"):
+                    for p in protected_scopes:
+                        if scopes_overlap(s, p):
+                            raise SystemExit(
+                                f"Cannot transfer write_scope: {label} declares overlapping scope {s!r} vs {p!r}"
+                            )
+        return
+
+    if not sources:
+        raise SystemExit(
+            f"Cannot transfer write_scope: {label} has unknown/unattributable write authority"
+        )
+
+    found_non_empty_scopes = False
+    for src in sources:
+        raw = src.get("write_scopes")
+        if raw is None:
+            raise SystemExit(
+                f"Cannot transfer write_scope: {label} has missing/unrestricted write_scopes (unknown write authority)"
+            )
+        scopes = validate_write_scopes_list(raw, allow_empty=True, context=f"{label}.write_scopes")
+        if not scopes:
+            raise SystemExit(
+                f"Cannot transfer write_scope: {label} has empty write_scopes (unrestricted/unknown write authority)"
+            )
+        found_non_empty_scopes = True
+        for s in scopes:
+            for p in protected_scopes:
+                if scopes_overlap(s, p):
+                    raise SystemExit(
+                        f"Cannot transfer write_scope: {label} holds overlapping scope {s!r} vs {p!r}"
+                    )
+
+    if not found_non_empty_scopes:
+        raise SystemExit(
+            f"Cannot transfer write_scope: {label} has unknown write authority"
+        )
+
+
 def _guard_runtime_and_approvals(
     status_file: Path,
     task_ids: tuple[str, str],
@@ -1241,12 +1557,14 @@ def _guard_runtime_and_approvals(
         raise SystemExit(
             f"Cannot verify active worker leases before write_scope transfer: runtime state file is missing at {state_file}"
         )
-    try:
-        runtime_state = json.loads(state_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise SystemExit(
-            f"Cannot verify active worker leases before write_scope transfer: {exc}"
-        ) from exc
+    lock_ctx = runtime_state_lock(state_file) if state_file.parent.exists() else nullcontext()
+    with lock_ctx:
+        try:
+            runtime_state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(
+                f"Cannot verify active worker leases before write_scope transfer: {exc}"
+            ) from exc
     if not isinstance(runtime_state, dict):
         raise SystemExit(
             "Cannot verify active worker leases before write_scope transfer: expected JSON object"
@@ -1267,21 +1585,23 @@ def _guard_runtime_and_approvals(
             raise SystemExit(
                 f"Cannot verify worker lease {run_id!r} before write_scope transfer: malformed record"
             )
-        wtid = str(worker.get("task_id") or "").strip()
-        if wtid in id_set:
-            _check_worker_evidence_entry(
-                run_id,
-                worker,
-                wtid,
-                tasks_by_id[wtid],
-                repo_root,
-                active_roots,
-                require_terminal=True,
-            )
+        primary_wtid, all_wtids = _extract_worker_task_ids(worker)
+        matched_ids = sorted(all_wtids & id_set)
+        if matched_ids:
+            for wtid in matched_ids:
+                _check_worker_evidence_entry(
+                    run_id,
+                    worker,
+                    wtid,
+                    tasks_by_id[wtid],
+                    repo_root,
+                    active_roots,
+                    require_terminal=True,
+                )
             continue
 
         # Third-party worker (even when its board card is already `done`/`superseded`):
-        # reject if an active/unknown/alive worker holds overlapping effective write_scopes.
+        # reject if an active/unknown/alive worker holds overlapping OR unknown/unrestricted write_scopes.
         wstatus = str(worker.get("status") or "").strip().lower()
         pid_alive = False
         raw_pid = worker.get("pid")
@@ -1290,21 +1610,25 @@ def _guard_runtime_and_approvals(
                 pid_alive = _pid_is_alive(int(raw_pid))
             except (TypeError, ValueError) as exc:
                 raise SystemExit(
-                    f"Cannot verify worker PID for {wtid or '<unknown>'} lease {run_id}: {raw_pid!r}"
+                    f"Cannot verify worker PID for {primary_wtid or '<unknown>'} lease {run_id}: {raw_pid!r}"
                 ) from exc
         if (is_active_worker(worker) or wstatus not in TERMINAL_WORKER_STATUSES or pid_alive) and norm_protected:
-            eff_scopes = _effective_worker_write_scopes(
-                worker,
-                lookup_tasks.get(wtid),
-                run_id=run_id,
+            snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+            snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+            snap_task = _extract_snapshot_task(snapshot)
+            board_matches = [lookup_tasks[tid] for tid in sorted(all_wtids) if tid in lookup_tasks]
+            _guard_third_party_activity(
+                snap_task,
+                board_matches,
+                role=str(worker.get("role") or ""),
+                control_role=str(snap_meta.get("control_role") or ""),
+                mode=str(snap_meta.get("mode") or ""),
+                dispatch_role=str(snap_meta.get("dispatch_role") or ""),
+                dispatch_access=str(snap_meta.get("dispatch_access") or ""),
+                reason=str(snapshot.get("reason") or ""),
+                protected_scopes=norm_protected,
+                label=f"active worker lease {run_id} for {primary_wtid or '<unknown>'} (status={wstatus!r})",
             )
-            for eff_scope in eff_scopes:
-                for prot_scope in norm_protected:
-                    if scopes_overlap(eff_scope, prot_scope):
-                        raise SystemExit(
-                            f"Cannot transfer write_scope: active worker lease {run_id} for {wtid or '<unknown>'} "
-                            f"(status={wstatus!r}) holds overlapping scope {eff_scope!r} vs {prot_scope!r}"
-                        )
 
     maintenance = runtime_state.get("maintenance")
     if isinstance(maintenance, dict) and "pruned_worker_evidence" in maintenance:
@@ -1318,18 +1642,48 @@ def _guard_runtime_and_approvals(
                 raise SystemExit(
                     f"Cannot verify pruned worker evidence {run_id!r}: malformed record"
                 )
-            wtid = str(worker.get("task_id") or "").strip()
-            if wtid not in id_set:
+            primary_wtid, all_wtids = _extract_worker_task_ids(worker)
+            matched_ids = sorted(all_wtids & id_set)
+            if matched_ids:
+                for wtid in matched_ids:
+                    _check_worker_evidence_entry(
+                        run_id,
+                        worker,
+                        wtid,
+                        tasks_by_id[wtid],
+                        repo_root,
+                        active_roots,
+                        require_terminal=False,
+                    )
                 continue
-            _check_worker_evidence_entry(
-                run_id,
-                worker,
-                wtid,
-                tasks_by_id[wtid],
-                repo_root,
-                active_roots,
-                require_terminal=False,
-            )
+
+            wstatus = str(worker.get("status") or "").strip().lower()
+            pid_alive = False
+            raw_pid = worker.get("pid")
+            if raw_pid is not None:
+                try:
+                    pid_alive = _pid_is_alive(int(raw_pid))
+                except (TypeError, ValueError) as exc:
+                    raise SystemExit(
+                        f"Cannot verify pruned worker PID for {primary_wtid or '<unknown>'} lease {run_id}: {raw_pid!r}"
+                    ) from exc
+            if (pid_alive or (wstatus and wstatus not in TERMINAL_WORKER_STATUSES)) and norm_protected:
+                snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+                snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+                snap_task = _extract_snapshot_task(snapshot)
+                board_matches = [lookup_tasks[tid] for tid in sorted(all_wtids) if tid in lookup_tasks]
+                _guard_third_party_activity(
+                    snap_task,
+                    board_matches,
+                    role=str(worker.get("role") or ""),
+                    control_role=str(snap_meta.get("control_role") or ""),
+                    mode=str(snap_meta.get("mode") or ""),
+                    dispatch_role=str(snap_meta.get("dispatch_role") or ""),
+                    dispatch_access=str(snap_meta.get("dispatch_access") or ""),
+                    reason=str(snapshot.get("reason") or ""),
+                    protected_scopes=norm_protected,
+                    label=f"pruned worker {run_id} for {primary_wtid or '<unknown>'} (status={wstatus!r})",
+                )
 
     _guard_task_git_workspaces_and_branches(repo_root, task_ids, tasks_by_id, active_roots)
 
@@ -1366,10 +1720,20 @@ def _guard_runtime_and_approvals(
                     )
                 rtid = str(record.get("task_id") or "").strip()
                 rstatus = str(record.get("status") or "").strip().lower()
-                if rtid in id_set and rstatus not in {"completed", "failed"}:
-                    raise SystemExit(
-                        f"Cannot transfer write_scope: {rtid} has pending queue event {event_id} (status={rstatus!r})"
-                    )
+                if rstatus not in {"completed", "failed"}:
+                    if rtid in id_set:
+                        raise SystemExit(
+                            f"Cannot transfer write_scope: {rtid} has pending queue event {event_id} (status={rstatus!r})"
+                        )
+                    if rtid and norm_protected:
+                        board_matches = [lookup_tasks[rtid]] if rtid in lookup_tasks else []
+                        _guard_third_party_activity(
+                            None,
+                            board_matches,
+                            mode=str(record.get("mode") or ""),
+                            protected_scopes=norm_protected,
+                            label=f"pending queue event {event_id} for {rtid} (status={rstatus!r})",
+                        )
 
     if not approval_file.exists():
         raise SystemExit(
@@ -1400,17 +1764,17 @@ def _guard_runtime_and_approvals(
         item_task_id = str(item.get("task_id") or "").strip()
         worker_run_id = str(item.get("worker_run_id") or "").strip()
         worker = workers.get(worker_run_id) if worker_run_id else None
-        worker_task_id = str(worker.get("task_id") or "").strip() if isinstance(worker, dict) else ""
-        is_relevant = (item_task_id in id_set) or (worker_task_id in id_set)
+        _p_wtid, worker_tids = _extract_worker_task_ids(worker) if isinstance(worker, dict) else ("", set())
+        worker_matched = sorted(worker_tids & id_set)
         is_unattributable = not item_task_id and (not worker_run_id or not isinstance(worker, dict))
         if norm_status == "pending" and not item.get("decision"):
             if item_task_id in id_set:
                 raise SystemExit(
                     f"Cannot transfer write_scope: {item_task_id} has a pending approval"
                 )
-            if worker_task_id in id_set:
+            if worker_matched:
                 raise SystemExit(
-                    f"Cannot transfer write_scope: {worker_task_id} has a pending approval via worker {worker_run_id}"
+                    f"Cannot transfer write_scope: {worker_matched[0]} has a pending approval via worker {worker_run_id}"
                 )
             if is_unattributable:
                 raise SystemExit(
@@ -1430,10 +1794,11 @@ def _guard_runtime_and_approvals(
                 f"Cannot transfer write_scope: {item_task_id} has a pending approval"
             )
         worker = workers.get(worker_run_id) if worker_run_id else None
-        worker_task_id = str(worker.get("task_id") or "").strip() if isinstance(worker, dict) else ""
-        if worker_task_id in id_set:
+        _p_wtid, worker_tids = _extract_worker_task_ids(worker) if isinstance(worker, dict) else ("", set())
+        worker_matched = sorted(worker_tids & id_set)
+        if worker_matched:
             raise SystemExit(
-                f"Cannot transfer write_scope: {worker_task_id} has a pending approval via worker {worker_run_id}"
+                f"Cannot transfer write_scope: {worker_matched[0]} has a pending approval via worker {worker_run_id}"
             )
         if not item_task_id and (not worker_run_id or not isinstance(worker, dict)):
             raise SystemExit(
@@ -1464,15 +1829,31 @@ def _guard_runtime_and_approvals(
             raise SystemExit(
                 f"Cannot verify event queue before write_scope transfer: expected object at line {line_no}"
             )
-        etid = str(event.get("task_id") or "").strip()
-        if etid not in id_set:
-            continue
+        primary_etid, ev_task_ids = _extract_event_task_ids(event)
         event_id = str(event.get("event_id") or "").strip()
         record = queue_events.get(event_id) if event_id else None
         rstatus = str(record.get("status") or "").strip().lower() if isinstance(record, dict) else ""
-        if rstatus not in {"completed", "failed"}:
+        if rstatus in {"completed", "failed"}:
+            continue
+        matched_etids = sorted(ev_task_ids & id_set)
+        if matched_etids:
             raise SystemExit(
-                f"Cannot transfer write_scope: {etid} has queued event {event_id or '<no-id>'} not yet terminal"
+                f"Cannot transfer write_scope: {matched_etids[0]} has queued event {event_id or '<no-id>'} not yet terminal"
+            )
+        if norm_protected:
+            ev_meta = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
+            ev_snap_task = _extract_snapshot_task(event)
+            board_matches = [lookup_tasks[tid] for tid in sorted(ev_task_ids) if tid in lookup_tasks]
+            _guard_third_party_activity(
+                ev_snap_task,
+                board_matches,
+                control_role=str(ev_meta.get("control_role") or ""),
+                mode=str(ev_meta.get("mode") or ""),
+                dispatch_role=str(ev_meta.get("dispatch_role") or ""),
+                dispatch_access=str(ev_meta.get("dispatch_access") or ""),
+                reason=str(event.get("reason") or ""),
+                protected_scopes=norm_protected,
+                label=f"queued event {event_id or '<no-id>'} for {primary_etid or '<unknown>'}",
             )
 
 
@@ -1496,7 +1877,8 @@ def verify_transfer_single_writer_postconditions(
             f"Transfer post-condition failed: missing {source_id} or {target_id} in post-transfer state"
         )
 
-    _assert_task_can_hold_write_scopes(target, context=f"transfer commit target {target_id}")
+    _assert_task_can_hold_write_scopes(source, context=f"transfer commit source {source_id}", require_explicit=True)
+    _assert_task_can_hold_write_scopes(target, context=f"transfer commit target {target_id}", require_explicit=True)
     source_scopes = validate_write_scopes_list(
         source.get("write_scopes"),
         allow_empty=False,
@@ -1779,8 +2161,7 @@ def _verify_lossless_directory_split(
     if (repo_root / ".git").exists():
         try:
             ls_proc = subprocess.run(
-                ["git", "-C", str(repo_root), "ls-files", "--", rel_dir],
-                text=True,
+                ["git", "-C", str(repo_root), "ls-files", "-z", "--", rel_dir],
                 capture_output=True,
                 check=False,
                 timeout=15,
@@ -1790,14 +2171,21 @@ def _verify_lossless_directory_split(
                 f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: {exc}"
             ) from exc
         if ls_proc.returncode != 0:
+            err_text = (ls_proc.stderr or ls_proc.stdout or b"").decode("utf-8", errors="replace").strip()
             raise SystemExit(
-                f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: "
-                f"{(ls_proc.stderr or ls_proc.stdout).strip()}"
+                f"Cannot enumerate git-tracked files for lossless split {dir_scope!r}: {err_text}"
             )
-        for line in ls_proc.stdout.splitlines():
-            cleaned = line.strip()
-            if cleaned:
-                existing_files.add(cleaned)
+        for raw_entry in ls_proc.stdout.split(b"\x00"):
+            if not raw_entry:
+                continue
+            try:
+                decoded = raw_entry.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise SystemExit(
+                    f"Cannot decode git-tracked path for lossless split {dir_scope!r}: {raw_entry!r}"
+                ) from exc
+            if decoded:
+                existing_files.add(decoded)
 
     if not existing_files:
         raise SystemExit(
@@ -1950,18 +2338,23 @@ def execute_write_scope_transfer(
             f"{target_id} version mismatch: expected {expected_target_version}, current {target_version_before}"
         )
 
-    for task in (source, target):
-        tid = str(task["id"])
+    for task in _iter_validated_tasks(state):
+        tid = str(task.get("id") or "").strip()
         hist = task.get("write_scope_transfer_history")
         if hist is not None:
             if not isinstance(hist, list) or any(not isinstance(item, dict) for item in hist):
-                raise SystemExit(f"Malformed write_scope_transfer_history on {tid}")
+                if tid in {source_id, target_id}:
+                    raise SystemExit(f"Malformed write_scope_transfer_history on {tid}")
+                continue
             if transfer_id_raw is not None and any(item.get("transfer_id") == transfer_id for item in hist):
                 raise SystemExit(f"Replay rejected: transfer_id {transfer_id!r} already recorded on {tid}")
     if transfer_id_raw is not None and _transfer_id_in_audit_log(status_file, transfer_id):
         raise SystemExit(f"Replay rejected: transfer_id {transfer_id!r} already exists in audit log")
+    if transfer_id_raw is not None and _transfer_id_in_sidecar(status_file, transfer_id):
+        raise SystemExit(f"Replay rejected: transfer_id {transfer_id!r} is pending in recovery sidecar")
 
-    _assert_task_can_hold_write_scopes(target, context=f"transfer target {target_id}")
+    _assert_task_can_hold_write_scopes(source, context=f"transfer source {source_id}", require_explicit=True)
+    _assert_task_can_hold_write_scopes(target, context=f"transfer target {target_id}", require_explicit=True)
     _guard_board_handoffs_and_deliverables(state, source, target, repo_root=status_file.resolve().parent)
 
     source_scopes = validate_write_scopes_list(
@@ -2219,6 +2612,85 @@ def _hold_log_lock(log_path: Path) -> Iterator[None]:
         handle.close()
 
 
+def _fsync_fd(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+
+
+def _decode_json_objects_from_line(line: str) -> list[dict[str, Any]]:
+    stripped = line.strip()
+    if not stripped:
+        return []
+    try:
+        item = json.loads(stripped)
+        return [item] if isinstance(item, dict) else []
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    items: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(stripped):
+        start = stripped.find("{", idx)
+        if start < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(stripped, start)
+        except ValueError:
+            idx = start + 1
+            continue
+        if isinstance(obj, dict):
+            items.append(obj)
+        idx = end
+    return items
+
+
+def _transfer_id_in_sidecar(status_file: Path, transfer_id: str) -> bool:
+    if not transfer_id:
+        return False
+    sidecar = _pending_audit_sidecar_path(status_file)
+    if not sidecar.exists():
+        return False
+    try:
+        loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(loaded, list):
+        return False
+    return any(
+        isinstance(item, dict) and str(item.get("transfer_id") or "").strip() == transfer_id
+        for item in loaded
+    )
+
+
+def transfer_committed_on_disk(status_file: Path, transfer_id: str) -> bool | None:
+    """Inspect status_file directly to determine whether transfer_id committed on disk."""
+    if not transfer_id:
+        return False
+    if not status_file.exists():
+        return False
+    try:
+        data = json.loads(status_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list):
+        return None
+    for task in tasks:
+        if not isinstance(task, Mapping):
+            continue
+        hist = task.get("write_scope_transfer_history")
+        if isinstance(hist, list):
+            for item in hist:
+                if isinstance(item, Mapping) and str(item.get("transfer_id") or "").strip() == transfer_id:
+                    return True
+    return False
+
+
 def _transfer_id_exists_in_log_unlocked(log_path: Path, transfer_id: str) -> bool:
     if not transfer_id or not log_path.exists():
         return False
@@ -2227,19 +2699,12 @@ def _transfer_id_exists_in_log_unlocked(log_path: Path, transfer_id: str) -> boo
     except OSError:
         return False
     for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            item = json.loads(stripped)
-        except ValueError:
-            continue
-        if (
-            isinstance(item, dict)
-            and item.get("type") == "write_scope_transfer"
-            and item.get("transfer_id") == transfer_id
-        ):
-            return True
+        for item in _decode_json_objects_from_line(line):
+            if (
+                item.get("type") == "write_scope_transfer"
+                and item.get("transfer_id") == transfer_id
+            ):
+                return True
     return False
 
 
@@ -2263,18 +2728,27 @@ def append_transfer_audit_log(status_file: Path, entry: Mapping[str, Any]) -> No
     with _hold_log_lock(log_path):
         if transfer_id and _transfer_id_exists_in_log_unlocked(log_path, transfer_id):
             return
-        fd = os.open(log_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+        fd = os.open(log_path, os.O_RDWR | os.O_CREAT, 0o644)
+        orig_size = os.fstat(fd).st_size
         try:
+            write_bytes = payload
+            if orig_size > 0 and os.pread(fd, 1, orig_size - 1) != b"\n":
+                write_bytes = b"\n" + payload
+            os.lseek(fd, orig_size, os.SEEK_SET)
             written = 0
-            while written < len(payload):
-                chunk = os.write(fd, payload[written:])
+            while written < len(write_bytes):
+                chunk = os.write(fd, write_bytes[written:])
                 if chunk == 0:
                     raise OSError(f"short write while appending {log_path}")
                 written += chunk
+            _fsync_fd(fd)
+        except BaseException:
             try:
-                os.fsync(fd)
+                os.ftruncate(fd, orig_size)
+                _fsync_fd(fd)
             except OSError:
                 pass
+            raise
         finally:
             os.close(fd)
 
@@ -2291,19 +2765,23 @@ def _atomic_write_sidecar(sidecar: Path, entries: list[dict[str, Any]]) -> None:
     data = (json.dumps(entries, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        written = 0
-        while written < len(data):
-            chunk = os.write(fd, data[written:])
-            if chunk == 0:
-                raise OSError(f"short write while persisting {tmp}")
-            written += chunk
         try:
-            os.fsync(fd)
+            written = 0
+            while written < len(data):
+                chunk = os.write(fd, data[written:])
+                if chunk == 0:
+                    raise OSError(f"short write while persisting {tmp}")
+                written += chunk
+            _fsync_fd(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, sidecar)
+    except BaseException:
+        try:
+            tmp.unlink()
         except OSError:
             pass
-    finally:
-        os.close(fd)
-    os.replace(tmp, sidecar)
+        raise
 
 
 def write_pending_transfer_audit_sidecar(status_file: Path, entry: Mapping[str, Any]) -> None:

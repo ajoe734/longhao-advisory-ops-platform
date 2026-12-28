@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import concurrent.futures
 import json
 import multiprocessing
@@ -602,6 +603,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 "ci_status": "success",
                 "merge_sha": "b" * 40,
                 "candidate_generation": "gen-src-1",
+                "candidate_branch": "claude2/ux5-attribution",
                 "candidate_review_handoff": {
                     "owner": "Claude2",
                     "reviewer": "Claude",
@@ -2717,6 +2719,802 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.write_runtime_state({"workers": {}, "pending_handoff_keys": [related_key], "queue": {"events": {}}})
         res_related = self.transfer(transfer_id="xfer-r2-f8-related-pipe")
         self.assertFalse(res_related.ok)
+
+    def _configure_board_for_r3(self) -> dict:
+        cfg = deepcopy(self.config)
+        cfg["schema"] = {
+            "tasks_path": "tasks",
+            "task_id_field": "id",
+            "status_field": "status",
+            "assignee_field": "owner",
+            "reviewer_field": "reviewer",
+            "handoffs_path": "handoffs",
+        }
+        cfg["events"] = {
+            "enqueue_runtime_events": False,
+            "watch_assignee_changes": True,
+            "review_statuses": ["review"],
+            "pending_handoff_statuses": ["pending"],
+        }
+        cfg["watcher"] = {"max_seen_events": 2000, "replay_on_start": False}
+        board = self.read_board()
+        board["tasks"][1]["owner"] = "Codex2"
+        board["tasks"][1]["reviewer"] = "Codex"
+        self.write_board(board)
+        return cfg
+
+    def test_r3_finding1_stale_watcher_preserves_new_lease_first_and_subsequent_scan(self) -> None:
+        dir_scope = "apps/api/src/modules/commissions/"
+        cfg = self._configure_board_for_r3()
+
+        # First-run stale watcher scan after direct start_worker_for_request(A) must preserve A's lease.
+        watcher_state_first = runtime_repo.load_runtime_state(cfg)
+        dispatch_state = runtime_repo.load_runtime_state(cfg)
+        req_a = runtime.DeliveryRequest(
+            agent_id="claude2",
+            provider="claude",
+            delivery_mode="codex",
+            message="Start UX5-ATTRIBUTION",
+            task_id="UX5-ATTRIBUTION",
+            reason="owned_ready_dispatch",
+            metadata={"mode": "execution", "task": self.read_task("UX5-ATTRIBUTION")},
+        )
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, "dev", "dev", "existing_worktree")),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.return_value = DeliveryResult(
+                True, "codex", "claude2", "claude2", True, False, run_id="run-r3-f1-a"
+            )
+            ok, run_id, _ = runtime.start_worker_for_request(
+                cfg, dispatch_state, {"providers": {}}, req_a,
+                queue_event_id=None, attempt_count=1, event_id_for_log=None,
+            )
+        self.assertTrue(ok, run_id)
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f1-before").ok)
+
+        # First scan with stale state loaded before A started.
+        watch_events.run_scan(cfg, watcher_state_first, replay=False)
+        disk_after_first = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertIn("run-r3-f1-a", disk_after_first["workers"])
+        self.assertEqual(disk_after_first["workers"]["run-r3-f1-a"]["status"], "running")
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f1-after-first").ok)
+
+        # Subsequent scan with stale state (already initialized, workers empty) also preserves A's lease.
+        watcher_state_subsequent = deepcopy(watcher_state_first)
+        watcher_state_subsequent["workers"] = {}
+        watch_events.run_scan(cfg, watcher_state_subsequent, replay=False)
+        disk_after_sub = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertIn("run-r3-f1-a", disk_after_sub["workers"])
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f1-after-sub").ok)
+
+        # Re-dispatching using the original dispatch_state must not let B also hold commissions/.
+        delivered_scopes: list[tuple[str, list[str]]] = []
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, "dev", "dev", "existing_worktree")),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = lambda req: (
+                delivered_scopes.append((str(req.task_id), list(((req.metadata or {}).get("task") or {}).get("write_scopes") or [])))
+                or DeliveryResult(True, "codex", req.agent_id, req.agent_id, True, False, run_id=f"run-{req.task_id}")
+            )
+            runtime.dispatch_ready_tasks(cfg, dispatch_state, {"providers": {}})
+            runtime.process_queue(cfg, dispatch_state, {"providers": {}})
+        for tid, scopes in delivered_scopes:
+            if tid == "UX5-BONUS":
+                self.assertFalse(any(scopes_overlap(dir_scope, s) for s in scopes))
+        disk_final = json.loads(self.state_file.read_text(encoding="utf-8"))
+        holders = [
+            w.get("task_id")
+            for w in disk_final["workers"].values()
+            if w.get("status") in ACTIVE_WORKER_STATUSES
+            and any(scopes_overlap(dir_scope, s) for s in (((w.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}).get("write_scopes") or [])
+        ]
+        self.assertEqual(holders, ["UX5-ATTRIBUTION"])
+
+    def test_r3_finding2_write_ahead_lease_survives_post_deliver_save_failure(self) -> None:
+        cfg = self._configure_board_for_r3()
+        dispatch_state = runtime_repo.load_runtime_state(cfg)
+        req_a = runtime.DeliveryRequest(
+            agent_id="claude2",
+            provider="claude",
+            delivery_mode="codex",
+            message="Start UX5-ATTRIBUTION",
+            task_id="UX5-ATTRIBUTION",
+            reason="owned_ready_dispatch",
+            metadata={"mode": "execution", "task": self.read_task("UX5-ATTRIBUTION")},
+        )
+        delivered_once = {"done": False}
+        real_atomic_write = runtime.common.atomic_write_text if hasattr(runtime, "common") else None
+        import common as common_mod
+        real_aw = common_mod.atomic_write_text
+
+        def fail_after_deliver(path, content, *args, **kwargs):
+            if delivered_once["done"] and Path(path).resolve() == self.state_file.resolve():
+                raise OSError("disk full after deliver")
+            return real_aw(path, content, *args, **kwargs)
+
+        def deliver_ok(req):
+            delivered_once["done"] = True
+            return DeliveryResult(True, "codex", req.agent_id, req.agent_id, True, False, run_id="run-r3-f2-a")
+
+        del real_atomic_write
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, "dev", "dev", "existing_worktree")),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+            mock.patch.object(common_mod, "atomic_write_text", side_effect=fail_after_deliver),
+        ):
+            adapter.return_value.deliver.side_effect = deliver_ok
+            with self.assertRaises(OSError):
+                runtime.start_worker_for_request(
+                    cfg, dispatch_state, {"providers": {}}, req_a,
+                    queue_event_id=None, attempt_count=1, event_id_for_log=None,
+                )
+
+        # Provisional lease must remain durably persisted on disk and block transfer after fault clears.
+        disk_workers = json.loads(self.state_file.read_text(encoding="utf-8"))["workers"]
+        self.assertTrue(
+            any(w.get("task_id") == "UX5-ATTRIBUTION" and w.get("status") in ACTIVE_WORKER_STATUSES for w in disk_workers.values()),
+            f"expected durable provisional lease on disk, got {disk_workers}",
+        )
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f2-blocked").ok)
+
+        # Re-dispatching B must NOT grant commissions/ while A's provisional lease is active.
+        delivered_b: list[list[str]] = []
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, "dev", "dev", "existing_worktree")),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = lambda req: (
+                delivered_b.append(list(((req.metadata or {}).get("task") or {}).get("write_scopes") or []))
+                or DeliveryResult(True, "codex", req.agent_id, req.agent_id, True, False, run_id=f"run-{req.task_id}")
+            )
+            runtime.dispatch_ready_tasks(cfg, dispatch_state, {"providers": {}})
+            runtime.process_queue(cfg, dispatch_state, {"providers": {}})
+        for scopes in delivered_b:
+            self.assertFalse(any(scopes_overlap("apps/api/src/modules/commissions/", s) for s in scopes))
+
+        # Unknown exception raised by deliver() also retains lease blocking transfer.
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        exc_state = runtime_repo.load_runtime_state(cfg)
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, "dev", "dev", "existing_worktree")),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = RuntimeError("adapter crash mid-launch")
+            with self.assertRaises(RuntimeError):
+                runtime.start_worker_for_request(
+                    cfg, exc_state, {"providers": {}}, req_a,
+                    queue_event_id=None, attempt_count=1, event_id_for_log=None,
+                )
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f2-exc").ok)
+
+        # Explicit deliver failure (ok=False) releases the provisional lease so transfer succeeds.
+        self.event_queue_file.write_text("", encoding="utf-8")
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        fail_state = runtime_repo.load_runtime_state(cfg)
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, "dev", "dev", "existing_worktree")),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.return_value = DeliveryResult(
+                False, "codex", "claude2", "claude2", False, False, error="explicit launch refusal"
+            )
+            ok_fail, err_fail, _ = runtime.start_worker_for_request(
+                cfg, fail_state, {"providers": {}}, req_a,
+                queue_event_id=None, attempt_count=1, event_id_for_log=None,
+            )
+        self.assertFalse(ok_fail)
+        self.assertIn("explicit launch refusal", str(err_fail))
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["workers"], {})
+        self.assertTrue(self.transfer(transfer_id="xfer-r3-f2-recovered").ok)
+
+    def test_r3_finding3_done_third_card_assignee_changed_and_queued_event_blocked(self) -> None:
+        cfg = self._configure_board_for_r3()
+        cfg["events"]["enqueue_runtime_events"] = True
+        cfg["events"]["watch_assignee_changes"] = True
+        board = self.read_board()
+        board["tasks"].append(
+            {
+                "id": "UX5-C-DONE",
+                "title": "Done third card",
+                "phase": "UX v5",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "status": "done",
+                "depends_on": [],
+                "artifacts": list(COMMISSIONS_SCOPES),
+                "acceptance": ["Done"],
+                "write_scopes": list(COMMISSIONS_SCOPES),
+                "last_update": "2026-12-27T01:00:00Z",
+                "candidate_lifecycle_version": 1,
+                "task_class": "implementation",
+                "mutates_canonical": True,
+            }
+        )
+        self.write_board(board)
+
+        watch_state = runtime_repo.load_runtime_state(cfg)
+        with mock.patch.dict(os.environ, {"ORCH_STATUS_ROOT": str(self.root)}, clear=False):
+            watch_events.run_scan(cfg, watch_state, replay=False)
+            assign_res = run_task_board_command(
+                cfg, "assign", ["UX5-C-DONE", "Claude", "Codex2"], environ={"AI_NAME": "Supervisor"}
+            )
+            self.assertTrue(assign_res.ok, assign_res.error)
+            self.assertEqual(self.read_task("UX5-C-DONE")["status"], "done")
+            watch_events.run_scan(cfg, watch_state, replay=False)
+
+        queued_lines = [l for l in self.event_queue_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(queued_lines, [], "done third card must not emit assignee_changed wake-up")
+
+        # Clean done third card with no lease and no queued event still allows transfer.
+        self.assertTrue(self.transfer(transfer_id="xfer-r3-f3-clean-done").ok)
+
+        # Pre-existing queued assignee_changed event for done card C blocks transfer AND process_queue/retry.
+        self.write_board(board)
+        legacy_ev = {
+            "event_id": "evt-c-legacy-done",
+            "created_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "event_key": "UX5-C-DONE:owner:Claude:done",
+            "task_id": "UX5-C-DONE",
+            "target_agent": "claude",
+            "target_display_name": "Claude",
+            "provider": "claude",
+            "reason": "assignee_changed",
+            "message": "Wake C",
+            "metadata": {"task": self.read_task("UX5-C-DONE"), "mode": "execution"},
+        }
+        self.event_queue_file.write_text(json.dumps(legacy_ev) + "\n", encoding="utf-8")
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f3-queued-c").ok)
+
+        rt_state = {"workers": {}, "queue": {"events": {"evt-c-legacy-done": {"attempt_count": 0, "status": "queued"}}}}
+        delivered: list[str] = []
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, "dev", "dev", "existing_worktree")),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            adapter.return_value.deliver.side_effect = lambda req: (
+                delivered.append(str(req.task_id))
+                or DeliveryResult(True, "codex", req.agent_id, req.agent_id, True, False, run_id=f"run-{req.task_id}")
+            )
+            runtime.process_queue(cfg, rt_state, {"providers": {}})
+        self.assertNotIn("UX5-C-DONE", delivered)
+
+        # Retry of a worker pointing at closed card C is also refused.
+        retry_state = {
+            "workers": {
+                "w-c-retry": {
+                    "run_id": "w-c-retry",
+                    "task_id": "UX5-C-DONE",
+                    "provider": "claude",
+                    "agent_id": "claude",
+                    "status": "retry_backoff",
+                    "queue_event_id": "evt-c-legacy-done",
+                    "attempt_count": 1,
+                    "next_retry_at": "2020-01-01T00:00:00Z",
+                    "request_snapshot": {
+                        "agent_id": "claude",
+                        "provider": "claude",
+                        "delivery_mode": "codex",
+                        "message": "Retry C",
+                        "task_id": "UX5-C-DONE",
+                        "reason": "assignee_changed",
+                        "metadata": {"task": self.read_task("UX5-C-DONE"), "mode": "execution"},
+                    },
+                }
+            },
+            "queue": {"events": {"evt-c-legacy-done": {"attempt_count": 1, "status": "started"}}},
+        }
+        with (
+            mock.patch.object(runtime, "ensure_execution_workspace", return_value=(self.root, "dev", "dev", "existing_worktree")),
+            mock.patch.object(runtime, "build_adapter") as adapter,
+        ):
+            runtime.retry_due_workers(cfg, retry_state, {"providers": {}}, datetime.now(timezone.utc))
+            adapter.return_value.deliver.assert_not_called()
+        self.assertEqual(retry_state["workers"]["w-c-retry"]["status"], "failed")
+
+    def test_r3_finding4_pruning_preserves_alive_pid_manual_pending_and_unresolved_evidence(self) -> None:
+        board = self.read_board()
+        board["tasks"].append(
+            {
+                "id": "UX5-C-PID",
+                "title": "Done C",
+                "phase": "UX v5",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "status": "done",
+                "depends_on": [],
+                "artifacts": list(COMMISSIONS_SCOPES),
+                "acceptance": ["Done"],
+                "write_scopes": list(COMMISSIONS_SCOPES),
+                "last_update": "2026-12-27T01:00:00Z",
+                "candidate_lifecycle_version": 1,
+                "task_class": "implementation",
+                "mutates_canonical": True,
+            }
+        )
+        self.write_board(board)
+
+        # 4A: Completed third card C with live PID & snapshot holding D survives reload+save and still blocks transfer.
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w-c-alive": {
+                        "run_id": "w-c-alive",
+                        "task_id": "UX5-C-PID",
+                        "status": "completed",
+                        "pid": os.getpid(),
+                        "request_snapshot": {
+                            "metadata": {"task": {"id": "UX5-C-PID", "write_scopes": list(COMMISSIONS_SCOPES)}}
+                        },
+                    }
+                }
+            }
+        )
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f4-c-before").ok)
+        loaded = runtime_repo.load_runtime_state(self.config)
+        runtime_repo.save_runtime_state(self.config, loaded)
+        self.assertIn("w-c-alive", loaded["workers"])
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f4-c-after").ok)
+
+        # 4B: manual_pending with live PID and queue_event_id=None survives reload and blocks transfer.
+        self.write_board(self.initial_board)
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w-a-mp": {
+                        "run_id": "w-a-mp",
+                        "task_id": "UX5-ATTRIBUTION",
+                        "status": "manual_pending",
+                        "pid": os.getpid(),
+                        "queue_event_id": None,
+                    }
+                }
+            }
+        )
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f4-mp-before").ok)
+        loaded_mp = runtime_repo.load_runtime_state(self.config)
+        runtime_repo.save_runtime_state(self.config, loaded_mp)
+        self.assertIn("w-a-mp", loaded_mp["workers"])
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f4-mp-after").ok)
+
+        # 4C: Missing result_path on A survives capacity eviction behind 200 newer completed workers.
+        workers: dict = {
+            "w-a-miss": {
+                "run_id": "w-a-miss",
+                "task_id": "UX5-ATTRIBUTION",
+                "mode": "codex",
+                "status": "completed",
+                "completed_at": "2026-01-01T00:00:00Z",
+                "result_path": str(self.root / "missing-codex.json"),
+            }
+        }
+        for i in range(200):
+            workers[f"w-other-{i}"] = {
+                "run_id": f"w-other-{i}",
+                "task_id": "OTHER",
+                "mode": "codex",
+                "status": "completed",
+                "completed_at": f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                "log_path": str(self.root / f"other-{i}.log"),
+            }
+        self.write_runtime_state({"workers": workers})
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f4-ev-before").ok)
+        loaded_ev = runtime_repo.load_runtime_state(self.config)
+        runtime_repo.save_runtime_state(self.config, loaded_ev)
+        pruned_ev = loaded_ev.get("maintenance", {}).get("pruned_worker_evidence", {})
+        self.assertIn("w-a-miss", pruned_ev)
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f4-ev-after").ok)
+
+    def test_r3_finding5_unknown_write_authority_and_both_end_eligibility(self) -> None:
+        # 5A: Third card C (in_progress, mutates_canonical=True, write_scopes=[]) with running worker snapshot [] blocks.
+        board_c = deepcopy(self.initial_board)
+        board_c["tasks"].append(
+            {
+                "id": "UX5-C-EMPTY",
+                "title": "Unrestricted C",
+                "phase": "UX v5",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "status": "in_progress",
+                "depends_on": [],
+                "artifacts": [],
+                "acceptance": ["C"],
+                "write_scopes": [],
+                "last_update": "2026-12-27T01:00:00Z",
+                "candidate_lifecycle_version": 1,
+                "task_class": "implementation",
+                "mutates_canonical": True,
+            }
+        )
+        self.write_board(board_c)
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w-c-cloud": {
+                        "run_id": "w-c-cloud",
+                        "task_id": "UX5-C-EMPTY",
+                        "status": "running",
+                        "request_snapshot": {
+                            "metadata": {"task": {"id": "UX5-C-EMPTY", "write_scopes": []}}
+                        },
+                    }
+                }
+            }
+        )
+        res_empty = self.transfer(transfer_id="xfer-r3-f5-empty")
+        self.assertFalse(res_empty.ok)
+
+        # 5B: Running worker without top-level task_id, only request_snapshot.metadata.task.id=A blocks.
+        self.write_board(self.initial_board)
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w-no-tid": {
+                        "run_id": "w-no-tid",
+                        "status": "running",
+                        "request_snapshot": {"metadata": {"task": {"id": "UX5-ATTRIBUTION"}}},
+                    }
+                }
+            }
+        )
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f5-notid").ok)
+
+        # 5C: Non-writable source A (report/false) and unknown target B (unknown_type/null) both fail.
+        self.write_runtime_state({"workers": {}, "pending_handoff_keys": [], "queue": {"events": {}}})
+        board_rep = deepcopy(self.initial_board)
+        board_rep["tasks"][0]["task_class"] = "report"
+        board_rep["tasks"][0]["mutates_canonical"] = False
+        self.write_board(board_rep)
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f5-rep-src").ok)
+
+        board_unk = deepcopy(self.initial_board)
+        board_unk["tasks"][1]["task_class"] = "mystery_type"
+        board_unk["tasks"][1]["mutates_canonical"] = None
+        self.write_board(board_unk)
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f5-unk-tgt").ok)
+
+        # 5D: Provably read-only third-party worker & disjoint third-party worker still allow transfer.
+        board_ro = deepcopy(self.initial_board)
+        board_ro["tasks"].append(
+            {
+                "id": "UX5-RO",
+                "title": "Readonly",
+                "phase": "UX v5",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "status": "in_progress",
+                "depends_on": [],
+                "artifacts": [],
+                "acceptance": ["RO"],
+                "write_scopes": [],
+                "task_class": "report",
+                "mutates_canonical": False,
+            }
+        )
+        board_ro["tasks"].append(
+            {
+                "id": "UX5-DISJOINT",
+                "title": "Disjoint",
+                "phase": "UX v5",
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "status": "in_progress",
+                "depends_on": [],
+                "artifacts": ["apps/api/src/modules/unrelated/"],
+                "acceptance": ["D"],
+                "write_scopes": ["apps/api/src/modules/unrelated/"],
+                "task_class": "implementation",
+                "mutates_canonical": True,
+            }
+        )
+        self.write_board(board_ro)
+        self.write_runtime_state(
+            {
+                "workers": {
+                    "w-ro": {
+                        "run_id": "w-ro",
+                        "task_id": "UX5-RO",
+                        "status": "running",
+                        "request_snapshot": {
+                            "metadata": {"dispatch_role": "reviewer", "task": {"id": "UX5-RO", "mutates_canonical": False}}
+                        },
+                    },
+                    "w-disjoint": {
+                        "run_id": "w-disjoint",
+                        "task_id": "UX5-DISJOINT",
+                        "status": "running",
+                        "request_snapshot": {
+                            "metadata": {"task": {"id": "UX5-DISJOINT", "write_scopes": ["apps/api/src/modules/unrelated/"]}}
+                        },
+                    },
+                }
+            }
+        )
+        res_ok = self.transfer(transfer_id="xfer-r3-f5-ok")
+        self.assertTrue(res_ok.ok, res_ok.error)
+
+    def test_r3_finding6_partial_write_late_replace_error_and_fsync_eio(self) -> None:
+        # 6A: Partial write (14 bytes + ENOSPC) on audit log fd rolls back; retry with same ID writes 1 clean entry;
+        # unrelated X->Y reusing same transfer_id is rejected.
+        board = deepcopy(self.initial_board)
+        board["tasks"].extend(
+            [
+                {
+                    "id": "X",
+                    "title": "X",
+                    "phase": "UX v5",
+                    "owner": "Codex2",
+                    "reviewer": "Codex",
+                    "status": "backlog",
+                    "depends_on": [],
+                    "artifacts": ["c/", "d/"],
+                    "acceptance": ["X"],
+                    "write_scopes": ["c/", "d/"],
+                    "task_class": "implementation",
+                    "mutates_canonical": True,
+                },
+                {
+                    "id": "Y",
+                    "title": "Y",
+                    "phase": "UX v5",
+                    "owner": "Codex2",
+                    "reviewer": "Codex",
+                    "status": "backlog",
+                    "depends_on": [],
+                    "artifacts": ["t/"],
+                    "acceptance": ["Y"],
+                    "write_scopes": ["t/"],
+                    "task_class": "implementation",
+                    "mutates_canonical": True,
+                },
+            ]
+        )
+        self.write_board(board)
+        real_open = os.open
+        real_write = os.write
+        log_fds: set[int] = set()
+        write_calls = {"n": 0}
+
+        def spy_open(path, flags, *args):
+            fd = real_open(path, flags, *args)
+            if Path(path).resolve() == self.log_file.resolve():
+                log_fds.add(fd)
+            return fd
+
+        def partial_write(fd, data):
+            if fd in log_fds:
+                write_calls["n"] += 1
+                if write_calls["n"] == 1:
+                    return real_write(fd, data[:14])
+                raise OSError(errno.ENOSPC, "no space left on device")
+            return real_write(fd, data)
+
+        with mock.patch.object(os, "open", side_effect=spy_open), mock.patch.object(os, "write", side_effect=partial_write):
+            res_p1 = self.transfer(transfer_id="partial")
+        self.assertFalse(res_p1.ok)
+        self.assertEqual(self.log_file.read_bytes(), b"")
+
+        res_p2 = self.transfer(transfer_id="partial")
+        self.assertTrue(res_p2.ok, res_p2.error)
+        self.assertTrue(write_scope_transfer.transfer_id_in_audit_log(self.status_file, "partial"))
+
+        vx, vy = task_scope_version(self.read_task("X")), task_scope_version(self.read_task("Y"))
+        res_xy = run_task_board_command(
+            self.config,
+            TRANSFER_WRITE_SCOPE_COMMAND,
+            ["X", "Y", "Reuse transfer id"],
+            environ={
+                "AI_NAME": "Supervisor",
+                TRANSFER_PAYLOAD_ENV: json.dumps(
+                    {
+                        "scopes": ["d/"],
+                        "expected_source_version": vx,
+                        "expected_target_version": vy,
+                        "transfer_id": "partial",
+                    }
+                ),
+            },
+        )
+        self.assertFalse(res_xy.ok, "reusing transfer_id across unrelated tasks must be rejected")
+        mod = _load_task_board_module(self.root, AI_STATUS_SCRIPT)
+        loaded_partial = [e for e in mod.load_logs() if e.get("transfer_id") == "partial"]
+        self.assertEqual(len(loaded_partial), 1)
+
+        # 6B: ai_status.atomic_write_text replaces status_file then raises OSError -> sidecar retained & sync emits 1 audit.
+        self.write_board(self.initial_board)
+        self.log_file.write_text("", encoding="utf-8")
+        real_mod_aw = mod.atomic_write_text
+
+        def replace_then_fail(path, content):
+            real_mod_aw(path, content)
+            if Path(path).resolve() == self.status_file.resolve():
+                raise OSError("late post-replace failure")
+
+        with mock.patch.object(mod, "atomic_write_text", side_effect=replace_then_fail):
+            res_late = self.transfer(transfer_id="late-replace")
+        self.assertFalse(res_late.ok)
+        self.assertIn("apps/api/src/modules/commissions/", self.read_task("UX5-BONUS")["write_scopes"])
+        sidecar = self.root / PENDING_AUDIT_SIDECAR_NAME
+        self.assertTrue(sidecar.exists(), "sidecar must survive late post-replace OSError")
+        sync_res = run_task_board_command(self.config, "sync", [], environ={"AI_NAME": "Supervisor"})
+        self.assertTrue(sync_res.ok, sync_res.error)
+        self.assertFalse(sidecar.exists())
+        late_logs = [e for e in self.read_logs() if e.get("transfer_id") == "late-replace"]
+        self.assertEqual(len(late_logs), 1)
+
+        # 6C: os.fsync raising EIO fails closed on both sidecar and audit log.
+        self.write_board(self.initial_board)
+        self.log_file.write_text("", encoding="utf-8")
+        before_bytes = self.status_file.read_bytes()
+        with mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "fsync IO error")):
+            res_eio = self.transfer(transfer_id="eio-fail")
+        self.assertFalse(res_eio.ok)
+        self.assert_board_unchanged(before_bytes)
+
+        # Audit-only fsync EIO also rolls back board and audit log.
+        real_fsync = os.fsync
+        fsync_calls = {"n": 0}
+
+        def fail_audit_fsync(fd):
+            fsync_calls["n"] += 1
+            if fsync_calls["n"] >= 2:
+                raise OSError(errno.EIO, "audit fsync IO error")
+            return real_fsync(fd)
+
+        with mock.patch.object(os, "fsync", side_effect=fail_audit_fsync):
+            res_audit_eio = self.transfer(transfer_id="eio-audit-only")
+        self.assertFalse(res_audit_eio.ok)
+        self.assertEqual(self.read_board()["tasks"], json.loads(before_bytes.decode("utf-8"))["tasks"])
+        self.assertEqual(self.read_logs(), [])
+
+    def test_r3_finding7_acceptance_reopen_same_candidate_and_nonexistent_candidate_rejected(self) -> None:
+        _, base_sha = self.make_git_worktree(".")
+
+        # 7A: acceptance_review_request.state=reopened targeting same candidate/generation/merge must reject.
+        b_reopen = deepcopy(self.initial_board)
+        b_reopen["tasks"][0].update(
+            {
+                "status": "acceptance",
+                "candidate_sha": base_sha,
+                "merge_sha": base_sha,
+                "reviewed_sha": base_sha,
+                "ci_sha": base_sha,
+                "ci_status": "success",
+                "candidate_generation": "gen-1",
+                "candidate_branch": "claude2/ux5-attribution",
+                "candidate_review_handoff": {
+                    "owner": "Claude2",
+                    "reviewer": "Claude",
+                    "candidate_sha": base_sha,
+                    "candidate_generation": "gen-1",
+                    "candidate_branch": "claude2/ux5-attribution",
+                },
+                "acceptance_review_request": {
+                    "state": "reopened",
+                    "task_id": "UX5-ATTRIBUTION",
+                    "reviewer": "Claude",
+                    "resolved_by": "Claude",
+                    "resolved_at": "2026-12-28T00:00:00Z",
+                    "request_id": "req-r3-7",
+                    "resolution": "reopen same candidate",
+                    "candidate_generation": "gen-1",
+                    "candidate_sha": base_sha,
+                    "reviewed_sha": base_sha,
+                    "merge_sha": base_sha,
+                },
+            }
+        )
+        self.write_board(b_reopen)
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f7-reopened-same").ok)
+
+        # 7B: nonexistent candidate_sha (a*40) with existing merge_sha (base_sha) must reject.
+        b_fake = deepcopy(self.initial_board)
+        b_fake["tasks"][0].update(
+            {
+                "status": "acceptance",
+                "candidate_sha": "a" * 40,
+                "merge_sha": base_sha,
+                "reviewed_sha": "a" * 40,
+                "ci_sha": "a" * 40,
+                "ci_status": "success",
+                "candidate_generation": "gen-2",
+            }
+        )
+        self.write_board(b_fake)
+        self.assertFalse(self.transfer(transfer_id="xfer-r3-f7-fake-cand").ok)
+
+        # 7C: Legitimate --no-ff merge commit of a real candidate SHA (after an earlier reopen) passes.
+        def git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-C", str(self.root), *args],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        git("checkout", "-b", "feat-cand")
+        (self.root / "feature.py").write_text("# feat\n", encoding="utf-8")
+        git("add", "feature.py")
+        git("commit", "-m", "feat commit")
+        cand_sha = git("rev-parse", "HEAD")
+        git("checkout", "feature/work")
+        git("merge", "--no-ff", "feat-cand", "-m", "merge feat")
+        merge_sha = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/dev", merge_sha)
+
+        b_valid = deepcopy(self.initial_board)
+        b_valid["tasks"][0].update(
+            {
+                "status": "acceptance",
+                "candidate_sha": cand_sha,
+                "merge_sha": merge_sha,
+                "reviewed_sha": cand_sha,
+                "ci_sha": cand_sha,
+                "ci_status": "success",
+                "candidate_generation": "gen-3",
+                "candidate_branch": "claude2/ux5-attribution",
+                "candidate_review_handoff": {
+                    "owner": "Claude2",
+                    "reviewer": "Claude",
+                    "candidate_sha": cand_sha,
+                    "candidate_generation": "gen-3",
+                    "candidate_branch": "claude2/ux5-attribution",
+                },
+                "acceptance_review_request": {
+                    "state": "reopened",
+                    "task_id": "UX5-ATTRIBUTION",
+                    "reviewer": "Claude",
+                    "resolved_by": "Claude",
+                    "resolved_at": "2026-12-28T00:00:00Z",
+                    "request_id": "req-r3-old",
+                    "resolution": "superseded by new candidate",
+                    "candidate_generation": "gen-1",
+                    "candidate_sha": base_sha,
+                    "reviewed_sha": base_sha,
+                    "merge_sha": base_sha,
+                },
+            }
+        )
+        self.write_board(b_valid)
+        res_valid = self.transfer(transfer_id="xfer-r3-f7-valid-merge")
+        self.assertTrue(res_valid.ok, res_valid.error)
+
+    def test_r3_finding8_lossless_directory_split_handles_unicode_filenames(self) -> None:
+        self.make_git_worktree(".")
+        comm_dir = self.root / "apps/api/src/modules/commissions"
+        comm_dir.mkdir(parents=True, exist_ok=True)
+        (comm_dir / "calculation.py").write_text("# calc\n", encoding="utf-8")
+        (comm_dir / "獎金.py").write_text("# bonus\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(self.root), "add", str(comm_dir / "calculation.py"), str(comm_dir / "獎金.py")],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-C", str(self.root), "commit", "-m", "add unicode files"],
+            check=True,
+            capture_output=True,
+        )
+
+        # Omitting 獎金.py must still be rejected.
+        res_missing = self.transfer(
+            scopes=["apps/api/src/modules/commissions/calculation.py"],
+            remaining_scopes={"apps/api/src/modules/commissions/": ["apps/api/src/modules/commissions/other.py"]},
+            transfer_id="xfer-r3-f8-missing",
+        )
+        self.assertFalse(res_missing.ok)
+        self.assertIn("獎金.py", res_missing.error)
+
+        # Explicitly keeping 獎金.py succeeds.
+        res_ok = self.transfer(
+            scopes=["apps/api/src/modules/commissions/calculation.py"],
+            remaining_scopes={"apps/api/src/modules/commissions/": ["apps/api/src/modules/commissions/獎金.py"]},
+            transfer_id="xfer-r3-f8-ok",
+        )
+        self.assertTrue(res_ok.ok, res_ok.error)
+        self.assertIn("apps/api/src/modules/commissions/獎金.py", self.read_task("UX5-ATTRIBUTION")["write_scopes"])
+        self.assertIn("apps/api/src/modules/commissions/calculation.py", self.read_task("UX5-BONUS")["write_scopes"])
 
 
 if __name__ == "__main__":

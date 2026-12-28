@@ -35,8 +35,10 @@ from common import (
 )
 from branch_routing import route_task
 from control_plane.infra.queue_repo import enqueue_event
-from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state, save_watcher_state
 from control_plane.infra.task_board_repo import task_board_transaction
+
+CLOSED_TASK_STATUSES = frozenset({"done", "superseded"})
 
 
 def parse_args() -> argparse.Namespace:
@@ -238,7 +240,16 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
         if not old_task:
             continue
 
-        if config.get("events", {}).get("watch_assignee_changes", True) and task.get("owner") != old_task.get("owner") and task.get("owner"):
+        new_status = str(task.get("status") or "")
+        old_status = str(old_task.get("status") or "")
+        task_closed = new_status.strip().lower() in CLOSED_TASK_STATUSES
+
+        if (
+            not task_closed
+            and config.get("events", {}).get("watch_assignee_changes", True)
+            and task.get("owner") != old_task.get("owner")
+            and task.get("owner")
+        ):
             events.append(
                 {
                     "key": f"{task_id}:owner:{task.get('owner')}:{task.get('status')}",
@@ -249,7 +260,12 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
                 }
             )
 
-        if config.get("events", {}).get("watch_reviewer_changes", False) and task.get("reviewer") != old_task.get("reviewer") and task.get("reviewer"):
+        if (
+            not task_closed
+            and config.get("events", {}).get("watch_reviewer_changes", False)
+            and task.get("reviewer") != old_task.get("reviewer")
+            and task.get("reviewer")
+        ):
             events.append(
                 {
                     "key": f"{task_id}:reviewer:{task.get('reviewer')}:{task.get('status')}",
@@ -260,8 +276,6 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
                 }
             )
 
-        new_status = str(task.get("status") or "")
-        old_status = str(old_task.get("status") or "")
         if new_status == old_status:
             continue
 
@@ -571,6 +585,16 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
                 ),
                 None,
             )
+            if live_task is not None and str(live_task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped stale wake-up for {task_id}: task is closed ({live_task.get('status')}).",
+                    },
+                )
+                return False
             if live_task is not None and _write_scope_drifted(event.get("task"), live_task):
                 write_activity_log(
                     config,
@@ -662,7 +686,12 @@ def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> boo
         state.setdefault("watcher", {})["task_snapshots"] = snapshot["tasks"]
         state.pop("tasks", None)
         state["pending_handoff_keys"] = snapshot["pending_handoff_keys"]
-        save_runtime_state(config, state)
+        save_watcher_state(
+            config,
+            state,
+            max_seen_events=int(config.get("watcher", {}).get("max_seen_events", 2000)),
+            save_fn=save_runtime_state,
+        )
         return False
 
     events = compute_events(state, snapshot, config)
@@ -692,8 +721,14 @@ def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> boo
     state.setdefault("watcher", {})["task_snapshots"] = snapshot["tasks"]
     state.pop("tasks", None)
     state["pending_handoff_keys"] = snapshot["pending_handoff_keys"]
-    trim_seen_events(state, int(config.get("watcher", {}).get("max_seen_events", 2000)))
-    save_runtime_state(config, state)
+    max_seen_events = int(config.get("watcher", {}).get("max_seen_events", 2000))
+    trim_seen_events(state, max_seen_events)
+    save_watcher_state(
+        config,
+        state,
+        max_seen_events=max_seen_events,
+        save_fn=save_runtime_state,
+    )
     return changed
 
 
