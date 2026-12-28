@@ -1068,6 +1068,10 @@ def test_return_contradictions(desk, monkeypatch, source):
         assert signature["can_retry"] and desk.sign(current).status_code == 202
         return
     assert signature["state"] == "mismatch" and not signature["can_retry"]
+    package = desk.get(f"/report-versions/{version['id']}/signing-package")
+    assert "provider_receipt_conflict" in [stop["code"] for stop in package["blockers"]]
+    candidates = desk.get(f"/report-versions/{version['id']}/signing-candidates")
+    assert candidates["items"][0]["blocked_reason"] == "signature_pending"
     assert desk.sign(current).status_code == 409
     assert desk.post("/signing-batches", {"items": [item(current)], "exclusions": [],
                                          "credential_id": desk.credential, "signing_intent_confirmed": True}).status_code == 409
