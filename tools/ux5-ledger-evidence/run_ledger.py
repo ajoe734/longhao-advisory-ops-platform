@@ -1,11 +1,13 @@
 """Run from the directory containing independent product/ and tool/ checkouts."""
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from uuid import UUID
 import xml.etree.ElementTree as ET
 
 PRODUCT = "6cedab03d3c9bda14ef764d2d8a70116c26b909a"
@@ -79,6 +81,40 @@ def verify(out, expected, sha):
         subprocess.run(["node", HERE / "ledger.mjs", "verify", out, json.dumps(expected)], check=True)
 
 
+def bridge():
+    """Extend the pinned TestClient fixture's input stream, never the product router."""
+    from modules.finance.ports import PayeeAccount
+
+    spec = importlib.util.spec_from_file_location("ledger_bridge", "apps/admin/tests/ledger_bridge.py")
+    fixture = importlib.util.module_from_spec(spec)
+
+    def messages(source):
+        for line in source:
+            msg = json.loads(line)
+            if "change_account" in msg:
+                tenant, supplier = UUID(fixture.world.tenant_id), UUID(msg["change_account"])
+                accounts = fixture.world.modules["M14"].services["supplier_accounts"]
+                version = accounts.current(tenant, supplier).supplier_version + 1
+                accounts.put(PayeeAccount(tenant_id=tenant, supplier_id=supplier, supplier_version=version,
+                                          verified=True, masked_account=f"****{9000 + version}"))
+                result = {"supplier_version": accounts.current(tenant, supplier).supplier_version}
+            elif "reject_export" in msg:
+                desk = fixture.Desk(fixture.client, fixture.runtime)
+                batch = desk.get(f"{fixture.EXPORTS}/{msg['reject_export']}")
+                result = fixture.ok(desk.acknowledge(batch, "rejected", rejected=msg["journals"])[1], 202)
+            else:
+                yield line
+                continue
+            print(json.dumps(result), flush=True)
+
+    source = sys.stdin
+    try:
+        sys.stdin = messages(source)
+        spec.loader.exec_module(fixture)
+    finally:
+        sys.stdin = source
+
+
 def capture(out, expected):
     out.mkdir()
     for role in ("tool", "product"):
@@ -98,7 +134,7 @@ def capture(out, expected):
     with (out / "commands.log").open("w", encoding="utf8") as log:
         print(*cmd, file=log, flush=True)
         result = subprocess.run(cmd, cwd="product", stdout=log, stderr=subprocess.STDOUT,
-                                env=dict(os.environ, PYTHONPATH=os.pathsep.join(["apps/api/src", "."]),
+                                env=dict(os.environ, LEDGER_PYTHON=sys.executable, PYTHONPATH=os.pathsep.join(["apps/api/src", "."]),
                                          PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", LONGHAO_DECISION_SQLITE_PATH=":memory:"))
     if expected["lane"] == "pg" and (out / "junit.xml").exists():
         try:
@@ -113,6 +149,9 @@ def capture(out, expected):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["bridge"]:
+        bridge()
+        sys.exit(0)
     if sys.argv[1:2] == ["pair"]:
         _, tool, run, pg, pg_sha, edge, edge_sha = sys.argv[1:]
         verify(Path(pg), binding("pg", tool, run), pg_sha)
