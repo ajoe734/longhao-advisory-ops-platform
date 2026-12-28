@@ -14,7 +14,7 @@ from longhao_platform.synthetic_seed import (
 )
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Principal
-from modules.crm.synthetic_sources import OFFERS, synthetic_id
+from modules.crm.synthetic_sources import OFFERS, WINDOWS, synthetic_id
 from modules.customer_identity_application.ports import VerifiedIdentity
 
 
@@ -46,6 +46,43 @@ def case_path(row):
 def actor_for(s, row):
     owner = call(s, "sales-supervisor", "GET", case_path(row)).body["opportunity"]["owner_id"]
     return "sales" if owner == s.actor("sales") else "sales-2"
+
+
+def submit_sample(s, source, trial, actor="sales-supervisor"):
+    """The maker checks the trial's candidates by hand and sends the version to review."""
+    rows = [{"signal_id": row["signal_id"], "finding": "valid"} for row in trial.body["simulation"]["candidates"]]
+    return call(s, actor, "POST", f"/crm/sources/{source}/rules", {
+        "action": "submit", "number": trial.body["number"], "note": "合成逐筆人工核對", "sample": rows}, trial.etag)
+
+
+def confirm_need(s, seller, path, etag):
+    """The customer answered a call and said what they need."""
+    return call(s, seller, "POST", path, {
+        "action": "record_outcome", "outcome": "interested", "need_summary": "合成客戶希望每月說明研究",
+        "contacted_at": iso(datetime.now(timezone.utc)), "channel": "phone", "next_step": "送需求評估"}, etag)
+
+
+def reassess(s, member, *service_codes):
+    """The suitability reviewer assesses the member for these services on the member's own application.
+
+    M02 rechecks the member's rights on the new result. That records a new check and changes nothing the member has.
+    """
+    def rights():
+        rows = call(s, "contract-operator", "GET", f"/customers/{member['customer_id']}/entitlements").body["items"]
+        return [{key: value for key, value in row.items() if key not in {"version", "updated_at", "last_decision_id"}} for row in rows]
+
+    before = rights()
+    path = f"/applications/{member['application_id']}/suitability-assessments"
+    body = {"kyc_submission_id": member["kyc_submission_id"], "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1", "service_codes": list(service_codes), "decision": "suitable",
+            "answers": [{"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]},
+                        {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "5"}],
+            "conditions": [], "reason_code": "rule_pass", "next_review_due_at": iso(datetime.now(timezone.utc) + timedelta(days=180))}
+    # M03 keeps its own application version and names it when another one is sent.
+    stale = call(s, "suitability-reviewer", "POST", path, body, '"99"', expect=(412,))
+    result = call(s, "suitability-reviewer", "POST", path, body, f'"{stale.body["current_version"]}"', expect=(201,))
+    assert rights() == before
+    return result
 
 
 def test_source_scopes_consent_and_duplicate_fair_assignment(crm):
@@ -93,7 +130,15 @@ def test_source_scopes_consent_and_duplicate_fair_assignment(crm):
     assert s.client.get("/api/v1" + case_path(decisions[0]), headers={"Authorization": "Bearer other-synthetic-tenant"}).status_code == 404
     state = m10.repository.snapshot()
     assert not state.conversions
-    assert len([event for event in state.outbox.values() if event.event_type == "crm.opportunity_changed"]) == len(state.opportunities) == 9
+    # UC-11-A step 4: the second source joins the open case, so that case has a second version.
+    # Every version is announced exactly once.
+    joined, = [row for row in s02 if row["reason"] == "duplicate_open_opportunity"]
+    kept, = [row for row in decisions if row["customer_id"] == joined["customer_id"]]
+    assert joined["opportunity_id"] is None and joined["linked_opportunity_id"] == kept["opportunity_id"]
+    announced = Counter((event.aggregate_id, event.aggregate_version)
+                        for event in state.outbox.values() if event.event_type == "crm.opportunity_changed")
+    opened = {identifier for _tenant, identifier in state.opportunities}
+    assert len(opened) == 9 and announced == Counter([*((identifier, 1) for identifier in opened), (kept["opportunity_id"], 2)])
     assert len([event for event in state.outbox.values() if event.event_type == "crm.source_generation_recorded"]) == 4
     assert any(row.action == "m10.generate_crm_source" and row.result == "succeeded" for row in state.audit_events)
 
@@ -123,11 +168,12 @@ def test_public_api_restart_preserves_source_history_and_rejects_duplicate_repla
     rule_one = call(first, "sales-supervisor", "GET", source).body["rules"][0]
     draft = call(first, "sales-supervisor", "POST", source + "/rules", {
         "action": "draft", "number": 2,
-        "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": 1},
+        "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": 1, **WINDOWS},
         "effective_from": iso(frozen_now + timedelta(days=1)),
     }, f'"{rule_one["revision"]}"')
     simulated = call(first, "sales-supervisor", "POST", source + "/rules", {"action": "simulate", "number": 2}, draft.etag)
-    approved = call(first, "sales-supervisor-2", "POST", source + "/rules", {"action": "approve", "number": 2}, simulated.etag)
+    approved = call(first, "sales-supervisor-2", "POST", source + "/rules", {"action": "approve", "number": 2},
+                    submit_sample(first, "S01", simulated).etag)
     assert approved.body["status"] == "approved"
 
     recovered_at = frozen_now + timedelta(days=10)
@@ -172,7 +218,7 @@ def test_rule_simulation_independent_approval_and_historic_cohorts(crm):
     first_kpi = call(s, "sales-supervisor", "GET", source + "/cohorts").body["cohorts"][0]
     assert first_kpi["assigned"] == 6 and first_kpi["immature"] == 6
     assert first_kpi["denominator"] == 0 and first_kpi["success_rate"] is None
-    settings = {"maturity_days": 10, "minimum_signals": 2, "minimum_sample": 2}
+    settings = {"maturity_days": 10, "minimum_signals": 2, "minimum_sample": 2, **WINDOWS}
     draft = call(s, "sales-supervisor", "POST", rules,
                  {"action": "draft", "number": 2, "settings": settings, "effective_from": iso(now + timedelta(days=1))}, '"1"')
     no_sim = call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, draft.etag, expect=(409,))
@@ -183,7 +229,14 @@ def test_rule_simulation_independent_approval_and_historic_cohorts(crm):
     same_maker = call(s, "sales-supervisor", "POST", rules, {"action": "approve", "number": 2}, simulation.etag, expect=(403,))
     assert same_maker.body["code"] == "maker_checker_violation"
     call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, draft.etag, expect=(412,))
-    call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, simulation.etag)
+    unsampled = call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, simulation.etag, expect=(409,))
+    assert unsampled.body["code"] == "sample_review_required"
+    submitted = submit_sample(s, "S01", simulation)
+    assert submitted.body["status"] == "submitted" and submitted.body["simulation"] == simulation.body["simulation"]
+    same_maker = call(s, "sales-supervisor", "POST", rules, {"action": "approve", "number": 2}, submitted.etag, expect=(403,))
+    assert same_maker.body["code"] == "maker_checker_violation"
+    call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, simulation.etag, expect=(412,))
+    call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, submitted.etag)
     assert call(s, "sales-supervisor", "GET", source).body["active_rule"] == 1
 
     old = next(iter(m10.source_inputs.signal_records.values()))
@@ -231,9 +284,18 @@ def test_failed_upgrade_preserves_original_contract_and_entitlement(crm):
     assert detail.body["original_service_active"] is True
     assert detail.body["offer"]["amount"] == "24000.00"
     call(s, seller, "POST", path, {"action": "recommend", "amount": "1.00"}, detail.etag, expect=(422,))
-    recommended = call(s, seller, "POST", path, {"action": "recommend"}, detail.etag, key="ux4-recommend")
+    # UC-11-B step 4: the offer follows a need the customer confirmed.
+    unasked = call(s, seller, "POST", path, {"action": "recommend"}, detail.etag, expect=(409,))
+    assert unasked.body["code"] == "need_confirmation_required"
+    needed = confirm_need(s, seller, path, detail.etag)
+    # UC-11-B step 4 and S11.2: an assessment for the current service does not cover the new one.
+    unassessed = call(s, seller, "POST", path, {"action": "recommend"}, needed.etag, expect=(409,))
+    assert unassessed.body["code"] == "target_assessment_required"
+    reassess(s, original, "RESEARCH_ACCESS", "STANDARD_ADVISORY")
+    before = call(s, "contract-operator", "GET", entitlements).body["items"]
+    recommended = call(s, seller, "POST", path, {"action": "recommend"}, needed.etag, key="ux4-recommend")
     assert recommended.body["recommended_at"] and recommended.body["commission_recipient_id"] is None
-    assert call(s, seller, "POST", path, {"action": "recommend"}, detail.etag, key="ux4-recommend").etag == recommended.etag
+    assert call(s, seller, "POST", path, {"action": "recommend"}, needed.etag, key="ux4-recommend").etag == recommended.etag
     contacted = call(s, seller, "POST", path, {"action": "record_outcome", "outcome": "applying", "next_step": "查付款結果"}, recommended.etag)
     assert contacted.body["outcome"] == "applying" and contacted.body["next_step"] == "查付款結果"
     activity = call(s, seller, "POST", path.removesuffix("/source-case") + "/activities", {
@@ -320,7 +382,11 @@ def test_verified_conversion_uses_the_fixed_offer_and_existing_m10_m12_path(crm)
     path = case_path(decision)
     opportunity = path.removesuffix("/source-case")
     before = call(s, seller, "GET", path)
-    recommended = call(s, seller, "POST", path, {"action": "recommend"}, before.etag)
+    # The lead left contact details only. The need is recorded before anything is offered.
+    unasked = call(s, seller, "POST", path, {"action": "recommend"}, before.etag, expect=(409,))
+    assert unasked.body["code"] == "need_confirmation_required"
+    needed = confirm_need(s, seller, path, before.etag)
+    recommended = call(s, seller, "POST", path, {"action": "recommend"}, needed.etag)
     now = datetime.now(timezone.utc)
     activity = call(s, seller, "POST", opportunity + "/activities", {
         "activity_type": "meeting", "occurred_at": iso(now), "activity_evidence_asset_id": s.asset("CRM meeting").asset_id,
@@ -400,7 +466,10 @@ def test_revoked_consent_blocks_outreach_on_existing_assignment(crm):
     account = original["customer_id"]
     row = next(row for row in generate(s, "S03").body["decisions"] if row["customer_id"] == account)
     seller = actor_for(s, row)
-    current = call(s, seller, "GET", case_path(row))
+    reassess(s, original, "RESEARCH_ACCESS", "STANDARD_ADVISORY")
+    fresh = call(s, seller, "GET", case_path(row))
+    assert fresh.body["offer_blockers"] == ["need_confirmation_required"]
+    current = confirm_need(s, seller, case_path(row), fresh.etag)
     assert "recommend" in current.body["allowed_actions"]
     customer = call(s, "cms-operator", "GET", f"/customers/{account}")
     proof = s.asset("synthetic opt-out", customer_id=account)

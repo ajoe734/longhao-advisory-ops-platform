@@ -172,7 +172,8 @@ class MatchingService:
             if run_version is not None:
                 raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
             return self._pending(member)
-        return self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
+        view = self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
+        return self._sale_view(workspace, view, self._blocked_for_sale(subject[0], inputs)) if member else view
 
     def contract_impact(self, context: ActorContext, customer_id, *, previous_version, current_version):
         """Compare two committed evaluations and the contracts they reach. Never writes or ends a contract."""
@@ -413,12 +414,49 @@ class MatchingService:
                               "assessment_ref": run.decision.assessment_ref})
         return {"tenant_id": context.tenant_id, "items": items}
 
+    def _blocked_for_sale(self, tenant_id, inputs, saved=None):
+        # Sale restrictions are read on demand, outside the assessment digest.
+        check = getattr(self.sources, "blocked_for_sale", None)
+        if check is None:
+            return frozenset()  # No catalogue bound to this provider.
+        # Use the versions the customer saw on replay. M05 checks only its
+        # own models so other providers keep their original receipt rules.
+        if saved is not None:
+            versions = {
+                row["portfolio_ref"]: (row["listing_version"], row["description_version"])
+                for row in saved["candidates"]
+            }
+        else:
+            versions = {row.portfolio_ref: (row.listing_version, row.description_version)
+                        for row in inputs.listings or ()}
+        try:
+            return check(tenant_id, versions)
+        except _SOURCE_UNAVAILABLE_ERRORS:
+            raise PlatformError(
+                503, "matching_source_unavailable", "可售版本暫時無法讀取，請稍後重試。", retryable=True,
+            ) from None
+
+    @staticmethod
+    def _sale_view(workspace, view, blocked):
+        """Filter both current and replayed responses without rewriting a stored receipt."""
+        if not blocked:
+            return view
+        rows = [row for row in view["candidates"] if row["portfolio_ref"] not in blocked]
+        result = dict(view, candidates=rows)
+        if view["candidates"] and not rows:
+            result.update(state="no_match", reason="no_eligible_listing")
+        key = view["handoff_id"]
+        if key and not blocked.isdisjoint(workspace.handoffs[key].portfolio_refs):
+            result["handoff_id"] = None
+        return result
+
     def available_services(self, subject):
         """Sales sees what the member may choose and a neutral state. Never a reason or an answer."""
         self._check_display(subject[0])
         inputs = self._inputs(subject)
         workspace = self.repository.for_tenant(subject[0]).read(lambda state: state.matching_workspaces.get(subject))
         view = self._pending(True) if workspace is None else self._view(workspace, evaluate(inputs, self.clock()), member=True)
+        view = self._sale_view(workspace, view, self._blocked_for_sale(subject[0], inputs))
         handoff = workspace.handoffs[view["handoff_id"]] if view["handoff_id"] else None
         return {
             "customer_id": subject[1], "evaluated_at": view["evaluated_at"], "declined": view["declined"],
@@ -433,7 +471,7 @@ class MatchingService:
     def member_command(self, subject, actor_id, key, expected, action, refs, *, correlation_id):
         refs = tuple(sorted(refs))
 
-        def act(workspace, live, now):
+        def act(workspace, live, now, blocked):
             if not workspace.runs:
                 raise PlatformError(409, "matching_not_started", "尚無可處理的匹配結果。")
             if workspace.pending_handoff and self._read_subscribed(subject[0], workspace.pending_handoff):
@@ -461,7 +499,9 @@ class MatchingService:
                 handoff = workspace.handoffs[workspace.pending_handoff]
                 if handoff.portfolio_refs == refs:
                     return
-                raise PlatformError(409, "matching_handoff_pending", "請先結束已選擇的交接，再重新選擇。")
+                if blocked.isdisjoint(handoff.portfolio_refs):
+                    raise PlatformError(409, "matching_handoff_pending", "請先結束已選擇的交接，再重新選擇。")
+                self._close_handoff(subject[0], workspace)
             handoff = Handoff(str(uuid4()), workspace.runs[-1], refs)
             workspace.handoffs[handoff.id] = handoff
             workspace.pending_handoff = handoff.id
@@ -484,7 +524,8 @@ class MatchingService:
         if not inputs.exists or workspace is None or workspace.pending_handoff != handoff_id or workspace.declined:
             return None
         handoff = workspace.handoffs[handoff_id]
-        if handoff.run.decision != evaluate(inputs, self.clock()):
+        if (not self._blocked_for_sale(subject[0], inputs).isdisjoint(handoff.portfolio_refs)
+                or handoff.run.decision != evaluate(inputs, self.clock())):
             return None
         return handoff.to_subscription_input(customer_id)
 
@@ -589,19 +630,32 @@ class MatchingService:
             display = self._check_display(subject[0], required=not exit_action)
             inputs = self._inputs(subject)
             workspace = state.matching_workspaces.setdefault(subject, Workspace())
-            if receipt in workspace.receipts:
-                previous, response = workspace.receipts[receipt]
-                if previous != payload:
-                    raise PlatformError(409, "matching_idempotency_conflict", "此重試鍵已用於其他操作。")
+            saved = workspace.receipts.get(receipt)
+            if saved is not None and saved[0] != payload:
+                raise PlatformError(409, "matching_idempotency_conflict", "此重試鍵已用於其他操作。")
+            blocked = frozenset()
+            if mode == "member" and display:
+                blocked = self._blocked_for_sale(subject[0], inputs, saved[1] if saved is not None else None)
+            if mode == "member" and payload[0] == "select" and not blocked.isdisjoint(payload[1]):
+                raise PlatformError(409, "matching_selection_ineligible", "該模型目前無法新訂閱，請重新選擇。")
+            if saved is not None:
+                response = saved[1]
+                if mode == "member":
+                    response = self._sale_view(workspace, response, blocked)
                 return response if display else self._exit_view(response), True
             if workspace.version != expected:
                 raise PlatformError(412, "matching_version_conflict", "匹配版本已更新，請重新載入。")
             now = self.clock()
             live = evaluate(inputs, now)
-            act(workspace, live, now)
+            if mode == "member":
+                act(workspace, live, now, blocked)
+            else:
+                act(workspace, live, now)
             self._record(state, subject, workspace, mode, actor_id, payload[0], correlation_id, now)
             response = (self._clarification_view(subject, workspace, live) if mode == "judgement"
                         else self._view(workspace, live, member=mode == "member"))
+            if mode == "member":
+                response = self._sale_view(workspace, response, blocked)
             if not display:
                 response = self._exit_view(response)
             workspace.receipts[receipt] = (payload, response)

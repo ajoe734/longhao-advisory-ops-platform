@@ -2,34 +2,70 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Callable, Protocol
+import re
+from threading import local
+from typing import Any, Callable
 
-from modules.publication.domain import ActorContext, ConflictError, ForbiddenError, NotFoundError, OutboxEvent, new_id, utc_now
+from modules.publication.domain import (
+    ActorContext,
+    ConflictError,
+    DependencyUnavailableError,
+    ForbiddenError,
+    NotFoundError,
+    OutboxEvent,
+    new_id,
+    utc_now,
+)
+from modules.publication.ports import (
+    EventLookupResult,
+    EventPublisherPort,
+    LOOKUP_ACCEPTED,
+    LOOKUP_CONFIRMED_NOT_SENT,
+    LOOKUP_UNAVAILABLE,
+    LOOKUP_UNCONFIRMED,
+    LookupUnavailableError,
+    receipt_matches,
+)
 from modules.publication.repository import InMemoryRepository, StoreState
+from modules.publication.send_journal import SendJournalError
 from modules.publication.service import PublicationService, PublishOutcome
 
 
 _LEASE_LOST = "worker_lease_lost"
+_PUBLISHER_UNKNOWN = "publisher_unknown"
+_PRESERVED_UNCONFIRMED_ERRORS = frozenset({"publisher_not_accepted", "local_bus_timeout"})
+_PRE_CLAIM_TAKEOVER = "send_journal_preclaim_takeover"
+_PRE_CLAIM_RETRY_ERRORS = frozenset({"send_journal_locked", "send_journal_unavailable"})
+_TAKEOVER_RETRY_ERRORS = frozenset(f"{code}_on_takeover" for code in _PRE_CLAIM_RETRY_ERRORS)
 
 
 class RetryableTaskError(Exception):
+    """A transport timeout does not establish that the event was unsent."""
+
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def _transport_retry_code(exc: RetryableTaskError) -> str:
+    # Only the journal may assert a failed pre-claim. Adapter-specific
+    # transient errors leave the accepted status unknown.
+    return "local_bus_timeout" if exc.code == "local_bus_timeout" else _PUBLISHER_UNKNOWN
+
+
+def _lookup_failure_code(value: object) -> str:
+    # Unavailable is never a rejection or a journal transition. Keep safe
+    # broker diagnostics without assigning a different recovery action.
+    if (isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,57}", value)
+            and not value.startswith(("send_journal_", "publisher_", "local_bus_", "lookup_"))):
+        return value
+    return "lookup_unavailable"
 
 
 class UnknownExternalResult(Exception):
     def __init__(self, provider_ref: str) -> None:
         super().__init__(provider_ref)
         self.provider_ref = provider_ref
-
-
-class EventPublisherPort(Protocol):
-    is_fake: bool
-
-    def publish(self, envelope: dict[str, Any]) -> str: ...
-
-    def lookup(self, event_id: str) -> str: ...
 
 
 class LocalEventBus:
@@ -40,17 +76,31 @@ class LocalEventBus:
     def __init__(self) -> None:
         self.envelopes: dict[str, dict[str, Any]] = {}
         self.failure_mode: str | None = None
+        self.lookup_mode: str | None = None
 
     def publish(self, envelope: dict[str, Any]) -> str:
         if self.failure_mode == "timeout":
             raise RetryableTaskError("local_bus_timeout")
         if self.failure_mode == "unknown":
             raise UnknownExternalResult(envelope["event_id"])
-        self.envelopes.setdefault(envelope["event_id"], envelope)
+        if self.failure_mode == "rejected":
+            return "rejected"
+        if self.envelopes.setdefault(envelope["event_id"], envelope) != envelope:
+            raise UnknownExternalResult(envelope["event_id"])
         return "accepted"
 
     def lookup(self, event_id: str) -> str:
-        return "accepted" if event_id in self.envelopes else "not_found"
+        if self.lookup_mode == "unavailable":
+            raise LookupUnavailableError("local_bus_lookup_unavailable")
+        if self.lookup_mode == "timeout":
+            raise TimeoutError("local_bus_lookup_timeout")
+        if self.lookup_mode == "unconfirmed":
+            return LOOKUP_UNCONFIRMED
+        if event_id in self.envelopes:
+            return LOOKUP_ACCEPTED
+        if self.lookup_mode == "confirmed_not_sent":
+            return LOOKUP_CONFIRMED_NOT_SENT
+        return "not_found"
 
 
 @dataclass(frozen=True)
@@ -62,9 +112,23 @@ class WorkerResult:
     lease_lost: int = 0
 
 
-def _require_lease(item: Any, worker_id: str, kind: str) -> None:
+def _require_lease(
+    item: Any,
+    worker_id: str,
+    kind: str,
+    *,
+    expected_lease_until: datetime | None = None,
+) -> None:
     if item.lease_owner != worker_id or item.status != "leased":
         raise ConflictError(f"{kind} lease was lost", code=_LEASE_LOST)
+    if expected_lease_until is not None and item.lease_until != expected_lease_until:
+        raise ConflictError(f"{kind} lease was lost", code=_LEASE_LOST)
+
+
+def _journal_error_code(exc: SendJournalError, *, after_claim: bool) -> str:
+    if after_claim and exc.code in _PRE_CLAIM_RETRY_ERRORS:
+        return f"{exc.code}_after_claim"
+    return exc.code
 
 
 class OutboxPublisher:
@@ -82,13 +146,21 @@ class OutboxPublisher:
         self.publisher = publisher
         self.max_attempts = max_attempts
         self.clock = clock
+        self._lease_local = local()
 
     def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
+        self._lease_local.lease_until = None
         leased = self._lease(worker_id, limit)
+        expected_lease_until = getattr(self._lease_local, "lease_until", None)
         processed = retried = dead = lost = 0
         for tenant_id, event_id in leased:
             try:
-                result = self._deliver(tenant_id, event_id, worker_id)
+                result = self._deliver(
+                    tenant_id,
+                    event_id,
+                    worker_id,
+                    expected_lease_until=expected_lease_until,
+                )
             except ConflictError as exc:
                 if exc.code != _LEASE_LOST:
                     raise
@@ -99,27 +171,232 @@ class OutboxPublisher:
             dead += int(result == "dead_letter")
         return WorkerResult(processed, retried, dead, lost)
 
-    def _deliver(self, tenant_id: str, event_id: str, worker_id: str) -> str:
-        def held(state: StoreState) -> OutboxEvent:
-            event = state.outbox[(tenant_id, event_id)]
-            _require_lease(event, worker_id, "outbox")
-            return event
+    def _classify_lookup(self, event: OutboxEvent, raw: Any) -> tuple[str, str | None]:
+        envelopes = getattr(self.publisher, "envelopes", None)
+        has_envelopes = isinstance(envelopes, dict)
+        if isinstance(raw, EventLookupResult):
+            status = raw.status
+            reason = raw.reason
+            provided_envelope = raw.envelope
+        elif isinstance(raw, str):
+            status = raw
+            reason = None
+            provided_envelope = None
+        else:
+            return "unconfirmed", None
 
-        # Checked before sending, so an event another worker took over is not sent twice.
-        event = self.repository.read(held)
+        if status == LOOKUP_ACCEPTED:
+            if not receipt_matches(event.envelope(), provided_envelope, envelopes):
+                return "mismatch", "lookup_envelope_mismatch"
+            return "accepted", None
+        if status == LOOKUP_CONFIRMED_NOT_SENT:
+            if has_envelopes and event.event_id in envelopes:
+                return "mismatch", "lookup_broker_contradiction"
+            if provided_envelope is not None:
+                return "mismatch", "lookup_broker_contradiction"
+            return "confirmed_not_sent", None
+        if status == LOOKUP_UNAVAILABLE:
+            return "unavailable", _lookup_failure_code(reason)
+        return "unconfirmed", reason
+
+    def _deliver(
+        self,
+        tenant_id: str,
+        event_id: str,
+        worker_id: str,
+        *,
+        expected_lease_until: datetime | None = None,
+    ) -> str:
+        def prepare(state: StoreState) -> tuple[OutboxEvent, str | None, str | None, bool, bool]:
+            event = state.outbox[(tenant_id, event_id)]
+            _require_lease(event, worker_id, "outbox", expected_lease_until=expected_lease_until)
+            publication = state.publications.get((tenant_id, event.aggregate_id))
+            rec_version_id = publication.recommendation_version_id if publication is not None else None
+            previous_error = event.last_error_code
+            # A lock failure also increments attempt_count. Only the persisted
+            # phase tells us whether absence of m08_started is contradictory.
+            lookup_only = previous_error is not None and previous_error not in _PRE_CLAIM_RETRY_ERRORS
+            claimed = (
+                lookup_only
+                and previous_error not in _TAKEOVER_RETRY_ERRORS
+                and previous_error != _PRE_CLAIM_TAKEOVER
+            )
+            event.last_error_code = _PUBLISHER_UNKNOWN if claimed else _PRE_CLAIM_TAKEOVER
+            return event, rec_version_id, previous_error, lookup_only, claimed
+
+        prepared = self.repository.atomic(prepare)
+        event, recommendation_version_id, previous_error, lookup_only, require_existing_claim = prepared
+        if recommendation_version_id is None:
+            return self._dead_letter(
+                tenant_id, event_id, worker_id, "send_journal_db_contradiction",
+                expected_lease_until=expected_lease_until,
+            )
+        journal = getattr(self.repository, "send_journal", None)
+        if journal is None:
+            return self._dead_letter(
+                tenant_id, event_id, worker_id, "send_journal_not_configured",
+                expected_lease_until=expected_lease_until,
+            )
+
         try:
-            if self.publisher.publish(event.envelope()) != "accepted":
-                raise RetryableTaskError("publisher_not_accepted")
-        except UnknownExternalResult:
-            if self.publisher.lookup(event.event_id) != "accepted":
-                return self._fail(tenant_id, event_id, worker_id, "publisher_unknown")
+            claim = journal.claim(
+                event,
+                recommendation_version_id,
+                lookup_only=lookup_only,
+                require_existing_claim=require_existing_claim,
+            )
+        except SendJournalError as exc:
+            code = _journal_error_code(exc, after_claim=require_existing_claim)
+            if lookup_only and not require_existing_claim and code in _PRE_CLAIM_RETRY_ERRORS:
+                code = f"{code}_on_takeover"
+            if exc.retryable:
+                return self._fail(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+            return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+
+        def mark_claimed(state: StoreState) -> None:
+            current = state.outbox[(tenant_id, event_id)]
+            _require_lease(current, worker_id, "outbox", expected_lease_until=expected_lease_until)
+            current.last_error_code = _PUBLISHER_UNKNOWN
+
+        # Persist proof of claim before any broker call, including lookup.
+        self.repository.atomic(mark_claimed)
+        if claim.mode == "send":
+            try:
+                journal.verify_send_ticket(claim)
+            except SendJournalError as exc:
+                code = _journal_error_code(exc, after_claim=True)
+                if exc.retryable:
+                    return self._fail(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+                return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+
+            receipt: Any = None
+            try:
+                receipt = self.publisher.publish(event.envelope())
+            except RetryableTaskError as exc:
+                # Never release the claim on a transport retry error.
+                return self._fail(tenant_id, event_id, worker_id, _transport_retry_code(exc), expected_lease_until=expected_lease_until)
+            except Exception:
+                # Any unexpected Exception leaves the pending-check marker and
+                # journal claim intact; fall through to lookup without resending.
+                receipt = None
+
+            if isinstance(receipt, str) and receipt == "accepted":
+                try:
+                    journal.confirm_accepted(claim)
+                except SendJournalError as exc:
+                    code = _journal_error_code(exc, after_claim=True)
+                    if exc.retryable:
+                        return self._fail(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+                    return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+                self._complete(tenant_id, event_id, worker_id, expected_lease_until=expected_lease_until)
+                return "published"
+            if isinstance(receipt, str) and receipt == "rejected":
+                return self._fail(
+                    tenant_id, event_id, worker_id, "publisher_not_accepted",
+                    expected_lease_until=expected_lease_until,
+                )
+
+        # Lookup-first path for takeover, timeout, unknown, restore, or abnormal receipt.
+        lookup_fn = getattr(self.publisher, "lookup", None)
+        if not callable(lookup_fn):
+            return self._dead_letter(
+                tenant_id, event_id, worker_id, "lookup_unavailable",
+                expected_lease_until=expected_lease_until,
+            )
+        try:
+            raw_lookup = lookup_fn(event_id)
+        except (NotImplementedError, LookupUnavailableError, DependencyUnavailableError) as exc:
+            code = _lookup_failure_code(getattr(exc, "code", None))
+            return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+        except Exception:
+            classification, reason = "unconfirmed", None
+        else:
+            classification, reason = self._classify_lookup(event, raw_lookup)
+
+        if classification == "accepted":
+            try:
+                journal.confirm_accepted(claim)
+            except SendJournalError as exc:
+                code = _journal_error_code(exc, after_claim=True)
+                if exc.retryable:
+                    return self._fail(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+                return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+            self._complete(tenant_id, event_id, worker_id, expected_lease_until=expected_lease_until)
+            return "published"
+        if classification == "mismatch":
+            return self._dead_letter(
+                tenant_id, event_id, worker_id, reason or "lookup_envelope_mismatch",
+                expected_lease_until=expected_lease_until,
+            )
+        if classification == "unavailable":
+            return self._dead_letter(
+                tenant_id, event_id, worker_id, reason or "lookup_unavailable",
+                expected_lease_until=expected_lease_until,
+            )
+        if classification != "confirmed_not_sent":
+            error_code = (
+                previous_error
+                if lookup_only and previous_error in _PRESERVED_UNCONFIRMED_ERRORS
+                else _PUBLISHER_UNKNOWN
+            )
+            return self._fail(tenant_id, event_id, worker_id, error_code, expected_lease_until=expected_lease_until)
+
+        # Authoritative confirmed_not_sent is the ONLY path allowed to resend.
+        self.repository.read(
+            lambda state: _require_lease(
+                state.outbox[(tenant_id, event_id)], worker_id, "outbox",
+                expected_lease_until=expected_lease_until,
+            )
+        )
+        try:
+            resend_claim = journal.reclaim_for_confirmed_resend(claim, event, recommendation_version_id)
+        except SendJournalError as exc:
+            code = _journal_error_code(exc, after_claim=True)
+            if exc.retryable:
+                return self._fail(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+            return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+
+        self.repository.read(
+            lambda state: _require_lease(
+                state.outbox[(tenant_id, event_id)], worker_id, "outbox",
+                expected_lease_until=expected_lease_until,
+            )
+        )
+        try:
+            journal.verify_send_ticket(resend_claim)
+        except SendJournalError as exc:
+            code = _journal_error_code(exc, after_claim=True)
+            if exc.retryable:
+                return self._fail(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+            return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+
+        try:
+            resend_receipt = self.publisher.publish(event.envelope())
         except RetryableTaskError as exc:
-            return self._fail(tenant_id, event_id, worker_id, exc.code)
-        self._complete(tenant_id, event_id, worker_id)
-        return "published"
+            return self._fail(tenant_id, event_id, worker_id, _transport_retry_code(exc), expected_lease_until=expected_lease_until)
+        except Exception:
+            return self._fail(tenant_id, event_id, worker_id, _PUBLISHER_UNKNOWN, expected_lease_until=expected_lease_until)
+
+        if isinstance(resend_receipt, str) and resend_receipt == "accepted":
+            try:
+                journal.confirm_accepted(resend_claim)
+            except SendJournalError as exc:
+                code = _journal_error_code(exc, after_claim=True)
+                if exc.retryable:
+                    return self._fail(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+                return self._dead_letter(tenant_id, event_id, worker_id, code, expected_lease_until=expected_lease_until)
+            self._complete(tenant_id, event_id, worker_id, expected_lease_until=expected_lease_until)
+            return "published"
+        if isinstance(resend_receipt, str) and resend_receipt == "rejected":
+            return self._fail(
+                tenant_id, event_id, worker_id, "publisher_not_accepted",
+                expected_lease_until=expected_lease_until,
+            )
+        return self._fail(tenant_id, event_id, worker_id, _PUBLISHER_UNKNOWN, expected_lease_until=expected_lease_until)
 
     def _lease(self, worker_id: str, limit: int) -> list[tuple[str, str]]:
         now = self.clock()
+        lease_until = now + timedelta(seconds=30)
 
         def eligible(event) -> bool:
             if event.next_attempt_at is not None and event.next_attempt_at > now:
@@ -137,18 +414,37 @@ class OutboxPublisher:
             )[:limit]
             keys: list[tuple[str, str]] = []
             for key, event in candidates:
+                # A previous owner may have stalled before recording its intent.
+                # Persist takeover even if this worker also dies before prepare.
+                if event.last_error_code is None and (event.status == "retry" or event.attempt_count > 0):
+                    # Incomplete restore: without an explicit pre-claim phase we
+                    # cannot treat an attempted event as a fresh first send.
+                    event.last_error_code = _PUBLISHER_UNKNOWN
+                elif event.status == "leased" and (
+                    event.last_error_code is None or event.last_error_code in _PRE_CLAIM_RETRY_ERRORS
+                ):
+                    event.last_error_code = _PRE_CLAIM_TAKEOVER
                 event.status = "leased"
                 event.lease_owner = worker_id
-                event.lease_until = now + timedelta(seconds=30)
+                event.lease_until = lease_until
                 keys.append(key)
             return keys
 
-        return self.repository.atomic(lease)
+        leased = self.repository.atomic(lease)
+        self._lease_local.lease_until = lease_until if leased else None
+        return leased
 
-    def _complete(self, tenant_id: str, event_id: str, worker_id: str) -> None:
+    def _complete(
+        self,
+        tenant_id: str,
+        event_id: str,
+        worker_id: str,
+        *,
+        expected_lease_until: datetime | None = None,
+    ) -> None:
         def complete(state: StoreState) -> None:
             event = state.outbox[(tenant_id, event_id)]
-            _require_lease(event, worker_id, "outbox")
+            _require_lease(event, worker_id, "outbox", expected_lease_until=expected_lease_until)
             event.status = "published"
             event.lease_owner = None
             event.lease_until = None
@@ -156,12 +452,20 @@ class OutboxPublisher:
 
         self.repository.atomic(complete)
 
-    def _fail(self, tenant_id: str, event_id: str, worker_id: str, code: str) -> str:
+    def _fail(
+        self,
+        tenant_id: str,
+        event_id: str,
+        worker_id: str,
+        code: str,
+        *,
+        expected_lease_until: datetime | None = None,
+    ) -> str:
         now = self.clock()
 
         def fail(state: StoreState) -> str:
             event = state.outbox[(tenant_id, event_id)]
-            _require_lease(event, worker_id, "outbox")
+            _require_lease(event, worker_id, "outbox", expected_lease_until=expected_lease_until)
             event.attempt_count += 1
             event.last_error_code = code
             event.lease_owner = None
@@ -174,6 +478,28 @@ class OutboxPublisher:
             return event.status
 
         return self.repository.atomic(fail)
+
+    def _dead_letter(
+        self,
+        tenant_id: str,
+        event_id: str,
+        worker_id: str,
+        code: str,
+        *,
+        expected_lease_until: datetime | None = None,
+    ) -> str:
+        def dead(state: StoreState) -> str:
+            event = state.outbox[(tenant_id, event_id)]
+            _require_lease(event, worker_id, "outbox", expected_lease_until=expected_lease_until)
+            event.attempt_count += 1
+            event.last_error_code = code
+            event.lease_owner = None
+            event.lease_until = None
+            event.next_attempt_at = None
+            event.status = "dead_letter"
+            return event.status
+
+        return self.repository.atomic(dead)
 
 
 class PublicationWorker:

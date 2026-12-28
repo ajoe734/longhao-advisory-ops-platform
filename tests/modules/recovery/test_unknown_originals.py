@@ -24,7 +24,7 @@ def seed_unknown(world, kind):
                             str(uuid4()), None, "private-key", "internal", {}, now, now,
                             status="retry", attempt_count=1, last_error_code="publisher_unknown")
         binding.repository.atomic(lambda s: s.outbox.update({(tenant, uid): event}))
-        adapter = Mock(is_fake=True)
+        adapter = Mock(is_fake=True, envelopes={uid: event.envelope()})
         lookup, send = adapter.lookup, adapter.publish
         lookup.return_value = "accepted"
         def resolve(s):
@@ -88,6 +88,34 @@ def test_unknown_original(platform, kind, actor, other):
     assert restored["timeline"] == result.json()["timeline"]
     assert restored["resolution"]["allowed_actions"] == []
     assert get(client, kind, uid, other).status_code == 403
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value", [
+    (None, None),
+    ("tenant_id", str(uuid4())),
+    ("aggregate_id", str(uuid4())),
+    ("aggregate_version", 2),
+    ("event_type", "publication.withdrawn"),
+], ids=["missing", "tenant", "publication", "version", "event-type"])
+def test_publication_accepted_without_matching_original_stays_unknown(platform, field, value):
+    client, world = platform
+    actor = "compliance-reviewer"
+    uid, binding, adapter, lookup, send, _ = seed_unknown(world, "publication")
+    if field is None:
+        del adapter.envelopes
+    else:
+        adapter.envelopes[uid][field] = value
+    binding.services["publication_lookup"] = adapter
+
+    first = get(client, "publication", uid, actor)
+    assert first.status_code == 200
+    result = act(client, "publication", first, actor)
+    assert result.status_code == 200, result.text
+    assert result.json()["state"] == "unknown"
+    assert result.json()["last_lookup"]["state"] == "unknown"
+    assert result.json()["last_lookup"]["provider_ref"] is None
+    lookup.assert_called_once_with(uid)
     send.assert_not_called()
 
 
