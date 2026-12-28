@@ -1009,6 +1009,20 @@ def test_return_assignee_conflict_before_callback(desk):
     assert workspace(desk.client, path).json()["stage"] == "eligibility_blocked"
     assert desk.answer(version, request) == "quarantined"
     assert desk.count() == (1, 0, 0)
+    supervisor = workspace(desk.client, path, actor="research-supervisor").json()
+    moved = desk.client.post(f"{path}/assignment", headers={
+        **auth("research-supervisor"), "If-Match": f'"{supervisor["case_version"]}"', "Idempotency-Key": "pending-reassign",
+    }, json={"assignee_id": str(PERSONAS_BY_KEY["analyst-2"].id), "reason_code": "research_assignee_conflict"})
+    assert moved.status_code == 200, moved.text
+    assert desk.answer(version, request) == "quarantined" and desk.count() == (1, 0, 0)
+    taken = workspace(desk.client, path, actor="analyst-2")
+    assert taken.json()["takeover"]["required"]
+    confirmed = desk.client.post(f"{path}/takeover-confirmation", headers={
+        **auth("analyst-2"), "If-Match": taken.headers["etag"], "Idempotency-Key": "pending-confirm",
+    }, json={"report_version_id": version["id"], "note": "已重驗原簽署內容"})
+    assert confirmed.status_code == 201, confirmed.text
+    assert desk.answer(version, request) == "accepted"
+    assert desk.count() == (1, 1, 1)
 
 
 @pytest.mark.parametrize("late", [False, True])

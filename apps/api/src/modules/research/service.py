@@ -41,7 +41,7 @@ PUBLICATION_SCOPE = "ux4-research-publication-scope"
 TAKEOVER = "ux5-research-takeover"
 CLOSURE = "ux5-research-closure"
 # M07 commands that must respect what was decided on the research page.
-GATED = frozenset({"create_report_version", "record_report_review", "freeze_report_version", "request_analyst_signature"})
+GATED = frozenset({"create_report_version", "record_report_review", "freeze_report_version", "request_analyst_signature", "verify_analyst_signature"})
 UNSIGNED = REVIEWABLE | {"ready_to_sign"}
 
 
@@ -261,7 +261,7 @@ class ResearchWorkbench:
 
         # A callback retains its authenticated service identity. Only the stored
         # request can identify the grant to revalidate, never callback fields.
-        signature = operation in {"request_analyst_signature", "receive_analyst_signature", "revoke_signature"}
+        signature = operation in {"request_analyst_signature", "receive_analyst_signature", "verify_analyst_signature", "revoke_signature"}
         if operation == "recover_signature":
             # Only the original signer may use the signing grant. Reviewers
             # must possess their own current member research authorization.
@@ -313,7 +313,7 @@ class ResearchWorkbench:
             return
         if target and target.research_intake_only and operation == "freeze_report_version":
             return  # M07 refuses an unscoped draft itself.
-        stop = self.signing_stop(case, target, signing=operation == "request_analyst_signature")
+        stop = self.signing_stop(case, target, signing=operation in {"request_analyst_signature", "verify_analyst_signature"})
         if stop:
             raise ConflictError(stop[1], code=stop[0])
 
@@ -507,7 +507,7 @@ class ResearchWorkbench:
                           and row["actor_id"] == case.assignee_id and row["version_id"] == version.id
                           and row["bundle_manifest_sha256"] == version.bundle_manifest_sha256), None)
         return {
-            "required": not mine and confirmed is None and version.status in UNSIGNED,
+            "required": not mine and confirmed is None and version.status in (UNSIGNED | {"signature_pending"}),
             "previous_author_id": None if mine else version.created_by,
             "confirmed_at": confirmed["confirmed_at"] if confirmed else None,
         }
@@ -866,6 +866,13 @@ class ResearchWorkbench:
         return states
 
     def _case_actions(self, principal: Principal, scope: Scope, current, value: dict[str, Any], states: set[str]) -> list[str]:
+        if not scope.closed and current is not None and current.status == "signature_pending":
+            # No edits while a provider session exists. The new assignee may only attest to the pinned version.
+            if "research_supervisor" in principal.roles:
+                return ["reassign"]
+            if value["allowed_upload"] and value["takeover"]["required"] and value["selected_version_id"] == current.id:
+                return ["confirm_takeover"]
+            return []
         if scope.closed or current is not None and current.status not in UNSIGNED:
             return []
         actor = str(principal.actor_id)
@@ -877,7 +884,7 @@ class ResearchWorkbench:
             ("respond_issues", writer and any(row["state"] == "open" for row in value["open_issues"])),
             ("resolve_issues", bool(raised & side) and self._editable(scope)
              and (writer or not value["eligibility"]["own_denial"])),
-            ("confirm_takeover", writer and value["takeover"]["required"]),
+            ("confirm_takeover", writer and value["takeover"]["required"] and value["selected_version_id"] == current.id),
             ("continue_on_source", assigned and scope.case.stale and value["source_changes"]["ready"]),
             # Signed or possibly signed research is withdrawn or corrected from its publication instead.
             ("not_adopt", (assigned or "research_supervisor" in principal.roles) and states.isdisjoint({"signature_pending", "signed"})),

@@ -153,7 +153,7 @@ class ReportSignatureService:
         signer = None
         report_id = request.get("report_id")
         version_id = request.get("report_version_id")
-        if operation in {"receive_analyst_signature", "recover_signature"}:
+        if operation in {"receive_analyst_signature", "verify_analyst_signature", "recover_signature"}:
             session = state.signature_requests.get((tenant, request["signature_request_id"]))
             if (not session or not version_id or session.tenant_id != tenant or session.id != request["signature_request_id"]
                     or session.report_version_id != version_id):
@@ -940,6 +940,20 @@ class ReportSignatureService:
             stored_signed_hash = self.assets.sha256_of(context.tenant_id, signed_asset_id)
             if stored_signed_hash is not None and stored_signed_hash != signed_file_sha256:
                 return quarantine("signed_file_hash_mismatch")
+
+            # Re-read assignment after credential and asset I/O. A held success stays on this
+            # session so neither expiry nor a later negative lookup can authorize a second one.
+            try:
+                self._check_access(state, context, "verify_analyst_signature", body)
+            except ConflictError as stop:
+                request.version += 1
+                request.updated_at = now
+                observe(state, request, context.actor_id, "callback", verification_result, now)
+                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
+                                   request.version, correlation_id, "rejected", stop.code)
+                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
+                           "received_at": wire_time(now), "correlation_id": correlation_id}
+                return _Outcome(receipt, 202, "signature_request", request.id, request.version)
 
             receipt_id = new_id()
             signature = Signature(
