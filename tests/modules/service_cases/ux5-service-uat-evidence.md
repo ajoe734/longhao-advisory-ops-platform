@@ -61,11 +61,28 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 | 佇列列混入 `context` | 1 |
 | 原始紀錄的退款改屬另一案、改為已完成、原話不同、多出下一步 | 4 |
 
+## 寫入紀錄的核對（合併後驗收 A1，`bf467257` 修正）
+
+合併提交 `2aa55ba7` 的驗收（review `814d2e44`）發現，`service_flow()` 只檢查路徑含案件 ID、版本有值、時間在流程起訖之間，因此接受被竄改的寫入紀錄。這是驗收工具的缺陷，產品碼沒有修改。
+
+| 竄改 | 案例 | 舊工具 | 修正後的依據 |
+| --- | --- | --- | --- |
+| 結案請求換成重開的路徑 | `wrong_endpoint` | 接受 | `SERVICE_PATHS` 核對每個操作的完整路徑 |
+| 校正指向 `missing` 或另一筆履約 | `wrong_correction`、`other_fulfillment` | 接受 | 路徑中的履約 ID 必須是儲存庫的原紀錄 |
+| If-Match 由 2 改為 3 | `wrong_version` | 接受 | `SERVICE_WRITES` 列出每筆的預期版本 |
+| 重開早於前一筆結案 | `reverse_write` | 接受 | 時間不得早於前一筆 |
+| 寫入時間、流程起點沒有時區 | `naive_write`、`naive_start` | `TypeError` 中斷 | 一律要求時區，以 `ValueError` 拒收 |
+| 工時紀錄缺少、未指向原紀錄、ID 重複 | `missing_source`、`wrong_source`、`reused_source` | 沒有這項證據 | `ServiceFlow.evidence()` 匯出 `time_records`：兩筆紀錄的 ID 與所取代的 ID |
+
+`test_reject_flow_write` 另對 13 筆寫入逐筆竄改端點、多餘路徑、案件、版本、先後與時區，共 78 種，全部以 `ValueError` 拒收。
+
+舊工具（dev `870e7e3b` 的 `receipt.py`、`run.py`）配上新測試：上表 10 例與 13 個逐筆案例失敗，原有 34 項通過。逐筆案例的第 0、1 筆例外：舊工具會因重送比對而拒收，失敗的是理由不符。
+
 ## S14.1 至 S14.3 的 1440×900 流程
 
 `service.mjs::serviceFlow` 在 S14.2 探針之後執行，只跑 1440×900。寫入由畫面操作送出，落在另外三個合成 App（`run.py::ServiceFlow`），不影響 S14.2 的唯讀核對。唯一例外是 `case-conflict` 的另一分頁儲存，由頁面內的請求送出。
 
-收據規則 `receipt.py::service_flow` 逐張核對 26 張畫面的文字、不得出現的文字、停用的按鈕、入口、角色、版面溢出、表單欄位重疊與截圖雜湊；再核對 13 筆寫入，以及模組儲存庫的最終結果。
+收據規則 `receipt.py::service_flow` 逐張核對 26 張畫面的文字、不得出現的文字、停用的按鈕、入口、角色、版面溢出、表單欄位重疊與截圖雜湊；再核對 13 筆寫入的完整路徑、版本與先後，以及模組儲存庫的最終結果。
 
 | 範圍 | 畫面 |
 | --- | --- |

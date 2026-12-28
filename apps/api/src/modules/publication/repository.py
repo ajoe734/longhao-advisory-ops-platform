@@ -20,6 +20,7 @@ from .domain import (
     RevokedSignature,
     VerifiedReport,
 )
+from .send_journal import SendJournal
 
 
 @dataclass
@@ -53,7 +54,8 @@ class InMemoryRepository:
 
     is_fake = True
 
-    def __init__(self) -> None:
+    def __init__(self, *, send_journal: SendJournal | None = None) -> None:
+        self.send_journal = send_journal if send_journal is not None else SendJournal(synthetic=True)
         self._state = StoreState()
         self._lock = RLock()
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+from envelope import on_file
+
 
 def _uuid() -> str:
     return str(uuid4())
@@ -27,7 +29,7 @@ def _iso(value: datetime) -> str:
 def test_allowed_actions_are_server_decided_not_client_supplied(service, actors):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="ui-allowed-00000001",
     )
@@ -44,7 +46,7 @@ def test_allowed_actions_are_server_decided_not_client_supplied(service, actors)
 def test_terminal_opportunity_has_no_allowed_actions(service, actors, evidence):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="ui-terminal-00000001",
     )
@@ -79,7 +81,7 @@ def test_work_item_suppressed_state_disables_set_next_action_for_sales_push(serv
     customer_id = _uuid()
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": customer_id, "type": "upgrade", "service_code": "advisory-pro",
+            "customer_id": on_file(service, actors, customer_id), "type": "upgrade", "service_code": "advisory-pro",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="ui-suppress-opp-00000001",
     )
@@ -135,7 +137,7 @@ def test_marketing_role_only_sees_company_pool_worklist(consumer, service, actor
     consumer.consume(envelope)
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="ui-marketing-scope-00000001",
     )
@@ -172,7 +174,7 @@ def test_suppressed_upgrade_still_offers_set_next_action_for_reassessment(consum
     consumer.consume(suspended)
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": customer_id, "type": "upgrade", "service_code": "advisory-pro",
+            "customer_id": on_file(service, actors, customer_id), "type": "upgrade", "service_code": "advisory-pro",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="ui-suppressed-upgrade-00000001",
     )
@@ -195,7 +197,7 @@ def test_decide_conversion_hidden_from_a_supervisor_who_is_also_a_claimant(servi
     dual_role = ActorContext(tenant_id=actors.tenant_id, actor_id=dual_role_id, roles=frozenset({"sales", "sales_supervisor"}))
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": dual_role_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="ui-makerchecker-opp-00000001",
     )

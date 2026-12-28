@@ -54,6 +54,7 @@ exit "${TYPE_EXIT:-0}"
     # Use the hosted scheduling mode so tiny fixtures never wait behind full local runs.
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     return commit()
 
 
@@ -181,3 +182,98 @@ def test_failures_are_aggregated_and_other_groups_finish(repo, monkeypatch):
     assert "ux5_ledger exit=0 no result" in output
     assert "empty exit=5 tests=0" in output
     assert "failed: whitespace, docs, contracts, typecheck, empty, refund, ux5_ledger" in output
+
+
+@pytest.mark.parametrize("statement, name, exports", [
+    ("from ..ux5_ledger.test_entry import amount", "amount", ""),
+    ("from tests.modules import (\n    ux5_ledger as ledger,\n)", "ledger.test_entry.amount", ""),
+    ("from tests.modules import ledger", "ledger.test_entry.amount", "from . import ux5_ledger as ledger"),
+    ("from tests.modules import total", "total", "from .ux5_ledger.test_entry import amount as total"),
+])
+def test_changed_fixture_cannot_leave_a_broken_consumer_green(repo, statement, name, exports):
+    for folder in ["tests", "tests/modules", "tests/modules/refund", "tests/modules/ux5_ledger"]:
+        write(folder + "/__init__.py", "")
+    write("tests/modules/__init__.py", exports)
+    write("tests/modules/ux5_ledger/__init__.py", "from . import test_entry\n")
+    write(LEDGER, PASS + "amount = 1\n")
+    write(REFUND, f"{statement}\n\ndef test_using_fixture(): assert {name} == 1\n")
+    base = commit()
+    assert "refund exit=0 tests=1 passed=1" in run(repo)
+    write(LEDGER, PASS + "amount = 2\n")
+    commit()
+    output = run(base, expected=1)
+    assert "changed=1" in output
+    assert "refund exit=1 tests=1" in output
+    assert "assert 2 == 1" in output
+    assert "failed: refund" in output
+
+
+@pytest.mark.parametrize("source", [
+    "from tests.modules import unknown",
+    "from ux5_ledger import test_entry",
+    "pytest_plugins = ['tests.modules.ux5_ledger.fixtures']",
+    "from tests.modules import *",
+    "from .. import",
+    "from ....unknown import value",
+    "import importlib as lib\nlib.import_module(target)",
+    "from importlib import import_module as load\nload(target)",
+    "__import__(target)",
+    "fixture = 'tests/modules/ux5_ledger/data.json'",
+    "fixture = b'tests/modules/ux5_ledger/data.json'",
+])
+def test_uncertain_or_shared_helper_runs_every_group(repo, source):
+    write("tests/modules/support.py", source + "\n")
+    base = commit()
+    write(LEDGER, PASS + "# edit\n")
+    commit()
+    output = run(base)
+    assert "selected=finance_control,refund,ux5_ledger skipped_groups=0" in output
+    assert "refund exit=0 tests=1 passed=1" in output
+
+
+def test_transitive_external_helper_and_package_export(repo):
+    write("tests/__init__.py", "")
+    write("tests/modules/__init__.py", "")
+    write("tests/modules/ux5_ledger/__init__.py", "")
+    write("helpers/__init__.py", "from .shared import amount\n")
+    write("helpers/shared.py", "from tests.modules.ux5_ledger.test_entry import amount\n")
+    write(REFUND, "from helpers import amount\n\ndef test_amount(): assert amount == 1\n")
+    write(LEDGER, PASS + "amount = 1\n")
+    base = commit()
+    write(LEDGER, PASS + "amount = 2\n")
+    commit()
+    assert "refund exit=1 tests=1" in run(base, expected=1)
+
+
+@pytest.mark.parametrize("consumer", [
+    pytest.param("import runpy\namount = runpy.run_path('tests/modules/' + target)['amount']", id="run-path"),
+    pytest.param("from runpy import run_path as load\namount = load('tests/modules/' + target)['amount']", id="run-alias"),
+    pytest.param("import runpy\namount = runpy.run_module('ux5_ledger.test_fixture')['amount']", id="run-module"),
+    pytest.param("import pytest\namount = pytest.importorskip('ux5_ledger.test_fixture').amount", id="importorskip"),
+    pytest.param("pytest_plugins = ['ux5_ledger.test_fixture']", id="short-plugin"),
+    pytest.param("plugin = 'tests.modules.' + 'ux5_ledger.test_fixture'\npytest_plugins = [plugin]", id="computed-plugin"),
+    pytest.param("import sys\nsys.path.insert(0, folder)\nfrom test_fixture import amount", id="sys-path"),
+    pytest.param("from sys import path as p\np.insert(0, folder)\nfrom test_fixture import amount", id="path-alias"),
+])
+def test_dynamic_consumer_cannot_stay_green(repo, consumer):
+    # Leave test_fixture.py to runpy. Pytest assertion rewriting lacks get_code().
+    write("pytest.ini", "[pytest]\npythonpath = tests/modules\npython_files = test_entry.py\n")
+    for package in ("tests", "tests/modules", "tests/modules/refund", "tests/modules/ux5_ledger"):
+        write(package + "/__init__.py", "")
+    fixture = "tests/modules/ux5_ledger/test_fixture.py"
+    provider = "import pytest\n@pytest.fixture\ndef supplied(): return amount\n"
+    write(fixture, provider + "amount = 1\n")
+    argument = "supplied" if "pytest_plugins" in consumer else ""
+    write(REFUND, "from pathlib import Path\n"
+          "folder = str(Path(__file__).resolve().parents[1] / 'ux5_ledger')\n"
+          "target = 'ux5_ledger/test_fixture.py'\n"
+          f"{consumer}\n\ndef test_amount({argument}): assert {argument or 'amount'} == 1\n")
+    base = commit()
+    assert "refund exit=0 tests=1 passed=1" in run(repo)
+    write(fixture, provider + "amount = 2\n")
+    commit()
+    output = run(base, expected=1)
+    assert "changed=1" in output
+    assert "selected=finance_control,refund,ux5_ledger skipped_groups=0" in output
+    assert "refund exit=1 tests=1" in output and "assert 2 == 1" in output
+    assert "failed: refund" in output
