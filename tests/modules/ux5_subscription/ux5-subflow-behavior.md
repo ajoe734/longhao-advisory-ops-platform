@@ -3041,3 +3041,30 @@ run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k uc04_c_
 ```
 
 §11.51、11.65–66 未解項保留。故障升級仍只有提示，未接 OPS 通知。#692 尚未合併。無 Windows 繁中 1440×900、operational_acceptance_sha 或 ux_v5_acceptance_report。前版 run 52365767644 不計入本版，未鎖候選。
+
+### 11.68 UC-04-A 原簽署查回及 #692 退款接合
+
+#688 草稿原版 `5b0fa20066d8f593f1371cfa4e48d6a0d7f86c80`，原共同基底見 §11.67。#692 已合併，普通 merge origin/dev `640649903569935fa3451967f363dddb0c3f2010` 得 `42c5aee9ab34c931f32258d9ab462d69bd02a6eb`，無衝突。客簽修正與案例 `2855e9667185043955b76960eb2d0e9d4664766f`。以下沿用 §11.58 的環境與 run_cases。
+
+```bash
+run_cases tests/modules/crm/test_ux5_attribution_{crm_flows,refund_periods}.py -k 'g14 or c_e03 or refund_periods' # A
+node --test tests/modules/refund/ux5-refund-candidate.test.mjs # B
+run_cases tests/modules/refund/test_ux5_refund_candidate.py # C
+python3 tests/modules/contracts_entitlements/handoff/contract_relay_probe.py # D
+run_cases tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04 # E
+(cd apps/admin && node --test --test-name-pattern='known signature cannot' tests/subscription-change.test.mjs) # F
+(cd apps/admin && node_modules/.bin/tsc -b) # G
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs) # H
+run_cases tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k 'e01_signature_lookup or e01_unknown_signature' # I
+run_cases tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py -k c_e03 # J
+python3 scripts/validate_contracts.py # K
+```
+
+|觸發情境與入口|重現、結果與退出碼|限制與下一步|
+|---|---|---|
+|G14 終止後沖回、C-E03 先退款再終止|§11.65 G14 預覽 409。42c5aee9 A 6 過 21 未選（含五例期間復原），2855e966 J 1 過 21 未選，均退出 0。沿用 #692 的 earned_refund_window，未放寬原認列上限。|合成期間與款項，G2 的財務清單及無契約出款仍待 LEDGER。|
+|退款提案重建|42c5aee9 B 5 過、C 1 過，均退出 0。本機可讀固定基線 423b9079，臨時目錄驗證 patch、畫面與付款範圍。|未驗 hosted shallow 遠端下載或正式退款。|
+|F-E04 及逆序投遞|42c5aee9 D 來源 1 過，轉送退出 1。M10 套用 1–4，M11 只收到 4、2，M14 拒收 3、1，兩者零套用。E 明確終止 1 過、不續約 1 敗、19 未選，退出 1。|api/build_contracts.py 的 contract.renewal_instruction_recorded 登錄仍只有 M10、M14。待 MATCH 與事件 steward 接 M11 路由及組裝，LEDGER 接 M14 收件及持久化，重跑 §11.65 G/H。|
+|S04.1 簽署結果未知，重查進度變 pending 再查原件卻回 not_started|apps/admin/tests/subscription-change.test.mjs 的 F 加到 42c5aee9 後 1 敗退出 1，誤開建立客簽。修正 apps/admin/src/features/subscriptions/ProgressPanel.tsx 的 signatureHold 與 LoadedProgress，區分已有事件及僅請求失聯。F 1 過、G 通過，2855e966 H 147 過含 F、零略過，I 2 過 101 未選，均退出 0。|依 M02 service.py 的 _session_state、get_customer_signature、_settle_previous_signature 及 subscriptions/service.py 的 not_started 映射。同一畫面、身分與契約版本保持阻擋，確認逾期才重開。僅失聯且查無事件仍可恢復。DOM 替代 HTTP，後端合成 provider，部分 Python 測試有 TestClient 棄用警告。|
+|契約相容性|2855e966 K 退出 0，14 模組、359 操作、703 schema、83 事件、656 正向及 669 負向。|本輪未改 API、事件、migration 或權限。契約檢查未覆蓋 D、E 的實際收件。|
+|operational_acceptance_sha、ux_v5_acceptance_report|兩者均缺。原版 52367227754 為草稿自動快檢，不計新版。|保留 §11.51、11.65 未解項，包括容量與最早安排、轉派、主動通知及 OPS 升級、正式持久化和外部網站。待同版整合回歸、快檢、獨審、完整 CI、合併、Windows 繁中 1440×900 及原生驗收。|
