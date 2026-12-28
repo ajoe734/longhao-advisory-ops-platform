@@ -2639,6 +2639,65 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self._split_metadata()
         return quick, full, self._merged_pr(5, created)
 
+    def test_merged_dispatch_reconciliation(self):
+        cases = ("retry", "cancelled_quick", "before_pr", "no_quick", "failed_quick")
+        for case, unlink in itertools.product(cases, (False, True)):
+            with self.subTest(case=case, unlink=unlink):
+                fixture = FullCheckAfterApprovalTests()
+                fixture.setUp()
+                try:
+                    fixture._check_merged_dispatch(case, unlink)
+                finally:
+                    fixture.doCleanups()
+
+    def _check_merged_dispatch(self, case, unlink):
+        hub = self.hub
+        if case == "before_pr":
+            full = hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+            hub.now += timedelta(minutes=1)
+        created = hub.now.isoformat()
+        hub.now += timedelta(minutes=1)
+        if case == "cancelled_quick":
+            hub.quick_run("cancelled")
+            hub.now += timedelta(minutes=1)
+        quick = {"no_quick": "not_run", "failed_quick": "failure"}.get(case, "success")
+        if quick != "not_run":
+            hub.quick_run(quick)
+        if case not in ("before_pr", "retry"):
+            full = hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+        self.handoff()
+        self.approve()
+        if case == "retry":
+            self.sync()
+            hub.finish(hub.runs[-1], "cancelled", **{FULL[0]: "cancelled"})
+            self.sync()
+            self.sync(61)
+            full = hub.runs[-1]
+            hub.finish(full)
+        self.assertEqual(self.shown(self.sync()), ("integrating", "success", quick, "success"))
+        expected = (2 if case == "retry" else 0, 1)
+        self.assertEqual((hub.dispatches, hub.merges), expected)
+        hub.hidden_run = full["id"]
+        pr = self._merged_pr(5, created)
+        self._split_metadata()
+        if unlink:
+            for run in hub.runs:
+                run["pull_requests"] = []
+        if case == "no_quick":
+            hub.broken = "runs"
+            self.assertEqual(self.sync()["status"], "integrating")
+            hub.broken = None
+        results = [self.sync() for _ in range(5)]
+        accepted = results[0]
+        self.assertEqual(self.shown(accepted), ("acceptance", "success", quick, "success"))
+        self.assertEqual(results, [accepted] * 5)
+        self.assertEqual((accepted["merge_sha"], accepted["ci_run_url"], accepted["full_check_run_url"]),
+                         (pr["merge_commit_sha"], full["html_url"], full["html_url"]))
+        self.assertEqual((hub.dispatches, hub.merges), expected)
+        events = map(json.loads, (self.root / "ai-activity-log.jsonl").read_text().splitlines())
+        self.assertEqual([e["merge_sha"] for e in events
+                          if e["type"] == "candidate_reconciled" and e.get("merge_sha")], [pr["merge_commit_sha"]])
+
     def test_merged_split_ci_settles_once_without_dispatch_rollup(self):
         quick, full, pr = self._merged_split_ci()
         accepted = self.sync()
