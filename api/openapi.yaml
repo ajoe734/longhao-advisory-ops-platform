@@ -20455,7 +20455,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ResearchEmptyCommand'
+              $ref: '#/components/schemas/SignatureQuery'
   /signing-batches:
     post:
       operationId: request_signing_batch
@@ -47883,6 +47883,13 @@ components:
       - exclusions
       - items
       description: 本次確認的固定清單。各項各有一筆簽署，其中一項變動不影響其他項，簽後新增的決策不會加入。
+    SignatureQuery:
+      type: object
+      additionalProperties: false
+      properties:
+        signature_request_id: *id001
+      required:
+      - signature_request_id
     SignatureQueryResult:
       type: object
       additionalProperties: false

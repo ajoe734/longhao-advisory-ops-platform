@@ -484,10 +484,10 @@ def test_batch_and_original_query_survive_a_restart(pg):
     later.service._flag_unknown_signature_request(later.signer, session.id, str(uuid4()), "synthetic_lost_answer")
     assert later.repository.snapshot().signature_requests[TENANT, session.id].manual_review_flagged_at is not None
     later.provider.status = "verified"
-    asked = restarted.query_original(later.signer, first["id"], idempotency_key="query-0001")
+    asked = restarted.query_original(later.signer, first["id"], session.id, idempotency_key="query-0001")
     assert asked.data["result"] == "established"
     third = _Desk(pg.dsn, offset=120)
-    again = SigningDesk(third.service).query_original(third.signer, first["id"], idempotency_key="query-0001")
+    again = SigningDesk(third.service).query_original(third.signer, first["id"], session.id, idempotency_key="query-0001")
     assert again.idempotency_replayed and again.data == asked.data
     status = SigningDesk(third.service).signature_status(third.signer, first["id"])
     assert status["state"] == "established" and [row["kind"] for row in status["attempts"][0]["receipts"]] == ["query"]
@@ -495,8 +495,9 @@ def test_batch_and_original_query_survive_a_restart(pg):
     assert third.callback(wire, first).data["status"] == "accepted"
 
     # The second did not happen. Only then can it be sent again, and the first is untouched.
+    second_id = next(row.id for row in third.repository.snapshot().signature_requests.values() if row.report_version_id == second["id"])
     third.provider.status = "failed"
-    assert SigningDesk(third.service).query_original(third.signer, second["id"], idempotency_key="query-0002").data["result"] == "failed"
+    assert SigningDesk(third.service).query_original(third.signer, second["id"], second_id, idempotency_key="query-0002").data["result"] == "failed"
     final = SigningDesk(_Desk(pg.dsn, offset=180).service)
     assert [row["state"] for row in final.batch(third.signer, sent.data["id"])["items"]] == ["verified", "failed"]
     counts = _counts(pg)
@@ -542,10 +543,10 @@ def test_contradictory_query_and_quarantined_mismatch_survive_restart(pg):
     first, second = desk.frozen("contra-a"), desk.frozen("contra-b")
     req1 = desk.sign(first, "contra-sign-1").data
     desk.provider.status = "verified"
-    assert SigningDesk(desk.service).query_original(desk.signer, first["id"], idempotency_key="contra-q1").data["result"] == "established"
+    assert SigningDesk(desk.service).query_original(desk.signer, first["id"], req1["id"], idempotency_key="contra-q1").data["result"] == "established"
 
     restarted = _Desk(pg.dsn, offset=60, provider=_Provider(status="failed"))
-    conflict = SigningDesk(restarted.service).query_original(restarted.signer, first["id"], idempotency_key="contra-q2")
+    conflict = SigningDesk(restarted.service).query_original(restarted.signer, first["id"], req1["id"], idempotency_key="contra-q2")
     assert conflict.data["result"] == "unknown" and conflict.data["provider_state"] == "failed"
 
     third = _Desk(pg.dsn, offset=120, provider=_Provider(status="verified"))

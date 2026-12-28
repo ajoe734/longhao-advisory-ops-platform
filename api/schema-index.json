@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 654,
+  "schema_count": 655,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -614,6 +614,7 @@
     "ServiceSelection",
     "SettlementImport",
     "SettlementImportRequest",
+    "SignatureQuery",
     "SignatureQueryResult",
     "SignatureRevocation",
     "SignatureRevocationRequest",

@@ -137,7 +137,10 @@ class Desk:
         return matches(self.get(f"/report-versions/{version['id']}/signing-outcome", actor), "SigningOutcome")
 
     def ask(self, version, **options):
-        return self.post(f"/report-versions/{version['id']}/signature-query", {}, **options)
+        requests = self.world.modules["M07"].repository.snapshot().signature_requests.values()
+        ids = [row.id for row in requests if row.report_version_id == version["id"]]
+        return self.post(f"/report-versions/{version['id']}/signature-query",
+                         {"signature_request_id": ids[-1] if ids else str(uuid4())}, **options)
 
     def count(self):
         state, published = self.world.modules["M07"].repository.snapshot(), self.world.modules["M08"].repository.snapshot()

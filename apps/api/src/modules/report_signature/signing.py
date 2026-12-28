@@ -70,7 +70,7 @@ class SigningDesk:
     # ---- the original request -------------------------------------------
 
     def query_original(
-        self, context: ActorContext, report_version_id: str, *, idempotency_key: str, correlation_id: str | None = None,
+        self, context: ActorContext, report_version_id: str, signature_request_id: str, *, idempotency_key: str, correlation_id: str | None = None,
     ) -> ServiceResponse:
         """Ask the provider about the one request already sent. This never opens a second session."""
         service = self.service
@@ -79,7 +79,8 @@ class SigningDesk:
         if not _KEY_RE.fullmatch(idempotency_key):
             raise PreconditionRequiredError("Idempotency-Key must match the published contract", code="idempotency_key_required")
         correlation_id = service._correlation(correlation_id)
-        fingerprint = canonical_hash({"report_version_id": report_version_id})
+        signature_request_id = require_uuid(signature_request_id, "signature_request_id")
+        fingerprint = canonical_hash({"report_version_id": report_version_id, "signature_request_id": signature_request_id})
         receipt_key = (context.tenant_id, context.actor_id, QUERY, idempotency_key)
 
         def target(state: StoreState) -> SignatureRequest:
@@ -88,6 +89,8 @@ class SigningDesk:
                 raise NotFoundError("signature request was not found")
             service._check_access(state, context, "recover_signature", {
                 "signature_request_id": rows[-1].id, "report_version_id": report_version_id})
+            if rows[-1].id != signature_request_id:
+                raise ConflictError("the displayed request is no longer current", code="signature_already_settled")
             return rows[-1]
 
         def replay(state: StoreState) -> ServiceResponse | None:

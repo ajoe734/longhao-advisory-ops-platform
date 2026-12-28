@@ -2126,6 +2126,7 @@ add('SigningBatch',{'id':U,'signer_id':U,'confirmed_at':T,'exclusions':S['Signin
         'state':enum('not_sent','waiting','unknown','established','verified','failed','cancelled','not_found','expired','mismatch')}),1,20)},
     d='本次確認的固定清單。各項各有一筆簽署，其中一項變動不影響其他項，簽後新增的決策不會加入。')
 REQUEST_KEY = {'type':'string','pattern':'^[A-Za-z0-9._:-]{8,128}$'}
+add('SignatureQuery',{'signature_request_id':U})
 add('SignatureQueryResult',{'signature_request_id':U,'report_version_id':U,'result':enum('waiting','established','failed','cancelled','not_found','unknown'),
     'provider_state':string(maxlen=80),'queried_at':T,'queried_by':U})
 op('M07','get','/report-versions/{report_version_id}/signing-package','get_signing_package',None,'SigningPackage',
@@ -2134,7 +2135,7 @@ op('M07','get','/report-versions/{report_version_id}/signing-outcome','get_signi
    '分列簽署證據、正式報告可讀與建議交付，並指出阻塞原因與負責人',SIGNING_READ_ROLES,etag=False)
 op('M07','get','/report-versions/{report_version_id}/signing-candidates','list_signing_candidates',None,'SigningCandidateList',
    '列出同一研究已形成、可逐筆檢視的決策','analyst_signer',etag=False,skip_auto_page=True)
-op('M07','post','/report-versions/{report_version_id}/signature-query','query_original_signature','ResearchEmptyCommand','SignatureQueryResult',
+op('M07','post','/report-versions/{report_version_id}/signature-query','query_original_signature','SignatureQuery','SignatureQueryResult',
    '只查詢原簽署請求，不建立第二筆簽署','analyst_signer,compliance_reviewer',etag=False)
 op('M07','post','/signing-batches','request_signing_batch','SigningBatchCreate','SigningBatch','固定本次清單並逐項送簽，任一項變動則整批不送出',
    'analyst_signer',status=202,etag=False)

@@ -130,7 +130,9 @@ class M07Controller:
         if operation_id == "request_analyst_signature":
             return self.service.request_analyst_signature(context, path["report_version_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "query_original_signature":
-            return self.desk.query_original(context, path["report_version_id"], idempotency_key=key, correlation_id=correlation_id)
+            self.service._body(body, {"signature_request_id"}, {"signature_request_id"})
+            return self.desk.query_original(context, path["report_version_id"], body["signature_request_id"],
+                                            idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "list_signing_candidates":
             return ServiceResponse({"items": self.desk.candidates(context, path["report_version_id"])})
         if operation_id == "request_signing_batch":

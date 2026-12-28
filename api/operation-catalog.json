@@ -5654,7 +5654,7 @@
     "method": "post",
     "path": "/report-versions/{report_version_id}/signature-query",
     "operation_id": "query_original_signature",
-    "request": "ResearchEmptyCommand",
+    "request": "SignatureQuery",
     "response": "SignatureQueryResult",
     "summary": "只查詢原簽署請求，不建立第二筆簽署",
     "roles": [
