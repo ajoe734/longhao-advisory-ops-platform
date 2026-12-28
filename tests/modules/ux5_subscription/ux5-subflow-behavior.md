@@ -2673,3 +2673,83 @@ git diff --check 225e276f 671d2627
 §11.51 的 operational_acceptance_sha 和 ux_v5_acceptance_report 均缺。尚未驗跨模組並發撤回、正式持久化與 PG16 重啟、Windows 及 1440×900 繁中訂閱畫面。§11.52 的 M11 兩項仍須協調 owner 與事件 steward，未修改該模組。G14 的原 500 沖回、DEV-16 與 LEDGER 事件接合、主動通知仍待驗或未接合。
 
 原版 [run 52211992213](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52211992213) 已結束，4 過 2 敗。job 161457813620 在 analytics G6/G9 的 source-case 收到 422，M10 訂閱清單不符，M11 缺序兩例失敗，qa/test_ux_v5_opportunity.py 自動續約一例及不續約四例失敗。job 161457814103 的 PG16 M11 重啟案例同樣預期 retry 卻收到 applied，45 過 1 敗。其餘工作為 UX5 UAT、退款兩個瀏覽器及診斷一個瀏覽器，均不替代訂閱畫面驗收。此 run 不涵蓋 671d2627。原版以 gh run view 52211992213 --json jobs,headSha,status,conclusion 及 gh api repos/ajoe734/longhao-advisory-ops-platform/actions/jobs/{job_id}/logs 核讀。
+
+### 11.54 #688 同步 #684、#687 後的來源事件重放
+
+舊版 `b5a9435c0292e41e038d9463be4de721de243624` 的 [run 52218780607](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52218780607) 已結束，四項成功、兩項失敗。job 161479535717、161479535852 重現 §11.53 末段各敗例。草稿無在跑候選，普通合併 dev `2a3368bcf5ddd06321de397378f39c1f663351a5` 得 `d86a0548a3b0c9dec2a39cb7b8397c351d156947`（下稱合併樹）。測試版 `cc440139061fd1edd035f1943b3c7951083a0d0f` 僅加 M02 重放回歸。未改產品、API、事件、migration、其他卡或共享入口。
+
+|觸發／驗收|依據與位置|重現與本輪結果|版本、命令與退出碼|未解|
+|---|---|---|---|---|
+|G6/G9 source-case|analytics/test_ux5_remaining_product_gaps.py|舊版 422 → 1 過|合併樹 A，0|限原案例|
+|M10 事件清單及收件|crm/test_crm_contract_worker_http.py:256，M10EventConsumer、M14EventConsumer 的 _validate_envelope|仍預期 22、實際 23。下方探測中兩端都拒收 1、3，均為 unsupported_event_type|合併樹 B，1。測試版探測|須接合兩端實際 dispatch 及 inbox，僅改數量不足|
+|M11 缺序與未生效終止|ownership_pool/test_consumer.py:127、M11EventConsumer.consume、_apply|缺序仍 applied，未知契約拒絕通過。重跑 §11.52 原探測，兩服務終止主例過，M11 收序號 1 失敗 NotFoundError，零重試|合併樹 C，1 過 1 敗退出 1。§11.52 探測退出 1|保留未知契約拒絕及生效前合法終止的區別，PG16 未重跑|
+|自動續約、登記不續約|qa/test_ux_v5_opportunity.py:366、1010|仍 5 敗 4 過。首例先取快照再直接寫 auto_renew，服務欄不相等。四例 automatic=True 得 contract_dates_conflict，預期 non_renewal_registered|合併樹 D，1|跨卡正式命令與日期判斷待接合|
+|終止後再送原事件|test_renewal_instructions.py::test_contract_source_replay_after_publish_timeout、OutboxPublisher.run_once|合併樹原檔 26 過，新例 1 過，授權、生效、撤回、終止依序 1 至 4，逐筆符合 v1 schema 及原始 envelope，重跑無新發送|測試版 E，0|外部 bus 為 LocalEventBus，授權前置採本檔合成來源。未證明接收端成功|
+|M11 反序與重送|下方正式來源探測，沿用 §11.52|順序 2、4 applied，再送均 duplicate。先送 4 得 NotFoundError，補 2 後終止時間空，人工再送 4 才登記，之後均 duplicate|測試版探測退出 1，預期首次反序 retry|M11 未訂閱 1、3。無歸屬政策的記憶庫僅驗契約期間，未驗歸屬及自動恢復|
+|operational_acceptance_sha、ux_v5_acceptance_report|§11.51 差異表與 §11.52–53|兩者仍缺|無合併驗收 SHA|DEV-FIX-2B0E7D8C6C906E9E 尚 blocked。待正式移交、跨卡接合、PG16、Windows 1440×900 繁中訂閱畫面、新候選獨審與合併驗收。VM 未啟動服務|
+
+分開執行各模組。首次混收因同名 conftest 的 SALES_A 匯入失敗退出 4，不計業務結果。E 的 M02 85 過、訂閱 SQLite 重啟 2 過、Node DOM 144 過，契約檢查 322 操作、635 schema、77 事件、587 正向、602 負向，均退出 0。TestClient 有 httpx 棄用警告。
+
+```bash
+export PYTHONPATH=apps/api/src:.
+# A–D
+python3 -m pytest -q --tb=short tests/modules/analytics/test_ux5_remaining_product_gaps.py -k g6_g9_historical_crm
+python3 -m pytest -q --tb=short tests/modules/crm/test_crm_contract_worker_http.py -k consumer_applies_every
+python3 -m pytest -q --tb=short tests/modules/ownership_pool/test_consumer.py -k "sequence_gap or terminated_event_for_unknown_contract"
+python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py -k 'test_f_n01 or test_l1_stop'
+# E
+python3 -m pytest -q --tb=short tests/modules/contracts_entitlements/test_renewal_instructions.py
+python3 -m pytest -q tests/modules/contracts_entitlements --tb=short
+python3 -m pytest -q tests/modules/subscriptions --tb=short
+(cd apps/admin && node --test tests/subscription-{change,states}.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+python3 scripts/validate_contracts.py
+```
+
+跨模組探測直接用 M02 outbox，僅在本機合成環境呼叫消費者。M10、M14 輸出為診斷，最後斷言檢查 M11 首次反序結果。
+
+```bash
+LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONPATH=apps/api/src:. python3 - <<'PY'
+import pytest
+from modules.ownership_pool.repository import InMemoryRepository
+from modules.ownership_pool.ports import FakeRestrictionPort
+from workers.tasks.ownership_pool.consumer import M11EventConsumer
+class Check:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_call(self, item):
+        yield
+        m = item.funcargs["m02"]
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.contracts import PlatformConfig
+        from longhao_platform.synthetic_world import existing_world
+        runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+        world = existing_world(runtime)
+        for row in m["repository"].snapshot().outbox.values():
+            if row.event_type != "contract.renewal_instruction_recorded":
+                continue
+            for target in ("M10", "M14"):
+                consumer = world.modules[target].consumer
+                try:
+                    print(target, row.sequence_no, consumer.consume(row.envelope()))
+                except Exception as exc:
+                    print(target, row.sequence_no, type(exc).__name__, getattr(exc, "code", None))
+        events = [e.envelope() for e in m["repository"].snapshot().outbox.values()
+                  if e.event_type in ("contract.effective", "contract.terminated")]
+        assert [e["sequence_no"] for e in events] == [2, 4]
+        for indices in ((0,1,0,1), (1,0,1,0,1)):
+            repo = InMemoryRepository()
+            worker = M11EventConsumer(repo, FakeRestrictionPort(), clock=m["clock"])
+            for i in indices:
+                try:
+                    result = worker.consume(events[i]).status
+                except Exception as exc:
+                    result = type(exc).__name__
+                print(events[i]["sequence_no"], result, [w.terminated_at for w in repo.snapshot().contracts.values()])
+                if indices[0] == 1 and not hasattr(self, "first"):
+                    self.first = result
+check = Check()
+code = pytest.main(["-qs","tests/modules/contracts_entitlements/test_renewal_instructions.py","-k","contract_source_replay"], plugins=[check])
+if code:
+    raise SystemExit(code)
+assert check.first == "retry", check.first
+PY
+```
