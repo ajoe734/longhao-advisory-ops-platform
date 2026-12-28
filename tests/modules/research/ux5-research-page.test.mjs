@@ -309,3 +309,16 @@ for (const resolve of [true, false]) test("analyst adjudicates a reply on an exi
   assert.deepEqual(post.body, resolve ? { issue_ids: ["來源"], note: "核對說明" }
     : { issues: [{ issue_id: "來源", description: "核對說明", category: "source", responsible_role: "research_ops" }] });
 });
+
+test("UC-06-D historical version cannot confirm takeover for current report", async t => {
+  const server = await mount(t, workspace({
+    report: { id: "report", current_version_id: "v2" }, versions: [version(2), version(1)],
+    stage: "takeover_required", allowed_actions: ["confirm_takeover"], takeover: { required: true },
+  }));
+  assert.ok(!button("確認目前版本") && !document.querySelector('[name="takeover_note"]'));
+  server.value = { ...server.value, selected_version_id: "v2" };
+  await type(document.querySelector("select"), "v2");
+  await type(document.querySelector('[name="takeover_note"]'), "核對現行版本");
+  await click(button("確認目前版本"));
+  assert.deepEqual(server.posts.map(p => p.body), [{ report_version_id: "v2", note: "核對現行版本" }]);
+});

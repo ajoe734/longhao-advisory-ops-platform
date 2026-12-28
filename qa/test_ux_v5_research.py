@@ -993,3 +993,87 @@ def test_analyst_adjudicates_existing_report(desk):
     resolved = step(desk.client, path, "issue-resolutions", body)
     assert resolved.status_code == 201 and resolved.json()["stage"] == "ready_to_sign"
     assert desk.sign(version).status_code == 202
+
+
+def test_return_assignee_conflict_before_callback(desk):
+    from tests.modules.research.test_ux5_review_subflow_behavior import propose_people_conflict
+
+    path, version = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(version).json()
+    instrument = version["decision_scope"]["instrument"]
+    propose_people_conflict(desk.client, desk.world, persona="analyst",
+                            instrument=f"{instrument['market']}:{instrument['instrument_code']}")
+    assert workspace(desk.client, path).json()["stage"] == "eligibility_blocked"
+    assert desk.answer(version, request) == "quarantined"
+    assert desk.count() == (1, 0, 0)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_return_session_window(desk, monkeypatch, late):
+    _, version = desk.ready(decision_handoff(desk.client))
+    first = desk.sign(version).json()
+    before = iso(utc_now())
+    desk.provider.settle(first["provider_session_ref"], "cancelled")
+    assert desk.ask(version).json()["result"] == "cancelled"
+    second = desk.sign(desk.get(f"/report-versions/{version['id']}")).json()
+    within = iso(utc_now())
+    if late:
+        monkeypatch.setattr(desk.world.service("M07", "service"), "_clock", lambda: utc_now() + timedelta(minutes=30))
+    assert desk.answer(version, second, signed_at=within if late else before) == ("accepted" if late else "quarantined")
+    assert desk.count() == (2, int(late), int(late))
+
+
+@pytest.mark.parametrize("source", ["worker", "cancelled", "repeat_failure"])
+def test_return_contradictions(desk, monkeypatch, source):
+    from workers.tasks.report_signature import tasks
+
+    _, version = desk.ready(decision_handoff(desk.client))
+    first = desk.sign(version).json()
+    ref = first["provider_session_ref"]
+    signed_at = iso(utc_now())
+    if source == "worker":
+        repo = desk.world.modules["M07"].repository
+        request, = repo.snapshot().signature_requests.values()
+        monkeypatch.setattr(tasks, "utc_now", lambda: request.expires_at + timedelta(seconds=1))
+        monkeypatch.setattr(desk.world.service("M07", "service"), "_clock", tasks.utc_now)
+        desk.provider.settle(ref, "verified")
+        assert tasks.SignatureExpiryReconciler(repo, desk.provider).run_once("expiry").manual_review == 1
+        desk.provider.settle(ref, "failed")
+        assert desk.ask(version).json()["result"] == "unknown"
+    else:
+        desk.provider.settle(ref, "cancelled")
+        assert desk.ask(version).json()["result"] == "cancelled"
+        assert desk.answer(version, first, "failed" if source == "repeat_failure" else "verified",
+                           signed_at=signed_at) == "quarantined"
+    signature = desk.outcome(version)["signature"]
+    current = desk.get(f"/report-versions/{version['id']}")
+    if source == "repeat_failure":
+        assert signature["can_retry"] and desk.sign(current).status_code == 202
+        return
+    assert signature["state"] == "mismatch" and not signature["can_retry"]
+    assert desk.sign(current).status_code == 409
+    assert desk.post("/signing-batches", {"items": [item(current)], "exclusions": [],
+                                         "credential_id": desk.credential, "signing_intent_confirmed": True}).status_code == 409
+    assert desk.count() == (1, 0, 0)
+
+
+def test_return_stale_query(desk):
+    _, version = desk.ready(decision_handoff(desk.client))
+    first = desk.sign(version).json()
+    desk.provider.settle(first["provider_session_ref"], "cancelled")
+    assert desk.ask(version, key="first-query").json()["result"] == "cancelled"
+    second = desk.sign(desk.get(f"/report-versions/{version['id']}")).json()
+    desk.provider.settle(second["provider_session_ref"], "failed")
+    path = f"/report-versions/{version['id']}/signature-query"
+    stale = desk.post(path, {"signature_request_id": first["id"]})
+    assert stale.status_code == 409, stale.text
+    assert desk.post(path, {"signature_request_id": second["id"]}, key="first-query").status_code == 409
+    assert desk.outcome(version)["signature"]["state"] == "waiting"
+    assert desk.ask(version).json()["result"] == "failed"
+
+
+def test_return_expired_reservation(desk, monkeypatch):
+    _, version = desk.ready(decision_handoff(desk.client), valid_until=iso(utc_now() + timedelta(minutes=5)))
+    monkeypatch.setattr(desk.world.service("M07", "service"), "_clock", lambda: utc_now() + timedelta(minutes=6))
+    assert desk.sign(version).status_code == 409
+    assert not desk.provider._sessions and desk.count() == (0, 0, 0)

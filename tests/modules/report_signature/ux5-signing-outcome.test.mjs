@@ -655,6 +655,7 @@ test("S07.2 unknown keeps the three facts apart and only asks about the original
   assert.match(page(), /供應商已確認簽署，待核驗證據/);
   assert.equal(server.posts.length, 2);
   assert.equal(server.posts[0].key, server.posts[1].key, "the unanswered query keeps its key");
+  assert.deepEqual(server.posts.map(p => p.body), Array(2).fill({ signature_request_id: id(30) }));
 });
 
 test("S07.2 a confirmed failure returns to S07.1 and keeps the earlier record", async t => {
