@@ -848,6 +848,15 @@ class Subscriptions:
             return {**sync, "state": "unknown", "receipt": None}
         return sync
 
+    def _persist_activation(self, repository, scope, version):
+        try:
+            return repository.save(scope, self.activations[scope], version)
+        except Exception:
+            # Never report a local receipt after losing a competing commit.
+            self.activations.pop(scope, None)
+            self.sync.pop(scope[:2], None)
+            raise
+
     def sync_active(self, *, repository=None) -> None:
         """Use the worker repository only for automatic activation, never alongside SQLite."""
         if repository is not None and self._checkpoint:
@@ -865,7 +874,7 @@ class Subscriptions:
                     if stored and stored["command"][1] != self._portfolio_refs(record):
                         raise PlatformError(409, "activation_event_changed", "開通內容已變更，請核對原紀錄。")
                     if stored:
-                        self.activations[scope] = stored
+                        self.activations[scope] = deepcopy(stored)
                     else:
                         self.activations.pop(scope, None)
                 previous = self._period_sync(record, active)
@@ -904,7 +913,8 @@ class Subscriptions:
                         if repository is None:
                             self._reserve_send()
                         else:
-                            version = repository.save(scope, previous, version)
+                            version = self._persist_activation(repository, scope, version)
+                            stored = deepcopy(previous)
                         try:
                             receipt = self.legendflow.submit(*scope, portfolios)
                         except Exception:
@@ -917,7 +927,8 @@ class Subscriptions:
                     previous.setdefault("escalation_required_at", now)
                     previous["next_check_at"] = now + RECHECK_INTERVAL
                 if repository is not None:
-                    repository.save(scope, self.activations[scope], version)
+                    if self.activations[scope] != stored:
+                        self._persist_activation(repository, scope, version)
                     if confirmed:
                         self._notify_confirmation(record)
 

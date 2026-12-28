@@ -1776,8 +1776,8 @@ def _resend(db, tenant, actor_id, app_id, *, key: str, evidence: str, at: dateti
     _replan(db, tenant, app_id, at)
 
 
-def _repository(pg_env):
-    return PostgresActivationRepository(lambda: psycopg.connect(pg_env["worker_dsn"]))
+def _repository(pg_env, owner="a"):
+    return PostgresActivationRepository(lambda: psycopg.connect(pg_env["worker_dsn"]), str(pg_env[owner]["tenant_id"]))
 
 
 def _store(db, tenant, app_id, sync: dict) -> None:
@@ -2494,7 +2494,12 @@ def test_worker_repository_reserves_before_send_and_recovers_across_instances(pg
     assert len(sends) == 1
     version, unanswered = _repository(pg_env).load(scope)
     assert unanswered == _in_memory(first)
-    assert _repository(pg_env).load((str(pg_env["b"]["tenant_id"]), *scope[1:])) == (0, {})
+    foreign = str(pg_env["b"]["tenant_id"]), *scope[1:]
+    assert _repository(pg_env, "b").load(foreign) == (0, {})
+    with pytest.raises(PlatformError, match="subscription_access_denied"):
+        _repository(pg_env).load(foreign)
+    with pytest.raises(PlatformError, match="subscription_access_denied"):
+        _repository(pg_env).save(foreign, unanswered, version)
     second.legendflow.acknowledge(*sends[0])
     second.sync_active(repository=_repository(pg_env))
     assert not second.legendflow.submissions

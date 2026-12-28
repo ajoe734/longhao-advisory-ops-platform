@@ -11,11 +11,14 @@ from modules.contracts_entitlements.domain import canonical_hash
 class PostgresActivationRepository:
     """connect() returns a fresh psycopg connection using the worker login."""
 
-    def __init__(self, connect):
+    def __init__(self, connect, tenant_id: str):
+        self.tenant_id = tenant_id
         self.connect = connect
 
     @contextmanager
     def _transaction(self, tenant):
+        if tenant != self.tenant_id:
+            raise PlatformError(403, "subscription_access_denied", "不可跨租戶查詢或更新開通紀錄。")
         with self.connect() as db, db.transaction():
             db.execute("SET LOCAL search_path = pg_catalog")
             db.execute("SET LOCAL ROLE longhao_m02")
