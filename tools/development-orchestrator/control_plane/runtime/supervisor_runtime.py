@@ -1718,12 +1718,13 @@ def summarize_runtime(state: dict[str, Any], approval_state: dict[str, Any]) -> 
     }
 
 
-def _read_approvals(config: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+def _read_approvals(config: dict[str, Any], *, complete: bool = False) -> dict[str, list[dict[str, Any]]]:
     """The approval queue as written; raises ``ValueError`` if it can be read in more than one way.
 
     ``load_approval_state`` repairs what it can and takes the last of two equal
-    keys, so it can miss a request that is still open. So does a file that has
-    lost one of its sections. Identifiers come back without blanks around them.
+    keys, so it can miss a request that is still open. ``complete`` also refuses
+    a file without one of its sections, which says nothing about what was in it.
+    Identifiers come back without blanks around them.
     """
     try:
         text = config_path(config, "approval_queue").read_text(encoding="utf-8")
@@ -1732,7 +1733,7 @@ def _read_approvals(config: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     document = parse_single_object(text) if text.strip() else {"pending": [], "history": []}
     approvals: dict[str, list[dict[str, Any]]] = {}
     for section in ("pending", "history"):
-        items = document.get(section)
+        items = document.get(section, None if complete else [])
         if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
             raise ValueError(f"approval queue section {section} is not a list of records")
         for item in items:
@@ -1744,6 +1745,16 @@ def _read_approvals(config: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
             for item in items
         ]
     return approvals
+
+
+def _approvals_are_complete(config: dict[str, Any]) -> bool:
+    try:
+        _read_approvals(config, complete=True)
+    except KeyError:
+        pass  # No approval queue is configured, so there is nothing to miss.
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def safe_load_approval_state(config: dict[str, Any]) -> dict[str, Any]:
@@ -3476,8 +3487,12 @@ def start_worker_for_request(
                 # every path. The relay needs a branch to land on; without one the run stays local.
                 request.metadata.pop("task_branch", None)
 
-        # A place without its directory yet gets one with the first lease.
-        can_persist_lease = bool(isinstance(config, dict) and (config.get("paths") or {}).get("state_file"))
+        # A card's lease always goes on file, also when that takes making the directory for a first start.
+        can_persist_lease = bool(
+            isinstance(config, dict)
+            and (config.get("paths") or {}).get("state_file")
+            and (request.task_id or config_path(config, "state_file").parent.exists())
+        )
         provisional_run_id: str | None = None
         if can_persist_lease and request.task_id:
             # Reserve a durable write-ahead lease BEFORE invoking adapter.deliver()
@@ -6977,18 +6992,14 @@ def _awaited_approval_id(worker: Mapping[str, Any]) -> str:
 def _decision_for_suspended(worker: Mapping[str, Any], resolved: list[dict[str, Any]]) -> dict[str, Any] | None:
     """What was decided about the operation this attempt waits for, or None while that cannot be told.
 
-    Decisions about its other operations say nothing about this one, except that
-    a denial that came later still ends the attempt.
+    That another operation was allowed says nothing about this one. A denial that
+    came last ends the attempt, whichever operation it was about.
     """
     awaited = _awaited_approval_id(worker)
-    if not awaited:
+    if not awaited or resolved[-1].get("decision") == "deny":
         return resolved[-1]
     decisions = [item for item in resolved if str(item.get("approval_id") or "").strip() == awaited]
-    if len(decisions) != 1:
-        return None
-    if decisions[0].get("decision") == "allow" and resolved[-1].get("decision") == "deny":
-        return resolved[-1]
-    return decisions[0]
+    return decisions[0] if len(decisions) == 1 else None
 
 
 def _resume_refusal(
@@ -7015,7 +7026,7 @@ def _resume_refusal(
         return "attempt_ended_elsewhere"
     try:
         with approval_repository(config).lock():
-            approvals = _read_approvals(config)
+            approvals = _read_approvals(config, complete=True)
     except (OSError, ValueError):
         return "resource_admission:approval_state_unreadable"
     history = [item for item in approvals["history"] if item["worker_run_id"] == run_id]
@@ -7609,6 +7620,7 @@ def poll_workers(
     valid_queue_event_ids = set(state.get("queue", {}).get("events", {}))
     redispatch_statuses = redispatch_candidate_statuses(config)
     active_worker_statuses = set(ACTIVE_RUNTIME_STATUSES)
+    approvals_complete = _approvals_are_complete(config)
     pending_by_run: dict[str, list[dict[str, Any]]] = {}
     resolved_by_run: dict[str, list[dict[str, Any]]] = {}
     for item in approval_state.get("pending", []):
@@ -7836,6 +7848,8 @@ def poll_workers(
                     },
                 )
             continue
+        if worker.get("status") == "suspended_approval" and not approvals_complete:
+            continue  # What it waits for may be in the part that is gone; that is no decision.
         pending = pending_by_run.get(worker["run_id"], [])
         resolved = resolved_by_run.get(worker["run_id"], [])
         stop_processing, approval_changed = handle_worker_approval_state(
