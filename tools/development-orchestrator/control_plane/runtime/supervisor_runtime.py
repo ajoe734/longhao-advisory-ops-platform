@@ -137,6 +137,8 @@ from control_plane.infra.runtime_repo import (
     report_agrees,
     persist_worker_lease,
     queue_event_record,
+    launch_record_path,
+    read_state_document,
     record_pruned_worker_evidence,
     refuse_incomplete_state,
     release_worker_lease,
@@ -219,11 +221,13 @@ from common import (
     ROTATION_PRIMARY_SLOT,
     agent_config_for,
     antigravity_rotation_config,
+    apply_orchestrator_runtime_env,
     apply_worker_unit_env,
     background_process_pid,
     canonical_relpath,
     command_exists,
     config_path,
+    delivery_workspace_root,
     record_rotation_cooldown,
     select_rotation_model,
     display_name_for,
@@ -2300,6 +2304,15 @@ def _board_transaction(config: dict[str, Any]) -> Iterator[None]:
         yield
 
 
+def _missing_card_refusal(task_map: Mapping[str, Any]) -> str:
+    """Why nothing may start for a card that is not on the board.
+
+    A board without a single card is more likely damaged than finished, so the
+    event waits until the board is back or the grace of orphaned events is over.
+    """
+    return "dispatch_acceptance_review_changed" if task_map else "resource_admission:board_unreadable"
+
+
 def _parse_write_scope_version(task: Mapping[str, Any]) -> int | None:
     raw = task.get("write_scope_version")
     if raw is None:
@@ -2511,13 +2524,11 @@ def _load_disk_leases(
     """
     if not isinstance(config, dict) or not (config.get("paths") or {}).get("state_file"):
         return {}, {}, {}
-    disk = load_json(config_path(config, "state_file"), default=None)
+    disk = read_state_document(config_path(config, "state_file"))
     if disk is None:
         if required or runtime_state_lost(config):
             raise FileNotFoundError("runtime state file is missing")
         disk = {}
-    if not isinstance(disk, dict):
-        raise ValueError("runtime state is not a JSON object")
     refuse_incomplete_state(config_path(config, "state_file"), disk)
     queue = disk.get("queue") if isinstance(disk.get("queue"), dict) else {}
     return _dict_records(disk.get("workers")), _dict_records(queue.get("events")), _pruned_worker_evidence(disk)
@@ -2829,7 +2840,7 @@ def _launch_identity(lease_id: str | None) -> Iterator[None]:
 
 
 def _launch_record_path(config: dict[str, Any], lease_id: str) -> Path:
-    return config_path(config, "state_file").parent / "unrecorded-launches" / f"{lease_id}.json"
+    return launch_record_path(config_path(config, "state_file"), lease_id)
 
 
 def _keep_launch_record(config: dict[str, Any], lease_id: str | None, worker_record: dict[str, Any]) -> None:
@@ -2846,10 +2857,10 @@ def _load_launch_record(config: dict[str, Any], lease_id: str) -> dict[str, Any]
     """What the launch reported; empty if it left nothing, None if that cannot be read."""
     path = _launch_record_path(config, lease_id)
     try:
-        record = load_json(path, default=None)
+        record = read_state_document(path)
     except (OSError, ValueError):
         return None
-    if isinstance(record, dict) and record.get("run_id"):
+    if record is not None and record.get("run_id"):
         return record
     return None if path.exists() else {}
 
@@ -2909,17 +2920,17 @@ def start_worker_for_request(
         live_task = live_map.get(request.task_id)
         queued_task = request_metadata.get("task")
         if legacy_wakeup:
-            if live_task is None and live_map:
-                return False, "dispatch_acceptance_review_changed", None
-            if _legacy_wakeup_held(live_task or {}, queued_task):
+            if live_task is None:
+                return False, _missing_card_refusal(live_map), None
+            if _legacy_wakeup_held(live_task, queued_task):
                 return False, "dispatch_acceptance_review_changed", None
             if _legacy_wakeup_misrouted(config, request.reason, request.agent_id, live_task):
                 return False, "dispatch_role_contract_changed", None
-            if live_task is not None and not isinstance(queued_task, Mapping):
+            if not isinstance(queued_task, Mapping):
                 return False, "dispatch_write_scope_changed", None
         if _write_scope_drifted(queued_task, live_task) or _writability_changed(queued_task, live_task):
             return False, "dispatch_write_scope_changed", None
-        if legacy_wakeup and live_task is not None:
+        if legacy_wakeup:
             # From here on it is the dispatch the card calls for, with that role's
             # workspace, access and checks. The event itself carries no authority.
             decision, error = _legacy_wakeup_decision(config, request.agent_id, live_task, live_map)
@@ -2960,9 +2971,8 @@ def start_worker_for_request(
         task = task_map.get(request.task_id)
         if task is None:
             # Allow direct calls without a board. A queued, retried or already
-            # bound development request must not outlive its board entry.
-            if development_owner_dispatch and (
-                    queue_event_id or parent_run_id or task_map or request_metadata.get("dispatch_task_id")):
+            # bound request must not outlive its board entry.
+            if queue_event_id or parent_run_id or task_map or request_metadata.get("dispatch_task_id"):
                 return "dispatch_acceptance_review_changed"
             return None
         if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
@@ -2984,7 +2994,10 @@ def start_worker_for_request(
 
     evidence_snapshot = None
     if request.task_id and role:
-        task_map = task_index_from_status(config, load_status(config))
+        status = load_status(config)
+        if not status and (queue_event_id or parent_run_id):
+            return False, "resource_admission:board_unreadable", None
+        task_map = task_index_from_status(config, status)
         task = task_map.get(request.task_id)
         snapshot_task = request_metadata.get("task") or {}
         if task is None and (acceptance_owner_dispatch or snapshot_task.get("acceptance_review_request") is not None):
@@ -3190,28 +3203,31 @@ def start_worker_for_request(
         return False, reason, None
 
     delivery_failed_message: str | None = None
-    with (_board_transaction(config) if request.task_id else nullcontext()):
+    # The new process can only write to the board after its lease is on disk.
+    with _board_transaction(config):
         if request.task_id:
             # Worktree I/O can outlast handoff, review, merge, or write_scope
             # transfer. Re-verify the live board once under the canonical
             # transaction lock before calling the adapter or recording a lease.
-            current_map = task_index_from_status(config, load_status(config))
+            current_status = load_status(config)
+            if not current_status and (queue_event_id or parent_run_id):
+                return False, "resource_admission:board_unreadable", None
+            current_map = task_index_from_status(config, current_status)
             current_live = current_map.get(request.task_id)
             if legacy_wakeup:
-                if current_live is None and current_map:
-                    return False, "dispatch_acceptance_review_changed", None
-                if _legacy_wakeup_held(current_live or {}, task_payload):
+                if current_live is None:
+                    return False, _missing_card_refusal(current_map), None
+                if _legacy_wakeup_held(current_live, task_payload):
                     return False, "dispatch_acceptance_review_changed", None
                 if _legacy_wakeup_misrouted(config, wakeup_reason, request.agent_id, current_live):
                     return False, "dispatch_role_contract_changed", None
-                if current_live is not None and not isinstance(request_metadata.get("task"), Mapping):
+                if not isinstance(request_metadata.get("task"), Mapping):
                     return False, "dispatch_write_scope_changed", None
-                if current_live is not None:
-                    decision, error = _legacy_wakeup_decision(config, request.agent_id, current_live, current_map)
-                    if decision is None:
-                        return False, error, None
-                    if not _same_dispatch_phase(request.reason, decision.reason.value):
-                        return False, "dispatch_acceptance_review_changed", None
+                decision, error = _legacy_wakeup_decision(config, request.agent_id, current_live, current_map)
+                if decision is None:
+                    return False, error, None
+                if not _same_dispatch_phase(request.reason, decision.reason.value):
+                    return False, "dispatch_acceptance_review_changed", None
             if not role and current_live is not None and _write_scope_drifted(request_metadata.get("task"), current_live):
                 return False, "dispatch_write_scope_changed", None
             if role:
@@ -3282,13 +3298,12 @@ def start_worker_for_request(
                 request.metadata.pop("task_branch", None)
 
         can_persist_lease = bool(
-            request.task_id
-            and isinstance(config, dict)
+            isinstance(config, dict)
             and (config.get("paths") or {}).get("state_file")
             and config_path(config, "state_file").parent.exists()
         )
         provisional_run_id: str | None = None
-        if can_persist_lease:
+        if can_persist_lease and request.task_id:
             # Reserve a durable write-ahead lease BEFORE invoking adapter.deliver()
             # so a crash or post-deliver state_file write error cannot leave a
             # delivered worker invisible to transfers or concurrent dispatchers.
@@ -3405,7 +3420,8 @@ def start_worker_for_request(
                         save_fn=save_runtime_state,
                     )
                 except BaseException:
-                    _keep_launch_record(config, provisional_run_id, worker_record)
+                    if provisional_run_id is not None:
+                        _keep_launch_record(config, provisional_run_id, worker_record)
                     raise
     if delivery_failed_message is not None:
         write_activity_log(
@@ -3465,7 +3481,8 @@ def _queue_worker_status(worker: dict[str, Any]) -> str:
 
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
     changed = False
-    task_map = task_index_from_status(config, load_status(config))
+    status = load_status(config)
+    task_map = task_index_from_status(config, status)
     active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
     for event in load_event_queue(config):
         event_id = event.get("event_id")
@@ -3504,7 +3521,10 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 changed = True
             continue
         evidence_wait_message = f"Skipped evidence collection for {task_id} because the previous wait still applies."
-        skip_message = evidence_wait_message if evidence_wait else stale_dispatch_skip_message(config, event, task_map)
+        # Without the board nothing can be called stale; the delivery defers the event instead.
+        skip_message = evidence_wait_message if evidence_wait else (
+            None if task_id and not status else stale_dispatch_skip_message(config, event, task_map)
+        )
         if skip_message:
             _skip_stale_dispatch(config, event, record, skip_message)
             changed = True
@@ -6188,6 +6208,32 @@ def _claude_resume_allowed_tools(approval: dict[str, Any] | None) -> list[str]:
     return candidates
 
 
+def _launch_metadata(config: dict[str, Any], worker: Mapping[str, Any]) -> dict[str, Any]:
+    """What the attempt was launched with: its seat, role, card, candidate and workspace.
+
+    The worker's own ``metadata`` is only what the adapter reported back. The
+    request keeps the rest; an older one may lack fields, which follow from its
+    reason and seat.
+    """
+    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+    reported = worker.get("metadata") if isinstance(worker.get("metadata"), Mapping) else {}
+    given = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    metadata = {**reported, **{key: value for key, value in given.items() if value is not None}}
+    for key in ("workspace_root", "task_branch"):
+        metadata[key] = metadata.get(key) or worker.get(key)
+    task_id = _worker_task_id(worker)
+    role = metadata.get("dispatch_role") or task_role_for_dispatch_reason(snapshot.get("reason"))
+    if task_id and role:
+        metadata.update(
+            dispatch_role=role,
+            dispatch_task_id=metadata.get("dispatch_task_id") or task_id,
+            dispatch_agent=metadata.get("dispatch_agent") or display_name_for(config, _worker_seat(worker)),
+        )
+        for key in ("candidate_sha", "candidate_generation"):
+            metadata.setdefault(f"dispatch_{key}", _snapshot_task(worker).get(key) or "")
+    return metadata
+
+
 def resume_claude_worker(
     config: dict[str, Any],
     worker: dict[str, Any],
@@ -6245,6 +6291,7 @@ def resume_claude_worker(
     if permission_prompt_tool:
         command.extend(["--permission-prompt-tool", str(permission_prompt_tool)])
     log_path = config_path(config, "state_file").parent / "logs" / f"{new_runtime_id(f'{provider_key}-resume')}.log"
+    identity = _launch_metadata(config, worker)
     env = os.environ.copy()
     runtime_overrides = runtime_env_overrides(runtime)
     for key in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"):
@@ -6260,11 +6307,17 @@ def resume_claude_worker(
             APPROVAL_TOOL_ROOT_ENV: approval_release["tool_root"],
         }
     )
-    metadata = worker.get("metadata") if isinstance(worker.get("metadata"), dict) else {}
-    worker_unit = apply_worker_unit_env(env, config, worker["run_id"], metadata)
+    for key in ("ORCH_EXECUTION", "ORCH_CLOUD_ENVIRONMENT_ID"):
+        env.pop(key, None)
+    if identity.get("execution") == "cloud_relay":
+        # permission_broker keeps a relay from editing files here by this marker.
+        env["ORCH_EXECUTION"] = "cloud_relay"
+        env["ORCH_CLOUD_ENVIRONMENT_ID"] = str((runtime.get("cloud") or {}).get("environment_id") or "")
+    apply_orchestrator_runtime_env(env, config, identity)
+    worker_unit = apply_worker_unit_env(env, config, worker["run_id"], identity)
     process, _ = spawn_background_process(
         command,
-        cwd=config_path(config, "status_file").parents[0],
+        cwd=delivery_workspace_root(config, identity),
         log_path=log_path,
         env=env,
     )
@@ -6660,6 +6713,8 @@ def _resume_refusal(
     task_id = str(worker.get("task_id") or "")
     if history[-1].get("task_id") not in (None, "", task_id):
         return "approval_for_another_task"
+    if not delivery_workspace_root(config, _launch_metadata(config, worker)).is_dir():
+        return "resume_workspace_missing"
     if not task_id:
         return None
     task_map = task_index_from_status(config, load_status(config))

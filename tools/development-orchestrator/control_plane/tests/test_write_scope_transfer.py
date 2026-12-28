@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -4215,9 +4215,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             self.assertEqual([e["worker_run_id"] for e in notes], [run_id])
 
             # Another run closing the card is not the end of this delivery.
-            self._r5_command(
-                cfg, "blocker", ["UX5-ATTRIBUTION", "Other run", "Claude"], AI_NAME="Codex", ORCH_RUN_ID="other-run"
-            )
+            with self._r9_run(cfg, "other-run"):
+                self._r5_command(
+                    cfg, "blocker", ["UX5-ATTRIBUTION", "Other run", "Claude"], AI_NAME="Codex", ORCH_RUN_ID="other-run"
+                )
             self._r5_tick(cfg)
             self.assertFalse(self.transfer(transfer_id="r5-f1-2").ok)
             self._r5_command(
@@ -4543,7 +4544,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 result_path.unlink(missing_ok=True)
                 if reported is not None:
                     result_path.write_text(json.dumps(reported), encoding="utf-8")
-                settle(run_id, ORCH_DISPATCH_AGENT="Claude2")
+                with self._r9_run(cfg, run_id) if name == "other-run" else nullcontext():
+                    settle(run_id, ORCH_DISPATCH_AGENT="Claude2")
                 state = self._r5_tick(cfg)
                 worker = state["workers"][lease_id]
                 self.assertEqual(worker["status"], "started" if name == "other-run" else "completed")
@@ -4735,10 +4737,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 )
 
                 # A newer run of the same seat cannot close the old one, before or after another reap.
-                self._r5_command(
-                    cfg, "blocker", ["UX5-ATTRIBUTION", "Newer run", "Claude"], AI_NAME="Claude2",
-                    ORCH_RUN_ID="run-newer", ORCH_DISPATCH_AGENT="Claude2",
-                )
+                with self._r9_run(cfg, "run-newer"):
+                    self._r5_command(
+                        cfg, "blocker", ["UX5-ATTRIBUTION", "Newer run", "Claude"], AI_NAME="Claude2",
+                        ORCH_RUN_ID="run-newer", ORCH_DISPATCH_AGENT="Claude2",
+                    )
                 for _ in range(2):
                     self._r5_tick(cfg)
                     blocked = self.transfer(transfer_id=f"r6-f1-{name}-1")
@@ -5066,7 +5069,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "Reading the inbox"], **reader)
                 self._r5_command(cfg, "progress", ["UX5-ATTRIBUTION", "Halfway"], **reader)
                 newer = {"AI_NAME": "Claude2", "ORCH_RUN_ID": "run-newer"}
-                self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Other", "Claude"], **newer)
+                with self._r9_run(cfg, newer["ORCH_RUN_ID"]):
+                    self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Other", "Claude"], **newer)
                 self.assertFalse(self.transfer(transfer_id=f"r7-f1-{ending}-0").ok)
 
                 self._r7_assign(cfg, "UX5-ATTRIBUTION", "Claude2", "Claude", status="superseded")
@@ -5089,7 +5093,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self.assertEqual(evidence["settled_by_run_id"], run_id)
                 self._r5_command(cfg, "reopen", ["UX5-ATTRIBUTION", "Needed after all"], AI_NAME="Claude2")
                 newer["ORCH_RUN_ID"] = "run-newest"
-                self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Other", "Claude"], **newer)
+                with self._r9_run(cfg, newer["ORCH_RUN_ID"]):
+                    self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Other", "Claude"], **newer)
                 if ending == "blocker":
                     for _ in range(2):
                         blocked = self.transfer(transfer_id=f"r7-f1-{ending}-1")
@@ -5142,9 +5147,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         board = self.read_board()
         board["tasks"][0]["status"] = "review"
         self.write_board(board)
-        self._r5_command(
-            cfg, "reopen", ["UX5-ATTRIBUTION", "Please fix"], AI_NAME="Claude", ORCH_RUN_ID="run-review"
-        )
+        with self._r9_run(cfg, "run-review"):
+            self._r5_command(
+                cfg, "reopen", ["UX5-ATTRIBUTION", "Please fix"], AI_NAME="Claude", ORCH_RUN_ID="run-review"
+            )
         settled = runtime_repo.delivery_receipt("run-review", worker, self.read_task("UX5-ATTRIBUTION"))
         self.assertEqual(settled[0], "run-review")
 
@@ -5485,9 +5491,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
                 # The card itself is free: a new run works on it, and the next grant excludes the old one.
                 newer = {**reader, "ORCH_RUN_ID": "run-newer"}
-                self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "New dispatch"], **newer)
-                self._r5_command(cfg, "progress", ["UX5-ATTRIBUTION", "New dispatch"], **newer)
-                self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Other", "Claude"], **newer)
+                with self._r9_run(cfg, "run-newer"):
+                    self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "New dispatch"], **newer)
+                    self._r5_command(cfg, "progress", ["UX5-ATTRIBUTION", "New dispatch"], **newer)
+                    self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Other", "Claude"], **newer)
                 self._r5_tick(cfg)
                 res = self.transfer(transfer_id=f"r8-f1-{name}")
                 self.assertTrue(res.ok, res.error)
@@ -5919,6 +5926,13 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
     def _r9_end_lease(self, cfg: dict, run_id: str) -> None:
         self._r9_lease(cfg, run_id, status="completed", pid=None, completed_at="2026-12-28T02:00:00Z")
 
+    @contextmanager
+    def _r9_run(self, cfg: dict, run_id: str, task_id: str = "UX5-ATTRIBUTION"):
+        """Another attempt with a process of its own; its lease ends with the block."""
+        self._r9_lease(cfg, run_id, task_id)
+        yield
+        self._r9_end_lease(cfg, run_id)
+
     def _r9_settled_inbox(self, cfg: dict) -> dict[str, str]:
         """A's inbox run after it reported its end; returns the identity its old reader still has."""
         run_id = self._r6_reaped_inbox(cfg)
@@ -5941,11 +5955,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
             for number in range(32):
                 newer = f"run-newer-{number}"
-                self._r9_lease(cfg, newer)
-                self._r5_command(
-                    cfg, "progress", ["UX5-ATTRIBUTION", "More"], AI_NAME="Claude2", ORCH_RUN_ID=newer
-                )
-                self._r9_end_lease(cfg, newer)
+                with self._r9_run(cfg, newer):
+                    self._r5_command(
+                        cfg, "progress", ["UX5-ATTRIBUTION", "More"], AI_NAME="Claude2", ORCH_RUN_ID=newer
+                    )
             self.assertNotIn(run_id, self.read_task("UX5-ATTRIBUTION")["worker_outcomes"])
             state = runtime_repo.load_runtime_state(cfg)
             for number in range(200):
@@ -5968,7 +5981,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             self.assertIn(run_id, self._r8_refused(cfg, "start", ["UX5-BONUS", "Again"], **without_role))
 
             # A new dispatch brings its own lease and works.
-            self._r5_command(cfg, "unblock", ["UX5-ATTRIBUTION", "Go on"], AI_NAME="Supervisor")
+            self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "Go on"], AI_NAME="Claude2")
             self._r5_dispatch(cfg, runtime_repo.load_runtime_state(cfg))
             self.assertEqual([d[0] for d in delivered], ["UX5-BONUS", "UX5-ATTRIBUTION"])
             self.assertFalse(any(scopes_overlap(self.COMMISSIONS, scope) for scope in delivered[1][2]))
@@ -5985,9 +5998,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             "task_id": "UX5-ATTRIBUTION", "reason": "owned_ready_dispatch",
             "metadata": {"dispatch_role": "owner", "dispatch_task_id": "UX5-ATTRIBUTION"},
         })
-        leased = {"AI_NAME": "Codex2", "ORCH_RUN_ID": "run-leased"}
-        self.assertIn("different task", self._r8_refused(cfg, "start", ["UX5-BONUS", "Hello"], **leased))
-        self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "Hello"], **{**leased, "AI_NAME": "Claude2"})
+        leased = {"AI_NAME": "Claude2", "ORCH_RUN_ID": "run-leased"}
+        self.assertIn(
+            "different task", self._r8_refused(cfg, "start", ["UX5-BONUS", "Hello"], **{**leased, "AI_NAME": "Codex2"})
+        )
+        self._r5_command(cfg, "start", ["UX5-ATTRIBUTION", "Hello"], **leased)
 
         # Whether a run still has its lease cannot be told from a state file nobody can read.
         content = self.state_file.read_bytes()
@@ -6152,7 +6167,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 self.assertEqual(delivered, [])
                 self.assertEqual(list(attempt["workers"]), [run_id])
                 self.assertEqual(
-                    attempt["workers"][run_id]["status"], "failed" if how == "card gone" else "retry_backoff"
+                    attempt["workers"][run_id]["status"], "retry_backoff" if how == "missing" else "failed"
                 )
                 restore()
 

@@ -210,6 +210,42 @@ class RuntimeStateIncomplete(RuntimeStateLost):
     """The runtime state file no longer has a section that held leases or their evidence."""
 
 
+class RuntimeStateUnreadable(RuntimeStateLost, ValueError):
+    """The runtime state file is not the one JSON object it was written as."""
+
+
+def _refuse_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise ValueError("a key appears twice in one object")
+    return document
+
+
+def read_state_document(state_path: Path) -> dict[str, Any] | None:
+    """The state file as written, or None if it is missing or empty.
+
+    Every reader that decides about leases uses this one. ``common.load_json``
+    repairs what people type by hand and takes the first of several documents;
+    here that would drop the leases of the others, and the next save would make
+    it final.
+    """
+    try:
+        text = state_path.read_text(encoding="utf-8")
+        if not text.strip():
+            return None
+        document = json.loads(text, object_pairs_hook=_refuse_repeated_keys)
+        if not isinstance(document, dict):
+            raise ValueError("not a JSON object")
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise RuntimeStateUnreadable(
+            f"runtime state file {state_path} is damaged ({exc}); nothing was changed. Restore the one JSON object it "
+            "held, with every lease in it"
+        ) from exc
+    return document
+
+
 # Where leases, the events that started them and the deliveries they still owe are recorded.
 _LEASE_SECTIONS = {
     "workers": ("workers",),
@@ -283,6 +319,11 @@ def refuse_incomplete_state(state_path: Path, document: Any) -> None:
         )
 
 
+def launch_record_path(state_path: Path, lease_id: str) -> Path:
+    """Where the result of a launch is kept while the state file refuses it."""
+    return state_path.parent / "unrecorded-launches" / f"{lease_id}.json"
+
+
 def runtime_state_lost(config: dict[str, Any], state: Any = None) -> bool:
     """Whether the state file, or a lease section it had, is gone since it or ``state`` was written."""
     state_path = _state_file_path(config)
@@ -291,7 +332,7 @@ def runtime_state_lost(config: dict[str, Any], state: Any = None) -> bool:
     if _state_file_lost(state_path, state):
         return True
     try:
-        document = load_json(state_path, default=None)
+        document = read_state_document(state_path)
     except (OSError, ValueError):
         return True  # Nobody can tell what it still holds.
     return document is not None and bool(missing_lease_sections(state_path, document))
@@ -905,7 +946,7 @@ def prune_worker_records(state: dict[str, Any]) -> None:
 
 def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     state_path = config_path(config, "state_file")
-    raw = load_json(state_path, default=None)
+    raw = read_state_document(state_path)
     on_disk = raw is not None
     if on_disk:
         refuse_incomplete_state(state_path, raw)
@@ -1031,12 +1072,9 @@ def write_state_digest(config: dict[str, Any], state: dict[str, Any]) -> None:
 
 
 def _read_disk_state(state_path: Path) -> dict[str, Any] | None:
-    if not state_path.exists() or not state_path.read_text(encoding="utf-8").strip():
-        return None
-    loaded = load_json(state_path, default=None)
-    if not isinstance(loaded, dict):
-        raise RuntimeError(f"Runtime state file at {state_path} is not a JSON object")
-    refuse_incomplete_state(state_path, loaded)
+    loaded = read_state_document(state_path)
+    if loaded is not None:
+        refuse_incomplete_state(state_path, loaded)
     return loaded
 
 

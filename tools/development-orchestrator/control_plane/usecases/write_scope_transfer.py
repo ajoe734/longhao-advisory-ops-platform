@@ -38,8 +38,11 @@ from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
     late_result_state,
+    launch_record_path,
     missing_lease_sections,
+    read_state_document,
     receipt_is_ending,
+    refuse_incomplete_state,
     result_is_consumed,
     runtime_state_lock,
     state_file_marker_path,
@@ -1260,14 +1263,9 @@ def _task_branch_matches(branch: str, task_id: str, explicit_branches: AbstractS
     return branch.lower() == slug or branch.lower().endswith(f"/{slug}")
 
 
-def _guard_task_git_workspaces_and_branches(
-    repo_root: Path,
-    task_ids: tuple[str, str],
-    tasks_by_id: Mapping[str, Mapping[str, Any]],
-    active_roots: AbstractSet[str],
-) -> None:
+def _registered_worktrees(repo_root: Path) -> list[dict[str, str]]:
     if not (repo_root / ".git").exists():
-        return
+        return []
     try:
         wt_proc = subprocess.run(
             ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
@@ -1301,7 +1299,26 @@ def _guard_task_git_workspaces_and_branches(
                 current["branch"] = ref
     if current:
         registered_wts.append(current)
+    return registered_wts
 
+
+def _refuse_missing_registered_worktree(path: Path, task_id: str) -> None:
+    """A merge accounts for its candidate, not for what else the worktree held or was given later."""
+    raise SystemExit(
+        f"Cannot verify disappeared worktree {path} for {task_id}: it is still registered, so nothing accounts for "
+        "unsaved work in it. Restore it, or once nothing in it is needed run git worktree prune"
+    )
+
+
+def _guard_task_git_workspaces_and_branches(
+    repo_root: Path,
+    task_ids: tuple[str, str],
+    tasks_by_id: Mapping[str, Mapping[str, Any]],
+    active_roots: AbstractSet[str],
+) -> None:
+    if not (repo_root / ".git").exists():
+        return
+    registered_wts = _registered_worktrees(repo_root)
     try:
         br_proc = subprocess.run(
             ["git", "-C", str(repo_root), "for-each-ref", "--format=%(refname:short)", "refs/heads"],
@@ -1346,15 +1363,7 @@ def _guard_task_git_workspaces_and_branches(
                     f"Cannot transfer write_scope: registered worktree {wt_path} for {tid} is still held by an active worker"
                 )
             if not wt_path.exists():
-                # The attribution check accepts a card that never had a candidate, but then
-                # nothing accounts for what this worktree held.
-                if not _is_valid_full_sha(str(task.get("merge_sha") or "").strip()):
-                    raise SystemExit(
-                        f"Cannot verify disappeared worktree {wt_path} for {tid}: it is still registered and no merge "
-                        "accounts for its work. Restore it, or once nothing in it is needed run git worktree prune"
-                    )
-                _verify_task_merged_candidate_attribution(task, repo_root, require_git_if_repo=True)
-                continue
+                _refuse_missing_registered_worktree(wt_path, tid)
             _check_worker_worktree_clean(wt_path, tid, task, worker=None, repo_root=repo_root)
 
         for branch in local_branches:
@@ -1436,44 +1445,60 @@ def settle_delivery_hint(run_id: str, task_id: str) -> str:
     )
 
 
-def _ended_run_record(
-    state_file: Path, run_id: str, lease_id: str, tasks_by_id: Mapping[str, Mapping[str, Any]],
-) -> bool | None:
-    """Whether the runtime state has this run as ended (True) or as a live process (False)."""
+def _launched_run_id(state_file: Path, lease_id: str, record: Mapping[str, Any]) -> str | None:
+    """The run id of a launch the state file has not taken over yet, if the launch left it."""
+    if record.get("delivery_phase") != "delivering":
+        return None
     try:
-        runtime_state = json.loads(state_file.read_text(encoding="utf-8"))
+        launched = read_state_document(launch_record_path(state_file, lease_id))
     except (OSError, ValueError):
         return None
-    if not isinstance(runtime_state, dict):
-        return None
+    return str((launched or {}).get("run_id") or "") or None
+
+
+def _run_lease(
+    state_file: Path, runtime_state: Mapping[str, Any], run_id: str, lease_id: str,
+    tasks_by_id: Mapping[str, Mapping[str, Any]],
+) -> tuple[str | None, Mapping[str, Any]]:
+    """What the runtime state says of this run: "live" with a process, "open", "ended", or None without a record."""
     maintenance = runtime_state.get("maintenance")
     pruned = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, dict) else None
-    ended: bool | None = None
+    standing: str | None = None
+    found: Mapping[str, Any] = {}
     for records, tracked in ((runtime_state.get("workers"), True), (pruned, False)):
         for key, record in (records.items() if isinstance(records, dict) else ()):
             if not isinstance(record, Mapping):
                 continue
-            names = {key, record.get("run_id"), record.get("launched_run_id")}
+            names = {
+                key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, key, record),
+            }
             if run_id not in names and (not lease_id or lease_id not in names):
                 continue
             if _live_worker_pid(record, f"run {run_id}") is not None:
-                return False
+                return "live", record
             task = tasks_by_id.get(_extract_worker_task_ids(record)[0])
             closed = not tracked or str(record.get("status") or "").strip().lower() in TERMINAL_WORKER_STATUSES
             if closed and not delivery_is_unsettled(record) or delivery_receipt(key, record, task) is not None:
-                ended = True
-    return ended
+                standing, found = "ended", record
+            elif standing is None:
+                standing, found = "open", record
+    return standing, found
 
 
-def guard_ended_run_reuse(
+def guard_run_lease(
     state: Mapping[str, Any],
     command: str,
+    args: Sequence[str],
     *,
     status_file: Path,
     environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Refuse a run that has already ended; its scopes may belong to someone else by now.
+    """Refuse a run without a lease, or on another card than its lease is for.
 
+    A run that has ended has no lease; its scopes may belong to someone else by
+    now. Receipts and worker history are bounded, so finding no trace of a run
+    says nothing in its favour: every dispatch puts its lease on disk before the
+    new process can write to the board, and it stays there until the run ends.
     Only a process the supervisor still tracks keeps its lease past a receipt.
     Everything else, above all someone reading an old inbox payload, needs a new
     dispatch, which takes a new lease under a new run id.
@@ -1501,18 +1526,35 @@ def guard_ended_run_reuse(
         if isinstance(receipt, Mapping)
         and (key == run_id or lease_id and lease_id in {key, receipt.get("lease_id")})
     )
+    state_file = _resolve_runtime_guard_paths(status_file, env)[0]
+    if not state_file.exists() and not state_file_marker_path(state_file).exists():
+        return  # A board without a supervisor has no leases to protect.
     try:
-        state_file = _resolve_runtime_guard_paths(status_file, env)[0]
-    except SystemExit:
-        ended = None  # Which runtime state applies is unclear; the receipts on the board still count.
-    else:
-        ended = _ended_run_record(state_file, run_id, lease_id, tasks_by_id)
-        if reported and not state_file.exists() and not state_file_marker_path(state_file).exists():
-            return  # A board without a supervisor has no leases to protect.
-    if ended or (reported and ended is None):
+        runtime_state = read_state_document(state_file)
+        if runtime_state is None:
+            raise ValueError(f"{state_file} is missing or empty")
+        refuse_incomplete_state(state_file, runtime_state)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot verify the lease of run {run_id}: {exc}") from exc
+    standing, lease = _run_lease(state_file, runtime_state, run_id, lease_id, tasks_by_id)
+    if standing == "ended" or (reported and standing != "live"):
         raise SystemExit(
             f"Run {run_id} has already ended and holds no lease any more. Wait for a new dispatch; "
             "it comes with its own ORCH_RUN_ID"
+        )
+    if standing is None:
+        raise SystemExit(
+            f"Run {run_id} holds no lease: it ended long ago or was never dispatched. Wait for a new dispatch, "
+            "or leave ORCH_RUN_ID out if this is not a dispatched run"
+        )
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    leased_ids = _extract_worker_task_ids(lease)[1]
+    if metadata.get("dispatch_role") in {"owner", "reviewer"} and leased_ids and (
+        not args or str(args[0]).strip() not in leased_ids
+    ):
+        raise SystemExit(
+            f"Run {run_id} was dispatched for {', '.join(sorted(leased_ids))} and cannot mutate a different task"
         )
 
 
@@ -1550,6 +1592,10 @@ def _check_worker_evidence_entry(
                 f"Cannot transfer write_scope: workspace {wt_path} for {wtid} is still held by an active worker"
             )
         if not wt_path.exists():
+            if any(
+                str(Path(entry.get("worktree", "")).resolve()) == resolved_wt for entry in _registered_worktrees(repo_root)
+            ):
+                _refuse_missing_registered_worktree(wt_path, wtid)
             merge_sha = str(task.get("merge_sha") or "").strip()
             if (
                 merge_sha
@@ -1718,14 +1764,14 @@ def _guard_runtime_and_approvals(
     lock_ctx = runtime_state_lock(state_file) if state_file.parent.exists() else nullcontext()
     with lock_ctx:
         try:
-            runtime_state = json.loads(state_file.read_text(encoding="utf-8"))
+            runtime_state = read_state_document(state_file)
         except (OSError, ValueError) as exc:
             raise SystemExit(
                 f"Cannot verify active worker leases before write_scope transfer: {exc}"
             ) from exc
-    if not isinstance(runtime_state, dict):
+    if runtime_state is None:
         raise SystemExit(
-            "Cannot verify active worker leases before write_scope transfer: expected JSON object"
+            f"Cannot verify active worker leases before write_scope transfer: {state_file} is empty"
         )
     lost_sections = missing_lease_sections(state_file, runtime_state)
     if lost_sections:
@@ -1892,6 +1938,13 @@ def _guard_runtime_and_approvals(
                             label=f"pending queue event {event_id} for {rtid} (status={rstatus!r})",
                         )
 
+    leases: dict[str, list[Mapping[str, Any]]] = {}
+    pruned_records = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, dict) else None
+    for records in (workers, pruned_records or {}):
+        for key, record in records.items():
+            for name in {key, record.get("run_id"), record.get("launched_run_id")} - {None, ""}:
+                leases.setdefault(str(name), []).append(record)
+
     if not approval_file.exists():
         raise SystemExit(
             f"Cannot verify pending approvals before write_scope transfer: approval queue file is missing at {approval_file}"
@@ -1920,10 +1973,17 @@ def _guard_runtime_and_approvals(
         norm_status = str(raw_status or "pending").strip().lower()
         item_task_id = str(item.get("task_id") or "").strip()
         worker_run_id = str(item.get("worker_run_id") or "").strip()
-        worker = workers.get(worker_run_id) if worker_run_id else None
-        _p_wtid, worker_tids = _extract_worker_task_ids(worker) if isinstance(worker, dict) else ("", set())
+        worker_tids: set[str] = set()
+        if worker_run_id:
+            for record in leases.get(worker_run_id, ()):
+                worker_tids |= _extract_worker_task_ids(record)[1]
+            # A card with a receipt of this run had it too, also after the run left the history.
+            worker_tids |= {
+                tid for tid, card in lookup_tasks.items()
+                if isinstance(card.get("worker_outcomes"), Mapping) and worker_run_id in card["worker_outcomes"]
+            }
         worker_matched = sorted(worker_tids & id_set)
-        is_unattributable = not item_task_id and (not worker_run_id or not isinstance(worker, dict))
+        claimed_ids = worker_tids | ({item_task_id} if item_task_id else set())
         if norm_status != "pending" and norm_status not in TERMINAL_APPROVAL_STATUSES:
             raise SystemExit(
                 f"Cannot transfer write_scope: approval queue contains entry with unknown status {raw_status!r}"
@@ -1937,9 +1997,10 @@ def _guard_runtime_and_approvals(
             raise SystemExit(
                 f"Cannot transfer write_scope: {worker_matched[0]} has a pending approval via worker {worker_run_id}"
             )
-        if is_unattributable:
+        if len(claimed_ids) != 1:
             raise SystemExit(
-                "Cannot transfer write_scope: unattributable pending approval exists in approval queue"
+                "Cannot transfer write_scope: unattributable pending approval exists in approval queue "
+                f"(worker {worker_run_id or '<none>'}, cards {', '.join(sorted(claimed_ids)) or '<none>'})"
             )
 
     if not event_queue_file.exists():
@@ -2285,9 +2346,11 @@ def _verify_lossless_directory_split(
     existing_files: set[str] = set()
     try:
         for current_root, dir_names, file_names in os.walk(dir_path, onerror=_raise_walk_error):
-            dir_names[:] = [d for d in dir_names if d not in {".git", "__pycache__"}]
             current_path = Path(current_root)
-            for fname in file_names:
+            # The walk does not enter a linked directory, so the link itself is what someone has to hold.
+            links = [d for d in dir_names if (current_path / d).is_symlink()]
+            dir_names[:] = [d for d in dir_names if d not in {".git", "__pycache__"} and d not in links]
+            for fname in [*file_names, *links]:
                 rel_path = (current_path / fname).relative_to(repo_root).as_posix()
                 existing_files.add(rel_path)
     except OSError as exc:

@@ -631,7 +631,7 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
                     },
                 )
                 return False
-            if live_task is None and board_tasks and _is_legacy_watch_reason(event.get("reason")):
+            if live_task is None and _is_legacy_watch_reason(event.get("reason")):
                 write_activity_log(
                     config,
                     {
@@ -704,6 +704,8 @@ def trim_seen_events(state: dict[str, Any], max_entries: int) -> None:
 
 def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> bool:
     status = load_status(config)
+    if not status:
+        return False  # A missing board is not one without cards; keep what the last scan saw.
     snapshot = build_snapshot(config, status)
     is_first_run = not state.get("initialized_at")
     if is_first_run and not replay and not config.get("watcher", {}).get("replay_on_start", False):
