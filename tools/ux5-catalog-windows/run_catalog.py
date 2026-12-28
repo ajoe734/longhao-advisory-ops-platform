@@ -58,7 +58,7 @@ TEXT = {
         "resumed": ["恢復完成", "既有服務 1 件 " + SERVICE, ENDED + "（契約已終止）", "過時訊號不補發"],
     },
     "change": {"source-changed": ["送審後來源已變更", "本版不能核定", "比對來源與展示權利", "原審查理由保留"]},
-    "unavailable": {"performance-unavailable": ["來源資料載入失敗", "最後可靠時點 2026/12/19", "不以零報酬或零持倉代替"]},
+    "unavailable": {"performance-unavailable": ["來源資料載入失敗", "最後可靠時點 2026/12/19 下午4:00:00", "不以零報酬或零持倉代替"]},
     "access": {
         "outsider": ["沒有此型錄工作區權限", "權限恢復後重新查詢"],
         "unscoped": ["無法檢視服務影響，請確認權限及紀錄", "服務影響預覽"],
@@ -178,8 +178,16 @@ def check_requests(name, calls):
                     and response["customer_visible"] is (result == "accepted")
                     and [r["id"] for r in response["reviews"] if r["action"] == "compliance_approved"]
                     == [original["reviews"][-1]["id"]], "sync decision")
-    elif name == "change":
-        require(posts[-1]["response"]["code"] == "catalog_source_changed", "source conflict")
+    elif name in ("change", "evidence"):
+        lists = [c for c in gets if c["path"] == ROOT]
+        require(len(lists) >= 2 and {row["snapshot_version"] for row in lists[-1]["response"]["items"]} == {1, 2},
+                "missing source reload")
+        if name == "change":
+            require(posts[-1]["response"]["code"] == "catalog_source_changed" and calls[-1] == lists[-1],
+                    "source conflict")
+        else:
+            require(lists[0]["response"]["items"][0]["listing_state"] == "quarantined"
+                    and posts[-1]["response"]["snapshot_version"] == 2, "corrected source")
     elif name in ("material", "pending"):
         body = posts[-1]["body"]
         plan = body["treatment_plan"]

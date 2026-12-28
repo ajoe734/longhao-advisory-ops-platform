@@ -58,3 +58,14 @@ python3 -B -m unittest -v test_receipt
 ### #697 代管環境修正
 
 [52279550651](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52279550651) 的工具 `c68333446be3f7f1193c8179dfecae66b87ea09c` 在兩台 Windows 都於 npm install 退出 127。使用 --prefix 時 npm 在 checkout 上層找 package.json，兩個瀏覽器均未執行。改以 product/apps/admin 為安裝與建置工作目錄並保留日誌。另檢查兩份 TAP 內的實際輪次及主案關閉瀏覽器時留存的全頁摘要。刪除或替換其一再重算外層摘要，離線驗證仍拒絕。修正後離線 Node 3、Python 7 過，退出 0。
+
+### #697 補測定位
+
+[52279976519](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52279976519) 工具 `77422984b083685c9a11be6f18385710170372c0` 的 Chrome 18042803378、Edge 18042759988 原件同樣為主案 1 過 0 略過，補測 7 過 3 敗 0 略過。下載核對兩份 supplement.tap、操作 JSON 及失敗步驟，該輪不得採認。
+
+| 觸發 | 定位 | 修正與回歸 |
+| --- | --- | --- |
+| 補證後找不到 v2 送審、409 後找不到新來源 | evidence.json 僅第一次 GET，change.json 停在 catalog_source_changed 409。同角色重訪相同 hash 網址未讀清單 | catalog.mjs 的 reloadSource 點 CatalogWorkbench 標頭的重新載入，等第二版出現。check_requests 拒絕缺少重讀或以舊版核定 |
+| 最後可靠時點比對 | unavailable.json 顯示 2026/12/19 下午4:00:00，Node Intl 期望日期後為窄空白 | 沿用 PortfolioSourceDetails.formatTime 的瀏覽器 Intl，另以 TEXT 比對完整台北時間。改成下午4:30:00 的反例會被拒絕 |
+
+離線 Node 3、Python 7 過，退出 0。前一輪 52279550651 的 Linux QA 35、目錄 419、DOM 138 過，含 PG16 41，均 0 敗 0 略過。該輪結果不拼入新版收據。

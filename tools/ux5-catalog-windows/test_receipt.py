@@ -62,6 +62,11 @@ def requests(name):
                                                non_resumable_services=[dict(service_ref=run.ENDED, reason="contract_terminated")])
         calls.append(dict(method="POST", role=role, path=path + "/" + route, status=status, body=body,
                           key=f"request-{i}", version='"4"', response=response))
+    if name in ("change", "evidence"):
+        calls[0]["response"] = dict(items=[dict(snapshot_version=1, listing_state="quarantined")])
+        calls[-1]["response"]["snapshot_version"] = 2
+        calls.append(dict(method="GET", role="product", path=run.ROOT, status=200,
+                          response=dict(items=[dict(snapshot_version=1), dict(snapshot_version=2)])))
     return calls
 
 
@@ -173,7 +178,10 @@ class Receipt(unittest.TestCase):
 
     def test_denial_lookup_and_resume(self):
         self.mutate("access", lambda data: data["calls"][-1].update(status=200))
-        self.mutate("change", lambda data: data["calls"][-1]["response"].update(code="version_conflict"))
+        self.mutate("change", lambda data: data["calls"][-2]["response"].update(code="version_conflict"))
+        for name in ("change", "evidence"):
+            self.mutate(name, lambda data: data["calls"].pop())
+        self.mutate("unavailable", lambda data: data["shots"][0].update(text="來源資料載入失敗，最後可靠時點 2026/12/19 下午4:30:00。不以零報酬或零持倉代替"))
         self.mutate("approval", lambda data: data["calls"][-1].update(version='"5"'))
         self.mutate("approval", lambda data: data["calls"][-1]["response"]["reviews"][0].update(id="recreated"))
         self.mutate("recovery", lambda data: data["calls"][-1]["response"]["resume_summary"].update(resumed_service_refs=[run.ENDED]))

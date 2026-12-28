@@ -128,6 +128,10 @@ async function scenario(t, browser, name, required, run) {
   const field = (scope, key) => scope.locator('[name="' + key + '"]');
   const read = (scope, phrase) => scope.getByText(phrase).first().waitFor();
   const open = role => page.goto(origin + "/admin/?as=" + role + "#/catalog");
+  async function reloadSource() {
+    await click(page.locator(".catalog-workbench > .catalog-header"), "重新載入");
+    await row(2).waitFor();
+  }
   async function decide(version, label, result) {
     await click(row(version), label);
     await click(review, "確認" + label);
@@ -172,7 +176,7 @@ async function scenario(t, browser, name, required, run) {
 
   const record = { name, calls, shots, errors, status: "failed" };
   try {
-    await run({ server, page, open, row, button, click, field, read, state, capture, decide, research, submit,
+    await run({ server, page, open, reloadSource, row, button, click, field, read, state, capture, decide, research, submit,
       pause, details, review, resume, revision: panel("revision") });
     assert.deepEqual(errors, []);
     assert.deepEqual(shots.map(s => s.label), Object.keys(required));
@@ -219,7 +223,7 @@ async function approval({ server, open, row, click, read, button, state, capture
   assert.deepEqual(await server.run("result = public()"), [["model-a", 1, "description-v1"]]);
 }
 
-async function evidence({ server, open, row, click, button, details, state, submit, decide, capture }) {
+async function evidence({ server, open, reloadSource, row, click, button, details, state, submit, decide, capture }) {
   await server.run('source(evidence=False)');
   await open("product");
   await click(row(), "核對詳情");
@@ -227,7 +231,7 @@ async function evidence({ server, open, row, click, button, details, state, subm
   assert.ok(await button(details, "送出上架審查").isDisabled());
   assertText(await details.innerText(), ["未驗證，禁止以實績宣稱"]);
   await server.run('source("model-a", 2)');
-  await open("product");
+  await reloadSource();
   await submit(2);
   await decide(2, "核定此版本", "已核准上架");
   await capture("repaired", row(2));
@@ -235,7 +239,7 @@ async function evidence({ server, open, row, click, button, details, state, subm
   await state("source-unverified").waitFor();
 }
 
-async function change({ server, page, open, row, click, decide, field, review, read, details, capture, button }) {
+async function change({ server, page, open, reloadSource, row, click, decide, field, review, read, details, capture, button }) {
   await server.run("source()");
   await open("product");
   await decide(1, "送出上架審查", "待研究核對");
@@ -247,15 +251,14 @@ async function change({ server, page, open, row, click, decide, field, review, r
   await read(page, "catalog_source_changed");
   await click(row(), "研究核對完成");
   assert.equal(await field(review, "note").inputValue(), "已核對風險文件");
-  await open("research");
-  await row(2).waitFor();
+  await reloadSource();
   await click(row(), "核對詳情");
   await click(details, "查看上架審查");
   await capture("source-changed", review);
   assert.equal(await button(review, "選擇核定此版本").count(), 0);
 }
 
-async function unavailable({ server, open, row, click, state, details, button, capture }) {
+async function unavailable({ server, page, open, row, click, state, details, button, capture }) {
   await server.run('approved()\nsource("model-a", 2, risk_level="high", perf_as_of="2026-12-19T08:30:00Z")');
   // Only the performance projection is unavailable, as in catalog-subflows.test.mjs.
   server.after = async (call, response) => {
@@ -267,7 +270,8 @@ async function unavailable({ server, open, row, click, state, details, button, c
   await open("product");
   await click(row(2), "核對詳情");
   await capture("performance-unavailable", state("performance-unavailable"));
-  const reliable = new Date("2026-12-19T08:00:00Z").toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+  const reliable = await page.evaluate(() =>
+    new Date("2026-12-19T08:00:00Z").toLocaleString("zh-TW", { timeZone: "Asia/Taipei" }));
   assertText(await state("performance-unavailable").innerText(), ["最後可靠時點 " + reliable]);
   assert.ok(await button(details, "送出上架審查").isDisabled());
 }
