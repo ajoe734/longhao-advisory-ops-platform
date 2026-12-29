@@ -119,18 +119,22 @@ class SyntheticReportEligibility:
             return None
         return report
 
-    def _decision_current(self, report: ReportVersion, now: datetime) -> bool:
+    def _decision_current(self, report: ReportVersion, now: datetime, *, dispatch: bool) -> bool:
         """Check the originating Decision without enumerating its subscribers."""
         scope = report.decision_scope
         inbox = self.world.service("M05", "delivery_decisions")
         case = inbox.repository.read(lambda store: store.cases.get(scope["decision_case_id"]))
         if (not case or case.id != scope["decision_case_id"] or case.state != "handed_off"
-                or case.conflict_pending or case.source_blocked or case.candidate_id != report.source_candidate_id
+                or case.conflict_pending or case.candidate_id != report.source_candidate_id
                 or (case.source.tenant_id, case.source.kind, case.source.portfolio_ref)
                 != (report.tenant_id, scope["portfolio_kind"], scope["portfolio_ref"])
                 or case.source.reference() != case.event["portfolio"]
                 or (case.event["event_id"], case.event["payload_sha256"], case.event["instrument"])
                 != (scope["event_id"], scope["event_sha256"], scope["instrument"])):
+            return False
+        if case.source_blocked:
+            if dispatch and case.source_block["reason_code"] == "DECISION_SOURCE_QUERY_UNKNOWN":
+                raise DependencyUnavailableError("decision source query pending")
             return False
         try:
             inbox.intake.verify_payload_hash(case.event)
@@ -141,7 +145,7 @@ class SyntheticReportEligibility:
                 raise DependencyUnavailableError("decision authority unavailable") from exc
             return False
 
-    def _scope(self, report: ReportVersion, customer: str, now: datetime) -> str | None:
+    def _scope(self, report: ReportVersion, customer: str, now: datetime, *, dispatch: bool) -> str | None:
         """Only unowned research can be shared. A scoped Decision retains its own authority."""
         tenant = report.tenant_id
         source = self.world.modules["M05"].repository.read(
@@ -166,11 +170,13 @@ class SyntheticReportEligibility:
                     or source.external_event_id != scope["decision_case_id"]
                     or (origin["system"], origin["kind"], origin["external_id"], origin["checksum_sha256"])
                     != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])
-                    or not self._decision_current(report, now)):
+                    or not self._decision_current(report, now, dispatch=dispatch)):
                 return None
         assets = self.world.service("M07", "service").assets
         for asset_id in [report.report_asset_id, *report.evidence_snapshot_asset_ids]:
             asset = self.world.assets.get(asset_id)
+            if dispatch and asset is None:
+                raise DependencyUnavailableError("signed report asset unavailable")
             if (not asset or asset.asset_id != asset_id or assets.sha256_of(tenant, asset_id) != asset.sha256
                     or asset.sha256 != sha256(asset.content.encode()).hexdigest()
                     or (asset_id == report.report_asset_id and asset.sha256 != report.report_content_sha256)):
@@ -273,7 +279,7 @@ class SyntheticReportEligibility:
             # A local facade keeps concurrent member queries and workers unchanged.
             publishing = copy(publishing)
             publishing.report_bundles = _DispatchBundles(publishing.report_bundles)
-        kind = self._scope(report, customer, now)
+        kind = self._scope(report, customer, now, dispatch=dispatch)
         if kind is None:
             return None
         ref = report.decision_scope["portfolio_ref"] if report.decision_scope else ""
