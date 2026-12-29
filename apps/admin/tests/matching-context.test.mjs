@@ -109,3 +109,139 @@ test("獨立查詢改字立即清除抽屜草稿，遲到結果與拒絕均不�
   assert.equal((await ui.open()).querySelector("textarea").value, "");
   assert.equal(ui.posts().length, 0);
 });
+
+test("原評估未回或拒絕、錯誤 ID 和版本都不能改走獨立查詢", async t => {
+  for (const result of [refused(), assessment(second), assessment({ ...original, customer_id: "" }),
+    Response.json(original, { headers: { ETag: '"7"' } })]) {
+    const read = Promise.withResolvers();
+    const ui = start(t, route(original), ({ url }) => url === detail(original) ? read.promise : undefined);
+    await until(() => ui.requests.length);
+    assert.equal(ui.panel(), null);
+    read.resolve(result);
+    await until(() => /無權限|資料載入失敗/.test(ui.document.body.textContent));
+    assert.equal(ui.panel(), null);
+    assert.deepEqual(ui.requests.map(row => row.url), [detail(original)]);
+  }
+});
+
+test("切換原案時遲到的評估不能顯示，路由已變時舊按鈕不得送出", async t => {
+  const late = Promise.withResolvers();
+  const ui = start(t, route(original), ({ url }) => url === detail(original) ? late.promise : undefined);
+  await until(() => ui.requests.length);
+  ui.window.location.hash = route(second);
+  await ui.ready();
+  late.resolve(assessment(original));
+  await delay(30);
+  assert.equal(ui.input().value, other);
+  assert.ok(!ui.requests.some(row => row.url === path(customer)));
+  ui.window.location.hash = route(original);
+  ui.find("請求釐清").click();
+  await delay(50);
+  assert.equal(ui.posts().length, 0);
+});
+
+test("同客戶查到其他適合度評估時不得沿用該次結果、重評或寫入判斷", async t => {
+  for (const stale of [false, true]) {
+    const ui = start(t, route(original), ({ url }) => url === path(customer)
+      ? Response.json({ ...noMatch, assessment_ref: second.id, stale }) : undefined);
+    await until(() => ui.panel()?.textContent.includes("與原案評估不符"));
+    assert.ok(!ui.find("請求釐清") && !ui.find("重新評估") && !ui.find("檢視評估依據"));
+    assert.ok(!ui.panel().textContent.includes(noMatch.profile_version));
+    assert.equal(ui.posts().length, 0);
+  }
+});
+
+test("匹配評次與原案釐清資料不符或未回覆時禁止送出", async t => {
+  const facts = Promise.withResolvers();
+  const ui = start(t, route(original), ({ url }) => url.endsWith("/clarification") ? facts.promise : undefined);
+  await until(() => ui.requests.some(row => row.url.endsWith("/clarification")));
+  assert.ok(ui.find("請求釐清").disabled);
+  facts.resolve(Response.json({ ...record, evaluation_version: 3 }));
+  await until(() => ui.panel().textContent.includes("匹配資料已更新"));
+  ui.find("請求釐清").click();
+  assert.ok(ui.find("請求釐清").disabled);
+  assert.equal(ui.posts().length, 0);
+});
+
+test("重評沿用匹配版本，輸入清空期間禁止重評，評次更新後不能帶入上一評次的判斷", async t => {
+  let current = noMatch;
+  const ui = start(t, route(original), ({ url, method }) => {
+    if (method === "POST") {
+      current = { ...noMatch, version: 12, evaluation_version: 5 };
+      return receipt(current);
+    }
+    if (url === path(customer)) return Response.json(current);
+    if (url.endsWith("/clarification")) return Response.json({ ...record, version: current.version,
+      evaluation_version: current.evaluation_version, stale: current.stale });
+  });
+  await ui.ready();
+  ui.edit("");
+  await until(() => !ui.find("重新評估"));
+  ui.find("帶回原案客戶").click();
+  await until(() => ui.input().value === customer);
+  ui.find("查詢").click();
+  await ui.ready();
+  await ui.judge("explain", "僅供評次四");
+  button(ui.dialog(), "關閉").click();
+  await until(() => !ui.dialog());
+  current = { ...current, stale: true, reason: "evaluation_stale" };
+  ui.find("重新整理").click();
+  await until(() => ui.find("重新評估") && !ui.find("重新評估").disabled);
+  ui.find("重新評估").click();
+  await until(() => ui.panel().textContent.includes("評估 5"));
+  await ui.ready();
+  assert.deepEqual(ui.posts().map(r => [r.url, r.headers.get("If-Match"), JSON.parse(r.body)]),
+    [[path(customer) + "/evaluations", '"11"', { action: "evaluate" }]]);
+  assert.equal((await ui.open()).querySelector("textarea").value, "");
+});
+
+test("S03.2 未知結果不跨客戶或同客戶的另一評估，恢復前再次核對引用及原鍵", async t => {
+  let current = original;
+  let fail = true;
+  const next = { ...second, customer_id: customer };
+  const ui = start(t, route(original), ({ url, method }) => {
+    if (method === "POST") {
+      if (fail) throw new TypeError("response lost");
+      return receipt({ ...record, version: 12 }, "true");
+    }
+    if (url === detail(second)) return assessment(current);
+    if (url === path(customer)) return Response.json({ ...noMatch, assessment_ref: current.id });
+  });
+  await ui.ready();
+  (await ui.judge("confirm_no_match", "限合成甲本次判斷")).click();
+  await until(() => ui.find("查詢原筆"));
+  const [first] = ui.posts();
+  const key = first.headers.get("Idempotency-Key");
+  for (const row of [second, next]) {
+    current = row;
+    ui.window.location.hash = route(row);
+    await ui.ready();
+    assert.equal(ui.input().value, row.customer_id);
+    assert.ok(!ui.find("以原鍵重播") && !ui.panel().textContent.includes(key));
+    assert.equal((await ui.open()).querySelector("textarea").value, "");
+    button(ui.dialog(), "關閉").click();
+    await until(() => !ui.dialog());
+    current = original;
+    ui.window.location.hash = route(original);
+    await until(() => ui.find("以原鍵重播") && !ui.find("以原鍵重播").disabled);
+    assert.ok(ui.panel().textContent.includes(key));
+  }
+  current = next;
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("與原案評估不符"));
+  assert.equal(ui.posts().length, 1);
+  fail = false;
+  current = original;
+  ui.find("查詢").click();
+  await until(() => ui.find("以原鍵重播") && !ui.find("以原鍵重播").disabled);
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("已保存：確認無可提供方案"));
+  assert.equal(ui.posts().length, 2);
+  for (const post of ui.posts()) {
+    assert.equal(post.url, path(customer) + "/clarification");
+    assert.equal(post.headers.get("Idempotency-Key"), key);
+    assert.equal(post.headers.get("If-Match"), '"11"');
+    assert.equal(post.body, first.body);
+  }
+  assert.equal(ui.window.sessionStorage.length, 0);
+});
