@@ -2135,11 +2135,11 @@ def open_worker_lease(
     second time, unless it is the very one that reservation has become.
 
     The launch can also have reported the name of an earlier run of the card that
-    has nothing left. Unless that one is known to have left, the name alone does
-    not say any more which of the two is meant, so the lease is marked and the
-    reservation says it. What goes by the
-    name alone, a receipt or an approval, would count for both: with
-    ``name_has_traces`` there is some, and the name cannot be used again.
+    has nothing left. Unless nobody can speak for that one any more, the name
+    alone does not say which of the two is meant, so the lease is marked and the
+    reservation says it. What goes by the name alone, a receipt or an approval,
+    would count for both: with ``name_has_traces`` there is some, and the name
+    cannot be used again.
 
     ``refusal`` says why the lease may not be taken, or None. It is asked with the
     state locked, so that nothing is saved between its answer and the lease; it
