@@ -384,7 +384,9 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
     }
     const prior = await readView(response);
     if (signal.aborted) return;
-    if (prior.evaluation_version !== evaluation) throw new Error("MATCHING_ORIGINAL_UNKNOWN");
+    if (prior.evaluation_version !== evaluation || (prior.assessment_ref !== null && !prior.assessment_ref.trim())) {
+      throw new Error("MATCHING_ORIGINAL_UNKNOWN");
+    }
     return prior;
   }
 
@@ -394,9 +396,10 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
     setNotice(saved);
     setEligibleOnly(false);
     if (page?.endpoint !== endpoint) setDrafts(noDrafts);
+    const samePage = page?.endpoint === endpoint && page.run === run && page.recoverRun === recoverRun;
     const target = { endpoint, run, recoverRun,
-      attempt: page?.endpoint === endpoint && page.run === run && attempt?.kind === "changed" ? attempt : undefined };
-    const previous = page?.endpoint !== endpoint || page.run !== run ? undefined
+      attempt: samePage && attempt?.kind === "changed" ? attempt : undefined };
+    const previous = !samePage ? undefined
       : page.kind === "ready" ? { at: page.at, content: `${summary(page.view)} · 舊結果已過期，不可供新申辦` }
       : page.kind === "failed" ? page.previous : undefined;
     setPage({ endpoint, run, kind: "loading" });
@@ -432,10 +435,10 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
           // A null reference from a verified history row belongs to that run,
           // never to the newly supplied Profile. It has no assessment route.
           const targetRef = recoverRun !== undefined ? null : assessment?.id ?? data.assessment_ref;
-          const targetRun = recoverRun ?? data.evaluation_version;
-          const matchesLegacy = legacy && source === targetRef && (source !== null
-            || legacy.evaluation === targetRun || (legacy.evaluation === null && recoverRun === undefined));
-          const entry = matchesLegacy ? legacy : readAttempt(attemptScope(scope, targetRef, targetRun));
+          const targetScope = attemptScope(scope, targetRef, recoverRun ?? data.evaluation_version);
+          // A first evaluation has no prior run. Keep its lock through the first result.
+          const legacyScope = legacy && attemptScope(scope, source, legacy.evaluation ?? data.evaluation_version);
+          const entry = legacyScope === targetScope ? legacy : readAttempt(targetScope);
           if (recoverRun !== undefined || (assessment && targetRef !== data.assessment_ref)) {
             setDrafts(noDrafts);
             if (!entry || !superseded(entry, data)
@@ -514,7 +517,9 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
           const prior = await readOriginal(endpoint, replay.evaluation, signal);
           if (signal.aborted || prior === undefined) return;
           if (prior.assessment_ref !== (assessment?.id ?? null)) throw new Error("MATCHING_ORIGINAL_UNKNOWN");
-        } else if (latest.assessment_ref !== checked.view.assessment_ref) {
+        } else if (latest.assessment_ref !== checked.view.assessment_ref
+          || (latest.assessment_ref === null && latest.evaluation_version !== checked.view.evaluation_version)) {
+          if (!assessment) return void load(endpoint);
           setPage({ ...target, kind: "mismatch" });
           return;
         }
@@ -586,7 +591,8 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
         if (signal.aborted) return;
         if (data.version < request.version || (replay && !["true", "false"].includes(replayed ?? ""))
           || (checked.kind === "recovery" && request.action === "request_clarification"
-            && (data.evaluation_version !== request.evaluation || data.assessment_ref !== (assessment?.id ?? null)))) {
+            && (!data.clarification_requested || data.evaluation_version !== request.evaluation
+              || data.assessment_ref !== (assessment?.id ?? null)))) {
           throw new Error("MATCHING_RECEIPT");
         }
         replaceAttempt(storage, request);

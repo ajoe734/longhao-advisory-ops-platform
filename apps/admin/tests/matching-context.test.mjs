@@ -735,11 +735,10 @@ test("無引用評次在重播前再次變更，須重查原評次，不能用�
   await until(() => ui.find("以原鍵重播"));
   live = { ...incomplete, version: 3, evaluation_version: 2 };
   ui.find("以原鍵重播").click();
-  await until(() => !ui.find("以原鍵重播") && !ui.panel().textContent.includes("送出中"));
+  await until(() => ui.find(reconcileOne) || ui.posts().length > 1);
   assert.equal(ui.posts().length, 1);
-  ui.find("查詢").click();
   await ui.ready();
-  assert.ok(ui.find(reconcileOne) && !ui.find("以原鍵重播"));
+  assert.ok(ui.panel().textContent.includes("評估 2") && !ui.find("以原鍵重播"));
   ui.find(reconcileOne).click();
   await until(() => ui.find("以原鍵重播"));
   assert.ok(ui.panel().textContent.includes(commandParts(ui.posts()[0])[1]));
