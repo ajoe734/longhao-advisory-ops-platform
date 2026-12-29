@@ -1371,14 +1371,13 @@ def worker_delivery_unverified(run_id: str, worker: Mapping[str, Any], *, retain
             if reported is None:
                 return True
     if reported is None and worker.get("mode") == "antigravity" and raw_log_path:
-        log_path = Path(raw_log_path)
         try:
-            if not _antigravity_has_success(log_path):
-                return not is_terminal_worker(worker)
+            # Match the supervisor's tail reader even for long logs or mixed stderr.
             reported = worker_reported_outcome({**worker_dict, "result_path": None})
+            if reported is None:
+                # Only a complete log can rule out a missing or malformed delivery.
+                return _antigravity_has_success(Path(raw_log_path)) or not is_terminal_worker(worker)
         except (OSError, ValueError, RecursionError, AttributeError):
-            return True
-        if reported is None:
             return True
 
     if reported is not None:
