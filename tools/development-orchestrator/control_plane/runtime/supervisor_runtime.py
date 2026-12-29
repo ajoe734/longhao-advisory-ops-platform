@@ -3045,7 +3045,8 @@ def _run_name_has_traces(config: dict[str, Any], run_id: str, lease_id: str | No
     if lease_id is None or not run_name_is_taken(config, run_id, lease_id):
         return False
     try:
-        board, approvals = _load_dispatch_board(config), _read_approvals(config)
+        board = _load_dispatch_board(config)
+        approvals = _read_approvals(config) if (config.get("paths") or {}).get("approval_queue") else {}
     except (OSError, ValueError):
         return True
     return board is None or any(

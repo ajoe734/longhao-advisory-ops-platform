@@ -1589,20 +1589,22 @@ def _run_lease(
     reservation. If an earlier run had the same name, only the reservation tells
     the two apart, so whoever does not name it is taken for the earlier one.
     """
-    runs = [(key, record, tracked, str(record.get("reservation_id") or "")) for key, record, tracked in _runs_on_file(runtime_state)]
-    needs_reservation = {reservation for _, record, _, reservation in runs if record.get("name_used_before")}
-    if run_was_dropped(runtime_state, run_id) and run_id not in needs_reservation:
+    if run_was_dropped(runtime_state, run_id) and not any(
+        record.get("name_used_before") and record.get("reservation_id") == run_id for _, record, _ in _runs_on_file(runtime_state)
+    ):
         return "ended", run_id, {}
     standing, name, found = None, run_id, {}
-    for key, record, tracked, reservation in runs:
+    for key, record, tracked in _runs_on_file(runtime_state):
+        reservation = str(record.get("reservation_id") or "")
         names = {key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, key, record)}
         if record.get("name_used_before"):
             names.add(reservation)
         if run_id not in names and (not lease_id or lease_id not in names):
             continue
-        given = {run_id, lease_id}
         now = _standing(key, record, tasks_by_id, tracked=tracked)
-        if reservation not in given and (record.get("name_used_before") or lease_id and reservation and key != lease_id):
+        if reservation not in (run_id, lease_id) and (
+            record.get("name_used_before") or lease_id and reservation and key != lease_id
+        ):
             now = "ended"  # That was another delivery.
         if now == "live":
             return now, key, record

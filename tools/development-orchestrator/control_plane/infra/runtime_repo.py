@@ -1754,8 +1754,10 @@ def _merge_evidence(
             continue
         record = mine[run_id]
         # An end another writer accounted for stays accounted for, and what another delivery of that name owes stays owed.
-        if is_other_delivery(record, theirs) or known.get(run_id) == _lease_digest(record) or known.get(run_id) != _lease_digest(theirs) and (
-            _is_pinned_pruned_evidence(run_id, record) or not _is_pinned_pruned_evidence(run_id, theirs)
+        if (
+            is_other_delivery(record, theirs) or known.get(run_id) == _lease_digest(record)
+            or known.get(run_id) != _lease_digest(theirs)
+            and (_is_pinned_pruned_evidence(run_id, record) or not _is_pinned_pruned_evidence(run_id, theirs))
         ):
             evidence[run_id] = theirs
     return evidence
@@ -2092,6 +2094,14 @@ def _may_take_its_name(run_id: str, known: Mapping[str, Any] | None, launched: M
     )
 
 
+def _has_left_for_good(known: Mapping[str, Any] | None) -> bool:
+    """Whether nobody can speak for this run any more: its process reported its own end, and that was taken over.
+
+    Whoever reads the payload of an inbox can come back to it at any time.
+    """
+    return known is not None and bool(known.get("consumed_result_id")) and known.get("mode") != "file_inbox"
+
+
 def run_was_dropped(state: Any, run_id: str) -> bool:
     """Whether this run has ended, and its record is gone from both histories."""
     return _run_mark(run_id) in _ended_runs(state)
@@ -2125,8 +2135,9 @@ def open_worker_lease(
     second time, unless it is the very one that reservation has become.
 
     The launch can also have reported the name of an earlier run of the card that
-    has nothing left. Then the name alone does not say any more which of the two
-    is meant, so the lease is marked and the reservation says it. What goes by the
+    has nothing left. Unless that one is known to have left, the name alone does
+    not say any more which of the two is meant, so the lease is marked and the
+    reservation says it. What goes by the
     name alone, a receipt or an approval, would count for both: with
     ``name_has_traces`` there is some, and the name cannot be used again.
 
@@ -2145,12 +2156,11 @@ def open_worker_lease(
         if disk_state.on_disk and replace_run_id and not _is_launching(workers.get(replace_run_id)):
             raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
         if disk_state.on_disk and _is_name_of_another_run(disk_state, run_id, replace_run_id):
-            if (
-                not replace_run_id or name_has_traces
-                or not _may_take_its_name(run_id, recorded_run(disk_state, run_id), worker_record)
-            ):
+            known = recorded_run(disk_state, run_id)
+            if not replace_run_id or name_has_traces or not _may_take_its_name(run_id, known, worker_record):
                 raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
-            worker_record["name_used_before"] = True
+            if not _has_left_for_good(known):
+                worker_record["name_used_before"] = True
         if replace_run_id and replace_run_id != run_id:
             workers.pop(replace_run_id, None)
             disk_state.released.add(replace_run_id)

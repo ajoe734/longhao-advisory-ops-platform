@@ -11517,6 +11517,25 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         case._r4_reload_and_save(cfg)
                         self.assertFalse(case._r20_start(cfg)[0])
 
+    def test_r20_finding3_a_process_that_reported_its_end_leaves_its_name(self) -> None:
+        b = "UX5-BONUS"
+        for mode, free in (("codex", True), ("file_inbox", False)):
+            with self.subTest(mode=mode):
+                cfg = self._r20_moved_board(f"r20-f3-{mode}")
+                self.assertTrue(self._r19_start_as(cfg, "run-a", pid=None)[0])
+                old = self._r4_disk_workers()["run-a"]["reservation_id"]
+                self._r9_lease(cfg, "run-a", status="completed", mode=mode, consumed_result_id="outcome:run-a:0")
+                late = runtime_repo.load_runtime_state(cfg)
+                self.assertTrue(self._r19_start_as(cfg, "run-a", pid=os.getpid())[0])
+                new = self._r4_disk_workers()["run-a"]["reservation_id"]
+                self._r8_refused(
+                    cfg, "progress", [b, "Still here"], AI_NAME="Codex2", ORCH_RUN_ID="run-a", ORCH_DISPATCH_LEASE_ID=old,
+                )
+                for _ in range(2):
+                    self.assertEqual(self._r19_writers(cfg, "run-a"), ["run-a"] if free else [])
+                    runtime_repo.save_runtime_state(cfg, late)
+                    self.assertEqual(self._r4_disk_workers()["run-a"]["reservation_id"], new)
+
     def test_r20_finding3_a_name_with_receipts_or_approvals_is_not_used_again(self) -> None:
         b = "UX5-BONUS"
         for trace in ("progress", "final", "approval", "result"):
