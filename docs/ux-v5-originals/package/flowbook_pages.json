@@ -1,0 +1,1332 @@
+{
+  "document": "Longhao_UX_v5_Flowbook.pdf",
+  "format": "A3 橫式",
+  "kind": "流程圖冊",
+  "uc": {
+    "UC-01": {
+      "title": "網站資料接收、客戶核對與更正",
+      "first_page": 11,
+      "last_page": 15
+    },
+    "UC-02": {
+      "title": "既有模型組合目錄與上架生命週期",
+      "first_page": 16,
+      "last_page": 19
+    },
+    "UC-03": {
+      "title": "適合度、既有組合匹配與重評",
+      "first_page": 20,
+      "last_page": 23
+    },
+    "UC-04": {
+      "title": "申辦、契約承接、付款與權益啟用",
+      "first_page": 24,
+      "last_page": 29
+    },
+    "UC-05": {
+      "title": "Pantheon 決策接收、來源校驗與研究關聯",
+      "first_page": 30,
+      "last_page": 34
+    },
+    "UC-06": {
+      "title": "研究檢視、可選外部編修與退修",
+      "first_page": 35,
+      "last_page": 39
+    },
+    "UC-07": {
+      "title": "帳號關聯簽署與自動發布",
+      "first_page": 40,
+      "last_page": 44
+    },
+    "UC-08": {
+      "title": "研究共用庫、建議交付、回執與更正撤回",
+      "first_page": 45,
+      "last_page": 50
+    },
+    "UC-09": {
+      "title": "會員專屬組合啟用、資料授權與維護",
+      "first_page": 51,
+      "last_page": 54
+    },
+    "UC-10": {
+      "title": "專屬建議、研究依據與客戶實際結果",
+      "first_page": 55,
+      "last_page": 60
+    },
+    "UC-11": {
+      "title": "業務機會的產生、排除與聯絡依據",
+      "first_page": 61,
+      "last_page": 75
+    },
+    "UC-12": {
+      "title": "分派、實際轉換歸屬與業務成效",
+      "first_page": 76,
+      "last_page": 88
+    },
+    "UC-13": {
+      "title": "核定服務方案、內部價值評估與固定顧問費報價",
+      "first_page": 89,
+      "last_page": 99
+    },
+    "UC-14": {
+      "title": "顧問履約、客服分流與服務成本",
+      "first_page": 100,
+      "last_page": 110
+    },
+    "UC-15": {
+      "title": "財會與獎金：收款、收入、支出、結算",
+      "first_page": 111,
+      "last_page": 122
+    },
+    "UC-16": {
+      "title": "終止、退款與拒付",
+      "first_page": 123,
+      "last_page": 127
+    },
+    "UC-17": {
+      "title": "AML受限例外與申報",
+      "first_page": 128,
+      "last_page": 132
+    },
+    "UC-18": {
+      "title": "廣告、活動素材與制度改版",
+      "first_page": 133,
+      "last_page": 136
+    },
+    "UC-19": {
+      "title": "人員資格、訓練、個人交易與利益衝突",
+      "first_page": 137,
+      "last_page": 140
+    },
+    "UC-20": {
+      "title": "獨立稽核、證據與缺失改善",
+      "first_page": 141,
+      "last_page": 144
+    },
+    "UC-21": {
+      "title": "權限、系統營運、資安個資與經營分析",
+      "first_page": 145,
+      "last_page": 154
+    }
+  },
+  "scenarios": {
+    "UC-01-A": {
+      "title": "完整註冊資料到達與必要核對",
+      "uc": "UC-01",
+      "first_page": 12,
+      "last_page": 12
+    },
+    "UC-01-B": {
+      "title": "網站有檔案但後台未同步",
+      "uc": "UC-01",
+      "first_page": 13,
+      "last_page": 13
+    },
+    "UC-01-C": {
+      "title": "資料不一致更正及重審",
+      "uc": "UC-01",
+      "first_page": 14,
+      "last_page": 14
+    },
+    "UC-01-D": {
+      "title": "疑似重複註冊與主檔關聯",
+      "uc": "UC-01",
+      "first_page": 15,
+      "last_page": 15
+    },
+    "UC-02-A": {
+      "title": "新模型資料核對與核定上架",
+      "uc": "UC-02",
+      "first_page": 17,
+      "last_page": 17
+    },
+    "UC-02-B": {
+      "title": "描述更新、風險變動與重新匹配",
+      "uc": "UC-02",
+      "first_page": 18,
+      "last_page": 18
+    },
+    "UC-02-C": {
+      "title": "暫停模型與恢復訂閱",
+      "uc": "UC-02",
+      "first_page": 19,
+      "last_page": 19
+    },
+    "UC-03-A": {
+      "title": "有效資料匹配可訂閱既有組合",
+      "uc": "UC-03",
+      "first_page": 21,
+      "last_page": 21
+    },
+    "UC-03-B": {
+      "title": "沒有合適組合與事實錯誤更正",
+      "uc": "UC-03",
+      "first_page": 22,
+      "last_page": 22
+    },
+    "UC-03-C": {
+      "title": "風險與需求變動後的重評",
+      "uc": "UC-03",
+      "first_page": 23,
+      "last_page": 23
+    },
+    "UC-04-A": {
+      "title": "新申辦成立並於約定日期啟用",
+      "uc": "UC-04",
+      "first_page": 25,
+      "last_page": 25
+    },
+    "UC-04-B": {
+      "title": "不承接、補正與已付款處理",
+      "uc": "UC-04",
+      "first_page": 26,
+      "last_page": 26
+    },
+    "UC-04-C": {
+      "title": "已具權益但網站開通未知或失敗",
+      "uc": "UC-04",
+      "first_page": 27,
+      "last_page": 27
+    },
+    "UC-04-D": {
+      "title": "增購、續約與指定契約終止",
+      "uc": "UC-04",
+      "first_page": 28,
+      "last_page": 29
+    },
+    "UC-05-A": {
+      "title": "新模型決策進入分析師待辦",
+      "uc": "UC-05",
+      "first_page": 31,
+      "last_page": 31
+    },
+    "UC-05-B": {
+      "title": "重送事件與相同編號內容衝突",
+      "uc": "UC-05",
+      "first_page": 32,
+      "last_page": 32
+    },
+    "UC-05-C": {
+      "title": "來源缺證、過期或撤銷",
+      "uc": "UC-05",
+      "first_page": 33,
+      "last_page": 33
+    },
+    "UC-05-D": {
+      "title": "重用共通研究而不為每位會員重做報告",
+      "uc": "UC-05",
+      "first_page": 34,
+      "last_page": 34
+    },
+    "UC-06-A": {
+      "title": "原稿不修改，完成實質檢視",
+      "uc": "UC-06",
+      "first_page": 36,
+      "last_page": 36
+    },
+    "UC-06-B": {
+      "title": "下載、外部工具編修、上傳及差異確認",
+      "uc": "UC-06",
+      "first_page": 37,
+      "last_page": 37
+    },
+    "UC-06-C": {
+      "title": "退回補充、再次覆核與不採用",
+      "uc": "UC-06",
+      "first_page": 38,
+      "last_page": 38
+    },
+    "UC-06-D": {
+      "title": "審查中出現重大新資訊或資格改變",
+      "uc": "UC-06",
+      "first_page": 39,
+      "last_page": 39
+    },
+    "UC-07-A": {
+      "title": "本人確認成功，自動發布後解除交付依賴",
+      "uc": "UC-07",
+      "first_page": 41,
+      "last_page": 41
+    },
+    "UC-07-B": {
+      "title": "簽署逾時未知、明確失敗及安全重試",
+      "uc": "UC-07",
+      "first_page": 42,
+      "last_page": 42
+    },
+    "UC-07-C": {
+      "title": "簽署成功但報告發布或可讀檢查失敗",
+      "uc": "UC-07",
+      "first_page": 43,
+      "last_page": 43
+    },
+    "UC-07-D": {
+      "title": "具體批次確認與部分項目排除",
+      "uc": "UC-07",
+      "first_page": 44,
+      "last_page": 44
+    },
+    "UC-08-A": {
+      "title": "共用研究發布後，依不同權益交付建議",
+      "uc": "UC-08",
+      "first_page": 46,
+      "last_page": 46
+    },
+    "UC-08-B": {
+      "title": "部分交付失敗或未知，查原筆後恢復",
+      "uc": "UC-08",
+      "first_page": 47,
+      "last_page": 47
+    },
+    "UC-08-C": {
+      "title": "已發布內容更正、撤回與受影響通知",
+      "uc": "UC-08",
+      "first_page": 48,
+      "last_page": 49
+    },
+    "UC-08-D": {
+      "title": "研究下載連結、歷史版本與私密隔離",
+      "uc": "UC-08",
+      "first_page": 50,
+      "last_page": 50
+    },
+    "UC-09-A": {
+      "title": "有效專屬服務建立資料與 agent 參照",
+      "uc": "UC-09",
+      "first_page": 52,
+      "last_page": 52
+    },
+    "UC-09-B": {
+      "title": "持倉資料過期、矛盾與恢復",
+      "uc": "UC-09",
+      "first_page": 53,
+      "last_page": 53
+    },
+    "UC-09-C": {
+      "title": "撤回資料授權或專屬服務終止",
+      "uc": "UC-09",
+      "first_page": 54,
+      "last_page": 54
+    },
+    "UC-10-A": {
+      "title": "共通研究支撐具體專屬建議",
+      "uc": "UC-10",
+      "first_page": 56,
+      "last_page": 56
+    },
+    "UC-10-B": {
+      "title": "私人交付、會員自主採納與執行回報",
+      "uc": "UC-10",
+      "first_page": 57,
+      "last_page": 58
+    },
+    "UC-10-C": {
+      "title": "實際客戶結果、資料更正與內部價值評估",
+      "uc": "UC-10",
+      "first_page": 59,
+      "last_page": 60
+    },
+    "UC-11-A": {
+      "title": "S01 留資與 S02 活動後聯絡：先確認用途，再建立機會",
+      "uc": "UC-11",
+      "first_page": 64,
+      "last_page": 65
+    },
+    "UC-11-B": {
+      "title": "S03 線上會員升標準：從實際互動需求建立候選",
+      "uc": "UC-11",
+      "first_page": 66,
+      "last_page": 67
+    },
+    "UC-11-C": {
+      "title": "S04 標準升親帶：需求、承接能力與適合度一起看",
+      "uc": "UC-11",
+      "first_page": 68,
+      "last_page": 69
+    },
+    "UC-11-D": {
+      "title": "S05 續約與 S06 年度回顧：同一契約兩種工作目的",
+      "uc": "UC-11",
+      "first_page": 70,
+      "last_page": 71
+    },
+    "UC-11-E": {
+      "title": "S07 客戶主動要求：服務詢問先分流，再形成商機",
+      "uc": "UC-11",
+      "first_page": 72,
+      "last_page": 73
+    },
+    "UC-11-F": {
+      "title": "自動續約正常流、扣款障礙排除與留存分流",
+      "uc": "UC-11",
+      "first_page": 74,
+      "last_page": 75
+    },
+    "UC-12-A": {
+      "title": "同來源分層分派與離職交接",
+      "uc": "UC-12",
+      "first_page": 77,
+      "last_page": 78
+    },
+    "UC-12-B": {
+      "title": "聯絡結果、暫緩與承諾追蹤",
+      "uc": "UC-12",
+      "first_page": 79,
+      "last_page": 80
+    },
+    "UC-12-C": {
+      "title": "實際促成歸屬、爭議裁定與退費獎金調整",
+      "uc": "UC-12",
+      "first_page": 81,
+      "last_page": 82
+    },
+    "UC-12-D": {
+      "title": "整批客戶績效與事前預期比較",
+      "uc": "UC-12",
+      "first_page": 83,
+      "last_page": 84
+    },
+    "UC-12-E": {
+      "title": "規則品質檢討、試算與受控改版",
+      "uc": "UC-12",
+      "first_page": 85,
+      "last_page": 86
+    },
+    "UC-12-F": {
+      "title": "公司名單回收、認領與合格再開發",
+      "uc": "UC-12",
+      "first_page": 87,
+      "last_page": 88
+    },
+    "UC-13-A": {
+      "title": "建立方案、成本驗證與容量核准",
+      "uc": "UC-13",
+      "first_page": 90,
+      "last_page": 91
+    },
+    "UC-13-B": {
+      "title": "內部價值評估：同服務下期調價或真實升級",
+      "uc": "UC-13",
+      "first_page": 92,
+      "last_page": 93
+    },
+    "UC-13-C": {
+      "title": "固定報價核定、退回與客戶明確同意",
+      "uc": "UC-13",
+      "first_page": 94,
+      "last_page": 95
+    },
+    "UC-13-D": {
+      "title": "升級或續約成立：權益、收入、歸屬與成本同步銜接",
+      "uc": "UC-13",
+      "first_page": 96,
+      "last_page": 97
+    },
+    "UC-13-E": {
+      "title": "拒絕、過期、撤回與保留原價",
+      "uc": "UC-13",
+      "first_page": 98,
+      "last_page": 99
+    },
+    "UC-14-A": {
+      "title": "契約主動服務：年度回顧與約定顧問會議",
+      "uc": "UC-14",
+      "first_page": 101,
+      "last_page": 102
+    },
+    "UC-14-B": {
+      "title": "客戶被動專業提問：原權益履約與新建議分流",
+      "uc": "UC-14",
+      "first_page": 103,
+      "last_page": 104
+    },
+    "UC-14-C": {
+      "title": "行政客服：帳務、登入與交付問題共用原案",
+      "uc": "UC-14",
+      "first_page": 105,
+      "last_page": 106
+    },
+    "UC-14-D": {
+      "title": "申訴、補救、退款與獨立檢視",
+      "uc": "UC-14",
+      "first_page": 107,
+      "last_page": 108
+    },
+    "UC-14-E": {
+      "title": "會員活動履約、後續需求與成本效益",
+      "uc": "UC-14",
+      "first_page": 109,
+      "last_page": 110
+    },
+    "UC-15-A": {
+      "title": "契約應收與金流、銀行三方對帳",
+      "uc": "UC-15",
+      "first_page": 114,
+      "last_page": 114
+    },
+    "UC-15-B": {
+      "title": "按履約期間認列與憑證調整",
+      "uc": "UC-15",
+      "first_page": 115,
+      "last_page": 115
+    },
+    "UC-15-C": {
+      "title": "供應商請款、驗收、應付與出款",
+      "uc": "UC-15",
+      "first_page": 116,
+      "last_page": 116
+    },
+    "UC-15-D": {
+      "title": "獎金試算、獨立核准、發放及追調",
+      "uc": "UC-15",
+      "first_page": 117,
+      "last_page": 118
+    },
+    "UC-15-E": {
+      "title": "預算、費用分攤、資產與營業保證金管理",
+      "uc": "UC-15",
+      "first_page": 119,
+      "last_page": 119
+    },
+    "UC-15-F": {
+      "title": "月結、會計匯出及關帳後更正",
+      "uc": "UC-15",
+      "first_page": 120,
+      "last_page": 120
+    },
+    "UC-15-G": {
+      "title": "獎金政策A/B成本試算、補正與獨立核定",
+      "uc": "UC-15",
+      "first_page": 121,
+      "last_page": 122
+    },
+    "UC-16-A": {
+      "title": "終止生效、退費核准與款項分開追蹤",
+      "uc": "UC-16",
+      "first_page": 124,
+      "last_page": 125
+    },
+    "UC-16-B": {
+      "title": "重複扣款或溢收退回且保留原服務",
+      "uc": "UC-16",
+      "first_page": 126,
+      "last_page": 126
+    },
+    "UC-16-C": {
+      "title": "退款結果未知、明確失敗與拒付回覆",
+      "uc": "UC-16",
+      "first_page": 127,
+      "last_page": 127
+    },
+    "UC-17-A": {
+      "title": "建立關係與週期／名單更新的自動檢核及例外",
+      "uc": "UC-17",
+      "first_page": 129,
+      "last_page": 129
+    },
+    "UC-17-B": {
+      "title": "第三人付款／異常退款的EDD與分層處置",
+      "uc": "UC-17",
+      "first_page": 130,
+      "last_page": 130
+    },
+    "UC-17-C": {
+      "title": "可疑事項判斷、核決、外部申報及補正",
+      "uc": "UC-17",
+      "first_page": 131,
+      "last_page": 131
+    },
+    "UC-17-D": {
+      "title": "新證據複核、解除限制與證據留存",
+      "uc": "UC-17",
+      "first_page": 132,
+      "last_page": 132
+    },
+    "UC-18-A": {
+      "title": "素材送審、退修與核准版本使用",
+      "uc": "UC-18",
+      "first_page": 134,
+      "last_page": 134
+    },
+    "UC-18-B": {
+      "title": "活動／通路使用證據、申報與撤回",
+      "uc": "UC-18",
+      "first_page": 135,
+      "last_page": 135
+    },
+    "UC-18-C": {
+      "title": "產品或規範改變引發制度與契約改版",
+      "uc": "UC-18",
+      "first_page": 136,
+      "last_page": 136
+    },
+    "UC-19-A": {
+      "title": "到職、異動、資格失效與合格代理",
+      "uc": "UC-19",
+      "first_page": 138,
+      "last_page": 138
+    },
+    "UC-19-B": {
+      "title": "必要訓練指派、補證與職務缺口",
+      "uc": "UC-19",
+      "first_page": 139,
+      "last_page": 139
+    },
+    "UC-19-C": {
+      "title": "個人交易申報、利益衝突與研究迴避",
+      "uc": "UC-19",
+      "first_page": 140,
+      "last_page": 140
+    },
+    "UC-20-A": {
+      "title": "核定計畫、完整母體與獨立抽樣",
+      "uc": "UC-20",
+      "first_page": 142,
+      "last_page": 142
+    },
+    "UC-20-B": {
+      "title": "原證據取用、缺口與查核結論",
+      "uc": "UC-20",
+      "first_page": 143,
+      "last_page": 143
+    },
+    "UC-20-C": {
+      "title": "改善提交、獨立複查、展延與再發",
+      "uc": "UC-20",
+      "first_page": 144,
+      "last_page": 144
+    },
+    "UC-21-A": {
+      "title": "到職、調職、代理授權與定期複核",
+      "uc": "UC-21",
+      "first_page": 146,
+      "last_page": 146
+    },
+    "UC-21-B": {
+      "title": "離職生效即撤權、會話停用與未完工作交接",
+      "uc": "UC-21",
+      "first_page": 147,
+      "last_page": 147
+    },
+    "UC-21-C": {
+      "title": "外部結果未知、版本衝突及安全恢復",
+      "uc": "UC-21",
+      "first_page": 148,
+      "last_page": 148
+    },
+    "UC-21-D": {
+      "title": "資安事件圍堵、保全、通報與恢復",
+      "uc": "UC-21",
+      "first_page": 149,
+      "last_page": 149
+    },
+    "UC-21-E": {
+      "title": "個資查詢、更正、停止利用或刪除請求",
+      "uc": "UC-21",
+      "first_page": 150,
+      "last_page": 150
+    },
+    "UC-21-F": {
+      "title": "供應商接入、範圍變更與退出",
+      "uc": "UC-21",
+      "first_page": 151,
+      "last_page": 151
+    },
+    "UC-21-G": {
+      "title": "備份、隔離復原演練與營運恢復驗證",
+      "uc": "UC-21",
+      "first_page": 152,
+      "last_page": 152
+    },
+    "UC-21-H": {
+      "title": "同口徑經營分析、來源下鑽與改善驗證",
+      "uc": "UC-21",
+      "first_page": 153,
+      "last_page": 154
+    }
+  },
+  "screens": {},
+  "overview": {
+    "E2E-01": {
+      "title": "註冊到可用服務：只處理需要人的工作",
+      "first_page": 4,
+      "last_page": 4
+    },
+    "E2E-02": {
+      "title": "Pantheon 到會員：依據可讀後才交付建議",
+      "first_page": 5,
+      "last_page": 5
+    },
+    "E2E-03": {
+      "title": "商業機會到實現貢獻",
+      "first_page": 6,
+      "last_page": 6
+    },
+    "E2E-04": {
+      "title": "服務與客服：同一問題一路處理",
+      "first_page": 7,
+      "last_page": 7
+    },
+    "E2E-05": {
+      "title": "契約終止與退款：兩條獨立狀態軸",
+      "first_page": 8,
+      "last_page": 8
+    },
+    "E2E-06": {
+      "title": "控制、例外與獨立查核",
+      "first_page": 9,
+      "last_page": 9
+    },
+    "E2E-07": {
+      "title": "所有外部未知結果的恢復規則",
+      "first_page": 10,
+      "last_page": 10
+    }
+  },
+  "rules": {
+    "UC-11:source_rules": {
+      "title": "來源篩選完整條件",
+      "first_page": 62,
+      "last_page": 63
+    },
+    "UC-15:commission_rules": {
+      "title": "業績與獎金規則",
+      "first_page": 112,
+      "last_page": 113
+    }
+  },
+  "pages_total": 154,
+  "graph_rendering": [
+    {
+      "id": "E2E-01",
+      "page": 4,
+      "effective_node_font": 13.01
+    },
+    {
+      "id": "E2E-02",
+      "page": 5,
+      "effective_node_font": 13.39
+    },
+    {
+      "id": "E2E-03",
+      "page": 6,
+      "effective_node_font": 11.32
+    },
+    {
+      "id": "E2E-04",
+      "page": 7,
+      "effective_node_font": 11.88
+    },
+    {
+      "id": "E2E-05",
+      "page": 8,
+      "effective_node_font": 12.48
+    },
+    {
+      "id": "E2E-06",
+      "page": 9,
+      "effective_node_font": 12.93
+    },
+    {
+      "id": "E2E-07",
+      "page": 10,
+      "effective_node_font": 13.16
+    },
+    {
+      "id": "UC-01-A",
+      "page": 12,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-01-B",
+      "page": 13,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-01-C",
+      "page": 14,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-01-D",
+      "page": 15,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-02-A",
+      "page": 17,
+      "effective_node_font": 11.11
+    },
+    {
+      "id": "UC-02-B",
+      "page": 18,
+      "effective_node_font": 11.31
+    },
+    {
+      "id": "UC-02-C",
+      "page": 19,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-03-A",
+      "page": 21,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-03-B",
+      "page": 22,
+      "effective_node_font": 11.62
+    },
+    {
+      "id": "UC-03-C",
+      "page": 23,
+      "effective_node_font": 12.08
+    },
+    {
+      "id": "UC-04-A",
+      "page": 25,
+      "effective_node_font": 11.51
+    },
+    {
+      "id": "UC-04-B",
+      "page": 26,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-04-C",
+      "page": 27,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-04-D",
+      "page": 28,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-04-D",
+      "page": 29,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-05-A",
+      "page": 31,
+      "effective_node_font": 13.76
+    },
+    {
+      "id": "UC-05-B",
+      "page": 32,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-05-C",
+      "page": 33,
+      "effective_node_font": 11.99
+    },
+    {
+      "id": "UC-05-D",
+      "page": 34,
+      "effective_node_font": 13.11
+    },
+    {
+      "id": "UC-06-A",
+      "page": 36,
+      "effective_node_font": 13.41
+    },
+    {
+      "id": "UC-06-B",
+      "page": 37,
+      "effective_node_font": 13.94
+    },
+    {
+      "id": "UC-06-C",
+      "page": 38,
+      "effective_node_font": 12.26
+    },
+    {
+      "id": "UC-06-D",
+      "page": 39,
+      "effective_node_font": 15.04
+    },
+    {
+      "id": "UC-07-A",
+      "page": 41,
+      "effective_node_font": 13.5
+    },
+    {
+      "id": "UC-07-B",
+      "page": 42,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-07-C",
+      "page": 43,
+      "effective_node_font": 11.86
+    },
+    {
+      "id": "UC-07-D",
+      "page": 44,
+      "effective_node_font": 13.94
+    },
+    {
+      "id": "UC-08-A",
+      "page": 46,
+      "effective_node_font": 11.62
+    },
+    {
+      "id": "UC-08-B",
+      "page": 47,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-08-C",
+      "page": 48,
+      "effective_node_font": 12.8
+    },
+    {
+      "id": "UC-08-C",
+      "page": 49,
+      "effective_node_font": 12.8
+    },
+    {
+      "id": "UC-08-D",
+      "page": 50,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-09-A",
+      "page": 52,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-09-B",
+      "page": 53,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-09-C",
+      "page": 54,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-10-A",
+      "page": 56,
+      "effective_node_font": 11.7
+    },
+    {
+      "id": "UC-10-B",
+      "page": 57,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-10-B",
+      "page": 58,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-10-C",
+      "page": 59,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-10-C",
+      "page": 60,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-11-A",
+      "page": 64,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-11-A",
+      "page": 65,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-11-B",
+      "page": 66,
+      "effective_node_font": 11.62
+    },
+    {
+      "id": "UC-11-B",
+      "page": 67,
+      "effective_node_font": 11.62
+    },
+    {
+      "id": "UC-11-C",
+      "page": 68,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-11-C",
+      "page": 69,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-11-D",
+      "page": 70,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-11-D",
+      "page": 71,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-11-E",
+      "page": 72,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-11-E",
+      "page": 73,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-11-F",
+      "page": 74,
+      "effective_node_font": 10.66
+    },
+    {
+      "id": "UC-11-F",
+      "page": 75,
+      "effective_node_font": 10.66
+    },
+    {
+      "id": "UC-12-A",
+      "page": 77,
+      "effective_node_font": 11.07
+    },
+    {
+      "id": "UC-12-A",
+      "page": 78,
+      "effective_node_font": 11.07
+    },
+    {
+      "id": "UC-12-B",
+      "page": 79,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-12-B",
+      "page": 80,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-12-C",
+      "page": 81,
+      "effective_node_font": 11.87
+    },
+    {
+      "id": "UC-12-C",
+      "page": 82,
+      "effective_node_font": 11.87
+    },
+    {
+      "id": "UC-12-D",
+      "page": 83,
+      "effective_node_font": 11.77
+    },
+    {
+      "id": "UC-12-D",
+      "page": 84,
+      "effective_node_font": 11.77
+    },
+    {
+      "id": "UC-12-E",
+      "page": 85,
+      "effective_node_font": 12.08
+    },
+    {
+      "id": "UC-12-E",
+      "page": 86,
+      "effective_node_font": 12.08
+    },
+    {
+      "id": "UC-12-F",
+      "page": 87,
+      "effective_node_font": 10.31
+    },
+    {
+      "id": "UC-12-F",
+      "page": 88,
+      "effective_node_font": 10.31
+    },
+    {
+      "id": "UC-13-A",
+      "page": 90,
+      "effective_node_font": 13.33
+    },
+    {
+      "id": "UC-13-A",
+      "page": 91,
+      "effective_node_font": 13.33
+    },
+    {
+      "id": "UC-13-B",
+      "page": 92,
+      "effective_node_font": 12.27
+    },
+    {
+      "id": "UC-13-B",
+      "page": 93,
+      "effective_node_font": 12.27
+    },
+    {
+      "id": "UC-13-C",
+      "page": 94,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-13-C",
+      "page": 95,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-13-D",
+      "page": 96,
+      "effective_node_font": 14.74
+    },
+    {
+      "id": "UC-13-D",
+      "page": 97,
+      "effective_node_font": 14.74
+    },
+    {
+      "id": "UC-13-E",
+      "page": 98,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-13-E",
+      "page": 99,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-14-A",
+      "page": 101,
+      "effective_node_font": 12.67
+    },
+    {
+      "id": "UC-14-A",
+      "page": 102,
+      "effective_node_font": 12.67
+    },
+    {
+      "id": "UC-14-B",
+      "page": 103,
+      "effective_node_font": 11.26
+    },
+    {
+      "id": "UC-14-B",
+      "page": 104,
+      "effective_node_font": 11.26
+    },
+    {
+      "id": "UC-14-C",
+      "page": 105,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-14-C",
+      "page": 106,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-14-D",
+      "page": 107,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-14-D",
+      "page": 108,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-14-E",
+      "page": 109,
+      "effective_node_font": 11.74
+    },
+    {
+      "id": "UC-14-E",
+      "page": 110,
+      "effective_node_font": 11.74
+    },
+    {
+      "id": "UC-15-A",
+      "page": 114,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-15-B",
+      "page": 115,
+      "effective_node_font": 11.84
+    },
+    {
+      "id": "UC-15-C",
+      "page": 116,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-15-D",
+      "page": 117,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-15-D",
+      "page": 118,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-15-E",
+      "page": 119,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-15-F",
+      "page": 120,
+      "effective_node_font": 13.03
+    },
+    {
+      "id": "UC-15-G",
+      "page": 121,
+      "effective_node_font": 13.03
+    },
+    {
+      "id": "UC-15-G",
+      "page": 122,
+      "effective_node_font": 13.03
+    },
+    {
+      "id": "UC-16-A",
+      "page": 124,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-16-A",
+      "page": 125,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-16-B",
+      "page": 126,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-16-C",
+      "page": 127,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-17-A",
+      "page": 129,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-17-B",
+      "page": 130,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-17-C",
+      "page": 131,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-17-D",
+      "page": 132,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-18-A",
+      "page": 134,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-18-B",
+      "page": 135,
+      "effective_node_font": 11.81
+    },
+    {
+      "id": "UC-18-C",
+      "page": 136,
+      "effective_node_font": 11.53
+    },
+    {
+      "id": "UC-19-A",
+      "page": 138,
+      "effective_node_font": 12.27
+    },
+    {
+      "id": "UC-19-B",
+      "page": 139,
+      "effective_node_font": 12.27
+    },
+    {
+      "id": "UC-19-C",
+      "page": 140,
+      "effective_node_font": 11.74
+    },
+    {
+      "id": "UC-20-A",
+      "page": 142,
+      "effective_node_font": 12.52
+    },
+    {
+      "id": "UC-20-B",
+      "page": 143,
+      "effective_node_font": 11.51
+    },
+    {
+      "id": "UC-20-C",
+      "page": 144,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-21-A",
+      "page": 146,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-21-B",
+      "page": 147,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-21-C",
+      "page": 148,
+      "effective_node_font": 11.21
+    },
+    {
+      "id": "UC-21-D",
+      "page": 149,
+      "effective_node_font": 11.06
+    },
+    {
+      "id": "UC-21-E",
+      "page": 150,
+      "effective_node_font": 12.05
+    },
+    {
+      "id": "UC-21-F",
+      "page": 151,
+      "effective_node_font": 11.13
+    },
+    {
+      "id": "UC-21-G",
+      "page": 152,
+      "effective_node_font": 11.82
+    },
+    {
+      "id": "UC-21-H",
+      "page": 153,
+      "effective_node_font": 11.84
+    },
+    {
+      "id": "UC-21-H",
+      "page": 154,
+      "effective_node_font": 11.84
+    }
+  ],
+  "sha256": "e3b4d0d79739c96c42a7dc2c3935e35eadf6757c58b28c998809d0b926231e07"
+}

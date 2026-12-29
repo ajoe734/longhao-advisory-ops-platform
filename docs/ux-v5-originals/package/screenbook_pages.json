@@ -1,0 +1,780 @@
+{
+  "document": "Longhao_UX_v5_Screens.pdf",
+  "format": "A3 橫式",
+  "kind": "畫面線框與操作規格",
+  "uc": {
+    "UC-01": {
+      "title": "網站資料接收、客戶核對與更正",
+      "first_page": 10,
+      "last_page": 15
+    },
+    "UC-02": {
+      "title": "既有模型組合目錄與上架生命週期",
+      "first_page": 16,
+      "last_page": 21
+    },
+    "UC-03": {
+      "title": "適合度、既有組合匹配與重評",
+      "first_page": 22,
+      "last_page": 27
+    },
+    "UC-04": {
+      "title": "申辦、契約承接、付款與權益啟用",
+      "first_page": 28,
+      "last_page": 36
+    },
+    "UC-05": {
+      "title": "Pantheon 決策接收、來源校驗與研究關聯",
+      "first_page": 37,
+      "last_page": 42
+    },
+    "UC-06": {
+      "title": "研究檢視、可選外部編修與退修",
+      "first_page": 43,
+      "last_page": 48
+    },
+    "UC-07": {
+      "title": "帳號關聯簽署與自動發布",
+      "first_page": 49,
+      "last_page": 54
+    },
+    "UC-08": {
+      "title": "研究共用庫、建議交付、回執與更正撤回",
+      "first_page": 55,
+      "last_page": 60
+    },
+    "UC-09": {
+      "title": "會員專屬組合啟用、資料授權與維護",
+      "first_page": 61,
+      "last_page": 66
+    },
+    "UC-10": {
+      "title": "專屬建議、研究依據與客戶實際結果",
+      "first_page": 67,
+      "last_page": 72
+    },
+    "UC-11": {
+      "title": "業務機會的產生、排除與聯絡依據",
+      "first_page": 73,
+      "last_page": 81
+    },
+    "UC-12": {
+      "title": "分派、實際轉換歸屬與業務成效",
+      "first_page": 82,
+      "last_page": 93
+    },
+    "UC-13": {
+      "title": "核定服務方案、內部價值評估與固定顧問費報價",
+      "first_page": 94,
+      "last_page": 102
+    },
+    "UC-14": {
+      "title": "顧問履約、客服分流與服務成本",
+      "first_page": 103,
+      "last_page": 111
+    },
+    "UC-15": {
+      "title": "財會與獎金：收款、收入、支出、結算",
+      "first_page": 112,
+      "last_page": 126
+    },
+    "UC-16": {
+      "title": "終止、退款與拒付",
+      "first_page": 127,
+      "last_page": 135
+    },
+    "UC-17": {
+      "title": "AML受限例外與申報",
+      "first_page": 136,
+      "last_page": 144
+    },
+    "UC-18": {
+      "title": "廣告、活動素材與制度改版",
+      "first_page": 145,
+      "last_page": 153
+    },
+    "UC-19": {
+      "title": "人員資格、訓練、個人交易與利益衝突",
+      "first_page": 154,
+      "last_page": 162
+    },
+    "UC-20": {
+      "title": "獨立稽核、證據與缺失改善",
+      "first_page": 163,
+      "last_page": 171
+    },
+    "UC-21": {
+      "title": "權限、系統營運、資安個資與經營分析",
+      "first_page": 172,
+      "last_page": 183
+    }
+  },
+  "scenarios": {},
+  "screens": {
+    "S00.1": {
+      "title": "我的工作：角色工作清單",
+      "uc": "COMMON",
+      "first_page": 4,
+      "last_page": 6,
+      "wireframe_page": 4,
+      "spec_pages": [
+        5,
+        6
+      ]
+    },
+    "S00.2": {
+      "title": "客戶 360：同一客戶的工作上下文",
+      "uc": "COMMON",
+      "first_page": 7,
+      "last_page": 9,
+      "wireframe_page": 7,
+      "spec_pages": [
+        8,
+        9
+      ]
+    },
+    "S01.1": {
+      "title": "客戶 360：資料核對模式",
+      "uc": "UC-01",
+      "first_page": 10,
+      "last_page": 12,
+      "wireframe_page": 10,
+      "spec_pages": [
+        11,
+        12
+      ]
+    },
+    "S01.2": {
+      "title": "資料更正要求與重複身分判定抽屜",
+      "uc": "UC-01",
+      "first_page": 13,
+      "last_page": 15,
+      "wireframe_page": 13,
+      "spec_pages": [
+        14,
+        15
+      ]
+    },
+    "S02.1": {
+      "title": "模型目錄詳情與來源核對",
+      "uc": "UC-02",
+      "first_page": 16,
+      "last_page": 18,
+      "wireframe_page": 16,
+      "spec_pages": [
+        17,
+        18
+      ]
+    },
+    "S02.2": {
+      "title": "上架審查與服務影響確認",
+      "uc": "UC-02",
+      "first_page": 19,
+      "last_page": 21,
+      "wireframe_page": 19,
+      "spec_pages": [
+        20,
+        21
+      ]
+    },
+    "S03.1": {
+      "title": "投資屬性與模型匹配結果",
+      "uc": "UC-03",
+      "first_page": 22,
+      "last_page": 24,
+      "wireframe_page": 22,
+      "spec_pages": [
+        23,
+        24
+      ]
+    },
+    "S03.2": {
+      "title": "適合度釐清與重大變動處理抽屜",
+      "uc": "UC-03",
+      "first_page": 25,
+      "last_page": 27,
+      "wireframe_page": 25,
+      "spec_pages": [
+        26,
+        27
+      ]
+    },
+    "S04.1": {
+      "title": "申辦案件：條件與狀態總覽",
+      "uc": "UC-04",
+      "first_page": 28,
+      "last_page": 30,
+      "wireframe_page": 28,
+      "spec_pages": [
+        29,
+        30
+      ]
+    },
+    "S04.2": {
+      "title": "公司承接／退回／不承接決定抽屜",
+      "uc": "UC-04",
+      "first_page": 31,
+      "last_page": 33,
+      "wireframe_page": 31,
+      "spec_pages": [
+        32,
+        33
+      ]
+    },
+    "S04.3": {
+      "title": "契約變更、續期與終止影響抽屜",
+      "uc": "UC-04",
+      "first_page": 34,
+      "last_page": 36,
+      "wireframe_page": 34,
+      "spec_pages": [
+        35,
+        36
+      ]
+    },
+    "S05.1": {
+      "title": "決策收件與事件工作頁",
+      "uc": "UC-05",
+      "first_page": 37,
+      "last_page": 39,
+      "wireframe_page": 37,
+      "spec_pages": [
+        38,
+        39
+      ]
+    },
+    "S05.2": {
+      "title": "來源衝突、缺件與修復詳情",
+      "uc": "UC-05",
+      "first_page": 40,
+      "last_page": 42,
+      "wireframe_page": 40,
+      "spec_pages": [
+        41,
+        42
+      ]
+    },
+    "S06.1": {
+      "title": "研究工作頁：原稿檢視與適用性確認",
+      "uc": "UC-06",
+      "first_page": 43,
+      "last_page": 45,
+      "wireframe_page": 43,
+      "spec_pages": [
+        44,
+        45
+      ]
+    },
+    "S06.2": {
+      "title": "外部編修、上傳新版本及差異模式",
+      "uc": "UC-06",
+      "first_page": 46,
+      "last_page": 48,
+      "wireframe_page": 46,
+      "spec_pages": [
+        47,
+        48
+      ]
+    },
+    "S07.1": {
+      "title": "簽署前整包預覽與本人確認",
+      "uc": "UC-07",
+      "first_page": 49,
+      "last_page": 51,
+      "wireframe_page": 49,
+      "spec_pages": [
+        50,
+        51
+      ]
+    },
+    "S07.2": {
+      "title": "簽署結果、發布依賴與待查恢復",
+      "uc": "UC-07",
+      "first_page": 52,
+      "last_page": 54,
+      "wireframe_page": 52,
+      "spec_pages": [
+        53,
+        54
+      ]
+    },
+    "S08.1": {
+      "title": "發布詳情與逐會員交付工作台",
+      "uc": "UC-08",
+      "first_page": 55,
+      "last_page": 57,
+      "wireframe_page": 55,
+      "spec_pages": [
+        56,
+        57
+      ]
+    },
+    "S08.2": {
+      "title": "更正／撤回與研究連結查核模式",
+      "uc": "UC-08",
+      "first_page": 58,
+      "last_page": 60,
+      "wireframe_page": 58,
+      "spec_pages": [
+        59,
+        60
+      ]
+    },
+    "S09.1": {
+      "title": "會員專屬組合工作頁",
+      "uc": "UC-09",
+      "first_page": 61,
+      "last_page": 63,
+      "wireframe_page": 61,
+      "spec_pages": [
+        62,
+        63
+      ]
+    },
+    "S09.2": {
+      "title": "專屬服務啟用與授權變更抽屜",
+      "uc": "UC-09",
+      "first_page": 64,
+      "last_page": 66,
+      "wireframe_page": 64,
+      "spec_pages": [
+        65,
+        66
+      ]
+    },
+    "S10.1": {
+      "title": "研究工作頁：會員適用性模式",
+      "uc": "UC-10",
+      "first_page": 67,
+      "last_page": 69,
+      "wireframe_page": 67,
+      "spec_pages": [
+        68,
+        69
+      ]
+    },
+    "S10.2": {
+      "title": "專屬交付與執行結果分頁",
+      "uc": "UC-10",
+      "first_page": 70,
+      "last_page": 72,
+      "wireframe_page": 70,
+      "spec_pages": [
+        71,
+        72
+      ]
+    },
+    "S11.1": {
+      "title": "機會來源清單與篩選說明抽屜",
+      "uc": "UC-11",
+      "first_page": 73,
+      "last_page": 75,
+      "wireframe_page": 73,
+      "spec_pages": [
+        74,
+        75
+      ]
+    },
+    "S11.2": {
+      "title": "機會詳情與聯絡結果",
+      "uc": "UC-11",
+      "first_page": 76,
+      "last_page": 78,
+      "wireframe_page": 76,
+      "spec_pages": [
+        77,
+        78
+      ]
+    },
+    "S11.3": {
+      "title": "來源規則與逐筆入選證據",
+      "uc": "UC-11",
+      "first_page": 79,
+      "last_page": 81,
+      "wireframe_page": 79,
+      "spec_pages": [
+        80,
+        81
+      ]
+    },
+    "S12.1": {
+      "title": "分派與聯絡工作台",
+      "uc": "UC-12",
+      "first_page": 82,
+      "last_page": 84,
+      "wireframe_page": 82,
+      "spec_pages": [
+        83,
+        84
+      ]
+    },
+    "S12.2": {
+      "title": "成交歸屬、爭議與獎金連結",
+      "uc": "UC-12",
+      "first_page": 85,
+      "last_page": 87,
+      "wireframe_page": 85,
+      "spec_pages": [
+        86,
+        87
+      ]
+    },
+    "S12.3": {
+      "title": "來源績效、客戶貢獻與規則品質",
+      "uc": "UC-12",
+      "first_page": 88,
+      "last_page": 90,
+      "wireframe_page": 88,
+      "spec_pages": [
+        89,
+        90
+      ]
+    },
+    "S12.4": {
+      "title": "公司名單、服務涵蓋期間與認領",
+      "uc": "UC-12",
+      "first_page": 91,
+      "last_page": 93,
+      "wireframe_page": 91,
+      "spec_pages": [
+        92,
+        93
+      ]
+    },
+    "S13.1": {
+      "title": "服務方案及容量版本",
+      "uc": "UC-13",
+      "first_page": 94,
+      "last_page": 96,
+      "wireframe_page": 94,
+      "spec_pages": [
+        95,
+        96
+      ]
+    },
+    "S13.2": {
+      "title": "內部價值評估與固定報價工作頁",
+      "uc": "UC-13",
+      "first_page": 97,
+      "last_page": 99,
+      "wireframe_page": 97,
+      "spec_pages": [
+        98,
+        99
+      ]
+    },
+    "S13.3": {
+      "title": "報價核准、客戶決定與申辦銜接",
+      "uc": "UC-13",
+      "first_page": 100,
+      "last_page": 102,
+      "wireframe_page": 100,
+      "spec_pages": [
+        101,
+        102
+      ]
+    },
+    "S14.1": {
+      "title": "履約日程與待安排工作",
+      "uc": "UC-14",
+      "first_page": 103,
+      "last_page": 105,
+      "wireframe_page": 103,
+      "spec_pages": [
+        104,
+        105
+      ]
+    },
+    "S14.2": {
+      "title": "同一案件的服務／客服工作頁",
+      "uc": "UC-14",
+      "first_page": 106,
+      "last_page": 108,
+      "wireframe_page": 106,
+      "spec_pages": [
+        107,
+        108
+      ]
+    },
+    "S14.3": {
+      "title": "結案、交付證據與成本確認",
+      "uc": "UC-14",
+      "first_page": 109,
+      "last_page": 111,
+      "wireframe_page": 109,
+      "spec_pages": [
+        110,
+        111
+      ]
+    },
+    "S15.1": {
+      "title": "收款對帳差異工作頁",
+      "uc": "UC-15",
+      "first_page": 112,
+      "last_page": 114,
+      "wireframe_page": 112,
+      "spec_pages": [
+        113,
+        114
+      ]
+    },
+    "S15.2": {
+      "title": "收入認列、憑證與月結工作頁",
+      "uc": "UC-15",
+      "first_page": 115,
+      "last_page": 117,
+      "wireframe_page": 115,
+      "spec_pages": [
+        116,
+        117
+      ]
+    },
+    "S15.3": {
+      "title": "支出、應付、預算與資產工作頁",
+      "uc": "UC-15",
+      "first_page": 118,
+      "last_page": 120,
+      "wireframe_page": 118,
+      "spec_pages": [
+        119,
+        120
+      ]
+    },
+    "S15.4": {
+      "title": "獎金結算與追調工作頁",
+      "uc": "UC-15",
+      "first_page": 121,
+      "last_page": 123,
+      "wireframe_page": 121,
+      "spec_pages": [
+        122,
+        123
+      ]
+    },
+    "S15.5": {
+      "title": "獎金政策試算與核定模式",
+      "uc": "UC-15",
+      "first_page": 124,
+      "last_page": 126,
+      "wireframe_page": 124,
+      "spec_pages": [
+        125,
+        126
+      ]
+    },
+    "S16.1": {
+      "title": "契約終止與退費試算",
+      "uc": "UC-16",
+      "first_page": 127,
+      "last_page": 129,
+      "wireframe_page": 127,
+      "spec_pages": [
+        128,
+        129
+      ]
+    },
+    "S16.2": {
+      "title": "退款核准與外部結果",
+      "uc": "UC-16",
+      "first_page": 130,
+      "last_page": 132,
+      "wireframe_page": 130,
+      "spec_pages": [
+        131,
+        132
+      ]
+    },
+    "S16.3": {
+      "title": "重複收款、拒付與退款後勾稽",
+      "uc": "UC-16",
+      "first_page": 133,
+      "last_page": 135,
+      "wireframe_page": 133,
+      "spec_pages": [
+        134,
+        135
+      ]
+    },
+    "S17.1": {
+      "title": "AML例外與命中比對工作頁",
+      "uc": "UC-17",
+      "first_page": 136,
+      "last_page": 138,
+      "wireframe_page": 136,
+      "spec_pages": [
+        137,
+        138
+      ]
+    },
+    "S17.2": {
+      "title": "EDD調查與關係處置",
+      "uc": "UC-17",
+      "first_page": 139,
+      "last_page": 141,
+      "wireframe_page": 139,
+      "spec_pages": [
+        140,
+        141
+      ]
+    },
+    "S17.3": {
+      "title": "受限申報、留存與後續覆核",
+      "uc": "UC-17",
+      "first_page": 142,
+      "last_page": 144,
+      "wireframe_page": 142,
+      "spec_pages": [
+        143,
+        144
+      ]
+    },
+    "S18.1": {
+      "title": "素材版本與事前審查",
+      "uc": "UC-18",
+      "first_page": 145,
+      "last_page": 147,
+      "wireframe_page": 145,
+      "spec_pages": [
+        146,
+        147
+      ]
+    },
+    "S18.2": {
+      "title": "實際使用、活動證據與撤回",
+      "uc": "UC-18",
+      "first_page": 148,
+      "last_page": 150,
+      "wireframe_page": 148,
+      "spec_pages": [
+        149,
+        150
+      ]
+    },
+    "S18.3": {
+      "title": "制度、契約及政策改版影響頁",
+      "uc": "UC-18",
+      "first_page": 151,
+      "last_page": 153,
+      "wireframe_page": 151,
+      "spec_pages": [
+        152,
+        153
+      ]
+    },
+    "S19.1": {
+      "title": "人員資格與職務有效性",
+      "uc": "UC-19",
+      "first_page": 154,
+      "last_page": 156,
+      "wireframe_page": 154,
+      "spec_pages": [
+        155,
+        156
+      ]
+    },
+    "S19.2": {
+      "title": "訓練指派、完成證明與缺口",
+      "uc": "UC-19",
+      "first_page": 157,
+      "last_page": 159,
+      "wireframe_page": 157,
+      "spec_pages": [
+        158,
+        159
+      ]
+    },
+    "S19.3": {
+      "title": "利益衝突與個人交易受限審查",
+      "uc": "UC-19",
+      "first_page": 160,
+      "last_page": 162,
+      "wireframe_page": 160,
+      "spec_pages": [
+        161,
+        162
+      ]
+    },
+    "S20.1": {
+      "title": "年度稽核計畫與抽樣",
+      "uc": "UC-20",
+      "first_page": 163,
+      "last_page": 165,
+      "wireframe_page": 163,
+      "spec_pages": [
+        164,
+        165
+      ]
+    },
+    "S20.2": {
+      "title": "查核底稿與證據索引",
+      "uc": "UC-20",
+      "first_page": 166,
+      "last_page": 168,
+      "wireframe_page": 166,
+      "spec_pages": [
+        167,
+        168
+      ]
+    },
+    "S20.3": {
+      "title": "缺失改善、獨立複查與報告",
+      "uc": "UC-20",
+      "first_page": 169,
+      "last_page": 171,
+      "wireframe_page": 169,
+      "spec_pages": [
+        170,
+        171
+      ]
+    },
+    "S21.1": {
+      "title": "存取申請、權限定期複核與離職",
+      "uc": "UC-21",
+      "first_page": 172,
+      "last_page": 174,
+      "wireframe_page": 172,
+      "spec_pages": [
+        173,
+        174
+      ]
+    },
+    "S21.2": {
+      "title": "系統營運：整合事故、供應商與備援",
+      "uc": "UC-21",
+      "first_page": 175,
+      "last_page": 177,
+      "wireframe_page": 175,
+      "spec_pages": [
+        176,
+        177
+      ]
+    },
+    "S21.3": {
+      "title": "資安事件與個資權利受理",
+      "uc": "UC-21",
+      "first_page": 178,
+      "last_page": 180,
+      "wireframe_page": 178,
+      "spec_pages": [
+        179,
+        180
+      ]
+    },
+    "S21.4": {
+      "title": "經營分析與可追溯成效",
+      "uc": "UC-21",
+      "first_page": 181,
+      "last_page": 183,
+      "wireframe_page": 181,
+      "spec_pages": [
+        182,
+        183
+      ]
+    }
+  },
+  "overview": {},
+  "rules": {},
+  "pages_total": 183,
+  "graph_rendering": [],
+  "sha256": "98690997bf8b5c534c29bea267452442377b70aadffb2ad29de9c57db5b7cce3"
+}
