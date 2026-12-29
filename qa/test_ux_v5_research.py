@@ -2086,7 +2086,7 @@ def test_returning_author_must_confirm_current_assignment(desk, pending):
         assert desk.answer(version, desk.sign(version).json()) == "accepted"
 
 
-@pytest.mark.parametrize("fault", ["reply", "read", "disconnect", "dependency"])
+@pytest.mark.parametrize("fault", ["reply", "read", "disconnect", "dependency", "before_commit", "other_commit"])
 def test_scope_committed_retry(desk, monkeypatch, fault):
     path, *_ = make_case(desk.client, desk.world)
     before = workspace(desk.client, path)
@@ -2097,6 +2097,8 @@ def test_scope_committed_retry(desk, monkeypatch, fault):
     create = service.create_report_version
 
     def interrupted(*args, **kwargs):
+        if fault in {"before_commit", "other_commit"}:
+            raise ConnectionError()
         result = create(*args, **kwargs)
         if fault == "disconnect":
             raise ConnectionError()
@@ -2120,6 +2122,15 @@ def test_scope_committed_retry(desk, monkeypatch, fault):
         failed = desk.scope(path, draft, checked, "合成對客建議進場")
     request = failed.request
     assert failed.status_code == 503
+    if fault in {"before_commit", "other_commit"}:
+        assert len(workspace(desk.client, path).json()["versions"]) == 1
+        headers = request.headers if fault == "before_commit" else {**dict(request.headers), "idempotency-key": "other"}
+        saved = desk.client.post(request.url, headers=headers, content=request.content)
+        assert saved.status_code == 201 and saved.headers["Idempotency-Replayed"] == "false"
+        assert len(saved.json()["versions"]) == 2 and len(desk.world.modules["M08"].repository.snapshot().versions) == 1
+        if fault == "other_commit":
+            assert desk.client.post(request.url, headers=request.headers, content=request.content).status_code == 412
+        return
     assert desk.client.post(request.url, headers={**dict(request.headers), "idempotency-key": "different-key"},
                             content=request.content).status_code == 412
     retry = desk.client.post(request.url, headers=request.headers, content=request.content)
