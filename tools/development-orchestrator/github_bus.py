@@ -837,8 +837,7 @@ def clear_refusals(entry: dict[str, Any], *operations: str) -> None:
 
 
 def held_back(entry: dict[str, Any], task: dict[str, Any], reviews_read: dict[str, Any] | None) -> bool:
-    """No full check and no merge before this round read the reviews of this same handoff, nor
-    while the board refuses its CI record or invalidation."""
+    """Whether this round has yet to read the reviews of this handoff, or the board refused its evidence."""
     return (reviews_read is not None and reviews_read.get(task["id"]) != candidate_identity(task)) or any(
         refusal.get("command") == "reconcile-candidate"
         and operation != "full-check-exhausted"  # Its own retry runs inside request_full_checks.
@@ -865,8 +864,11 @@ def known_candidate_pr(bus_state: dict[str, Any], task: dict[str, Any]) -> int |
 
 
 def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
-    """Asked right before a review or command acts on a card: the board still has the handoff
-    that `task` was loaded with, and its PR, if any, is on the branch which that handoff names."""
+    """Asked right before a review or command acts on a card.
+
+    The board must still have the handoff that `task` was loaded with, and the
+    PR of that handoff, if any, must be on the branch which it names.
+    """
     number, pr_branch = known_candidate_pr(bus_state, task), ""
     if number:
         try:
