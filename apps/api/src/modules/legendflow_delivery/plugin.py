@@ -237,7 +237,7 @@ class SyntheticReportEligibility:
                 def matches(report_id, digest):
                     actual = store.content_sha256(tenant, report_id)
                     if actual is None:
-                        raise DependencyUnavailableError("report digest unavailable")
+                        raise DependencyUnavailableError("report digest unavailable", code="report_digest_missing")
                     return actual == digest
 
                 if not matches(snapshot.report_version_id, proof.content_sha256):

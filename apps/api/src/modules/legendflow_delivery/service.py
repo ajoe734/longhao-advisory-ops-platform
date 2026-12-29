@@ -1332,8 +1332,15 @@ class LegendflowDeliveryService:
                                 or not self.publications.report_readable(
                                     tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id, self._clock())):
                             reason = "report_not_readable"
-                except (DependencyUnavailableError, OSError):
-                    unavailable = dependency
+                except (DependencyUnavailableError, OSError) as exc:
+                    # A supervised resend after definitive provider rejection
+                    # authorizes only the link verified at redrive. A vanished
+                    # link stops that resend. Unsent jobs retain their retry key.
+                    if (prep.generation and isinstance(exc, DependencyUnavailableError)
+                            and exc.code == "report_digest_missing"):
+                        reason = "report_not_readable"
+                    else:
+                        unavailable = dependency
 
             def mark_sending(state: StoreState) -> JobOutcome | None:
                 # A receipt or reconciliation may have won during any authority check,
