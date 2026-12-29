@@ -32,6 +32,7 @@ from control_plane.domain.worker_lifecycle import (
 from control_plane.domain.dispatch_policy import (
     card_of_lease, cards_of_lease, claims_write_scopes, lease_fault, task_given_to,
 )
+from control_plane.infra.approval_repo import default_approval_state
 from control_plane.infra.queue_repo import load_event_queue
 from control_plane.infra.task_board_repo import parse_single_object
 from control_plane.infra.worktree_maintenance import _pid_is_alive
@@ -1115,8 +1116,9 @@ def _names_a_process(worker: Mapping[str, Any]) -> bool:
 def end_is_unknown(worker: Mapping[str, Any]) -> bool:
     """Whether only a receipt can say that this run is over.
 
-    That goes for an unsettled delivery, and for a run that was given up while it
-    was going on without ever having named a process.
+    That goes for an unsettled delivery, and for a run that never named a process
+    and was given up without having said that it was done. A report it made on
+    the way can have been taken over by then; that one says the opposite.
     """
     return delivery_is_unsettled(worker) or not _names_a_process(worker) and (
         not is_terminal_worker(worker) or bool(worker.get("given_up")) and not worker.get("settled_by_run_id")
@@ -1124,11 +1126,20 @@ def end_is_unknown(worker: Mapping[str, Any]) -> bool:
 
 
 def exit_cannot_be_seen(worker: Mapping[str, Any]) -> bool:
-    """Whether this run goes on without having named a process, so that no poll can tell when it is over.
+    """Whether this run is open and never named a process, so that no poll can tell when it is over.
 
-    One that waits for a decision or for its retry has been stopped before.
+    That goes for every status: one that was seen to stop, to wait for a decision
+    or for its retry, has had a process, and its record still names that.
     """
-    return str(worker.get("status") or "").strip().lower() in {"running", "stalled"} and end_is_unknown(worker)
+    return not is_terminal_worker(worker) and not _names_a_process(worker)
+
+
+def end_was_shown(run_id: str, worker: dict[str, Any], task: Mapping[str, Any] | None) -> bool:
+    """Whether a run that never named a process has said that it is over.
+
+    With its last receipt, or with the result file, which a process only leaves when it is done.
+    """
+    return delivery_receipt(run_id, worker, task) is not None or worker_reported_outcome(worker) is not None
 
 
 def mark_delivery_unsettled(worker: dict[str, Any]) -> None:
@@ -1171,7 +1182,14 @@ def delivery_receipt(
     snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
 
+    own_id = str(worker.get("run_id") or run_id)
+
     def accepted(receipt: Any) -> bool:
+        if (
+            isinstance(receipt, Mapping) and receipt.get("lease_id") and worker.get("reservation_id")
+            and receipt["lease_id"] not in (own_id, worker["reservation_id"])
+        ):
+            return False  # Another delivery that goes by the same name.
         if not receipt_is_ending(receipt, reviewer=metadata.get("dispatch_role") == "reviewer"):
             return False
         # Only a dispatched process has a role; an operator closing the delivery has none.
@@ -1180,7 +1198,6 @@ def delivery_receipt(
             for key in ("role", "agent")
         )
 
-    own_id = str(worker.get("run_id") or run_id)
     # One whose name says too little reports under that of its reservation.
     reservation_id = worker.get("reservation_id") if worker.get("name_used_before") else None
     for key in (own_id, worker.get("launched_run_id"), reservation_id):
@@ -1263,7 +1280,7 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
     snapshot = worker.get("request_snapshot")
     if not isinstance(snapshot, Mapping):
         return None
-    compact: dict[str, Any] = {}
+    compact: dict[str, Any] = {} if isinstance(snapshot.get("metadata", {}), Mapping) else {"metadata": None}
     for key in ("task_id", "reason"):
         if snapshot.get(key) is not None:
             compact[key] = snapshot.get(key)
@@ -1467,7 +1484,7 @@ def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: di
         if value is not None:
             record[key] = value
     compact_snapshot = _extract_pruned_snapshot_slice(worker)
-    if compact_snapshot is not None:
+    if compact_snapshot is not None or "request_snapshot" in worker:  # One that was lost is not one that never was.
         record["request_snapshot"] = compact_snapshot
     if "write_scopes" in worker and worker.get("write_scopes") is not None:
         record["write_scopes"] = deepcopy(worker.get("write_scopes"))
@@ -2025,6 +2042,19 @@ def _mark_leases(state: Mapping[str, Any], migrated: dict[str, Any], disk: Mappi
     migrated["maintenance"] = maintenance
 
 
+def _begin_approval_queue(config: dict[str, Any]) -> None:
+    """Begin with an empty queue as well, so that from then on a missing one is a lost one."""
+    if not config["paths"].get("approval_queue"):
+        return
+    path = config_path(config, "approval_queue")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(default_approval_state(), handle, indent=2)
+    except OSError:
+        pass  # It is there already, or whoever needs it will say that it is not.
+
+
 def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     """Persist ``state`` without erasing leases it was never told about, or bringing back any that ended.
 
@@ -2046,6 +2076,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
         disk = _read_disk_state(state_path, _status_file_path(config))
         if disk is None:
             _refuse_lost_state_file(state_path, _status_file_path(config), state)
+            _begin_approval_queue(config)
         _merge_disk_leases(config, state, migrated, disk or {})
         if disk is not None:
             _merge_queue_records(state, migrated, disk)
@@ -2186,7 +2217,7 @@ def _may_take_its_name(run_id: str, known: Mapping[str, Any] | None, launched: M
         return False
     return known is None or (
         card_of_lease(known) == card_of_lease(launched) and not may_still_write(known, tracked=True)
-        and not _worker_has_unresolved_deliverable(run_id, known) and _held_worktrees(known) <= _held_worktrees(launched)
+        and not end_is_unknown(known) and not _worker_has_unresolved_deliverable(run_id, known) and _held_worktrees(known) <= _held_worktrees(launched)
     )
 
 
@@ -2216,6 +2247,18 @@ def _was_made_since(run_id: str, reservation: Any) -> bool:
     except ValueError:
         return False
     return made >= reserved_at.replace(microsecond=0)
+
+
+def _may_be_forgotten_name(state: Mapping[str, Any], run_id: str, reservation: Any) -> bool:
+    """Whether ``run_id`` can be that of a run the file has forgotten, and not of the launch of this reservation alone."""
+    return (
+        recorded_run(state, run_id) is None and has_forgotten_runs(state) and not _was_made_since(run_id, reservation)
+    )
+
+
+def name_is_shared(state: Mapping[str, Any], run_id: str, lease_id: str, reservation: Any) -> bool:
+    """Whether a launch that is not on file yet reported a name that alone does not say it is meant."""
+    return _is_name_of_another_run(state, run_id, lease_id) or _may_be_forgotten_name(state, run_id, reservation)
 
 
 def run_was_dropped(state: Any, run_id: str) -> bool:
@@ -2281,10 +2324,7 @@ def open_worker_lease(
                 raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
             if not _has_left_for_good(known):
                 worker_record["name_used_before"] = True
-        elif (
-            disk_state.on_disk and replace_run_id and recorded_run(disk_state, run_id) is None
-            and has_forgotten_runs(disk_state) and not _was_made_since(run_id, workers.get(replace_run_id))
-        ):
+        elif disk_state.on_disk and replace_run_id and _may_be_forgotten_name(disk_state, run_id, workers.get(replace_run_id)):
             worker_record["name_used_before"] = True
         if replace_run_id and replace_run_id != run_id:
             workers.pop(replace_run_id, None)

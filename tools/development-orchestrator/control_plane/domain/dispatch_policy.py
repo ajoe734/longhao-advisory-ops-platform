@@ -874,13 +874,16 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
     versions is the one it was given. One that does not say where it ends could
     grant any path, whatever the other one says; that stands in the scopes as
     None, which no check takes for a path. One that is no record any more was
-    brought as well, and says nothing.
+    brought as well, and says nothing, also if it is the only one; None is for a
+    request that has no place for the card at all.
     """
     request = request if isinstance(request, Mapping) else {}
     versions = [
-        source["task"] for source in (request.get("metadata"), request) if isinstance(source, Mapping) and "task" in source
+        # Every request has metadata, so if that was lost nobody can tell what stood in it.
+        source["task"] if isinstance(source, Mapping) else None for source in (request.get("metadata", {}), request)
+        if not isinstance(source, Mapping) or "task" in source
     ]
-    if not any(isinstance(version, Mapping) for version in versions):
+    if not versions:
         return None
     brought = [version if isinstance(version, Mapping) else {} for version in versions]
     if len(brought) < 2 or all(brought[0].get(key) == brought[1].get(key) for key in _WRITE_AUTHORITY):
@@ -898,6 +901,14 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
     if first.get("mutates_canonical") != second.get("mutates_canonical"):
         given["mutates_canonical"] = True
     return given
+
+
+def task_given_to_run(lease: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The card as the request of this lease brought it; None for a lease from before requests were kept."""
+    if "request_snapshot" not in lease:
+        return None
+    request = lease["request_snapshot"]
+    return task_given_to(request) if isinstance(request, Mapping) else {}
 
 
 def lease_fault(lease: Any, *, history: bool) -> str | None:

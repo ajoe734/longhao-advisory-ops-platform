@@ -56,6 +56,7 @@ from control_plane.domain.dispatch_policy import (
     review_request_snapshot,
     resolve_dispatch_target as resolve_domain_dispatch_target,
     task_given_to,
+    task_given_to_run,
 )
 from control_plane.domain.worker_lifecycle import (
     heartbeat_lag_seconds,
@@ -149,6 +150,7 @@ from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
     end_is_unknown,
+    end_was_shown,
     exit_cannot_be_seen,
     has_forgotten_runs,
     is_other_delivery,
@@ -157,6 +159,7 @@ from control_plane.infra.runtime_repo import (
     lease_was_loaded,
     load_runtime_state,
     mark_delivery_unsettled,
+    name_is_shared,
     open_worker_lease,
     report_agrees,
     persist_worker_lease,
@@ -2575,14 +2578,14 @@ def _same_dispatch_phase(given: str | None, current: str) -> bool:
 def _write_scope_is_missing(task: Mapping[str, Any], task_map: Mapping[str, Mapping[str, Any]]) -> bool:
     """True for a writable card without scopes on a board that divides writes by scope.
 
-    Relay landing treats an empty list as "any path", so such a card would write
-    over every scope another card declares. A board where no card declares scopes
-    has nothing to protect and keeps working.
+    Relay landing takes an empty list, and anything that is no list, for "any
+    path", so such a card would write over every scope another card declares. A
+    board where no card declares scopes has nothing to protect and keeps working.
     """
-    if task.get("mutates_canonical") is False or task.get("write_scopes"):
+    if task.get("mutates_canonical") is False:
         return False
     if "write_scopes" in task:
-        return True
+        return not names_its_scopes(task)
     return any(
         bool(other.get("write_scopes"))
         and other is not task
@@ -2852,7 +2855,7 @@ def _delivery_in_the_way(
             return run_id
         if _worker_is_read_only(record):
             continue
-        versions = (task_given_to(record.get("request_snapshot")), task_map.get(other_id))
+        versions = (task_given_to_run(record), task_map.get(other_id))
         ours = task.get("write_scopes") or []
         if ours and _may_write_anywhere(*versions):
             return run_id
@@ -2949,7 +2952,10 @@ def _task_write_scope_delivery_conflict(
         return None
     if live_task is not None and live_task.get("mutates_canonical") is False:
         return None
-    if live_task is not None and _write_scope_is_missing(live_task, task_map):
+    if live_task is not None and _write_scope_is_missing(live_task, task_map) or (
+        # Whoever lands the work goes by what the request brings, also if the card is not on the board.
+        isinstance(queued_task, Mapping) and queued_task.get("write_scopes") and not names_its_scopes(queued_task)
+    ):
         return "dispatch_write_scope_missing"
 
     eff_scopes: list[str] = []
@@ -2985,13 +2991,13 @@ def _task_write_scope_delivery_conflict(
     for rid, worker in workers_to_check:
         if rid in exclude_run_ids or _worker_is_read_only(worker):
             continue
-        snap_task = task_given_to(worker.get("request_snapshot"))
+        snap_task = task_given_to_run(worker)
         other_tid = card_of_lease(worker)
         if task_id in cards_of_lease(worker):
             continue  # _same_task_delivery_conflict judges this card's own attempts.
         other_board_task = task_map.get(other_tid) if other_tid else None
         # What the attempt was given decides; the card may have turned read-only since.
-        if not snap_task and isinstance(other_board_task, Mapping) and other_board_task.get("mutates_canonical") is False:
+        if snap_task is None and isinstance(other_board_task, Mapping) and other_board_task.get("mutates_canonical") is False:
             continue
         if _may_write_anywhere(snap_task, other_board_task):
             return "resource_admission:unscoped_writer_active"
@@ -3085,6 +3091,7 @@ def _run_name_has_traces(
     lease_id, reserved_at = reservation["run_id"], parse_runtime_timestamp(reservation.get("reserved_at"))
     disk = read_state_document(config_path(config, "state_file")) or {}
     taken = run_name_is_taken(config, run_id, lease_id)
+    shared = name_is_shared(disk, run_id, lease_id, reservation)
     if not taken and (reserved_at is None or recorded_run(disk, run_id) is not None):
         return False  # An older release reserved it without saying when, or it is on file as this very launch.
 
@@ -3094,7 +3101,7 @@ def _run_name_has_traces(
 
     try:
         board = _load_dispatch_board(config)
-        approvals = _read_approvals(config) if (config.get("paths") or {}).get("approval_queue") else {}
+        approvals = _read_approvals(config, complete=shared) if (config.get("paths") or {}).get("approval_queue") else {}
         result_path = launched.get("result_path")
         has_result = not taken and has_forgotten_runs(disk) and bool(result_path) and os.path.lexists(str(result_path)) and (
             os.lstat(str(result_path)).st_mtime < reserved_at.timestamp()
@@ -3637,7 +3644,7 @@ def start_worker_for_request(
             if _writability_changed(task_payload, current_live):
                 return False, "dispatch_write_scope_changed", None
             if is_read_only_delivery and (
-                not task_payload.get("write_scopes")
+                not names_its_scopes(task_payload)
                 or (current_live or task_payload).get("mutates_canonical") is False
             ):
                 # Landing checks paths only against declared scopes, so without any it takes
@@ -6490,8 +6497,11 @@ def retry_due_workers(
         next_retry_at = parse_runtime_timestamp(worker.get("next_retry_at"))
         if next_retry_at is None or next_retry_at > now:
             continue
-        if _open_request_of(config, worker):
-            continue  # The poll goes on with what it asked for; a retry would leave that behind.
+        undecided = _open_request_of(config, worker)
+        if undecided:
+            # The poll goes on with what it asked for; a retry would leave that behind.
+            console_log(f"no retry of {worker.get('run_id')} yet: {undecided}", quiet=SUPERVISOR_LOG_QUIET)
+            continue
         queue_event_id = worker.get("queue_event_id")
         run_id = str(worker.get("run_id") or "")
         shadowed = False
@@ -7308,12 +7318,13 @@ def _open_request_of(config: dict[str, Any], worker: Mapping[str, Any]) -> str |
     """Why no other attempt may follow this one yet: it asked for something nobody has decided about.
 
     Following it would end it, and the answer would be for nobody. A request that
-    does not name its run counts unless it is about another card.
+    does not name its run counts unless it is about another card. A queue that is
+    gone, or has lost a section, does not say that there is none.
     """
     if not (config.get("paths") or {}).get("approval_queue"):
         return None
     try:
-        pending = _read_approvals(config)["pending"]
+        pending = _read_approvals(config, complete=True)["pending"]
     except (OSError, ValueError):
         return "resource_admission:approval_state_unreadable"
     names = {str(worker.get(key) or "") for key in ("run_id", "launched_run_id", "reservation_id")} - {""}
@@ -7941,7 +7952,7 @@ def _resolve_unknown_delivery(
         return track(launched, f"Recorded delivery {lease_id} from the launch result kept beside the state file.")
     found = _find_delivered_process(config, lease_id, run_id, worker)
     if found is not None:
-        adopted = {**worker, "run_id": found["ORCH_RUN_ID"], "pid": int(found["pid"]), "status": "running",
+        adopted = {**worker, "run_id": found["ORCH_RUN_ID"], "reservation_id": lease_id, "pid": int(found["pid"]), "status": "running",
                    "last_event_at": utc_now(), "worker_unit": found.get("ORCH_WORKER_UNIT") or None}
         if worker.get("adapter") == "codex":
             adopted.update(mode="codex", result_path=str(worker_result_path(config, adopted["run_id"])))
@@ -8017,6 +8028,9 @@ def poll_workers(
     stall_after = float(config.get("supervisor", {}).get("stall_after_seconds", 300))
     now = datetime.now(timezone.utc)
     provider_report = load_provider_report(config) if provider_report is None else provider_report
+    unseen = {
+        run_id: worker for run_id, worker in _dict_records(state.get("workers")).items() if exit_cannot_be_seen(worker)
+    }
     changed = retry_due_workers(config, state, provider_report, now) or changed
     changed = _settle_reaped_deliveries(state, task_map) or changed
     workers = state.setdefault("workers", {})
@@ -8030,7 +8044,6 @@ def poll_workers(
         unit_usage = worker_unit_cpu_usage(worker)
         if unit_usage is not None:
             worker_cpu_ticks[int(worker["pid"])] = unit_usage
-    unseen = [worker for worker in workers.values() if exit_cannot_be_seen(worker)]
     for run_id, worker in list(workers.items()):
         previous_last_event_at = worker.get("last_event_at")
         task = task_map.get(worker.get("task_id"), {})
@@ -8346,9 +8359,9 @@ def poll_workers(
             expected_completion_statuses=expected_completion_statuses,
             now=now,
         ) or changed
-    for worker in unseen:
-        # Whatever ended it here saw no exit. Only what the run itself reported says that it is over.
-        if is_terminal_worker(worker) and not worker.get("consumed_result_id"):
+    for run_id, worker in unseen.items():
+        # Whatever ended it here saw no exit, and what the run reported on the way is no end either.
+        if is_terminal_worker(worker) and not end_was_shown(run_id, worker, task_map.get(card_of_lease(worker))):
             worker["given_up"] = True
     if (
         changed

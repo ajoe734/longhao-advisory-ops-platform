@@ -37,6 +37,7 @@ from control_plane.domain.dispatch_policy import (
     lease_occupies_card,
     review_allows_current_merge,
     task_given_to,
+    task_given_to_run,
 )
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.worker_lifecycle import (
@@ -53,6 +54,7 @@ from control_plane.infra.runtime_repo import (
     is_inbox_delivery,
     late_result_state,
     launch_record_path,
+    name_is_shared,
     owner_is_unknown,
     read_state_document,
     receipt_is_ending,
@@ -1551,17 +1553,22 @@ def settle_delivery_hint(run_id: str, task_id: str, *, given_up: bool = False) -
     )
 
 
-def _launched_run_id(state_file: Path, lease_id: str, record: Mapping[str, Any]) -> str | None:
-    """The run id of a launch the state file has not taken over yet, if the launch left it."""
+def _launched_run_id(
+    state_file: Path, runtime_state: Mapping[str, Any], lease_id: str, record: Mapping[str, Any],
+) -> str | None:
+    """The run id of a launch the state file has not taken over yet, if the launch left it and it says who is meant."""
     if record.get("delivery_phase") != "delivering":
         return None
     try:
         launched = read_state_document(launch_record_path(state_file, lease_id))
     except (OSError, ValueError):
         return None
-    if (launched or {}).get("name_has_traces"):
-        return None  # Whoever goes by that name is of an earlier run.
-    return str((launched or {}).get("run_id") or "") or None
+    run_id = str((launched or {}).get("run_id") or "")
+    if not run_id or launched.get("name_has_traces", False) is not False or name_is_shared(
+        runtime_state, run_id, lease_id, record,
+    ):
+        return None  # Whoever goes by that name alone can be of an earlier run.
+    return run_id
 
 
 def _runs_on_file(runtime_state: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str, Any], bool]]:
@@ -1608,7 +1615,7 @@ def _run_lease(
     standing, name, found = None, run_id, {}
     for key, record, tracked in _runs_on_file(runtime_state):
         reservation = str(record.get("reservation_id") or "")
-        names = {key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, key, record)}
+        names = {key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, runtime_state, key, record)}
         if record.get("name_used_before"):
             names.add(reservation)
         if run_id not in names and (not lease_id or lease_id not in names):
@@ -1623,6 +1630,14 @@ def _run_lease(
         if now == "ended" or standing is None:
             standing, name, found = now, key, record
     return standing, name, found
+
+
+def _is_open_reservation(runtime_state: Mapping[str, Any], lease_id: str) -> bool:
+    """Whether the launch this was taken for is not on file yet under a name of its own."""
+    return any(
+        key == lease_id and tracked and record.get("delivery_phase") == "delivering"
+        for key, record, tracked in _runs_on_file(runtime_state)
+    )
 
 
 def _has_made_way(parent: Mapping[str, Any]) -> bool:
@@ -1774,6 +1789,11 @@ def guard_run_lease(
         raise SystemExit(f"Cannot verify the lease of run {run_id}: {exc}") from exc
     standing, name, lease = _run_lease(state_file, runtime_state, run_id, lease_id, tasks_by_id)
     given_up = standing == "given up"
+    if lease_id and name != lease_id and _is_open_reservation(runtime_state, lease_id):
+        raise SystemExit(
+            f"Run {run_id} is the name of an earlier run, so it does not say which of the two is meant. The delivery of this "
+            f"reservation goes by ORCH_RUN_ID={lease_id}"
+        )
     if standing == "ended" or (reported and standing != "live") or given_up and _lease_is_for_coordination(lease):
         raise SystemExit(
             f"Run {run_id} has already ended and holds no lease any more. Wait for a new dispatch; "
@@ -2098,7 +2118,7 @@ def _guard_runtime_and_approvals(
         if holds_scope and norm_protected:
             snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
             snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-            snap_task = task_given_to(snapshot)
+            snap_task = task_given_to_run(worker)
             board_matches = [lookup_tasks[tid] for tid in all_wtids if tid in lookup_tasks]
             _guard_third_party_activity(
                 snap_task,
@@ -2150,7 +2170,7 @@ def _guard_runtime_and_approvals(
             if holds_scope and norm_protected:
                 snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
                 snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-                snap_task = task_given_to(snapshot)
+                snap_task = task_given_to_run(worker)
                 board_matches = [lookup_tasks[tid] for tid in all_wtids if tid in lookup_tasks]
                 _guard_third_party_activity(
                     snap_task,
@@ -2219,7 +2239,7 @@ def _guard_runtime_and_approvals(
     pruned_records = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, dict) else None
     for records in (workers, pruned_records or {}):
         for key, record in records.items():
-            for name in {key, record.get("run_id"), record.get("launched_run_id")} - {None, ""}:
+            for name in {key, *(record.get(name) for name in ("run_id", "launched_run_id", "reservation_id"))} - {None, ""}:
                 leases.setdefault(str(name), []).append(record)
 
     if not approval_file.exists():
@@ -2253,7 +2273,10 @@ def _guard_runtime_and_approvals(
             # A card with a receipt of this run had it too, also after the run left the history.
             worker_tids |= {
                 tid for tid, card in lookup_tasks.items()
-                if isinstance(card.get("worker_outcomes"), Mapping) and worker_run_id in card["worker_outcomes"]
+                if isinstance(card.get("worker_outcomes"), Mapping) and any(
+                    worker_run_id == key or isinstance(receipt, Mapping) and worker_run_id == receipt.get("lease_id")
+                    for key, receipt in card["worker_outcomes"].items()
+                )
             }
         worker_matched = sorted(worker_tids & id_set)
         claimed_ids = worker_tids | ({item_task_id} if item_task_id else set())
