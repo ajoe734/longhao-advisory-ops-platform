@@ -58,7 +58,7 @@ export function check(row){
         result.state==='reconciliation_required' && text.includes(d.ref),'顯示原支付識別')
       need(row.blocked && lookup?.path===first.path+'/status-lookup' && lookup.method==='POST' &&
         lookup.headers['idempotency-key'] && lookup.status===200 && JSON.parse(lookup.body).external_batch_ref===d.ref &&
-        JSON.parse(lookup.result).lines?.every(l=>l.result==='paid') && row.restored?.includes('paid'),'只查原件並恢復')
+        JSON.parse(lookup.result).lines?.length>0 && JSON.parse(lookup.result).lines.every(l=>l.result==='paid') && row.restored?.includes('paid'),'只查原件並恢復')
     }else{
       need(first.path===path+'policies/'+d.policy && result.id===d.policy && text.includes(d.policy) &&
         result.state===({draft:'draft',returned:'returned',effective:'approved'})[s] &&

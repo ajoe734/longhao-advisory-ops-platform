@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {check} from './bonus.mjs'
+
+function example(){
+  const seed={policy:'policy-a',other:'policy-b',start:'2026-12-01',end:'2027-01-01'}
+  const body={policy_id:seed.policy,compare_policy_id:seed.other,period_start:seed.start,period_end:seed.end}
+  const result={basis_sha256:'shared',a:{basis_sha256:'shared'},b:{basis_sha256:'shared'},
+    snapshot:{rows:[{}]},delta:{amount:'50'},live_payable:false}
+  return {case:'comparison',seed,identity:'commission-operator',
+    text:'共同快照 試算不可付款 分拆差額 公司留存 獎金池差額 50',
+    requests:[{method:'POST',path:'/api/v1/commissions/previews',headers:{'idempotency-key':'trial'},
+      status:201,body:JSON.stringify(body),result:JSON.stringify(result)}]}
+}
+
+test('A/B needs a real response, shared basis and nonempty difference',()=>{
+  assert.deepEqual(check(example()),[])
+  for(const change of [r=>r.b.basis_sha256='other',r=>r.snapshot.rows=[],r=>r.delta.amount='0',r=>r.live_payable=true]){
+    const row=example(),response=JSON.parse(row.requests[0].result)
+    change(response)
+    row.requests[0].result=JSON.stringify(response)
+    assert.ok(check(row).length)
+  }
+})
+
+test('text alone, duplicated command, wrong role or wrong response cannot pass',()=>{
+  for(const mutate of [r=>r.requests=[],r=>r.requests.push(r.requests[0]),r=>r.identity='sales',
+    r=>r.requests[0].status=403,r=>r.text='',r=>r.requests[0].headers={}]){
+    const r=example()
+    mutate(r)
+    assert.ok(check(r).length)
+  }
+})
+
+test('unknown requires visible reference and a single successful original lookup',()=>{
+  const path='/api/v1/commissions/payout-batches/batch'
+  const row={case:'unknown',identity:'payroll-operator',seed:{batch:'batch',ref:'original'},
+    text:'發放尚有未知列，禁止重送 查原發放 reconciliation_required original',blocked:true,restored:'paid',
+    requests:[{method:'GET',path,status:200,result:'{"external_batch_ref":"original","state":"reconciliation_required"}'},
+      {method:'POST',path:path+'/status-lookup',status:200,headers:{'idempotency-key':'lookup'},
+        body:'{"external_batch_ref":"original"}',result:'{"lines":[{"result":"paid"}]}'}]}
+  assert.deepEqual(check(row),[])
+  for(const mutate of [r=>r.text=r.text.replace('original',''),r=>r.blocked=false,
+    r=>r.requests[1].body='{}',r=>r.requests.reverse(),r=>r.requests[1].result='{"lines":[]}']){
+    const copy=structuredClone(row)
+    mutate(copy)
+    assert.ok(check(copy).length)
+  }
+})
