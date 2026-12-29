@@ -20,6 +20,7 @@ from .service import _KEY_RE, _SHA_RE, ReportSignatureService, ServiceResponse, 
 QUERY = "query_original_signature"
 REVERIFY = "reverify_analyst_signature"
 BATCH = "request_signing_batch"
+BATCH_RESERVATION = "reserve_signing_batch"
 MAX_ITEMS = 20
 _ITEM_FIELDS = {"report_version_id", "version", "report_content_sha256", "bundle_manifest_sha256", "required_review_ids"}
 # Why a decision stays out of this batch. "not_reviewed" is the signer's own choice, the rest is also checked by the server.
@@ -477,12 +478,30 @@ class SigningDesk:
         receipt_key = (context.tenant_id, context.actor_id, BATCH, idempotency_key)
         batch_id = str(uuid5(NAMESPACE_URL, f"longhao:signing-batch:{context.tenant_id}:{context.actor_id}:{idempotency_key}"))
 
-        def freeze(state: StoreState) -> tuple[dict[str, Any], bool]:
-            receipt = state.idempotency.get(receipt_key)
-            if receipt is not None:
-                if receipt.request_sha256 != fingerprint:
-                    raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-                return receipt.response_value, True
+        reserved_key = (context.tenant_id, context.actor_id, BATCH_RESERVATION, idempotency_key)
+
+        def lookup(state: StoreState) -> dict[str, Any] | None:
+            receipt = state.idempotency.get(receipt_key) or state.idempotency.get(reserved_key)
+            if receipt is None:
+                return None
+            if receipt.request_sha256 != fingerprint:
+                raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
+            value = receipt.response_value
+            for row in [*value["items"], *value["exclusions"]]:
+                try:
+                    service._check_access(state, context, "request_analyst_signature", {"report_version_id": row["report_version_id"]})
+                except ConflictError:
+                    # A current business stop prevents new signing, not reading a prior receipt.
+                    continue
+            if receipt.operation == BATCH_RESERVATION:
+                raise ConflictError("query the original signing batch", code="signing_batch_pending")
+            # Legacy receipts contain only the confirmed list. Never dispatch them again.
+            return value
+
+        def freeze(state: StoreState) -> dict[str, Any] | None:
+            prior = lookup(state)
+            if prior is not None:
+                return prior
             changed = []
             for item in items:
                 try:
@@ -505,32 +524,48 @@ class SigningDesk:
             value = {"id": batch_id, "signer_id": context.actor_id, "confirmed_at": wire_time(now),
                      "items": items, "exclusions": exclusions}
             service._record_audit(state, context, BATCH, "signing_batch", batch_id, 1, correlation_id, "succeeded", None)
-            state.idempotency[receipt_key] = _CommandReceipt(
-                aggregate_id=batch_id, tenant_id=context.tenant_id, actor_id=context.actor_id, operation=BATCH,
+            state.idempotency[reserved_key] = _CommandReceipt(
+                aggregate_id=batch_id, tenant_id=context.tenant_id, actor_id=context.actor_id, operation=BATCH_RESERVATION,
                 key=idempotency_key, request_sha256=fingerprint, response_status=202, response_value=value,
                 error=None, completed_at=now, aggregate_version=1,
             )
-            return value, False
+            return None
 
-        service._verify_qualification(context, credential_id, correlation_id)
         try:
-            _, replayed = service.with_recommendations(lambda: service.repository.atomic(freeze))
+            prior = service.with_recommendations(lambda: service.repository.read(lookup))
+            if prior is None:
+                service._verify_qualification(context, credential_id, correlation_id)
+                prior = service.with_recommendations(lambda: service.repository.atomic(freeze))
         except DomainError as exc:
             service._audit_failure(context, BATCH, correlation_id, exc.code)
             raise
-        if not replayed:
-            # A repeated command only reads the batch back. An item that was not sent needs a new confirmation.
-            for number, item in enumerate(items, 1):
-                try:
-                    service.request_analyst_signature(context, item["report_version_id"], {
-                        **{name: item[name] for name in ("report_content_sha256", "bundle_manifest_sha256", "required_review_ids")},
-                        "credential_id": credential_id, "signing_intent_confirmed": True,
-                    }, expected_version=item["version"], idempotency_key=f"{batch_id}.{number}", correlation_id=correlation_id,
-                        signature_request_id=batch_request_id(batch_id, number))
-                except DomainError:
-                    continue  # Shown on its own item. The others go on.
+        if prior is not None:
+            if "state" not in prior["items"][0]:
+                prior = self.batch(context, batch_id)
+            return ServiceResponse(prior, 202, None, True)
+
+        for number, item in enumerate(items, 1):
+            try:
+                service.request_analyst_signature(context, item["report_version_id"], {
+                    **{name: item[name] for name in ("report_content_sha256", "bundle_manifest_sha256", "required_review_ids")},
+                    "credential_id": credential_id, "signing_intent_confirmed": True,
+                }, expected_version=item["version"], idempotency_key=f"{batch_id}.{number}", correlation_id=correlation_id,
+                    signature_request_id=batch_request_id(batch_id, number))
+            except DomainError:
+                continue  # Shown on its own item. The others go on.
+
         value = self.batch(context, batch_id)
-        return ServiceResponse(value, 202, None, replayed)
+
+        def complete(state: StoreState) -> None:
+            reservation = state.idempotency[reserved_key]
+            state.idempotency[receipt_key] = _CommandReceipt(
+                aggregate_id=batch_id, tenant_id=context.tenant_id, actor_id=context.actor_id, operation=BATCH,
+                key=idempotency_key, request_sha256=reservation.request_sha256, response_status=202, response_value=value,
+                error=None, completed_at=service._clock(), aggregate_version=1,
+            )
+
+        service.repository.atomic(complete)
+        return ServiceResponse(value, 202)
 
     def batch(self, context: ActorContext, batch_id: str) -> dict[str, Any]:
         """The frozen list with what became of each item."""
@@ -540,7 +575,7 @@ class SigningDesk:
 
         def read(state: StoreState) -> dict[str, Any]:
             receipt = next((row for row in state.idempotency.values()
-                            if row.tenant_id == context.tenant_id and row.operation == BATCH
+                            if row.tenant_id == context.tenant_id and row.operation in {BATCH, BATCH_RESERVATION}
                             and row.response_value["id"] == batch_id), None)
             if receipt is None or receipt.actor_id != context.actor_id and "compliance_reviewer" not in context.roles:
                 raise NotFoundError("signing batch was not found")
