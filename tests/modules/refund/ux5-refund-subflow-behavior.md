@@ -87,6 +87,18 @@ python3 -m pytest -q --runxfail --tb=line $F -k gap
 
 G2 未修：終止後財務仍沒有可追的未結項目。
 
+## UX5-SUBSCRIPTION-DEV-7　UC-16-B 的歷史重複收款
+
+六個案例要驗證同一張帳單已經收了兩筆款後，能否辨識溢收、正確退款並保留服務。[PR #711 的回歸表與第一段 refund 差異](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/711)指出，原本連開兩筆未決付款的做法會讓六例都在第二次請求收到 `409 invoice_payment_unresolved`，尚未走到退款或對帳斷言。
+
+[Desk.second](test_ux5_refund_subflow_behavior.py) 由財會人員經 `POST /api/v1/finance/payment-intents` 開第一筆付款。`charges=1` 到此已備妥付款。只有 `charges > 1` 才需重建限制生效前已存在的未決付款。這是本檔**唯一直接寫入 M14 儲存的例外**。
+
+- 第一次回呼前，`historical_checkout` 用 `InMemoryRepository.atomic` 複製同租戶、同帳單的第一筆 `pending` 付款，另給付款 ID、供應商交易識別及結帳網址，並建立對應的 `payment_provider_index`。不預填付款證據、實收金額、分錄或對帳差異。
+- 每筆都由 `Desk.notify` 以合成的 `payment-adapter` 身分送出 `POST /api/v1/webhooks/payments`。正式的 `receive_payment_webhook` 與 `_confirm_payment` 處理入帳，再由 `Desk.trace` 讀回原款。此處驗證應用程式的回呼處理，未驗外部供應商簽章。
+- [refund_candidate.py](refund_candidate.py) 的 `run` 在隔離的舊基準用 `--runxfail` 引用本檔，沒有另一套開付款邏輯。兩版產品均走同一份測資，保留 `product_gap` 的 `strict=True, raises=SpecGap`。
+
+合併後由 [UX5-SUBSCRIPTION](../../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 以普通 merge 接回這兩檔，原卡 [#688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 的 `7df6d43cddee4292f8e3760f438ca0ecea326d44` 保持凍結。UX5-REFUND-DEV-6 同步 dev 後，隨收款修正移除 G12 標記並重跑快檢。本卡未變更產品、API、事件、資料表或畫面，也未登錄母卡驗收。
+
 ## 十案對照
 
 - **已符合**：通過的測試已證明。
@@ -174,7 +186,7 @@ DEV 至 DEV-3 只涵蓋退款送核與待核畫面，沒有逐案涵蓋 UC-16。
 | 驗收項 | 結果 |
 | --- | --- |
 | 十案各有測試或缺口紀錄 | 符合。C-E02 只有缺口紀錄 |
-| 從正式入口走到終態或恢復，不改寫儲存 | 符合。業務動作都經 HTTP、回呼或背景工作，儲存只讀 |
+| 從正式入口走到終態或恢復 | 業務動作都經 HTTP、回呼或背景工作。唯一直接寫入是 UC-16-B 的歷史未決付款及其供應商索引，兩筆實收均經正式回呼 |
 | 終止後不因爭議或退款未成功恢復 | 產品符合：A-E01、A-E03 |
 | 未知時占用、拒絕同額、有權威結果才解除 | **部分符合**。占用與解除成立；餘額足夠時同額仍可送出（G15） |
 | 重複扣款退回後服務與收入保留，第二份契約款項不得誤退 | **部分符合**。退較早那筆時服務保留，跨契約退款被擋；G9、G10、G11、G13 未符合 |

@@ -1,7 +1,8 @@
 """UC-16-A to C through the assembled application: termination, refund outcome and dispute.
 
-The only direct store writes here seed historical pending checkouts and their provider index entries.
-All captures use signed callbacks. Other actions use HTTP or the background worker.
+Desk.second creates one checkout over HTTP. Its only direct store write seeds each additional
+historical pending checkout and its provider index entry. All captures go through the payment
+adapter's HTTP callback. Other actions use HTTP or the background worker.
 Identities, customers, money and the refund provider are synthetic.
 Cases already proven elsewhere are cited in ux5-refund-subflow-behavior.md, not repeated.
 
