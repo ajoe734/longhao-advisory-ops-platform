@@ -2332,9 +2332,9 @@ def locked_transfer_commit_guards(
 
     All of them are held until the commit is through: a lease, a result or a
     handoff that is saved after the last check would otherwise go unseen. The
-    order is the board, approvals, the runtime state, the event queue. Pruning
-    approvals reads the runtime state under the first of these, and saving the
-    runtime state reads the event queue under its own.
+    order is the board, approvals, the runtime state, the event queue: pruning
+    approvals reads the runtime state with their lock held, and saving the
+    runtime state reads the event queue with that one held.
     """
     env = os.environ if environ is None else environ
     state_file, approval_file, event_queue_file = _resolve_runtime_guard_paths(status_file, env)
