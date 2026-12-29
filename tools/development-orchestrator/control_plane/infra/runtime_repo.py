@@ -1128,10 +1128,18 @@ def end_is_unknown(worker: Mapping[str, Any]) -> bool:
 def exit_cannot_be_seen(worker: Mapping[str, Any]) -> bool:
     """Whether this run is open and never named a process, so that no poll can tell when it is over.
 
-    That goes for every status: one that was seen to stop, to wait for a decision
-    or for its retry, has had a process, and its record still names that.
+    A session exits when it is told to wait for a decision, so one that names the
+    operation it stopped at has been seen to stop, unless nobody had seen this
+    run stop when it came to that.
     """
-    return not is_terminal_worker(worker) and not _names_a_process(worker)
+    if is_terminal_worker(worker) or _names_a_process(worker):
+        return False
+    return bool(worker.get("given_up")) or not (waits_for_decision(worker) and worker.get("deferred_action"))
+
+
+def waits_for_decision(worker: Mapping[str, Any]) -> bool:
+    """Whether this run is suspended, so that it only goes on, in a new process, once someone has decided."""
+    return str(worker.get("status") or "").strip().lower() == "suspended_approval"
 
 
 def end_was_shown(run_id: str, worker: dict[str, Any], task: Mapping[str, Any] | None) -> bool:
@@ -2217,7 +2225,8 @@ def _may_take_its_name(run_id: str, known: Mapping[str, Any] | None, launched: M
         return False
     return known is None or (
         card_of_lease(known) == card_of_lease(launched) and not may_still_write(known, tracked=True)
-        and not end_is_unknown(known) and not _worker_has_unresolved_deliverable(run_id, known) and _held_worktrees(known) <= _held_worktrees(launched)
+        and not end_is_unknown(known) and not _worker_has_unresolved_deliverable(run_id, known)
+        and _held_worktrees(known) <= _held_worktrees(launched)
     )
 
 

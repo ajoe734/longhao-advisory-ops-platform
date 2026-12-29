@@ -12670,6 +12670,9 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             (False, False, True),
         ),
         "given up, end unknown": ({"status": "superseded", "pid": None, "given_up": True}, (False, True, False)),
+        "reported on the way, end unknown": (
+            {"status": "completed", "pid": None, "consumed_result_id": "outcome:run-a:0", "given_up": True}, (False, True, False),
+        ),
         "ended, process left": ({"status": "interrupted", "pid": None, "stopped_pid": os.getpid()}, (False, False, True)),
         "ended, taken over": (
             {"status": "completed", "pid": None, "consumed_result_id": "outcome:run-a:0"}, (True, True, False),
@@ -12773,7 +12776,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         if not moved:
                             started.append(case.transfer(transfer_id="r24-lost").ok)
                         elif place != "event":  # One that waits in the queue has yet to pass the same checks.
-                            started.append(case._r20_start(cfg)[0])
+                            try:
+                                started.append(case._r20_start(cfg)[0])
+                            except runtime_repo.RuntimeStateLost:  # Nobody acts on a state with such a record.
+                                started.append(False)
                     self.assertEqual(set(started), {free})
 
     def test_r24_finding1_who_writes_nothing_needs_no_version_of_the_card(self) -> None:
@@ -12964,16 +12970,40 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     res = case.transfer(transfer_id="r24-owed")
                     self.assertTrue(res.ok, res.error)
 
+    def test_r24_finding3_a_denial_does_not_end_what_nobody_saw_end(self) -> None:
+        """A run that asks for something has not stopped because the supervisor cannot see it."""
+        a = "UX5-ATTRIBUTION"
+        for pid in (None, 2**22 + 1):
+            for session in (None, "session-1"):
+                with self.subTest(pid=pid, session=session):
+                    case = self._r21_case()
+                    cfg = case._r13_inbox_board()
+                    case._r24_without_pid(cfg, pid=pid, session_id=session)
+                    case._r21_ask(cfg, a, "run-a", "apr-1")
+                    case._r5_tick(cfg)
+                    if session:
+                        self.assertEqual(case._r4_disk_workers()["run-a"]["status"], "suspended_approval")
+                        from approval_queue import resolve_approval
+                        resolve_approval(cfg, "apr-1", decision="deny")
+                    for _ in range(2):
+                        case._r5_tick(cfg)
+                        self.assertEqual(case.transfer(transfer_id="r24-deny").ok, pid is not None)
+                        if pid is not None:
+                            break
+                    if pid is None:
+                        case._r5_command(
+                            cfg, "progress", [a, "Over"], AI_NAME=case.read_task(a)["owner"], ORCH_RUN_ID="run-a",
+                            WORKER_DELIVERY_FINAL="1",
+                        )
+                        case._r5_tick(cfg)
+                        res = case.transfer(transfer_id="r24-deny")
+                        self.assertTrue(res.ok, res.error)
+
     def test_r24_finding3_a_retry_does_not_end_what_nobody_saw_end(self) -> None:
         a = "UX5-ATTRIBUTION"
         cfg = self._r13_inbox_board()
-        with self._r4_delivery():
-            self._r24_without_pid(cfg)
-            state = runtime_repo.load_runtime_state(cfg)
-            state["workers"]["run-a"].update(
-                status="retry_backoff", next_retry_at="2020-01-01T00:00:00Z", queue_event_id=None, retry_count=1,
-            )
-            runtime_repo.save_runtime_state(cfg, state)
+        self._r24_without_pid(cfg)
+        self._r9_lease(cfg, "run-a", status="retry_backoff", next_retry_at="2020-01-01T00:00:00Z", retry_count=1)
         self._r5_tick(cfg)
         self.assertNotIn("run-a", [run for run, lease in self._r4_disk_workers().items() if lease["status"] == "retry_backoff"])
         for run_id, lease in self._r4_disk_workers().items():
@@ -13055,14 +13085,18 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
     def _r24_reuse(self, cfg: dict, name: str) -> tuple[bool, str | None, str]:
         """Start A with the inbox and this run name; returns whether it is on file, and its reservation."""
         a = "UX5-ATTRIBUTION"
-        before = set(self._r4_disk_workers())
+        before, seat = set(self._r4_disk_workers()), self.read_task(a)["owner"].lower()
+        cfg["agents"][seat]["adapter"] = "file_inbox"
         with mock.patch("adapters.file_inbox.new_runtime_id", return_value=name):
             try:
-                ok, run_id, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(a, "claude2"))
+                ok, run_id, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(a, seat))
             except runtime_repo.RunAlreadyKnown:
                 ok, run_id = False, None
         (new,) = set(self._r4_disk_workers()) - before
         return ok, run_id, self._r4_disk_workers()[new].get("reservation_id") or new
+
+    def _r24_record(self, run_id: str) -> dict:
+        return runtime_repo.recorded_run(json.loads(self.state_file.read_text(encoding="utf-8")), run_id)
 
     def test_r24_finding5_a_name_whose_run_owes_its_end_is_not_used_again(self) -> None:
         a = "UX5-ATTRIBUTION"
@@ -13073,26 +13107,26 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     cfg = case._r13_inbox_board()
                     case._r19_legacy(case._r19_run("run-a", a, pid=None, agent_id="claude2", mode="codex"))
                     case._r5_tick(cfg)
-                    self.assertTrue(case._r20_evidence()["run-a"]["given_up"])
+                    self.assertTrue(case._r24_record("run-a")["given_up"])
                     self.assertFalse(case.transfer(transfer_id="r24-name").ok)
                     ok, _, lease = case._r24_reuse(cfg, name)
                     self.assertEqual(ok, name == "run-b")
-                    self.assertTrue(case._r20_evidence()["run-a"]["given_up"])
+                    self.assertTrue(case._r24_record("run-a")["given_up"])
                     # Two runs of one name would leave their reports in one place, so the new one goes by its reservation.
                     new = {"ORCH_RUN_ID": name if ok else lease, **({"ORCH_DISPATCH_LEASE_ID": lease} if stamped else {})}
                     if not ok:
                         self.assertIn(f"ORCH_RUN_ID={lease}", case._r8_refused(
-                            cfg, "blocker", [a, "Wait", "Claude"], AI_NAME="Claude2", ORCH_RUN_ID=name,
+                            cfg, "blocker", [a, "Wait", "Claude"], AI_NAME=case.read_task(a)["owner"], ORCH_RUN_ID=name,
                             ORCH_DISPATCH_LEASE_ID=lease,
                         ))
-                    case._r5_command(cfg, "blocker", [a, "Wait", "Claude"], AI_NAME="Claude2", **new)
+                    case._r5_command(cfg, "blocker", [a, "Wait", "Claude"], AI_NAME=case.read_task(a)["owner"], **new)
                     for _ in range(2):
                         case._r5_tick(cfg)
                         case._r15_evict(cfg, range(300))
                         self.assertFalse(case.transfer(transfer_id="r24-name").ok)
                     self.assertIn("run-a", case._r20_evidence())
                     case._r5_command(
-                        cfg, "progress", [a, "Over"], AI_NAME="Claude2", ORCH_RUN_ID="run-a", WORKER_DELIVERY_FINAL="1",
+                        cfg, "progress", [a, "Over"], AI_NAME=case.read_task(a)["owner"], ORCH_RUN_ID="run-a", WORKER_DELIVERY_FINAL="1",
                     )
                     case._r5_tick(cfg)
                     res = case.transfer(transfer_id="r24-name")
@@ -13105,11 +13139,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self._r5_tick(cfg)
         ok, _, lease = self._r24_reuse(cfg, "run-a")
         self.assertFalse(ok)
-        self._r5_command(cfg, "progress", [a, "Over"], AI_NAME="Claude2", ORCH_RUN_ID="run-a", WORKER_DELIVERY_FINAL="1")
+        self._r5_command(cfg, "progress", [a, "Over"], AI_NAME=self.read_task(a)["owner"], ORCH_RUN_ID="run-a", WORKER_DELIVERY_FINAL="1")
         for _ in range(2):
             self._r5_tick(cfg)
             self.assertFalse(self.transfer(transfer_id="r24-old").ok)
-        self._r5_command(cfg, "blocker", [a, "Wait", "Claude"], AI_NAME="Claude2", ORCH_RUN_ID=lease)
+        self._r5_command(cfg, "blocker", [a, "Wait", "Claude"], AI_NAME=self.read_task(a)["owner"], ORCH_RUN_ID=lease)
         self._r5_tick(cfg)
         res = self.transfer(transfer_id="r24-old")
         self.assertTrue(res.ok, res.error)
@@ -13164,11 +13198,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             marker.unlink(missing_ok=True)
         state = runtime_repo.load_runtime_state(cfg)
         runtime.poll_workers(cfg, state, {"providers": {}})
-        self.assertEqual(json.loads(self.approval_file.read_text(encoding="utf-8"))["pending"], [])
         runtime_repo.save_runtime_state(cfg, state)
+        self.assertIsNone(runtime._open_request_of(cfg, {"run_id": "run-a", "task_id": "UX5-BONUS"}))
         self.approval_file.unlink()  # From now on it has been there, so its absence is a loss.
-        runtime.poll_workers(cfg, runtime_repo.load_runtime_state(cfg), {"providers": {}})
+        self._r5_tick(cfg)
         self.assertFalse(self.approval_file.exists())
+        self.assertIsNotNone(runtime._open_request_of(cfg, {"run_id": "run-a", "task_id": "UX5-BONUS"}))
 
     def test_r24_finding7_a_request_that_names_the_reservation_is_the_run_s(self) -> None:
         a, c = "UX5-ATTRIBUTION", "UX5-THIRD"
@@ -13186,7 +13221,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     case._r5_tick(cfg)
                     case._r4_reload_and_save(cfg)
                     if where == "evicted":
-                        case._r12_drop_worktrees()
+                        case._r12_git("worktree", "remove", case._r20_evidence()[run_id]["workspace_root"])
                         case._r15_evict(cfg, range(300))
                         self.assertNotIn(run_id, case._r20_evidence())
                     case._r4_third_card(c, "in_progress", ["elsewhere/"])

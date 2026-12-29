@@ -179,6 +179,7 @@ from control_plane.infra.runtime_repo import (
     save_runtime_state,
     state_file_existed,
     upsert_dispatch_pause,
+    waits_for_decision,
     worktree_registered_at,
 )
 from control_plane.infra.worker_failure_detector import (
@@ -7952,8 +7953,8 @@ def _resolve_unknown_delivery(
         return track(launched, f"Recorded delivery {lease_id} from the launch result kept beside the state file.")
     found = _find_delivered_process(config, lease_id, run_id, worker)
     if found is not None:
-        adopted = {**worker, "run_id": found["ORCH_RUN_ID"], "reservation_id": lease_id, "pid": int(found["pid"]), "status": "running",
-                   "last_event_at": utc_now(), "worker_unit": found.get("ORCH_WORKER_UNIT") or None}
+        adopted = {**worker, "run_id": found["ORCH_RUN_ID"], "reservation_id": lease_id, "pid": int(found["pid"]),
+                   "status": "running", "last_event_at": utc_now(), "worker_unit": found.get("ORCH_WORKER_UNIT") or None}
         if worker.get("adapter") == "codex":
             adopted.update(mode="codex", result_path=str(worker_result_path(config, adopted["run_id"])))
         return track(adopted, f"Tracking the running process of delivery {lease_id} again.")
@@ -8360,8 +8361,8 @@ def poll_workers(
             now=now,
         ) or changed
     for run_id, worker in unseen.items():
-        # Whatever ended it here saw no exit, and what the run reported on the way is no end either.
-        if is_terminal_worker(worker) and not end_was_shown(run_id, worker, task_map.get(card_of_lease(worker))):
+        # Whatever ended or suspended it here saw no exit, and what the run reported on the way is no end either.
+        if (is_terminal_worker(worker) or waits_for_decision(worker)) and not end_was_shown(run_id, worker, task_map.get(card_of_lease(worker))):
             worker["given_up"] = True
     if (
         changed

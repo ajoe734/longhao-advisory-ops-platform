@@ -64,6 +64,10 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         return runtime.start_worker_for_request(self.config, state or {"workers": {}}, {}, request,
                                                 queue_event_id="evt-original", attempt_count=1, event_id_for_log=None)
 
+    def use_own_state_file(self):
+        """A deployment for each case: nobody saw the runs of the one before end, so their names could not be used again."""
+        self.config["paths"]["state_file"] = str(Path(tempfile.mkdtemp(dir=self.root)) / "state.json")
+
     def seed_board(self, task, *others):
         Path(self.config["paths"]["status_file"]).write_text(json.dumps({
             "sprint": "test", "objective": "Acceptance CI", "tasks": [task, *others], "blockers": [], "handoffs": [],
@@ -91,6 +95,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                       self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")) as provision,
                   mock.patch.object(runtime, "build_adapter") as adapter):
                 self.config["paths"]["event_queue"] = str(self.root / f"{ci_status}.jsonl")
+                self.use_own_state_file()
                 self.seed_board(task)
                 state = {"workers": {}, "queue": {"events": {}}}
                 deliver = adapter.return_value.deliver
@@ -131,6 +136,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 task = acceptance_task() if canonical else report_task()
                 self.seed_board(task)
                 self.config["paths"]["event_queue"] = str(self.root / f"owner-{canonical}.jsonl")
+                self.use_own_state_file()
                 state = {"workers": {}, "queue": {"events": {}}}
                 deliver = adapter.return_value.deliver
                 deliver.side_effect = [
@@ -186,6 +192,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                     execution_branch="codex2/c123")
         self.seed_board(task)
         Path(self.config["paths"]["event_queue"]).unlink(missing_ok=True)
+        self.use_own_state_file()
         state = {"workers": {}, "queue": {"events": {}}}
         self.assertTrue(runtime.dispatch_ready_tasks(self.config, state, {"providers": {}}))
         event, = runtime.load_event_queue(self.config)
@@ -403,6 +410,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
 
     @contextmanager
     def scheduled_acceptance_retry(self, role):
+        self.use_own_state_file()
         if role == "owner":
             task = acceptance_task()
             reason = "acceptance_ready_dispatch"

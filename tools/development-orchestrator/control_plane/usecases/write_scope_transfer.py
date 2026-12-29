@@ -1615,7 +1615,9 @@ def _run_lease(
     standing, name, found = None, run_id, {}
     for key, record, tracked in _runs_on_file(runtime_state):
         reservation = str(record.get("reservation_id") or "")
-        names = {key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, runtime_state, key, record)}
+        names = {
+            key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, runtime_state, key, record),
+        }
         if record.get("name_used_before"):
             names.add(reservation)
         if run_id not in names and (not lease_id or lease_id not in names):
