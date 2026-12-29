@@ -1,5 +1,6 @@
 """G17. Disposable M14 PostgreSQL, synthetic commands and independent fake rails."""
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from inspect import unwrap
@@ -33,7 +34,7 @@ def _measure(cluster, name):
     with cluster.connect(name) as db:
         db.execute("SET LOCAL timezone = 'UTC'")
         tables = db.execute("""
-            SELECT table_name, array_agg(column_name ORDER BY column_name) FILTER (WHERE data_type='numeric')
+            SELECT table_name, array_agg(column_name::text ORDER BY column_name) FILTER (WHERE data_type='numeric')
             FROM information_schema.columns WHERE table_schema='finance'
             GROUP BY table_name ORDER BY table_name
         """).fetchall()
@@ -140,6 +141,7 @@ def _execute(desk, refund, key, actor=control.PAYER):
 class Provider(ledger.FakeRefundProvider):
     def __init__(self):
         super().__init__()
+        self.on_accept = None
         self.queries = []
         self.transfers = []
 
@@ -157,6 +159,11 @@ class Provider(ledger.FakeRefundProvider):
 
 
 def _refund_backups(pg):
+    # A real foreign actor must exist for the denial audit FK.
+    with pg.cluster.connect(pg.name) as db:
+        db.execute("""INSERT INTO core.actor (tenant_id,id,subject_ref,actor_type,display_label,role_codes)
+                      SELECT %s,id,subject_ref,actor_type,display_label,role_codes FROM core.actor
+                      WHERE tenant_id=%s AND id=%s""", (control.OTHER, control.TENANT, control.WORKER))
     desk = unwrap(control.desk)(pg)
     invoice, payment = desk.paid([(1, "100", "5")], "TWD", "psp-1")
     draft = desk.call("request_refund", control.OPERATOR, desk.draft(invoice, payment, [(0, None, "40", "0", "0")]))
@@ -203,6 +210,14 @@ def _refund_replay(cluster, name, uid, provider, point, key):
     except ConflictError as error:
         outcome = error.code
     _require(len(set(provider.transfers)) == 1, "refund_terms_changed")
+    if key == ORIGINAL:
+        _require(provider.queries == [ORIGINAL, ORIGINAL] and provider.submit_calls == [ORIGINAL]
+                 and outcome == "accounting_adjusted", "refund_replay_failed")
+    elif point != "approved":
+        _require(provider.queries == provider.submit_calls == [ORIGINAL]
+                 and outcome == "provider_idempotency_key_mismatch", "refund_key_not_enforced")
+    # Report the approved/changed probe separately. The strict regression test
+    # distinguishes a duplicate from an unrelated failure or a future fix.
     return {"outcome": outcome, "queries": provider.queries, "submissions": provider.submit_calls,
             "rejections": denied, "journals": len(desk.state.journals)}
 
@@ -219,9 +234,63 @@ def _cluster():
         yield cluster, settings
 
 
-def _run(cluster, settings, fault):
-    from copy import deepcopy
+def _supplier(pg, settings):
+    desk = pg.process()
+    payable = desk.approved()
+    desk.answers(payable, spending.PAID)
+    batch = spending.ok(desk.batch(payable), 201)
+    journal = spending.journal(desk)
+    _require(not journal.entries(desk.tenant, payable["payable_id"]), "unexpected_payment_history")
+    old = journal.path.read_bytes()
+    before = _backup(pg.cluster, pg.name, "before_release")
+    command = str(uuid4())
 
+    def release(process):
+        return process.step("payment-batches", batch, "approval",
+                            {"decision": "approve", "reason_code": "synthetic_review"}, key=command)
+
+    paid = spending.ok(release(desk))
+    instruction = paid["items"][0]["instruction_key"]
+    after = _backup(pg.cluster, pg.name, "after_result")
+    results = {}
+    for label, archive in (("before_release", before), ("after_result", after), ("lookup_only", before)):
+        name, report = _restore(pg.cluster, archive)
+        if label == "lookup_only":
+            journal.path.write_bytes(old)
+            settings.setenv("LONGHAO_SPENDING_LOOKUP_ONLY", "1")
+        restored = pg.process(desk, name)
+        _require(spending.journal(restored).path == journal.path, "journal_volume_changed")
+        if label == "before_release":
+            spending.refused(restored.decide("payment-batches", batch, actor=spending.MAKER),
+                             403, "PAYABLE_ACCESS_DENIED")
+            persona = spending.PERSONAS_BY_KEY[spending.CHECKER]
+            with pytest.MonkeyPatch.context() as foreign:
+                foreign.setitem(restored.runtime.base_authenticator._principals, persona.authorization,
+                                replace(persona.principal(), tenant_id=uuid4()))
+                spending.refused(restored.decide("payment-batches", batch), 404, "SPENDING_NOT_FOUND")
+        response = release(restored)
+        spending.ok(response)
+        view = restored.get(f"payment-batches/{batch['id']}")
+        item = view["items"][0]
+        _require(item["instruction_key"] == instruction and desk.rail.submissions == [instruction],
+                 "supplier_duplicate_or_changed_instruction")
+        replayed = response.headers["idempotency-replayed"] == "true"
+        _require(replayed == (label == "after_result"), "unexpected_replay_flag")
+        if label == "lookup_only":
+            _require(view["status"] == "unknown" and item["checks"][-1]["reason_code"] == "payment_terms_unproven",
+                     "unsafe_lookup_result")
+        else:
+            _require(view["status"] == "paid" and item["bank_line_ref"] == "bank-1", "missing_payment")
+        if not replayed:
+            _require([check["action"] for check in item["checks"]] == ["inquiry"], "expected_inquiry")
+        results[label] = {"status": view["status"], "replayed": replayed, "instruction": instruction,
+                          "submissions": list(desk.rail.submissions)}
+        if label == "after_result":
+            completed = report
+    return {**completed, "supplier": results}
+
+
+def _run(cluster, settings, fault):
     # The fixture prepares the live source only. All recovery targets start empty.
     template = unwrap(spending.template)(cluster)
     with contextmanager(unwrap(spending.pg))(cluster, template, settings) as pg:
@@ -236,7 +305,15 @@ def _run(cluster, settings, fault):
                 name, _ = _restore(cluster, image)
                 # Independent retries against the same post-payment provider history.
                 refunds[point][mode] = _refund_replay(cluster, name, uid, deepcopy(provider), point, key)
-        return {"refunds": refunds}
+        live = control.Durable(pg)
+        live.service.refund_provider = provider
+        settled = _execute(live, live.state.refunds[control.TENANT, uid], ORIGINAL)
+        _require(settled["state"] == "accounting_adjusted" and provider.submit_calls == [ORIGINAL],
+                 "original_refund_not_reconciled")
+        return {"scope": "synthetic M14 PostgreSQL restore; changed-key safety reported separately",
+                "refunds": refunds,
+                "refund_duplicate_detected": len(refunds["approved"]["changed"]["submissions"]) > 1,
+                **_supplier(pg, settings)}
 
 
 def run_finance(fault=None):
