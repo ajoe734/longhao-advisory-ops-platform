@@ -347,3 +347,15 @@ def test_uc06_entry_assignment_and_tenant_precede_pagination(m06, analyst, analy
     assert tail["total_estimate"] == 1 and tail["next_cursor"] is None
     assert [row["id"] for row in page(analyst, assigned_to_me="false")["items"]] == [open_case, first, last]
     assert [row["id"] for row in page(analyst_reviewer)["items"]] == [open_case, first, colleague, last]
+    assert not page(analyst, assigned_to_me="true", state="queued")["items"]
+    assert not page(analyst_reviewer, assigned_to_me="true")["items"]
+    assert controller.handle("list_review_cases", supervisor).status == 403
+
+    # An old cursor neither includes newly created work nor keeps a former assignee's visibility.
+    m06["clock"].advance(2)
+    late = create(6, ANALYST)
+    query = dict(assigned_to_me="true", cursor=mine["next_cursor"], as_of=mine["as_of"], state="assigned")
+    assert [row["id"] for row in page(analyst, **query)["items"]] == [last]
+    assign(m06, supervisor, last, ANALYST_2, key="uc06-reassign")
+    assert not page(analyst, **query)["items"]
+    assert [row["id"] for row in page(analyst, assigned_to_me="true")["items"]] == [first, late]

@@ -714,6 +714,12 @@ def test_uc06_recovered_signing_package_exposes_review_ids_for_freeze(platform):
     )
     assert scoped.status_code == 201, scoped.text
     v2 = next(row for row in scoped.json()["versions"] if row["version_number"] == 2)
+    version_path = f"{API}/report-versions/{v2['id']}"
+    before = client.get(version_path, headers=auth("analyst"))
+    assert before.status_code == 200
+    pending = client.get(version_path + "/signing-package", headers=auth("analyst"))
+    assert pending.status_code == 200
+    assert set(pending.json()["missing_reviews"]) == {"professional", "compliance"}
     approve_both_reviews(client, path, v2, key_prefix="uc06-rec-v2")
 
     ver = client.get(f"{API}/report-versions/{v2['id']}", headers=auth("analyst"))
@@ -733,11 +739,19 @@ def test_uc06_recovered_signing_package_exposes_review_ids_for_freeze(platform):
 
     assert set(old_ids).isdisjoint(review_ids)
 
-    for suffix, ids in (("empty", []), ("old", old_ids), ("partial", review_ids[:1]),
-                        ("overflow", review_ids * 5 + review_ids[:1])):
+    assert [row["code"] for row in pkg.json()["blockers"]] == ["not_frozen"]
+    etag = ver.headers["etag"]
+    for suffix, ids, match, expected in (
+        ("empty", [], etag, (422, "validation_failed")),
+        ("old", old_ids, etag, (422, "missing_review")),
+        ("partial", review_ids[:1], etag, (422, "missing_review")),
+        ("overflow", review_ids * 5 + review_ids[:1], etag, (422, "validation_failed")),
+        ("duplicate", review_ids * 2, etag, (422, "duplicate_review_id")),
+        ("stale", review_ids, before.headers["etag"], (412, "stale_version")),
+    ):
         refused = client.post(
             f"{API}/report-versions/{v2['id']}/freeze",
-            headers={**auth("analyst"), "If-Match": ver.headers["etag"], "Idempotency-Key": f"uc06-rec-{suffix}"},
+            headers={**auth("analyst"), "If-Match": match, "Idempotency-Key": f"uc06-rec-{suffix}"},
             json={
                 "report_content_sha256": ver.json()["report_content_sha256"],
                 "bundle_manifest_sha256": ver.json()["bundle_manifest_sha256"],
@@ -745,7 +759,10 @@ def test_uc06_recovered_signing_package_exposes_review_ids_for_freeze(platform):
                 "canonicalization": "RFC8785",
             },
         )
-        assert refused.status_code == 422, (suffix, refused.text)
+        assert (refused.status_code, refused.json()["code"]) == expected, suffix
+        reread = client.get(version_path, headers=auth("analyst"))
+        assert reread.status_code == 200 and reread.headers["etag"] == etag
+        assert reread.json()["state"] == "in_review" and reread.json()["required_review_ids"] == []
 
     frozen = client.post(
         f"{API}/report-versions/{v2['id']}/freeze",
