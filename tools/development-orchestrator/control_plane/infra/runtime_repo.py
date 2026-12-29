@@ -1031,6 +1031,7 @@ _PRUNED_EVIDENCE_FIELDS = (
     "settled_by_run_id",
     "launched_run_id",
     "reservation_id",
+    "name_used_before",
     "expected_result_path",
     "settled_outcome",
     "consumed_result_id",
@@ -1116,7 +1117,9 @@ def delivery_receipt(
         )
 
     own_id = str(worker.get("run_id") or run_id)
-    for key in (own_id, worker.get("launched_run_id")):
+    # One whose name says too little reports under that of its reservation.
+    reservation_id = worker.get("reservation_id") if worker.get("name_used_before") else None
+    for key in (own_id, worker.get("launched_run_id"), reservation_id):
         if key and accepted(receipts.get(key)):
             return str(key), dict(receipts[key])
     if worker.get("delivery_phase") == "delivering":
@@ -1659,6 +1662,11 @@ def _lease_changes(record: Any) -> int:
     return changes if isinstance(changes, int) and not isinstance(changes, bool) else 0
 
 
+def is_other_delivery(one: Any, other: Any) -> bool:
+    """Whether two records of one name are of two runs; each delivery has a reservation of its own."""
+    return isinstance(one, Mapping) and isinstance(other, Mapping) and one.get("reservation_id") != other.get("reservation_id")
+
+
 def _current_lease(mine: Any, theirs: Any, known: str | None) -> Any:
     """Which of two records of a run on file is the current one: that of a writer, or the one on file.
 
@@ -1667,9 +1675,13 @@ def _current_lease(mine: Any, theirs: Any, known: str | None) -> Any:
     one it was started for. Apart from that a writer changes what it has seen: if
     someone else changed the record since, the next poll decides about that one.
     What a record is based on only its own count says; the state it is written
-    with can have been loaded later.
+    with can have been loaded later. A delivery that has taken over the name of
+    this run since is none of its business.
     """
-    if is_terminal_worker(theirs) and not is_terminal_worker(mine) or card_of_lease(mine) != card_of_lease(theirs) != "":
+    if (
+        is_other_delivery(mine, theirs) or is_terminal_worker(theirs) and not is_terminal_worker(mine)
+        or card_of_lease(mine) != card_of_lease(theirs) != ""
+    ):
         return theirs
     if _lease_changes(mine) < _lease_changes(theirs) or known is not None and known != _lease_digest(theirs):
         return theirs
@@ -1734,13 +1746,15 @@ def _merge_evidence(
     known = baseline or {}
     evidence = {run_id: record for run_id, record in mine.items() if is_news(run_id)}
     for run_id, theirs in disk.items():
+        if run_id in released:
+            continue
         if run_id not in mine:
-            if run_id not in released and known.get(run_id) != _lease_digest(theirs):
+            if known.get(run_id) != _lease_digest(theirs):
                 evidence[run_id] = theirs
             continue
         record = mine[run_id]
-        # An end another writer accounted for stays accounted for.
-        if known.get(run_id) == _lease_digest(record) or known.get(run_id) != _lease_digest(theirs) and (
+        # An end another writer accounted for stays accounted for, and what another delivery of that name owes stays owed.
+        if is_other_delivery(record, theirs) or known.get(run_id) == _lease_digest(record) or known.get(run_id) != _lease_digest(theirs) and (
             _is_pinned_pruned_evidence(run_id, record) or not _is_pinned_pruned_evidence(run_id, theirs)
         ):
             evidence[run_id] = theirs
@@ -1851,8 +1865,9 @@ def _merge_disk_leases(
     def is_news(run_id: str) -> bool:
         if run_id in opened:
             return run_id not in workers  # What an earlier run of that name left is not about this one.
-        if run_id in disk_workers or run_id in disk_evidence or run_id in workers:
-            return True
+        on_file = disk_workers.get(run_id, disk_evidence.get(run_id))
+        if on_file is not None or run_id in workers:
+            return not is_other_delivery(mine[run_id], on_file)
         return run_id not in loaded and not ended(run_id) and admits(mine[run_id], tracked=False)
 
     evidence = _merge_evidence(
@@ -2064,6 +2079,19 @@ def _is_name_of_another_run(state: Mapping[str, Any], run_id: str, reservation_i
     return reservation_id is None or reservation_id not in (run_id, known.get("reservation_id"))
 
 
+def _may_take_its_name(run_id: str, known: Mapping[str, Any] | None, launched: Mapping[str, Any]) -> bool:
+    """Whether a launch may go by the name of an earlier run: one of the same card, with nothing left to settle.
+
+    A result that is there already is not the one of a process that has just started.
+    """
+    if launched.get("result_path") and os.path.lexists(str(launched["result_path"])):
+        return False
+    return known is None or (
+        card_of_lease(known) == card_of_lease(launched) and not may_still_write(known, tracked=True)
+        and not _worker_has_unresolved_deliverable(run_id, known) and _held_worktrees(known) <= _held_worktrees(launched)
+    )
+
+
 def run_was_dropped(state: Any, run_id: str) -> bool:
     """Whether this run has ended, and its record is gone from both histories."""
     return _run_mark(run_id) in _ended_runs(state)
@@ -2084,6 +2112,7 @@ def open_worker_lease(
     *,
     replace_run_id: str | None = None,
     clear_pause_task_id: str | None = None,
+    name_has_traces: bool = False,
     refusal: Callable[[], str | None] | None = None,
     save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
@@ -2092,9 +2121,14 @@ def open_worker_lease(
     A dispatch reserves it before the launch, under a name nobody has used. Then
     ``replace_run_id`` names that reservation, and the run it became takes its
     place under the name the launch gave it. What proves that it was started now
-    is the open reservation. That name has to be new as well, unless the very run
-    of that reservation has it: receipts, older copies of the state and whoever
-    read the payload of an earlier run know that one by its name alone.
+    is the open reservation. A run that is on file, or was, is not started a
+    second time, unless it is the very one that reservation has become.
+
+    The launch can also have reported the name of an earlier run of the card that
+    has nothing left. Then the name alone does not say any more which of the two
+    is meant, so the lease is marked and the reservation says it. What goes by the
+    name alone, a receipt or an approval, would count for both: with
+    ``name_has_traces`` there is some, and the name cannot be used again.
 
     ``refusal`` says why the lease may not be taken, or None. It is asked with the
     state locked, so that nothing is saved between its answer and the lease; it
@@ -2111,7 +2145,12 @@ def open_worker_lease(
         if disk_state.on_disk and replace_run_id and not _is_launching(workers.get(replace_run_id)):
             raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
         if disk_state.on_disk and _is_name_of_another_run(disk_state, run_id, replace_run_id):
-            raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
+            if (
+                not replace_run_id or name_has_traces
+                or not _may_take_its_name(run_id, recorded_run(disk_state, run_id), worker_record)
+            ):
+                raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
+            worker_record["name_used_before"] = True
         if replace_run_id and replace_run_id != run_id:
             workers.pop(replace_run_id, None)
             disk_state.released.add(replace_run_id)

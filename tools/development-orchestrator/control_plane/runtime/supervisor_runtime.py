@@ -147,6 +147,7 @@ from control_plane.infra.runtime_repo import (
     complete_records,
     delivery_is_unsettled,
     delivery_receipt,
+    is_other_delivery,
     lease_started_elsewhere,
     lease_was_loaded,
     load_runtime_state,
@@ -2603,12 +2604,25 @@ def _worker_may_still_run(worker: Mapping[str, Any]) -> bool:
     return not is_terminal_worker(worker) or _worker_process_alive(worker)
 
 
+def _own_records(
+    state: Mapping[str, Any], disk_workers: Mapping[str, dict[str, Any]], disk_evidence: Mapping[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The leases and the evidence of this copy, without the runs whose name another delivery has on file by now."""
+    return tuple(
+        {
+            run_id: record for run_id, record in records.items()
+            if not is_other_delivery(record, disk_workers.get(run_id, disk_evidence.get(run_id)))
+        }
+        for records in (_dict_records(state.get("workers")), _pruned_worker_evidence(state))
+    )
+
+
 def _pruned_but_running(
-    state: Mapping[str, Any], disk_evidence: Mapping[str, dict[str, Any]],
+    evidence: Mapping[str, dict[str, Any]], disk_evidence: Mapping[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     """Runs that are only on file as evidence and still have a process; that one writes on, whatever became of its lease."""
     return {
-        run_id: record for records in (disk_evidence, _pruned_worker_evidence(state)) for run_id, record in records.items()
+        run_id: record for records in (disk_evidence, evidence) for run_id, record in records.items()
         if _worker_process_alive(record)
     }
 
@@ -2652,14 +2666,15 @@ def _delivery_unaccounted(run_id: str, worker: Mapping[str, Any], task: Mapping[
 
 
 def _unaccounted_deliveries(
-    state: Mapping[str, Any],
+    workers: Mapping[str, dict[str, Any]],
+    evidence: Mapping[str, dict[str, Any]],
     disk_workers: Mapping[str, dict[str, Any]],
     disk_evidence: Mapping[str, dict[str, Any]],
     task_map: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     """Writers whose end nobody reported, including ones the lifecycle already closed or dropped."""
     found: dict[str, dict[str, Any]] = {}
-    for records in (disk_evidence, disk_workers, _pruned_worker_evidence(state), _dict_records(state.get("workers"))):
+    for records in (disk_evidence, disk_workers, evidence, workers):
         for run_id, record in records.items():
             # Later sources know more: this state's own record outranks the file it was loaded from.
             found.pop(run_id, None)
@@ -2711,6 +2726,11 @@ def _same_task_delivery_conflict(
         for records in (workers, _pruned_worker_evidence(state)) for record in records.values()
     ):
         return "resource_admission:runtime_state_unreadable"
+    if parent_run_id in workers and is_other_delivery(
+        workers[parent_run_id], raw_disk_workers.get(parent_run_id, disk_evidence.get(parent_run_id)),
+    ):
+        return "dispatch_event_already_delivered"
+    workers, evidence = _own_records(state, raw_disk_workers, disk_evidence)
     given_up = _orphaned_leases(config, state, raw_disk_workers)
     disk_workers = {
         run_id: worker for run_id, worker in raw_disk_workers.items()
@@ -2720,13 +2740,13 @@ def _same_task_delivery_conflict(
         if _attempt_already_followed(
             state, parent_run_id,
             {run_id: worker for run_id, worker in raw_disk_workers.items() if run_id not in given_up},
-            {**disk_evidence, **_pruned_worker_evidence(state)},
+            {**disk_evidence, **evidence},
         ):
             return "dispatch_event_already_delivered"
     elif queue_event_id and any(
         worker.get("queue_event_id") == queue_event_id
         for worker in [
-            *workers.values(), *disk_workers.values(), *disk_evidence.values(), *_pruned_worker_evidence(state).values(),
+            *workers.values(), *disk_workers.values(), *disk_evidence.values(), *evidence.values(),
         ]
         if isinstance(worker, Mapping)
     ):
@@ -2758,11 +2778,11 @@ def _same_task_delivery_conflict(
             return "resource_admission:task_writer_active"
     if any(
         request.task_id in cards_of_lease(record) and lease_occupies_card(record)
-        for record in _pruned_but_running(state, disk_evidence).values()
+        for record in _pruned_but_running(evidence, disk_evidence).values()
     ):
         return "resource_admission:task_writer_active"
     task = task_map.get(str(request.task_id)) or task_given_to({"metadata": request.metadata}) or {}
-    unaccounted = _unaccounted_deliveries(state, disk_workers, disk_evidence, task_map)
+    unaccounted = _unaccounted_deliveries(workers, evidence, disk_workers, disk_evidence, task_map)
     if _delivery_in_the_way(unaccounted, str(request.task_id), task, task_map):
         return "resource_admission:delivery_unsettled"
     return None
@@ -2929,12 +2949,13 @@ def _task_write_scope_delivery_conflict(
         disk_workers, _, disk_evidence = _load_disk_leases(config)
     except (OSError, ValueError):
         return "dispatch_write_scope_changed"
+    workers, evidence = _own_records(state, disk_workers, disk_evidence)
     workers_to_check = [
         (run_id, worker)
-        for records in (_dict_records(state.get("workers")), disk_workers)
+        for records in (workers, disk_workers)
         for run_id, worker in records.items()
         if _worker_may_still_run(worker)
-    ] + list(_pruned_but_running(state, disk_evidence).items())
+    ] + list(_pruned_but_running(evidence, disk_evidence).items())
     for rid, worker in workers_to_check:
         if rid in exclude_run_ids or _worker_is_read_only(worker):
             continue
@@ -3017,6 +3038,19 @@ def _drop_launch_record(config: dict[str, Any], lease_id: str) -> None:
         _launch_record_path(config, lease_id).unlink(missing_ok=True)
     except OSError as exc:
         console_log(f"unable to remove the launch record of {lease_id}: {exc}", quiet=SUPERVISOR_LOG_QUIET)
+
+
+def _run_name_has_traces(config: dict[str, Any], run_id: str, lease_id: str | None) -> bool:
+    """Whether a receipt on the board or an approval goes by the name of an earlier run that this launch reported."""
+    if lease_id is None or not run_name_is_taken(config, run_id, lease_id):
+        return False
+    try:
+        board, approvals = _load_dispatch_board(config), _read_approvals(config)
+    except (OSError, ValueError):
+        return True
+    return board is None or any(
+        run_id in _dict_records(task.get("worker_outcomes")) for task in task_index_from_status(config, board).values()
+    ) or any(run_id == item["worker_run_id"] for items in approvals.values() for item in items)
 
 
 def _misnamed_request(request: DeliveryRequest) -> str | None:
@@ -3684,6 +3718,7 @@ def start_worker_for_request(
                         worker_record,
                         replace_run_id=provisional_run_id,
                         clear_pause_task_id=request.task_id,
+                        name_has_traces=_run_name_has_traces(config, worker_run_id, provisional_run_id),
                         save_fn=save_runtime_state,
                     )
                 except BaseException:
@@ -7115,7 +7150,7 @@ def _workspace_is_in_use(
             or _delivery_unaccounted(other_id, other, task_map.get(card_of_lease(other)))
         )
         and _is_same_workspace(config, launched, _launch_metadata(config, other))
-        for records in (_dict_records(state.get("workers")), disk_workers, disk_evidence, _pruned_worker_evidence(state))
+        for records in (*_own_records(state, disk_workers, disk_evidence), disk_workers, disk_evidence)
         for other_id, other in records.items()
     )
 
@@ -7172,6 +7207,7 @@ def _resume_refusal(
         return "resource_admission:runtime_state_unreadable"
     if (
         lease is None
+        or is_other_delivery(worker, lease)
         or not is_active_worker(lease)
         or lease.get("delivery_phase")
         or _worker_process_alive(lease)
@@ -7315,7 +7351,8 @@ def _resume_approved_worker(
         # This copy goes on from what is on file now; if the start fails halfway, it stays reserved in both.
         worker.clear()
         worker.update(reserved)
-        resumed = resume_claude_worker(config, worker, provider_report, approval=approval)
+        with _launch_identity(worker.get("reservation_id")):
+            resumed = resume_claude_worker(config, worker, provider_report, approval=approval)
         worker.pop("delivery_phase")
         if not resumed:
             worker.update(before, last_event_at=utc_now())
@@ -7750,12 +7787,14 @@ def _resolve_unknown_delivery(
         record = dict(record)
         for key in ("delivery_phase", "unknown_delivery_logged", "unreadable_launch_logged"):
             record.pop(key, None)
+        has_traces = _run_name_has_traces(config, record["run_id"], lease_id)
         with _runtime_lock(config):
             if _delivery_resolved_elsewhere(config, state, lease_id, worker):
                 return True
             try:
                 open_worker_lease(
-                    config, state, record["run_id"], record, replace_run_id=lease_id, save_fn=save_runtime_state
+                    config, state, record["run_id"], record, replace_run_id=lease_id, name_has_traces=has_traces,
+                    save_fn=save_runtime_state,
                 )
             except RunAlreadyKnown as exc:
                 return unknown(f"What the launch left cannot be tracked: {exc}.")
@@ -11287,7 +11326,7 @@ def dispatch_ready_tasks(
     agent_loads = agent_dispatch_loads(config, state, active_statuses)
     helper_settings = helper_claim_settings(config)
     seen = state.setdefault("seen_event_keys", {})
-    unaccounted = _unaccounted_deliveries(state, {}, {}, task_map)
+    unaccounted = _unaccounted_deliveries(*_own_records(state, {}, {}), {}, {}, task_map)
     changed = False
     dispatches = 0
     last_dispatched_agent_id: str | None = None

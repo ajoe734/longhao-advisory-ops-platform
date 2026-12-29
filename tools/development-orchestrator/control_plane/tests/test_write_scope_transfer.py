@@ -5544,12 +5544,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         reader = self._r7_reader("run-live")
         for pid, allowed in ((os.getpid(), True), (2**22 + 1, False)):
             self.write_board(self.initial_board)
-            state = runtime_repo.load_runtime_state(cfg)
-            state["workers"] = {"run-live": {
+            self.write_runtime_state({"pending_handoff_keys": [], "workers": {"run-live": {
                 "run_id": "run-live", "task_id": "UX5-ATTRIBUTION", "agent_id": "claude2", "status": "running",
                 "pid": pid, "last_event_at": "2026-12-28T01:00:00Z",
-            }}
-            runtime_repo.save_runtime_state(cfg, state)
+            }}})
             self._r5_command(cfg, "blocker", ["UX5-ATTRIBUTION", "Wait", "Claude"], **reader)
             res = run_task_board_command(cfg, "start", ["UX5-ATTRIBUTION", "Unblocked"], environ=reader)
             self.assertEqual(res.ok, allowed, res.error)
@@ -10961,6 +10959,18 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self.assertTrue(path.exists())
                     self.assertIn("unconsumed", self.transfer(transfer_id="r19-f3-result").error)
 
+    def test_r19_finding3_a_run_of_the_card_with_nothing_left_makes_way(self) -> None:
+        for where in ("on file", "pruned", "evicted"):
+            with self.subTest(where=where):
+                cfg = self._r13_inbox_board()
+                self._r9_lease(cfg, "run-a", "UX5-BONUS", status="completed", pid=None)
+                self._r18_leave(cfg, where)
+                ok, run_id, _ = self._r19_start_as(cfg, "run-a", pid=os.getpid())
+                self.assertEqual((ok, run_id), (True, "run-a"))
+                lease = self._r4_disk_workers()["run-a"]
+                self.assertEqual((lease["task_id"], lease["status"]), ("UX5-BONUS", "running"))
+                self.assertEqual(self._r19_reservations(), [])
+
     def test_r19_finding4_an_older_copy_does_not_change_what_an_attempt_waits_for(self) -> None:
         a = "UX5-ATTRIBUTION"
         for name in ("loaded", "copy", "plain", "json", "polled"):
@@ -11302,37 +11312,53 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         self._r5_tick(cfg)
                     self.assertEqual(len(started), 1)
 
+    def _r20_two_runs(self, **runs: tuple[str, dict]) -> None:
+        """What an older release can have left: several runs of B, each as a lease or as evidence."""
+        records = {"workers": {}, "evidence": {}}
+        for name, (place, fields) in runs.items():
+            records[place][name] = self._r19_run(name, agent_id="codex2", **fields)
+        self.write_runtime_state({
+            "workers": records["workers"], "pending_handoff_keys": [],
+            "maintenance": {"pruned_worker_evidence": records["evidence"]},
+        })
+
     def test_r20_finding1_two_runs_already_on_file_do_not_both_write(self) -> None:
-        inbox = {"pid": None, "mode": "file_inbox", "status": "manual_pending"}
-        for name, places in {
-            "leases": ("workers", "workers"), "evidence": ("evidence", "workers"), "evidence last": ("workers", "evidence"),
-        }.items():
-            with self.subTest(name=name):
-                process = subprocess.Popen(["sleep", "600"])
-                self.addCleanup(process.wait)
-                self.addCleanup(process.kill)
-                cfg = self._r20_moved_board(f"r20-f1-both-{name}")
-                records = {"workers": {}, "evidence": {}}
-                records[places[0]]["run-a"] = self._r19_run("run-a", pid=process.pid, agent_id="codex2")
-                records[places[1]]["n2"] = self._r19_run("n2", **inbox)
-                self.write_runtime_state({
-                    "workers": records["workers"], "pending_handoff_keys": [],
-                    "maintenance": {"pruned_worker_evidence": records["evidence"]},
-                })
-                before = self.read_task("UX5-BONUS")
-                for _ in range(2):
-                    self.assertEqual(self._r19_writers(cfg, "run-a", "n2"), [])
-                    self._r8_refused(cfg, "blocker", ["UX5-BONUS", "Wait", "Claude"], AI_NAME="Codex2", ORCH_RUN_ID="n2")
-                    self._r4_reload_and_save(cfg)
-                self.assertEqual(self.read_task("UX5-BONUS"), before)
-                self.assertFalse(self._r20_start(cfg)[0])
-                # Either one can still say that it is over, which leaves the card to the other one.
-                self._r5_command(
-                    cfg, "progress", ["UX5-BONUS", "Over"], AI_NAME="Codex2", ORCH_RUN_ID="n2", WORKER_DELIVERY_FINAL="1",
-                )
-                after = self.read_task("UX5-BONUS")
-                self.assertEqual({key: after[key] for key in before}, before)
-                self.assertEqual(self._r19_writers(cfg, "run-a", "n2"), ["run-a"])
+        b, inbox = "UX5-BONUS", {"pid": None, "mode": "file_inbox", "status": "manual_pending"}
+        process = subprocess.Popen(["sleep", "600"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        live, unknown = {"pid": process.pid}, {"pid": None}
+        for first, second, writers in (
+            (live, inbox, ["n1"]), (inbox, live, ["n2"]), (live, live, []), (inbox, inbox, []), (unknown, inbox, []),
+        ):
+            for places in (("workers", "workers"), ("evidence", "workers"), ("workers", "evidence")):
+                with self.subTest(first=first, second=second, places=places):
+                    if unknown in (first, second) and "evidence" in places:
+                        continue  # Evidence without a process and without a delivery is of a run that is over.
+                    cfg = self._r20_moved_board(f"r20-f1-both-{first}-{second}-{places}")
+                    self._r20_two_runs(n1=(places[0], first), n2=(places[1], second))
+                    for _ in range(2):
+                        self.assertEqual(self._r19_writers(cfg, "n1", "n2", "n1"), writers * (2 if writers == ["n1"] else 1))
+                        self._r4_reload_and_save(cfg)
+                    self.assertFalse(self._r20_start(cfg)[0])
+                    self.assertFalse(self.transfer(
+                        source_id=b, target_id="UX5-ATTRIBUTION", scopes=BONUS_OWN_SCOPES[:1], transfer_id="r20-f1-back",
+                    ).ok)
+                    # The one that has to wait can still say that it is over. That leaves the card to the other one.
+                    before = self.read_task(b)
+                    for run_id, fields in (("n2", second), ("n1", first)):
+                        if fields is not live:
+                            self._r8_refused(cfg, "blocker", [b, "Wait", "Claude"], AI_NAME="Codex2", ORCH_RUN_ID=run_id)
+                            self._r5_command(
+                                cfg, "progress", [b, "Over"], AI_NAME="Codex2", ORCH_RUN_ID=run_id, WORKER_DELIVERY_FINAL="1",
+                            )
+                            after = self.read_task(b)
+                            self.assertEqual({key: after[key] for key in before if key != "worker_outcomes"},
+                                             {key: value for key, value in before.items() if key != "worker_outcomes"})
+                            self.assertEqual(
+                                self._r19_writers(cfg, "n1", "n2"), ["n1" if run_id == "n2" else "n2"],
+                            )
+                            break
 
     def test_r20_finding1_a_reviewer_works_beside_the_owner(self) -> None:
         cfg = self._r20_moved_board("r20-f1-review")
@@ -11417,64 +11443,139 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertLessEqual(set(started), set(runs))
         self.assertEqual(self._r19_writers(cfg, "run-0", "run-1", "run-2", *started), runs)
 
-    def test_r20_finding3_no_delivery_takes_the_name_of_an_earlier_one(self) -> None:
+    def _r20_inbox_named(self, cfg: dict, name: str, state: dict | None = None):
+        with mock.patch("adapters.file_inbox.new_runtime_id", return_value=name):
+            return self._r20_start(cfg, state)
+
+    def _r20_older_copies(self, state: dict) -> dict[str, dict]:
+        copies = {"loaded": state, **self._r14_copies(state)}
+        del copies["from scratch"]
+        return copies
+
+    def test_r20_finding3_an_older_copy_does_not_hide_a_delivery_of_the_same_name(self) -> None:
         b = "UX5-BONUS"
         for where in ("on file", "pruned", "evicted"):
-            with self.subTest(where=where):
-                cfg = self._r20_moved_board(f"r20-f3-{where}")
-                self._r9_lease(cfg, "run-a", b, status="completed", pid=None, agent_id="codex2")
-                late = runtime_repo.load_runtime_state(cfg)
-                self._r18_leave(cfg, where)
-                with mock.patch("adapters.file_inbox.new_runtime_id", return_value="run-a"):
-                    with self.assertRaises(runtime_repo.RunAlreadyKnown):
-                        self._r20_start(cfg)
-                (lease_id,) = self._r19_reservations()
-                for payload in self.root.glob(".llm-inbox/*.run-a.md"):
-                    payload.unlink()  # The adapter does not write over one.
-                # Whoever reads that inbox has only the name in it, and that is the other run's.
-                self.assertEqual(self._r19_writers(cfg, "run-a"), [])
-                self._r4_reload_and_save(cfg)
-                for state in (late, None, late):
-                    self.assertEqual(self._r20_start(cfg, state)[:2], (False, "resource_admission:task_writer_active"))
-                    self._r5_tick(cfg)
-                self.assertEqual(self._r19_reservations(), [lease_id])
-                self.assertEqual(self._r19_writers(cfg, "run-a"), [])
-                self._r5_command(
-                    cfg, "progress", [b, "Over"], AI_NAME="Codex2", ORCH_RUN_ID=lease_id, WORKER_DELIVERY_FINAL="1",
-                )
-                self._r5_tick(cfg)
-                self.assertEqual(self._r19_reservations(), [])
-                ok, run_id, _ = self._r20_start(cfg)
-                self.assertTrue(ok, run_id)
-                self.assertEqual(self._r19_writers(cfg, "run-a", lease_id, run_id), [run_id])
-
-    def test_r20_finding3_an_earlier_reader_does_not_speak_for_a_delivery_of_the_same_name(self) -> None:
-        b = "UX5-BONUS"
-        for final in (False, True):
-            for alive in (False, True):
-                with self.subTest(final=final, alive=alive):
-                    cfg = self._r20_moved_board(f"r20-f3-reader-{final}-{alive}")
-                    self.assertTrue(self._r19_start_as(cfg, "run-a", pid=None)[0])
-                    old = self._r4_disk_workers()["run-a"]["reservation_id"]
-                    reader = {"AI_NAME": "Codex2", "ORCH_RUN_ID": "run-a"}
-                    self._r5_command(cfg, "progress", [b, "Working"], **reader, ORCH_DISPATCH_LEASE_ID=old)
-                    self._r8_refused(cfg, "progress", [b, "Working"], **reader, ORCH_DISPATCH_LEASE_ID="lease-of-another")
-                    if final:
-                        self._r5_command(
-                            cfg, "progress", [b, "Over"], **reader, ORCH_DISPATCH_LEASE_ID=old, WORKER_DELIVERY_FINAL="1",
-                        )
-                    self._r9_end_lease(cfg, "run-a")
-                    self._r4_reload_and_save(cfg)
-                    with self.assertRaises(runtime_repo.RunAlreadyKnown):
-                        self._r19_start_as(cfg, "run-a", pid=os.getpid() if alive else None)
-                    (new,) = self._r19_reservations()
+            for name in ("loaded", "copy", "plain", "json"):
+                with self.subTest(where=where, name=name):
+                    case = WriteScopeTransferTests()
+                    case.setUp()
+                    self.addCleanup(case.doCleanups)
+                    cfg = case._r20_moved_board("r20-f3")
+                    case._r9_lease(cfg, "run-a", b, status="completed", pid=None, agent_id="codex2")
+                    late = case._r20_older_copies(runtime_repo.load_runtime_state(cfg))[name]
+                    case._r18_leave(cfg, where)
+                    ok, run_id, _ = case._r20_inbox_named(cfg, "run-a")
+                    self.assertEqual((ok, run_id), (True, "run-a"))
+                    new = case._r4_disk_workers()["run-a"]["reservation_id"]
                     for _ in range(2):
-                        for lease_id in (None, old, new):
-                            stamp = {} if lease_id is None else {"ORCH_DISPATCH_LEASE_ID": lease_id}
-                            self._r8_refused(cfg, "progress", [b, "Still here"], **reader, **stamp)
-                        self._r4_reload_and_save(cfg)
-                        self.assertFalse(self._r20_start(cfg)[0])
-                    self._r5_command(cfg, "progress", [b, "Going on"], AI_NAME="Codex2", ORCH_RUN_ID=new)
+                        self.assertIn(case._r20_start(cfg, late)[1], (
+                            "resource_admission:task_writer_active", "resource_admission:delivery_unsettled",
+                        ))
+                        self.assertFalse(case._r20_start(cfg, late, parent_run_id="run-a")[0])
+                        for writer in ("state", "watcher", "lease"):
+                            case._r18_write(cfg, late, writer) if "run-a" in late["workers"] else None
+                            case._r5_tick(cfg, late) if writer == "state" else None
+                            (kept,) = [
+                                records["run-a"] for records in (case._r4_disk_workers(), case._r20_evidence()) if "run-a" in records
+                            ]
+                            self.assertEqual(kept["reservation_id"], new)
+                            self.assertTrue(runtime_repo.delivery_is_unsettled(kept))
+                        case._r4_reload_and_save(cfg)
+                    # The name in the payload is that of the earlier run as well, so its reader has to name the reservation.
+                    self.assertEqual(case._r19_writers(cfg, "run-a", new), [new])
+                    case._r5_command(
+                        cfg, "progress", [b, "Over"], AI_NAME="Codex2", ORCH_RUN_ID=new, WORKER_DELIVERY_FINAL="1",
+                    )
+                    case._r5_tick(cfg)
+                    ok, run_id, _ = case._r20_start(cfg)
+                    self.assertTrue(ok, run_id)
+                    self.assertEqual(case._r19_writers(cfg, "run-a", new, run_id), [run_id])
+
+    def test_r20_finding3_each_delivery_of_a_name_goes_by_its_reservation(self) -> None:
+        b = "UX5-BONUS"
+        for pid in (os.getpid(), None):
+            for where in ("on file", "pruned", "evicted"):
+                with self.subTest(pid=pid, where=where):
+                    case = WriteScopeTransferTests()
+                    case.setUp()
+                    self.addCleanup(case.doCleanups)
+                    cfg = case._r20_moved_board("r20-f3")
+                    reader = {"AI_NAME": "Codex2", "ORCH_RUN_ID": "run-a"}
+                    self.assertTrue(case._r19_start_as(cfg, "run-a", pid=None)[0])
+                    old = case._r4_disk_workers()["run-a"]["reservation_id"]
+                    case._r8_refused(cfg, "progress", [b, "Working"], **reader, ORCH_DISPATCH_LEASE_ID="another")
+                    case._r9_end_lease(cfg, "run-a")
+                    case._r18_leave(cfg, where)
+                    case._r8_refused(cfg, "progress", [b, "Working"], **reader, ORCH_DISPATCH_LEASE_ID=old)
+                    self.assertTrue(case._r19_start_as(cfg, "run-a", pid=pid)[0])
+                    new = case._r4_disk_workers()["run-a"]["reservation_id"]
+                    for _ in range(2):
+                        for stamp in ({}, {"ORCH_DISPATCH_LEASE_ID": old}):
+                            case._r8_refused(cfg, "progress", [b, "Still here"], **reader, **stamp)
+                        case._r8_refused(cfg, "progress", [b, "Still here"], AI_NAME="Codex2", ORCH_RUN_ID=old)
+                        case._r5_command(cfg, "progress", [b, "Working"], **reader, ORCH_DISPATCH_LEASE_ID=new)
+                        case._r4_reload_and_save(cfg)
+                        self.assertFalse(case._r20_start(cfg)[0])
+
+    def test_r20_finding3_a_name_with_receipts_or_approvals_is_not_used_again(self) -> None:
+        b = "UX5-BONUS"
+        for trace in ("progress", "final", "approval", "result"):
+            for where in ("on file", "pruned", "evicted"):
+                for alive in (False, True):
+                    with self.subTest(trace=trace, where=where, alive=alive):
+                        case = WriteScopeTransferTests()
+                        case.setUp()
+                        self.addCleanup(case.doCleanups)
+                        process = subprocess.Popen(["sleep", "600"]) if alive else None
+                        if process:
+                            self.addCleanup(process.wait)
+                            self.addCleanup(process.kill)
+                        cfg = case._r20_moved_board("r20-f3")
+                        self.assertTrue(case._r19_start_as(cfg, "run-a", pid=None)[0])
+                        old = case._r4_disk_workers()["run-a"]["reservation_id"]
+                        reader = {"AI_NAME": "Codex2", "ORCH_RUN_ID": "run-a"}
+                        result = {}
+                        if trace in ("progress", "final"):
+                            case._r5_command(
+                                cfg, "progress", [b, "Working"], **reader, ORCH_DISPATCH_LEASE_ID=old,
+                                **({"WORKER_DELIVERY_FINAL": "1"} if trace == "final" else {}),
+                            )
+                        elif trace == "approval":
+                            case.write_approval_queue({"version": 1, "pending": [], "history": [{
+                                "approval_id": "approval-0", "worker_run_id": "run-a", "task_id": b, "decision": "allow",
+                                "status": "resolved",
+                            }]})
+                        else:
+                            result = {"metadata": {"result_path": str(case._r18_result())}}
+                        case._r9_end_lease(cfg, "run-a")
+                        case._r18_leave(cfg, where)
+                        with mock.patch.object(runtime, "build_adapter") as adapter:
+                            adapter.return_value.deliver.return_value = DeliveryResult(
+                                True, "codex", "codex2", "codex2", True, False, run_id="run-a",
+                                pid=process.pid if process else None, **result,
+                            )
+                            with self.assertRaises(runtime_repo.RunAlreadyKnown):
+                                case._r4_start(cfg, runtime_repo.load_runtime_state(cfg), case._r4_request(b, "codex2"))
+                        (new,) = case._r19_reservations()
+                        for _ in range(2):
+                            for stamp in ({}, {"ORCH_DISPATCH_LEASE_ID": old}):
+                                case._r8_refused(cfg, "progress", [b, "Still here"], **reader, **stamp)
+                            case._r5_tick(cfg)
+                            self.assertEqual(case._r19_reservations(), [new])
+                            self.assertFalse(case._r20_start(cfg)[0])
+                        # Its owner says that it is over, which counts once nothing of it runs any more.
+                        case._r5_command(
+                            cfg, "progress", [b, "Over"], AI_NAME="Codex2", ORCH_RUN_ID=new, WORKER_DELIVERY_FINAL="1",
+                        )
+                        if process:
+                            case._r5_tick(cfg)
+                            self.assertEqual(case._r19_reservations(), [new])
+                            process.kill()
+                            process.wait()
+                        case._r5_tick(cfg)
+                        self.assertEqual(case._r19_reservations(), [])
+                        ok, run_id, _ = case._r20_start(cfg)
+                        self.assertTrue(ok, run_id)
 
     def _r20_waiting(self, cfg_answer: str = "allow") -> tuple[dict, dict]:
         """A live attempt that waits for approval-1, and its record from when it waited for approval-0."""

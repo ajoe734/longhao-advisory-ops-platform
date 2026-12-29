@@ -1586,18 +1586,23 @@ def _run_lease(
     """What the runtime state says of this run, with the name it is on file under; None without a record of it.
 
     A run goes by its own name, and until the launch is on file by that of the
-    reservation. The latter tells it from any other run its name was given to.
+    reservation. If an earlier run had the same name, only the reservation tells
+    the two apart, so whoever does not name it is taken for the earlier one.
     """
-    if run_was_dropped(runtime_state, run_id):
+    runs = [(key, record, tracked, str(record.get("reservation_id") or "")) for key, record, tracked in _runs_on_file(runtime_state)]
+    needs_reservation = {reservation for _, record, _, reservation in runs if record.get("name_used_before")}
+    if run_was_dropped(runtime_state, run_id) and run_id not in needs_reservation:
         return "ended", run_id, {}
     standing, name, found = None, run_id, {}
-    for key, record, tracked in _runs_on_file(runtime_state):
+    for key, record, tracked, reservation in runs:
         names = {key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, key, record)}
+        if record.get("name_used_before"):
+            names.add(reservation)
         if run_id not in names and (not lease_id or lease_id not in names):
             continue
-        taken_for = str(record.get("reservation_id") or "")
+        given = {run_id, lease_id}
         now = _standing(key, record, tasks_by_id, tracked=tracked)
-        if lease_id and taken_for and lease_id not in (key, taken_for):
+        if reservation not in given and (record.get("name_used_before") or lease_id and reservation and key != lease_id):
             now = "ended"  # That was another delivery.
         if now == "live":
             return now, key, record
@@ -1610,18 +1615,23 @@ def _others_on_card(
     runtime_state: Mapping[str, Any], run_id: str, lease: Mapping[str, Any], task_id: str,
     tasks_by_id: Mapping[str, Mapping[str, Any]],
 ) -> list[str]:
-    """Other runs on file that were given this card to work on and may still do so.
+    """Other runs on file that keep this one from working on its card.
 
     No dispatch starts a second one, but an older release or a copy from
-    elsewhere can have left two. Which one the card is for, nobody can tell then.
+    elsewhere can have left two. Then the only one with a process goes on, and
+    between two processes, or without any, nobody can tell whose the card is. An
+    attempt this one was started to follow is over, even if the file is yet to say so.
     """
     if not lease_occupies_card(lease):
         return []
-    return sorted({
-        key for key, record, tracked in _runs_on_file(runtime_state)
+    others = {
+        key: _standing(key, record, tasks_by_id, tracked=tracked) for key, record, tracked in _runs_on_file(runtime_state)
         if key != run_id and task_id in _cards_of(record, f"the card of run {key}") and lease_occupies_card(record)
-        and _standing(key, record, tasks_by_id, tracked=tracked) != "ended"
-    })
+    }
+    if others.get(lease.get("parent_run_id")) == "open":
+        del others[lease["parent_run_id"]]
+    going_on = {"live"} if _live_worker_pid(lease, f"run {run_id}") is not None else {"live", "open"}
+    return sorted(key for key, standing in others.items() if standing in going_on)
 
 
 def receipts_awaiting_settlement(
@@ -1743,7 +1753,10 @@ def guard_run_lease(
     if standing == "ended" or (reported and standing != "live"):
         raise SystemExit(
             f"Run {run_id} has already ended and holds no lease any more. Wait for a new dispatch; "
-            "it comes with its own ORCH_RUN_ID"
+            "it comes with its own ORCH_RUN_ID" + (
+                f", or with the name of an earlier run and ORCH_DISPATCH_LEASE_ID={lease['reservation_id']}"
+                if lease.get("name_used_before") else ""
+            )
         )
     if standing is None:
         raise SystemExit(
@@ -1774,7 +1787,7 @@ def guard_run_lease(
         if others:
             raise SystemExit(
                 f"Run {run_id} is not the only one on file that works on {task_id}: {', '.join(others)} may still do so "
-                f"too. None of them can go on until the others have ended; to report this one as over, set "
+                f"too. This one can only go on once they have ended; to report this one as over, set "
                 f"{DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} for ai-status.sh progress {task_id} <reason>"
             )
         raise SystemExit(
