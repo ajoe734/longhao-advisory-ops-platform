@@ -1674,7 +1674,12 @@ def test_digest_mismatch_stays_suppressed(desk, monkeypatch, failure):
     _check_readability_fault(desk, monkeypatch, failure, timeout=False)
 
 
-def _check_readability_fault(desk, monkeypatch, failure, *, timeout):
+@pytest.mark.parametrize("failure", [1, 2])
+def test_retry_readability_rejects_changed_digest(desk, monkeypatch, failure):
+    _check_readability_fault(desk, monkeypatch, failure, timeout=True, changed_on_retry=True)
+
+
+def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_retry=False):
     from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _MutableClock
 
     _, version, access, request = _subscribed_request(desk)
@@ -1698,6 +1703,8 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout):
             if timeout:
                 raise TimeoutError()
             return "0" * 64
+        if changed_on_retry and calls > failure:
+            return "0" * 64
         return read(*args)
 
     with monkeypatch.context() as patch:
@@ -1720,9 +1727,11 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout):
         original, = jobs_at_fault
         current, = state.jobs.values()
         assert current.id == original.id and current.message_id == original.message_id == row.id
-    if not timeout:
+    if not timeout or changed_on_retry:
         assert row.status == "suppressed" and row.suppression_reason == "report_not_readable"
         assert not sends
+        if changed_on_retry:
+            assert calls > failure, "timeout was treated as final without checking the changed digest"
         return
     desk.get(f"/member/reports/{version['id']}/access", "member-a")
     _check_receipts(desk, version)
