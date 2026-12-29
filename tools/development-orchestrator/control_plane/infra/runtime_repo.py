@@ -302,6 +302,14 @@ class RunAlreadyKnown(RuntimeStateLost):
     """A lease can only be opened for a run nobody has heard of; any other one goes on, or is over."""
 
 
+class LeaseRefused(RuntimeStateLost):
+    """What was checked before a lease was to be taken does not hold any more; ``reason`` is why nothing was recorded."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class RuntimeStateUnreadable(RuntimeStateLost, ValueError):
     """The runtime state file is not the one JSON object it was written as."""
 
@@ -1351,16 +1359,26 @@ def worktrees_of_attempt(record: Mapping[str, Any]) -> list[str]:
 
 def _held_worktrees(record: Mapping[str, Any]) -> set[tuple[str, str]]:
     """The card and each worktree of this attempt; this record is all that says whose unsaved work is in there."""
-    task_id = card_of_lease(record)
-    return {(task_id, registration) for registration in worktrees_of_attempt(record)} if task_id else set()
+    if not card_of_lease(record) and not owner_is_unknown(record):
+        return set()
+    return {(card_of_lease(record), registration) for registration in worktrees_of_attempt(record)}
+
+
+def owner_is_unknown(record: Any) -> bool:
+    """Whether this record names no card and does not say either that it is about none.
+
+    It can be over and still have left something behind, which is then anybody's.
+    """
+    return lease_fault(record, history=False) is not None
 
 
 def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: dict[str, Any]) -> None:
     """Leave the accountable part of a worker record behind when the record is dropped."""
     task_id = card_of_lease(worker)
-    if not task_id and not _is_pinned_pruned_evidence(run_id, worker):
-        return
-    if not any(worker.get(key) for key in _PRUNED_EVIDENCE_TRIGGERS):
+    # What is still owed counts however little the record says of it.
+    if not _is_pinned_pruned_evidence(run_id, worker) and not (
+        (task_id or owner_is_unknown(worker)) and any(worker.get(key) for key in _PRUNED_EVIDENCE_TRIGGERS)
+    ):
         return
     record: dict[str, Any] = {
         "run_id": str(worker.get("run_id") or run_id).strip() or run_id,
@@ -1648,12 +1666,14 @@ def _current_lease(mine: Any, theirs: Any, known: str | None) -> Any:
     end of a run is final, whoever has seen it running since, and its card is the
     one it was started for. Apart from that a writer changes what it has seen: if
     someone else changed the record since, the next poll decides about that one.
+    What a record is based on only its own count says; the state it is written
+    with can have been loaded later.
     """
     if is_terminal_worker(theirs) and not is_terminal_worker(mine) or card_of_lease(mine) != card_of_lease(theirs) != "":
         return theirs
-    if known is not None:
-        return mine if known == _lease_digest(theirs) else theirs
-    return mine if _lease_changes(mine) >= _lease_changes(theirs) else theirs
+    if _lease_changes(mine) < _lease_changes(theirs) or known is not None and known != _lease_digest(theirs):
+        return theirs
+    return mine
 
 
 def _merge_lease_records(
@@ -2036,14 +2056,24 @@ def recorded_run(state: Mapping[str, Any], run_id: str) -> Mapping[str, Any] | N
     return (state.get("workers") or {}).get(run_id) or _pruned_evidence(state).get(run_id)
 
 
-def _may_take_its_place(run_id: str, known: Mapping[str, Any], reservation_id: str, launched: Mapping[str, Any]) -> bool:
-    """Whether a launch may go on file where ``known`` is: that is itself, or a run of the same card with nothing left."""
-    if reservation_id in (run_id, known.get("reservation_id")):
-        return True
-    return (
-        card_of_lease(known) == card_of_lease(launched) and not may_still_write(known, tracked=True)
-        and not _worker_has_unresolved_deliverable(run_id, known) and _held_worktrees(known) <= _held_worktrees(launched)
-    )
+def _is_name_of_another_run(state: Mapping[str, Any], run_id: str, reservation_id: str | None) -> bool:
+    """Whether ``run_id`` is on file, or was, for something else than what ``reservation_id`` was taken for."""
+    known = recorded_run(state, run_id)
+    if known is None:
+        return run_was_dropped(state, run_id)
+    return reservation_id is None or reservation_id not in (run_id, known.get("reservation_id"))
+
+
+def run_was_dropped(state: Any, run_id: str) -> bool:
+    """Whether this run has ended, and its record is gone from both histories."""
+    return _run_mark(run_id) in _ended_runs(state)
+
+
+def run_name_is_taken(config: dict[str, Any], run_id: str, reservation_id: str) -> bool:
+    """Whether the launch of this reservation reported a name the state file has for another run."""
+    state_path = _state_file_path(config)
+    disk = _read_disk_state(state_path, _status_file_path(config)) if state_path is not None else None
+    return disk is not None and _is_name_of_another_run(disk, run_id, reservation_id)
 
 
 def open_worker_lease(
@@ -2054,6 +2084,7 @@ def open_worker_lease(
     *,
     replace_run_id: str | None = None,
     clear_pause_task_id: str | None = None,
+    refusal: Callable[[], str | None] | None = None,
     save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
     """Put the lease of a run a dispatch starts on file.
@@ -2061,25 +2092,25 @@ def open_worker_lease(
     A dispatch reserves it before the launch, under a name nobody has used. Then
     ``replace_run_id`` names that reservation, and the run it became takes its
     place under the name the launch gave it. What proves that it was started now
-    is the open reservation. A run that is on file, or was, is not started a
-    second time, unless it is the very one that reservation has become, or one
-    of the same card that is over: what any other one left behind, or is still
-    about to, would be gone with its record.
+    is the open reservation. That name has to be new as well, unless the very run
+    of that reservation has it: receipts, older copies of the state and whoever
+    read the payload of an earlier run know that one by its name alone.
+
+    ``refusal`` says why the lease may not be taken, or None. It is asked with the
+    state locked, so that nothing is saved between its answer and the lease; it
+    must not wait for anyone who can be waiting for that lock.
     """
     writer = save_fn or save_runtime_state
     state_path = _state_file_path(config)
     if state_path is None:
         return
     with _state_transaction(config, state_path, state):
+        _raise_if_refused(refusal)
         disk_state = _latest_state(config, state_path, state)
         workers = disk_state.setdefault("workers", {})
         if disk_state.on_disk and replace_run_id and not _is_launching(workers.get(replace_run_id)):
             raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
-        known = recorded_run(disk_state, run_id)
-        if disk_state.on_disk and (
-            known is not None and not _may_take_its_place(run_id, known, replace_run_id, worker_record) if replace_run_id
-            else known is not None or _run_mark(run_id) in _ended_runs(disk_state)
-        ):
+        if disk_state.on_disk and _is_name_of_another_run(disk_state, run_id, replace_run_id):
             raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
         if replace_run_id and replace_run_id != run_id:
             workers.pop(replace_run_id, None)
@@ -2098,42 +2129,51 @@ def persist_worker_lease(
     run_id: str,
     worker_record: dict[str, Any],
     *,
+    refusal: Callable[[], str | None] | None = None,
     save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> bool:
     """Persist what became of a run on file, without overwriting unrelated disk state.
 
     Returns whether that is the current record now. It is not if the run is not
-    on file any more, has ended, or went on since ``state`` was loaded.
+    on file any more, has ended, or went on since ``worker_record`` or ``state``
+    was loaded. ``refusal`` is as in ``open_worker_lease``.
     """
     writer = save_fn or save_runtime_state
     state_path = _state_file_path(config)
     if state_path is None:
         return False
     with _state_transaction(config, state_path, state):
+        _raise_if_refused(refusal)
         disk_state = _latest_state(config, state_path, state)
         workers = disk_state.setdefault("workers", {})
         if run_id not in workers:
             return False
         _refuse_unusable_records({"workers": {run_id: worker_record}})
         known = state.baseline.get("workers", {}).get(run_id) if isinstance(state, RuntimeState) else None
-        # The caller may have built the record from what it had before its own last write; ``state`` knows of that one.
-        held = (state.get("workers") or {}).get(run_id)
-        mine = {**worker_record, _LEASE_CHANGES: max(_lease_changes(worker_record), _lease_changes(held))}
-        if _current_lease(mine, workers[run_id], known) is not mine:
+        if _current_lease(worker_record, workers[run_id], known) is not worker_record:
             return False
         workers[run_id] = deepcopy(worker_record)
         writer(config, disk_state)
-        _lease_is_known(state, run_id, worker_record, disk_state)
+        if run_id in (state.get("workers") or {}):  # Otherwise its next save would read as "removed on purpose".
+            _lease_is_known(state, run_id, worker_record, disk_state)
     return True
+
+
+def _raise_if_refused(refusal: Callable[[], str | None] | None) -> None:
+    reason = refusal() if refusal is not None else None
+    if reason:
+        raise LeaseRefused(reason)
 
 
 def _lease_is_known(
     state: dict[str, Any], run_id: str, record: dict[str, Any], written: Mapping[str, Any],
 ) -> None:
-    """``state`` has just written this record itself, so it is no news to it."""
-    for copy in (record, (state.get("workers") or {}).get(run_id)):
-        if isinstance(copy, dict):
-            copy[_LEASE_CHANGES] = _lease_changes(written["workers"].get(run_id))
+    """``state`` has just written this record itself, so it is no news to it, and its next save says the same."""
+    record[_LEASE_CHANGES] = _lease_changes(written["workers"].get(run_id))
+    held = (state.get("workers") or {}).get(run_id)
+    if isinstance(held, dict) and held is not record:
+        held.clear()
+        held.update(deepcopy(record))
     if isinstance(state, RuntimeState):
         state.baseline.setdefault("workers", {})[run_id] = _lease_digest(record)
 

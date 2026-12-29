@@ -34,6 +34,7 @@ from approval_queue import prune_stale_approvals, resolve_approval
 from adapters.base import DeliveryRequest
 from branch_routing import route_task
 from control_plane.domain.dispatch_policy import (
+    DEVELOPMENT_REASONS,
     branch_continued_by_owner,
     card_of_lease,
     cards_of_lease,
@@ -45,6 +46,9 @@ from control_plane.domain.dispatch_policy import (
     acceptance_review_snapshot,
     failed_evidence_dispatch_generation,
     is_failed_evidence_request,
+    is_unscoped_planning_owner,
+    lease_is_read_only as _worker_is_read_only,
+    lease_occupies_card,
     material_task_fingerprint,
     misnamed_card,
     pending_acceptance_review,
@@ -134,6 +138,7 @@ from control_plane.infra.queue_repo import (
     queue_repository,
 )
 from control_plane.infra.runtime_repo import (
+    LeaseRefused,
     RunAlreadyKnown,
     RuntimeState,
     RuntimeStateLost,
@@ -158,6 +163,7 @@ from control_plane.infra.runtime_repo import (
     recorded_run,
     release_worker_lease,
     retain_evicted_workers,
+    run_name_is_taken,
     runtime_state_lock,
     runtime_state_lost,
     save_runtime_state,
@@ -2554,14 +2560,9 @@ def _legacy_wakeup_misrouted(
     }
 
 
-_DEVELOPMENT_REASONS = frozenset(
-    {DomainDispatchReason.OWNED_READY.value, DomainDispatchReason.OWNED_IN_PROGRESS.value}
-)
-
-
 def _same_dispatch_phase(given: str | None, current: str) -> bool:
     """An owner's own ``start`` moves a card from ready to in progress; anything else is another job."""
-    return given == current or {given, current} <= _DEVELOPMENT_REASONS
+    return given == current or {given, current} <= DEVELOPMENT_REASONS
 
 
 def _write_scope_is_missing(task: Mapping[str, Any], task_map: Mapping[str, Mapping[str, Any]]) -> bool:
@@ -2587,40 +2588,6 @@ def _task_given_to(worker: Mapping[str, Any]) -> Mapping[str, Any]:
     return task_given_to(worker.get("request_snapshot")) or {}
 
 
-def _worker_is_read_only(worker: Mapping[str, Any]) -> bool:
-    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
-    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    task = _task_given_to(worker)
-    return (
-        in_control_mode(metadata, worker.get("role")) and not claims_write_scopes(task)
-        or str(metadata.get("dispatch_role") or "").strip().lower() == "reviewer"
-        or metadata.get("dispatch_access") == "evidence_only"
-        or snapshot.get("reason") == "review_ready_dispatch"
-        or task.get("mutates_canonical") is False
-    )
-
-
-def _worker_occupies_card(worker: Mapping[str, Any]) -> bool:
-    """Whether no other attempt may work on this one's card at the same time.
-
-    That is every writer, and an owner on a planning card without scopes, who
-    writes nothing another card holds but does the card's work all the same.
-    """
-    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
-    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    return not _worker_is_read_only(worker) or _is_unscoped_planning_owner(snapshot.get("reason"), metadata)
-
-
-def _is_unscoped_planning_owner(reason: Any, metadata: Mapping[str, Any]) -> bool:
-    task = metadata.get("task") if isinstance(metadata.get("task"), Mapping) else {}
-    return (
-        reason in _DEVELOPMENT_REASONS
-        and in_control_mode(metadata)
-        and metadata.get("dispatch_access") != "evidence_only"
-        and task.get("mutates_canonical") is not False
-    )
-
-
 def _worker_process_alive(worker: Mapping[str, Any]) -> bool:
     for raw_pid in (worker.get("pid"), worker.get("stopped_pid")):
         try:
@@ -2634,6 +2601,16 @@ def _worker_process_alive(worker: Mapping[str, Any]) -> bool:
 def _worker_may_still_run(worker: Mapping[str, Any]) -> bool:
     """Everything but an attempt that is known to have ended, also one that does not say how it is."""
     return not is_terminal_worker(worker) or _worker_process_alive(worker)
+
+
+def _pruned_but_running(
+    state: Mapping[str, Any], disk_evidence: Mapping[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Runs that are only on file as evidence and still have a process; that one writes on, whatever became of its lease."""
+    return {
+        run_id: record for records in (disk_evidence, _pruned_worker_evidence(state)) for run_id, record in records.items()
+        if _worker_process_alive(record)
+    }
 
 
 def _load_disk_leases(
@@ -2686,7 +2663,7 @@ def _unaccounted_deliveries(
         for run_id, record in records.items():
             # Later sources know more: this state's own record outranks the file it was loaded from.
             found.pop(run_id, None)
-            if _worker_occupies_card(record) and _delivery_unaccounted(
+            if lease_occupies_card(record) and _delivery_unaccounted(
                 run_id, record, task_map.get(card_of_lease(record))
             ):
                 found[run_id] = record
@@ -2763,7 +2740,7 @@ def _same_task_delivery_conflict(
         or known and not any(event.get("event_id") == queue_event_id for event in load_event_queue(config))
     ):
         return "dispatch_event_already_delivered"
-    if is_read_only and not _is_unscoped_planning_owner(request.reason, request.metadata or {}):
+    if is_read_only and not is_unscoped_planning_owner(request.reason, request.metadata or {}):
         return None
     for run_id in {**disk_workers, **workers}:
         mine, theirs = workers.get(run_id), disk_workers.get(run_id)
@@ -2777,8 +2754,13 @@ def _same_task_delivery_conflict(
             worker = mine
         else:
             running, worker = _worker_may_still_run(theirs), theirs
-        if running and request.task_id in cards_of_lease(worker) and _worker_occupies_card(worker):
+        if running and request.task_id in cards_of_lease(worker) and lease_occupies_card(worker):
             return "resource_admission:task_writer_active"
+    if any(
+        request.task_id in cards_of_lease(record) and lease_occupies_card(record)
+        for record in _pruned_but_running(state, disk_evidence).values()
+    ):
+        return "resource_admission:task_writer_active"
     task = task_map.get(str(request.task_id)) or task_given_to({"metadata": request.metadata}) or {}
     unaccounted = _unaccounted_deliveries(state, disk_workers, disk_evidence, task_map)
     if _delivery_in_the_way(unaccounted, str(request.task_id), task, task_map):
@@ -2944,7 +2926,7 @@ def _task_write_scope_delivery_conflict(
 
     # Also check active/alive workers held in memory and on disk for any other task.
     try:
-        disk_workers, _, _ = _load_disk_leases(config)
+        disk_workers, _, disk_evidence = _load_disk_leases(config)
     except (OSError, ValueError):
         return "dispatch_write_scope_changed"
     workers_to_check = [
@@ -2952,7 +2934,7 @@ def _task_write_scope_delivery_conflict(
         for records in (_dict_records(state.get("workers")), disk_workers)
         for run_id, worker in records.items()
         if _worker_may_still_run(worker)
-    ]
+    ] + list(_pruned_but_running(state, disk_evidence).items())
     for rid, worker in workers_to_check:
         if rid in exclude_run_ids or _worker_is_read_only(worker):
             continue
@@ -3500,35 +3482,38 @@ def start_worker_for_request(
                 ):
                     return False, "dispatch_candidate_changed", None
             is_read_only_delivery = acceptance_review_dispatch or _request_is_read_only(request, role)
-            repeated = _same_task_delivery_conflict(
-                config, state, request, queue_event_id=queue_event_id, parent_run_id=parent_run_id,
-                is_read_only=is_read_only_delivery, from_queue=from_queue, task_map=current_map,
-            )
-            if repeated:
-                return False, repeated, None
-            scope_conflict = _task_write_scope_delivery_conflict(
-                config,
-                state,
-                request.task_id,
-                current_live,
-                request_metadata.get("task"),
-                current_map,
-                role=role,
-                is_read_only=is_read_only_delivery,
-                exclude_run_ids=exclude_run_ids,
-            )
-            if scope_conflict:
-                return False, scope_conflict, None
+
+            def other_run_in_the_way() -> str | None:
+                """Goes by the runs on file alone; the lease is only taken if it still holds then."""
+                conflict = _same_task_delivery_conflict(
+                    config, state, request, queue_event_id=queue_event_id, parent_run_id=parent_run_id,
+                    is_read_only=is_read_only_delivery, from_queue=from_queue, task_map=current_map,
+                ) or _task_write_scope_delivery_conflict(
+                    config,
+                    state,
+                    request.task_id,
+                    current_live,
+                    request_metadata.get("task"),
+                    current_map,
+                    role=role,
+                    is_read_only=is_read_only_delivery,
+                    exclude_run_ids=exclude_run_ids,
+                )
+                if conflict:
+                    return conflict
+                try:
+                    in_use = _workspace_is_in_use(
+                        config, state, parent_run_id, request.metadata, current_map, beside_task_id=request.task_id,
+                    )
+                except (OSError, ValueError):
+                    return "resource_admission:runtime_state_unreadable"
+                return "resource_admission:workspace_in_use" if in_use else None
+
+            conflict = other_run_in_the_way()
+            if conflict:
+                return False, conflict, None
             if not _workspace_is_as_provisioned(config, request.metadata, provisioned):
                 return False, "resource_admission:workspace_changed", None
-            try:
-                in_use = _workspace_is_in_use(
-                    config, state, parent_run_id, request.metadata, current_map, beside_task_id=request.task_id,
-                )
-            except (OSError, ValueError):
-                return False, "resource_admission:runtime_state_unreadable", None
-            if in_use:
-                return False, "resource_admission:workspace_in_use", None
             if acceptance_owner_dispatch or acceptance_review_dispatch:
                 current_task = current_map.get(request.task_id) or {}
                 current_decision = resolve_domain_dispatch_target(
@@ -3599,15 +3584,25 @@ def start_worker_for_request(
                 "base_branch": routing.base_branch if routing else None,
                 "publish_branch": routing.publish_branch if routing else None,
             }
+
+            def lease_refusal() -> str | None:
+                # Whoever saves the state does not take the board lock, so a run can have come on file since the check.
+                conflict = other_run_in_the_way()
+                if conflict is None:
+                    _give_up_orphaned_leases(config, state, request.task_id)
+                return conflict
+
             try:
-                _give_up_orphaned_leases(config, state, request.task_id)
                 open_worker_lease(
                     config,
                     state,
                     provisional_run_id,
                     provisional_worker,
+                    refusal=lease_refusal,
                     save_fn=save_runtime_state,
                 )
+            except LeaseRefused as exc:
+                return False, exc.reason, None
             except RuntimeStateLost as exc:
                 console_log(f"nothing is delivered without a lease: {exc}", quiet=SUPERVISOR_LOG_QUIET)
                 return False, "resource_admission:runtime_state_unreadable", None
@@ -7120,7 +7115,7 @@ def _workspace_is_in_use(
             or _delivery_unaccounted(other_id, other, task_map.get(card_of_lease(other)))
         )
         and _is_same_workspace(config, launched, _launch_metadata(config, other))
-        for records in (_dict_records(state.get("workers")), disk_workers, disk_evidence)
+        for records in (_dict_records(state.get("workers")), disk_workers, disk_evidence, _pruned_worker_evidence(state))
         for other_id, other in records.items()
     )
 
@@ -7253,6 +7248,19 @@ def _resume_refusal(
             now = replace(request, metadata={**(request.metadata or {}), "task": task})
             if _execution_branch(config_path(config, "status_file").parent.resolve(), now) != launched["task_branch"]:
                 return "resume_workspace_changed"
+    return _other_run_beside_resumed(config, state, worker)
+
+
+def _other_run_beside_resumed(config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any]) -> str | None:
+    """Which other run keeps this suspended attempt of a card from going on, by the board and the runs on file."""
+    run_id, task_id = str(worker.get("run_id") or ""), str(worker.get("task_id") or "")
+    if not task_id:
+        return None
+    task_map = task_index_from_status(config, _load_dispatch_board(config) or {})
+    task, request = task_map.get(task_id), request_for_worker(config, worker)
+    if task is None or request is None:
+        return "resource_admission:board_unreadable"
+    launched, role = _launch_metadata(config, worker), task_role_for_dispatch_reason(request.reason)
     try:
         here = {**launched, "workspace_git_dir": _worktree_registration(config, delivery_workspace_root(config, launched))}
         if _workspace_is_in_use(config, state, run_id, here, task_map):
@@ -7264,7 +7272,7 @@ def _resume_refusal(
         config, state, request, queue_event_id=None, parent_run_id=run_id, is_read_only=is_read_only,
         from_queue=False, task_map=task_map,
     ) or _task_write_scope_delivery_conflict(
-        config, state, task_id, task, snapshot, task_map, role=role, is_read_only=is_read_only,
+        config, state, task_id, task, _task_given_to(worker), task_map, role=role, is_read_only=is_read_only,
         exclude_run_ids=frozenset({run_id}),
     )
 
@@ -7290,20 +7298,28 @@ def _resume_approved_worker(
         refusal = _resume_refusal(config, state, worker, approval)
         if refusal:
             return refusal, None
-        worker["agent_id"] = worker.get("agent_id") or normalize_agent_id(_worker_seat(worker))
-        worker["last_approval_id"] = approval.get("approval_id")
-        before = dict(worker)
-        if not persist_worker_lease(
-            config, state, run_id,
-            {**worker, "status": "started", "delivery_phase": "delivering", "pid": None, "last_event_at": utc_now()},
-            save_fn=save_runtime_state,
-        ):
-            return "attempt_ended_elsewhere", None
+        before = {"status": worker.get("status"), "pid": worker.get("pid")}
+        reserved = {
+            **worker, "agent_id": worker.get("agent_id") or normalize_agent_id(_worker_seat(worker)),
+            "last_approval_id": approval.get("approval_id"), "status": "started", "delivery_phase": "delivering", "pid": None,
+            "last_event_at": utc_now(),
+        }
+        try:
+            if not persist_worker_lease(
+                config, state, run_id, reserved, refusal=lambda: _other_run_beside_resumed(config, state, worker),
+                save_fn=save_runtime_state,
+            ):
+                return "attempt_ended_elsewhere", None
+        except LeaseRefused as exc:
+            return exc.reason, None
+        # This copy goes on from what is on file now; if the start fails halfway, it stays reserved in both.
+        worker.clear()
+        worker.update(reserved)
         resumed = resume_claude_worker(config, worker, provider_report, approval=approval)
-        # Later than the reservation it takes the place of.
-        persist_worker_lease(
-            config, state, run_id, worker if resumed else {**before, "last_event_at": utc_now()}, save_fn=save_runtime_state,
-        )
+        worker.pop("delivery_phase")
+        if not resumed:
+            worker.update(before, last_event_at=utc_now())
+        persist_worker_lease(config, state, run_id, worker, save_fn=save_runtime_state)
     return None, resumed
 
 
@@ -7755,7 +7771,7 @@ def _resolve_unknown_delivery(
     recorded = recorded_run(state, run_id) if run_id else None
     if recorded is not None and recorded.get("reservation_id") == lease_id:
         return track(dict(recorded), f"Delivery {lease_id} had been recorded after all.")
-    if recorded is not None:
+    if recorded is not None or run_id and run_name_is_taken(config, run_id, lease_id):
         # The launch gave its run the name of another one. Neither the record nor the receipts of that one are
         # about this delivery; what ends it is only what is recorded under the name of the reservation.
         if _worker_process_alive(launched):

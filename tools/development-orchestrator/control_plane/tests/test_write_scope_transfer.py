@@ -10961,18 +10961,6 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self.assertTrue(path.exists())
                     self.assertIn("unconsumed", self.transfer(transfer_id="r19-f3-result").error)
 
-    def test_r19_finding3_a_run_of_the_card_with_nothing_left_makes_way(self) -> None:
-        for where in ("on file", "pruned", "evicted"):
-            with self.subTest(where=where):
-                cfg = self._r13_inbox_board()
-                self._r9_lease(cfg, "run-a", "UX5-BONUS", status="completed", pid=None)
-                self._r18_leave(cfg, where)
-                ok, run_id, _ = self._r19_start_as(cfg, "run-a", pid=os.getpid())
-                self.assertEqual((ok, run_id), (True, "run-a"))
-                lease = self._r4_disk_workers()["run-a"]
-                self.assertEqual((lease["task_id"], lease["status"]), ("UX5-BONUS", "running"))
-                self.assertEqual(self._r19_reservations(), [])
-
     def test_r19_finding4_an_older_copy_does_not_change_what_an_attempt_waits_for(self) -> None:
         a = "UX5-ATTRIBUTION"
         for name in ("loaded", "copy", "plain", "json", "polled"):
@@ -11299,14 +11287,14 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 self.addCleanup(process.wait)
                 self.addCleanup(process.kill)
                 cfg, _ = self._r9_resumable()
-                state = runtime_repo.load_runtime_state(cfg)
-                runtime_repo.record_pruned_worker_evidence(
-                    state, "run-old", self._r19_run("run-old", "UX5-ATTRIBUTION", status="completed", **{key: process.pid}),
-                )
-                runtime_repo.save_runtime_state(cfg, state)
+                state = json.loads(self.state_file.read_text(encoding="utf-8"))
+                old = self._r19_run("run-old", "UX5-ATTRIBUTION", status="completed", **{key: process.pid})
+                state.setdefault("maintenance", {})["pruned_worker_evidence"] = {"run-old": old}
+                self.write_runtime_state(state)
                 with self._r9_resume() as started:
                     for _ in range(2):
                         self._r5_tick(cfg)
+                    self.assertIn("run-old", self._r20_evidence())
                     self.assertEqual(started, [])
                     process.kill()
                     process.wait()
@@ -11441,6 +11429,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     with self.assertRaises(runtime_repo.RunAlreadyKnown):
                         self._r20_start(cfg)
                 (lease_id,) = self._r19_reservations()
+                for payload in self.root.glob(".llm-inbox/*.run-a.md"):
+                    payload.unlink()  # The adapter does not write over one.
                 # Whoever reads that inbox has only the name in it, and that is the other run's.
                 self.assertEqual(self._r19_writers(cfg, "run-a"), [])
                 self._r4_reload_and_save(cfg)
@@ -11449,10 +11439,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     self._r5_tick(cfg)
                 self.assertEqual(self._r19_reservations(), [lease_id])
                 self.assertEqual(self._r19_writers(cfg, "run-a"), [])
-                self._r5_command(cfg, "blocker", [b, "Over", "Claude"], AI_NAME="Codex2", ORCH_RUN_ID=lease_id)
+                self._r5_command(
+                    cfg, "progress", [b, "Over"], AI_NAME="Codex2", ORCH_RUN_ID=lease_id, WORKER_DELIVERY_FINAL="1",
+                )
                 self._r5_tick(cfg)
                 self.assertEqual(self._r19_reservations(), [])
-                self._r5_command(cfg, "progress", [b, "Answered"], AI_NAME="Codex2")
                 ok, run_id, _ = self._r20_start(cfg)
                 self.assertTrue(ok, run_id)
                 self.assertEqual(self._r19_writers(cfg, "run-a", lease_id, run_id), [run_id])

@@ -928,6 +928,44 @@ def in_control_mode(metadata: Any, role: Any = None) -> bool:
     )
 
 
+DEVELOPMENT_REASONS = frozenset({DispatchReason.OWNED_READY.value, DispatchReason.OWNED_IN_PROGRESS.value})
+
+
+def lease_is_read_only(lease: Mapping[str, Any]) -> bool:
+    """Whether the run of this lease was given nothing it may write."""
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    task = task_given_to(snapshot) or {}
+    return (
+        in_control_mode(metadata, lease.get("role")) and not claims_write_scopes(task)
+        or str(metadata.get("dispatch_role") or "").strip().lower() == "reviewer"
+        or metadata.get("dispatch_access") == "evidence_only"
+        or snapshot.get("reason") == DispatchReason.REVIEW_READY.value
+        or task.get("mutates_canonical") is False
+    )
+
+
+def is_unscoped_planning_owner(reason: Any, metadata: Mapping[str, Any]) -> bool:
+    task = metadata.get("task") if isinstance(metadata.get("task"), Mapping) else {}
+    return (
+        reason in DEVELOPMENT_REASONS
+        and in_control_mode(metadata)
+        and metadata.get("dispatch_access") != "evidence_only"
+        and task.get("mutates_canonical") is not False
+    )
+
+
+def lease_occupies_card(lease: Mapping[str, Any]) -> bool:
+    """Whether no other attempt may work on this one's card at the same time.
+
+    That is every writer, and an owner on a planning card without scopes, who
+    writes nothing another card holds but does the card's work all the same.
+    """
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    return not lease_is_read_only(lease) or is_unscoped_planning_owner(snapshot.get("reason"), metadata)
+
+
 def misnamed_card(
     task_id: Any, task: Any, handoff: Any = None, bound_task_id: Any = None, *, required: bool = False,
 ) -> str | None:

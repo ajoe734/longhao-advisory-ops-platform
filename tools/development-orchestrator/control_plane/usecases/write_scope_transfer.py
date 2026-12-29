@@ -34,6 +34,7 @@ from control_plane.domain.dispatch_policy import (
     claims_write_scopes,
     in_control_mode,
     is_failed_evidence_request,
+    lease_occupies_card,
     review_allows_current_merge,
     task_given_to,
 )
@@ -50,10 +51,12 @@ from control_plane.infra.runtime_repo import (
     delivery_receipt,
     late_result_state,
     launch_record_path,
+    owner_is_unknown,
     read_state_document,
     receipt_is_ending,
     refuse_incomplete_state,
     result_is_consumed,
+    run_was_dropped,
     runtime_state_lock,
     state_file_existed,
     state_file_fault,
@@ -1554,33 +1557,71 @@ def _launched_run_id(state_file: Path, lease_id: str, record: Mapping[str, Any])
     return str((launched or {}).get("run_id") or "") or None
 
 
+def _runs_on_file(runtime_state: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str, Any], bool]]:
+    """Every run the runtime state has, with whether it is on file as a lease or as evidence."""
+    maintenance = runtime_state.get("maintenance")
+    pruned = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, Mapping) else None
+    for records, tracked in ((runtime_state.get("workers"), True), (pruned, False)):
+        for run_id, record in (records.items() if isinstance(records, Mapping) else ()):
+            if isinstance(record, Mapping):
+                yield run_id, record, tracked
+
+
+def _standing(
+    run_id: str, record: Mapping[str, Any], tasks_by_id: Mapping[str, Mapping[str, Any]], *, tracked: bool,
+) -> str:
+    """"live" with a process, "open" or "ended"."""
+    if _live_worker_pid(record, f"run {run_id}") is not None:
+        return "live"
+    closed = not tracked or str(record.get("status") or "").strip().lower() in TERMINAL_WORKER_STATUSES
+    if closed and not delivery_is_unsettled(record):
+        return "ended"
+    return "open" if delivery_receipt(run_id, record, tasks_by_id.get(card_of_lease(record))) is None else "ended"
+
+
 def _run_lease(
     state_file: Path, runtime_state: Mapping[str, Any], run_id: str, lease_id: str,
     tasks_by_id: Mapping[str, Mapping[str, Any]],
-) -> tuple[str | None, Mapping[str, Any]]:
-    """What the runtime state says of this run: "live" with a process, "open", "ended", or None without a record."""
-    maintenance = runtime_state.get("maintenance")
-    pruned = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, dict) else None
-    standing: str | None = None
-    found: Mapping[str, Any] = {}
-    for records, tracked in ((runtime_state.get("workers"), True), (pruned, False)):
-        for key, record in (records.items() if isinstance(records, dict) else ()):
-            if not isinstance(record, Mapping):
-                continue
-            names = {
-                key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, key, record),
-            }
-            if run_id not in names and (not lease_id or lease_id not in names):
-                continue
-            if _live_worker_pid(record, f"run {run_id}") is not None:
-                return "live", record
-            task = tasks_by_id.get(card_of_lease(record))
-            closed = not tracked or str(record.get("status") or "").strip().lower() in TERMINAL_WORKER_STATUSES
-            if closed and not delivery_is_unsettled(record) or delivery_receipt(key, record, task) is not None:
-                standing, found = "ended", record
-            elif standing is None:
-                standing, found = "open", record
-    return standing, found
+) -> tuple[str | None, str, Mapping[str, Any]]:
+    """What the runtime state says of this run, with the name it is on file under; None without a record of it.
+
+    A run goes by its own name, and until the launch is on file by that of the
+    reservation. The latter tells it from any other run its name was given to.
+    """
+    if run_was_dropped(runtime_state, run_id):
+        return "ended", run_id, {}
+    standing, name, found = None, run_id, {}
+    for key, record, tracked in _runs_on_file(runtime_state):
+        names = {key, record.get("run_id"), record.get("launched_run_id"), _launched_run_id(state_file, key, record)}
+        if run_id not in names and (not lease_id or lease_id not in names):
+            continue
+        taken_for = str(record.get("reservation_id") or "")
+        now = _standing(key, record, tasks_by_id, tracked=tracked)
+        if lease_id and taken_for and lease_id not in (key, taken_for):
+            now = "ended"  # That was another delivery.
+        if now == "live":
+            return now, key, record
+        if now == "ended" or standing is None:
+            standing, name, found = now, key, record
+    return standing, name, found
+
+
+def _others_on_card(
+    runtime_state: Mapping[str, Any], run_id: str, lease: Mapping[str, Any], task_id: str,
+    tasks_by_id: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    """Other runs on file that were given this card to work on and may still do so.
+
+    No dispatch starts a second one, but an older release or a copy from
+    elsewhere can have left two. Which one the card is for, nobody can tell then.
+    """
+    if not lease_occupies_card(lease):
+        return []
+    return sorted({
+        key for key, record, tracked in _runs_on_file(runtime_state)
+        if key != run_id and task_id in _cards_of(record, f"the card of run {key}") and lease_occupies_card(record)
+        and _standing(key, record, tasks_by_id, tracked=tracked) != "ended"
+    })
 
 
 def receipts_awaiting_settlement(
@@ -1654,8 +1695,8 @@ def guard_run_lease(
     """Refuse a run without a lease, on another card than its lease is for, or on scopes that moved since.
 
     Returns whether this command may only record that its run is over: the scopes
-    moved, so the run has no say about the card any more, but its delivery still
-    has to be settled.
+    moved, or another run has the card as well, so the run has no say about the
+    card, but its delivery still has to be settled.
 
     A run that has ended has no lease; its scopes may belong to someone else by
     now. Receipts and worker history are bounded, so finding no trace of a run
@@ -1698,7 +1739,7 @@ def guard_run_lease(
         refuse_incomplete_state(state_file, runtime_state, status_file)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Cannot verify the lease of run {run_id}: {exc}") from exc
-    standing, lease = _run_lease(state_file, runtime_state, run_id, lease_id, tasks_by_id)
+    standing, name, lease = _run_lease(state_file, runtime_state, run_id, lease_id, tasks_by_id)
     if standing == "ended" or (reported and standing != "live"):
         raise SystemExit(
             f"Run {run_id} has already ended and holds no lease any more. Wait for a new dispatch; "
@@ -1726,9 +1767,16 @@ def guard_run_lease(
         if claims_write_scopes(task_given_to(lease.get("request_snapshot"))):
             raise SystemExit(f"Run {run_id} was dispatched for {task_id}, which is not on the board")
         return False
-    if _lease_scopes_are_current(lease, card):
+    others = _others_on_card(runtime_state, name, lease, task_id, tasks_by_id)
+    if not others and _lease_scopes_are_current(lease, card):
         return False
     if command != "progress" or str(env.get(DELIVERY_FINAL_ENV) or "").strip() != "1":
+        if others:
+            raise SystemExit(
+                f"Run {run_id} is not the only one on file that works on {task_id}: {', '.join(others)} may still do so "
+                f"too. None of them can go on until the others have ended; to report this one as over, set "
+                f"{DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} for ai-status.sh progress {task_id} <reason>"
+            )
         raise SystemExit(
             f"Run {run_id} was dispatched before the write_scopes of {task_id} changed and may not work on it any "
             f"more. Wait for a new dispatch; to report this one as over, set {DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} "
@@ -1835,6 +1883,17 @@ def _check_worker_evidence_entry(
                 f"Cannot verify disappeared worktree {wt_path} for {wtid}"
             )
         _check_worker_worktree_clean(wt_path, wtid, task, worker=worker, repo_root=repo_root)
+
+
+def _check_nobodys_results(
+    run_id: str, worker: Mapping[str, Any], repo_root: Path, active_roots: AbstractSet[str],
+) -> None:
+    """What a run left behind that does not say which card it was for could be the work of either of these two."""
+    if owner_is_unknown(worker):
+        _check_worker_evidence_entry(
+            run_id, worker, f"a card that run {run_id} does not name", {}, repo_root, active_roots, require_terminal=False,
+        )
+
 
 def _cards_of(record: Mapping[str, Any], where: str, *, names: Callable[[Mapping[str, Any]], list[str]] = cards_of_lease) -> list[str]:
     try:
@@ -1983,6 +2042,7 @@ def _guard_runtime_and_approvals(
                 )
             continue
 
+        _check_nobodys_results(run_id, worker, repo_root, active_roots)
         # Third-party worker (even when its board card is already `done`/`superseded`):
         # reject if an active/unknown/alive worker holds overlapping OR unknown/unrestricted write_scopes.
         wstatus = str(worker.get("status") or "").strip().lower()
@@ -2039,6 +2099,7 @@ def _guard_runtime_and_approvals(
                     )
                 continue
 
+            _check_nobodys_results(run_id, worker, repo_root, active_roots)
             wstatus = str(worker.get("status") or "").strip().lower()
             holds_scope = (
                 _live_worker_pid(worker, f"{primary_wtid or '<unknown>'} pruned lease {run_id}") is not None
