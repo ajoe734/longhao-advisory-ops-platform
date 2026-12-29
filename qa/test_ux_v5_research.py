@@ -2915,6 +2915,24 @@ def test_review_evidence_outage(desk, monkeypatch, negative):
             assert desk.count() == (1, 1, 1)
 
 
+def test_review_recovery_lookup_after_s07_success(desk):
+    from qa.test_ux_v4_recovery import get, act
+
+    _, version = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(version).json()
+    ref, actor = request["provider_session_ref"], "analyst-signer"
+    desk.provider.settle(ref, "verified")
+    assert desk.ask(version).json()["result"] == "established"
+    reload_signatures(desk)
+    desk.provider.settle(ref, "failed")
+    original = get(desk.client, "signature", request["id"], actor)
+    response = act(desk.client, "signature", original, actor)
+    assert response.status_code == 200
+    assert response.json()["last_lookup"]["state"] == "unknown"
+    reload_signatures(desk)
+    assert_fenced_attempt(desk, version)
+
+
 @pytest.mark.parametrize("first,second", [("verified", "failed"), ("failed", "verified"), ("verified", "verified")])
 def test_review_recovery_lookup(desk, first, second):
     from qa.test_ux_v4_recovery import get, act
