@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { currentPath } from "../../platform";
+import type { SuitabilityAssessment } from "../kyc_suitability/types";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
@@ -89,6 +91,7 @@ type Attempt = {
   sent: string;
   version: number;
   evaluation: number | null;
+  assessment?: string;
   reference?: string;
   minimumVersion?: number;
   // Only for a professional judgement. The replay must send the exact original body.
@@ -97,6 +100,7 @@ type Attempt = {
 type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "loading" | "sending" | "check" }
   | { kind: "denied"; reference: string }
+  | { kind: "mismatch" }
   | { kind: "failed"; reference: string; previous?: { at: string; content: string } }
   | { kind: "ready"; scope: string; view: MatchingView; runLabels: ReadonlyMap<string, string>; at: string; error?: string }
 );
@@ -152,6 +156,7 @@ function readAttempt(scope: string): Attempt | undefined {
     || typeof row.key !== "string" || !/^portfolio-matching:[a-f0-9-]{36}$/.test(row.key)
     || !Number.isSafeInteger(row.version) || row.version < 1
     || !(row.evaluation === null || Number.isSafeInteger(row.evaluation) && row.evaluation > 0)
+    || (row.assessment !== undefined && typeof row.assessment !== "string")
     || typeof row.sent !== "string" || !Number.isFinite(Date.parse(row.sent))
     || (row.minimumVersion !== undefined && (!Number.isSafeInteger(row.minimumVersion) || row.minimumVersion < row.version))
     || (row.reference !== undefined && typeof row.reference !== "string")) throw new Error("MATCHING_RECORD");
@@ -252,17 +257,44 @@ function summary(view: MatchingView) {
   return `評估 ${view.evaluation_version ?? "尚未建立"} · ${view.rule_version ?? "尚無規則版"}`;
 }
 
-export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "fetcher"> & {
-  identity?: ScreenProps["identity"];
+function customerEndpoint(id: string) {
+  return `/api/v1/customers/${encodeURIComponent(id)}/portfolio-matching`;
+}
+
+export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<ScreenProps, "fetcher" | "identity" | "path"> & {
+  assessment: Pick<SuitabilityAssessment, "id" | "customer_id" | "version"> | null;
 }) {
-  const [lookup, setLookup] = useState("");
+  const original = assessment?.customer_id.toLowerCase();
+  const [lookup, setLookup] = useState(original ?? "");
+  const input = useRef<HTMLInputElement>(null);
+  const customer = lookup.trim().toLowerCase();
+  const different = !!original && customer !== original;
+  const lookupTarget = customer && !different ? customerEndpoint(customer) : null;
   const [page, setPage] = useState<Page | null>(null);
   // Unsent text survives closing the drawer and a failed command, never a change of customer.
   const [drafts, setDrafts] = useState(noDrafts);
   const [notice, setNotice] = useState<string | null>(null);
   const [eligibleOnly, setEligibleOnly] = useState(false);
   const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), [fetcher, identity]);
+  useLayoutEffect(() => () => active.current?.abort(), [fetcher, identity, path]);
+  useEffect(() => {
+    if (original) void load(customerEndpoint(original));
+  }, [original]);
+
+  function editLookup(value: string) {
+    // Invalidate synchronously, including a preflight that hasn't issued the POST yet.
+    active.current?.abort();
+    setLookup(value);
+    setPage(null);
+    setDrafts(noDrafts);
+    setNotice(null);
+    setEligibleOnly(false);
+  }
+
+  function isTarget(endpoint: string) {
+    return endpoint === lookupTarget && input.current?.value.trim().toLowerCase() === customer
+      && currentPath().split("?")[0] === path;
+  }
 
   function begin() {
     active.current?.abort();
@@ -283,7 +315,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
     && view.version >= minimumVersion(attempt) ? "compare" : attempt?.kind;
   const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
     && view.evaluation_version === attempt.evaluation && view.clarification_requested;
-  const editable = view && requestedRun === null && !attempt;
+  const editable = view && page?.endpoint === lookupTarget && requestedRun === null && !attempt;
   const eligible = view && !view.stale && requestedRun === null && view.state === "eligible" && view.reason === "eligible_listings"
     ? view.candidates.filter(row => row.sale_status === "available" && supportsEligibility(view, row)) : [];
   const needsReview = !!view && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
@@ -300,6 +332,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   };
 
   async function load(endpoint: string, run: number | null = null, saved: string | null = null) {
+    if (!isTarget(endpoint)) return;
     const signal = begin();
     setNotice(saved);
     setEligibleOnly(false);
@@ -327,6 +360,13 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           setPage({ endpoint, run, kind: "denied", reference: "MATCHING_IDENTITY" });
           return;
         }
+        // A customer can have multiple assessments. A historical run is explicitly
+        // read-only. A current result for a different assessment cannot be acted on here.
+        if (run === null && assessment && data.assessment_ref !== assessment.id) {
+          setPage({ endpoint, run, kind: "mismatch" });
+          setDrafts(noDrafts);
+          return;
+        }
         setPage({ endpoint, run, scope, attempt: run === null ? observeCurrent(scope, data.version) : undefined,
           kind: "ready", view: data, runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
       }
@@ -337,14 +377,13 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
 
   function lookupCustomer(event: FormEvent) {
     event.preventDefault();
-    const id = lookup.trim().toLowerCase();
-    if (id) void load(`/api/v1/customers/${encodeURIComponent(id)}/portfolio-matching`);
+    if (lookupTarget) void load(lookupTarget);
   }
 
   // Ignore a second click from the same render once begin() replaces its signal.
   const renderedSignal = active.current?.signal;
   async function command(action: Action, replay?: Attempt, judgement?: Judgement) {
-    if (page?.kind !== "ready" || page.run !== null || renderedSignal?.aborted) return;
+    if (page?.kind !== "ready" || page.run !== null || renderedSignal?.aborted || !isTarget(page.endpoint)) return;
     if (replay ? replay !== attempt || replay.kind !== "unknown"
       : isJudgement(action) ? !editable || !judgement : !allowed[action]) return;
     setNotice(null);
@@ -354,6 +393,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
     let request: Attempt = replay ?? {
       scope, kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
       version: view.version, evaluation: view.evaluation_version, ...(judgement && { judgement }),
+      ...(assessment && { assessment: assessment.id }),
     };
     const target = { endpoint, run: null };
     setPage({ ...target, kind: "sending" });
@@ -368,11 +408,16 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           return;
         }
         const latest = await readView(current);
+        if (signal.aborted) return;
+        if (assessment && latest.assessment_ref !== assessment.id) {
+          setPage({ ...target, kind: "mismatch" });
+          return;
+        }
         if (latest.version < minimumVersion(replay)) throw new Error("MATCHING_STALE");
         request = { ...replay, minimumVersion: latest.version };
       }
       const verified = await requestScope(identity, endpoint, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || !isTarget(endpoint)) return;
       if (verified !== scope) {
         setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
         return;
@@ -429,7 +474,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           response.headers.get("Idempotency-Replayed") ?? ""))) throw new Error("MATCHING_RECEIPT");
         replaceAttempt(scope, request);
         // A receipt may be older than the currently displayed evaluation.
-        if (replay) await load(endpoint);
+        if (replay || (assessment && data.assessment_ref !== assessment.id)) await load(endpoint);
         else setPage({ ...target, scope, kind: "ready", view: data,
           runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
         return;
@@ -446,11 +491,16 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   const subject = page?.kind === "ready" ? decodeURIComponent(page.endpoint.split("/")[4] ?? "") : "";
   return <section className="panel" aria-labelledby="matching-title">
     <h3 id="matching-title">投資屬性與模型組合匹配</h3>
+    {assessment && <p>原案客戶 {original} · 適合度評估 {assessment.id}（版本 {assessment.version}）</p>}
     <form className="lookup" onSubmit={lookupCustomer}>
-      <label>客戶 ID<input required type="text" value={lookup}
-        onChange={(event) => setLookup(event.target.value)} /></label>
-      <button type="submit">查詢</button>
+      <label>客戶 ID<input ref={input} required type="text" value={lookup} aria-invalid={different}
+        onChange={(event) => editLookup(event.target.value)} /></label>
+      <button type="submit" disabled={different}>查詢</button>
+      {different && <button type="button" onClick={() => editLookup(original!)}>帶回原案客戶</button>}
     </form>
+    {different && <p role="alert">客戶 ID 與原案不符。請帶回原案客戶後重新查詢，或由其他客戶的 360 開啟評估。</p>}
+    {page?.kind === "mismatch" && <p role="alert">目前匹配結果與原案評估不符，無法送出。
+      <a href={`#/customers/${original}`}>回客戶 360 核對評估</a></p>}
     {page?.kind === "loading" && <StatePanel kind="loading" title="載入評估中" />}
     {page?.kind === "sending" && <p role="status">送出中，請勿重送。</p>}
     {page?.kind === "denied" && <StatePanel kind="denied" title="無權限或找不到評估" reference={page.reference} />}
