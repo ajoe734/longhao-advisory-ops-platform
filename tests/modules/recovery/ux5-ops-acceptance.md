@@ -2,38 +2,38 @@
 
 接回 [UX5-OPS 工作包](../../../project/ux-v5-workpackets/UX5-OPS.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-21、S21.2 與 S21.3。對照基準是已合併的 UX4-OPS 與 DEV-4 至 DEV-27。
 
-**2026-12-27 整合驗證進行中。** 最新結果見文末。原退修、舊版重現及歷史執行紀錄保留供對照，未登錄營運驗收。
+**2026-12-30 整合驗證進行中。G17 換鍵重複退款仍阻擋放行。** 最新結果見文末。原退修、舊版重現及歷史執行紀錄保留供對照，未登錄營運驗收。
 
 本次之前，資安、個資與供應商三個工作頁雖然存在，但正式入口沒有案件來源，一律回 403。接上來源後，命令也會因事件未登錄而回 500，而且只能輸入 UUID 查單筆。
 
 ## 差異表：子流程與例外
 
-「原狀」是本卡開工時的判定，「現況」是本候選。測試名稱省去 `test_`：**R** 是 [test_ux5_resolution.py](test_ux5_resolution.py)，**Q** 是 [test_ux_v5_ops.py](../../../qa/test_ux_v5_ops.py)，**N** 是 [ux5-governance-queues.test.mjs](ux5-governance-queues.test.mjs)。
+「原狀」是本卡開工時的判定，「現況」是本候選。「部分」表示需修改或需跨模組補件。測試名稱省去 `test_`：**R** 是 [test_ux5_resolution.py](test_ux5_resolution.py)，**Q** 是 [test_ux_v5_ops.py](../../../qa/test_ux_v5_ops.py)，**N** 是 [ux5-governance-queues.test.mjs](ux5-governance-queues.test.mjs)。
 
 | 案例 | 原狀 | 現況 | 本次補上 | 證據 |
 | --- | --- | --- | --- | --- |
 | C 步驟 1 開事故、指明影響 | 需修改 | 已符合 | 簽章、交付、付款、退款、發布與 LegendFlow 更正同步可查原。後兩類列未知原筆及有調查紀錄的恢復案件。發布、撤回、更正分列，職務待核 | R `an_expired_checkout_is_unknown…` |
-| C 步驟 2 查原結果與版本 | 已符合 | 已符合 | 無 | DEV-27 |
+| C 步驟 2 查原結果與版本 | 需修改 | 已符合 | M08 完整回執及前後租約、來源比對 | test_unknown_originals.py、test_recovery_workers.py |
 | C 步驟 3 選恢復方案並送核 | 缺 | 部分 | 發布及 LegendFlow 同步只能查原與交接，沒有補回執或重播方案。其他四類的四種方案各有前置，未確認未成立時不能重播，由另一人核定 | R `only_a_confirmed_absence…`、`plan_approval_callback…` |
 | C 步驟 4 驗證後結案 | 缺 | 部分 | 發布及 LegendFlow 同步須等 M08、M01 自行恢復，缺已確認回執寫回。未參與調查的另一人可結案，職務 TBD。其他四類原業務有正式結果且只成立一次，才由非提案人記錄根因與後續工作並結案。根因未明時必須選後續工作。後續送達、已讀或退款保留結案，結果改變才重開並保留原結案 | R `a_duplicate_business_result…`、`progress_keeps…`、`another_result_reopens…`，N 最後兩例 |
 | C-E01 結果無法取得 | 已符合 | 已符合 | 供應商無法查詢時顯示依賴服務與受影響物件 | R `nothing_can_be_planned…` |
 | C-E02 他人已更新 | 已符合 | 已符合 | 原筆更新後，舊方案自動失效 | R `a_new_result…withdraws_the_plan` |
-| D 步驟 1 至 4 | 需修改 | 已符合 | 登錄事件，補清單與合成案件 | Q `incident_contains_first…` |
+| D 步驟 1 至 4 | 需修改 | 需修改 | ①受理並分列已知與未明範圍 ②查驗圍堵與保全證明，缺直接緊急限制權限 ③依核定對象查通知 ④各軸驗證後結案 | Q `incident_contains_first…` |
 | D-E01 範圍未明 | 需修改 | 已符合 | 範圍擴大時仍顯示原圍堵，新範圍標示待補 | 同上，N 第 3 例 |
 | D-E02 修補失敗、通知未知 | 需修改 | 已符合 | 失敗紀錄保留，通知逐筆查回 | Q `failed_repair_stays…` |
-| E 步驟 1 至 4 | 需修改 | 已符合 | 登錄事件，補清單與四類合成請求 | Q `correction_waits…`、`stopping_use…` |
+| E 步驟 1 至 4 | 需修改 | 已符合（合成） | ①受理並驗本人與範圍 ②查詢、更正另立版本 ③依保留理由限制停止利用與刪除 ④核准回覆並轉服務重評 | Q `correction_waits…`、`stopping_use…` |
 | E-E01 本人或範圍不清 | 需修改 | 已符合 | 客服可看到待補項目代碼 | Q `correction_waits…`，N 第 4 例 |
 | E-E02 保存義務、副本未確認 | 需修改 | 部分 | 逐類列保留理由。合成期限到期後另案評估同一契約版本，OPS-02 未核定，不執行刪除 | Q `deletion_lists…` |
 | F 步驟 1 申請、連既有供應商 | 需修改 | 已符合 | 同一服務不得另立新案 | [G10 紀錄](ux5-vendor-duplicate-engagement.md) |
-| F 步驟 2、3 評估與核定 | 需修改 | 已符合 | 登錄事件，各版評估可查 | Q `insufficient_terms…` |
+| F 步驟 2、3 評估與核定 | 需修改 | 已符合（合成） | ②條款與範圍須評估，擴大範圍需重審 ③異人核定才生效，舊版可查 | Q `insufficient_terms…` |
 | F 步驟 4 續約或退出 | 缺 | 已符合 | 合約到期即失去取用資格，可續約或退出 | Q `an_ended_contract…` |
 | F-E01 條款不足 | 需修改 | 已符合 | 退回的原評估仍可讀取 | Q `insufficient_terms…` |
 | F-E02 退出證明不齊 | 需修改 | 已符合 | 可轉成資安事件，退出維持未完成 | Q `an_unproven_exit…`，N 第 2 例 |
 | G 步驟 1、2 選復原點與核定 | 缺 | 已符合 | 新增演練申請、退回與異人核定。核定後批次或目標變更，可在原案退回或重新送核 | Q `drill_keeps_the_damaged…`、`an_approved_drill_whose_plan_changed…` |
-| G 步驟 3 還原與核對 | 需修改 | 部分 | 合成的契約、研究簽署、發布、交付與財務紀錄可隔離還原並比對。不含 PostgreSQL 財務資料（G17） | 同上 |
+| G 步驟 3 還原與核對 | 需修改 | 部分 | 合成的契約、研究簽署、發布、交付與財務紀錄可隔離還原並比對。PG16.2 財務 35 表還原相符，換鍵重複退款見文末（G17） | 同上 |
 | G 步驟 4 獨立驗證 | 缺 | 已符合 | 申請、核定與執行人都不能驗證。目標未核定時不標達標 | 同上，Q `an_approved_target…` |
 | G-E01 備份損毀 | 需修改 | 已符合 | 失敗批次、雜湊與損失窗口保留，可換復原點重驗 | 同上，N `a failed drill keeps…` |
-| G-E02 可能重播外部動作 | 需修改 | 部分 | 演練不接供應商，並列出須先查原結果的筆數。G18 隔離還原已核對原鍵、參照及次數，G17 仍待驗 | Q `drill_keeps_the_damaged…` |
+| G-E02 可能重播外部動作 | 需修改 | 部分 | 演練不接供應商，並列出須先查原結果的筆數。G18 隔離還原已核對原鍵、參照及次數，G17 核准點換鍵仍會重複退款 | Q `drill_keeps_the_damaged…` |
 
 ## 退修 ff8b7d13 的四項
 
@@ -382,4 +382,25 @@ with pytest.MonkeyPatch.context() as mp:
     probe(mp)
 print("probe passed")
 PY
+```
+
+## 2026-12-30　#670 同步與重驗
+
+原分支 `767875eac12aba8384996c861856ea6050917136` 的 [run 52130023521](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52130023521) 失敗。前一候選 76819a73 的獨審和 run 52121822914 另見上節。普通合併 dev `562b9208c53ce31f21b87e36b9c8174ebcdab7f2`（含 #684、#729），得 A `815bfdec19eb41c0df2e2fe541fa1e000578c9f9`。B `9124fbbaff987da9befd5c6148bba3cecef620c3` 為重現與文件修正，C `0aef6dc93a50fa2c94cc8f776ed1043307c811c8` 為產品修正，D `ba6b3f4cf81a43f5bc6a2dc65090d5a83ee15167` 加入收證回歸。候選 SHA、同版快檢及後續測試結果對照 #670 和原生交接。下列命令從倉庫根目錄執行，Python 命令使用 `PYTHONPATH=apps/api/src:.`。
+
+| 觸發與位置 | 命令與結果 | 邊界 |
+| --- | --- | --- |
+| 文件、#684、契約 | A 的 `python3 scripts/validate_docs.py` 退出 1，舊探測的索引加呼叫被當成 mp 連結。分開取函式與呼叫後退出 0。A 的 `python3 -m pytest -o faulthandler_timeout=60 -q tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering --tb=short` 退出 0，1 過，90.76 秒。同步後 `python3 scripts/validate_contracts.py` 退出 0，358 操作、702 schemas、82 事件 | 未改 analytics、事件、OpenAPI、正式 migration 或共用寫入者檔案。治理既有 0010 與演練提案分開。 |
+| C-E02 同次數換租約或 retry 轉 dead_letter | `python3 -m pytest -q tests/modules/recovery/test_unknown_originals.py -k worker_transition --tb=short`，B 退出 1，4 敗。C 退出 0，4 過，兩次各 19 未選。查前零查、查中一次，均 412、零發布 | 顯示錯誤碼會遮住底層狀態。Original.publication_source_digest 同時綁信封、狀態、錯誤、租約及下次重試。RecoverySources.lookup → _publication_lookup 在取得全部副本後再讀，失聯也必查。RecoveryWorkbench._handle_command 另核職務與原件。 |
+| C-E01 回執 | 查核 M08 兩個 receipt_matches 呼叫端，另一個為 OutboxPublisher._classify_lookup。字串 accepted 須有完整本地信封，結構化回覆的每份副本皆須相符，無獨立僅看狀態的成功分支。查原不呼叫 publish | M01 更正用 lookup_correction，M09 交付走 reconcile_delivery，兩者並非 M08 信封。3b 的 dead_letter／manual_recovery 權威回寫仍缺，不由查詢越權處理。 |
+| G17 #725 | A 上 `python3 scripts/recovery_drill.py --source finance` 退出 0，PG16.2 還原 35 表、筆數、金額及摘要相符，借貸各 40。供應商放行前、完成後、只查三種副本各累計一次。退款三個點原鍵均只送一次。submitted、reconciliation_required 換鍵均拒絕。**approved 換鍵失敗**，refund_duplicate_detected=true，查 A、B 各一次，送 A、B 各一次，僅一張傳票 | [六列重現與修正邊界](ux5-finance-restore-drill.md)。apps/api/src/modules/finance_control/service.py 的 execute_refund.prepare 在原鍵為空時接受新鍵，查新鍵無結果便 submit。需 UX5-REFUND 協調。不可把 CLI 成功或 strict xfail 當成防重成功。 |
+| 治理還原 | A 上 `python3 scripts/recovery_drill.py --source governance` 退出 1，hosted_postgres_required | 只允許 contracts-and-documentation 的 GitHub hosted 作業。獨審後完整 CI 需檢查治理原件、重播及隔離，不冒用其他作業。 |
+| S21.2、S21.3 | D 的 `npm --prefix apps/admin run build` 退出 0，有大於 500 kB 的 chunk 警告。`node --test --test-name-pattern='tabs open real queues\|distinguishes publication' tests/modules/recovery/ux5-governance-queues.test.mjs` 退出 0，2 過。使用 1440×900 JSDOM、合成身分及 TestClient，資安與個資拒絕均無案件操作，發布未知查原後異人結案 | `node --test tools/ux5-ops-windows/test_ops.mjs` 1 過、`python3 -B tools/ux5-ops-windows/test_receipt.py` 9 過，均退出 0。七組中 denied 須依次附三張拒絕畫面。未啟動服務或瀏覽器。 |
+| operational_acceptance_sha | 未登錄。需新候選獨審、同版完整 CI、合併、同一合併版實測 | G17 未過。Windows 收證入口要求 product_sha 已合入 dev，`gh workflow view ux5-ops-windows.yml` 回預設分支 404，待工作流可派送。 |
+| ux_v5_acceptance_report | 未登錄。需保留 PG 與 Windows 原件、版本、動作數、異常及獨立驗收 | 權限、緊急處置、服務水準、備援目標、通報及保存政策待核定。合成身分、假付款端與假投遞均無正式供應商驗收效力。 |
+
+D 的 PG16.2 另跑下列命令，退出 0，3 過、37 未選、零略過，175.86 秒。M09 已接受及逾時兩例還原前各送一次，還原後各送零次，查詢各零／一次，原參照與來源資料保留。只允許 copied 中列明的四個上游 fixture 缺漏外鍵。演練以正式 0010 加隔離提案執行，兩個 PID 重讀報告及冪等回執，重跑次數零，失效版本 412。合成簽署、出款、交付、開通四軸的非空基線、筆數與內容摘要均未改變。此例未覆蓋上列 M14 換鍵風險。
+
+```bash
+PYTHONPATH=apps/api/src:. python3 -m pytest -q --tb=short tests/modules/recovery/test_ux5_ops_subflow_behavior.py -k 'test_g_e02 or test_cross_process_restart_replay_and_g17_side_effect_conservation' -rs
 ```
