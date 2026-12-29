@@ -593,7 +593,9 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
     def check_owner_redispatch(self, phase, second, receipt, send):
         task = acceptance_task()
         config = self.config
-        Path(config["paths"]["event_queue"]).unlink(missing_ok=True)
+        # A deployment each: the run of the case before never ended, so its name could not be used again.
+        case = self.root / f"{phase}-{second}-{receipt}"
+        config["paths"].update(state_file=str(case / "state.json"), event_queue=str(case / "events.jsonl"))
         start = datetime(2099, 1, 1, tzinfo=timezone.utc)
 
         class Clock(datetime):
