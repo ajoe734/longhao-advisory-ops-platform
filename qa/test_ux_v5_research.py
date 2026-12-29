@@ -1566,3 +1566,105 @@ def test_revision_people_signing_order(desk):
         assert check.result().status_code == 200
     assert ("M08", "M07") in watch.edges
     assert not watch.inverted()
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_revision_reverify_after_takeover(desk, monkeypatch, lost):
+    from tests.modules.research.test_ux5_review_subflow_behavior import step
+
+    client, world = desk.client, desk.world
+    path, version = desk.ready(decision_handoff(client))
+    desk.provider.failure_mode = "lost_response" if lost else None
+    assert desk.sign(version).status_code == (503 if lost else 202)
+    desk.provider.failure_mode = None
+    request, = world.modules["M07"].repository.snapshot().signature_requests.values()
+    ref, = desk.provider._sessions
+    desk.provider.settle(ref, "verified")
+
+    def reassign():
+        supervisor = workspace(client, path, actor="research-supervisor").json()
+        moved = client.post(f"{path}/assignment", headers={
+            **auth("research-supervisor"), "If-Match": f'"{supervisor["case_version"]}"', "Idempotency-Key": "late-assignment",
+        }, json={"assignee_id": str(PERSONAS_BY_KEY["analyst-2"].id), "reason_code": "research_assignee_conflict"})
+        assert moved.status_code == 200
+
+    if not lost:
+        reassign()
+    sent = []
+    post = client.post
+
+    def capture(url, **kwargs):
+        sent.append((url, kwargs["json"], kwargs["headers"]["Idempotency-Key"]))
+        return post(url, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "post", capture)
+        assert desk.answer(version, {"id": request.id, "provider_session_ref": ref}) == "quarantined"
+    (url, body, key), = sent
+
+    def replay():
+        response = post(url, json=body, headers={
+            **auth("signature-adapter"), **desk.seed.webhook_headers("m07-signature-provider", signature="valid"),
+            "Idempotency-Key": key})
+        assert response.status_code == 202 and response.headers["Idempotency-Replayed"] == "true"
+        assert response.json()["status"] == "quarantined"
+        world.tick()
+
+    if lost:
+        assert desk.ask(version).json()["result"] == "established"
+        reassign()
+        replay()
+    confirmed = step(client, path, "takeover-confirmation", {
+        "report_version_id": version["id"], "note": "已重驗原簽署內容"}, actor="analyst-2")
+    assert confirmed.status_code == 201
+    replay()
+    assert desk.count() == (1, 0, 0)
+    assert desk.ask(version).json()["result"] == "established"
+    assert desk.count() == (1, 0, 0)
+    replay()
+    replay()
+    assert desk.count() == (1, 1, 1)
+    signature = desk.outcome(version)["signature"]
+    assert signature["state"] == "verified"
+    assert sum(row["result"] == "accepted" for row in signature["attempts"][0]["receipts"]) == 1
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_revision_restore_reading(desk, monkeypatch, revoked):
+    from qa.test_ux_v4_decision import event_from
+    from qa.test_ux_v5_decision import SERVICE_CODE, handed_off, onboard_customer, seed_configuration, subscribe
+
+    client, world = desk.client, desk.world
+    event = event_from(client, "model")
+    customer = onboard_customer(desk.seed, seed_configuration(desk.seed), "member-a", "合成會員甲", "+886900008720")
+    subscribe(world, desk.seed, customer, event["portfolio"]["portfolio_ref"])
+    _, assigned = handed_off(client, world, event)
+    _, version = desk.ready(assigned.json(), audience_policy={
+        "policy_id": str(uuid4()), "policy_version": "v5-audience-1", "service_codes": [SERVICE_CODE],
+        "restriction_policy_version": "v5-restriction-1"})
+    access = world.service("M09", "report_access")
+    request = desk.sign(version).json()
+
+    def unavailable(*args):
+        raise TimeoutError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(access, "register", unavailable)
+        assert desk.answer(version, request) == "accepted"
+        for _ in range(5):
+            world.tick()
+        outcome = desk.outcome(version)
+        assert outcome["blocker"]["code"] == "report_not_readable"
+        assert outcome["delivery"]["waiting_count"] == 1
+        if revoked:
+            signature_id = outcome["signature"]["evidence"]["signature_id"]
+            response = desk.post(f"/signatures/{signature_id}/revocation", {
+                "reason_code": "synthetic_revocation", "evidence_asset_id": world.register_asset("revocation").asset_id,
+                "effective_at": iso(utc_now()), "notify_recipients": False}, actor="compliance-supervisor", etag='"1"')
+            assert response.status_code in {200, 201}
+    for _ in range(3):
+        world.tick()
+    assert desk.count() == (1, 1, 1)
+    desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403 if revoked else 200)
+    assert desk.outcome(version)["delivery"]["items"][0]["delivered"] == (0 if revoked else 1)
+    assert access.content_sha256(world.tenant_id, version["id"]) == (None if revoked else version["report_content_sha256"])
