@@ -2142,6 +2142,12 @@ def verify_limitations(items: object) -> None:
     require(items == KNOWN_LIMITATIONS, "known_limitations mismatch")
 
 
+def verify_run(run_id, attempt):
+    match = re.fullmatch(r"ci-([1-9][0-9]*)-([1-9][0-9]*)", str(run_id))
+    require(match and match[2] == str(attempt), "run/attempt mismatch")
+    return match[1]
+
+
 def read_bound_receipt(
     output: Path,
     *,
@@ -2153,6 +2159,7 @@ def read_bound_receipt(
     digest: str,
     scope: str = "full",
 ) -> tuple[dict[str, object], dict[str, object]]:
+    verify_run(run_id, attempt)
     require(scope in {"full", "pilot"}, "unknown scope")
     require(channel in VALID_CHANNELS, f"unsupported channel: {channel}")
     require(product_sha == PRODUCT_SHA, "wrong product SHA")
@@ -2552,6 +2559,7 @@ def verify_operational_receipt(
     allow_failures: bool = False,
 ) -> dict[str, object]:
     require(product_sha == PRODUCT_SHA, "wrong product SHA")
+    verify_run(run_id, attempt)
     require(bool(SHA40_RE.fullmatch(product_sha)) and bool(SHA40_RE.fullmatch(tool_sha)), "invalid SHA")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
     raw = (output / "operational-receipt.json").read_bytes()
@@ -2570,6 +2578,8 @@ def verify_operational_receipt(
     groups = data.get("groups") or []
     require([g.get("name") for g in groups] == OPERATIONAL_GROUP_NAMES, "operational groups mismatch")
     for g in groups:
+        require(g.get("junit_file") == f"junit/{g['name']}.xml" and g.get("log_file") == f"logs/{g['name']}.log",
+                "group evidence path mismatch")
         xml_path = output / g["junit_file"]
         log_path = output / g["log_file"]
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
@@ -2580,6 +2590,8 @@ def verify_operational_receipt(
             require(not missing, f"missing required cases: {missing}")
             require(g["returncode"] == 0 and counts["passed"] > 0
                     and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
+        require(g.get("skipped_cases") == [c["name"] for c in details if c["outcome"] == "skipped"]
+                and g.get("missing_required") == missing_cases(g["name"], details), "case inventory mismatch")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
         if g["name"] == "matching_pg16_zero_skip":
             require(g.get("zero_skip_required") is True, "PG16 group must enforce zero skip")
@@ -2656,6 +2668,7 @@ def verify_catalog_junction_receipt(
     digest: str,
     allow_failures: bool = False,
 ) -> dict[str, object]:
+    verify_run(run_id, attempt)
     require(product_sha == catalog_sha == PRODUCT_SHA, "wrong junction SHA")
     for val in (product_sha, catalog_sha, tool_sha):
         require(bool(SHA40_RE.fullmatch(val)), "invalid SHA")
@@ -2672,6 +2685,8 @@ def verify_catalog_junction_receipt(
     require([g.get("name") for g in groups] == CATALOG_JUNCTION_GROUP_NAMES, "catalog junction groups mismatch")
     all_cases: dict[str, list[dict[str, str]]] = {}
     for g in groups:
+        require(g.get("junit_file") == f"junit/{g['name']}.xml" and g.get("log_file") == f"logs/{g['name']}.log",
+                "group evidence path mismatch")
         xml_path = output / g["junit_file"]
         log_path = output / g["log_file"]
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
@@ -2682,6 +2697,8 @@ def verify_catalog_junction_receipt(
             require(not missing, f"missing required cases: {missing}")
             require(g["returncode"] == 0 and counts["passed"] > 0
                     and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
+        require(g.get("skipped_cases") == [c["name"] for c in details if c["outcome"] == "skipped"]
+                and g.get("missing_required") == missing_cases(g["name"], details), "case inventory mismatch")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
         all_cases[g["name"]] = details
     pause_outcomes = {
@@ -2697,6 +2714,36 @@ def verify_catalog_junction_receipt(
             f"pause tests not passed: {pause_outcomes}",
         )
     return data
+
+
+def verify_round(root: Path, *, tool_sha: str, run_id: str, attempt: str):
+    """Read the original four artifact folders downloaded for a single hosted run."""
+    number = verify_run(run_id, attempt)
+    common = dict(product_sha=PRODUCT_SHA, tool_sha=tool_sha, run_id=run_id, attempt=attempt)
+    for kind, prefix in (("chrome", ""), ("msedge", ""), ("operational", "Operational "), ("catalog", "Catalog Junction ")):
+        folder = root / f"ux5-match-{kind}-{number}-{attempt}"
+        output = folder / "evidence"
+        console = (folder / "console.txt").read_text(encoding="utf-8")
+        digests = re.findall(rf"^{prefix}Receipt SHA256 ([0-9a-f]{{64}})$", console, re.M)
+        require(len(digests) == 1, f"{kind} missing or duplicate console digest")
+        digest, = digests
+        if kind in VALID_CHANNELS:
+            receipt = verify_receipt(output, channel=kind, digest=digest, **common)
+            stats = f"{len(receipt['rows'])} rows, {sum(len(p['shots']) for p in receipt['phases'])} images"
+            summary = "summary.md"
+        else:
+            if kind == "operational":
+                receipt = verify_operational_receipt(output, digest=digest, **common)
+                versions = (folder / "pg-version.txt").read_text(encoding="utf-8").splitlines()
+                require(versions == receipt["pg_versions"], "PG versions differ from hosted probe")
+                summary = "operational-summary.md"
+            else:
+                receipt = verify_catalog_junction_receipt(output, catalog_sha=CATALOG_SHA, digest=digest, **common)
+                summary = "catalog-junction-summary.md"
+            stats = ", ".join(f"{g['name']} {g['counts']['passed']} passed/{g['counts']['skipped']} skipped"
+                              for g in receipt["groups"])
+        require((output / summary).is_file() and (folder / "verify.txt").is_file(), f"incomplete {kind} originals")
+        print(f"{kind} {digest} {stats}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2720,6 +2767,12 @@ def main(argv: list[str] | None = None) -> int:
     p_collect.add_argument("--run-id", required=True)
     p_collect.add_argument("--attempt", required=True)
     p_collect.add_argument("--scope", choices=("pilot", "full"), default="full")
+
+    p_round = sub.add_parser("verify-round")
+    p_round.add_argument("--output", type=Path, required=True)
+    p_round.add_argument("--tool-sha", required=True)
+    p_round.add_argument("--run-id", required=True)
+    p_round.add_argument("--attempt", required=True)
 
     p_verify = sub.add_parser("verify")
     p_verify.add_argument("--output", type=Path, required=True)
@@ -2770,9 +2823,13 @@ def main(argv: list[str] | None = None) -> int:
     p_vcat.add_argument("--allow-failures", action="store_true")
 
     args = parser.parse_args(argv)
+    verify_run(args.run_id, args.attempt)
     if hasattr(args, "product_sha"):
         require(args.product_sha == getattr(args, "catalog_sha", PRODUCT_SHA) == PRODUCT_SHA, "wrong product SHA")
         require(SHA40_RE.fullmatch(args.tool_sha) and args.tool_sha != PRODUCT_SHA, "wrong tool SHA")
+    if args.cmd == "verify-round":
+        verify_round(args.output.resolve(), tool_sha=args.tool_sha, run_id=args.run_id, attempt=args.attempt)
+        return 0
     if args.cmd == "collect":
         return collect_cmd(args)
     if args.cmd == "verify":

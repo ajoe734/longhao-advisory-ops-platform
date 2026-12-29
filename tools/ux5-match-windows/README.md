@@ -89,15 +89,15 @@ python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-catalog-junction 
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 ```
 
-## DEV-23 接回 UX5-MATCH
+## DEV-24 接回 UX5-MATCH
 
-基準 `8e8ea9e98fcbc8688c3ee3cd781ce621f27fbad2`，沿用 DEV-22 `b47ee98f00f36b95aa99692839711df82f946b35`。保留 [#700 完整步驟、欄位及簽核歷史](../../tests/modules/matching/ux5-match-acceptance.md#子流程差異表)。下表描述固定 M 的產品差異，實跑結果只取本次 PR 同輪原件。表內「已符合」限原差異表所列合成範圍，未取得原件時實測均為缺。
+沿用已發布的工作分支，父版為 `287bdc8b1a5fb90ffef316f8f27e7a5f00068a04`，與 M 的差異僅為 #730 另三個 UAT 檔。產品與型錄均從 M 獨立簽出。保留 DEV-23（合併 `d30d1504fb1dc787b39dd29b310b938be71aae35`）[舊收據及原審結果](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/726) 與 [#727 步驟、欄位及簽核歷史](../../tests/modules/matching/ux5-match-acceptance.md#子流程差異表)。下表描述固定 M 的產品差異，實跑結果只取本次 PR 同輪原件。表內「已符合」限原差異表所列合成範圍，未取得原件時實測均為缺。
 
 |步驟|固定 M 對照|本輪證據入口|
 |---|---|---|
 |A-1 硬條件、A-2 偏好、A-3 釐清|已符合，先判資格再排序|matching 的 short_horizon、eligible_models，A-N01、A-E02 與抽屜捲動圖|
-|A-4 會員選擇、A-5 業務唯讀|已符合，接 UC-04 申辦連結仍缺|A-N01、AUTH-DENIED、qa_matching_related|
-|A-E01 停售、A-E02 缺資料|已符合|A-E01 的 pause、兩個 409、catalog_sales 與 matching_a_e01，A-E02 釐清後重評|
+|A-4 會員選擇、A-5 業務唯讀|已符合，接 UC-04 申辦連結仍缺|S03.1-eligible 的兩入口及改查、A-N01、AUTH-DENIED、qa_matching_related|
+|A-E01 停售、A-E02 缺資料|已符合|A-E01 的 pause、兩個 409、會員重選 200、catalog_sales 與 matching_a_e01，A-E02 釐清後重評|
 |B-1 原因、B-2 更正、B-3 確認、B-4 重評|已符合，第二次更正仍受 M01 限制|B-N01、waiting_customer、matching 更正案例|
 |B-E01 推銷衝突、B-E02 同步失敗|已符合|B-E01 規則檢討、B-E02 分母及 503 恢復|
 |C-1 受影響範圍、C-2 比較、C-3 建議|C-1、C-3 需修改，無法歸屬的否決與 UC-04 結案待接，C-2 已符合|C-N01 的 before_refresh、契約及權益快照與工作項目|
@@ -105,9 +105,28 @@ python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-catalog-junction 
 |C-E01 逾期、C-E02 升級否決|已符合，正式通知缺|C-E01 通知與續評、C-E02 保留原有效權益|
 |S03.1 合資格、無匹配、來源失敗、過期|四態已符合，產品限制來源與首次服務影響缺|eligible、no_match、source_unavailable、stale|
 |S03.2 可釐清、等待、衝突、待決|四態已符合，附件、對客範本及一鍵重評缺|clarifiable、waiting_customer、rule_conflict、existing_service_pending|
-|共用狀態與恢復|沿用既有授權與未知結果處理|phase_8_recovery_unknown 的 requests、writes 及重播比對，撤權期間零 POST|
+|共用狀態與恢復|同客戶兩評估，各查原筆、重載及重播|phase_8_recovery_unknown 的 requests、writes 及重播比對，撤權期間零 POST|
 
-- 最小重現用上列 unittest 命令加 `-k self_consistent`。基準驗證器接受同步篡改產品版本的收據，新增案例退出 1。修正後退出 0。Node 的 sale pause 案例驗證錯誤篩選、誤判過期或改寫資格會被拒絕。
-- 瀏覽器合成上游只在 M05 的 blocked_for_sale 邊界加入 model-a。正式 M05 停售、建單、送簽與有效權益由同版 Linux 產品測試另驗。無產品補丁、API 或 migration 變更。
-- PR 自動執行 full。從同一 run、attempt 取 ux5-match-{chrome,msedge,operational,catalog}-{run}-{attempt}，逐包使用各自 console.txt 的 SHA256，命令的 RUN_ID 填 ci-{run}-{attempt}。兩個瀏覽器各跑一次 verify。失敗仍上傳原件，任何失敗、缺包、混輪、必要案例缺漏或 PG16 專組略過均不得判通過。pilot 只供定位。
-- 每包保留原始 console、收據與摘要。Windows 另存 match-world.json、逐階段請求與原圖，Linux 另存各組 JUnit、日誌及略過清單。PR 記錄本輪工具 SHA、結果和缺件，交 Claude 逐圖獨審。兩項正式驗收仍由母卡處理。
+### 逐項驗證與界線
+
+|驗收項|正式依據與修改位置|舊版重現與修正版核對|未驗與接回|
+|---|---|---|---|
+|產品與工具版本、原件|工作流各自簽出，`checkBinding`、`verify_run`、`verify_round`|DEV-23 只適用其舊產品。拒收錯版、短 SHA、混輪、缺組、缺圖、缺 XML 或日誌。|同輪 run、attempt、工具全 SHA 及原件編號記在本卡 PR。|
+|兩入口及換客戶|Customer360.Original 與 CaseDrawer → SuitabilityHistory。收證用 `enter`、`checkSwitch`，讀取用 `verify_entries`|客戶 360 按指定 ID 所在列。申請以原清單的 ID 反查列序。自動載入後核對網址、評估詳情與 ETag、客戶欄、匹配引用及評次。改甲為乙，查詢停用、舊操作消失。帶回甲仍須重查，乙零請求。|兩入口各自截來源、原案標題及阻擋。|
+|A-E02、B-N01、C-E01|MatchingScreen.load、EvaluationFacts，`replaceAndEvaluate`|按舊案重新整理，確認錯案阻擋且零寫入。循「回客戶 360 核對評估」選新版，依匹配版本重評，核對評次加一與結論。行程內 TestClient 得 eligible、no_match、eligible。|合成上游建立新評估，後台不代改答案。|
+|A-E01、C-N01、C-E02|MatchingService._command、ContractImpactPanel，`verify_world_for_phase`|停售僅模擬 M05 的 blocked_for_sale。歷史不變，舊選配與停售重選皆 409，另選可售組合 200。C 保留契約、權益及歷史快照。|正式 M05 停售、建單、送簽與有效權益由同版 Linux 產品測試另驗。|
+|W01、W05、403|MatchingScreen.attemptScope、readOriginal 與 MatchingService._command，`recoverBoth`、`verify_recovery`|兩次不同評估的確認無方案皆已送達，攔掉回應。撤權預查 403、隱藏原鍵且零 POST。復權重載新版，再回舊版重載，比對歷史、路徑、鍵、If-Match、內容及原收據。以每次寫入前後快照分開計算背景重評與判斷。行程內版本 4、7 反向重播只取回 8、5，兩筆判斷各一份收據、稽核及事件。|限同分頁 sessionStorage。未送達 412 的產品測試觀察仍見母卡。|
+|營運、逐圖與兩項驗收|PG16 多連線與復原、停售及兩瀏覽器，各自核對同一 run 與 attempt|前述離線命令與退出碼見 PR。同版核對 `REQUIRED_CASES`，必要案例缺漏或略過、PG16 專組任何略過均拒收。|Claude 依原 PNG 及請求逐圖審查。母卡核定兩鍵。無 API、事件、RBAC、migration 或產品程式變更。|
+
+重現舊讀取器可在已發布的 `b57f47842aaf477e1a4e1b1afa9cf072fca7076f` 獨立工作樹執行上列 unittest 命令加 `-k dev24`。該版只換了產品常數，缺兩入口及錯評估兩反例均未拋錯，退出 1。修正版 `5ad34895` 同兩反例退出 0。前述 TestClient 探測使用合成記憶體儲存，禁止 socket，未驗實機排版或正式對外接線。
+
+### 同輪原件
+
+PR 自動跑 full。以 `gh run download <RUN_NUMBER> --dir <ROOT>` 保留四個 `ux5-match-{chrome,msedge,operational,catalog}-{RUN_NUMBER}-{ATTEMPT}` 子目錄。下列命令分別讀取各包 console 中唯一的 SHA256、原收據和檔案，並要求同一工具版本。分包命令的 RUN_ID 亦填 `ci-{RUN_NUMBER}-{ATTEMPT}`，輸出路徑指向各包的 `evidence/`。
+
+```bash
+python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-round \
+  --output <ROOT> --tool-sha <TOOL_SHA> --run-id ci-<RUN_NUMBER>-<ATTEMPT> --attempt <ATTEMPT>
+```
+
+每包保留原始 console、收據、驗證輸出及摘要。Windows 另存 match-world.json、逐階段請求及原圖。Linux 另存各組 JUnit、日誌及略過清單。失敗仍上傳已有原件，須核對 job 結論。pilot 與允許失敗的診斷模式均不得列為通過。舊版觀察中的停售破折號、最後成功載入的 UTC 時間、同步失敗後歷史標籤由母卡判讀，收證工具不更改顯示或代簽治理。

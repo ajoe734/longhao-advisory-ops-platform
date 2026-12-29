@@ -67,8 +67,8 @@ jobs:
           actual_product=$(git -C product rev-parse HEAD)
           echo "tool_sha=$actual_tool expected=$TOOL_SHA"
           echo "product_sha=$actual_product expected=$PRODUCT_SHA"
+          echo "run=ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT product=$PRODUCT_SHA tool=$actual_tool"
           test "$actual_tool" = "$TOOL_SHA"
-          test "$TOOL_SHA" != "$PRODUCT_SHA"
           test "$actual_product" = "$PRODUCT_SHA"
           test "$actual_tool" != "$actual_product"
           test -z "$(git -C product status --porcelain)"
@@ -261,8 +261,8 @@ jobs:
           set -euo pipefail
           actual_tool=$(git -C tool rev-parse HEAD)
           actual_product=$(git -C product rev-parse HEAD)
+          echo "run=ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT product=$PRODUCT_SHA tool=$actual_tool"
           test "$actual_tool" = "$TOOL_SHA"
-          test "$TOOL_SHA" != "$PRODUCT_SHA"
           test "$actual_product" = "$PRODUCT_SHA"
           test "$actual_tool" != "$actual_product"
           test -z "$(git -C product status --porcelain)"
@@ -429,10 +429,11 @@ jobs:
           set -euo pipefail
           actual_tool=$(git -C tool rev-parse HEAD)
           actual_catalog=$(git -C catalog_product rev-parse HEAD)
+          echo "run=ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT product=$PRODUCT_SHA tool=$actual_tool"
           test "$actual_tool" = "$TOOL_SHA"
-          test "$TOOL_SHA" != "$PRODUCT_SHA"
           test "$actual_catalog" = "$CATALOG_SHA"
           test "$actual_tool" != "$actual_catalog"
+          echo "catalog=$actual_catalog"
           test -z "$(git -C catalog_product status --porcelain)"
           test "$PRODUCT_SHA" = "$CATALOG_SHA"
 

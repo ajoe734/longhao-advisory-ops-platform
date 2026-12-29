@@ -473,6 +473,47 @@ class ReceiptVerificationTests(unittest.TestCase):
             staff["assessment_ref"] = "other-assessment"
             self._write_and_verify()
 
+    def test_rejects_wrong_source_switch_replacement_and_recovery(self):
+        first, missing, corrected, *_, overdue, recovery = self.phases
+        world = self.world_phases[recovery["id"]]
+        old, app = first["entries"][:2]
+        history = next(r for r in recovery["requests"] if "evaluation_version=" in r["url"])
+        for obj, key, bad in (
+            (app, "input", ""), (app, "source", "360"), (app, "position", 0),
+            (first["requests"][app["detail"]], "etag", '"4"'),
+            (old["switch"], "disabled", False), (app["switch"], "old_actions", 1),
+            (self.world_phases[first["id"]]["transitions"][-1], "portfolio_refs", ["model-a"]),
+            (missing["blocked"], "old_actions", 1), (corrected["blocked"], "assessment_ref", "a1"),
+            (overdue["entries"][1], "id", "a1"),
+            (self.world_phases[missing["id"]]["transitions"][0]["replacement"], "customer_id", "c2"),
+            (recovery["entries"][-1], "source", "360"), (history, "assessment_ref", "a2"),
+            (recovery, "pending_keys", [[], [], []]),
+            (recovery["original_replay"]["replay"], "evaluation_version", 5),
+            (world["commands"][0], "key_sha256", world["commands"][1]["key_sha256"]),
+            (world["effects"], "activity", 8), (world["transitions"][1]["effects"], "judgements", 2),
+            (world, "audits", world["audits"] * 2), (world, "events", []),
+        ):
+            saved = obj[key]
+            with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                obj[key] = bad
+                self._write_and_verify()
+            obj[key] = saved
+        for phase in (missing, corrected, overdue):
+            write = next(w for w in phase["writes"] if w["url"].endswith("/evaluations")
+                         and json.loads(w["body"])["action"] == "evaluate")
+            request = next(r for r in phase["requests"] if r == write)
+            for key, bad in (("assessment_ref", "a1"), ("state", "needs_review"), ("match", '"2"'), ("stale", True)):
+                saved = write[key]
+                write[key] = request[key] = bad
+                with self.subTest(phase=phase["id"], key=key), self.assertRaises(ValueError):
+                    self._write_and_verify()
+                write[key] = request[key] = saved
+
+    def test_missing_png_even_with_complete_metadata(self):
+        (self.folder / self.phases[0]["shots"][0]["file"]).unlink()
+        with self.assertRaisesRegex(ValueError, "missing screenshot"):
+            self._write_and_verify()
+
     def test_positive_full_receipt(self):
         trace = self._write_and_verify()
         self.assertEqual(len(trace["rows"]), 19)
@@ -959,6 +1000,33 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
         (self.folder / "logs").mkdir()
         self.tool_sha = "c" * 40
 
+    def reject_mixed_rounds_and_missing_originals(self, receipt, path, verify, **kwargs):
+        def read(**changes):
+            raw = json.dumps(dict(receipt, **changes)).encode()
+            path.write_bytes(raw)
+            verify(self.folder, product_sha=rm.PRODUCT_SHA, tool_sha=self.tool_sha, run_id="ci-123-1", attempt="1",
+                   digest=rm.sha256_bytes(raw), **kwargs)
+
+        product = "base_match_product_sha" if kwargs else "product_sha"
+        for changes in ({product: "b" * 40}, {"tool_sha": "c" * 39}, {"run_id": "ci-124-1"},
+                        {"attempt": "2"}, {"groups": receipt["groups"][:-1]}):
+            with self.subTest(fields=list(changes)), self.assertRaises(ValueError):
+                read(**changes)
+        for field in ("log_file", "junit_file"):
+            original = self.folder / receipt["groups"][0][field]
+            data = original.read_bytes()
+            original.unlink()
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                read()
+            original.write_bytes(data)
+        read()
+
+    def test_round_requires_all_four_originals_and_consistent_attempt(self):
+        with self.assertRaises(ValueError):
+            rm.verify_round(self.folder, tool_sha=self.tool_sha, run_id="ci-123-2", attempt="1")
+        with self.assertRaises(FileNotFoundError):
+            rm.verify_round(self.folder, tool_sha=self.tool_sha, run_id="ci-123-1", attempt="1")
+
     def test_operational_receipt_positive_and_pg16_skip_rejected(self):
         groups = []
         for name in rm.OPERATIONAL_GROUP_NAMES:
@@ -973,6 +1041,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 "zero_skip_required": name == "matching_pg16_zero_skip",
                 "returncode": 0,
                 "duration_seconds": 1.0,
+                "skipped_cases": [], "missing_required": [],
                 "counts": {"total": len(cases), "passed": len(cases), "failed": 0, "errors": 0, "skipped": 0},
                 "status": "passed",
                 "junit_file": f"junit/{name}.xml",
@@ -984,7 +1053,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             "kind": "operational",
             "product_sha": rm.PRODUCT_SHA,
             "tool_sha": self.tool_sha,
-            "run_id": "op-1",
+            "run_id": "ci-123-1",
             "attempt": "1",
             "pg_versions": [
                 "service server_version_num=160004 version=PostgreSQL 16.4",
@@ -999,11 +1068,26 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             self.folder,
             product_sha=rm.PRODUCT_SHA,
             tool_sha=self.tool_sha,
-            run_id="op-1",
+            run_id="ci-123-1",
             attempt="1",
             digest=hashlib.sha256(raw).hexdigest(),
         )
 
+        self.reject_mixed_rounds_and_missing_originals(receipt, rpath, rm.verify_operational_receipt)
+        # Keep every case, recompute the digest and counts and skip exactly one recovery test.
+        pg = groups[-1]
+        pg_xml = self.folder / pg["junit_file"]
+        skipped = "test_restart_preserves_exact_receipts_and_historical_handoff"
+        cases = [(pg["name"], name, "skipped" if name == skipped else "passed")
+                 for name in rm.REQUIRED_CASES[pg["name"]]]
+        pg.update(junit_sha256=write_junit(pg_xml, cases), skipped_cases=[skipped], missing_required=[skipped])
+        pg["counts"].update(passed=len(cases)-1, skipped=1)
+        rpath.write_text(json.dumps(receipt), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, skipped):
+            rm.verify_operational_receipt(self.folder, product_sha=rm.PRODUCT_SHA, tool_sha=self.tool_sha,
+                                          run_id="ci-123-1", attempt="1", digest=rm.sha256_file(rpath))
+        pg["counts"].update(skipped=0)
+        pg.update(skipped_cases=[], missing_required=[])
         # A green but unrelated XML must not stand in for the real PG16 suite.
         pg_xml = self.folder / "junit" / "matching_pg16_zero_skip.xml"
         groups[-1]["junit_sha256"] = write_junit(pg_xml, [("fake", "test_one", "passed")])
@@ -1013,7 +1097,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing required cases"):
             rm.verify_operational_receipt(
                 self.folder, product_sha=rm.PRODUCT_SHA, tool_sha=self.tool_sha,
-                run_id="op-1", attempt="1", digest=hashlib.sha256(incomplete).hexdigest(),
+                run_id="ci-123-1", attempt="1", digest=hashlib.sha256(incomplete).hexdigest(),
             )
 
         # Reject skipped test in PG16 group.
@@ -1028,7 +1112,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 self.folder,
                 product_sha=rm.PRODUCT_SHA,
                 tool_sha=self.tool_sha,
-                run_id="op-1",
+                run_id="ci-123-1",
                 attempt="1",
                 digest=hashlib.sha256(raw2).hexdigest(),
             )
@@ -1047,6 +1131,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 "zero_skip_required": False,
                 "returncode": 0,
                 "duration_seconds": 1.0,
+                "skipped_cases": [], "missing_required": [],
                 "counts": {"total": len(cases), "passed": len(cases), "failed": 0, "errors": 0, "skipped": 0},
                 "status": "passed",
                 "junit_file": f"junit/{name}.xml",
@@ -1059,7 +1144,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             "base_match_product_sha": rm.PRODUCT_SHA,
             "catalog_product_sha": rm.CATALOG_SHA,
             "tool_sha": self.tool_sha,
-            "run_id": "cat-1",
+            "run_id": "ci-123-1",
             "attempt": "1",
             "required_pause_cases": {t: "passed" for t in rm.REQUIRED_CATALOG_PAUSE_TESTS},
             "groups": groups,
@@ -1072,11 +1157,13 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             product_sha=rm.PRODUCT_SHA,
             catalog_sha=rm.CATALOG_SHA,
             tool_sha=self.tool_sha,
-            run_id="cat-1",
+            run_id="ci-123-1",
             attempt="1",
             digest=hashlib.sha256(raw).hexdigest(),
         )
 
+        self.reject_mixed_rounds_and_missing_originals(receipt, rpath, rm.verify_catalog_junction_receipt,
+                                                       catalog_sha=rm.CATALOG_SHA)
         receipt["catalog_product_sha"] = "e" * 40
         raw2 = json.dumps(receipt).encode("utf-8")
         rpath.write_bytes(raw2)
@@ -1086,7 +1173,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 product_sha=rm.PRODUCT_SHA,
                 catalog_sha=rm.CATALOG_SHA,
                 tool_sha=self.tool_sha,
-                run_id="cat-1",
+                run_id="ci-123-1",
                 attempt="1",
                 digest=hashlib.sha256(raw2).hexdigest(),
             )
