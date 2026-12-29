@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { check } from "./bonus.mjs";
+import { check, recordFailure } from "./bonus.mjs";
 
 function example() {
   const seed = {
@@ -132,4 +132,13 @@ test("preview needs recipient and contract in the rendered result", () => {
   assert.ok(check(row).includes("實際促成者與原契約"));
   row.text += " contract seller";
   assert.deepEqual(check(row), []);
+});
+
+test("missing entry and transport failures preserve product revision", () => {
+  const row = { product: "8da16ff86ff1bacd72d298b10f28f764b8e021fe" };
+  recordFailure(row, new Error("missing entry"), true);
+  assert.equal(row.productFailure, true);
+  recordFailure(row, "bridge exit 1", false);
+  assert.equal(row.productFailure, false);
+  assert.equal(row.product, "8da16ff86ff1bacd72d298b10f28f764b8e021fe");
 });

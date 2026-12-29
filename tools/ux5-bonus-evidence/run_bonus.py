@@ -306,7 +306,7 @@ def bridge(state):
         except Exception as exc:  # noqa: BLE001 - preserve fixture errors
             initial = {
                 "error": traceback.format_exc(),
-                "product": isinstance(exc, AssertionError),
+                "productFailure": isinstance(exc, AssertionError),
                 "setup": calls,
             }
         else:
@@ -872,7 +872,8 @@ def classify(folder, raw):
         if raw.get("error"):
             return (
                 "failed"
-                if raw.get("product") and (raw.get("requests") or raw.get("identity"))
+                if raw.get("productFailure") is True
+                and (raw.get("requests") or raw.get("identity"))
                 else "collector_error"
             ), raw["error"]
         require(raw["text"] and raw["requests"], "empty browser sample")

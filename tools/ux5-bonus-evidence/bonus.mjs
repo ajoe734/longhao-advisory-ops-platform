@@ -164,6 +164,11 @@ export function check(row) {
   return missing;
 }
 
+export function recordFailure(row, error, productFailure) {
+  row.error = String(error);
+  row.productFailure = productFailure === true;
+}
+
 async function capture(browser, meta, folder, python, script) {
   const s = meta.case;
   const row = { ...meta, version: browser.version(), requests: [], text: "" };
@@ -187,7 +192,9 @@ async function capture(browser, meta, folder, python, script) {
     await page.clock.setFixedTime(new Date(meta.clock));
     page.setDefaultTimeout(5000);
     const setup = await next();
-    Object.assign(row, setup);
+    row.setup = setup.setup;
+    row.seed = setup.seed;
+    if (setup.error) recordFailure(row, setup.error, setup.productFailure);
     const d = row.seed;
     const origin = "https://bonus.invalid";
     await page.route("**/*", async (route) => {
@@ -234,8 +241,18 @@ async function capture(browser, meta, folder, python, script) {
     row.identity = await identity.inputValue();
     await page.getByRole("heading", { name: "獎金政策、試算與月結" }).waitFor();
     if (setup.error) return;
+    const region = isTrial(s)
+      ? "preview"
+      : s === "refund"
+        ? "adjustment"
+        : s === "unknown"
+          ? "payout"
+          : "policy";
+    const panel = page.locator(
+      'section[aria-labelledby="m12-' + region + '-title"]',
+    );
     const click = (name) =>
-      page.getByRole("button", { name, exact: true }).click();
+      panel.getByRole("button", { name, exact: true }).click();
     const fill = (label, value, root = page) =>
       root.getByLabel(label).fill(value);
     if (isTrial(s)) {
@@ -260,16 +277,6 @@ async function capture(browser, meta, folder, python, script) {
         .fill(d.policy);
       await click("查詢政策");
     }
-    const region = isTrial(s)
-      ? "preview"
-      : s === "refund"
-        ? "adjustment"
-        : s === "unknown"
-          ? "payout"
-          : "policy";
-    const panel = page.locator(
-      'section[aria-labelledby="m12-' + region + '-title"]',
-    );
     const target = panel.getByText(texts[s][0], { exact: false }).first();
     await target.waitFor();
     await target.evaluate((el) => el.scrollIntoView({ block: "center" }));
@@ -278,19 +285,18 @@ async function capture(browser, meta, folder, python, script) {
     await page.screenshot({ path: png });
     shot = true;
     if (s === "unknown") {
-      row.blocked = await page
+      row.blocked = await panel
         .getByRole("button", { name: /建立批次/ })
         .isDisabled();
       await click("查原發放");
-      await page
+      await panel
         .getByText(/· paid/)
         .first()
         .waitFor();
       row.restored = await panel.innerText();
     }
   } catch (err) {
-    row.error = String(err);
-    row.product = err.name === "TimeoutError" && !!row.seed;
+    recordFailure(row, err, err.name === "TimeoutError" && !!row.seed);
   } finally {
     if (!shot) {
       row.text = await page.locator("body").innerText();
@@ -305,8 +311,7 @@ async function capture(browser, meta, folder, python, script) {
     child.stdin.end();
     const [code] = await exit;
     if (code !== 0 || row.transport) {
-      row.error = row.transport || "bridge exit " + code;
-      row.product = false;
+      recordFailure(row, row.transport || "bridge exit " + code, false);
     }
     writeFileSync(join(folder, s + ".json"), JSON.stringify(row, null, 2));
   }

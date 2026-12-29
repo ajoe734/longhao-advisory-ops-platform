@@ -80,3 +80,9 @@ operational_acceptance_sha 與 ux_v5_acceptance_report 保留 null。使用者�
 
 後續限定畫面至目標面板並驗證原契約與促成者、繁中語系、PNG 摘要，補 PG 證據不可變與無關聯占用拒絕。新增 preview 最小反例在 83f52c4f 的核驗函式下 1 敗，修後 Node 4 過。
 最終工具版以同 SHA 的 PR 快檢和 hosted 產物為準。開發機未跑實體瀏覽器、PG、Compose、支付或外部整合。請 Claude2 首輪一次列全問題，核准後由候選流程跑同 SHA 完整 CI。
+
+### 首輪 hosted 退回定位
+
+[run 52438676268](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52438676268) 對應
+`d505addb96108bd4c6100415e21868a773fb7f1b`。original/chrome/refund.json 等失敗列把 product SHA 覆蓋成 true，核驗以 mixed evidence refund 拒絕，整輪不採計。
+patched/chrome/unknown.json 顯示「查詢」同時命中退款與發放。修正後 recordFailure 只寫 productFailure 及 error，橋接資料按欄接收，所有按鈕限定功能面板。保留失敗原件，不跨輪拼接。
