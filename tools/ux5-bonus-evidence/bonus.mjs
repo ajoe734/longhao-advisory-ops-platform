@@ -20,7 +20,7 @@ const texts = {
     "公司留存",
     "獎金池差額",
   ],
-  returned: ["版本與期間", "returned", "補正事項", "base_pool_rate"],
+  returned: ["版本與期間", "returned", "未核定", "補正事項", "base_pool_rate"],
   effective: ["版本與期間", "approved", "衰減與品質", "核定附件"],
   denied: ["沒有權限執行試算"],
 };
@@ -32,6 +32,133 @@ const roles = (state) =>
       : "commission-operator";
 const isTrial = (s) =>
   ["preview", "dispute", "comparison", "denied"].includes(s);
+
+// Executed inside the page immediately before capture. Keep other panels as
+// potential occluders, but never as evidence for the selected panel.
+function measure(panel) {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const layout = [];
+  for (let node; (node = walker.nextNode()); ) {
+    const el = node.parentElement;
+    if (
+      !node.data.trim() ||
+      el.closest("select,script,style") ||
+      !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    )
+      continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const boxes = Array.from(range.getClientRects(), (r) => [
+      r.left,
+      r.top,
+      r.right,
+      r.bottom,
+    ]).filter(([l, t, r, b]) => l < r && t < b);
+    if (!boxes.length) continue;
+    const field =
+      el.closest(".m12-dl div")?.querySelector("dt")?.innerText || "";
+    layout.push({
+      value: node.data,
+      target: panel.contains(node),
+      field,
+      boxes,
+    });
+  }
+  return layout;
+}
+
+function readability(row, result) {
+  const { layout, case: state } = row;
+  if (
+    !Array.isArray(layout) ||
+    !layout.length ||
+    layout.some(
+      (n) =>
+        typeof n.value !== "string" ||
+        typeof n.target !== "boolean" ||
+        typeof n.field !== "string" ||
+        !Array.isArray(n.boxes) ||
+        !n.boxes.length ||
+        n.boxes.some(
+          (b) =>
+            !Array.isArray(b) ||
+            b.length !== 4 ||
+            !b.every(Number.isFinite) ||
+            b[0] >= b[2] ||
+            b[1] >= b[3],
+        ),
+    )
+  )
+    throw Error("invalid text ranges");
+  const problems = new Set();
+  function inspect(nodes, label, every = false) {
+    const causes = nodes.map((node) => {
+      const reasons = new Set();
+      for (const [l, t, r, b] of node.boxes) {
+        if (l < 0 || t < 0 || r > 1440 || b > 900) reasons.add("超出視窗");
+        if (
+          layout.some(
+            (other) =>
+              other !== node &&
+              other.boxes.some(
+                ([x, y, u, v]) => x < r && u > l && y < b && v > t,
+              ),
+          )
+        )
+          reasons.add("重疊");
+      }
+      return reasons;
+    });
+    if (!every && causes.some((c) => !c.size)) return;
+    if (!nodes.length) problems.add("無文字範圍：" + label);
+    for (const cause of causes)
+      for (const reason of cause) problems.add(reason + "：" + label);
+  }
+  const panel = layout.filter((n) => n.target);
+  const policy = ["draft", "returned", "effective"].includes(state);
+  function token(value, label = value) {
+    if (value && row.text.includes(value))
+      inspect(
+        panel.filter((n) => (!policy || n.field) && n.value.includes(value)),
+        label,
+      );
+  }
+  for (const word of texts[state]) token(word);
+  if (policy) {
+    for (const key of [
+      "版本與期間",
+      "衰減與品質",
+      "state",
+      "base_pool_rate",
+      ...(state === "returned" ? ["補正事項"] : []),
+    ])
+      inspect(
+        panel.filter((n) => n.field === key),
+        key,
+        true,
+      );
+    token(row.seed.policy, "政策識別");
+    token(result.decision_evidence_asset_id, "核定依據");
+    if (state !== "effective") token("未核定");
+  } else if (state === "comparison") token(result.delta?.amount, "差額");
+  else if (state === "unknown") token(row.seed.ref, "原支付識別");
+  else if (state === "refund") {
+    token(row.seed.batch, "原批次識別");
+    for (const item of result.items || []) {
+      token(item.original_entry_id, "原分錄識別");
+      token(item.proposed_adjustment?.amount, "追調金額");
+    }
+  } else if (["preview", "dispute"].includes(state)) {
+    for (const line of result.lines || []) {
+      token(line.recognition_id, "認列識別");
+      if (state === "preview") {
+        token(line.contract_id, "原契約");
+        token(line.salesperson_id, "促成者");
+      }
+    }
+  }
+  return [...problems].sort();
+}
 
 export function check(row) {
   const { case: s, seed: d, text, requests: r } = row;
@@ -210,7 +337,7 @@ export function check(row) {
         );
     }
   }
-  return missing;
+  return [...missing, ...readability(row, result)];
 }
 
 export function recordFailure(row, error, productFailure) {
@@ -346,6 +473,7 @@ async function capture(browser, meta, folder, python, script) {
     await target.evaluate((el) => el.scrollIntoView({ block: "center" }));
     await page.evaluate(() => document.fonts.ready);
     row.text = await panel.innerText();
+    row.layout = await panel.evaluate(measure);
     await page.screenshot({ path: png });
     shot = true;
     if (s === "unknown") {
@@ -364,6 +492,7 @@ async function capture(browser, meta, folder, python, script) {
   } finally {
     if (!shot) {
       row.text = await page.locator("body").innerText();
+      row.layout = await page.locator("body").evaluate(measure);
       await page.screenshot({ path: png });
     }
     row.png = createHash("sha256").update(readFileSync(png)).digest("hex");

@@ -1,6 +1,38 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { check, recordFailure } from "./bonus.mjs";
+import { check as verify, recordFailure } from "./bonus.mjs";
+
+function check(row) {
+  return verify({
+    layout: [
+      { value: row.text, target: true, field: "", boxes: [[0, 0, 800, 25]] },
+    ],
+    ...row,
+  });
+}
+
+test("required text must fit the screenshot without overlapping other text", () => {
+  const row = example();
+  const a = {
+    value: row.text,
+    target: true,
+    field: "",
+    boxes: [[0, 0, 800, 25]],
+  };
+  const other = {
+    ...a,
+    target: false,
+    value: "policy_sha256",
+    boxes: [[800, 0, 900, 25]],
+  };
+  row.layout = [a, other];
+  assert.deepEqual(verify(row), []);
+  other.boxes[0][0] = 770;
+  assert.ok(verify(row).includes("重疊：共同快照"));
+  a.boxes = [[0, 890, 800, 910]];
+  assert.ok(verify(row).includes("超出視窗：共同快照"));
+  assert.throws(() => verify(example()), /invalid text ranges/);
+});
 
 function example() {
   const seed = {
