@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
@@ -17,10 +18,11 @@ from common import (
     ROOT,
     agent_config_for,
     build_task_brief,
+    config_path,
     display_name_for,
     load_config,
-    load_status,
     new_runtime_id,
+    normalize_agent_id,
     relpath,
     render_template,
     resolve_source_path,
@@ -32,8 +34,19 @@ from common import (
     write_activity_log,
 )
 from branch_routing import route_task
+from control_plane.domain.dispatch_policy import (
+    DispatchDecision,
+    ReadyDispatchPolicy,
+    misnamed_card,
+    resolve_dispatch_target,
+)
+from control_plane.domain.task_records import task_index_from_status, task_role_for_dispatch_reason
 from control_plane.infra.queue_repo import enqueue_event
-from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
+from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state, save_watcher_state
+from control_plane.infra.task_board_repo import TaskBoardUnreadable, read_task_board, task_board_transaction
+
+CLOSED_TASK_STATUSES = frozenset({"done", "superseded"})
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,8 +69,113 @@ def handoff_key(handoff: dict[str, Any]) -> str:
     return "|".join(parts)
 
 
+def load_status(config: dict[str, Any]) -> dict[str, Any]:
+    """The task board; raises ``TaskBoardUnreadable`` if it is not one JSON object with every card once."""
+    return read_task_board(config_path(config, "status_file"), config.get("schema"))
+
+
 def enqueue_runtime_events_enabled(config: dict[str, Any]) -> bool:
     return bool(config.get("events", {}).get("enqueue_runtime_events", False))
+
+
+def _enrich_task_snapshot(raw_task: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
+    if "write_scopes" in raw_task:
+        raw_scopes = raw_task.get("write_scopes")
+        snap["write_scopes"] = list(raw_scopes) if isinstance(raw_scopes, list) else raw_scopes
+    raw_version = raw_task.get("write_scope_version")
+    snap["write_scope_version"] = 0 if raw_version is None else raw_version
+    # The delivery compares these with the card, as it does for a scheduled dispatch.
+    for key in ("reviewed_sha", "merge_sha", "acceptance_review_request", "execution_branch"):
+        if key in raw_task:
+            snap[key] = raw_task[key]
+    return snap
+
+
+def _parse_write_scope_version(task: dict[str, Any]) -> int | None:
+    raw = task.get("write_scope_version")
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw
+
+
+def _write_scope_drifted(snapshot_task_data: Any, live_task: dict[str, Any] | None) -> bool:
+    if live_task is None:
+        return False
+    if not isinstance(snapshot_task_data, dict):
+        return bool(live_task.get("write_scopes")) or (
+            live_task.get("write_scope_version") not in (None, 0)
+        )
+    if snapshot_task_data.get("write_scopes") != live_task.get("write_scopes"):
+        return True
+    snap_ver = _parse_write_scope_version(snapshot_task_data)
+    live_ver = _parse_write_scope_version(live_task)
+    if snap_ver is None or live_ver is None or snap_ver != live_ver:
+        return True
+    return False
+
+
+def _is_legacy_watch_reason(reason: Any) -> bool:
+    text = str(reason or "")
+    return text.startswith("status:") or text in {"handoff_pending", "assignee_changed", "reviewer_changed"}
+
+
+def wakeup_decision(
+    config: dict[str, Any], target: str | None, live: Mapping[str, Any], task_map: Mapping[str, Mapping[str, Any]],
+) -> tuple[DispatchDecision | None, str | None]:
+    """The dispatch a wake-up without a role stands for, or why its seat may not work on the card now.
+
+    The event only says that something changed, or that someone wants the seat to
+    go on. What the seat may do, and whether it may do anything, follows from the
+    card like for any other dispatch.
+    """
+    decision = resolve_dispatch_target(live, task_map, ReadyDispatchPolicy.from_config(config))
+    if decision is None:
+        return None, "dispatch_acceptance_review_changed"
+    seat = display_name_for(config, str(target or "")) or str(target or "")
+    role = task_role_for_dispatch_reason(decision.reason.value)
+    if (
+        normalize_agent_id(decision.target_agent) != normalize_agent_id(seat)
+        or not task_is_dispatch_eligible_for_agent(dict(live), decision.target_agent, role)
+    ):
+        return None, "dispatch_role_contract_changed"
+    return decision, None
+
+
+def wakeup_needs_seat(reason: Any, metadata: Any, live: Mapping[str, Any] | None) -> bool:
+    """Whether only the seat a card is waiting for may be woken for it.
+
+    A role has its own contract. Planning and coordination look after cards of
+    others, but have no use for what a card may write, so they get none with scopes.
+    """
+    if live is None or task_role_for_dispatch_reason(reason):
+        return False
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    looks_after = (
+        metadata.get("control_role") == "chair"
+        or str(reason or "").startswith("planning:")
+        or str(metadata.get("mode") or "").strip().lower() in {"planning", "coordination"}
+    )
+    return not looks_after or bool(live.get("write_scopes"))
+
+
+_DISPATCH_BINDING_FIELDS = (
+    "task_class", "mutates_canonical", "eligible_agents", "candidate_sha", "candidate_generation", "candidate_branch",
+    "reviewed_sha", "merge_sha", "acceptance_review_request", "execution_branch",
+)
+
+
+def _attach_scope_snapshot(task_payload: dict[str, Any], task_snap: Any) -> dict[str, Any]:
+    if not isinstance(task_snap, dict):
+        return task_payload
+    task_payload.update({key: task_snap[key] for key in _DISPATCH_BINDING_FIELDS if key in task_snap})
+    if "write_scopes" in task_snap:
+        raw_scopes = task_snap.get("write_scopes")
+        task_payload["write_scopes"] = list(raw_scopes) if isinstance(raw_scopes, list) else raw_scopes
+    if "write_scope_version" in task_snap:
+        task_payload["write_scope_version"] = task_snap.get("write_scope_version")
+    return task_payload
 
 
 def build_snapshot(config: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
@@ -65,7 +183,7 @@ def build_snapshot(config: dict[str, Any], status: dict[str, Any]) -> dict[str, 
     tasks_path = schema["tasks_path"]
     handoffs_path = schema["handoffs_path"]
     tasks = {
-        task.get(schema["task_id_field"]): snapshot_task(task, schema)
+        task.get(schema["task_id_field"]): _enrich_task_snapshot(task, snapshot_task(task, schema))
         for task in status.get(tasks_path, [])
         if task.get(schema["task_id_field"])
     }
@@ -150,18 +268,24 @@ def compute_replay_events(current: dict[str, Any], config: dict[str, Any]) -> li
             events.append(event)
 
     if config.get("events", {}).get("watch_handoffs", True):
+        current_tasks = current.get("tasks", {})
         for handoff in current.get("pending_handoffs", []):
+            handoff_task_id = handoff.get("task_id")
+            handoff_task_payload = _attach_scope_snapshot(
+                {
+                    "id": handoff_task_id,
+                    "artifacts": [],
+                    "next": handoff.get("message"),
+                },
+                current_tasks.get(handoff_task_id),
+            )
             events.append(
                 {
                     "key": f"handoff:{handoff_key(handoff)}",
-                    "task_id": handoff.get("task_id"),
+                    "task_id": handoff_task_id,
                     "target_agent": handoff.get("to"),
                     "reason": "handoff_pending",
-                    "task": {
-                        "id": handoff.get("task_id"),
-                        "artifacts": [],
-                        "next": handoff.get("message"),
-                    },
+                    "task": handoff_task_payload,
                     "handoff": handoff,
                 }
             )
@@ -179,7 +303,16 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
         if not old_task:
             continue
 
-        if config.get("events", {}).get("watch_assignee_changes", True) and task.get("owner") != old_task.get("owner") and task.get("owner"):
+        new_status = str(task.get("status") or "")
+        old_status = str(old_task.get("status") or "")
+        task_closed = new_status.strip().lower() in CLOSED_TASK_STATUSES
+
+        if (
+            not task_closed
+            and config.get("events", {}).get("watch_assignee_changes", True)
+            and task.get("owner") != old_task.get("owner")
+            and task.get("owner")
+        ):
             events.append(
                 {
                     "key": f"{task_id}:owner:{task.get('owner')}:{task.get('status')}",
@@ -190,7 +323,12 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
                 }
             )
 
-        if config.get("events", {}).get("watch_reviewer_changes", False) and task.get("reviewer") != old_task.get("reviewer") and task.get("reviewer"):
+        if (
+            not task_closed
+            and config.get("events", {}).get("watch_reviewer_changes", False)
+            and task.get("reviewer") != old_task.get("reviewer")
+            and task.get("reviewer")
+        ):
             events.append(
                 {
                     "key": f"{task_id}:reviewer:{task.get('reviewer')}:{task.get('status')}",
@@ -201,8 +339,6 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
                 }
             )
 
-        new_status = str(task.get("status") or "")
-        old_status = str(old_task.get("status") or "")
         if new_status == old_status:
             continue
 
@@ -216,17 +352,22 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
             key = handoff_key(handoff)
             if key in previous_pending:
                 continue
+            handoff_task_id = handoff.get("task_id")
+            handoff_task_payload = _attach_scope_snapshot(
+                {
+                    "id": handoff_task_id,
+                    "artifacts": [],
+                    "next": handoff.get("message"),
+                },
+                current_tasks.get(handoff_task_id),
+            )
             events.append(
                 {
                     "key": f"handoff:{key}",
-                    "task_id": handoff.get("task_id"),
+                    "task_id": handoff_task_id,
                     "target_agent": handoff.get("to"),
                     "reason": "handoff_pending",
-                    "task": {
-                        "id": handoff.get("task_id"),
-                        "artifacts": [],
-                        "next": handoff.get("message"),
-                    },
+                    "task": handoff_task_payload,
                     "handoff": handoff,
                 }
             )
@@ -470,6 +611,21 @@ def build_branch_protocol_block(
     )
 
 
+def _without_line_breaks_inside_records(value: Any) -> Any:
+    """Turn the Unicode line breaks JSON leaves unescaped into spaces.
+
+    The queue is read with ``str.splitlines()``, so one of them inside a handoff
+    text would cut its record in two and stop every later queue read.
+    """
+    if isinstance(value, str):
+        return re.sub("[\u0085\u2028\u2029]", " ", value)
+    if isinstance(value, dict):
+        return {key: _without_line_breaks_inside_records(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without_line_breaks_inside_records(item) for item in value]
+    return value
+
+
 def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
     target_agent = event.get("target_agent")
     if not target_agent:
@@ -484,41 +640,135 @@ def queue_delivery_event(config: dict[str, Any], event: dict[str, Any]) -> bool:
         return False
 
     agent = agent_config_for(config, target_agent)
-    status = load_status(config)
-    task_payload = event.get("task", {}) if isinstance(event.get("task"), dict) else {}
-    message = render_wakeup_message(config, event, target_agent, status=status)
-    context_files = []
-    for path in selected_shared_files(
-        config,
-        mode=event_mode_bucket(event),
-        task=task_payload,
-        status=status,
-    ):
-        label = relpath(path)
-        if label.startswith(".orchestrator/generated/task-briefs/"):
-            continue
-        context_files.append(label)
-    raw_target_files = event.get("target_files") if "target_files" in event else task_payload.get("artifacts")
-    target_files, _skipped_external_targets = repo_scoped_target_files(raw_target_files or [])
-    queue_payload = {
-        "event_id": new_runtime_id("evt"),
-        "created_at": utc_now(),
-        "event_key": event.get("key"),
-        "task_id": event.get("task_id"),
-        "target_agent": agent["id"],
-        "target_display_name": display_name_for(config, agent["id"]),
-        "provider": agent.get("provider", agent["id"]),
-        "reason": event.get("reason"),
-        "message": message,
-        "context_files": context_files,
-        "target_files": target_files,
-        "metadata": {
-            "handoff": event.get("handoff"),
-            "task": task_payload,
-            "mode": event_mode_bucket(event),
-        },
-    }
-    enqueue_event(config, queue_payload)
+    task_id = str(event.get("task_id") or "").strip()
+    reason = event.get("reason")
+    watched = _is_legacy_watch_reason(reason)
+    misnamed = misnamed_card(
+        event.get("task_id"), event.get("task"), event.get("handoff"),
+        required=watched or task_role_for_dispatch_reason(reason) is not None,
+    )
+    if misnamed:
+        write_activity_log(
+            config,
+            {
+                "type": "wake_skipped",
+                "task_id": event.get("task_id"),
+                "message": f"Skipped wake-up of {target_agent} for reason {reason}: {misnamed}.",
+            },
+        )
+        return False
+    has_status_file = isinstance(config.get("paths"), dict) and bool(config["paths"].get("status_file"))
+    lock_ctx = nullcontext()
+    if task_id and has_status_file:
+        status_path = config_path(config, "status_file")
+        if status_path.exists() or status_path.parent.exists():
+            lock_ctx = task_board_transaction(status_path)
+
+    with lock_ctx:
+        try:
+            status = load_status(config)
+        except TaskBoardUnreadable as exc:
+            write_activity_log(
+                config,
+                {"type": "wake_skipped", "task_id": event.get("task_id"), "message": f"Skipped wake-up: {exc}."},
+            )
+            return False
+        schema = config.get("schema") if isinstance(config.get("schema"), dict) else {}
+        tasks_path = str(schema.get("tasks_path") or "tasks")
+        task_id_field = str(schema.get("task_id_field") or "id")
+        board_tasks = status.get(tasks_path, []) if isinstance(status, dict) else []
+        if task_id and isinstance(board_tasks, list):
+            live_task = next(
+                (
+                    t
+                    for t in board_tasks
+                    if isinstance(t, dict) and str(t.get(task_id_field) or "").strip() == task_id
+                ),
+                None,
+            )
+            if live_task is not None and str(live_task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped stale wake-up for {task_id}: task is closed ({live_task.get('status')}).",
+                    },
+                )
+                return False
+            if live_task is not None and _write_scope_drifted(event.get("task"), live_task):
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped stale wake-up for {task_id}: write_scopes changed before enqueue ({event.get('reason')}).",
+                    },
+                )
+                return False
+            # What the watcher saw is judged when it is delivered; nobody looks again at what someone asked for.
+            if (
+                live_task is not None
+                and not watched
+                and wakeup_needs_seat(reason, event.get("metadata"), live_task)
+                and wakeup_decision(config, target_agent, live_task, task_index_from_status(config, status))[0] is None
+            ):
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped wake-up for {task_id}: {target_agent} may not work on it now ({reason}).",
+                    },
+                )
+                return False
+            if live_task is None and watched:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "wake_skipped",
+                        "task_id": task_id,
+                        "message": f"Skipped stale wake-up for {task_id}: task no longer exists on board ({event.get('reason')}).",
+                    },
+                )
+                return False
+
+        task_payload = dict(event.get("task", {})) if isinstance(event.get("task"), dict) else {}
+        if isinstance(task_payload.get("write_scopes"), list):
+            task_payload["write_scopes"] = list(task_payload["write_scopes"])
+        message = render_wakeup_message(config, event, target_agent, status=status)
+        context_files = []
+        for path in selected_shared_files(
+            config,
+            mode=event_mode_bucket(event),
+            task=task_payload,
+            status=status,
+        ):
+            label = relpath(path)
+            if label.startswith(".orchestrator/generated/task-briefs/"):
+                continue
+            context_files.append(label)
+        raw_target_files = event.get("target_files") if "target_files" in event else task_payload.get("artifacts")
+        target_files, _skipped_external_targets = repo_scoped_target_files(raw_target_files or [])
+        queue_payload = {
+            "event_id": new_runtime_id("evt"),
+            "created_at": utc_now(),
+            "event_key": event.get("key"),
+            "task_id": event.get("task_id"),
+            "target_agent": agent["id"],
+            "target_display_name": display_name_for(config, agent["id"]),
+            "provider": agent.get("provider", agent["id"]),
+            "reason": event.get("reason"),
+            "message": message,
+            "context_files": context_files,
+            "target_files": target_files,
+            "metadata": {
+                "handoff": event.get("handoff"),
+                "task": task_payload,
+                "mode": event_mode_bucket(event),
+            },
+        }
+        enqueue_event(config, _without_line_breaks_inside_records(queue_payload))
     write_activity_log(
         config,
         {
@@ -544,7 +794,12 @@ def trim_seen_events(state: dict[str, Any], max_entries: int) -> None:
 
 
 def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> bool:
-    status = load_status(config)
+    try:
+        status = load_status(config)
+    except TaskBoardUnreadable:
+        status = {}
+    if not status:
+        return False  # A missing or damaged board is not one without cards; keep what the last scan saw.
     snapshot = build_snapshot(config, status)
     is_first_run = not state.get("initialized_at")
     if is_first_run and not replay and not config.get("watcher", {}).get("replay_on_start", False):
@@ -553,7 +808,12 @@ def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> boo
         state.setdefault("watcher", {})["task_snapshots"] = snapshot["tasks"]
         state.pop("tasks", None)
         state["pending_handoff_keys"] = snapshot["pending_handoff_keys"]
-        save_runtime_state(config, state)
+        save_watcher_state(
+            config,
+            state,
+            max_seen_events=int(config.get("watcher", {}).get("max_seen_events", 2000)),
+            save_fn=save_runtime_state,
+        )
         return False
 
     events = compute_events(state, snapshot, config)
@@ -583,8 +843,14 @@ def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> boo
     state.setdefault("watcher", {})["task_snapshots"] = snapshot["tasks"]
     state.pop("tasks", None)
     state["pending_handoff_keys"] = snapshot["pending_handoff_keys"]
-    trim_seen_events(state, int(config.get("watcher", {}).get("max_seen_events", 2000)))
-    save_runtime_state(config, state)
+    max_seen_events = int(config.get("watcher", {}).get("max_seen_events", 2000))
+    trim_seen_events(state, max_seen_events)
+    save_watcher_state(
+        config,
+        state,
+        max_seen_events=max_seen_events,
+        save_fn=save_runtime_state,
+    )
     return changed
 
 
