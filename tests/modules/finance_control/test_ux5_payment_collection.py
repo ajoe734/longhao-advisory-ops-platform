@@ -197,14 +197,14 @@ def test_simultaneous_checkouts_and_replay(billing, same_key):
     assert list(billing.state.payments) == [(TENANT, uid)]
 
 
-def historical_checkout(billing, original):
+def historical_checkout(billing, original, amount="24000"):
     """Only the second pre-existing intent is seeded. Both captures must go through HTTP."""
     uid, ref = str(uuid4()), str(uuid4())
 
     def seed(state):
         payment = state.payments[TENANT, original]
         state.payments[TENANT, uid] = replace(
-            payment, id=uid, amount=Decimal("24000"), provider_transaction_id=ref,
+            payment, id=uid, amount=Decimal(amount), provider_transaction_id=ref,
             checkout_url=f"https://payments.example.invalid/checkout/{ref}")
         state.payment_provider_index[TENANT, payment.provider, ref] = uid
 
@@ -236,6 +236,38 @@ def test_late_capture_keeps_the_cash_and_one_owned_difference(billing, first_amo
     trace = billing.client.get(f"{ITEMS}/{item['id']}/source", headers=headers("checker")).json()["original_payment"]
     assert (trace["payment_id"], trace["payment_state"], trace["invoice"]["id"]) == (late, "paid", billing.invoice)
     assert trace["provider_transaction_ref"] == f"capture-{late}" and trace["payment_evidence_asset_id"] == ASSET
+
+
+@pytest.mark.parametrize("amount,kind", [("24000", "duplicate"), ("18000", "amount_mismatch")])
+def test_late_capture_cannot_be_matched_to_an_equal_earlier_payment(billing, amount, kind):
+    first = billing.open(amount)
+    late = historical_checkout(billing, first, amount)
+    assert billing.notify(first) == "accepted"
+    assert billing.notify(late) == "accepted"
+    [item] = billing.client.get(ITEMS, headers=headers("checker")).json()["items"]
+    assert (item["difference_type"], item["payment_id"]) == (kind, late)
+    path = f"{ITEMS}/{item['id']}"
+
+    def match(payment):
+        return billing.client.post(f"{path}/resolution", headers={
+            **headers("checker", str(uuid4())), "If-Match": f'"{item["version"]}"'}, json={
+            "decision": "match", "payment_id": payment, "reason_code": "verified", "evidence_asset_id": ASSET})
+
+    denied = match(first)
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["code"] == "reconciliation_payment_mismatch"
+    unchanged = billing.client.get(f"{path}/source", headers=headers("checker")).json()
+    assert unchanged["item"] == item and unchanged["resolution_evidence_asset_id"] is None
+    assert unchanged["original_payment"]["payment_id"] == late
+
+    accepted = match(late)
+    assert accepted.status_code == 200, accepted.text
+    billing.restart()
+    source = billing.client.get(f"{path}/source", headers=headers("checker")).json()
+    assert source["item"]["state"] == "resolved" and source["item"]["payment_id"] == late
+    assert source["original_payment"]["provider_transaction_ref"] == f"capture-{late}"
+    assert source["resolution_evidence_asset_id"] == ASSET
+    assert billing.state.invoices[TENANT, billing.invoice].paid_amount == 2 * Decimal(amount)
 
 
 def test_held_third_party_receipt_blocks_checkout_and_uses_the_same_capture_guard(billing):
