@@ -1164,3 +1164,16 @@ FAILED qa/test_ux_v5_research.py::test_retry_readability_rejects_changed_digest[
 | ux_v5_acceptance_report | 待合併後於 #681 附逐項結果與原件索引，獨立複核後登錄。 |
 
 交 Codex 首輪請沿簽署、發布、建單、送前、會員端與 S07.2 一次列全問題及同類反例。續修實作只涉及上述兩個 M09 檔案，測試與證據在 `qa/test_ux_v5_research.py`、`tests/modules/research/test_ux5_dispatch_retry.py` 與本文。另有上游邊界待協調，M08 `publication/service.py:readable_publication` 在內部 `report_bundles.verify` 將其自身 DependencyUnavailableError 與 NotFoundError 都回為 None，M09 無法從 None 推斷中斷。此為靜態核對，已向 Supervisor 提示，未越權修改 M08。具體簽署方法仍待公司及法遵具名核定，正式簽署與通知供應商尚缺實測帳號及合約。
+
+## #681 Codex 退修，ea1cbc626c2333f6785e9893ab1a78694493c6b2（base eae02b94f4511613b7f58ab04f462a0bb86a3b3a）
+
+依 UC-06-D、UC-07-A/C 及 S06.1 至 S07.2 原圖核對。本輪保留前表，以下為原例與修正邊界。
+
+1. M08 timeout 後置換理由或方向，project_signed_report_to_m08 補登覆蓋摘要。初登、補登、簽署及發布須比對 M07 PUBLICATION_SCOPE 與 M08 版本。
+2. 交付中斷時上傳新版，舊 relay、送前、死信重送會放行。guard_delivery 須逐次查 replaced_package，保留歷史回執。
+3. M08 verify、M05 condition 或 M09 摘要臨時不可用，被當成確定拒絕。M09 須保留原事件或工作鍵。M08 service.py 在 scope 外。
+4. 未到 valid_from 被永久取消。建單應留待重驗。
+5. S07.2 _delivery 在外部中斷時掩蓋 accepted 至 delivered 及 failed。依既有狀態與回執分列。
+6. _reading 遇 ConnectionError 回 500，已發布後未查撤回。保留證據並呈現目前阻塞。
+7. M06 改派再回原作者可跳過接手。_takeover 與 signing_stop 須核對本輪指派。
+8. M07 提交後丟回覆或讀取逾時，set_publication_scope 原鍵被 ETag 擋下。僅原人原命令得重取已提交結果。

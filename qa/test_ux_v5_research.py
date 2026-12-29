@@ -2028,3 +2028,63 @@ def test_retry_evidence(desk, monkeypatch, mode):
     else:
         assert result["resolved_issues"][0]["id"] == issue_id
         assert result["preview"] == before.json()["preview"]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_returning_author_must_confirm_current_assignment(desk, pending):
+    from tests.modules.research.test_ux5_review_subflow_behavior import _reassign_review_case, step
+
+    path, version = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(version).json() if pending else None
+    _reassign_review_case(desk.client, path, "analyst-2", key="assign-away")
+    _reassign_review_case(desk.client, path, "analyst", key="assign-back")
+    view = workspace(desk.client, path).json()
+    assert view["takeover"]["required"] and "confirm_takeover" in view["allowed_actions"]
+    if pending:
+        assert desk.answer(version, request) == "quarantined"
+        assert desk.count() == (1, 0, 0)
+    else:
+        assert desk.sign(version).status_code == 409
+        assert step(desk.client, path, "takeover-confirmation", {
+            "report_version_id": version["id"], "note": "已重新核對原稿"}).status_code == 201
+        assert desk.answer(version, desk.sign(version).json()) == "accepted"
+
+
+@pytest.mark.parametrize("fault", ["reply", "read"])
+def test_scope_committed_retry(desk, monkeypatch, fault):
+    import json
+
+    path, *_ = make_case(desk.client, desk.world)
+    before = workspace(desk.client, path)
+    draft = desk.client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before),
+                             json=adoption(before)).json()["versions"][0]
+    checked = desk.approve(path, draft)
+    service = desk.world.service("M07", "service")
+    create = service.create_report_version
+
+    def interrupted(*args, **kwargs):
+        result = create(*args, **kwargs)
+        if fault == "reply":
+            raise TimeoutError()
+        read = service.repository.read
+
+        def once(*args):
+            patch.setattr(service.repository, "read", read)
+            raise TimeoutError()
+
+        patch.setattr(service.repository, "read", once)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "create_report_version", interrupted)
+        patch.setattr(desk, "client", TestClient(desk.client.app, raise_server_exceptions=False))
+        failed = desk.scope(path, draft, checked, "合成對客建議進場")
+    request = failed.request
+    assert failed.status_code == 503
+    assert desk.client.post(request.url, headers={**dict(request.headers), "idempotency-key": "different-key"},
+                            content=request.content).status_code == 412
+    retry = desk.client.post(request.url, headers=request.headers, content=request.content)
+    assert retry.status_code == 201 and retry.headers["Idempotency-Replayed"] == "true", retry.text
+    assert len(retry.json()["versions"]) == 2 and len(desk.world.modules["M08"].repository.snapshot().versions) == 1
+    assert desk.client.post(request.url, headers=request.headers,
+                            json={**json.loads(request.content), "rationale": "更換理由"}).status_code == 409
