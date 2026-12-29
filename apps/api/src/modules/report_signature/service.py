@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import inspect
@@ -701,7 +702,10 @@ class ReportSignatureService:
             if receipt.operation == SIGNATURE_RESERVATION:
                 raise ConflictError("query the original signature request", code="signature_session_unconfirmed")
             if receipt.error:
-                raise receipt.error
+                # Never attach a traceback or replay metadata to the stored error.
+                error = copy(receipt.error)
+                error.idempotency_replayed = True
+                raise error
             etag = self._etag(receipt.aggregate_version) if receipt.aggregate_version else None
             return ServiceResponse(receipt.response_value, receipt.response_status, etag, True)
 
@@ -783,6 +787,8 @@ class ReportSignatureService:
             self._flag_unknown_signature_request(
                 context, reserved_id, correlation_id, reason, reservation_key=reservation_key,
             )
+            if isinstance(exc, DependencyUnavailableError):
+                raise DependencyUnavailableError("query the original signature request", code=reason) from exc
             raise
 
         def finalize(state: StoreState) -> ServiceResponse:

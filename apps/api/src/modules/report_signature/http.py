@@ -85,9 +85,10 @@ class M07Controller:
                 "field_errors": field_errors,
                 "current_version": exc.current_version,
             }
-            result = ApiResponse(
-                exc.status, problem, {"X-Correlation-Id": correlation_id, "Content-Type": "application/problem+json"},
-            )
+            error_headers = {"X-Correlation-Id": correlation_id, "Content-Type": "application/problem+json"}
+            if exc.idempotency_replayed:
+                error_headers["Idempotency-Replayed"] = "true"
+            result = ApiResponse(exc.status, problem, error_headers)
             self.telemetry.observe_request(operation_id, exc.code, perf_counter() - started)
             if exc.status == 503:
                 self.telemetry.dependency_failure("signature_provider")

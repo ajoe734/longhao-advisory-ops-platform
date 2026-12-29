@@ -52,6 +52,7 @@ class ActorContext:
 
 
 class DomainError(Exception):
+    idempotency_replayed = False
     status = 422
     code = "domain_error"
     retryable = False

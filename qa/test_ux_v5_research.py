@@ -2801,6 +2801,8 @@ def test_signature_key_reservation(desk, monkeypatch, phase):
     assert replay.status_code == original.status_code
     if phase == "lost":
         assert replay.json()["code"] == original.json()["code"]
+        assert replay.json()["detail"] == original.json()["detail"]
+        assert replay.headers.get("Idempotency-Replayed") == "true"
     else:
         assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == original.json()
     assert desk.count() == (1, 0, 0)
