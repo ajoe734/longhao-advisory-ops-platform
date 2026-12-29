@@ -1055,6 +1055,7 @@ def update_card(
         run_ai_status(config, command, str(task["id"]), message, expected=expected, **options)
     except CardChanged:
         # Not a refusal: the next round decides again on the card as it is then.
+        read_board(config, bus_state, infer_repo_slug(config, bus_state) or "")
         return None
     except TaskBoardRejected as exc:
         refusal = {**candidate_identity(task), "pr": number, "command": command, "error": str(exc)}
@@ -2126,6 +2127,7 @@ def candidate_pr_for_task(
 
 def approved_candidate_still_current(
     config: dict[str, Any],
+    bus_state: dict[str, Any],
     repo: str,
     task: dict[str, Any],
     number: int,
@@ -2153,6 +2155,7 @@ def approved_candidate_still_current(
         return False, f"Cannot re-read task board for candidate {candidate_sha[:12]}: {exc}"
     if not isinstance(fresh_status, dict):
         return False, f"Task board returned invalid state for candidate {candidate_sha[:12]}; stopping."
+    remember_candidate_prs(bus_state, fresh_status, repo, config)
     fresh_task = next(
         (row for row in fresh_status.get("tasks", []) if row.get("id") == task.get("id")),
         None,
@@ -2218,7 +2221,7 @@ def invalidate_approved_candidate_on_head_change(
     if not head_sha:
         return False
     still_current, _ = approved_candidate_still_current(
-        config, infer_repo_slug(config, bus_state) or "", task, number)
+        config, bus_state, infer_repo_slug(config, bus_state) or "", task, number)
     if not still_current:
         return False
     candidate_sha = str(task.get("candidate_sha") or "").strip()
@@ -2656,6 +2659,7 @@ def request_full_checks(
         # generation change neither consumes retry budget nor dispatches a run.
         still_current, stale_reason = approved_candidate_still_current(
             config,
+            bus_state,
             repo,
             task,
             number,
@@ -2745,6 +2749,7 @@ def request_full_checks(
         # Nothing has been sent yet, so undo only this attempt on a stale read.
         still_current, stale_reason = approved_candidate_still_current(
             config,
+            bus_state,
             repo,
             task,
             number,
@@ -2876,6 +2881,7 @@ def request_candidate_auto_merge(
         def board_still_mergeable() -> bool:
             still_current, stale_reason = approved_candidate_still_current(
                 config,
+                bus_state,
                 repo,
                 task,
                 number,
@@ -3030,14 +3036,43 @@ def command_basis(bus_state: dict[str, Any], repo: str, task: dict[str, Any]) ->
     return {**basis, "pr": pr_identity(repo, number) if number else card_value(task, "pr")}
 
 
-def remember_candidate_prs(bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> None:
+def logged_reconciles(config: dict[str, Any]) -> dict[str, tuple[str, str | None]]:
+    """For every card in the activity log: the SHA of its last handoff, and when the board last reconciled it since.
+
+    Only a reconcile can name another PR without a new handoff, and on a blocked card this log alone has its time.
+    """
+    found: dict[str, tuple[str, str | None]] = {}
+    try:
+        with config_path(config, "activity_log").open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                if '"candidate_' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                kind, card = row.get("type"), str(row.get("task_id"))
+                if kind == "candidate_handoff":
+                    found[card] = (str(row.get("candidate_sha") or ""), None)
+                elif kind in {"candidate_reconciled", "candidate_review_required"} and card in found:
+                    found[card] = (found[card][0], row.get("ts"))
+    except (KeyError, OSError):
+        return {}
+    return found
+
+
+def remember_candidate_prs(
+    bus_state: dict[str, Any], status: dict[str, Any], repo: str, config: dict[str, Any] | None = None
+) -> None:
     """Keep the PR of every candidate, and the time by which the card named it: that can change without a new handoff.
 
     Naming another PR updates a card in review or integrating, so the change is no later than its last update,
-    unless an assessment of failed evidence is open on it.
-    Elsewhere only the time the bus sees the change is known. A candidate seen for the first time may have been
-    on another PR before, unless its card was not updated since the handoff.
+    unless an assessment of failed evidence is open on it. Elsewhere the activity log has the time; without it
+    only the time the bus sees the change is known. A candidate seen for the first time may have been on another
+    PR before, unless its card was not updated, or not reconciled, since the handoff.
     """
+    reconciles: dict[str, tuple[str, str | None]] | None = None
+    noted = False
     handoffs = {(row.get("task_id"), row.get("created_at")) for row in status.get("handoffs", [])}
     for task in status.get("tasks", []):
         if not has_candidate(task) or str(task.get("status") or "").lower() == "done":
@@ -3051,10 +3086,29 @@ def remember_candidate_prs(bus_state: dict[str, Any], status: dict[str, Any], re
         moved, updated = is_same_candidate(seen, task), task.get("last_update")
         dated = task.get("status") in {"review", "integrating"} and not task.get("acceptance_review_request")
         if linked_pr(task) and dated and _parse_iso(updated):
-            if moved or (task["id"], updated) not in handoffs:
-                entry["candidate_pr"]["changed_at"] = updated
-        elif moved:
-            entry["candidate_pr"]["changed_at"] = _iso_now_dt().isoformat()
+            changed_at = updated if moved or (task["id"], updated) not in handoffs else None
+        else:
+            if reconciles is None:
+                reconciles = logged_reconciles(config or {})
+            handed_off, changed_at = reconciles.get(str(task["id"]), ("", None))
+            if handed_off != str(task["candidate_sha"]) or (moved and not (linked_pr(task) and changed_at)):
+                changed_at = _iso_now_dt().isoformat()
+        if changed_at:
+            entry["candidate_pr"]["changed_at"] = changed_at
+        noted = True
+    if noted and config:
+        persist_bus_state(config, bus_state)
+
+
+def read_board(config: dict[str, Any], bus_state: dict[str, Any], repo: str) -> dict[str, Any]:
+    """The board as it is now, noting which PR it names for each candidate.
+
+    Every read of a round goes through here. A change that is gone again at the next read is then not lost, and
+    what the bus writes later in the round does not hide when it was made.
+    """
+    status = load_status(config)
+    remember_candidate_prs(bus_state, status, repo, config)
+    return status
 
 
 def command_overtaken(
@@ -3072,24 +3126,25 @@ def command_overtaken(
         return CardChanged(f"{item['decided_on']['id']} changed after `{command.raw}` was read")
     written = _parse_iso(item["written_at"])
     if written and changes_candidate(command, target):
-        # Read late, for example after an outage, it may be older than the candidate.
+        # Read late, for example after an outage, it may be older than the candidate. Times are whole seconds:
+        # within the same one the order is not known, so the command does not count.
         handoffs = [
             row for row in status.get("handoffs", [])
             if row.get("task_id") == target["id"] and row.get("to") == target.get("reviewer")
         ]
 
-        def written_before(*times: str | None) -> bool:
-            return any(at and written < at for at in map(_parse_iso, times))
+        def may_precede(*times: str | None) -> bool:
+            return any(at and written <= at for at in map(_parse_iso, times))
 
-        if written_before(*(row.get("created_at") for row in handoffs)):
+        if may_precede(*(row.get("created_at") for row in handoffs)):
             return CandidateHeld(
-                "its candidate was handed off after the command was written. The candidate and approval of the card "
-                "are unchanged. Check the candidate, then send the command again."
+                "its candidate was not handed off before the command was written. The candidate and approval of the "
+                "card are unchanged. Check the candidate, then send the command again."
             )
-        # A handoff is resolved by its approval. Within the second of a change of PR the order is not known.
+        # A handoff is resolved by its approval.
         seen = task_bus_entry(bus_state, str(target["id"])).get("candidate_pr") or {}
-        moved = _parse_iso(seen.get("changed_at")) if is_same_candidate(seen, target) else None
-        if (moved and written <= moved) or written_before(*(row.get("resolved_at") for row in handoffs)):
+        moved = seen.get("changed_at") if is_same_candidate(seen, target) else None
+        if may_precede(moved, *(row.get("resolved_at") for row in handoffs)):
             return CardChanged(f"{target['id']} was approved or may have got another PR after `{command.raw}` was written")
     return None
 
@@ -3280,10 +3335,11 @@ def process_issue_command(
     return changed
 
 
-def settle_waiting_commands(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+def settle_waiting_commands(config: dict[str, Any], bus_state: dict[str, Any], repo: str) -> bool:
     """Apply or refuse every command with a known author, oldest first; GitHubBusOffline leaves the rest for the next round."""
     waiting = bus_state["waiting_commands"]
     ready = [item for item in waiting if item["actor"]]
+    status = read_board(config, bus_state, repo) if ready else {}
     for item in ready:
         command = GitHubCommand(**item["command"])
         _, task = resolve_task(status, item["task_id"])
@@ -3504,6 +3560,10 @@ def read_issue_commands(
                 item, progress = None, True
             if command and not item and not barred:
                 _, target = resolve_task(status, command.target or task["id"], fallback_task=task)
+                _, current = resolve_task(read_board(config, bus_state, repo), command.target or task["id"])
+                if current and changes_candidate(command, current):
+                    # The card may have changed since `status`. Whether the command is older than that is told by its time.
+                    target = current
                 item = {
                     "key": key,
                     "issue": int(number),
@@ -3533,17 +3593,15 @@ def read_issue_commands(
 
 def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
     bus_state.setdefault("waiting_commands", [])
-    # A command is read for the card as it is in `status`, which may name another PR than when the round began.
-    remember_candidate_prs(bus_state, status, repo)
     started = utc_now()
     try:
         read_all, polled, unsent = read_issue_commands(config, bus_state, status, repo)
     except GitHubBusError:
         # What was read before does not wait for the issue that could not be read.
-        settle_waiting_commands(config, bus_state, status, repo)
+        settle_waiting_commands(config, bus_state, repo)
         raise
     post_replies(config, bus_state, repo, unsent)
-    changed = settle_waiting_commands(config, bus_state, status, repo)
+    changed = settle_waiting_commands(config, bus_state, repo)
     if read_all:
         bus_state["comments_read_at"] = started
     # Replies on issues that are no longer polled, such as those of a finished card.
@@ -3581,25 +3639,39 @@ def review_is_whole(review: dict[str, Any], candidate_sha: str) -> bool:
 
 
 def bind_reviews(bus_state: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], rows: list[Any]) -> bool:
-    """Remember the handoff that submitted reviews were first read for; returns whether there was a new one.
+    """Remember the handoff that submitted reviews were first read for; returns whether anything new was learned.
 
     Whatever delays them, they count for that handoff only. A row that lacks its author, commit or state is bound
-    too. A review of another known commit is not: that commit can still become the next candidate.
+    too. A review of another known commit is not: that commit can still become the next candidate. While its commit
+    is not known, a review may be about each candidate it is read for, so the first handoff of each is kept.
     """
-    bound = False
+    learned = False
+    sha, generation = candidate_identity(task).values()
     for review in rows:
         if not isinstance(review, dict) or type(review.get("id")) is not int:
             continue
-        key = comment_key("review", review["id"])
+        key, commit = comment_key("review", review["id"]), reviewed_commit(review)
         if (
-            str(review.get("state") or "").upper() not in {"PENDING", "DISMISSED"}
-            and reviewed_commit(review) in {"", str(task["candidate_sha"])}
-            and key not in entry.get("review_attempts", ())
-            and not already_processed(bus_state, "processed_review_ids", key)
+            str(review.get("state") or "").upper() in {"PENDING", "DISMISSED"}
+            or already_processed(bus_state, "processed_review_ids", key)
         ):
-            entry.setdefault("review_attempts", {})[key] = candidate_identity(task)
-            bound = True
-    return bound
+            continue
+        attempt = (entry.get("review_attempts") or {}).get(key)
+        if attempt is None:
+            if commit in {"", sha}:
+                entry.setdefault("review_attempts", {})[key] = candidate_identity(task)
+                learned = True
+        elif commit in {"", attempt["candidate_sha"]}:
+            if not commit and sha not in {attempt["candidate_sha"], *attempt.get("later", ())}:
+                attempt.setdefault("later", {})[sha] = generation
+                learned = True
+        else:
+            # Read without its commit before, and about another candidate than the first it was read for.
+            first = attempt.get("later", {}).get(commit, generation if commit == sha else None)
+            if first is not None:
+                entry["review_attempts"][key] = {"candidate_sha": commit, "candidate_generation": first}
+                learned = True
+    return learned
 
 
 def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
@@ -3689,7 +3761,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                     log_unapplied(key, said)
                     consume(key)
                     continue
-                # It was read without its commit, which turns out to be another one than that handoff's.
+                # It was read without its commit, which turns out to be no candidate's so far.
                 attempts.pop(key)
             candidate_sha = str(task.get("candidate_sha") or "")
             if state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}:
@@ -3714,9 +3786,6 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                         unsigned.append(key)
                         write_activity_log(config, {"type": "github_review_without_author", "task_id": task["id"], "candidate_sha": candidate_sha, "message": f"Not applied, GitHub names no author: {said}", "github_pr": number})
                     continue
-                if key not in attempts:
-                    attempts[key] = candidate_identity(task)
-                    persist_bus_state(config, bus_state)
             if state_value == "APPROVED":
                 if not apply_review(
                     "approve",
@@ -3932,21 +4001,21 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
 
     try:
         changed = False
-        remember_candidate_prs(bus_state, status, repo)
+        remember_candidate_prs(bus_state, status, repo, config)
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
-        status = load_status(config)
+        status = read_board(config, bus_state, repo)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
-        status = load_status(config)
+        status = read_board(config, bus_state, repo)
         changed = poll_pr_reviews(config, bus_state, status, repo) or changed
-        status = load_status(config)
+        status = read_board(config, bus_state, repo)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
-        status = load_status(config)
+        status = read_board(config, bus_state, repo)
         changed = request_full_checks(config, bus_state, status, repo) or changed
-        status = load_status(config)
+        status = read_board(config, bus_state, repo)
         changed = request_candidate_auto_merge(config, bus_state, status, repo) or changed
-        status = load_status(config)
+        status = read_board(config, bus_state, repo)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
-        status = load_status(config)
+        status = read_board(config, bus_state, repo)
         bus_state["offline_until"] = None
         bus_state["last_error"] = None
         save_bus_state(config, bus_state)
