@@ -263,7 +263,13 @@ def _ended_on_file(disk: Mapping[str, Any]) -> Callable[[str], bool]:
     """
     marks = set(_ended_runs(disk))
     evidence = _pruned_evidence(disk)
-    return lambda run_id: len(marks) >= _ENDED_RUNS_LIMIT or run_id in evidence or _run_mark(run_id) in marks
+    forgets = has_forgotten_runs(disk)
+    return lambda run_id: forgets or run_id in evidence or _run_mark(run_id) in marks
+
+
+def has_forgotten_runs(disk: Mapping[str, Any]) -> bool:
+    """Whether a run that ended may be missing from the list of those that did."""
+    return len(set(_ended_runs(disk))) >= _ENDED_RUNS_LIMIT
 
 
 def _queue_records(state: Any) -> dict[str, Any]:

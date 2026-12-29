@@ -148,6 +148,7 @@ from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
     end_is_unknown,
+    has_forgotten_runs,
     is_other_delivery,
     lease_is_outdated,
     lease_started_elsewhere,
@@ -2898,11 +2899,11 @@ def _follow_other_copy(config: dict[str, Any], worker: dict[str, Any], message: 
 
 
 def _retry_is_still_due(config: dict[str, Any], worker: Mapping[str, Any]) -> bool:
-    """Whether the file has this attempt waiting for the very retry that is about to be made."""
+    """Whether the file has this attempt waiting for a retry as well. When that is due is up to whoever saw it last."""
     if not (config.get("paths") or {}).get("state_file"):
         return True
     theirs = _load_disk_leases(config)[0].get(str(worker.get("run_id") or ""))
-    return theirs is None or all(theirs.get(key) == worker.get(key) for key in ("status", "next_retry_at"))
+    return theirs is None or theirs.get("status") == worker.get("status") == "retry_backoff"
 
 
 def _adopt_delivered_attempt(config: dict[str, Any], state: dict[str, Any], event_id: str) -> dict[str, Any] | None:
@@ -3067,8 +3068,9 @@ def _run_name_has_traces(
     if isinstance(launched.get("name_has_traces"), bool):
         return launched["name_has_traces"]
     lease_id, reserved_at = reservation["run_id"], parse_runtime_timestamp(reservation.get("reserved_at"))
+    disk = read_state_document(config_path(config, "state_file")) or {}
     taken = run_name_is_taken(config, run_id, lease_id)
-    if not taken and (reserved_at is None or _is_on_file(config, run_id)):
+    if not taken and (reserved_at is None or recorded_run(disk, run_id) is not None):
         return False  # An older release reserved it without saying when, or it is on file as this very launch.
 
     def was_there(at: Any) -> bool:
@@ -3079,7 +3081,7 @@ def _run_name_has_traces(
         board = _load_dispatch_board(config)
         approvals = _read_approvals(config) if (config.get("paths") or {}).get("approval_queue") else {}
         result_path = launched.get("result_path")
-        has_result = not taken and bool(result_path) and os.path.lexists(str(result_path)) and (
+        has_result = not taken and has_forgotten_runs(disk) and bool(result_path) and os.path.lexists(str(result_path)) and (
             os.lstat(str(result_path)).st_mtime < reserved_at.timestamp()
         )
     except (OSError, ValueError):
@@ -3096,11 +3098,6 @@ def _run_name_has_traces(
     ) or any(
         run_id == item["worker_run_id"] and was_there(item.get("created_at")) for items in approvals.values() for item in items
     )
-
-
-def _is_on_file(config: dict[str, Any], run_id: str) -> bool:
-    workers, _, evidence = _load_disk_leases(config)
-    return run_id in workers or run_id in evidence
 
 
 def _misnamed_request(request: DeliveryRequest) -> str | None:

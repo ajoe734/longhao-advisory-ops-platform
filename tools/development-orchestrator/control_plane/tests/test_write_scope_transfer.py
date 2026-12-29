@@ -12079,7 +12079,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
     def _r21_dropped(self, cfg: dict) -> str:
         """A's run that never named a process, given up after its event was gone."""
         a = "UX5-ATTRIBUTION"
-        with self._r4_delivery():
+        with mock.patch.object(runtime, "build_adapter") as adapter:
+            adapter.return_value.deliver.return_value = DeliveryResult(
+                True, "codex", "claude2", "claude2", True, False, run_id="run-dropped",
+            )
             ok, run_id, _ = self._r4_start(
                 cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(a, "claude2"), queue_event_id="gone",
             )

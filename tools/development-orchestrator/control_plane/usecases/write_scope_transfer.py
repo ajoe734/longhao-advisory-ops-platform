@@ -1804,7 +1804,7 @@ def guard_run_lease(
     if command != "progress" or str(env.get(DELIVERY_FINAL_ENV) or "").strip() != "1":
         if given_up:
             raise SystemExit(
-                f"Run {run_id} was given up after its queue event was gone and may not work on {task_id} any more. Wait "
+                f"Run {run_id} was given up without having been seen to end and may not work on {task_id} any more. Wait "
                 f"for a new dispatch; {settle_delivery_hint(run_id, task_id, given_up=True)}"
             )
         if others:
