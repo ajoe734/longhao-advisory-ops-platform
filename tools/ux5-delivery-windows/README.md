@@ -333,7 +333,13 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 
 #### 反例重跑
 
-腳本與輸出都在 `/tmp/UX5-DELIVERY-DEV-20-review6/`，全部以本輪代管原件的暫存副本執行，沒有補任何欄位。改後重建報告並重算摘要，因此只有讀取規則本身能拒絕。三支腳本都不匯入 test_receipt，因為該模組會換掉 FIXED 的名單。未改動的三份原件，直接讀與只重新 seal 的副本都是 judge 1。
+腳本與輸出都在 `/tmp/UX5-DELIVERY-DEV-20-review6/`，round4.py 與 all6.py 改的是本輪代管原件的暫存副本，f8.py 改的是檔末區塊，都沒有補任何欄位。改後重建報告並重算摘要，因此只有讀取規則本身能拒絕。三支腳本都不匯入 test_receipt，因為該模組會換掉 FIXED 的名單。未改動的三份原件，直接讀與只重新 seal 的副本都是 judge 1。
+
+| 腳本 | 範圍 | 項數 | 不符預期 |
+|---|---|---|---|
+| round4.py | 第四輪第 1–4 項 | 40（34 個反例，6 個對照與相鄰正例） | 0 |
+| f8.py | 第四輪第 5 項，在紀錄提交上呼叫 skip_decision，只替換 git show 的回傳 | 7（3 個反例，4 個對照與相鄰正例） | 0 |
+| all6.py | 第一輪至第三輪與第四次盤點，沿用 cbeeefa6 那輪的探針，只改寫死的當輪數值 | 235（219 個反例，16 個對照與界線） | 0 |
 
 第四輪退修的反例與相鄰正例。每個退出 2 的反例，`record` 也退出 2 且沒有印出任何內容：
 
@@ -343,6 +349,7 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 | 2 分支與行序 | G18 wrong_reference 刪 67、刪 66–72、對調 52 與 53。A-E02 兩種原因互換行號。G18 三個變體換成別的分支的行號。共 8 個 | 都退出 2 | wrong_reference 換入 wrong_key 的行號，兩者本來就走同樣的行：judge 1 |
 | 3 有檔矛盾 | M09 兩個退出碼改 null 並把 B-N01 的 run 改 7，或換入 run 52540138858 的同名列。M08 兩個退出碼改 null，刪或不刪一筆 PG 列。只有收據的退出碼改 null。日誌寫逾時但檔案還在。沒有檔案而日誌沒有原因。共 7 個 | 都退出 2 | M09 沒有檔案，日誌以逾時或啟動失敗結尾：judge 1，M09 為 not_run，區塊不可用來略過 |
 | 4 已走完的前段 | G1 清空 requests、effects、traffic，或只清後兩者，或只清 traffic。B-N01 passed 但有 :642 錯誤。M08 的 PG 列刪 duration。receipt 改 source=real 與 missing=[]、只改 missing、acceptance 改 passed。B-N01 早停在 :555 卻沒有送查。共 9 個 | 都退出 2 | B-N01 早停在 :555，之前的請求、送查與原件都在：judge 1，該案為 failed |
+| 5 紀錄狀態 | 增列 pg16:postgres。gaps 實跑改 10 而 G1 為 call 階段的 error。Chrome 全部成功改 not_run。共 3 個 | 都重新收證 | 未改動的 B、gaps 實跑 11 而 G1 停在 call、實跑 10 而 G1 停在 setup、Chrome 全部成功為 error：都可略過，略過不算通過 |
 
 歷次反例（第一輪至第三輪與第四次盤點）的重跑。Linux 原件本來就有六個紅列，judge 未改動時已是 1，因此另列該案結果的變化：
 
@@ -377,7 +384,7 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 |---|---|---|
 | F1、F2 | 修訂待簽三列、撤回完成、通知部分失敗、舊連結的圖，以及 browser.json 的 roles、data、requests | 成立。角色、快照、簽章、原交付與回執都有值，缺入口維持 not_run |
 | F3 | 兩列部分未知的 requests、counts、shots | 成立。見「結果未知與送查次數」 |
-| F4 | M09.json、gaps.json、restore.json 的 requests、effects、facts、lines，M08、M09 的 traffic | 成立。完整原鍵、版本、會員與發布逐步相符，行序與分支相符，659 列都有送查觀測。六個紅探針的停止斷言由回應重算為不成立，綠列的斷言重算為成立 |
+| F4 | M09.json、gaps.json、restore.json 的 requests、effects、facts、lines，M08、M09 的 traffic | 成立。完整原鍵、版本、會員與發布逐步相符，行序與分支相符，659 列都有送查觀測。六個紅探針的停止斷言由回應重算為不成立，綠列中可由回應重算的斷言都成立 |
 | F5 | 五組逐列結果與 log | 成立。零略過，計數、日誌結尾與逐列相同 |
 | F6 | 兩份 browser.json、browser.log、全部 PNG | not_run 列與終值由原件證明。本輪瀏覽器列沒有 failed 或 error，紅列與中斷路徑只由反例證明 |
 | F7 | 三份收據的 before、after | 本輪沒有中斷，中斷路徑只由反例證明 |
