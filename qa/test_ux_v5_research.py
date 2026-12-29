@@ -2343,6 +2343,8 @@ def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
     original, = service.repository.snapshot().jobs.values()
     assert original.status == "pending"
     report = world.modules["M07"].repository.snapshot().versions[world.tenant_id, version["id"]]
+    clock = _MutableClock()
+    monkeypatch.setattr(service, "_clock", clock)
     with monkeypatch.context() as patch:
         if fault in {"conflict", "adopt"}:
             from qa.test_ux_v5_decision import confirm, isolate
@@ -2375,6 +2377,14 @@ def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
         assert held["signature"]["state"] == "verified"
         assert not held["reading"]["readable"] and held["blocker"]["owner_role"]
         assert job.status == "retry"
+        if fault in {"conflict", "adopt"}:
+            # Waiting for a supervisor may outlast the technical failure budget.
+            for _ in range(6):
+                clock.advance(60)
+                assert DispatchWorker(service).run_once("dispatch", world.tenant_id).leased == 1
+            send.assert_not_called()
+            waiting, = service.repository.snapshot().jobs.values()
+            assert waiting.id == original.id and waiting.status == "retry" and waiting.attempt_count == 0
     if fault in {"conflict", "adopt"}:
         commit(desk.client, world, read(desk.client, case_id, SUPERVISOR),
                "retain_original" if fault == "conflict" else "adopt_version", SUPERVISOR, reason="已核對來源")
@@ -2382,8 +2392,6 @@ def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
         restored = commit(desk.client, world, asked, "query_source", SUPERVISOR)
         assert restored.json()["source_block"]["resolved_at"]
     desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403 if fault == "adopt" else 200)
-    clock = _MutableClock()
-    monkeypatch.setattr(service, "_clock", clock)
     clock.advance(60)
     for _ in range(6):
         world.tick()
