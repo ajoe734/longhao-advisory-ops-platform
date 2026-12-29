@@ -836,25 +836,14 @@ def clear_refusals(entry: dict[str, Any], *operations: str) -> None:
         entry.pop("board_refusals", None)
 
 
-def held_back(entry: dict[str, Any], task: dict[str, Any]) -> bool:
-    """No full check and no merge while this candidate is unsettled.
-
-    That is: its PR was last seen on another branch, its reviews were skipped
-    for that reason and not read since, or the board refused its CI record,
-    invalidation or reopen.
-    """
-    return on_another_branch(entry, task) or entry.get("reviews_unread") == candidate_identity(task) or any(
-        refusal.get("command") in {"reconcile-candidate", "reopen"}
+def held_back(entry: dict[str, Any], task: dict[str, Any], reviews_read: dict[str, Any] | None) -> bool:
+    """No full check and no merge before this round read the reviews of this same handoff, nor
+    while the board refuses its CI record or invalidation."""
+    return (reviews_read is not None and reviews_read.get(task["id"]) != candidate_identity(task)) or any(
+        refusal.get("command") == "reconcile-candidate"
         and operation != "full-check-exhausted"  # Its own retry runs inside request_full_checks.
         and board_refused(entry, task, operation)
         for operation, refusal in (entry.get("board_refusals") or {}).items()
-    )
-
-
-def on_another_branch(entry: dict[str, Any], task: dict[str, Any]) -> bool:
-    mismatch = entry.get("candidate_branch_mismatch") or {}
-    return board_refused(entry, task, "note-branch-mismatch") or (
-        bool(mismatch) and all(mismatch.get(key) == value for key, value in candidate_identity(task).items())
     )
 
 
@@ -865,13 +854,30 @@ def current_card(config: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]
     return next((row for row in load_status(config).get("tasks", []) if row.get("id") == task.get("id")), task)
 
 
-def branch_unchecked(config: dict[str, Any], entry: dict[str, Any], task: dict[str, Any]) -> bool:
-    """Whether reconcile_candidate_lifecycle has yet to look at the PR branch of this handoff."""
-    return (
-        (config.get("github_bus", {}) or {}).get("candidate_reconcile_enabled", True)
-        and task.get("status") in {"review", "integrating"}
-        and str(task.get("candidate_sha") or "") not in {"", "not_applicable"}
-        and entry.get("branch_checked") != candidate_identity(task)
+def known_candidate_pr(bus_state: dict[str, Any], task: dict[str, Any]) -> int | None:
+    """The PR bound to this handoff, or the one found for it before; never a PR of an earlier candidate."""
+    branch, sha = str(task.get("candidate_branch") or "").strip(), str(task.get("candidate_sha") or "").strip()
+    if not sha or sha == "not_applicable":
+        return None
+    review_pr = ((bus_state.get("tasks") or {}).get(task.get("id")) or {}).get("review_pr")
+    found = bound_task_pr(task, branch, sha) or (cached_pr_matches_candidate(review_pr, branch, sha) and review_pr)
+    return int(found["number"]) if found else None
+
+
+def still_on_its_branch(config: dict[str, Any], bus_state: dict[str, Any], repo: str, task: dict[str, Any]) -> bool:
+    """Asked right before a review or command acts on a card: the board still has the handoff
+    that `task` was loaded with, and its PR, if any, is on the branch which that handoff names."""
+    number, pr_branch = known_candidate_pr(bus_state, task), ""
+    if number:
+        try:
+            pr_branch = candidate_pr_observation(repo, number).get("headRefName") or ""
+        except GitHubBusOffline:
+            raise
+        except GitHubBusError:
+            return False
+    card = current_card(config, task)
+    return candidate_identity(card) == candidate_identity(task) and (
+        not number or bool(pr_branch) and pr_branch == card.get("candidate_branch")
     )
 
 
@@ -937,7 +943,7 @@ def note_candidate_branch_mismatch(
     mismatch = {**identity, "said": [*said, seen]}
     if not branch or not pr_branch:
         # Nothing to correct on the card: a name is missing, not wrong.
-        if on_another_branch(entry, task):
+        if said or board_refused(entry, task, "note-branch-mismatch"):
             return False
         entry["candidate_branch_mismatch"] = mismatch
         write_activity_log(config, {
@@ -1999,7 +2005,6 @@ def reconcile_candidate_lifecycle(
                 changed = True
             continue
         observation = candidate_pr_observation(repo, number)
-        task_bus_entry(bus_state, str(task["id"]))["branch_checked"] = candidate_identity(task)
         head_sha = str(observation.get("headRefOid") or "").strip()
         if head_sha != candidate_sha:
             entry = task_bus_entry(bus_state, str(task["id"]))
@@ -2315,6 +2320,7 @@ def request_full_checks(
     bus_state: dict[str, Any],
     status: dict[str, Any],
     repo: str,
+    reviews_read: dict[str, Any] | None = None,
 ) -> bool:
     """Start the full check once for each approved SHA that has none yet.
 
@@ -2339,13 +2345,13 @@ def request_full_checks(
             or task.get("full_check_status") not in {*RETRYABLE_FULL_CHECKS, "requested"}
         ):
             continue
-        if held_back(task_bus_entry(bus_state, str(task["id"])), task):
-            continue
         before_invalidation = _HEAD_INVALIDATION_SEQ
         number = candidate_pr_for_task(config, bus_state, repo, task)
         if not number:
             if _HEAD_INVALIDATION_SEQ != before_invalidation:
                 changed = True
+            continue
+        if held_back(task_bus_entry(bus_state, str(task["id"])), task, reviews_read):
             continue
         log = {"task_id": task.get("id"), "candidate_sha": candidate_sha, "github_pr": number}
         try:
@@ -2363,14 +2369,10 @@ def request_full_checks(
             if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
                 changed = True
             continue
-        if branch and observation.get("headRefName") and observation["headRefName"] != branch:
+        if observation.get("headRefName") != branch:
             changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
             continue
-        if (
-            str(observation.get("state") or "").upper() != "OPEN"
-            or not branch
-            or observation.get("headRefName") != branch
-        ):
+        if str(observation.get("state") or "").upper() != "OPEN" or not branch:
             continue
         checks = candidate_check_status(repo, observation)
         full = checks["full"]
@@ -2515,6 +2517,7 @@ def request_candidate_auto_merge(
     bus_state: dict[str, Any],
     status: dict[str, Any],
     repo: str,
+    reviews_read: dict[str, Any] | None = None,
 ) -> bool:
     settings = (config.get("github_bus", {}) or {}).get("auto_merge", {}) or {}
     if not settings.get("enabled", False):
@@ -2528,13 +2531,13 @@ def request_candidate_auto_merge(
             continue
         if task.get("ci_sha") != candidate_sha or task.get("ci_status") != "success":
             continue
-        if held_back(task_bus_entry(bus_state, str(task["id"])), task):
-            continue
         before_invalidation = _HEAD_INVALIDATION_SEQ
         number = candidate_pr_for_task(config, bus_state, repo, task)
         if not number:
             if _HEAD_INVALIDATION_SEQ != before_invalidation:
                 changed = True
+            continue
+        if held_back(task_bus_entry(bus_state, str(task["id"])), task, reviews_read):
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         if entry.get("auto_merge_candidate_sha") == candidate_sha:
@@ -2579,10 +2582,7 @@ def request_candidate_auto_merge(
                 )
                 return False
             if observation.get("headRefName") != task.get("candidate_branch"):
-                if observation.get("headRefName") and task.get("candidate_branch"):
-                    changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
-                else:
-                    defer(f"PR #{number} no longer matches the reviewed branch.")
+                changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
                 return False
             # The board's `success` is a moment old and may predate a rerun. Read
             # the required full check of this SHA again before the merge.
@@ -2720,16 +2720,12 @@ def apply_bus_command(
     owner = str((target_task or task or {}).get("owner") or "").strip() or None
     reviewer = str((target_task or task or {}).get("reviewer") or "").strip() or None
 
-    if command.verb in {"approve", "deny", "retry"} and target_task:
-        entry, card = task_bus_entry(bus_state, task_id), current_card(config, target_task)
-        if branch_unchecked(config, entry, card):
-            # Handed off since this round last looked at its PR: look now.
-            reconcile_candidate_lifecycle(config, bus_state, {"tasks": [card]}, repo)
-        if on_another_branch(entry, card):
-            return False, (
-                f"Not applied to `{task_id}`: its PR is not confirmed to be on the branch that its handoff names, "
-                "so the card stays as it is. Hand off again with the branch of the PR, then send the command again."
-            )
+    changes_card = command.verb in {"approve", "deny", "retry"} and target_task
+    if changes_card and not still_on_its_branch(config, bus_state, repo, target_task):
+        return False, (
+            f"Not applied to `{task_id}`: it was handed off again just now, or its PR is not confirmed to be on the "
+            "branch that its handoff names. The card stays as it is; check it, then send the command again."
+        )
 
     if command.verb == "approve" and target_task:
         if target_task.get("status") == "review":
@@ -2782,12 +2778,7 @@ def apply_bus_command(
         reply = f"Queued retry for `{task_id}`."
         changed = True
     elif command.verb == "resume" and command.target:
-        # A card held by its branch needs a new handoff, not a resumed worker.
-        tasks = [
-            row for row in status.get("tasks", [])
-            if not on_another_branch((bus_state.get("tasks") or {}).get(row.get("id")) or {}, row)
-        ]
-        changed = queue_resume_for_agent(config, {**status, "tasks": tasks}, command.target)
+        changed = queue_resume_for_agent(config, bus_state, status, repo, command.target)
         reply = f"Queued resume for `{command.target}`." if changed else f"No resumable task found for `{command.target}`."
     elif command.verb == "recheck" and target_task:
         entry = task_bus_entry(bus_state, task_id)
@@ -2906,17 +2897,17 @@ def queue_resume_for_task(config: dict[str, Any], task: dict[str, Any]) -> bool:
     return True
 
 
-def queue_resume_for_agent(config: dict[str, Any], status: dict[str, Any], agent_name: str) -> bool:
+def queue_resume_for_agent(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, agent_name: str) -> bool:
     target = agent_name.strip().title()
     candidates = [
         task
         for task in status.get("tasks", [])
         if task.get("owner") == target and task.get("status") in {"todo", "in_progress", "review", "blocked"}
     ]
-    if not candidates:
-        return False
     prioritized = sorted(candidates, key=lambda task: (task.get("status") != "in_progress", task.get("last_update") or ""), reverse=False)
-    return queue_resume_for_task(config, prioritized[0])
+    # A card that is not on its branch needs a new handoff, not a resumed worker.
+    chosen = next((task for task in prioritized if still_on_its_branch(config, bus_state, repo, task)), None)
+    return bool(chosen) and queue_resume_for_task(config, chosen)
 
 
 # A PR review can only move a task that is still inside the candidate
@@ -2984,7 +2975,9 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             if not command:
                 seen.add(key)
                 continue
-            process_issue_command(config, bus_state, status, repo, int(number), task, command, actor)
+            if process_issue_command(config, bus_state, status, repo, int(number), task, command, actor):
+                # The next command of this batch starts from what this one did.
+                status = load_status(config)
             seen.add(key)
             # Kept when a later command finds GitHub offline, so none is applied twice.
             bus_state["processed_comment_ids"] = list(seen)
@@ -2993,7 +2986,8 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
     return changed
 
 
-def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str, reviews_read: dict[str, Any] | None = None) -> bool:
+    """Apply new PR reviews. `reviews_read`, kept for one round only, gets each handoff with none left to apply."""
     changed = False
     seen = set(bus_state.get("processed_review_ids", []))
     for task in status.get("tasks", []):
@@ -3001,24 +2995,15 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             continue
         entry = (bus_state.get("tasks", {}) or {}).get(task["id"]) or {}
         pr_ref = entry.get("review_pr") or {}
-        number = pr_ref.get("number")
-        if not number:
+        if not pr_ref.get("number"):
             continue
-        if on_another_branch(entry, task):
-            # Such a PR says nothing about this candidate. Should its branch be
-            # right again later in this round, these reviews still come first.
-            entry["reviews_unread"] = candidate_identity(task)
-            continue
+        # Both are taken before the reviews are read, which do not cover a later handoff.
+        candidate_pr, handoff = known_candidate_pr(bus_state, task), candidate_identity(task)
+        number = candidate_pr or pr_ref["number"]
         reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
         if not isinstance(reviews, list):
             continue
-        if any(comment_key("review", review.get("id")) not in seen for review in reviews):
-            card = current_card(config, task)
-            if "branch_checked" in entry and branch_unchecked(config, entry, card):
-                # Handed off again since the branch was looked at: that comes first.
-                entry["reviews_unread"] = candidate_identity(card)
-                continue
-        entry.pop("reviews_unread", None)
+        settled = bool(candidate_pr)
         allowed = allowed_logins(config, task)
         for review in reviews:
             review_id = review.get("id")
@@ -3039,6 +3024,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 continue
             state_value = str(review.get("state") or "").upper()
             body = trim_text(review.get("body"), 240)
+            acts = state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
+            if acts and not still_on_its_branch(config, bus_state, repo, task):
+                # Unread for this candidate: these reviews come first once the branch is right.
+                settled = False
+                break
             if state_value == "APPROVED":
                 if not update_card(
                     config,
@@ -3066,6 +3056,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                     operation=key,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
                 ):
+                    settled = False
                     continue
                 write_activity_log(config, {"type": "github_review_changes_requested", "task_id": task["id"], "message": detail, "github_pr": number})
                 changed = True
@@ -3088,6 +3079,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             seen.add(key)
             # Kept when a later card finds GitHub offline, so no review is applied twice.
             bus_state["processed_review_ids"] = list(seen)
+            if acts:
+                # The next review of this PR starts from what this one did to the card.
+                task = current_card(config, task)
+        if settled and reviews_read is not None:
+            reviews_read[task["id"]] = handoff
     bus_state["processed_review_ids"] = list(seen)
     return changed
 
@@ -3264,17 +3260,18 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
 
     try:
         changed = False
+        reviews_read: dict[str, Any] = {}
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
         status = load_status(config)
-        changed = poll_pr_reviews(config, bus_state, status, repo) or changed
+        changed = poll_pr_reviews(config, bus_state, status, repo, reviews_read) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
         status = load_status(config)
-        changed = request_full_checks(config, bus_state, status, repo) or changed
+        changed = request_full_checks(config, bus_state, status, repo, reviews_read) or changed
         status = load_status(config)
-        changed = request_candidate_auto_merge(config, bus_state, status, repo) or changed
+        changed = request_candidate_auto_merge(config, bus_state, status, repo, reviews_read) or changed
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
         status = load_status(config)

@@ -5086,8 +5086,9 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                 with mock.patch.object(github_bus, "request_candidate_auto_merge", side_effect=slow_merge):
                     self.assertIsNone(self.round())
                 self.assertEqual(self.card("MIDDLE")["status"], status)
-                self.assertEqual(len(self.said_about_middle()), 1 if branch else 0)
                 self.assertEqual(self.resumed, [] if branch else ["MIDDLE"])
+                self.assertIsNone(self.round())
+                self.assertEqual(len(self.said_about_middle()), 1 if branch else 0)
 
     def test_a_review_waits_until_the_branch_of_a_new_handoff_was_looked_at(self):
         for state in ("APPROVED", "CHANGES_REQUESTED"):
@@ -5127,9 +5128,12 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                               if moment == "reviews" else contextlib.nullcontext()):
                             self.assertIsNone(self.round())
                         kept = ("status", "candidate_sha", "candidate_generation", "reviewed_sha")
-                        self.assertEqual([self.card("MIDDLE").get(key) for key in kept],
-                                         [moved[0].get(key) for key in kept])
-                        self.assert_other_cards_were_served()
+                        # Handed off with the right branch before its reviews are read, it needs no other round.
+                        if branch or moment == "reviews":
+                            self.assertEqual([self.card("MIDDLE").get(key) for key in kept],
+                                             [moved[0].get(key) for key in kept])
+                        self.assert_other_cards_were_served(
+                            extra=["MIDDLE"] if state == "APPROVED" and not branch and moment != "reviews" else [])
                         self.assertIsNone(self.round())
                         if branch:
                             self.assertEqual([self.card("MIDDLE").get(key) for key in kept],
@@ -5250,6 +5254,244 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                         self.assertEqual(self.card("MIDDLE"), noted)
                         self.assertEqual(self.dispatched(), ["LAST"])
                         self.assertEqual(self.hubs["FIRST"].pr["state"], "MERGED")
+
+    def when(self, *plan):
+        """Run each action once, right before the given look at GitHub whose arguments contain its text."""
+        looks = [0] * len(plan)
+
+        def hook(args):
+            for index, (part, action, look) in enumerate(plan):
+                if part in " ".join(args):
+                    looks[index] += 1
+                    if looks[index] == look:
+                        action()
+            return False
+
+        self.offline = hook
+
+    KEPT = ("status", "candidate_sha", "candidate_generation", "candidate_branch", "reviewed_sha")
+
+    def kept(self, name="MIDDLE"):
+        return [self.card(name).get(key) for key in self.KEPT]
+
+    def test_a_card_handed_off_after_the_first_look_keeps_its_candidate(self):
+        """No look at the PR of this generation came before its reviews were read."""
+        for state in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
+            for branch in ("codex2/middle", None):
+                with self.subTest(state=state, branch=branch):
+                    self.build()
+                    self.hand_off_all(middle_status="review")
+                    before = []
+
+                    def reopened():
+                        self.call("MIDDLE", "reopen", "Owner to resubmit", actor="Codex2",
+                                  REVIEWED_SHA=self.hubs["MIDDLE"].pr["headRefOid"])
+
+                    def again():
+                        self.handoff("MIDDLE", branch)
+                        if state != "APPROVED":
+                            self.approve("MIDDLE")
+                        self.review("MIDDLE", 70, state)
+                        before.extend(self.kept())
+
+                    self.when(("pr view 7", reopened, 1), ("pr view 5", again, 2))
+                    self.assertIsNone(self.round())
+                    if branch:
+                        for _ in range(2):
+                            self.assertEqual(self.kept(), before)
+                            self.assertEqual(len(self.said_about_middle()), 1)
+                            self.assertEqual(self.bus_state()["processed_review_ids"], [])
+                            self.assert_other_cards_were_served()
+                            self.assertIsNone(self.round())
+                        self.handoff("MIDDLE")
+                        self.round()
+                    self.assertEqual(self.bus_state()["processed_review_ids"], ["review:70"])
+                    if state == "CHANGES_REQUESTED":
+                        self.assertEqual(self.card("MIDDLE")["status"], "in_progress")
+
+    def test_a_generation_waits_until_its_own_reviews_were_read(self):
+        for status in ("review", "integrating"):
+            for green in (True, False):
+                for old in ("codex2/middle", None):
+                    for reviewed in (True, False):
+                        with self.subTest(status=status, green=green, old=old, reviewed=reviewed):
+                            self.build()
+                            self.hand_off_all(old, status)
+                            if green:
+                                self.hubs["MIDDLE"].add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+
+                            def corrected():
+                                self.handoff("MIDDLE")
+                                self.approve("MIDDLE")
+                                if reviewed:
+                                    self.review("MIDDLE", 70, "CHANGES_REQUESTED")
+
+                            self.when(("/pulls/5/reviews", corrected, 1))
+                            self.assertIsNone(self.round())
+                            self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+                            self.assert_other_cards_were_served()
+                            self.assertIsNone(self.round())
+                            if reviewed:
+                                self.assertEqual(self.card("MIDDLE")["status"], "in_progress")
+                                self.assert_other_cards_were_served()
+                            else:
+                                self.assertEqual(self.merged(), ["FIRST", "MIDDLE"] if green else ["FIRST"])
+                                self.assertEqual(self.dispatched(), ["LAST"] if green else ["LAST", "MIDDLE"])
+
+    def test_a_new_handoff_with_another_pr_waits_for_the_reviews_of_that_pr(self):
+        self.hand_off_all()
+        self.git("switch", "-qc", "claude/next")
+        new = self.hubs["NEXT"] = CardPR(8, self.commit(), "claude/next", self.hubs["FIRST"])
+        new.quick_run()
+        self.review("NEXT", 70, "CHANGES_REQUESTED")
+        real = github_bus.poll_pr_reviews
+
+        def poll(config, state, status, *args):
+            if self.card("MIDDLE")["candidate_sha"] != new.pr["headRefOid"]:
+                self.call("MIDDLE", "handoff", "Codex2", "Another PR", actor="Codex", PR_URL=new.pr["url"],
+                          CANDIDATE_SHA=new.pr["headRefOid"], CANDIDATE_BRANCH="claude/next")
+                self.call("MIDDLE", "approve", "Reviewed", actor="Codex2", REVIEWED_SHA=new.pr["headRefOid"])
+            return real(config, state, json.loads(self.board.read_text()), *args)
+
+        with mock.patch.object(github_bus, "poll_pr_reviews", side_effect=poll):
+            self.assertIsNone(self.round())
+        self.round()
+        self.assertEqual(self.card("MIDDLE")["status"], "in_progress")
+        self.assertEqual((self.dispatched(), self.merged()), (["LAST"], ["FIRST"]))
+
+    def test_a_handoff_during_the_last_look_is_not_changed_by_an_older_review_or_command(self):
+        for kind in ("review", "/approve", "/deny", "/retry"):
+            with self.subTest(kind):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.round()
+                if kind == "review":
+                    self.review("MIDDLE", 70, "CHANGES_REQUESTED")
+                else:
+                    self.comment("MIDDLE", 80, kind)
+                real, before = github_bus.current_card, []
+
+                def moved(*args):
+                    if not before:
+                        self.handoff("MIDDLE")
+                        before.extend(self.kept())
+                    return real(*args)
+
+                with mock.patch.object(github_bus, "current_card", side_effect=moved):
+                    self.assertIsNone(self.round())
+                self.assertEqual(self.kept(), before)
+                self.assertEqual(self.resumed, [])
+                if kind != "review":
+                    self.assertIn("Not applied to `MIDDLE`", self.posted[0][1])
+
+    def test_reviews_after_a_reopen_stay_with_the_candidate_they_were_read_for(self):
+        self.hand_off_all(middle_status="review")
+        for number, state in ((70, "CHANGES_REQUESTED"), (71, "COMMENTED"), (72, "CHANGES_REQUESTED")):
+            self.review("MIDDLE", number, state)
+        self.assertIsNone(self.round())
+        self.assertEqual(sorted(self.bus_state()["processed_review_ids"]), ["review:70", "review:71", "review:72"])
+        self.handoff("MIDDLE")
+        self.round()
+        self.assertEqual(self.card("MIDDLE")["status"], "review")
+
+    def test_commands_of_one_batch_follow_each_other(self):
+        self.hand_off_all(middle_status="review")
+        self.round()
+        for number, body in ((80, "/deny"), (81, "/retry"), (82, "/resume codex")):
+            self.comment("MIDDLE", number, body)
+        self.assertIsNone(self.round())
+        self.assertEqual(self.resumed, ["MIDDLE", "MIDDLE"])
+        self.assertNotIn("Not applied", str(self.posted))
+
+    def test_resuming_picks_the_next_card_when_the_first_is_not_on_its_branch(self):
+        for moment in ("before", "/issues/6/comments", "pr merge 5"):
+            for other in (True, False):
+                for batch in (("/resume codex",), ("/retry", "/resume codex")):
+                    with self.subTest(moment=moment, other=other, batch=batch):
+                        self.build()
+                        self.config["github_bus"]["auto_merge"]["enabled"] = False
+                        self.hand_off_all("codex2/middle" if moment == "before" else None, "review")
+                        self.round()
+                        self.config["github_bus"]["auto_merge"]["enabled"] = True
+                        self.edit("LAST", status="todo" if other else "done", last_update="2099-01-01T00:00:00Z")
+                        for number, body in enumerate(batch, 80):
+                            self.comment("MIDDLE", number, body)
+                        if moment != "before":
+                            self.when((moment, lambda: self.handoff("MIDDLE", "codex2/middle"), 1))
+                        self.assertIsNone(self.round())
+                        self.assertEqual(self.card("MIDDLE")["status"], "review")
+                        self.assertEqual(self.resumed, ["LAST"] if other else [])
+
+    def test_a_command_for_a_card_whose_pr_cannot_be_read_stops_nothing_else(self):
+        self.hand_off_all()
+        self.round()
+        self.edit("MIDDLE", status="blocked")
+        self.comment("MIDDLE", 80, "/retry")
+        self.comment("LAST", 81, "/status")
+        real = github_bus.gh_json
+
+        def missing(args):
+            if args[:3] == ["pr", "view", "6"]:
+                raise github_bus.GitHubBusError("Could not resolve to a PullRequest")
+            return real(args)
+
+        with mock.patch.object(github_bus, "gh_json", side_effect=missing):
+            self.assertIsNone(self.round())
+        self.assertEqual((self.card("MIDDLE")["status"], self.resumed), ("blocked", []))
+        self.assertEqual([number for number, _ in self.posted], [6, 7])
+
+    def test_cards_without_a_bound_pr_or_without_reconciliation_still_get_checked_and_merged(self):
+        for bound in (True, False):
+            for reconcile in (True, False):
+                with self.subTest(bound=bound, reconcile=reconcile):
+                    self.build()
+                    self.hand_off_all(middle_status="review")
+                    self.round()
+                    self.assertEqual(self.dispatched(), ["LAST"])
+                    self.approve("MIDDLE")
+                    self.config["github_bus"]["candidate_reconcile_enabled"] = reconcile
+                    if not bound:
+                        self.edit("MIDDLE", pr_url="")
+                        state = self.bus_state()
+                        state["tasks"]["MIDDLE"]["review_pr"] = None
+                        (self.root / "bus.json").write_text(json.dumps(state))
+                    found = {**self.hubs["MIDDLE"].pr, "number": 6}
+                    with (mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+                          mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                          mock.patch.object(github_bus, "sync_optional_pr_metadata"),
+                          mock.patch.object(github_bus, "build_template_body", side_effect=github_bus.GitHubBusError("no template"))):
+                        for _ in range(2):
+                            self.assertIsNone(self.round())
+                        self.assertEqual(self.dispatched(), ["LAST", "MIDDLE"])
+                        self.hubs["MIDDLE"].finish(self.hubs["MIDDLE"].runs[-1])
+                        if not reconcile:
+                            self.edit("MIDDLE", ci_status="success", full_check_status="success")
+                        for _ in range(2):
+                            self.assertIsNone(self.round())
+                    self.assertEqual(self.merged(), ["FIRST", "MIDDLE"])
+
+    def test_a_branch_that_differs_again_after_the_correction_is_said_again(self):
+        for status in ("review", "integrating"):
+            for offline in (False, True):
+                with self.subTest(status=status, offline=offline):
+                    self.build()
+                    self.hand_off_all(middle_status=status)
+                    pr = self.hubs["MIDDLE"].pr
+                    for expected in (1, 2):
+                        pr["headRefName"] = "other/middle"
+                        for _ in range(3):
+                            self.assertIsNone(self.round())
+                            self.assertEqual(self.card("MIDDLE")["next"].count("is on branch other/middle"), 1)
+                            self.assertEqual(len(self.said_about_middle()), expected)
+                        pr["headRefName"] = "claude/middle"
+                        if offline:
+                            self.offline = lambda args: "/pulls/6/reviews" in args[1]
+                            self.assertIn("no such host", self.round())
+                            self.offline = None
+                            self.now += timedelta(seconds=300)
+                        else:
+                            self.assertIsNone(self.round())
+                        self.assertNotIn("other/middle", self.card("MIDDLE")["next"])
 
     def test_real_offline_still_ends_the_round_and_backs_off(self):
         self.hand_off_all()
