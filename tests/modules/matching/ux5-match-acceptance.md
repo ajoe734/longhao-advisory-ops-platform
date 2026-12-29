@@ -51,6 +51,22 @@ node --check tests/e2e/ux5_uat/matching.mjs
 - [#734 完整 CI 52589292829](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52589292829/job/162726282428) 的 QA 為 629 過、1 敗，exit 1。唯一失敗為 `qa/test_ux_v4_crm.py:261` 的歷史批次 6 與預期 7。[#733 完整 CI 52601196021](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52601196021/job/162767261052) 同樣 629 過、1 敗，exit 1。其 `9cda85cf` 工具的 `checkBinding` 固定產品 `562b9208`，舊版原件不能代替新整合版。只追 UX5-UAT-DEV-27 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735)。合併後需正常合併 origin/dev 重驗，由 Antigravity2 獨審新 SHA，完整 CI 另驗所有工作及先前略過的步驟。
 - `cfee3642` 本機補跑 `python3 -B -m longhao_platform.main --check`（ready 14）、上述建置、`python3 -B scripts/prepare_worktrees.py --base HEAD`（僅列 14 項計畫）、`git show --format= --check HEAD`、`python3 -B scripts/validate_contracts.py`（358 操作、702 schema、82 事件）均 exit 0。`python3 -B scripts/check_public_repository.py` exit 1，唯一報項為派工前已存在的未追蹤絕對連結 `apps/admin/node_modules`。確認這是唯一未追蹤項後，只在該次程序的 Git excludes 排除此連結，重驗 2,755 檔 exit 0。未刪改連結，完整 CI 仍須使用乾淨 checkout。
 
+### Python 行為、原件及相依
+
+沿用下方「原案改查後寫入另一客戶」的 `run_matching_suite`（Python 3.12.3，記憶體資料、行程內 HTTP）。收據、KYC、matching 由 `b63962fa676263f418f4bd634743d896f25de403` 開始，QA、M02 由 `cfee3642` 開始。執行期間後續提交只涉及匹配前端、宿主補丁、Node 測試及本檔。各組 Python 產品、測試、API、資料庫檔和收據工具均未變更。
+
+| 指令參數（接在 `run_matching_suite` 後） | 通過 | 失敗 | 略過 | exit | 證據 |
+|---|---:|---:|---:|---:|---|
+| `tests/e2e/ux5_uat/test_matching.py` | 66 | 0 | 0 | 0 | `receipt.log` 離線收據，未開瀏覽器 |
+| `tests/modules/kyc_suitability` | 38 | 0 | 0 | 0 | `kyc.log` 原評估及權限 |
+| `--import-mode=importlib --rootdir=. tests/modules/matching` | 382 | 0 | 13 | 0 | `matching.log` 含 A／B／C、六例外、舊版本與跨戶、撤回、授權及離線 migration |
+| `tests/modules/contracts_entitlements/test_ux5_matching_service_scope.py` | 7 | 0 | 0 | 0 | `scope.log` 服務暫停及恢復 |
+| `--import-mode=importlib --rootdir=. qa/test_ux_v{4,5}_matching.py qa/test_ux_v4_shell.py qa/test_ux_v5_workbench_assignment.py` | 39 | 0 | 0 | 0 | `qa-separate.log` QA、殼層與工作台 |
+
+合計 532 過、0 敗、13 略過。最後兩列若合用 importlib 在同一程序收集，M02 的 `from conftest import` 找不到本模組 fixture，收集錯誤 1、exit 2（`qa.log`）。依專案分程序執行的結果如表，未修改測試或跳過斷言。Starlette 的 httpx 棄用提示保留。13 個略過分屬 `test_ux5_matching_migration.py` 5 項、`test_ux5_postgres_recovery.py` 8 項，均要求 hosted PostgreSQL 多連線。離線可驗編號 0008 與暫停來源提案，未在本機啟動資料庫或套用正式 migration。
+
+截至本次紀錄，#735 的[快檢 52610900001](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52610900001) 成功，尚未合入 dev。#733 已前進至 `456249f5eee037373b0569709a3060cd23e56ab8`，`checkBinding` 仍固定舊產品版本。上述兩卡均由各自 owner 處理。完整推送 HEAD 與實際 PR head 分列於 #734 的本輪紀錄，等待同步後再鎖新候選。
+
 ## 2026-12-30 W05 412 測試等待條件
 
 Codex2 驗收 [#727](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/727) 合併版 `562b9208c53ce31f21b87e36b9c8174ebcdab7f2`（獨審 HEAD `82772df911be80fd516dfae651704e36f5cbcd61`）後退修 W05 的測試。本輪只改 [原案組](../../../apps/admin/tests/matching-context.test.mjs) 的等待條件與本檔，產品、API、事件及 migration 未改。
