@@ -2124,7 +2124,7 @@ def test_scope_committed_retry(desk, monkeypatch, fault):
     assert failed.status_code == 503
     if fault in {"before_commit", "other_commit"}:
         assert len(workspace(desk.client, path).json()["versions"]) == 1
-        headers = request.headers if fault == "before_commit" else {**dict(request.headers), "idempotency-key": "other"}
+        headers = request.headers if fault == "before_commit" else {**dict(request.headers), "idempotency-key": "other-scope-key"}
         saved = desk.client.post(request.url, headers=headers, content=request.content)
         assert saved.status_code == 201 and saved.headers["Idempotency-Replayed"] == "false"
         assert len(saved.json()["versions"]) == 2 and len(desk.world.modules["M08"].repository.snapshot().versions) == 1
