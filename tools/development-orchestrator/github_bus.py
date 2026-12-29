@@ -32,6 +32,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
+from control_plane.domain.handoff_context import MAX_NEXT_CHARACTERS
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -46,6 +47,10 @@ class GitHubBusError(RuntimeError):
 
 class GitHubBusOffline(GitHubBusError):
     pass
+
+
+class TaskBoardRejected(GitHubBusError):
+    """The board refused one card's transaction. GitHub answered, so no backoff applies."""
 
 
 def _iso_now_dt() -> datetime:
@@ -93,6 +98,8 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
                 entry.get("full_check"),
+                entry.get("candidate_branch_mismatch"),
+                entry.get("board_refusals"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -610,6 +617,8 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
             observation.get("state") != "OPEN"
             or observation.get("headRefName") != candidate_branch
         ):
+            # reconcile_candidate_lifecycle puts a branch mismatch on the card
+            # later in this same round.
             return False
         # Cache equality is not freshness: observe on every tick, including
         # identical warm entries. Errors propagate to the normal outbound
@@ -806,7 +815,107 @@ def run_ai_status(
         environ=env,
     )
     if not result.ok:
-        raise GitHubBusError(trim_text(result.error, 600))
+        raise TaskBoardRejected(trim_text(result.error, 600))
+
+
+def candidate_identity(task: dict[str, Any]) -> dict[str, str]:
+    return {key: str(task.get(key) or "") for key in ("candidate_sha", "candidate_generation")}
+
+
+def board_refused(entry: dict[str, Any], task: dict[str, Any], operation: str) -> bool:
+    """Whether the board's last answer to this operation on this same candidate was a refusal."""
+    refusal = (entry.get("board_refusals") or {}).get(operation)
+    return bool(refusal) and {key: refusal.get(key) for key in candidate_identity(task)} == candidate_identity(task)
+
+
+def update_card(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    command: str,
+    message: str,
+    *,
+    operation: str,
+    **options: Any,
+) -> bool:
+    """Run one card's board transaction; a refusal stops this card, never the round.
+
+    The refusal is logged once per operation, candidate and reason. Only the
+    board's own answer is contained here: GitHubBusOffline still ends the round.
+    """
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    try:
+        run_ai_status(config, command, str(task["id"]), message, **options)
+    except TaskBoardRejected as exc:
+        refusal = {**candidate_identity(task), "error": str(exc)}
+        refusals = entry.setdefault("board_refusals", {})
+        if refusals.get(operation) != refusal:
+            refusals[operation] = refusal
+            write_activity_log(
+                config,
+                {
+                    "type": "github_board_update_refused",
+                    "task_id": task["id"],
+                    "candidate_sha": refusal["candidate_sha"],
+                    "operation": operation,
+                    "message": f"Task board refused `{command}` for {task['id']}: {exc}",
+                },
+            )
+        return False
+    refusals = entry.get("board_refusals") or {}
+    if refusals.pop(operation, None) and not refusals:
+        entry.pop("board_refusals")
+    return True
+
+
+def note_candidate_branch_mismatch(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    number: int,
+    observation: dict[str, Any],
+) -> bool:
+    """Tell the card once why a same-SHA PR on another branch gets no CI evidence or merge.
+
+    The frozen handoff branch is never replaced by the observed one: only a new
+    handoff changes it. Approval replaces `next`, so an unresolved mismatch is
+    stated once more after the card moves from review to integrating.
+    """
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    branch, pr_branch = str(task["candidate_branch"]), str(observation["headRefName"])
+    mismatch = {
+        **candidate_identity(task),
+        "candidate_branch": branch,
+        "pr_branch": pr_branch,
+        "pr": number,
+        "task_status": task.get("status"),
+    }
+    if entry.get("candidate_branch_mismatch") == mismatch:
+        return False
+    # `note` has no generation guard and replaces `next`, so build it from the
+    # board as it is now and leave a card that has already moved on alone.
+    fresh = next((row for row in load_status(config).get("tasks", []) if row.get("id") == task["id"]), None)
+    if fresh is None or any(
+        fresh.get(key) != task.get(key)
+        for key in ("status", "candidate_sha", "candidate_generation", "candidate_branch")
+    ):
+        return False
+    reason = (
+        f"PR #{number} is on branch {pr_branch}, but the handoff of candidate {task['candidate_sha'][:12]} "
+        f"names {branch}. The SHA is the same, so the candidate itself needs no repair. No CI result, full check "
+        "or merge is recorded for this card until the branch is corrected; its candidate, generation and approval "
+        f"are unchanged. {task.get('owner') or 'The owner'} must hand off the same SHA again with the branch of its PR."
+    )
+    previous = str(fresh.get("next") or "")
+    if reason not in previous:
+        message = f"{reason}\n\n{previous}".strip()
+        if len(message) > MAX_NEXT_CHARACTERS:
+            cut = f" [...] Full text: activity log of {task['id']}, {fresh.get('last_update')}."
+            message = message[: MAX_NEXT_CHARACTERS - len(cut)] + cut
+        if not update_card(config, bus_state, task, "note", message, operation="note-branch-mismatch", actor="Supervisor"):
+            return False
+    entry["candidate_branch_mismatch"] = mismatch
+    return True
 
 
 def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
@@ -1785,17 +1894,20 @@ def invalidate_approved_candidate_on_head_change(
     extra_env = {"CANDIDATE_HEAD_SHA": head_sha}
     if candidate_generation:
         extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
-    run_ai_status(
+    if not update_card(
         config,
+        bus_state,
+        task,
         "reconcile-candidate",
-        str(task["id"]),
         (
             f"PR #{number} head moved from approved candidate {candidate_sha[:12]} "
             f"to {head_sha[:12]}; previous review and CI evidence were invalidated."
         ),
+        operation="invalidate-candidate",
         actor="Supervisor",
         extra_env=extra_env,
-    )
+    ):
+        return False
     entry = task_bus_entry(bus_state, str(task["id"]))
     entry.pop("candidate_head_mismatch", None)
     entry["review_pr"] = None
@@ -1866,6 +1978,10 @@ def reconcile_candidate_lifecycle(
         # The head matches the handoff again: the drift marker, if any, is stale.
         entry = task_bus_entry(bus_state, str(task["id"]))
         entry.pop("candidate_head_mismatch", None)
+        if (observation.get("headRefName") or task.get("candidate_branch")) != task.get("candidate_branch"):
+            # The board rightly refuses another branch than the frozen one.
+            changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
+            continue
         observation = _merged_source(config, repo, entry, task, observation)
         checks = candidate_check_status(repo, observation)
         # A transient lookup failure must not erase evidence of a previous
@@ -1944,19 +2060,30 @@ def reconcile_candidate_lifecycle(
             "merge_sha": merge_sha,
         }
         # An empty value is never written to the board, so it is not a difference.
-        if not newly_unverified and all(
+        # A refused write, or a corrected branch whose reason is still on the
+        # card, needs one more write even when the evidence itself is unchanged.
+        rewrite = (
+            newly_unverified
+            or "candidate_branch_mismatch" in entry
+            or board_refused(entry, task, "reconcile-candidate")
+        )
+        if not rewrite and all(
             str(task.get(field) or "") == value
             for field, value in observed_fields.items() if value
         ):
             continue
-        run_ai_status(
+        if not update_card(
             config,
+            bus_state,
+            task,
             "reconcile-candidate",
-            str(task["id"]),
             message,
+            operation="reconcile-candidate",
             actor="Supervisor",
             extra_env=env,
-        )
+        ):
+            continue
+        entry.pop("candidate_branch_mismatch", None)
         entry["review_pr"] = {
             "number": number,
             "url": observation.get("url"),
@@ -2241,7 +2368,8 @@ def request_full_checks(
                     f"requests; last: {last['ended_reason']}. This is not a test failure. Resolve the cause, "
                     "then hand off again."
                 )
-                write_activity_log(config, {**log, "type": "candidate_full_check_exhausted", "message": message})
+                if not board_refused(entry, task, "full-check-exhausted"):
+                    write_activity_log(config, {**log, "type": "candidate_full_check_exhausted", "message": message})
                 extra_env = {
                     "CANDIDATE_HEAD_SHA": candidate_sha,
                     "CANDIDATE_BRANCH": branch,
@@ -2251,11 +2379,10 @@ def request_full_checks(
                 candidate_generation = str(task.get("candidate_generation") or "").strip()
                 if candidate_generation:
                     extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
-                run_ai_status(
-                    config, "reconcile-candidate", str(task["id"]), trim_text(message, 1500), actor="Supervisor",
-                    extra_env=extra_env,
-                )
-                changed = True
+                changed = update_card(
+                    config, bus_state, task, "reconcile-candidate", trim_text(message, 1500),
+                    operation="full-check-exhausted", actor="Supervisor", extra_env=extra_env,
+                ) or changed
                 continue
             backoff = settings["retry_backoff_seconds"]
             delay = backoff[min(len(requests), len(backoff)) - 1]
@@ -2382,7 +2509,10 @@ def request_candidate_auto_merge(
                 )
                 return False
             if observation.get("headRefName") != task.get("candidate_branch"):
-                defer(f"PR #{number} no longer matches the reviewed branch.")
+                if observation.get("headRefName") and task.get("candidate_branch"):
+                    changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
+                else:
+                    defer(f"PR #{number} no longer matches the reviewed branch.")
                 return False
             # The board's `success` is a moment old and may predate a rerun. Read
             # the required full check of this SHA again before the merge.
@@ -2607,16 +2737,31 @@ def process_issue_command(
     command: GitHubCommand,
     actor: str,
 ) -> bool:
-    changed, reply_text = apply_bus_command(
-        config,
-        bus_state,
-        status,
-        repo,
-        command,
-        actor,
-        task=task,
-        issue_number=issue_number,
-    )
+    try:
+        changed, reply_text = apply_bus_command(
+            config,
+            bus_state,
+            status,
+            repo,
+            command,
+            actor,
+            task=task,
+            issue_number=issue_number,
+        )
+    except TaskBoardRejected as exc:
+        # The person who sent the command decides whether to send it again.
+        task_id, _ = resolve_task(status, command.target or task.get("id"), fallback_task=task)
+        changed, reply_text = False, f"Not applied to `{task_id}`: `{command.raw}` was refused by the task board: {exc}"
+        write_activity_log(
+            config,
+            {
+                "type": "github_board_update_refused",
+                "task_id": task_id,
+                "operation": f"/{command.verb}",
+                "message": f"Task board refused GitHub command `{command.raw}` from @{actor}: {exc}",
+                "github_issue": issue_number,
+            },
+        )
     reply = f"{COMMENT_MARKER}\n{reply_text}"
 
     if reply:
@@ -2753,8 +2898,11 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             if not command:
                 seen.add(key)
                 continue
-            process_issue_command(config, bus_state, status, repo, int(number), task, command, actor)
+            # Consume the command before it runs: when only the reply fails, the
+            # next round must not apply it a second time.
             seen.add(key)
+            bus_state["processed_comment_ids"] = list(seen)
+            process_issue_command(config, bus_state, status, repo, int(number), task, command, actor)
             changed = True
     bus_state["processed_comment_ids"] = list(seen)
     return changed
@@ -2782,6 +2930,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             key = comment_key("review", review_id)
             if key in seen:
                 continue
+            if key in (entry.get("board_refusals") or {}) and not board_refused(entry, task, key):
+                # Refused for an earlier candidate; it says nothing about this one.
+                entry["board_refusals"].pop(key)
+                seen.add(key)
+                continue
             actor = ((review.get("user") or {}).get("login") or "").strip()
             if allowed and actor not in allowed:
                 seen.add(key)
@@ -2789,42 +2942,53 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             state_value = str(review.get("state") or "").upper()
             body = trim_text(review.get("body"), 240)
             if state_value == "APPROVED":
-                run_ai_status(
+                if not update_card(
                     config,
+                    bus_state,
+                    task,
                     "approve",
-                    task["id"],
                     f"GitHub PR approved via PR #{number} by @{actor}.",
+                    operation=key,
                     actor=str(task.get("reviewer") or "").strip() or None,
                     extra_env={"REVIEWED_SHA": str(review.get("commit_id") or task.get("candidate_sha") or "")},
-                )
+                ):
+                    continue
                 write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}.", "github_pr": number})
                 changed = True
             elif state_value == "CHANGES_REQUESTED":
                 detail = f"GitHub PR requested changes via PR #{number} by @{actor}."
                 if body:
                     detail += f" {body}"
-                run_ai_status(
+                if not update_card(
                     config,
+                    bus_state,
+                    task,
                     "reopen",
-                    task["id"],
                     detail,
+                    operation=key,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
-                )
+                ):
+                    continue
                 write_activity_log(config, {"type": "github_review_changes_requested", "task_id": task["id"], "message": detail, "github_pr": number})
                 changed = True
             elif state_value == "COMMENTED":
                 note = f"GitHub PR comment via PR #{number} by @{actor}."
                 if body:
                     note += f" {body}"
-                run_ai_status(
+                if not update_card(
                     config,
+                    bus_state,
+                    task,
                     "note",
-                    task["id"],
                     note,
+                    operation=key,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
-                )
+                ):
+                    continue
                 changed = True
             seen.add(key)
+            # Kept when a later card finds GitHub offline, so no review is applied twice.
+            bus_state["processed_review_ids"] = list(seen)
     bus_state["processed_review_ids"] = list(seen)
     return changed
 
