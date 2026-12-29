@@ -11914,6 +11914,24 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         runtime.retry_due_workers(cfg, state, {"providers": {}}, now)
                         self.assertEqual(state["workers"][parent]["status"], "retried")
 
+    def test_r21_finding3_an_attempt_that_goes_on_just_before_the_reservation_is_not_retried(self) -> None:
+        for fields in (
+            {"status": "started", "delivery_phase": "delivering"},
+            {"status": "suspended_approval", "deferred_action": "apr-2"},
+            {"next_retry_at": "2099-01-01T00:00:00Z"},
+        ):
+            with self.subTest(fields=fields):
+                case = self._r21_case()
+                cfg = case._r20_moved_board("r21-f3")
+                with case._r4_delivery() as sent:
+                    state, _, parent = case._r5_due_retry(cfg, sent)
+                with case._r20_before("open_worker_lease", lambda: case._r9_lease(cfg, parent, **fields)):
+                    runtime.retry_due_workers(cfg, state, {"providers": {}}, datetime.now(timezone.utc))
+                runtime_repo.save_runtime_state(cfg, state)
+                self.assertEqual(list(case._r4_disk_workers()), [parent])
+                self.assertEqual({key: case._r4_disk_workers()[parent][key] for key in fields}, fields)
+                self.assertEqual(list(case.root.glob("**/*.inbox-*.md")), [])
+
     def test_r21_finding3_a_successor_does_not_write_beside_an_attempt_that_is_not_over(self) -> None:
         for fields, writes in (
             ({"status": "retry_backoff"}, True), ({"status": "running"}, True), ({"status": "completed"}, True),

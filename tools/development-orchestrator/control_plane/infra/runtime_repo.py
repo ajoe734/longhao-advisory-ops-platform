@@ -1261,13 +1261,15 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
     return compact or None
 
 
+def _lease_looks_after_the_board(record: Mapping[str, Any]) -> bool:
+    """A chair wake-up without a card's scopes grants no write access, and no receipt will ever name it."""
+    return record.get("role") == "chair" and not claims_write_scopes(task_given_to(record.get("request_snapshot")))
+
+
 def _is_pinned_pruned_evidence(run_id: str, record: Mapping[str, Any]) -> bool:
     return (
         _worker_pid_alive_or_unknown(record)
-        # A chair wake-up without a card's scopes grants no write access, and no receipt will ever name it.
-        or ((delivery_is_unsettled(record) or end_is_unknown(record) and bool(card_of_lease(record))) and (
-            record.get("role") != "chair" or claims_write_scopes(task_given_to(record.get("request_snapshot")))
-        ))
+        or delivery_is_unsettled(record) and not _lease_looks_after_the_board(record)
         or _worker_has_unresolved_deliverable(run_id, record)
     )
 
@@ -1440,13 +1442,20 @@ def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: di
 
 
 def _bounded_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
-    """Evict only settled evidence that no worktree depends on, oldest first, once past the limit."""
+    """Evict only settled evidence that no worktree depends on, oldest first, once past the limit.
+
+    A transfer waits for the end of a run that was given up, so that one stays
+    until its card has a receipt of it.
+    """
     if len(evidence) <= _PRUNED_WORKER_EVIDENCE_LIMIT:
         return evidence
     pinned = {
         rid: rec
         for rid, rec in evidence.items()
-        if isinstance(rec, Mapping) and _is_pinned_pruned_evidence(rid, rec)
+        if isinstance(rec, Mapping) and (
+            _is_pinned_pruned_evidence(rid, rec)
+            or end_is_unknown(rec) and card_of_lease(rec) and not _lease_looks_after_the_board(rec)
+        )
     }
     evictable = sorted(
         ((rid, rec) for rid, rec in evidence.items() if rid not in pinned),
@@ -1724,8 +1733,10 @@ def lease_is_outdated(state: Mapping[str, Any], run_id: str, mine: Any, disk: Ma
         return False
     baseline = state.baseline if isinstance(state, RuntimeState) else {}
     seen = {known[run_id] for known in (baseline.get("workers", {}), baseline.get("evidence", {})) if run_id in known}
-    known = _lease_digest(disk) if not seen or _lease_digest(disk) in seen else next(iter(seen))
-    return _current_lease(mine, disk, known) is not mine
+    return (
+        is_other_delivery(mine, disk) or is_terminal_worker(disk) and not is_terminal_worker(mine)
+        or _lease_changes(mine) < _lease_changes(disk) or bool(seen) and _lease_digest(disk) not in seen
+    )
 
 
 def _merge_lease_records(

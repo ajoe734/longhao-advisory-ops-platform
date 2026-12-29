@@ -2898,14 +2898,6 @@ def _follow_other_copy(config: dict[str, Any], worker: dict[str, Any], message: 
     worker.update(status="superseded", last_event_at=utc_now(), last_error=message)
 
 
-def _retry_is_still_due(config: dict[str, Any], worker: Mapping[str, Any]) -> bool:
-    """Whether the file has this attempt waiting for a retry as well. When that is due is up to whoever saw it last."""
-    if not (config.get("paths") or {}).get("state_file"):
-        return True
-    theirs = _load_disk_leases(config)[0].get(str(worker.get("run_id") or ""))
-    return theirs is None or theirs.get("status") == worker.get("status") == "retry_backoff"
-
-
 def _adopt_delivered_attempt(config: dict[str, Any], state: dict[str, Any], event_id: str) -> dict[str, Any] | None:
     """Bring the attempt another state started for this event into ``state``."""
     workers = state.setdefault("workers", {})
@@ -3583,8 +3575,6 @@ def start_worker_for_request(
                 if conflict:
                     return conflict
                 try:
-                    if due_retry_parent is not None and not _retry_is_still_due(config, due_retry_parent):
-                        return "resource_admission:retry_not_on_file"
                     in_use = _workspace_is_in_use(
                         config, state, parent_run_id, request.metadata, current_map, beside_task_id=request.task_id,
                     )
