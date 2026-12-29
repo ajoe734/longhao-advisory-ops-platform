@@ -1647,7 +1647,7 @@ def _check_receipts(desk, version):
         assert item["delivered"] == int(delivered)
 
 
-def _subscribed_request(desk):
+def _subscribed_request(desk, **extra):
     from qa.test_ux_v4_decision import event_from
     from qa.test_ux_v5_decision import SERVICE_CODE, handed_off, onboard_customer, seed_configuration, subscribe
 
@@ -1658,11 +1658,43 @@ def _subscribed_request(desk):
     _, assigned = handed_off(client, world, event)
     path, version = desk.ready(assigned.json(), audience_policy={
         "policy_id": str(uuid4()), "policy_version": "v5-audience-1", "service_codes": [SERVICE_CODE],
-        "restriction_policy_version": "v5-restriction-1"})
+        "restriction_policy_version": "v5-restriction-1"}, **extra)
     access = world.service("M09", "report_access")
     request = desk.sign(version).json()
 
     return path, version, access, request
+
+
+@pytest.mark.parametrize("fault", ["grant", "permit", "customer", "lookup", "type", "value"])
+def test_dispatch_definitive_denial(desk, monkeypatch, fault):
+    from unittest.mock import Mock
+
+    _, version, _, request = _subscribed_request(desk, common_reading={"source_distribution_ref": "SYN-REDISTRIBUTION-01"})
+    service = desk.world.service("M09", "service")
+    authority = desk.world.service("M07", "common_report_authority")
+    current = authority.current
+    right = service.entitlements.current
+    send = Mock(wraps=service.channel_send.send)
+    monkeypatch.setattr(service.channel_send, "send", send)
+    if fault == "permit":
+        monkeypatch.setattr(service.publications, "permits", lambda *_: False)
+    elif fault == "customer":
+        monkeypatch.setattr(service.entitlements, "current", lambda *args: replace(right(*args), customer_id=str(uuid4())))
+    elif fault == "grant":
+        monkeypatch.setattr(authority, "current", lambda *args: replace(current(*args), signature_id=str(uuid4())))
+    else:
+        error = {"lookup": LookupError, "type": TypeError, "value": ValueError}[fault]
+        monkeypatch.setattr(authority, "current", Mock(side_effect=error()))
+    assert desk.answer(version, request) == "accepted"
+    desk.world.tick()
+    assert desk.count() == (1, 1, 1)
+    state = service.repository.snapshot()
+    row, = state.deliveries.values()
+    assert row.status == "suppressed" and not state.jobs and not state.provider_pending
+    assert row.suppression_reason == ("entitlement_not_active" if fault in {"permit", "customer"} else "report_not_readable")
+    item, = desk.outcome(version)["delivery"]["items"]
+    assert item["state"] == "stopped" and item["stopped"] == 1
+    send.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", [1, 2])
@@ -1681,7 +1713,7 @@ def test_retry_readability_rejects_changed_digest(desk, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("failure", [1, 2], ids=["prepare", "send"])
-@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "linked"])
+@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked"])
 def test_dispatch_dependency_retry(desk, monkeypatch, failure, method):
     _check_readability_fault(desk, monkeypatch, failure, timeout=True, method=method)
 
@@ -1696,13 +1728,15 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
     publications = service.publications
     linked = None
     if method == "linked":
+        from qa.test_ux_v5_decision import SERVICE_CODE
+
         # A previously signed, independently readable report supports the new signal.
         assert desk.answer(version, request) == "accepted"
         assert desk.count() == (1, 1, 1)
         linked = version["id"]
         _, version = desk.ready(another_decision(desk), "合成後續研究與風險說明。", audience_policy={
             "policy_id": str(uuid4()), "policy_version": "v5-audience-1",
-            "service_codes": version["audience_policy"]["service_codes"], "restriction_policy_version": "v5-restriction-1"})
+            "service_codes": [SERVICE_CODE], "restriction_policy_version": "v5-restriction-1"})
         request = desk.sign(version).json()
         register = publications.register
 
@@ -1718,7 +1752,13 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
     send = channel.send
     sends = []
     jobs_at_fault = []
-    port = access if method == "content_sha256" else service.entitlements if method == "current" else publications
+    if method == "grant":
+        port = desk.world.service("M07", "common_report_authority")
+        method = "current"
+    elif method == "current":
+        port = service.entitlements
+    else:
+        port = access if method == "content_sha256" else publications
     read = getattr(port, method)
     calls = 0
     retries = []
