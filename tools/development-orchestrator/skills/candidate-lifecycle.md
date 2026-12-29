@@ -139,12 +139,16 @@ board and activity log unchanged, when:
   pending request stays, and the assigned reviewer settles it first;
 - a hold, any human, credential, production, deployment or external data gate,
   `requires_human_approval`, a pending `gate_status`, a completion track in
-  `external_wait`, `waiting_for`, an open blocker, a dispatch pause or a pending approval
-  exists;
-- a worker of this task is not in a terminal status. Workers, pauses and approvals belong
-  to every task named by the record, its worker or that worker's request snapshot. One
-  that names no task counts as this task's, unless it is coordination work;
-- the runtime state or approval queue cannot be read;
+  `external_wait`, `waiting_for` or an open blocker exists;
+- a worker of this task is not in a terminal status, may still have a process, or has a
+  result that is not recorded. This includes workers that are only left in
+  `maintenance.pruned_worker_evidence`. A delivery without a process, such as an inbox
+  payload, ends only with its own final receipt on the task, whatever its status says;
+- the task has a dispatch pause or a pending approval. Workers, pauses and approvals
+  belong to every task named by the record, its worker or that worker's request snapshot.
+  One that names no task counts as this task's, unless it is coordination work;
+- the runtime state or approval queue cannot be read, or the runtime state lost a section
+  or a worker it had;
 - a worktree of this task has uncommitted or untracked files, or a task branch has
   commits that were never pushed. This includes the dispatcher's numbered directories,
   detached worktrees and the worktrees of earlier owners;

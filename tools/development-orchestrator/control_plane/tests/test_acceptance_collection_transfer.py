@@ -106,7 +106,7 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
 
     def set_runtime(self, **sections):
         self.runtime.write_text(json.dumps({
-            "workers": {}, "dispatch_pauses": [], "queue": {"events": {}},
+            "workers": {}, "dispatch_pauses": [], "queue": {"events": {}}, "pending_handoff_keys": [],
             "maintenance": {"pruned_worker_evidence": {}}, **sections}))
 
     @contextmanager
@@ -189,6 +189,54 @@ class AcceptanceCollectionBoard(DispatchEnvironmentIsolation, unittest.TestCase)
             for key in ("owner", "previous_owners", "last_update"):
                 task.pop(key, None)
         self.assertEqual(after, before)
+
+    def dispatch(self, owner, *, watched=False):
+        """Where the dispatcher puts this owner, from its own look at the board to the delivered run.
+
+        Only the inbox file stands in for the external worker. Each call starts an
+        idle dispatcher with its own state file; adopt_dispatcher() goes on with it.
+        """
+        place = self.root.parent
+        dispatched = place / f"dispatched-{len(list(place.glob('dispatched-*.json')))}.json"
+        dispatched.write_bytes(self.runtime.read_bytes())
+        config = {
+            **self.config, "providers": {}, "watcher": {"max_seen_events": 2000, "replay_on_start": False},
+            "paths": {**self.config["paths"], "state_file": str(dispatched), "event_queue": str(place / "events.jsonl"),
+                      "activity_log": str(place / "dispatch-log.jsonl"), "task_briefs_dir": str(place / "briefs")},
+            "agents": {name.lower(): {
+                "id": name.lower(), "display_name": name, "provider": "file", "adapter": "file_inbox",
+                "file_inbox_path": str(place / "inbox" / f"{name.lower()}.md")} for name in (OLD, NEW, REVIEWER)},
+            "schema": {"tasks_path": "tasks", "task_id_field": "id", "status_field": "status",
+                       "assignee_field": "owner", "reviewer_field": "reviewer", "handoffs_path": "handoffs"},
+            "events": {"enqueue_runtime_events": True, "watch_assignee_changes": True, "review_statuses": ["review"],
+                       "pending_handoff_statuses": ["pending"]},
+            "branch_strategy": {"worker_worktrees": {"enabled": True, "root": str(self.auto)}},
+        }
+        self.dispatcher = dispatched, config
+        (place / "events.jsonl").write_text("")
+        providers = {"providers": {}}
+        with mock.patch.dict(os.environ, {"ORCH_STATUS_ROOT": str(self.root), "ORCH_CANONICAL_ROOT": str(self.root)}):
+            if watched:
+                # The watcher last saw the board while the other owner still held the task.
+                board = self.path.read_bytes()
+                self.path.write_text(json.dumps({**self.state(), "tasks": [{
+                    **self.task(), "owner": next(name for name in (OLD, NEW) if name != owner)}]}))
+                watch_events.run_scan(config, runtime_repo.load_runtime_state(config), replay=False)
+                self.path.write_bytes(board)
+                watch_events.run_scan(config, runtime_repo.load_runtime_state(config), replay=False)
+            state = runtime_repo.load_runtime_state(config)
+            if not watched:
+                supervisor_runtime.dispatch_ready_tasks(config, state, providers)
+            supervisor_runtime.process_queue(config, state, providers)
+            runtime_repo.save_runtime_state(config, state)
+        runs = list(state["workers"].values())
+        self.assertEqual([(run["agent_id"], run["task_id"]) for run in runs], [(owner.lower(), TASK)])
+        given = runs[0]["request_snapshot"]["metadata"]
+        workspace = Path(given["workspace_root"])
+        return workspace, self.git("branch", "--show-current", cwd=workspace), given["workspace_source"]
+
+    def adopt_dispatcher(self):
+        self.runtime, self.config = self.dispatcher
 
 
 class TransferTests(AcceptanceCollectionBoard):
@@ -298,47 +346,6 @@ class TransferTests(AcceptanceCollectionBoard):
         self.assertEqual([entry["type"] for entry in entries], ["reassign"])
         self.assertEqual(entries[0]["owner_transfer_id"], self.task()["owner_transfer_id"])
         self.assertEqual(len(self.state()["handoffs"]), 1)
-
-    def dispatch(self, owner, *, watched=False):
-        """Where the dispatcher puts this owner, from its own look at the board to the delivered run.
-
-        Only the inbox file stands in for the external worker.
-        """
-        place = self.root.parent
-        config = {
-            **self.config, "providers": {}, "watcher": {"max_seen_events": 2000, "replay_on_start": False},
-            "paths": {**self.config["paths"], "event_queue": str(place / "events.jsonl"),
-                      "activity_log": str(place / "dispatch-log.jsonl"), "task_briefs_dir": str(place / "briefs")},
-            "agents": {name.lower(): {
-                "id": name.lower(), "display_name": name, "provider": "file", "adapter": "file_inbox",
-                "file_inbox_path": str(place / "inbox" / f"{name.lower()}.md")} for name in (OLD, NEW, REVIEWER)},
-            "schema": {"tasks_path": "tasks", "task_id_field": "id", "status_field": "status",
-                       "assignee_field": "owner", "reviewer_field": "reviewer", "handoffs_path": "handoffs"},
-            "events": {"enqueue_runtime_events": True, "watch_assignee_changes": True, "review_statuses": ["review"],
-                       "pending_handoff_statuses": ["pending"]},
-            "branch_strategy": {"worker_worktrees": {"enabled": True, "root": str(self.auto)}},
-        }
-        (place / "events.jsonl").write_text("")
-        idle, providers = self.runtime.read_bytes(), {"providers": {}}
-        with mock.patch.dict(os.environ, {"ORCH_STATUS_ROOT": str(self.root), "ORCH_CANONICAL_ROOT": str(self.root)}):
-            if watched:
-                # The watcher last saw the board while the other owner still held the task.
-                board = self.path.read_bytes()
-                self.path.write_text(json.dumps({**self.state(), "tasks": [{
-                    **self.task(), "owner": next(name for name in (OLD, NEW) if name != owner)}]}))
-                watch_events.run_scan(config, runtime_repo.load_runtime_state(config), replay=False)
-                self.path.write_bytes(board)
-                watch_events.run_scan(config, runtime_repo.load_runtime_state(config), replay=False)
-            state = runtime_repo.load_runtime_state(config)
-            if not watched:
-                supervisor_runtime.dispatch_ready_tasks(config, state, providers)
-            supervisor_runtime.process_queue(config, state, providers)
-        self.runtime.write_bytes(idle)
-        runs = list(state["workers"].values())
-        self.assertEqual([(run["agent_id"], run["task_id"]) for run in runs], [(owner.lower(), TASK)])
-        given = runs[0]["request_snapshot"]["metadata"]
-        workspace = Path(given["workspace_root"])
-        return workspace, self.git("branch", "--show-current", cwd=workspace), given["workspace_source"]
 
     def test_a_short_write_leaves_no_part_of_the_entry(self):
         self.assertTrue(self.command("note", [TASK, "Earlier entry"], OLD).ok)
@@ -919,6 +926,83 @@ class RefusalTests(AcceptanceCollectionBoard):
         self.approvals.write_text(json.dumps({"pending": [{"task_id": "OTHER"}, {"task_id": TASK, "decision": "allow"}]}))
         self.assertTrue(self.transfer().ok)
 
+    def test_a_terminal_status_does_not_end_a_delivery_or_its_process(self):
+        done = {"task_id": TASK, "status": "superseded"}
+        result = self.root.parent / "result.json"
+        result.write_text(json.dumps({"outcome": "blocked", "summary": "Edge host is offline"}))
+        refused = {
+            "no recorded end": ({"mode": "file_inbox"}, {"payload_path": "inbox/w.md"}, {"delivery_phase": "delivering"},
+                                {"delivery_phase": "outstanding"}, {"given_up": True}),
+            "may still run": ({"pid": os.getpid()}, {"stopped_pid": os.getpid()}, {"pid": "unknown"}),
+            "result is not recorded": ({"result_path": str(result)}, {"result_path": str(result) + ".gone"}),
+        }
+        for place in ("workers", "pruned"):
+            self.edit(owner=OLD, previous_owners=None)
+
+            def on_file(worker):
+                self.set_runtime(**({"workers": {"w": worker}} if place == "workers" else {
+                    "maintenance": {"pruned_worker_evidence": {"w": worker}}}))
+
+            for error, cases in refused.items():
+                for fields in cases:
+                    with self.subTest(place=place, fields=fields):
+                        on_file({**done, **fields})
+                        self.assert_refused(self.transfer, error)
+                        on_file({**done, **fields, "task_id": None})
+                        self.assert_refused(self.transfer, "Cannot verify")
+                        self.approvals.write_text(json.dumps({"pending": [{"worker_run_id": "w"}]}))
+                        on_file(done)
+                        self.assert_refused(self.transfer, "pending approval")
+                        self.approvals.write_text(json.dumps({"pending": []}))
+            for fields in ({}, {"pid": 2 ** 22 + 1}, {"mode": "file_inbox", "settled_by_run_id": "w"},
+                           {"mode": "file_inbox", "task_id": "OTHER"}):
+                with self.subTest(place=place, fields=fields):
+                    self.edit(owner=OLD, previous_owners=None)
+                    on_file({**done, **fields})
+                    transferred = self.transfer()
+                    self.assertTrue(transferred.ok, transferred.error)
+
+    def test_a_delivered_inbox_holds_the_task_until_its_own_receipt(self):
+        self.dispatch(OLD)
+        self.adopt_dispatcher()
+        with mock.patch.dict(os.environ, {"ORCH_STATUS_ROOT": str(self.root), "ORCH_CANONICAL_ROOT": str(self.root)}):
+            self.assert_refused(self.transfer, "active worker lease")
+            state = runtime_repo.load_runtime_state(self.config)
+            (run_id, worker), = state["workers"].items()
+            runtime_repo.mark_delivery_unsettled(worker)
+            worker["status"] = "superseded"
+            runtime_repo.save_runtime_state(self.config, state)
+            self.assert_refused(self.transfer, "no recorded end")
+            # Loading drops the finished worker and keeps its evidence.
+            runtime_repo.save_runtime_state(self.config, runtime_repo.load_runtime_state(self.config))
+            saved = json.loads(self.runtime.read_text())
+            self.assertEqual((list(saved["workers"]), list(saved["maintenance"]["pruned_worker_evidence"])), ([], [run_id]))
+            self.assert_refused(self.transfer, "no recorded end")
+
+            # Another run of the same owner says nothing about this delivery.
+            receipt = {"outcome": "progress", "command": "progress", "agent": OLD, "role": "owner", "final": True}
+            outcomes = self.task()["worker_outcomes"]
+            self.edit(worker_outcomes={**outcomes, "another-run": receipt})
+            self.assert_refused(self.transfer, "no recorded end")
+            self.edit(worker_outcomes={**outcomes, run_id: {**receipt, "final": False}})
+            self.assert_refused(self.transfer, "no recorded end")
+            self.edit(worker_outcomes={**outcomes, run_id: receipt})
+            result = self.transfer()
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(self.state()["handoffs"]), 1)
+
+    def test_a_state_file_that_lost_its_leases_is_not_idle(self):
+        self.dispatch(OLD)
+        self.adopt_dispatcher()
+        saved = json.loads(self.runtime.read_text())
+        idle = {"workers": {}, "dispatch_pauses": [], "queue": {"events": {}}, "pending_handoff_keys": [],
+                "maintenance": {"pruned_worker_evidence": {}}}
+        without_history = {**saved, "workers": {}, "maintenance": {}}
+        for content in (json.dumps(idle), json.dumps(without_history), json.dumps(saved) + json.dumps(idle), ""):
+            with self.subTest(content=content[:60]):
+                self.runtime.write_text(content)
+                self.assert_refused(self.transfer, "Cannot verify")
+
     def request_of(self, task_id, **metadata):
         """The dispatcher's own record of a request."""
         return supervisor_runtime.request_snapshot(supervisor_runtime.DeliveryRequest(
@@ -934,14 +1018,17 @@ class RefusalTests(AcceptanceCollectionBoard):
         mine = (self.request_of(TASK), self.request_of(None, dispatch_task_id=TASK), self.request_of(None, task={"id": TASK}))
         unknown = (None, "text", self.request_of(None), self.request_of(None, mode="execution"), self.request_of(1))
         for snapshot in (*mine, *unknown):
+            # The dispatcher itself cannot read a lease with such a request.
+            damaged = snapshot == "text" or isinstance(snapshot, dict) and snapshot["task_id"] == 1
+            approval_error, pause_error = ("is damaged",) * 2 if damaged else ("pending approval", "dispatch pause")
             with self.subTest(snapshot=snapshot):
                 worker = {"task_id": None, "request_snapshot": snapshot}
                 runtime({**worker, "status": "running"})
                 self.assert_refused(self.transfer, "worker")
                 runtime({**worker, "status": "completed"}, pending=[approval])
-                self.assert_refused(self.transfer, "pending approval")
+                self.assert_refused(self.transfer, approval_error)
                 runtime({**worker, "status": "completed"}, pauses=[{"task_id": None, "worker_run_id": "w"}])
-                self.assert_refused(self.transfer, "dispatch pause")
+                self.assert_refused(self.transfer, pause_error)
         runtime({"task_id": "OTHER", "status": "running", "request_snapshot": self.request_of(TASK)})
         self.assert_refused(self.transfer, "active worker lease")
         for pause in ({"task_id": None}, {"task_id": ""}, {"task_id": 1}, {"task_id": "OTHER", "worker_run_id": 1}):
@@ -961,7 +1048,10 @@ class RefusalTests(AcceptanceCollectionBoard):
     def test_unverifiable_runtime_is_not_an_idle_runtime(self):
         for path in (self.runtime, self.approvals):
             good = path.read_text()
-            for content in ("{", "[]", "{}", '{"workers": [], "pending": {}}', '{"workers": {"w": 1}, "pending": [1]}'):
+            for content in ("{", "[]", "{}", '{"workers": [], "pending": {}}',
+                            '{"workers": {}, "maintenance": [], "pending": [], "pending": []}',
+                            '{"workers": {}, "maintenance": {"pruned_worker_evidence": {"w": 1}}, "pending": 1}',
+                            '{"workers": {"w": 1}, "pending": [1]}'):
                 with self.subTest(path=path.name, content=content):
                     path.write_text(content)
                     self.assert_refused(self.transfer, "Cannot verify")

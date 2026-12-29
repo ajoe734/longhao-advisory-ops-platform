@@ -2456,7 +2456,7 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             merge_status=merge_reachability(str(task.get("merge_sha") or "")), root=ROOT,
             worktree_root=_worker_worktree_root(),
         )
-        guard_idle_runtime(task_id, *_runtime_guard_paths())
+        guard_idle_runtime(task, *_runtime_guard_paths(), STATUS_FILE)
         handoff_from, handoff_to = old_owner, owner
     elif continuing_failed_evidence:
         _, handoff_from, handoff_to = _validate_failed_evidence_continuation(

@@ -33,6 +33,16 @@ from control_plane.domain.dispatch_policy import (
 )
 from control_plane.domain.task_records import _task_branch, task_is_dispatch_eligible_for_agent
 from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_worker
+from control_plane.infra.runtime_repo import (
+    delivery_receipt,
+    end_is_unknown,
+    names_of_run,
+    read_state_document,
+    refuse_incomplete_state,
+    worker_delivery_unverified,
+    worker_pid_alive_or_unknown,
+)
+from control_plane.infra.task_board_repo import parse_single_object
 from control_plane.usecases.chair_review_policy import pending_approval_items
 
 
@@ -153,7 +163,7 @@ def collection_branch(task: Mapping[str, Any]) -> str:
     return str(task.get("execution_branch") or "").strip() or task["candidate_branch"].strip()
 
 
-def _named_tasks(record: Mapping[str, Any], workers: Mapping[str, Any]) -> set[str] | None:
+def _named_tasks(record: Mapping[str, Any], runs: Mapping[str, list[dict[str, Any]]]) -> set[str] | None:
     """Every task a worker, pause or approval belongs to.
 
     Coordination work has no task and gives an empty set. None means the record
@@ -163,7 +173,7 @@ def _named_tasks(record: Mapping[str, Any], workers: Mapping[str, Any]) -> set[s
     if run is not None and not isinstance(run, str):
         return None
     names, coordination = [], False
-    for source in (record, workers.get(run) or {}):
+    for source in (record, *runs.get(run, ())):
         snapshot = source.get("request_snapshot")
         metadata = snapshot.get("metadata") if isinstance(snapshot, Mapping) else None
         if (snapshot is not None and not isinstance(snapshot, Mapping)
@@ -180,34 +190,67 @@ def _named_tasks(record: Mapping[str, Any], workers: Mapping[str, Any]) -> set[s
     return tasks if tasks or coordination else None
 
 
-def guard_idle_runtime(task_id: str, state_file: Path | None, approval_file: Path | None) -> None:
+def _unfinished_run(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any], *, tracked: bool) -> str | None:
+    """Why this run may still act on the task or has something to report, or None once it is over.
+
+    A terminal status alone does not end a delivery that never had a process:
+    whoever reads its inbox may still start. Only its receipt on the task does.
+    """
+    if tracked and not is_terminal_worker(worker):
+        return "active worker lease" if is_active_worker(worker) else (
+            f"worker that is not known to have stopped, status {worker.get('status')!r}")
+    if worker_pid_alive_or_unknown(worker):
+        return f"worker {run_id} whose process may still run"
+    if end_is_unknown(worker) and delivery_receipt(run_id, worker, task) is None:
+        return f"worker {run_id} whose delivery has no recorded end"
+    if worker_delivery_unverified(run_id, worker):
+        return f"worker {run_id} whose result is not recorded"
+    return None
+
+
+def guard_idle_runtime(
+    task: Mapping[str, Any], state_file: Path | None, approval_file: Path | None, status_file: Path,
+) -> None:
     """Refuse unless the dispatcher's own records show that nobody works on this task."""
-    loaded = []
-    for path in (state_file, approval_file):
-        if path is None or not path.is_file():
-            raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is missing")
-        try:
-            loaded.append(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"Cannot verify active workers and approvals: {path.name}: {exc}") from exc
-    runtime, approvals = (value if isinstance(value, dict) else {} for value in loaded)
+    task_id = task["id"]
+    if any(path is None or not path.is_file() for path in (state_file, approval_file)):
+        raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is missing")
+    try:
+        runtime = read_state_document(state_file) or {}
+        # A lost section or an older copy would read as "nobody works on it".
+        refuse_incomplete_state(state_file, runtime, status_file)
+        approvals = parse_single_object(approval_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot verify active workers and approvals: {exc}") from exc
+    maintenance = runtime.get("maintenance", {})
+    # The dispatcher moves a worker there when it leaves the first list.
+    pruned = maintenance.get("pruned_worker_evidence", {}) if isinstance(maintenance, dict) else None
     workers, pauses, pending = runtime.get("workers"), runtime.get("dispatch_pauses", []), approvals.get("pending")
-    if (not isinstance(workers, dict) or not isinstance(pauses, list) or not isinstance(pending, list)
-            or any(not isinstance(row, dict) for row in (*workers.values(), *pauses, *pending))):
+    if (not isinstance(workers, dict) or not isinstance(pruned, dict)
+            or not isinstance(pauses, list) or not isinstance(pending, list)
+            or any(not isinstance(row, dict) for row in (*workers.values(), *pruned.values(), *pauses, *pending))):
         raise SystemExit("Cannot verify active workers and approvals: runtime state or approval queue is malformed")
-    # Only a finished attempt is known to have stopped.
-    running = [worker for worker in workers.values() if not is_terminal_worker(worker)]
-    for kind, rows in (("worker", running), ("dispatch pause", pauses),
-                       ("pending approval", pending_approval_items(approvals))):
+
+    def refuse(kind: str, named: set[str] | None) -> None:
+        if named is None:
+            raise SystemExit(f"Cannot verify that {task_id} is idle: a {kind} names no known task")
+        raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has a {kind}")
+
+    runs: dict[str, list[dict[str, Any]]] = {}
+    for records, tracked in ((workers, True), (pruned, False)):
+        for run_id, worker in records.items():
+            for name in {run_id, *names_of_run(worker)}:
+                runs.setdefault(name, []).append(worker)
+            named = _named_tasks(worker, {})
+            if named is None or task_id in named:
+                unfinished = _unfinished_run(run_id, worker, task, tracked=tracked)
+                if unfinished:
+                    refuse(unfinished, named)
+    for kind, rows in (("dispatch pause", pauses), ("pending approval", pending_approval_items(approvals))):
         for row in rows:
-            named = _named_tasks(row, workers)
-            if named is None:
-                raise SystemExit(f"Cannot verify that {task_id} is idle: a {kind} names no known task")
-            if task_id in named:
-                if kind == "worker":
-                    kind = "active worker lease" if is_active_worker(row) else (
-                        f"worker that is not known to have stopped, status {row.get('status')!r}")
-                raise SystemExit(f"Cannot transfer acceptance of {task_id}: it has a {kind}")
+            named = _named_tasks(row, runs)
+            if named is None or task_id in named:
+                refuse(kind, named)
 
 
 def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
