@@ -58,7 +58,8 @@ from qa.test_ux_v4_crm import actor_for, call, case_path, generate
 from tests.modules.audit.verify_population_schema import binaries
 from tests.modules.crm.envelope import make_envelope
 from workers.tasks.crm.consumer import M10EventConsumer
-from workers.tasks.crm.tasks import LocalEventBus, OutboxPublisher
+from workers.tasks.crm import tasks as worker_tasks
+from workers.tasks.crm.tasks import LocalEventBus, OutboxPublisher, WorklistSweepWorker
 
 assert Path(plugin.__file__).is_relative_to(ROOT) and Path(codec.__file__).is_relative_to(ROOT)
 DB = ROOT / "database"
@@ -715,10 +716,11 @@ def test_foreign_keys_payloads_and_annual_obligation_cannot_cross_tenants(pg):
             repo.atomic(lambda state: state.contracts.update({key: value}))
     with pytest.raises(d.DependencyUnavailableError):
         repo.atomic(lambda state: state.consents.update({(SEEDED, uid()): {"tenant_id": OTHER}}))
-    with pytest.raises(d.DependencyUnavailableError):
+    with pytest.raises(d.DependencyUnavailableError) as denied:
         pg.repo.for_tenant(OTHER).atomic(lambda state: state.work_items.update({
             (OTHER, item.id): replace(item, tenant_id=OTHER)
             for item in repo.snapshot().work_items.values()}))
+    assert denied.value.code == "persistence_unavailable"  # must actually reach the database
     assert not repo.snapshot().contracts and not repo.snapshot().consents
     repo.atomic(populated)
     pg.admin("""UPDATE crm.source_signal_receipt SET signal_snapshot=jsonb_set(
@@ -835,3 +837,180 @@ def test_gap_retries_same_inbox_receipt_after_predecessor(pg):
         assert [consume(event).status for event in (first, late, late)] == ["applied", "applied", "duplicate"]
     assert pg.admin(query, (late["event_id"],)) == [(receipt, "applied", 7)]
     assert len(pg.repo.for_tenant(TENANT).snapshot().audit_events) == 2
+
+
+def test_two_applications_resweep_and_reject_stale_versions(pg):
+    repo = pg.repo.for_tenant(TENANT)
+    service = CrmService(repo, FakeEvidencePort(), clock=lambda: NOW)
+    customer = synthetic_id("customers/S07-0")
+
+    def applications(state):
+        for app in (uid(), uid()):
+            service.record_application_created(state, TENANT, app, customer, uid(), "new")
+            service.record_application_customer_signed(state, TENANT, app)
+
+    repo.atomic(applications)
+    sweep = WorklistSweepWorker(service)
+    assert sweep.run_once([TENANT])[TENANT].created == 1
+    (key, first), = repo.snapshot().work_items.items()
+    assert first.version == 2 and first.worklist == "pending_review"
+    assert sweep.run_once([TENANT])[TENANT].updated == 2
+    pg.cluster.stop()
+    pg.cluster.start()
+    fresh = PostgresRepository(pg.dsn()).for_tenant(TENANT)
+    assert fresh.snapshot().work_items == {key: replace(first, version=4)}
+    for version in (3, 4, 6):
+        with pytest.raises(d.StaleVersionError):
+            fresh.atomic(lambda state: state.work_items.update({key: replace(first, version=version, note="stale")}))
+    assert pg.admin("SELECT version,note FROM crm.work_item WHERE tenant_id=%s", (TENANT,)) == [(4, None)]
+
+
+def test_multiple_signals_keep_every_opportunity_version_and_event(pg):
+    with host(pg) as s:
+        source = s.world.service("M10", "service").source_inputs
+        initial = source.signal_records[synthetic_id("signals/S07-0")]
+        assigned = next(row for row in generate(s, "S07").body["decisions"] if row["signal_id"] == initial.id)
+        oid = assigned["opportunity_id"]
+        for count in (1, 2):
+            ids = [uid() for _ in range(count)]
+            for identifier in ids:
+                source.signal_records[identifier] = replace(initial, id=identifier)
+            result = generate(s, "S07", key=f"multi-signal-{count}")
+            assert {r["signal_id"]: r["linked_opportunity_id"] for r in result.body["decisions"]} == dict.fromkeys(ids, oid)
+            assert generate(s, "S07", key=f"multi-signal-{count}").body == result.body
+        call(s, actor_for(s, assigned), "POST", case_path(assigned),
+             {"action": "close_failed", "outcome": "declined"}, '"2"', expect=(412,))
+    state = PostgresRepository(pg.dsn()).for_tenant(TENANT).snapshot()
+    assert state.opportunities[TENANT, oid].version == 4
+    assert sorted((e.sequence_no, e.aggregate_version) for e in state.outbox.values()
+                  if e.aggregate_id == oid) == [(1, 1), (2, 2), (3, 3), (4, 4)]
+    assert len(state.source_signal_receipts) == 6
+
+
+def test_audit_offset_and_utc_match_after_reopen(pg):
+    context = d.ActorContext(SEEDED, ACTOR, frozenset({"sales"}))
+    expected = []
+    for clock in (NOW.astimezone(timezone(timedelta(hours=8))), NOW):
+        repo = PostgresRepository(pg.dsn()).for_tenant(SEEDED)
+        service = CrmService(repo, FakeEvidencePort(), clock=lambda: clock)
+        oid = next(iter(repo.snapshot().opportunities.values())).id
+
+        def record(state):
+            service._audit(state, context, "get_opportunity", "opportunity", oid, 1, uid(), "succeeded")
+            return state.audit_events[-1]
+
+        event = repo.atomic(record)
+        expected.append(replace(event, recorded_at=NOW))
+        restored = PostgresRepository(pg.dsn()).for_tenant(SEEDED).snapshot().audit_events
+        assert restored == expected
+        assert codec.encode(event) == codec.encode(expected[-1])
+        assert pg.admin("SELECT occurred_at,event_hash FROM core.audit_event WHERE id=%s", (event.id,)) == [
+            (NOW, d.canonical_hash(codec.encode(expected[-1])))]
+    assert len(restored) == 2
+
+
+@pytest.mark.parametrize("selection", ["only_b", "late_a", "implicit"])
+def test_policy_selected_activity_survives_refund_and_replay(pg, selection):
+    repo = pg.repo.for_tenant(SEEDED)
+    evidence = FakeEvidencePort()
+    evidence.register(SEEDED, ASSET)
+    seller = d.ActorContext(SEEDED, ACTOR, frozenset({"sales"}))
+    checker = d.ActorContext(SEEDED, CHECKER, frozenset({"sales_supervisor"}))
+    app, payment, oid = uid(), uid(), uid()
+    a_id, b_id = sorted([uid(), uid()])
+    start = NOW - timedelta(days=5)
+    closed = NOW - timedelta(days=2)
+
+    def prepare(state):
+        state.opportunities[SEEDED, oid] = d.Opportunity(
+            oid, SEEDED, 1, start, start, CUSTOMER, "renewal", "RESEARCH_ACCESS", NOW, owner_actor_id=ACTOR)
+        for identifier in (a_id, b_id):
+            late = identifier == a_id and selection != "only_b"
+            at = closed + timedelta(hours=1) if late else closed - timedelta(hours=1)
+            state.activities[SEEDED, identifier] = d.SalesActivity(
+                identifier, SEEDED, 1, at, at, CUSTOMER, oid, ACTOR, "meeting", at, ASSET, True,
+                "contacted", True, customer_response_evidence_id=ASSET, owner_since=start)
+
+    def transaction_at(tenant, row, code, now):
+        assert (tenant, row.application_id, row.contract_service_id, row.finance_transaction_ref,
+                code, now) == (SEEDED, app, SERVICE, payment, "RESEARCH_ACCESS", NOW)
+        return closed
+
+    repo.atomic(prepare)
+    inputs = SimpleNamespace(departed=lambda *_: False, transaction_at=transaction_at)
+    service = CrmService(repo, evidence, clock=lambda: NOW, source_inputs=inputs)
+    claim = service.claim_conversion(seller, oid, {
+        "application_id": app, "contract_id": SERVICE, "finance_transaction_ref": payment,
+        "sales_activity_ids": [a_id, b_id], "conversion_type": "renewal",
+        "claimed_salesperson_id": ACTOR, "reason_code": "assisted",
+    }, expected_version=1, idempotency_key="claim-a-b")
+    cid = claim.data["id"]
+    body = dict(decision="approve", approved_salesperson_id=ACTOR, reason_code="verified",
+                causality_evidence_asset_id=ASSET)
+    if selection != "implicit":
+        body["qualifying_activity_ids"] = [b_id] if selection == "only_b" else [a_id, b_id]
+    decision = service.decide_conversion(checker, cid, body, expected_version=1, idempotency_key="approve-b")
+    assert decision.data["evidence_activity_ids"] == [a_id, b_id]
+    query = "SELECT qualifying_activity_id::text,decision_status,version FROM crm.conversion WHERE id=%s"
+    assert pg.admin(query, (cid,)) == [(b_id, "approved", 2)]
+    reopened = PostgresRepository(pg.dsn()).for_tenant(SEEDED)
+    service = CrmService(reopened, evidence, clock=lambda: NOW, source_inputs=inputs)
+    assert service.decide_conversion(checker, cid, body, expected_version=1, idempotency_key="approve-b").idempotency_replayed
+    refund = uid()
+    event = upstream(pg, make_envelope(
+        event_type="finance.refund_confirmed", tenant_id=SEEDED, producer="M14", aggregate_type="refund",
+        aggregate_id=refund, payload=dict(refund_id=refund, contract_id=SERVICE, original_payment_id=payment,
+                                         allocation_snapshot_id=uid(), confirmed_at=iso(NOW))))
+    consumer = M10EventConsumer(reopened, service)
+    assert consumer.consume(event).result_code == "conversions_reversed:1"
+    assert consumer.consume(event).status == "duplicate"
+    assert pg.admin(query, (cid,)) == [(b_id, "reversed", 3)]
+    assert OutboxPublisher(reopened, LocalEventBus()).run_once("resend").processed == 3
+    assert pg.admin(query, (cid,)) == [(b_id, "reversed", 3)]
+
+
+@pytest.mark.parametrize("values", [(1, True, 1.0, 1), (1, 1.0, True, 1)])
+def test_nested_json_type_changes_survive_reopen(pg, values):
+    key = TENANT, uid()
+    for value in values:
+        repo = PostgresRepository(pg.dsn()).for_tenant(TENANT)
+        repo.atomic(lambda state: state.consents.update({key: {"nested": [{"v": value}]}}))
+        actual = PostgresRepository(pg.dsn()).for_tenant(TENANT).snapshot().consents[key]["nested"][0]["v"]
+        assert type(actual) is type(value) and actual == value
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_interrupted_outbox_lease_reconciles_before_resend(pg, monkeypatch, accepted):
+    class Bus(LocalEventBus):
+        attempts = 0
+
+        def publish(self, envelope):
+            self.attempts += 1
+            return super().publish(envelope)
+
+    repo = pg.repo.for_tenant(SEEDED)
+    event = make_envelope(tenant_id=SEEDED, producer="M01", event_type="customer.consent_changed",
+                          aggregate_type="customer", aggregate_id=CUSTOMER,
+                          payload=dict(customer_id=CUSTOMER, consent_id=uid(), purpose="marketing", granted=False))
+    M10EventConsumer(repo, CrmService(repo, FakeEvidencePort())).consume(upstream(pg, event))
+    bus = Bus()
+    clock = datetime.now(timezone.utc) + timedelta(seconds=1)
+    monkeypatch.setattr(worker_tasks, "utc_now", lambda: clock)
+    first = OutboxPublisher(repo, bus)
+    first._lease("interrupted", 1)
+    (key, leased), = repo.snapshot().outbox.items()
+    assert leased.status == "leased" and leased.lease_until > clock
+    if accepted:
+        assert bus.publish(leased.envelope()) == "accepted"
+    pg.cluster.stop()
+    pg.cluster.start()
+    fresh = PostgresRepository(pg.dsn()).for_tenant(SEEDED)
+    restarted = OutboxPublisher(fresh, bus)
+    assert restarted.run_once("early").processed == 0
+    assert fresh.snapshot().outbox[key] == leased
+    clock = leased.lease_until
+    assert restarted.run_once("recovered").processed == 1
+    assert restarted.run_once("retry").processed == 0
+    assert bus.attempts == 1 and bus.envelopes == {leased.event_id: leased.envelope()}
+    published = fresh.snapshot().outbox[key]
+    assert published.status == "published" and published.lease_owner is published.lease_until is None
