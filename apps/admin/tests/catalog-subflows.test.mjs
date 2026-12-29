@@ -23,6 +23,20 @@ async function confirmed(ui, label) {
 
 const body = call => JSON.parse(call.body);
 
+/** Read the model and snapshot shown in S02.1, independent of the internal published version. */
+async function showView(ui, view) {
+  const select = ui.document.querySelector('[aria-label="型錄篩選"] select');
+  select.value = view;
+  select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+  await new Promise(resolve => ui.window.requestAnimationFrame(resolve));
+  assert.equal(select.value, view);
+  return ui.rows().map(row => {
+    const model = row.cells[0].querySelector("small").textContent.split(" · ").at(-1);
+    const snapshot = row.cells[4].textContent.split("／")[0];
+    return [model, Number(snapshot.slice(1))];
+  }).sort();
+}
+
 test("UC-02-A-N01 a new model goes from source check to approval, and is visible only after the sync receipt", async t => {
   const ui = await mount(t, { prepare: 'source("model-a")' });
   await ui.open("model-a");
@@ -243,7 +257,11 @@ test("UC-02-B-E02 an undecided plan keeps the change out, and new recommendation
 });
 
 test("UC-02-C-N01 a pause limits new sales and existing services separately, for one model only", async t => {
-  const ui = await mount(t, { prepare: affected + 'h.sync.result = "accepted"' });
+  const ui = await mount(t, { prepare: affected + `
+for record in h.list_staff().json()["items"]:
+    h.accept(record)` });
+  assert.deepEqual(await showView(ui, "open"), [["model-a", 1], ["model-b", 1]]);
+  await showView(ui, "all");
   await ui.open("model-a");
   await ui.click("評估暫停影響", ui.details);
   await until(() => /待交付建議 1 件/.test(text(ui.review())));
@@ -263,18 +281,64 @@ test("UC-02-C-N01 a pause limits new sales and existing services separately, for
   assert.match(text(ui.details()), /新訂閱：停止；既有服務：依核定範圍續行；後續責任人 合成產品主管/);
 
   // The list views separate a stopped model that still serves customers from an open one.
-  const show = async view => {
-    const select = ui.document.querySelector('[aria-label="型錄篩選"] select');
-    select.value = view;
-    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
-    await until(() => select.value === view);
-    return ui.rows().map(row => row.querySelector("small").textContent.split(" · ").at(-1));
-  };
-  assert.deepEqual(await show("existing"), ["model-a"]);
-  assert.deepEqual(await show("open"), ["model-b"]);
-  assert.deepEqual(await show("pending"), []);
+  assert.deepEqual(await showView(ui, "existing"), [["model-a", 1]]);
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-b", 1, "description-v1"]]);
+  assert.deepEqual(await showView(ui, "open"), [["model-b", 1]]);
+  assert.deepEqual(await showView(ui, "pending"), []);
   await ui.click("清除篩選");
   assert.equal(ui.rows().length, 2);
+});
+
+test("S02.1 views follow the member catalogue and the current pause without losing history", async t => {
+  const ui = await mount(t, { prepare: `
+for model in ("model-a", "model-b"):
+    record = h.accept(approved(model))
+    pause = h.review(record["id"], record["version"], cases.SUPERVISOR, "pause",
+                     extra={"pause_scope": {"new_subscriptions": "pause", "existing_services": "keep_active"}})
+    assert pause.status_code == 200, pause.text
+h.accept(approved("model-a", 2, display_name="復售"))
+rejected = approved("model-c")
+h.sync.result = "rejected"
+assert h.check_sync(rejected).json()["sync_check"]["result"] == "rejected"
+h.accept(approved("model-d"))
+approved("model-d", 2, display_name="更名")
+approved("model-e")
+h.sync.result = None` });
+  await ui.open("model-e");
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => text(ui.state("sync-unknown")).includes("結果未知，對外目錄尚無回執"));
+
+  const members = await ui.server.run("result = sorted(public())");
+  assert.deepEqual(members, [["model-a", 2, "description-v2"], ["model-d", 1, "description-v1"]]);
+  assert.deepEqual({
+    open: await showView(ui, "open"),
+    paused: await showView(ui, "paused"),
+    existing: await showView(ui, "existing"),
+  }, {
+    open: members.map(([model, version]) => [model, version]),
+    paused: [["model-b", 1]],
+    existing: [["model-b", 1]],
+  });
+  assert.deepEqual(await showView(ui, "all"), [
+    ["model-a", 1], ["model-a", 2], ["model-b", 1], ["model-c", 1], ["model-d", 1], ["model-d", 2], ["model-e", 1],
+  ]);
+  assert.match(text(ui.row("model-a", 1)), /已暫停/);
+
+  // Both A revisions now have a pause, but only the second decision is in force.
+  await decide(ui, "model-a", "評估暫停影響", { new_subscriptions: "pause", existing_services: "manual_review" }, 2);
+  assert.deepEqual(await showView(ui, "paused"), [["model-a", 2], ["model-b", 1]]);
+  assert.deepEqual(await showView(ui, "existing"), [["model-b", 1]]);
+  assert.deepEqual(await showView(ui, "open"), [["model-d", 1]]);
+});
+
+test("S02.1 views retain a pause before the first approval without implying existing services", async t => {
+  const ui = await mount(t, { prepare: `
+record = source()
+paused = h.review(record["id"], record["version"], cases.SUPERVISOR, "pause")
+assert paused.status_code == 200 and "service_restriction" not in paused.json(), paused.text` });
+  assert.deepEqual(await showView(ui, "paused"), [["model-a", 1]]);
+  assert.deepEqual(await showView(ui, "existing"), []);
+  assert.deepEqual(await showView(ui, "open"), []);
 });
 
 test("UC-02-C-E01 a recovered source stays restricted until research confirms and compliance sets the scope", async t => {
@@ -686,25 +750,30 @@ assert h.confirm_resume_risk(paused).status_code == 200` });
     assert.match(prompt, /生效且確認同步後/);
     assert.match(receipt, /恢復已排程/);
     assert.doesNotMatch(receipt, /恢復完成/);
-    const select = ui.document.querySelector('[aria-label="型錄篩選"] select');
-    select.value = "paused";
-    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
-    await until(() => ui.rows().length === 1 && row());
+    assert.deepEqual(await showView(ui, "paused"), [["model-a", 2]]);
+    assert.deepEqual(await showView(ui, "existing"), []);
     assert.match(prompt, /原核准生效時間.*後續責任人 合成主管/);
-    select.value = "open";
-    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
-    await until(() => ui.rows().length === 0);
+    assert.deepEqual(await showView(ui, "open"), []);
     await ui.click("清除篩選");
     await ui.server.run('RealClock.now = datetime.fromisoformat(payloads("portfolio.catalog_resumed")[0]["effective_at"])');
     await ui.reload();
     await ui.open("model-a", 2);
     if (!early) {
       assert.ok(ui.state("sync-unknown"));
+      await ui.server.run("h.sync.result = None");
+      await ui.click("查原目錄同步", ui.details);
+      await until(() => text(ui.state("sync-unknown")).includes("結果未知，對外目錄尚無回執"));
       assert.deepEqual(await ui.server.run("result = public()"), []);
+      assert.deepEqual(await showView(ui, "open"), []);
+      await showView(ui, "all");
+      await ui.server.run('h.sync.result = "accepted"');
       await ui.click("查原目錄同步", ui.details);
       await until(() => text(ui.details()).includes("對外目錄已接收；會員可見"));
     }
     assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 2, "description-v2"]]);
+    assert.deepEqual(await showView(ui, "paused"), []);
+    assert.deepEqual(await showView(ui, "open"), [["model-a", 2]]);
+    assert.equal(ui.server.posts("/resumes").length, 1);
     assert.match(text(ui.details()), existing === "keep_paused"
       ? /新訂閱：開放；既有服務：停止特定新建議；後續責任人 合成主管/ : /新訂閱：開放；既有服務：依核定範圍續行/);
   });
