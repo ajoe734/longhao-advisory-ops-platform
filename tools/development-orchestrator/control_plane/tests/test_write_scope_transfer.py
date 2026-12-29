@@ -14198,22 +14198,26 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
     def test_r27_finding1_an_old_relay_is_only_resumed_beside_what_it_cannot_land(self) -> None:
         a, b, c = "UX5-ATTRIBUTION", "UX5-BONUS", "UX5-THIRD"
         for execution in ("cloud_relay", "local"):
-            for scopes in ([], COMMISSIONS_SCOPES, ["elsewhere/"]):
+            for scopes in ([], COMMISSIONS_SCOPES, ["elsewhere/"], "top only"):
                 with self.subTest(execution=execution, scopes=scopes):
                     case = self._r21_case()
                     cfg = case._r24_open_board(True)
                     cfg["providers"] = {"claude": {"runtime": {"cli": "claude"}}}
-                    case._r4_third_card(c, "in_progress", scopes, task_class="report", mutates_canonical=False)
+                    case._r4_third_card(c, "in_progress", ["elsewhere/"] if scopes == "top only" else scopes, task_class="report", mutates_canonical=False)
                     request = case._r4_request(
                         c, "claude", dispatch_role="owner", dispatch_agent="Claude", dispatch_task_id=c,
                     )
                     request.reason, request.provider = "owned_in_progress_dispatch", "claude"
                     request.metadata.update(task_branch="claude/ux5-third", workspace_root=str(case.root))
+                    snapshot = runtime.request_snapshot(request)
+                    if scopes == "top only":
+                        snapshot["task"] = case.read_task(c)
+                        snapshot["metadata"]["task"] = dict(snapshot["task"], write_scopes=[])
                     case.write_runtime_state({"workers": {"run-a": {
                         "run_id": "run-a", "task_id": c, "provider": "claude", "agent_id": "claude", "session_id": "session-1",
                         "status": "suspended_approval", "pid": None, "mode": "claude_cli", "deferred_action": "approval-1",
                         "last_event_at": "2026-12-28T01:00:00Z", "metadata": {"execution": execution},
-                        "request_snapshot": runtime.request_snapshot(request),
+                        "request_snapshot": snapshot,
                     }}, "pending_handoff_keys": [], "queue": {"events": {}}})
                     case.write_approval_queue({"version": 1, "pending": [], "history": [{
                         "approval_id": "approval-1", "worker_run_id": "run-a", "task_id": c, "decision": "allow",
@@ -14430,6 +14434,143 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 case._r5_tick(cfg)
                 self.assertFalse(case.transfer(transfer_id="r27-blank").ok)
 
+
+    def test_r28_relay_uses_metadata_even_with_a_second_card(self):
+        c = "UX5-THIRD"
+        for place in ("lease", "pruned", "outstanding"):
+            for scopes in ([], ["elsewhere/"], ["different/"]):
+                with self.subTest(place=place, scopes=scopes):
+                    case = self._r21_case()
+                    cfg = case._r24_open_board(False, (c, ["elsewhere/"]))
+                    card = case.read_task(c)
+                    request = {
+                        "task_id": c, "reason": "owned_in_progress_dispatch", "agent_id": "claude", "provider": "claude",
+                        "delivery_mode": "claude_cli", "message": "Start", "context_files": [], "target_files": [],
+                        "task": card, "metadata": {
+                            "dispatch_task_id": c, "dispatch_role": "owner", "dispatch_agent": "Claude",
+                            "task_branch": "claude/ux5-third", "mode": "execution",
+                            "task": dict(card, task_class="report", mutates_canonical=False, write_scopes=scopes),
+                        },
+                    }
+                    worker = case._r19_run("run-a", c, pid=os.getpid(), agent_id="claude", mode="claude_cli",
+                                           metadata={"execution": "cloud_relay"}, request_snapshot=request)
+                    self.assertEqual(case._r25_relayed(cfg, worker), (True, scopes))
+                    self.assertEqual(case._r26_lands(scopes), not scopes)
+                    case._r19_legacy(worker)
+                    if place != "lease":
+                        changes = dict(pid=None, delivery_phase="outstanding") if place == "outstanding" else {}
+                        case._r27_prune(cfg, "run-a", **changes)
+                    moved = case.transfer(transfer_id="tx1").ok
+                    case._r27_scopes_moved()
+                    free = scopes == ["elsewhere/"]
+                    self.assertEqual((moved, case._r20_start(cfg)[0]), (free, free))
+
+    def _r28_worker(self):
+        cfg = self._r13_inbox_board()
+        cfg["providers"] = {"claude": {"runtime": {"cli": "claude"}}}
+        proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(proc.wait, timeout=10)
+        self.addCleanup(proc.stdin.close)
+        log = self.root / "worker.log"
+        reservation = self._r24_without_pid(cfg, pid=proc.pid, session_id="session-1", log_path=str(log))
+        event = self._r12_enqueue(cfg, "UX5-ATTRIBUTION", "claude2", self.read_task("UX5-ATTRIBUTION"), "owned_ready_dispatch")
+        self._r9_lease(cfg, "run-a", queue_event_id=event)
+        return cfg, proc, log, reservation
+
+    def test_r28_approval_at_exit_or_without_event(self):
+        import approval_queue
+
+        for when in ("pid_is_alive", "update_from_log", "before"):
+            for alias in (False, True):
+                with self.subTest(when=when, alias=alias):
+                    case = self._r21_case()
+                    cfg, proc, log, reservation = case._r28_worker()
+
+                    def ask():
+                        case._r21_ask(cfg, "UX5-ATTRIBUTION", reservation if alias else "run-a", "apr-1")
+                        if when != "update_from_log":
+                            log.write_text(json.dumps({"type": "result", "session_id": "session-1",
+                                                       "stop_reason": "tool_deferred", "deferred_tool_use": {"id": "tool-1"}}) + "\n")
+                        proc.stdin.close()
+                        proc.wait(timeout=10)
+
+                    if when == "before":
+                        ask()
+                    if when != "pid_is_alive":
+                        case.event_queue_file.write_text("")
+                    with case._r5_resume() as spawned:
+                        with case._r20_before(when, ask) if when != "before" else nullcontext():
+                            case._r5_tick(cfg)
+                        self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+                        case._r5_tick(cfg)
+                        self.assertEqual(case._r4_disk_workers()["run-a"]["status"], "suspended_approval")
+                        self.assertFalse(case.transfer(transfer_id="tx1").ok)
+                        approval_queue.resolve_approval(cfg, "apr-1", decision="allow")
+                        for _ in range(2):
+                            case._r5_tick(cfg)
+                        self.assertEqual(len(spawned), 1)
+
+    def test_r28_missing_event_cannot_release_a_pending_lease(self):
+        import approval_queue
+
+        for operation in ("start", "save"):
+            for alias in (False, True):
+                with self.subTest(operation=operation, alias=alias):
+                    case = self._r21_case()
+                    cfg = case._r13_inbox_board()
+                    cfg["providers"] = {"claude": {"runtime": {"cli": "claude"}}}
+                    reservation = case._r24_without_pid(cfg, pid=2**22+1, session_id="session-1")
+                    case._r9_lease(cfg, "run-a", queue_event_id="evt-gone")
+                    case._r21_ask(cfg, "UX5-ATTRIBUTION", reservation if alias else "run-a", "apr-1")
+                    state = runtime_repo.default_state()
+                    if operation == "start":
+                        self.assertFalse(case._r4_start(cfg, state, case._r4_request("UX5-ATTRIBUTION", "claude2"))[0])
+                    else:
+                        runtime_repo.save_runtime_state(cfg, state)
+                    self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+                    self.assertIn("run-a", case._r4_disk_workers())
+
+    def test_r28_live_process_keeps_approval(self):
+        import approval_queue
+
+        for pruned, stopped, alias in itertools.product((False, True), repeat=3):
+            with self.subTest(pruned=pruned, stopped=stopped, alias=alias):
+                case = self._r21_case()
+                cfg, proc, _, reservation = case._r28_worker()
+                case._r21_ask(cfg, "UX5-ATTRIBUTION", reservation if alias else "run-a", "apr-1")
+                runtime.mark_supervisor_stopped(cfg, reason="test", terminate_workers=False)
+                state = runtime_repo.load_runtime_state(cfg)
+                worker = state["workers"]["run-a"]
+                if not stopped:
+                    worker["pid"] = worker.pop("stopped_pid")
+                if pruned:
+                    runtime_repo.record_pruned_worker_evidence(state, "run-a", state["workers"].pop("run-a"))
+                case.write_runtime_state(state)
+                self.assertIsNone(proc.poll())
+                self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+                self.assertFalse(case.transfer(transfer_id="tx1").ok)
+
+    def test_r28_uncertain_log_is_not_a_consumed_delivery(self):
+        outcome = dict(outcome="progress", summary="Saved work", task_status_written="progress", blocker=None, verification=["ok"])
+        for damage, pruned in itertools.product(("missing", "short", "tail", "consumed"), (False, True)):
+            with self.subTest(damage=damage, pruned=pruned):
+                case = self._r21_case()
+                log = case.root / "agy.jsonl"
+                result = dict(outcome)
+                if damage == "missing":
+                    del result["verification"]
+                line = json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": result}})
+                log.write_text(line[:-4] if damage == "short" else line + "\n" + ('{"event":"log"}\n' * 70000 if damage == "tail" else ""))
+                worker = dict(run_id="agy", task_id="UX5-ATTRIBUTION", mode="antigravity", status="completed", log_path=str(log))
+                if damage == "consumed":
+                    worker["consumed_result_id"] = outcome_id("agy", outcome)
+                state = {"workers": {}}
+                if pruned:
+                    runtime_repo.record_pruned_worker_evidence(state, "agy", worker)
+                else:
+                    state["workers"]["agy"] = worker
+                case.write_runtime_state(state)
+                self.assertEqual(case.transfer(transfer_id="tx1").ok, damage == "consumed")
 
 if __name__ == "__main__":
     unittest.main()
