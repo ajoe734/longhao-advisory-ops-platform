@@ -1512,3 +1512,9 @@ git diff --check origin/dev...HEAD
 | 75320c604ff9a8cb686c0b58674c4ebcae6bcbdd | `run_research_tests qa/test_ux_v5_research.py -k test_review_recovery_lookup_after_s07_success` exit 1，1 敗、213 未選 | 反向先在 S07.2 查得 established，重載後恢復頁查得 HTTP 200、last_lookup.state=failed，預期 unknown。後續重載與禁止單筆及批次重簽斷言尚未執行。 |
 
 兩次各有一則 Starlette 棄用警告。恢復頁的 `RecoveryService._plans` 對同版 failed 可列 replay_event，不能把矛盾結果當成確定失敗。斷點在 `apps/api/src/modules/recovery/sources.py` 的 `RecoverySources.lookup` 443–467。該檔待 Supervisor 依 §0.7 核對衝突後擴原卡範圍。保留原簽署者、職務、版本、交易指紋與合成供應商檢查，使用 M07 `SigningDesk.query_original` 的 result 決定觀察值，provider_state 僅用於辨別 unavailable。沿用原鍵與 correlation_id。保留 `recovery/service.py` 查後權限與歸屬核對，避免 M07 反查恢復庫。須覆驗逾時、同鍵重播、權限撤回、相符成功及上述兩入口順序。兩項 acceptance 狀態同上。
+
+#### 兩入口合併重現與接入核對
+
+在 PR #681 的 `ba3017cbc076c9ba08ed936912658e4a4816befd`（共同基底同上），執行 `run_research_tests qa/test_ux_v5_research.py -k test_review_recovery_lookup`，exit 1。3 敗、1 過、210 未選、Starlette 棄用警告 1。第 2931、2948 行兩種入口次序都把成功後的矛盾結果從預期待查判為 failed。第 2950 行先查失敗再收到成功回呼，預期 quarantined 卻 accepted。兩次成功相符通過。
+
+接入時沿用 `RecoveryService._handle_command` 產生的 `ux4-recovery:` 加 64 位摘要（共 77 字元，符合 M07 的 8–128 字元限制）。`SigningDesk.query_original` 會在成功或矛盾時遞增請求版本，明確失敗時會呼叫 `_reopen_for_retry`。查前仍須核對原版本，查後沿用恢復服務重讀職務、報告版本 ID、簽署者與交易指紋的判斷，保留更新後的 revision。不可把簽署加入要求查前後物件完全相同的 LOOKUP_ONLY。須保留 `qa/test_ux_v4_recovery.py::test_signature_transfer_takes_effect_during_lookup` 中途轉職回 403 且不寫恢復紀錄的檢查。本輪僅核對原始碼與重現，未改契約、migration 或產品行為。兩項驗收仍待驗。
