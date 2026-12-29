@@ -2,7 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
-本輪見 [#686 同步 #684 後的複驗](#pr686-recheck)。保留 [#654 合併後退修與 S02.1 驗證](#post654)、[§0.7 三項回歸與跨模組停售檢查](#sales-integrated)、[#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
+本輪見 [#737 新分支複驗](#pr737-recheck)。保留 [#686 歷史紀錄](#pr686-recheck)、[#654 合併後退修與 S02.1 驗證](#post654)、[§0.7 三項回歸與跨模組停售檢查](#sales-integrated)、[#641 退修](#post641)、[#634 合併後退修](#post634)、[#634 前輪](#pr634-recheck)、[#620 合併後退修](#post620) 與 [#620 組裝複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -1443,3 +1443,24 @@ python3 -m pytest -q -p no:cacheprovider --tb=short "$probe" \
 | --- | --- |
 | `operational_acceptance_sha` | 待證。PR 快檢通過後交新候選獨審，核准後由 GitHub bus 跑同版完整 CI。待實際合併進 dev 後，以該次合併 SHA 重跑目錄、跨模組停售與恢復，不填本地同步提交 |
 | `ux_v5_acceptance_report` | 待證。依[既有 Windows 命令](#歷次退修與本輪驗收責任)取同一合併版 1440×900 繁中 S02.1、S02.2 原圖與 TAP，含拒權、查原筆、`S02.1-open-unknown` 0 筆及 `S02.1-open-confirmed` 1 筆。`.github/workflows/ux5-catalog-windows.yml` 的 `PRODUCT_SHA` 和 `tools/ux5-catalog-windows/run_catalog.py` 的 `PRODUCT` 均固定為 #654 的 `313f3a1fdd0eb69b8635773cbe96caff33ff767c`，其原件只適用舊產品 |
+
+<a id="pr737-recheck"></a>
+
+## §0.7 PR #737 新分支複驗（2026-12-30）
+
+[PR #737](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/737) 由 `dev` 的 `287bdc8b1a5fb90ffef316f8f27e7a5f00068a04` 另開 `codex/ux5-catalog-clean`。交審候選為 [#737 的最後一筆提交](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/737/commits)，以 `git ls-remote origin refs/pull/737/head` 讀取完整 SHA，與 PR 本文及交接的 `CANDIDATE_SHA` 核對。該版重跑結果和快檢連結同列於 PR 本文，供 Antigravity2 獨審。
+
+#686 因分支歷史關閉。以共同基底 `562b9208c53ce31f21b87e36b9c8174ebcdab7f2` 到來源 `86519d1577edb4399484c9a5d7833bfee474d614` 的四檔差異建立移植提交 `299ec95894925b417479fde41223b7f3365341d1`。四檔與來源逐一相同，樹為 `a2659be16bbd0c6a0c29bc7393cc9884e756e6d7`，保留 #730 三檔。後續僅更新本文件。未合併舊分支，舊核准、快檢及 CI 均不沿用。
+
+| #654 退修 `323652e43f2641169ba990cb7d035b4a` | `287bdc8b` 加新測試 → `299ec958` | 正式路徑與斷言 |
+| --- | --- | --- |
+| A-5、B-4、C-5 等待同步、拒收、查無回執 | A2、C1、D2、E1 → A2、D1。排程到期無回執由誤列 A2 改為空，原筆確認後才列 A2 | `CatalogWorkbench → filterRows → inView` 同時要求 `staff_facts.customer_visible` 和新售開放。UI `S02.1 views follow`、`scheduled direct resume` 核對會員清單及恢復命令次數 |
+| C-3、C-5 暫停歷史、僅既有服務 | 兩視圖從 A1、B1 → B1。全七版保留，首次核定前暫停仍可查 | `hasCurrentPause` 依現行限制對應本列暫停決定。UI `S02.1 views` 兩例及 `UC-02-C-N01` 驗兩模型各自收到回執後只停售 A |
+| B-4 同一快照兩版說明 | 待回執、未知、已接收各為 copy-2、copy-2、copy-2 → copy-1、copy-1、copy-2 | M05 合成 HTTP 與 `blocked_for_sale` 逐版比對 `filterRows`，文案修正零重評。1 過，另 11 組篩選比對通過（8 組修正、3 組不變），退出 0。重跑方式見 PR 本文 |
+
+沿用[原退修命令](#post654)，在暫存副本將 `git archive` 版本換為 `287bdc8b`、測試檔取自 `299ec958`，同五例 3 過 2 敗（退出 1）。在移植版直接跑五例全過（退出 0），`node --check apps/admin/tests/catalog-layout.test.mjs` 退出 0。前兩次基準環境因相依目錄遺失及重複載入 React 未能掛載，改用單一管理端相依目錄後才計入上述重現。Node 22.23.5、Python 3.12.3、pytest 9.2.0，僅用合成身分、替身供應者、行程內 HTTP 及 JSDOM。
+
+| 正式驗收項 | #737 證據要求 |
+| --- | --- |
+| `operational_acceptance_sha` | 待同版快檢、獨審、完整 CI 與合併。依實際合併 SHA 重跑上表 A／B／C、六例外、跨模組停售及恢復後登記。API、事件、授權、資料表與 migration 均未變更 |
+| `ux_v5_acceptance_report` | 待同一合併版 Windows 1440×900 繁中 S02.1、S02.2 原圖及 TAP，含拒權、查原筆、恢復與可訂閱 0 → 1 筆。VM 未跑瀏覽器或 PG。舊 Windows 工具仍固定 #654，需由維護者依新合併版取證。真實外部同步與正式政策仍待確認 |
