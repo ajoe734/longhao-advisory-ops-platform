@@ -1584,3 +1584,35 @@ patchfile="$PWD/tests/modules/research/uc06-freeze.patch"
 (cd "$d" && git apply --include=apps/admin/src/screens/research.tsx "$patchfile")
 (cd "$d/apps/admin" && node --test tests/research-uc06.mjs && node_modules/.bin/tsc -b) # 各 exit 0，8 子例過
 ```
+
+## UC-06 交接包分段接回與缺欄位回歸（#681，非交審候選）
+
+起點 370da5b82e449cf6296710934caf65c13ade0a08，origin/dev 287bdc8b1a5fb90ffef316f8f27e7a5f00068a04，merge base eae02b94f4511613b7f58ab04f462a0bb86a3b3a。依原卡保留 research.tsx 交接，未動共用畫面。套用 02-freeze.patch、05-team.patch 的兩個 Python 測試及既有 jsdom 案件 fixture。未套 01、03 或混合角色 04。無 API、事件、資料表或 migration 改動。
+
+| 項目 | 正式路徑與證據 | 結果及限制 |
+| --- | --- | --- |
+| UC-06.entry、recovered | 492361335f494c18c82f6d84923f195e6eb7b36a 的 test_uat.py 與 test_ux5_review_subflow_behavior.py，延伸前節兩例 | API 15 過、30 未選，工作清單 1 過，各 exit 0、兩個棄用警告。改派後舊游標不得看原件，新案不進舊快照。舊 ETag 412、重複等錯誤 422，重讀仍未凍結，同版核准可凍結。 |
+| 已閱資料和即時資料同缺租戶、案件或兩種摘要之一 | 5c47c0590ba7eea4e5e02b9baca10db87f0837e4 的 prepareFreeze，以 648c690b 的 research-prepare-freeze.mjs 直接呼叫，模擬兩個 GET。research/signing.py package 提供案件及依政策計算的 missing_reviews，M07 service.py freeze_report_version 負責 CAS、摘要與核准檢查 | 舊版 exit 1，2 過 4 敗，四例皆未拒絕。648c690b260e82a0a8a10438dc2c6cc8791a3d05 加欄位格式檢查，6 過。僅需專業覆核的正例仍可準備送件，過期 ETag 拒絕。ReportWorkbench 已改顯示凍結結果，正式 ReportVersionsScreen 尚未接入 prepareFreeze。 |
+| 共用畫面 | 648c690b 執行下列 Node 與 tsc，另在 archive 副本接剩餘兩檔 | 分支 Node 13 過，副本 32 過，均含父測試，兩次 tsc 及 Node 各 exit 0。副本涵蓋換人、翻頁、部分核准、跨案、權限及連點。jsdom 攔截 HTTP，不能證明後端接受或正式瀏覽器驗收。 |
+| 退修 3、1/2/4/5、operational_acceptance_sha、ux_v5_acceptance_report | recovery/sources.py 仍直查 adapter，未在 write_scopes。query.patch 在 648c690b git apply --check exit 0，尚未套用。勿重套 cases.patch | 退修 3 沿用前節 9 敗、隔離 13 過。1/2/4/5 前輪修復待整合回歸。未交審。正式 CI、合併、兩項驗收、1440×900、PG 與外部服務未驗。簽署方法仍待核定。 |
+
+主庫 .venv Python 3.12、前述 run_research_tests、Node v22.23.5。畫面移交後只接以下兩次 git apply 所列部分。02 與 05 的其他檔已接回。
+
+```bash
+run_research_tests tests/modules/agora_review/test_uat.py tests/modules/research/test_ux5_review_subflow_behavior.py -k 'test_uat or uc06_recovered'
+run_research_tests qa/test_ux_v5_workbench_assignment.py::test_review_take_over_needs_both_roles_and_an_empty_case
+node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec apps/admin/tests/research-prepare-freeze.mjs apps/admin/tests/research-uc06.mjs tests/modules/research/ux5-research-screens.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -b)
+p="$HOME/workspace/longhao-follow-1230-33/packet/research"
+set -e
+d=$(mktemp -d)
+echo "$d"
+git archive 648c690b apps/admin tests/modules/research/ux5-research-screens.test.mjs | tar -x -C "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+patchfile="$PWD/tests/modules/research/uc06-freeze.patch"
+(cd "$d"
+git apply "$patchfile"
+git apply --include='apps/admin/*' "$p"/05-team.patch
+node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec apps/admin/tests/research-prepare-freeze.mjs apps/admin/tests/research-uc06.mjs tests/modules/research/ux5-research-screens.test.mjs
+cd apps/admin && node_modules/.bin/tsc -b)
+```
