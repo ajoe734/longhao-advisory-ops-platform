@@ -147,7 +147,9 @@ from control_plane.infra.runtime_repo import (
     complete_records,
     delivery_is_unsettled,
     delivery_receipt,
+    end_is_unknown,
     is_other_delivery,
+    lease_is_outdated,
     lease_started_elsewhere,
     lease_was_loaded,
     load_runtime_state,
@@ -2607,11 +2609,11 @@ def _worker_may_still_run(worker: Mapping[str, Any]) -> bool:
 def _own_records(
     state: Mapping[str, Any], disk_workers: Mapping[str, dict[str, Any]], disk_evidence: Mapping[str, dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """The leases and the evidence of this copy, without the runs whose name another delivery has on file by now."""
+    """The leases and the evidence of this copy, without what the file has a later record or another delivery of."""
     return tuple(
         {
             run_id: record for run_id, record in records.items()
-            if not is_other_delivery(record, disk_workers.get(run_id, disk_evidence.get(run_id)))
+            if not lease_is_outdated(state, run_id, record, disk_workers.get(run_id, disk_evidence.get(run_id)))
         }
         for records in (_dict_records(state.get("workers")), _pruned_worker_evidence(state))
     )
@@ -2676,7 +2678,7 @@ def _unaccounted_deliveries(
     found: dict[str, dict[str, Any]] = {}
     for records in (disk_evidence, disk_workers, evidence, workers):
         for run_id, record in records.items():
-            # Later sources know more: this state's own record outranks the file it was loaded from.
+            # Later sources know more: this state's own record outranks the one on file that it goes back to.
             found.pop(run_id, None)
             if lease_occupies_card(record) and _delivery_unaccounted(
                 run_id, record, task_map.get(card_of_lease(record))
@@ -2726,8 +2728,9 @@ def _same_task_delivery_conflict(
         for records in (workers, _pruned_worker_evidence(state)) for record in records.values()
     ):
         return "resource_admission:runtime_state_unreadable"
-    if parent_run_id in workers and is_other_delivery(
-        workers[parent_run_id], raw_disk_workers.get(parent_run_id, disk_evidence.get(parent_run_id)),
+    if parent_run_id in workers and lease_is_outdated(
+        state, parent_run_id, workers[parent_run_id],
+        raw_disk_workers.get(parent_run_id, disk_evidence.get(parent_run_id)),
     ):
         return "dispatch_event_already_delivered"
     workers, evidence = _own_records(state, raw_disk_workers, disk_evidence)
@@ -2886,11 +2889,20 @@ def _follow_other_copy(config: dict[str, Any], worker: dict[str, Any], message: 
         theirs = None
     if theirs is not None and (
         is_terminal_worker(theirs) or theirs.get("delivery_phase") or _worker_process_alive(theirs)
+        or lease_is_outdated({}, str(worker.get("run_id")), worker, theirs)
     ):
         worker.clear()
         worker.update(theirs)
         return
     worker.update(status="superseded", last_event_at=utc_now(), last_error=message)
+
+
+def _retry_is_still_due(config: dict[str, Any], worker: Mapping[str, Any]) -> bool:
+    """Whether the file has this attempt waiting for the very retry that is about to be made."""
+    if not (config.get("paths") or {}).get("state_file"):
+        return True
+    theirs = _load_disk_leases(config)[0].get(str(worker.get("run_id") or ""))
+    return theirs is None or all(theirs.get(key) == worker.get(key) for key in ("status", "next_retry_at"))
 
 
 def _adopt_delivered_attempt(config: dict[str, Any], state: dict[str, Any], event_id: str) -> dict[str, Any] | None:
@@ -3040,18 +3052,55 @@ def _drop_launch_record(config: dict[str, Any], lease_id: str) -> None:
         console_log(f"unable to remove the launch record of {lease_id}: {exc}", quiet=SUPERVISOR_LOG_QUIET)
 
 
-def _run_name_has_traces(config: dict[str, Any], run_id: str, lease_id: str | None) -> bool:
-    """Whether a receipt on the board or an approval goes by the name of an earlier run that this launch reported."""
-    if lease_id is None or not run_name_is_taken(config, run_id, lease_id):
+def _run_name_has_traces(
+    config: dict[str, Any], run_id: str, reservation: Mapping[str, Any] | None, launched: Mapping[str, Any],
+) -> bool | None:
+    """Whether a receipt, an approval or a result goes by the name this launch reported and is of an earlier run.
+
+    None if that cannot be told now. The list of ended runs forgets the oldest,
+    so a name it does not have need not be new; then whatever was there before
+    the launch was reserved is of an earlier run. A launch that is not on file
+    yet says itself what there was, as its own run can have reported since.
+    """
+    if reservation is None:
         return False
+    if isinstance(launched.get("name_has_traces"), bool):
+        return launched["name_has_traces"]
+    lease_id, reserved_at = reservation["run_id"], parse_runtime_timestamp(reservation.get("reserved_at"))
+    taken = run_name_is_taken(config, run_id, lease_id)
+    if not taken and (reserved_at is None or _is_on_file(config, run_id)):
+        return False  # An older release reserved it without saying when, or it is on file as this very launch.
+
+    def was_there(at: Any) -> bool:
+        made_at = parse_runtime_timestamp(at)
+        return taken or made_at is None or made_at <= reserved_at
+
     try:
         board = _load_dispatch_board(config)
         approvals = _read_approvals(config) if (config.get("paths") or {}).get("approval_queue") else {}
+        result_path = launched.get("result_path")
+        has_result = not taken and bool(result_path) and os.path.lexists(str(result_path)) and (
+            os.lstat(str(result_path)).st_mtime < reserved_at.timestamp()
+        )
     except (OSError, ValueError):
-        return True
-    return board is None or any(
-        run_id in _dict_records(task.get("worker_outcomes")) for task in task_index_from_status(config, board).values()
-    ) or any(run_id == item["worker_run_id"] for items in approvals.values() for item in items)
+        return None
+    if board is None:
+        return None
+    receipts = [
+        outcomes[run_id] for outcomes in (
+            _dict_records(task.get("worker_outcomes")) for task in task_index_from_status(config, board).values()
+        ) if run_id in outcomes
+    ]
+    return has_result or any(
+        taken or receipt.get("lease_id") != lease_id and was_there(receipt.get("at")) for receipt in receipts
+    ) or any(
+        run_id == item["worker_run_id"] and was_there(item.get("created_at")) for items in approvals.values() for item in items
+    )
+
+
+def _is_on_file(config: dict[str, Any], run_id: str) -> bool:
+    workers, _, evidence = _load_disk_leases(config)
+    return run_id in workers or run_id in evidence
 
 
 def _misnamed_request(request: DeliveryRequest) -> str | None:
@@ -3537,6 +3586,8 @@ def start_worker_for_request(
                 if conflict:
                     return conflict
                 try:
+                    if due_retry_parent is not None and not _retry_is_still_due(config, due_retry_parent):
+                        return "resource_admission:retry_not_on_file"
                     in_use = _workspace_is_in_use(
                         config, state, parent_run_id, request.metadata, current_map, beside_task_id=request.task_id,
                     )
@@ -3604,6 +3655,8 @@ def start_worker_for_request(
                 "delivery_phase": "delivering",
                 "adapter": adapter_name,
                 "last_event_at": utc_now(),
+                # To the fraction of a second: it tells what an earlier run of the same name left from what this one does.
+                "reserved_at": datetime.now(timezone.utc).isoformat(),
                 "attempt_count": attempt_count,
                 "queue_event_id": queue_event_id,
                 "workspace_root": str(workspace_root),
@@ -3711,7 +3764,11 @@ def start_worker_for_request(
             }
             worker_record["identity"] = codex_quota.worker_identity(config, worker_record)
             if can_persist_lease:
+                has_traces = None
                 try:
+                    has_traces = _run_name_has_traces(
+                        config, worker_run_id, provisional_worker if provisional_run_id is not None else None, worker_record,
+                    )
                     open_worker_lease(
                         config,
                         state,
@@ -3719,13 +3776,13 @@ def start_worker_for_request(
                         worker_record,
                         replace_run_id=provisional_run_id,
                         clear_pause_task_id=request.task_id,
-                        name_has_traces=_run_name_has_traces(config, worker_run_id, provisional_run_id),
+                        name_has_traces=has_traces is not False,
                         save_fn=save_runtime_state,
                     )
                 except BaseException:
                     if provisional_run_id is not None:
                         # The reservation stays in this copy as well: the name may be that of another run it has.
-                        _keep_launch_record(config, provisional_run_id, worker_record)
+                        _keep_launch_record(config, provisional_run_id, {**worker_record, "name_has_traces": has_traces})
                     raise
             if provisional_run_id is not None and provisional_run_id != worker_run_id:
                 state.setdefault("workers", {}).pop(provisional_run_id, None)
@@ -7193,6 +7250,38 @@ def _decision_for_suspended(worker: Mapping[str, Any], resolved: list[dict[str, 
     return decisions[0] if len(decisions) == 1 else None
 
 
+def _refusal_by_approvals(
+    config: dict[str, Any], worker: Mapping[str, Any], lease: Mapping[str, Any] | None, approval_id: str,
+) -> str | None:
+    """Why this approval is no answer to what the suspended attempt waits for. Call with the approvals locked."""
+    run_id = str(worker.get("run_id") or "")
+    try:
+        approvals = _read_approvals(config, complete=True)
+    except (OSError, ValueError):
+        return "resource_admission:approval_state_unreadable"
+    history = [item for item in approvals["history"] if item["worker_run_id"] == run_id]
+    decisions = [item for item in approvals["history"] if item["approval_id"] == approval_id]
+    awaited = {_awaited_approval_id(copy) for copy in (worker, lease or {})} - {""} or {history[-1]["approval_id"] if history else ""}
+    if (
+        # An open request that does not say whose it is could be this attempt's.
+        any(
+            item["worker_run_id"] in ("", run_id) or item["approval_id"] in {"", approval_id}
+            for item in approvals["pending"]
+        )
+        or not approval_id
+        or awaited != {approval_id}
+        or len(decisions) != 1
+        or decisions[0].get("decision") != "allow"
+        or decisions[0].get("status") == "pending"
+        or decisions[0]["worker_run_id"] != run_id
+        or history[-1].get("decision") != "allow"
+    ):
+        return "resource_admission:approval_changed"  # The next poll reads the new decision.
+    if decisions[0]["task_id"] not in ("", str(worker.get("task_id") or "")):
+        return "approval_for_another_task"
+    return None
+
+
 def _resume_refusal(
     config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any], approval: Mapping[str, Any],
 ) -> str | None:
@@ -7216,32 +7305,11 @@ def _resume_refusal(
         or int(lease.get("resume_count") or 0) != int(worker.get("resume_count") or 0)
     ):
         return "attempt_ended_elsewhere"
-    try:
-        with approval_repository(config).lock():
-            approvals = _read_approvals(config, complete=True)
-    except (OSError, ValueError):
-        return "resource_admission:approval_state_unreadable"
-    history = [item for item in approvals["history"] if item["worker_run_id"] == run_id]
-    decisions = [item for item in approvals["history"] if item["approval_id"] == approval_id]
-    awaited = {_awaited_approval_id(copy) for copy in (worker, lease)} - {""} or {history[-1]["approval_id"] if history else ""}
-    if (
-        # An open request that does not say whose it is could be this attempt's.
-        any(
-            item["worker_run_id"] in ("", run_id) or item["approval_id"] in {"", approval_id}
-            for item in approvals["pending"]
-        )
-        or not approval_id
-        or awaited != {approval_id}
-        or len(decisions) != 1
-        or decisions[0].get("decision") != "allow"
-        or decisions[0].get("status") == "pending"
-        or decisions[0]["worker_run_id"] != run_id
-        or history[-1].get("decision") != "allow"
-    ):
-        return "resource_admission:approval_changed"  # The next poll reads the new decision.
+    with approval_repository(config).lock():
+        refusal = _refusal_by_approvals(config, worker, lease, approval_id)
+    if refusal:
+        return refusal
     task_id = str(worker.get("task_id") or "")
-    if decisions[0]["task_id"] not in ("", task_id):
-        return "approval_for_another_task"
     launched = _launch_metadata(config, worker)
     asked = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
     if len(cards_of_lease(worker)) > 1 or misnamed_card(
@@ -7336,6 +7404,13 @@ def _resume_approved_worker(
         if refusal:
             return refusal, None
         before = {"status": worker.get("status"), "pid": worker.get("pid")}
+
+        def lease_refusal() -> str | None:
+            # Neither a decision nor a save takes the board lock, so either can have come since the checks.
+            return _refusal_by_approvals(config, worker, None, str(approval.get("approval_id") or "").strip()) or (
+                _other_run_beside_resumed(config, state, worker)
+            )
+
         reserved = {
             **worker, "agent_id": worker.get("agent_id") or normalize_agent_id(_worker_seat(worker)),
             "last_approval_id": approval.get("approval_id"), "status": "started", "delivery_phase": "delivering", "pid": None,
@@ -7343,7 +7418,7 @@ def _resume_approved_worker(
         }
         try:
             if not persist_worker_lease(
-                config, state, run_id, reserved, refusal=lambda: _other_run_beside_resumed(config, state, worker),
+                config, state, run_id, reserved, refusal=lease_refusal, beside=approval_repository(config).lock(),
                 save_fn=save_runtime_state,
             ):
                 return "attempt_ended_elsewhere", None
@@ -7649,7 +7724,7 @@ def _settle_reaped_deliveries(state: dict[str, Any], task_map: dict[str, dict[st
     }
     changed = False
     for run_id, record in [*finished.items(), *_pruned_worker_evidence(state).items()]:
-        if not delivery_is_unsettled(record):
+        if not end_is_unknown(record):
             continue
         settled = delivery_receipt(run_id, record, task_map.get(card_of_lease(record)))
         if settled is not None:
@@ -7786,15 +7861,15 @@ def _resolve_unknown_delivery(
 
     def track(record: dict[str, Any], message: str) -> bool:
         record = dict(record)
-        for key in ("delivery_phase", "unknown_delivery_logged", "unreadable_launch_logged"):
+        has_traces = _run_name_has_traces(config, record["run_id"], worker, record)
+        for key in ("delivery_phase", "unknown_delivery_logged", "unreadable_launch_logged", "name_has_traces", "reserved_at"):
             record.pop(key, None)
-        has_traces = _run_name_has_traces(config, record["run_id"], lease_id)
         with _runtime_lock(config):
             if _delivery_resolved_elsewhere(config, state, lease_id, worker):
                 return True
             try:
                 open_worker_lease(
-                    config, state, record["run_id"], record, replace_run_id=lease_id, name_has_traces=has_traces,
+                    config, state, record["run_id"], record, replace_run_id=lease_id, name_has_traces=has_traces is not False,
                     save_fn=save_runtime_state,
                 )
             except RunAlreadyKnown as exc:
@@ -7811,7 +7886,9 @@ def _resolve_unknown_delivery(
     recorded = recorded_run(state, run_id) if run_id else None
     if recorded is not None and recorded.get("reservation_id") == lease_id:
         return track(dict(recorded), f"Delivery {lease_id} had been recorded after all.")
-    if recorded is not None or run_id and run_name_is_taken(config, run_id, lease_id):
+    if recorded is not None or run_id and (
+        run_name_is_taken(config, run_id, lease_id) or _run_name_has_traces(config, run_id, worker, launched) is not False
+    ):
         # The launch gave its run the name of another one. Neither the record nor the receipts of that one are
         # about this delivery; what ends it is only what is recorded under the name of the reservation.
         if _worker_process_alive(launched):

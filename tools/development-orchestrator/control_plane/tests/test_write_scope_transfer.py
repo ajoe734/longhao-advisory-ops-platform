@@ -11760,6 +11760,26 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         self.assertEqual(case._r20_evidence()["run-a"][change], value)
                         self.assertFalse(case.transfer(transfer_id="r21-f1").ok)
 
+    def test_r21_finding1_an_older_copy_does_not_undo_what_was_added_to_a_lease(self) -> None:
+        for change in ("pid", "mode", "result_path"):
+            for name in ("loaded", "copy", "plain", "json"):
+                with self.subTest(change=change, name=name):
+                    case = self._r21_case()
+                    cfg = case._r13_inbox_board()
+                    case._r9_lease(cfg, "run-a", pid=None, status="completed")
+                    late = case._r20_older_copies(runtime_repo.load_runtime_state(cfg))[name]
+                    self.assertIn("run-a", late["maintenance"]["pruned_worker_evidence"])  # A load prunes it.
+                    value = {"mode": "file_inbox", "result_path": str(case._r18_result())}.get(change, os.getpid())
+                    self.assertTrue(runtime_repo.persist_worker_lease(
+                        cfg, runtime_repo.default_state(), "run-a", {**case._r4_disk_workers()["run-a"], change: value},
+                    ))
+                    for _ in range(2):
+                        runtime_repo.save_runtime_state(cfg, late)
+                        self.assertIn(value, [
+                            records.get("run-a", {}).get(change) for records in (case._r4_disk_workers(), case._r20_evidence())
+                        ])
+                        self.assertFalse(case.transfer(transfer_id="r21-f1").ok)
+
     def test_r21_finding1_a_copy_can_change_a_pruned_run_more_than_once(self) -> None:
         for name in ("loaded", "copy", "plain", "json"):
             with self.subTest(name=name):
@@ -12098,7 +12118,10 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 case._r8_refused(cfg, "progress", [a, "Over"], **reader, WORKER_DELIVERY_FINAL="1")
                 case._r5_tick(cfg)
                 self.assertEqual(case._r20_evidence()[run_id]["settled_by_run_id"], run_id)
-                case._r10_evict_receipts(cfg)
+                board = case.read_board()
+                for task in board["tasks"]:
+                    task.pop("worker_outcomes", None)  # Its record says so now, whatever becomes of the receipt.
+                case.write_board(board)
                 res = case.transfer(transfer_id="r21-f7")
                 self.assertTrue(res.ok, res.error)
 

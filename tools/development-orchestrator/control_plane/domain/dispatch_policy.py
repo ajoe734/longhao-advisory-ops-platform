@@ -857,14 +857,37 @@ def card_of_lease(lease: Mapping[str, Any]) -> str:
         return ""
 
 
+_WRITE_AUTHORITY = ("write_scopes", "write_scope_version", "mutates_canonical")
+
+
 def task_given_to(request: Any) -> Mapping[str, Any] | None:
-    """The card as a request, or a queued event, brought it."""
+    """The card as a request, or a queued event, brought it.
+
+    It can bring it twice. If the two do not agree, nobody can tell which one the
+    run goes by, so it may write what either of them grants, and neither of the
+    versions is the one it was given.
+    """
     request = request if isinstance(request, Mapping) else {}
-    metadata = request.get("metadata")
-    for source in (metadata, request):
-        if isinstance(source, Mapping) and isinstance(source.get("task"), Mapping):
-            return source["task"]
-    return None
+    brought = [
+        source["task"] for source in (request.get("metadata"), request)
+        if isinstance(source, Mapping) and isinstance(source.get("task"), Mapping)
+    ]
+    if len(brought) < 2 or all(brought[0].get(key) == brought[1].get(key) for key in _WRITE_AUTHORITY):
+        return brought[0] if brought else None
+    first, second = brought
+    scopes = [card["write_scopes"] for card in brought if card.get("write_scopes") is not None]
+    # What is not a list of scopes stays as it is, for the caller to refuse.
+    unreadable = [value for value in scopes if not isinstance(value, list)]
+    given = {**second, **first}
+    if scopes:
+        given["write_scopes"] = unreadable[0] if unreadable else [
+            scope for number, value in enumerate(scopes) for scope in value if not number or scope not in scopes[0]
+        ]
+    if first.get("write_scope_version") != second.get("write_scope_version"):
+        given["write_scope_version"] = [first.get("write_scope_version"), second.get("write_scope_version")]
+    if first.get("mutates_canonical") != second.get("mutates_canonical"):
+        given["mutates_canonical"] = True
+    return given
 
 
 def lease_fault(lease: Any, *, history: bool) -> str | None:

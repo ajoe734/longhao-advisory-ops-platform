@@ -49,6 +49,7 @@ from control_plane.infra.approval_repo import ApprovalRepository
 from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
+    end_is_unknown,
     late_result_state,
     launch_record_path,
     owner_is_unknown,
@@ -1532,17 +1533,15 @@ def _live_worker_pid(worker: Mapping[str, Any], label: str) -> int | None:
 
 def _delivery_still_open(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> bool:
     """A delivery no exit can end: without a known PID, only a committed receipt settles it."""
-    never_observed = not is_terminal_worker(worker) and worker.get("pid") is None
-    if not (delivery_is_unsettled(worker) or never_observed):
-        return False
-    return delivery_receipt(run_id, worker, task) is None
+    return end_is_unknown(worker) and delivery_receipt(run_id, worker, task) is None
 
 
-def settle_delivery_hint(run_id: str, task_id: str) -> str:
-    return (
-        f"once it is confirmed finished, the owner of the card records its outcome with "
-        f"ORCH_RUN_ID={run_id} ai-status.sh blocker {task_id} <reason> <waiting-for>, or on a closed card "
-        f"{DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} ai-status.sh progress {task_id} <reason>"
+def settle_delivery_hint(run_id: str, task_id: str, *, given_up: bool = False) -> str:
+    """How to say that a run is over; one that was ``given_up`` has no say about the card any more."""
+    final = f"{DELIVERY_FINAL_ENV}=1 ORCH_RUN_ID={run_id} ai-status.sh progress {task_id} <reason>"
+    return "once it is confirmed finished, the owner of the card records its outcome with " + (
+        final if given_up else
+        f"ORCH_RUN_ID={run_id} ai-status.sh blocker {task_id} <reason> <waiting-for>, or on a closed card {final}"
     )
 
 
@@ -1554,6 +1553,8 @@ def _launched_run_id(state_file: Path, lease_id: str, record: Mapping[str, Any])
         launched = read_state_document(launch_record_path(state_file, lease_id))
     except (OSError, ValueError):
         return None
+    if (launched or {}).get("name_has_traces"):
+        return None  # Whoever goes by that name is of an earlier run.
     return str((launched or {}).get("run_id") or "") or None
 
 
@@ -1570,13 +1571,18 @@ def _runs_on_file(runtime_state: Mapping[str, Any]) -> Iterator[tuple[str, Mappi
 def _standing(
     run_id: str, record: Mapping[str, Any], tasks_by_id: Mapping[str, Mapping[str, Any]], *, tracked: bool,
 ) -> str:
-    """"live" with a process, "open" or "ended"."""
+    """"live" with a process, "open", "given up" or "ended".
+
+    One that was given up holds nothing any more, but its end is still to be told.
+    """
     if _live_worker_pid(record, f"run {run_id}") is not None:
         return "live"
     closed = not tracked or str(record.get("status") or "").strip().lower() in TERMINAL_WORKER_STATUSES
-    if closed and not delivery_is_unsettled(record):
+    if closed and not end_is_unknown(record) or (
+        delivery_receipt(run_id, record, tasks_by_id.get(card_of_lease(record))) is not None
+    ):
         return "ended"
-    return "open" if delivery_receipt(run_id, record, tasks_by_id.get(card_of_lease(record))) is None else "ended"
+    return "given up" if closed and not delivery_is_unsettled(record) else "open"
 
 
 def _run_lease(
@@ -1613,6 +1619,14 @@ def _run_lease(
     return standing, name, found
 
 
+def _has_made_way(parent: Mapping[str, Any]) -> bool:
+    """Whether an attempt another one was started to follow can have been over by then."""
+    return (
+        _live_worker_pid(parent, f"run {parent.get('run_id')}") is None and not delivery_is_unsettled(parent)
+        and str(parent.get("status") or "").strip().lower() not in {"waiting_approval", "suspended_approval"}
+    )
+
+
 def _others_on_card(
     runtime_state: Mapping[str, Any], run_id: str, lease: Mapping[str, Any], task_id: str,
     tasks_by_id: Mapping[str, Mapping[str, Any]],
@@ -1622,16 +1636,16 @@ def _others_on_card(
     No dispatch starts a second one, but an older release or a copy from
     elsewhere can have left two. Then the only one with a process goes on, and
     between two processes, or without any, nobody can tell whose the card is. An
-    attempt this one was started to follow is over, even if the file is yet to say so.
+    attempt this one was started to follow is over, even if the file is yet to say
+    so, unless that says that it is still owed a report or a decision.
     """
     if not lease_occupies_card(lease):
         return []
     others = {
         key: _standing(key, record, tasks_by_id, tracked=tracked) for key, record, tracked in _runs_on_file(runtime_state)
         if key != run_id and task_id in _cards_of(record, f"the card of run {key}") and lease_occupies_card(record)
+        and not (key == lease.get("parent_run_id") and _has_made_way(record))
     }
-    if others.get(lease.get("parent_run_id")) == "open":
-        del others[lease["parent_run_id"]]
     going_on = {"live"} if _live_worker_pid(lease, f"run {run_id}") is not None else {"live", "open"}
     return sorted(key for key, standing in others.items() if standing in going_on)
 
@@ -1707,8 +1721,9 @@ def guard_run_lease(
     """Refuse a run without a lease, on another card than its lease is for, or on scopes that moved since.
 
     Returns whether this command may only record that its run is over: the scopes
-    moved, or another run has the card as well, so the run has no say about the
-    card, but its delivery still has to be settled.
+    moved, another run has the card as well, or the supervisor gave this one up
+    without having seen it end, so the run has no say about the card, but its
+    delivery still has to be settled.
 
     A run that has ended has no lease; its scopes may belong to someone else by
     now. Receipts and worker history are bounded, so finding no trace of a run
@@ -1752,7 +1767,8 @@ def guard_run_lease(
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Cannot verify the lease of run {run_id}: {exc}") from exc
     standing, name, lease = _run_lease(state_file, runtime_state, run_id, lease_id, tasks_by_id)
-    if standing == "ended" or (reported and standing != "live"):
+    given_up = standing == "given up"
+    if standing == "ended" or (reported and standing != "live") or given_up and _lease_is_for_coordination(lease):
         raise SystemExit(
             f"Run {run_id} has already ended and holds no lease any more. Wait for a new dispatch; "
             "it comes with its own ORCH_RUN_ID" + (
@@ -1779,13 +1795,18 @@ def guard_run_lease(
         )
     card = tasks_by_id.get(task_id)
     if card is None:
-        if claims_write_scopes(task_given_to(lease.get("request_snapshot"))):
+        if given_up or claims_write_scopes(task_given_to(lease.get("request_snapshot"))):
             raise SystemExit(f"Run {run_id} was dispatched for {task_id}, which is not on the board")
         return False
     others = _others_on_card(runtime_state, name, lease, task_id, tasks_by_id)
-    if not others and _lease_scopes_are_current(lease, card):
+    if not given_up and not others and _lease_scopes_are_current(lease, card):
         return False
     if command != "progress" or str(env.get(DELIVERY_FINAL_ENV) or "").strip() != "1":
+        if given_up:
+            raise SystemExit(
+                f"Run {run_id} was given up after its queue event was gone and may not work on {task_id} any more. Wait "
+                f"for a new dispatch; {settle_delivery_hint(run_id, task_id, given_up=True)}"
+            )
         if others:
             raise SystemExit(
                 f"Run {run_id} is not the only one on file that works on {task_id}: {', '.join(others)} may still do so "
@@ -1861,7 +1882,7 @@ def _check_worker_evidence_entry(
     if _delivery_still_open(run_id, worker, task):
         raise SystemExit(
             f"Cannot transfer write_scope: {wtid} delivery {run_id} has no recorded end; "
-            f"{settle_delivery_hint(run_id, wtid)}"
+            f"{settle_delivery_hint(run_id, wtid, given_up=not delivery_is_unsettled(worker))}"
         )
     _check_worker_deliverable_consumed(run_id, worker, wtid)
     named = worker_workspace_paths(worker)

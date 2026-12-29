@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, ContextManager, Iterator, Mapping
 
 try:
     import fcntl
@@ -1006,6 +1006,7 @@ _PRUNED_EVIDENCE_TRIGGERS = (
     "write_scopes",
 )
 _PRUNED_EVIDENCE_FIELDS = (
+    _LEASE_CHANGES,
     "mode",
     "role",
     "provider",
@@ -1060,13 +1061,32 @@ def delivery_is_unsettled(worker: Mapping[str, Any]) -> bool:
 
     That is a launch whose outcome was never recorded, or an inbox payload that
     someone may still act on. Neither a missing PID nor a terminal status that
-    the supervisor assigned itself is evidence; only a committed receipt is.
+    the supervisor assigned itself is evidence; only a committed receipt is. No
+    process works off an inbox, so a PID says nothing about who has read it.
     """
     if worker.get("delivery_phase"):
         return True
-    if worker.get("pid") is not None or worker.get("settled_by_run_id") or worker.get("consumed_result_id"):
+    if worker.get("settled_by_run_id") or worker.get("consumed_result_id"):
         return False
-    return worker.get("mode") == "file_inbox" or str(worker.get("status") or "").strip().lower() == "manual_pending"
+    return worker.get("mode") == "file_inbox" or (
+        str(worker.get("status") or "").strip().lower() == "manual_pending" and not _names_a_process(worker)
+    )
+
+
+def _names_a_process(worker: Mapping[str, Any]) -> bool:
+    try:
+        return worker.get("pid") is not None and int(worker["pid"]) > 0
+    except (TypeError, ValueError):
+        return True  # It does, even if nobody can tell which one.
+
+
+def end_is_unknown(worker: Mapping[str, Any]) -> bool:
+    """Whether only a receipt can say that this run is over.
+
+    That goes for an unsettled delivery, and for a run that was given up while it
+    was going on without ever having named a process.
+    """
+    return delivery_is_unsettled(worker) or not is_terminal_worker(worker) and not _names_a_process(worker)
 
 
 def mark_delivery_unsettled(worker: dict[str, Any]) -> None:
@@ -1239,7 +1259,7 @@ def _is_pinned_pruned_evidence(run_id: str, record: Mapping[str, Any]) -> bool:
     return (
         _worker_pid_alive_or_unknown(record)
         # A chair wake-up without a card's scopes grants no write access, and no receipt will ever name it.
-        or (delivery_is_unsettled(record) and (
+        or ((delivery_is_unsettled(record) or end_is_unknown(record) and bool(card_of_lease(record))) and (
             record.get("role") != "chair" or claims_write_scopes(task_given_to(record.get("request_snapshot")))
         ))
         or _worker_has_unresolved_deliverable(run_id, record)
@@ -1688,6 +1708,20 @@ def _current_lease(mine: Any, theirs: Any, known: str | None) -> Any:
     return mine
 
 
+def lease_is_outdated(state: Mapping[str, Any], run_id: str, mine: Any, disk: Mapping[str, Any] | None) -> bool:
+    """Whether the file has a later record of this run than ``mine``, which ``state`` goes by.
+
+    ``disk`` is the record on file, as a lease or as evidence. A state that was
+    loaded also knows what it has seen there, wherever that is by now.
+    """
+    if not isinstance(disk, Mapping):
+        return False
+    baseline = state.baseline if isinstance(state, RuntimeState) else {}
+    seen = {known[run_id] for known in (baseline.get("workers", {}), baseline.get("evidence", {})) if run_id in known}
+    known = _lease_digest(disk) if not seen or _lease_digest(disk) in seen else next(iter(seen))
+    return _current_lease(mine, disk, known) is not mine
+
+
 def _merge_lease_records(
     mine: Mapping[str, Any],
     disk: Mapping[str, Any],
@@ -1753,10 +1787,12 @@ def _merge_evidence(
                 evidence[run_id] = theirs
             continue
         record = mine[run_id]
-        # An end another writer accounted for stays accounted for, and what another delivery of that name owes stays owed.
+        # What was added to it since stays, and so does what another delivery of that name owes. An end another writer
+        # accounted for stays accounted for; without a count nothing else says which of the two is the later one.
         if (
             is_other_delivery(record, theirs) or known.get(run_id) == _lease_digest(record)
-            or known.get(run_id) != _lease_digest(theirs)
+            or _lease_changes(record) < _lease_changes(theirs)
+            or known.get(run_id) != _lease_digest(theirs) and (run_id in known or not _lease_changes(theirs))
             and (_is_pinned_pruned_evidence(run_id, record) or not _is_pinned_pruned_evidence(run_id, theirs))
         ):
             evidence[run_id] = theirs
@@ -1868,6 +1904,8 @@ def _merge_disk_leases(
         if run_id in opened:
             return run_id not in workers  # What an earlier run of that name left is not about this one.
         on_file = disk_workers.get(run_id, disk_evidence.get(run_id))
+        if run_id in disk_workers and _lease_changes(mine[run_id]) < _lease_changes(on_file):
+            return False  # What was added to the lease since goes on file with it.
         if on_file is not None or run_id in workers:
             return not is_other_delivery(mine[run_id], on_file)
         return run_id not in loaded and not ended(run_id) and admits(mine[run_id], tracked=False)
@@ -1972,9 +2010,10 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 f"({_marker_paths(state_path, _status_file_path(config))})"
             )
         write_state_digest(config, migrated)
-    for run_id, record in (state.get("workers") or {}).items():
-        if _lease_digest(record) == _lease_digest(migrated["workers"].get(run_id)):
-            record[_LEASE_CHANGES] = _lease_changes(migrated["workers"][run_id])  # It has seen the latest one.
+    for mine, written in ((state.get("workers") or {}, migrated["workers"]), (_pruned_evidence(state), _pruned_evidence(migrated))):
+        for run_id, record in mine.items():
+            if isinstance(record, dict) and _lease_digest(record) == _lease_digest(written.get(run_id)):
+                record[_LEASE_CHANGES] = _lease_changes(written[run_id])  # It has seen the latest one.
     if isinstance(state, RuntimeState):
         state.on_disk = True
         state.opened.clear()
@@ -2097,9 +2136,13 @@ def _may_take_its_name(run_id: str, known: Mapping[str, Any] | None, launched: M
 def _has_left_for_good(known: Mapping[str, Any] | None) -> bool:
     """Whether nobody can speak for this run any more: its process reported its own end, and that was taken over.
 
-    Whoever reads the payload of an inbox can come back to it at any time.
+    Whoever reads the payload of an inbox can come back to it at any time, also
+    if that was a run of this name before this one.
     """
-    return known is not None and bool(known.get("consumed_result_id")) and known.get("mode") != "file_inbox"
+    return (
+        known is not None and bool(known.get("consumed_result_id")) and known.get("mode") != "file_inbox"
+        and not known.get("name_used_before")
+    )
 
 
 def run_was_dropped(state: Any, run_id: str) -> bool:
@@ -2139,7 +2182,7 @@ def open_worker_lease(
     alone does not say which of the two is meant, so the lease is marked and the
     reservation says it. What goes by the name alone, a receipt or an approval,
     would count for both: with ``name_has_traces`` there is some, and the name
-    cannot be used again.
+    cannot be used again, also if the file has forgotten the run it was.
 
     ``refusal`` says why the lease may not be taken, or None. It is asked with the
     state locked, so that nothing is saved between its answer and the lease; it
@@ -2155,7 +2198,7 @@ def open_worker_lease(
         workers = disk_state.setdefault("workers", {})
         if disk_state.on_disk and replace_run_id and not _is_launching(workers.get(replace_run_id)):
             raise RunAlreadyKnown(f"the reservation {replace_run_id} of run {run_id} is not open any more")
-        if disk_state.on_disk and _is_name_of_another_run(disk_state, run_id, replace_run_id):
+        if disk_state.on_disk and (name_has_traces or _is_name_of_another_run(disk_state, run_id, replace_run_id)):
             known = recorded_run(disk_state, run_id)
             if not replace_run_id or name_has_traces or not _may_take_its_name(run_id, known, worker_record):
                 raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
@@ -2179,19 +2222,21 @@ def persist_worker_lease(
     worker_record: dict[str, Any],
     *,
     refusal: Callable[[], str | None] | None = None,
+    beside: ContextManager[Any] | None = None,
     save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> bool:
     """Persist what became of a run on file, without overwriting unrelated disk state.
 
     Returns whether that is the current record now. It is not if the run is not
     on file any more, has ended, or went on since ``worker_record`` or ``state``
-    was loaded. ``refusal`` is as in ``open_worker_lease``.
+    was loaded. ``refusal`` is as in ``open_worker_lease``. If it goes by more
+    than the state, ``beside`` locks that; it is taken before the state's lock.
     """
     writer = save_fn or save_runtime_state
     state_path = _state_file_path(config)
     if state_path is None:
         return False
-    with _state_transaction(config, state_path, state):
+    with beside or nullcontext(), _state_transaction(config, state_path, state):
         _raise_if_refused(refusal)
         disk_state = _latest_state(config, state_path, state)
         workers = disk_state.setdefault("workers", {})
