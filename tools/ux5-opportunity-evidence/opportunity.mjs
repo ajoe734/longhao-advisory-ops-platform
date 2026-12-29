@@ -422,3 +422,281 @@ async function execute(page, api, trace, out, newPage) {
   await article.getByText("查看歷史結果").click();
   await take("history");
 }
+
+// A request is successful only in the expected order, on the right resource,
+// with the actual identity selected by the application and the expected CAS.
+function commands(spec, trace, posts) {
+  const keys = [], path = source(spec.code);
+  let revision = 1, version = 1;
+  if (posts.length !== spec.writes.length) return false;
+  return posts.every((row, index) => {
+    const { req, res } = row;
+    const action = req.action ?? "generate", generation = action === "generate";
+    const isCase = [recorded, "close_failed", "request_assessment", "recommend"].includes(action);
+    const success = generation ? 201 : 200;
+    const signature = (row.via === "ui" ? "" : "probe:") + action + (row.status === success ? "" : ":" + row.status);
+    const replay = trace.id === "conflict" && index === 4;
+    const stale = trace.id === "conflict" && index === 2;
+    const expected = isCase ? version - Number(stale || replay) : revision;
+    if (signature !== spec.writes[index] || row.match !== '"' + expected + '"' || !row.key ||
+        !uuid(row.key.replace(/^crm-source:/, "")) || keys.includes(row.key) !== replay) return false;
+    keys.push(row.key);
+    if (isCase) {
+      if (row.path !== endpoint(trace.object) || !seller(row.role)) return false;
+    } else {
+      const approver = (action === "approve" && row.status !== 403) || (generation && trace.id === "approved");
+      if (row.role !== (approver ? checker : manager) || row.path !== path + (generation ? "/generations" : "/rules") ||
+          req.number !== (generation && trace.id !== "approved" ? 1 : 2)) return false;
+    }
+    if (row.status !== success) return res.status === row.status && !!res.code;
+    if (row.headers["idempotency-replayed"] !== String(replay)) return false;
+    if (isCase) {
+      if (!replay) version++;
+      if (res.opportunity.id !== trace.object || res.opportunity.version !== version || res.opportunity.owner_id !== row.actor) return false;
+    } else if (!generation) {
+      if (action !== "draft") revision++;
+      if (res.revision !== revision || res.number !== 2 || row.actor !== (action === "approve" ? res.checker_id : res.maker_id)) return false;
+    }
+    return row.headers.etag === '"' + (isCase ? version : revision) + '"';
+  });
+}
+
+function target(trace, spec, expected, shot, calls) {
+  if (!shot || shot.name !== expected.name || shot.scope !== expected.scope ||
+      shot.file !== trace.id + "-" + expected.name + ".png" || !/^[0-9a-f]{64}$/.test(shot.sha256)) return false;
+  const { x, y, width, height, text, exposed } = shot.visible;
+  const object = expected.scope === panel || expected.name === "denied";
+  const history = expected.name === "history";
+  const route = history ? "/crm/funnel?source=S01&rule=2" : object ? detail(trace.object) : board;
+  const path = object ? endpoint(trace.object) : source(spec.code) + (history ? "/cohorts" : "");
+  const role = spec.screen === "S11.2" ? seller(shot.role) :
+    shot.role === (["scheduled", "approved", "history"].includes(expected.name) ? checker : manager);
+  if (!role || shot.route !== route || !Number.isInteger(shot.through) || shot.through > calls.length ||
+      !calls.slice(0, shot.through).some(row => row.via === "ui" && row.method === "GET" && row.role === shot.role && row.path === path)) return false;
+  return shot.language === "zh-TW" && shot.lang === "zh-Hant" && shot.zone === "Asia/Taipei" &&
+    same(shot.viewport, [1440, 900, 1]) && shot.sizes.length === 2 && shot.sizes.every(([w, client]) => client > 0 && w <= client + 1) &&
+    exposed === true && width > 0 && height > 0 && x >= 0 && y >= 0 && x + width <= 1441 && y + height <= 901 &&
+    text.includes(expected.text[0]) && expected.text.every(phrase => shot.text.includes(phrase)) &&
+    Object.entries(expected.controls).every(([label, state]) => same(shot.buttons.filter(([b]) => b === label),
+      state === "absent" ? [] : [[label, state]]));
+}
+
+export function evaluate(trace) {
+  const { id, shots, failures } = trace, spec = plan[id], checks = {};
+  const check = (name, predicate) => {
+    // Preserve the complete list of failed/missing observations on a partial run.
+    try { checks[name] = predicate() === true; }
+    catch (e) { if (!(e instanceof TypeError)) throw e; checks[name] = false; }
+  };
+  const calls = trace.calls.map(row => ({ ...row, req: parse(row.body), res: parse(row.raw) }));
+  const posts = calls.filter(r => r.method === "POST");
+  const path = source(spec.code);
+  const reads = calls.filter(r => r.method === "GET" && r.path === path && r.role === manager);
+  const views = reads.filter(r => r.via === "ui").map(r => r.res);
+  const first = views[0], final = calls.at(-1)?.res;
+  const result = index => posts.at(index).res;
+  const request = index => posts.at(index).req;
+  const shot = name => shots.find(s => s.name === name);
+  const caseReads = calls.filter(r => r.method === "GET" && r.path === endpoint(trace.object));
+  const shown = caseReads.filter(r => r.via === "ui" && r.status === 200).map(r => r.res);
+  check("正式來源與角色", () => first.source === spec.code && first.configuration === "synthetic" &&
+    calls.every(row => ["ui", "probe"].includes(row.via) && uuid(row.actor) && row.roles.includes(seller(row.role) ? "sales" : "sales_supervisor")
+      && [manager, checker, "sales", "sales-2"].includes(row.role) && ["GET", "POST"].includes(row.method)
+      && !!row.res && typeof row.raw === "string" && row.headers["content-type"].includes("json")
+      && (row.method === "POST" || row.status === 200 || (id === "pending" && row.status === 403 && row.path === endpoint(trace.object)))
+      && calls.every(other => (other.role === row.role) === (other.actor === row.actor))));
+  check("操作順序、物件、版本與冪等鍵", () => commands(spec, trace, posts));
+  check("請求失敗與畫面例外", () => !trace.errors.length && !trace.drop &&
+    (id === "conflict" ? failures.length === 1 && failures[0].key === posts[3].key &&
+      failures[0].method === "POST" && failures[0].path === posts[3].path && /CONNECTION_FAILED/i.test(failures[0].error) &&
+      same(posts.filter(p => p.lost), [posts[3]]) : !failures.length && !calls.some(p => p.lost)));
+  check("原圖清單", () => shots.length === spec.shots.length && unique(shots.map(s => s.sha256)) &&
+    shots.every((s, i) => !i || shots[i - 1].through <= s.through));
+  spec.shots.forEach((s, i) => check("畫面與操作元件 " + s.name, () => target(trace, spec, s, shots[i], calls)));
+
+  if (spec.screen === "S11.2") {
+    check("原案與承辦", () => {
+      const [row] = assigned(result(0).decisions);
+      return uuid(trace.object) && row.opportunity_id === trace.object && trace.customer === row.customer_id &&
+        shown.length > 0 && [...shown, final].every(r => r.opportunity.id === trace.object &&
+          r.opportunity.owner_id === row.owner_id && r.opportunity.customer_id === row.customer_id &&
+          r.current_contract_id === row.current_contract_id && uuid(r.current_contract_id) && r.original_service_active) &&
+        caseReads.at(-1).via === "probe" &&
+        caseReads.every(r => r.status !== 200 || r.actor === row.owner_id && r.headers.etag === '"' + r.res.opportunity.version + '"');
+    });
+  }
+  if (spec.screen === "S11.3") {
+    check("草稿未派案", () => result(0).status === "draft" && first.active_rule === 1 && !first.decisions.length &&
+      views.some(v => v.rules.at(-1).number === 2 && v.rules.at(-1).status === "draft" && !v.decisions.length));
+    if (id !== "purpose") check("試算樣本不寫入分派", () => result(1).status === "simulated" &&
+      result(1).simulation.candidates.length === 6 && views.some(v => v.rules.at(-1).status === "simulated" && !v.decisions.length));
+  }
+  switch (id) {
+    case "normal":
+      check("逐筆入選與分派", () => readySix(first.preview) && assigned(result(0).decisions).length === 6 &&
+        unique(result(0).decisions.map(r => r.opportunity_id)) && first.preview.every(p =>
+          p.checks.length > 0 && p.checks.every(c => c.passed) && result(0).decisions.some(d => d.signal_id === p.signal_id)));
+      check("清單開啟同筆商機", () => shown[0].opportunity.id === trace.object &&
+        result(0).decisions.some(r => r.opportunity_id === trace.object && r.customer_id === shown[0].opportunity.customer_id));
+      break;
+    case "empty":
+      check("來源可用且無候選", () => first.feed_state === "ready" && first.assignable && !!first.as_of &&
+        first.preview.length === 0 && first.decisions.length === 0);
+      break;
+    case "outage":
+      check("無法載入不當作零筆", () => first.feed_state === "unavailable" && !shot("outage").text.includes("本次規則沒有符合者"));
+      check("原批次恢復", () => reads[0].via === "probe" && readySix(views.at(-1).preview) &&
+        views.at(-1).feed_state === "ready" && same(reads[0].res.preview.map(r => r.signal_id), views.at(-1).preview.map(r => r.signal_id)));
+      break;
+    case "policy":
+      check("未核定禁止派案", () => !first.assignable && first.preview.length > 0 && first.blockers.includes("policy_parameters_pending")
+        && result(0).code === "policy_parameters_pending" && final.source === spec.code && !final.decisions.length);
+      break;
+    case "stop":
+      check("停止聯絡留存排除證據", () => {
+        const blocked = first.preview.find(r => r.reason === "outreach_suppressed");
+        return blocked.customer_id === trace.inputs.find(i => i.control === "stop").args[0] &&
+          blocked.checks.some(c => c.code === "contact_limits" && c.passed === false) &&
+          shot("stop").text.includes(blocked.customer_id.slice(0, 8)) && assigned(result(0).decisions).length === 5 &&
+          final.decisions.some(r => r.signal_id === blocked.signal_id && r.reason === blocked.reason && !r.opportunity_id && !!r.evaluated_at);
+      });
+      break;
+    case "pending":
+      check("非承辦讀寫均拒絕", () => caseReads.some(r => r.via === "ui" && r.status === 403 &&
+        r.res.code === "opportunity_not_owned" && r.actor === posts[1].actor && r.role === shot("denied").role) &&
+        result(1).code === "opportunity_not_owned" && shot("denied").panels === 0 && shot("pending").role !== shot("denied").role);
+      check("開案與拒絕無副作用", () => final.contacts.length === 0 && final.opportunity.version === 1 &&
+        !!final.consent_evidence_id && shot("pending").text.includes(final.demand.summary));
+      break;
+    case "waiting":
+      check("約定時間與重開原案", () => request(1).outcome === "deferred" && request(1).next_step === later &&
+        Date.parse(request(1).next_step_due_at) === Date.parse(result(1).next_step_due_at) &&
+        shown.some(r => r.next_step === later && r.opportunity.version === 2 && !!r.next_step_due_at));
+      check("確認需求、再評估與報價", () => request(2).need_summary === need && request(2).channel === "phone" &&
+        result(2).need_confirmed && result(3).assessment_requested_at && !result(3).allowed_actions.includes("recommend") &&
+        !!result(4).recommended_at && final.recommended_at === result(4).recommended_at &&
+        same(final.contacts.map(r => r.outcome), ["interested", "deferred"]) && final.opportunity.version === 5);
+      break;
+    case "complaint":
+      check("未結案阻擋聯絡與報價", () => shown[0].outreach_exclusion === "service_restricted" &&
+        shown[0].service_cases.some(r => r.id === trace.case && r.open) && shot(id).links.includes("#/support/" + trace.case) &&
+        !shown[0].allowed_actions.includes("record_outcome") && !shown[0].allowed_actions.includes("recommend"));
+      check("結案仍須再確認", () => final.outreach_exclusion === "need_reconfirmation_required" &&
+        final.service_cases.some(r => r.id === trace.case && !r.open) && !final.recommended_at && !final.contacts.length);
+      break;
+    case "declined":
+      check("只結束目標保留原契約", () => request(1).outcome === "declined" && result(1).failure_reason === "declined" &&
+        final.opportunity.state === "lost" && final.failure_reason === "declined" && final.allowed_actions.length === 0);
+      break;
+    case "conflict": {
+      const [, concurrent, stale, lost, replay] = posts;
+      check("舊版寫入被拒並比較最新差異", () => concurrent.req.next_step === other && concurrent.res.opportunity.version === 2 &&
+        stale.req.next_step === mine && stale.res.code === "stale_version" && stale.res.current_version === 2 &&
+        shown.some(r => r.opportunity.version === 2 && r.next_step === other && r.contacts.length === 1));
+      check("草稿保留、重套後才送", () => shot(id).draft === mine && shot("reapplied").draft === mine &&
+        shot("unknown").draft === mine && shot("recovered").draft === "" && stale.body === lost.body &&
+        calls.indexOf(lost) >= shot("reapplied").through && calls.indexOf(replay) >= shot("unknown").through);
+      check("查原操作不重複寫入", () => lost.actor === replay.actor && lost.body === replay.body && lost.key === replay.key &&
+        lost.match === replay.match && same(lost.res, replay.res) && final.opportunity.version === 3 &&
+        same(final.contacts, lost.res.contacts) && same(final.contacts.map(c => c.next_step), [mine, other]));
+      break;
+    }
+    case "draft":
+      check("試算後仍為原版", () => final.active_rule === 1 && !final.decisions.length &&
+        final.rules.at(-1).status === "simulated" && !final.rules.at(-1).checker_id);
+      break;
+    case "purpose":
+      check("用途未核准阻擋試算", () => first.data_uses.some(r => r.field === "portfolio_profit" && !r.approved) &&
+        request(0).data_fields.includes("portfolio_profit") && result(1).code === "data_use_not_approved");
+      check("移除後回可試算草稿", () => !request(2).data_fields.includes("portfolio_profit") &&
+        !final.rules.at(-1).data_fields.includes("portfolio_profit") && !shot("removed").text.includes("資料用途不符")
+        && !final.decisions.length);
+      break;
+    case "sample":
+      check("具名誤判與退回", () => {
+        const [row] = result(2).sample_review.rows;
+        return result(2).status === "sample_failed" && row.finding === "misjudged" && row.reason === mistake &&
+          request(2).sample[0].signal_id === row.signal_id && shot(id).text.includes(row.customer_id.slice(0, 8)) &&
+          result(3).code === "sample_review_required";
+      });
+      check("修訂清除過期樣本", () => result(4).status === "draft" && final.rules.at(-1).sample_review === null &&
+        final.rules.at(-1).simulation === null && !final.decisions.length && !shot("revised").text.includes("抽樣不合格"));
+      break;
+    case "approved":
+      check("禁止自批、另一主管核准", () => result(2).status === "submitted" && result(3).code === "maker_checker_violation" &&
+        result(4).status === "approved" && result(4).maker_id === posts[0].actor && result(4).checker_id !== result(4).maker_id &&
+        calls.some(r => r.role === checker && r.res.active_rule === 1 && r.res.rules.at(-1).status === "approved"));
+      check("生效後首批與歷史分母", () => {
+        const batch = result(5).decisions;
+        return batch.some(r => r.signal_id === trace.event && r.rule_number === 2 && uuid(r.opportunity_id)) &&
+          first.preview.length === 6 && first.preview.every(p => batch.some(r => r.signal_id === p.signal_id && r.rule_number === 1)) &&
+          calls.some(r => r.role === checker && r.res.active_rule === 2 && !!r.res.rules.at(-1).first_batch_at) &&
+          calls.some(r => r.path === path + "/cohorts" && [6, 1].every((count, i) =>
+            r.res.cohorts.filter(c => c.rule_number === i + 1).reduce((sum, c) => sum + c.assigned, 0) === count));
+      });
+  }
+  const missing = Object.keys(checks).filter(key => !checks[key]);
+  const status = trace.toolErrors.length ? "tool_error" : trace.issue?.kind ?? (missing.length ? "failed" : "passed");
+  return { id, screen: spec.screen, state: spec.state, status, checks,
+    reason: trace.toolErrors.join(" / ") || trace.issue?.reason || missing.join("、") };
+}
+
+async function collect(out, python) {
+  if (process.platform !== "win32" || process.env.GITHUB_ACTIONS !== "true") throw new Error("hosted Windows only");
+  const meta = JSON.parse(readFileSync(join(out, "run.json"), "utf8"));
+  const write = (id, data) => writeFileSync(join(out, id + ".json"), JSON.stringify(data, null, 2), { flag: "wx" });
+  const { chromium } = createRequire(resolve("apps/admin/package.json"))("playwright");
+  const browser = await chromium.launch({ channel: "msedge" });
+  try {
+    const cdp = await browser.newBrowserCDPSession();
+    const args = await cdp.send("Browser.getBrowserCommandLine");
+    const executable = win32.basename(args.arguments[0]).toLowerCase();
+    await cdp.detach();
+    if (executable !== "msedge.exe") throw new Error("Edge executable required");
+    write("browser", { meta, executable, version: browser.version(), os: process.platform });
+    for (const id of Object.keys(plan)) {
+      const trace = { meta, id, calls: [], shots: [], inputs: [], failures: [], errors: [], toolErrors: [] };
+      const pages = [];
+      let api;
+      async function newPage() {
+        const tab = await browser.newPage({
+          viewport: { width: 1440, height: 900 }, locale: "zh-TW", timezoneId: "Asia/Taipei", serviceWorkers: "block",
+        });
+        pages.push(tab);
+        await wire(tab, api, trace);
+        return tab;
+      }
+      try {
+        api = await backend(trace, python);
+        await execute(await newPage(), api, trace, out, newPage);
+      } catch (e) {
+        const kind = e instanceof MissingFixture ? "not_run" :
+          e instanceof ProductFailure || (e.name === "TimeoutError" && e.message.startsWith("locator.") &&
+            trace.calls.some(c => c.via === "ui" && c.status)) ? "failed" : "tool_error";
+        trace.issue = { kind, reason: String(e).slice(0, 1500) };
+        if (pages[0]) {
+          await pages[0].screenshot({ path: join(out, id + "-failure.png"), timeout: 5000 })
+            .catch(err => trace.toolErrors.push(String(err)));
+        }
+      } finally {
+        for (const page of pages) await page.close().catch(e => trace.toolErrors.push(String(e)));
+        if (api) await api.close().catch(e => trace.toolErrors.push(String(e)));
+        write(id, trace);
+        const row = evaluate(trace);
+        console.log(id, row.status, row.reason);
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [, , mode, out, python] = process.argv;
+  if (mode === "evaluate") {
+    const traces = JSON.parse(readFileSync(0, "utf8"));
+    console.log(JSON.stringify(Object.keys(plan).map(id => evaluate(traces[id] ??
+      { id, shots: [], calls: [], failures: [], toolErrors: [], errors: [], issue: { kind: "not_run", reason: "缺少情境原件" } }))));
+  } else if (mode === "collect") await collect(out, python);
+  else throw new Error("expected collect or evaluate");
+}
