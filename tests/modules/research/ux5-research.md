@@ -1300,3 +1300,20 @@ run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/re
 run_research_tests tests/modules/legendflow_delivery/test_ux5_{common_report_access,report_eligibility,redrive_preflight}.py
 run_research_tests -p tests.modules.research.lock_trace $q -k 'invalidates_old_actions or test_uc07_b or test_uc07_c_n01 or test_uc06_a_n01 or recovery_rejects_changed_advice'
 ```
+
+### 第九輪驗收結果與限制
+
+本輪相對 f74fd8c1 的變更為 apps/api/src/modules/{decision/research_port.py,research/{service,artifacts,signing}.py,legendflow_delivery/{plugin,service}.py}、qa/test_ux_v5_research.py 及本文。PR 共同基底仍是 eae02b94f4511613b7f58ab04f462a0bb86a3b3a，本機 fetch 時 origin/dev 為 42f437e2a5eee1d2d60ac67533b2b80d7e1fadfd。未改 API、事件、資料庫提案或正式 migration。後續僅補驗證記錄，完整候選 SHA 以同一 PR 的 handoff 為準。
+
+| 項目 | 執行與結果 |
+|---|---|
+| 1–3、6 | 上述第一組 ba4fc46a，26 過 230 未選，105 組鎖序零循環。末組 b4b5465f，19 過 153 未選，102 組鎖序零循環。含拒絕舊版及放行新版直接合規覆核、本人簽署待查、決策裁定與原建議內容驗證。 |
+| M05 原命令 | 47d414e8，`run_research_tests qa/test_ux_v5_decision.py -k 'original_event or version or withdrawn_source or after_publication or declined_case or usable_report or excluded_report'` 14 過 39 未選。 |
+| M06、M07、M09 | ba4fc46a 最初三組併跑，M06 與 M07 同名 conftest 載入衝突，收集 4 錯 exit 2。按上列分程序執行，53、73、76 過。均以合成身分、記憶體與模擬邊界驗證。 |
+| S06.1、S06.2、S07.1、S07.2 | 8702dc38 執行第八輪 S06、S07 與共用回歸列的完整 Node 指令與 tsc，454 過、取消與 TODO 各 0，TypeScript 通過。前端本輪無變動。JSDOM 不是實機瀏覽器驗收。 |
+| operational_acceptance_sha | 待同一候選獨審、完整 CI、合併及營運驗收。未驗正式 PG/RLS、跨程序復原、外部供應商、真實本人確認與公司簽章政策。 |
+| ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 與完整流程驗收。本 VM 禁止啟動產品、測試伺服器、Playwright 或 Compose。 |
+| 4–6 | 上述第二組 ba4fc46a，48 過 124 未選，105 組鎖序零循環。含重驗主件、附屬件、範圍與來源，錯摘要、改版、撤權、待裁定與恢復。 |
+| 文件、契約與資料 | 47d414e8 加本文結果，`python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py` 通過。14 模組 263 案，372 操作、723 schemas、82 事件、正例 676 反例 681，14 檔 2819 筆 SQL 語法。 |
+
+通過的本機檢查均退出 0，沒有略過。Python 部分組別出現 Starlette TestClient 棄用警告。各組測試有重疊，不相加。沒有呼叫正式通路或修改外部專案。
