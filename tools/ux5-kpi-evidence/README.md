@@ -129,3 +129,21 @@ A 的兩份原件各經 verify 核對後，日誌會先輸出 KPI_RECORD，再�
 母卡 UX5-KPI W05/W06 尚需接正式改善、派補與回讀。ComparisonResult 沒有回傳 selection、兩期名單、指標版本、來源與規則版本、帳務明細及品質四項。rule_conversion_rate 的 policy_state 可為 null。工具以同輪獨立來源快照交叉核對，無法證明比較回應自身綁定這些欄位。正式契約及 ComparisonSummary 仍須補齊。第二批只有成熟未轉換指派，沒有觀察期正式收入及成本清冊。兩期完整帳務、真實寫入、實際衝突與原鍵恢復仍待來源及宿主接通。治理核定及兩項母卡驗收維持未登錄。
 
 本次 64f70725 依上方重跑段執行 Python 14、Node 2、--sources --component 之正式比較正反例與 Node 3 項，全部退出 0，無跳過。
+
+## 312d2f40 退修後重新收證 A 與紀錄 B
+
+A `5372fca8bc66e0adc6d8996082ef5cb9b8787dd1` 的 [52437933923/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52437933923/attempts/1) 兩端各跑完三階段，正式比較正反例、離線測試、元件與上傳成功。兩端均只有 Verify against console digest 因完整流程未通過而失敗。B 只附本節，候選完整 SHA 取 #701 head 及 handoff。
+
+|通道與 job|原件|ZIP SHA256|
+|---|---|---|
+|[Chrome 162213526146](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52437933923/job/162213526146)|[18111145541](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52437933923/artifacts/18111145541)|`8ae702bdc3da650273b3fab4fa4a6ca1a9b29d05d1c2ee4fbd53ec5920370aaf`|
+|[Windows Edge 162213526632](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52437933923/job/162213526632)|[18109893271](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52437933923/artifacts/18109893271)|`9c3b03a00c4700ed21822fe37287cc23d5e2e22c5cae2da28c83b7c477359969`|
+
+兩包已下載，sha256sum --check、check_log、verify 核對原件及逐列日誌一致。以本頁 --pair 命令、52437933923-1、A 及下列摘要重驗，配對一致，完整流程因 incomplete UC-21-H 退出 1。兩端各 17 張圖（14 張相異），新增 N01-2-snapshot.png，請 Claude 逐張獨審。Edge 在三階段 browser exit 0 後關閉監聽時記錄 asyncio accept 的 WinError 995，收據及上傳均可讀。
+
+兩端各 8 passed、5 failed、3 not_run。N01-4 缺核對改善來源、dispatch 缺派補、N01-5 缺回讀入口。12/28 補件後基期及觀察期帳務仍 unavailable，replenished、N01-2 失敗。conflict、unknown、recover 缺合法前置工作或原請求未執行。UX5-KPI 接回上節契約與來源缺件，未登錄正式驗收。
+
+```kpi-record
+{"channel":"chrome","round":"52437933923-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"5372fca8bc66e0adc6d8996082ef5cb9b8787dd1","receipt":"561581944ec9b4e5d0eeae7d8889bb72e38bec6cdeebf73bd74d1cad2469ae57","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
+{"channel":"msedge","round":"52437933923-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"5372fca8bc66e0adc6d8996082ef5cb9b8787dd1","receipt":"1fd88a3647608b47e5d7c3b134d24fd9e7840ff7e08d0c5783d915aeee6f90bf","rows":[["E01","passed"],["N01-1","passed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-2","failed"],["N01-5","failed"]]}
+```
