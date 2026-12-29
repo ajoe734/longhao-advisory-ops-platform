@@ -769,6 +769,8 @@ class ReportSignatureService:
 
         def finalize(state: StoreState) -> ServiceResponse:
             request = state.signature_requests[(context.tenant_id, reserved_id)]
+            if request.status != "pending" or request.provider_transaction_id not in {None, handle.provider_transaction_id}:
+                raise ConflictError("the reserved session changed during creation", code="signature_session_changed")
             request.provider = handle.provider
             request.provider_transaction_id = handle.provider_transaction_id
             request.redirect_url = handle.redirect_url
@@ -797,11 +799,16 @@ class ReportSignatureService:
 
         def flag(state: StoreState) -> None:
             request = state.signature_requests.get((context.tenant_id, request_id))
-            if request is None or request.manual_review_flagged_at is not None:
+            if request is None or request.status != "pending":
                 return
-            request.manual_review_flagged_at = now
+            from .signing import observe
+
+            # A worker can flag the reservation while create_session is still running.
+            # Only this writer knows the call ended without returning its handle.
+            request.manual_review_flagged_at = request.manual_review_flagged_at or now
             request.version += 1
             request.updated_at = now
+            observe(state, request, context.actor_id, "create", "create_inconclusive", now)
             self._record_audit(
                 state, context, "request_analyst_signature", "signature_request", request.id, request.version,
                 correlation_id, "rejected", reason_code,

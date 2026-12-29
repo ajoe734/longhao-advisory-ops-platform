@@ -199,6 +199,11 @@ class SigningDesk:
                 if tenant == context.tenant_id and row.id != request.id and row.provider_transaction_id is not None
             }
             local_found, local_handle = found, handle
+            # A lookup racing an unfinished create cannot establish absence. Even
+            # after expiry, require a fresh lookup after the call has returned.
+            if (local_found == "not_found" and original.provider_transaction_id is None
+                    and (original.version != request.version or "create_inconclusive" not in _facts(state, request))):
+                local_found, local_handle = "unavailable", None
             if local_handle is not None and (
                 local_handle.provider_transaction_id in used_refs
                 or request.provider_transaction_id not in {None, local_handle.provider_transaction_id}
