@@ -308,6 +308,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             ]
         }
         bus_state = {
+            "repo": "ajoe734/pantheon",
             "processed_review_ids": [],
             "tasks": {
                 "LIN-001": {
@@ -347,7 +348,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             "GitHub PR approved via PR #12 by @ajoe734.",
             actor="Claude",
             expected={"candidate_sha": "abc123", "candidate_generation": "", "candidate_branch": "feature/lin-001",
-                      "pr": frozenset({"", "12"}), "status": github_bus.REVIEW_POLL_STATUSES},
+                      "pr": frozenset({"", "ajoe734/pantheon#12"}), "status": github_bus.REVIEW_POLL_STATUSES},
             extra_env={"REVIEWED_SHA": "abc123"},
         )
         self.assertEqual(bus_state["processed_review_ids"], ["review:999"])
@@ -5677,7 +5678,7 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
     def green(self, name="MIDDLE"):
         self.hubs[name].add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
 
-    def rebind(self):
+    def rebind(self, suffix=""):
         """The board's own way to name another PR for the same candidate and generation."""
         old = self.hubs["MIDDLE"]
         old.pr["state"] = "CLOSED"
@@ -5685,12 +5686,12 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         self.hubs["OLD"] = old
         self.hubs["MIDDLE"] = CardPR(8, old.pr["headRefOid"], old.pr["headRefName"], old)
         self.hubs["MIDDLE"].quick_run()
-        self.bind(8)
+        self.bind(8, suffix)
 
-    def bind(self, number):
+    def bind(self, number, suffix="", link=None):
         before = self.card("MIDDLE")["candidate_generation"]
         self.call("MIDDLE", "reconcile-candidate", "new PR", actor="Supervisor",
-                  PR_URL=f"https://github.com/{FakeGitHub.REPO}/pull/{number}")
+                  PR_URL=link or f"https://github.com/{FakeGitHub.REPO}/pull/{number}{suffix}")
         self.assertEqual(self.card("MIDDLE")["candidate_generation"], before)
 
     def unbound(self):
@@ -6054,6 +6055,282 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         self.assertIsNone(self.round())
         self.assertEqual(self.card("MIDDLE")["status"], "integrating")
         self.assertIn("third details", self.events("github_candidate_approved")[0]["message"])
+
+    LINK_ENDINGS = ("#issuecomment-567", "/", "/files", "?notification=1")
+
+    def test_a_link_to_a_place_inside_the_new_pr_names_that_pr(self):
+        """A longer link is not an empty one: what was read on #6 stays off a card that names #8."""
+        commands = {"CHANGES_REQUESTED": "reopen", "APPROVED": "approve", "COMMENTED": "note"}
+        for (state, command), bound, ending in itertools.product(commands.items(), (True, False), self.LINK_ENDINGS):
+            with self.subTest(state, bound=bound, ending=ending):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                if not bound:
+                    self.unbound()
+                self.review("MIDDLE", 70, state)
+                before = self.card("MIDDLE")
+                done = self.once(command, lambda: self.rebind(ending))
+                for _ in range(3):
+                    self.assertIsNone(self.round())
+                    card = self.card("MIDDLE")
+                    self.assertEqual([card.get(key) for key in ("status", "candidate_sha", "candidate_generation", "reviewed_sha")],
+                                     ["review", before["candidate_sha"], before["candidate_generation"], None])
+                    self.assertIn("/pull/8", card["pr_url"])
+                self.assertTrue(done)
+                self.assertEqual(self.events("note", "reopen"), [])
+                self.review("MIDDLE", 71, "CHANGES_REQUESTED")
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], "in_progress")
+
+    def test_a_card_moved_to_a_place_inside_the_new_pr_never_returns_to_the_old_one(self):
+        for green, ending in itertools.product((True, False), self.LINK_ENDINGS):
+            with self.subTest(green=green, ending=ending):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all()
+
+                def watch(args):
+                    if "/pulls/7/reviews" in args[1] and "OLD" not in self.hubs:
+                        self.rebind(ending)
+                        self.review("MIDDLE", 71, "CHANGES_REQUESTED")
+                    return False
+
+                self.offline = watch
+                self.assertIsNone(self.round())
+                self.assert_middle_waits(status="integrating", pr_url=self.hubs["MIDDLE"].pr["url"])
+                self.assertNotEqual(self.card("MIDDLE").get("ci_status"), "closed")
+                self.assertIsNone(self.round())
+                self.assert_middle_waits("review:71", status="in_progress")
+
+    UNCLEAR_LINKS = ("https://github.com/other/project/pull/6", "https://github.com/example/project/pull/6x",
+                     "https://github.com/example/project/issues/6", "PR 6")
+
+    def test_a_link_that_names_no_pr_of_this_repository_holds_only_its_own_card(self):
+        for (status, state), green, link in itertools.product(
+                (("review", "APPROVED"), ("review", "CHANGES_REQUESTED"), ("integrating", "CHANGES_REQUESTED")),
+                (True, False), self.UNCLEAR_LINKS):
+            with self.subTest(status=status, state=state, green=green, link=link):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all(middle_status=status)
+                self.assertIsNone(self.round()) if status == "review" else None
+                self.bind(0, link=link)
+                self.review("MIDDLE", 70, state)
+                before = self.card("MIDDLE")
+                for _ in range(3):
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE"), before)
+                self.assert_other_cards_were_served()
+                held, = self.events("github_candidate_pr_link_unclear")
+                self.assertEqual(held["task_id"], "MIDDLE")
+                self.assertIn(link, held["message"])
+                self.comment("MIDDLE", 80, "/approve")
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE"), before)
+                self.assertIn("was not applied", self.posted[0][1])
+                self.bind(6)
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+
+    def test_a_refused_change_request_of_the_previous_pr_does_not_hold_the_new_one(self):
+        for green in (True, False):
+            with self.subTest(green=green):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all()
+                self.review("MIDDLE", 70, "CHANGES_REQUESTED")
+                self.refuse = {"MIDDLE": ("reopen",)}
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                    self.assert_other_cards_were_served()
+                self.refuse = {}
+                self.hubs["MIDDLE"].reviews[0]["state"] = "DISMISSED"
+                self.rebind()
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                self.assertEqual(self.merged(), ["FIRST", "MIDDLE"] if green else ["FIRST"])
+                self.assertEqual(self.dispatched().count("MIDDLE"), 0 if green else 1)
+
+    def test_a_refused_change_request_still_holds_the_new_pr_that_has_its_own(self):
+        for green in (True, False):
+            with self.subTest(green=green):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all()
+                self.review("MIDDLE", 70, "CHANGES_REQUESTED")
+                self.refuse = {"MIDDLE": ("reopen",)}
+                self.assertIsNone(self.round())
+                self.rebind()
+                self.review("MIDDLE", 71, "CHANGES_REQUESTED")
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                    self.assert_other_cards_were_served()
+                    self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+                self.refuse = {}
+                self.assertIsNone(self.round())
+                self.assert_middle_waits("review:71", status="in_progress")
+
+    COMMANDS_ON_A_CANDIDATE = (("/approve", "review"), ("/approve", "integrating"), ("/deny", "review"),
+                               ("/retry", "review"), ("/retry", "integrating"))
+
+    def test_a_command_never_changes_a_candidate_whose_pr_is_on_another_branch(self):
+        """From the issue of the card itself, from another card's, and when the branch is wrong only now."""
+        for (body, status), moment in itertools.product(self.COMMANDS_ON_A_CANDIDATE, ("own", "other", "late", "unknown")):
+            with self.subTest(body=body, status=status, moment=moment):
+                self.build()
+                self.hand_off_all("codex2/middle" if moment in ("own", "other") else None, status)
+                self.assertIsNone(self.round())
+                hub = self.hubs["MIDDLE"]
+                if moment == "other":
+                    self.comment("LAST", 80, f"{body} middle")
+                else:
+                    self.comment("MIDDLE", 80, body)
+
+                def late(args):
+                    if moment in ("late", "unknown") and f"/issues/{hub.number}/comments" in args[1]:
+                        hub.pr["headRefName"] = "other/middle" if moment == "late" else None
+                    return False
+
+                self.offline = late
+                kept = ("status", "candidate_sha", "candidate_generation", "candidate_branch", "candidate_review_handoff",
+                        "reviewed_sha", "pr_url")
+                before = [self.card("MIDDLE").get(key) for key in kept]
+                self.assertIsNone(self.round())
+                self.assertEqual([self.card("MIDDLE").get(key) for key in kept], before)
+                self.assertEqual((before[0], bool(before[5])), (status, status == "integrating"))
+                (_, reply), = self.posted
+                self.assertIn(f"`{body}{' middle' if moment == 'other' else ''}` was not applied to `MIDDLE`", reply)
+                self.assertIn("PR #6", reply)
+                self.assertEqual(self.resumed, [])
+                self.assertIsNone(self.round())
+                self.assertEqual(len(self.posted), 1)
+                self.assert_other_cards_were_served(self.dispatched()[:-1])
+
+    def test_commands_work_again_on_the_right_branch_and_queries_always_do(self):
+        self.hand_off_all("codex2/middle", "review")
+        self.assertIsNone(self.round())
+        before = self.card("MIDDLE")
+        for comment_id, body in enumerate(("/status", "/recheck"), 80):
+            self.comment("MIDDLE", comment_id, body)
+        self.assertIsNone(self.round())
+        self.assertEqual(self.card("MIDDLE"), before)
+        self.assertEqual(len(self.posted), 2)
+        self.assertNotIn("not applied", "".join(text for _, text in self.posted))
+        self.handoff("MIDDLE")
+        self.comment("MIDDLE", 82, "/approve")
+        self.assertIsNone(self.round())
+        self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+        self.comment("MIDDLE", 83, "/retry")
+        self.assertIsNone(self.round())
+        self.assertEqual((self.card("MIDDLE")["status"], self.resumed), ("in_progress", ["MIDDLE"]))
+
+    def test_a_command_waits_while_github_is_offline_and_is_answered_when_its_pr_cannot_be_read(self):
+        for error in (github_bus.GitHubBusOffline("dial tcp"), github_bus.GitHubBusError("HTTP 502")):
+            with self.subTest(type(error).__name__):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.assertIsNone(self.round())
+                self.comment("MIDDLE", 80, "/approve")
+                reading, observe = [], github_bus.candidate_pr_observation
+
+                def watch(args):
+                    reading.extend([True] * ("/issues/6/comments" in args[1]))
+                    return False
+
+                def fail(repo, number):
+                    if reading:
+                        raise error
+                    return observe(repo, number)
+
+                self.offline = watch
+                with mock.patch.object(github_bus, "candidate_pr_observation", side_effect=fail):
+                    offline = self.round()
+                self.assertEqual(self.card("MIDDLE")["status"], "review")
+                self.assertIsNone(self.round(301))
+                if isinstance(error, github_bus.GitHubBusOffline):
+                    self.assertIn("dial tcp", offline)
+                    self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+                else:
+                    self.assertIsNone(offline)
+                    self.assertEqual(self.card("MIDDLE")["status"], "review")
+                    self.assertIn("was not applied", self.posted[0][1])
+                self.assertEqual(len(self.posted), 1)
+
+    def test_an_incomplete_review_row_releases_nothing_and_holds_only_its_own_card(self):
+        broken = ({"id": None}, {"id": "x"}, {"state": None}, {"state": "NEW_STATE"}, {"commit_id": 5}, {"body": 5},
+                  {"user": "human"}, {"user": None}, None)
+        for green, fields in itertools.product((True, False), broken):
+            with self.subTest(green=green, fields=fields):
+                self.build()
+                self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+                if green:
+                    self.green()
+                self.hand_off_all()
+                self.review("MIDDLE", 70, "CHANGES_REQUESTED")
+                rows = self.hubs["MIDDLE"].reviews
+                whole = rows[0]
+                rows[0] = {**whole, **fields} if fields else None
+                for _ in range(3):
+                    self.assertIsNone(self.round())
+                    self.assert_other_cards_were_served()
+                    self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+                self.assertEqual(self.bus_state()["processed_review_ids"], [])
+                self.assertEqual(len(self.events("github_reviews_incomplete")), 1)
+                rows[0] = whole
+                self.assertIsNone(self.round())
+                self.assert_middle_waits("review:70", status="in_progress")
+
+    def test_what_only_the_shared_list_knows_outlives_it(self):
+        """State of the version before this one: the card itself has no record, and is not read again in time."""
+        for kind, prefilled in itertools.product(("review", "command"), (True, False)):
+            with self.subTest(kind, prefilled=prefilled):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.green()
+                self.config["github_bus"]["auto_merge"]["enabled"] = False
+                self.assertIsNone(self.round())
+                if kind == "review":
+                    self.review("MIDDLE", 70, "APPROVED")
+                else:
+                    self.comment("MIDDLE", 80, "/approve")
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+                saved = self.bus_state()
+                saved["tasks"]["MIDDLE"].pop("handled", None)
+                name, key = ("processed_review_ids", "review:70") if kind == "review" else ("processed_comment_ids", "issue:80")
+                self.assertEqual(saved[name], [key])
+                if prefilled:
+                    saved[name] += [f"old:{number}" for number in range(github_bus.MAX_PROCESSED_IDS - 1)]
+                (self.root / "bus.json").write_text(json.dumps(saved))
+                if kind == "review":
+                    self.call("MIDDLE", "reopen", "more", actor="Codex2")
+                for number in range(1000, 1001 if prefilled else 1000 + github_bus.MAX_PROCESSED_IDS):
+                    if kind == "review":
+                        self.review("LAST", number, "DISMISSED")
+                    else:
+                        self.hubs["MIDDLE"].comments.append({"id": number, "body": "Thanks", "user": {"login": "human"}})
+                self.assertIsNone(self.round())
+                self.assertNotIn(key, self.bus_state()[name])
+                self.config["github_bus"]["auto_merge"]["enabled"] = True
+                if kind == "review":
+                    self.handoff("MIDDLE")
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                if kind == "review":
+                    self.assertEqual((self.card("MIDDLE")["status"], self.merged()), ("review", ["FIRST"]))
+                    self.assertEqual(len(self.events("github_candidate_approved")), 1)
+                    self.review("MIDDLE", 71, "APPROVED")
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.merged(), ["FIRST", "MIDDLE"])
+                else:
+                    self.assertEqual((len(self.posted), self.merged()), (1, ["FIRST", "MIDDLE"]))
+                    self.comment("MIDDLE", 81, "/status")
+                    self.assertIsNone(self.round())
+                    self.assertEqual(len(self.posted), 2)
 
 
 if __name__ == "__main__":
