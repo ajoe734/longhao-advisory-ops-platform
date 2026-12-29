@@ -19,10 +19,17 @@ for (const name of ["src", "tests/matching-host.mjs", "index.html", "package.jso
 symlinkSync(join(source, "node_modules"), join(admin, "node_modules"), "junction");
 const patch = fileURLToPath(new URL("./handoff/revocation-host.patch", import.meta.url));
 const apply = (...args) => execFileSync("git", ["apply", ...args, patch], { cwd: root, stdio: "pipe" });
-try {
-  apply("--whitespace=error");
-} catch {
-  apply("--reverse", "--check");
+// A live-host run must never repair the checkout before testing it.
+if (process.env.MATCHING_LIVE_HOST === "1") {
+  console.info("Testing the checked-out screen without applying the SERVICE patch");
+} else {
+  try {
+    apply("--whitespace=error");
+    console.info("Testing the proposed SERVICE patch in an isolated copy");
+  } catch {
+    apply("--reverse", "--check");
+    console.info("Testing the checked-out screen with the SERVICE change already present");
+  }
 }
 if (process.env.MATCHING_CHECK_TYPES === "1") {
   execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.app.json",
@@ -33,6 +40,7 @@ const { button, customer, noMatch, other, path, receipt, record, startMatching, 
 
 const application = "00000000-0000-0000-0000-00000000002a";
 const original = { id: noMatch.assessment_ref, customer_id: customer, application_id: application,
+  tenant_id: "00000000-0000-0000-0000-000000000001", kyc_submission_id: "00000000-0000-0000-0000-00000000003a",
   version: 2, state: "suitable", questionnaire_version: "questionnaire-a", rule_version: "rules-a",
   conditions: ["合成原案條件"], allowed_actions: ["assess_suitability"], assessed_at: noMatch.evaluated_at };
 const route = "/suitability/assessments/" + original.id;
@@ -50,7 +58,7 @@ function start(t, respond, hash = route) {
     const { url, method } = request;
     if (method !== "GET") return denied();
     if (url === "/api/v1/customers/" + customer + "/360") return Response.json({
-      customer: { id: customer, tenant_id: "00000000-0000-0000-0000-000000000001", display_name: "合成甲",
+      customer: { id: customer, tenant_id: original.tenant_id, display_name: "合成甲",
         version: 1, allowed_actions: [], updated_at: original.assessed_at },
       sources: [{ source: "profile", source_status: "available", items: [{ assessment_id: original.id }] }],
     });
@@ -199,6 +207,8 @@ test("原案重讀 404、客戶或版本不符及匹配 503 均維持遮蔽，�
     [() => assessment({ id: other }), "failed"],
     [() => assessment({ customer_id: other }), "failed"],
     [() => assessment({ application_id: other }), "failed"],
+    [() => assessment({ tenant_id: other }), "failed"],
+    [() => assessment({ kyc_submission_id: other }), "failed"],
     [() => assessment({ version: 3 }, '"3"'), "failed"],
     [() => assessment({}, '"7"'), "failed"],
   ]) {
