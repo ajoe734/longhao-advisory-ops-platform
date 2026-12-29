@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Callable
 from uuid import UUID
 
@@ -711,7 +712,8 @@ def recover_publication_reading(world: SyntheticWorld) -> None:
         publication = publishing.readable_publication(report, kind, ref, now, for_publication=payload["publication_id"])
         asset = world.assets.get(report.report_asset_id)
         if (not publication or publication.audience_snapshot_id != payload["audience_snapshot_id"]
-                or not asset or asset.sha256 != report.report_content_sha256):
+                or not asset or asset.asset_id != report.report_asset_id
+                or not sha256(asset.content.encode("utf-8")).hexdigest() == asset.sha256 == report.report_content_sha256):
             continue
         try:
             project_publication_to_m09(world, event)
