@@ -92,7 +92,7 @@ class Desk:
         assert done.status_code == 200, done.text
         return done.json()
 
-    def ready(self, decision, text="合成研究正文：估值與風險皆已揭露。", **extra):
+    def ready(self, decision, text="合成研究正文：估值與風險皆已揭露。", *, freeze=True, **extra):
         """A decision taken to a frozen package that waits for its signature."""
         path = f"{API}/review-cases/{decision['review_case_id']}"
         code = decision["event"]["instrument"]["instrument_code"]
@@ -102,7 +102,7 @@ class Desk:
                             f"【{code}】{decision['event']['portfolio']['portfolio_ref']} 合成對客訊號", **extra)
         assert scoped.status_code == 201, scoped.text
         self.approve(path, scoped.json()["versions"][0])
-        return path, self.freeze(path)
+        return path, self.freeze(path) if freeze else workspace(self.client, path).json()["versions"][0]
 
     def body(self, version):
         return {
@@ -1729,12 +1729,12 @@ def test_revision_restore_reading(desk, monkeypatch, stop):
     assert access.content_sha256(world.tenant_id, version["id"]) == (None if stop else version["report_content_sha256"])
 
 
-@pytest.mark.parametrize("mode", ["takeover", "roundtrip", "pending"])
+@pytest.mark.parametrize("mode", ["takeover", "roundtrip", "pending", "freeze"])
 def test_retry_assignment(desk, monkeypatch, mode):
     from tests.modules.research.test_ux5_review_subflow_behavior import _reassign_review_case, step
 
     client = TestClient(desk.client.app, raise_server_exceptions=False)
-    path, version = desk.ready(decision_handoff(client))
+    path, version = desk.ready(decision_handoff(client), freeze=mode != "freeze")
     _reassign_review_case(client, path, "analyst-2", key="first-assignment")
     before = workspace(client, path, actor="analyst-2")
 
@@ -1759,12 +1759,18 @@ def test_retry_assignment(desk, monkeypatch, mode):
         request = desk.sign(version).json()
     _reassign_review_case(client, path, "analyst", key="back-to-author")
     if not pending:
-        answered, issue_id = _answer_source(client, path, step)
+        _, issue_id = _answer_source(client, path, step)
         resolved = step(client, path, "issue-resolutions", {"issue_ids": [issue_id], "note": "已核對新來源"})
         assert resolved.status_code == 201, resolved.text
     _reassign_review_case(client, path, "analyst-2", key="second-assignment")
     again = workspace(client, path, actor="analyst-2").json()
-    if pending:
+    if mode == "freeze":
+        frozen = desk.post(f"/report-versions/{version['id']}/freeze", {
+            "report_content_sha256": version["report_content_sha256"], "bundle_manifest_sha256": version["bundle_manifest_sha256"],
+            "required_review_ids": [row["id"] for row in version["reviews"]], "canonicalization": "RFC8785",
+        }, actor="analyst-2", etag=f'"{version["version"]}"')
+        assert frozen.status_code == 409 and frozen.json()["code"] == "research_takeover_unconfirmed", frozen.text
+    elif pending:
         assert desk.answer(version, request) == "quarantined"
         assert desk.count() == (1, 0, 0)
     else:
@@ -1843,9 +1849,24 @@ def test_retry_evidence(desk, monkeypatch, mode):
         else:
             _interrupt_asset(patch, world, "ux4-research-draft-provenance" if mode == "provenance" else "ux5-research-issues")
         first = send()
+    assert first.status_code == 503
+    if mode == "return":
+        changed = judge(client, path, version, "approve", key="retry-review")
+        stale = judge(client, path, version, "return", key="new-review")
+        assert changed.status_code == 409 and stale.status_code == 412
+    elif mode == "close":
+        changed = step(client, path, "not-adopt", {"reason": "改用其他理由"}, key="retry-close", snapshot=before)
+        stale = step(client, path, "not-adopt", {"reason": "無法確認來源"}, key="new-close", snapshot=before)
+        assert changed.status_code == 409 and stale.status_code == 412
+    else:
+        unchanged = workspace(client, path).json()
+        assert unchanged["versions"] == (returned if mode == "revise" else before).json()["versions"]
+        assert unchanged["open_issues"][0]["state"] == ("open" if mode == "revise" else "answered")
+        if mode != "revise":
+            assert unchanged["report"] is None
     retry = send()
     assert retry.status_code == 201, (first.status_code, retry.text)
-    assert first.status_code in (201, 503)
+    assert retry.headers["Idempotency-Replayed"] == ("true" if mode in {"return", "close"} else "false")
     assert send().headers["Idempotency-Replayed"] == "true"
     result = retry.json()
     assert len(result["versions"]) == (2 if mode == "revise" else 1)
