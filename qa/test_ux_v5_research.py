@@ -2112,7 +2112,7 @@ def test_scope_committed_retry(desk, monkeypatch, fault):
         patch.setattr(desk, "client", TestClient(desk.client.app, raise_server_exceptions=False))
         failed = desk.scope(path, draft, checked, "合成對客建議進場")
     request = failed.request
-    assert failed.status_code in {500, 503}
+    assert failed.status_code == 503
     assert desk.client.post(request.url, headers={**dict(request.headers), "idempotency-key": "different-key"},
                             content=request.content).status_code == 412
     retry = desk.client.post(request.url, headers=request.headers, content=request.content)

@@ -15,7 +15,7 @@ from longhao_platform.synthetic_world import AssetRecord, SyntheticWorld
 from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.agora_review.domain import ActorContext as ReviewActorContext
 from modules.agora_review.domain import DomainError as ReviewDomainError
-from modules.report_signature.domain import ActorContext, ConflictError, DomainError, canonical_hash, wire_time
+from modules.report_signature.domain import ActorContext, ConflictError, DependencyUnavailableError, DomainError, canonical_hash, wire_time
 from modules.publication.domain import ActorContext as PublicationActorContext
 from modules.publication.domain import DomainError as PublicationDomainError
 
@@ -575,6 +575,7 @@ class ResearchWorkbench:
     def _review_types(self, principal: Principal, scope: Scope, version, reviews) -> list[str]:
         actor = str(principal.actor_id)
         if (not self._editable(scope) or version.created_by == actor or version.status not in REVIEWABLE
+                or self._source_changes(scope, version)
                 or any(row.decision == "reject" for row in reviews)
                 or self._denial(scope.case, actor, self._instruments(scope.case), writer=False)):
             return []
@@ -583,7 +584,10 @@ class ResearchWorkbench:
 
     @staticmethod
     def _etag(scope: Scope, report) -> int:
-        return scope.case.version + (report.version if report is not None else 0)
+        # Only adopted M05 replacements advance the research basis. A source
+        # query or an unfinished decline must not invalidate its own retry.
+        replacements = len(scope.origin.superseded_versions) if scope.origin else 0
+        return replacements + scope.case.version + (report.version if report is not None else 0)
 
     def get(self, principal: Principal, case_id: str, selected_id: str | None = None, base_asset_id: str | None = None):
         with self._lock:
@@ -761,7 +765,7 @@ class ResearchWorkbench:
             except PlatformError as exc:
                 value["adoption_blocker"] = exc.detail
         # The wire contract requires a positive decimal ETag. Historical views use a
-        # separate range above any sum of the two PostgreSQL integer row versions.
+        # separate range above any sum of the row versions and adopted replacements.
         etag = self._etag(scope, report)
         return value, etag if selected is current else 10**17 + etag
 
@@ -871,6 +875,8 @@ class ResearchWorkbench:
         if current is None or current.research_intake_only:
             return None
         stop = self.signing_stop(scope.case, current, signing=False)
+        if not stop and self._source_changes(scope, current):
+            stop = ("decision_version_changed", "來源已更新，請比對新版後重新覆核。")
         ready = (current.status == "in_review" and self._editable(scope) and not stop
                  and not self._requirement(current, reviews)["missing"])
         return {
@@ -1039,7 +1045,7 @@ class ResearchWorkbench:
                 case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, scope.case.id])
                 scope = replace(scope, case=case, origin=self._origin(case))
             value, etag = self._view(principal, scope, selected_id)
-        except TimeoutError as exc:
+        except (OSError, DependencyUnavailableError) as exc:
             raise PlatformError(503, "RESEARCH_RECEIPT_PENDING", "已儲存，請用原操作重新取得結果。", retryable=True) from exc
         self._replays[key] = (fingerprint, deepcopy(value), etag)
         del self._pending_views[key]
@@ -1580,7 +1586,7 @@ class ResearchWorkbench:
                     "supersedes_version_id": version.id,
                 }, expected_version=report.version, idempotency_key=report_key, link_recommendations=link_recommendations,
                     correlation_id=correlation)).data
-            except TimeoutError as exc:
+            except (OSError, DependencyUnavailableError) as exc:
                 self._pending_views[replay_key] = fingerprint
                 raise PlatformError(503, "RESEARCH_PUBLICATION_LINK_UNCONFIRMED", "建議版本待確認，請重試原操作。", retryable=True) from exc
             except (DomainError, PublicationDomainError) as exc:
