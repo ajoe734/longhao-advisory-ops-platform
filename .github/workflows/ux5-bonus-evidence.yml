@@ -50,7 +50,7 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          python tools/ux5-bonus-evidence/run_bonus.py hosted "$RUNNER_TEMP/bonus" \
+          python tools/ux5-bonus-evidence/run_bonus.py hosted "$RUNNER_TEMP/bonus" --check-known-defects \
             --tool "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

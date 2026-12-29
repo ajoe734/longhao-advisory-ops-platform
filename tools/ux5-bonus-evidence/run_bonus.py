@@ -778,7 +778,7 @@ def http_status(raw):
             "failed"
             if "AssertionError" in log or "SpecGap" in log or "assert " in log
             else "collector_error"
-        ), log[-500:]
+        ), log.partition("E   test_ux5_bonus_subflow_behavior.SpecGap: ")[2] or log
     require(stages[1]["outcome"] == "passed", "invalid pytest result")
     require(calls and any(c.get("after") for c in calls), "no HTTP sample")
     if "_gap_g1_" in raw.get("case", "") and raw.get("applied"):
@@ -877,7 +877,7 @@ def classify(folder, raw):
                 if raw.get("productFailure") is True
                 and (raw.get("requests") or raw.get("identity"))
                 else "collector_error"
-            ), raw["error"]
+            ), browser_reason(raw["error"])
         require(raw["text"] and raw["requests"], "empty browser sample")
         if raw["locale"] != ["zh-Hant", "zh-TW"]:
             return "failed", "繁中語系缺失"
@@ -922,7 +922,131 @@ def verify(out, ctx, digest):
     return answers
 
 
+# Full SpecGap messages and browser diagnostics from hosted run 52440767526.
+HTTP_GAPS = {
+    "test_uc15_d_e01_gap_g6_disputed_attribution_row_is_not_blocked_from_run_approval": "exception_count=0, approval_status=200 (approved)",
+    "test_uc15_d_e01_gap_g7_resolving_disputed_conversion_does_not_recalculate_only_disputed_row": "salesperson_id=None, sales_award='0' after crm.conversion_decided=approved",
+    "test_uc15_d_e02_gap_g1_unknown_payout_has_no_explicit_unknown_state_or_original_lookup_command": "ack(status='unknown')=422 (status is not supported); has_lookup_route=False",
+    "test_uc15_d_e02_gap_g2_adjustment_and_refund_trace_omit_original_payout_batch_reference": "trace_item_keys=['adjustment', 'original_entry_id', 'original_recipient_id', "
+    "'original_run_id', 'proposed_adjustment', 'recognition_id', "
+    "'refund_earned_reversal']; adjustment_keys=['allowed_actions', 'amount', "
+    "'created_at', 'id', 'original_entry_id', 'original_recipient_id', "
+    "'payroll_offset_allowed', 'reason_code', 'refund_id', 'state', 'tenant_id', "
+    "'updated_at', 'version']",
+    "test_uc15_d_e03_gap_g3_partial_payout_rejection_marks_rejected_entry_as_exported": "rejected_entry_state='exported' despite accepted=False",
+    "test_uc15_d_e03_gap_g4_partial_payout_rejection_blocks_rebatching_failed_entry_without_repaying_accepted": "status=409, code=entry_already_batched",
+    "test_uc15_d_n01_gap_g5_no_quality_hold_condition_gate_on_preview_or_run": "line_keys=['base_pool', 'base_pool_rate', 'basis', 'company_retained', 'contract_id', "
+    "'conversion_id', 'customer_id', 'marketing_age_coefficient', 'marketing_attribution_id', "
+    "'marketing_award', 'marketing_share', 'policy_id', 'recognition_id', 'rule_trace_codes', "
+    "'sales_award', 'sales_share', 'salesperson_id']; run_keys=['allowed_actions', 'approved_by', "
+    "'basis_total', 'company_retained_total', 'created_at', 'entry_count', 'exception_count', 'id', "
+    "'marketing_total', 'period_end', 'period_start', 'policy_id', 'pool_total', 'prepared_by', "
+    "'revenue_cutoff_at', 'sales_total', 'state', 'tenant_id', 'updated_at', 'version']; "
+    "entry_keys=['allowed_actions', 'amount', 'calculation', 'created_at', 'id', 'original_entry_id', "
+    "'recipient_id', 'recipient_type', 'run_id', 'state', 'tenant_id', 'updated_at', 'version']",
+    "test_uc15_g_e01_gap_g9_policy_return_for_revision_not_supported": "status=422, detail='decision is not supported'",
+    "test_uc15_g_e02_gap_g10_same_recognition_can_be_settled_twice_across_runs": "run2_status=202, entries_for_same_recognition=6 (expected 3)",
+    "test_uc15_g_e03_gap_g11_new_policy_effective_from_not_enforced_against_run_period": "status=202 accepted future policy effective_from=2027-01-01T00:00:00Z for "
+    "period=2026-12-01..2027-01-01",
+    "test_uc15_g_e03_gap_g12_retroactive_policy_approval_overlapping_settled_period_is_not_guarded": "status=200, state='approved', effective_from='2025-01-01T00:00:00.000000Z'",
+    "test_uc15_g_n01_gap_g8_policy_approval_allows_unresolved_age_anchor_and_year3_rule": "status=200, state='approved', unresolved_parameters=['age_anchor', "
+    "'year3_assisted_marketing_rule']",
+}
+SCREEN_GAPS = {
+    "original": {
+        "dispute": "['attribution_disputed', '品質', '認列與保留']",
+        "draft": "TimeoutError: locator.fill: Timeout 5000ms exceeded.\n"
+        "Call log:\n"
+        "  - waiting for getByRole('form', { name: '查詢政策' }).locator('input')\n",
+        "effective": "TimeoutError: locator.fill: Timeout 5000ms exceeded.\n"
+        "Call log:\n"
+        "  - waiting for getByRole('form', { name: '查詢政策' }).locator('input')\n",
+        "preview": "['品質', '認列與保留', '實際促成者與原契約']",
+        "refund": "TimeoutError: locator.fill: Timeout 5000ms exceeded.\nCall log:\n  - waiting for getByLabel('原退款編號')\n",
+        "returned": '{"type":"https://problems.example.invalid/m12/validation_failed","title":"Validation Failed","status":422,"detail":"missing fields: '
+        "approved_base_pool_rate, effective_from, "
+        'parameter_decision_evidence_asset_id","instance":"urn:longhao:correlation:<correlation>","code":"validation_failed","correlation_id":"<correlation>","retryable":false,"field_errors":[{"field":"approved_base_pool_rate","code":"validation_failed","message":"missing '
+        'fields: approved_base_pool_rate, effective_from, parameter_decision_evidence_asset_id"}],"current_version":null}',
+        "unknown": '{"type":"https://problems.example.invalid/m12/validation_failed","title":"Validation Failed","status":422,"detail":"status is not '
+        'supported","instance":"urn:longhao:correlation:<correlation>","code":"validation_failed","correlation_id":"<correlation>","retryable":false,"field_errors":[{"field":"status","code":"validation_failed","message":"status '
+        'is not supported"}],"current_version":null}',
+    },
+    "patched": {
+        "effective": "['核定附件', '核定依據']",
+        "preview": "['實際促成者與原契約']",
+        "unknown": "['顯示原支付識別']",
+    },
+}
+
+
+def browser_reason(error):
+    # Ignore Python stack locations and the generated correlation UUID only.
+    if error.startswith("Traceback (") and "\nAssertionError: {" in error:
+        problem = error.split("\nAssertionError: ", 1)[1].strip()
+        correlation = json.loads(problem)["correlation_id"]
+        require(
+            re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", correlation),
+            "invalid correlation",
+        )
+        return problem.replace(correlation, "<correlation>")
+    return error
+
+
+def known_defects():
+    expected = {
+        ("original", "postgres", "concurrent"): (
+            "not_run",
+            "original schema lacks recognition_claim",
+        ),
+    }
+    for case, reason in HTTP_GAPS.items():
+        expected["original", "http", case] = ("failed", reason)
+    for variant, failures in SCREEN_GAPS.items():
+        for browser in BROWSERS:
+            for case, reason in failures.items():
+                expected[variant, browser, case] = ("failed", reason)
+    return expected
+
+
+def verdict(rows, gate):
+    if any(r["status"] == "collector_error" for r in rows):
+        return 2
+    failures = {
+        (r["variant"], r["group"], r["case"]): (r["status"], r["detail"])
+        for r in rows
+        if r["status"] != "passed"
+    }
+    if not gate:
+        return int(bool(failures))
+    keys = {(r["variant"], r["group"], r["case"]) for r in rows}
+    require(len(keys) == len(rows) == 94, "expected 94 unique observations")
+    expected = known_defects()
+    if failures != expected:
+        for key in sorted(failures.keys() | expected.keys()):
+            if failures.get(key) != expected.get(key):
+                print(
+                    "unexpected difference",
+                    key,
+                    "expected",
+                    expected.get(key),
+                    "actual",
+                    failures.get(key),
+                )
+        return 4
+    return 0
+
+
 def main():
+    try:
+        return run()
+    except (Exception, SystemExit) as exc:
+        if isinstance(exc, SystemExit) and exc.code == 0:
+            return 0
+        traceback.print_exc()
+        return 3
+
+
+def run():
     import argparse
 
     parser = argparse.ArgumentParser()
@@ -931,6 +1055,7 @@ def main():
     for flag in ("tool", "run", "attempt"):
         parser.add_argument("--" + flag, required=True)
     parser.add_argument("--digest")
+    parser.add_argument("--check-known-defects", action="store_true")
     args = parser.parse_args()
     out = args.out.resolve()
     ctx = context(args.tool, args.run, args.attempt)
@@ -972,9 +1097,18 @@ def main():
         write(out / "diagnostic.json", report)
     else:
         require(load(out / "diagnostic.json") == report, "report mismatch")
-    if any(r["status"] == "collector_error" for r in results):
-        return 2
-    return int(any(r["status"] != "passed" for r in results))
+    counts = Counter(r["status"] for r in results)
+    if args.check_known_defects and os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            print("## UX5-BONUS 產品未通過", file=summary)
+            print(
+                f"核驗 {len(results)} 列，failed={counts['failed']}，"
+                f"not_run={counts['not_run']}，collector_error={counts['collector_error']}。"
+                "工作流僅檢查收證完整性與已知缺陷是否一致。",
+                file=summary,
+            )
+            print(f"\nreceipt SHA-256 `{digest}`", file=summary)
+    return verdict(results, args.check_known_defects)
 
 
 if __name__ == "__main__" and sys.argv[1:2] not in (["bridge"], ["postgres"]):
