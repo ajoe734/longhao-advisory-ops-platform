@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import common
 import github_bus
 from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, resolve_dispatch_target
 from control_plane.usecases.task_board_commands import TaskBoardCommandExecutor, run_task_board_command
@@ -8107,6 +8108,201 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         self.hubs["MIDDLE"].reviews.append(lost)
         self.assertIsNone(self.round())
         self.assertEqual(self.card("MIDDLE")["status"], "in_progress")
+
+    def tick(self):
+        self.now += timedelta(seconds=5)
+
+    def first_handoff(self, seen=True):
+        """MIDDLE waits for its reviewer; its PR is on another branch, so none of its reviews was read yet."""
+        self.build()
+        self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+        self.hand_off_all("codex2/middle", "review")
+        if seen:
+            self.assertIsNone(self.round())
+        self.tick()
+        return self.hubs["MIDDLE"].pr["headRefOid"]
+
+    def failed_handoff(self):
+        """The board cannot be saved, and the activity log keeps the handoff."""
+        path = Path(self.config["paths"]["status_file"]).resolve().parent
+        module = github_bus._load_task_board_module(path, github_bus.TASK_BOARD_SCRIPT)
+        before = self.card("MIDDLE")
+        with mock.patch.object(module, "write_current_work", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(AssertionError):
+                self.handoff("MIDDLE")
+        self.assertEqual(self.card("MIDDLE"), before)
+        self.assertEqual(self.events("candidate_handoff")[-1]["candidate_sha"], self.hubs["MIDDLE"].pr["headRefOid"])
+
+    def rotate_log(self):
+        with mock.patch.object(common, "ACTIVITY_LOG_MAX_BYTES", 1), mock.patch.object(common, "ACTIVITY_LOG_KEEP_LINES", 1):
+            for _ in range(2):
+                common.write_activity_log(self.config, {"type": "test_rotation", "task_id": "LAST", "message": "rotate"})
+        self.assertEqual(self.events("candidate_handoff"), [])
+
+    def assert_review_was_for_an_earlier_handoff(self, said=1):
+        """Nothing of the review reaches this handoff, however often GitHub is asked."""
+        before = self.card("MIDDLE")
+        for _ in range(2):
+            self.assertIsNone(self.round())
+        card = self.card("MIDDLE")
+        self.assertEqual((card["status"], card["candidate_generation"]), ("review", before["candidate_generation"]))
+        self.assertNotIn(" via PR #6", card["next"])
+        self.assertEqual((self.dispatched().count("MIDDLE"), {"MIDDLE", "OLD"} & set(self.merged())), (0, set()))
+        self.assertEqual(self.events("github_candidate_approved", "reopen"), [])
+        self.assertEqual(len(self.events("github_review_not_applied")), said)
+
+    def test_a_review_for_an_earlier_handoff_stays_one_while_the_card_names_another_pr(self):
+        for state, change in itertools.product(self.REVIEW_RESULTS, ("unusable link", "other PR")):
+            with self.subTest(state=state, change=change):
+                self.first_handoff()
+                self.review("MIDDLE", 70, state)
+                self.tick()
+                self.handoff("MIDDLE")
+                self.when(lambda args: "/pulls/6/reviews" in args[1], lambda: (
+                    self.rebind() if change == "other PR" else self.bind(0, link=self.UNCLEAR_LINKS[0])))
+                self.assertIsNone(self.round())
+                self.offline = None
+                self.tick()
+                if change == "other PR":
+                    self.rebind_back()
+                else:
+                    self.bind(6)
+                    self.green()
+                self.assert_review_was_for_an_earlier_handoff()
+
+    def test_a_review_whose_commit_is_known_late_is_told_apart_by_its_time_too(self):
+        """Submitted for the first handoff of A and read without its commit while B was the candidate."""
+        for state, given in itertools.product(self.REVIEW_RESULTS, ("for the first", "for the next")):
+            with self.subTest(state=state, given=given):
+                sha = self.first_handoff()
+                if given == "for the first":
+                    self.review("MIDDLE", 70, state)
+                    self.tick()
+                self.new_head()
+                self.handoff("MIDDLE")
+                if given == "for the next":
+                    self.tick()
+                    self.review("MIDDLE", 70, state)
+                row, = self.hubs["MIDDLE"].reviews
+                row["commit_id"] = None
+                self.assertIsNone(self.round())
+                self.tick()
+                self.hubs["MIDDLE"].pr["headRefOid"] = row["commit_id"] = sha
+                self.handoff("MIDDLE")
+                if given == "for the first":
+                    self.green()
+                    self.assert_review_was_for_an_earlier_handoff()
+                else:
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+                    self.assertEqual(self.bus_state()["processed_review_ids"], ["review:70"])
+
+    def test_a_handoff_the_board_could_not_save_does_not_come_between_two_of_the_same_sha(self):
+        """With the board's list of handoffs full, it cannot be told from one that was saved: nothing is applied then either."""
+        for state, saved, full, green in itertools.product(self.REVIEW_RESULTS, (False, True), (False, True), (True, False)):
+            if saved and (full or green):
+                continue
+            with self.subTest(state=state, saved=saved, full=full, green=green):
+                sha = self.first_handoff()
+                self.config["supervisor"] = {"handoff_keep_count": 0 if full else 200}
+                self.new_head()
+                if saved:
+                    self.handoff("MIDDLE")
+                else:
+                    self.failed_handoff()
+                self.tick()
+                self.hubs["MIDDLE"].pr["headRefOid"] = sha
+                self.review("MIDDLE", 70, state)
+                self.tick()
+                self.handoff("MIDDLE")
+                if green:
+                    self.green()
+                if saved:
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+                    self.assertEqual(self.events("github_review_not_applied"), [])
+                else:
+                    self.assert_review_was_for_an_earlier_handoff()
+
+    def test_a_review_from_before_the_activity_log_begins_counts_only_for_a_handoff_that_is_known(self):
+        """The handoff it was submitted for is no longer in the log: the bus saw it, saw none, or saw only one before it."""
+        for state, seen in itertools.product(self.REVIEW_RESULTS, ("it", "none", "one before", "both")):
+            with self.subTest(state=state, seen=seen):
+                sha = self.first_handoff(seen=seen != "none")
+                if seen in ("one before", "both"):
+                    self.new_head()
+                    self.handoff("MIDDLE")
+                    self.tick()
+                self.review("MIDDLE", 70, state)
+                if seen == "both":
+                    # Its commit is not the candidate yet, so it is for the next handoff of it.
+                    self.hubs["MIDDLE"].reviews[0]["commit_id"] = sha
+                    self.assertIsNone(self.round())
+                self.tick()
+                if seen == "one before":
+                    self.handoff("MIDDLE")
+                self.rotate_log()
+                self.tick()
+                if seen == "both":
+                    self.hubs["MIDDLE"].pr["headRefOid"] = sha
+                if seen != "one before":
+                    self.handoff("MIDDLE")
+                if seen == "both":
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+                    continue
+                self.green()
+                self.assert_review_was_for_an_earlier_handoff()
+                # What is submitted for this handoff counts.
+                self.hubs["MIDDLE"].reviews.clear()
+                self.review("MIDDLE", 71, state)
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+
+    def test_a_change_request_for_a_handoff_made_while_the_reviews_are_read_holds_when_github_takes_it_back(self):
+        """GitHub leaves it out of its next answers, or shows it as it was before it was submitted."""
+        fields = {"known": {}, "no commit": {"commit_id": None}, "no state": {"state": None}}
+        for then, lacks, green in itertools.product(("left out", "pending"), fields, (True, False)):
+            for end in ("back", "dismissed", "handed off again"):
+                with self.subTest(then=then, lacks=lacks, green=green, end=end):
+                    self.build()
+                    self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+                    self.hand_off_all(middle_status="review")
+
+                    def act():
+                        self.tick()
+                        self.new_head()
+                        self.handoff("MIDDLE")
+                        self.tick()
+                        self.review("MIDDLE", 70, "CHANGES_REQUESTED")
+                        self.hubs["MIDDLE"].reviews[0].update(fields[lacks])
+                        self.tick()
+                        self.approve("MIDDLE")
+                        if green:
+                            self.green()
+
+                    self.when(lambda args: "/pulls/6/reviews" in args[1], act)
+                    self.assertIsNone(self.round())
+                    self.offline = None
+                    rows = self.hubs["MIDDLE"].reviews
+                    whole = {**rows[0], "commit_id": self.hubs["MIDDLE"].pr["headRefOid"], "state": "CHANGES_REQUESTED"}
+                    rows[:] = [] if then == "left out" else [{**rows[0], "state": "PENDING"}]
+                    for _ in range(2):
+                        self.assertIsNone(self.round())
+                        self.assertEqual((self.card("MIDDLE")["status"], self.merged(), self.dispatched()),
+                                         ("integrating", ["FIRST"], ["LAST"]))
+                    self.assertEqual(len(self.events("github_change_request_missing")), 1)
+                    if end == "handed off again":
+                        self.tick()
+                        self.handoff("MIDDLE")
+                        self.approve("MIDDLE")
+                    else:
+                        rows[:] = [whole if end == "back" else {**whole, "state": "DISMISSED"}]
+                    for _ in range(2):
+                        self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"] == "in_progress", end == "back")
+                    self.assertEqual("MIDDLE" in self.merged(), green and end != "back")
+                    self.assertEqual(self.dispatched().count("MIDDLE"), int(not green and end != "back"))
 
     def test_a_command_whose_pr_is_seen_on_another_branch_is_refused_for_good(self):
         """The process ends anywhere after GitHub named that branch; the PR is back on its branch when the bus starts again."""

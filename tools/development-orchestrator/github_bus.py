@@ -18,6 +18,7 @@ from urllib.parse import quote
 from common import (
     ROOT,
     SOURCE_ROOT,
+    activity_log_archive_dir,
     agent_config_for,
     command_exists,
     config_path,
@@ -133,7 +134,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("candidate_branch_hold"),
                 entry.get("board_refusals"),
                 entry.get("review_attempts"),
-                entry.get("reviews_awaiting_handoff"),
+                entry.get("handoffs"),
                 entry.get("candidate_pr_link_unclear"),
                 entry.get("candidate_pr"),
             )
@@ -3056,36 +3057,128 @@ def command_basis(bus_state: dict[str, Any], repo: str, task: dict[str, Any]) ->
     return {**basis, "pr": pr_identity(repo, number) if number else card_value(task, "pr")}
 
 
-def logged_history(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """For every card in the activity log: time and SHA of its handoffs, and when the board last reconciled it since.
+def logged_history(config: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], datetime | None]:
+    """For every card in the activity log: its handoffs, and when the board last reconciled it since.
 
-    Only a reconcile can name another PR without a new handoff, and on a blocked card this log alone has its time.
-    The board's own list of handoffs has no SHA, and names reassignments too.
+    A handoff is its time, SHA and sender. The board's own list has no SHA, and names reassignments too. Only a
+    reconcile can name another PR without a new handoff, and on a blocked card this log alone has its time.
+    Also since when the log has them all: None is from the start, but its beginning may have moved to an archive.
     """
     found: dict[str, dict[str, Any]] = {}
+    first, never, readable = None, datetime.max.replace(tzinfo=timezone.utc), True
     try:
-        with config_path(config, "activity_log").open(encoding="utf-8", errors="replace") as lines:
+        log = config_path(config, "activity_log")
+    except KeyError:
+        return {}, None
+    try:
+        with log.open(encoding="utf-8", errors="replace") as lines:
             for line in lines:
-                if '"candidate_' not in line:
+                if first and '"candidate_' not in line:
                     continue
                 try:
                     row = json.loads(line)
                 except ValueError:
+                    readable = readable and '"candidate_handoff"' not in line
                     continue
+                first = first or _parse_iso(row.get("ts"))
                 kind, card = row.get("type"), str(row.get("task_id"))
                 if kind == "candidate_handoff":
+                    at = _parse_iso(row.get("ts"))
+                    readable = readable and at is not None
                     history = found.setdefault(card, {"handoffs": []})
-                    history["handoffs"].append((_parse_iso(row.get("ts")), str(row.get("candidate_sha") or "")))
+                    history["handoffs"].append((at, str(row.get("candidate_sha") or ""), row.get("agent")))
                     history["reconciled"] = None
                 elif kind in {"candidate_reconciled", "candidate_review_required"} and card in found:
                     found[card]["reconciled"] = row.get("ts")
-    except (KeyError, OSError):
-        return {}
-    return found
+        if not readable:
+            return found, never
+        return found, (first or never) if any(activity_log_archive_dir(log).glob("*")) else None
+    except OSError:
+        return {}, never
+
+
+def note_handoff(
+    entry: dict[str, Any],
+    task: dict[str, Any],
+    status: dict[str, Any],
+    config: dict[str, Any],
+    history: Callable[[], tuple[dict[str, Any], datetime | None]],
+    looked_at: datetime | None,
+) -> bool:
+    """Add the card's handoff to those kept for it, with the ones before it that no look at the board showed.
+
+    Kept as it is seen: the activity log is rotated, and the board drops old handoffs. The time of a handoff is
+    between `from` and `to`, where None is not known. `saved` is None when it may never have reached the board: the
+    log has a handoff before the board is saved, and keeps it when that fails. A row without a SHA stands for the
+    handoffs that may have been there while neither the log nor the board tells.
+    """
+    kept = entry.setdefault("handoffs", [])
+    if any(is_same_candidate(row, task) for row in kept):
+        if looked_at and is_same_candidate(kept[-1], task):
+            kept[-1]["seen_at"] = max(looked_at, _parse_iso(kept[-1]["seen_at"])).isoformat()
+        return False
+    identity = candidate_identity(task)
+    sha = identity["candidate_sha"]
+    seen_at = _parse_iso(task.get("last_update")) or _iso_now_dt()
+    # Up to then the card still had the last one kept, so what is looked for came after it.
+    earlier = _parse_iso(kept[-1]["seen_at"]) if kept else None
+    logged, since = history()
+    covered = since is None or bool(earlier and since < earlier)
+    listed = [(_parse_iso(row.get("created_at")), row.get("from")) for row in status.get("handoffs", []) if row.get("task_id") == task["id"]]
+    # The board keeps only so many handoffs that are done, so one that is not there may have been dropped.
+    keep = int((config.get("supervisor") or {}).get("handoff_keep_count", 200))
+    dropped = sum(row.get("status") == "done" for row in status.get("handoffs", [])) >= keep
+    new: list[dict[str, Any]] = []
+    known = [(row["from"], row["candidate_sha"]) for row in kept]
+    senders = [(at, sender) for at, _, sender in logged["handoffs"]]
+    for at, commit, sender in logged["handoffs"]:
+        # What the log has after this look is not on the card yet, or never will be.
+        if at is None or at > seen_at or (earlier and at < earlier):
+            continue
+        if (at.isoformat(), commit) in known:
+            known.remove((at.isoformat(), commit))
+            continue
+        on_board = listed.count((at, sender))
+        if on_board or dropped:
+            saved = True if on_board >= senders.count((at, sender)) else None
+            new.append({"candidate_sha": commit, "from": at.isoformat(), "to": at.isoformat(), "saved": saved})
+    while new and new[-1]["candidate_sha"] != sha and not new[-1]["saved"]:
+        new.pop()
+    unlogged = [
+        at for at, sender in listed
+        if at and at <= seen_at and not (earlier and at <= earlier) and (at, sender) not in senders]
+    if new and new[-1]["candidate_sha"] == sha:
+        current = new.pop()
+        if not current["saved"]:
+            # Then one of the others may be the handoff the card shows.
+            for row in new:
+                row["saved"] = None if row["candidate_sha"] == sha else row["saved"]
+        # A log that was not rotated has every handoff; what else the board lists are reassignments and reopens.
+        first = _parse_iso((new or [current])[0]["from"])
+        names = {sender for _, sender in senders}
+        whole = (covered or not dropped) and not any(
+            at < first and (not covered or sender in names) for at, sender in listed if at in unlogged)
+    else:
+        # Not in the log. Every handoff is listed on the board as well, unless that was dropped.
+        times = [] if dropped else unlogged
+        start, end = (min(times), max(times)) if times else (earlier, seen_at)
+        current = {"from": start and start.isoformat(), "to": end.isoformat()}
+        whole = (covered or not dropped) and len(times) <= 1 and bool(
+            times or kept or "activity_log" not in (config.get("paths") or {}))
+    if not whole:
+        new.insert(0, {"candidate_sha": "", "from": earlier and earlier.isoformat(), "to": (new or [current])[0]["to"], "saved": None})
+    kept.extend([*new, {**current, **identity, "saved": True, "seen_at": seen_at.isoformat()}])
+    return True
 
 
 def remember_candidate_prs(
-    bus_state: dict[str, Any], status: dict[str, Any], repo: str, config: dict[str, Any] | None = None, *, save: bool = True
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    repo: str,
+    config: dict[str, Any] | None = None,
+    *,
+    save: bool = True,
+    looked_at: datetime | None = None,
 ) -> None:
     """Keep the PR of every candidate, and the time by which the card named it: that can change without a new handoff.
 
@@ -3094,31 +3187,24 @@ def remember_candidate_prs(
     only the time the bus sees the change is known. A candidate seen for the first time may have been on another
     PR before, unless its card was not updated, or not reconciled, since the handoff. A link that names no PR here
     is kept as it is: the card left its PR for it, and later leaves it for a PR.
-    The reviews that wait for a handoff of their commit are bound here too, so to the first one any read shows, and
-    those GitHub gave for the first time are told apart from the ones for an earlier handoff of the same SHA.
+    The handoffs of the card are kept here too: they tell for which one a review was submitted. `looked_at` is
+    when `status` was about to be read, in the whole seconds the board uses.
     """
-    logged: dict[str, dict[str, Any]] | None = None
+    logged: tuple[dict[str, dict[str, Any]], datetime | None] | None = None
     noted = False
 
-    def history(task: dict[str, Any]) -> dict[str, Any]:
+    def history(task: dict[str, Any]) -> tuple[dict[str, Any], datetime | None]:
         nonlocal logged
         if logged is None:
             logged = logged_history(config or {})
-        return logged.get(str(task["id"])) or {"handoffs": [], "reconciled": None}
+        return logged[0].get(str(task["id"])) or {"handoffs": [], "reconciled": None}, logged[1]
 
     handoffs = {(row.get("task_id"), row.get("created_at")) for row in status.get("handoffs", [])}
     for task in status.get("tasks", []):
-        live = has_candidate(task) and str(task.get("status") or "").lower() != "done"
-        entry = task_bus_entry(bus_state, str(task["id"])) if live else (bus_state.get("tasks") or {}).get(str(task["id"])) or {}
-        if live:
-            sha, generation = candidate_identity(task).values()
-            if sha not in entry.setdefault("first_generations", {}):
-                entry["first_generations"][sha] = generation
-                noted = True
-            noted = bind_waiting_reviews(entry, task) or noted
-        noted = settle_open_reviews(entry, task, status, history) or noted
-        if not live:
+        if not has_candidate(task) or str(task.get("status") or "").lower() == "done":
             continue
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        noted = note_handoff(entry, task, status, config or {}, lambda: history(task), looked_at) or noted
         pr = card_value(task, "pr") if pr_link_unclear(task, repo) else reviewed_pr_number(entry, task, repo)
         seen = entry.get("candidate_pr")
         if not pr or (is_same_candidate(seen, task) and seen["pr"] == pr):
@@ -3129,8 +3215,8 @@ def remember_candidate_prs(
         if named and dated and _parse_iso(updated):
             changed_at = updated if moved or (task["id"], updated) not in handoffs else None
         else:
-            changed_at = history(task)["reconciled"]
-            handed_off = [commit for _, commit in history(task)["handoffs"]][-1:]
+            changed_at = history(task)[0]["reconciled"]
+            handed_off = [commit for _, commit, _ in history(task)[0]["handoffs"]][-1:]
             if handed_off != [str(task["candidate_sha"])] or (moved and not (named and changed_at)):
                 changed_at = _iso_now_dt().isoformat()
         if changed_at:
@@ -3146,8 +3232,9 @@ def read_board(config: dict[str, Any], bus_state: dict[str, Any], repo: str) -> 
     Every read of a round goes through here. A change that is gone again at the next read is then not lost, and
     what the bus writes later in the round does not hide when it was made.
     """
+    looked_at = _parse_iso(utc_now())
     status = load_status(config)
-    remember_candidate_prs(bus_state, status, repo, config)
+    remember_candidate_prs(bus_state, status, repo, config, looked_at=looked_at)
     return status
 
 
@@ -3549,6 +3636,7 @@ def queue_resume_for_agent(config: dict[str, Any], status: dict[str, Any], agent
 # loop showed every poll interval, with nothing to act on at the end of it.
 REVIEW_POLL_STATUSES = frozenset({"review", "integrating", "acceptance"})
 SUBMITTED_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"})
+UNCLEAR_HANDOFF = "candidate {} was or may have been handed off more than once, and its time does not tell for which handoff it was submitted"
 
 
 COMMENT_POLL_SINCE_MARGIN = timedelta(minutes=10)
@@ -3751,147 +3839,124 @@ def review_is_whole(review: dict[str, Any], candidate_sha: str) -> bool:
     return bool(author) or state != "CHANGES_REQUESTED" or reviewed_commit(review) not in {"", candidate_sha}
 
 
-def bind_reviews(
-    bus_state: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], rows: list[Any], pr: str, allowed: set[str]
-) -> bool:
-    """Remember the handoff that submitted reviews of `pr` were first read for; returns whether anything new was learned.
+def remember_reviews(bus_state: dict[str, Any], entry: dict[str, Any], rows: list[Any], pr: str, allowed: set[str]) -> bool:
+    """Keep what GitHub says about every submitted review of `pr`; returns whether anything new was learned.
 
-    Whatever delays them, they count for that handoff only. A row that lacks its author, commit or state is bound
-    too. A review of another known commit waits: that commit can still become the next candidate. While its commit
-    is not known, a review may be about each candidate it is read for, so the first handoff of each is kept.
-    `task` is the card as it was before GitHub was asked. The same SHA may have been handed off before, or again
-    until GitHub answered, so what is read for the first time stays `open` until `settle_open_reviews`.
-    What `objects` is kept as well: GitHub's next answer may leave it out.
+    Only facts are kept, never for which handoff a review counts: whatever delays it, `counts_for_last` tells that
+    from its times when it is needed. GitHub's next answer may leave a review out, or lack its author, commit or state.
     """
-    learned = False
+    learned, now = False, utc_now()
     for review in rows:
         if not isinstance(review, dict) or type(review.get("id")) is not int:
             continue
-        key, commit = comment_key("review", review["id"]), reviewed_commit(review)
-        attempts, waiting = (entry.get(name) or {} for name in ("review_attempts", "reviews_awaiting_handoff"))
+        key = comment_key("review", review["id"])
+        attempts = entry.get("review_attempts") or {}
         attempt = attempts.get(key)
         state = str(review.get("state") or "").upper()
-        if state in {"PENDING", "DISMISSED"} or already_processed(bus_state, "processed_review_ids", key):
-            learned = bool((attempt or waiting.get(key) or {}).pop("objects", None)) or learned
+        if already_processed(bus_state, "processed_review_ids", key) or (attempt is None and state in {"PENDING", "DISMISSED"}):
             continue
-        if attempt is None and not commit:
-            entry.setdefault("review_attempts", {})[key] = {
-                **candidate_identity(task), "pr": pr, "later": {}, "open": {"submitted_at": review.get("submitted_at")}}
-            learned = True
-        elif commit and (attempt is None or commit != attempt["candidate_sha"]):
-            # An attempt was read without its commit before, and is about another candidate than the first it was read for.
-            first = attempt.get("later", {}).get(commit) if attempt else None
-            if first is not None:
-                attempts[key] = {"candidate_sha": commit, "candidate_generation": first}
+        if state == "PENDING":
+            # It was not submitted yet when its state was not known. One that was submitted cannot be pending again.
+            if not attempt["read_at"]:
+                del attempts[key]
                 learned = True
-            elif attempt or key not in waiting:
-                attempts.pop(key, None)
-                entry.setdefault("reviews_awaiting_handoff", {})[key] = {
-                    "commit": commit, "submitted_at": review.get("submitted_at")}
-                learned = True
-        record = (entry.get("review_attempts") or {}).get(key) or entry["reviews_awaiting_handoff"][key]
+            continue
+        before = dict(attempt or {})
+        attempt = entry.setdefault("review_attempts", {}).setdefault(key, {"state": "", "commit": "", "submitted_at": None, "read_at": None})
+        if state in SUBMITTED_REVIEW_STATES and (attempt["state"] != "CHANGES_REQUESTED" or state == "DISMISSED"):
+            # A change request stays one until it is dismissed.
+            attempt["state"] = state
+        attempt.update(pr=pr, commit=reviewed_commit(review) or attempt["commit"])
+        if not attempt["submitted_at"] and _parse_iso(review.get("submitted_at")):
+            attempt["submitted_at"] = review["submitted_at"]
+        if not attempt["read_at"] and (attempt["state"] or attempt["submitted_at"]):
+            attempt["read_at"] = now
         actor = str(review["user"].get("login") or "").strip() if isinstance(review.get("user"), dict) else ""
-        # A state that is not known may be a change request; one of somebody who is not a reviewer never counts.
-        seen: dict[str, Any] = {
-            "pr": pr, "objects": state not in {"APPROVED", "COMMENTED"} and not (actor and allowed and actor not in allowed)}
-        if not commit:
-            seen["seen_for"] = candidate_identity(task)["candidate_generation"]
-        if any(record.get(name) != value for name, value in seen.items()):
-            record.update(seen)
-            learned = True
-    return bind_waiting_reviews(entry, task) or learned
+        attempt["stranger"] = bool(actor and allowed and actor not in allowed)
+        if not attempt["commit"]:
+            attempt["listed_at"] = now
+        learned = learned or attempt != before
+    return learned
 
 
-def open_objections(entry: dict[str, Any], task: dict[str, Any], pr: str) -> list[str]:
-    """The change requests seen on this PR that may be about this handoff.
-
-    Each was neither applied nor dismissed, whether GitHub's last answer still had it or not.
-    """
-    generation = candidate_identity(task)["candidate_generation"]
-    return [
-        key for key, attempt in (entry.get("review_attempts") or {}).items()
-        if attempt.get("objects") and attempt.get("pr") == pr
-        and (is_same_candidate(attempt, task) or generation in (attempt.get("unclear_for"), attempt.get("seen_for")))
-    ]
-
-
-def submitted_for_last(submitted: datetime | None, handoffs: list[tuple[datetime, str]]) -> bool | None:
+def counts_for_last(attempt: dict[str, Any], handoffs: list[dict[str, Any]]) -> bool | None:
     """Whether a review of the last handoff's SHA was submitted for that handoff, not an earlier one; None if unknown.
 
     It belongs to the handoff that was in place, or to the next one of its commit if that was another candidate.
-    Times are whole seconds: within the same one the order is not known.
+    So the answer follows from how many handoffs came before it. Each number its times allow is tried: times are
+    whole seconds, within the same one the order is not known, and it was submitted before it was read.
     """
-    sha, last = handoffs[-1][1], len(handoffs) - 1
+    sha = handoffs[-1]["candidate_sha"]
+    given, read = _parse_iso(attempt.get("submitted_at")), _parse_iso(attempt.get("read_at"))
+    if given and read:
+        given = min(given, read)
+    latest = given or read
+    fewest, most = 0, len(handoffs)
+    for index, row in enumerate(handoffs):
+        start, end = _parse_iso(row["from"]), _parse_iso(row["to"])
+        if given and end and end < given:
+            fewest = index + 1
+        if latest and start and start > latest:
+            most = min(most, index)
 
-    def is_last(made: int) -> bool:
-        return next(index for index in range(max(made - 1, 0), len(handoffs)) if handoffs[index][1] == sha) == last
+    def answers(made: int) -> set[bool]:
+        if made == len(handoffs):
+            return {True}
+        found, replaced = {True}, False
+        for row in handoffs[made:-1]:
+            if row["candidate_sha"] == sha and row["saved"]:
+                return {False}
+            if row["candidate_sha"] in {sha, ""}:
+                found.add(False)
+        for row in reversed(handoffs[:made]):
+            same = row["candidate_sha"] in {sha, ""}
+            if same and row["saved"] and not replaced:
+                return {False}
+            if same:
+                found.add(False)
+            if row["saved"]:
+                break
+            replaced = replaced or row["candidate_sha"] != sha
+        return found
 
-    if submitted is None:
-        return True if is_last(0) else None
-    answers = {is_last(sum(at < submitted for at, _ in handoffs)), is_last(sum(at <= submitted for at, _ in handoffs))}
-    return answers.pop() if len(answers) == 1 else None
+    possible = set().union(*(answers(made) for made in range(fewest, max(fewest, most) + 1)))
+    return possible.pop() if len(possible) == 1 else None
 
 
-def settle_open_reviews(
-    entry: dict[str, Any], task: dict[str, Any], status: dict[str, Any], history: Callable[[dict[str, Any]], dict[str, Any]]
-) -> bool:
-    """Tell for which handoff the reviews were submitted that GitHub gave for the first time before this look at the board.
+def handoffs_until(entry: dict[str, Any], task: dict[str, Any]) -> list[dict[str, Any]]:
+    """The handoffs of this card up to the one `task` shows, which is the last."""
+    kept = entry.get("handoffs") or []
+    last = next((index for index, row in enumerate(kept) if is_same_candidate(row, task)), None)
+    if last is None:
+        return [{**candidate_identity(task), "from": None, "to": None, "saved": True}]
+    return kept[:last + 1]
 
-    Only a SHA that was handed off more than once leaves a doubt. The time of submission then decides, whenever the
-    review was read; one it cannot place is `unclear_for` the handoff of the card.
+
+def was_for_past_handoff(attempt: dict[str, Any], commit: str, handoffs: list[dict[str, Any]]) -> bool:
+    """Whether a review of a commit that is not the candidate cannot be for a handoff of it that is still to come."""
+    to_come = {"candidate_sha": commit, "from": datetime.max.replace(tzinfo=timezone.utc).isoformat(), "to": None, "saved": True}
+    return counts_for_last(attempt, [*handoffs, to_come]) is False
+
+
+def open_objections(entry: dict[str, Any], task: dict[str, Any], pr: str) -> list[str]:
+    """The change requests seen on this PR that may be about this handoff, whether GitHub's last answer had them or not.
+
+    Each was neither applied nor dismissed. A state that is not known may be a change request; one of somebody who
+    is not a reviewer never counts. Without its commit it may be about every candidate it was listed for.
     """
-    settled = False
-    sha, generation = candidate_identity(task).values()
-    for attempt in (entry.get("review_attempts") or {}).values():
-        if "open" not in attempt:
-            continue
-        submitted = _parse_iso(attempt.pop("open")["submitted_at"])
-        settled = True
-        if attempt["candidate_sha"] != sha or card_value(task, "pr") not in {"", attempt["pr"]}:
-            continue
-        again = not is_same_candidate(attempt, task) or (entry.get("first_generations") or {}).get(sha, generation) != generation
-        # Among the board's handoffs are reassignments; none of them goes to the owner.
-        made = [at for row in status.get("handoffs", []) if row.get("task_id") == task["id"] and row.get("to") != task.get("owner")
-                for at in [_parse_iso(row.get("created_at"))] if at]
-        handoffs = [row for row in history(task)["handoffs"] if row[0]]
-        # A handoff that the board could not save, or saved after this look, is in the log only.
-        while handoffs[-1:] and handoffs[-1][0] not in made and any(at in made for at, _ in handoffs):
-            handoffs.pop()
-        if handoffs and handoffs[-1][1] == sha:
-            if again and sha not in {commit for _, commit in handoffs[:-1]}:
-                handoffs.insert(0, (datetime.min.replace(tzinfo=timezone.utc), sha))
-            counts = submitted_for_last(submitted, handoffs)
-        elif again:
-            # The log does not have it, so what the board lists last may also be a reassignment.
-            counts = True if submitted and made and submitted > max(made) else None
-        else:
-            counts = True
-        if counts:
-            attempt["candidate_generation"] = generation
-        elif is_same_candidate(attempt, task):
-            attempt["candidate_generation"] = None
-        if counts is None:
-            attempt["unclear_for"] = generation
-    return settled
+    handoffs = handoffs_until(entry, task)
 
+    def may_be_about_it(attempt: dict[str, Any]) -> bool:
+        if attempt["commit"]:
+            return attempt["commit"] == str(task["candidate_sha"]) and counts_for_last(attempt, handoffs) is not False
+        start, listed = _parse_iso(handoffs[-1]["from"]), _parse_iso(attempt["listed_at"])
+        return not start or not listed or listed >= start
 
-def bind_waiting_reviews(entry: dict[str, Any], task: dict[str, Any]) -> bool:
-    """Bind every review read on the PR of this card that waits for a handoff of this commit, or may be about it."""
-    learned, named = False, card_value(task, "pr")
-    sha, generation = candidate_identity(task).values()
-    waiting = entry.get("reviews_awaiting_handoff") or {}
-    for key, review in list(waiting.items()):
-        if review["commit"] == sha and named in {"", review["pr"]}:
-            entry.setdefault("review_attempts", {})[key] = {
-                **candidate_identity(task), "pr": review["pr"], "objects": review.get("objects"),
-                "open": {"submitted_at": review.get("submitted_at")}}
-            del waiting[key]
-            learned = True
-    for attempt in (entry.get("review_attempts") or {}).values():
-        if "later" in attempt and named in {"", attempt["pr"]} and sha not in {attempt["candidate_sha"], *attempt["later"]}:
-            attempt["later"][sha] = generation
-            learned = True
-    return learned
+    return [
+        key for key, attempt in (entry.get("review_attempts") or {}).items()
+        if attempt["state"] not in {"APPROVED", "COMMENTED", "DISMISSED"} and not attempt["stranger"]
+        and attempt["pr"] == pr and may_be_about_it(attempt)
+    ]
 
 
 def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
@@ -3933,11 +3998,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             continue
         reviews, complete = _api_answer(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
         allowed = allowed_logins(config, task)
-        if bind_reviews(bus_state, entry, task, reviews, pr_identity(repo, number), allowed):
-            # On disk before anything can end the round: the same SHA may be handed off again meanwhile.
+        if remember_reviews(bus_state, entry, reviews, pr_identity(repo, number), allowed):
+            # On disk before anything can end the round: GitHub's next answer may leave them out.
             persist_bus_state(config, bus_state)
-        # Reading the board binds those that are about a handoff that came since the round began to it. They count from
-        # the next round on, which reads this PR for that handoff; until then nothing of it is checked or merged.
+        # The reviews for a handoff that came since the round began count from the next round on, which reads this PR
+        # for that handoff; until then nothing of it is checked or merged.
         latest = card_now(task)
         if (
             has_candidate(latest)
@@ -3953,9 +4018,9 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 write_activity_log(config, {"type": "github_reviews_incomplete", "task_id": task["id"], "candidate_sha": incomplete["candidate_sha"], "message": f"GitHub's answer for the reviews of PR #{number} is incomplete. No review is applied and no full check or merge starts for this card until it can be read.", "github_pr": number})
             continue
         entry.pop("reviews_incomplete", None)
-        listed_now = {comment_key("review", review["id"]) for review in reviews}
         # A pending review was not submitted yet: it is read again until it has its final state.
         # Pages can overlap when GitHub's list changes between them: the last copy of a review counts, once.
+        listed_now = {comment_key("review", review["id"]): str(review["state"]).upper() for review in reviews}
         reviews = [
             review for review in {review["id"]: review for review in reviews}.values()
             if str(review["state"]).upper() in SUBMITTED_REVIEW_STATES
@@ -3965,27 +4030,21 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         if reviews and not confirmed_now():
             continue
         attempts = entry.setdefault("review_attempts", {})
-        # Read or tried for an earlier handoff, applied or not; they say nothing about this one. A write below may
-        # find a later handoff, and what is bound to that one then is not among them.
-        earlier = {key for key, attempt in attempts.items() if not is_same_candidate(attempt, task)}
+        # A write below may find a later handoff; what is submitted for that one does not count for this one.
+        handoffs = handoffs_until(entry, task)
 
         def consume(key: str) -> None:
             processed.append(key)
             attempts.pop(key, None)
-            (entry.get("reviews_awaiting_handoff") or {}).pop(key, None)
             forget_refusal(entry, key)
 
-        def log_unapplied(key: str, text: str) -> None:
+        def log_unapplied(key: str, text: str, why: str = "the card had moved on from candidate {}") -> None:
             # The card does not show this review, so its text must be found here.
             attempt = attempts[key]
             if not attempt.get("logged"):
                 attempt["logged"] = True
-                why = f"the card had moved on from candidate {attempt['candidate_sha'][:12]}"
-                if attempt.get("unclear_for"):
-                    why = f"candidate {attempt['candidate_sha'][:12]} was handed off more than once, and its time does not tell for which handoff it was submitted"
-                elif attempt["candidate_generation"] is None:
-                    why = f"it was submitted for an earlier handoff of candidate {attempt['candidate_sha'][:12]}"
-                write_activity_log(config, {"type": "github_review_not_applied", "task_id": task["id"], "candidate_sha": attempt["candidate_sha"], "message": f"Not applied, {why}: {text}", "github_pr": number})
+                commit = attempt["commit"]
+                write_activity_log(config, {"type": "github_review_not_applied", "task_id": task["id"], "candidate_sha": commit, "message": f"Not applied, {why.format(commit[:12])}: {text}", "github_pr": number})
 
         def apply_review(command: str, message: str, **options: Any) -> bool:
             applied = update_card(
@@ -4005,15 +4064,24 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 consume(key)
                 continue
             reviewed_sha = reviewed_commit(review)
-            if key in earlier and reviewed_sha:
-                if state_value == "CHANGES_REQUESTED" and attempts[key].get("unclear_for") == task["candidate_generation"]:
+            candidate_sha = str(task.get("candidate_sha") or "")
+            if key in attempts and attempts[key]["state"] == "CHANGES_REQUESTED" and state_value != "CHANGES_REQUESTED":
+                # GitHub showed it as a change request before, so this answer is out of date.
+                continue
+            if key in attempts and reviewed_sha == candidate_sha:
+                counts = counts_for_last(attempts[key], handoffs)
+                if counts is None and state_value == "CHANGES_REQUESTED":
                     # It may object to this very handoff: no full check or merge until it is dismissed or the next handoff.
-                    log_unapplied(key, f"{said} No full check or merge starts until it is dismissed or the candidate is handed off again.")
+                    log_unapplied(key, f"{said} No full check or merge starts until it is dismissed or the candidate is handed off again.", UNCLEAR_HANDOFF)
                     continue
+                if not counts:
+                    log_unapplied(key, said, UNCLEAR_HANDOFF if counts is None else "it was submitted for an earlier handoff of candidate {}")
+                    consume(key)
+                    continue
+            elif key in attempts and reviewed_sha and was_for_past_handoff(attempts[key], reviewed_sha, handoffs):
                 log_unapplied(key, said)
                 consume(key)
                 continue
-            candidate_sha = str(task.get("candidate_sha") or "")
             if state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}:
                 if reviewed_sha != candidate_sha:
                     # A review counts for its own commit only. It stays unread, because
@@ -4072,12 +4140,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             consume(key)
         objections = open_objections(entry, task, pr_identity(repo, number))
         for key in objections:
-            if key not in listed_now and not attempts[key].get("missing"):
+            if listed_now.get(key) in {None, "PENDING", "APPROVED", "COMMENTED"} and not attempts[key].get("missing"):
                 attempts[key]["missing"] = True
-                write_activity_log(config, {"type": "github_change_request_missing", "task_id": task["id"], "candidate_sha": str(task["candidate_sha"]), "message": f"GitHub no longer lists {key} of PR #{number}, which may be a change request for this candidate and was not settled. No full check or merge starts until it is listed again, shown as dismissed, or the candidate is handed off again.", "github_pr": number})
-        for name in ("review_attempts", "reviews_awaiting_handoff"):
-            if not entry.get(name):
-                entry.pop(name, None)
+                write_activity_log(config, {"type": "github_change_request_missing", "task_id": task["id"], "candidate_sha": str(task["candidate_sha"]), "message": f"GitHub no longer lists {key} of PR #{number}, or shows it in an earlier state. It may be a change request for this candidate and was not settled. No full check or merge starts until it is listed again, shown as dismissed, or the candidate is handed off again.", "github_pr": number})
+        if not attempts:
+            entry.pop("review_attempts", None)
         if not objections:
             reviews_read[str(task["id"])] = {**candidate_identity(task), "pr": number}
     return changed
