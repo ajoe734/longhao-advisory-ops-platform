@@ -53,6 +53,7 @@ TESTS = {
                                        "def test_known(): pass\n",
     "tests/modules/people/test_store.py": "class TestPeople:\n    def test_store(self): pass\n",
 }
+WRONG = "f" * 40
 STAMP = "2026-12-28T06:58:16.8574428Z "
 
 
@@ -111,7 +112,9 @@ def listing(sha):
 
 
 def echo(command):
-    return ["##[group]Run " + command, f"\x1b[36;1m{command}\x1b[0m", "##[endgroup]"]
+    # The runner prints the shell and environment before the output. "shell" starts like a skipped case.
+    return ["##[group]Run " + command, f"\x1b[36;1m{command}\x1b[0m", "shell: /usr/bin/bash -e {0}", "env:",
+            "  PYTHONUTF8: 1", "##[endgroup]"]
 
 
 class Hosted:
@@ -267,6 +270,27 @@ def on_receipt(name, folder, change):
     return apply
 
 
+def on_pg(file, old, new):
+    return on_artifact("pg16-module-storage", file, old, new)
+
+
+def on_browser(name, file, old, new):
+    return on_artifact(f"ux5-{name}", file, old, new)
+
+
+def on_capture(name, change):
+    return on_receipt(f"ux5-{name}", "capture", change)
+
+
+def other_sha(change, *args):
+    """Replace the side's own SHA, which is only known once the side exists."""
+    return lambda side: change(*args, side.sha, WRONG)(side)
+
+
+def together(*changes):
+    return lambda side: [change(side) for change in changes]
+
+
 def remove(path):
     def apply(side):
         found = side.folder / path.format(run=side.run, **{"uat": side.ids[UAT], "contracts": side.ids[CONTRACTS]})
@@ -289,7 +313,6 @@ def test_identical_sides_match(hosted):
     assert "|否|" not in same_base.table(report) and "|未能比對|" not in same_base.table(report)
 
 
-WRONG = "f" * 40
 CHANGES = {
     # Wrong version or run
     "run tested another commit": (on_run(head_sha=WRONG), "run"),
@@ -300,24 +323,24 @@ CHANGES = {
     "retried run": (on_run(run_attempt=2), "run"),
     "job of another commit": (on_job(UAT, head_sha=WRONG), "jobs"),
     "job of another run": (on_job(UAT, run_id=33), "jobs"),
-    "log of another checkout": (lambda side: on_log(DATABASE, side.sha, WRONG)(side), DATABASE),
+    "log of another checkout": (other_sha(on_log, DATABASE), DATABASE),
     "case list of another commit": (lambda side: edit(side.folder / "inventory.json", side.sha, WRONG), "tests/e2e"),
-    "browser of another checkout": (lambda side: on_artifact("ux5-refund-msedge", "commands.log", side.sha, WRONG)(side),
-                                    BROWSERS[1]),
-    "receipt of another product": (on_receipt("ux5-refund-chrome", "capture", lambda r: r["binding"].update(product_sha=WRONG)),
+    "browser of another checkout": (other_sha(on_browser, "refund-msedge", "commands.log"), BROWSERS[1]),
+    "receipt of another product": (on_capture("refund-chrome", lambda r: r["binding"].update(product_sha=WRONG)),
                                    BROWSERS[0]),
-    "receipt without a version": (on_receipt("ux5-refund-chrome", "capture", lambda r: r["binding"].pop("tool_sha")), BROWSERS[0]),
-    "receipt of another run": (on_receipt("ux5-diagnostics-chrome", "capture", lambda r: r["cases"][0].update(run_id="ci-1")),
+    "receipt without a version": (on_capture("refund-chrome", lambda r: r["binding"].pop("tool_sha")), BROWSERS[0]),
+    "receipt of another run": (on_capture("diagnostics-chrome", lambda r: r["cases"][0].update(run_id="ci-1")),
                                BROWSERS[2]),
-    "uat of another checkout": (lambda side: on_artifact(UAT, "revisions.txt", side.sha, WRONG)(side), "exits"),
-    "PostgreSQL 18": (lambda side: (on_artifact("pg16-module-storage", "version.txt", "=160016", "=180007")(side),
-                                    on_log(DATABASE, "=160016", "=180007")(side)), "pg16:audit"),
-    "PG16 version of another job": (on_artifact("pg16-module-storage", "version.txt", "16.16", "16.15"), "pg16:audit"),
+    "uat of another checkout": (other_sha(on_artifact, UAT, "revisions.txt"), "exits"),
+    "PostgreSQL 18": (
+        together(on_pg("version.txt", "=160016", "=180007"), on_log(DATABASE, "=160016", "=180007")), "pg16:audit"),
+    "PG16 version of another job": (on_pg("version.txt", "16.16", "16.15"), "pg16:audit"),
     # Missing, renamed, repeated or unsuccessful work
     "job absent": (on_jobs(lambda rows: rows.pop(0)), "jobs"),
     "job renamed": (on_job(DATABASE, name="database"), "jobs"),
     "job repeated": (on_jobs(lambda rows: rows.append(dict(rows[0]))), "jobs"),
-    "jobs on a second page": (lambda side: edit(side.folder / "jobs.json", '"total_count": ', '"total_count": 1'), "jobs"),
+    "jobs on a second page": (
+        lambda side: edit(side.folder / "jobs.json", '"total_count": ', '"total_count": 1'), "jobs"),
     **{f"job {state}": (on_job(CONTRACTS, conclusion=state), "jobs")
        for state in ("failure", "skipped", "neutral", "cancelled")},
     "job running": (on_job(CONTRACTS, status="in_progress", conclusion=None), "jobs"),
@@ -327,12 +350,15 @@ CHANGES = {
     "module not run": (on_log(CONTRACTS, "##[group]tests/modules/people/", "##[group]other/"), "people"),
     "module counted twice": (on_log(CONTRACTS, "##[group]qa", "##[group]tests/modules/people/"), "people"),
     "case not run": (on_log(CONTRACTS, "x.\n", "x\n"), "audit"),
-    "case not run anywhere": (lambda side: (on_log(CONTRACTS, "x.\n", "x\n")(side), on_log(CONTRACTS, "3 passed, 1", "2 passed, 1")(side)),
-                              "3 reported"),
-    "case failed": (lambda side: (on_log(CONTRACTS, "x.\n", "xF\n")(side), on_log(CONTRACTS, "3 passed, 1", "1 failed, 2 passed, 1")(side)),
-                    "test_known"),
-    "case unexpectedly passed": (lambda side: (on_log(CONTRACTS, "x.\n", "X.\n")(side), on_log(CONTRACTS, "1 xfailed", "1 xpassed")(side)),
-                                 "test_gap"),
+    "case not run anywhere": (
+        together(on_log(CONTRACTS, "x.\n", "x\n"), on_log(CONTRACTS, "3 passed, 1", "2 passed, 1")),
+        "3 reported"),
+    "case failed": (
+        together(on_log(CONTRACTS, "x.\n", "xF\n"), on_log(CONTRACTS, "3 passed, 1", "1 failed, 2 passed, 1")),
+        "test_known"),
+    "case unexpectedly passed": (
+        together(on_log(CONTRACTS, "x.\n", "X.\n"), on_log(CONTRACTS, "1 xfailed", "1 xpassed")),
+        "test_gap"),
     "runner reports failure": (on_log(CONTRACTS, "people exit=0", "people exit=1"), "people"),
     "runner reports other counts": (on_log(CONTRACTS, "audit exit=0 tests=4", "audit exit=0 tests=5"), "audit"),
     "offline suite absent": (on_log(UAT, "1 passed in 0.10s", ""), "tests/e2e/ux5_uat"),
@@ -342,27 +368,31 @@ CHANGES = {
     "node total differs": (on_log(UAT, "# tests 2", "# tests 3"), "node"),
     "node reported twice": (on_log(UAT, "ok 1 - opens", "ok 1 - opens\nok 1 - opens"), "node"),
     # PostgreSQL 16
-    "PG16 case absent": (on_artifact("pg16-module-storage", "audit.xml", '<testcase classname="tests.modules.audit.test_store" name="test_store[a]" />', ""),
-                         "pg16:audit"),
-    "PG16 case replaced": (on_artifact("pg16-module-storage", "audit.xml", "test_store[a]", "test_store[z]"), "pg16:audit"),
-    "PG16 case skipped": (on_artifact("pg16-module-storage", "people.xml", 'name="test_store" />', 'name="test_store"><skipped /></testcase>'),
+    "PG16 case absent": (
+        on_pg("audit.xml", '<testcase classname="tests.modules.audit.test_store" name="test_store[a]" />', ""),
+        "pg16:audit"),
+    "PG16 case replaced": (on_pg("audit.xml", "test_store[a]", "test_store[z]"), "pg16:audit"),
+    "PG16 case skipped": (on_pg("people.xml", 'name="test_store" />', 'name="test_store"><skipped /></testcase>'),
                           "pg16:people"),
-    "PG16 case failed": (on_artifact("pg16-module-storage", "people.xml", 'name="test_store" />', 'name="test_store"><failure /></testcase>'),
+    "PG16 case failed": (on_pg("people.xml", 'name="test_store" />', 'name="test_store"><failure /></testcase>'),
                          "pg16:people"),
-    "PG16 result cut off": (on_artifact("pg16-module-storage", "people.xml", "</testsuites>", ""), "pg16:people"),
+    "PG16 result cut off": (on_pg("people.xml", "</testsuites>", ""), "pg16:people"),
     "PG16 file absent": (on_log(DATABASE, f"PG16-JUNIT file={TARGETS[1]}", "other"), "pg16:people"),
     "PG16 total failed": (on_log(DATABASE, "failed=False", "failed=True"), "PG16 total"),
     "PG16 total differs": (on_log(DATABASE, "files=2", "files=1"), "PG16 total"),
     # Browser receipts
-    "browser command failed": (on_artifact("ux5-refund-chrome", "commands.log", "receipt.py exit 0", "receipt.py exit 1"), BROWSERS[0]),
-    "browser not verified": (on_artifact("ux5-refund-chrome", "commands.log", "receipt.py exit 0", ""), BROWSERS[0]),
-    "browser case not run": (on_receipt("ux5-refund-msedge", "capture", lambda r: r["cases"][0].update(result="NOT_RUN")), BROWSERS[1]),
-    "browser case failed": (on_receipt("ux5-refund-msedge", "capture", lambda r: r["cases"][0].update(result="FAIL")), BROWSERS[1]),
-    "browser case repeated": (on_receipt("ux5-refund-msedge", "capture", lambda r: r["cases"].append(r["cases"][0])), BROWSERS[1]),
-    "receipt altered": (on_artifact("ux5-refund-msedge", "capture/receipt.json", "S99.9", "S99.8"), BROWSERS[1]),
-    "screenshot altered": (on_artifact("ux5-refund-msedge", "capture/world.json", "msedge", "chrome"), BROWSERS[1]),
-    "negative probe passed": (on_receipt(UAT, "pair/negative", lambda r: (r["cases"][0].update(result="PASS"), r.update(exit_code=0))),
-                              "pair/negative"),
+    "browser command failed": (
+        on_browser("refund-chrome", "commands.log", "receipt.py exit 0", "receipt.py exit 1"), BROWSERS[0]),
+    "browser not verified": (on_browser("refund-chrome", "commands.log", "receipt.py exit 0", ""), BROWSERS[0]),
+    "browser case not run": (
+        on_capture("refund-msedge", lambda r: r["cases"][0].update(result="NOT_RUN")), BROWSERS[1]),
+    "browser case failed": (on_capture("refund-msedge", lambda r: r["cases"][0].update(result="FAIL")), BROWSERS[1]),
+    "browser case repeated": (on_capture("refund-msedge", lambda r: r["cases"].append(r["cases"][0])), BROWSERS[1]),
+    "receipt altered": (on_browser("refund-msedge", "capture/receipt.json", "S99.9", "S99.8"), BROWSERS[1]),
+    "screenshot altered": (on_browser("refund-msedge", "capture/world.json", "msedge", "chrome"), BROWSERS[1]),
+    "negative probe passed": (
+        on_receipt(UAT, "pair/negative", lambda r: (r["cases"][0].update(result="PASS"), r.update(exit_code=0))),
+        "pair/negative"),
     "probe exit": (on_artifact(UAT, "audit.exit", "0", "1"), "exits"),
 }
 

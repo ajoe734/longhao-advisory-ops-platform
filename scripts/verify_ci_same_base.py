@@ -353,7 +353,7 @@ class Side:
     def pytest_group(self, job: str, group: str) -> Cases:
         """A pytest step of its own, or one group of run_module_tests.py."""
         parts = list(sections(self.logs[job]))
-        own = [body for _, body in parts if any(
+        own = [body[body.index("##[endgroup]") + 1:] for _, body in parts if any(
             line.startswith(ECHO) and f"-m pytest -q {group}" in line for line in body)]
         grouped = [body for title, body in parts if title == group]
         bodies = own + grouped
