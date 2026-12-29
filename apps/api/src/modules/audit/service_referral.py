@@ -1,8 +1,6 @@
 """UC-14-D step 6 -> UC-20-B/C service-case major-deficiency referral intake, triage and readback.
 
-This module intentionally does NOT modify ``service_cases``, ``audit/service.py``,
-HTTP routes, OpenAPI, event registry, migrations, or admin UI. It keeps only three
-referral triage states (``pending_triage``, ``linked_finding``, ``rejected``) and
+It keeps three triage states (``pending_triage``, ``linked_finding``, ``rejected``) and
 reads remediation, extension, independent review and closure status live from the
 existing UC-20-C finding via ``AuditService.read_plan``.
 
@@ -28,6 +26,7 @@ from longhao_platform.types import (
     Command,
     CommandResult,
     HandlerResult,
+    PendingEvent,
     PlatformError,
     Principal,
     utc_now,
@@ -55,7 +54,7 @@ REJECTED = "rejected"
 REFERRAL_STATES = frozenset({PENDING_TRIAGE, LINKED_FINDING, REJECTED})
 
 ELIGIBLE_ACTIONS = frozenset({"escalated", "reopened"})
-SOURCE_EVENT_ID_ORIGINS = frozenset({"m13_event_id", "derived_query_shim"})
+SOURCE_EVENT_ID_ORIGINS = frozenset({"m13_event_id"})
 
 # Fixed audit changed_fields tokens — never put free text, reasons or restricted content here.
 AUDIT_RECEIVED = "service_referral_received"
@@ -78,7 +77,7 @@ POLICY_METADATA: dict[str, str] = {
 }
 
 _REFERRAL_NAMESPACE = UUID("8b7d4c62-5d2c-5c4c-9f2a-4c1b7e8d9a31")
-_M13_EVENT_NAMESPACE = UUID("31d6b7c4-7f4e-5a8b-8a92-92d4e8c7f102")
+CHANGED = "audit.service_referral_changed"
 
 _UUID_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 64}
 _TEXT_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 2000}
@@ -147,22 +146,6 @@ def referral_id_for(tenant_id: UUID, source_event_id: UUID) -> UUID:
     return uuid5(_REFERRAL_NAMESPACE, f"{tenant_id}:{source_event_id}")
 
 
-def derive_m13_event_id(
-    tenant_id: UUID | str,
-    case_id: UUID | str,
-    action: str,
-    occurred_at: str,
-    actor_id: str,
-    target_queue: str | None,
-    ordinal: int,
-) -> str:
-    """Temporary deterministic shim until M13 exposes ``SlaEvent.id`` on ``get_service_case``."""
-    return str(uuid5(
-        _M13_EVENT_NAMESPACE,
-        f"{tenant_id}:{case_id}:{action}:{occurred_at}:{actor_id}:{target_queue or ''}:{ordinal}",
-    ))
-
-
 @dataclass(frozen=True, slots=True)
 class ServiceReferralSourceEvent:
     """Minimal read-only projection supplied by the source port.
@@ -210,7 +193,7 @@ class ServiceReferralSourcePort(Protocol):
 
 
 class M13ServiceCaseQueryAdapter:
-    """Read-only adapter over M13's official ``ServiceCaseService.get_service_case``.
+    """Read-only adapter over M13's official ``ServiceCaseService.get_audit_referral_events``.
 
     Always forwards the caller's actual tenant, actor ID, and roles without elevation
     or substitution. Never inspects M13's repository, ``StoreState``, or private helpers,
@@ -232,7 +215,10 @@ class M13ServiceCaseQueryAdapter:
     def _fetch_case(self, actor: Principal, case_id: UUID, *, correlation_id: UUID) -> dict[str, Any]:
         ctx = self._build_context(actor)
         try:
-            response = self._m13_service.get_service_case(
+            query = getattr(self._m13_service, "get_audit_referral_events", None)
+            if query is None:
+                raise PlatformError(503, "AUDIT_SERVICE_SOURCE_UNAVAILABLE", retryable=True)
+            response = query(
                 ctx, str(case_id), correlation_id=str(correlation_id),
             )
         except TimeoutError as error:
@@ -285,7 +271,6 @@ class M13ServiceCaseQueryAdapter:
         events = data["context"].get("events")
         if not isinstance(events, list):
             raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-        seen_ordinals: dict[tuple[str, str, str, str | None], int] = {}
         seen_events: dict[str, tuple[Any, ...]] = {}
         non_eligible_ids: set[str] = set()
         results: list[ServiceReferralSourceEvent] = []
@@ -307,7 +292,6 @@ class M13ServiceCaseQueryAdapter:
             raw_actor_id = row.get("actor_id")
             if raw_actor_id is not None and not isinstance(raw_actor_id, str):
                 raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-            actor_id = raw_actor_id or ""
             raw_queue = row.get("target_queue")
             if raw_queue is not None and not isinstance(raw_queue, str):
                 raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
@@ -315,18 +299,7 @@ class M13ServiceCaseQueryAdapter:
                 occurred_at, status=502, code="AUDIT_SERVICE_SOURCE_INVALID",
             )
 
-            if raw_event_id is not None:
-                source_event_id = str(_require_uuid(raw_event_id, status=502, code="AUDIT_SERVICE_SOURCE_INVALID"))
-                origin = "m13_event_id"
-            else:
-                sig = (action, occurred_at, actor_id, raw_queue)
-                ordinal = seen_ordinals.get(sig, 0)
-                seen_ordinals[sig] = ordinal + 1
-                source_event_id = derive_m13_event_id(
-                    actor.tenant_id, case_id, action, occurred_at, actor_id, sig[3], ordinal,
-                )
-                origin = "derived_query_shim"
-
+            source_event_id = str(_require_uuid(raw_event_id, status=502, code="AUDIT_SERVICE_SOURCE_INVALID"))
             raw_event_version = row.get("case_version")
             if raw_event_version is not None:
                 if type(raw_event_version) is not int or raw_event_version < 1 or raw_event_version > observed_case_version:
@@ -377,7 +350,7 @@ class M13ServiceCaseQueryAdapter:
                 evidence_asset_ids=evidence_asset_ids,
                 restricted=restricted,
                 target_queue=target_queue,
-                source_event_id_origin=origin,
+                source_event_id_origin="m13_event_id",
                 observed_case_version=observed_case_version,
             )
             immutable_key = (
@@ -850,6 +823,18 @@ class ServiceReferralService:
         if command.aggregate_id != expected_id:
             raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         claimed_fp = _validate_claimed_source(body, case_uuid=case_uuid, event_uuid=event_uuid)
+        # PostgreSQL locks both absent and existing receipts and the source key in
+        # execute(). Never decide a durable replay from process-local state.
+        if hasattr(self.store, "referral_states"):
+            result = self._raw_bus_execute(command, principal)
+            if result.replayed:
+                saved = self.store.aggregate(principal.tenant_id, REFERRAL, result.aggregate_id)
+                if saved is None:
+                    raise PlatformError(503, "AUDIT_PERSISTENCE_UNAVAILABLE")
+                return CommandResult(result.aggregate_id, 1,
+                                     {"referral": self._view(saved.state["initial_snapshot"], principal)},
+                                     result.event_ids, True)
+            return result
         cmd_fp = command_fingerprint(command)
         binding_key = (principal.tenant_id, principal.actor_id, command.idempotency_key)
 
@@ -1011,7 +996,7 @@ class ServiceReferralService:
         prefetched_plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         raw_source = dict(record["source"])
-        restricted = bool(raw_source.get("restricted"))
+        restricted = raw_source.get("restricted") is not False
         observed_ver = raw_source.get("observed_case_version", raw_source["case_version"])
         origin = raw_source.get("source_event_id_origin", "m13_event_id")
         if restricted:
@@ -1218,6 +1203,19 @@ class ServiceReferralService:
 
     # ---- bus handlers ------------------------------------------------------
 
+    def _events(self, record, action):
+        # Only pre-integration synthetic domain fixtures have the old catalog.
+        if self.store.catalog.get(CHANGED) is None:
+            return ()
+        source = record["source"]
+        return (PendingEvent(CHANGED, {
+            "referral_id": record["id"], "case_id": source["case_id"],
+            "source_event_id": source["source_event_id"],
+            "source_event_id_origin": source["source_event_id_origin"],
+            "state": record["state"], "action": action,
+            "linked_plan_id": record["linked_plan_id"], "linked_finding_id": record["linked_finding_id"],
+        }),)
+
     def _handle_receive(self, state: Any, cmd: Command, actor: Principal) -> HandlerResult:
         _require_auditor(actor)
         if state is not None:
@@ -1287,10 +1285,9 @@ class ServiceReferralService:
             **initial_snapshot,
             "initial_snapshot": copy.deepcopy(initial_snapshot),
         }
-        # No outbox event emitted until audit.service_referral_changed is registered in events/registry.json.
         return HandlerResult(
             record,
-            (),
+            self._events(record, "receive"),
             {"referral": self._view(record, actor)},
             classification="internal",
             changed_fields=(AUDIT_RECEIVED,),
@@ -1352,7 +1349,7 @@ class ServiceReferralService:
         }
         return HandlerResult(
             updated,
-            (),
+            self._events(updated, "accept"),
             {"referral": self._view(updated, actor, prefetched_plan=plan)},
             classification="internal",
             changed_fields=(AUDIT_LINKED,),
@@ -1399,7 +1396,7 @@ class ServiceReferralService:
         }
         return HandlerResult(
             updated,
-            (),
+            self._events(updated, "reject"),
             {"referral": self._view(updated, actor)},
             classification="internal",
             changed_fields=(AUDIT_REJECTED,),
@@ -1408,6 +1405,8 @@ class ServiceReferralService:
     # ---- read-only queries -------------------------------------------------
 
     def _tenant_referral_states(self, tenant_id: UUID) -> list[dict[str, Any]]:
+        if hasattr(self.store, "referral_states"):
+            return self.store.referral_states(tenant_id)
         seen: set[UUID] = set()
         records: list[dict[str, Any]] = []
         for row in self.store.audits(tenant_id):
@@ -1421,6 +1420,32 @@ class ServiceReferralService:
                 records.append(agg.state)
         records.sort(key=lambda item: (item["created_at"], item["id"]))
         return records
+
+    def neutral_status(self, tenant: str, case_id: str) -> dict[str, Any]:
+        """Internal M13 port, invoked only after get_service_case authorizes the caller."""
+        tenant_id = _require_uuid(tenant)
+        case_id = str(_require_uuid(case_id))
+        items = []
+        status = "available"
+        try:
+            for row in self._tenant_referral_states(tenant_id):
+                source = row["source"]
+                if row["tenant_id"] != str(tenant_id) or source["case_id"] != case_id:
+                    continue
+                restricted = source["restricted"] is not False
+                items.append({
+                    "referral_id": row["id"], "source_event_id": source["source_event_id"],
+                    "action": source["action"], "state": row["state"],
+                    "visibility": "restricted_neutral" if restricted else "standard",
+                    "neutral_status": f"restricted_{row['state']}" if restricted else None,
+                    # Finer status disclosure to service staff awaits policy approval.
+                    "finding_state_summary": None, "updated_at": row["updated_at"], "policy_status": POLICY_STATUS,
+                })
+        except PlatformError as error:
+            if not _is_source_unavailable(error):
+                raise
+            status = "pending_verification"
+        return {"case_id": case_id, "source_status": status, "no_finding_confirmed": False, "items": items}
 
     def read_referral(self, actor: Principal, referral_id: UUID | str) -> dict[str, Any]:
         _require_auditor(actor)
@@ -1497,7 +1522,12 @@ class ServiceReferralService:
         ]
         try:
             pairs = self._load_validated_case_events(actor, case_uuid, correlation_id=corr)
-            candidates = [candidate for candidate, _ in pairs]
+            # Do not offer a second intake for an already mapped historical record.
+            # Keep the original ID on the immutable receipt and history.
+            mapped = self.store.mapped_sources(actor.tenant_id) if hasattr(self.store, "mapped_sources") else {}
+            existing_ids = {row["id"] for row in existing}
+            candidates = [candidate for candidate, _ in pairs
+                          if mapped.get(candidate["source_event_id"]) not in existing_ids]
         except Exception as error:
             if not _is_source_unavailable(error):
                 raise
