@@ -787,7 +787,7 @@ class ReportSignatureService:
             self._flag_unknown_signature_request(
                 context, reserved_id, correlation_id, reason, reservation_key=reservation_key,
             )
-            if isinstance(exc, DependencyUnavailableError):
+            if isinstance(exc, (DependencyUnavailableError, TimeoutError)):
                 raise DependencyUnavailableError("query the original signature request", code=reason) from exc
             raise
 
