@@ -110,8 +110,8 @@ class Record(unittest.TestCase):
         self.entries = [dict(k.binding(channel, "123-1", self.a), receipt=digit*64, rows=self.rows)
                         for channel, digit in (("chrome", "1"), ("msedge", "2"))]
 
-    def commit(self, body):
-        self.path.write_text(body, encoding="utf8")
+    def commit(self, body, newline="\n"):
+        self.path.write_bytes(body.replace("\n", newline).encode())
         self.git("add", ".")
         self.git("commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD")
@@ -119,7 +119,9 @@ class Record(unittest.TestCase):
     def test_readme_followup(self):
         import json
         body = "baseline\n```kpi-record\n" + "\n".join(map(json.dumps, self.entries)) + "\n```\n"
-        head = self.commit(body)
+        head = self.commit(body, "\r\n")
+        self.assertEqual(k.followup(self.repo, head), self.entries)
+        head = self.commit(body + "LF")
         self.assertEqual(k.followup(self.repo, head), self.entries)
         with self.assertRaises(ValueError):
             k.followup(self.repo, self.a)

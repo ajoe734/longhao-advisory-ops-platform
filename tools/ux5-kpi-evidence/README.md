@@ -79,3 +79,5 @@ python3 -B -m pytest -q tests/modules/crm --tb=short
 A 的兩份原件各經 verify 核對後，日誌會先輸出 KPI_RECORD，再以完整流程結果決定退出碼。任何 failed 或 not_run 仍退出 1 並上傳原件。B 只在本檔附一個語言為 kpi-record 的 Markdown 圍欄，依 chrome、msedge 順序逐行貼上兩份 KPI_RECORD 後的完整 JSON。不得只貼統計。B 的兩個 job 都先跑離線測試。run_kpi.py 的 followup 查完整祖先及區間變更，parse_record 核對兩份固定欄位及 PLAN 順序。hosted 用當次 GitHub 內建唯讀權限比對原 workflow、同庫 head、run/attempt、兩個 job 結論與日誌逐列原文。未能核實即重新採集。紀錄模式列出原失敗及未執行項，不構成產品通過。獨審仍須核 A 原件、B 完整差異及兩者間變更。
 
 回歸提交 2acedc62 的 test_receipt.Record 在舊工具缺三個入口，新增後 Python 9 項及 Node 2 項通過，退出 0。涵蓋錯版、跨輪、缺列、重複、未知欄位、竄改結果與摘要、額外檔案改後還原。未改產品斷言、共用 CI 或資料結構。
+
+[52416569949/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52416569949) 的 239c11371f2da8e5f35c3fc42e73ef814f7a4387 在 Windows job 162141559021 離線檢查即失敗，不能配對。test_receipt.Record.test_readme_followup 用 CRLF 重現 expected one record block，修正 followup 讀 git blob 的換行處理後 LF、CRLF 均通過。未變更原件或收據摘要計算。

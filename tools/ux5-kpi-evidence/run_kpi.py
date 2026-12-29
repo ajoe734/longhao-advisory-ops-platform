@@ -379,7 +379,7 @@ def followup(repo, head):
         return subprocess.check_output(["git", *args], cwd=repo).decode().strip()
 
     require(git("rev-parse", "HEAD") == head, "wrong checkout")
-    body = git("show", f"{head}:{README}")
+    body = git("show", f"{head}:{README}").replace("\r\n", "\n")
     blocks = re.findall(r"^```kpi-record\n(.*?)\n```$", body, re.M | re.S)
     require(len(blocks) == body.count("```kpi-record") == 1, "expected one record block")
     entries = parse_record(blocks[0])
