@@ -540,6 +540,26 @@ class ReceiptVerificationTests(unittest.TestCase):
         trace = self._write_and_verify()
         self.assertEqual(len(trace["rows"]), 19)
 
+    def test_browser_round_reports_reject_mixed_or_diagnostic_results(self):
+        trace = self._write_and_verify()
+        folder = self.folder / "msedge"
+        (folder / "evidence").mkdir(parents=True)
+        summary = folder / "evidence" / "summary.md"
+        verified = folder / "verify.txt"
+        expected = rm.browser_summary_md(trace)
+        verified.write_bytes(b"Receipt verified OK\r\n")
+        for wrong in ("", expected.replace("msedge", "chrome"),
+                      expected.replace("ci-123-1", "ci-123-2"), expected.replace("|passed|", "|failed|", 1)):
+            with self.subTest(summary=wrong[:40]), self.assertRaisesRegex(ValueError, "msedge summary"):
+                summary.write_text(wrong, encoding="utf-8")
+                rm.verify_reports(folder, "msedge", trace)
+        summary.write_bytes(expected.replace("\n", "\r\n").encode("utf-8"))
+        rm.verify_reports(folder, "msedge", trace)
+        for result in ("", "Diagnostic only", "Receipt verified OK\nDiagnostic only", "Operational receipt verified OK"):
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "msedge verification"):
+                verified.write_text(result, encoding="utf-8")
+                rm.verify_reports(folder, "msedge", trace)
+
     def test_rejects_bad_shas_binding_and_known_limitations(self):
         bad_cases = [
             (self.binding, "tool_sha", "b" * 40),
@@ -1043,6 +1063,26 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             original.write_bytes(data)
         read()
 
+    def check_linux_round_reports(self, receipt, kind, filename, marker):
+        folder = self.folder / kind
+        (folder / "evidence").mkdir(parents=True)
+        summary = folder / "evidence" / filename
+        verified = folder / "verify.txt"
+        expected = rm.linux_summary_md(receipt)
+        summary.write_text(expected, encoding="utf-8")
+        verified.write_text(marker + "\n", encoding="utf-8")
+        rm.verify_reports(folder, kind, receipt)
+        for wrong in (expected.replace("ci-123-1", "ci-123-2"), expected.replace(self.tool_sha, "f" * 40),
+                      expected.replace("|passed|", "|failed|", 1)):
+            with self.subTest(kind=kind, summary=wrong[:40]), self.assertRaisesRegex(ValueError, f"{kind} summary"):
+                summary.write_text(wrong, encoding="utf-8")
+                rm.verify_reports(folder, kind, receipt)
+        summary.write_text(expected, encoding="utf-8")
+        for result in ("", "Diagnostic only", "Receipt verified OK"):
+            with self.subTest(kind=kind, result=result), self.assertRaisesRegex(ValueError, f"{kind} verification"):
+                verified.write_text(result, encoding="utf-8")
+                rm.verify_reports(folder, kind, receipt)
+
     def test_round_requires_all_four_originals_and_consistent_attempt(self):
         with self.assertRaises(ValueError):
             rm.verify_round(self.folder, tool_sha=self.tool_sha, run_id="ci-123-2", attempt="1")
@@ -1095,6 +1135,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             digest=hashlib.sha256(raw).hexdigest(),
         )
 
+        self.check_linux_round_reports(receipt, "operational", "operational-summary.md", "Operational receipt verified OK")
         self.reject_mixed_rounds_and_missing_originals(receipt, rpath, rm.verify_operational_receipt)
         # Keep every case, recompute the digest and counts and skip exactly one recovery test.
         pg = groups[-1]
@@ -1184,6 +1225,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             digest=hashlib.sha256(raw).hexdigest(),
         )
 
+        self.check_linux_round_reports(receipt, "catalog", "catalog-junction-summary.md", "Catalog junction receipt verified OK")
         self.reject_mixed_rounds_and_missing_originals(receipt, rpath, rm.verify_catalog_junction_receipt,
                                                        catalog_sha=rm.CATALOG_SHA)
         receipt["catalog_product_sha"] = "e" * 40

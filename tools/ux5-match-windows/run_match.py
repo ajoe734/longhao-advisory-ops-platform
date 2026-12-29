@@ -32,6 +32,9 @@ TENANT_ID = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 VIEWPORT = (1440, 900)
 VALID_STATUSES = ("passed", "failed", "not_run")
 VALID_CHANNELS = {"chrome": "Google Chrome", "msedge": "Microsoft Edge"}
+BROWSER_VERIFIED = "Receipt verified OK"
+OPERATIONAL_VERIFIED = "Operational receipt verified OK"
+CATALOG_VERIFIED = "Catalog junction receipt verified OK"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.png$")
@@ -2295,7 +2298,7 @@ def verify_receipt(
     return trace
 
 
-def write_summary_md(output: Path, trace: dict[str, object]) -> None:
+def browser_summary_md(trace: dict[str, object]) -> str:
     binding = trace["binding"]
     browser = trace.get("browser", {})
     lines = [
@@ -2317,7 +2320,7 @@ def write_summary_md(output: Path, trace: dict[str, object]) -> None:
     lines.extend(["", "## 已知限制（未列為通過）", ""])
     for item in trace["known_limitations"]:
         lines.append(f"- `{item['id']}`（`{item['status']}`）：{item['summary']}")
-    (output / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines) + "\n"
 
 
 def collect_cmd(args: argparse.Namespace) -> int:
@@ -2361,7 +2364,7 @@ def collect_cmd(args: argparse.Namespace) -> int:
     trace["known_limitations"] = KNOWN_LIMITATIONS
     trace["rows"] = compute_rows(trace.get("phases", []), scope=args.scope)
     receipt_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_summary_md(output, trace)
+    (output / "summary.md").write_text(browser_summary_md(trace), encoding="utf-8")
     digest = sha256_file(receipt_path)
     print(f"Receipt SHA256 {digest}", flush=True)
     has_failure = any(r["result"] != "passed" for r in trace["rows"])
@@ -2489,6 +2492,41 @@ def _run_pytest_groups(
     return records, all_cases
 
 
+def linux_summary_md(receipt: dict[str, object]) -> str:
+    operational = receipt["kind"] == "operational"
+    if operational:
+        lines = [
+            "# UX5-MATCH Linux 營運回歸與 PG16 摘要", "",
+            f"- Product SHA: `{receipt['product_sha']}`",
+        ]
+    else:
+        require(receipt["kind"] == "catalog_junction", "unknown Linux receipt kind")
+        lines = [
+            "# UX5-MATCH × UX5-CATALOG 停售接合摘要", "",
+            f"- Base Match Product SHA: `{receipt['base_match_product_sha']}`",
+            f"- Catalog Junction Product SHA: `{receipt['catalog_product_sha']}`",
+        ]
+    lines.extend([
+        f"- Tool SHA: `{receipt['tool_sha']}`",
+        f"- Run / Attempt: `{receipt['run_id']}` / `{receipt['attempt']}`",
+    ])
+    if operational:
+        lines.append(f"- PostgreSQL: `{'; '.join(receipt['pg_versions']) or 'unknown'}`")
+    lines.extend([
+        "",
+        "|組別|狀態|exit|通過|失敗|錯誤|略過|秒數|",
+        "|---|---|---|---|---|---|---|---|",
+    ])
+    for g in receipt["groups"]:
+        c = g["counts"]
+        lines.append(f"|{g['name']}|{g['status']}|{g['returncode']}|{c['passed']}|{c['failed']}|{c['errors']}|{c['skipped']}|{g['duration_seconds']}|")
+    if not operational:
+        lines.extend(["", "## 必驗停售接合案例", ""])
+        for name in REQUIRED_CATALOG_PAUSE_TESTS:
+            lines.append(f"- `{name}`: `{receipt['required_pause_cases'].get(name, 'missing')}`")
+    return "\n".join(lines) + "\n"
+
+
 def operational_cmd(args: argparse.Namespace) -> int:
     product_dir = args.product_dir.resolve()
     output = args.output.resolve()
@@ -2541,21 +2579,7 @@ def operational_cmd(args: argparse.Namespace) -> int:
     }
     receipt_path = output / "operational-receipt.json"
     receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
-    lines = [
-        "# UX5-MATCH Linux 營運回歸與 PG16 摘要",
-        "",
-        f"- Product SHA: `{args.product_sha}`",
-        f"- Tool SHA: `{args.tool_sha}`",
-        f"- Run / Attempt: `{args.run_id}` / `{args.attempt}`",
-        f"- PostgreSQL: `{'; '.join(pg_versions) or 'unknown'}`",
-        "",
-        "|組別|狀態|exit|通過|失敗|錯誤|略過|秒數|",
-        "|---|---|---|---|---|---|---|---|",
-    ]
-    for g in records:
-        c = g["counts"]
-        lines.append(f"|{g['name']}|{g['status']}|{g['returncode']}|{c['passed']}|{c['failed']}|{c['errors']}|{c['skipped']}|{g['duration_seconds']}|")
-    (output / "operational-summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (output / "operational-summary.md").write_text(linux_summary_md(receipt), encoding="utf-8")
     digest = sha256_file(receipt_path)
     print(f"Operational Receipt SHA256 {digest}", flush=True)
     return 0 if all(g["status"] == "passed" for g in records) else 1
@@ -2643,24 +2667,7 @@ def catalog_junction_cmd(args: argparse.Namespace) -> int:
     }
     receipt_path = output / "catalog-junction-receipt.json"
     receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
-    lines = [
-        "# UX5-MATCH × UX5-CATALOG 停售接合摘要",
-        "",
-        f"- Base Match Product SHA: `{args.product_sha}`",
-        f"- Catalog Junction Product SHA: `{args.catalog_sha}`",
-        f"- Tool SHA: `{args.tool_sha}`",
-        f"- Run / Attempt: `{args.run_id}` / `{args.attempt}`",
-        "",
-        "|組別|狀態|exit|通過|失敗|錯誤|略過|秒數|",
-        "|---|---|---|---|---|---|---|---|",
-    ]
-    for g in records:
-        c = g["counts"]
-        lines.append(f"|{g['name']}|{g['status']}|{g['returncode']}|{c['passed']}|{c['failed']}|{c['errors']}|{c['skipped']}|{g['duration_seconds']}|")
-    lines.extend(["", "## 必驗停售接合案例", ""])
-    for name in REQUIRED_CATALOG_PAUSE_TESTS:
-        lines.append(f"- `{name}`: `{pause_outcomes.get(name, 'missing')}`")
-    (output / "catalog-junction-summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (output / "catalog-junction-summary.md").write_text(linux_summary_md(receipt), encoding="utf-8")
     digest = sha256_file(receipt_path)
     print(f"Catalog Junction Receipt SHA256 {digest}", flush=True)
     ok = (
@@ -2729,6 +2736,25 @@ def verify_catalog_junction_receipt(
     return data
 
 
+def verify_reports(folder: Path, kind: str, receipt: dict[str, object]) -> None:
+    """Compare hosted reports with the verified receipt, allowing Windows line endings."""
+    if kind in VALID_CHANNELS:
+        name, marker = "summary.md", BROWSER_VERIFIED
+        expected = browser_summary_md(receipt)
+    else:
+        name, marker = {
+            "operational": ("operational-summary.md", OPERATIONAL_VERIFIED),
+            "catalog": ("catalog-junction-summary.md", CATALOG_VERIFIED),
+        }[kind]
+        expected = linux_summary_md(receipt)
+    summary = folder / "evidence" / name
+    verified = folder / "verify.txt"
+    require(summary.is_file() and summary.read_text(encoding="utf-8") == expected,
+            f"{kind} summary missing or inconsistent with receipt")
+    require(verified.is_file() and verified.read_text(encoding="utf-8").splitlines() == [marker],
+            f"{kind} verification missing or unsuccessful")
+
+
 def verify_round(root: Path, *, tool_sha: str, run_id: str, attempt: str):
     """Read the original four artifact folders downloaded for a single hosted run."""
     number = verify_run(run_id, attempt)
@@ -2743,19 +2769,16 @@ def verify_round(root: Path, *, tool_sha: str, run_id: str, attempt: str):
         if kind in VALID_CHANNELS:
             receipt = verify_receipt(output, channel=kind, digest=digest, **common)
             stats = f"{len(receipt['rows'])} rows, {sum(len(p['shots']) for p in receipt['phases'])} images"
-            summary = "summary.md"
         else:
             if kind == "operational":
                 receipt = verify_operational_receipt(output, digest=digest, **common)
                 versions = (folder / "pg-version.txt").read_text(encoding="utf-8").splitlines()
                 require(versions == receipt["pg_versions"], "PG versions differ from hosted probe")
-                summary = "operational-summary.md"
             else:
                 receipt = verify_catalog_junction_receipt(output, catalog_sha=CATALOG_SHA, digest=digest, **common)
-                summary = "catalog-junction-summary.md"
             stats = ", ".join(f"{g['name']} {g['counts']['passed']} passed/{g['counts']['skipped']} skipped"
                               for g in receipt["groups"])
-        require((output / summary).is_file() and (folder / "verify.txt").is_file(), f"incomplete {kind} originals")
+        verify_reports(folder, kind, receipt)
         print(f"{kind} {digest} {stats}")
 
 
@@ -2857,7 +2880,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             allow_item_failures=args.allow_item_failures,
         )
-        print("Diagnostic only" if args.allow_item_failures or args.scope == "pilot" else "Receipt verified OK")
+        print("Diagnostic only" if args.allow_item_failures or args.scope == "pilot" else BROWSER_VERIFIED)
         return 0
     if args.cmd == "operational":
         return operational_cmd(args)
@@ -2871,7 +2894,7 @@ def main(argv: list[str] | None = None) -> int:
             digest=args.sha256,
             allow_failures=args.allow_failures,
         )
-        print("Diagnostic only" if args.allow_failures else "Operational receipt verified OK")
+        print("Diagnostic only" if args.allow_failures else OPERATIONAL_VERIFIED)
         return 0
     if args.cmd == "catalog-junction":
         return catalog_junction_cmd(args)
@@ -2886,7 +2909,7 @@ def main(argv: list[str] | None = None) -> int:
             digest=args.sha256,
             allow_failures=args.allow_failures,
         )
-        print("Diagnostic only" if args.allow_failures else "Catalog junction receipt verified OK")
+        print("Diagnostic only" if args.allow_failures else CATALOG_VERIFIED)
         return 0
     return 2
 
