@@ -141,118 +141,175 @@ class ReceiptVerificationTests(unittest.TestCase):
                         "box": {"x": 20, "y": 40, "width": 300, "height": 30},
                     })
             writes = []
-            requests = [{"method": "GET", "url": base_url, "status": 200}]
+            requests = []
+            origin = "http://127.0.0.1:8000/api/v1"
             for w_idx, (suffix, action, outcome) in enumerate(rm.EXPECTED_PHASE_WRITES_FULL[phase_id]):
-                if phase_id == "phase_5_impact" and action == "propose_service_handling":
-                    body_payload = {
-                        "action": action,
-                        "reason": "合成續行原服務建議",
-                        "contract_id": "contract-b",
-                        "handling": "continue",
-                    }
-                else:
-                    body_payload = {"action": action, "reason": "合成"}
-                w = {
-                    "method": "POST",
-                    "url": f"{base_url}{suffix}",
-                    "body": json.dumps(body_payload, ensure_ascii=False),
-                    "match": '"2"',
-                    "key": "portfolio-matching:replay-1" if phase_id == "phase_8_recovery_unknown" else f"portfolio-matching:{phase_id}-{w_idx}",
-                }
+                payload = {"action": action}
+                if suffix == "/clarification":
+                    payload["reason"] = "合成"
+                if action == "propose_service_handling":
+                    payload.update(reason="合成續行原服務建議", contract_id="contract-b", handling="continue")
+                w = {"method": "POST", "url": base_url + suffix, "match": '"2"',
+                     "key": f"portfolio-matching:{phase_id}-{w_idx}"}
+                if phase_id == rm.PHASES[-1]:
+                    old = w_idx in (0, 3)
+                    w.update(key="portfolio-matching:" + ("a" if old else "b"), match='"4"' if old else '"7"')
+                    payload["reason"] = "合成未知結果原鍵重播" if old else "合成新版未知結果原鍵重播"
+                w["body"] = json.dumps(payload, ensure_ascii=False)
                 if outcome == "FAILED":
                     w["failure"] = "net::ERR_CONNECTION_RESET"
                 else:
-                    w["status"] = outcome
-                    if phase_id == "phase_8_recovery_unknown":
-                        w["replayed"] = "true"
+                    w.update(status=outcome, replayed="true" if phase_id == rm.PHASES[-1] else "false")
                 writes.append(w)
 
-            if phase_id == "phase_1_eligible":
-                requests.extend(dict(w) for w in writes)
-                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/customers/c1/available-services", "status": 200})
-                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/suitability-assessments/a1", "status": 403})
-            elif phase_id == "phase_4_source_failure":
-                requests.append(dict(writes[0]))
-                requests.append({"method": "GET", "url": base_url, "status": 503})
-                requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append(dict(writes[1]))
-            elif phase_id == "phase_5_impact":
-                requests.append(dict(writes[0]))
-                requests.append({"method": "GET", "url": f"{base_url}/contract-impact?previous_version=1&current_version=2", "status": 200})
-                requests.append(dict(writes[1]))
-                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/work-items", "status": 200})
-            elif phase_id == "phase_6_upgrade_denied":
-                requests.append({"method": "GET", "url": f"{base_url}/clarification", "status": 200})
-                requests.append({"method": "GET", "url": f"{base_url}/contract-impact?previous_version=3&current_version=4", "status": 200})
-            elif phase_id == "phase_8_recovery_unknown":
-                requests.append(dict(writes[0]))
-                requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append({"method": "GET", "url": base_url, "status": 403})
-                requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append(dict(writes[1]))
-            else:
-                requests.extend(dict(w) for w in writes)
+            world = self._make_world_phase(phase_id)
+            self.world_phases[phase_id] = world
+            subject = world["subject"]
+            newer = dict(subject, id="a2", version=3)
+            entries = []
+            transitions = world["transitions"] = []
+            phase = {"id": phase_id, "subject": dict(subject), "result": "passed", "readiness_checked": True,
+                     "writes": writes, "requests": requests, "shots": shots, "errors": [], "entries": entries}
+            self.phases.append(phase)
 
-            subject = {
-                "id": "a1",
-                "customer_id": "c1",
-                "tenant_id": rm.TENANT_ID,
-                "version": 2,
-                "questionnaire_version": "m03-suitability-questionnaire-v1",
-                "rule_version": "m03-suitability-rule-v1",
-            }
-            phase = {
-                "id": phase_id,
-                "subject": dict(subject),
-                "result": "passed",
-                "readiness_checked": True,
-                "writes": writes,
-                "requests": requests,
-                "shots": shots,
-                "errors": [],
-            }
-            if phase_id == "phase_8_recovery_unknown":
-                w_lost, w_replay = writes[0], writes[1]
-                phase["replay_check"] = {
-                    "auth_revoked_post_count": 0,
-                    "lost": {
-                        "url": w_lost["url"],
-                        "match": w_lost["match"],
-                        "key": w_lost["key"],
-                        "body": w_lost["body"],
-                        "upstream_status": 200,
-                        "upstream_replayed": "false",
-                        "failure": w_lost["failure"],
-                    },
-                    "replay": {
-                        "url": w_replay["url"],
-                        "match": w_replay["match"],
-                        "key": w_replay["key"],
-                        "body": w_replay["body"],
-                        "status": 200,
-                        "replayed": "true",
-                    },
-                }
-            history = {"method": "GET", "url": base_url + "?evaluation_version=1", "status": 200}
+            def get(url, status=200, **fields):
+                requests.append(dict(method="GET", url=url, status=status, **fields))
+                return len(requests) - 1
+
+            def view(ref="a1", version=4, evaluation=3, stale=False):
+                return dict(version=version, evaluation_version=evaluation, assessment_ref=ref,
+                            stale=stale, state="needs_review" if stale else "no_match")
+
+            def enter(source, target, current, switch=False):
+                info = {"id": target["id"], "source": source, "input": "c1",
+                        "route": "#/suitability/assessments/" + target["id"], "etag": f'"{target["version"]}"'}
+                if source != "reload":
+                    path = "/customers/c1/360"
+                    if source == "application":
+                        path = "/applications/app1/suitability-assessments"
+                        info["position"] = 1
+                    info["list"] = get(origin + path, assessment_ids=["a0", target["id"]])
+                info["detail"] = get(origin + "/suitability-assessments/" + target["id"], etag=info["etag"], **target)
+                info["staff"] = get(base_url, **current)
+                if switch:
+                    info["switch"] = dict(other="c2", disabled=True, returned="c1", old_actions=0, end=len(requests))
+                entries.append(info)
+
+            def duplicate(text):
+                shot = next(s for s in shots if s["expected"] == text)
+                name = shot["file"].replace(".png", "-second.png")
+                (self.folder / name).write_bytes(self.png_bytes)
+                shots.append(dict(shot, file=name))
+
+            for shot in shots:
+                if shot["expected"] == "原案客戶":
+                    target = subject if phase_id == rm.PHASES[0] else newer
+                    shot["actual"] = f'原案客戶 c1 · 適合度評估 {target["id"]}（版本 {target["version"]}）'
+            initial = view(stale=phase_id == rm.PHASES[0])
+            enter("360", subject, initial, phase_id == rm.PHASES[0])
+            history = base_url + "?evaluation_version=1"
             proof = {"version": 1, "before": "d" * 64, "after": "d" * 64}
             if phase_id == "phase_1_eligible":
-                requests.insert(2, history)
-                requests.extend([dict(requests[0]), dict(history)])
+                world["extra"]["other_customer_id"] = "c2"
+                duplicate("原案客戶")
+                duplicate("客戶 ID 與原案不符。")
+                enter("application", subject, initial, True)
+                get(base_url, **initial)
+                writes[0].update(view("a1", 5, 4), state="eligible", match='"4"')
+                requests.append(dict(writes[0]))
+                get(history)
+                get(origin + "/customers/c1/available-services")
+                enter("360", subject, view())
+                get(origin + "/suitability-assessments/a1", 403)
+                enter("360", subject, view())
+                get(history)
+                transitions.extend([
+                    dict(action="member_select", status=200, handoff_id="handoff-old-1", portfolio_refs=["model-a"]),
+                    dict(action="pause_model_a"), dict(action="verify_old_handoff_invalidated"),
+                    dict(action="member_select", status=200, handoff_id="new", prior_handoff_id="handoff-old-1",
+                         portfolio_refs=["model-b"]),
+                ])
                 phase.update(unchanged_disabled=True, filtered=["model-a", "model-b"],
                              pause=dict(proof, stale=False, filtered=["model-b"]),
                              drawer_scroll={"start": {"scroll": 0, "gap": 0}, "end": {"scroll": 100, "gap": 0}})
-            if phase_id == "phase_5_impact":
-                requests.insert(1, dict(requests[0]))
-                requests.insert(-1, history)
-                phase.update(history=proof, before_refresh={"writes": 0, "disabled": True, "request_index": 1})
-            self.phases.append(phase)
-            self.world_phases[phase_id] = self._make_world_phase(phase_id)
+            elif phase_id == "phase_4_source_failure":
+                requests.append(dict(writes[0]))
+                get(base_url, 503)
+                get(base_url)
+                requests.append(dict(writes[1]))
+            elif phase_id == "phase_5_impact":
+                phase.update(history=proof, before_refresh={"writes": 0, "disabled": True, "request_index": len(requests)})
+                get(base_url)
+                requests.append(dict(writes[0]))
+                get(base_url + "/contract-impact?previous_version=1&current_version=2")
+                requests.append(dict(writes[1]))
+                get(history)
+                get(origin + "/work-items")
+            elif phase_id == "phase_6_upgrade_denied":
+                get(base_url + "/clarification")
+                get(base_url + "/contract-impact?previous_version=3&current_version=4")
+            elif phase_id == "phase_8_recovery_unknown":
+                duplicate("結果未知")
+                duplicate("目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。")
+                requests.append(dict(writes[0]))
+                get(base_url, **view("a1", 5, 3))
+                enter("360", newer, view("a2", 7, 5))
+                requests.append(dict(writes[1]))
+                latest = view("a2", 8, 5)
+                get(base_url, **latest)
+                get(base_url, 403)
+                enter("reload", newer, latest)
+                get(base_url, **latest)
+                requests.append(dict(writes[2]))
+                get(base_url, **latest)
+                for source in ("360", "reload"):
+                    enter(source, subject, latest)
+                    get(base_url + "?evaluation_version=3", **view("a1", 8, 3))
+                get(base_url, **latest)
+                get(base_url + "?evaluation_version=3", **view("a1", 8, 3))
+                requests.append(dict(writes[3]))
+                phase["pending_keys"] = [[writes[0]["key"], writes[1]["key"]], [writes[0]["key"]], []]
+                world.update(commands=[], events=[], audits=[])
+
+                def effects(version, runs, n):
+                    return dict(version=version, runs=runs, receipts=n, judgements=n, activity=version-1,
+                                audits=version-1, events=version-1)
+
+                for i, (name, version, run) in enumerate([("original_replay", 5, 3), ("replay_check", 8, 5)]):
+                    if i:
+                        transitions.append(dict(action="second_no_match", replacement=newer))
+                    transitions.extend([dict(action="checkpoint", effects=effects(version-1, run, i)),
+                                        dict(action="checkpoint", effects=effects(version, run, i+1))])
+                    w = writes[i]
+                    phase[name] = dict(auth_revoked_post_count=0,
+                        lost=dict(w, upstream_status=200, upstream_replayed="false", version=version, evaluation_version=run),
+                        replay=dict(writes[3-i], version=version, evaluation_version=run))
+                    world["commands"].append(dict(key_sha256=rm.sha256_bytes(w["key"].encode()), mode="judgement",
+                        actor_id="reviewer", version=version, evaluation_version=run,
+                        action=["confirm_no_match", json.loads(w["body"])["reason"], None, None]))
+                    world["audits"].append(dict(actor_id="reviewer", result="succeeded", reason="confirm_no_match", version=version))
+                    world["events"].append(dict(sequence=version-1, type="portfolio_matching.action_recorded",
+                        action="confirm_no_match", evaluation_version=run, version=version))
+                world["effects"] = effects(8, 5, 2)
+                world["counts"].update(world["effects"])
+                transitions.extend([dict(action="set_revoke_reviewer", revoked=b) for b in (True, False)])
+                transitions.append(dict(action="checkpoint", effects=effects(8, 5, 2)))
+            else:
+                action, idx, outcome = rm.REPLACEMENTS[phase_id]
+                transitions.append(dict(action=action, replacement=newer))
+                requests.extend(dict(w) for w in writes[:idx])
+                changed = view("a2", 7, 4, True)
+                get(base_url, **changed)
+                phase["blocked"] = dict(changed, old_actions=0, writes=idx, end=len(requests))
+                enter("360", newer, changed)
+                writes[idx].update(view("a2", 8, 5), state=outcome, match='"7"')
+                requests.extend(dict(w) for w in writes[idx:])
         self.limitations = [dict(item) for item in rm.KNOWN_LIMITATIONS]
 
     def _make_world_phase(self, phase_id: str) -> dict[str, object]:
         subject = {
             "id": "a1",
+            "application_id": "app1",
             "customer_id": "c1",
             "tenant_id": rm.TENANT_ID,
             "version": 2,
@@ -365,6 +422,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         trace = {
             "binding": binding,
             "browser": self.browser,
+            "headed": True, "platform": "win32",
             "world_sha256": hashlib.sha256(world).hexdigest(),
             "known_limitations": self.limitations,
             "phases": active_phases,
@@ -561,11 +619,11 @@ class ReceiptVerificationTests(unittest.TestCase):
         # 9. Writes status changed to 500
         old_status = self.phases[0]["writes"][0]["status"]
         self.phases[0]["writes"][0]["status"] = 500
-        self.phases[0]["requests"][1]["status"] = 500
+        next(r for r in self.phases[0]["requests"] if r["method"] == "POST")["status"] = 500
         with self.assertRaises(ValueError):
             self._write_and_verify()
         self.phases[0]["writes"][0]["status"] = old_status
-        self.phases[0]["requests"][1]["status"] = old_status
+        next(r for r in self.phases[0]["requests"] if r["method"] == "POST")["status"] = old_status
 
         # 10. phase_8 extra POST with different key
         p8 = self.phases[-1]
@@ -628,7 +686,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         p8["requests"] = [r for r in old_reqs8 if r.get("status") != 403]
         with self.assertRaises(ValueError):
             self._write_and_verify()
-        p8["requests"] = [r for i, r in enumerate(old_reqs8) if i != 2]
+        p8["requests"] = [r for i, r in enumerate(old_reqs8) if i != 8]
         with self.assertRaises(ValueError):
             self._write_and_verify()
         p8["requests"] = old_reqs8
@@ -644,33 +702,33 @@ class ReceiptVerificationTests(unittest.TestCase):
         orig_reqs8 = json.loads(json.dumps(p8["requests"]))
         orig_lost = dict(p8["replay_check"]["lost"])
 
-        # First lookup GET (index 2) customer_id changed c1 -> c2
+        # New case lookup GET customer_id changed c1 -> c2
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"][2]["url"] = p8["requests"][2]["url"].replace("/c1/", "/c2/")
+        p8["requests"][8]["url"] = p8["requests"][8]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p8_lookup_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
 
-        # Revoked GET 403 (index 3) customer_id changed c1 -> c2
+        # Revoked GET 403 customer_id changed c1 -> c2
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"][3]["url"] = p8["requests"][3]["url"].replace("/c1/", "/c2/")
+        p8["requests"][9]["url"] = p8["requests"][9]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p8_revoked_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
 
-        # Restored GET (index 4) status changed 200 -> 500
+        # Restored GET status changed 200 -> 500
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"][4]["status"] = 500
+        p8["requests"][11]["status"] = 500
         with self.subTest(case="p8_restored_status_500"), self.assertRaises(ValueError):
             self._write_and_verify()
 
-        # Restored GET (index 4) deleted (leaving only [200, 403, 200])
+        # Restored GET deleted (leaving only [200, 403, 200])
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"].pop(4)
+        p8["requests"].pop(11)
         with self.subTest(case="p8_restored_deleted"), self.assertRaises(ValueError):
             self._write_and_verify()
 
         # Swap revoked GET 403 and restored GET 200 (wrong order)
         p8["requests"] = json.loads(json.dumps(orig_reqs8))
-        p8["requests"][3], p8["requests"][4] = p8["requests"][4], p8["requests"][3]
+        p8["requests"][9], p8["requests"][11] = p8["requests"][11], p8["requests"][9]
         with self.subTest(case="p8_wrong_order"), self.assertRaises(ValueError):
             self._write_and_verify()
 
@@ -689,8 +747,8 @@ class ReceiptVerificationTests(unittest.TestCase):
         p1 = self.phases[0]
         orig_reqs1 = json.loads(json.dumps(p1["requests"]))
         for idx, old_tok, new_tok, label in (
-            (4, "/a1", "/a2", "p1_auth_denied_wrong_assessment"),
-            (3, "/c1/", "/c2/", "p1_available_services_wrong_customer"),
+            (13, "/a1", "/a2", "p1_auth_denied_wrong_assessment"),
+            (9, "/c1/", "/c2/", "p1_available_services_wrong_customer"),
         ):
             p1["requests"] = json.loads(json.dumps(orig_reqs1))
             p1["requests"][idx]["url"] = p1["requests"][idx]["url"].replace(old_tok, new_tok)
@@ -700,21 +758,21 @@ class ReceiptVerificationTests(unittest.TestCase):
 
         p4 = next(p for p in self.phases if p["id"] == "phase_4_source_failure")
         orig_reqs4 = json.loads(json.dumps(p4["requests"]))
-        p4["requests"][2]["url"] = p4["requests"][2]["url"].replace("/c1/", "/c2/")
+        p4["requests"][4]["url"] = p4["requests"][4]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p4_503_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
         p4["requests"] = orig_reqs4
 
         p5 = next(p for p in self.phases if p["id"] == "phase_5_impact")
         orig_reqs5 = json.loads(json.dumps(p5["requests"]))
-        p5["requests"][2]["url"] = p5["requests"][2]["url"].replace("/c1/", "/c2/")
+        p5["requests"][5]["url"] = p5["requests"][5]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p5_contract_impact_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
         p5["requests"] = orig_reqs5
 
         p6 = next(p for p in self.phases if p["id"] == "phase_6_upgrade_denied")
         orig_reqs6 = json.loads(json.dumps(p6["requests"]))
-        p6["requests"][1]["url"] = p6["requests"][1]["url"].replace("/c1/", "/c2/")
+        p6["requests"][3]["url"] = p6["requests"][3]["url"].replace("/c1/", "/c2/")
         with self.subTest(case="p6_clarification_wrong_customer"), self.assertRaises(ValueError):
             self._write_and_verify()
         p6["requests"] = orig_reqs6
@@ -756,7 +814,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         })
         with self.subTest(case="p8_patch_in_revoked_window"), self.assertRaises(ValueError):
             self._write_and_verify()
-        p8["requests"].pop(4)
+        p8["requests"].pop(11)
 
     def test_rejects_f1c_overdue_and_phase1_handoff_terminal_fields(self):
         wp7 = self.world_phases["phase_7_overdue"]
@@ -842,11 +900,11 @@ class ReceiptVerificationTests(unittest.TestCase):
             base_body = json.loads(orig_w1_body)
             new_body = json.dumps({**base_body, **patch}, ensure_ascii=False)
             p5["writes"][1]["body"] = new_body
-            p5["requests"][4]["body"] = new_body
+            p5["requests"][6]["body"] = new_body
             with self.subTest(case=f"p5_handling_{label}"), self.assertRaises(ValueError):
                 self._write_and_verify()
         p5["writes"][1]["body"] = orig_w1_body
-        p5["requests"][4]["body"] = orig_w1_body
+        p5["requests"][6]["body"] = orig_w1_body
 
         # Rebind model_signal_subscription entitlement contract_id -> contract-a everywhere
         rebound = [
@@ -866,17 +924,9 @@ class ReceiptVerificationTests(unittest.TestCase):
         p1 = json.loads(json.dumps(self.phases[0]))
         p1["shots"] = [s for s in p1["shots"] if s["row_id"] == "S03.1-eligible"]
         p1["writes"] = p1["writes"][:1]
-        p1["requests"] = [
-            {"method": "GET", "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching", "status": 200},
-            dict(p1["writes"][0]),
-        ]
-        wp1 = {
-            "phase_id": "phase_1_eligible",
-            "subject": dict(p1["subject"]),
-            "extra": {},
-            "counts": {"runs": 1},
-            "entitlements": [],
-        }
+        p1["requests"] = p1["requests"][:8]
+        p1["entries"] = p1["entries"][:2]
+        wp1 = self.world_phases[p1["id"]]
         self._write_and_verify(phases=[p1], world_phases={"phase_1_eligible": wp1}, scope="pilot")
 
         # Extra write in pilot must fail.

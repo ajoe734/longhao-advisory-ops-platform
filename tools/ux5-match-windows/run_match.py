@@ -1375,7 +1375,7 @@ def compute_rows(phases: list[dict[str, object]], scope: str = "full") -> list[d
         missing = [
             text for text in info["assertions"]
             if not any(
-                text in str(s.get("expected", ""))
+                text == s.get("expected")
                 and text in str(s.get("actual", ""))
                 and (text not in drawer_assertions or (s.get("drawer_open") is True and s.get("root_inert") is True))
                 for s in matching_shots
@@ -1492,6 +1492,7 @@ def _require_subject(phase: dict[str, object], world_phase: dict[str, object] | 
     assessment_id = subject.get("id")
     require(isinstance(customer_id, str) and bool(customer_id.strip()), f"{phase.get('id')} missing subject customer_id")
     require(isinstance(assessment_id, str) and bool(assessment_id.strip()), f"{phase.get('id')} missing subject assessment id")
+    require(subject.get("application_id") and _positive(subject.get("version")), "invalid original application or version")
     return customer_id, assessment_id
 
 
@@ -1570,8 +1571,10 @@ def verify_writes_for_phase(
         require(len(keys) == len(set(keys)), f"{phase['id']} writes must use distinct Idempotency-Keys")
         require(all(w.get("replayed") != "true" for w in writes), f"{phase['id']} non-replay write must not be replayed=true")
 
-    if phase["id"] == "phase_8_recovery_unknown":
-        replay = phase.get("replay_check")
+        return
+
+    for name, w_lost, w_replay in (("original_replay", writes[0], writes[3]), ("replay_check", writes[1], writes[2])):
+        replay = phase.get(name)
         require(isinstance(replay, dict), "phase_8_recovery_unknown missing replay_check")
         require(_is_exact_int(replay.get("auth_revoked_post_count"), 0), "POST sent while reviewer permission revoked")
         lost = replay.get("lost")
@@ -1595,11 +1598,208 @@ def verify_writes_for_phase(
         )
         for field in ("url", "match", "key", "body"):
             require(bool(lost.get(field)) and lost.get(field) == retried.get(field), f"replay mismatch on {field}")
-        w_lost, w_replay = writes[0], writes[1]
         for field in ("url", "match", "key", "body", "failure"):
-            require(lost.get(field) == w_lost.get(field), f"replay_check.lost.{field} mismatches writes[0]")
+            require(lost.get(field) == w_lost.get(field), f"replay_check.lost.{field} mismatches lost POST")
         for field in ("url", "match", "key", "body", "status", "replayed"):
-            require(retried.get(field) == w_replay.get(field), f"replay_check.replay.{field} mismatches writes[1]")
+            require(retried.get(field) == w_replay.get(field), f"replay_check.replay.{field} mismatches replay POST")
+
+
+REPLACEMENTS = {
+    "phase_2_missing_data": ("provide_horizon", 1, "eligible"),
+    "phase_3_no_match": ("assess_still_short", 2, "no_match"),
+    "phase_7_overdue": ("renew_overdue_profile", 0, "eligible"),
+    "phase_8_recovery_unknown": ("second_no_match", None, "no_match"),
+}
+
+
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def _view(row):
+    return {k: row.get(k) for k in ("version", "evaluation_version", "assessment_ref", "state", "stale")}
+
+
+def verify_entries(phase, world, origin, scope):
+    pid, initial, requests = phase["id"], phase["subject"], phase["requests"]
+    customer = initial["customer_id"]
+    staff = f"{origin}/api/v1/customers/{customer}/portfolio-matching"
+    writes = [i for i, r in enumerate(requests) if r["method"] != "GET"]
+    replacements = [t for t in world.get("transitions", []) if "replacement" in t]
+    require(len(replacements) == int(pid in REPLACEMENTS), f"{pid} unexpected replacement count")
+    latest = initial
+    if replacements:
+        action, write, outcome = REPLACEMENTS[pid]
+        transition, = replacements
+        latest = transition["replacement"]
+        require(transition.get("action") == action and isinstance(latest, dict)
+                and latest.get("id") and latest["id"] != initial["id"]
+                and all(latest.get(k) == initial[k] for k in ("tenant_id", "customer_id", "application_id"))
+                and _positive(latest.get("version")) and latest["version"] > initial["version"],
+                f"{pid} wrong replacement")
+    plan = [("360", initial)]
+    if pid == PHASES[0]:
+        plan.append(("application", initial))
+        if scope == "full":
+            plan.extend([("360", initial), ("360", initial)])
+    elif pid == PHASES[-1]:
+        plan.extend([("360", latest), ("reload", latest), ("360", initial), ("reload", initial)])
+    elif replacements:
+        plan.append(("360", latest))
+    entries = phase.get("entries")
+    require(isinstance(entries, list) and len(entries) == len(plan), f"{pid} missing entry")
+
+    def read(index, url, after):
+        require(type(index) is int and after < index < len(requests), f"{pid} read order")
+        req = requests[index]
+        require(req["method"] == "GET" and req["url"] == url and req.get("status") == 200
+                and not req.get("failure"), f"{pid} expected GET {url}")
+        return req
+
+    end = -1
+    for pos, ((source, target), entry) in enumerate(zip(plan, entries, strict=True)):
+        aid = target["id"]
+        require(entry.get("source") == source and entry.get("id") == aid
+                and entry.get("route") == "#/suitability/assessments/" + aid
+                and entry.get("input") == customer, f"{pid} automatic customer/route mismatch")
+        if source != "reload":
+            path = (f"applications/{target['application_id']}/suitability-assessments" if source == "application"
+                    else f"customers/{customer}/360")
+            row = read(entry.get("list"), origin + "/api/v1/" + path, end)
+            ids = row.get("assessment_ids")
+            require(isinstance(ids, list) and ids.count(aid) == 1, f"{pid} missing original in {source}")
+            if source == "application":
+                require(_is_exact_int(entry.get("position"), ids.index(aid)), "wrong application history row")
+            end = entry["list"]
+        detail = read(entry.get("detail"), origin + "/api/v1/suitability-assessments/" + aid, end)
+        require(all(detail.get(k) == target.get(k) and target.get(k) for k in
+                    ("id", "customer_id", "application_id", "tenant_id", "version", "rule_version", "questionnaire_version"))
+                and detail.get("etag") == entry.get("etag") == f'"{target["version"]}"', f"{pid} wrong detail")
+        match = read(entry.get("staff"), staff, entry["detail"])
+        active = latest if pid == PHASES[-1] and pos >= 3 else target
+        require(match.get("assessment_ref") == active["id"] and _positive(match.get("version"))
+                and _positive(match.get("evaluation_version")), f"{pid} wrong assessment_ref or version")
+        end = entry["staff"]
+        if pid == PHASES[0] and pos < 2:
+            other = world["extra"].get("other_customer_id")
+            switch = entry.get("switch") or {}
+            require(other and other != customer and switch.get("other") == other and switch.get("disabled") is True
+                    and _is_exact_int(switch.get("old_actions"), 0) and switch.get("returned") == customer
+                    and type(switch.get("end")) is int and end < switch["end"] <= writes[0]
+                    and not any(r["url"] == staff for r in requests[end+1:switch["end"]]), "unsafe customer switch")
+            end = switch["end"] - 1
+
+    if pid == PHASES[0]:
+        again = [r for r in requests[entries[1]["switch"]["end"]:writes[0]] if r["url"] == staff]
+        require(len(again) == 1 and again[0].get("status") == 200 and not again[0].get("failure")
+                and _view(again[0]) == _view(requests[entries[0]["staff"]]) == _view(requests[entries[1]["staff"]]),
+                "must query the original again before writing")
+        before, result = again[0], requests[writes[0]]
+        require(sum(s["expected"] == "客戶 ID 與原案不符。" for s in phase["shots"]) == 2, "missing switch image")
+        outcome = "eligible"
+    elif pid in REPLACEMENTS and pid != PHASES[-1]:
+        blocked = phase.get("blocked") or {}
+        stop = blocked.get("end")
+        require(type(stop) is int and entries[0]["staff"] < stop <= entries[1]["list"] < end < writes[write]
+                and _is_exact_int(blocked.get("writes"), write)
+                and sum(i < stop for i in writes) == write and _is_exact_int(blocked.get("old_actions"), 0),
+                f"{pid} old case not blocked")
+        after = writes[write-1] if write else entries[0]["staff"]
+        old = [r for r in requests[after+1:stop] if r["url"] == staff]
+        before, result = requests[end], requests[writes[write]]
+        require(old and old[-1].get("status") == 200 and not old[-1].get("failure")
+                and _view(old[-1]) == _view(blocked) == _view(before)
+                and before["evaluation_version"] > requests[entries[0]["staff"]]["evaluation_version"],
+                f"{pid} failed replacement refresh")
+    else:
+        return latest
+    require(before.get("stale") is True and result.get("match") == f'"{before["version"]}"'
+            and result.get("assessment_ref") == latest["id"] and result.get("state") == outcome
+            and result.get("stale") is False and result.get("version") == before["version"] + 1
+            and result.get("evaluation_version") == before["evaluation_version"] + 1, f"{pid} wrong reevaluation")
+    expected = [initial, initial] if pid == PHASES[0] else [latest]
+    labels = [s["actual"] for s in phase["shots"] if s["expected"] == "原案客戶"]
+    require(labels == [f'原案客戶 {customer} · 適合度評估 {x["id"]}（版本 {x["version"]}）' for x in expected],
+            "missing or mismatched original case image")
+    return latest
+
+
+def verify_recovery(phase, world, latest, staff, posts):
+    reqs, entries = phase["requests"], phase["entries"]
+    a, b, replay_b, replay_a = posts
+    require(entries[0]["staff"] < a < entries[1]["list"] < entries[1]["staff"] < b
+            < entries[2]["detail"] < entries[2]["staff"] < replay_b < entries[3]["list"]
+            < entries[4]["staff"] < replay_a, "reload/POST order")
+    first, second = reqs[entries[0]["staff"]], reqs[entries[1]["staff"]]
+    old = phase["subject"]["id"]
+    history = staff + "?evaluation_version=" + str(first["evaluation_version"])
+    require(first["evaluation_version"] < second["evaluation_version"] and reqs[a]["key"] != reqs[b]["key"],
+            "second operation requires a distinct run and key")
+    require(phase.get("pending_keys") == [sorted([reqs[a]["key"], reqs[b]["key"]]), [reqs[a]["key"]], []],
+            "pending command isolation")
+    for text in ("結果未知", "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。"):
+        require(sum(s["expected"] == text for s in phase["shots"]) == 2, "missing per-command lookup image")
+
+    def reads(start, stop, expected):
+        rows = [r for r in reqs[start:stop] if _split_api_url(r["url"])[1].endswith("/portfolio-matching")]
+        require([(r["url"], r.get("status")) for r in rows] == expected, "incorrect recovery GETs")
+        for r in rows:
+            if r["status"] != 200:
+                continue
+            view = first if r["url"] == history or start == a + 1 else second
+            require(not r.get("failure") and r.get("assessment_ref") == view["assessment_ref"]
+                    and r.get("evaluation_version") == view["evaluation_version"]
+                    and r.get("version") == (first if start == a + 1 else second)["version"] + 1,
+                    "wrong original, history or workspace version")
+
+    current, prior = (staff, 200), (history, 200)
+    reads(a+1, entries[1]["list"], [current])
+    reads(b+1, replay_b, [current, (staff, 403), current, current])
+    require(all(r["method"] == "GET" and (r.get("status") == 200 or r["url"] == staff and r.get("status") == 403)
+                and not r.get("failure") for r in reqs[b+1:replay_b]), "failed recovery lookup")
+    reads(replay_b+1, entries[3]["list"], [current])
+    reads(entries[3]["staff"], entries[4]["detail"], [current, prior])
+    reads(entries[4]["staff"], replay_a, [current, prior, current, prior])
+    require(first["assessment_ref"] == old and second["assessment_ref"] == latest["id"], "wrong recovery source")
+
+    transitions = world.get("transitions", [])
+    require([r["action"] for r in transitions] == [
+        "checkpoint", "checkpoint", "second_no_match", "checkpoint", "checkpoint",
+        "set_revoke_reviewer", "set_revoke_reviewer", "checkpoint",
+    ] and transitions[5].get("revoked") is True and transitions[6].get("revoked") is False,
+        "missing revoke/restore checkpoints")
+    snapshots = [t.get("effects") for t in transitions if t["action"] == "checkpoint"]
+    require(all(isinstance(s, dict) and set(s) == {"runs", "activity", "receipts", "judgements", "version", "audits", "events"}
+                and all(type(v) is int and v >= 0 for v in s.values()) for s in snapshots), "missing effect counts")
+    require(snapshots[3] == snapshots[4] == world.get("effects")
+            and all(world["counts"].get(k) == snapshots[4][k] for k in ("activity", "runs", "version", "receipts", "judgements")),
+            "replay duplicated side effects")
+    require(all(len(world.get(k, [])) == 2 for k in ("commands", "audits", "events")), "missing or duplicated command evidence")
+    for i, (name, view, idx, reason) in enumerate([
+        ("original_replay", first, a, "合成未知結果原鍵重播"),
+        ("replay_check", second, b, "合成新版未知結果原鍵重播"),
+    ]):
+        before, after = snapshots[i*2:i*2+2]
+        require(all(after[k] == value + int(k != "runs") for k, value in before.items())
+                and before["receipts"] == before["judgements"] == i and before["version"] == view["version"]
+                and before["runs"] == view["evaluation_version"], "wrong committed side effects")
+        post = reqs[idx]
+        require(post["match"] == f'"{view["version"]}"' and json.loads(post["body"]) == {
+            "action": "confirm_no_match", "reason": reason}, "wrong original judgement")
+        for item in ("lost", "replay"):
+            receipt = phase[name][item]
+            require(receipt.get("version") == after["version"] and receipt.get("evaluation_version") == after["runs"],
+                    "wrong returned receipt")
+        cmd = world["commands"][i]
+        audit, event = world["audits"][i], world["events"][i]
+        require(cmd.get("key_sha256") == sha256_bytes(post["key"].encode()) and cmd.get("mode") == "judgement"
+                and cmd.get("action") == ["confirm_no_match", reason, None, None]
+                and cmd.get("version") == audit.get("version") == event.get("version") == after["version"]
+                and cmd.get("evaluation_version") == event.get("evaluation_version") == after["runs"]
+                and cmd.get("actor_id") and cmd["actor_id"] == audit.get("actor_id") == world["commands"][0]["actor_id"]
+                and audit.get("result") == "succeeded" and audit.get("reason") == event.get("action") == "confirm_no_match"
+                and event.get("type") == "portfolio_matching.action_recorded" and event.get("sequence") == after["activity"],
+                "original command, audit or outbox mismatch")
 
 
 def verify_requests_for_phase(
@@ -1639,6 +1839,7 @@ def verify_requests_for_phase(
     origin = next(iter(origins))
 
     customer_id, assessment_id = _require_subject(phase, world_phase)
+    latest = verify_entries(phase, world_phase, origin, scope)
     for idx, req in enumerate(reqs):
         _, path = _split_api_url(req.get("url"))
         if path.startswith("/api/v1/customers/"):
@@ -1650,7 +1851,7 @@ def verify_requests_for_phase(
         elif path.startswith("/api/v1/suitability-assessments/"):
             parts = path.split("/")
             require(
-                len(parts) >= 5 and parts[4] == assessment_id,
+                len(parts) == 5 and parts[4] in {assessment_id, latest["id"]},
                 f"{phase['id']} request[{idx}] targets wrong assessment: {req.get('url')}",
             )
 
@@ -1791,40 +1992,7 @@ def verify_requests_for_phase(
             "phase_6_upgrade_denied missing subject contract-impact GET 200",
         )
     elif pid == "phase_8_recovery_unknown":
-        idx_lost, idx_replay = non_get_indices
-        lost = phase["replay_check"]["lost"]
-        require(lost.get("url") == clarification_url, "phase_8_recovery_unknown replay_check.lost.url mismatch")
-        require(reqs[idx_lost].get("url") == clarification_url, "phase_8_recovery_unknown lost POST url mismatch")
-        require(reqs[idx_replay].get("url") == clarification_url, "phase_8_recovery_unknown replay POST url mismatch")
-        pm_gets = [
-            (i, reqs[i])
-            for i in range(idx_lost + 1, idx_replay)
-            if reqs[i].get("method") == "GET"
-            and _split_api_url(reqs[i].get("url"))[1].endswith("/portfolio-matching")
-        ]
-        require(
-            len(pm_gets) == 4,
-            f"phase_8_recovery_unknown requires exactly 4 portfolio-matching GETs (lookup, revoked, restored, pre-replay), got {len(pm_gets)}",
-        )
-        (idx_lookup, r_lookup), (idx_revoked, r_revoked), (idx_restored, r_restored), (idx_pre_replay, r_pre_replay) = pm_gets
-        for label, rec in (
-            ("lookup", r_lookup),
-            ("revoked", r_revoked),
-            ("restored", r_restored),
-            ("pre_replay", r_pre_replay),
-        ):
-            require(rec.get("url") == staff_url, f"phase_8_recovery_unknown {label} GET url mismatch: {rec.get('url')}")
-        require(_is_exact_int(r_lookup.get("status"), 200) and not r_lookup.get("failure"), "phase_8_recovery_unknown lookup GET must be 200 without failure")
-        require(_is_exact_int(r_revoked.get("status"), 403), "phase_8_recovery_unknown revoked GET must be 403")
-        require(_is_exact_int(r_restored.get("status"), 200) and not r_restored.get("failure"), "phase_8_recovery_unknown restored GET must be 200 without failure")
-        require(_is_exact_int(r_pre_replay.get("status"), 200) and not r_pre_replay.get("failure"), "phase_8_recovery_unknown pre-replay GET must be 200 without failure")
-        for i in range(idx_lost + 1, idx_replay):
-            require(reqs[i].get("method") == "GET", f"phase_8_recovery_unknown unexpected non-GET request[{i}] in recovery window")
-            if i != idx_revoked:
-                require(
-                    _is_exact_int(reqs[i].get("status"), 200) and not reqs[i].get("failure"),
-                    f"phase_8_recovery_unknown request[{i}] in recovery window must be 200 without failure",
-                )
+        verify_recovery(phase, world_phase, latest, staff_url, non_get_indices)
 
 
 def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "full") -> None:
@@ -1835,7 +2003,14 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
     entitlements = world_phase.get("entitlements") or []
 
     if phase_id == "phase_1_eligible" and scope == "full":
+        steps = world_phase.get("transitions", [])
+        require([r.get("action") for r in steps] == ["member_select", "pause_model_a",
+                "verify_old_handoff_invalidated", "member_select"], "missing member reselection")
         old_handoff_id = extra.get("old_handoff_id")
+        require(steps[0].get("handoff_id") == old_handoff_id == steps[3].get("prior_handoff_id")
+                and steps[0].get("portfolio_refs") == ["model-a"] and steps[3].get("portfolio_refs") == ["model-b"]
+                and steps[3].get("handoff_id") and steps[3]["handoff_id"] != old_handoff_id
+                and steps[0].get("status") == steps[3].get("status") == 200, "invalid member reselection")
         require(isinstance(old_handoff_id, str) and bool(old_handoff_id.strip()), "phase_1_eligible missing old_handoff_id")
         chk = extra.get("old_handoff_check")
         require(isinstance(chk, dict), "phase_1_eligible missing old_handoff_check")
@@ -1958,8 +2133,8 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
             "phase_7_overdue RESEARCH_ACCESS must remain active",
         )
     elif phase_id == "phase_8_recovery_unknown":
-        require(counts.get("receipts") == 1, "phase_8_recovery_unknown requires exactly 1 receipt")
-        require(counts.get("judgements") == 1, "phase_8_recovery_unknown requires exactly 1 judgement")
+        require(counts.get("receipts") == 2, "phase_8_recovery_unknown requires two receipts")
+        require(counts.get("judgements") == 2, "phase_8_recovery_unknown requires two judgements")
 
 
 def verify_limitations(items: object) -> None:
@@ -1978,11 +2153,12 @@ def read_bound_receipt(
     digest: str,
     scope: str = "full",
 ) -> tuple[dict[str, object], dict[str, object]]:
+    require(scope in {"full", "pilot"}, "unknown scope")
     require(channel in VALID_CHANNELS, f"unsupported channel: {channel}")
     require(product_sha == PRODUCT_SHA, "wrong product SHA")
-    require(bool(SHA40_RE.match(tool_sha)), "invalid tool_sha")
+    require(bool(SHA40_RE.fullmatch(tool_sha)), "invalid tool_sha")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
-    require(bool(SHA64_RE.match(digest)), "invalid receipt sha256")
+    require(bool(SHA64_RE.fullmatch(digest)), "invalid receipt sha256")
     raw = (output / "receipt.json").read_bytes()
     require(sha256_bytes(raw) == digest, "console receipt sha256 mismatch")
     trace = json.loads(raw)
@@ -1997,6 +2173,7 @@ def read_bound_receipt(
         "scope": scope,
     }
     require(binding == expected_binding, f"binding mismatch: {binding} != {expected_binding}")
+    require(trace.get("platform") == "win32" and trace.get("headed") is True, "expected headed Windows")
     browser = trace.get("browser") or {}
     require(browser.get("brand") == VALID_CHANNELS[channel], f"wrong browser brand: {browser}")
     require(bool(str(browser.get("version", "")).strip()), "missing browser version")
@@ -2056,6 +2233,7 @@ def verify_receipt(
     recomputed = compute_rows(phases, scope=scope)
     require(rows == recomputed, "rows do not match recomputed phase results")
 
+    seen_files = set()
     for phase in phases:
         pid = str(phase.get("id"))
         require(pid in world_phases, f"match-world.json missing phase: {pid}")
@@ -2068,6 +2246,9 @@ def verify_receipt(
         verify_writes_for_phase(phase, scope=scope, world_phase=world_phases[pid])
         verify_requests_for_phase(phase, scope=scope, world_phase=world_phases[pid])
         for shot in phase.get("shots", []):
+            name = shot.get("file", "")
+            require(name not in seen_files and name.startswith(f"{pid}-{shot.get('row_id')}-"), "mixed or duplicate image")
+            seen_files.add(name)
             verify_shot(output, shot)
         if phase.get("result") == "passed":
             require(bool(phase.get("shots")), f"passed phase missing screenshots: {pid}")
@@ -2079,7 +2260,7 @@ def verify_receipt(
                     require(
                         any(
                             s.get("row_id") == row_id
-                            and text in str(s.get("expected", ""))
+                            and text == s.get("expected")
                             and text in str(s.get("actual", ""))
                             and s.get("drawer_open") is True
                             and s.get("root_inert") is True
@@ -2371,7 +2552,7 @@ def verify_operational_receipt(
     allow_failures: bool = False,
 ) -> dict[str, object]:
     require(product_sha == PRODUCT_SHA, "wrong product SHA")
-    require(bool(SHA40_RE.match(product_sha)) and bool(SHA40_RE.match(tool_sha)), "invalid SHA")
+    require(bool(SHA40_RE.fullmatch(product_sha)) and bool(SHA40_RE.fullmatch(tool_sha)), "invalid SHA")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
     raw = (output / "operational-receipt.json").read_bytes()
     require(sha256_bytes(raw) == digest, "operational receipt sha256 mismatch")
@@ -2477,7 +2658,7 @@ def verify_catalog_junction_receipt(
 ) -> dict[str, object]:
     require(product_sha == catalog_sha == PRODUCT_SHA, "wrong junction SHA")
     for val in (product_sha, catalog_sha, tool_sha):
-        require(bool(SHA40_RE.match(val)), "invalid SHA")
+        require(bool(SHA40_RE.fullmatch(val)), "invalid SHA")
     require(tool_sha not in {product_sha, catalog_sha}, "tool_sha must differ from product SHAs")
     raw = (output / "catalog-junction-receipt.json").read_bytes()
     require(sha256_bytes(raw) == digest, "catalog junction receipt sha256 mismatch")
