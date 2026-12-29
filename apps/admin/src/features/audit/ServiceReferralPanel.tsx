@@ -163,7 +163,7 @@ export function ServiceReferralPanel(props: Context) {
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState("");
   const [notice, setNotice] = useState("");
-  const denied = (reason: string) => { setRows(undefined); setInspection(undefined); setError(reason); };
+  const denied = (reason: string) => { setRows(undefined); setInspection(undefined); setNotice(""); setError(reason); };
   useEffect(() => {
     if (!active) return;
     const abort = new AbortController();
@@ -185,7 +185,7 @@ export function ServiceReferralPanel(props: Context) {
     return () => abort.abort();
   }, [active, api, tenant, caseId, revision]);
   function reload() { refresh(n => n + 1); }
-  function saved() { setNotice("已核對回執，正在重讀目前進度。"); setFilter(""); reload(); }
+  function saved() { setNotice("已核對原請求回執。"); setFilter(""); reload(); }
   async function receive(source: ReferralSource) {
     if (busy) return;
     setBusy(true);
@@ -215,7 +215,7 @@ export function ServiceReferralPanel(props: Context) {
       {error ? <p role="alert">{error}</p> : !rows ? <p role="status">載入轉介中…</p> : <>
         {inspection && (inspection.source_status !== "available" || !inspection.candidates
           ? <p role="alert">來源待查，尚無法確認事件。請重讀轉介。</p>
-          : inspection.candidates.length === 0 ? <p>此案未查到轉交或重開事件。</p>
+          : inspection.candidates.length === 0 ? <p>目前沒有可接收的新事件。</p>
           : inspection.candidates.map(source => rows.some(row => row.source.source_event_id === source.source_event_id)
             ? null : <article key={source.source_event_id}><Source source={source} />
               <button type="button" disabled={busy} onClick={() => receive(source)}>接收轉介</button></article>))}

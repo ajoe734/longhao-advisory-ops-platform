@@ -220,7 +220,9 @@ class Transaction:
         """, (self.tenant, identifier, identifier)).fetchall()
         result = []
         for rid, version, state, plan, finding, decision, initial, history in rows:
+            facts = {k: v for k, v in initial["source"].items() if k != "observed_case_version"}
             if (not history or len(history) != version or history[-1]["state"] != state
+                    or digest(facts) != initial["source_fingerprint"]
                     or initial["history"] != history[:1] or initial["id"] != str(rid)
                     or initial["tenant_id"] != str(self.tenant)):
                 raise unavailable()
@@ -236,7 +238,8 @@ class Transaction:
         aliases = {}
         rows = self.db.execute("""
             SELECT r.id,r.case_id,r.source_event_id,r.source_fingerprint,
-                   a.alias_source_event_id,a.official_fingerprint,p.sha256,collision.id
+                   a.alias_source_event_id,a.official_fingerprint,p.sha256,collision.id,
+                   r.initial_snapshot_json->'source'
             FROM internal_audit.service_referral r
             LEFT JOIN internal_audit.service_referral_event_alias a
               ON (a.tenant_id,a.referral_id)=(r.tenant_id,r.id)
@@ -246,11 +249,12 @@ class Transaction:
               ON (collision.tenant_id,collision.source_event_id)=(a.tenant_id,a.alias_source_event_id)
             WHERE r.tenant_id=%s AND r.source_event_id_origin='derived_query_shim'
         """, (self.tenant,)).fetchall()
-        for rid, case, legacy, original, official, current, proof, collision in rows:
+        for rid, case, legacy, original, official, current, proof, collision, source in rows:
             binding = dict(tenant_id=str(self.tenant), case_id=str(case), referral_id=str(rid),
                            legacy_id=str(legacy), legacy_fingerprint=original,
                            alias_source_event_id=str(official), official_fingerprint=current)
-            if not official or collision or digest(binding) != proof:
+            facts = {k: v for k, v in source.items() if k != "observed_case_version"}
+            if not official or collision or digest(binding) != proof or digest(facts) != original:
                 raise PlatformError(503, "AUDIT_REFERRAL_CUTOVER_INCOMPLETE")
             aliases[official] = aliases[legacy] = (rid, official, current, legacy)
         return aliases
@@ -304,9 +308,13 @@ class Transaction:
         replay = receive and current is not None
         if replay:
             expected = expected_digest if alias else current["source_fingerprint"]
+            # An alias can supply previously unavailable evidence but may not
+            # replace an event version, queue or asset already on record.
+            original = current["source"]
+            fixed = {"case_id", "action", "occurred_at", "restricted", "reason_code"}
+            fixed.update(k for k in ("case_version", "target_queue", "evidence_asset_ids") if original.get(k))
             if (row["source_fingerprint"] != expected or
-                    any(row["source"][k] != current["source"][k]
-                        for k in ("case_id", "action", "occurred_at", "restricted", "reason_code"))):
+                    any(row["source"].get(k) != original[k] for k in fixed)):
                 raise PlatformError(409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
             event_ids = ()
         else:

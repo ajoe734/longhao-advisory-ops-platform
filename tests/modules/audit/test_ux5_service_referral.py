@@ -2354,6 +2354,7 @@ def test_inspect_treats_invalid_source_data_and_projection_502_as_pending_withou
         _source_event(cid, source_event_id="not-a-uuid"),
         _source_event(cid, action="created"),
         _source_event(cid, source_event_id_origin="unknown_origin"),
+        _source_event(cid, source_event_id_origin="derived_query_shim"),
         _source_event(cid, case_version=0),
         _source_event(cid, case_version=True),  # type: ignore[arg-type]
         _source_event(cid, case_version=5, observed_case_version=2),

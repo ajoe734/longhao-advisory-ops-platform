@@ -1,7 +1,6 @@
 """UC-14-D step 6 -> UC-20-B/C service-case major-deficiency referral intake, triage and readback.
 
-It keeps only three
-referral triage states (``pending_triage``, ``linked_finding``, ``rejected``) and
+It keeps three triage states (``pending_triage``, ``linked_finding``, ``rejected``) and
 reads remediation, extension, independent review and closure status live from the
 existing UC-20-C finding via ``AuditService.read_plan``.
 
@@ -997,7 +996,7 @@ class ServiceReferralService:
         prefetched_plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         raw_source = dict(record["source"])
-        restricted = bool(raw_source.get("restricted"))
+        restricted = raw_source.get("restricted") is not False
         observed_ver = raw_source.get("observed_case_version", raw_source["case_version"])
         origin = raw_source.get("source_event_id_origin", "m13_event_id")
         if restricted:

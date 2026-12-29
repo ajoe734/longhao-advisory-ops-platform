@@ -379,6 +379,11 @@ def register(runtime) -> None:
     async def delivery(request: Request, plan_id: UUID):
         return await mutate(request, DELIVERY, "AuditReportDeliveryRequest", plan_id=plan_id, status=201)
 
+    # Keep discovery aligned with the steward's contracts during staged deployment.
+    if runtime.catalog.get(CHANGED) is None:
+        runtime.include_router(router)
+        return
+
     def auditor(request):
         principal = actor(request)
         if referrals is None:
