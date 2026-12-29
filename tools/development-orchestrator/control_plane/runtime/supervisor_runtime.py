@@ -2822,6 +2822,18 @@ def _give_up_orphaned_leases(config: dict[str, Any], state: dict[str, Any], task
         })
 
 
+def _may_write_anywhere(given: Mapping[str, Any] | None, on_board: Mapping[str, Any] | None) -> bool:
+    """Whether a version of the card a writer works on does not say where that ends.
+
+    That is what it was given, or what the board says now. A card that is not on
+    the board any more has no version there, and one that turned read-only since
+    adds nothing to what the run was given.
+    """
+    return given is not None and not names_its_scopes(given) or (
+        on_board is not None and on_board.get("mutates_canonical") is not False and not names_its_scopes(on_board)
+    )
+
+
 def _delivery_in_the_way(
     unaccounted: Mapping[str, dict[str, Any]],
     task_id: str,
@@ -2839,13 +2851,13 @@ def _delivery_in_the_way(
             return run_id
         if _worker_is_read_only(record):
             continue
-        given = task_given_to(record.get("request_snapshot"))
-        theirs = [
-            scope for source in (given or {}, task_map.get(other_id) or {}) for scope in source.get("write_scopes") or []
-        ]
+        versions = (task_given_to(record.get("request_snapshot")), task_map.get(other_id))
         ours = task.get("write_scopes") or []
+        if ours and _may_write_anywhere(*versions):
+            return run_id
         try:
-            if ours and (not theirs or given is not None and not names_its_scopes(given)) or any(
+            theirs = [scope for version in versions if version for scope in version.get("write_scopes") or []]
+            if ours and not theirs or any(
                 scopes_overlap(normalize_write_scope(left), normalize_write_scope(right))
                 for left in ours for right in theirs
             ):
@@ -2980,7 +2992,7 @@ def _task_write_scope_delivery_conflict(
         # What the attempt was given decides; the card may have turned read-only since.
         if not snap_task and isinstance(other_board_task, Mapping) and other_board_task.get("mutates_canonical") is False:
             continue
-        if snap_task is not None and not names_its_scopes(snap_task):
+        if _may_write_anywhere(snap_task, other_board_task):
             return "resource_admission:unscoped_writer_active"
         other_scopes: list[str] = []
         for src in (snap_task, other_board_task):

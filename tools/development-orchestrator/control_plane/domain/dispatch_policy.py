@@ -873,15 +873,18 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
     run goes by, so it may write what either of them grants, and neither of the
     versions is the one it was given. One that does not say where it ends could
     grant any path, whatever the other one says; that stands in the scopes as
-    None, which no check takes for a path.
+    None, which no check takes for a path. One that is no record any more was
+    brought as well, and says nothing.
     """
     request = request if isinstance(request, Mapping) else {}
-    brought = [
-        source["task"] for source in (request.get("metadata"), request)
-        if isinstance(source, Mapping) and isinstance(source.get("task"), Mapping)
+    versions = [
+        source["task"] for source in (request.get("metadata"), request) if isinstance(source, Mapping) and "task" in source
     ]
+    if not any(isinstance(version, Mapping) for version in versions):
+        return None
+    brought = [version if isinstance(version, Mapping) else {} for version in versions]
     if len(brought) < 2 or all(brought[0].get(key) == brought[1].get(key) for key in _WRITE_AUTHORITY):
-        return brought[0] if brought else None
+        return brought[0]
     first, second = brought
     given = {**second, **first}
     grants = [card for card in brought if card.get("write_scopes") or card.get("mutates_canonical") is not False]

@@ -1275,6 +1275,8 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
                 if key in snap_task:
                     compact_task[key] = deepcopy(snap_task.get(key))
             compact_meta["task"] = compact_task  # One that says nothing is a version as well.
+        elif "task" in metadata:
+            compact_meta["task"] = deepcopy(snap_task)  # So is one that is no record.
         if compact_meta:
             compact["metadata"] = compact_meta
     top_task = snapshot.get("task")
@@ -1284,6 +1286,8 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
             if key in top_task:
                 compact_top[key] = deepcopy(top_task.get(key))
         compact["task"] = compact_top
+    elif "task" in snapshot:
+        compact["task"] = deepcopy(top_task)
     return compact or None
 
 

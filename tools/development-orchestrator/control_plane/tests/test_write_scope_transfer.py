@@ -12302,6 +12302,80 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                                 "unsettled": "resource_admission:delivery_unsettled",
                             }.get(place, "resource_admission:unscoped_writer_active"))
 
+    def test_r23_a_version_of_the_card_that_is_no_record_grants_anything(self) -> None:
+        """A request that brings its card twice, and one of the two is lost, does not say where its run ends."""
+        c = "UX5-THIRD"
+        for place in ("lease", "pruned", "unsettled", "event"):
+            for lost in (None, {}):
+                for side in ("task", "metadata"):
+                    with self.subTest(place=place, lost=lost, side=side):
+                        case = self._r21_case()
+                        cfg = case._r13_inbox_board()
+                        case._r4_third_card(c, "in_progress", ["elsewhere/"])
+                        card = case.read_task(c)
+                        request = {
+                            "task_id": c, "task": lost if side == "task" else card,
+                            "metadata": {"task": lost if side == "metadata" else card},
+                        }
+                        if place == "event":
+                            event = {"event_id": "evt-third", "target_agent": "claude", **request}
+                            case.event_queue_file.write_text(json.dumps(event) + "\n", encoding="utf-8")
+                        else:
+                            case._r23_other_run(place, c, request)
+                        self.assertFalse(case.transfer(transfer_id="r23-lost").ok)
+                        if place == "event":
+                            continue
+                        case = self._r21_case()
+                        cfg = case._r20_moved_board("r23-lost")
+                        case._r4_third_card(c, "in_progress", ["elsewhere/"])
+                        case._r23_other_run(place, c, request)
+                        self.assertFalse(case._r20_start(cfg)[0])
+
+    def _r23_other_run(self, place: str, task_id: str, request: dict) -> None:
+        """A run of another card that has not ended: tracked, pruned with its process, or an inbox someone may read."""
+        worker = {**self._r19_run("run-a", task_id, pid=os.getpid(), agent_id="claude"), "request_snapshot": request}
+        state = {"workers": {"run-a": worker}, "pending_handoff_keys": []}
+        if place != "lease":
+            state["workers"] = {}
+            if place == "unsettled":
+                worker.update(pid=None, mode="file_inbox")
+            runtime_repo.record_pruned_worker_evidence(state, "run-a", {**worker, "status": "superseded"})
+        self.write_runtime_state(state)
+
+    def test_r23_pruning_does_not_mend_a_damaged_card(self) -> None:
+        c = "UX5-THIRD"
+        for damaged in ("text", [1], 7):
+            for side in ("task", "metadata"):
+                with self.subTest(damaged=damaged, side=side):
+                    case = self._r21_case()
+                    case._r13_inbox_board()
+                    case._r4_third_card(c, "in_progress", ["elsewhere/"])
+                    card = case.read_task(c)
+                    case._r23_other_run("pruned", c, {
+                        "task_id": c, "task": damaged if side == "task" else card,
+                        "metadata": {"task": damaged if side == "metadata" else card},
+                    })
+                    self.assertFalse(case.transfer(transfer_id="r23-damaged").ok)
+
+    def test_r23_a_dispatch_reads_the_other_card_as_a_transfer_does(self) -> None:
+        """What the board says of a card counts for its run too, so it has to say where that ends."""
+        c = "UX5-THIRD"
+        for place in ("lease", "pruned", "unsettled"):
+            for name, unknown in {**self.R22_UNKNOWN, "known": ["elsewhere/"]}.items():
+                with self.subTest(place=place, name=name):
+                    started = []
+                    for moved in (False, True):
+                        case = self._r21_case()
+                        cfg = case._r20_moved_board("r23-board") if moved else case._r13_inbox_board()
+                        case._r4_third_card(c, "in_progress", ["elsewhere/"])
+                        card = case.read_task(c)
+                        board = case.read_board()
+                        board["tasks"] = [case._r22_brought(card, unknown) if t["id"] == c else t for t in board["tasks"]]
+                        case.write_board(board)
+                        case._r23_other_run(place, c, {"task_id": c, "metadata": {"task": card}})
+                        started.append(case._r20_start(cfg)[0] if moved else case.transfer(transfer_id="r23-board").ok)
+                    self.assertEqual(started, [name == "known"] * 2)
+
     def test_r22_finding2_a_reader_of_a_forgotten_inbox_does_not_write_for_a_new_run(self) -> None:
         for how in ("receipt evicted", "settled long ago"):
             for launch in ("process", "inbox"):
