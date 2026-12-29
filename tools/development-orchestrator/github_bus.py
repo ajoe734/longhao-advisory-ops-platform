@@ -961,9 +961,10 @@ def update_card(
     *,
     operation: str,
     **options: Any,
-) -> bool:
+) -> bool | None:
     """Run one card's board transaction; a refusal stops this card, never the round.
 
+    False is a refusal, None a card that was no longer as `expected`.
     The refusal is logged once per operation, candidate and reason. Only the
     board's own answer is contained here: GitHubBusOffline still ends the round.
     """
@@ -972,7 +973,7 @@ def update_card(
         run_ai_status(config, command, str(task["id"]), message, **options)
     except CardChanged:
         # Not a refusal: the next round decides again on the card as it is then.
-        return False
+        return None
     except TaskBoardRejected as exc:
         refusal = {**candidate_identity(task), "command": command, "error": str(exc)}
         refusals = entry.setdefault("board_refusals", {})
@@ -3234,18 +3235,32 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             attempts.pop(key, None)
             forget_refusal(entry, key)
 
+        def log_unapplied(key: str, text: str) -> None:
+            # The card does not show this review, so its text must be found here.
+            attempt = attempts[key]
+            if not attempt.get("logged"):
+                attempt["logged"] = True
+                write_activity_log(config, {"type": "github_review_not_applied", "task_id": task["id"], "candidate_sha": attempt["candidate_sha"], "message": f"Not applied, the card had moved on from candidate {attempt['candidate_sha'][:12]}: {text}", "github_pr": number})
+
+        def apply_review(key: str, command: str, message: str, **options: Any) -> bool:
+            applied = update_card(config, bus_state, task, command, message, operation=key, expected=expected, **options)
+            if applied is None:
+                log_unapplied(key, message)
+            return bool(applied)
+
         for review in reviews:
             key = comment_key("review", review["id"])
+            actor = ((review.get("user") or {}).get("login") or "").strip()
+            state_value = str(review.get("state") or "").upper()
+            body = trim_text(review.get("body"), 240)
             if key in attempts and not is_same_candidate(attempts[key], task):
                 # Tried on an earlier candidate, applied or not; it says nothing about this one.
+                log_unapplied(key, f"PR #{number} {state_value} by @{actor}. {body}".strip())
                 consume(key)
                 continue
-            actor = ((review.get("user") or {}).get("login") or "").strip()
             if allowed and actor not in allowed:
                 consume(key)
                 continue
-            state_value = str(review.get("state") or "").upper()
-            body = trim_text(review.get("body"), 240)
             candidate_sha = str(task.get("candidate_sha") or "")
             reviewed_sha = str(review.get("commit_id") or "")
             if state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}:
@@ -3268,16 +3283,12 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 attempts[key] = candidate_identity(task)
                 persist_bus_state(config, bus_state)
             if state_value == "APPROVED":
-                if not update_card(
-                    config,
-                    bus_state,
-                    task,
+                if not apply_review(
+                    key,
                     "approve",
                     f"GitHub PR approved via PR #{number} by @{actor}.",
-                    operation=key,
                     actor=str(task.get("reviewer") or "").strip() or None,
                     extra_env={"REVIEWED_SHA": reviewed_sha},
-                    expected=expected,
                 ):
                     continue
                 write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}.", "github_pr": number})
@@ -3286,16 +3297,12 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 detail = f"GitHub PR requested changes via PR #{number} by @{actor}."
                 if body:
                     detail += f" {body}"
-                if not update_card(
-                    config,
-                    bus_state,
-                    task,
+                if not apply_review(
+                    key,
                     "reopen",
                     detail,
-                    operation=key,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
                     extra_env={"REVIEWED_SHA": reviewed_sha},
-                    expected=expected,
                 ):
                     settled = False
                     continue
@@ -3305,15 +3312,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 note = f"GitHub PR comment via PR #{number} by @{actor}."
                 if body:
                     note += f" {body}"
-                if not update_card(
-                    config,
-                    bus_state,
-                    task,
+                if not apply_review(
+                    key,
                     "note",
                     note,
-                    operation=key,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
-                    expected=expected,
                 ):
                     continue
                 changed = True

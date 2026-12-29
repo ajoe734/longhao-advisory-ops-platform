@@ -5047,6 +5047,40 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                 self.assertIn("review:70", self.bus_state()["processed_review_ids"])
                 self.assertEqual(self.card("MIDDLE")["status"] == "in_progress", state == "CHANGES_REQUESTED")
 
+    def test_a_review_the_card_no_longer_takes_is_kept_in_the_activity_log(self):
+        """After a change request in the same round, after a refusal, or after a crash; once each time."""
+        log = lambda: [row["message"] for row in self.events("github_review_not_applied")]
+        for state, command in (("CHANGES_REQUESTED", "reopen"), ("COMMENTED", "note")):
+            for case in ("same round", "refused", "crash"):
+                with self.subTest(state, case=case):
+                    self.build()
+                    self.hand_off_all(middle_status="review")
+                    if case == "same round":
+                        self.review("MIDDLE", 70, "CHANGES_REQUESTED", body="First finding")
+                        self.review("MIDDLE", 71, state, body="Second finding")
+                        self.assertIsNone(self.round())
+                        self.assertIn("First finding", self.card("MIDDLE")["next"])
+                        self.assertEqual(len(log()), 1)
+                    else:
+                        self.review("MIDDLE", 71, state, body="Second finding")
+                        self.refuse = {"MIDDLE": (command,)}
+                        if case == "crash":
+                            self.refuse["error"] = KeyboardInterrupt()
+                        with self.assertRaises(KeyboardInterrupt) if case == "crash" else contextlib.nullcontext():
+                            self.round()
+                        self.assertEqual((self.root / "ai-activity-log.jsonl").read_text().count("Second finding"), 0)
+                        self.refuse = {}
+                    self.new_head()
+                    self.handoff("MIDDLE", message="Second candidate")
+                    for _ in range(3):
+                        self.assertIsNone(self.round())
+                    self.assert_other_cards_were_served()
+                    self.assertEqual(self.card("MIDDLE")["status"], "review")
+                    self.assertNotIn("finding", self.card("MIDDLE")["next"])
+                    message, = log()
+                    self.assertIn("Second finding", message)
+                    self.assertIn("review:71", self.bus_state()["processed_review_ids"])
+
     def test_a_comment_on_an_earlier_commit_does_not_replace_the_new_handoff_text(self):
         self.hand_off_all(middle_status="review")
         self.review("MIDDLE", 70, "COMMENTED")
