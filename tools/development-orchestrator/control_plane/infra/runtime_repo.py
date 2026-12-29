@@ -218,6 +218,14 @@ def read_approvals(config: dict[str, Any], *, complete: bool = False) -> dict[st
     a file that is missing, blank or without one of its sections, which says
     nothing about what was in it. Identifiers come back without blanks around them.
     """
+    approvals, intact = read_approval_snapshot(config)
+    if complete and not intact:
+        raise ValueError("approval queue is missing pending or history")
+    return approvals
+
+
+def read_approval_snapshot(config: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], bool]:
+    """Return records and section presence from the same read, even across queue replacement."""
     try:
         text = config_path(config, "approval_queue").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -225,7 +233,7 @@ def read_approvals(config: dict[str, Any], *, complete: bool = False) -> dict[st
     document = parse_single_object(text) if text.strip() else {}
     approvals: dict[str, list[dict[str, Any]]] = {}
     for section in ("pending", "history"):
-        items = document.get(section, None if complete else [])
+        items = document.get(section, [])
         if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
             raise ValueError(f"approval queue section {section} is not a list of records")
         for item in items:
@@ -238,7 +246,7 @@ def read_approvals(config: dict[str, Any], *, complete: bool = False) -> dict[st
                 **{key: (item.get(key) or "").strip() for key in _APPROVAL_IDENTIFIERS},
             } for item in items
         ]
-    return approvals
+    return approvals, "pending" in document and "history" in document
 
 
 def lease_is_orphaned(

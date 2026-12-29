@@ -170,6 +170,7 @@ from control_plane.infra.runtime_repo import (
     launch_record_path,
     orphaned_leases,
     lease_is_orphaned,
+    read_approval_snapshot,
     read_approvals as _read_approvals,
     worker_pid_alive_or_unknown,
     read_state_document,
@@ -1755,7 +1756,6 @@ def _approvals_of_run(items: list[dict[str, Any]], worker: Mapping[str, Any]) ->
     """The entries about this attempt, in the order of the queue, whichever of its names they give."""
     names = names_of_run(worker)
     return [item for item in items if item.get("worker_run_id") in names]
-
 
 
 def safe_load_approval_state(config: dict[str, Any]) -> dict[str, Any]:
@@ -7985,21 +7985,21 @@ def poll_workers(
     if runtime_state_lost(config, state):
         return False  # What this copy remembers may be over; the save says why nothing moves.
 
-    def current_approvals() -> dict[str, list[dict[str, Any]]] | None:
+    def current_approvals() -> tuple[dict[str, list[dict[str, Any]]], bool] | None:
         try:
-            return _read_approvals(config, complete=True)
+            return read_approval_snapshot(config)
         except KeyError:
             # Embedded supervisors may supply the repository without a queue path.
             try:
-                return load_approval_state(config)
+                return load_approval_state(config), True
             except KeyError:
-                return {"pending": [], "history": []}
+                return {"pending": [], "history": []}, True
         except (OSError, ValueError) as exc:
             console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
             return None
 
-    approvals = current_approvals()
-    if approvals is None:
+    snapshot = current_approvals()
+    if snapshot is None:
         return False
     status = _load_dispatch_board(config)
     if status is None:
@@ -8046,6 +8046,7 @@ def poll_workers(
         cached_status = str(task.get("status") or "").lower()
         update_from_log(config, worker)
         alive = _worker_process_alive(worker)
+        approvals, intact = snapshot
         if not alive:
             # A final log record, board receipt or approval can arrive after
             # the poll began. Only an observation after exit can settle it.
@@ -8054,10 +8055,18 @@ def poll_workers(
             board = _load_dispatch_board(config)
             if latest is None or board is None:
                 continue
-            approvals = latest
+            approvals, intact = latest
             task_map = task_index_from_status(config, board)
             task = task_map.get(worker.get("task_id"), {})
-            if lease_is_orphaned(worker, valid_queue_event_ids, approvals["pending"], run_id=run_id):
+            # A missing section cannot prove abandonment. Independent completion
+            # receipts and unbound coordination jobs can still be processed.
+            if not intact and (
+                worker.get("queue_event_id") and worker["queue_event_id"] not in valid_queue_event_ids
+                or (card_of_lease(worker) or worker_supports_approval_resume(worker))
+                and delivery_receipt(run_id, worker, task) is None
+            ):
+                continue
+            if intact and lease_is_orphaned(worker, valid_queue_event_ids, approvals["pending"], run_id=run_id):
                 task_status = str(task_map.get(worker.get("task_id"), {}).get("status") or "").lower()
                 _drop_worker_record(state, run_id)
                 write_activity_log(
@@ -8076,6 +8085,8 @@ def poll_workers(
                 )
                 changed = True
                 continue
+        if not intact and worker.get("status") in {"waiting_approval", "suspended_approval"}:
+            continue
         last_event_advanced = bool(
             previous_last_event_at
             and worker.get("last_event_at")
