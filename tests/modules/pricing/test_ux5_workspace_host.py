@@ -1275,6 +1275,29 @@ def test_a_reserved_send_is_only_looked_up_after_a_restart(desk):
     assert journal(desk, case)[-1]["outcome"] == "sent"
 
 
+def test_reservation_crash_does_not_prove_receipt_or_allow_resend(desk, monkeypatch):
+    with desk.stopped():
+        case = desk.offered("crash")
+    digest = desk.stored(case).snapshot.digest
+
+    def crash(*args):
+        raise RuntimeError("before provider call")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desk.provider, "send_once", crash)
+        desk.world.tick()
+    assert [entry.get("outcome") for entry in journal(desk, case)] == [None]
+    for reply in (None, "unknown", "invalid"):
+        monkeypatch.setattr(desk.provider, "lookup", lambda key: reply)
+        desk.world.tick()
+        assert desk.view(case, OPS)["quote"]["standing"]["delivery"] == "unconfirmed"
+        assert digest not in desk.provider.sent
+    monkeypatch.setattr(desk.company, "offset", desk.company.offset + 10 * DAY)
+    desk.sign_quote(case, "withdraw", "查無交付原件")
+    assert desk.view(case, CHECKER)["quote"]["work"]["hold"] == "delivery_unknown"
+    assert refused(desk.quote_step(case, CHECKER), 409, "QUOTE_CHANGE_BLOCKED")["detail"] == "delivery_unknown"
+
+
 def test_an_unresolved_delivery_stops_new_terms_until_the_original_is_found(desk):
     tenant, before = UUID(desk.world.tenant_id), len(desk.provider.sent)
     desk.provider.lost = True
@@ -1771,8 +1794,7 @@ def scenario(desk, name):
         desk.file_terms(case, amount="38000.00", add=True)
     elif name == "signed":
         case = desk.renewal(name)
-        desk.receipt(case, "accepted")
-        desk.establish(case)
+        effective_conversion(desk, case)
         desk.sign_quote(case, "withdraw", "客戶要求取消")
         desk.file_terms(case, amount="35000.00")
     elif name == "mismatched":
@@ -1814,7 +1836,7 @@ def serve(listen):
                 unchanged = unchanged and desk.business() == books
                 case = cases[request["name"]] = scenario(desk, request["name"])
                 books = desk.business()
-                return {"id": case.id, "quote": case.quote, "sent": len(desk.provider.sent)}
+                return {"id": case.id, "customer": desk.member["customer_id"], "sent": len(desk.provider.sent)}
             case = cases.get(request.get("name"))
             if name == "http":
                 reply = desk.client.request(request["method"], request["path"], headers=request["headers"],

@@ -157,9 +157,23 @@ def _fixed_amount_matches(actual: object, expected: str) -> bool:
     return parsed.is_finite() and parsed == Decimal(expected)
 
 
+class QuoteDelivery(Protocol):
+    """Only 'sent' proves receipt. None means no record found, 'unknown' means inconclusive.
+
+    Neither permits another send. After a crash the original call may still be in flight.
+    Operations must reconcile the digest with the provider and obtain a verified receipt
+    or arrange a fenced cancellation with the provider and the platform owner. This port
+    has no cancellation authority. Until reconciliation the reservation stays locked.
+    """
+
+    def send_once(self, key: str, customer: str, document: dict) -> str | None: ...
+
+    def lookup(self, key: str) -> str | None: ...
+
+
 class QuoteCommands:
     def __init__(self, repository: QuoteRepository, authority: QuoteAuthority,
-                 *, clock: Callable[[], datetime] = utc_now, application_progress=None, delivery=None,
+                 *, clock: Callable[[], datetime] = utc_now, application_progress=None, delivery: QuoteDelivery | None = None,
                  assessments: AssessmentService | None = None):
         self._progress = application_progress
         self._assessments = assessments
@@ -406,8 +420,8 @@ class QuoteCommands:
         cmd_id = uuid4()
         key, customer, document = self._repository.write(actor, quote_id, reserve)
         outcome = self._delivery.lookup(key) if document is None else self._delivery.send_once(key, customer, document)
-        if outcome in (None, "unknown"):
-            return outcome
+        if outcome != "sent":
+            return None if outcome is None else "unknown"
 
         def confirm(tx):
             if not any(item["digest"] == key and "outcome" in item for item in tx.journal.entries("delivery")):

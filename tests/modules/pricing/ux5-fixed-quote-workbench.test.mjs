@@ -190,7 +190,7 @@ test("history is requested by aggregate, never writable, malformed input sends n
 test("preview and acceptance have separate projections, permissions and version checks", async t => {
   const price = "99999999999999.999999";
   const ui = await mount(t, operator,
-    Response.json({ ...terms, fixed_price: { ...terms.fixed_price, amount: price, cost: "SECRET" },
+    Response.json({ ...terms, customer_id: "member-1", fixed_price: { ...terms.fixed_price, amount: price, cost: "SECRET" },
       reason: "SECRET", willingness: "SECRET", digest: head.digest }),
     Response.json({ quote_id: id, version: 4, accepted: false, status: "awaiting_customer" }, { headers: { ETag: '"4"' } }),
     Response.json({ ...terms, version: head.version }));
@@ -955,17 +955,30 @@ test("latest version cannot regress to re-enable a stale grant, even after a his
 });
 
 test("S13.3 sends only the pinned digest after customer preview and never resends", async t => {
-  const sender = { ...checker, allowed_actions: ["preview_quote", "send_quote"],
+  const sender = { ...checker, customer_id: "member-1", allowed_actions: ["preview_quote", "send_quote"],
     work: { operation: "send_quote", document: terms, digest: head.digest } };
-  const ui = await mount(t, sender, Response.json(terms), written("delivery_requested"));
+  const ui = await mount(t, sender, Response.json({ ...terms, customer_id: "member-1" }), written("delivery_requested"));
   await ui.render(sender, { onLocateOriginal() {} });
   assert.ok(!ui.button("送出此版報價"));
   await ui.click("預覽對客報價");
+  assert.match(ui.text(), /收件人 · member-1/);
   await ui.click("送出此版報價");
+  assert.match(ui.confirmations.at(-1), /收件人 · member-1/);
   assert.deepEqual(ui.paths(), ["GET " + url + "/preview", "POST " + url + "/send"]);
   assert.deepEqual(ui.posts()[0].body, { digest: head.digest });
   assert.match(ui.text(), /待核對原回執/);
   assert.ok(!ui.button("送出此版報價"));
+});
+
+test("S13.3 refuses another recipient even for identical terms", async t => {
+  const sender = { ...checker, customer_id: "member-1", allowed_actions: ["preview_quote", "send_quote"],
+    work: { operation: "send_quote", document: terms, digest: head.digest } };
+  const ui = await mount(t, sender, Response.json({ ...terms, customer_id: "member-2" }));
+  await ui.render(sender, { onLocateOriginal() {} });
+  await ui.click("預覽對客報價");
+  assert.match(ui.text(), /收件人與原案不符/);
+  assert.ok(!ui.button("送出此版報價"));
+  assert.deepEqual(ui.posts(), []);
 });
 
 test("S13.3 keeps the decision, reason and old consent separate", async t => {
@@ -978,7 +991,7 @@ test("S13.3 keeps the decision, reason and old consent separate", async t => {
   assert.equal(ui.posts().length, 0);
 });
 
-test("S13.1 synthetic 1440×900 DOM requires current version and stops after conflict", async t => {
+for (const status of [409, 412]) test("S13.1 translates plan fields and stops after " + status, async t => {
   window.confirm = () => true;
   const main = document.querySelector("main");
   const root = createRoot(main);
@@ -986,8 +999,10 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
   const calls = [];
   const fetcher = async (path, init) => {
     calls.push({path, init});
-    if (init.method === "POST") return problem(412, "STALE_AGGREGATE_VERSION");
+    if (init.method === "POST") return status === 412 ? problem(412, "STALE_AGGREGATE_VERSION")
+      : Response.json({code:"PLAN_CHANGE_INVALID", detail:"plan_incomplete: capacity_limit, PROVIDER_PRIVATE"}, {status});
     return Response.json({ plan_id: id, number: 1, version: 2, digest: head.digest, status: "effective", history: [],
+      changes: ["fee", "capacity"],
       terms: { name: "合成服務", amount: "1200", currency: "TWD", capacity_limit: 4, capacity_unit: "戶",
         capacity_source_ref: "capacity-v1", service_scope: "研究說明", frequency: "每月",
         effective_from: "2027-01-01", valid_until: "2028-01-01",
@@ -1000,9 +1015,12 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
   assert.equal(main.querySelectorAll("button").length, 1);
   await act(async () => main.querySelector("button").click());
   assert.match(main.textContent, /4 戶/);
+  assert.match(main.textContent, /變更欄位 · 費用、容量/);
   if (process.env.PRICING_DOM) console.log("S13.1", main.innerHTML);
   await act(async () => main.querySelectorAll("button")[1].click());
   assert.match(main.textContent, /版本或條件已變更/);
+  if (status === 409) assert.match(main.textContent, /方案尚缺必要資料 · 承接上限/);
+  assert.doesNotMatch(main.textContent, /plan_incomplete|capacity_limit|PROVIDER_PRIVATE/);
   assert.deepEqual([...main.querySelectorAll("button")].map(b => b.textContent), ["查詢方案原件", "比較差異"]);
   assert.equal(calls[1].init.headers["If-Match"], '"2"');
   assert.deepEqual(JSON.parse(calls[1].init.body), {evidence_id:"stop-1"});

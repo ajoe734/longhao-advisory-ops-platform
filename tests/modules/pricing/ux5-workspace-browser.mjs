@@ -193,7 +193,7 @@ const cases = [
     await ui.see(/授權帶內 · 核決者 業務主管（合成）/, /待決理由 · 尚無此版的核決原件/, /尚無核決紀錄/);
     await ui.shot("S13.3-pending");
 
-    await ui.act("sign", { action: "return", reason: "金額與內容不符", fields: ["amount"] });
+    await ui.act("sign", { action: "return", reason: "金額與內容不符", fields: ["amount", "start_condition"] });
     await ui.open("sales-supervisor", id);
     await ui.press(READ);
     await ui.see(/須修改 · 固定費用/);
@@ -203,7 +203,13 @@ const cases = [
 
     await ui.act("terms", { terms: { amount: "37000.00" } });
     await ui.open("sales", id);
-    await ui.press(READ, "建立修訂版");
+    await ui.press(ASSESS);
+    await ui.see(/尚未修改 開始條件，不能送核/);
+    await ui.lacks("送固定報價核准");
+    await ui.press(QUOTE, READ);
+    await ui.lacks("建立修訂版");
+    await ui.act("terms", { terms: { amount: "37000.00", start_condition: "公司承諾後開始" } });
+    await ui.press(RELOAD, READ, "建立修訂版");
     await ui.see(/條件版 2 · 待核准/);
     await ui.act("clear");
     await ui.reload(3);
@@ -219,11 +225,12 @@ const cases = [
     await ui.open("contract-operator", id);
     await ui.lacks(PLAN, ASSESS);
     await ui.press("預覽對客報價");
-    await ui.see(/對客報價預覽/, /每年 37000\.00 TWD/);
+    await ui.see(/對客報價預覽/, ui.recipient(), /每年 37000\.00 TWD/);
     for (const secret of ["合成內部理由", "synthetic-band", "核決者", "留存機率", "預期貢獻"]) await ui.hides(secret);
     await ui.shot("S13.3-preview");
     await ui.deliveries(0);
     await ui.press("送出此版報價");
+    await ui.confirmed(ui.recipient());
     await ui.see(/已登記送出，待核對原回執/);
     await ui.shot("S13.3-sent");
     await ui.deliveries(1);
@@ -319,13 +326,13 @@ const cases = [
     await ui.see(/已登記送出/);
     await ui.deliveries(1);
     await ui.press(RELOAD);
-    await ui.see(/已交付供應端，結果待查，只查原件不重送/);
+    await ui.see(/已保留，是否送達待查，請由營運向供應端核對原件，勿重送/);
     await ui.lacks("送出此版報價");
     await ui.shot("UC-13-C-E03-delivery");
     await ui.act("terms", { terms: { amount: "37000.00" } });
     await ui.open("sales", id);
     await ui.press(READ);
-    await ui.see(/修訂限制 · 這一版已交付供應端但結果待查，查明原件前不能改價重送或撤回/);
+    await ui.see(/修訂限制 · 這一版已保留，是否送達待查，查明原件前不能改價重送或撤回/);
     await ui.lacks("建立修訂版");
     await ui.act("sign", { action: "withdraw", reason: "承接容量不足" });
     await ui.open("sales-supervisor", id);
@@ -482,26 +489,6 @@ const cases = [
     await ui.see(/同版接受證據有效/, /待查原申辦/, /尚未核對到條件相符的申辦，不提供連結。同意仍保留/);
     await ui.lacks("查看申辦");
   } },
-  { id: "UC-13-E-withdraw", async run(ui) {
-    const open = await ui.scenario("awaiting");
-    await ui.act("sign", { action: "withdraw", reason: "承接容量不足" });
-    await ui.open("sales-supervisor", open);
-    await ui.press(READ, "撤回此版");
-    await ui.see(/報價已撤回/);
-    await ui.shot("UC-13-E-withdrawn");
-    const signed = await ui.scenario("signed");
-    await ui.open("sales-supervisor", signed);
-    await ui.press(READ);
-    await ui.see(/正式契約已存在，變更、終止或退款請走 UC-04／UC-16/);
-    await ui.lacks("撤回此版");
-    await ui.shot("UC-13-E-signed");
-    await ui.open("sales", signed);
-    await ui.press(READ);
-    await ui.see(/修訂限制 · 正式契約已存在/, /原契約 .* · 有效/);
-    await ui.lacks("建立修訂版");
-    await ui.open("contract-operator", signed);
-    await ui.see(/已有契約，變更或終止請走 UC-04／UC-16/);
-  }, shots: ["UC-13-E-withdrawn", "UC-13-E-signed"] },
   { id: "denied", async run(ui) {
     await ui.open("sales-2", await ui.scenario("awaiting"));
     await ui.see(/無權查閱此案的定價資料，或查無此案/);
@@ -594,6 +581,28 @@ const cases = [
     await ui.see(/合併重複機會，取得新的有效要求後再提出。 參考代碼/);
     await ui.shot("contact-late");
   }, shots: ["contact", "contact-late"] },
+  { id: "UC-13-E-withdraw", async run(ui) {
+    const open = await ui.scenario("awaiting");
+    await ui.act("sign", { action: "withdraw", reason: "承接容量不足" });
+    await ui.open("sales-supervisor", open);
+    await ui.press(READ, "撤回此版");
+    await ui.see(/報價已撤回/);
+    await ui.shot("UC-13-E-withdrawn");
+    const signed = await ui.scenario("signed");
+    await ui.open("sales-supervisor", signed);
+    await ui.press(READ);
+    await ui.see(/正式契約已存在，變更、終止或退款請走 UC-04／UC-16/);
+    await ui.lacks("撤回此版");
+    await ui.shot("UC-13-E-signed");
+    await ui.open("sales", signed);
+    await ui.press(READ);
+    await ui.see(/修訂限制 · 正式契約已存在/, /原契約 .* · 有效/);
+    await ui.lacks("建立修訂版");
+    await ui.open("contract-operator", signed);
+    await ui.press("重查接受證據");
+    for (const text of ["承接限制", "客戶已拒絕", "聯絡限制", "目前無法承接"]) await ui.hides(text);
+    await ui.see(/已有契約，變更或終止請走 UC-04／UC-16/);
+  }, shots: ["UC-13-E-withdrawn", "UC-13-E-signed"] },
 ];
 
 function check(patterns, text) {
@@ -635,7 +644,7 @@ function recorder(exchanges, at) {
 }
 
 function steps(platform, driver, exchanges, at) {
-  let name, sent = 0, delivered = 0;
+  let name, customer, sent = 0, delivered = 0;
   const effects = () => platform.ask({ do: "effects" });
   async function settle() {
     const result = await effects();
@@ -647,9 +656,11 @@ function steps(platform, driver, exchanges, at) {
       if (name) await settle();  // sends made while preparing the next case are not the ones under test
       name = next;
       const made = await platform.ask({ do: "scenario", name });
+      customer = made.customer;
       sent = made.sent;
       return made.id;
     },
+    recipient() { return new RegExp("收件人 · " + customer); },
     act(action, options) {
       at.action = "outside: " + action;
       return platform.ask({ do: action, name, ...options });

@@ -151,12 +151,12 @@ export function publicDocument(value: QuoteDocument): QuoteDocument {
     relationship, service_start, service_end, start_condition, withdrawal_condition, valid_from, valid_until };
 }
 
-export async function previewQuote(fetcher: typeof fetch, current: QuoteHead): Promise<QuoteDocument> {
+export async function previewQuote(fetcher: typeof fetch, current: QuoteHead) {
   const { quote_id, number } = current;
   check(validHead(current, quote_id));
   const { value } = await request(fetcher, quote_id, "/preview");
-  check(validDocument(value, quote_id, number));
-  return publicDocument(value);
+  check(text(value?.customer_id) && validDocument(value, quote_id, number));
+  return { recipient: value.customer_id as string, doc: publicDocument(value) };
 }
 
 export async function checkAcceptance(fetcher: typeof fetch, current: QuoteHead) {
@@ -274,6 +274,7 @@ export async function submitQuote(fetcher: typeof fetch, command: QuoteRequest):
 }
 
 export const planBlocks: Record<string, string> = {
+  opportunity_terminal: "原機會已結案，不能再提出新報價",
   contact_restricted: "客戶已拒絕同一服務或設有聯絡限制，請合併重複機會，取得新的有效要求後再提出",
   existing_service: "客戶已有同一服務，調價請改用下期或取代，不得當成新增服務",
   not_found: "找不到此服務的核定方案", not_effective: "方案尚未核准或尚未生效",
@@ -287,7 +288,7 @@ export const planBlocks: Record<string, string> = {
 /** Why the terms may not change yet. Commands refuse the same cases. */
 export const changeBlocks: Record<string, string> = {
   reply_unknown: "回執未知，請先查明原版的交付與同意，不能改價重送或撤回",
-  delivery_unknown: "這一版已交付供應端但結果待查，查明原件前不能改價重送或撤回",
+  delivery_unknown: "這一版已保留，是否送達待查，查明原件前不能改價重送或撤回",
   accepted_open: "客戶已接受此版，請回原案續辦。撤回、到期或原申辦結束前，不另發新報價",
   application_unknown: "原申辦待查，查明前不能修訂或撤回已接受的報價",
   application_open: "已有申辦引用這份同意，請先在 UC-04 結束原申辦，再提出新條件",
@@ -436,7 +437,7 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, com
   const response = await fetcher(url, init);
   const value = await response.json().catch(() => null);
   if (!response.ok) throw new QuoteError(response.status, text(value?.code) ? value.code : "PLAN_UNAVAILABLE",
-    undefined, value?.code === "PLAN_CHANGE_INVALID" && text(value.detail) ? value.detail : "");
+    undefined, value?.code === "PLAN_CHANGE_INVALID" && text(value.detail) ? planConflict(value.detail) : "");
   check(response.status === (write && operation === "create_service_plan" ? 201 : 200)
     && value?.plan_id === id && validVersion(value.version) && response.headers.get("ETag") === `"${value.version}"`
     && text(value.digest) && /^[a-f0-9]{64}$/.test(value.digest)
@@ -463,6 +464,7 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, com
 }
 
 const planGaps: Record<string, string> = {
+  service: "服務內容", suitability: "適合度", fee: "費用", cost: "成本", capacity: "容量", contract: "契約",
   service_scope: "服務項目", frequency: "頻率", service_hours: "時數", response_scope: "回覆範圍", response_time: "回覆時效",
   suitability_requirement: "適合度要求", required_data: "所需資料", amount: "固定費用", currency: "幣別",
   billing_interval: "計費週期", tax_mapping_version: "稅務對照", capacity_unit: "容量單位", capacity_limit: "承接上限",
@@ -474,7 +476,13 @@ const planGaps: Record<string, string> = {
   "cost.shared_research.allocation": "共用研究分攤依據", "cost.data": "資料成本", "cost.platform": "平台成本",
   "approval.fee": "費用核定", "approval.cost": "成本核定", "approval.capacity": "容量核定", "approval.contract": "契約核定",
 };
-export const planGap = (name: string) => planGaps[name] ?? name;
+export const planGap = (name: string) => Object.hasOwn(planGaps, name) ? planGaps[name] : "其他欄位";
+function planConflict(detail: string) {
+  const [code, fields] = detail.split(": ");
+  if (code === "effective_date_passed") return "預定生效日已過";
+  if (code === "plan_incomplete") return "方案尚缺必要資料" + (fields ? " · " + fields.split(", ").map(planGap).join("、") : "");
+  return "";
+}
 
 const caseKinds: Record<string, string> = {
   new_subscription: "新申辦", renewal: "續約", upgrade: "升級", retention: "留存", reactivation: "重新啟用",
@@ -502,7 +510,7 @@ export interface PricingWorkspaceView {
 export type QuoteKind = "next_term" | "new_service";
 type Limits = {policy?: "approved" | "pending"; band?: {approver: string; exceeds: boolean}};
 /** One original the company filed for this case. A refused one belongs to another case, contract or service. */
-export type QuoteOption = {kind: QuoteKind} & ({refused: string} | (Limits & {
+export type QuoteOption = {kind: QuoteKind} & ({refused: string} | {unchanged: string[]; document: QuoteDocument} | (Limits & {
   work: Extract<QuoteWork, {terms_ref: string}>;
   diff: {field: string; before: string; after: string}[];
 }));
@@ -525,6 +533,7 @@ export interface QuoteClarification {
   document: QuoteDocument;
 }
 export interface QuoteContext extends Limits {
+  customer_id?: string;
   scope: string;
   quote_id: string;
   actor_type: "human";
@@ -584,12 +593,15 @@ export async function readWorkspace(fetcher: typeof fetch, id: string, signal: A
       && typeof assessment.save === "boolean" && typeof assessment.stale === "boolean"
       && typeof assessment.need_only === "boolean"))
     && (quote === null || text(quote?.blocked) || (text(quote?.scope) && validId(quote.quote_id)
+      && (quote.customer_id === undefined || text(quote.customer_id))
       && quote.actor_type === "human" && Array.isArray(quote.allowed_actions)
       && validLimits(quote)
       && (quote.current === undefined || validHead(quote.current, quote.quote_id))
       && (quote.status === undefined || statuses.includes(quote.status))
       && (quote.options === undefined || (Array.isArray(quote.options) && quote.options.every((row: QuoteOption) =>
         kinds.includes(row?.kind) && ("refused" in row ? text(row.refused)
+          : "unchanged" in row ? Array.isArray(row.unchanged) && row.unchanged.every(text)
+            && !!quote.current && validDocument(row.document, quote.quote_id, quote.current.number + 1)
           : validLimits(row) && validWork(quote.quote_id, row.work, quote.current) && validDiff(row.diff)))))
       && (quote.returned === undefined || (text(quote.returned.reason) && Array.isArray(quote.returned.fields)
         && quote.returned.fields.every(text)))

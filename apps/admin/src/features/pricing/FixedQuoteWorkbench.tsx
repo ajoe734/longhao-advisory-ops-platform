@@ -11,6 +11,7 @@ import {
 // An authorized host must supply the case, grants and originals. GET /quotes does not return a policy,
 // a document for review, a verified decision, an adapter receipt or an application link.
 export interface QuoteSource {
+  customer_id?: string;
   scope: string; // opaque tenant + actor + assignment boundary, stable for this session
   quote_id: string;
   actor_type: "human" | "service";
@@ -199,7 +200,7 @@ type CaseProps = FixedQuoteWorkbenchProps & { source: QuoteSource; slot: Slot; r
 
 type QueryResult =
   | { kind: "read"; read: QuoteRead; archived: boolean; at: string }
-  | { kind: "preview"; doc: QuoteDocument }
+  | { kind: "preview"; doc: QuoteDocument; recipient: string }
   | { kind: "absent" }
   | ({ kind: "acceptance" } & Awaited<ReturnType<typeof checkAcceptance>>);
 type View = QueryResult | { kind: "failed"; query?: QueryResult["kind"]; error: QuoteError; previous?: string };
@@ -323,7 +324,7 @@ function Case({ fetcher, source, slot, renderedSource, confirmed, onLocateOrigin
     if (submitted || (attempt && !retry) || error || mismatch || unknown) return "請查詢原報價並取得最新授權，原操作不會重送。";
     if (view?.kind === "read" && view.archived) return "歷史版本不能執行命令。";
     if (work.operation === "send_quote") {
-      if (view?.kind !== "preview" || !current ||
+      if (view?.kind !== "preview" || !current || view.recipient !== source.customer_id ||
           JSON.stringify(publicDocument(work.document)) !== JSON.stringify(view.doc)) {
         return "請先核對同版對客預覽。";
       }
@@ -356,7 +357,7 @@ function Case({ fetcher, source, slot, renderedSource, confirmed, onLocateOrigin
     const consequence = work.operation === "receive_quote_receipt" ? "由服務查驗原回執，不代客決定。"
       : work.operation === "send_quote" ? "將此版提交對客傳送，結果未知時請查原件。"
       : "只登錄此版原件，不改原約、不扣款。";
-    if (!confirmImpact({ subject: id + " · " + doc.service_scope,
+    if (!confirmImpact({ subject: (work.operation === "send_quote" ? "收件人 · " + source.customer_id + " · " : "") + id + " · " + doc.service_scope,
       version: "狀態版 " + command.version + " · 條件版 " + command.number,
       amount: doc.fixed_price.amount + " " + doc.fixed_price.currency, effective: doc.valid_from,
       consequence: label(work) + "。" + consequence })) return;
@@ -415,12 +416,14 @@ function Case({ fetcher, source, slot, renderedSource, confirmed, onLocateOrigin
       <button type="button" onClick={locate}>查詢原筆</button>}
     {canCheck && <div className="lookup">
       {grants.includes("preview_quote") && <button type="button" disabled={busy}
-        onClick={() => query("preview", async () => ({ kind: "preview", doc: await previewQuote(fetcher, pinned) }))}>預覽對客報價</button>}
+        onClick={() => query("preview", async () => ({ kind: "preview", ...await previewQuote(fetcher, pinned) }))}>預覽對客報價</button>}
       {grants.includes("check_accepted_quote") && <button type="button" disabled={busy}
         onClick={() => query("acceptance", async () => ({ kind: "acceptance", ...await checkAcceptance(fetcher, pinned) }))}>重查接受證據</button>}
     </div>}
     {view?.kind === "preview" && <section className="work-item" aria-label="對客報價預覽">
-      <h3>對客報價預覽</h3><Terms doc={view.doc} />
+      <h3>對客報價預覽</h3><p>收件人 · {view.recipient}</p>
+      {source.customer_id && view.recipient !== source.customer_id && <p role="alert">收件人與原案不符，請重查原件。</p>}
+      <Terms doc={view.doc} />
     </section>}
     {view?.kind === "acceptance" && <section className="panel" role="status">
       <h3>{view.accepted ? "同版接受證據有效，待 UC-04 重驗" : "目前沒有有效的同版接受證據 · " + statusText[view.status]}</h3>
@@ -587,7 +590,7 @@ function ServicePlan({ fetcher, source, confirmed, session }: PlanProps & {sessi
     {record && <p>上次查詢 · {readAt}</p>}
     {record && <PlanVersion key={readAt + "latest"} title={current ? "修訂中版本" : "方案版本"} release={record} asOf={record.as_of}>
       {!!record.gaps?.length && <p>尚缺 · {record.gaps.map(planGap).join("、")}</p>}
-      <p>變更欄位 · {record.changes?.join("、") || "無"}</p>
+      <p>變更欄位 · {record.changes?.map(planGap).join("、") || "無"}</p>
     </PlanVersion>}
     {current && <PlanVersion key={readAt + "selling"} title="現行銷售版本" release={current} asOf={record?.as_of} />}
     {record && <section className="panel" aria-label="方案紀錄"><h3>方案紀錄</h3>

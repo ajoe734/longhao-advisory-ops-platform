@@ -29,7 +29,7 @@ from modules.crm.domain import (
 
 from .assessment_http import create_assessment_router
 from .assessment_service import AssessmentAuthority, AssessmentGrant, AssessmentSource
-from .commands import QuoteScope, same_case
+from .commands import QuoteDelivery, QuoteScope, same_case
 from .composition import PricingServices, compose_pricing, subscription_progress
 from .http import create_quote_router
 from .plan_repository import PLAN_OPERATIONS, PlanRepository, _DECISIONS
@@ -180,7 +180,7 @@ class PricingSources:
     plans: PlanOriginals | None = None
     assessment_authority: AssessmentAuthority | None = None
     assessment_source: AssessmentSource | None = None
-    delivery: object | None = None
+    delivery: QuoteDelivery | None = None
     # (tenant, customer, opportunity, quote, digest) -> the UC-04 application that took this consent.
     application_for: Callable[[str, str, str, str, str], str | None] | None = None
     applications: ApplicationReader | None = None

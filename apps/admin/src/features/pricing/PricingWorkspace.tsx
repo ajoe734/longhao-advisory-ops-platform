@@ -99,8 +99,9 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
         {contract.service_end ? taipeiTime(contract.service_end) : "待確認"}</> : "原契約待確認"}</p>
       <p>未成立新契約前，現行服務與權益不變。</p>
     </header>
-    {(item.contact_block || context?.refused) && <p className="panel notice" role="status">
-      {context?.refused ? planBlocks.contact_restricted : "此案目前不可推介新方案，請先回原機會處理聯絡限制或案件狀態"}。</p>}
+    {context?.contract_impact !== "contract_review" && (item.contact_block || context?.refused) && <p className="panel notice" role="status">
+      {item.contact_block === "opportunity_terminal" ? planBlocks.opportunity_terminal
+        : context?.refused ? planBlocks.contact_restricted : "此案目前不可推介新方案，請先回原機會處理聯絡限制或案件狀態"}。</p>}
     <div className="worklist-controls">
       {internal && <nav aria-label="定價畫面">{(Object.keys(pages) as Page[]).map(key =>
         <button key={key} type="button" aria-pressed={key === shown} onClick={() => setPage(key)}>{pages[key]}</button>)}</nav>}
@@ -135,7 +136,7 @@ export function PricingWorkspace({ opportunityId, fetcher, onViewApplication }: 
           {usable.length > 1 && !option && <p className="panel notice" role="status">有多份固定條件原件，請先到 S13.2 選擇要送核的一份。</p>}
           {option && stale && <p className="panel notice" role="status">客戶需求或來源已變，請先到 S13.2 重新評估並保存，再送新版本。</p>}
           <FixedQuoteWorkbench fetcher={fetcher} confirmed={at} onLocateOriginal={reload} onViewApplication={onViewApplication}
-            source={{ scope: context.scope, quote_id: context.quote_id, actor_type: context.actor_type,
+            source={{ scope: context.scope, customer_id: context.customer_id, quote_id: context.quote_id, actor_type: context.actor_type,
               allowed_actions: context.allowed_actions, policy: limits?.policy, current: context.current, work }} />
         </>}
     </div>
@@ -168,7 +169,7 @@ const guidance: Partial<Record<QuoteStatus, string>> = {
   withdrawn: "已撤回，不接受新的同意，現行服務不變。",
 };
 const deliveryText = {
-  queued: "已登記，尚未交付供應端", unconfirmed: "已交付供應端，結果待查，只查原件不重送", confirmed: "供應端已確認收件",
+  queued: "已登記，尚未交付供應端", unconfirmed: "已保留，是否送達待查，請由營運向供應端核對原件，勿重送", confirmed: "供應端已確認收件",
 };
 
 const unclear = {
@@ -185,7 +186,7 @@ function Standing({ quote, status, locate, track }: {
   const { document: doc, delivery, receipts } = standing;
   return <section className="panel" aria-label="報價現況">
     <h3>報價現況 · {statusText[status]}</h3>
-    {guidance[status] && <p>{guidance[status]}</p>}
+    {quote.contract_impact !== "contract_review" && guidance[status] && <p>{guidance[status]}</p>}
     <dl>
       <dt>條件版</dt><dd>{doc.version} · {doc.service_scope} · {doc.fixed_price.amount} {doc.fixed_price.currency}</dd>
       <dt>有效期</dt><dd>{taipeiTime(standing.valid_from)} 至 {taipeiTime(standing.valid_until)}</dd>
@@ -231,6 +232,9 @@ function Proposals({ quote, kind, option, stale, choose, send }: {
     {returned && <p className="notice">主管退回 · {returned.reason}
       {!!returned.fields.length && " · 須修改 " + returned.fields.map(termLabel).join("、")}</p>}
     {rows.some(row => "refused" in row) && <p className="notice" role="status">有原件不屬於此案的客戶、契約或服務，已拒用。</p>}
+    {rows.map((row, index) => "unchanged" in row && row.kind === wanted &&
+      <p key={index} className="notice" role="status">原件 {index + 1} · {row.document.fixed_price.amount} {row.document.fixed_price.currency}
+        {" · 尚未修改 "}{row.unchanged.length ? row.unchanged.map(termLabel).join("、") : "退回條件"}，不能送核。</p>)}
     {quote.hold ? <p className="notice">{changeBlocks[quote.hold]}。</p>
       : quote.refused ? <p className="notice">{planBlocks.contact_restricted}。</p>
       : !usable.length && wanted === kind && <p>目前沒有可送核的固定條件原件。金額與條件須由公司建檔，不能在此輸入。</p>}
