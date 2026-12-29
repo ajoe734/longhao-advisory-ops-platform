@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import RLock
@@ -57,6 +58,21 @@ class InMemoryRepository:
             result = callback(working)
             self._state = working
             return deepcopy(result)
+
+    @contextmanager
+    def draft_transaction(self):
+        """Group synthetic report creation, version and research evidence under one lock.
+
+        Each inner command uses copy-on-write, so the previous state remains a
+        complete rollback point including receipts, audits and outbox events.
+        """
+        with self._lock:
+            before = self._state
+            try:
+                yield
+            except Exception:
+                self._state = before
+                raise
 
     def read(self, callback: Callable[[StoreState], T]) -> T:
         with self._lock:

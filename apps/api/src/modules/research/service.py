@@ -1079,11 +1079,34 @@ class ResearchWorkbench:
                     )
                     if diff["before_sha256"] == diff["after_sha256"] and diff["change_count"] == 0:
                         raise PlatformError(409, "RESEARCH_UNCHANGED", "文件與訊號未改變。")
-            report_id, version = self._create_version(principal, scope, report, body, fingerprint, correlation, adoption)
-            made = {"version_id": version["id"], "version_number": version["version_number"]}
-            self._record_issues(scope, principal, [{**entry, **made} for entry in (*closing, *answers)], correlation)
-            value, etag = self._view(principal, scope, version["id"])
-            assert value["report"]["id"] == report_id
+            def commit_draft():
+                # Re-read assignment and base after acquiring the relay and module locks.
+                current_scope = self._scope(principal, case_id)
+                current_report, _, _ = self._report(current_scope)
+                if (current_scope.case != case or current_report != report
+                        or current_scope.source != scope.source or not self._editable(current_scope)):
+                    raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
+                original_assets = set(self.world.assets)
+                try:
+                    with self._binding("M07").repository.draft_transaction():
+                        report_id, version = self._create_version(
+                            principal, scope, report, body, fingerprint, correlation, adoption)
+                        made = {"version_id": version["id"], "version_number": version["version_number"]}
+                        self._record_issues(scope, principal, [{**entry, **made} for entry in (*closing, *answers)], correlation)
+                        result = self._view(principal, scope, version["id"])
+                        assert result[0]["report"]["id"] == report_id
+                        return result
+                except Exception as exc:
+                    # register_asset uses this same world lock, including writes
+                    # that timed out after inserting but before returning the id.
+                    for asset_id in self.world.assets.keys() - original_assets:
+                        self.world.assets.pop(asset_id)
+                        self._member_assets.pop((case_id, asset_id), None)
+                    if isinstance(exc, TimeoutError):
+                        raise PlatformError(503, "RESEARCH_DRAFT_UNAVAILABLE", "存證中斷，請重試原操作。", retryable=True) from exc
+                    raise
+
+            value, etag = hold_research(self.world, commit_draft)
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
             return value, etag, False
 
@@ -1126,7 +1149,7 @@ class ResearchWorkbench:
                 "restriction_policy_version": "ux4-research-draft",
             }
             # A member's manifest is registered while M07 commits, so the usual order is taken first.
-            version = hold_research(self.world, partial(service.create_report_version, context, report_id, {
+            version = service.create_report_version(context, report_id, {
                 "source_candidate_id": scope.case.candidate_id,
                 "source_artifact_ref": adoption["artifact"] if adoption else scope.case.current_artifact_ref(),
                 "report_asset_id": asset.asset_id, "report_content_sha256": asset.sha256,
@@ -1137,7 +1160,7 @@ class ResearchWorkbench:
                 "valid_from": wire_time(now), "valid_until": wire_time(now + timedelta(days=30)),
                 **({"supersedes_version_id": body["base_version_id"]} if body.get("base_version_id") else {}),
             }, expected_version=report_version, idempotency_key=f"research-version:{fingerprint}",
-                correlation_id=correlation, research_intake_only=True)).data
+                correlation_id=correlation, research_intake_only=True).data
         except DomainError as exc:
             raise PlatformError(exc.status, exc.code, "M07 未接受報告版本。") from exc
         return report_id, version
