@@ -143,6 +143,25 @@ diag=tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
 node --test --test-name-pattern='S11.2 stops offers' apps/admin/tests/source-opportunity.test.mjs
 ```
 
+### G12 續驗，覆核後仍須查到遲到的原付款（2026-12-30）
+
+在 [#711](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/711) 的 `69042bb30e40da9ec57cec2dd67495cbe9141d49`，S15.1 [差異明細](../../../apps/admin/src/features/finance/Differences.tsx) 的「原付款 ID」可編輯。兩筆實收各 24000 時，用第一筆 ID 覆核第二筆的差異，`POST /finance/reconciliation-items/{item_id}/resolution` 回 200 並結案。`GET /source` 的 `original_payment` 也就指向第一筆，第二筆的收款證據從該差異消失。帳單實收仍為 48000。
+
+| 情境 | 依據與處置 | 舊版 → 修正版 | 驗證範圍 |
+| --- | --- | --- | --- |
+| 兩筆各 24000，重複收款 24000 | `resolve_reconciliation_item` 核對版本、角色、金額與幣別後，`_link_reconciled_settlement` 再核對付款來源。沒有銀行明細且已有付款 ID 的差異只能配回原筆 | 等額錯配回 200 → 409 `reconciliation_payment_mismatch`。差異、版本及附件不動，仍可按原版本覆核遲到款 | 記憶體、PostgreSQL 16.2，合成帳單與通知，正式 HTTP 及 repository |
+| 兩筆各 18000，第二筆超過剩餘 6000 的應收，溢收 12000 | 同一條件保護 `amount_mismatch`。金額相等不足以判定付款來源 | 等額錯配回 200 → 409。合法配對後原件仍指向遲到款的提供者交易與覆核附件，實收仍為 36000 | 兩種差異均查核合法覆核，PG 另在重啟後讀回 |
+
+以 `e78e677d5eb69bedef4b4c616eee4973532d3397` 新增測試，服務與 `69042bb3` 相同。以下指令退出 1，4 敗、0 過、0 略過，全部實得 200。修正服務版 `c27f78bf406e0f37ce3946c8e63ca568462435cd` 同指令退出 0，4 過、0 敗、0 略過。兩次各有 19 例未選取。Python 3.12.3、pytest 9.2.0。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+python3 -m pytest -q -p no:cacheprovider --tb=short \
+  tests/modules/finance_control/test_ux5_payment_collection.py -k cannot_be_matched
+```
+
+[PG 寫入](../../../apps/api/src/modules/finance_control/postgres_repository.py) 的 `_flush_settlements` 依 `source_line` 區分銀行匯入與付款通知。保留匯入明細配對及第三人查驗的原路徑，未配對的銀行明細仍可由異人覆核連回付款。未改公開契約、事件、資料表、畫面或退款核決。此處只驗證 API，畫面欄位由讀碼核對。分支最終版本、回歸及尚未接回的共用測資見 PR。
+
 ### 原卡與驗收界線
 
 - 請 Supervisor 將本表 F-E01、F-E02、G12 及第三人待查結果接回 UX5-BONUS 範圍內的 `tests/modules/finance/ux5-ledger-difference.md`。合入後重訂 UX5-LEDGER 與 DEV-11 的收證版本，通知 UX5-OPPORTUNITY 重驗 UC-11-F。舊 `6cedab03` 的收證不涵蓋這次修改。

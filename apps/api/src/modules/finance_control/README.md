@@ -7,7 +7,7 @@
 - 付款／退款 webhook 以 `event_id` 做業務層去重（`receive_payment_webhook`、`receive_refund_webhook`）；同 id 同 payload 回 `duplicate`，不重複入帳；同 id 異 payload 回 `quarantined` 而非盲目覆寫。
 - 同租戶、同帳單有 `pending` 或 `authorized` 付款時，`create_payment_intent` 回 409 `invoice_payment_unresolved`，`detail` 指出須查明的付款 ID。結帳頁過期或第三人付款待查都不解除限制。成功命令用原鍵原文重送會取得原收據。確認失敗後可由財會另開，未核定自動重扣政策時 `finance.payment_failed.retry_allowed` 固定為 `false`，不授予寬限或延長權益。
 - 分次付款每次最多收取帳單總額減去已確認實收，超出回 409 `payment_exceeds_invoice_balance`。兩項檢查均在 `_run_command` 原交易內執行。無帳單的付款維持既有申請人查詢。
-- 舊付款遲到成功仍按原付款全額入帳。若款項超過入帳前餘額，`_confirm_payment` 以餘額為預期值、該筆實收為實際值，在同一交易建立待處理差異。已付清列 `duplicate`，部分溢收列 `amount_mismatch`。財會可由原付款與供應商證據查核，轉介退款仍需既有核決。[HTTP 與 PostgreSQL 驗證](../../../../../tests/modules/finance_control/ux5-payment-collection.md)
+- 舊付款遲到成功仍按原付款全額入帳。若款項超過入帳前餘額，`_confirm_payment` 以餘額為預期值、該筆實收為實際值，在同一交易建立待處理差異。已付清列 `duplicate`，部分溢收列 `amount_mismatch`。覆核付款通知產生的差異時，若以 `match` 指向另一筆等額付款，回 409 `reconciliation_payment_mismatch`，保留原付款與供應商證據。轉介退款仍需既有核決。[HTTP 與 PostgreSQL 驗證](../../../../../tests/modules/finance_control/ux5-payment-collection.md)
 - `finance.invoice` 的 `untaxed_service_amount`/`tax_amount` 由呼叫端明確提供（不猜除數）；`tax_mapping_version` 未核准時 `create_invoice` 直接以 409 `tax_mapping_not_approved` 拒絕，核准後可重送。
 - 付款入帳只增加 `Invoice.paid_amount`（預收），`finance.service_schedule`／`finance.revenue_recognition` 只在 `run_revenue_recognition` → `approve_revenue_run` 之後才真正確認收入與計獎基礎；`dry_run=true` 的批次永遠不能被核准過帳。
 - 退款 maker/checker/executor 三權分立：`request_refund`（finance_operator/service_agent）、`approve_refund`（finance_checker，且 approver≠preparer）、`execute_refund`（refund_service 服務身分，且 executor≠approver）。
