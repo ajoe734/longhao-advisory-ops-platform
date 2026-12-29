@@ -113,6 +113,10 @@ jobs:
           set -o pipefail
           cd product
           python -X utf8 -B ../tool/tools/ux5-kpi-evidence/run_kpi.py --collect ${{ matrix.channel }} "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$TOOL_SHA" 2>&1 | tee ../console.txt
+      - name: Exercise wired components offline against pinned product
+        if: steps.record.outputs.record_only != 'true'
+        working-directory: product
+        run: python -X utf8 -B ../tool/tools/ux5-kpi-evidence/run_kpi.py --sources --component
       - name: Verify against console digest
         if: always() && steps.record.outputs.record_only != 'true'
         run: |

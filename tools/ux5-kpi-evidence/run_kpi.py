@@ -218,9 +218,14 @@ def validate_row(root, row, trace, world):
     name = row["id"]
     if row["result"] == "not_run":
         return
-    png = root / (name + ".png")
-    require(row["png"] == digest(png) and png.read_bytes()[:24] ==
-            bytes.fromhex("89504e470d0a1a0a0000000d49484452000005a000000384"), "wrong screenshot " + name)
+    images = {"png": name}
+    extra = {"N01-3": "heading", "replenished": "snapshot", "N01-5": "snapshot"}.get(name)
+    if extra and (extra in row or row["result"] == "passed"):
+        images[extra] = name + "-" + extra
+    for key, stem in images.items():
+        png = root / (stem + ".png")
+        require(row[key] == digest(png) and png.read_bytes()[:24] ==
+                bytes.fromhex("89504e470d0a1a0a0000000d49484452000005a000000384"), "wrong screenshot " + stem)
     require(row["missing"] == missing(row), "missing assertions")
     if row["result"] != "passed":
         return
@@ -284,9 +289,11 @@ def validate_row(root, row, trace, world):
                 and all(r["source"]["module"] == "M14" for r in money["entries"]), name)
     elif name == "N01-5":
         comparison, = [r for r in exchanges if r["path"] == "/api/v1/analytics/improvements/compare"]
+        created, = [r for r in read(root / "mature.json")["http"] if r["step"] == "N01-4"
+                    and r["path"] == "/api/v1/analytics/improvements/submit" and r["status"] == 200]
         result = comparison["response"]
         require(comparison["status"] == 200 and result["comparable"] and result["state"] == "comparable"
-                and result["work_id"] == json.loads(comparison["body"])["work_id"]
+                and result["work_id"] == created["response"]["work_id"] == json.loads(comparison["body"])["work_id"]
                 and result["baseline_value"] == "0" and result["followup_value"] is not None
                 and world["after"]["economics"]["contribution"] is not None, name)
         return

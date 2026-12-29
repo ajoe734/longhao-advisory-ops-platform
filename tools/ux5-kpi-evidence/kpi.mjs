@@ -178,6 +178,10 @@ async function main() {
         await focus(rule);
       }
     }
+    async function capture(name) {
+      const png = await page.screenshot({path:join(folder,name+".png"),mask:[page.locator(".identity")]});
+      return createHash("sha256").update(png).digest("hex");
+    }
     async function step(id, action, skip) {
       current = {id,binding,assertions:plan[id],result:"not_run",reason:skip||"interrupted"};
       trace.rows.push(current);
@@ -194,8 +198,10 @@ async function main() {
         current.result = "failed";
         current.reason = error.message.slice(0,400);
         const write = trace.http.find(r=>r.step===id && /\/(submit|dispatch)$/.test(r.path));
-        if (write && (!write.match || !write.key))
-          current.reason = (!write.match ? "缺少 If-Match " : "") + (!write.key ? "缺少 Idempotency-Key " : "") + current.reason;
+        if (write) {
+          const absent = [!write.match && "If-Match",!write.key && "Idempotency-Key"].filter(Boolean);
+          if (absent.length) current.reason = "缺少 "+absent.join("、")+"（"+id+"）";
+        }
       } finally {
         current.after = await effects();
         current.text = await panel.innerText({timeout:3000}).catch(()=>"");
@@ -207,8 +213,7 @@ async function main() {
           current.result="failed";
           current.reason="缺少畫面文字 "+current.missing.join("、");
         }
-        const png = await page.screenshot({path:join(folder,id+".png"),mask:[page.locator(".identity")]});
-        current.png = createHash("sha256").update(png).digest("hex");
+        current.png = await capture(id);
         save();
       }
     }
@@ -231,7 +236,10 @@ async function main() {
       },
       refresh:async ()=>{ await open(supervisor); await drillGroup(); }
     };
-    const snapshot = ()=>ui.show("p","快照 2026/12/28");
+    async function snapshot() {
+      await ui.show("p","快照 2026/12/28");
+      current.snapshot = await capture(current.id+"-snapshot");
+    }
     if (phase==="early") {
       await step("E01", async ()=>{
         await open(supervisor);
@@ -254,6 +262,8 @@ async function main() {
           const top = table.closest(".analytics-drill").getBoundingClientRect().top;
           window.scrollBy(0, top - 50);
         });
+        current.heading = await capture("N01-3-heading");
+        await focus(drill.locator("tbody tr").nth(5));
         const data = find("metrics/"+metric+"/records",supervisor).response;
         assert.equal(data.total,6);
         const text = await drill.innerText();
@@ -306,12 +316,19 @@ async function main() {
       await step("replenished",async ()=>{
         await open(finance);
         await snapshot();
+        await focus(panel.locator(".analytics-economics"));
         assert.equal(find("service-economics",finance).response.state,"complete","缺補件後正式來源");
       });
       await step("N01-5",async ()=>{
         await open(supervisor);
         await snapshot();
+        await focus(rule);
         assert.equal(await button("比較觀察期結果").count(),1,"缺正式改善工作回讀入口");
+        const mature = JSON.parse(readFileSync(join(folder,"mature.json"),"utf8"));
+        const created = mature.http.find(r=>r.step==="N01-4" && r.path===api+"improvements/submit"
+          && r.status===200 && r.response.state==="confirmed");
+        assert.ok(created?.response.work_id,"缺同輪改善工作");
+        await ui.select("improvement_work_id",created.response.work_id);
         await button("比較觀察期結果").click();
         await summary.waitFor();
         await focus(summary);
