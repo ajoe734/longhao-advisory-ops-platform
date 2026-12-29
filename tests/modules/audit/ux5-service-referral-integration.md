@@ -19,7 +19,7 @@
 | 服務人員回讀、越權與敏感欄位 | 方案 A 的 `get_audit_referral_status` 先執行原 `get_service_case` 案件權限，再呼叫 `neutral_status`。白名單不含調查、理由、資產、判定人、計畫與缺失 ID，細部進度暫為 null | A 驗證已授權者、未指派專員、停用及跨租戶身分。服務人員無法開啟內稽 API，內稽角色不因轉介而擁有完整案件存取權 | 具名治理決議前保留中性資訊 |
 | 原缺失即時狀態與畫面恢復 | `Workbench.tsx`、`ServiceReferralPanel.tsx`、`Plan.tsx` 搭配原 `CommandAttempts`，按本頁計畫讀取未結案缺失，服務側只呼叫案件摘要 | A 的領域測試含多案同一缺失、展延、改善、退回、複查與結案，重播仍呼叫 `AuditService.read_plan`。React 互動含待查恢復、收件、受限不接受、接受遺失回應同鍵重送、反查、競爭保留草稿、切換身分與撤權清除 | DOM 使用實際 React 與行程內 HTTP。沒有啟動瀏覽器伺服器 |
 | 多連線、重啟與識別碼切換 | `PostgresRepository.execute`、`Transaction.execute_referral`、`verified_aliases` 及 `save_referral` 延用原 receipt 鎖、計畫鎖和 CAS。`core.idempotency_record` 是正式回執表。每次決策同交易寫歷程、稽核與 outbox | A 離線套用正式編號 migration 及 M13 提案，查核強制 RLS 旗標與 12 項拒絕。`test_postgres_restart` 使用兩條連線競爭收件與判定、提交故障回滾、子行程重播及舊資料對照 | VM 略過多連線，須以同 SHA 的 hosted 執行結果驗收。離線檢查無法證明並行與 RLS 可見性 |
-| 同候選 CI、獨審及外部驗收 | 依協作規範第 0.7 節 的 owner → Claude → candidate lifecycle 辦理 | 檢查命令與實跑數見下節。初輪未有 Claude 退修項，後續同卡按觸發情境逐項追加 | 快速與完整 CI、審查結論依同 SHA 機器紀錄。母卡外部驗收另計 |
+| 同候選 CI、獨審及外部驗收 | 依協作規範第 0.7 節的 owner → Claude → candidate lifecycle 辦理 | 檢查命令與實跑數見下節。初輪未有 Claude 退修項，後續同卡按觸發情境逐項追加 | 快速與完整 CI、審查結論依同 SHA 機器紀錄。母卡外部驗收另計 |
 
 ## 可重跑檢查
 
@@ -42,7 +42,7 @@ python3 scripts/validate_docs.py
 python3 scripts/validate_contracts.py
 python3 scripts/validate_sql.py
 python3 scripts/check_contract_generator_parity.py
-python3 -m pytest -q -rs --tb=short tests/modules/audit/test_ux5_service_referral_integration.py tests/modules/audit/test_ux5_service_referral.py tests/modules/audit/test_ux5_population_schema.py::test_numbered_audit_tables_and_tenant_keys
+python3 -m pytest -q -rs --tb=short tests/modules/audit/test_ux5_service_referral_integration.py tests/modules/audit/test_ux5_service_referral.py tests/modules/audit/test_ux5_service_referral_postgres.py tests/modules/audit/test_ux5_population_schema.py::test_numbered_audit_tables_and_tenant_keys
 node --test --test-concurrency=1 tests/modules/audit/ux5-*.test.mjs
 (cd apps/admin && node_modules/.bin/tsc -p tsconfig.app.json --noEmit --tsBuildInfoFile "$host/app.tsbuildinfo")
 (cd apps/admin && node --test tests/service-workspace.test.mjs)
@@ -59,15 +59,24 @@ node --test --test-concurrency=1 tests/modules/audit/ux5-*.test.mjs
 - 未套補丁工作樹執行 `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs --tb=short tests/modules/audit qa/test_ux_v4_audit.py`。此組在 `a8b75310` 啟動，期間提交 `1e828b31`，365 過、0 敗、21 略過，含 7 個 hosted PG／RLS 案例。最終實作另用上述 A 的乾淨副本核對。原領域內的 14 個 M13 相依案例在未套補丁時略過，全部由 A 在套補丁後再次執行。
 - 多連線驗證須由同分支正式 `ci.yml` 的 `contracts-and-documentation` 執行 `python scripts/run_module_tests.py qa`。外層 `test_isolated_host` 讀取子測試 JUnit，在 hosted 執行時 `test_postgres_restart` 未執行或略過即失敗。正式 M13 與 M14 PostgreSQL 連線採各自非特權角色，故障注入使用原 `recovery.cluster`。不要在本 VM 啟動資料庫、預覽、產品或瀏覽器伺服器。
 
+### 首輪 CI 發現與修復
+
+[PR #722](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/722) 初稿 `6ea7e11c464efc299505a791dd12183d94eaac5c` 的 [hosted 執行 52453275310](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52453275310/job/162264276081) 在 UX5 畫面測試中跑完隔離套件 43 過、0 略，含雙連線、回滾、子行程重啟與舊新事件 ID 重播。該 job 的離線清單測試另以退出碼 1 報告整合檔直接引用儲存測試工具而未列入 PG16 清單。舊 SHA 不作為新候選的 CI 結論。
+
+- 最小重現為 `python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py::test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests`，初稿 1 敗。
+- `1e119b1dc7500dfc268ba6af7dbb0606bcda004d` 將需要新 migration 的兩個 PostgreSQL 案例獨立放進共用補丁並同步登記。純 HTTP 與 DOM 從 QA 正式 API 建立缺失，不引入儲存測試依賴。保留 CI 原檢查和全部原案例。隔離套件也會驗證套補丁後的 PG16 清單。hosted 要求兩個儲存案例都執行。
+- 將上述最小重現與 A 的封裝指令一起重跑，外層 2 過、0 略。隔離副本內層 43 過、0 敗、1 略，增加清單核對，僅多連線限 hosted。新候選完整 CI 與快檢分別依 PR 和 task 的同 SHA 執行紀錄核對。
+
 ## 補丁及回退
 
-`project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch` 相對上述 `eae02b94`。須先使用本卡提交的稽核碼及測試，在乾淨隔離副本套用一次。共 28 個路徑，括號內各項為同目錄下的獨立檔案。
+`project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch` 相對上述 `eae02b94`。須先使用本卡提交的稽核碼及測試，在乾淨隔離副本套用一次。共 30 個路徑，括號內各項為同目錄下的獨立檔案。
 
 - `api/{build_contracts.py,openapi.yaml,operation-catalog.json,schema-index.json}`、`config/rbac-matrix.csv`、`mocks/fixtures.json`、`qa/test-catalog.json`。補登 8 操作驗收案例，保留 `NOT_RUN`。
 - `events/registry.json`、`events/examples/{support.case_escalated,support.case_reopened,audit.service_referral_changed}.v1.json`、`events/schemas/{support.case_escalated,support.case_reopened,audit.service_referral_changed}.v1.schema.json`。
 - `apps/api/src/modules/service_cases/{case_context,domain,http,plugin,postgres_repository,service}.py`、`workers/tasks/{service_cases/consumer.py,finance_control/consumer.py,service_referral_events.py}`。新增通知不代表人工已接收。舊版轉交通知可讀，不能靠 outbox 的 event_id 推算服務事件 ID。升級時先部署相容消費端。
 - `apps/admin/src/features/service/{CaseContext.tsx,ServiceFulfillmentWorkbench.tsx,api.ts}`。原案件權限和共用選單保持不變。
 - `database/migrations/0011_audit_service_referral.sql` 與 `tests/modules/audit/test_ux5_population_schema.py`。前者逐位元組等於 `database/proposals/ux-v5/audit/service-referral-integration.sql`，只安裝一份。後者明列新增表與不同的租戶外鍵，保留既有表檢查。正式編號由資料庫 steward 確認。
+- `tests/modules/audit/test_ux5_service_referral_postgres.py` 和 `.github/workflows/ci.yml`。僅在補丁內新增依賴共用資料表的儲存套件，並在 PG16 的 TARGETS 增列該套件一行。資料庫及 CI 持有者需一併套用。
 
 ### 資料核對與切換
 
