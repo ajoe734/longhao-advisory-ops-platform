@@ -6272,9 +6272,8 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
 
     def test_a_command_read_before_an_outage_never_reaches_a_later_handoff(self):
         """Sent on the card's own issue or on another card's, and the card changed before GitHub was back."""
-        changes = ("new head", "same head", "other PR", "approved")
-        for (body, status), sent_on, change in itertools.product(self.COMMANDS_ON_A_CANDIDATE, ("MIDDLE", "LAST"), changes):
-            if change == "approved" and status != "review":
+        for body, status, sent_on, change in self.COMMAND_CASES:
+            if not change:
                 continue
             with self.subTest(body=body, status=status, sent_on=sent_on, change=change):
                 self.build()
@@ -6285,14 +6284,7 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                 self.assertIn("no such host", self.round())
                 self.assertEqual((self.posted, self.card("MIDDLE")["status"]), ([], status))
                 self.offline = None
-                if change == "other PR":
-                    self.rebind()
-                elif change == "approved":
-                    self.approve("MIDDLE")
-                else:
-                    if change == "new head":
-                        self.new_head()
-                    self.handoff("MIDDLE", message="Second candidate")
+                self.change_middle(change)
                 self.green()
                 kept = ("status", "candidate_sha", "candidate_generation", "reviewed_sha")
                 before = [self.card("MIDDLE").get(key) for key in kept]
@@ -6377,6 +6369,205 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         self.assertEqual({key: "the card changed" in text for _, text in self.posted for key in (80, 81)
                           if f"reply-to issue:{key} " in text}, {80: False, 81: True})
         self.assertEqual(len(self.posted), 2)
+
+    CARD_CHANGES = ("other PR", "approved", "same head", "new head")
+
+    def change_middle(self, change):
+        """What someone else does to MIDDLE between a command and the round that settles it."""
+        if change == "other PR":
+            self.rebind()
+        elif change == "approved":
+            self.approve("MIDDLE")
+        elif change:
+            if change == "new head":
+                self.new_head()
+            self.handoff("MIDDLE", message="Second candidate")
+
+    def assert_command_settled(self, body, status, change, key, seconds=301):
+        """Refused without any trace on a card that changed, applied exactly once on one that did not; answered once."""
+        kept = ("status", "candidate_sha", "candidate_generation", "reviewed_sha")
+        before = [self.card("MIDDLE").get(field) for field in kept]
+        self.config["github_bus"]["auto_merge"]["enabled"] = False
+        for _ in range(3):
+            self.assertIsNone(self.round(seconds))
+        reply, = [text for _, text in self.posted if f"reply-to {key} " in text]
+        self.assertEqual("was not applied to `MIDDLE`" in reply, bool(change))
+        if change:
+            self.assertEqual([self.card("MIDDLE").get(field) for field in kept], before)
+            self.assertNotIn("MIDDLE", self.resumed)
+        else:
+            applied = "integrating" if (body, status) == ("/approve", "review") else "in_progress"
+            self.assertEqual(self.card("MIDDLE")["status"], applied)
+            self.assertEqual(self.resumed.count("MIDDLE"), int(body == "/retry"))
+        self.assertEqual(self.bus_state()["waiting_commands"], [])
+
+    # Every command meets every change once, by turns on the card's own issue and on another card's.
+    COMMAND_CASES = tuple(
+        (*command, ("MIDDLE", "LAST")[(row + column) % 2], change)
+        for (row, command), (column, change) in itertools.product(
+            enumerate(COMMANDS_ON_A_CANDIDATE), enumerate((*CARD_CHANGES, None)))
+        if change != "approved" or command[1] == "review")
+
+    @contextlib.contextmanager
+    def command_case(self, body, status, sent_on, change, **more):
+        """MIDDLE handed off and seen by the bus; gives the text that sends this command to it."""
+        with self.subTest(body=body, status=status, sent_on=sent_on, change=change, **more):
+            self.build()
+            self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+            self.hand_off_all(middle_status=status)
+            self.assertIsNone(self.round())
+            yield body if sent_on == "MIDDLE" else f"{body} middle"
+
+    def test_a_command_behind_an_unsent_reply_is_bound_to_the_card_when_it_is_read(self):
+        """The reply to an earlier command finds GitHub offline in the very round that reads the next command."""
+        for body, status, sent_on, change in self.COMMAND_CASES:
+            with self.command_case(body, status, sent_on, change) as text:
+                self.comment(sent_on, 80, "/status")
+                self.offline = lambda args: args[:2] == ["issue", "comment"]
+                self.assertIn("no such host", self.round())
+                self.comment(sent_on, 81, text)
+                self.assertIn("no such host", self.round(301))
+                self.offline = None
+                self.change_middle(change)
+                self.assert_command_settled(body, status, change, "issue:81")
+                self.assertEqual(sorted("issue:80" in text for _, text in self.posted), [False, True])
+
+    def test_a_command_behind_another_waiting_command_is_bound_to_the_card_when_it_is_read(self):
+        """LAST's own command finds GitHub offline twice; what is new in the second round is saved before that."""
+        settle, settling = github_bus.settle_waiting_commands, []
+
+        def watch(*args):
+            settling.append(True)
+            return settle(*args)
+
+        for body, status, sent_on, change in self.COMMAND_CASES:
+            with self.command_case(body, status, sent_on, change) as text:
+                self.comment("LAST", 80, "/retry")
+                # Only the look at the PR for the command fails, not those before it.
+                self.offline = lambda args: args[:3] == ["pr", "view", "7"] and settling
+                with mock.patch.object(github_bus, "settle_waiting_commands", side_effect=watch):
+                    for seconds in (31, 301):
+                        settling.clear()
+                        self.assertIn("no such host", self.round(seconds))
+                        if seconds == 31:
+                            self.comment(sent_on, 81, text)
+                self.offline = None
+                self.change_middle(change)
+                self.assert_command_settled(body, status, change, "issue:81")
+
+    def test_a_command_first_read_after_the_card_changed_is_not_applied(self):
+        """GitHub was away when it was written, and the other PR or the approval came before it could be read."""
+        for index, (body, status, sent_on, change) in enumerate(self.COMMAND_CASES):
+            if (body, change) == ("/deny", "approved"):
+                continue  # On an approved card it is only a note.
+            outage = index % 3 != 2
+            with self.command_case(body, status, sent_on, change, outage=outage) as text:
+                if outage:
+                    self.offline = lambda args: args[:2] == ["pr", "view"]
+                    self.assertIn("no such host", self.round())
+                self.comment(sent_on, 81, text)
+                self.now += timedelta(seconds=5)
+                self.change_middle(change)
+                if outage:
+                    self.assertIn("no such host", self.round(301))
+                self.offline = None
+                self.assert_command_settled(body, status, change, "issue:81", 301 if outage else 31)
+
+    def test_a_command_written_after_the_card_changed_is_applied(self):
+        for change in self.CARD_CHANGES:
+            with self.subTest(change):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.assertIsNone(self.round())
+                self.change_middle(change)
+                self.assertIsNone(self.round())
+                self.comment("MIDDLE", 81, "/retry")
+                self.assertIsNone(self.round())
+                self.assertEqual((self.card("MIDDLE")["status"], self.resumed), ("in_progress", ["MIDDLE"]))
+
+    def test_a_command_that_gets_its_author_later_counts_for_the_card_it_was_read_for(self):
+        """Also once the usual window of ten minutes no longer holds the comment."""
+        for index, (body, status, sent_on, change) in enumerate(self.COMMAND_CASES):
+            late = index % 3 != 2
+            with self.command_case(body, status, sent_on, change, late=late) as text:
+                self.comment(sent_on, 81, text, user=None)
+                for _ in range(3 if late else 1):
+                    self.assertIsNone(self.round(301 if late else 31))
+                self.assertEqual((self.posted, self.card("MIDDLE")["status"]), ([], status))
+                comment, = self.hubs[sent_on].comments
+                self.change_middle(change)
+                comment["user"] = {"login": "human"}
+                self.assert_command_settled(body, status, change, "issue:81", 301 if late else 31)
+                self.assertEqual(len(self.events("github_command_without_author")), 1)
+
+    def test_a_command_that_never_gets_an_author_holds_nothing_else(self):
+        self.hand_off_all(middle_status="review")
+        self.assertIsNone(self.round())
+        self.comment("MIDDLE", 80, "/deny", user=None)
+        for _ in range(4):
+            self.assertIsNone(self.round(301))
+        self.comment("MIDDLE", 81, "/approve")
+        self.comment("LAST", 82, "/status")
+        self.assertIsNone(self.round(301))
+        self.assertEqual((self.card("MIDDLE")["status"], [number for number, _ in self.posted]), ("integrating", [6, 7]))
+        # Only its own issue is read from the old comment on.
+        self.assertEqual(self.bus_state()["comments_read_at"], self.clock())
+        read = {args[1] for args in self.hubs["FIRST"].calls if "/comments?" in args[1]}
+        self.assertEqual(read, set())
+        with mock.patch.object(github_bus, "_api_list", side_effect=github_bus._api_list) as listed:
+            self.assertIsNone(self.round())
+        since = {call.args[0].split("/")[4]: call.args[0].partition("since=")[2] for call in listed.call_args_list
+                 if "/issues/" in call.args[0]}
+        self.assertLess(since["6"], since["7"])
+        self.assertEqual(since["7"], github_bus.comment_poll_since(
+            (self.now - timedelta(seconds=31)).strftime("%Y-%m-%dT%H:%M:%SZ")))
+        self.assertEqual(len(self.events("github_command_without_author")), 1)
+
+    def test_a_command_without_an_author_is_dropped_when_it_is_not_a_reviewers_and_read_anew_when_edited(self):
+        cases = (("stranger", "/approve", "review", 0), ("human", "Thanks", "review", 0), ("human", "/retry", "in_progress", 1))
+        for author, text, status, replies in cases:
+            with self.subTest(author=author, text=text):
+                self.build()
+                self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+                self.hand_off_all(middle_status="review")
+                self.assertIsNone(self.round())
+                self.comment("MIDDLE", 80, "/approve", user=None)
+                self.assertIsNone(self.round())
+                # Only an edit makes this a command about the second candidate.
+                self.now += timedelta(seconds=5)
+                self.handoff("MIDDLE")
+                self.hubs["MIDDLE"].comments[0].update(body=text, user={"login": author}, updated_at=self.clock())
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                self.assertEqual((self.card("MIDDLE")["status"], len(self.posted)), (status, replies))
+                state = self.bus_state()
+                self.assertEqual((state["waiting_commands"], state["processed_comment_ids"]), ([], ["issue:80"]))
+
+    def test_a_comment_without_its_text_is_read_once_it_has_it(self):
+        for change in (None, "other PR"):
+            with self.subTest(change=change):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.assertIsNone(self.round())
+                self.comment("MIDDLE", 80, None)
+                comment, = self.hubs["MIDDLE"].comments
+                self.assertIsNone(self.round())
+                self.change_middle(change)
+                comment["body"] = "/approve"
+                self.assert_command_settled("/approve", "review", change, "issue:80", 31)
+
+    def test_an_issue_that_cannot_be_read_does_not_hold_a_command_read_before(self):
+        self.hand_off_all(middle_status="review")
+        self.assertIsNone(self.round())
+        self.comment("LAST", 80, "/status")
+        self.comment("MIDDLE", 81, "/approve")
+        self.offline = lambda args: "/issues/7/comments" in args[1]
+        for _ in range(2):
+            self.assertIn("no such host", self.round(301))
+            self.assertEqual((self.card("MIDDLE")["status"], len(self.posted)), ("integrating", 1))
+        self.offline = None
+        self.assertIsNone(self.round(301))
+        self.assertEqual([number for number, _ in self.posted], [6, 7])
 
     def test_an_issue_that_cannot_be_read_completely_is_read_again_from_where_it_was(self):
         self.hand_off_all(middle_status="review")
@@ -6483,8 +6674,9 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
     def test_a_change_request_that_may_be_about_this_candidate_waits_until_it_is_whole(self):
         """GitHub leaves out who objects, to which commit, or both."""
         commits = (None, "", " ", "unknown", "short")
-        for green, status, allowed, author, commit in itertools.product(
-                (True, False), ("review", "integrating"), (True, False), ("human", None, " "), commits):
+        for index, (green, status, author, commit) in enumerate(itertools.product(
+                (True, False), ("review", "integrating"), ("human", None, " "), commits)):
+            allowed = index % 2 == 0
             with self.subTest(green=green, status=status, allowed=allowed, author=author, commit=commit):
                 self.build()
                 self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]} if allowed else {}
@@ -6540,6 +6732,59 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                 self.assertIsNone(self.round())
                 self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
                 self.assertIn("review:70", self.bus_state()["processed_review_ids"])
+
+    def test_a_review_that_is_completed_later_counts_for_the_handoff_it_was_read_for(self):
+        """What was missing was the author, the commit or the state; the same SHA may be handed off again before it is known."""
+        missing = ({"user": None}, {"commit_id": None}, {"user": None, "commit_id": None}, {"state": None})
+        for (row, state), (column, fields) in itertools.product(enumerate(self.REVIEW_RESULTS), enumerate(missing)):
+            change = (None, "same head", "new head")[(row + column) % 3]
+            with self.subTest(state, fields=fields, change=change):
+                self.build()
+                self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
+                self.config["github_bus"]["auto_merge"]["enabled"] = False
+                self.hand_off_all(middle_status="review")
+                self.review("MIDDLE", 70, state)
+                row, = self.hubs["MIDDLE"].reviews
+                whole = dict(row)
+                row.update(fields)
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"], "review")
+                if change:
+                    self.now += timedelta(seconds=5)
+                    self.change_middle(change)
+                    self.assertIsNone(self.round())
+                generation = self.card("MIDDLE")["candidate_generation"]
+                row.update(whole)
+                for _ in range(2):
+                    self.assertIsNone(self.round())
+                expected = "review" if change else self.REVIEW_RESULTS[state]
+                self.assertEqual(self.card("MIDDLE")["status"], expected)
+                if change:
+                    self.assertEqual(self.card("MIDDLE")["candidate_generation"], generation)
+                    self.assertNotIn(" via PR #6", self.card("MIDDLE")["next"])
+                    self.assertEqual(len(self.events("github_review_not_applied")), 1)
+                self.assertNotIn("review_attempts", self.bus_state()["tasks"]["MIDDLE"])
+                # The next review is about the card as it is now.
+                if change:
+                    self.review("MIDDLE", 71, state)
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+
+    def test_a_review_read_without_its_commit_counts_for_the_later_candidate_it_turns_out_to_be_about(self):
+        for state, result in self.REVIEW_RESULTS.items():
+            with self.subTest(state):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.review("MIDDLE", 70, state, commit_id=None)
+                self.assertIsNone(self.round())
+                self.new_head()
+                self.handoff("MIDDLE")
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], "review")
+                self.hubs["MIDDLE"].reviews[0]["commit_id"] = self.hubs["MIDDLE"].pr["headRefOid"]
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], result)
 
     def test_what_only_the_shared_list_knows_outlives_it(self):
         """State of the version before this one: the card itself has no record, and is not read again in time."""

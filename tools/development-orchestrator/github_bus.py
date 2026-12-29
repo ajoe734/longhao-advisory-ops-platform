@@ -134,6 +134,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("board_refusals"),
                 entry.get("review_attempts"),
                 entry.get("candidate_pr_link_unclear"),
+                entry.get("candidate_pr"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -3024,6 +3025,21 @@ def command_basis(bus_state: dict[str, Any], repo: str, task: dict[str, Any]) ->
     return {**basis, "pr": pr_identity(repo, number) if number else card_value(task, "pr")}
 
 
+def remember_candidate_prs(bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> None:
+    """Keep when the bus first saw a candidate on another PR: the board can change that without a new handoff."""
+    for task in status.get("tasks", []):
+        if str(task.get("status") or "").lower() not in REVIEW_POLL_STATUSES:
+            continue
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        number = reviewed_pr_number(entry, task, repo)
+        seen = entry.get("candidate_pr")
+        if not number or (is_same_candidate(seen, task) and seen["pr"] == number):
+            continue
+        entry["candidate_pr"] = {**candidate_identity(task), "pr": number}
+        if is_same_candidate(seen, task):
+            entry["candidate_pr"]["changed_at"] = _iso_now_dt().isoformat()
+
+
 def command_overtaken(
     bus_state: dict[str, Any],
     status: dict[str, Any],
@@ -3040,15 +3056,24 @@ def command_overtaken(
     written = _parse_iso(item["written_at"])
     if written and changes_candidate(command, target):
         # Read late, for example after an outage, it may be older than the candidate.
-        handed_off = [
-            _parse_iso(row.get("created_at")) for row in status.get("handoffs", [])
+        handoffs = [
+            row for row in status.get("handoffs", [])
             if row.get("task_id") == target["id"] and row.get("to") == target.get("reviewer")
         ]
-        if any(at and written < at for at in handed_off):
+
+        def written_before(*times: str | None) -> bool:
+            return any(at and written < at for at in map(_parse_iso, times))
+
+        if written_before(*(row.get("created_at") for row in handoffs)):
             return CandidateHeld(
                 "its candidate was handed off after the command was written. The candidate and approval of the card "
                 "are unchanged. Check the candidate, then send the command again."
             )
+        # A handoff is resolved by its approval.
+        seen = task_bus_entry(bus_state, str(target["id"])).get("candidate_pr") or {}
+        moved = seen.get("changed_at") if is_same_candidate(seen, target) else None
+        if written_before(moved, *(row.get("resolved_at") for row in handoffs)):
+            return CardChanged(f"{target['id']} was approved or got another PR after `{command.raw}` was written")
     return None
 
 
@@ -3239,10 +3264,10 @@ def process_issue_command(
 
 
 def settle_waiting_commands(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
-    """Apply or refuse every command read so far, oldest first; GitHubBusOffline leaves the rest for the next round."""
+    """Apply or refuse every command with a known author, oldest first; GitHubBusOffline leaves the rest for the next round."""
     waiting = bus_state["waiting_commands"]
-    settled = bool(waiting)
-    for item in list(waiting):
+    ready = [item for item in waiting if item["actor"]]
+    for item in ready:
         command = GitHubCommand(**item["command"])
         _, task = resolve_task(status, item["task_id"])
         _, target = resolve_task(status, command.target or item["task_id"], fallback_task=task)
@@ -3254,7 +3279,7 @@ def settle_waiting_commands(config: dict[str, Any], bus_state: dict[str, Any], s
         waiting.remove(item)
         process_issue_command(
             config, bus_state, status, repo, item["issue"], task, command, item["actor"], item["key"], refusal)
-    return settled
+    return bool(ready)
 
 
 def reply_on_github(reply: dict[str, Any], comments: list[dict[str, Any]]) -> bool:
@@ -3395,14 +3420,21 @@ def comment_poll_since(read_at: str | None) -> str | None:
     return (last - COMMENT_POLL_SINCE_MARGIN).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+def read_issue_commands(
+    config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str
+) -> tuple[bool, set[int], list[dict[str, Any]]]:
+    """Read the issues of all open cards and save every new command with the card it was read for.
+
+    Nothing is applied or sent here, so however this round ends, no command read in it can reach a later handoff,
+    PR or approval. A command without an author is saved the same way; only its own issue is then read from that
+    comment on, until GitHub names the author.
+    Returns whether every issue was read, the issues that were, and their replies GitHub does not have yet.
+    """
     processed = bus_state.setdefault("processed_comment_ids", [])
     pending = bus_state.setdefault("pending_replies", [])
-    waiting_commands = bus_state.setdefault("waiting_commands", [])
-    started, read_all = utc_now(), True
+    waiting_commands = bus_state["waiting_commands"]
     since = comment_poll_since(bus_state.get("comments_read_at", bus_state.get("last_sync_at")))
-    polled: set[int] = set()
-    changed = settle_waiting_commands(config, bus_state, status, repo)
+    read_all, polled, unsent = True, set(), []
     for task in status.get("tasks", []):
         # Issue commands (approve, reopen, note, resume) all act on a task that
         # is still open; a done task's issue thread is history.
@@ -3414,9 +3446,11 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
         if not number:
             continue
         waiting = [reply for reply in pending if reply["issue"] == int(number)]
+        unsigned = {item["key"]: item for item in waiting_commands if item["issue"] == int(number) and not item["actor"]}
         # Look back to the first attempt: GitHub may have taken a reply that timed out here.
-        starts = [since, *(comment_poll_since(reply["queued_at"]) for reply in waiting)]
-        since_query = f"&since={min(starts)}" if since else ""
+        starts = [since, *(comment_poll_since(reply["queued_at"]) for reply in waiting),
+                  *(comment_poll_since(item["written_at"]) for item in unsigned.values())]
+        since_query = f"&since={min(starts)}" if all(starts) else ""
         comments = _api_list(f"repos/{repo}/issues/{number}/comments?per_page=100{since_query}")
         if comments is None:
             read_all = False
@@ -3425,8 +3459,9 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             waiting.remove(reply)
             pending.remove(reply)
         polled.add(int(number))
-        post_replies(config, bus_state, repo, waiting)
+        unsent.extend(waiting)
         allowed = allowed_logins(config, task)
+        progress = False
         for comment in comments:
             comment_id = comment.get("id")
             if comment_id is None:
@@ -3435,39 +3470,58 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             if already_processed(bus_state, "processed_comment_ids", key):
                 continue
             body = comment.get("body") or ""
-            if COMMENT_MARKER in body:
-                processed.append(key)
+            if not body:
+                # What it says is not known, so it stays unread.
                 continue
             actor = ((comment.get("user") or {}).get("login") or "").strip()
-            command = parse_command(body)
-            if command and not actor:
-                # Nobody is known to have sent it. It stays unread until GitHub names its author.
-                unsigned = entry.setdefault("commands_without_author", [])
-                if key not in unsigned:
-                    unsigned.append(key)
+            command = None if COMMENT_MARKER in body else parse_command(body)
+            barred = bool(actor and allowed and actor not in allowed)
+            item = unsigned.get(key)
+            if item and (barred or not command or asdict(command) != item["command"]):
+                # Not from a reviewer, or edited meanwhile: what it says now is read for the first time.
+                waiting_commands.remove(item)
+                item, progress = None, True
+            if command and not item and not barred:
+                _, target = resolve_task(status, command.target or task["id"], fallback_task=task)
+                item = {
+                    "key": key,
+                    "issue": int(number),
+                    "task_id": task["id"],
+                    "command": asdict(command),
+                    "actor": "",
+                    "written_at": comment.get("updated_at") or comment.get("created_at"),
+                    "decided_on": command_basis(bus_state, repo, target or task),
+                }
+                waiting_commands.append(item)
+                progress = True
+                if not actor:
+                    # Nobody is known to have sent it, so it is not applied until GitHub names its author.
                     write_activity_log(config, {"type": "github_command_without_author", "task_id": task["id"], "message": f"Not applied, GitHub names no author for the command `{command.raw}`.", "github_issue": int(number)})
+            if command and not actor:
                 continue
             processed.append(key)
-            if not command or (allowed and actor not in allowed):
-                continue
-            _, target = resolve_task(status, command.target or task["id"], fallback_task=task)
-            waiting_commands.append({
-                "key": key,
-                "issue": int(number),
-                "task_id": task["id"],
-                "command": asdict(command),
-                "actor": actor,
-                "written_at": comment.get("updated_at") or comment.get("created_at"),
-                "decided_on": command_basis(bus_state, repo, target or task),
-            })
-        # On disk with the handoff each was read for, so that none of them can
-        # reach a later one, whatever happens to this round.
-        if waiting_commands:
+            if item:
+                item["actor"], progress = actor, True
+        if progress:
             persist_bus_state(config, bus_state)
-        changed = settle_waiting_commands(config, bus_state, status, repo) or changed
+    return read_all, polled, unsent
+
+
+def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
+    bus_state.setdefault("waiting_commands", [])
+    started = utc_now()
+    try:
+        read_all, polled, unsent = read_issue_commands(config, bus_state, status, repo)
+    except GitHubBusError:
+        # What was read before does not wait for the issue that could not be read.
+        settle_waiting_commands(config, bus_state, status, repo)
+        raise
+    post_replies(config, bus_state, repo, unsent)
+    changed = settle_waiting_commands(config, bus_state, status, repo)
     if read_all:
         bus_state["comments_read_at"] = started
     # Replies on issues that are no longer polled, such as those of a finished card.
+    pending = bus_state["pending_replies"]
     post_replies(config, bus_state, repo, [reply for reply in pending if reply["issue"] not in polled], look_first=True)
     return changed
 
@@ -3500,6 +3554,28 @@ def review_is_whole(review: dict[str, Any], candidate_sha: str) -> bool:
     return bool(author) or state != "CHANGES_REQUESTED" or reviewed_commit(review) not in {"", candidate_sha}
 
 
+def bind_unclear_reviews(
+    bus_state: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], reviews: list[dict[str, Any]]
+) -> None:
+    """Remember the handoff that reviews without a known author, commit or state were first read for.
+
+    Completed later, they count for that handoff only. A review of another known commit is not bound: that commit
+    can still become the next candidate.
+    """
+    for review in reviews:
+        state, commit = str(review.get("state") or "").upper(), reviewed_commit(review)
+        author = ((review.get("user") or {}).get("login") or "").strip()
+        if type(review.get("id")) is not int or state in {"PENDING", "DISMISSED"}:
+            continue
+        key = comment_key("review", review["id"])
+        if (
+            commit in {"", str(task["candidate_sha"])}
+            and not (author and commit and state in SUBMITTED_REVIEW_STATES)
+            and not already_processed(bus_state, "processed_review_ids", key)
+        ):
+            entry.setdefault("review_attempts", {}).setdefault(key, candidate_identity(task))
+
+
 def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
     changed = False
     # Appended to in place: a later card that finds GitHub offline ends the round,
@@ -3527,6 +3603,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         ):
             continue
         reviews = _api_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+        bind_unclear_reviews(bus_state, entry, task, reviews or [])
         if reviews is None or not all(review_is_whole(review, str(task["candidate_sha"])) for review in reviews):
             # What cannot be read may be a change request, so the card waits for a whole answer.
             incomplete = confirmed_pr_record(task, number)
@@ -3574,16 +3651,19 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             body = trim_text(review.get("body"), 240)
             author = f"@{actor}" if actor else "an unknown author"
             said = f"PR #{number} {state_value} by {author}. {body}".strip()
-            if key in attempts and not is_same_candidate(attempts[key], task):
-                # Tried on an earlier candidate, applied or not; it says nothing about this one.
-                log_unapplied(key, said)
-                consume(key)
-                continue
+            reviewed_sha = reviewed_commit(review)
+            if key in attempts and reviewed_sha and not is_same_candidate(attempts[key], task):
+                if reviewed_sha == attempts[key]["candidate_sha"]:
+                    # Read or tried for an earlier handoff, applied or not; it says nothing about this one.
+                    log_unapplied(key, said)
+                    consume(key)
+                    continue
+                # It was read without its commit, which turns out to be another one than that handoff's.
+                attempts.pop(key)
             if actor and allowed and actor not in allowed:
                 consume(key)
                 continue
             candidate_sha = str(task.get("candidate_sha") or "")
-            reviewed_sha = reviewed_commit(review)
             if state_value in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}:
                 if reviewed_sha != candidate_sha:
                     # A review counts for its own commit only. It stays unread, because
@@ -3825,6 +3905,7 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
 
     try:
         changed = False
+        remember_candidate_prs(bus_state, status, repo)
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
