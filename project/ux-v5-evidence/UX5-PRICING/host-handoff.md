@@ -134,7 +134,7 @@ python -m pytest -q --tb=short "$T/test_ux5_workspace_host.py" "$T/test_ux5_quot
 | `apps/admin/src/screens/operations.tsx` | `5f0d8311b78455144f4dc67cffcbae03c5e1b49d` | UI-20 機會頁掛上工作區，契約作業員只看定價 | 業務、主管、契約作業員 |
 
 1. 由這三個檔案目前的寫入者執行 `git apply project/ux-v5-evidence/UX5-PRICING/pricing-host.patch`。若與現役候選衝突，保留本補丁並交原卡協調。
-2. registry、OpenAPI、RBAC、事件與 migration 都沒有修改。新路由仍須由 API steward 登錄。
+2. registry、OpenAPI、RBAC、事件與 migration 都沒有修改。新路由、作業員預覽新增的 customer_id、退回選件的 unchanged 分支與 opportunity_terminal 代碼仍須由 API steward 登錄。對客條款、送出命令及供應端參數不變。
 3. 可信程序在 `create_app` 前設定 `runtime.pricing_sources = PricingSources(...)`。
 4. 正式平台的 outbox 消費者對每個租戶呼叫 `PricingHost.deliver(tenant_id)`。尚未保留時可交付，已保留但結果未知時重啟也只查原摘要。合成平台已自動接上。
 
@@ -177,7 +177,7 @@ node "$T/ux5-workspace-browser.mjs" dom "$copy/dom"
 | 範圍 | 實際結果 |
 | --- | --- |
 | 空白、補丁、組裝、型別、build | 退出 0。三個基準 blob 相符，產物含定價工作區。Vite 提示輸出目錄位於前端專案外及大於 500 kB 的分塊 |
-| Python | 完整 pytest 仍在執行，結束後登錄。上一輪 e156561b 為 774 過、0 敗、101 略過（plan_persistence 61、quote_persistence 40）、3 個既有嚴格 xfail（G9 申辦承接、G10 財務契約識別、G15 回寫原機會）。含隔離副本正式入口與 PG16 離線單程序套用，雙連線另計。兩個相依套件棄用警告 |
+| Python | 退出 0。共 883，779 過、0 敗、101 略過（plan_persistence 61、quote_persistence 40）、3 個既有嚴格 xfail（G9 申辦承接、G10 財務契約識別、G15 回寫原機會）。含隔離副本正式入口與 PG16 離線單程序套用，雙連線另計。兩個相依套件棄用警告。全套於 19a84cef 加交付修正的工作樹啟動，執行中補入 bad9efbf 的 DOM 情境，該情境由 Node 另跑。七個退修選案於 bad9efbf 重跑通過 |
 | Node | bad9efbf 退出 0。127 項，126 過、0 敗，僅略過限 hosted 的 Chrome 1 項 |
 | 正式 App DOM | bad9efbf 退出 0，34 過、0 敗、0 略過。206 個 HTTP 請求均有回應，含 36 筆 POST，操作觸發交付 4 份。連同建案共 19 次送出，19 個不同摘要，查原件 5 次。契約、權益、財會與歸屬紀錄未因畫面操作改變 |
 | Chrome 與 PG16 雙連線 | 本機未執行。VM 禁止瀏覽器測試伺服器，資料庫 fixture 限 hosted。不可用 DOM 或舊版報告換算 |
