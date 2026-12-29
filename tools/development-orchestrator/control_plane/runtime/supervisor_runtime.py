@@ -3088,7 +3088,8 @@ def _run_name_has_traces(
     return has_result or any(
         taken or receipt.get("lease_id") != lease_id and was_there(receipt.get("at")) for receipt in receipts
     ) or any(
-        run_id == item["worker_run_id"] and was_there(item.get("created_at")) for items in approvals.values() for item in items
+        run_id == item["worker_run_id"] and was_there(item.get("created_at"))
+        for items in approvals.values() for item in items
     )
 
 
@@ -7248,7 +7249,9 @@ def _refusal_by_approvals(
         return "resource_admission:approval_state_unreadable"
     history = [item for item in approvals["history"] if item["worker_run_id"] == run_id]
     decisions = [item for item in approvals["history"] if item["approval_id"] == approval_id]
-    awaited = {_awaited_approval_id(copy) for copy in (worker, lease or {})} - {""} or {history[-1]["approval_id"] if history else ""}
+    awaited = {_awaited_approval_id(copy) for copy in (worker, lease or {})} - {""} or {
+        history[-1]["approval_id"] if history else ""
+    }
     if (
         # An open request that does not say whose it is could be this attempt's.
         any(
@@ -7849,7 +7852,9 @@ def _resolve_unknown_delivery(
     def track(record: dict[str, Any], message: str) -> bool:
         record = dict(record)
         has_traces = _run_name_has_traces(config, record["run_id"], worker, record)
-        for key in ("delivery_phase", "unknown_delivery_logged", "unreadable_launch_logged", "name_has_traces", "reserved_at"):
+        for key in (
+            "delivery_phase", "unknown_delivery_logged", "unreadable_launch_logged", "name_has_traces", "reserved_at",
+        ):
             record.pop(key, None)
         with _runtime_lock(config):
             if _delivery_resolved_elsewhere(config, state, lease_id, worker):

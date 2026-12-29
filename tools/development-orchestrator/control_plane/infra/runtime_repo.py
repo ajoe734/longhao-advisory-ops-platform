@@ -2027,7 +2027,9 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 f"({_marker_paths(state_path, _status_file_path(config))})"
             )
         write_state_digest(config, migrated)
-    for mine, written in ((state.get("workers") or {}, migrated["workers"]), (_pruned_evidence(state), _pruned_evidence(migrated))):
+    for mine, written in (
+        (state.get("workers") or {}, migrated["workers"]), (_pruned_evidence(state), _pruned_evidence(migrated)),
+    ):
         for run_id, record in mine.items():
             if isinstance(record, dict) and _lease_digest(record) == _lease_digest(written.get(run_id)):
                 record[_LEASE_CHANGES] = _lease_changes(written[run_id])  # It has seen the latest one.
