@@ -34,7 +34,7 @@ jobs:
       run:
         shell: bash
     env:
-      PRODUCT_SHA: 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599
+      PRODUCT_SHA: 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       SCOPE: ${{ inputs.scope || 'full' }}
       PYTHONUTF8: "1"
@@ -202,7 +202,7 @@ jobs:
             --attempt "$GITHUB_RUN_ATTEMPT" \
             --scope "$SCOPE" \
             --sha256 "$RECEIPT_SHA" \
-            --allow-item-failures 2>&1 | tee "$out/verify.txt"
+            2>&1 | tee "$out/verify.txt"
 
       - name: Upload all original evidence
         if: always()
@@ -234,7 +234,7 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     env:
-      PRODUCT_SHA: 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599
+      PRODUCT_SHA: 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       LONGHAO_TEST_DATABASE_URL: postgresql://postgres:ci-disposable-only@localhost:5432/longhao_test
       PYTHONUTF8: "1"
@@ -381,7 +381,7 @@ jobs:
             --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --attempt "$GITHUB_RUN_ATTEMPT" \
             --sha256 "$RECEIPT_SHA" \
-            --allow-failures 2>&1 | tee "$out/verify.txt"
+            2>&1 | tee "$out/verify.txt"
 
       - name: Upload operational originals
         if: always()
@@ -401,8 +401,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      PRODUCT_SHA: 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599
-      CATALOG_SHA: 313f3a1fdd0eb69b8635773cbe96caff33ff767c
+      PRODUCT_SHA: 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85
+      CATALOG_SHA: 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       PYTHONUTF8: "1"
     steps:
@@ -422,7 +422,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify SHAs and ancestor relationship
+      - name: Verify identical product checkouts
         run: |
           set -euo pipefail
           actual_tool=$(git -C tool rev-parse HEAD)
@@ -431,7 +431,7 @@ jobs:
           test "$actual_catalog" = "$CATALOG_SHA"
           test "$actual_tool" != "$actual_catalog"
           test -z "$(git -C catalog_product status --porcelain)"
-          git -C catalog_product merge-base --is-ancestor "$PRODUCT_SHA" "$CATALOG_SHA"
+          test "$PRODUCT_SHA" = "$CATALOG_SHA"
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -492,7 +492,7 @@ jobs:
             --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --attempt "$GITHUB_RUN_ATTEMPT" \
             --sha256 "$RECEIPT_SHA" \
-            --allow-failures 2>&1 | tee "$out/verify.txt"
+            2>&1 | tee "$out/verify.txt"
 
       - name: Upload catalog junction originals
         if: always()

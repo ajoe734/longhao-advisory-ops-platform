@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { checkTarget, inspectTarget, recordWrites, verifyReplayContract, waitReady } from "./match.mjs";
+import { checkSale, checkTarget, inspectTarget, recordWrites, verifyReplayContract, waitReady } from "./match.mjs";
 
 test("checkTarget accepts valid 1440x900 target and rejects obscured, overflow, wrong viewport, or missing text", () => {
   const base = {
@@ -262,4 +262,19 @@ test("waitReady verifies ready environment, synthetic provider mode, module coun
   await assert.rejects(
     () => waitReady("http://127.0.0.1:8123", binding, makeFetch({ readyBody: okReady, idsBody: { tenant_id: "wrong" } }), { maxAttempts: 1, intervalMs: 0 }),
   );
+});
+
+test("sale pause keeps assessment and filters actual displayed rows", () => {
+  const view = { state: "eligible", stale: false, candidates: [
+    { portfolio_ref: "model-a", state: "eligible", sale_status: "available", name: "甲" },
+    { portfolio_ref: "model-b", state: "eligible", sale_status: "available", name: "乙" },
+    { portfolio_ref: "foreign", state: "excluded", name: "丙" },
+  ] };
+  assert.deepEqual(checkSale(view, ["甲", "乙"], false), ["model-a", "model-b"]);
+  view.candidates[0].sale_status = "unavailable";
+  assert.deepEqual(checkSale(view, ["乙"], true), ["model-b"]);
+  for (const names of [[], ["甲", "乙"], ["乙", "丙"]]) assert.throws(() => checkSale(view, names, true));
+  assert.throws(() => checkSale({ ...view, stale: true }, ["乙"], true));
+  view.candidates[0].state = "excluded";
+  assert.throws(() => checkSale(view, ["乙"], true));
 });

@@ -87,6 +87,74 @@ python3 -m pytest -q --runxfail --tb=line $F -k gap
 
 G2 未修：終止後財務仍沒有可追的未結項目。
 
+## UX5-SUBSCRIPTION-DEV-7　UC-16-B 的歷史重複收款
+
+六個案例要驗證同一張帳單已經收了兩筆款後，能否辨識溢收、正確退款並保留服務。[PR #711 的回歸表與第一段 refund 差異](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/711)指出，原本連開兩筆未決付款的做法會讓六例都在第二次請求收到 `409 invoice_payment_unresolved`，尚未走到退款或對帳斷言。
+
+[Desk.second](test_ux5_refund_subflow_behavior.py) 由財會人員經 `POST /api/v1/finance/payment-intents` 開第一筆付款。`charges=1` 到此已備妥付款。只有 `charges > 1` 才需重建限制生效前已存在的未決付款。這是本檔**唯一直接寫入 M14 儲存的例外**。
+
+- 第一次回呼前，`historical_checkout` 用 `InMemoryRepository.atomic` 複製同租戶、同帳單的第一筆 `pending` 付款，另給付款 ID、供應商交易識別及結帳網址，並建立對應的 `payment_provider_index`。不預填付款證據、實收金額、分錄或對帳差異。
+- 每筆都由 `Desk.notify` 以合成的 `payment-adapter` 身分送出 `POST /api/v1/webhooks/payments`。正式的 `receive_payment_webhook` 與 `_confirm_payment` 處理入帳，再由 `Desk.trace` 讀回原款。此處驗證應用程式的回呼處理，未驗外部供應商簽章。
+- [refund_candidate.py](refund_candidate.py) 的 `run` 在隔離的舊基準用 `--runxfail` 引用本檔，沒有另一套開付款邏輯。兩版產品均走同一份測資，保留 `product_gap` 的 `strict=True, raises=SpecGap`。
+
+合併後由 [UX5-SUBSCRIPTION](../../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 以普通 merge 接回這兩檔，原卡 [#688](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/688) 的 `7df6d43cddee4292f8e3760f438ca0ecea326d44` 保持凍結。UX5-REFUND-DEV-6 同步 dev 後，隨收款修正移除 G12 標記並重跑快檢。本卡未變更產品、API、事件、資料表或畫面，也未登錄母卡驗收。
+
+### 測資與驗證範圍
+
+以 Python 3.12.3、pytest 9.2.0 執行。`BASE` 是開工時的 `origin/dev`（`d30d1504`），`TEST` 是實跑測資（`0d8c6961`），`FIX` 是 #711 的指定候選（`eed2bf9e`）。完整 SHA 見下方指令。隔離版只替換 [M14 服務](../../../apps/api/src/modules/finance_control/service.py)。整檔和模組回歸有重疊，分別計數。
+
+| 範圍 | 測資 | 服務 | 退出碼 | 實跑 | 通過 | xfail | 失敗 | 略過 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 退款子流程整檔 | BASE | dev | 0 | 36 | 15 | 21 | 0 | 0 |
+| 退款子流程整檔 | BASE | #711 | 1 | 36 | 13 | 17 | 6 | 0 |
+| 退款子流程整檔 | TEST | dev | 0 | 36 | 15 | 21 | 0 | 0 |
+| 退款子流程整檔 | TEST | #711 | 1 | 36 | 15 | 20 | 1 | 0 |
+| `tests/modules/refund` | TEST | dev | 0 | 41 | 20 | 21 | 0 | 0 |
+| `tests/modules/ux5_subscription` | TEST | dev | 0 | 76 | 76 | 0 | 0 | 0 |
+
+逐例核對 JUnit，dev 上 36 例的結果全部維持原判定。隔離版原有的六項 `invoice_payment_unresolved` 全部消失。B-N01 退回較早付款、B-E02 阻擋重複退款兩例通過，G9–G11 維持 xfail。**唯一失敗是 G12 的 `XPASS(strict)`**。保留原標記，等 UX5-REFUND-DEV-6 與產品修正一併接回。
+
+| 核對項目 | 實際結果 |
+| --- | --- |
+| 唯一寫入例外 | 將 #711 第一段 refund 差異套入原檔後比對 Python AST，除說明文字外與本次實作一致。檔首與本節均限定為回呼前的未決付款及索引。 |
+| 六例與缺口判定 | 與 `BASE` 比對，34 個測試函式、全檔 155 個 `assert`、20 個 `required` 呼叫及 20 個 `product_gap` 標記均未變，無 `skip`。 |
+| 付款及證據 | 兩版各以 TestClient 觀測 `Desk.second(charges=2)`，均退出 0。開付款一次（201），第一個回呼前兩筆均為 `pending`、索引分立、無入帳證據、實收 0。兩次回呼均為 202 `accepted`，實收 2,400 元。兩筆 `Desk.trace` 的 `provider_transaction_ref` 和 `payment_evidence_asset_id` 各有兩個不同值，逐筆對應回呼。 |
+| G9–G12 原斷言 | 另以 `--runxfail -k gap_b_n01` 檢查，各選 4 例、未選 32 例、略過及 xfail 均為 0。dev 4 敗，#711 為 3 敗 1 過，均退出 1。G9–G11 兩版都得到下方缺口表的 `SpecGap`。G11 的 409 發生在退款試算，錯誤為 `refund_allocation_exceeds_source`。G12 在 dev 得到 `([], 'paid')`，#711 列出一筆 `duplicate`，原斷言通過。 |
+| 差異與交審 | `git diff --check` 退出 0。與基準相比只改本文件與同目錄的子流程測試，`TEST` 後只補文件。候選完整 SHA、同版快檢、Claude 獨立審查與核准後的完整 CI 以本卡 PR 和交接紀錄為準。 |
+
+<details><summary>重跑整檔與模組</summary>
+
+```bash
+set -o pipefail
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+BASE=d30d1504fb1dc787b39dd29b310b938be71aae35
+TEST=0d8c6961b54584b904966fafe8d8db079bada0c8
+FIX=eed2bf9e3e59d4cf06a74b32091f21409943877d
+F=tests/modules/refund/test_ux5_refund_subflow_behavior.py
+S=apps/api/src/modules/finance_control/service.py
+OUT=$(mktemp -d)
+for rev in "$BASE" "$TEST"; do
+  for service in "$BASE" "$FIX"; do
+    dir="$OUT/$rev-$service"
+    mkdir "$dir" || exit 1
+    git archive "$rev" | tar -x -C "$dir" || exit 1
+    git show "$service:$S" > "$dir/$S" || exit 1
+    (cd "$dir" && python3 -m pytest -p no:cacheprovider -vv -ra --tb=short --junitxml="$dir/full.xml" "$F")
+    echo "$rev $service exit=$?"
+    if [ "$rev" = "$TEST" ]; then
+      (cd "$dir" && python3 -m pytest -p no:cacheprovider -q --runxfail --tb=short -k gap_b_n01 "$F")
+    fi
+  done
+done
+# 本卡工作樹，保留 git 歷史供 refund_candidate.py 重建舊基準
+for suite in refund ux5_subscription; do
+  python3 -m pytest -p no:cacheprovider -vv -ra --tb=short --junitxml="$OUT/$suite.xml" "tests/modules/$suite"
+done
+git diff --check "$BASE"...HEAD
+```
+
+</details>
+
 ## 十案對照
 
 - **已符合**：通過的測試已證明。
@@ -174,7 +242,7 @@ DEV 至 DEV-3 只涵蓋退款送核與待核畫面，沒有逐案涵蓋 UC-16。
 | 驗收項 | 結果 |
 | --- | --- |
 | 十案各有測試或缺口紀錄 | 符合。C-E02 只有缺口紀錄 |
-| 從正式入口走到終態或恢復，不改寫儲存 | 符合。業務動作都經 HTTP、回呼或背景工作，儲存只讀 |
+| 從正式入口走到終態或恢復 | 業務動作都經 HTTP、回呼或背景工作。唯一直接寫入是 UC-16-B 的歷史未決付款及其供應商索引，兩筆實收均經正式回呼 |
 | 終止後不因爭議或退款未成功恢復 | 產品符合：A-E01、A-E03 |
 | 未知時占用、拒絕同額、有權威結果才解除 | **部分符合**。占用與解除成立；餘額足夠時同額仍可送出（G15） |
 | 重複扣款退回後服務與收入保留，第二份契約款項不得誤退 | **部分符合**。退較早那筆時服務保留，跨契約退款被擋；G9、G10、G11、G13 未符合 |

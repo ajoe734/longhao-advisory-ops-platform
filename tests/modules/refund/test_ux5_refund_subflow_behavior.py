@@ -1,13 +1,16 @@
 """UC-16-A to C through the assembled application: termination, refund outcome and dispute.
 
-Business state only changes through HTTP requests, signed callbacks and the background worker. The
-store is read, never written. Identities, customers, money and the refund provider are synthetic.
+Desk.second creates one checkout over HTTP. Its only direct store write seeds each additional
+historical pending checkout and its provider index entry. All captures go through the payment
+adapter's HTTP callback. Other actions use HTTP or the background worker.
+Identities, customers, money and the refund provider are synthetic.
 Cases already proven elsewhere are cited in ux5-refund-subflow-behavior.md, not repeated.
 
 A ``product_gap`` test states what the design requires and fails today. Only ``SpecGap`` counts as that
 gap, so a broken setup or an unexpected pass fails the suite.
 """
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -84,7 +87,7 @@ class Desk:
 
     # ---- second contract, receivable and payment --------------------------------
     def second(self, *, charges=1):
-        """The same member's separate monthly contract. Its one invoice may be charged more than once."""
+        """The same member's separate monthly contract. Extra charges come from pre-existing pending checkouts."""
         h, member, codes = self.harness, "member-a", [MODEL_SERVICE_CODE]
         application = h.start_model_subscription(member, self.deal)[0]["application_id"]
         package = h.model_package_id, h.model_package_sha256
@@ -95,9 +98,21 @@ class Desk:
         bill = self.bill(deal)
         assert bill.status == 201, bill.body
         deal |= {"invoice_id": bill.body["id"], "invoice_line_id": bill.body["lines"][0]["invoice_line_id"]}
-        deal["payments"] = [self.call(MAKER, "POST", "/finance/payment-intents", {
+        first = self.call(MAKER, "POST", "/finance/payment-intents", {
             "application_id": application, "invoice_id": deal["invoice_id"], "amount": money(1200),
-            "method": "card", "return_route": "application_progress"}).body["id"] for _ in range(charges)]
+            "method": "card", "return_route": "application_progress"}).body["id"]
+
+        def historical_checkout(state):
+            """Seed a pending checkout from before the one-open-checkout rule."""
+            row = state.payments[self.world.tenant_id, first]
+            uid, ref = str(uuid4()), str(uuid4())
+            state.payments[row.tenant_id, uid] = replace(
+                row, id=uid, provider_transaction_id=ref, checkout_url=f"https://payments.example.invalid/checkout/{ref}")
+            state.payment_provider_index[row.tenant_id, row.provider, ref] = uid
+            return uid
+
+        store = self.world.modules["M14"].repository
+        deal["payments"] = [first] + [store.atomic(historical_checkout) for _ in range(charges - 1)]
         for payment in deal["payments"]:
             assert self.notify(payment, "paid")[1].body["status"] == "accepted"
         assert self.services() == {self.deal["contract_id"]: "active", contract: "active"}

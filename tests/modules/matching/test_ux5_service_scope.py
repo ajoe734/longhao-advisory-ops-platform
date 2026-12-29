@@ -245,6 +245,22 @@ def test_a_joint_assessment_that_denies_one_service_has_assessed_the_other(onboa
     accept_after(onboarding, monkeypatch, steps, assessed=["another_service"])
 
 
+def test_p9_joint_denial_of_an_unsold_service_does_not_block_acceptance(onboarding, monkeypatch):
+    """The first assessment covering either sold service rejects only an unrelated upgrade."""
+    monkeypatch.setitem(globals(), "BOTH", [RESEARCH, "another_service"])
+
+    def steps(desk):
+        assessment = desk.assess([*BOTH, HIGH_RISK], "not_suitable", "low")
+        assert assessment["state"] == "not_suitable"
+        gate = desk.suitability()
+        assert gate.assessment_id == assessment["id"] and gate.denied_services == frozenset()
+        sheet = desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")
+        assert sheet["suitability_status"] == "suitable"
+        assert gate.ready_for_acceptance() and all(gate.allows(code) for code in BOTH)
+
+    accept_after(onboarding, monkeypatch, steps, assessed=["third_service"])
+
+
 def test_a_joint_denial_of_one_service_never_lifts_an_earlier_denial_of_the_other(onboarding, monkeypatch):
     """The rule finds RESEARCH_ACCESS suitable, but only an assessment that is not a denial lifts the authorizer's."""
     def steps(desk):
