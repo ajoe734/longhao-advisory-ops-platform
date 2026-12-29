@@ -1,0 +1,39 @@
+--- a/apps/admin/src/screens/research.tsx
++++ b/apps/admin/src/screens/research.tsx
+@@ -299,12 +299,19 @@
+       let requiredReviewIds = current.value.required_review_ids;
+       if (!requiredReviewIds.length) {
+         const pkg = await api.getSigningPackage(versionId);
++        if (pkg.report_version_id !== versionId || pkg.version !== current.value.version) {
++          setError("報告版本已變更，請重新載入並確認覆核紀錄。");
++          return;
++        }
+         const latest = new Map(pkg.reviews.map((row) => [row.review_type, row]));
+-        requiredReviewIds = [...latest.values()]
+-          .filter((row) => row.decision === "approve" && typeof row.id === "string" && row.id.length > 0)
+-          .map((row) => row.id as string);
++        const approvals = [...latest.values()].filter((row) => row.decision === "approve");
++        if (pkg.missing_reviews.length || approvals.some((row) => !row.id?.trim())) {
++          setError("必要覆核或核准紀錄不完整，請重新確認此版本。");
++          return;
++        }
++        requiredReviewIds = approvals.flatMap((row) => row.id ? [row.id] : []);
+       }
+-      if (!requiredReviewIds.length) {
++      if (!requiredReviewIds.length || requiredReviewIds.length > 10) {
+         setError("尚未取得核准的必要覆核紀錄，無法凍結此版本。");
+         return;
+       }
+--- a/apps/admin/tests/research-uc06.mjs
++++ b/apps/admin/tests/research-uc06.mjs
+@@ -53,6 +53,10 @@
+   const cases = [
+     ["latest approvals", { reviews: [{ ...pro, id: uid(5), decision: "request_changes" }, pro, comp] }],
+     ["no approval", { reviews: [pro, { ...pro, id: uid(6), decision: "request_changes" }], missing_reviews: ["professional"] }, /覆核/],
++    ["partial approval", { reviews: [pro], missing_reviews: ["compliance"] }, /覆核/],
++    ["missing ID", { reviews: [pro, { ...comp, id: undefined }] }, /覆核/],
++    ["different version", { report_version_id: uid(9), reviews: [pro, comp] }, /版本/],
++    ["changed version", { version: 8, reviews: [pro, comp] }, /版本/],
+   ];
+   for (const [name, overrides, error] of cases) {
+     await t.test(name, async () => {
