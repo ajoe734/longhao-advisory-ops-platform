@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable, ContextManager, Iterator, Mapping
 
@@ -252,7 +253,10 @@ def _run_mark(run_id: str) -> str:
 def _ended_runs(state: Any) -> list[str]:
     maintenance = state.get("maintenance") if isinstance(state, Mapping) else None
     ended = maintenance.get("ended_runs") if isinstance(maintenance, Mapping) else None
-    return [str(mark) for mark in ended] if isinstance(ended, list) else []
+    if isinstance(ended, list):
+        return [str(mark) for mark in ended]
+    # An older release kept leases without this list, and nobody can say which ones it has dropped.
+    return [_OLDER_RUNS] if isinstance(state, Mapping) and state.get("workers") is not None else []
 
 
 def _ended_on_file(disk: Mapping[str, Any]) -> Callable[[str], bool]:
@@ -267,9 +271,17 @@ def _ended_on_file(disk: Mapping[str, Any]) -> Callable[[str], bool]:
     return lambda run_id: forgets or run_id in evidence or _run_mark(run_id) in marks
 
 
+def run_ended_on_file(config: dict[str, Any], run_id: str) -> bool:
+    """Whether the state file says that this run ended, or may have forgotten that it did; call for one that is no lease there."""
+    state_path = _state_file_path(config)
+    disk = _read_disk_state(state_path, _status_file_path(config)) if state_path is not None else None
+    return disk is not None and _ended_on_file(disk)(run_id)
+
+
 def has_forgotten_runs(disk: Mapping[str, Any]) -> bool:
     """Whether a run that ended may be missing from the list of those that did."""
-    return len(set(_ended_runs(disk))) >= _ENDED_RUNS_LIMIT
+    ended = set(_ended_runs(disk))
+    return _OLDER_RUNS in ended or len(ended) >= _ENDED_RUNS_LIMIT
 
 
 def _queue_records(state: Any) -> dict[str, Any]:
@@ -503,7 +515,7 @@ def _open_leases(document: Mapping[str, Any]) -> dict[str, str]:
         str(run_id): card_of_lease(record) for records, tracked in ((_pruned_evidence(document), False), (workers, True))
         for run_id, record in records.items()
         if isinstance(record, Mapping) and (
-            _record_is_live(record) or (lease_is_owed(record) if tracked else delivery_is_unsettled(record))
+            _record_is_live(record) or (lease_is_owed(record) if tracked else _end_is_owed(record))
             or _worker_has_unresolved_deliverable(str(run_id), record) or _held_worktrees(record)
         )
     }
@@ -801,7 +813,7 @@ def default_state() -> dict[str, Any]:
         "maintenance": {
             "worker_workspace_cleanup": {},
             "pruned_worker_evidence": {},
-            # Marks of the runs whose record is gone from both histories, oldest first.
+            # Marks of the runs whose record is gone from both histories, oldest first; none only if nothing is missing.
             "ended_runs": [],
         },
         "provider_pauses": {},
@@ -883,7 +895,7 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     state.setdefault("maintenance", {})
     state["maintenance"].setdefault("worker_workspace_cleanup", {})
     state["maintenance"].setdefault("pruned_worker_evidence", {})
-    state["maintenance"].setdefault("ended_runs", [])
+    state["maintenance"].setdefault("ended_runs", _ended_runs(raw))
     # Everyone after this looks in one place for the card and the run of a lease.
     for records in (state["workers"], state["maintenance"]["pruned_worker_evidence"]):
         complete_records(records)
@@ -991,6 +1003,8 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
 
 _PRUNED_WORKER_EVIDENCE_LIMIT = 200
 _ENDED_RUNS_LIMIT = 2000
+# Stands in the list of ended runs for those from before there was one.
+_OLDER_RUNS = "older"
 # Which registration each place a record names had when it was first saved: [Git's directory for it, when it was made].
 _WORKTREE_MARKS = "worktree_registrations"
 # How many saves have changed a record. A copy that has fewer of them is older, whatever its times say.
@@ -1074,8 +1088,19 @@ def delivery_is_unsettled(worker: Mapping[str, Any]) -> bool:
         return True
     if worker.get("settled_by_run_id") or worker.get("consumed_result_id"):
         return False
-    return worker.get("mode") == "file_inbox" or (
+    return is_inbox_delivery(worker) or (
         str(worker.get("status") or "").strip().lower() == "manual_pending" and not _names_a_process(worker)
+    )
+
+
+def is_inbox_delivery(worker: Mapping[str, Any]) -> bool:
+    """Whether someone reads this delivery from a file, so that no process is the run.
+
+    Nothing else has a payload, or waits for someone to pick it up, so a record
+    that has lost its mode still says so.
+    """
+    return worker.get("mode") == "file_inbox" or bool(worker.get("payload_path")) or (
+        not worker.get("mode") and str(worker.get("status") or "").strip().lower() == "manual_pending"
     )
 
 
@@ -1246,8 +1271,7 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
             for key in ("id", "write_scopes", "write_scope_version", "mutates_canonical", "task_class"):
                 if key in snap_task:
                     compact_task[key] = deepcopy(snap_task.get(key))
-            if compact_task:
-                compact_meta["task"] = compact_task
+            compact_meta["task"] = compact_task  # One that says nothing is a version as well.
         if compact_meta:
             compact["metadata"] = compact_meta
     top_task = snapshot.get("task")
@@ -1256,8 +1280,7 @@ def _extract_pruned_snapshot_slice(worker: Mapping[str, Any]) -> dict[str, Any] 
         for key in ("id", "write_scopes", "write_scope_version", "mutates_canonical", "task_class"):
             if key in top_task:
                 compact_top[key] = deepcopy(top_task.get(key))
-        if compact_top:
-            compact["task"] = compact_top
+        compact["task"] = compact_top
     return compact or None
 
 
@@ -1266,11 +1289,16 @@ def _lease_looks_after_the_board(record: Mapping[str, Any]) -> bool:
     return record.get("role") == "chair" and not claims_write_scopes(task_given_to(record.get("request_snapshot")))
 
 
+def _end_is_owed(record: Mapping[str, Any]) -> bool:
+    """Whether a transfer waits for the end of this run, which only a receipt on its card can tell."""
+    return (
+        delivery_is_unsettled(record) or end_is_unknown(record) and bool(card_of_lease(record))
+    ) and not _lease_looks_after_the_board(record)
+
+
 def _is_pinned_pruned_evidence(run_id: str, record: Mapping[str, Any]) -> bool:
     return (
-        _worker_pid_alive_or_unknown(record)
-        or delivery_is_unsettled(record) and not _lease_looks_after_the_board(record)
-        or _worker_has_unresolved_deliverable(run_id, record)
+        _worker_pid_alive_or_unknown(record) or _end_is_owed(record) or _worker_has_unresolved_deliverable(run_id, record)
     )
 
 
@@ -1442,20 +1470,13 @@ def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: di
 
 
 def _bounded_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
-    """Evict only settled evidence that no worktree depends on, oldest first, once past the limit.
-
-    A transfer waits for the end of a run that was given up, so that one stays
-    until its card has a receipt of it.
-    """
+    """Evict only settled evidence that no worktree depends on, oldest first, once past the limit."""
     if len(evidence) <= _PRUNED_WORKER_EVIDENCE_LIMIT:
         return evidence
     pinned = {
         rid: rec
         for rid, rec in evidence.items()
-        if isinstance(rec, Mapping) and (
-            _is_pinned_pruned_evidence(rid, rec)
-            or end_is_unknown(rec) and card_of_lease(rec) and not _lease_looks_after_the_board(rec)
-        )
+        if isinstance(rec, Mapping) and _is_pinned_pruned_evidence(rid, rec)
     }
     evictable = sorted(
         ((rid, rec) for rid, rec in evidence.items() if rid not in pinned),
@@ -2159,9 +2180,25 @@ def _has_left_for_good(known: Mapping[str, Any] | None) -> bool:
     if that was a run of this name before this one.
     """
     return (
-        known is not None and bool(known.get("consumed_result_id")) and known.get("mode") != "file_inbox"
+        known is not None and bool(known.get("consumed_result_id")) and not is_inbox_delivery(known)
         and not known.get("name_used_before")
     )
+
+
+def _was_made_since(run_id: str, reservation: Any) -> bool:
+    """Whether ``run_id`` was made up after this reservation, so that no earlier run can have had it.
+
+    Every adapter names its runs with ``new_runtime_id``, which says when.
+    """
+    made_at = re.search(r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}$", run_id)
+    reserved_at = parse_iso_utc(reservation.get("reserved_at")) if isinstance(reservation, Mapping) else None
+    if made_at is None or reserved_at is None:
+        return False
+    try:
+        made = datetime.strptime(made_at[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return made >= reserved_at.replace(microsecond=0)
 
 
 def run_was_dropped(state: Any, run_id: str) -> bool:
@@ -2186,6 +2223,7 @@ def open_worker_lease(
     clear_pause_task_id: str | None = None,
     name_has_traces: bool = False,
     refusal: Callable[[], str | None] | None = None,
+    beside: ContextManager[Any] | None = None,
     save_fn: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
     """Put the lease of a run a dispatch starts on file.
@@ -2201,17 +2239,20 @@ def open_worker_lease(
     alone does not say which of the two is meant, so the lease is marked and the
     reservation says it. What goes by the name alone, a receipt or an approval,
     would count for both: with ``name_has_traces`` there is some, and the name
-    cannot be used again, also if the file has forgotten the run it was.
+    cannot be used again, also if the file has forgotten the run it was. Once it
+    may have forgotten some, a name that was not made for this launch can be that
+    of one of them, and is marked as well.
 
     ``refusal`` says why the lease may not be taken, or None. It is asked with the
     state locked, so that nothing is saved between its answer and the lease; it
-    must not wait for anyone who can be waiting for that lock.
+    must not wait for anyone who can be waiting for that lock. If it goes by more
+    than the state, ``beside`` locks that; it is taken before the state's lock.
     """
     writer = save_fn or save_runtime_state
     state_path = _state_file_path(config)
     if state_path is None:
         return
-    with _state_transaction(config, state_path, state):
+    with beside or nullcontext(), _state_transaction(config, state_path, state):
         _raise_if_refused(refusal)
         disk_state = _latest_state(config, state_path, state)
         workers = disk_state.setdefault("workers", {})
@@ -2223,6 +2264,11 @@ def open_worker_lease(
                 raise RunAlreadyKnown(f"run {run_id} is on file, or was, and cannot be started again")
             if not _has_left_for_good(known):
                 worker_record["name_used_before"] = True
+        elif (
+            disk_state.on_disk and replace_run_id and recorded_run(disk_state, run_id) is None
+            and has_forgotten_runs(disk_state) and not _was_made_since(run_id, workers.get(replace_run_id))
+        ):
+            worker_record["name_used_before"] = True
         if replace_run_id and replace_run_id != run_id:
             workers.pop(replace_run_id, None)
             disk_state.released.add(replace_run_id)
@@ -2248,8 +2294,7 @@ def persist_worker_lease(
 
     Returns whether that is the current record now. It is not if the run is not
     on file any more, has ended, or went on since ``worker_record`` or ``state``
-    was loaded. ``refusal`` is as in ``open_worker_lease``. If it goes by more
-    than the state, ``beside`` locks that; it is taken before the state's lock.
+    was loaded. ``refusal`` and ``beside`` are as in ``open_worker_lease``.
     """
     writer = save_fn or save_runtime_state
     state_path = _state_file_path(config)

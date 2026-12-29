@@ -229,7 +229,7 @@ class IsolatedTransferBoardCase(DispatchEnvironmentIsolation, unittest.TestCase)
         if "workers" in data:
             data = {"queue": {"events": {}}, "maintenance": {}, **data}
             if isinstance(data["maintenance"], dict):
-                data["maintenance"] = {"pruned_worker_evidence": {}, **data["maintenance"]}
+                data["maintenance"] = {"pruned_worker_evidence": {}, "ended_runs": [], **data["maintenance"]}
         self.write_raw_state(data)
 
     def write_raw_state(self, data: dict) -> None:
@@ -12002,7 +12002,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     ok, run_id, _ = case._r20_start(cfg)
                     self.assertTrue(ok, run_id)
 
-    def test_r21_finding4_a_name_without_traces_is_as_good_as_new(self) -> None:
+    def test_r21_finding4_a_forgotten_name_without_traces_goes_by_its_reservation(self) -> None:
+        """That nothing on file has the name does not say that nobody still reads the inbox of an earlier run."""
         b = "UX5-BONUS"
         cfg = self._r20_moved_board("r21-f4-new")
         self._r9_lease(cfg, "run-a", b, agent_id="codex2", pid=None)
@@ -12016,7 +12017,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             )
             ok, run_id, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(b, "codex2"))
         self.assertEqual((ok, run_id), (True, "run-a"))
-        self.assertEqual(self._r19_writers(cfg, "run-a"), ["run-a"])
+        self.assertEqual(self._r19_writers(cfg, "run-a"), [])
+        self._r5_command(
+            cfg, "progress", [b, "Working"], AI_NAME="Codex2", ORCH_RUN_ID="run-a",
+            ORCH_DISPATCH_LEASE_ID=self._r4_disk_workers()["run-a"]["reservation_id"],
+        )
 
     def test_r21_finding4_a_launch_the_state_refused_keeps_its_own_receipts(self) -> None:
         """What a run reports before its launch is on file is no trace of an earlier one."""
@@ -12204,8 +12209,12 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertIs(task_given_to({"task": reads, "metadata": {"task": dict(reads)}})["mutates_canonical"], False)
         given = task_given_to({"task": writes, "metadata": {"task": {**writes, "write_scope_version": 2}}})
         self.assertNotIn(given["write_scope_version"], (1, 2))
-        given = task_given_to({"task": {**writes, "write_scopes": "a/"}, "metadata": {"task": writes}})
-        self.assertNotIsInstance(given["write_scopes"], list)
+        for unknown in ("a/", [], None):  # No check may take that for the paths of the other version.
+            for one, other in ((writes, unknown), (unknown, writes)):
+                versions = [card if card is writes else {**writes, "write_scopes": card} for card in (one, other)]
+                given = task_given_to({"task": versions[0], "metadata": {"task": versions[1]}})
+                with self.assertRaises(SystemExit):
+                    validate_write_scopes_list(given["write_scopes"], allow_empty=True, context="given")
 
     # -- Round 22 ----------------------------------------------------------
 
@@ -12311,6 +12320,25 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                             ORCH_DISPATCH_LEASE_ID=new,
                         )
                         case._r4_reload_and_save(cfg)
+
+    def test_r22_finding2_an_older_release_does_not_say_which_names_it_has_seen(self) -> None:
+        for save in (False, True):
+            with self.subTest(save=save):
+                case = self._r21_case()
+                cfg = case._r20_moved_board("r22-f2-older")
+                case.write_runtime_state({"workers": {}, "pending_handoff_keys": []})
+                document = json.loads(case.state_file.read_text(encoding="utf-8"))
+                del document["maintenance"]["ended_runs"]
+                case.write_raw_state(document)
+                if save:
+                    runtime_repo.save_runtime_state(cfg, runtime_repo.default_state())
+                    case._r4_reload_and_save(cfg)
+                self.assertTrue(case._r19_start_as(cfg, "run-a", pid=os.getpid())[0])
+                self.assertEqual(case._r19_writers(cfg, "run-a"), [])
+                case._r9_end_lease(cfg, "run-a")
+                ok, run_id, _ = case._r20_start(cfg)
+                self.assertTrue(ok, run_id)
+                self.assertEqual(case._r19_writers(cfg, run_id), [run_id])
 
     def test_r22_finding2_a_name_made_for_this_launch_is_its_own(self) -> None:
         """Whoever reads an inbox knows nothing but the name in it, also once the list of ended runs is full."""
@@ -12449,6 +12477,31 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     case._r5_tick(cfg)
                     res = case.transfer(transfer_id="r22-f5")
                     self.assertTrue(res.ok, res.error)
+
+    def test_r22_finding5_a_run_given_up_for_the_next_one_still_owes_its_end(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        for name in ("empty", "loaded"):
+            with self.subTest(name=name):
+                case = self._r21_case()
+                cfg = case._r13_inbox_board()
+                case._r19_legacy(
+                    case._r19_run("run-a", a, pid=None, agent_id="claude2", mode="codex", queue_event_id="gone"),
+                )
+                state = runtime_repo.default_state() if name == "empty" else case._r5_tick(cfg)
+                ok, run_id, _ = case._r4_start(cfg, state, case._r4_request(a, "claude2"))
+                self.assertTrue(ok, run_id)
+                case._r8_refused(cfg, "progress", [a, "Working"], AI_NAME="Claude2", ORCH_RUN_ID="run-a")
+                case._r5_command(cfg, "blocker", [a, "Wait", "Claude"], AI_NAME="Claude2", ORCH_RUN_ID=run_id)
+                for _ in range(2):
+                    case._r5_tick(cfg)
+                    case._r4_reload_and_save(cfg)
+                    self.assertFalse(case.transfer(transfer_id="r22-f5").ok)
+                case._r5_command(
+                    cfg, "progress", [a, "Over"], AI_NAME="Claude2", ORCH_RUN_ID="run-a", WORKER_DELIVERY_FINAL="1",
+                )
+                case._r5_tick(cfg)
+                res = case.transfer(transfer_id="r22-f5")
+                self.assertTrue(res.ok, res.error)
 
     def test_r22_finding6_an_inbox_without_its_mode_is_still_one(self) -> None:
         a = "UX5-ATTRIBUTION"

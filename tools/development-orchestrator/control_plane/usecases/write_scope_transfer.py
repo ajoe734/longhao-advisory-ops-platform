@@ -50,6 +50,7 @@ from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
     end_is_unknown,
+    is_inbox_delivery,
     late_result_state,
     launch_record_path,
     owner_is_unknown,
@@ -1531,6 +1532,11 @@ def _live_worker_pid(worker: Mapping[str, Any], label: str) -> int | None:
     return None
 
 
+def _runs_as_process(run_id: str, record: Mapping[str, Any]) -> bool:
+    """Whether this run is a process that still goes on; one with its number on an inbox says nothing about who has read that."""
+    return _live_worker_pid(record, f"run {run_id}") is not None and not is_inbox_delivery(record)
+
+
 def _delivery_still_open(run_id: str, worker: Mapping[str, Any], task: Mapping[str, Any] | None) -> bool:
     """A delivery no exit can end: without a known PID, only a committed receipt settles it."""
     return end_is_unknown(worker) and delivery_receipt(run_id, worker, task) is None
@@ -1575,7 +1581,7 @@ def _standing(
 
     One that was given up holds nothing any more, but its end is still to be told.
     """
-    if _live_worker_pid(record, f"run {run_id}") is not None:
+    if _runs_as_process(run_id, record):
         return "live"
     closed = not tracked or str(record.get("status") or "").strip().lower() in TERMINAL_WORKER_STATUSES
     if closed and not end_is_unknown(record) or (
@@ -1646,7 +1652,7 @@ def _others_on_card(
         if key != run_id and task_id in _cards_of(record, f"the card of run {key}") and lease_occupies_card(record)
         and not (key == lease.get("parent_run_id") and _has_made_way(record))
     }
-    going_on = {"live"} if _live_worker_pid(lease, f"run {run_id}") is not None else {"live", "open"}
+    going_on = {"live"} if _runs_as_process(run_id, lease) else {"live", "open"}
     return sorted(key for key, standing in others.items() if standing in going_on)
 
 

@@ -51,6 +51,7 @@ from control_plane.domain.dispatch_policy import (
     lease_occupies_card,
     material_task_fingerprint,
     misnamed_card,
+    names_its_scopes,
     pending_acceptance_review,
     review_request_snapshot,
     resolve_dispatch_target as resolve_domain_dispatch_target,
@@ -167,6 +168,7 @@ from control_plane.infra.runtime_repo import (
     recorded_run,
     release_worker_lease,
     retain_evicted_workers,
+    run_ended_on_file,
     run_name_is_taken,
     runtime_state_lock,
     runtime_state_lost,
@@ -2742,7 +2744,7 @@ def _same_task_delivery_conflict(
     }
     if parent_run_id is not None:
         if _attempt_already_followed(
-            state, parent_run_id,
+            config, state, parent_run_id,
             {run_id: worker for run_id, worker in raw_disk_workers.items() if run_id not in given_up},
             {**disk_evidence, **evidence},
         ):
@@ -2801,19 +2803,25 @@ def _orphaned_leases(
 
 
 def _give_up_orphaned_leases(config: dict[str, Any], state: dict[str, Any], task_id: str) -> None:
-    """End them on file before the next lease of the card is: only one run may write to the board for it."""
-    for run_id, worker in _orphaned_leases(config, state, _load_disk_leases(config)[0]).items():
-        if task_id not in cards_of_lease(worker):
-            continue
-        message = "Dropped orphaned worker after its queue event disappeared; its card is dispatched again."
-        persist_worker_lease(
-            config, state, run_id,
-            {**worker, "status": "superseded", "last_event_at": utc_now(), "last_error": message},
-            save_fn=save_runtime_state,
-        )
+    """Drop them on file before the next lease of the card is: only one run may write to the board for it.
+
+    As ``poll_workers`` does it: what is left of them still owes its end.
+    """
+    given_up = {
+        run_id: worker for run_id, worker in _orphaned_leases(config, state, _load_disk_leases(config)[0]).items()
+        if task_id in cards_of_lease(worker)
+    }
+    if not given_up:
+        return
+    on_file = load_runtime_state(config)
+    for run_id in given_up:
+        if run_id in on_file["workers"]:
+            _drop_worker_record(on_file, run_id)
+    save_runtime_state(config, on_file)
+    for run_id, worker in given_up.items():
         write_activity_log(config, {
-            "type": "worker_reaped", "provider": worker.get("provider"), "task_id": task_id, "message": message,
-            "worker_run_id": run_id,
+            "type": "worker_reaped", "provider": worker.get("provider"), "task_id": task_id, "worker_run_id": run_id,
+            "message": "Dropped orphaned worker after its queue event disappeared; its card is dispatched again.",
         })
 
 
@@ -2834,13 +2842,13 @@ def _delivery_in_the_way(
             return run_id
         if _worker_is_read_only(record):
             continue
+        given = task_given_to(record.get("request_snapshot"))
         theirs = [
-            scope for source in (_task_given_to(record), task_map.get(other_id) or {})
-            for scope in source.get("write_scopes") or []
+            scope for source in (given or {}, task_map.get(other_id) or {}) for scope in source.get("write_scopes") or []
         ]
         ours = task.get("write_scopes") or []
         try:
-            if ours and not theirs or any(
+            if ours and (not theirs or given is not None and not names_its_scopes(given)) or any(
                 scopes_overlap(normalize_write_scope(left), normalize_write_scope(right))
                 for left in ours for right in theirs
             ):
@@ -2851,6 +2859,7 @@ def _delivery_in_the_way(
 
 
 def _attempt_already_followed(
+    config: dict[str, Any],
     state: Mapping[str, Any],
     parent_run_id: str,
     disk_workers: Mapping[str, Mapping[str, Any]],
@@ -2858,9 +2867,10 @@ def _attempt_already_followed(
 ) -> bool:
     """Whether another copy of the state already closed this attempt or started its successor.
 
-    An attempt that was pruned is over for everyone. Otherwise only a loaded
-    state can be an older copy of what the file says is over; one that was never
-    read from it still gives way to a successor someone may be working on.
+    An attempt that was pruned is over for everyone, also once its record is gone
+    again. Otherwise only a loaded state can be an older copy of what the file
+    says is over; one that was never read from it still gives way to a successor
+    someone may be working on.
     """
     workers = _dict_records(state.get("workers"))
     if parent_run_id in evidence:
@@ -2878,8 +2888,9 @@ def _attempt_already_followed(
     parent = disk_workers.get(parent_run_id)
     if parent is not None:
         return is_terminal_worker(parent)
-    # Loaded from the file and gone since: whoever removed it had settled it.
-    return lease_was_loaded(state, parent_run_id)
+    # Loaded from the file and gone since: whoever removed it had settled it. A copy that does not
+    # say whether it was loaded goes by what the file remembers of the runs that ended.
+    return lease_was_loaded(state, parent_run_id) or run_ended_on_file(config, parent_run_id)
 
 
 def _follow_other_copy(config: dict[str, Any], worker: dict[str, Any], message: str) -> None:
@@ -2964,7 +2975,7 @@ def _task_write_scope_delivery_conflict(
     for rid, worker in workers_to_check:
         if rid in exclude_run_ids or _worker_is_read_only(worker):
             continue
-        snap_task = _task_given_to(worker)
+        snap_task = task_given_to(worker.get("request_snapshot"))
         other_tid = card_of_lease(worker)
         if task_id in cards_of_lease(worker):
             continue  # _same_task_delivery_conflict judges this card's own attempts.
@@ -2972,6 +2983,8 @@ def _task_write_scope_delivery_conflict(
         # What the attempt was given decides; the card may have turned read-only since.
         if not snap_task and isinstance(other_board_task, Mapping) and other_board_task.get("mutates_canonical") is False:
             continue
+        if snap_task is not None and not names_its_scopes(snap_task):
+            return "resource_admission:unscoped_writer_active"
         other_scopes: list[str] = []
         for src in (snap_task, other_board_task):
             if isinstance(src, Mapping) and isinstance(src.get("write_scopes"), list):
@@ -3661,9 +3674,15 @@ def start_worker_for_request(
                 "publish_branch": routing.publish_branch if routing else None,
             }
 
+            followed = (state.get("workers") or {}).get(parent_run_id) or (
+                {"run_id": parent_run_id, "task_id": request.task_id} if parent_run_id else None
+            )
+
             def lease_refusal() -> str | None:
-                # Whoever saves the state does not take the board lock, so a run can have come on file since the check.
-                conflict = other_run_in_the_way()
+                # Whoever saves the state, or asks for an approval, does not take the board lock, so a run or a
+                # request can have come on file since the check.
+                conflict = _open_request_of(config, followed) if followed is not None else None
+                conflict = conflict or other_run_in_the_way()
                 if conflict is None:
                     _give_up_orphaned_leases(config, state, request.task_id)
                 return conflict
@@ -3675,6 +3694,7 @@ def start_worker_for_request(
                     provisional_run_id,
                     provisional_worker,
                     refusal=lease_refusal,
+                    beside=approval_repository(config).lock() if followed and config["paths"].get("approval_queue") else None,
                     save_fn=save_runtime_state,
                 )
             except LeaseRefused as exc:
@@ -6460,6 +6480,8 @@ def retry_due_workers(
         next_retry_at = parse_runtime_timestamp(worker.get("next_retry_at"))
         if next_retry_at is None or next_retry_at > now:
             continue
+        if _open_request_of(config, worker):
+            continue  # The poll goes on with what it asked for; a retry would leave that behind.
         queue_event_id = worker.get("queue_event_id")
         run_id = str(worker.get("run_id") or "")
         shadowed = False
@@ -7270,6 +7292,25 @@ def _refusal_by_approvals(
     if decisions[0]["task_id"] not in ("", str(worker.get("task_id") or "")):
         return "approval_for_another_task"
     return None
+
+
+def _open_request_of(config: dict[str, Any], worker: Mapping[str, Any]) -> str | None:
+    """Why no other attempt may follow this one yet: it asked for something nobody has decided about.
+
+    Following it would end it, and the answer would be for nobody. A request that
+    does not name its run counts unless it is about another card.
+    """
+    if not (config.get("paths") or {}).get("approval_queue"):
+        return None
+    try:
+        pending = _read_approvals(config)["pending"]
+    except (OSError, ValueError):
+        return "resource_admission:approval_state_unreadable"
+    names = {str(worker.get(key) or "") for key in ("run_id", "launched_run_id", "reservation_id")} - {""}
+    return "resource_admission:approval_pending" if any(
+        item["worker_run_id"] in names or not item["worker_run_id"] and item["task_id"] in ("", card_of_lease(worker))
+        for item in pending
+    ) else None
 
 
 def _resume_refusal(

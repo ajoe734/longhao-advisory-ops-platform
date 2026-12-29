@@ -857,6 +857,11 @@ def card_of_lease(lease: Mapping[str, Any]) -> str:
         return ""
 
 
+def names_its_scopes(task: Mapping[str, Any]) -> bool:
+    """Whether this version of a card says where its run may write; without that it could be anywhere."""
+    return isinstance(task.get("write_scopes"), list) and bool(task["write_scopes"])
+
+
 _WRITE_AUTHORITY = ("write_scopes", "write_scope_version", "mutates_canonical")
 
 
@@ -865,7 +870,9 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
 
     It can bring it twice. If the two do not agree, nobody can tell which one the
     run goes by, so it may write what either of them grants, and neither of the
-    versions is the one it was given.
+    versions is the one it was given. One that does not say where it ends could
+    grant any path, whatever the other one says; that stands in the scopes as
+    None, which no check takes for a path.
     """
     request = request if isinstance(request, Mapping) else {}
     brought = [
@@ -875,14 +882,13 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
     if len(brought) < 2 or all(brought[0].get(key) == brought[1].get(key) for key in _WRITE_AUTHORITY):
         return brought[0] if brought else None
     first, second = brought
-    scopes = [card["write_scopes"] for card in brought if card.get("write_scopes") is not None]
-    # What is not a list of scopes stays as it is, for the caller to refuse.
-    unreadable = [value for value in scopes if not isinstance(value, list)]
     given = {**second, **first}
-    if scopes:
-        given["write_scopes"] = unreadable[0] if unreadable else [
-            scope for number, value in enumerate(scopes) for scope in value if not number or scope not in scopes[0]
-        ]
+    grants = [card for card in brought if card.get("write_scopes") or card.get("mutates_canonical") is not False]
+    if grants:
+        scopes: list[Any] = []
+        for card in grants:
+            scopes += [scope for scope in card["write_scopes"] if scope not in scopes] if names_its_scopes(card) else [None]
+        given["write_scopes"] = scopes
     if first.get("write_scope_version") != second.get("write_scope_version"):
         given["write_scope_version"] = [first.get("write_scope_version"), second.get("write_scope_version")]
     if first.get("mutates_canonical") != second.get("mutates_canonical"):
