@@ -405,6 +405,16 @@ class ReceiptVerificationTests(unittest.TestCase):
                 self._write_and_verify()
             obj[key] = old
 
+    def test_dev24_rejects_missing_original_and_wrong_assessment(self):
+        # DEV-23 accepted a complete-looking trace without either source or the matching reference.
+        first = self.phases[0]
+        with self.subTest("neither entry"), self.assertRaises(ValueError):
+            self._write_and_verify(phases=[dict(first, entries=[]), *self.phases[1:]])
+        with self.subTest("wrong matching assessment"), self.assertRaises(ValueError):
+            staff = next(r for r in first["requests"] if r["url"].endswith("/portfolio-matching"))
+            staff["assessment_ref"] = "other-assessment"
+            self._write_and_verify()
+
     def test_positive_full_receipt(self):
         trace = self._write_and_verify()
         self.assertEqual(len(trace["rows"]), 19)
