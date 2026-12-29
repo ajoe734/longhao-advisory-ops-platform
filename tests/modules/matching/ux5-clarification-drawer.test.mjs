@@ -39,8 +39,8 @@ const withdrawn = { ...view, reason: "source_unavailable", candidates: [], histo
 
 // The drawer also reads its own clarification record. These cases cover the evaluation,
 // so answer with an empty record of the same version and leave that read out of the request list.
-const emptyRecord = (url, version) => Response.json({ customer_id: url.split("/")[4], version, evaluation_version: null,
-  stale: false, profile_updated_at: null, profile_valid_until: null, progress: null, customer_profile: null, requirements: [], website_corrections: null,
+const emptyRecord = (url, { version, evaluation_version, stale }) => Response.json({ customer_id: url.split("/")[4], version, evaluation_version,
+  stale, profile_updated_at: null, profile_valid_until: null, progress: null, customer_profile: null, requirements: [], website_corrections: null,
   judgements: [], allowed_actions: [] });
 
 async function until(check) {
@@ -70,18 +70,21 @@ async function mount(t, respond = () => Response.json(view)) {
   const actor = { key: "reviewer", roles: ["suitability_reviewer"], label: "合成人員", actor_type: "human",
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
-  let version = null;
+  let evaluation = view;
   window.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "second", actor_id: "second", authorization: "synthetic-second" },
       { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
     ] });
-    if (url.includes("/clarification")) return emptyRecord(url, version);
+    if (url.includes("/clarification")) return emptyRecord(url, evaluation);
     const request = { url, method: init.method ?? "GET", headers: init.headers, body: init.body, signal: init.signal };
     requests.push(request);
     const response = await respond(request);
-    if (response.ok) version = (await response.clone().json().catch(() => null))?.version ?? version;
+    if (response.ok) {
+      const data = await response.clone().json().catch(() => null);
+      if (data?.version) evaluation = data;
+    }
     return response;
   };
   window.eval(script);
@@ -132,14 +135,20 @@ async function dismiss(ui) {
   await until(() => !ui.document.querySelector("dialog"));
 }
 
-test("modal isolates the whole App and restores the trigger, unsent lookup and scroll on close and cancel", async t => {
+test("editing the customer invalidates the drawer, a new lookup preserves focus and scroll on close and cancel", async t => {
   const ui = await mount(t);
   const { document, window } = ui;
   const root = document.getElementById("root");
-  const trigger = button(ui.panel(), "檢視需釐清事項");
   const field = ui.panel().querySelector("input");
   Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, other);
   field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await until(() => !button(ui.panel(), "檢視需釐清事項"));
+  assert.equal(field.value, other);
+  assert.ok(!button(ui.panel(), "請求釐清"));
+  assert.equal(ui.requests.length, 1);
+  ui.lookup(customer.toUpperCase());
+  await until(() => button(ui.panel(), "檢視需釐清事項"));
+  const trigger = button(ui.panel(), "檢視需釐清事項");
   const screen = document.querySelector(".screen");
   screen.scrollLeft = 24;
   document.documentElement.scrollTop = 180;
@@ -164,10 +173,10 @@ test("modal isolates the whole App and restores the trigger, unsent lookup and s
     assert.equal(document.documentElement.style.overflow, "auto");
     assert.equal(document.activeElement, trigger);
     assert.equal(trigger.getAttribute("aria-expanded"), "false");
-    assert.equal(field.value, other);
+    assert.equal(field.value, customer.toUpperCase());
     assert.equal(screen.scrollLeft, 24);
     assert.equal(document.documentElement.scrollTop, 180);
-    assert.equal(ui.requests.length, 1);
+    assert.deepEqual(ui.requests.map(r => r.url), [path(customer), path(customer)]);
   }
 });
 

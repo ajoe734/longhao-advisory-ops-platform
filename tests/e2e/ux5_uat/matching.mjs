@@ -97,7 +97,7 @@ async function matching(page, trace, check, actors, subject) {
     const [response] = await Promise.all([page.waitForResponse(async response => {
       if (response.url() !== origin + path || response.request().method() !== method) return false;
       return (await response.request().allHeaders()).authorization === actors[actor].authorization;
-    }), perform()]);
+    }), perform?.()]);
     assert.equal(await identity.inputValue(), actor);
     const status = response.status();
     assert.equal(status, actor === reviewer ? 200 : 403);
@@ -117,12 +117,16 @@ async function matching(page, trace, check, actors, subject) {
       assert.deepEqual(step.request, { action: "evaluate" });
       assert.equal(step.replayed, "false");
     }
-    steps.push(step);
+    if (perform) steps.push(step);
     return { step, body };
   }
 
   async function open(action) {
-    const { step, body } = await exchange(reviewer, assessment, action);
+    // Arm both observers before navigation. Only UI-08 may choose the customer.
+    const [{ step, body }, matching] = await Promise.all([
+      exchange(reviewer, assessment), exchange(reviewer, staff), action(),
+    ]);
+    steps.push(step, matching.step);
     assert.equal(page.url(), origin + entry);
     await exact(page.locator(".page-heading"), "UI-08・M03");
     await exact(page.locator(".m03-stack"), "適合");
@@ -132,17 +136,14 @@ async function matching(page, trace, check, actors, subject) {
     step.assessment = Object.fromEntries(Object.keys(subject).map(key => [key, body[key]]));
     assert.deepEqual(step.assessment, subject);
     step.lookup = await lookup.inputValue();
-    assert.equal(step.lookup, "");
-    assert.equal(await panel.locator("table").count(), 0);
-  }
-
-  async function query() {
-    await lookup.fill(subject.customer_id);
-    const { body, step } = await exchange(reviewer, staff, () => button(panel, "查詢").click());
-    step.view = body;
-    await panel.getByRole("heading", { name: body.stale ? "結果已過期" : "符合資格", exact: true }).waitFor();
-    await exact(panel, `Profile 版本 ${body.profile_version} · 評估 ${body.evaluation_version}`);
-    return body;
+    assert.equal(step.lookup, body.customer_id);
+    const view = matching.body;
+    assert.equal(view.assessment_ref, body.id);
+    matching.step.view = view;
+    await panel.getByRole("heading", { name: view.stale ? "結果已過期" : "符合資格", exact: true }).waitFor();
+    await exact(panel, `Profile 版本 ${view.profile_version} · 評估 ${view.evaluation_version}`);
+    await panel.getByRole("button", { name: "重新評估", exact: true, disabled: !view.stale }).waitFor();
+    return view;
   }
 
   async function reevaluationState(root) {
@@ -215,9 +216,7 @@ async function matching(page, trace, check, actors, subject) {
   }
 
   check.stage = "entry";
-  await open(() => page.goto(origin + entry));
-  check.stage = "lookup";
-  const before = await query();
+  const before = await open(() => page.goto(origin + entry));
   check.stage = "evaluate";
   const first = check.width === 1280;
   assert.equal(before.stale, first);
@@ -240,9 +239,8 @@ async function matching(page, trace, check, actors, subject) {
   assert.deepEqual(check.committed, { ...check.before, relayed_events: check.committed.relayed_events });
 
   check.stage = "reload";
-  await open(() => page.reload());
+  const reloaded = await open(() => page.reload());
   await screenshot(page, check, "reload", lookup);
-  const reloaded = await query();
   assert.deepEqual(reloaded, body);
   await compare(reloaded, false);
 
