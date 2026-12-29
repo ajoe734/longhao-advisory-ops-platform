@@ -803,6 +803,9 @@ class ReportSignatureService:
             request.provider_transaction_id = handle.provider_transaction_id
             request.redirect_url = handle.redirect_url
             request.expires_at = handle.expires_at
+            from .signing import contradicted
+            if contradicted(state, request):
+                request.manual_review_flagged_at = request.manual_review_flagged_at or self._clock()
             request.version += 1
             request.updated_at = self._clock()
             payload = request.to_api([])
@@ -938,10 +941,22 @@ class ReportSignatureService:
                                    request.version, correlation_id, "rejected", reason)
                 return _Outcome(receipt, 202, "signature_request", request.id, request.version)
 
+            def hold_success(reason: str) -> _Outcome:
+                # Keep the evidence and fence expiry until the original session is reconciled.
+                request.version += 1
+                request.updated_at = now
+                observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
+                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
+                                   request.version, correlation_id, "rejected", reason)
+                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
+                           "received_at": wire_time(now), "correlation_id": correlation_id}
+                return _Outcome(receipt, 202, "signature_request", request.id, request.version)
+
             if request.provider_transaction_id is None:
-                # The provider call is still running or its process died, so there is no stored
-                # session to compare with. Reopening here would allow a second session; without
-                # a receipt the provider can redeliver once the outcome is recorded.
+                # A callback may precede create_session's return. Keep the assertion,
+                # but only the create result or a request-specific lookup may bind it.
+                if verification_result == "verified":
+                    return hold_success("signature_session_unconfirmed")
                 raise DependencyUnavailableError(
                     "the signing request has no confirmed provider session yet", code="signature_session_unconfirmed")
 
@@ -992,17 +1007,6 @@ class ReportSignatureService:
             signed_at = self._parse_time(body["signed_at"], "signed_at")
             if signed_at < max(version.frozen_at, request.requested_at) or signed_at > now or signed_at >= request.expires_at or signed_at >= version.valid_until:
                 return quarantine("signed_at_out_of_window")
-            def hold_success(reason: str) -> _Outcome:
-                # Keep the evidence and fence expiry until the original session is reconciled.
-                request.version += 1
-                request.updated_at = now
-                observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
-                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
-                                   request.version, correlation_id, "rejected", reason)
-                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
-                           "received_at": wire_time(now), "correlation_id": correlation_id}
-                return _Outcome(receipt, 202, "signature_request", request.id, request.version)
-
             try:
                 denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
                 if denial:
@@ -1016,13 +1020,16 @@ class ReportSignatureService:
             # knows for this request's signer_id/credential_id, not merely a well-formed ref.
             if credential.subject_ref != signer_subject_ref:
                 return quarantine("signer_subject_mismatch")
-            for asset_id in filter(None, [signed_asset_id, verification_evidence_asset_id, certificate_chain_asset_id, trusted_timestamp_asset_id]):
-                if not self.assets.exists(context.tenant_id, asset_id):
-                    raise ValidationError("signature evidence asset does not exist", code="evidence_not_found")
-            # content_hash != signed_file_hash by design (packaging adds the certificate), but
-            # when the asset store does record a digest for the signed container it must match
-            # the asserted signed_file_sha256 — this is not the same comparison as content_hash.
-            stored_signed_hash = self.assets.sha256_of(context.tenant_id, signed_asset_id)
+            try:
+                for asset_id in filter(None, [signed_asset_id, verification_evidence_asset_id, certificate_chain_asset_id, trusted_timestamp_asset_id]):
+                    if not self.assets.exists(context.tenant_id, asset_id):
+                        raise ValidationError("signature evidence asset does not exist", code="evidence_not_found")
+                # content_hash != signed_file_hash by design (packaging adds the certificate), but
+                # when the asset store does record a digest for the signed container it must match
+                # the asserted signed_file_sha256 — this is not the same comparison as content_hash.
+                stored_signed_hash = self.assets.sha256_of(context.tenant_id, signed_asset_id)
+            except (DependencyUnavailableError, OSError):
+                return hold_success("signature_evidence_unavailable")
             if stored_signed_hash is not None and stored_signed_hash != signed_file_sha256:
                 return quarantine("signed_file_hash_mismatch")
 

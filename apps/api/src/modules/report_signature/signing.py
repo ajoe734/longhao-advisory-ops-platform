@@ -79,6 +79,8 @@ def _facts(state: StoreState, request: SignatureRequest) -> set[str]:
                     facts.add("unbound_success")
                 continue
             if request.provider_transaction_id != ref:
+                if value["provider_state"] == "verified":
+                    facts.add("payload_mismatch")
                 continue
             version = state.versions[request.tenant_id, request.report_version_id]
             if (value["report_content_sha256"] != version.report_content_sha256

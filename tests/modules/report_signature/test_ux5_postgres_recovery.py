@@ -500,6 +500,8 @@ def test_batch_and_original_query_survive_a_restart(pg):
     assert SigningDesk(third.service).query_original(third.signer, second["id"], second_id, idempotency_key="query-0002").data["result"] == "failed"
     final = SigningDesk(_Desk(pg.dsn, offset=180).service)
     assert [row["state"] for row in final.batch(third.signer, sent.data["id"])["items"]] == ["verified", "failed"]
+    replay = final.request_batch(third.signer, body, idempotency_key="batch-0001")
+    assert replay.idempotency_replayed and replay.data == sent.data
     counts = _counts(pg)
     assert (counts["report.signature_request"], counts["report.signature"]) == (2, 1)
 
@@ -1873,4 +1875,39 @@ def test_manual_callback_survives_restart_before_and_after_lookup(pg, case):
     last = _Desk(pg.dsn, offset=180)
     assert last.callback(session, version, "corrected-callback", event_id=str(uuid4())).data["status"] == "quarantined"
     assert SigningDesk(last.service).signature_status(last.signer, version["id"])["state"] == "mismatch"
+    assert _counts(pg)["report.signature"] == 0
+
+
+@pytest.mark.parametrize("case", ["early_digest", "early_verified", "asset_offline"])
+def test_pending_success_survives_restart(pg, monkeypatch, case):
+    first = _Desk(pg.dsn)
+    version = first.frozen()
+    make = first.provider.create_session
+
+    def create(**fields):
+        handle = make(**fields)
+        wire = {"id": fields["signature_request_id"], "provider_session_ref": handle.provider_transaction_id}
+        changes = {"bundle_manifest_sha256": "f" * 64} if case == "early_digest" else {}
+        assert first.callback(wire, version, **changes).data["status"] == "quarantined"
+        return handle
+
+    def offline(*args):
+        raise DependencyUnavailableError("synthetic outage")
+
+    if case == "asset_offline":
+        session = first.sign(version).data
+        monkeypatch.setattr(first.service.assets, "sha256_of", offline)
+        assert first.callback(session, version).data["status"] == "quarantined"
+    else:
+        monkeypatch.setattr(first.provider, "create_session", create)
+        session = first.sign(version).data
+
+    second = _Desk(pg.dsn, offset=60, provider=_Provider(status="verified" if case == "early_digest" else "failed"))
+    answer = SigningDesk(second.service).query_original(
+        second.signer, version["id"], session["id"], idempotency_key="after-outage")
+    assert answer.data["result"] == "unknown"
+    third = _Desk(pg.dsn, offset=120)
+    assert third.callback(session, version, "late-redelivery").data["status"] == "quarantined"
+    status = SigningDesk(third.service).signature_status(third.signer, version["id"])
+    assert status["state"] == "mismatch" and not status["can_retry"]
     assert _counts(pg)["report.signature"] == 0

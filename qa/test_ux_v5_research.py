@@ -2815,3 +2815,180 @@ def test_signature_key_reservation(desk, monkeypatch, phase):
     assert desk.sign(second, key=key).status_code == 409
     assert desk.sign(second, key="signature-independent-key").status_code == 202
     assert desk.count() == (2, 1, 1) and len(desk.provider._sessions) == 2
+
+
+def review_batch(desk, *versions):
+    return {"items": [item(row) for row in versions], "exclusions": [], "credential_id": desk.credential,
+            "signing_intent_confirmed": True}
+
+
+def reload_signatures(desk):
+    repo = desk.world.modules["M07"].repository
+    repo.replace_for_test(repo.snapshot())
+
+
+def assert_fenced_attempt(desk, version):
+    current = desk.get(f"/report-versions/{version['id']}")
+    assert desk.sign(current).status_code == 409
+    assert desk.post("/signing-batches", review_batch(desk, current)).status_code == 409
+    assert desk.count() == (1, 0, 0)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("case", ["digest", "negative", "matching"])
+def test_review_early_success(desk, monkeypatch, lost, case):
+    _, version = desk.ready(decision_handoff(desk.client))
+    provider = desk.provider
+    make = provider.create_session
+    other = TestClient(desk.client.app, raise_server_exceptions=False)
+    early = {}
+
+    def create(**kw):
+        handle = make(**kw)
+        ref = handle.provider_transaction_id
+        provider.settle(ref, "verified")
+        early.update(id=kw["signature_request_id"], provider_session_ref=ref)
+        with monkeypatch.context() as patch:
+            patch.setattr(desk, "client", other)
+            try:
+                assert desk.answer(version, early, **({"bundle_manifest_sha256": "f"*64} if case == "digest" else {})) == "quarantined"
+            except AssertionError as exc:
+                assert "signature_session_unconfirmed" in str(exc)
+        if lost:
+            from modules.report_signature.domain import DependencyUnavailableError
+            raise DependencyUnavailableError("lost")
+        return handle
+
+    monkeypatch.setattr(provider, "create_session", create)
+    assert desk.sign(version).status_code == (503 if lost else 202)
+    reload_signatures(desk)
+    if case == "negative":
+        provider.settle(early["provider_session_ref"], "failed")
+    if lost or case != "digest":
+        assert desk.ask(version).json()["result"] == ("established" if case == "matching" else "unknown")
+    if case == "matching":
+        assert desk.answer(version, early) == "accepted"
+        assert desk.count() == (1, 1, 1)
+    else:
+        assert desk.answer(version, early) == "quarantined"
+        assert_fenced_attempt(desk, version)
+
+
+@pytest.mark.parametrize("negative", [True, False])
+def test_review_evidence_outage(desk, monkeypatch, negative):
+    from modules.report_signature.domain import DependencyUnavailableError
+    _, version = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(version).json()
+    ref = request["provider_session_ref"]
+    desk.provider.settle(ref, "verified")
+    assets = desk.world.service("M07", "service").assets
+    digest = assets.sha256_of
+    post, sent = desk.client.post, []
+
+    def unavailable(tenant, uid):
+        if desk.world.assets[uid].label.startswith("signed "):
+            raise DependencyUnavailableError("offline")
+        return digest(tenant, uid)
+
+    def capture(url, **kwargs):
+        sent.append((url, kwargs["json"], kwargs["headers"]["Idempotency-Key"]))
+        return post(url, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(assets, "sha256_of", unavailable)
+        patch.setattr(desk.client, "post", capture)
+        assert desk.answer(version, request) == "quarantined"
+    reload_signatures(desk)
+    if negative:
+        desk.provider.settle(ref, "failed")
+        assert desk.ask(version).json()["result"] == "unknown"
+        assert_fenced_attempt(desk, version)
+    else:
+        assert desk.ask(version).json()["result"] == "established"
+        (url, body, key), = sent
+        for _ in range(2):
+            response = post(url, json=body, headers={
+                **auth("signature-adapter"), **desk.seed.webhook_headers("m07-signature-provider", signature="valid"),
+                "Idempotency-Key": key})
+            assert response.status_code == 202
+            desk.world.tick()
+            assert desk.count() == (1, 1, 1)
+
+
+@pytest.mark.parametrize("first,second", [("verified", "failed"), ("failed", "verified"), ("verified", "verified")])
+def test_review_recovery_lookup(desk, first, second):
+    from qa.test_ux_v4_recovery import get, act
+    _, version = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(version).json()
+    ref, actor = request["provider_session_ref"], "analyst-signer"
+    desk.provider.settle(ref, first)
+    result = act(desk.client, "signature", get(desk.client, "signature", request["id"], actor), actor)
+    assert result.json()["last_lookup"]["state"] == ("succeeded" if first == "verified" else "failed")
+    reload_signatures(desk)
+    desk.provider.settle(ref, second)
+    if second == "failed":
+        assert desk.ask(version).json()["result"] == "unknown"
+    elif first == "failed":
+        assert desk.answer(version, request) == "quarantined"
+    else:
+        assert desk.answer(version, request) == "accepted"
+        assert desk.count() == (1, 1, 1)
+        return
+    assert_fenced_attempt(desk, version)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_review_transport_timeout(desk, monkeypatch, batch):
+    a, b = same_text_pair(desk)
+    desk.client = TestClient(desk.client.app, raise_server_exceptions=False)
+    make, calls = desk.provider.create_session, []
+
+    def create(**kw):
+        calls.append(kw["signature_request_id"])
+        if len(calls) == 1:
+            raise TimeoutError()
+        return make(**kw)
+
+    def send():
+        if batch:
+            return desk.post("/signing-batches", review_batch(desk, a, b), key="transport-review")
+        return desk.sign(a, key="transport-review")
+
+    monkeypatch.setattr(desk.provider, "create_session", create)
+    original = send()
+    reload_signatures(desk)
+    replay = send()
+    assert original.status_code == replay.status_code == (202 if batch else 503)
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    if batch:
+        assert original.json() == replay.json()
+        assert [row["state"] for row in replay.json()["items"]] == ["unknown", "waiting"]
+    else:
+        assert original.json()["code"] == replay.json()["code"]
+    assert len(calls) == desk.count()[0] == (2 if batch else 1)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_review_batch_receipt(desk, monkeypatch, offline):
+    from modules.report_signature.domain import DependencyUnavailableError
+    a, b = same_text_pair(desk)
+
+    def send(*versions):
+        return desk.post("/signing-batches", review_batch(desk, *versions), key="frozen-review")
+
+    original = send(a, b).json()
+    row = next(r for r in desk.world.modules["M07"].repository.snapshot().signature_requests.values() if r.report_version_id == a["id"])
+    assert desk.answer(a, dict(id=row.id, provider_session_ref=row.provider_transaction_id)) == "accepted"
+    reload_signatures(desk)
+
+    def unavailable(*args):
+        raise DependencyUnavailableError("offline")
+
+    if offline:
+        monkeypatch.setattr(desk.world.service("M07", "qualifications"), "verify", unavailable)
+    replay = send(a, b)
+    assert replay.status_code == 202 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == original
+    assert send(a).status_code == 409
+    assert desk.get(f"/signing-batches/{original['id']}")["items"][0]["state"] == "verified"
+    assert desk.count() == (2, 1, 1)
