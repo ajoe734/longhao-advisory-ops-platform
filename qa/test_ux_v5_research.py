@@ -2439,7 +2439,7 @@ def _original_draft(desk):
     return path, adopted.json()["versions"][0], candidate
 
 
-@pytest.mark.parametrize("fault", ["conflict", "formal", "new_draft", "source", "late_conflict", "control"])
+@pytest.mark.parametrize("fault", ["conflict", "formal", "new_draft", "source", "late_conflict", "frozen_conflict", "control"])
 def test_direct_review_authority(desk, fault):
     from tests.modules.research.test_ux5_review_subflow_behavior import propose_people_conflict, supersede_candidate_via_webhook
 
@@ -2451,7 +2451,7 @@ def test_direct_review_authority(desk, fault):
         path = f"{API}/review-cases/{decision['review_case_id']}"
         code = decision["event"]["instrument"]["instrument_code"]
         target = upload(client, path, workspace(client, path), "合成研究風險分析", instrument=code).json()["versions"][0]
-        if fault in {"formal", "late_conflict", "control"}:
+        if fault in {"formal", "late_conflict", "frozen_conflict", "control"}:
             target = desk.scope(path, target, desk.approve(path, target), "合成訊號").json()["versions"][0]
     checked = review(client, path, target, "approve")
     target = checked.json()["versions"][0]
@@ -2467,8 +2467,10 @@ def test_direct_review_authority(desk, fault):
         return desk.post(f"/report-versions/{target['id']}/reviews", body, actor="compliance-reviewer",
                          etag=f'"{target["version"]}"', key="direct-review-authority")
 
-    if fault in {"late_conflict", "control"}:
+    if fault in {"late_conflict", "frozen_conflict", "control"}:
         assert direct().status_code == 201
+        if fault == "frozen_conflict":
+            frozen = desk.freeze(path)
         if fault == "control":
             frozen = desk.freeze(path)
             assert desk.answer(frozen, desk.sign(frozen).json()) == "accepted"
@@ -2480,10 +2482,21 @@ def test_direct_review_authority(desk, fault):
         assert upload(client, path, checked, "修訂估值與時點", base=target["id"]).status_code == 201
     else:
         propose_people_conflict(client, world, persona="compliance-reviewer", instrument="TWSE:" + code)
+    if fault == "frozen_conflict":
+        assert desk.get(f"/report-versions/{frozen['id']}/signing-package")["missing_reviews"] == ["compliance"]
+        assert desk.sign(frozen).status_code == 409
+        assert desk.count() == (0, 0, 0)
+        return
     if fault == "late_conflict":
         assert direct().status_code == 201  # original receipt
         current = workspace(client, path).json()
         assert not current["signing"]["can_freeze"] and current["review_requirement"]["missing"] == ["compliance"]
+        version = current["versions"][0]
+        refused = desk.post(f"/report-versions/{version['id']}/freeze", {
+            "report_content_sha256": version["report_content_sha256"], "bundle_manifest_sha256": version["bundle_manifest_sha256"],
+            "required_review_ids": [row["id"] for row in version["reviews"]], "canonicalization": "RFC8785",
+        }, actor="analyst", etag=f'"{version["version"]}"')
+        assert refused.status_code == 409 and refused.json()["code"] == "research_reviewer_unavailable"
         return
     assert review(client, path, target, "approve", actor="compliance-reviewer", kind="compliance").status_code in (409, 412)
     assert direct().status_code in (409, 412)

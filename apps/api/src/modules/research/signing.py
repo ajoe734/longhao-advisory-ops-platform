@@ -106,6 +106,9 @@ class SigningView:
                       if (asset := self.world.assets.get(key)) and asset.label == PUBLICATION_SCOPE), {})
         needed = ["professional", *(["compliance"] if version.requires_compliance_review else [])]
         last = {row.review_type: row.decision for row in reviews}
+        if case:
+            for kind in self.workbench._requirement(case, version, reviews)["missing"]:
+                last.pop(kind, None)
         return {
             "report_version_id": version.id, "version": version.version, "version_number": version.version_number,
             "report_id": report.id, "review_case_id": report.review_case_id, "title": report.title,

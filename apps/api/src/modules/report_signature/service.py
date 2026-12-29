@@ -409,7 +409,8 @@ class ReportSignatureService:
             raise ValidationError("decision is not supported", field_name="decision")
         required_role = "analyst_reviewer" if body["review_type"] == "professional" else "compliance_reviewer"
         self._authorize_staff(context, {required_role})
-        self._preflight(context, "record_report_review", {"report_version_id": report_version_id, **body},
+        self._preflight(context, "record_report_review",
+                        {"report_version_id": report_version_id, "review_type": body["review_type"]},
                         correlation_id, review_key=idempotency_key)
         report_content_sha256 = str(body["report_content_sha256"])
         bundle_manifest_sha256 = str(body["bundle_manifest_sha256"])
