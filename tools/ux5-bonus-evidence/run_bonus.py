@@ -122,9 +122,7 @@ def suite(folder, meta, target):
 
     with clock():
         if target==HTTP: TestClient.send = record
-        return pytest.main(["-q","--runxfail","-rA","--tb=short",target],
-                           plugins=[plugin] if target==HTTP else []) if target==HTTP else pytest.main(
-                               ["-q","--runxfail","-rA","--tb=short",target])
+        return pytest.main(["-q","--runxfail","-rA","--tb=short",target],plugins=[plugin] if target==HTTP else [])
 
 
 if __name__=="__main__" and sys.argv[1:2]==["suite"]:
@@ -314,3 +312,83 @@ def postgres(work,variant,save):
                 loser = future.result()
                 rows = writer.execute("SELECT run_id FROM commission.recognition_claim").fetchall()
                 save("concurrent",dict(blocked=blocked,loser=loser,winner=rows==[(first,)],count=len(rows)))
+
+
+TARGETS = {"http":HTTP,"commissions":MODULE,"refund-chain":"tests/diagnostics/test_ux5_bonus_refund_chain.py"}
+WORKFLOW = ".github/workflows/ux5-bonus-evidence.yml"
+
+
+def inventory(work):
+    return {"http":cases(work),"commissions":["commissions"],"refund-chain":["refund-chain"],
+            "postgres":PG,**{browser:STATES for browser in BROWSERS}}
+
+
+def context(sha_value,run,attempt):
+    require(git("rev-parse","HEAD")==sha_value,"tool SHA")
+    require(run.isdecimal() and attempt.isdecimal() and int(run)>0 and int(attempt)>0,"run identity")
+    for path in [HERE/"run_bonus.py",HERE/"bonus.mjs",PATCH]:
+        require(git("hash-object",str(path))==git("rev-parse",sha_value+":"+str(path.relative_to(ROOT))),"dirty tool")
+    return dict(product=BASE,patch=DIGEST,tool=sha_value,run=run,attempt=attempt,clock=CLOCK)
+
+
+def binding(ctx,variant,group):
+    return dict(**ctx,variant=variant,tree=TREES[variant],applied=variant=="patched",
+                group=group,browser=group if group in BROWSERS else None)
+
+
+def execute(work,folder,meta,names,hosted):
+    folder.mkdir(parents=True)
+    group = meta["group"]
+    env = dict(os.environ,PYTHONPATH=os.pathsep.join([str(work),str(work/"apps/api/src"),os.getenv("PYTHONPATH","")]),
+               TZ="UTC",PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    code = None
+    reason = None
+    log = folder/"raw.log"
+    with log.open("w") as output:
+        def launch(args):
+            print(args,file=output,flush=True)
+            return subprocess.run(args,cwd=work,env=env,stdout=output,stderr=subprocess.STDOUT).returncode
+        try:
+            args = [str(folder),json.dumps(meta)]
+            if group in TARGETS:
+                code = launch([*PY,"suite",*args,TARGETS[group]])
+                if group!="http":
+                    write(folder/(group+".json"),dict(**meta,case=group,exit=code))
+            elif not hosted:
+                reason="Requires disposable hosted runner"
+                print(reason,file=output)
+            elif group=="postgres":
+                code=launch([*PY,"postgres",*args])
+            else:
+                admin = work/"apps/admin"
+                if not (admin/"node_modules").exists():
+                    (admin/"node_modules").symlink_to(ROOT/"apps/admin/node_modules",target_is_directory=True)
+                code=launch(["npm","run","build","--prefix","apps/admin"])
+                if code==0:
+                    code=launch(["node",str(HERE/"bonus.mjs"),*args,*PY,*names])
+        except Exception:
+            traceback.print_exc(file=output)
+            code=-1
+    write(folder/"exit.json",dict(**meta,exit=code,reason=reason))
+    for name in names:
+        file=folder/(name+".json")
+        if not file.exists():
+            write(file,dict(**meta,case=name,absent=reason or "no result, see raw.log"))
+
+
+def collect(out,ctx,hosted):
+    out.mkdir(parents=True,exist_ok=False)
+    for variant in TREES:
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp)/variant
+            export(work,variant)
+            for group,names in inventory(work).items():
+                print(variant,group,flush=True)
+                execute(work,out/variant/group,binding(ctx,variant,group),names,hosted)
+
+
+if __name__=="__main__" and sys.argv[1:2]==["postgres"]:
+    folder,meta=Path(sys.argv[2]),json.loads(sys.argv[3])
+    def save(name,data):
+        write(folder/(name+".json"),dict(**meta,case=name,observed=data))
+    postgres(Path.cwd(),meta["variant"],save)
