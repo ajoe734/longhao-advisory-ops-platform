@@ -1,4 +1,3 @@
-import { refusal } from "./useCommand";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useDraft } from "../../shell/drafts";
 import { addDays, idempotencyKey, taipeiTime } from "../../shell/runtime";
@@ -10,6 +9,7 @@ import { ServiceWorkspaceApi, type PagePosition, type ServiceWorkspaceCase } fro
 import { CaseContext, citable, queueLabel, restrictedHandoff, type CaseAction } from "./CaseContext";
 import { SERVICE_ORIGINS } from "./CaseIntake";
 import { ServiceCostEvidence } from "./ServiceCostEvidence";
+import { refusal } from "./useCommand";
 
 type Command =
   | { action: "add_case_interaction" | "escalate_service_case" | "assign_service_case" | "record_service_fulfillment" | "draft_service_response" }
