@@ -85,8 +85,9 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 ## 兩階段簽署請求與未知結果保護（DEV-13）
 
 - `request_analyst_signature` 先在預檢通過後以第一階段交易（`reserve`）寫入原 `SignatureRequest`（`provider="pending"`、`provider_transaction_id=NULL`、`redirect_url=NULL`）、將版本推進為 `signature_pending` 並寫入唯一一筆 `m07.request_analyst_signature` 稽核與 `report.signature_request_origin`，之後才呼叫 `signature_provider.create_session()`。
-- 第二階段交易（`finalize`）一次性回填供應商參考並寫入冪等收據（`202`）。
-- 若 `create_session()` 逾時或失敗，會 best-effort 標記 `manual_review_flagged_at` 並保留原請求。程序重啟後再以同鍵或新鍵送簽只會被拒絕（412 `stale_version`／409 `report_version_not_ready_to_sign`），不會再次呼叫供應商。
+- 同筆預約交易以內部操作 `reserve_analyst_signature` 寫入不可覆寫的收據，按租戶、本人和原鍵保存含報告版本的命令摘要與原請求 ID。建立中、未知及完成後，同鍵異文均回 409 `idempotency_conflict`。
+- 第二階段交易（`finalize`）核對預約歸屬、摘要和請求後一次性回填供應商參考並新增公開命令收據（202）。舊版已完成的命令仍可只憑原公開收據重播。
+- 若 `create_session()` 逾時或失敗，盡力寫入 `manual_review_flagged_at`、建立結束觀察及 503 收據。重啟後同鍵同文重播已保存結果，僅有預約時回 409 `signature_session_unconfirmed`。待查期間新鍵亦不能重送原版本。舊版未留鍵的未知請求無法反推原鍵，須依原請求對帳。
 - 若 `create_session()` 成功但 `finalize` 尚未提交即失敗，原預約列仍留在 PostgreSQL；重啟後查回原請求並阻止再次送簽，`SignatureExpiryReconciler` 看到 `provider_transaction_id` 為空會直接轉人工對帳且不呼叫 `provider.lookup()`，稽核原因為 `provider_session_unconfirmed`。
 - 預約列的 `expires_at` 是等候供應商回應的期限（五分鐘），回填時換成供應商的到期時間。期限內 worker 不處理該列，避免把進行中的呼叫誤判為結果未知。
 - 供應商參考尚未寫入時收到 callback，回 503 `signature_session_unconfirmed`（可重試），不寫收據、不變更請求，也不重開簽署。回填後以原鍵重送即可正常結案。已轉人工對帳的請求仍回 202 `quarantined`。

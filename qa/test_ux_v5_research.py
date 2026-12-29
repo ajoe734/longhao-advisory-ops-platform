@@ -711,7 +711,7 @@ def test_uc07_d_a_batch_never_takes_the_result_of_a_request_it_did_not_send(desk
 
 
 def test_uc07_d_a_timed_out_item_stays_with_its_batch_and_a_later_request_does_not(desk, monkeypatch):
-    """The provider never answered for the second item, so no receipt exists. It is still this batch's own request."""
+    """The second item has a timeout receipt but no provider handle. It is still this batch's own request."""
     first, second = same_text_pair(desk)
     create, calls = desk.provider.create_session, []
 

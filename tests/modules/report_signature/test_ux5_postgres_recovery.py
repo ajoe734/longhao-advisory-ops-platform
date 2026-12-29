@@ -534,7 +534,7 @@ def test_batch_items_keep_their_own_request_after_a_restart(pg):
     assert [stored[row["id"]] for row in (first, third)] == calls and stored[second["id"]] not in calls
     keys = {row[0] for row in pg.db.execute(
         "SELECT idempotency_key FROM core.idempotency_record WHERE operation='request_analyst_signature'")}
-    assert keys == {"own-standalone-001", f"{sent.data['id']}.1"}  # The unanswered item has no receipt.
+    assert keys == {"own-standalone-001", f"{sent.data['id']}.1", f"{sent.data['id']}.3"}  # Third records the timeout.
 
 
 def test_contradictory_query_and_quarantined_mismatch_survive_restart(pg):
@@ -910,12 +910,12 @@ def test_concurrent_same_key_signature_requests_store_one_request(pg):
     results = _race(2, attempt)
     wins = [item for item in results if not isinstance(item, str)]
     losses = [item for item in results if isinstance(item, str)]
-    assert len(wins) >= 1 and losses in ([], ["stale_version"])
+    assert len(wins) >= 1 and losses in ([], ["stale_version"], ["signature_session_unconfirmed"])
     assert sum(len(desk.provider.opened) for desk in desks) == 1
     replay = _Desk(pg.dsn, offset=120).sign(version)
     assert replay.idempotency_replayed is True and replay.data == wins[0].data
     counts = _counts(pg)
-    assert (counts["report.signature_request"], counts["core.idempotency_record"]) == (1, 6)
+    assert (counts["report.signature_request"], counts["core.idempotency_record"]) == (1, 7)  # reservation + final receipt
     assert _repository(pg.dsn).snapshot().versions[TENANT, version["id"]].version == 5
 
 
@@ -1512,6 +1512,30 @@ def _timeout_process_two(dsn, version):
     )
 
 
+def test_signature_key_reservation_survives_restart(pg):
+    desk = _Desk(pg.dsn)
+    first, second = desk.frozen("reserve-first"), desk.frozen("reserve-second")
+
+    def reject_other_report():
+        restarted = _Desk(pg.dsn, offset=60)
+        with pytest.raises(ConflictError) as refused:
+            restarted.sign(second)
+        assert refused.value.code == "idempotency_conflict"
+        assert restarted.provider.opened == []
+
+    def timeout(**fields):
+        reject_other_report()
+        raise DependencyUnavailableError("synthetic timeout", code="signature_provider_timeout")
+
+    desk.provider.create_session = timeout
+    with pytest.raises(DependencyUnavailableError) as lost:
+        desk.sign(first)
+    assert lost.value.code == "signature_provider_timeout"
+    reject_other_report()
+    assert _counts(pg)["report.signature_request"] == 1
+    assert _Desk(pg.dsn, offset=120).sign(second, key="independent-sign").status == 202
+
+
 def test_provider_timeout_persists_original_request_and_restart_never_calls_provider_again(pg):
     version = _Desk(pg.dsn).frozen("timeout")
     correlation_id = str(uuid4())
@@ -1529,7 +1553,7 @@ def test_provider_timeout_persists_original_request_and_restart_never_calls_prov
     (session,) = recovery
     assert (session.id, session.correlation_id, session.status) == (req.id, correlation_id, "pending")
     assert session.manual_review_flagged_at is not None
-    assert retry_errors == [("stale_version", 5), ("report_version_not_ready_to_sign", None)]
+    assert retry_errors == [("signature_provider_timeout", None), ("report_version_not_ready_to_sign", None)]
     assert calls2 == 0 and lookups2 == 0
     assert (reconcile.expired, reconcile.manual_review) == (0, 0)
     assert cb_status == "quarantined"
@@ -1589,7 +1613,7 @@ def test_finalize_failure_after_provider_call_prevents_second_provider_call_on_r
     assert req.status == "pending" and req.provider_transaction_id is None
     (session,) = recovery
     assert (session.id, session.correlation_id, session.status) == (req.id, correlation_id, "pending")
-    assert retry_errors == ["stale_version", "report_version_not_ready_to_sign"]
+    assert retry_errors == ["signature_session_unconfirmed", "report_version_not_ready_to_sign"]
     assert calls2 == 0 and lookups2 == 0
     assert (reconcile.expired, reconcile.manual_review) == (0, 1)
     assert _repository(pg.dsn).snapshot().signature_requests[(TENANT, req.id)].manual_review_flagged_at is not None
