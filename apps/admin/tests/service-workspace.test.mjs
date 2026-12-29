@@ -632,14 +632,30 @@ for (const [code, reason] of Object.entries({
   publication_not_usable: "研究已撤回、更正", future_code: "作業遭拒",
 })) test("S14.2 refusal " + code, async t => {
   let withdrawn = false;
-  const item = () => serviceCase({ linked_publication_id: PUBLICATION }, { research: {
+  const dispatch = code === "publication_not_usable";
+  const item = () => serviceCase({ linked_publication_id: PUBLICATION,
+    allowed_actions: [dispatch ? "send_service_response" : "save_case_progress"] }, { research: {
     publication_id: PUBLICATION, state: withdrawn ? "withdrawn" : "published", title: "合成研究", report_version_id: id(14) } });
-  const ui = caseScreen(item, { post: () => { withdrawn = true; return problem(409, code); } });
+  const approval = { id: id(35), draft_id: id(36), decision: "approve", draft_content_sha256: "a".repeat(64),
+    approval_mode: "human_reviewed", template_version: "manual", valid_until: "2099-12-31T00:00:00Z" };
+  const status = ["maker_checker_violation", "new_investment_judgment_blocked", "case_assignee_not_eligible"].includes(code)
+    ? 403 : ["channel_binding_not_verified", "evidence_not_found"].includes(code) ? 422 : 409;
+  const ui = caseScreen(item, {
+    get: dispatch ? { [`/service-cases/${CASE}/responses`]: page([{ id: approval.id, record_type: "approval", approval }]) } : {},
+    post: () => { withdrawn = true; return problem(status, code); },
+  });
   const host = await mount(t, ui.element);
-  const form = host.querySelector('[data-draft="save_case_progress"]');
-  await put(form, "note", "核對原始資料");
-  await put(form, "next", "等待回覆");
-  await click(form, "儲存處理");
+  if (dispatch) {
+    await put(host, "binding", id(37));
+    await click(host, "排程已核准回覆");
+    assert.equal(ui.posts[0].path, `/service-cases/${CASE}/responses`);
+    assert.deepEqual(ui.posts[0].body.publication_reference_ids, [PUBLICATION]);
+  } else {
+    const form = host.querySelector('[data-draft="save_case_progress"]');
+    await put(form, "note", "核對原始資料");
+    await put(form, "next", "等待回覆");
+    await click(form, "儲存處理");
+  }
   assert.ok(host.textContent.includes(reason), reason);
   assert.doesNotMatch(host.textContent, /請重試|synthetic detail/);
   if (code === "publication_not_usable") {
