@@ -348,7 +348,9 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
             events.append(event)
 
     if config.get("events", {}).get("watch_handoffs", True):
-        previous_pending = set(previous.get("pending_handoff_keys", []))
+        # Anything else than a list of keys says nothing about what was reported before; what was, is in seen_event_keys.
+        reported = previous.get("pending_handoff_keys")
+        previous_pending = {key for key in reported if isinstance(key, str)} if isinstance(reported, list) else set()
         for handoff in current.get("pending_handoffs", []):
             key = handoff_key(handoff)
             if key in previous_pending:

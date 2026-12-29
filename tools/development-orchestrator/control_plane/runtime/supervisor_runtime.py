@@ -46,7 +46,6 @@ from control_plane.domain.dispatch_policy import (
     failed_evidence_dispatch_generation,
     is_failed_evidence_request,
     material_task_fingerprint,
-    lease_fault,
     misnamed_card,
     pending_acceptance_review,
     review_request_snapshot,
@@ -136,6 +135,7 @@ from control_plane.infra.queue_repo import (
 )
 from control_plane.infra.runtime_repo import (
     RunAlreadyKnown,
+    complete_records,
     RuntimeState,
     RuntimeStateLost,
     clear_dispatch_pause,
@@ -154,6 +154,8 @@ from control_plane.infra.runtime_repo import (
     read_state_document,
     record_pruned_worker_evidence,
     refuse_incomplete_state,
+    record_fault,
+    recorded_run,
     release_worker_lease,
     retain_evicted_workers,
     runtime_state_lock,
@@ -2652,7 +2654,10 @@ def _load_disk_leases(
     status_file = config_path(config, "status_file") if config["paths"].get("status_file") else None
     refuse_incomplete_state(config_path(config, "state_file"), disk, status_file)
     queue = disk.get("queue") if isinstance(disk.get("queue"), dict) else {}
-    return _dict_records(disk.get("workers")), _dict_records(queue.get("events")), _pruned_worker_evidence(disk)
+    workers, evidence = _dict_records(disk.get("workers")), _pruned_worker_evidence(disk)
+    complete_records(workers)
+    complete_records(evidence)
+    return workers, _dict_records(queue.get("events")), evidence
 
 
 def _dict_records(value: Any) -> dict[str, dict[str, Any]]:
@@ -2724,7 +2729,10 @@ def _same_task_delivery_conflict(
     except (OSError, ValueError):
         return "resource_admission:runtime_state_unreadable"
     workers = state.get("workers") if isinstance(state.get("workers"), Mapping) else {}
-    if any(lease_fault(record) for records in (workers, _pruned_worker_evidence(state)) for record in records.values()):
+    if any(
+        record_fault(run_id, record, tracked=records is workers)
+        for records in (workers, _pruned_worker_evidence(state)) for run_id, record in records.items()
+    ):
         return "resource_admission:runtime_state_unreadable"
     given_up = _orphaned_leases(config, state, raw_disk_workers)
     disk_workers = {
@@ -3664,6 +3672,7 @@ def start_worker_for_request(
                 "last_error_kind": None,
                 "last_error_summary": None,
                 "last_evidence_ref": None,
+                "reservation_id": provisional_run_id,
                 "track": routing.track if routing else None,
                 "base_branch": routing.base_branch if routing else None,
                 "publish_branch": routing.publish_branch if routing else None,
@@ -3671,10 +3680,6 @@ def start_worker_for_request(
                 "routing_matched_rule": routing.matched_rule_index if routing else None,
             }
             worker_record["identity"] = codex_quota.worker_identity(config, worker_record)
-            if provisional_run_id is not None and provisional_run_id != worker_run_id:
-                state.setdefault("workers", {}).pop(provisional_run_id, None)
-            state.setdefault("workers", {})[worker_run_id] = worker_record
-            clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
             if can_persist_lease:
                 try:
                     open_worker_lease(
@@ -3688,8 +3693,13 @@ def start_worker_for_request(
                     )
                 except BaseException:
                     if provisional_run_id is not None:
+                        # The reservation stays in this copy as well: the name may be that of another run it has.
                         _keep_launch_record(config, provisional_run_id, worker_record)
                     raise
+            if provisional_run_id is not None and provisional_run_id != worker_run_id:
+                state.setdefault("workers", {}).pop(provisional_run_id, None)
+            state.setdefault("workers", {})[worker_run_id] = worker_record
+            clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
     if delivery_failed_message is not None:
         write_activity_log(
             config,
@@ -6952,18 +6962,23 @@ def _launched_in_canonical_checkout(config: dict[str, Any], metadata: Mapping[st
     return not launched_in or Path(launched_in).expanduser() == config_path(config, "status_file").parent.resolve()
 
 
-def _launch_place_is_unknown(config: dict[str, Any], launched: Mapping[str, Any]) -> bool:
+def _launch_place_is_unknown(config: dict[str, Any], launched: Mapping[str, Any], snapshot: Mapping[str, Any]) -> bool:
     """Whether the launch was somewhere else than in the main checkout, or may have been, and does not say where.
 
     Everything that takes a workspace falls back to the main checkout if none is
-    named. That is right where there are no worktrees, and nothing is left of one.
+    named. That is right where there are no worktrees, and nothing is left of
+    one, and for a planning card. A mode alone does not make it one: a request can
+    name any, and an older release went by the mode and not by the card.
     """
     if launched.get("workspace_root"):
         return False
     if launched.get("workspace_git_dir") or launched.get("task_branch"):
         return True
     has_worktrees = (config_path(config, "status_file").parent / ".git").exists() and _worker_worktrees_enabled(config)
-    return has_worktrees and str(launched.get("mode") or "").strip().lower() != "planning"
+    planned = str(launched.get("mode") or "").strip().lower() == "planning" and (
+        "task_class" not in snapshot or _is_planning_card(snapshot)
+    )
+    return has_worktrees and not planned
 
 
 def _launched_as_card_is_worked_on(
@@ -7202,7 +7217,7 @@ def _resume_refusal(
         launched.get("dispatch_task_id"),
     ):
         return "dispatch_card_not_named"
-    if _launch_place_is_unknown(config, launched):
+    if _launch_place_is_unknown(config, launched, _task_given_to(worker)):
         return "resume_workspace_unknown"
     if not delivery_workspace_root(config, launched).is_dir():
         return "resume_workspace_missing"
@@ -7345,6 +7360,7 @@ def handle_worker_approval_state(
                 worker["deferred_action"] = approval.get("approval_id")
                 if resolved:
                     worker["last_approval_id"] = resolved[-1].get("approval_id")
+                worker["last_event_at"] = utc_now()
                 return True, True
             return True, False
         # A live session moves on to its next operation. One that has exited still
@@ -7736,10 +7752,16 @@ def _resolve_unknown_delivery(
         })
         return True
 
-    recorded = (workers.get(run_id) or _pruned_worker_evidence(state).get(run_id)) if run_id else None
+    recorded = recorded_run(state, run_id) if run_id else None
+    if recorded is not None and recorded.get("reservation_id") == lease_id:
+        return track(dict(recorded), f"Delivery {lease_id} had been recorded after all.")
     if recorded is not None:
-        return track(recorded, f"Delivery {lease_id} had been recorded after all.")
-    if launched.get("pid") or launched.get("status") == "manual_pending":
+        # The launch gave its run the name of another one. Neither the record nor the receipts of that one are
+        # about this delivery; what ends it is only what is recorded under the name of the reservation.
+        if _worker_process_alive(launched):
+            return unknown(f"Its launch reported {run_id}, which is another run's, and its process is still running.")
+        run_id = None
+    elif launched.get("pid") or launched.get("status") == "manual_pending":
         return track(launched, f"Recorded delivery {lease_id} from the launch result kept beside the state file.")
     found = _find_delivered_process(config, lease_id, run_id, worker)
     if found is not None:
@@ -7822,6 +7844,7 @@ def poll_workers(
     changed = retry_due_workers(config, state, provider_report, now) or changed
     changed = _settle_reaped_deliveries(state, task_map) or changed
     workers = state.setdefault("workers", {})
+    complete_records(workers)
     worker_cpu_ticks = worker_process_tree_cpu_ticks(
         [int(worker["pid"]) for worker in workers.values() if str(worker.get("pid") or "").isdigit()]
     )

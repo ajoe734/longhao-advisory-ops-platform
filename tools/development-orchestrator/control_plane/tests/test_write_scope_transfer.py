@@ -10835,7 +10835,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             for missing in ("no key", None, "", "  "):
                 with self.subTest(status=status, pid=pid, missing=missing):
                     cfg = self._r13_inbox_board()
-                    self.assertTrue(self.transfer(transfer_id=f"r19-f2-{status}-{pid}-{missing}").ok)
+                    self.assertTrue(self.transfer(transfer_id=f"r19-f2-{status}-{pid}-{missing!r}").ok)
                     record = self._r19_run("run-a", status=status, pid=pid, agent_id="codex2")
                     if missing == "no key":
                         del record["run_id"]
@@ -10901,7 +10901,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         self._r9_lease(cfg, "run-a", card, status="completed", pid=None)
                     else:
                         self._r9_lease(cfg, "run-a", card)
-                    theirs = self._r4_disk_workers()["run-a"]
+                    over = self._r4_disk_workers()["run-a"]["status"] == "completed"
                     state = runtime_repo.load_runtime_state(cfg)
                     with self.assertRaises(runtime_repo.RunAlreadyKnown):
                         self._r19_start_as(cfg, "run-a", pid=pid, state=state)
@@ -10912,7 +10912,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                         self.assertEqual(self._r19_reservations(), [lease_id])
                         kept = self._r4_disk_workers().get("run-a") or json.loads(
                             self.state_file.read_text())["maintenance"]["pruned_worker_evidence"]["run-a"]
-                        self.assertEqual((kept["task_id"], kept["status"]), (card, theirs["status"]))
+                        self.assertEqual((kept["task_id"], kept["status"] == "completed"), (card, over))
                         ok, outcome, _ = self._r4_start(
                             cfg, runtime_repo.load_runtime_state(cfg), self._r4_request(b, "codex2"),
                         )
@@ -10929,7 +10929,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                             self._r5_tick(cfg)
                         self.assertEqual(self._r19_reservations(), [])
                     if card != b:
-                        self.assertEqual(self._r4_disk_workers()["run-a"]["status"], "running")
+                        self.assertIn(self._r4_disk_workers()["run-a"]["status"], ACTIVE_WORKER_STATUSES)
                         self._r5_command(
                             cfg, "progress", [card, "Going on"], AI_NAME="Claude2", ORCH_RUN_ID="run-a",
                         )

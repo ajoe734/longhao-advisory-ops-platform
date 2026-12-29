@@ -867,13 +867,15 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
     return None
 
 
-def lease_fault(lease: Any) -> str | None:
+def lease_fault(lease: Any, *, history: bool) -> str | None:
     """Why a lease cannot be acted on, because it does not say whose it is; None for one that can.
 
     One that names several cards says too much, not too little: it stands in the
     way of each of them, and the run may work on none.
     Work that is about no card is all right as long as its request says so: it
     looks after the board, or was made without a card and without a role on one.
+    ``history`` is for one that is over and has nothing left to settle: an older
+    release left some behind that never had a card, and none of them can write.
     """
     if not isinstance(lease, Mapping):
         return "is not a record"
@@ -881,7 +883,7 @@ def lease_fault(lease: Any) -> str | None:
         cards = cards_of_lease(lease)
     except CardNotNamed as exc:
         return f"does not say whose it is: {exc}"
-    if cards or is_terminal_worker(lease):  # An older release left ended ones behind that never had a card.
+    if cards or history:
         return None
     request = _named_section(lease, "request_snapshot")
     metadata = _named_section(request, "metadata")

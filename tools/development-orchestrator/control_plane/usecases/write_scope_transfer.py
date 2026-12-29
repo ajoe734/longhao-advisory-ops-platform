@@ -1710,8 +1710,10 @@ def guard_run_lease(
             "or leave ORCH_RUN_ID out if this is not a dispatched run"
         )
     leased_ids = _cards_of(lease, f"the card of run {run_id}")
-    if _lease_is_for_coordination(lease) or not leased_ids:
+    if _lease_is_for_coordination(lease):
         return False
+    if not leased_ids:
+        raise SystemExit(f"Run {run_id} was dispatched without a card and cannot work on one")
     if len(leased_ids) > 1:
         raise SystemExit(f"Run {run_id} was dispatched for {' and '.join(leased_ids)}, so nobody can say which one it may work on")
     task_id = str(args[0]).strip() if args else ""
@@ -1933,14 +1935,12 @@ def _guard_runtime_and_approvals(
         raise SystemExit(
             f"Cannot verify active worker leases before write_scope transfer: runtime state file is missing at {state_file}"
         )
-    lock_ctx = runtime_state_lock(state_file) if state_file.parent.exists() else nullcontext()
-    with lock_ctx:
-        try:
-            runtime_state = read_state_document(state_file)
-        except (OSError, ValueError) as exc:
-            raise SystemExit(
-                f"Cannot verify active worker leases before write_scope transfer: {exc}"
-            ) from exc
+    try:
+        runtime_state = read_state_document(state_file)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(
+            f"Cannot verify active worker leases before write_scope transfer: {exc}"
+        ) from exc
     if runtime_state is None:
         raise SystemExit(
             f"Cannot verify active worker leases before write_scope transfer: {state_file} is empty"
@@ -2064,17 +2064,17 @@ def _guard_runtime_and_approvals(
 
     _guard_task_git_workspaces_and_branches(repo_root, task_ids, tasks_by_id, active_roots)
 
-    pending_handoff_keys = runtime_state.get("pending_handoff_keys")
-    if pending_handoff_keys is not None:
-        if not isinstance(pending_handoff_keys, list):
+    # Without the key no scan has recorded any; null is no answer.
+    pending_handoff_keys = runtime_state.get("pending_handoff_keys", [])
+    if not isinstance(pending_handoff_keys, list):
+        raise SystemExit(
+            "Cannot verify pending handoffs before write_scope transfer: pending_handoff_keys must be a list"
+        )
+    for entry in pending_handoff_keys:
+        if _pending_handoff_key_matches(entry, id_set):
             raise SystemExit(
-                "Cannot verify pending handoffs before write_scope transfer: pending_handoff_keys must be a list"
+                f"Cannot transfer write_scope: pending handoff key {entry!r} references source or target task or has unknown format"
             )
-        for entry in pending_handoff_keys:
-            if _pending_handoff_key_matches(entry, id_set):
-                raise SystemExit(
-                    f"Cannot transfer write_scope: pending handoff key {entry!r} references source or target task or has unknown format"
-                )
 
     queue_section = runtime_state.get("queue")
     queue_events: dict[str, Any] = {}
@@ -2328,9 +2328,16 @@ def locked_transfer_commit_guards(
     transfer_log_entry: Mapping[str, Any] | None = None,
     split_observations: Mapping[str, Sequence[str]] | None = None,
 ) -> Iterator[None]:
-    """Acquire approval/event-queue locks and re-verify live runtime state before committing."""
+    """Acquire approval, runtime-state and event-queue locks and re-verify live runtime state before committing.
+
+    All of them are held until the commit is through: a lease, a result or a
+    handoff that is saved after the last check would otherwise go unseen. The
+    order is the board, approvals, the runtime state, the event queue. Pruning
+    approvals reads the runtime state under the first of these, and saving the
+    runtime state reads the event queue under its own.
+    """
     env = os.environ if environ is None else environ
-    _state_file, approval_file, event_queue_file = _resolve_runtime_guard_paths(status_file, env)
+    state_file, approval_file, event_queue_file = _resolve_runtime_guard_paths(status_file, env)
     all_tasks = {
         str(t.get("id") or "").strip(): t
         for t in _iter_validated_tasks(state)
@@ -2392,7 +2399,9 @@ def locked_transfer_commit_guards(
                 )
 
     repo_root = status_file.resolve().parent
-    with ApprovalRepository(approval_file).lock(), hold_jsonl_lock(event_queue_file):
+    # Without its directory there is no state to lock, and the check below says so.
+    state_lock = runtime_state_lock(state_file) if state_file.parent.exists() else nullcontext()
+    with ApprovalRepository(approval_file).lock(), state_lock, hold_jsonl_lock(event_queue_file):
         _guard_board_handoffs_and_deliverables(state, source, target, repo_root=repo_root)
         _guard_runtime_and_approvals(
             status_file,
