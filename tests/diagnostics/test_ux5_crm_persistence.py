@@ -4,7 +4,6 @@ from __future__ import annotations
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from copy import deepcopy
 from dataclasses import fields, replace
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -505,3 +504,243 @@ def test_reject_unknown_field_during_write_and_inconsistent_indices(pg):
     with pytest.raises(d.DependencyUnavailableError):
         repo.atomic(lambda state: state.work_item_by_dedupe.clear())
     assert repo.snapshot() == before
+
+
+def race(action):
+    gate = Barrier(2, timeout=10)
+
+    def worker(i):
+        gate.wait()
+        return action(i)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        return list(pool.map(worker, (0, 1)))
+
+
+def test_two_hosts_same_key_then_competing_versions(pg):
+    with host(pg) as one, host(pg, injected=True) as two:
+        clients = [one, two]
+        results = race(lambda i: call(clients[i], "sales-supervisor", "POST", "/crm/sources/S07/generations",
+                                      {"number": 1}, '"1"', key="m10-concurrent-source"))
+        assert results[0].body == results[1].body
+        state = pg.repo.for_tenant(TENANT).snapshot()
+        assert len(state.source_generations) == len(state.idempotency) == len(state.audit_events) == 1
+        assert len(state.source_decisions) == 3 and len(state.opportunities) == 2
+        assert len(state.outbox) == 3
+        row = next(r for r in results[0].body["decisions"] if r["reason"] == "assigned")
+        seller, path = actor_for(one, row), case_path(row)
+        results = race(lambda i: call(clients[i], seller, "POST", path, {
+            "action": "record_outcome", "outcome": "unreachable", "next_step": f"retry-{i}"},
+            '"1"', key=f"competing-key-{i}", expect=(200, 412)))
+        assert sorted(r.status for r in results) == [200, 412]
+    state = PostgresRepository(pg.dsn()).for_tenant(TENANT).snapshot()
+    assert state.opportunities[TENANT, row["opportunity_id"]].version == 2
+    assert len(state.source_assignments[TENANT, row["opportunity_id"]].contacts) == 1
+    assert len(state.idempotency) == 2 and len(state.outbox) == 4
+
+
+def upstream(pg, event):
+    """Only the upstream producer is synthetic. Store its original envelope for the M10 consumer."""
+    values = dict(event, payload=Jsonb(event["payload"]))
+    pg.admin(sql.SQL("INSERT INTO core.outbox ({}) VALUES ({})").format(
+        sql.SQL(",").join(map(sql.Identifier, values)), sql.SQL(",").join([sql.Placeholder()] * len(values))),
+        tuple(values.values()))
+    return event
+
+
+def test_registered_sweep_resumes_inbox_and_deduplicates_work(pg):
+    app, customer, package = uid(), synthetic_id("customers/S07-0"), uid()
+    common = dict(tenant_id=TENANT, aggregate_type="application", aggregate_id=app)
+    created = upstream(pg, make_envelope(**common, producer="M01", event_type="application.created",
+                                         payload=dict(application_id=app, customer_id=customer,
+                                                      package_version_id=package, intent="new")))
+    signed = upstream(pg, make_envelope(**common, producer="M02", event_type="application.customer_signed",
+                                        payload=dict(application_id=app, customer_signature_id=uid(),
+                                                     package_version_id=package, document_sha256="d"*64,
+                                                     customer_signed_at="2026-11-20T00:00:00.000000Z")))
+    with host(pg) as s:
+        consumer = s.world.modules["M10"].consumer
+        assert consumer.consume(created).status == "applied"
+        assert consumer.consume(signed).status == "applied"
+    with host(pg, injected=True) as s:
+        assert s.world.modules["M10"].consumer.consume(created).status == "duplicate"
+        sweep = dict(s.world.workers)["M10.worklist_sweep"]
+        assert sweep()[TENANT].created == 1
+        assert sweep()[TENANT].created == 0
+        rows = call(s, "sales-supervisor", "GET", "/crm/worklists?as_of=2099-01-01T00:00:00Z").body["items"]
+        assert len(rows) == 1 and rows[0]["worklist"] == "pending_review" and rows[0]["customer_id"] == customer
+    assert pg.admin("SELECT count(*) FROM crm.work_item WHERE tenant_id=%s", (TENANT,)) == [(1,)]
+    assert pg.admin("SELECT count(*) FROM core.inbox WHERE tenant_id=%s AND status='applied'", (TENANT,)) == [(2,)]
+
+
+def test_consumer_concurrent_redelivery_and_outbox_restart(pg):
+    event = make_envelope(tenant_id=SEEDED, producer="M01", event_type="customer.consent_changed",
+                          aggregate_type="customer", aggregate_id=CUSTOMER,
+                          payload=dict(customer_id=CUSTOMER, consent_id=uid(), purpose="marketing", granted=False))
+
+    def consume(env):
+        repo = PostgresRepository(pg.dsn()).for_tenant(SEEDED)
+        return M10EventConsumer(repo, CrmService(repo, FakeEvidencePort())).consume(env).status
+
+    repo = pg.repo.for_tenant(SEEDED)
+    with pytest.raises(d.DependencyUnavailableError):
+        consume(event)  # No authoritative producer metadata.
+    before = repo.snapshot()
+    assert not before.outbox and not before.inbox and not before.suppressions and not before.audit_events
+    upstream(pg, event)
+    assert sorted(race(lambda _: consume(event))) == ["applied", "duplicate"]
+    assert consume(event) == "duplicate"
+    changed = dict(event["payload"], granted=True)
+    with pytest.raises(d.ConflictError) as error:
+        consume(dict(event, payload=changed, payload_sha256=d.canonical_hash(changed)))
+    assert error.value.code == "inbox_payload_mismatch"
+    state = repo.snapshot()
+    assert len(state.inbox) == len(state.audit_events) == len(state.outbox) == len(state.suppressions) == 1
+    bus = LocalEventBus()
+    assert OutboxPublisher(repo, bus).run_once("one").processed == 1
+    assert OutboxPublisher(PostgresRepository(pg.dsn()).for_tenant(SEEDED), bus).run_once("two").processed == 0
+    assert len(bus.envelopes) == 1 and next(iter(repo.snapshot().outbox.values())).status == "published"
+
+
+@pytest.mark.parametrize("table", [
+    "crm.opportunity", "crm.source_contact", "core.audit_event", "core.outbox", "core.inbox",
+    "core.idempotency_record", "crm.command_response",
+])
+def test_fault_after_each_insert_rolls_back_whole_unit(pg, table):
+    # A real AFTER trigger aborts the PostgreSQL transaction, including earlier successful inserts.
+    repo = pg.repo.for_tenant(SEEDED)
+    before = repo.snapshot()
+    pg.admin("""CREATE FUNCTION crm.fixture_abort() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'synthetic failure'; END $$""")
+    pg.admin(sql.SQL("CREATE TRIGGER fixture_abort AFTER INSERT ON {} FOR EACH ROW EXECUTE FUNCTION crm.fixture_abort()")
+             .format(sql.Identifier(*table.split("."))))
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.atomic(populated)
+    assert repo.snapshot() == before
+    for name in ("core.audit_event", "core.inbox", "core.idempotency_record", "crm.command_response",
+                 "crm.source_contact", "crm.source_signal_receipt", "crm.runtime_projection", "crm.source_decision"):
+        assert pg.admin(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(*name.split(".")))) == [(0,)]
+    assert pg.admin("SELECT count(*) FROM core.outbox WHERE producer='M10'") == [(0,)]
+
+
+def test_interrupted_backend_recovers_once(pg):
+    # Disconnect after receipt insertion, before commit. Only this synthetic session is terminated.
+    pg.admin("""CREATE FUNCTION crm.disconnect_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$""")
+    pg.admin("""CREATE TRIGGER disconnect_fixture AFTER INSERT ON crm.command_response
+                FOR EACH ROW EXECUTE FUNCTION crm.disconnect_fixture()""")
+    with host(pg) as s:
+        path, key = "/crm/sources/S07/generations", "m10-disconnected"
+        call(s, "sales-supervisor", "POST", path, {"number": 1}, '"1"', expect=(503,), key=key)
+    state = pg.repo.for_tenant(TENANT).snapshot()
+    assert not state.opportunities and not state.idempotency and not state.outbox and not state.source_generations
+    # CrmService separately records the rejected attempt after rolling back the command.
+    assert [event.result for event in state.audit_events] == ["rejected"]
+    pg.admin("DROP TRIGGER disconnect_fixture ON crm.command_response")
+    pg.cluster.stop()
+    pg.cluster.start()
+    with host(pg) as s:
+        assert generate(s, "S07", key=key).body == generate(s, "S07", key=key).body
+    state = pg.repo.for_tenant(TENANT).snapshot()
+    assert len(state.source_generations) == len(state.idempotency) == 1
+    assert [event.result for event in state.audit_events] == ["rejected", "succeeded"]
+
+
+@pytest.mark.parametrize("tenant", [None, OTHER])
+def test_database_rls_without_context_and_with_other_tenant(pg, tenant):
+    pg.repo.for_tenant(SEEDED).atomic(populated)
+    with psycopg.connect(pg.dsn()) as db:
+        db.execute("SET LOCAL ROLE longhao_m10")
+        if tenant:
+            db.execute("SELECT set_config('app.tenant_id',%s,true)", (tenant,))
+        for table in ("crm.opportunity", "crm.activity", "crm.conversion", "crm.source_signal_receipt",
+                      "crm.source_rule_version", "crm.source_generation", "crm.source_decision", "crm.source_assignment",
+                      "crm.source_contact", "crm.runtime_projection", "crm.command_response", "core.audit_event",
+                      "core.outbox", "core.inbox", "core.idempotency_record"):
+            ident = sql.Identifier(*table.split("."))
+            assert db.execute(sql.SQL("SELECT tenant_id FROM {}").format(ident)).fetchall() == []
+        assert db.execute("UPDATE crm.opportunity SET status='lost' WHERE tenant_id=%s", (SEEDED,)).rowcount == 0
+        with pytest.raises(errors.InsufficientPrivilege), db.transaction():
+            db.execute("INSERT INTO crm.runtime_projection VALUES (%s,'consents',%s,1,'{}')", (SEEDED, uid()))
+        with pytest.raises(errors.InsufficientPrivilege), db.transaction():
+            db.execute("""INSERT INTO crm.opportunity(tenant_id,customer_id,kind,target_service_code)
+                          VALUES (%s,%s,'new','synthetic')""", (SEEDED, CUSTOMER))
+        db.execute("SELECT set_config('app.tenant_id',%s,true)", (SEEDED,))
+        assert db.execute("SELECT count(*) FROM crm.opportunity").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM core.audit_event").fetchone()[0] == 1
+        with pytest.raises(errors.InsufficientPrivilege), db.transaction():
+            db.execute("UPDATE crm.runtime_projection SET tenant_id=%s", (OTHER,))
+        with pytest.raises(errors.InsufficientPrivilege), db.transaction():
+            db.execute("DELETE FROM crm.source_contact")
+    assert pg.repo.for_tenant(OTHER).snapshot() == StoreState()
+
+
+def test_foreign_keys_payloads_and_annual_obligation_cannot_cross_tenants(pg):
+    repo = pg.repo.for_tenant(SEEDED)
+    row = d.ContractProjection(OTHER, uid(), CUSTOMER)
+    for key, value in (((OTHER, row.contract_id), replace(row, tenant_id=SEEDED)), ((SEEDED, row.contract_id), row)):
+        with pytest.raises(d.DependencyUnavailableError):
+            repo.atomic(lambda state: state.contracts.update({key: value}))
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.atomic(lambda state: state.consents.update({(SEEDED, uid()): {"tenant_id": OTHER}}))
+    with pytest.raises(d.DependencyUnavailableError):
+        pg.repo.for_tenant(OTHER).atomic(lambda state: state.work_items.update({
+            (OTHER, item.id): replace(item, tenant_id=OTHER)
+            for item in repo.snapshot().work_items.values()}))
+    assert not repo.snapshot().contracts and not repo.snapshot().consents
+    repo.atomic(populated)
+    pg.admin("""UPDATE crm.source_signal_receipt SET signal_snapshot=jsonb_set(
+        signal_snapshot,'{data,obligation,data,tenant_id}',to_jsonb(%s::text))""", (OTHER,))
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.snapshot()
+
+
+def test_wrong_database_role_and_lost_rls_reject_every_access(pg):
+    with psycopg.connect(pg.dsn("fixture_wrong")) as db:
+        db.execute("SELECT set_config('app.tenant_id',%s,true)", (SEEDED,))
+        with pytest.raises(errors.InsufficientPrivilege):
+            db.execute("SELECT id FROM crm.opportunity")
+    for user in ("fixture_wrong", "postgres", "fixture_bypass"):
+        with pytest.raises(RuntimeError, match="unavailable"):
+            PostgresRepository(pg.dsn(user))
+    repo = pg.repo.for_tenant(SEEDED)
+    assert repo.snapshot().opportunities
+    pg.admin("ALTER TABLE crm.source_contact NO FORCE ROW LEVEL SECURITY")
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.snapshot()
+    pg.admin("ALTER TABLE crm.source_contact FORCE ROW LEVEL SECURITY")
+    pg.admin("REVOKE INSERT ON crm.command_response FROM longhao_m10")
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.atomic(lambda _: pytest.fail("must check grants before the callback"))
+
+
+def test_host_rejects_mixed_authorities_and_synthetic_production(pg, monkeypatch, tmp_path):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
+    runtime.m10_repository = pg.repo.for_tenant(OTHER)
+    with pytest.raises(RuntimeError, match="tenant mismatch"):
+        plugin.register(runtime)
+    runtime.m10_repository = pg.repo
+    runtime.m10_database_url = pg.dsn()
+    with pytest.raises(RuntimeError, match="conflicting"):
+        plugin.register(runtime)
+    del runtime.m10_repository
+    path = tmp_path / "unused.sqlite"
+    with monkeypatch.context() as settings:
+        settings.setenv("LONGHAO_M10_STATE_PATH", str(path))
+        with pytest.raises(RuntimeError, match="conflicting"):
+            plugin.register(runtime)
+        assert not path.exists()
+    runtime.config = PlatformConfig(environment="production", synthetic_providers=False, allow_missing_modules=False)
+    runtime.m10_tenant_id = TENANT
+    with pytest.raises(RuntimeError, match="fake M10 adapters"):
+        plugin.register(runtime)
+    assert not runtime.routers
+
+
+def test_missing_database_access_returns_503_and_no_fallback(pg):
+    with host(pg) as s:
+        pg.admin("ALTER TABLE crm.source_assignment DISABLE ROW LEVEL SECURITY")
+        call(s, "sales-supervisor", "GET", "/crm/sources/S07", expect=(503,))
+        call(s, "sales-supervisor", "POST", "/crm/sources/S07/generations", {"number": 1}, '"1"', expect=(503,))
+        assert isinstance(s.world.modules["M10"].repository, TenantRepository)
+    assert pg.admin("SELECT count(*) FROM crm.source_generation") == [(0,)]
