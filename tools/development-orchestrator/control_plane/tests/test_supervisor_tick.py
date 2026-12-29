@@ -314,7 +314,7 @@ class SlowHousekeepingTests(unittest.TestCase):
         change(state)
         runtime_repo.save_runtime_state(self.config, state)
 
-    def seed_exited_worker(self) -> None:
+    def seed_exited_worker(self, run_id: str) -> None:
         process = subprocess.Popen([sys.executable, "-c", "pass"])
         process.wait(timeout=30)
         event = {"event_id": "E", "task_id": "T", "target_agent": "codex", "message": "work"}
@@ -323,7 +323,7 @@ class SlowHousekeepingTests(unittest.TestCase):
         runtime_repo.save_runtime_state(self.config, {
             "initialized_at": stamp,
             "queue": {"events": {"E": {"status": "started", "attempt_count": 1}}},
-            "workers": {"W": {"run_id": "W", "task_id": "T", "agent_id": "codex",
+            "workers": {run_id: {"run_id": run_id, "task_id": "T", "agent_id": "codex",
                               "provider": "codex", "status": "running", "pid": process.pid,
                               "queue_event_id": "E", "last_event_at": stamp}},
             "supervisor": {"pid": runtime.os.getpid(), "started_at": stamp,
@@ -375,14 +375,15 @@ class SlowHousekeepingTests(unittest.TestCase):
             for watch in (True, False):
                 with self.subTest(step=step, watch=watch):
                     self.write_report()
-                    self.seed_exited_worker()
+                    run_id = f"{step}-{watch}"
+                    self.seed_exited_worker(run_id)
                     self.clock += timedelta(seconds=60)
                     began = self.now()
 
                     def inspect() -> None:
                         state = self.persisted()
                         self.assertEqual(state["supervisor"]["last_heartbeat_at"], began)
-                        self.assertNotEqual(state["workers"]["W"]["status"], "running")
+                        self.assertNotEqual(state["workers"][run_id]["status"], "running")
                         tick = state["supervisor"]["tick"]
                         self.assertEqual(tick["started_at"], began)
                         self.assertEqual(tick["last_completed_phase"], "reconcile")
@@ -437,7 +438,7 @@ class SlowHousekeepingTests(unittest.TestCase):
                 self.assertEqual(supervisor["tick"]["completed_at"], self.now())
 
     def test_failed_step_keeps_the_committed_lifecycle_and_says_where_it_stopped(self) -> None:
-        self.seed_exited_worker()
+        self.seed_exited_worker("W")
         self.clock += timedelta(seconds=60)
         began = self.now()
 
