@@ -14577,5 +14577,94 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 case.write_runtime_state(state)
                 self.assertEqual(case.transfer(transfer_id="tx1").ok, damage == "consumed")
 
+    def test_r29_terminal_antigravity_log_without_delivery(self):
+        step = '{"event":"step_update","step":1}\n'
+        error = '{"event":"result","result":{"status":"ERROR","error":{"message":"rate limit"}}}\n'
+        for status, content, allow in (
+            ("failed", error, True), ("superseded", step, True), ("completed", step, True),
+            ("completed", step + error, True), ("failed", "", False), ("failed", step + "{", False),
+            ("failed", "bad\n" + error, False), ("failed", step * 35000, False),
+            ("failed", '{"event":"result","result":{"status":"UNKNOWN"}}\n' + error, False),
+            ("completed", '{"event":"result","result":{"status":"SUCCESS"}}\n' + error, False),
+            ("completed", '{"event":"result","result":42}\n', False),
+        ):
+            with self.subTest(status=status, sample=content[:80]):
+                case = self._r21_case()
+                log = case.root / "agy.jsonl"
+                log.write_text(content)
+                worker = dict(run_id="agy", task_id="UX5-ATTRIBUTION", mode="antigravity", status=status, log_path=str(log))
+                case.write_runtime_state({"workers": {"agy": worker}})
+                self.assertEqual(case.transfer(transfer_id="tx1").ok, allow)
+                self.assertEqual(runtime_repo._is_pinned_pruned_evidence("agy", worker), not allow)
+
+    def test_r29_incomplete_queue_preserves_lease(self):
+        import approval_queue
+
+        for how, operation in itertools.product(("blank", "no pending", "made anew"), ("poll", "save", "start")):
+            with self.subTest(how=how, operation=operation):
+                case = self._r21_case()
+                cfg = case._r13_inbox_board()
+                cfg["providers"] = {"claude": {"runtime": {"cli": "claude"}}}
+                case._r24_without_pid(cfg, pid=2**22+1, session_id="session-1")
+                case._r9_lease(cfg, "run-a", queue_event_id="evt-gone")
+                orphan = how == "made anew"
+                if not orphan:
+                    case._r21_ask(cfg, "UX5-ATTRIBUTION", "run-a", "apr-1")
+                with case._r15_without_approvals(how):
+                    if operation == "poll":
+                        case._r5_tick(cfg)
+                    elif operation == "save":
+                        runtime_repo.save_runtime_state(cfg, runtime_repo.default_state())
+                    else:
+                        with case._r4_delivery():
+                            started, _, _ = case._r4_start(cfg, runtime_repo.default_state(),
+                                                           case._r4_request("UX5-ATTRIBUTION", "claude2"))
+                        self.assertEqual(started, orphan)
+                self.assertEqual("run-a" in case._r4_disk_workers(), not orphan)
+                if not orphan:
+                    self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+                    self.assertFalse(case.transfer(transfer_id="tx1").ok)
+
+    def test_r29_waiting_worker_uses_one_queue_snapshot(self):
+        cfg = self._r13_inbox_board()
+        self._r9_lease(cfg, "run-a", status="waiting_approval", pid=2**22+1)
+        self._r21_ask(cfg, "UX5-ATTRIBUTION", "run-a", "apr-1")
+        state = runtime_repo.load_runtime_state(cfg)
+        original = Path.read_text
+        reads = 0
+
+        def transient_blank(path, *args, **kwargs):
+            nonlocal reads
+            if path == self.approval_file:
+                reads += 1
+                if reads <= 2:
+                    return ""
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", transient_blank):
+            runtime.poll_workers(cfg, state, {"providers": {}})
+        self.assertGreater(reads, 0)
+        self.assertEqual(state["workers"]["run-a"]["status"], "waiting_approval")
+
+    def test_r29_exit_during_prune_preserves_final_session(self):
+        import approval_queue
+
+        cfg, proc, log, reservation = self._r28_worker()
+        self._r9_lease(cfg, "run-a", session_id=None)
+        log.write_text("")
+        self._r21_ask(cfg, "UX5-ATTRIBUTION", reservation, "apr-1")
+        check = approval_queue.worker_pid_alive_or_unknown
+
+        def exit_before_check(worker):
+            log.write_text('{"type":"result","session_id":"session-1","stop_reason":"tool_deferred"}\n')
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            return check(worker)
+
+        with mock.patch.object(approval_queue, "worker_pid_alive_or_unknown", exit_before_check):
+            self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(self.transfer(transfer_id="tx1").ok)
+
 if __name__ == "__main__":
     unittest.main()
