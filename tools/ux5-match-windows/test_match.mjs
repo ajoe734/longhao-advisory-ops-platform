@@ -308,9 +308,10 @@ test("collector rejects other product, tool, attempt, missing rows and missing o
   const manifest = Object.fromEntries(Array.from({ length: 19 }, (_, i) => [String(i),
     { phase: "test", assertions: ["原案客戶"], drawer_assertions: [] }]));
   const shots = Object.keys(manifest).map(row_id => ({ row_id, expected: "原案客戶", actual: "原案客戶 c1",
-    file: row_id + ".png", sha256: createHash("sha256").update(row_id).digest("hex"), visible: true,
+    file: `test-${row_id}-${row_id}.png`, sha256: createHash("sha256").update(row_id).digest("hex"), visible: true,
+    drawer_open: false, root_inert: false,
     box: { x: 10, y: 10, width: 40, height: 20 }, viewport: [1440, 900], lang: "zh-Hant", horizontal_overflow: false }));
-  const verify = (read = file => file.split(".")[0]) => checkShots(manifest, { id: "test", shots }, "full", read);
+  const verify = (read = file => file.split("-")[1]) => checkShots(manifest, { id: "test", shots }, "full", read);
   verify();
   assert.throws(() => verify(() => "changed"));
   assert.throws(() => verify(() => { throw Error("missing image"); }));
@@ -318,4 +319,23 @@ test("collector rejects other product, tool, attempt, missing rows and missing o
   assert.throws(() => verify());
   delete manifest["18"];
   assert.throws(() => verify());
+});
+
+test("both entries need their own ordered, correctly numbered screenshots outside the drawer", () => {
+  const row = "S03.1-eligible";
+  const assertions = ["開啟適合度評估", "原案客戶", "客戶 ID 與原案不符。", "查看評估", "原案客戶", "客戶 ID 與原案不符。"];
+  const manifest = Object.fromEntries(Array.from({ length: 18 }, (_, i) => [i, { phase: "other" }]));
+  manifest[row] = { phase: "entry", assertions, drawer_assertions: [] };
+  const shots = assertions.map((expected, i) => ({
+    row_id: row, expected, actual: expected, file: `entry-${row}-${i}.png`,
+    sha256: createHash("sha256").update("same image").digest("hex"),
+    drawer_open: false, root_inert: false, visible: true, lang: "zh-Hant",
+    viewport: [1440, 900], horizontal_overflow: false, box: { x: 1, y: 1, width: 100, height: 20 },
+  }));
+  const verify = images => checkShots(manifest, { id: "entry", shots: images }, "pilot", () => "same image");
+  verify(shots);
+  assert.throws(() => verify(shots.slice(0, -1)));
+  assert.throws(() => verify(shots.with(5, shots[2])));
+  assert.throws(() => verify(shots.with(5, { ...shots[5], drawer_open: true, root_inert: true })));
+  assert.throws(() => verify(shots.with(0, { ...shots[3], file: shots[0].file }).with(3, { ...shots[0], file: shots[3].file })));
 });

@@ -65,7 +65,11 @@ ROWS = [
 ROW_SPECS: dict[str, dict[str, object]] = {
     "S03.1-eligible": {
         "phase": "phase_1_eligible",
-        "assertions": ("開啟適合度評估", "查看評估", "原案客戶", "客戶 ID 與原案不符。", "符合資格", "模型組合比較", "尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
+        "assertions": (
+            "開啟適合度評估", "原案客戶", "客戶 ID 與原案不符。",
+            "查看評估", "原案客戶", "客戶 ID 與原案不符。",
+            "符合資格", "模型組合比較", "尚無新資料、新規則或核定重評事件，暫不需重新評估。",
+        ),
         "drawer_assertions": frozenset(),
     },
     "UC-03-A-N01": {
@@ -175,12 +179,14 @@ ROW_SPECS: dict[str, dict[str, object]] = {
         "phase": "phase_8_recovery_unknown",
         "assertions": (
             "結果未知",
-            "以送出時的版本核對收據，不會套用到新評估。",
-            "已核對原命令收據（確認無可提供方案），未再次執行。",
+            "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。",
+            "結果未知",
             "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。",
             "無權限或找不到評估",
             "參考代碼：",
             "已保存：確認無可提供方案。規則結果與契約不變。",
+            "以送出時的版本核對收據，不會套用到新評估。",
+            "已核對原命令收據（確認無可提供方案），未再次執行。",
         ),
         "drawer_assertions": frozenset(),
     },
@@ -1374,17 +1380,16 @@ def compute_rows(phases: list[dict[str, object]], scope: str = "full") -> list[d
                 "evidence": files,
             })
             continue
-        # Check whether every required assertion for this row is present in matching shots.
-        drawer_assertions = info["drawer_assertions"]
-        missing = [
-            text for text in info["assertions"]
-            if not any(
-                text == s.get("expected")
-                and text in str(s.get("actual", ""))
-                and (text not in drawer_assertions or (s.get("drawer_open") is True and s.get("root_inert") is True))
-                for s in matching_shots
-            )
-        ]
+        # Repeated labels are distinct observations (both entries and both pending commands).
+        expected = info["assertions"]
+        mismatch = [s.get("expected") for s in matching_shots] != expected
+        if not mismatch:
+            for text, shot in zip(expected, matching_shots, strict=True):
+                drawer = text in info["drawer_assertions"]
+                if (text not in str(shot.get("actual", "")) or shot.get("drawer_open") is not drawer
+                        or shot.get("root_inert") is not drawer):
+                    mismatch = True
+                    break
         row_result = phase.get("row_results", {}).get(row_id)
         if row_result == "failed":
             first_step = str(phase.get("first_failed_step") or phase.get("stage") or row_id)
@@ -1396,26 +1401,15 @@ def compute_rows(phases: list[dict[str, object]], scope: str = "full") -> list[d
                 "reason": str(phase.get("error") or f"{first_step} 失敗"),
                 "evidence": files,
             })
-        elif missing:
-            if phase.get("result") == "failed":
-                first_step = str(phase.get("first_failed_step") or phase.get("stage") or row_id)
-                rows.append({
-                    "id": row_id,
-                    "phase": phase_id,
-                    "result": "failed",
-                    "first_failed_step": first_step,
-                    "reason": f"{first_step}；缺少必要畫面斷言：{', '.join(missing)}",
-                    "evidence": files,
-                })
-            else:
-                rows.append({
-                    "id": row_id,
-                    "phase": phase_id,
-                    "result": "failed",
-                    "first_failed_step": f"{row_id}:missing_assertion",
-                    "reason": f"缺少必要畫面斷言：{', '.join(missing)}",
-                    "evidence": files,
-                })
+        elif mismatch:
+            rows.append({
+                "id": row_id,
+                "phase": phase_id,
+                "result": "failed",
+                "first_failed_step": str(phase.get("first_failed_step") or phase.get("stage") or f"{row_id}:missing_assertion"),
+                "reason": "必要畫面缺漏、順序或抽屜狀態不符",
+                "evidence": files,
+            })
         elif phase.get("result") == "passed":
             rows.append({
                 "id": row_id,
@@ -2268,9 +2262,10 @@ def verify_receipt(
             verify_world_for_phase(pid, world_phases[pid], scope=scope)
         verify_writes_for_phase(phase, scope=scope, world_phase=world_phases[pid])
         verify_requests_for_phase(phase, scope=scope, world_phase=world_phases[pid])
-        for shot in phase.get("shots", []):
-            name = shot.get("file", "")
-            require(name not in seen_files and name.startswith(f"{pid}-{shot.get('row_id')}-"), "mixed or duplicate image")
+        for index, shot in enumerate(phase.get("shots", [])):
+            name, row = shot.get("file", ""), shot.get("row_id")
+            require(row in expected_rows and ROW_SPECS[row]["phase"] == pid, "unexpected screenshot row")
+            require(name not in seen_files and name == f"{pid}-{row}-{index}.png", "mixed or duplicate image")
             seen_files.add(name)
             verify_shot(output, shot)
         if phase.get("result") == "passed":

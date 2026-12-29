@@ -1035,16 +1035,23 @@ export function checkBinding(binding) {
 
 export function checkShots(manifest, phase, scope, read) {
   assert.equal(Object.keys(manifest).length, 19);
-  for (const [row, spec] of Object.entries(manifest)) {
-    if (spec.phase !== phase.id || (scope === "pilot" && row !== "S03.1-eligible")) continue;
-    for (const expected of spec.assertions) {
-      const shots = phase.shots.filter(s => s.row_id === row && s.expected === expected);
-      assert.ok(shots.length, row + " missing " + expected);
-      for (const shot of shots) {
-        checkTarget(shot, expected, 1440, 900, { drawerOpen: spec.drawer_assertions.includes(expected) });
-        assert.equal(shot.lang, "zh-Hant");
-        assert.equal(sha256(read(shot.file)), shot.sha256);
-      }
+  const rows = Object.entries(manifest).filter(([row, spec]) =>
+    spec.phase === phase.id && (scope !== "pilot" || row === "S03.1-eligible"));
+  assert.ok(rows.length, "unexpected phase " + phase.id);
+  assert.equal(phase.shots.length, rows.reduce((n, [, spec]) => n + spec.assertions.length, 0));
+  for (const [index, shot] of phase.shots.entries()) {
+    assert.equal(shot.file, `${phase.id}-${shot.row_id}-${index}.png`, "wrong screenshot sequence");
+  }
+  for (const [row, spec] of rows) {
+    const shots = phase.shots.filter(s => s.row_id === row);
+    assert.deepEqual(shots.map(s => s.expected), spec.assertions, row + " screenshot order");
+    for (const shot of shots) {
+      const drawerOpen = spec.drawer_assertions.includes(shot.expected);
+      assert.equal(shot.drawer_open, drawerOpen, shot.file);
+      assert.equal(shot.root_inert, drawerOpen, shot.file);
+      checkTarget(shot, shot.expected, 1440, 900, { drawerOpen });
+      assert.equal(shot.lang, "zh-Hant");
+      assert.equal(sha256(read(shot.file)), shot.sha256);
     }
   }
 }

@@ -122,8 +122,8 @@ class ReceiptVerificationTests(unittest.TestCase):
                 if spec[row_id]["phase"] != phase_id:
                     continue
                 drawer_set = spec[row_id]["drawer_assertions"]
-                for idx, text in enumerate(spec[row_id]["assertions"]):
-                    fname = f"{phase_id}-{row_id}-{idx}.png"
+                for text in spec[row_id]["assertions"]:
+                    fname = f"{phase_id}-{row_id}-{len(shots)}.png"
                     (self.folder / fname).write_bytes(self.png_bytes)
                     is_drawer = text in drawer_set
                     shots.append({
@@ -197,12 +197,6 @@ class ReceiptVerificationTests(unittest.TestCase):
                     info["switch"] = dict(other="c2", disabled=True, returned="c1", old_actions=0, end=len(requests))
                 entries.append(info)
 
-            def duplicate(text):
-                shot = next(s for s in shots if s["expected"] == text)
-                name = shot["file"].replace(".png", "-second.png")
-                (self.folder / name).write_bytes(self.png_bytes)
-                shots.append(dict(shot, file=name))
-
             for shot in shots:
                 if shot["expected"] == "原案客戶":
                     target = subject if phase_id == rm.PHASES[0] else newer
@@ -213,8 +207,6 @@ class ReceiptVerificationTests(unittest.TestCase):
             proof = {"version": 1, "before": "d" * 64, "after": "d" * 64}
             if phase_id == "phase_1_eligible":
                 world["extra"]["other_customer_id"] = "c2"
-                duplicate("原案客戶")
-                duplicate("客戶 ID 與原案不符。")
                 enter("application", subject, initial, True)
                 get(base_url, **initial)
                 writes[0].update(view("a1", 5, 4), state="eligible", match='"4"')
@@ -251,8 +243,6 @@ class ReceiptVerificationTests(unittest.TestCase):
                 get(base_url + "/clarification")
                 get(base_url + "/contract-impact?previous_version=3&current_version=4")
             elif phase_id == "phase_8_recovery_unknown":
-                duplicate("結果未知")
-                duplicate("目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。")
                 requests.append(dict(writes[0]))
                 get(base_url, **view("a1", 5, 3))
                 enter("360", newer, view("a2", 7, 5))
@@ -539,6 +529,29 @@ class ReceiptVerificationTests(unittest.TestCase):
     def test_positive_full_receipt(self):
         trace = self._write_and_verify()
         self.assertEqual(len(trace["rows"]), 19)
+        self.assertEqual(sum(len(row["evidence"]) for row in trace["rows"]), 74)
+
+    def test_rejects_misfiled_and_reordered_screenshots(self):
+        first, recovery = self.phases[0]["shots"], self.phases[-1]["shots"]
+        for shots, a, b in ((first, 0, 3), (recovery, 6, 8), (recovery, 0, 2)):
+            with self.subTest(phase=shots[0]["row_id"], swap=(a, b)), self.assertRaises(ValueError):
+                shots[a], shots[b] = shots[b], shots[a]
+                self._write_and_verify()
+            shots[a], shots[b] = shots[b], shots[a]
+
+        # Keep contiguous filenames and the same number of switch images in the phase.
+        switch = first[5]
+        filename = switch["file"].replace("S03.1-eligible", "UC-03-A-N01")
+        (self.folder / filename).write_bytes(self.png_bytes)
+        first[5] = dict(switch, row_id="UC-03-A-N01", file=filename)
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        first[5] = switch
+
+        pending = next(s for s in self.phases[4]["shots"] if s["expected"] == "既有服務待決")
+        pending.update(drawer_open=True, root_inert=True)
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
 
     def test_browser_round_reports_reject_mixed_or_diagnostic_results(self):
         trace = self._write_and_verify()
