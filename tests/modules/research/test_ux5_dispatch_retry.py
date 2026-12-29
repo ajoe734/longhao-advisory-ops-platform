@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from longhao_platform.contracts import ROOT
+from qa.test_ux_v4_research import platform  # noqa: F401
 from modules.legendflow_delivery.domain import DependencyUnavailableError, canonical_hash, wire_time
 from tests.modules.legendflow_delivery.conftest import (
     ENTITLEMENT_A1, MEMBER_A, PUBLICATION_X, TENANT, dispatch, isolated_journal, m09, seed_publication, send_receipt, set_entitlement,
@@ -178,3 +179,41 @@ def test_already_excluded_recipient_has_no_live_right_and_cannot_block_others(m0
     rows = {m.recipient_id: m for m in m09["repository"].snapshot().deliveries.values()}
     assert rows[active.recipient_id].status == "accepted"
     assert rows[excluded.recipient_id].suppression_reason == "contract_terminated"
+
+
+def test_exhausted_preflight_is_visible_and_only_original_can_be_redriven(platform, monkeypatch):
+    from qa.test_ux_v5_research import Desk, _check_receipts, _subscribed_request
+    from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _MutableClock, _pause_m09_dispatch
+    from tests.modules.legendflow_delivery.test_ux5_redrive_preflight import _redrive, _work
+
+    desk = Desk(*platform)
+    _, version, access, request = _subscribed_request(desk)
+    service = desk.world.service("M09", "service")
+    channel = service.channel_send
+    monkeypatch.setattr(channel, "send", Mock(wraps=channel.send))
+    with _pause_m09_dispatch(desk.world):
+        assert desk.answer(version, request) == "accepted"
+    clock = _MutableClock()
+    monkeypatch.setattr(service, "_clock", clock)
+    worker = DispatchWorker(service)
+    with monkeypatch.context() as outage:
+        outage.setattr(access, "content_sha256", Mock(side_effect=TimeoutError()))
+        for delay in (0, 2, 4, 8, 16):
+            clock.advance(delay)
+            assert worker.run_once("dispatch", desk.world.tenant_id).leased == 1
+        state = service.repository.snapshot()
+        job, = state.jobs.values()
+        assert job.status == "dead_letter" and job.attempt_count == 5
+        assert not state.provider_pending and not state.attempts
+        before = _work(service)
+        denied = _redrive(desk.seed, job, "preflight-still-down")
+        assert denied.status_code == 409 and denied.json()["code"] == "report_not_readable"
+        assert _work(service) == before
+    item, = desk.outcome(version)["delivery"]["items"]
+    assert item["state"] == "exception" and item["failed"] == 1 and not item["waiting"]
+    channel.send.assert_not_called()
+    assert _redrive(desk.seed, job, "preflight-restored").status_code == 202
+    desk.world.tick()
+    channel.send.assert_called_once()
+    assert desk.count() == (1, 1, 1)
+    _check_receipts(desk, version)
