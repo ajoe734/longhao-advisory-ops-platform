@@ -43,9 +43,11 @@
 | UC-06-D-E01 無合格人員 | 缺（G11） | 顯示待合格人員，不簽署也不交付 | SUB `g11`、`d_e01`；PAGE 9 |
 | UC-07-A 1 整包預覽 | 缺 | 報告全文、決策、對客訊息、三類附件與簽署方式 | E2E `uc07_a_n01`；SIGN 1 |
 | UC-07-A 2 本人確認 | 已符合（DEV-7 至 DEV-16） | 加上整包預覽為必要條件 | QUAL 全部；SIGN 4 |
+| UC-06-D／07-A、D 回呼中本人新衝突 | 需修改，資格查驗期間本人揭露未納入最後判斷 | 證據讀取後依原請求本人重新查 People，單筆、批次與原事件重驗均隔離 | 第十二輪 `late_signer_conflict` |
 | UC-07-A 3–4 自動發布與可讀 | 需修改：後端已有，沒有畫面 | S07.2 分列簽署、可讀、交付三件事實 | E2E `uc07_a_n01`；SIGN 48 |
 | UC-07-A-E01 簽前版本改變 | 需修改 | 列出原因與處理人，舊確認失效 | E2E `uc07_a_e01`；SIGN 2 |
 | UC-07-B 1–3 待查、查原筆、分流 | 需修改：未知的請求無法得到確定結果 | 查詢原筆並記錄每次結果；確認未成立才回可重試 | E2E `uc07_b_n01`；SIGN 46；PG |
+| UC-07-B 建立中與回覆遺失時跨報告重用鍵 | 需修改，第二份可建立 | 預約原子綁鍵，異文拒絕，同文查原筆或重播，異鍵可獨立送另一份 | 第十二輪 `signature_key_reservation`，PG 重啟待驗 |
 | UC-07-B 4 重新確認 | 需修改 | 回 S07.1 重讀整包，保留失敗紀錄；S07.2 只供查看，不能勾選或簽署 | E2E `only_a_confirmed_failure`；SIGN 47、53 至 58 |
 | UC-07-B-E01 摘要不符 | 需修改：已隔離，沒有畫面 | 顯示核驗不符與處理人，不提供改為成功的操作 | E2E `uc07_b_e01`；SIGN 50 |
 | UC-07-C 1–2 阻塞與階段 | 缺 | 原件、發布件、連結、受眾授權分列，並指出原因與處理人 | E2E `uc07_c_n01`；SIGN 49 |
@@ -1422,3 +1424,36 @@ git diff --check eae02b94...HEAD
 | operational_acceptance_sha | 待同候選獨審、完整 CI、合併後營運驗收。本機未驗 PG/RLS、正式身分與外部供應商。簽署方式、必要覆核政策仍待核定。 |
 | ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 及完整流程驗收。依派工限制未啟動開發、預覽、瀏覽器測試伺服器或 Compose。 |
 | 跨模組選測 | 35 過、229 未選，exit 0。104 組鎖序無循環。涵蓋原筆重驗、到期、失效交接、第二覆核、研究拒絕、來源取代與純技術恢復、M05 拒絕。未重跑舊候選 380 案全集，該輪跨模組 136 組中 9 組成環的既有風險仍見 decision-decline-contract.md。git diff --check 通過。 |
+
+## 第十二輪 PR #681 獨審退修
+
+Codex 退修基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a` → `514104e31993c00166e7c17470877e0931bb4712`，generation `99c58c8aaba44ae7aa82af3522f9c0cf`。兩項均為新觸發條件。以下以請求／簽章／發布為計數順序。原表新增兩列，S06.1、S06.2、S07.1、S07.2 沿用原畫面。本輪產品與測試最後提交 `9f348b56ae0c72adb272eb0437602b1d4b258de3`，其後僅更新本文。候選完整 SHA 由 handoff 固定。
+
+在原產品程式上先加入各列測試再修正，測試與修正同一提交。重現紅燈可在隔離副本取各列舊 SHA，僅換入該列綠燈提交的 `qa/test_ux_v5_research.py`。沿用本文 run_research_tests 函式與根目錄 `export PYTHONPATH=.:apps/api/src`、`q=qa/test_ux_v5_research.py`。各列命令為 `run_research_tests "$q" -k '選例'`。合成身分與供應商，實際掛載 HTTP、People 命令、M07、發布和查詢。第一項插入正式揭露後仍呼叫原資格查驗。第二項用另一個 TestClient 插入送簽，並重載記憶體 repository 快照。
+
+| 選例／觸發 | 正式路徑與修正邊界 | 舊版重現 → 修正後 |
+|---|---|---|
+| `late_signer_conflict` | apps/api/src/modules/report_signature/service.py 的 receive_analyst_signature 在資格與資產 I/O、研究權限重讀後，依 request.signer_id、原憑證與標的再查 _signing_denial。research/service.py 的承辦與覆核檢查保持獨立。資格來源暫缺保留成功證據待查，確定失效隔離並允許交接。 | 514104e3 exit 1，單筆和批次 accepted，原事件重驗 1/1/1。a3d17340e9c2c9b1e91895b754d09102e5b42a5b exit 0，3 過。單筆與重驗 1/0/0，兩項批次 2/0/0，稽核均指向本人原請求及 PEOPLE_INSTRUMENT_CONFLICT。 |
+| `signature_key_reservation` | docs/09-api-events.md §5.2。M07 service.py 的 request_analyst_signature 於預查與 reserve 共用 lookup。預約、摘要、原 ID、版本及稽核一起提交。finalize 查歸屬並禁止覆寫。_flag_unknown_signature_request 留下查原筆依據及 503 收據。postgres_repository.py 的 _COMMANDS 載入內部預約。 | a3d17340 exit 1，建立中、回覆遺失各多收一筆 202，正常 1 過。1ea3a0e11c2a042ec5304bec51bdbcea9e876b7d exit 0，3 過。異文均 409，原筆查成立並回呼後 1/1/1，異鍵第二份才達 2/1/1。 |
+| `signature_key_reservation and lost` | 追加核對同文重播。M07 domain.py、service.py、http.py 只在回傳時標記錯誤副本，保留狀態碼、錯誤碼與查原筆提示。 | fd83b85fd75372faa6525bbb0896f97061564b01 加標頭斷言 exit 1，503 缺 Idempotency-Replayed。9f348b56 執行 `late_signer_conflict or signature_key_reservation`，6 過、192 未選，exit 0，202 與 503 重播均帶 true。 |
+
+### 第十二輪回歸與驗收範圍
+
+```bash
+run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+run_research_tests -p tests.modules.research.lock_trace qa/test_ux_v5_research.py qa/test_ux_v5_foundation.py qa/test_ux_v4_people.py tests/modules/research/test_ux5_review_subflow_behavior.py -k 'late_signer_conflict or signature_key_reservation or uc07_a or uc07_b or uc07_d or repair_original_callback or query_during_creation or direct_review_authority or candidate_replacement_at_publication or research_rejection_does_not_stop_or_recall_publication or eligibility_expires_between or second_review_is_asked or reject_blocks_scope or failed_callback_after_lookup or revision_reverify or expiry_after_lookup'
+run_research_tests qa/test_ux_v5_research.py qa/test_ux_v5_foundation.py -k 'repair_original_callback or query_during_creation or frozen_conflict or research_rejection_does_not_stop_or_recall_publication or uc07_b_n01 or uc07_b_second_attempt or timed_out_item'
+node --test --test-name-pattern='frozen compliance|source replacement requires' tests/modules/{research/ux5-research-page,report_signature/ux5-signing-outcome}.test.mjs
+run_research_tests --collect-only tests/modules/report_signature/test_ux5_postgres_recovery.py
+python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py
+git diff --check origin/dev...HEAD
+```
+
+| 項目 | 結果、限制與後續 |
+|---|---|
+| M07、畫面選測 | 9f348b56 M07 73 過，Node 3 過，exit 0。合成 JSDOM 覆蓋凍結覆核衝突與來源取代。Python 有 Starlette TestClient 棄用警告。各組有重疊，不加總。 |
+| 持久化 | fd83b85f 僅收集 PG 66 案，包含 tests/modules/report_signature/test_ux5_postgres_recovery.py 的 test_signature_key_reservation_survives_restart，未執行。database/proposals/ux-v5/research/report-signature-persistence-contract.md 記錄預約與結果分開新增。舊版完成收據可重播，舊版未知且未留鍵者無從回填，須原筆對帳。收據保留期須涵蓋待查期。 |
+| 契約 | fd83b85f 文件、契約、SQL 語法 exit 0，14 模組 263 案，372 操作、723 schemas、82 事件、676 正例、681 反例、14 檔 2819 筆 SQL。整份 PR 含 API 增量，本輪無 API schema、事件或正式 migration 變更。 |
+| operational_acceptance_sha | 待同候選獨審、完整 CI、合併及營運驗收。依協作指南 §0.7，PG／RLS 與正式 runtime 留 hosted 驗。尚無真實供應商證據，簽署方式與覆核政策待核定。 |
+| ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 及完整流程驗收。本機未啟動開發、預覽、瀏覽器測試伺服器或 Compose。 |
+| 跨模組與上輪回歸 | fd83b85f 啟動含 lock_trace 的選測，54 過、216 未選，exit 0，104 組鎖序無環。這組載入的是補錯誤回應標頭前的程式。9f348b56 重跑受影響的逾時、待查、批次及前輪案例，16 過、211 未選，exit 0。上輪 385 案全集的 136 組鎖序中 9 組成環，含 recovery/sources.py 與 M07，本次未重跑全集，不能排除風險。 |
