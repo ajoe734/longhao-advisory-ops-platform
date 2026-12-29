@@ -452,6 +452,7 @@ def test_policy_is_current_at_decision_preview_receipt_and_recheck(service, sour
     sources.policy = policy
     service.execute(REVIEW, CHECKER)
     preview = service.preview(OPS, QUOTE)
+    assert preview.pop("customer_id") == "customer"
     assert preview == service.get(SALES, QUOTE).customer_preview(now=START, policy=policy)
     assert "internal cost floor" not in str(preview)
     sources.receipts["accept"] = VerifiedReceipt(

@@ -315,7 +315,7 @@ def test_internal_and_preview_projections_are_separate(client, path, service, so
     assert "etag" not in response.headers
     assert response.json() == service.preview(OPS, QUOTE)
     assert response.json().keys() == {
-        "quote_id", "version", "service_code", "service_scope", "fixed_price", "billing_interval",
+        "customer_id", "quote_id", "version", "service_code", "service_scope", "fixed_price", "billing_interval",
         "relationship", "service_start", "service_end", "start_condition", "withdrawal_condition",
         "valid_from", "valid_until",
     }

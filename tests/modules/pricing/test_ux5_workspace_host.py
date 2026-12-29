@@ -1059,7 +1059,8 @@ def test_the_contact_rules_of_m10_block_a_new_offer(desk):
         try:
             restrict()
             assert desk.view(case)["case"]["contact_block"] == code
-            assert refused(desk.propose(case), 409, "QUOTE_PLAN_BLOCKED")["detail"] == "contact_restricted"
+            expected = code if code == "opportunity_terminal" else "contact_restricted"
+            assert refused(desk.propose(case), 409, "QUOTE_PLAN_BLOCKED")["detail"] == expected
         finally:
             crm.replace_for_test(original)
     assert desk.quote_step(case, SALES).status_code == 201
@@ -1483,7 +1484,8 @@ def test_sales_pick_one_filed_original_and_a_return_names_the_items_to_change(de
     assert desk.quote_step(case, CHECKER).json()["status"] == "returned"
     assert desk.send(SALES, "GET", "/quotes/" + case.quote).json()["returned_fields"] == ["amount", "start_condition"]
     desk.file_terms(case, amount="37000.00")
-    refused(desk.quote_step(case, SALES), 409, "QUOTE_DECISION_INVALID")  # one named item is unchanged
+    assert desk.view(case)["quote"]["options"][0]["unchanged"] == ["start_condition"]
+    refused(desk.propose(case), 409, "QUOTE_DECISION_INVALID")  # one named item is unchanged
     desk.file_terms(case, amount="37000.00", start_condition="原約期滿次日開始")
     [option] = desk.view(case)["quote"]["options"]
     assert {d["field"]: (d["before"], d["after"]) for d in option["diff"]}["amount"] == ("38000.00", "37000.00")
@@ -1627,6 +1629,67 @@ def test_the_same_cases_pass_from_the_formal_entry_with_the_steward_patch(tmp_pa
 
 
 # Bridge for ux5-workspace-browser.mjs
+
+
+def effective_conversion(desk, case):
+    desk.receipt(case, "delivered")
+    desk.receipt(case, "accepted")
+    seed = ExistingApplication(desk, desk.apply_for(case))
+    contract = synthetic_seed.onboard_customer(seed, desk.config, "member-a", "合成原契約會員", "+886900008620")
+    desk.member.pop("next_application")
+    tenant = desk.world.tenant_id
+    assert desk.world.modules["M02"].repository.snapshot().contracts[tenant, contract["contract_id"]].status == "effective"
+
+    def convert(state):
+        state.opportunities[tenant, case.id].status = "converted"
+
+    desk.world.modules["M10"].repository.atomic(convert)
+
+
+def test_effective_conversion_has_no_sales_warning(tmp_path):
+    desk = Desk(tmp_path / "effective.sqlite3")
+    with desk.client:
+        check_effective_conversion(desk)
+
+
+def check_effective_conversion(desk):
+    case = desk.renewal("converted")
+    effective_conversion(desk, case)
+    quote = desk.view(case, OPS)["quote"]
+    reply = desk.send(OPS, "GET", f"/quotes/{case.quote}/acceptance", version=desk.stored(case).version).json()
+    assert reply["contract_impact"] == quote["contract_impact"] == "contract_review"
+    assert "blocked" not in reply and quote["standing"]["blocked"] is None
+
+
+@pytest.mark.parametrize("persona", [SALES, OTHER])
+def test_operator_with_sales_role_only_sees_assigned_internal_data(desk, monkeypatch, persona):
+    case = desk.offered("dual", sent=False)
+    desk.assess(case, "better")
+    authenticate = desk.runtime.authenticator.authenticate
+
+    def dual(request):
+        actor = authenticate(request)
+        return replace(actor, roles=frozenset({"sales", "contract_operator"}))
+
+    monkeypatch.setattr(desk.runtime.authenticator, "authenticate", dual)
+    view = desk.view(case, persona)
+    quote = view["quote"]
+    assigned = persona == SALES
+    assert bool(view["plans"]) == bool(view["assessment"]) == ("band" in quote) == assigned
+    assert ("options" in quote) == assigned
+    assert set(quote["allowed_actions"]) == ({"preview_quote", "check_accepted_quote", "send_quote"}
+        | ({"create_quote", "read_quote", "revise_quote"} if assigned else set()))
+    assert desk.send(persona, "GET", "/quotes/" + case.quote).status_code == (200 if assigned else 403)
+
+
+def test_operator_sees_actual_recipient(desk):
+    case = desk.offered("recipient", sent=False)
+    quote = desk.view(case, OPS)["quote"]
+    preview = desk.send(OPS, "GET", f"/quotes/{case.quote}/preview").json()
+    assert desk.quote_step(case, OPS).is_success
+    customer, document = desk.provider.sent[desk.stored(case).snapshot.digest]
+    assert preview.pop("customer_id") == quote["customer_id"] == customer == desk.member["customer_id"]
+    assert preview == document
 
 
 def scenario(desk, name):

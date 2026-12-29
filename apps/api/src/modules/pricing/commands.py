@@ -680,7 +680,7 @@ class QuoteCommands:
                 self._gate(scope, terms, now, plan)
                 self._check_refusals(tx, scope, terms)
                 self._check_need(scope, quote)
-                return document
+                return {"customer_id": scope.customer_id, **document}
             except PlanBlocked as exc:
                 raise PlatformError(409, "QUOTE_PREVIEW_UNAVAILABLE", str(exc)) from exc
             except ValueError as exc:
@@ -718,12 +718,15 @@ class QuoteCommands:
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION")
             terms = quote.snapshot.terms
             application = self.application(quote.snapshot) if quote.consented else {}
-            plan = self._authority.plan(scope, terms) if quote.consented else None
+            established = application.get("contract_impact") == "contract_review"
+            plan = self._authority.plan(scope, terms) if quote.consented and not established else None
             policy, now = self._policy_and_time(scope, terms)
             try:
                 status = quote.status(now=now, policy=policy)
                 if status != "accepted":
                     return {"accepted": False, "status": status}
+                if established:
+                    return {"accepted": True, "status": status, **application}
                 self._gate(scope, terms, now, plan)
                 self._check_refusals(tx, scope, terms)
             except PlanBlocked as exc:

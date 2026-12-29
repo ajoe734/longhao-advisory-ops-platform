@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import logging
 from hashlib import sha256
@@ -326,6 +326,8 @@ class _QuoteAuthority:
         self._check_need(case, terms)
         if case.preceding_state != "effective":
             raise PlanBlocked("contract_not_effective")
+        if case.contact_block == "opportunity_terminal":
+            raise PlanBlocked("opportunity_terminal")
         return case.contact_block is None, case.active_services
 
     def plan(self, scope, terms):
@@ -416,6 +418,8 @@ class PricingHost:
         scope = self._authority.bind(case, quote_id)
         view = {"scope": _boundary(actor, case), "quote_id": str(quote_id), "actor_type": "human",
                 "allowed_actions": list(dict.fromkeys(a for r in _ACTIONS if r in actor.roles for a in _ACTIONS[r]))}
+        if "contract_operator" in actor.roles:
+            view["customer_id"] = scope.customer_id
         commands = self.services.quotes
         with self._sources.quote_repository.read(actor, quote_id) as tx:
             quote, maker = tx.load() or (None, case.owner_actor_id)
@@ -438,14 +442,14 @@ class PricingHost:
                          for name in ("revise_quote", "withdraw_quote")}
             view |= {"current": {"quote_id": str(quote_id), "version": quote.version, "etag": f'"{quote.version}"',
                                  "number": q.number, "digest": q.digest}, "status": status,
-                     "standing": self._standing(scope, quote, status, delivery, clarifications)}
+                     "standing": self._standing(scope, quote, status, delivery, clarifications, application)}
             # A trial stays a trial after the policy is approved. Only a new version can be offered.
             view |= self._limits(actor, scope, q.terms, policy if policy == q.policy else None, now)
             if quote.consented:
                 view["contract_impact"] = application.get("contract_impact", "verify_before_action")
                 if "application_id" in application:
                     view["application_id"] = application["application_id"]
-        if refused:
+        if refused and view.get("contract_impact") != "contract_review":
             view["refused"] = True
         if "sales" in actor.roles and actor.actor_id == scope.owner_actor_id:
             if hold := holds.get("revise_quote"):
@@ -465,10 +469,10 @@ class PricingHost:
                 **({"band": {"approver": band.approver, "exceeds": band.exceeds}} if shown else {})}
 
     def _standing(self, scope: QuoteScope, quote: Quote, status: str, delivery: str | None,
-                  clarifications: list[dict]) -> dict:
+                  clarifications: list[dict], application: dict) -> dict:
         """What every role may know about this version. No internal reason, band, cost or forecast."""
         terms = quote.snapshot.terms
-        selling = status in ("pending_approval", "scheduled", "awaiting_customer", "accepted", "unknown")
+        selling = application.get("contract_impact") != "contract_review" and status in ("pending_approval", "scheduled", "awaiting_customer", "accepted", "unknown")
         return {
             "document": quote.snapshot.document(), "delivery": delivery,
             "valid_from": terms.valid_from.isoformat(), "valid_until": terms.valid_until.isoformat(),
@@ -495,6 +499,12 @@ class PricingHost:
                 "operation": "create_quote", "opportunity_id": scope.opportunity_id}
             document = customer_terms(str(quote_id_for(scope.tenant_id, scope.opportunity_id)),
                                       snapshot.number + 1 if snapshot else 1, terms)
+            if quote and quote.review and quote.review.action == "return":
+                unchanged = [name for name in quote.review.fields
+                             if getattr(snapshot.terms, name) == getattr(terms, name)]
+                if unchanged or terms == snapshot.terms:
+                    options.append({"kind": case.quote_kind, "unchanged": unchanged, "document": document})
+                    continue
             options.append({
                 "kind": case.quote_kind, "work": {**work, "terms_ref": ref, "document": document},
                 "diff": [{"field": name, "before": str(getattr(snapshot.terms, name)), "after": str(value)}
@@ -618,6 +628,8 @@ def _workspace_router(authenticator, cases: CaseReader | None, host: PricingHost
             },
             "plans": None, "assessment": None, "quote": None, "unavailable": [],
         }
+        if case.owner_actor_id != actor.actor_id and "sales" in actor.roles:
+            actor = replace(actor, roles=actor.roles - {"sales"})
         internal = not actor.roles.isdisjoint({"sales", "sales_supervisor"})
         for name in ("plans", "assessment", "quote") if internal else ("quote",):
             try:

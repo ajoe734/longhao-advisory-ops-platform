@@ -445,6 +445,7 @@ def test_b_n01_a_forecast_stays_inside_and_the_customer_sees_only_the_fixed_term
         assert ok(case.create(), 201)["status"] == "pending_approval"
         assert ok(case.review(reason="續約機率 0.5，成本底線 970"))["status"] == "awaiting_customer"
         assert ok(case.preview()) == {
+            "customer_id": case.customer,
             "quote_id": case.id, "version": 1, "service_code": "synthetic-advisory",
             "service_scope": "研究說明與風險討論", "fixed_price": {"amount": "1200", "currency": "TWD"},
             "billing_interval": "year", "relationship": "parallel", "service_start": "2027-01-01",
@@ -644,7 +645,9 @@ def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
         deliver(*args)
     assert deliver(*args, recover=True) == "sent"
     assert deliver(*args) == "sent"  # redelivery of the outbox event is lookup-only
-    assert host.provider.sent[case.digest] == (case.customer, ok(case.preview()))
+    preview = ok(case.preview())
+    assert preview.pop("customer_id") == case.customer
+    assert host.provider.sent[case.digest] == (case.customer, preview)
     ok(case.receipt("sent"))
     assert deliver(*args, recover=True) == "sent"
     assert not case.accepted()
