@@ -77,6 +77,56 @@ class Receipt(unittest.TestCase):
         with self.assertRaises(ValueError):
             k.write_evidence("recover", dict(row, after={"count":2}), [replay], trace)
 
+    def test_writes(self):
+        import json
+        endpoint = "/api/v1/analytics/"
+        confirmed = dict(state="confirmed", work_id="work-1")
+        first = dict(step="N01-4", path=endpoint+"improvements/submit", method="POST",
+                     actor="sales-supervisor", key="first", match='"1"', status=200,
+                     response=confirmed, body=json.dumps(dict(expected_version=1, idempotency_key="first",
+                                                            selection={"record_id":"a"})))
+        trace = dict(http=[first])
+        before = dict(outbox=["e"])
+        row = dict(text="work-1", before=before, after=dict(outbox=["e","new"]))
+        for name in ("dispatch", "conflict", "unknown"):
+            request = dict(first, step=name, key=name)
+            payload = dict(json.loads(first["body"]), idempotency_key=name)
+            evidence = row
+            if name == "dispatch":
+                request.update(path=endpoint+"data-gaps/dispatch", actor="finance-operator")
+                payload = dict(expected_version=1, idempotency_key=name, scope="economics",
+                               module="M14", owner_id="test-owner", gap_summary="補同期成本清冊")
+            elif name == "conflict":
+                request.update(status=409, response=dict(code="CONFLICT"))
+                evidence = dict(row, after=before)
+            else:
+                request.update(match='"2"', lost=True, response=dict(confirmed, work_id="work-2"))
+                payload.update(expected_version=2)
+            request.update(body=json.dumps(payload))
+            k.write_evidence(name, evidence, [request], trace)
+            for change in (dict(actor="sales"), dict(key=None), dict(match=None), dict(status=500),
+                           dict(lost=name!="unknown"), dict(match='"9"')):
+                with self.subTest(name=name, change=change), self.assertRaises(ValueError):
+                    k.write_evidence(name, evidence, [dict(request, **change)], trace)
+            with self.assertRaises(ValueError):
+                k.write_evidence(name, dict(evidence, after=row["after"] if name=="conflict" else before),
+                                 [request], trace)
+            bad = dict(scope="forecast") if name=="dispatch" else dict(expected_version=2 if name=="conflict" else 1)
+            altered = dict(payload, **bad)
+            with self.assertRaises(ValueError):
+                k.write_evidence(name, evidence, [dict(request, body=json.dumps(altered),
+                                  match=f'"{altered["expected_version"]}"')], trace)
+        del first["match"]
+        with self.assertRaisesRegex(ValueError, "If-Match"):
+            k.write_evidence("N01-4", row, [first], trace)
+
+    def test_quality_only_in_comparison(self):
+        result = "可比較 · 基期 0 → 觀察期 1 · 差額 1"
+        row = dict(id="N01-5", text="退款完成時間 留存 客訴 貢獻 " + result, comparison=result)
+        self.assertEqual(k.missing(row), ["留存", "客訴", "退款", "貢獻"])
+        with self.assertRaises(ValueError):
+            k.missing(dict(row, comparison=result+" 留存 客訴 退款 貢獻"))
+
     def test_denied_requires_distinct_retry(self):
         first = dict(method="GET", path="/api/v1/analytics/metrics", actor="sales", status=403,
                      response=dict(code="ANALYTICS_ACCESS_DENIED"), query=dict(period_start="2026-12-10"),
