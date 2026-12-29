@@ -7926,8 +7926,8 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
                     self.assertIsNone(self.round())
                 card = self.card("MIDDLE")
                 counts, objected = given == "after", state == "CHANGES_REQUESTED"
-                # Without the log an earlier review cannot be told from one between the handoff and a reassignment.
-                unclear = given in ("same second", "no time") or (given == "before" and not logged)
+                # Without the log it is still known: the bus saw the earlier handoff after that review was submitted.
+                unclear = given in ("same second", "no time")
                 self.assertEqual("MIDDLE" in self.merged(),
                                  (approved or (counts and state == "APPROVED")) and not (objected and (counts or unclear)))
                 self.assertEqual(card["status"] == "in_progress", counts and objected)

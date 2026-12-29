@@ -3144,9 +3144,10 @@ def note_handoff(
             new.append({"candidate_sha": commit, "from": at.isoformat(), "to": at.isoformat(), "saved": saved})
     while new and new[-1]["candidate_sha"] != sha and not new[-1]["saved"]:
         new.pop()
+    last_known = _parse_iso(kept[-1]["to"]) if kept else None
     unlogged = [
         at for at, sender in listed
-        if at and at <= seen_at and not (earlier and at <= earlier) and (at, sender) not in senders]
+        if at and at <= seen_at and not (earlier and at < earlier) and at != last_known and (at, sender) not in senders]
     if new and new[-1]["candidate_sha"] == sha:
         current = new.pop()
         if not current["saved"]:
