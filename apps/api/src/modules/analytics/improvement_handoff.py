@@ -751,6 +751,7 @@ class ImprovementHandoff:
                     if before.currency and before.currency == after.currency and before.contribution and after.contribution:
                         contribution_delta = decimal_wire(Decimal(after.contribution) - Decimal(before.contribution))
                     if work.selection.metric == "service_cost_per_customer" and (
+                        not before.statement_version or not after.statement_version or
                         policy_state != "approved" or before.total_cost is None or after.total_cost is None
                         or not before.currency or before.currency != after.currency
                     ):

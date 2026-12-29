@@ -2296,15 +2296,16 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
             at = datetime(2026, period.start.month, 10, tzinfo=UTC)
             ev = Evidence("M14", "posted_revenue", f"rev-{period.start.month}", at, "1")
             ledger = tuple(
-                LedgerRow("recognized", f"r-{period.start.month}-{chain}", at, Decimal("2000"), "TWD", ev, chain)
+                LedgerRow("recognized", f"r-{period.start.month}-{chain}", at, Decimal("2000"), "TWD", replace(ev, id=f"{ev.id}-{chain}"), chain)
                 for chain in CHAINS
             )
             weights = (("online_model", 1), ("standard_advisory", 1), ("guided_member", 1))
             costs = tuple(
-                CostInput(f"{cat}-{period.start.month}", at, cat, Decimal("150"), "TWD", weights, ev)
+                CostInput(f"{cat}-{period.start.month}", at, cat, Decimal("600" if period.start.month == 1 else "450"), "TWD", weights,
+                          replace(ev, resource="cost", id=f"cost-{period.start.month}-{cat}"))
                 for cat in ("shared_research", "ai", "data", "labor", "fulfilment")
             )
-            return EconomyInput(ledger, costs, (), frozenset({"recognized"}), "synthetic_cost_statement")
+            return EconomyInput(ledger, costs, (), frozenset({"recognized"}), "synthetic_cost_statement", statement_version="cost-v1")
 
     svc_bad = AnalyticsService(_MultiFacts(4), _MultiFacts(4), clock=lambda: now, policy=approved_policy)
     svc_good = AnalyticsService(_MultiFacts(0), _MultiFacts(0), clock=lambda: now, policy=approved_policy)
@@ -2383,6 +2384,22 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
     assert ok_cost.baseline.accounting.evidence_digest != ok_cost.followup.accounting.evidence_digest
     assert ok_cost.contribution_delta is None and ok_cost.followup.accounting.refunded is None
     assert ok_cost.state == "comparable" and ok_cost.comparable is True and ok_cost.target_met is True
+    class StatementFacts(_MultiFacts):
+        def economy(self, tenant, period):
+            inputs = super().economy(tenant, period)
+            if period.start.month == 3 and fault == "cost":
+                return replace(inputs, costs=inputs.costs[:-1])
+            if period.start.month == 3 and fault == "version":
+                return replace(inputs, statement_version="other")
+            return replace(inputs, complete_ledger_kinds=frozenset({"recognized", "refunded", "commission_paid"}))
+
+    for fault in ("none", "cost", "version"):
+        svc = AnalyticsService(StatementFacts(), None, clock=lambda: now, policy=approved_policy)
+        result = ImprovementHandoff(svc, work_port=_RawWorkPort(work_cost)).compare(fin, {"work_id": "w-cost"})
+        if fault == "none":
+            assert result.contribution_delta == "750" and result.followup.accounting.refunded == "0"
+        else:
+            assert not result.comparable and result.target_met is None and result.contribution_delta is None
     for bad_cost_target in ("-10", "800.1234567", "8e2"):
         wc = ImprovementWorkRecord.model_validate({**work_cost.model_dump(), "target": bad_cost_target})
         rc = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(wc)).compare(
