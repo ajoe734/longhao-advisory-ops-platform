@@ -409,7 +409,8 @@ export async function serviceFlow(ui) {
   // UC-14-E.
   await ui.open("desk", operator, "/support");
   await ui.click(AREA, "會員活動");
-  await ui.click('[aria-label="會員活動履約"] .m13-table tbody button');
+  const activities = '[aria-label="會員活動履約"]';
+  await ui.click(activities, "合成會員投資展望說明會");
   const roll = '[aria-label="選中活動"]';
   await ui.fill(roll + ' [name="attendance"]', "attended");
   await ui.fill(roll + " fieldset label:nth-of-type(3) select", "declined");
@@ -419,6 +420,21 @@ export async function serviceFlow(ui) {
   await ui.see(roll, "僅保存履約成果，不派銷售案");
   await ui.see(roll, "依現場簽到");
   await ui.shot("activity", roll);
+  await ui.click(activities, "合成會員交流會");
+  await ui.fill(roll + ' [name="attendance"]', "attended");
+  await ui.fill(roll + " fieldset label:nth-of-type(3) select", "granted");
+  await ui.fill(roll + ' [name="consent"]', desk.consent);
+  await ui.fill(roll + ' [name="evidence"]', desk.signed_in);
+  await ui.fill(roll + ' [name="reason"]', "已核對簽到及聯絡意願");
+  await ui.click(roll, "登錄本次紀錄");
+  await ui.click(roll, "受理活動後聯絡");
+  const intake = roll + " details[open] form";
+  await ui.fill(intake + ' [name="subject"]', "交流會後續需求");
+  await ui.fill(intake + ' [name="description"]', "會員要求聯絡說明服務內容");
+  await ui.shot("activity-intake", intake);
+  await ui.click(intake, "建立案件");
+  await ui.see(".screen", "交流會後續需求");
+  await ui.shot("activity-created", '[aria-label="原始問題"]');
 }
 
 /** Runs inside the page. What a person can read and press, and whether the layout fits the window without covering a field. */

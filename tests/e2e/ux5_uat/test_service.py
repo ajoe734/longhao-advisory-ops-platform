@@ -569,6 +569,7 @@ FLOW_FAULTS = {
     "due_moved": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(due_kept=False)),
     "second_duty": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["review"].update(cases=2)),
     "counted_as_done": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(fulfillments=1)),
+    "wrong_consent": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["follow"].update(consent_matches=False)),
     "sale": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["activity"].update(sales_unchanged=False)),
     "stale_tab_saved": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["handed"]["progress"].append("不應覆寫")),
     "refund_closed": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["refund"].update(refund="closed")),
@@ -603,6 +604,9 @@ def test_reject_flow_write(tmp_path, observations, index):
         early=early,
         naive=lambda row, *_: row.update(at=datetime.fromisoformat(row["at"]).replace(tzinfo=None).isoformat()),
     )
+    if receipt.SERVICE_WRITES[index][4] is None:
+        faults["target"] = lambda row, *_: row.update(path=row["path"] + "/unexpected-id")
+        faults["version"] = lambda row, *_: row.update(etag='"1"')
     for name, change in faults.items():
         folder = tmp_path / name
         folder.mkdir()

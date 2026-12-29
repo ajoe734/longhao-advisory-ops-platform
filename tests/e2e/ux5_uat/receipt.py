@@ -1131,7 +1131,9 @@ SERVICE_FLOW = (
      ["暫估成本1160TWD（費用未結，非實際成本）", "預算900", "實際未結"],
      # The analyst did this work. Someone else reading it is never offered a correction.
      ["實際成本1160", "校正工時"], []),
-    ("activity", "desk", "service-agent", None, ["已出席・不同意・依現場簽到", "僅保存履約成果，不派銷售案"], ["可受理活動後聯絡"], []),
+    ("activity", "desk", "service-agent", None, ["已出席・不同意・依現場簽到", "僅保存履約成果，不派銷售案"], ["受理活動後聯絡"], []),
+    ("activity-intake", "desk", "service-agent", None, ["已出席・同意後續聯絡・已核對簽到及聯絡意願", "受理活動後聯絡", "建立案件"], [], []),
+    ("activity-created", "desk", "service-agent", "follow", ["交流會後續需求", "已同意的活動後聯絡", "會員要求聯絡說明服務內容"], [], []),
 )
 # The whole path of each command. "source" is the stored work entry that a correction replaces.
 SERVICE_PATHS = dict(
@@ -1141,6 +1143,7 @@ SERVICE_PATHS = dict(
     correct_fulfillment_time=SERVICE_BASE + "/{id}/fulfillments/{source}/corrections",
     resolve_service_case=SERVICE_BASE + "/{id}/resolution",
     reopen_service_case=SERVICE_BASE + "/{id}/reopen",
+    create_service_case=SERVICE_BASE,
     record_activity_attendance="/api/v1/service-activities/{id}/attendance",
 )
 # Every write the server received: stage, actor, operation, target, version it was based on, status, replay of the row before it.
@@ -1158,6 +1161,8 @@ SERVICE_WRITES = (
     ("desk", "service-agent", "reopen_service_case", "done", 5, 200, False),
     ("desk", "service-agent", "resolve_service_case", "silent", 2, 200, False),
     ("desk", "service-agent", "record_activity_attendance", "activity", 1, 200, False),
+    ("desk", "service-agent", "record_activity_attendance", "willing", 1, 200, False),
+    ("desk", "service-agent", "create_service_case", "follow", None, 201, False),
 )
 SERVICE_FAULTS = [["lost", "POST", "/annual-review"], ["dropped", "POST", "/progress"],
                   ["dropped", "GET", "/interactions?limit=25"], ["lost", "POST", "/resolution"]]
@@ -1179,6 +1184,8 @@ def service_outcomes():
                    refund=case("assigned", refund="reconciliation_required"),
                    done=case("reopened", resolutions=["service_provided"], minutes=[[15, 18, "扣除等待轉接三分鐘"], [14, 18, "再扣除誤計一分鐘"]]),
                    silent=case("resolved", resolutions=["customer_no_response"]),
+                   follow=dict(state="new", origin="consented_event_followup", attendance="attended",
+                               agreement="granted", customer_matches=True, consent_matches=True),
                    activity=dict(attendance="attended", follow_up="declined", revisions=1, sales_unchanged=True)))
 
 
@@ -1226,7 +1233,7 @@ def service_flow(folder, trace, world, evidence):
         at = datetime.fromisoformat(row["at"])
         require([row[k] for k in ("stage", "actor", "method", "operation", "status")] == [stage, actor, "POST", operation, status]
                 and row["replayed"] is replayed and row["path"] == SERVICE_PATHS[operation].format(id=case, source=source)
-                and row["key"] and row["etag"] == f'"{version}"'
+                and row["key"] and row["etag"] == (None if version is None else f'"{version}"')
                 and at.utcoffset() is not None and earliest <= at <= end, "wrong service flow write")
         earliest = at
         previous = world["http"][i - 1]
