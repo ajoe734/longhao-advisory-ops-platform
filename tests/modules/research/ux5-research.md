@@ -1044,3 +1044,11 @@ run_research_tests qa/test_ux_v5_research.py -k 'retry_evidence or retry_assignm
 `_check_readability_fault` 在合成報告存取端第一次（建單前無 job）或第二次（送前已有 job）讀取注入單次錯誤，記錄合成通道實際呼叫，送前案例比對 job 與 message ID。推進 M09 測試時鐘 3 秒跨過 _fail_job 首次 2 秒退避，再跑 6 次 tick，未改佇列或強制到期。S07.2 仍須分辨交付等待與已送達。
 
 待 Supervisor 核對並加入 `apps/api/src/modules/legendflow_delivery/plugin.py` 與 `apps/api/src/modules/legendflow_delivery/service.py`。guard_delivery.readable 的 OSError 分支會吞掉 TimeoutError。建單須讓 prepare_dispatch 的暫時失敗進入 M09EventConsumer.consume 的 retry 分支，送前須經 mark_sending 重驗租約後保留同一工作重試，不能將摘要不符的終態重新排程。另需回歸 report_readable 在重新傳送及授權檢查的呼叫端。未交審，operational_acceptance_sha 與 ux_v5_acceptance_report 仍待同版驗收，未執行瀏覽器或外部整合。
+
+#### UC-07-C 第 1 項，逾時後內容變動
+
+在 3c6a282c818149457d1996770274881e4b5d17c8 上新增 qa/test_ux_v5_research.py 的 test_retry_readability_rejects_changed_digest。基底 640649903569935fa3451967f363dddb0c3f2010，測試提交 ba2c957d5a7ba1a118014d522355e7049fcb46d4。沿用前述 run_research_tests，合成存取端在建單或送前逾時一次，之後固定回傳不符的摘要。
+
+`run_research_tests qa/test_ux_v5_research.py -k 'retry_readability or digest_mismatch_stays_suppressed'` 執行 26.88 秒，exit 1，2 過、4 敗、90 未選，一則 Starlette 棄用警告。直接摘要不符兩例過。逾時後內容正確兩例仍被 suppressed。新兩例雖零送出，但跨退避後讀取總次數仍各為 1、2，均停在逾時那次，未重驗變動摘要。修復須同時通過六例。
+
+M09 service.py 的 _check_original_link 已將 DomainError 轉為 unavailable，重新傳送檢核亦捕捉 DomainError 並停止。prepare_dispatch 與送前 mark_sending 仍需區分相依服務逾時與確定拒絕。origin/dev eae02b94f4511613b7f58ab04f462a0bb86a3b3a 自共同基底未變更 M09，UX5-DELIVERY-DEV-20 的可寫範圍未含上述兩檔。待 Supervisor 依 §0.7 核對並擴原卡範圍。本輪僅測試及證據，未改產品、介面、契約或 migration。未執行瀏覽器、PG 或外部供應商驗收。兩項 required_acceptance 仍待同版驗證。
