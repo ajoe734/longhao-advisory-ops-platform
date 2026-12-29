@@ -32,14 +32,15 @@ if (process.argv.includes("--component")) {
   const data = JSON.parse(readFileSync(0,"utf8"));
   const load = createRequire(resolve("apps/admin/package.json"));
   const {JSDOM} = load("jsdom");
-  const {build} = await import("node:url").then(({pathToFileURL})=>
-    import(pathToFileURL(load.resolve("vite").replace(/index\.cjs$/, "dist/node/index.js")).href));
+  const {build} = load("vite");
+  // Vite resolves lib.entry with the native separator before resolveId.
   const entry = resolve("apps/admin/src/kpi-probe.tsx").replaceAll("\\","/");
+  const isEntry = id=>id.replaceAll("\\","/")===entry;
   const output = await build({
     root:resolve("apps/admin"), configFile:false, logLevel:"error",
     define:{"process.env.NODE_ENV":'"production"'},
-    plugins:[{name:"component-probe", resolveId:id=>id===entry ? entry : null,
-      load:id=>id===entry ? `
+    plugins:[{name:"component-probe", resolveId:id=>isEntry(id) ? entry : null,
+      load:id=>isEntry(id) ? `
         import { createRoot } from "react-dom/client";
         import { AnalyticsWorkbench } from "./features/analytics/AnalyticsWorkbench";
         import { createImprovementHttpPort, createDataGapHttpPort } from "./features/analytics/AnalyticsImprovementHttpPort";
