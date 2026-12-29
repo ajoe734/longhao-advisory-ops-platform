@@ -45,7 +45,7 @@ export function check(row) {
   const path = "/api/v1/commissions/";
   const body = JSON.parse(first.body || "{}");
   const result = JSON.parse(first.result);
-  need(r.length === (s === "unknown" ? 2 : 1), "請求次數");
+  need(r.length === (s === "unknown" ? 2 : s === "refund" ? 5 : 1), "請求次數");
   if (isTrial(s)) {
     need(
       first.path === path + "previews" &&
@@ -101,17 +101,66 @@ export function check(row) {
   } else {
     need(first.method === "GET" && first.status === 200, "讀取原件");
     if (s === "refund") {
+      const reads = [first, r[2], r[4]];
+      const writes = [r[1], r[3]];
       need(
-        first.path === path + "refunds/" + d.refund + "/trace" &&
-          result.items?.length === 2 &&
-          result.items.every(
-            (x) =>
-              x.original_payout_batch_id === d.batch &&
+        reads.every(
+          (q, i) =>
+            q?.method === "GET" &&
+            q.path === path + "refunds/" + d.refund + "/trace" &&
+            q.status === 200 &&
+            q.after.adjustments === i &&
+            JSON.parse(q.result).items?.filter((x) => x.adjustment).length ===
+              i,
+        ),
+        "原批次查回順序",
+      );
+      need(
+        result.items?.length === 2 &&
+          new Set(result.items.map((x) => x.original_entry_id)).size === 2 &&
+          result.items
+            .map((x) => x.proposed_adjustment.amount)
+            .sort()
+            .join(",") === "-15,-35" &&
+          new Set(writes.map((q) => q?.headers?.["idempotency-key"])).size ===
+            2 &&
+          writes.every((q, i) => {
+            if (
+              q?.method !== "POST" ||
+              q.path !== path + "adjustments" ||
+              !q.headers["idempotency-key"] ||
+              q.status !== 201
+            )
+              return false;
+            const command = JSON.parse(q.body),
+              created = JSON.parse(q.result);
+            const x = result.items.find(
+              (item) => item.original_entry_id === command.original_entry_id,
+            );
+            const saved = JSON.parse(reads[2].result).items.find(
+              (item) => item.original_entry_id === command.original_entry_id,
+            );
+            return (
+              x &&
+              saved?.adjustment?.id === created.id &&
+              created.id &&
+              created.payroll_offset_allowed === false &&
+              created.original_recipient_id === x.original_recipient_id &&
+              created.original_payout_batch_id === d.batch &&
+              command.refund_id === d.refund &&
+              command.evidence_asset_id === d.receipt &&
+              command.attributable_recognition_id === x.recognition_id &&
+              command.adjustment_amount.amount ===
+                x.proposed_adjustment.amount &&
+              command.adjustment_amount.currency === "TWD" &&
+              q.after.adjustments === i + 1 &&
+              saved.original_policy_id === d.policy &&
+              saved.original_payout_batch_id === d.batch &&
               text.includes(d.batch) &&
-              x.adjustment &&
-              Number(x.proposed_adjustment.amount) < 0 &&
-              text.includes(x.proposed_adjustment.amount),
-          ),
+              text.includes(x.original_entry_id) &&
+              text.includes(x.proposed_adjustment.amount)
+            );
+          }),
         "原批次追調",
       );
     } else if (s === "unknown") {
@@ -267,6 +316,21 @@ async function capture(browser, meta, folder, python, script) {
     } else if (s === "refund") {
       await fill("原退款編號", d.refund);
       await click("查原發放與追調");
+      for (let i = 0; i < 2; i++) {
+        await panel
+          .getByRole("button", { name: "帶入原分錄", exact: true })
+          .first()
+          .click();
+        await fill("理由代碼", "late_refund_clawback", panel);
+        await fill("證據 asset id", d.receipt, panel);
+        await click("建立調整");
+        await panel.getByText("調整已建立。", { exact: true }).waitFor();
+        await click("查原發放與追調");
+      }
+      await panel
+        .getByText(/已追調/)
+        .nth(1)
+        .waitFor();
     } else if (s === "unknown") {
       await fill("查詢既有批次", d.batch);
       await click("查詢");

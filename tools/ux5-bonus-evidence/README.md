@@ -86,3 +86,8 @@ operational_acceptance_sha 與 ux_v5_acceptance_report 保留 null。使用者�
 [run 52438676268](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52438676268) 對應
 `d505addb96108bd4c6100415e21868a773fb7f1b`。original/chrome/refund.json 等失敗列把 product SHA 覆蓋成 true，核驗以 mixed evidence refund 拒絕，整輪不採計。
 patched/chrome/unknown.json 顯示「查詢」同時命中退款與發放。修正後 recordFailure 只寫 productFailure 及 error，橋接資料按欄接收，所有按鈕限定功能面板。保留失敗原件，不跨輪拼接。
+
+[run 52439776958](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52439776958) 對應
+`71484ee397e675321ac62b50c8df89c97fee16c5`，收據重驗 94 列一致，36 張 PNG。PG 16.16 補丁版五列通過，未知查詢已可操作。
+patched/chrome/refund.json 與 msedge 同列只有 GET，-15、-35 仍是建議值，未建立前要求「已追調」是收證流程錯誤。
+後續用畫面逐筆帶入原分錄、填證據及理由、建立、回查，保留「已追調」要求，核對五個請求、不同原鍵、原受領人、歷史批次與不自動扣薪。

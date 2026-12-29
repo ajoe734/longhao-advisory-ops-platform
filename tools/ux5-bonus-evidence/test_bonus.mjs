@@ -142,3 +142,65 @@ test("missing entry and transport failures preserve product revision", () => {
   assert.equal(row.productFailure, false);
   assert.equal(row.product, "8da16ff86ff1bacd72d298b10f28f764b8e021fe");
 });
+
+test("a refund trace requires both original entries to be adjusted then read back", () => {
+  const seed = {
+    batch: "batch",
+    policy: "policy",
+    refund: "refund",
+    receipt: "asset",
+  };
+  const items = ["-15", "-35"].map((amount, i) => ({
+    original_entry_id: "entry" + i,
+    original_recipient_id: "actor" + i,
+    recognition_id: "rec",
+    original_policy_id: "policy",
+    original_payout_batch_id: "batch",
+    proposed_adjustment: { amount, currency: "TWD" },
+  }));
+  const requests = [];
+  const read = (i) =>
+    requests.push({
+      method: "GET",
+      path: "/api/v1/commissions/refunds/refund/trace",
+      status: 200,
+      after: { adjustments: i },
+      result: JSON.stringify({ items }),
+    });
+  read(0);
+  for (const [i, x] of items.entries()) {
+    x.adjustment = {
+      id: "adj" + i,
+      original_recipient_id: x.original_recipient_id,
+      original_payout_batch_id: "batch",
+      payroll_offset_allowed: false,
+    };
+    requests.push({
+      method: "POST",
+      path: "/api/v1/commissions/adjustments",
+      status: 201,
+      headers: { "idempotency-key": "key" + i },
+      body: JSON.stringify({
+        refund_id: "refund",
+        original_entry_id: x.original_entry_id,
+        evidence_asset_id: "asset",
+        attributable_recognition_id: "rec",
+        adjustment_amount: x.proposed_adjustment,
+      }),
+      result: JSON.stringify(x.adjustment),
+      after: { adjustments: i + 1 },
+    });
+    read(i + 1);
+  }
+  const row = {
+    case: "refund",
+    identity: "commission-operator",
+    seed,
+    requests,
+    text: "原批次 batch 原分錄 entry0 entry1 -15 -35 已追調 政策",
+  };
+  assert.deepEqual(check(row), []);
+  assert.ok(check({ ...row, requests: requests.slice(0, 1) }).length);
+  requests[3].headers = requests[1].headers;
+  assert.ok(check(row).length);
+});

@@ -260,7 +260,9 @@ def seed_state(env, state, auth):
             recognition = next(
                 iter(env.m14_snapshot().revenue_recognitions.values())
             ).id
-            data["refund"] = env.confirm_earned_refund(customer, recognition, 500)[0]
+            data["refund"], data["receipt"], _, _ = env.confirm_earned_refund(
+                customer, recognition, 500
+            )
         else:
             from modules.commissions.ports import PayoutStatusFact
 
