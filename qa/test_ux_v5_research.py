@@ -2703,3 +2703,67 @@ def test_query_during_creation(desk, monkeypatch, minutes, worker):
     assert desk.ask(version).json()["result"] == "established"
     assert desk.answer(version, sent.json()) == "accepted"
     assert desk.count() == (1, 1, 1)
+
+
+@pytest.mark.parametrize("route", ["single", "batch", "reverify"])
+def test_late_signer_conflict(desk, monkeypatch, route):
+    world = desk.world
+    if route == "batch":
+        version, other = same_text_pair(desk)
+        batch = desk.post("/signing-batches", {
+            "items": [item(version), item(other)], "credential_id": desk.credential,
+            "exclusions": [], "signing_intent_confirmed": True,
+        })
+        assert batch.status_code == 202
+        attempt = desk.outcome(version)["signature"]["attempts"][0]
+        request = {"id": attempt["signature_request_id"], "provider_session_ref": attempt["provider_ref"]}
+    else:
+        _, version = desk.ready(decision_handoff(desk.client))
+        request = desk.sign(version).json()
+    desk.provider.settle(request["provider_session_ref"], "verified")
+    qualifications = world.service("M07", "qualifications")
+    verify = qualifications.verify
+    people = desk.client.app.state.runtime.people
+    principal = people.identities[world.tenant_id, SIGNER].principal
+    instrument = version["decision_scope"]["instrument"]
+    symbol = instrument["market"] + ":" + instrument["instrument_code"]
+    evidence = world.register_asset("synthetic disclosure")
+
+    def disclose(*args):
+        monkeypatch.setattr(qualifications, "verify", verify)
+        people.request_change(principal, SIGNER, {
+            "kind": "conflict_disclosure", "details": {"instruments": [symbol]},
+            "effective_at": iso(utc_now() - timedelta(minutes=1)), "reason": "合成揭露",
+            "evidence_id": evidence.asset_id,
+        }, people.get_staff(principal, SIGNER).revision, "late-disclosure")
+        return verify(*args)
+
+    if route == "reverify":
+        sent = []
+        post = desk.client.post
+
+        def capture(url, **kwargs):
+            sent.append((url, kwargs["json"], kwargs["headers"]["Idempotency-Key"]))
+            return post(url, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(desk.client, "post", capture)
+
+            def unavailable(*args):
+                raise TimeoutError()
+            patch.setattr(qualifications, "verify", unavailable)
+            assert desk.answer(version, request) == "quarantined"
+        assert desk.ask(version).json()["result"] == "established"
+        (url, body, key), = sent
+        monkeypatch.setattr(qualifications, "verify", disclose)
+        response = post(url, json=body, headers={
+            **auth("signature-adapter"), **desk.seed.webhook_headers("m07-signature-provider", signature="valid"),
+            "Idempotency-Key": key})
+        assert response.status_code == 202 and response.headers["Idempotency-Replayed"] == "true"
+        world.tick()
+    else:
+        monkeypatch.setattr(qualifications, "verify", disclose)
+        assert desk.answer(version, request) == "quarantined"
+    assert desk.count() == (2 if route == "batch" else 1, 0, 0)
+    assert any(row.aggregate_id == request["id"] and row.reason_code == "PEOPLE_INSTRUMENT_CONFLICT"
+               for row in world.modules["M07"].repository.snapshot().audit_events)

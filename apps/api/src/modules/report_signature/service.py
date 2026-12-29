@@ -994,6 +994,17 @@ class ReportSignatureService:
             except ConflictError as stop:
                 return hold_success(stop.code)
 
+            # Assignment and reviewer checks do not cover the actual signer.
+            # People may have recorded a disclosure during credential or asset I/O.
+            try:
+                denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
+            except (DependencyUnavailableError, OSError):
+                return hold_success("qualification_unavailable")
+            except (ForbiddenError, UnauthorizedError):
+                return quarantine("qualification_invalid_at_verification", isolate=False)
+            if denial:
+                return quarantine(denial, isolate=False)
+
             receipt_id = new_id()
             signature = Signature(
                 id=new_id(), tenant_id=context.tenant_id, request_id=request.id, report_version_id=report_version_id,
