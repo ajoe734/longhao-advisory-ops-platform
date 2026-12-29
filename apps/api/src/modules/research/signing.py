@@ -246,8 +246,8 @@ class SigningView:
         for key, publication in by_rec.items():
             states = [status for owner, status in rows if owner == publication] if publication else []
             count = {name: sum(status in group for status in states) for name, group in (
-                ("delivered", {"accepted", "sent", "delivered"}), ("unknown", {"unknown"}), ("failed", {"failed"}),
-                ("stopped", {"suppressed", "expired"}), ("waiting", {"queued"}))}
+                ("delivered", {"delivered"}), ("unknown", {"unknown"}), ("failed", {"failed"}),
+                ("stopped", {"suppressed", "expired"}), ("waiting", {"queued", "accepted", "sent"}))}
             if reading["state"] in {"withdrawn", "corrected"}:
                 state = "stopped"
             elif reading["state"] != "readable":

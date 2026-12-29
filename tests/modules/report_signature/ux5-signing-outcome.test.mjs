@@ -914,3 +914,16 @@ test("bounded batch can sign the sole eligible item beside 21 unreviewed candida
   assert.deepEqual(post.body.items.map(row => row.report_version_id), [main.id]);
   assert.equal(post.body.exclusions.length, 0);
 });
+
+for (const [state, delivered, label] of [["in_progress", 0, "交付中"], ["delivered", 1, "已交付"]]) {
+  test(`S07.2 依回執顯示${label}，不重新發送`, async t => {
+    const signed = { ...main, version: 6, state: "signed", signature_id: id(31), allowed_actions: [] };
+    const server = await mount(t, { row: signed, outcome: () => outcome(signed,
+      { state: "verified", can_query: false, evidence },
+      { state: "readable", published: true, readable: true, recipient_count: 1, published_at: at, publication_ids: [id(80)] },
+      { delivery: { waiting_count: 0, items: [{ recommendation_version_id: id(2010), publication_id: id(80),
+        state, delivered, unknown: 0, failed: 0, stopped: 0, waiting: 1 - delivered }] } }) });
+    assert.ok(fact("delivery").includes(`${label}（送達 ${delivered}，`));
+    assert.equal(server.posts.length, 0);
+  });
+}
