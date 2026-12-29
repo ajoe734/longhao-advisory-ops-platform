@@ -80,7 +80,7 @@ class Original:
     result_revision: int
     prior_anomaly: bool = False
     owner_actor_id: str | None = None
-    envelope_digest: str | None = None
+    publication_source_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -160,7 +160,13 @@ class RecoverySources:
                                uid if published else None, _fingerprint(uid), event.correlation_id,
                                f"{event.event_type}:{status}", "succeeded" if published else "unknown",
                                event.occurred_at, event.emitted_at, None, revision, revision,
-                               prior_anomaly=ambiguous, envelope_digest=canonical_hash(event.envelope()))
+                               prior_anomaly=ambiguous,
+                               # A worker can change leases or stop retrying without
+                               # changing the attempt count or displayed error code.
+                               publication_source_digest=canonical_hash((
+                                   event.envelope(), event.status, event.last_error_code,
+                                   event.lease_owner, event.lease_until, event.next_attempt_at,
+                               )))
             return
 
         for (owner, jid), job in state.jobs.items():
@@ -393,22 +399,23 @@ class RecoverySources:
         expected = repository.read(checked_envelope)
         try:
             reply = adapter.lookup(original.id)
+            if isinstance(reply, EventLookupResult):
+                status, supplied = reply.status, reply.envelope
+            elif isinstance(reply, str):
+                status, supplied = reply, None
+            else:
+                return Observation("unknown")
+            if status != LOOKUP_ACCEPTED:
+                return Observation("unknown", unavailable=status == LOOKUP_UNAVAILABLE)
+            # A bare status is useful only with an independently stored envelope.
+            if not receipt_matches(expected, supplied, getattr(adapter, "envelopes", None)):
+                return Observation("unknown")
+            return Observation("succeeded", original.id)
         except Exception:
             return Observation("unknown", unavailable=True)
         finally:
+            # Include any secondary receipt read, even if the provider failed.
             repository.read(checked_envelope)
-        if isinstance(reply, EventLookupResult):
-            status, supplied = reply.status, reply.envelope
-        elif isinstance(reply, str):
-            status, supplied = reply, None
-        else:
-            return Observation("unknown")
-        if status != LOOKUP_ACCEPTED:
-            return Observation("unknown", unavailable=status == LOOKUP_UNAVAILABLE)
-
-        if not receipt_matches(expected, supplied, getattr(adapter, "envelopes", None)):
-            return Observation("unknown")
-        return Observation("succeeded", original.id)
 
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
