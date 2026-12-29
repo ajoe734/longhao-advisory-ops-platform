@@ -1289,8 +1289,10 @@ class ReportSignatureService:
 
                     # Preserve the original webhook receipt. A replay supplies the original signed evidence
                     # again, so a reconciled session can run every verification check in this transaction.
-                    verification_key = (context.tenant_id, context.actor_id, REVERIFY, key)
                     session = state.signature_requests[context.tenant_id, request["signature_request_id"]]
+                    # Preserve each quarantine. Only a fresh established lookup can authorize another check.
+                    attempt_key = canonical_hash([key, session.id, session.version])
+                    verification_key = (context.tenant_id, context.actor_id, REVERIFY, attempt_key)
                     if verification_key not in state.idempotency and may_reverify(state, session, request, receipt):
                         checked = mutate(state)
                         accepted = checked.value["status"] == "accepted"
@@ -1298,7 +1300,7 @@ class ReportSignatureService:
                                            checked.aggregate_version, correlation_id, "succeeded" if accepted else "rejected", None)
                         state.idempotency[verification_key] = _CommandReceipt(
                             aggregate_id=session.id, tenant_id=context.tenant_id, actor_id=context.actor_id,
-                            operation=REVERIFY, key=key, request_sha256=fingerprint, response_status=checked.status,
+                            operation=REVERIFY, key=attempt_key, request_sha256=fingerprint, response_status=checked.status,
                             response_value=checked.value, error=checked.error, completed_at=self._clock(),
                             aggregate_version=checked.aggregate_version,
                         )

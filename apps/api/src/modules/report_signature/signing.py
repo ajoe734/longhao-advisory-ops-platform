@@ -100,7 +100,7 @@ def may_reverify(state: StoreState, request: SignatureRequest, body: dict[str, A
         and any(
             isinstance(row, _CommandReceipt) and row.tenant_id == request.tenant_id
             and row.aggregate_id == request.id and row.operation == QUERY
-            and row.response_value["result"] == "established" and row.aggregate_version > receipt.aggregate_version
+            and row.response_value["result"] == "established" and row.aggregate_version == request.version > receipt.aggregate_version
             for row in state.idempotency.values()
         )
     )
@@ -233,7 +233,11 @@ class SigningDesk:
                 audit_reason = result
                 if result in {"failed", "cancelled", "not_found"}:
                     service._reopen_for_retry(request, version, now)
-                elif result != "unknown" and (request.manual_review_flagged_at is not None or request != original):
+                elif result == "established" or (
+                    result != "unknown" and (request.manual_review_flagged_at is not None or request != original)
+                ):
+                    # A successful lookup is a new observation even when the session was already bound.
+                    # Its version permits one recheck, consumed by the next callback transition.
                     # A person has now traced the original, so the provider's own evidence may settle it.
                     request.manual_review_flagged_at = None
                     request.version += 1
