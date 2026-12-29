@@ -1135,3 +1135,32 @@ FAILED qa/test_ux_v5_research.py::test_retry_readability_rejects_changed_digest[
 ```
 
 </details>
+
+### 回歸與逐項交審索引
+
+以下皆 exit 0、0 敗、0 略過。每個 Python 全組程序有一則 Starlette TestClient 棄用警告。模組分開執行，避免同名 conftest 與測試檔互相干擾。重跑只計一次，共 Python 1142 過，Node 450 過。
+
+| 執行版本 | 根目錄命令 | 結果與範圍 |
+|---|---|---|
+| 63dc5a332c7a39112eb15c30d241d16756b96051 | `run_research_tests qa/test_ux_v5_research.py` | 114 過。先前 f682935b 與 5749a2f1 分別加 `-p tests.modules.research.lock_trace` 各 114 過、105 組取鎖順序零循環。 |
+| 63dc5a33 | `run_research_tests tests/modules/research` | 73 過，含 14 個 M09 交付案例。abd1f403 尚未新增此檔時 59 過。 |
+| 63dc5a33 | `run_research_tests tests/modules/legendflow_delivery` | 419 過。abd1f403 與 5749a2f1 亦各 419 過，涵蓋 redrive、會員權益、共讀、取消、回執與本機隔離 PG fixture。未修改任何該組斷言。 |
+| abd1f403f7e8ceeb5a1c547feb90aea6fa0d898a | `run_research_tests tests/modules/agora_review` | 158 過 |
+| abd1f403 | `run_research_tests tests/modules/report_signature` | 138 過 |
+| abd1f403 | `run_research_tests tests/modules/publication` | 240 過 |
+| abd1f403 | `node --test --test-concurrency=2 tests/modules/{research,report_signature,decision,publication,legendflow_delivery}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs` | 450 過，0 取消、0 TODO。採用 Node 與測試 DOM。 |
+| e8277ff6 | `git diff --check origin/dev HEAD && python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py` | 文件 14 模組，372 操作、723 schemas、82 事件，SQL 14 檔 2819 敘述。續修未變更契約、事件、資料庫或 migration。 |
+
+| 退修與驗收 | 本輪核對結果 |
+|---|---|
+| 第 1 項、UC-07-A/C | 前表 6 例、E2E `dispatch_dependency_retry` 的 get、permits、current、report_readable、共讀權威與附屬摘要各兩階段，以及 6 例 `dispatch_definitive_denial` 全過。權益、許可、授權、摘要確定不符皆零送出。另驗新內容需重新簽署、舊依據不復活。 |
+| 第 2 項、S07.2 | E2E `revision_restore_reading` 四態及 `_check_receipts` 全過。對照會員讀取與同一發布的 accepted、sent、delivered。持續中斷至死信的案例另核對 failed 與重送。 |
+| 第 3、4 項、UC-06-D | `retry_assignment`、`revision_reverify`、`reassignment_after` 全過。改派往返、待查回呼及接手存證中斷不得沿用過期確認。 |
+| 第 5、6 項、UC-06-A/B/C | `retry_evidence`、`revision_evidence`、`repair_return`、`repair_concurrent` 全過。涵蓋 81ce8e17、6041d2cb 的未解問題仍能簽發及問題寫入中斷。對照原稿採用、來源與解題存證、回覆後再審、不採用終態與原鍵重取。 |
+| UC-06-A/B/D、S06.1、S06.2 | 沿用頁首逐步與狀態差異表。SUB、PAGE、上傳恢復及 E2E `second_review` 通過。方向、數值、來源與政策要求的第二覆核留在同頁。 |
+| UC-07-B/D、S07.1、S07.2 | E2E `uc07_b`、`uc07_d`、`uc07_signing_pages` 與 SIGN、QUAL 通過。本人確認、資格、未知查原筆、明確失敗、安全重試、批次範圍及部分排除均照原表重驗。 |
+| 畫面與共用規則 | 原表四畫面專屬狀態及權限、載入、錯誤、恢復行為以 Node 和合成 API 驗證。VM 未啟動瀏覽器或預覽服務，缺本候選 1440×900 繁中原圖，待核准後同 SHA hosted 完整檢查。 |
+| operational_acceptance_sha | 尚未合併。合併後用 merge SHA 重跑受影響驗收，再由原生流程登錄。 |
+| ux_v5_acceptance_report | 待合併後於 #681 附逐項結果與原件索引，獨立複核後登錄。 |
+
+交 Codex 首輪請沿簽署、發布、建單、送前、會員端與 S07.2 一次列全問題及同類反例。續修實作只涉及上述兩個 M09 檔案，測試與證據在 `qa/test_ux_v5_research.py`、`tests/modules/research/test_ux5_dispatch_retry.py` 與本文。另有上游邊界待協調，M08 `publication/service.py:readable_publication` 在內部 `report_bundles.verify` 將其自身 DependencyUnavailableError 與 NotFoundError 都回為 None，M09 無法從 None 推斷中斷。此為靜態核對，已向 Supervisor 提示，未越權修改 M08。具體簽署方法仍待公司及法遵具名核定，正式簽署與通知供應商尚缺實測帳號及合約。
