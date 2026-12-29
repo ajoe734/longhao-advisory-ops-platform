@@ -325,6 +325,37 @@ async function originalReplay(ui, key) {
 const commandParts = request => [request.url, request.headers.get("Idempotency-Key"),
   request.headers.get("If-Match"), request.body];
 
+test("固定歷史 A 的舊鍵與 B 自己的未決判斷並存，B 只核對自己的收據", async t => {
+  const posts = [];
+  function respond(request) {
+    if (request.url === detail(newer)) return assessment(newer);
+    if (request.url === path(customer) + "?evaluation_version=3") return Response.json({ ...noMatch, evaluation_version: 3 });
+    if (request.url === path(customer)) return Response.json(nextView);
+    if (request.method === "POST") {
+      posts.push(commandParts(request));
+      if (posts.length === 1) throw new TypeError("lost response");
+      return receipt({ ...record, version: 12 }, "true");
+    }
+  }
+  let ui = start(t, route(newer), respond);
+  ui.window.sessionStorage.setItem(legacyScope, legacyRow);
+  await usableNewCase(ui, legacyKey);
+  (await ui.judge("confirm_no_match", "僅限新案判斷")).click();
+  await until(() => ui.find("查詢原筆"));
+  assert.equal(ui.window.sessionStorage.length, 2);
+  ui = reload(t, ui, respond);
+  await until(() => ui.find("以原鍵重播") && !ui.find("以原鍵重播").disabled);
+  const key = posts[0][1];
+  assert.notEqual(key, legacyKey);
+  assert.ok(ui.panel().textContent.includes(key) && !ui.panel().textContent.includes(legacyKey));
+  ui.find("以原鍵重播").click();
+  await usableNewCase(ui, legacyKey);
+  assert.deepEqual(posts[0], [path(customer) + "/clarification", key, '"11"',
+    JSON.stringify({ action: "confirm_no_match", reason: "僅限新案判斷" })]);
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.deepEqual(Object.entries(ui.window.sessionStorage), [[legacyScope, legacyRow]]);
+});
+
 test("固定歷史 A 的 v1 未決釐清不阻擋 B，重載及切換不移交命令，回 A 才能核對", async t => {
   const history = path(customer) + "?evaluation_version=3";
   const prior = { ...noMatch, evaluation_version: 3, version: 10 };

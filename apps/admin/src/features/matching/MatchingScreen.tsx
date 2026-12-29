@@ -163,10 +163,10 @@ function readAttempt(scope: string): Attempt | undefined {
 
 // The authorization check is per reviewer and customer. The pending request is
 // narrower: a later assessment for that customer must not inherit a judgement.
-function attemptScope(scope: string, view: MatchingView) {
+function attemptScope(scope: string, assessmentRef: string | null) {
   // A first evaluation has no original assessment yet. Keep its customer key
   // through the first successful read, when the response can acquire a reference.
-  return view.assessment_ref === null ? scope : JSON.stringify([scope, view.assessment_ref]);
+  return assessmentRef === null ? scope : JSON.stringify([scope, assessmentRef]);
 }
 
 function replaceAttempt(scope: string, before?: Attempt, after?: Attempt) {
@@ -345,6 +345,21 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
       && view.evaluation_version !== null && !view.clarification_requested,
   };
 
+  // The immutable run, not the newest assessment for this customer, identifies
+  // the source of an old command. A failed lookup never releases the lock.
+  async function readOriginal(endpoint: string, evaluation: number, signal: AbortSignal) {
+    const response = await fetcher(endpoint + `?evaluation_version=${evaluation}`, { signal, cache: "no-store" });
+    if (signal.aborted) return;
+    if (denied(response)) {
+      setPage({ endpoint, run: null, kind: "denied", reference: reference(response) });
+      return;
+    }
+    const prior = await readView(response);
+    if (signal.aborted) return;
+    if (prior.evaluation_version !== evaluation) throw new Error("MATCHING_ORIGINAL_UNKNOWN");
+    return prior.assessment_ref;
+  }
+
   async function load(endpoint: string, run: number | null = null, saved: string | null = null) {
     if (!isTarget(endpoint)) return;
     const signal = begin();
@@ -383,23 +398,18 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
         }
         let pending: Attempt | undefined;
         if (run === null) {
-          // Before case binding, attempts were stored per actor/customer only.
-          // Prove their original assessment from the immutable run before recovery.
+          // The v1 key can coexist with a later assessment's own request.
+          // Leave the v1 record untouched when it belongs to another assessment.
           const legacy = readAttempt(scope);
+          let source = data.assessment_ref;
           if (legacy && legacy.evaluation !== null && legacy.evaluation !== data.evaluation_version) {
-            const prior = await fetcher(endpoint + `?evaluation_version=${legacy.evaluation}`, { signal, cache: "no-store" });
-            if (signal.aborted) return;
-            if (denied(prior)) {
-              setPage({ endpoint, run, kind: "denied", reference: reference(prior) });
-              return;
-            }
-            const old = await readView(prior);
-            if (signal.aborted) return;
-            if (old.evaluation_version !== legacy.evaluation || old.assessment_ref !== data.assessment_ref) {
-              throw new Error("MATCHING_ORIGINAL_UNKNOWN");
-            }
+            const prior = await readOriginal(endpoint, legacy.evaluation, signal);
+            if (signal.aborted || prior === undefined) return;
+            if (!prior && data.assessment_ref) throw new Error("MATCHING_ORIGINAL_UNKNOWN");
+            source = prior;
           }
-          pending = observeCurrent(legacy ? scope : attemptScope(scope, data), data.version);
+          const storage = legacy && source === data.assessment_ref ? scope : attemptScope(scope, data.assessment_ref);
+          pending = observeCurrent(storage, data.version);
           selectRun(data);
         }
         setPage({ endpoint, run, scope, attempt: pending,
@@ -425,7 +435,7 @@ export function MatchingScreen({ fetcher, identity, path, assessment }: Pick<Scr
     setEligibleOnly(false);
     const { endpoint, view, scope } = page;
     const signal = begin();
-    const storage = replay?.scope ?? attemptScope(scope, view);
+    const storage = replay?.scope ?? attemptScope(scope, view.assessment_ref);
     let request: Attempt = replay ?? {
       scope: storage, kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
       version: view.version, evaluation: view.evaluation_version, ...(judgement && { judgement }),
