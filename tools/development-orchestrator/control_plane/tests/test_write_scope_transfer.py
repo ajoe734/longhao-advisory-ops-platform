@@ -10710,7 +10710,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         """The record of a run nobody dispatched, as a copy of the state or an older release may have it."""
         return {
             "run_id": name, "task_id": task_id, "status": "running",
-            "request_snapshot": {"task": self.read_task(task_id)}, **fields,
+            "request_snapshot": {"metadata": {"task": self.read_task(task_id)}}, **fields,
         }
 
     def _r19_legacy(self, worker: dict, run_id: str = "run-a") -> None:
@@ -11279,7 +11279,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     cfg = self._r20_moved_board(f"r20-f1-{key}-{how}")
                     if how == "other card":  # What it was given is what B may write now.
                         record = self._r19_run("run-a", **{key: process.pid}, status="completed")
-                        record["task_id"] = record["request_snapshot"]["task"]["id"] = "UX5-ATTRIBUTION"
+                        record["task_id"] = record["request_snapshot"]["metadata"]["task"]["id"] = "UX5-ATTRIBUTION"
                     else:
                         record = self._r19_run("run-a", **{key: process.pid}, agent_id="codex2", status="completed")
                     state = runtime_repo.load_runtime_state(cfg)
@@ -11408,7 +11408,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     cfg = self._r20_moved_board(f"r20-f2-{name}-{place}")
                     late = runtime_repo.load_runtime_state(cfg)
                     record = self._r19_run("run-a", pid=os.getpid())
-                    record["task_id"] = record["request_snapshot"]["task"]["id"] = card
+                    record["task_id"] = record["request_snapshot"]["metadata"]["task"]["id"] = card
                     records = late["workers"] if place == "workers" else late["maintenance"]["pruned_worker_evidence"]
                     records["run-a"] = record
                     with self._r20_before("open_worker_lease", lambda: runtime_repo.save_runtime_state(cfg, late)):
@@ -12758,7 +12758,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             ("text", {"metadata": {"task": "text"}}, False), ("list", {"metadata": {"task": [1]}}, False),
             ("null on top", {"task": None}, False), ("both null", {"task": None, "metadata": {"task": None}}, False),
             ("no metadata", {"metadata": None}, False), ("no request", None, False),
-            ("known", {"metadata": {"task": card}}, True), ("known on top", {"task": card}, True),
+            ("known", {"metadata": {"task": card}}, True), ("known on top", {"task": card}, "event"),
         ):
             for place in ("lease", "pruned", "unsettled", "event"):
                 if place == "event" and request is None:
@@ -12780,7 +12780,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                                 started.append(case._r20_start(cfg)[0])
                             except runtime_repo.RuntimeStateLost:  # Nobody acts on a state with such a record.
                                 started.append(False)
-                    self.assertEqual(set(started), {free})
+                    # A delivery hands over the card in the metadata alone; whoever works never saw what stands beside that.
+                    self.assertEqual(set(started), {free in (True, place)})
 
     def test_r24_finding1_who_writes_nothing_needs_no_version_of_the_card(self) -> None:
         for role, request in (
@@ -13334,7 +13335,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             ("wake-up", {"reason": "assignee_changed", "metadata": {}}, False),
             ("card alone", {}, False), ("card and mode", {"metadata": {"mode": "execution"}}, False),
             ("with the card", {**reason, "metadata": {**whole, "task": {"id": c, "write_scopes": ["elsewhere/"]}}}, True),
-            ("card on top", {**reason, "metadata": whole, "task": {"id": c, "write_scopes": ["elsewhere/"]}}, True),
+            ("card on top", {**reason, "metadata": whole, "task": {"id": c, "write_scopes": ["elsewhere/"]}}, "event"),
         ):
             for place in ("lease", "pruned", "unsettled", "event"):
                 if place == "event" and name.startswith("card ") and not known and name != "card id":
@@ -13353,7 +13354,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                             started.append(case.transfer(transfer_id="r25-lost").ok)
                         elif place != "event":
                             started.append(case._r20_start(cfg)[0])
-                    self.assertEqual(set(started), {known})
+                    self.assertEqual(set(started), {known in (True, place)})
 
     def test_r25_finding2_who_only_reads_can_have_lost_its_card(self) -> None:
         c = "UX5-THIRD"
@@ -13682,6 +13683,305 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         cfg = self._r20_moved_board("r25-none")
         self._r5_command(cfg, "progress", ["UX5-BONUS", "By hand"], AI_NAME="Codex2", ORCH_RUN_ID="  ", ORCH_DISPATCH_LEASE_ID=" ")
         self.assertFalse(self.read_task("UX5-BONUS").get("worker_outcomes"))
+
+    # -- Round 26 ----------------------------------------------------------
+
+    def _r26_lands(self, scopes: list[str]) -> bool:
+        """Whether the relay tool lands a commit in the commissions scopes, with these scopes on its command line."""
+        spec = importlib.util.spec_from_file_location("r26_cloud_relay_tool", TOOL_ROOT / "bin" / "cloud_relay_tool.py")
+        relay_tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(relay_tool)
+
+        def git(*args, **_kwargs):
+            out = {"rev-parse": "a" * 40, "diff": f"{self.COMMISSIONS}payout.py"}.get(args[0], "")
+            return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+
+        with mock.patch.object(relay_tool, "_git", side_effect=git):
+            return relay_tool.land("claude2/ux5-third", "dev", "a" * 40, scopes)["ok"]
+
+    def _r26_acceptance(self, scopes, before=None) -> tuple[dict, str, str, dict]:
+        """C's acceptance on a seat that works in the cloud, by the real adapter; returns its run, prompt and environment.
+
+        ``before`` changes the metadata right before it is delivered.
+        """
+        from adapters import claude_cli
+
+        c = "UX5-THIRD"
+        cfg = self._r13_inbox_board()
+        cfg["agents"]["claude2"]["adapter"] = "claude_cli"
+        cfg["providers"] = {**cfg.get("providers", {}), cfg["agents"]["claude2"]["provider"]: {
+            "delivery_mode": "claude_cli",
+            "runtime": {"cli": "claude", "execution": "cloud", "cloud": {"environment_id": "env", "repo_url": "https://example.invalid/r"}},
+        }}
+        board = self.read_board()
+        merged = self._r8_acceptance(candidate_branch="claude2/ux5-third")
+        merged["candidate_review_handoff"]["candidate_branch"] = "claude2/ux5-third"
+        card = {**board["tasks"][0], "worker_outcomes": {}}
+        board["tasks"].append({
+            **card, **merged, "id": c, "write_scopes": scopes, "required_acceptance": ["operational_acceptance_sha"],
+            "acceptance_evidence": {},
+        })
+        self.write_board(board)
+        real, started = claude_cli.ClaudeCLIAdapter.deliver, []
+
+        def deliver(adapter, request):
+            if before is not None:
+                before(request.metadata)
+            return real(adapter, request)
+
+        def spawn(command, **kwargs):
+            started.append((command, kwargs["env"]))
+            return mock.Mock(pid=os.getpid()), None
+
+        request = self._r4_request(c, "claude2")
+        request.reason, request.delivery_mode = "acceptance_ready_dispatch", "claude_cli"
+        with (
+            mock.patch.object(claude_cli.ClaudeCLIAdapter, "deliver", deliver),
+            mock.patch.object(claude_cli, "_claude_cli_path", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_cli, "_claude_auth_ready", return_value=True),
+            mock.patch.object(claude_cli, "spawn_background_process", side_effect=spawn),
+            mock.patch.object(claude_cli, "background_process_pid", return_value=os.getpid()),
+        ):
+            ok, run_id, _ = self._r4_start(cfg, runtime_repo.load_runtime_state(cfg), request)
+        self.assertTrue(ok, run_id)
+        ((command, env),) = started
+        return cfg, run_id, command[command.index("-p") + 1], env
+
+    def _r26_accept(self, cfg: dict, env: dict) -> None:
+        c = "UX5-THIRD"
+        self._r5_command(
+            cfg, "record-acceptance", [c, "Checked in operation"],
+            ACCEPTANCE_EVIDENCE_JSON=json.dumps({"operational_acceptance_sha": self.read_task(c)["merge_sha"]}),
+            **{key: env[key] for key in env if key in ("AI_NAME", "ORCH_RUN_ID") or key.startswith("ORCH_DISPATCH_")},
+            **({} if "AI_NAME" in env else {"AI_NAME": "Claude2"}),
+        )
+        self.assertEqual(self.read_task(c)["status"], "done")
+
+    def _r26_give_a_the_scopes(self, cfg: dict) -> None:
+        self._r7_assign(
+            cfg, "UX5-ATTRIBUTION", "Claude2", "Claude", task_class="implementation", mutates_canonical=True,
+            write_scopes=ATTRIBUTION_OWN_SCOPES + COMMISSIONS_SCOPES,
+        )
+
+    def test_r26_finding1_an_acceptance_run_has_nothing_to_land(self) -> None:
+        for name, scopes in (("the scopes that move", COMMISSIONS_SCOPES), ("others", ["elsewhere/"]), ("none", [])):
+            with self.subTest(name=name):
+                case = self._r21_case()
+                cfg, run_id, prompt, env = case._r26_acceptance(list(scopes))
+                self.assertNotIn("land --branch", prompt)
+                self.assertNotIn("ORCH_EXECUTION", env)
+                self.assertIn("Acceptance evidence only", prompt)
+                self.assertFalse(case._r25_relayed(cfg, case._r4_disk_workers()[run_id])[0])
+                case._r26_accept(cfg, env)
+                case._r26_give_a_the_scopes(cfg)
+                res = case.transfer(transfer_id="r26-accepted")
+                self.assertTrue(res.ok, res.error)
+                ok, reason, _ = case._r20_start(cfg)
+                self.assertTrue(ok, reason)
+
+    def test_r26_finding1_a_relay_an_older_release_sent_for_acceptance_holds_what_it_can_land(self) -> None:
+        def as_before(metadata: dict) -> None:
+            metadata["task_branch"] = "claude2/ux5-third"
+
+        for place in ("lease", "pruned"):
+            for scopes, free in ((COMMISSIONS_SCOPES, False), (["elsewhere/"], True), ([], False)):
+                with self.subTest(place=place, scopes=scopes):
+                    case = self._r21_case()
+                    cfg, run_id, prompt, env = case._r26_acceptance(list(scopes), as_before)
+                    self.assertIn("land --branch", prompt)
+                    self.assertEqual(env["ORCH_EXECUTION"], "cloud_relay")
+                    relayed, given = case._r25_relayed(cfg, case._r4_disk_workers()[run_id])
+                    self.assertEqual((relayed, case._r26_lands(given)), (True, not free))
+                    case._r26_accept(cfg, env)  # Its card is closed; the process goes on.
+                    case._r26_give_a_the_scopes(cfg)
+                    if place == "pruned":
+                        state = runtime_repo.load_runtime_state(cfg)
+                        worker = state["workers"].pop(run_id)
+                        runtime_repo.record_pruned_worker_evidence(state, run_id, {**worker, "status": "superseded"})
+                        runtime_repo.save_runtime_state(cfg, state)
+                        self.assertIn(run_id, case._r20_evidence())
+                    self.assertEqual(case.transfer(transfer_id="r26-relay").ok, free)
+                    # A copy of the board where the scopes have moved already.
+                    board = case.read_board()
+                    source, target = board["tasks"][:2]
+                    source["write_scopes"], target["write_scopes"] = ATTRIBUTION_OWN_SCOPES, BONUS_OWN_SCOPES + COMMISSIONS_SCOPES
+                    case.write_board(board)
+                    self.assertEqual(case._r20_start(cfg)[0], free)
+
+    def test_r26_finding1_who_looked_after_the_acceptance_here_holds_nothing(self) -> None:
+        """An older release named the branch to a local run as well, and what the launch reported says that it was one."""
+        c = "UX5-THIRD"
+        for reported, free in (({"execution": "local"}, True), ({"execution": "cloud_relay"}, False), ({}, False), (None, False)):
+            with self.subTest(reported=reported):
+                started = []
+                for moved in (False, True):
+                    case = self._r21_case()
+                    cfg = case._r24_open_board(moved)
+                    case._r4_third_card(c, "done", COMMISSIONS_SCOPES)
+                    case._r23_other_run("lease", c, {"task_id": c, "reason": "acceptance_ready_dispatch", "metadata": {
+                        "dispatch_role": "owner", "dispatch_task_id": c, "dispatch_access": "evidence_only",
+                        "task_branch": "claude/ux5-third", "task": case.read_task(c),
+                    }})
+                    if reported is not None:
+                        state = json.loads(case.state_file.read_text(encoding="utf-8"))
+                        state["workers"]["run-a"]["metadata"] = reported
+                        case.write_runtime_state(state)
+                    started.append(case._r20_start(cfg)[0] if moved else case.transfer(transfer_id="r26-local").ok)
+                self.assertEqual(started, [free, free])
+
+    def test_r26_finding2_a_run_goes_by_the_card_its_relay_lands_by(self) -> None:
+        """Whatever stands beside the metadata, the relay never saw it."""
+        c = "UX5-THIRD"
+        whole = {
+            "dispatch_task_id": c, "dispatch_role": "owner", "dispatch_agent": "Claude", "task_branch": "claude/ux5-third",
+            "mode": "execution",
+        }
+        for name, on_top, inside, free in (
+            ("on top", True, False, False), ("inside", False, True, True), ("both", True, True, True), ("neither", False, False, False),
+        ):
+            for place in ("lease", "pruned", "unsettled"):
+                with self.subTest(name=name, place=place):
+                    started = []
+                    for moved in (False, True):
+                        case = self._r21_case()
+                        cfg = case._r24_open_board(moved, (c, ["elsewhere/"]))
+                        card = case.read_task(c)
+                        case._r23_other_run(place, c, {
+                            "task_id": c, "reason": "owned_in_progress_dispatch", "agent_id": "claude", "provider": "claude",
+                            "delivery_mode": "claude_cli", "message": "Start", "context_files": [], "target_files": [],
+                            "metadata": {**whole, **({"task": card} if inside else {})}, **({"task": card} if on_top else {}),
+                        })
+                        if place == "lease":
+                            relayed, scopes = case._r25_relayed(cfg, case._r4_disk_workers()["run-a"])
+                            self.assertEqual((relayed, case._r26_lands(scopes)), (True, not free))
+                        started.append(case._r20_start(cfg)[0] if moved else case.transfer(transfer_id="r26-beside").ok)
+                    self.assertEqual(started, [free, free])
+
+    def test_r26_finding2_an_event_with_its_card_on_top_is_not_sent_without_scopes(self) -> None:
+        c = "UX5-THIRD"
+        for inside in (False, True):
+            with self.subTest(inside=inside):
+                case = self._r21_case()
+                cfg = case._r24_open_board(True, (c, ["elsewhere/"]))
+                self.assertTrue(case._r12_wake(cfg, c, "Claude", case.read_task(c), "assignee_changed"))
+                if not inside:
+                    (event,) = [json.loads(line) for line in case.event_queue_file.read_text(encoding="utf-8").splitlines()]
+                    event["task"] = event["metadata"].pop("task")
+                    case.event_queue_file.write_text(json.dumps(event) + "\n", encoding="utf-8")
+                case._r8_process(cfg)
+                sent = [lease for lease in case._r4_disk_workers().values() if lease["task_id"] == c]
+                self.assertEqual([case._r25_relayed(cfg, lease) for lease in sent], [(True, ["elsewhere/"])] if inside else [])
+
+    def test_r26_finding4_a_run_that_reported_its_end_is_not_resumed(self) -> None:
+        a = "UX5-ATTRIBUTION"
+        for pid in (None, 2**22 + 1):
+            for told in ("final", "blocker", "on the way", "nothing"):
+                for when in ("before the tick", "before the reservation"):
+                    if told == "nothing" and when != "before the tick":
+                        continue
+                    for stamped in (True, False):
+                        with self.subTest(pid=pid, told=told, when=when, stamped=stamped):
+                            case = self._r21_case()
+                            cfg, lease = case._r25_suspended(pid)
+                            reader = {
+                                "AI_NAME": "Claude2", "ORCH_RUN_ID": "run-a",
+                                **({"ORCH_DISPATCH_LEASE_ID": lease} if stamped else {}),
+                            }
+
+                            def tell(case=case, cfg=cfg, reader=reader, told=told) -> None:
+                                if told == "blocker":
+                                    case._r5_command(cfg, "blocker", [a, "Wait", "Claude"], **reader)
+                                elif told != "nothing":
+                                    case._r5_command(
+                                        cfg, "progress", [a, "Over" if told == "final" else "Working"], **reader,
+                                        **({"WORKER_DELIVERY_FINAL": "1"} if told == "final" else {}),
+                                    )
+
+                            ended = told in ("final", "blocker")
+                            with case._r5_resume(pid=os.getpid()) as spawned:
+                                if when == "before the tick":
+                                    tell()
+                                    case._r5_tick(cfg)
+                                else:
+                                    with case._r20_before("_resume_approved_worker", tell):
+                                        case._r5_tick(cfg)
+                                case._r5_tick(cfg)
+                            self.assertEqual(len(spawned), int(not ended))
+                            if not ended:
+                                self.assertEqual(case._r4_disk_workers()["run-a"]["status"], "running")
+                                case._r5_command(cfg, "progress", [a, "Going on"], **reader)
+                                self.assertFalse(case.transfer(transfer_id="r26-goes-on").ok)
+                                continue
+                            receipt = case.read_task(a)["worker_outcomes"]["run-a"]
+                            self.assertTrue(runtime_repo.receipt_is_ending(receipt, reviewer=False))
+                            case._r8_refused(cfg, "progress", [a, "Still here"], **reader)
+                            self.assertEqual(case.read_task(a)["worker_outcomes"]["run-a"], receipt)
+                            if told == "final":  # Its card waits for the next dispatch, or for someone to put it back.
+                                case._r8_update_source(status="backlog")
+                            res = case.transfer(transfer_id="r26-over")
+                            self.assertTrue(res.ok, res.error)
+
+    def test_r26_finding5_a_request_of_a_run_nobody_remembers_is_no_other_card_s(self) -> None:
+        a, c = "UX5-ATTRIBUTION", "UX5-THIRD"
+        for named in ("reservation", "run", "another run"):
+            with self.subTest(named=named):
+                case = self._r21_case()
+                cfg, run_id, lease = case._r25_left("no receipt")
+                case._r4_third_card(c, "in_progress", ["elsewhere/"])
+                case._r21_ask(cfg, c, {"reservation": lease, "run": run_id, "another run": "run-c"}[named], "apr-1")
+                before = case.read_task(a)["write_scopes"]
+                self.assertEqual(case.transfer(transfer_id="r26-asked").ok, named == "another run")
+                if named == "another run":
+                    continue
+                case._r21_forget(cfg)
+                self.assertFalse(runtime_repo.run_was_dropped(json.loads(case.state_file.read_text(encoding="utf-8")), run_id))
+                self.assertFalse(case.transfer(transfer_id="r26-asked").ok)
+                self.assertEqual(case.read_task(a)["write_scopes"], before)
+                from approval_queue import resolve_approval
+                resolve_approval(cfg, "apr-1", decision="deny")
+                res = case.transfer(transfer_id="r26-asked")
+                self.assertTrue(res.ok, res.error)
+
+    def test_r26_finding5_a_request_of_a_run_on_file_or_on_its_card_is_known_all_the_same(self) -> None:
+        """The history has forgotten others, not this one."""
+        c = "UX5-THIRD"
+        for where in ("on file", "on the card", "about no run"):
+            with self.subTest(where=where):
+                case = self._r21_case()
+                cfg = case._r24_open_board(False, (c, ["elsewhere/"]))
+                case._r21_forget(cfg)
+                ok, run_id, _ = case._r4_start(cfg, runtime_repo.load_runtime_state(cfg), case._r4_request(c, "claude"))
+                self.assertTrue(ok, run_id)
+                lease = case._r4_disk_workers()[run_id]["reservation_id"]
+                if where == "on the card":
+                    case._r5_command(cfg, "blocker", [c, "Wait", "Claude"], AI_NAME="Claude", ORCH_RUN_ID=run_id)
+                    case._r5_tick(cfg)
+                    case._r4_reload_and_save(cfg)
+                    case._r12_git("worktree", "remove", case._r20_evidence()[run_id]["workspace_root"])
+                    case._r15_evict(cfg, range(300))
+                    self.assertNotIn(run_id, case._r20_evidence())
+                for number, name in enumerate(("",) if where == "about no run" else (run_id, lease)):
+                    case._r21_ask(cfg, c, name, f"apr-{number}")
+                res = case.transfer(transfer_id="r26-known")
+                self.assertTrue(res.ok, res.error)
+
+    def test_r26_finding5_the_list_of_ended_runs_goes_on_saying_that_it_forgot_some(self) -> None:
+        with mock.patch.object(runtime_repo, "_ENDED_RUNS_LIMIT", 20):
+            cfg = self._r13_inbox_board()
+            state = runtime_repo.load_runtime_state(cfg)
+            state["maintenance"]["ended_runs"] = [runtime_repo._run_mark(f"h{number}") for number in range(19)]
+            runtime_repo.save_runtime_state(cfg, state)
+            latest = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self.assertFalse(runtime_repo.has_forgotten_runs(latest))
+            state = runtime_repo.load_runtime_state(cfg)
+            state["maintenance"]["ended_runs"] += [runtime_repo._run_mark(f"h{number}") for number in range(19, 25)]
+            runtime_repo.save_runtime_state(cfg, state)
+            latest = json.loads(self.state_file.read_text(encoding="utf-8"))
+            ended = latest["maintenance"]["ended_runs"]
+            self.assertEqual((len(ended), ended[-1]), (20, runtime_repo._run_mark("h24")))
+            self.assertTrue(runtime_repo.has_forgotten_runs({"workers": {}, "maintenance": {"ended_runs": ended[:5]}}))
+            self._r4_reload_and_save(cfg)
+            self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["maintenance"]["ended_runs"], ended)
 
 
 if __name__ == "__main__":
