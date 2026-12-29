@@ -520,10 +520,14 @@ class SlowHousekeepingTests(unittest.TestCase):
             self.clock += timedelta(seconds=10)
             return False
 
+        def withdraw(state: dict[str, Any]) -> None:
+            state["maintenance"].pop("release_intake", None)
+            state["provider_pauses"].pop("codex", None)
+
+        self.tick()
         for point in ("after_state", "after_digest"):
             with self.subTest(point=point):
-                (self.root / "state.json").unlink(missing_ok=True)
-                self.tick()
+                self.edit(withdraw)
                 self.clock += timedelta(seconds=10)
                 landed: list[str] = []
 
