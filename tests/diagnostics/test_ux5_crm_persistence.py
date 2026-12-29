@@ -378,3 +378,130 @@ def test_http_source_assignment_contact_close_and_recovery(pg):
     assert pg.admin("SELECT outcome,channel FROM crm.source_contact WHERE tenant_id=%s", (TENANT,)) == [("interested", "phone")]
     assert pg.admin("SELECT count(*) FROM core.outbox WHERE tenant_id=%s AND aggregate_id=%s",
                     (TENANT, assigned[0]["opportunity_id"])) == [(3,)]
+
+
+def populated(state):
+    """Synthetic entity graph, including fields that the public routes never expose."""
+    t, at, later = SEEDED, NOW, NOW + timedelta(days=3)
+    app, contract, entitlement, case, source, linked, generation = (uid() for _ in range(7))
+    original = next(iter(state.marketing_attributions.values()))
+    prior = next(iter(state.opportunities.values()))
+    attribution = d.MarketingAttribution(uid(), t, 1, at, at, CUSTOMER, "web", at, "a"*64,
+                                         "batch", "fixture", ASSET, original.id)
+    state.marketing_attributions[t, attribution.id] = attribution
+    opp = d.Opportunity(uid(), t, 1, at, at, CUSTOMER, "renewal", "RESEARCH_ACCESS", later,
+                        "lost", ACTOR, contract, "renewal_due", "withdrawn", later, uid(), uid(), at)
+    state.opportunities[t, opp.id] = opp
+    activity = d.SalesActivity(uid(), t, 1, at, at, CUSTOMER, opp.id, ACTOR, "meeting", at,
+                               ASSET, True, "contacted", True, uid(), "詳細", True, CHECKER, later, "pending", at)
+    state.activities[t, activity.id] = activity
+    claim = d.ClaimRecord(ACTOR, (activity.id,), later, "evidence")
+    conversion = d.Conversion(uid(), t, 1, at, at, CUSTOMER, opp.id, SERVICE, app, "renewal", uid(), ACTOR,
+                              (claim,), (activity.id,), "approved", ACTOR, CHECKER, later, attribution.id,
+                              "test-policy", {"decision": "approved"}, uid())
+    state.conversions[t, conversion.id] = conversion
+    state.conversion_by_contract_service[t, SERVICE] = conversion.id
+    item = d.CrmWorkItem(uid(), t, 1, at, at, CUSTOMER, "renewal", uid(), "call", later, ("one", "two"),
+                         "assigned", opp.id, ACTOR, (ASSET,), "human", "備註")
+    state.work_items[t, item.id] = item
+    state.work_item_by_dedupe[t, item.dedupe_key] = item.id
+    restriction = d.Suppression(uid(), t, 1, at, at, CUSTOMER, "sales_contact", "opt_out", ACTOR, at, uid(), later)
+    state.suppressions[t, restriction.id] = restriction
+    state.applications[t, app] = d.ApplicationProjection(t, app, CUSTOMER, uid(), "new", True, "accept", contract)
+    state.contracts[t, contract] = d.ContractProjection(t, contract, CUSTOMER, at, later, later)
+    state.entitlements[t, entitlement] = d.EntitlementProjection(t, entitlement, CUSTOMER, contract, "active", later)
+    state.ownership[t, CUSTOMER] = d.OwnershipProjection(t, CUSTOMER, ACTOR, "active", at, False, uid(), at)
+    state.support_cases[t, case] = d.SupportCaseProjection(t, case, CUSTOMER, "general", "normal", False, at)
+    state.payments[t, app] = d.PaymentProjection(t, app, "confirmed", CUSTOMER, "paid", at)
+    state.contract_service_to_contract[t, SERVICE] = contract
+    state.consents[t, uid()] = {"customer_id": CUSTOMER, "purpose": "marketing", "granted": True}
+    state.kyc_refresh_due[t, CUSTOMER] = {"due": later, "days": (date(2026, 12, 1),)}
+    run = a.AutomationRun(uid(), t, "daily", "v1", "p1", "r1", (item.id,), "b"*64,
+                          (a.ContactDraft(item.id, "備忘", "檢視"),), at)
+    state.automation_runs[t, run.id] = run
+    review = a.AutomationReview(uid(), t, run.id, ACTOR, "rejected", "other", later)
+    state.automation_reviews[t, review.id] = review
+    settings = p.RuleSettings(7, 3, 2, 30, 60, 4)
+    state.source_rules[t, "S05", 2] = p.SourceRule(
+        "S05", 2, settings, at, ACTOR, CHECKER, "approved", 7, {"count": 1}, ("contract_term",),
+        {"accepted": True}, "old", "hypothesis", {"reason": "test"})
+    obligation = p.AnnualObligation(t, contract, uid(), uid(), 4, CUSTOMER, SERVICE, entitlement, at, later, later)
+    signal = p.SourceSignal(source, "S05", CUSTOMER, at, "renewable_contract", "segment", "campaign", "standard",
+                            "marketing", uid(), True, 3, "basic", contract, entitlement, later, True, False,
+                            obligation, uid(), p.DemandEvidence(uid(), "question", "合成提問", at))
+    offer = OFFERS["standard"]
+    state.source_generations[t, generation] = p.SourceGeneration(generation, t, "S05", 2, 7, at, (source, linked), 1, 1)
+    decision = p.SourceDecision(signal, 2, at, "assigned", offer, opp.id, generation, {"status": "done"},
+                                (("policy", None), ("terms", "ok")), {"test": [1, 2]}, None, prior.id,
+                                ((at, 1, "capacity_unknown"),))
+    state.source_decisions[t, source] = decision
+    state.source_decisions[t, linked] = replace(decision, signal=replace(signal, id=linked), opportunity_id=None,
+                                                linked_opportunity_id=opp.id, reason="duplicate_open_opportunity")
+    for event in (source, linked):
+        state.source_signal_receipts[t, "S05", event] = generation
+    contact = p.ContactRecord(at, ACTOR, "interested", "call", at, "phone", "確認", later)
+    correction = p.DateCorrection(source, at, later, "corrected", at)
+    reclassified = p.Reclassification("service_request", "redirect", CHECKER, at, case)
+    state.source_assignments[t, opp.id] = p.SourceAssignment(
+        "S05", 2, offer, signal, ACTOR, at, 7, CHECKER, at, later, "withdrawn", "call", "withdrawn",
+        (contact, replace(contact, next_step="second")), later, "確認", at, at, (correction,), later,
+        reclassified, ({"from": ACTOR, "to": CHECKER},))
+    state.audit_events.append(d.AuditEvent(uid(), t, ACTOR, "operations", "m10.test", "opportunity", opp.id,
+                                           1, uid(), "rejected", "replay", at))
+    event = d.OutboxEvent(uid(), "crm.opportunity_changed", t, "opportunity", opp.id, 1, 1, uid(), uid(), uid(),
+                          "customer_confidential", {"opportunity_id": opp.id}, at, at, "leased", 2,
+                          "worker", later, later, "test")
+    state.outbox[t, event.event_id] = event
+    state.inbox[t, "M10", "M10", event.event_id] = d.InboxReceipt(
+        t, "M10", "M10", event.event_id, event.event_type, event.payload_sha256, opp.id, 1, "applied", "ok", at)
+    error = d.ConflictError("already claimed", code="duplicate", current_version=1, field_name="id")
+    state.idempotency[t, ACTOR, "claim_conversion", "test-key"] = d.IdempotencyReceipt(
+        t, ACTOR, "claim_conversion", "test-key", "c"*64, 409, {"nested": (at, False)}, error, at, 1)
+    return state
+
+
+def test_all_fields_round_trip(pg):
+    expected = pg.repo.for_tenant(SEEDED).atomic(populated)
+    assert all(vars(expected).values())
+    restored = PostgresRepository(pg.dsn()).for_tenant(SEEDED).snapshot()
+    for name in vars(expected):
+        if name == "idempotency":
+            for key, receipt in expected.idempotency.items():
+                got = restored.idempotency[key]
+                assert type(got.error) is type(receipt.error) and vars(got.error) == vars(receipt.error)
+                assert replace(got, error=None) == replace(receipt, error=None)
+        else:
+            assert getattr(restored, name) == getattr(expected, name), name
+    assert pg.admin("SELECT contact_no,next_step FROM crm.source_contact ORDER BY contact_no") == [(1, "call"), (2, "second")]
+    assert pg.admin("SELECT count(*) FROM crm.conversion WHERE conversion_type='sales_assisted'") == [(1,)]
+    assert pg.admin("SELECT count(*) FROM core.idempotency_record WHERE redacted_response IS NOT NULL") == [(0,)]
+    pg.admin(SUPPLEMENT.read_text())
+    assert pg.repo.for_tenant(SEEDED).snapshot().source_decisions == expected.source_decisions
+
+
+@pytest.mark.parametrize("corrupt", [
+    "UPDATE crm.command_response SET codec_version=2",
+    "UPDATE crm.runtime_projection SET codec_version=2",
+    """UPDATE crm.source_signal_receipt SET signal_snapshot=jsonb_set(signal_snapshot,'{data,demand,data,new_field}','1')""",
+    """UPDATE crm.source_rule_version SET settings=jsonb_set(settings,'{version}','2')""",
+    """UPDATE crm.source_rule_version SET settings=settings #- '{data,minimum_sample}'""",
+    """UPDATE crm.command_response SET error=jsonb_set(error,'{$m10}','"UnknownError"')""",
+])
+def test_unknown_or_missing_data_fails_closed(pg, corrupt):
+    repo = pg.repo.for_tenant(SEEDED)
+    repo.atomic(populated)
+    pg.admin(corrupt)
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.read(lambda _: pytest.fail("partial read"))
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.atomic(lambda _: pytest.fail("overwrite"))
+
+
+def test_reject_unknown_field_during_write_and_inconsistent_indices(pg):
+    repo = pg.repo.for_tenant(SEEDED)
+    before = repo.snapshot()
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.atomic(lambda state: setattr(next(iter(state.opportunities.values())), "unknown_field", "new"))
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.atomic(lambda state: state.work_item_by_dedupe.clear())
+    assert repo.snapshot() == before
