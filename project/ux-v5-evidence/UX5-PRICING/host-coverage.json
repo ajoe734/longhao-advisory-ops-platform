@@ -1,7 +1,7 @@
 {
   "task": "UX5-PRICING-DEV-20",
   "parent": "UX5-PRICING",
-  "base": "640649903569935fa3451967f363dddb0c3f2010",
+  "base": "59835aaa1682fb0a9835142a5fd50ed126597fe9",
   "design": "440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5",
   "note": "tested 為正式 App DOM 實跑版。最終候選由 #706 的 head 與 handoff 鎖定。隔離副本已套補丁，主線仍待 steward 接回。chrome 與 PG16 雙連線須查同 SHA hosted 原件。不得用 DOM、舊候選或本檔代填母卡。",
   "steps": [
@@ -97,7 +97,7 @@
       "action": "要求提高價格但內容未改",
       "ux4": "缺",
       "now": "已符合・待 steward 接線",
-      "boundary": "變更欄位只列 fee",
+      "boundary": "純調價只列「費用」，方案變更與衝突訊息使用繁中標籤",
       "evidence": [
         "tests/modules/pricing/test_ux5_workspace_host.py::test_a_plan_moves_from_named_gaps_to_a_version_that_can_be_sold"
       ]
@@ -256,7 +256,8 @@
         "tests/modules/pricing/test_ux5_workspace_host.py::test_only_the_assigned_people_can_open_the_case",
         "tests/modules/pricing/test_ux5_workspace_host.py::test_without_company_sources_the_case_is_real_and_every_step_is_refused",
         "tests/modules/pricing/ux5-workspace-browser.mjs#moved-contract",
-        "tests/modules/pricing/ux5-workspace-browser.mjs#denied"
+        "tests/modules/pricing/ux5-workspace-browser.mjs#denied",
+        "tests/modules/pricing/test_ux5_workspace_host.py::test_operator_with_sales_role_only_sees_assigned_internal_data"
       ]
     },
     {
@@ -266,7 +267,7 @@
       "action": "核准或退回具體欄位",
       "ux4": "缺",
       "now": "已符合・待 steward 接線",
-      "boundary": "退回附理由，可指名須修改的條件。指名的條件未改時，修訂會被拒絕",
+      "boundary": "主管指名的欄位未改齊，選件列出缺項、停用送核，直接送出也拒絕",
       "evidence": [
         "tests/modules/pricing/test_ux5_workspace_host.py::test_a_returned_quote_comes_back_as_a_new_version_and_customers_see_no_internal_reason",
         "tests/modules/pricing/ux5-workspace-browser.mjs#S13.3-pending",
@@ -280,11 +281,12 @@
       "frame": "S13.3",
       "action": "預覽對客完整條件",
       "ux4": "缺",
-      "now": "已符合・待 steward 接線",
-      "boundary": "逐字檢查不含內部理由、授權帶與留存資訊",
+      "now": "已補收件人・待 steward 接線",
+      "boundary": "同案客戶識別與條件逐項預覽，排除內部理由、授權帶與留存資訊。收件人不符不得送出",
       "evidence": [
         "tests/modules/pricing/test_ux5_workspace_host.py::test_a_returned_quote_comes_back_as_a_new_version_and_customers_see_no_internal_reason",
-        "tests/modules/pricing/ux5-workspace-browser.mjs#S13.3-pending"
+        "tests/modules/pricing/ux5-workspace-browser.mjs#S13.3-pending",
+        "tests/modules/pricing/test_ux5_workspace_host.py::test_operator_sees_actual_recipient"
       ]
     },
     {
@@ -293,8 +295,8 @@
       "frame": "S13.3",
       "action": "送既有 LegendFlow 接受流程",
       "ux4": "缺",
-      "now": "已符合・待 steward 接線",
-      "boundary": "由已提交的送出紀錄找回待交付件，重啟後可續送。保留後逾時只查原件，已被取代的版本不送。正式供應端仍未接",
+      "now": "合成供應端通過・正式交付待接",
+      "boundary": "確認框列收件人。供應端以相同客戶識別與公開條款接收，重啟只續送未保留件，已保留只查原件。查無紀錄須人工核對",
       "evidence": [
         "tests/modules/pricing/test_ux5_workspace_host.py::test_send_reaches_the_provider_once_and_a_lost_reply_is_only_looked_up",
         "tests/modules/pricing/ux5-workspace-browser.mjs#S13.3-pending",
@@ -305,7 +307,9 @@
         "tests/modules/pricing/ux5-workspace-browser.mjs#UC-13-B-D",
         "tests/modules/pricing/test_ux5_workspace_host.py::test_a_receipt_before_the_hand_over_does_not_lose_the_document",
         "tests/modules/pricing/test_ux5_workspace_host.py::test_an_unresolved_delivery_stops_new_terms_until_the_original_is_found",
-        "tests/modules/pricing/ux5-workspace-browser.mjs#UC-13-C-E03"
+        "tests/modules/pricing/ux5-workspace-browser.mjs#UC-13-C-E03",
+        "tests/modules/pricing/test_ux5_workspace_host.py::test_operator_sees_actual_recipient",
+        "tests/modules/pricing/test_ux5_workspace_host.py::test_reservation_crash_does_not_prove_receipt_or_allow_resend"
       ]
     },
     {
@@ -358,7 +362,7 @@
       "frame": "S13.3",
       "action": "送達／接受回執未知",
       "ux4": "缺",
-      "now": "已符合・待 steward 接線",
+      "now": "已補保留狀態・待人工核對",
       "boundary": "交付已保留但供應端結果未知時，即使過期也只查原摘要，不重送、不改價、不撤回。交付已確認而客戶決定仍未知，過期後才可另提新版。",
       "evidence": [
         "tests/modules/pricing/test_ux5_workspace_host.py::test_send_reaches_the_provider_once_and_a_lost_reply_is_only_looked_up",
@@ -368,7 +372,8 @@
         "tests/modules/pricing/ux5-workspace-browser.mjs#UC-13-C-E03",
         "tests/modules/pricing/ux5-workspace-browser.mjs#UC-13-C-E03-expired",
         "tests/modules/pricing/test_ux5_quote_commands.py::test_a_document_handed_over_is_only_looked_up_until_its_result_is_known",
-        "tests/modules/pricing/test_ux5_quote_persistence.py::test_a_document_handed_over_is_only_looked_up_until_its_result_is_known"
+        "tests/modules/pricing/test_ux5_quote_persistence.py::test_a_document_handed_over_is_only_looked_up_until_its_result_is_known",
+        "tests/modules/pricing/test_ux5_workspace_host.py::test_reservation_crash_does_not_prove_receipt_or_allow_resend"
       ]
     },
     {
@@ -480,11 +485,12 @@
       "action": "服務容量臨時不足",
       "ux4": "缺",
       "now": "已符合・待 steward 接線",
-      "boundary": "接受後失去容量時保留同意，另列承接限制。已成立契約的替代與退費屬 UC-04／UC-16",
+      "boundary": "契約成立前容量不足時保留同意並列限制。核對到正式契約後不再跑銷售關卡，變更、終止與退款交 UC-04／UC-16",
       "evidence": [
         "tests/modules/pricing/test_ux5_workspace_host.py::test_a_full_unreadable_or_stopped_plan_takes_no_new_quote",
         "tests/modules/pricing/test_ux5_workspace_host.py::test_an_operator_can_tell_every_outcome_apart_without_internal_figures",
-        "tests/modules/pricing/ux5-workspace-browser.mjs#S13.3-accepted"
+        "tests/modules/pricing/ux5-workspace-browser.mjs#S13.3-accepted",
+        "tests/modules/pricing/test_ux5_workspace_host.py::test_effective_conversion_has_no_sales_warning"
       ]
     },
     {
@@ -740,7 +746,7 @@
       "case": "S13.3-pending",
       "dom": "pass",
       "chrome": "not_run",
-      "requests": 21,
+      "requests": 23,
       "commands": 5,
       "deliveries": 1,
       "expected_images": [
@@ -972,10 +978,10 @@
     },
     {
       "case": "UC-13-E-withdraw",
-      "covers": "未成立可撤回，已有契約時拒絕",
+      "covers": "未成立可撤回，契約生效且機會成交後不誤報承接限制",
       "dom": "pass",
       "chrome": "not_run",
-      "requests": 8,
+      "requests": 9,
       "commands": 1,
       "deliveries": 0,
       "expected_images": [
@@ -1110,7 +1116,7 @@
       ]
     }
   ],
-  "tested": "b22b12507e6b099ec1f80ef72382a6239c00c396",
+  "tested": "bad9efbf8c3fac4f5e2e4f25bade29c4c5ec8e90",
   "takeover": "b7043ef8f4f79957a22376f6b2eae5134bf4760e",
   "patch_sha256": "df12b029c7a70ea022e2c3a38d2a1a635325a38086da199e745d1d276e502baf",
   "review_history": {
@@ -1119,11 +1125,23 @@
     "prior_remote": "3cfe851595cb294f4a7053c52f6dd1d5a3089bc8",
     "regressions": "81ca1efe2e3dc613b670ca9f5506610f5306bb62",
     "repair": "606f50079544370f0a3f9b71fabc41287acf579a",
-    "details": "host-handoff.md"
+    "details": "host-handoff.md",
+    "round_3": "47cd00d8ecea7f95a295aa28fbd19da1483c55d7",
+    "round_3_base": "59835aaa1682fb0a9835142a5fd50ed126597fe9",
+    "round_3_repair": "bad9efbf8c3fac4f5e2e4f25bade29c4c5ec8e90",
+    "round_2_dom": "b22b12507e6b099ec1f80ef72382a6239c00c396",
+    "round_3_cases": {
+      "contract_review": "test_effective_conversion_has_no_sales_warning",
+      "recipient": "test_operator_sees_actual_recipient",
+      "roles": "test_operator_with_sales_role_only_sees_assigned_internal_data",
+      "returned": "test_sales_pick_one_filed_original_and_a_return_names_the_items_to_change",
+      "reserved": "test_reservation_crash_does_not_prove_receipt_or_allow_resend",
+      "plan": "ux5-fixed-quote-workbench.test.mjs#translates plan fields"
+    }
   },
   "dom": {
-    "http_sha256": "9372aa034fcaac28cef8676ad74d9bb90a7f42967b46130a9bf6d369b434828a",
-    "http": 203,
+    "http_sha256": "c50dabc5064e87ed34ce0ad2c3be2bc3fa4b2fbba2e9bf89a3f5e064e16d81f5",
+    "http": 206,
     "commands": 36,
     "deliveries": 4,
     "including_fixture_deliveries": 19,
