@@ -1,0 +1,156 @@
+// UI-02 / UI-04 → UI-08 in the production App. Only HTTP responses are synthetic.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { button, customer, noMatch, other, path, receipt, record, startMatching, until } from "../../../apps/admin/tests/matching-host.mjs";
+
+const application = "00000000-0000-0000-0000-00000000002a";
+const original = { id: noMatch.assessment_ref, customer_id: customer, application_id: application,
+  version: 2, state: "suitable", questionnaire_version: "questionnaire-a", rule_version: "rules-a",
+  conditions: ["合成原案條件"], allowed_actions: ["assess_suitability"], assessed_at: noMatch.evaluated_at };
+const route = "/suitability/assessments/" + original.id;
+const detail = "/api/v1/suitability-assessments/" + original.id;
+const matching = path(customer);
+const draft = "限原案的合成判斷";
+const denied = (status = 403) => Response.json({ status, code: "forbidden", correlation_id: "synthetic-revoked" },
+  { status, headers: { "X-Correlation-Id": "synthetic-revoked" } });
+const assessment = (fields = {}, etag = '"2"') => Response.json({ ...original, ...fields }, { headers: { ETag: etag } });
+
+function start(t, respond, hash = route) {
+  const ui = startMatching(t, request => {
+    const reply = respond(request);
+    if (reply !== undefined) return reply;
+    const { url, method } = request;
+    if (method !== "GET") return denied();
+    if (url === "/api/v1/customers/" + customer + "/360") return Response.json({
+      customer: { id: customer, tenant_id: "00000000-0000-0000-0000-000000000001", display_name: "合成甲",
+        version: 1, allowed_actions: [], updated_at: original.assessed_at },
+      sources: [{ source: "profile", source_status: "available", items: [{ assessment_id: original.id }] }],
+    });
+    if (url === "/api/v1/applications/" + application + "/suitability-assessments") return Response.json({ items: [original] });
+    if (url === detail) return assessment();
+    if (url === matching) return Response.json(noMatch);
+    if (url === matching + "/clarification") return Response.json(record);
+    return denied();
+  }, { hash });
+  const find = label => ui.panel() && button(ui.panel(), label);
+  const ready = (label = "請求釐清") => until(() => find(label) && !find(label).disabled);
+  return { ...ui, find, ready };
+}
+
+function hidden(ui, key) {
+  const { document } = ui;
+  assert.ok(!document.querySelector("#conditions, .m03-stack, dialog[open], #evaluation-facts-title"));
+  assert.equal(ui.panel().querySelector("form, input, textarea, select, a"), null);
+  assert.ok(!ui.find("以原鍵重播") && !ui.find("請求釐清") && !ui.find("重新評估"));
+  const values = [...document.querySelectorAll("input, textarea, select")].map(field => field.value);
+  const attrs = [...document.body.querySelectorAll("*")].flatMap(el => [...el.attributes].map(attr => attr.value));
+  for (const value of [customer, other, original.id, original.questionnaire_version, original.rule_version,
+    ...original.conditions, noMatch.profile_version, noMatch.candidates[0].name, draft, key].filter(Boolean)) {
+    assert.ok(!document.body.textContent.includes(value), "case text");
+    assert.ok(!attrs.some(attr => attr.includes(value)), "case attribute");
+    assert.ok(!values.some(input => input.includes(value)), "case input value");
+  }
+}
+
+async function refused(ui, key) {
+  await until(() => ui.panel()?.querySelector('[data-state="denied"]'));
+  assert.match(ui.panel().textContent, /無權限或找不到評估/);
+  assert.ok(ui.panel().textContent.includes("synthetic-revoked"));
+  hidden(ui, key);
+}
+
+for (const source of ["360", "申請"]) {
+  test(source + " → S03.1 拒絕後隱藏原案與草稿，重新讀取評估及匹配後才顯示", async t => {
+    const retry = Promise.withResolvers();
+    let reads = 0;
+    const ui = start(t, ({ url }) => {
+      if (url === matching) {
+        if (++reads === 2) return denied();
+        if (reads === 3) return retry.promise;
+      }
+      if (url === detail && reads === 2) return assessment({ conditions: ["重新取得的合成條件"] });
+    }, source === "360" ? "/customers/" + customer : "/applications/" + application);
+    assert.equal(ui.document.documentElement.lang, "zh-Hant");
+    assert.deepEqual([ui.window.innerWidth, ui.window.innerHeight], [1440, 900]);
+    const open = async label => {
+      await until(() => button(ui.document, label));
+      button(ui.document, label).click();
+    };
+    if (source === "申請") await open("處理公司承接決定");
+    await open(source === "360" ? "開啟適合度評估" : "查看評估");
+    await ui.ready();
+    assert.ok(ui.document.querySelector("#conditions") && ui.panel().querySelector("input").value === customer);
+    await ui.judge("explain", draft);
+    button(ui.dialog(), "關閉").click();
+    await until(() => !ui.dialog());
+    ui.find("查詢").click();
+    await refused(ui);
+    const before = ui.requests.length;
+    ui.find("查詢").click();
+    await until(() => reads === 3);
+    assert.deepEqual(ui.requests.slice(before).map(r => r.url), [detail, matching]);
+    hidden(ui);
+    retry.resolve(Response.json(noMatch));
+    await ui.ready();
+    assert.equal(ui.panel().querySelector("input").value, customer);
+    assert.ok(ui.document.body.textContent.includes("重新取得的合成條件"));
+    assert.equal((await ui.open()).querySelector("textarea").value, "");
+    assert.equal(ui.posts().length, 0);
+  });
+}
+
+for (const legacy of [true, false]) {
+  test((legacy ? "固定歷史的未決釐清" : "重評回應遺失") + " → 預查拒絕、復權查原筆、明示重播前再預查", async t => {
+    const scope = JSON.stringify(["portfolio-matching:v1", "reviewer", matching]);
+    const old = { ...noMatch, stale: true, reason: "evaluation_stale" };
+    const current = { ...noMatch, assessment_ref: other, version: 12, evaluation_version: 5 };
+    const history = matching + "?evaluation_version=" + (legacy ? 3 : 4);
+    const prior = legacy ? { ...noMatch, evaluation_version: 3, version: 10 } : noMatch;
+    let blocked = false;
+    const ui = start(t, ({ url, method }) => {
+      if (method === "POST") {
+        if (!legacy && ui.posts().length === 1) throw new TypeError("lost response");
+        return receipt(legacy ? { ...prior, version: 11, clarification_requested: true } : current, "true");
+      }
+      if (blocked && url === (legacy ? history : matching)) return denied();
+      if (url === matching) return Response.json(legacy || ui.posts().length ? current : old);
+      if (url === history) return Response.json(prior);
+      if (url === matching + "/clarification") return Response.json({ ...record, stale: true });
+    });
+    let key = "portfolio-matching:00000000-0000-0000-0000-0000000000de";
+    if (legacy) {
+      ui.window.sessionStorage.setItem(scope, JSON.stringify({ scope, key, kind: "unknown",
+        action: "request_clarification", sent: noMatch.evaluated_at, evaluation: 3, version: 10 }));
+    } else {
+      await ui.ready("重新評估");
+      ui.find("重新評估").click();
+      await ui.ready("查詢原筆");
+      key = ui.posts()[0].headers.get("Idempotency-Key");
+      ui.find("查詢原筆").click();
+    }
+    const count = legacy ? 0 : 1;
+    await ui.ready("以原鍵重播");
+    blocked = true;
+    ui.find("以原鍵重播").click();
+    await refused(ui, key);
+    assert.equal(ui.posts().length, count);
+    assert.equal(ui.window.sessionStorage.length, 1);
+    blocked = false;
+    const before = ui.requests.length;
+    ui.find("查詢").click();
+    await ui.ready("以原鍵重播");
+    assert.deepEqual(ui.requests.slice(before).map(r => r.url), [detail, matching, history]);
+    assert.equal(ui.posts().length, count);
+    assert.ok(ui.panel().textContent.includes(key));
+    ui.find("以原鍵重播").click();
+    await until(() => ui.panel().textContent.includes("已核對原命令收據"));
+    assert.deepEqual(ui.requests.slice(before + 3).map(r => r.url), [matching, history, matching + "/evaluations"]);
+    assert.equal(ui.posts().length, count + 1);
+    for (const post of ui.posts()) {
+      assert.equal(post.headers.get("Idempotency-Key"), key);
+      assert.equal(post.headers.get("If-Match"), legacy ? '"10"' : '"11"');
+      assert.equal(post.body, JSON.stringify({ action: legacy ? "request_clarification" : "evaluate" }));
+    }
+    assert.equal(ui.window.sessionStorage.length, 0);
+  });
+}
