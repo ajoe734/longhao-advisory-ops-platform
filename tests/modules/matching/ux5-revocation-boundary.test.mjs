@@ -182,3 +182,76 @@ for (const legacy of [true, false]) {
     assert.equal(ui.window.sessionStorage.length, 0);
   });
 }
+
+test("原案重讀 404、客戶或版本不符及匹配 503 均維持遮蔽，不能改查其他客戶", async t => {
+  let reread;
+  let result;
+  const ui = start(t, ({ url }) => {
+    if (url === detail) return reread?.();
+    if (url === matching) return result?.();
+  });
+  await ui.ready();
+  result = () => denied(401);
+  ui.find("重新整理").click();
+  await refused(ui);
+  for (const [read, state] of [
+    [() => denied(404), "denied"],
+    [() => assessment({ id: other }), "failed"],
+    [() => assessment({ customer_id: other }), "failed"],
+    [() => assessment({ application_id: other }), "failed"],
+    [() => assessment({ version: 3 }, '"3"'), "failed"],
+    [() => assessment({}, '"7"'), "failed"],
+  ]) {
+    const pending = Promise.withResolvers();
+    reread = () => pending.promise;
+    const before = ui.requests.length;
+    ui.find("查詢").click();
+    await until(() => ui.panel().querySelector('[data-state="loading"]'));
+    hidden(ui);
+    assert.ok(ui.find("查詢").disabled);
+    pending.resolve(read());
+    await until(() => ui.panel().querySelector('[data-state="' + state + '"]'));
+    assert.deepEqual(ui.requests.slice(before).map(r => r.url), [detail]);
+    hidden(ui);
+  }
+  reread = () => assessment();
+  result = () => new Response(null, { status: 503, headers: { "X-Correlation-Id": "matching-down" } });
+  ui.find("重新載入").click();
+  await until(() => ui.panel().textContent.includes("matching-down"));
+  hidden(ui);
+  result = undefined;
+  ui.find("重新載入").click();
+  await ui.ready();
+  assert.deepEqual(ui.requests.slice(-5).map(r => r.url), [detail, matching, detail, matching, matching + "/clarification"]);
+  assert.equal(ui.posts().length, 0);
+});
+
+for (const source of ["釐清抽屜", "統計", "歷史評次", "契約影響", "僅契約來源"]) {
+  test(source + "拒絕依授權範圍撤下資料，零 POST", async t => {
+    const metrics = Promise.withResolvers();
+    const history = [{ evaluation_version: 3, evaluated_at: noMatch.evaluated_at, rule_version: "prior", state: "no_match" }];
+    let drawer = false;
+    const ui = start(t, ({ url }) => {
+      if (url === matching) return Response.json({ ...noMatch, history, cohort: source === "統計" ? "sample" : null });
+      if (url === matching + "/clarification" && drawer) return denied(404);
+      if (url.includes("/metrics?")) return metrics.promise;
+      if (url === matching + "?evaluation_version=3") return denied(404);
+      if (url.includes("/contract-impact?")) return source === "僅契約來源"
+        ? Response.json({ code: "matching_contract_access_denied" }, { status: 403 }) : denied();
+    });
+    await ui.ready();
+    assert.ok(ui.document.querySelector("#conditions"));
+    if (source === "釐清抽屜") {
+      drawer = true;
+      ui.find("檢視評估依據").click();
+    } else if (source === "統計") metrics.resolve(denied(401));
+    else if (source === "歷史評次") ui.find(/^第 3 次/).click();
+    else ui.find("查詢受影響契約").click();
+    if (source === "僅契約來源") {
+      await until(() => ui.panel().textContent.includes("無權限讀取客戶契約"));
+      assert.ok(ui.document.querySelector("#conditions") && !ui.find("請求釐清").disabled);
+      assert.ok(!ui.find("提出處理建議"));
+    } else await refused(ui);
+    assert.equal(ui.posts().length, 0);
+  });
+}

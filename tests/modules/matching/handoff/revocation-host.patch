@@ -40,21 +40,20 @@
 +      return { kind: "ready", value: await readAssessment(fetcher, id) };
      } catch (failure) { return failedState<SuitabilityAssessment>(failure); }
 -  }, { kind: "loading" }, [api, id]);
--  const assessment = state.kind === "ready" ? state.value : null;
 +  }, { kind: "loading" }, [fetcher, id]);
-+  const reviewer = identity?.roles.includes("suitability_reviewer");
-+  if (reviewer && id && state.kind === "ready") {
-+    // Only the matching boundary may display an assessment once a case is bound.
-+    return <MatchingScreen fetcher={fetcher} identity={identity} path={path} assessment={state.value}
-+      renderDetail={value => <AssessmentDetail state={{ kind: "ready", value }} reload={reload} />} />;
+   const assessment = state.kind === "ready" ? state.value : null;
++  if (!identity?.roles.includes("suitability_reviewer") || (id && !assessment)) {
++    return <AssessmentDetail state={state} reload={reload} />;
 +  }
++  // Once a case is bound, the matching boundary owns visibility of its detail and errors.
    return <>
 -    <ActionError error={error} />
 -    <SuitabilityDetail state={state} onReload={reload}
 -      onReassess={() => setError("重新評估需要原申請的問卷與版本資料；請從申請審查流程重新發起。")} />
 -    {identity?.roles.includes("suitability_reviewer") && (!id || assessment) &&
 -      <MatchingScreen fetcher={fetcher} identity={identity} path={path} assessment={assessment} />}
-+    <AssessmentDetail state={state} reload={reload} />
-+    {reviewer && !id && <MatchingScreen fetcher={fetcher} identity={identity} path={path} assessment={null} />}
++    {!id && <AssessmentDetail state={state} reload={reload} />}
++    <MatchingScreen fetcher={fetcher} identity={identity} path={path} assessment={assessment}
++      renderDetail={value => <AssessmentDetail state={{ kind: "ready", value }} reload={reload} />} />
    </>;
  }

@@ -446,7 +446,9 @@ export function MatchingScreen({ fetcher, identity, path, assessment, renderDeta
       if (assessment && concealed && page) {
         resolved = await readAssessment(fetcher, assessment.id, signal);
         if (signal.aborted) return;
-        if (resolved.customer_id.toLowerCase() !== original || resolved.version !== assessment.version) {
+        if (resolved.customer_id.toLowerCase() !== original || resolved.version !== assessment.version
+          || resolved.tenant_id !== assessment.tenant_id || resolved.application_id !== assessment.application_id
+          || resolved.kyc_submission_id !== assessment.kyc_submission_id) {
           throw new Error("INVALID_ASSESSMENT");
         }
       }
@@ -677,20 +679,18 @@ export function MatchingScreen({ fetcher, identity, path, assessment, renderDeta
   const refresh = () => { if (page) void load(page.endpoint, page.run, null, page.recoverRun); };
   const checking = page?.kind === "check" || !!checked;
   const subject = checked ? decodeURIComponent(checked.endpoint.split("/")[4] ?? "") : "";
-  return <>
-    {!concealed && detail && renderDetail?.(detail)}
-    <section className="panel" aria-labelledby="matching-title">
+  const panel = <section className="panel" aria-labelledby="matching-title">
     <h3 id="matching-title">投資屬性與模型組合匹配</h3>
     {concealed ? <button type="button" disabled={!page || page.kind === "loading"}
       onClick={() => original && void load(customerEndpoint(original))}>查詢</button> : <>
-    {detail && <p>原案客戶 {original} · 適合度評估 {detail.id}（版本 {detail.version}）</p>}
-    <form className="lookup" onSubmit={lookupCustomer}>
-      <label>客戶 ID<input ref={input} required type="text" value={lookup} aria-invalid={different}
-        onChange={(event) => editLookup(event.target.value)} /></label>
-      <button type="submit" disabled={different}>查詢</button>
-      {different && original && <button type="button" onClick={() => editLookup(original)}>帶回原案客戶</button>}
-    </form>
-    {different && <p role="alert">客戶 ID 與原案不符。請帶回原案客戶後重新查詢，或由其他客戶的 360 開啟評估。</p>}
+      {detail && <p>原案客戶 {original} · 適合度評估 {detail.id}（版本 {detail.version}）</p>}
+      <form className="lookup" onSubmit={lookupCustomer}>
+        <label>客戶 ID<input ref={input} required type="text" value={lookup} aria-invalid={different}
+          onChange={(event) => editLookup(event.target.value)} /></label>
+        <button type="submit" disabled={different}>查詢</button>
+        {different && original && <button type="button" onClick={() => editLookup(original)}>帶回原案客戶</button>}
+      </form>
+      {different && <p role="alert">客戶 ID 與原案不符。請帶回原案客戶後重新查詢，或由其他客戶的 360 開啟評估。</p>}
     </>}
     {page?.kind === "mismatch" && <p role={notice ? "status" : "alert"}>
       {notice ?? "目前匹配結果與原案評估不符，無法送出。"}
@@ -809,8 +809,8 @@ export function MatchingScreen({ fetcher, identity, path, assessment, renderDeta
       {view.cohort && <MatchingMetrics key={`${page.endpoint}:${requestedRun}:${view.version}:${view.cohort}`}
         fetcher={fetcher} cohort={view.cohort} onDenied={denyView} />}
     </>}
-    </section>
-  </>;
+  </section>;
+  return <>{!concealed && detail && renderDetail?.(detail)}{panel}</>;
 }
 
 function validMetrics(data: unknown, cohort: string): data is Metrics {
