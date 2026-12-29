@@ -207,6 +207,7 @@ async function main() {
         current.text = await panel.innerText({timeout:3000}).catch(()=>"");
         current.controls = await panel.locator("button,select,input").evaluateAll(nodes =>
           nodes.map(n=>[n.name,n.innerText,n.value,n.disabled]));
+        if (id==="N01-2") current.finance_table = (await panel.locator(".analytics-economics table").allInnerTexts())[0] ?? "";
         if (id==="N01-5") current.comparison = (await summary.allInnerTexts()).join("\n");
         current.missing = plan[id].filter(s=>!(current.comparison ?? current.text).includes(s));
         if (current.missing.length && current.result==="passed") {

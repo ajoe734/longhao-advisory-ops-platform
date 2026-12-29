@@ -304,11 +304,13 @@ def missing(row):
 
 
 def accounting(money):
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
     from decimal import Decimal
     require(money["state"] == "complete" and money["contribution"] is not None
             and money["entries"] and money["allocations"] and money["policy_state"] in ("TBD", "approved"),
             "incomplete accounting")
+    entries = set()
+    taipei = timezone(timedelta(hours=8))  # Both fixed December 2026 periods
     cutoff = datetime.fromisoformat(money["period"]["as_of"])
     for field in ("entries", "allocations"):
         for row in money[field]:
@@ -319,8 +321,33 @@ def accounting(money):
                     "wrong accounting source")
             at = datetime.fromisoformat(source["at"])
             require(at.tzinfo and at <= cutoff, "late accounting source")
+            if field == "entries":
+                day = at.astimezone(taipei).date().isoformat()
+                require(money["period"]["start"] <= day < money["period"]["end"], "M14 entry outside period")
+                entries.add(source["id"])
     require(Decimal(money["consolidated"]["recognized"]) - Decimal(money["total_cost"])
             == Decimal(money["contribution"]), "wrong contribution")
+    return entries
+
+
+def amount(value, ratio=False):
+    # AnalyticsComparison.amount uses integer millionths, grouped in zh-TW.
+    require(isinstance(value, str) and re.fullmatch(r"-?\d+(?:\.\d{1,6})?", value), "invalid amount")
+    whole, _, fraction = value.partition(".")
+    units = int(whole + fraction.ljust(6, "0")) * (100 if ratio else 1)
+    integer, remainder = divmod(abs(units), 1000000)
+    return ("-" if units < 0 else "") + f"{integer:,}.{remainder:06}".rstrip("0").rstrip(".") + ("%" if ratio else "")
+
+
+def finance_screen(row, money):
+    table = row["finance_table"]
+    require(table in row["text"] and table.startswith("項目\t全體\t"), "wrong finance table")
+    values = {"實收": money["consolidated"]["collected"], "已認列收入": money["consolidated"]["recognized"],
+              "已退款": money["consolidated"]["refunded"], "直接成本": money["direct_cost"],
+              "共同分攤成本": money["shared_cost"], "總服務成本": money["total_cost"], "服務貢獻": money["contribution"]}
+    for label, value in values.items():
+        cells = [line.split("\t")[1] for line in table.splitlines() if line.startswith(label + "\t")]
+        require(cells == [amount(value)], "wrong finance value " + label)
 
 
 def validate_row(root, row, trace, world):
@@ -403,6 +430,8 @@ def validate_row(root, row, trace, world):
         money = get(finance, "service-economics")
         require(money == data["economics"] and money["customer_results"]["value"] is None, name)
         accounting(money)
+        if name == "N01-2":
+            finance_screen(row, money)
     elif name == "N01-5":
         comparison, = [r for r in exchanges if r["path"] == "/api/v1/analytics/improvements/compare"]
         created, = [r for r in read(root / "mature.json")["http"] if r["step"] == "N01-4"
@@ -410,8 +439,7 @@ def validate_row(root, row, trace, world):
         result = comparison["response"]
         baseline = data["economics"]
         follow = data["observation"]["economics"]
-        accounting(baseline)
-        accounting(follow)
+        require(accounting(baseline).isdisjoint(accounting(follow)), "reused M14 entry")
         require(baseline["policy_state"] == follow["policy_state"] and baseline["currency"] == follow["currency"]
                 and result.get("policy_state") in (None, follow["policy_state"]), "wrong accounting policy")
         require(get(sales) == data["summary"] and row["before"] == row["after"], "comparison snapshot")
@@ -424,6 +452,9 @@ def validate_row(root, row, trace, world):
                 and result["metric"] == json.loads(created["body"])["selection"]["metric"] == METRIC
                 and result["unit"] == "ratio" and result["baseline_value"] == result["followup_value"] == "0"
                 and result["delta"] == "0" and not result["reasons"], name)
+        before, after_value, delta = (amount(result[key], True) for key in ("baseline_value", "followup_value", "delta"))
+        prefix = f"可比較 · 基期 {before} → 觀察期 {after_value} · 差額 {delta}"
+        require(re.match(re.escape(prefix) + r"(?=\s|$)", row["comparison"]), "wrong comparison values")
         return
     else:
         raise ValueError(name)

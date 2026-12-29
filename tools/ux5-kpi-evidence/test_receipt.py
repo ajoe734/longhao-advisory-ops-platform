@@ -251,7 +251,10 @@ class CompleteReceipt(unittest.TestCase):
                     client.close()
 
     def setUp(self):
-        self.profile = "v4_published" if self._testMethodName == "test_published" else "ux5_extended"
+        self.build("ux5_extended")
+
+    def build(self, profile):
+        self.profile = profile
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -330,6 +333,13 @@ class CompleteReceipt(unittest.TestCase):
                     row["text"] += " "+ref["id"]+" "+ref["version"]
         elif name in ("E02","replenished","N01-2"):
             get(data["economics"], finance, "service-economics")
+            if name == "N01-2" and self.profile == "ux5_extended":
+                money = data["economics"]
+                values = [("實收", "109,200"), ("已認列收入", "104,000"), ("已退款", "0"),
+                          ("直接成本", money["direct_cost"]), ("共同分攤成本", money["shared_cost"]),
+                          ("總服務成本", "900.01"), ("服務貢獻", "103,099.99")]
+                row["finance_table"] = "項目\t全體\t各鏈" + "".join(f"\n{key}\t{value}" for key, value in values)
+                row["text"] += "\n" + row["finance_table"]
             if phase == "after" and self.profile == "v4_published":
                 row.update(result="failed", reason=k.DISABLED, text="服務貢獻")
                 row["missing"] = k.missing(row)
@@ -364,7 +374,7 @@ class CompleteReceipt(unittest.TestCase):
                 payload = dict(work_id="work-N01-4", as_of=k.CLOCKS["after"])
                 result = dict(payload, state="comparable", comparable=True, metric=k.METRIC, unit="ratio",
                               baseline_value="0", followup_value="0", delta="0", reasons=[])
-                row["comparison"] = row["text"] = "可比較 · 基期 0 → 觀察期 0 留存 客訴 退款 貢獻"
+                row["comparison"] = row["text"] = "可比較 · 基期 0% → 觀察期 0% · 差額 0% 留存 客訴 退款 貢獻"
             if name in ("dispatch","N01-4","unknown"):
                 row["after"]["outbox"].append(key)
             if name == "conflict":
@@ -386,6 +396,7 @@ class CompleteReceipt(unittest.TestCase):
         return k.verify(self.root, self.binding, k.digest(path))[1]
 
     def test_published(self):
+        self.build("v4_published")
         self.assertIs(self.verify(), False)
         for row in self.traces["after"]["rows"][:2]:
             self.reject(row, result="passed")
@@ -429,6 +440,25 @@ class CompleteReceipt(unittest.TestCase):
             self.reject(post, body=json.dumps(dict(body, selection=dict(body["selection"], **{key:value}))))
         for key in ("module","observe_from","observe_until"):
             self.reject(post, body=json.dumps(dict(body, **{key:"M13" if key=="module" else "2026-12-26"})))
+
+    def test_visible_values(self):
+        _, finance, compare = self.traces["after"]["rows"]
+        for label in ("基期", "觀察期", "差額"):
+            bad = compare["comparison"].replace(label+" 0%", label+" 99%")
+            self.reject(compare, text=bad, comparison=bad)
+        self.reject(finance, text=" ".join(k.PLAN["N01-2"]), finance_table="")
+        for value in ("104,000", "900.01", "103,099.99"):
+            self.reject(finance, text=finance["text"].replace(value, "1"),
+                        finance_table=finance["finance_table"].replace(value, "1"))
+
+    def test_entry_periods(self):
+        baseline = self.world["after"]["economics"]
+        follow = self.world["after"]["observation"]["economics"]
+        self.reject(follow, entries=baseline["entries"], allocations=baseline["allocations"])
+        ref = follow["entries"][0]["source"]
+        self.reject(ref, id=baseline["entries"][0]["source"]["id"])
+        self.reject(ref, at="2026-12-19T16:00:00Z")
+        self.reject(ref, at="2026-12-18T15:59:59Z")
 
     def test_comparison(self):
         post = self.posts["N01-5"]
