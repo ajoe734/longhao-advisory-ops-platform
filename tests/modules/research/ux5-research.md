@@ -1031,3 +1031,16 @@ run_research_tests qa/test_ux_v5_research.py -k 'retry_evidence or retry_assignm
 
 - `run_research_tests tests/modules/research qa/test_ux_v{4_recovery,5_foundation,4_research,4_member_research}.py -p tests.modules.research.lock_trace` 114 過，119 組鎖序零循環，541.66 秒，exit 0。
 - `run_research_tests qa/test_ux_v5_research.py -p tests.modules.research.lock_trace` 90 過、2 敗，105 組鎖序零循環，458.60 秒，exit 1。僅 test_retry_readability[1] 與 [2] 失敗，實際皆為 suppressed，預期 accepted。第 1 項仍待 M09 範圍協調，未交審。
+
+#### 第 1 項補驗，UC-07-C 逾時與拒絕的分界
+
+共同基底沿用 640649903569935fa3451967f363dddb0c3f2010。根目錄沿用上節 run_research_tests。僅修改 qa/test_ux_v5_research.py 與本文件，產品、契約、資料庫與畫面未變。
+
+| 版本與命令 | 結果與限制 |
+|---|---|
+| 3438b4047eac699ce24ee60562ada4d1917f6796 `run_research_tests qa/test_ux_v5_research.py -k retry_readability` | 2 敗、90 未選，exit 1。兩次皆見 suppressed，預期 accepted。 |
+| 1704235d75aa3e0f3e5da5955d64eb43f5c184ef `run_research_tests qa/test_ux_v5_research.py -k 'retry_readability or digest_mismatch_stays_suppressed'` | 2 過、2 敗、90 未選，exit 1。兩個摘要不符案例均維持 report_not_readable、零次送出。兩個逾時案例在 _check_receipts 仍為 suppressed，未能驗到恢復後單次送出與回執。兩輪各有一則 Starlette TestClient 棄用警告。 |
+
+`_check_readability_fault` 在合成報告存取端第一次（建單前無 job）或第二次（送前已有 job）讀取注入單次錯誤，記錄合成通道實際呼叫，送前案例比對 job 與 message ID。推進 M09 測試時鐘 3 秒跨過 _fail_job 首次 2 秒退避，再跑 6 次 tick，未改佇列或強制到期。S07.2 仍須分辨交付等待與已送達。
+
+待 Supervisor 核對並加入 `apps/api/src/modules/legendflow_delivery/plugin.py` 與 `apps/api/src/modules/legendflow_delivery/service.py`。guard_delivery.readable 的 OSError 分支會吞掉 TimeoutError。建單須讓 prepare_dispatch 的暫時失敗進入 M09EventConsumer.consume 的 retry 分支，送前須經 mark_sending 重驗租約後保留同一工作重試，不能將摘要不符的終態重新排程。另需回歸 report_readable 在重新傳送及授權檢查的呼叫端。未交審，operational_acceptance_sha 與 ux_v5_acceptance_report 仍待同版驗收，未執行瀏覽器或外部整合。
