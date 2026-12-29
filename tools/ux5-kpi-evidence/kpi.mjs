@@ -20,14 +20,55 @@ export function checkGroup(row, early) {
   else assert.deepEqual([row.numerator, row.denominator], ["0", "6"]);
 }
 
+export function checkHeaders(request) {
+  const body = JSON.parse(request.body);
+  assert.ok(request.match, "缺少 If-Match");
+  assert.ok(Number.isSafeInteger(body.expected_version) && body.expected_version >= 0);
+  assert.equal(request.match, '"'+body.expected_version+'"', "If-Match 與 expected_version 不符");
+  assert.ok(request.key, "缺少 Idempotency-Key");
+  assert.equal(request.key, body.idempotency_key, "Idempotency-Key 不符");
+}
+
 export function checkReplay(first, next) {
+  checkHeaders(first);
+  checkHeaders(next);
   for (const field of ["method", "path", "key", "match", "body"]) {
     assert.ok(first[field]);
     assert.equal(first[field], next[field]);
   }
   assert.equal(first.method, "POST");
   assert.equal(first.path, api+"improvements/submit");
-  assert.equal(first.match, '"'+JSON.parse(first.body).expected_version+'"');
+}
+
+export async function dispatchGap(ui, owner) {
+  await ui.click("查資料缺口");
+  await ui.show('section[aria-label="資料缺口"] li', "服務成本與貢獻");
+  await ui.requireButton("派補資料來源");
+  await ui.select("gap_target","economics");
+  await ui.fill({gap_owner_id:owner,gap_summary:"補同期成本清冊"});
+  await ui.click("派補資料來源");
+  await ui.show(".analytics-gap-dispatch [role=status]", "已建立補件工作");
+}
+
+export async function propose(ui, owner, step) {
+  if (step !== "N01-4") await ui.click("關閉提案");
+  // Keep the original target for the stale write. Reload the authorized
+  // snapshot and reselect the same cohort only for the next independent write.
+  if (step === "unknown") await ui.refresh();
+  await ui.click("提出改善");
+  await ui.fill({owner_id:owner, problem:"未聯絡案件", measure:"檢查指派流程",
+    target:"0.5", observe_from:"2026-12-19",observe_until:"2026-12-26"});
+  await ui.show('form[aria-label="改善提案"]', "改善措施");
+  await ui.requireButton("核對改善來源");
+  await ui.click("核對改善來源");
+  await ui.click("送出改善提案");
+  await ui.show('form[aria-label="改善提案"] [role=status]',
+    step==="conflict" ? "版本或來源不一致" : step==="unknown" ? "結果未知" : "已確認改善工作");
+}
+
+export async function recover(ui) {
+  await ui.click("以原提案查回並續辦");
+  await ui.show('form[aria-label="改善提案"] [role=status]', "已確認改善工作");
 }
 
 async function main() {
@@ -55,13 +96,13 @@ async function main() {
       pending:world.pending_retries.length, outbox:outbox.items.map(item => item.event_id)};
   }
   const browser = await load("playwright").chromium.launch({channel:binding.channel,headless:!edge,
-    args:["--no-proxy-server"]});
+    args:["--no-proxy-server","--lang=zh-TW"]});
   const trace = {binding,phase,clock,platform:process.platform,headed:edge,rows:[],http:[],errors:[]};
   const save = () => writeFileSync(join(folder,phase+".json"), JSON.stringify(trace,null,2));
   try {
     const context = await browser.newContext({locale:"zh-TW",timezoneId:"Asia/Taipei",
       viewport:{width:1440,height:900},serviceWorkers:"block",acceptDownloads:false});
-    let current, drop = false;
+    let current;
     await context.routeWebSocket("**/*", ws => {trace.errors.push("websocket"); ws.close();});
     await context.route("**/*", async route => {
       const req = route.request(), url = new URL(req.url()), method = req.method();
@@ -75,15 +116,15 @@ async function main() {
       const headers = await req.allHeaders();
       const entry = {step:current.id,method,path,query:Object.fromEntries(url.searchParams),
         actor:items.find(a=>a.authorization===headers.authorization)?.key,
-        match:headers["if-match"],key:headers["idempotency-key"],body:req.postData()};
+        match:headers["if-match"] ?? null,key:headers["idempotency-key"] ?? null,body:req.postData()};
       trace.http.push(entry);
       try {
         const response = await route.fetch({maxRedirects:0,timeout:30000});
         entry.status = response.status();
         entry.response = await response.json();
         entry.correlation = response.headers()["x-correlation-id"];
-        if (drop && path === api+"improvements/submit") {
-          drop = false;
+        if (entry.step==="unknown" && path === api+"improvements/submit" && entry.status===200
+            && entry.response.state==="confirmed" && !trace.http.some(r=>r.lost)) {
           entry.lost = true;
           return await route.abort("failed");
         }
@@ -106,7 +147,8 @@ async function main() {
     const focus = async loc => loc.evaluate(el=>el.scrollIntoView({block:"center"}));
     async function open(role, mock=false) {
       const entry = origin+"/admin/?as="+role+"#/crm/funnel";
-      await page.goto(entry);
+      if (page.url()===entry) await page.reload();
+      else await page.goto(entry);
       await panel.waitFor();
       assert.equal(page.url(),entry);
       assert.equal(await page.locator(".identity select").inputValue(),role);
@@ -144,17 +186,23 @@ async function main() {
       try {
         current.before = await effects();
         await action();
+        const write = trace.http.find(r=>r.step===id && /\/(submit|dispatch)$/.test(r.path));
+        if (write) checkHeaders(write);
         current.result = "passed";
         delete current.reason;
       } catch (error) {
         current.result = "failed";
         current.reason = error.message.slice(0,400);
+        const write = trace.http.find(r=>r.step===id && /\/(submit|dispatch)$/.test(r.path));
+        if (write && (!write.match || !write.key))
+          current.reason = (!write.match ? "缺少 If-Match " : "") + (!write.key ? "缺少 Idempotency-Key " : "") + current.reason;
       } finally {
         current.after = await effects();
         current.text = await panel.innerText({timeout:3000}).catch(()=>"");
         current.controls = await panel.locator("button,select,input").evaluateAll(nodes =>
           nodes.map(n=>[n.name,n.innerText,n.value,n.disabled]));
-        current.missing = plan[id].filter(s=>!current.text.includes(s));
+        if (id==="N01-5") current.comparison = (await summary.allInnerTexts()).join("\n");
+        current.missing = plan[id].filter(s=>!(current.comparison ?? current.text).includes(s));
         if (current.missing.length && current.result==="passed") {
           current.result="failed";
           current.reason="缺少畫面文字 "+current.missing.join("、");
@@ -167,6 +215,23 @@ async function main() {
     const fill = async fields => {
       for (const [key,value] of Object.entries(fields)) await panel.locator('input[name="'+key+'"]').fill(value);
     };
+    const summary = panel.locator('section[aria-label="既有改善觀察期比較"] > p').filter({hasText:/^可比較 · 基期/});
+    const drillGroup = async ()=>{
+      await rule.getByRole("button",{name:"查看分層來源"}).click();
+      await drill.locator("tbody tr").nth(5).waitFor();
+    };
+    const ui = {
+      click:name=>button(name).click(), fill,
+      requireButton:async name=>assert.equal(await button(name).count(),1,"缺正式入口 "+name),
+      select:(name,value)=>panel.locator('[name="'+name+'"]').selectOption(value),
+      show:async (selector,text)=>{
+        const target = panel.locator(selector).filter({hasText:text}).first();
+        await target.waitFor();
+        await focus(target);
+      },
+      refresh:async ()=>{ await open(supervisor); await drillGroup(); }
+    };
+    const snapshot = ()=>ui.show("p","快照 2026/12/28");
     if (phase==="early") {
       await step("E01", async ()=>{
         await open(supervisor);
@@ -184,45 +249,25 @@ async function main() {
       });
       await step("N01-3",async ()=>{
         await open(supervisor);
-        await rule.getByRole("button",{name:"查看分層來源"}).click();
-        await drill.locator("tbody tr").nth(5).waitFor();
-        await focus(drill);
+        await drillGroup();
+        await drill.locator("table").evaluate(table=>{
+          const top = table.closest(".analytics-drill").getBoundingClientRect().top;
+          window.scrollBy(0, top - 50);
+        });
         const data = find("metrics/"+metric+"/records",supervisor).response;
         assert.equal(data.total,6);
         const text = await drill.innerText();
         for (const row of data.records) for (const ref of row.sources)
           assert.ok(text.includes(ref.id) && text.includes(ref.version));
       });
-      const preview = async ()=>{
-        assert.equal(await button("核對改善來源").count(),1,"缺正式改善承接入口");
-        await button("核對改善來源").click();
-        await button("送出改善提案").waitFor();
-      };
-      await step("N01-4",async ()=>{
-        await button("提出改善").click();
-        await fill({owner_id:actor(supervisor).actor_id, problem:"未聯絡案件", measure:"檢查指派流程",
-          target:"0.5", observe_from:"2026-12-19",observe_until:"2026-12-26"});
-        await focus(panel.getByRole("form",{name:"改善提案"}));
-        await preview();
-        await button("送出改善提案").click();
-        await panel.getByText(/已確認改善工作/).waitFor();
-      });
-      const unavailable = !find("improvements/submit",supervisor) && "無已建立工作或可競爭版本";
-      await step("conflict",async ()=>{
-        await button("返回編輯").click();
-        await preview();
-        await button("送出改善提案").click();
-        await panel.getByText(/版本或來源不一致/).waitFor();
-      },unavailable);
-      await step("unknown",async ()=>{
-        await preview();
-        drop=true;
-        await button("送出改善提案").click();
-        await button("以原提案查回並續辦").waitFor();
-      },unavailable);
+      const submit = id=>propose(ui,actor(supervisor).actor_id,id);
+      await step("N01-4",()=>submit("N01-4"));
+      const created = find("improvements/submit",supervisor);
+      const unavailable = created?.response?.state!=="confirmed" && "無已建立工作或可競爭版本";
+      await step("conflict",()=>submit("conflict"),unavailable);
+      await step("unknown",()=>submit("unknown"),unavailable);
       await step("recover",async ()=>{
-        await button("以原提案查回並續辦").click();
-        await panel.getByText(/已確認改善工作/).waitFor();
+        await recover(ui);
         checkReplay(trace.http.find(r=>r.lost),find("improvements/submit",supervisor));
       },!trace.http.some(r=>r.lost) && "沒有合法原請求");
       await step("E02",async ()=>{
@@ -230,13 +275,7 @@ async function main() {
         await focus(cost);
         assert.equal(find("service-economics",finance).response.contribution,null);
       });
-      await step("dispatch",async ()=>{
-        assert.equal(await button("派補資料來源").count(),1,"缺正式派補入口");
-        await panel.locator('[name=gap_target]').selectOption("economics");
-        await fill({gap_owner_id:actor(finance).actor_id,gap_summary:"補同期成本清冊"});
-        await button("派補資料來源").click();
-        await panel.locator(".analytics-gap-dispatch [role=status]").waitFor();
-      });
+      await step("dispatch",()=>dispatchGap(ui,actor(finance).actor_id));
       await step("control",async ()=>{
         await open(finance,true);
         await cost.getByText("124.175 元",{exact:true}).waitFor();
@@ -266,14 +305,16 @@ async function main() {
     } else {
       await step("replenished",async ()=>{
         await open(finance);
-        await focus(panel.locator(".analytics-economics"));
+        await snapshot();
         assert.equal(find("service-economics",finance).response.state,"complete","缺補件後正式來源");
       });
       await step("N01-5",async ()=>{
         await open(supervisor);
+        await snapshot();
         assert.equal(await button("比較觀察期結果").count(),1,"缺正式改善工作回讀入口");
         await button("比較觀察期結果").click();
-        await panel.getByText(/留存/).first().waitFor();
+        await summary.waitFor();
+        await focus(summary);
       });
     }
   } finally { await browser.close(); save(); }
