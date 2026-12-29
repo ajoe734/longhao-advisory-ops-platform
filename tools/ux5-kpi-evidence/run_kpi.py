@@ -25,13 +25,13 @@ PLAN = {
     "unknown": ["結果未知", "以原提案查回並續辦"],
     "recover": ["已確認改善工作"],
     "E02": ["每戶服務成本", "不可計算", "尚缺完整成本清冊及可核對的同期有效服務戶。"],
-    "dispatch": ["派補資料來源", "資料責任人 UUID", "已建立補件工作"],
+    "dispatch": ["關閉資料缺口", "服務成本與貢獻", "派補資料來源", "資料責任人 UUID", "已建立補件工作"],
     "control": ["合成對帳情境 · 固定測試資料 · 公司制度待核定", "124.175 元", "已認列收入", "已退款"],
     "cost-drill": ["共 1 筆授權紀錄", "248.35 / 2", "MOCK"],
     "restricted": ["每戶服務成本", "124.175 元"],
     "denied": ["目前身分無權查看此資料。", "重試"],
     "replenished": ["客戶授權實績", "獨立預測", "服務貢獻"],
-    "N01-5": ["比較觀察期結果", "留存", "客訴", "退款", "貢獻"],
+    "N01-5": ["基期", "觀察期", "留存", "客訴", "退款", "貢獻"],
 }
 
 
@@ -163,21 +163,35 @@ def write_evidence(name, row, exchanges, trace):
     endpoint = "/api/v1/analytics/" + ("data-gaps/dispatch" if dispatch else "improvements/submit")
     request, = [r for r in exchanges if r["path"] == endpoint and r["method"] == "POST"]
     payload = json.loads(request["body"])
-    require(request["key"] and request["key"] == payload["idempotency_key"]
-            and request["match"] == f'"{payload["expected_version"]}"'
-            and request["actor"] == ("finance-operator" if dispatch else "sales-supervisor"), name)
-    if name == "conflict":
-        require(request["status"] in (409, 412) and row["before"] == row["after"], "stale write")
-        return
+    version = payload.get("expected_version")
+    require(type(version) is int and version >= 0, "invalid expected_version")
+    require(request.get("match") == f'"{version}"', "missing or wrong If-Match")
+    require(request.get("key") and request["key"] == payload.get("idempotency_key"), "missing or wrong Idempotency-Key")
+    require(request["actor"] == ("finance-operator" if dispatch else "sales-supervisor"), name)
+    require(request.get("lost", False) == (name == "unknown"), "unexpected response loss")
+    if dispatch:
+        require(payload.get("scope") == "economics" and payload.get("module") == "M14"
+                and payload.get("owner_id") and payload.get("gap_summary") == "補同期成本清冊", "wrong gap")
+    if name in ("conflict", "unknown"):
+        created, = [r for r in trace["http"] if r["step"] == "N01-4" and r["path"] == endpoint]
+        original = json.loads(created["body"])
+        require(created["status"] == 200 and created["response"]["state"] == "confirmed"
+                and created["actor"] == request["actor"] and created["key"] != request["key"]
+                and original["selection"] == payload["selection"], "wrong predecessor")
+        if name == "conflict":
+            require(version == original["expected_version"] and request["status"] in (409, 412)
+                    and row["before"] == row["after"], "stale write")
+            return
+        require(version > original["expected_version"] and
+                request["response"]["work_id"] != created["response"]["work_id"], "target not refreshed")
     result = request["response"]
     require(request["status"] == 200 and result["state"] == "confirmed" and result["work_id"], name)
     if name == "recover":
         first, = [r for r in trace["http"] if r.get("lost")]
-        require(all(first[k] == request[k] for k in ("path", "actor", "body", "key", "match", "response"))
+        require(all(first.get(k) == request[k] for k in ("path", "actor", "body", "key", "match", "response"))
                 and row["before"] == row["after"], "replay differs")
     else:
         require(set(row["after"]["outbox"]) > set(row["before"]["outbox"]), "no observed side effect")
-    require(request.get("lost", False) == (name == "unknown"), "unexpected response loss")
     if name != "unknown":
         require(result["work_id"] in row["text"], "missing work receipt")
 
@@ -192,6 +206,14 @@ def denial(exchanges):
             and requests[0]["correlation"] != requests[1]["correlation"], "wrong retry")
 
 
+def missing(row):
+    text = row["text"]
+    if row["id"] == "N01-5":
+        text = row["comparison"]
+        require(text in row["text"] and (not text or text.startswith("可比較 · 基期")), "wrong comparison scope")
+    return [s for s in PLAN[row["id"]] if s not in text]
+
+
 def validate_row(root, row, trace, world):
     name = row["id"]
     if row["result"] == "not_run":
@@ -199,7 +221,7 @@ def validate_row(root, row, trace, world):
     png = root / (name + ".png")
     require(row["png"] == digest(png) and png.read_bytes()[:24] ==
             bytes.fromhex("89504e470d0a1a0a0000000d49484452000005a000000384"), "wrong screenshot " + name)
-    require(row["missing"] == [s for s in PLAN[name] if s not in row["text"]], "missing assertions")
+    require(row["missing"] == missing(row), "missing assertions")
     if row["result"] != "passed":
         return
     require(not row["missing"] and row["controls"], name)
@@ -335,7 +357,16 @@ def collect(root, expected, offline):
                 print(phase, "browser exit", result.returncode, flush=True)
                 require(result.returncode == 0, "browser failure")
             validate_sources(world)
-            print("S01 synthetic source controls passed")
+            print("S01 synthetic source controls passed", flush=True)
+            if offline and sys.argv[2:] == ["--component"]:
+                from qa.test_ux_v4_analytics import auth
+                tm.move_to(CLOCKS["mature"], tick=False)
+                finance = ctx["client"].get("/api/v1/analytics/metrics", headers=auth("finance-operator"),
+                                            params=ctx["period"])
+                finance.raise_for_status()
+                fixture = dict(world["mature"], finance=finance.json())
+                subprocess.run(["node", HERE / "test_kpi.mjs", "--component"],
+                               input=json.dumps(fixture).encode(), check=True, timeout=90)
         finally:
             if server:
                 server.should_exit = True
@@ -441,6 +472,8 @@ def decide(head):
         for entry in entries:
             for status in ("passed", "failed", "not_run"):
                 names = [name for name, result in entry["rows"] if result == status]
+                if status != "passed" and names:
+                    print(f"::warning::{entry['channel']} {status} ({len(names)}) {', '.join(names)}")
                 print(f"- {entry['channel']} {status} ({len(names)}): {', '.join(names)}", file=summary)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as output:
         print("record_only=true", file=output)
