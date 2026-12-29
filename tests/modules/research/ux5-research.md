@@ -987,3 +987,16 @@ git diff --check 6041d2cb
 - dd20d73d 分跑 M07 73 過、M06 53 過、People 12 過、M09 69 過、Node 389 過，均 exit 0。TypeScript、契約（372 操作、723 schemas、82 事件）與 SQL 語法（14 檔、2819 敘述）均 exit 0。無 API、事件、DB 欄位與 migration 變更，重驗沿用 core.idempotency_record 及 report.command_response，未驗 PG/RLS 或跨程序故障。
 - `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 待同版流程。未啟動 VM 瀏覽器服務，1440×900 四屏、真實供應商及外部交付待驗。回復僅涵蓋本機合成事件、記憶體儲存及同一程序。正式簽署方法、覆核政策仍待核定。完整 CI、獨審與合併由候選流程登錄。
 - 第 7 組完整回歸在 dd20d73d 為 193 過，在 1f21019d 含取代與損毀為 195 過。兩次都記錄 120 組鎖序、零循環，exit 0。各有一則 Starlette TestClient 的 httpx 棄用警告，未略過案例。文件與 diff --check 通過。PR #681 的交審頭只再補本節驗證紀錄。
+
+### PR #681 Codex 獨審退修 e78edf5db84789285b70775c9b23d8252ee0fe82
+
+共同基底 640649903569935fa3451967f363dddb0c3f2010。沿用上節 run_research_tests，測試檔 qa/test_ux_v5_research.py。以下是新的觸發點，保留前輪證據。
+
+| 觸發與設計 | 舊版定位與測試 | 修正邊界 |
+|---|---|---|
+| 1 UC07-C 建單或送前 content_sha256 逾時 | test_retry_readability[1,2] 皆 suppressed，M09 plugin.guard_delivery 將 OSError 當成禁止 | 保留原受眾、原包、送前重驗，暫時失敗可恢復。M09 寫入需 Supervisor 協調 |
+| 2 S07.2 尚無送達回執 | revision_restore_reading[None] 的 accepted 被 research/signing._delivery 計為 delivered | 依 M09 訊息及簽章回執區分進行中和送達 |
+| 3 UC06-D 改派往返 | retry_assignment[roundtrip,pending]，_takeover 只認人和版本 | M06 本輪改派與接手證據綁定，沿用 signing_stop |
+| 4 UC06-D 接手存證中斷 | retry_assignment[takeover]，_step 在 M06 提交後才寫入 | hold_research 下同成敗 |
+| 5 UC06-A/B/C 建版中斷 | retry_evidence[provenance,adopt,revise]，upload 在 M07 提交後補問題 | 原稿及回覆與建版一致 |
+| 6 UC06-C 回應讀取中斷 | retry_evidence[return,close]，_review、_step 於 _view 後才留下收據 | 原鍵續取，保留授權與版本檢查 |

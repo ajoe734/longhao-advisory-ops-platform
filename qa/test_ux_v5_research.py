@@ -1255,7 +1255,7 @@ def test_repair_rechecks_decision(desk, action, block):
         for _ in range(3):
             world.tick()
     assert desk.count() == (1, 1, 1)
-    assert desk.outcome(version)["delivery"]["items"][0]["delivered"] == 1
+    _check_receipts(desk, version)
     assert desk.get(f"/member/reports/{version['id']}/access", "member-a")
 
 
@@ -1629,8 +1629,24 @@ def test_revision_reverify_after_takeover(desk, monkeypatch, lost):
     assert sum(row["result"] == "accepted" for row in signature["attempts"][0]["receipts"]) == 1
 
 
-@pytest.mark.parametrize("stop", [None, "revoked", "replaced", "damaged"])
-def test_revision_restore_reading(desk, monkeypatch, stop):
+def _check_receipts(desk, version):
+    from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _send_signed_receipt
+
+    repository = desk.world.modules["M09"].repository
+    row, = repository.snapshot().deliveries.values()
+    for status in ("accepted", "sent", "delivered"):
+        if status != "accepted":
+            _send_signed_receipt(desk.seed, row.to_api([]), provider_status=status)
+        row, = repository.snapshot().deliveries.values()
+        delivered = status == "delivered"
+        assert row.status == status and bool(row.delivered_at) == delivered
+        item, = desk.outcome(version)["delivery"]["items"]
+        assert item["publication_id"] == row.publication_id
+        assert item["state"] == ("delivered" if delivered else "in_progress")
+        assert item["delivered"] == int(delivered)
+
+
+def _subscribed_request(desk):
     from qa.test_ux_v4_decision import event_from
     from qa.test_ux_v5_decision import SERVICE_CODE, handed_off, onboard_customer, seed_configuration, subscribe
 
@@ -1644,6 +1660,38 @@ def test_revision_restore_reading(desk, monkeypatch, stop):
         "restriction_policy_version": "v5-restriction-1"})
     access = world.service("M09", "report_access")
     request = desk.sign(version).json()
+
+    return path, version, access, request
+
+
+@pytest.mark.parametrize("failure", [1, 2])
+def test_retry_readability(desk, monkeypatch, failure):
+    _, version, access, request = _subscribed_request(desk)
+    read = access.content_sha256
+    calls = 0
+
+    def intermittent(*args):
+        nonlocal calls
+        calls += 1
+        if calls == failure:
+            raise TimeoutError()
+        return read(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(access, "content_sha256", intermittent)
+        assert desk.answer(version, request) == "accepted"
+    assert calls >= failure
+    for _ in range(6):
+        desk.world.tick()
+    assert desk.count() == (1, 1, 1)
+    desk.get(f"/member/reports/{version['id']}/access", "member-a")
+    _check_receipts(desk, version)
+
+
+@pytest.mark.parametrize("stop", [None, "revoked", "replaced", "damaged"])
+def test_revision_restore_reading(desk, monkeypatch, stop):
+    client, world = desk.client, desk.world
+    path, version, access, request = _subscribed_request(desk)
 
     def unavailable(*args):
         raise TimeoutError()
@@ -1674,5 +1722,139 @@ def test_revision_restore_reading(desk, monkeypatch, stop):
         world.tick()
     assert desk.count() == (1, 1, 1)
     desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403 if stop else 200)
-    assert desk.outcome(version)["delivery"]["items"][0]["delivered"] == (0 if stop else 1)
+    if stop:
+        assert not world.modules["M09"].repository.snapshot().deliveries
+    else:
+        _check_receipts(desk, version)
     assert access.content_sha256(world.tenant_id, version["id"]) == (None if stop else version["report_content_sha256"])
+
+
+@pytest.mark.parametrize("mode", ["takeover", "roundtrip", "pending"])
+def test_retry_assignment(desk, monkeypatch, mode):
+    from tests.modules.research.test_ux5_review_subflow_behavior import _reassign_review_case, step
+
+    client = TestClient(desk.client.app, raise_server_exceptions=False)
+    path, version = desk.ready(decision_handoff(client))
+    _reassign_review_case(client, path, "analyst-2", key="first-assignment")
+    before = workspace(client, path, actor="analyst-2")
+
+    def confirm():
+        return step(client, path, "takeover-confirmation", {
+            "report_version_id": version["id"], "note": "已檢視本次改派的報告"},
+            actor="analyst-2", snapshot=before, key="one-confirmation")
+
+    if mode == "takeover":
+        with monkeypatch.context() as patch:
+            _interrupt_asset(patch, desk.world, "ux5-research-takeover")
+            failed = confirm()
+        assert workspace(client, path, actor="analyst-2").json()["case_version"] == before.json()["case_version"]
+        assert failed.status_code == 503
+    assert confirm().status_code == 201
+    assert confirm().headers["Idempotency-Replayed"] == "true"
+    assert sum(a.label == "ux5-research-takeover" for a in desk.world.assets.values()) == 1
+    if mode == "takeover":
+        return
+    pending = mode == "pending"
+    if pending:
+        request = desk.sign(version).json()
+    _reassign_review_case(client, path, "analyst", key="back-to-author")
+    if not pending:
+        answered, issue_id = _answer_source(client, path, step)
+        resolved = step(client, path, "issue-resolutions", {"issue_ids": [issue_id], "note": "已核對新來源"})
+        assert resolved.status_code == 201, resolved.text
+    _reassign_review_case(client, path, "analyst-2", key="second-assignment")
+    again = workspace(client, path, actor="analyst-2").json()
+    if pending:
+        assert desk.answer(version, request) == "quarantined"
+        assert desk.count() == (1, 0, 0)
+    else:
+        assert desk.sign(version).status_code == 409
+        assert desk.post("/signing-batches", {
+            "items": [item(version)], "exclusions": [], "credential_id": desk.credential,
+            "signing_intent_confirmed": True}).status_code == 409
+    assert again["takeover"]["required"] and not again["takeover"]["confirmed_at"]
+    assert "confirm_takeover" in again["allowed_actions"]
+
+
+def _answer_source(client, path, step):
+    returned = step(client, path, "return-to-source", {"issues": [
+        {"category": "source", "description": "請補足現金流依據", "responsible_role": "research_ops"}]})
+    issue_id = returned.json()["open_issues"][0]["id"]
+    answered = step(client, path, "issue-responses", {"responses": [{"issue_id": issue_id, "response": "已補現金流公告"}]})
+    return answered, issue_id
+
+
+def _interrupt_asset(patch, world, label):
+    register = world.register_asset
+
+    def interrupt(name, **kwargs):
+        if name == label:
+            raise TimeoutError()
+        return register(name, **kwargs)
+
+    patch.setattr(world, "register_asset", interrupt)
+
+
+@pytest.mark.parametrize("mode", ["provenance", "adopt", "revise", "return", "close"])
+def test_retry_evidence(desk, monkeypatch, mode):
+    from tests.modules.research.test_ux5_review_subflow_behavior import judge, revise, step
+
+    client = TestClient(desk.client.app, raise_server_exceptions=False)
+    world = desk.world
+    path, *_ = make_case(client, world)
+    if mode in {"adopt", "provenance"}:
+        before, issue_id = _answer_source(client, path, step)
+        body = {**adoption(before), "resolved_issue_ids": [issue_id]}
+        def send():
+            return client.post(f"{path}/research-versions/adopt-source",
+                               headers={**adopt_headers(before), "Idempotency-Key": "retry-adopt"}, json=body)
+    else:
+        before = upload(client, path, workspace(client, path), "合成現金流分析正文")
+        version = before.json()["versions"][0]
+        def review_once():
+            return judge(client, path, version, "return", key="retry-review")
+        if mode == "revise":
+            returned = review_once()
+        def send():
+            if mode == "return":
+                return review_once()
+            if mode == "close":
+                return step(client, path, "not-adopt", {"reason": "無法確認來源"}, key="retry-close", snapshot=before)
+            return revise(client, path, returned, "補入合成公告證據", base=version["id"], key="retry-revise")
+
+    with monkeypatch.context() as patch:
+        if mode in {"return", "close"}:
+            module, method = ("M07", "record_report_review") if mode == "return" else ("M06", "record_research_step")
+            service = world.service(module, "service")
+            record = getattr(service, method)
+            repo = world.modules["M07"].repository
+            read = repo.read
+
+            def fail_once(*args, **kwargs):
+                patch.setattr(repo, "read", read)
+                raise TimeoutError()
+
+            def commit(*args, **kwargs):
+                result = record(*args, **kwargs)
+                patch.setattr(repo, "read", fail_once)
+                return result
+
+            patch.setattr(service, method, commit)
+        else:
+            _interrupt_asset(patch, world, "ux4-research-draft-provenance" if mode == "provenance" else "ux5-research-issues")
+        first = send()
+    retry = send()
+    assert retry.status_code == 201, (first.status_code, retry.text)
+    assert first.status_code in (201, 503)
+    assert send().headers["Idempotency-Replayed"] == "true"
+    result = retry.json()
+    assert len(result["versions"]) == (2 if mode == "revise" else 1)
+    if mode == "close":
+        assert result["closure"]["reason"] == "無法確認來源"
+    elif mode == "return":
+        assert len(result["open_issues"]) == 1
+    elif mode == "revise":
+        assert result["open_issues"][0]["state"] == "answered"
+    else:
+        assert result["resolved_issues"][0]["id"] == issue_id
+        assert result["preview"] == before.json()["preview"]
