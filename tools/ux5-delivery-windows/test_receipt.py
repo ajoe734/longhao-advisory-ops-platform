@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import textwrap
 import unittest
 from unittest.mock import Mock, patch
 from concurrent.futures import ThreadPoolExecutor
@@ -46,9 +47,7 @@ def uid(n):
 
 
 REQUEST = re.compile(r"(\S+) (\S+) (\S+)(?: key=(\S+))?(?: if=(\d+))? (\d{3})(?: replayed=(\w+))?"
-                     r"(?: ([A-Za-z][\w-]*))?(?: (\S+)@(\d+))?(?: \[(.*)\])?")
-FACTS = {"B-N01": dict(delivered=[":1::2:legendflow", ":3"], unknown=[":1::4:legendflow", ":5"],
-                       failed=[":1::6:legendflow", ":7"], job=[":8"]), "g18": dict(original=[":1::2:legendflow", ":3"])}
+                     r"(?: ([A-Za-z][\w-]*))?(?: ([^\s[]+)@(\d+)(?:/([^/\s]+)/([^/\s]+))?)?(?: \[(.*)\])?")
 
 
 def full(text):
@@ -60,7 +59,7 @@ def exchanges(case):
     """The requests, effects and facts that STEPS describes, as the observer records them."""
     kind = case.partition("[")[0]
     text = re.sub(r"\n +(?=:)", " ", d.STEPS.get(case) or d.STEPS[kind])
-    requests, effects = [], []
+    requests, effects, facts = [], [], {}
 
     def add(target, **entry):
         target.append(dict(entry, seq=len(requests + effects)))
@@ -73,15 +72,19 @@ def exchanges(case):
             key=None, version=None, replay=None, response={}, line=1)
     for line in text.strip().splitlines():
         at, rest = line.split(None, 1)
+        if at in d.FACTS.get(kind, []):
+            facts[at] = list(map(full, rest.split()))
+            continue
         if re.match(r"(send|lookup)", rest):
             ops, key = rest.split()
             for op, other, count in re.findall(r"(\w+)(~?)(?:\*(\d+))?(?:,|$)", ops):
                 for _ in range(int(count or 1)):
                     add(effects, op=op, key=full(key), line=int(at), thread="other" if other else "test")
             continue
-        actor, method, target, key, match, status, replay, result, record, version, items = REQUEST.fullmatch(rest).groups()
+        actor, method, target, key, match, status, replay, result, record, version, customer, publication, items = REQUEST.fullmatch(rest).groups()
         path, _, query = full(target).partition("?")
-        response = fields(**{"code" if int(status) >= 400 else "state": result}, id=record, version=version)
+        response = fields(**{"code" if int(status) >= 400 else "state": result}, id=record, version=version,
+                             customer_id=customer, publication_id=publication)
         if items is not None:
             response["items"] = [fields(**re.fullmatch(
                 r"(?P<id>\S+)=(?P<state>\S+)@(?P<version>\S+)/(?P<customer_id>\S+)/(?P<publication_id>\S+)", i).groupdict())
@@ -89,8 +92,45 @@ def exchanges(case):
         add(requests, actor=None if actor == "-" else actor, method=method, path="/api/v1" + path,
             query=dict(q.split("=") for q in query.split("&")) if query else {}, status=int(status), key=key and full(key),
             version=match and f'"{match}"', replay=replay, response=response, line=int(at))
-    facts = {role: list(map(full, found)) for role, found in FACTS.get(kind, {}).items()}
     return dict(requests=requests, effects=effects, **({"facts": facts} if facts else {}))
+
+
+STAGE = re.compile(r"(?:(setup|teardown) )?(\S+) (\w+)(~?)(?:#(\d+))?=(.*?)(?: \*(\d+))?")
+
+
+def follow(row):
+    """The traffic that TRAFFIC describes for this test, as the observer records it. For a watched case, that of its effects."""
+    known, calls = d.expected_traffic().get(row["node"]), []
+    test = row["node"].partition("::")[2].partition("[")[0]
+    for line in known.either[0] if known else []:
+        port, key, steps = line.split(" ", 2)
+        for step in steps.split(", "):
+            phase, at, op, other, process, answer, times = STAGE.fullmatch(step).groups()
+            calls += [dict(port=port, op=op, key=full(key), answer=None if answer == "-" else answer, phase=phase or "call",
+                           at=at if ":" in at else f"{test}:{at}", process=int(process or 0), thread="other" if other else "test")
+                      for _ in range(int(times or 1))]
+    if row["effects"]:
+        # TRAFFIC has one line for each original, the effects have them as they came. Each line belongs to the key that
+        # went out in the same way at the same lines of the test. The probes have no lines there, but the same calls.
+        ways, lines = {}, {}
+        for call in calls:
+            lines.setdefault(call["key"], []).append(call)
+        for effect in row["effects"]:
+            ways.setdefault(effect["key"], []).append((effect["op"], effect["thread"], f"{test}:{effect['line']}"))
+        free = list(lines.values())
+        for key, way in ways.items():
+            # A line that names a helper of the test does not say from where the test called it.
+            fits = [line for line in free if len(line) == len(way) and all(
+                (c["op"], c["thread"]) == one[:2] and (c["at"] == one[2] or not c["at"].startswith(test + ":")) for c, one in zip(line, way))]
+            mine = next(iter(fits), None)
+            if mine:
+                free.remove(mine)
+            ways[key] = iter(mine or [dict(port="M09", op=op, answer="rejected" if op == "send" else "unknown", phase="call", at=None, process=0,
+                                           thread=thread) for op, thread, _ in way])
+        calls = [dict(next(ways[e["key"]]), key=e["key"]) for e in row["effects"]]
+    children = max([int(bool(known and known.spawns)), *(c["process"] for c in calls)])
+    row.update(traffic=calls, children=dict(spawned=children, watched=children))
+    return row
 
 
 def changed(good, change, renumber=True):
@@ -109,7 +149,7 @@ def case_row(source, name, meta, variant="", prefix="::"):
     case, body = d.case_of(node), functions(source)[name]
     row = dict(node=node, identity=meta, phases=GREEN, errors=[], pg=False, duration=0.1,
                lines=list(range(body.lineno, body.end_lineno + 1)))
-    return dict(row, **exchanges(case))
+    return follow(dict(row, **exchanges(case)))
 
 
 def uc_rows(meta):
@@ -161,22 +201,28 @@ TAPS = dict(delivery=[r"tests\\delivery.mjs"],
 STOPS = dict(delivery=[stop("delivery", 64, "page text", "AssertionError")],
              layout=[stop("delivery-monitor-layout", line, call + ": Timeout 30000ms exceeded.") for line, call in
                      [(124, "page.waitForFunction"), (124, "page.waitForFunction"), (161, "locator.waitFor")]])
-OTHER = {name: [f"{module}/test_a.py::test_{i}" for i in range(count)]
-         for name, module, count in [("M08", d.M08, 240), ("M09", d.M09, 419 - 14)]}
-PG = dict(M08=55, M09=162)
-# The names of the other M08, M09 and DOM cases are not in this repository's tools. The
-# rounds below use made-up names of the same number, so their digests replace the pinned ones.
+# The tests that ask outside are listed in TRAFFIC. The names of the other M08, M09 and DOM cases are not in this
+# repository's tools. The rounds below use made-up names for those, so their digests replace the pinned ones.
 UC = [r["node"] for r in uc_rows({})]
-for group, nodes in [("M08", OTHER["M08"]), ("M08:pg", OTHER["M08"][:55]), ("M09", UC + OTHER["M09"]),
-                     ("M09:pg", OTHER["M09"][:162]), ("dom", DOM)]:
+
+
+def names_of(module, count, pg):
+    listed = {node: known.pg for node, known in d.expected_traffic().items() if node.startswith(module + "/") and node not in UC}
+    free = count - len(listed)
+    return {f"{module}/test_a.py::test_{i}": i < pg - sum(listed.values()) for i in range(free)} | listed
+
+
+OTHER = dict(M08=names_of(d.M08, 240, 55), M09=names_of(d.M09, 419 - len(UC), 162))
+for group, nodes in [("M08", [*OTHER["M08"]]), ("M08:pg", [n for n, pg in OTHER["M08"].items() if pg]), ("M09", UC + [*OTHER["M09"]]),
+                     ("M09:pg", [n for n, pg in OTHER["M09"].items() if pg]), ("dom", DOM)]:
     d.FIXED[group] = (len(nodes), d.digest_of(nodes))
 
 
 def linux_round(directory, meta):
     """A complete synthetic Linux round in which every row is green."""
     def plain(name):
-        return [dict(node=node, identity=meta, phases=GREEN, errors=[], requests=None, effects=None, lines=[],
-                     pg=i < PG[name], duration=0.1) for i, node in enumerate(OTHER[name])]
+        return [follow(dict(node=node, identity=meta, phases=GREEN, errors=[], requests=None, effects=None, lines=[],
+                            pg=pg, duration=0.1)) for node, pg in OTHER[name].items()]
     groups = dict(M08=plain("M08"), M09=uc_rows(meta) + plain("M09"), gaps=gap_rows(meta), restore=restore_rows(meta))
     d.write(directory / "preflight.json", meta)
     for name in d.SOURCES:
@@ -355,6 +401,202 @@ class Integrity(unittest.TestCase):
         self.assertEqual((counts["g1"], counts["g4a"]), (None, dict(send=0, lookup=0)))
         self.assertEqual(report["matrix"][13]["status"], "error")
 
+    def test_what_the_product_asks_is_seen_in_every_process(self):
+        """The observer itself, on small stand-ins that call the outside with the expressions of the pinned product."""
+        files = {"workers/tasks/publication/tasks.py": """
+                class OutboxPublisher:
+                    def __init__(self, publisher):
+                        self.publisher = publisher
+
+                    def _deliver(self, event):
+                        try:
+                            self.publisher.publish(event)
+                        except TimeoutError:
+                            pass
+                        lookup_fn = getattr(self.publisher, "lookup", None)
+                        if lookup_fn(event["event_id"]) == "confirmed_not_sent":
+                            self.publisher.publish(event)
+                """, "workers/tasks/legendflow_delivery/tasks.py": """
+                class OutboxPublisher:
+                    def __init__(self, publisher):
+                        self.publisher = publisher
+
+                    def _deliver(self, event):
+                        if self.publisher.publish(event) != "accepted":
+                            self.publisher.lookup(event["event_id"])
+                """, "modules/legendflow_delivery/service.py": """
+                class LegendflowDeliveryService:
+                    def __init__(self, channel_send):
+                        self.channel_send = channel_send
+
+                    def _lookup(self, key):
+                        return self.channel_send.lookup("legendflow", key)
+
+                    def process_job(self, key):
+                        self.channel_send.send("legendflow", "to", key, "digest")
+                        return self._lookup(key)
+                """, "tests/test_x.py": """
+                import json, multiprocessing, os, sys
+                from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+                from pathlib import Path
+                from types import SimpleNamespace
+                from unittest.mock import Mock
+                import run_delivery as d
+                from modules.legendflow_delivery.service import LegendflowDeliveryService as Delivery
+                from workers.tasks.legendflow_delivery.tasks import OutboxPublisher as Status
+                from workers.tasks.publication.tasks import OutboxPublisher as Publication
+
+                class Port:
+                    def send(self, channel, destination, idempotency_key, digest):
+                        return SimpleNamespace(outcome="accepted", idempotency_key="other")
+
+                    def lookup(self, channel, idempotency_key):
+                        return SimpleNamespace(outcome="unknown", idempotency_key=idempotency_key)
+
+                class Bus:
+                    def publish(self, envelope):
+                        raise TimeoutError
+
+                    def lookup(self, event_id):
+                        return "confirmed_not_sent"
+
+                def in_a_child():
+                    Delivery(Port()).process_job("child")
+
+                def test_x():
+                    Publication(Bus()).__class__  # nothing is asked yet
+                    try:
+                        Publication(Bus())._deliver({"event_id": "raises"})
+                    except TimeoutError:
+                        pass
+                    Publication(Mock(**{"publish.return_value": "accepted", "lookup.return_value": "x"}))._deliver({"event_id": "mock"})
+                    wrapped = Port()
+                    wrapped.send, wrapped.lookup = Mock(wraps=wrapped.send), lambda *args: Port.lookup(wrapped, *args)
+                    with ThreadPoolExecutor(1) as pool:
+                        pool.submit(Delivery(wrapped).process_job, "thread").result()
+                    Status(SimpleNamespace(publish=lambda envelope: "no", lookup=print))._deliver({"event_id": "status"})
+                    # What a test does to its own fake is not what the product asks.
+                    Port().send("legendflow", "to", "own", "digest")
+                    wrapped.lookup("legendflow", "own")
+                    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+                        pool.submit(in_a_child).result()
+
+                if __name__ == "__main__":
+                    sys.modules["test_x"] = sys.modules["__main__"]
+                    directory = Path(os.environ["TRAFFIC"])
+                    os.environ.pop("PYTEST_CURRENT_TEST", None)
+                    d.watch_child()
+                    os.environ["PYTEST_CURRENT_TEST"] = "tests/test_x.py::test_x (call)"
+                    test_x()
+                    rows = {f"tests/test_x.py::{name}": {} for name in ("test_x", "test_y")}
+                    d.merge_traffic(directory, rows)
+                    print("ROWS" + json.dumps(rows))
+                """}
+        for name, text in files.items():
+            path = self.dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(textwrap.dedent(text), encoding="utf8")
+            # Whole packages, or an installed product would come first.
+            for parent in list(path.relative_to(self.dir).parents)[:-1]:
+                (self.dir / parent / "__init__.py").touch()
+        for name in ("child", "traffic"):
+            (self.dir / name).mkdir()
+        (self.dir / "child/sitecustomize.py").write_text(d.CHILD, encoding="utf8")
+        paths = os.pathsep.join(map(str, [d.HERE, self.dir, self.dir / "tests", self.dir / "child"]))
+        done = subprocess.run([sys.executable, "-B", self.dir / "tests/test_x.py"], capture_output=True, text=True,
+                              env=dict(os.environ, PYTHONPATH=paths, TRAFFIC=str(self.dir / "traffic")))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rows = json.loads(done.stdout.partition("ROWS")[2])
+        seen, silent = rows.values()
+        self.assertEqual(silent, dict(traffic=[], children=dict(spawned=0, watched=0)))
+        calls = [(c["port"], c["op"], c["key"], c["answer"], c["thread"], c["process"]) for c in seen["traffic"]]
+        self.assertEqual(calls, [
+            ("M08", "publish", "raises", None, "test", 0), ("M08", "lookup", "raises", "confirmed_not_sent", "test", 0),
+            ("M08", "republish", "raises", None, "test", 0), ("M08", "publish", "mock", "accepted", "test", 0),
+            ("M08", "lookup", "mock", "x", "test", 0), ("M09", "send", "thread", "accepted for another key", "other", 0),
+            ("M09", "lookup", "thread", "unknown", "other", 0), ("M09-status", "publish", "status", "no", "test", 0),
+            # A question to something without Python code is still counted, though neither its key nor its answer is known.
+            ("M09-status", "lookup", None, None, "test", 0),
+            ("M09", "send", "child", "accepted for another key", "test", 1), ("M09", "lookup", "child", "unknown", "test", 1)])
+        self.assertEqual({c["at"].partition(":")[0] for c in seen["traffic"]}, {"test_x", "in_a_child"})
+        self.assertEqual({c["phase"] for c in seen["traffic"]}, {"call"})
+        self.assertEqual((seen["children"]["spawned"], seen["children"]["watched"]), (1 if os.name == "posix" else 0, 1))
+
+    def test_recovery_traffic_of_every_test_is_needed(self):
+        """Missing, additional, misdirected and blind sends in the PostgreSQL and recovery tests, not only in B-N01 and G18."""
+        jobs = linux_round(self.dir, self.meta)
+        rows = {name: d.read(self.dir / (name + ".json"))["samples"] for name in ("M08", "M09")}
+        recovery = "test_ux5_postgres_recovery.py::"
+        takeover = recovery + "test_pg16_outbox_takeover_and_timeout_lookup_first_and_confirmed_resend"
+        restart = "test_ux5_persistent_composition.py::test_http_lookup_timeout_allows_same_command_after_restart"
+        crash = "test_ux5_persistent_composition.py::test_send_raises_timeout_preserves_lookup_only_recovery"
+        process = recovery + "test_unknown_outcome_after_restart_looks_up_the_original_record_before_resending"
+
+        def first(row, op):
+            return next(i for i, c in enumerate(row["traffic"]) if c["op"] == op)
+
+        def again(op, like, answer="accepted"):
+            return lambda r: r["traffic"].append(dict(r["traffic"][first(r, like)], op=op, answer=answer))
+        cases = [("M08", takeover, change, reason) for change, reason in [
+            (lambda r: r.update(traffic=None), "not observed"), (lambda r: r.update(traffic=[]), "expected"),
+            (lambda r: r["traffic"].pop(first(r, "publish")), "expected"), (lambda r: r["traffic"].pop(), "expected"),
+            (again("publish", "publish"), "published twice"), (again("republish", "publish"), "without a confirmation"),
+            (lambda r: r["traffic"].insert(first(r, "republish"), r["traffic"].pop(first(r, "republish") - 1)), "without a confirmation"),
+            (lambda r: r["traffic"][first(r, "republish") - 1].update(answer="not_found"), "without a confirmation"),
+            (lambda r: r["traffic"][first(r, "republish")].update(key=r["traffic"][0]["key"]), "without a confirmation"),
+            (lambda r: r["traffic"][first(r, "lookup")].update(key=uid(99)), "expected"), (again("lookup", "lookup"), "expected"),
+            (lambda r: r["traffic"][0].update(port="M09-status"), "expected"), (lambda r: r["traffic"][0].update(key=None), "traffic"),
+            (lambda r: r["traffic"][0].update(op="send"), "traffic"), (lambda r: r["traffic"][0].update(thread="other"), "expected"),
+            (lambda r: r.update(pg=False), "another test")]]
+        for node in (restart, crash, process):
+            cases += [("M09", node, change, reason) for change, reason in [
+                (lambda r: r.update(traffic=None), "not observed"), (again("send", "send"), "sent again without a refusal"),
+                (lambda r: r["traffic"].pop(), "expected"), (again("lookup", "lookup"), "expected"),
+                (lambda r: r["traffic"][-1].update(key=r["traffic"][-1]["key"].replace("legendflow", "email")), "expected"),
+                (lambda r: r["traffic"][-1].update(answer="unknown"), "expected")]]
+        # Two processes, of which one was never watched.
+        cases += [("M09", process, change, reason) for change, reason in [
+            (lambda r: r["children"].update(watched=r["children"]["spawned"] - 1), "process not observed"),
+            (lambda r: r.update(children=dict(spawned=0, watched=0)), "traffic"), (lambda r: r.update(children=None), "not observed")]]
+        # A test that asks nothing is a recorded zero, and not the same as one that nobody watched.
+        silent = recovery + "test_pg16_restored_attempt_without_phase_cannot_send[retry-1]"
+        silent = silent if any(silent in r["node"] for r in rows["M08"]) else "test_a.py::test_3"
+        cases += [("M08", silent, lambda r: r.update(traffic=None), "not observed"),
+                  ("M08", silent, lambda r: r["traffic"].append(dict(port="M08", op="publish", key=uid(1), answer="accepted", phase="call",
+                                                                     at="x:1", process=0, thread="test")), "expected")]
+        for name, node, change, reason in cases:
+            good = next(r for r in rows[name] if r["node"].endswith(node))
+            self.assertIsNone(d.step_problem(good), node)
+            self.assertIn(reason, d.step_problem(changed(good, change)))
+        # All the way: the row, the exit code and the report, in which None and 0 stay apart.
+        node = next(r["node"] for r in rows["M08"] if r["node"].endswith(takeover))
+        for change, unobserved in [(lambda r: r.update(traffic=None), 1), (again("publish", "publish"), 0)]:
+            save(self.dir, self.meta, jobs, "M08", [changed(r, change) if r["node"] == node else r for r in rows["M08"]])
+            seal(self.dir, self.meta, jobs)
+            code, out, err = self.judge()
+            self.assertEqual(code, 1, err)
+            self.assertIn(f"| M08:pg:{node} | error |", out)
+            report = d.read(self.dir / "receipt.json")["report"]["traffic"]
+            self.assertEqual([report["groups"][g]["unobserved"] for g in ("M08", "M08:pg", "M09")], [unobserved] * 2 + [0])
+            shown = next(r for r in report["rows"] if r["node"] == node)
+            self.assertEqual((shown["counts"] is None, shown["stages"] is None), (unobserved == 1,) * 2)
+
+    def test_the_table_of_traffic_names_each_test_once(self):
+        known = d.expected_traffic()
+        watched = {r["node"] for r in gap_rows({}) + restore_rows({})}
+        self.assertTrue(all(node.startswith((d.M08 + "/", d.M09 + "/")) or node in watched for node in known))
+        # G4A alone sends nothing.
+        self.assertEqual({d.case_of(node) for node in watched - known.keys()}, {"g4a"})
+        # Only where workers compete, or a random ID picks the message, can there be more than one outcome.
+        picked = {"test_job_taken_over_before_processing_does_not_stop_the_batch", "test_only_failed_notice_redriven_for_former_recipient",
+                  "test_job_taken_over_during_the_send_keeps_the_new_holders_result"}
+        self.assertEqual({re.split("::|\\[", node)[1] for node, t in known.items() if len(t.either) > 1} - d.RACES, picked)
+        for name in ("M08", "M08:pg", "M09", "M09:pg"):
+            asked = d.expected_sums(name)
+            self.assertTrue(all(least <= most for least, most in asked))
+        self.assertEqual(d.expected_sums("M08")[4:8], [(0, 0)] * 4)
+        self.assertEqual(d.expected_sums("M09")[1:4], [(0, 0)] * 3)
+
     def test_requests_keep_only_named_fields(self):
         def example(client):
             url = SimpleNamespace(path="/api/v1/deliveries", query=b"state=failed&token=secret")
@@ -490,6 +732,55 @@ class Integrity(unittest.TestCase):
                 lambda r: r["facts"].update(original=r["facts"]["unknown"]), lambda r: r["facts"].clear(),
                 lambda r: r["facts"].update(delivered=r["facts"]["failed"], failed=r["facts"]["delivered"])]:
             self.assertIsNotNone(d.step_problem(changed(good, change)))
+
+    def test_every_key_version_and_owner_is_compared_whole(self):
+        """The third review: a key that differs only behind its IDs, a bare version, and an answer about another member."""
+        good = next(r for r in uc_rows(self.meta) if "_b_n01_" in r["node"])
+        at = {r["line"]: i for i, r in enumerate(good["requests"])}
+        listed = good["requests"][at[554]]["response"]["items"]
+        delivered, failed = (next(i for i in listed if i["id"] == good["facts"][role][1]) for role in ("delivered", "failed"))
+
+        def email(key):
+            self.assertTrue(key.endswith(":legendflow"))
+            return key.removesuffix("legendflow") + "email"
+
+        def key_of(role):
+            return lambda r: r["facts"][role].__setitem__(0, email(r["facts"][role][0]))
+        cases = [(good, key_of(role), role + " :") for role in ("delivered", "unknown", "failed")]
+        cases += [(row, key_of("original"), "original :") for row in restore_rows(self.meta)]
+        # In every place where the key goes out, also on the threads of the two reconciliations.
+        for row in [good, *restore_rows(self.meta)]:
+            cases += [(row, lambda r, n=n: r["effects"][n].update(key=email(r["effects"][n]["key"])), "step|replay") for n in range(len(row["effects"]))]
+        self.assertEqual([e["thread"] for e in good["effects"] if e["line"] in (590, 603)], ["other"] * 2)
+        # Every command on a version, whether accepted, refused or a replay.
+        versioned = [r["line"] for r in good["requests"] if r["version"]]
+        self.assertEqual(versioned, [571, 583, 590, 603, 624, 627])
+        for line in versioned:
+            number = good["requests"][at[line]]["version"].strip('"')
+            for value in (number, f"W/\"{number}\"", f"'{number}'", f"\"{number}", f"\"0{number}\"", f"\" {number}\"", "*", f"\"{number}\"\""):
+                cases.append((good, lambda r, n=at[line], value=value: r["requests"][n].update(version=value), "step|replay"))
+        for line in (590, 603):
+            for change in (dict(customer_id=delivered["customer_id"]), dict(publication_id=failed["id"]), dict(id=failed["id"]),
+                           dict(customer_id=failed["customer_id"]), dict(publication_id=delivered["customer_id"])):
+                cases.append((good, lambda r, n=at[line], change=change: r["requests"][n]["response"].update(change), "step|replay"))
+            cases += [(good, lambda r, n=at[line], f=f: r["requests"][n]["response"].pop(f), "step|replay") for f in ("customer_id", "publication_id")]
+        cases += [(good, lambda r, n=at[line]: r["requests"][n]["response"].update(code="other"), "step|replay") for line in (570, 571, 583)]
+        cases += [(good, lambda r, n=at[line]: r["requests"][n]["response"].update(state="unknown"), "step|replay") for line in (571, 624, 627)]
+        for row, change, reason in cases:
+            self.assertIsNone(d.step_problem(row))
+            self.assertRegex(d.step_problem(changed(row, change)), reason)
+        jobs = linux_round(self.dir, self.meta)
+        for name, part, change, case in [("M09", "_b_n01_", key_of("unknown"), "B-N01"), ("restore", "[wrong_key]", key_of("original"), "G18"),
+                                         ("M09", "_b_n01_", lambda r: r["requests"][at[603]].update(version="7"), "B-N01")]:
+            rows = d.read(self.dir / (name + ".json"))["samples"]
+            good_rows = copy.deepcopy(rows)
+            change(next(r for r in rows if part in r["node"]))
+            save(self.dir, self.meta, jobs, name, rows)
+            seal(self.dir, self.meta, jobs)
+            code, out, err = self.judge()
+            self.assertEqual(code, 1, err)
+            self.assertRegex(out, rf"\| (UX5-UC-08-)?{case} \| error \|")
+            save(self.dir, self.meta, jobs, name, good_rows)
 
     def test_the_originals_of_a_test_are_read_from_it(self):
         def member(n):
@@ -868,6 +1159,42 @@ class Integrity(unittest.TestCase):
             self.assertIn(reason, d.read(self.dir / "collect-error.json")["error"])
             self.assertEqual(self.judge()[0], 2)
 
+    def test_a_reader_that_stops_once_leaves_no_record(self):
+        """The collector reads its originals once, so no second reading can cover for the first or contradict it."""
+        meta = {**self.meta, "lane": "chrome"}
+        kept = self.dir.parent / (self.dir.name + ".kept")
+        kept.mkdir()
+        self.addCleanup(shutil.rmtree, kept)
+        jobs = windows_round(kept, meta)
+        red = json.dumps(dict(red=list(d.NO_ENTRY)), ensure_ascii=False)
+        good, stopped = SimpleNamespace(returncode=1, stdout=red, stderr=""), SimpleNamespace(returncode=2, stdout="", stderr="reader stopped")
+
+        def replay(directory, _, running):
+            for path in kept.iterdir():
+                if path.name not in ("receipt.json", "preflight.json"):
+                    shutil.copyfile(path, directory / path.name)
+            running.update(copy.deepcopy(jobs))
+        for answers, expected in [([good], 1), ([stopped, good, good], 2), ([OSError("no node"), good, good], 2)]:
+            for path in self.dir.iterdir():
+                path.unlink()
+            d.write(self.dir / "preflight.json", meta)
+            with patch.object(d.subprocess, "run", side_effect=answers) as run:
+                code, out = self.collect(meta, checkout=lambda meta: meta, run_groups=replay)
+            summary = Path(str(self.dir) + ".summary")
+            self.assertEqual((code, run.call_count), (expected, 1))
+            self.assertEqual("<!-- evidence chrome" in out, expected == 1)
+            self.assertEqual((self.dir / "collect-error.json").exists(), expected == 2)
+            if expected == 2:
+                self.assertIn("收證中斷", summary.read_text(encoding="utf8"))
+                self.assertNotIn("<!-- evidence", summary.read_text(encoding="utf8"))
+                with patch.object(d.subprocess, "run", return_value=good):
+                    self.assertEqual(self.judge(["chrome"])[0], 2)
+                continue
+            # The control: a trusted round with red rows can be copied, and the copy says the same.
+            block = re.search(r"<!-- evidence chrome (\w+) -->.*?<!-- /evidence chrome -->", out, re.S)
+            self.assertEqual(d.read_record("chrome", block[1], block[0])["exit"], "1")
+            summary.unlink()
+
     def test_the_browser_reader_must_name_its_red_rows(self):
         meta = {**self.meta, "lane": "chrome"}
         windows_round(self.dir, meta)
@@ -919,12 +1246,7 @@ class Integrity(unittest.TestCase):
             d.write(self.dir / "browser.json", data)
             d.write(self.dir / "receipt.json", dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs=jobs,
                     report=d.windows_report(self.dir, meta, jobs), files=d.inventory(self.dir)))
-            block = d.record(self.dir, meta)
-            result = self.judge(["chrome"])
-            if result[0] == 2:
-                with self.assertRaisesRegex(ValueError, "not trusted"):
-                    d.read_record("chrome", block.split()[3], block)
-            return result
+            return self.judge(["chrome"])
 
         def lost(data, jobs):
             del jobs["browser"]
@@ -969,6 +1291,7 @@ def windows_round(directory, meta, record=None):
     d.write(directory / "preflight.json", meta)
     d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs=jobs,
             report=d.windows_report(directory, meta, jobs), files=d.inventory(directory)))
+    return jobs
 
 
 class ReadmeOnly(unittest.TestCase):
@@ -1006,8 +1329,7 @@ class ReadmeOnly(unittest.TestCase):
             meta = d.identity(tool, run, attempt, lane)
             if lane != "linux":
                 windows_round(directory, meta)
-                with patch.object(d, "verify", return_value=([], ["delivery: exit 1"])):
-                    blocks[lane] = d.record(directory, meta)
+                blocks[lane] = d.record(directory, meta, ["delivery: exit 1"])
                 continue
             jobs = linux_round(directory, meta)
             rows = d.read(directory / "gaps.json")["samples"]
@@ -1015,7 +1337,7 @@ class ReadmeOnly(unittest.TestCase):
                 rows[index].update(broken(*d.PROBES[name][:3]))
             save(directory, meta, jobs, "gaps", rows)
             seal(directory, meta, jobs)
-            blocks[lane] = d.record(directory, meta)
+            blocks[lane] = d.record(directory, meta, d.verify(directory, meta)[1])
             self.linux = directory, meta, jobs
         return blocks
 
@@ -1077,11 +1399,18 @@ class ReadmeOnly(unittest.TestCase):
                      self.readme(chrome=other["chrome"]), self.readme(chrome=chrome.replace("-->", "", 1))]:
             decision = self.decide(text)
             self.assertFalse(decision["skip"])
-        directory, meta, jobs = self.linux
-        with patch.object(d, "verify", side_effect=ValueError("artifact digest")):
-            block = d.record(directory, meta)
-        self.assertIn("UNTRUSTED ValueError: artifact digest", block)
-        self.assertIn("not trusted", self.decide(self.readme(linux=block))["reason"])
+        # Nothing can be copied from originals that cannot be read.
+        tool, run, attempt, _ = (self.base, "97", "1", self.records(self.base, run="97"))
+        root = self.root / "evidence"
+        root.mkdir()
+        for lane in d.LANES:
+            (self.root / f"{tool[:7]}-{run}-{attempt}-{lane}").rename(root / lane)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(d, "verify", side_effect=ValueError("artifact digest")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(d.main("record", tool, run, attempt, root), 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("UNTRUSTED ValueError: artifact digest", err.getvalue())
 
     def test_edited_records_are_refused(self):
         g8 = "| `G8` | failed |"
@@ -1131,7 +1460,8 @@ class ReadmeOnly(unittest.TestCase):
                  "passed with a cause"),
                 *[("chrome", [("| `browser:S08.2-舊連結權益不足` | not_run | - | " + d.MISSING + " | UX5-DELIVERY |",
                                "| `browser:S08.2-舊連結權益不足` | not_run | " + rest)], borne) for rest in
-                  (f"x | {d.MISSING} | UX5-DELIVERY |", f"- | {d.MISSING} | x |", f"- | {d.PRODUCT} | UX5-DELIVERY |")],
+                  (f"- | {d.MISSING} | x |", f"- | {d.PRODUCT} | UX5-DELIVERY |")],
+                ("chrome", [("| `browser:S08.2-舊連結權益不足` | not_run | - |", "| `browser:S08.2-舊連結權益不足` | not_run | x |")], "did not stop at x"),
                 ("linux", [("test_gaps.py:202 (test line 202, call)", "test_gaps.py:203 (test line 203, call)")], borne),
                 ("linux", [(d.PRODUCT, d.MISSING)], borne), ("linux", [("| UX5-RESEARCH |", "| UX5-DELIVERY |")], borne),
                 ("linux", [(gaps, gaps.replace("| 9 | 2 |", "| 11 | 0 |"))], "no red row"),
@@ -1179,6 +1509,92 @@ class ReadmeOnly(unittest.TestCase):
         first = f"UAT 未提供 keeps labels readable, scroll local and restores row {still}"
         decision = self.decide(self.edit("msedge", (still, unknown), (sample, wide), (first.replace(still, unknown), first)))
         self.assertTrue(decision["skip"], decision["reason"])
+
+    def test_each_count_is_that_of_a_row(self):
+        """The third review: not only how many are red, but which result each group counts, and what A-E02 and G18 make of theirs."""
+        def group(name, code, *counts):
+            whole = d.FIXED[name][0]
+            old = f"| `{name}` | 0 | {whole} | {whole} | {whole} | 0 | 0 | 0 | 0 |"
+            failed, error, skipped, waiting = counts
+            passed = whole - sum(counts)
+            ran = whole - skipped - waiting
+            return old, f"| `{name}` | {code} | {whole} | {ran} | {passed} | {failed} | {error} | {skipped} | {waiting} |"
+
+        def row(name, result, at):
+            old = f"| `{name}` | passed | - | - | - |"
+            return old, f"| `{name}` | {result} | {at} | {d.UNKNOWN} | - |"
+
+        def added(name, result, at):
+            last = "| `G18` | passed | - | - | - |"
+            return last, f"{last}\n| `{name}` | {result} | {at} | {d.UNKNOWN} | - |"
+        stop, setup, node = "test_x.py:7 (test line 7, call)", "conftest.py:7 (test line None, setup)", "test_a.py::test_x"
+        m08, m09, pg = f"M08:{d.M08}/{node}", f"M09:{d.M09}/{node}", f"M09:pg:{d.M09}/{node}"
+        ae02, module = "UX5-UC-08-A-E02", ("| `M09:pg` | 0 | 162 |", "| `M09:pg` | 1 | 162 |")
+        disagree, joint = "counts disagree with its rows", "counts do not give the result"
+        for changes, reason in [
+                # The examples of the review.
+                ([group("restore", 0, 0, 0, 1, 0), row("G18", "failed", "-")], joint),
+                ([group("dom", 0, 0, 0, 1, 0), added("dom:x", "failed", "x.mjs:7")], disagree),
+                ([group("M08", 0, 0, 0, 1, 0), added(m08, "failed", stop)], disagree),
+                # G18 joins four runs, A-E02 two. An error comes first, then a failure, then a skip.
+                ([group("restore", 1, 1, 0, 0, 0), row("G18", "failed", stop)], None),
+                ([group("restore", 1, 4, 0, 0, 0), row("G18", "failed", stop)], None),
+                ([group("restore", 1, 1, 1, 1, 0), row("G18", "error", setup)], None),
+                ([group("restore", 1, 1, 0, 2, 0), row("G18", "failed", stop)], None),
+                ([group("restore", 0, 0, 0, 2, 0), row("G18", "skipped", "-")], None),
+                ([group("restore", 1, 1, 1, 0, 0), row("G18", "failed", stop)], joint),
+                ([group("restore", 1, 1, 0, 0, 0), row("G18", "error", setup)], joint),
+                ([group("restore", 1, 1, 0, 0, 0), row("G18", "skipped", "-")], joint),
+                ([group("restore", 1, 0, 1, 0, 0), row("G18", "failed", stop)], joint),
+                ([group("restore", 0, 0, 0, 1, 0), row("G18", "not_run", "-")], joint),
+                ([group("restore", 1, 1, 0, 0, 0)], joint), ([row("G18", "failed", stop)], joint),
+                ([group("restore", 1, 0, 0, 1, 0), row("G18", "skipped", "-")], "no red row"),
+                ([group("restore", 0, 1, 0, 0, 0), row("G18", "failed", stop)], "exited 0"),
+                ([group("restore", 0, 0, 0, 0, 1), row("G18", "not_run", "-")], "exited 0"),
+                ([group("M09", 1, 2, 0, 0, 0), module, row(ae02, "failed", stop)], None),
+                ([group("M09", 1, 1, 1, 0, 0), module, row(ae02, "error", stop)], None),
+                ([group("M09", 1, 1, 1, 0, 0), module, row(ae02, "failed", stop)], joint),
+                ([group("M09", 1, 3, 0, 0, 0), module, row(ae02, "failed", stop)], disagree),
+                ([group("M09", 1, 2, 0, 0, 0), module, row(ae02, "failed", stop), added(m09, "failed", stop)], None),
+                ([group("M09", 1, 1, 0, 1, 0), module, row(ae02, "skipped", "-"), added(m09, "failed", stop)], None),
+                ([group("M09", 1, 1, 0, 1, 0), module, row(ae02, "failed", stop), added(m09, "skipped", "-")], None),
+                ([group("M09", 1, 1, 0, 0, 0), module, row(ae02, "failed", stop), added(m09, "failed", stop)], joint),
+                ([group("M09", 1, 1, 1, 0, 0), module, row("UX5-UC-08-A-N01", "failed", stop), added(m09, "failed", stop)], disagree),
+                # A PG case is one of both groups, and any other case is one of the module only.
+                ([group("M09", 1, 1, 0, 0, 0), group("M09:pg", 1, 1, 0, 0, 0), added(pg, "failed", stop)], None),
+                ([group("M09", 1, 1, 0, 0, 0), group("M09:pg", 1, 1, 0, 0, 0), added(m09, "failed", stop)], disagree),
+                ([group("M09", 1, 1, 0, 0, 0), module, added(pg, "failed", stop)], disagree),
+                ([group("M09", 1, 0, 1, 0, 0), group("M09:pg", 1, 1, 0, 0, 0), added(pg, "error", setup)], "exceeds its module"),
+                ([group("M08", 1, 1, 0, 0, 0), ("| `M08:pg` | 0 | 55 |", "| `M08:pg` | 1 | 55 |"), added(m08, "failed", stop)], None),
+                ([group("dom", 1, 1, 0, 1, 0), added("dom:x", "failed", "x.mjs:7"), added("dom:y", "skipped", "-")], None),
+                ([group("dom", 1, 1, 0, 1, 0), added("dom:x", "failed", "x.mjs:7"), added("dom:y", "failed", "x.mjs:7")], disagree),
+                ([group("dom", 1, 1, 0, 0, 0), added("dom:x", "error", "x.mjs:7")], disagree),
+                # Where it stopped has to be a place in which that result can come about.
+                *[([group("restore", 1, 1, 0, 0, 0), row("G18", "failed", at)], "did not stop at") for at in ("-", setup, "x", "test_x.py:7")],
+                *[([group("restore", 1, 0, 1, 0, 0), row("G18", "error", at)], "did not stop at") for at in ("-", "x")],
+                ([group("restore", 0, 0, 0, 1, 0), row("G18", "skipped", stop)], "did not stop at"),
+                ([group("dom", 1, 1, 0, 0, 0), added("dom:x", "failed", stop)], "did not stop at")]:
+            decision = self.decide(self.edit("linux", *changes))
+            self.assertEqual(decision["skip"], reason is None, (changes, decision["reason"]))
+            self.assertIn(reason or "", decision["reason"], changes)
+
+    def test_the_traffic_of_a_record_is_that_of_the_pinned_tests(self):
+        lines = {cells[1].strip(" `"): cells for cells in (line.split("|") for line in self.blocks["linux"].partition("| 送查 |")[2].splitlines()[2:])
+                 if len(cells) > 3}
+        self.assertEqual(list(lines), ["M08", "M08:pg", "M09", "M09:pg"])
+        self.assertTrue(self.decide(self.readme())["skip"])
+        for name, cells in lines.items():
+            old = "|".join(cells)
+            for n in range(2, len(cells) - 1):
+                for value in (str(int(cells[n]) + 1000), "-", *(["0"] if int(cells[n]) else [])):
+                    new = "|".join([*cells[:n], f" {value} ", *cells[n + 1:]])
+                    decision = self.decide(self.edit("linux", (old, new)))
+                    # More spawned processes than tests that spawn some is no contradiction.
+                    if decision["skip"]:
+                        self.assertEqual((n, value != "0", name), (len(cells) - 2, True, name.partition(":")[0]))
+                    else:
+                        self.assertIn("linux: ", decision["reason"])
+            self.assertFalse(self.decide(self.edit("linux", (old + "\n", "")))["skip"])
 
     def test_record_shows_counts_and_measurements(self):
         linux, chrome, edge = (self.blocks[lane] for lane in d.LANES)

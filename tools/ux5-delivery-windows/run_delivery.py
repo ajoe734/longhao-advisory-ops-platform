@@ -296,7 +296,7 @@ class Traffic:
     """
 
     def __init__(self, directory):
-        self.directory, self.home, self.count = directory, threading.main_thread().ident, itertools.count()
+        self.home, self.count = threading.main_thread().ident, itertools.count()
         self.sites, self.open, self.lock = {}, {}, threading.Lock()
         self.file = (directory / f"{os.getpid()}.jsonl").open("a", encoding="utf8")
         self.note(kind="process", child="--multiprocessing-fork" in sys.orig_argv)
@@ -319,7 +319,8 @@ class Traffic:
 
     def place(self, frame):
         """The innermost function of the test file on this thread, or else where the test itself waits."""
-        file = os.environ.get("PYTEST_CURRENT_TEST", "").partition("::")[0]
+        # The probes lie outside the product, so their names have no file.
+        file = os.environ.get("PYTEST_CURRENT_TEST", "").partition("::")[0] or "test_gaps.py"
         for start in (frame, sys._current_frames().get(self.home)):
             while start:
                 if start.f_code.co_filename.replace(os.sep, "/").endswith("/" + file):
@@ -747,12 +748,796 @@ STEPS = {
         71 lookup :1::2:legendflow
     """,
 }
-# What the product asks in the tests of M08 and M09, as this observer recorded it of the pinned product. A test that is
-# not listed asks nothing. One line for each original: who, the key as in STEPS, then the line of the test (or of the
-# function in its file) with the question and its answer. "-" is an answer that never came, "~" another thread, "#1"
-# a spawned process. A name has "pg" for a PostgreSQL case and "+2" for two processes that it spawns. Names in a row
-# share the lines below them, and "or" begins what a race can leave instead.
+# What the product asks outside in M08, M09, G18 and the probes, as this observer recorded it of the pinned product. A
+# test that is not listed asks nothing. One line for each original: who, the key as in STEPS, then the line of the test
+# (or of the function in its file) with the question and its answer. "-" is an answer that never came, "~" another
+# thread, "#1" a spawned process. A name has "pg" for a PostgreSQL case and "+" when it spawns processes. Names in a
+# row share the lines below them. "or" begins what else can come about, where workers race or a random ID decides.
 TRAFFIC = """
+tests/modules/publication/test_contract_worker_http.py
+  test_outbox_worker_uses_lease_bounded_retry_and_no_duplicate_publish
+    M08 :1 210 publish=-, 223 lookup=accepted
+tests/modules/publication/test_ux5_outbox_recovery.py
+  test_expired_lease_before_prepare_still_requires_lookup
+    M08 :1 270 lookup=not_found, 275 lookup=confirmed_not_sent, 275 republish=accepted
+  test_outbox_takeover_while_publish_in_flight_only_looks_up_original
+    M08 :1 296 publish=accepted, delayed_publish:292 lookup=not_found, 302 lookup=accepted
+  test_outbox_timeout_retry_only_looks_up_original_without_blind_resend[local_bus_timeout]
+    M08 :1 320 publish=-, 328 lookup=accepted
+  test_outbox_timeout_retry_only_looks_up_original_without_blind_resend[timeout_error]
+    M08 :1 320 publish=-, 320 lookup=not_found, 328 lookup=accepted
+  test_outbox_restore_before_attempt_queries_without_republishing
+    M08 :1 341 publish=accepted, 345 lookup=accepted
+  test_outbox_rebuilt_for_same_recommendation_cannot_republish_or_adopt_old_receipt
+    M08 :1 373 publish=accepted
+  test_lookup_confirmed_not_sent_allows_single_controlled_resend[string]
+  test_lookup_confirmed_not_sent_allows_single_controlled_resend[result-object]
+    M08 :1 397 publish=-, 397 lookup=confirmed_not_sent, 397 republish=accepted
+  test_lookup_confirmed_not_sent_contradicting_confirmed_journal_halts
+    M08 :1 409 publish=accepted, 414 lookup=confirmed_not_sent
+  test_outbox_unknown_only_looks_up_original_after_restart[not-found]
+    M08 :1 432 publish=-, 432 lookup=not_found, 445 lookup=accepted
+  test_outbox_unknown_only_looks_up_original_after_restart[unconfirmed]
+    M08 :1 432 publish=-, 432 lookup=unconfirmed, 445 lookup=accepted
+  test_outbox_unknown_only_looks_up_original_after_restart[timeout]
+  test_outbox_unknown_only_looks_up_original_after_restart[retryable]
+  test_outbox_unknown_only_looks_up_original_after_restart[unknown]
+    M08 :1 432 publish=-, 432 lookup=-, 445 lookup=accepted
+  test_lookup_unavailable_stops_resend_and_dead_letters_immediately[error]
+  test_lookup_unavailable_stops_resend_and_dead_letters_immediately[not-implemented]
+    M08 :1 472 publish=-, 472 lookup=-
+  test_lookup_unavailable_stops_resend_and_dead_letters_immediately[status]
+  test_lookup_unavailable_stops_resend_and_dead_letters_immediately[result-object]
+    M08 :1 472 publish=-, 472 lookup=lookup_unavailable
+  test_missing_lookup_method_stops_resend_and_dead_letters
+    M08 :1 494 publish=-
+  test_another_envelope_with_the_same_id_does_not_confirm_our_unknown[tenant]
+  test_another_envelope_with_the_same_id_does_not_confirm_our_unknown[version]
+    M08 :1 512 publish=-, 512 lookup=accepted
+  test_lookup_result_object_with_mismatched_envelope_dead_letters
+    M08 :1 527 publish=-, 527 lookup=accepted
+  test_ambiguous_attempts_only_lookup_until_dead_letter[unknown]
+    M08 :1 543 publish=-, 543 lookup=not_found *5
+  test_ambiguous_attempts_only_lookup_until_dead_letter[timeout]
+    M08 :1 543 publish=-, 543 lookup=not_found *4
+  test_explicit_rejection_preserves_publisher_not_accepted
+    M08 :1 559 publish=rejected, 559 lookup=not_found *4
+  test_outbox_lease_takeover_during_lookup_does_not_repeat_send
+    M08 :1 581 publish=-, 581 lookup=not_found, delayed_lookup:577 lookup=accepted
+  test_outbox_immediate_confirmation_is_not_retried[exception]
+  test_outbox_immediate_confirmation_is_not_retried[timeout]
+    M08 :1 598 publish=-, 598 lookup=accepted
+  test_outbox_immediate_confirmation_is_not_retried[status]
+    M08 :1 598 publish=unknown, 598 lookup=accepted
+  test_outbox_interruption_reconciles_entire_lease_and_sends_only_confirmed_missing_event
+    M08 :1 628 publish=-, 633 lookup=accepted
+    M08 :2 633 lookup=confirmed_not_sent, 633 republish=accepted
+  test_outbox_invalid_receipt_is_not_proof_of_non_delivery[absent]
+    M08 :1 652 publish=None, 652 lookup=None, 654 lookup=accepted
+  test_outbox_invalid_receipt_is_not_proof_of_non_delivery[empty]
+    M08 :1 652 publish=-, 652 lookup=-, 654 lookup=accepted
+  test_outbox_invalid_receipt_is_not_proof_of_non_delivery[pending]
+    M08 :1 652 publish=pending, 652 lookup=pending, 654 lookup=accepted
+  test_outbox_invalid_receipt_is_not_proof_of_non_delivery[malformed]
+    M08 :1 652 publish={'status': 'accepted'}, 652 lookup={'status': 'accepted'}, 654 lookup=accepted
+  test_outbox_preexisting_unrecognized_reply_is_reconciled[publisher_not_accepted]
+  test_outbox_preexisting_unrecognized_reply_is_reconciled[local_bus_timeout]
+    M08 :1 678 lookup=accepted
+  test_outbox_restore_before_attempt_queries_without_republishing_matrix[confirmed]
+    M08 :1 717 publish=accepted, 721 lookup=accepted
+  test_outbox_restore_before_attempt_queries_without_republishing_matrix[not-yet-visible]
+    M08 :1 717 publish=accepted, 721 lookup=not_found, 729 lookup=accepted
+  test_outbox_restore_before_attempt_queries_without_republishing_matrix[timeout]
+    M08 :1 717 publish=accepted, 721 lookup=-, 729 lookup=accepted
+  test_outbox_restore_before_attempt_queries_without_republishing_matrix[malformed]
+    M08 :1 717 publish=accepted, 721 lookup=None, 729 lookup=accepted
+  test_outbox_restore_during_inflight_publisher_does_not_repeat
+    M08 :1 753 publish=accepted, restore_before_receipt:749 lookup=not_found, 756 lookup=accepted
+  test_outbox_restored_event_id_cannot_bind_a_different_envelope[payload]
+  test_outbox_restored_event_id_cannot_bind_a_different_envelope[version]
+  test_outbox_restored_event_id_cannot_bind_a_different_envelope[tenant]
+  test_outbox_restored_event_id_cannot_bind_a_different_envelope[event_type]
+    M08 :1 768 publish=accepted
+  test_outbox_each_version_sent_once_even_when_replaying_original_and_withdrawal
+    M08 :1 796 publish=accepted, 801 lookup=accepted
+    M08 :2 796 publish=accepted, 801 lookup=accepted
+  test_outbox_rollback_after_correction_cannot_publish_a_competing_terminal_transition
+    M08 :1 819 publish=accepted
+    M08 :2 819 publish=accepted
+    M08 :3 828 publish=accepted
+  test_outbox_two_restored_repositories_share_one_claim
+    M08 :1 send:849 publish~=accepted, send:849 lookup~=accepted
+    or
+    M08 :1 send:849 publish~=accepted, send:849 lookup~=not_found, 857 lookup=accepted
+  test_physical_send_journal_persists_across_new_instances_and_restores
+    M08 :1 886 publish=accepted, 892 lookup=accepted
+  test_physical_send_journal_failures_halt_sending_without_repair[missing_file-send_journal_missing]
+  test_physical_send_journal_failures_halt_sending_without_repair[empty_file-send_journal_table_missing]
+  test_physical_send_journal_failures_halt_sending_without_repair[corrupt_bytes-send_journal_corrupted]
+  test_physical_send_journal_failures_halt_sending_without_repair[dropped_started-send_journal_table_missing]
+  test_physical_send_journal_failures_halt_sending_without_repair[dropped_meta-send_journal_table_missing]
+  test_physical_send_journal_failures_halt_sending_without_repair[bad_schema_version-send_journal_corrupted]
+  test_physical_send_journal_failures_halt_sending_without_repair[blank_provisioned-send_journal_unreserved]
+    M08 :1 915 publish=accepted
+  test_outbox_journal_outage_does_not_veto_withdrawal_or_allow_untracked_send
+    M08 :1 959 publish=accepted
+  test_cross_process_physical_journal_race_publishes_once +
+    M08 :1 _spawn_race_worker:165 publish#1=accepted, _spawn_race_worker:165 lookup#2=accepted
+    or
+    M08 :1 _spawn_race_worker:165 publish#1=accepted, _spawn_race_worker:165 lookup#2=not_found, _spawn_race_worker:170 lookup#2=accepted
+  test_cross_process_locked_journal_stops_send_with_inspectable_error +
+    nothing
+  test_lookup_generic_exception_converges_to_dead_letter[urlerror]
+  test_lookup_generic_exception_converges_to_dead_letter[gaierror]
+  test_lookup_generic_exception_converges_to_dead_letter[json]
+  test_lookup_generic_exception_converges_to_dead_letter[runtime]
+    M08 :1 1044 publish=-, 1044 lookup=- *5
+  test_poison_lookup_exception_does_not_block_later_withdrawal
+    M08 :1 1069 publish=-, 1069 lookup=- *5
+    M08 :2 1069 publish=accepted
+  test_publish_generic_exception_does_not_abort_batch_or_blind_resend[urlerror]
+  test_publish_generic_exception_does_not_abort_batch_or_blind_resend[valueerror]
+  test_publish_generic_exception_does_not_abort_batch_or_blind_resend[runtime]
+    M08 :1 1100 publish=-, 1100 lookup=unconfirmed, 1112 lookup=confirmed_not_sent, 1112 republish=-
+    M08 :2 1100 publish=accepted
+  test_stale_confirmed_not_sent_two_restored_repos_resends_once[timeout]
+    M08 :1 1127 publish=-, 1127 lookup=not_found, 1150 lookup=confirmed_not_sent, lookup_a:1145 lookup=confirmed_not_sent, lookup_a:1145 republish=-, 1160 lookup=accepted
+  test_stale_confirmed_not_sent_two_restored_repos_resends_once[accepted]
+    M08 :1 1127 publish=-, 1127 lookup=not_found, 1150 lookup=confirmed_not_sent, lookup_a:1145 lookup=confirmed_not_sent, lookup_a:1145 republish=accepted, 1160 lookup=accepted
+  test_stale_confirmed_not_sent_same_db_same_worker_id_resends_once
+    M08 :1 1171 publish=-, 1171 lookup=not_found, run_a:1188 lookup~=confirmed_not_sent, 1205 lookup=confirmed_not_sent, 1205 republish=accepted
+  test_cross_process_stale_confirmed_not_sent_resends_once +
+    M08 :1 1241 publish=-, 1241 lookup=not_found, _spawn_stale_confirmed_worker:221 lookup#1=confirmed_not_sent, _spawn_stale_confirmed_worker:221 republish#1=accepted, _spawn_stale_confirmed_worker:221 lookup#2=confirmed_not_sent, _spawn_stale_confirmed_worker:228 lookup#2=accepted
+  test_deleted_started_claim_while_db_attempted_halts_as_contradiction
+    M08 :1 1273 publish=-, 1273 lookup=not_found
+  test_legitimate_crash_between_prepare_and_claim_remains_lookup_only
+    M08 :1 1316 lookup=not_found
+  test_transient_lock_before_first_claim_recovers_and_publishes_once
+    M08 :1 1371 publish=accepted
+  test_transient_lock_at_withdrawal_persists_db_and_halts_as_unreserved
+    M08 :1 1383 publish=accepted
+  test_expired_retry_lease_after_preclaim_lock_requires_lookup
+    M08 :1 1454 lookup=not_found, 1459 lookup=confirmed_not_sent, 1459 republish=accepted
+  test_preclaim_interleavings[A]
+  test_preclaim_interleavings[B]
+  test_preclaim_interleavings[C]
+  test_preclaim_interleavings[D]
+    M08 :1 1494 lookup=confirmed_not_sent, 1494 republish=accepted
+  test_preclaim_batch_lock_takeover
+    M08 :1 1533 lookup=confirmed_not_sent, 1533 republish=accepted
+    M08 :2 1533 lookup=confirmed_not_sent, 1533 republish=accepted
+    M08 :3 1533 lookup=confirmed_not_sent, 1533 republish=accepted
+    M08 :4 1533 publish=accepted
+    M08 :5 1533 publish=accepted
+    M08 :6 1533 publish=accepted
+    M08 :7 1533 publish=accepted
+    M08 :8 1533 publish=accepted
+  test_repeated_interruption_before_claim_still_checks_original[False-True-lock]
+  test_repeated_interruption_before_claim_still_checks_original[True-True-lock]
+  test_repeated_interruption_before_claim_still_checks_original[True-True-crash]
+  test_repeated_interruption_before_claim_still_checks_original[True-False-crash]
+    M08 :1 1584 lookup=not_found, 1592 lookup=confirmed_not_sent, 1592 republish=accepted
+  test_preclaim_retry_that_reached_transport_requires_its_claim
+    M08 :1 1616 publish=-
+  test_transport_retry_cannot_set_internal_phase[False-send_journal_locked]
+  test_transport_retry_cannot_set_internal_phase[False-send_journal_unavailable]
+  test_transport_retry_cannot_set_internal_phase[False-send_journal_locked_on_takeover]
+  test_transport_retry_cannot_set_internal_phase[False-send_journal_unavailable_on_takeover]
+  test_transport_retry_cannot_set_internal_phase[False-send_journal_preclaim_takeover]
+  test_transport_retry_cannot_set_internal_phase[False-provider_busy]
+    M08 :1 1645 publish=-
+  test_transport_retry_cannot_set_internal_phase[True-send_journal_locked]
+  test_transport_retry_cannot_set_internal_phase[True-send_journal_unavailable]
+  test_transport_retry_cannot_set_internal_phase[True-send_journal_locked_on_takeover]
+  test_transport_retry_cannot_set_internal_phase[True-send_journal_unavailable_on_takeover]
+  test_transport_retry_cannot_set_internal_phase[True-send_journal_preclaim_takeover]
+  test_transport_retry_cannot_set_internal_phase[True-provider_busy]
+    M08 :1 1645 lookup=confirmed_not_sent, 1645 republish=-
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[publisher_not_accepted-reply]
+    M08 :1 1674 publish=-, 1674 lookup=lookup_unavailable
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[publisher_not_accepted-exception]
+    M08 :1 1674 publish=-, 1674 lookup=-
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[send_journal_locked-reply]
+    M08 :1 1674 publish=-, 1674 lookup=lookup_unavailable
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[send_journal_locked-exception]
+    M08 :1 1674 publish=-, 1674 lookup=-
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[send_journal_preclaim_takeover-reply]
+    M08 :1 1674 publish=-, 1674 lookup=lookup_unavailable
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[send_journal_preclaim_takeover-exception]
+    M08 :1 1674 publish=-, 1674 lookup=-
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-reply]
+    M08 :1 1674 publish=-, 1674 lookup=lookup_unavailable
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-exception]
+    M08 :1 1674 publish=-, 1674 lookup=-
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[provider details-reply]
+    M08 :1 1674 publish=-, 1674 lookup=lookup_unavailable
+  test_lookup_unavailability_cannot_impersonate_a_rejection_or_journal_error[provider details-exception]
+    M08 :1 1674 publish=-, 1674 lookup=-
+  test_restored_retry_with_claim_and_missing_phase_reconciles_existing_envelope
+    M08 :1 1699 lookup=accepted
+  test_lookup_without_any_receipt_cannot_confirm[accepted]
+  test_lookup_without_any_receipt_cannot_confirm[reply1]
+    M08 :1 1710 publish=-, 1710 lookup=accepted
+tests/modules/publication/test_ux5_postgres_composition.py
+  test_rebuilt_runtime_reads_back_the_published_and_withdrawn_state pg +
+    nothing
+  test_lost_outbox_lease_does_not_stop_or_repeat_the_other_events pg
+    M08 :1 403 publish=accepted
+    M08 :2 403 publish=accepted, 424 lookup=accepted
+    M08 :3 424 lookup=confirmed_not_sent, 424 republish=accepted
+tests/modules/publication/test_ux5_postgres_recovery.py
+  test_restart_reads_back_the_same_version_publication_audience_and_recipients pg +
+    nothing
+  test_outbox_lease_retry_and_publish_state_survive_restart pg
+    M08 :1 532 publish=-, 542 lookup=accepted
+  test_resent_signature_event_publishes_once_across_processes pg +
+    nothing
+  test_correction_and_withdrawal_keep_the_original_publication_and_recipients pg +
+    nothing
+  test_job_retry_and_event_projections_survive_restart pg +
+    nothing
+  test_pg16_outbox_takeover_and_timeout_lookup_first_and_confirmed_resend pg
+    M08 :1 1040 publish=accepted, delayed_publish:1036 lookup=not_found, 1043 lookup=accepted
+    M08 :2 1053 publish=-, 1057 lookup=confirmed_not_sent, 1057 republish=accepted
+    M08 :3 1067 publish=-, 1070 lookup=-
+  test_pg16_outbox_restore_outside_journal_and_rebuilt_event_id_send_once pg
+    M08 :1 1093 publish=accepted, 1100 lookup=accepted
+  test_pg16_outbox_missing_corrupt_or_unconfigured_journal_stops_sending_without_blocking_withdrawal pg
+    M08 :1 1123 publish=accepted
+  test_pg16_cross_process_concurrent_outbox_workers_publish_once pg +
+    M08 :1 _pg_concurrent_outbox_worker:1013 publish#1=accepted
+  test_pg16_f1_lookup_generic_exception_converges_without_blocking_withdrawal pg
+    M08 :1 1210 publish=-, 1210 lookup=- *5
+    M08 :2 1210 publish=accepted
+  test_pg16_f2_stale_confirmed_not_sent_across_restored_dbs pg
+    M08 :1 1224 publish=-, 1224 lookup=not_found, 1243 lookup=confirmed_not_sent, lookup_a:1238 lookup=confirmed_not_sent, lookup_a:1238 republish=accepted
+  test_pg16_f2_stale_confirmed_not_sent_same_db_same_worker_id pg
+    M08 :1 1257 publish=-, 1257 lookup=not_found, run_a:1275 lookup~=confirmed_not_sent, 1292 lookup=confirmed_not_sent, 1292 republish=accepted
+  test_pg16_f3_deleted_started_claim_halts_as_contradiction pg
+    M08 :1 1303 publish=-, 1303 lookup=not_found
+  test_pg16_f5_transient_lock_before_first_claim_recovers pg
+    M08 :1 1336 publish=accepted
+  test_pg16_preclaim_takeover_then_lock pg
+    M08 :1 1360 lookup=confirmed_not_sent, 1360 republish=accepted
+tests/modules/publication/test_ux5_publication_host.py
+  test_every_step_survives_a_restart_and_resending_all_of_them_adds_nothing pg +
+    nothing
+  test_background_publishing_uses_the_service_behind_the_routes pg
+    M08 :1 275 publish=accepted
+    M08 :2 275 publish=accepted
+tests/modules/publication/test_ux5_publication_postgres_store.py
+  test_signature_event_commit_failure_leaves_nothing_and_a_resend_publishes_once pg +
+    nothing
+  test_revocation_event_commit_failure_leaves_nothing_and_a_resend_blocks_publication pg +
+    nothing
+tests/modules/legendflow_delivery/test_contract_worker_http.py
+  test_reconcile_delivery_idempotent_replay_succeeds_without_stale_version_error
+    M09 :1::2:legendflow 115 send=accepted, 118 lookup=accepted
+  test_reconcile_delivery_conflicting_body_returns_409_without_stale_version_error
+    M09 :1::2:legendflow 137 send=accepted, 140 lookup=accepted
+  test_reconcile_delivery_requires_if_match_and_rejects_stale_version
+    M09 :1::2:legendflow 157 send=accepted
+  test_dispatch_worker_run_once_processes_leased_jobs
+    M09 :1::2:legendflow 328 send=accepted
+  test_outbox_publisher_retries_then_publishes
+    M09-status :1 341 publish=-, 349 publish=accepted
+  test_process_job_retry_of_unknown_looks_up_before_sending_again
+    M09 :1::2:legendflow 395 send=unknown, 395 lookup=unknown, 404 lookup=accepted
+tests/modules/legendflow_delivery/test_uat.py
+  test_uat_m09_005_accepted_does_not_fabricate_delivery
+    M09 :1::2:legendflow 136 send=accepted
+  test_uat_m09_006_unknown_read_state_is_not_fabricated_as_unread
+    M09 :1::2:sms 160 send=accepted
+  test_uat_m09_007_timeout_is_resolved_before_retry_as_one_logical_message
+    M09 :1::2:legendflow 177 send=unknown, 177 lookup=unknown, 184 lookup=accepted
+  test_uat_m09_008_out_of_order_receipts_never_regress
+    M09 :1::2:legendflow 201 send=accepted
+  test_uat_m09_009_expired_dead_letter_cannot_be_redriven
+    M09 :1::2:legendflow 252 send=rejected *5
+  test_uat_m09_010_correction_preserves_original_content
+    M09 :1::2:legendflow 278 send=accepted
+  test_uat_m09_012_webhook_requires_valid_signature_and_dedupes_legitimate_replay
+    M09 :1::2:legendflow 356 send=accepted
+  test_uat_m09_012_webhook_nonce_replay_rejected_even_with_matching_idempotency_key
+    M09 :1::2:legendflow 400 send=accepted
+  test_unresolved_lookup_never_resends
+    M09 :1::2:legendflow 625 send=unknown, 625 lookup=unknown *2, 629 lookup=accepted
+  test_delivery_trace_preserves_each_receipt_and_provider_evidence
+    M09 :1::2:legendflow 641 send=accepted
+  test_rejected_retry_preserves_original_delivery_key
+    M09 :1::2:legendflow 682 send=rejected, 682 send=accepted
+tests/modules/legendflow_delivery/test_ux5_common_report_access.py
+  test_research_access_does_not_expand_the_original_delivery
+    M09 :1::2:legendflow 149 send~=accepted
+  test_inconsistent_grant_blocks_even_the_original_recipient[change0]
+    M09 :1::2:legendflow setup None send~=accepted
+  test_private_portfolio_and_supplement_only_for_current_owner
+    M09 :1::2:legendflow 267 send~=accepted
+  test_correction_keeps_exact_history_and_requires_its_own_grant
+    M09 :1::2:legendflow 288 send~=accepted
+    M09 :3::4:legendflow 301 send~=accepted
+tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py
+  test_uc08_a_n01_tiered_model_and_common_research_delivery_and_receipts
+    M09 :1::2:legendflow 322 send~=accepted
+  test_uc08_a_e01_terminated_member_stopped_while_valid_member_delivered
+    M09 :1::2:legendflow 395 send=accepted
+  test_uc08_a_e02_private_consent_or_profile_change_stops_private_only[consent_withdrawn]
+  test_uc08_a_e02_private_consent_or_profile_change_stops_private_only[profile_changed]
+    M09 :1::2:legendflow 440 send~=accepted
+  test_uc08_b_n01_partial_success_unknown_failed_reconcile_and_redrive_on_host
+    M09 :1::2:legendflow 541 send=accepted
+    M09 :1::3:legendflow 541 send=rejected *5, 634 send=accepted
+    M09 :1::4:legendflow 541 send=timeout, 541 lookup=unknown *5, 590 lookup~=unknown, 603 lookup~=accepted
+  test_uc08_b_e01_expired_failed_delivery_blocks_redrive_and_preserves_miss
+    M09 :1::2:legendflow 679 send=rejected *5
+    M09 :3::4:legendflow _publish_revised_research:267 send~=accepted
+  test_uc08_b_e02_delivered_unread_is_not_failed_and_never_resent
+    M09 :1::2:legendflow 727 send~=accepted
+  test_uc08_c_n01_withdrawal_stops_queued_and_correction_links_deliveries
+    M09 :1::2:legendflow 780 send=accepted
+    M09 withdrawn_notice::1::2 804 send~=accepted
+    M09 :3::4:legendflow _publish_revised_research:267 send~=accepted
+    M09 :3::5:legendflow _publish_revised_research:267 send~=accepted
+    M09 :6::7:legendflow _publish_revised_research:267 send~=accepted
+    M09 :6::8:legendflow _publish_revised_research:267 send~=accepted
+  test_uc08_c_e01_unsigned_replacement_blocked_and_timestamps_not_backdated
+    M09 :1::2:legendflow 867 send~=accepted
+    M09 :3::4:legendflow _publish_revised_research:267 send~=accepted
+  test_uc08_c_e02_withdrawn_record_stays_immutable_and_requires_new_version
+    M09 :1::2:legendflow 935 send~=accepted
+    M09 :3::4:legendflow _publish_revised_research:267 send~=accepted
+  test_uc08_c_e03_terminated_member_gets_no_new_signal_while_history_preserved
+    M09 :1::2:legendflow 1007 send~=accepted
+    M09 :1::3:legendflow 1007 send~=accepted
+    M09 :4::5:legendflow _publish_revised_research:267 send~=accepted
+  test_uc08_d_n01_exact_version_link_repair_never_swaps_to_newer_version
+    M09 :1::2:legendflow 1062 send~=accepted
+    M09 :1::3:legendflow 1062 send~=accepted
+    M09 :4::5:legendflow _publish_revised_research:267 send~=accepted
+    M09 :4::6:legendflow _publish_revised_research:267 send~=accepted
+  test_uc08_d_e01_terminated_member_access_denied_while_staff_retains_evidence
+    M09 :1::2:legendflow 1089 send~=accepted
+  test_uc08_d_e02_private_portfolio_and_supplement_isolated_with_security_audit
+    M09 :1::2:legendflow 1131 send~=accepted
+tests/modules/legendflow_delivery/test_ux5_host_composition.py
+  test_a_rebuilt_runtime_reads_back_and_replays_without_new_effects pg
+    M09 :1::2:legendflow _deliver:332 send=accepted
+    M09-status :3 345 publish=accepted
+    M09-status :4 345 publish=accepted
+    M09-status :5 345 publish=accepted
+  test_other_tenants_and_unbound_members_are_refused pg
+    M09 :1::2:legendflow _deliver:332 send=accepted
+tests/modules/legendflow_delivery/test_ux5_journal_loss.py
+  test_restored_queue_requires_existing_reservation[empty]
+  test_restored_queue_requires_existing_reservation[unrelated]
+    M09 :1::2:legendflow 32 send=accepted, 40 lookup=accepted
+  test_missing_history_does_not_authorize_a_retry[answer0]
+    M09 :1::2:legendflow 53 send=accepted, 58 lookup=unknown *2
+  test_missing_history_does_not_authorize_a_retry[answer1]
+    M09 :1::2:legendflow 53 send=accepted, 58 lookup=rejected *2
+  test_missing_history_does_not_authorize_a_retry[answer2]
+    M09 :1::2:legendflow 53 send=accepted, 58 lookup=accepted *2
+  test_missing_history_does_not_authorize_a_retry[answer3]
+    M09 :1::2:legendflow 53 send=accepted, 58 lookup=accepted for another key *2
+  test_missing_history_does_not_authorize_a_retry[answer4]
+  test_missing_history_does_not_authorize_a_retry[answer5]
+    M09 :1::2:legendflow 53 send=accepted, 58 lookup=accepted *2
+  test_replay_before_enqueue_uses_provider_key_in_recovery[1]
+  test_replay_before_enqueue_uses_provider_key_in_recovery[unexpected]
+  test_replay_before_enqueue_uses_provider_key_in_recovery[]
+    M09 :1::2:legendflow 68 send=accepted, 76 lookup=accepted
+  test_recovery_unknown_and_new_process_cannot_dispatch_replayed_job
+    M09 :1::2:legendflow 88 lookup=unknown, 92 lookup=unknown
+  test_preexisting_job_is_lookup_only_even_if_original_volume_is_intact
+    M09 :1::2:legendflow 101 lookup=unknown
+  test_volume_switch_between_prepare_and_claim
+    M09 :1::2:legendflow 118 lookup=unknown
+  test_replaying_with_a_new_id_cannot_claim_an_attempted_provider_key
+    M09 :1::2:legendflow 127 send=accepted, 132 lookup=accepted
+  test_rebuilt_id_must_match_previous_provider_reference
+    M09 :1::2:legendflow 140 send=accepted, 144 lookup=accepted
+  test_recovery_hold_survives_removing_setting[False]
+  test_recovery_hold_survives_removing_setting[True]
+    M09 :1::2:legendflow 153 lookup=unknown, 161 lookup=rejected *2
+  test_consumer_retry_after_reservation_or_business_commit_failure[volume]
+  test_consumer_retry_after_reservation_or_business_commit_failure[commit]
+    M09 :1::2:legendflow 196 send=accepted
+  test_operator_timeout_during_restore_vetoes_future_send
+    M09 :1::2:legendflow 209 lookup=-, 216 lookup=unknown
+  test_upgrade_without_key_history[True]
+    M09 :1::2:legendflow 241 send=accepted, 251 lookup=accepted
+  test_upgrade_without_key_history[False]
+    M09 :1::2:legendflow 255 lookup=unknown
+  test_recovery_with_rolled_back_journal_and_202[reserved_snapshot]
+  test_recovery_with_rolled_back_journal_and_202[both]
+    M09 :1::2:legendflow 265 send=accepted, 281 lookup=unknown, 286 lookup=unknown, 289 lookup=accepted
+  test_missing_journal_at_operator_timeout_blocks_rebuild
+    M09 :1::2:legendflow 302 lookup=-, 307 lookup=unknown
+  test_shared_journal_distinguishes_two_tenant_dispatches
+    M09 :1::2:legendflow 318 send=accepted, 328 send=accepted, 330 lookup=accepted, 333 lookup=accepted
+  test_offline_cutover_keeps_old_keys_and_admits_new_work[True]
+    M09 :1::2:legendflow 351 send=accepted, 376 lookup=accepted, 381 lookup=accepted
+    M09 :3::4:legendflow 386 send=accepted
+  test_offline_cutover_keeps_old_keys_and_admits_new_work[False]
+    M09 :1::2:legendflow 376 lookup=unknown, 381 lookup=unknown
+    M09 :3::4:legendflow 386 send=accepted
+tests/modules/legendflow_delivery/test_ux5_partial_recovery.py
+  test_only_failed_member_is_sent_again_even_after_lost_response
+    M09 :1::2:legendflow setup partial:87 send=accepted
+    M09 :1::3:legendflow setup partial:87 send=rejected *5, 119 send=accepted
+    M09 :1::4:legendflow setup partial:87 send=timeout, setup partial:87 lookup=unknown *5
+  test_competing_lookup_confirms_failure_on_the_same_delivery
+    M09 :1::2:legendflow setup partial:87 send=accepted
+    M09 :1::3:legendflow setup partial:87 send=rejected *5
+    M09 :1::4:legendflow setup partial:87 send=timeout, setup partial:87 lookup=unknown *5, call:42 lookup~=rejected, 150 send=accepted
+  test_failed_lookup_and_replay_query_only_the_unknown_original
+    M09 :1::2:legendflow setup partial:87 send=accepted
+    M09 :1::3:legendflow setup partial:87 send=rejected *5
+    M09 :1::4:legendflow setup partial:87 send=timeout, setup partial:87 lookup=unknown *5, call:42 lookup~=-, call:42 lookup~=unknown, call:42 lookup~=accepted
+  test_recheck_before_enqueue_and_before_sending[command-entitlement]
+  test_recheck_before_enqueue_and_before_sending[command-expiry]
+  test_recheck_before_enqueue_and_before_sending[worker-entitlement]
+  test_recheck_before_enqueue_and_before_sending[worker-expiry]
+  test_approval_field_cannot_grant_authority_or_change_actor
+  test_server_rejects_redrive_even_if_a_hidden_job_is_submitted[20000000-0000-0000-0000-000000000001-job_not_dead_letter]
+  test_server_rejects_redrive_even_if_a_hidden_job_is_submitted[20000000-0000-0000-0000-000000000002-delivery_not_failed]
+    M09 :1::2:legendflow setup partial:87 send=accepted
+    M09 :1::3:legendflow setup partial:87 send=rejected *5
+    M09 :1::4:legendflow setup partial:87 send=timeout, setup partial:87 lookup=unknown *5
+tests/modules/legendflow_delivery/test_ux5_persistent_composition.py
+  test_concurrent_same_idempotency_key_single_effect pg
+    M09 :1::2:legendflow call:259 lookup~=unknown *2
+  test_different_payload_same_key_is_a_conflict pg
+    M09 :1::2:legendflow 289 lookup=unknown
+  test_version_conflict_rejected pg
+    M09 :1::2:legendflow 304 lookup=unknown
+  test_reconcile_commit_failure_rolls_back_command_and_audit pg
+    M09 :1::2:legendflow command:440 lookup=accepted *2
+  test_outbox_does_not_collide_when_two_actors_reuse_a_command_key[reconcile] pg
+    M09 :1::2:legendflow 487 send=timeout, 487 lookup=unknown, 497 lookup=accepted
+    M09 :1::3:legendflow 487 send=timeout, 487 lookup=unknown, 497 lookup=accepted
+    M09-status :4 515 publish=accepted
+    M09-status :5 515 publish=accepted
+    M09-status :6 515 publish=accepted
+    M09-status :7 515 publish=accepted
+    M09-status :8 515 publish=accepted
+    M09-status :9 515 publish=accepted
+  test_outbox_does_not_collide_when_two_actors_reuse_a_command_key[webhook] pg
+    M09 :1::2:legendflow 487 send=timeout, 487 lookup=unknown
+    M09 :1::3:legendflow 487 send=timeout, 487 lookup=unknown
+    M09-status :4 515 publish=accepted
+    M09-status :5 515 publish=accepted
+    M09-status :6 515 publish=accepted
+    M09-status :7 515 publish=accepted
+    M09-status :8 515 publish=accepted
+    M09-status :9 515 publish=accepted
+  test_routed_two_members_recover_original_without_resend pg
+    M09 :1::2:legendflow 533 send=accepted
+    M09 :1::3:legendflow 533 send=timeout, 533 lookup=unknown, 547 lookup~=accepted
+    M09-status :4 564 publish=accepted
+    M09-status :5 564 publish=accepted
+    M09-status :6 564 publish=accepted
+    M09-status :7 564 publish=accepted
+    M09-status :8 564 publish=accepted
+  test_version_race_with_distinct_keys_rejects_one_writer pg
+    M09 :1::2:legendflow call:610 lookup~=unknown *2
+  test_reconciliation_wins_during_failed_send_authorization pg
+    M09 :1::2:legendflow denied:784 lookup=accepted
+  test_send_raises_timeout_preserves_lookup_only_recovery pg
+    M09 :1::2:legendflow 808 send=-, 808 lookup=-, 817 lookup=accepted
+  test_http_lookup_timeout_allows_same_command_after_restart pg
+    M09 :1::2:legendflow 829 send=timeout, 829 lookup=unknown, 837 lookup~=-, 847 lookup~=accepted
+  test_unknown_after_stop_still_resolves_original_without_resending[withdrawal] pg
+  test_unknown_after_stop_still_resolves_original_without_resending[revocation] pg
+  test_unknown_after_stop_still_resolves_original_without_resending[expiry] pg
+    M09 :1::2:legendflow 869 send=timeout, 869 lookup=unknown, 885 lookup=accepted
+  test_attempt_times_follow_authorization_and_the_actual_provider_call[send] pg
+    M09 :1::2:legendflow 920 send=accepted
+  test_attempt_times_follow_authorization_and_the_actual_provider_call[lookup] pg
+    M09 :1::2:legendflow 920 send=timeout, 920 lookup=accepted
+  test_attempt_times_follow_authorization_and_the_actual_provider_call[reconcile] pg
+    M09 :1::2:legendflow 920 send=timeout, 920 lookup=unknown, 926 lookup=accepted
+  test_worker_crash_after_send_recovers_lease_by_lookup_only pg
+    M09 :1::2:legendflow 961 send=accepted, 977 lookup=accepted
+  test_rebuilt_http_redrive_rechecks_deadline_and_records_latest_send_decision pg
+    M09 :1::2:legendflow 1000 send=rejected *5, 1045 send=accepted
+  test_provider_round_trips_do_not_hold_a_postgres_transaction pg
+    M09 :1::2:legendflow 1132 send=accepted
+  test_webhook_commit_failure_does_not_burn_nonce_or_receipt pg
+    M09 :1::2:legendflow 1148 send=accepted
+  test_timeout_reference_survives_empty_lookup_and_refuses_replacement pg
+    M09 :1::2:legendflow 1201 send=timeout, 1201 lookup=unknown, 1209 lookup=accepted, 1213 lookup=accepted
+  test_interrupted_timeout_lookup_preserves_reference_before_restart pg
+    M09 :1::2:legendflow 1229 send=timeout, 1229 lookup=-, 1239 lookup=accepted
+  test_unrelated_rejection_cannot_make_unknown_retryable[worker] pg
+    M09 :1::2:legendflow 1256 send=timeout, 1256 lookup=unknown, 1265 lookup=rejected, 1275 lookup=accepted
+  test_unrelated_rejection_cannot_make_unknown_retryable[operator] pg
+    M09 :1::2:legendflow 1256 send=timeout, 1256 lookup=unknown, 1267 lookup=rejected, 1275 lookup=accepted
+  test_configured_platform_http_reauthenticates_and_recovers_the_original_record pg
+  test_platform_discovery[test-configured] pg
+    M09 :1::2:legendflow _seed_unknown_delivery:1389 send=timeout, _seed_unknown_delivery:1389 lookup=unknown, _assert_platform_recovery:1425 lookup~=accepted
+  test_platform_discovery[test-no-host] pg
+  test_platform_discovery[test-no-resolver] pg
+  test_platform_discovery[test-mixed] pg
+  test_platform_discovery[test-synthetic] pg
+    M09 :1::2:legendflow _seed_unknown_delivery:1389 send=timeout, _seed_unknown_delivery:1389 lookup=unknown
+  test_platform_discovery[development-configured] pg
+    M09 :1::2:legendflow _seed_unknown_delivery:1389 send=timeout, _seed_unknown_delivery:1389 lookup=unknown, _assert_platform_recovery:1425 lookup~=accepted
+  test_platform_discovery[development-no-host] pg
+  test_platform_discovery[development-no-resolver] pg
+  test_platform_discovery[development-mixed] pg
+  test_platform_discovery[development-synthetic] pg
+    M09 :1::2:legendflow _seed_unknown_delivery:1389 send=timeout, _seed_unknown_delivery:1389 lookup=unknown
+  test_platform_discovery[production-configured] pg
+    M09 :1::2:legendflow _seed_unknown_delivery:1389 send=timeout, _seed_unknown_delivery:1389 lookup=unknown, _assert_platform_recovery:1425 lookup~=accepted
+  test_platform_discovery[production-no-host] pg
+  test_platform_discovery[production-no-resolver] pg
+    M09 :1::2:legendflow _seed_unknown_delivery:1389 send=timeout, _seed_unknown_delivery:1389 lookup=unknown
+tests/modules/legendflow_delivery/test_ux5_postgres_recovery.py
+  test_inbox_ordering_after_restart_distinguishes_contract_from_entitlement pg +
+    nothing
+  test_two_process_recovery_reads_back_full_delivery_attempt_receipt_and_job_state pg +
+  test_redispatch_after_restart_skips_the_already_created_delivery pg +
+    M09 :1::2:legendflow _dispatch_and_deliver:76 send#1=accepted
+  test_unknown_outcome_after_restart_looks_up_the_original_record_before_resending pg +
+    M09 :1::2:legendflow _dispatch_with_provider_timeout:182 send#1=timeout, _dispatch_with_provider_timeout:182 lookup#1=unknown, _reconcile_unknown_after_restart:221 lookup#2=accepted
+tests/modules/legendflow_delivery/test_ux5_postgres_repository.py
+  test_rebuilt_repository_reads_back_every_stored_record pg +
+    M09 :1::2:legendflow 177 send=accepted
+    M09 :1::2:line 177 send=accepted
+    M09 :1::3:legendflow 177 send=timeout, 177 lookup=unknown, 186 lookup=accepted
+    M09-status :4 188 publish=accepted
+    M09-status :5 188 publish=accepted
+  test_failed_receipt_commit_leaves_no_partial_write[idempotency_record] pg
+  test_failed_receipt_commit_leaves_no_partial_write[outbox] pg
+    M09 :1::2:legendflow 266 send=accepted
+    M09 :1::3:legendflow 266 send=accepted
+    M09 :1::2:line 266 send=accepted
+  test_two_workers_racing_for_the_same_jobs_send_each_message_once[False] pg
+    M09 :1::2:legendflow <lambda>:332 send~=accepted
+    M09 :1::3:legendflow <lambda>:332 send~=accepted
+    M09 :1::2:line <lambda>:332 send~=accepted
+  test_two_workers_racing_for_the_same_jobs_send_each_message_once[True] pg
+    M09 :1::2:legendflow 326 send=timeout, 326 lookup=unknown, <lambda>:332 lookup~=accepted
+    M09 :1::3:legendflow 326 send=timeout, 326 lookup=unknown, <lambda>:332 lookup~=accepted
+    M09 :1::2:line 326 send=timeout, 326 lookup=unknown, <lambda>:332 lookup~=accepted
+  test_job_taken_over_before_processing_does_not_stop_the_batch[rival-False] pg
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::2:line 384 send=accepted
+    M09 :1::3:legendflow 392 send=accepted
+    or
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::3:legendflow 384 send=accepted
+    M09 :1::2:line 392 send=accepted
+    or
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::3:line 384 send=accepted
+    M09 :1::3:legendflow 392 send=accepted
+  test_job_taken_over_before_processing_does_not_stop_the_batch[rival-True] pg
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::2:line 384 send=accepted
+    M09 :1::3:legendflow take_over:381 send=accepted
+    or
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::3:legendflow 384 send=accepted
+    M09 :1::2:line take_over:381 send=accepted
+    or
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::3:line 384 send=accepted
+    M09 :1::3:legendflow take_over:381 send=accepted
+  test_job_taken_over_before_processing_does_not_stop_the_batch[slow-False] pg
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::2:line 384 send=accepted
+    M09 :1::3:legendflow 392 send=accepted
+    or
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::3:legendflow 384 send=accepted
+    M09 :1::2:line 392 send=accepted
+    or
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::3:line 384 send=accepted
+    M09 :1::3:legendflow 392 send=accepted
+  test_job_taken_over_before_processing_does_not_stop_the_batch[slow-True] pg
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::2:line 384 send=accepted
+    M09 :1::3:legendflow take_over:381 send=accepted
+    or
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::3:legendflow 384 send=accepted
+    M09 :1::2:line take_over:381 send=accepted
+    or
+    M09 :1::2:legendflow 384 send=accepted
+    M09 :1::3:line 384 send=accepted
+    M09 :1::3:legendflow take_over:381 send=accepted
+  test_job_taken_over_during_the_send_keeps_the_new_holders_result pg
+    M09 :1::2:legendflow 411 send=accepted
+    M09 :1::2:line 411 send=accepted
+    M09 :1::3:legendflow 411 send=accepted, finish_first:407 lookup=accepted
+    or
+    M09 :1::2:legendflow 411 send=accepted
+    M09 :1::3:legendflow 411 send=accepted
+    M09 :1::2:line 411 send=accepted, finish_first:407 lookup=accepted
+    or
+    M09 :1::2:legendflow 411 send=accepted
+    M09 :1::3:line 411 send=accepted
+    M09 :1::3:legendflow 411 send=accepted, finish_first:407 lookup=accepted
+  test_slow_first_send_does_not_expire_the_rest_of_the_batch pg
+    M09 :1::2:legendflow 440 send=accepted
+    M09 :1::3:legendflow 440 send=accepted
+    M09 :1::2:line 440 send=accepted
+  test_event_taken_over_before_publishing_is_left_to_its_new_holder[rival] pg
+  test_event_taken_over_before_publishing_is_left_to_its_new_holder[slow] pg
+    M09-status :1 467 publish=accepted
+    M09-status :2 467 publish=accepted
+    M09-status :3 475 publish=accepted
+  test_event_taken_over_while_publishing_keeps_the_new_holders_lease[None-rival] pg
+  test_event_taken_over_while_publishing_keeps_the_new_holders_lease[None-slow] pg
+    M09-status :1 494 publish=accepted
+    M09-status :2 494 publish=accepted
+    M09-status :3 494 publish=accepted
+  test_event_taken_over_while_publishing_keeps_the_new_holders_lease[timeout-rival] pg
+  test_event_taken_over_while_publishing_keeps_the_new_holders_lease[timeout-slow] pg
+    M09-status :1 494 publish=-
+    M09-status :2 494 publish=-
+    M09-status :3 494 publish=-
+  test_event_taken_over_while_publishing_keeps_the_new_holders_lease[unknown-rival] pg
+  test_event_taken_over_while_publishing_keeps_the_new_holders_lease[unknown-slow] pg
+    M09-status :1 494 publish=-, 494 lookup=not_found
+    M09-status :2 494 publish=-, 494 lookup=not_found
+    M09-status :3 494 publish=-, 494 lookup=not_found
+  test_every_event_is_published_under_a_full_lease pg
+    M09-status :1 515 publish=accepted
+    M09-status :2 515 publish=accepted
+    M09-status :3 515 publish=accepted
+  test_storage_failure_during_a_batch_is_not_a_lost_lease pg
+    M09 :1::2:legendflow <lambda>:527 send=accepted
+    M09 :1::3:legendflow <lambda>:527 send=accepted
+    M09 :1::2:line <lambda>:527 send=accepted
+    M09-status :4 <lambda>:529 publish=accepted
+    M09-status :5 <lambda>:529 publish=accepted
+    M09-status :6 <lambda>:529 publish=accepted
+    M09-status :7 <lambda>:529 publish=accepted
+    M09-status :8 <lambda>:529 publish=accepted
+    M09-status :9 <lambda>:529 publish=accepted
+  test_other_errors_still_stop_the_batch[error0]
+  test_other_errors_still_stop_the_batch[error1]
+  test_other_errors_still_stop_the_batch[error2]
+  test_other_errors_still_stop_the_batch[error3]
+  test_other_errors_still_stop_the_batch[error4]
+    M09-status :1 564 publish=-
+tests/modules/legendflow_delivery/test_ux5_redrive_preflight.py
+  test_expiry_removes_action_and_dead_letter_details_and_blocks_direct_post
+  test_unreadable_report_and_unavailable_authorities_leave_no_retry
+  test_report_lookup_cannot_outlive_content_or_switch_supporting_versions
+  test_right_suspended_during_report_read_blocks_retry_before_event_arrives
+  test_late_delivery_receipt_wins_during_preflight
+    M09 :1::2:legendflow setup failed_delivery:45 send=rejected *5
+  test_only_authorized_current_command_retries_original_once_with_newer_report_present
+    M09 :1::2:legendflow 238 send=accepted
+    M09 :3::4:legendflow setup failed_delivery:45 send=rejected *5, 275 send=accepted
+  test_link_breaking_after_acceptance_still_blocks_worker_send
+    M09 :1::2:legendflow setup failed_delivery:45 send=rejected *5
+tests/modules/legendflow_delivery/test_ux5_remaining_delivery_flows.py
+  test_original_and_necessary_notice_have_separate_receipts[False-withdrawn]
+    M09 :1::2:legendflow 44 send=accepted
+    M09 withdrawn_notice::1::2 61 send=timeout, 61 lookup=unknown, 64 lookup=accepted
+  test_original_and_necessary_notice_have_separate_receipts[False-corrected]
+    M09 :1::2:legendflow 44 send=accepted
+    M09 corrected_notice::1::2 61 send=timeout, 61 lookup=unknown, 64 lookup=accepted
+  test_original_and_necessary_notice_have_separate_receipts[True-withdrawn]
+    M09 :1::2:legendflow 44 send=accepted
+    M09 withdrawn_notice::1::2 61 send=timeout, 61 lookup=unknown, 64 lookup=accepted
+  test_original_and_necessary_notice_have_separate_receipts[True-corrected]
+    M09 :1::2:legendflow 44 send=accepted
+    M09 corrected_notice::1::2 61 send=timeout, 61 lookup=unknown, 64 lookup=accepted
+  test_no_notice_after_opt_out_or_unconfirmed_send
+    M09 :1::2:legendflow 86 send=accepted
+  test_only_failed_notice_redriven_for_former_recipient
+    M09 :1::2:legendflow 201 send=accepted
+    M09 :1::3:legendflow 201 send=accepted
+    M09 corrected_notice::1::2 217 send=accepted
+    M09 corrected_notice::1::3 217 send=rejected *5, 234 send=accepted
+    or
+    M09 :1::2:legendflow 201 send=accepted
+    M09 :1::3:legendflow 201 send=accepted
+    M09 corrected_notice::1::3 217 send=accepted
+    M09 corrected_notice::1::2 217 send=rejected *5, 234 send=accepted
+  test_retained_history_detail_is_visible_only_to_former_recipient
+    M09 :1::2:legendflow 306 send=accepted
+tests/modules/legendflow_delivery/test_ux5_report_eligibility.py
+  test_member_joining_after_publication_can_read_shared_report_without_delivery
+    M09 :1::2:legendflow 58 send~=accepted
+  test_another_signed_service_does_not_match_an_active_right
+    M09 :1::2:legendflow setup published:122 send~=accepted
+tests/modules/legendflow_delivery/test_ux5_restore_delivery.py
+  test_restore_before_first_attempt[None]
+    M09 :1::2:legendflow 28 send=accepted, 36 lookup=accepted
+  test_restore_before_first_attempt[reply1]
+    M09 :1::2:legendflow 28 send=accepted, 36 lookup=-, 43 lookup=-
+  test_restore_before_first_attempt[reply2]
+    M09 :1::2:legendflow 28 send=accepted, 36 lookup=rejected, 43 lookup=rejected
+  test_restore_before_first_attempt[reply3]
+    M09 :1::2:legendflow 28 send=accepted, 36 lookup=accepted, 43 lookup=accepted
+  test_restore_before_first_attempt[reply4]
+    M09 :1::2:legendflow 28 send=accepted, 36 lookup=unknown, 43 lookup=unknown
+  test_restore_before_first_attempt[reply5]
+    M09 :1::2:legendflow 28 send=accepted, 36 lookup=-, 43 lookup=-
+  test_restore_before_first_attempt[reply6]
+    M09 :1::2:legendflow 28 send=accepted, 36 lookup=rejected for another key, 43 lookup=rejected for another key
+  test_restore_before_first_attempt[reply7]
+    M09 :1::2:legendflow 28 send=accepted, 36 lookup=accepted for another key, 43 lookup=accepted for another key
+  test_restore_contradictory_rejection_cannot_unlock_send
+    M09 :1::2:legendflow 57 send=accepted, 60 lookup=rejected, 62 lookup=rejected, 66 lookup=rejected
+  test_lookup_error_cannot_fabricate_original_send_timeout
+    M09 :1::2:legendflow 79 send=unknown, 79 lookup=unknown, 87 lookup=unknown, 87 lookup=accepted, 87 lookup=rejected
+  test_failed_backup_lookup_does_not_authorize_new_send[reply0-False]
+    M09 :1::2:legendflow 111 send=rejected, 116 send=timeout, 116 lookup=unknown, 119 lookup=unknown, 121 lookup=unknown
+  test_failed_backup_lookup_does_not_authorize_new_send[reply0-True]
+    M09 :1::2:legendflow 106 send=accepted
+    M09 withdrawn_notice::1::2 111 send=rejected, 116 send=timeout, 116 lookup=unknown, 119 lookup=unknown, 121 lookup=unknown
+  test_failed_backup_lookup_does_not_authorize_new_send[reply1-False]
+    M09 :1::2:legendflow 111 send=rejected, 116 send=timeout, 116 lookup=unknown, 119 lookup=rejected for another key, 121 lookup=rejected for another key
+  test_failed_backup_lookup_does_not_authorize_new_send[reply1-True]
+    M09 :1::2:legendflow 106 send=accepted
+    M09 withdrawn_notice::1::2 111 send=rejected, 116 send=timeout, 116 lookup=unknown, 119 lookup=rejected for another key, 121 lookup=rejected for another key
+  test_confirmed_webhook_survives_restore
+    M09 :1::2:legendflow 136 send=timeout, 136 lookup=unknown, 143 lookup=rejected, 145 lookup=rejected
+  test_restore_resolves_before_suppression[expiry]
+  test_restore_resolves_before_suppression[terminated]
+  test_restore_resolves_before_suppression[withdrawn]
+  test_restore_resolves_before_suppression[corrected]
+    M09 :1::2:legendflow 162 send=accepted, 170 lookup=accepted
+  test_immediate_lookup_validation[invalid-unknown]
+    M09 :1::2:legendflow 187 send=invalid, 187 lookup=accepted
+  test_immediate_lookup_validation[timeout-accepted]
+    M09 :1::2:legendflow 187 send=timeout, 187 lookup=accepted
+  test_dead_letter_redrive_cannot_reuse_rejection_after_restore
+    M09 :1::2:legendflow 201 send=rejected *5, redrive:213 send=timeout, redrive:213 lookup=unknown, 218 lookup=unknown, redrive:213 lookup=unknown
+  test_unavailable_journal_cannot_suppress_or_send
+    M09 :1::2:legendflow 234 lookup=unknown
+  test_acceptance_veto_precedes_outbox_commit
+    M09 :1::2:legendflow 261 send=accepted, 266 lookup=rejected, 269 lookup=accepted
+  test_second_confirmation_matches_bound_reference_without_key_echo
+    M09 :1::2:legendflow 281 send=timeout, 281 lookup=unknown, 285 lookup=accepted *2
+  test_invalid_send_reference_requires_keyed_confirmation[   ]
+  test_invalid_send_reference_requires_keyed_confirmation[7]
+  test_invalid_send_reference_requires_keyed_confirmation[invalid2]
+  test_invalid_send_reference_requires_keyed_confirmation[None]
+    M09 :1::2:legendflow 307 send=accepted, 307 lookup=accepted, 311 lookup=accepted
+tests/modules/recovery/probe_ux5_open_gaps.py
+  test_g18_a_delivery_sent_after_the_backup_is_looked_up_before_sending[original]
+    M09 :1::2:legendflow 45 send=accepted, 62 lookup=accepted
+  test_g18_a_delivery_sent_after_the_backup_is_looked_up_before_sending[unknown]
+    M09 :1::2:legendflow 45 send=accepted, 62 lookup=unknown, 71 lookup=accepted
+  test_g18_a_delivery_sent_after_the_backup_is_looked_up_before_sending[wrong_key]
+    M09 :1::2:legendflow 45 send=accepted, 62 lookup=accepted for another key, 71 lookup=accepted
+  test_g18_a_delivery_sent_after_the_backup_is_looked_up_before_sending[wrong_reference]
+    M09 :1::2:legendflow 45 send=accepted, 62 lookup=accepted, 71 lookup=accepted
+test_gaps.py
+  test_g1_model_common_report_readable_without_test_authority
+    M09 :1::2:legendflow 40 send~=accepted
+  test_g2_sales_can_query_customer_deliveries_with_adoption_field
+    M09 :1::2:legendflow 49 send~=accepted
+  test_g3_supervisor_can_list_dead_letter_deliveries_over_http
+    M09 :1::2:legendflow 60 send~=accepted
+  test_g4b_expired_dead_letter_omits_redrive_action
+    M09 :1::2:legendflow 95 send=rejected *5
+  test_g4c_redrive_blocks_unreadable_report_at_command_time
+    M09 :1::2:legendflow 121 send=rejected *5
+  test_g5_withdrawal_creates_separate_notice_delivery
+    M09 :1::2:legendflow 141 send~=accepted
+    M09 withdrawn_notice::1::2 145 send~=accepted
+  test_g6_deliveries_supports_publication_id_filter
+    M09 :1::2:legendflow 157 send~=accepted
+    M09 :3::4:legendflow 158 send~=accepted
+  test_g7_terminated_member_receives_withdrawal_notice
+    M09 :1::2:legendflow 166 send~=accepted
+    M09 withdrawn_notice::1::2 172 send~=accepted
+  test_g8_report_access_distinguishes_denial_reasons
+    M09 :1::2:legendflow 186 send~=accepted
+    M09 :1::3:legendflow 186 send~=accepted
+  test_g9_terminated_member_has_historical_access_policy_response
+    M09 :1::2:legendflow 208 send~=accepted
 """
 # The tests in which two workers compete without a fixed order.
 RACES = {"test_cross_process_physical_journal_race_publishes_once", "test_cross_process_stale_confirmed_not_sent_resends_once",
@@ -893,7 +1678,9 @@ def module_of(row):
 
 
 def stages(row):
-    """What the product asked in one test about each original, one line for each, in the order in which it asked."""
+    """What the product asked in one test about each original: one line for each, with its questions in their order.
+
+    The lines are sorted by their questions, because the order of several members is left to random IDs."""
     names, asked = {}, {}
     test = row["node"].partition("::")[2].partition("[")[0]
     calls = row["traffic"]
@@ -901,14 +1688,16 @@ def stages(row):
         # Here two workers compete. The one that publishes counts as the first, so that only what each of them did can differ.
         first = next((c["process"] for c in calls if c["process"] and c["op"] != "lookup"), 0)
         calls = [dict(c, process=c["process"] and 1 + (c["process"] != first)) for c in calls]
-        calls.sort(key=lambda c: c["process"] or c["op"] == "lookup" and c["thread"] == "other")
+        calls.sort(key=lambda c: (c["process"], not c["process"] and c["op"] == "lookup"))
     for c in calls:
-        key = UUID.sub(lambda m: ":" + str(names.setdefault(m[0], len(names) + 1)), c["key"])
         place = ("" if c["phase"] == "call" else c["phase"] + " ") + str(c["at"]).removeprefix(test + ":")
-        asked.setdefault(f"{c['port']} {key}", []).append(
+        asked.setdefault((c["port"], str(c["key"])), []).append(
             f"{place} {c['op']}{'~' * (c['thread'] != 'test')}{'#%d' % c['process'] if c['process'] else ''}={c['answer'] or '-'}")
-    return [key + " " + ", ".join(step + (f" *{n}" if n > 1 else "") for step, n in
-                                  ((step, len(list(run))) for step, run in itertools.groupby(steps))) for key, steps in asked.items()]
+    lines = [(port, ", ".join(step + (f" *{n}" if n > 1 else "") for step, n in
+                              ((step, len(list(run))) for step, run in itertools.groupby(steps))), UUID.sub(":", key), key)
+             for (port, key), steps in asked.items()]
+    return [f"{port} {UUID.sub(lambda m: ':' + str(names.setdefault(m[0], len(names) + 1)), key)} {steps}"
+            for port, steps, _, key in sorted(lines)]
 
 
 def check_traffic(row):
@@ -918,43 +1707,45 @@ def check_traffic(row):
     require(children["spawned"] == children["watched"], f"traffic of a process not observed: {children}")
     require(all(f"{c['port']} {c['op']}" in OPS and c["key"] and type(c["key"]) is str and c["thread"] in ("test", "other")
                 and c["phase"] in ("setup", "call", "teardown") and c["process"] in range(children["watched"] + 1) for c in calls), "traffic")
-    last = {}
+    said, last = {}, {}
     for c in calls:
-        key, op = (c["port"], c["key"]), c["op"]
-        said = last.setdefault(key, {})
-        # An original whose result is unknown is looked up. It goes out again only when that says it never arrived.
-        if op == "republish":
-            require(said.get((c["process"], c["thread"])) == "confirmed_not_sent", f"published again without a confirmation: {key[1]}")
-        said[c["process"], c["thread"]] = c["answer"]
+        key, worker = (c["port"], c["key"]), (c["port"], c["key"], c["process"], c["thread"])
+        # An original whose result is unknown is looked up. It goes out again only once it is certain that it never arrived:
+        # M08 needs the confirmation of its broker, M09 a refusal. Two tenants may use one key, and do so in one test.
+        if c["op"] == "publish" and c["port"] == "M08":
+            require("publish" not in last.get(key, {}), f"published twice: {key[1]}")
+        if c["op"] == "republish":
+            require(said.get(worker) == "confirmed_not_sent", f"published again without a confirmation: {key[1]}")
+        if c["op"] == "send" and key in last and "test_shared_journal_distinguishes_two_tenant_dispatches" not in row["node"]:
+            require(last[key]["answer"] == "rejected", f"sent again without a refusal: {key[1]}")
+        said[worker] = c["answer"]
+        last[key] = {**last.get(key, {}), c["op"]: True, "answer": c["answer"]}
     case = case_of(row["node"])
     if case:
         # The same calls as they reached the fake channel.
         seen = [(c["op"], c["key"], c["thread"]) for c in calls if c["port"] == "M09" and c["phase"] == "call"]
         require(seen == [(e["op"], e["key"], e["thread"]) for e in row["effects"]], "traffic differs from the effects")
-    if module_of(row):
-        expected = expected_traffic().get(row["node"], SimpleNamespace(pg=row["pg"], children=0, either=[[]]))
-        require((row["pg"], children["watched"]) == (expected.pg, expected.children), "traffic of another test")
-        require(stages(row) in expected.either, f"traffic {stages(row)}, expected {' or '.join(map(str, expected.either))}")
+    expected = expected_traffic().get(row["node"], SimpleNamespace(pg=row["pg"], spawns=False, either=[[]]))
+    require((row["pg"], children["watched"] > 0) == (expected.pg, expected.spawns), "traffic of another test")
+    require(stages(row) in expected.either, f"traffic {stages(row)}, expected {' or '.join(map(str, expected.either))}")
 
 
 @functools.cache
 def expected_traffic():
     """TRAFFIC by test."""
-    found, names, file = {}, [], None
+    found, names, file, done = {}, [], None, True
     for line in TRAFFIC.strip("\n").splitlines():
         text, depth = line.strip(), len(line) - len(line.lstrip())
         if depth == 0:
-            file = text
+            file = text.removeprefix("test_gaps.py")
         elif depth == 2:
-            if names and names[-1].either != [[]]:
-                names = []
-            name, pg, children = re.fullmatch(r"(.*?)( pg)?(?: \+(\d+))?", text).groups()
-            names.append(SimpleNamespace(pg=bool(pg), children=int(children or 0), either=[[]]))
+            name, pg, spawns = re.fullmatch(r"(.*?)( pg)?( \+)?", text).groups()
             require(f"{file}::{name}" not in found, "TRAFFIC names a test twice: " + name)
+            names = ([] if done else names) + [SimpleNamespace(pg=bool(pg), spawns=bool(spawns), either=[[]])]
             found[f"{file}::{name}"] = names[-1]
-        else:
-            for one in names:
-                one.either.append([]) if text == "or" else one.either[-1].append(text)
+        for one in names if depth == 4 and text != "nothing" else []:
+            one.either.append([]) if text == "or" else one.either[-1].append(text)
+        done = depth != 2
     return found
 
 
@@ -972,7 +1763,7 @@ def expected_sums(name):
     counts = [list(map(asked, t.either)) for t in tests]
     return [(sum(t.either != [[]] for t in tests),) * 2,
             *[tuple(sum(pick(c[op] for c in either) for either in counts) for pick in (min, max)) for op in OPS],
-            (sum(t.children for t in tests),) * 2]
+            (sum(t.spawns for t in tests), float("inf"))]
 
 
 def step_problem(row):
