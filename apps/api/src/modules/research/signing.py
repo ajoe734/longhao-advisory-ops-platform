@@ -254,8 +254,8 @@ class SigningView:
                 state = "exception"
             elif any(status in {"accepted", "sent"} for status in states):
                 state = "in_progress"
-            elif count["delivered"] and "queued" not in states:
-                state = "delivered"
+            elif count["delivered"]:
+                state = "in_progress" if "queued" in states else "delivered"
             elif reading["state"] in {"withdrawn", "corrected"} or (states and count["stopped"] == len(states)):
                 state = "stopped"
             elif reading["state"] != "readable":
@@ -343,10 +343,13 @@ def decision_stop(world: SyntheticWorld, version) -> tuple[str, str, str] | None
 
 def replaced_package(world: SyntheticWorld, version) -> bool:
     """A later revision answers for this research now. Repairing the old one must not release it."""
-    return world.modules["M07"].repository.read(lambda state: any(
-        row.tenant_id == version.tenant_id and row.report_id == version.report_id
-        and row.version_number > version.version_number and row.status != "withdrawn"
-        for row in state.versions.values()))
+    return world.modules["M07"].repository.read(lambda state: has_newer_version(state, version))
+
+
+def has_newer_version(state, version) -> bool:
+    return any(row.tenant_id == version.tenant_id and row.report_id == version.report_id
+               and row.version_number > version.version_number and row.status != "withdrawn"
+               for row in state.versions.values())
 
 
 class ReplacedPackageGuard:

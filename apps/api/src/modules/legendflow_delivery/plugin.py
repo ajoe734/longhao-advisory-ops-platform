@@ -72,8 +72,17 @@ class SyntheticReportEligibility:
         self.world = world
 
     @staticmethod
-    def _signed_report(state, tenant, version_id, now) -> ReportVersion | None:
+    def _signed_report(state, tenant, version_id, now, *, dispatch=False) -> ReportVersion | None:
         report = state.versions.get((tenant, version_id))
+        if dispatch and report:
+            from modules.research.signing import has_newer_version
+
+            # Use the same snapshot for the signature and replacement checks.
+            # Existing member history keeps its own withdrawal rules.
+            if has_newer_version(state, report):
+                return None
+            if report.status == "signed" and now < report.valid_from:
+                raise DependencyUnavailableError("report validity period has not started")
         if (not report or (report.tenant_id, report.id) != (tenant, version_id)
                 or report.status != "signed" or report.research_intake_only is not False
                 or not report.valid_from <= now < report.valid_until
@@ -254,24 +263,16 @@ class SyntheticReportEligibility:
         member = modules["M01"].repository.read(lambda state: state.customers.get((tenant, customer)))
         if not member or (member.tenant_id, member.id, member.status) != (tenant, customer, "active"):
             return None
+        dispatch = signal is not None or supporting
+        report = modules["M07"].repository.read(
+            lambda state: self._signed_report(state, tenant, report_version_id, now, dispatch=dispatch))
+        if report is None:
+            return None
         publishing = self.world.service("M08", "service")
-        if signal or supporting:
-            from modules.research.signing import replaced_package
-
-            # New sends (including supervised redrive) need current supporting
-            # evidence. Existing member history keeps its original read rules.
-            basis = modules["M07"].repository.read(lambda state: state.versions.get((tenant, report_version_id)))
-            if not basis or replaced_package(self.world, basis):
-                return None
-            if basis.status == "signed" and now < basis.valid_from:
-                raise DependencyUnavailableError("report validity period has not started")
+        if dispatch:
             # A local facade keeps concurrent member queries and workers unchanged.
             publishing = copy(publishing)
             publishing.report_bundles = _DispatchBundles(publishing.report_bundles)
-        report = modules["M07"].repository.read(
-            lambda state: self._signed_report(state, tenant, report_version_id, now))
-        if report is None:
-            return None
         kind = self._scope(report, customer, now)
         if kind is None:
             return None

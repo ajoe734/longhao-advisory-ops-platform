@@ -205,6 +205,10 @@ def test_exhausted_preflight_is_visible_and_only_original_can_be_redriven(platfo
         job, = state.jobs.values()
         assert job.status == "dead_letter" and job.attempt_count == 5
         assert not state.provider_pending and not state.attempts
+        outcome = desk.outcome(version)
+        item, = outcome["delivery"]["items"]
+        assert outcome["reading"]["state"] == "blocked"
+        assert item["state"] == "exception" and item["failed"] == 1
         before = _work(service)
         denied = _redrive(desk.seed, job, "preflight-still-down")
         assert denied.status_code == 409 and denied.json()["code"] == "report_not_readable"
