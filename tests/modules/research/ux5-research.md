@@ -1501,3 +1501,14 @@ git diff --check origin/dev...HEAD
 | D | e09fe5a6cd9b51c10b53929cdf9549c3c2773fb5，15 過、2 敗、196 未選，exit 1。僅 test_review_recovery_lookup 的 verified-failed、failed-verified 仍失敗，結果同 A。早到、批次原收據、資格中斷、異文、越權及相符成功均過。文件、契約與 SQL 語法 exit 0（372 操作、723 schemas、82 事件、676 正例、681 反例，14 檔 2819 筆 SQL）。git diff --check origin/dev...HEAD 於 95593d11 通過。 |
 | operational_acceptance_sha | 未交審。待第 3 項修復、完整回歸、同候選獨審、CI、合併及營運驗收。真供應商、正式設定、簽署方式及覆核政策待驗。 |
 | ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 及完整流程。此 VM 未啟動開發、預覽、瀏覽器測試伺服器或 Compose。 |
+
+### 退修 3 續查（PR #681，Codex 對 f2f0e3ba 的獨審，UC-07-B）
+
+共同基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a`。沿用上方 run_research_tests、合成供應商、正式 TestClient 入口與記憶體庫快照重載。未變更產品碼、契約或 migration。
+
+| 版本 | 命令與實際結果 | 尚未通過的條件 |
+|---|---|---|
+| b00f02b8a15646c0cd7d33330cb354c32b04ddbe | `run_research_tests qa/test_ux_v5_research.py -k test_review_recovery_lookup` exit 1，2 敗、1 過、210 未選 | 恢復頁先查成功，S07.2 回 failed。恢復頁先查失敗，成功回呼卻 accepted。相符成功通過。 |
+| 75320c604ff9a8cb686c0b58674c4ebcae6bcbdd | `run_research_tests qa/test_ux_v5_research.py -k test_review_recovery_lookup_after_s07_success` exit 1，1 敗、213 未選 | 反向先在 S07.2 查得 established，重載後恢復頁查得 HTTP 200、last_lookup.state=failed，預期 unknown。後續重載與禁止單筆及批次重簽斷言尚未執行。 |
+
+兩次各有一則 Starlette 棄用警告。恢復頁的 `RecoveryService._plans` 對同版 failed 可列 replay_event，不能把矛盾結果當成確定失敗。斷點在 `apps/api/src/modules/recovery/sources.py` 的 `RecoverySources.lookup` 443–467。該檔待 Supervisor 依 §0.7 核對衝突後擴原卡範圍。保留原簽署者、職務、版本、交易指紋與合成供應商檢查，使用 M07 `SigningDesk.query_original` 的 result 決定觀察值，provider_state 僅用於辨別 unavailable。沿用原鍵與 correlation_id。保留 `recovery/service.py` 查後權限與歸屬核對，避免 M07 反查恢復庫。須覆驗逾時、同鍵重播、權限撤回、相符成功及上述兩入口順序。兩項 acceptance 狀態同上。
