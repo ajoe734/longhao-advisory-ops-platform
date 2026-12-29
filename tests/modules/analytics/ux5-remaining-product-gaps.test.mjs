@@ -516,7 +516,7 @@ test("S21.4 F5 ImprovementHandoff recovers unknown submission across version bum
   setValue(window, window.document.querySelector('input[name="observe_until"]'), "2027-02-01");
   await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "核對改善來源" && !b.disabled), window.document, "check");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
-  await waitFor(() => window.document.body.textContent.includes("送出改善提案"), window.document, "ready");
+  await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "送出改善提案" && !b.disabled), window.document, "ready");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "送出改善提案").click();
   await waitFor(() => window.document.body.textContent.includes("結果未知"), window.document, "unknown");
 
@@ -603,7 +603,7 @@ test("S21.4 F6 mature-day return comparison works after closing proposal or relo
   setValue(window, window.document.querySelector('input[name="observe_until"]'), "2027-02-03");
   await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "核對改善來源" && !b.disabled), window.document, "check");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
-  await waitFor(() => window.document.body.textContent.includes("送出改善提案"), window.document, "ready");
+  await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "送出改善提案" && !b.disabled), window.document, "ready");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "送出改善提案").click();
   await waitFor(() => window.document.body.textContent.includes("m06-return-1"), window.document, "confirmed");
   // Close proposal -> confirmed work MUST remain selectable in 既有改善觀察期比較 without resubmitting!
@@ -706,7 +706,7 @@ test("S21.4 ungrouped research improvement handoff submits M06 with null group a
     return btn && !btn.disabled;
   }, window.document, "check enabled");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
-  await waitFor(() => window.document.body.textContent.includes("送出改善提案"), window.document, "ready state");
+  await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "送出改善提案" && !b.disabled), window.document, "ready state");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "送出改善提案").click();
   await waitFor(() => window.document.body.textContent.includes("m06-work-1"), window.document, "confirmed");
   assert.equal(submitted[0].module, "M06");
@@ -897,7 +897,7 @@ test("S21.4 G13a comparison ignores stale success and error across work switch, 
   setValue(win4, win4.document.querySelector('input[name="observe_until"]'), "2027-02-03");
   await waitFor(() => [...win4.document.querySelectorAll("button")].some(b => b.textContent === "核對改善來源" && !b.disabled), win4.document, "prop check");
   [...win4.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
-  await waitFor(() => win4.document.body.textContent.includes("送出改善提案"), win4.document, "prop ready");
+  await waitFor(() => [...win4.document.querySelectorAll("button")].some(b => b.textContent === "送出改善提案" && !b.disabled), win4.document, "prop ready");
   [...win4.document.querySelectorAll("button")].find(b => b.textContent === "送出改善提案").click();
   const propSection = () => win4.document.querySelector('section[aria-label="改善觀察期比較"]');
   await waitFor(() => propSection(), win4.document, "prop compare section");

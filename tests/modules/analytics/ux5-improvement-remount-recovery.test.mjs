@@ -124,6 +124,7 @@ test("結果未知後編輯再返回，明示查回的 HTTP 本文及原鍵一�
   await until(() => !form());
   edit('[aria-describedby="analytics-range"]', snapshot.selection.start);
   await reopen();
+  await until(() => form().textContent.includes("結果未知"));
   assert.match(form().textContent, /結果未知/);
   for (const [name, value] of Object.entries(fields)) {
     assert.equal(form().elements[name].value, value);
@@ -137,6 +138,7 @@ test("結果未知後編輯再返回，明示查回的 HTTP 本文及原鍵一�
   assert.deepEqual(ui.lookups, [undefined, "true"]);
   assert.deepEqual(sent[1], sent[0]);
   await reopen();
+  await until(() => button("以原提案查回並續辦"));
   assert.ok(button("以原提案查回並續辦"));
   assert.equal(sent.length, 2);
 });
@@ -200,6 +202,7 @@ test("切換 authorized fetch 即使沿用 port 與來源也不得讀取未知�
 test("未送出已核對草稿重掛時清除", async t => {
   const ui = await mount(t);
   await ui.click("核對改善來源");
+  await until(() => ui.button("送出改善提案") && !ui.button("送出改善提案").disabled);
   await ui.reopen();
   assert.equal(ui.form().elements.measure.value, "");
   assert.equal(ui.button("送出改善提案"), undefined);
@@ -230,6 +233,7 @@ test("原鍵查回遭 403 拒絕，重開不能再重播", async t => {
   await send(ui);
   await ui.reopen();
   await ui.click("以原提案查回並續辦");
+  await until(() => ui.form().textContent.includes("權限不足"));
   assert.match(ui.form().textContent, /權限不足/);
   assert.equal(ui.button("以原提案查回並續辦"), undefined);
   await ui.reopen();

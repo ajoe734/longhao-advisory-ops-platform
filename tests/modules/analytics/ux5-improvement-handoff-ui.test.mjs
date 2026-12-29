@@ -135,11 +135,36 @@ test("合成承接只傳 DEV-18 Request，連點與確認後不重送", async t 
   const { click, sent, form, snapshot, button } = await mount(t, { submit: () => ({ state: "confirmed", work_id: "W1" }) });
   assert.deepEqual([...form().querySelectorAll("input")].map(i => i.name), Object.keys(fields));
   await click("核對改善來源");
+  await until(() => button("送出改善提案") && !button("送出改善提案").disabled);
   const submit = button("送出改善提案");
   submit.click();
   submit.click();
   await until(() => form().textContent.includes("已確認改善工作 W1"));
   assert.equal(button("送出改善提案"), undefined);
+  assert.match(sent[0].idempotency_key, /^[A-Za-z0-9._:-]{8,128}$/);
+  assert.deepEqual(sent, [{ ...fields, module: "M10", selection: snapshot.selection,
+    expected_version: 7, fingerprint: snapshot.fingerprint, idempotency_key: sent[0].idempotency_key }]);
+});
+
+test("非同步預覽未就緒零送件，啟用後連點仍恰送一筆", async t => {
+  const pending = Promise.withResolvers();
+  const { click, sent, form, snapshot, button } = await mount(t, {
+    preview: () => pending.promise,
+    submit: () => ({ state: "confirmed", work_id: "W1" }),
+  });
+  await click("核對改善來源");
+  await until(() => form().textContent.includes("正在核對完整群組與來源"));
+  assert.equal(button("送出改善提案"), undefined);
+  assert.equal(button("核對改善來源"), undefined);
+  assert.equal(sent.length, 0);
+  pending.resolve(snapshot);
+  await until(() => button("送出改善提案") && !button("送出改善提案").disabled);
+  const submit = button("送出改善提案");
+  submit.click();
+  submit.click();
+  await until(() => form().textContent.includes("已確認改善工作 W1"));
+  assert.equal(button("送出改善提案"), undefined);
+  assert.equal(sent.length, 1);
   assert.match(sent[0].idempotency_key, /^[A-Za-z0-9._:-]{8,128}$/);
   assert.deepEqual(sent, [{ ...fields, module: "M10", selection: snapshot.selection,
     expected_version: 7, fingerprint: snapshot.fingerprint, idempotency_key: sent[0].idempotency_key }]);
@@ -317,6 +342,7 @@ test("M13 使用正式 AnalyticsService 與 DEV-18 預覽，合成帳務與承�
   edit('[name="target"]', "120.55");
   await click("核對改善來源");
   await click("送出改善提案");
+  await until(() => form().textContent.includes("未接通"));
   assert.equal(sent[0].module, "M13");
   assert.equal(sent[0].target, "120.55");
   assert.equal(sent[0].fingerprint, cost.source.fingerprint);
@@ -327,6 +353,7 @@ test("M13 使用正式 AnalyticsService 與 DEV-18 預覽，合成帳務與承�
 test("改選第二筆授權依據不沿用第一筆，換版重讀不保留送出能力", async t => {
   const { click, edit, form, state, sent, button } = await mount(t, {});
   await click("核對改善來源");
+  await until(() => button("送出改善提案") && !button("送出改善提案").disabled);
   await click("關閉提案");
   edit('select[name="record"]', "1");
   await click("提出改善");
