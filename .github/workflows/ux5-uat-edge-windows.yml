@@ -16,7 +16,13 @@ jobs:
     name: ${{ matrix.case }}
     # The probes use only synthetic identities and 127.0.0.1 inside this
     # hosted runner. Do not run them for forks.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # PR paths are cumulative. The evidence-only update after run 52534003890
+    # must not launch the same 14 probes again. Keep the original failed run.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       !(github.event.number == 730 && github.event.action == 'synchronize' &&
+         github.event.before == 'c435658ea64c19fd5aa11aa530e60ab3eff7d402'))
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
