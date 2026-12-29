@@ -601,3 +601,43 @@ git diff --check d19c46b186d32c8309926b79bd62725393971951 HEAD
 | 模組與合成目標端 | f438b305 擴大篩選組 178 過，40 未選，0 略過，退出 0。涵蓋全部原 87 項、S05 及 G13a。目標端拒絕、錯承辦人、同鍵異摘要、未接通、逾時後原鍵查回、查無收據、跨租戶與撤權均保留反例。 |
 | S21.4 工作台與 HTTP | f438b305 四檔 72 過，0 敗、0 略過、0 取消，退出 0。fc93416b tsc 退出 0。含只傳授權 fetcher 的三維篩選與只讀回訪、兩期名單、帳務、品質未知、拒絕版本錯配及 403 清除舊值。jsdom 測試操作元件及查驗送出的本文，不驗證像素。 |
 | 額外前端回歸 | 初跑 1117 過、1 敗、0 略過，退出 1。成本守恆檔達 Node 預設 heap 上限而 SIGABRT。按既有成本測試指引單獨以 6144 MiB 執行該檔，570 過、0 敗、0 略過、0 取消，退出 0。未將中斷前的部分結果重複加總。 |
+| 額外後端回歸 | 4d474942 啟動的全組於修正前收集 425 案，397 過、15 敗、13 個嚴格 xfail、0 略過，退出 1。失敗均在未改動的 test_ux5_renewal_cohort_conflicts.py，事件規則 1、到期歷史 3、未核實歷史 11。修正後重跑含此檔全部案例的 178 項，不將單次全組記為通過。13 個歷史規格缺口仍按原狀記錄。 |
+
+### 6.5 宿主整合補丁實測
+
+用同庫原生、鎖定的稀疏工作樹驗證，與舊鎖定工作樹分開。共享差異只交付 [remaining-contracts.patch](../../../database/proposals/ux-v5/analytics/remaining-contracts.patch)。補丁提交 `b44cb91066c43295eae76dabc54540c9a204429d`。回復後核對乾淨，再用提交內的補丁執行 git apply --check、一般套用與反向檢查，十個共享來源檔重產的 diff 與補丁逐位元一致。下列驗證均未啟動服務、瀏覽器或容器。
+
+| 實際入口及命令 | 結果及界線 |
+| --- | --- |
+| 產生器、RBAC 與契約，執行提案 §4 的 build_contracts.py、validate_contracts.py | b44cb910 兩命令均退出 0，326 paths、362 operations、717 schemas、82 events、661 正例、672 反例。解析生成前後 OpenAPI 比較，僅 6 條 analytics 路徑、21 個 Analytics schemas 有異動。既有 schema 未刪除。 |
+| 宿主原路徑，`python -m pytest -q --tb=short qa/test_ux_v4_analytics.py "$M/test_ux5_improvement_handoff_http.py"` | 稀疏目錄初缺 project 清單，35 過、5 敗、13 錯誤。補清單後缺 audit 測試，52 過、1 敗，兩次均退出 1。補齊既有依賴，7baaa4e1 與 0a2446e2 套六檔補丁各 53 過、0 略過，退出 0。HTTP 邊界測試仍有明確注入的合成 facts，與平台宿主驗證分列。 |
+| 十檔補丁，來源測試及 DEV-25 相容性 | f438b305 加初版十檔補丁，正式入口與呼叫端 7 過。另跑 DEV-25 N01-4 遇到過期新鍵，回 409 且比 v4 多一次 lookup，原斷言失敗。只在提案中依已知政策版本區分，保留 v4 零呼叫，擴充版限定恰一次 lookup 且總寫入仍為 1。重跑 1 過。b44cb910 從乾淨狀態重套十檔，下列 8 案同跑 8 過、0 略過，退出 0。 |
+| DEV-28 原工具，`python -B tools/ux5-kpi-evidence/run_kpi.py --sources --component` | 7baaa4e1、0a2446e2 與 f438b305 補丁樹均退出 0。來源檢查保留 S01 完整六筆，等長 comparable、異長 not_comparable。元件測試各 3 過、0 略過。臨時依賴 time-machine 2.19.0，未更動 lockfile。 |
+| 另以 TestClient 呼叫套補丁的 create_app | 原 DEV-28 seed 與 observation_wave、合成銷售與財務授權，注入 AnalyticsBindings、合成 M10 及 M14 目標與 work.read。三次離線探測均退出 0。S01@1.1 預覽分母 6，版本衝突 409，改善與財務派補各逾時一次、同鍵查回各一筆且各寫一次。概覽回授權工作，成熟前 immature，成熟後核對兩期各六筆實際 ID，非財務角色沒有帳務。以生成 schema 核對概覽、預覽、送件、回條、派補及比較。此為宿主組裝及模擬承接端結果，沒有外部 provider 或正式帳務證明。 |
+
+十檔補丁套用及生成後的回歸命令如下。
+
+```sh
+python -m pytest -q --tb=short \
+  "$M/test_ux5_ledger_source_cutoff.py::test_http_cutoff_repair_snapshot_advance_authorization_and_read_only" \
+  "$M/test_ux5_source_cutoff.py::test_minimal_counterexample_post_cutoff_evidence_rejected_in_service_and_http" \
+  "$M/test_ux5_sample_source_identity.py::test_minimal_counterexample_blank_signal_version_rejected_in_http_and_service" \
+  "$M/test_ux5_analytics_subflow_behavior.py::test_e01_partial_maturity_is_observation_only_and_retains_full_cohort_until_mature" \
+  "$M/test_ux5_analytics_subflow_behavior.py::test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_and_rejects_unauthorized_or_stale" \
+  "$M/test_ux5_remaining_product_gaps.py::test_g6b_g6c_renewal_lost_and_list_price_context" \
+  "$M/test_ux5_improvement_handoff_http.py::test_extended_http_authorized_work_round_trip" \
+  qa/test_ux_v4_analytics.py::test_all_thirteen_have_period_formula_source_version_and_authorized_reference
+```
+
+### 6.6 八項交付狀態與母卡接回
+
+1. N01 五步、E01、E02、W01–W06、G1–G14 及歷次退修對照見 §6.2。
+2. 原工作、選取、兩期母體、來源與規則版本及隔離反例見 §6.3、§6.4。
+3. 既有改善、派補、工作回讀與查回零新增見 §6.4、§6.5。
+4. 收入、退款、成本、品質分列與條件不足維持未知見 N01-2、N01-5、E02。
+5. 模組呼叫端、共用恢復狀態、移除重複介面及跨卡測試注入差異見 §6.3 及接回提案。
+6. 共享變更只交補丁，實際接回與生成物由提案 §1 所列唯一寫入者處理。
+7. 已分列模組、jsdom、套補丁的宿主與替身，記錄失敗及重跑範圍。無資料庫結構變更。
+8. 新候選由 Claude 依相同 SHA 獨立審查，第一輪一次列全問題，owner 逐項回覆。快速檢查、獨審、完整 CI 與合併以 PR 及原生候選紀錄為準。
+
+`operational_acceptance_sha`、`ux_v5_acceptance_report` 均未登錄。母卡仍需 UX5-ATTRIBUTION、SERVICE、LEDGER、BONUS、MEMBER、PRICING 的正式來源，持久化承接與稽核、治理核定、公開契約接回、PG 與 Windows Edge 同版驗收。政策仍採可配置草案，最低樣本、成本分類、留存母體及觀察期未獲正式核定。切換契約時由各持有者重跑歷史規格套件，任何嚴格 XPASS 亦須檢查。
