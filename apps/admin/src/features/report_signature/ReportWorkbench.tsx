@@ -36,7 +36,8 @@ export function ReportWorkbench({ state, onReload, onOpenVersion, onFreeze, page
             <strong>v{version.version_number}</strong>
             <span role="status"> 目前階段：{version.state}</span>
             <p>來源候選：{version.source_candidate_id} · 內容雜湊：{version.report_content_sha256.slice(0, 12)}…</p>
-            <p>待解決評論：{version.reviews.filter(review => review.decision !== "approve").length} 筆；需求覆核 {version.required_review_ids.length} 筆</p>
+            {version.reviews.length > 0 && <p>待解決評論：{version.reviews.filter(review => review.decision !== "approve").length} 筆</p>}
+            <p>{version.frozen_at ? `凍結時採用 ${version.required_review_ids.length} 筆覆核` : "尚未凍結，凍結前會核對此版本的必要覆核。"}</p>
             <div className="m07-channel-preview">
               {version.channel_texts.map(text => <article key={text.channel}><h3>{text.channel}</h3><p>{text.body}</p></article>)}
             </div>
