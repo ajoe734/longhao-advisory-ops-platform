@@ -1713,7 +1713,7 @@ def test_retry_readability_rejects_changed_digest(desk, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("failure", [1, 2], ids=["prepare", "send"])
-@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked", "bundle", "source", "missing", "linked_missing", "asset", "linked_asset"])
+@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked", "bundle", "source", "missing", "linked_missing", "asset", "linked_asset", "digest_gap", "linked_digest_gap", "evidence_gap"])
 def test_dispatch_dependency_retry(desk, monkeypatch, failure, method):
     _check_readability_fault(desk, monkeypatch, failure, timeout=True, method=method)
 
@@ -1728,7 +1728,7 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
     publications = service.publications
     linked = None
     fault = method
-    if method in {"linked", "linked_missing", "linked_asset"}:
+    if method in {"linked", "linked_missing", "linked_asset", "linked_digest_gap"}:
         from qa.test_ux_v5_decision import SERVICE_CODE
 
         # A previously signed, independently readable report supports the new signal.
@@ -1753,7 +1753,7 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
     send = channel.send
     sends = []
     jobs_at_fault = []
-    if fault in {"asset", "linked_asset"}:
+    if fault in {"asset", "linked_asset"} or fault.endswith("_gap"):
         port, method = publications, "report_readable"
         target = desk.world.modules["M07"].repository.snapshot().versions[desk.world.tenant_id, linked or version["id"]]
     elif method == "bundle":
@@ -1792,7 +1792,7 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
         nonlocal calls
         if fault in {"source", "bundle"} and not checking:
             return read(*args)
-        if linked and fault != "linked_asset" and args[1] != linked:
+        if linked and fault not in {"linked_asset", "linked_digest_gap"} and args[1] != linked:
             return read(*args)
         state = repository.snapshot()
         jobs = [job for job in state.jobs.values()
@@ -1802,6 +1802,12 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
         calls += 1
         if calls == 1:
             jobs_at_fault.extend(jobs)
+            if fault.endswith("_gap"):
+                assets = desk.world.service("M07", "service").assets
+                key = target.evidence_snapshot_asset_ids[-1] if fault == "evidence_gap" else target.report_asset_id
+                with monkeypatch.context() as outage:
+                    outage.delitem(assets._assets, (target.tenant_id, key))
+                    return read(*args)
             if fault in {"asset", "linked_asset"}:
                 with monkeypatch.context() as outage:
                     outage.delitem(desk.world.assets, target.report_asset_id)
@@ -2252,8 +2258,8 @@ def test_dispatch_rechecks_basis(desk, monkeypatch, phase):
         send.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["upload", "review", "freeze"])
-def test_decision_revision_invalidates_old_actions(desk, mode):
+@pytest.mark.parametrize("mode", ["upload", "review", "freeze", "direct", "during_upload"])
+def test_decision_revision_invalidates_old_actions(desk, mode, monkeypatch):
     from qa.test_ux_v4_decision import event_from
     from qa.test_ux_v5_decision import SUPERVISOR, commit, confirm, handed_off, isolate, read, review_path
 
@@ -2268,13 +2274,46 @@ def test_decision_revision_invalidates_old_actions(desk, mode):
                       instrument=event["instrument"]["instrument_code"]).status_code == 201
     before = workspace(client, path)
     draft = before.json()["versions"][0]
-    newer = {**event, "event_version": 2, "rationale": "更正後的合成理由"}
-    confirm(world, newer)
-    isolate(client, world, newer)
-    commit(client, world, read(client, accepted["decision_case_id"], SUPERVISOR), "adopt_version", SUPERVISOR, reason="確認新版")
+    if mode == "direct":
+        draft = review(client, path, draft, "approve").json()["versions"][0]
+
+    def replace_basis(other):
+        newer = {**event, "event_version": 2, "rationale": "更正後的合成理由"}
+        confirm(world, newer)
+        isolate(other, world, newer)
+        commit(other, world, read(other, accepted["decision_case_id"], SUPERVISOR),
+               "adopt_version", SUPERVISOR, reason="確認新版")
+
+    if mode == "during_upload":
+        from modules.research import service
+        hold = service.hold_research
+
+        def interleave(world, command):
+            monkeypatch.setattr(service, "hold_research", hold)
+            with TestClient(client.app) as other:
+                replace_basis(other)
+            return hold(world, command)
+
+        monkeypatch.setattr(service, "hold_research", interleave)
+        stale = upload(client, path, before, "依舊版撰寫。", base=draft["id"])
+        assert stale.status_code == 412, stale.text[:150]
+    else:
+        replace_basis(client)
     after = workspace(client, path)
     assert after.json()["stage"] == "source_changed"
-    if mode == "upload":
+    if mode == "direct":
+        direct = client.post(f"{API}/report-versions/{draft['id']}/reviews", headers={
+            **auth("compliance-reviewer"), "If-Match": f'"{draft["version"]}"', "Idempotency-Key": "changed-direct-review",
+        }, json={
+            "review_type": "compliance", "decision": "approve", "reason_code": "checked",
+            "review_policy_version": "m07-review-policy-v1", "report_content_sha256": draft["report_content_sha256"],
+            "bundle_manifest_sha256": draft["bundle_manifest_sha256"],
+            "checklist_result_asset_id": world.register_asset("synthetic compliance checklist").asset_id,
+        })
+        assert direct.status_code == 409 and direct.json()["code"] == "decision_version_changed", direct.text[:150]
+        assert len(world.modules["M07"].repository.snapshot().reviews) == 1
+    elif mode in {"upload", "during_upload"}:
+        assert len(after.json()["versions"]) == 1
         assert upload(client, path, before, "依舊版撰寫。", base=draft["id"]).status_code == 412
         assert after.headers["etag"] != before.headers["etag"]
         new = upload(client, path, after, "重新比對後撰寫。", base=draft["id"], key="rechecked-draft")
@@ -2287,7 +2326,7 @@ def test_decision_revision_invalidates_old_actions(desk, mode):
         assert not after.json()["signing"]["can_freeze"]
 
 
-@pytest.mark.parametrize("fault", ["query", "asset", "evidence"])
+@pytest.mark.parametrize("fault", ["query", "asset", "evidence", "conflict", "adopt", "digest", "source_digest", "provenance"])
 def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
     from unittest.mock import Mock
     from qa.test_ux_v5_decision import SUPERVISOR, authority_of, commit, read, unanswered
@@ -2305,7 +2344,21 @@ def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
     assert original.status == "pending"
     report = world.modules["M07"].repository.snapshot().versions[world.tenant_id, version["id"]]
     with monkeypatch.context() as patch:
-        if fault == "query":
+        if fault in {"conflict", "adopt"}:
+            from qa.test_ux_v5_decision import confirm, isolate
+            case_id = report.decision_scope["decision_case_id"]
+            event = world.service("M05", "delivery_decisions").repository.read(lambda state: state.cases[case_id].event)
+            newer = {**event, "event_version": 2, "rationale": "合成來源更正"}
+            confirm(world, newer if fault == "adopt" else event)
+            with _pause_m09_dispatch(world):
+                isolate(desk.client, world, newer)
+        elif fault in {"digest", "source_digest"}:
+            key = report.report_asset_id if fault == "digest" else report.evidence_snapshot_asset_ids[0]
+            patch.delitem(world.service("M07", "service").assets._assets, (world.tenant_id, key))
+        elif fault == "provenance":
+            patch.delitem(world.assets, next(key for key in report.evidence_snapshot_asset_ids
+                                             if world.assets[key].label == "ux4-research-draft-provenance"))
+        elif fault == "query":
             patch.setattr(authority_of(world), "condition", unanswered)
             with _pause_m09_dispatch(world):
                 record = read(desk.client, report.decision_scope["decision_case_id"], SUPERVISOR)
@@ -2316,16 +2369,28 @@ def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
         assert DispatchWorker(service).run_once("dispatch", world.tenant_id).leased == 1
         send.assert_not_called()
         job, = service.repository.snapshot().jobs.values()
+        with _pause_m09_dispatch(world):
+            desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403)
+            held = desk.outcome(version)
+        assert held["signature"]["state"] == "verified"
+        assert not held["reading"]["readable"] and held["blocker"]["owner_role"]
         assert job.status == "retry"
+    if fault in {"conflict", "adopt"}:
+        commit(desk.client, world, read(desk.client, case_id, SUPERVISOR),
+               "retain_original" if fault == "conflict" else "adopt_version", SUPERVISOR, reason="已核對來源")
     if fault == "query":
         restored = commit(desk.client, world, asked, "query_source", SUPERVISOR)
         assert restored.json()["source_block"]["resolved_at"]
-    desk.get(f"/member/reports/{version['id']}/access", "member-a")
+    desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403 if fault == "adopt" else 200)
     clock = _MutableClock()
     monkeypatch.setattr(service, "_clock", clock)
     clock.advance(60)
     for _ in range(6):
         world.tick()
+    if fault == "adopt":
+        send.assert_not_called()
+        assert not desk.outcome(version)["reading"]["readable"]
+        return
     send.assert_called_once()
     current, = service.repository.snapshot().jobs.values()
     assert current.id == original.id and desk.count() == (1, 1, 1)

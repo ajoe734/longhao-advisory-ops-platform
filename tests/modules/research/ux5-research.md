@@ -1250,3 +1250,16 @@ base eae02b94f4511613b7f58ab04f462a0bb86a3b3a，承接 ea1cbc626c2333f6785e9893a
 |---|---|
 | operational_acceptance_sha | 待 Codex 同 SHA 複核、完整 CI、合併與營運驗收。 |
 | ux_v5_acceptance_report | VM 禁止啟動瀏覽器測試服務，待 hosted 驗 S06.1、S06.2、S07.1、S07.2 繁中 1440×900 與端到端流程。 |
+
+## #681 第九輪 Codex 退修，f74fd8c10e6b536d2f1b50cd85e30f767e4ff297
+
+承接第八輪 3202377aa381229683406b06936c8a2c23025b6c，第 21 行差異表與 966 行函式。共同 base eae02b94f4511613b7f58ab04f462a0bb86a3b3a。依 UC-06-D、UC-07-C 先加正式入口探針，使用記憶體 TestClient、合成身分與外部替身。以下為 Codex 獨審定位及本輪修正邊界。
+
+| 項 | 退修版觸發與實際結果 | 核對入口與邊界 |
+|---|---|---|
+| 1 | M05 第 2 版採用，舊稿確認範圍 412 | research/service.py set_publication_scope 對目前草稿先辨識決策換版 409，保留其他過版 412 與已提交重播 |
+| 2 | 研究頁禁止，直接 M07 合規覆核仍 201 | report_signature/service.py record_report_review → DecisionResearchPort.guard，草稿無正式 decision_scope，須核 M05 換版與目標版本 |
+| 3 | 舊快照上傳進鎖前換版仍寫入 v2 | research/service.py commit_draft 在 hold_research 內比對原決策及預期 ETag，重讀後才可建版 |
+| 4 | 建單已消費、送前 cancelled | legendflow_delivery/plugin.py guard_delivery → _resolve → _scope，主件、附屬件、證據的 M07 ObjectAssetPort.sha256_of 回 None 須重驗，錯值拒絕 |
+| 5 | 決策隔離後 retain_original 仍停送 | _decision_current 與 legendflow_delivery/service.py 送前重查須等待裁定，採用新版不得恢復舊件 |
+| 6 | 會員 403 時 S07.2 仍可讀 | research/signing.py SigningView._reading 與 M09 共用原件及證據檢查，保留簽署與實際回執 |
