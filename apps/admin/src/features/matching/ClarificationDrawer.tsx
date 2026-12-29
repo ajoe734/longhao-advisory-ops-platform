@@ -55,7 +55,7 @@ export function marketRisk({ market, risk_level }: Candidate) {
 }
 
 // Guard positive display only. Command authorization still uses the server state.
-function supportsEligibility(view: MatchingView, row: Candidate) {
+export function supportsEligibility(view: MatchingView, row: Candidate) {
   return Boolean(row.state === "eligible" && row.reason === "meets_versioned_rules"
     && view.evaluation_version && view.rule_version?.trim() && view.profile_version?.trim()
     && view.assessment_ref?.trim() && view.evaluated_at && Number.isFinite(Date.parse(view.evaluated_at))
@@ -155,16 +155,17 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
         onClose={() => setOpen(false)} onCancel={event => { event.preventDefault(); setOpen(false); }}>
         {/* The portal is outside .app-shell and its shared focus-ring selector. */}
         <style>{`
-          .matching-clarification {
+          .work-item.matching-clarification {
             margin: 0 0 0 auto; width: min(100%, 48rem); max-width: 100%; height: 100%; max-height: 100%;
             color: var(--text-primary); box-shadow: var(--shadow-overlay); overflow-wrap: anywhere;
-            overscroll-behavior: contain;
+            overscroll-behavior: contain; padding-top: 0;
           }
           .matching-clarification :focus-visible {
             outline: var(--focus-width) solid var(--focus-color); outline-offset: var(--focus-width);
           }
           .matching-clarification > header {
-            position: sticky; top: 0; background: var(--surface); padding-block: var(--space-1);
+            position: sticky; top: 0; z-index: 1; background: var(--surface);
+            padding-block: calc(var(--space-4) + var(--space-1)) var(--space-1);
           }
         `}</style>
         <header>

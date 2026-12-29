@@ -239,7 +239,7 @@ git diff 423b9079 98ec3664 -- "$f" > "$d/crm.diff"
 | 項目 | 正式入口與修改 | 舊版 → 修正版與證據 |
 | --- | --- | --- |
 | U1 在途雙送、草稿與確認 | `finance.tsx` 的 RefundDetails 移除重複的 FinanceCommandForm。RefundApproval 依案號及版本用 shell 的 useDraft，換人由 shell 換 store。三種決定共用 confirmImpact、同步鎖與單一 POST，確認取消不進 busy。 | `probe-before` exit 1，2 個 form。`full` exit 0，單一表單及證據欄、證據必填、核准後未知唯讀、If-Match、冪等鍵與三種決定 payload。`legacy` exit 0，17 項在途及切案測試加 6 項原意圖測試。隔離診斷只同步按鈕文字並注入同意確認，取消與重試由未修改的 foundation 正式畫面測試覆蓋。 |
-| U2 共享 operations.tsx 漂移 | `ux5-refund-candidate.test.mjs` 先核對整份補丁摘要。有基準就 archive 基準並核對 7 個 admin blob。缺基準只允許淺複製從 HEAD 套用，兩路皆檢查舊 RefundScreen 已移除。 | `shbefore` exit 1，無關註解造成 blob 不符。新測試 `full`、`shafter`、`shfinal` 各 5 pass，exit 0。淺副本補丁末尾加 `# tamper` 後 `tamper` exit 1，命中 refund proposal integrity。 |
+| U2 共享 operations.tsx 漂移 | `ux5-refund-candidate.test.mjs` 先核對整份補丁摘要。該輪曾允許淺複製改套 HEAD，已由下節 DEV-FIX 取代。舊 RefundScreen 移除斷言保留。 | `shbefore` exit 1，無關註解造成 blob 不符。新測試 `full`、`shafter`、`shfinal` 各 5 pass，exit 0。淺副本補丁末尾加 `# tamper` 後 `tamper` exit 1，命中 refund proposal integrity。 |
 | U3 拒付升版 | DisputeQueue 的表單 key 含付款及版本，draftKey 另含通知 ID。 | `probe-before` 舊欄位仍有 proof-for-dispute-1。新版 S16.3 重查等新證據出現，v3→v4 欄位清空，再輸入後以 v4 回覆。無權限者無按鈕。 |
 
 淺複製重現於舊版與新錨點各執行一次，從已裝相依的 checkout 執行下列命令。最後一步預期失敗。
@@ -259,3 +259,126 @@ node --test tests/modules/refund/ux5-refund-candidate.test.mjs
 Node 22.23.5 在新舊重建根目錄跑 `npm run build --prefix apps/admin && node --test apps/admin/tests/foundation.test.mjs`，`before` 107 pass、2 fail（第 5、6 案）、1 skip，exit 1。新版 `fbuild`、`fafter` exit 0，109 pass、0 fail、1 skip。VM 禁啟 Chrome 與測試伺服器，未驗重建樹實機版面或截圖。`python3 -m pytest -q tests/modules/refund/test_ux5_refund_candidate.py`（專案 .venv）1 pass，`py` exit 0。重建樹 `git diff --cached --check` 通過。
 
 與前輪 tree `b2fe594d490caaad284be11d4cd3a031b55b7631` 比對，隔離差異僅 RefundApproval.tsx、finance.tsx、ux5-refund-approval-inflight.test.mjs。API、事件、SQL、後端與 PG 夾具無變更，本輪未重跑整套後端或 PG16，歷史結果見前節。G2、正式宿主、政策、母卡 UX5-REFUND 的 operational_acceptance_sha 與 ux_v5_acceptance_report 保留原接回位置與驗收責任。新候選獨審與 CI 由同版 lifecycle 記錄。
+
+## DEV-FIX-8EEC1887D0A0D0D6 釘選畫面重建
+
+接回 UX4-UAT-DEV-9 的 `.github/workflows/ci.yml:125–128,299–305`。ux5-uat 預設淺取且不保留憑證，DOM 命令收錄本測試。原卡候選與外部驗收不變。以下為 Node 22.23.5、Git 2.43.0 的本機結果，舊版 `04403c090d633c0a865cdd1f23fa7d3928461351`，實作錨點 `ac55dd9e22067f01b23bc18227fddddacdf4bb20`。最終候選依 PR head 與 handoff，Claude 獨審和必要 CI 另由同版 lifecycle 記錄。
+
+舊版深度 1 缺少基準，`hasBase` 選用已漂移的 HEAD，且七檔核對受條件限制。修正前 TAP 節錄（exit 1）如下。
+
+```text
+# error: patch failed: apps/admin/src/screens/finance.tsx:9
+# error: apps/admin/src/screens/finance.tsx: patch does not apply
+# Error: Command failed: git apply --include=apps/admin/** --whitespace=error
+# fail 1
+# skipped 0
+```
+
+| 驗收情境 | ux5-refund-candidate.test.mjs 實際路徑 | 結果與證據 |
+| --- | --- | --- |
+| 完整／深度 1 | cat-file 只選來源（本庫或 origin）。暫存庫 fetch 指定 SHA，驗 FETCH_HEAD 與上列 tree，固定 archive 上列 base | full.tap、shallow.tap 各 exit 0，5 pass、0 fail、0 skip、0 todo。另以舊淺副本換新測試、origin 指向本專案公開 GitHub HTTPS、GIT_CONFIG_GLOBAL=/dev/null，5 pass、0 skip |
+| 補丁與七檔 | 先驗 SHA-256 `5ec5e3269009bf1fb2d5023bca74ad5f26589151e5865c0a51ca4587a120b61c`，套用後無條件對照補丁 index 的 blob | 兩份 trace 各 7 次 hash-object，RefundDraft、TraceDetails、finance/api、RefundApproval、finance_control/types、finance、operations 全符 |
+| 來源不可用／補丁追加文字 | fetch 失敗／摘要不符（先於 fetch） | missing.tap、tamper.tap 各 exit 1、1 fail、0 skip，分別為 cannot fetch pinned refund baseline 與 refund proposal integrity |
+| 原庫隔離 | git init、fetch、apply 與 hash-object 在 tmp，移除繼承的庫與索引路徑 | 來源工作樹與兩副本 pre/post diff 均 exit 0。HEAD、index 摘要、淺層旗標、shallow 摘要與物件統計不變，兩副本分別維持完整與淺層 |
+| 範圍 | 僅本文件與同名 Node 測試 | 原五案與 RefundScreen 斷言保留。未改產品、補丁、CI、契約或 migration。未跑瀏覽器、PG 或外部驗收。缺本地基準時需 origin 可供應該 SHA |
+
+從具完整歷史及 admin 相依的候選執行 Bash，輸出在 `$d`。負例只動一次性副本。
+
+```bash
+set -eu
+d=$(mktemp -d)
+f=tests/modules/refund/ux5-refund-candidate.test.mjs
+old=04403c090d633c0a865cdd1f23fa7d3928461351
+git init -q "$d/old"
+git -C "$d/old" fetch -q --depth=1 "$PWD" "$old"
+git -C "$d/old" checkout -q --detach FETCH_HEAD
+ln -s "$(realpath apps/admin/node_modules)" "$d/old/apps/admin/node_modules"
+negative() {
+  if node --test "$f" > "$d/$1.tap" 2>&1; then return 1; else test "$?" = 1; fi
+  grep -F "$2" "$d/$1.tap"
+  grep -Fx '# skipped 0' "$d/$1.tap"
+}
+(cd "$d/old" && negative before 'patch failed: apps/admin/src/screens/finance.tsx:9')
+snap() {
+  git rev-parse HEAD --is-shallow-repository
+  sha256sum "$(git rev-parse --git-path index)"
+  shallow=$(git rev-parse --git-path shallow)
+  if test -f "$shallow"; then sha256sum "$shallow"; fi
+  git count-objects -v
+}
+snap > "$d/source.pre"
+for mode in full shallow; do
+  opt=()
+  if test "$mode" = shallow; then opt=(--depth=1); fi
+  git clone -q --no-local "${opt[@]}" . "$d/$mode"
+  ln -s "$(realpath apps/admin/node_modules)" "$d/$mode/apps/admin/node_modules"
+  (
+    cd "$d/$mode"
+    snap > "$d/$mode.pre"
+    GIT_TRACE="$d/$mode.trace" node --test "$f" > "$d/$mode.tap" 2>&1
+    tail -9 "$d/$mode.tap"
+    test "$(grep -c 'built-in: git hash-object' "$d/$mode.trace")" = 7
+    snap | diff "$d/$mode.pre" -
+  )
+done
+(
+  cd "$d/shallow"
+  git remote set-url origin "$d/missing"
+  negative missing 'cannot fetch pinned refund baseline 423b9079a68d6175e3a73fc34d47acb5d93732ae'
+  echo '# tamper' >> database/proposals/ux-v5/refund/refund-lifecycle.patch
+  negative tamper 'refund proposal integrity'
+  snap | diff "$d/shallow.pre" -
+)
+snap | diff "$d/source.pre" -
+```
+
+### ux5-uat 的 Node 測試盤點
+
+在 #696 的合併版 `df717454337b25874f9256b0a460cfa8ff92fc21` 按 CI 第 299–302 行展開 143 個入口。以下 Bash 列出每檔命中或未命中，供同步 dev 後重查。這是靜態盤點，未執行整套 UAT。
+
+```bash
+files=(apps/admin/tests/*.test.mjs apps/admin/tests/{workbench-return-focus,recovery-return-focus,research-revision-validation}.mjs tests/modules/*/ux5-*.test.mjs)
+pattern='\bgit\b|\bHEAD\b|\barchive\b|cat-file|is-shallow-repository'
+grep -El "$pattern" "${files[@]}"
+grep -EL "$pattern" "${files[@]}"
+```
+
+| 命中檔案 | 用途與淺層 checkout 判斷 |
+| --- | --- |
+| `apps/admin/tests/catalog-layout.test.mjs:32` | HEAD 標記診斷與截圖路徑，不讀歷史。 |
+| `apps/admin/tests/compliance-usage.test.mjs:736` | HEAD 標記視窗量測與截圖，不讀歷史。 |
+| `apps/admin/tests/opportunity-layout.test.mjs:20` | 有 UX5_SHA 時比對當前 HEAD，不讀歷史。 |
+| `tests/modules/aml_cft/ux5-filing-workbench.test.mjs:581` | 證據輸出前核對 HEAD 與 UX5_SHA，不讀歷史。 |
+| `tests/modules/analytics/ux5-period-comparison.test.mjs:508` | 證據輸出前核對 HEAD 與 UX5_SHA，不讀歷史。 |
+| `tests/modules/report_signature/ux5-sign-screen-host.test.mjs:24–54` | 複製隨庫的 sign-screen-host.before.tsx 至暫存副本再 git apply，無須舊提交。 |
+| `tests/modules/refund/ux5-refund-candidate.test.mjs` | 唯一須取歷史提交的入口。舊行 22、27–40 的 HEAD 退路已移除，缺件時按上表取得固定版或失敗。 |
+
+其餘 136 檔未命中。另以 `git grep -nE 'archive|cat-file|is-shallow-repository|checkout|HEAD' -- tests apps/admin/tests tools` 擴查。下列檔案在上述 Node 清單之外，未修改。
+
+- `tests/diagnostics/ux5-acceptance-host-patch.test.mjs:26`、`tests/diagnostics/ux5-sales-row-host-patch.test.mjs:17`、`tests/diagnostics/test_ux5_bonus_complete_flow.py:22`、`tests/diagnostics/test_ux5_governance_events_patch.py:65` 直接 archive 固定版。
+- `tests/diagnostics/test_ux5_payables_contracts_patch.py:63–65`、`tests/modules/refund/refund_candidate.py:26–27,53–54` 在副本 checkout 指定提交。`tools/ux4-uat-operations-windows/run_operations.py:1054–1056` 淺層時拒絕略過檢查，未替換重建基準。
+
+### #696 同步 #692 後的逐項複驗
+
+從 `f8b97abcba7bae21aa2c34558159f4f5ac1f529b` 普通合併 dev `640649903569935fa3451967f363dddb0c3f2010`，得到 `df717454337b25874f9256b0a460cfa8ff92fc21`。以 `git merge-base --is-ancestor` 核對 dev（exit 0）。`git rev-parse HEAD:tests/modules/refund/ux5-refund-candidate.test.mjs origin/dev:tests/modules/refund/ux5-refund-candidate.test.mjs` 兩者均為 `f63017c820089142751616409ccd9adbaace5c5e`，與 #692 最終 head 相同。相對 dev 僅本文件有差異。
+
+- #692 舊版 `483c93246d73a1cf0aeacc69bf93283753849e60` 的 [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52318781277/job/161807866281) 曾在 finance.tsx:9 失敗。最終 head `639bb8a5ec6aa7efaab7a5d53ebc6682585a5134` 的 [完整檢查 52358703905](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52358703905) 成功，6 個 job 成功、0 失敗、quick-checks 略過。[ux5-uat 161944796219](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52358703905/job/161944796219) 成功，DOM TAP 3750 pass、0 fail、0 skip、0 todo。查核命令為 `gh run view 52358703905 --json headSha,conclusion,jobs` 及 `gh run view 52358703905 --job 161944796219 --log`。
+- 在合併版執行上方 Bash（本機 origin，整段 exit 0）。舊淺副本重現上列 finance.tsx:9 錯誤。基準不可得、補丁末尾追加文字分別命中上表錯誤。三次各 0 pass、1 fail、0 skip、exit 1。完整與 depth=1 各 5 pass、0 fail、0 skip、exit 0，涵蓋 S16.1 收據選取與角色限制、S16.2 單次送出與未知狀態唯讀、補件確認、拒絕確認、S16.3 通知版本與回覆權限。兩份 trace 各 7 次 hash-object，補丁摘要及固定 tree 斷言均通過。來源、完整、淺層三處 snap 比對均 exit 0，淺層旗標依序維持 false、false、true。
+- `python3 -m pytest -q tests/modules/refund/test_ux5_refund_candidate.py` 為 1 pass、0 fail、0 skip、exit 0。#696 新候選的獨審與完整 CI 結果尚未知，依同 SHA 記錄。合入後由 UX4-UAT-DEV-9 接回 ux5-uat 及原外部驗收。
+
+### 歷史提交依賴擴查
+
+合併版以 `git ls-files '*.mjs' '*.test.js' '*.test.ts'` 列出 209 檔，再用 `git grep -lE '\bgit\b' -- '*.mjs' '*.test.js' '*.test.ts'` 命中 15 檔。上表 7 檔中僅退款直接讀歷史。其餘 8 檔逐檔核對如下。
+
+| 入口 | Git 用途及缺少歷史時的影響 |
+| --- | --- |
+| `tests/diagnostics/ux5-acceptance-host-patch.test.mjs:26` | archive `593d15abe76e1d1dad681184af57789ed136bd7f` 的 admin 與原測試。缺物件即失敗，沒有補取。 |
+| `tests/diagnostics/ux5-sales-row-host-patch.test.mjs:17` | archive 同一固定提交的 admin 原始碼、套件清單與原測試。缺物件即失敗，沒有補取。 |
+| `tests/diagnostics/ux5-catalog-screen-host-patch.test.mjs:26` | 在副本 git apply，無歷史依賴。 |
+| `tests/diagnostics/ux5-payout-batch-host-patch.test.mjs:33,51` | hash-object 核對檔案後 git apply，固定值是 blob，無須舊提交。 |
+| `tests/diagnostics/ux5-subscription-load-recovery.mjs:226` | 只記錄 HEAD。 |
+| `tools/ux4-uat-operations-uc08-14/test_operations.mjs:617–650` | 暫存庫自行建立 A、B 等提交，不依賴來源庫歷史。 |
+| `tools/ux4-uat-operations-windows/test_operations.mjs:490–561` | 在測試庫建提交及 checkout 自建版本，不依賴來源庫歷史。 |
+| `tools/ux5-foundation-windows/acceptance.mjs:908` | 記錄 HEAD 與工作樹狀態。 |
+
+兩個直接 archive 的診斷檔均未列入上述 ux5-uat 指令，其他執行環境的歷史深度未知。此處只做靜態盤點，未改動或執行這些診斷。

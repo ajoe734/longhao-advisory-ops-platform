@@ -109,6 +109,12 @@ class Workspace:
     judgements: list[Judgement] = field(default_factory=list)
     overdue_notices: list[OverdueNotice] = field(default_factory=list)
 
+    def eligible_at(self, version: int | None):
+        """Resolve the receipt's evaluation, even when newer runs exist."""
+        if version is None or not 1 <= version <= len(self.runs):
+            return {}
+        return self.runs[version - 1].decision.eligible
+
     def source_failed(self, run: Run) -> bool:
         """A reviewer established that this result came from missing data, so it is not a valid evaluation."""
         return any(row.evaluation_version == run.version and row.action == "report_source_failure"
@@ -173,7 +179,11 @@ class MatchingService:
                 raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
             return self._pending(member)
         view = self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
-        return self._sale_view(workspace, view, self._blocked_for_sale(subject[0], inputs)) if member else view
+        if member:
+            return self._sale_view(workspace, view, self._blocked_for_sale(subject[0], inputs))
+        if run_version is not None:
+            return view
+        return self._staff_sale_view(subject, view, workspace.eligible_at(view["evaluation_version"]), inputs)
 
     def contract_impact(self, context: ActorContext, customer_id, *, previous_version, current_version):
         """Compare two committed evaluations and the contracts they reach. Never writes or ends a contract."""
@@ -414,6 +424,66 @@ class MatchingService:
                               "assessment_ref": run.decision.assessment_ref})
         return {"tenant_id": context.tenant_id, "items": items}
 
+    @staticmethod
+    def _candidate_versions(view):
+        return {row["portfolio_ref"]: (row["listing_version"], row["description_version"])
+                for row in view["candidates"]}
+
+    def _staff_sale_view(self, subject, view, evaluated, inputs=None):
+        """Annotate returned versions only. A pause never changes a run or its receipt."""
+        if not any(row["state"] == "eligible" for row in view["candidates"]):
+            return view
+        versions = self._candidate_versions(view)
+        check = getattr(self.sources, "blocked_for_sale", None)
+        try:
+            # POST has already committed. Re-read the catalogue in case it moved
+            # during evaluation, and compare a replay against its original versions.
+            if inputs is None:
+                inputs = self.sources.read(*subject)
+            blocked = check(subject[0], versions) if check is not None else None
+        except _SOURCE_UNAVAILABLE_ERRORS:
+            blocked = None
+
+        # Preserve multiplicity. Conflicting listings or two active prices cannot
+        # prove an old offer is still available, even when one version matches.
+        listings, offers = {}, {}
+        complete = inputs is not None and inputs.exists and inputs.listings is not None and inputs.offers is not None
+        if blocked is not None and complete:
+            for item in inputs.listings:
+                listings.setdefault(item.portfolio_ref, []).append(item)
+            now = self.clock()
+            for offer in inputs.offers:
+                if offer.valid_from <= now < offer.valid_until:
+                    offers.setdefault((offer.portfolio_ref, offer.listing_version), []).append(offer)
+
+        def status(row):
+            ref = row["portfolio_ref"]
+            if blocked is None:
+                return "unknown"
+            if ref in blocked:
+                return "unavailable"
+            current = listings.get(ref, ())
+            active = offers.get((ref, row["listing_version"]), ())
+            if not complete or len(current) > 1 or len(active) > 1:
+                return "unknown"
+            if not current or current[0].state != "approved" or not active:
+                return "unavailable"
+            if versions[ref] != (current[0].listing_version, current[0].description_version):
+                return "unavailable"
+            if active[0].offer_version != row["offer"]["offer_version"]:
+                return "unavailable"
+            # A reused version can mask different terms, including the contract
+            # package which the staff response does not expose.
+            original = evaluated.get(ref)
+            if original is None or current[0] != original.listing or active[0] != original.offer:
+                return "unknown"
+            return "available"
+
+        return dict(view, candidates=[
+            dict(row, sale_status=status(row)) if row["state"] == "eligible" else row
+            for row in view["candidates"]
+        ])
+
     def _blocked_for_sale(self, tenant_id, inputs, saved=None):
         # Sale restrictions are read on demand, outside the assessment digest.
         check = getattr(self.sources, "blocked_for_sale", None)
@@ -422,10 +492,7 @@ class MatchingService:
         # Use the versions the customer saw on replay. M05 checks only its
         # own models so other providers keep their original receipt rules.
         if saved is not None:
-            versions = {
-                row["portfolio_ref"]: (row["listing_version"], row["description_version"])
-                for row in saved["candidates"]
-            }
+            versions = self._candidate_versions(saved)
         else:
             versions = {row.portfolio_ref: (row.listing_version, row.description_version)
                         for row in inputs.listings or ()}
@@ -642,7 +709,8 @@ class MatchingService:
                 response = saved[1]
                 if mode == "member":
                     response = self._sale_view(workspace, response, blocked)
-                return response if display else self._exit_view(response), True
+                evaluated = workspace.eligible_at(response["evaluation_version"]) if mode == "staff" else None
+                return response if display else self._exit_view(response), True, evaluated
             if workspace.version != expected:
                 raise PlatformError(412, "matching_version_conflict", "匹配版本已更新，請重新載入。")
             now = self.clock()
@@ -659,9 +727,12 @@ class MatchingService:
             if not display:
                 response = self._exit_view(response)
             workspace.receipts[receipt] = (payload, response)
-            return response, False
+            return response, False, live.eligible if mode == "staff" else None
 
-        return self.repository.for_tenant(subject[0]).atomic(run)
+        response, replayed, evaluated = self.repository.for_tenant(subject[0]).atomic(run)
+        if mode == "staff":
+            response = self._staff_sale_view(subject, response, evaluated)
+        return response, replayed
 
     def _record(self, state, subject, workspace, mode, actor_id, action, correlation_id, now):
         """Record one accepted command or material automatic re-evaluation in the caller's transaction."""

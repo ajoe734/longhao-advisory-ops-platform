@@ -930,6 +930,13 @@ def _additional_pr_workflow(run: dict[str, Any], workflow: str) -> bool:
     return run.get("event") == "pull_request" and str(run.get("path")).split("@")[0] != workflow
 
 
+def _merged_run_in_scope(run: dict[str, Any], workflow: str, observed_ids: set[int]) -> bool:
+    # Other hosted workflows can run independently on this commit. An
+    # off-rollup dispatch must neither replace a visible run nor veto it.
+    return (run["id"] in observed_ids or run.get("event") == "pull_request"
+            or str(run.get("path")).split("@")[0] == workflow)
+
+
 def _run_pr_number(observation: dict[str, Any], run: dict[str, Any]) -> int:
     source = observation.get("_verified_merged_source")
     if isinstance(source, _MergedRunSource) and run.get("pull_requests") == [] and source.contains(run):
@@ -947,7 +954,7 @@ def _run_pr_number(observation: dict[str, Any], run: dict[str, Any]) -> int:
     return number
 
 
-def _workflow_context(run: dict[str, Any]) -> tuple[Any, ...]:
+def _workflow_context(run: dict[str, Any], source: _MergedRunSource | None = None) -> tuple[Any, ...]:
     prs = run.get("pull_requests")
     if (type(run.get("workflow_id")) is not int or run["workflow_id"] <= 0
             or not isinstance(run.get("event"), str) or not run["event"]
@@ -955,35 +962,99 @@ def _workflow_context(run: dict[str, Any]) -> tuple[Any, ...]:
             or not isinstance(prs, list)
             or any(not isinstance(pr, dict) or type(pr.get("number")) is not int for pr in prs)):
         raise ValueError("Incomplete workflow context")
-    return run["workflow_id"], run["event"], run["head_branch"], tuple(sorted(pr["number"] for pr in prs))
+    numbers = tuple(sorted(pr["number"] for pr in prs))
+    if not numbers and isinstance(source, _MergedRunSource) and source.contains(run):
+        # Links can disappear independently between attempts of the same PR workflow.
+        numbers = (source.number,)
+    return run["workflow_id"], run["event"], run["head_branch"], numbers
 
 
-def _successful_run_jobs(repo: str, observation: dict[str, Any], run: dict[str, Any]) -> set[str]:
-    """Match every successful rollup row to a job of this run's latest attempt."""
+def _verified_run_jobs(
+    repo: str, observation: dict[str, Any], run: dict[str, Any], *,
+    require_attempt: bool = False, dispatched: bool = False,
+) -> list[dict[str, Any]]:
+    """Bind completed jobs to this attempt and rollup before judging their conclusions."""
     url = f"https://github.com/{repo}/actions/runs/{run['id']}"
-    if (run.get("html_url") != url
-            or run.get("status") != "completed" or run.get("conclusion") != "success"):
+    if run.get("html_url") != url or run.get("status") != "completed":
         raise ValueError("Unverified workflow run")
-    jobs = workflow_run_jobs(repo, run, observation)
     expected = {}
+    jobs = workflow_run_jobs(repo, run, observation)
     for job in jobs:
         name = job.get("name")
         link = job.get("html_url")
+        result = job.get("conclusion")
         job_url = re.fullmatch(rf"{re.escape(url)}/job/([1-9]\d*)", str(link))
         if (not isinstance(name, str) or not name.strip() or name in expected
-                or job.get("status") != "completed" or job.get("conclusion") != "success"
+                or job.get("status") != "completed" or not isinstance(result, str) or not result
                 or job.get("head_sha") != observation["headRefOid"]
                 or job.get("run_id", run["id"]) != run["id"]
-                or ("run_attempt" in job and job["run_attempt"] != run.get("run_attempt", 1))
+                or type(job.get("run_attempt", 1)) is not int
+                or job.get("run_attempt", 1) != run.get("run_attempt", 1)
+                or ((require_attempt or result != "success") and not {"id", "run_id", "run_attempt"} <= job.keys())
                 or not job_url or ("id" in job and job["id"] != int(job_url[1]))):
             raise ValueError("Unverified workflow job")
-        expected[name] = link
+        expected[name] = (link, result.upper())
+    if not expected or len({link for link, _ in expected.values()}) != len(expected):
+        raise ValueError("Incomplete workflow jobs")
     checks = [c for c in observation["statusCheckRollup"] if isinstance(c, dict) and action_run_id(c) == run["id"]]
-    if (not expected or len(checks) != len(expected) or len(set(expected.values())) != len(expected)
-            or any(c.get("status") != "COMPLETED" or c.get("conclusion") != "SUCCESS" for c in checks)
-            or {c.get("name"): c.get("detailsUrl") for c in checks} != expected):
-        raise ValueError("Rollup does not match successful workflow jobs")
-    return set(expected)
+    # A manual run may be absent from the PR rollup. A partial match is never enough.
+    if (checks or not dispatched) and (
+            len(checks) != len(expected) or any(c.get("status") != "COMPLETED" for c in checks)
+            or {c.get("name"): (c.get("detailsUrl"), c.get("conclusion")) for c in checks} != expected):
+        raise ValueError("Rollup does not match workflow jobs")
+    return jobs
+
+
+def _successful_run_jobs(
+    repo: str, observation: dict[str, Any], run: dict[str, Any], *,
+    skipped: set[str] | None = None, dispatched: bool = False,
+) -> set[str]:
+    jobs = _verified_run_jobs(repo, observation, run, require_attempt=skipped is not None, dispatched=dispatched)
+    if run.get("conclusion") != "success":
+        raise ValueError("Unexpected workflow conclusion")
+    successful = set()
+    for job in jobs:
+        if job["conclusion"] == "success":
+            successful.add(job["name"])
+        elif job["conclusion"] != "skipped" or not skipped or job["name"] not in skipped:
+            raise ValueError("Unexpected workflow job conclusion")
+    return successful
+
+
+def _verified_quick_status(
+    repo: str, observation: dict[str, Any], run: dict[str, Any], policy: dict[str, Any],
+) -> str:
+    # GitHub can report a skipped matrix under its unexpanded base name.
+    required = policy["quick_checks"]
+    inactive = set(policy["full_checks"])
+    inactive.update(name.split(" (", 1)[0] for name in policy["full_checks"])
+    quick_jobs = []
+    for job in _verified_run_jobs(repo, observation, run, require_attempt=True):
+        if job["name"] in required:
+            quick_jobs.append(job)
+        elif job["name"] not in inactive or job["conclusion"] != "skipped":
+            raise ValueError("Unexpected job in a quick-only run")
+    results = {job["conclusion"] for job in quick_jobs}
+    if (len(quick_jobs) != len(required) or run["conclusion"] not in results
+            or not results <= FAILED_CONCLUSIONS | {"success", "cancelled"}):
+        raise ValueError("Unverified quick check")
+    state, _, _ = _quick_jobs_state(run, quick_jobs, required, observation["headRefOid"])
+    return state
+
+
+def _verify_additional_pr_jobs(repo: str, observation: dict[str, Any], run: dict[str, Any]) -> None:
+    """Verify the snapshot. The shared rollup decides which attempt counts."""
+    jobs = _verified_run_jobs(repo, observation, run)
+    results = {job["conclusion"] for job in jobs}
+    conclusion = run["conclusion"]
+    if conclusion == "skipped" and results == {"skipped"}:
+        return
+    if conclusion == "success" and results <= {"success", "skipped"}:
+        return
+    if (conclusion in FAILED_CONCLUSIONS | {"cancelled"} and conclusion in results
+            and results <= FAILED_CONCLUSIONS | {"success", "skipped", "cancelled"}):
+        return
+    raise ValueError("Additional workflow and job conclusions disagree")
 
 
 def _merged_source(
@@ -1004,6 +1075,32 @@ def _merged_source(
     try:
         project, number = _pr_identity(observation)
         sha, branch = observation["headRefOid"], observation["headRefName"]
+        policy = load_ci_check_policy()
+        auto_merged = bool(entry.get("auto_merge_candidate_sha"))
+        missing_rollup = auto_merged and "workflowRuns" not in observation
+        if missing_rollup:
+            # A dispatch may be invisible in the PR rollup. Fetch the head
+            # once and bind it to the recorded URL before trusting any run.
+            observation = dict(observation, _verified_merged_source=None)
+            observation["workflowRuns"] = workflow_runs_for_head(repo, sha)
+        runs = _runs_by_id(observation["workflowRuns"])
+        own_branch = [row for row in runs.values() if row.get("head_branch") == branch]
+        own = [row for row in own_branch if str(row.get("path")).split("@")[0] == policy["workflow"]]
+        recorded_quick = task.get("quick_check_status")
+        expect_quick = recorded_quick in {"success", "failure", "cancelled", "running", "queued"}
+        # Only a single PR run can use the original linked-PR verification.
+        # A changed event must not bypass the recorded full-run binding.
+        single_pr = len(own) == 1 and own[0].get("event") == "pull_request"
+        split = auto_merged and (missing_rollup or not single_pr)
+        if auto_merged and single_pr and own[0].get("pull_requests") and not (
+                own[0].get("html_url") == task.get("full_check_run_url") == task.get("ci_run_url")):
+            return dict(observation, _verified_merged_source=None)
+        if split:
+            # Intact PR links must not let a failed split-run verification fall
+            # back to a different full run and overwrite the retained URLs.
+            observation = dict(observation, _verified_merged_source=None)
+            if not own:
+                return observation
         merge = observation["mergeCommit"]["oid"]
         identity = {key: task[key] for key in (
             "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
@@ -1021,46 +1118,81 @@ def _merged_source(
                 or not (branch == task["candidate_branch"] == entry["review_pr"]["branch"])):
             return observation
 
-        policy = load_ci_check_policy()
-        runs = _runs_by_id(observation["workflowRuns"])
-        sources = [row for row in runs.values() if row.get("head_branch") == branch
-                   and (_additional_pr_workflow(row, policy["workflow"])
-                        or (row.get("event") == "pull_request" and row.get("pull_requests") == []))]
-        if not sources or any(row.get("head_sha") != sha for row in runs.values()):
+        sources = [row for row in own_branch if _additional_pr_workflow(row, policy["workflow"])]
+        recover = split or any(row.get("event") == "pull_request" and row.get("pull_requests") == []
+                               for row in own_branch)
+        if not (sources or recover):
+            return observation
+        _, observed_ids = _rollup_sources(observation)
+        relevant = [row for row in runs.values() if _merged_run_in_scope(row, policy["workflow"], observed_ids)]
+        if any(row.get("head_sha") != sha for row in relevant):
             return observation
 
-        # With intact links candidate_check_evidence selects the full check
-        # as usual, including when a dispatch followed a quick PR check.
         full_run = None
-        if any(row.get("pull_requests") == [] for row in sources):
-            own = [row for row in runs.values() if row.get("head_branch") == branch
-                   and str(row.get("path")).split("@")[0] == policy["workflow"]]
-            if len(own) != 1 or entry["auto_merge_candidate_sha"] != sha:
+        quick_runs = []
+        superseded_dispatches = set()
+        if recover:
+            # The recorded URLs identify one run, even when ci.yml ran several times.
+            matches = [row for row in own if row["html_url"] == task["full_check_run_url"] == task["ci_run_url"]]
+            if len(matches) != 1 or entry["auto_merge_candidate_sha"] != sha:
                 return observation
-            full_run = own[0]
-            if (full_run.get("event") != "pull_request" or full_run.get("path") != policy["workflow"]
-                    or not (full_run["html_url"] == task["full_check_run_url"] == task["ci_run_url"])):
+            full_run = matches[0]
+            if full_run["event"] not in ("pull_request", "workflow_dispatch"):
                 return observation
+            for row in own:
+                if row["path"] != policy["workflow"] or row["workflow_id"] != full_run["workflow_id"]:
+                    return observation
+                if row is full_run:
+                    continue
+                if row["event"] == "pull_request":
+                    quick_runs.append(row)
+                elif (row["event"] == full_run["event"] == "workflow_dispatch"
+                      and row["status"] == "completed" and row["conclusion"] in {"cancelled", "failure"}
+                      and _workflow_run_order_key(row) < _workflow_run_order_key(full_run)):
+                    # Keep provenance and timing checks, but never use a prior
+                    # unsuccessful dispatch as evidence for required jobs.
+                    superseded_dispatches.add(row["id"])
+                else:
+                    return observation
+            if expect_quick and full_run["event"] == "workflow_dispatch" and not quick_runs:
+                return observation
+            sources.extend(own)
+            quick_runs.sort(key=_workflow_run_order_key, reverse=True)
 
+        workflow_paths: dict[int, str] = {}
         for row in sources:
+            _workflow_context(row)
+            path = row["path"]
+            if not isinstance(path, str) or not path or workflow_paths.setdefault(row["workflow_id"], path) != path:
+                return observation
             if (row["repository"]["full_name"] != repo or row["head_repository"]["full_name"] != repo
                     or type(row.get("run_attempt")) is not int or row["run_attempt"] < 1
                     or (row.get("pull_requests") != [] and _run_pr_number(observation, row) != number)):
                 return observation
 
-        # Even a completed workflow can have a partial rollup. Check every job
-        # against the API before trusting the commit-wide view.
-        for row in runs.values() if full_run is not None else sources:
-            names = _successful_run_jobs(repo, observation, row)
-            if row is full_run and not set(policy["full_checks"]) <= names:
-                return observation
-        for row in sources:
-            # The retained URLs identify the full check's run, not the attempt of a
-            # rerun. Any other rerun needs every job to name the attempt it belongs to.
-            if row["run_attempt"] != 1 and (row is full_run or any(
-                    job.get("run_attempt") != row["run_attempt"]
-                    for job in workflow_run_jobs(repo, row, observation))):
-                return observation
+        quick = set(policy["quick_checks"])
+        full = set(policy["full_checks"])
+        latest_quick = quick_runs[0] if quick_runs else None
+        pending_quick = latest_quick if recorded_quick in {"running", "queued"} else None
+        for row in relevant if recover else sources:
+            if row is full_run:
+                dispatch = row["event"] == "workflow_dispatch"
+                if not dispatch and row["pull_requests"] == [] and row["run_attempt"] != 1:
+                    return observation
+                allowed_skips = quick if dispatch else (set() if split else None)
+                names = _successful_run_jobs(repo, observation, row, dispatched=dispatch, skipped=allowed_skips)
+                if not full <= names:
+                    return observation
+            elif row in quick_runs:
+                state = _verified_quick_status(repo, observation, row, policy)
+                # Full CI authorized the merge. A nonpassing quick result must
+                # be the recorded one, or finish an already pending check.
+                if row is latest_quick and row is not pending_quick and state not in {"success", recorded_quick}:
+                    return observation
+            elif _additional_pr_workflow(row, policy["workflow"]) and row in sources:
+                _verify_additional_pr_jobs(repo, observation, row)
+            elif row["id"] not in superseded_dispatches:
+                _successful_run_jobs(repo, observation, row)
 
         head = quote(f"{repo.split('/')[0]}:{branch}", safe="")
         page_size = 100
@@ -1097,10 +1229,23 @@ def _merged_source(
         if (pr["html_url"] != observation["url"] or pr["draft"] is not False
                 or pr["merge_commit_sha"] != merge or pr["head"]["sha"] != sha):
             return observation
+        if created >= merged:
+            return observation
         for row in sources:
             started, updated = timestamp(row["created_at"]), timestamp(row["updated_at"])
-            if not created < started < merged or not started <= updated <= merged:
+            attempt_start = timestamp(row.get("run_started_at", row["created_at"]))
+            if ((row["event"] == "pull_request" and started <= created)
+                    or not started <= attempt_start < merged or updated < attempt_start
+                    or (updated > merged and (row is not pending_quick
+                                              or (row["run_attempt"] > 1 and not row.get("run_started_at"))))):
                 return observation
+        # Manual runs can precede PR creation. For a bus-bound dispatch
+        # retain the same clock tolerance used by record_full_check_run.
+        if full_run and full_run["event"] == "workflow_dispatch":
+            for request in entry.get("full_check", {}).get("requests", []):
+                if (request.get("run_id") == full_run["id"]
+                        and timestamp(full_run["created_at"]) < timestamp(request["requested_at"]) - timedelta(minutes=1)):
+                    return observation
         for earlier in history.values():
             old_sha = earlier["head"]["sha"]
             opened, closed = timestamp(earlier["created_at"]), timestamp(earlier["closed_at"])
@@ -1109,7 +1254,8 @@ def _merged_source(
                     or not opened <= closed < created
                     or (old_merge is not None and not opened <= timestamp(old_merge) <= closed)):
                 return observation
-        return dict(observation, _verified_merged_source=_MergedRunSource(tuple(sources), number))
+        pr_runs = tuple(row for row in sources if row["event"] == "pull_request")
+        return dict(observation, _verified_merged_source=_MergedRunSource(pr_runs, number))
     except (GitHubBusError, GitHubBusOffline, KeyError, AttributeError, TypeError, ValueError, OverflowError):
         # Preserve the normal unknown result on incomplete or unavailable evidence.
         return observation
@@ -1137,17 +1283,21 @@ def _verify_duplicate_pr_runs(
             raise ValueError("Unverified cross-branch workflow run")
 
 
-def latest_workflow_checks(
-    observation: dict[str, Any], *, full: dict[str, Any] | None = None
-) -> tuple[list[Any], list[dict[str, Any]]]:
-    """Keep the latest run per context, excluding only proven duplicate PR successes."""
+def _rollup_sources(observation: dict[str, Any]) -> tuple[list[tuple[int | None, dict[str, Any]]], set[int]]:
     checks = observation.get("statusCheckRollup") or []
     if observation.get("workflowRunLookupFailed") or not isinstance(checks, list):
         raise ValueError("Workflow run provenance unavailable")
     if any(not isinstance(check, dict) for check in checks):
         raise ValueError("Invalid check row")
     sources = [(action_run_id(check), check) for check in checks]
-    observed_ids = {run_id for run_id, _ in sources if run_id is not None}
+    return sources, {run_id for run_id, _ in sources if run_id is not None}
+
+
+def latest_workflow_checks(
+    observation: dict[str, Any], *, full: dict[str, Any] | None = None
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Keep the latest run per context, excluding only proven duplicate PR successes."""
+    sources, observed_ids = _rollup_sources(observation)
     unlinked = [check for run_id, check in sources if run_id is None]
     if unlinked and (observed_ids or observation.get("url")):
         # Losing every link of one or both PRs must not turn required jobs into external checks.
@@ -1157,12 +1307,14 @@ def latest_workflow_checks(
         if any(check.get("workflowName") or check.get("name") in action_names for check in unlinked):
             raise ValueError("Missing workflow check source")
     by_id = _runs_by_id(observation.get("workflowRuns", []))
+    source = None
     if full is not None and observation.get("state") == "MERGED":
         # Only the merge decision has the full check and verified sources.
         # Check the head response before reducing it to the rollup, where a
         # queued or empty workflow has no CheckRun.
         source = observation.get("_verified_merged_source")
         workflow = load_ci_check_policy()["workflow"]
+        by_id = {key: run for key, run in by_id.items() if _merged_run_in_scope(run, workflow, observed_ids)}
         for run in by_id.values():
             if _additional_pr_workflow(run, workflow) and (
                     not isinstance(source, _MergedRunSource) or not source.contains(run)):
@@ -1178,7 +1330,7 @@ def latest_workflow_checks(
         elif run.get("event") == "pull_request" and observation.get("url"):
             if _run_pr_number(observation, run) != _pr_identity(observation)[1]:
                 raise ValueError("Workflow run belongs to another PR")
-        context = _workflow_context(run)
+        context = _workflow_context(run, source)
         previous = latest.get(context)
         order = _workflow_run_order_key(run)
         if previous is None or order > _workflow_run_order_key(previous):
@@ -1191,7 +1343,7 @@ def latest_workflow_checks(
             continue
         if run.get("workflow_id") not in workflow_ids:
             continue
-        context = _workflow_context(run)
+        context = _workflow_context(run, source)
         previous = latest.get(context)
         if previous is not None and _workflow_run_order_key(run) > _workflow_run_order_key(previous):
             latest[context] = run
@@ -1365,6 +1517,14 @@ def _named_jobs_state(
     return ("incomplete", ", ".join(problems), url) if problems else ("success", "", url)
 
 
+def _quick_jobs_state(
+    run: dict[str, Any], quick_jobs: list[dict[str, Any]], required: list[str], head: str
+) -> tuple[str, str, str]:
+    # The run's own conclusion also covers jobs outside the quick check.
+    conclusion = "cancelled" if run.get("conclusion") == "cancelled" else "success"
+    return _named_jobs_state({**run, "conclusion": conclusion}, quick_jobs, required, head)
+
+
 def candidate_check_evidence(
     repo: str, observation: dict[str, Any], policy: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any], set[int]]:
@@ -1376,7 +1536,8 @@ def candidate_check_evidence(
     """
     head = str(observation.get("headRefOid") or "")
     unknown = {"status": "unknown", "url": "", "detail": "GitHub Actions evidence unavailable"}
-    if not re.fullmatch(r"[0-9a-f]{40}", head) or observation.get("workflowRunLookupFailed"):
+    if (not re.fullmatch(r"[0-9a-f]{40}", head) or observation.get("workflowRunLookupFailed")
+            or ("_verified_merged_source" in observation and observation["_verified_merged_source"] is None)):
         return dict(unknown), dict(unknown), set()
     try:
         rows = observation["workflowRuns"] if "workflowRuns" in observation else workflow_runs_for_head(repo, head)
@@ -1402,10 +1563,7 @@ def candidate_check_evidence(
             if run["event"] == "pull_request":
                 quick_jobs = [job for job in jobs if job.get("name") in policy["quick_checks"]]
                 if quick_jobs and quick["status"] == "not_run":
-                    # The run's own conclusion also covers jobs outside the quick check.
-                    state, detail, url = _named_jobs_state(
-                        {**run, "conclusion": "cancelled" if run.get("conclusion") == "cancelled" else "success"},
-                        quick_jobs, policy["quick_checks"], head)
+                    state, detail, url = _quick_jobs_state(run, quick_jobs, policy["quick_checks"], head)
                     quick = {"status": state, "url": url, "detail": detail}
                 full_jobs_ran = any(
                     job.get("name") in policy["full_checks"] and job.get("conclusion") != "skipped" for job in jobs)
@@ -1710,7 +1868,20 @@ def reconcile_candidate_lifecycle(
         entry.pop("candidate_head_mismatch", None)
         observation = _merged_source(config, repo, entry, task, observation)
         checks = candidate_check_status(repo, observation)
+        # A transient lookup failure must not erase evidence of a previous
+        # quick run or turn a dispatch-only merge into a split run.
+        previous_quick = task.get("quick_check_status")
+        if (observation.get("state") == "MERGED" and entry.get("auto_merge_candidate_sha") == candidate_sha
+                and checks["quick"]["status"] == "unknown" and previous_quick
+                and (previous_quick != "not_run" or observation.get("workflowRunLookupFailed")
+                     or not observation.get("statusCheckRollup"))):
+            checks["quick"]["status"] = previous_quick
         ci_status, ci_run_url = checks["ci_status"], checks["ci_run_url"]
+        if (observation.get("state") == "MERGED" and entry.get("auto_merge_candidate_sha") == candidate_sha
+                and ci_status != "success"):
+            # A blocking rollup job is not the full run which authorized the
+            # merge. Keep both recorded URLs for the next verification attempt.
+            ci_run_url = ""
         changed = record_full_check_run(config, entry, task, checks["full"]) or changed
         full_check_status = checks["full"]["status"]
         if full_check_status in RETRYABLE_FULL_CHECKS and open_full_check_request(entry, task):

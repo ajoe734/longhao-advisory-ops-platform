@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
-import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
+import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, supportsEligibility, timestamp } from "./ClarificationDrawer";
 import { validClarification } from "./ClarificationCase";
 import { EvaluationFacts } from "./CustomerProfileFacts";
 import { ContractImpactPanel, type HandlingDraft } from "./ContractImpactPanel";
@@ -28,6 +28,7 @@ interface Candidate {
   description: string;
   state: MatchingState;
   reason: string;
+  sale_status?: "available" | "unavailable" | "unknown";
   offer: {
     offer_version: string;
     service_name: string;
@@ -225,6 +226,8 @@ function validCandidate(row: unknown): row is Candidate {
     && typeof row.risk_as_of === "string" && typeof row.description_version === "string"
     && typeof row.description === "string" && typeof row.reason === "string"
     && (row.state === "eligible" || row.state === "needs_review" || row.state === "excluded")
+    && (row.sale_status === undefined || row.sale_status === "available"
+      || row.sale_status === "unavailable" || row.sale_status === "unknown")
     && validOffer(row.offer);
 }
 
@@ -281,10 +284,16 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
     && view.evaluation_version === attempt.evaluation && view.clarification_requested;
   const editable = view && requestedRun === null && !attempt;
-  const eligible = view && !view.stale && requestedRun === null ? view.candidates.filter(row => row.state === "eligible") : [];
+  const eligible = view && !view.stale && requestedRun === null && view.state === "eligible" && view.reason === "eligible_listings"
+    ? view.candidates.filter(row => row.sale_status === "available" && supportsEligibility(view, row)) : [];
   const needsReview = !!view && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
+  // Only a withdrawn No Match can be renewed with unchanged inputs. An
+  // unavailable catalogue also yields source_unavailable, but its run was needs_review.
+  const withdrawnNoMatch = view?.reason === "source_unavailable" && view.history.some(run =>
+    run.evaluation_version === view.evaluation_version && run.state === "no_match");
+  const canReevaluate = view && (view.stale || view.evaluation_version === null || withdrawnNoMatch);
   const allowed = {
-    evaluate: editable,
+    evaluate: editable && canReevaluate,
     // The customer can dispute a No Match too. The clarification itself changes no conclusion.
     request_clarification: editable && (needsReview || view.state === "no_match") && !view.stale
       && view.evaluation_version !== null && !view.clarification_requested,
@@ -339,6 +348,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
     if (replay ? replay !== attempt || replay.kind !== "unknown"
       : isJudgement(action) ? !editable || !judgement : !allowed[action]) return;
     setNotice(null);
+    setEligibleOnly(false);
     const { endpoint, view, scope } = page;
     const signal = begin();
     let request: Attempt = replay ?? {
@@ -496,7 +506,13 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         onJudge={editable ? judgement => void command(judgement.action, undefined, judgement) : undefined}>
         {requestedRun === null && <>
           <button type="button" className="worklist-reload" disabled={!allowed.evaluate}
+            aria-describedby={editable && !canReevaluate ? "matching-evaluate-reason" : undefined}
             onClick={() => void command("evaluate")}>重新評估</button>
+          {editable && !canReevaluate && <small id="matching-evaluate-reason">
+            {view.reason === "source_unavailable"
+              ? "來源仍無法取得，請在來源恢復後按「重新整理」確認最新資料。"
+              : "尚無新資料、新規則或核定重評事件，暫不需重新評估。"}
+          </small>}
           <button type="button" className="worklist-reload" disabled={!allowed.request_clarification}
             onClick={() => void command("request_clarification")}>請求釐清</button>
         </>}
@@ -508,7 +524,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         onPropose={editable ? judgement => void command(judgement.action, undefined, judgement) : undefined} />
       {eligible.length > 0 && <button type="button" className="worklist-reload" aria-pressed={eligibleOnly}
         onClick={() => setEligibleOnly(value => !value)}>{eligibleOnly ? "顯示全部組合" : "查看可申辦服務"}</button>}
-      {eligibleOnly && <p>僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。</p>}
+      {eligibleOnly && <p>僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。</p>}
       {view.candidates.length > 0 && <table>
         <caption>模型組合比較{(view.stale || requestedRun !== null) && "（當時結果，僅供查閱）"}</caption>
         <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態</th><th>固定方案</th></tr></thead>
@@ -516,7 +532,11 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           <td><strong>{row.name}</strong><div>{row.description}</div></td>
           <td>{marketRisk(row)}</td>
           <td>{resultLabel(view, row)}</td>
-          <td>{row.offer ? <>{row.offer.service_name}<div>{row.offer.currency} {row.offer.amount} · {
+          <td>
+            {requestedRun === null && (row.sale_status === "unavailable" || row.reason === "listing_unavailable"
+              ? <strong>目前不可訂閱</strong>
+              : row.state === "eligible" && row.sale_status !== "available" && <strong>可售狀態待確認，暫不可申辦</strong>)}
+            {row.offer ? <><div>{row.offer.service_name}</div><div>{row.offer.currency} {row.offer.amount} · {
             intervalLabels[row.offer.billing_interval]}</div><small>{row.offer.term_months} 個月</small></> : "—"}</td>
         </tr>)}</tbody>
       </table>}

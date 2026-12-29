@@ -31,6 +31,11 @@ const view = {
   candidates: [candidate, { ...candidate, portfolio_ref: "synthetic-b", listing_version: 23, name: "合成模型乙",
     risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],
 };
+// A withdrawn result permits recovery from the drawer even though it is not stale.
+const withdrawnRun = evaluation_version => ({
+  evaluation_version, state: "no_match", rule_version: view.rule_version, evaluated_at: view.evaluated_at,
+});
+const withdrawn = { ...view, reason: "source_unavailable", candidates: [], history: [withdrawnRun(4)] };
 
 // The drawer also reads its own clarification record. These cases cover the evaluation,
 // so answer with an empty record of the same version and leave that read out of the request list.
@@ -109,6 +114,17 @@ test("UI-08 opens the clarification drawer from the authorized evaluation withou
   const drawer = await ui.open();
   assert.match(drawer.textContent, /適合度釐清與重大變動處理/);
   assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", path(customer)]]);
+});
+
+test("the pinned drawer header starts at the scroll edge without a work-item padding gap", async t => {
+  const ui = await mount(t);
+  const drawer = await ui.open();
+  const header = drawer.querySelector("header");
+  assert.equal(ui.window.getComputedStyle(drawer).paddingTop, "0px");
+  const pinned = ui.window.getComputedStyle(header);
+  assert.equal(pinned.position, "sticky");
+  assert.equal(pinned.top, "0px");
+  assert.equal(pinned.zIndex, "1");
 });
 
 async function dismiss(ui) {
@@ -237,7 +253,7 @@ for (const [label, action] of [["請求釐清", "request_clarification"], ["重�
   test(`${action} uses the original command, locks both actions on unknown and replays only the original key`, async t => {
     const posts = [];
     const ui = await mount(t, request => {
-      if (request.method === "GET") return Response.json(view);
+      if (request.method === "GET") return Response.json(action === "evaluate" ? withdrawn : view);
       posts.push(request);
       if (posts.length === 1) return new Response(null, { status: 503 });
       return Response.json(view, { headers: { "Idempotency-Replayed": "true" } });
@@ -278,8 +294,8 @@ for (const [label, action] of [["請求釐清", "request_clarification"], ["重�
 test("confirmed clarification updates the matching version alone and a metrics outage leaves the evidence available", async t => {
   const ui = await mount(t, ({ url, method }) => {
     if (url.includes("/metrics?")) return new Response(null, { status: 503 });
-    if (method === "POST") return Response.json({ ...view, version: 12, clarification_requested: true });
-    return Response.json({ ...view, cohort: "2026-12/rule-8" });
+    if (method === "POST") return Response.json({ ...withdrawn, version: 12, clarification_requested: true });
+    return Response.json({ ...withdrawn, cohort: "2026-12/rule-8" });
   });
   await until(() => ui.panel().textContent.includes("暫時無法取得匹配統計"));
   button(await ui.open(), "請求釐清").click();
@@ -297,7 +313,7 @@ test("412 comparison survives opening the drawer and never enables a fresh inten
   let current = view;
   const ui = await mount(t, ({ method }) => {
     if (method === "GET") return Response.json(current);
-    current = { ...view, version: 13, evaluation_version: 5, clarification_requested: true };
+    current = { ...withdrawn, version: 13, evaluation_version: 5, history: [withdrawnRun(5)], clarification_requested: true };
     return new Response(null, { status: 412 });
   });
   button(await ui.open(), "請求釐清").click();
@@ -379,7 +395,7 @@ test("late customer responses cannot restore the previous drawer or revoke a dif
     if (method === "POST") return late.promise;
     if (url === path(other)) return Response.json({ ...view, profile_version: "other-profile", rule_version: "other-rule",
       assessment_ref: null, candidates: [], reason: "profile_incomplete" });
-    return Response.json({ ...view, cohort: "2026-12/rule-8" });
+    return Response.json({ ...withdrawn, cohort: "2026-12/rule-8" });
   });
   const first = await ui.open();
   await until(() => ui.requests.length === 2);

@@ -236,7 +236,12 @@ CONCLUSION = ("evaluated_at", "rule_version", "state", "reason", "candidates", "
 def assert_unchanged(desk, *evaluations):
     for old in evaluations:
         again = desk.staff(old["evaluation_version"])
-        assert {name: again[name] for name in CONCLUSION} == {name: old[name] for name in CONCLUSION}
+        # Only the live sale overlay is absent from a historical evaluation.
+        expected = {name: old[name] for name in CONCLUSION}
+        expected["candidates"] = [
+            {key: value for key, value in row.items() if key != "sale_status"} for row in old["candidates"]
+        ]
+        assert {name: again[name] for name in CONCLUSION} == expected
 
 
 def refused(response, status, code):
@@ -267,6 +272,9 @@ def test_a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old
     evaluated = desk.send(desk.path + "/evaluations", {"action": "evaluate"}, version=stale["version"])
     monkeypatch.undo()
     assert evaluated.status_code == 200 and rows(evaluated.json())["model-a"][0] == "eligible"
+
+    assert {row["portfolio_ref"]: row["sale_status"] for row in evaluated.json()["candidates"]
+            if row["state"] == "eligible"} == {"model-a": "unavailable", "model-b": "available"}
 
     # The result was out of date once it was saved. The next run reads the catalog again.
     current = desk.staff()
@@ -510,8 +518,11 @@ def test_b_e02_a_failed_source_is_not_a_no_match_and_recovery_evaluates_again(de
     desk.world.tick()
     again = desk.staff()
     assert (again["state"], again["reason"]) == ("needs_review", "source_unavailable")
+    assert not again["stale"] and again["history"][0]["evaluation_version"] == again["evaluation_version"]
+    assert [run["state"] for run in again["history"][:2]] == ["needs_review", "no_match"]
 
     desk.offer("model-a", "model-paused")
+    assert desk.staff()["stale"]
     recovered = desk.command({"action": "evaluate"}, key="after-recovery")
     assert recovered.status_code == 200 and recovered.json()["state"] == "eligible"
     assert desk.counts(failed["cohort"]) == (1, 1)
@@ -749,6 +760,8 @@ def test_b_e02_a_no_match_caused_by_a_failed_sync_leaves_the_denominator(desk):
     assert recorded(desk, "report_source_failure", wrong)["progress"] == "source_failed"
     shown, member = desk.staff(), desk.member()
     assert (shown["state"], shown["reason"]) == ("needs_review", "source_unavailable")
+    assert not shown["stale"] and shown["history"][0]["evaluation_version"] == shown["evaluation_version"]
+    assert shown["history"][0]["state"] == "no_match"
     assert (member["state"], member["candidates"]) == ("needs_review", [])
     assert desk.counts(wrong["cohort"]) == (0, 0)
     assert desk.case()["allowed_actions"] == []
