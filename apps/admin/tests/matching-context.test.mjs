@@ -269,20 +269,148 @@ test("舊版未決命令從歷史評次核對來源，原案一致才能原鍵�
   const key = "portfolio-matching:00000000-0000-0000-0000-0000000000dd";
   const scope = JSON.stringify(["portfolio-matching:v1", "reviewer", path(customer)]);
   const history = path(customer) + "?evaluation_version=3";
-  let source = second.id;
+  let wrongRun = true;
   const ui = start(t, route(original), ({ url, method }) => {
-    if (url === history) return Response.json({ ...old, assessment_ref: source });
+    if (url === history) return Response.json(wrongRun ? noMatch : old);
     if (method === "POST") return receipt({ ...old, version: 11, clarification_requested: true }, "true");
   });
   ui.window.sessionStorage.setItem(scope, JSON.stringify({ scope, key, kind: "unknown", action: "request_clarification",
     sent: old.evaluated_at, evaluation: old.evaluation_version, version: old.version }));
   await until(() => ui.panel()?.querySelector('[data-state="failed"]'));
   assert.ok(!ui.panel().textContent.includes(key) && !ui.find("以原鍵重播"));
-  source = original.id;
+  wrongRun = false;
   ui.find("重新載入").click();
   await until(() => ui.find("以原鍵重播") && !ui.find("以原鍵重播").disabled);
   ui.find("以原鍵重播").click();
   await until(() => ui.posts().length && ui.window.sessionStorage.length === 0);
   assert.deepEqual(ui.posts().map(r => [r.url, r.headers.get("Idempotency-Key"), r.headers.get("If-Match")]),
     [[path(customer) + "/evaluations", key, '"10"']]);
+});
+
+// A and B belong to the same customer. Only the authorized original route can
+// reconcile A after B becomes current. A new document gets only the tab's storage.
+const newer = { ...original, id: original.id.slice(0, -1) + "c", version: 3 };
+const nextView = { ...noMatch, assessment_ref: newer.id, profile_version: "新案專用" };
+const legacyScope = JSON.stringify(["portfolio-matching:v1", "reviewer", path(customer)]);
+const legacyKey = "portfolio-matching:00000000-0000-0000-0000-0000000000de";
+const legacyRow = JSON.stringify({ scope: legacyScope, key: legacyKey, kind: "unknown",
+  action: "request_clarification", sent: noMatch.evaluated_at, evaluation: 3, version: 10 });
+
+function reload(t, ui, respond) {
+  const entries = Object.entries(ui.window.sessionStorage);
+  const hash = ui.window.location.hash.slice(1);
+  ui.window.close();
+  const fresh = start(t, hash, respond);
+  for (const [key, value] of entries) fresh.window.sessionStorage.setItem(key, value);
+  return fresh;
+}
+
+async function usableNewCase(ui, key) {
+  await until(() => ui.panel()?.textContent.includes(newer.id) &&
+    (ui.find("請求釐清") && !ui.find("請求釐清").disabled || ui.panel().querySelector('[data-state="failed"]')));
+  assert.ok(ui.panel().textContent.includes("新案專用"), ui.panel().textContent);
+  assert.ok(!ui.find("以原鍵重播") && !ui.panel().textContent.includes(key));
+  assert.equal(ui.find("請求釐清").disabled, false);
+}
+
+async function originalReplay(ui, key) {
+  await until(() => ui.panel()?.textContent.includes(original.id) &&
+    (ui.find("以原鍵重播") || /與原案評估不符|MATCHING_READ/.test(ui.panel().textContent)));
+  assert.ok(ui.panel().textContent.includes(key), ui.panel().textContent);
+  assert.ok(!ui.panel().textContent.includes("新案專用"));
+  assert.ok(!ui.find("重新評估") && !ui.find("請求釐清") && !ui.find("檢視評估依據"));
+  await until(() => ui.find("以原鍵重播") && !ui.find("以原鍵重播").disabled);
+}
+
+const commandParts = request => [request.url, request.headers.get("Idempotency-Key"),
+  request.headers.get("If-Match"), request.body];
+
+test("固定歷史 A 的 v1 未決釐清不阻擋 B，重載及切換不移交命令，回 A 才能核對", async t => {
+  const history = path(customer) + "?evaluation_version=3";
+  const prior = { ...noMatch, evaluation_version: 3, version: 10 };
+  const posts = [];
+  let denied = false;
+  function respond(request) {
+    if (request.url === detail(newer)) return assessment(newer);
+    if (request.url === history) return denied ? refused() : Response.json(prior);
+    if (request.url === path(customer)) return Response.json(nextView);
+    if (request.method === "POST") {
+      posts.push(commandParts(request));
+      return receipt({ ...prior, version: 11, clarification_requested: true }, "true");
+    }
+  }
+  let ui = start(t, route(newer), respond);
+  ui.window.sessionStorage.setItem(legacyScope, legacyRow);
+  await usableNewCase(ui, legacyKey);
+  assert.ok(ui.requests.some(row => row.url === history));
+  ui = reload(t, ui, respond);
+  await usableNewCase(ui, legacyKey);
+  assert.equal(ui.window.sessionStorage.getItem(legacyScope), legacyRow);
+  ui.window.location.hash = route(original);
+  await originalReplay(ui, legacyKey);
+  ui.window.location.hash = route(newer);
+  await usableNewCase(ui, legacyKey);
+  ui.window.location.hash = route(original);
+  await originalReplay(ui, legacyKey);
+  denied = true;
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().querySelector('[data-state="denied"]'));
+  assert.ok(!ui.panel().textContent.includes(legacyKey));
+  assert.deepEqual(posts, []);
+  denied = false;
+  ui = reload(t, ui, respond);
+  await originalReplay(ui, legacyKey);
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("已核對原命令收據"));
+  assert.deepEqual(posts, [[path(customer) + "/evaluations", legacyKey, '"10"', '{"action":"request_clarification"}']]);
+  assert.equal(ui.window.sessionStorage.length, 0);
+});
+
+test("重評 A 回應遺失後現行為 B，查詢、重載、403 復權後只重播 A 原鍵原版原內容", async t => {
+  const old = { ...noMatch, stale: true, reason: "evaluation_stale" };
+  const current = { ...nextView, version: 12, evaluation_version: 5 };
+  const posts = [];
+  let denied = false;
+  function respond(request) {
+    if (request.url === detail(newer)) return assessment(newer);
+    if (request.url === path(customer)) return denied ? refused() : Response.json(posts.length ? current : old);
+    if (request.url === path(customer) + "?evaluation_version=4") return Response.json(noMatch);
+    if (request.method === "POST") {
+      posts.push(commandParts(request));
+      if (posts.length === 1) throw new TypeError("lost response");
+      return receipt(current, "true");
+    }
+    if (request.url.endsWith("/clarification")) return Response.json(posts.length
+      ? { ...record, version: 12, evaluation_version: 5 } : { ...record, stale: true });
+  }
+  let ui = start(t, route(original), respond);
+  await until(() => ui.find("重新評估") && !ui.find("重新評估").disabled);
+  ui.find("重新評估").click();
+  await until(() => ui.find("查詢原筆"));
+  const key = posts[0][1];
+  assert.deepEqual(posts[0], [path(customer) + "/evaluations", key, '"11"', '{"action":"evaluate"}']);
+  ui.find("查詢原筆").click();
+  await originalReplay(ui, key);
+  ui.window.location.hash = route(newer);
+  await usableNewCase(ui, key);
+  ui = reload(t, ui, respond);
+  await usableNewCase(ui, key);
+  ui.window.location.hash = route(original);
+  await originalReplay(ui, key);
+  ui = reload(t, ui, respond);
+  await originalReplay(ui, key);
+  denied = true;
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().querySelector('[data-state="denied"]'));
+  assert.equal(posts.length, 1);
+  assert.ok(!ui.panel().textContent.includes(key));
+  assert.equal(ui.window.sessionStorage.length, 1);
+  denied = false;
+  ui.find("查詢").click();
+  await originalReplay(ui, key);
+  ui.find("以原鍵重播").click();
+  await until(() => ui.panel().textContent.includes("已核對原命令收據"));
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.equal(ui.window.sessionStorage.length, 0);
+  assert.ok(!ui.find("以原鍵重播") && !ui.find("請求釐清") && !ui.panel().textContent.includes("新案專用"));
 });
