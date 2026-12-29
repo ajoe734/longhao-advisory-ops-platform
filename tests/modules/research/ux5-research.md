@@ -1350,3 +1350,28 @@ run_research_tests -p tests.modules.research.lock_trace $q tests/modules/legendf
 | 1、2 | 756956e1b9b03169bbd68ec8fa24bf94232f5cae 第二組 11 過、174 未選，97 組鎖序無循環。report_signature/service.py 的 _check_access 預檢和交易重讀現版及來源，research/service.py 的 _gate 與 _review_types 共用 _reviewer_allowed。eligibility.py 依 People 當前職務、標的與未解除衝突判定。舊稿與衝突均未增核可，新稿仍能核可。原回執保留角色、歸屬與指紋比對。 | PG 併發與隔離。 |
 | 1 延伸 | 014c1df75b95b6fe7d88ac138b6a97acfcce7939 第三組 5 過、186 未選。_requirement、freeze、signing_stop 與 research/signing.py 的 package 重核所需覆核。核可後出現衝突，回執仍 201，直接凍結 409。凍結後出現衝突，預覽指出缺法遵，送簽 409，請求、簽署與發布均 0。 | 真實人事資料與本人簽署方式。 |
 | 3、4 | 8a9ecb8ea71155f0bf492b4ad9b501879eeda96e 第四組 7 過、179 未選，104 組鎖序無循環。research/artifacts.py 的 candidate_scope 沿用 M09 _scope 的來源與授權條件。research/signing.py 的 source_current 再核 M07 取代紀錄，供 ReplacedPackageGuard、bundle_ready、SigningView 使用。故障消除後取代案 1/1/0，已發布案 1/1/1，兩者會員皆 403，畫面保留 verified、顯示不可讀及分析師責任。對照 200。 | Pantheon、LegendFlow 端點及實機狀態。 |
+| 5、6 | 83708cb3cf1ac5f05df55478ca7438e0e7ca02e9 第五組 6 過、194 未選，136 組鎖序無循環。longhao_platform/synthetic_projections.py 的 authorized 與 legendflow_delivery/plugin.py 的 _resolve 共用 _audience。M08 缺會員受眾時以 M05 _decision_current 區別待裁定、查詢故障與明確失效。即使第二次查詢成功也須以原事件或原工作重新取得受眾。service.py 的 _entitled_until 在查不到時不顯示。保留原事件或查詢恢復後只送一次，撤回同意及 Profile 異動仍不送。 | 未接正式投組與通路。 |
+
+### 第十輪跨模組驗證
+
+產品最後提交 83708cb3cf1ac5f05df55478ca7438e0e7ca02e9，以下前四組 Python 及前端以此產品執行。904d60ff27f6ab0f563cd627887538a91421bd3c 再加交易前插入衝突與原工作結果檢查，沿用上方 q 和函式。
+
+```bash
+run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+run_research_tests tests/modules/legendflow_delivery/test_ux5_{common_report_access,report_eligibility,redrive_preflight}.py
+run_research_tests tests/modules/agora_review/test_{contract_worker_http,round2_review_regressions,security_automation,uat,ui_contract}.py
+run_research_tests -p tests.modules.research.lock_trace $q qa/test_ux_v4_member_research.py qa/test_ux_v5_decision.py tests/modules/research/test_ux5_review_subflow_behavior.py -k 'direct_review_authority or candidate_replacement_at_publication or private_dispatch_pause or published_history or recorded_interruption or invalidates_old_actions or test_ux_v4_member_research or confirmed_version_is_adopted or reject_blocks_scope or superseded_source or second_review_is_asked or test_uc07_d_n01 or reassignment_after_freeze'
+run_research_tests $q -k 'direct_review_authority or candidate_replacement_at_publication or private_dispatch_pause' -p tests.modules.research.lock_trace
+node --test --test-concurrency=2 tests/modules/{research,report_signature,decision,publication,legendflow_delivery}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs
+(cd apps/admin && ./node_modules/.bin/tsc -b --noEmit)
+python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py
+git diff --check eae02b94...HEAD
+```
+
+| 項目 | 結果與界線 |
+|---|---|
+| M07、M09、M06 | 分程序執行上列前三組，各 73、76、53 過。 |
+| S06.1、S06.2、S07.1、S07.2 | Node 454 過，取消、略過、TODO 各 0，TypeScript 通過。前端未改，依既有 SigningOutcome 契約顯示來源阻塞與負責人。 |
+| 契約與資料 | 文件、契約、SQL 語法通過。14 模組、263 案，372 操作、723 schemas、82 事件，正例 676 反例 681，14 檔 2819 筆 SQL。本輪未變更 API、事件、migration 或資料庫提案。 |
+| operational_acceptance_sha | 待同一候選獨審、完整 CI、合併及營運驗收。未測正式 PG/RLS、遠端供應商或真實本人驗證。必要第二覆核與簽署方法仍依既有待核政策。 |
+| ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 與完整流程驗收。VM 禁止啟動產品、預覽、瀏覽器測試伺服器或 Compose。 |
