@@ -105,6 +105,7 @@ class ResearchWorkbench:
         self.eligibility = eligibility or ResearchEligibility(None)
         self._lock = RLock()
         self._member_assets: dict[tuple[str, str], AssetRecord] = {}
+        self._pending_views: dict[tuple[str, str, str, str], str] = {}
         self._replays: dict[tuple[str, str, str, str], tuple[str, dict[str, Any], int]] = {}
 
     @staticmethod
@@ -995,9 +996,24 @@ class ResearchWorkbench:
         key = (str(principal.tenant_id), str(principal.actor_id), operation, request_key)
         fingerprint = canonical_hash(payload)
         record = self._replays.get(key)
-        if record and record[0] != fingerprint:
+        if (record and record[0] != fingerprint) or self._pending_views.get(key, fingerprint) != fingerprint:
             raise PlatformError(409, "RESEARCH_IDEMPOTENCY_CONFLICT", "冪等鍵已用於其他操作。")
         return key, fingerprint, record
+
+    def _committed_view(self, principal, scope, key, fingerprint, selected_id=None):
+        """A committed command may need a fresh authorized read, never a second mutation."""
+        replay = key in self._pending_views
+        self._pending_views[key] = fingerprint
+        try:
+            if selected_id is None:
+                case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, scope.case.id])
+                scope = replace(scope, case=case, origin=self._origin(case))
+            value, etag = self._view(principal, scope, selected_id)
+        except TimeoutError as exc:
+            raise PlatformError(503, "RESEARCH_RECEIPT_PENDING", "已儲存，請用原操作重新取得結果。", retryable=True) from exc
+        self._replays[key] = (fingerprint, deepcopy(value), etag)
+        del self._pending_views[key]
+        return value, etag, replay
 
     def upload(self, principal: Principal, case_id: str, body: dict, expected: int, key: str, correlation: str, *, adopt=False):
         with self._lock:
@@ -1186,6 +1202,8 @@ class ResearchWorkbench:
         )
         if prior:
             return deepcopy(prior[1]), prior[2], True
+        if replay_key in self._pending_views:
+            return self._committed_view(principal, scope, replay_key, fingerprint, version.id)
         if version.version != expected or report.current_version_id != version.id:
             raise PlatformError(412, "RESEARCH_VERSION_STALE", "報告或覆核版本已更新，請重新載入。")
         if kind not in self._review_types(principal, scope, version, reviews[version.id]):
@@ -1227,9 +1245,7 @@ class ResearchWorkbench:
                 if isinstance(exc, TimeoutError):
                     raise PlatformError(503, "RESEARCH_REVIEW_UNAVAILABLE", "暫時無法儲存，請重試原覆核。", retryable=True) from exc
                 raise
-        value, etag = self._view(principal, scope, version.id)
-        self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
-        return value, etag, False
+        return self._committed_view(principal, scope, replay_key, fingerprint, version.id)
 
     @staticmethod
     def _review_entries(issues: list[dict[str, Any]], body: dict, kind: str, version) -> list[dict[str, Any]]:
@@ -1264,6 +1280,8 @@ class ResearchWorkbench:
             replay_key, fingerprint, prior = self._replay(principal, name, key, {"case_id": case_id, **body})
             if prior:
                 return deepcopy(prior[1]), prior[2], True
+            if replay_key in self._pending_views:
+                return self._committed_view(principal, scope, replay_key, fingerprint)
             report, versions, _reviews = self._report(scope)
             if expected != self._etag(scope, report):
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
@@ -1321,10 +1339,7 @@ class ResearchWorkbench:
                     if isinstance(exc, TimeoutError):
                         raise PlatformError(503, "RESEARCH_STEP_UNAVAILABLE", "暫時無法儲存，請重試原操作。", retryable=True) from exc
                     raise
-            case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, case_id])
-            value, etag = self._view(principal, replace(scope, case=case, origin=self._origin(case)))
-            self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
-            return value, etag, False
+            return self._committed_view(principal, scope, replay_key, fingerprint)
 
     def _can_resume_not_adopt(
         self, principal: Principal, scope: Scope, states: set[str], command: str, reason: str,
