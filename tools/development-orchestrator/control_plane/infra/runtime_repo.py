@@ -1332,8 +1332,8 @@ def _antigravity_has_success(path: Path) -> bool:
     if not data or len(data) > limit:
         raise ValueError("empty or incomplete worker log")
     success = False
-    for line in data.decode("utf-8").splitlines():
-        event = parse_single_object(line)
+    for line in data.splitlines():
+        event = parse_single_object(line.decode("utf-8"))
         if event.get("event") != "result":
             continue
         result = event.get("result")

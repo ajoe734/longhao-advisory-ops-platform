@@ -14647,6 +14647,21 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertGreater(reads, 0)
         self.assertEqual(state["workers"]["run-a"]["status"], "waiting_approval")
 
+    def test_r29_prune_matches_ending_receipt_by_worker_key(self):
+        import approval_queue
+
+        cfg = self._r13_inbox_board()
+        card = "UX5-ATTRIBUTION"
+        worker = dict(provider="claude", task_id=card, status="running", pid=2**22+1, session_id="session-1")
+        self.write_runtime_state({"workers": {"run-a": worker}})
+        self._r21_ask(cfg, card, "run-a", "apr-1")
+        self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+        board = self.read_board()
+        task = next(t for t in board["tasks"] if t["id"] == card)
+        task["worker_outcomes"] = {"run-a": {"outcome": "advanced", "command": "handoff"}}
+        self.write_board(board)
+        self.assertEqual([item["approval_id"] for item in approval_queue.prune_stale_approvals(cfg)], ["apr-1"])
+
     def test_r29_exit_during_prune_preserves_final_session(self):
         import approval_queue
 
