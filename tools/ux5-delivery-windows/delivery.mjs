@@ -6,65 +6,280 @@ import { createRequire } from "node:module";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const states = {
-  "S08.1-全部成功": ["目前清單全部送達，已讀另計", "已送達 2", "已讀回執 1"],
-  "S08.1-部分未知": ["有 1 筆結果未知，請先查原筆", "結果未明，僅查詢原交付，不重送", "查詢供應商並對帳"],
-  "S08.1-權益不符": ["權益不符", "已停止", "解除後仍須重驗內容時效"],
-  "S08.1-報告連結不可讀": ["報告連結不可讀，請修復原版本後再查核", "停止 1"],
-  "S08.2-修訂待簽": ["修訂待簽時請回研究覆核", "查詢替代發布", "更正理由"],
-  "S08.2-撤回完成": ["撤回完成，舊連結已停止", "請至逐會員交付核對通知回執"],
-  "S08.2-通知部分失敗": ["通知失敗 1 筆", "必要通知，只核對原收件人", "通知所指原交付"],
-  "S08.2-舊連結權益不足": ["舊連結權益不足", "請客服核對原契約與歷史保留政策"],
-};
-const names = Object.keys(states);
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
-const now = "2026-12-01T09:00:00Z";
+const now = "2026-12-01T09:00:00Z", later = "2026-12-01T09:05:00Z";
+const operator = ["delivery_operator"], corrector = ["analyst", "analyst_reviewer"];
+export const BANNER = "合成畫面，缺正式入口，不計通過";
+const LOOKUP = "查詢供應商並對帳", REDRIVE = "重試已確認失敗項", CHECK = "查核原報告連結", CORRECT = "建立更正連結";
+const DETAIL = "查看原始回執與對帳", UNKNOWN = "結果未明，僅查詢原交付，不重送";
+const reason = "check_original";
+
+// ---- synthetic originals, with every field the pinned service returns ----
+
+// features/publication/types.ts and features/legendflow_delivery/types.ts, required fields.
+export const PUBLICATION = ["id", "tenant_id", "version", "created_at", "updated_at", "allowed_actions", "report_version_id",
+  "signature_id", "recommendation_version_ids", "bundle_manifest_sha256", "state", "created_from_signature_event_id",
+  "audience_snapshot_id", "recipient_count", "published_at", "valid_until", "correction_publication_id", "withdrawal_reason_code"];
+export const DELIVERY = ["id", "tenant_id", "version", "created_at", "updated_at", "allowed_actions", "publication_id",
+  "customer_id", "channel", "content_sha256", "state", "provider_message_ref", "attempt_count", "accepted_at", "sent_at",
+  "delivered_at", "read_at", "read_capability", "last_entitlement_decision_id", "last_error_code"];
+
+function publication(extra) {
+  const snapshot = randomUUID();
+  return { id: randomUUID(), tenant_id: randomUUID(), version: 3, created_at: now, updated_at: now,
+    report_version_id: randomUUID(), signature_id: randomUUID(), recommendation_version_ids: [randomUUID()],
+    bundle_manifest_sha256: sha("bundle " + snapshot), state: "published", created_from_signature_event_id: randomUUID(),
+    audience_snapshot_id: snapshot, audience: { kind: "research", portfolio_ref: "", rule_version: "synthetic-v1",
+      snapshot_sha256: sha("audience " + snapshot), stopped: 0 },
+    recipient_count: 2, published_at: now, valid_until: "2027-01-01T00:00:00Z", correction_publication_id: null,
+    withdrawal_reason_code: null, ...extra };
+}
+
+function delivery(source, extra) {
+  return { id: randomUUID(), tenant_id: source.tenant_id, version: 4, created_at: now, updated_at: now,
+    publication_id: source.id, customer_id: randomUUID(), channel: "legendflow",
+    content_sha256: sha("body " + source.report_version_id), state: "queued", provider_message_ref: null, attempt_count: 1,
+    accepted_at: null, sent_at: null, delivered_at: null, read_at: null, read_capability: "unknown",
+    last_entitlement_decision_id: randomUUID(), last_error_code: null, purpose: "service",
+    entitlement_id: randomUUID(), entitlement_version: 1, replaces_delivery_id: null, receipts: [], ...extra };
+}
+
+function delivered(source, extra, read) {
+  const row = delivery(source, { state: "delivered", accepted_at: now, sent_at: now, delivered_at: now, ...extra });
+  row.provider_message_ref = "synthetic-" + row.id.slice(0, 8);
+  if (read) Object.assign(row, { read_at: later, read_capability: "supported" });
+  row.receipts = ["delivered", ...read ? ["read"] : []].map(state => ({ id: randomUUID(), event_id: randomUUID(), state,
+    occurred_at: state === "read" ? later : now, received_at: state === "read" ? later : now,
+    asset_id: randomUUID(), sha256: sha(row.id + state), applied: true }));
+  return row;
+}
+
+// One publication, the row under test first, and another member's delivered original.
+function pair(extra) {
+  const source = publication();
+  return { publications: [source], deliveries: [delivery(source, extra), delivered(source, {}, true)] };
+}
+const unknown = () => pair({ state: "unknown", last_error_code: "provider_result_unknown" });
+const stopped = code => () => pair({ state: "suppressed", last_error_code: code });
+
+// Two members received the withdrawn original. One notice failed, the other arrived.
+function notices() {
+  const source = publication({ state: "withdrawn", version: 4, withdrawal_reason_code: "material_error" });
+  const originals = [delivered(source), delivered(source)];
+  const notice = original => ({ customer_id: original.customer_id, entitlement_id: original.entitlement_id,
+    last_entitlement_decision_id: original.last_entitlement_decision_id, replaces_delivery_id: original.id,
+    purpose: "withdrawn_notice", content_sha256: sha("notice " + original.id) });
+  return { publications: [source], deliveries: [
+    delivery(source, { ...notice(originals[0]), state: "failed", attempt_count: 5, last_error_code: "provider_rejected" }),
+    delivered(source, notice(originals[1])), ...originals] };
+}
+
+// ---- the published contract of the pinned service ----
+
+// publication/service.py _publication_actions, legendflow_delivery/service.py _delivery_actions.
+const publicationActions = (row, roles) => [
+  ...["published", "partially_failed"].includes(row.state) && roles.includes("analyst_reviewer") ? ["link_publication_correction"] : [],
+  ...["published", "partially_failed"].includes(row.state) && roles.some(r => ["analyst_reviewer", "compliance_supervisor"].includes(r))
+    ? ["withdraw_publication"] : []];
+const deliveryActions = (row, roles) => roles.includes("delivery_operator") &&
+  ["unknown", "queued", "accepted", "failed"].includes(row.state) ? ["reconcile_delivery"] : [];
+
+/** Answers one session. Every answer follows from the data and the requests so far, so a record can be replayed. */
+export function server(name, data) {
+  const { roles, stale } = specs[name];
+  const rows = structuredClone(data.deliveries), listed = structuredClone(data.deliveries);
+  const problem = (status, code) => [status, { type: "about:blank", title: code, status, code, detail: code,
+    correlation_id: "synthetic", retryable: false }];
+  const isNotice = row => row.purpose !== "service";
+  const page = items => [200, { items, next_cursor: null, as_of: now, total_estimate: items.length }];
+  // to_api alone. purpose is not in it, and only list_deliveries adds lineage and receipts.
+  const plain = row => ({ ...Object.fromEntries(DELIVERY.map(key => [key, row[key]])), allowed_actions: deliveryActions(row, roles) });
+  function view(row, projected) {
+    const source = data.publications.find(p => p.id === row.publication_id);
+    return { ...plain(row), ...projected || isNotice(row) ? { purpose: row.purpose, report_version_id: source.report_version_id,
+      link_check_available: !isNotice(row), publication_state: source.state,
+      correction_publication_id: source.correction_publication_id } : {},
+    entitlement_id: row.entitlement_id, entitlement_version: row.entitlement_version,
+    replaces_delivery_id: row.replaces_delivery_id, receipts: row.receipts };
+  }
+  return ({ phase, method, path, match }) => {
+    const url = new URL(path, "https://synthetic.invalid"), query = url.searchParams;
+    const [, , , kind, id, action] = url.pathname.split("/");
+    if (method === "GET" && url.pathname === "/health/ready") return [200, { status: "ready",
+      modules: ["M08", "M09"].map(module_id => ({ module_id, status: "loaded" })) }];
+    if (method === "GET" && url.pathname === "/internal/platform/dev-identities") return [200, { items: [data.actor] }];
+    if (!url.pathname.startsWith("/api/v1/")) return problem(404, "not_found");
+    if (method === "GET" && kind === "publications" && !action) {
+      if (!roles.some(r => ["analyst", "service_agent", "compliance_reviewer"].includes(r))) return problem(403, "forbidden");
+      const items = data.publications.map(row => ({ ...row, allowed_actions: publicationActions(row, roles) }));
+      if (!id) return page(items);
+      const found = items.find(row => row.id === id);
+      return found ? [200, found] : problem(404, "resource_not_found");
+    }
+    if (kind !== "deliveries" || !roles.includes("delivery_operator")) return problem(403, "forbidden");
+    if (method === "GET" && !id) {
+      const ordered = (stale ? listed : rows).toSorted((a, b) => isNotice(b) - isNotice(a) || (a.id < b.id ? -1 : 1));
+      if (!query.has("check_delivery_id")) return page(ordered.map(row => view(row, phase === "synthetic")));
+      const row = ordered.find(r => r.id === query.get("check_delivery_id") && r.publication_id === query.get("publication_id"));
+      return page(row ? [{ ...view(row, true), link_status: data.link_status }] : []);
+    }
+    const row = rows.find(r => r.id === id);
+    if (method !== "POST" || action !== "reconciliation" || !row) return problem(403, "forbidden");
+    if (match !== `"${row.version}"`) return problem(412, "stale_version");
+    // The provider still does not know. The query itself is an attempt and a new version.
+    Object.assign(row, { version: row.version + 1, attempt_count: row.attempt_count + 1, updated_at: later });
+    return [202, plain(row)];
+  };
+}
+
+const NAMED = ["id", "version", "state", "code", "purpose", "report_version_id", "signature_id", "audience_snapshot_id",
+  "link_check_available", "link_status", "replaces_delivery_id", "allowed_actions"];
+const named = row => Object.fromEntries(NAMED.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
+export const brief = body => ({ ...named(body), ...body.items ? { items: body.items.map(named) } : {} });
+
+// ---- the states: who, where, what is read, what must be seen ----
+
+const list = "GET /api/v1/deliveries?limit=50 200", publications = "GET /api/v1/publications?limit=50 200";
+const publicationRead = ({ publications: [p] }, status = 200) => `GET /api/v1/publications/${p.id} ${status}`;
+const lookup = ({ deliveries: [row] }) => `POST /api/v1/deliveries/${row.id}/reconciliation 202`;
+const original = p => [`原發布 ${p.id}`, `受眾快照 ${p.audience_snapshot_id} · 簽章 ${p.signature_id}`];
+const listing = p => [`發布版本 ${p.version}`, `簽署 ${p.signature_id}`, `快照 ${p.audience_snapshot_id}`];
+const open = row => page => page.locator("tr").filter({ hasText: row.id }).getByRole("button", { name: DETAIL, exact: true }).click();
+const button = (page, name) => page.getByRole("button", { name, exact: true });
+const beforeQuery = { api: () => [list], controls: { [LOOKUP]: true },
+  phrases: ({ deliveries: [row] }) => ["有 1 筆結果未知，請先查原筆", `交付 ${row.id} · v4`, UNKNOWN, LOOKUP],
+  async act(page, { deliveries: [row] }) {
+    await open(row)(page);
+    await page.locator("#m09-reason").fill(reason);
+  } };
+const query = page => button(page, LOOKUP).click();
+const monitor = "/publications/synthetic-id"; // the shell opens the list of UI-17 with this placeholder
+const correction = { route: ({ publications: [p] }) => "/publications/" + p.id };
+const deliveries = { roles: operator, route: () => "/deliveries" };
+
+// controls: true can be pressed, false is shown but disabled. A button that is not named must be absent.
+export const specs = {
+  "S08.1-全部成功": { ...deliveries,
+    data() {
+      const source = publication();
+      return { publications: [source], deliveries: [delivered(source, {}, true), delivered(source)] };
+    },
+    phases: {
+      list: { api: () => [list], phrases: () => ["目前清單全部送達，已讀另計", "已送達 2", "已讀回執 1"] },
+      detail: { controls: { [LOOKUP]: false }, act: (page, data) => open(data.deliveries[0])(page),
+        phrases: ({ deliveries: [row] }) => [`交付 ${row.id} · v4`, ...row.receipts.flatMap(r => [`${r.state} · 已套用`, `回執 ${r.id}`])] },
+    } },
+  "S08.1-部分未知": { ...deliveries, data: unknown, phases: {
+    before: beforeQuery,
+    after: { api: data => [lookup(data), list], controls: { [LOOKUP]: false }, act: query,
+      phrases: ({ deliveries: [row] }, key) => [`交付 ${row.id} · v5`, "嘗試紀錄 2 次（含查詢）", `原請求 ${key}`,
+        "原交付更新為 v5 · 結果未知（待對帳）"] },
+  } },
+  // The list still answers with the version before the query, as a delayed read would.
+  "S08.1-部分未知-舊版重讀": { ...deliveries, data: unknown, stale: true, phases: {
+    before: beforeQuery,
+    after: { api: data => [lookup(data), list], controls: { [LOOKUP]: false }, act: query,
+      phrases: (_, key) => ["等待更新回執", `原請求 ${key}`, "外部處理中", "請等待，勿重送"] },
+  } },
+  "S08.1-權益不符": { ...deliveries, data: stopped("entitlement_revoked"), phases: {
+    detail: { api: () => [list], controls: { [LOOKUP]: false }, act: (page, data) => open(data.deliveries[0])(page),
+      phrases: ({ deliveries: [row] }) => ["停止 1", "權益不符", `交付 ${row.id} · v4`, "上次原因 entitlement_revoked",
+        "解除後仍須重驗內容時效"] },
+  } },
+  "S08.1-權益不符-檢查時點": { ...deliveries, data: stopped("entitlement_revoked"),
+    missing: { looked: ["檢查時點", "檢查時間"], owner: "UX5-DELIVERY",
+      reason: "S08_1 規格要求顯示檢查時點。GET /deliveries 與畫面只有更新時間及權益判定編號，不能代替" },
+    phases: {
+      detail: { api: () => [list], controls: { [LOOKUP]: false }, act: (page, data) => open(data.deliveries[0])(page),
+        phrases: ({ deliveries: [row] }) => [`權益判定 ${row.last_entitlement_decision_id}`, "已停止 · 嘗試紀錄 1 次（含查詢）"] },
+    } },
+  "S08.1-報告連結不可讀": { ...deliveries, data: stopped("report_not_readable"), phases: {
+    detail: { api: () => [list], controls: { [LOOKUP]: false }, act: (page, data) => open(data.deliveries[0])(page),
+      phrases: ({ deliveries: [row] }) => ["停止 1", `交付 ${row.id} · v4`, "報告連結不可讀，請修復原版本後再查核"] },
+  } },
+  "S08.2-修訂待簽": { roles: corrector, route: () => monitor,
+    data: () => ({ publications: [publication()], deliveries: [], unsigned: randomUUID() }),
+    missing: { looked: ["修訂待簽", "處理中", "停止待送並建立修訂"], owner: "UX5-RESEARCH 簽署接回、UX5-DELIVERY 停止待送",
+      reason: "發布件沒有修訂待簽狀態，也沒有原版處理中與未送停止的入口或資料。提示文字只表示有更正權且尚無相符替代件" },
+    phases: {
+      formal: { api: () => [publications], controls: { 建立更正: true }, phrases: ({ publications: [p] }) => ["已發布", ...listing(p)],
+        act: page => page.locator("summary").click() },
+      synthetic: { api: data => [publications, publicationRead(data), `GET /api/v1/publications/${data.unsigned} 404`],
+        controls: { [CORRECT]: false },
+        async act(page, data) {
+          await button(page, "建立更正").click();
+          await page.locator("#replacement-publication-id").fill(data.unsigned);
+          await page.locator("#correction-reason").fill(reason);
+          await button(page, "查詢替代發布").click();
+        },
+        phrases: ({ publications: [p] }) => [...original(p), "修訂待簽時請回研究覆核", "無法讀取替代發布，請核對 ID 與權限"] },
+    } },
+  "S08.2-修訂待簽-無更正權": { ...correction, roles: ["analyst"],
+    data: () => ({ publications: [publication()], deliveries: [] }), phases: {
+      denied: { api: data => [publications, publicationRead(data)], controls: { [CORRECT]: false }, absent: ["修訂待簽"],
+        phrases: ({ publications: [p] }) => [...original(p), "目前狀態或角色不允許建立更正"] },
+    } },
+  "S08.2-修訂待簽-無讀取權": { ...correction, roles: ["analyst_reviewer"],
+    data: () => ({ publications: [publication()], deliveries: [] }), phases: {
+      denied: { api: data => [publications.replace(/200$/, "403"), publicationRead(data, 403)], absent: ["受眾快照", "更正內容"],
+        phrases: () => ["無權限", "此發布不存在或不在你的授權範圍"] },
+    } },
+  "S08.2-撤回完成": { roles: corrector, route: () => monitor,
+    data: () => ({ publications: [publication({ state: "withdrawn", version: 4, withdrawal_reason_code: "material_error" })],
+      deliveries: [] }), phases: {
+      list: { api: () => [publications], controls: { 建立更正: false }, act: page => page.locator("summary").click(),
+        phrases: ({ publications: [p] }) => ["已撤回", "理由：material_error", ...listing(p)] },
+      detail: { api: data => [publications, publicationRead(data)], controls: { [CORRECT]: false }, absent: ["修訂待簽"],
+        act: (page, { publications: [p] }) => page.evaluate(hash => { location.hash = hash; }, "/publications/" + p.id),
+        phrases: ({ publications: [p] }) => [...original(p), "撤回完成，舊連結已停止", "請至逐會員交付核對通知回執",
+          "目前狀態或角色不允許建立更正"] },
+    } },
+  "S08.2-通知部分失敗": { ...deliveries, data: notices, phases: {
+    failed: { api: () => [list], controls: { [LOOKUP]: true },
+      async act(page, { deliveries: [row] }) {
+        await open(row)(page);
+        await page.locator("#m09-reason").fill(reason);
+      },
+      phrases: ({ deliveries: [row, , first] }) => ["通知失敗 1 筆", `交付 ${row.id} · v4`, "必要通知，只核對原收件人",
+        `通知所指原交付 ${first.id}`, "上次原因 provider_rejected", "尚未收到供應商回呼", LOOKUP] },
+    arrived: { controls: { [LOOKUP]: false }, act: (page, data) => open(data.deliveries[1])(page),
+      phrases: ({ deliveries: [, row, , second] }) => [`交付 ${row.id} · v4`, `通知所指原交付 ${second.id}`,
+        `回執 ${row.receipts[0].id}`] },
+    original: { controls: { [LOOKUP]: false }, act: (page, data) => open(data.deliveries[2])(page),
+      absent: ["必要通知，只核對原收件人", "通知所指原交付"],
+      phrases: ({ deliveries: [, , row] }) => [`交付 ${row.id} · v4`, `回執 ${row.receipts[0].id}`] },
+  } },
+  "S08.2-舊連結權益不足": { ...deliveries,
+    data() {
+      const source = publication();
+      return { publications: [source], deliveries: [delivered(source), delivered(source, {}, true)], link_status: "not_entitled" };
+    },
+    missing: { looked: [CHECK, "舊連結權益不足"], owner: "UX5-DELIVERY",
+      reason: "screens/research.tsx 只查未篩選清單，GET /deliveries 依約不給一般交付 link_check_available 與 report_version_id，查核按鈕不出現" },
+    phases: {
+      formal: { api: () => [list], controls: { [LOOKUP]: false }, act: (page, data) => open(data.deliveries[0])(page),
+        phrases: ({ deliveries: [row] }) => [`交付 ${row.id} · v4`, "報告版本 未提供"] },
+      synthetic: { controls: { [LOOKUP]: false, [CHECK]: true },
+        api: ({ deliveries: [row] }) => [list, `GET /api/v1/deliveries?check_delivery_id=${row.id}&publication_id=${row.publication_id} 200`],
+        async act(page) {
+          await button(page, "更新回執").click();
+          await button(page, CHECK).click();
+        },
+        phrases: ({ deliveries: [row] }) => [`交付 ${row.id} · v4`, CHECK, "舊連結權益不足，請客服核對原契約與歷史保留政策"] },
+    } },
+};
+export const names = Object.keys(specs);
 
 export function fixture(name) {
-  const index = names.indexOf(name);
-  assert.ok(index >= 0);
-  const correction = index === 4 || index === 5;
-  const publication = { id: randomUUID(), tenant_id: randomUUID(), report_version_id: randomUUID(),
-    state: index === 5 ? "withdrawn" : "published", recipient_count: 2, version: 3,
-    valid_until: "2027-01-01T00:00:00Z", allowed_actions: index === 4 ? ["link_publication_correction"] : [] };
-  const actor = { key: "delivery", actor_type: "human", actor_id: randomUUID(), label: "合成測試",
-    group: "測試", roles: correction ? ["analyst"] : ["delivery_operator"], authorization: "synthetic-delivery" };
-  const base = { tenant_id: publication.tenant_id, publication_id: publication.id, report_version_id: publication.report_version_id,
-    channel: "legendflow", version: 4, content_sha256: "a".repeat(64), entitlement_version: 1,
-    updated_at: now, created_at: now, attempt_count: 1, allowed_actions: [], receipts: [] };
-  const success = { ...base, id: randomUUID(), customer_id: randomUUID(), state: "delivered",
-    accepted_at: now, sent_at: now, delivered_at: now, read_at: now, entitlement_id: randomUUID() };
-  const row = { ...base, id: randomUUID(), customer_id: randomUUID(), entitlement_id: randomUUID(), ...[
-    { state: "delivered", accepted_at: now, sent_at: now, delivered_at: now },
-    { state: "unknown", last_error_code: "provider_result_unknown", allowed_actions: ["reconcile_delivery"] },
-    { state: "suppressed", last_error_code: "entitlement_terminated" },
-    { state: "suppressed", last_error_code: "report_not_readable" },
-    {}, {}, { state: "failed", purpose: "withdrawn_notice", replaces_delivery_id: randomUUID(), last_error_code: "provider_rejected" },
-    { state: "delivered", delivered_at: now, link_check_available: true },
-  ][index] };
-  const route = correction ? "/publications/" + publication.id : "/deliveries";
-  const lookup = "/api/v1/deliveries/" + row.id + "/reconciliation";
-  function answer(method, url) {
-    const path = url.pathname;
-    if (method === "POST" && index === 1 && path === lookup) return [202, { ...row, version: 5 }];
-    if (method !== "GET") return [403, {}];
-    switch (path) {
-      case "/health/ready": return [200, { status: "ready", modules: ["M08", "M09"].map(module_id => ({ module_id, status: "loaded" })) }];
-      case "/internal/platform/dev-identities": return [200, { items: [actor] }];
-      case "/api/v1/publications": return [200, { items: [publication], as_of: now }];
-      case "/api/v1/publications/" + publication.id: return [200, publication];
-      case "/api/v1/deliveries":
-        if (url.searchParams.has("check_delivery_id")) {
-          if (index !== 7 || url.searchParams.get("check_delivery_id") !== row.id ||
-              url.searchParams.get("publication_id") !== publication.id) return [403, {}];
-          return [200, { items: [{ ...row, link_status: "not_entitled" }], as_of: now }];
-        }
-        return [200, { items: [row, success], as_of: now }];
-      default: return [404, {}];
-    }
-  }
-  return { index, route, row, lookup, answer, actor };
+  const { roles, data } = specs[name];
+  return { ...data(), actor: { key: "synthetic", actor_type: "human", actor_id: randomUUID(), label: "合成測試", group: "測試",
+    roles, authorization: "synthetic-only" } };
 }
+
+const phrasesOf = (name, phase, data, key) =>
+  [...phase === "synthetic" ? [BANNER] : [], ...specs[name].phases[phase].phrases(data, key)];
+
+// ---- offline reader ----
 
 function checkPng(png) {
   assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
@@ -90,69 +305,147 @@ function checkPng(png) {
   assert.fail("truncated PNG");
 }
 
+function checkData(data, name) {
+  const { roles } = specs[name];
+  assert.deepEqual(data.actor.roles, roles);
+  assert.equal(data.actor.actor_type, "human");
+  for (const row of data.publications) for (const key of PUBLICATION)
+    assert.ok(key === "allowed_actions" || row[key] !== undefined, "publication " + key);
+  for (const row of data.deliveries) {
+    for (const key of DELIVERY) assert.ok(key === "allowed_actions" || row[key] !== undefined, "delivery " + key);
+    assert.ok(data.publications.some(p => p.id === row.publication_id && p.tenant_id === row.tenant_id), "delivery of another publication");
+    if (row.purpose === "service") continue;
+    const first = data.deliveries.find(r => r.id === row.replaces_delivery_id);
+    assert.ok(first?.purpose === "service" && first.delivered_at, "notice without its original");
+    for (const key of ["publication_id", "customer_id", "entitlement_id"]) assert.equal(row[key], first[key], "notice " + key);
+  }
+  const ids = [...data.publications, ...data.deliveries, ...data.deliveries.flatMap(r => r.receipts)].map(r => r.id);
+  assert.equal(new Set(ids).size, ids.length, "repeated record");
+}
+
+/**
+ * Throws unless every row, also a red one, is an intact original of this round.
+ * Returns the names of the rows that did not pass.
+ */
 export function validate(record, identity, dir) {
   assert.deepEqual(record.identity, identity);
   assert.deepEqual(record.rows.map(r => r.name), names);
-  assert.match(String(record.version), /^\d+\.\d+\.\d+\.\d+$/);
-  const images = new Map(), problems = [];
+  const images = new Map(), problems = [], started = record.version !== null;
+  if (started) assert.match(String(record.version), /^\d+\.\d+\.\d+\.\d+$/);
   for (const r of record.rows) {
     try {
-      validateRow(r, record, identity, dir, images);
+      checkRow(r, record, dir, images);
     } catch (error) { problems.push(r.name + ": " + error.message); }
   }
   const files = record.rows.flatMap(r => (r.shots ?? []).map(shot => shot.file));
   if (JSON.stringify(readdirSync(dir).filter(f => f.endsWith(".png")).sort()) !== JSON.stringify([...files].sort()))
     problems.push("picture files differ from the recorded shots");
+  try {
+    checkSamples(record);
+  } catch (error) { problems.push("samples: " + error.message); }
   if (problems.length) throw new Error(problems.join("\n"));
+  return record.rows.filter(r => r.status !== "passed").map(r => r.name);
 }
 
-function validateRow(r, record, identity, dir, images) {
-  assert.deepEqual(r.identity, identity);
+function checkRow(r, record, dir, images) {
+  const spec = specs[r.name], { missing } = spec;
+  assert.deepEqual(r.identity, record.identity);
+  assert.ok(["passed", "failed", "error", "not_run"].includes(r.status), "status " + r.status);
+  if (!r.data) {
+    // The browser never opened this state. There is nothing to read, and nothing passed.
+    assert.ok(["not_run", "error"].includes(r.status) && r.reason && !r.shots && !r.requests, "no data");
+    return;
+  }
   assert.equal(r.version, record.version);
-  assert.equal(r.status, "passed", r.status + " " + JSON.stringify(r.errors ?? r.reason));
-  assert.equal(r.locale, "zh-TW");
-  assert.deepEqual(r.errors, []);
-  assert.deepEqual(r.assertions, states[r.name]);
-  for (const phrase of r.assertions) assert.ok(r.text.includes(phrase), phrase);
-  assert.ok(r.shots.length > 0);
-  const seen = new Set();
+  checkData(r.data, r.name);
+  assert.deepEqual(r.roles, spec.roles);
+  assert.equal(r.route, spec.route(r.data));
+  assert.equal(r.id, (r.data.deliveries[0] ?? r.data.publications[0]).id);
+
+  // The recorded answers must be the ones this service gives to these requests.
+  const answer = server(r.name, r.data), order = Object.keys(spec.phases);
+  for (const x of r.requests) {
+    const [status, body] = answer(x);
+    assert.equal(x.status, status, x.path);
+    assert.deepEqual(x.response, brief(body), x.path);
+  }
+  const api = r.requests.filter(x => x.path.startsWith("/api/v1/"));
+  const writes = r.requests.filter(x => x.method !== "GET");
+  assert.deepEqual(r.counts, requestCounts(r.requests));
+  const key = writes[0]?.key;
+
   r.shots.forEach((shot, n) => {
-    assert.equal(shot.file, shotName(r.name, n));
+    assert.equal(shot.file, shotName(r.name, n, shot.phase));
     const png = readFileSync(join(dir, shot.file));
     assert.equal(sha(png), shot.digest, shot.file);
     checkPng(png);
     assert.ok(!images.has(shot.digest), shot.file + " repeats " + images.get(shot.digest));
     images.set(shot.digest, shot.file);
-    // Only the first picture, the top of the page, may show just the context.
-    assert.ok(n === 0 || shot.visible.length > 0, shot.file);
-    for (const phrase of shot.visible) seen.add(phrase);
+    assert.ok(order.includes(shot.phase), "phase");
+    assert.ok(n === 0 || order.indexOf(shot.phase) >= order.indexOf(r.shots[n - 1].phase), "order of the pictures");
+    const phrases = phrasesOf(r.name, shot.phase, r.data, key);
+    assert.ok(shot.visible.every(phrase => phrases.includes(phrase)), shot.file + " shows another text");
+    // What had been sent when the picture was taken.
+    assert.equal(shot.sent, writes.filter(x => order.indexOf(x.phase) <= order.indexOf(shot.phase)).length, "sent before " + shot.file);
+    assert.ok(shot.phase !== "synthetic" || shot.visible.includes(BANNER), "unmarked synthetic picture");
   });
-  assert.deepEqual([...seen].sort(), [...r.assertions].sort(), "phrases outside every picture");
-  const i = names.indexOf(r.name);
-  const api = i === 4 || i === 5 ? "/api/v1/publications/" : "/api/v1/deliveries";
-  assert.ok(r.requests.some(x => x.path.startsWith(api) && x.method === "GET"));
-  assert.ok(r.requests.every(x => x.status === 200 || x.status === 202));
-  if (i === 7) assert.ok(r.requests.some(x => x.path.includes("check_delivery_id=" + r.id)));
-  assert.deepEqual(r.counts, requestCounts(r.requests));
-  const writes = r.requests.filter(x => x.method !== "GET");
-  assert.equal(writes.length, i === 1 ? 1 : 0);
-  if (i === 1) {
-    const [x] = writes;
-    assert.equal(x.path, "/api/v1/deliveries/" + r.id + "/reconciliation");
-    assert.equal(x.method, "POST");
-    assert.equal(x.status, 202);
-    assert.equal(x.match, '"4"');
-    assert.ok(x.key);
-    assert.deepEqual(x.body, { reason_code: "check_original" });
-    assert.equal(x.state, "unknown");
+
+  if (["failed", "error"].includes(r.status)) {
+    assert.ok(r.errors.length > 0, "a red row needs its error");
+    return;
+  }
+  assert.equal(r.status, missing ? "not_run" : "passed");
+  assert.deepEqual(r.missing, missing);
+  assert.equal(r.reason, missing?.reason);
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.locale, "zh-TW");
+  assert.deepEqual(r.requests.filter(x => !api.includes(x)).map(x => x.path).sort(),
+    ["/health/ready", "/internal/platform/dev-identities"]);
+  assert.deepEqual(api.map(x => [x.phase, x.method, x.path, x.status].join(" ")),
+    order.flatMap(phase => (spec.phases[phase].api?.(r.data) ?? []).map(line => phase + " " + line)));
+  for (const x of writes) {
+    assert.match(x.key, /^reconcile_delivery:[0-9a-f-]{36}$/);
+    assert.deepEqual(x.body, { reason_code: reason });
+  }
+  assert.deepEqual(Object.keys(r.texts), order);
+  order.forEach((phase, n) => {
+    const { absent = [], controls = {} } = spec.phases[phase];
+    const phrases = phrasesOf(r.name, phase, r.data, key), text = r.texts[phase];
+    assert.ok(text.includes(`（${spec.roles.join(", ")}）`), "role on the page");
+    for (const phrase of phrases) assert.ok(text.includes(phrase), phrase);
+    for (const phrase of [...absent, ...n === 0 && missing ? missing.looked : []]) assert.ok(!text.includes(phrase), "unexpected " + phrase);
+    const shots = r.shots.filter(shot => shot.phase === phase);
+    assert.ok(shots.length > 0, "no picture of " + phase);
+    for (const shot of shots) assert.deepEqual(shot.controls, controls, shot.file);
+    assert.deepEqual([...new Set(shots.flatMap(shot => shot.visible))].sort(), phrases.toSorted(), "phrases outside every picture");
+  });
+  // What proves the query must not have been on the page before it was sent.
+  if (order.includes("after")) for (const phrase of phrasesOf(r.name, "after", r.data, key))
+    assert.ok(!r.texts.before.includes(phrase), "shown before the query: " + phrase);
+}
+
+function checkSamples(record) {
+  const expected = [false, true].flatMap(complete => refs.map(([name]) => [name, complete]));
+  if (!record.rows.every(r => r.data) && record.samples.length === 0) return;
+  assert.deepEqual(record.samples.map(s => [s.name, s.complete]), expected);
+  for (const s of record.samples) {
+    assert.deepEqual(s.identity, record.identity);
+    assert.equal(s.version, record.version);
+    if (s.errors.length) continue;
+    assert.deepEqual(s.requests.map(x => `${x.method} ${x.path} ${x.status}`).sort(),
+      [list, "GET /health/ready 200", "GET /internal/platform/dev-identities 200"]);
+    for (const key of ["client", "content", "left"]) assert.ok(Number.isFinite(s[key]) && s[key] >= 0, key);
+    assert.ok(typeof s.reason === "boolean" && typeof s.query === "boolean");
   }
 }
 
-const shotName = (name, n) => name + (n ? "-" + (n + 1) : "") + ".png";
+const shotName = (name, n, phase) => name + (phase === "synthetic" ? "-合成" : "") + (n ? "-" + (n + 1) : "") + ".png";
 
 // An assertion that does not hold is a result. Anything else that stops a step
 // (timeout, closed page, launch failure) says nothing about the product.
 export const statusOf = error => error instanceof assert.AssertionError ? "failed" : "error";
+
+// ---- collector ----
 
 // Runs in the page. True only when the whole phrase is painted in the viewport.
 function phraseInView([phrase, scroll]) {
@@ -182,13 +475,13 @@ function phraseInView([phrase, scroll]) {
 }
 
 function requestCounts(requests) {
-  return { lookups: requests.filter(x => x.path.endsWith("/reconciliation")).length,
+  return { lookups: requests.filter(x => x.method === "POST" && x.path.endsWith("/reconciliation")).length,
     redrives: requests.filter(x => x.path.endsWith("/redrive")).length };
 }
 
 const origin = "https://synthetic.invalid";
 
-async function open(browser, dist, answer, r) {
+async function openPage(browser, dist, answer, r) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: "zh-TW", serviceWorkers: "block" });
   page.setDefaultTimeout(8000);
   page.on("pageerror", e => r.errors.push(String(e)));
@@ -201,86 +494,105 @@ async function open(browser, dist, answer, r) {
     if (path === "/favicon.ico") return route.fulfill({ status: 204 });
     if (path === "/admin/" || /^\/admin\/assets\/[\w.-]+$/.test(path))
       return route.fulfill({ path: join(dist, path.slice(7) || "index.html") });
-    const [status, json] = answer(req.method(), url);
-    r.requests.push({ method: req.method(), path: path + url.search, status, state: json.state,
-      key: req.headers()["idempotency-key"], match: req.headers()["if-match"], body: req.postDataJSON() });
+    const x = { phase: r.phase, method: req.method(), path: path + url.search, key: req.headers()["idempotency-key"],
+      match: req.headers()["if-match"], body: req.postDataJSON() };
+    const [status, json] = answer(x);
+    r.requests.push({ ...x, status, response: brief(json) });
     return route.fulfill({ status, json, headers: { ETag: '"' + (json.version ?? 1) + '"' } });
   });
   return page;
 }
 
-async function capture(browser, name, identity, dist, dir) {
-  const f = fixture(name);
-  const r = { name, identity, version: browser.version(), id: f.row.id, route: f.route, roles: f.actor.roles,
-    requests: [], errors: [], assertions: states[name], shots: [], status: "error" };
-  const page = await open(browser, dist, f.answer, r);
-  const button = name => page.getByRole("button", { name, exact: true });
+export async function capture(browser, name, identity, dist, dir) {
+  const spec = specs[name], data = fixture(name), order = Object.keys(spec.phases);
+  const r = { name, identity, version: browser.version(), id: (data.deliveries[0] ?? data.publications[0]).id,
+    route: spec.route(data), roles: spec.roles, data, phase: order[0], requests: [], errors: [], texts: {}, shots: [], status: "error" };
+  const page = await openPage(browser, dist, server(name, data), r);
+  const phrases = () => phrasesOf(name, r.phase, data, r.requests.find(x => x.method === "POST")?.key);
   async function shoot() {
-    const file = shotName(name, r.shots.length), visible = [];
-    for (const phrase of r.assertions) if (await page.evaluate(phraseInView, [phrase, false])) visible.push(phrase);
-    r.shots.push({ file, visible, digest: sha(await page.screenshot({ path: join(dir, file) })) });
+    const visible = [], controls = {};
+    for (const phrase of phrases()) if (await page.evaluate(phraseInView, [phrase, false])) visible.push(phrase);
+    for (const label of [LOOKUP, REDRIVE, CHECK, CORRECT, "建立更正"])
+      if (await button(page, label).count()) controls[label] = await button(page, label).first().isEnabled();
+    const file = shotName(name, r.shots.length, r.phase);
+    r.shots.push({ file, phase: r.phase, visible, controls, sent: r.requests.filter(x => x.method !== "GET").length,
+      digest: sha(await page.screenshot({ path: join(dir, file) })) });
   }
+  const body = async () => (await page.locator("body").innerText()).replace(/\s+/g, " ");
+  let expected = 2; // the identity and the readiness of the shell
   try {
-    await page.goto(origin + "/admin/?as=delivery#" + f.route);
+    await page.goto(origin + "/admin/?as=synthetic#" + r.route);
     r.locale = await page.evaluate(() => navigator.language);
-    if ([1, 2, 3, 6, 7].includes(f.index)) {
-      await button("查看原始回執與對帳").first().click();
-      if (f.index === 7) await button("查核原報告連結").click();
-      if (f.index === 1) {
-        await page.locator("#m09-reason").fill("check_original");
-        await Promise.all([page.waitForResponse(res => res.url() === origin + f.lookup), button("查詢供應商並對帳").click()]);
-      }
-    }
-    await page.getByText(r.assertions[0], { exact: false }).first().waitFor();
-    if (f.index === 4 || f.index === 5) assert.ok(await button("建立更正連結").isDisabled());
-    r.text = (await page.locator("body").innerText()).replace(/\s+/g, " ");
-    for (const phrase of r.assertions) assert.ok(r.text.includes(phrase), phrase);
-    // First the top of the page with the role and the list, then each phrase still out of view.
-    await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
-    await shoot();
-    for (const phrase of r.assertions) {
-      if (r.shots.some(shot => shot.visible.includes(phrase))) continue;
-      assert.ok(await page.evaluate(phraseInView, [phrase, true]), "cannot bring into view: " + phrase);
+    for (const phase of order) {
+      r.phase = phase;
+      if (phase === "synthetic") await page.evaluate(text => {
+        const bar = document.body.appendChild(document.createElement("div"));
+        bar.textContent = text;
+        bar.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:9999;padding:6px;text-align:center;background:#a00;color:#fff";
+      }, BANNER);
+      const { act, absent = [], controls = {}, api } = spec.phases[phase];
+      await act?.(page, data);
+      // The read after a command can still be under way when its text already shows.
+      expected += api?.(data).length ?? 0;
+      for (let i = 0; i < 80 && r.requests.length < expected; i++) await page.waitForTimeout(100);
+      for (const phrase of phrases()) await page.getByText(phrase, { exact: false }).first().waitFor();
+      const text = r.texts[phase] = await body();
+      for (const phrase of phrases()) assert.ok(text.includes(phrase), phrase);
+      for (const phrase of [...absent, ...phase === order[0] && spec.missing ? spec.missing.looked : []])
+        assert.ok(!text.includes(phrase), "unexpected " + phrase);
+      // First the top of the page with the role and the list, then each phrase still out of view.
+      await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
+      const first = r.shots.length;
       await shoot();
+      for (const phrase of phrases()) {
+        if (r.shots.slice(first).some(shot => shot.visible.includes(phrase))) continue;
+        assert.ok(await page.evaluate(phraseInView, [phrase, true]), "cannot bring into view: " + phrase);
+        await shoot();
+      }
+      for (const shot of r.shots.slice(first)) assert.deepEqual(shot.controls, controls, shot.file);
     }
     assert.deepEqual(r.errors, []);
-    r.status = "passed";
+    r.status = spec.missing ? "not_run" : "passed";
+    if (spec.missing) Object.assign(r, { missing: spec.missing, reason: spec.missing.reason });
   } catch (e) {
     r.errors.push(String(e));
     r.status = statusOf(e);
     try {
-      r.text ??= await page.locator("body").innerText();
+      r.texts[r.phase] ??= await body();
       await shoot();
     } catch (error) { r.errors.push(String(error)); }
   } finally { await page.close(); }
+  delete r.phase;
   r.counts = requestCounts(r.requests);
   return r;
 }
 
-// The samples of the unchanged tests/delivery-monitor-layout.mjs, and the same
-// samples with the fields the product demands before it offers a command
-// (api.ts validTarget and deliveryClient). Facts to attribute the failures of the
-// unchanged tests in this round. They never replace a result of those tests.
-export const refs = [["UAT 未提供", null], ["short", "ref-1"], ["long", "synthetic" + "x".repeat(64)]];
-export function sample(ref, complete) {
-  const row = { id: randomUUID(), publication_id: randomUUID(), customer_id: randomUUID(),
-    state: "unknown", channel: "legendflow", version: 1, allowed_actions: ["reconcile_delivery"],
-    last_error_code: "provider_result_unknown", provider_message_ref: ref, attempt_count: 1,
+// The samples of the unchanged tests/delivery-monitor-layout.mjs and tests/delivery.mjs, and
+// the same samples with the fields the product demands before it offers a command (api.ts
+// validTarget and deliveryClient). Facts to attribute the failures of those tests in this
+// round. They never replace a result of those tests.
+export const refs = [["UAT 未提供", null], ["short", "ref-1"], ["long", "synthetic" + "x".repeat(64)], ["delivery.mjs"]];
+export function sample(name, ref, complete) {
+  const jsdom = name === "delivery.mjs";
+  const row = { id: randomUUID(), publication_id: randomUUID(), customer_id: jsdom ? "aaa" : randomUUID(),
+    state: "unknown", channel: "legendflow", version: jsdom ? 4 : 1, allowed_actions: ["reconcile_delivery"],
+    last_error_code: "provider_result_unknown", ...!jsdom && { provider_message_ref: ref, attempt_count: 1 },
     ...complete && { tenant_id: randomUUID(), content_sha256: "a".repeat(64) } };
-  const actor = { key: "delivery", label: "delivery", actor_id: "delivery", roles: ["delivery_operator"],
-    group: "test", authorization: "synthetic-delivery", ...complete && { actor_type: "human" } };
-  return (method, { pathname }) => method !== "GET" ? [403, {}] : ({
+  // The layout sample has an actor_id, delivery.mjs passes nothing but the roles.
+  const actor = { key: "synthetic", label: "delivery", roles: operator, group: "test", authorization: "synthetic-only",
+    ...(!jsdom || complete) && { actor_id: "delivery" }, ...complete && { actor_type: "human" } };
+  return ({ method, path }) => method !== "GET" ? [403, {}] : ({
     "/health/ready": [200, { status: "ready", modules: [{ module_id: "M09", status: "loaded" }] }],
     "/internal/platform/dev-identities": [200, { items: [actor] }],
     "/api/v1/deliveries": [200, { items: [row], as_of: "2026-01-01T00:00:00Z" }],
-  })[pathname] ?? [404, {}];
+  })[path.split("?")[0]] ?? [404, {}];
 }
 
-async function measure(browser, dist, name, ref, complete) {
-  const r = { name, complete, requests: [], errors: [] };
-  const page = await open(browser, dist, sample(ref, complete), r);
+async function measure(browser, dist, identity, name, ref, complete) {
+  const r = { name, complete, identity, version: browser.version(), requests: [], errors: [] };
+  const page = await openPage(browser, dist, sample(name, ref, complete), r);
   try {
-    await page.goto(origin + "/admin/?as=delivery#/deliveries");
+    await page.goto(origin + "/admin/?as=synthetic#/deliveries");
     const scroll = page.locator(".m09-table-scroll");
     await scroll.locator("td").first().waitFor();
     await scroll.focus();
@@ -289,43 +601,57 @@ async function measure(browser, dist, name, ref, complete) {
     await page.waitForFunction(() => document.querySelector(".m09-table-scroll").scrollLeft > 0,
       null, { timeout: 3000 }).catch(() => {});
     r.left = await scroll.evaluate(el => el.scrollLeft);
-    await page.getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
+    await button(page, DETAIL).click();
     await page.getByRole("heading", { name: "原始回執", exact: true }).waitFor();
     r.reason = await page.locator("#m09-reason").count() === 1;
     if (r.reason) await page.locator("#m09-reason").fill("check original");
-    r.query = await page.getByRole("button", { name: "查詢供應商並對帳", exact: true }).isEnabled();
+    r.query = await button(page, LOOKUP).isEnabled();
   } catch (e) { r.errors.push(String(e)); }
   finally { await page.close(); }
   return r;
 }
 
+async function collect(file, identity, dir) {
+  assert.equal(process.platform, "win32");
+  const admin = resolve("apps/admin"), dist = join(admin, "dist");
+  const result = { identity, version: null, samples: [], rows: names.map(name => ({
+    name, identity, status: "not_run", reason: "Browser or capture unavailable. See browser.log",
+  })) };
+  const save = () => writeFileSync(file, JSON.stringify(result, null, 2));
+  save();
+  const { chromium } = createRequire(join(admin, "package.json"))("playwright");
+  const browser = await chromium.launch({ channel: identity.lane });
+  result.version = browser.version();
+  try {
+    for (const [index, name] of names.entries()) {
+      try {
+        result.rows[index] = await capture(browser, name, identity, dist, dir);
+      } catch (error) {
+        Object.assign(result.rows[index], { status: "error", reason: String(error) });
+      }
+      save();
+    }
+    for (const complete of [false, true]) for (const [name, ref] of refs)
+      result.samples.push(await measure(browser, dist, identity, name, ref, complete));
+    save();
+  } finally { await browser.close(); }
+}
+
+// 0 all rows passed, 1 with the list of red rows on stdout, 2 when the evidence cannot be
+// trusted. A crash of node itself also ends with 1, but without that list.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [, , mode, dir, raw] = process.argv;
-  const identity = JSON.parse(raw);
-  const file = join(dir, "browser.json");
-  if (mode === "collect") {
-    assert.equal(process.platform, "win32");
-    const admin = resolve("apps/admin");
-    const result = { identity, version: null, samples: [], rows: names.map(name => ({
-      name, identity, status: "not_run", reason: "Browser or capture unavailable. See browser.log",
-    })) };
-    writeFileSync(file, JSON.stringify(result, null, 2));
-    const { chromium } = createRequire(join(admin, "package.json"))("playwright");
-    const browser = await chromium.launch({ channel: identity.lane });
-    result.version = browser.version();
-    try {
-      for (const name of names) {
-        try {
-          result.rows[names.indexOf(name)] = await capture(browser, name, identity, join(admin, "dist"), dir);
-        } catch (error) {
-          Object.assign(result.rows[names.indexOf(name)], { status: "error", reason: String(error) });
-        }
-        writeFileSync(file, JSON.stringify(result, null, 2));
-      }
-      for (const complete of [false, true]) for (const [name, ref] of refs)
-        result.samples.push(await measure(browser, join(admin, "dist"), name, ref, complete));
-      writeFileSync(file, JSON.stringify(result, null, 2));
-    } finally { await browser.close(); }
+  try {
+    const identity = JSON.parse(raw), file = join(dir, "browser.json");
+    let stopped;
+    if (mode === "collect") await collect(file, identity, dir).catch(error => { stopped = error; });
+    if (stopped) console.error(stopped);
+    const red = validate(JSON.parse(readFileSync(file)), identity, dir);
+    if (stopped && !red.length) throw stopped;
+    console.log(JSON.stringify({ red }));
+    process.exitCode = red.length ? 1 : 0;
+  } catch (error) {
+    console.error(error);
+    process.exitCode = 2;
   }
-  validate(JSON.parse(readFileSync(file)), identity, dir);
 }
