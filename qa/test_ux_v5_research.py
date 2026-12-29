@@ -1805,7 +1805,10 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
             jobs_at_fault.extend(jobs)
             if fault.endswith("_gap"):
                 assets = desk.world.service("M07", "service").assets
-                key = target.report_asset_id if fault in {"digest_gap", "linked_digest_gap"} else target.evidence_snapshot_asset_ids[-1]
+                key = target.report_asset_id
+                if fault in {"scope_recheck_gap", "evidence_gap"}:
+                    key = next(asset_id for asset_id in target.evidence_snapshot_asset_ids
+                               if desk.world.assets[asset_id].label == "ux4-research-publication-scope")
                 original_digest = assets.sha256_of
                 checks = 0
 
@@ -2367,7 +2370,8 @@ def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
             with _pause_m09_dispatch(world):
                 isolate(desk.client, world, newer)
         elif fault in {"digest", "source_digest"}:
-            key = report.report_asset_id if fault == "digest" else report.evidence_snapshot_asset_ids[0]
+            key = report.report_asset_id if fault == "digest" else next(
+                key for key in report.evidence_snapshot_asset_ids if world.assets[key].label == "ux4-research-draft-provenance")
             patch.delitem(world.service("M07", "service").assets._assets, (world.tenant_id, key))
         elif fault == "provenance":
             patch.delitem(world.assets, next(key for key in report.evidence_snapshot_asset_ids
