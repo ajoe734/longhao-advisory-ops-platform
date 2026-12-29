@@ -301,11 +301,14 @@ class Side:
         run = json.loads(read(self.folder / "run.json"))
         require(run["head_sha"] == self.sha, f"run {run['id']} tested {run['head_sha']}, not {self.sha}")
         require((run["path"], run["event"]) == (WORKFLOW, "workflow_dispatch"), "not a dispatched full check")
-        require((run["status"], run["conclusion"]) == ("completed", "success"),
-                f"run is {run['status']}/{run['conclusion']}")
         # A rerun hides the first attempt's result. Dispatch the same SHA again instead.
         require(run["run_attempt"] == 1, "run was retried")
         self.run = run
+
+    def check_run_result(self) -> None:
+        run = self.run
+        require((run["status"], run["conclusion"]) == ("completed", "success"),
+                f"run is {run['status']}/{run['conclusion']}")
 
     def load_jobs(self) -> None:
         reply = json.loads(read(self.folder / "jobs.json"))
@@ -318,20 +321,27 @@ class Side:
         for row in rows:
             require((row["run_id"], row["run_attempt"], row["head_sha"]) == (self.run["id"], 1, self.sha),
                     f"{row['name']}: belongs to another run or version")
-            wanted = "success" if row["name"] in self.plan.full else "skipped"
-            require((row["status"], row["conclusion"]) == ("completed", wanted),
-                    f"{row['name']}: {row['status']}/{row['conclusion']}")
         self.jobs = {row["name"]: row for row in rows}
 
-    def check_job(self, check: str) -> dict:
-        """Bind the log to the version and return the tools it reports."""
+    def check_job_results(self) -> None:
+        bad = []
+        for name, row in self.jobs.items():
+            wanted = "success" if name in self.plan.full else "skipped"
+            if (row["status"], row["conclusion"]) != ("completed", wanted):
+                bad.append(f"{name}: {row['status']}/{row['conclusion']}")
+        require(not bad, ", ".join(bad))
+
+    def check_steps(self, check: str) -> None:
         steps = [(step["name"], step["conclusion"]) for step in self.jobs[check]["steps"]
                  if not RUNNER_STEPS.fullmatch(step["name"])]
         require(tuple(name for name, _ in steps) == self.plan.steps[self.plan.full[check]],
                 "steps differ from ci.yml")
-        for name, conclusion in steps:
-            require(conclusion == "success" or (conclusion == "skipped" and name in SKIPPED_STEPS),
-                    f"step {name}: {conclusion}")
+        bad = [f"step {name}: {result}" for name, result in steps
+               if result != "success" and not (result == "skipped" and name in SKIPPED_STEPS)]
+        require(not bad, ", ".join(bad))
+
+    def check_job(self, check: str) -> dict:
+        """Bind the log to the version and return the tools it reports."""
         lines = log_lines(self.folder / "logs" / f"{self.jobs[check]['id']}.log")
         heads = [after for line, after in zip(lines, lines[1:])
                  if line.startswith("[command]") and line.endswith(" log -1 --format=%H")]
@@ -358,13 +368,16 @@ class Side:
         grouped = [body for title, body in parts if title == group]
         bodies = own + grouped
         require(len(bodies) == 1, f"{len(bodies)} log sections")
-        cases = clean(pytest_cases(bodies[0], self.listed(job, group)))
+        cases = pytest_cases(bodies[0], self.listed(job, group))
         if grouped:
             name, count = Path(group).name, Counter(outcome for _, outcome in cases.elements())
-            row = (f"{name} exit=0 tests={cases.total()} passed={count['passed']} xfailed={count['xfailed']} "
-                   f"skipped={count['skipped']} failed=0 seconds=")
+            failed = count["failed"]
+            row = (f"{name} exit={int(bool(failed))} tests={cases.total()} passed={count['passed']} xfailed={count['xfailed']} "
+                   f"skipped={count['skipped']} failed={failed} seconds=")
             rows = [line for line in self.logs[job] if line.startswith(f"{name} exit=")]
-            require(len(rows) == 1 and rows[0].startswith(row), f"runner summary differs: {rows}")
+            if len(rows) != 1 or not rows[0].startswith(row):
+                clean(cases)
+                raise ValueError(f"runner summary differs: {rows}")
         return cases
 
     def node_tests(self) -> Cases:
@@ -474,7 +487,7 @@ def summarize(cases: Cases) -> dict:
     listing = json.dumps(sorted([*key, number] for key, number in cases.items()), ensure_ascii=False)
     return {"collected": cases.total(), "executed": cases.total() - not_run,
             "passed": count["passed"] + count["PASS"], "skipped": count["skipped"], "xfailed": count["xfailed"],
-            "expected_fail": count["FAIL"], "not_selected": count["NOT_RUN"], "cases_sha256": digest(listing.encode())}
+            "failed": count["failed"], "expected_fail": count["FAIL"], "not_selected": count["NOT_RUN"], "cases_sha256": digest(listing.encode())}
 
 
 def verify(root: Path, evidence: Path, base: str = BASE, after: str = AFTER, switch: str = SWITCH) -> dict:
@@ -504,15 +517,23 @@ def verify(root: Path, evidence: Path, base: str = BASE, after: str = AFTER, swi
         originals[name] = {path.relative_to(side.folder).as_posix(): digest(path.read_bytes())
                            for path in sorted(side.folder.rglob("*")) if path.is_file()}
         attempt(name, "run", side.load)
+        # Keep diagnostics for bound originals even when a conclusion failed.
         if side.run:
+            attempt(name, "run", side.check_run_result)
             attempt(name, "jobs", side.load_jobs)
         if not side.jobs:
             continue
+        attempt(name, "jobs", side.check_job_results)
+        for check in plan.full:
+            attempt(name, check, lambda: side.check_steps(check))
         tools[name] = {check: attempt(name, check, lambda: side.check_job(check)) for check in plan.full}
         for job, groups in plan.groups.items():
             action = side.postgres_group if job == DATABASE else lambda group: side.pytest_group(job, group)
             for group in groups if job in side.logs else ():
-                found[job, group] = attempt(name, f"{job} / {group}", lambda: action(group))
+                subject = f"{job} / {group}"
+                cases = found[job, group] = attempt(name, subject, lambda: action(group))
+                if cases is not None:
+                    attempt(name, subject, lambda: clean(cases))
         if DATABASE in side.logs:
             attempt(name, "PG16 total", side.postgres_total)
         if UAT in side.logs:
@@ -567,6 +588,8 @@ def table(report: dict) -> str:
             return "缺"
         keys = ("collected", "executed", "passed", "skipped", "xfailed")
         extra = f"（預期失敗 {value['expected_fail']}）" if value["expected_fail"] else ""
+        if value["failed"]:
+            extra += f"（失敗 {value['failed']}）"
         return " / ".join(str(value[key]) for key in keys) + extra
 
     lines = [f"結果：`{report['result']}`。每格為收集 / 實跑 / 通過 / 略過 / xfail。", "",

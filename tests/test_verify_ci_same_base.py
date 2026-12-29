@@ -568,3 +568,28 @@ def test_command_line_exit_codes_and_files(hosted, tmp_path, monkeypatch, capsys
     assert same_base.main(command) == 2
     on_run(conclusion="failure")(sides["after"])
     assert same_base.main(command) == 1
+
+
+def test_failed_run_retains_case_difference_and_missing_evidence(hosted):
+    sides, verify = hosted
+    side = sides["before"]
+    together(
+        on_run(conclusion="failure"),
+        on_job(CONTRACTS, conclusion="failure"),
+        on_step("Module test suites", conclusion="failure"),
+        on_log(CONTRACTS, f"##[group]qa\n{STAMP}.        [100%]\n{STAMP}1 passed",
+               f"##[group]qa\n{STAMP}F        [100%]\n{STAMP}1 failed"),
+        on_log(CONTRACTS, "qa exit=0 tests=1 passed=1 xfailed=0 skipped=0 failed=0",
+               "qa exit=1 tests=1 passed=0 xfailed=0 skipped=0 failed=1"),
+        remove("artifacts/pg16-module-storage-{run}-1/people.xml"),
+    )(side)
+    report = verify()
+    assert report["result"] == "MISMATCH"
+    assert report["operational_acceptance"] == "NOT_RECORDED"
+    assert any(p["kind"] == "missing" for p in report["problems"])
+    assert any("Module test suites" in p["detail"] for p in report["problems"])
+    assert any("test_qa" in p["detail"] for p in report["problems"])
+    qa = next(row for row in report["rows"] if row["group"] == "qa")
+    assert qa["identical"] is False and qa["before"]["failed"] == 1
+    assert qa["after"]["failed"] == 0
+    assert any(row["identical"] is True for row in report["rows"])
