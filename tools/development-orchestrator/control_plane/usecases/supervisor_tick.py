@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Callable
 
-from common import config_path, load_json
+from common import config_path, load_json, parse_iso_utc
 
 
 class TickPhase(str, Enum):
@@ -156,6 +156,7 @@ class SupervisorTickRunner:
         # has not finished: it is past last_completed_phase, or stopped at last_failure.
         self._tick: dict[str, Any] = {}
         self._phase = TickPhase.RECONCILE.value
+        self._heartbeat: str | None = None
         self._version: tuple[int, int, int] | None = None
         self._shared: dict[str, Any] = {}
 
@@ -221,7 +222,7 @@ class SupervisorTickRunner:
             state = self._load(config)
             self._stamp(state, focus_mode)
         else:
-            self._commit(config, state, options, focus_mode)
+            self._commit(config, state, focus_mode)
 
         # Apply expiry once to the state that will actually be dispatched.
         changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
@@ -235,11 +236,10 @@ class SupervisorTickRunner:
             config, state, provider_report
         ) or changed
         self._complete()
-        # Exits and launches are published here, before anything that can block.
-        self._commit(config, state, options, focus_mode)
-        provider_report, changed = self._housekeep(
-            config, state, options, focus_mode, changed
-        )
+        # Exits and launches are published here, before anything that can block. If
+        # that fails the tick stops, rather than start workers it cannot record.
+        self._commit(config, state, focus_mode)
+        provider_report, changed = self._housekeep(config, state, focus_mode, changed)
 
         status = self.ports.load_status(config)
         focus_mode = self.ports.desired_focus_mode(status)
@@ -268,7 +268,12 @@ class SupervisorTickRunner:
         self.ports.trim_seen_events(
             state, int(config.get("watcher", {}).get("max_seen_events", 2000))
         )
-        if not self._commit(config, state, options, plan.focus_mode, complete=True):
+        try:
+            self._commit(config, state, plan.focus_mode, complete=True)
+        except OSError as exc:
+            self.ports.console_log(
+                f"unable to save runtime state: {exc}", quiet=options.quiet
+            )
             return TickResult(changed, False, plan.focus_mode, plan.phases)
         try:
             self.ports.refresh_control_plane_summary(
@@ -315,7 +320,6 @@ class SupervisorTickRunner:
         self,
         config: dict[str, Any],
         state: dict[str, Any],
-        options: SupervisorTickOptions,
         focus_mode: str,
         changed: bool,
     ) -> tuple[dict[str, Any], bool]:
@@ -342,7 +346,7 @@ class SupervisorTickRunner:
             self._complete()
             # A step that returned at once is not worth another full write.
             if self.ports.utc_now() != began:
-                self._commit(config, state, options, focus_mode)
+                self._commit(config, state, focus_mode)
         return provider_report, changed
 
     def _load(self, config: dict[str, Any]) -> dict[str, Any]:
@@ -355,27 +359,19 @@ class SupervisorTickRunner:
         self,
         config: dict[str, Any],
         state: dict[str, Any],
-        options: SupervisorTickOptions,
         focus_mode: str,
         *,
         complete: bool = False,
-    ) -> bool:
+    ) -> None:
         """Persist the state with a heartbeat taken now, not when the tick began."""
         self._adopt_external_updates(config, state)
         now = self.ports.utc_now()
         if complete:
             self._tick["completed_at"] = now
         self._stamp(state, focus_mode, now)
-        try:
-            self.ports.save_runtime_state(config, state)
-        except OSError as exc:
-            self.ports.console_log(
-                f"unable to save runtime state: {exc}", quiet=options.quiet
-            )
-            return False
+        self.ports.save_runtime_state(config, state)
         self._version = _persisted_version(config)
         self._remember_shared(state)
-        return True
 
     def _remember_shared(self, state: dict[str, Any]) -> None:
         self._shared = deepcopy({
@@ -402,10 +398,12 @@ class SupervisorTickRunner:
         known, found = self._shared["provider_pauses"], disk.get("provider_pauses") or {}
         pauses = state.setdefault("provider_pauses", {})
         for key in known.keys() | found.keys():
-            if key not in found:
-                pauses.pop(key, None)
-            elif found[key] != known.get(key):
+            if found.get(key) == known.get(key) or pauses.get(key) != known.get(key):
+                continue  # Untouched on disk, or this tick decided it later.
+            if key in found:
                 pauses[key] = found[key]
+            else:
+                pauses.pop(key, None)
 
         known, found = self._shared["dispatch_pauses"], disk.get("dispatch_pauses") or []
         kept = [item for item in state.get("dispatch_pauses") or []
@@ -452,6 +450,12 @@ class SupervisorTickRunner:
         self, state: dict[str, Any], focus_mode: str, heartbeat_at: str | None = None
     ) -> None:
         heartbeat_at = heartbeat_at or self.ports.utc_now()
+        # Stamps carry whole seconds, so a quick tick can straddle two of them. Readers
+        # count distinct heartbeats as ticks; completed_at keeps the exact second.
+        previous, current = parse_iso_utc(self._heartbeat), parse_iso_utc(heartbeat_at)
+        if previous and current and 0 <= (current - previous).total_seconds() < 2:
+            heartbeat_at = self._heartbeat
+        self._heartbeat = heartbeat_at
         supervisor_state = state.setdefault("supervisor", {})
         previous_pid = supervisor_state.get("pid")
         current_pid = self.ports.current_pid()

@@ -419,6 +419,23 @@ class SlowHousekeepingTests(unittest.TestCase):
         # The scan writes once more through watch_events.
         self.assertEqual(self.saves, 2)
 
+    def test_second_boundary_inside_a_quick_tick_is_not_a_second_heartbeat(self) -> None:
+        for seconds, beats in ((1, 1), (2, 2)):
+            with self.subTest(seconds=seconds):
+                self.tick()
+                self.clock += timedelta(seconds=60)
+                began = self.now()
+
+                def step(*_args: Any) -> bool:
+                    self.clock += timedelta(seconds=seconds)
+                    return False
+
+                with patch.object(runtime, "sync_github_bus", step):
+                    self.tick()
+                supervisor = self.persisted()["supervisor"]
+                self.assertEqual(len({began, supervisor["last_heartbeat_at"]}), beats)
+                self.assertEqual(supervisor["tick"]["completed_at"], self.now())
+
     def test_failed_step_keeps_the_committed_lifecycle_and_says_where_it_stopped(self) -> None:
         self.seed_exited_worker()
         self.clock += timedelta(seconds=60)
@@ -443,6 +460,14 @@ class SlowHousekeepingTests(unittest.TestCase):
         self.tick()
         tick = self.persisted()["supervisor"]["tick"]
         self.assertGreater(tick["completed_at"], tick["last_failure"]["at"])
+
+    def test_nothing_is_launched_when_the_lifecycle_cannot_be_saved(self) -> None:
+        self.tick()
+        with patch.object(runtime, "save_runtime_state", side_effect=OSError("disk full")), \
+                patch.object(runtime, "process_queue", return_value=False) as deliver, \
+                self.assertRaisesRegex(OSError, "disk full"):
+            self.tick()
+        deliver.assert_not_called()
 
     def test_lease_written_during_a_slow_step_stops_dispatch_and_survives(self) -> None:
         self.tick()
@@ -484,24 +509,27 @@ class SlowHousekeepingTests(unittest.TestCase):
                     "failure_kind": "tool"}
 
         runtime_repo.save_runtime_state(self.config, {
-            "provider_pauses": {"cleared": pause("cleared"), "kept": pause("kept")},
+            "provider_pauses": {key: pause(key) for key in ("cleared", "kept", "contested")},
             "dispatch_pauses": [failure("cleared"), failure("kept")]})
 
         def operator(state: dict[str, Any]) -> None:
             del state["provider_pauses"]["cleared"]
             state["provider_pauses"]["added"] = pause("added")
+            state["provider_pauses"]["contested"]["reason"] = "operator"
             state["dispatch_pauses"] = [failure("kept"), failure("added")]
 
-        def own_pause(_config: Any, state: dict[str, Any]) -> bool:
+        def own_pauses(_config: Any, state: dict[str, Any]) -> bool:
             state["provider_pauses"]["own"] = pause("own")
+            state["provider_pauses"]["contested"]["reason"] = "this tick"
             return False
 
-        with patch.object(runtime, "maintain_disk_guard", own_pause), \
+        with patch.object(runtime, "cleanup_inactive_worker_worktrees", own_pauses), \
                 patch.object(runtime, "prune_completed_dispatch_pauses", return_value=False), \
                 patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False):
             self.assertIsNone(self.tick_blocked_in("sync_github_bus", lambda: self.edit(operator)))
         state = self.persisted()
-        self.assertEqual(set(state["provider_pauses"]), {"kept", "added", "own"})
+        self.assertEqual(set(state["provider_pauses"]), {"kept", "added", "own", "contested"})
+        self.assertEqual(state["provider_pauses"]["contested"]["reason"], "this tick")
         self.assertEqual([item["worker_run_id"] for item in state["dispatch_pauses"]],
                          ["kept", "added"])
 
