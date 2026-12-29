@@ -225,9 +225,18 @@ index 3f3c88dc794799de1f3bf10418cf2a3ab7296c65..2dac17905cc53c8ea81c0cdf53a8ee94
          assert overview["period"]["end"] == QUERY["period_end"]
          assert overview["period"]["timezone"] == "Asia/Taipei"
 diff --git a/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py b/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
-index 2ec16895af7f674b7ce4728251d9d029092e437c..ec9d841c4657b96b4a845c6d1bec6b3267dff14d 100644
+index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22ca3574ee 100644
 --- a/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
 +++ b/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
+@@ -37,7 +37,7 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+ from longhao_platform.synthetic_seed import TAX_CODE, TAX_MAPPING_VERSION, Seeder, iso, latest_event
+ from longhao_platform.synthetic_world import existing_world
+ from modules.analytics.cost_statement_port import SyntheticWorldCostStatementPort
+-from modules.analytics.domain import CHAINS, CostInput, CostStatement, Evidence, TAIPEI, utc_now
++from modules.analytics.domain import DEFAULT_POLICY, UX5_EXTENDED_POLICY, CHAINS, CostInput, CostStatement, Evidence, TAIPEI, utc_now
+ from modules.analytics.mock_facts import MockFacts
+ from modules.analytics.module_facts import ModuleFacts
+ from modules.analytics.service import AnalyticsService
 @@ -72,7 +72,7 @@ def _make_runtime_and_seeder(monkeypatch, *, clock=None):
          monkeypatch.setattr(
              platform_http,
@@ -318,7 +327,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..ec9d841c4657b96b4a845c6d1bec6b32
          )
          assert stale_ver.status_code == 409 and stale_ver.json()["code"] == "VERSION_CONFLICT"
          assert len(port.writes) == 1
-@@ -1628,7 +1628,7 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
+@@ -1628,10 +1628,16 @@ def test_n01_step4_real_module_facts_improvement_handoff_delegates_idempotently_
          stale_fp = client.post(
              f"{PATH}/improvements/submit",
              json={**payload, "idempotency_key": "ux5-kpi-step4-003"},
@@ -326,8 +335,18 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..ec9d841c4657b96b4a845c6d1bec6b32
 +            headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-step4-003"},
          )
          assert stale_fp.status_code == 409 and stale_fp.json()["code"] == "IMPROVEMENT_SOURCE_CHANGED"
-         assert port.calls == calls_before_stale
-@@ -1708,7 +1708,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
+-        assert port.calls == calls_before_stale
++        if snap["metric_version"] == DEFAULT_POLICY.metric_version():
++            assert port.calls == calls_before_stale
++        else:
++            # Extended submit queries the original receipt before source revalidation.
++            assert snap["metric_version"] == UX5_EXTENDED_POLICY.metric_version()
++            assert port.calls == [*calls_before_stale, "lookup"]
++        assert len(port.writes) == 1
+     finally:
+         app.dependency_overrides.clear()
+
+@@ -1708,7 +1714,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
          "as_of": as_of,
          "record_id": row["id"],
      }
@@ -336,7 +355,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..ec9d841c4657b96b4a845c6d1bec6b32
      snap = preview.json()
      required(
          preview.status_code == 200
-@@ -1734,7 +1734,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
+@@ -1734,7 +1740,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
          "expected_version": 1,
          "idempotency_key": f"ux5-kpi-g10-{module}",
      }
@@ -345,7 +364,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..ec9d841c4657b96b4a845c6d1bec6b32
      required(
          all(answer.status_code == 200 and answer.json()["state"] == "confirmed" for answer in answers)
          and port.calls == ["lookup", "execute", "lookup"],
-@@ -1749,7 +1749,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
+@@ -1749,7 +1755,7 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
  def test_gap_g11_n01_step4_default_host_delivers_the_improvement_once(monkeypatch):
      """UC-21-H N01 step 4: the host as shipped reaches M10, and a replay returns the same work."""
      _runtime, _app, client, _world, s, _m10, selection, _clock = _setup_mature_s01_cohort(monkeypatch)
@@ -354,7 +373,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..ec9d841c4657b96b4a845c6d1bec6b32
      rule, = (row for row in s.call("sales-supervisor", "GET", "/crm/sources/S01").body["rules"] if row["number"] == 1)
      payload = {
          "selection": selection,
-@@ -1766,7 +1766,7 @@ def test_gap_g11_n01_step4_default_host_delivers_the_improvement_once(monkeypatc
+@@ -1766,7 +1772,7 @@ def test_gap_g11_n01_step4_default_host_delivers_the_improvement_once(monkeypatc
          "idempotency_key": "ux5-kpi-g11-001",
      }
      first, replay = (

@@ -568,3 +568,36 @@ CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內�
 | 7baaa4e1 的 G4/G5 與 extended_http_authorized_work_round_trip 2 敗。彙總角色仍觸發 lookup，撤權後仍回版本。只讀 DOM 錯配反例亦失敗 | 明細授權移至查回前，清單和版本依角色篩選。另修正測試將外租戶送進只接受原租戶的合成資料源之設定，分開核對跨租戶 access 403 及錯工作 404。0a2446e2 篩選組 88 過、41 未選，獨跑 G13a 1 過。 |
 | 完整 Python 回歸發現 S05 舊版相容性退化。原 test_event_rule_can_precede_generation_rule 與三個 test_m02_expiry_history 在 _population 409，最小重跑 4 敗 | S05 群組比對 source_decision 與原到期權益，容許批次在規則切換後產生。v4 維持原批次版號，擴充版另核對有效修訂。未改 SUBSCRIPTION 測試。其 88 例連同新增異版正反例 89 過，另以實際模組生成的續約來源及異版案 2 過。 |
 | DEV-26 舊補丁無法在 d19c46b1 的 build_contracts.py:1648 套用，原鎖定驗證樹與舊補丁有衝突處理差異 | 原件留存，逐檔對照四檔。其餘三檔與原提案一致，產生器依目前 PERIOD_KEY 與 UC-15-C 段重定位，未採用移位的 schema 區塊。初版補丁含六檔，另補四個測試呼叫端，能一般套用及反向核對。 |
+| fc93416b 的 UI 來源錯配案在非同步核對中就讀畫面，單次 71 過、1 敗 | 原訊息為「正在核對完整群組與來源」。f438b305 對核對、明確拒絕、未知及已確認等狀態等待 React 更新，保留原斷言。重跑四檔 72 過。 |
+| 六檔補丁套用後，額外執行 test_http_cutoff_repair_snapshot_advance_authorization_and_read_only，原替身因不接受 policy 拋 TypeError，退出 1 | 盤點所有注入 AnalyticsService 的呼叫端。在補丁內同步三個來源檔及 DEV-25 的時鐘、服務對照與標頭，產品樹沒有這四檔的修改。 |
+
+### 6.4 本機命令與結果
+
+在任務工作樹使用 Python 3.12、Node 22、記憶體資料庫及合成身分。以下命令用 Bash。各次重跑覆蓋有交集，不累加。文件提交不改產品或執行中的測試。
+
+```sh
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+M=tests/modules/analytics
+P=database/proposals/ux-v5/analytics
+# 原 87 項和原失敗案
+python -m pytest -q --tb=short "$M"/test_ux5_{improvement_handoff,improvement_handoff_http,remaining_product_gaps}.py -k 'g13 or g11 or handoff or g4'
+python -m pytest -q --tb=short "$M/test_ux5_remaining_product_gaps.py::test_g13a_compare_target_cancelled_and_wrong_work_id_guards"
+# 擴及續約與真實模組產出的規則證據
+python -m pytest -q --tb=short "$M/test_ux5_renewal_cohort_conflicts.py" "$M"/test_ux5_{improvement_handoff,improvement_handoff_http,remaining_product_gaps}.py -k 'g13 or g11 or handoff or g4 or renewal_cohort_conflicts or g6b_g6c_renewal_lost'
+env -u GITHUB_ACTIONS node --test --test-concurrency=1 "$M"/ux5-{improvement-*,remaining-product-gaps}.test.mjs
+(cd apps/admin && node_modules/.bin/tsc --project tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null)
+# 額外回歸，分開記錄初跑失敗與修正後範圍
+python -m pytest -q --tb=short "$M" qa/test_ux_v4_analytics.py
+env -u GITHUB_ACTIONS node --test --test-concurrency=2 "$M"/*.test.mjs
+env -u GITHUB_ACTIONS NODE_OPTIONS=--max-old-space-size=6144 node --test --test-concurrency=1 "$M/ux5-cost-conservation.test.mjs"
+git apply --check "$P/remaining-contracts.patch"
+python -m json.tool "$P/improvement-handoff-contract.json" >/dev/null
+python scripts/validate_docs.py
+git diff --check d19c46b186d32c8309926b79bd62725393971951 HEAD
+```
+
+| 層次 | 版本、命令結果與限制 |
+| --- | --- |
+| 模組與合成目標端 | f438b305 擴大篩選組 178 過，40 未選，0 略過，退出 0。涵蓋全部原 87 項、S05 及 G13a。目標端拒絕、錯承辦人、同鍵異摘要、未接通、逾時後原鍵查回、查無收據、跨租戶與撤權均保留反例。 |
+| S21.4 工作台與 HTTP | f438b305 四檔 72 過，0 敗、0 略過、0 取消，退出 0。fc93416b tsc 退出 0。含只傳授權 fetcher 的三維篩選與只讀回訪、兩期名單、帳務、品質未知、拒絕版本錯配及 403 清除舊值。jsdom 測試操作元件及查驗送出的本文，不驗證像素。 |
+| 額外前端回歸 | 初跑 1117 過、1 敗、0 略過，退出 1。成本守恆檔達 Node 預設 heap 上限而 SIGABRT。按既有成本測試指引單獨以 6144 MiB 執行該檔，570 過、0 敗、0 略過、0 取消，退出 0。未將中斷前的部分結果重複加總。 |

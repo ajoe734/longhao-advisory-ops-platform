@@ -13,7 +13,7 @@
 | DEV-28 工具維護者，`tools/ux5-kpi-evidence/run_kpi.py` | compare_control 用 preview 所回母體摘要與規則版本組裝原工作，保留異長期間反例。 |
 | 同一工具維護者，`tools/ux5-kpi-evidence/test_kpi.mjs` | 使用現行 HTTP port。所有 POST 一律帶 Idempotency-Key，移除舊標頭選項。 |
 | 來源測試持有者，`tests/modules/analytics/test_ux5_{ledger_source_cutoff,sample_source_identity,source_cutoff}.py` | 測試注入的時鐘與合成 adapter 接受宿主傳入的 policy。對照的直接呼叫使用同一份 UX5_EXTENDED_POLICY，保留原數值與完整物件比對。 |
-| DEV-25 行為測試持有者，`tests/modules/analytics/test_ux5_analytics_subflow_behavior.py` | 兩個時鐘替身傳遞宿主設定，改善核對、提交與重播皆使用必要標頭。保留 strict xfail，由持有者依正式接回版檢查。 |
+| DEV-25 行為測試持有者，`tests/modules/analytics/test_ux5_analytics_subflow_behavior.py` | 兩個時鐘替身傳遞宿主設定，改善核對、提交與重播皆使用必要標頭。過期新鍵在 v4 不接觸目標端，在擴充版只增加一次 lookup，兩版都不新增工作。保留 strict xfail，由持有者依正式接回版檢查。 |
 
 公開 v4 對物件欄位與陣列上限有限制。接回時須一起產生及核對 `api/openapi.yaml`、`api/operation-catalog.json`、`api/schema-index.json`、`mocks/fixtures.json`，再讓宿主採用擴充契約。舊版僅保存純量的工作不得推算或回填新摘要。既有歷史觀察測試仍以原政策與原斷言執行，契約切換時由持有者核對，不能將嚴格 xfail 算成通過。
 
