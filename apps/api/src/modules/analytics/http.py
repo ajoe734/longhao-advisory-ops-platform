@@ -104,6 +104,12 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
             return payload
         return {**payload, "idempotency_key": key}
 
+    def lookup_only(request: Request) -> bool:
+        values = request.headers.getlist("Analytics-Lookup-Only")
+        if values and values != ["true"]:
+            raise PlatformError(422, "IMPROVEMENT_INVALID", "查回標頭只接受單一 true。")
+        return bool(values)
+
     strict_headers = service.policy.contract_profile == "ux5_extended"
 
     @router.post("/improvements/preview", operation_id="preview_analytics_improvement")
@@ -123,7 +129,7 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
         ports: dict[str, CommandPort] = Depends(improvement_ports),
     ) -> Result:
         merged = merge_idempotency_key(request, payload, required=strict_headers, error_code="IMPROVEMENT_INVALID")
-        return ImprovementHandoff(service, ports).submit(principal, merged)
+        return ImprovementHandoff(service, ports).submit(principal, merged, lookup_only=lookup_only(request))
 
     @router.post("/improvements/compare", operation_id="compare_analytics_improvement")
     def compare(
@@ -143,6 +149,6 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
         ports: dict[str, DataGapCommandPort] = Depends(data_gap_ports),
     ) -> Result:
         merged = merge_idempotency_key(request, payload, required=strict_headers, error_code="DATA_GAP_INVALID")
-        return DataGapHandoff(service, ports).dispatch(principal, merged)
+        return DataGapHandoff(service, ports).dispatch(principal, merged, lookup_only=lookup_only(request))
 
     return router

@@ -1272,6 +1272,9 @@ def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():
     ok_svc = AnalyticsService(_M10Facts(False), _M10Facts(False), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
     ok = ImprovementHandoff(ok_svc, work_port=_FakeWorkPort(work)).compare(sales, {"work_id": "w-m10", "as_of": "2027-02-01T00:00:00Z"})
     assert ok.state == "comparable" and ok.comparable is True and ok.delta == "0.5" and ok.target_met is True
+    assert ok.model_dump()["baseline"]["record_ids"] == ("n1", "n2")
+    assert ok.followup.record_ids == ("d1", "d2")
+    assert ok.followup.rule_versions == work.rule_versions and ok.selection == sel
 
     # Same Taipei day between snapshot as_of (2026-12-01) and observe_from (2026-12-01) MUST be not_comparable!
     same_day_work = work.model_copy(update={"observe_from": "2026-12-01", "observe_until": "2027-01-01"})

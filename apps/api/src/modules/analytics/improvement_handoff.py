@@ -54,6 +54,12 @@ class Selection(Model):
     end: str
     as_of: str
     record_id: str
+    source: str | None = Field(default=None, max_length=160, exclude_if=lambda v: v is None)
+    service: str | None = Field(default=None, max_length=160, exclude_if=lambda v: v is None)
+    rule_version: str | None = Field(default=None, max_length=160, exclude_if=lambda v: v is None)
+
+    def filters(self):
+        return dict(source=self.source, service=self.service, rule_version=self.rule_version)
 
 
 class Reference(Model):
@@ -75,6 +81,7 @@ class Snapshot(Model):
     denominator: str
     evidence: tuple[Reference, ...]
     fingerprint: str
+    population_digest: str
 
 
 class Request(Model):
@@ -113,6 +120,7 @@ class ImprovementWorkRecord(Model):
     module: Literal["M10", "M13", "M06", "M14"]
     owner_id: str
     selection: Selection
+    population_digest: str | None = None
     baseline_value: str
     baseline_numerator: str
     baseline_denominator: str
@@ -131,7 +139,51 @@ class ComparisonRequest(Model):
     as_of: str | None = None
 
 
+class Quality(Model):
+    metric: str
+    source_version: str
+    value: str
+    numerator: str
+    denominator: str
+
+
+class Accounting(Model):
+    policy_state: str
+    currency: str | None
+    recognized: str | None
+    collected: str | None
+    refunded: str | None
+    commission_paid: str | None
+    direct_cost: str | None
+    shared_cost: str | None
+    total_cost: str | None
+    contribution: str | None
+    statement_version: str | None
+    evidence_digest: str
+    gaps: tuple[str, ...]
+
+
+class ComparisonPeriod(Model):
+    start: str
+    end: str
+    as_of: str
+    group: str | None
+    metric_version: str
+    source_version: str
+    rule_versions: tuple[str, ...]
+    record_ids: tuple[str, ...]
+    population_digest: str
+    numerator: str
+    denominator: str
+    accounting: Accounting | None
+    quality: tuple[Quality, ...]
+
+
 class ComparisonResult(Model):
+    selection: Selection | None = None
+    baseline: ComparisonPeriod | None = None
+    followup: ComparisonPeriod | None = None
+    contribution_delta: str | None = None
     state: Literal["not_connected", "comparable", "immature", "not_comparable"]
     comparable: bool
     work_id: str
@@ -198,6 +250,12 @@ class DataGapCommandPort(Protocol):
 
 def _digest(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _result(receipt, digest):
+    if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
+        return Result(state="unknown")
+    return Result(state="confirmed", work_id=receipt.work_id)
 
 
 def _invalid():
@@ -289,45 +347,94 @@ class ImprovementHandoff:
         self.ports = dict(ports or {})
         self.work_port = work_port
 
-    def _collect_records_and_rules(
-        self,
-        principal: Principal,
-        metric_id: str,
-        start: str,
-        end: str,
-        as_of: str,
-        group: str | None,
-        expected_source_version: str,
-        overview: dict,
-    ) -> tuple[dict[str, dict], tuple[str, ...], list[str]]:
-        args = (start, end, "module_data", as_of)
-        rows: dict[str, dict] = {}
+    def _population(self, principal, selected, overview, metric, target, group, period, record_id=None):
+        metric_id = selected.metric
+        args = period.start.isoformat(), period.end.isoformat(), "module_data", wire(period.as_of)
+        if (overview["period"] != period.view() or overview["mode"] != "module_data"
+                or target["state"] != "complete" or target["pending"] or target["gaps"]
+                or not metric["can_drill"] or not metric["source_version"]):
+            raise _stale()
+        rows = {}
         offset = 0
         while True:
-            page = self.analytics.records(principal, metric_id, *args, group, offset, 100)
-            if (page["gaps"] or page["source_version"] != expected_source_version
+            page = self.analytics.records(principal, metric_id, *args, group, offset, 100, **selected.filters())
+            if (page["metric"] != metric_id or page["gaps"] or page["total"] != target["observations"]
+                    or page["source_version"] != metric["source_version"]
                     or any(page[k] != overview[k] for k in ("period", "mode", "metric_version"))):
-                return {}, (), ["明細來源或快照不一致。"]
+                raise _stale()
             for row in page["records"]:
-                if (row["state"] != "observed" or row["group"] != group
+                if (not period.contains(datetime.fromisoformat(row["at"])) or row["state"] != "observed" or row["group"] != group
                         or not row["id"].strip() or row["id"] in rows):
-                    return {}, (), ["明細含未完成或重複樣本。"]
+                    raise _stale()
                 rows[row["id"]] = row
+            if page["next_offset"] is not None and (
+                not page["records"] or page["next_offset"] != len(rows) or len(rows) >= page["total"]
+            ):
+                raise _stale()
             offset = page["next_offset"]
             if offset is None:
                 break
-        if metric_id in M10_COHORT_METRICS:
-            rules: set[str] = set()
+        if len(rows) != target["observations"] or not rows or (record_id is not None and record_id not in rows):
+            raise _stale()
+        for field in ("numerator", "denominator"):
+            if decimal_wire(sum(Decimal(r[field]) for r in rows.values())) != target[field]:
+                raise _stale()
+
+        # Bind the entire cohort/metric, but forward only selected evidence without navigation links.
+        evidence = tuple(Reference(**{k: ref[k] for k in Reference.model_fields})
+                         for ref in rows[record_id or next(iter(rows))]["sources"])
+        if metric_id == "service_cost_per_customer":
+            if (group not in CHAINS or set(rows) != {group}
+                    or not any(ref.module == "M14" and ref.resource == "active_contract_service"
+                               and ref.version == metric["source_version"] for ref in evidence)):
+                raise _stale()
+            rules = {overview["metric_version"]}  # computation rule, separate from statement version
+        elif metric_id in M10_COHORT_METRICS:
+            rules = set()
             for row in rows.values():
                 versions = {ref["version"] for ref in row["sources"]
                             if ref["module"] == "M10" and ref["resource"] == "source_generation"}
                 if len(versions) != 1:
-                    return rows, (), ["無法確認唯一來源規則版本。"]
+                    raise _stale()
                 rules.update(versions)
             if len(rules) != 1:
-                return rows, (), ["同一分層存在多個規則版本。"]
-            return rows, tuple(sorted(rules)), []
-        return rows, (overview["metric_version"],), []
+                raise _stale()
+        elif metric_id == "retention_rate":
+            if not all(any(ref["module"] == "M02" and ref["resource"] == "entitlement" for ref in row["sources"])
+                       for row in rows.values()):
+                raise _stale()
+            rules = {overview["metric_version"]}
+        elif metric_id == "research_basis_completeness":
+            for row in rows.values():
+                pairs = {(ref["module"], ref["resource"]) for ref in row["sources"]}
+                if not {("M05", "decision_event"), ("M07", "report_version"), ("M08", "publication")} <= pairs:
+                    raise _stale()
+            rules = {overview["metric_version"]}
+        elif metric_id == "automatic_reconciliation_rate":
+            for row in rows.values():
+                if not any(ref["module"] == "M14" and ref["resource"] == "settlement_import" for ref in row["sources"]):
+                    raise _stale()
+            rules = {overview["metric_version"]}
+        elif metric_id in M13_QUALITY_METRICS:
+            for row in rows.values():
+                if not any(ref["module"] == "M13" and ref["resource"] == "service_case" for ref in row["sources"]):
+                    raise _stale()
+                if metric_id == "obligation_completion_rate" and Decimal(row["numerator"]) > 0:
+                    if not any(ref["module"] == "M13" and ref["resource"] == "service_fulfillment" for ref in row["sources"]):
+                        raise _stale()
+            rules = {overview["metric_version"]}
+        else:
+            raise _invalid()
+
+        # Navigation links depend on the current reader, not on population membership.
+        material = {key: {**row, "sources": [
+            {k: ref[k] for k in Reference.model_fields} for ref in row["sources"]
+        ]} for key, row in rows.items()}
+        digest = _digest(dict(tenant=str(principal.tenant_id), metric=metric_id, group=group,
+                              filters=selected.filters(), period=period.view(), record_id=record_id,
+                              metric_version=overview["metric_version"], source_version=metric["source_version"],
+                              rows=material))
+        return tuple(sorted(rows)), tuple(sorted(rules)), evidence, digest
 
     def preview(self, principal: Principal, selection: dict) -> Snapshot:
         try:
@@ -347,7 +454,7 @@ class ImprovementHandoff:
             raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
 
         args = selected.start, selected.end, "module_data", selected.as_of
-        overview = self.analytics.view(principal, *args)
+        overview = self.analytics.view(principal, *args, **selected.filters())
         metric = next((m for m in overview["metrics"] if m["id"] == selected.metric), None)
         if metric is None:
             raise _stale()
@@ -363,82 +470,18 @@ class ImprovementHandoff:
                 or target["state"] != "complete" or not metric["source_version"]):
             raise _stale()
 
-        rows = {}
-        offset = 0
-        while True:
-            page = self.analytics.records(principal, selected.metric, *args, selected.group, offset, 100)
-            if (page["gaps"] or page["total"] != target["observations"]
-                    or page["source_version"] != metric["source_version"]
-                    or any(page[k] != overview[k] for k in ("period", "mode", "metric_version"))):
-                raise _stale()
-            for row in page["records"]:
-                if (row["state"] != "observed" or row["group"] != selected.group
-                        or not row["id"].strip() or row["id"] in rows):
-                    raise _stale()
-                rows[row["id"]] = row
-            offset = page["next_offset"]
-            if offset is None:
-                break
-        if len(rows) != target["observations"] or selected.record_id not in rows:
-            raise _stale()
-        for field in ("numerator", "denominator"):
-            if decimal_wire(sum(Decimal(r[field]) for r in rows.values())) != target[field]:
-                raise _stale()
-
-        # Bind the entire cohort/metric, but forward only selected evidence without navigation links.
-        evidence = tuple(Reference(**{k: ref[k] for k in Reference.model_fields})
-                         for ref in rows[selected.record_id]["sources"])
-        if selected.metric == "service_cost_per_customer":
-            if (selected.group not in CHAINS or selected.record_id != selected.group
-                    or not any(ref.module == "M14" and ref.resource == "active_contract_service"
-                               and ref.version == metric["source_version"] for ref in evidence)):
-                raise _stale()
-            rules = {overview["metric_version"]}  # computation rule, separate from statement version
-        elif selected.metric in M10_COHORT_METRICS:
-            rules = set()
-            for row in rows.values():
-                versions = {ref["version"] for ref in row["sources"]
-                            if ref["module"] == "M10" and ref["resource"] == "source_generation"}
-                if len(versions) != 1:
-                    raise _stale()
-                rules.update(versions)
-            if len(rules) != 1:
-                raise _stale()
-        elif selected.metric == "retention_rate":
-            if not all(any(ref["module"] == "M02" and ref["resource"] == "entitlement" for ref in row["sources"])
-                       for row in rows.values()):
-                raise _stale()
-            rules = {overview["metric_version"]}
-        elif selected.metric == "research_basis_completeness":
-            for row in rows.values():
-                pairs = {(ref["module"], ref["resource"]) for ref in row["sources"]}
-                if not {("M05", "decision_event"), ("M07", "report_version"), ("M08", "publication")} <= pairs:
-                    raise _stale()
-            rules = {overview["metric_version"]}
-        elif selected.metric == "automatic_reconciliation_rate":
-            for row in rows.values():
-                if not any(ref["module"] == "M14" and ref["resource"] == "settlement_import" for ref in row["sources"]):
-                    raise _stale()
-            rules = {overview["metric_version"]}
-        elif selected.metric in M13_QUALITY_METRICS:
-            for row in rows.values():
-                if not any(ref["module"] == "M13" and ref["resource"] == "service_case" for ref in row["sources"]):
-                    raise _stale()
-                if selected.metric == "obligation_completion_rate" and Decimal(row["numerator"]) > 0:
-                    if not any(ref["module"] == "M13" and ref["resource"] == "service_fulfillment" for ref in row["sources"]):
-                        raise _stale()
-            rules = {overview["metric_version"]}
-        else:
-            raise _invalid()
-
-        data = dict(selection=selected.model_dump(), metric_version=overview["metric_version"],
+        period = Period.parse(selected.start, selected.end, selected.as_of, self.analytics.clock())
+        _, rules, evidence, population_digest = self._population(
+            principal, selected, overview, metric, target, selected.group, period, selected.record_id,
+        )
+        data = dict(selection=selected.model_dump(), population_digest=population_digest, metric_version=overview["metric_version"],
                     source_version=metric["source_version"], rule_versions=tuple(sorted(rules)),
                     value=target["value"], unit=metric["unit"], numerator=target["numerator"],
                     denominator=target["denominator"], evidence=tuple(ref.model_dump() for ref in evidence))
-        fingerprint = _digest(dict(data, tenant=str(principal.tenant_id), actor=str(principal.actor_id), rows=rows))
+        fingerprint = _digest(dict(data, tenant=str(principal.tenant_id), actor=str(principal.actor_id)))
         return Snapshot(**data, fingerprint=fingerprint)
 
-    def submit(self, principal: Principal, payload: dict) -> Result:
+    def submit(self, principal: Principal, payload: dict, *, lookup_only: bool = False) -> Result:
         try:
             request = Request.model_validate(payload)
             start, end = date.fromisoformat(request.observe_from), date.fromisoformat(request.observe_until)
@@ -464,65 +507,32 @@ class ImprovementHandoff:
         observe_too_long = (end - start) > timedelta(days=366)
         port = self.ports.get(request.module)
         digest = _digest(request.model_dump())
-        lookup_first = port is not None and (
-            self.analytics.policy.contract_profile == "ux5_extended" or hasattr(port, "lookup_receipt")
-        )
-        if lookup_first:
-            # Authorize first, then recover an already-accepted receipt by key/digest
-            # before checking current snapshot freshness or the 366-day limit so recovery is never blocked.
-            try:
-                if hasattr(port, "lookup_receipt"):
-                    receipt = port.lookup_receipt(principal, request, digest)
-                else:
-                    receipt = port.lookup(principal, Command(request=request, source=None, digest=digest))
-            except (TimeoutError, ConnectionError):
-                return Result(state="unknown")
-            if receipt is not None:
-                if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
-                    return Result(state="unknown")
-                return Result(state="confirmed", work_id=receipt.work_id)
+        def checked_source():
             if observe_too_long:
                 raise _invalid()
             source = self.preview(principal, request.selection.model_dump())
             if source.fingerprint != request.fingerprint:
                 raise _stale()
-            command = Command(request=request, source=source, digest=digest)
-            try:
-                receipt = port.execute(principal, command)
-            except (TimeoutError, ConnectionError):
-                return Result(state="unknown")
-            if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
-                return Result(state="unknown")
-            return Result(state="confirmed", work_id=receipt.work_id)
+            return source
 
+        # Published v4 rejects stale new submissions before contacting the owner.
+        source = checked_source() if not lookup_only and self.analytics.policy.contract_profile == "v4_published" else None
         if port is None:
-            if observe_too_long:
-                raise _invalid()
-            source = self.preview(principal, request.selection.model_dump())
-            if source.fingerprint != request.fingerprint:
-                raise _stale()
+            if source is None and not lookup_only:
+                checked_source()
             return Result(state="not_connected")
-        source = self.preview(principal, request.selection.model_dump())
-        if source.fingerprint != request.fingerprint:
-            raise _stale()
-        command = Command(request=request, source=source, digest=digest)
         try:
-            receipt = port.lookup(principal, command)
+            receipt = port.lookup(principal, Command(request=request, source=source, digest=digest))
         except (TimeoutError, ConnectionError):
             return Result(state="unknown")
-        if receipt is not None:
-            if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
-                return Result(state="unknown")
-            return Result(state="confirmed", work_id=receipt.work_id)
-        if observe_too_long:
-            raise _invalid()
+        if receipt is not None or lookup_only:
+            return _result(receipt, digest)
+        command = Command(request=request, source=source or checked_source(), digest=digest)
         try:
             receipt = port.execute(principal, command)
         except (TimeoutError, ConnectionError):
             return Result(state="unknown")
-        if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
-            return Result(state="unknown")
-        return Result(state="confirmed", work_id=receipt.work_id)
+        return _result(receipt, digest)
 
     def compare(self, principal: Principal, payload: dict) -> ComparisonResult:
         try:
@@ -737,7 +747,7 @@ class DataGapHandoff:
         self.analytics = analytics
         self.ports = dict(ports or {})
 
-    def dispatch(self, principal: Principal, payload: dict) -> Result:
+    def dispatch(self, principal: Principal, payload: dict, *, lookup_only: bool = False) -> Result:
         try:
             request = DataGapRequest.model_validate(payload)
             owner = UUID(request.owner_id)
@@ -781,10 +791,10 @@ class DataGapHandoff:
                 receipt = port.lookup(principal, lookup_command)
             except (TimeoutError, ConnectionError):
                 return Result(state="unknown")
-            if receipt is not None:
-                if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
-                    return Result(state="unknown")
-                return Result(state="confirmed", work_id=receipt.work_id)
+            if receipt is not None or lookup_only:
+                return _result(receipt, digest)
+        elif lookup_only:
+            return Result(state="not_connected")
 
         if request.scope == "metric":
             overview = self.analytics.view(
@@ -855,6 +865,4 @@ class DataGapHandoff:
             receipt = port.execute(principal, command)
         except (TimeoutError, ConnectionError):
             return Result(state="unknown")
-        if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
-            return Result(state="unknown")
-        return Result(state="confirmed", work_id=receipt.work_id)
+        return _result(receipt, digest)
