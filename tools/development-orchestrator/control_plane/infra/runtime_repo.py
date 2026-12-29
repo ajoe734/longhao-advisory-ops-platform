@@ -1174,6 +1174,15 @@ def receipt_is_ending(receipt: Any, *, reviewer: bool) -> bool:
     return receipt.get("outcome") in {"advanced", "progress"} and receipt.get("final") is True
 
 
+_SESSION_ID_PATTERNS = (re.compile(r'"session_id"\s*:\s*"([^"]+)"'), re.compile(r'"sessionId"\s*:\s*"([^"]+)"'))
+
+
+def session_named_in(log: str) -> str | None:
+    """The session a process says it is, in what it logged."""
+    found = (pattern.search(log) for pattern in _SESSION_ID_PATTERNS)
+    return next((match.group(1) for match in found if match), None)
+
+
 def names_of_run(record: Mapping[str, Any]) -> set[str]:
     """Every name a report or an approval can have for the run of this record."""
     return {str(record.get(key) or "").strip() for key in ("run_id", "launched_run_id", "reservation_id")} - {""}
@@ -1497,6 +1506,9 @@ def record_pruned_worker_evidence(state: dict[str, Any], run_id: str, worker: di
         value = worker.get(key)
         if value is not None:
             record[key] = value
+    reported = worker.get("metadata")
+    if isinstance(reported, Mapping) and reported.get("execution"):
+        record["metadata"] = {"execution": reported["execution"]}  # Says whether it lands on a branch.
     compact_snapshot = _extract_pruned_snapshot_slice(worker)
     if compact_snapshot is not None or "request_snapshot" in worker:  # One that was lost is not one that never was.
         record["request_snapshot"] = compact_snapshot

@@ -47,9 +47,9 @@ from control_plane.domain.dispatch_policy import (
     failed_evidence_dispatch_generation,
     is_failed_evidence_request,
     is_unscoped_planning_owner,
+    lands_on_a_branch,
     lease_is_read_only as _worker_is_read_only,
     lease_occupies_card,
-    only_gathers_evidence,
     material_task_fingerprint,
     misnamed_card,
     names_its_scopes,
@@ -180,6 +180,7 @@ from control_plane.infra.runtime_repo import (
     runtime_state_lock,
     runtime_state_lost,
     save_runtime_state,
+    session_named_in,
     state_file_existed,
     upsert_dispatch_pause,
     waits_for_decision,
@@ -321,10 +322,6 @@ from watch_events import (
 # Reserved prefix: a worker cannot override it on its status commands.
 LAUNCH_LEASE_ENV = "ORCH_DISPATCH_LEASE_ID"
 
-SESSION_ID_PATTERNS = [
-    re.compile(r'"session_id"\s*:\s*"([^"]+)"'),
-    re.compile(r'"sessionId"\s*:\s*"([^"]+)"'),
-]
 URL_PATTERN = re.compile(r"https://github\.com/[^\s)]+")
 
 LOCAL_TZ = ZoneInfo("Asia/Taipei")
@@ -2960,16 +2957,24 @@ def _task_write_scope_delivery_conflict(
     *,
     role: str | None,
     is_read_only: bool,
+    lands: bool = False,
     exclude_run_ids: frozenset[str] = frozenset(),
 ) -> str | None:
+    """Why this delivery may not write beside what other cards and runs hold, or None.
+
+    ``lands`` is for a run that goes on as a relay: it lands what its request
+    grants, whatever its role is and also if its card only is a report.
+    """
     if live_task is not None and str(live_task.get("status") or "").strip().lower() in CLOSED_TASK_STATUSES:
         return "dispatch_acceptance_review_changed"
     if is_read_only:
         return None
-    if role == "reviewer":
+    if not lands and role == "reviewer":
         return None
-    if live_task is not None and live_task.get("mutates_canonical") is False:
+    if not lands and live_task is not None and live_task.get("mutates_canonical") is False:
         return None
+    if lands and not names_its_scopes(queued_task if isinstance(queued_task, Mapping) else {}):
+        return "dispatch_write_scope_missing"
     if live_task is not None and _write_scope_is_missing(live_task, task_map) or (
         # Whoever lands the work goes by what the request brings, also if the card is not on the board.
         isinstance(queued_task, Mapping) and queued_task.get("write_scopes") and not names_its_scopes(queued_task)
@@ -3014,9 +3019,6 @@ def _task_write_scope_delivery_conflict(
         if task_id in cards_of_lease(worker):
             continue  # _same_task_delivery_conflict judges this card's own attempts.
         other_board_task = task_map.get(other_tid) if other_tid else None
-        # What the attempt was given decides; the card may have turned read-only since.
-        if snap_task is None and isinstance(other_board_task, Mapping) and other_board_task.get("mutates_canonical") is False:
-            continue
         if _may_write_anywhere(snap_task, other_board_task):
             return "resource_admission:unscoped_writer_active"
         other_scopes: list[str] = []
@@ -3662,14 +3664,15 @@ def start_worker_for_request(
             if _writability_changed(task_payload, current_live):
                 return False, "dispatch_write_scope_changed", None
             if (
-                (current_live or task_payload).get("mutates_canonical") is False
+                is_read_only_delivery
+                or (current_live or task_payload).get("mutates_canonical") is False
                 or request.metadata.get("dispatch_access") == "evidence_only"
-                or is_read_only_delivery and not names_its_scopes(task_payload)
             ):
                 # Landing checks paths only against declared scopes, so without any it takes
                 # every path. The relay needs a branch to land on; without one the run stays local.
                 # A card that is read-only now has none, whatever the request says of it, and neither
-                # has the acceptance of a merged delivery: its scopes can be someone else's by now.
+                # has the acceptance of a merged delivery: its scopes can be someone else's by now. A review
+                # keeps its detached worktree, and the lease says which candidate is in there.
                 request.metadata.pop("task_branch", None)
 
         # A card's lease always goes on file, also when that takes making the directory for a first start.
@@ -4344,12 +4347,10 @@ def update_from_log(config: dict[str, Any], worker: dict[str, Any]) -> None:
             if payload.get("session_url") and not worker.get("session_url"):
                 worker["session_url"] = payload.get("session_url")
     if not worker.get("session_id"):
-        for pattern in SESSION_ID_PATTERNS:
-            match = pattern.search(content)
-            if match:
-                worker["session_id"] = match.group(1)
-                worker.setdefault("resume_token", worker["session_id"])
-                break
+        session_id = session_named_in(content)
+        if session_id:
+            worker["session_id"] = session_id
+            worker.setdefault("resume_token", session_id)
     if not worker.get("pr_url"):
         for url in URL_PATTERN.findall(content):
             if "/pull/" in url:
@@ -7451,15 +7452,14 @@ def _other_run_beside_resumed(config: dict[str, Any], state: dict[str, Any], wor
             return "resource_admission:workspace_in_use"
     except (OSError, ValueError):
         return "resource_admission:runtime_state_unreadable"
-    is_read_only = _request_is_read_only(request, role) and (  # It goes on as what it was launched for.
-        launched.get("dispatch_access") != "evidence_only" or role == "reviewer" or only_gathers_evidence(worker)
-    )
+    lands = lands_on_a_branch(worker)  # It goes on as what it was launched for.
+    is_read_only = not lands and _request_is_read_only(request, role)
     return _same_task_delivery_conflict(
         config, state, request, queue_event_id=None, parent_run_id=run_id, is_read_only=is_read_only,
         from_queue=False, task_map=task_map,
     ) or _task_write_scope_delivery_conflict(
         config, state, task_id, task, _task_given_to(worker), task_map, role=role, is_read_only=is_read_only,
-        exclude_run_ids=frozenset({run_id}),
+        lands=lands, exclude_run_ids=frozenset({run_id}),
     )
 
 

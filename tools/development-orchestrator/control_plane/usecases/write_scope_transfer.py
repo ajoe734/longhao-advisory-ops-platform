@@ -34,8 +34,8 @@ from control_plane.domain.dispatch_policy import (
     claims_write_scopes,
     in_control_mode,
     is_failed_evidence_request,
+    lands_on_a_branch,
     lease_occupies_card,
-    only_gathers_evidence,
     review_allows_current_merge,
     task_given_to,
     task_given_to_run,
@@ -1998,9 +1998,15 @@ def _guard_third_party_activity(
     dispatch_role: str = "",
     dispatch_access: str = "",
     reason: str = "",
+    lands: bool = False,
     protected_scopes: Sequence[str],
     label: str,
 ) -> None:
+    """Refuse if this run, or this event, may write what is about to move, or does not say where it ends.
+
+    ``lands`` is for a run that lands work on a branch: neither its role nor what
+    its card says of writing keeps it from that, only the scopes it was given.
+    """
     controls = in_control_mode(
         {"control_role": str(control_role or "").strip().lower(), "mode": mode}, str(role or "").strip().lower()
     )
@@ -2008,7 +2014,10 @@ def _guard_third_party_activity(
     norm_access = str(dispatch_access or "").strip().lower()
     norm_reason = str(reason or "").strip().lower()
 
-    if (
+    if lands:
+        snap_task = {**(snap_task or {}), "mutates_canonical": True}
+        board_tasks = [t for t in board_tasks if t.get("mutates_canonical") is not False or t.get("write_scopes")]
+    elif (
         controls and not claims_write_scopes(snap_task)
         or norm_dispatch_role == "reviewer"
         or norm_reason == "review_ready_dispatch"
@@ -2062,6 +2071,26 @@ def _guard_third_party_activity(
         raise SystemExit(
             f"Cannot transfer write_scope: {label} has unknown write authority"
         )
+
+
+def _guard_run_of_other_card(
+    worker: Mapping[str, Any], board_tasks: Sequence[Mapping[str, Any]], *, protected_scopes: Sequence[str], label: str,
+) -> None:
+    snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    _guard_third_party_activity(
+        task_given_to_run(worker),
+        board_tasks,
+        role=str(worker.get("role") or ""),
+        control_role=str(metadata.get("control_role") or ""),
+        mode=str(metadata.get("mode") or ""),
+        dispatch_role=str(metadata.get("dispatch_role") or ""),
+        dispatch_access=str(metadata.get("dispatch_access") or ""),
+        reason=str(snapshot.get("reason") or ""),
+        lands=lands_on_a_branch(worker),
+        protected_scopes=protected_scopes,
+        label=label,
+    )
 
 
 def _guard_runtime_and_approvals(
@@ -2140,19 +2169,9 @@ def _guard_runtime_and_approvals(
             or _delivery_still_open(run_id, worker, board_task)
         )
         if holds_scope and norm_protected:
-            snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
-            snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-            snap_task = task_given_to_run(worker)
-            board_matches = [lookup_tasks[tid] for tid in all_wtids if tid in lookup_tasks]
-            _guard_third_party_activity(
-                snap_task,
-                board_matches,
-                role=str(worker.get("role") or ""),
-                control_role=str(snap_meta.get("control_role") or ""),
-                mode=str(snap_meta.get("mode") or ""),
-                dispatch_role=str(snap_meta.get("dispatch_role") or ""),
-                dispatch_access="evidence_only" if only_gathers_evidence(worker) else "",
-                reason=str(snapshot.get("reason") or ""),
+            _guard_run_of_other_card(
+                worker,
+                [lookup_tasks[tid] for tid in all_wtids if tid in lookup_tasks],
                 protected_scopes=norm_protected,
                 label=f"active worker lease {run_id} for {primary_wtid or '<unknown>'} (status={wstatus!r})",
             )
@@ -2192,19 +2211,9 @@ def _guard_runtime_and_approvals(
                 or _delivery_still_open(run_id, worker, lookup_tasks.get(primary_wtid))
             )
             if holds_scope and norm_protected:
-                snapshot = worker.get("request_snapshot") if isinstance(worker.get("request_snapshot"), Mapping) else {}
-                snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-                snap_task = task_given_to_run(worker)
-                board_matches = [lookup_tasks[tid] for tid in all_wtids if tid in lookup_tasks]
-                _guard_third_party_activity(
-                    snap_task,
-                    board_matches,
-                    role=str(worker.get("role") or ""),
-                    control_role=str(snap_meta.get("control_role") or ""),
-                    mode=str(snap_meta.get("mode") or ""),
-                    dispatch_role=str(snap_meta.get("dispatch_role") or ""),
-                    dispatch_access="evidence_only" if only_gathers_evidence(worker) else "",
-                    reason=str(snapshot.get("reason") or ""),
+                _guard_run_of_other_card(
+                    worker,
+                    [lookup_tasks[tid] for tid in all_wtids if tid in lookup_tasks],
                     protected_scopes=norm_protected,
                     label=f"pruned worker {run_id} for {primary_wtid or '<unknown>'} (status={wstatus!r})",
                 )

@@ -21,13 +21,13 @@ if str(THIS_DIR) not in sys.path:
 
 from common import load_config, new_runtime_id, utc_now, write_activity_log
 from control_plane.domain.dispatch_policy import card_of_lease
-from control_plane.domain.worker_lifecycle import worker_supports_approval_resume
+from control_plane.domain.worker_lifecycle import is_terminal_worker, worker_supports_approval_resume
 from control_plane.infra.approval_repo import (
     approval_transaction,
     load_approval_state,
     save_approval_state,
 )
-from control_plane.infra.runtime_repo import load_runtime_state, names_of_run
+from control_plane.infra.runtime_repo import load_runtime_state, names_of_run, session_named_in
 
 
 @contextmanager
@@ -98,17 +98,26 @@ def _orphaned_worker_note(item: dict[str, Any], workers: dict[str, Any]) -> str 
 def _exited_worker_note(worker: dict[str, Any]) -> str | None:
     if worker.get("delivery_phase") == "delivering":
         return None  # Its process is not on file yet, so a missing PID does not say that it exited.
-    if (
-        worker.get("status") in {"waiting_approval", "suspended_approval"}
-        and worker_supports_approval_resume(worker)
-    ):
+    if not is_terminal_worker(worker) and worker_supports_approval_resume(_with_session(worker)):
         # Claude and its aliases (e.g. claude2) can resume from session state
         # after approval even if the original worker process exited, so keep
-        # the approval entry live.
+        # the approval entry live. The process can have asked and exited since
+        # the last poll; the next one finds that and suspends the run.
         return None
     if not _pid_is_alive(worker.get("pid")):
         return "Auto-pruned approval because the worker exited before approval could be applied."
     return None
+
+
+def _with_session(worker: dict[str, Any]) -> dict[str, Any]:
+    """The run with the session its log names, as the next poll puts it on record."""
+    if worker.get("session_id") or not worker.get("log_path"):
+        return worker
+    try:
+        log = Path(str(worker["log_path"])).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return worker
+    return {**worker, "session_id": session_named_in(log)}
 
 
 def _pruned_pending_item(item: dict[str, Any], *, note: str) -> dict[str, Any]:

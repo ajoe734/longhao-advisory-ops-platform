@@ -926,10 +926,12 @@ def task_given_to(request: Any, *, launched: bool = False) -> Mapping[str, Any] 
 
 
 def task_given_to_run(lease: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """The card as the request of this lease brought it; None for a lease from before requests were kept, or about no card."""
-    if "request_snapshot" not in lease:
-        return None
-    request = lease["request_snapshot"]
+    """The card as the request of this lease brought it; None for a lease about no card.
+
+    One whose request is not on file at all has lost it, like one that has an
+    empty one there: the card on the board says what the next run may write.
+    """
+    request = lease.get("request_snapshot")
     given = task_given_to(request, launched=True) if isinstance(request, Mapping) else {}
     return {} if given is None and card_of_lease(lease) else given
 
@@ -995,18 +997,24 @@ def in_control_mode(metadata: Any, role: Any = None) -> bool:
     )
 
 
-def only_gathers_evidence(lease: Mapping[str, Any]) -> bool:
-    """Whether this run looks after the acceptance of a merged delivery and has nothing to land.
+def lands_on_a_branch(lease: Mapping[str, Any]) -> bool:
+    """Whether this run is a relay, or may be one, that lands on a branch what others made.
 
-    An older release sent it with the branch of the card, and a relay lands on
-    that whatever turns up there. What the launch reported says whether it was
-    one; if it does not say so, it may have been.
+    A relay does that whatever its role and its card say of writing: it checks
+    the paths against the scopes it was given, and takes every path without any.
+    An older release also sent one for a report, a review or the acceptance of a
+    merged delivery. What the launch reported says whether it was one. If it does
+    not say so, only Claude's CLI can have been, and only with a branch to land on.
     """
     snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
     reported = lease.get("metadata") if isinstance(lease.get("metadata"), Mapping) else {}
-    return metadata.get("dispatch_access") == "evidence_only" and (
-        not str(metadata.get("task_branch") or "").strip() or reported.get("execution") == "local"
+    if reported.get("execution") in {"cloud_relay", "local"}:
+        return reported["execution"] == "cloud_relay"
+    return (
+        bool(str(metadata.get("task_branch") or "").strip())
+        and (lease.get("mode") or lease.get("adapter") or "claude_cli") == "claude_cli"
+        and str(metadata.get("mode") or "").strip().lower() not in {"planning", "coordination"}
     )
 
 
@@ -1014,14 +1022,16 @@ DEVELOPMENT_REASONS = frozenset({DispatchReason.OWNED_READY.value, DispatchReaso
 
 
 def lease_is_read_only(lease: Mapping[str, Any]) -> bool:
-    """Whether the run of this lease was given nothing it may write."""
+    """Whether the run of this lease was given nothing it may write, and lands nothing either."""
+    if lands_on_a_branch(lease):
+        return False
     snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
     task = task_given_to(snapshot, launched=True) or {}
     return (
         in_control_mode(metadata, lease.get("role")) and not claims_write_scopes(task)
         or str(metadata.get("dispatch_role") or "").strip().lower() == "reviewer"
-        or only_gathers_evidence(lease)
+        or metadata.get("dispatch_access") == "evidence_only"
         or snapshot.get("reason") == DispatchReason.REVIEW_READY.value
         or task.get("mutates_canonical") is False
     )
