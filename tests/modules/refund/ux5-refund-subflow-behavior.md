@@ -101,7 +101,18 @@ G2 未修：終止後財務仍沒有可追的未結項目。
 
 ### 測資與驗證範圍
 
-以 Python 3.12.3、pytest 9.2.0 執行。下列 `BASE` 是本次 `origin/dev`，`TEST` 是實跑測資，`FIX` 是 #711 的指定候選。隔離版只替換 [M14 服務](../../../apps/api/src/modules/finance_control/service.py)。整檔和模組回歸有重疊，分別計數。
+以 Python 3.12.3、pytest 9.2.0 執行。`BASE` 是開工時的 `origin/dev`（`d30d1504`），`TEST` 是實跑測資（`0d8c6961`），`FIX` 是 #711 的指定候選（`eed2bf9e`）。完整 SHA 見下方指令。隔離版只替換 [M14 服務](../../../apps/api/src/modules/finance_control/service.py)。整檔和模組回歸有重疊，分別計數。
+
+| 範圍 | 測資 | 服務 | 退出碼 | 實跑 | 通過 | xfail | 失敗 | 略過 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 退款子流程整檔 | BASE | dev | 0 | 36 | 15 | 21 | 0 | 0 |
+| 退款子流程整檔 | BASE | #711 | 1 | 36 | 13 | 17 | 6 | 0 |
+| 退款子流程整檔 | TEST | dev | 0 | 36 | 15 | 21 | 0 | 0 |
+| 退款子流程整檔 | TEST | #711 | 1 | 36 | 15 | 20 | 1 | 0 |
+| `tests/modules/refund` | TEST | dev | 0 | 41 | 20 | 21 | 0 | 0 |
+| `tests/modules/ux5_subscription` | TEST | dev | 0 | 76 | 76 | 0 | 0 | 0 |
+
+逐例核對 JUnit，dev 上 36 例的結果全部維持原判定。隔離版原有的六項 `invoice_payment_unresolved` 全部消失。B-N01 退回較早付款、B-E02 阻擋重複退款兩例通過，G9–G11 維持 xfail。**唯一失敗是 G12 的 `XPASS(strict)`**。保留原標記，等 UX5-REFUND-DEV-6 與產品修正一併接回。
 
 | 核對項目 | 實際結果 |
 | --- | --- |
@@ -109,6 +120,7 @@ G2 未修：終止後財務仍沒有可追的未結項目。
 | 六例與缺口判定 | 與 `BASE` 比對，34 個測試函式、全檔 155 個 `assert`、20 個 `required` 呼叫及 20 個 `product_gap` 標記均未變，無 `skip`。 |
 | 付款及證據 | 兩版各以 TestClient 觀測 `Desk.second(charges=2)`，均退出 0。開付款一次（201），第一個回呼前兩筆均為 `pending`、索引分立、無入帳證據、實收 0。兩次回呼均為 202 `accepted`，實收 2,400 元。兩筆 `Desk.trace` 的 `provider_transaction_ref` 和 `payment_evidence_asset_id` 各有兩個不同值，逐筆對應回呼。 |
 | G9–G12 原斷言 | 另以 `--runxfail -k gap_b_n01` 檢查，各選 4 例、未選 32 例、略過及 xfail 均為 0。dev 4 敗，#711 為 3 敗 1 過，均退出 1。G9–G11 兩版都得到下方缺口表的 `SpecGap`。G11 的 409 發生在退款試算，錯誤為 `refund_allocation_exceeds_source`。G12 在 dev 得到 `([], 'paid')`，#711 列出一筆 `duplicate`，原斷言通過。 |
+| 差異與交審 | `git diff --check` 退出 0。與基準相比只改本文件與同目錄的子流程測試，`TEST` 後只補文件。候選完整 SHA、同版快檢、Claude 獨立審查與核准後的完整 CI 以本卡 PR 和交接紀錄為準。 |
 
 <details><summary>重跑整檔與模組</summary>
 
