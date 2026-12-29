@@ -111,7 +111,7 @@ class Desk:
         self.assessment = response.json()["id"]
         return response.json()
 
-    def deny(self, *services):
+    def deny(self, *services, deliver=True):
         """An authorizer denies what the rule allows. No synthetic identity holds both roles, so this calls M03 itself."""
         context = ActorContext(self.world.tenant_id, str(uuid4()), frozenset({"suitability_reviewer", "suitability_authorizer"}))
         version = self.seeder.service("M03", "applications").get_signed_application(
@@ -123,7 +123,8 @@ class Desk:
             "conditions": [], "reason_code": "synthetic_override", "next_review_due_at": iso(self.now + timedelta(days=180)),
         }, expected_version=version, idempotency_key=str(uuid4()))
         self.assessment = saved.data["id"]
-        self.world.tick()
+        if deliver:
+            self.world.tick()
 
     def refresh_kyc(self, *, delivered=True):
         """A scheduled KYC refresh. The worker approves the same submission again; the last assessment falls due."""
@@ -426,6 +427,51 @@ def no_match(desk):
     view = desk.staff()
     assert (view["state"], view["reason"], view["stale"]) == ("no_match", "no_eligible_listing", False)
     return view
+
+
+@pytest.mark.parametrize("action", ["evaluate", "request_clarification", "confirm_no_match"])
+def test_original_receipt_after_assessment_change_never_writes_to_new_case(desk, action):
+    first = no_match(desk)
+    version = first["version"]
+    original_run = first["evaluation_version"]
+    key = "portfolio-matching:" + str(uuid4())
+    url = desk.path + ("/clarification" if action == "confirm_no_match" else "/evaluations")
+    body = {"action": action}
+    if action == "confirm_no_match":
+        body["reason"] = "限原評估的合成判斷"
+    if action == "evaluate":
+        # A newer M03 assessment exists, but the worker hasn't refreshed matching yet.
+        desk.deny(RESEARCH, deliver=False)
+        old = desk.staff()
+        assert old["stale"] and old["assessment_ref"] == first["assessment_ref"] and old["version"] == version
+    before, audits, events = desk.saved()
+    issued = desk.send(url, body, version=version, key=key)
+    assert issued.status_code == 200 and issued.headers["Idempotency-Replayed"] == "false"
+    after, written, emitted = desk.saved()
+    assert len(after.receipts) == len(before.receipts) + 1
+    assert len(after.activity) == len(before.activity) + 1
+    assert len(after.runs) == len(before.runs) + (action == "evaluate")
+    assert len(after.clarifications) == len(before.clarifications) + (action == "request_clarification")
+    assert len(after.judgements) == len(before.judgements) + (action == "confirm_no_match")
+    assert len(written) == len(audits) + 1 and len(emitted) == len(events) + 1
+    assert written[-1].correlation_id == emitted[-1].correlation_id == issued.headers["X-Correlation-Id"]
+    if action != "evaluate":
+        desk.deny(RESEARCH)
+    latest = desk.staff()
+    assert latest["assessment_ref"] == desk.assessment != first["assessment_ref"]
+    assert latest["evaluation_version"] == original_run + 1 and latest["version"] > version
+    assert not latest["clarification_requested"]
+    assert_unchanged(desk, first)
+    committed = desk.saved()
+    # A lost response can be checked only by the original reviewer and original command.
+    assert desk.send(url, body, version=version, key=key, actor="sales").status_code == 403
+    replay = desk.send(url, body, version=version, key=key)
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == issued.json()
+    # A command that never arrived has no receipt. Its original version cannot write to B.
+    refused(desk.send(url, body, version=version), 412, "matching_version_conflict")
+    assert desk.saved() == committed and desk.staff() == latest
+    assert_unchanged(desk, first)
 
 
 def test_b_n01_no_match_stays_until_the_facts_change_and_a_correction_is_no_guarantee(desk):
