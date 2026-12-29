@@ -306,3 +306,44 @@ def test_uat_m06_012_research_conversation_never_carries_kyc_or_aml_content(m06,
     sent_payload = m06["servant"].received_conversation_payloads["conv-amlallow1"]
     assert set(sent_payload) == {"artifact_ref", "purpose", "evidence_refs", "service_tone"}
     assert allowed["status"] == "active"
+
+
+def test_uc06_entry_assignment_and_tenant_precede_pagination(m06, analyst, analyst_reviewer, supervisor):
+    from dataclasses import replace
+
+    from conftest import OTHER_TENANT, candidate_validated_envelope
+    from modules.agora_review.http import M06Controller
+
+    def create(n, owner=None, *, foreign=False):
+        case = f"40000000-0000-0000-0000-{n:012}"
+        candidate = f"30000000-0000-0000-0000-{n:012}"
+        actor = replace(supervisor, tenant_id=OTHER_TENANT) if foreign else supervisor
+        event = candidate_validated_envelope(candidate, case, tenant=actor.tenant_id)
+        assert m06["consumer"].consume(event).result_code == "case_created"
+        if owner:
+            m06["service"].assign_review_case(
+                actor, case, {"assignee_id": owner, "reason_code": "workload_balance"},
+                expected_version=case_version(m06, case, actor.tenant_id), idempotency_key=f"assign-page-{n}",
+            )
+        return case
+
+    open_case = create(1)
+    create(2, ANALYST, foreign=True)
+    first = create(3, ANALYST)
+    colleague = create(4, ANALYST_2)
+    last = create(5, ANALYST)
+    controller = M06Controller(m06["service"])
+
+    def page(actor, **query):
+        result = controller.handle("list_review_cases", actor, query=query)
+        assert result.status == 200, result.body
+        return result.body
+
+    mine = page(analyst, assigned_to_me="true", limit="1")
+    assert [row["id"] for row in mine["items"]] == [first]
+    assert mine["total_estimate"] == 2 and mine["next_cursor"] == first
+    tail = page(analyst, assigned_to_me="true", limit="1", cursor=mine["next_cursor"], as_of=mine["as_of"])
+    assert [row["id"] for row in tail["items"]] == [last]
+    assert tail["total_estimate"] == 1 and tail["next_cursor"] is None
+    assert [row["id"] for row in page(analyst, assigned_to_me="false")["items"]] == [open_case, first, last]
+    assert [row["id"] for row in page(analyst_reviewer)["items"]] == [open_case, first, colleague, last]
