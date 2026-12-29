@@ -1026,3 +1026,8 @@ run_research_tests qa/test_ux_v5_research.py -k 'retry_evidence or retry_assignm
 ```
 
 8f5baa17 依上節分跑 M07 73 過、M06 53 過、People 12 過、M09 69 過、Node 391 過（含 SignScreen 兩態），均 exit 0。另在 apps/admin 執行 ./node_modules/.bin/tsc -p tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null 及 tsconfig.node.json 同參數，均 exit 0。d81519d0f2e2fe9a5493a2647f2e0116c5425c89 僅再加強 QA。validate_contracts.py、validate_docs.py、validate_sql.py 及 git diff --check 64064990 HEAD 均 exit 0，372 操作、723 schemas、82 事件、14 SQL 檔 2819 敘述。以 python3 -B、runpy.run_path('api/build_contracts.py') 攔截 Path.write_text 比對現有 169 份產物全部相同，exit 0。
+
+研究回歸分兩個程序執行，產品及案例同 d81519d0f2e2fe9a5493a2647f2e0116c5425c89，後續僅補文件。兩組各一則 Starlette TestClient 的 httpx 棄用警告，未略過。鎖序依程序計算，未合算。
+
+- `run_research_tests tests/modules/research qa/test_ux_v{4_recovery,5_foundation,4_research,4_member_research}.py -p tests.modules.research.lock_trace` 114 過，119 組鎖序零循環，541.66 秒，exit 0。
+- `run_research_tests qa/test_ux_v5_research.py -p tests.modules.research.lock_trace` 90 過、2 敗，105 組鎖序零循環，458.60 秒，exit 1。僅 test_retry_readability[1] 與 [2] 失敗，實際皆為 suppressed，預期 accepted。第 1 項仍待 M09 範圍協調，未交審。
