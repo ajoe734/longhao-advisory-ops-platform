@@ -1228,3 +1228,16 @@ base eae02b94f4511613b7f58ab04f462a0bb86a3b3a，承接 ea1cbc626c2333f6785e9893a
 | 3 UC-06→07，前輪 8 | 初次 disconnect 500、dependency 503。放寬首次狀態以看清重送，run_research_tests qa/test_ux_v5_research.py -k 'recorded_interruption and query or scope_committed and disconnect' 2 敗。兩類重送均 412 | research/service.py 的 set_publication_scope 僅 TimeoutError 留 _pending_views。須檢查 M07 提交收據、原租戶本人原鍵指紋，異鍵 412 異文 409，未提交可重試。 |
 | 4 UC-06-A/C-E01 | node --test --test-name-pattern='before adopting' tests/modules/research/ux5-research-page.test.mjs 一敗，無對應問題 | ResearchPanels.tsx 的 IssueList 限已有報告，CaseChoices 未送 IssueFields.open。僅列分析師自己提出的未解題，以原 ID 退回。 |
 | 5 UC-06-C | run_research_tests tests/modules/research/test_ux5_review_subflow_behavior.py -k unrelated_supplement 一敗，仍 analyst | IssueFields、research/http.py 及 api/build_contracts.py 允許 research_ops。issues.raised 已記錄，fold 漏採 returned 的責任，須保留原回合與重播。 |
+
+### 第八輪修正與驗證
+
+沿用 966 行函式及 PYTHONPATH。下表命令從根目錄執行，通過項 exit 0，沒有略過。Python 測試有一則 Starlette TestClient 棄用警告。分組選例重疊，不累加。產品及測試最後版本為 2c2edd116f2e9a70b5a62ede8bebfb42300adafe，後續只補本表，候選完整 SHA 由 handoff 記錄。
+
+| 項 | 變更與結果 | 可重跑命令 |
+|---|---|---|
+| 1、3 | 5ad0c35b 先驗 11 過，132 未選。_etag 累計 M05 Case.superseded_versions，避免把一般查詢或未完成的不採用當成換版。舊頁 412，重讀後可建新稿且須重審，舊稿核可 409，不能凍結。M07 提交或回讀遇 OSError、DependencyUnavailableError 留原指紋，503 後可取回 201 replay。 | `run_research_tests qa/test_ux_v5_research.py -k 'invalidates_old_actions or scope_committed or repair_scope_retry or adopted_decision_version'` |
+| 3 延伸 | e1a024d2 提交前斷線重試誤示 replay。另案初用過短鍵 422 不採計。94674649 用有效不同鍵提交相同內容後，原未提交鍵誤取 201，單跑 other_commit exit 1。2c2edd11 讓 M07 report_key 包含原鍵及內容指紋，沒有提交收據時首次成功為 false。異鍵已提交後舊鍵 412，異文 409，已提交原鍵 201 true，兩版一建議。12 過，137 未選。 | `run_research_tests qa/test_ux_v5_research.py -k 'scope_committed or repair_scope_retry or invalidates_old_actions'` |
+| 2 | 8a3d7d9f 主件及附屬件建單與送前暫缺四案 exit 1，建單無 retry、送前 cancelled。95b43d48 把 dispatch 旗標傳入 _scope 與 _decision_current，僅當已綁定來源查詢待定或簽章包原件、證據暫缺時拋依賴中斷。會員仍須可讀，舊事件或工作恢復後只送一次。7 過，140 未選，105 組鎖序零循環。 | `run_research_tests qa/test_ux_v5_research.py -k 'recorded_interruption or (dispatch_dependency_retry and asset)' -p tests.modules.research.lock_trace` |
+| 4、5 | c0fbde3d 原稿補件可在「要求補充」選原題，送出原 ID 與新責任，fold 依 returned 更新當前負責人。API 重讀、重播、未解阻擋與最終採用 2 過，29 未選。JSDOM 真正 ResearchWorkbench 配合模擬 HTTP 21 過。38b0a3d6 補可選欄位保護後再驗整組。 | `run_research_tests tests/modules/research/test_ux5_review_subflow_behavior.py -k 'unrelated_supplement or returns_an_unadopted'`、`node --test tests/modules/research/ux5-research-page.test.mjs` |
+| S06、S07 與共用回歸 | 95b43d48 啟動 Node 454 過，取消、TODO 各 0。38b0a3d6 TypeScript 過，後續前端未變。 | `node --test --test-concurrency=2 tests/modules/{research,report_signature,decision,publication,legendflow_delivery}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs`、`(cd apps/admin && ./node_modules/.bin/tsc -b --noEmit)` |
+| 契約、資料與文件 | 2c2edd11 文件 14 模組 263 案，372 操作、723 schemas、82 事件，正例 676 反例 681，SQL 14 檔 2819 敘述。相對 3202377a 未改 wire 契約、事件、資料庫提案或正式 migration。 | `python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py`、`git diff --check origin/dev HEAD` |
