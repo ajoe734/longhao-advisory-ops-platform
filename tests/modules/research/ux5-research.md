@@ -1457,3 +1457,43 @@ git diff --check origin/dev...HEAD
 | operational_acceptance_sha | 待同候選獨審、完整 CI、合併及營運驗收。依協作指南 §0.7，PG／RLS 與正式 runtime 留 hosted 驗。尚無真實供應商證據，簽署方式與覆核政策待核定。 |
 | ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 及完整流程驗收。本機未啟動開發、預覽、瀏覽器測試伺服器或 Compose。 |
 | 跨模組與上輪回歸 | fd83b85f 啟動含 lock_trace 的選測，54 過、216 未選，exit 0，104 組鎖序無環。這組載入的是補錯誤回應標頭前的程式。9f348b56 重跑受影響的逾時、待查、批次及前輪案例，16 過、211 未選，exit 0。上輪 385 案全集的 136 組鎖序中 9 組成環，含 recovery/sources.py 與 M07，本次未重跑全集，不能排除風險。 |
+
+### PR #681｜Codex 獨審 f2f0e3ba 退修，原表續記
+
+共同基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a`，退修 `f2f0e3ba06e10a66000db7e766b2945e27d2a5f0`，generation `8f7fb368a3314277a9f0d8cc410c3884`。以下為原 owner 的修復檢查點。五項是本輪新觸發，上輪本人衝突與跨報告搶鍵另跑回歸。依 UC-07-B/C/D、S07.1、S07.2、docs/09-api-events.md §5.2。未改畫面、公開 API、事件或正式 migration。
+
+在退修碼上先加 `ae5244b604b60f917ececbddfd955db700f858f8` 的 qa/test_ux_v5_research.py 跑 A，exit 1，12 敗、3 過、198 未選。重現用獨立副本保留舊產品碼，僅換入該版測試。下表簡稱檔案相對 apps/api/src/modules/report_signature/。正式 HTTP、M07、M08 與 recovery，合成身分、簽署供應商與指定依賴故障。reload_signatures 重載記憶體快照，未操作真實客戶或外部服務。計數依序為請求、簽章、發布。
+
+| 觸發與原入口 | 退修版實測 | 修正位置、重載與證據 |
+|---|---|---|
+| 1 建立途中成功回呼，含建立回覆遺失 | A early 4 敗 2 過。錯摘要後可 accepted 或查得 established，早到成功後負查得 failed | service.py receive_analyst_signature、_run_command、finalize 和 signing.py _facts 保存原事件、交易參照、文件與整包摘要。未綁定回 503 供原鍵重送，僅建立結果或原筆查詢可綁定。矛盾時單筆及批次阻擋 1/0/0，相符後 1/1/1。B 初版 202 後核對舊 PG 測試，C 恢復原 503 並保留觀察。 |
+| 2 簽章檔暫不可讀 | A evidence 2 敗，sha256_of 故障回 503 未保留成功 | service.py hold_success 涵蓋 exists 與 sha256_of 暫時故障。保留待驗事實，負查不可重簽，相符後同事件重送兩次只得 1/1/1。 |
+| 3 恢復工作台與 S07.2 交錯 | A recovery 2 敗 1 過。成功後查失敗得 failed，先失敗後成功回呼被 accepted | **未解**。../recovery/sources.py RecoverySources.lookup 443–467 直接呼叫 adapter.lookup，../recovery/service.py _handle_command 僅存 investigation。已用 progress 申請 Supervisor 協調 sources.py。應在原授權及版本核對後以原本人、目的、鍵與關聯識別走 SigningDesk.query_original，保留查後人員／會員授權複核，不從 M07 反讀 recovery。須重跑兩方向、相符成功、轉職、撤權及鎖序。 |
+| 4 首筆 create_session 拋 TimeoutError | A transport 2 敗，單筆及批次首次 500 | service.py request_analyst_signature 在保存未知收據後把 TimeoutError 轉為相同 503。signing.py request_batch 續送第二筆，重播維持 unknown、waiting 且不再建立。 |
+| 5 批次在回呼後重播或新簽資格服務中斷 | A batch 2 敗，重播變 verified 或 503 | signing.py request_batch 先核對身分、鍵及摘要，再驗新簽資格。按本人與租戶另存預約和首次 202，postgres_repository.py _COMMANDS 讀回兩者。相同 POST 原收據，異文 409，GET 才更新。既有舊清單缺原回應或預約尚未完成時只可查原批次，POST 409。見 database/proposals/ux-v5/research/report-signature-persistence-contract.md。 |
+
+下列命令沿用本文 run_research_tests。各組有重疊。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+q=qa/test_ux_v5_research.py
+# A
+run_research_tests "$q" -k 'test_review_early or test_review_evidence or test_review_recovery or test_review_transport or test_review_batch'
+# B
+run_research_tests "$q" -k 'test_review_early or test_review_evidence'
+run_research_tests "$q" -k 'test_review_transport'
+run_research_tests "$q" -k 'test_review_batch or uc07_d_'
+# C
+run_research_tests -p tests.modules.research.lock_trace "$q" -k 'test_review_early or test_review_evidence or test_review_transport or test_review_batch or signature_key_reservation or query_during_creation or late_signer_conflict or uc07_b_e01'
+run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+run_research_tests --collect-only tests/modules/report_signature/test_ux5_postgres_recovery.py
+# D
+run_research_tests "$q" -k 'test_review_early or test_review_batch or uc07_d_ or test_review_recovery'
+python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py
+git diff --check origin/dev...HEAD
+```
+
+| 版本／驗收項 | 結果 |
+|---|---|
+| B | ae5244b6 早到和證據 8 過，82551823 逾時 2 過，9d333295 批次 8 過，各 exit 0。 |
+| C 持久化 | cd0d95a7f08d4370606783508cd980773844a548 M07 選測 73 過，PG 只收集 69 案，各 exit 0。補 test_pending_success_survives_restart、既有程序中斷及批次跨重啟測試。PG/RLS 與跨程序執行待 hosted。Python 有 Starlette TestClient 棄用警告。 |

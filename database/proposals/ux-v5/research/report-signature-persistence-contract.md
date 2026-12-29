@@ -17,10 +17,10 @@ PostgresReportSignatureRepository(dsn, tenant_id, receipt_retention=timedelta(..
 
 `query_original_signature` 與 `request_signing_batch` 沿用既有的 `core.idempotency_record` 加 `report.command_response`，沒有新增資料表或欄位。
 
-- 批次的固定清單就是該命令的原回應，`aggregate_id` 為批次編號。各項另有自己的 `report.signature_request`。
+- 批次先以內部 `reserve_signing_batch` 保存確認清單，逐項處理後再新增 `request_signing_batch` 保存首次 HTTP 202 的完整結果。兩者的 `aggregate_id` 都是批次編號。相同本人、租戶、鍵及摘要重播原結果，最新狀態由 GET 讀取。僅有預約或舊版清單而無原結果時回 409，須查原批次，不再次派送。各項另有自己的 `report.signature_request`。
 - 批次第 n 項的 `report.signature_request.id` 由批次編號與項次以 UUIDv5 決定，在呼叫供應商前的 `reserve` 交易寫入。讀取批次時只查這個編號，不以簽署人、內容摘要或時間推測。因此供應商逾時、沒有冪等收據時仍屬本批（結果未知）；同一人另行送出或由另一批送出的簽署不屬本批，該項顯示 `not_sent`。
 - 每次查詢原筆的結果各留一筆原回應，`aggregate_id` 為原簽署請求編號，重啟後仍可列出查詢歷程。
-- 查詢輸入必填 `signature_request_id`，與版本共同計算冪等摘要。到期對帳 worker 轉人工及隔離回呼的供應商事實以內部 `signature_provider_observation` 回執按請求保存，包含來源、狀態、時間及回呼證據參照。重載後仍可辨識矛盾。保留期須涵蓋待查與簽署證據留存需求。
+- 查詢輸入必填 `signature_request_id`，與版本共同計算冪等摘要。到期對帳 worker 轉人工及隔離回呼的供應商事實以內部 `signature_provider_observation` 回執按請求保存，包含來源、狀態、時間及回呼證據參照。建立回覆之前的成功事件先留存參照與摘要，回 503 供原鍵重送，待建立結果或原筆查詢確認交易。證據讀取暫時失敗時保留待驗成功，原筆查明後可重驗。重載後仍可辨識矛盾。保留期須涵蓋待查與簽署證據留存需求。
 - 共同閱讀條件只存在 `bundle_manifest` 的 `common_reading`，隨簽署包一起簽署，不另存副本。
 
 重啟與跨程序的驗證見 `test_ux5_postgres_recovery.py` 的 `test_batch_and_original_query_survive_a_restart`、`test_batch_items_keep_their_own_request_after_a_restart` 與 `test_common_reading_terms_are_part_of_the_stored_package`。
