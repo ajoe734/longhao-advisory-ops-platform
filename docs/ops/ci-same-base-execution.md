@@ -1,6 +1,6 @@
 # CI 切換前後的同基底完整實跑對照
 
-**目前結論是 `INCOMPLETE`：切換後一側已逐案驗證，切換前一側還沒有完整檢查的執行原件，因此不能宣稱兩側實跑相同。** 兩側的程式樹與案例清單已證明只差原切換內容。
+**目前結論是 `INCOMPLETE`：切換後一側已逐案驗證，切換前一側的完整檢查已觸發，但還沒有收到結果與原件，因此不能宣稱兩側實跑相同。** 兩側的程式樹與案例清單已證明只差原切換內容。
 
 本頁由 `CI-FULL-CHECK-AFTER-REVIEW-20261227-DEV-4` 整理，接回母卡 `CI-FULL-CHECK-AFTER-REVIEW-20261227` 驗收第 6 項。本頁與驗證器都不登錄 `operational_acceptance_sha`。流程說明見 [ci-quick-full-split.md](ci-quick-full-split.md)。
 
@@ -51,23 +51,24 @@
 
 ## 還缺什麼
 
-缺的是 `ci.yml` 在 `2a3368bc` 上的一次 `workflow_dispatch` 完整執行，以及它的原件。這次執行包含 Windows 矩陣與代管 PG16，不能用本機結果代替。
+缺的是切換前那次完整執行的結果與原件。執行已觸發，**不要重新觸發，也不要用 re-run**：
 
-2026-12-29T16:16:58Z 以唯讀 `gh run list` 查詢，基底 SHA 沒有任何 `ci.yml` 執行，`claude2/ci-same-base-before-2a3368bc` 分支也沒有任何執行。同一種查詢能找到切換後的 run 52243763454，所以不是查詢失效。這個遠端分支正好指向基底，可以直接用來觸發，不必再推送；建立者未查明。
+|欄位|值|
+|---|---|
+|執行|[run 52565725682](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52565725682)|
+|事件與次數|`workflow_dispatch`，第 1 次執行|
+|完整 SHA|`2a3368bcf5ddd06321de397378f39c1f663351a5`|
+|分支|`claude2/ci-same-base-before-2a3368bc`|
+|建立時間|2026-12-29T16:38:10Z|
 
-觸發屬外部操作，前一輪 worker 的觸發指令遭拒，沒有執行，須由 Supervisor 觸發或明確授權。觸發前再查一次，仍沒有執行才觸發。切換後那次從建立到完成約 51 分鐘。
+觸發前在 2026-12-29T16:37:26Z 以 SHA 和分支各查一次，都沒有執行，之後只觸發這一次。觸發後讀回上表的值，當時六項工作都已建立並在排隊。完成狀態與結果尚未讀取。這次執行包含 Windows 矩陣與代管 PG16，不能用本機結果代替。切換後那次從建立到完成約 51 分鐘。
 
-```bash
-sha=2a3368bcf5ddd06321de397378f39c1f663351a5
-branch=claude2/ci-same-base-before-2a3368bc
-gh run list --commit "$sha" --workflow ci.yml --json databaseId,event,headSha,attempt,status,conclusion
-gh workflow run ci.yml --ref "$branch"
-```
+如果這次執行失敗，先保留原件並定位根因。確實需要新的執行時，對同一個 SHA 重新觸發並另存，不覆蓋這次的紀錄。
 
 完成後把原件存成下列名稱。切換後一側的原件已依相同格式存好。
 
 ```bash
-run=<執行編號>
+run=52565725682
 api=repos/ajoe734/longhao-advisory-ops-platform/actions
 side=.artifacts/ci-full-check-after-review-20261227-dev-4-evidence/before
 mkdir -p "$side/logs" "$side/artifacts"
