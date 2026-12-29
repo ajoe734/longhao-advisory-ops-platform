@@ -121,6 +121,37 @@ test("document reload keeps the original command locked even after another revie
   assert.ok(!ui.button("重新評估").disabled);
 });
 
+test("only the original actor and customer can open a missing-Profile receipt outside the latest 20 runs", async t => {
+  const old = { ...view, assessment_ref: null, profile_version: null };
+  const history = path(customer) + "?evaluation_version=2";
+  const open = "核對第 2 次評估的原命令";
+  let current = old;
+  const reload = tab(t, ({ url, method }) => {
+    if (method === "POST") return problem(503);
+    return Response.json(url === history ? { ...old, version: current.version } : current);
+  });
+  const original = await lose(reload, "請求釐清");
+  current = { ...view, version: 25, evaluation_version: 23,
+    history: Array.from({ length: 20 }, (_, i) => ({ evaluation_version: 23 - i,
+      evaluated_at: view.evaluated_at, state: view.state, rule_version: view.rule_version })) };
+  for (const [actor, id] of [["b", customer], ["a", customer.slice(0, -1) + "b"]]) {
+    const other = await reload(actor, "a");
+    other.lookup(id);
+    await until(() => other.button("請求釐清"));
+    assert.ok(!other.button(open) && !other.button("以原鍵重播"));
+    assert.ok(!other.text().includes(original.headers["idempotency-key"]));
+    assert.ok(!other.requests.some(r => r.url.includes("?evaluation_version=")));
+  }
+  const ui = await reload();
+  ui.lookup();
+  await until(() => ui.button(open));
+  ui.button(open).click();
+  await until(() => ui.button("以原鍵重播"));
+  assert.equal(ui.requests.at(-1).url, history);
+  assert.ok(ui.text().includes(original.headers["idempotency-key"]));
+  assert.deepEqual(ui.posts(), [original]);
+});
+
 test("same selector key with a different actor, another target and revoked reads cannot recover the command", async t => {
   let status = 200;
   const reload = tab(t, ({ method }) => method === "POST" ? problem(503)
