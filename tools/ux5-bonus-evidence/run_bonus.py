@@ -441,9 +441,28 @@ def postgres(work, variant, save):
                     run_sql, (tenant, run, policy, "simulation", str(run), actor, actor)
                 )
             writer.execute(membership, (tenant, first, rec))
+            evidence = {}
+            if variant == "patched":
+                writer.execute(
+                    """INSERT INTO commission.flow_evidence
+                    (tenant_id,id,kind,aggregate_id,aggregate_version,actor_id,payload)
+                    VALUES (%s,%s,'preview',%s,1,%s,'{}')""",
+                    (tenant, uuid4(), policy, actor),
+                )
+                evidence["immutable"] = sqlstate(
+                    db,
+                    "DELETE FROM commission.flow_evidence WHERE tenant_id=%s",
+                    (tenant,),
+                )
+                evidence["unbound_claim"] = sqlstate(
+                    writer,
+                    "INSERT INTO commission.recognition_claim(tenant_id,run_id,recognition_id) VALUES (%s,%s,%s)",
+                    (tenant, first, uuid4()),
+                )
             save(
                 "constraint",
                 {
+                    **evidence,
                     "live": sqlstate(
                         writer,
                         run_sql,
@@ -698,6 +717,7 @@ def indexed(out, ctx):
                         from PIL import Image
 
                         png = folder / (name + ".png")
+                        require(raw["png"] == sha(png), "screenshot mismatch")
                         with Image.open(png) as im:
                             require(
                                 im.size == (1440, 900) and im.format == "PNG",
@@ -856,6 +876,8 @@ def classify(folder, raw):
                 else "collector_error"
             ), raw["error"]
         require(raw["text"] and raw["requests"], "empty browser sample")
+        if raw["locale"] != ["zh-Hant", "zh-TW"]:
+            return "failed", "繁中語系缺失"
         missing = json.loads(
             subprocess.check_output(
                 ["node", HERE / "bonus.mjs", "verify", folder / (name + ".json")]
@@ -876,6 +898,8 @@ def classify(folder, raw):
         "constraint": {"live": "23514", "duplicate": "23505"},
         "authorization": {"read": 1, "insert": "42501"},
     }
+    if name == "constraint" and raw["applied"]:
+        target[name].update(immutable="23514", unbound_claim="23503")
     return ("passed" if actual == target[name] else "failed"), str(actual)
 
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createRequire } from "node:module";
@@ -7,7 +8,7 @@ import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const texts = {
-  preview: ["試算不可付款", "逐筆拆分", "品質", "規則軌跡"],
+  preview: ["逐筆拆分", "試算不可付款", "品質", "規則軌跡"],
   dispute: ["逐筆拆分", "attribution_disputed", "品質"],
   refund: ["原批次", "原分錄", "已追調", "政策"],
   unknown: ["發放尚有未知列，禁止重送", "查原發放", "reconciliation_required"],
@@ -83,6 +84,19 @@ export function check(row) {
         ) && result.live_payable === false,
         "認列與保留",
       );
+      if (s === "preview") {
+        need(
+          result.lines?.some(
+            (l) =>
+              l.policy_id === d.policy &&
+              l.contract_id &&
+              l.salesperson_id &&
+              text.includes(l.contract_id) &&
+              text.includes(l.salesperson_id),
+          ),
+          "實際促成者與原契約",
+        );
+      }
     }
   } else {
     need(first.method === "GET" && first.status === 200, "讀取原件");
@@ -246,11 +260,21 @@ async function capture(browser, meta, folder, python, script) {
         .fill(d.policy);
       await click("查詢政策");
     }
-    const target = page.getByText(texts[s][0], { exact: false }).first();
+    const region = isTrial(s)
+      ? "preview"
+      : s === "refund"
+        ? "adjustment"
+        : s === "unknown"
+          ? "payout"
+          : "policy";
+    const panel = page.locator(
+      'section[aria-labelledby="m12-' + region + '-title"]',
+    );
+    const target = panel.getByText(texts[s][0], { exact: false }).first();
     await target.waitFor();
     await target.evaluate((el) => el.scrollIntoView({ block: "center" }));
     await page.evaluate(() => document.fonts.ready);
-    row.text = await page.locator(".m12-stack").innerText();
+    row.text = await panel.innerText();
     await page.screenshot({ path: png });
     shot = true;
     if (s === "unknown") {
@@ -262,7 +286,7 @@ async function capture(browser, meta, folder, python, script) {
         .getByText(/· paid/)
         .first()
         .waitFor();
-      row.restored = await page.locator(".m12-stack").innerText();
+      row.restored = await panel.innerText();
     }
   } catch (err) {
     row.error = String(err);
@@ -272,6 +296,11 @@ async function capture(browser, meta, folder, python, script) {
       row.text = await page.locator("body").innerText();
       await page.screenshot({ path: png });
     }
+    row.png = createHash("sha256").update(readFileSync(png)).digest("hex");
+    row.locale = await page.evaluate(() => [
+      document.documentElement.lang,
+      navigator.language,
+    ]);
     await page.close();
     child.stdin.end();
     const [code] = await exit;

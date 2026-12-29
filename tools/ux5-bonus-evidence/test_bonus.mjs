@@ -112,3 +112,24 @@ test("unknown requires visible reference and a single successful original lookup
     assert.ok(check(copy).length);
   }
 });
+
+test("preview needs recipient and contract in the rendered result", () => {
+  const row = example();
+  row.case = "preview";
+  row.text = "逐筆拆分 試算不可付款 品質 規則軌跡 recognition";
+  row.requests[0].result = JSON.stringify({
+    live_payable: false,
+    lines: [
+      {
+        policy_id: row.seed.policy,
+        recognition_id: "recognition",
+        hold_reasons: [],
+        contract_id: "contract",
+        salesperson_id: "seller",
+      },
+    ],
+  });
+  assert.ok(check(row).includes("實際促成者與原契約"));
+  row.text += " contract seller";
+  assert.deepEqual(check(row), []);
+});
