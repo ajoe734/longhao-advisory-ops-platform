@@ -408,6 +408,12 @@ export function faults(r, phase) {
 }
 const none = found => assert.ok(!found.length, found.join("\n"));
 
+/** Of which round, browser, record and phase a picture is. Written with its digest as it is taken. */
+const taken = (r, { file, phase, digest }) => ({ ...r.identity, version: r.version, name: r.name, id: r.id, file, phase, digest });
+const UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+/** All pictures of a round. The collector prints this when it ends, so browser.log bears witness to browser.json. */
+const album = record => sha(JSON.stringify(record.rows.flatMap(r => (r.shots ?? []).map(shot => shot.taken))));
+
 /**
  * The top of the page looks the same as long as only the detail below the fold changes, so one session
  * may take the same picture in two phases. It must say so, and it proves nothing that tells them apart.
@@ -462,6 +468,7 @@ function checkRow(r, record, dir, images) {
     const png = readFileSync(join(dir, shot.file));
     assert.equal(sha(png), shot.digest, shot.file);
     checkPng(png);
+    assert.deepEqual(shot.taken, taken(r, shot), shot.file + " was taken elsewhere");
     assert.ok(reached.includes(shot.phase) && typeof r.texts[shot.phase] === "string", "phase of " + shot.file);
     assert.ok(Object.values(shot.controls).every(on => typeof on === "boolean"), "controls of " + shot.file);
     assert.ok(n === 0 || order.indexOf(shot.phase) >= order.indexOf(r.shots[n - 1].phase), "order of the pictures");
@@ -475,6 +482,10 @@ function checkRow(r, record, dir, images) {
 
   assert.ok(r.errors.every(error => error && typeof error === "string"), "errors");
   assert.ok(Object.keys(r.texts).every(phase => reached.includes(phase)), "text of a phase that was not reached");
+  // Every record that a page names is one of this session.
+  const own = new Set(JSON.stringify([r.data, writes.map(x => x.key)]).match(UUID));
+  for (const [phase, text] of Object.entries(r.texts))
+    assert.deepEqual((text.match(UUID) ?? []).filter(id => !own.has(id)), [], `${phase}: text of another session`);
   for (const phase of reached) if (phase !== r.stopped) none(faults(r, phase));
   if (isRed(r)) {
     const isClaim = error => error.startsWith("AssertionError");
@@ -602,7 +613,8 @@ export async function capture(browser, name, identity, dist, dir) {
     }
     writeFileSync(join(dir, file), png);
     const digest = sha(png), same = r.shots.find(shot => shot.digest === digest)?.file;
-    r.shots.push({ file, phase: r.phase, visible, controls, sent, digest, ...same && { same } });
+    r.shots.push({ file, phase: r.phase, visible, controls, sent, digest, taken: taken(r, { file, phase: r.phase, digest }),
+      ...same && { same } });
   }
   const body = async () => (await page.locator("body").innerText()).replace(/\s+/g, " ");
   let expected = 2; // the identity and the readiness of the shell
@@ -719,7 +731,7 @@ async function collect(file, identity, dir) {
   } finally { await browser.close(); }
 }
 
-// 0 all rows passed, 1 with the list of red rows on stdout, 2 when the evidence cannot be
+// 0 all rows passed, 1 with the list of red rows on stdout beside the digest of all pictures, 2 when the evidence cannot be
 // trusted or the collector stopped, whatever it had already saved. The list is printed last,
 // so its absence tells that node itself did not finish.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -727,8 +739,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const identity = JSON.parse(raw), file = join(dir, "browser.json");
     if (mode === "collect") await collect(file, identity, dir);
-    const red = validate(JSON.parse(readFileSync(file)), identity, dir);
-    console.log(JSON.stringify({ red }));
+    const record = JSON.parse(readFileSync(file)), red = validate(record, identity, dir);
+    console.log(JSON.stringify({ red, pictures: album(record) }));
     process.exitCode = red.length ? 1 : 0;
   } catch (error) {
     console.error(error);

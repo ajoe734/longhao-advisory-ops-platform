@@ -68,6 +68,7 @@ jobs:
         run: |
           set -eo pipefail
           {
+            python tool/tools/ux5-delivery-windows/run_delivery.py bind linux-install
             if ! test -x /usr/lib/postgresql/16/bin/postgres; then
               sudo apt-get update
               sudo apt-get install -y postgresql-16
@@ -81,17 +82,20 @@ jobs:
             echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
             cp -r product/apps/api "$RUNNER_TEMP/api-pkg"
             python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/api-pkg"
+            echo "linux-install ended"
           } 2>&1 | tee evidence/linux-install.log
       - name: Build unmodified admin app
         if: steps.skip_check.outputs.skip != 'true'
         run: |
           set -eo pipefail
-          cd product/apps/admin
           {
+            python tool/tools/ux5-delivery-windows/run_delivery.py bind build
+            cd product/apps/admin
             npm install --no-package-lock --ignore-scripts --no-audit --no-fund
             npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund tsx@4.20.6
             npm run build
-          } 2>&1 | tee ../../../evidence/build.log
+            echo "build ended"
+          } 2>&1 | tee evidence/build.log
       - if: always() && steps.skip_check.outputs.skip != 'true'
         run: python tool/tools/ux5-delivery-windows/run_delivery.py collect
       - if: always() && steps.skip_check.outputs.skip != 'true'

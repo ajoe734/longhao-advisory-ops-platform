@@ -91,7 +91,8 @@ function png(index) {
 
 // test_receipt.py asks for one round of its own identity in its own directory.
 const given = JSON.parse(process.env.ROUND ?? "null");
-const identity = given?.identity ?? { lane: "chrome", run: "7", attempt: "1" }, version = "139.0.12.0";
+const OWN = { lane: "chrome", run: "7", attempt: "1" };
+const identity = given?.identity ?? OWN, version = "139.0.12.0";
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 
 /**
@@ -160,8 +161,11 @@ async function captured(name, dir, options) {
   } finally { specs[name].data = make; }
 }
 
+/** Of what a picture is: the round, the browser, the record and the phase, beside its own digest. */
+const takenOf = (r, { file, phase, digest }) => ({ ...r.identity, version: r.version, name: r.name, id: r.id, file, phase, digest });
+
 /** The record of a session in which every step went as specified. */
-function session(name, dir, next) {
+function session(name, dir, next, identity = given?.identity ?? OWN) {
   const spec = specs[name], data = fixture(name), answer = server(name, data), order = Object.keys(spec.phases);
   const r = { name, identity, version, id: (data.deliveries[0] ?? data.publications[0]).id, route: spec.route(data),
     roles: spec.roles, data, locale: "zh-TW", requests: [], errors: [], texts: {}, shots: [],
@@ -184,8 +188,8 @@ function session(name, dir, next) {
       const image = png(next()), n = r.shots.length;
       const file = name + (phase === "synthetic" ? "-合成" : "") + (n ? "-" + (n + 1) : "") + ".png";
       writeFileSync(join(dir, file), image);
-      r.shots.push({ file, phase, visible: part, controls, sent: r.requests.filter(x => x.method === "POST").length,
-        digest: digest(image) });
+      const shot = { file, phase, visible: part, controls, sent: r.requests.filter(x => x.method === "POST").length, digest: digest(image) };
+      r.shots.push({ ...shot, taken: takenOf(r, shot) });
     }
   }
   r.counts = { lookups: r.requests.filter(x => x.method === "POST").length, redrives: 0 };
@@ -283,6 +287,45 @@ test("every change of a recorded row is refused", t => {
   assert.throws(() => validate(record, identity, dir));
 });
 
+test("a picture is one of its own round, browser, record and phase", async t => {
+  const { dir, record } = round(t), { rows } = record;
+  await recapture(dir, record, [[0]]);
+  assert.deepEqual([rows[0].shots[1].visible, rows[0].shots[1].same], [[], rows[0].shots[0].file]);
+  assert.deepEqual(validate(record, identity, dir), missing);
+  const away = mkdtempSync(join(tmpdir(), "elsewhere-"));
+  t.after(() => rmSync(away, { recursive: true }));
+  const bytes = new Map(rows.flatMap(r => r.shots.map(s => [s.file, readFileSync(join(dir, s.file))])));
+  let index = 500;
+  // The fifth review: the first picture of 部分未知 shows one sentence that every round shows. Then one that shows none.
+  for (const [row, n] of [[unknown, 0], [0, 1], [0, 0]]) for (const [what, from] of [
+    ["another run", { ...identity, run: "6" }], ["another attempt", { ...identity, attempt: "2" }], ["another browser", { ...identity, lane: "msedge" }],
+    ["another session of this round", identity]]) {
+    const other = session(names[row], away, () => index++, from), mine = rows[row].shots[n];
+    const image = readFileSync(join(away, other.shots[0].file)), found = digest(image);
+    const { taken, ...plain } = { ...mine, digest: found };
+    delete plain.same;
+    for (const [how, shot] of [["whole", { ...plain, taken: { ...other.shots[0].taken, file: mine.file, phase: mine.phase } }],
+      ["with the origin of the one it replaces", { ...plain, taken }], ["without an origin", plain]]) {
+      const copy = structuredClone(record);
+      copy.rows[row].shots[n] = shot;
+      copy.rows[row].shots.slice(n + 1).forEach(later => { if (later.same === mine.file) delete later.same; });
+      writeFileSync(join(dir, mine.file), image);
+      assert.throws(() => validate(copy, identity, dir), /taken elsewhere/, `${names[row]} ${n}: ${what}, ${how}`);
+      writeFileSync(join(dir, mine.file), bytes.get(mine.file));
+    }
+  }
+  for (const [key, value] of Object.entries({ run: "6", lane: "msedge", version: "1.2.3.4", id: other, name: names[2], phase: "after", file: "x.png" })) {
+    const copy = structuredClone(record);
+    copy.rows[unknown].shots[0].taken[key] = value;
+    assert.throws(() => validate(copy, identity, dir), /taken elsewhere/, key);
+  }
+  // Nor is the text of a page that names other records one of this session.
+  const texts = structuredClone(record);
+  texts.rows[0].texts.list += " 交付 " + other;
+  assert.throws(() => validate(texts, identity, dir), /list: text of another session/);
+  assert.deepEqual(validate(record, identity, dir), missing);
+});
+
 /** Replace rows of a whole round by what the collector itself records. */
 async function recapture(dir, record, rows) {
   for (const [i, options] of rows) {
@@ -308,7 +351,7 @@ test("a view that returns in a later phase is recorded as the same picture", asy
   const bytes = new Map(rows.flatMap(r => r.shots.map(s => [s.file, readFileSync(join(dir, s.file))])));
   const put = (r, n, from) => {
     writeFileSync(join(dir, r.shots[n].file), bytes.get(from.file));
-    r.shots[n].digest = from.digest;
+    r.shots[n].digest = r.shots[n].taken.digest = from.digest;
     r.shots.forEach((shot, k) => {
       const same = r.shots.slice(0, k).find(s => s.digest === shot.digest)?.file;
       if (same) shot.same = same; else delete shot.same;
@@ -512,7 +555,16 @@ test("the reader ends with 1 only beside its list of red rows", t => {
   assert.equal(run().status, 2);
   writeFileSync(join(dir, "browser.json"), JSON.stringify(record));
   const good = run();
-  assert.deepEqual([good.status, JSON.parse(good.stdout)], [1, { red: missing }]);
+  // The digest over the origins of all pictures stands beside the list, so the log of the collector knows its own pictures.
+  const album = () => digest(JSON.stringify(record.rows.flatMap(r => r.shots.map(shot => shot.taken))));
+  assert.deepEqual([good.status, JSON.parse(good.stdout)], [1, { red: missing, pictures: album() }]);
+  const [shot] = record.rows[0].shots, image = png(700), first = readFileSync(join(dir, shot.file)), before = shot.digest;
+  writeFileSync(join(dir, shot.file), image);
+  shot.digest = shot.taken.digest = digest(image);
+  writeFileSync(join(dir, "browser.json"), JSON.stringify(record));
+  assert.notEqual(JSON.parse(run().stdout).pictures, JSON.parse(good.stdout).pictures);
+  writeFileSync(join(dir, shot.file), first);
+  shot.digest = shot.taken.digest = before;
   assert.deepEqual([run("{").status, run(JSON.stringify({ ...identity, run: "8" })).status], [2, 2]);
   record.rows[0].shots[0].digest = "0".repeat(64);
   Object.assign(record.rows[0], { status: "failed", errors: ["x"] });

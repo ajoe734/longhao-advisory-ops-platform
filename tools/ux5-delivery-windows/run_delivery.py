@@ -49,6 +49,59 @@ FIXED = {
     "delivery": (1, "7adeda54c17d33a3890228ba223233a18cbe7b72cb9d5f242127c2f6d6b9b2d9"),
     "layout": (3, "1f0d0dbcd02886b58fb0a36e364c6d5301cdc9ff52f877e9a21ecb6f0c170a10"),
 }
+# The names of the cases that the record lists only when they are red, eight digits of the SHA-256 of each as it stands
+# there, "pg:" included. FIXED cannot tell whether one name is among those it stands for.
+NAMES = {name: re.findall(".{8}", "".join(text.split())) for name, text in {
+    "M08": """
+        01785aeb0326e17a03bd9303048ce95d04a91be004d0867c050c1fdc0554dacd057e0ed5063e01f8084161af0a9b09b70b7bf2890c0059200c31025b0c753822
+        0d7f7f7f1000105b1029afc3116d5dc91248589f12b95eb212ca45a912fbcbd1131578bc13839e42141c66f314591b941947b4821affe76d1c0ac31b1d3d75d7
+        1eb578382026c9df2115c92221c9d933225522022262a76d2262da5a227526e5241e02c92667bedb2714f3aa28198ab92950f4b729cecba12a6435552ae608c3
+        2c07c7852e193a472fda79f7310fb6ea3865ac1238b60aa83b41462d3b87a9193bb7e28b3bd2f8f33c5365553d3d4fb43da6da853f355404424d983242617fa9
+        44c6625644dc087e46e2abc347465f7a494d0ca34b543b1c4b7ef6034f9908dc50f0d9cd516a3f4d545eecca562653fc5922a3525b1972e55d0d640d5d8de54e
+        5dd34d18607f90dd621c54cb62cfa87f640dcafa64528702645c847067c847bd682325ea686f367d6acd85496cf2f2296d5fa4b56dbc7fe56ff4b91a718084f5
+        73a1518373b0d2cc740d7c6b742d440d75ae57927706b4ef77728c6c77f3578f780d1af879166e0779bb4eb379ebc98f7bffdc9e7e1f721781c59b4a8207da96
+        8450d2d58664532a882ddb85898a682c8a1603048ba1a82c8c02cc468da038548e2d1e3f8e62029e8e630b6b8ec9660c8f8053ee90b2262b91bd6a6192dd78bf
+        939a5786948596df94e299b2950e623395b1f63c961afa9f9673b096979b03bc98118d599819d08f985b6bb398e668309942722c9b37fa029d9bfd2a9ef7e128
+        9f354dca9ff0113fa12e8ad9a2e953e7a3e93b9ba3f6a55ba77f85e7a79e86c2a863f56ba91ba29ea94b99dea99b45b6abb28758ac2517dcac8c4cdeaf3d3677
+        b01bedc3b0666a86b0ac6a1bb105f91eb17f5c4bb245349bb30a3097b3adae4cb49c9980b5789326b5aecccdb7ec5b94b7eea2d1b8d3e8d6b9aef6cab9dd41a3
+        ba03d8fcbd16c058bd20767bbed8e014bf3d467fbff163bfc02ea4a0c1416fa9c1c9c259c1d1729ac1eb7a96c4aad377c645ccc7c6d9472bc8a391f3c9f19efc
+        cce20325cd502482cdd66e8bcdeb3723cf6bfe70cf9f8317d0f9d7e6d15d64ddd195685ed2515d8ad25da70dd263c4c9d449e8edd51611b2d6978bbad73de24e
+        da17f5e4dc8dc498dd39e143ddd254cbde89a20ddfb13f55e048e6f4e24f1b5de26c2b10e2825b6ce3ac0bfee3b97775e3e32c81e4593168e654a6eee674fa93
+        e787fc0be882990debbc5062ec4a5d5eee446b06ef0bd088f277846cf4b60fb4f621c9dcf7409d0af7c4925ef818a40cf9b9890cfd8625e0fe156f2efeb9660f""",
+    "M09": """
+        006a67a601a70f050209857b02390af20293486a02d5195503e4d58505f945f306a28b85070d01d20711d8fa075fa316087d5a3a0898534c08abc90e0a5fe8f9
+        0a9552d00b96abfe0b9d596c0c63ea080c7cb6cc0cb33a400d0556600d1a23ef0d305ae10eb1d1a810134a8310302acd1051f70d10c2028611ef309c12302017
+        1255b9341322b78c133164261396f0331451a1ea16aa423616e83d4d17479e3b17abe86a17c7738717ec50a1180f71bc18593c5418f2385019d499791ab84365
+        1ca1f33d1d64032d1da58bd41dda926c1e31c4a01e6a557b1edf800e1fe646cf1ff766972055fdd52132bb1921ced6a6225bddb8229a43f8231b56bf2334e9a7
+        244a94a6270767dc27824f9b2821f0662935b49a2ab1e0602adc70462b05cf722bd6e1372bf8cd2e2c1ec27d2cc965922ce882752d30cfbe2d995bf72db52d19
+        2e58637d2ef65b202fbc68b6301ae92530550750307bf59530c14afe30e200a7322deab432718b3832918683329a171032bee02f32bf6f5b34e8f40a37465e60
+        375e6fff38f2a8fe39ed97bc3a5080973a51a79b3a7ffed33bc1f0303c0069563c320eb83c99a8173d6b6c513d6bb9be3dc280d73ed6db293fa168d03faa1e90
+        3fbd505e42081d3b425f5b7c42ced0ac4405593144eae93f4528370f45a49b1445ce29fd469684ff47a8ad4048167385485eac3e48e3fdf948e8a3ae48fa0b9e
+        4970c30d4aaf82234bd055d04c9567874ce33f584cf0bbba4d5d9c684ee3943c4ef9b8144f0186174f2a338f4f9bddd35003bbd051034fb15206d0ac5277cbf2
+        52d3e2f95324603b5635c322566c885656a6ff83577380d65791a714583e7b505957c7ca5a3714d05b1a23355cfe28885dae88ac5f0cc4465f67f32761181ee7
+        61a2be2b61bf3e99624de5756294e8f162e83c9c631a73a36324ae9265d9e6d965f37832662497f36714c9436733ab45674cbab868364f1d684def556926df5d
+        69a212bb69f0bcc869fd08806c4a0fca6c4ed3436c8633aa6c9675ca6e8794d36ecf0ff26f3cb2ee6f999ea56fdf3b0870a3314872ded64c73f04e977485575c
+        74b050b874c343ae7511b70a752b9d6f752be2c275c293b07647b73c76885b9c76f9c51077be9c4d77f0559178c6fc6d7948e9f17ae91a737b57c4b07bcacc24
+        7bec40457bf063807cc4f2917cd650557e8a875c7eb2a8ce7ee1fea97f6ebc437fd85e1c802f762a8308c7a08473b08b84bee788867adbb986cfffd486e16105
+        86f376ae8717fabd87cd432488f9f260899326d689cf4aa58a2151018a8062248aadf43c8b19eddd8b5ecb4c8b6c29ba8bbf8a698c44ac128d57fb378d7e12af
+        8d8b12d58e5e3cf48f0fac548f345c698fa039a2907cd14390a9915c90c1417c921e22f992cb31e593bb243394918bb99798a40297d775c19821db36993db171
+        9a41feb99a4f9a609c18777e9c20096b9cbeaa9f9cc6d3da9d74fc1c9dd5012ca2c3d47ea346ce6aa38c5434a4c5f0bca5049306a594718fa5fc8338a69ebcc3
+        a80073d8a806cf84a93ac7f4aa58d92eaae1e07eab2e4d2bab5e0235acafd706ad2b2419aefabd35afd64a12b1399ce9b1eca5fab2305f6fb25b9c89b280da91
+        b3e3f799b3fa1beeb41b44b2b492b51bb4b3fcc1b597f8e0b5d2ba6fb748049ab8bac6f1b93e9591b95d655fba7c7344bae922d5baf141b1bb37f161bb3adc99
+        bb9a592bbba4b6f3bba66310bc4c6734bc82a8d0bcb07e07bd8e17febdacdc74bdf7d225be456615be69472bbeed1dfdbf789aeabfadeb74bfde7023c03c3467
+        c07f57dfc0c44f3bc1b40a72c1e9dba3c44b6d29c598330fc5dce0bec5f0f4adc605d83dc64f90b9c6830ecac73285aec7803916c7b20c1bc80dbb05c827d36c
+        c8826db6c8a815c8c9434b33c9b6ee3eca903677cab26845cb434b3bcb71b011cbb3afa4cbbae352cbdc33cacd3c9990ce4b31b2cf752a03d01e5101d0d8c696
+        d13be0c2d18e5a49d2a1612fd31ec67fd3b045e7d3b92eecd3c6dcebd631621dd720d9d0d730d305d7459419d86c1b30d90fb712d92de663d9948db6dad11eaf
+        dad739bfdae687e1dbc0d9acdc962d01dd4b4561ddd26a85ddecb0a4ddf298cddf4c53dfdf7cf6e7e21bc660e2e0e133e3cace7fe424d30ee4a1222ce55c82ba
+        e5911bd8e5c77baee63e6314e648ad81e76b60bde7732d3fe8ea8982e953ca3be97a7527e99a06d7eb8399f0eb844c73ec7db51eed461f8cf05760adf063728a
+        f07b6467f0aef57ef2cc6336f368b10cf3aa6632f4660570f4dcadfcf4fb9277f60a5581f6a13569f6b8ca32f75033eef75cc31af7e674cdfac52d6bfcafa6ff
+        fd81956ffe64faafff02451b""",
+    "dom": """
+        05c8217a084e5a841116ed5b134a10b415540a1f17d76ac517f9b8481cea86fd1f67fee8229dfdd72b13c7ed2c22a9272f1758403318b80a40823c744c33e630
+        4f33f26656e44c7f5c1aa34d5c35005d5dd9a49a602f936e6369b38c6e159e9b730e4b8e7a9f95997b6b9d2d7e0260217eac8cad82e11e2a8a01a6018ba0dcf7
+        94b49df299455b579962370e9a83b5439ab6e4e2a09fe130a395855aad401811adec9bf5b42a3bb6b55fc924b6b43eb4b9d485ceba847ff0d145e8ded209df02
+        d28ea242d2ef7d5bd3945ca0dd9ebf54df6066bee27c7f6de4904b2fee279c7ef043a54af2dd7673fa1e678c""",
+}.items()}
 GAPS = ["g1", "g2", "g3", "g4a", "g4b", "g4c", "g5", "g6", "g7", "g8", "g9"]
 CASES = [f"{flow}-{case}" for flow in "ABCD" for case in
          (["N01", "E01", "E02", "E03"] if flow == "C" else ["N01", "E01", "E02"])]
@@ -170,8 +223,19 @@ ASSERTED = {"accepted_at", "delivered_at", "read_at", "published_at", "last_erro
 INNER = {"audience": ("kind", "snapshot_sha256"), "receipts": ("state",)}
 # A signed address is never kept, so an assertion on it stays with pytest.
 DROPPED = {"download_url"}
-# What no answer shows: G4B asks the service itself.
-LOCALS = {"actions"}
+# What no answer shows, by the name that the test gives it: the actions for which G4B asks the service itself, the signed
+# versions, and what was published. With these the answers are compared.
+SIGNED = {"version", "common_version", "private_version", "orig_version", "repl_version", "v1_ver", "v2_ver"}
+PUBLISHED = {"research", "recalled", "orig", "repl", "reissued", "v1", "v2", "pub_info"}
+LOCALS = {"actions"} | SIGNED | PUBLISHED
+
+
+def held(name, value):
+    if name in SIGNED:
+        return dict(id=str(value.id), report_content_sha256=value.report_content_sha256, signed_at=value.signed_at.isoformat())
+    if name in PUBLISHED:
+        return {k: str(value[k]) for k in ("stage", "publication_id", "report_version_id")}
+    return list(map(str, value))
 
 
 def pytest_collection_finish(session):
@@ -244,7 +308,7 @@ def observe(row, code, port, personas):
         if found:
             row["facts"] = found
         if LOCALS & names.keys():
-            row["locals"] = {name: list(map(str, names[name])) for name in LOCALS & names.keys()}
+            row["locals"] = {name: held(name, names[name]) for name in sorted(LOCALS & names.keys())}
 
     def on_start(called, _):
         frame = sys._getframe(1)
@@ -781,7 +845,7 @@ JUDGED = {"g1": [42], "g2": [50], "g3": [61], "g4a": [76], "g8": [190, 195, 201]
 # What the product asks outside in M08, M09, G18 and the probes, as this observer recorded it of the pinned product. A
 # test that is not listed asks nothing. One line for each original: who, the key as in STEPS, then the line of the test
 # (or of the function in its file) with the question and its answer. "-" is an answer that never came, "~" another
-# thread, "#1" a spawned process. A name has "pg" for a PostgreSQL case and "+" when it spawns processes. Names in a
+# thread, "#1" a spawned process. A name has "pg" for a PostgreSQL case and "+2" when it spawns two processes. Names in a
 # row share the lines below them. "or" begins what else can come about, where workers race or a random ID decides.
 TRAFFIC = """
 tests/modules/publication/test_contract_worker_http.py
@@ -891,11 +955,11 @@ tests/modules/publication/test_ux5_outbox_recovery.py
     M08 :1 915 publish=accepted
   test_outbox_journal_outage_does_not_veto_withdrawal_or_allow_untracked_send
     M08 :1 959 publish=accepted
-  test_cross_process_physical_journal_race_publishes_once +
+  test_cross_process_physical_journal_race_publishes_once +2
     M08 :1 _spawn_race_worker:165 publish#1=accepted, _spawn_race_worker:165 lookup#2=accepted
     or
     M08 :1 _spawn_race_worker:165 publish#1=accepted, _spawn_race_worker:165 lookup#2=not_found, _spawn_race_worker:170 lookup#2=accepted
-  test_cross_process_locked_journal_stops_send_with_inspectable_error +
+  test_cross_process_locked_journal_stops_send_with_inspectable_error +1
     nothing
   test_lookup_generic_exception_converges_to_dead_letter[urlerror]
   test_lookup_generic_exception_converges_to_dead_letter[gaierror]
@@ -916,7 +980,7 @@ tests/modules/publication/test_ux5_outbox_recovery.py
     M08 :1 1127 publish=-, 1127 lookup=not_found, 1150 lookup=confirmed_not_sent, lookup_a:1145 lookup=confirmed_not_sent, lookup_a:1145 republish=accepted, 1160 lookup=accepted
   test_stale_confirmed_not_sent_same_db_same_worker_id_resends_once
     M08 :1 1171 publish=-, 1171 lookup=not_found, run_a:1188 lookup~=confirmed_not_sent, 1205 lookup=confirmed_not_sent, 1205 republish=accepted
-  test_cross_process_stale_confirmed_not_sent_resends_once +
+  test_cross_process_stale_confirmed_not_sent_resends_once +2
     M08 :1 1241 publish=-, 1241 lookup=not_found, _spawn_stale_confirmed_worker:221 lookup#1=confirmed_not_sent, _spawn_stale_confirmed_worker:221 republish#1=accepted, _spawn_stale_confirmed_worker:221 lookup#2=confirmed_not_sent, _spawn_stale_confirmed_worker:228 lookup#2=accepted
   test_deleted_started_claim_while_db_attempted_halts_as_contradiction
     M08 :1 1273 publish=-, 1273 lookup=not_found
@@ -989,22 +1053,22 @@ tests/modules/publication/test_ux5_outbox_recovery.py
   test_lookup_without_any_receipt_cannot_confirm[reply1]
     M08 :1 1710 publish=-, 1710 lookup=accepted
 tests/modules/publication/test_ux5_postgres_composition.py
-  test_rebuilt_runtime_reads_back_the_published_and_withdrawn_state pg +
+  test_rebuilt_runtime_reads_back_the_published_and_withdrawn_state pg +3
     nothing
   test_lost_outbox_lease_does_not_stop_or_repeat_the_other_events pg
     M08 :1 403 publish=accepted
     M08 :2 403 publish=accepted, 424 lookup=accepted
     M08 :3 424 lookup=confirmed_not_sent, 424 republish=accepted
 tests/modules/publication/test_ux5_postgres_recovery.py
-  test_restart_reads_back_the_same_version_publication_audience_and_recipients pg +
+  test_restart_reads_back_the_same_version_publication_audience_and_recipients pg +3
     nothing
   test_outbox_lease_retry_and_publish_state_survive_restart pg
     M08 :1 532 publish=-, 542 lookup=accepted
-  test_resent_signature_event_publishes_once_across_processes pg +
+  test_resent_signature_event_publishes_once_across_processes pg +3
     nothing
-  test_correction_and_withdrawal_keep_the_original_publication_and_recipients pg +
+  test_correction_and_withdrawal_keep_the_original_publication_and_recipients pg +5
     nothing
-  test_job_retry_and_event_projections_survive_restart pg +
+  test_job_retry_and_event_projections_survive_restart pg +2
     nothing
   test_pg16_outbox_takeover_and_timeout_lookup_first_and_confirmed_resend pg
     M08 :1 1040 publish=accepted, delayed_publish:1036 lookup=not_found, 1043 lookup=accepted
@@ -1014,7 +1078,7 @@ tests/modules/publication/test_ux5_postgres_recovery.py
     M08 :1 1093 publish=accepted, 1100 lookup=accepted
   test_pg16_outbox_missing_corrupt_or_unconfigured_journal_stops_sending_without_blocking_withdrawal pg
     M08 :1 1123 publish=accepted
-  test_pg16_cross_process_concurrent_outbox_workers_publish_once pg +
+  test_pg16_cross_process_concurrent_outbox_workers_publish_once pg +2
     M08 :1 _pg_concurrent_outbox_worker:1013 publish#1=accepted
   test_pg16_f1_lookup_generic_exception_converges_without_blocking_withdrawal pg
     M08 :1 1210 publish=-, 1210 lookup=- *5
@@ -1030,15 +1094,15 @@ tests/modules/publication/test_ux5_postgres_recovery.py
   test_pg16_preclaim_takeover_then_lock pg
     M08 :1 1360 lookup=confirmed_not_sent, 1360 republish=accepted
 tests/modules/publication/test_ux5_publication_host.py
-  test_every_step_survives_a_restart_and_resending_all_of_them_adds_nothing pg +
+  test_every_step_survives_a_restart_and_resending_all_of_them_adds_nothing pg +10
     nothing
   test_background_publishing_uses_the_service_behind_the_routes pg
     M08 :1 275 publish=accepted
     M08 :2 275 publish=accepted
 tests/modules/publication/test_ux5_publication_postgres_store.py
-  test_signature_event_commit_failure_leaves_nothing_and_a_resend_publishes_once pg +
+  test_signature_event_commit_failure_leaves_nothing_and_a_resend_publishes_once pg +3
     nothing
-  test_revocation_event_commit_failure_leaves_nothing_and_a_resend_blocks_publication pg +
+  test_revocation_event_commit_failure_leaves_nothing_and_a_resend_blocks_publication pg +3
     nothing
 tests/modules/legendflow_delivery/test_contract_worker_http.py
   test_reconcile_delivery_idempotent_replay_succeeds_without_stale_version_error
@@ -1304,15 +1368,15 @@ tests/modules/legendflow_delivery/test_ux5_persistent_composition.py
   test_platform_discovery[production-no-resolver] pg
     M09 :1::2:legendflow _seed_unknown_delivery:1389 send=timeout, _seed_unknown_delivery:1389 lookup=unknown
 tests/modules/legendflow_delivery/test_ux5_postgres_recovery.py
-  test_inbox_ordering_after_restart_distinguishes_contract_from_entitlement pg +
+  test_inbox_ordering_after_restart_distinguishes_contract_from_entitlement pg +1
     nothing
-  test_two_process_recovery_reads_back_full_delivery_attempt_receipt_and_job_state pg +
-  test_redispatch_after_restart_skips_the_already_created_delivery pg +
+  test_two_process_recovery_reads_back_full_delivery_attempt_receipt_and_job_state pg +4
+  test_redispatch_after_restart_skips_the_already_created_delivery pg +3
     M09 :1::2:legendflow _dispatch_and_deliver:76 send#1=accepted
-  test_unknown_outcome_after_restart_looks_up_the_original_record_before_resending pg +
+  test_unknown_outcome_after_restart_looks_up_the_original_record_before_resending pg +3
     M09 :1::2:legendflow _dispatch_with_provider_timeout:182 send#1=timeout, _dispatch_with_provider_timeout:182 lookup#1=unknown, _reconcile_unknown_after_restart:221 lookup#2=accepted
 tests/modules/legendflow_delivery/test_ux5_postgres_repository.py
-  test_rebuilt_repository_reads_back_every_stored_record pg +
+  test_rebuilt_repository_reads_back_every_stored_record pg +1
     M09 :1::2:legendflow 177 send=accepted
     M09 :1::2:line 177 send=accepted
     M09 :1::3:legendflow 177 send=timeout, 177 lookup=unknown, 186 lookup=accepted
@@ -1616,8 +1680,8 @@ def trail(row):
 
     def entry(i):
         return f"{short(i.get('id', '-'))}={i.get('state', '-')}@{i.get('version', '-')}{owner(i)}"
-    for role in FACTS.get(case_of(row["node"]).partition("[")[0], []):
-        lines.append(" ".join([role, *map(short, row["facts"][role])]))
+    for role, found in row.get("facts", {}).items():
+        lines.append(" ".join([role, *map(short, found)]))
     for e in sorted(row["requests"] + row["effects"], key=lambda e: e["seq"]):
         if "op" in e:
             if any(at != e["line"] for at, _ in effects):
@@ -1643,9 +1707,20 @@ def trail(row):
     return lines
 
 
+def without_answer(step):
+    """Who asked what, with its key and version, but not what came back."""
+    return re.sub(r" \d{3}( .*)?$", "", step)
+
+
 def steps_of(case):
     text = STEPS.get(case) or STEPS[case.partition("[")[0]]
     return [line.strip() for line in re.sub(r"\n +(?=[:\]])", " ", text.strip()).splitlines()]
+
+
+def check_facts(row, roles):
+    facts = row.get("facts", {})
+    require(list(facts) == roles and all(len(found) == 2 - (role == "job") and UUID.fullmatch(found[-1]) and all(map(UUID.search, found))
+                                         for role, found in facts.items()), "originals of the test")
 
 
 def check_steps(row):
@@ -1657,9 +1732,7 @@ def check_steps(row):
     order = [[e["seq"] for e in part] for part in (requests, effects)]
     require(all(part == sorted(part) for part in order) and sorted(sum(order, [])) == list(range(len(requests + effects))),
             "order of the record")
-    facts = row.get("facts", {})
-    require(list(facts) == FACTS.get(case.partition("[")[0], []) and all(
-        UUID.fullmatch(found[-1]) and all(map(UUID.search, found)) for found in facts.values()), "originals of the test")
+    check_facts(row, FACTS.get(case.partition("[")[0], []))
     commands = {}
     for r in requests:
         if r["method"] == "GET":
@@ -1673,7 +1746,7 @@ def check_steps(row):
     judged = JUDGED.get(case, ()) if outcome(row) == "passed" else ()
 
     def asked(step):
-        return re.sub(r" \d{3}( .*)?$", "", step) if step and int(step.split()[0]) in judged else step
+        return without_answer(step) if step and int(step.split()[0]) in judged else step
     for a, e in itertools.zip_longest(trail(row), steps_of(case)):
         require((asked(a) == asked(e)) if judged else a == e, f"step {e}, recorded {a}")
 
@@ -1699,7 +1772,7 @@ def pinned_test(source, name):
 
 
 class Stopped(Exception):
-    """The statement in which a test stopped, with its first and last line."""
+    """The statement in which a test stopped, with its first and last line and the loop around it."""
 
 
 # How often a loop runs whose source does not say so itself: B-N01 has three members.
@@ -1745,7 +1818,7 @@ def walk(row, source):
         seen = set(lines[start:at])
         require(seen, f"missing steps: {row['node']} line {first}, recorded {lines[at:at + 1]}")
         if stopped and (stop is None or stop in seen) and heads.issuperset(lines[at:]):
-            raise Stopped(node, first, last)
+            raise Stopped(node, first, last, None)
         missing = needed.intersection(range(first, last + 1)) - seen if whole else ()
         require(not missing, f"missing steps: {row['node']} line {min(missing, default=0)}")
         require(lines[start:at] == plain.get((first, last), lines[start:at]), f"{row['node']}: order of the lines {lines[start:at]}")
@@ -1769,9 +1842,12 @@ def walk(row, source):
                 take(node, *head, heads, whole=False)
                 continue
             count = len(done)
-            for _ in range(turns(node)):
-                run(node.body, heads)
-                take(node, *head, heads, whole=False)
+            try:
+                for _ in range(turns(node)):
+                    run(node.body, heads)
+                    take(node, *head, heads, whole=False)
+            except Stopped as exc:
+                raise Stopped(*exc.args[:3], node) from None
             # What a loop sets is not followed any further, see replay.
             done[count:] = [node]
     try:
@@ -1870,43 +1946,138 @@ def replay(row, done, stop):
                     known.update((name, scope[name]) for name in names)
             except Unkept as exc:
                 require(exc.args[0] in DROPPED, f"{where}: its answer lacks {exc}")
-            except (LookupError, TypeError, ValueError) as exc:
+            except (LookupError, TypeError, ValueError, AttributeError) as exc:
                 raise ValueError(f"{where}: {type(exc).__name__}: {exc}") from exc
             require(holds != last, f"{where}: the recorded answer {'bears' if last else 'contradicts'} the assertion")
         for name in names & LOCALS:
             require(name in row.get("locals", {}), f"{where}: {name} not observed")
-            known[name] = row["locals"][name]
+            value = row["locals"][name]
+            known[name] = SimpleNamespace(**value) if name in SIGNED else kept(value)
 
 
 # The names of a test that give its originals, in the order of FACTS.
 NAMED = {"key_c": ["delivered", "unknown", "failed"], "failed_job": ["job"], "ref": ["original"]}
 
 
-def exchange(step):
-    """Of a step in the form of STEPS its line, who and what, without the answer. None for a send, a lookup or an original."""
-    found = re.match(r"(\d+) (\S+ (?:GET|POST|PATCH) \S+)", step)
-    return found and (int(found[1]), re.sub(r":\d+", ":", found[2]))
+# Through these names a test sends, looks up, or counts what was sent and looked up.
+CHANNEL = {"port", "channel", "send", "worker", "worker_result", "summary"}
+
+
+def loaded(node):
+    """The names that this statement reads. Of a with or a loop only its first line."""
+    parts = node.items if isinstance(node, ast.With) else [node.iter] if isinstance(node, ast.For) else [node]
+    return {n.id for part in parts for n in ast.walk(part) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+
+
+def judged_by(done, stop):
+    """What the statement at which a test stopped rests on: the lines whose answers it reads, and whether it reads the channel.
+
+    These answers can be the reason for the stop. Everything else before it is what the pinned product does."""
+    wanted, lines = loaded(stop), set()
+    for node in reversed(done):
+        names = {node.name} if isinstance(node, ast.FunctionDef) else stored(node)
+        if names & wanted:
+            wanted |= loaded(node)
+            lines |= set(range(node.lineno, node.end_lineno + 1))
+    return lines, bool(wanted & CHANNEL)
 
 
 def check_stop(row, done, stop):
-    """A red test has made the requests and sends of every statement that it finished. What came after its stop is not asked."""
-    case, first = case_of(row["node"]), stop[1]
-    expected, recorded = [], []
-    for step in filter(None, map(exchange, steps_of(case))):
-        if step[0] < first:
-            expected.append(step)
-    for r in filter(is_step, row["requests"]):
-        query = "&".join(f"{k}={v}" for k, v in sorted(r["query"].items()))
-        path = r["path"].removeprefix("/api/v1") + ("?" + query if query else "")
-        if r["line"] < first:
-            recorded.append((r["line"], f"{r['actor'] or '-'} {r['method']} {UUID.sub(':', path)}"))
-    require(recorded == expected, f"{row['node']}: requests before line {first}: {recorded}, expected {expected}")
-    sent = {int(step.split()[0]) for step in steps_of(case) if re.match(r"\d+ (send|lookup)", step)}
-    silent = {n for n in sent if n < first} - {e["line"] for e in row["effects"]}
-    require(not silent, f"{row['node']}: nothing sent or looked up at the lines {sorted(silent)}")
+    """Before its stop a red test has done what every other run does: who asked what with which key and version, what was
+    refused or replayed, and what was sent and looked up for each original, how often and in which order.
+
+    What came after its stop is not asked. Nor do the answers count that the stop itself judges."""
+    node, first, _, loop = stop
+    first, case = loop.lineno if loop else first, case_of(row["node"])
+    judged, channel = judged_by(done, node)
     assigned = set().union(*map(stored, done)) if done else set()
-    roles = [role for name, found in NAMED.items() if name in assigned for role in found]
-    require(case.partition("[")[0] not in FACTS or list(row.get("facts", {})) == roles, f"{row['node']}: originals of the test")
+    roles = [role for name, found in NAMED.items() if name in assigned for role in found] if case.partition("[")[0] in FACTS else []
+    check_facts(row, roles)
+
+    def before(steps):
+        for step in steps:
+            at, what, *_ = step.split()
+            if not at.isdigit():
+                yield step
+            elif int(at) < first and not (channel and re.match("send|lookup", what)):
+                yield without_answer(step) if int(at) in judged else step
+    expected = [step for step in steps_of(case) if step.split()[0].isdigit() or step.split()[0] in roles]
+    for a, e in itertools.zip_longest(before(trail(row)), before(expected)):
+        require(a == e, f"{row['node']}: before line {first}: step {e}, recorded {a}")
+    sends = [re.match(r"(\d+) ((?:send|lookup)\S*) (\S+)", step) for step in expected]
+    silent = {int(f[1]) for f in filter(None, sends) if int(f[1]) < first} - {e["line"] for e in row["effects"]}
+    require(not silent, f"{row['node']}: nothing sent or looked up at the lines {sorted(silent)}")
+    if loop and not channel:
+        # Every turn of the loop asks once for each original that is still open.
+        for at in {int(f[1]) for f in filter(None, sends) if loop.lineno <= int(f[1]) <= loop.end_lineno}:
+            turn = row["lines"].count(at)
+            whole = turn - (node.lineno <= at <= node.end_lineno)
+            wanted = sorted(tuple(min(whole, k) for k in asked_times(f[2])) for f in filter(None, sends) if int(f[1]) == at)
+            most = sorted(tuple(min(turn, k) for k in asked_times(f[2])) for f in filter(None, sends) if int(f[1]) == at)
+            by_key = [Counter(e["op"] for e in row["effects"] if e["line"] == at and e["key"] == key)
+                      for key in {e["key"] for e in row["effects"] if e["line"] == at}]
+            found = sorted((c["send"], c["lookup"]) for c in by_key)
+            found = [(0, 0)] * (len(wanted) - len(found)) + found
+            require(len(found) == len(wanted) and all(low <= n <= high for w, f, m in zip(wanted, found, most) for low, n, high in zip(w, f, m)),
+                    f"{row['node']}: line {at} sent and looked up {found} after {whole} turns, expected {wanted}")
+
+
+def asked_times(ops):
+    """How many sends and lookups "send,lookup~*5" stands for."""
+    found = Counter()
+    for op, times in re.findall(r"(send|lookup)~?(?:\*(\d+))?", ops):
+        found[op] += int(times or 1)
+    return found["send"], found["lookup"]
+
+
+ACCESS = re.compile(r"/api/v1/member/reports/([^/]+)/access")
+SHA256 = re.compile("[0-9a-f]{64}")
+
+
+def check_answers(row, judged=()):
+    """Which version an answer is about. Raises when a report came back for another version than was asked for, one version
+    has two contents or one publication two versions, or when a refusal tells more than its code.
+
+    The lines in judged are left out: there the answer can be what stopped the test."""
+    contents, versions, audits = {}, {}, set()
+
+    def same(known, key, value, where):
+        require(known.setdefault(key, value) == value, f"{where}: {key} is {value}, elsewhere {known[key]}")
+    for name, value in row.get("locals", {}).items():
+        if name in SIGNED:
+            require(UUID.fullmatch(value["id"]) and SHA256.fullmatch(value["report_content_sha256"]), f"{row['node']}: {name}")
+            same(contents, value["id"], value["report_content_sha256"], f"{row['node']} {name}")
+        elif name in PUBLISHED:
+            require(all(UUID.fullmatch(value[k]) for k in ("publication_id", "report_version_id")), f"{row['node']}: {name}")
+            same(versions, value["publication_id"], value["report_version_id"], f"{row['node']} {name}")
+    for r in row["requests"]:
+        if r["line"] in judged:
+            continue
+        where, body, path = f"{row['node']} line {r['line']}", r["response"], r["path"]
+        if r["status"] >= 400:
+            require(set(body) <= {"code", "status", "digest"}, f"{where}: refused, but with {sorted(set(body) - {'code', 'status', 'digest'})}")
+            continue
+        asked = ACCESS.fullmatch(path)
+        if asked:
+            require(body.get("report_version_id") == asked[1], f"{where}: asked for {asked[1]}, got {body.get('report_version_id')}")
+            require(SHA256.fullmatch(str(body.get("content_sha256"))) and UUID.fullmatch(str(body.get("audit_access_id"))), f"{where}: access without content or audit")
+            require(body["audit_access_id"] not in audits, f"{where}: audited as another access")
+            audits.add(body["audit_access_id"])
+            same(contents, asked[1], body["content_sha256"], where)
+        rows = body.get("items", [body])
+        if path == "/api/v1/member/feed":
+            for item in rows:
+                found = item.get("report_version_ids")
+                require(isinstance(found, list) and len(found) == 1 and UUID.fullmatch(str(found[0])), f"{where}: feed without its version")
+                same(versions, item.get("publication_id"), found[0], where)
+        elif path.startswith("/api/v1/publications"):
+            for item in rows:
+                require(UUID.fullmatch(str(item.get("report_version_id"))), f"{where}: publication without its version")
+                same(versions, item.get("id"), item["report_version_id"], where)
+        elif path == "/api/v1/deliveries":
+            for item in rows:
+                if "report_version_id" in item:
+                    same(versions, item.get("publication_id"), item["report_version_id"], where)
 
 
 def known_stop(row):
@@ -1929,8 +2100,15 @@ def check_run(row, source):
     for event in sorted(row["requests"] + row["effects"], key=lambda e: e["seq"]):
         require(event["line"] in row["lines"][at:], f"{row['node']}: line {event['line']} of an exchange is not in its place")
         at = row["lines"].index(event["line"], at)
+    judged = ()
     if stop:
         check_stop(row, done, stop)
+        judged = judged_by(done, stop[0])[0] | set(range(stop[1], stop[2] + 1))
+    elif red:
+        # Its teardown broke, but the test itself had come to its end.
+        problem = step_problem(row)
+        require(not problem, f"{row['node']}: finished, but {problem}")
+    check_answers(row, judged)
     replay(row, done, stop)
     if stop:
         require(not known_stop(row) or not step_problem(row), f"{row['node']}: the known stop, but {step_problem(row)}")
@@ -1947,20 +2125,68 @@ def check_phases(row, ended):
             f"{node}: duration")
 
 
+# The loops of the tests in which something is asked, by test. After a stop within one its turns are not known.
+TURNS = {"test_outbox_rebuilt_for_same_recommendation_cannot_republish_or_adopt_old_receipt": (366, 375),
+         "test_ambiguous_attempts_only_lookup_until_dead_letter": (542, 544), "test_explicit_rejection_preserves_publisher_not_accepted": (558, 562),
+         "test_outbox_two_restored_repositories_share_one_claim": (856, 859), "test_lookup_generic_exception_converges_to_dead_letter": (1043, 1045),
+         "test_poison_lookup_exception_does_not_block_later_withdrawal": (1068, 1070), "test_outbox_lease_retry_and_publish_state_survive_restart": (541, 542),
+         "test_pg16_f1_lookup_generic_exception_converges_without_blocking_withdrawal": (1209, 1211),
+         "test_uc08_b_n01_partial_success_unknown_failed_reconcile_and_redrive_on_host": (540, 542),
+         "test_uc08_b_e01_expired_failed_delivery_blocks_redrive_and_preserves_miss": (678, 680),
+         "test_g4b_expired_dead_letter_omits_redrive_action": (94, 96), "test_g4c_redrive_blocks_unreadable_report_at_command_time": (120, 122),
+         "test_uat_m09_009_expired_dead_letter_cannot_be_redriven": (247, 252), "test_unresolved_lookup_never_resends": (623, 626),
+         "test_rejected_retry_preserves_original_delivery_key": (680, 683), "test_missing_history_does_not_authorize_a_retry": (57, 59),
+         "test_recovery_hold_survives_removing_setting": (159, 161), "test_outbox_does_not_collide_when_two_actors_reuse_a_command_key": (490, 511),
+         "test_rebuilt_http_redrive_rechecks_deadline_and_records_latest_send_decision": (999, 1001),
+         "test_only_failed_notice_redriven_for_former_recipient": (216, 218), "test_lookup_error_cannot_fabricate_original_send_timeout": (85, 90),
+         "test_dead_letter_redrive_cannot_reuse_rejection_after_restore": (200, 202),
+         "test_second_confirmation_matches_bound_reference_without_key_echo": (283, 286)}
+STEP = re.compile(r"((?:setup |teardown )?)(\S+) (\w+~?(?:#\d+)?)=([^,*]*)(?:\*(\d+))?")
+
+
+def asked_until(line, stop):
+    """Of one line of TRAFFIC what was asked for sure before the test stopped there, one entry for each question."""
+    steps = [found.groups() for found in STEP.finditer(line.split(" ", 2)[2])]
+    done = max((n for n, (phase, place, *_) in enumerate(steps, 1) if phase == "setup " or not phase and place.isdigit() and int(place) < stop), default=0)
+    return [(phase + place, op) for phase, place, op, _, times in steps[:done] for _ in range(int(times or 1))]
+
+
+def borne(needed, found, names=()):
+    """Whether each original in needed has one of its own in found that was asked as often and in that order."""
+    if not needed:
+        return True
+    (port, key, steps), *rest = needed
+    for n, (other, asked, got) in enumerate(found):
+        got = iter(got)
+        pairs = dict(names) if port == other and UUID.sub(":", asked) == re.sub(r":\d+", ":", key) else None
+        if pairs is None or not all(step in got for step in steps):
+            continue
+        for number, one in zip(re.findall(r":(\d+)", key), UUID.findall(asked)):
+            if pairs.setdefault(number, one) != one or list(pairs.values()).count(one) > 1:
+                break
+        else:
+            if borne(rest, found[:n] + found[n + 1:], pairs):
+                return True
+    return False
+
+
 def check_asked_before(row):
-    """A red test has asked outside what it asks before its stop, in whichever of the possible ways."""
+    """A red test has asked outside what it asks before its stop, for each original as often and in that order, in whichever
+    of the possible ways. It may have asked more, which can be why it is red."""
     require(row["traffic"] is not None and row["children"] is not None, f"{row['node']}: traffic not observed")
+    known, children = expected_traffic().get(row["node"], SimpleNamespace(children=0, either=[[]])), row["children"]
+    require(0 <= children["watched"] <= children["spawned"] <= known.children, f"{row['node']}: processes {children}")
     if "call" not in row["phases"]:
         return
     test = row["node"].partition("::")[2].partition("[")[0]
     stop = next((e["stop"] for e in row["errors"] if e["phase"] == "call"), None) or (float("inf") if row["phases"]["call"] == "passed" else 0)
-    seen = {(c["port"], c["phase"], str(c["at"]).removeprefix(test + ":"), c["op"]) for c in row["traffic"]}
-    ways = []
-    for lines in expected_traffic().get(row["node"], SimpleNamespace(either=[[]])).either:
-        steps = [(line.split()[0], *found) for line in lines for found in re.findall(r"(setup |teardown )?(\S+) (\w+)~?(?:#\d+)?=", line)]
-        ways.append({(port, phase.strip() or "call", place, op) for port, phase, place, op in steps
-                     if phase == "setup " or not phase and place.isdigit() and int(place) < stop})
-    require(any(way <= seen for way in ways), f"{row['node']}: nothing asked before line {stop}, expected {' or '.join(map(str, map(sorted, ways)))}")
+    first, last = TURNS.get(test, (0, -1))
+    if first <= stop <= last:
+        stop = first
+    found = [(port, key, [tuple(step.partition("=")[0].rsplit(" ", 1)) for step in steps]) for port, key, steps in asked_by_key(row)]
+    ways = [[(*line.split(" ", 2)[:2], steps) for line in lines for steps in [asked_until(line, stop)] if steps] for lines in known.either]
+    require(any(borne(way, found) for way in ways),
+            f"{row['node']}: before line {stop} something was not asked, recorded {found}, expected {' or '.join(map(str, ways))}")
     if case_of(row["node"]):
         require([(c["op"], c["key"], c["thread"]) for c in row["traffic"] if c["port"] == "M09" and c["phase"] == "call"]
                 == [(e["op"], e["key"], e["thread"]) for e in row["effects"] or []], f"{row['node']}: traffic differs from the effects")
@@ -1970,11 +2196,9 @@ def module_of(row):
     return next((name for name, path in MODULES.items() if row["node"].startswith(path + "/")), None)
 
 
-def stages(row):
-    """What the product asked in one test about each original: one line for each, with its questions in their order.
-
-    The lines are sorted by their questions, because the order of several members is left to random IDs."""
-    names, asked = {}, {}
+def asked_by_key(row):
+    """What the product asked in one test about each original: port, key, and its questions with their answers in their order."""
+    asked = {}
     test = row["node"].partition("::")[2].partition("[")[0]
     calls = row["traffic"]
     if test in RACES:
@@ -1986,9 +2210,16 @@ def stages(row):
         place = ("" if c["phase"] == "call" else c["phase"] + " ") + str(c["at"]).removeprefix(test + ":")
         asked.setdefault((c["port"], str(c["key"])), []).append(
             f"{place} {c['op']}{'~' * (c['thread'] != 'test')}{'#%d' % c['process'] if c['process'] else ''}={c['answer'] or '-'}")
+    return [(port, key, steps) for (port, key), steps in asked.items()]
+
+
+def stages(row):
+    """The same as one line for each original. They are sorted by their questions, because the order of several members is left
+    to random IDs."""
+    names = {}
     lines = [(port, ", ".join(step + (f" *{n}" if n > 1 else "") for step, n in
                               ((step, len(list(run))) for step, run in itertools.groupby(steps))), UUID.sub(":", key), key)
-             for (port, key), steps in asked.items()]
+             for port, key, steps in asked_by_key(row)]
     return [f"{port} {UUID.sub(lambda m: ':' + str(names.setdefault(m[0], len(names) + 1)), key)} {steps}"
             for port, steps, _, key in sorted(lines)]
 
@@ -2018,8 +2249,8 @@ def check_traffic(row):
         # The same calls as they reached the fake channel.
         seen = [(c["op"], c["key"], c["thread"]) for c in calls if c["port"] == "M09" and c["phase"] == "call"]
         require(seen == [(e["op"], e["key"], e["thread"]) for e in row["effects"]], "traffic differs from the effects")
-    expected = expected_traffic().get(row["node"], SimpleNamespace(pg=row["pg"], spawns=False, either=[[]]))
-    require((row["pg"], children["watched"] > 0) == (expected.pg, expected.spawns), "traffic of another test")
+    expected = expected_traffic().get(row["node"], SimpleNamespace(pg=row["pg"], children=0, either=[[]]))
+    require((row["pg"], children["watched"]) == (expected.pg, expected.children), "traffic of another test")
     require(stages(row) in expected.either, f"traffic {stages(row)}, expected {' or '.join(map(str, expected.either))}")
 
 
@@ -2032,9 +2263,9 @@ def expected_traffic():
         if depth == 0:
             file = text.removeprefix("test_gaps.py")
         elif depth == 2:
-            name, pg, spawns = re.fullmatch(r"(.*?)( pg)?( \+)?", text).groups()
+            name, pg, children = re.fullmatch(r"(.*?)( pg)?(?: \+(\d+))?", text).groups()
             require(f"{file}::{name}" not in found, "TRAFFIC names a test twice: " + name)
-            names = ([] if done else names) + [SimpleNamespace(pg=bool(pg), spawns=bool(spawns), either=[[]])]
+            names = ([] if done else names) + [SimpleNamespace(pg=bool(pg), children=int(children or 0), either=[[]])]
             found[f"{file}::{name}"] = names[-1]
         for one in names if depth == 4 and text != "nothing" else []:
             one.either.append([]) if text == "or" else one.either[-1].append(text)
@@ -2043,11 +2274,11 @@ def expected_traffic():
 
 
 def expected_sums(name, red=()):
-    """The least and the most that one group of green tests shows in the record: tests that ask, each question, processes.
+    """The least and the most that one group shows in the record: tests that ask, each question, processes.
 
-    Without the red ones, which may have asked less or more."""
+    A red test may have asked less than it does when it is green, and then nothing of it is in the least."""
     group, _, pg = name.partition(":")
-    tests = [t for node, t in expected_traffic().items() if node.startswith(MODULES[group] + "/") and (t.pg or not pg) and node not in red]
+    tests = {node: t for node, t in expected_traffic().items() if node.startswith(MODULES[group] + "/") and (t.pg or not pg)}
 
     def asked(lines):
         found = Counter()
@@ -2055,10 +2286,9 @@ def expected_sums(name, red=()):
             for op, times in re.findall(r" (\w+)~?(?:#\d+)?=[^,*]*(?:\*(\d+))?", " " + steps):
                 found[f"{port} {op}"] += int(times or 1)
         return found
-    counts = [list(map(asked, t.either)) for t in tests]
-    return [(sum(t.either != [[]] for t in tests),) * 2,
-            *[tuple(sum(pick(c[op] for c in either) for either in counts) for pick in (min, max)) for op in OPS],
-            (sum(t.spawns for t in tests), float("inf"))]
+    counts = {node: [Counter(asking=lines != [], children=t.children) + asked(lines) for lines in t.either] for node, t in tests.items()}
+    return [(sum(min(c[what] for c in either) for node, either in counts.items() if node not in red),
+             sum(max(c[what] for c in either) for either in counts.values())) for what in ("asking", *OPS, "children")]
 
 
 def step_problem(row):
@@ -2108,7 +2338,9 @@ def item(name, result, category=None, owner="", reason="", at="", message="", re
 
 def probe_item(row, batch):
     """One matrix row. Attribute it only when it stopped exactly where the rule says."""
-    red = next((s for s in batch if s["node"] in row["nodes"] and outcome(s) != "passed"), None)
+    # Of several runs one that gave the row its result, so that the place where it stopped is one of that result.
+    red = next((s for s in batch if s["node"] in row["nodes"] and outcome(s) != "passed" and outcome(s) == row["status"]), None)
+    red = red or next((s for s in batch if s["node"] in row["nodes"] and outcome(s) != "passed"), None)
     if red is None:
         return item(row["id"], row["status"], reason="步驟紀錄不符" if row.get("problem") else "缺列或重複列",
                     message=row.get("problem") or "")
@@ -2172,14 +2404,15 @@ def digest_of(names):
     return hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()
 
 
-# How run_groups ends the log of a command that did not start or took too long.
-UNENDED = r"(\[(?:Errno|WinError) \d+\] .*|timed out after [\d.]+ seconds)\s*\Z"
+# How run_groups ends the log of a command that did not start or took too long, and that of pg16 beside another server.
+ANOTHER_SERVER = "PostgreSQL 16 is not the only server here"
+UNENDED = rf"(\[(?:Errno|WinError) \d+\] .*|timed out after [\d.]+ seconds|{ANOTHER_SERVER})\s*\Z"
 
 
 def check_tap(group, text, code):
-    """Raise unless the log is one whole, flat TAP stream of exactly the pinned tests. A stopped group has its beginning."""
+    """Raise unless the log is one whole, flat TAP stream of exactly the pinned tests. Of a stopped group it is the beginning."""
     rows = tap_rows(text)
-    if code is None and not re.search(r"^1\.\.\d", text, re.M):
+    if code not in (0, 1) and not re.search(r"^1\.\.\d", text, re.M):
         require([r["number"] for r in rows] == list(range(1, len(rows) + 1)) and len({r["name"] for r in rows}) == len(rows) <= FIXED[group][0]
                 and not re.search(r"^# (tests|pass|fail) \d", text, re.M), group + ": TAP rows of a stopped group")
         return
@@ -2195,7 +2428,7 @@ def check_tap(group, text, code):
     red = sum(r["red"] and not r["aside"] for r in rows)
     require((counts["tests"], counts["skipped"] + counts["todo"], counts["fail"] + counts["cancelled"], counts["pass"])
             == (len(rows), aside, red, len(rows) - aside - red), group + ": TAP counts")
-    require(code is None or (code == 0) == (red == 0), group + ": exit code disagrees with TAP")
+    require(code == int(red > 0), group + ": exit code disagrees with TAP")
 
 
 def cause(name, at, facts):
@@ -2335,8 +2568,13 @@ def traffic_report(rows):
     return found
 
 
-def check_log(name, text, rows, ended):
-    """The printed result of every case must be the recorded one."""
+# How pytest says that it did not come to its end: interrupted, broken, called wrongly. 5 is a round without a test.
+BROKEN_OFF = {2: r"^!+ .+ !+\s*$", 3: r"^INTERNALERROR> ", 4: r"^ERROR: ", 5: r"^=+ (?:no tests ran|\d+ deselected) "}
+SUMS = re.compile(r"^=+ ((?:\d+|no tests ran) .*?) ?in [\d.]+s(?: \(.*\))? =+\s*$", re.M)
+
+
+def check_log(name, text, rows, code, collection=()):
+    """The printed result of every case must be the recorded one, and the end of the log that of a run which ended with this code."""
     words = Counter()
     for node, word in re.findall(r"^(\S*::.*?) (PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)(?: \(.*\))? +\[ *\d+%\]\s*$", text, re.M):
         words[node, "SKIPPED" if word[0] == "X" else word] += 1
@@ -2348,15 +2586,20 @@ def check_log(name, text, rows, ended):
             elif result == "skipped" or phase == "call":
                 expected[r["node"], "SKIPPED" if result == "skipped" else "PASSED"] += 1
     require(words == expected, name + ": log disagrees with the rows")
-    if not ended:
+    require(code in (0, 1) or code in BROKEN_OFF and re.search(BROKEN_OFF[code], text, re.M) and (code != 5 or not rows),
+            f"{name}: ended with {code}, but its log does not say so")
+    # What pytest itself says at its end, unless it broke: the sums, one line for each red phase with its message, and where that was.
+    sums = SUMS.findall(text)
+    require(len(sums) == 1 or code == 3 and not sums, name + ": log has no end, or several")
+    if not sums:
         return
-    # What pytest itself says at its end: the sums, one line for each red phase with its message, and where that was.
-    sums = re.findall(r"^=+ (\d+ .*) in [\d.]+s(?: \(.*\))? =+\s*$", text, re.M)
-    require(len(sums) == 1, name + ": log has no end, or several")
     said = Counter()
     for count, word in re.findall(r"(\d+) (failed|passed|skipped|xfailed|xpassed|errors?)\b", sums[0]):
         said[{"xfailed": "SKIPPED", "xpassed": "SKIPPED"}.get(word, word.upper().removesuffix("S"))] += int(count)
-    require(+said == Counter(word for (_, word), n in expected.items() for _ in range(n)), f"{name}: log ends with {sums[0]}")
+    counted = Counter(word for (_, word), n in expected.items() for _ in range(n)) + Counter(ERROR=len(collection))
+    require(+said == counted, f"{name}: log ends with {sums[0]}")
+    if code not in (0, 1):
+        return
     for title, word in [("FAILURES", "FAILED"), ("ERRORS", "ERROR")]:
         require(bool(re.search(rf"^=+ {title} =+\s*$", text, re.M)) == bool(said[word]), f"{name}: log and its {title}")
     _, found, summary = text.rpartition(" short test summary info ")
@@ -2377,13 +2620,17 @@ def validate_linux(directory, meta, report, jobs):
     require(sys.version_info[:2] == (3, 12), "the lines of the pinned tests are those of Python 3.12")
     sources = {name: (directory / name).read_bytes() for name in SOURCES}
     require({k: hashlib.sha256(v).hexdigest() for k, v in sources.items()} == SOURCES, "probe changed")
-    require(jobs["pg16"]["exit"] != 0 or log_body(directory, "pg16").startswith("postgres (PostgreSQL) 16."), "pg16: another version")
+    # postgres --version ends with 0 once it has named its version.
+    version = log_body(directory, "pg16")
+    require(jobs["pg16"]["exit"] != 0 or re.fullmatch(r"postgres \(PostgreSQL\) 16\.\S.*\n", version), "pg16: another version")
+    require(jobs["pg16"]["exit"] in (0, None) or not version.startswith("postgres (PostgreSQL)"), "pg16: exit code disagrees with its log")
     for name, group in report["groups"].items():
         path = directory / (name + ".json")
-        # pytest writes its rows, with the code it ends with, just before it ends with 0 or 1. Without a file the group was
-        # stopped. A file is read in full, whatever the exit codes say.
+        # pytest writes its rows, with the code it ends with, just before it prints its sums and ends. Without a file the group
+        # was stopped, so its log has no such end. A file is read in full, whatever the exit codes say.
         if not path.exists():
-            require(jobs.get(name, {}).get("exit") not in (0, 1), name + ": results missing")
+            require(jobs.get(name, {}).get("exit") not in (0, 1) and (
+                jobs[name]["exit"] == 3 or not SUMS.search(log_body(directory, name))), name + ": results missing")
             continue
         require(type(group["exit"]) is int, name + ": results without an exit code")
         rows = read(path)["samples"]
@@ -2394,11 +2641,12 @@ def validate_linux(directory, meta, report, jobs):
         ended = group["exit"] in (0, 1)
         for r in rows:
             check_phases(r, ended)
-        check_log(name, (directory / (name + ".log")).read_text(encoding="utf8", errors="replace"), rows, ended)
+        check_log(name, log_body(directory, name), rows, group["exit"], group["collection"])
         # Without a collection error every pinned case has its row, whatever became of it.
         if not group["collection"]:
             for key, nodes in [(name, [r["node"] for r in rows]), (name + ":pg", [r["node"] for r in rows if r["pg"]])]:
                 require(key not in FIXED or (len(nodes), digest_of(nodes)) == FIXED[key], key + ": other cases")
+            require(name not in NAMES or sorted(short_digest("pg:" * r["pg"] + r["node"]) for r in rows) == sorted(NAMES[name]), name + ": other names")
         source = {"M09": "test_uc08.py", "gaps": "test_gaps.py", "restore": "test_g18.py"}.get(name)
         for r in rows:
             if source and case_of(r["node"]):
@@ -2416,16 +2664,16 @@ def build_report(directory, meta, jobs):
     return (linux_report if meta["lane"] == "linux" else windows_report)(directory, meta, jobs)
 
 
-def browser_red(text, code):
-    """The red rows with which delivery.mjs ended. Any other end, or anything beside that list, is a stop."""
+def browser_end(text, code):
+    """The red rows and the digest of all pictures with which delivery.mjs ended. Any other end, or anything beside them, is a stop."""
     try:
         result = json.loads(text)
     except ValueError:
         result = None
-    require(isinstance(result, dict) and list(result) == ["red"] and isinstance(result["red"], list)
-            and type(code) is int and code == int(bool(result["red"])),
+    require(isinstance(result, dict) and list(result) == ["red", "pictures"] and isinstance(result["red"], list)
+            and SHA256.fullmatch(str(result["pictures"])) and type(code) is int and code == int(bool(result["red"])),
             f"browser evidence: stopped with exit {code}: {text[:1000]}")
-    return result["red"]
+    return result
 
 
 def check_groups(directory, lane, jobs):
@@ -2434,6 +2682,30 @@ def check_groups(directory, lane, jobs):
     require(set(jobs) == set(expected), f"groups: {sorted(jobs)}")
     for group in set(GROUPS[lane]) - set(jobs):
         require(not any((directory / (group + end)).exists() for end in (".log", ".json")), group + ": results without a job")
+
+
+# What the workflow prints of its own steps before the collector starts, by lane. bind writes the first line of each.
+STEPS_BEFORE = {"linux": ["linux-install", "build"], "chrome": ["build"], "msedge": ["build"]}
+
+
+def check_files(directory, lane, jobs):
+    """Each file is one that this round leaves, and a round that came to its end has them all."""
+    found = {p.name for p in directory.iterdir()}
+    logs = {step + ".log" for step in STEPS_BEFORE[lane]}
+    known = {"preflight.json", "receipt.json"} | logs | {group + ".log" for group in jobs}
+    known |= set(SOURCES) | {group + ".json" for group in COUNTED if group in jobs} if lane == "linux" else {"browser.json"}
+    extra = sorted(name for name in found - known if lane == "linux" or not name.endswith(".png"))
+    require(not extra, f"files of no job: {extra}")
+    # Without the first step no test finds its packages, and without the second no browser and no DOM test starts.
+    ended = {group for group, job in jobs.items() if job["exit"] in (0, 1)}
+    needed = {"linux-install.log"} & logs if any((directory / (g + ".json")).exists() for g in COUNTED) else set()
+    needed |= {"build.log"} if ended & {"dom", "browser"} else set()
+    for name in sorted(logs & (found | needed)):
+        require(name in found, name + ": missing")
+        header, _, body = (directory / name).read_text(encoding="utf8", errors="replace").partition("\n")
+        step = name.removesuffix(".log")
+        require(header.strip() == json.dumps(dict(identity=read(directory / "preflight.json"), step=step)), name + ": log of another round")
+        require(name not in needed or body.rstrip().endswith("\n" + step + " ended"), name + ": this step did not end")
 
 
 def verify(directory, meta):
@@ -2452,12 +2724,13 @@ def verify(directory, meta):
     lane = meta["lane"]
     jobs = receipt["jobs"]
     check_groups(directory, lane, jobs)
+    check_files(directory, lane, jobs)
     for group, job in jobs.items():
         log = (directory / (group + ".log")).read_text(encoding="utf8", errors="replace")
         header, _, body = log.partition("\n")
         require(json.loads(header) == dict(identity=meta, group=group, command=job["command"]), "log binding")
-        # The collector writes at the end of the log why a group has no exit code. pg16 can lack one for another server too.
-        require(job["exit"] is not None or group == "pg16" or re.search(UNENDED, body), group + ": stopped without a reason")
+        # The collector writes at the end of the log why a group has no exit code.
+        require(job["exit"] is not None or re.search(UNENDED, body), group + ": stopped without a reason")
         if group in ["layout", "delivery", "dom"]:
             check_tap(group, body, job["exit"])
     require(receipt["report"] == build_report(directory, meta, jobs), "report mismatch")
@@ -2465,11 +2738,11 @@ def verify(directory, meta):
         validate_linux(directory, meta, receipt["report"], jobs)
     else:
         # What the collector itself ended with, and what its pictures and records show when read again.
-        ended = browser_red(log_body(directory, "browser"), jobs["browser"]["exit"])
+        ended = browser_end(log_body(directory, "browser"), jobs["browser"]["exit"])
         result = subprocess.run(["node", HERE / "delivery.mjs", "verify", directory, json.dumps(meta)],
                                 capture_output=True, text=True, encoding="utf8")
-        red = browser_red(result.stdout + result.stderr, result.returncode)
-        require(ended == red, "browser evidence: rows disagree")
+        again = browser_end(result.stdout + result.stderr, result.returncode)
+        require(ended == again, "browser evidence: rows or pictures disagree")
     return receipt["report"]["items"]
 
 
@@ -2492,7 +2765,7 @@ def collect(directory, meta):
     lane = meta["lane"]
     jobs = {}
     # Only what the workflow leaves before this step. Anything else is another round.
-    known = {"preflight.json", "build.log"} | ({"linux-install.log"} if lane == "linux" else set())
+    known = {"preflight.json"} | {step + ".log" for step in STEPS_BEFORE[lane]}
     require({p.name for p in directory.iterdir()} <= known, "reused output")
     receipt = dict(CLAIMS, identity=meta, jobs=jobs)
     try:
@@ -2556,6 +2829,8 @@ def run_groups(directory, meta, jobs):
             run("pg16", [pg, "--version"])
             if bins != [pg]:
                 jobs["pg16"]["exit"] = None
+                with (directory / "pg16.log").open("a", encoding="utf8") as log:
+                    log.write(ANOTHER_SERVER)
                 print("Requires isolated native PG16", flush=True)
             pytest = [sys.executable, "-m", "pytest", "-p", "run_delivery", "-p", "no:cacheprovider",
                       "--rootdir=.", "-v", "-ra", "--tb=short"]
@@ -2631,6 +2906,16 @@ def group_rows(lane):
     return [r for g in GROUPS[lane] for r in ([g, g + ":pg"] if g in ("M08", "M09") else [g])]
 
 
+def cell(value):
+    """A value as it stands in a table of the record."""
+    text = "" if value is None else str(value)
+    return " ".join(text.replace("|", "／").replace("`", "'").split()) or "-"
+
+
+def short_digest(name):
+    return hashlib.sha256(cell(name).encode()).hexdigest()[:8]
+
+
 def record_digest(lane, tables):
     return hashlib.sha256(json.dumps([lane, tables], ensure_ascii=False).encode()).hexdigest()
 
@@ -2660,9 +2945,6 @@ def record(directory, meta):
                         yes.get(s.get("reason")), yes.get(s.get("query"))]
                        for s in (read(path)["samples"] if path.exists() else [])])
 
-    def cell(value):
-        text = "" if value is None else str(value)
-        return " ".join(text.replace("|", "／").replace("`", "'").split()) or "-"
     tables = [[head] + [list(map(cell, row)) for row in rows] for head, rows in zip(heads(lane), tables)]
     lines = [f"<!-- evidence {lane} {record_digest(lane, tables)} -->", f"#### {lane}", ""]
     for index, (head, *rows) in enumerate(tables):
@@ -2706,7 +2988,7 @@ def check_measures(lane, rows):
 def check_asked(rows, tallies, results):
     """The traffic of M08 and M09, of which every test was watched. Green tests ask what TRAFFIC says, neither more nor less."""
     red = {i.partition(":")[2].removeprefix("pg:") for i, r in results.items() if r != "passed"}
-    red |= {node for node in expected_traffic() if "UX5-UC-08-" + (case_of(node) or "").partition("[")[0] in {i for i, r in results.items() if r != "passed"}}
+    red |= {node for node in expected_traffic() if cell(node) in red or "UX5-UC-08-" + (case_of(node) or "").partition("[")[0] in {i for i, r in results.items() if r != "passed"}}
     require([row[0] for row in rows] == [g for name in MODULES for g in (name, name + ":pg")], "linux: traffic groups")
     require(all(re.fullmatch(r"\d+", c) for row in rows for c in row[1:]), "linux: traffic has no counts")
     found = {name: list(map(int, cells)) for name, *cells in rows}
@@ -2714,10 +2996,9 @@ def check_asked(rows, tallies, results):
         total = tallies[name]["total"]
         require(unobserved == 0 and silent + asked[0] == total, f"linux: {name} has tests that nobody watched")
         require(all(one >= part for one, part in zip(found[name.partition(":")[0]], found[name])), f"linux: traffic of {name} exceeds its module")
-        # What the green tests ask is known, also when others are red.
-        green = tallies[name]["passed"] == total
-        require(all(least <= n and (n <= most or not green) for n, (least, most) in zip(asked, expected_sums(name, red))),
-                f"linux: {name} asked something else")
+        # What the green tests ask is known, also when others are red. Where a red one asked more than it can, the round is
+        # still read, but its record saves no other round.
+        require(all(least <= n <= most for n, (least, most) in zip(asked, expected_sums(name, red))), f"linux: {name} asked something else")
 
 
 def check_causes(lane, items, facts):
@@ -2741,34 +3022,25 @@ def check_causes(lane, items, facts):
 
 
 def check_names(items):
-    """Beside the listed cases Linux names only red rows, each of a test that its group can have."""
+    """Beside the listed cases Linux names only red rows, each of a pinned test of its group."""
     for name, result, *_ in items:
-        if any(name in ids for ids in OWNED.values()):
-            continue
         group, _, test = name.partition(":")
-        node = test.removeprefix("pg:")
-        known = expected_traffic().get(node)
-        require(result != "passed" and (group == "dom" and test != "collect" or group in MODULES and not case_of(node)
-                and re.fullmatch(re.escape(MODULES[group]) + r"/test_\w+\.py::test_\w+(\[.*\])?", node)
-                and (known is None or known.pg == (node != test))), f"linux: item rows: {name}")
+        require(any(name in ids for ids in OWNED.values()) or result != "passed" and short_digest(test) in NAMES.get(group, ())
+                and not case_of(test), f"linux: item rows: {name}")
 
 
 def check_ran(where, name, n, items):
     """How many tests of a pytest group were called. A failure, and an error in the call or after it, says that its test was."""
-    group, _, pg = name.partition(":")
-    joined = () if pg else [i for i in ("UX5-UC-08-A-E02", "G18") if owns(name, i)]
-    mine = [i for i in items if owns(name, i[0]) and i[1] != "passed"]
-    single = [i for i in mine if i[0] not in joined]
-    called = sum(i[1] == "failed" or i[1] == "error" and not i[2].endswith(" setup)") for i in single)
-    # Of a skipped test the record does not say when it was skipped, and of A-E02 and G18 it shows one run only.
-    least = n["passed"] + n["failed"] + called - sum(i[1] == "failed" for i in single)
-    most = least + sum(i[1] == "skipped" for i in single)
+    def called(i):
+        return i[1] == "failed" or i[1] == "error" and not i[2].endswith(" setup)")
+    joined = [i for i in items if i[0] in ("UX5-UC-08-A-E02", "G18") and i[1] != "passed" and owns(name, i[0])]
+    single = [i for i in items if i not in joined and i[1] != "passed" and owns(name, i[0])]
     rest = {r: n[r] - sum(i[1] == r for i in single) for r in ("failed", "error", "skipped")}
-    shown = [i for i in mine if i[0] in joined]
-    if rest["error"] and sum(rest.values()) == 1:
-        least, most = (k + (not shown[0][2].endswith(" setup)")) for k in (least, most))
-    else:
-        most += rest["error"] + rest["skipped"]
+    # Of a skipped test the record does not say when it was skipped. Of A-E02 and G18 it shows where one run stopped that
+    # gave them their result, so of several errors one is known, and the others can have come at any time.
+    least = n["passed"] + sum(map(called, single)) + rest["failed"] + sum(i[1] == "error" and called(i) for i in joined)
+    most = (n["passed"] + sum(called(i) or i[1] == "skipped" for i in single) + rest["failed"] + rest["error"] + rest["skipped"]
+            - sum(i[1] == "error" and not called(i) for i in joined))
     require(least <= n["ran"] <= most, where + " ran another number")
 
 
@@ -2864,6 +3136,11 @@ def read_record(lane, digest, body):
         require(name == "browser" or not n["not_run"], f"{lane}: {name} has tests that never came up")
         if name.partition(":")[0] in COUNTED:
             check_ran(f"{lane}: {name}", name, n, items)
+        if ":" in name:
+            # What is left of the module without its PG cases must be possible too.
+            module = name.partition(":")[0]
+            check_ran(f"{lane}: {module} without PG", module, {k: tallies[module][k] - n[k] for k in COUNTS},
+                      [i for i in items if not i[0].startswith(name + ":")])
     if lane == "linux":
         check_asked(tables[3][1:], tallies, results)
     check_causes(lane, items, {} if lane == "linux" else check_measures(lane, tables[3][1:]))
@@ -2954,6 +3231,10 @@ def main(mode, *args):
     directory = Path("evidence").resolve()
     if mode == "collect":
         return collect_round(directory)
+    if mode == "bind":
+        # The first line of the log of a step of the workflow, as run_groups writes one for its commands.
+        print(json.dumps(dict(identity=read(directory / "preflight.json"), step=args[0])), flush=True)
+        return 0
     require(mode == "preflight", mode)
     meta = environment()
     require(os.environ["PRODUCT_SHA"] == PIN and not list(directory.iterdir()), "pin/output")
