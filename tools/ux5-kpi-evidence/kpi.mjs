@@ -248,13 +248,6 @@ async function main() {
       });
     } else if (phase==="mature") {
       await step("N01-1",()=>open(supervisor));
-      await step("N01-2",async ()=>{
-        await open(finance);
-        await focus(panel.locator(".analytics-economics"));
-        const money = find("service-economics",finance).response;
-        assert.equal(money.state,"complete","同期成本或來源不完整");
-        assert.ok(money.entries.length && money.allocations.length);
-      });
       await step("N01-3",async ()=>{
         await open(supervisor);
         await drillGroup();
@@ -318,6 +311,14 @@ async function main() {
         await snapshot();
         await focus(panel.locator(".analytics-economics"));
         assert.equal(find("service-economics",finance).response.state,"complete","缺補件後正式來源");
+      });
+      await step("N01-2",async ()=>{
+        await open(finance);
+        await snapshot();
+        await focus(panel.locator(".analytics-economics"));
+        const money = find("service-economics",finance).response;
+        assert.equal(money.state,"complete","同期成本或來源不完整");
+        assert.ok(money.entries.length && money.allocations.length);
       });
       await step("N01-5",async ()=>{
         await open(supervisor);

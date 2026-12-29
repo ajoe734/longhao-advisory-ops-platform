@@ -1,9 +1,15 @@
+import json
 import copy
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import run_kpi as k
+
+
+def proposal():
+    return dict(selection=dict(k.BASE, metric=k.METRIC, group=k.GROUP, record_id="a"),
+                module="M10", **k.OBSERVE)
 
 
 class Receipt(unittest.TestCase):
@@ -64,18 +70,18 @@ class Receipt(unittest.TestCase):
 
     def test_replay(self):
         original = dict(path="/api/v1/analytics/improvements/submit", actor="sales-supervisor",
-                        body='{"expected_version":1,"idempotency_key":"test-key-01"}',
+                        body=json.dumps(dict(proposal(), expected_version=1, idempotency_key="test-key-01")),
                         match='"1"', key="test-key-01", lost=True, method="POST", status=200,
                         response=dict(state="confirmed", work_id="test-work"))
         trace = dict(http=[original])
         row = dict(text="已確認改善工作 test-work", before={"count":1}, after={"count":1})
         replay = dict(original, lost=False)
-        k.write_evidence("recover", row, [replay], trace)
+        k.write_evidence("recover", row, [replay], trace, list("abcdef"))
         for key in ("body", "key", "match", "actor"):
             with self.assertRaises(ValueError):
-                k.write_evidence("recover", row, [dict(replay, **{key:"changed"})], trace)
+                k.write_evidence("recover", row, [dict(replay, **{key:"changed"})], trace, list("abcdef"))
         with self.assertRaises(ValueError):
-            k.write_evidence("recover", dict(row, after={"count":2}), [replay], trace)
+            k.write_evidence("recover", dict(row, after={"count":2}), [replay], trace, list("abcdef"))
 
     def test_writes(self):
         import json
@@ -84,7 +90,7 @@ class Receipt(unittest.TestCase):
         first = dict(step="N01-4", path=endpoint+"improvements/submit", method="POST",
                      actor="sales-supervisor", key="first", match='"1"', status=200,
                      response=confirmed, body=json.dumps(dict(expected_version=1, idempotency_key="first",
-                                                            selection={"record_id":"a"})))
+                                                            **proposal())))
         trace = dict(http=[first])
         before = dict(outbox=["e"])
         row = dict(text="work-1", before=before, after=dict(outbox=["e","new"]))
@@ -94,7 +100,7 @@ class Receipt(unittest.TestCase):
             evidence = row
             if name == "dispatch":
                 request.update(path=endpoint+"data-gaps/dispatch", actor="finance-operator")
-                payload = dict(expected_version=1, idempotency_key=name, scope="economics",
+                payload = dict(expected_version=1, idempotency_key=name, scope="economics", **k.BASE,
                                module="M14", owner_id="test-owner", gap_summary="補同期成本清冊")
             elif name == "conflict":
                 request.update(status=409, response=dict(code="CONFLICT"))
@@ -103,22 +109,22 @@ class Receipt(unittest.TestCase):
                 request.update(match='"2"', lost=True, response=dict(confirmed, work_id="work-2"))
                 payload.update(expected_version=2)
             request.update(body=json.dumps(payload))
-            k.write_evidence(name, evidence, [request], trace)
+            k.write_evidence(name, evidence, [request], trace, list("abcdef"))
             for change in (dict(actor="sales"), dict(key=None), dict(match=None), dict(status=500),
                            dict(lost=name!="unknown"), dict(match='"9"')):
                 with self.subTest(name=name, change=change), self.assertRaises(ValueError):
-                    k.write_evidence(name, evidence, [dict(request, **change)], trace)
+                    k.write_evidence(name, evidence, [dict(request, **change)], trace, list("abcdef"))
             with self.assertRaises(ValueError):
                 k.write_evidence(name, dict(evidence, after=row["after"] if name=="conflict" else before),
-                                 [request], trace)
+                                 [request], trace, list("abcdef"))
             bad = dict(scope="forecast") if name=="dispatch" else dict(expected_version=2 if name=="conflict" else 1)
             altered = dict(payload, **bad)
             with self.assertRaises(ValueError):
                 k.write_evidence(name, evidence, [dict(request, body=json.dumps(altered),
-                                  match=f'"{altered["expected_version"]}"')], trace)
+                                  match=f'"{altered["expected_version"]}"')], trace, list("abcdef"))
         del first["match"]
         with self.assertRaisesRegex(ValueError, "If-Match"):
-            k.write_evidence("N01-4", row, [first], trace)
+            k.write_evidence("N01-4", row, [first], trace, list("abcdef"))
 
     def test_quality_only_in_comparison(self):
         result = "可比較 · 基期 0 → 觀察期 1 · 差額 1"

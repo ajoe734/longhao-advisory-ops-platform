@@ -21,7 +21,6 @@ METRIC = "rule_conversion_rate"
 PLAN = {
     "E01": ["成熟有效樣本未達規則門檻 3 筆。", "觀測 6 · 待結果 6", "不可計算"],
     "N01-1": [GROUP, "觀測 6 · 待結果 0", "成熟有效候選 6", "清除群組篩選"],
-    "N01-2": ["已認列收入", "實收", "已退款", "共用研究", "履約", "服務貢獻", "客戶授權實績", "獨立預測"],
     "N01-3": ["共 6 筆授權紀錄", "M10 source_generation", "M10 source_assignment"],
     "N01-4": ["改善提案", "已確認改善工作"],
     "conflict": ["版本或來源不一致，請重新套用查詢。"],
@@ -34,6 +33,7 @@ PLAN = {
     "restricted": ["每戶服務成本", "124.175 元"],
     "denied": ["目前身分無權查看此資料。", "重試"],
     "replenished": ["客戶授權實績", "獨立預測", "服務貢獻"],
+    "N01-2": ["已認列收入", "實收", "已退款", "共用研究", "履約", "服務貢獻", "客戶授權實績", "獨立預測"],
     "N01-5": ["基期", "觀察期", "留存", "客訴", "退款", "貢獻"],
 }
 
@@ -230,7 +230,7 @@ def validate_sources(world):
     require(cr["value"] is None and not cr["sources"] and cr["state"] != "complete", "unknown replaced")
 
 
-def write_evidence(name, row, exchanges, trace):
+def write_evidence(name, row, exchanges, trace, outcomes):
     dispatch = name == "dispatch"
     endpoint = "/api/v1/analytics/" + ("data-gaps/dispatch" if dispatch else "improvements/submit")
     request, = [r for r in exchanges if r["path"] == endpoint and r["method"] == "POST"]
@@ -242,8 +242,16 @@ def write_evidence(name, row, exchanges, trace):
     require(request["actor"] == ("finance-operator" if dispatch else "sales-supervisor"), name)
     require(request.get("lost", False) == (name == "unknown"), "unexpected response loss")
     if dispatch:
+        require(all(payload.get(k) == v for k, v in BASE.items()), "wrong gap period")
         require(payload.get("scope") == "economics" and payload.get("module") == "M14"
                 and payload.get("owner_id") and payload.get("gap_summary") == "補同期成本清冊", "wrong gap")
+    else:
+        selection = payload.get("selection", {})
+        record = selection.get("record_id")
+        require(record in outcomes and selection == dict(BASE, metric=METRIC, group=GROUP, record_id=record),
+                "wrong improvement selection")
+        require(payload.get("module") == "M10" and all(payload.get(k) == v for k, v in OBSERVE.items()),
+                "wrong improvement scope")
     if name in ("conflict", "unknown"):
         created, = [r for r in trace["http"] if r["step"] == "N01-4" and r["path"] == endpoint]
         original = json.loads(created["body"])
@@ -286,12 +294,28 @@ def missing(row):
     return [s for s in PLAN[row["id"]] if s not in text]
 
 
+def accounting(money):
+    from decimal import Decimal
+    require(money["state"] == "complete" and money["contribution"] is not None
+            and money["entries"] and money["allocations"] and money["policy_state"] in ("TBD", "approved"),
+            "incomplete accounting")
+    for row in money["entries"] + money["allocations"]:
+        source = row["source"]
+        require(source["module"] == "M14" and all(source.get(k) for k in ("id", "resource", "version")),
+                "wrong accounting source")
+    require(Decimal(money["consolidated"]["recognized"]) - Decimal(money["total_cost"])
+            == Decimal(money["contribution"]), "wrong contribution")
+
+
 def validate_row(root, row, trace, world):
     name = row["id"]
     if row["result"] == "not_run":
         return
     images = {"png": name}
-    extra = {"N01-3": "heading", "replenished": "snapshot", "N01-5": "snapshot"}.get(name)
+    after = name in ("replenished", "N01-2", "N01-5")
+    expected_phase = "after" if after else "early" if name == "E01" else "mature"
+    require(trace["phase"] == expected_phase, "wrong step snapshot")
+    extra = "snapshot" if after else "heading" if name == "N01-3" else None
     if extra and (extra in row or row["result"] == "passed"):
         images[extra] = name + "-" + extra
     for key, stem in images.items():
@@ -330,7 +354,7 @@ def validate_row(root, row, trace, world):
                             for s in record["sources"]), "invisible source")
     elif name == "E02":
         money = get(finance, "service-economics")
-        require(money == data["economics"] and money["contribution"] is None, name)
+        require(money == data["economics"] and money["state"] == "unavailable" and money["gaps"] and money["contribution"] is None, name)
     elif name == "control":
         money = get(finance, "service-economics", mock=True)
         require(money["total_cost"] == "800.01" and money["contribution"] == "4999.99"
@@ -353,21 +377,35 @@ def validate_row(root, row, trace, world):
         require(get("sales", status=403)["code"] == "ANALYTICS_ACCESS_DENIED" and
                 all(r["status"] == 403 for r in exchanges), name)
     elif name in ("N01-4", "dispatch", "conflict", "unknown", "recover"):
-        return write_evidence(name, row, exchanges, trace)
+        if name == "dispatch":
+            require(data["economics"]["state"] == "unavailable" and data["economics"]["gaps"]
+                    and data["economics"]["contribution"] is None, "no cost gap")
+        return write_evidence(name, row, exchanges, trace, world["outcomes"])
     elif name in ("N01-2", "replenished"):
         money = get(finance, "service-economics")
-        require(money == data["economics"] and money["state"] == "complete" and money["entries"]
-                and money["allocations"] and money["customer_results"]["value"] is None
-                and all(r["source"]["module"] == "M14" for r in money["entries"]), name)
+        require(money == data["economics"] and money["customer_results"]["value"] is None, name)
+        accounting(money)
     elif name == "N01-5":
         comparison, = [r for r in exchanges if r["path"] == "/api/v1/analytics/improvements/compare"]
         created, = [r for r in read(root / "mature.json")["http"] if r["step"] == "N01-4"
                     and r["path"] == "/api/v1/analytics/improvements/submit" and r["status"] == 200]
         result = comparison["response"]
-        require(comparison["status"] == 200 and result["comparable"] and result["state"] == "comparable"
-                and result["work_id"] == created["response"]["work_id"] == json.loads(comparison["body"])["work_id"]
-                and result["baseline_value"] == "0" and result["followup_value"] is not None
-                and world["after"]["economics"]["contribution"] is not None, name)
+        baseline = data["economics"]
+        follow = data["observation"]["economics"]
+        accounting(baseline)
+        accounting(follow)
+        require(baseline["policy_state"] == follow["policy_state"] and baseline["currency"] == follow["currency"]
+                and result.get("policy_state") in (None, follow["policy_state"]), "wrong accounting policy")
+        require(get(sales) == data["summary"] and row["before"] == row["after"], "comparison snapshot")
+        work = created["response"]["work_id"]
+        require(created["actor"] == comparison["actor"] == sales and created["response"]["state"] == "confirmed"
+                and comparison["method"] == "POST" and comparison["status"] == 200
+                and json.loads(comparison["body"]) == dict(work_id=work, as_of=CLOCKS["after"])
+                and result["comparable"] is True and result["state"] == "comparable"
+                and result["work_id"] == work and result["as_of"] == CLOCKS["after"]
+                and result["metric"] == json.loads(created["body"])["selection"]["metric"] == METRIC
+                and result["unit"] == "ratio" and result["baseline_value"] == result["followup_value"] == "0"
+                and result["delta"] == "0" and not result["reasons"], name)
         return
     else:
         raise ValueError(name)
