@@ -30,7 +30,7 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 - 事件是 pull_request，checkout 有完整歷史，HEAD 就是 PR head。
 - PR head 的本檔恰有三個平台各一個區塊，同 A、同 run、同 attempt，產品 SHA 是固定值，區塊摘要相符。
-- 區塊只有固定欄位，沒有自由文字欄。內容須自洽：必要列齊全，每組的 failed、error、skipped、not_run 各自等於組內明細，A-E02 與 G18 依 error、failed、skipped 的先後由剩下的次數得出，停止位置要符合該結果。Linux 只列必要案例與未過的 M08、M09、DOM 測試，其他列名一律拒絕。實跑數須與停止階段相符：停在 call 或 teardown 算有跑，停在 setup 不算。瀏覽器已啟動時只有三個缺入口的狀態可以是 not_run，未啟動的一輪退出 2，沒有區塊。全綠組的送查合計須等於固定測試的合計，有紅列時不得少於其餘綠列的合計。退出碼與紅列互相吻合，collect 退出碼是 0 或 1。退出 2 的原件不可信，不得當作紀錄。
+- 區塊只有固定欄位，沒有自由文字欄。內容須自洽：必要列齊全，每組的 failed、error、skipped、not_run 各自等於組內明細，A-E02 與 G18 依 error、failed、skipped 的先後由剩下的次數得出，停止位置要符合該結果（failed 列須落在對應測試檔與同一個 test line，或 `mock.py`、`raises.py`、`outcomes.py`、`python_api.py`）。Linux 只列必要案例與未過的 M08、M09、DOM 測試，其他列名一律拒絕，且非必要案例的短摘要須屬於固定名單 `NAMES`（含 `pg:` 前綴）。實跑數須與停止階段及多變體上下限相符（`check_ran`，含扣除 PG 後的剩餘模組）：停在 call 或 teardown 算有跑，停在 setup 不算。瀏覽器已啟動時只有三個缺入口的狀態可以是 not_run，未啟動的一輪退出 2，沒有區塊。全綠組的送查與子行程合計須等於固定測試的合計，有紅列時不得少於其餘綠列的合計，也不得高於固定測試上限。退出碼與紅列互相吻合，collect 退出碼是 0 或 1。退出 2 的原件不可信，不得當作紀錄。
 - A 是 PR head 的祖先，A 到 PR head 的差異只有本檔。
 
 **略過不算通過。** 摘要會列出 A 的退出碼、收據摘要及全部失敗與未執行項目。語法與離線測試在 B 仍會執行。區塊摘要只能發現誤改，不能證明來源。整塊重造的紀錄須由審查者以 A 的 Actions 日誌、收據 SHA-256 及 record 輸出比對才能發現。
@@ -46,7 +46,7 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 - failed 或 error 列中斷時補拍的最後一張可以與同階段前一張相同，結果仍是紅色，退出 1。
 - 截圖前後各量一次可見文字，不一致就重拍，連續不穩定記 error，不留圖。
 
-送出次數、階段順序、按鈕狀態與檔案摘要照舊逐張核對。Python 端沒有另一套圖片規則，verify 一律呼叫 delivery.mjs 讀取器，再比對紅列名單。
+送出次數、階段順序、按鈕狀態與檔案摘要照舊逐張核對。每張圖在收集時另以 `taken` 綁定輪次、瀏覽器、版本、列名稱、紀錄 ID、檔名、階段與摘要，離線核對逐張比對。`browser.log` 終值在 `red` 旁另記全部 `taken` 的摘要（`pictures`），`verify` 一併比對兩者，且頁面文字中的 UUID 須屬於該列自己的紀錄或命令鍵。Python 端沒有另一套圖片規則，verify 一律呼叫 delivery.mjs 讀取器，再比對紅列與 `pictures`。
 
 ## 逐項核對
 
@@ -88,12 +88,12 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 STEPS 與 PROBES 記的是固定產品實際的回應，只用來解釋已知的紅列，不能證明綠列。綠列另有獨立依據：
 
-- 斷言重算（`replay`）：讀取器從摘要已核對的測試原文取出敘述，把測試自己發出的請求換成紀錄中的回應，重新計算每個只依賴這些回應的斷言。已走過的斷言必須成立，停下的那個必須不成立，否則原件不可信。六個探針 G1、G2、G3、G4A、G8、G9 若要算通過，回應須滿足 :43、:53 與 :54、:62、:78、:202、:212。
-- 為此 observer 多留斷言會讀的欄位：allowed_actions、各時間、錯誤碼、次數、受眾類別、回執狀態，以及名稱含 adoption 的欄位（只記名稱）。download_url 是簽章網址，不留，該斷言仍以 pytest 結果為準。G4B 的動作不在任何回應裡，由 observer 直接讀測試的 `actions`。會員 ID、稽核紀錄、Mock 次數等不在回應內的斷言不能重算，由行號、送查與 pytest 結果核對。
+- 斷言重算（`replay`、`check_answers`）：讀取器從摘要已核對的測試原文取出敘述，把測試自己發出的請求換成紀錄中的回應，重新計算每個只依賴這些回應的斷言。已走過的斷言必須成立，停下的那個必須不成立，否則原件不可信。六個探針 G1、G2、G3、G4A、G8、G9 若要算通過，回應須滿足 :43、:53 與 :54、:62、:78、:202、:212。`check_answers` 另逐筆核對每次 `/api/v1/member/reports/:id/access` 回傳的 `report_version_id` 與請求路徑相同、`content_sha256` 與 M07 簽署版本（`contents` 及 `locals`）一致、`audit_access_id` 不重複，4xx／5xx 拒絕回應不帶受保護欄位，且本人 feed、publications 與 deliveries 的版本對齊（`download_url` 仍不保存）。
+- 為此 observer 多留斷言會讀的欄位：allowed_actions、各時間、錯誤碼、次數、受眾類別、回執狀態、receipt_id，以及名稱含 adoption 的欄位（只記名稱）。download_url 是簽章網址，不留，該斷言仍以 pytest 結果為準。G4B 的動作不在任何回應裡，由 observer 直接讀測試的 `actions`；已簽版本、已發布資訊、會員 ID 與訊息鍵亦由 `locals` 保存以供重算比對。稽核紀錄、Mock 次數等不在回應內的斷言仍由行號、送查與 pytest 結果核對。
 - 行號（`walk`）：以 Python 編譯同一份原文得到每個敘述有程式碼的行，依變體參數決定 if 走哪一支，核對先後、迴圈次數與 with 的返回。每筆請求與送查的行號也要落在這個順序裡。同一個 assert 或三元式內部的行序不比對，因為 pytest 會改寫斷言。G18 的 wrong_key 與 wrong_reference 走同樣的行，由送查的回覆區分。
-- 紅列（`check_stop`）：停止前已完成的敘述，其請求、送查與原件角色都要在。停止後的一律不要求。已知紅列的行號與訊息相符時，整段紀錄也須與 STEPS 相符。M08、M09 一般測試沒有逐行紀錄，以 TRAFFIC 中行號在停止之前的送查核對。
-- 階段（`check_phases`、`check_log`）：每個失敗階段恰有一筆錯誤，通過的階段沒有。duration 只在 call 執行過時存在。pytest 日誌的逐列結果、FAILURES、摘要列、訊息、停止位置與最後合計都須與 JSON 相同。
-- 有檔必驗：結果檔存在就逐列核對，且須帶整數退出碼。沒有檔案的中止，日誌結尾要有收證器寫下的逾時或啟動錯誤。
+- 紅列（`check_stop`、`check_asked_before`）：停止前已完成的敘述，其請求、送查與原件角色（完整 provider key、原件 ID、每鍵次數與順序，含拒絕與重播）都要在。停止後的一律不要求；被停止斷言本身判讀的回應不拿來否決合法紅列。已知紅列的行號與訊息相符時，整段紀錄也須與 STEPS 相符。M08、M09 一般測試沒有逐行紀錄，以 TRAFFIC 中行號在停止之前的送查（每鍵次數與順序）核對。
+- 階段（`check_phases`、`check_log`）：每個失敗階段恰有一筆錯誤，通過的階段沒有。duration 只在 call 執行過時存在。pytest 日誌的逐列結果、FAILURES、摘要列、訊息、停止位置與最後合計都須與 JSON 相同；非 0／1 退出碼仍須核對日誌結尾合計與 `BROKEN_OFF` 標記，禁止完整日誌配缺檔或矛盾退出碼。
+- 有檔必驗（`check_files`）：結果檔存在就逐列核對，且須帶整數退出碼。沒有檔案的中止，日誌結尾要有收證器寫下的逾時或啟動錯誤。前置步驟 `linux-install.log` 與 `build.log` 須存在且帶 `bind` 寫下的同輪首行與結束標記，不得混入別輪或缺少。
 
 ### 失敗歸因與接回
 
@@ -247,6 +247,31 @@ F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33
 仍為 1 的兩種情形是刻意保留：綠列的步驟或送查與固定產品不符時記 error，未觀測的 `traffic` 也是。這些列沒有停止位置，區塊不可用來略過收證。
 
 本機結果（Node 22.23.5、Python 3.12.3）：Node 16 項、Python 58 項全過，略過 0。delivery.mjs、test_delivery.mjs 與 workflow 未改。修正版讀 run 52540138858 的 Chrome、Edge 原件都是 1，重算的區塊與當時檔末逐字相同。以目前工具的代管原件重跑這些反例，結果見「b5a2878c 收證與核對」。
+
+### 第五輪獨審退修
+
+舊版是候選 `bb5d27d996e362d3f8ff9deef03bbabb6873948d`，工具 A 為 `b5a2878ca432a6b5935c30fe00f084fa60e83e72`，產品版不變（`b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`）。退修 5 項由 Codex 提出。以下第 1–4 項由同一支 `round5.py` 對舊版（讀 run 52572829126 原件副本）與修正版（讀補齊新欄位格式與本機記憶體 UC-08／gaps／restore 列的副本，**僅驗證讀取規則，不是新的代管收證證據**）各跑一次；第 5 項以 `skip_decision` 在記憶體修改 `bb5d27d9` 的 README 區塊並重算摘要（僅替換 `git show` 與 `rev-parse HEAD` 的回傳）對照舊版與修正版。
+
+| 項目 | 反例 | 舊版結果（`bb5d27d9`） | 修正版結果 | 正常對照 | 修正與回歸 |
+|---|---|---|---|---|---|
+| 1 F3／F5／F6 截圖歸屬 | Chrome 與 Edge 的部分未知首圖、全部成功圖 1／2 改用舊輪、他瀏覽器或本輪他列的圖片與摘要（整筆、`digest`、`taken.digest`、`bytes`） | 18／22 不符（其餘 4 項僅改 bytes 原先已拒），仍 judge 1、record 0、可解析 | 全數退出 2、無區塊，保留原 PNG | 合法 `same` 與空 `visible` 圖仍可讀、judge 1 | `delivery.mjs` 每張圖收集時寫入 `taken`（輪次、瀏覽器、版本、列、ID、檔名、階段、摘要），`browser.log` 終值加 `pictures` 並核對頁面 UUID。`a picture is one of its own round, browser, record and phase`、`the reader ends with 1 only beside its list of red rows` |
+| 2 F4／F5 回應版本與拒絕欄位 | D-N01 `:1075` 換成舊輪摘要或 A-N01 `:366` 回應、各 access 路徑單換版本或摘要、D-E02 `:1135`／`:1143` 的 403 加受保護欄位、`:1154`／A-E01 `:409` 清空 `report_version_ids` | 37／37 不符，仍 judge 1、record 0、可解析 | 全數退出 2、無區塊 | 未改動原件及合法 403 停點（回應即停點原因）仍可讀 | observer 記錄 `contents`、`locals`、`receipt_id`，`check_answers` 與 `replay` 核對版本、同版摘要、唯一 `audit_access_id`、拒絕無受保護欄與 feed／publication／delivery 版本一致（不存 `download_url`）。`test_an_answer_is_about_the_version_that_was_asked_for` |
+| 3 F4／F6 紅列已完成前段 | B-N01 合法早停於 `:555` 後刪已送達者送出、只留首送首查、`facts` 改 `[]`、交換鍵或改 ID、逐一刪 12 筆送查之一、多送一次 | 18／18 不符，仍 judge 1、record 0、可解析 | 全數退出 2、無區塊 | B-N01 早停於 `:555` 且前段完整（含停點清單狀態不同）仍 judge 1、`failed`、record 0 | `check_stop`、`check_asked_before`、`borne` 核對已完成前段之完整鍵、原件 ID、每鍵次數與順序（含拒絕與重播），不要求後續步驟。`test_a_stopped_case_keeps_what_it_sent_before`、`test_a_stopped_module_test_keeps_what_it_asked_before` |
+| 4 F5 非 0／1 日誌與前置日誌 | 移除 `M09.json` 並把 `jobs.M09.exit` 改 2／3／4／5／-9／`None` 而日誌仍 419 passed；`gaps` 雙退出碼改 2（原日誌或改 `11 passed` 或中斷）；缺 `build.log`／`linux-install.log` 或混入舊輪；`dom`／`pg16` 退出 `None` 而日誌完整 | 14／17 不符（其餘 3 項原先已拒） | 全數退出 2、無區塊 | M09 逾時無檔、未啟動無檔、中途遭 kill：judge 1、`not_run`、區塊不可略過 | `check_log` 對非 0／1 退出碼仍驗結尾合計與 `BROKEN_OFF`；workflow 以 `run_delivery.py bind` 綁定 `linux-install.log` 與 `build.log`，`check_files` 驗存在、首行身分與結束標記。`test_a_whole_log_has_its_results_and_ended_as_they_say`、`test_the_first_line_of_a_step_binds_it` |
+| 5 F8 紀錄階段上下限、列名與子行程 | `restore` `1/4/2/2/0/2/0/0`＋G18 call error；`restore` `1/4/4/2/1/1/0/0`＋G18 setup error；`M09` `1/419/417/417/0/2/0/0`（`M09:pg` 退出 1）＋A-E02 call error；`dom` 虛構 `dom:never-run`；`M08`／`M08:pg` 虛構 `test_missing`；`M09` 子行程 `12→5000`；`G8` 失敗位置改 `other.py:99` | 7 個反例皆 `skip=True` | 7 個反例皆 `skip=False` | 未改動 B、`restore` `1/4/3/2/0/2/0/0`＋G18 call error、`M09` `1/419/418/417/0/2/0/0`＋A-E02 call error 皆 `skip=True` | `NAMES` 摘要表固定 `M08`／`M09`／`dom` 列名，`check_ran` 收緊多變體階段上下限並驗扣除 PG 後的模組，`check_place` 核對 failed 檔案與 test line（或 `CLAIMING`），`check_asked` 核對子行程上限。`test_a_record_names_pinned_cases_and_counts_what_their_stops_allow`、`test_the_short_names_are_those_of_the_pinned_cases` |
+
+本機回歸與探針（Node 22.23.5、Python 3.12.3，產品版不變，未啟動服務、瀏覽器或 PostgreSQL）：
+
+- `node --check tools/ux5-delivery-windows/delivery.mjs`、`git diff --check 640649903569935fa3451967f363dddb0c3f2010..HEAD`、`python3 -B scripts/validate_docs.py` 均通過（退出 0）。
+- `node --test --test-reporter=spec tools/ux5-delivery-windows/test_delivery.mjs`：17 項全過，略過 0。
+- `python3 -B -m unittest -v test_receipt`：66 項全過，略過 0。
+- `round5.py`：舊版 `bb5d27d9` 為 102 項 87 不符預期（第 1 項 18/22、第 2 項 37/37、第 3 項 18/18、第 4 項 14/17；對照與相鄰正例 0）；修正版為 102 項 0 不符預期（退出 0）。
+- `round4.py`：40 項 0 不符預期（退出 0）。
+- `f8.py`：7 項 0 不符預期（退出 0）；上述第 5 項 F8 專項探針 10 項（對照 1、反例 7、相鄰正例 2）全數符合預期。
+- `all6.py`：235 項中 233 項符合預期；其餘 2 項為 `collect_round` 與 `record` 的兩行收據摘要差異檢查回傳 0 行差異（本機 Linux 重寫的副本同為 LF，兩邊位元組完全相同，而非代管 Windows 原件的 CRLF／LF 差異）。
+- `stops.py`、`unread.py` 均退出 0。
+
+新收證提交 A 仍保留下方 `b5a2878c` 的三個 `<!-- evidence ... -->` 區塊不變，推送至 PR #695 後觸發完整三平台代管收證。新 A 的三包原件、雙瀏覽器逐張看圖與紀錄提交 B 待代管 run 完成後另行補齊。
 
 ### 歷次收證
 
