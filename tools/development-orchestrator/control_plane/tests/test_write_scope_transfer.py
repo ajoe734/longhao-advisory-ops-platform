@@ -14597,6 +14597,38 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 self.assertEqual(case.transfer(transfer_id="tx1").ok, allow)
                 self.assertEqual(runtime_repo._is_pinned_pruned_evidence("agy", worker), not allow)
 
+    def test_r30_antigravity_tail_requires_exact_consumption(self):
+        outcome = dict(outcome="progress", summary="Saved work", task_status_written="progress", blocker=None, verification=["ok"])
+        final = json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": outcome}})
+        step = '{"event":"step_update","step":1}\n'
+        prefixes = {"large": step * 35000, "stderr": "Warning: deprecated flag\n" + step, "blank": step + "\n"}
+        receipt = outcome_id("agy", outcome)
+        stale = outcome_id("agy", {**outcome, "summary": "Earlier work"})
+        receipts = (
+            ({}, False),
+            (dict(consumed_result_id=stale, consumed_report_id=stale), False),
+            (dict(consumed_result_id=receipt), True),
+            (dict(consumed_result_id=stale, consumed_report_id=receipt), True),
+        )
+        for prefix, (fields, allow), pruned in itertools.product(prefixes, receipts, (False, True)):
+            with self.subTest(prefix=prefix, fields=fields, pruned=pruned):
+                case = self._r21_case()
+                log = case.root / "agy.jsonl"
+                log.write_text(prefixes[prefix] + final + "\n")
+                worker = dict(run_id="agy", task_id="UX5-ATTRIBUTION", mode="antigravity",
+                              status="completed", log_path=str(log), **fields)
+                self.assertEqual(runtime_repo.worker_reported_outcome(worker), outcome)
+                state = {"workers": {}}
+                if pruned:
+                    runtime_repo.record_pruned_worker_evidence(state, "agy", worker)
+                    worker = state["maintenance"]["pruned_worker_evidence"]["agy"]
+                else:
+                    state["workers"]["agy"] = worker
+                case.write_runtime_state(state)
+                transferred = case.transfer(transfer_id="tx1").ok
+                pinned = runtime_repo._is_pinned_pruned_evidence("agy", worker)
+                self.assertEqual((transferred, pinned), (allow, not allow))
+
     def test_r29_incomplete_queue_preserves_lease(self):
         import approval_queue
 
