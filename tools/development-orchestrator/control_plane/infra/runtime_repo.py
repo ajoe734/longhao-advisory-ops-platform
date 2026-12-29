@@ -2219,6 +2219,7 @@ def _is_name_of_another_run(state: Mapping[str, Any], run_id: str, reservation_i
 def _may_take_its_name(run_id: str, known: Mapping[str, Any] | None, launched: Mapping[str, Any]) -> bool:
     """Whether a launch may go by the name of an earlier run: one of the same card, with nothing left to settle.
 
+    Its record goes with the name, and with that whatever the run still owes, be it only to say that it is over.
     A result that is there already is not the one of a process that has just started.
     """
     if launched.get("result_path") and os.path.lexists(str(launched["result_path"])):
