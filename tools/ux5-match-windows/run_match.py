@@ -62,7 +62,7 @@ ROWS = [
 ROW_SPECS: dict[str, dict[str, object]] = {
     "S03.1-eligible": {
         "phase": "phase_1_eligible",
-        "assertions": ("符合資格", "模型組合比較", "尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
+        "assertions": ("開啟適合度評估", "查看評估", "原案客戶", "客戶 ID 與原案不符。", "符合資格", "模型組合比較", "尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
         "drawer_assertions": frozenset(),
     },
     "UC-03-A-N01": {
@@ -98,7 +98,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
     },
     "UC-03-A-E02": {
         "phase": "phase_2_missing_data",
-        "assertions": ("需釐清 · 客戶尚未提供投資期限", "已登記釐清。", "符合資格"),
+        "assertions": ("需釐清 · 客戶尚未提供投資期限", "已登記釐清。", "目前匹配結果與原案評估不符，無法送出。", "開啟適合度評估", "原案客戶", "符合資格"),
         "drawer_assertions": frozenset({"需釐清 · 客戶尚未提供投資期限"}),
     },
     "S03.1-no_match": {
@@ -123,7 +123,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
     },
     "UC-03-B-N01": {
         "phase": "phase_3_no_match",
-        "assertions": ("已回覆待重評", "已確認無可提供方案"),
+        "assertions": ("已回覆待重評", "目前匹配結果與原案評估不符，無法送出。", "開啟適合度評估", "原案客戶", "目前無可提供的合適組合", "已確認無可提供方案"),
         "drawer_assertions": frozenset({"已回覆待重評", "已確認無可提供方案"}),
     },
     "UC-03-B-E02": {
@@ -165,13 +165,15 @@ ROW_SPECS: dict[str, dict[str, object]] = {
     },
     "UC-03-C-E01": {
         "phase": "phase_7_overdue",
-        "assertions": ("需釐清 · 投資屬性已到期或資料不足", "逾期未重評 1", "符合資格"),
+        "assertions": ("需釐清 · 投資屬性已到期或資料不足", "逾期未重評 1", "目前匹配結果與原案評估不符，無法送出。", "開啟適合度評估", "原案客戶", "符合資格"),
         "drawer_assertions": frozenset({"需釐清 · 投資屬性已到期或資料不足"}),
     },
     "RECOVERY-UNKNOWN": {
         "phase": "phase_8_recovery_unknown",
         "assertions": (
             "結果未知",
+            "以送出時的版本核對收據，不會套用到新評估。",
+            "已核對原命令收據（確認無可提供方案），未再次執行。",
             "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。",
             "無權限或找不到評估",
             "已保存：確認無可提供方案。規則結果與契約不變。",
@@ -195,6 +197,8 @@ EXPECTED_PHASE_WRITES_FULL: dict[str, tuple[tuple[str, str, int | str], ...]] = 
     "phase_7_overdue": (("/evaluations", "evaluate", 200),),
     "phase_8_recovery_unknown": (
         ("/clarification", "confirm_no_match", "FAILED"),
+        ("/clarification", "confirm_no_match", "FAILED"),
+        ("/clarification", "confirm_no_match", 200),
         ("/clarification", "confirm_no_match", 200),
     ),
 }
@@ -264,7 +268,13 @@ REQUIRED_CATALOG_PAUSE_TESTS = [
 
 
 REQUIRED_CASES = {
-    "matching": {"test_staff_reads_and_replays_check_sale_without_changing_the_evaluation"},
+    "matching": {
+        "test_staff_reads_and_replays_check_sale_without_changing_the_evaluation",
+        "test_clarification_receipt_before_profile_completion_cannot_write_to_later_run",
+        "test_original_receipt_after_assessment_change_never_writes_to_new_case[evaluate]",
+        "test_original_receipt_after_assessment_change_never_writes_to_new_case[request_clarification]",
+        "test_original_receipt_after_assessment_change_never_writes_to_new_case[confirm_no_match]",
+    },
     "matching_a_e01": {"test_a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old_choice"},
     "catalog_sales": set(REQUIRED_CATALOG_PAUSE_TESTS),
     "matching_pg16_zero_skip": {
@@ -478,6 +488,11 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 if persona and auth_header == persona.authorization:
                     return replace(principal, enabled=False)
             return principal
+
+    def subject_of(data):
+        return {key: data[key] for key in (
+            "id", "customer_id", "application_id", "tenant_id", "version", "questionnaire_version", "rule_version",
+        )}
 
     def build_phase_app(phase_id: str) -> dict[str, object]:
         authority = CompanyAuthorityFixture()
@@ -721,14 +736,9 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
             final_assessment = send(
                 "suitability-reviewer", "GET", f"/api/v1/suitability-assessments/{state['assessment_id']}"
             ).json()
-            state["subject"] = {
-                "id": final_assessment["id"],
-                "customer_id": final_assessment["customer_id"],
-                "tenant_id": final_assessment["tenant_id"],
-                "version": final_assessment["version"],
-                "questionnaire_version": final_assessment["questionnaire_version"],
-                "rule_version": final_assessment["rule_version"],
-            }
+            state["subject"] = subject_of(final_assessment)
+            if phase_id == "phase_1_eligible":
+                state["extra"]["other_customer_id"] = summary["customers"][1]["customer_id"]
             return state
 
     def read_m02_contracts_and_entitlements(state: dict[str, object]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -890,6 +900,7 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                     allowed_risks={"low", "moderate"},
                     restricted_markets={"US"},
                 )
+                result["replacement"] = subject_of(data)
                 return data
 
             if action == "member_select":
@@ -904,7 +915,12 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                     version=m_view.json()["version"],
                 )
                 require(sel.status_code == 200, sel.text)
-                state["extra"]["old_handoff_id"] = sel.json()["handoff_id"]
+                if "old_handoff_id" in state["extra"]:
+                    require(refs == ["model-b"], "must reselect the remaining model")
+                    result["prior_handoff_id"] = state["extra"]["old_handoff_id"]
+                else:
+                    state["extra"]["old_handoff_id"] = sel.json()["handoff_id"]
+                result["status"] = sel.status_code
                 result["handoff_id"] = sel.json()["handoff_id"]
                 result["portfolio_refs"] = refs
 
@@ -1003,6 +1019,14 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
             elif action == "assess_still_short":
                 data = assess_latest(horizon("6", "high", "low"))
                 result["assessment_id"] = data["id"]
+
+            elif action == "second_no_match":
+                # Let the real worker finish the second run before its separate judgement.
+                assess_latest(horizon("6", "high", "low"))
+                world.tick()
+
+            elif action == "checkpoint":
+                result["effects"] = snapshot_phase(state)["effects"]
 
             elif action == "set_source_timeout":
                 enabled = bool(payload.get("enabled", True))
@@ -1139,6 +1163,11 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 "overdue_notices": len(workspace.overdue_notices),
             },
             "commands": commands,
+            "effects": {
+                "activity": len(workspace.activity), "receipts": len(workspace.receipts),
+                "judgements": len(workspace.judgements), "audits": len(audits), "events": len(events),
+                "version": workspace.version, "runs": len(workspace.runs),
+            },
             "contracts": contracts,
             "entitlements": entitlements,
             "contract_work_items": contract_work_items,
@@ -1161,6 +1190,8 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                     "sequence": e.sequence_no,
                     "version": e.aggregate_version,
                     "type": e.event_type,
+                    "action": e.payload["action"],
+                    "evaluation_version": e.payload["evaluation_version"],
                 }
                 for e in events
                 if e.payload.get("purpose") == "suitability_review"

@@ -74,11 +74,11 @@ class ManifestTests(unittest.TestCase):
             "不合適的服務,",
             "leveraged_fx,",
             "逾期未重評 1,",
-            "逾期未重評 1,符合資格",
+            "逾期未重評 1,目前匹配結果與原案評估不符",
             "投資期限：要求 至少 12 個月／客戶 尚未回答",
         ):
             with self.subTest(removed=target):
-                if target == "逾期未重評 1,符合資格":
+                if target == "逾期未重評 1,目前匹配結果與原案評估不符":
                     bad = doc.replace(target, "逾期未重評 1")
                 else:
                     bad = doc.replace(target, "", 1)
