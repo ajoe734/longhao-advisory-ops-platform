@@ -80,10 +80,10 @@ index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..fd05683f6ffacf365ba7fa29c9619905
          from workers.tasks.crm.consumer import M10EventConsumer
 diff --git a/apps/api/src/modules/crm/postgres_repository.py b/apps/api/src/modules/crm/postgres_repository.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e0a4d6e19e644dbcfa1c74ecaf201bfd91747ce
+index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4fb05bbfb0
 --- /dev/null
 +++ b/apps/api/src/modules/crm/postgres_repository.py
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,493 @@
 +"""M10 relational unit of work. The host binds each service and worker to one tenant."""
 +from __future__ import annotations
 +
@@ -179,7 +179,12 @@ index 0000000000000000000000000000000000000000..1e0a4d6e19e644dbcfa1c74ecaf201bf
 +                        AND has_table_privilege(c.oid,'INSERT')
 +                        AND (t.name='core.audit_event' OR has_table_privilege(c.oid,'SELECT'))
 +                        AND (t.name<>ALL(%s::text[]) OR has_table_privilege(c.oid,'UPDATE'))
-+                        AND EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid AND polname='tenant_isolation'))
++                        AND EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid AND polname='tenant_isolation'
++                                    AND polpermissive AND polcmd='*'
++                                    AND pg_get_expr(polqual,polrelid)='(tenant_id = core.current_tenant_id())'
++                                    AND pg_get_expr(polwithcheck,polrelid)='(tenant_id = core.current_tenant_id())')
++                        AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid AND polpermissive
++                                        AND polname <> 'tenant_isolation'))
 +                        AND EXISTS (SELECT FROM pg_policy WHERE polrelid='core.audit_event'::regclass
 +                                    AND polname='m10_own_audit' AND NOT polpermissive) AS ok
 +                    FROM unnest(%s::text[]) t(name) JOIN pg_class c ON c.oid=t.name::regclass
@@ -311,6 +316,7 @@ index 0000000000000000000000000000000000000000..1e0a4d6e19e644dbcfa1c74ecaf201bf
 +        require(table in _MUTABLE)
 +        if cas is not None:
 +            key["version"] = cas
++
 +        def clauses(names, sep):
 +            return sql.SQL(sep).join(sql.SQL("{}=%s").format(sql.Identifier(k)) for k in names)
 +        stmt = sql.SQL("UPDATE {} SET {} WHERE {}").format(name, clauses(values, ","), clauses(key, " AND "))
@@ -363,7 +369,11 @@ index 0000000000000000000000000000000000000000..1e0a4d6e19e644dbcfa1c74ecaf201bf
 +        for row in self.table("crm.source_signal_receipt"):
 +            signal = decode(row["signal_snapshot"])
 +            require(type(signal) is p.SourceSignal and signal.id == row["id"] == row["source_event_id"])
-+            require(signal.source == row["source_code"] and signal.customer_id == row["customer_id"])
++            require(signal.source == row["source_code"] and signal.customer_id == row["customer_id"]
++                    and signal.condition == row["condition_code"] and signal.occurred_at == row["occurred_at"]
++                    and signal.consent_granted == row["consent_granted"]
++                    and signal.consent_purpose == row["consent_purpose"]
++                    and signal.consent_evidence_id == row["consent_evidence_id"])
 +            signals[signal.id] = signal, row["generation_id"]
 +            if row["finalized"]:
 +                state.source_signal_receipts[t, signal.source, signal.id] = row["generation_id"]
@@ -444,7 +454,8 @@ index 0000000000000000000000000000000000000000..1e0a4d6e19e644dbcfa1c74ecaf201bf
 +                    require(old.created_at == obj.created_at)
 +                if cls is d.Opportunity and key in state.source_assignments:
 +                    # _assign copies the parent contract id from a signal, not a service id.
-+                    data["source_contract_id"] = data.pop("contract_service_id")
++                    data["source_contract_id"] = data["contract_service_id"]
++                    data["contract_service_id"] = None
 +                if cls is d.CrmWorkItem:
 +                    data.update(reason_code=obj.reason_code, reason_codes=list(obj.reason_codes),
 +                                evidence_refs=list(obj.evidence_refs), explanation=Jsonb({"origin": obj.suggestion_origin}))
@@ -462,9 +473,10 @@ index 0000000000000000000000000000000000000000..1e0a4d6e19e644dbcfa1c74ecaf201bf
 +                        data["qualifying_activity_id"] = activity
 +                self.save(table, _identity(obj), data, update=old is not None, cas=old.version if old else None)
 +        for name in _PROJECTIONS:
-+            for (_, identifier), old, obj in _changes(getattr(before, name), getattr(state, name)):
-+                self.save("crm.runtime_projection", {"collection": name, "object_id": identifier},
-+                          {"codec_version": VERSION, "value": Jsonb(encode(obj))}, update=old is not None)
++            prior = getattr(before, name)
++            for key, _, obj in _changes(prior, getattr(state, name)):
++                self.save("crm.runtime_projection", {"collection": name, "object_id": key[1]},
++                          {"codec_version": VERSION, "value": Jsonb(encode(obj))}, update=key in prior)
 +        self._save_sources(before, state)
 +        self._save_metadata(before, state)
 +

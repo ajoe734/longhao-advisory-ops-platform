@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import fields, replace
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 import time
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 from psycopg import errors, sql
@@ -46,6 +47,7 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.synthetic_seed import Seeder, iso
 from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import PlatformError
 from modules.crm import automation as a, domain as d, plugin, source_policy as p, storage_codec as codec
 from modules.crm.ports import FakeEvidencePort
 from modules.crm.postgres_repository import PostgresRepository, TenantRepository
@@ -383,7 +385,8 @@ def test_http_source_assignment_contact_close_and_recovery(pg):
 def populated(state):
     """Synthetic entity graph, including fields that the public routes never expose."""
     t, at, later = SEEDED, NOW, NOW + timedelta(days=3)
-    app, contract, entitlement, case, source, linked, generation = (uid() for _ in range(7))
+    contract = "cbec69c7-a0a2-5523-8e6f-7f5b5bf9d471"
+    app, entitlement, case, source, linked, generation = (uid() for _ in range(6))
     original = next(iter(state.marketing_attributions.values()))
     prior = next(iter(state.opportunities.values()))
     attribution = d.MarketingAttribution(uid(), t, 1, at, at, CUSTOMER, "web", at, "a"*64,
@@ -518,6 +521,19 @@ def race(action):
         return list(pool.map(worker, (0, 1)))
 
 
+def check_generation_audits(state, command_results):
+    # The composed HTTP middleware also ticks M10's self-consumer after each POST.
+    assert [e.result for e in state.audit_events if e.action == "m10.generate_crm_source"] == command_results
+    assert Counter(e.action for e in state.audit_events) == {
+        "m10.generate_crm_source": len(command_results),
+        "m10.consume.crm.opportunity_changed": 2, "m10.consume.crm.source_generation_recorded": 1,
+    }
+    assert Counter(e.result_code for e in state.inbox.values()) == {
+        "opportunity_change_acknowledged": 2, "source_generation_acknowledged": 1,
+    }
+    assert {e.event_id for e in state.inbox.values()} == {e.event_id for e in state.outbox.values()}
+
+
 def test_two_hosts_same_key_then_competing_versions(pg):
     with host(pg) as one, host(pg, injected=True) as two:
         clients = [one, two]
@@ -525,7 +541,8 @@ def test_two_hosts_same_key_then_competing_versions(pg):
                                       {"number": 1}, '"1"', key="m10-concurrent-source"))
         assert results[0].body == results[1].body
         state = pg.repo.for_tenant(TENANT).snapshot()
-        assert len(state.source_generations) == len(state.idempotency) == len(state.audit_events) == 1
+        assert len(state.source_generations) == len(state.idempotency) == 1
+        check_generation_audits(state, ["succeeded"])
         assert len(state.source_decisions) == 3 and len(state.opportunities) == 2
         assert len(state.outbox) == 3
         row = next(r for r in results[0].body["decisions"] if r["reason"] == "assigned")
@@ -658,7 +675,7 @@ def test_interrupted_backend_recovers_once(pg):
         assert generate(s, "S07", key=key).body == generate(s, "S07", key=key).body
     state = pg.repo.for_tenant(TENANT).snapshot()
     assert len(state.source_generations) == len(state.idempotency) == 1
-    assert [event.result for event in state.audit_events] == ["rejected", "succeeded"]
+    check_generation_audits(state, ["rejected", "succeeded"])
 
 
 @pytest.mark.parametrize("tenant", [None, OTHER])
@@ -724,6 +741,10 @@ def test_wrong_database_role_and_lost_rls_reject_every_access(pg):
     with pytest.raises(d.DependencyUnavailableError):
         repo.snapshot()
     pg.admin("ALTER TABLE crm.source_contact FORCE ROW LEVEL SECURITY")
+    pg.admin("CREATE POLICY fixture_allow ON crm.opportunity USING (true)")
+    with pytest.raises(d.DependencyUnavailableError):
+        repo.snapshot()
+    pg.admin("DROP POLICY fixture_allow ON crm.opportunity")
     pg.admin("REVOKE INSERT ON crm.command_response FROM longhao_m10")
     with pytest.raises(d.DependencyUnavailableError):
         repo.atomic(lambda _: pytest.fail("must check grants before the callback"))
@@ -750,6 +771,18 @@ def test_host_rejects_mixed_authorities_and_synthetic_production(pg, monkeypatch
     with pytest.raises(RuntimeError, match="fake M10 adapters"):
         plugin.register(runtime)
     assert not runtime.routers
+
+
+def test_host_rejects_foreign_authenticated_principal(pg):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
+    principal = PERSONAS_BY_KEY["sales"].principal()
+    request = SimpleNamespace(method="GET", url=SimpleNamespace(path="/api/v1/crm/worklists"), headers={})
+    resolver = plugin._context_resolver(runtime, pg.repo.for_tenant(TENANT).tenant)
+    runtime.authenticator = SimpleNamespace(authenticate=lambda _: principal)
+    assert resolver(request).tenant_id == TENANT
+    runtime.authenticator = SimpleNamespace(authenticate=lambda _: replace(principal, tenant_id=UUID(OTHER)))
+    with pytest.raises(PlatformError):
+        resolver(request)
 
 
 def test_missing_database_access_returns_503_and_no_fallback(pg):

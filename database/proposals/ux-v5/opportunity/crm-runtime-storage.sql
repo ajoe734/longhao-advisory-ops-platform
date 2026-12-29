@@ -27,6 +27,15 @@ ALTER TABLE crm.opportunity
   ADD COLUMN IF NOT EXISTS claim_assignment_id uuid,
   ADD COLUMN IF NOT EXISTS owner_since timestamptz,
   ADD COLUMN IF NOT EXISTS source_contract_id uuid;
+DO $source_contract$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='crm.opportunity'::regclass
+                 AND conname='fk_m10_source_contract') THEN
+    ALTER TABLE crm.opportunity ADD CONSTRAINT fk_m10_source_contract
+      FOREIGN KEY (tenant_id, source_contract_id) REFERENCES contract.contract(tenant_id, id);
+  END IF;
+END
+$source_contract$;
 ALTER TABLE crm.activity
   ADD COLUMN IF NOT EXISTS promise_review text,
   ADD COLUMN IF NOT EXISTS owner_since timestamptz;
