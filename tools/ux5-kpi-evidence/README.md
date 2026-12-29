@@ -26,7 +26,7 @@
 python3 -B tools/ux5-kpi-evidence/run_kpi.py --sources --component
 ```
 
-本機以上依序 Python 11 項、Node 2 項通過，另有 S01 synthetic source controls passed 與含正式元件的 Node 3 項通過，退出 0。來源使用 DEV-25 的 _build_s01_six_outcome_cohort，拒絕替換宿主 constructor。固定建置起點 12/10 04:00 UTC，建置期間保留事件先後（全凍結導致 M10 422 evidence_insufficient）。三次查詢各凍在 CLOCKS 所示時間。正式 create_app、TestClient、記憶體合成來源。DEV-24 成本 port 保持宿主原狀。DEV-26/27 的 _extended_service 只做擴充政策與沖回前後對照，未套 remaining-contracts.patch。v4_published 為 ux4-kpi-v2，擴充版本見 EXTENDED。沒有正式外部供應端或 PG 驗證。
+本機以上依序 Python 14 項、Node 2 項通過，另有 S01 synthetic source controls passed 與含正式元件的 Node 3 項通過，退出 0。來源使用 DEV-25 的 _build_s01_six_outcome_cohort，拒絕替換宿主 constructor。固定建置起點 12/10 04:00 UTC，建置期間保留事件先後（全凍結導致 M10 422 evidence_insufficient）。三次查詢各凍在 CLOCKS 所示時間。正式 create_app、TestClient、記憶體合成來源。DEV-24 成本 port 保持宿主原狀。DEV-26/27 的 _extended_service 用於擴充政策、沖回前後對照及正式比較控制，未套 remaining-contracts.patch。v4_published 為 ux4-kpi-v2，擴充版本見 EXTENDED。沒有正式外部供應端或 PG 驗證。
 
 同庫 PR 觸發 Chrome 與 Windows headed Edge 各自獨立世界。下載同輪 kpi-chrome-* 及 kpi-msedge-*，各保留 console.txt、product/evidence 下 world.json、early/mature/after.json、原始 PNG 與 receipt.json。用 Actions 日誌的 Receipt SHA256 各自作外部錨點。逐列看 result、reason、missing、controls、text、before/after 及 http 的身分、路徑、查詢、版本、鍵、本文與回應，不存授權標頭。failed 或 not_run 皆退出非零，即使原件完整。配對驗證命令如下。
 
@@ -109,7 +109,23 @@ A 的兩份原件各經 verify 核對後，日誌會先輸出 KPI_RECORD，再�
 
 公開 ZIP API 回傳 401，以上 ZIP 摘要取自 Actions metadata。未在 VM 下載或執行 --pair，請獨審以 52426986492-1、A 及下列 receipt 摘要核對兩包、逐張核圖及檢視各失敗列原因。不得沿用前輪或視為產品通過。
 
-```kpi-record
+```json
 {"channel":"chrome","round":"52426986492-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"6663c33de45c4351fc529a884c77c497f65b3a70","receipt":"98f2fc521427afc7705540e2802179d5d350916e3600ed2fc7c397aa908ea769","rows":[["E01","passed"],["N01-1","passed"],["N01-2","failed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-5","failed"]]}
 {"channel":"msedge","round":"52426986492-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"6663c33de45c4351fc529a884c77c497f65b3a70","receipt":"d99dc474c4a2108706ff324a762223c8789b0fbd680c6d96e615fb987316ec78","rows":[["E01","passed"],["N01-1","passed"],["N01-2","failed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-5","failed"]]}
 ```
+
+## Claude 退修 312d2f40fa373ca79c45f071a2f61332cf6e809a
+
+上一節為歷史收據。原 A 與 B 已由 Claude 核對，原 A 不能沿用。產品仍固定 04403c090d633c0a865cdd1f23fa7d3928461351。本次沿 #701 原分支修正工具和測試，保留合併基準 640649903569935fa3451967f363dddb0c3f2010。workflow、正式產品、資料庫及既有契約均未改。
+
+|觸發情境|原版實測與依據|本次修正及驗證|
+|---|---|---|
+|1 觀察期不可比|Claude compare_probe.py 與本機重跑都見七日對一日、缺來源版本、同分層及成熟資料。只改日數仍缺後三項|4b591033 的 propose 改 12/19 至 12/20（迄日不含）。observation_wave 透過 M10 generate 在同世界以新訊號、客戶及同意證據建立第二批六筆。12/28 取兩批各自摘要、明細與帳務。compare_control 只替代工作讀取端，使用 DEV-26 的 _extended_service，正式 ImprovementHandoff.compare 等長 comparable，改回 12/26 則 not_comparable 且列出期間長度原因|
+|2 成本情境互斥|Claude mutate.py 與本機重跑把 mature 改為完整收入成本，N01-2 通過即遭 E02 拒絕。service.py 的完整帳務會算出貢獻|4ed84aa7 的 E02 與 dispatch 綁 12/18 缺口，replenished 及 N01-2 在 12/28 各自重開財務畫面，保存快照及明細，重查同一基期。未提供完整清冊仍失敗|
+|3 錯母體、時間與帳務來源誤放行|同一 mutate.py 重現 renewal_rate 與 S05、12/18 比較、2025 派補都能通過該列|write_evidence 核對 N01-4 及後續送出之 Selection、M10、六筆之一、觀察期，派補核對 M14 和基期快照。validate_sources 核六筆觀察期指派與基期互斥、同群組、規則及來源版本。validate_row 核對比較身分、工作、時間、指標、單位、前後值及差額。accounting 核兩期 M14 分錄、非 MOCK 分攤來源及版本、截止時間、政策狀態、幣別與貢獻算式|
+
+舊版定位命令（審查暫存目錄僅供追溯）為 python3 -B /tmp/kpi28-B.eCKcKI/mutate.py 及 PYTHONPATH=/tmp/kpi28-deps python3 -B /tmp/kpi28-B.eCKcKI/compare_probe.py，退出 0。永久回歸用本頁重跑段。64f7072580febeeb32392d54ee5c168cca85bf10 的 test_receipt.CompleteReceipt 用合成 HTTP、畫面文字與 PNG 檔頭測正式 verify，16 列 passed 回傳 complete=True。逐欄竄改重算清單及收據摘要仍拒絕。合成測試只證明驗證器路徑可達。
+
+母卡 UX5-KPI W05/W06 尚需接正式改善、派補與回讀。ComparisonResult 沒有回傳 selection、兩期名單、指標版本、來源與規則版本、帳務明細及品質四項。rule_conversion_rate 的 policy_state 可為 null。工具以同輪獨立來源快照交叉核對，無法證明比較回應自身綁定這些欄位。正式契約及 ComparisonSummary 仍須補齊。第二批只有成熟未轉換指派，沒有觀察期正式收入及成本清冊。兩期完整帳務、真實寫入、實際衝突與原鍵恢復仍待來源及宿主接通。治理核定及兩項母卡驗收維持未登錄。
+
+本次 64f70725 依上方重跑段執行 Python 14、Node 2、--sources --component 之正式比較正反例與 Node 3 項，全部退出 0，無跳過。
