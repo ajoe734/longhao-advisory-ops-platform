@@ -1666,26 +1666,69 @@ def _subscribed_request(desk):
 
 @pytest.mark.parametrize("failure", [1, 2])
 def test_retry_readability(desk, monkeypatch, failure):
+    _check_readability_fault(desk, monkeypatch, failure, timeout=True)
+
+
+@pytest.mark.parametrize("failure", [1, 2])
+def test_digest_mismatch_stays_suppressed(desk, monkeypatch, failure):
+    _check_readability_fault(desk, monkeypatch, failure, timeout=False)
+
+
+def _check_readability_fault(desk, monkeypatch, failure, *, timeout):
+    from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _MutableClock
+
     _, version, access, request = _subscribed_request(desk)
+    repository = desk.world.modules["M09"].repository
+    channel = desk.world.service("M09", "channel_send")
+    send = channel.send
+    sends = []
+    jobs_at_fault = []
     read = access.content_sha256
     calls = 0
+
+    def observe_send(channel, destination, key, digest):
+        sends.append((calls, key, digest))
+        return send(channel, destination, key, digest)
 
     def intermittent(*args):
         nonlocal calls
         calls += 1
         if calls == failure:
-            raise TimeoutError()
+            jobs_at_fault.extend(repository.snapshot().jobs.values())
+            if timeout:
+                raise TimeoutError()
+            return "0" * 64
         return read(*args)
 
     with monkeypatch.context() as patch:
+        patch.setattr(channel, "send", observe_send)
         patch.setattr(access, "content_sha256", intermittent)
         assert desk.answer(version, request) == "accepted"
-    assert calls >= failure
-    for _ in range(6):
-        desk.world.tick()
+        assert calls >= failure
+        # Let the first M09 retry become due without sleeping or expiring a lost lease.
+        clock = _MutableClock()
+        patch.setattr(desk.world.service("M09", "service"), "_clock", clock)
+        clock.advance(3)
+        for _ in range(6):
+            desk.world.tick()
     assert desk.count() == (1, 1, 1)
+    state = repository.snapshot()
+    row, = state.deliveries.values()
+    if failure == 1:
+        assert not jobs_at_fault
+    else:
+        original, = jobs_at_fault
+        current, = state.jobs.values()
+        assert current.id == original.id and current.message_id == original.message_id == row.id
+    if not timeout:
+        assert row.status == "suppressed" and row.suppression_reason == "report_not_readable"
+        assert not sends
+        return
     desk.get(f"/member/reports/{version['id']}/access", "member-a")
     _check_receipts(desk, version)
+    (checks, key, digest), = sends
+    assert checks > failure
+    assert (key, digest) == (row.provider_idempotency_key, row.rendered_sha256)
 
 
 @pytest.mark.parametrize("stop", [None, "revoked", "replaced", "damaged"])
