@@ -120,3 +120,51 @@ def test_sql_parse_does_not_establish_concurrency(tmp_path):
     assert b.classify(tmp_path, row)[0] == "passed"
     row["observed"]["loser"] = "57014"
     assert b.classify(tmp_path, row)[0] == "failed"
+
+
+def test_gate(packet):
+    _, _, inventory = packet
+    expected = b.known_defects()
+    rows = []
+    for item in inventory:
+        key = item["variant"], item["group"], item["case"]
+        status, detail = expected.get(key, ("passed", "ok"))
+        rows.append(dict(**item, status=status, detail=detail))
+    assert b.verdict(rows, False) == 1
+    assert b.verdict(rows, True) == 0
+    with pytest.raises(ValueError, match="94"):
+        b.verdict(rows[:-1], True)
+    for before, changes, code in [
+        ("failed", {"detail": "TimeoutError: different selector"}, 4),
+        ("failed", {"status": "passed"}, 4),
+        ("not_run", {"status": "failed"}, 4),
+        ("passed", {"status": "failed"}, 4),
+        ("passed", {"status": "collector_error"}, 2),
+    ]:
+        damaged = deepcopy(rows)
+        next(row for row in damaged if row["status"] == before).update(changes)
+        assert b.verdict(damaged, True) == code
+
+
+def test_cli_rejection(packet, monkeypatch, tmp_path):
+    out, ctx, _ = packet
+    for folder in (out, tmp_path):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "run_bonus.py",
+                "verify",
+                str(folder),
+                "--tool",
+                ctx["tool"],
+                "--run",
+                "42",
+                "--attempt",
+                "1",
+                "--digest",
+                "0" * 64,
+                "--check-known-defects",
+            ],
+        )
+        assert b.main() == 3

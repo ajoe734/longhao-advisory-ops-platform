@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -810,7 +811,6 @@ def http_status(raw):
 
 
 def classify(folder, raw):
-    import re
 
     group = raw["group"]
     name = raw["case"]
@@ -1039,7 +1039,7 @@ def verdict(rows, gate):
 def main():
     try:
         return run()
-    except (Exception, SystemExit) as exc:
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - CLI rejection boundary
         if isinstance(exc, SystemExit) and exc.code == 0:
             return 0
         traceback.print_exc()
