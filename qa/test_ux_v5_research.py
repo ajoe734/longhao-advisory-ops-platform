@@ -1430,7 +1430,7 @@ def test_repair_reading_outage(desk, monkeypatch):
     _, version = desk.ready(decision_handoff(desk.client))
     assert desk.answer(version, desk.sign(version).json()) == "accepted"
     evidence = desk.outcome(version)["signature"]["evidence"]
-    for error in (TimeoutError(), DependencyUnavailableError("synthetic outage")):
+    for error in (TimeoutError(), ConnectionError(), DependencyUnavailableError("synthetic outage")):
         def unavailable(*args):
             raise error
 
@@ -2088,3 +2088,59 @@ def test_scope_committed_retry(desk, monkeypatch, fault):
     assert len(retry.json()["versions"]) == 2 and len(desk.world.modules["M08"].repository.snapshot().versions) == 1
     assert desk.client.post(request.url, headers=request.headers,
                             json={**json.loads(request.content), "rationale": "更換理由"}).status_code == 409
+
+
+@pytest.mark.parametrize("field", ["rationale", "action", "valid_from", "valid_until"])
+def test_recovery_rejects_changed_advice(desk, field):
+    _, version, _, request = _subscribed_request(desk)
+    world = desk.world
+    tenant, advice = world.tenant_id, version["recommendation_version_ids"][0]
+    bundles = world.service("M08", "report_bundles")
+    bundles.fail(tenant, version["id"], advice, "timeout")
+    assert desk.answer(version, request) == "accepted" and desk.count() == (1, 1, 0)
+    replacement = world.service("M08", "service").content_assets.store(tenant, "合成替代理由")
+
+    def restore(state):
+        row = state.versions[tenant, advice]
+        if field == "rationale":
+            row.rationale_asset_id, row.content_sha256 = replacement.asset_id, replacement.sha256
+        elif field == "action":
+            row.action = "exit"
+        else:
+            setattr(row, field, getattr(row, field) - timedelta(hours=1))
+        for job in state.jobs.values():
+            job.next_attempt_at = None
+
+    world.modules["M08"].repository.atomic(restore)
+    bundles._failures.clear()
+    for _ in range(5):
+        world.tick()
+    assert desk.count() == (1, 1, 0)
+    assert not world.modules["M09"].repository.snapshot().deliveries
+    desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403)
+
+
+def test_receipts_during_read_outage(desk, monkeypatch):
+    from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _send_signed_receipt
+    from qa.test_ux_v5_decision import notify
+
+    _, version, access, request = _subscribed_request(desk)
+    assert desk.answer(version, request) == "accepted"
+    row, = desk.world.modules["M09"].repository.snapshot().deliveries.values()
+    for status in ("accepted", "sent", "delivered"):
+        if status != "accepted":
+            _send_signed_receipt(desk.seed, row.to_api([]), provider_status=status)
+        with monkeypatch.context() as patch:
+            patch.setattr(access, "content_sha256", lambda *_: None)
+            outcome = desk.outcome(version)
+            assert outcome["reading"]["state"] == "blocked"
+            item, = outcome["delivery"]["items"]
+            assert item["state"] == ("delivered" if status == "delivered" else "in_progress")
+    inbox = desk.world.service("M05", "delivery_decisions")
+    event, = inbox.repository.read(lambda store: [case.event for case in store.cases.values()])
+    notify(desk.world, event, "withdrawn")
+    assert inbox.apply_source_notices() == 1
+    outcome = desk.outcome(version)
+    assert outcome["reading"]["state"] == "blocked" and outcome["blocker"]["open"] == "decision"
+    assert outcome["delivery"]["items"][0]["state"] == "delivered"
+    desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403)

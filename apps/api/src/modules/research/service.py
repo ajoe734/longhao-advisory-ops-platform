@@ -518,20 +518,22 @@ class ResearchWorkbench:
         return [record for asset in tuple(self.world.assets.values()) if asset.label == label
                 for record in [json.loads(asset.content)] if record["case_id"] == case.id]
 
-    def _assignment_version(self, case) -> int:
+    def _assignment(self, case):
         # Only successful assignments start a new handover. Answers and other case
         # changes advance the case version without invalidating this confirmation.
         return self._binding("M06").repository.read(lambda state: max((
-            row.aggregate_version for row in state.idempotency.values()
+            row for row in state.idempotency.values()
             if row.tenant_id == case.tenant_id and row.operation == "assign_review_case"
             and not row.error and row.response_value["id"] == case.id
             and row.aggregate_version is not None and row.aggregate_version <= case.version
-        ), default=0))
+        ), key=lambda row: row.aggregate_version, default=None))
 
     def _takeover(self, case, version) -> dict[str, Any]:
         """A new analyst answers for the version in use only after confirming it. Earlier reviews stay as reference."""
-        mine = version is None or case.assignee_id in (None, version.created_by)
-        assignment = self._assignment_version(case)
+        latest = self._assignment(case)
+        assignment = latest.aggregate_version if latest else 0
+        mine = (version is None or case.assignee_id is None or
+                (case.assignee_id == version.created_by and (not latest or latest.completed_at <= version.created_at)))
         confirmed = next((row for row in reversed(self._records(TAKEOVER, case)) if version is not None
                           and row.get("assignment_version") == assignment
                           and row["actor_id"] == case.assignee_id and row["version_id"] == version.id
@@ -1305,7 +1307,8 @@ class ResearchWorkbench:
             elif name == "confirm_takeover":
                 if body["report_version_id"] != current.id:
                     raise PlatformError(412, "RESEARCH_VERSION_STALE", "目前版本已更新，請重新檢視後確認。")
-                label, record = TAKEOVER, {"assignment_version": self._assignment_version(scope.case),
+                latest = self._assignment(scope.case)
+                label, record = TAKEOVER, {"assignment_version": latest.aggregate_version if latest else 0,
                                            "version_id": current.id, "bundle_manifest_sha256": current.bundle_manifest_sha256,
                                            "note": body["note"], "confirmed_at": now}
             else:
@@ -1431,6 +1434,13 @@ class ResearchWorkbench:
             )
             if prior:
                 return deepcopy(prior[1]), prior[2], True
+            report_key = f"research-publication-report:{fingerprint}"
+            if replay_key in self._pending_views:
+                # The response may have been lost after M07 committed both links.
+                receipt = self._binding("M07").repository.read(lambda state: state.idempotency.get(
+                    (*replay_key[:2], "create_report_version", report_key)))
+                if receipt and not receipt.error and receipt.response_value["report_id"] == report.id:
+                    return self._committed_view(principal, scope, replay_key, fingerprint, receipt.response_value["id"])
             if expected != self._etag(scope, report):
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
             if report.current_version_id != version.id or not version.research_intake_only:
@@ -1540,15 +1550,14 @@ class ResearchWorkbench:
                     **({"common_reading": body["common_reading"]} if body.get("common_reading") else {}),
                     "valid_from": body["valid_from"], "valid_until": body["valid_until"],
                     "supersedes_version_id": version.id,
-                }, expected_version=report.version, idempotency_key=f"research-publication-report:{fingerprint}", link_recommendations=link_recommendations,
+                }, expected_version=report.version, idempotency_key=report_key, link_recommendations=link_recommendations,
                     correlation_id=correlation)).data
             except TimeoutError as exc:
+                self._pending_views[replay_key] = fingerprint
                 raise PlatformError(503, "RESEARCH_PUBLICATION_LINK_UNCONFIRMED", "建議版本待確認，請重試原操作。", retryable=True) from exc
             except (DomainError, PublicationDomainError) as exc:
                 raise PlatformError(exc.status, exc.code, "正式發布範圍未被接受。", retryable=exc.retryable) from exc
-            value, etag = self._view(principal, scope, formal["id"])
-            self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
-            return value, etag, False
+            return self._committed_view(principal, scope, replay_key, fingerprint, formal["id"])
 
     @staticmethod
     def _report_instrument_type(report) -> str:
