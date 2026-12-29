@@ -21,6 +21,25 @@
 | 多連線、重啟與識別碼切換 | `PostgresRepository.execute`、`Transaction.execute_referral`、`verified_aliases` 及 `save_referral` 延用原 receipt 鎖、計畫鎖和 CAS。`core.idempotency_record` 是正式回執表。每次決策同交易寫歷程、稽核與 outbox | A 離線套用正式編號 migration 及 M13 提案，查核強制 RLS 旗標與 12 項拒絕。`test_postgres_restart` 使用兩條連線競爭收件與判定、提交故障回滾、子行程重播及舊資料對照 | VM 略過多連線，須以同 SHA 的 hosted 執行結果驗收。離線檢查無法證明並行與 RLS 可見性 |
 | 同候選 CI、獨審及外部驗收 | 依協作規範第 0.7 節的 owner → Claude → candidate lifecycle 辦理 | 檢查命令與實跑數見下節。初輪未有 Claude 退修項，後續同卡按觸發情境逐項追加 | 快速與完整 CI、審查結論依同 SHA 機器紀錄。母卡外部驗收另計 |
 
+## Claude 首輪退修與接回
+
+原候選 [PR #722](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/722) `693ceeb0de783a56b0cf961d45e09fa7291c0aba` 保留。此次依派工從該提交接續在 `codex2/ux5-service-dev-22`，F1 檢查點 `d65a39fb4e8fa6fdfbc55edd6ee2fe461068b82b`，F2 及完整程式檢查點 `aebc69139db5d56937431f76c37a1309b13f82e6`。候選包含本文件，完整 SHA 以本卡交審及新 PR head 核對。原母卡與共用接線仍待接回。
+
+| 觸發與來源 | 定位與修正 | 重現與驗證 | 未驗項 |
+| --- | --- | --- | --- |
+| F1 內稽查閱轉交或重開事件後服務統計失效 | 補丁內 `analytics/module_facts.py:M13_READ_ONLY_AUDIT_ACTIONS` 增列 `get_audit_referral_events`。保留 M13 用途授權及成功稽核。兩個回歸案例均列入 `test_isolated_host` 必跑清單 | 舊候選套補丁後，首次查閱令 assigned v2、reopened v5 均退成 `(1, None, None, None)`，兩案失敗。F1 後兩案通過。每次查閱、收件、同鍵重送均新增本人同案同版本成功紀錄，重建結果、客訴率及首次解決率的完整 Dataset 不變。重開案另核對首次解決樣本的案件狀態與分類 | 指標對外開放仍屬分析模組 |
+| F2 不存在或他租戶的 accept／reject | `ServiceReferralService._execute_triage_command` 在授權及命令匯流排版本檢查後，僅遇 stale 時以當前租戶重查，查無則依契約 §4.3 回 404。保留同租戶既有資料的 412 和冪等衝突 409 | F1 後正式 ASGI 舊判定以 If-Match 1 跨租戶接受回 412，嚴格斷言失敗。F2 後兩種目標乘兩種動作皆回 `404 AUDIT_SERVICE_REFERRAL_NOT_FOUND`，領域跨租戶零異動與版本拒絕通過 | 本機以記憶體宿主驗證，PG16 另驗 |
+
+分類讀取端核對涵蓋 `_inspect_annual_review_corrections` 與 `_reconstruct_m13_case_at_cutoff` 共用的唯讀集合。互動、發送、履約、年度回顧及首次解決的其他稽核索引只選指定異動。分析以轉交通知交叉核對版本，重開由原命令及 SLA 證據重建。M13 消費轉交，M14 消費轉交與重開，均由 `test_notice_consumers` 檢查新版、缺遮罩及舊版轉交。查閱本身沒有新增通知。
+
+依下方 A 建立隔離副本，以 Python 3.12.3、pytest 9.2.0 執行。舊版重現僅覆蓋新版測試檔。以下使用 `export PYTHONPATH=.:apps/api/src`。
+
+- `python3 -m pytest -q --tb=short tests/modules/audit/test_ux5_service_referral.py -k preserve_service_metrics`，舊版退出 1，F1 退出 0。
+- `python3 -m pytest -q --tb=short tests/modules/audit/test_ux5_service_referral_integration.py::test_mounted_routes`，F2 前退出 1。追加 `tests/modules/audit/test_ux5_service_referral.py -k 'mounted_routes or cross_tenant_auditor or stale_version'`，F2 後 3 過，退出 0。
+- `python3 -m pytest -q --tb=short tests/modules/analytics -k 'm13 or complaint or first_contact or fcr'`，5 過、2 預期失敗、394 未選，退出 0。G12a／G12b 的既有 strict xfail 涉及預設 v4 指標清單，不計通過。
+- 補丁在本分支及 `origin/dev` 的 `7bc0bb7529976f23c37b344bb8d3582cda8e5991` 乾淨副本均通過 `git apply --check`。本輪未更動 SQL、畫面或事件契約。未重跑全平台套件、瀏覽器或真實供應商驗收，原候選 CI 不沿用。
+- 在 `aebc6913` 執行 A 的封裝命令加 `-rs`，退出 0。外層 1 過，隔離內層 45 過、1 略過，含上述兩個必跑統計案例、ASGI、通知消費、React DOM、migration 位元組比對與 PG16 清單。僅 `test_postgres_restart` 限 hosted，待新候選完整 CI。
+
 ## 可重跑檢查
 
 使用合成身分、測試物件庫、身分目錄及其他外部依賴。命令、ASGI、React、資料表和 repository 均使用專案實作。Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、離線 PostgreSQL 16.2、Node 22.23.5。以下通過項目退出碼均為 0。
@@ -69,10 +88,11 @@ node --test --test-concurrency=1 tests/modules/audit/ux5-*.test.mjs
 
 ## 補丁及回退
 
-`project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch` 相對上述 `eae02b94`。須先使用本卡提交的稽核碼及測試，在乾淨隔離副本套用一次。共 30 個路徑，括號內各項為同目錄下的獨立檔案。
+`project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch` 相對上述 `eae02b94`。須先使用本卡提交的稽核碼及測試，在乾淨隔離副本套用一次。共 31 個路徑，括號內各項為同目錄下的獨立檔案。
 
 - `api/{build_contracts.py,openapi.yaml,operation-catalog.json,schema-index.json}`、`config/rbac-matrix.csv`、`mocks/fixtures.json`、`qa/test-catalog.json`。補登 8 操作驗收案例，保留 `NOT_RUN`。
 - `events/registry.json`、`events/examples/{support.case_escalated,support.case_reopened,audit.service_referral_changed}.v1.json`、`events/schemas/{support.case_escalated,support.case_reopened,audit.service_referral_changed}.v1.schema.json`。
+- `apps/api/src/modules/analytics/module_facts.py` 由分析模組持有者隨 M13 來源讀取一起接回，避免把稽核查閱視為案件異動。
 - `apps/api/src/modules/service_cases/{case_context,domain,http,plugin,postgres_repository,service}.py`、`workers/tasks/{service_cases/consumer.py,finance_control/consumer.py,service_referral_events.py}`。新增通知不代表人工已接收。舊版轉交通知可讀，不能靠 outbox 的 event_id 推算服務事件 ID。升級時先部署相容消費端。
 - `apps/admin/src/features/service/{CaseContext.tsx,ServiceFulfillmentWorkbench.tsx,api.ts}`。原案件權限和共用選單保持不變。
 - `database/migrations/0011_audit_service_referral.sql` 與 `tests/modules/audit/test_ux5_population_schema.py`。前者逐位元組等於 `database/proposals/ux-v5/audit/service-referral-integration.sql`，只安裝一份。後者明列新增表與不同的租戶外鍵，保留既有表檢查。正式編號由資料庫 steward 確認。
