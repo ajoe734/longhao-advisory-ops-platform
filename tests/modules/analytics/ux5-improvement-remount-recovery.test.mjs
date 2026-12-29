@@ -65,7 +65,14 @@ async function mount(t, submit = () => ({ state: "unknown" }), { advanceAsOf = f
   let now = Date.parse("2026-12-31T16:00:00Z");
   window.fetch = async (url, init) => {
     if (init.method === "POST") {
-      if (url === "/api/v1/analytics/improvements/preview") return Response.json(snapshot);
+      if (url === "/api/v1/analytics/improvements/preview") {
+        return Response.json({
+          ...snapshot,
+          value: state.value ?? snapshot.value,
+          numerator: state.numerator ?? snapshot.numerator,
+          denominator: state.denominator ?? snapshot.denominator,
+        });
+      }
       assert.equal(url, "/api/v1/analytics/improvements/submit");
       lookups.push(init.headers["Analytics-Lookup-Only"]);
       ifMatches.push(init.headers["If-Match"]);
@@ -81,7 +88,13 @@ async function mount(t, submit = () => ({ state: "unknown" }), { advanceAsOf = f
     }
     const base = { mode: params.mode, metric_version: "v2", period: { start: params.period_start, end: params.period_end,
       as_of: selection.as_of, timezone: "Asia/Taipei" } };
-    const summary = { state: "complete", value: "0.5", numerator: "1", denominator: "2", observations: 2, pending: 0, gaps: [] };
+    const summary = {
+      state: "complete",
+      value: state.value ?? "0.5",
+      numerator: state.numerator ?? "1",
+      denominator: state.denominator ?? "2",
+      observations: 2, pending: 0, gaps: [],
+    };
     return Response.json(url.includes("/records") ? {
       ...base, metric: selection.metric, source_version: state.source_version, gaps: [], total: 2, next_offset: null,
       records: ["r1", "r2"].map((id,i) => ({ id, at: evidence[0].at, group: selection.group, state: "observed",
@@ -303,4 +316,50 @@ test("F2 as_of 前進時仍依來源換版、身分切換與 403 撤權隔離", 
   assert.equal(ui.button("以原提案查回並續辦"), undefined);
   assert.equal(ui.button("送出改善提案"), undefined);
   assert.equal(ui.sent.length, 2);
+});
+
+test("F7 找回未決原案時保留原快照與對應原值，確認後重開新快照顯示新值", async t => {
+  let attempt = 0;
+  const ui = await mount(t, () => {
+    attempt += 1;
+    return attempt === 1 ? { state: "unknown" } : { state: "confirmed", work_id: "imp-f7-1" };
+  }, { advanceAsOf: true });
+  const originalAsOf = ui.snapshot.selection.as_of;
+  const esc = text => text.replaceAll(".", "\\.");
+  assert.match(ui.form().textContent, new RegExp(esc(originalAsOf)));
+  assert.match(ui.form().textContent, /原值 0\.5 ratio（1 \/ 2）/);
+
+  await send(ui);
+  await until(() => ui.form().textContent.includes("結果未知"));
+
+  // Source values change and as_of advances before reopening.
+  Object.assign(ui.state, { value: "1", numerator: "2", denominator: "2" });
+  await ui.reopen();
+  const recoveredAsOf = ui.snapshot.selection.as_of;
+  assert.notEqual(recoveredAsOf, originalAsOf);
+  await until(() => ui.form().textContent.includes("結果未知"));
+  const recoveredText = ui.form().textContent;
+  assert.match(recoveredText, new RegExp(esc(originalAsOf)));
+  assert.match(recoveredText, /原值 0\.5 ratio（1 \/ 2）/);
+  assert.doesNotMatch(recoveredText, /原值 1 ratio（2 \/ 2）/);
+
+  // Lookup uses original payload/headers and keeps original snapshot/value while showing confirmed work.
+  await ui.click("以原提案查回並續辦");
+  await until(() => ui.form().textContent.includes("imp-f7-1"));
+  assert.equal(ui.sent.length, 2);
+  assert.deepEqual(ui.sent[1], ui.sent[0]);
+  assert.deepEqual(ui.lookups, [undefined, "true"]);
+  assert.deepEqual(ui.ifMatches, ['"7"', '"7"']);
+  assert.match(ui.form().textContent, new RegExp(esc(originalAsOf)));
+  assert.match(ui.form().textContent, /原值 0\.5 ratio（1 \/ 2）/);
+  assert.doesNotMatch(ui.form().textContent, /原值 1 ratio（2 \/ 2）/);
+
+  // Reopening under a newer as_of without clicking close renders a fresh editable proposal with new values.
+  await ui.reopen();
+  const freshAsOf = ui.snapshot.selection.as_of;
+  assert.notEqual(freshAsOf, recoveredAsOf);
+  assert.equal(ui.form().elements.measure.value, "");
+  assert.equal(ui.form().elements.measure.readOnly, false);
+  assert.match(ui.form().textContent, new RegExp(esc(freshAsOf)));
+  assert.match(ui.form().textContent, /原值 1 ratio（2 \/ 2）/);
 });

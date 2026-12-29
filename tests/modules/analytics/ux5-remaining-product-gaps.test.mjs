@@ -1200,6 +1200,7 @@ test("F2 DataGapDispatch retains unknown attempt and original key across advanci
   [...win.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
   await waitFor(() => [...win.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "以原鍵查回"), win.document, "lookup btn after advancing as_of");
   assert.equal([...win.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "派補資料來源"), false);
+  assert.equal(win.document.querySelector('select[name="gap_target"]').disabled, true);
   assert.equal(win.document.querySelector('input[name="gap_summary"]').value, "補跨快照成本清冊");
   assert.equal(win.document.querySelector('input[name="gap_summary"]').readOnly, true);
   [...win.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "以原鍵查回").click();
@@ -1258,3 +1259,170 @@ test("F2 DataGapDispatch retains unknown attempt and original key across advanci
   assert.equal([...win2.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "以原鍵查回"), false);
   assert.equal(calls2, 2);
 });
+
+test("F6 DataGapDispatch unlocks target selector after confirmed and allows dispatching a second gap across advancing as_of", async t => {
+  const metric = id => ({
+    id, title: id, source: "M13", formula: "f", denominator_label: "d", unit: "ratio",
+    state: "unavailable", value: null, numerator: null, denominator: null,
+    observations: 0, pending: 0, gaps: ["缺來源 " + id], source_version: "m13-v1", can_drill: true, groups: [],
+  });
+  const btn = (doc, label) => [...doc.querySelectorAll("button")].find(b => b.textContent === label);
+
+  // Case 1: Same snapshot — confirming the first gap keeps gap_target enabled so the second can be dispatched immediately.
+  {
+    const win = setupDom(t);
+    const doc = win.document;
+    let now = Date.parse("2026-12-31T16:00:00Z");
+    const fetcher = async url => {
+      const p = new URL(String(url), "https://example.invalid");
+      if (p.pathname.endsWith("/metrics") && !p.searchParams.get("as_of")) now += 60_000;
+      return Response.json({
+        period: { ...basePeriod, as_of: new Date(now).toISOString() },
+        mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+        metrics: [metric("complaint_rate"), metric("obligation_completion_rate")],
+      });
+    };
+    const calls = [];
+    const port = win.createDataGapHttpPort(async (_u, init) => {
+      calls.push(JSON.parse(init.body));
+      return Response.json({ state: "confirmed", work_id: "gap-" + calls.length });
+    }, { expected_version: 5 });
+    win.mount(fetcher, undefined, port);
+    await waitFor(() => btn(doc, "查資料缺口"), doc, "open gap same snapshot");
+    btn(doc, "查資料缺口").click();
+    await waitFor(() => doc.querySelector('[name="gap_owner_id"]'), doc, "owner input");
+    setValue(win, doc.querySelector('[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+    setValue(win, doc.querySelector('[name="gap_summary"]'), "補第一項");
+    await waitFor(() => btn(doc, "派補資料來源") && !btn(doc, "派補資料來源").disabled, doc, "send first enabled");
+    btn(doc, "派補資料來源").click();
+    await waitFor(() => doc.body.textContent.includes("gap-1"), doc, "gap-1 confirmed");
+    const sel = doc.querySelector('[name="gap_target"]');
+    assert.equal(sel.disabled, false);
+    assert.equal(doc.querySelector('[name="gap_summary"]').readOnly, true);
+    setValue(win, sel, "metric:obligation_completion_rate");
+    await waitFor(() => doc.querySelector('[name="gap_summary"]').readOnly === false, doc, "second target unlocked");
+    setValue(win, doc.querySelector('[name="gap_owner_id"]'), "22222222-2222-2222-2222-222222222222");
+    setValue(win, doc.querySelector('[name="gap_summary"]'), "補第二項");
+    await waitFor(() => btn(doc, "派補資料來源") && !btn(doc, "派補資料來源").disabled, doc, "send second enabled");
+    btn(doc, "派補資料來源").click();
+    await waitFor(() => doc.body.textContent.includes("gap-2"), doc, "gap-2 confirmed");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].metric, "complaint_rate");
+    assert.equal(calls[1].metric, "obligation_completion_rate");
+    assert.notEqual(calls[0].idempotency_key, calls[1].idempotency_key);
+  }
+
+  // Case 2: Advancing as_of — after confirming complaint_rate and re-applying, the second gap can be selected and dispatched with a new key.
+  {
+    const win = setupDom(t);
+    const doc = win.document;
+    let now = Date.parse("2026-12-31T16:00:00Z");
+    const fetcher = async url => {
+      const p = new URL(String(url), "https://example.invalid");
+      if (p.pathname.endsWith("/metrics") && !p.searchParams.get("as_of")) now += 60_000;
+      return Response.json({
+        period: { ...basePeriod, as_of: new Date(now).toISOString() },
+        mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+        metrics: [metric("complaint_rate"), metric("obligation_completion_rate")],
+      });
+    };
+    const calls = [];
+    const port = win.createDataGapHttpPort(async (_u, init) => {
+      calls.push(JSON.parse(init.body));
+      return Response.json({ state: "confirmed", work_id: "gap-" + calls.length });
+    }, { expected_version: 5 });
+    win.mount(fetcher, undefined, port);
+    await waitFor(() => btn(doc, "查資料缺口"), doc, "open gap advancing");
+    btn(doc, "查資料缺口").click();
+    await waitFor(() => doc.querySelector('[name="gap_owner_id"]'), doc, "owner input advancing");
+    setValue(win, doc.querySelector('[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+    setValue(win, doc.querySelector('[name="gap_summary"]'), "補第一項");
+    await waitFor(() => btn(doc, "派補資料來源") && !btn(doc, "派補資料來源").disabled, doc, "send first advancing");
+    btn(doc, "派補資料來源").click();
+    await waitFor(() => doc.body.textContent.includes("gap-1"), doc, "gap-1 confirmed advancing");
+
+    btn(doc, "套用").click();
+    await waitFor(() => !doc.querySelector('[name="gap_summary"]'), doc, "panel closed on reapply");
+    await waitFor(() => btn(doc, "查資料缺口"), doc, "reopen btn");
+    btn(doc, "查資料缺口").click();
+    await waitFor(() => doc.querySelector('[name="gap_summary"]'), doc, "reopened form");
+    const sel = doc.querySelector('[name="gap_target"]');
+    assert.equal(sel.disabled, false);
+    assert.equal(doc.querySelector('[name="gap_summary"]').readOnly, false);
+    setValue(win, sel, "metric:obligation_completion_rate");
+    setValue(win, doc.querySelector('[name="gap_owner_id"]'), "22222222-2222-2222-2222-222222222222");
+    setValue(win, doc.querySelector('[name="gap_summary"]'), "補第二項");
+    await waitFor(() => btn(doc, "派補資料來源") && !btn(doc, "派補資料來源").disabled, doc, "send second advancing");
+    btn(doc, "派補資料來源").click();
+    await waitFor(() => doc.body.textContent.includes("gap-2"), doc, "gap-2 confirmed advancing");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].metric, "complaint_rate");
+    assert.equal(calls[1].metric, "obligation_completion_rate");
+    assert.notEqual(calls[0].idempotency_key, calls[1].idempotency_key);
+    assert.ok(Date.parse(calls[1].as_of) > Date.parse(calls[0].as_of));
+  }
+});
+
+for (const outcome of ["confirmed", "conflict"]) {
+  test(`F6 DataGapDispatch ${outcome} economics gap unlocks on newer as_of with changed gap text`, async t => {
+    const win = setupDom(t);
+    const doc = win.document;
+    let now = Date.parse("2026-12-31T16:00:00Z");
+    let gap = "缺成本清冊";
+    const fetcher = async url => {
+      const p = new URL(String(url), "https://example.invalid");
+      if (p.pathname.endsWith("/metrics") && !p.searchParams.get("as_of")) now += 60_000;
+      const period = { ...basePeriod, as_of: new Date(now).toISOString() };
+      if (p.pathname.endsWith("/service-economics")) {
+        return Response.json({
+          period, mode: "module_data", metric_version: "ux4-kpi-v2", currency: "TWD",
+          close_state: null, policy_state: "TBD", state: "unavailable", gaps: [gap],
+          consolidated: {}, chains: [], cost_totals: {}, total_cost: null, contribution: null, entries: [], allocations: [],
+        });
+      }
+      return Response.json({ period, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: true, metrics: [] });
+    };
+    const calls = [];
+    const port = win.createDataGapHttpPort(async (_u, init) => {
+      calls.push(JSON.parse(init.body));
+      return outcome === "confirmed"
+        ? Response.json({ state: "confirmed", work_id: "gap-" + calls.length })
+        : new Response("{}", { status: 409 });
+    }, { expected_version: 5 });
+    const btn = label => [...doc.querySelectorAll("button")].find(b => b.textContent === label);
+    win.mount(fetcher, undefined, port);
+    await waitFor(() => btn("查資料缺口"), doc, "open gap");
+    btn("查資料缺口").click();
+    await waitFor(() => doc.querySelector('[name="gap_owner_id"]'), doc, "owner input");
+    setValue(win, doc.querySelector('[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+    setValue(win, doc.querySelector('[name="gap_summary"]'), "補成本清冊");
+    await waitFor(() => btn("派補資料來源") && !btn("派補資料來源").disabled, doc, "send enabled");
+    btn("派補資料來源").click();
+    await waitFor(() => {
+      const s = doc.querySelector(".analytics-gap-dispatch [role=status]");
+      return s && !s.textContent.includes("送出中");
+    }, doc, "first dispatch settled");
+
+    gap = "有效服務戶名單缺漏";
+    btn("套用").click();
+    await waitFor(() => !doc.querySelector('[name="gap_summary"]'), doc, "panel closed");
+    await waitFor(() => btn("查資料缺口"), doc, "reopen btn");
+    btn("查資料缺口").click();
+    await waitFor(() => doc.querySelector('[name="gap_summary"]'), doc, "reopened form");
+    assert.equal(doc.querySelector('[name="gap_target"]').disabled, false);
+    assert.equal(doc.querySelector('[name="gap_summary"]').readOnly, false);
+    setValue(win, doc.querySelector('[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+    setValue(win, doc.querySelector('[name="gap_summary"]'), "補有效服務戶名單");
+    await waitFor(() => btn("派補資料來源") && !btn("派補資料來源").disabled, doc, "resend enabled");
+    btn("派補資料來源").click();
+    if (outcome === "confirmed") {
+      await waitFor(() => doc.body.textContent.includes("gap-2"), doc, "gap-2 confirmed");
+    } else {
+      await waitFor(() => calls.length === 2, doc, "second dispatch sent");
+    }
+    assert.equal(calls.length, 2);
+    assert.notEqual(calls[0].idempotency_key, calls[1].idempotency_key);
+    assert.ok(Date.parse(calls[1].as_of) > Date.parse(calls[0].as_of));
+    assert.equal(calls[1].gap_summary, "補有效服務戶名單");
+  });
+}

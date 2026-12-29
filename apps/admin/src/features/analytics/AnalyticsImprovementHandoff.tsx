@@ -299,10 +299,27 @@ function viewFilters({ source, service, rule_version }: Selection) {
   return (source || service || rule_version) && <p>來源 {source ?? "全部"} · 服務 {service ?? "全部"} · 規則篩選 {rule_version ?? "全部"}</p>;
 }
 
-function proposalKey(source: Source, includeRecord: boolean) {
-  const { as_of: _asOf, record_id, ...rest } = source.selection;
+export type ProposalSourceSummary = Pick<
+  Source,
+  "metric_version" | "source_version" | "rule_versions" | "value" | "numerator" | "denominator" | "unit"
+>;
+
+function sourceSummary(source: Source): ProposalSourceSummary {
+  return {
+    metric_version: source.metric_version,
+    source_version: source.source_version,
+    rule_versions: [...source.rule_versions],
+    value: source.value,
+    numerator: source.numerator,
+    denominator: source.denominator,
+    unit: source.unit,
+  };
+}
+
+function proposalScope(source: Source) {
+  const { as_of: _asOf, record_id: _recordId, ...rest } = source.selection;
   return JSON.stringify({
-    selection: includeRecord ? { ...rest, record_id } : rest,
+    selection: rest,
     metric_version: source.metric_version,
     source_version: source.source_version,
     rule_versions: source.rule_versions,
@@ -312,9 +329,9 @@ function proposalKey(source: Source, includeRecord: boolean) {
 
 function Proposal({ source, port, session, close, canViewEconomics }: Connection & { source: Source; close: () => void; canViewEconomics: boolean }) {
   // Recover unresolved proposals across advancing as_of snapshots and record selection changes
-  // within the same cohort/source version, while isolating by fetcher identity and revocation.
+  // within the same cohort/source version, while scoping confirmed proposals to their exact snapshot.
   const [attempt] = useState(() =>
-    (port ? session : new ImprovementSession()).openPendingOrKey(proposalKey(source, false), proposalKey(source, true)),
+    (port ? session : new ImprovementSession()).openPendingOrKey(proposalScope(source), JSON.stringify(source)),
   );
   const submitted = useSyncExternalStore(attempt.subscribe, attempt.read);
   const [draft, setDraft] = useState<Draft>(() => {
@@ -329,9 +346,10 @@ function Proposal({ source, port, session, close, canViewEconomics }: Connection
     ? "unknown_changed"
     : (changed && submitted?.state !== "confirmed" ? "conflict" : submitted?.state ?? local);
   const busy = useRef(false);
-  const prepared = useRef<Request | undefined>(undefined);
+  const prepared = useRef<{ request: Request; meta: ProposalSourceSummary } | undefined>(undefined);
   const { selection } = source;
   const activeSelection = submitted ? submitted.request.selection : selection;
+  const activeSource: ProposalSourceSummary = submitted?.meta ?? source;
   const module: ImprovementModule = MODULE_OWNERS[activeSelection.metric]!;
   const editable = state === "draft" || state === "rejected" || state === "failed" || state === "not_connected";
   const replay = state === "unknown" || state === "unknown_changed";
@@ -348,13 +366,17 @@ function Proposal({ source, port, session, close, canViewEconomics }: Connection
         const preview = await port.preview({ ...selection });
         if (!matches(source, preview) || !/^[a-f0-9]{64}$/.test(preview.fingerprint) ||
             !Number.isSafeInteger(version) || version < 0) return setState("conflict");
-        prepared.current = { ...draft, module, selection: { ...selection }, fingerprint: preview.fingerprint,
-          expected_version: version, idempotency_key: crypto.randomUUID() };
+        prepared.current = {
+          request: { ...draft, module, selection: { ...selection }, fingerprint: preview.fingerprint,
+            expected_version: version, idempotency_key: crypto.randomUUID() },
+          meta: sourceSummary(source),
+        };
         return setState("ready");
       }
-      const request = replay ? submitted?.request : prepared.current;
+      const request = replay ? submitted?.request : prepared.current?.request;
+      const meta = replay ? submitted?.meta : prepared.current?.meta;
       if (!request || (!canRecoverChanged && request.expected_version !== port.expected_version)) return setState("conflict");
-      await attempt.run(request, payload => port.submit(payload), port.recover?.bind(port));
+      await attempt.run(request, payload => port.submit(payload), port.recover?.bind(port), meta);
     } catch (failure) {
       const status = (failure as { status?: number } | null)?.status;
       if (status === 401 || status === 403) setState("denied");
@@ -378,11 +400,11 @@ function Proposal({ source, port, session, close, canViewEconomics }: Connection
     <p>{activeSelection.metric} · 群組 {activeSelection.group ?? "整體"} · 紀錄 {activeSelection.record_id}</p>
     <p>台北時間 {activeSelection.start} 至 {activeSelection.end}（不含） · 快照 {activeSelection.as_of}</p>
     {viewFilters(activeSelection)}
-    <p>指標版本 {source.metric_version} · 來源版本 {source.source_version} · 規則 {source.rule_versions.join("、")}</p>
-    <p>原值 {source.value} {source.unit}（{source.numerator} / {source.denominator}）</p>
+    <p>指標版本 {activeSource.metric_version} · 來源版本 {activeSource.source_version} · 規則 {activeSource.rule_versions.join("、")}</p>
+    <p>原值 {activeSource.value} {activeSource.unit}（{activeSource.numerator} / {activeSource.denominator}）</p>
     <div className="analytics-controls">
       {field("owner_id", "責任人 UUID")}{field("problem", "問題")}{field("measure", "改善措施")}
-      {field("target", source.unit === "ratio" ? "目標比例（0–1）" : "目標（新臺幣）")}
+      {field("target", activeSource.unit === "ratio" ? "目標比例（0–1）" : "目標（新臺幣）")}
       {field("observe_from", "觀察起日（台北）", "date")}{field("observe_until", "觀察迄日（不含）", "date")}
     </div>
     <p id="improvement-validation" aria-live="polite">{error}</p>

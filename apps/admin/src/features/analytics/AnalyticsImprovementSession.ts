@@ -1,9 +1,9 @@
 import type { DataGapRequest } from "./AnalyticsDataGaps";
-import type { ImprovementPort, ImprovementWorkRef } from "./AnalyticsImprovementHandoff";
+import type { ImprovementPort, ImprovementWorkRef, ProposalSourceSummary } from "./AnalyticsImprovementHandoff";
 
 type Request = Parameters<ImprovementPort["submit"]>[0];
 type Outcome = "pending" | "unknown" | "confirmed" | "denied" | "conflict" | "rejected" | "not_connected";
-type Snapshot<T> = { request: T; state: Outcome; work?: string };
+type Snapshot<T, M = undefined> = { request: T; state: Outcome; work?: string; meta?: M };
 const EMPTY_WORKS: readonly ImprovementWorkRef[] = Object.freeze([]);
 
 // App replaces authorizedFetch on identity changes. Never persist requests in route or draft storage.
@@ -19,7 +19,7 @@ export function improvementSession(fetcher: typeof fetch) {
 }
 
 export class ImprovementSession {
-  private attempts = new Map<string, Attempt<Request>>();
+  private attempts = new Map<string, Attempt<Request, ProposalSourceSummary>>();
   private confirmed: readonly ImprovementWorkRef[] = EMPTY_WORKS;
   private workListeners = new Set<() => void>();
 
@@ -34,7 +34,7 @@ export class ImprovementSession {
         return attempt;
       }
     }
-    return this.attempts.get(key) ?? new Attempt(this.attempts, key, (req, work_id) => this.rememberConfirmed({
+    return this.attempts.get(key) ?? new Attempt<Request, ProposalSourceSummary>(this.attempts, key, (req, work_id) => this.rememberConfirmed({
       work_id, selection: req.selection, metric: req.selection.metric, observe_from: req.observe_from, observe_until: req.observe_until,
     }), scope);
   }
@@ -75,12 +75,12 @@ export class ImprovementSession {
 
 // Only submitted requests survive unmount. A late response updates its own attempt,
 // never the currently open form or a replacement created after revocation.
-class Attempt<T extends Request | DataGapRequest> {
-  private snapshot?: Snapshot<T>;
+class Attempt<T extends Request | DataGapRequest, M = undefined> {
+  private snapshot?: Snapshot<T, M>;
   private listeners = new Set<() => void>();
 
   constructor(
-    private attempts: Map<string, Attempt<T>>,
+    private attempts: Map<string, Attempt<T, M>>,
     readonly key: string,
     private onConfirmed?: (request: T, work: string) => void,
     readonly scope?: string,
@@ -105,7 +105,7 @@ class Attempt<T extends Request | DataGapRequest> {
   finish(state: Outcome, work?: string) {
     if (!this.snapshot || this.attempts.get(this.key) !== this) return;
     const req = this.snapshot.request;
-    this.snapshot = { request: req, state, work };
+    this.snapshot = { request: req, state, work, meta: this.snapshot.meta };
     if (state === "confirmed" && work?.trim()) {
       this.onConfirmed?.(req, work.trim());
     }
@@ -114,14 +114,15 @@ class Attempt<T extends Request | DataGapRequest> {
   }
 
   async run(request: T, send: (payload: T) => ReturnType<ImprovementPort["submit"]>,
-    recover?: (payload: T) => ReturnType<ImprovementPort["submit"]>) {
+    recover?: (payload: T) => ReturnType<ImprovementPort["submit"]>, meta?: M) {
     const current = this.attempts.get(this.key);
     if (current && (current !== this || this.snapshot?.state !== "unknown" || this.snapshot.request !== request)) return;
     const replay = !!current;
     const action = replay ? recover : send;
     if (!action) return;
+    const keptMeta = replay ? (this.snapshot?.meta ?? meta) : meta;
     this.attempts.set(this.key, this);
-    this.snapshot = { request, state: "pending" };
+    this.snapshot = { request, state: "pending", meta: keptMeta };
     this.listeners.forEach(listener => listener());
     try {
       const payload = "selection" in request ? { ...request, selection: { ...request.selection } } : { ...request };
@@ -152,14 +153,14 @@ export function dataGapSession(fetcher: typeof fetch) {
 export class DataGapSession {
   private attempts = new Map<string, Attempt<DataGapRequest>>();
 
-  open(key: string) {
-    return this.attempts.get(key) ?? new Attempt(this.attempts, key);
+  open(key: string, scope?: string) {
+    return this.attempts.get(key) ?? new Attempt(this.attempts, key, undefined, scope);
   }
 
-  activeAttempt(prefix: string) {
+  activeAttempt(scope: string) {
     for (const [key, attempt] of this.attempts.entries()) {
       const snap = attempt.read();
-      if (key.startsWith(prefix) && snap && (snap.state === "unknown" || snap.state === "pending")) {
+      if ((attempt.scope === scope || key.startsWith(scope)) && snap && (snap.state === "unknown" || snap.state === "pending")) {
         return attempt;
       }
     }
