@@ -1,5 +1,6 @@
+import { useLayoutEffect } from "react";
 import { StatePanel } from "../../shell/states";
-import { useClarification, type CaseState, type Clarification } from "./ClarificationCase";
+import { sameEvaluation, useClarification, type CaseState, type Clarification } from "./ClarificationCase";
 import { timestamp } from "./ClarificationDrawer";
 import type { MatchingView } from "./MatchingScreen";
 
@@ -51,13 +52,16 @@ export function CustomerProfileFacts({ state }: { state: CaseState }) {
 }
 
 // S03.1. The evaluation on the page stays readable when this record cannot be read.
-export function EvaluationFacts({ view, subject, historical, fetcher, endpoint, onDenied }: {
+export function EvaluationFacts({ view, subject, historical, fetcher, endpoint, onDenied, onVerified }: {
   view: MatchingView; subject: string; historical: boolean; fetcher: typeof fetch; endpoint: string;
-  onDenied: (reference: string) => void;
+  onDenied: (reference: string) => void; onVerified?: (view: MatchingView | null) => void;
 }) {
   const state = useClarification({ open: true, fetcher, endpoint, subject, onDenied,
     run: historical ? view.evaluation_version : null });
-  const changed = state.kind === "ready" && state.data.evaluation_version !== view.evaluation_version;
+  const changed = state.kind === "ready" && !sameEvaluation(state.data, view, historical);
+  useLayoutEffect(() => {
+    onVerified?.(state.kind === "ready" && !changed ? view : null);
+  }, [onVerified, state, changed, view]);
   return <section aria-labelledby="evaluation-facts-title">
     <h4 id="evaluation-facts-title">該次評估使用的客戶答案與模型要求</h4>
     {state.kind === "failed" ? <StatePanel kind="failed" title="暫時無法取得客戶答案與模型要求"

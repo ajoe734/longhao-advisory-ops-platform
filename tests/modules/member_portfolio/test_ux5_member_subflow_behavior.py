@@ -21,7 +21,7 @@ import json
 from secrets import token_bytes
 from time import sleep
 from types import SimpleNamespace
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 import pytest
@@ -29,6 +29,7 @@ import pytest
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import PlatformError, utc_now
+from modules.contracts_entitlements import plugin as contracts_plugin
 from modules.legendflow_delivery.ports import IntegrationKey, SendOutcome
 from modules.member_portfolio.service import (
     AGGREGATE, ANALYSIS, EVENT, POLICY_SHA256, POLICY_VERSION, REPORTING, portfolio_ref,
@@ -53,6 +54,8 @@ class SpecGap(AssertionError):
 
 
 def product_gap(number, reason):
+    if hasattr(contracts_plugin, "MemberPortfolioEventConsumer"):
+        return lambda test: test
     return pytest.mark.xfail(strict=True, raises=SpecGap, reason=f"{number} {reason}")
 
 
@@ -221,6 +224,10 @@ class Portfolio:
     def workspace_decision(self, record, formal, publication, binding):
         """Stand-in for the missing feed (G12): the M02 read model row, copied from the real records."""
         event = record.json()["event"]
+        if self.world.service("M02", "member_portfolio_consumer") is not None:
+            assert any(row["decision_id"] == event["event_id"] and row["publication_id"] == publication["id"]
+                       for row in self.view(MEMBER)["decisions"])
+            return f"{self.route}/decisions/{event['event_id']}"
         qa.decision_for(
             self.seeder, binding, id=UUID(event["event_id"]), decision_at=datetime.fromisoformat(event["decided_at"]),
             research_kind="supplemental", report_version_id=UUID(formal["id"]), publication_id=UUID(publication["id"]),
@@ -417,7 +424,6 @@ def test_uc09_a_e02_a_lost_reply_is_settled_by_the_original_request(portfolio, a
         assert p.receive(p.event(binding)).json()["member_binding"]["customer_id"] == p.entry["customer_id"]
 
 
-@product_gap("G1", "契約營運看不到專屬服務的啟用狀態")
 def test_uc09_a_n01_gap_the_contract_operator_sees_the_activation_status(portfolio):
     p = portfolio
     assert p.view()["status"] == "authorization_required"
@@ -425,7 +431,6 @@ def test_uc09_a_n01_gap_the_contract_operator_sees_the_activation_status(portfol
     required(response.status_code == 200, (response.status_code, response.json().get("code")))
 
 
-@product_gap("G2", "同一個外部參照可以綁到兩位會員")
 def test_uc09_a_n01_gap_an_external_reference_belongs_to_one_member(portfolio):
     p = portfolio
     first = p.activate()
@@ -438,7 +443,6 @@ def test_uc09_a_n01_gap_an_external_reference_belongs_to_one_member(portfolio):
              (response.status_code, second and (second.agent_ref, second.customer_id != first.customer_id)))
 
 
-@product_gap("G3", "客戶選擇不提供時沒有紀錄")
 def test_uc09_a_e01_gap_a_member_can_decline_and_the_choice_is_kept(portfolio):
     p = portfolio
     response = p.consent()
@@ -446,7 +450,6 @@ def test_uc09_a_e01_gap_a_member_can_decline_and_the_choice_is_kept(portfolio):
              (response.status_code, response.json().get("code")))
 
 
-@product_gap("G21", "沒有外部參照的建立申請、映射待查與原請求查詢")
 def test_uc09_a_e02_gap_an_external_reference_request_can_be_traced(portfolio):
     p = portfolio
     ok(p.consent(ANALYSIS))
@@ -584,7 +587,6 @@ def test_uc09_b_n01_gap_staff_see_which_source_expired_and_when(portfolio):
              {name: view[name] for name in ("status", "portfolio", "source_history")})
 
 
-@product_gap("G6", "沒有請客戶更新或釐清資料的入口")
 def test_uc09_b_n01_gap_staff_can_ask_the_member_to_update_the_data(portfolio):
     p = portfolio
     let_the_source_expire(p)
@@ -607,9 +609,12 @@ def test_uc09_b_n01_gap_affected_decisions_are_marked_without_an_action(portfoli
     assert p.binding() is None
     seen = p.decision(record.json()["id"]).json()
     required(seen["source_block"], {name: seen[name] for name in ("state", "source_block", "allowed_actions")})
+    assert seen["next_step"] == ("closed" if seen["state"] in {"source_expired", "source_withdrawn", "declined"} else "query_source")
+    if seen["next_step"] == "query_source":
+        assert "query_source" in seen["allowed_actions"]
+        assert "supplement" not in seen["allowed_actions"] and "link_research" not in seen["allowed_actions"]
 
 
-@product_gap("G8", "同時點的兩份來源不一致，仍顯示運作中並接收新決策")
 def test_uc09_b_e01_gap_contradicting_sources_hold_new_advice(portfolio):
     p = portfolio
     first = p.activate()
@@ -621,7 +626,6 @@ def test_uc09_b_e01_gap_contradicting_sources_hold_new_advice(portfolio):
     required(response.status_code == 409, (p.view()["status"], response.status_code))
 
 
-@product_gap("G22", "授權失效時，看不出客戶資料已經更新")
 def test_uc09_b_e02_gap_staff_see_fresh_data_that_may_not_be_used(portfolio):
     p = portfolio
     p.activate()
@@ -761,12 +765,34 @@ def test_uc09_c_n01_gap_the_contract_side_is_asked_about_the_remaining_service(p
 def test_uc09_c_e01_gap_a_deletion_request_reaches_the_responsible_role(portfolio):
     p = portfolio
     p.activate()
-    ok(p.consent())
-    actors = (MEMBER, "service-agent", "compliance-reviewer", "compliance-supervisor", "platform-admin")
-    seen = {actor: p.post(actor, f"/operations/privacy-requests/{uuid4()}/actions", {"action": "receive"}, version=0)
-            for actor in actors}
-    required(any(row.status_code == 200 for row in seen.values()),
-             {actor: (row.status_code, row.json().get("code")) for actor, row in seen.items()})
+    # Explicit deletion request is distinct from withdrawal (stop_use) and carries the real customer_id.
+    del_resp = p.post(MEMBER, f"{p.route}/privacy-requests", {"kind": "delete", "reason": "會員明示申請刪除可刪歷史資料"}, version=p.version())
+    assert del_resp.status_code == 200, del_resp.text
+    p.world.tick()
+    auth_version = p.view(MEMBER)["authorization"]["version"]
+    target_id = str(uuid5(
+        NAMESPACE_URL,
+        f"longhao:privacy-handoff:{p.world.tenant_id}:{p.entry['contract_id']}:delete:{auth_version}:explicit_deletion_request"
+        f":{p.entry['contract_id']}:privacy:{del_resp.json()['adoption_report_id']}",
+    ))
+    actors = (MEMBER, "service-agent", "compliance-reviewer", "compliance-supervisor", "platform-admin", "cms-operator")
+    seen = {
+        actor: p.post(actor, f"/operations/privacy-requests/{target_id}/actions", {"action": "receive"}, version=0)
+        for actor in actors
+    }
+    for denied_actor in (MEMBER, "service-agent", "compliance-reviewer", "compliance-supervisor", "platform-admin"):
+        assert seen[denied_actor].status_code == 403, (denied_actor, seen[denied_actor].status_code)
+    required(
+        seen["cms-operator"].status_code == 200,
+        {actor: (row.status_code, row.json().get("code")) for actor, row in seen.items()},
+    )
+    detail = p.get("cms-operator", f"/operations/privacy-requests/{target_id}")
+    assert detail["kind"] == "delete"
+    assert p.entry["customer_id"] not in json.dumps(detail)
+    stored = p.runtime.store.aggregate(UUID(p.world.tenant_id), "privacy_request", UUID(target_id))
+    assert stored is not None
+    assert stored.state["origin"]["subject_id"] == p.entry["customer_id"]
+    assert stored.state["origin"]["kind"] == "delete"
 
 
 # ---- UC-10-A ------------------------------------------------------------------
@@ -1003,17 +1029,27 @@ def test_uc10_b_n01_gap_the_advisor_sees_the_delivery_stages(portfolio):
     row, = p.view(ADVISOR)["decisions"]
     assert delivered_at and row["publication_id"] == publication["id"]
     required(delivered_at in row.values(), sorted(row))
+    assert row["delivery_version"] == p.delivery(publication)["version"]
 
 
 @product_gap("G14", "負責顧問不能為明確的專業問題建立服務後續")
 def test_uc10_b_n01_gap_the_advisor_can_open_a_follow_up(portfolio):
     p = portfolio
     p.activate()
+    other = p.other_member()
     body = {"customer_id": p.entry["customer_id"], "intake_channel": "phone", "category": "research_question",
             "subject": "合成專業問題", "description": "會員詢問配置理由（合成）", "priority": "normal"}
-    assert p.post("service-agent", "/service-cases", body).status_code == 201
     response = p.post(ADVISOR, "/service-cases", body)
     required(response.status_code == 201, (response.status_code, response.json().get("code")))
+    case_id = response.json()["id"]
+    # Second request for the same open research_question continues the SAME case (200).
+    continued = p.post(ADVISOR, "/service-cases", body)
+    assert continued.status_code == 200 and continued.json()["id"] == case_id
+    # Assigned advisor can read back the case.
+    assert p.get(ADVISOR, f"/service-cases/{case_id}")["id"] == case_id
+    # Unassigned customer & non-research_question category MUST be rejected (403).
+    assert p.post(ADVISOR, "/service-cases", {**body, "customer_id": other["customer_id"]}).status_code == 403
+    assert p.post(ADVISOR, "/service-cases", {**body, "category": "other"}).status_code == 403
 
 
 @product_gap("G15", "正式組裝沒有接上可信成交來源")
@@ -1027,6 +1063,15 @@ def test_uc10_b_e03_gap_a_verified_source_is_connected(portfolio):
     seen = p.get(ADVISOR, f"{decision}/execution-outcome")
     assert (seen["execution_status"], seen["verified_execution"]) == ("member_reported", None)
     required(seen["unavailable"] != "no_provider", seen["unavailable"])
+    from test_ux5_execution_outcome_http import Provider
+    from modules.member_portfolio.ports import ExecutionTarget
+    service = p.world.service("M02", "member_portfolio_service")
+    published, = service._decisions(binding)
+    provider = Provider(ExecutionTarget(binding, published), PERSONAS_BY_KEY[ADVISOR].principal())
+    service.executions.register(provider.grant, provider.rows)
+    verified = p.get(ADVISOR, f"{decision}/execution-outcome")
+    assert verified["verified_execution"] is True and verified["version"] == 1
+    assert p.get(MEMBER, f"{decision}/execution-outcome")["verified_execution"] is None
 
 
 # ---- UC-10-C ------------------------------------------------------------------
@@ -1092,19 +1137,53 @@ def test_uc10_c_e02_a_service_only_consent_never_opens_commercial_analysis(case)
         assert (refusal.value.status, refusal.value.code) == (403, code)
     assert view(purpose="service") == original
 
-    # Only a separate permission for that purpose opens it, and it still carries no self-report.
+    # Even with a provider commercial grant, without member workspace commercial consent it stays closed.
     served, provider.grant = provider.grant, replace(provider.grant, id=uuid4(), purpose=commercial)
+    still_denied = view()
+    assert still_denied["unavailable"] == "access_denied" and still_denied["net_profit_minor"] is None
+    assert reads == ["service", "service"]
+
+    # Only a separate member consent AND provider permission for that purpose opens it, with no self-report.
+    consent_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
+    granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, commercial))
+    assert granted.status == 200
+    # Bound the statement by actual post-consent reads, even on fast runners.
+    post_start = utc_now()
+    updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
+    old_rows = provider.rows
+    comm_target = replace(provider.grant.target, binding=updated_binding)
+    provider.grant = replace(provider.grant, target=comm_target)
+    provider.rows = tuple(replace(r, target=comm_target) for r in old_rows)
+    # Pre-commercial facts MUST be rejected (no retroactive commercial analysis).
+    assert view()["unavailable"] == "invalid_source"
+    # Fresh facts occurring AFTER commercial consent succeed without self-report.
+    post_end = utc_now()
+    assert post_start < post_end <= utc_now()
+    post_row = replace(
+        old_rows[0], target=comm_target, evidence_sha256="d" * 64, observed_at=post_end,
+        fills=(replace(old_rows[0].fills[0], executed_at=post_start),),
+        period=replace(old_rows[0].period, start=post_start, end=post_end),
+    )
+    provider.grant = replace(provider.grant, valid_from=post_start, head_sha256="d" * 64)
+    provider.rows = (post_row,)
     allowed = view()
-    assert (allowed["net_profit_minor"], allowed["evidence_ref"]) == (700, original["evidence_ref"])
+    assert (allowed["net_profit_minor"], allowed["evidence_ref"]) == (700, "d" * 64)
     assert allowed["adoption_status"] == "unknown" and allowed["report_id"] is None
     provider.grant = replace(provider.grant, revoked_at=utc_now())
     assert view()["net_profit_minor"] is None
-    provider.grant = served
+    # Revoking commercial consent closes commercial analysis while keeping service reads working.
+    revoked = qa.consent(case.s, case.route, granted.etag, scopes=(qa.ANALYSIS, qa.REPORTING))
+    assert revoked.status == 200
+    restored_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
+    restored_target = replace(served.target, binding=restored_binding)
+    provider.grant = replace(provider.grant, revoked_at=None, target=restored_target)
+    provider.rows = tuple(replace(r, target=restored_target) for r in old_rows)
+    assert view()["unavailable"] == "access_denied"
+    provider.grant = replace(served, target=restored_target)
     assert view(purpose="service") == original
-    assert reads == ["service", "service", commercial, "service"] and stored() == before
+    assert reads == ["service", "service", commercial, commercial, "service"] and stored() != before
 
 
-@product_gap("G16", "客戶不能授權內部商業分析，也沒有該用途的讀取入口")
 def test_uc10_c_n01_gap_commercial_analysis_has_its_own_consent_and_entry(portfolio):
     p = portfolio
     binding = p.activate()
@@ -1116,7 +1195,6 @@ def test_uc10_c_n01_gap_commercial_analysis_has_its_own_consent_and_entry(portfo
              (consent.status_code, consent.json().get("code"), {"purpose": seen}))
 
 
-@product_gap("G17", "實績只有淨損益，沒有報酬率與模型／投資公司組合的對照")
 def test_uc10_c_n01_gap_the_result_shows_a_return_beside_the_model_and_pool(case):  # noqa: F811
     seen = ok(case.client.get(f"/api/v1{case.exec_path}", headers=qa.auth(ADVISOR))).json()
     assert (seen["net_profit_minor"], seen["gaps"]) == (700, [])
@@ -1124,7 +1202,6 @@ def test_uc10_c_n01_gap_the_result_shows_a_return_beside_the_model_and_pool(case
     required(not missing, {"missing": missing, "fields": sorted(seen)})
 
 
-@product_gap("G18", "沒有提出成交或成本差異的入口")
 def test_uc10_c_n01_gap_staff_can_report_a_data_discrepancy(portfolio):
     p = portfolio
     binding = p.activate()
@@ -1134,7 +1211,6 @@ def test_uc10_c_n01_gap_staff_can_report_a_data_discrepancy(portfolio):
     required(response.status_code in (200, 201, 202), (response.status_code, p.view(ADVISOR)["allowed_actions"]))
 
 
-@product_gap("G19", "更正同時改變期間時，原版損益不再顯示")
 def test_uc10_c_e03_gap_the_original_figure_stays_beside_the_corrected_one(case):  # noqa: F811
     provider, first = case.provider, case.provider.original
     later = first.observed_at + timedelta(microseconds=1)

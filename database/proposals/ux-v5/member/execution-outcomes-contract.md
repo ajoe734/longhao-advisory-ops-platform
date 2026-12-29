@@ -78,3 +78,14 @@ Round 2（Codex 首輪獨審退修）已將「存取控制」列更新為把本�
 端點從「建議」實作為「存在但未經 steward 核定為正式對外契約」的具體路由與畫面，供後續協調與驗收
 使用。母卡 UX5-MEMBER 仍保留 S09.1、S09.2、S10.1、S10.2 正式瀏覽器驗收、目的與計算方法核定及最終
 UC-09／10 驗收。
+
+---
+
+## UX5-MEMBER-DEV-13 用途隔離、口徑並列與更正版對照擴充
+
+本節補記 `UX5-MEMBER-DEV-13` 於模組內完成之可配置實作（所有未核定業務參數仍標 `TBD`，不代表核准上線）：
+
+- **G16 用途隔離**：`GET .../execution-outcome?purpose=service|internal_business_analysis` 預設 `service`；`internal_business_analysis` 拒絕會員本人呼叫（403 `MEMBER_PURPOSE_FORBIDDEN`），且在呼叫 provider 前強制檢查工作區 `authorization.scopes` 含 `internal_business_analysis`（否則 `access_denied`、provider 零讀取）及獨立 provider `ExecutionAccess`。
+- **G17 多口徑分欄**：新增 `member_return_bps`（可空、`return_method_status="TBD"`）、`model_reference` 與 `pool_reference`（經唯讀 `BenchmarkReferencePort`），與本人實績分欄呈現且互不替代。
+- **G19 原版與更正版並列**：新增 `original_version`、`original_net_profit_minor`、`original_period_start`、`original_period_end`、`previous_net_profit_minor`、`previous_period_start`、`previous_period_end`；期間改變時不計算偽造差額，缺成本／入出金／成交時報酬率與淨損益皆保持 `null`。
+- **G15 合成轉接**：`SyntheticExecutionEvidenceAdapter` 僅在顯式註冊測試／開發資料時回應；未註冊情境嚴格維持 `no_source`／未知，跨領域接合差異集中於 [`complete-flow.patch`](complete-flow.patch) 並記於 [`complete-flow-verification.md`](complete-flow-verification.md)。

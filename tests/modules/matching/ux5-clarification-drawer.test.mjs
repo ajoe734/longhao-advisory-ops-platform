@@ -31,11 +31,16 @@ const view = {
   candidates: [candidate, { ...candidate, portfolio_ref: "synthetic-b", listing_version: 23, name: "合成模型乙",
     risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],
 };
+// A withdrawn result permits recovery from the drawer even though it is not stale.
+const withdrawnRun = evaluation_version => ({
+  evaluation_version, state: "no_match", rule_version: view.rule_version, evaluated_at: view.evaluated_at,
+});
+const withdrawn = { ...view, reason: "source_unavailable", candidates: [], history: [withdrawnRun(4)] };
 
 // The drawer also reads its own clarification record. These cases cover the evaluation,
 // so answer with an empty record of the same version and leave that read out of the request list.
-const emptyRecord = (url, version) => Response.json({ customer_id: url.split("/")[4], version, evaluation_version: null,
-  stale: false, profile_updated_at: null, profile_valid_until: null, progress: null, customer_profile: null, requirements: [], website_corrections: null,
+const emptyRecord = (url, { version, evaluation_version, stale }) => Response.json({ customer_id: url.split("/")[4], version, evaluation_version,
+  stale, profile_updated_at: null, profile_valid_until: null, progress: null, customer_profile: null, requirements: [], website_corrections: null,
   judgements: [], allowed_actions: [] });
 
 async function until(check) {
@@ -65,18 +70,21 @@ async function mount(t, respond = () => Response.json(view)) {
   const actor = { key: "reviewer", roles: ["suitability_reviewer"], label: "合成人員", actor_type: "human",
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
-  let version = null;
+  let evaluation = view;
   window.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "second", actor_id: "second", authorization: "synthetic-second" },
       { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
     ] });
-    if (url.includes("/clarification")) return emptyRecord(url, version);
+    if (url.includes("/clarification")) return emptyRecord(url, evaluation);
     const request = { url, method: init.method ?? "GET", headers: init.headers, body: init.body, signal: init.signal };
     requests.push(request);
     const response = await respond(request);
-    if (response.ok) version = (await response.clone().json().catch(() => null))?.version ?? version;
+    if (response.ok) {
+      const data = await response.clone().json().catch(() => null);
+      if (data?.version) evaluation = data;
+    }
     return response;
   };
   window.eval(script);
@@ -111,19 +119,36 @@ test("UI-08 opens the clarification drawer from the authorized evaluation withou
   assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", path(customer)]]);
 });
 
+test("the pinned drawer header starts at the scroll edge without a work-item padding gap", async t => {
+  const ui = await mount(t);
+  const drawer = await ui.open();
+  const header = drawer.querySelector("header");
+  assert.equal(ui.window.getComputedStyle(drawer).paddingTop, "0px");
+  const pinned = ui.window.getComputedStyle(header);
+  assert.equal(pinned.position, "sticky");
+  assert.equal(pinned.top, "0px");
+  assert.equal(pinned.zIndex, "1");
+});
+
 async function dismiss(ui) {
   button(ui.dialog(), "關閉").click();
   await until(() => !ui.document.querySelector("dialog"));
 }
 
-test("modal isolates the whole App and restores the trigger, unsent lookup and scroll on close and cancel", async t => {
+test("editing the customer invalidates the drawer, a new lookup preserves focus and scroll on close and cancel", async t => {
   const ui = await mount(t);
   const { document, window } = ui;
   const root = document.getElementById("root");
-  const trigger = button(ui.panel(), "檢視需釐清事項");
   const field = ui.panel().querySelector("input");
   Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, other);
   field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await until(() => !button(ui.panel(), "檢視需釐清事項"));
+  assert.equal(field.value, other);
+  assert.ok(!button(ui.panel(), "請求釐清"));
+  assert.equal(ui.requests.length, 1);
+  ui.lookup(customer.toUpperCase());
+  await until(() => button(ui.panel(), "檢視需釐清事項"));
+  const trigger = button(ui.panel(), "檢視需釐清事項");
   const screen = document.querySelector(".screen");
   screen.scrollLeft = 24;
   document.documentElement.scrollTop = 180;
@@ -148,10 +173,10 @@ test("modal isolates the whole App and restores the trigger, unsent lookup and s
     assert.equal(document.documentElement.style.overflow, "auto");
     assert.equal(document.activeElement, trigger);
     assert.equal(trigger.getAttribute("aria-expanded"), "false");
-    assert.equal(field.value, other);
+    assert.equal(field.value, customer.toUpperCase());
     assert.equal(screen.scrollLeft, 24);
     assert.equal(document.documentElement.scrollTop, 180);
-    assert.equal(ui.requests.length, 1);
+    assert.deepEqual(ui.requests.map(r => r.url), [path(customer), path(customer)]);
   }
 });
 
@@ -237,7 +262,7 @@ for (const [label, action] of [["請求釐清", "request_clarification"], ["重�
   test(`${action} uses the original command, locks both actions on unknown and replays only the original key`, async t => {
     const posts = [];
     const ui = await mount(t, request => {
-      if (request.method === "GET") return Response.json(view);
+      if (request.method === "GET") return Response.json(action === "evaluate" ? withdrawn : view);
       posts.push(request);
       if (posts.length === 1) return new Response(null, { status: 503 });
       return Response.json(view, { headers: { "Idempotency-Replayed": "true" } });
@@ -278,8 +303,8 @@ for (const [label, action] of [["請求釐清", "request_clarification"], ["重�
 test("confirmed clarification updates the matching version alone and a metrics outage leaves the evidence available", async t => {
   const ui = await mount(t, ({ url, method }) => {
     if (url.includes("/metrics?")) return new Response(null, { status: 503 });
-    if (method === "POST") return Response.json({ ...view, version: 12, clarification_requested: true });
-    return Response.json({ ...view, cohort: "2026-12/rule-8" });
+    if (method === "POST") return Response.json({ ...withdrawn, version: 12, clarification_requested: true });
+    return Response.json({ ...withdrawn, cohort: "2026-12/rule-8" });
   });
   await until(() => ui.panel().textContent.includes("暫時無法取得匹配統計"));
   button(await ui.open(), "請求釐清").click();
@@ -297,7 +322,7 @@ test("412 comparison survives opening the drawer and never enables a fresh inten
   let current = view;
   const ui = await mount(t, ({ method }) => {
     if (method === "GET") return Response.json(current);
-    current = { ...view, version: 13, evaluation_version: 5, clarification_requested: true };
+    current = { ...withdrawn, version: 13, evaluation_version: 5, history: [withdrawnRun(5)], clarification_requested: true };
     return new Response(null, { status: 412 });
   });
   button(await ui.open(), "請求釐清").click();
@@ -379,7 +404,7 @@ test("late customer responses cannot restore the previous drawer or revoke a dif
     if (method === "POST") return late.promise;
     if (url === path(other)) return Response.json({ ...view, profile_version: "other-profile", rule_version: "other-rule",
       assessment_ref: null, candidates: [], reason: "profile_incomplete" });
-    return Response.json({ ...view, cohort: "2026-12/rule-8" });
+    return Response.json({ ...withdrawn, cohort: "2026-12/rule-8" });
   });
   const first = await ui.open();
   await until(() => ui.requests.length === 2);

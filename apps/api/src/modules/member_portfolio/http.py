@@ -11,10 +11,26 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
 
-from .service import AGGREGATE, BIND_SOURCE, REPORT_ADOPTION, SET_AUTHORIZATION, MemberPortfolioService
+from .service import (
+    AGGREGATE,
+    ANALYSIS,
+    BIND_SOURCE,
+    RECONCILE_REFERENCE,
+    REPORT_ADOPTION,
+    REPORT_DISCREPANCY,
+    REQUEST_DATA_UPDATE,
+    REQUEST_PRIVACY_DELETION,
+    REQUEST_REFERENCE,
+    RESOLVE_DATA_UPDATE,
+    RESOLVE_DISCREPANCY,
+    RESOLVE_REVIEW,
+    SET_AUTHORIZATION,
+    SUPPLEMENT_DATA_UPDATE,
+    MemberPortfolioService,
+)
 
 VERSION_TAG = re.compile(rb'"([1-9][0-9]{0,14})"')
-PURPOSES = Literal["member_portfolio_analysis", "member_execution_reporting"]
+PURPOSES = Literal["member_portfolio_analysis", "member_execution_reporting", "internal_business_analysis"]
 
 
 class CommandBody(BaseModel):
@@ -22,7 +38,7 @@ class CommandBody(BaseModel):
 
 
 class AuthorizationRequest(CommandBody):
-    scopes: Annotated[list[PURPOSES], Field(max_length=2)]
+    scopes: Annotated[list[PURPOSES], Field(max_length=3)]
     policy_version: Annotated[str, Field(min_length=1, max_length=80)]
     policy_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
@@ -30,6 +46,52 @@ class AuthorizationRequest(CommandBody):
 class SourceRequest(CommandBody):
     source_snapshot_id: UUID
     advisor_id: UUID
+    conflict_resolution_reason: Annotated[str, Field(min_length=1, max_length=500)] | None = None
+
+
+class ReferenceRequestBody(CommandBody):
+    advisor_id: UUID
+
+
+class ReferenceReconcileBody(CommandBody):
+    request_id: UUID | None = None
+
+
+class DataUpdateRequestBody(CommandBody):
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    source_snapshot_id: UUID | None = None
+
+
+class DataUpdateSupplementBody(CommandBody):
+    note: Annotated[str, Field(min_length=1, max_length=500)]
+    source_snapshot_id: UUID | None = None
+
+
+class DataUpdateResolveBody(CommandBody):
+    resolution_note: Annotated[str, Field(min_length=1, max_length=500)]
+    resolved_source_snapshot_id: UUID | None = None
+
+
+class DiscrepancyRequestBody(CommandBody):
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    evidence_ref: Annotated[str, Field(max_length=256)] | None = None
+    evidence_version: Annotated[int, Field(ge=1)] | None = None
+
+
+class DiscrepancyResolveBody(CommandBody):
+    resolution: Literal["resolved_corrected", "resolved_no_change"]
+    resolution_note: Annotated[str, Field(min_length=1, max_length=500)]
+    corrected_evidence_version: Annotated[int, Field(ge=2)] | None = None
+
+
+class ReviewResolutionBody(CommandBody):
+    review_id: Annotated[str, Field(min_length=1, max_length=200)]
+    resolution_note: Annotated[str, Field(min_length=1, max_length=500)]
+
+
+class PrivacyDeletionRequestBody(CommandBody):
+    kind: Literal["delete"]
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
 
 
 class AdoptionRequest(CommandBody):
@@ -65,14 +127,17 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
             raise PlatformError(422, "MEMBER_REQUEST_INVALID", "欄位格式不符，請核對輸入。") from exc
         if operation == SET_AUTHORIZATION:
             scopes = body["scopes"]
-            if len(scopes) != len(set(scopes)) or (scopes and "member_portfolio_analysis" not in scopes):
-                raise PlatformError(422, "MEMBER_SCOPES_INVALID", "執行回報用途需先授權專屬投組分析。")
+            if len(scopes) != len(set(scopes)) or (scopes and ANALYSIS not in scopes):
+                raise PlatformError(422, "MEMBER_SCOPES_INVALID", "執行回報與商業分析用途需先授權專屬投組分析。")
             body["scopes"] = sorted(scopes)
+        if operation == RECONCILE_REFERENCE and body.get("request_id") is None and context.get("request_id") is None:
+            raise PlatformError(422, "MEMBER_REQUEST_INVALID", "需提供原建立請求識別碼。")
+        merged = {**body, **{k: v for k, v in context.items() if v is not None}}
         correlation_id = UUID(request.state.correlation_id)
         result = service.execute(principal, Command(
             # The contract already exposes an unconfigured workspace as wire version 1.
             operation, AGGREGATE, contract, int(match[1]) - 1, request.headers.get("Idempotency-Key", ""),
-            {**body, **context}, correlation_id,
+            merged, correlation_id,
         ))
         return JSONResponse(
             result.response, headers={"ETag": f'"{result.response["version"]}"', "Idempotency-Replayed": str(result.replayed).lower()},
@@ -101,9 +166,72 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
     async def set_authorization(request: Request, contract_id: str):
         return await command_for(request, SET_AUTHORIZATION, contract_id, AuthorizationRequest)
 
+    @router.post("/{contract_id}/remaining-review-resolutions", operation_id=RESOLVE_REVIEW)
+    async def resolve_review(request: Request, contract_id: str):
+        return await command_for(request, RESOLVE_REVIEW, contract_id, ReviewResolutionBody)
+
+    @router.post("/{contract_id}/privacy-requests", operation_id=REQUEST_PRIVACY_DELETION)
+    async def request_privacy_deletion(request: Request, contract_id: str):
+        return await command_for(request, REQUEST_PRIVACY_DELETION, contract_id, PrivacyDeletionRequestBody)
+
     @router.post("/{contract_id}/portfolio", operation_id=BIND_SOURCE)
     async def bind_source(request: Request, contract_id: str):
         return await command_for(request, BIND_SOURCE, contract_id, SourceRequest)
+
+    @router.get("/{contract_id}/reference-requests", operation_id="list_member_external_reference_requests")
+    def list_reference_requests(request: Request, contract_id: str):
+        return service.list_reference_requests(principal_for(request), require_uuid(contract_id, "contract_id"))
+
+    @router.post("/{contract_id}/reference-requests", operation_id=REQUEST_REFERENCE)
+    async def request_reference(request: Request, contract_id: str):
+        return await command_for(request, REQUEST_REFERENCE, contract_id, ReferenceRequestBody)
+
+    @router.post("/{contract_id}/reference-requests/{request_id}/reconcile", operation_id=RECONCILE_REFERENCE)
+    async def reconcile_reference(request: Request, contract_id: str, request_id: str):
+        return await command_for(
+            request, RECONCILE_REFERENCE, contract_id, ReferenceReconcileBody,
+            request_id=str(require_uuid(request_id, "request_id")),
+        )
+
+    @router.get("/{contract_id}/data-requests", operation_id="list_member_data_requests")
+    def list_data_requests(request: Request, contract_id: str):
+        return service.list_data_requests(principal_for(request), require_uuid(contract_id, "contract_id"))
+
+    @router.post("/{contract_id}/data-requests", operation_id=REQUEST_DATA_UPDATE)
+    async def request_data_update(request: Request, contract_id: str):
+        return await command_for(request, REQUEST_DATA_UPDATE, contract_id, DataUpdateRequestBody)
+
+    @router.post("/{contract_id}/data-requests/{request_id}/supplement", operation_id=SUPPLEMENT_DATA_UPDATE)
+    async def supplement_data_update(request: Request, contract_id: str, request_id: str):
+        return await command_for(
+            request, SUPPLEMENT_DATA_UPDATE, contract_id, DataUpdateSupplementBody,
+            request_id=str(require_uuid(request_id, "request_id")),
+        )
+
+    @router.post("/{contract_id}/data-requests/{request_id}/resolve", operation_id=RESOLVE_DATA_UPDATE)
+    async def resolve_data_update(request: Request, contract_id: str, request_id: str):
+        return await command_for(
+            request, RESOLVE_DATA_UPDATE, contract_id, DataUpdateResolveBody,
+            request_id=str(require_uuid(request_id, "request_id")),
+        )
+
+    @router.get("/{contract_id}/discrepancies", operation_id="list_member_execution_discrepancies")
+    def list_discrepancies(request: Request, contract_id: str):
+        return service.list_discrepancies(principal_for(request), require_uuid(contract_id, "contract_id"))
+
+    @router.post("/{contract_id}/decisions/{decision_id}/discrepancies", operation_id=REPORT_DISCREPANCY)
+    async def report_discrepancy(request: Request, contract_id: str, decision_id: str):
+        return await command_for(
+            request, REPORT_DISCREPANCY, contract_id, DiscrepancyRequestBody,
+            decision_id=str(require_uuid(decision_id, "decision_id")),
+        )
+
+    @router.post("/{contract_id}/discrepancies/{discrepancy_id}/resolve", operation_id=RESOLVE_DISCREPANCY)
+    async def resolve_discrepancy(request: Request, contract_id: str, discrepancy_id: str):
+        return await command_for(
+            request, RESOLVE_DISCREPANCY, contract_id, DiscrepancyResolveBody,
+            discrepancy_id=str(require_uuid(discrepancy_id, "discrepancy_id")),
+        )
 
     @router.post("/{contract_id}/decisions/{decision_id}/adoption-reports", operation_id=REPORT_ADOPTION)
     async def report_adoption(request: Request, contract_id: str, decision_id: str):
@@ -112,12 +240,11 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
         )
 
     @router.get("/{contract_id}/decisions/{decision_id}/execution-outcome", operation_id="get_member_portfolio_execution_outcome")
-    def get_execution_outcome(request: Request, contract_id: str, decision_id: str):
-        # The service purpose is never taken from the request; a screen-level
-        # client has no way to escalate this read to "internal_business_analysis".
+    def get_execution_outcome(request: Request, contract_id: str, decision_id: str, purpose: str = "service"):
         principal = principal_for(request)
         return service.execution_outcome_view(
             principal, require_uuid(contract_id, "contract_id"), require_uuid(decision_id, "decision_id"),
+            purpose=purpose,  # type: ignore[arg-type]
         )
 
     return router
