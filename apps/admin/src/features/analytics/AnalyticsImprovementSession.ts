@@ -24,9 +24,19 @@ export class ImprovementSession {
   private workListeners = new Set<() => void>();
 
   open(source: string) {
-    return this.attempts.get(source) ?? new Attempt(this.attempts, source, (req, work_id) => this.rememberConfirmed({
+    return this.openPendingOrKey(source, source);
+  }
+
+  openPendingOrKey(scope: string, key: string) {
+    for (const attempt of this.attempts.values()) {
+      const snap = attempt.read();
+      if (attempt.scope === scope && snap && (snap.state === "unknown" || snap.state === "pending")) {
+        return attempt;
+      }
+    }
+    return this.attempts.get(key) ?? new Attempt(this.attempts, key, (req, work_id) => this.rememberConfirmed({
       work_id, selection: req.selection, metric: req.selection.metric, observe_from: req.observe_from, observe_until: req.observe_until,
-    }));
+    }), scope);
   }
 
   readWorks = () => this.confirmed;
@@ -73,6 +83,7 @@ class Attempt<T extends Request | DataGapRequest> {
     private attempts: Map<string, Attempt<T>>,
     readonly key: string,
     private onConfirmed?: (request: T, work: string) => void,
+    readonly scope?: string,
   ) {}
 
   read = () => this.snapshot;

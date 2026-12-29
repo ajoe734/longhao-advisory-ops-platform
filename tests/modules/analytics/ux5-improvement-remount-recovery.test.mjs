@@ -39,7 +39,7 @@ async function until(check) {
   }
   assert.fail(String(check));
 }
-async function mount(t, submit = () => ({ state: "unknown" })) {
+async function mount(t, submit = () => ({ state: "unknown" }), { advanceAsOf = false } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/#/crm/funnel", runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -61,18 +61,24 @@ async function mount(t, submit = () => ({ state: "unknown" })) {
   const snapshot = { selection, metric_version: "v2", source_version: "m10-source-generation-v1", rule_versions: ["S03@2.1"],
     value: "0.5", numerator: "1", denominator: "2", unit: "ratio", evidence, fingerprint: "a".repeat(64) };
   const state = { can_drill: true, source_version: snapshot.source_version };
-  const sent = [], lookups = [];
+  const sent = [], lookups = [], ifMatches = [];
+  let now = Date.parse("2026-12-31T16:00:00Z");
   window.fetch = async (url, init) => {
     if (init.method === "POST") {
       if (url === "/api/v1/analytics/improvements/preview") return Response.json(snapshot);
       assert.equal(url, "/api/v1/analytics/improvements/submit");
       lookups.push(init.headers["Analytics-Lookup-Only"]);
+      ifMatches.push(init.headers["If-Match"]);
       sent.push(JSON.parse(init.body));
       const result = await submit();
       return result instanceof Response ? result : Response.json(result);
     }
     if (state.forbidden) return new Response(null, { status: 403 });
     const params = Object.fromEntries(new URL(url, window.location.href).searchParams);
+    if (advanceAsOf && !url.includes("/records") && !params.as_of) {
+      now += 60_000;
+      selection.as_of = new Date(now).toISOString();
+    }
     const base = { mode: params.mode, metric_version: "v2", period: { start: params.period_start, end: params.period_end,
       as_of: selection.as_of, timezone: "Asia/Taipei" } };
     const summary = { state: "complete", value: "0.5", numerator: "1", denominator: "2", observations: 2, pending: 0, gaps: [] };
@@ -90,9 +96,10 @@ async function mount(t, submit = () => ({ state: "unknown" })) {
   await until(() => button("套用"));
   edit('[aria-describedby="analytics-range"]', selection.start);
   edit('form label:nth-child(3) input', selection.end);
-  async function reopen() {
+  async function reopen(recordIndex) {
     await click("套用");
     await click("查看分層來源");
+    if (recordIndex !== undefined) edit('select[name="record"]', String(recordIndex));
     await click("提出改善");
     await until(form);
   }
@@ -100,7 +107,7 @@ async function mount(t, submit = () => ({ state: "unknown" })) {
   await reopen();
   for (const [name, value] of Object.entries(fields)) edit('[name="'+name+'"]', value);
   await delay(10);
-  return { window, button, click, find, edit, form, state, snapshot, sent, lookups, reopen };
+  return { window, button, click, find, edit, form, state, snapshot, sent, lookups, ifMatches, reopen };
 }
 
 async function send(ui) {
@@ -241,4 +248,59 @@ test("原鍵查回遭 403 拒絕，重開不能再重播", async t => {
   assert.equal(ui.button("以原提案查回並續辦"), undefined);
   assert.equal(ui.sent.length, 2);
   assert.deepEqual(ui.sent[1], ui.sent[0]);
+});
+
+test("F2 as_of 前進後重開仍找回未知原案與原鍵，切換紀錄亦阻擋重複送件", async t => {
+  const ui = await mount(t, () => ({ state: "unknown" }), { advanceAsOf: true });
+  await send(ui);
+  const originalAsOf = ui.sent[0].selection.as_of;
+  await ui.reopen();
+  await until(() => ui.form().textContent.includes("結果未知"));
+  assert.equal(ui.form().elements.measure.value, fields.measure);
+  assert.ok(ui.form().elements.measure.readOnly);
+  assert.equal(ui.button("核對改善來源"), undefined);
+  assert.equal(ui.button("送出改善提案"), undefined);
+  assert.match(ui.form().textContent, new RegExp(originalAsOf.replaceAll(".", "\\.")));
+  // Switching to record r2 in the same cohort under a newer as_of still recovers the unresolved r1 attempt.
+  await ui.reopen(1);
+  await until(() => ui.button("以原提案查回並續辦"));
+  assert.equal(ui.button("核對改善來源"), undefined);
+  assert.match(ui.form().textContent, /紀錄 r1/);
+  await ui.click("以原提案查回並續辦");
+  assert.equal(ui.sent.length, 2);
+  assert.deepEqual(ui.sent[1], ui.sent[0]);
+  assert.equal(ui.sent[1].selection.as_of, originalAsOf);
+  assert.deepEqual(ui.lookups, [undefined, "true"]);
+  assert.deepEqual(ui.ifMatches, ['"7"', '"7"']);
+});
+
+test("F2 as_of 前進時仍依來源換版、身分切換與 403 撤權隔離", async t => {
+  const ui = await mount(t, () => ({ state: "unknown" }), { advanceAsOf: true });
+  await send(ui);
+  ui.state.source_version = "v3";
+  await ui.reopen();
+  assertFresh(ui);
+  ui.state.source_version = ui.snapshot.source_version;
+  await ui.reopen();
+  await until(() => ui.button("以原提案查回並續辦"));
+  ui.state.forbidden = true;
+  await ui.click("套用");
+  await until(() => ui.find('[role="alert"]'));
+  ui.state.forbidden = false;
+  await ui.reopen();
+  assertFresh(ui);
+  for (const [name, value] of Object.entries(fields)) ui.edit('[name="' + name + '"]', value);
+  await delay(10);
+  await ui.click("核對改善來源");
+  await ui.click("送出改善提案");
+  assert.equal(ui.sent.length, 2);
+  await until(() => ui.form().textContent.includes("結果未知"));
+  ui.window.fetch = ui.window.fetch.bind(ui.window);
+  ui.window.render();
+  await until(() => !ui.form());
+  await ui.reopen();
+  assert.equal(ui.form().elements.measure.value, "");
+  assert.equal(ui.button("以原提案查回並續辦"), undefined);
+  assert.equal(ui.button("送出改善提案"), undefined);
+  assert.equal(ui.sent.length, 2);
 });

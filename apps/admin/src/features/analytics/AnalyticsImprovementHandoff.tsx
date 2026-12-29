@@ -299,9 +299,23 @@ function viewFilters({ source, service, rule_version }: Selection) {
   return (source || service || rule_version) && <p>來源 {source ?? "全部"} · 服務 {service ?? "全部"} · 規則篩選 {rule_version ?? "全部"}</p>;
 }
 
+function proposalKey(source: Source, includeRecord: boolean) {
+  const { as_of: _asOf, record_id, ...rest } = source.selection;
+  return JSON.stringify({
+    selection: includeRecord ? { ...rest, record_id } : rest,
+    metric_version: source.metric_version,
+    source_version: source.source_version,
+    rule_versions: source.rule_versions,
+    unit: source.unit,
+  });
+}
+
 function Proposal({ source, port, session, close, canViewEconomics }: Connection & { source: Source; close: () => void; canViewEconomics: boolean }) {
-  // bind constructs the complete snapshot in a fixed order, including evidence and versions.
-  const [attempt] = useState(() => (port ? session : new ImprovementSession()).open(JSON.stringify(source)));
+  // Recover unresolved proposals across advancing as_of snapshots and record selection changes
+  // within the same cohort/source version, while isolating by fetcher identity and revocation.
+  const [attempt] = useState(() =>
+    (port ? session : new ImprovementSession()).openPendingOrKey(proposalKey(source, false), proposalKey(source, true)),
+  );
   const submitted = useSyncExternalStore(attempt.subscribe, attempt.read);
   const [draft, setDraft] = useState<Draft>(() => {
     if (!submitted) return empty;
@@ -317,7 +331,8 @@ function Proposal({ source, port, session, close, canViewEconomics }: Connection
   const busy = useRef(false);
   const prepared = useRef<Request | undefined>(undefined);
   const { selection } = source;
-  const module: ImprovementModule = MODULE_OWNERS[selection.metric]!;
+  const activeSelection = submitted ? submitted.request.selection : selection;
+  const module: ImprovementModule = MODULE_OWNERS[activeSelection.metric]!;
   const editable = state === "draft" || state === "rejected" || state === "failed" || state === "not_connected";
   const replay = state === "unknown" || state === "unknown_changed";
   const error = replay ? undefined : validate(draft, source);
@@ -354,15 +369,15 @@ function Proposal({ source, port, session, close, canViewEconomics }: Connection
       aria-describedby="improvement-validation" onChange={e => setDraft({ ...draft, [name]: e.target.value })} /></label>;
   }
   const { comparison, compareError, runCompare } = useGuardedComparison(
-    submitted?.work ? { work_id: submitted.work, selection, observe_from: submitted.request.observe_from,
+    submitted?.work ? { work_id: submitted.work, selection: submitted.request.selection, observe_from: submitted.request.observe_from,
       observe_until: submitted.request.observe_until } : undefined,
     undefined, port, session, canViewEconomics,
   );
   return <><form aria-label="改善提案" onSubmit={event => event.preventDefault()}>
     <h4>改善提案 · 責任模組 {module}</h4>
-    <p>{selection.metric} · 群組 {selection.group ?? "整體"} · 紀錄 {selection.record_id}</p>
-    <p>台北時間 {selection.start} 至 {selection.end}（不含） · 快照 {selection.as_of}</p>
-    {viewFilters(selection)}
+    <p>{activeSelection.metric} · 群組 {activeSelection.group ?? "整體"} · 紀錄 {activeSelection.record_id}</p>
+    <p>台北時間 {activeSelection.start} 至 {activeSelection.end}（不含） · 快照 {activeSelection.as_of}</p>
+    {viewFilters(activeSelection)}
     <p>指標版本 {source.metric_version} · 來源版本 {source.source_version} · 規則 {source.rule_versions.join("、")}</p>
     <p>原值 {source.value} {source.unit}（{source.numerator} / {source.denominator}）</p>
     <div className="analytics-controls">

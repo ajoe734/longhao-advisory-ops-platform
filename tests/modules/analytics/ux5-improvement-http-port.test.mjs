@@ -148,10 +148,12 @@ test("只用同源 POST 與 shell 認證，排除額外身分及承接欄位", a
     const key = post.headers.get("Idempotency-Key");
     if (post.url === SUBMIT) assert.equal(key, request.idempotency_key);
     else assert.match(key, /^[a-f0-9-]{36}$/);
-    assert.deepEqual(Object.fromEntries(post.headers), {
+    const expectedHeaders = {
       "idempotency-key": key,
       accept: "application/json", authorization: "synthetic-supervisor", "content-type": "application/json",
-    });
+    };
+    if (post.url === SUBMIT) expectedHeaders["if-match"] = '"0"';
+    assert.deepEqual(Object.fromEntries(post.headers), expectedHeaders);
   }
 });
 

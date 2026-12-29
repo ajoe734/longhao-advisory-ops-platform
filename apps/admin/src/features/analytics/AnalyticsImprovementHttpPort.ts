@@ -18,11 +18,12 @@ export function createImprovementReader(fetcher: typeof fetch, options?: Omit<Im
 type Target = Readonly<{ expected_version: number }>;
 type Endpoint = "improvements/preview" | "improvements/submit" | "improvements/compare" | "data-gaps/dispatch";
 
-async function post(fetcher: typeof fetch, endpoint: Endpoint, body: object, key: string, lookupOnly = false) {
+async function post(fetcher: typeof fetch, endpoint: Endpoint, body: object, key: string, lookupOnly = false, ifMatch?: string) {
   const response = await fetcher("/api/v1/analytics/" + endpoint, {
     method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
     headers: {
       Accept: "application/json", "Content-Type": "application/json", "Idempotency-Key": key,
+      ...(ifMatch ? { "If-Match": ifMatch } : {}),
       ...(lookupOnly ? { "Analytics-Lookup-Only": "true" } : {}),
     },
     body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
@@ -36,7 +37,7 @@ async function command(fetcher: typeof fetch, endpoint: "data-gaps/dispatch" | "
   if (!lookupOnly && body.expected_version !== version) {
     throw Object.assign(new Error("Target version changed"), { status: 409 });
   }
-  const result = await post(fetcher, endpoint, body, body.idempotency_key, lookupOnly);
+  const result = await post(fetcher, endpoint, body, body.idempotency_key, lookupOnly, '"' + body.expected_version + '"');
   if (result?.state === "confirmed" && typeof result.work_id === "string" && result.work_id.trim()) {
     return { state: "confirmed" as const, work_id: result.work_id };
   }

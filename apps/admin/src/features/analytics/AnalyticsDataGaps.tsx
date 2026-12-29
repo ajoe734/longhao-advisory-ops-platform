@@ -115,24 +115,30 @@ const gapDispatchMessages = {
   failed: "派工失敗，請稍後再試。",
 };
 
+function gapTargetKey(request: DataGapRequest): string {
+  return request.scope === "economics"
+    ? "economics"
+    : request.scope === "customer_results"
+      ? "customer_results"
+      : request.scope === "forecast"
+        ? "forecast"
+        : request.group
+          ? `metric:${request.metric}|group:${request.group}`
+          : "metric:" + request.metric;
+}
+
 function DataGapDispatch({ port, analysis, query, view, session }: {
   port: DataGapPort; analysis: PeriodResult; query: Query; view: CohortView; session: DataGapSession;
 }) {
   const asOf = analysis.column?.data.period.as_of ?? "";
-  const prefix = JSON.stringify([query.analysis.period_start, query.analysis.period_end, asOf, analysis.dimensions]);
+  // Exclude as_of so unresolved dispatch attempts remain recoverable across snapshot refreshes
+  // while staying scoped to the fetcher identity, revocation, period, and dimension filters.
+  const prefix = JSON.stringify([query.analysis.period_start, query.analysis.period_end, analysis.dimensions]);
   const targets = availableGapTargets(analysis, view);
   const existing = session.activeAttempt(prefix);
   const existingReq = existing?.read()?.request;
   const fallbackTarget: DispatchTarget | undefined = existingReq ? {
-    key: existingReq.scope === "economics"
-      ? "economics"
-      : existingReq.scope === "customer_results"
-        ? "customer_results"
-        : existingReq.scope === "forecast"
-          ? "forecast"
-          : existingReq.group
-            ? `metric:${existingReq.metric}|group:${existingReq.group}`
-            : "metric:" + existingReq.metric,
+    key: gapTargetKey(existingReq),
     scope: existingReq.scope,
     metric: existingReq.metric,
     group: existingReq.group ?? null,
@@ -159,6 +165,13 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
     const active = session.activeAttempt(prefix);
     if (active && active !== attempt) {
       setAttempt(active);
+      const req = active.read()?.request;
+      if (req) {
+        setSelectedKey(gapTargetKey(req));
+        setOwnerId(req.owner_id);
+        setModule(req.module);
+        setSummary(req.gap_summary);
+      }
       return;
     }
     if (!active && attempt.key !== desiredKey) {
@@ -345,6 +358,17 @@ function PeriodGaps({ period, filters, label, view, waiting }: {
   </div>;
 }
 
+const sessionIds = new WeakMap<DataGapSession, number>();
+let nextSessionId = 1;
+function dataGapSessionKey(session: DataGapSession): number {
+  let id = sessionIds.get(session);
+  if (id === undefined) {
+    id = nextSessionId++;
+    sessionIds.set(session, id);
+  }
+  return id;
+}
+
 export function AnalyticsDataGaps({ analysis, baseline, query, view, dataGapPort, dataGapSession }: {
   analysis: PeriodResult; baseline: PeriodResult; query: Query; view: CohortView;
   dataGapPort?: DataGapPort; dataGapSession?: DataGapSession;
@@ -379,7 +403,7 @@ export function AnalyticsDataGaps({ analysis, baseline, query, view, dataGapPort
       </div>
       {dataGapPort && analysis.column && (
         query.analysis.mode === "module_data"
-          ? <DataGapDispatch port={dataGapPort} analysis={analysis} query={query} view={view} session={session} />
+          ? <DataGapDispatch key={dataGapSessionKey(session)} port={dataGapPort} analysis={analysis} query={query} view={view} session={session} />
           : <p>合成對帳情境僅供核對，不可派補正式資料來源。</p>
       )}
     </section>}

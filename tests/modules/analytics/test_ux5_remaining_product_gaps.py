@@ -38,11 +38,14 @@ from modules.analytics.domain import (
     CostStatement,
     CustomerResultSnapshot,
     Dataset,
+    EconomyInput,
     Evidence,
     ForecastSnapshot,
+    LedgerRow,
     Period,
     Sample,
     utc_now,
+    wire,
 )
 from modules.analytics.http import analytics_router, data_gap_ports, improvement_ports, improvement_work_port
 from modules.analytics.improvement_handoff import (
@@ -432,27 +435,27 @@ def test_g4_data_gap_dispatch_idempotent_unknown_recovery_and_guards(monkeypatch
     }
 
     # Unconnected default host
-    unconn = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"]})
+    unconn = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'})
     assert unconn.status_code == 200 and unconn.json() == {"state": "not_connected", "work_id": None}
 
     # Unauthorized role denied
-    assert client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("marketing"), "Idempotency-Key": payload["idempotency_key"]}).status_code == 403
+    assert client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("marketing"), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'}).status_code == 403
 
     # Timeout -> unknown -> same-key lookup recovers single work item
     port = _FakeDataGapPort(PERSONAS_BY_KEY["finance-operator"].principal(), owner_id, expected_version=1)
     port.timeout_once = True
     app.dependency_overrides[data_gap_ports] = lambda: {"M14": port}
     try:
-        first = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"]})
+        first = client.post(f"{PATH}/data-gaps/dispatch", json=payload, headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'})
         assert first.status_code == 200 and first.json() == {"state": "unknown", "work_id": None}
         recovered = client.post(f"{PATH}/data-gaps/dispatch", json=payload,
-                                headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"], "Analytics-Lookup-Only": "true"})
+                                headers={**auth("finance-operator"), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"', "Analytics-Lookup-Only": "true"})
         assert recovered.status_code == 200 and recovered.json() == {"state": "confirmed", "work_id": "gap-work-1"}
         assert port.calls == ["lookup", "execute", "lookup"]
         miss = {**payload, "idempotency_key": "ux5-kpi-gap-missing"}
         for request in (miss, payload):
             lookup = client.post(f"{PATH}/data-gaps/dispatch", json=request, headers={
-                **auth("finance-operator"), "Idempotency-Key": request["idempotency_key"], "Analytics-Lookup-Only": "true",
+                **auth("finance-operator"), "Idempotency-Key": request["idempotency_key"], "If-Match": f'"{request["expected_version"]}"', "Analytics-Lookup-Only": "true",
             })
             assert lookup.status_code == 200
             assert lookup.json()["state"] == ("unknown" if request is miss else "confirmed")
@@ -1451,14 +1454,18 @@ def test_g11_submit_lookup_first_and_idempotency_key_header_alignment():
     with TestClient(app) as c:
         # Missing header -> 422
         assert c.post("/api/v1/analytics/improvements/preview", json=sel).status_code == 422
+        # Missing If-Match -> 428
+        assert c.post("/api/v1/analytics/improvements/submit", json=payload, headers={"Idempotency-Key": "ux5-ext-sub-01"}).status_code == 428
+        # Mismatched If-Match vs expected_version -> 422
+        assert c.post("/api/v1/analytics/improvements/submit", json=payload, headers={"Idempotency-Key": "ux5-ext-sub-01", "If-Match": '"99"'}).status_code == 422
         # Mismatched header vs body -> 422
-        assert c.post("/api/v1/analytics/improvements/submit", json=payload, headers={"Idempotency-Key": "different-key-1"}).status_code == 422
+        assert c.post("/api/v1/analytics/improvements/submit", json=payload, headers={"Idempotency-Key": "different-key-1", "If-Match": '"0"'}).status_code == 422
         # Matching header + body recovers confirmed receipt
-        ok = c.post("/api/v1/analytics/improvements/submit", json=payload, headers={"Idempotency-Key": "ux5-ext-sub-01"})
+        ok = c.post("/api/v1/analytics/improvements/submit", json=payload, headers={"Idempotency-Key": "ux5-ext-sub-01", "If-Match": '"0"'})
         assert ok.status_code == 200 and ok.json() == {"state": "confirmed", "work_id": "m13-w1"}
         # Header-only without body idempotency_key succeeds too
         no_body_key = {k: v for k, v in payload.items() if k != "idempotency_key"}
-        ok2 = c.post("/api/v1/analytics/improvements/submit", json=no_body_key, headers={"Idempotency-Key": "ux5-ext-sub-01"})
+        ok2 = c.post("/api/v1/analytics/improvements/submit", json=no_body_key, headers={"Idempotency-Key": "ux5-ext-sub-01", "If-Match": '"0"'})
         assert ok2.status_code == 200 and ok2.json() == {"state": "confirmed", "work_id": "m13-w1"}
 
 
@@ -2469,17 +2476,23 @@ def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
                 return replace(inputs, costs=inputs.costs[:-1])
             if period.start.month == 3 and fault == "version":
                 return replace(inputs, statement_version="other")
-            if period.start.month == 3 and fault in ("reused", "wrong_period"):
+            if period.start.month == 3 and fault in ("reused", "wrong_period", "post_as_of_evidence"):
                 row, *rest = inputs.ledger
-                ref = replace(row.evidence, id=f"rev-1-{row.chain}") if fault == "reused" else replace(
-                    row.evidence, at=datetime(2026, 1, 10, tzinfo=UTC))
-                inputs = replace(inputs, ledger=(replace(row, evidence=ref), *rest))
+                if fault == "reused":
+                    patched = replace(row, evidence=replace(row.evidence, id=f"rev-1-{row.chain}"))
+                elif fault == "wrong_period":
+                    # Business time out of observation period (March -> January) must fail.
+                    patched = replace(row, at=datetime(2026, 1, 10, tzinfo=UTC))
+                else:
+                    # Evidence recorded after compare as_of (2026-05-01T00:00:00Z) must fail.
+                    patched = replace(row, evidence=replace(row.evidence, at=datetime(2026, 5, 2, tzinfo=UTC)))
+                inputs = replace(inputs, ledger=(patched, *rest))
             if period.start.month == 3 and fault == "share":
                 cost, *rest = inputs.costs
                 inputs = replace(inputs, costs=(replace(cost, amount=Decimal("900")), *rest))
             return replace(inputs, complete_ledger_kinds=frozenset({"recognized", "refunded", "commission_paid"}))
 
-    for fault in ("none", "cost", "version", "reused", "wrong_period", "share"):
+    for fault in ("none", "cost", "version", "reused", "wrong_period", "post_as_of_evidence", "share"):
         svc = AnalyticsService(StatementFacts(), None, clock=lambda: now, policy=approved_policy)
         result = ImprovementHandoff(svc, work_port=_RawWorkPort(work_cost)).compare(fin, {"work_id": "w-cost"})
         if fault == "none":
@@ -8958,3 +8971,255 @@ def test_ux5_kpi_dev27_p1_interaction_and_dispatch_receipt_cross_check():
         for q_at, exp_v in ((at_d, "1"), (t2_d, "2"), (t3_d, "3")):
             gx = _query(ed, cid_d, q_at)
             assert gx["cost_ver"] == exp_v and CASE_VERSION_GAP not in gx["cost_ov_gaps"]
+
+
+# ---------------------------------------------------------------------------
+# Claude Round-1 Review Regressions (F1, F5, M10 post-as_of refund no-drift)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shift", [0, -12, 22])
+def test_f1_accounting_evidence_outside_period_before_as_of_is_comparable(shift):
+    """F1: Business time selects period membership; evidence time only must be <= as_of."""
+    fin = PERSONAS_BY_KEY["finance-operator"].principal()
+
+    class _Facts:
+        def metric(self, t, mid, p, pr):
+            if mid != "automatic_reconciliation_rate":
+                return Dataset("empty")
+            at = datetime(2026, p.start.month, 10, tzinfo=UTC)
+            ident = f"imp-{p.start.month}"
+            return Dataset("m14-settlement-import-v1", (
+                Sample(ident, at, Decimal(1), Decimal(1), (Evidence("M14", "settlement_import", ident, at, "1"),)),
+            ))
+
+        def economy(self, t, p):
+            at = datetime(2026, p.start.month, 10, tzinfo=UTC)
+            m = p.start.month
+            rec = lambda c: LedgerRow("recognized", f"r{m}{c}", at, Decimal(100), "TWD",
+                                      Evidence("M14", "posted_revenue", f"r{m}{c}", at, "1"), c)
+            # Same shape as ModuleFacts._ledger: business time = invoice_date, evidence time = invoice.created_at
+            inv = LedgerRow("receivable", f"i{m}", at, Decimal(100), "TWD",
+                            Evidence("M14", "invoice", f"i{m}", at + timedelta(days=shift), "1"), "online_model")
+            return EconomyInput(
+                (*map(rec, CHAINS), inv), (),
+                ("尚缺同期間成本及有效服務戶清冊。",),
+                frozenset({"recognized", "receivable", "refunded", "collected"}), None,
+            )
+
+    svc = AnalyticsService(_Facts(), None, clock=lambda: datetime(2026, 6, 1, tzinfo=UTC), policy=UX5_EXTENDED_POLICY)
+    sel = Selection(metric="automatic_reconciliation_rate", group=None, start="2026-01-01", end="2026-02-01",
+                    as_of="2026-02-05T00:00:00Z", record_id="imp-1")
+    snap = ImprovementHandoff(svc).preview(fin, sel.model_dump())
+    work = ImprovementWorkRecord(
+        work_id="w-f1-shift", tenant_id=str(fin.tenant_id), module="M14", owner_id=str(fin.actor_id),
+        selection=sel, population_digest=snap.population_digest,
+        baseline_value=snap.value, baseline_numerator=snap.numerator, baseline_denominator=snap.denominator,
+        unit=snap.unit, metric_version=snap.metric_version, source_version=snap.source_version,
+        rule_versions=snap.rule_versions, target="0.5", observe_from="2026-03-01", observe_until="2026-04-01",
+    )
+    econ = svc.economics(fin, "2026-01-01", "2026-02-01", "module_data", "2026-02-05T00:00:00Z")
+    assert econ["consolidated"]["receivable"] == "100"
+    res = ImprovementHandoff(svc, work_port=_FakeWorkPort(work)).compare(
+        fin, {"work_id": "w-f1-shift", "as_of": "2026-05-01T00:00:00Z"},
+    )
+    assert res.state == "comparable" and res.comparable is True and res.reasons == ()
+
+
+@pytest.mark.parametrize("case", ["control", "late_cost_evidence", "per_period_statement_version", "bad_business_at", "post_as_of_ref"])
+def test_f1_f5_cost_evidence_timing_and_statement_version_semantics(case):
+    """F1/F5: Late cost evidence (<= as_of) is comparable; per-period statement_version withholds delta; bad business_at/ref_at rejected."""
+    fin = PERSONAS_BY_KEY["finance-operator"].principal()
+    pol = replace(
+        UX5_EXTENDED_POLICY,
+        economics_policy_state="approved",
+        cost_classification=CostClassificationPolicy(version="a1", approved=True),
+    )
+
+    class _Facts:
+        policy_approved = True
+
+        def ver(self, p):
+            return f"stmt-{p.start:%Y-%m}" if case == "per_period_statement_version" else "stmt"
+
+        def metric(self, t, mid, p, pr):
+            at = datetime(2026, p.start.month, 10, tzinfo=UTC)
+            m = p.start.month
+            if mid == "automatic_reconciliation_rate":
+                return Dataset("m14-settlement-import-v1", (
+                    Sample(f"i{m}", at, Decimal(1), Decimal(1), (Evidence("M14", "settlement_import", f"i{m}", at, "1"),)),
+                ))
+            if mid == "service_cost_per_customer":
+                return Dataset(self.ver(p), gaps=("x",))
+            return Dataset("empty")
+
+        def economy(self, t, p):
+            at = datetime(2026, p.start.month, 10, tzinfo=UTC)
+            m = p.start.month
+            late = 24 if case == "late_cost_evidence" else 0
+            ledger = tuple(
+                LedgerRow("recognized", f"r{m}{c}", at, Decimal(1000), "TWD",
+                          Evidence("M14", "posted_revenue", f"r{m}{c}", at, "1"), c)
+                for c in CHAINS
+            )
+            costs = tuple(
+                CostInput(f"{k}{m}", at, k, Decimal(30), "TWD", tuple((c, 1) for c in CHAINS),
+                          Evidence("M14", "cost", f"{k}{m}", at + timedelta(days=late), "1"))
+                for k in ("shared_research", "ai", "data", "labor", "fulfilment")
+            )
+            return EconomyInput(ledger, costs, (), frozenset({"recognized", "refunded", "commission_paid"}),
+                                None, statement_version=self.ver(p))
+
+    svc = AnalyticsService(_Facts(), None, clock=lambda: datetime(2026, 6, 1, tzinfo=UTC), policy=pol)
+    if case in ("bad_business_at", "post_as_of_ref"):
+        orig_snapshot = svc.economics_snapshot
+
+        def _tampered(principal, start, end, mode, as_of):
+            econ, ver, btimes = orig_snapshot(principal, start, end, mode, as_of)
+            if start == "2026-03-01":
+                if case == "bad_business_at":
+                    btimes = (datetime(2026, 1, 10, tzinfo=UTC), *btimes[1:])
+                else:
+                    e0 = {**econ["entries"][0], "source": {**econ["entries"][0]["source"], "at": "2026-05-02T00:00:00Z"}}
+                    econ = {**econ, "entries": [e0, *econ["entries"][1:]]}
+            return econ, ver, btimes
+
+        svc.economics_snapshot = _tampered
+
+    sel = Selection(metric="automatic_reconciliation_rate", group=None, start="2026-01-01", end="2026-02-01",
+                    as_of="2026-02-10T00:00:00Z", record_id="i1")
+    snap = ImprovementHandoff(svc).preview(fin, sel.model_dump())
+    work = ImprovementWorkRecord(
+        work_id="w-f1-f5", tenant_id=str(fin.tenant_id), module="M14", owner_id=str(fin.actor_id),
+        selection=sel, population_digest=snap.population_digest,
+        baseline_value=snap.value, baseline_numerator=snap.numerator, baseline_denominator=snap.denominator,
+        unit=snap.unit, metric_version=snap.metric_version, source_version=snap.source_version,
+        rule_versions=snap.rule_versions, target="0.5", observe_from="2026-03-01", observe_until="2026-04-01",
+    )
+    econ = svc.economics(fin, "2026-01-01", "2026-02-01", "module_data", "2026-02-10T00:00:00Z")
+    assert econ["state"] == "complete" and econ["contribution"] == "2850"
+    res = ImprovementHandoff(svc, work_port=_FakeWorkPort(work)).compare(
+        fin, {"work_id": "w-f1-f5", "as_of": "2026-05-01T00:00:00Z"},
+    )
+    if case in ("bad_business_at", "post_as_of_ref"):
+        assert res.state == "not_comparable" and res.comparable is False and res.contribution_delta is None
+    elif case == "per_period_statement_version":
+        # Distinct cross-period methodology versions intentionally withhold contribution_delta.
+        assert res.state == "comparable" and res.comparable is True and res.contribution_delta is None
+    else:
+        assert res.state == "comparable" and res.comparable is True and res.contribution_delta == "0"
+
+
+def test_f1_real_invoice_api_future_invoice_date_accepted_in_economics_and_compare(monkeypatch):
+    """F1: Real invoice API sets invoice_date in a later month than created_at; economics and compare stay consistent."""
+    import copy
+    import tests.modules.analytics.test_ux5_analytics_subflow_behavior as b
+    from qa.test_ux_v4_crm import onboard_customer, seed_configuration
+
+    fin = PERSONAS_BY_KEY["finance-operator"].principal()
+    runtime, _app, _client, world, s = b._make_runtime_and_seeder(monkeypatch)
+    orig = s.call
+
+    def _call(actor, method, path, body=None, **k):
+        if isinstance(body, dict) and "invoice_date" in body:
+            d = date.fromisoformat(body["invoice_date"])
+            body = {**body, "invoice_date": (d + timedelta(days=40)).isoformat(), "due_date": (d + timedelta(days=60)).isoformat()}
+        return orig(actor, method, path, body, **k)
+
+    monkeypatch.setattr(s, "call", _call)
+    config = seed_configuration(s)
+    onboard_customer(s, config, "member-a", "x", "0900000501", annual_fee="24000.00")
+    invoices = list(world.modules["M14"].repository.read(copy.deepcopy).invoices.values())
+    assert len(invoices) >= 1
+    inv = invoices[0]
+    start = inv.invoice_date.replace(day=1)
+    end = (start + timedelta(days=32)).replace(day=1)
+    assert inv.created_at.astimezone(TAIPEI).date() < start
+
+    later = utc_now() + timedelta(days=200)
+    svc = _extended_service(runtime, world, clock=lambda: later)
+    econ = svc.economics(fin, start.isoformat(), end.isoformat(), "module_data", None)
+    assert econ["consolidated"]["receivable"] == "24000"
+    assert any(x["kind"] == "receivable" and x["amount"] == "24000" for x in econ["entries"])
+    # Wrap real ModuleFacts economy with a deterministic finance metric so compare exercises _period_evidence
+    # against the real invoice row whose source.at (created_at) precedes the invoice_date period.
+    real_facts = svc.adapters["module_data"]
+
+    class _WrappedFacts:
+        def metric(self, t, mid, p, pr):
+            if mid != "automatic_reconciliation_rate":
+                return real_facts.metric(t, mid, p, pr)
+            at = datetime.combine(p.start, datetime.min.time(), tzinfo=TAIPEI) + timedelta(days=1)
+            ident = f"imp-{p.start:%Y-%m}"
+            return Dataset("m14-settlement-import-v1", (
+                Sample(ident, at, Decimal(1), Decimal(1), (Evidence("M14", "settlement_import", ident, at, "1"),)),
+            ))
+
+        def economy(self, t, p):
+            return real_facts.economy(t, p)
+
+    obs_start = (end + timedelta(days=32)).replace(day=1)
+    obs_end = (obs_start + timedelta(days=32)).replace(day=1)
+    base_as_of = wire(datetime.combine(end, datetime.min.time(), tzinfo=TAIPEI) + timedelta(hours=1))
+    cmp_as_of = wire(datetime.combine(obs_end, datetime.min.time(), tzinfo=TAIPEI) + timedelta(days=1))
+    wrapped = AnalyticsService(_WrappedFacts(), None, clock=lambda: later, policy=UX5_EXTENDED_POLICY)
+    sel = Selection(metric="automatic_reconciliation_rate", group=None, start=start.isoformat(), end=end.isoformat(),
+                    as_of=base_as_of, record_id=f"imp-{start:%Y-%m}")
+    snap = ImprovementHandoff(wrapped).preview(fin, sel.model_dump())
+    work = ImprovementWorkRecord(
+        work_id="w-real-inv", tenant_id=str(fin.tenant_id), module="M14", owner_id=str(fin.actor_id),
+        selection=sel, population_digest=snap.population_digest,
+        baseline_value=snap.value, baseline_numerator=snap.numerator, baseline_denominator=snap.denominator,
+        unit=snap.unit, metric_version=snap.metric_version, source_version=snap.source_version,
+        rule_versions=snap.rule_versions, target="0.5",
+        observe_from=obs_start.isoformat(), observe_until=obs_end.isoformat(),
+    )
+    res = ImprovementHandoff(wrapped, work_port=_FakeWorkPort(work)).compare(
+        fin, {"work_id": "w-real-inv", "as_of": cmp_as_of},
+    )
+    assert res.state == "comparable" and res.comparable is True and res.reasons == ()
+
+
+def test_m10_refund_after_as_of_preserves_original_baseline_digest(monkeypatch):
+    """Approved behavior preserved: ordinary M10 refund after as_of never mutates baseline population_digest."""
+    import inspect
+    import tests.modules.analytics.test_ux5_analytics_subflow_behavior as b
+
+    sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
+
+    def _snap(ctx, as_of, start, end, metric="rule_conversion_rate"):
+        svc = _extended_service(ctx["runtime"], ctx["world"], clock=lambda: as_of + timedelta(days=40))
+        g = [m for m in svc.view(sales, start, end, "module_data", wire(as_of))["metrics"] if m["id"] == metric][0]
+        out = {}
+        for grp in g["groups"]:
+            rec = svc.records(sales, metric, start, end, "module_data", wire(as_of), grp["key"], 0, 100)
+            if grp["state"] != "complete":
+                out[grp["key"]] = (grp["state"], grp["gaps"], rec)
+                continue
+            s = ImprovementHandoff(svc).preview(sales, dict(
+                metric=metric, group=grp["key"], start=start, end=end,
+                as_of=wire(as_of), record_id=rec["records"][0]["id"],
+            ))
+            out[grp["key"]] = (s.population_digest, s.value, rec)
+        return out
+
+    src = inspect.getsource(b._build_s01_six_outcome_cohort)
+    mark = "    m10._clock = lambda: t_refund\n"
+    assert src.count(mark) == 1
+    src = src.replace(mark, "    HOOK(locals())\n" + mark)
+    got = {}
+
+    def _hook(loc):
+        day = loc["t_assign"].astimezone(b.TAIPEI).date()
+        args = (loc["t_mature"] + timedelta(minutes=5), day.isoformat(), (day + timedelta(days=1)).isoformat())
+        got["args"] = args
+        got["before"] = _snap(loc, *args)
+
+    ns = dict(vars(b))
+    ns["HOOK"] = _hook
+    exec(src, ns)
+    ctx = ns["_build_s01_six_outcome_cohort"](monkeypatch)
+    after = _snap(ctx, *got["args"])
+    assert got["before"]
+    for key, before_val in got["before"].items():
+        assert after[key] == before_val, key

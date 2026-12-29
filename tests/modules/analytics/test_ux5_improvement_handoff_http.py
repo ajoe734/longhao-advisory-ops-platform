@@ -235,7 +235,7 @@ def test_extended_http_authorized_work_round_trip(case):
     app.state.analytics_bindings = AnalyticsBindings(
         improvements={"M10": target}, work=Reader(), access=lambda principal: access,
     )
-    headers = {"Idempotency-Key": payload["idempotency_key"]}
+    headers = {"Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'}
     selection = {**payload["selection"], "source": "S03", "rule_version": "S03@2.1"}
     compare = "/api/v1/analytics/improvements/compare"
     metrics = "/api/v1/analytics/metrics"
@@ -243,12 +243,12 @@ def test_extended_http_authorized_work_round_trip(case):
         context = client.get(metrics).json()["handoff"]
         assert context == {"improvement_version": 3, "data_gap_version": None, "works": []}
         assert "handoff" not in client.get(metrics, params={"mode": "mock_reconciliation"}).json()
-        preview = client.post(PREVIEW, json=selection, headers=headers).json()
+        preview = client.post(PREVIEW, json=selection, headers={"Idempotency-Key": payload["idempotency_key"]}).json()
         assert preview["selection"] == selection and len(preview["population_digest"]) == 64
         body = {**payload, "selection": selection, "fingerprint": preview["fingerprint"],
                 "observe_from": "2026-03-01", "observe_until": "2026-04-01"}
         invalid = {**body, "selection": payload["selection"], "idempotency_key": "unfiltered"}
-        assert client.post(SUBMIT, json=invalid, headers={"Idempotency-Key": "unfiltered"}).status_code == 409
+        assert client.post(SUBMIT, json=invalid, headers={"Idempotency-Key": "unfiltered", "If-Match": f'"{body["expected_version"]}"'}).status_code == 409
         assert not target.writes
         target.timeout = True
         assert client.post(SUBMIT, json=body, headers=headers).json()["state"] == "unknown"
@@ -288,3 +288,117 @@ def test_extended_http_authorized_work_round_trip(case):
         current = replace(actor, tenant_id=uuid4())
         assert client.post(compare, json=request, headers=headers).status_code == 404
         assert len(target.writes) == 1
+
+
+@pytest.mark.parametrize("endpoint", ["submit", "dispatch"])
+def test_if_match_header_enforcement_and_version_binding(case, endpoint):
+    """F3: Strong ETag If-Match header required on ux5_extended submit & dispatch and matched to expected_version."""
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from longhao_platform.types import PlatformError
+    from modules.analytics.domain import UX5_EXTENDED_POLICY, Dataset, Evidence, Sample
+    from modules.analytics.http import analytics_router
+    from modules.analytics.improvement_handoff import Receipt
+    from modules.analytics.service import AnalyticsService
+
+    _, actor, imp_payload, _facts, _target = case
+    now = datetime(2026, 4, 2, tzinfo=UTC)
+    writes = {}
+    calls = []
+
+    class _GapFacts:
+        def metric(self, tenant, mid, period, principal):
+            if mid == "complaint_rate":
+                return Dataset("m13-v1", gaps=("missing",))
+            return Dataset("empty")
+
+    class _Target:
+        def lookup(self, principal, command):
+            calls.append(("lookup", command.request.expected_version, command.request.idempotency_key))
+            return writes.get(command.request.idempotency_key)
+
+        def execute(self, principal, command):
+            calls.append(("execute", command.request.expected_version, command.request.idempotency_key))
+            r = Receipt(digest=command.digest, work_id="w-ifmatch")
+            writes[command.request.idempotency_key] = r
+            return r
+
+    target = _Target()
+    if endpoint == "submit":
+        from modules.analytics.http import improvement_ports
+        svc = AnalyticsService(_facts, _facts, clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+        url = SUBMIT
+        body = {**imp_payload, "expected_version": 0, "idempotency_key": "ifmatch-imp-0001"}
+        # Re-preview under UX5_EXTENDED_POLICY so fingerprint matches
+        from modules.analytics.improvement_handoff import ImprovementHandoff
+        snap = ImprovementHandoff(svc).preview(actor, body["selection"])
+        body["fingerprint"] = snap.fingerprint
+        dep = improvement_ports
+        dep_val = lambda: {"M10": target}
+    else:
+        from modules.analytics.http import data_gap_ports
+        sup = replace(actor, roles=frozenset({"service_supervisor"}))
+        actor = sup
+        svc = AnalyticsService(_GapFacts(), _GapFacts(), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+        url = "/api/v1/analytics/data-gaps/dispatch"
+        body = {
+            "scope": "metric", "metric": "complaint_rate", "start": "2026-01-01", "end": "2026-02-01",
+            "as_of": "2026-02-01T00:00:00Z", "module": "M13", "owner_id": str(actor.actor_id),
+            "gap_summary": "補客訴來源", "expected_version": 0, "idempotency_key": "ifmatch-gap-0001",
+        }
+        dep = data_gap_ports
+        dep_val = lambda: {"M13": target}
+
+    app = FastAPI()
+
+    @app.exception_handler(PlatformError)
+    async def _problem(_request, exc):
+        return JSONResponse({"code": exc.code, "detail": exc.detail}, status_code=exc.status)
+
+    app.include_router(analytics_router(svc, lambda: actor), prefix="/api/v1")
+    app.dependency_overrides[dep] = dep_val
+
+    base_headers = {"Idempotency-Key": body["idempotency_key"]}
+    with TestClient(app) as client:
+        # Missing If-Match -> 428
+        assert client.post(url, json=body, headers=base_headers).status_code == 428
+        # Weak, unquoted, negative, leading-zero, wildcard, duplicate -> 422
+        for bad in ('W/"0"', "0", '"-1"', '"00"', '"*"', '"abc"'):
+            assert client.post(url, json=body, headers={**base_headers, "If-Match": bad}).status_code == 422, bad
+        # Mismatched header vs body expected_version -> 422
+        assert client.post(url, json=body, headers={**base_headers, "If-Match": '"1"'}).status_code == 422
+        # Bool expected_version rejected -> 422
+        assert client.post(url, json={**body, "expected_version": True}, headers={**base_headers, "If-Match": '"1"'}).status_code == 422
+        # Duplicate If-Match header -> 422
+        dup_resp = client.post(url, json=body, headers=[("Idempotency-Key", body["idempotency_key"]), ("If-Match", '"0"'), ("If-Match", '"0"')])
+        assert dup_resp.status_code == 422
+        assert not calls
+        # Matching "0" succeeds
+        ok = client.post(url, json=body, headers={**base_headers, "If-Match": '"0"'})
+        assert ok.status_code == 200 and ok.json() == {"state": "confirmed", "work_id": "w-ifmatch"}
+        # Lookup-only with mismatched If-Match -> 422 (no lookup call)
+        calls_before = len(calls)
+        assert client.post(url, json=body, headers={**base_headers, "If-Match": '"9"', "Analytics-Lookup-Only": "true"}).status_code == 422
+        assert len(calls) == calls_before
+        # Lookup-only with matching original If-Match recovers receipt
+        rec = client.post(url, json=body, headers={**base_headers, "If-Match": '"0"', "Analytics-Lookup-Only": "true"})
+        assert rec.status_code == 200 and rec.json() == {"state": "confirmed", "work_id": "w-ifmatch"}
+        # Omitting expected_version in body while providing If-Match header merges cleanly
+        no_ver_body = {k: v for k, v in body.items() if k != "expected_version"}
+        ok_hdr = client.post(url, json=no_ver_body, headers={**base_headers, "If-Match": '"0"'})
+        assert ok_hdr.status_code == 200 and ok_hdr.json() == {"state": "confirmed", "work_id": "w-ifmatch"}
+        assert len(writes) == 1
+
+
+def test_v4_published_if_match_backward_compatible_and_rejects_mismatch(connected):
+    """F3: v4_published allows omitting If-Match for compatibility but rejects malformed or mismatched If-Match."""
+    client, payload, _facts, target = connected
+    # Missing If-Match still works on v4_published
+    assert client.post(SUBMIT, json=payload, headers={**AUTH, "If-Match": 'W/"1"'}).status_code == 422
+    assert client.post(SUBMIT, json=payload, headers={**AUTH, "If-Match": '"99"'}).status_code == 422
+    assert not target.writes
+    ok = client.post(SUBMIT, json=payload, headers=AUTH)
+    assert ok.status_code == 200 and ok.json()["state"] == "confirmed"
+    assert len(target.writes) == 1

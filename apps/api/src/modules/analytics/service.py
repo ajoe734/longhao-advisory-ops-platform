@@ -259,7 +259,7 @@ class AnalyticsService:
     def economics(self, principal: Principal, start, end, mode, as_of) -> dict:
         return self.economics_snapshot(principal, start, end, mode, as_of)[0]
 
-    def economics_snapshot(self, principal: Principal, start, end, mode, as_of) -> tuple[dict, str | None]:
+    def economics_snapshot(self, principal: Principal, start, end, mode, as_of) -> tuple[dict, str | None, tuple[datetime, ...]]:
         """Keep the statement version from the very same authorized ledger read."""
         facts, period, envelope = self._context(principal, ECON_ROLES, start, end, mode, as_of)
         inputs = facts.economy(str(principal.tenant_id), period)
@@ -461,7 +461,8 @@ class AnalyticsService:
                     }
             else:
                 response["forecast"] = {"state": "unavailable", "expected_contribution": None, "currency": None, "gaps": fc_gaps, "sources": []}
-        return response, inputs.statement_version
+        business_times = tuple(row.at for row in ledger) + tuple(cost.at for cost, _ in allocations)
+        return response, inputs.statement_version, business_times
 
     def _context(self, principal, roles, start, end, mode, as_of):
         if not principal.enabled or principal.actor_type != "human" or not principal.roles & roles:

@@ -609,7 +609,7 @@ class ImprovementHandoff:
         accounting = None
         documents = set()
         if principal.roles & ECON_ROLES:
-            econ, statement = self.analytics.economics_snapshot(
+            econ, statement, business_times = self.analytics.economics_snapshot(
                 principal, period.start.isoformat(), period.end.isoformat(), "module_data", wire(period.as_of),
             )
             if any(econ[k] != overview[k] for k in ("period", "mode", "metric_version")):
@@ -617,9 +617,15 @@ class ImprovementHandoff:
             cost = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
             if statement and statement != cost["source_version"]:
                 raise _stale()
-            for entry in (*econ["entries"], *econ["allocations"]):
+            entries = (*econ["entries"], *econ["allocations"])
+            if len(business_times) != len(entries):
+                raise _stale()
+            for entry, business_at in zip(entries, business_times):
                 ref = entry["source"]
-                if not is_valid_evidence_version(ref["version"]) or not period.contains(datetime.fromisoformat(ref["at"])):
+                ref_at = datetime.fromisoformat(ref["at"])
+                if (not is_valid_evidence_version(ref["version"])
+                        or not period.contains(business_at)
+                        or ref_at.tzinfo is None or ref_at > period.as_of):
                     raise _stale()
                 documents.add((ref["module"], ref["resource"], ref["id"]))
             if selected.metric == "service_cost_per_customer":

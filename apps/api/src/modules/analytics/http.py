@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import re
 
 from pydantic import Field
 
@@ -172,6 +173,31 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
             return payload
         return {**payload, "idempotency_key": key}
 
+    _IF_MATCH_PATTERN = re.compile(r'^"(0|[1-9][0-9]{0,17})"$')
+
+    def resolve_if_match(request: Request, *, required: bool, error_code: str) -> int | None:
+        values = request.headers.getlist("if-match")
+        if len(values) > 1:
+            raise PlatformError(422, error_code, "If-Match 標頭不得重複。")
+        if not values:
+            if required:
+                raise PlatformError(428, error_code, "此操作需要強 ETag If-Match 標頭。")
+            return None
+        match = _IF_MATCH_PATTERN.fullmatch(values[0])
+        if match is None:
+            raise PlatformError(422, error_code, "If-Match 標頭須為非負整數強 ETag。")
+        return int(match.group(1))
+
+    def merge_if_match(request: Request, payload: dict, *, required: bool, error_code: str) -> dict:
+        version = resolve_if_match(request, required=required, error_code=error_code)
+        if version is None or not isinstance(payload, dict):
+            return payload
+        if "expected_version" in payload:
+            if type(payload["expected_version"]) is not int or payload["expected_version"] != version:
+                raise PlatformError(422, error_code, "If-Match 標頭與本文 expected_version 不一致。")
+            return payload
+        return {**payload, "expected_version": version}
+
     def lookup_only(request: Request, code: str) -> bool:
         values = request.headers.getlist("Analytics-Lookup-Only")
         if values and values != ["true"]:
@@ -197,6 +223,7 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
         ports: dict[str, CommandPort] = Depends(improvement_ports),
     ) -> Result:
         merged = merge_idempotency_key(request, payload, required=strict_headers, error_code="IMPROVEMENT_INVALID")
+        merged = merge_if_match(request, merged, required=strict_headers, error_code="IMPROVEMENT_INVALID")
         return ImprovementHandoff(service, ports).submit(principal, merged, lookup_only=lookup_only(request, "IMPROVEMENT_INVALID"))
 
     @router.post("/improvements/compare", operation_id="compare_analytics_improvement")
@@ -217,6 +244,7 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
         ports: dict[str, DataGapCommandPort] = Depends(data_gap_ports),
     ) -> Result:
         merged = merge_idempotency_key(request, payload, required=strict_headers, error_code="DATA_GAP_INVALID")
+        merged = merge_if_match(request, merged, required=strict_headers, error_code="DATA_GAP_INVALID")
         return DataGapHandoff(service, ports).dispatch(principal, merged, lookup_only=lookup_only(request, "DATA_GAP_INVALID"))
 
     return router

@@ -41,7 +41,7 @@ npm run build --prefix apps/admin
 `DEFAULT_POLICY` 保留已發布 v4 的 13 指標與回應形狀。`UX5_EXTENDED_POLICY` 在同一個 AnalyticsService 與 ModuleFacts 啟用四個額外指標、逐案結果、財務子來源與授權工作摘要。最低樣本適用範圍、成本分類、留存母體與觀察期仍待治理核定。擴充設定本身不授予正式寫入權或政策核定。
 
 1. 從 S21.4 同一截止點與篩選下鑽。preview 核對所有分頁、逐筆來源、分子與分母，回傳母體摘要及綁定操作者的 fingerprint。續約使用 S05 有效規則修訂與原 generation，保留拒絕與未接觸名單。
-2. submit 與 data-gaps/dispatch 僅經目標模組 lookup、execute。操作結果未知時以原本文、原鍵與 `Analytics-Lookup-Only: true` 查回，查無收據仍為未知。承接端須授權並原子記錄工作、版本、冪等收據、稽核與 outbox。缺提供端顯示未接通。
-3. compare 僅接收 work_id 與選填 as_of。從授權原工作讀取基準與觀察期，重查兩期來源。缺原摘要、錯群組、規則改版、來源錯期或取消時不比較。未成熟維持觀察。每期分列母體、版本、品質與獲准檢視的全期帳務。已認列收入已扣認列沖回，列示實收與退款時不再扣一次。缺成本、佣金、退款或政策核定時，淨貢獻差額未知。單項達標不代表整體成效。
+2. submit 與 data-gaps/dispatch 僅經目標模組 lookup、execute。擴充契約要求 `Idempotency-Key` 與強 ETag `If-Match`（`^"(0|[1-9][0-9]{0,17})"$`，須與本文 `expected_version` 一致；缺漏回 428、格式錯或不一致回 422；`preview`/`compare` 不需 `If-Match`）。操作結果未知時以原本文、原鍵、原 `If-Match` 與 `Analytics-Lookup-Only: true` 查回，查無收據仍為未知。承接端須授權並原子記錄工作、版本、冪等收據、稽核與 outbox。缺提供端顯示未接通。
+3. compare 僅接收 work_id 與選填 as_of。從授權原工作讀取基準與觀察期，重查兩期來源。缺原摘要、錯群組、規則改版、來源錯期或取消時不比較。帳務以業務時間核對歸期，憑證時間只須不晚於快照 `as_of`。`CostStatement.version`（`statement_version`）代表跨期成本清冊口徑版，而非各期修訂號；各期識別由 `(tenant, start, end)` 與逐筆 `CostInput.evidence.{id, version}` 表達，口徑版不同時保留 `contribution_delta = null` 並拒絕單位成本跨期比較。未成熟維持觀察。每期分列母體、版本、品質與獲准檢視的全期帳務。已認列收入已扣認列沖回，列示實收與退款時不再扣一次。缺成本、佣金、退款或政策核定時，淨貢獻差額未知。單項達標不代表整體成效。
 
 模組不新增資料表。正式宿主與契約尚待唯一寫入者依 [接回提案](../../../../../database/proposals/ux-v5/analytics/remaining-contracts.md) 整合。離線回歸及母卡缺口見 [測試紀錄 §6](../../../../../tests/modules/analytics/ux5-remaining-product-gaps.md)。

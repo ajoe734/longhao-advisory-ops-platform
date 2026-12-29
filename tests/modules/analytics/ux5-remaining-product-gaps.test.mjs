@@ -313,6 +313,7 @@ test("S21.4 comparison formats approved TWD deltas in 元 (not 分鐘) and HTTP 
     expected_version: 3, idempotency_key: "imp-hdr-01",
   });
   assert.equal(sent[0].headers["Idempotency-Key"], "imp-hdr-01");
+  assert.equal(sent[0].headers["If-Match"], '"3"');
   assert.equal(sent[0].body.idempotency_key, "imp-hdr-01");
 
   const gapPort = window.createDataGapHttpPort(fakeFetch, { expected_version: 2 });
@@ -323,6 +324,7 @@ test("S21.4 comparison formats approved TWD deltas in 元 (not 分鐘) and HTTP 
   });
   assert.equal(sent[1].url, "/api/v1/analytics/data-gaps/dispatch");
   assert.equal(sent[1].headers["Idempotency-Key"], "gap-hdr-01");
+  assert.equal(sent[1].headers["If-Match"], '"2"');
   assert.equal(window.createDataGapHttpPort(fakeFetch, { expected_version: -1 }), undefined);
 });
 
@@ -405,6 +407,7 @@ test("S21.4 F4/F5 data-gap targets exact visible group, hides filtered-out group
   const backendFetch = async (url, init) => {
     const body = JSON.parse(init.body);
     assert.equal(init.headers["Analytics-Lookup-Only"], httpCalls.length ? "true" : undefined);
+    assert.equal(init.headers["If-Match"], '"1"');
     httpCalls.push(body);
     attemptCount++;
     if (attemptCount === 1) throw new TypeError("Failed to fetch");
@@ -474,10 +477,12 @@ test("S21.4 F5 ImprovementHandoff recovers unknown submission across version bum
   let submitCount = 0;
   const backendFetch = async (url, init) => {
     if (String(url).includes("/improvements/preview")) {
+      assert.equal(init.headers["If-Match"], undefined);
       return Response.json(snapshot);
     }
     const body = JSON.parse(init.body);
     assert.equal(init.headers["Analytics-Lookup-Only"], submitPosts.length ? "true" : undefined);
+    assert.equal(init.headers["If-Match"], '"1"');
     submitPosts.push(body);
     submitCount++;
     if (submitCount === 1) throw new TypeError("Failed to fetch");
@@ -1146,4 +1151,110 @@ test("S21.4 只讀宿主回讀既有工作，分列兩期帳務與品質，拒�
     assert.doesNotMatch(section().textContent, /已達標|TWD|service-v1/);
   }
   assert.ok(requests.every(([url]) => url.endsWith("/compare")));
+});
+
+test("F2 DataGapDispatch retains unknown attempt and original key across advancing as_of, and isolates on identity/revocation", async t => {
+  const win = setupDom(t);
+  let now = Date.parse("2026-12-31T16:00:00Z");
+  let forbidden = false;
+  const makeFetcher = () => async url => {
+    if (forbidden) return new Response(null, { status: 403 });
+    const parsed = new URL(String(url), "https://example.invalid");
+    if (parsed.pathname.endsWith("/metrics") && !parsed.searchParams.get("as_of")) {
+      now += 60_000;
+    }
+    const period = { ...basePeriod, as_of: new Date(now).toISOString() };
+    if (parsed.pathname.endsWith("/service-economics")) {
+      return Response.json({
+        period, mode: "module_data", metric_version: "ux4-kpi-v2", currency: "TWD",
+        close_state: null, policy_state: "TBD", state: "unavailable", gaps: ["尚缺正式成本清冊"],
+        consolidated: {}, chains: [], cost_totals: {}, total_cost: null, contribution: null, entries: [], allocations: [],
+      });
+    }
+    return Response.json({ period, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: true, metrics: [] });
+  };
+  const calls = [];
+  let attempt = 0;
+  const backendFetch = async (_url, init) => {
+    calls.push({ headers: init.headers, body: JSON.parse(init.body) });
+    attempt += 1;
+    if (attempt === 1) throw new TypeError("Failed to fetch");
+    return Response.json({ state: "confirmed", work_id: "gap-asof-1" });
+  };
+  const fetcher = makeFetcher();
+  const port = win.createDataGapHttpPort(backendFetch, { expected_version: 5 });
+  win.mount(fetcher, undefined, port);
+  await waitFor(() => win.document.body.textContent.includes("查資料缺口"), win.document, "open gap");
+  [...win.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => win.document.querySelector('input[name="gap_owner_id"]'), win.document, "owner input");
+  setValue(win, win.document.querySelector('input[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+  setValue(win, win.document.querySelector('input[name="gap_summary"]'), "補跨快照成本清冊");
+  await waitFor(() => [...win.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "派補資料來源" && !b.disabled), win.document, "send enabled");
+  [...win.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
+  await waitFor(() => win.document.body.textContent.includes("派工結果未知"), win.document, "unknown");
+  const originalAsOf = calls[0].body.as_of;
+  // Re-apply advances metrics as_of and remounts Results (closing DataGaps panel).
+  [...win.document.querySelectorAll("button")].find(b => b.textContent === "套用").click();
+  await waitFor(() => !win.document.querySelector('input[name="gap_summary"]'), win.document, "gap closed on reapply");
+  await waitFor(() => win.document.body.textContent.includes("查資料缺口"), win.document, "reopen btn after reapply");
+  [...win.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => [...win.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "以原鍵查回"), win.document, "lookup btn after advancing as_of");
+  assert.equal([...win.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "派補資料來源"), false);
+  assert.equal(win.document.querySelector('input[name="gap_summary"]').value, "補跨快照成本清冊");
+  assert.equal(win.document.querySelector('input[name="gap_summary"]').readOnly, true);
+  [...win.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "以原鍵查回").click();
+  await waitFor(() => win.document.body.textContent.includes("gap-asof-1"), win.document, "confirmed");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].body, calls[0].body);
+  assert.equal(calls[1].body.as_of, originalAsOf);
+  assert.equal(calls[0].headers["If-Match"], '"5"');
+  assert.equal(calls[1].headers["If-Match"], '"5"');
+  assert.equal(calls[0].headers["Analytics-Lookup-Only"], undefined);
+  assert.equal(calls[1].headers["Analytics-Lookup-Only"], "true");
+
+  // Identity change (new fetcher) and 403 revocation both clear unresolved attempts across moving as_of.
+  const win2 = setupDom(t);
+  let calls2 = 0;
+  const f2 = makeFetcher();
+  const p2 = win2.createDataGapHttpPort(async () => { calls2++; throw new TypeError("lost"); }, { expected_version: 5 });
+  win2.mount(f2, undefined, p2);
+  await waitFor(() => win2.document.body.textContent.includes("查資料缺口"), win2.document);
+  [...win2.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => win2.document.querySelector('input[name="gap_owner_id"]'), win2.document);
+  setValue(win2, win2.document.querySelector('input[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+  setValue(win2, win2.document.querySelector('input[name="gap_summary"]'), "待撤權");
+  await waitFor(() => [...win2.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => !b.disabled), win2.document);
+  [...win2.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
+  await waitFor(() => win2.document.body.textContent.includes("派工結果未知"), win2.document);
+  // 403 revokes
+  forbidden = true;
+  [...win2.document.querySelectorAll("button")].find(b => b.textContent === "套用").click();
+  await waitFor(() => win2.document.querySelector('[role="alert"]'), win2.document);
+  forbidden = false;
+  [...win2.document.querySelectorAll("button")].find(b => b.textContent === "套用").click();
+  await waitFor(() => !win2.document.querySelector('[role="alert"]') && win2.document.body.textContent.includes("查資料缺口"), win2.document);
+  [...win2.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => win2.document.querySelector('input[name="gap_summary"]'), win2.document);
+  assert.equal(win2.document.querySelector('input[name="gap_summary"]').value, "");
+  assert.equal([...win2.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "以原鍵查回"), false);
+  // New fetcher identity isolates
+  setValue(win2, win2.document.querySelector('input[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+  setValue(win2, win2.document.querySelector('input[name="gap_summary"]'), "身分切換");
+  await waitFor(() => [...win2.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => !b.disabled), win2.document);
+  [...win2.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
+  await waitFor(() => win2.document.body.textContent.includes("派工結果未知"), win2.document);
+  const oldInput = win2.document.querySelector('input[name="gap_summary"]');
+  win2.mount(makeFetcher(), undefined, p2);
+  await waitFor(() => {
+    const cur = win2.document.querySelector('input[name="gap_summary"]');
+    return cur !== oldInput && (!cur || cur.value === "");
+  }, win2.document, "new session replaces DataGapDispatch");
+  await waitFor(() => win2.document.body.textContent.includes("不可計算（成本缺類）"), win2.document, "new identity loaded");
+  if (!win2.document.querySelector('input[name="gap_summary"]')) {
+    [...win2.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  }
+  await waitFor(() => win2.document.querySelector('input[name="gap_summary"]'), win2.document);
+  assert.equal(win2.document.querySelector('input[name="gap_summary"]').value, "");
+  assert.equal([...win2.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "以原鍵查回"), false);
+  assert.equal(calls2, 2);
 });

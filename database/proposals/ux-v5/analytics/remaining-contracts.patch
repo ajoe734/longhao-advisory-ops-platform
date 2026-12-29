@@ -1,5 +1,5 @@
 diff --git a/api/build_contracts.py b/api/build_contracts.py
-index 6d7dfabf6dcb3c70d0e2db4cd2bd3e2113655d5a..a6bdec03d25e9c1caae10c8f2d2fe950b30d7931 100644
+index 6d7dfabf..86e48fa4 100644
 --- a/api/build_contracts.py
 +++ b/api/build_contracts.py
 @@ -2075,7 +2075,8 @@ for code,description in error_descriptions.items():
@@ -12,7 +12,7 @@ index 6d7dfabf6dcb3c70d0e2db4cd2bd3e2113655d5a..a6bdec03d25e9c1caae10c8f2d2fe950
  ANALYTIC_MODE = enum('module_data','mock_reconciliation')
  ANALYTIC_GROUP = string(maxlen=200)
  ANALYTIC_AMOUNT = string(maxlen=120)
-@@ -2085,23 +2086,42 @@ ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','rec
+@@ -2085,23 +2086,44 @@ ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','rec
  ANALYTIC_CATEGORY = enum('shared_research','ai','data','labor','fulfilment')
  ANALYTIC_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,marketing,delivery_operator,service_agent,service_supervisor,internal_auditor,platform_admin'
  ANALYTIC_DETAIL_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,delivery_operator,service_agent,service_supervisor,internal_auditor'
@@ -43,22 +43,24 @@ index 6d7dfabf6dcb3c70d0e2db4cd2bd3e2113655d5a..a6bdec03d25e9c1caae10c8f2d2fe950
     'finance_operator,finance_checker',etag=False,extra_params=ANALYTIC_PARAMS)
 +ANALYTIC_LOOKUP = [{'in':'header','name':'Analytics-Lookup-Only','required':False,'schema':enum('true'),
 +    'description':'僅以原鍵與原請求摘要查回。查無收據時回報 unknown，禁止建立工作。'}]
++ANALYTIC_IF_MATCH = [{'in':'header','name':'If-Match','required':True,'schema':{'type':'string','pattern':'^"(0|[1-9][0-9]{0,17})"$'},
++    'description':'承接目標聚合的強 ETag，須與本文 expected_version 一致；缺漏回 428，格式錯誤或不一致回 422。'}]
 +op('M14','post','/analytics/improvements/preview','preview_analytics_improvement','AnalyticsImprovementSelection','AnalyticsImprovementSnapshot','預覽並鎖定改善交辦來源快照',
 +   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
 +   description='須帶合法 Idempotency-Key 標頭（依 tenant+principal+operation+key 驗證）。僅回傳授權範圍與完整成熟快照。')
 +op('M14','post','/analytics/improvements/submit','submit_analytics_improvement','AnalyticsImprovementRequest','AnalyticsHandoffResult','委派建立改善工作（防重與未知查回）',
-+   ANALYTIC_DETAIL_ROLES,etag=False,status=200,extra_params=ANALYTIC_LOOKUP,
-+   description='須帶合法 Idempotency-Key 標頭；若本文亦提供 idempotency_key，必須與標頭完全一致（不一致回 422）。已受理命令先以原鍵與摘要查回。')
++   ANALYTIC_DETAIL_ROLES,etag=False,status=200,extra_params=ANALYTIC_LOOKUP+ANALYTIC_IF_MATCH,
++   description='須帶合法 Idempotency-Key 與強 ETag If-Match 標頭（須與本文 expected_version 一致；缺漏回 428、格式錯誤或不一致回 422；若本文亦提供 idempotency_key 須與標頭一致）。已受理命令先以原鍵與摘要查回。')
 +op('M14','post','/analytics/improvements/compare','compare_analytics_improvement','AnalyticsImprovementCompareRequest','AnalyticsImprovementComparison','比較改善工作觀察期前後結果',
 +   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
 +   description='須帶合法 Idempotency-Key 標頭。嚴格核對工作 ID、原快照、分子分母、來源/規則/政策版本、兩期成熟度與單位，並按指標方向判斷達標。')
 +op('M14','post','/analytics/data-gaps/dispatch','dispatch_analytics_data_gap','AnalyticsDataGapRequest','AnalyticsHandoffResult','派工資料責任人補齊缺口來源',
-+   ANALYTIC_DETAIL_ROLES,etag=False,status=200,extra_params=ANALYTIC_LOOKUP,
-+   description='須帶合法 Idempotency-Key 標頭；若本文亦提供 idempotency_key，必須與標頭完全一致（不一致回 422）。已受理命令先以原鍵與摘要查回。')
++   ANALYTIC_DETAIL_ROLES,etag=False,status=200,extra_params=ANALYTIC_LOOKUP+ANALYTIC_IF_MATCH,
++   description='須帶合法 Idempotency-Key 與強 ETag If-Match 標頭（須與本文 expected_version 一致；缺漏回 428、格式錯誤或不一致回 422；若本文亦提供 idempotency_key 須與標頭一致）。已受理命令先以原鍵與摘要查回。')
  add('AnalyticsPeriod',{'start':D,'end':D,'timezone':enum('Asia/Taipei'),'as_of':T})
  analytic_request={'period':ref('AnalyticsPeriod'),'mode':ANALYTIC_MODE,'metric_version':string(maxlen=80)}
  analytic_summary={
-@@ -2113,11 +2133,16 @@ add('AnalyticsGroup',{'key':ANALYTIC_GROUP,**analytic_summary})
+@@ -2113,11 +2135,16 @@ add('AnalyticsGroup',{'key':ANALYTIC_GROUP,**analytic_summary})
  add('AnalyticsMetric',{'id':METRIC_ID,'title':string(maxlen=160),'source':string(maxlen=200),'formula':string(maxlen=250),
      'denominator_label':string(maxlen=160),'unit':enum('ratio','minutes','TWD'),**analytic_summary,
      'source_version':nullable(string(maxlen=1000)),'groups':arr(ref('AnalyticsGroup'),0,100000),'can_drill':B})
@@ -76,7 +78,7 @@ index 6d7dfabf6dcb3c70d0e2db4cd2bd3e2113655d5a..a6bdec03d25e9c1caae10c8f2d2fe950
      'sources':arr(ref('AnalyticsSource'),0,100000)})
  add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_version':string(maxlen=1000),
      'records':arr(ref('AnalyticsRecord'),0,100),'gaps':arr(string(maxlen=400),0,100),
-@@ -2125,16 +2150,66 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
+@@ -2125,16 +2152,66 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
  analytic_flows=obj({kind:nullable(ANALYTIC_AMOUNT) for kind in ANALYTIC_KIND['enum']})
  analytic_costs=obj({category:nullable(ANALYTIC_AMOUNT) for category in ANALYTIC_CATEGORY['enum']})
  add('AnalyticsChainEconomics',{'id':ANALYTIC_CHAIN,'flows':analytic_flows,'costs':analytic_costs,
@@ -146,7 +148,7 @@ index 6d7dfabf6dcb3c70d0e2db4cd2bd3e2113655d5a..a6bdec03d25e9c1caae10c8f2d2fe950
  payable_event = 'finance.payable_changed'
  payable_root = '/finance/payables'
 diff --git a/apps/api/src/longhao_platform/http.py b/apps/api/src/longhao_platform/http.py
-index 7f2e60028fa2c656cce945075fdb469426706a93..6fd1609aba71b7dc69544d5f1635dc559eef3a22 100644
+index 7f2e6002..6fd1609a 100644
 --- a/apps/api/src/longhao_platform/http.py
 +++ b/apps/api/src/longhao_platform/http.py
 @@ -11,7 +11,8 @@ from fastapi.staticfiles import StaticFiles
@@ -188,7 +190,7 @@ index 7f2e60028fa2c656cce945075fdb469426706a93..6fd1609aba71b7dc69544d5f1635dc55
 
      @app.get("/api/v1/work-items", tags=["shared-workspace"])
 diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
-index f1eab45fc55a16af18d1b18505fb7d7305bd53e9..e231393790cf7437a95de41b129afa83a70dc1d5 100644
+index f1eab45f..e2313937 100644
 --- a/config/rbac-matrix.csv
 +++ b/config/rbac-matrix.csv
 @@ -204,6 +204,10 @@ M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_check
@@ -203,7 +205,7 @@ index f1eab45fc55a16af18d1b18505fb7d7305bd53e9..e231393790cf7437a95de41b129afa83
  M02,create_subscription_application,POST,/subscriptions/applications,member,self_or_authorized_staff,tenant + linked customer + fixed plan + company authority
  M02,revise_subscription_application,POST,/subscriptions/applications/{application_id}/revision,member,self,tenant + linked customer + own application returned for a new signature + If-Match
 diff --git a/qa/test_ux_v4_analytics.py b/qa/test_ux_v4_analytics.py
-index 3f3c88dc794799de1f3bf10418cf2a3ab7296c65..2dac17905cc53c8ea81c0cdf53a8ee946927f987 100644
+index 3f3c88dc..2dac1790 100644
 --- a/qa/test_ux_v4_analytics.py
 +++ b/qa/test_ux_v4_analytics.py
 @@ -21,7 +21,7 @@ from longhao_platform.http import create_app
@@ -225,7 +227,7 @@ index 3f3c88dc794799de1f3bf10418cf2a3ab7296c65..2dac17905cc53c8ea81c0cdf53a8ee94
          assert overview["period"]["end"] == QUERY["period_end"]
          assert overview["period"]["timezone"] == "Asia/Taipei"
 diff --git a/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py b/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
-index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22ca3574ee 100644
+index 2ec16895..1e231d3b 100644
 --- a/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
 +++ b/tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
 @@ -37,7 +37,7 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
@@ -287,7 +289,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22
      # With no target port at all the answer is not_connected. The host's own wiring is G11a.
      app.dependency_overrides[improvement_ports] = lambda: {}
 -    unconnected = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
-+    unconnected = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"]})
++    unconnected = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'})
      assert unconnected.status_code == 200
      assert unconnected.json() == {"state": "not_connected", "work_id": None}
 
@@ -296,12 +298,12 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22
      app.dependency_overrides[improvement_ports] = lambda: {"M10": port}
      try:
 -        first = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
-+        first = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"]})
++        first = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'})
          assert first.status_code == 200, first.text
          assert first.json() == {"state": "confirmed", "work_id": "m10-improvement-1"}
 
 -        replay = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor"))
-+        replay = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"]})
++        replay = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'})
          assert replay.status_code == 200, replay.text
          assert replay.json() == first.json()
          assert port.calls == ["lookup", "execute", "lookup"]
@@ -314,7 +316,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22
                  == 403
              )
 -            denied = client.post(f"{PATH}/improvements/submit", json=payload, headers=auth(denied_actor))
-+            denied = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth(denied_actor), "Idempotency-Key": payload["idempotency_key"]})
++            denied = client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth(denied_actor), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'})
              assert denied.status_code == 403 and denied.json()["code"] == "IMPROVEMENT_SOURCE_DENIED"
          assert port.calls == calls_before
 
@@ -323,7 +325,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22
              f"{PATH}/improvements/submit",
              json={**payload, "expected_version": 99, "idempotency_key": "ux5-kpi-step4-002"},
 -            headers=auth("sales-supervisor"),
-+            headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-step4-002"},
++            headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-step4-002", "If-Match": '"99"'},
          )
          assert stale_ver.status_code == 409 and stale_ver.json()["code"] == "VERSION_CONFLICT"
          assert len(port.writes) == 1
@@ -332,7 +334,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22
              f"{PATH}/improvements/submit",
              json={**payload, "idempotency_key": "ux5-kpi-step4-003"},
 -            headers=auth("sales-supervisor"),
-+            headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-step4-003"},
++            headers={**auth("sales-supervisor"), "Idempotency-Key": "ux5-kpi-step4-003", "If-Match": f'"{payload["expected_version"]}"'},
          )
          assert stale_fp.status_code == 409 and stale_fp.json()["code"] == "IMPROVEMENT_SOURCE_CHANGED"
 -        assert port.calls == calls_before_stale
@@ -360,7 +362,7 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22
          "idempotency_key": f"ux5-kpi-g10-{module}",
      }
 -    answers = [client.post(f"{PATH}/improvements/submit", json=payload, headers=auth(actor)) for _ in range(2)]
-+    answers = [client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth(actor), "Idempotency-Key": payload["idempotency_key"]}) for _ in range(2)]
++    answers = [client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth(actor), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'}) for _ in range(2)]
      required(
          all(answer.status_code == 200 and answer.json()["state"] == "confirmed" for answer in answers)
          and port.calls == ["lookup", "execute", "lookup"],
@@ -378,12 +380,32 @@ index 2ec16895af7f674b7ce4728251d9d029092e437c..55d32685cb9eefc5c20886a92a59bd22
      }
      first, replay = (
 -        client.post(f"{PATH}/improvements/submit", json=payload, headers=auth("sales-supervisor")) for _ in range(2)
-+        client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"]}) for _ in range(2)
++        client.post(f"{PATH}/improvements/submit", json=payload, headers={**auth("sales-supervisor"), "Idempotency-Key": payload["idempotency_key"], "If-Match": f'"{payload["expected_version"]}"'}) for _ in range(2)
      )
      answer = first.json()
      required(
+diff --git a/tests/modules/analytics/test_ux5_cost_source_evidence.py b/tests/modules/analytics/test_ux5_cost_source_evidence.py
+index fe1eb729..9196dbb2 100644
+--- a/tests/modules/analytics/test_ux5_cost_source_evidence.py
++++ b/tests/modules/analytics/test_ux5_cost_source_evidence.py
+@@ -136,8 +136,13 @@ def test_http_evidence_recovery_permissions_and_tenant_isolation(monkeypatch):
+     # this card requires everywhere else: construct the live ModuleFacts
+     # with SyntheticWorldCostStatementPort injected, rather than relying on
+     # an implicit default inside ModuleFacts itself (removed by this card).
+-    monkeypatch.setattr(platform_http, "ModuleFacts",
+-                        lambda world, store: ModuleFacts(world, store, cost_statement_source=SyntheticWorldCostStatementPort(world)))
++    monkeypatch.setattr(
++        platform_http,
++        "ModuleFacts",
++        lambda world, store, **options: ModuleFacts(
++            world, store, **{**options, "cost_statement_source": SyntheticWorldCostStatementPort(world)},
++        ),
++    )
+     client = TestClient(platform_http.create_app(runtime))
+     query = {**QUERY, "as_of": AS_OF}
+     routes = ("/service-economics", "/metrics", DETAIL)
 diff --git a/tests/modules/analytics/test_ux5_ledger_source_cutoff.py b/tests/modules/analytics/test_ux5_ledger_source_cutoff.py
-index 3d45bbc7f35dbd5046f535167b945e6dbb6a1aad..00725f2af5339cfae051cdd45ff99415e3addb8b 100644
+index 3d45bbc7..00725f2a 100644
 --- a/tests/modules/analytics/test_ux5_ledger_source_cutoff.py
 +++ b/tests/modules/analytics/test_ux5_ledger_source_cutoff.py
 @@ -12,7 +12,7 @@ from longhao_platform import http as platform_http
@@ -414,7 +436,7 @@ index 3d45bbc7f35dbd5046f535167b945e6dbb6a1aad..00725f2af5339cfae051cdd45ff99415
      repo = world.modules["M14"].repository
      before = repo.read(deepcopy)
 diff --git a/tests/modules/analytics/test_ux5_sample_source_identity.py b/tests/modules/analytics/test_ux5_sample_source_identity.py
-index abd8494cf7812d9ddee92234e3147ab357aead08..d4eb9cc43ec9c37e219b9faca1a957a7e34fb28c 100644
+index abd8494c..d4eb9cc4 100644
 --- a/tests/modules/analytics/test_ux5_sample_source_identity.py
 +++ b/tests/modules/analytics/test_ux5_sample_source_identity.py
 @@ -15,7 +15,7 @@ from longhao_platform import http as platform_http
@@ -447,7 +469,7 @@ index abd8494cf7812d9ddee92234e3147ab357aead08..d4eb9cc43ec9c37e219b9faca1a957a7
      if str(principal.tenant_id) != world.tenant_id:
          principal = replace(principal, tenant_id=runtime.store.tenant_id if hasattr(runtime.store, "tenant_id") else principal.tenant_id)
 diff --git a/tests/modules/analytics/test_ux5_source_cutoff.py b/tests/modules/analytics/test_ux5_source_cutoff.py
-index 6458e6dd82ffa674f0e77bc902b34fc33d1f018b..43fe643f63c6babc866d1cd6e6fe1f9e7873891d 100644
+index 6458e6dd..43fe643f 100644
 --- a/tests/modules/analytics/test_ux5_source_cutoff.py
 +++ b/tests/modules/analytics/test_ux5_source_cutoff.py
 @@ -14,7 +14,7 @@ from longhao_platform import http as platform_http
@@ -480,7 +502,7 @@ index 6458e6dd82ffa674f0e77bc902b34fc33d1f018b..43fe643f63c6babc866d1cd6e6fe1f9e
      svc_metric = index(svc_overview)["automatic_reconciliation_rate"]
      svc_detail = service.records(
 diff --git a/tools/ux5-kpi-evidence/run_kpi.py b/tools/ux5-kpi-evidence/run_kpi.py
-index 8fed7568b8dd7561b7dbfdce8be1d10ebb5d01cc..afd65e560ebe688815e36334de5bb3cf5d17b5eb 100644
+index 8fed7568..afd65e56 100644
 --- a/tools/ux5-kpi-evidence/run_kpi.py
 +++ b/tools/ux5-kpi-evidence/run_kpi.py
 @@ -136,12 +136,14 @@ def compare_control(ctx, record_id):
@@ -501,7 +523,7 @@ index 8fed7568b8dd7561b7dbfdce8be1d10ebb5d01cc..afd65e560ebe688815e36334de5bb3cf
      class WorkPort:
          def read(self, principal, work_id):
 diff --git a/tools/ux5-kpi-evidence/test_kpi.mjs b/tools/ux5-kpi-evidence/test_kpi.mjs
-index d3842eb62872cc8ab3e10c93dde892b7e0be409b..b4a76ad2c142211743b14b45c99a3abd89f1e5f2 100644
+index d3842eb6..e296f260 100644
 --- a/tools/ux5-kpi-evidence/test_kpi.mjs
 +++ b/tools/ux5-kpi-evidence/test_kpi.mjs
 @@ -46,7 +46,7 @@ if (process.argv.includes("--component")) {
@@ -513,3 +535,16 @@ index d3842eb62872cc8ab3e10c93dde892b7e0be409b..b4a76ad2c142211743b14b45c99a3abd
            createRoot(document.querySelector("main")).render(<AnalyticsWorkbench fetcher={fetcher}
              improvementPort={port} dataGapPort={createDataGapHttpPort(fetcher,target)} />);
          };` : null}],
+@@ -144,9 +144,9 @@ if (process.argv.includes("--component")) {
+     assert.deepEqual(posts[4],lost);
+     for (const post of posts) {
+       assert.ok(post.key);
+-      assert.equal(post.match,null);
+-      assert.throws(()=>checkHeaders(post),/If-Match/);
++      assert.equal(post.match,'"'+JSON.parse(post.body).expected_version+'"');
++      checkHeaders(post);
+     }
+-    assert.throws(()=>checkReplay(lost,posts[4]),/If-Match/);
++    checkReplay(lost,posts[4]);
+   });
+ }

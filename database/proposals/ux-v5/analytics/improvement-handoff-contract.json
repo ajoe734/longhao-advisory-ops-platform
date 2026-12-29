@@ -16,13 +16,15 @@
       "403": ["ANALYTICS_ACCESS_DENIED", "IMPROVEMENT_SOURCE_DENIED"],
       "409": ["IMPROVEMENT_SOURCE_CHANGED", "DATA_GAP_NOT_PRESENT"],
       "422": ["IMPROVEMENT_INVALID", "DATA_GAP_INVALID", "ANALYTICS_PERIOD_INVALID", "ANALYTICS_FILTER_INVALID"],
+      "428": ["IMPROVEMENT_INVALID", "DATA_GAP_INVALID"],
       "target": "Propagate target PlatformError including authorization, expected version and key conflicts.",
       "404": ["IMPROVEMENT_WORK_NOT_FOUND"]
     },
     "pending": ["shared host, RBAC and generated contract integration", "authorized durable owner ports and work history", "approved policy and production source providers"],
     "headers": {
       "Idempotency-Key": "Required for every ux5_extended POST. The optional submit/dispatch body idempotency_key must match. Published v4 keeps its existing header compatibility.",
-      "Analytics-Lookup-Only": "Only submit and dispatch. Supply exactly one true with identical original body and key after an uncertain outcome. Never execute on this path, including a lookup miss."
+      "If-Match": "Required strong ETag (^\"(0|[1-9][0-9]{0,17})\"$) for ux5_extended submit and dispatch, matching expected_version. Missing returns 428; duplicate, weak, malformed, or mismatched returns 422. Preview and compare do not require If-Match.",
+      "Analytics-Lookup-Only": "Only submit and dispatch. Supply exactly one true with identical original body, key, and If-Match after an uncertain outcome. Never execute on this path, including a lookup miss."
     }
   },
   "mode": "module_data",
@@ -124,6 +126,6 @@
     "period": ["start", "end", "as_of", "group", "metric_version", "source_version", "rule_versions", "record_ids", "population_digest", "numerator", "denominator", "accounting", "quality"],
     "accounting": ["policy_state", "currency", "statement_version", "evidence_digest", "recognized", "collected", "refunded", "commission_paid", "direct_cost", "shared_cost", "total_cost", "contribution", "gaps"],
     "quality": ["metric", "group", "source_version", "value", "numerator", "denominator"],
-    "limits": "Only comparable results carry both periods. Accounting is full-period, finance-only. Unknown costs or pending policy never establish realized contribution. Matching approved statements and currency are required for contribution_delta. Missing quality rows are unknown. target_met concerns only the selected metric."
+    "limits": "Only comparable results carry both periods. Accounting is full-period, finance-only. Business time selects period membership; evidence timestamps only need to be timezone-aware and <= as_of. statement_version is the cross-period cost methodology version (not a per-period revision tag); differing methodology versions withhold contribution_delta (null) and mark service_cost_per_customer not_comparable. Unknown costs or pending policy never establish realized contribution. Matching approved statements and currency are required for contribution_delta. Missing quality rows are unknown. target_met concerns only the selected metric."
   }
 }
