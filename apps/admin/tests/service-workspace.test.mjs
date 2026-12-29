@@ -550,6 +550,8 @@ test("S14.3 an unsettled activity is shown as an estimate, never as the actual c
   const host = await mount(t, caseScreen(serviceCase(), { get: { [`/service-cases/${CASE}/costs`]: costs } }).element);
   await click(host, "查看成本明細");
   const text = host.querySelector('[aria-label="原案成本"]').textContent;
+  assert.doesNotMatch(text, CODE);
+  assert.match(text, /分攤方式 加權最大餘數法/);
   assert.match(text, /暫估成本 1160 TWD（費用未結，非實際成本）/);
   assert.match(text, /預算 900・含人工暫估 1160・\s*實際 未結/);
   assert.doesNotMatch(text, /實際成本 /);
@@ -581,4 +583,66 @@ test("UC-14-E attendance and willingness are recorded apart, and unknown is neve
   await click(panel, "登錄本次紀錄");
   assert.deepEqual([api.posts[0].path, api.posts[0].etag, api.posts[0].body], [`/service-activities/${ACTIVITY}/attendance`, '"2"', {
     customer_id: CUSTOMER, attendance: "attended", follow_up: "granted", evidence_asset_id: id(31), reason: "依現場簽到", contact_consent_id: id(30) }]);
+});
+
+test("UC-14-E follow-up opens only for a consenting attendee and replays the same intake", async t => {
+  const person = { customer_id: CUSTOMER, contract_id: CONTRACT, attendance: "attended", follow_up: "granted", contact_consent_id: id(30), revisions: [] };
+  const activity = { id: ACTIVITY, version: 2, allowed_actions: [], state: "planned", title: "會員說明會", scheduled_at: AT,
+    publication_id: PUBLICATION, budget: { amount: "3000", currency: "TWD" }, participants: [person] };
+  async function open(row, identity = AGENT) {
+    const api = server({ get: { "/service-cases": page([]), "/service-activities": page([row]) },
+      post: (_, n) => {
+        if (n === 1) throw new TypeError("lost");
+        return Response.json(serviceCase(), { status: 201, headers: { ETag: '"1"' } });
+      } });
+    const host = await mount(t, queue(api.fetcher, identity));
+    await click(host, "會員活動");
+    await click(host, row.title);
+    return { host, posts: api.posts };
+  }
+  const label = "受理活動後聯絡";
+  for (const diff of [{ attendance: "unknown" }, { attendance: "absent" }, { follow_up: "declined" }, { contact_consent_id: null }]) {
+    assert.equal(button((await open({ ...activity, participants: [{ ...person, ...diff }] })).host, label), undefined);
+  }
+  assert.equal(button((await open({ ...activity, state: "cancelled" })).host, label), undefined);
+  assert.equal(button((await open(activity, { roles: ["service_supervisor"] })).host, label), undefined);
+  const { host, posts } = await open(activity);
+  await click(host, label);
+  assert.equal(posts.length, 0);
+  const form = host.querySelector('[aria-label="選中活動"] details[open] form');
+  await put(form, "subject", "諮詢活動");
+  await put(form, "description", "希望補充說明");
+  await click(form, "建立案件");
+  assert.equal(posts[0].path, "/service-cases");
+  const { customer_id, activity_id, contact_consent_id, service_origin } = posts[0].body;
+  assert.deepEqual([customer_id, activity_id, contact_consent_id, service_origin], [CUSTOMER, ACTIVITY, id(30), "consented_event_followup"]);
+  assert.ok(posts[0].key);
+  await click(form, "重送原請求");
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.equal(window.location.hash, "#/support/" + CASE);
+});
+
+for (const [code, reason] of Object.entries({
+  contract_reference_mismatch: "契約不屬於本案客戶", payment_reference_mismatch: "付款不屬於本案客戶",
+  original_case_ended: "原案已結案", original_case_mismatch: "原案與本案", maker_checker_violation: "獨立覆核",
+  approval_expired: "核准已過期", approval_mismatch: "核准內容", channel_binding_not_verified: "通路尚未驗證",
+  new_investment_judgment_blocked: "新的投資判斷", research_already_requested: "已提出研究需求",
+  work_time_already_recorded: "工時已登錄", refund_outcome_pending: "退款結果尚未確認",
+  case_assignee_not_eligible: "承辦顧問資格不符", evidence_not_found: "找不到這份證據",
+  publication_not_usable: "研究已撤回、更正", future_code: "作業遭拒",
+})) test("S14.2 refusal " + code, async t => {
+  let withdrawn = false;
+  const item = () => serviceCase({ linked_publication_id: PUBLICATION }, { research: {
+    publication_id: PUBLICATION, state: withdrawn ? "withdrawn" : "published", title: "合成研究", report_version_id: id(14) } });
+  const ui = caseScreen(item, { post: () => { withdrawn = true; return problem(409, code); } });
+  const host = await mount(t, ui.element);
+  const form = host.querySelector('[data-draft="save_case_progress"]');
+  await put(form, "note", "核對原始資料");
+  await put(form, "next", "等待回覆");
+  await click(form, "儲存處理");
+  assert.ok(host.textContent.includes(reason), reason);
+  assert.doesNotMatch(host.textContent, /請重試|synthetic detail/);
+  if (code === "publication_not_usable") {
+    assert.ok(host.querySelector('[data-state="research-unusable"]').textContent.includes(PUBLICATION));
+  }
 });
