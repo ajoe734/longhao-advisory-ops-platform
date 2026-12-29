@@ -222,6 +222,8 @@ def check_research(row, name, sample):
     if name == "revision":
         base, revised = sample["revision_base"], sample["revision_result"]
         require(sample["revision_origin"] == "synthetic_servant_input" and result["review_case_id"] == sample["review"]
+                and sample.get("revision_state") == "completed"
+                and "修訂狀態：completed" in visible and "重大差異，待人工接受" in visible
                 and result["candidate_id"] == base["external_id"]
                 and revised["external_id"] == "synthetic-" + sample["revision"]
                 and revised["checksum_sha256"] != base["checksum_sha256"] and len(sample["diff_summary"]) == 2

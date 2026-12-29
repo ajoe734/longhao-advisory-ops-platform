@@ -708,7 +708,8 @@ def originals(tmp_path_factory):
                       report="private", shared_report="shared", linked_report="shared", publication="private-publication",
                       origin="synthetic_member_input", research_origin="synthetic_research_input",
                       access_origin="synthetic_report_eligibility", revision_origin="synthetic_servant_input",
-                      review="review", revision="rev", revision_base=dict(external_id="base", checksum_sha256="a" * 64),
+                      review="review", revision="rev", revision_state="completed",
+                      revision_base=dict(external_id="base", checksum_sha256="a" * 64),
                       revision_result=dict(external_id="synthetic-rev", checksum_sha256="b" * 64),
                       diff_summary=["配置調整", "結論調整"])
         base = runner.WORK.format(**sample)
@@ -749,7 +750,7 @@ def originals(tmp_path_factory):
                     excluded_research=[] if changed else [dict(report_version_id="shared", reasons=[visible])]))
             if step.name == "revision":
                 result.update(review_case_id="review", candidate_id="base")
-                visible = "base synthetic-rev 配置調整 結論調整"
+                visible = "修訂狀態：completed\nbase synthetic-rev\n重大差異，待人工接受\n配置調整 結論調整"
             req = request(step.path.format(**sample), result, step.method, 403 if step.name == "researchDenied" else 200)
             if post:
                 req.update(if_match=f'"{before}"', key_sha256=runner.digest(key.encode()),
@@ -785,6 +786,7 @@ def test_complete_format_and_external_binding(originals):
     ("10-A-N01", "private", "report", "shared"),
     ("10-A-E01", "unsupported", "shared_report", "other"),
     ("10-A-E01", "revision", "revision", "other"),
+    ("10-A-E01", "revision", "revision_state", "queued"),
     ("10-A-E01", "revision", "diff_summary", []),
     ("10-A-E02", "changed", "profile", 2),
     ("10-A-E02", "researchDenied", "customer", "請洽授權人員接手"),
@@ -796,6 +798,17 @@ def test_reject_mismatched_observation(originals, suffix, step, field, value):
     action_step = next(item for item in PLAN[case] if item.name == step)
     with pytest.raises(ValueError):
         runner.check_step(folder, b, case, action_step, {**sample, field: value})
+
+
+@pytest.mark.parametrize("text", ["修訂狀態：completed", "重大差異，待人工接受"])
+def test_reject_incomplete_revision_display(originals, text):
+    folder, _ = originals
+    case = "UX5-UC-10-A-E01"
+    sample = read(folder / (case + ".json"))["sample"]
+    row = read(folder / (case + ".revision.json"))
+    row["visible"] = row["visible"].replace(text, "")
+    with pytest.raises(ValueError, match="revision comparison"):
+        runner.check_research(row, "revision", sample)
 
 
 @pytest.mark.parametrize("change", [
