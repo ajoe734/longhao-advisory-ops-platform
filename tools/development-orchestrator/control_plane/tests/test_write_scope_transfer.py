@@ -9277,7 +9277,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             runtime_repo.load_runtime_state(cfg)
         self.assertIn(run_id, str(refused.exception))
         self.assertFalse(self.transfer(transfer_id="r15-f3-old").ok)
+        # Even then it may be a copy from before something ended; whoever knows better removes the marker.
         self.write_raw_state(document)
+        with self.assertRaises(runtime_repo.RuntimeStateLost):
+            runtime_repo.load_runtime_state(cfg)
+        runtime_repo.board_state_marker_path(self.status_file).unlink()
         self._r4_reload_and_save(cfg)
         self.assertEqual(self._r13_runs(a), [run_id])
         self.assertIsInstance(json.loads(self.state_file.read_text(encoding="utf-8"))["lease_revision"], int)
@@ -9755,10 +9759,11 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             with self.subTest(name=name):
                 self.state_file.write_bytes(content) if isinstance(content, bytes) else self.write_raw_state(content)
                 self._r17_assert_state_refused(cfg, late, "r17-f4", "handoff")
-        # The latest file still has it, also as a release without revisions writes it.
-        for content in (without_revision, document):
-            self.write_raw_state(content)
-            self.assertIn("pending handoff", self.transfer(transfer_id="r17-f4").error)
+        # The latest file still has it. One that does not count its saves could be older than the markers.
+        self.write_raw_state(without_revision)
+        self._r17_assert_state_refused(cfg, late, "r17-f4")
+        self.write_raw_state(document)
+        self.assertIn("pending handoff", self.transfer(transfer_id="r17-f4").error)
         # Only the scan that no longer finds it settles it.
         self._r4_reload_and_save(cfg)
         self.assertIn("pending handoff", self.transfer(transfer_id="r17-f4").error)
@@ -10900,7 +10905,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     if card == b:
                         self._r9_lease(cfg, "run-a", card, status="completed", pid=None)
                     else:
-                        self._r9_lease(cfg, "run-a", card)
+                        self._r9_lease(cfg, "run-a", card, last_event_at=runtime.utc_now())
                     over = self._r4_disk_workers()["run-a"]["status"] == "completed"
                     state = runtime_repo.load_runtime_state(cfg)
                     with self.assertRaises(runtime_repo.RunAlreadyKnown):
@@ -11200,8 +11205,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     if not counted:
                         del damaged["lease_revision"]
                     self.write_raw_state(damaged) if counted else self.write_runtime_state(damaged)
-                    if counted and isinstance(value, list):
-                        with self.assertRaises(runtime_repo.RuntimeStateLost):  # A list has to name the handoff.
+                    if counted and (value is None or isinstance(value, list)):
+                        with self.assertRaises(runtime_repo.RuntimeStateLost):  # The handoff itself is lost there.
                             runtime_repo.load_runtime_state(cfg)
                         continue
                     self.assertFalse(self.transfer(transfer_id="r19-f8").ok)
@@ -11225,7 +11230,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 }]
                 self.write_board(board)
                 damaged = {**runtime_repo.read_state_document(self.state_file), "pending_handoff_keys": value}
-                self.write_raw_state(damaged)
+                self.write_raw_state(damaged) if value is not None else self.write_runtime_state(damaged)
                 events = self._r8_scan(cfg)
                 self.assertEqual([(event["task_id"], event["reason"]) for event in events], [("UX5-ATTRIBUTION", "handoff_pending")])
                 self.assertEqual(len(self._r15_pending()), 1)

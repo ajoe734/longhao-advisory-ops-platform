@@ -344,10 +344,9 @@ def _lease_sections_in(document: Any) -> set[str]:
         value = document
         for key in path:
             value = value.get(key) if isinstance(value, Mapping) else None
-        if isinstance(value, Mapping):
+        # Handoffs of another kind than a list are there; what they say is for the transfer to refuse.
+        if isinstance(value, Mapping) or name == "pending_handoff_keys" and value is not None:
             present.add(name)
-    if isinstance(document, Mapping) and "pending_handoff_keys" in document:
-        present.add("pending_handoff_keys")  # Of whatever kind; what they say is for the transfer to refuse.
     return present
 
 
@@ -601,17 +600,11 @@ def _leases_behind(document: Any, marked: _MarkedLeases) -> str | None:
             "(remove what is there once it is certain that this is the latest one)"
         )
     revision = _lease_revision(document)
-    if revision is None and marked.revision:
-        # Only the first load of a file from an older release finds one like that, and that is over.
-        return (
-            "is older than the last one written, or damaged: it does not count its saves "
-            f"(no lease revision instead of {marked.revision})"
-        )
     if revision is not None and revision < marked.revision:
         return f"is older than the last one written (lease revision {revision} instead of {marked.revision})"
     if revision is not None and revision > marked.revision:
         return None  # Written, and then nobody got to the markers.
-    # The last one written, or one by hand or by a release that did not count: it has to know at least what was open.
+    # The last one written, or one from before the saves were counted: it has to know at least what was open.
     known = document if isinstance(document, Mapping) else {}
     records = [*known["workers"].items(), *_pruned_evidence(known).items()] if isinstance(known.get("workers"), Mapping) else []
     named = {
@@ -624,6 +617,12 @@ def _leases_behind(document: Any, marked: _MarkedLeases) -> str | None:
         unknown += [f"handoff {key}" for key in marked.handoffs if _record_digest(key) not in kept]
     if unknown:
         return f"is older than the last one written, or damaged: it does not know of {', '.join(unknown)}"
+    if revision is None and marked.revision:
+        # Knowing all that is still open does not make it the latest: what has ended since would be open again.
+        return (
+            f"does not count its saves, while the last one written was number {marked.revision}, so it is an older copy "
+            "(unless an older release has written it since; then remove the markers alone)"
+        )
     if revision is not None and marked.digests - {_leases_digest(document)}:
         return f"is not what was last written, or damaged: its leases are others at the same lease revision {revision}"
     return None
@@ -1900,6 +1899,7 @@ def save_runtime_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     create the file once; it cannot stand in for one that went missing.
     """
     lost = set(_LEASE_SECTIONS) - _lease_sections_in(state) if isinstance(state, RuntimeState) else set()
+    lost -= {"pending_handoff_keys"} & set(state)  # Loaded as null, which the merge does not take for an empty list.
     if lost:  # The merge would read it as "removed on purpose".
         raise RuntimeStateIncomplete(f"this copy of the runtime state has lost {', '.join(sorted(lost))}; load it again")
     _refuse_unusable_records(state)
