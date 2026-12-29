@@ -80,10 +80,10 @@ index 000b87d0d6939ece71fbe2fbe1fa7d83753990be..fd05683f6ffacf365ba7fa29c9619905
          from workers.tasks.crm.consumer import M10EventConsumer
 diff --git a/apps/api/src/modules/crm/postgres_repository.py b/apps/api/src/modules/crm/postgres_repository.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4fb05bbfb0
+index 0000000000000000000000000000000000000000..9dbbe3ba02968ae2a621ef26396ef6d5f27f0801
 --- /dev/null
 +++ b/apps/api/src/modules/crm/postgres_repository.py
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,536 @@
 +"""M10 relational unit of work. The host binds each service and worker to one tenant."""
 +from __future__ import annotations
 +
@@ -91,6 +91,7 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +from copy import deepcopy
 +from dataclasses import dataclass, fields
 +from datetime import datetime, timezone
++import json
 +from typing import Callable
 +from uuid import UUID, uuid4
 +
@@ -215,7 +216,16 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +        with self._unit(True) as unit:
 +            state = unit.load()
 +            before = deepcopy(state)
++            # A sweep can update the same deduplicated item repeatedly. Retain
++            # proof of each in-place step, never infer a batch from a final version.
++            tracked = {key: _SweepItem(**vars(item)) for key, item in state.work_items.items()}
++            state.work_items.update(tracked)
 +            result = callback(state)
++            for key, item in tracked.items():
++                if state.work_items.get(key) is item:
++                    require(vars(item).keys() == vars(before.work_items[key]).keys())
++                    state.work_items[key] = d.CrmWorkItem(**vars(item))
++                    unit.swept[key] = item.version
 +            unit.flush(before, state)
 +        return result
 +
@@ -225,6 +235,15 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +
 +    def snapshot(self):
 +        return self.read(lambda state: state)
++
++
++class _SweepItem(d.CrmWorkItem):
++    """Transaction-only guard for work items, which have no per-update outbox."""
++
++    def __setattr__(self, name, value):
++        if name == "version" and hasattr(self, name) and value != self.version + 1:
++            raise d.StaleVersionError("M10 work item version gap", current_version=self.version)
++        super().__setattr__(name, value)
 +
 +
 +def _scalar(value):
@@ -239,10 +258,15 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +    return cls(**{f.name: override[f.name] if f.name in override else row[f.name] for f in fields(cls)})
 +
 +
++def _same(left, right):
++    # Python equality conflates bool, int and float, including inside nested values.
++    return json.dumps(encode(left), sort_keys=True) == json.dumps(encode(right), sort_keys=True)
++
++
 +def _changes(old, new):
 +    require(old.keys() <= new.keys())
 +    for key, value in new.items():
-+        if key not in old or encode(value) != encode(old[key]):
++        if key not in old or not _same(value, old[key]):
 +            yield key, old.get(key), value
 +
 +
@@ -278,8 +302,8 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +        require(generation and generation.source == decision.signal.source and key[1] in generation.source_event_ids)
 +    for key, assignment in state.source_assignments.items():
 +        decision = state.source_decisions.get((tenant, assignment.signal.id))
-+        require(decision and decision.opportunity_id == key[1] and decision.offer == assignment.offer
-+                and decision.signal == assignment.signal and decision.rule_number == assignment.rule_number
++        require(decision and decision.opportunity_id == key[1] and _same(decision.offer, assignment.offer)
++                and _same(decision.signal, assignment.signal) and decision.rule_number == assignment.rule_number
 +                and assignment.source == assignment.signal.source)
 +    for key, event in state.outbox.items():
 +        require(key == (tenant, event.event_id))
@@ -292,6 +316,7 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +class _Unit:
 +    def __init__(self, db, tenant):
 +        self.db, self.tenant = db, tenant
++        self.swept = {}
 +
 +    def rows(self, query, *params):
 +        for row in self.db.execute(query, (self.tenant, *params)):
@@ -441,6 +466,25 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +                              response_value=decode(row["response"]), error=decode(row["error"]))
 +            state.idempotency[t, receipt.actor_id, operation, receipt.key] = receipt
 +
++    def _advance(self, table, key, old, obj, before, state):
++        steps = obj.version - old.version
++        if steps == 1:
++            return
++        valid = False
++        if steps > 1 and type(obj) is d.CrmWorkItem:
++            valid = self.swept.get(key) == obj.version
++        if steps > 1 and type(obj) is d.Opportunity:
++            versions = sorted(e.aggregate_version for k, e in state.outbox.items()
++                              if k not in before.outbox and e.event_type == "crm.opportunity_changed"
++                              and e.aggregate_type == "opportunity" and e.aggregate_id == obj.id)
++            valid = len(versions) == steps and all(v == old.version + i for i, v in enumerate(versions, 1))
++        if not valid:
++            raise d.StaleVersionError("M10 version gap", current_version=old.version)
++        # core.touch_version advances exactly once per UPDATE. Each step and
++        # the final business values share the transaction and their own CAS.
++        for version in range(old.version, obj.version - 1):
++            self.save(table, _identity(obj), {"version": version + 1}, update=True, cas=version)
++
 +    def flush(self, before, state):
 +        _check(state, self.tenant)
 +        for name, (table, cls) in _ENTITIES.items():
@@ -449,9 +493,8 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +                if table in _MUTABLE:
 +                    data["business_updated_at"] = obj.updated_at
 +                if old:
-+                    if obj.version != old.version + 1:
-+                        raise d.StaleVersionError("M10 update requires the next version", current_version=old.version)
 +                    require(old.created_at == obj.created_at)
++                    self._advance(table, key, old, obj, before, state)
 +                if cls is d.Opportunity and key in state.source_assignments:
 +                    # _assign copies the parent contract id from a signal, not a service id.
 +                    data["source_contract_id"] = data["contract_service_id"]
@@ -471,7 +514,7 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +                                         and candidate.actor_id == obj.sales_actor_id and candidate.qualifies_for_claim), None)
 +                        require(activity is not None)
 +                        data["qualifying_activity_id"] = activity
-+                self.save(table, _identity(obj), data, update=old is not None, cas=old.version if old else None)
++                self.save(table, _identity(obj), data, update=old is not None, cas=obj.version - 1 if old else None)
 +        for name in _PROJECTIONS:
 +            prior = getattr(before, name)
 +            for key, _, obj in _changes(prior, getattr(state, name)):
@@ -527,13 +570,13 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +                reclassified_by=change and change.actor_id, reclassified_at=change and change.recorded_at,
 +                service_case_id=change and change.service_case_id), update=old is not None)
 +            prior = old.contacts if old else ()
-+            require(row.contacts[:len(prior)] == prior)
++            require(_same(row.contacts[:len(prior)], prior))
 +            for index, contact in enumerate(row.contacts[len(prior):], len(prior) + 1):
 +                self.save("crm.source_contact", {"opportunity_id": oid, "contact_no": index}, vars(contact))
 +
 +    def _save_metadata(self, before, state):
 +        prior = len(before.audit_events)
-+        require(state.audit_events[:prior] == before.audit_events)
++        require(_same(state.audit_events[:prior], before.audit_events))
 +        for pos, event in enumerate(state.audit_events[prior:], prior):
 +            require(event.action.startswith("m10."))
 +            try:
@@ -579,7 +622,7 @@ index 0000000000000000000000000000000000000000..7e26d095b28db5da84822a7745920c4f
 +                response=Json(encode(row.response_value)), error=_json(row.error)))
 diff --git a/apps/api/src/modules/crm/storage_codec.py b/apps/api/src/modules/crm/storage_codec.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb517b465b1cb5babe54ebd98ad12e9edcd82fe0
+index 0000000000000000000000000000000000000000..5965e176b249c76ea32e4a96173ec08ac52d563a
 --- /dev/null
 +++ b/apps/api/src/modules/crm/storage_codec.py
 @@ -0,0 +1,155 @@
@@ -587,7 +630,7 @@ index 0000000000000000000000000000000000000000..cb517b465b1cb5babe54ebd98ad12e9e
 +from __future__ import annotations
 +
 +from dataclasses import fields
-+from datetime import date, datetime
++from datetime import date, datetime, timezone
 +from functools import cache
 +import math
 +from types import UnionType
@@ -689,7 +732,7 @@ index 0000000000000000000000000000000000000000..cb517b465b1cb5babe54ebd98ad12e9e
 +        return [encode(v) for v in value]
 +    if cls in (date, datetime):
 +        require(cls is date or value.utcoffset() is not None)
-+        data = value.isoformat()
++        data = value.astimezone(timezone.utc).isoformat() if cls is datetime else value.isoformat()
 +    elif cls is tuple:
 +        data = [encode(v) for v in value]
 +    elif cls in _RECORDS.values():
