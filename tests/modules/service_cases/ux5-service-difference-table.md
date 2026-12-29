@@ -158,3 +158,10 @@
 | `git diff --check f59b1d9b` | 退出 0 |
 
 產品 API、事件、權限、資料表與 migration 無變更。僅離線驗收收據新增兩張流程圖、兩筆寫入與結果，舊收據不能代替本版。B2、B3 仍依上表協調。hosted PG 多連線、同版完整 CI、合併及兩項正式驗收仍待執行，未登錄 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`。
+
+### DEV-22 隔離接線回歸
+
+首推 `a00881d03072407dbb3987ec405a130e73e1f2b3` 的 [快檢 52590570162](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52590570162) 僅 audit 組失敗。工作台第一行新增匯入，導致原補丁第一段無法套用。`git apply --check project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch` 在該版退出 1。最終程式版 `4048066a3ea719f0d44462e16edb1d3baab8b56b` 只將 refusal 匯入移到同目錄匯入群，補丁未改，重跑退出 0。
+
+- `PYTHONPATH=apps/api/src:. python3 -m pytest -q -s tests/modules/audit/test_ux5_service_referral_integration.py::test_isolated_host` 退出 0。外層 1 過，隔離內層 45 過、1 略過（多連線 PostgreSQL 限授權 hosted runner）。仍須完成 B3 正式接線。
+- 在 `apps/admin` 執行 `node_modules/.bin/tsc -b && node --test tests/service-workspace.test.mjs`，退出 0，46 過。上表整批結果保留原執行版。候選另含本段證據。
