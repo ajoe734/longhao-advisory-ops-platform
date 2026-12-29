@@ -210,6 +210,7 @@ def checkout(meta):
 # the sends and lookups that reach the fake channel, on every thread. Never persist
 # credentials, request bodies or headers other than the synthetic command key,
 # version and replay marker. Of a query and a response only the named fields.
+ACCESS = re.compile(r"/api/v1/member/reports/([^/]+)/access")
 samples = {}
 collection = []
 watching = None
@@ -219,15 +220,17 @@ RESPONSE = ("id", "version", "state", "code", "status", "publication_id", "custo
 # What the assertions of the pinned tests read besides. Kept when it is empty too, because some of them ask for just that.
 ASSERTED = {"accepted_at", "delivered_at", "read_at", "published_at", "last_error_code", "withdrawal_reason_code", "attempt_count",
             "recipient_count", "allowed_actions", "provider_message_ref", "content_sha256", "entitlement_id", "replaces_delivery_id",
-            "correction_publication_id", "report_version_id", "report_version_ids", "audit_access_id"}
+            "correction_publication_id", "report_version_id", "report_version_ids", "audit_access_id", "receipt_id"}
 INNER = {"audience": ("kind", "snapshot_sha256"), "receipts": ("state",)}
 # A signed address is never kept, so an assertion on it stays with pytest.
 DROPPED = {"download_url"}
 # What no answer shows, by the name that the test gives it: the actions for which G4B asks the service itself, the signed
-# versions, and what was published. With these the answers are compared.
+# versions, what was published, the members and their messages. With these the assertions compare the answers.
 SIGNED = {"version", "common_version", "private_version", "orig_version", "repl_version", "v1_ver", "v2_ver"}
 PUBLISHED = {"research", "recalled", "orig", "repl", "reissued", "v1", "v2", "pub_info"}
-LOCALS = {"actions"} | SIGNED | PUBLISHED
+MEMBERS = {"member_a", "member_b", "member_c"}
+MESSAGES = {"message", "messages", "messages_before"}
+LOCALS = {"actions"} | SIGNED | PUBLISHED | MEMBERS | MESSAGES
 
 
 def held(name, value):
@@ -235,7 +238,19 @@ def held(name, value):
         return dict(id=str(value.id), report_content_sha256=value.report_content_sha256, signed_at=value.signed_at.isoformat())
     if name in PUBLISHED:
         return {k: str(value[k]) for k in ("stage", "publication_id", "report_version_id")}
+    if name in MEMBERS:
+        return dict(customer_id=str(value["customer_id"]))
+    if name in MESSAGES:
+        return ({str(k): held("message", v) for k, v in value.items()} if isinstance(value, dict) else
+                dict(id=str(value.id), provider_idempotency_key=value.provider_idempotency_key, rendered_sha256=value.rendered_sha256))
     return list(map(str, value))
+
+
+def recalled(name, value):
+    """The same again, as the assertions read it."""
+    if name in SIGNED or name == "message":
+        return SimpleNamespace(**value)
+    return {k: SimpleNamespace(**v) for k, v in value.items()} if name in MESSAGES else kept(value)
 
 
 def pytest_collection_finish(session):
@@ -292,7 +307,7 @@ def observe(row, code, port, personas):
     monitor, events = sys.monitoring, sys.monitoring.events
     counted = CallableMixin._increment_mock_call.__code__
     ops = {port.send.__code__: ("send", 2), port.lookup.__code__: ("lookup", 1)}
-    order, line, home = itertools.count(), None, threading.get_ident()
+    order, line, home, world = itertools.count(), None, threading.get_ident(), None
     row.update(requests=[], effects=[])
 
     def effect(op, key):
@@ -300,10 +315,11 @@ def observe(row, code, port, personas):
                                    thread="test" if threading.get_ident() == home else "other"))
 
     def on_line(_, number):
-        nonlocal line
+        nonlocal line, world
         line = number
         row["lines"].append(number)
         names = sys._getframe(1).f_locals
+        world = getattr(names.get("seed"), "world", world)
         found = originals(names)
         if found:
             row["facts"] = found
@@ -347,6 +363,11 @@ def observe(row, code, port, personas):
             for target in codes:
                 monitor.set_local_events(TOOL_ID, target, 0)
         monitor.free_tool_id(TOOL_ID)
+        # The content that M07 signed for each version that a member could read.
+        read_versions = sorted({found[1] for r in row["requests"] if r["status"] == 200 for found in [ACCESS.fullmatch(r["path"])] if found})
+        if read_versions:
+            signed = world.modules["M07"].repository.read(lambda state: {v: state.versions[world.tenant_id, v] for v in read_versions})
+            row["contents"] = {v: found.report_content_sha256 for v, found in signed.items()}
 
 
 # The product asks the outside world at these places only: M08 publishes and looks up its own events, M09 sends and
@@ -1712,6 +1733,12 @@ def without_answer(step):
     return re.sub(r" \d{3}( .*)?$", "", step)
 
 
+def renumbered(steps):
+    """These steps alone, with their records numbered in the order in which they appear in them."""
+    names = {}
+    return [re.sub(r":(\d+)", lambda m: ":" + str(names.setdefault(m[1], len(names) + 1)), step) for step in steps]
+
+
 def steps_of(case):
     text = STEPS.get(case) or STEPS[case.partition("[")[0]]
     return [line.strip() for line in re.sub(r"\n +(?=[:\]])", " ", text.strip()).splitlines()]
@@ -1891,6 +1918,8 @@ class Asking(ast.NodeTransformer):
             names = [ast.literal_eval(c.args[0]) for k in node.keywords if k.arg == "headers" for c in ast.walk(k.value)
                      if isinstance(c, ast.Call) and ast.unparse(c.func) == "_auth"]
             actor, method, expect = names[0] if names else None, text.rpartition(".")[2].upper(), None
+        elif text == "_send_signed_receipt":
+            actor, method, expect = None, "POST", (202,)
         else:
             return self.generic_visit(node)
         # A helper in the same statement has requests of its own.
@@ -1916,14 +1945,22 @@ def replay(row, done, stop):
     So what a green test claims is read from its own assertions, and not from what the pinned product is known to answer.
     Raises when an assertion that was passed does not hold, or when the one at which the test stopped does.
     """
-    known = {}
+    # Of the assertion that stopped a test only the answers can tell that it holds, not what the test knew of its members.
+    known, remembered = {}, set()
     for node in done + ([stop[0]] if stop else []):
         last = bool(stop) and node is stop[0]
         names = stored(node)
+        where, error = f"{row['node']} line {node.lineno}", next((e for e in row["errors"] if e["phase"] == "call"), None)
         if isinstance(node, (ast.For, ast.With, ast.If, ast.FunctionDef)):
+            if isinstance(node, ast.For) and node in done and all(isinstance(n, ast.Assert) for n in node.body) and (
+                    {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)} - names <= known.keys()):
+                # A loop that only compares, over what is known.
+                try:
+                    exec(compile(ast.Module([node], []), "pinned", "exec"), dict(known, __builtins__=SAFE))
+                except (AssertionError, LookupError, TypeError, AttributeError, Unkept) as exc:
+                    raise ValueError(f"{where}: the recorded answer contradicts the assertion: {type(exc).__name__} {exc}") from exc
             known = {k: v for k, v in known.items() if k not in names}
             continue
-        where, error = f"{row['node']} line {node.lineno}", next((e for e in row["errors"] if e["phase"] == "call"), None)
         if last and not (isinstance(node, ast.Assert) and error and asserted(error) and error["stop"] == error["line"]
                          and error["raised"].endswith(f":{error['line']}") and error["type"] == "AssertionError"):
             continue
@@ -1935,6 +1972,11 @@ def replay(row, done, stop):
         read_names = {n.id for n in ast.walk(part) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)} - inner
         for name in names:
             known.pop(name, None)
+            remembered.discard(name)
+        if read_names & remembered:
+            if last:
+                continue
+            remembered |= names
         if read_names <= scope.keys() | SAFE.keys() and not any(isinstance(n, ast.Lambda) for n in ast.walk(part)):
             scope["__builtins__"] = SAFE
             holds = not last
@@ -1951,8 +1993,9 @@ def replay(row, done, stop):
             require(holds != last, f"{where}: the recorded answer {'bears' if last else 'contradicts'} the assertion")
         for name in names & LOCALS:
             require(name in row.get("locals", {}), f"{where}: {name} not observed")
-            value = row["locals"][name]
-            known[name] = SimpleNamespace(**value) if name in SIGNED else kept(value)
+            known[name] = recalled(name, row["locals"][name])
+            if name in MEMBERS | MESSAGES:
+                remembered.add(name)
 
 
 # The names of a test that give its originals, in the order of FACTS.
@@ -1974,12 +2017,14 @@ def judged_by(done, stop):
 
     These answers can be the reason for the stop. Everything else before it is what the pinned product does."""
     wanted, lines = loaded(stop), set()
+    channel = bool(wanted & CHANNEL)
     for node in reversed(done):
         names = {node.name} if isinstance(node, ast.FunctionDef) else stored(node)
         if names & wanted:
-            wanted |= loaded(node)
+            wanted = wanted - names | loaded(node)
+            channel = channel or bool(wanted & CHANNEL)
             lines |= set(range(node.lineno, node.end_lineno + 1))
-    return lines, bool(wanted & CHANNEL)
+    return lines, channel
 
 
 def check_stop(row, done, stop):
@@ -2002,7 +2047,8 @@ def check_stop(row, done, stop):
             elif int(at) < first and not (channel and re.match("send|lookup", what)):
                 yield without_answer(step) if int(at) in judged else step
     expected = [step for step in steps_of(case) if step.split()[0].isdigit() or step.split()[0] in roles]
-    for a, e in itertools.zip_longest(before(trail(row)), before(expected)):
+    # A record gets its number where it first appears, so without one of the originals every later number moves up.
+    for a, e in itertools.zip_longest(renumbered(before(trail(row))), renumbered(before(expected))):
         require(a == e, f"{row['node']}: before line {first}: step {e}, recorded {a}")
     sends = [re.match(r"(\d+) ((?:send|lookup)\S*) (\S+)", step) for step in expected]
     silent = {int(f[1]) for f in filter(None, sends) if int(f[1]) < first} - {e["line"] for e in row["effects"]}
@@ -2030,7 +2076,6 @@ def asked_times(ops):
     return found["send"], found["lookup"]
 
 
-ACCESS = re.compile(r"/api/v1/member/reports/([^/]+)/access")
 SHA256 = re.compile("[0-9a-f]{64}")
 
 
@@ -2039,7 +2084,7 @@ def check_answers(row, judged=()):
     has two contents or one publication two versions, or when a refusal tells more than its code.
 
     The lines in judged are left out: there the answer can be what stopped the test."""
-    contents, versions, audits = {}, {}, set()
+    contents, versions, audits, constant = dict(row.get("contents", {})), {}, set(), {}
 
     def same(known, key, value, where):
         require(known.setdefault(key, value) == value, f"{where}: {key} is {value}, elsewhere {known[key]}")
@@ -2050,11 +2095,18 @@ def check_answers(row, judged=()):
         elif name in PUBLISHED:
             require(all(UUID.fullmatch(value[k]) for k in ("publication_id", "report_version_id")), f"{row['node']}: {name}")
             same(versions, value["publication_id"], value["report_version_id"], f"{row['node']} {name}")
+    # What the test signed and published itself. No answer is about a version that it does not know.
+    signed = {value["id"] for name, value in row.get("locals", {}).items() if name in SIGNED} | set(versions.values())
+
+    def about(publication, version, where):
+        require(not signed or version in signed, f"{where}: version {version} is not of this test")
+        same(versions, publication, version, where)
     for r in row["requests"]:
         if r["line"] in judged:
             continue
         where, body, path = f"{row['node']} line {r['line']}", r["response"], r["path"]
         if r["status"] >= 400:
+            require(body.get("status", 0) == r["status"] * ("code" in body), f"{where}: {r['status']}, but its answer says {body.get('status')}")
             require(set(body) <= {"code", "status", "digest"}, f"{where}: refused, but with {sorted(set(body) - {'code', 'status', 'digest'})}")
             continue
         asked = ACCESS.fullmatch(path)
@@ -2063,21 +2115,27 @@ def check_answers(row, judged=()):
             require(SHA256.fullmatch(str(body.get("content_sha256"))) and UUID.fullmatch(str(body.get("audit_access_id"))), f"{where}: access without content or audit")
             require(body["audit_access_id"] not in audits, f"{where}: audited as another access")
             audits.add(body["audit_access_id"])
+            require(asked[1] in row.get("contents", {}), f"{where}: content of the version not observed")
             same(contents, asked[1], body["content_sha256"], where)
         rows = body.get("items", [body])
+        for item in rows:
+            # What never changes in a delivery or a publication, however often it is listed.
+            for field in ("content_sha256", "entitlement_id", "report_version_id", "audience", "published_at", "recipient_count"):
+                if item.get("id") and item.get(field) is not None:
+                    same(constant, (item["id"], field), item[field], where)
         if path == "/api/v1/member/feed":
             for item in rows:
                 found = item.get("report_version_ids")
                 require(isinstance(found, list) and len(found) == 1 and UUID.fullmatch(str(found[0])), f"{where}: feed without its version")
-                same(versions, item.get("publication_id"), found[0], where)
+                about(item.get("publication_id"), found[0], where)
         elif path.startswith("/api/v1/publications"):
             for item in rows:
                 require(UUID.fullmatch(str(item.get("report_version_id"))), f"{where}: publication without its version")
-                same(versions, item.get("id"), item["report_version_id"], where)
+                about(item.get("id"), item["report_version_id"], where)
         elif path == "/api/v1/deliveries":
             for item in rows:
                 if "report_version_id" in item:
-                    same(versions, item.get("publication_id"), item["report_version_id"], where)
+                    about(item.get("publication_id"), item["report_version_id"], where)
 
 
 def known_stop(row):
@@ -2629,8 +2687,8 @@ def validate_linux(directory, meta, report, jobs):
         # pytest writes its rows, with the code it ends with, just before it prints its sums and ends. Without a file the group
         # was stopped, so its log has no such end. A file is read in full, whatever the exit codes say.
         if not path.exists():
-            require(jobs.get(name, {}).get("exit") not in (0, 1) and (
-                jobs[name]["exit"] == 3 or not SUMS.search(log_body(directory, name))), name + ": results missing")
+            code, text = jobs.get(name, {}).get("exit"), log_body(directory, name)
+            require(code not in (0, 1) and (not SUMS.search(text) or code == 3 and re.search(BROKEN_OFF[3], text, re.M)), name + ": results missing")
             continue
         require(type(group["exit"]) is int, name + ": results without an exit code")
         rows = read(path)["samples"]
@@ -3064,6 +3122,10 @@ PYTEST_AT = r"\S+:\d+ \(test line (?:(?:\d+|None), (?:setup|teardown)|\d+, call)
 FAILED_AT = r"\S+:\d+ \(test line \d+, call\)"
 
 
+# Below its own line a claim of a test ends in Mock.assert_* or in what pytest.raises calls, see pytest_exception_interact.
+CLAIMING = {"mock.py", "raises.py", "outcomes.py", "python_api.py"}
+
+
 def check_place(where, name, result, at):
     if result not in ("failed", "error") or owns("browser", name):
         allowed = "-"
@@ -3072,6 +3134,11 @@ def check_place(where, name, result, at):
     else:
         allowed = FAILED_AT if result == "failed" else PYTEST_AT
     require(re.fullmatch(allowed, at), f"{where} is {result}, but did not stop at {at}")
+    if allowed == FAILED_AT:
+        source = next((f for group, f in [("M09", "test_uc08.py"), ("restore", "test_g18.py")] if name in OWNED[group]), None)
+        file = (COPIED[source] if source else name.partition("::")[0] if "::" in name else "test_gaps.py").rpartition("/")[2]
+        raised, line, own = re.fullmatch(r"(.+):(\d+) \(test line (\d+), call\)", at).groups()
+        require((raised, line) == (file, own) or raised in CLAIMING, f"{where} is failed, but did not stop at {at}")
 
 
 def read_record(lane, digest, body):

@@ -15,6 +15,7 @@ import sys
 from tempfile import TemporaryDirectory
 import textwrap
 import unittest
+from collections import Counter
 from unittest.mock import Mock, patch
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -105,17 +106,64 @@ RED_PROBES = ["g1", "g2", "g3", "g4a", "g8", "g9"]
 # itself or for each row of its list. Written from the assertions, not from the tool.
 KEPT = {
     "A-N01": {325: dict(audience=dict(kind="model"), recipient_count=1), 334: dict(accepted_at="t", delivered_at=None, read_at=None),
+              345: dict(receipt_id="r"), 346: dict(receipt_id="r"),
               352: dict(accepted_at="t", delivered_at="t", read_at="t", receipts=[dict(state="delivered"), dict(state="read")])},
-    "B-N01": {603: dict(provider_message_ref="provider-ref-b-orig")},
+    "A-E01": {399: {":17": dict(accepted_at=None, last_error_code="entitlement_revoked"), ":19": dict(accepted_at="t")}},
+    "A-E02[consent_withdrawn]": {465: {":38": dict(audience=dict(kind="member"))}, 487: {":41": dict(last_error_code="entitlement_revoked")}},
+    "A-E02[profile_changed]": {465: {":38": dict(audience=dict(kind="member"))}, 487: {":41": dict(last_error_code="entitlement_revoked")}},
+    "B-N01": {603: dict(provider_message_ref="provider-ref-b-orig"), 642: dict(content_sha256="c" * 64)},
+    "B-E01": {710: {":25": dict(attempt_count=5, last_error_code="provider_rejected")}},
     "B-E02": {732: dict(delivered_at="t", read_at=None, allowed_actions=[])},
+    "C-N01": {815: {":20": dict(last_error_code="publication_withdrawn", accepted_at=None)}, 841: dict(correction_publication_id=":38"),
+              848: {":43": dict(replaces_delivery_id=":42"), ":45": dict(replaces_delivery_id=":44")},
+              854: {":29": dict(correction_publication_id=":38")}},
     "C-E01": {869: dict(published_at="t"), 924: dict(published_at="t")},
     "C-E02": {990: dict(withdrawal_reason_code="recalled_then_reassessed", recipient_count=1)},
     "C-E03": {1032: dict(recipient_count=1), 1042: dict(recipient_count=2)},
-    "D-E01": {1090: dict(entitlement_id="e", content_sha256="c"),
-              1100: dict(entitlement_id="e", content_sha256="c", receipts=[dict(state="delivered")]),
-              1106: dict(audience=dict(kind="service", snapshot_sha256="a" * 64), report_version_id="v")},
+    "D-E01": {1090: dict(entitlement_id="e", content_sha256="c" * 64),
+              1100: dict(entitlement_id="e", content_sha256="c" * 64, receipts=[dict(state="delivered")]),
+              1106: dict(audience=dict(kind="service", snapshot_sha256="a" * 64))},
     "g4a": {76: dict(allowed_actions=[])},
 }
+# What a test holds itself, by its name for it: a version, a publication with its version, a member, or the messages by member.
+HELD = {
+    "A-N01": dict(version=":23"), "A-E01": dict(research=":18=:12", messages_before={":1": ":17", ":5": ":19"}),
+    "A-E02[consent_withdrawn]": dict(common_version=":24", private_version=":34"),
+    "A-E02[profile_changed]": dict(common_version=":24", private_version=":34"),
+    "B-N01": dict(member_a=":9", member_b=":13", member_c=":17", research=":1=:24", messages={":9": ":3", ":13": ":5", ":17": ":7"}),
+    "B-E01": dict(research=":13=:8", message=":25"),
+    "C-N01": dict(recalled=":17=:12", orig=":29=:25", repl=":38=:34", messages={":1": ":19", ":5": ":20"}),
+    "C-E01": dict(orig=":13=:8", repl=":23=:19", orig_version=":8", repl_version=":19"), "C-E02": dict(orig=":13=:8", reissued=":23=:19"),
+    "C-E03": dict(orig=":17=:12", repl=":27=:23"), "D-N01": dict(v1=":17=:12", v2=":26=:22", v1_ver=":12", v2_ver=":22"),
+    "D-E01": dict(research=":13=:8"), "D-E02": dict(private_version=":17"),
+    "g1": dict(version=":23"), "g5": dict(pub_info=":13=:8"), "g6": dict(v1=":13=:8"), "g7": dict(pub_info=":13=:8"),
+    "g8": dict(pub_info=":17=:12"), "g9": dict(pub_info=":13=:8"),
+}
+# The version of each publication of a test that holds only the version.
+VERSION_OF = {"A-N01": {":28": ":23"}, "A-E02[consent_withdrawn]": {":29": ":24", ":38": ":34"}, "A-E02[profile_changed]": {":29": ":24", ":38": ":34"},
+              "D-E02": {":22": ":17"}}
+
+
+def content(version):
+    """A digest for each version."""
+    return hashlib.sha256(version.encode()).hexdigest()
+
+
+def held(case, name):
+    value = HELD.get(case, {}).get(name, {"member_a": ":1", "member_b": ":5"}.get(name))
+
+    def message(n):
+        return dict(id=full(n), provider_idempotency_key=full(f":1:{n}:legendflow"), rendered_sha256="c" * 64)
+    if name in d.SIGNED:
+        return dict(id=full(value), report_content_sha256=content(full(value)), signed_at=f"2026-01-01T00:00:{int(value[1:]):02}+00:00")
+    if name in d.PUBLISHED:
+        publication, version = map(full, value.split("="))
+        return dict(stage="published", publication_id=publication, report_version_id=version)
+    if name in d.MEMBERS:
+        return dict(customer_id=full(value))
+    return message(value) if name == "message" else {full(k): message(v) for k, v in value.items()} if name in d.MESSAGES else ["reconcile_delivery"]
+
+
 # Requests of the test itself that STEPS leaves out, because they only prepare the case.
 PREPARED = {"A-N01": [(313, "GET", "analyst")], "C-E01": [(874, "POST", "analyst"), (879, "POST", "analyst")], "D-E02": [(1123, "GET", "analyst")],
             "A-E02[consent_withdrawn]": [(432, "GET", "analyst"), (452, "GET", "analyst"), (472, "GET", "member-b")],
@@ -124,7 +172,7 @@ PREPARED = {"A-N01": [(313, "GET", "analyst")], "C-E01": [(874, "POST", "analyst
 # What an answer must be for the assertion of a red probe to hold: 200 in lines 43, 53, 62 and 212, a field about the
 # adoption in line 54, an action in line 78, and three codes in line 202. The pinned product gives none of these.
 FIXED_ANSWERS = {
-    "g1": {42: dict(status=200, response={})},
+    "g1": {42: dict(status=200, response=dict(report_version_id=":23", content_sha256=content(uid(23)), audit_access_id=":900"))},
     "g2": {50: dict(status=200, response=dict(items=[dict(id=":15", state="accepted", version=2, customer_id=":1", publication_id=":13",
                                                           adoption_state=True)]))},
     "g3": {61: dict(status=200, response=dict(items=[]))},
@@ -132,7 +180,7 @@ FIXED_ANSWERS = {
                                                allowed_actions=["resume_delivery"])]))},
     "g8": {190: dict(response=dict(code="report_not_readable", status=403)), 195: dict(response=dict(code="entitlement_suspended", status=403)),
            201: dict(response=dict(code="publication_withdrawn", status=403))},
-    "g9": {211: dict(status=200, response={})},
+    "g9": {211: dict(status=200, response=dict(report_version_id=":8", content_sha256=content(uid(8)), audit_access_id=":900"))},
 }
 
 
@@ -150,6 +198,8 @@ def exchanges(case, fixed=False):
     requests, effects, facts = [], [], {}
 
     waiting = list(PREPARED.get(case, []))
+    versions = {full(k): full(v) for k, v in VERSION_OF.get(case, {}).items()}
+    versions |= dict(map(full, v.split("=")) for v in HELD.get(case, {}).values() if isinstance(v, str) and "=" in v)
 
     def add(target, **entry):
         while waiting and waiting[0][0] < entry["line"]:
@@ -177,7 +227,7 @@ def exchanges(case, fixed=False):
             continue
         actor, method, target, key, match, status, replay, result, record, version, customer, publication, items = REQUEST.fullmatch(rest).groups()
         path, _, query = full(target).partition("?")
-        response = fields(**{"code" if int(status) >= 400 else "state": result}, id=record, version=version,
+        response = fields(**{"code" if int(status) >= 400 else "status" if "/webhooks/" in target else "state": result}, id=record, version=version,
                              customer_id=customer, publication_id=publication)
         if int(status) >= 400:
             response["status"] = int(status)
@@ -185,15 +235,28 @@ def exchanges(case, fixed=False):
             response["items"] = [fields(**re.fullmatch(
                 r"(?P<id>\S+)=(?P<state>\S+)@(?P<version>\S+)/(?P<customer_id>\S+)/(?P<publication_id>\S+)", i).groupdict())
                 for i in items.split()]
+            # The service lists a notice before the original of the same member.
+            response["items"].sort(key=lambda i: at == "815" and i["id"] != uid(22))
         add(requests, actor=None if actor == "-" else actor, method=method, path="/api/v1" + path,
             query=dict(q.split("=") for q in query.split("&")) if query else {}, status=int(status), key=key and full(key),
             version=match and f'"{match}"', replay=replay, response=response, line=int(at))
+        name = full(target).removeprefix("/")
         for part in (response["items"] if items is not None else [response]):
-            part.update(KEPT.get(case, {}).get(int(at), {}))
+            kept, own = KEPT.get(case, {}).get(int(at), {}), part.get("publication_id" if name == "member/feed" else "id")
+            if any(k.startswith(":") for k in kept):
+                kept = next((v for k, v in kept.items() if full(k) == own), {})
+            part.update({k: full(v) if isinstance(v, str) else v for k, v in kept.items()})
+            if int(status) < 400 and name.startswith(("publications", "member/feed")):
+                version = versions[part.get("publication_id" if name == "member/feed" else "id")]
+                part.update(dict(report_version_ids=[version]) if name == "member/feed" else dict(report_version_id=version))
+        if int(status) < 400 and name.endswith("/access"):
+            version = name.split("/")[2]
+            response.update(report_version_id=version, content_sha256=content(version), audit_access_id=uid(900 + len(requests)))
         if fixed and int(at) in FIXED_ANSWERS[case]:
             answer = json.loads(full(json.dumps(FIXED_ANSWERS[case][int(at)])))
             requests[-1].update(answer)
-    return dict(requests=requests, effects=effects, **({"facts": facts} if facts else {}))
+    found = {asked[1]: content(asked[1]) for r in requests if r["status"] == 200 for asked in [d.ACCESS.fullmatch(r["path"])] if asked}
+    return dict(requests=requests, effects=effects, **({"facts": facts} if facts else {}), **({"contents": found} if found else {}))
 
 
 STAGE = re.compile(r"(?:(setup|teardown) )?(\S+) (\w+)(~?)(?:#(\d+))?=(.*?)(?: \*(\d+))?")
@@ -229,7 +292,7 @@ def follow(row):
             ways[key] = iter(mine or [dict(port="M09", op=op, answer="rejected" if op == "send" else "unknown", phase="call", at=None, process=0,
                                            thread=thread) for op, thread, _ in way])
         calls = [dict(next(ways[e["key"]]), key=e["key"]) for e in row["effects"]]
-    children = max([int(bool(known and known.spawns)), *(c["process"] for c in calls)])
+    children = known.children if known else 0
     row.update(traffic=calls, children=dict(spawned=children, watched=children))
     return row
 
@@ -249,8 +312,9 @@ def case_row(source, name, meta, variant="", prefix="::", fixed=False):
     node = f"{prefix}{name}{variant}"
     case, lines = d.case_of(node), traced(d.case_of(node))
     row = dict(node=node, identity=meta, phases=GREEN, errors=[], pg=False, duration=0.1, lines=lines)
-    if case == "g4b":
-        row["locals"] = dict(actions=["reconcile_delivery"])
+    names = set().union(*map(d.stored, ast.walk(functions(source)[name]))) & d.LOCALS
+    if names:
+        row["locals"] = {n: held(case, n) for n in sorted(names)}
     if fixed:
         # The lines behind the assertion that stopped the recorded run. Those of its message came only because it failed.
         row["lines"] = lines + [54] if case == "g2" else lines[:lines.index(212) + 1] if case == "g9" else lines
@@ -334,6 +398,15 @@ OTHER = dict(M08=names_of(d.M08, 240, 55), M09=names_of(d.M09, 419 - len(UC), 16
 for group, nodes in [("M08", [*OTHER["M08"]]), ("M08:pg", [n for n, pg in OTHER["M08"].items() if pg]), ("M09", UC + [*OTHER["M09"]]),
                      ("M09:pg", [n for n, pg in OTHER["M09"].items() if pg]), ("dom", DOM)]:
     d.FIXED[group] = (len(nodes), d.digest_of(nodes))
+PINNED_NAMES = dict(d.NAMES)
+for group in ("M08", "M09"):
+    d.NAMES[group] = [d.short_digest("pg:" * pg + node) for node, pg in [*OTHER[group].items(), *((n, False) for n in UC if group == "M09")]]
+d.NAMES["dom"] = [d.short_digest(name) for name in DOM]
+
+
+# A case of each group as the record names it, when it is red.
+PLAIN = {name + ":pg" * pg: f"{name}:{'pg:' * pg}" + next(n for n, mark in OTHER[name].items() if mark == pg and "/test_a.py::" in n)
+         for name in ("M08", "M09") for pg in (False, True)}
 
 
 def linux_round(directory, meta, fixed=tuple(RED_PROBES)):
@@ -345,6 +418,7 @@ def linux_round(directory, meta, fixed=tuple(RED_PROBES)):
                             pg=pg, duration=0.1)) for node, pg in OTHER[name].items()]
     groups = dict(M08=plain("M08"), M09=uc_rows(meta) + plain("M09"), gaps=gap_rows(meta, fixed), restore=restore_rows(meta))
     d.write(directory / "preflight.json", meta)
+    steps_before(directory, meta)
     for name in d.SOURCES:
         (directory / name).write_bytes(pinned(name))
     jobs = {g: dict(exit=0, command=[g]) for g in d.GROUPS["linux"]}
@@ -354,6 +428,13 @@ def linux_round(directory, meta, fixed=tuple(RED_PROBES)):
     log(directory, meta, "dom", tap(DOM))
     seal(directory, meta, jobs)
     return jobs
+
+
+def steps_before(directory, meta):
+    """The logs of the workflow itself."""
+    for step in d.STEPS_BEFORE[meta["lane"]]:
+        (directory / (step + ".log")).write_text(json.dumps(dict(identity=meta, step=step)) + f"\nadded 67 packages\n{step} ended\n",
+                                                 encoding="utf8", newline="\n")
 
 
 def log(directory, meta, group, body):
@@ -386,6 +467,10 @@ def printed(rows):
     names = {"FAILED": "failed", "PASSED": "passed", "SKIPPED": "skipped", "ERROR": "error"}
     ends = [f"{words.count(word)} {name}{'s' * (name == 'error' and words.count(word) > 1)}" for word, name in names.items() if word in words]
     return "\n".join(lines) + f"\n=== {', '.join(ends)}, 1 warning in 1.23s (0:00:01) ===\n"
+
+
+# What pytest prints when a file of tests cannot be loaded, and then ends with 2.
+INTERRUPTED = "=== ERRORS ===\n!!! Interrupted: 1 error during collection !!!\n=== 1 error in 0.50s ===\n"
 
 
 def save(directory, meta, jobs, name, rows):
@@ -917,7 +1002,7 @@ class Integrity(unittest.TestCase):
                 ("g9", 211, dict(status=403, response=dict(code=DENIED))), ("g9", 211, dict(status=403, response={}))]:
             self.assertIsNotNone(answer(case, line, **change), (case, change))
         # Another refusal than the one without a policy is an answer that G9 takes.
-        self.assertIsNone(answer("g9", 211, status=403, response=dict(code="historical_policy")))
+        self.assertIsNone(answer("g9", 211, status=403, response=dict(code="historical_policy", status=403)))
         self.assertIsNotNone(self.run_of({k: v for k, v in green["g4b"].items() if k != "locals"}, "test_gaps.py"))
         self.assertIsNotNone(self.run_of(dict(green["g4b"], locals=dict(actions=["redrive_delivery_event"])), "test_gaps.py"))
 
@@ -926,14 +1011,13 @@ class Integrity(unittest.TestCase):
         for row in uc_rows(self.meta):
             case = d.case_of(row["node"])
             for line, fields in KEPT.get(case, {}).items():
-                for field in fields:
-                    def lose(r, line=line, field=field):
+                for own, field in [(k, f) for k, v in fields.items() for f in v] if any(k.startswith(":") for k in fields) else [(None, f) for f in fields]:
+                    def lose(r, line=line, own=own, field=field):
                         answer = next(q["response"] for q in r["requests"] if q["line"] == line)
-                        [part.pop(field) for part in answer.get("items", [answer])]
+                        [part.pop(field) for part in answer.get("items", [answer]) if own is None or full(own) in part.values()]
                     # The times of the two readings of C-E01 are compared with each other, so either one is enough to notice.
                     found = self.run_of(changed(row, lose), "test_uc08.py")
-                    asked = (case, line, field) not in [("D-E01", 1106, "report_version_id"), ("A-N01", 352, "accepted_at")]
-                    self.assertEqual(found is not None, asked or found is not None, (case, line, field))
+                    self.assertIsNotNone(found, (case, line, own, field))
         row = next(r for r in uc_rows(self.meta) if "_b_e02_" in r["node"])
         for change in (dict(read_at="t"), dict(allowed_actions=["redrive_delivery_event"]), dict(delivered_at=None)):
             bad = changed(row, lambda r: next(q for q in r["requests"] if q["line"] == 732)["response"]["items"][0].update(change))
@@ -966,7 +1050,7 @@ class Integrity(unittest.TestCase):
             for change in [dict(requests=[]), dict(requests=None), dict(effects=None), dict(requests=[], effects=[], traffic=[])]:
                 self.assertIsNotNone(self.run_of({**row, **change}, source), change)
             silent = dict(row, effects=[], requests=[dict(r, seq=n) for n, r in enumerate(row["requests"])])
-            self.assertRegex(self.run_of(silent, source), "nothing sent or looked up")
+            self.assertRegex(self.run_of(silent, source), "before line .*step .*send")
             for change in (dict(traffic=[]), dict(traffic=None), dict(children=None)):
                 with self.assertRaises(ValueError):
                     d.check_asked_before({**row, **change})
@@ -986,8 +1070,177 @@ class Integrity(unittest.TestCase):
             if known:
                 self.assertIsNone(d.check_asked_before(row))
             else:
-                with self.assertRaisesRegex(ValueError, "nothing asked before"):
+                with self.assertRaisesRegex(ValueError, "something was not asked"):
                     d.check_asked_before(row)
+
+    def test_an_answer_is_about_the_version_that_was_asked_for(self):
+        """The fifth review: a report of another version or round, a second content of one version, and a refusal that tells it."""
+        rows = {d.case_of(r["node"]): r for r in uc_rows(self.meta)}
+        at = lambda r, line: next(q for q in r["requests"] if q["line"] == line)["response"]
+        guarded = dict(content_sha256=content("x"), report_version_id=uid(12), report_version_ids=[uid(12)], audit_access_id=uid(990), items=[], state="published")
+
+        def refused(case, change, reason):
+            row = changed(rows[case], change)
+            self.assertRegex(self.run_of(row, "test_uc08.py") or d.step_problem(row) or "", reason, case)
+        for given in ({}, dict(allowed_actions=[]), at(rows["A-N01"], 366)):
+            refused("D-N01", lambda r: (at(r, 1075).clear(), at(r, 1075).update(given)), "asked for .* got")
+        # Both readings with one other content agree with each other, but not with what M07 signed.
+        refused("D-N01", lambda r: [at(r, n).update(content_sha256=content("x")) for n in (1074, 1075)], "elsewhere")
+        refused("D-N01", lambda r: (r["contents"].update({uid(12): content("x")}), [at(r, n).update(content_sha256=content("x")) for n in (1074, 1075)]), "elsewhere")
+        refused("A-N01", lambda r: r.pop("contents"), "content of the version not observed")
+        refused("D-E02", lambda r: at(r, 1135).update(report_version_id=at(r, 1150)["report_version_id"]), "refused, but with")
+        refused("D-E02", lambda r: at(r, 1143).update(content_sha256=at(r, 1150)["content_sha256"]), "refused, but with")
+        for found in ([], None, [uid(99)], [uid(17), uid(18)]):
+            refused("D-E02", lambda r: at(r, 1154)["items"][0].update(report_version_ids=found), "feed without its version|not of this test")
+        seen = Counter()
+        for case, row in rows.items():
+            for n, q in enumerate(row["requests"]):
+                answer = lambda r, n=n: r["requests"][n]["response"]
+                if q["status"] >= 400:
+                    seen["refusals"] += 1
+                    for field, value in guarded.items():
+                        refused(case, lambda r: answer(r).update({field: value}), "refused, but with|steps?|before line")
+                    refused(case, lambda r: answer(r).update(status=200), "but its answer says|step ")
+                elif d.ACCESS.fullmatch(q["path"]):
+                    seen["accesses"] += 1
+                    for change in (dict(report_version_id=uid(99)), dict(report_version_id=None), dict(content_sha256=content("x")), dict(content_sha256="c"),
+                                   dict(content_sha256=None), dict(audit_access_id=None)):
+                        refused(case, lambda r: answer(r).update(change), "got|elsewhere|without content or audit")
+                elif q["path"].startswith("/api/v1/publications"):
+                    for i in range(len(q["response"].get("items", [0]))):
+                        seen["publications"] += 1
+                        part = lambda r: answer(r)["items"][i] if "items" in answer(r) else answer(r)
+                        refused(case, lambda r: part(r).update(report_version_id=uid(99)), "not of this test|elsewhere|replay")
+                        refused(case, lambda r: part(r).pop("report_version_id"), "without its version|replay")
+        self.assertEqual((seen["accesses"], min(seen.values()) > 10), (14, True), seen)
+        # One audit entry is one access.
+        refused("A-N01", lambda r: at(r, 366).update(audit_access_id=at(r, 365)["audit_access_id"]), "audited as another access")
+        # What the test compares with is part of the record, and an answer that does not fit it is noticed.
+        for case, line, change in [("A-E01", 399, dict(last_error_code="other")), ("A-E01", 399, dict(accepted_at="t")), ("B-N01", 642, dict(content_sha256="d" * 64)),
+                                   ("B-E01", 710, dict(attempt_count=4)), ("C-N01", 848, dict(replaces_delivery_id=uid(1)))]:
+            refused(case, lambda r: [i.update(change) for i in at(r, line)["items"]], "contradicts the assertion")
+        for case, row in rows.items():
+            for name in row.get("locals", {}):
+                refused(case, lambda r: r["locals"].pop(name), name + " not observed|not of this test")
+        # Where this answer is what stopped the test, it is the reason for the stop and not a contradiction.
+        denied = self.red_row("_d_e02_", 1135, inner=227)
+        denied["requests"][-1]["response"].update(report_version_id=uid(17))
+        self.assertIsNone(self.run_of(denied, "test_uc08.py"))
+
+    def test_a_stopped_case_keeps_what_it_sent_before(self):
+        """The fifth review: whole keys and originals, how often and in which order each was asked, the refusals and the replays."""
+        early = self.red_row("_b_n01_", 555)
+        self.assertEqual([sum(e["op"] == op for e in early["effects"]) for op in ("send", "lookup")], [7, 5])
+        reading = lambda row: self.run_of(row, "test_uc08.py")
+
+        def cut(row, keep):
+            """Both tables keep the same questions, counted anew."""
+            effects = [e for n, e in enumerate(row["effects"]) if keep(n, e)]
+            row["traffic"] = [c for n, c in enumerate(row["traffic"]) if keep(n, row["effects"][n])]
+            row["effects"] = effects
+        self.assertIsNone(reading(early))
+        first = {op: next(n for n, e in enumerate(early["effects"]) if e["op"] == op) for op in ("send", "lookup")}
+        gone = {role: early["facts"][role][0] for role in early["facts"]}
+        for change in [lambda r: cut(r, lambda n, e: e["key"] != gone["delivered"]), lambda r: cut(r, lambda n, e: n in first.values()),
+                       lambda r: r["facts"].update({role: [] for role in r["facts"]}), lambda r: r["facts"].update(delivered=r["facts"]["unknown"]),
+                       lambda r: r["facts"]["delivered"].pop(0), lambda r: r["facts"]["failed"].__setitem__(1, uid(99)), lambda r: cut(r, lambda n, e: n),
+                       *[lambda r, n=n: cut(r, lambda k, e: k != n) for n in range(12)],
+                       lambda r: [e.update(key=gone["failed"]) for e in r["effects"] if e["key"] == gone["delivered"]],
+                       lambda r: r["effects"][first["send"]].update(key=gone["delivered"].replace("legendflow", "email")),
+                       lambda r: r["effects"].append(dict(r["effects"][0], seq=r["effects"][-1]["seq"] + 0.5))]:
+            self.assertRegex(reading(changed(early, change)) or "", "before line 555|originals of the test")
+        # Later on: the refusals, the versions, the replay and what was sent again.
+        late = self.red_row("_b_n01_", 643)
+        self.assertIsNone(reading(late))
+        for line, change in [(570, dict(status=200)), (571, dict(key="x")), (571, dict(version='"5"')), (583, dict(status=500)), (590, dict(version='"7"')),
+                             (603, dict(actor="delivery-supervisor")), (627, dict(replay="false")), (627, dict(key="other"))]:
+            self.assertIsNotNone(reading(changed(late, lambda r: next(q for q in r["requests"] if q["line"] == line).update(change))), (line, change))
+        for n in range(len(late["effects"])):
+            self.assertRegex(reading(changed(late, lambda r: cut(r, lambda k, e: k != n))) or "", "before line 643")
+        self.assertIsNone(d.check_asked_before(late))
+        # What the stop judges may differ, because that can be why it stopped: the list it compares, or the number of sends.
+        other = changed(early, lambda r: next(q for q in r["requests"] if q["line"] == 554)["response"]["items"][0].update(state="accepted"))
+        self.assertIsNone(reading(other))
+        self.assertIsNotNone(reading(changed(early, lambda r: next(q for q in r["requests"] if q["line"] == 552)["response"]["items"][0].update(state="queued"))))
+        counts = self.red_row("_b_n01_", 560)
+        again = changed(counts, lambda r: (r["effects"].insert(1, dict(r["effects"][0], seq=r["effects"][0]["seq"] + 0.5)), r["traffic"].insert(1, dict(r["traffic"][0]))))
+        self.assertIsNone(reading(again))
+        self.assertIsNone(d.check_asked_before(again))
+        self.assertRegex(reading(changed(counts, lambda r: r.update(effects=[]))), "nothing sent or looked up")
+        # Within the loop that sends, each finished turn has asked for each original that was still open.
+        row = copy.deepcopy(next(r for r in uc_rows(self.meta) if "_b_n01_" in r["node"]))
+        at = [n for n, line in enumerate(row["lines"]) if line == 542][2]
+        file = d.COPIED["test_uc08.py"].rpartition("/")[2]
+        row.update(broken(542, "x", kind="OverflowError", raised=f"{file}:542"), lines=row["lines"][:at + 1])
+        row["facts"].pop("job")
+        turns, count = [], Counter()
+        for e in row["effects"]:
+            count[e["key"], e["op"]] += 1
+            if e["line"] == 541 and count[e["key"], e["op"]] <= 3:
+                turns.append(e)
+        row.update(requests=[r for r in row["requests"] if r["line"] < 540], effects=turns)
+        self.assertEqual(Counter(e["op"] for e in turns), dict(send=5, lookup=3))
+        row = changed(row, lambda r: None)
+        self.assertIsNone(reading(row))
+        for n in range(len(turns)):
+            self.assertRegex(reading(changed(row, lambda r: r["effects"].pop(n))) or "", "after 3 turns")
+        self.assertRegex(reading(changed(row, lambda r: r["effects"].append(dict(r["effects"][-1], seq=999)))) or "", "after 3 turns")
+
+    def test_a_stopped_module_test_keeps_what_it_asked_before(self):
+        """M08 and M09 tests have no lines, but for each original the questions before the stop, with their number and order."""
+        def row(part, line):
+            node = next(n for n in d.expected_traffic() if part in n)
+            base = dict(node=node, identity=self.meta, requests=None, effects=None, lines=[], pg=False, duration=0.1, phases=GREEN, errors=[])
+            return dict(follow(base), **broken(line, "x"))
+
+        def noticed(r):
+            try:
+                d.check_asked_before(r)
+            except ValueError as exc:
+                return str(exc)
+            return None
+        for part, line, needed in [("test_uat_m09_009_", 260, 5), ("test_uat_m09_009_", 250, 0), ("[unknown]", 0, 0), ("test_rejected_retry_preserves", 690, 2),
+                                   ("test_ambiguous_attempts_only_lookup_until_dead_letter[unknown]", 545, 6),
+                                   ("test_ambiguous_attempts_only_lookup_until_dead_letter[unknown]", 544, 0),
+                                   ("test_only_failed_member_is_sent_again_even_after_lost_response", 100, 12),
+                                   ("test_only_failed_member_is_sent_again_even_after_lost_response", 130, 13),
+                                   ("test_event_taken_over_before_publishing_is_left_to_its_new_holder[rival]", 470, 2),
+                                   ("test_outbox_two_restored_repositories_share_one_claim", 855, 0)]:
+            good = row(part, line)
+            self.assertIsNone(noticed(good), part)
+            lost = [n for n in range(len(good["traffic"])) if noticed(dict(good, traffic=good["traffic"][:n] + good["traffic"][n + 1:]))]
+            self.assertEqual(len(lost), needed, (part, line))
+        good = row("test_only_failed_member_is_sent_again_even_after_lost_response", 100)
+        firsts = {}
+        [firsts.setdefault((c["key"], c["op"]), c) for c in good["traffic"]]
+        swapped = [dict(c, op=dict(send="lookup", lookup="send")[c["op"]]) if "timeout" == c["answer"] or c["answer"] == "unknown" else c for c in good["traffic"]]
+        one = good["traffic"][0]["key"]
+        for traffic in (list(firsts.values()), good["traffic"][::-1], swapped, [dict(c, key=one) for c in good["traffic"]], [dict(c, port="M08") for c in good["traffic"]]):
+            self.assertIn("something was not asked", noticed(dict(good, traffic=traffic)))
+        # More than that can be why it is red. More processes than the test has cannot.
+        self.assertIsNone(noticed(dict(good, traffic=good["traffic"] + good["traffic"][:1])))
+        for children in (dict(spawned=1, watched=1), dict(spawned=0, watched=1)):
+            self.assertIn("processes", noticed(dict(good, children=children)))
+
+    def test_the_loops_and_processes_are_those_of_the_source(self):
+        """TURNS has every loop of a test in which something is asked, read again from the pinned files."""
+        def source(node):
+            file = node.partition("::")[0]
+            if not file:
+                return pinned("test_gaps.py")
+            repo = d.HERE.parents[2] / "product"
+            return subprocess.check_output(["git", "show", f"{d.PIN}:{file}"], cwd=repo if (repo / ".git").exists() else d.HERE.parents[1])
+        source, loops = functools.cache(source), {}
+        files = {node.partition("::")[0]: node for node in d.expected_traffic()}
+        trees = {file: {n.name: n for n in ast.parse(source(node)).body if isinstance(n, ast.FunctionDef)} for file, node in files.items()}
+        for node, known in d.expected_traffic().items():
+            file, _, name = node.partition("::")
+            name = name.partition("[")[0]
+            for place in {int(found[2]) for lines in known.either for line in lines for found in d.STEP.finditer(line.split(" ", 2)[2]) if found[2].isdigit()}:
+                for loop in ast.walk(trees[file][name]):
+                    if isinstance(loop, (ast.For, ast.While)) and loop.lineno <= place <= loop.end_lineno:
+                        loops[name] = (loop.lineno, loop.end_lineno)
+        self.assertEqual(loops, d.TURNS)
 
     def test_the_red_round_of_the_pinned_product(self):
         """The control of the fourth review: the known red rows are trusted, and no edit of them turns green or goes unnoticed."""
@@ -1039,7 +1292,7 @@ class Integrity(unittest.TestCase):
                 (printed_green, "errors of other phases"), (lambda: printed_green(clean=True), "gaps: log ends with 6 failed, 5 passed"),
                 (lambda: rows("gaps", *[(f"_{c}_", turned) for c in RED_PROBES]), "contradicts the assertion"),
                 *[(lambda c=c: rows("gaps", (f"_{c}_", turned)), "contradicts the assertion|missing steps|end of the test") for c in RED_PROBES],
-                (nothing("requests", "effects", "traffic"), "requests before line 43"), (nothing("effects", "traffic"), "nothing sent"),
+                (nothing("requests", "effects", "traffic"), "before line 43: step 33 member-b POST"), (nothing("effects", "traffic"), "before line 43: step 40 send"),
                 (nothing("traffic"), "traffic differs from the effects"),
                 (lambda: rows("gaps", ("_g1_", lambda r: r["requests"][-1]["response"].update(code="other"))), "bears|known stop"),
                 (lambda: rows("M09", ("_b_n01_", lambda r: r["errors"].append(own))), "errors of other phases|log has|log lists"),
@@ -1094,6 +1347,99 @@ class Integrity(unittest.TestCase):
             self.assertEqual(code, 1 if trusted else 2, (name, text[-80:], err))
             self.assertEqual(f"| {name} | not_run |" in out, trusted)
 
+    def test_a_whole_log_has_its_results_and_ended_as_they_say(self):
+        """The fifth review: a log that says how all went beside a missing file, and an exit code that no end of the log bears."""
+        jobs = linux_round(self.dir, self.meta, fixed=())
+        texts = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        body = lambda name: texts[name + ".log"].decode().partition("\n")[2]
+        cut = body("M09")[:900]
+
+        def code(name, value, text=None, gone=False):
+            def change():
+                jobs[name]["exit"] = value
+                path = self.dir / (name + ".json")
+                if gone:
+                    path.unlink()
+                elif path.exists():
+                    d.write(path, dict(d.read(path), exit=value))
+                if text is not None:
+                    log(self.dir, self.meta, name, text)
+            return change
+
+        def file(name, text=None):
+            return lambda: (self.dir / name).unlink() if text is None else (self.dir / name).write_text(text, encoding="utf8")
+        step = lambda **found: json.dumps(dict(identity={**self.meta, **found}, step="build")) + "\nadded\nbuild ended\n"
+        late = "\nCommand '['node']' timed out after 900 seconds"
+        for change, reason in [
+                *[(code("M09", value, gone=True), "M09: results missing") for value in (2, 3, 4, 5, -9, 137, 1, 0)],
+                (code("M09", None, body("M09") + late, gone=True), "M09: results missing"),
+                (code("gaps", 2, body("gaps").replace("6 failed, 5 passed", "11 passed")), "gaps: ended with 2, but its log does not say so"),
+                *[(code("gaps", value), f"gaps: ended with {value}, but its log does not say so") for value in (2, 3, 4, 5, 7, -9)],
+                (code("gaps", 2, body("gaps").replace("6 failed, 5 passed", "11 passed") + "!!! KeyboardInterrupt !!!\n"), "gaps: log ends with 11 passed"),
+                (code("gaps", 2, "!!! KeyboardInterrupt !!!\n" + body("gaps").rpartition("\n===")[0]), "gaps: log has no end"),
+                *[(code("dom", value), "dom: exit code") for value in (1, 2, -9)], (code("dom", None, body("dom") + late), "dom: exit code"),
+                (code("dom", 1, body("dom")[:900]), "dom: TAP plan"), (code("dom", None, body("dom")[:900]), "dom: stopped without a reason"),
+                *[(code("pg16", value), "pg16: exit code|groups") for value in (1, 2)], (code("pg16", None), "groups"),
+                (code("pg16", 0, body("pg16") + "another line\n"), "pg16: another version"),
+                *[(file(name), name + ": missing") for name in ("build.log", "linux-install.log")],
+                *[(file(name, ""), name + ": log of another round") for name in ("build.log", "linux-install.log")],
+                *[(file("build.log", step(**found)), "build.log: log of another round") for found in (dict(run="98"), dict(attempt="1"), dict(lane="chrome"))],
+                (file("build.log", step().replace("build ended\n", "")), "build.log: this step did not end"),
+                (file("linux-install.log", step()), "linux-install.log: log of another round"), (file("notes.txt", "x"), "files of no job: ..notes.txt"),
+                (file("browser.json", "{}"), "files of no job")]:
+            for path in self.dir.iterdir():
+                path.unlink()
+            for name, content_ in texts.items():
+                (self.dir / name).write_bytes(content_)
+            jobs = copy.deepcopy(d.read(self.dir / "receipt.json")["jobs"])
+            change()
+            seal(self.dir, self.meta, jobs)
+            found, _, err = self.judge()
+            self.assertEqual(found, 2, reason)
+            self.assertRegex(err, reason)
+        # What did not come to its end says so, and then it is a red row and no contradiction.
+        rows = d.read(self.dir / "gaps.json")
+        for change, row in [
+                (code("M09", -9, cut, gone=True), "UX5-UC-08-A-N01 | not_run"), (code("M09", None, "[Errno 2] No such file or directory: 'python'", gone=True), "M09 | not_run"),
+                (code("M09", None, cut + late, gone=True), "M09 | not_run"), (code("M09", 4, "ERROR: usage: x\n", gone=True), "UX5-UC-08-A-N01 | not_run"),
+                (code("M09", 3, cut + "\nINTERNALERROR> KeyError\n\n=== no tests ran in 0.13s ===\n", gone=True), "UX5-UC-08-A-N01 | not_run"),
+                (code("dom", -9, body("dom")[:900]), "dom | error"), (code("dom", None, body("dom")[:900] + late), "dom | not_run")]:
+            for path in self.dir.iterdir():
+                path.unlink()
+            for name, content_ in texts.items():
+                (self.dir / name).write_bytes(content_)
+            jobs = copy.deepcopy(d.read(self.dir / "receipt.json")["jobs"])
+            change()
+            seal(self.dir, self.meta, jobs)
+            found, out, err = self.judge()
+            self.assertEqual((found, err), (1, ""), row)
+            self.assertIn(f"| linux | {row} |", out)
+            with self.assertRaises(ValueError):
+                block = d.record(self.dir, self.meta)
+                d.read_record("linux", block.split()[3], block)
+        # An interrupted round names what it had done until then.
+        done = [dict(r) for r in rows["samples"][:3]] + [dict(r, phases=dict(setup="passed"), errors=[]) for r in rows["samples"][3:4]] + [
+            dict(r, phases={}, errors=[]) for r in rows["samples"][4:]]
+        text = printed(done[:3]).replace("=== 3 failed", "!!! KeyboardInterrupt !!!\n=== 3 failed")
+        self.assertIsNone(d.check_log("gaps", text, done, 2))
+        for old, new in [("3 failed", "4 failed"), ("!!! KeyboardInterrupt !!!", ""), (" FAILED [", " PASSED [")]:
+            with self.assertRaises(ValueError):
+                d.check_log("gaps", text.replace(old, new), done, 2)
+        self.assertIsNone(d.check_log("restore", INTERRUPTED, [], 2, [dict(type="ImportError")]))
+        with self.assertRaises(ValueError):
+            d.check_log("restore", INTERRUPTED, [], 2)
+
+    def test_the_first_line_of_a_step_binds_it(self):
+        d.write(self.dir / "preflight.json", self.meta)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(d.Path, "resolve", lambda path: self.dir):
+            self.assertEqual(d.main("bind", "build"), 0)
+        self.assertEqual(json.loads(out.getvalue()), dict(identity=self.meta, step="build"))
+        workflow = (d.HERE.parents[1] / ".github/workflows/ux5-delivery-windows.yml").read_text(encoding="utf8")
+        for step in ("linux-install", "build"):
+            block = workflow.split(f"run_delivery.py bind {step}\n")[1].split(f"tee evidence/{step}.log")[0]
+            self.assertTrue(block.split("} 2>&1")[0].rstrip().endswith(f'echo "{step} ended"'), step)
+
     def test_phases_errors_and_durations_belong_together(self):
         good = dict(node="n", phases=GREEN, errors=[], duration=0.1)
         error = broken(1, "x")["errors"][0]
@@ -1118,7 +1464,7 @@ class Integrity(unittest.TestCase):
         rows[4].update(broken(None, "no fixture", kind="KeyError", raised="conftest.py:3", phase="setup"))
         rows[5].update(phases=dict(setup="skipped", teardown="passed"))
         text = printed(rows)
-        self.assertIsNone(d.check_log("gaps", text, rows, True))
+        self.assertIsNone(d.check_log("gaps", text, rows, 1))
         end = text.splitlines()[-1]
         self.assertIn("6 failed, 3 passed, 1 skipped, 1 error", end)
         for old, new in [(end, ""), (end, end + "\n" + end), ("6 failed", "5 failed"), ("1 skipped, ", ""), ("1 error", "2 errors"), ("=== FAILURES ===", ""),
@@ -1128,7 +1474,7 @@ class Integrity(unittest.TestCase):
                          (f"{rows[0]['node']} FAILED [", f"{rows[0]['node']} PASSED [")]:
             self.assertIn(old, text)
             with self.assertRaises(ValueError, msg=old):
-                d.check_log("gaps", text.replace(old, new), rows, True)
+                d.check_log("gaps", text.replace(old, new), rows, 1)
 
     def test_recovery_order_versions_and_replay(self):
         good = next(r for r in uc_rows(self.meta) if "_b_n01_" in r["node"])
@@ -1441,7 +1787,7 @@ class Integrity(unittest.TestCase):
         for i in (0, 9):
             rows[i] = gap_rows(self.meta)[i]
         rows[4].update(broken(97, "boom", kind="KeyError"), lines=rows[4]["lines"][:rows[4]["lines"].index(97) + 1])
-        del rows[4]["locals"]
+        del rows[4]["locals"]["actions"]
         save(self.dir, self.meta, jobs, "gaps", rows)
         rows = d.read(self.dir / "restore.json")["samples"]
         rows[1]["effects"].append(dict(rows[1]["effects"][0]))
@@ -1548,14 +1894,16 @@ class Integrity(unittest.TestCase):
             data.update(exit=2, samples=[], collection=[dict(type="ImportError", message="x", raised="conftest.py:1")])
             jobs["restore"]["exit"] = 2
             d.write(self.dir / "restore.json", data)
-            log(self.dir, self.meta, "restore", "")
+            log(self.dir, self.meta, "restore", INTERRUPTED)
 
         def killed():
             jobs["gaps"]["exit"] = -9
             (self.dir / "gaps.json").unlink()
+            log(self.dir, self.meta, "gaps", (self.dir / "gaps.log").read_text(encoding="utf8").partition("\n")[2][:300])
 
         def pg():
             jobs["pg16"]["exit"] = None
+            log(self.dir, self.meta, "pg16", "[Errno 2] No such file or directory: 'postgres'")
             for name in ("M08", "M09"):
                 del jobs[name]
                 for end in (".json", ".log"):
@@ -1587,6 +1935,7 @@ class Integrity(unittest.TestCase):
         self.assertEqual((code, "UNTRUSTED ValueError: groups" in err), (2, True))
         jobs["pg16"]["exit"] = None
         jobs.pop("M09")
+        log(self.dir, self.meta, "pg16", "postgres (PostgreSQL) 16.9\n" + d.ANOTHER_SERVER)
         seal(self.dir, self.meta, jobs)
         self.assertIn("M09: results without a job", self.judge()[2])
         for name in ["M09.json", "M09.log"]:
@@ -1665,7 +2014,7 @@ class Integrity(unittest.TestCase):
         kept.mkdir()
         self.addCleanup(shutil.rmtree, kept)
         jobs = windows_round(kept, meta)
-        red = json.dumps(dict(red=list(d.NO_ENTRY)), ensure_ascii=False)
+        red = ended_with([dict(name=n, status="not_run") for n in d.NO_ENTRY])
         good, stopped = SimpleNamespace(returncode=1, stdout=red, stderr=""), SimpleNamespace(returncode=2, stdout="", stderr="reader stopped")
 
         def replay(directory, _, running):
@@ -1698,9 +2047,11 @@ class Integrity(unittest.TestCase):
         meta = {**self.meta, "lane": "chrome"}
         windows_round(self.dir, meta)
         red = ["S08.1-權益不符-檢查時點", "S08.2-修訂待簽", "S08.2-舊連結權益不足"]
-        for code, out, trusted in [(1, json.dumps(dict(red=red)), True), (1, "", False), (1, "{}", False), (2, "", False),
-                                   (0, json.dumps(dict(red=red)), False), (1, json.dumps(dict(red=red[:1])), False),
-                                   (0, json.dumps(dict(red=[])), False), (-9, json.dumps(dict(red=red)), False)]:
+        whole = json.loads(ended_with([dict(name=n, status="not_run") for n in red]))
+        for code, out, trusted in [(1, whole, True), (1, "", False), (1, {}, False), (2, "", False), (0, whole, False), (1, dict(whole, red=red[:1]), False),
+                                   (0, dict(whole, red=[]), False), (-9, whole, False), (1, dict(red=red), False), (1, dict(whole, more=1), False),
+                                   (1, dict(whole, pictures="0" * 64), False), (1, dict(whole, pictures=None), False)]:
+            out = json.dumps(out) if out or out == {} else ""
             with patch.object(d.subprocess, "run", return_value=SimpleNamespace(returncode=code, stdout=out, stderr="")):
                 if trusted:
                     self.assertEqual([i["id"] for i in d.verify(self.dir, meta) if i["result"] == "not_run"], ["browser:" + n for n in red])
@@ -1717,8 +2068,6 @@ class Integrity(unittest.TestCase):
         record = d.read(self.dir / "browser.json")
 
         def judge(data):
-            for path in self.dir.glob("*.log"):
-                path.unlink()
             windows_round(self.dir, meta, data)
             return self.judge(["chrome"])
         code, out, err = judge(record)
@@ -1728,15 +2077,13 @@ class Integrity(unittest.TestCase):
         self.assertEqual([s.get("same") for s in shots], [None, shots[0]["file"], None])
         unmarked, copied = copy.deepcopy(record), copy.deepcopy(record)
         del unmarked["rows"][0]["shots"][1]["same"]
-        copied["rows"][0]["shots"][2].update(digest=shots[0]["digest"], same=shots[0]["file"])
+        copied["rows"][0]["shots"][2].update(digest=shots[0]["digest"], same=shots[0]["file"], taken=dict(shots[2]["taken"], digest=shots[0]["digest"]))
         self.assertIn("its earlier picture", judge(unmarked)[2])
         # The collector has to have ended by itself, with the list that the reader finds again.
-        ended = json.dumps(dict(red=list(d.NO_ENTRY)), ensure_ascii=False)
+        ended = ended_with(record["rows"])
 
         def end(body=ended, code=1, change=lambda data, jobs: None):
             data = copy.deepcopy(record)
-            for path in self.dir.glob("*.log"):
-                path.unlink()
             windows_round(self.dir, meta, data)
             jobs = d.read(self.dir / "receipt.json")["jobs"]
             jobs["browser"]["exit"] = code
@@ -1753,7 +2100,10 @@ class Integrity(unittest.TestCase):
             data["rows"][0]["shots"][0]["digest"] = "0" * 64
         self.assertEqual(end()[0], 1)
         self.assertEqual(end(ended + "\n")[0], 1)
-        for body in ["", '{"red":[]}', "Error: collector stopped", ended + "\nError: collector stopped", "Error: x\n" + ended, ended * 2,
+        # Whatever is written into the record later, the log still has the pictures that were taken.
+        forged = copy.deepcopy(record)
+        forged["rows"][0]["shots"][0].update(taken=dict(forged["rows"][0]["shots"][0]["taken"], digest="0" * 64))
+        for body in [ended_with(forged["rows"]), ended.replace('"pictures"', '"album"'), json.dumps(dict(red=json.loads(ended)["red"])), "", '{"red":[]}', "Error: collector stopped", ended + "\nError: collector stopped", "Error: x\n" + ended, ended * 2,
                      ended.replace("修訂待簽", "撤回完成"), json.dumps(dict(red=list(d.NO_ENTRY)[:2])), '["red"]', "null"]:
             code, _, err = end(body)
             self.assertEqual((code, "browser evidence" in err), (2, True), body)
@@ -1776,6 +2126,13 @@ class Integrity(unittest.TestCase):
         self.assertIn("list has no 交付", err)
 
 
+def ended_with(rows):
+    """What delivery.mjs prints last: its red rows, and the digest over the origins of all pictures."""
+    origins = [shot.get("taken") for r in rows for shot in r.get("shots", [])]
+    pictures = hashlib.sha256(json.dumps(origins, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return json.dumps(dict(red=[r["name"] for r in rows if r["status"] != "passed"], pictures=pictures), ensure_ascii=False)
+
+
 def windows_round(directory, meta, record=None):
     """The recorded shape of a red browser lane. Without a record its pictures are left to test_delivery.mjs."""
     rows = [dict(name=n, status="not_run", missing=dict(looked=["檢查時點"], owner=d.NO_ENTRY[n], reason="沒有入口")) if n in d.NO_ENTRY else dict(name=n, status="passed") for n in d.BROWSER]
@@ -1783,11 +2140,12 @@ def windows_round(directory, meta, record=None):
                     left=40 if n == "long" else 0, reason=c, query=c) for c in (False, True) for n in d.SAMPLES]
     d.write(directory / "browser.json", record or dict(identity=meta, rows=rows, samples=samples))
     jobs = {g: dict(exit=1, command=[g]) for g in d.GROUPS[meta["lane"]]}
-    log(directory, meta, "browser", json.dumps(dict(red=[r["name"] for r in (record or dict(rows=rows))["rows"] if r["status"] != "passed"])))
+    log(directory, meta, "browser", ended_with((record or dict(rows=rows))["rows"]))
     for group, names in TAPS.items():
         if group in jobs:
             log(directory, meta, group, tap(names, dict(zip(names, STOPS[group]))))
     d.write(directory / "preflight.json", meta)
+    steps_before(directory, meta)
     d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, **d.CLAIMS, jobs=jobs,
             report=d.windows_report(directory, meta, jobs), files=d.inventory(directory)))
     return jobs
@@ -2033,14 +2391,14 @@ class ReadmeOnly(unittest.TestCase):
         def added(name, result, at):
             last = "| `G18` | passed | - | - | - |"
             return last, f"{last}\n| `{name}` | {result} | {at} | {d.UNKNOWN} | - |"
-        stop, setup, node = "test_x.py:7 (test line 7, call)", "conftest.py:7 (test line None, setup)", "test_a.py::test_x"
-        m08, m09, pg = f"M08:{d.M08}/{node}", f"M09:{d.M09}/{node}", f"M09:pg:{d.M09}/{node}"
+        stop, setup = "mock.py:7 (test line 7, call)", "conftest.py:7 (test line None, setup)"
+        m08, m09, pg = PLAIN["M08"], PLAIN["M09"], PLAIN["M09:pg"]
         ae02, module = "UX5-UC-08-A-E02", ("| `M09:pg` | 0 | 162 |", "| `M09:pg` | 1 | 162 |")
         disagree, joint = "counts disagree with its rows", "counts do not give the result"
         for changes, reason in [
                 # The examples of the review.
                 ([group("restore", 0, 0, 0, 1, 0), row("G18", "failed", "-")], joint),
-                ([group("dom", 0, 0, 0, 1, 0), added("dom:x", "failed", "x.mjs:7")], disagree),
+                ([group("dom", 0, 0, 0, 1, 0), added("dom:dom case 7", "failed", "x.mjs:7")], disagree),
                 ([group("M08", 0, 0, 0, 1, 0), added(m08, "failed", stop)], disagree),
                 # G18 joins four runs, A-E02 two. An error comes first, then a failure, then a skip.
                 ([group("restore", 1, 1, 0, 0, 0), row("G18", "failed", stop)], None),
@@ -2072,14 +2430,16 @@ class ReadmeOnly(unittest.TestCase):
                 ([group("M09", 1, 1, 0, 0, 0), module, added(pg, "failed", stop)], disagree),
                 ([group("M09", 1, 0, 1, 0, 0), group("M09:pg", 1, 1, 0, 0, 0), added(pg, "error", setup)], "exceeds its module"),
                 ([group("M08", 1, 1, 0, 0, 0), ("| `M08:pg` | 0 | 55 |", "| `M08:pg` | 1 | 55 |"), added(m08, "failed", stop)], None),
-                ([group("dom", 1, 1, 0, 1, 0), added("dom:x", "failed", "x.mjs:7"), added("dom:y", "skipped", "-")], None),
-                ([group("dom", 1, 1, 0, 1, 0), added("dom:x", "failed", "x.mjs:7"), added("dom:y", "failed", "x.mjs:7")], disagree),
-                ([group("dom", 1, 1, 0, 0, 0), added("dom:x", "error", "x.mjs:7")], disagree),
+                ([group("dom", 1, 1, 0, 1, 0), added("dom:dom case 7", "failed", "x.mjs:7"), added("dom:dom case 8", "skipped", "-")], None),
+                ([group("dom", 1, 1, 0, 1, 0), added("dom:dom case 7", "failed", "x.mjs:7"), added("dom:dom case 8", "failed", "x.mjs:7")], disagree),
+                ([group("dom", 1, 1, 0, 0, 0), added("dom:dom case 7", "error", "x.mjs:7")], disagree),
                 # Where it stopped has to be a place in which that result can come about.
-                *[([group("restore", 1, 1, 0, 0, 0), row("G18", "failed", at)], "did not stop at") for at in ("-", setup, "x", "test_x.py:7")],
+                *[([group("restore", 1, 1, 0, 0, 0), row("G18", "failed", at)], "did not stop at") for at in
+                  ("-", setup, "x", "test_x.py:7", "x.py:7 (test line 7, call)", "probe_ux5_open_gaps.py:74 (test line 62, call)")],
+                ([group("restore", 1, 1, 0, 0, 0), row("G18", "failed", "probe_ux5_open_gaps.py:62 (test line 62, call)")], None),
                 *[([group("restore", 1, 0, 1, 0, 0), row("G18", "error", at)], "did not stop at") for at in ("-", "x")],
                 ([group("restore", 0, 0, 0, 1, 0), row("G18", "skipped", stop)], "did not stop at"),
-                ([group("dom", 1, 1, 0, 0, 0), added("dom:x", "failed", stop)], "did not stop at")]:
+                ([group("dom", 1, 1, 0, 0, 0), added("dom:dom case 7", "failed", stop)], "did not stop at")]:
             decision = self.decide(self.edit("linux", *changes))
             self.assertEqual(decision["skip"], reason is None, (changes, decision["reason"]))
             self.assertIn(reason or "", decision["reason"], changes)
@@ -2087,7 +2447,7 @@ class ReadmeOnly(unittest.TestCase):
     def test_only_rows_and_states_that_a_round_can_have(self):
         """The fourth review: a row of no test, an error in the call that ran nothing, and a state that a started browser leaves open."""
         gaps, node = "| `gaps` | 1 | 11 | 11 | 9 | 2 | 0 | 0 | 0 |", "test_a.py::test_x"
-        last, stop, setup = "| `G18` | passed | - | - | - |", "x.py:7 (test line 7, call)", "conftest.py:7 (test line None, setup)"
+        last, stop, setup = "| `G18` | passed | - | - | - |", "mock.py:7 (test line 7, call)", "conftest.py:7 (test line None, setup)"
         g8 = re.search(r"\| `G8` \|.*", self.blocks["linux"])[0]
         one = re.search(r"\| `G1` \|.*", self.blocks["linux"])[0]
         silent = next(n for n, t in d.expected_traffic().items() if n.startswith(d.M08 + "/") and t.pg)
@@ -2152,6 +2512,73 @@ class ReadmeOnly(unittest.TestCase):
             self.assertEqual(decision["skip"], reason is None, (changes, decision["reason"]))
             self.assertIn(reason or "", decision["reason"], changes)
 
+    def test_a_record_names_pinned_cases_and_counts_what_their_stops_allow(self):
+        """The fifth review: errors in the call that ran nothing, invented names, and more processes than the tests have."""
+        last, stop = "| `G18` | passed | - | - | - |", "probe_ux5_open_gaps.py:62 (test line 62, call)"
+        setup, dom, ae02 = "conftest.py:7 (test line None, setup)", "| `dom` | 0 | 59 | 59 | 59 | 0 | 0 | 0 | 0 |", "| `UX5-UC-08-A-E02` | passed | - | - | - |"
+        whole = {name: f"| `{name}` | 0 | {n} | {n} | {n} | 0 | 0 | 0 | 0 |" for name, n in [("restore", 4), ("M08", 240), ("M08:pg", 55), ("M09", 419), ("M09:pg", 162)]}
+
+        def counts(name, *cells):
+            return whole[name], f"| `{name}` | 1 | " + " | ".join(map(str, cells)) + " |"
+
+        def g18(result, at, *cells):
+            return [(last, f"| `G18` | {result} | {at} | {d.UNKNOWN} | - |"), counts("restore", 4, *cells)]
+
+        def red(*names):
+            return last, "\n".join([last, *(f"| `{name}` | failed | mock.py:7 (test line 7, call) | {d.UNKNOWN} | - |" for name in names)])
+
+        def private(at, ran):
+            return [(ae02, f"| `UX5-UC-08-A-E02` | error | {at} | {d.UNKNOWN} | - |"), counts("M09", 419, ran, 417, 0, 2, 0, 0),
+                    (whole["M09:pg"], whole["M09:pg"].replace("| 0 | 162 |", "| 1 | 162 |", 1))]
+        few = "restore ran another number"
+        made_up = "test_missing.py::test_never_collected"
+        m08, pg = PLAIN["M08"], PLAIN["M08:pg"]
+        for changes, reason in [
+                *[(g18("error", stop, ran, 2, 0, 2, 0, 0), few if ran == 2 else None) for ran in (2, 3, 4)],
+                *[(g18("error", setup, ran, 2, 0, 2, 0, 0), few if ran == 4 else None) for ran in (2, 3, 4)],
+                *[(g18("error", setup, ran, 2, 1, 1, 0, 0), few if ran != 3 else None) for ran in (3, 4)],
+                *[(g18("error", stop, ran, 2, 1, 1, 0, 0), few if ran != 4 else None) for ran in (3, 4)],
+                *[(g18("error", stop, ran, 1, 1, 1, 1, 0), few if ran < 3 else None) for ran in (2, 3, 4)],
+                *[(private(stop, ran), "ran another number" if ran == 417 else None) for ran in (417, 418, 419)],
+                *[(private(setup, ran), "ran another number" if ran == 419 else None) for ran in (417, 418, 419)],
+                *[([(dom, "| `dom` | 1 | 59 | 59 | 58 | 1 | 0 | 0 | 0 |"), (last, f"{last}\n| `dom:{name}` | failed | x.mjs:7 | {d.UNKNOWN} | - |")], reason)
+                  for name, reason in [("never-run", "item rows: dom:never-run"), (DOM[7], None), (DOM[7] + " ", None), (DOM[7] + "0", "item rows")]],
+                ([counts("M08", 240, 240, 239, 1, 0, 0, 0), counts("M08:pg", 55, 55, 54, 1, 0, 0, 0), red(f"M08:pg:{d.M08}/{made_up}")], "item rows"),
+                ([counts("M08", 240, 240, 239, 1, 0, 0, 0), counts("M08:pg", 55, 55, 54, 1, 0, 0, 0), red(pg)], None),
+                ([counts("M08", 240, 240, 239, 1, 0, 0, 0), counts("M08:pg", 55, 55, 54, 1, 0, 0, 0), red(pg.replace("pg:", ""))], "item rows"),
+                ([counts("M08", 240, 240, 239, 1, 0, 0, 0), (whole["M08:pg"], whole["M08:pg"].replace("| 0 | 55 |", "| 1 | 55 |", 1)), red(m08)], None),
+                # A skipped PG case may have run or not. What is left of the module then has to fit as well.
+                *[([(whole["M08"], f"| `M08` | 1 | 240 | {ran} | 238 | 0 | 1 | 1 | 0 |"), (whole["M08:pg"], f"| `M08:pg` | 1 | 55 | {part} | 54 | 0 | 0 | 1 | 0 |"),
+                    (last, f"{last}\n| `{m08}` | error | {setup} | {d.UNKNOWN} | - |\n| `{pg}` | skipped | - | {d.UNKNOWN} | - |")],
+                   None if ran - part == 184 else "M08 without PG ran another number") for ran in (238, 239) for part in (54, 55)]]:
+            decision = self.decide(self.edit("linux", *changes))
+            self.assertEqual(decision["skip"], reason is None, (changes, decision["reason"]))
+            self.assertRegex(decision["reason"], reason or "only README changed", changes)
+        lines = {name: next(line for line in self.blocks["linux"].partition("| 送查 |")[2].splitlines() if line.startswith(f"| `{name}` |")) for name in ("M08", "M09")}
+        for name, line in lines.items():
+            known = sum(t.children for node, t in d.expected_traffic().items() if node.startswith(d.MODULES[name] + "/"))
+            self.assertTrue(line.endswith(f"| {known} |"), line)
+            for n in (0, known - 1, known + 1, 5000):
+                self.assertIn("asked something else", self.decide(self.edit("linux", (line, line.removesuffix(f"{known} |") + f"{n} |")))["reason"])
+        # Nor can a red test have asked or started more than it does when it is green.
+        listed = next(n for n, t in d.expected_traffic().items() if n.startswith(d.M08 + "/") and t.pg and t.children == 10)
+        row = [counts("M08", 240, 240, 239, 1, 0, 0, 0), counts("M08:pg", 55, 55, 54, 1, 0, 0, 0), red(f"M08:pg:{listed}")]
+        for n, skip in [(39, True), (29, True), (28, False), (40, False)]:
+            part = lines["M08"].replace("`M08`", "`M08:pg`")
+            old = next(line for line in self.blocks["linux"].splitlines() if line.startswith("| `M08:pg` | 0 | ") and line.endswith("| 34 |"))
+            decision = self.decide(self.edit("linux", *row, (lines["M08"], lines["M08"].removesuffix("39 |") + f"{n} |"), (old, old.removesuffix("34 |") + f"{n - 5} |")))
+            self.assertEqual(decision["skip"], skip, (n, decision["reason"]))
+
+    def test_the_short_names_are_those_of_the_pinned_cases(self):
+        """The hosted reader compares them with the names of each round. Here what the source and TRAFFIC say of them."""
+        for name, count in [("M08", 240), ("M09", 419), ("dom", 59)]:
+            self.assertEqual((len(PINNED_NAMES[name]), len(set(PINNED_NAMES[name])), PINNED[name][0]), (count,) * 3)
+        for node, known in d.expected_traffic().items():
+            module = d.module_of(dict(node=node))
+            if module:
+                self.assertIn(d.short_digest("pg:" * known.pg + node), PINNED_NAMES[module], node)
+                self.assertNotIn(d.short_digest("pg:" * (not known.pg) + node), PINNED_NAMES[module], node)
+
     def test_the_traffic_of_a_record_is_that_of_the_pinned_tests(self):
         lines = {cells[1].strip(" `"): cells for cells in (line.split("|") for line in self.blocks["linux"].partition("| 送查 |")[2].splitlines()[2:])
                  if len(cells) > 3}
@@ -2163,11 +2590,8 @@ class ReadmeOnly(unittest.TestCase):
                 for value in (str(int(cells[n]) + 1000), "-", *(["0"] if int(cells[n]) else [])):
                     new = "|".join([*cells[:n], f" {value} ", *cells[n + 1:]])
                     decision = self.decide(self.edit("linux", (old, new)))
-                    # More spawned processes than tests that spawn some is no contradiction.
-                    if decision["skip"]:
-                        self.assertEqual((n, value != "0", name), (len(cells) - 2, True, name.partition(":")[0]))
-                    else:
-                        self.assertIn("linux: ", decision["reason"])
+                    self.assertFalse(decision["skip"])
+                    self.assertIn("linux: ", decision["reason"])
             self.assertFalse(self.decide(self.edit("linux", (old + "\n", "")))["skip"])
 
     def test_record_shows_counts_and_measurements(self):
