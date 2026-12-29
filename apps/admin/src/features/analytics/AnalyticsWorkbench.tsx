@@ -683,10 +683,14 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   };
   const policyState = economicsResult.kind === "ready" ? economicsResult.value.policy_state : undefined;
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
-  const hasDimensionFilters = Boolean(filters.source?.trim() || filters.service?.trim() || filters.rule_version?.trim());
+  const dimensions = {
+    ...(filters.source?.trim() && { source: filters.source.trim() }),
+    ...(filters.service?.trim() && { service: filters.service.trim() }),
+    ...(filters.rule_version?.trim() && { rule_version: filters.rule_version.trim() }),
+  };
   return {
     economics, result, column: display && { data: display, costs, policyState, onSelect: setSelection },
-    selection: showDrill, setSelection, drill, conflict, costs, economicsResult, hasDimensionFilters,
+    selection: showDrill, setSelection, drill, conflict, costs, economicsResult, dimensions, hasDimensionFilters: Object.keys(dimensions).length > 0,
     retryEconomics: () => setEconRetry(n => n + 1),
   };
 }

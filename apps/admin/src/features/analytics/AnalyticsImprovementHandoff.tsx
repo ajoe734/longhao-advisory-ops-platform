@@ -4,7 +4,7 @@ import { amount, isAmount } from "./AnalyticsComparison";
 import { validDay } from "./AnalyticsTime";
 import type { PeriodResult, RecordPage } from "./AnalyticsWorkbench";
 
-export type Selection = { metric: string; group: string | null; record_id: string; start: string; end: string; as_of: string };
+export type Selection = PeriodResult["dimensions"] & { metric: string; group: string | null; record_id: string; start: string; end: string; as_of: string };
 type Evidence = Omit<RecordPage["records"][number]["sources"][number], "link">;
 type Source = {
   selection: Selection; metric_version: string; source_version: string; rule_versions: string[];
@@ -114,7 +114,7 @@ function bind(view: PeriodResult) {
   const { value, numerator, denominator } = target;
   const groupKey = ungrouped ? null : selection.group!;
   const sources: Source[] = page.records.map(row => ({
-    selection: { metric: metric.id, group: groupKey, record_id: row.id, start: period.start, end: period.end, as_of: period.as_of },
+    selection: { ...view.dimensions, metric: metric.id, group: groupKey, record_id: row.id, start: period.start, end: period.end, as_of: period.as_of },
     metric_version, source_version: page.source_version, rule_versions: [...rules], unit: metric.unit,
     value, numerator, denominator,
     evidence: row.sources.map(({ module, resource, id, version, at }) => ({ module, resource, id, version, at })),
@@ -124,7 +124,7 @@ function bind(view: PeriodResult) {
 
 function matches(source: Source, preview: Source) {
   const same = <T extends object>(a: T, b: T) => (Object.keys(a) as (keyof T)[]).every(k => a[k] === b[k]);
-  return same(source.selection, preview.selection) && source.metric_version === preview.metric_version &&
+  return same(source.selection, preview.selection) && same(preview.selection, source.selection) && source.metric_version === preview.metric_version &&
     source.source_version === preview.source_version && source.unit === preview.unit && source.value === preview.value &&
     source.numerator === preview.numerator && source.denominator === preview.denominator &&
     preview.rule_versions.length === 1 && preview.rule_versions[0] === source.rule_versions[0] &&
@@ -148,8 +148,8 @@ function validate(d: Draft, source: Source) {
 const messages = {
   draft: "草稿僅留在本畫面，切換來源或離開將清除。",
   checking: "正在核對完整群組與來源。", ready: "來源已核對，請確認提案。",
-  pending: "送出中，請勿重送。", unknown: "結果未知。請用原提案查回，確認不存在時才會建立。",
-  unknown_changed: "結果未知（承接版本已變動）。請用原提案查回；若原件未成立則不會以舊版本新增。",
+  pending: "送出中，請勿重送。", unknown: "結果未知。僅以原鍵查回，不會新增工作。",
+  unknown_changed: "結果未知（承接版本已變動）。僅以原鍵查回，不會新增工作。",
   denied: "權限不足，請重新核對權限並套用查詢。", conflict: "版本或來源不一致，請重新套用查詢。",
   rejected: "提案驗證未通過，請修正草稿後重新核對來源。",
   failed: "無法核對來源，請稍後再核對。", not_connected: "承接端未接通，尚未建立工作。",
@@ -250,7 +250,7 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
   const busy = useRef(false);
   const prepared = useRef<Request | undefined>(undefined);
   const { selection } = source;
-  const module: ImprovementModule = MODULE_OWNERS[selection.metric] ?? (source.unit === "ratio" ? "M10" : "M13");
+  const module: ImprovementModule = MODULE_OWNERS[selection.metric]!;
   const editable = state === "draft" || state === "rejected" || state === "failed" || state === "not_connected";
   const replay = state === "unknown" || state === "unknown_changed";
   const error = replay ? undefined : validate(draft, source);
@@ -272,7 +272,7 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
       }
       const request = replay ? submitted?.request : prepared.current;
       if (!request || (!canRecoverChanged && request.expected_version !== port.expected_version)) return setState("conflict");
-      await attempt.submit(port, request);
+      await attempt.run(request, payload => port.submit(payload), port.recover?.bind(port));
     } catch (failure) {
       const status = (failure as { status?: number } | null)?.status;
       if (status === 401 || status === 403) setState("denied");
@@ -307,7 +307,7 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
     <p id="improvement-validation" aria-live="polite">{error}</p>
     <p role="status">{messages[port ? state : "not_connected"]} {state === "confirmed" && submitted?.work} {!port && messages.draft}</p>
     <div className="analytics-controls">
-      {port && (editable || send) && <button type="button" disabled={!!error} onClick={act}>
+      {port && (editable || send) && <button type="button" disabled={!!error || (replay && !port.recover)} onClick={act}>
         {replay ? "以原提案查回並續辦" : send ? "送出改善提案" : "核對改善來源"}
       </button>}
       {state === "ready" && <button type="button" onClick={() => setState("draft")}>返回編輯</button>}

@@ -61,11 +61,12 @@ async function mount(t, submit = () => ({ state: "unknown" })) {
   const snapshot = { selection, metric_version: "v2", source_version: "m10-source-generation-v1", rule_versions: ["S03@2.1"],
     value: "0.5", numerator: "1", denominator: "2", unit: "ratio", evidence, fingerprint: "a".repeat(64) };
   const state = { can_drill: true, source_version: snapshot.source_version };
-  const sent = [];
+  const sent = [], lookups = [];
   window.fetch = async (url, init) => {
     if (init.method === "POST") {
       if (url === "/api/v1/analytics/improvements/preview") return Response.json(snapshot);
       assert.equal(url, "/api/v1/analytics/improvements/submit");
+      lookups.push(init.headers["Analytics-Lookup-Only"]);
       sent.push(JSON.parse(init.body));
       const result = await submit();
       return result instanceof Response ? result : Response.json(result);
@@ -99,7 +100,7 @@ async function mount(t, submit = () => ({ state: "unknown" })) {
   await reopen();
   for (const [name, value] of Object.entries(fields)) edit('[name="'+name+'"]', value);
   await delay(10);
-  return { window, button, click, find, edit, form, state, snapshot, sent, reopen };
+  return { window, button, click, find, edit, form, state, snapshot, sent, lookups, reopen };
 }
 
 async function send(ui) {
@@ -133,6 +134,7 @@ test("結果未知後編輯再返回，明示查回的 HTTP 本文及原鍵一�
   await click("以原提案查回並續辦");
   assert.ok(sent[0].idempotency_key);
   assert.equal(sent[1].idempotency_key, sent[0].idempotency_key);
+  assert.deepEqual(ui.lookups, [undefined, "true"]);
   assert.deepEqual(sent[1], sent[0]);
   await reopen();
   assert.ok(button("以原提案查回並續辦"));

@@ -85,6 +85,7 @@ async function mount(t, port, cost, { compare = false, drillOnly = false, summar
       return port.preview ? port.preview(source) : source;
     },
     submit: async request => { sent.push(JSON.parse(JSON.stringify(request))); return port.submit(request); },
+    recover: port.recover && (async request => { sent.push(JSON.parse(JSON.stringify(request))); return port.recover(request); }),
   };
   t.after(() => {
     window.close();
@@ -172,8 +173,8 @@ for (const [status, message] of [[403, "權限不足"], [409, "版本或來源�
 }
 
 test("未知、斷線與缺工作編號都不自動重送，明示續辦沿用原鍵與全部欄位", async t => {
-  const results = [{ state: "unknown" }, null, { state: "confirmed" }, { state: "confirmed", work_id: "W2" }];
-  const { click, sent, form, window } = await mount(t, { submit() {
+  const results = [null, { state: "confirmed" }, { state: "confirmed", work_id: "W2" }];
+  const { click, sent, form, window } = await mount(t, { submit: () => ({ state: "unknown" }), recover() {
     const result = results.shift();
     if (!result) throw new Error("timeout");
     return result;
@@ -234,11 +235,14 @@ test("期間編輯、重新套用與撤權移除舊來源及續辦入口", async
 });
 
 test("承接版本改變拒絕舊鍵重播", async t => {
-  const { click, window, form, sent } = await mount(t, { submit: () => ({ state: "unknown" }) });
+  const { click, window, form, sent, button } = await mount(t, { submit: () => ({ state: "unknown" }) });
   await click("核對改善來源");
   await click("送出改善提案");
+  assert.ok(button("以原提案查回並續辦").disabled);
+  button("以原提案查回並續辦").click();
   window.port.expected_version++;
-  await click("以原提案查回並續辦");
+  window.render();
+  await until(() => form().textContent.includes("版本或來源不一致"));
   assert.match(form().textContent, /版本或來源不一致/);
   assert.equal(sent.length, 1);
 });

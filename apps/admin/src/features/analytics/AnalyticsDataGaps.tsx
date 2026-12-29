@@ -154,7 +154,7 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
   const activeTarget = allTargets.find(t => t.key === selectedKey) ?? allTargets[0];
   const desiredKey = prefix + (activeTarget?.key ?? "none");
   // Hold the current attempt instance in state so terminal failures (403/409/422/not_connected)
-  // remain visible after DataGapAttempt.finish releases them from the session map.
+  // remain visible after Attempt.finish releases them from the session map.
   const [attempt, setAttempt] = useState(() => existing ?? session.open(desiredKey));
   useEffect(() => {
     const active = session.activeAttempt(prefix);
@@ -205,7 +205,7 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
   const locked = rawState === "unknown" || rawState === "pending" || rawState === "confirmed" || status === "denied" || status === "conflict";
   const validOwner = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(ownerId) && /[1-9a-f]/.test(ownerId);
   const canSubmit = Boolean(asOf && activeTarget && validOwner && summary.trim() && !busy.current && !locked);
-  const canReplay = replay && (!changed || Boolean(port.recover));
+  const canReplay = replay && Boolean(port.recover);
 
   function selectTarget(nextKey: string) {
     setSelectedKey(nextKey);
@@ -237,11 +237,11 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
     } : undefined);
     if (!req) return;
     if (!useReplay && req.expected_version !== port.expected_version) return;
-    if (useReplay && req.expected_version !== port.expected_version && !port.recover) return;
+    if (useReplay && !canReplay) return;
     if (!useReplay) attempt.reset();
     busy.current = true;
     try {
-      await attempt.dispatch(port, req);
+      await attempt.run(req, payload => port.dispatch(payload), port.recover?.bind(port));
     } finally {
       busy.current = false;
     }

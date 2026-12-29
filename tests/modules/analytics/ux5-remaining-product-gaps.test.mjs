@@ -180,7 +180,10 @@ test("S21.4 data-gap dispatch respects metric scope, blocks mock, and recovers s
     expected_version: 1,
     async dispatch(req) {
       calls.push(req);
-      if (calls.length === 1) throw new TypeError("Failed to fetch");
+      throw new TypeError("Failed to fetch");
+    },
+    async recover(req) {
+      calls.push(req);
       return { state: "confirmed", work_id: "gap-42" };
     },
   };
@@ -296,13 +299,13 @@ test("S21.4 comparison formats approved TWD deltas in 元 (not 分鐘) and HTTP 
   assert.equal(cell, "+50 元");
   assert.doesNotMatch(cell, /分鐘/);
 
-  // Verify createImprovementHttpPort(..., { sendIdempotencyHeader: true }) & createDataGapHttpPort send Idempotency-Key
+  // Verify createImprovementHttpPort(...) & createDataGapHttpPort send Idempotency-Key
   const sent = [];
   const fakeFetch = async (url, init) => {
     sent.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
     return Response.json({ state: "confirmed", work_id: "w-9" });
   };
-  const impPort = window.createImprovementHttpPort(fakeFetch, { expected_version: 3 }, { sendIdempotencyHeader: true });
+  const impPort = window.createImprovementHttpPort(fakeFetch, { expected_version: 3 });
   await impPort.submit({
     selection: { metric: "complaint_rate", group: null, record_id: "c1", start: "2026-12-01", end: "2027-01-01", as_of: basePeriod.as_of },
     module: "M13", fingerprint: "a".repeat(64), owner_id: "11111111-1111-1111-1111-111111111111",
@@ -401,6 +404,7 @@ test("S21.4 F4/F5 data-gap targets exact visible group, hides filtered-out group
   let attemptCount = 0;
   const backendFetch = async (url, init) => {
     const body = JSON.parse(init.body);
+    assert.equal(init.headers["Analytics-Lookup-Only"], httpCalls.length ? "true" : undefined);
     httpCalls.push(body);
     attemptCount++;
     if (attemptCount === 1) throw new TypeError("Failed to fetch");
@@ -473,6 +477,7 @@ test("S21.4 F5 ImprovementHandoff recovers unknown submission across version bum
       return Response.json(snapshot);
     }
     const body = JSON.parse(init.body);
+    assert.equal(init.headers["Analytics-Lookup-Only"], submitPosts.length ? "true" : undefined);
     submitPosts.push(body);
     submitCount++;
     if (submitCount === 1) throw new TypeError("Failed to fetch");
@@ -496,7 +501,7 @@ test("S21.4 F5 ImprovementHandoff recovers unknown submission across version bum
       }],
     });
   };
-  const portV1 = window.createImprovementHttpPort(backendFetch, { expected_version: 1 }, { sendIdempotencyHeader: true });
+  const portV1 = window.createImprovementHttpPort(backendFetch, { expected_version: 1 });
   window.mount(fetcher, portV1);
   await waitFor(() => window.document.body.textContent.includes("查看研究依據完整率來源"), window.document, "drill btn");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "查看研究依據完整率來源").click();
@@ -516,7 +521,7 @@ test("S21.4 F5 ImprovementHandoff recovers unknown submission across version bum
   await waitFor(() => window.document.body.textContent.includes("結果未知"), window.document, "unknown");
 
   // Remount with expected_version=2 on the same fetcher session -> reopen 提出改善
-  const portV2 = window.createImprovementHttpPort(backendFetch, { expected_version: 2 }, { sendIdempotencyHeader: true });
+  const portV2 = window.createImprovementHttpPort(backendFetch, { expected_version: 2 });
   window.mount(fetcher, portV2);
   await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "提出改善"), window.document, "reopen handoff");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "提出改善").click();
@@ -995,7 +1000,10 @@ test("S21.4 E02 customer_results gap listed and dispatchable when economics is c
     expected_version: 1,
     async dispatch(req) {
       sent.push(req);
-      if (sent.length === 1) throw new TypeError("Failed to fetch");
+      throw new TypeError("Failed to fetch");
+    },
+    async recover(req) {
+      sent.push(req);
       return { state: "confirmed", work_id: "gap-cr-1" };
     },
   };

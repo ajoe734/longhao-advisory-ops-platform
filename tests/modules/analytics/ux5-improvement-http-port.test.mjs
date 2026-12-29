@@ -126,20 +126,25 @@ test("正式下鑽核對 Selection，送出 DEV-20 Request 並顯示工作編號
 test("只用同源 POST 與 shell 認證，排除額外身分及承接欄位", async t => {
   const { window, snapshot, posts } = await mount(t, { targetState: { expected_version: 0 } });
   const context = { tenant_id: "other", actor_id: "other", roles: ["sales_supervisor"], ports: {} };
-  const selection = { ...snapshot.selection, ...context };
+  const filters = { source: "S03", service: "online_model", rule_version: "S03@2.1" };
+  const selection = { ...snapshot.selection, ...filters, ...context };
   const request = { ...fields, module: "M10", fingerprint: snapshot.fingerprint,
-    expected_version: 0, idempotency_key: "synthetic-key", selection: snapshot.selection };
+    expected_version: 0, idempotency_key: "synthetic-key", selection: { ...snapshot.selection, ...filters } };
   await window.port.preview(selection);
   await window.port.submit({ ...request, selection, ...context });
   await assert.rejects(window.port.submit({ ...request, expected_version: 7 }), { status: 409 });
   assert.deepEqual(posts.map(p => p.url), [PREVIEW, SUBMIT]);
-  assert.deepEqual(posts.map(p => JSON.parse(p.body)), [snapshot.selection, request]);
+  assert.deepEqual(posts.map(p => JSON.parse(p.body)), [request.selection, request]);
   for (const post of posts) {
     assert.equal(post.mode, "same-origin");
     assert.equal(post.credentials, "same-origin");
     assert.equal(post.redirect, "error");
     assert.ok(post.signal);
+    const key = post.headers.get("Idempotency-Key");
+    if (post.url === SUBMIT) assert.equal(key, request.idempotency_key);
+    else assert.match(key, /^[a-f0-9-]{36}$/);
     assert.deepEqual(Object.fromEntries(post.headers), {
+      "idempotency-key": key,
       accept: "application/json", authorization: "synthetic-supervisor", "content-type": "application/json",
     });
   }
@@ -220,6 +225,7 @@ for (const [reason, response] of [
     assert.deepEqual(posts.map(p => p.url), [PREVIEW, SUBMIT, SUBMIT, SUBMIT]);
     assert.ok(JSON.parse(posts[1].body).idempotency_key);
     assert.equal(posts[2].body, posts[1].body);
+    assert.deepEqual(posts.map(p => p.headers.get("Analytics-Lookup-Only")), [null, null, "true", "true"]);
     assert.equal(posts[3].body, posts[1].body);
   });
 }
