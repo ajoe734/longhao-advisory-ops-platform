@@ -4,8 +4,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from common import config_path, load_json, parse_iso_utc
@@ -84,9 +82,6 @@ class SupervisorTickPorts:
     log_runtime_summary: Callable[..., None]
 
 
-# Other writers are rare: this many in a row means something is wrong, so stop the tick.
-MAX_PUBLISH_ATTEMPTS = 5
-
 # This is the release controller's safety ceiling, not the requested lease duration.
 MAX_INTAKE_LEASE_SECONDS = 300
 
@@ -134,20 +129,13 @@ def build_tick_plan(focus_mode: str, *, draining: bool = False) -> TickPlan:
     )
 
 
-def _file_version(path: Path) -> tuple[int, int, int] | None:
-    """Identify one written document; every write replaces the inode, and a rename keeps it."""
+def _persisted_version(config: dict[str, Any]) -> tuple[int, int, int] | None:
+    """Identify the state document on disk; every write replaces the inode."""
     try:
-        info = path.stat()
-    except OSError:
+        info = config_path(config, "state_file").stat()
+    except (KeyError, OSError):
         return None
     return info.st_ino, info.st_size, info.st_mtime_ns
-
-
-def _persisted_version(config: dict[str, Any]) -> tuple[int, int, int] | None:
-    try:
-        return _file_version(config_path(config, "state_file"))
-    except KeyError:
-        return None
 
 
 def _persisted_state(config: dict[str, Any]) -> dict[str, Any]:
@@ -226,21 +214,11 @@ class SupervisorTickRunner:
             # The scan persists the state it is given, so this heartbeat is on
             # disk before any worker is polled.
             self._stamp(state, focus_mode)
-            scanned = False
-
-            def scan(target: dict[str, Any]) -> None:
-                nonlocal changed, scanned
-                if scanned:  # Only its write is repeated.
-                    self.ports.save_runtime_state(target, state)
-                    return
-                scanned = True
-                changed = self.ports.run_scan(
-                    target, state, replay=options.replay
-                ) or changed
-
-            self._publish(
-                config, lambda: self._adopt_external_updates(config, state), scan
-            )
+            changed = self.ports.run_scan(
+                config,
+                state,
+                replay=options.replay,
+            ) or changed
             state = self._load(config)
             self._stamp(state, focus_mode)
         else:
@@ -392,55 +370,16 @@ class SupervisorTickRunner:
         complete: bool = False,
     ) -> None:
         """Persist the state with a heartbeat taken now, not when the tick began."""
-        def prepare() -> None:
-            self._adopt_external_updates(config, state)
-            now = self.ports.utc_now()
-            if complete:
-                self._tick["completed_at"] = now
-            self._stamp(state, focus_mode, now)
-
-        self._publish(
-            config, prepare, lambda target: self.ports.save_runtime_state(target, state)
-        )
+        self._adopt_external_updates(config, state)
+        now = self.ports.utc_now()
+        if complete:
+            self._tick["completed_at"] = now
+        self._stamp(state, focus_mode, now)
+        self.ports.save_runtime_state(config, state)
+        # What is on disk by now may already be another writer's, so do not take its
+        # version for ours: the next look compares its contents with what we saved.
+        self._version = None
         self._remember_shared(state)
-
-    def _publish(
-        self,
-        config: dict[str, Any],
-        prepare: Callable[[], None],
-        write: Callable[[dict[str, Any]], None],
-    ) -> None:
-        """Write to the side, then move into place only over the document prepare() read.
-
-        The other writers take no lock and replace the whole file. Serializing takes long
-        enough for one of them to finish, so it must not happen between the check and the
-        move. The version kept is that of the file written here, never of what is found
-        afterwards, which may already be somebody else's.
-        """
-        try:
-            state_file = config_path(config, "state_file")
-        except KeyError:
-            prepare()
-            write(config)
-            return
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(MAX_PUBLISH_ATTEMPTS):
-            replaces = _file_version(state_file)
-            prepare()
-            with TemporaryDirectory(prefix=".tick-", dir=state_file.parent) as staging:
-                staged = Path(staging) / state_file.name
-                write({**config, "paths": {**config["paths"], "state_file": str(staged)}})
-                version = _file_version(staged)
-                if version is None:
-                    return  # The writer had nothing to save.
-                if _file_version(state_file) != replaces:
-                    continue
-                staged.replace(state_file)
-                self._version = version
-                for companion in Path(staging).iterdir():  # The digest.
-                    companion.replace(state_file.parent / companion.name)
-                return
-        raise OSError(f"{state_file.name} was rewritten during every save attempt")
 
     def _remember_shared(self, state: dict[str, Any]) -> None:
         self._shared = deepcopy({
@@ -495,13 +434,10 @@ class SupervisorTickRunner:
 
     def _record_failure(self, config: dict[str, Any], exc: Exception) -> None:
         """Note where the tick stopped, on the last persisted state and nothing else."""
-        disk: dict[str, Any] = {}
-
-        def prepare() -> None:
-            nonlocal disk
+        try:
             disk = _persisted_state(config)
             if not disk:
-                raise OSError("no readable state to record it on")
+                return
             supervisor_state = disk.setdefault("supervisor", {})
             supervisor_state["tick"] = {
                 **(supervisor_state.get("tick") or {}),
@@ -512,11 +448,7 @@ class SupervisorTickRunner:
                     "error": f"{type(exc).__name__}: {exc}"[:500],
                 },
             }
-
-        try:
-            self._publish(
-                config, prepare, lambda target: self.ports.save_runtime_state(target, disk)
-            )
+            self.ports.save_runtime_state(config, disk)
         except Exception as record_exc:
             self.ports.console_log(
                 f"unable to record tick failure: {record_exc}", quiet=False

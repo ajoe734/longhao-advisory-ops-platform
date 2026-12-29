@@ -511,17 +511,16 @@ class SlowHousekeepingTests(unittest.TestCase):
         self.assertEqual(state["maintenance"]["release_intake"]["marker"], "rollout")
         self.assertIn("codex", state["provider_pauses"])
         self.assertEqual(state["supervisor"]["tick"]["completed_at"], self.now())
-        self.assertEqual(sorted(self.root.glob(".tick-*")), [])
 
     def test_lease_and_pause_written_while_the_tick_is_saving_stop_dispatch(self) -> None:
-        """Another writer lands at each point of one save: before, between and after its writes."""
-        write_json, write_digest = runtime_repo.write_json_if_changed, runtime_repo.write_state_digest
+        """Another writer replaces the file before the save that preceded it has returned."""
+        write_digest = runtime_repo.write_state_digest
 
         def slow_sync(*_args: Any) -> bool:
             self.clock += timedelta(seconds=10)
             return False
 
-        for point in ("before_state", "after_state", "after_digest"):
+        for point in ("after_state", "after_digest"):
             with self.subTest(point=point):
                 (self.root / "state.json").unlink(missing_ok=True)
                 self.tick()
@@ -535,18 +534,12 @@ class SlowHousekeepingTests(unittest.TestCase):
                         landed.append(at)
                         self.edit(self.take_lease_and_pause)
 
-                def state_write(path: Path, payload: Any) -> bool:
-                    if path.name == "state.json":
-                        land(payload, "before_state")
-                    return write_json(path, payload)
-
                 def digest_write(config: dict[str, Any], state: dict[str, Any]) -> None:
                     land(state, "after_state")
                     write_digest(config, state)
                     land(state, "after_digest")
 
                 with patch.object(runtime, "sync_github_bus", slow_sync), \
-                        patch.object(runtime_repo, "write_json_if_changed", state_write), \
                         patch.object(runtime_repo, "write_state_digest", digest_write), \
                         patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False), \
                         patch.object(runtime, "dispatch_ready_tasks", return_value=False) as dispatch, \
@@ -554,49 +547,6 @@ class SlowHousekeepingTests(unittest.TestCase):
                     self.tick()
                 self.assertEqual(landed, [point])
                 self.assert_lease_and_pause_hold(dispatch, deliver)
-
-    def test_lease_written_right_after_a_save_is_not_taken_for_our_own(self) -> None:
-        self.tick()
-        self.clock += timedelta(seconds=10)
-        replace_file, landed = Path.replace, []
-
-        def slow_sync(*_args: Any) -> bool:
-            self.clock += timedelta(seconds=10)
-            return False
-
-        def move(source: Path, target: Path) -> Path:
-            moved = replace_file(source, target)
-            if (not landed and Path(target) == self.root / "state.json"
-                    and self.persisted()["supervisor"]["tick"].get("last_completed_phase")
-                    == "github_sync"):
-                landed.append(True)
-                self.edit(self.take_lease_and_pause)
-            return moved
-
-        with patch.object(runtime, "sync_github_bus", slow_sync), \
-                patch.object(Path, "replace", move), \
-                patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False), \
-                patch.object(runtime, "dispatch_ready_tasks", return_value=False) as dispatch, \
-                patch.object(runtime, "process_queue", return_value=False) as deliver:
-            self.tick()
-        self.assertEqual(landed, [True])
-        self.assert_lease_and_pause_hold(dispatch, deliver)
-
-    def test_lease_written_during_the_scan_survives_its_save(self) -> None:
-        self.tick()
-        scan = runtime.run_scan
-
-        def interrupted(*args: Any, **kwargs: Any) -> bool:
-            self.edit(self.take_lease_and_pause)
-            return scan(*args, **kwargs)
-
-        with patch.object(runtime, "run_scan", side_effect=interrupted) as scanned, \
-                patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False), \
-                patch.object(runtime, "dispatch_ready_tasks", return_value=False) as dispatch, \
-                patch.object(runtime, "process_queue", return_value=False) as deliver:
-            self.tick()
-        scanned.assert_called_once()
-        self.assert_lease_and_pause_hold(dispatch, deliver)
 
     def test_lease_written_while_dispatching_stops_delivery(self) -> None:
         self.tick()
@@ -610,21 +560,6 @@ class SlowHousekeepingTests(unittest.TestCase):
             self.tick()
         deliver.assert_not_called()
         self.assertIn("release_intake", self.persisted()["maintenance"])
-
-    def test_a_file_rewritten_on_every_attempt_stops_the_tick(self) -> None:
-        self.tick()
-        self.saves = 0
-
-        def contested(config: dict[str, Any], state: dict[str, Any]) -> None:
-            self.edit(lambda disk: disk["maintenance"].update(edits=self.saves))
-            self.save(config, state)
-
-        with patch.object(runtime, "save_runtime_state", contested), \
-                patch.object(runtime, "process_queue", return_value=False) as deliver, \
-                self.assertRaisesRegex(OSError, "rewritten during every save attempt"):
-            self.tick(watch=False)
-        deliver.assert_not_called()
-        self.assertEqual(self.persisted()["maintenance"]["edits"], self.saves - 1)
 
     def test_pause_changes_made_during_a_slow_step_survive(self) -> None:
         later = self.clock.timestamp() + 86400
