@@ -86,5 +86,5 @@ def bridge():
                                           content=message["body"], follow_redirects=False)
                 result = {"status": response.status_code, "raw": response.content.decode("utf-8"),
                           "headers": {k: v for k, v in response.headers.items()
-                                      if k in ("etag", "content-type", "x-correlation-id")}}
+                                      if k in ("etag", "idempotency-replayed", "content-type", "x-correlation-id")}}
             print(json.dumps(result), flush=True)
