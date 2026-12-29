@@ -131,8 +131,7 @@ def candidate_scope(world: SyntheticWorld, report) -> str | None:
         if (kind not in licenses or source.license_scope_ref != licenses[kind]
                 or source.external_event_id != scope["decision_case_id"]
                 or (origin["system"], origin["kind"], origin["external_id"], origin["checksum_sha256"])
-                != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])
-               ):
+                != ("pantheon", "decision_event", scope["event_id"], scope["event_sha256"])):
             return None
     return kind
 

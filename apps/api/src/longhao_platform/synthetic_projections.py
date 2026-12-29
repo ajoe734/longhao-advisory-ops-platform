@@ -656,14 +656,8 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
         valid_until=publication.valid_until,
     )
     if report.decision_scope and report.decision_scope["portfolio_kind"] == "member":
-        from modules.publication.audience import resolve_signed_audience
-
         def authorized(customer_id, entitlement_id):
-            current = resolve_signed_audience(world, report)
-            return current is not None and any(
-                c.eligible and (c.customer_id, c.entitlement_id) == (customer_id, entitlement_id)
-                for c in current.candidates
-            )
+            return publications.report_eligibility.permits_member(report, customer_id, entitlement_id)
 
         publications.guard(world.tenant_id, publication_id, authorized)
     from uuid import UUID, uuid5

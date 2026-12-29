@@ -1742,12 +1742,12 @@ class LegendflowDeliveryService:
         tenant_id = message.tenant_id
         try:
             status = self.entitlements.current(tenant_id, message.entitlement_id)
+            if (status.entitlement_id == message.entitlement_id and status.customer_id == message.customer_id
+                    and status.state in _ACTIVE_ENTITLEMENT_STATES and status.valid_until > now
+                    and self.publications.permits(tenant_id, message.publication_id, message.customer_id, message.entitlement_id)):
+                return status.valid_until
         except DependencyUnavailableError:
             return None
-        if (status.entitlement_id == message.entitlement_id and status.customer_id == message.customer_id
-                and status.state in _ACTIVE_ENTITLEMENT_STATES and status.valid_until > now
-                and self.publications.permits(tenant_id, message.publication_id, message.customer_id, message.entitlement_id)):
-            return status.valid_until
         return None
 
     @staticmethod

@@ -14,7 +14,7 @@ from datetime import datetime
 from typing import Any
 
 from longhao_platform.synthetic_world import SyntheticWorld, world_for
-from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
+from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest, utc_now
 from modules.compliance.gate import CUSTOMER_DISPLAY, SERVICE_ACTIVATION, capability_for_service_code
 from modules.publication.domain import DependencyUnavailableError as BundleUnavailable
 from modules.publication.audience import availability, resolve_signed_audience
@@ -121,6 +121,8 @@ class SyntheticReportEligibility:
         """Check the originating Decision without enumerating its subscribers."""
         scope = report.decision_scope
         inbox = self.world.service("M05", "delivery_decisions")
+        if inbox is None:
+            raise DependencyUnavailableError("decision authority unavailable")
         case = inbox.repository.read(lambda store: store.cases.get(scope["decision_case_id"]))
         if (not case or case.id != scope["decision_case_id"] or case.state != "handed_off"
                 or case.candidate_id != report.source_candidate_id
@@ -146,6 +148,28 @@ class SyntheticReportEligibility:
             if exc.retryable:
                 raise DependencyUnavailableError("decision authority unavailable") from exc
             return False
+
+    def _audience(self, report: ReportVersion, now: datetime, *, dispatch: bool):
+        try:
+            audience = resolve_signed_audience(self.world, report)
+        except PlatformError as exc:
+            if exc.retryable:
+                raise DependencyUnavailableError("audience authority unavailable") from exc
+            return None
+        if audience is None and dispatch and report.decision_scope["portfolio_kind"] == "member":
+            # The audience reader collapses a failed member lookup and a denial.
+            # Ask M05 for the cause. Even a successful second lookup cannot replace
+            # the missing audience: retry the original event or job in full.
+            if self._decision_current(report, now, dispatch=True):
+                raise DependencyUnavailableError("member audience unavailable")
+        return audience
+
+    def permits_member(self, report: ReportVersion, customer: str, entitlement: str) -> bool:
+        audience = self._audience(report, utc_now(), dispatch=True)
+        return audience is not None and any(
+            row.eligible and (row.customer_id, row.entitlement_id) == (customer, entitlement)
+            for row in audience.candidates
+        )
 
     def _scope(self, report: ReportVersion, customer: str, now: datetime, *, dispatch: bool) -> str | None:
         """Only unowned research can be shared. A scoped Decision retains its own authority."""
@@ -271,12 +295,7 @@ class SyntheticReportEligibility:
         grant = None if kind == "member" else self._common_grant(report, now)
         binding = None
         if report.decision_scope and (grant is None or signal):
-            try:
-                audience = resolve_signed_audience(self.world, report)
-            except PlatformError as exc:
-                if exc.retryable:
-                    raise DependencyUnavailableError("audience authority unavailable") from exc
-                return None
+            audience = self._audience(report, now, dispatch=dispatch)
             if not audience or (audience.kind, audience.portfolio_ref) != (kind, ref):
                 return None
             binding = next((c for c in audience.candidates if c.eligible and c.customer_id == customer), None)
