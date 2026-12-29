@@ -94,7 +94,8 @@ export function checkOutcome(name, result, s) {
   if (name === "verified") {
     assert.equal(result.model_reference.kind, "model");
     assert.equal(result.pool_reference.kind, "pool");
-    assert.ok(Number.isInteger(result.member_return_bps));
+    assert.equal(result.return_method_status, "TBD");
+    assert.equal(result.member_return_bps, null);
     return "模型與投資公司 pool 參照（與本人實績分欄）";
   }
   return "TWD 7.00";
@@ -221,7 +222,7 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
       await text("TWD -13.00", card).waitFor();
     }
     if (name === "verified") {
-      await text("本人期間報酬率", card).waitFor();
+      assert.equal(await text("本人期間報酬率", card).count(), 0);
       await text("TWD 7.00", card).waitFor();
     }
     if (name === "incomplete") await card.getByText(/缺入出金、歷史成本/).waitFor();

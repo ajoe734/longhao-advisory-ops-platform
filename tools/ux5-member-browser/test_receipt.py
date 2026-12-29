@@ -1,50 +1,367 @@
-"""Run the same seed and API preconditions without a listener on developer machines."""
+"""Offline regression tests and the product-side pytest entry, in separate Python processes."""
+from dataclasses import replace
+from datetime import datetime, timedelta
+import json
 import os
+from pathlib import Path
+import struct
 import subprocess
+from time import sleep
+from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
+import zlib
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from run_member import capture, verify
+import run_member as runner
+from run_member import ADVISOR, MEMBER, OTHER, SUP, PLAN, check_case, read, save, verify
+from longhao_platform.contracts import ROOT
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.types import utc_now
+from modules.member_portfolio.ports import BenchmarkReference, DeliveryStageSnapshot, ExecutionTarget
+from modules.member_portfolio.service import ANALYSIS, COMMERCIAL, REPORTING
+from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+from qa import test_ux_v4_member_portfolio as qa
 from qa.test_ux_v4_member_portfolio import scenario  # noqa: F401
+from qa.test_ux_v4_decision import post_event
+from test_ux5_execution_outcome_http import Provider
 from test_ux5_member_subflow_behavior import (  # noqa: F401
-    MEMBER, OTHER_MEMBER, decisions_in_memory, portfolio,
+    decisions_in_memory, let_the_source_expire, ok, portfolio, refused, wire_time,
 )
 
 
-def test_journey(portfolio):
-    p = portfolio
-    assert p.world.service("M02", "member_portfolio_consumer") is not None
-    source = p.activate()
-    record = p.receive(p.event(source))
-    report, publication = p.publish(record)
-    path = p.workspace_decision(record, report, publication, source)
+def sample_for(p):
+    health = p.client.get("/health/ready").json()
+    assert health["environment"] == "test" and health["provider_mode"] == "synthetic"
+    assert p.provider.is_fake and not p.world.failures
+    view = p.view()
+    assert view["contract_id"] == p.entry["contract_id"]
+    return dict(contract=view["contract_id"], customer=view["customer_id"], advisor=p.seeder.actor(ADVISOR),
+                policy_version=view["policy_version"], policy_sha256=view["policy_sha256"])
+
+
+def reference_provider(p):
+    # Pause the scheduled lookup while the user explicitly queries the original pending request.
+    p.patch.setattr(p.world, "workers", [w for w in p.world.workers if w[0] != "M02.member_reference_reconcile"])
+    provider = p.world.service("M02", "member_portfolio_binding")._lookup.__self__.reference_provider
+    assert isinstance(provider, SyntheticExternalReferenceAdapter)
+    return provider
+
+
+def source(p, s, **options):
+    fresh = p.source(observed_at=utc_now(), **options)
+    s["source"] = str(fresh.id)
+    return fresh
+
+
+def activation(p, case, s, show):
+    if case == "09-A-E01":
+        refused(p.bind(p.source()), 409, "MEMBER_AUTHORIZATION_REQUIRED")
+        refused(p.consent(ANALYSIS, actor=SUP), 403, "MEMBER_ACTION_FORBIDDEN")
+        show()
+        assert p.view()["status"] == "source_required"
+        return
+    provider = reference_provider(p)
+    provider.lose_next_receipt = lost = case == "09-A-E02"
+    ok(p.consent(ANALYSIS, REPORTING))
+    show("lost" if lost else "create")
+    first = p.view()["reference_requests"][-1]
+    s["request"] = first["id"]
+    if lost:
+        assert first["status"] == "pending_unknown"
+        refused(p.post(SUP, p.route + "/reference-requests", {"advisor_id": s["advisor"]},
+                       version=p.version()), 409, "MEMBER_REFERENCE_REQUEST_PENDING")
+        show("reconcile")
+    last = p.view()["reference_requests"][-1]
+    assert last["id"] == first["id"] and last["status"] == "confirmed"
+    s.update(creates=provider.create_calls, lookups=provider.query_calls)
+    assert (s["creates"], s["lookups"]) == (1, int(lost))
+    source(p, s, agent_ref=last["agent_ref"])
+    show()
+    binding = p.binding()
+    assert str(binding.customer_id) == s["customer"] and str(binding.contract_id) == s["contract"]
+    assert binding.agent_ref == last["agent_ref"] and str(binding.source_snapshot_id) == s["source"]
+    p.get(qa.OTHER_ADVISOR, p.route, status=404)
+    assert p.receive(p.event(binding)).json()["state"] == "received"
+
+
+def recovery(p, case, s, show):
+    if case == "09-B-N01":
+        old, record = let_the_source_expire(p)
+        s.update(snapshot=str(old.id), blocked_case=record.json()["id"])
+        assert p.view(ADVISOR)["status"] == "source_stale"
+    else:
+        old = p.activate()
+        s["snapshot"] = str(old.source_snapshot_id)
+        if case == "09-B-E01":
+            other = p.source(source_kind="member_self_report", observed_at=old.source_as_of,
+                             source_ref="synthetic-statement", evidence_sha256="f" * 64)
+            ok(p.bind(other))
+            s.update(conflict=[s["snapshot"], str(other.id)], snapshot=str(other.id))
+            assert p.view()["status"] == "source_conflict"
+        else:
+            p.change_profile()
+            fresh = source(p, s)
+            refused(p.bind(fresh), 409, "MEMBER_AUTHORIZATION_REQUIRED")
+        assert post_event(p.client, p.event(old)).status_code == 409
+    assert p.binding() is None
+    if case != "09-B-E02":
+        source(p, s)
+    show()
+    assert p.view()["status"] == "active" and str(p.binding().source_snapshot_id) == s["source"]
+    if case == "09-B-N01":
+        assert "supplement" not in p.decision(s["blocked_case"]).json()["allowed_actions"]
+    assert not p.view(MEMBER)["decisions"]
+    p.receive(p.event(p.binding()))
+
+
+def withdrawal(p, case, s, show):
+    old = p.activate()
+    s["snapshot"] = str(old.source_snapshot_id)
+    if case == "09-C-E02":
+        p.terminate()
+        refused(p.consent(ANALYSIS), 404, "MEMBER_WORKSPACE_NOT_FOUND")
+        refused(p.bind(p.source()), 409, "MEMBER_SERVICE_INACTIVE")
+        show()
+        assert p.binding() is None
+        return
+    if case == "09-C-E01":
+        before = p.saved()
+        show()
+        p.world.tick()
+        for key in ("source_history", "authorizations"):
+            assert p.saved()[key] == before[key]
+        ident = p.saved()["privacy_requests"][-1]["id"]
+        target = uuid5(NAMESPACE_URL, f"longhao:privacy-handoff:{p.world.tenant_id}:{s['contract']}:delete:"
+                       f"{old.authorization_version}:explicit_deletion_request:{s['contract']}:privacy:{ident}")
+        s["privacy_case"] = str(target)
+        path = f"/operations/privacy-requests/{target}"
+        ok(p.post("cms-operator", path + "/actions", {"action": "receive"}, version=0))
+        assert p.get("cms-operator", path)["kind"] == "delete"
+        return
+    show("withdraw")
+    assert p.binding() is None and p.saved()["source_history"]
+    assert post_event(p.client, p.event(old)).status_code == 409
+    p.get(ADVISOR, p.route, status=404)
+    during = p.source(observed_at=utc_now())
+    p.world.tick()
+    show("grant")
+    refused(p.bind(during), 409, "MEMBER_SOURCE_PRECEDES_REAUTHORIZATION")
+    source(p, s)
+    show()
+    assert p.binding().authorization_id != old.authorization_id
+    assert not p.view(MEMBER)["decisions"]
+
+
+def decision_sample(p, case, s):
+    scopes = [ANALYSIS, REPORTING]
+    if case == "10-C-N01":
+        scopes.append(COMMERCIAL)
+    ok(p.consent(*scopes))
+    ok(p.bind(p.source()))
+    binding = p.binding()
+    record = p.receive(p.event(binding))
+    p.act(record, "take")
+    event = record.json()["event"]
+    s.update(snapshot=str(binding.source_snapshot_id), profile=binding.profile_version,
+             decision=event["event_id"], case=record.json()["id"])
+    assert p.get(OTHER, qa.BASE)["items"] == []
+    p.get(OTHER, p.route, status=404)
+    p.get("analyst", p.route, status=403)
+    return binding, event
+
+
+def private_input(p, s, binding, event):
+    # Read-only synthetic M02 input. Never create a signer, signature, publication or send.
+    row = qa.decision_for(p.seeder, binding, id=UUID(s["decision"]),
+                          decision_at=datetime.fromisoformat(event["decided_at"]), research_kind="supplemental")
+    s.update(report=str(row.report_version_id), publication=str(row.publication_id),
+             origin="synthetic_member_input")
+    assert p.view(MEMBER)["decisions"][0]["decision_id"] == s["decision"]
+    return row
+
+
+def register_statement(service, binding, decision, case, s):
+    provider = Provider(ExecutionTarget(binding, decision), PERSONAS_BY_KEY[ADVISOR].principal())
+    original = provider.original
+    if case == "10-C-E01":
+        provider.rows = (replace(original, period=replace(original.period, costs_minor=None,
+                                 historical_costs_complete=False, net_external_flow_minor=None)),)
+    s["evidence"] = original.evidence_sha256
+    service.executions.register(provider.grant, provider.rows)
+    if case == "10-C-N01":
+        service.executions.register(replace(provider.grant, purpose=COMMERCIAL), provider.rows)
+        assert service.benchmarks.is_fake
+        service.benchmarks.register(binding.tenant_id, binding.member_portfolio_ref,
+            model_reference=BenchmarkReference("model", "synthetic-model", "合成模型", None, None, 111),
+            pool_reference=BenchmarkReference("pool", "synthetic-pool", "合成投資公司", None, None, 222))
+    return provider
+
+
+def revise_statement(service, provider, case):
+    original = provider.original
+    period = original.period if case == "10-C-E01" else replace(original.period, closing_before_costs_minor=9700)
+    revised = replace(original, period=period, version=2, previous_sha256=original.evidence_sha256,
+                      evidence_sha256="b" * 64, observed_at=utc_now(), correction_reason="合成來源更正")
+    service.executions.register(replace(provider.grant, head_version=2, head_sha256=revised.evidence_sha256),
+                                (*provider.rows, revised))
+
+
+def advice(p, case, s, show):
+    binding, event = decision_sample(p, case, s)
+    path = f"{p.route}/decisions/{s['decision']}/execution-outcome"
+    if case.startswith("10-A"):
+        if case == "10-A-E02":
+            p.change_profile()
+        if case == "10-A-N01":
+            # Only an actually linked research version from the product can satisfy this step.
+            detail = p.decision(s["case"]).json()
+            reports = detail["formal_research"]
+            linked = detail.get("linked_research") or (reports[0] if reports else {})
+            s["report"] = linked.get("report_version_id")
+            matching = [row for row in p.view(MEMBER)["decisions"] if row["decision_id"] == s["decision"]]
+            s["publication"] = matching[0]["publication_id"] if matching else None
+        show()
+        if case == "10-A-N01":
+            assert s["publication"] and s["report"] and p.can_read(s["report"])
+            assert not p.can_read(s["report"], OTHER)
+            assert p.decision(s["case"]).json()["member_binding"]["source_snapshot_id"] == s["snapshot"]
+        return
+    if case == "10-B-E01":
+        wrong = qa.decision_for(p.seeder, binding, recipient_customer_id=uuid4())
+        s["wrong"] = str(wrong.id)
+        p.get(MEMBER, f"{p.route}/decisions/{wrong.id}/execution-outcome", status=404)
+        show("denied")
+    decision = private_input(p, s, binding, event)
+    service = p.world.service("M02", "member_portfolio_service")
+    if case.startswith("10-C"):
+        if not service or not getattr(service.executions, "is_fake", False):
+            show()
+            pytest.fail("product lacks registered synthetic execution provider")
+        provider = register_statement(service, binding, decision, case, s)
+        if case in ("10-C-E01", "10-C-E03"):
+            show("incomplete" if case == "10-C-E01" else "original")
+            revise_statement(service, provider, case)
+        show()
+        return
+    if case in ("10-B-N01", "10-B-E02"):
+        s["delivered"] = wire_time(utc_now())
+        # Supply the fake channel's read-only input only at an already wired delivery port.
+        if service and getattr(service.delivery_stages, "is_fake", False):
+            stage = DeliveryStageSnapshot(str(uuid4()), "delivered", wire_time(decision.published_at),
+                                          s["delivered"], None, 2)
+
+            def stage_for(tenant, publication, customer):
+                if (tenant, publication, customer) == (binding.tenant_id, decision.publication_id, binding.customer_id):
+                    return stage
+                return None
+
+            p.patch.setattr(service.delivery_stages, "stage_for", stage_for)
+            if case == "10-B-E02":
+                show("unread")
+                stage = replace(stage, state="read", read_at=wire_time(utc_now()), version=3)
+    if case == "10-B-E03":
+        # datetime-local uses whole seconds. Never backdate a self-report before the publication.
+        at = utc_now().replace(microsecond=0) + timedelta(seconds=1)
+        sleep(max(0, (at - utc_now()).total_seconds()) + 0.05)
+        s.update(execution=at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                 local_time=at.astimezone(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%dT%H:%M:%S"))
     view = p.view(MEMBER)
-    decision, = view["decisions"]
-    assert decision["delivery_state"]
-    assert "report_member_portfolio_adoption" in view["allowed_actions"]
-    outcome = p.get(MEMBER, path + "/execution-outcome")
-    assert outcome["unavailable"] == "access_denied"
-    assert outcome["verified_execution"] is outcome["member_return_bps"] is None
-    assert p.get(OTHER_MEMBER, p.route.rsplit("/", 1)[0])["items"] == []
-    p.get(OTHER_MEMBER, p.route, status=404)
-    snapshot = view["portfolio"]["source_snapshot_id"]
-    case_id = record.json()["id"]
-    assert p.decision(case_id).json()["member_binding"]["source_snapshot_id"] == snapshot
+    show()
+    if case == "10-B-N01":
+        assert p.world.service("M02", "member_portfolio_consumer") is not None
+        assert view["decisions"][0]["delivery_state"]
+        assert "report_member_portfolio_adoption" in view["allowed_actions"]
+        outcome = p.get(MEMBER, path)
+        assert outcome["unavailable"] == "access_denied"
+        assert outcome["verified_execution"] is outcome["member_return_bps"] is None
+        assert p.view(MEMBER)["version"] == view["version"] + 1
+        assert p.view(MEMBER)["decisions"][0]["adoption_status"] == "adopted"
+        assert p.decision(s["case"]).json()["member_binding"]["source_snapshot_id"] == s["snapshot"]
+
+
+if os.getenv("MEMBER_BROWSER_DIR"):
+    @pytest.mark.parametrize("case_id", PLAN)
+    def test_product(portfolio, case_id):
+        runner.hosted()
+        folder, p = Path(os.environ["MEMBER_BROWSER_DIR"]), portfolio
+        b = read(folder / "binding.json")
+        file = folder / (case_id + ".json")
+        sample, pending = {}, list(PLAN[case_id])
+        record = dict(binding=b, case_id=case_id, status="failed", sample=sample, failures=[])
+        save(file, record)
+
+        def show(through=None):
+            while pending:
+                count = next((i for i, step in enumerate(pending, 1) if step.name == through), len(pending))
+                batch = pending[:count]
+                del pending[:count]
+                sample["current"] = p.version()
+                sample.setdefault("version", sample["current"])
+                save(file, record)
+                try:
+                    runner.capture(p.client.app, folder, b, case_id, sample, batch)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                    record["failures"].append(dict(steps=[step.name for step in batch], error=type(exc).__name__))
+                return
+
+        try:
+            assert ROOT.resolve() == Path.cwd() and p.runtime.config.admin_root == ROOT / "apps/admin/dist"
+            assert runner.checkout(ROOT, b["product_sha"], True) == b["product_tree"]
+            sample.update(sample_for(p))
+            before = p.footprint()
+            case = case_id.removeprefix("UX5-UC-")
+            run = {"09-A": activation, "09-B": recovery, "09-C": withdrawal}.get(case[:4], advice)
+            run(p, case, sample, show)
+            after = p.footprint()
+            record["effects"] = {k: after[k] - before[k] for k in ("signatures", "publications", "sent")}
+            record["final_version"] = p.version()
+            assert not pending and not p.world.failures and not record["failures"]
+            record["status"] = "passed"
+            save(file, record)
+            check_case(folder, b, case_id)
+        except Exception as exc:
+            record["status"] = "failed"
+            record["failures"].append(type(exc).__name__)
+            raise
+        finally:
+            save(file, record)
+
+
+def test_offline_original_reference_and_recovery(portfolio):
+    p = portfolio
+    s = sample_for(p)
+    provider = reference_provider(p)
+    provider.lose_next_receipt = True
+    ok(p.consent(ANALYSIS, REPORTING))
+    root = p.route + "/reference-requests"
+    created = ok(p.post(SUP, root, {"advisor_id": s["advisor"]}, version=p.version())).json()
+    assert p.view()["status"] == "mapping_pending"
+    ok(p.post(SUP, root + "/" + created["adoption_report_id"] + "/reconcile", {}, version=p.version()))
+    assert (provider.create_calls, provider.query_calls) == (1, 1)
+    agent = p.view()["reference_requests"][-1]["agent_ref"]
+    ok(p.bind(source(p, s, agent_ref=agent)))
+    assert str(p.binding().source_snapshot_id) == s["source"]
     assert not p.world.failures
-    if os.getenv("MEMBER_CAPTURE") == "1":
-        binding = dict(head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                       tree=subprocess.check_output(["git", "write-tree"], text=True).strip(),
-                       run=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
-                       contract=view["contract_id"], decision=decision["decision_id"], case=case_id,
-                       snapshot=snapshot, version=view["version"])
-        capture(p.client.app, binding)
-        after = p.view(MEMBER)
-        assert after["version"] == view["version"] + 1
-        assert after["decisions"][0]["adoption_status"] == "adopted"
-        assert not p.world.failures
 
 
-def test_reject_incomplete_receipt(tmp_path):
-    (tmp_path / "receipt.json").write_text('{"binding": {}, "writes": ["POST"], "images": {}}')
-    with pytest.raises(AssertionError):
-        verify(tmp_path, {})
+def test_offline_private_sample_and_ownership(portfolio):
+    p = portfolio
+    s = sample_for(p)
+    binding, event = decision_sample(p, "10-B-N01", s)
+    before = p.footprint()
+    private_input(p, s, binding, event)
+    view = p.view(MEMBER)
+    assert "report_member_portfolio_adoption" in view["allowed_actions"]
+    path = p.route + "/decisions/" + s["decision"]
+    ok(p.post(MEMBER, path + "/adoption-reports", {"adoption": "adopted", "executed_at": None},
+              version=view["version"]))
+    assert p.view(MEMBER)["version"] == view["version"] + 1
+    value = p.get(MEMBER, path + "/execution-outcome")
+    assert value["adoption_status"] == "adopted" and value["execution_status"] == "unknown"
+    assert value["unavailable"] in ("no_provider", "access_denied")
+    assert value["member_return_bps"] is value["verified_execution"] is value["net_profit_minor"] is None
+    p.get(OTHER, path + "/execution-outcome", status=404)
+    for field in ("signatures", "publications", "sent"):
+        assert p.footprint()[field] == before[field] == 0
+    assert not p.world.failures
