@@ -229,7 +229,10 @@ def register(runtime) -> None:
     @router.get("/workspace", operation_id="get_audit_workspace")
     def workspace(request: Request, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
         principal = actor(request, AUDITOR | OWNER | APPROVER)
-        return audit.workspace(principal, cursor, limit)
+        result = audit.workspace(principal, cursor, limit)
+        if referrals is not None and AUDITOR <= principal.roles:
+            result["service_referral_tenant_id"] = str(principal.tenant_id)
+        return result
 
     @router.post("/plans", status_code=201, operation_id=CREATE)
     async def create(request: Request):
