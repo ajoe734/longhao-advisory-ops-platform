@@ -81,3 +81,12 @@ A 的兩份原件各經 verify 核對後，日誌會先輸出 KPI_RECORD，再�
 回歸提交 2acedc62 的 test_receipt.Record 在舊工具缺三個入口，新增後 Python 9 項及 Node 2 項通過，退出 0。涵蓋錯版、跨輪、缺列、重複、未知欄位、竄改結果與摘要、額外檔案改後還原。未改產品斷言、共用 CI 或資料結構。
 
 [52416569949/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52416569949) 的 239c11371f2da8e5f35c3fc42e73ef814f7a4387 在 Windows job 162141559021 離線檢查即失敗，不能配對。test_receipt.Record.test_readme_followup 用 CRLF 重現 expected one record block，修正 followup 讀 git blob 的換行處理後 LF、CRLF 均通過。未變更原件或收據摘要計算。
+
+## A 原件與 B 核對
+
+[52416801044/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52416801044/attempts/1) 的 [Chrome 162142348706](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52416801044/job/162142348706) 與 [Windows Edge 162142348283](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52416801044/job/162142348283) 各 13 張原圖。下載 kpi-chrome-52416801044-1 和 kpi-msedge-52416801044-1，以兩份日誌摘要依上方 --pair 重驗，原件、清單與配對一致，完整驗證 incomplete UC-21-H 退出 1。每端 8 passed、5 failed、3 not_run，逐項原因與接回責任同上方八列。同期成本、改善建立與期後回讀、派補與補件缺失，衝突、未知及原請求恢復未執行。不得登錄正式驗收。A 離線 Python 9、Node 2、--sources 均退出 0。B 只補本節。請 Claude 對照完整六檔及 A 的 26 張圖，治理缺件仍交 UX5-KPI。
+
+```kpi-record
+{"channel":"chrome","round":"52416801044-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"4fbb85c3abdb62a5acb40480a3bcd689018c1a82","receipt":"1359f334f3a49052fb3f3a5d804bc80346fb4af95242715b1dceb111d9fbf357","rows":[["E01","passed"],["N01-1","passed"],["N01-2","failed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-5","failed"]]}
+{"channel":"msedge","round":"52416801044-1","product":"04403c090d633c0a865cdd1f23fa7d3928461351","tool":"4fbb85c3abdb62a5acb40480a3bcd689018c1a82","receipt":"7b7644e3f0c1327b16133ebaf4bf36331974f3d0fc6c3291d608d8186b4d60b9","rows":[["E01","passed"],["N01-1","passed"],["N01-2","failed"],["N01-3","passed"],["N01-4","failed"],["conflict","not_run"],["unknown","not_run"],["recover","not_run"],["E02","passed"],["dispatch","failed"],["control","passed"],["cost-drill","passed"],["restricted","passed"],["denied","passed"],["replenished","failed"],["N01-5","failed"]]}
+```
