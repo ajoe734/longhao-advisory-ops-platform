@@ -170,6 +170,18 @@ def brief(response):
                 **({"items": [fields(i) for i in items if isinstance(i, dict)]} if isinstance(items, list) else {}))
 
 
+def originals(names):
+    """The deliveries that B-N01 and G18 name themselves, by role: provider key and ID. The job has only an ID."""
+    if "key_c" in names:
+        ids = {m.provider_idempotency_key: m.id for m in names["messages"].values()}
+        found = {role: [names[key], ids[names[key]]] for role, key in
+                 [("delivered", "key_a"), ("unknown", "key_b"), ("failed", "key_c")]}
+        return dict(found, job=[names["failed_job"].id]) if "failed_job" in names else found
+    if "ref" in names and "original" in names:
+        return dict(original=[names["key"], names["original"].id])
+    return None
+
+
 @contextlib.contextmanager
 def observe(row, code, port, personas):
     """sys.monitoring sees every thread. A trace function would miss the server's."""
@@ -189,12 +201,9 @@ def observe(row, code, port, personas):
         nonlocal line
         line = number
         row["lines"].append(number)
-        names = sys._getframe(1).f_locals
-        if "key_c" in names:
-            facts = row.setdefault("facts", dict(delivered=names["key_a"], unknown=names["key_b"], failed=names["key_c"]))
-            if "failed_job" in names and "job" not in facts:
-                original, job = names["unknown_row"], names["failed_job"]
-                facts.update(original=original["id"], version=original["version"], job=job.id, job_version=job.version)
+        found = originals(sys._getframe(1).f_locals)
+        if found:
+            row["facts"] = found
 
     def on_start(called, _):
         frame = sys._getframe(1)
@@ -302,291 +311,332 @@ def case_of(node):
     return found and (found[3] or f"{found[1]}-{found[2]}".upper()) + (found[4] or "")
 
 
-# What the pinned tests exchange and send, in order: line of the test, who, request,
-# status, result, and per line the sends and lookups that reached the channel. Each
-# record has its own number, in the order they first appear. "-" is a signed webhook.
+# What the pinned tests exchange and send, in order: line of the test, who, request, key,
+# If-Match, status, replay, result, and the record with its version that came back. Of a
+# list every row as record=state@version/customer/publication. Of the channel per line of
+# the test and key what reached it, with "~" on another thread than that of the test. Each
+# record has its own number, in the order they first appear. "-" is a signed webhook, or a
+# field that this answer does not have. A line that begins with a record continues the list.
 STEPS = {
     "A-N01": """
-        309 member-b POST /member-portfolio-workspaces/:15/authorization 200
-        309 member-a POST /member-portfolio-workspaces/:15/decisions/:16/adoption-reports 404 MEMBER_WORKSPACE_NOT_FOUND
-        322 send*1
-        325 analyst GET /publications 200 [published]
+        309 member-b POST /member-portfolio-workspaces/:15/authorization key=seed::16 if=1 200 replayed=false -@2
+        309 member-a POST /member-portfolio-workspaces/:15/decisions/:17/adoption-reports key=seed::18 if=3 404 MEMBER_WORKSPACE_NOT_FOUND
+        322 send~ :28::29:legendflow
+        325 analyst GET /publications 200 [:28=published@1/-/-]
         332 member-a GET /deliveries 403 forbidden
-        334 service-agent GET /deliveries 200 [accepted]
-        345 - POST /webhooks/message-receipts 202 accepted
-        346 - POST /webhooks/message-receipts 202 duplicate
-        349 - POST /webhooks/message-receipts 202 accepted
-        352 service-agent GET /deliveries 200 [delivered]
-        360 member-b GET /member/reports/:21/access 403 report_access_not_entitled
-        365 member-a GET /member/reports/:21/access 200
-        366 member-b GET /member/reports/:21/access 200
+        334 service-agent GET /deliveries 200 [:30=accepted@2/:1/:28]
+        345 - POST /webhooks/message-receipts key=seed::31 202 replayed=false accepted
+        346 - POST /webhooks/message-receipts key=seed::32 202 replayed=false duplicate
+        349 - POST /webhooks/message-receipts key=seed::33 202 replayed=false accepted
+        352 service-agent GET /deliveries 200 [:30=delivered@4/:1/:28]
+        360 member-b GET /member/reports/:23/access 403 report_access_not_entitled
+        365 member-a GET /member/reports/:23/access 200
+        366 member-b GET /member/reports/:23/access 200
         369 member-b GET /member/feed 200 []
-        370 delivery-operator GET /deliveries 200 [delivered]
+        370 delivery-operator GET /deliveries 200 [:30=delivered@4/:1/:28]
     """,
     "A-E01": """
-        384 delivery-operator GET /deliveries 200 [queued queued]
-        393 contract-operator POST /contracts/:4/termination 200 terminated
-        395 send*1
-        399 delivery-operator GET /deliveries 200 [accepted suppressed]
+        384 delivery-operator GET /deliveries 200 [:17=queued@1/:1/:18 :19=queued@1/:5/:18]
+        393 contract-operator POST /contracts/:4/termination key=seed::20 if=2 200 replayed=false terminated :4@3
+        395 send :18::21:legendflow
+        399 delivery-operator GET /deliveries 200 [:17=suppressed@2/:1/:18 :19=accepted@2/:5/:18]
         407 member-a GET /member/feed 200 []
         408 member-a GET /member/reports/:12/access 403 report_access_not_entitled
-        409 member-b GET /member/feed 200 [published]
+        409 member-b GET /member/feed 200 [-=published@-/-/:18]
         412 member-b GET /member/reports/:12/access 200
     """,
     "A-E02[consent_withdrawn]": """
-        426 member-b POST /member-portfolio-workspaces/:15/authorization 200
-        426 member-a POST /member-portfolio-workspaces/:15/decisions/:16/adoption-reports 404 MEMBER_WORKSPACE_NOT_FOUND
-        440 send*1
-        447 member-b GET /member/reports/:22/access 200
-        465 analyst GET /publications 200 [published published]
-        475 member-b POST /member-portfolio-workspaces/:15/authorization 200
-        487 delivery-operator GET /deliveries 200 [accepted suppressed]
+        426 member-b POST /member-portfolio-workspaces/:15/authorization key=seed::16 if=1 200 replayed=false -@2
+        426 member-a POST /member-portfolio-workspaces/:15/decisions/:17/adoption-reports key=seed::18 if=3 404 MEMBER_WORKSPACE_NOT_FOUND
+        440 send~ :29::30:legendflow
+        447 member-b GET /member/reports/:24/access 200
+        465 analyst GET /publications 200 [:29=published@1/-/- :38=published@1/-/-]
+        475 member-b POST /member-portfolio-workspaces/:15/authorization key=seed::39 if=4 200 replayed=false -@5
+        487 delivery-operator GET /deliveries 200 [:40=accepted@2/:1/:29 :41=suppressed@2/:12/:38]
         496 member-b GET /member/feed 200 []
-        497 member-b GET /member/reports/:30/access 403 report_access_not_entitled
-        500 member-b GET /member/reports/:22/access 200
+        497 member-b GET /member/reports/:34/access 403 report_access_not_entitled
+        500 member-b GET /member/reports/:24/access 200
     """,
     "A-E02[profile_changed]": """
-        426 member-b POST /member-portfolio-workspaces/:15/authorization 200
-        426 member-a POST /member-portfolio-workspaces/:15/decisions/:16/adoption-reports 404 MEMBER_WORKSPACE_NOT_FOUND
-        440 send*1
-        447 member-b GET /member/reports/:22/access 200
-        465 analyst GET /publications 200 [published published]
-        479 cms-operator PATCH /customers/:12 200 active
-        487 delivery-operator GET /deliveries 200 [accepted suppressed]
+        426 member-b POST /member-portfolio-workspaces/:15/authorization key=seed::16 if=1 200 replayed=false -@2
+        426 member-a POST /member-portfolio-workspaces/:15/decisions/:17/adoption-reports key=seed::18 if=3 404 MEMBER_WORKSPACE_NOT_FOUND
+        440 send~ :29::30:legendflow
+        447 member-b GET /member/reports/:24/access 200
+        465 analyst GET /publications 200 [:29=published@1/-/- :38=published@1/-/-]
+        479 cms-operator PATCH /customers/:12 key=seed::39 if=6 200 replayed=false active :12@7
+        487 delivery-operator GET /deliveries 200 [:40=accepted@2/:1/:29 :41=suppressed@2/:12/:38]
         496 member-b GET /member/feed 200 []
-        497 member-b GET /member/reports/:30/access 403 report_access_not_entitled
-        500 member-b GET /member/reports/:22/access 200
+        497 member-b GET /member/reports/:34/access 403 report_access_not_entitled
+        500 member-b GET /member/reports/:24/access 200
     """,
     "B-N01": """
-        541 lookup*5 send*7
-        552 delivery-operator GET /deliveries 200 [accepted failed unknown]
-        553 - POST /webhooks/message-receipts 202 accepted
-        554 delivery-operator GET /deliveries 200 [delivered failed unknown]
+        541 send :1::2:legendflow
+        541 send,lookup*5 :1::4:legendflow
+        541 send*5 :1::6:legendflow
+        552 delivery-operator GET /deliveries 200 [:3=accepted@2/:9/:1 :5=unknown@6/:13/:1 :7=failed@6/:17/:1]
+        553 - POST /webhooks/message-receipts key=seed::29 202 replayed=false accepted
+        554 delivery-operator GET /deliveries 200 [:3=delivered@3/:9/:1 :5=unknown@6/:13/:1 :7=failed@6/:17/:1]
         570 delivery-supervisor GET /deliveries 403 forbidden
-        571 delivery-supervisor POST /deliveries/:21/reconciliation 403 forbidden
-        583 delivery-operator POST /dead-letters/:22/redrive 403 forbidden
-        590 lookup*1
-        590 delivery-operator POST /deliveries/:21/reconciliation 202 unknown
-        603 lookup*1
-        603 delivery-operator POST /deliveries/:21/reconciliation 202 accepted
-        624 delivery-supervisor POST /dead-letters/:22/redrive 202 accepted
-        627 delivery-supervisor POST /dead-letters/:22/redrive 202 accepted
-        634 send*1
-        642 delivery-operator GET /deliveries 200 [accepted accepted delivered]
+        571 delivery-supervisor POST /deliveries/:5/reconciliation key=sup-rec-denied if=6 403 forbidden
+        583 delivery-operator POST /dead-letters/:8/redrive key=op-redrive-denied if=1 403 forbidden
+        590 lookup~ :1::4:legendflow
+        590 delivery-operator POST /deliveries/:5/reconciliation key=seed::30 if=6 202 replayed=false unknown :5@7
+        603 lookup~ :1::4:legendflow
+        603 delivery-operator POST /deliveries/:5/reconciliation key=seed::31 if=7 202 replayed=false accepted :5@8
+        624 delivery-supervisor POST /dead-letters/:8/redrive key=ux5-dev15-redrive-c if=1 202 replayed=false accepted
+        627 delivery-supervisor POST /dead-letters/:8/redrive key=ux5-dev15-redrive-c if=1 202 replayed=true accepted
+        634 send :1::6:legendflow
+        642 delivery-operator GET /deliveries 200 [:3=delivered@3/:9/:1 :5=accepted@8/:13/:1 :7=accepted@7/:17/:1]
     """,
     "B-E01": """
-        679 send*5
-        686 delivery-supervisor POST /dead-letters/:13/redrive 409 content_expired_cannot_redrive
-        709 send*1
-        710 delivery-operator GET /deliveries 200 [accepted failed]
+        679 send*5 :13::14:legendflow
+        686 delivery-supervisor POST /dead-letters/:15/redrive key=seed::16 if=1 409 content_expired_cannot_redrive
+        709 send~ :23::24:legendflow
+        710 delivery-operator GET /deliveries 200 [:25=failed@6/:1/:13 :26=accepted@2/:1/:23]
     """,
     "B-E02": """
-        727 send*1
-        728 delivery-operator GET /deliveries 200 [accepted]
-        729 - POST /webhooks/message-receipts 202 accepted
+        727 send~ :13::14:legendflow
+        728 delivery-operator GET /deliveries 200 [:15=accepted@2/:1/:13]
+        729 - POST /webhooks/message-receipts key=seed::16 202 replayed=false accepted
         731 delivery-operator GET /deliveries?state=failed 200 []
-        732 delivery-operator GET /deliveries?state=delivered 200 [delivered]
-        738 delivery-supervisor POST /dead-letters/:13/redrive 409 job_not_dead_letter
+        732 delivery-operator GET /deliveries?state=delivered 200 [:15=delivered@3/:1/:13]
+        738 delivery-supervisor POST /dead-letters/:17/redrive key=seed::18 if=1 409 job_not_dead_letter
     """,
     "C-N01": """
-        780 send*1
-        781 delivery-operator GET /deliveries 200 [accepted queued]
-        782 - POST /webhooks/message-receipts 202 accepted
-        785 analyst GET /publications/:17 200 published
-        792 analyst POST /publications/:17/withdrawal 403 forbidden
-        804 send*1
-        804 compliance-supervisor POST /publications/:17/withdrawal 200 withdrawn
-        805 compliance-supervisor POST /publications/:17/withdrawal 200 withdrawn
-        815 delivery-operator GET /deliveries 200 [accepted delivered suppressed]
+        780 send :17::18:legendflow
+        781 delivery-operator GET /deliveries 200 [:19=accepted@2/:1/:17 :20=queued@1/:5/:17]
+        782 - POST /webhooks/message-receipts key=seed::21 202 replayed=false accepted
+        785 analyst GET /publications/:17 200 published :17@1
+        792 analyst POST /publications/:17/withdrawal key=analyst-cannot-withdraw if=1 403 forbidden
+        804 send~ withdrawn_notice::17::18
+        804 compliance-supervisor POST /publications/:17/withdrawal key=ux5-dev15-withdraw-c-n01 if=1 200 replayed=false withdrawn :17@2
+        805 compliance-supervisor POST /publications/:17/withdrawal key=ux5-dev15-withdraw-c-n01 if=1 200 replayed=true withdrawn :17@2
+        815 delivery-operator GET /deliveries 200 [:19=delivered@3/:1/:17 :20=suppressed@2/:5/:17 :22=accepted@2/:1/:17]
         822 member-a GET /member/reports/:12/access 403 report_access_not_entitled
         823 member-b GET /member/reports/:12/access 403 report_access_not_entitled
         824 member-a GET /member/feed 200 []
-        827 send*2
-        828 send*2
-        830 analyst GET /publications/:30 200 published
-        836 analyst POST /publications/:30/correction-links 403 forbidden
-        841 analyst-reviewer POST /publications/:30/correction-links 200 corrected
-        848 delivery-operator GET /deliveries 200 [accepted accepted accepted accepted accepted delivered suppressed]
-        854 member-a GET /member/feed 200 [corrected published]
-        858 member-a GET /member/reports/:20/access 403 report_access_not_entitled
-        859 member-a GET /member/reports/:26/access 200
+        827 send~ :29::30:legendflow
+        827 send~ :29::31:legendflow
+        828 send~ :38::39:legendflow
+        828 send~ :38::40:legendflow
+        830 analyst GET /publications/:29 200 published :29@1
+        836 analyst POST /publications/:29/correction-links key=analyst-cannot-correct if=1 403 forbidden
+        841 analyst-reviewer POST /publications/:29/correction-links key=seed::41 if=1 200 replayed=false corrected :29@2
+        848 delivery-operator GET /deliveries 200 [:19=delivered@3/:1/:17 :20=suppressed@2/:5/:17 :22=accepted@2/:1/:17
+            :42=accepted@2/:1/:29 :43=accepted@3/:1/:38 :44=accepted@2/:5/:29 :45=accepted@3/:5/:38]
+        854 member-a GET /member/feed 200 [-=corrected@-/-/:29 -=published@-/-/:38]
+        858 member-a GET /member/reports/:25/access 403 report_access_not_entitled
+        859 member-a GET /member/reports/:34/access 200
     """,
     "C-E01": """
-        867 send*1
-        869 analyst GET /publications/:13 200 published
-        893 analyst GET /publications 200 [published]
-        895 analyst-reviewer POST /publications/:13/correction-links 422 replacement_not_found
-        909 analyst GET /publications/:13 200 published
-        911 send*1
-        913 analyst-reviewer POST /publications/:13/correction-links 200 corrected
-        924 analyst GET /publications/:13 200 corrected
+        867 send~ :13::14:legendflow
+        869 analyst GET /publications/:13 200 published :13@1
+        893 analyst GET /publications 200 [:13=published@1/-/-]
+        895 analyst-reviewer POST /publications/:13/correction-links key=seed::16 if=1 422 replacement_not_found
+        909 analyst GET /publications/:13 200 published :13@1
+        911 send~ :23::24:legendflow
+        913 analyst-reviewer POST /publications/:13/correction-links key=seed::25 if=1 200 replayed=false corrected :13@2
+        924 analyst GET /publications/:13 200 corrected :13@2
     """,
     "C-E02": """
-        935 send*1
+        935 send~ :13::14:legendflow
         936 member-a GET /member/reports/:8/access 200
-        938 analyst GET /publications/:13 200 published
-        941 compliance-supervisor POST /publications/:13/withdrawal 200 withdrawn
+        938 analyst GET /publications/:13 200 published :13@1
+        941 compliance-supervisor POST /publications/:13/withdrawal key=seed::15 if=1 200 replayed=false withdrawn :13@2
         955 member-a GET /member/reports/:8/access 403 report_access_not_entitled
         958 member-a GET /member/reports/:8/access 403 report_access_not_entitled
-        959 compliance-supervisor POST /publications/:13/withdrawal 409 publication_terminal
-        973 send*1
-        976 analyst-reviewer POST /publications/:13/correction-links 409 publication_not_correctable
-        989 member-a GET /member/reports/:16/access 200
-        990 analyst GET /publications/:13 200 withdrawn
-        994 analyst GET /publications?state=withdrawn 200 [withdrawn]
+        959 compliance-supervisor POST /publications/:13/withdrawal key=seed::16 if=2 409 publication_terminal
+        973 send~ :23::24:legendflow
+        976 analyst-reviewer POST /publications/:13/correction-links key=seed::25 if=2 409 publication_not_correctable
+        989 member-a GET /member/reports/:19/access 200
+        990 analyst GET /publications/:13 200 withdrawn :13@2
+        994 analyst GET /publications?state=withdrawn 200 [:13=withdrawn@2/-/-]
         998 member-a GET /member/reports/:8/access 403 report_access_not_entitled
     """,
     "C-E03": """
-        1007 send*2
-        1008 contract-operator POST /contracts/:4/termination 200 terminated
-        1011 send*1
-        1013 analyst GET /publications/:23 200 published
-        1014 analyst-reviewer POST /publications/:23/correction-links 200 corrected
-        1027 contract-operator GET /customers/:1/entitlements 200 [revoked]
-        1032 analyst GET /publications/:24 200 published
-        1035 delivery-operator GET /deliveries 200 [accepted accepted accepted]
+        1007 send~ :17::18:legendflow
+        1007 send~ :17::19:legendflow
+        1008 contract-operator POST /contracts/:4/termination key=seed::20 if=2 200 replayed=false terminated :4@3
+        1011 send~ :27::28:legendflow
+        1013 analyst GET /publications/:17 200 published :17@1
+        1014 analyst-reviewer POST /publications/:17/correction-links key=seed::29 if=1 200 replayed=false corrected :17@2
+        1027 contract-operator GET /customers/:1/entitlements 200 [:30=revoked@3/:1/-]
+        1032 analyst GET /publications/:27 200 published :27@1
+        1035 delivery-operator GET /deliveries 200 [:31=accepted@2/:1/:17 :32=accepted@2/:5/:17 :33=accepted@3/:5/:27]
         1039 member-a GET /member/feed 200 []
-        1042 analyst GET /publications/:23 200 corrected
-        1045 service-agent GET /deliveries 200 [accepted accepted accepted]
+        1042 analyst GET /publications/:17 200 corrected :17@2
+        1045 service-agent GET /deliveries 200 [:31=accepted@2/:1/:17 :32=accepted@2/:5/:17 :33=accepted@3/:5/:27]
     """,
     "D-N01": """
-        1062 send*2
-        1063 send*2
+        1062 send~ :17::18:legendflow
+        1062 send~ :17::19:legendflow
+        1063 send~ :26::27:legendflow
+        1063 send~ :26::28:legendflow
         1073 member-b GET /member/reports/:12/access 403 report_access_not_entitled
         1074 member-a GET /member/reports/:12/access 200
         1075 member-b GET /member/reports/:12/access 200
     """,
     "D-E01": """
-        1089 send*1
-        1090 delivery-operator GET /deliveries 200 [accepted]
-        1091 - POST /webhooks/message-receipts 202 accepted
+        1089 send~ :13::14:legendflow
+        1090 delivery-operator GET /deliveries 200 [:15=accepted@2/:1/:13]
+        1091 - POST /webhooks/message-receipts key=seed::16 202 replayed=false accepted
         1092 member-a GET /member/reports/:8/access 200
-        1094 contract-operator POST /contracts/:4/termination 200 terminated
+        1094 contract-operator POST /contracts/:4/termination key=seed::17 if=2 200 replayed=false terminated :4@3
         1097 member-a GET /member/reports/:8/access 403 report_access_not_entitled
         1098 member-a GET /member/feed 200 []
-        1100 service-agent GET /deliveries 200 [delivered]
-        1106 service-agent GET /publications/:13 200 published
-        1109 analyst GET /report-versions/:8 200 signed
+        1100 service-agent GET /deliveries 200 [:15=delivered@3/:1/:13]
+        1106 service-agent GET /publications/:13 200 published :13@1
+        1109 analyst GET /report-versions/:8 200 signed :8@6
     """,
     "D-E02": """
-        1116 member-b POST /member-portfolio-workspaces/:9/authorization 200
-        1116 member-a POST /member-portfolio-workspaces/:9/decisions/:10/adoption-reports 404 MEMBER_WORKSPACE_NOT_FOUND
+        1116 member-b POST /member-portfolio-workspaces/:9/authorization key=seed::10 if=1 200 replayed=false -@2
+        1116 member-a POST /member-portfolio-workspaces/:9/decisions/:11/adoption-reports key=seed::12 if=3 404 MEMBER_WORKSPACE_NOT_FOUND
         1119 member-a GET /member-portfolio-workspaces/:9 404 MEMBER_WORKSPACE_NOT_FOUND
-        1131 send*1
-        1135 member-a GET /member/reports/:15/access 403 report_access_not_entitled
-        1143 member-a GET /member/reports/:15/access 403 report_access_not_entitled
+        1131 send~ :22::23:legendflow
+        1135 member-a GET /member/reports/:17/access 403 report_access_not_entitled
+        1143 member-a GET /member/reports/:17/access 403 report_access_not_entitled
         1144 member-a GET /member/feed 200 []
-        1147 analyst-2 GET /report-versions/:15 404 resource_not_found
-        1150 member-b GET /member/reports/:15/access 200
-        1154 member-b GET /member/feed 200 [published]
-        1158 service-agent GET /publications 200 [published]
-        1159 service-agent GET /deliveries 200 [accepted]
+        1147 analyst-2 GET /report-versions/:17 404 resource_not_found
+        1150 member-b GET /member/reports/:17/access 200
+        1154 member-b GET /member/feed 200 [-=published@-/-/:22]
+        1158 service-agent GET /publications 200 [:22=published@1/-/-]
+        1159 service-agent GET /deliveries 200 [:24=accepted@2/:6/:22]
     """,
     "g1": """
-        33 member-b POST /member-portfolio-workspaces/:15/authorization 200
-        33 member-a POST /member-portfolio-workspaces/:15/decisions/:16/adoption-reports 404 MEMBER_WORKSPACE_NOT_FOUND
-        40 send*1
-        42 member-b GET /member/reports/:21/access 403 report_access_not_entitled
+        33 member-b POST /member-portfolio-workspaces/:15/authorization key=seed::16 if=1 200 replayed=false -@2
+        33 member-a POST /member-portfolio-workspaces/:15/decisions/:17/adoption-reports key=seed::18 if=3 404 MEMBER_WORKSPACE_NOT_FOUND
+        40 send~ :28::29:legendflow
+        42 member-b GET /member/reports/:23/access 403 report_access_not_entitled
     """,
     "g2": """
-        49 send*1
+        49 send~ :13::14:legendflow
         50 sales GET /deliveries?customer_id=:1 403 forbidden
     """,
     "g3": """
-        60 send*1
+        60 send~ :13::14:legendflow
         61 delivery-supervisor GET /deliveries 403 forbidden
     """,
     "g4a": """
-        71 contract-operator GET /customers/:1/entitlements 200 [active]
-        72 contract-supervisor POST /entitlements/:13/suspension 200 suspended
-        76 delivery-operator GET /deliveries 200 [suppressed]
+        71 contract-operator GET /customers/:1/entitlements 200 [:13=active@2/:1/-]
+        72 contract-supervisor POST /entitlements/:13/suspension key=seed::14 if=2 200 replayed=false suspended :13@3
+        76 delivery-operator GET /deliveries 200 [:15=suppressed@2/:1/:16]
     """,
     "g4b": """
-        95 send*5
+        95 send*5 :13::14:legendflow
     """,
     "g4c": """
-        121 send*5
-        126 delivery-supervisor POST /dead-letters/:13/redrive 409 report_not_readable
+        121 send*5 :13::14:legendflow
+        126 delivery-supervisor POST /dead-letters/:15/redrive key=gap-g4c-key if=1 409 report_not_readable
     """,
     "g5": """
-        141 send*1
-        142 delivery-operator GET /deliveries 200 [accepted]
-        143 - POST /webhooks/message-receipts 202 accepted
-        144 analyst GET /publications/:13 200 published
-        145 send*1
-        145 compliance-supervisor POST /publications/:13/withdrawal 200 withdrawn
-        150 delivery-operator GET /deliveries 200 [accepted delivered]
+        141 send~ :13::14:legendflow
+        142 delivery-operator GET /deliveries 200 [:15=accepted@2/:1/:13]
+        143 - POST /webhooks/message-receipts key=seed::16 202 replayed=false accepted
+        144 analyst GET /publications/:13 200 published :13@1
+        145 send~ withdrawn_notice::13::14
+        145 compliance-supervisor POST /publications/:13/withdrawal key=seed::17 if=1 200 replayed=false withdrawn :13@2
+        150 delivery-operator GET /deliveries 200 [:15=delivered@3/:1/:13 :18=accepted@2/:1/:13]
     """,
     "g6": """
-        157 send*1
-        158 send*1
-        159 delivery-operator GET /deliveries?publication_id=:19 200 [accepted]
+        157 send~ :13::14:legendflow
+        158 send~ :21::22:legendflow
+        159 delivery-operator GET /deliveries?publication_id=:13 200 [:23=accepted@2/:1/:13]
     """,
     "g7": """
-        166 send*1
-        167 delivery-operator GET /deliveries 200 [accepted]
-        168 - POST /webhooks/message-receipts 202 accepted
-        169 contract-operator POST /contracts/:4/termination 200 terminated
-        171 analyst GET /publications/:13 200 published
-        172 send*1
-        172 compliance-supervisor POST /publications/:13/withdrawal 200 withdrawn
-        177 delivery-operator GET /deliveries 200 [accepted delivered]
+        166 send~ :13::14:legendflow
+        167 delivery-operator GET /deliveries 200 [:15=accepted@2/:1/:13]
+        168 - POST /webhooks/message-receipts key=seed::16 202 replayed=false accepted
+        169 contract-operator POST /contracts/:4/termination key=seed::17 if=2 200 replayed=false terminated :4@3
+        171 analyst GET /publications/:13 200 published :13@1
+        172 send~ withdrawn_notice::13::14
+        172 compliance-supervisor POST /publications/:13/withdrawal key=seed::18 if=1 200 replayed=false withdrawn :13@2
+        177 delivery-operator GET /deliveries 200 [:15=delivered@3/:1/:13 :19=accepted@2/:1/:13]
         178 member-a GET /member/feed 200 []
     """,
     "g8": """
-        186 send*2
+        186 send~ :17::18:legendflow
+        186 send~ :17::19:legendflow
         190 member-a GET /member/reports/:12/access 403 report_access_not_entitled
-        191 contract-operator GET /customers/:5/entitlements 200 [active]
-        192 contract-supervisor POST /entitlements/:17/suspension 200 suspended
+        191 contract-operator GET /customers/:5/entitlements 200 [:20=active@2/:5/-]
+        192 contract-supervisor POST /entitlements/:20/suspension key=seed::21 if=2 200 replayed=false suspended :20@3
         195 member-b GET /member/reports/:12/access 403 report_access_not_entitled
-        196 analyst GET /publications/:18 200 published
-        197 compliance-supervisor POST /publications/:18/withdrawal 200 withdrawn
+        196 analyst GET /publications/:17 200 published :17@1
+        197 compliance-supervisor POST /publications/:17/withdrawal key=seed::22 if=1 200 replayed=false withdrawn :17@2
         201 member-a GET /member/reports/:12/access 403 report_access_not_entitled
     """,
     "g9": """
-        208 send*1
-        209 contract-operator POST /contracts/:4/termination 200 terminated
+        208 send~ :13::14:legendflow
+        209 contract-operator POST /contracts/:4/termination key=seed::15 if=2 200 replayed=false terminated :4@3
         211 member-a GET /member/reports/:8/access 403 report_access_not_entitled
+    """,
+    "g18[original]": """
+        45 send :1::2:legendflow
+        62 lookup :1::2:legendflow
+    """,
+    "g18": """
+        45 send :1::2:legendflow
+        62 lookup :1::2:legendflow
+        71 lookup :1::2:legendflow
     """,
 }
 WATCHED = re.compile(r"/(deliveries|publications|dead-letters|member/(feed|reports)|webhooks/message-receipts)\b"
                      r"|/(termination|suspension|entitlements|authorization)$")
 
 
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+# The roles of B-N01 and G18, in the order in which their records are numbered.
+FACTS = {"B-N01": ["delivered", "unknown", "failed", "job"], "g18": ["original"]}
+
+
+def is_step(request):
+    """Seeding polls its own reports and tries the acceptance until the gates open. That is no step."""
+    return bool(WATCHED.search(request["path"]) or request["method"] == "PATCH" or request["response"].get("state") == "signed"
+                or request["status"] >= 400 and not request["path"].endswith("/company-acceptance"))
+
+
 def trail(row):
     """The recorded exchanges of one test in the form of STEPS."""
-    names, lines, effects = {}, [], Counter()
+    names, lines, effects = {}, [], {}
 
     def short(text):
-        return re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}",
-                      lambda m: ":" + str(names.setdefault(m[0], len(names) + 1)), text)
+        return UUID.sub(lambda m: ":" + str(names.setdefault(m[0], len(names) + 1)), str(text))
 
     def flush():
-        if effects:
-            at = next(iter(effects))[0]
-            lines.append(f"{at} " + " ".join(f"{op}*{n}" for (_, op), n in sorted(effects.items())))
-            effects.clear()
+        # One line of a test may send for several members, in an order left to random IDs. That of one key counts.
+        for (at, key), ops in sorted(effects.items(), key=lambda e: [int(n) for n in re.findall(r":(\d+)", e[0][1])]):
+            runs = [(op, len(list(run))) for op, run in itertools.groupby(ops)]
+            lines.append(f"{at} " + ",".join(op + (f"*{n}" if n > 1 else "") for op, n in runs) + " " + key)
+        effects.clear()
+
+    def order(i):
+        return [names.get(i.get(k), len(names) + 1) for k in ("id", "customer_id", "publication_id")] + [
+            str(i.get(k)) for k in ("state", "version")]
+
+    def entry(i):
+        return f"{short(i.get('id', '-'))}={i.get('state', '-')}@{i.get('version', '-')}" + "".join(
+            "/" + short(i.get(k, "-")) for k in ("customer_id", "publication_id"))
+    for role in FACTS.get(case_of(row["node"]).partition("[")[0], []):
+        for fact in row["facts"][role]:
+            short(fact)
     for e in sorted(row["requests"] + row["effects"], key=lambda e: e["seq"]):
         if "op" in e:
             if any(at != e["line"] for at, _ in effects):
                 flush()
-            effects[e["line"], e["op"]] += 1
+            effects.setdefault((e["line"], short(e["key"])), []).append(e["op"] + "~" * (e["thread"] != "test"))
             continue
         path, body = short(e["path"].removeprefix("/api/v1")), e["response"]
-        query = "&".join(f"{k}={short(v)}" for k, v in sorted(e["query"].items()))
-        # Seeding polls its own reports and tries the acceptance until the gates open.
-        if not (WATCHED.search(path) or e["method"] == "PATCH" or body.get("state") == "signed"
-                or e["status"] >= 400 and not path.endswith("/company-acceptance")):
+        if not is_step(e):
             continue
-        result = [str(body.get("code") or body.get("state") or body.get("status") or "")]
-        if "items" in body:
-            result.append("[" + " ".join(sorted(str(i.get("state")) for i in body["items"])) + "]")
-            # A filter only counts when every returned row obeys it.
-            result += [f"other {k}" for k in ("publication_id", "customer_id", "state") if k in e["query"]
-                       and any(i.get(k) != e["query"][k] for i in body["items"])]
         flush()
-        lines.append(" ".join(filter(None, [f"{e['line']} {e['actor'] or '-'} {e['method']} {path}"
-                                            + (f"?{query}" if query else ""), str(e["status"]), *result])))
+        query = "&".join(f"{k}={short(v)}" for k, v in sorted(e["query"].items()))
+        step = [e["line"], e["actor"] or "-", e["method"], path + ("?" + query if query else ""),
+                e["key"] and "key=" + short(e["key"]), e["version"] and "if=" + e["version"].strip('"'), e["status"],
+                e["replay"] and "replayed=" + e["replay"], body.get("code") or body.get("state") or body.get("status")]
+        if "version" in body:
+            step.append(f"{short(body.get('id', '-'))}@{body['version']}")
+        if "items" in body:
+            step.append("[" + " ".join(map(entry, sorted(body["items"], key=order))) + "]")
+        lines.append(" ".join(str(part) for part in step if part))
     flush()
     return lines
 
@@ -623,59 +673,29 @@ def covered(spans, lines):
     return None
 
 
-def check_recovery(row):
-    """B-N01 beyond the trail: the original keys, versions, records and the replay."""
-    facts, requests, effects = row["facts"], row["requests"], row["effects"]
-    keys = {}
-    for e in effects:
-        keys.setdefault(e["key"], []).append(e["op"])
-    require(keys == {facts["delivered"]: ["send"], facts["unknown"]: ["send"] + ["lookup"] * 7,
-                     facts["failed"]: ["send"] * 6}, "unsafe resend")
-    lists = [r for r in requests if r["method"] == "GET" and r["path"] == "/api/v1/deliveries"]
-    before, supervisor, after = lists[-3:]
-    require((supervisor["actor"], supervisor["status"]) == ("delivery-supervisor", 403), "supervisor list not refused")
-    require(before["status"] == after["status"] == 200, "original list")
-    old, new = ({i["id"]: i for i in r["response"]["items"]} for r in (before, after))
-    require(len(old) == 3 and set(old) == set(new), "changed originals")
-    require(all(new[i]["version"] >= old[i]["version"] for i in old), "version went back")
-    require((old[facts["original"]]["state"], old[facts["original"]]["version"]) == ("unknown", facts["version"]),
-            "wrong original")
-
-    refused, first, second = lookups = [r for r in requests if r["path"].endswith("/reconciliation")]
-    denied, sent, replay = redrives = [r for r in requests if r["path"].endswith("/redrive")]
-    require([r["status"] for r in lookups + redrives] == [403, 202, 202] * 2, "recovery responses")
-    require(all(r["path"] == f"/api/v1/deliveries/{facts['original']}/reconciliation" for r in lookups)
-            and all(r["path"] == f"/api/v1/dead-letters/{facts['job']}/redrive" for r in redrives), "wrong original")
-    require(refused["version"] == first["version"] == f'"{facts["version"]}"'
-            and second["version"] == f'"{first["response"]["version"]}"', "lookup version")
-    versions = [facts["version"], first["response"]["version"], second["response"]["version"],
-                new[facts["original"]]["version"]]
-    require(versions[0] < versions[1] < versions[2] <= versions[3], "version did not advance")
-    require(all(r["response"]["id"] == facts["original"] for r in (first, second)), "wrong original")
-    require(all(r["version"] == f'"{facts["job_version"]}"' for r in redrives), "redrive version")
-    require(sent["key"] == replay["key"] and all(r["key"] for r in requests if r in lookups + redrives)
-            and len({r["key"] for r in lookups + redrives}) == 5, "command keys")
-    require([r["replay"] for r in redrives] == [None, "false", "true"]
-            and sent["response"] == replay["response"], "replay")
-
-
 def check_steps(row):
     """Raise when the record of a watched test does not show what its pinned source does."""
     case = case_of(row["node"])
-    require(row["effects"] is not None and row["requests"] is not None, "not observed")
-    require(all(e["key"] for e in row["effects"]), "missing original key")
-    if case.startswith("g18"):
-        keys = {}
-        for e in row["effects"]:
-            keys.setdefault(e["key"], []).append(e["op"])
-        require(list(keys.values()) == [["send"] + ["lookup"] * (1 if case == "g18[original]" else 2)], "restore order")
-        return
-    require(row["requests"], "no requests")
-    actual, expected = trail(row), [line.strip() for line in STEPS[case].strip().splitlines()]
-    for a, e in itertools.zip_longest(actual, expected):
-        require(a == e, f"step {e or 'none'}, recorded {a or 'none'}")
-    if case == "B-N01":
-        check_recovery(row)
+    requests, effects = row["requests"], row["effects"]
+    require(effects is not None and requests is not None, "not observed")
+    # Both lists were written as things happened, with one count for the two of them.
+    order = [[e["seq"] for e in part] for part in (requests, effects)]
+    require(all(part == sorted(part) for part in order) and sorted(sum(order, [])) == list(range(len(requests + effects))),
+            "order of the record")
+    require(list(row.get("facts", {})) == FACTS.get(case.partition("[")[0], []), "originals of the test")
+    commands = {}
+    for r in requests:
+        if r["method"] == "GET":
+            continue
+        require(r["key"] and (r["status"] >= 400 or r["replay"] in ("false", "true")), f"line {r['line']}: command without its key")
+        if not is_step(r):
+            continue
+        first = commands.setdefault(r["key"], r)
+        same = all(r[k] == first[k] for k in ("actor", "method", "path", "version", "status", "response"))
+        require(first is not r and same if r["replay"] == "true" else first is r, f"line {r['line']}: replay")
+    expected = STEPS.get(case) or STEPS[case.partition("[")[0]]
+    for a, e in itertools.zip_longest(trail(row), re.sub(r"\n +(?=[:\]])", " ", expected.strip()).splitlines()):
+        require(a == (e and e.strip()), f"step {e and e.strip()}, recorded {a}")
 
 
 def step_problem(row):
@@ -732,25 +752,38 @@ def probe_item(row, batch):
     return item(row["id"], row["status"], **detail)
 
 
+TAP_ROW = re.compile(r"(not )?ok (\d+) - (.*?)(?: # (?i:SKIP|TODO)\b(.*))?\s*")
+
+
+def tap_rows(text):
+    """Every top-level row, whether or not diagnostics follow it. All that reads TAP rows reads these."""
+    rows, notes = [], []
+    for line in text.split("\n"):
+        found = TAP_ROW.fullmatch(line)
+        if found:
+            # The comments above a row are its own, and so is what is indented below it.
+            rows.append(dict(red=bool(found[1]), number=int(found[2]), name=found[3], aside=found[4] is not None, notes=notes))
+            notes = []
+        elif line.startswith(" ") and rows and not notes:
+            rows[-1]["notes"].append(line)
+        else:
+            notes.append(line)
+    return rows
+
+
 def tap_items(group, text):
-    """Top-level TAP rows with the last frame that lies in the pinned test file."""
+    """The rows as items, a red one with its last frame that lies in the pinned test file."""
     items = []
-    for part in re.split(r"^  \.\.\.\s*$", text, flags=re.M):
-        head = re.search(r"^(not )?ok \d+ - (.*?)\s*$", part, re.M)
-        if not head:
+    for row in tap_rows(text):
+        name, notes = f"{group}:{row['name']}", "\n".join(row["notes"])
+        if row["aside"] or not row["red"]:
+            items.append(item(name, "skipped" if row["aside"] else "passed"))
             continue
-        name = f"{group}:{head[2]}"
-        if re.search(r"# (SKIP|TODO)\b", head[2], re.I):
-            items.append(item(name, "skipped"))
-            continue
-        if not head[1]:
-            items.append(item(name, "passed"))
-            continue
-        frames = re.findall(r"([\w.-]+\.mjs:\d+):\d+\)", part)
+        frames = re.findall(r"([\w.-]+\.mjs:\d+):\d+\)", notes)
         # A crashed script only says "test failed" in its row. Its own error is in the comments above it.
-        crash = re.search(r"^# (\w*Error)(?: \[\w+\])?: (.*)$", part, re.M)
-        kind = re.search(r"^  name: '(\w+)'", part, re.M)
-        first = re.search(r"^  error: (?:\|-\s*\n\s*)?'?(.*?)'?\s*$", part, re.M)
+        crash = re.search(r"^# (\w*Error)(?: \[\w+\])?: (.*)$", notes, re.M)
+        kind = re.search(r"^  name: '(\w+)'", notes, re.M)
+        first = re.search(r"^  error: (?:\|-\s*\n\s*)?'?(.*?)'?\s*$", notes, re.M)
         kind, first = crash.groups() if crash else (kind[1] if kind else "", first[1] if first else "")
         items.append(item(name, "failed" if kind == "AssertionError" else "error",
                           at=frames[-1] if frames else "", message=f"{kind}: {first[:300]}"))
@@ -763,20 +796,47 @@ def digest_of(names):
 
 def check_tap(group, text, code):
     """Raise unless the log is one whole, flat TAP stream of exactly the pinned tests."""
-    rows = re.findall(r"^(not )?ok (\d+) - (.*?)(?: # (SKIP|TODO)\b.*?)?\s*$", text, re.M | re.I)
+    rows = tap_rows(text)
     require(re.findall(r"^1\.\.(\d+)\s*$", text, re.M) == [str(len(rows))], group + ": TAP plan")
-    require([int(r[1]) for r in rows] == list(range(1, len(rows) + 1)), group + ": TAP rows")
-    require((len(rows), digest_of(r[2] for r in rows)) == FIXED[group], group + ": other tests")
+    require([r["number"] for r in rows] == list(range(1, len(rows) + 1)), group + ": TAP rows")
+    require((len(rows), digest_of(r["name"] for r in rows)) == FIXED[group], group + ": other tests")
     counts = {}
     for field in ("tests", "pass", "fail", "cancelled", "skipped", "todo"):
         values = re.findall(rf"^# {field} (\d+)\s*$", text, re.M)
         require(len(values) == 1, f"{group}: missing/duplicate TAP {field}")
         counts[field] = int(values[0])
-    aside = sum(bool(r[3]) for r in rows)
-    red = sum(bool(r[0]) and not r[3] for r in rows)
+    aside = sum(r["aside"] for r in rows)
+    red = sum(r["red"] and not r["aside"] for r in rows)
     require((counts["tests"], counts["skipped"] + counts["todo"], counts["fail"] + counts["cancelled"], counts["pass"])
             == (len(rows), aside, red, len(rows) - aside - red), group + ": TAP counts")
     require((code == 0) == (red == 0), group + ": exit code disagrees with TAP")
+
+
+def cause(name, at, facts):
+    """Category, owner and reason of a red UI test, by where it stopped and the measured samples. None without a rule."""
+    def lacks(sample):
+        """The original sample offers no command, the same sample with every field does."""
+        return all((facts[sample, c]["reason"], facts[sample, c]["query"]) == (c, c) for c in (False, True))
+    sparse = (MISSING, "UX5-DELIVERY 更新既有測試樣本")
+    fields = "樣本缺 {}，api.ts recoveryAction 依約唯讀，不出現 #m09-reason。同輪補齊欄位後可操作"
+    if at == "delivery.mjs:64":
+        return (*sparse, fields.format("actor_type、actor_id、tenant_id、content_sha256")) if lacks("delivery.mjs") else None
+    sample = next((n for n in SAMPLES[:3] if f" {n} keeps labels readable" in name), None)
+    if sample and at == "delivery-monitor-layout.mjs:124":
+        fact = facts[sample, False]
+        size = f"表格內容 {fact['content']} px、可視 {fact['client']} px、右移後 {fact['left']} px"
+        # It waits for the table to scroll, so it cannot have stopped here when the table did.
+        if fact["left"] == 0:
+            return ((MISSING, sparse[1], f"{size}。樣本不溢出，無可捲動距離") if fact["content"] <= fact["client"]
+                    else (PRODUCT, "UX5-DELIVERY", f"{size}。有溢出但鍵盤無法捲動"))
+    if sample and at == "delivery-monitor-layout.mjs:161" and lacks(sample):
+        return *sparse, fields.format("actor_type、tenant_id、content_sha256")
+    return None
+
+
+# What the unchanged UI tests say where they stop. Another message there is another failure.
+STOPS = {"delivery.mjs:64": ("AssertionError", ""), "delivery-monitor-layout.mjs:124": ("TimeoutError", "page.waitForFunction"),
+         "delivery-monitor-layout.mjs:161": ("TimeoutError", "locator.waitFor")}
 
 
 def attribute(entry, samples):
@@ -784,29 +844,9 @@ def attribute(entry, samples):
     facts = {(s["name"], s["complete"]): s for s in samples if not s["errors"] and "query" in s}
     if len(samples) != 2 * len(SAMPLES) or len(facts) != len(samples) or entry["result"] in ("passed", "skipped"):
         return entry
-
-    def lacks(names):
-        """The original sample offers no command, the same sample with every field does."""
-        return all((facts[n, c]["reason"], facts[n, c]["query"]) == (c, c) for n in names for c in (False, True))
-    sparse = dict(category=MISSING, owner="UX5-DELIVERY 更新既有測試樣本")
-    fields = "樣本缺 {}，api.ts recoveryAction 依約唯讀，不出現 #m09-reason。同輪補齊欄位後可操作"
-    if (entry["at"] == "delivery.mjs:64" and entry["message"].startswith("AssertionError")
-            and lacks(["delivery.mjs"])):
-        return dict(entry, **sparse, reason=fields.format("actor_type、actor_id、tenant_id、content_sha256"))
-    name = next((n for n in SAMPLES[:3] if f" {n} keeps labels readable" in entry["id"]), None)
-    if name is None or not entry["message"].startswith("TimeoutError"):
-        return entry
-    fact = facts[name, False]
-    size = f"表格內容 {fact['content']} px、可視 {fact['client']} px、右移後 {fact['left']} px"
-    if entry["at"] == "delivery-monitor-layout.mjs:124" and "page.waitForFunction" in entry["message"]:
-        if fact["content"] <= fact["client"] and fact["left"] == 0:
-            return dict(entry, **sparse, reason=f"{size}。樣本不溢出，無可捲動距離")
-        if fact["content"] > fact["client"] and fact["left"] == 0:
-            return dict(entry, category=PRODUCT, owner="UX5-DELIVERY", reason=f"{size}。有溢出但鍵盤無法捲動")
-    if (entry["at"] == "delivery-monitor-layout.mjs:161" and "locator.waitFor" in entry["message"]
-            and lacks([name])):
-        return dict(entry, **sparse, reason=fields.format("actor_type、tenant_id、content_sha256"))
-    return entry
+    kind, call = STOPS.get(entry["at"], (None, ""))
+    found = kind and entry["message"].startswith(kind) and call in entry["message"] and cause(entry["id"], entry["at"], facts)
+    return dict(entry, **dict(zip(("category", "owner", "reason"), found))) if found else entry
 
 
 def owns(group, name):
@@ -826,6 +866,12 @@ def job_items(directory, jobs, items):
     return items
 
 
+def log_body(directory, group):
+    """What the group itself printed, without the line that binds it to the round."""
+    log = directory / (group + ".log")
+    return log.read_text(encoding="utf8", errors="replace").partition("\n")[2] if log.exists() else ""
+
+
 def windows_report(directory, meta, jobs):
     items, samples = [], []
     path = directory / "browser.json"
@@ -841,10 +887,8 @@ def windows_report(directory, meta, jobs):
                               message="畫面沒有：" + "、".join(gap["looked"]) if gap else (errors[0].splitlines() or [""])[0],
                               request=last and {k: last[k] for k in ("method", "path", "status")}))
     for group in GROUPS[meta["lane"]]:
-        log = directory / (group + ".log")
-        if group != "browser" and log.exists():
-            items += [attribute(i, samples) for i in
-                      tap_items(group, log.read_text(encoding="utf8", errors="replace").partition("\n")[2])]
+        if group != "browser":
+            items += [attribute(i, samples) for i in tap_items(group, log_body(directory, group))]
     return dict(items=job_items(directory, jobs, items))
 
 
@@ -877,9 +921,7 @@ def linux_report(directory, meta, jobs):
         items += [dict(probe_item(dict(id=name, status=outcome(r), nodes=[r["node"]]), rows), id=f"{name}:{r['node']}")
                   for r in rows if r["node"].startswith((M08 if name == "M08" else M09) + "/")
                   and r["node"] not in listed and outcome(r) != "passed"]
-    if (directory / "dom.log").exists():
-        body = (directory / "dom.log").read_text(encoding="utf8", errors="replace").partition("\n")[2]
-        items += [i for i in tap_items("dom", body) if i["result"] != "passed"]
+    items += [i for i in tap_items("dom", log_body(directory, "dom")) if i["result"] != "passed"]
     return dict(groups=groups, items=job_items(directory, jobs, items), matrix=cases, coverage=coverage, effects=[
         # counts null: nobody watched. 0: watched, and nothing reached the channel.
         dict(case=case_of(r["node"]), node=r["node"], counts=r["effects"] if r["effects"] is None else
@@ -1004,8 +1046,7 @@ def verify(directory, meta):
         problems += validate_linux(directory, meta, receipt["report"], jobs)
     else:
         # What the collector itself ended with, and what its pictures and records show when read again.
-        body = (directory / "browser.log").read_text(encoding="utf8", errors="replace").partition("\n")[2]
-        ended = browser_red(body, jobs["browser"]["exit"])
+        ended = browser_red(log_body(directory, "browser"), jobs["browser"]["exit"])
         result = subprocess.run(["node", HERE / "delivery.mjs", "verify", directory, json.dumps(meta)],
                                 capture_output=True, text=True, encoding="utf8")
         red = browser_red(result.stdout + result.stderr, result.returncode)
@@ -1138,24 +1179,19 @@ def judge(root, metas):
 
 def tally(directory, group, report):
     """Counts of one group, or None when it left nothing to count."""
-    items = [i for i in report.get("items", []) if owns(group, i["id"])]
     if group in report.get("groups", {}):
         data = report["groups"][group]
         return None if data["exit"] is None else data["counts"]
-    states = Counter(i["result"] for i in items)
     if group == "browser":
-        return dict(states, total=len(items), ran=len(items) - states["not_run"]) if items else None
-    log = directory / (group + ".log")
-    text = log.read_text(encoding="utf8", errors="replace") if log.exists() else ""
-    found = {f: re.findall(rf"^# {f} (\d+)\s*$", text, re.M) for f in
-             ("tests", "pass", "fail", "cancelled", "skipped", "todo")}
-    if any(len(v) != 1 for v in found.values()):
-        return None
-    n = {f: int(v[0]) for f, v in found.items()}
-    red, skipped = n["fail"] + n["cancelled"], n["skipped"] + n["todo"]
-    error = min(states["error"], red)
-    return dict(total=n["tests"], ran=n["tests"] - skipped, passed=n["pass"], failed=red - error,
-                error=error, skipped=skipped)
+        items = [i for i in report.get("items", []) if owns(group, i["id"])]
+    else:
+        items = tap_items(group, log_body(directory, group))
+    states = Counter(i["result"] for i in items)
+    return dict(states, total=len(items), ran=len(items) - states["not_run"] - states["skipped"]) if items else None
+
+
+# The groups whose rows pytest counts itself.
+COUNTED = ["M08", "M09", "gaps", "restore"]
 
 
 def group_rows(lane):
@@ -1223,18 +1259,37 @@ def read_tables(lane, body):
     return tables
 
 
-def check_measures(lane, rows, items):
-    """The table of samples, and whether it bears the attributions that rest on it."""
+def check_measures(lane, rows):
+    """The table of samples as facts, or nothing when one of them was not measured."""
     require([row[:2] for row in rows] == [[name, kind] for kind in ("原樣", "補齊") for name in SAMPLES], lane + ": samples")
     require(all(re.fullmatch(r"\d+(\.\d+)?|-", c) for row in rows for c in row[2:5])
             and all(c in ("有", "無", "-") for row in rows for c in row[5:]), lane + ": sample values")
-    offered = {(name, kind): cells for name, kind, *_, cells in ([*row[:2], row[5:]] for row in rows)}
-    for name, _, at, category, _ in items:
-        if category != MISSING or not owns("delivery", name) and not owns("layout", name):
+    if any("-" in row for row in rows):
+        return {}
+    facts = {}
+    for name, kind, *sizes, asked, offered in rows:
+        content, client, left = map(float, sizes)
+        require(client <= content and left <= content - client + 1, f"{lane}: {name} scrolled further than its content")
+        facts[name, kind == "補齊"] = dict(content=content, client=client, left=left, reason=asked == "有", query=offered == "有")
+    return facts
+
+
+def check_causes(lane, items, facts):
+    """An attribution holds only where the rule that made it still gives the same."""
+    for name, result, at, category, owner in items:
+        if result == "passed":
+            require((at, category, owner) == ("-", "-", "-"), f"{lane}: {name} passed with a cause")
             continue
-        used = ["delivery.mjs"] if owns("delivery", name) else [n for n in SAMPLES if f" {n} keeps" in name]
-        require(used and (at.endswith(":124") or all(offered[n, "原樣"] == ["無", "無"] and offered[n, "補齊"] == ["有", "有"]
-                                                      for n in used)), f"{lane}: {name} is not borne by its sample")
+        found = None
+        if name in PROBES and result == "failed":
+            line, _, _, *found = PROBES[name]
+            found = found if at == f"test_gaps.py:{line} (test line {line}, call)" else None
+        elif owns("browser", name) and result == "not_run":
+            # Its owner stands beside the entry that is missing, in delivery.mjs.
+            found = (MISSING, owner) if name.partition(":")[2] in NO_ENTRY and owner != "-" else None
+        elif facts and (owns("delivery", name) or owns("layout", name)):
+            found = cause(name, at, facts)
+        require((category, owner) in [(UNKNOWN, "-"), tuple(found or ())[:2]], f"{lane}: {name} is not borne by its facts")
 
 
 def read_record(lane, digest, body):
@@ -1262,13 +1317,12 @@ def read_record(lane, digest, body):
         for group in set(GROUPS[lane]) - {"browser"}:
             names = [i.removeprefix(group + ":") for i in results if owns(group, i)]
             require((len(names), digest_of(names)) == FIXED[group], f"{lane}: {group} has other rows")
-        check_measures(lane, tables[3][1:], items)
     require([row[0] for row in groups] == group_rows(lane), lane + ": group rows")
     tallies = {}
     for name, exit_code, *cells in groups:
         where = f"{lane}: {name}"
-        # A group that never ran has to be collected again, not carried over.
-        require(re.fullmatch(r"-?\d+", exit_code), where + " exit code")
+        # Every group ends with 0 or 1. One that never ran or was stopped has to be collected again, not carried over.
+        require(exit_code in ("0", "1"), where + " exit code")
         red = [r for i, r in results.items() if owns(name, i) and r != "passed"]
         if name == "pg16":
             require(exit_code == "0" and cells == ["-"] * len(COUNTS), where + " counts")
@@ -1276,7 +1330,11 @@ def read_record(lane, digest, body):
         require(all(re.fullmatch(r"\d+", c) for c in cells), where + " has no counts")
         n = tallies[name] = dict(zip(COUNTS, map(int, cells)))
         require(n["total"] == (len(BROWSER) if name == "browser" else FIXED[name][0]), where + " has other cases")
-        require(n["total"] == sum(n[r] for r in RESULTS) and n["passed"] <= n["ran"] <= n["total"] - n["not_run"], where + " counts")
+        require(n["total"] == sum(n[r] for r in RESULTS), where + " counts")
+        # pytest can break or skip a case before or in its call. Of every other group all the rest ran.
+        least = n["passed"] + n["failed"] + (0 if name.partition(":")[0] in COUNTED else n["error"])
+        most = n["total"] - n["not_run"] - (0 if name.partition(":")[0] in COUNTED else n["skipped"])
+        require(least <= n["ran"] <= most, where + " ran another number")
         parent = tallies[name.partition(":")[0]]
         # The PG cases are part of their module. So are the rest, which cannot be fewer than none.
         require(all(0 <= parent[k] - n[k] <= parent["total"] - n["total"] for k in COUNTS), where + " exceeds its module")
@@ -1284,8 +1342,9 @@ def read_record(lane, digest, body):
             require(exit_code == groups[group_rows(lane).index(name) - 1][1], where + " exit code")
             continue
         bad = n["total"] - n["passed"]
-        require(exit_code != "0" or not n["failed"] + n["error"] + n["not_run"], where + " exited 0 with a red row")
-        require(exit_code == "0" or bad, where + " has no red row")
+        # A case that was only skipped turns no group red by itself, but it is no pass either.
+        require(exit_code != "0" or bad == n["skipped"], where + " exited 0 with a red row")
+        require(exit_code == "0" or bad > n["skipped"], where + " has no red row")
         if name in ("browser", "delivery", "layout", "gaps"):
             # One row for each case, so the counts must be those of the rows.
             require({r: n[r] for r in RESULTS} == {r: Counter(v for i, v in results.items() if owns(name, i))[r]
@@ -1294,6 +1353,7 @@ def read_record(lane, digest, body):
         # A-E02 and G18 join several cases in one row.
         joined = {"M09": 1, "restore": 3}.get(name, 0)
         require(max(min(bad, 1), bad - joined) <= len(red) <= bad, where + " counts disagree with its rows")
+    check_causes(lane, items, {} if lane == "linux" else check_measures(lane, tables[3][1:]))
     green = set(results.values()) == {"passed"} and all(row[1] == "0" for row in groups) and other == "-"
     require((code == "0") == green, lane + ": exit code disagrees with the rows")
     return dict(tool=tool, run=run, attempt=attempt, receipt=receipt, exit=code, other=other,

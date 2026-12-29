@@ -45,65 +45,62 @@ def uid(n):
     return f"00000000-0000-4000-8000-{n:012d}"
 
 
+REQUEST = re.compile(r"(\S+) (\S+) (\S+)(?: key=(\S+))?(?: if=(\d+))? (\d{3})(?: replayed=(\w+))?"
+                     r"(?: ([A-Za-z][\w-]*))?(?: (\S+)@(\d+))?(?: \[(.*)\])?")
+FACTS = {"B-N01": dict(delivered=[":1::2:legendflow", ":3"], unknown=[":1::4:legendflow", ":5"],
+                       failed=[":1::6:legendflow", ":7"], job=[":8"]), "g18": dict(original=[":1::2:legendflow", ":3"])}
+
+
+def full(text):
+    """The IDs behind the numbers of STEPS."""
+    return re.sub(r":(\d+)", lambda m: uid(int(m[1])), text)
+
+
 def exchanges(case):
-    """The requests and effects that STEPS describes, as the observer records them."""
-    text = d.STEPS[case]
-    requests, effects, seq = [], [], 0
+    """The requests, effects and facts that STEPS describes, as the observer records them."""
+    kind = case.partition("[")[0]
+    text = re.sub(r"\n +(?=:)", " ", d.STEPS.get(case) or d.STEPS[kind])
+    requests, effects = [], []
 
     def add(target, **entry):
-        nonlocal seq
-        target.append(dict(entry, seq=seq))
-        seq += 1
+        target.append(dict(entry, seq=len(requests + effects)))
+
+    def fields(**found):
+        return {k: int(v) if k == "version" else full(v) for k, v in found.items() if v not in (None, "-")}
     # Seeding introduces every record first, so each keeps the number it has in STEPS.
-    for n in range(1, max(map(int, re.findall(r":(\d+)", text)), default=1) + 1):
+    for n in range(1, 1 if kind == "g18" else 1 + max(map(int, re.findall(r":(\d+)", text)), default=1)):
         add(requests, actor="cms-operator", method="GET", path="/api/v1/seed/" + uid(n), query={}, status=200,
             key=None, version=None, replay=None, response={}, line=1)
     for line in text.strip().splitlines():
-        at, *rest = line.split(None, 1)
-        if re.match(r"(send|lookup)\*", rest[0]):
-            for op, count in re.findall(r"(\w+)\*(\d+)", rest[0]):
-                for _ in range(int(count)):
-                    add(effects, op=op, key="a", line=int(at), thread="test")
+        at, rest = line.split(None, 1)
+        if re.match(r"(send|lookup)", rest):
+            ops, key = rest.split()
+            for op, other, count in re.findall(r"(\w+)(~?)(?:\*(\d+))?(?:,|$)", ops):
+                for _ in range(int(count or 1)):
+                    add(effects, op=op, key=full(key), line=int(at), thread="other" if other else "test")
             continue
-        actor, method, path, status, result, items = re.fullmatch(
-            r"(\S+) (\S+) (\S+) (\d+)(?: ([\w-]+))?(?: \[(.*)\])?", rest[0]).groups()
-        path, _, query = re.sub(r":(\d+)", lambda m: uid(int(m[1])), path).partition("?")
-        query = dict(q.split("=") for q in query.split("&")) if query else {}
-        response = {"code" if int(status) >= 400 else "state": result} if result else {}
+        actor, method, target, key, match, status, replay, result, record, version, items = REQUEST.fullmatch(rest).groups()
+        path, _, query = full(target).partition("?")
+        response = fields(**{"code" if int(status) >= 400 else "state": result}, id=record, version=version)
         if items is not None:
-            response["items"] = [dict({"publication_id": query.get("publication_id")}, state=i) for i in items.split()]
-        add(requests, actor=None if actor == "-" else actor, method=method, path="/api/v1" + path, query=query,
-            status=int(status), key="k", version=None, replay=None, response=response, line=int(at))
-    if case == "B-N01":
-        recovery(requests, effects)
-    return dict(requests=requests, effects=effects)
+            response["items"] = [fields(**re.fullmatch(
+                r"(?P<id>\S+)=(?P<state>\S+)@(?P<version>\S+)/(?P<customer_id>\S+)/(?P<publication_id>\S+)", i).groupdict())
+                for i in items.split()]
+        add(requests, actor=None if actor == "-" else actor, method=method, path="/api/v1" + path,
+            query=dict(q.split("=") for q in query.split("&")) if query else {}, status=int(status), key=key and full(key),
+            version=match and f'"{match}"', replay=replay, response=response, line=int(at))
+    facts = {role: list(map(full, found)) for role, found in FACTS.get(kind, {}).items()}
+    return dict(requests=requests, effects=effects, **({"facts": facts} if facts else {}))
 
 
-FACTS = dict(delivered="a", unknown="b", failed="c", original=uid(21), version=6, job=uid(22), job_version=1)
-
-
-def recovery(requests, effects):
-    """The keys, versions and originals that STEPS cannot tell."""
-    for e, key in zip(effects, "bbbbb" + "a" + "b" + "ccccc" + "bbc"):
-        e["key"] = key
-    # Sends and lookups of one line are recorded in the order they happen.
-    turns = [("send", k) for k in "abc"] + [t for _ in range(4) for t in (("lookup", "b"), ("send", "c"))] + [("lookup", "b")]
-    for e, (op, key) in zip(effects, turns):
-        e.update(op=op, key=key)
-    for r, (version, middle) in zip([r for r in requests if r["path"].endswith("/deliveries") and r["status"] == 200],
-                                    [(5, "unknown"), (6, "unknown"), (8, "accepted")]):
-        r["response"]["items"] = [dict(id=uid(20), version=5, state="accepted" if version == 5 else "delivered"),
-                                  dict(id=uid(21), version=version, state=middle),
-                                  dict(id=uid(23), version=9 if version < 8 else 11, state="failed" if version < 8 else "accepted")]
-    lookups = [r for r in requests if r["path"].endswith("/reconciliation")]
-    for r, key, version, reply in zip(lookups, ("denied", "first", "second"), (6, 6, 7), (None, 7, 8)):
-        r.update(key=key, version=f'"{version}"')
-        if reply:
-            r["replay"] = "false"
-            r["response"].update(id=uid(21), version=reply)
-    for r, key, replay in zip([r for r in requests if r["path"].endswith("/redrive")], ("refused", "redrive", "redrive"),
-                              (None, "false", "true")):
-        r.update(key=key, version='"1"', replay=replay)
+def changed(good, change, renumber=True):
+    """A copy with one change. Counted anew, so that only what is recorded can object and not its number."""
+    row = copy.deepcopy(good)
+    change(row)
+    if renumber:
+        for n, event in enumerate(sorted((row["requests"] or []) + (row["effects"] or []), key=lambda e: e["seq"])):
+            event["seq"] = n
+    return row
 
 
 def case_row(source, name, meta, variant="", prefix="::"):
@@ -112,10 +109,7 @@ def case_row(source, name, meta, variant="", prefix="::"):
     case, body = d.case_of(node), functions(source)[name]
     row = dict(node=node, identity=meta, phases=GREEN, errors=[], pg=False, duration=0.1,
                lines=list(range(body.lineno, body.end_lineno + 1)))
-    if case.startswith("g18"):
-        return dict(row, requests=[], effects=[dict(op=op, key="a", line=1, seq=i, thread="test") for i, op in
-                                               enumerate(["send"] + ["lookup"] * (1 if "original" in case else 2))])
-    return dict(row, **exchanges(case), **({"facts": dict(FACTS)} if case == "B-N01" else {}))
+    return dict(row, **exchanges(case))
 
 
 def uc_rows(meta):
@@ -141,17 +135,32 @@ def broken(line, message, status=403, kind="AssertionError", raised=None, phase=
                              message=message, own=own)])
 
 
-def tap(names, red=()):
-    """A whole TAP stream as node prints it."""
-    rows = [f"{'not ' if n in red else ''}ok {i} - {n}\n" + ("  ---\n  error: 'x'\n  name: 'TimeoutError'\n  ...\n" if n in red else "")
-            for i, n in enumerate(names, 1)]
-    return "".join(rows) + (f"1..{len(names)}\n# tests {len(names)}\n# pass {len(names) - len(red)}\n# fail {len(red)}\n"
-                            "# cancelled 0\n# skipped 0\n# todo 0\n")
+def stop(file, line, message, kind="TimeoutError"):
+    """What node prints above and below the row of a test that stopped there. A script that crashed says it above."""
+    if kind == "AssertionError":
+        return (f"# AssertionError [ERR_ASSERTION]: {message}\n#     at wait (C:\\{file}.mjs:43:10)\n"
+                f"#     at async <anonymous> (C:\\{file}.mjs:{line}:1) {{\n", "  ---\n  error: 'test failed'\n  ...\n")
+    return "", (f"  ---\n  location: 'C:\\\\{file}.mjs:1:1'\n  error: '{message}'\n  name: '{kind}'\n  stack: |-\n"
+                f"    T (C:\\{file}.mjs:{line}:16)\n  ...\n")
+
+
+def tap(names, red=(), aside=(), plain=True):
+    """A whole TAP stream as node prints it, with diagnostics below the green rows too unless plain."""
+    rows = []
+    for i, name in enumerate(names, 1):
+        above, below = red[name] if name in red else ("", "" if plain else "  ---\n  duration_ms: 1\n  type: 'test'\n  ...\n")
+        rows.append(f"{above}# Subtest: {name}\n{'not ' if name in red else ''}ok {i} - {name}{' # SKIP later' if name in aside else ''}\n{below}")
+    return "TAP version 13\n" + "".join(rows) + (
+        f"1..{len(names)}\n# tests {len(names)}\n# pass {len(names) - len(red) - len(aside)}\n# fail {len(red)}\n"
+        f"# cancelled 0\n# skipped {len(aside)}\n# todo 0\n")
 
 
 DOM = [f"dom case {i}" for i in range(59)]
 TAPS = dict(delivery=[r"tests\\delivery.mjs"],
             layout=[f"Edge 1440×900 {n} keeps labels readable, scroll local and restores row focus" for n in d.SAMPLES[:3]])
+STOPS = dict(delivery=[stop("delivery", 64, "page text", "AssertionError")],
+             layout=[stop("delivery-monitor-layout", line, call + ": Timeout 30000ms exceeded.") for line, call in
+                     [(124, "page.waitForFunction"), (124, "page.waitForFunction"), (161, "locator.waitFor")]])
 OTHER = {name: [f"{module}/test_a.py::test_{i}" for i in range(count)]
          for name, module, count in [("M08", d.M08, 240), ("M09", d.M09, 419 - 14)]}
 PG = dict(M08=55, M09=162)
@@ -246,7 +255,7 @@ class Integrity(unittest.TestCase):
 
     def test_tap_needs_every_pinned_row_once(self):
         for group, names in TAPS.items():
-            good, red = tap(names), tap(names, names[-1:])
+            good, red = tap(names), tap(names, {names[-1]: stop("x", 1, "x")})
             d.check_tap(group, good, 0)
             d.check_tap(group, red, 1)
             last = f"ok {len(names)} - {names[-1]}\n"
@@ -255,14 +264,42 @@ class Integrity(unittest.TestCase):
                                (good.replace(last, last.replace("\n", " # SKIP later\n")), 0),
                                (good[:good.index("1..")], 0), (red.replace("# cancelled 0", "# cancelled 1"), 1),
                                (good.replace("# skipped 0\n", ""), 0), (good.replace("# fail 0", "# fail 1"), 0),
-                               (good.replace("# pass", "# passed"), 0)]:
+                               (good.replace(f"1..{len(names)}", f"1..{len(names) + 1}"), 0), (good.replace("# pass", "# passed"), 0)]:
                 with self.assertRaises(ValueError, msg=text):
                     d.check_tap(group, text, code)
-            # An honest skip is whole, but never green.
-            skipped = (good.replace(last, last.replace("\n", " # SKIP later\n")).replace("# skipped 0", "# skipped 1")
-                       .replace(f"# pass {len(names)}", f"# pass {len(names) - 1}"))
-            d.check_tap(group, skipped, 0)
-            self.assertEqual(d.tap_items(group, skipped.replace("ok", "  ...\nok"))[-1]["result"], "skipped")
+
+    def test_a_row_that_did_not_run_is_never_green(self):
+        """First, middle and last, with diagnostics below every row, below none, or below some."""
+        for group, names in dict(TAPS, dom=DOM).items():
+            whole = tap(names, plain=False)
+            below = "  ---\n  duration_ms: 1\n  type: 'test'\n  ...\n"
+            for form in (whole, tap(names), whole.replace(below, "", 1), whole.replace(below, "", max(1, len(names) // 2))):
+                self.assertEqual([i["result"] for i in d.tap_items(group, form)], ["passed"] * len(names))
+                for at in {0, len(names) // 2, len(names) - 1}:
+                    row = f"\nok {at + 1} - {names[at]}\n"
+                    for word, field in [("SKIP", "skipped"), ("TODO", "todo"), ("skip later", "skipped")]:
+                        aside = (form.replace(row, f"{row[:-1]} # {word}\n").replace(f"# {field} 0", f"# {field} 1")
+                                 .replace(f"# pass {len(names)}", f"# pass {len(names) - 1}"))
+                        d.check_tap(group, aside, 0)
+                        self.assertEqual([i["result"] for i in d.tap_items(group, aside)],
+                                         ["skipped" if n == at else "passed" for n in range(len(names))])
+                        log(self.dir, self.meta, group, aside)
+                        n = d.tally(self.dir, group, {})
+                        self.assertEqual([n.get(k, 0) for k in d.COUNTS], [len(names)] + [len(names) - 1] * 2 + [0, 0, 1, 0])
+
+    def test_a_skipped_row_keeps_the_round_from_passing(self):
+        jobs = linux_round(self.dir, self.meta)
+        for aside in (DOM[:1], DOM[1:2], DOM[30:31], DOM[-1:], DOM):
+            for plain in (True, False):
+                log(self.dir, self.meta, "dom", tap(DOM, aside=aside, plain=plain))
+                seal(self.dir, self.meta, jobs)
+                code, out, err = self.judge()
+                self.assertEqual((code, out.count("| skipped |")), (1, len(aside)), err)
+                self.assertIn(f"dom:{aside[0]}: skipped", err)
+        for lane, group in [("chrome", "delivery"), ("msedge", "layout")]:
+            meta = {**self.meta, "lane": lane}
+            log(self.dir, meta, group, tap(TAPS[group], aside=TAPS[group][:1]))
+            self.assertEqual(d.windows_report(self.dir, meta, {})["items"][-len(TAPS[group])]["result"], "skipped")
 
     def watch(self, function, port, client=None):
         """Run one function under the observer, as the pinned tests are."""
@@ -330,29 +367,60 @@ class Integrity(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(request))
 
     def test_every_step_of_every_case_is_needed(self):
-        for good in uc_rows(self.meta) + gap_rows(self.meta):
+        for good in uc_rows(self.meta) + gap_rows(self.meta) + restore_rows(self.meta):
             case = d.case_of(good["node"])
             self.assertIsNone(d.step_problem(good), case)
-            watched = [r for r in good["requests"] if "/seed/" not in r["path"]]
-            changes = [lambda r: r.update(requests=[]), lambda r: r.update(effects=None), lambda r: r.update(requests=None),
+            steps = [r for r in good["requests"] if "/seed/" not in r["path"]]
+            changes = [lambda r: r.update(effects=None), lambda r: r.update(requests=None), lambda r: r.pop("node"),
                        lambda r: r["effects"].append(dict(op="send", key="z", line=1, seq=999, thread="other"))]
-            changes += [lambda r, n=i: r["effects"].pop(n) for i in range(len(good["effects"]))]
-            for request in watched:
+            if steps:
+                changes.append(lambda r: r.update(requests=[]))
+            for i in range(len(good["effects"])):
+                changes += [lambda r, n=i: r["effects"].pop(n), lambda r, n=i: r["effects"].append(dict(r["effects"][n], seq=999))]
+                changes += [lambda r, n=i, c=c: r["effects"][n].update(c) for c in (dict(key=""), dict(key="z"), dict(line=1))]
+                changes += [lambda r, n=i, k=k, flip=flip: r["effects"][n].update({k: flip[r["effects"][n][k]]}) for k, flip in
+                            [("op", dict(send="lookup", lookup="send")), ("thread", dict(test="other", other="test"))]]
+            for request in steps:
                 at = good["requests"].index(request)
-                changes += [lambda r, at=at: r["requests"].pop(at), lambda r, at=at: r["requests"][at].update(status=599),
-                            lambda r, at=at: r["requests"][at].update(actor="platform-admin")]
+                changes += [lambda r, at=at: r["requests"].pop(at)]
+                changes += [lambda r, at=at, c=c: r["requests"][at].update(c) for c in
+                            [dict(status=599), dict(actor="platform-admin"), dict(line=1), dict(path="/api/v1/deliveries/x")]]
                 if request["query"]:
                     changes.append(lambda r, at=at: r["requests"][at].update(query={}))
+                # Every command has its key. Those on a version name it, and each answer says whether it was a replay.
+                changes += [lambda r, at=at, f=f: r["requests"][at].update({f: None}) for f in ("key", "version", "replay") if request[f]]
+                if request["replay"]:
+                    changes.append(lambda r, at=at: r["requests"][at].update(replay=dict(true="false", false="true")[r["requests"][at]["replay"]]))
+                changes += [lambda r, at=at, f=f: r["requests"][at]["response"].pop(f) for f in request["response"]]
+                for n in range(len(request["response"].get("items", []))):
+                    changes += [lambda r, at=at, n=n, f=f: r["requests"][at]["response"]["items"][n].update({f: "x"})
+                                for f in request["response"]["items"][n]]
             for change in changes:
-                row = copy.deepcopy(good)
-                change(row)
-                self.assertIsNotNone(d.step_problem(row), case)
+                self.assertIsNotNone(d.step_problem(changed(good, change)), case)
+            # The numbers themselves: a count of its own for everything, in the order in which it was written.
+            events = good["requests"] + good["effects"]
+            for one, other in zip(events, events[1:]):
+                if "/seed/" in one.get("path", ""):
+                    continue
+
+                def swap(r, a=one["seq"], b=other["seq"]):
+                    for e in r["requests"] + r["effects"]:
+                        e["seq"] = {a: b, b: a}.get(e["seq"], e["seq"])
+                self.assertIsNotNone(d.step_problem(changed(good, swap, renumber=False)), case)
+            self.assertIsNotNone(d.step_problem(changed(good, lambda r: r["effects" if r["effects"] else "requests"][-1].update(seq=0), False)))
         # The filter itself: G2 asks for the seeded customer, G6 gets nothing but its publication.
         rows = {d.case_of(r["node"]): r for r in gap_rows(self.meta)}
         rows["g2"]["requests"][-1]["query"]["customer_id"] = uid(2)
         rows["g6"]["requests"][-1]["response"]["items"][0]["publication_id"] = uid(3)
         for case in ("g2", "g6"):
             self.assertIsNotNone(d.step_problem(rows[case]))
+
+    def test_no_case_can_lose_all_its_keys_versions_or_replays(self):
+        for good in uc_rows(self.meta) + gap_rows(self.meta):
+            for field in ("key", "version", "replay"):
+                if any(r[field] for r in good["requests"]):
+                    self.assertIsNotNone(d.step_problem(changed(good, lambda r: [x.update({field: None}) for x in r["requests"]])),
+                                         d.case_of(good["node"]) + " " + field)
 
     def test_every_statement_of_a_passed_case_is_needed(self):
         source = pinned("test_uc08.py")
@@ -375,41 +443,115 @@ class Integrity(unittest.TestCase):
         good = next(r for r in uc_rows(self.meta) if "_b_n01_" in r["node"])
         self.assertIsNone(d.step_problem(good))
         at = {(r["line"]): i for i, r in enumerate(good["requests"])}
+        delivered, unknown, failed = (good["facts"][role][0] for role in ("delivered", "unknown", "failed"))
+        sends = {key: [i for i, e in enumerate(good["effects"]) if (e["op"], e["key"]) == ("send", key)] for key in (delivered, unknown, failed)}
+        self.assertEqual([len(found) for found in sends.values()], [1, 1, 6])
+        last = sends[failed][-1]
+        self.assertEqual((good["effects"][last]["line"], [e["thread"] for e in good["effects"] if e["line"] in (590, 603)]), (634, ["other"] * 2))
 
         def request(line, **change):
             return lambda r: r["requests"][at[line]].update(change)
 
-        def every_version(r):
-            for x in r["requests"]:
-                if x["path"].endswith(("/reconciliation", "/redrive")):
-                    x["version"] = '"999"'
+        def exchange(field, *places):
+            def change(r):
+                one, other = (functools.reduce(lambda v, k: v[k], place, r) for place in places)
+                one[field], other[field] = other[field], one[field]
+            return change
+
+        def item(line, n):
+            return ("requests", at[line], "response", "items", n)
+
+        def commands(change):
+            return lambda r: [change(x) for x in r["requests"] if x["path"].endswith(("/reconciliation", "/redrive"))]
         for change in [
-                every_version, lambda r: r["requests"].pop(at[570]), request(570, status=200),
+                commands(lambda x: x.update(version='"999"')), commands(lambda x: x.update(key="one")),
+                lambda r: r["requests"].pop(at[570]), request(570, status=200),
                 request(571, status=202), request(590, version='"5"'), request(603, version='"6"'), request(603, version=None),
-                request(603, key="first"), request(624, version='"2"'), request(627, version='"999"'), request(627, key="other"),
-                request(627, replay="false"), request(624, replay="true"), request(627, response=dict(state="accepted", id="x")),
-                request(590, response=dict(state="unknown", id=uid(21), version=6)),
-                request(590, response=dict(state="unknown", id=uid(23), version=7)),
-                request(590, path="/api/v1/deliveries/" + uid(20) + "/reconciliation"),
+                request(603, key=good["requests"][at[590]]["key"]), request(624, version='"2"'), request(627, version='"999"'),
+                request(627, key="other"), request(627, replay="false"), request(624, replay="true"),
+                request(627, response=dict(state="accepted", id="x")), request(627, response=dict(state="accepted", digest="x")),
+                request(590, response=dict(state="unknown", id=uid(5), version=6)),
+                request(590, response=dict(state="unknown", id=uid(7), version=7)),
+                request(590, path=f"/api/v1/deliveries/{uid(3)}/reconciliation"), request(624, path=f"/api/v1/dead-letters/{uid(5)}/redrive"),
+                # The failed one waits for its redrive while the delivered one is sent again, and the other mixtures of keys.
+                exchange("key", ("effects", sends[delivered][0]), ("effects", last)),
+                exchange("key", ("effects", sends[unknown][0]), ("effects", last)),
+                lambda r: r["effects"][last].update(key=delivered), lambda r: r["effects"][last].update(key=unknown),
+                lambda r: r["effects"].append(dict(r["effects"][last], seq=r["requests"][at[627]]["seq"] - 0.5, line=627)),
+                # The states of two originals, at each reading of the list.
+                *[exchange("state", item(line, a), item(line, b)) for line in (552, 554, 642) for a, b in [(0, 1), (0, 2)]],
+                exchange("state", item(554, 1), item(554, 2)), exchange("id", item(642, 0), item(642, 1)),
+                exchange("version", item(642, 0), item(642, 1)), exchange("customer_id", item(642, 0), item(642, 2)),
                 lambda r: r["requests"][at[642]]["response"]["items"].pop(),
-                lambda r: r["requests"][at[642]]["response"]["items"][1].update(version=7),
                 lambda r: r["requests"][at[642]]["response"]["items"][1].update(id=uid(99)),
-                lambda r: r["requests"][at[554]]["response"]["items"][1].update(version=5),
-                lambda r: r["effects"][0].update(key="b"), lambda r: r["effects"][3].update(key="a"),
-                lambda r: r["effects"][-1].update(key="b"), lambda r: r["effects"][-1].update(key=""),
-                lambda r: r["effects"][3].update(op="send"), lambda r: r.pop("facts")]:
-            row = copy.deepcopy(good)
-            change(row)
-            self.assertIsNotNone(d.step_problem(row))
+                # The lookup comes before the answer that rests on it.
+                exchange("seq", ("effects", last - 1), ("requests", at[603])), exchange("seq", ("effects", last), ("requests", at[624])),
+                *[lambda r, role=role: r["facts"].pop(role) for role in good["facts"]], lambda r: r.pop("facts"),
+                lambda r: r["facts"].update(original=r["facts"]["unknown"]), lambda r: r["facts"].clear(),
+                lambda r: r["facts"].update(delivered=r["facts"]["failed"], failed=r["facts"]["delivered"])]:
+            self.assertIsNotNone(d.step_problem(changed(good, change)))
+
+    def test_the_originals_of_a_test_are_read_from_it(self):
+        def member(n):
+            return SimpleNamespace(id=f"id-{n}", provider_idempotency_key=f"key-{n}")
+        names = dict(messages={n: member(n) for n in "abc"}, key_a="key-a", key_b="key-b", key_c="key-c")
+        roles = dict(delivered=["key-a", "id-a"], unknown=["key-b", "id-b"], failed=["key-c", "id-c"])
+        self.assertEqual(d.originals(names), roles)
+        found = d.originals(dict(names, failed_job=SimpleNamespace(id="job")))
+        self.assertEqual((found, list(found)), (dict(roles, job=["job"]), d.FACTS["B-N01"]))
+        self.assertEqual(d.originals(dict(original=member("a"), key="key-a", ref="r")), dict(original=["key-a", "id-a"]))
+        self.assertIsNone(d.originals(dict(key="key-a")))
+        self.assertIsNone(d.originals(dict(original=member("a"))))
 
     def test_restore_looks_up_before_it_sends(self):
-        for good in restore_rows(self.meta):
+        rows = restore_rows(self.meta)
+        self.assertEqual([[(e["line"], e["op"]) for e in r["effects"]] for r in rows],
+                         [[(45, "send"), (62, "lookup")]] + [[(45, "send"), (62, "lookup"), (71, "lookup")]] * 3)
+
+        def swap(field):
+            def change(r):
+                first, second = r["effects"][:2]
+                first[field], second[field] = second[field], first[field]
+            return change
+        for good in rows:
             self.assertIsNone(d.step_problem(good))
-            for change in [lambda r: r["effects"].reverse(), lambda r: r["effects"].pop(), lambda r: r["effects"][1].update(key="b"),
-                           lambda r: r["effects"].append(dict(r["effects"][0]))]:
-                row = copy.deepcopy(good)
-                change(row)
-                self.assertIsNotNone(d.step_problem(row))
+            for change in [lambda r: r["effects"].reverse(), swap("seq"), swap("op"), swap("line"), lambda r: r["effects"].pop(),
+                           lambda r: r["effects"][1].update(key="b"), lambda r: [e.update(key="b") for e in r["effects"]],
+                           lambda r: r["effects"][1].update(seq=0), lambda r: r["effects"].append(dict(r["effects"][0], seq=9)),
+                           lambda r: r["requests"].append(dict(seq=9)), lambda r: r.pop("facts")]:
+                self.assertIsNotNone(d.step_problem(changed(good, change, renumber=False)))
+
+    def test_swapped_originals_keep_the_round_from_passing(self):
+        jobs = linux_round(self.dir, self.meta)
+        good = {name: d.read(self.dir / (name + ".json"))["samples"] for name in ("M09", "restore")}
+
+        def row(rows, part):
+            return next(r for r in rows if part in r["node"])
+
+        def keys(rows):
+            effects = row(rows, "_b_n01_")["effects"]
+            effects[0]["key"], effects[-1]["key"] = effects[-1]["key"], effects[0]["key"]
+
+        def states(rows):
+            first, second = row(rows, "_b_n01_")["requests"][-1]["response"]["items"][:2]
+            first["state"], second["state"] = second["state"], first["state"]
+
+        def bare(part):
+            return lambda rows: [r.update(version=None, key=None, replay=None) for r in row(rows, part)["requests"]]
+
+        def order(rows):
+            first, second = row(rows, "[original]")["effects"]
+            first["seq"], second["seq"] = second["seq"], first["seq"]
+        for name, change, case in [("M09", keys, "B-N01"), ("M09", states, "B-N01"), ("M09", bare("_b_e01_"), "B-E01"),
+                                   ("M09", bare("_c_n01_"), "C-N01"), ("restore", order, "G18")]:
+            rows = copy.deepcopy(good[name])
+            change(rows)
+            save(self.dir, self.meta, jobs, name, rows)
+            seal(self.dir, self.meta, jobs)
+            code, out, err = self.judge()
+            self.assertEqual(code, 1, err)
+            self.assertRegex(out, rf"\| (UX5-UC-08-)?{case} \| error \|")
+            save(self.dir, self.meta, jobs, name, good[name])
 
     def test_probes_are_listed_at_the_cases_they_check(self):
         gaps = {case: gaps for case, (_, _, gaps) in d.COVERAGE.items()}
@@ -502,14 +644,8 @@ class Integrity(unittest.TestCase):
                     for c in (False, True) for n in d.SAMPLES]
 
         def tap(name, line, error, kind="TimeoutError"):
-            file = "delivery" if name == "delivery" else "delivery-monitor-layout"
-            body = f"not ok 1 - {name}\n  ---\n  location: 'C:\\\\{file}.mjs:1:1'\n  error: '{error}'\n"
-            if kind == "AssertionError":
-                body = (f"# AssertionError [ERR_ASSERTION]: page text\n#     at wait (C:\\{file}.mjs:43:10)\n"
-                        f"#     at async <anonymous> (C:\\{file}.mjs:{line}:1) {{\n" + body)
-            else:
-                body += f"  name: '{kind}'\n  stack: |-\n    T (C:\\{file}.mjs:{line}:16)\n"
-            entry, = d.tap_items("x", body + "  ...\n1..1\n")
+            above, below = stop("delivery" if name == "delivery" else "delivery-monitor-layout", line, error, kind)
+            entry, = d.tap_items("x", f"{above}not ok 1 - {name}\n{below}1..1\n")
             return entry
 
         scroll, find = "page.waitForFunction: Timeout 1ms", "locator.waitFor: Timeout 1ms"
@@ -569,7 +705,7 @@ class Integrity(unittest.TestCase):
         code, out, err = self.judge()
         self.assertEqual(code, 1, err)
         for text in ["| G1 | failed | test_gaps.py:43 (test line 43, call) |", d.PRODUCT, d.MISSING,
-                     "| G4B | error |", d.UNKNOWN, "| G18 | error |  | ValueError: restore order |"]:
+                     "| G4B | error |", d.UNKNOWN, "| G18 | error |  | ValueError: order of the record |"]:
             self.assertIn(text, out)
         for text in ["gaps: exit 1", "G8: failed", "G4B: error", "G18: error"]:
             self.assertIn(text, err)
@@ -821,14 +957,14 @@ def windows_round(directory, meta, record=None):
     """The recorded shape of a red browser lane. Without a record its pictures are left to test_delivery.mjs."""
     gap = dict(looked=["檢查時點"], owner="UX5-DELIVERY", reason="沒有入口")
     rows = [dict(name=n, status="not_run", missing=gap) if n in d.NO_ENTRY else dict(name=n, status="passed") for n in d.BROWSER]
-    samples = [dict(name=n, complete=c, errors=[], client=1122, content=1391, left=269, reason=c, query=c)
-               for c in (False, True) for n in d.SAMPLES]
+    samples = [dict(name=n, complete=c, errors=[], client=1122, content=1391 if n == "long" else 1122,
+                    left=40 if n == "long" else 0, reason=c, query=c) for c in (False, True) for n in d.SAMPLES]
     d.write(directory / "browser.json", record or dict(identity=meta, rows=rows, samples=samples))
     jobs = {g: dict(exit=1, command=[g]) for g in d.GROUPS[meta["lane"]]}
     log(directory, meta, "browser", json.dumps(dict(red=[r["name"] for r in (record or dict(rows=rows))["rows"] if r["status"] != "passed"])))
     for group, names in TAPS.items():
         if group in jobs:
-            log(directory, meta, group, tap(names, names))
+            log(directory, meta, group, tap(names, dict(zip(names, STOPS[group]))))
     d.write(directory / "preflight.json", meta)
     d.write(directory / "receipt.json", dict(identity=meta, before=meta, after=meta, acceptance="not_run", jobs=jobs,
             report=d.windows_report(directory, meta, jobs), files=d.inventory(directory)))
@@ -949,16 +1085,51 @@ class ReadmeOnly(unittest.TestCase):
     def test_edited_records_are_refused(self):
         g8 = "| `G8` | failed |"
         for old, new in [(g8, "| `G8` | passed |"), ("| run | `99` |", "| run | `100` |"), (self.base, "d" * 40),
-                         ("test_gaps.py:202", "test_gaps.py:203"), ("| 1122 | 269 | 有 |", "| 1391 | 0 | 有 |")]:
+                         ("test_gaps.py:202", "test_gaps.py:203"), ("| 1391 | 1122 | 40 | 有 |", "| 1122 | 1122 | 0 | 有 |")]:
             lane = "chrome" if "1122" in old else "linux"
             self.assertIn("record digest", self.decide(self.edit(lane, (old, new), resign=False))["reason"], old)
         gaps = "| `gaps` | 1 | 11 | 11 | 9 | 2 | 0 | 0 | 0 |"
         pg8, pg9 = "| `M08:pg` | 0 | 55 | 55 | 55 | 0 | 0 | 0 | 0 |", "| `M09:pg` | 0 | 162 | 162 | 162 | 0 | 0 | 0 | 0 |"
-        dom, sample = "| `dom` | 0 | 59 | 59 | 59 | 0 | 0 | 0 | 0 |", "| `short` | 原樣 | 1391 | 1122 | 269 | 無 | 無 |\n"
+        dom, sample = "| `dom` | 0 | 59 | 59 | 59 | 0 | 0 | 0 | 0 |", "| `short` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |\n"
+        delivery, layout = "| `delivery` | 1 | 1 | 1 | 0 | 1 | 0 | 0 | 0 |", "| `layout` | 1 | 3 | 3 | 0 | 0 | 3 | 0 | 0 |"
+        browser, borne = "| `browser` | 1 | 12 | 9 | 9 | 0 | 0 | 0 | 3 |", "is not borne by its facts"
+        script = f"delivery.mjs` | failed | delivery.mjs:64 | {d.MISSING} | UX5-DELIVERY 更新既有測試樣本 |"
+        still = f"focus` | error | delivery-monitor-layout.mjs:124 | {d.MISSING} | UX5-DELIVERY 更新既有測試樣本 |"
         for lane, changes, reason in [
                 ("linux", [(g8, "| `G8` | passed |")], "disagree with its rows"),
                 ("linux", [(g8, "| `G8` | passed |"), ("| `G1` | failed |", "| `G1` | passed |")], "disagree with its rows"),
                 ("linux", [(gaps, gaps.replace("| 1 |", "| 0 |"))], "exited 0"),
+                # The examples of the second review: how many ran, how the group ended, and what the widths bear.
+                ("linux", [(gaps, gaps.replace("| 11 | 11 |", "| 11 | 5 |"))], "gaps ran another number"),
+                ("linux", [(gaps, gaps.replace("| 11 | 11 |", "| 11 | 10 |"))], "gaps ran another number"),
+                ("linux", [(pg9, pg9.replace("| 162 | 162 | 162 |", "| 162 | 161 | 162 |"))], "M09:pg ran another number"),
+                ("linux", [(dom, dom.replace("| 59 | 59 | 59 |", "| 59 | 58 | 59 |"))], "dom ran another number"),
+                ("linux", [(gaps, gaps.replace("| 1 |", "| 2 |"))], "gaps exit code"),
+                ("linux", [("| `M08` | 0 |", "| `M08` | 1 |"), ("| `M08:pg` | 0 |", "| `M08:pg` | 1 |")], "no red row"),
+                ("linux", [(dom, "| `dom` | 1 | 59 | 58 | 58 | 0 | 0 | 1 | 0 |")], "dom has no red row"),
+                ("linux", [("| `pg16` | 0 |", "| `pg16` | 1 |")], "pg16 counts"),
+                ("chrome", [(delivery, delivery.replace("| 1 | 1 | 1 |", "| 1 | 1 | 0 |"))], "delivery ran another number"),
+                ("chrome", [(browser, browser.replace("| 1 |", "| 2 |"))], "browser exit code"),
+                ("chrome", [(browser, browser.replace("| 1 |", "| 0 |"))], "browser exited 0"),
+                ("chrome", [(browser, browser.replace("| 12 | 9 |", "| 12 | 8 |"))], "browser ran another number"),
+                ("chrome", [(browser, browser.replace("| 12 | 9 |", "| 12 | 12 |"))], "browser ran another number"),
+                *[("msedge", [(layout, layout.replace("| 3 | 3 |", f"| 3 | {n} |"))], "layout ran another number") for n in (0, 2)],
+                ("msedge", [(layout, layout.replace("| 1 |", "| 2 |"))], "layout exit code"),
+                ("msedge", [(layout, layout.replace("| 1 |", "| 0 |"))], "layout exited 0"),
+                *[("msedge", [(sample, sample.replace("| 1122 | 1122 | 0 |", sizes))], borne) for sizes in
+                  ("| 1391 | 1122 | 40 |", "| 1391 | 1122 | 0 |", "| - | 1122 | 0 |")],
+                *[("msedge", [(sample, sample.replace("| 1122 | 1122 | 0 |", sizes))], "scrolled further") for sizes in
+                  ("| 1122 | 1122 | 40 |", "| 1000 | 1122 | 0 |")],
+                ("msedge", [(still, still.replace(d.MISSING, d.PRODUCT))], borne),
+                ("msedge", [(still, still.replace("更新既有測試樣本", "其他"))], borne),
+                ("msedge", [(still, still.replace(":124", ":120"))], borne), ("msedge", [(still, still.replace(":124", ":161"),),
+                            (sample, sample.replace("無 | 無", "有 | 有"))], borne),
+                ("chrome", [(script, script.replace(":64", ":71"))], borne),
+                ("chrome", [(script, script.replace(d.MISSING, d.TOOL))], borne),
+                ("chrome", [("| `browser:S08.1-全部成功` | passed | - | - |", f"| `browser:S08.1-全部成功` | passed | - | {d.MISSING} |")],
+                 "passed with a cause"),
+                ("linux", [("test_gaps.py:202 (test line 202, call)", "test_gaps.py:203 (test line 203, call)")], borne),
+                ("linux", [(d.PRODUCT, d.MISSING)], borne), ("linux", [("| UX5-RESEARCH |", "| UX5-DELIVERY |")], borne),
                 ("linux", [(gaps, gaps.replace("| 9 | 2 |", "| 11 | 0 |"))], "no red row"),
                 ("linux", [(gaps, gaps.replace("| 9 | 2 |", "| 9 | 1 |"))], "counts"),
                 ("linux", [(gaps, "| `gaps` | not_run | - | - | - | - | - | - | - |")], "exit code"),
@@ -991,13 +1162,19 @@ class ReadmeOnly(unittest.TestCase):
                 ("chrome", [(sample, sample.replace("1122", "寬"))], "sample values"),
                 ("msedge", [("long keeps labels readable", "wide keeps labels readable")], "other rows"),
                 ("msedge", [("| `layout` | 1 |", "| `layout` | not_run |")], "exit code"),
-                ("chrome", [("delivery.mjs` | error | - | 未分類 | - |", "delivery.mjs` | error | delivery.mjs:64 | " + d.MISSING + " | X |"),
-                            ("| `delivery.mjs` | 原樣 | 1391 | 1122 | 269 | 無 | 無 |", "| `delivery.mjs` | 原樣 | 1391 | 1122 | 269 | 有 | 有 |")],
-                 "not borne by its sample"),
-                ("msedge", [("| error | - | 未分類 | - |", "| passed | - | - | - |")], "disagree with its rows")]:
+                ("chrome", [("| `delivery.mjs` | 原樣 | 1122 | 1122 | 0 | 無 | 無 |", "| `delivery.mjs` | 原樣 | 1122 | 1122 | 0 | 有 | 有 |")],
+                 borne),
+                ("msedge", [(still, "focus` | passed | - | - | - |")], "disagree with its rows")]:
             decision = self.decide(self.edit(lane, *changes))
             self.assertFalse(decision["skip"], changes)
             self.assertIn(reason, decision["reason"], changes)
+        # Less than the rule gives is no contradiction. A table that does scroll bears another cause, with its own words.
+        unknown = still.replace(d.MISSING, d.UNKNOWN).replace("UX5-DELIVERY 更新既有測試樣本", "-")
+        self.assertTrue(self.decide(self.edit("msedge", (still, unknown)))["skip"])
+        wide = sample.replace("| 1122 | 1122 | 0 |", "| 1391 | 1122 | 0 |")
+        first = f"UAT 未提供 keeps labels readable, scroll local and restores row {still}"
+        decision = self.decide(self.edit("msedge", (still, unknown), (sample, wide), (first.replace(still, unknown), first)))
+        self.assertTrue(decision["skip"], decision["reason"])
 
     def test_record_shows_counts_and_measurements(self):
         linux, chrome, edge = (self.blocks[lane] for lane in d.LANES)
@@ -1007,7 +1184,7 @@ class ReadmeOnly(unittest.TestCase):
             self.assertIn(text, linux)
         for text in ["| `layout` | 1 | 3 | 3 | 0 | 0 | 3 | 0 | 0 |", "| `browser` | 1 | 12 | 9 | 9 | 0 | 0 | 0 | 3 |",
                      "| `browser:S08.2-舊連結權益不足` | not_run | - | " + d.MISSING + " | UX5-DELIVERY |",
-                     "| `long` | 補齊 | 1391 | 1122 | 269 | 有 | 有 |"]:
+                     "| `long` | 補齊 | 1391 | 1122 | 40 | 有 | 有 |"]:
             self.assertIn(text, edge)
         self.assertIn(hashlib.sha256((self.linux[0] / "receipt.json").read_bytes()).hexdigest(), linux)
         self.assertNotIn("layout", chrome)
