@@ -29,21 +29,26 @@ type Session = {
 const sessions = new WeakMap<ServiceWorkspaceApi, Session>();
 let nextSession = 0;
 
-export function CaseIntake({ api }: { api: ServiceWorkspaceApi }) {
+type IntakeProps = {
+  api: ServiceWorkspaceApi;
+  followUp?: { customer_id: string; activity_id: string; contact_consent_id: string };
+};
+
+export function CaseIntake({ api, followUp }: IntakeProps) {
   let session = sessions.get(api);
   if (!session) {
     session = { id: ++nextSession, listeners: new Set() };
     sessions.set(api, session);
   }
-  return <IntakeForm key={session.id} api={api} session={session} />;
+  return <IntakeForm key={session.id} api={api} followUp={followUp} session={session} />;
 }
 
-function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Session }) {
+function IntakeForm({ api, session, followUp }: IntakeProps & { session: Session }) {
   const [pending, setPending] = useState(session.pending);
   const [revision, setRevision] = useState(0);
   const original = pending?.command;
   const [category, setCategory] = useState<CaseCategory>(original?.category ?? "billing");
-  const [origin, setOrigin] = useState<ServiceOrigin | "">(original?.origin ?? "");
+  const [origin, setOrigin] = useState<ServiceOrigin | "">(original?.origin ?? (followUp ? "consented_event_followup" : ""));
   const [error, setError] = useState("");
   const locked = !!pending;
   const busy = pending?.phase === "sending";
@@ -72,9 +77,10 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
     session.pending = next;
     session.listeners.forEach(receive => receive(created));
   }
+  const initial = original ? original.body : followUp;
   const advisory = !!origin;
   const contractRequired = origin === "contract_service";
-  return <details className="panel">
+  return <details className="panel" open={followUp ? true : undefined}>
     <summary>受理新案件</summary>
     <form key={revision} className="ux-service-form" onSubmit={async (event) => {
       event.preventDefault();
@@ -138,11 +144,11 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
       <label>優先層級<select name="priority" disabled={locked} defaultValue={original?.body.priority ?? undefined}>
         {Object.entries(PRIORITY).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
-      <label>已驗證客戶 ID<input name="customer" disabled={locked} defaultValue={original?.body.customer_id ?? undefined} required={contractRequired || origin === "consented_event_followup"} /></label>
+      <label>已驗證客戶 ID<input name="customer" disabled={locked} defaultValue={initial?.customer_id ?? undefined} required={contractRequired || origin === "consented_event_followup"} /></label>
       {(contractRequired || origin === "professional_request" || !advisory) && <label>契約 ID<input name="contract" disabled={locked} defaultValue={original?.body.contract_id ?? undefined} required={contractRequired} /></label>}
       {origin === "consented_event_followup" && <>
-        <label>聯絡同意記錄 ID<input name="consent" disabled={locked} defaultValue={original?.body.contact_consent_id ?? undefined} required /></label>
-        <label>會員活動 ID<input name="activity" defaultValue={original?.body.activity_id ?? undefined} required disabled={locked} /></label>
+        <label>聯絡同意記錄 ID<input name="consent" disabled={locked} defaultValue={initial?.contact_consent_id ?? undefined} required /></label>
+        <label>會員活動 ID<input name="activity" defaultValue={initial?.activity_id ?? undefined} required disabled={locked} /></label>
         <label>活動來源證據 ID（選填）<input name="source" disabled={locked} defaultValue={original?.body.original_content_asset_id ?? undefined} /></label>
       </>}
       {!advisory && <>
