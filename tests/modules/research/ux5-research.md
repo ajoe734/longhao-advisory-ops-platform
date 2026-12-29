@@ -1399,3 +1399,26 @@ node --test --test-name-pattern='frozen compliance|source replacement requires' 
 | 3 凍結後法遵衝突 | research/service.py _signing 重驗固定覆核人，_stage 優先回 review_required。ResearchPanels.tsx ConfirmContent 列缺項、處理人與重新載入按鈕，保留其他阻擋。 | be9efc55 執行 run_research_tests "$q" -k frozen_conflict，exit 0，1 過。真 People 路由解除衝突，原紀錄相同、409 恢復 202。node --test tests/modules/research/ux5-research-page.test.mjs 初跑 21 過 1 敗，補回同時改派的說明後 ce27f574 的畫面 22 過，exit 0。 |
 | 4 來源取代 | report_signature/SigningOutcome.tsx 按 API blocker.code 分流。來源或內容取代、決策變版或終止保留歷史，提示核對授權與新版覆核。 | ce27f574 執行 node --test tests/modules/report_signature/ux5-signing-outcome.test.mjs，exit 0，74 過。含發布前後取代、技術阻塞與原筆查詢。 |
 | 5 凍結後 M05 候選拒絕 | research/artifacts.py candidate_scope 只容許已有驗證快照、唯一失敗碼 rejected、已凍結且有簽署的非決策報告繼續核對授權。M07 取代記錄、M05 取代及撤權、研究不採用與決策終態保留。 | 39a2a681 執行 run_research_tests qa/test_ux_v5_foundation.py -k research_rejection_does_not_stop_or_recall_publication，exit 0，2 過。原斷言未改。 |
+
+### 第十一輪整合回歸
+
+產品及測試最終提交 39a2a681e89d06c881ff755fbfec3ef1f51b0ec1。其後僅更新本驗收文件。範圍相疊，筆數分列。沿用 run_research_tests 與上方 q。
+
+```bash
+run_research_tests tests/modules/report_signature/test_m07_*.py tests/modules/report_signature/test_ux5_signing_preview.py
+run_research_tests tests/modules/legendflow_delivery/test_ux5_{common_report_access,report_eligibility,redrive_preflight}.py
+run_research_tests -p tests.modules.research.lock_trace "$q" qa/test_ux_v5_foundation.py qa/test_ux_v4_people.py tests/modules/research/test_ux5_review_subflow_behavior.py -k 'repair_original_callback or query_during_creation or direct_review_authority or candidate_replacement_at_publication or research_rejection_does_not_stop_or_recall_publication or only_a_confirmed_failure or eligibility_expires_between or second_review_is_asked or reject_blocks_scope or failed_callback_after_lookup or revision_reverify or expiry_after_lookup'
+(cd apps/admin && ./node_modules/.bin/tsc -b --noEmit)
+node --test --test-concurrency=2 tests/modules/{research,report_signature,decision,publication,legendflow_delivery}/ux5-*.test.mjs apps/admin/tests/research-revision-validation.mjs tests/diagnostics/ux5-sign-screen-preview.test.mjs
+python3 -B scripts/validate_docs.py && python3 -B scripts/validate_contracts.py && python3 -B scripts/validate_sql.py
+git diff --check eae02b94...HEAD
+```
+
+| 項目 | 結果與限制 |
+|---|---|
+| M07、M09 | 分別 73、76 過，exit 0。Python 提示 Starlette TestClient httpx 棄用。 |
+| S06／07 及相鄰畫面 | TypeScript exit 0。Node 457 過，0 略過、取消、TODO，exit 0。使用 Vite、JSDOM 及合成 HTTP。 |
+| 契約與資料 | 文件、契約、SQL 語法 exit 0。14 模組、372 操作、723 schemas、82 事件、676 正例、681 反例、14 檔 2819 筆 SQL。本輪沿用 M07 內部觀察收據，無 API、事件、正式 migration 或提案變動。無建立結束證據的舊未綁定請求須查原筆，不能只按逾時重送。 |
+| operational_acceptance_sha | 待同候選獨審、完整 CI、合併後營運驗收。本機未驗 PG/RLS、正式身分與外部供應商。簽署方式、必要覆核政策仍待核定。 |
+| ux_v5_acceptance_report | 待 hosted 1440×900 繁中 Chrome 及完整流程驗收。依派工限制未啟動開發、預覽、瀏覽器測試伺服器或 Compose。 |
+| 跨模組選測 | 35 過、229 未選，exit 0。104 組鎖序無循環。涵蓋原筆重驗、到期、失效交接、第二覆核、研究拒絕、來源取代與純技術恢復、M05 拒絕。未重跑舊候選 380 案全集，該輪跨模組 136 組中 9 組成環的既有風險仍見 decision-decline-contract.md。git diff --check 通過。 |
