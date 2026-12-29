@@ -289,7 +289,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             "GitHub approval bus approved via issue #4 by @ajoe734.",
             actor="Claude",
             expected={"candidate_sha": "abc123", "candidate_generation": "", "candidate_branch": "feature/lin-001",
-                      "status": "review"},
+                      "pr": "", "status": "review"},
             extra_env={"REVIEWED_SHA": "abc123"},
         )
 
@@ -324,7 +324,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus,
                 "gh_json",
-                return_value=[
+                return_value=[[
                     {
                         "id": 999,
                         "state": "APPROVED",
@@ -332,7 +332,7 @@ class GitHubBusCommandTests(unittest.TestCase):
                         "user": {"login": "ajoe734"},
                         "commit_id": "abc123",
                     }
-                ],
+                ]],
             ),
             mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
             mock.patch.object(github_bus, "write_activity_log") as write_activity_log,
@@ -347,7 +347,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             "GitHub PR approved via PR #12 by @ajoe734.",
             actor="Claude",
             expected={"candidate_sha": "abc123", "candidate_generation": "", "candidate_branch": "feature/lin-001",
-                      "status": github_bus.REVIEW_POLL_STATUSES},
+                      "pr": frozenset({"", "12"}), "status": github_bus.REVIEW_POLL_STATUSES},
             extra_env={"REVIEWED_SHA": "abc123"},
         )
         self.assertEqual(bus_state["processed_review_ids"], ["review:999"])
@@ -372,7 +372,7 @@ class GitHubBusCommandTests(unittest.TestCase):
                       (("DONE-001", 1), ("BLOCKED-001", 2), ("TODO-001", 3), ("LIVE-001", 4), ("LIVE-002", 5))},
         }
         with (
-            mock.patch.object(github_bus, "gh_json", return_value=[]) as gh_json,
+            mock.patch.object(github_bus, "gh_json", return_value=[[]]) as gh_json,
             mock.patch.object(github_bus, "candidate_pr_observation", return_value={"headRefName": "claude/live"}),
             mock.patch.object(github_bus, "run_ai_status"),
             mock.patch.object(github_bus, "write_activity_log"),
@@ -393,7 +393,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             "last_sync_at": "2026-09-22T05:30:00Z",
             "tasks": {"BLOCKED-001": {"ops_issue": {"number": 8}}},
         }
-        with mock.patch.object(github_bus, "gh_json", return_value=[]) as gh_json:
+        with mock.patch.object(github_bus, "gh_json", return_value=[[]]) as gh_json:
             github_bus.poll_issue_comments(self.config, bus_state, status, "ajoe734/pantheon")
 
         self.assertEqual(
@@ -404,7 +404,7 @@ class GitHubBusCommandTests(unittest.TestCase):
     def test_the_first_sync_reads_every_comment(self) -> None:
         status = {"tasks": [{"id": "BLOCKED-001", "status": "blocked"}]}
         bus_state = {"processed_comment_ids": [], "tasks": {"BLOCKED-001": {"ops_issue": {"number": 8}}}}
-        with mock.patch.object(github_bus, "gh_json", return_value=[]) as gh_json:
+        with mock.patch.object(github_bus, "gh_json", return_value=[[]]) as gh_json:
             github_bus.poll_issue_comments(self.config, bus_state, status, "ajoe734/pantheon")
 
         self.assertEqual([call.args[0][1] for call in gh_json.call_args_list],
@@ -421,7 +421,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             "processed_comment_ids": [],
             "tasks": {"DONE-001": {"ops_issue": {"number": 7}}, "BLOCKED-001": {"ops_issue": {"number": 8}}},
         }
-        with mock.patch.object(github_bus, "gh_json", return_value=[]) as gh_json:
+        with mock.patch.object(github_bus, "gh_json", return_value=[[]]) as gh_json:
             github_bus.poll_issue_comments(self.config, bus_state, status, "ajoe734/pantheon")
 
         self.assertEqual([call.args[0][1] for call in gh_json.call_args_list],
@@ -1543,7 +1543,8 @@ class FakeGitHub:
                 raise github_bus.GitHubBusError("HTTP 502")
             return ok([{"jobs": self.jobs[run_id]}])
         if path.endswith("/reviews?per_page=100"):
-            return ok([])
+            assert args[2:] == ["--paginate", "--slurp"]
+            return ok([[]])
         raise AssertionError(f"Unexpected GitHub call: {args}")
 
     def dispatch(self, args):
@@ -4590,17 +4591,25 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         if args[:2] == ["issue", "comment"]:
             self.posted.append((int(args[2]), args[-1]))
             return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+        if args[:2] == ["pr", "edit"]:
+            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
         for hub in self.hubs.values():
             rows = {f"/pulls/{hub.number}/reviews?": hub.reviews, f"/issues/{hub.number}/comments?": hub.comments}
             for part, value in rows.items():
                 if part in path:
-                    return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(value), "")
+                    return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(self.pages(value, args)), "")
             if ((args[0] == "pr" and args[2] == str(hub.number))
                     or args[-1] == f"ref={hub.pr['headRefName']}" or path.endswith("filter=latest&per_page=100")
                     or f"head_sha={hub.pr['headRefOid']}" in path):
                 hub.now = self.now
                 return hub.gh(args, **kwargs)
         raise AssertionError(f"Unexpected GitHub call: {args}")
+
+    @staticmethod
+    def pages(rows, args):
+        """GitHub gives 100 rows a page, and only the first page unless it is asked for all of them."""
+        pages = [rows[start:start + 100] for start in range(0, len(rows), 100)] or [[]]
+        return pages if "--paginate" in args else pages[0]
 
     def board_entry(self, executor, command, args):
         """The entry every bus write shares, just before the board lock is taken.
@@ -4637,7 +4646,10 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         return json.loads((self.root / "bus.json").read_text())
 
     def call(self, name, command, *args, actor, **env):
-        with mock.patch.object(self, "by_test", True):
+        with mock.patch.object(self, "by_test", True), mock.patch.dict(os.environ):
+            # Another process: the environment of the bus's own write in progress is not its own.
+            for key in [key for key in os.environ if key.startswith(("CANDIDATE_", "CI_", "EXPECTED_", "MERGE_", "PR_", "REVIEWED_"))]:
+                del os.environ[key]
             result = run_task_board_command(self.config, command, [name, *args], environ={"AI_NAME": actor, **env})
         self.assertTrue(result.ok, result.error)
 
@@ -5661,6 +5673,387 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
         self.offline = None
         self.assertIsNone(self.round(301))
         self.assertEqual(len(self.events("note")), 1)
+
+    def green(self, name="MIDDLE"):
+        self.hubs[name].add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+
+    def rebind(self):
+        """The board's own way to name another PR for the same candidate and generation."""
+        old = self.hubs["MIDDLE"]
+        old.pr["state"] = "CLOSED"
+        old.runs[:] = [run for run in old.runs if run["pull_requests"] != [{"number": old.number}]]
+        self.hubs["OLD"] = old
+        self.hubs["MIDDLE"] = CardPR(8, old.pr["headRefOid"], old.pr["headRefName"], old)
+        self.hubs["MIDDLE"].quick_run()
+        self.bind(8)
+
+    def bind(self, number):
+        before = self.card("MIDDLE")["candidate_generation"]
+        self.call("MIDDLE", "reconcile-candidate", "new PR", actor="Supervisor",
+                  PR_URL=f"https://github.com/{FakeGitHub.REPO}/pull/{number}")
+        self.assertEqual(self.card("MIDDLE")["candidate_generation"], before)
+
+    def unbound(self):
+        """MIDDLE's handoff named no PR; the bus finds #6 by its branch and never writes it to the board."""
+        self.edit("MIDDLE", pr_url="")
+        self.config["github_bus"]["candidate_reconcile_enabled"] = False
+        found = {**self.hubs["MIDDLE"].pr, "number": 6}
+        for name, value in (("find_existing_pr", found), ("branch_has_diff", True), ("build_template_body", "body")):
+            self.enterContext(mock.patch.object(github_bus, name, return_value=value))
+        self.enterContext(mock.patch.object(github_bus, "sync_optional_pr_metadata"))
+
+    def test_a_review_never_applies_once_the_card_names_another_pr(self):
+        commands = {"CHANGES_REQUESTED": "reopen", "APPROVED": "approve", "COMMENTED": "note"}
+        for (state, command), bound in itertools.product(commands.items(), (True, False)):
+            with self.subTest(state, bound=bound):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                if not bound:
+                    self.unbound()
+                self.review("MIDDLE", 70, state)
+                before = self.card("MIDDLE")
+                done = self.once(command, self.rebind)
+                for _ in range(3):
+                    self.assertIsNone(self.round())
+                    card = self.card("MIDDLE")
+                    self.assertEqual((card["status"], card["candidate_sha"], card["candidate_generation"], card["pr_url"]),
+                                     ("review", before["candidate_sha"], before["candidate_generation"],
+                                      self.hubs["MIDDLE"].pr["url"]))
+                    self.assertNotIn("reviewed_sha", card)
+                self.assertTrue(done)
+                self.assertEqual(self.events("note", "reopen"), [])
+                self.review("MIDDLE", 71, "CHANGES_REQUESTED")
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], "in_progress")
+
+    def test_a_review_still_applies_when_the_card_was_just_bound_to_that_same_pr(self):
+        for state, command in (("CHANGES_REQUESTED", "reopen"), ("APPROVED", "approve")):
+            with self.subTest(state):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.unbound()
+                self.review("MIDDLE", 70, state)
+                done = self.once(command, lambda: self.bind(6))
+                self.assertIsNone(self.round())
+                self.assertTrue(done)
+                self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+                self.assertEqual(self.events("github_review_not_applied"), [])
+
+    def test_no_other_write_decided_on_the_previous_pr_reaches_the_card(self):
+        """CI evidence, a moved head, the branch reason and an issue command."""
+        for case in ("evidence", "head", "reason", "command"):
+            with self.subTest(case):
+                self.build()
+                self.hand_off_all("codex2/middle" if case == "reason" else None,
+                                  "review" if case == "command" else "integrating")
+                command = {"reason": "note", "command": "approve"}.get(case, "reconcile-candidate")
+                if case == "command":
+                    self.assertIsNone(self.round())
+                    self.comment("MIDDLE", 80, "/approve")
+                before, head = self.card("MIDDLE"), self.hubs["MIDDLE"].pr["headRefOid"]
+                if case == "head":
+                    self.hubs["MIDDLE"].pr["headRefOid"] = self.commit()
+
+                def rebind():
+                    self.hubs["MIDDLE"].pr["headRefOid"] = head
+                    self.rebind()
+                    if case == "reason":
+                        self.hubs["MIDDLE"].pr["headRefName"] = "codex2/middle"
+
+                done = self.once(command, rebind)
+                self.assertIsNone(self.round())
+                self.assertTrue(done)
+                card = self.card("MIDDLE")
+                self.assertEqual((card["status"], card["pr_url"], card["candidate_sha"], card.get("reviewed_sha")),
+                                 (before["status"], self.hubs["MIDDLE"].pr["url"], head, before.get("reviewed_sha")))
+                self.assertNotIn("PR #6 is on branch", card["next"])
+                refused = [row["operation"] for row in self.events("github_board_update_refused")]
+                self.assertEqual(refused, ["/approve"] if case == "command" else [])
+
+    def test_reviews_read_from_the_previous_pr_do_not_release_the_new_one(self):
+        """The card names another PR after its reviews were read, just before the check, or during the premerge test."""
+        for green, moment in itertools.product((True, False), ("reviews", "last look", "premerge")):
+            if moment == "premerge" and not green:
+                continue
+            with self.subTest(green=green, moment=moment):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all()
+                done, looks = [], []
+
+                def switch():
+                    if not done:
+                        done.append(True)
+                        self.rebind()
+                        self.review("MIDDLE", 71, "CHANGES_REQUESTED")
+
+                def watch(args):
+                    if moment == "reviews" and "/pulls/7/reviews" in args[1]:
+                        switch()
+                    return False
+
+                def check(repo, observation, _check=github_bus.candidate_check_status):
+                    # Two looks reconcile; the third is the last one before the check or the merge.
+                    if observation["url"].endswith("/6"):
+                        looks.append(True)
+                        if moment == "last look" and len(looks) == 3:
+                            switch()
+                    return _check(repo, observation)
+
+                def premerge(_config, sha):
+                    if moment == "premerge" and sha == self.hubs["MIDDLE"].pr["headRefOid"]:
+                        switch()
+                    return True, "suite passed"
+
+                self.offline = watch
+                with (mock.patch.object(github_bus, "candidate_check_status", side_effect=check),
+                      mock.patch.object(github_bus, "integrates_cleanly_with_dev", side_effect=premerge)):
+                    self.assertIsNone(self.round())
+                    self.assertTrue(done)
+                    self.assert_middle_waits(status="integrating", pr_url=self.hubs["MIDDLE"].pr["url"])
+                    self.assertIsNone(self.round())
+                self.assert_middle_waits("review:71", status="in_progress")
+
+    def test_a_new_pr_without_objections_is_released_after_its_own_reviews_were_read(self):
+        for green in (True, False):
+            with self.subTest(green=green):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all()
+
+                def watch(args):
+                    if "/pulls/7/reviews" in args[1] and "OLD" not in self.hubs:
+                        self.rebind()
+                    return False
+
+                self.offline = watch
+                self.assertIsNone(self.round())
+                self.assert_other_cards_were_served()
+                self.assertIsNone(self.round())
+                self.assertEqual(self.merged(), ["FIRST", "MIDDLE"] if green else ["FIRST"])
+                self.assertEqual(self.dispatched().count("MIDDLE"), 0 if green else 1)
+
+    def test_a_change_request_on_a_later_page_comes_before_the_check_and_the_merge(self):
+        for green in (True, False):
+            with self.subTest(green=green):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all()
+                for review_id in range(100, 200):
+                    self.review("MIDDLE", review_id, "DISMISSED")
+                self.review("MIDDLE", 200, "CHANGES_REQUESTED")
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], "in_progress")
+                self.assert_other_cards_were_served()
+
+    def test_reviews_that_were_not_read_completely_release_nothing(self):
+        for green, answer in itertools.product((True, False), ("next page fails", {"message": "Bad"}, [[], {"message": "Bad"}], [])):
+            with self.subTest(green=green, answer=answer):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all()
+                self.review("MIDDLE", 70, "CHANGES_REQUESTED")
+                read = github_bus.gh_json
+
+                def incomplete(args):
+                    if "/pulls/6/reviews" not in args[1]:
+                        return read(args)
+                    if isinstance(answer, str):
+                        raise github_bus.GitHubBusError("HTTP 502 on page 2")
+                    return answer
+
+                with mock.patch.object(github_bus, "gh_json", side_effect=incomplete):
+                    for _ in range(2):
+                        error = self.round(301)
+                        self.assertNotIn("MIDDLE", self.merged() + self.dispatched())
+                        self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+                        self.assertEqual(self.bus_state()["processed_review_ids"], [])
+                        if isinstance(answer, str):
+                            self.assertIn("HTTP 502 on page 2", error)
+                        else:
+                            self.assert_other_cards_were_served()
+                self.assertIsNone(self.round(301))
+                self.assert_middle_waits("review:70", status="in_progress")
+
+    def test_a_pending_review_counts_once_it_is_submitted(self):
+        for green in (True, False):
+            with self.subTest(green=green):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all(middle_status="review")
+                self.review("MIDDLE", 70, "PENDING")
+                self.assertIsNone(self.round())
+                self.assertEqual(self.bus_state()["processed_review_ids"], [])
+                self.approve("MIDDLE")
+                self.hubs["MIDDLE"].reviews[0]["state"] = "CHANGES_REQUESTED"
+                self.assertIsNone(self.round())
+                self.assert_middle_waits("review:70", status="in_progress")
+
+    def test_a_used_review_stays_used_after_the_shared_list_dropped_it(self):
+        """Also one that only the shared list knows, as written by the version before this one."""
+        for state, known in itertools.product(("APPROVED", "CHANGES_REQUESTED", "COMMENTED"), ("card", "shared list")):
+            with self.subTest(state, known=known):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.review("MIDDLE", 70, state)
+                self.assertIsNone(self.round())
+                self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+                if known == "shared list":
+                    saved = self.bus_state()
+                    saved["tasks"]["MIDDLE"].pop("handled", None)
+                    (self.root / "bus.json").write_text(json.dumps(saved))
+                    self.handoff("MIDDLE")
+                    self.assertIsNone(self.round())
+                if self.card("MIDDLE")["status"] != "in_progress":
+                    self.call("MIDDLE", "reopen", "Another look", actor="Codex2")
+                with mock.patch.object(github_bus, "MAX_PROCESSED_IDS", 3):
+                    for review_id in range(100, 104):
+                        self.review("LAST", review_id, "DISMISSED")
+                    self.assertIsNone(self.round())
+                    self.assertNotIn("review:70", self.bus_state()["processed_review_ids"])
+                    self.handoff("MIDDLE", message="Second candidate")
+                    for _ in range(2):
+                        self.assertIsNone(self.round())
+                        card = self.card("MIDDLE")
+                        self.assertEqual((card["status"], card["next"].startswith("GitHub PR")), ("review", False))
+                    self.review("MIDDLE", 71, state)
+                    self.assertIsNone(self.round())
+                    self.assertEqual(self.card("MIDDLE")["status"], self.REVIEW_RESULTS[state])
+                    self.assertIn("review:71", self.bus_state()["processed_review_ids"])
+
+    def test_a_used_issue_command_stays_used_after_the_shared_list_dropped_it(self):
+        self.hand_off_all(middle_status="review")
+        self.round()
+        self.comment("MIDDLE", 80, "/approve")
+        self.assertIsNone(self.round())
+        self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+        with mock.patch.object(github_bus, "MAX_PROCESSED_IDS", 3):
+            for comment_id in range(100, 104):
+                self.hubs["MIDDLE"].comments.append({"id": comment_id, "body": "Thanks", "user": {"login": "human"}})
+            for _ in range(3):
+                self.assertIsNone(self.round())
+        self.assertNotIn("issue:80", self.bus_state()["processed_comment_ids"])
+        self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+        self.assertEqual(len(self.posted), 1)
+
+    def failing_save(self, times):
+        """The board's save fails after its log line was written, for MIDDLE's first `times` branch reasons."""
+        path = Path(self.config["paths"]["status_file"]).resolve().parent
+        module = github_bus._load_task_board_module(path, github_bus.TASK_BOARD_SCRIPT)
+        write, failed = module.write_current_work, []
+
+        def save(state, logs):
+            card = next(row for row in state["tasks"] if row["id"] == "MIDDLE")
+            if "is on branch" in card["next"] and len(failed) < times:
+                failed.append(True)
+                raise OSError(28, "No space left on device")
+            return write(state, logs)
+
+        self.enterContext(mock.patch.object(module, "write_current_work", side_effect=save))
+        return failed
+
+    def test_a_rolled_back_reason_is_put_on_the_card_later_without_a_second_log_line(self):
+        for times, offline in ((1, False), (4, False), (1, True)):
+            with self.subTest(times=times, offline=offline):
+                self.build()
+                self.hand_off_all("codex2/middle")
+                failed = self.failing_save(times)
+                if offline:
+                    self.offline = lambda args: "/pulls/7/reviews" in args[1]
+                    self.round()
+                    self.offline = None
+                for _ in range(5):
+                    self.assertIsNone(self.round(301))
+                self.assertEqual(len(failed), times)
+                self.assert_reason_on_card_and_logged_once("Reviewed this SHA")
+                self.assertEqual(len(self.events("note")), 1)
+                self.assert_refused_once("note-branch-mismatch")
+                self.assert_other_cards_were_served()
+                # A later loss of the reason is a new event and is logged as such.
+                self.call("MIDDLE", "note", "Fresh finding", actor="Codex2")
+                self.assertIsNone(self.round())
+                self.assert_reason_on_card_and_logged_once("Fresh finding")
+                self.assertEqual(len(self.events("note")), 3)
+
+    def test_a_reply_is_looked_up_on_every_page_before_it_is_posted_again(self):
+        for done, taken in itertools.product((False, True), (True, False)):
+            with self.subTest(done=done, taken=taken):
+                self.build()
+                self.hand_off_all(middle_status="review")
+                self.round()
+                self.comment("MIDDLE", 80, "/status")
+                comments = self.hubs["MIDDLE"].comments
+                for comment_id in range(100, 199):
+                    comments.append({"id": comment_id, "body": "Thanks", "user": {"login": "human"}})
+
+                def fail(_repo, _number, body):
+                    if taken:
+                        comments.append({"id": 200, "body": body, "user": {"login": "bot"}})
+                    raise github_bus.GitHubBusOffline("timed out")
+
+                with mock.patch.object(github_bus, "post_issue_comment", side_effect=fail):
+                    self.round()
+                if done:
+                    self.edit("MIDDLE", status="done")
+                # An answer that is not a complete list proves nothing, so nothing is posted on it.
+                read = github_bus.gh_json
+                partial = lambda args: [comments[:100], None] if "/issues/6/comments" in args[1] else read(args)
+                with mock.patch.object(github_bus, "gh_json", side_effect=partial):
+                    self.assertIsNone(self.round(301))
+                self.assertEqual((self.posted, len(self.bus_state()["pending_replies"])), ([], 1))
+                for _ in range(2):
+                    self.assertIsNone(self.round(301))
+                self.assertEqual([number for number, _ in self.posted], [] if taken else [6])
+                self.assertEqual(self.bus_state()["pending_replies"], [])
+
+    def test_a_branch_seen_wrong_only_at_the_last_look_is_said_in_that_round(self):
+        for green in (True, False):
+            with self.subTest(green=green):
+                self.build()
+                if green:
+                    self.green()
+                self.hand_off_all()
+                hub, seen = self.hubs["MIDDLE"], []
+
+                def view(args):
+                    if args[:3] == ["pr", "view", "6"]:
+                        seen.append(args)
+                        if len(seen) == 4:
+                            hub.pr["headRefName"] = "other/middle"
+                    return False
+
+                self.offline = view
+                for _ in range(3):
+                    self.assertIsNone(self.round())
+                    self.assert_other_cards_were_served()
+                    self.assertEqual(self.card("MIDDLE")["next"].count("PR #6 is on branch other/middle"), 1)
+                    self.assertEqual(len(self.events("note")), 1)
+                hub.pr["headRefName"] = "claude/middle"
+                self.assertIsNone(self.round())
+                self.assertEqual(self.merged(), ["FIRST", "MIDDLE"] if green else ["FIRST"])
+                self.assertEqual(self.dispatched().count("MIDDLE"), 0 if green else 1)
+
+    def test_an_approval_the_card_no_longer_takes_keeps_its_text(self):
+        self.hand_off_all(middle_status="review")
+        self.review("MIDDLE", 70, "CHANGES_REQUESTED", body="First finding")
+        self.review("MIDDLE", 71, "APPROVED", body="second details")
+        for _ in range(2):
+            self.assertIsNone(self.round())
+        self.assertEqual(self.card("MIDDLE")["status"], "in_progress")
+        message, = [row["message"] for row in self.events("github_review_not_applied")]
+        for part in ("APPROVED", "@human", "second details"):
+            self.assertIn(part, message)
+        # Nor does the card show the text of an approval it does take.
+        self.handoff("MIDDLE")
+        self.review("MIDDLE", 72, "APPROVED", body="third details")
+        self.assertIsNone(self.round())
+        self.assertEqual(self.card("MIDDLE")["status"], "integrating")
+        self.assertIn("third details", self.events("github_candidate_approved")[0]["message"])
 
 
 if __name__ == "__main__":

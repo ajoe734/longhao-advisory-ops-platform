@@ -125,6 +125,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("candidate_branch_hold"),
                 entry.get("board_refusals"),
                 entry.get("review_attempts"),
+                entry.get("handled"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -134,6 +135,23 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     state["processed_comment_ids"] = state.get("processed_comment_ids", [])[-MAX_PROCESSED_IDS:]
     state["processed_webhook_deliveries"] = state.get("processed_webhook_deliveries", [])[-MAX_PROCESSED_IDS:]
     persist_bus_state(config, state)
+
+
+def already_handled(entry: dict[str, Any], processed: list[str], key: str) -> bool:
+    """Whether this review or issue command was used up before, however long ago.
+
+    `processed` is shared by all cards and drops its oldest keys, so each card
+    keeps its own as well: its PR or issue can be read again at any later time.
+    """
+    if key in processed:
+        remember_handled(entry, key)
+        return True
+    return key in entry.get("handled", ())
+
+
+def remember_handled(entry: dict[str, Any], key: str) -> None:
+    if key not in entry.setdefault("handled", []):
+        entry["handled"].append(key)
 
 
 def trim_text(value: str | None, limit: int = 400) -> str:
@@ -830,13 +848,14 @@ def run_ai_status(
     extra_env: dict[str, str] | None = None,
     expected: dict[str, str | frozenset[str]] | None = None,
     compose: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
+    on_logged: Callable[[], None] | None = None,
 ) -> None:
     env: dict[str, str] = {}
     if actor:
         env["AI_NAME"] = actor
     env.update({key: value for key, value in (extra_env or {}).items() if value})
     if expected is not None:
-        run_card_transaction(config, command, target, message, env, expected, compose)
+        run_card_transaction(config, command, target, message, env, expected, compose, on_logged)
         return
     result = run_task_board_command(
         config,
@@ -856,6 +875,7 @@ def run_card_transaction(
     environ: dict[str, str],
     expected: dict[str, str | frozenset[str]],
     compose: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
+    on_logged: Callable[[], None] | None = None,
 ) -> None:
     """Run a board command only if the card still has the `expected` field values.
 
@@ -863,7 +883,9 @@ def run_card_transaction(
     The board itself checks a generation only for `reconcile-candidate`. For the
     other commands the check runs with the board's own handler: same executor,
     same lock, same save. No other writer can get in between. `compose` builds
-    the message from the locked card and returns (activity log text, `next`).
+    the message from the locked card and returns (activity log text, `next`);
+    without a log text only `next` is written. `on_logged` runs once the log
+    line exists: a save that fails after it rolls back the card, not the log.
     """
     paths = config.get("paths") or {}
     environ = dict(environ)
@@ -879,7 +901,7 @@ def run_card_transaction(
             card = next((row for row in state.get("tasks", []) if row.get("id") == task_id), None)
             moved = [
                 key for key, value in expected.items()
-                if str((card or {}).get(key) or "") not in (value if isinstance(value, frozenset) else {value})
+                if card_value(card or {}, key) not in (value if isinstance(value, frozenset) else {value})
             ]
             if card is None or moved:
                 raise CardChanged(f"{task_id} changed before `{command}`: {', '.join(moved) or 'card not found'}")
@@ -887,8 +909,13 @@ def run_card_transaction(
                 return handler(state, args)
             logged, text = compose(card)
             validate_next_text(text)
+            if not logged:
+                card.update(next=text, last_update=module.iso_now())
+                return None
             result = handler(state, [task_id, logged])
             card["next"] = text
+            if on_logged:
+                on_logged()
             return result
 
         executor = module._StatusCommandExecutor(replace(runtime, mutation_commands={command: on_expected_card}))
@@ -906,9 +933,25 @@ def candidate_identity(task: dict[str, Any]) -> dict[str, str]:
     return {key: str(task.get(key) or "") for key in ("candidate_sha", "candidate_generation")}
 
 
-def expected_card(task: dict[str, Any], *fields: str) -> dict[str, str]:
-    """The field values a write was decided on, for `run_card_transaction`."""
-    return {key: str(task.get(key) or "") for key in ("candidate_sha", "candidate_generation", "candidate_branch", *fields)}
+def card_value(task: dict[str, Any], key: str) -> str:
+    """One field as text; `pr` is the number of the PR the card names, or empty."""
+    if key == "pr":
+        return str(parse_number_from_url(str(task.get("pr_url") or "").strip()) or "")
+    return str(task.get(key) or "")
+
+
+def expected_card(task: dict[str, Any], *fields: str, number: int | None = None) -> dict[str, str | frozenset[str]]:
+    """The field values a write was decided on, for `run_card_transaction`.
+
+    The board can name another PR without a new generation. A write decided on
+    PR `number` also fits a card that named no PR then and names this one now.
+    """
+    expected: dict[str, str | frozenset[str]] = {
+        key: card_value(task, key) for key in ("candidate_sha", "candidate_generation", "candidate_branch", "pr", *fields)
+    }
+    if number and not expected["pr"]:
+        expected["pr"] = frozenset({"", str(number)})
+    return expected
 
 
 def is_same_candidate(record: dict[str, Any] | None, task: dict[str, Any]) -> bool:
@@ -935,16 +978,18 @@ def branch_on_hold(entry: dict[str, Any], task: dict[str, Any]) -> bool:
 def candidate_on_hold(bus_state: dict[str, Any], task: dict[str, Any]) -> bool:
     """Whether this candidate may neither get a full check nor be merged now.
 
-    Once the reviews of a round were polled, a candidate whose own reviews were
-    not read and settled in it waits for the next round: a change request may be
-    among them.
+    Once the reviews of a round were polled, a candidate whose own reviews, on
+    the PR the card names now, were not read and settled in it waits for the
+    next round: a change request may be among them.
     A refused reopen or reconcile means the board does not show yet what GitHub
     says about this candidate, so its recorded approval and CI cannot be used.
     """
     entry = task_bus_entry(bus_state, str(task["id"]))
     reviews_read = bus_state.get("reviews_read")
-    if reviews_read is not None and not is_same_candidate(reviews_read.get(str(task["id"])), task):
-        return True
+    if reviews_read is not None:
+        read = reviews_read.get(str(task["id"]))
+        if not is_same_candidate(read, task) or read["pr"] != reviewed_pr_number(entry, task):
+            return True
     return branch_on_hold(entry, task) or any(
         board_refused(entry, task, operation)
         and (refusal.get("command") == "reopen" or operation in {"reconcile-candidate", "invalidate-candidate"})
@@ -956,21 +1001,27 @@ def update_card(
     config: dict[str, Any],
     bus_state: dict[str, Any],
     task: dict[str, Any],
+    number: int,
     command: str,
     message: str,
     *,
     operation: str,
+    status: str | frozenset[str] | None = None,
     **options: Any,
 ) -> bool | None:
     """Run one card's board transaction; a refusal stops this card, never the round.
 
-    False is a refusal, None a card that was no longer as `expected`.
+    False is a refusal. None is a card that no longer is the candidate on PR
+    `number` this write was decided on, or no longer in the given `status`.
     The refusal is logged once per operation, candidate and reason. Only the
     board's own answer is contained here: GitHubBusOffline still ends the round.
     """
     entry = task_bus_entry(bus_state, str(task["id"]))
+    expected = expected_card(task, number=number)
+    if status is not None:
+        expected["status"] = status
     try:
-        run_ai_status(config, command, str(task["id"]), message, **options)
+        run_ai_status(config, command, str(task["id"]), message, expected=expected, **options)
     except CardChanged:
         # Not a refusal: the next round decides again on the card as it is then.
         return None
@@ -1061,7 +1112,9 @@ def note_candidate_branch_mismatch(
     The frozen handoff branch is never replaced by the observed one: only a new
     handoff changes it. The activity log gets the reason once per candidate,
     generation and pair of branches. An approval or note replaces `next`; the
-    reason then goes back above that text without being logged again.
+    reason then goes back above that text without being logged again. A save
+    that failed after the log line leaves `unsaved`: the retry only has to
+    write the card.
     """
     entry = task_bus_entry(bus_state, str(task["id"]))
     branch, pr_branch = str(task["candidate_branch"]), str(observation["headRefName"])
@@ -1078,6 +1131,7 @@ def note_candidate_branch_mismatch(
     if reason in str(task.get("next") or ""):
         entry["candidate_branch_mismatch"] = {**mismatch, "reason": reason}
         remember_branches_logged(entry, task, branch, pr_branch)
+        entry["branches_logged"].pop("unsaved", None)
         return not already_logged
 
     def compose(card: dict[str, Any]) -> tuple[str, str]:
@@ -1088,17 +1142,24 @@ def note_candidate_branch_mismatch(
         if len(text) > MAX_NEXT_CHARACTERS:
             cut = f" [...] Full text: activity log of {task['id']}, {card.get('last_update')}."
             text = text[: MAX_NEXT_CHARACTERS - len(cut)] + cut
+        if already_logged and entry["branches_logged"].get("unsaved") == [branch, pr_branch]:
+            return "", text
         if already_logged:
             return f"PR #{number} is still not on the handoff branch; put the reason logged earlier back on the card.", text
         return text, text
 
+    def on_logged() -> None:
+        remember_branches_logged(entry, task, branch, pr_branch)
+        entry["branches_logged"]["unsaved"] = [branch, pr_branch]
+        persist_bus_state(config, bus_state)
+
     if not update_card(
-        config, bus_state, task, "note", reason, operation="note-branch-mismatch", actor="Supervisor",
-        expected=expected_card(task, "status"), compose=compose,
+        config, bus_state, task, number, "note", reason, operation="note-branch-mismatch", actor="Supervisor",
+        status=str(task.get("status") or ""), compose=compose, on_logged=on_logged,
     ):
         return False
     entry["candidate_branch_mismatch"] = {**mismatch, "reason": reason}
-    remember_branches_logged(entry, task, branch, pr_branch)
+    entry["branches_logged"].pop("unsaved", None)
     return True
 
 
@@ -1140,6 +1201,14 @@ def _api_rows(path: str, key: str) -> list[dict[str, Any]]:
     if not pages or any(not isinstance(page, dict) or not isinstance(page.get(key), list) for page in pages):
         raise GitHubBusError(f"GitHub did not return {key}")
     return [row for page in pages for row in page[key]]
+
+
+def _api_list(path: str) -> list[dict[str, Any]] | None:
+    """All pages of a list; None when GitHub's answer is not a complete one. A page that fails raises."""
+    pages = gh_json(["api", path, "--paginate", "--slurp"])
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        return None
+    return [row for page in pages for row in page]
 
 
 def workflow_runs_for_head(repo: str, head: str) -> list[dict[str, Any]]:
@@ -1983,11 +2052,12 @@ def candidate_pr_for_task(
 def approved_candidate_still_current(
     config: dict[str, Any],
     task: dict[str, Any],
+    number: int,
     *,
     ci_statuses: set[str] | frozenset[str] | None = None,
     full_check_statuses: set[str] | frozenset[str] | None = None,
 ) -> tuple[bool, str]:
-    """Re-read the board to verify an approved candidate is still current."""
+    """Re-read the board to verify an approved candidate is still current on PR `number`."""
     candidate_sha = str(task.get("candidate_sha") or "").strip()
     candidate_generation = str(task.get("candidate_generation") or "").strip()
     candidate_branch = str(task.get("candidate_branch") or "").strip()
@@ -2018,6 +2088,7 @@ def approved_candidate_still_current(
         or str(fresh_task.get("reviewed_sha") or "").strip() != candidate_sha
         or str(fresh_task.get("candidate_generation") or "").strip() != candidate_generation
         or str(fresh_task.get("candidate_branch") or "").strip() != candidate_branch
+        or card_value(fresh_task, "pr") not in {card_value(task, "pr"), str(number)}
         or (
             ci_statuses is not None
             and (
@@ -2030,7 +2101,7 @@ def approved_candidate_still_current(
             and str(fresh_task.get("full_check_status") or "") not in full_check_statuses
         )
     ):
-        return False, f"Candidate {candidate_sha[:12]} approval, generation, or CI changed on the board; stopping."
+        return False, f"Candidate {candidate_sha[:12]} approval, generation, PR, or CI changed on the board; stopping."
     return True, ""
 
 
@@ -2070,7 +2141,7 @@ def invalidate_approved_candidate_on_head_change(
     head_sha = trusted_new_candidate_head(task, observation)
     if not head_sha:
         return False
-    still_current, _ = approved_candidate_still_current(config, task)
+    still_current, _ = approved_candidate_still_current(config, task, number)
     if not still_current:
         return False
     candidate_sha = str(task.get("candidate_sha") or "").strip()
@@ -2082,6 +2153,7 @@ def invalidate_approved_candidate_on_head_change(
         config,
         bus_state,
         task,
+        number,
         "reconcile-candidate",
         (
             f"PR #{number} head moved from approved candidate {candidate_sha[:12]} "
@@ -2265,6 +2337,7 @@ def reconcile_candidate_lifecycle(
             config,
             bus_state,
             task,
+            number,
             "reconcile-candidate",
             message,
             operation="reconcile-candidate",
@@ -2487,11 +2560,12 @@ def request_full_checks(
             if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
                 changed = True
             continue
-        if (
-            str(observation.get("state") or "").upper() != "OPEN"
-            or not branch
-            or observation.get("headRefName") != branch
-        ):
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        if not candidate_branch_confirmed(config, entry, task, number, observation):
+            if branch and observation.get("headRefName"):
+                changed = note_candidate_branch_mismatch(config, bus_state, task, number, observation) or changed
+            continue
+        if str(observation.get("state") or "").upper() != "OPEN":
             continue
         checks = candidate_check_status(repo, observation)
         full = checks["full"]
@@ -2506,6 +2580,7 @@ def request_full_checks(
         still_current, stale_reason = approved_candidate_still_current(
             config,
             task,
+            number,
             ci_statuses={"queued", "running"},
             full_check_statuses={*RETRYABLE_FULL_CHECKS, "requested"},
         )
@@ -2519,7 +2594,6 @@ def request_full_checks(
                 },
             )
             continue
-        entry = task_bus_entry(bus_state, str(task["id"]))
         requests = full_check_requests(entry, task)
         now = _iso_now_dt()
         reason = f"approved; {full['detail']}" if full["detail"] else "approved"
@@ -2569,7 +2643,7 @@ def request_full_checks(
                 if candidate_generation:
                     extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
                 changed = update_card(
-                    config, bus_state, task, "reconcile-candidate", trim_text(message, 1500),
+                    config, bus_state, task, number, "reconcile-candidate", trim_text(message, 1500),
                     operation="full-check-exhausted", actor="Supervisor", extra_env=extra_env,
                 ) or changed
                 continue
@@ -2594,6 +2668,7 @@ def request_full_checks(
         still_current, stale_reason = approved_candidate_still_current(
             config,
             task,
+            number,
             ci_statuses={"queued", "running"},
             full_check_statuses={*RETRYABLE_FULL_CHECKS, "requested"},
         )
@@ -2723,6 +2798,7 @@ def request_candidate_auto_merge(
             still_current, stale_reason = approved_candidate_still_current(
                 config,
                 task,
+                number,
                 ci_statuses={"success"},
                 full_check_statuses={"success"},
             )
@@ -3003,8 +3079,8 @@ def post_replies(
         try:
             if look_first:
                 since = comment_poll_since({"last_sync_at": reply["queued_at"]})
-                comments = gh_json(["api", f"repos/{repo}/issues/{reply['issue']}/comments?per_page=100&since={since}"])
-                if not isinstance(comments, list):
+                comments = _api_list(f"repos/{repo}/issues/{reply['issue']}/comments?per_page=100&since={since}")
+                if comments is None:
                     raise GitHubBusError(f"GitHub did not return the comments of issue #{reply['issue']}")
                 if reply_on_github(reply, comments):
                     pending.remove(reply)
@@ -3101,6 +3177,7 @@ def queue_resume_for_agent(config: dict[str, Any], status: dict[str, Any], agent
 # 2026-09-22, ~2s each, inside the supervisor tick. That was the 104s stall the
 # loop showed every poll interval, with nothing to act on at the end of it.
 REVIEW_POLL_STATUSES = frozenset({"review", "integrating", "acceptance"})
+SUBMITTED_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"})
 
 
 COMMENT_POLL_SINCE_MARGIN = timedelta(minutes=10)
@@ -3141,8 +3218,8 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
         # Look back to the first attempt: GitHub may have taken a reply that timed out here.
         starts = [since, *(comment_poll_since({"last_sync_at": reply["queued_at"]}) for reply in waiting)]
         since_query = f"&since={min(starts)}" if since else ""
-        comments = gh_json(["api", f"repos/{repo}/issues/{number}/comments?per_page=100{since_query}"])
-        if not isinstance(comments, list):
+        comments = _api_list(f"repos/{repo}/issues/{number}/comments?per_page=100{since_query}")
+        if comments is None:
             continue
         for reply in [row for row in waiting if reply_on_github(row, comments)]:
             waiting.remove(reply)
@@ -3155,7 +3232,7 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             if comment_id is None:
                 continue
             key = comment_key("issue", comment_id)
-            if key in processed:
+            if key in processed or key in entry.get("handled", ()):
                 continue
             body = comment.get("body") or ""
             if COMMENT_MARKER in body:
@@ -3172,6 +3249,7 @@ def poll_issue_comments(config: dict[str, Any], bus_state: dict[str, Any], statu
             # Consume the command before it runs: when only the reply fails, the
             # next round must not apply it a second time.
             processed.append(key)
+            remember_handled(entry, key)
             process_issue_command(config, bus_state, status, repo, int(number), task, command, actor, key)
             changed = True
     # Replies on issues that are no longer polled, such as those of a finished card.
@@ -3215,12 +3293,14 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             and not confirmed_now()
         ):
             continue
-        reviews = gh_json(["api", f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
-        if not isinstance(reviews, list):
+        reviews = _api_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+        if reviews is None:
             continue
+        # A pending review was not submitted yet: it is read again until it has its final state.
         reviews = [
             review for review in reviews
-            if review.get("id") is not None and comment_key("review", review["id"]) not in processed
+            if review.get("id") is not None and str(review.get("state") or "").upper() in SUBMITTED_REVIEW_STATES
+            and not already_handled(entry, processed, comment_key("review", review["id"]))
         ]
         # The PR may have moved to another branch since; look again before anything is applied.
         if reviews and not confirmed_now():
@@ -3228,10 +3308,10 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         allowed = allowed_logins(config, task)
         attempts = entry.setdefault("review_attempts", {})
         settled = True
-        expected = {**expected_card(task), "status": REVIEW_POLL_STATUSES}
 
         def consume(key: str) -> None:
             processed.append(key)
+            remember_handled(entry, key)
             attempts.pop(key, None)
             forget_refusal(entry, key)
 
@@ -3242,10 +3322,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 attempt["logged"] = True
                 write_activity_log(config, {"type": "github_review_not_applied", "task_id": task["id"], "candidate_sha": attempt["candidate_sha"], "message": f"Not applied, the card had moved on from candidate {attempt['candidate_sha'][:12]}: {text}", "github_pr": number})
 
-        def apply_review(key: str, command: str, message: str, **options: Any) -> bool:
-            applied = update_card(config, bus_state, task, command, message, operation=key, expected=expected, **options)
+        def apply_review(command: str, message: str, **options: Any) -> bool:
+            applied = update_card(
+                config, bus_state, task, number, command, message, operation=key, status=REVIEW_POLL_STATUSES, **options)
             if applied is None:
-                log_unapplied(key, message)
+                log_unapplied(key, said)
             return bool(applied)
 
         for review in reviews:
@@ -3253,9 +3334,10 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             actor = ((review.get("user") or {}).get("login") or "").strip()
             state_value = str(review.get("state") or "").upper()
             body = trim_text(review.get("body"), 240)
+            said = f"PR #{number} {state_value} by @{actor}. {body}".strip()
             if key in attempts and not is_same_candidate(attempts[key], task):
                 # Tried on an earlier candidate, applied or not; it says nothing about this one.
-                log_unapplied(key, f"PR #{number} {state_value} by @{actor}. {body}".strip())
+                log_unapplied(key, said)
                 consume(key)
                 continue
             if allowed and actor not in allowed:
@@ -3284,21 +3366,19 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 persist_bus_state(config, bus_state)
             if state_value == "APPROVED":
                 if not apply_review(
-                    key,
                     "approve",
                     f"GitHub PR approved via PR #{number} by @{actor}.",
                     actor=str(task.get("reviewer") or "").strip() or None,
                     extra_env={"REVIEWED_SHA": reviewed_sha},
                 ):
                     continue
-                write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}.", "github_pr": number})
+                write_activity_log(config, {"type": "github_candidate_approved", "task_id": task["id"], "message": f"PR #{number} approved by @{actor}. {body}".strip(), "github_pr": number})
                 changed = True
             elif state_value == "CHANGES_REQUESTED":
                 detail = f"GitHub PR requested changes via PR #{number} by @{actor}."
                 if body:
                     detail += f" {body}"
                 if not apply_review(
-                    key,
                     "reopen",
                     detail,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
@@ -3313,7 +3393,6 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 if body:
                     note += f" {body}"
                 if not apply_review(
-                    key,
                     "note",
                     note,
                     actor=str(task.get("reviewer") or task.get("owner") or "").strip() or None,
@@ -3324,7 +3403,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         if not attempts:
             entry.pop("review_attempts")
         if settled:
-            reviews_read[str(task["id"])] = candidate_identity(task)
+            reviews_read[str(task["id"])] = {**candidate_identity(task), "pr": number}
     return changed
 
 
