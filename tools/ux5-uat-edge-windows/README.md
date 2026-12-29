@@ -1,8 +1,59 @@
 # UX5 單畫面探測的代管 Windows Edge 收證
 
+## UX5-UAT-DEV-26 固定版結果
+
+[PR #730](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/730) 的 [run 52534003890，attempt 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/attempts/1) **失敗**。13 案局部通過，1 案工具受阻，沒有可歸類為產品斷言失敗的收據。母卡 `UX5-UAT` 仍未驗收。
+
+- 產品與工具取自 dev #724 `85cef5e973762d90e51454e67bc95c5fff4c9895`。觸發收證的 workflow 提交為 `c435658ea64c19fd5aa11aa530e60ab3eff7d402`。後續回填提交只供交審，與收證提交分開。PR 的 paths 按累計差異判斷，故只排除 #730 從上述提交同步回填的事件，以免重送 14 案。略過不計成功。
+- [逐案 manifest](../../project/ux-v5-evidence/UX5-UAT/windows-85cef5e9-manifest.json) 列工作、原件 ID、壓縮檔摘要、主控台收據摘要、正式重驗命令、斷言及缺口。三個退出碼依序為 run.py、代管 receipt.py、下載後 receipt.py。截圖數依序為 1280、1440、1600，均高 900。
+
+| 案例 | 局部結果 | 退出碼 | 截圖數 |
+| --- | --- | --- | --- |
+| [S00.2](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534446007) | PASS | 0/0/0 | 4/4/4 |
+| [S02.1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445512) | PASS | 0/0/0 | 6/6/6 |
+| [S03.1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445946) | PASS | 0/0/0 | 4/4/4 |
+| [S07.1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445906) | PASS | 0/0/0 | 2/2/2 |
+| [S08.1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534446132) | PASS | 0/0/0 | 6/6/6 |
+| [S09.1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534446243) | PASS | 0/0/0 | 4/4/4 |
+| [S14.2](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445861) | BLOCKED | 2/2/2 | 5/10/5 |
+| [S15.1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534446135) | PASS | 0/0/0 | 5/5/5 |
+| [S15.2](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534446314) | PASS | 0/0/0 | 5/5/5 |
+| [S17.3](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534446030) | PASS | 0/0/0 | 4/4/4 |
+| [S18.3](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445945) | PASS | 0/0/0 | 4/4/4 |
+| [S19.1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445876) | PASS | 0/0/0 | 5/5/5 |
+| [S20.1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445987) | PASS | 0/0/0 | 2/10/2 |
+| [S21.4](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445921) | PASS | 0/0/0 | 5/5/5 |
+
+196 張 PNG 均用正式 `receipt.screenshot` 核對尺寸、結構與 CRC。168 張有收據摘要，S14.2 的 20 張只保留診斷用途。S20.1 另 8 張以主控台 `UC-20-B/C` 的摘要逐張核對。該 1440 補充紀錄顯示底稿回覆遺失後查回 1 筆，同鍵重播仍為 1 筆，另有改善證據退回與重送。這 8 張未列入正式收據，也不折算成流程通過。
+
+### S14.2 工具受阻
+
+[工作 162534445861](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52534003890/job/162534445861) 的 `run.txt` 顯示，1440 的年度邀約要模擬回覆遺失時，`tests/e2e/ux5_uat/service.mjs:463` 的 `route.fetch` 報 `getaddrinfo ENOTFOUND review-due.localhost`。Node 結束，`commands.service=1`，三寬查閱的 `service.json` 仍寫 PASS，缺少 flow。正式驗證因 `browser exit mismatch` 記 BLOCKED，executed=0。工具解析問題接回 UX5-UAT，畫面與業務回歸接回 UX5-SERVICE。
+
+查閱階段各寬寫入數為 0，`service-world.json` 的 flow.http 為空。未證實回覆遺失後查原筆、同鍵重送、412 衝突、結案或重開。S03.1 只在首寬寫一次，S07.1 禁簽，S08.1 重試讀取，S20.1 的 409 是母體不足。這些觀測均無法證明結果未知、重送、版本衝突、權限不足時不重複簽署、出款、交付或開通。16 種組合仍缺命令及副作用計數。
+
+### 重驗與交接
+
+在上述受測提交的乾淨原生工作樹，將 DIR 設為絕對暫存目錄，MANIFEST 指向回填版檔案。逐案自對應 job 主控台核對 `console receipt SHA256`，以 manifest 的 archive_digest 核對下載的 ZIP，解壓到 `$DIR/<案例>/`，逐條執行 recheck。以下以 S14.2 示範下載及列印命令。
+
+```bash
+case_id=S14.2
+id=$(jq -r --arg c "$case_id" '.probes[$c].artifact_id' "$MANIFEST")
+gh api --allow-escape-sequences "repos/{owner}/{repo}/actions/artifacts/$id/zip" > "$DIR/$case_id.zip"
+hash=$(jq -r --arg c "$case_id" '.probes[$c].archive_digest' "$MANIFEST")
+echo "${hash#sha256:}  $DIR/$case_id.zip" | sha256sum -c - && unzip -q "$DIR/$case_id.zip" -d "$DIR/$case_id"
+jq -r --arg c "$case_id" '.probes[$c].recheck' "$MANIFEST"
+```
+
+Claude 待逐張獨審原圖，首輪一併列出缺圖、遮擋、錯頁、斷言與計數問題。正式重驗時以收據狀態和主控台共同判讀，退出 2 也可能是無效原件。本案明確輸出 BLOCKED。代管虛擬機、合成身分與記憶體資料均不構成實體 Windows 桌面或供應商驗收。
+
+以 case_id 回接 [DEV-24 索引](../../project/ux-v5-evidence/UX5-UAT/coverage-index.json) 的責任卡、步驟與要求。355 列中 13 列局部通過、1 列受阻、341 列未跑。manifest 的 not_run 逐條列出 89 個正常流程及其 199 個例外（含阻擋、退回及恢復均待驗）、46 個其他畫面和 [七鏈](../../docs/ux-v5/text/E2E.txt) 的 28 個待跑節點。未借用退款組或舊輪結果。全部 60 畫面仍缺完整三寬、鍵盤、11 狀態和互動規則核對。母卡保留所有相依及兩項正式驗收，待整合至 project/verification.md。
+
+## UX5-UAT-DEV-23 歷史結果
+
 任務 `UX5-UAT-DEV-23`，成果接回原卡 `UX5-UAT`。
 
-**目前結論：14 案中 13 案通過，S20.1 失敗。** S20.1 的三個寬度在瀏覽器內都通過，失敗在探測工具關閉自己的合成服務時逾時。同一受測版的前一輪則正常結束，所以是間歇問題。每案都只是合成資料的局部探測，收據一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不登錄任何母卡驗收。
+**舊版結論：14 案中 13 案通過，S20.1 失敗。** S20.1 的三個寬度在瀏覽器內都通過，失敗在探測工具關閉自己的合成服務時逾時。同一受測版的前一輪則正常結束，所以是間歇問題。每案都只是合成資料的局部探測，收據一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不登錄任何母卡驗收。
 
 ## 執行方式與環境限制
 
@@ -15,7 +66,7 @@
 - 只使用內建合成身分與 127.0.0.1，權限僅 `contents: read`，不使用 secrets。安裝套件時會連線 PyPI 與 npm。
 - 退款組合 S16.2 與 S21.2 已由 `ci.yml` 在 Windows Edge 執行，這裡不重複。
 
-## 逐案結果
+### 舊版逐案結果
 
 [Run 51757558363](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51757558363)，attempt 1，workflow 提交 `2824df0e73fc0f9727fdeebbce8b89d26557d924`。環境為 Windows 10.0.26100（映像 `windows-2025-vs2026` 20261213.340.1）、Edge 159.0.4402.55、Python 3.12、Node 22.23.5、Playwright 1.59.1。
 
