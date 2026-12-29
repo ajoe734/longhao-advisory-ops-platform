@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import {
-  ClarificationCase, correctionText, judgementText, timeText, useClarification, type JudgementDraft,
+  ClarificationCase, correctionText, judgementText, sameEvaluation, timeText, useClarification, type JudgementDraft,
 } from "./ClarificationCase";
 import { CustomerProfileFacts, RequirementFacts } from "./CustomerProfileFacts";
 import type { Judgement } from "./judgements";
@@ -117,8 +117,11 @@ interface DrawerProps {
 export function ClarificationDrawer({ view, subject, historical, needsReview, pending, fetcher, endpoint,
   draft, onDraft, onJudge, onDenied, children }: DrawerProps) {
   const [open, setOpen] = useState(false);
-  const record = useClarification({ open, fetcher, endpoint, subject, onDenied,
+  const response = useClarification({ open, fetcher, endpoint, subject, onDenied,
     run: historical ? view.evaluation_version : null });
+  const changed = response.kind === "ready" && !sameEvaluation(response.data, view, historical);
+  // Never label another run's answers or saved judgements as the open evaluation.
+  const record = changed ? { kind: "changed" as const } : response;
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -216,7 +219,7 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
         {pending && <p role="status">{pending === "unknown" ? "原請求結果未知" : "版本衝突"}，請關閉後核對原請求。</p>}
         <ClarificationCase state={record} version={view.version} readOnly={readOnly} draft={draft} onDraft={onDraft}
           onSubmit={onJudge} />
-        {!readOnly && <footer className="lookup">{children}</footer>}
+        {!readOnly && record.kind === "ready" && <footer className="lookup">{children}</footer>}
       </dialog>, document.body)}
   </div>;
 }

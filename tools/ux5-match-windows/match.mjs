@@ -205,10 +205,10 @@ async function waitPaint(page) {
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
 }
 
-async function capture(page, output, phase, rowId, locator, expected, { drawerOpen = false } = {}) {
+async function capture(page, output, phase, rowId, locator, expected, { drawerOpen = false, preserveScroll = false } = {}) {
   phase.stage = `${rowId}:capture:${expected.slice(0, 24)}`;
   await locator.waitFor({ state: "visible" });
-  await locator.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  if (!preserveScroll) await locator.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   await waitPaint(page);
   const target = await locator.evaluate(inspectTarget);
   checkTarget(target, expected, VIEWPORT.width, VIEWPORT.height, { drawerOpen });
@@ -284,6 +284,52 @@ async function submitJudgement(page, dialog, action, reason) {
   return clickAndWaitPost(page, () => submit.click(), "/clarification", 200);
 }
 
+const noChange = "尚無新資料、新規則或核定重評事件，暫不需重新評估。";
+const drawerTitle = "適合度釐清與重大變動處理";
+
+export function checkSale(view, names, paused) {
+  assert.equal(view.stale, false);
+  assert.equal(view.state, "eligible");
+  const eligible = view.candidates.filter(row => row.state === "eligible");
+  assert.deepEqual(eligible.map(row => row.portfolio_ref).sort(), ["model-a", "model-b"]);
+  for (const row of eligible) {
+    assert.equal(row.sale_status, paused && row.portfolio_ref === "model-a" ? "unavailable" : "available");
+  }
+  const visible = eligible.filter(row => row.sale_status === "available");
+  assert.deepEqual(names, visible.map(row => row.name));
+  return visible.map(row => row.portfolio_ref).sort();
+}
+
+async function history(page, panel, staffUrl, version) {
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === staffUrl + "?evaluation_version=" + version && r.request().method() === "GET"),
+    panel.locator("ul li button", { hasText: "第 " + version + " 次" }).click(),
+  ]);
+  assert.equal(response.status(), 200);
+  const body = await response.json();
+  assert.equal(body.evaluation_version, version);
+  assert.ok(body.candidates.length && body.candidates.every(row => !("sale_status" in row)));
+  await panel.getByRole("heading", { name: "歷史評估 · 唯讀", exact: true }).waitFor();
+  return body;
+}
+
+async function scrollDrawer(page, dialog, phase, output) {
+  const measure = el => {
+    const header = el.querySelector("header");
+    return { scroll: el.scrollTop, gap: header.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientTop };
+  };
+  await dialog.evaluate(el => { el.scrollTop = 0; });
+  await waitPaint(page);
+  const start = await dialog.evaluate(measure);
+  await dialog.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await waitPaint(page);
+  const end = await dialog.evaluate(measure);
+  phase.drawer_scroll = { start, end };
+  await capture(page, output, phase, "UC-03-A-N01", dialog.locator("header"), drawerTitle,
+    { drawerOpen: true, preserveScroll: true });
+  assert.ok(start.scroll === 0 && end.scroll > 0 && Math.abs(start.gap) <= 1 && Math.abs(end.gap) <= 1);
+}
+
 async function runPhase(page, origin, token, output, phase, scope, reset) {
   const { subject } = reset;
   phase.subject = subject;
@@ -300,23 +346,30 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     await capture(page, output, phase, "S03.1-eligible", heading, "符合資格");
     const table = panel.getByRole("table", { name: "模型組合比較", exact: true });
     await capture(page, output, phase, "S03.1-eligible", table.locator("caption"), "模型組合比較");
+    await capture(page, output, phase, "S03.1-eligible", exactText(panel, noChange), noChange);
+    assert.ok(await button(panel, "重新評估").isDisabled());
+    phase.unchanged_disabled = true;
     if (scope === "pilot") return;
 
     phase.stage = "UC-03-A-N01:filter";
     await button(panel, "查看可申辦服務").click();
-    const filterNote = exactText(panel, "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
-    await capture(page, output, phase, "UC-03-A-N01", filterNote, "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
+    const filterNote = exactText(panel, "僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
+    await capture(page, output, phase, "UC-03-A-N01", filterNote, "僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
 
+    const names = () => table.locator("tbody tr td:first-child strong").allTextContents();
+    phase.filtered = checkSale(evalRes.body, await names(), false);
     phase.stage = "UC-03-A-N01:drawer";
     const dialog = await openDrawer(page, panel);
     const eligibleCell = dialog.getByRole("table", { name: "逐項評估依據" }).locator("tbody td", { hasText: "符合資格 · 符合該次評估規則" }).first();
     await capture(page, output, phase, "UC-03-A-N01", eligibleCell, "符合資格 · 符合該次評估規則", { drawerOpen: true });
+    await scrollDrawer(page, dialog, phase, output);
     await closeDrawer(dialog);
 
     // Member selects model-a so we later verify old choice is invalidated on pause.
     phase.stage = "UC-03-A-N01:member_select";
     await harnessCall(origin, token, "transition", { action: "member_select", portfolio_refs: ["model-a"] });
 
+    const original = await history(page, panel, staffUrl, evalRes.body.evaluation_version);
     phase.stage = "UC-03-A-N01:sales_view";
     await page.goto(`${origin}/admin/?as=${SALES}#/customers/${subject.customer_id}`, { waitUntil: "domcontentloaded" });
     const servicesRegion = page.getByRole("region", { name: "可申辦服務" });
@@ -342,30 +395,28 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     await capture(page, output, phase, "AUTH-DENIED", deniedText, "此評估不存在或不在你的授權範圍。");
     assert.equal(await page.locator("#matching-title").count(), 0, "matching region must disappear on 403");
 
-    phase.stage = "S03.1-stale:pause";
+    phase.stage = "UC-03-A-E01:pause";
     await harnessCall(origin, token, "transition", { action: "pause_model_a" });
-    const staleRes = await openAndQuery(page, origin, subject, REVIEWER);
-    assert.equal(staleRes.body.stale, true);
-    const staleHeading = staleRes.panel.getByRole("heading", { name: "結果已過期", exact: true });
-    await capture(page, output, phase, "S03.1-stale", staleHeading, "結果已過期");
-    const staleNote = exactText(staleRes.panel, "此結果不可供新申辦，請先核對目前評估。");
-    await capture(page, output, phase, "S03.1-stale", staleNote, "此結果不可供新申辦，請先核對目前評估。");
-
-    phase.stage = "UC-03-A-E01:re_evaluate";
-    const afterPause = await clickAndWaitPost(page, () => button(staleRes.panel, "重新評估").click(), "/evaluations", 200);
-    assert.equal(afterPause.body.candidates.find(c => c.portfolio_ref === "model-a").state, "excluded");
-    assert.equal(afterPause.body.candidates.find(c => c.portfolio_ref === "model-b").state, "eligible");
-    const pausedDialog = await openDrawer(page, staleRes.panel);
+    const paused = await openAndQuery(page, origin, subject, REVIEWER);
+    assert.equal(paused.body.evaluation_version, original.evaluation_version);
+    assert.ok(await button(panel, "重新評估").isDisabled());
+    const modelA = table.locator("tbody tr").filter({ has: exactText(page, "低風險模型") });
+    await capture(page, output, phase, "UC-03-A-E01", exactText(modelA, "目前不可訂閱"), "目前不可訂閱");
+    await button(panel, "查看可申辦服務").click();
+    await capture(page, output, phase, "UC-03-A-E01", exactText(table, "平衡模型"), "平衡模型");
+    const filtered = checkSale(paused.body, await names(), true);
+    const pausedDialog = await openDrawer(page, panel);
     const basisRows = pausedDialog.getByRole("table", { name: "逐項評估依據" }).locator("tbody tr");
-    const modelARow = basisRows.filter({ has: exactText(page, "model-a") }).first();
-    const pausedReason = modelARow.locator("td", { hasText: "已排除 · 型錄未開放新訂閱" }).first();
-    await capture(page, output, phase, "UC-03-A-E01", pausedReason, "已排除 · 型錄未開放新訂閱", { drawerOpen: true });
     const modelBRow = basisRows.filter({ has: exactText(page, "model-b") }).first();
     const modelBRef = modelBRow.locator("th div", { hasText: /^model-b$/ }).first();
     await capture(page, output, phase, "UC-03-A-E01", modelBRef, "model-b", { drawerOpen: true });
     const modelBStatus = modelBRow.locator("td", { hasText: "符合資格 · 符合該次評估規則" }).first();
     await capture(page, output, phase, "UC-03-A-E01", modelBStatus, "符合資格 · 符合該次評估規則", { drawerOpen: true });
     await closeDrawer(pausedDialog);
+    const reread = await history(page, panel, staffUrl, original.evaluation_version);
+    assert.deepEqual(reread, original);
+    phase.pause = { stale: paused.body.stale, filtered, version: original.evaluation_version,
+      before: sha256(JSON.stringify(original)), after: sha256(JSON.stringify(reread)) };
 
     phase.stage = "UC-03-A-E01:verify_old_handoff_invalidated";
     const handoffCheck = await harnessCall(origin, token, "transition", {
@@ -515,6 +566,18 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     phase.stage = "S03.2-existing_service_pending:raise_risk";
     const { panel, body: beforeImpact } = await openAndQuery(page, origin, subject);
     await harnessCall(origin, token, "transition", { action: "raise_model_b_risk" });
+    await waitPaint(page);
+    phase.before_refresh = { writes: phase.writes.length, disabled: await button(panel, "重新評估").isDisabled(),
+      request_index: phase.requests.length };
+    assert.equal(phase.before_refresh.writes, 0);
+    assert.equal(phase.before_refresh.disabled, true);
+    const changed = await refreshMatching(page, panel, staffUrl);
+    assert.equal(changed.stale, true);
+    const staleHeading = panel.getByRole("heading", { name: "結果已過期", exact: true });
+    await capture(page, output, phase, "S03.1-stale", staleHeading, "結果已過期");
+    const staleNote = "此結果不可供新申辦，請先核對目前評估。";
+    await capture(page, output, phase, "S03.1-stale", exactText(panel, staleNote), staleNote);
+    assert.ok(await button(panel, "重新評估").isEnabled());
     const ev2 = await clickAndWaitPost(page, () => button(panel, "重新評估").click(), "/evaluations", 200);
     assert.equal(ev2.body.evaluation_version, beforeImpact.evaluation_version + 1);
     const impactBtn = button(panel, "查詢受影響契約");
@@ -544,8 +607,11 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     await capture(page, output, phase, "UC-03-C-N01", savedHandling, "已保存：既有服務處理建議。規則結果與契約不變。");
 
     phase.stage = "UC-03-C-N01:history";
-    const firstHistoryBtn = panel.locator("ul li button", { hasText: "第 1 次" }).first();
-    await firstHistoryBtn.click();
+    const prior = await history(page, panel, staffUrl, beforeImpact.evaluation_version);
+    const basis = beforeImpact.candidates.map(({ sale_status, ...row }) => row);
+    assert.deepEqual(prior.candidates, basis);
+    phase.history = { version: prior.evaluation_version, before: sha256(JSON.stringify(basis)),
+      after: sha256(JSON.stringify(prior.candidates)) };
     const histHeading = panel.getByRole("heading", { name: "歷史評估 · 唯讀", exact: true });
     await histHeading.waitFor({ state: "visible" });
     await capture(page, output, phase, "UC-03-C-N01", histHeading, "歷史評估 · 唯讀");

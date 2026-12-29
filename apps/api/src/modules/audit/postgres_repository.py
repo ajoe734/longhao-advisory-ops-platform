@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from hashlib import sha256
 from uuid import UUID, uuid4, uuid5
 
@@ -12,7 +13,7 @@ from psycopg.types.json import Jsonb
 
 from longhao_platform.bus import CommandBus
 from longhao_platform.store import IDEMPOTENCY_PATTERN, command_fingerprint
-from longhao_platform.types import CommandResult, PlatformError
+from longhao_platform.types import AggregateRecord, CommandResult, PlatformError
 
 from .access_request import ACCESS_DECIDED, ACCESS_REQUESTED
 from .evidence import wire_time
@@ -20,6 +21,7 @@ from .finding_extension import DECIDED, REQUESTED
 from .population import digest
 from .repository import AuditProviders, ObjectRef
 from .service import POPULATION_GAP_RECORDED
+from .service_referral import ACCEPT, CHANGED, RECEIVE, REFERRAL, referral_id_for
 from .workpaper_response import WORKPAPER_RESPONDED
 
 _CREATED_ACTIONS = {
@@ -88,6 +90,15 @@ class PostgresRepository:
                       'core.outbox'::regclass, 'core.idempotency_record'::regclass)
                 """).fetchone()[0]:
                     raise unavailable()
+                # Older plan-only hosts must keep working before the shared migration.
+                if self.catalog.get(CHANGED) is not None and not db.execute("""
+                    SELECT bool_and(relforcerowsecurity AND row_security_active(oid))
+                    FROM pg_class WHERE oid IN (
+                      'internal_audit.service_referral'::regclass,
+                      'internal_audit.service_referral_event_alias'::regclass,
+                      'internal_audit.service_referral_history'::regclass)
+                """).fetchone()[0]:
+                    raise unavailable()
                 yield Transaction(db, tenant, self.providers)
         except (psycopg.Error, OSError, ValueError, KeyError):
             raise unavailable() from None
@@ -111,6 +122,23 @@ class PostgresRepository:
             """, (tenant,)).fetchall()
             return [(pid, tx.version(pid, version)["state"]) for pid, version in rows]
 
+    def mapped_sources(self, tenant):
+        with self.transaction(tenant) as tx:
+            return {str(official): str(rid) for rid, official, _, _ in tx.verified_aliases().values()}
+
+    def referral_states(self, tenant):
+        with self.transaction(tenant) as tx:
+            return tx.referrals()
+
+    def aggregate(self, tenant, kind, identifier):
+        if kind != REFERRAL:
+            raise unavailable()
+        with self.transaction(tenant) as tx:
+            rows = tx.referrals(identifier)
+            if rows:
+                return AggregateRecord(tenant, kind, identifier, rows[0]["version"], rows[0])
+            return None
+
     def record_denial(self, command, principal, code):
         with self.transaction(principal.tenant_id, write=True) as tx:
             tx.audit(command, principal, "denied", (code,))
@@ -132,6 +160,8 @@ class PostgresRepository:
                 SELECT request_sha256,redacted_response FROM core.idempotency_record
                 WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s
             """, key).fetchone()
+            if command.aggregate_type == REFERRAL:
+                return tx.execute_referral(self.catalog, command, principal, producer, handler, prior, fingerprint)
             pid = command.aggregate_id
             version = command.expected_version + 1
             if prior:
@@ -176,6 +206,152 @@ class Transaction:
     def lock(self, *parts):
         self.db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                         (json.dumps(["internal_audit", *map(str, parts)]),))
+
+    def referrals(self, identifier=None):
+        rows = self.db.execute("""
+            SELECT r.id,r.version,r.state,r.linked_plan_id,r.linked_finding_id,r.decision_json,
+                   r.initial_snapshot_json,
+                   (SELECT jsonb_agg(h.detail_json ORDER BY h.seq)
+                    FROM internal_audit.service_referral_history h
+                    WHERE (h.tenant_id,h.referral_id)=(r.tenant_id,r.id))
+            FROM internal_audit.service_referral r
+            WHERE r.tenant_id=%s AND (%s::uuid IS NULL OR r.id=%s)
+            ORDER BY r.created_at,r.id
+        """, (self.tenant, identifier, identifier)).fetchall()
+        result = []
+        for rid, version, state, plan, finding, decision, initial, history in rows:
+            facts = {k: v for k, v in initial["source"].items() if k != "observed_case_version"}
+            if (not history or len(history) != version or history[-1]["state"] != state
+                    or digest(facts) != initial["source_fingerprint"]
+                    or initial["history"] != history[:1] or initial["id"] != str(rid)
+                    or initial["tenant_id"] != str(self.tenant)):
+                raise unavailable()
+            result.append(dict(initial, version=version, state=state, history=history, decision=decision,
+                               initial_snapshot=initial, updated_at=history[-1]["at"],
+                               linked_plan_id=str(plan) if plan else None,
+                               linked_finding_id=str(finding) if finding else None))
+        return result
+
+    def verified_aliases(self):
+        # Offline, the steward supplies an immutable, tenant-bound M13 crosswalk.
+        # Never infer an association from a case, timestamp, queue or actor name.
+        aliases = {}
+        rows = self.db.execute("""
+            SELECT r.id,r.case_id,r.source_event_id,r.source_fingerprint,
+                   a.alias_source_event_id,a.official_fingerprint,p.sha256,collision.id,
+                   r.initial_snapshot_json->'source'
+            FROM internal_audit.service_referral r
+            LEFT JOIN internal_audit.service_referral_event_alias a
+              ON (a.tenant_id,a.referral_id)=(r.tenant_id,r.id)
+            LEFT JOIN core.object_asset p
+              ON (p.tenant_id,p.id)=(a.tenant_id,a.proof_asset_id) AND p.classification='internal'
+            LEFT JOIN internal_audit.service_referral collision
+              ON (collision.tenant_id,collision.source_event_id)=(a.tenant_id,a.alias_source_event_id)
+            WHERE r.tenant_id=%s AND r.source_event_id_origin='derived_query_shim'
+        """, (self.tenant,)).fetchall()
+        for rid, case, legacy, original, official, current, proof, collision, source in rows:
+            binding = dict(tenant_id=str(self.tenant), case_id=str(case), referral_id=str(rid),
+                           legacy_id=str(legacy), legacy_fingerprint=original,
+                           alias_source_event_id=str(official), official_fingerprint=current)
+            facts = {k: v for k, v in source.items() if k != "observed_case_version"}
+            if not official or collision or digest(binding) != proof or digest(facts) != original:
+                raise PlatformError(503, "AUDIT_REFERRAL_CUTOVER_INCOMPLETE")
+            aliases[official] = aliases[legacy] = (rid, official, current, legacy)
+        return aliases
+
+    def execute_referral(self, catalog, cmd, principal, producer, handler, prior, fingerprint):
+        # Called only from execute(), under the same receipt lock and transaction.
+        receive = cmd.name == f"m14.{RECEIVE}"
+        rid = cmd.aggregate_id
+        alias = None
+        fingerprints = {fingerprint}
+        if receive:
+            source = UUID(cmd.payload["source_event_id"])
+            alias = self.verified_aliases().get(source)
+            if alias:
+                rid, official, expected_digest, legacy = alias
+                # The same K1 may cross cutover in either direction. Only substitute
+                # a proven alias, keeping every other byte of the request bound.
+                alternate = legacy if source == official else official
+                fingerprints.add(command_fingerprint(replace(
+                    cmd, aggregate_id=referral_id_for(self.tenant, alternate),
+                    payload={**cmd.payload, "source_event_id": str(alternate)},
+                )))
+                cmd = replace(cmd, aggregate_id=referral_id_for(self.tenant, official),
+                              payload={**cmd.payload, "source_event_id": str(official)})
+        if prior and prior[0] not in fingerprints:
+            raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+        self.lock("referral", self.tenant, rid)
+        rows = self.referrals(rid)
+        current = rows[0] if rows else None
+        version = cmd.expected_version + 1
+        receipt = {"referral_id": str(rid), "version": version}
+        if prior and (not current or prior[1] != receipt or current["version"] < version):
+            raise unavailable()
+        if not receive and prior:
+            return CommandResult(rid, version, {}, (), True)  # service reprojects current UC-20-C
+        if receive and cmd.expected_version != 0:
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        if not receive and (current["version"] if current else 0) != cmd.expected_version:
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        if cmd.name == f"m14.{ACCEPT}" and isinstance(cmd.payload.get("plan_id"), str):
+            # Serializes the read_plan decision with ordinary UC-20-C plan writers.
+            try:
+                plan_id = UUID(cmd.payload["plan_id"])
+            except ValueError:
+                raise PlatformError(422, "AUDIT_INVALID_REQUEST") from None
+            self.lock("plan", self.tenant, plan_id)
+
+        # Revalidate the whole authoritative batch on every intake, even a K1/K2 replay.
+        outcome = handler(None if receive else current, cmd, principal)
+        row = outcome.state
+        replay = receive and current is not None
+        if replay:
+            expected = expected_digest if alias else current["source_fingerprint"]
+            # An alias can supply previously unavailable evidence but may not
+            # replace an event version, queue or asset already on record.
+            original = current["source"]
+            fixed = {"case_id", "action", "occurred_at", "restricted", "reason_code"}
+            fixed.update(k for k in ("case_version", "target_queue", "evidence_asset_ids") if original.get(k))
+            if (row["source_fingerprint"] != expected or
+                    any(row["source"].get(k) != original[k] for k in fixed)):
+                raise PlatformError(409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+            event_ids = ()
+        else:
+            if alias:
+                raise unavailable()
+            self.save_referral(rid, row)
+            event, = outcome.events
+            event_ids = (self.outbox(catalog, cmd, producer, event, version),)
+            self.audit(cmd, principal, "success", outcome.changed_fields)
+        if not prior:
+            insert(self.db, "core.idempotency_record", tenant_id=self.tenant, actor_id=principal.actor_id,
+                   operation=cmd.name, idempotency_key=cmd.idempotency_key, request_sha256=fingerprint,
+                   response_status=201 if receive and not replay else 200,
+                   redacted_response=Jsonb(receipt), completed_at=wire_time(), expires_at="infinity")
+        return CommandResult(rid, version, {} if replay else outcome.response, event_ids, replay)
+
+    def save_referral(self, rid, row):
+        if row["version"] == 1:
+            source = row["source"]
+            insert(self.db, "internal_audit.service_referral", tenant_id=self.tenant, id=rid,
+                   state=row["state"], case_id=source["case_id"], source_event_id=source["source_event_id"],
+                   source_event_id_origin=source["source_event_id_origin"], source_fingerprint=row["source_fingerprint"],
+                   initial_snapshot_json=Jsonb(row["initial_snapshot"]), created_by=row["created_by"],
+                   created_at=row["created_at"], updated_at=row["updated_at"])
+        else:
+            advanced = self.db.execute("""
+                UPDATE internal_audit.service_referral
+                SET state=%s,linked_plan_id=%s,linked_finding_id=%s,decision_json=%s
+                WHERE tenant_id=%s AND id=%s AND version=%s RETURNING version
+            """, (row["state"], row["linked_plan_id"], row["linked_finding_id"], Jsonb(row["decision"]),
+                  self.tenant, rid, row["version"] - 1)).fetchone()
+            if advanced != (row["version"],):
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        item = row["history"][-1]
+        insert(self.db, "internal_audit.service_referral_history", tenant_id=self.tenant, referral_id=rid,
+               seq=row["version"], event_kind=item["event"], actor_id=item["actor_id"],
+               recorded_at=item["at"], detail_json=Jsonb(item))
 
     def asset(self, value, asset_id=None):
         content = canonical(value)
