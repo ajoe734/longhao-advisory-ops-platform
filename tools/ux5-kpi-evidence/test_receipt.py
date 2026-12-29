@@ -86,3 +86,68 @@ class Receipt(unittest.TestCase):
         for rows in ([first], [first, first], [first, dict(retry, status=200)], [first, dict(retry, actor="sales-supervisor")]):
             with self.assertRaises(ValueError):
                 k.denial(rows)
+
+
+class Record(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+                cwd=self.repo).decode().strip()
+
+        self.git = git
+        git("init", "-q")
+        self.path = self.repo / "tools/ux5-kpi-evidence/README.md"
+        self.path.parent.mkdir(parents=True)
+        self.a = self.commit("baseline")
+        self.rows = [[name, "failed" if i == 0 else "not_run" if i == 1 else "passed"]
+                     for i, name in enumerate(k.PLAN)]
+        self.entries = [dict(k.binding(channel, "123-1", self.a), receipt=digit*64, rows=self.rows)
+                        for channel, digit in (("chrome", "1"), ("msedge", "2"))]
+
+    def commit(self, body):
+        self.path.write_text(body, encoding="utf8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def test_readme_followup(self):
+        import json
+        body = "baseline\n```kpi-record\n" + "\n".join(map(json.dumps, self.entries)) + "\n```\n"
+        head = self.commit(body)
+        self.assertEqual(k.followup(self.repo, head), self.entries)
+        with self.assertRaises(ValueError):
+            k.followup(self.repo, self.a)
+        (self.repo / "other").write_text("changed")
+        self.commit(body)
+        (self.repo / "other").unlink()
+        head = self.commit(body + "more")
+        with self.assertRaises(ValueError):
+            k.followup(self.repo, head)
+
+    def test_closed_record(self):
+        import json
+        left, right = self.entries
+        for bad in [dict(right, rows=self.rows[:-1]), dict(right, rows=self.rows + self.rows[:1]),
+                    dict(right, rows=[["E01", "skip"], *self.rows[1:]]), left,
+                    dict(right, product="c"*40), dict(right, tool="b"*40), dict(right, round="123-2"),
+                    dict(right, receipt="abc"), dict(right, extra=1), dict(right, rows={"passed": 16})]:
+            with self.assertRaises(ValueError):
+                k.parse_record(json.dumps(left) + "\n" + json.dumps(bad))
+        lines = "\n".join(map(json.dumps, self.entries))
+        for bad in [lines.splitlines()[0], lines + "\n" + lines, lines.replace('{', '{"round":"123-1",', 1)]:
+            with self.assertRaises(ValueError):
+                k.parse_record(bad)
+
+    def test_original_log_binding(self):
+        entry = self.entries[0]
+        log = "2026-12-28T22:50:21.6066154Z " + k.record_line(entry)
+        k.check_log(log, entry)
+        for bad in ["", log + "\n" + log, log.replace("failed", "passed"), log.replace("1"*64, "3"*64)]:
+            with self.assertRaises(ValueError):
+                k.check_log(bad, entry)
