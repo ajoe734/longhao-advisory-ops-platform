@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from contextlib import contextmanager
@@ -28,7 +27,7 @@ from control_plane.infra.approval_repo import (
     load_approval_state,
     save_approval_state,
 )
-from control_plane.infra.runtime_repo import delivery_receipt, load_runtime_state, names_of_run, session_named_in
+from control_plane.infra.runtime_repo import delivery_receipt, load_runtime_state, names_of_run, session_named_in, worker_pid_alive_or_unknown
 from control_plane.infra.task_board_repo import read_task_board
 
 
@@ -61,35 +60,17 @@ def _is_stale_pending(item: dict[str, Any], *, now: datetime, stale_after_second
     return (now - created_at).total_seconds() >= stale_after_seconds
 
 
-def _pid_is_alive(pid: Any) -> bool:
-    try:
-        value = int(pid)
-    except (TypeError, ValueError):
-        return False
-    stat_path = f"/proc/{value}/stat"
-    if not os.path.exists(stat_path):
-        return False
-    try:
-        with open(stat_path, "r", encoding="utf-8", errors="ignore") as handle:
-            parts = handle.read().split()
-    except OSError:
-        return False
-    if len(parts) >= 3 and parts[2] == "Z":
-        return False
-    return True
-
-
-def _orphaned_worker_note(item: dict[str, Any], workers: dict[str, Any], tasks: dict[str, Any]) -> str | None:
+def _orphaned_worker_note(item: dict[str, Any], workers: list[tuple[str, dict[str, Any]]], tasks: dict[str, Any]) -> str | None:
     run_id = str(item.get("worker_run_id") or "").strip()
     if not run_id:
         return None
     # A run asks under its own name or under that of its reservation, and its record is on file under one of them.
-    named = [worker for key, worker in workers.items() if run_id in {key, *names_of_run(worker)}]
+    named = [worker for key, worker in workers if run_id in {key, *names_of_run(worker)}]
     if not named:
         card = str(item.get("task_id") or "").strip()
         if any(
             worker.get("delivery_phase") == "delivering" and (not card or card_of_lease(worker) in {"", card})
-            for worker in workers.values()
+            for _, worker in workers
         ):
             return None  # The launch of this one has not told its name yet.
         return "Auto-pruned orphaned approval after its worker state disappeared."
@@ -110,7 +91,7 @@ def _exited_worker_note(worker: dict[str, Any], task: dict[str, Any] | None) -> 
         # the last poll; the next one finds that and suspends the run. One that
         # has reported its end is not resumed any more.
         return None
-    if not _pid_is_alive(worker.get("pid")):
+    if not worker_pid_alive_or_unknown(worker):
         return "Auto-pruned approval because the worker exited before approval could be applied."
     return None
 
@@ -155,7 +136,10 @@ def prune_stale_approvals(config: dict[str, Any]) -> list[dict[str, Any]]:
     with approval_lock(config):
         state = load_approval_state(config)
         runtime_state = load_runtime_state(config)
-        workers = runtime_state.get("workers", {})
+        workers = [
+            *runtime_state.get("workers", {}).items(),
+            *runtime_state.get("maintenance", {}).get("pruned_worker_evidence", {}).items(),
+        ]
         tasks = _cards_on_board(config) if state.get("pending") else {}
         keep: list[dict[str, Any]] = []
         for item in state.get("pending", []):

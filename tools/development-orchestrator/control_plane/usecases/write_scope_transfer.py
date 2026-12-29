@@ -45,7 +45,6 @@ from control_plane.domain.worker_lifecycle import (
     TERMINAL_WORKER_STATUSES,
     is_active_worker,
     is_terminal_worker,
-    worker_reported_outcome,
 )
 from control_plane.infra.approval_repo import ApprovalRepository
 from control_plane.infra.runtime_repo import (
@@ -54,7 +53,6 @@ from control_plane.infra.runtime_repo import (
     end_is_unknown,
     has_forgotten_runs,
     is_inbox_delivery,
-    late_result_state,
     launch_record_path,
     name_is_shared,
     names_of_run,
@@ -62,7 +60,7 @@ from control_plane.infra.runtime_repo import (
     read_state_document,
     receipt_is_ending,
     refuse_incomplete_state,
-    result_is_consumed,
+    worker_delivery_unverified,
     run_was_dropped,
     runtime_state_lock,
     state_file_existed,
@@ -1156,62 +1154,11 @@ def _check_worker_deliverable_consumed(
     worker: Mapping[str, Any],
     task_id: str,
 ) -> None:
-    effective_run_id = str(worker.get("run_id") or run_id).strip()
-    if late_result_state(worker) == "conflicting":
+    if worker_delivery_unverified(run_id, worker):
         raise SystemExit(
-            f"Cannot transfer write_scope: {task_id} worker {effective_run_id or '<unknown>'} left a result at "
-            f"{worker.get('expected_result_path')} after its receipt that is unreadable or does not match it"
+            f"Cannot transfer write_scope: {task_id} worker {worker.get('run_id') or run_id or '<unknown>'} "
+            "has unconsumed or mismatched worker deliverable"
         )
-    raw_result_path = str(worker.get("result_path") or "").strip()
-    raw_log_path = str(worker.get("log_path") or "").strip()
-    worker_dict = dict(worker)
-
-    reported: dict[str, Any] | None = None
-    if raw_result_path:
-        result_path = Path(raw_result_path)
-        if result_path.exists():
-            try:
-                json.loads(result_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise SystemExit(
-                    f"Cannot transfer write_scope: {task_id} has unreadable or malformed worker deliverable at {raw_result_path}: {exc}"
-                ) from exc
-            reported = worker_reported_outcome(worker_dict)
-            if reported is None:
-                raise SystemExit(
-                    f"Cannot transfer write_scope: {task_id} has unreadable or malformed worker deliverable at {raw_result_path}"
-                )
-        elif not (worker.get("mode") == "antigravity" and raw_log_path and Path(raw_log_path).exists()):
-            raise SystemExit(
-                f"Cannot transfer write_scope: {task_id} worker {effective_run_id or '<unknown>'} "
-                f"deliverable file is missing at {raw_result_path}"
-            )
-    if reported is None and worker.get("mode") == "antigravity" and raw_log_path:
-        log_path = Path(raw_log_path)
-        if not log_path.exists():
-            raise SystemExit(
-                f"Cannot transfer write_scope: {task_id} worker {effective_run_id or '<unknown>'} "
-                f"log file is missing at {raw_log_path}"
-            )
-        try:
-            with log_path.open("rb") as handle:
-                handle.read(1)
-        except OSError as exc:
-            raise SystemExit(
-                f"Cannot transfer write_scope: {task_id} has unreadable worker log at {raw_log_path}: {exc}"
-            ) from exc
-        reported = worker_reported_outcome({**worker_dict, "result_path": None})
-
-    if reported is not None:
-        if not effective_run_id:
-            raise SystemExit(
-                f"Cannot transfer write_scope: {task_id} worker deliverable has no run_id to verify consumption"
-            )
-        if not result_is_consumed(worker, effective_run_id, reported):
-            raise SystemExit(
-                f"Cannot transfer write_scope: {task_id} worker {effective_run_id} "
-                "has unconsumed or mismatched worker deliverable"
-            )
 
 
 def _task_id_text(value: Any, where: str) -> str:

@@ -10656,6 +10656,8 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                     ok, outcome, _ = case._r4_start(cfg, state, request)
                     self.assertTrue(ok, outcome)
                 (worker,) = [item for item in case._r4_disk_workers().values() if item["task_id"] == a]
+                case._r8_process(cfg)
+                self.assertEqual(sum(a in path.read_text() for path in case.root.glob("**/*.inbox-*.md")), 1)
                 self.assertEqual(worker["task_branch"], delivered)
                 self.assertEqual(Path(worker["workspace_root"]).resolve(), worktree.resolve())
                 self.assertNotIn("claude2/ux5-attribution", case._r8_branches())

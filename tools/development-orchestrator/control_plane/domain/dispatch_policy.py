@@ -933,6 +933,16 @@ def task_given_to_run(lease: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """
     request = lease.get("request_snapshot")
     given = task_given_to(request, launched=True) if isinstance(request, Mapping) else {}
+    if isinstance(request, Mapping) and lands_on_a_branch(lease):
+        # The relay actually lands with metadata.task, including for reports
+        # and reviews. Never let the merged card supply a missing boundary.
+        metadata = request.get("metadata")
+        actual = metadata.get("task") if isinstance(metadata, Mapping) else None
+        top = request.get("task", actual)
+        if (not isinstance(actual, Mapping) or not names_its_scopes(actual)
+                or not isinstance(top, Mapping)
+                or any(top.get(key) != actual.get(key) for key in ("write_scopes", "write_scope_version"))):
+            return {**(given or {}), "write_scopes": [None]}
     return {} if given is None and card_of_lease(lease) else given
 
 

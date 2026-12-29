@@ -169,6 +169,8 @@ from control_plane.infra.runtime_repo import (
     queue_event_record,
     launch_record_path,
     orphaned_leases,
+    lease_is_orphaned,
+    read_approvals as _read_approvals,
     read_state_document,
     record_pruned_worker_evidence,
     refuse_incomplete_state,
@@ -230,7 +232,7 @@ from control_plane.usecases.write_scope_transfer import (
     settle_delivery_hint,
     validate_write_scopes_list,
 )
-from control_plane.infra.task_board_repo import parse_single_object, read_task_board, task_board_transaction
+from control_plane.infra.task_board_repo import read_task_board, task_board_transaction
 from control_plane.usecases.dispatch_runtime import (
     active_worker_agent_counts,
     active_worker_indexes,
@@ -1748,49 +1750,6 @@ def summarize_runtime(state: dict[str, Any], approval_state: dict[str, Any]) -> 
     }
 
 
-_APPROVAL_IDENTIFIERS = ("approval_id", "worker_run_id", "task_id")
-
-
-def _read_approvals(config: dict[str, Any], *, complete: bool = False) -> dict[str, list[dict[str, Any]]]:
-    """The approval queue as written; raises ``ValueError`` if it can be read in more than one way.
-
-    ``load_approval_state`` repairs what it can and takes the last of two equal
-    keys, so it can miss a request that is still open. ``complete`` also refuses
-    a file that is missing, blank or without one of its sections, which says
-    nothing about what was in it. Identifiers come back without blanks around them.
-    """
-    try:
-        text = config_path(config, "approval_queue").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        text = ""
-    document = parse_single_object(text) if text.strip() else {}
-    approvals: dict[str, list[dict[str, Any]]] = {}
-    for section in ("pending", "history"):
-        items = document.get(section, None if complete else [])
-        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-            raise ValueError(f"approval queue section {section} is not a list of records")
-        for item in items:
-            for key in _APPROVAL_IDENTIFIERS:
-                if not isinstance(item.get(key), (str, type(None))):
-                    raise ValueError(f"approval queue: {key} {item.get(key)!r} is not text")
-        approvals[section] = [
-            {**item, **{key: (item.get(key) or "").strip() for key in _APPROVAL_IDENTIFIERS}} for item in items
-        ]
-    return approvals
-
-
-def _plain_approvals(items: Any) -> list[dict[str, Any]]:
-    """Entries of the approval queue with the identifiers as everyone else reads them."""
-    return [
-        {
-            **item, **{key: item[key].strip() for key in _APPROVAL_IDENTIFIERS if isinstance(item.get(key), str)},
-            # Deciding about an entry takes its identifier as it was written.
-            "recorded_approval_id": item.get("approval_id"),
-        }
-        for item in items or []
-    ]
-
-
 def _approvals_of_run(items: list[dict[str, Any]], worker: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The entries about this attempt, in the order of the queue, whichever of its names they give."""
     names = names_of_run(worker)
@@ -2607,7 +2566,7 @@ def _write_scope_is_missing(task: Mapping[str, Any], task_map: Mapping[str, Mapp
 
 
 def _task_given_to(worker: Mapping[str, Any]) -> Mapping[str, Any]:
-    return task_given_to(worker.get("request_snapshot"), launched=True) or {}
+    return task_given_to_run(worker) or {}
 
 
 def _worker_process_alive(worker: Mapping[str, Any]) -> bool:
@@ -8037,14 +7996,18 @@ def poll_workers(
     changed = False
     if runtime_state_lost(config, state):
         return False  # What this copy remembers may be over; the save says why nothing moves.
-    try:
-        _read_approvals(config)
-    except KeyError:
-        pass  # No approval queue is configured.
-    except (OSError, ValueError) as exc:
-        console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
+    def current_approvals():
+        if not config.get("paths", {}).get("approval_queue"):
+            return {"pending": [], "history": []}
+        try:
+            return _read_approvals(config)
+        except (OSError, ValueError) as exc:
+            console_log(f"approvals cannot be read, so no attempt is resumed or ended: {exc}", quiet=SUPERVISOR_LOG_QUIET)
+            return None
+
+    approvals = current_approvals()
+    if approvals is None:
         return False
-    approval_state = load_approval_state(config)
     status = _load_dispatch_board(config)
     if status is None:
         return False  # Without the board nothing can be called finished, moved or stale.
@@ -8052,10 +8015,6 @@ def poll_workers(
     valid_queue_event_ids = set(state.get("queue", {}).get("events", {}))
     redispatch_statuses = redispatch_candidate_statuses(config)
     active_worker_statuses = set(ACTIVE_RUNTIME_STATUSES)
-    approvals_complete = _approvals_are_complete(config)
-    pending_approvals = _plain_approvals(approval_state.get("pending"))
-    resolved_approvals = _plain_approvals(approval_state.get("history"))
-
     stall_after = float(config.get("supervisor", {}).get("stall_after_seconds", 300))
     now = datetime.now(timezone.utc)
     provider_report = load_provider_report(config) if provider_report is None else provider_report
@@ -8091,9 +8050,20 @@ def poll_workers(
         if worker.get("delivery_phase") == "delivering":
             changed = _resolve_unknown_delivery(config, state, run_id, worker, task) or changed
             continue
-        if worker.get("queue_event_id") and worker.get("queue_event_id") not in valid_queue_event_ids:
-            # One that waits for an approval is not waiting for its event; that one is dealt with below.
-            if worker.get("status") in {"running", "retry_backoff", "manual_pending", "stalled"} and not pid_is_alive(worker.get("pid")):
+        update_from_log(config, worker)
+        alive = _worker_process_alive(worker)
+        if not alive:
+            # A final log record, board receipt or approval can arrive after
+            # the poll began. Only an observation after exit can settle it.
+            update_from_log(config, worker)
+            latest = current_approvals()
+            board = _load_dispatch_board(config)
+            if latest is None or board is None:
+                continue
+            approvals = latest
+            task_map = task_index_from_status(config, board)
+            task = task_map.get(worker.get("task_id"), {})
+            if lease_is_orphaned(worker, valid_queue_event_ids, approvals["pending"], run_id=run_id):
                 task_status = str(task_map.get(worker.get("task_id"), {}).get("status") or "").lower()
                 _drop_worker_record(state, run_id)
                 write_activity_log(
@@ -8112,8 +8082,6 @@ def poll_workers(
                 )
                 changed = True
                 continue
-        update_from_log(config, worker)
-        alive = pid_is_alive(worker.get("pid"))
         last_event_advanced = bool(
             previous_last_event_at
             and worker.get("last_event_at")
@@ -8282,10 +8250,10 @@ def poll_workers(
                     },
                 )
             continue
-        if worker.get("status") in {"waiting_approval", "suspended_approval"} and not approvals_complete:
+        if worker.get("status") in {"waiting_approval", "suspended_approval"} and not _approvals_are_complete(config):
             continue  # What it waits for may be in the part that is gone; that is no decision.
-        pending = _approvals_of_run(pending_approvals, worker)
-        resolved = _approvals_of_run(resolved_approvals, worker)
+        pending = _approvals_of_run(approvals["pending"], worker)
+        resolved = _approvals_of_run(approvals["history"], worker)
         if (
             not alive and not pending and worker.get("status") in {"waiting_approval", "suspended_approval"}
             and delivery_receipt(run_id, worker, task) is not None

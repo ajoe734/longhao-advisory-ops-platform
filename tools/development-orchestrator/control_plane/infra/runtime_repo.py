@@ -191,7 +191,7 @@ def lease_started_elsewhere(state: Mapping[str, Any], run_id: str, record: Mappi
     state without load history cannot have done that, so for that one every
     lease counts that someone may still act on.
     """
-    if _worker_pid_alive_or_unknown(record) or record.get("delivery_phase") == "delivering":
+    if worker_pid_alive_or_unknown(record) or record.get("delivery_phase") == "delivering":
         return True
     if not isinstance(state, RuntimeState):
         return lease_is_owed(record)
@@ -207,26 +207,67 @@ def lease_is_owed(record: Mapping[str, Any]) -> bool:
     return delivery_is_unsettled(record) or not is_terminal_worker(record)
 
 
-def lease_is_orphaned(record: Mapping[str, Any], queued_event_ids: set[str]) -> bool:
-    """A lease without a process whose queue event is gone; the supervisor gives those up instead of waiting for them."""
+_APPROVAL_IDENTIFIERS = ("approval_id", "worker_run_id", "task_id")
+
+
+def read_approvals(config: dict[str, Any], *, complete: bool = False) -> dict[str, list[dict[str, Any]]]:
+    """The approval queue as written; raises ``ValueError`` if it can be read in more than one way.
+
+    ``load_approval_state`` repairs what it can and takes the last of two equal
+    keys, so it can miss a request that is still open. ``complete`` also refuses
+    a file that is missing, blank or without one of its sections, which says
+    nothing about what was in it. Identifiers come back without blanks around them.
+    """
+    try:
+        text = config_path(config, "approval_queue").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    document = parse_single_object(text) if text.strip() else {}
+    approvals: dict[str, list[dict[str, Any]]] = {}
+    for section in ("pending", "history"):
+        items = document.get(section, None if complete else [])
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ValueError(f"approval queue section {section} is not a list of records")
+        for item in items:
+            for key in _APPROVAL_IDENTIFIERS:
+                if not isinstance(item.get(key), (str, type(None))):
+                    raise ValueError(f"approval queue: {key} {item.get(key)!r} is not text")
+        approvals[section] = [
+            {**item, "recorded_approval_id": item.get("approval_id"), **{key: (item.get(key) or "").strip() for key in _APPROVAL_IDENTIFIERS}} for item in items
+        ]
+    return approvals
+
+
+def lease_is_orphaned(
+    record: Mapping[str, Any], queued_event_ids: set[str], pending: list[dict[str, Any]], *, run_id: str,
+) -> bool:
+    """Losing the wake event does not cancel a process, a delivery or its request for approval."""
     event_id = str(record.get("queue_event_id") or "")
+    names = names_of_run(record) | {run_id}
     return (
         bool(event_id) and event_id not in queued_event_ids
         and is_active_worker(record)
-        and not _worker_pid_alive_or_unknown(record)
+        and not worker_pid_alive_or_unknown(record)
         and not delivery_is_unsettled(record)
-        # Its operation waits for a decision, not for the event that once started it.
         and str(record.get("status")).strip().lower() not in {"waiting_approval", "suspended_approval"}
+        and not any(item["worker_run_id"] in names for item in pending)
     )
 
 
 def orphaned_leases(config: dict[str, Any], workers: Mapping[str, Any]) -> set[str]:
-    if not any(isinstance(record, Mapping) and record.get("queue_event_id") for record in workers.values()):
+    queued = {str(event.get("event_id") or "") for event in load_event_queue(config)} if any(
+        isinstance(record, Mapping) and record.get("queue_event_id") for record in workers.values()
+    ) else None
+    if queued is None:
         return set()
-    queued = {str(event.get("event_id") or "") for event in load_event_queue(config)}
-    return {
-        run_id for run_id, record in workers.items() if isinstance(record, Mapping) and lease_is_orphaned(record, queued)
-    }
+    # Check exit first. The worker can ask right up to its last instruction.
+    candidates = {key: record for key, record in workers.items()
+                  if isinstance(record, Mapping) and not worker_pid_alive_or_unknown(record)}
+    try:
+        pending = read_approvals(config)["pending"] if config.get("paths", {}).get("approval_queue") else []
+    except (OSError, ValueError):
+        return set()
+    return {key for key, record in candidates.items() if lease_is_orphaned(record, queued, pending, run_id=key)}
 
 
 def lease_was_loaded(state: Mapping[str, Any], run_id: str) -> bool:
@@ -662,7 +703,7 @@ def may_still_write(record: Mapping[str, Any], *, tracked: bool) -> bool:
     is of a run the supervisor gave up, whatever its last status was.
     """
     return (
-        tracked and not is_terminal_worker(record) or _worker_pid_alive_or_unknown(record) or delivery_is_unsettled(record)
+        tracked and not is_terminal_worker(record) or worker_pid_alive_or_unknown(record) or delivery_is_unsettled(record)
     )
 
 
@@ -1064,7 +1105,7 @@ _PRUNED_EVIDENCE_FIELDS = (
 )
 
 
-def _worker_pid_alive_or_unknown(worker: Mapping[str, Any]) -> bool:
+def worker_pid_alive_or_unknown(worker: Mapping[str, Any]) -> bool:
     # A stopped supervisor moves the PID aside; the process may still outlive it.
     for raw_pid in (worker.get("pid"), worker.get("stopped_pid")):
         if raw_pid is None:
@@ -1267,7 +1308,13 @@ def late_result_state(worker: Mapping[str, Any]) -> str | None:
 
 
 def _worker_has_unresolved_deliverable(run_id: str, worker: Mapping[str, Any]) -> bool:
-    if late_result_state(worker) in {"awaited", "conflicting"}:
+    # Retain the receipt even while waiting for a late CLI file.
+    return late_result_state(worker) == "awaited" or worker_delivery_unverified(run_id, worker)
+
+
+def worker_delivery_unverified(run_id: str, worker: Mapping[str, Any]) -> bool:
+    """An advertised result must be readable and match this run's consumption record."""
+    if late_result_state(worker) == "conflicting":
         return True
     effective_run_id = str(worker.get("run_id") or run_id).strip()
     raw_result_path = str(worker.get("result_path") or "").strip()
@@ -1355,7 +1402,7 @@ def _end_is_owed(record: Mapping[str, Any]) -> bool:
 
 def _is_pinned_pruned_evidence(run_id: str, record: Mapping[str, Any]) -> bool:
     return (
-        _worker_pid_alive_or_unknown(record) or _end_is_owed(record) or _worker_has_unresolved_deliverable(run_id, record)
+        worker_pid_alive_or_unknown(record) or _end_is_owed(record) or _worker_has_unresolved_deliverable(run_id, record)
     )
 
 
@@ -1569,7 +1616,7 @@ def retain_evicted_workers(state: dict[str, Any], before: Mapping[str, Any]) -> 
     for run_id, worker in before.items():
         if run_id in workers or not isinstance(worker, dict):
             continue
-        if _worker_pid_alive_or_unknown(worker):
+        if worker_pid_alive_or_unknown(worker):
             workers[run_id] = worker
         else:
             record_pruned_worker_evidence(state, run_id, worker)
@@ -1589,7 +1636,7 @@ def prune_worker_records(state: dict[str, Any]) -> None:
         if is_active_worker(worker):
             keep[run_id] = worker
             continue
-        if isinstance(worker, Mapping) and _worker_pid_alive_or_unknown(worker):
+        if isinstance(worker, Mapping) and worker_pid_alive_or_unknown(worker):
             keep[run_id] = worker
             continue
         if status == "completed" and str(worker.get("redispatch_after") or "").strip():
@@ -1630,7 +1677,7 @@ def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
         for run_id, worker in workers.items()
         if worker.get("status") == "manual_pending"
         and worker.get("queue_event_id") not in valid_pending_event_ids
-        and not (isinstance(worker, Mapping) and _worker_pid_alive_or_unknown(worker))
+        and not (isinstance(worker, Mapping) and worker_pid_alive_or_unknown(worker))
     ]
     for run_id in stale_manual_workers:
         popped = workers.pop(run_id, None)
@@ -1950,7 +1997,7 @@ def _is_launching(record: Any) -> bool:
 
 
 def _record_is_live(record: Any) -> bool:
-    return isinstance(record, Mapping) and _worker_pid_alive_or_unknown(record)
+    return isinstance(record, Mapping) and worker_pid_alive_or_unknown(record)
 
 
 def _one_run_a_card(leases: Mapping[str, Any], evidence: Mapping[str, Any]) -> Callable[..., bool]:
