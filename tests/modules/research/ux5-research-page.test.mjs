@@ -365,6 +365,6 @@ test("UC-06-D frozen compliance conflict stops navigation and explains recovery"
     review_requirement: { types: ["professional", "compliance"], missing: ["compliance"] },
     signing: { report_version_id: "v2", state: "ready_to_sign", blocker: null, can_freeze: false },
   }));
-  assert.equal(document.querySelector('a[href="#/report-versions/v2/sign"]'), null);
+  assert.ok(!document.querySelector('a[href="#/report-versions/v2/sign"]'));
   assert.match(page(), /尚缺法遵覆核.*利益衝突.*重新載入/);
 });

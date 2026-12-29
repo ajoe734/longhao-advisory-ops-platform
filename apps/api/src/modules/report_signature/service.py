@@ -946,12 +946,25 @@ class ReportSignatureService:
             signed_at = self._parse_time(body["signed_at"], "signed_at")
             if signed_at < max(version.frozen_at, request.requested_at) or signed_at > now or signed_at >= request.expires_at or signed_at >= version.valid_until:
                 return quarantine("signed_at_out_of_window")
-            denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
-            if denial:
-                return quarantine(denial, isolate=False)
+            def hold_success(reason: str) -> _Outcome:
+                # Keep the evidence and fence expiry until the original session is reconciled.
+                request.version += 1
+                request.updated_at = now
+                observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
+                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
+                                   request.version, correlation_id, "rejected", reason)
+                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
+                           "received_at": wire_time(now), "correlation_id": correlation_id}
+                return _Outcome(receipt, 202, "signature_request", request.id, request.version)
+
             try:
+                denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
+                if denial:
+                    return quarantine(denial, isolate=False)
                 credential = self.qualifications.verify(context.tenant_id, request.signer_id, request.credential_id)
-            except DomainError:
+            except (DependencyUnavailableError, OSError):
+                return hold_success("qualification_unavailable")
+            except (ForbiddenError, UnauthorizedError):
                 return quarantine("qualification_invalid_at_verification", isolate=False)
             # The provider-asserted signer must be the same subject the credential registry
             # knows for this request's signer_id/credential_id, not merely a well-formed ref.
@@ -972,14 +985,7 @@ class ReportSignatureService:
             try:
                 self._check_access(state, context, "verify_analyst_signature", body)
             except ConflictError as stop:
-                request.version += 1
-                request.updated_at = now
-                observe(state, request, context.actor_id, "callback", verification_result, now, callback=body)
-                self._record_audit(state, context, "receive_analyst_signature", "signature_request", request.id,
-                                   request.version, correlation_id, "rejected", stop.code)
-                receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined",
-                           "received_at": wire_time(now), "correlation_id": correlation_id}
-                return _Outcome(receipt, 202, "signature_request", request.id, request.version)
+                return hold_success(stop.code)
 
             receipt_id = new_id()
             signature = Signature(
