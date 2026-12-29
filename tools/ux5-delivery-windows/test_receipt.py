@@ -341,7 +341,7 @@ class Integrity(unittest.TestCase):
                 seal(self.dir, self.meta, jobs)
                 code, out, err = self.judge()
                 self.assertEqual((code, out.count("| skipped |")), (1, len(aside)), err)
-                self.assertIn(f"dom:{aside[0]}: skipped", err)
+                self.assertIn(f"| dom:{aside[0]} | skipped |", out)
         for lane, group in [("chrome", "delivery"), ("msedge", "layout")]:
             meta = {**self.meta, "lane": lane}
             log(self.dir, meta, group, tap(TAPS[group], aside=TAPS[group][:1]))
@@ -1000,8 +1000,8 @@ class Integrity(unittest.TestCase):
         for text in ["| G1 | failed | test_gaps.py:43 (test line 43, call) |", d.PRODUCT, d.MISSING,
                      "| G4B | error |", d.UNKNOWN, "| G18 | error |  | ValueError: order of the record |"]:
             self.assertIn(text, out)
-        for text in ["gaps: exit 1", "G8: failed", "G4B: error", "G18: error"]:
-            self.assertIn(text, err)
+        self.assertIn("| G8 | failed |", out)
+        self.assertEqual(err, "")
 
         # A receipt may not hide or relabel a red row, and a stopped collector is never trusted.
         receipt = d.read(self.dir / "receipt.json")
@@ -1077,6 +1077,53 @@ class Integrity(unittest.TestCase):
         seal(self.dir, self.meta, jobs)
         self.assertEqual(self.judge()[0], 0)
 
+    def test_only_postgres_16_is_evidence(self):
+        """Another server is no red row beside the others. Its M08 and M09 are those of another round."""
+        jobs = linux_round(self.dir, self.meta)
+        for version in ["postgres (PostgreSQL) 17.2\n", "postgres (PostgreSQL) 15.16.1\n", "PostgreSQL) 16.9\n", ""]:
+            log(self.dir, self.meta, "pg16", version)
+            seal(self.dir, self.meta, jobs)
+            code, _, err = self.judge()
+            self.assertEqual((code, err), (2, "linux: UNTRUSTED ValueError: pg16: another version\n"))
+
+    def test_the_rows_alone_say_whether_a_lane_passed(self):
+        """Whatever else ends a group red has a row of its own, so the exit code needs no second list."""
+        green = linux_round(self.dir, self.meta)
+        texts = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+
+        def collection():
+            data = d.read(self.dir / "restore.json")
+            data.update(exit=2, samples=[], collection=[dict(type="ImportError", message="x", raised="conftest.py:1")])
+            jobs["restore"]["exit"] = 2
+            d.write(self.dir / "restore.json", data)
+            log(self.dir, self.meta, "restore", "")
+
+        def killed():
+            jobs["gaps"]["exit"] = -9
+            (self.dir / "gaps.json").unlink()
+
+        def pg():
+            jobs["pg16"]["exit"] = None
+            for name in ("M08", "M09"):
+                del jobs[name]
+                for end in (".json", ".log"):
+                    (self.dir / (name + end)).unlink()
+        for change, rows in [(collection, ["restore:collect | error", "G18 | not_run"]), (killed, ["G1 | not_run", "G9 | not_run"]),
+                             (pg, ["pg16 | not_run", "UX5-UC-08-A-E02 | not_run"])]:
+            for name, text in texts.items():
+                (self.dir / name).write_bytes(text)
+            jobs = copy.deepcopy(green)
+            change()
+            seal(self.dir, self.meta, jobs)
+            code, out, err = self.judge()
+            self.assertEqual((code, err), (1, ""))
+            for row in rows:
+                self.assertIn(f"| linux | {row} |", out)
+            self.assertIn("| collect 退出碼 | `1` |", d.record(self.dir, self.meta))
+            with self.assertRaises(ValueError):
+                block = d.record(self.dir, self.meta)
+                d.read_record("linux", block.split()[3], block)
+
     def test_missing_group_and_early_stop(self):
         jobs = linux_round(self.dir, self.meta)
         for name in ["M08.json", "M08.log"]:
@@ -1093,9 +1140,9 @@ class Integrity(unittest.TestCase):
         for name in ["M09.json", "M09.log"]:
             (self.dir / name).unlink()
         seal(self.dir, self.meta, jobs)
-        code, _, err = self.judge()
+        code, out, err = self.judge()
         self.assertEqual(code, 1, err)
-        self.assertIn("M08: not run", err)
+        self.assertIn("| pg16 | not_run |", out)
         # A group that ended with 0 or 1 has written its rows.
         (self.dir / "gaps.json").unlink()
         seal(self.dir, self.meta, jobs)
@@ -1204,7 +1251,7 @@ class Integrity(unittest.TestCase):
                                    (0, json.dumps(dict(red=[])), False), (-9, json.dumps(dict(red=red)), False)]:
             with patch.object(d.subprocess, "run", return_value=SimpleNamespace(returncode=code, stdout=out, stderr="")):
                 if trusted:
-                    self.assertIn("browser:S08.2-修訂待簽: not_run", d.verify(self.dir, meta)[1])
+                    self.assertEqual([i["id"] for i in d.verify(self.dir, meta) if i["result"] == "not_run"], ["browser:" + n for n in red])
                 else:
                     with self.assertRaisesRegex(ValueError, "browser evidence"):
                         d.verify(self.dir, meta)
@@ -1224,7 +1271,7 @@ class Integrity(unittest.TestCase):
             return self.judge(["chrome"])
         code, out, err = judge(record)
         self.assertEqual((code, "UNTRUSTED" in err), (1, False), err)
-        self.assertEqual(re.findall("browser:(.*): not_run", err), list(d.NO_ENTRY))
+        self.assertEqual(re.findall(r"\| browser:(\S*) \| not_run \|", out), list(d.NO_ENTRY))
         shots = record["rows"][0]["shots"]
         self.assertEqual([s.get("same") for s in shots], [None, shots[0]["file"], None])
         unmarked, copied = copy.deepcopy(record), copy.deepcopy(record)
@@ -1329,7 +1376,7 @@ class ReadmeOnly(unittest.TestCase):
             meta = d.identity(tool, run, attempt, lane)
             if lane != "linux":
                 windows_round(directory, meta)
-                blocks[lane] = d.record(directory, meta, ["delivery: exit 1"])
+                blocks[lane] = d.record(directory, meta)
                 continue
             jobs = linux_round(directory, meta)
             rows = d.read(directory / "gaps.json")["samples"]
@@ -1337,7 +1384,8 @@ class ReadmeOnly(unittest.TestCase):
                 rows[index].update(broken(*d.PROBES[name][:3]))
             save(directory, meta, jobs, "gaps", rows)
             seal(directory, meta, jobs)
-            blocks[lane] = d.record(directory, meta, d.verify(directory, meta)[1])
+            d.verify(directory, meta)
+            blocks[lane] = d.record(directory, meta)
             self.linux = directory, meta, jobs
         return blocks
 
@@ -1482,6 +1530,8 @@ class ReadmeOnly(unittest.TestCase):
                 ("linux", [("| `G5` | passed | - | - | - |\n", "")], "missing items"),
                 ("linux", [("| `G5` | passed |", "| `G5` | skipped-ok |")], "item rows"),
                 ("linux", [("| attempt | `1` |\n", "")], "fields"),
+                # Free text can neither explain a red round nor stand beside a green one.
+                ("linux", [("| collect 退出碼 | `1` |", "| collect 退出碼 | `1` |\n| 其他問題 | `PG16` |")], "fields"),
                 ("linux", [(d.PIN, "d" * 40)], "product SHA"),
                 ("linux", [("| run | `99` |", "| run | `100` |")], "different runs"),
                 ("chrome", [("| `browser:S08.1-全部成功`", "| `browser:S08.1-其他`")], "other states"),

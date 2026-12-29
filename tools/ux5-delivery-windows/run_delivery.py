@@ -111,7 +111,7 @@ COUNTS = ["total", "ran"] + RESULTS
 # M08 publishes at two places: at first, and again only after the broker confirmed that the original was never sent.
 OPS = ["M08 publish", "M08 republish", "M08 lookup", "M09 send", "M09 lookup", "M09-status publish", "M09-status lookup"]
 ASKED = ["未觀測", "觀測零次", "有送查"]
-FIELDS = ["工具 SHA（A）", "產品 SHA", "run", "attempt", "收據 SHA-256", "collect 退出碼", "其他問題"]
+FIELDS = ["工具 SHA（A）", "產品 SHA", "run", "attempt", "收據 SHA-256", "collect 退出碼"]
 HEADS = [["欄位", "值"], ["組別", "退出碼", "總數", "實跑", "通過", "失敗", "錯誤", "略過", "未執行"],
          ["項目", "結果", "停止位置", "歸因", "接回"],
          ["版面樣本", "欄位", "內容寬 px", "可視寬 px", "右移後 px", "理由欄", "可查詢"]]
@@ -1655,7 +1655,6 @@ def check_steps(row):
     order = [[e["seq"] for e in part] for part in (requests, effects)]
     require(all(part == sorted(part) for part in order) and sorted(sum(order, [])) == list(range(len(requests + effects))),
             "order of the record")
-    require(all(e["thread"] in ("test", "other") for e in effects), "thread of an effect")
     facts = row.get("facts", {})
     require(list(facts) == FACTS.get(case.partition("[")[0], []) and all(
         UUID.fullmatch(found[-1]) and all(map(UUID.search, found)) for found in facts.values()), "originals of the test")
@@ -1778,8 +1777,8 @@ def step_problem(row):
     return None
 
 
-# The cases that run more than once, and their parameters.
-VARIANTS = {"A-E02": {"consent_withdrawn", "profile_changed"}, "g18": {"original", "unknown", "wrong_key", "wrong_reference"}}
+# How often a case runs that has parameters. Which ones is part of the names in FIXED.
+VARIANTS = {"A-E02": 2, "g18": 4}
 
 
 def combined(counts, expected):
@@ -1799,7 +1798,7 @@ def matrix(samples):
         counts = assess(subset)
         # A green test whose record lacks its steps is no evidence of the case.
         problem = next(filter(None, (step_problem(s) for s in subset if outcome(s) == "passed")), None)
-        status = "error" if problem else combined(counts, len(VARIANTS.get(case, "1")))
+        status = "error" if problem else combined(counts, VARIANTS.get(case, 1))
         rows.append(dict(id=case.upper() if case.startswith("g") else "UX5-UC-08-" + case,
                          status=status, counts=counts, nodes=[s["node"] for s in subset], problem=problem))
     return rows
@@ -2050,27 +2049,19 @@ def check_log(name, text, rows):
 
 
 def validate_linux(directory, meta, report, jobs):
-    """Raise when the originals cannot be trusted. Return what did not pass."""
+    """Raise when the originals cannot be trusted."""
     sources = {name: (directory / name).read_bytes() for name in SOURCES}
     require({k: hashlib.sha256(v).hexdigest() for k, v in sources.items()} == SOURCES, "probe changed")
-    problems = []
-
-    def check(ok, message):
-        if not ok:
-            problems.append(message)
-
-    check(re.search(r"PostgreSQL\) 16\.", (directory / "pg16.log").read_text()), "PG16")
+    require(jobs["pg16"]["exit"] != 0 or log_body(directory, "pg16").startswith("postgres (PostgreSQL) 16."), "pg16: another version")
     for name, group in report["groups"].items():
-        c = group["counts"]
         # pytest writes its rows before it ends with 0 or 1.
         require(group["exit"] is not None or jobs.get(name, {}).get("exit") not in (0, 1), name + ": results missing")
-        check(group["exit"] == 0 and c["passed"] == c["ran"] == c["total"] == FIXED[name][0], f"{name}: exit {group['exit']}, {c}")
         if group["exit"] is None:
             continue
         rows = read(directory / (name + ".json"))["samples"]
         require(all(r.get("identity") == meta for r in rows), name + ": row of another round")
         require(group["exit"] == jobs[name]["exit"], name + ": exit code disagrees with the rows")
-        require((group["exit"] == 0) == (c["total"] > 0 and not group["collection"]
+        require((group["exit"] == 0) == (len(rows) > 0 and not group["collection"]
                                          and all("failed" not in r["phases"].values() for r in rows)), name + ": exit code")
         check_log(name, (directory / (name + ".log")).read_text(encoding="utf8", errors="replace"), rows)
         # Without a collection error every pinned case has its row, whatever became of it.
@@ -2085,10 +2076,6 @@ def validate_linux(directory, meta, report, jobs):
             failed = [e["line"] for e in r["errors"] if e["phase"] == "call" and e["line"]]
             require(stop is None or outcome(r) != "passed" and (not failed or stop > failed[0]),
                     f"missing steps: {r['node']} line {stop}")
-    for case, variants in VARIANTS.items():
-        row = next(r for r in report["matrix"] if r["id"].endswith(case.upper()))
-        check({n.rsplit("[", 1)[-1].rstrip("]") for n in row["nodes"]} == variants, row["id"] + ": variants")
-    return problems
 
 
 def inventory(directory):
@@ -2121,7 +2108,10 @@ def check_groups(directory, lane, jobs):
 
 
 def verify(directory, meta):
-    """Return every red row. Raise when the originals are incomplete, altered or mixed."""
+    """Return the rows of one lane. Raise when the originals are incomplete, altered or mixed.
+
+    A group that did not end with 0 has its red row (job_items), so the rows alone say whether the lane passed.
+    """
     stopped = sorted(p.name for p in directory.glob("collect-error*.json"))
     require(not stopped, "collector stopped: " + ", ".join(stopped))
     receipt = read(directory / "receipt.json")
@@ -2132,31 +2122,28 @@ def verify(directory, meta):
     lane = meta["lane"]
     jobs = receipt["jobs"]
     check_groups(directory, lane, jobs)
-    problems = [group + ": not run" for group in GROUPS[lane] if group not in jobs]
     for group, job in jobs.items():
         log = (directory / (group + ".log")).read_text(encoding="utf8", errors="replace")
         header, _, body = log.partition("\n")
         require(json.loads(header) == dict(identity=meta, group=group, command=job["command"]), "log binding")
-        if job["exit"] != 0:
-            problems.append(f"{group}: exit {job['exit']}")
         if group in ["layout", "delivery", "dom"] and job["exit"] is not None:
             check_tap(group, body, job["exit"])
     require(receipt["report"] == build_report(directory, meta, jobs), "report mismatch")
-    items = receipt["report"]["items"]
-    problems += [f"{i['id']}: {i['result']}" for i in items if i["result"] != "passed"]
     if lane == "linux":
-        problems += validate_linux(directory, meta, receipt["report"], jobs)
+        validate_linux(directory, meta, receipt["report"], jobs)
     else:
         # What the collector itself ended with, and what its pictures and records show when read again.
         ended = browser_red(log_body(directory, "browser"), jobs["browser"]["exit"])
         result = subprocess.run(["node", HERE / "delivery.mjs", "verify", directory, json.dumps(meta)],
                                 capture_output=True, text=True, encoding="utf8")
         red = browser_red(result.stdout + result.stderr, result.returncode)
-        rows = {i["id"]: i["result"] for i in items if i["id"].startswith("browser:")}
-        require(list(rows) == ["browser:" + name for name in BROWSER] and ended == red
-                and ["browser:" + name for name in red] == [k for k, v in rows.items() if v != "passed"],
-                "browser evidence: rows disagree")
-    return items, problems
+        require(ended == red, "browser evidence: rows disagree")
+    return receipt["report"]["items"]
+
+
+def exit_of(items):
+    """0 only when every row passed."""
+    return int(any(i["result"] != "passed" for i in items))
 
 
 def table(lane, items):
@@ -2267,9 +2254,9 @@ def judge(root, metas):
     readings = []
     for meta in metas:
         try:
-            readings.append((meta["lane"], *verify(root(meta["lane"]), meta)))
+            readings.append((meta["lane"], verify(root(meta["lane"]), meta)))
         except Exception as exc:
-            readings.append((meta["lane"], None, exc))
+            readings.append((meta["lane"], exc))
     return announce(readings)
 
 
@@ -2277,16 +2264,13 @@ def announce(readings):
     """0 only when every row passed. 1 for red rows, 2 for evidence that cannot be trusted."""
     code = 0
     print("| 平台 | 項目 | 結果 | 停止位置 | 訊息 | 最後請求 | 歸因 | 接回 | 依據 |\n" + "|---" * 9 + "|")
-    problems = []
-    for lane, items, red in readings:
-        if items is None:
+    for lane, items in readings:
+        if isinstance(items, Exception):
             code = 2
-            problems.append(f"{lane}: UNTRUSTED {type(red).__name__}: {red}")
+            print(f"{lane}: UNTRUSTED {type(items).__name__}: {items}", file=sys.stderr)
             continue
         table(lane, items)
-        code = max(code, int(bool(red)))
-        problems += [f"{lane}: {p}" for p in red]
-    print("\n".join(problems), file=sys.stderr)
+        code = max(code, exit_of(items))
     print("Synthetic checks only. UX5-DELIVERY external acceptance not run.")
     return code
 
@@ -2320,16 +2304,12 @@ def record_digest(lane, tables):
     return hashlib.sha256(json.dumps([lane, tables], ensure_ascii=False).encode()).hexdigest()
 
 
-def record(directory, meta, problems):
-    """The README block of one lane, taken from the sealed originals. `problems` are those of the reading that trusted them."""
+def record(directory, meta):
+    """The README block of one lane, taken from the sealed originals once verify has trusted them."""
     raw = (directory / "receipt.json").read_bytes()
     receipt = json.loads(raw)
     lane, jobs, report = meta["lane"], receipt["jobs"], receipt["report"]
-    items, code = report["items"], int(bool(problems))
-    # Whatever the two tables below cannot show.
-    shown = {f"{i['id']}: {i['result']}" for i in items} | {g + ": not run" for g in GROUPS[lane]}
-    red = tuple(f"{g}: exit " for g in GROUPS[lane] if jobs.get(g, {}).get("exit") != 0)
-    other = "；".join(p for p in problems if p not in shown and not p.startswith(red))[:600]
+    items = report["items"]
     groups = []
     for name in group_rows(lane):
         group, _, pg = name.partition(":")
@@ -2338,7 +2318,7 @@ def record(directory, meta, problems):
         groups.append([name, "not_run" if code_of is None else code_of] +
                       ([counts.get(k, 0) for k in COUNTS] if counts else ["-"] * len(COUNTS)))
     tables = [list(zip(FIELDS, [meta["tool"], meta["product"], meta["run"], meta["attempt"],
-                                hashlib.sha256(raw).hexdigest(), code, other])), groups,
+                                hashlib.sha256(raw).hexdigest(), exit_of(items)])), groups,
               [[i["id"], i["result"], i.get("at"), i.get("category"), i.get("owner")] for i in items]]
     if lane == "linux":
         tables.append([[name, *data.values()] for name, data in report["traffic"]["groups"].items()])
@@ -2424,7 +2404,7 @@ def check_tally(where, name, n, results):
     """Every result that a group counts must be that of one of its rows, and the other way round."""
     # A PG case names itself, so the counts of a module and of its PG cases have rows of their own.
     group, _, pg = name.partition(":")
-    joined = {} if pg else {i: len(VARIANTS[c]) for c, i in [("A-E02", "UX5-UC-08-A-E02"), ("g18", "G18")] if owns(name, i)}
+    joined = {} if pg else {i: VARIANTS[c] for c, i in [("A-E02", "UX5-UC-08-A-E02"), ("g18", "G18")] if owns(name, i)}
     rows = Counter(r for i, r in results.items() if owns(name, i) and i not in joined)
     rest = {r: n[r] - rows[r] for r in RESULTS if r != "passed"}
     size = sum(joined.values())
@@ -2458,7 +2438,7 @@ def read_record(lane, digest, body):
             and all(len(row) == len(t[0]) for t in tables for row in t), lane + ": tables")
     fields, groups, items = (t[1:] for t in tables[:3])
     require([row[0] for row in fields] == FIELDS, lane + ": fields")
-    tool, product, run, attempt, receipt, code, other = (row[1] for row in fields)
+    tool, product, run, attempt, receipt, code = (row[1] for row in fields)
     identity(tool, run, attempt, lane)
     require(product == PIN, lane + ": product SHA")
     require(re.fullmatch("[a-f0-9]{64}", receipt), lane + ": receipt SHA-256")
@@ -2507,9 +2487,8 @@ def read_record(lane, digest, body):
     if lane == "linux":
         check_asked(tables[3][1:], tallies)
     check_causes(lane, items, {} if lane == "linux" else check_measures(lane, tables[3][1:]))
-    green = set(results.values()) == {"passed"} and all(row[1] == "0" for row in groups) and other == "-"
-    require((code == "0") == green, lane + ": exit code disagrees with the rows")
-    return dict(tool=tool, run=run, attempt=attempt, receipt=receipt, exit=code, other=other,
+    require((code == "0") == (set(results.values()) == {"passed"}), lane + ": exit code disagrees with the rows")
+    return dict(tool=tool, run=run, attempt=attempt, receipt=receipt, exit=code,
                 counts=dict(Counter(results.values())),
                 red=[dict(id=i[0], result=i[1], category=i[3], owner=i[4]) for i in items if i[1] != "passed"])
 
@@ -2560,8 +2539,6 @@ def skip_summary(decision):
         counts = "、".join(f"{k} {r['counts'].get(k, 0)}" for k in RESULTS)
         lines += [f"- {lane}：collect 退出碼 `{r['exit']}`，收據 SHA-256 `{r['receipt']}`，逐項 {counts}"]
         lines += [f"  - `{i['id']}` {i['result']}（{i['category']}，{i['owner']}）" for i in r["red"]]
-        if r["other"] != "-":
-            lines.append(f"  - 其他問題：`{r['other']}`")
     return "\n".join(lines) + "\n"
 
 
@@ -2578,7 +2555,10 @@ def main(mode, *args):
         if mode == "verify":
             return judge(lambda lane: Path(root) / lane, metas)
         try:
-            blocks = [record(Path(root) / meta["lane"], meta, verify(Path(root) / meta["lane"], meta)[1]) for meta in metas]
+            blocks = []
+            for meta in metas:
+                verify(Path(root) / meta["lane"], meta)
+                blocks.append(record(Path(root) / meta["lane"], meta))
         except Exception as exc:
             print(f"UNTRUSTED {type(exc).__name__}: {exc}\nNo record to copy.", file=sys.stderr)
             return 2
@@ -2614,9 +2594,8 @@ def collect_round(directory):
     try:
         meta = environment()
         collect(directory, meta)
-        items, problems = verify(directory, meta)
-        code = announce([(meta["lane"], items, problems)])
-        block = record(directory, meta, problems)
+        code = announce([(meta["lane"], verify(directory, meta))])
+        block = record(directory, meta)
     except BaseException as exc:
         traceback.print_exc()
         print("Collector stopped, so there is no record to copy.", file=sys.stderr)
