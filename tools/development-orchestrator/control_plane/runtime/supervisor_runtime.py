@@ -2803,25 +2803,22 @@ def _orphaned_leases(
 
 
 def _give_up_orphaned_leases(config: dict[str, Any], state: dict[str, Any], task_id: str) -> None:
-    """Drop them on file before the next lease of the card is: only one run may write to the board for it.
+    """End them on file before the next lease of the card is: only one run may write to the board for it.
 
-    As ``poll_workers`` does it: what is left of them still owes its end.
+    Nobody has seen them end, so they still owe that, as one ``poll_workers`` drops does.
     """
-    given_up = {
-        run_id: worker for run_id, worker in _orphaned_leases(config, state, _load_disk_leases(config)[0]).items()
-        if task_id in cards_of_lease(worker)
-    }
-    if not given_up:
-        return
-    on_file = load_runtime_state(config)
-    for run_id in given_up:
-        if run_id in on_file["workers"]:
-            _drop_worker_record(on_file, run_id)
-    save_runtime_state(config, on_file)
-    for run_id, worker in given_up.items():
+    for run_id, worker in _orphaned_leases(config, state, _load_disk_leases(config)[0]).items():
+        if task_id not in cards_of_lease(worker):
+            continue
+        message = "Dropped orphaned worker after its queue event disappeared; its card is dispatched again."
+        persist_worker_lease(
+            config, state, run_id,
+            {**worker, "status": "superseded", "given_up": True, "last_event_at": utc_now(), "last_error": message},
+            save_fn=save_runtime_state,
+        )
         write_activity_log(config, {
-            "type": "worker_reaped", "provider": worker.get("provider"), "task_id": task_id, "worker_run_id": run_id,
-            "message": "Dropped orphaned worker after its queue event disappeared; its card is dispatched again.",
+            "type": "worker_reaped", "provider": worker.get("provider"), "task_id": task_id, "message": message,
+            "worker_run_id": run_id,
         })
 
 

@@ -1050,6 +1050,7 @@ _PRUNED_EVIDENCE_FIELDS = (
     "delivery_phase",
     "parent_run_id",
     "settled_by_run_id",
+    "given_up",
     "launched_run_id",
     "reservation_id",
     "name_used_before",
@@ -1117,7 +1118,9 @@ def end_is_unknown(worker: Mapping[str, Any]) -> bool:
     That goes for an unsettled delivery, and for a run that was given up while it
     was going on without ever having named a process.
     """
-    return delivery_is_unsettled(worker) or not is_terminal_worker(worker) and not _names_a_process(worker)
+    return delivery_is_unsettled(worker) or not _names_a_process(worker) and (
+        not is_terminal_worker(worker) or bool(worker.get("given_up")) and not worker.get("settled_by_run_id")
+    )
 
 
 def mark_delivery_unsettled(worker: dict[str, Any]) -> None:

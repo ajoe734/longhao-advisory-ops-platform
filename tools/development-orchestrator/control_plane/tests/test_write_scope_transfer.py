@@ -9544,6 +9544,18 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         self.assertEqual(self._r4_disk_workers()["run-a"]["status"], "superseded")
         return cfg, late, run_id
 
+    def _r17_settle(self, cfg: dict) -> None:
+        """The end of the lost run is told, or no history would push it out; its receipt is gone from the card by now."""
+        lost = runtime_repo.recorded_run(runtime_repo.load_runtime_state(cfg), "run-a")
+        if lost is None or not runtime_repo.end_is_unknown(lost):
+            return
+        self._r22_final(cfg, "run-a")
+        self._r5_tick(cfg)
+        board = self.read_board()
+        for task in board["tasks"]:
+            (task.get("worker_outcomes") or {}).pop("run-a", None)
+        self.write_board(board)
+
     def _r17_assert_only_writer(self, cfg: dict, run_id: str) -> None:
         b = "UX5-BONUS"
         self._r8_refused(cfg, "progress", [b, "Still here"], AI_NAME="Codex2", ORCH_RUN_ID="run-a")
@@ -10028,6 +10040,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
         elif where == "pruned":
             self._r4_reload_and_save(cfg)
         elif where == "evicted":
+            self._r17_settle(cfg)
             self._r15_evict(cfg, range(200))
         if where != "on file":
             self.assertNotIn("run-a", self._r4_disk_workers())
@@ -10149,6 +10162,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
     def test_r18_finding1_a_full_list_of_ended_runs_lets_no_copy_add_one(self) -> None:
         with mock.patch.object(runtime_repo, "_ENDED_RUNS_LIMIT", 20):
             cfg, late, run_id = self._r17_superseded("r18-f1-full")
+            self._r17_settle(cfg)
             for numbers in (range(200), range(200, 400)):
                 self._r15_evict(cfg, numbers)
             ended = json.loads(self.state_file.read_text())["maintenance"]["ended_runs"]
@@ -10168,6 +10182,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
 
     def test_r18_finding1_the_list_of_ended_runs_is_not_lost_unnoticed(self) -> None:
         cfg, late, _ = self._r17_superseded("r18-f1-list")
+        self._r17_settle(cfg)
         self._r15_evict(cfg, range(300))
         latest = json.loads(self.state_file.read_bytes())
         self.assertIn(runtime_repo._run_mark("run-a"), latest["maintenance"]["ended_runs"])
@@ -12214,7 +12229,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 versions = [card if card is writes else {**writes, "write_scopes": card} for card in (one, other)]
                 given = task_given_to({"task": versions[0], "metadata": {"task": versions[1]}})
                 with self.assertRaises(SystemExit):
-                    validate_write_scopes_list(given["write_scopes"], allow_empty=True, context="given")
+                    write_scope_transfer.validate_write_scopes_list(given["write_scopes"], allow_empty=True, context="given")
 
     # -- Round 22 ----------------------------------------------------------
 
@@ -12495,6 +12510,7 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
                 for _ in range(2):
                     case._r5_tick(cfg)
                     case._r4_reload_and_save(cfg)
+                    case._r15_evict(cfg, range(300))
                     self.assertFalse(case.transfer(transfer_id="r22-f5").ok)
                 case._r5_command(
                     cfg, "progress", [a, "Over"], AI_NAME="Claude2", ORCH_RUN_ID="run-a", WORKER_DELIVERY_FINAL="1",
