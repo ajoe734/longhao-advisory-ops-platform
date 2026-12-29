@@ -1547,3 +1547,40 @@ PYTHON="$root/.venv/bin/python" bash "$root/../longhao-follow-1230-32/packet/res
 | 重載後矛盾、供應商不一致 | 新增五例全敗。verified 後 failed 或 rejected 回 failed，cancelled 或 not_found 未標記人工覆核。供應商不同仍送出一次查詢。 | qa/test_ux_v4_recovery.py:812、819、845。必須阻止重送、錯誤簽章和發布。 |
 | 單檔提案 | 第二條 exit 0，離線樹 `c8c68a1331638362fe304ed9ab308a3a6deb468f`。腳本執行期間更新，同一組跑兩次，各 13 過、224 未選、2 警告（301.43s、182.76s）。首次用系統 Python 的隔離環境缺 pytest，exit 1，未列為產品測試。 | query.patch SHA256 `69bfb6d4873bbf947e4b0ba95fae8ad701c3f401595bf69f13c81e8e17e65804`。保留授權、版本、交易指紋、合成與供應商核對，以同鍵及 correlation_id 呼叫 SigningDesk.query_original，保留 RecoveryService 查後重讀職務及歸屬。待 Supervisor 協調 apps/api/src/modules/recovery/sources.py 寫入範圍，分支尚無產品修正。 |
 | operational_acceptance_sha、ux_v5_acceptance_report | 皆待驗。退修 1、2、4、5 見前表，本輪未重跑。 | 未改契約、migration、畫面。待正式修正後回歸、獨審、同版 CI、合併及 hosted 1440×900 繁中驗收。未驗 PG、真實供應商及正式設定。 |
+
+### 2026-12-30 原件對帳 UC-06.entry、UC-06.recovered（#681，未交審）
+
+主庫 `.artifacts/ux4-uat-acceptance-audit-7253c900/audit-390-report.md` 的受測版
+`7253c90065bbc2c5591360c4e25bb14255fe3efa` 未改。共同基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a`，
+對照 dev `287bdc8b1a5fb90ffef316f8f27e7a5f00068a04` 與起始 PR `3b1dd7f926cead64ac4be550e4bd284bb9db2ef1`。
+以下回歸與隔離提案存於 `b2e9c1bc186955ddbe69a574f4b85b588cac7731`，未改產品、契約、migration 或共用畫面。
+
+| 情境 | 程式與檢查 | 實測結果及邊界 |
+|---|---|---|
+| UC-06.entry | ReviewQueueScreen → FetchM06Api → M06Controller → AgoraReviewService.list_review_cases，tests/modules/agora_review/test_uat.py，apps/admin/tests/research-uc06.mjs | dev 未帶 assigned_to_me，直接給 true 仍取未指派 001，預期本人 003。#681 分頁先按租戶與本人篩選，limit=1 依序 003、005，total 2、1，排除同 actor 異租戶、未指派及同事。保留 analyst 未篩選時可見未指派供認領，analyst_reviewer 可見同租戶全列。 |
+| UC-06.recovered | ReportVersionsScreen.freeze → FetchM07Api.getSigningPackage → freezeReportVersion。tests/modules/research/test_ux5_review_subflow_behavior.py 走 TestClient 及 M07 真實凍結檢核 | dev 送空陣列且無核准仍 POST。#681 無核准提示且不送，成功送最新核准、雙摘要、If-Match 與冪等鍵。API 確認簽署包 ID、version、missing_reviews、前後版核准無交集，空、舊版、缺一類、11 筆各 422，同 ETag 雙核准 200 ready_to_sign。 |
+| 缺部分覆核、核准缺 ID、包的 report_version_id 或 version 不符 | tests/modules/research/uc06-freeze.patch 含四個重現與隔離修正 | #681 每例仍 POST 一次，這只證明送件，未證明後端接受。隔離修正後各有提示、零 POST。待 Supervisor 移交 research.tsx 後才套用。 |
+| 退修 3、operational_acceptance_sha、ux_v5_acceptance_report | 見上節 query.patch 與退修 1/2/4/5 紀錄 | 未重套 cases.patch。仍待 recovery/sources.py 單檔授權及畫面交接，未交審。兩項 acceptance 待驗。合成資料、記憶體及 jsdom 攔截 HTTP，未驗 PG、真實外部服務、正式設定或 hosted 1440×900 瀏覽器。 |
+
+使用主庫 .venv Python 3.12、前述 run_research_tests、Node v22.23.5。API 合跑 exit 0，15 過、30 未選、2 棄用警告。以下隔離重現由分支根目錄開始，測試檔取上述 b2e9c1bc。首次 dev 副本缺 workers 未列為產品結果，補齊後重跑。
+
+```bash
+export PYTHONPATH="$PWD/apps/api/src:$PWD"
+run_research_tests tests/modules/agora_review/test_uat.py tests/modules/research/test_ux5_review_subflow_behavior.py -k 'test_uat or uc06_recovered'
+d=$(mktemp -d)
+git archive 287bdc8b apps/admin apps/api workers tests/modules/agora_review | tar -x -C "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+cp tests/modules/agora_review/test_uat.py "$d/tests/modules/agora_review/"
+cp apps/admin/tests/research-uc06.mjs "$d/apps/admin/tests/"
+(cd "$d" && PYTHONPATH="$PWD/apps/api/src:$PWD" python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/agora_review/test_uat.py -k uc06_entry) # exit 1，1 敗 13 未選
+(cd "$d/apps/admin" && node --test tests/research-uc06.mjs) # exit 1，子例 1 過 3 敗
+d=$(mktemp -d)
+git archive b2e9c1bc apps/admin | tar -x -C "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+(cd "$d/apps/admin" && node --test tests/research-uc06.mjs) # exit 0，4 子例過
+patchfile="$PWD/tests/modules/research/uc06-freeze.patch"
+(cd "$d" && git apply --include=apps/admin/tests/research-uc06.mjs "$patchfile")
+(cd "$d/apps/admin" && node --test tests/research-uc06.mjs) # exit 1，4 過 4 敗
+(cd "$d" && git apply --include=apps/admin/src/screens/research.tsx "$patchfile")
+(cd "$d/apps/admin" && node --test tests/research-uc06.mjs && node_modules/.bin/tsc -b) # 各 exit 0，8 子例過
+```
