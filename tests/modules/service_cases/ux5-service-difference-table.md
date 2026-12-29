@@ -30,7 +30,7 @@
 | D-3 收集原契約、研究、交付證據 | 需修改（G5、G14、G19） | 見 B-3、C-1、C-2；受限事項只顯示中性狀態 | C `restricted_review…`；U |
 | D-4 形成處置方案 | 已符合 | 沿用 | B `d_n01` |
 | D-5 確認已執行處置 | 需修改（G11） | 讀 M14 原退款；確認後自動更新案件 | C `confirmed_refund…` |
-| D-6 保留重開與改善關聯 | 需修改（G9） | 重開後仍可讀前次處置。改善案轉交未做，見「未完成」 | C `original_words…` |
+| D-6 保留重開與改善關聯 | 需修改（G9） | 重開後仍可讀前次處置。DEV-22 已合入稽核端，宿主接線仍缺，見 B3 | C `original_words…` |
 | E-1 關聯活動、受眾與預算 | 缺（G15） | 活動須有正式研究、合格會員與預算 | C `attendance…`；Q；U |
 | E-2 確認參加與權益 | 缺（G15） | 出席、缺席、意願各自登錄並留歷次紀錄 | C `attendance…`；U |
 | E-3 使用正式研究服務 | 已符合 | 沿用 | B `e_n01` |
@@ -87,7 +87,7 @@
 | 專業回答有研究依據 | 草稿、核准與送出引用同一發布版本 | C `adviser_answers…`、`new_advice…` |
 | 行政問題以同一案件解決 | 同案讀回原話、交接、款項與交付 | C `original_words…`、`case_follows…` |
 | 申訴公平、補救可查 | 獨立處理者、原退款確認後才能結案 | B `d_n01`、`d_e02`；C `confirmed_refund…` |
-| 改善原因能回到制度 | **部分完成**：退回原因、重開原因與交接理由可查，尚未自動送入改善案 | C `progress_and_returned…` |
+| 改善原因能回到制度 | 退回、重開與交接理由可查。重大性由內稽判定，轉介接線待整合 | C `progress_and_returned…` |
 | 活動服務與銷售成效分開 | 履約成果與商機筆數分別核對 | B `e_n01`、`e_e02`；C `attendance…` |
 
 ## 未完成與限制
@@ -98,16 +98,41 @@
 | --- | --- | --- |
 | 1440×900 真實瀏覽器畫面 | 本 VM 不得啟動瀏覽器或伺服器，本機只有 jsdom 流程。Chrome 由 PR 的 `ux5-uat` 執行，見 [ux5-service-uat-evidence.md](ux5-service-uat-evidence.md) | Windows Edge 於合併後補跑 |
 | G18 重開率、準時履約率 | 指標定義在 `analytics/domain.py`，不在本卡範圍 | UX5-KPI |
-| D-6 重大缺失轉改善案 | M13 保留理由與稽核事件，未建立 M14 改善案 | Supervisor 另派 M13 → M14 接點，見下方 |
+| D-6 重大缺失轉改善案 | DEV-22 的宿主接線仍在補丁內 | 見 B3 |
 | 研究需求自動出現在研究佇列 | 目前記在服務案，由顧問在研究工作台處理；M07 沒有接收需求的契約 | UX5-RESEARCH |
 | E-5 自動轉入 S02 來源 | S02 來源由 M10 擁有；本卡只控制可否建立後續聯絡案 | UX5-OPPORTUNITY |
 | 約定顧問會議的到期義務 | M02 目前只提供年度回顧義務，M13 不從預約反推契約義務 | M02（UX5-SUBSCRIPTION）提供約定會議義務 |
-| 舊的活動後聯絡入口仍接受來源證據 | 既有相容契約未填活動 ID 時，仍以同意與來源證據核對，不核對出席 | 契約負責人決定是否停用 |
 | 顧問時段、會議長度 | 預設為合成時段，公司尚未核定。防重複只比對相同開始時間 | 排程來源 |
 | `persistence.sql` 併入正式 migration | 仍為 proposal | 資料負責人 |
 
-### D-6 改善案接點（待 Supervisor 登錄追蹤卡）
+## #673 同步後盤點與退修對照
 
-M13 原案歷程保留退回補正、重開與轉法遵理由（`returned`、`reopened`、`escalated` 的 `reason_code`）。受限轉交的原因僅留在受限紀錄，一般頁不揭露。可用原案與版本查核 `m13.return_service_case`、`m13.reopen_service_case`、`m13.escalate_service_case` 的稽核結果、執行人、時間及關聯編號。稽核結果與原案理由分開查核。
+原候選 `5ed0c694eec6497be54cf2bb48094f27c3968a43` 合入 `562b9208c53ce31f21b87e36b9c8174ebcdab7f2` 得 `6bc0e652be08731df79c9a559e467f6385054bc6`。保留 Antigravity 舊簽核。上表的「基準」與 G1 至 G19 仍為歷史對照。以下覆核全部 27 步、15 例外及 15 種畫面狀態。已符合指服務模組的實作範圍，瀏覽器原件另驗。
 
-建議 M14 接收租戶、原案 ID 與版本、來源事件 ID（去重）、事件類別與時間、稽核關聯編號、重大缺失判定及分級、授權可見的原因分類與證據引用、責任單位及改善期限。受限證據只傳授權引用。由 M14 回傳改善案 ID、狀態及驗證結果供原案追蹤。此接點尚未實作，M13 不推定重大缺失，也不代建改善案。
+| 流程 | 步驟所在畫面 | 同步後判斷 |
+| --- | --- | --- |
+| A | S14.1 第 1–2 步、S14.2 第 3 步、S14.3 第 4–5 步 | 年度回顧與 E01–03 已有實作。第 1 步需移除無義務的手動年度回顧選項，保留原案標籤。約定會議仍缺 B2 |
+| B | S14.2 第 1–4 步、S14.3 第 5 步 | 同案辨識、版本判讀、發布前阻擋與 E01–03 沿用。第 4 步自動接收研究需求仍缺上游契約 |
+| C | S14.2 第 1–4 步、S14.3 第 5 步 | 原案查詢、轉交與 E01–03 的處理已符合。第 5 步保留 F2。E03 跨案重開率見 G18 |
+| D | S14.2 第 1–4 步、S14.3 第 5–6 步 | 分級、利益衝突、退款確認與 E01–03 沿用。第 6 步重開已符合，改善轉介缺正式掛載 |
+| E | S14.1 第 1–2 步、S14.2 第 3 步、S14.3 第 4 步、S11.1 第 5 步、S12.3 第 6 步 | 第 1–4 步與 E03 沿用。第 5 步及 E01–02 需停用附件取代出席的路徑。S02 自動轉入與第 6 步效益由原模組提供，未在此證實 |
+
+| 原退修與來源 | 本版核對與邊界 |
+| --- | --- |
+| #575 `20ad7a9e` F1、F2 | S14.3 五狀態沿用。逐筆 `allowed_actions` 控制本人校正，`CostEvidence.query` 與 `hasCostEvidence` 保留補連前的行政工時。S14.2 多階併案回最早原案。見上表 A-4、C-5、B-1 |
+| `30d5f814` → `2aa55ba7` A1 | 保留 `ServiceFlow.evidence`、`SERVICE_PATHS`、工時 ID、逐筆版本、時區與寫入順序負例。見 `test_service.py` |
+| `b1cfdcb7` → `a301d025` B1 | S14.1 五狀態沿用。S14.2 佇列與歷程採繁中對照，保留自由文字，受限轉交只顯示「專責處理中」。S14.3 沿用結案與重開間距。見 U、`service.mjs` 與 `receipt.py` |
+| B2 | M02 UX5-SUBSCRIPTION 仍須提供約定會議的到期義務。預約不產生契約義務 |
+| E-5 | `6bc0e652` 以有效同意及附件略過活動，POST 回 201。C 的 `test_source_asset_cannot_replace_verified_activity_attendance` 在該版退出 1。`f957c7f8` 起 `create_service_case` 拒絕缺活動的請求，核對當期同意及 `_follow_up_activity`。附件選填。既有呼叫者須傳 `activity_id`，缺出席回 409，拒絕稽核一次。未知結果仍以原鍵重送，確定拒絕才允許改值換鍵 |
+| Analytics 原 422 | `2a3368bc` 已在同步版。以 `PYTHONPATH=apps/api/src:. python -m pytest -q tests/modules/analytics/test_ux5_remaining_product_gaps.py::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering` 在 `6bc0e652` 實跑 1 過，退出 0。先前退出 130 不計 |
+
+### B3 服務轉介與統計唯讀
+
+`f566baa1` 包含內稽程式、測試與 [31 檔補丁](../../../project/ux-v5-evidence/UX5-SERVICE/audit-referral-integration.patch)。[DEV-22 接回清單](../audit/ux5-service-referral-integration.md) 列明全部路徑。主線 `audit/http.py:register` 需目錄有 `audit.service_referral_changed` 才呼叫 `connect_service_cases`。目前事件未登錄，M13 未掛載 `get_audit_referral_events`，Analytics 的 `M13_READ_ONLY_AUDIT_ACTIONS` 也尚未列入此操作。不可只接查詢而改變歷史統計。
+
+須由 Supervisor 協調共用 API、事件、RBAC、fixtures、QA 目錄與 RESEARCH 的寫入順序，另由持有者接回 `apps/api/src/modules/analytics/module_facts.py`、`workers/tasks/finance_control/consumer.py`、`workers/tasks/service_referral_events.py`、`database/migrations/0011_audit_service_referral.sql`、兩個 audit 測試與 `.github/workflows/ci.yml`。本卡未修改上述路徑。補丁檢查及隔離測試不代表正式宿主已接通。
+
+### 正式驗收
+
+- `operational_acceptance_sha` 未登錄。新候選需重新獨審及完整 CI，合併後固定實際產品 SHA，收集 Chrome 與 Windows Edge 繁中 1440×900 全流程、拒絕、未知及恢復原件。
+- `ux_v5_acceptance_report` 未登錄。依 [驗收探針](ux5-service-uat-evidence.md) 逐件核對原件、實跑數及未滿足條件後交獨審。舊核准與離線測試均不抵用。
