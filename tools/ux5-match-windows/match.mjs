@@ -993,6 +993,9 @@ async function recoverBoth(page, origin, token, output, phase) {
   await shot(refusal.getByRole("heading"), "無權限或找不到評估");
   await shot(refusal.locator("p"), "參考代碼：");
   assert.equal(phase.shots.at(-1).actual, `請洽授權人員接手。參考代碼：${reference}`);
+  await assertNoActions(panel);
+  assert.equal(await panel.locator('[data-state="unknown"], textarea, #evaluation-facts-title').count(), 0);
+  assert.equal(await page.locator("dialog.matching-clarification[open]").count(), 0);
   const hidden = await panel.innerText();
   for (const value of [...keys, "合成未知結果原鍵重播", "合成新版未知結果原鍵重播", "以原鍵重播", "歷次評估"]) {
     assert.ok(!hidden.includes(value));
