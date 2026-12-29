@@ -3080,12 +3080,14 @@ def remember_candidate_prs(
     only the time the bus sees the change is known. A candidate seen for the first time may have been on another
     PR before, unless its card was not updated, or not reconciled, since the handoff. A link that names no PR here
     is kept as it is: the card left its PR for it, and later leaves it for a PR.
-    The reviews that wait for a handoff of their commit are bound here too, so to the first one any read shows.
+    The reviews that wait for a handoff of their commit are bound here too, so to the first one any read shows, and
+    those GitHub gave while the same SHA may have been handed off again are told apart.
     """
     reconciles: dict[str, tuple[str, str | None]] | None = None
     noted = False
     handoffs = {(row.get("task_id"), row.get("created_at")) for row in status.get("handoffs", [])}
     for task in status.get("tasks", []):
+        noted = settle_open_reviews((bus_state.get("tasks") or {}).get(str(task["id"])) or {}, task, status) or noted
         if not has_candidate(task) or str(task.get("status") or "").lower() == "done":
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
@@ -3193,7 +3195,9 @@ def apply_bus_command(
     *,
     task: dict[str, Any] | None = None,
     issue_number: int | None = None,
+    record: Callable[..., None] = lambda text="": None,
 ) -> tuple[bool, str]:
+    """Do what the command says. `record` saves that it was tried, before it changes anything, and then its answer."""
     task_id, target_task = resolve_task(status, command.target or (task or {}).get("id"), fallback_task=task)
     changed = False
     reply = ""
@@ -3203,8 +3207,9 @@ def apply_bus_command(
     expected = expected_card(target_task or {}, "status")
 
     def on_board(board: dict[str, Any]) -> None:
-        # Saved with the reply, before that is sent: this command already left the waiting list.
+        # Saved in one go: what this look showed, and that the command is not tried again whatever ends the process now.
         remember_candidate_prs(bus_state, board, repo, config, save=False)
+        record()
 
     if target_task and changes_candidate(command, target_task):
         require_confirmed_pr(bus_state, repo, target_task)
@@ -3270,6 +3275,7 @@ def apply_bus_command(
         reply = f"Queued retry for `{task_id}`."
         changed = True
     elif command.verb == "resume" and command.target:
+        record()
         changed = queue_resume_for_agent(config, status, command.target)
         reply = f"Queued resume for `{command.target}`." if changed else f"No resumable task found for `{command.target}`."
     elif command.verb == "recheck" and target_task:
@@ -3283,6 +3289,7 @@ def apply_bus_command(
     else:
         reply = f"Unsupported or incomplete command `{command.raw}`."
 
+    record(reply)
     if changed:
         write_activity_log(
             config,
@@ -3319,11 +3326,33 @@ def process_issue_command(
     key: str,
     refusal: TaskBoardRejected | None = None,
 ) -> bool:
-    """Apply one command, unless there is a `refusal` already, and answer it."""
+    """Apply one command, unless there is a `refusal` already, and answer it.
+
+    The caller took it off the waiting list. The first `record` puts that on disk together with an answer, so a
+    process that ends after it leaves a command that is only answered, never tried again.
+    """
+    task_id, _ = resolve_task(status, command.target or (task or {}).get("id"), fallback_task=task)
+    # Kept until GitHub has it, so a failed reply is sent again without applying the command again.
+    reply = {
+        "issue": issue_number,
+        "marker": f"<!-- reply-to {key} -->",
+        "text": f"`{command.raw}` was interrupted, so it may not have been applied to `{task_id}`. It is not tried "
+                "again. Check the card, then send the command again if it is still needed.",
+        "queued_at": _iso_now_dt().isoformat(),
+        "attempts": 0,
+    }
+
+    def record(text: str = "") -> None:
+        pending = bus_state.setdefault("pending_replies", [])
+        if reply not in pending:
+            pending.append(reply)
+        reply["text"] = text or reply["text"]
+        persist_bus_state(config, bus_state)
+
     try:
         if refusal:
             raise refusal
-        changed, reply_text = apply_bus_command(
+        changed, _ = apply_bus_command(
             config,
             bus_state,
             status,
@@ -3332,11 +3361,12 @@ def process_issue_command(
             actor,
             task=task,
             issue_number=issue_number,
+            record=record,
         )
     except TaskBoardRejected as exc:
         # The person who sent the command decides whether to send it again.
-        task_id, _ = resolve_task(status, command.target or (task or {}).get("id"), fallback_task=task)
-        changed, reply_text = False, f"`{command.raw}` was not applied to `{task_id}`: {public_refusal(exc)}"
+        changed = False
+        record(f"`{command.raw}` was not applied to `{task_id}`: {public_refusal(exc)}")
         write_activity_log(
             config,
             {
@@ -3347,17 +3377,6 @@ def process_issue_command(
                 "github_issue": issue_number,
             },
         )
-    # The command is done here. Its reply is kept until GitHub has it, so a
-    # failed reply is sent again without applying the command again.
-    reply = {
-        "issue": issue_number,
-        "marker": f"<!-- reply-to {key} -->",
-        "text": reply_text,
-        "queued_at": _iso_now_dt().isoformat(),
-        "attempts": 0,
-    }
-    bus_state.setdefault("pending_replies", []).append(reply)
-    persist_bus_state(config, bus_state)
     post_replies(config, bus_state, repo, [reply])
     return changed
 
@@ -3374,8 +3393,8 @@ def settle_waiting_commands(config: dict[str, Any], bus_state: dict[str, Any], r
         refusal = command_overtaken(bus_state, status, repo, item, command, target)
         if target and not refusal:
             look_before_command(config, bus_state, repo, command, target)
-        # Used up before it runs: when only the reply fails, the next round
-        # must not apply it a second time.
+        # Used up before it runs: whatever fails after it was tried, the next
+        # round must not apply it a second time.
         waiting.remove(item)
         process_issue_command(
             config, bus_state, status, repo, item["issue"], task, command, item["actor"], item["key"], refusal)
@@ -3520,6 +3539,31 @@ def comment_poll_since(read_at: str | None) -> str | None:
     return (last - COMMENT_POLL_SINCE_MARGIN).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def newest_copy(copies: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """One comment as it was last edited, from all copies of it in one answer; None when they do not tell.
+
+    Pages can overlap when GitHub's list changes between them. The author stays the same, so any copy can name them.
+    """
+    if len(copies) == 1 or not any((copy.get("body") or "").strip() for copy in copies):
+        return copies[0]
+
+    def edited_at(copy: dict[str, Any]) -> datetime | None:
+        return _parse_iso(copy.get("updated_at"))
+
+    newest = max(filter(None, map(edited_at, copies)), default=None)
+    dated = [copy for copy in copies if edited_at(copy) and edited_at(copy) == newest]
+    undated = [copy for copy in copies if not edited_at(copy)]
+    # A copy without a text is an incomplete one of the version its time names; without a time it may be any version.
+    known = [copy for copy in dated or undated if (copy.get("body") or "").strip()]
+    authors = [copy["user"] for copy in copies if ((copy.get("user") or {}).get("login") or "").strip()]
+    if len({user["login"].strip() for user in authors}) > 1 or len({copy["body"] for copy in known}) > 1:
+        return None
+    if any(not known or copy.get("body") != known[0]["body"] for copy in undated):
+        return None
+    created_at = next((copy["created_at"] for copy in copies if _parse_iso(copy.get("created_at"))), None)
+    return {**(known or dated)[0], "user": authors[0] if authors else None, "created_at": created_at}
+
+
 def read_issue_commands(
     config: dict[str, Any], bus_state: dict[str, Any], status: dict[str, Any], repo: str
 ) -> tuple[bool, set[int], list[dict[str, Any]]]:
@@ -3563,7 +3607,12 @@ def read_issue_commands(
         unsent.extend(waiting)
         allowed = allowed_logins(config, task)
         progress, unread = False, []
-        for comment in comments:
+        copies: dict[Any, list[dict[str, Any]]] = {}
+        for position, comment in enumerate(comments):
+            known_id = type(comment.get("id")) is int
+            copies.setdefault(comment["id"] if known_id else ("without id", position), []).append(comment)
+        for same in copies.values():
+            comment = newest_copy(same) or {"id": same[0]["id"], "unclear": True}
             comment_id = comment.get("id")
             written_at = next((at for at in (comment.get("updated_at"), comment.get("created_at")) if _parse_iso(at)), None)
             if type(comment_id) is not int:
@@ -3576,6 +3625,9 @@ def read_issue_commands(
             if not body.strip():
                 # What it says is not known, so it stays unread.
                 unread.append(written_at)
+                if comment.get("unclear") and key not in entry.get("comments_unclear", ()):
+                    entry.setdefault("comments_unclear", []).append(key)
+                    write_activity_log(config, {"type": "github_comment_unclear", "task_id": task["id"], "message": f"Not read yet, GitHub gave contradictory copies of comment {comment_id} on issue #{number} in one answer. It is read again every round until they agree.", "github_issue": int(number)})
                 continue
             actor = ((comment.get("user") or {}).get("login") or "").strip()
             command = None if COMMENT_MARKER in body else parse_command(body)
@@ -3669,15 +3721,17 @@ def review_is_whole(review: dict[str, Any], candidate_sha: str) -> bool:
 
 
 def bind_reviews(
-    bus_state: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], rows: list[Any], pr: str
+    bus_state: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], rows: list[Any], pr: str, asked_at: str
 ) -> bool:
     """Remember the handoff that submitted reviews of `pr` were first read for; returns whether anything new was learned.
 
     Whatever delays them, they count for that handoff only. A row that lacks its author, commit or state is bound
     too. A review of another known commit waits: that commit can still become the next candidate. While its commit
     is not known, a review may be about each candidate it is read for, so the first handoff of each is kept.
+    `task` is the card as it was at `asked_at`, before GitHub was asked. The same SHA may have been handed off again
+    until GitHub answered, so what is read for the first time stays `open` until `settle_open_reviews`.
     """
-    learned = False
+    learned, first_read = False, {}
     for review in rows:
         if not isinstance(review, dict) or type(review.get("id")) is not int:
             continue
@@ -3689,6 +3743,8 @@ def bind_reviews(
             continue
         attempts = entry.setdefault("review_attempts", {})
         attempt = attempts.get(key)
+        if attempt is None and key not in entry.get("reviews_awaiting_handoff", {}):
+            first_read[key] = {"pr": pr, "asked_at": asked_at, "submitted_at": review.get("submitted_at")}
         if attempt is None and not commit:
             attempts[key] = {**candidate_identity(task), "pr": pr, "later": {}}
             learned = True
@@ -3703,7 +3759,42 @@ def bind_reviews(
                 attempts.pop(key, None)
                 waiting[key] = {"commit": commit, "pr": pr}
                 learned = True
-    return bind_waiting_reviews(entry, task) or learned
+    learned = bind_waiting_reviews(entry, task) or learned
+    for key, facts in first_read.items():
+        if key in entry["review_attempts"]:
+            entry["review_attempts"][key]["open"] = facts
+    return learned
+
+
+def settle_open_reviews(entry: dict[str, Any], task: dict[str, Any], status: dict[str, Any]) -> bool:
+    """Tell for which handoff the reviews were submitted that GitHub gave just before this look at the board.
+
+    A card that still has the handoff they were read for, or none, leaves no doubt. When the same SHA was handed off again on
+    the same PR, the time of submission decides; a review it cannot place is `unclear_for` the new handoff.
+    """
+    settled = False
+    for attempt in (entry.get("review_attempts") or {}).values():
+        facts = attempt.pop("open", None)
+        if facts is None:
+            continue
+        settled = True
+        if (
+            is_same_candidate(attempt, task)
+            or attempt["candidate_sha"] != str(task.get("candidate_sha") or "")
+            or card_value(task, "pr") not in {"", facts["pr"]}
+        ):
+            continue
+        # The board also lists a reassignment as a handoff, so the new handoff is one of these; none goes to the owner.
+        asked, submitted = _parse_iso(facts["asked_at"]), _parse_iso(facts["submitted_at"])
+        made = [
+            at for row in status.get("handoffs", []) if row.get("task_id") == task["id"] and row.get("to") != task.get("owner")
+            for at in [_parse_iso(row.get("created_at"))] if at and at >= asked
+        ]
+        if submitted and made and submitted > max(made):
+            attempt["candidate_generation"] = str(task["candidate_generation"])
+        elif not (submitted and made and submitted < min(made)):
+            attempt["unclear_for"] = str(task["candidate_generation"])
+    return settled
 
 
 def bind_waiting_reviews(entry: dict[str, Any], task: dict[str, Any]) -> bool:
@@ -3741,6 +3832,7 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
 
     for listed in status.get("tasks", []):
         # The cards before this one took their time: a review read now is about the card as it is now.
+        asked_at = _iso_now_dt().isoformat()
         task = card_now(listed) if polled(listed) else {}
         if not polled(task):
             continue
@@ -3761,10 +3853,10 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
         ):
             continue
         reviews, complete = _api_answer(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
-        if bind_reviews(bus_state, entry, task, reviews, pr_identity(repo, number)):
+        if bind_reviews(bus_state, entry, task, reviews, pr_identity(repo, number), asked_at):
             # On disk before anything can end the round: the same SHA may be handed off again meanwhile.
             persist_bus_state(config, bus_state)
-        # Reading the board binds those of its commit to a handoff that came since the round began. They count from
+        # Reading the board binds those that are about a handoff that came since the round began to it. They count from
         # the next round on, which reads this PR for that handoff; until then nothing of it is checked or merged.
         latest = card_now(task)
         if (
@@ -3809,7 +3901,10 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
             attempt = attempts[key]
             if not attempt.get("logged"):
                 attempt["logged"] = True
-                write_activity_log(config, {"type": "github_review_not_applied", "task_id": task["id"], "candidate_sha": attempt["candidate_sha"], "message": f"Not applied, the card had moved on from candidate {attempt['candidate_sha'][:12]}: {text}", "github_pr": number})
+                why = f"the card had moved on from candidate {attempt['candidate_sha'][:12]}"
+                if attempt.get("unclear_for"):
+                    why = f"candidate {attempt['candidate_sha'][:12]} was handed off again while it was read, and its time does not tell for which handoff it was submitted"
+                write_activity_log(config, {"type": "github_review_not_applied", "task_id": task["id"], "candidate_sha": attempt["candidate_sha"], "message": f"Not applied, {why}: {text}", "github_pr": number})
 
         def apply_review(command: str, message: str, **options: Any) -> bool:
             applied = update_card(
@@ -3830,6 +3925,11 @@ def poll_pr_reviews(config: dict[str, Any], bus_state: dict[str, Any], status: d
                 continue
             reviewed_sha = reviewed_commit(review)
             if key in earlier and reviewed_sha:
+                if state_value == "CHANGES_REQUESTED" and attempts[key].get("unclear_for") == task["candidate_generation"]:
+                    # It may object to this very handoff: no full check or merge until it is dismissed or the next handoff.
+                    log_unapplied(key, f"{said} No full check or merge starts until it is dismissed or the candidate is handed off again.")
+                    settled = False
+                    continue
                 log_unapplied(key, said)
                 consume(key)
                 continue
