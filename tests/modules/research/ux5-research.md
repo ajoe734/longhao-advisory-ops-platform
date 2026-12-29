@@ -1518,3 +1518,15 @@ git diff --check origin/dev...HEAD
 在 PR #681 的 `ba3017cbc076c9ba08ed936912658e4a4816befd`（共同基底同上），執行 `run_research_tests qa/test_ux_v5_research.py -k test_review_recovery_lookup`，exit 1。3 敗、1 過、210 未選、Starlette 棄用警告 1。第 2931、2948 行兩種入口次序都把成功後的矛盾結果從預期待查判為 failed。第 2950 行先查失敗再收到成功回呼，預期 quarantined 卻 accepted。兩次成功相符通過。
 
 接入時沿用 `RecoveryService._handle_command` 產生的 `ux4-recovery:` 加 64 位摘要（共 77 字元，符合 M07 的 8–128 字元限制）。`SigningDesk.query_original` 會在成功或矛盾時遞增請求版本，明確失敗時會呼叫 `_reopen_for_retry`。查前仍須核對原版本，查後沿用恢復服務重讀職務、報告版本 ID、簽署者與交易指紋的判斷，保留更新後的 revision。不可把簽署加入要求查前後物件完全相同的 LOOKUP_ONLY。須保留 `qa/test_ux_v4_recovery.py::test_signature_transfer_takes_effect_during_lookup` 中途轉職回 403 且不寫恢復紀錄的檢查。本輪僅核對原始碼與重現，未改契約、migration 或產品行為。兩項驗收仍待驗。
+
+#### 退修 3 正向對照（UC-07-B 步驟 3、4）
+
+共同基底 `eae02b94f4511613b7f58ab04f462a0bb86a3b3a`，測試提交 `f56abed85f53c73a43362a036b5967ebfd245ad3`。沿用上述 TestClient 與合成供應商，執行 `run_research_tests qa/test_ux_v5_research.py -k test_review_recovery_lookup`，exit 1，4 敗、2 過、210 未選、Starlette 棄用警告 1。
+
+| 入口與查詢結果 | 重載與重試結果 |
+|---|---|
+| S07.2 查原筆 failed | 通過。重載後可重試，相同摘要再次本人確認後保留 failed、verified 兩次紀錄，2 筆請求、1 筆簽章、1 次發布。 |
+| 恢復頁查同型原筆 failed | 第 2936 行失敗。恢復頁 HTTP 200 且 last_lookup.state=failed，重載後 S07.2 仍 waiting，後續重試斷言未執行。 |
+| 相符成功及矛盾結果 | 相符成功通過。第 2961、2978 行仍誤判 failed，第 2980 行仍誤收 accepted。 |
+
+本輪僅新增測試。核對 origin/dev `287bdc8b1a5fb90ffef316f8f27e7a5f00068a04` 的 recovery 模組與測試提交無差異。上節接入位置仍待 Supervisor 擴原卡 write_scopes。未變更產品碼、契約或 migration。operational_acceptance_sha 與 ux_v5_acceptance_report 待驗，未執行瀏覽器、PG 或外部供應商驗收。
