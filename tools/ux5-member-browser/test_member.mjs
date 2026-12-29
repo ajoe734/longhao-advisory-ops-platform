@@ -88,3 +88,127 @@ test("cost gaps, new versions and a reversal are checked against actual result f
   for (const key of ["original_net_profit_minor", "change_minor", "net_profit_minor", "previous_version"])
     assert.throws(() => checkOutcome("corrected", { ...revision, [key]: 0 }, fixture));
 });
+
+// pytest supplies in-memory TestClient responses. No server, browser or receipt writer.
+if (process.argv.includes("--dom")) {
+  const { readFileSync } = await import("node:fs");
+  const { matchingWindow, script, until, button } = await import("../../apps/admin/tests/matching-host.mjs");
+  const { inspectEmpty, inspectResearch, sourceLabel } = await import("./member.mjs");
+
+  // The small subset used by the shared observations. Resolve against the live React
+  // tree on every access, including after a select changes the available controls.
+  function scope(root) {
+    function locate(query, description) {
+      const one = () => {
+        const nodes = query();
+        assert.equal(nodes.length, 1, String(description));
+        return nodes[0];
+      };
+      function change(value, type) {
+        const node = one();
+        assert.ok(!node.matches(":disabled"));
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value").set.call(node, value);
+        node.dispatchEvent(new node.ownerDocument.defaultView.Event(type, { bubbles: true }));
+        assert.equal(node.value, value);
+      }
+      return {
+        waitFor: async () => { await until(() => query().length); one(); },
+        filter: ({ hasText }) => locate(() => query().filter(node => node.textContent.includes(hasText)), hasText),
+        innerText: () => one().textContent, count: () => query().length,
+        isEnabled: () => !one().matches(":disabled"),
+        selectOption: value => change(value, "change"), fill: value => change(value, "input"),
+      };
+    }
+    const all = selector => [...root.querySelectorAll(selector)];
+    return {
+      innerText: () => root.textContent,
+      locator: selector => locate(() => all(selector), selector),
+      getByLabel: label => locate(() => all("label").filter(node => node.firstChild.textContent.trim() === label)
+        .map(node => node.control), label),
+      getByText: label => locate(() => all("*").filter(node => {
+        const matches = el => typeof label === "string" ? el.textContent.trim() === label : label.test(el.textContent);
+        return matches(node) && ![...node.children].some(matches);
+      }), label),
+    };
+  }
+
+  for (const { name, role, sample, responses, path } of JSON.parse(readFileSync(0, "utf8"))) {
+    test("compiled admin with FastAPI " + name, async t => {
+      const empty = name === "noService" || name === "denied";
+      const hash = empty ? "/entitlements" : "/research/candidates/decision-inbox?case=" + sample.case;
+      const win = matchingWindow(t, "https://example.invalid/admin/?as=" + role + "#" + hash);
+      const doc = win.document;
+      const requests = [], unexpected = [];
+      const actor = responses["/internal/platform/dev-identities"].result.items.find(row => row.key === role);
+      win.fetch = async (url, init = {}) => {
+        const key = url.replace(/\?$/, "");
+        const response = responses[key];
+        if (!response || (init.method ?? "GET") !== "GET" ||
+          (key.startsWith("/api/") && new Headers(init.headers).get("authorization") !== actor.authorization)) {
+          unexpected.push(key);
+          throw new Error("unplanned API call");
+        }
+        requests.push(key);
+        return Response.json(response.result, { status: response.status, headers: response.headers });
+      };
+      win.eval(script);
+      const statusPath = path + "/source-status";
+      const current = { request: responses[path], source: responses[statusPath] };
+      await until(() => requests.includes(path) || unexpected.length);
+      assert.deepEqual(unexpected, []);
+      if (empty) {
+        await until(() => doc.querySelector("#member-withdrawal-heading") &&
+          !doc.body.textContent.includes("載入可撤回授權") && doc.body.textContent.includes("目前沒有可檢視的親帶契約。"));
+      } else if (name === "researchDenied") {
+        await until(() => doc.querySelector('.decision-detail [data-state="denied"]'));
+      } else {
+        const ready = () => doc.querySelector('.decision-detail [aria-label="來源現況與對客影響"] dd');
+        await until(ready);
+        if (["changed", "unsupported"].includes(name)) {
+          const count = requests.filter(key => key === statusPath).length;
+          button(doc, "重新查詢來源現況").click();
+          await until(() => ready() && requests.filter(key => key === statusPath).length > count);
+        }
+      }
+      const panel = doc.querySelector("#ux4-12");
+      const observe = async () => {
+        const target = empty ? await inspectEmpty(scope(panel), name, sample)
+          : await inspectResearch(scope(doc), name, sample, current);
+        await target.waitFor();
+      };
+      if (name === "changed") {
+        const state = current.source.result.source.state;
+        await sourceLabel(scope(doc), state);
+        await assert.rejects(sourceLabel(scope(doc), "current"), /expected a blocked source/);
+        if (current.request.result.allowed_actions.includes("supplement")) {
+          // The unintegrated product still offers a handoff after a profile change.
+          assert.equal(state, "changed");
+          await assert.rejects(observe(), /stale decision still offers research handoff/);
+        } else await observe();
+      } else {
+        await observe();
+        if (name === "noService") {
+          const revoke = button(panel, "撤回這筆授權");
+          revoke.disabled = true;
+          await assert.rejects(observe());
+          revoke.disabled = false;
+          const table = doc.createElement("div");
+          table.className = "member-table";
+          table.textContent = sample.contract;
+          panel.append(table);
+          await assert.rejects(observe());
+        } else if (name === "denied" || name === "researchDenied") {
+          (panel ?? doc.body).append(sample.snapshot);
+          await assert.rejects(observe());
+        } else if (name === "unsupported") {
+          const select = doc.querySelector(".decision-command select");
+          assert.equal(select.value, "supplement");
+          assert.match(doc.querySelector(".decision-command textarea").value, /補足個別分析/);
+          select.add(new win.Option("錯誤開放引用", "link_research"));
+          await assert.rejects(observe());
+        }
+      }
+      assert.deepEqual(unexpected, []);
+    });
+  }
+}

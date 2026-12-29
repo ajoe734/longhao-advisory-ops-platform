@@ -113,6 +113,99 @@ export function privateRow(data, s) {
   return row;
 }
 
+export async function inspectEmpty(panel, name, s) {
+  const empty = panel.getByText("目前沒有可檢視的親帶契約。", { exact: true });
+  await empty.waitFor();
+  const withdrawal = 'section[aria-labelledby="member-withdrawal-heading"]';
+  if (name === "noService") {
+    const retained = panel.locator(withdrawal + " li p")
+      .filter({ hasText: `契約 ${s.contract} · 授權第 ${s.authorization_version} 版` });
+    await retained.waitFor();
+    const revoke = panel.locator(withdrawal + " li button").filter({ hasText: "撤回這筆授權" });
+    await revoke.waitFor();
+    assert.ok(await revoke.isEnabled());
+    assert.equal(await panel.locator(".member-table, .member-back, .member-decision").count(), 0);
+    return empty;
+  }
+  assert.equal(name, "denied");
+  await panel.locator(withdrawal + " p").filter({ hasText: "本頁清單未列出可撤回的資料授權" }).waitFor();
+  const shown = await panel.innerText();
+  for (const id of [s.contract, s.decision, s.snapshot, s.report].filter(Boolean))
+    assert.ok(!shown.includes(id));
+  return empty;
+}
+
+export async function sourceLabel(page, state) {
+  const labels = { changed: "來源綁定已變更", expired: "來源已過期", withdrawn: "來源已撤銷" };
+  assert.ok(Object.hasOwn(labels, state), "expected a blocked source");
+  const target = page.locator('.decision-detail [aria-label="來源現況與對客影響"] dd')
+    .filter({ hasText: labels[state] });
+  await target.waitFor();
+  return target;
+}
+
+export async function inspectResearch(page, name, s, current) {
+  const data = current.request.result;
+  if (name === "researchDenied") {
+    assert.equal(current.request.status, 403);
+    assert.equal(data.code, "DECISION_ACCESS_DENIED");
+    const denied = page.locator('.decision-detail [data-state="denied"][role="alert"]');
+    await denied.waitFor();
+    const message = await denied.innerText();
+    assert.ok(message.includes("需要有效研究職務及其授權範圍。") && message.includes("請洽授權人員接手。"));
+    assert.ok(data.correlation_id && message.includes(data.correlation_id));
+    const shown = await page.locator("body").innerText();
+    for (const id of [s.snapshot, s.customer, s.decision])
+      assert.ok(!shown.includes(id) && !JSON.stringify(data).includes(id));
+    assert.equal(await page.locator(".decision-detail .decision-command, .decision-detail .decision-facts").count(), 0);
+    return denied;
+  }
+  assert.equal(current.request.status, 200);
+  assert.equal(data.id, s.case);
+  assert.equal(data.event.event_id, s.decision);
+  assert.equal(data.member_binding.customer_id, s.customer);
+  assert.equal(data.member_binding.profile_version, s.profile);
+  if (name === "unsupported") {
+    assert.deepEqual(data.formal_research, []);
+    assert.ok(data.allowed_actions.includes("supplement"));
+    assert.equal(await page.locator('.decision-command select option[value="link_research"]').count(), 0);
+    await page.getByLabel("選擇操作").selectOption("supplement");
+    await page.getByLabel("操作原因").fill("原報告方向或假設已不適用，需補足個別分析");
+    await page.getByText(/目前沒有完整支持本次決策的正式研究/).waitFor();
+    const excluded = current.source.result.excluded_research.find(row => row.report_version_id === s.shared_report);
+    assert.ok(excluded?.reasons.includes("方向與本次決策相反"), "missing excluded research");
+    await page.getByText(/同標的但不適用的報告/).waitFor();
+    return page.locator(".decision-detail details[open] li")
+      .filter({ hasText: excluded.title + " v" + excluded.version_number + "：方向與本次決策相反" });
+  }
+  if (name === "changed") {
+    const target = await sourceLabel(page, current.source.result.source.state);
+    assert.ok(!data.allowed_actions.includes("supplement") && !data.allowed_actions.includes("link_research"),
+      "stale decision still offers research handoff");
+    assert.equal(await page.locator('.decision-command option[value="supplement"], .decision-command option[value="link_research"]').count(), 0);
+    return target;
+  }
+  if (name === "revision") {
+    await page.getByText(/外部編修回傳/).waitFor();
+    return page.getByText(/修改摘要|結論差異/).first();
+  }
+  assert.equal(data.member_binding.source_snapshot_id, s.snapshot);
+  if (name === "snapshot") {
+    await page.getByText("會員資料快照", { exact: true }).waitFor();
+    return page.locator("dd").filter({ hasText: s.snapshot });
+  }
+  assert.equal(name, "supported");
+  assert.ok(s.report && s.publication, "missing linked report or private delivery");
+  assert.ok(data.formal_research.some(r => r.report_version_id === s.report)
+    || data.linked_research?.report_version_id === s.report);
+  if (data.allowed_actions.includes("link_research")) {
+    await page.getByLabel("選擇操作").selectOption("link_research");
+    await page.getByLabel("正式研究版本").selectOption(s.report);
+  }
+  await page.locator('a[href*="' + s.report + '"]').waitFor();
+  return page.getByText(/引用不代表已簽署本次決策/);
+}
+
 async function original(response) {
   const req = response.request();
   const bytes = await response.body();
@@ -334,16 +427,6 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
       return outcome(name);
     }
     if (step.screen === "S10.1") {
-      if (name === "researchDenied") {
-        assert.ok([403, 404].includes(current.request.status));
-        assert.ok(!(await page.locator("body").innerText()).includes(s.snapshot));
-        return page.getByText(/無權|權限不足|無法檢視/).first();
-      }
-      assert.equal(current.request.status, 200);
-      assert.equal(data.id, s.case);
-      assert.equal(data.event.event_id, s.decision);
-      assert.equal(data.member_binding.customer_id, s.customer);
-      assert.equal(data.member_binding.profile_version, s.profile);
       if (name === "unsupported" || name === "changed") {
         const statusPath = "/api/v1/decision-cases/" + s.case + "/source-status";
         const [response] = await Promise.all([wait(statusPath),
@@ -353,40 +436,7 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
         assert.equal(current.source.result.decision_case_id, s.case);
         assert.equal(current.source.result.case_version, data.version);
       }
-      if (name === "unsupported") {
-        assert.deepEqual(data.formal_research, []);
-        assert.ok(data.allowed_actions.includes("supplement"));
-        assert.ok(!data.allowed_actions.includes("link_research"));
-        await page.getByLabel("選擇操作").selectOption("supplement");
-        await page.getByLabel("操作原因").fill("原報告方向或假設已不適用，需補足個別分析");
-        await page.getByText(/目前沒有完整支持本次決策的正式研究/).waitFor();
-        assert.ok(current.source.result.excluded_research.some(row => row.report_version_id && row.reasons.length));
-        return page.getByText(/同標的但不適用的報告/);
-      }
-      if (name === "changed") {
-        assert.ok(["changed", "withdrawn", "expired"].includes(current.source.result.source.state));
-        assert.ok(!data.allowed_actions.includes("supplement") && !data.allowed_actions.includes("link_research"));
-        return page.getByText(/客戶資料已更新|來源已更新|來源已失效|來源已撤回/).first();
-      }
-      if (name === "revision") {
-        await page.getByText(/外部編修回傳/).waitFor();
-        return page.getByText(/修改摘要|結論差異/).first();
-      }
-      assert.equal(data.member_binding.source_snapshot_id, s.snapshot);
-      if (name === "snapshot") {
-        await text("會員資料快照", page).waitFor();
-        return page.locator("dd").filter({ hasText: s.snapshot });
-      }
-      assert.equal(name, "supported");
-      assert.ok(s.report && s.publication, "missing linked report or private delivery");
-      assert.ok(data.formal_research.some(r => r.report_version_id === s.report)
-        || data.linked_research?.report_version_id === s.report);
-      if (data.allowed_actions.includes("link_research")) {
-        await page.getByLabel("選擇操作").selectOption("link_research");
-        await page.getByLabel("正式研究版本").selectOption(s.report);
-      }
-      await page.locator('a[href*="' + s.report + '"]').waitFor();
-      return page.getByText(/引用不代表已簽署本次決策/);
+      return inspectResearch(page, name, s, current);
     }
     if (name === "restricted") await button("檢視／限制資料使用").click();
     if (step.screen === "S09.2") await showDrawer();
@@ -449,14 +499,7 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
         assert.equal(data.status, "service_inactive");
         assert.ok(!data.allowed_actions.includes("bind_member_portfolio_source"));
         return panel.getByText(/沒有專屬服務：/);
-      case "denied": case "noService": {
-        const empty = text("目前沒有可檢視的親帶契約。");
-        await empty.waitFor();
-        const shown = await panel.innerText();
-        for (const id of [s.contract, s.decision, s.snapshot, s.report].filter(Boolean))
-          assert.ok(!shown.includes(id));
-        return empty;
-      }
+      case "denied": case "noService": return inspectEmpty(panel, name, s);
       case "wrongRecipient":
         assert.deepEqual(data.decisions, []);
         assert.ok(!(await panel.innerText()).includes(s.wrong));

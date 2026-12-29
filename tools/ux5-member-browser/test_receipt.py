@@ -129,6 +129,7 @@ def withdrawal(p, case, s, show):
     old = p.activate()
     s["snapshot"] = str(old.source_snapshot_id)
     if case == "09-C-E02":
+        s["authorization_version"] = old.authorization_version
         p.terminate()
         refused(p.consent(ANALYSIS), 404, "MEMBER_WORKSPACE_NOT_FOUND")
         refused(p.bind(p.source()), 409, "MEMBER_SERVICE_INACTIVE")
@@ -625,3 +626,41 @@ def test_workflow_dispatch_and_artifact_policy():
     assert "run_member.py capture evidence --product product" in commands
     assert "run_member.py verify evidence --product product" in commands
     assert "git apply" not in commands
+
+
+def admin_input(p, case, name, sample):
+    step = next(step for step in PLAN["UX5-UC-" + case] if step.name == name)
+    path = step.path.format(**sample)
+    paths = ["/health/ready", "/internal/platform/dev-identities", path]
+    if step.screen == runner.R:
+        paths.append("/api/v1/decision-cases")
+        if name != "researchDenied":
+            paths.append(path + "/source-status")
+    else:
+        paths.append(path + "/withdrawable-authorizations")
+    responses = {}
+    for url in paths:
+        res = p.client.get(url, headers=qa.auth(step.role) if url.startswith("/api/") else {})
+        assert res.status_code == (403 if name == "researchDenied" and url.startswith("/api/") else 200), url
+        headers = {k: res.headers[k] for k in ("etag", "x-correlation-id") if k in res.headers}
+        responses[url] = dict(result=res.json(), status=res.status_code, headers=headers)
+    return dict(name=name, role=step.role, sample=sample.copy(), responses=responses, path=path)
+
+
+def compiled_admin(*inputs):
+    subprocess.run(["node", runner.HERE / "test_member.mjs", "--dom"], check=True, timeout=90,
+                   input=json.dumps(inputs), text=True, cwd=ROOT)
+
+
+def test_offline_terminated_list_and_other_member(portfolio):
+    p = portfolio
+    s = sample_for(p)
+    withdrawal(p, "09-C-E02", s, lambda: compiled_admin(
+        admin_input(p, "09-C-E02", "noService", s), admin_input(p, "10-B-E01", "denied", s)))
+
+
+def test_offline_updated_profile_and_research_denial(portfolio):
+    p = portfolio
+    s = sample_for(p)
+    advice(p, "10-A-E02", s, lambda: compiled_admin(
+        admin_input(p, "10-A-E02", "changed", s), admin_input(p, "10-A-E02", "researchDenied", s)))
