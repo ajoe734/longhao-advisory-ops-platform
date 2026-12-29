@@ -73,7 +73,7 @@ function availableGapTargets(analysis: PeriodResult, view: CohortView): Dispatch
     }
   }
   for (const metric of column.data.metrics) {
-    if (metric.state === "restricted") continue;
+    if (metric.state === "restricted" || !metric.can_drill) continue;
     const defaultModule = METRIC_GAP_MODULES[metric.id] ?? "M14";
     if (metric.state === "unavailable" || metric.gaps.length > 0) {
       targets.push({
@@ -119,8 +119,7 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
   port: DataGapPort; analysis: PeriodResult; query: Query; view: CohortView; session: DataGapSession;
 }) {
   const asOf = analysis.column?.data.period.as_of ?? "";
-  const filterKey = `${query.analysis.source?.trim() ?? ""}|${query.analysis.service?.trim() ?? ""}|${query.analysis.rule_version?.trim() ?? ""}`;
-  const prefix = `${query.analysis.period_start}|${query.analysis.period_end}|${asOf}|${filterKey}|`;
+  const prefix = JSON.stringify([query.analysis.period_start, query.analysis.period_end, asOf, analysis.dimensions]);
   const targets = availableGapTargets(analysis, view);
   const existing = session.activeAttempt(prefix);
   const existingReq = existing?.read()?.request;

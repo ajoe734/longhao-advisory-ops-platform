@@ -276,10 +276,15 @@ def _improvement_source_roles(metric_id: str) -> frozenset[str]:
     return definition.detail_roles
 
 
+def can_access_improvements(principal: Principal, modules=None) -> bool:
+    return principal.enabled and principal.actor_type == "human" and any(
+        principal.roles & _improvement_source_roles(metric)
+        for metric, owner in OWNERS.items() if modules is None or owner in modules
+    )
+
+
 def read_authorized_work(port: ImprovementWorkPort, principal: Principal, work_id: str) -> ImprovementWorkRecord:
-    if not principal.enabled or principal.actor_type != "human" or not any(
-        principal.roles & _improvement_source_roles(metric) for metric in OWNERS
-    ):
+    if not can_access_improvements(principal):
         raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
     work = port.read(principal, work_id)
     if (not isinstance(work, ImprovementWorkRecord) or work.tenant_id != str(principal.tenant_id)
@@ -860,7 +865,7 @@ class DataGapHandoff:
                 not definition.grouped or not request.group.strip() or request.group != request.group.strip()
             ):
                 raise PlatformError(422, "DATA_GAP_INVALID", "請指定有效的缺口分層鍵。")
-            self.analytics._context(principal, definition.roles, request.start, request.end, "module_data", request.as_of)
+            self.analytics._context(principal, definition.detail_roles, request.start, request.end, "module_data", request.as_of)
         else:
             if any(v is not None for v in (
                 request.metric, request.group, request.source, request.service, request.rule_version,

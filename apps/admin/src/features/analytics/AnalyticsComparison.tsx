@@ -8,7 +8,7 @@ export function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
-function hasVersion(value: string | null) {
+export function hasVersion(value: string | null | undefined) {
   return Boolean(value?.trim() && !/^(TBD|unknown|N\/A)$/i.test(value.trim()));
 }
 

@@ -1580,6 +1580,15 @@ def test_g4_g5_data_gap_dispatch_group_and_filter_context():
         "expected_version": 1,
     }
 
+    # Aggregate visibility alone never grants detail-based dispatch or receipt access.
+    for lookup_only in (False, True):
+        with pytest.raises(PlatformError) as denied:
+            handoff.dispatch(replace(sales, roles=frozenset({"marketing"})),
+                             {**base, "group": s02_key, "idempotency_key": "f4-s02-grp-01"},
+                             lookup_only=lookup_only)
+        assert denied.value.status == 403
+        assert not port.calls
+
     # Group with gap (S02) succeeds, including timeout + version bump 1->2 recovery!
     port.timeout_once = True
     first = handoff.dispatch(sales, {**base, "group": s02_key, "idempotency_key": "f4-s02-grp-01"})

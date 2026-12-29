@@ -13,11 +13,12 @@ from longhao_platform.types import PlatformError, Principal
 
 from .improvement_handoff import (
     CommandPort, ComparisonResult, DataGapCommandPort, DataGapHandoff,
-    ImprovementHandoff, ImprovementWorkPort, Model, Result, Snapshot, read_authorized_work,
+    ImprovementHandoff, ImprovementWorkPort, Model, Result, Snapshot,
+    can_access_improvements, read_authorized_work,
 )
 from .service import AnalyticsService
 from .cost_statement_port import CostStatementPort
-from .domain import AnnualReviewReceiptPort, CustomerResultPort, ForecastPort
+from .domain import ALL_BY_ID, AnnualReviewReceiptPort, CustomerResultPort, ForecastPort
 
 
 class HandoffAccess(Model):
@@ -63,8 +64,12 @@ class AnalyticsBindings:
                     continue
                 works.append(dict(work_id=record.work_id, metric=record.selection.metric,
                                   observe_from=record.observe_from, observe_until=record.observe_until))
-        return dict(improvement_version=access.improvement_version if self.improvements else None,
-                    data_gap_version=access.data_gap_version if self.data_gaps else None, works=works)
+        can_dispatch = self.data_gaps and any(principal.roles & d.detail_roles for d in ALL_BY_ID.values())
+        return dict(
+            improvement_version=access.improvement_version if can_access_improvements(principal, self.improvements) else None,
+            data_gap_version=access.data_gap_version if can_dispatch else None,
+            works=works,
+        )
 
 
 def _bindings(request: Request) -> AnalyticsBindings:

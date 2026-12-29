@@ -278,9 +278,13 @@ def test_extended_http_authorized_work_round_trip(case):
         assert set(result["baseline"]["record_ids"]).isdisjoint(result["followup"]["record_ids"])
         assert result["baseline"]["accounting"] is None and result["followup"]["accounting"] is None
         current = replace(actor, roles=frozenset({"marketing"}))
-        assert not client.get(metrics).json()["handoff"]["works"]
+        revoked = client.get(metrics).json()["handoff"]
+        assert not revoked["works"] and revoked["improvement_version"] is None
         assert client.post(compare, json=request, headers=headers).status_code == 403
         assert client.post(SUBMIT, json=body, headers=lookup).status_code == 403
+        current = actor
+        access = access.model_copy(update={"tenant_id": str(uuid4())})
+        assert client.get(metrics).status_code == 403
         current = replace(actor, tenant_id=uuid4())
         assert client.post(compare, json=request, headers=headers).status_code == 404
         assert len(target.writes) == 1

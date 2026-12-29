@@ -1,6 +1,6 @@
 import { ImprovementSession } from "./AnalyticsImprovementSession";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ComparisonSummary, isAmount } from "./AnalyticsComparison";
+import { ComparisonSummary, hasVersion, isAmount } from "./AnalyticsComparison";
 import { instantMicros, validDay } from "./AnalyticsTime";
 import type { PeriodResult, RecordPage } from "./AnalyticsWorkbench";
 
@@ -190,7 +190,7 @@ function compareErrorMessage(failure: unknown): string {
   return "無法讀取改善觀察期比較，請稍後再試。";
 }
 
-function matchesWork(result: ImprovementComparison, work: ImprovementWorkRef, asOf?: string) {
+function matchesWork(result: ImprovementComparison, work: ImprovementWorkRef, canViewEconomics: boolean, asOf?: string) {
   if (result.work_id !== work.work_id || (result.metric && work.metric && result.metric !== work.metric)) return false;
   if (!result.comparable) return result.state !== "comparable" && Array.isArray(result.reasons);
   const { baseline: before, followup: after, selection } = result;
@@ -203,12 +203,27 @@ function matchesWork(result: ImprovementComparison, work: ImprovementWorkRef, as
       !before.record_ids.includes(selection.record_id) || before.population_digest === after.population_digest ||
       before.metric_version !== after.metric_version || before.source_version !== after.source_version ||
       before.rule_versions.length !== 1 || after.rule_versions.length !== 1 || before.rule_versions[0] !== after.rule_versions[0]) return false;
+  if (GROUPED_COHORT_METRICS.has(selection.metric)) {
+    const ids = new Set(before.record_ids);
+    if (after.record_ids.some(id => ids.has(id))) return false;
+  }
+  if (result.contribution_delta !== null) {
+    const a = before.accounting, b = after.accounting;
+    if (!a || !b || !isAmount(result.contribution_delta) || !isAmount(a.contribution) || !isAmount(b.contribution) ||
+        a.currency !== b.currency || a.statement_version !== b.statement_version) return false;
+  }
   return [before, after].every(period =>
     validDay(period.start) && validDay(period.end) && period.start < period.end &&
     instantMicros(period.as_of) !== null && Date.parse(period.as_of) >= Date.parse(period.end + "T00:00:00+08:00") &&
-    period.metric_version.trim() && period.source_version.trim() && period.rule_versions[0]?.trim() &&
-    period.record_ids.length > 0 && new Set(period.record_ids).size === period.record_ids.length &&
-    /^[a-f0-9]{64}$/.test(period.population_digest) && Array.isArray(period.quality));
+    hasVersion(period.metric_version) && hasVersion(period.source_version) && hasVersion(period.rule_versions[0]) &&
+    period.record_ids.length > 0 && period.record_ids.every(id => id.trim()) &&
+    new Set(period.record_ids).size === period.record_ids.length && /^[a-f0-9]{64}$/.test(period.population_digest) &&
+    Array.isArray(period.quality) && period.quality.every(q => hasVersion(q.source_version) && isAmount(q.value)) &&
+    (!period.accounting || (canViewEconomics && /^[a-f0-9]{64}$/.test(period.accounting.evidence_digest) &&
+      (period.accounting.contribution === null || (period.accounting.policy_state === "approved" &&
+        hasVersion(period.accounting.statement_version) && !period.accounting.gaps.length &&
+        !!period.accounting.currency && isAmount(period.accounting.refunded) && isAmount(period.accounting.commission_paid) &&
+        isAmount(period.accounting.total_cost) && isAmount(period.accounting.recognized))))));
 }
 
 function useGuardedComparison(
@@ -216,6 +231,7 @@ function useGuardedComparison(
   asOf: string | undefined,
   port: ImprovementReader | undefined,
   session: ImprovementSession,
+  canViewEconomics: boolean,
 ) {
   const workId = work?.work_id ?? "";
   const [comparison, setComparison] = useState<ImprovementComparison | null>(null);
@@ -233,7 +249,7 @@ function useGuardedComparison(
     seqRef.current += 1;
     setComparison(null);
     setCompareError("");
-  }, [workId, asOf, port, session]);
+  }, [workId, asOf, port, session, canViewEconomics]);
 
   async function runCompare() {
     if (!port?.compare || !work || !workId) return;
@@ -254,7 +270,7 @@ function useGuardedComparison(
     try {
       const result = await reqPort.compare!(reqWorkId, reqAsOf);
       if (!isCurrent()) return;
-      if (!matchesWork(result, work, reqAsOf)) {
+      if (!matchesWork(result, work, canViewEconomics, reqAsOf)) {
         setComparison(null);
         setCompareError("無法讀取改善觀察期比較，請稍後再試。");
         return;
@@ -276,7 +292,7 @@ function viewFilters({ source, service, rule_version }: Selection) {
   return (source || service || rule_version) && <p>來源 {source ?? "全部"} · 服務 {service ?? "全部"} · 規則篩選 {rule_version ?? "全部"}</p>;
 }
 
-function Proposal({ source, port, session, close }: Connection & { source: Source; close: () => void }) {
+function Proposal({ source, port, session, close, canViewEconomics }: Connection & { source: Source; close: () => void; canViewEconomics: boolean }) {
   // bind constructs the complete snapshot in a fixed order, including evidence and versions.
   const [attempt] = useState(() => (port ? session : new ImprovementSession()).open(JSON.stringify(source)));
   const submitted = useSyncExternalStore(attempt.subscribe, attempt.read);
@@ -333,7 +349,7 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
   const { comparison, compareError, runCompare } = useGuardedComparison(
     submitted?.work ? { work_id: submitted.work, selection, observe_from: submitted.request.observe_from,
       observe_until: submitted.request.observe_until } : undefined,
-    undefined, port, session,
+    undefined, port, session, canViewEconomics,
   );
   return <><form aria-label="改善提案" onSubmit={event => event.preventDefault()}>
     <h4>改善提案 · 責任模組 {module}</h4>
@@ -402,7 +418,9 @@ export function AnalyticsImprovementComparison({ view, port, session }: { port: 
         const meta = metricsById.get(ref.metric);
         if (!meta || meta.state === "restricted" || !meta.can_drill) continue;
       }
-      if (!merged.has(id)) merged.set(id, { ...ref, work_id: id });
+      const existing = merged.get(id);
+      if (!existing) merged.set(id, { ...ref, work_id: id });
+      else if (ref.selection && !existing.selection) merged.set(id, { ...existing, selection: ref.selection });
     }
     return [...merged.values()];
   }, [port?.works, loadedWorks, sessionWorks, metricsById, view.column?.data.can_view_economics]);
@@ -411,7 +429,7 @@ export function AnalyticsImprovementComparison({ view, port, session }: { port: 
   const activeWorkId = works.some(w => w.work_id === selectedWorkId) ? selectedWorkId : (works[0]?.work_id ?? "");
   const asOf = view.column?.data.period.as_of;
   const { comparison, compareError, runCompare } = useGuardedComparison(
-    works.find(work => work.work_id === activeWorkId), asOf, port, session,
+    works.find(work => work.work_id === activeWorkId), asOf, port, session, !!view.column?.data.can_view_economics,
   );
 
   if (!port?.compare || !view.column) return null;
@@ -439,14 +457,14 @@ export function AnalyticsImprovementComparison({ view, port, session }: { port: 
 export function AnalyticsImprovementHandoff({ view, port, session }: Connection & { view: PeriodResult }) {
   const sources = bind(view);
   if (!sources) return null;
-  return <SourcePicker key={JSON.stringify(sources)} sources={sources} port={port} session={session} />;
+  return <SourcePicker key={JSON.stringify(sources)} sources={sources} canViewEconomics={!!view.column?.data.can_view_economics} port={port} session={session} />;
 }
 
-function SourcePicker({ sources, port, session }: Connection & { sources: Source[] }) {
+function SourcePicker({ sources, port, session, canViewEconomics }: Connection & { sources: Source[]; canViewEconomics: boolean }) {
   const record = useRef<HTMLSelectElement>(null);
   const [opened, setOpened] = useState<Connection & { index: number }>();
   const active = opened && opened.port === port && opened.session === session && sources[opened.index];
-  if (active) return <Proposal session={session} source={active} port={port} close={() => setOpened(undefined)} />;
+  if (active) return <Proposal canViewEconomics={canViewEconomics} session={session} source={active} port={port} close={() => setOpened(undefined)} />;
   return <div className="analytics-controls">
     <label>改善依據<select ref={record} name="record">
       {sources.map(({ selection }, index) => <option key={selection.record_id} value={index}>{selection.record_id}</option>)}

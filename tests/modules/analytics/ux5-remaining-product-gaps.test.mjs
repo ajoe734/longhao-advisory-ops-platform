@@ -566,8 +566,8 @@ test("S21.4 F6 mature-day return comparison works after closing proposal or relo
       if (compareCall === 2) throw { status: 403 };
       return {
         state: "comparable", comparable: true, work_id: workId, metric: "research_basis_completeness",
-        unit: "ratio", ...periods(), baseline_value: "0.5", followup_value: "1",
-        delta: "0.5", target: "0.8", target_met: true, policy_state: null, reasons: [],
+        unit: "ratio", ...periods(), baseline_value: "0.5", followup_value: "0.9",
+        delta: "0.4", target: "0.8", target_met: true, policy_state: null, reasons: [],
       };
     },
   };
@@ -1080,4 +1080,70 @@ test("S21.4 E02 customer_results gap listed and dispatchable when economics is c
   await waitFor(() => winDenied.document.body.textContent.includes("目前可見分析期間沒有可派補的資料缺口"), winDenied.document, "no gaps for non-finance");
   assert.doesNotMatch(winDenied.document.querySelector('section[aria-label="資料缺口"]').textContent, /客戶授權實績/);
   assert.equal(winDenied.document.querySelector(".analytics-gap-dispatch button"), null);
+});
+
+test("S21.4 只讀宿主回讀既有工作，分列兩期帳務與品質，拒絕錯配與未核定貢獻", async t => {
+  const win = setupDom(t);
+  const doc = win.document;
+  const metric = "research_basis_completeness";
+  const work = { work_id: "work-m06", metric, observe_from: "2027-01-03", observe_until: "2027-02-03" };
+  const results = { ...periods(), state: "comparable", comparable: true, metric, work_id: work.work_id,
+    unit: "ratio", baseline_value: "0.5", followup_value: "0.9", delta: "0.4", target: "0.8",
+    target_met: true, policy_state: "approved", contribution_delta: "300", reasons: [] };
+  const ledger = { policy_state: "approved", currency: "TWD", statement_version: "ledger-v1",
+    recognized: "2000", collected: "2500", refunded: "100", commission_paid: "0",
+    direct_cost: "700", shared_cost: "300", total_cost: "1000", contribution: "1000",
+    evidence_digest: "c".repeat(64), gaps: [] };
+  results.baseline.accounting = ledger;
+  results.followup.accounting = { ...ledger, recognized: "2300", contribution: "1300", evidence_digest: "d".repeat(64) };
+  results.followup.quality = [{ metric: "complaint_rate", group: null, source_version: "service-v1",
+    value: "0.2", numerator: "1", denominator: "5" }];
+  let tamper = () => {};
+  const requests = [];
+  win.mount(async (url, init) => {
+    if (init?.method === "POST") {
+      requests.push([url, JSON.parse(init.body)]);
+      const result = structuredClone(results);
+      tamper(result);
+      return Response.json(result);
+    }
+    const common = { period: matured, mode: "module_data", metric_version: "ux4-kpi-v2" };
+    if (url.includes("/service-economics")) return Response.json({
+      ...common, state: "unavailable", policy_state: "TBD", gaps: [], chains: [], entries: [],
+      allocations: [], consolidated: {}, cost_totals: {}, total_cost: null, contribution: null,
+    });
+    return Response.json({ ...common, can_view_economics: true,
+      handoff: { improvement_version: null, data_gap_version: null, works: [work] },
+      metrics: [{ id: metric, title: "研究依據完整率", source: "M05", formula: "f", denominator_label: "d",
+        unit: "ratio", state: "complete", value: "0.5", numerator: "1", denominator: "2", observations: 1,
+        pending: 0, gaps: [], source_version: results.baseline.source_version, can_drill: true, groups: [] }],
+    });
+  });
+  const section = () => doc.querySelector('section[aria-label="既有改善觀察期比較"]');
+  await waitFor(() => section()?.querySelector("button"), doc);
+  section().querySelector("button").click();
+  await waitFor(() => section().textContent.includes("已達標"), doc);
+  assert.deepEqual(requests, [["/api/v1/analytics/improvements/compare", { work_id: work.work_id, as_of: matured.as_of }]]);
+  const content = section().textContent;
+  assert.match(content, /已認列收入 2,000 TWD · 實收 2,500 TWD · 已退款 100 TWD/);
+  assert.match(content, /直接成本 700 TWD · 共同分攤成本 300 TWD · 總成本 1,000 TWD/);
+  assert.match(content, /已認列收入 2,300 TWD/);
+  assert.match(content, /全期間淨服務貢獻差額 300 TWD/);
+  assert.match(content, /客訴率 未知/);
+  assert.match(content, /客訴率 .*20%（1 \/ 5，來源 service-v1/);
+  for (tamper of [
+    r => { r.work_id = "other"; },
+    r => { r.followup.start = r.baseline.start; },
+    r => { r.baseline.record_ids = ["other"]; },
+    r => { r.followup.rule_versions = ["different"]; },
+    r => { r.baseline.source_version = r.followup.source_version = "TBD"; },
+    r => { r.followup.accounting.policy_state = "TBD"; },
+    r => { r.baseline.accounting = null; },
+  ]) {
+    const count = requests.length;
+    section().querySelector("button").click();
+    await waitFor(() => requests.length > count && section().textContent.includes("無法讀取改善"), doc);
+    assert.doesNotMatch(section().textContent, /已達標|TWD|service-v1/);
+  }
+  assert.ok(requests.every(([url]) => url.endsWith("/compare")));
 });

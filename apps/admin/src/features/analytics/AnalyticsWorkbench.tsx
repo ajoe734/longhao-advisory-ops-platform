@@ -777,6 +777,9 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, 
       session.revoke();
       gapSession.revoke();
     } else if (current) {
+      gapSession.revoke(request => request.scope === "metric"
+        ? current.data.metrics.some(metric => metric.id === request.metric && metric.can_drill && metric.state !== "restricted")
+        : current.data.can_view_economics);
       for (const metric of current.data.metrics) {
         if (!metric.can_drill || metric.state === "restricted") session.revoke(metric.id);
       }

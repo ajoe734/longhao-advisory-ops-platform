@@ -155,9 +155,10 @@ export class DataGapSession {
     return undefined;
   }
 
-  revoke() {
+  revoke(allowed?: (request: DataGapRequest) => boolean) {
     for (const attempt of this.attempts.values()) {
-      attempt.finish("denied");
+      const request = attempt.read()?.request;
+      if (!request || !allowed?.(request)) attempt.finish("denied");
     }
   }
 }
