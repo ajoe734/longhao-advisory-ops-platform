@@ -113,9 +113,17 @@ def candidate_scope(world: SyntheticWorld, report) -> str | None:
     source = world.modules["M05"].repository.read(
         lambda state: state.candidates.get((tenant, report.source_candidate_id)))
     if (not source or (source.tenant_id, source.id) != (tenant, report.source_candidate_id)
-            or source.status != "ready" or source.superseded_by_candidate_id is not None):
+            or source.superseded_by_candidate_id is not None):
         return None
     scope = report.decision_scope
+    # Rejecting an intake candidate does not withdraw a separately signed report.
+    # Keep the original validation, distribution licence and lineage requirements.
+    if source.status != "ready" and not (
+        source.status == "rejected" and source.validation_failure_codes == ["rejected"]
+        and source.validated_snapshot_asset_id and scope is None
+        and report.frozen_at and report.signature_id and report.status == "signed"
+    ):
+        return None
     origin = report.source_artifact_ref
     if scope is None:
         if (origin["kind"] not in {"research_candidate", "report"}
