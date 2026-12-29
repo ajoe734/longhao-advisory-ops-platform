@@ -259,7 +259,36 @@ CATALOG_JUNCTION_GROUP_NAMES = [
 REQUIRED_CATALOG_PAUSE_TESTS = [
     "test_catalog_pause_prevents_new_subscription_after_selection",
     "test_catalog_pause_after_checkout_blocks_starting_signature",
+    "test_catalog_pause_preserves_active_addon_and_checks_the_next_period_again",
 ]
+
+
+REQUIRED_CASES = {
+    "matching": {"test_staff_reads_and_replays_check_sale_without_changing_the_evaluation"},
+    "matching_a_e01": {"test_a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old_choice"},
+    "catalog_sales": set(REQUIRED_CATALOG_PAUSE_TESTS),
+    "matching_pg16_zero_skip": {
+        "test_rebuilt_postgres_repository_and_service_reach_the_same_conclusion",
+        "test_configured_postgres_host_serves_the_route_without_new_revisions",
+        "test_seeded_numbered_upgrade_preserves_history_and_receipts[template0]",
+        "test_existing_store_refused_without_changing_originals[dev12]",
+        "test_existing_store_refused_without_changing_originals[reinstall]",
+        "test_forced_tenant_isolation_and_append_only_grants",
+        "test_service_suspension_reasons_proposal_rls_and_grants",
+        "test_restart_preserves_exact_receipts_and_historical_handoff",
+        "test_first_write_competition[True]",
+        "test_first_write_competition[False]",
+        "test_rollback_after_audit_and_outbox[before_insert]",
+        "test_rollback_after_audit_and_outbox[commit]",
+        "test_denied_replays_and_cross_tenant_routes",
+        "test_database_scope_protection_and_host_guards",
+        "test_kyc_and_workers_use_same_tenant_store",
+    },
+}
+
+
+def missing_cases(group, details):
+    return sorted(REQUIRED_CASES.get(group, set()) - {c["name"] for c in details if c["outcome"] == "passed"})
 
 
 def require(condition: bool, reason: str) -> None:
@@ -1380,6 +1409,7 @@ def verify_shot(output: Path, shot: dict[str, object], width: int = 1440, height
     data = path.read_bytes()
     require(sha256_bytes(data) == shot.get("sha256"), f"screenshot sha256 mismatch: {file_name}")
     png_check(data, width, height)
+    require(shot.get("lang") == "zh-Hant", f"wrong document language: {file_name}")
     require(shot.get("visible") is True, f"target not visible: {file_name}")
     require(shot.get("horizontal_overflow") is False, f"horizontal overflow in {file_name}")
     require(shot.get("viewport") == [width, height], f"wrong viewport metadata: {file_name}")
@@ -2186,6 +2216,7 @@ def _run_pytest_groups(
             junit_sha = ""
         ok = (
             proc.returncode == 0
+            and not missing_cases(name, details)
             and counts["passed"] > 0
             and counts["failed"] == 0
             and counts["errors"] == 0
@@ -2205,6 +2236,8 @@ def _run_pytest_groups(
             "zero_skip_required": zero_skip,
             "returncode": proc.returncode,
             "duration_seconds": duration,
+            "missing_required": missing_cases(name, details),
+            "skipped_cases": [c["name"] for c in details if c["outcome"] == "skipped"],
             "counts": counts,
             "status": status,
             "junit_file": f"junit/{name}.xml",
@@ -2318,7 +2351,8 @@ def verify_operational_receipt(
     require(data.get("run_id") == run_id and str(data.get("attempt")) == str(attempt), "run mismatch")
     pg_versions = data.get("pg_versions") or []
     require(
-        len(pg_versions) >= 2 and all("server_version_num=16" in line for line in pg_versions),
+        len(pg_versions) == 2 and all(re.match(rf"^{role} server_version_num=16[0-9]{{4}} version=PostgreSQL 16\.", line)
+                                      for role, line in zip(("service", "initdb"), pg_versions)),
         f"PostgreSQL 16 versions not verified: {pg_versions}",
     )
     groups = data.get("groups") or []
@@ -2328,8 +2362,10 @@ def verify_operational_receipt(
         log_path = output / g["log_file"]
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
         require(log_path.is_file() and sha256_file(log_path) == g["log_sha256"], f"log digest mismatch: {g['name']}")
-        counts, _ = parse_junit(xml_path)
+        counts, details = parse_junit(xml_path)
         if not allow_failures:
+            missing = missing_cases(g["name"], details)
+            require(not missing, f"missing required cases: {missing}")
             require(g["returncode"] == 0 and counts["passed"] > 0
                     and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
@@ -2430,6 +2466,8 @@ def verify_catalog_junction_receipt(
         require(log_path.is_file() and sha256_file(log_path) == g["log_sha256"], f"log digest mismatch: {g['name']}")
         counts, details = parse_junit(xml_path)
         if not allow_failures:
+            missing = missing_cases(g["name"], details)
+            require(not missing, f"missing required cases: {missing}")
             require(g["returncode"] == 0 and counts["passed"] > 0
                     and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")

@@ -132,6 +132,7 @@ class ReceiptVerificationTests(unittest.TestCase):
                         "sha256": self.png_sha,
                         "expected": text,
                         "actual": f"畫面顯示：{text}",
+                        "lang": "zh-Hant",
                         "visible": True,
                         "viewport": [1440, 900],
                         "horizontal_overflow": False,
@@ -905,13 +906,14 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             log_path = self.folder / "logs" / f"{name}.log"
             log_bytes = b"ok\n"
             log_path.write_bytes(log_bytes)
-            jsha = write_junit(junit_path, [(name, "test_one", "passed")])
+            cases = [(name, t, "passed") for t in rm.REQUIRED_CASES.get(name, {"test_one"})]
+            jsha = write_junit(junit_path, cases)
             groups.append({
                 "name": name,
                 "zero_skip_required": name == "matching_pg16_zero_skip",
                 "returncode": 0,
                 "duration_seconds": 1.0,
-                "counts": {"total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0},
+                "counts": {"total": len(cases), "passed": len(cases), "failed": 0, "errors": 0, "skipped": 0},
                 "status": "passed",
                 "junit_file": f"junit/{name}.xml",
                 "junit_sha256": jsha,
@@ -942,6 +944,18 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             digest=hashlib.sha256(raw).hexdigest(),
         )
 
+        # A green but unrelated XML must not stand in for the real PG16 suite.
+        pg_xml = self.folder / "junit" / "matching_pg16_zero_skip.xml"
+        groups[-1]["junit_sha256"] = write_junit(pg_xml, [("fake", "test_one", "passed")])
+        groups[-1]["counts"].update(total=1, passed=1)
+        incomplete = json.dumps(receipt).encode()
+        rpath.write_bytes(incomplete)
+        with self.assertRaisesRegex(ValueError, "missing required cases"):
+            rm.verify_operational_receipt(
+                self.folder, product_sha=rm.PRODUCT_SHA, tool_sha=self.tool_sha,
+                run_id="op-1", attempt="1", digest=hashlib.sha256(incomplete).hexdigest(),
+            )
+
         # Reject skipped test in PG16 group.
         pg_xml = self.folder / "junit" / "matching_pg16_zero_skip.xml"
         jsha = write_junit(pg_xml, [("matching_pg16_zero_skip", "test_one", "skipped")])
@@ -966,11 +980,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             log_path = self.folder / "logs" / f"{name}.log"
             log_bytes = b"ok\n"
             log_path.write_bytes(log_bytes)
-            cases = (
-                [(name, t, "passed") for t in rm.REQUIRED_CATALOG_PAUSE_TESTS]
-                if name == "catalog_sales"
-                else [(name, "test_ok", "passed")]
-            )
+            cases = [(name, t, "passed") for t in rm.REQUIRED_CASES.get(name, {"test_ok"})]
             jsha = write_junit(junit_path, cases)
             groups.append({
                 "name": name,
