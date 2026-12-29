@@ -21,6 +21,7 @@
 | 歷史釐清，UC-03-B／C | `load/readOriginal` 核對 v1 舊鍵的第 3 次評估時拒絕 | 歷史 403，0 POST。復權查原案、目前及歷史，明示重播後再讀目前與歷史才 POST。原鍵、If-Match 10、request_clarification，收據已重播才解鎖 | 原宿主仍留摘要 |
 | 重評回應遺失，UC-03-C | `command` 在 A 已換 B 後預查被拒 | 原 evaluate 已送 1 次，預查 403 至復權查完增量 0。明示重播再查目前及第 4 次原評估，原路徑、鍵、If-Match 11 和內容完全相同，確認收據才清鍵 | 原宿主仍留摘要 |
 | 其餘讀取及拒絕界線 | `denyView` 收到 EvaluationFacts、ClarificationDrawer、MatchingMetrics 或 ContractImpactPanel 的整案拒絕 | 釐清 404、歷史 404、統計 401、契約 403 都撤下原案。僅 `matching_contract_access_denied` 保留授權評估。重讀原案 404、換客戶／申請／版本、ETag 不符或匹配 503 均保持遮蔽，0 POST | 6 項合成案例，實機尚待接回 |
+| #733 phase 8 同一客戶兩筆 S03.2 未決判斷 | `confirm_no_match` 兩次回應遺失後，新案預查 403 | 彈窗、摘要、兩鍵及兩個理由均隱藏。重載時只轉移 sessionStorage，原案及匹配重讀中仍遮蔽。先新後舊逐次明示重播，兩個 URL、原鍵、版本 13／11 及各自理由皆相符，未決 2 → 1 → 0 | 合成 HTTP，不能證明實際資料庫副作用 |
 | `operational_acceptance_sha` | #734 完整 CI 失敗 | 未登錄。須在含 CRM 修正的候選通過新獨審、完整 CI、合併後重驗 | SERVICE、#733、PG16 及固定整合版本尚待核對 |
 | `ux_v5_acceptance_report` | #733 的原件不能證明本次修正 | 未登錄。待同版 Chrome／Edge 繁中 1440×900 原圖、請求、收據和逐項結果交未參與者核驗 | 不沿用舊核准或把合成 DOM 當作瀏覽器通過 |
 
@@ -45,8 +46,9 @@ node --check tests/e2e/ux5_uat/matching.mjs
 ```
 
 - `cfee3642` 上述各項 exit 0。測試使用封鎖網路的 Node 預載檔。全組 220 過、0 敗、0 略過（含補丁 10 項，勿重複相加）。擴充中曾有 9 過 1 敗，連續拒絕時測試讀到上一筆狀態。改為等待新 GET 的 loading 後才回覆，重跑 10 過、0 敗、0 略過，含隔離 TypeScript。原宿主 TypeScript 另過。紀錄 `before.log`、`repro.log`、`host-pending.log`、`sources.log`、`sources2.log`、`all-dom.log`。
+- 加入雙未決回歸後，在 `960afc9557d97e79ba88b551bef3f7926c39639a` 重跑，全組 **221 過、0 敗、0 略過**，內含隔離補丁 11 項。單跑 11 項及隔離 TypeScript 均 exit 0，見 `final-dom.log` 和 `full-boundary.log`。產品與補丁均與 `cfee3642` 相同。
 - 另在暫存管理台以原宿主 `npm run build --prefix apps/admin` 成功，Vite 有主檔大小警告。隔離套用補丁後，依下節 412 前綴命令，在同一 Node 測試入口依序匯入 `matching-context`、`matching-desktop`、`ux5-clarification-case`、`ux5-evaluation-recovery` 四個 .test.mjs。含歷史、跨客戶、未知、412 比較及重載，54 過、0 敗、0 略過，exit 0。見 `build.log`、`patched-412.log`。
-- [#734 完整 CI 52589292829](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52589292829/job/162726282428) 的 QA 為 629 過、1 敗，exit 1。唯一失敗為 `qa/test_ux_v4_crm.py:261` 的歷史批次 6 與預期 7。只追 UX5-UAT-DEV-27 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735)。合併後需正常合併 origin/dev 重驗，由 Antigravity2 獨審新 SHA，完整 CI 另驗所有工作及先前略過的步驟。
+- [#734 完整 CI 52589292829](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52589292829/job/162726282428) 的 QA 為 629 過、1 敗，exit 1。唯一失敗為 `qa/test_ux_v4_crm.py:261` 的歷史批次 6 與預期 7。[#733 完整 CI 52601196021](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52601196021/job/162767261052) 同樣 629 過、1 敗，exit 1。其 `9cda85cf` 工具的 `checkBinding` 固定產品 `562b9208`，舊版原件不能代替新整合版。只追 UX5-UAT-DEV-27 [#735](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/735)。合併後需正常合併 origin/dev 重驗，由 Antigravity2 獨審新 SHA，完整 CI 另驗所有工作及先前略過的步驟。
 - `cfee3642` 本機補跑 `python3 -B -m longhao_platform.main --check`（ready 14）、上述建置、`python3 -B scripts/prepare_worktrees.py --base HEAD`（僅列 14 項計畫）、`git show --format= --check HEAD`、`python3 -B scripts/validate_contracts.py`（358 操作、702 schema、82 事件）均 exit 0。`python3 -B scripts/check_public_repository.py` exit 1，唯一報項為派工前已存在的未追蹤絕對連結 `apps/admin/node_modules`。確認這是唯一未追蹤項後，只在該次程序的 Git excludes 排除此連結，重驗 2,755 檔 exit 0。未刪改連結，完整 CI 仍須使用乾淨 checkout。
 
 ## 2026-12-30 W05 412 測試等待條件
