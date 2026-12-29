@@ -304,8 +304,8 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
 
     phase.stage = "UC-03-A-N01:filter";
     await button(panel, "查看可申辦服務").click();
-    const filterNote = exactText(panel, "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
-    await capture(page, output, phase, "UC-03-A-N01", filterNote, "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
+    const filterNote = exactText(panel, "僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
+    await capture(page, output, phase, "UC-03-A-N01", filterNote, "僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。");
 
     phase.stage = "UC-03-A-N01:drawer";
     const dialog = await openDrawer(page, panel);

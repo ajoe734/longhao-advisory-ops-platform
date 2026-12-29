@@ -363,7 +363,7 @@ class ReceiptVerificationTests(unittest.TestCase):
         return rm.verify_receipt(
             self.folder,
             channel="msedge",
-            product_sha=rm.PRODUCT_SHA,
+            product_sha=binding["product_sha"],
             tool_sha=self.tool_sha,
             run_id="ci-123-1",
             attempt="1",
@@ -371,6 +371,11 @@ class ReceiptVerificationTests(unittest.TestCase):
             scope=scope,
             allow_item_failures=allow_item_failures,
         )
+
+    def test_rejects_self_consistent_wrong_product(self):
+        self.binding["product_sha"] = "f" * 40
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
 
     def test_positive_full_receipt(self):
         trace = self._write_and_verify()
@@ -932,7 +937,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
                 digest=hashlib.sha256(raw2).hexdigest(),
             )
 
-    def test_catalog_junction_receipt_requires_ancestor_and_both_pause_tests(self):
+    def test_catalog_junction_receipt_requires_same_product_and_both_pause_tests(self):
         groups = []
         for name in rm.CATALOG_JUNCTION_GROUP_NAMES:
             junit_path = self.folder / "junit" / f"{name}.xml"
@@ -961,7 +966,6 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             "kind": "catalog_junction",
             "base_match_product_sha": rm.PRODUCT_SHA,
             "catalog_product_sha": rm.CATALOG_SHA,
-            "is_ancestor": True,
             "tool_sha": self.tool_sha,
             "run_id": "cat-1",
             "attempt": "1",
@@ -981,7 +985,7 @@ class OperationalAndCatalogReceiptTests(unittest.TestCase):
             digest=hashlib.sha256(raw).hexdigest(),
         )
 
-        receipt["is_ancestor"] = False
+        receipt["catalog_product_sha"] = "e" * 40
         raw2 = json.dumps(receipt).encode("utf-8")
         rpath.write_bytes(raw2)
         with self.assertRaises(ValueError):

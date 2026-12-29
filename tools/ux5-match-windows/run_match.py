@@ -26,8 +26,8 @@ import xml.etree.ElementTree as ET
 import zlib
 
 HERE = Path(__file__).resolve().parent
-PRODUCT_SHA = "991d0cf8cdb4fe0717008e928b6dc0a28cfb1599"
-CATALOG_SHA = "313f3a1fdd0eb69b8635773cbe96caff33ff767c"
+PRODUCT_SHA = "2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85"
+CATALOG_SHA = PRODUCT_SHA
 TENANT_ID = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 VIEWPORT = (1440, 900)
 VALID_STATUSES = ("passed", "failed", "not_run")
@@ -68,7 +68,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
     "UC-03-A-N01": {
         "phase": "phase_1_eligible",
         "assertions": (
-            "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。",
+            "僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。",
             "符合資格 · 符合該次評估規則",
             "有可申辦的既有組合",
             "最終選擇由會員在網站決定，業務不能解除限制。",
@@ -215,9 +215,9 @@ PHASES = [
 
 KNOWN_LIMITATIONS = [
     {
-        "id": "reevaluate_without_new_data",
+        "id": "policy_pending_approval",
         "status": "known_limitation_not_passed",
-        "summary": "沒有新資料仍可按「重新評估」（重按僅留稽核、不產生新評估，與設計「有新資料／新規則／核定事件才啟用」尚有差距）。",
+        "summary": "門檻、重評週期與人工覆核範圍待具名業務核定。",
     },
     {
         "id": "product_restrictions_no_source",
@@ -1866,11 +1866,7 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
 
 def verify_limitations(items: object) -> None:
     require(isinstance(items, list), "known_limitations must be list")
-    expected_ids = [item["id"] for item in KNOWN_LIMITATIONS]
-    actual_ids = [item.get("id") for item in items if isinstance(item, dict)]
-    require(actual_ids == expected_ids, f"known_limitations mismatch: {actual_ids}")
-    for item in items:
-        require(item.get("status") == "known_limitation_not_passed", f"known limitation cannot be passed: {item}")
+    require(items == KNOWN_LIMITATIONS, "known_limitations mismatch")
 
 
 def read_bound_receipt(
@@ -1885,7 +1881,7 @@ def read_bound_receipt(
     scope: str = "full",
 ) -> tuple[dict[str, object], dict[str, object]]:
     require(channel in VALID_CHANNELS, f"unsupported channel: {channel}")
-    require(bool(SHA40_RE.match(product_sha)), "invalid product_sha")
+    require(product_sha == PRODUCT_SHA, "wrong product SHA")
     require(bool(SHA40_RE.match(tool_sha)), "invalid tool_sha")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
     require(bool(SHA64_RE.match(digest)), "invalid receipt sha256")
@@ -2022,12 +2018,6 @@ def write_summary_md(output: Path, trace: dict[str, object]) -> None:
     lines.extend(["", "## 已知限制（未列為通過）", ""])
     for item in trace["known_limitations"]:
         lines.append(f"- `{item['id']}`（`{item['status']}`）：{item['summary']}")
-    lines.extend([
-        "",
-        "## 已知畫面缺口（交原卡 UX5-MATCH，不在本卡修）",
-        "",
-        "- S03.2 抽屜（`ClarificationDrawer.tsx`）捲動時，內容會從固定標題列（`position: sticky; top: 0`）上方露出並被切字，Chrome 與 Edge 兩瀏覽器皆重現（例 `phase_3_no_match-S03.2-rule_conflict-*.png`）。不得寫成排版無問題。",
-    ])
     (output / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -2159,7 +2149,7 @@ def _run_pytest_groups(
             junit_sha = ""
         ok = (
             proc.returncode == 0
-            and counts["total"] > 0
+            and counts["passed"] > 0
             and counts["failed"] == 0
             and counts["errors"] == 0
             and (not zero_skip or counts["skipped"] == 0)
@@ -2279,6 +2269,7 @@ def verify_operational_receipt(
     digest: str,
     allow_failures: bool = False,
 ) -> dict[str, object]:
+    require(product_sha == PRODUCT_SHA, "wrong product SHA")
     require(bool(SHA40_RE.match(product_sha)) and bool(SHA40_RE.match(tool_sha)), "invalid SHA")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
     raw = (output / "operational-receipt.json").read_bytes()
@@ -2301,6 +2292,9 @@ def verify_operational_receipt(
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
         require(log_path.is_file() and sha256_file(log_path) == g["log_sha256"], f"log digest mismatch: {g['name']}")
         counts, _ = parse_junit(xml_path)
+        if not allow_failures:
+            require(g["returncode"] == 0 and counts["passed"] > 0
+                    and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
         if g["name"] == "matching_pg16_zero_skip":
             require(g.get("zero_skip_required") is True, "PG16 group must enforce zero skip")
@@ -2315,14 +2309,6 @@ def verify_operational_receipt(
 def catalog_junction_cmd(args: argparse.Namespace) -> int:
     catalog_dir = args.catalog_dir.resolve()
     output = args.output.resolve()
-    check = subprocess.run(
-        ["git", "-C", str(catalog_dir), "merge-base", "--is-ancestor", args.product_sha, args.catalog_sha],
-        check=False,
-    )
-    is_ancestor = check.returncode == 0
-    if not is_ancestor:
-        raise ValueError(f"{args.product_sha} is not an ancestor of {args.catalog_sha}")
-
     groups = [
         ("catalog_sales", ["tests/modules/catalog/test_ux5_catalog_sales.py"], ["--import-mode=importlib", "--rootdir=."], False),
         ("catalog_subflow", ["tests/modules/catalog/test_ux5_catalog_subflow_behavior.py"], ["--import-mode=importlib", "--rootdir=."], False),
@@ -2339,7 +2325,6 @@ def catalog_junction_cmd(args: argparse.Namespace) -> int:
         "kind": "catalog_junction",
         "base_match_product_sha": args.product_sha,
         "catalog_product_sha": args.catalog_sha,
-        "is_ancestor": is_ancestor,
         "tool_sha": args.tool_sha,
         "run_id": args.run_id,
         "attempt": str(args.attempt),
@@ -2353,7 +2338,6 @@ def catalog_junction_cmd(args: argparse.Namespace) -> int:
         "",
         f"- Base Match Product SHA: `{args.product_sha}`",
         f"- Catalog Junction Product SHA: `{args.catalog_sha}`",
-        f"- `merge-base --is-ancestor`: `{is_ancestor}`",
         f"- Tool SHA: `{args.tool_sha}`",
         f"- Run / Attempt: `{args.run_id}` / `{args.attempt}`",
         "",
@@ -2387,6 +2371,7 @@ def verify_catalog_junction_receipt(
     digest: str,
     allow_failures: bool = False,
 ) -> dict[str, object]:
+    require(product_sha == catalog_sha == PRODUCT_SHA, "wrong junction SHA")
     for val in (product_sha, catalog_sha, tool_sha):
         require(bool(SHA40_RE.match(val)), "invalid SHA")
     require(tool_sha not in {product_sha, catalog_sha}, "tool_sha must differ from product SHAs")
@@ -2396,7 +2381,6 @@ def verify_catalog_junction_receipt(
     require(data.get("kind") == "catalog_junction", "wrong receipt kind")
     require(data.get("base_match_product_sha") == product_sha, "base_match_product_sha mismatch")
     require(data.get("catalog_product_sha") == catalog_sha, "catalog_product_sha mismatch")
-    require(data.get("is_ancestor") is True, "catalog_sha must contain product_sha")
     require(data.get("tool_sha") == tool_sha, "tool_sha mismatch")
     require(data.get("run_id") == run_id and str(data.get("attempt")) == str(attempt), "run mismatch")
     groups = data.get("groups") or []
@@ -2408,6 +2392,9 @@ def verify_catalog_junction_receipt(
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
         require(log_path.is_file() and sha256_file(log_path) == g["log_sha256"], f"log digest mismatch: {g['name']}")
         counts, details = parse_junit(xml_path)
+        if not allow_failures:
+            require(g["returncode"] == 0 and counts["passed"] > 0
+                    and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
         all_cases[g["name"]] = details
     pause_outcomes = {
@@ -2496,6 +2483,9 @@ def main(argv: list[str] | None = None) -> int:
     p_vcat.add_argument("--allow-failures", action="store_true")
 
     args = parser.parse_args(argv)
+    if hasattr(args, "product_sha"):
+        require(args.product_sha == getattr(args, "catalog_sha", PRODUCT_SHA) == PRODUCT_SHA, "wrong product SHA")
+        require(SHA40_RE.fullmatch(args.tool_sha) and args.tool_sha != PRODUCT_SHA, "wrong tool SHA")
     if args.cmd == "collect":
         return collect_cmd(args)
     if args.cmd == "verify":

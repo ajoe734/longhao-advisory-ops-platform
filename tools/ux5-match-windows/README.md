@@ -1,11 +1,11 @@
-# UX5-MATCH-DEV-22｜UC-03 與 S03.1、S03.2 收證工具
+# UX5-MATCH-DEV-23｜UC-03 與 S03.1、S03.2 收證工具
 
-原卡：`UX5-MATCH`（保留原交付、產品候選與外部驗收）。本卡僅新增本目錄五檔與 `.github/workflows/ux5-match-windows.yml`，不修改產品程式、API／事件契約、既有測試、`ci.yml` 或原卡狀態。兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）由原卡依本卡產出之同版原件自行登錄，本工具不代填。
+原卡：`UX5-MATCH`（保留原交付、產品候選與外部驗收）。本卡僅調整本目錄五檔與 `.github/workflows/ux5-match-windows.yml`，不修改產品程式、API／事件契約、既有測試、`ci.yml` 或原卡狀態。兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）由原卡依本卡產出之同版原件自行登錄，本工具不代填。
 
 ## 固定版本與設計基線
 
-- 受測產品（`PRODUCT_SHA`）：`991d0cf8cdb4fe0717008e928b6dc0a28cfb1599`（PR #613 合併版）
-- 停售接合產品（`CATALOG_SHA`）：`313f3a1fdd0eb69b8635773cbe96caff33ff767c`（PR #654 合併版；已確認 `git merge-base --is-ancestor 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599 313f3a1fdd0eb69b8635773cbe96caff33ff767c` 退出 0）
+- 受測產品（`PRODUCT_SHA`）：`2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85`（PR #700 合併版）
+- 停售接合產品（`CATALOG_SHA`）：`2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85`（與產品同版）
 - 設計基線：`440793a2` 之 `docs/ux-v5/text/UC_03.txt`、`S03_1.txt`、`S03_2.txt`
 - 租戶 ID：`3e624789-e990-5c6b-bf39-82de2afce2c8`
 - 瀏覽器工具版本（`TOOL_SHA`）：執行時之 PR head 完整 40 碼 SHA（與 `PRODUCT_SHA`、`CATALOG_SHA` 分開核對且不得相同）
@@ -13,7 +13,7 @@
 ## 與既有 S03.1 覆蓋範圍的對照
 
 - `tests/e2e/ux5_uat/matching.mjs` 與 `.github/workflows/ux5-uat-edge-windows.yml`（皆不修改）僅覆蓋 `S03.1` 有合資格組合之基本「查詢 → 重新評估 → 重載核對 → 業務 403 隔離」流程。
-- 本工具沿用 `tests/e2e/ux5_uat/run.py` 的合成環境啟動方式（`MatchingWorld`、`seeded_workbench`）與 `.github/workflows/ux5-audit-browser.yml` 的雙 checkout／console SHA-256 驗證模式，擴充涵蓋三條子流程（`UC-03-A`／`B`／`C`）正常與六個例外、八個專屬狀態（`S03.1` 四種、`S03.2` 四種）、權限撤銷與未知結果原鍵重播、Linux PG16 營運回歸，以及 `313f3a1f` 停售接合重驗。
+- 本工具沿用 `tests/e2e/ux5_uat/run.py` 的合成環境啟動方式（`MatchingWorld`、`seeded_workbench`）與 `.github/workflows/ux5-audit-browser.yml` 的雙 checkout／console SHA-256 驗證模式，擴充涵蓋三條子流程（`UC-03-A`／`B`／`C`）正常與六個例外、八個專屬狀態（`S03.1` 四種、`S03.2` 四種）、權限撤銷與未知結果原鍵重播、Linux PG16 營運回歸，以及 `固定 M` 停售接合重驗。
 - 每個 Windows 瀏覽器（`chrome`、`msedge`）各自在 `1440×900`、`zh-TW`、`Asia/Taipei`、`zh-Hant` 單輪收齊；不拼接不同輪次或不同瀏覽器之原圖。
 
 ## 收證清單（19 列，機器可讀）
@@ -23,7 +23,7 @@
 |列|階段|角色|入口與操作|終態|必要畫面斷言|
 |---|---|---|---|---|---|
 |S03.1-eligible|phase_1_eligible|適合度審查員|`/suitability/assessments/:id` 查詢並按「重新評估」|顯示有合資格組合與比較表|`符合資格,模型組合比較`|
-|UC-03-A-N01|phase_1_eligible|適合度審查員、業務|按「查看可申辦服務」、開抽屜核對依據、切 `sales` 至客戶 360 查可申辦服務|篩出合資格組合；抽屜列原因與版本；業務唯讀且無原因|`僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。,符合資格 · 符合該次評估規則,有可申辦的既有組合,最終選擇由會員在網站決定，業務不能解除限制。`|
+|UC-03-A-N01|phase_1_eligible|適合度審查員、業務|按「查看可申辦服務」、開抽屜核對依據、切 `sales` 至客戶 360 查可申辦服務|篩出合資格組合；抽屜列原因與版本；業務唯讀且無原因|`僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。,符合資格 · 符合該次評估規則,有可申辦的既有組合,最終選擇由會員在網站決定，業務不能解除限制。`|
 |AUTH-DENIED|phase_1_eligible|業務|在評估頁切至 `sales`|回 403 且清除原客戶資料與匹配操作|`此評估不存在或不在你的授權範圍。`|
 |S03.1-stale|phase_1_eligible|適合度審查員|上游暫停 `model-a`（未 tick）後重新查詢評估|顯示結果已過期且不可供新申辦|`結果已過期,此結果不可供新申辦，請先核對目前評估。`|
 |UC-03-A-E01|phase_1_eligible|適合度審查員|按「重新評估」取得最新目錄評估並開抽屜核對 `model-a` 與 `model-b`，另驗證舊選配失效|`model-a` 改列已排除，`model-b` 畫面與 API 皆保留合資格；舊選配 `handoff_id` 失效（結帳 409 `match_handoff_unavailable`、重選 409 `matching_selection_ineligible`）|`已排除 · 型錄未開放新訂閱,model-b,符合資格 · 符合該次評估規則`|
@@ -46,14 +46,13 @@
 
 以下項目依 `tests/modules/matching/ux5-match-acceptance.md` 與原卡盤點照實列於 `receipt.json` 的 `known_limitations`（固定狀態為 `known_limitation_not_passed`）：
 
-1. `reevaluate_without_new_data`：沒有新資料仍可按「重新評估」（重按僅留稽核、不產生新評估，與設計「有新資料／新規則／核定事件才啟用」尚有差距）。
+1. `policy_pending_approval`：門檻、重評週期與人工覆核範圍待具名業務核定。
 2. `product_restrictions_no_source`：產品限制目前沒有資料來源（僅列出市場限制）。
 3. `clarification_no_attachments`：釐清說明僅能填寫文字，不能附證據檔。
 4. `overdue_notice_channel_unconnected`：逾期通知僅有合成紀錄與查詢端點，正式外部通知通道、對客範本與期限為 TBD 未接通。
 
-## 已知畫面缺口（交原卡 UX5-MATCH，不在本卡修）
+## 畫面核對
 
-- **S03.2 抽屜固定標題列捲動裁切**：S03.2 抽屜（`ClarificationDrawer.tsx`）捲動時，內容會從固定標題列（`position: sticky; top: 0`）上方露出並被切字，Windows Chrome 與 Edge 兩瀏覽器皆重現（例 `phase_3_no_match-S03.2-rule_conflict-*.png`）。此為產品前端樣式問題，不在本卡修改範圍，已列報交回原卡 `UX5-MATCH`，不得寫成排版無問題。
 - **抽屜狀態檢查說明**：`S03.2-clarifiable`、`S03.2-rule_conflict`、`S03.2-waiting_customer`（及 `UC-03-*` 內的抽屜斷言）由程式固定要求 `drawer_open=true` 與 `root_inert=true`；`S03.2-existing_service_pending` 依 `ClarificationDrawer.tsx` 指引顯示在主畫面 `ContractImpactPanel`，故為 `drawer_open=false`。
 
 ## 其他卡片與外部條件
@@ -75,17 +74,17 @@ python3 -X utf8 -B -m unittest discover -s tools/ux5-match-windows -p 'test_rece
 ```bash
 # Windows Chrome/Edge 收據（<DIGEST> 取自 Collect 主控台 Receipt SHA256）
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify \
-  --output evidence --channel msedge --product-sha 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599 \
+  --output evidence --channel msedge --product-sha 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85 \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 
 # Linux 營運回歸與 PG16 收據
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-operational \
-  --output operational-evidence --product-sha 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599 \
+  --output operational-evidence --product-sha 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85 \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 
-# 313f3a1f 停售接合收據
+# 固定 M 停售接合收據
 python3 -X utf8 -B tools/ux5-match-windows/run_match.py verify-catalog-junction \
-  --output catalog-evidence --product-sha 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599 \
-  --catalog-sha 313f3a1fdd0eb69b8635773cbe96caff33ff767c \
+  --output catalog-evidence --product-sha 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85 \
+  --catalog-sha 2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85 \
   --tool-sha <TOOL_SHA> --run-id <RUN_ID> --attempt <ATTEMPT> --sha256 <DIGEST>
 ```
