@@ -134,6 +134,11 @@ if (process.argv.includes("--component")) {
     const ui = await mount(false);
     for (const id of ["N01-4","conflict","unknown"]) await propose(ui,owner,id);
     await recover(ui);
+    for (const post of posts.slice(1)) {
+      const body = JSON.parse(post.body);
+      assert.deepEqual([body.module,body.observe_from,body.observe_until],["M10","2026-12-19","2026-12-20"]);
+      assert.equal(body.selection.group,data.records.records[0].group);
+    }
     assert.deepEqual(posts.map(p=>JSON.parse(p.body).expected_version),[1,1,1,2,2]);
     assert.equal(new Set(posts.slice(1).map(p=>p.key)).size,3);
     assert.deepEqual(posts[4],lost);

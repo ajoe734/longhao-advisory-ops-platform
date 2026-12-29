@@ -15,6 +15,9 @@ EXTENDED = "ux5-analytics-policy-draft-v1+ux5-cost-classification-draft-v1:b8890
 CLOCKS = {"early": "2026-12-10T05:00:00Z", "mature": "2026-12-18T06:00:00Z",
           "after": "2026-12-28T06:00:00Z"}
 GROUP = "S01／online@offer-2026.11／1／2026-12／初次接觸／合成來源批次"
+BASE = dict(start="2026-12-10", end="2026-12-11", as_of=CLOCKS["mature"])
+OBSERVE = dict(observe_from="2026-12-19", observe_until="2026-12-20")
+METRIC = "rule_conversion_rate"
 PLAN = {
     "E01": ["成熟有效樣本未達規則門檻 3 筆。", "觀測 6 · 待結果 6", "不可計算"],
     "N01-1": [GROUP, "觀測 6 · 待結果 0", "成熟有效候選 6", "清除群組篩選"],
@@ -102,6 +105,58 @@ def seed():
     return ctx
 
 
+def observation_wave(ctx):
+    from dataclasses import replace
+    from datetime import datetime
+    from uuid import uuid4
+    from modules.crm.synthetic_sources import SyntheticSourceInputs
+    from qa.test_ux_v4_crm import generate
+
+    at = datetime.fromisoformat("2026-12-19T04:00:00Z")
+    crm = ctx["world"].service("M10", "service")
+    feed = SyntheticSourceInputs(ctx["world"], at)
+    signals = [replace(sig, id=str(uuid4()), customer_id=str(uuid4()), consent_evidence_id=str(uuid4()))
+               for sig in feed.signal_records.values() if sig.source == "S01"]
+    feed.signal_records = {sig.id: sig for sig in signals}
+    crm.source_inputs = feed
+    crm._clock = lambda: at
+    decisions = generate(ctx["seeder"], "S01").body["decisions"]
+    return [d["opportunity_id"] for d in decisions]
+
+
+def compare_control(ctx, record_id):
+    from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+    from modules.analytics.improvement_handoff import ImprovementHandoff, ImprovementWorkRecord, Selection
+    from tests.modules.analytics.test_ux5_remaining_product_gaps import _extended_service
+
+    sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
+    service = _extended_service(ctx["runtime"], ctx["world"])
+    overview = service.view(sales, BASE["start"], BASE["end"], "module_data", BASE["as_of"])
+    metric, = [m for m in overview["metrics"] if m["id"] == METRIC]
+    group, = metric["groups"]
+    work = ImprovementWorkRecord(
+        work_id="control", tenant_id=str(sales.tenant_id), module="M10", owner_id=str(sales.actor_id),
+        selection=Selection(metric=METRIC, group=GROUP, record_id=record_id, **BASE),
+        baseline_value=group["value"], baseline_numerator=group["numerator"],
+        baseline_denominator=group["denominator"], unit=metric["unit"], metric_version=overview["metric_version"],
+        source_version=metric["source_version"], rule_versions=("S01@1.1",), target="0.5", **OBSERVE)
+
+    class WorkPort:
+        def read(self, principal, work_id):
+            require(principal == sales and work_id == work.work_id, "wrong control work")
+            return work
+
+    handoff = ImprovementHandoff(service, work_port=WorkPort())
+    request = dict(work_id=work.work_id, as_of=CLOCKS["after"])
+    good = handoff.compare(sales, request)
+    require(good.comparable and good.state == "comparable", str(good.reasons))
+    work = work.model_copy(update=dict(observe_until="2026-12-26"))
+    bad = handoff.compare(sales, request)
+    require(not bad.comparable and bad.state == "not_comparable" and any("長度" in r for r in bad.reasons),
+            "unequal periods accepted")
+    print("ImprovementHandoff.compare", good.state, "unequal", bad.state, flush=True)
+
+
 def sources(ctx, phase):
     from qa.test_ux_v4_analytics import auth
     from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
@@ -115,6 +170,12 @@ def sources(ctx, phase):
 
     data = dict(summary=get("metrics"), records=get("metrics/rule_conversion_rate/records", group=GROUP, offset=0),
                 economics=get("service-economics", "finance-operator"))
+    if phase == "after":
+        period = dict(period_start=OBSERVE["observe_from"], period_end=OBSERVE["observe_until"])
+        data["observation"] = dict(
+            summary=get("metrics", **period),
+            records=get("metrics/rule_conversion_rate/records", group=GROUP, offset=0, **period),
+            economics=get("service-economics", "finance-operator", **period))
     if phase == "mature":
         service = _extended_service(ctx["runtime"], ctx["world"])
         args = ("2026-12-10", "2026-12-11", "module_data")
@@ -131,14 +192,21 @@ def validate_sources(world):
     outcomes = world["outcomes"]
     require(sorted(outcomes.values()) == sorted(["refunded", "declined", "unreachable", "application_failed",
                                                 "uncontacted", "contacted"]), "wrong assignments")
-    for phase, clock in CLOCKS.items():
-        data = world[phase]
+    ids = world["observation_ids"]
+    require(not set(ids).intersection(outcomes), "reused observation")
+    for phase in (*CLOCKS, "observation"):
+        observation = phase == "observation"
+        data = world["after"]["observation"] if observation else world[phase]
+        start, end = ((OBSERVE["observe_from"], OBSERVE["observe_until"]) if observation
+                      else (BASE["start"], BASE["end"]))
+        clock = CLOCKS["after"] if observation else CLOCKS[phase]
         for key in ("summary", "records", "economics"):
             body = data[key]
-            require(body["period"] == dict(start="2026-12-10", end="2026-12-11", timezone="Asia/Taipei", as_of=clock)
+            require(body["period"] == dict(start=start, end=end, timezone="Asia/Taipei", as_of=clock)
                     and body["metric_version"] == "ux4-kpi-v2" and body["mode"] == "module_data", key)
         metric, = [m for m in data["summary"]["metrics"] if m["id"] == "rule_conversion_rate"]
         group, = metric["groups"]
+        require(metric["unit"] == "ratio" and data["records"]["metric"] == METRIC, "metric")
         require(metric["source_version"] == data["records"]["source_version"] == "m10-source-generation-v1"
                 and group["key"] == GROUP and group["observations"] == data["records"]["total"] == 6, phase)
         if phase == "early":
@@ -146,7 +214,11 @@ def validate_sources(world):
                     {r["id"] for r in data["records"]["records"]} == set(outcomes), "immature")
         else:
             require(group["pending"] == 0 and group["numerator"] == "0" and group["denominator"] == "6", phase)
-            population(data["records"]["records"], outcomes)
+            require(group["state"] == "complete" and group["value"] == "0", "group result")
+            rows = data["records"]["records"]
+            population(rows, ids if observation else outcomes)
+            require(all(r["group"] == GROUP and r["numerator"] == "0" and r["at"][:10] == start
+                        for r in rows), "assignment dimension")
     ext = world["mature"]["extended_service_only"]
     for key in ("records", "before_refund"):
         rows = ext[key]["records"]
@@ -354,7 +426,12 @@ def collect(root, expected, offline):
                 thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
                 thread.start()
             for phase, clock in CLOCKS.items():
+                if phase == "after":
+                    tm.move_to("2026-12-19T04:00:00Z", tick=False)
+                    world["observation_ids"] = observation_wave(ctx)
                 tm.move_to(clock, tick=False)
+                if phase == "after" and offline:
+                    compare_control(ctx, next(iter(world["outcomes"])))
                 world[phase] = sources(ctx, phase)
                 if offline:
                     continue

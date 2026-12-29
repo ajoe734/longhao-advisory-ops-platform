@@ -57,7 +57,7 @@ export async function propose(ui, owner, step) {
   if (step === "unknown") await ui.refresh();
   await ui.click("提出改善");
   await ui.fill({owner_id:owner, problem:"未聯絡案件", measure:"檢查指派流程",
-    target:"0.5", observe_from:"2026-12-19",observe_until:"2026-12-26"});
+    target:"0.5", observe_from:"2026-12-19",observe_until:"2026-12-20"});
   await ui.show('form[aria-label="改善提案"]', "改善措施");
   await ui.requireButton("核對改善來源");
   await ui.click("核對改善來源");
