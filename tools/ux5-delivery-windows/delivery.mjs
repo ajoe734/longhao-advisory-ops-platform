@@ -133,7 +133,8 @@ export function server(name, data) {
 }
 
 const NAMED = ["id", "version", "state", "code", "purpose", "report_version_id", "signature_id", "audience_snapshot_id",
-  "link_check_available", "link_status", "replaces_delivery_id", "allowed_actions"];
+  "link_check_available", "link_status", "replaces_delivery_id", "allowed_actions", "publication_id", "customer_id",
+  "attempt_count", "last_error_code", "last_entitlement_decision_id", "withdrawal_reason_code"];
 const named = row => Object.fromEntries(NAMED.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
 export const brief = body => ({ ...named(body), ...body.items ? { items: body.items.map(named) } : {} });
 

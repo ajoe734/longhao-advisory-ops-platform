@@ -670,6 +670,7 @@ def check_steps(row):
             keys.setdefault(e["key"], []).append(e["op"])
         require(list(keys.values()) == [["send"] + ["lookup"] * (1 if case == "g18[original]" else 2)], "restore order")
         return
+    require(row["requests"], "no requests")
     actual, expected = trail(row), [line.strip() for line in STEPS[case].strip().splitlines()]
     for a, e in itertools.zip_longest(actual, expected):
         require(a == e, f"step {e or 'none'}, recorded {a or 'none'}")
