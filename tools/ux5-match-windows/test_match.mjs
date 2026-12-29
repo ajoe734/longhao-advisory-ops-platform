@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { checkSale, checkTarget, inspectTarget, recordWrites, verifyReplayContract, waitReady } from "./match.mjs";
+import { createHash } from "node:crypto";
+import { checkBinding, checkEntry, checkShots, checkSale, checkTarget, inspectTarget, recordWrites, verifyReplayContract, waitReady } from "./match.mjs";
 
 test("checkTarget accepts valid 1440x900 target and rejects obscured, overflow, wrong viewport, or missing text", () => {
   const base = {
@@ -277,4 +278,44 @@ test("sale pause keeps assessment and filters actual displayed rows", () => {
   assert.throws(() => checkSale({ ...view, stale: true }, ["乙"], true));
   view.candidates[0].state = "excluded";
   assert.throws(() => checkSale(view, ["乙"], true));
+});
+
+test("both original sources require automatic lookup, matching assessment and ETag", () => {
+  const subject = { id: "a1", customer_id: "c1", tenant_id: "t1", application_id: "app1",
+    version: 2, rule_version: "r1", questionnaire_version: "q1" };
+  const entry = { route: "#/suitability/assessments/a1", input: "c1", etag: '"2"' };
+  const view = { version: 7, evaluation_version: 4, assessment_ref: "a1" };
+  checkEntry(subject, subject, view, entry);
+  for (const change of [{ input: "" }, { input: "c2" }, { route: "#/suitability/assessments/a2" }, { etag: '"7"' }]) {
+    assert.throws(() => checkEntry(subject, subject, view, { ...entry, ...change }));
+  }
+  for (const change of [{ assessment_ref: "a2" }, { assessment_ref: null }, { evaluation_version: 0 }]) {
+    assert.throws(() => checkEntry(subject, subject, { ...view, ...change }, entry));
+  }
+  for (const key of Object.keys(subject)) {
+    assert.throws(() => checkEntry(subject, { ...subject, [key]: "other" }, view, entry));
+  }
+});
+
+test("collector rejects other product, tool, attempt, missing rows and missing or changed images", () => {
+  const binding = { product_sha: "562b9208c53ce31f21b87e36b9c8174ebcdab7f2", tool_sha: "a".repeat(40),
+    run_id: "ci-123-1", attempt: "1", channel: "chrome", scope: "full" };
+  checkBinding(binding);
+  for (const patch of [{ product_sha: "b".repeat(40) }, { tool_sha: binding.product_sha }, { tool_sha: "short" },
+    { attempt: "2" }, { run_id: "123" }, { channel: "unknown" }]) {
+    assert.throws(() => checkBinding({ ...binding, ...patch }));
+  }
+  const manifest = Object.fromEntries(Array.from({ length: 19 }, (_, i) => [String(i),
+    { phase: "test", assertions: ["原案客戶"], drawer_assertions: [] }]));
+  const shots = Object.keys(manifest).map(row_id => ({ row_id, expected: "原案客戶", actual: "原案客戶 c1",
+    file: row_id + ".png", sha256: createHash("sha256").update(row_id).digest("hex"), visible: true,
+    box: { x: 10, y: 10, width: 40, height: 20 }, viewport: [1440, 900], lang: "zh-Hant", horizontal_overflow: false }));
+  const verify = (read = file => file.split(".")[0]) => checkShots(manifest, { id: "test", shots }, "full", read);
+  verify();
+  assert.throws(() => verify(() => "changed"));
+  assert.throws(() => verify(() => { throw Error("missing image"); }));
+  shots.pop();
+  assert.throws(() => verify());
+  delete manifest["18"];
+  assert.throws(() => verify());
 });
