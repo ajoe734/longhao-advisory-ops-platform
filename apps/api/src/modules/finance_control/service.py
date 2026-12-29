@@ -828,7 +828,12 @@ class FinanceControlService:
     def _link_reconciled_settlement(state: StoreState, item: ReconciliationItem, payment: Payment, now: datetime) -> None:
         source = item.source_line
         if source is None:
-            return  # Older rows may have only the difference and reviewer decision.
+            # A callback's payment is the source evidence. An equal amount on
+            # another payment does not make it the receipt under review.
+            if item.payment_id is not None and item.payment_id != payment.id:
+                raise ConflictError("a payment difference must stay with its original payment",
+                                    code="reconciliation_payment_mismatch")
+            return
         tenant = item.tenant_id
         if source["provider"] != payment.provider:
             raise ConflictError("the payment belongs to a different PSP", code="reconciliation_payment_mismatch")
