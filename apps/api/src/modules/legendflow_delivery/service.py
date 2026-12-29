@@ -1339,6 +1339,8 @@ class LegendflowDeliveryService:
                     if (prep.generation and isinstance(exc, DependencyUnavailableError)
                             and exc.code == "report_digest_missing"):
                         reason = "report_not_readable"
+                    elif isinstance(exc, DependencyUnavailableError) and exc.code == "decision_conflict_pending":
+                        unavailable = exc.code
                     else:
                         unavailable = dependency
 
@@ -1355,6 +1357,13 @@ class LegendflowDeliveryService:
                 if prep.notice_decision:
                     state.provider_pending[tenant_id, job_id] = PendingSend(checked_at, prep.notice_decision)
                     return None
+                if unavailable == "decision_conflict_pending":
+                    # Supervisor review can outlast the technical retry budget.
+                    # Release the lease without spending an attempt or starting a send.
+                    job.status, job.lease_owner, job.lease_until = "retry", None, None
+                    job.last_error_code, job.updated_at = unavailable, checked_at
+                    job.next_attempt_at = checked_at + timedelta(seconds=30)
+                    return JobOutcome(job.id, job.message_id, "unknown")
                 if unavailable:
                     dead = self._fail_job(job, unavailable, checked_at)
                     if dead:

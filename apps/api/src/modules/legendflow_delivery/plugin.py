@@ -124,12 +124,16 @@ class SyntheticReportEligibility:
         inbox = self.world.service("M05", "delivery_decisions")
         case = inbox.repository.read(lambda store: store.cases.get(scope["decision_case_id"]))
         if (not case or case.id != scope["decision_case_id"] or case.state != "handed_off"
-                or case.conflict_pending or case.candidate_id != report.source_candidate_id
+                or case.candidate_id != report.source_candidate_id
                 or (case.source.tenant_id, case.source.kind, case.source.portfolio_ref)
                 != (report.tenant_id, scope["portfolio_kind"], scope["portfolio_ref"])
                 or case.source.reference() != case.event["portfolio"]
                 or (case.event["event_id"], case.event["payload_sha256"], case.event["instrument"])
                 != (scope["event_id"], scope["event_sha256"], scope["instrument"])):
+            return False
+        if case.conflict_pending:
+            if dispatch:
+                raise DependencyUnavailableError("decision resolution pending", code="decision_conflict_pending")
             return False
         if case.source_blocked:
             if dispatch and case.source_block["reason_code"] == "DECISION_SOURCE_QUERY_UNKNOWN":
