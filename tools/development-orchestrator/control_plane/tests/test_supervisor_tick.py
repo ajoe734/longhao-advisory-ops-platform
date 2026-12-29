@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+import tempfile
+import threading
 import unittest
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 from typing import Any
 
+from control_plane.infra import runtime_repo
+from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
     SupervisorTickPorts,
@@ -97,7 +105,10 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         calls: list[str] = []
         runner = SupervisorTickRunner(recording_ports(calls, focus_mode="execution"))
         runner.run({"supervisor": {}, "watcher": {}}, SupervisorTickOptions(watch=True))
-        self.assertEqual(calls.count("load_provider_report"), 1)
+        # One read of the cached report for polling, one that may refresh it for dispatch.
+        self.assertEqual(calls.count("load_provider_report"), 2)
+        self.assertEqual(calls.count("poll_workers"), 2)
+        self.assertEqual(calls.count("save_runtime_state"), 2)
         self.assertEqual(calls.count("reconcile_queue"), 2)
         self.assertEqual(calls.count("expire_pauses"), 1)
         self.assertLess(calls.index("scan"), calls.index("expire_pauses"))
@@ -131,17 +142,22 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         self.assertEqual(result.focus_mode, "execution")
         ordered = [
             "migrate_candidate",
-            "cleanup_worktrees",
+            "poll_workers",
             "refresh_chair",
+            "cleanup_worktrees",
+            "github_sync",
+            "disk_guard",
             "queue_chair",
             "dispatch_ready",
             "process_queue",
-            "github_sync",
-            "save_runtime_state",
             "refresh_summary",
         ]
         positions = [calls.index(name) for name in ordered]
         self.assertEqual(positions, sorted(positions))
+        commits = [index for index, name in enumerate(calls) if name == "save_runtime_state"]
+        self.assertEqual(len(commits), 3)
+        self.assertTrue(calls.index("refresh_chair") < commits[1] < calls.index("cleanup_worktrees"))
+        self.assertTrue(calls.index("process_queue") < commits[2] < calls.index("refresh_summary"))
 
 
 class ReleaseIntakeTests(unittest.TestCase):
@@ -231,6 +247,263 @@ class ReleaseIntakeTests(unittest.TestCase):
         for value in (None, [], {}, "busy"):
             self.state["maintenance"]["release_intake"] = value
             self.assertIn("process_queue", self.run_tick()[0])
+
+
+class SlowHousekeepingTests(unittest.TestCase):
+    """The state file, read while a slow step is still blocked, through the real entry point."""
+
+    SLOW_STEPS = ("provider_capabilities", "cleanup_inactive_worker_worktrees",
+                  "sync_github_bus", "maintain_disk_guard")
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        names = {"status_file": "ai-status.json", "activity_log": "activity.jsonl",
+                 "state_file": "state.json", "event_queue": "events.jsonl",
+                 "approval_queue": "approvals.json",
+                 "provider_capabilities": "provider_capabilities.json",
+                 "control_plane_summary": "summary.json"}
+        self.config = {
+            "schema": {"tasks_path": "tasks", "handoffs_path": "handoffs", "task_id_field": "id",
+                       "status_field": "status", "assignee_field": "owner",
+                       "reviewer_field": "reviewer"},
+            "supervisor": {"stall_after_seconds": 3600}, "watcher": {}, "providers": {},
+            "ready_dispatcher": {"enabled": False,
+                                 "active_worker_statuses": ["running"]},
+            "agents": {"codex": {"id": "codex", "display_name": "Codex", "provider": "codex"}},
+            "github_bus": {"enabled": False},
+            "paths": {key: str(self.root / name) for key, name in names.items()},
+        }
+        (self.root / "ai-status.json").write_text(json.dumps({
+            "tasks": [{"id": "T", "status": "review", "owner": "Codex", "reviewer": "Claude",
+                       "candidate_lifecycle_version": 1}], "handoffs": []}))
+        self.write_report()
+        self.clock = datetime.now(timezone.utc).replace(microsecond=0)
+        self.saves = 0
+        for name in self.SLOW_STEPS:
+            target = "build_provider_capabilities" if name == "provider_capabilities" else name
+            result = {"providers": {}} if name == "provider_capabilities" else False
+            self.patch(target, lambda *_a, _result=result, **_k: _result)
+        self.patch("utc_now", self.now)
+        self.patch("save_runtime_state", self.save)
+
+    def patch(self, name: str, value: Any) -> None:
+        patcher = patch.object(runtime, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def now(self) -> str:
+        return self.clock.isoformat().replace("+00:00", "Z")
+
+    def save(self, config: dict[str, Any], state: dict[str, Any]) -> None:
+        self.saves += 1
+        runtime_repo.save_runtime_state(config, state)
+
+    def write_report(self, age: int = 0) -> None:
+        at = datetime.now(timezone.utc) - timedelta(seconds=age)
+        (self.root / "provider_capabilities.json").write_text(json.dumps(
+            {"generated_at": at.isoformat(), "providers": {}}))
+
+    def persisted(self) -> dict[str, Any]:
+        return json.loads((self.root / "state.json").read_text())
+
+    def edit(self, change: Any) -> None:
+        """What the release controller and provider-pause do: rewrite the document."""
+        state = self.persisted()
+        change(state)
+        runtime_repo.save_runtime_state(self.config, state)
+
+    def seed_exited_worker(self) -> None:
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        process.wait(timeout=30)
+        event = {"event_id": "E", "task_id": "T", "target_agent": "codex", "message": "work"}
+        (self.root / "events.jsonl").write_text(json.dumps(event) + "\n")
+        stamp = self.now()
+        runtime_repo.save_runtime_state(self.config, {
+            "initialized_at": stamp,
+            "queue": {"events": {"E": {"status": "started", "attempt_count": 1}}},
+            "workers": {"W": {"run_id": "W", "task_id": "T", "agent_id": "codex",
+                              "provider": "codex", "status": "running", "pid": process.pid,
+                              "queue_event_id": "E", "last_event_at": stamp}},
+            "supervisor": {"pid": runtime.os.getpid(), "started_at": stamp,
+                           "last_heartbeat_at": stamp, "lifecycle": "running"},
+        })
+
+    def tick(self, *, watch: bool = True) -> None:
+        runtime.run_once(self.config, watch=watch, quiet=True, manage_pid_file=False)
+
+    def tick_blocked_in(self, step: str, inspect: Any, *, watch: bool = True,
+                        error: Exception | None = None) -> BaseException | None:
+        """Run one tick, call inspect() while `step` is blocked, then let it return."""
+        entered, release = threading.Event(), threading.Event()
+        raised: list[BaseException] = []
+
+        def block(*_args: Any, **_kwargs: Any) -> Any:
+            entered.set()
+            release.wait(30)
+            if error:
+                raise error
+            return {"providers": {}} if step == "provider_capabilities" else False
+
+        def run() -> None:
+            try:
+                self.tick(watch=watch)
+            except Exception as exc:
+                raised.append(exc)
+            finally:
+                entered.set()
+
+        name = "build_provider_capabilities" if step == "provider_capabilities" else step
+        if step == "provider_capabilities":
+            self.write_report(age=7200)
+        with patch.object(runtime, name, block):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(30))
+                self.assertTrue(thread.is_alive(), raised)
+                inspect()
+            finally:
+                release.set()
+                thread.join(30)
+        self.assertFalse(thread.is_alive())
+        return raised[0] if raised else None
+
+    def test_heartbeat_and_exit_are_on_disk_before_any_slow_step_returns(self) -> None:
+        for step in self.SLOW_STEPS:
+            for watch in (True, False):
+                with self.subTest(step=step, watch=watch):
+                    self.write_report()
+                    self.seed_exited_worker()
+                    self.clock += timedelta(seconds=60)
+                    began = self.now()
+
+                    def inspect() -> None:
+                        state = self.persisted()
+                        self.assertEqual(state["supervisor"]["last_heartbeat_at"], began)
+                        self.assertNotEqual(state["workers"]["W"]["status"], "running")
+                        tick = state["supervisor"]["tick"]
+                        self.assertEqual(tick["started_at"], began)
+                        self.assertEqual(tick["last_completed_phase"], "reconcile")
+                        self.assertNotEqual(tick.get("completed_at"), began)
+                        self.clock += timedelta(seconds=90)
+
+                    self.assertIsNone(self.tick_blocked_in(step, inspect, watch=watch))
+                    done = self.persisted()["supervisor"]
+                    self.assertEqual(done["last_heartbeat_at"], self.now())
+                    self.assertEqual(done["tick"]["completed_at"], self.now())
+                    self.assertEqual(done["tick"]["started_at"], began)
+                    self.assertEqual(done["tick"]["last_completed_phase"], "finalize")
+
+    def test_blocked_step_after_a_slow_one_names_the_slow_one_as_finished(self) -> None:
+        self.tick()
+
+        def slow_cleanup(*_args: Any) -> bool:
+            self.clock += timedelta(seconds=40)
+            return False
+
+        def inspect() -> None:
+            supervisor = self.persisted()["supervisor"]
+            self.assertEqual(supervisor["tick"]["last_completed_phase"], "worktree_cleanup")
+            self.assertEqual(supervisor["tick"]["last_completed_at"], self.now())
+            self.assertEqual(supervisor["last_heartbeat_at"], self.now())
+
+        with patch.object(runtime, "cleanup_inactive_worker_worktrees", slow_cleanup):
+            self.assertIsNone(self.tick_blocked_in("sync_github_bus", inspect))
+
+    def test_quick_tick_writes_state_three_times(self) -> None:
+        self.tick()
+        self.saves = 0
+        self.tick()
+        # The scan writes once more through watch_events.
+        self.assertEqual(self.saves, 2)
+
+    def test_failed_step_keeps_the_committed_lifecycle_and_says_where_it_stopped(self) -> None:
+        self.seed_exited_worker()
+        self.clock += timedelta(seconds=60)
+        began = self.now()
+
+        def fail_later() -> None:
+            self.clock += timedelta(seconds=45)
+
+        error = self.tick_blocked_in("sync_github_bus", fail_later, error=RuntimeError("gh broke"))
+        self.assertEqual(str(error), "gh broke")
+        state = self.persisted()
+        tick = state["supervisor"]["tick"]
+        self.assertEqual(tick["last_failure"], {
+            "at": self.now(), "phase": "github_sync", "error": "RuntimeError: gh broke"})
+        self.assertEqual((tick["last_completed_phase"], tick["last_completed_at"]),
+                         ("worktree_cleanup", began))
+        self.assertNotIn("completed_at", tick)
+        self.assertEqual(state["supervisor"]["last_heartbeat_at"], began)
+        self.assertNotEqual(state["workers"]["W"]["status"], "running")
+
+        self.clock += timedelta(seconds=5)
+        self.tick()
+        tick = self.persisted()["supervisor"]["tick"]
+        self.assertGreater(tick["completed_at"], tick["last_failure"]["at"])
+
+    def test_lease_written_during_a_slow_step_stops_dispatch_and_survives(self) -> None:
+        self.tick()
+
+        def take_lease(state: dict[str, Any]) -> None:
+            issued = int(self.clock.timestamp())
+            live = state["supervisor"]
+            state["maintenance"]["release_intake"] = {
+                "pid": live["pid"], "started_at": live["started_at"], "marker": "rollout",
+                "issued": issued, "expires": issued + 60, "deadline": issued + 120}
+
+        for seconds, admitted in ((10, False), (90, True)):
+            with self.subTest(seconds=seconds), \
+                    patch.object(runtime, "dispatch_ready_tasks", return_value=False) as dispatch, \
+                    patch.object(runtime, "process_queue", return_value=False) as deliver:
+                def inspect() -> None:
+                    self.edit(take_lease)
+                    self.clock += timedelta(seconds=seconds)
+
+                self.assertIsNone(self.tick_blocked_in("sync_github_bus", inspect))
+                self.assertEqual((dispatch.called, deliver.called), (admitted, admitted))
+                lease = self.persisted()["maintenance"]["release_intake"]
+                self.assertEqual(lease["marker"], "rollout")
+                # Withdrawn while blocked: it must not come back from memory.
+                self.assertIsNone(self.tick_blocked_in(
+                    "sync_github_bus",
+                    lambda: self.edit(lambda state: state["maintenance"].pop("release_intake"))))
+                self.assertNotIn("release_intake", self.persisted()["maintenance"])
+
+    def test_pause_changes_made_during_a_slow_step_survive(self) -> None:
+        later = self.clock.timestamp() + 86400
+
+        def pause(lane: str) -> dict[str, Any]:
+            return {"kind": "quota", "schema": 3, "scope": "lane", "lane_id": lane,
+                    "resume_at": later}
+
+        def failure(run: str) -> dict[str, Any]:
+            return {"task_id": "T", "provider": "codex", "worker_run_id": run,
+                    "failure_kind": "tool"}
+
+        runtime_repo.save_runtime_state(self.config, {
+            "provider_pauses": {"cleared": pause("cleared"), "kept": pause("kept")},
+            "dispatch_pauses": [failure("cleared"), failure("kept")]})
+
+        def operator(state: dict[str, Any]) -> None:
+            del state["provider_pauses"]["cleared"]
+            state["provider_pauses"]["added"] = pause("added")
+            state["dispatch_pauses"] = [failure("kept"), failure("added")]
+
+        def own_pause(_config: Any, state: dict[str, Any]) -> bool:
+            state["provider_pauses"]["own"] = pause("own")
+            return False
+
+        with patch.object(runtime, "maintain_disk_guard", own_pause), \
+                patch.object(runtime, "prune_completed_dispatch_pauses", return_value=False), \
+                patch.object(runtime, "prune_unmatched_provider_pauses", return_value=False):
+            self.assertIsNone(self.tick_blocked_in("sync_github_bus", lambda: self.edit(operator)))
+        state = self.persisted()
+        self.assertEqual(set(state["provider_pauses"]), {"kept", "added", "own"})
+        self.assertEqual([item["worker_run_id"] for item in state["dispatch_pauses"]],
+                         ["kept", "added"])
 
 
 if __name__ == "__main__":
