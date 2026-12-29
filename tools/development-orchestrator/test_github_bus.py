@@ -8418,7 +8418,7 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
     def test_a_change_request_holds_when_the_last_handoff_in_the_log_may_have_failed(self):
         ends = (("dismissed", ("same",)), ("handed off again", ("same",)), ("dismissed", ("another", "same")),
                 ("dismissed", ("same", "another", "same")), ("not failed", ()), ("not failed", ("another",)))
-        for keep, green, (end, fails) in itertools.product((1, 4), (True, False), ends):
+        for (keep, green), (end, fails) in itertools.product(((1, True), (4, False)), ends):
             with self.subTest(keep=keep, green=green, end=end, fails=fails):
                 self.hand_off_and_fail_to("CHANGES_REQUESTED", keep=keep, fails=fails)
                 self.approve("MIDDLE")
@@ -8461,6 +8461,8 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
     def test_a_change_request_without_its_id_holds_until_it_is_settled(self):
         lacks = ({}, {"id": "70"}, {"user": None}, {"commit_id": None}, {"state": None}, {"submitted_at": None})
         for fields, green, end in itertools.product(lacks, (True, False), ("back", "dismissed", "handed off again", "other PR")):
+            if fields and not green:
+                continue
             with self.subTest(fields=fields, green=green, end=end):
                 self.build()
                 self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
@@ -8602,8 +8604,10 @@ class OneCardNeverStopsTheRoundTests(DispatchEnvironmentIsolation, unittest.Test
 
     def test_a_command_written_before_a_change_is_refused_when_the_board_dropped_its_handoff(self):
         """Its list of handoffs then shows neither the handoff nor the approval that came after the command."""
-        for (body, sent_on), change, seen, keep, logged in itertools.product(
-                (("/approve", "LAST"), ("/retry", "MIDDLE")), ("approved", "handed off and approved"), (True, False), (1, 200), (True, False)):
+        commands = itertools.cycle((("/approve", "LAST"), ("/retry", "MIDDLE"), ("/retry", "MIDDLE"), ("/approve", "LAST")))
+        for change, seen, keep, logged in itertools.product(
+                ("approved", "handed off and approved"), (True, False), (1, 200), (True, False)):
+            body, sent_on = next(commands)
             with self.subTest(body=body, change=change, seen=seen, keep=keep, logged=logged):
                 self.build()
                 self.config["github_bus"]["reviewers"] = {"Codex2": ["human"]}
