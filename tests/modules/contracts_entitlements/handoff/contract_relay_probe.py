@@ -17,7 +17,7 @@ class ReverseDelivery:
         events = {r.sequence_no: r.envelope() for r in rows if r.aggregate_type == "contract"}
         assert sorted(events) == [1, 2, 3, 4]
         ids = {event["event_id"]: sequence for sequence, event in events.items()}
-        self.applied = {}
+        self.histories = {}
         for target in ("M10", "M14", "M11"):
             for sequence in (4, 3, 2, 1):
                 event = events[sequence]
@@ -28,10 +28,17 @@ class ReverseDelivery:
             history = [(ids[d.event_id], d.status, d.code) for d in world.deliveries
                        if d.event_id in ids and d.target == target]
             print(target, history)
-            self.applied[target] = [i for i, status, _ in history if status == "applied"]
-            for sequence in self.applied[target]:
-                world._deliver(events[sequence], "M02", target)
-                assert world.deliveries[-1].status == "duplicate"
+            self.histories[target] = history
+            for sequence, status, _ in history:
+                if status == "applied":
+                    event = events[sequence]
+                    world._deliver(event, "M02", target)
+                    receipt = world.deliveries[-1]
+                    assert (receipt.event_id, receipt.target, receipt.status) == (
+                        event["event_id"], target, "duplicate"
+                    ), receipt
+
+        self.failures = [f for f in world.failures if f["event_id"] in ids]
 
         end = events[4]
         state = world.modules["M11"].repository.snapshot()
@@ -46,7 +53,11 @@ if __name__ == "__main__":
                           "-k", "contract_source_replay"], plugins=[probe])
     if result:
         raise SystemExit(result)
-    assert probe.applied == {target: [1, 2, 3, 4] for target in ("M10", "M11", "M14")}, probe.applied
+    assert not probe.failures, probe.failures
+    for target in ("M10", "M11", "M14"):
+        history = probe.histories[target]
+        assert history[:3] == [(i, "retry", "sequence_gap") for i in (4, 3, 2)], (target, history)
+        assert [i for i, status, _ in history if status == "applied"] == [1, 2, 3, 4], (target, history)
     assert probe.terminated
     assert probe.audits == [f"m11.consume.contract.{name}" for name in (
         "renewal_instruction_recorded", "effective", "renewal_instruction_recorded", "terminated"
