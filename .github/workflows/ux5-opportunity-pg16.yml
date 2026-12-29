@@ -1,0 +1,77 @@
+name: UX5 opportunity PostgreSQL 16
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux5-opportunity-pg16.yml"
+      - "project/ux-v5-evidence/UX5-OPPORTUNITY/crm-postgres-host.patch"
+      - "database/proposals/ux-v5/opportunity/**"
+      - "database/proposals/M10/**"
+      - "database/migrations/**"
+      - "database/seeds/001_synthetic.sql"
+      - "tests/diagnostics/test_ux5_crm_persistence.py"
+      - "tests/diagnostics/ux5-crm-persistence.md"
+      - "apps/api/src/modules/crm/**"
+      - "workers/tasks/crm/**"
+
+permissions:
+  contents: read
+
+jobs:
+  m10-postgres-16:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify candidate and record checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          mkdir -p "$RUNNER_TEMP/m10"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/m10/checkout.txt"
+          echo "M10_PG_PROOF=$RUNNER_TEMP/m10/server.json" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Prepare PostgreSQL 16 and API dependencies
+        run: |
+          set -euo pipefail
+          if ! test -x /usr/lib/postgresql/16/bin/initdb; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends postgresql-16
+          fi
+          /usr/lib/postgresql/16/bin/postgres --version | tee "$RUNNER_TEMP/m10/postgres.txt"
+          grep -E 'PostgreSQL\) 16\.' "$RUNNER_TEMP/m10/postgres.txt"
+          python -m pip install -r requirements-dev.txt -e apps/api
+      - name: Apply host patch in a disposable copy and exercise PG16
+        run: |
+          python -m pytest -q -p no:cacheprovider --tb=short tests/diagnostics/test_ux5_crm_persistence.py \
+            --junitxml="$RUNNER_TEMP/m10/junit.xml"
+      - name: Reject empty, skipped, failed or unbound evidence
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, xml.etree.ElementTree as ET
+          proof = pathlib.Path(os.environ["M10_PG_PROOF"])
+          server = json.loads(proof.read_text())
+          cases = ET.parse(proof.with_name("junit.xml")).findall(".//testcase")
+          if server["head"] != os.environ["CANDIDATE_SHA"] or not 160000 <= server["server_version_num"] < 170000:
+              raise SystemExit("invalid candidate or PostgreSQL version")
+          if not cases or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
+              raise SystemExit("missing or incomplete M10 persistence results")
+          print(server, len(cases), "passed")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ux5-opportunity-pg16-${{ env.CANDIDATE_SHA }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m10/
+          if-no-files-found: error
+          retention-days: 30
