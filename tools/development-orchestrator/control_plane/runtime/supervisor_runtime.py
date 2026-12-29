@@ -49,6 +49,7 @@ from control_plane.domain.dispatch_policy import (
     is_unscoped_planning_owner,
     lease_is_read_only as _worker_is_read_only,
     lease_occupies_card,
+    only_gathers_evidence,
     material_task_fingerprint,
     misnamed_card,
     names_its_scopes,
@@ -2609,7 +2610,7 @@ def _write_scope_is_missing(task: Mapping[str, Any], task_map: Mapping[str, Mapp
 
 
 def _task_given_to(worker: Mapping[str, Any]) -> Mapping[str, Any]:
-    return task_given_to(worker.get("request_snapshot")) or {}
+    return task_given_to(worker.get("request_snapshot"), launched=True) or {}
 
 
 def _worker_process_alive(worker: Mapping[str, Any]) -> bool:
@@ -3660,12 +3661,15 @@ def start_worker_for_request(
                     return False, "acceptance_redispatch_deferred", None
             if _writability_changed(task_payload, current_live):
                 return False, "dispatch_write_scope_changed", None
-            if (current_live or task_payload).get("mutates_canonical") is False or (
-                is_read_only_delivery and not names_its_scopes(task_payload)
+            if (
+                (current_live or task_payload).get("mutates_canonical") is False
+                or request.metadata.get("dispatch_access") == "evidence_only"
+                or is_read_only_delivery and not names_its_scopes(task_payload)
             ):
                 # Landing checks paths only against declared scopes, so without any it takes
                 # every path. The relay needs a branch to land on; without one the run stays local.
-                # A card that is read-only now has none, whatever the request says of it.
+                # A card that is read-only now has none, whatever the request says of it, and neither
+                # has the acceptance of a merged delivery: its scopes can be someone else's by now.
                 request.metadata.pop("task_branch", None)
 
         # A card's lease always goes on file, also when that takes making the directory for a first start.
@@ -7405,6 +7409,8 @@ def _resume_refusal(
     task, request = task_map.get(task_id), request_for_worker(config, worker)
     if task is None or request is None:
         return "dispatch_acceptance_review_changed"
+    if delivery_receipt(run_id, lease, task) is not None:
+        return "resource_admission:attempt_has_ended"  # The next poll closes it with what it reported.
     snapshot, role = _task_given_to(worker), task_role_for_dispatch_reason(request.reason)
     if not worker_matches_current_assignment(config, worker, task_map) or not task_is_dispatch_eligible_for_agent(
         task, display_name_for(config, _worker_seat(worker)), role
@@ -7445,7 +7451,9 @@ def _other_run_beside_resumed(config: dict[str, Any], state: dict[str, Any], wor
             return "resource_admission:workspace_in_use"
     except (OSError, ValueError):
         return "resource_admission:runtime_state_unreadable"
-    is_read_only = _request_is_read_only(request, role)
+    is_read_only = _request_is_read_only(request, role) and (  # It goes on as what it was launched for.
+        launched.get("dispatch_access") != "evidence_only" or role == "reviewer" or only_gathers_evidence(worker)
+    )
     return _same_task_delivery_conflict(
         config, state, request, queue_event_id=None, parent_run_id=run_id, is_read_only=is_read_only,
         from_queue=False, task_map=task_map,
@@ -8280,9 +8288,9 @@ def poll_workers(
         resolved = _approvals_of_run(resolved_approvals, worker)
         if (
             not alive and not pending and worker.get("status") in {"waiting_approval", "suspended_approval"}
-            and _awaited_request_is_lost(worker, resolved) and delivery_receipt(run_id, worker, task) is not None
+            and delivery_receipt(run_id, worker, task) is not None
         ):
-            # Its session had the answer before the queue was lost, and has reported its end since.
+            # It has reported its end, so there is nothing to go on with, whatever is decided about its operation.
             worker.update(status="running", deferred_action=None, deferred_tool_use=None)
         stop_processing, approval_changed = handle_worker_approval_state(
             config,

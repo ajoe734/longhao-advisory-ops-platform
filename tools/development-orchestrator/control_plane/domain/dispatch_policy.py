@@ -880,7 +880,7 @@ def _was_made_for_a_card(request: Mapping[str, Any]) -> bool:
     )
 
 
-def task_given_to(request: Any) -> Mapping[str, Any] | None:
+def task_given_to(request: Any, *, launched: bool = False) -> Mapping[str, Any] | None:
     """The card as a request, or a queued event, brought it.
 
     It can bring it twice. If the two do not agree, nobody can tell which one the
@@ -891,6 +891,10 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
     brought as well, and says nothing, also if it is the only one. Every dispatch
     of a card brings it, so one that has no place for it has lost that too; None
     is for a request that was not made for a card.
+
+    A run that was ``launched`` works by the one in the metadata: a delivery hands
+    over no other, and whoever lands the work takes its scopes from there. If the
+    card only stands beside that, the run was never told where it ends.
     """
     request = request if isinstance(request, Mapping) else {}
     versions = [
@@ -900,6 +904,9 @@ def task_given_to(request: Any) -> Mapping[str, Any] | None:
     ]
     if not versions:
         return {} if _was_made_for_a_card(request) else None
+    metadata = request.get("metadata", {})
+    if launched and isinstance(metadata, Mapping) and "task" not in metadata:
+        versions.append(None)
     brought = [version if isinstance(version, Mapping) else {} for version in versions]
     if len(brought) < 2 or all(brought[0].get(key) == brought[1].get(key) for key in _WRITE_AUTHORITY):
         return brought[0]
@@ -923,7 +930,7 @@ def task_given_to_run(lease: Mapping[str, Any]) -> Mapping[str, Any] | None:
     if "request_snapshot" not in lease:
         return None
     request = lease["request_snapshot"]
-    given = task_given_to(request) if isinstance(request, Mapping) else {}
+    given = task_given_to(request, launched=True) if isinstance(request, Mapping) else {}
     return {} if given is None and card_of_lease(lease) else given
 
 
@@ -988,6 +995,21 @@ def in_control_mode(metadata: Any, role: Any = None) -> bool:
     )
 
 
+def only_gathers_evidence(lease: Mapping[str, Any]) -> bool:
+    """Whether this run looks after the acceptance of a merged delivery and has nothing to land.
+
+    An older release sent it with the branch of the card, and a relay lands on
+    that whatever turns up there. What the launch reported says whether it was
+    one; if it does not say so, it may have been.
+    """
+    snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+    reported = lease.get("metadata") if isinstance(lease.get("metadata"), Mapping) else {}
+    return metadata.get("dispatch_access") == "evidence_only" and (
+        not str(metadata.get("task_branch") or "").strip() or reported.get("execution") == "local"
+    )
+
+
 DEVELOPMENT_REASONS = frozenset({DispatchReason.OWNED_READY.value, DispatchReason.OWNED_IN_PROGRESS.value})
 
 
@@ -995,11 +1017,11 @@ def lease_is_read_only(lease: Mapping[str, Any]) -> bool:
     """Whether the run of this lease was given nothing it may write."""
     snapshot = lease.get("request_snapshot") if isinstance(lease.get("request_snapshot"), Mapping) else {}
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    task = task_given_to(snapshot) or {}
+    task = task_given_to(snapshot, launched=True) or {}
     return (
         in_control_mode(metadata, lease.get("role")) and not claims_write_scopes(task)
         or str(metadata.get("dispatch_role") or "").strip().lower() == "reviewer"
-        or metadata.get("dispatch_access") == "evidence_only"
+        or only_gathers_evidence(lease)
         or snapshot.get("reason") == DispatchReason.REVIEW_READY.value
         or task.get("mutates_canonical") is False
     )

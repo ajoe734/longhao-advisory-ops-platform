@@ -35,6 +35,7 @@ from control_plane.domain.dispatch_policy import (
     in_control_mode,
     is_failed_evidence_request,
     lease_occupies_card,
+    only_gathers_evidence,
     review_allows_current_merge,
     task_given_to,
     task_given_to_run,
@@ -51,6 +52,7 @@ from control_plane.infra.runtime_repo import (
     delivery_is_unsettled,
     delivery_receipt,
     end_is_unknown,
+    has_forgotten_runs,
     is_inbox_delivery,
     late_result_state,
     launch_record_path,
@@ -2149,7 +2151,7 @@ def _guard_runtime_and_approvals(
                 control_role=str(snap_meta.get("control_role") or ""),
                 mode=str(snap_meta.get("mode") or ""),
                 dispatch_role=str(snap_meta.get("dispatch_role") or ""),
-                dispatch_access=str(snap_meta.get("dispatch_access") or ""),
+                dispatch_access="evidence_only" if only_gathers_evidence(worker) else "",
                 reason=str(snapshot.get("reason") or ""),
                 protected_scopes=norm_protected,
                 label=f"active worker lease {run_id} for {primary_wtid or '<unknown>'} (status={wstatus!r})",
@@ -2201,7 +2203,7 @@ def _guard_runtime_and_approvals(
                     control_role=str(snap_meta.get("control_role") or ""),
                     mode=str(snap_meta.get("mode") or ""),
                     dispatch_role=str(snap_meta.get("dispatch_role") or ""),
-                    dispatch_access=str(snap_meta.get("dispatch_access") or ""),
+                    dispatch_access="evidence_only" if only_gathers_evidence(worker) else "",
                     reason=str(snapshot.get("reason") or ""),
                     protected_scopes=norm_protected,
                     label=f"pruned worker {run_id} for {primary_wtid or '<unknown>'} (status={wstatus!r})",
@@ -2261,7 +2263,7 @@ def _guard_runtime_and_approvals(
     pruned_records = maintenance.get("pruned_worker_evidence") if isinstance(maintenance, dict) else None
     for records in (workers, pruned_records or {}):
         for key, record in records.items():
-            for name in {key, *names_of_run(record)}:
+            for name in {key, *names_of_run(record), _launched_run_id(state_file, runtime_state, key, record)} - {None}:
                 leases.setdefault(str(name), []).append(record)
 
     if not approval_file.exists():
@@ -2315,10 +2317,12 @@ def _guard_runtime_and_approvals(
             raise SystemExit(
                 f"Cannot transfer write_scope: {worker_matched[0]} has a pending approval via worker {worker_run_id}"
             )
-        if worker_run_id and not worker_tids and run_was_dropped(runtime_state, worker_run_id):
+        if worker_run_id and not worker_tids and (
+            run_was_dropped(runtime_state, worker_run_id) or has_forgotten_runs(runtime_state)
+        ):
             raise SystemExit(
-                f"Cannot transfer write_scope: the pending approval {item.get('approval_id')!r} is of run {worker_run_id}, which "
-                "ended so long ago that nothing says any more which card it had; decide about it first"
+                f"Cannot transfer write_scope: the pending approval {item.get('approval_id')!r} is of run {worker_run_id}, and "
+                "nothing on file says any more which card that had; decide about it first"
             )
         if len(claimed_ids) != 1:
             raise SystemExit(

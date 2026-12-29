@@ -1004,7 +1004,7 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
 
 _PRUNED_WORKER_EVIDENCE_LIMIT = 200
 _ENDED_RUNS_LIMIT = 2000
-# Stands in the list of ended runs for those from before there was one.
+# Stands in the list of ended runs for those from before there was one, and for those it had no room for.
 _OLDER_RUNS = "older"
 # Which registration each place a record names had when it was first saved: [Git's directory for it, when it was made].
 _WORKTREE_MARKS = "worktree_registrations"
@@ -2050,9 +2050,12 @@ def _mark_leases(state: Mapping[str, Any], migrated: dict[str, Any], disk: Mappi
     maintenance["pruned_worker_evidence"] = marked(_pruned_evidence(migrated))
     seen = map(_run_mark, (*disk_workers, *disk_evidence, *(state.get("workers") or {})))
     kept = set(map(_run_mark, (*migrated["workers"], *maintenance["pruned_worker_evidence"])))
-    maintenance["ended_runs"] = list(dict.fromkeys(
+    ended = list(dict.fromkeys(
         mark for mark in (*_ended_runs(on_file), *_ended_runs(migrated), *seen) if mark not in kept
-    ))[-_ENDED_RUNS_LIMIT:]
+    ))
+    if len(ended) > _ENDED_RUNS_LIMIT:  # It has to go on saying that some are missing, also if it gets shorter again.
+        ended = [_OLDER_RUNS, *[mark for mark in ended if mark != _OLDER_RUNS][1 - _ENDED_RUNS_LIMIT:]]
+    maintenance["ended_runs"] = ended
     migrated["maintenance"] = maintenance
 
 
