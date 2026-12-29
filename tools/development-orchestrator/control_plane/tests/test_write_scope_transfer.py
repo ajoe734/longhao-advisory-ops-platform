@@ -13983,6 +13983,69 @@ class WriteScopeTransferTests(IsolatedTransferBoardCase):
             self._r4_reload_and_save(cfg)
             self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["maintenance"]["ended_runs"], ended)
 
+    def test_r26_finding3_cleaning_up_knows_a_run_by_its_reservation(self) -> None:
+        import approval_queue
+
+        a = "UX5-ATTRIBUTION"
+        for named in ("reservation", "run", "another run"):
+            for answer in ("allow", "deny"):
+                with self.subTest(named=named, answer=answer):
+                    case = self._r21_case()
+                    cfg, lease = case._r25_suspended(2**22 + 1)
+                    case._r21_ask(cfg, a, {"reservation": lease, "run": "run-a", "another run": "run-c"}[named], "apr-2")
+                    pruned = approval_queue.prune_stale_approvals(cfg)
+                    self.assertEqual([item["approval_id"] for item in pruned], ["apr-2"] if named == "another run" else [])
+                    with case._r9_resume() as started:
+                        case._r5_tick(cfg)
+                        self.assertEqual(len(started), int(named == "another run"))
+                        if named == "another run":
+                            continue
+                        self.assertEqual(case._r4_disk_workers()["run-a"]["status"], "suspended_approval")
+                        self.assertFalse(case.transfer(transfer_id="r26-pending").ok)
+                        approval_queue.resolve_approval(cfg, "apr-2", decision=answer)
+                        self.assertEqual(approval_queue.prune_stale_approvals(cfg), [])
+                        for _ in range(2):
+                            case._r5_tick(cfg)
+                        self.assertEqual(len(started), int(answer == "allow"))
+
+    def test_r26_finding3_a_launch_that_is_not_on_file_yet_may_be_the_one_that_asks(self) -> None:
+        import approval_queue
+
+        a = "UX5-ATTRIBUTION"
+        for card, named, kept in (
+            (a, "run-new", True), (None, "run-new", True), ("UX5-THIRD", "run-new", False), (a, "lease-1", True),
+        ):
+            with self.subTest(card=card, named=named):
+                case = self._r21_case()
+                cfg = case._r13_inbox_board()
+                case._r9_lease(cfg, "lease-1", a, status="started", delivery_phase="delivering", pid=None)
+                case._r21_ask(cfg, card, named, "apr-1")
+                self.assertEqual(len(approval_queue.prune_stale_approvals(cfg)), int(not kept))
+                if kept:
+                    self.assertFalse(case.transfer(transfer_id="r26-launching").ok)
+                    # The launch came to nothing.
+                    case._r9_lease(cfg, "lease-1", status="failed", delivery_phase=None, pid=2**22 + 1)
+                    self.assertEqual(len(approval_queue.prune_stale_approvals(cfg)), 1)
+
+    def test_r26_finding3_the_new_process_of_a_resumed_run_can_ask_before_it_is_on_file(self) -> None:
+        import approval_queue
+
+        a = "UX5-ATTRIBUTION"
+        for named in ("reservation", "run"):
+            with self.subTest(named=named):
+                case = self._r21_case()
+                cfg, lease = case._r25_suspended(2**22 + 1)
+                pruned: list = []
+
+                def resume(*_args, **_kwargs) -> bool:
+                    case._r21_ask(cfg, a, {"reservation": lease, "run": "run-a"}[named], "apr-2")
+                    pruned.append(approval_queue.prune_stale_approvals(cfg))
+                    return False
+
+                with mock.patch.object(runtime, "resume_claude_worker", side_effect=resume):
+                    case._r5_tick(cfg)
+                self.assertEqual(pruned, [[]])
+
 
 if __name__ == "__main__":
     unittest.main()

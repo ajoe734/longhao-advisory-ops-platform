@@ -20,13 +20,14 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 from common import load_config, new_runtime_id, utc_now, write_activity_log
+from control_plane.domain.dispatch_policy import card_of_lease
 from control_plane.domain.worker_lifecycle import worker_supports_approval_resume
 from control_plane.infra.approval_repo import (
     approval_transaction,
     load_approval_state,
     save_approval_state,
 )
-from control_plane.infra.runtime_repo import load_runtime_state
+from control_plane.infra.runtime_repo import load_runtime_state, names_of_run
 
 
 @contextmanager
@@ -77,12 +78,26 @@ def _pid_is_alive(pid: Any) -> bool:
 
 
 def _orphaned_worker_note(item: dict[str, Any], workers: dict[str, Any]) -> str | None:
-    run_id = item.get("worker_run_id")
+    run_id = str(item.get("worker_run_id") or "").strip()
     if not run_id:
         return None
-    worker = workers.get(run_id)
-    if worker is None:
+    # A run asks under its own name or under that of its reservation, and its record is on file under one of them.
+    named = [worker for key, worker in workers.items() if run_id in {key, *names_of_run(worker)}]
+    if not named:
+        card = str(item.get("task_id") or "").strip()
+        if any(
+            worker.get("delivery_phase") == "delivering" and (not card or card_of_lease(worker) in {"", card})
+            for worker in workers.values()
+        ):
+            return None  # The launch of this one has not told its name yet.
         return "Auto-pruned orphaned approval after its worker state disappeared."
+    notes = [_exited_worker_note(worker) for worker in named]
+    return None if None in notes else notes[0]
+
+
+def _exited_worker_note(worker: dict[str, Any]) -> str | None:
+    if worker.get("delivery_phase") == "delivering":
+        return None  # Its process is not on file yet, so a missing PID does not say that it exited.
     if (
         worker.get("status") in {"waiting_approval", "suspended_approval"}
         and worker_supports_approval_resume(worker)
