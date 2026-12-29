@@ -191,6 +191,61 @@ def _check_screenshot_ref(
     return name
 
 
+def _validate_dev10_passed_causal_fields(
+    item_id: str, original_ids: dict[str, object]
+) -> None:
+    """Enforce DEV-10 causal readback fields only when an item claims status=passed."""
+    if item_id == "UC-01.recovered":
+        _check_non_empty_str(original_ids.get("registration_id"), f"{item_id}.original_ids.registration_id")
+        before_cid = _check_non_empty_str(
+            original_ids.get("before_customer_id"), f"{item_id}.original_ids.before_customer_id"
+        )
+        after_cid = _check_non_empty_str(
+            original_ids.get("after_customer_id"), f"{item_id}.original_ids.after_customer_id"
+        )
+        require(
+            before_cid == after_cid,
+            f"{item_id}: replay must preserve customer_id (before={before_cid}, after={after_cid})",
+        )
+        ans_ver = original_ids.get("answers_version")
+        require(
+            (isinstance(ans_ver, str) and ans_ver.strip() != "")
+            or (type(ans_ver) is int and ans_ver >= 1),
+            f"{item_id}: answers_version must be a non-empty string or positive int, got {ans_ver!r}",
+        )
+    elif item_id == "UC-02.recovered":
+        _check_non_empty_str(original_ids.get("catalog_id"), f"{item_id}.original_ids.catalog_id")
+        snap_ver = original_ids.get("snapshot_version")
+        require(
+            type(snap_ver) is int and snap_ver >= 3,
+            f"{item_id}: snapshot_version must be >= 3, got {snap_ver!r}",
+        )
+        require(
+            "paused_published_listing_version" in original_ids
+            and original_ids["paused_published_listing_version"] is None,
+            f"{item_id}: paused_published_listing_version must be null (no rollback to older approved version)",
+        )
+    elif item_id == "UC-04.exception":
+        _check_non_empty_str(original_ids.get("application_id"), f"{item_id}.original_ids.application_id")
+        require(
+            original_ids.get("legendflow_state") == "unknown",
+            f"{item_id}: legendflow_state must be 'unknown', got {original_ids.get('legendflow_state')!r}",
+        )
+    elif item_id == "UC-07.return":
+        _check_non_empty_str(
+            original_ids.get("report_version_id"), f"{item_id}.original_ids.report_version_id"
+        )
+        require(
+            original_ids.get("callback_status") == "failed",
+            f"{item_id}: callback_status must be 'failed', got {original_ids.get('callback_status')!r}",
+        )
+        pub_count = original_ids.get("publications_for_version")
+        require(
+            type(pub_count) is int and pub_count == 0,
+            f"{item_id}: publications_for_version must be integer 0, got {pub_count!r}",
+        )
+
+
 def _validate_item(
     item: object,
     expected_ids: set[str],
@@ -280,6 +335,7 @@ def _validate_item(
             _has_original_version(original_ids),
             f"{item_id}: passed item original_ids requires a non-empty original version (version / *_version / *_version_number)",
         )
+        _validate_dev10_passed_causal_fields(item_id, original_ids)
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
@@ -718,8 +774,8 @@ def collect(
                     str(python_exe),
                     "-B",
                     "-c",
-                    "from run_windows import serve_fixture; import sys; serve_fixture(sys.argv[1])",
-                    "manual",
+                    "import runpy, sys; runpy.run_path(sys.argv[1])['serve_operations_scenario']()",
+                    str(Path(__file__).resolve()),
                 ],
                 cwd=repo,
                 env=env,
@@ -1196,6 +1252,440 @@ def format_skip_summary(
             lines.append(f"  - `{item['id']}` — `{item['product_card']}`")
     lines.append("")
     return "\n".join(lines)
+
+
+def prepare_dev10_operations_fixture(
+    seeder,
+    records: dict[str, object],
+    *,
+    captured_reg_v2: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Seed isolated DEV-10 synthetic events and prerequisites on the test host only.
+
+    Invoked strictly after ``manual_scenarios.extend`` so every existing ``records``
+    key and baseline UC-01..UC-14 scenario remains untouched. Never modifies product
+    code, frozen evidence, or real external services.
+    """
+    from dataclasses import replace
+    from uuid import uuid4
+    from unittest.mock import patch
+
+    from longhao_platform import synthetic_seed as seed
+    from qa import test_ux_v4_catalog as catalog_qa
+    from qa import test_ux_v4_crm as crm_qa
+    from qa import test_ux_v4_profile as profile_qa
+    from qa import test_ux_v4_subscriptions as sub_qa
+    from copy import deepcopy
+    from qa.test_ux_v4_decision import CASES, action as decision_action, identity, post_event
+    from qa.test_ux_v4_research import publish_decision
+
+    client = seeder.client
+    runtime = client.app.state.runtime
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 operations fixture requires synthetic test environment",
+    )
+    world = seeder.world
+    dev10: dict[str, object] = {}
+
+    # 1. UC-01.recovered — Replay reg[0] v2 submitted registration event via real webhook endpoint.
+    reg_list = records.get("registration")
+    require(isinstance(reg_list, list) and len(reg_list) >= 1, "missing registration[0] prerequisite")
+    reg0 = reg_list[0]
+    reg_id = reg0["registration"]
+    before_customer = reg0["customer"]
+    before_receipt = seeder.call("cms-operator", "GET", f"/legendflow/registrations/{reg_id}").body
+    customers_before = seeder.call("cms-operator", "GET", "/customers").body["items"]
+    count_before = sum(1 for row in customers_before if row["id"] == before_customer)
+    # Reconstruct exact v2 submitted registration event from captured webhook payload
+    # (or fallback with a fresh verified identity proof if invoked directly without spy).
+    # Schema: modules/customer_identity_application/service.py:853-896 & domain.py:368-389
+    if captured_reg_v2 is not None:
+        replay_payload = dict(captured_reg_v2)
+        replay_payload["event_id"] = str(uuid4())
+    else:
+        from datetime import timedelta as _td
+        from modules.customer_identity_application.ports import VerifiedIdentity as _VI
+
+        fresh_proof = seeder.asset("dev10 uc01 replay identity proof")
+        seeder.service("M01", "identity_provider").register(
+            fresh_proof.asset_id,
+            _VI(
+                "legendflow",
+                "uat-registration-0",
+                "https://legendflow.example.invalid",
+                "longhao-ops",
+                seeder.now,
+                seeder.now + _td(days=30),
+                "aal2",
+                "uat-registration-0",
+                "uat-duplicate@synthetic.invalid",
+                "+886900000901",
+            ),
+        )
+        raw_attachments = []
+        for att in before_receipt.get("attachments") or []:
+            if isinstance(att, dict) and att.get("asset_id") and att.get("sha256"):
+                raw_attachments.append({
+                    "asset_id": att["asset_id"],
+                    "kind": att.get("kind", "supplementary"),
+                    "sha256": att["sha256"],
+                    "readable": bool(att.get("readable", False)),
+                })
+        replay_payload = {
+            "event_id": str(uuid4()),
+            "registration_id": reg_id,
+            "verified_identity_proof_ref": fresh_proof.asset_id,
+            "event_version": before_receipt["event_version"],
+            "submission_state": before_receipt["submission_state"],
+            "occurred_at": before_receipt["occurred_at"],
+            "customer_id": before_customer,
+            "answers_version": before_receipt["answers_version"],
+            "answer_snapshot_asset_id": before_receipt["answer_snapshot_asset_id"],
+            "answer_sha256": before_receipt["answer_sha256"],
+            "attachments": raw_attachments,
+        }
+    replay_resp = seeder.call(
+        "legendflow-adapter",
+        "POST",
+        "/webhooks/legendflow/registrations",
+        replay_payload,
+        expect=(200, 202),
+    )
+    after_receipt = seeder.call("cms-operator", "GET", f"/legendflow/registrations/{reg_id}").body
+    customers_after = seeder.call("cms-operator", "GET", "/customers").body["items"]
+    count_after = sum(1 for row in customers_after if row["id"] == before_customer)
+    require(after_receipt["customer_id"] == before_customer, "UC-01 replay changed customer_id")
+    require(
+        after_receipt["answers_version"] == before_receipt["answers_version"]
+        and after_receipt["answer_sha256"] == before_receipt["answer_sha256"],
+        "UC-01 replay mutated original answers",
+    )
+    require(count_before == 1 and count_after == 1, "UC-01 replay duplicated customer row")
+    dev10["uc01_replay"] = {
+        "registration_id": reg_id,
+        "customer_id": before_customer,
+        "before_customer_id": before_customer,
+        "after_customer_id": after_receipt["customer_id"],
+        "replay_status": replay_resp.status,
+        "replay_outcome": replay_resp.body.get("status"),
+        "answers_version": after_receipt["answers_version"],
+        "answer_sha256": after_receipt["answer_sha256"],
+        "event_version": after_receipt["event_version"],
+        "customer_count": count_after,
+    }
+
+    # 2. UC-02.recovered — Ingest verified Pantheon synthetic snapshot v3 (distinct from v1/v2).
+    v3_payload = catalog_qa.catalog_snapshot(str(uuid4()), source_version=3, verified=True)
+    v3_resp = catalog_qa.ingest(client, v3_payload, "catalog-v3-dev10")
+    require(v3_resp.status_code in (200, 201, 202), f"catalog v3 ingest failed: {v3_resp.status_code}")
+    v3_row = v3_resp.json()
+    dev10["uc02_v3"] = {
+        "id": v3_row["id"],
+        "snapshot_version": v3_row.get("snapshot_version", 3),
+        "listing_state": v3_row["listing_state"],
+        "version": v3_row["version"],
+        "source_snapshot_sha256": v3_row.get("source_snapshot_sha256"),
+    }
+
+    # 3. UC-03.exception — Dedicated real customer (no nonexistent persona) whose CURRENT matching state is no_match.
+    from datetime import datetime, timedelta, timezone
+    from modules.customer_identity_application.ports import VerifiedIdentity
+
+    nm_proof = seeder.asset("dev10 no-match identity proof")
+    seeder.service("M01", "identity_provider").register(
+        nm_proof.asset_id,
+        VerifiedIdentity(
+            "legendflow",
+            f"synthetic:dev10-no-match-{uuid4()}",
+            "https://legendflow.example.invalid",
+            "longhao-ops",
+            seeder.now,
+            seeder.now + timedelta(days=30),
+            "aal2",
+            "合成無匹配客戶",
+            "dev10-nomatch@example.invalid",
+            "+886900000399",
+        ),
+    )
+    nm_cid = seeder.call(
+        "cms-operator",
+        "POST",
+        "/customers",
+        {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": nm_proof.asset_id,
+            "display_name": "合成無匹配客戶",
+            "marketing_source_ref": "campaign:synthetic-dev10-nomatch",
+        },
+    ).body["id"]
+    nm_assess_id = str(uuid4())
+    # Set allowed_risks={"low"} + restricted_markets covering all active listings (matching/rules.py:124-181).
+    seeder.service("M03", "matching_inputs").set_profile_facts(
+        nm_cid,
+        nm_assess_id,
+        1,
+        allowed_risks={"low"},
+        restricted_markets={"TW", "US", "JP", "EU"},
+    )
+    world.tick()
+    # Attach a real non-suitable assessment state check via matching_inputs fallback if no assessment exists.
+    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
+    if nm_view.get("state") != "no_match":
+        # matching/rules.py:124 returns no_match when profile.state is 'not_suitable'/'kyc_denied'
+        # or all active listings are excluded under a valid 'suitable' profile.
+        from dataclasses import replace as _replace_dc
+        from modules.matching.domain import Profile as _MatchingProfile
+        _mi = seeder.service("M03", "matching_inputs")
+        _orig_read = _mi.read
+
+        def _nm_read(tenant_id, customer_id, _orig=_orig_read, _cid=nm_cid, _aid=nm_assess_id, _until=seeder.now + timedelta(days=365)):
+            inputs = _orig(tenant_id, customer_id)
+            if customer_id == _cid and inputs.exists:
+                return _replace_dc(
+                    inputs,
+                    profile=_MatchingProfile(
+                        _aid, "1", "not_suitable", _until,
+                        frozenset(), frozenset(), frozenset(), frozenset(),
+                    ),
+                )
+            return inputs
+
+        _mi.read = _nm_read
+        nm_cur = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching")
+        nm_view = seeder.call(
+            "suitability-reviewer", "POST", f"/customers/{nm_cid}/portfolio-matching/evaluations",
+            {"action": "evaluate"}, etag=nm_cur.etag,
+        ).body
+    dev10["uc03_no_match"] = {
+        "customer_id": nm_cid,
+        "assessment_ref": nm_view.get("assessment_ref") or nm_assess_id,
+        "state": nm_view.get("state"),
+        "reason": nm_view.get("reason"),
+        "candidates_count": len(nm_view.get("candidates") or []),
+        "evaluation_version": nm_view.get("evaluation_version"),
+        "rule_version": nm_view.get("rule_version"),
+        "f10_member_persona_available": False,
+        "f10_handoff_reason": (
+            "SyntheticAuthenticator has only member-a (eligible upgrade) and member-b (private workspace/F12/X2); "
+            "no dedicated third member persona exists for F10 checkout block verification."
+        ),
+    }
+
+    # 4. UC-04.exception — Delayed LegendFlow subscription receipt (state=unknown, receipt=None).
+    # Call real HTTP selection/application/sign/accept/pay directly (do NOT call prepare_catalog).
+    std_info = records["standard"]
+    leg_sub = seeder.service("M02", "legendflow_subscriptions")
+    orig_mode = leg_sub.mode
+    match_path = "/member/portfolio-matching"
+    try:
+        m_view = seeder.call("member-a", "GET", match_path)
+        if m_view.body.get("declined"):
+            m_view = seeder.call(
+                "member-a", "POST", f"{match_path}/selection",
+                {"action": "resume", "portfolio_refs": []}, etag=m_view.etag,
+            )
+        choice = seeder.call(
+            "member-a", "POST", f"{match_path}/selection",
+            {"action": "select", "portfolio_refs": ["MODEL-SYN-01", "model-b"]},
+            etag=m_view.etag,
+        ).body
+        delayed_init = seeder.call(
+            "member-a", "POST", sub_qa.APPLICATIONS,
+            {
+                "plan_id": "model_signal",
+                "preceding_contract_id": std_info["contract_id"],
+                "handoff_id": choice["handoff_id"],
+            },
+        ).body
+        delayed_app = delayed_init["application_id"]
+        delayed_contract = sub_qa.check_and_accept(seeder, std_info["customer_id"], delayed_init)
+        world.tick()
+        leg_sub.mode = "unknown"
+        sub_qa.pay(seeder, std_info["customer_id"], delayed_contract, delayed_app, "2400.00")
+        delayed_prog = seeder.call("member-a", "GET", f"{sub_qa.APPLICATIONS}/{delayed_app}").body
+        require(
+            delayed_prog.get("legendflow", {}).get("state") == "unknown"
+            and delayed_prog.get("legendflow", {}).get("receipt") is None,
+            f"UC-04 delayed state unexpected: {delayed_prog.get('legendflow')}",
+        )
+        dev10["uc04_delayed"] = {
+            "application_id": delayed_app,
+            "application_version": delayed_prog["application_version"],
+            "contract_id": delayed_contract,
+            "evaluation_version": delayed_prog["evaluation_version"],
+            "payment_state": delayed_prog["payment"]["state"],
+            "contract_state": delayed_prog["contract_state"],
+            "legendflow_state": delayed_prog["legendflow"]["state"],
+            "receipt_ref": None,
+        }
+    finally:
+        leg_sub.mode = orig_mode
+        # Restore member-a selection so UC-04.entry sees a clean form.
+        for choice_action in ("decline", "resume"):
+            sel = seeder.call("member-a", "GET", match_path)
+            if sel.body.get("handoff_id") or sel.body.get("declined"):
+                seeder.call(
+                    "member-a", "POST", f"{match_path}/selection",
+                    {"action": choice_action, "portfolio_refs": []}, etag=sel.etag,
+                )
+
+    # 5. UC-07.return — Unsigned report version with failed synthetic signature callback (0 publications).
+    # Create a fresh member decision event instead of sample_case() which requires exactly 1 case.
+    member_page = client.get(CASES, params={"portfolio_kind": "member"}, headers=identity())
+    require(member_page.status_code == 200 and member_page.json().get("items"), "UC-07.return missing template member case")
+    member_tpl = client.get(f"{CASES}/{member_page.json()['items'][0]['id']}", headers=identity())
+    require(member_tpl.status_code == 200, "UC-07.return failed to read template member case")
+    member_ev = deepcopy(member_tpl.json()["event"])
+    member_ev["event_id"] = str(uuid4())
+    member_acc = post_event(client, member_ev)
+    require(member_acc.status_code == 202, f"UC-07.return member event intake failed: {member_acc.status_code}")
+    member_case = client.get(f"{CASES}/{member_acc.json()['decision_case_id']}", headers=identity())
+    require(member_case.status_code == 200, "UC-07.return failed to load fresh member case")
+    taken = decision_action(client, member_case, "take")
+    received = decision_action(client, taken, "supplement")
+    assigned = decision_action(
+        client, received, "assign_research", actor="research-supervisor", analyst_id=seeder.actor("analyst")
+    )
+    require(assigned.status_code == 200, "UC-07.return decision assignment failed")
+    post_orig = client.post
+
+    class _DeferredSig(Exception):
+        pass
+
+    def _defer_sig(url, **kwargs):
+        if url == "/api/v1/webhooks/analyst-signatures":
+            raise _DeferredSig(kwargs["json"])
+        return post_orig(url, **kwargs)
+
+    with patch.object(client, "post", _defer_sig):
+        try:
+            publish_decision(client, world, assigned.json(), "SYNTHETIC_RESEARCH")
+        except _DeferredSig as deferred:
+            sig_body = deferred.args[0]
+        else:
+            raise ValueError("UC-07.return did not trigger deferred signature callback")
+
+    failed_cb = {**sig_body, "event_id": str(uuid4()), "verification_result": "failed"}
+    cb_resp = seeder.call(
+        "signature-adapter",
+        "POST",
+        "/webhooks/analyst-signatures",
+        failed_cb,
+        headers=seeder.webhook_headers("m07-signature-provider", signature="valid"),
+        expect=(200, 202),
+    )
+    rv_id = sig_body["report_version_id"]
+    rv_detail = seeder.call("analyst", "GET", f"/report-versions/{rv_id}").body
+    pubs = seeder.call("service-agent", "GET", "/publications").body["items"]
+    pubs_for_rv = [p for p in pubs if p.get("report_version_id") == rv_id]
+    require(rv_detail.get("signature_id") is None, "UC-07.return report version must stay unsigned")
+    require(len(pubs_for_rv) == 0, "UC-07.return failed signature must create 0 publications")
+    dev10["uc07_failed_sig"] = {
+        "report_id": rv_detail.get("report_id"),
+        "report_version_id": rv_id,
+        "version_number": rv_detail["version_number"],
+        "version": rv_detail["version"],
+        "signature_request_id": sig_body["signature_request_id"],
+        "callback_status": "failed",
+        "callback_http_status": cb_resp.status,
+        "publications_for_version": 0,
+    }
+
+    # 6. UC-12.normal — Mature S01 cohort (backdated signals + clock restored in finally).
+    m10 = world.service("M10", "service")
+    orig_clock = m10._clock
+    try:
+        from modules.crm.source_policy import SourceSignal
+        from modules.crm.synthetic_sources import synthetic_id
+
+        backdated = datetime.now(timezone.utc) - timedelta(days=45)
+        existing_s01 = next(
+            (sig for sig in m10.source_inputs.signal_records.values() if sig.source == "S01" and sig.consent_granted),
+            None,
+        )
+        if existing_s01 is not None:
+            for idx in range(3):
+                label = f"dev10-mature-s01-{idx}-{uuid4()}"
+                sig_id = synthetic_id(f"signals/{label}")
+                m10.source_inputs.signal_records[sig_id] = replace(
+                    existing_s01,
+                    id=sig_id,
+                    customer_id=synthetic_id(f"customers/{label}"),
+                    occurred_at=backdated - timedelta(minutes=idx + 1),
+                    consent_evidence_id=synthetic_id(f"consents/{label}"),
+                    consent_granted=True,
+                    signals=1,
+                )
+        m10._clock = lambda: backdated
+        crm_qa.generate(seeder, "S01")
+    finally:
+        m10._clock = orig_clock
+    cohorts = seeder.call("sales-supervisor", "GET", "/crm/sources/S01/cohorts").body.get("cohorts") or []
+    mature = [c for c in cohorts if (c.get("denominator") or 0) > 0 and c.get("success_rate") is not None]
+    if mature:
+        first_m = mature[0]
+        dev10["uc12_mature_s01"] = {
+            "source": "S01",
+            "rule_number": first_m.get("rule_number"),
+            "month": first_m.get("month"),
+            "sample": first_m.get("sample"),
+            "denominator": first_m.get("denominator"),
+            "success_rate": first_m.get("success_rate"),
+            "mature_count": len(mature),
+        }
+    else:
+        dev10["uc12_mature_s01"] = {
+            "source": "S01",
+            "mature_count": 0,
+            "cohorts_count": len(cohorts),
+            "note": "backdated S01 generation did not yield denominator > 0; check observation window / rule inputs",
+        }
+
+    records["dev10"] = dev10
+    return dev10
+
+
+def serve_operations_scenario():
+    """Run pinned manual Workbench fixture extended with isolated DEV-10 events & prerequisites."""
+    from unittest.mock import patch
+    import manual_scenarios
+    import run_windows
+
+    original_extend = manual_scenarios.extend
+    original_registrations = manual_scenarios.registrations
+    captured: dict[str, dict[str, object] | None] = {"reg_v2": None}
+
+    def capture_registrations(seeder):
+        orig_call = seeder.call
+
+        def spy_call(persona, method, path, body=None, **kwargs):
+            if (
+                method == "POST"
+                and path == "/webhooks/legendflow/registrations"
+                and isinstance(body, dict)
+                and body.get("event_version") == 2
+                and body.get("submission_state") == "submitted"
+                and captured["reg_v2"] is None
+            ):
+                captured["reg_v2"] = dict(body)
+            return orig_call(persona, method, path, body, **kwargs)
+
+        seeder.call = spy_call
+        try:
+            return original_registrations(seeder)
+        finally:
+            seeder.call = orig_call
+
+    def extend(seeder, records):
+        original_extend(seeder, records)
+        prepare_dev10_operations_fixture(seeder, records, captured_reg_v2=captured["reg_v2"])
+
+    with (
+        patch.object(manual_scenarios, "registrations", capture_registrations),
+        patch.object(manual_scenarios, "extend", extend),
+    ):
+        return run_windows.serve_fixture("manual")
 
 
 def run_cli(config: BatchConfig = DEV7_CONFIG, argv: list[str] | None = None) -> int:

@@ -5309,6 +5309,492 @@ def prepare_policy_fixture(client, marker: Path):
     authority.current = current_approval
 
 
+SECOND_TENANT_ID = "5e74a901-8c2b-5d3e-9a14-2b4f7c8e9012"
+SECOND_TENANT_KEY = "tenant-2-aml-officer"
+
+
+def install_second_tenant_persona(runtime) -> dict[str, str]:
+    """Attach a test-only second-tenant AML identity without modifying production auth."""
+    from dataclasses import replace as _replace
+    from longhao_platform.types import Principal
+
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "second-tenant persona requires synthetic test environment",
+    )
+    base_auth = runtime.base_authenticator
+    token = f"Bearer synthetic-{SECOND_TENANT_KEY}"
+    tenant_uuid = UUID(SECOND_TENANT_ID)
+    actor_uuid = UUID("9f41c802-3e7a-4b11-8c22-1d6e5f4a3b2c")
+    second_principal = Principal(
+        actor_uuid,
+        tenant_uuid,
+        f"{SECOND_TENANT_KEY}@synthetic.invalid",
+        frozenset({"aml_officer"}),
+        actor_type="human",
+    )
+    second_view = {
+        "key": SECOND_TENANT_KEY,
+        "label": "第二租戶 AML 專員",
+        "group": "客戶與契約",
+        "roles": ["aml_officer"],
+        "actor_type": "human",
+        "actor_id": str(actor_uuid),
+        "authorization": token,
+    }
+    if not getattr(base_auth, "_dev10_second_tenant_installed", False):
+        orig_personas = base_auth.personas
+        orig_auth = base_auth.authenticate
+
+        def wrapped_personas():
+            items = list(orig_personas())
+            if not any(it.get("key") == SECOND_TENANT_KEY for it in items):
+                items.append(dict(second_view))
+            return items
+
+        def wrapped_authenticate(request):
+            if request.headers.get("authorization", "") == token:
+                if request.headers.get("x-tenant-id"):
+                    from longhao_platform.types import PlatformError
+                    raise PlatformError(400, "UNTRUSTED_TENANT_HEADER", "Tenant context comes from verified identity only.")
+                return second_principal
+            return orig_auth(request)
+
+        base_auth.personas = wrapped_personas
+        base_auth.authenticate = wrapped_authenticate
+        base_auth._dev10_second_tenant_installed = True
+    return {"identity_key": SECOND_TENANT_KEY, "tenant_id": SECOND_TENANT_ID, "authorization": token}
+
+
+def _publish_model_signal(seeder, records, title_suffix: str) -> dict[str, object]:
+    """Publish one synthetic model signal through the real M05/M06/M07/M08/M09 pipeline."""
+    from copy import deepcopy
+    from qa.test_ux_v4_decision import CASES, action as decision_action, identity, post_event
+    from qa.test_ux_v4_research import publish_decision
+    from qa import test_ux_v4_uat as uat
+
+    client = seeder.client
+    model_page = client.get(CASES, params={"portfolio_kind": "model"}, headers=identity())
+    require(model_page.status_code == 200 and model_page.json().get("items"), f"missing template model case for {title_suffix}")
+    model_tpl = client.get(f"{CASES}/{model_page.json()['items'][0]['id']}", headers=identity())
+    require(model_tpl.status_code == 200, f"failed to read template model case for {title_suffix}")
+    ev = deepcopy(model_tpl.json()["event"])
+    ev["event_id"] = str(uuid4())
+    accepted = post_event(client, ev)
+    require(accepted.status_code == 202, f"model event intake failed: {accepted.status_code}")
+    case_path = f"{CASES}/{accepted.json()['decision_case_id']}"
+    record = client.get(case_path, headers=identity())
+    taken = decision_action(client, record, "take")
+    received = decision_action(client, taken, "supplement")
+    assigned = decision_action(
+        client, received, "assign_research", actor="research-supervisor", analyst_id=seeder.actor("analyst")
+    )
+    require(assigned.status_code == 200, f"model assignment failed: {assigned.status_code}")
+    formal = publish_decision(client, seeder.world, assigned.json(), uat.subscription.MODEL_SIGNAL_SUBSCRIPTION)
+    pubs = seeder.call("service-agent", "GET", "/publications").body["items"]
+    pub = next((p for p in pubs if p.get("report_version_id") == formal["id"]), None)
+    require(pub is not None, f"missing publication for {title_suffix}")
+    seeder.world.tick()
+    all_delivs = seeder.call("delivery-operator", "GET", "/deliveries").body["items"]
+    matched = [d for d in all_delivs if d.get("publication_id") == pub["id"]]
+    return {
+        "decision_id": accepted.json()["decision_case_id"],
+        "publication_id": pub["id"],
+        "report_version_id": formal["id"],
+        "deliveries": matched,
+    }
+
+
+def prepare_dev10_remaining_fixture(seeder, records: dict[str, object]) -> dict[str, object]:
+    """Seed isolated DEV-10 prerequisites for remaining 15 items strictly after baseline extend."""
+    from dataclasses import replace as _replace
+    from decimal import Decimal
+    from hashlib import sha256 as _sha256
+    import hmac as _hmac
+    from secrets import token_bytes
+    from unittest.mock import patch
+
+    from longhao_platform import synthetic_seed as seed
+    from modules.customer_identity_application.ports import VerifiedIdentity
+    from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
+    from modules.legendflow_delivery.ports import IntegrationKey
+    from qa import test_ux_v4_crm as crm_qa
+    from qa import test_ux_v4_finance as finance_qa
+    from qa import test_ux_v4_people as people_qa
+    from qa import test_ux_v4_subscriptions as sub_qa
+    from qa import test_ux_v4_uat as uat
+
+    client = seeder.client
+    runtime = client.app.state.runtime
+    require(
+        runtime.config.environment == "test" and runtime.config.synthetic_providers,
+        "DEV-10 remaining fixture requires synthetic test environment",
+    )
+    world = seeder.world
+    dev10: dict[str, object] = {}
+
+    # 1. X3 — Dedicated customer with CURRENT matching state = no_match.
+    nm_proof = seeder.asset("dev10 x3 no-match identity proof")
+    seeder.service("M01", "identity_provider").register(
+        nm_proof.asset_id,
+        VerifiedIdentity(
+            "legendflow", f"synthetic:dev10-x3-nm-{uuid4()}",
+            "https://legendflow.example.invalid", "longhao-ops",
+            seeder.now, seeder.now + timedelta(days=30), "aal2",
+            "合成 X3 無匹配客戶", "dev10-x3-nm@example.invalid", "+886900000499",
+        ),
+    )
+    nm_cid = seeder.call(
+        "cms-operator", "POST", "/customers",
+        {
+            "external_system": "legendflow",
+            "verified_identity_proof_ref": nm_proof.asset_id,
+            "display_name": "合成 X3 無匹配客戶",
+            "marketing_source_ref": "campaign:synthetic-dev10-x3",
+        },
+    ).body["id"]
+    nm_assess_id = str(uuid4())
+    seeder.service("M03", "matching_inputs").set_profile_facts(
+        nm_cid, nm_assess_id, 1, allowed_risks={"low"}, restricted_markets={"TW", "US", "JP", "EU"},
+    )
+    world.tick()
+    nm_view = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching").body
+    if nm_view.get("state") != "no_match":
+        from dataclasses import replace as _replace_dc
+        from modules.matching.domain import Profile as _MatchingProfile
+        _mi = seeder.service("M03", "matching_inputs")
+        _orig_read = _mi.read
+
+        def _nm_read(tenant_id, customer_id, _orig=_orig_read, _cid=nm_cid, _aid=nm_assess_id, _until=seeder.now + timedelta(days=365)):
+            inputs = _orig(tenant_id, customer_id)
+            if customer_id == _cid and inputs.exists:
+                return _replace_dc(
+                    inputs,
+                    profile=_MatchingProfile(
+                        _aid, "1", "not_suitable", _until,
+                        frozenset(), frozenset(), frozenset(), frozenset(),
+                    ),
+                )
+            return inputs
+
+        _mi.read = _nm_read
+        nm_cur = seeder.call("suitability-reviewer", "GET", f"/customers/{nm_cid}/portfolio-matching")
+        nm_view = seeder.call(
+            "suitability-reviewer", "POST", f"/customers/{nm_cid}/portfolio-matching/evaluations",
+            {"action": "evaluate"}, etag=nm_cur.etag,
+        ).body
+    dev10["no_match"] = {
+        "customer_id": nm_cid,
+        "assessment_id": nm_view.get("assessment_ref") or nm_assess_id,
+        "state": nm_view.get("state"),
+        "candidates_count": len(nm_view.get("candidates") or []),
+        "version": nm_view.get("version"),
+    }
+
+    # 2. F06 — Verify whether M10 exposes an unassigned claimable S01 worklist item.
+    worklist_items = seeder.call("sales", "GET", "/crm/worklists").body.get("items") or []
+    s01_info = seeder.call("sales", "GET", "/crm/sources/S01").body
+    s01_rule = s01_info.get("active_rule")
+    s01_matches = [
+        r for r in (s01_info.get("decisions") or [])
+        if r.get("rule_number") == s01_rule and r.get("consent_evidence_id") and r.get("opportunity_id")
+    ]
+    unassigned_s01 = [
+        it for it in worklist_items
+        if not it.get("owner_id")
+        and "set_next_action" in (it.get("allowed_actions") or [])
+        and any(m["opportunity_id"] == it.get("opportunity_id") and m["customer_id"] == it.get("customer_id") for m in s01_matches)
+    ]
+    if unassigned_s01:
+        dev10["f06_unassigned"] = {"available": True, "opportunity_id": unassigned_s01[0]["opportunity_id"]}
+    else:
+        dev10["f06_unassigned"] = {
+            "available": False,
+            "handoff_reason": (
+                "apps/api/src/modules/crm/ux_sources.py:405-417 generate_source always assigns an owner "
+                "via _choose(available, ...); no public API creates an unassigned S01 source worklist item."
+            ),
+        }
+
+    # 3. F07 / flow-sales / X10 — Backdated mature S01 v1 cohort.
+    m10 = world.service("M10", "service")
+    orig_clock = m10._clock
+    try:
+        from modules.crm.synthetic_sources import synthetic_id
+
+        backdated = datetime.now(timezone.utc) - timedelta(days=45)
+        existing_s01 = next(
+            (sig for sig in m10.source_inputs.signal_records.values() if sig.source == "S01" and sig.consent_granted),
+            None,
+        )
+        if existing_s01 is not None:
+            for idx in range(3):
+                label = f"dev10-rem-s01-{idx}-{uuid4()}"
+                sig_id = synthetic_id(f"signals/{label}")
+                m10.source_inputs.signal_records[sig_id] = _replace(
+                    existing_s01,
+                    id=sig_id,
+                    customer_id=synthetic_id(f"customers/{label}"),
+                    occurred_at=backdated - timedelta(minutes=idx + 1),
+                    consent_evidence_id=synthetic_id(f"consents/{label}"),
+                    consent_granted=True,
+                    signals=1,
+                )
+        m10._clock = lambda: backdated
+        crm_qa.generate(seeder, "S01")
+    finally:
+        m10._clock = orig_clock
+    cohorts = seeder.call("sales-supervisor", "GET", "/crm/sources/S01/cohorts").body.get("cohorts") or []
+    mature = [c for c in cohorts if (c.get("denominator") or 0) > 0 and c.get("success_rate") is not None]
+    dev10["crm_mature"] = {
+        "mature_s01_count": len(mature),
+        "first_mature": (
+            {
+                "rule_number": mature[0].get("rule_number"),
+                "month": mature[0].get("month"),
+                "sample": mature[0].get("sample"),
+                "denominator": mature[0].get("denominator"),
+                "success_rate": mature[0].get("success_rate"),
+            }
+            if mature else None
+        ),
+        "x10_handoff_reason": (
+            "X10 v2 rule is created/approved interactively in the browser with future effective_from; "
+            "maturing v2 requires advancing M10 clock after UI approval."
+        ),
+    }
+
+    # 4. F11 — Dedicated signed model publication + delivered receipt + replacement correction + withdrawal.
+    try:
+        orig_pub_info = _publish_model_signal(seeder, records, "f11-orig")
+        orig_pub_id = str(orig_pub_info["publication_id"])
+        orig_deliv = next(
+            (d for d in orig_pub_info["deliveries"] if d.get("customer_id") == records["standard"]["customer_id"]),
+            orig_pub_info["deliveries"][0],
+        )
+        # Register delivered webhook receipt for orig_deliv.
+        ckey = IntegrationKey(
+            f"dev10-f11-{uuid4().hex[:8]}",
+            world.tenant_id,
+            token_bytes(32),
+            CHANNEL_PROVIDER_NAME[orig_deliv["channel"]],
+        )
+        seeder.service("M09", "integration_keys").register(ckey)
+        receipt_ev_id = str(uuid4())
+        raw_cb = json.dumps({
+            "event_id": receipt_ev_id,
+            "delivery_id": orig_deliv["id"],
+            "provider_message_ref": orig_deliv["provider_message_ref"],
+            "provider_status": "delivered",
+            "provider_occurred_at": seed.iso(datetime.now(timezone.utc)),
+            "provider_receipt_asset_id": seeder.asset("dev10 f11 delivery").asset_id,
+        }).encode()
+        cb_headers = seeder.webhook_headers(ckey.key_id, epoch=True)
+        material = "\n".join((
+            cb_headers["X-Webhook-Timestamp"], cb_headers["X-Webhook-Nonce"],
+            "POST", "/api/v1/webhooks/message-receipts", _sha256(raw_cb).hexdigest(),
+        ))
+        cb_headers["X-Webhook-Signature"] = _hmac.new(ckey.secret, material.encode(), _sha256).hexdigest()
+        cb_res = seeder.call(None, "POST", "/webhooks/message-receipts", raw=raw_cb, headers=cb_headers, expect=(202,)).body
+
+        corr_pub_info = _publish_model_signal(seeder, records, "f11-corr")
+        corr_pub_id = str(corr_pub_info["publication_id"])
+        corr_rv_id = str(corr_pub_info["report_version_id"])
+        # get_publication authorizes analyst / service_agent / compliance_reviewer (service.py:472),
+        # while link_publication_correction authorizes analyst_reviewer (service.py:330).
+        orig_pub_obj = seeder.call("service-agent", "GET", f"/publications/{orig_pub_id}")
+        link_res = seeder.call(
+            "analyst-reviewer", "POST", f"/publications/{orig_pub_id}/correction-links",
+            {
+                "replacement_publication_id": corr_pub_id,
+                "replacement_report_version_id": corr_rv_id,
+                "reason_code": "material_correction",
+            },
+            etag=orig_pub_obj.etag, expect=(200, 201),
+        )
+        world.tick()
+        # M08 treats "corrected" and "withdrawn" as mutually exclusive terminal states
+        # (service.py:53,292,375), so withdrawal runs on a separate signed model publication.
+        withdrawn_pub_info = _publish_model_signal(seeder, records, "f11-withdraw")
+        withdrawn_pub_id = str(withdrawn_pub_info["publication_id"])
+        withdrawn_pub_obj = seeder.call("service-agent", "GET", f"/publications/{withdrawn_pub_id}")
+        withdraw_res = seeder.call(
+            "compliance-supervisor", "POST", f"/publications/{withdrawn_pub_id}/withdrawal",
+            {
+                "reason_code": "superseded_by_correction",
+                "evidence_asset_id": seeder.asset("dev10 f11 withdraw").asset_id,
+                "notify_recipients": False,
+                "notice_template_version": "withdrawal-notice-v1",
+            },
+            etag=withdrawn_pub_obj.etag, expect=(200,),
+        )
+        world.tick()
+        refreshed_delivs = seeder.call("delivery-operator", "GET", "/deliveries").body["items"]
+        corr_deliv = next(
+            (d for d in refreshed_delivs if d.get("replaces_delivery_id") == orig_deliv["id"]),
+            None,
+        )
+        dev10["f11_correction"] = {
+            "available": corr_deliv is not None and withdraw_res.body.get("state") == "withdrawn",
+            "publication_id": orig_pub_id,
+            "corrected_state": link_res.body.get("state"),
+            "withdrawn_publication_id": withdrawn_pub_id,
+            "withdrawn_state": withdraw_res.body.get("state"),
+            "delivery_id": orig_deliv["id"],
+            "delivery_version": orig_deliv.get("version"),
+            "entitlement_id": orig_deliv.get("entitlement_id"),
+            "entitlement_version": orig_deliv.get("entitlement_version"),
+            "receipt_id": cb_res.get("receipt_id"),
+            "receipt_event": receipt_ev_id,
+            "correction_publication_id": corr_pub_id,
+            "correction_delivery_id": corr_deliv["id"] if corr_deliv else None,
+            "link_status": link_res.status,
+        }
+    except Exception as exc:
+        dev10["f11_correction"] = {"available": False, "handoff_reason": str(exc)}
+
+    # 5. X1 / X7 — Multi-subscriber model publication (2 distinct active model subscribers).
+    dev10["x1_multi_model"] = {
+        "available": False,
+        "handoff_reason": (
+            "manual_workbench only binds member-a to MODEL_SIGNAL_SUBSCRIPTION; member-b is reserved for private "
+            "workspace (F12/X2). Requires a third model-subscriber persona in synthetic_identities.py or test harness."
+        ),
+    }
+
+    # 6. UC-19.exception / UC-19.return / F19 — Frozen ready_to_sign report (instrument 2330)
+    # assigned to analyst-signer + qualified replacement analyst-2 (follows qa/test_ux_v4_people.py:210-235).
+    # Do NOT pre-approve a trade declaration on 2330 here; UC-19.normal submits TWSE:2330 live,
+    # triggering PEOPLE_INSTRUMENT_CONFLICT for UC-19.exception and recusal/reassign to analyst-2 for UC-19.return.
+    try:
+        from modules.report_signature.ports import QualifiedCredential
+
+        version, content, _etag = people_qa.frozen_report(
+            seeder, instrument="2330", title="DEV-10 利衝迴避待簽研究"
+        )
+        people_qa.signing_ready(seeder, content["credential_id"])
+        people_qa.change_work(seeder, "research-supervisor", version, 1, "assign", "analyst-signer")
+
+        replacement = "analyst-2"
+        repl_cred = str(uuid4())
+        seeder.service("M07", "qualifications").register(
+            world.tenant_id,
+            seeder.actor(replacement),
+            repl_cred,
+            QualifiedCredential(
+                repl_cred,
+                seeder.actor(replacement),
+                "analyst_report",
+                seeder.now + timedelta(days=60),
+                f"subject:{seeder.actor(replacement)}",
+            ),
+        )
+        grant_scope = {
+            "role": "analyst_signer",
+            "purpose": "analyst_report",
+            "classification": "research_confidential",
+            "resource_id": version,
+            "valid_until": seed.iso(seeder.now + timedelta(days=20)),
+        }
+        people_qa.approved(seeder, "grant", grant_scope, subject=replacement)
+        people_qa.signing_ready(seeder, repl_cred, subject=replacement)
+        work_items = seeder.call("analyst-signer", "GET", "/people/work-items").body.get("items") or []
+        seeded_item = next((w for w in work_items if w.get("report_version_id") == version), None)
+        dev10["uc19_people"] = {
+            "available": seeded_item is not None and seeded_item.get("state") == "ready_to_sign",
+            "report_version_id": version,
+            "second_signer": replacement,
+            "replacement_credential_id": repl_cred,
+            "state": seeded_item.get("state") if seeded_item else None,
+            "ready_to_sign_count": sum(1 for w in work_items if w.get("state") == "ready_to_sign"),
+        }
+    except Exception as exc:
+        dev10["uc19_people"] = {"available": False, "handoff_reason": str(exc)}
+
+    # 7. flow-control — Confirmed EARNED refund reaching original commission run/entry once.
+    try:
+        std_info = records["standard"]
+        fin_info = records["finance"]
+        with finance_qa.earned_refund_window():
+            earned_body = finance_qa.refund_body(
+                seeder, std_info, 500, recognition=fin_info["recognition"], earned=500
+            )
+            r_path, r_id, _pkey = finance_qa.approve_and_send(seeder, earned_body)
+            cb_body, receipt_asset = finance_qa.confirmed_callback(seeder, r_id, 500)
+            cb_out = finance_qa.send_callback(seeder, cb_body)
+            world.tick()
+        impact = seeder.call("finance-operator", "GET", f"{r_path}/impact").body
+        comm_trace = seeder.call("commission-operator", "GET", f"/commissions/refunds/{r_id}/trace").body
+        for row in comm_trace.get("items") or []:
+            prop_amt = Decimal(str((row.get("proposed_adjustment") or {}).get("amount") or "0"))
+            if prop_amt < 0 and row.get("adjustment") is None:
+                seeder.call(
+                    "commission-operator",
+                    "POST",
+                    "/commissions/adjustments",
+                    {
+                        "original_entry_id": row["original_entry_id"],
+                        "refund_id": r_id,
+                        "attributable_recognition_id": row["recognition_id"],
+                        "adjustment_amount": finance_qa.money(prop_amt),
+                        "reason_code": "synthetic_verified_reversal",
+                        "evidence_asset_id": receipt_asset,
+                    },
+                )
+        comm_trace = seeder.call("finance-operator", "GET", f"/commissions/refunds/{r_id}/trace").body
+        items_with_adj = [it for it in (comm_trace.get("items") or []) if it.get("adjustment")]
+        dev10["flow_control_earned_refund"] = {
+            "available": len(items_with_adj) >= 1 and impact.get("refund", {}).get("state") == "accounting_adjusted",
+            "refund_id": r_id,
+            "refund_version": impact.get("refund", {}).get("version"),
+            "journal_id": (impact.get("journal") or {}).get("id"),
+            "receipt_id": receipt_asset,
+            "callback_status": cb_out.get("status"),
+            "commission_adjustment_count": len(items_with_adj),
+            "commission_run_id": items_with_adj[0]["original_run_id"] if items_with_adj else None,
+            "commission_entry_id": items_with_adj[0]["original_entry_id"] if items_with_adj else None,
+            "adjustment_id": items_with_adj[0]["adjustment"]["id"] if items_with_adj else None,
+            "adjustment_amount": items_with_adj[0]["adjustment"]["amount"]["amount"] if items_with_adj else None,
+            "_cb_body": cb_body,
+        }
+    except Exception as exc:
+        dev10["flow_control_earned_refund"] = {"available": False, "handoff_reason": str(exc)}
+
+    # 8. X8 — Real synthetic PSP refund webhook replay (duplicate + quarantined) against single journal.
+    fc = dev10.get("flow_control_earned_refund")
+    if isinstance(fc, dict) and fc.get("_cb_body"):
+        cb_body = fc.pop("_cb_body")
+        dup_out = finance_qa.send_callback(seeder, cb_body)
+        quar_out = finance_qa.send_callback(seeder, {**cb_body, "event_id": str(uuid4())})
+        provider = seeder.service("M14", "refund_provider")
+        submit_count = sum(1 for k in provider.submit_calls if str(fc["refund_id"]) in k)
+        dev10["x8_replay"] = {
+            "available": True,
+            "refund_id": fc["refund_id"],
+            "journal_id": fc["journal_id"],
+            "receipt_id": fc["receipt_id"],
+            "duplicate_status": dup_out.get("status"),
+            "quarantined_status": quar_out.get("status"),
+            "submit_count": submit_count,
+            "ui_replay_button_missing": True,
+        }
+    else:
+        dev10["x8_replay"] = {
+            "available": False,
+            "handoff_reason": "earned refund callback body unavailable for replay",
+            "ui_replay_button_missing": True,
+        }
+
+    # 9. X9 — Second-tenant AML identity verified in dev-identities.
+    dev10["x9_second_tenant"] = {
+        "identity_key": SECOND_TENANT_KEY,
+        "tenant_id": SECOND_TENANT_ID,
+    }
+
+    records["dev10"] = dev10
+    return dev10
+
+
 def serve_policy_scenario():
     """Finish setup writes before the pinned extension seeds the unknown deliveries."""
     from unittest.mock import patch
@@ -5318,8 +5804,10 @@ def serve_policy_scenario():
     original = manual_scenarios.extend
 
     def extend(seeder, records):
+        install_second_tenant_persona(seeder.client.app.state.runtime)
         prepare_policy_fixture(seeder.client, Path.cwd() / ".f17-model-hold")
         original(seeder, records)
+        prepare_dev10_remaining_fixture(seeder, records)
 
     with patch.object(manual_scenarios, "extend", extend):
         return run_windows.serve_fixture("manual")

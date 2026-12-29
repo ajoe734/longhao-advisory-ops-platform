@@ -22,6 +22,11 @@ import {
   selectExecutionPlan,
   validateEvidenceBundle,
   verifyDomAssessmentMatchesExpected,
+  verifyUc01ReplayReadback,
+  verifyUc02PausedNoFallback,
+  verifyUc03NoMatchReadback,
+  verifyUc04DelayedReadback,
+  verifyUc07FailedSigNoPublication,
 } from "./operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -72,7 +77,15 @@ function makePassedItem(id, images, dir) {
     ui_interactions: [{ type: "click", target: "搜尋" }],
     assertions: [{ check: "dom_ok", passed: true, expected: "ok", actual: "ok" }],
     http_responses: [{ method: "GET", path: "/api/v1/customers", status: 200 }],
-    original_ids: { customer_id: "00000000-0000-0000-0000-000000000001", version: 1 },
+    original_ids: id === "UC-01.recovered"
+      ? { registration_id: "reg-0", before_customer_id: "00000000-0000-0000-0000-000000000001", after_customer_id: "00000000-0000-0000-0000-000000000001", answers_version: 2, version: 1 }
+      : id === "UC-02.recovered"
+        ? { catalog_id: "cat-v3", snapshot_version: 3, paused_published_listing_version: null, version: 5 }
+        : id === "UC-04.exception"
+          ? { application_id: "app-delayed", legendflow_state: "unknown", version: 1 }
+          : id === "UC-07.return"
+            ? { report_version_id: "rv-unsigned", callback_status: "failed", publications_for_version: 0, version: 1 }
+            : { customer_id: "00000000-0000-0000-0000-000000000001", version: 1 },
     screenshots: {
       before: { file: beforeName, sha256: beforeHash },
       after: { file: afterName, sha256: afterHash },
@@ -879,4 +892,173 @@ test("check-skip allows dual-batch Commit B READMEs when own README is included,
     assert.equal(extra.skip, false);
     assert.match(extra.reason, /non-README changes/i);
   });
+});
+
+test("DEV-10 pure readback helpers accept valid causal evidence and reject mismatches", () => {
+  assert.equal(
+    verifyUc01ReplayReadback({
+      beforeCustomerId: "cust-1",
+      afterCustomerId: "cust-1",
+      searchRowCount: 1,
+      beforeAnswersVersion: "questionnaire-v2",
+      afterAnswersVersion: "questionnaire-v2",
+      beforeAnswerSha: "a".repeat(64),
+      afterAnswerSha: "a".repeat(64),
+      replayMeta: { replay_status: 202, customer_id: "cust-1" },
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc01ReplayReadback({
+      beforeCustomerId: "cust-1",
+      afterCustomerId: "cust-2",
+      searchRowCount: 2,
+      beforeAnswersVersion: 2,
+      afterAnswersVersion: 3,
+      beforeAnswerSha: "a".repeat(64),
+      afterAnswerSha: "b".repeat(64),
+    }).ok,
+    false,
+  );
+
+  assert.equal(
+    verifyUc02PausedNoFallback({
+      snapshotVersion: 3,
+      listingState: "paused",
+      publishedListingVersion: null,
+      memberVisibleRefs: [],
+      pausedRef: "cat-v3",
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc02PausedNoFallback({
+      snapshotVersion: 3,
+      listingState: "paused",
+      publishedListingVersion: 2,
+      memberVisibleRefs: ["cat-v3"],
+      pausedRef: "cat-v3",
+    }).ok,
+    false,
+  );
+
+  assert.equal(
+    verifyUc03NoMatchReadback({ state: "no_match", candidatesCount: 0, domRowCount: 0, f10Blocked: true }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc03NoMatchReadback({ state: "eligible", candidatesCount: 1, domRowCount: 1, f10Blocked: false }).ok,
+    false,
+  );
+
+  assert.equal(
+    verifyUc04DelayedReadback({ legendflowState: "unknown", receiptRef: null, domSyncText: "同步結果未知" }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc04DelayedReadback({
+      legendflowState: "acknowledged",
+      receiptRef: "synthetic-legendflow:1",
+      domSyncText: "已收到合成回執 synthetic-legendflow:1",
+    }).ok,
+    false,
+  );
+
+  assert.equal(
+    verifyUc07FailedSigNoPublication({
+      reportVersionId: "rv-1",
+      signatureId: null,
+      callbackStatus: "failed",
+      publications: [{ report_version_id: "rv-other" }],
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyUc07FailedSigNoPublication({
+      reportVersionId: "rv-1",
+      signatureId: "sig-1",
+      callbackStatus: "failed",
+      publications: [{ report_version_id: "rv-1" }],
+    }).ok,
+    false,
+  );
+});
+
+test("DEV-10 verifier rejects forged passed causal fields while allowing historical not_run", () => {
+  // UC-01.recovered forged passed with mismatched customer IDs
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+      const target = ops.items.find(i => i.id === "UC-01.recovered");
+      target.original_ids = {
+        registration_id: "reg-1",
+        before_customer_id: "cust-1",
+        after_customer_id: "cust-2",
+        answers_version: 2,
+        event_version: 2,
+      };
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01", SCOPES).some(e => e.includes("UC-01.recovered")));
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+  });
+
+  // UC-01.recovered valid passed
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+      const target = ops.items.find(i => i.id === "UC-01.recovered");
+      target.original_ids = {
+        registration_id: "reg-1",
+        before_customer_id: "cust-1",
+        after_customer_id: "cust-1",
+        answers_version: 2,
+        event_version: 2,
+      };
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
+
+  // UC-01.recovered historical not_run remains valid under integrity verify
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
+      const target = ops.items.find(i => i.id === "UC-01.recovered");
+      target.status = "not_run";
+      target.not_run_reason = "historical missing replay";
+      target.missing_prerequisites = ["replay entrypoint"];
+      receipt.item_statuses["UC-01.recovered"] = "not_run";
+      receipt.summary.passed -= 1;
+      receipt.summary.not_run += 1;
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
+
+  // UC-02.recovered, UC-04.exception, UC-07.return forged passed rejected
+  for (const [badId, badIds] of [
+    ["UC-02.recovered", { catalog_id: "c3", snapshot_version: 3, paused_published_listing_version: 2, version: 5 }],
+    ["UC-04.exception", { application_id: "a1", legendflow_state: "acknowledged", application_version: 2 }],
+    ["UC-07.return", { report_version_id: "rv1", callback_status: "failed", publications_for_version: 1, version: 2 }],
+  ]) {
+    withTemp(dir => {
+      const { ops, receiptHash } = buildBundle(dir, "uc01-uc07", ({ ops }) => {
+        for (const it of ops.items) {
+          if (it.id === "UC-01.recovered") {
+            it.original_ids = { registration_id: "r1", before_customer_id: "c1", after_customer_id: "c1", answers_version: 1, event_version: 1 };
+          } else if (it.id === "UC-02.recovered") {
+            it.original_ids = { catalog_id: "c3", snapshot_version: 3, paused_published_listing_version: null, version: 5 };
+          } else if (it.id === "UC-04.exception") {
+            it.original_ids = { application_id: "a1", legendflow_state: "unknown", application_version: 2 };
+          } else if (it.id === "UC-07.return") {
+            it.original_ids = { report_version_id: "rv1", callback_status: "failed", publications_for_version: 0, version: 2 };
+          }
+        }
+        ops.items.find(i => i.id === badId).original_ids = badIds;
+      });
+      assert.ok(validateEvidenceBundle(ops, "uc01-uc07", SCOPES).some(e => e.includes(badId)));
+      const res = runVerify(dir, receiptHash, "uc01-uc07");
+      assert.notEqual(res.status, 0);
+    });
+  }
 });

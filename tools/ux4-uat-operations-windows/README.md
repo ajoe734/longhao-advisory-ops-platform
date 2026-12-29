@@ -170,3 +170,33 @@ python3 -B tools/ux4-uat-operations-windows/run_operations.py \
   --uat-pr 120 \
   --scope uc01-uc07
 ```
+
+## UX4-UAT-DEV-10 隔離事件與前置資料補強（接回母卡 `UX4-UAT`）
+
+任務 `UX4-UAT-DEV-10`（base `origin/dev` `287bdc8b`）在不修改凍結 `C=6d0f8743eeb086827dec7559f3f8f829a19edeec`、受測合併版 `M=7253c90065bbc2c5591360c4e25bb14255fe3efa`、母卡 `UX4-UAT`、產品碼、既有 6 項產品失敗與 231 項原型未執行結果的前提下，於 `tools/ux4-uat-operations-windows/` 補齊下列 6 筆項目的隔離合成事件／資料前置入口、嚴格讀回斷言與失敗反例驗證。**本卡不登錄母卡驗收（`operational_acceptance_sha` 與 `ux_v4_acceptance_report` 維持 `pending`）。**
+
+完整 34 筆非原型未執行盤點（21 筆合成事件／前置資料 ＋ 13 筆產品缺口與 `origin/dev` 現況歸屬）見 [`tools/ux4-uat-remaining-windows/README.md`](../ux4-uat-remaining-windows/README.md)。
+
+### 本工具涵蓋之 6 筆合成事件與前置資料
+
+| 原始 ID | 類型 | 工具夾具入口與讀回斷言 | 因果與防誤通過邊界 |
+| --- | --- | --- | --- |
+| `UC-01.recovered` | 合成事件 | `prepare_dev10_operations_fixture` 透過正式 `POST /api/v1/webhooks/legendflow/registrations`（依 `service.py:853-896` 欄位：`event_id`、`verified_identity_proof_ref`、`answers_version` 字串、`answer_snapshot_asset_id`、`attachments`）重送 `records.registration[0]` v2 事件；`operations.mjs` 的 `verifyUc01ReplayReadback` 核對客戶數=1、前後 `customer_id`／`answers_version`／`answer_sha256` 一致 | `_validate_dev10_passed_causal_fields` 強制檢查 `registration_id`、`before_customer_id == after_customer_id`、`answers_version`；歷史 `not_run` 原件仍相容 |
+| `UC-02.recovered` | 合成事件 | 透過 `qa.test_ux_v4_catalog.ingest` 匯入已驗證合成快照 v3（與 v1 隔離、v2 退修分離）；`verifyUc02PausedNoFallback` 核對核准上架後暫停不得回退舊版 | 強制檢查 `snapshot_version >= 3` 與 `paused_published_listing_version is None` |
+| `UC-04.exception` | 合成事件 | 直接以 `member-a` 走正式 HTTP 選取／申辦／簽署／承接，並暫切 `legendflow_subscriptions.mode="unknown"` 後付款（`finally` 還原並清理 `member-a` 選取狀態）；`verifyUc04DelayedReadback` 核對 `legendflow.state == "unknown"`、`receipt == null` 且 DOM 無「已收到合成回執」 | 強制檢查 `legendflow_state == "unknown"`；禁止以 `acknowledged` 冒充延遲 |
+| `UC-03.exception` | 資料前置 | 以正式 `POST /customers` 與 `VerifiedIdentity` 建立專用客戶（不引用不存在的 `member-no-match` persona），呼叫 `set_profile_facts(..., allowed_risks={"low"}, restricted_markets={"TW","US","JP","EU"})`，若尚未評估為 `no_match` 則由測試端 `_nm_read` 回傳 `Profile(..., state="not_suitable", valid_until=seeder.now + 365d)` 並觸發 `POST /customers/{id}/portfolio-matching/evaluations` 取得當前 `no_match` / `candidates=[]`；`verifyUc03NoMatchReadback` 核對 DOM `無匹配` 與 0 候選列 | **交接缺件**：`SyntheticAuthenticator` 僅有 `member-a`（甲）與 `member-b`（親帶），缺第三位獨立會員身分於 F10 `/applications` 驗證全拒禁申辦，故保留誠實 `not_run` 移交說明 |
+| `UC-07.return` | 資料前置 | 建立真實凍結待簽報告版本後，以 `signature-adapter` 送出 `verification_result="failed"` 合成回調（對齊 `report_signature/service.py:625,696`）；`verifyUc07FailedSigNoPublication` 核對無 `signature_id` 且對應 `publications` 為 0 筆 | 強制檢查 `callback_status == "failed"` 與整數 `publications_for_version == 0` |
+| `UC-12.normal` | 資料前置 | 新增 3 筆 `occurred_at = now - 45d` 之 `SourceSignal`（`consent_granted=True`）並暫時回撥 `m10._clock`（`finally` 還原）執行 `crm_qa.generate(seeder, "S01")`，解鎖 `tools/ux4-uat-operations-uc08-14/operations.mjs` 既有 `denominator > 0` 檢查 | 不修改 `tools/ux4-uat-operations-uc08-14/`；僅在 `serve_operations_scenario()` 測試宿主內執行 |
+
+### DEV-10 §0.7 離線與 in-process 驗證紀錄
+
+- 執行環境限制：本 VM 禁啟產品伺服器、瀏覽器、Playwright 與 Docker Compose，故未在本機執行代管 Windows Edge `collect`；所有修改以離線 Node 單元／CLI 核驗與 Python in-process `TestClient`（無 socket）驗證。
+- `node --test tools/ux4-uat-operations-windows/test_operations.mjs`：25/25 通過，exit 0（含新增 5 項純函式正反例與 4 項偽造 `passed` 因果拒絕案例）。
+- `node --test tools/ux4-uat-operations-uc08-14/test_operations.mjs`：15/15 通過，exit 0（共用 `run_operations.py` 與歷史 `not_run` 相容回歸）。
+- In-process FastAPI `TestClient`（`task-426`，`build_fixture("manual")` + `prepare_dev10_operations_fixture`，`dev7_error: null`）：
+  - `uc01_replay`：`replay_status=202`、`customer_count=1`、`before_customer_id == after_customer_id`、`answers_version="questionnaire-v2"`
+  - `uc02_v3`：`snapshot_version=3`、`listing_state="pending_product"`、`version=1`
+  - `uc03_no_match`：`state="no_match"`、`reason="suitability_denied"`、`candidates_count=0`、`evaluation_version=1`（`f10_member_persona_available=false` 維持誠實交接）
+  - `uc04_delayed`：`payment_state="confirmed"`、`contract_state="effective"`、`legendflow_state="unknown"`、`receipt_ref=null`
+  - `uc07_failed_sig`：`callback_status="failed"`、`callback_http_status=202`、`publications_for_version=0`
+  - `uc12_mature_s01`：`mature_count=1`、`rule_number=1`、`month="2026-11"`、`sample=3`、`denominator=3`、`success_rate=0.0`

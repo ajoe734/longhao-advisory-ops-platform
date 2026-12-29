@@ -1016,6 +1016,28 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
         images[b_name], images[a_name] = _sha(b_png), _sha(a_png)
         (folder / b_name).write_bytes(b_png)
         (folder / a_name).write_bytes(a_png)
+        legacy_orig_ids: dict[str, object] = {"id": "00000000-0000-4000-8000-000000000001", "version": 1}
+        if item_id == "UC-01.recovered" and st == "passed":
+            legacy_orig_ids.update(
+                registration_id="reg-0",
+                before_customer_id="cust-0",
+                after_customer_id="cust-0",
+                answers_version="questionnaire-v2",
+            )
+        elif item_id == "UC-02.recovered" and st == "passed":
+            legacy_orig_ids.update(
+                catalog_id="cat-v3",
+                snapshot_version=3,
+                paused_published_listing_version=None,
+            )
+        elif item_id == "UC-04.exception" and st == "passed":
+            legacy_orig_ids.update(application_id="app-delayed", legendflow_state="unknown")
+        elif item_id == "UC-07.return" and st == "passed":
+            legacy_orig_ids.update(
+                report_version_id="rv-unsigned",
+                callback_status="failed",
+                publications_for_version=0,
+            )
         items.append({
             "id": item_id,
             "frame": "F03",
@@ -1028,7 +1050,7 @@ def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runn
             "ui_interactions": [{"type": "click", "target": "ok"}],
             "assertions": [{"check": "dom_ok", "passed": not is_fail, "expected": "ok", "actual": "ok" if not is_fail else "fail"}],
             "http_responses": [{"method": "GET", "path": "/api/v1/customers", "status": 200}],
-            "original_ids": {"id": "00000000-0000-4000-8000-000000000001", "version": 1},
+            "original_ids": legacy_orig_ids,
             "screenshots": {
                 "before": {"file": b_name, "sha256": images[b_name]},
                 "after": {"file": a_name, "sha256": images[a_name]},
@@ -3089,6 +3111,124 @@ class RemainingReceiptTests(unittest.TestCase):
             )
             self.assertEqual(res["summary"]["passed"], 89)
             self.assertEqual(len(res["screen_state_coverage"]), 15)
+
+    def test_dev10_second_tenant_and_reconcile_rejections(self) -> None:
+        # Second-tenant key must satisfy verifier regex and be distinct from all tenant-1 personas.
+        self.assertRegex(ro.SECOND_TENANT_KEY, ro.SECOND_TENANT_IDENTITY_RE)
+        self.assertNotIn(ro.SECOND_TENANT_KEY, ro.VALID_SYNTHETIC_ROLES)
+        self.assertNotEqual(ro.SECOND_TENANT_ID, "3e624789-e990-5c6b-bf39-82de2afce2c8")
+
+        # Canonical reconcile-390.json (when present in canonical root) preserves 390 unique rows,
+        # 119 passed / 6 failed / 265 not_run, and pending acceptance.
+        audit_json = (
+            Path(__file__).resolve().parents[4]
+            / "ux4-uat-acceptance-audit-7253c900"
+            / "reconcile-390.json"
+        )
+        if audit_json.is_file():
+            doc = json.loads(audit_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["total"], 390)
+            self.assertEqual(doc["missing"], 0)
+            self.assertEqual(doc["passed"], 119)
+            self.assertEqual(doc["failed"], 6)
+            self.assertEqual(doc["not_run"], 265)
+            self.assertFalse(doc["operational_acceptance_eligible"])
+            self.assertEqual(doc["acceptance"], "pending")
+            ids = [row["id"] for row in doc["items"]]
+            self.assertEqual(len(ids), 390)
+            self.assertEqual(len(set(ids)), 390)
+
+        # Reject duplicate item ID in validate_operations_data and wrong runner_sha / product_sha.
+        with tempfile.TemporaryDirectory(prefix="ux4-dev10-neg-") as tmp:
+            folder = Path(tmp)
+            ops, _, _ = _build_bundle(folder, scope="remaining-all")
+            dup_ops = deepcopy(ops)
+            dup_ops["items"].append(deepcopy(dup_ops["items"][0]))
+            with self.assertRaises(ValueError):
+                ro.validate_operations_data(
+                    dup_ops,
+                    expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=ro.EXPECTED_UAT_PR,
+                    runner_sha=RUNNER_SHA,
+                    folder=folder,
+                )
+            mixed_ops = deepcopy(ops)
+            mixed_ops["product_sha"] = "f" * 40
+            with self.assertRaises(ValueError):
+                ro.validate_operations_data(
+                    mixed_ops,
+                    expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=ro.EXPECTED_UAT_PR,
+                    runner_sha=RUNNER_SHA,
+                    folder=folder,
+                )
+            wrong_tenant_ops = deepcopy(ops)
+            x9 = next(it for it in wrong_tenant_ops["items"] if it["id"] == "X9")
+            x9["original_ids"]["cross_tenant_identity"] = "aml-officer"
+            with self.assertRaises(ValueError):
+                ro.validate_operations_data(
+                    wrong_tenant_ops,
+                    expected_ids=ro.SCOPES["remaining-all"],
+                    candidate_sha=ro.EXPECTED_TOOL_SHA,
+                    product_sha=ro.EXPECTED_PRODUCT_SHA,
+                    uat_pr=ro.EXPECTED_UAT_PR,
+                    runner_sha=RUNNER_SHA,
+                    folder=folder,
+                )
+
+    def test_dev10_second_tenant_authenticator_wrapper(self) -> None:
+        from types import SimpleNamespace
+        from uuid import UUID
+
+        api_src = str(REPO_ROOT / "apps/api/src")
+        if api_src not in sys.path:
+            sys.path.insert(0, api_src)
+        try:
+            import httpx  # noqa: F401
+        except ImportError:
+            self.skipTest("httpx not installed on bare Python path; run with API PYTHONPATH")
+        orig_called = []
+
+        class _FakeAuth:
+            def personas(self):
+                return [{"key": "aml-officer", "roles": ["aml_officer"]}]
+
+            def authenticate(self, req):
+                orig_called.append(req.headers.get("authorization"))
+                return "tenant-1-principal"
+
+        runtime = SimpleNamespace(
+            config=SimpleNamespace(environment="test", synthetic_providers=True),
+            base_authenticator=_FakeAuth(),
+        )
+        info = ro.install_second_tenant_persona(runtime)
+        self.assertEqual(info["identity_key"], ro.SECOND_TENANT_KEY)
+        self.assertEqual(info["tenant_id"], ro.SECOND_TENANT_ID)
+        keys = [p["key"] for p in runtime.base_authenticator.personas()]
+        self.assertIn("aml-officer", keys)
+        self.assertIn(ro.SECOND_TENANT_KEY, keys)
+        p2 = runtime.base_authenticator.authenticate(
+            SimpleNamespace(headers={"authorization": info["authorization"]})
+        )
+        self.assertEqual(p2.tenant_id, UUID(ro.SECOND_TENANT_ID))
+        self.assertEqual(p2.roles, frozenset({"aml_officer"}))
+        # Idempotent re-install does not duplicate persona entry.
+        ro.install_second_tenant_persona(runtime)
+        self.assertEqual(
+            sum(1 for p in runtime.base_authenticator.personas() if p["key"] == ro.SECOND_TENANT_KEY),
+            1,
+        )
+        # Non-test environment must be refused.
+        prod_rt = SimpleNamespace(
+            config=SimpleNamespace(environment="production", synthetic_providers=False),
+            base_authenticator=_FakeAuth(),
+        )
+        with self.assertRaises(ValueError):
+            ro.install_second_tenant_persona(prod_rt)
 
 
 if __name__ == "__main__":

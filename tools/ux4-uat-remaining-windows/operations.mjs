@@ -3247,15 +3247,20 @@ async function runScreen(ctx) {
       break;
     }
     case "F11": {
+      const f11Fix = ctx.records.dev10?.f11_correction?.available ? ctx.records.dev10.f11_correction : null;
+      const f11Pub = f11Fix?.publication_id ?? model.publication;
+      const f11Deliv = f11Fix?.delivery_id ?? model.delivery;
+      const f11Receipt = f11Fix?.receipt_id ?? model.receipt;
+      const f11ReceiptEvent = f11Fix?.receipt_event ?? model.receipt_event;
       const delivData = await observeJson(
         ctx,
         "/api/v1/deliveries",
-        () => ctx.visit("delivery-operator", `/deliveries?delivery=${model.delivery}`),
+        () => ctx.visit("delivery-operator", `/deliveries?delivery=${f11Deliv}`),
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "F11_visible", ctx.page.locator("#main"), model.delivery);
-      const modelRow = (delivData?.items || []).find(r => r.id === model.delivery);
+      await textIncludes(ctx, "F11_visible", ctx.page.locator("#main"), f11Deliv);
+      const modelRow = (delivData?.items || []).find(r => r.id === f11Deliv);
       const header = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" });
       async function showDelivery(id, state) {
         const row = ctx.page.locator(".m09-table-scroll tbody tr").filter({ hasText: id });
@@ -3264,33 +3269,35 @@ async function runScreen(ctx) {
         await textIncludes(ctx, "F11_" + state + "_id", header.filter({ hasText: id }), id);
         if (state !== "replacement") await textIncludes(ctx, "F11_" + state, header, "目前狀態：" + state);
       }
-      await showDelivery(model.delivery, "delivered");
+      await showDelivery(f11Deliv, "delivered");
       await textEq(ctx, "F11_entitlement", header.locator("p").filter({ hasText: "權益 " }),
         "權益 " + modelRow.entitlement_id + " · 快照版本 " + modelRow.entitlement_version);
-      await textEq(ctx, "F11_receipt", ctx.page.getByText("回執 " + model.receipt + " · 事件 " + model.receipt_event, { exact: true }),
-        "回執 " + model.receipt + " · 事件 " + model.receipt_event);
+      await textEq(ctx, "F11_receipt", ctx.page.getByText("回執 " + f11Receipt + " · 事件 " + f11ReceiptEvent, { exact: true }),
+        "回執 " + f11Receipt + " · 事件 " + f11ReceiptEvent);
       await ctx.extra("delivered");
       await showDelivery(priv.delivery, "accepted");
       await ctx.extra("accepted");
       await showDelivery(recovery.unknown[0], "unknown");
       await textIncludes(ctx, "F11_unknown_notice", header, "結果未明，僅查詢原交付，不重送。");
-      const correction = delivData.items.find(r => r.replaces_delivery_id === model.delivery);
+      const correction = delivData.items.find(r => r.replaces_delivery_id === f11Deliv);
       if (correction) {
         await showDelivery(correction.id, "replacement");
-        await textIncludes(ctx, "F11_correction", header, "更正原交付 " + model.delivery);
+        await textIncludes(ctx, "F11_correction", header, "更正原交付 " + f11Deliv);
         await ctx.extra("correction");
       }
-      const original = await observeJson(ctx, "/api/v1/publications/" + model.publication,
-        () => ctx.visit("service-agent", "/publications/" + model.publication));
-      await textEq(ctx, "F11_publication", ctx.page.locator("#main h1").filter({ hasText: model.publication }),
-        "原發布 " + model.publication);
+      const f11WithdrawnPub = f11Fix?.withdrawn_publication_id ?? f11Pub;
+      const original = await observeJson(ctx, "/api/v1/publications/" + f11WithdrawnPub,
+        () => ctx.visit("service-agent", "/publications/" + f11WithdrawnPub));
+      await textEq(ctx, "F11_publication", ctx.page.locator("#main h1").filter({ hasText: f11WithdrawnPub }),
+        "原發布 " + f11WithdrawnPub);
       await textEq(ctx, "F11_revoked", ctx.page.locator('article[aria-labelledby="original-heading"]')
         .getByText("狀態：" + original.state, { exact: true }), "狀態：" + original.state);
       ctx.item.original_ids = {
-        model_delivery: model.delivery, private_delivery: priv.delivery, unknown_delivery: recovery.unknown[0],
-        publication_id: model.publication, delivery_version: modelRow.version, entitlement_id: modelRow.entitlement_id,
-        entitlement_version: modelRow.entitlement_version, receipt_id: model.receipt, event_id: model.receipt_event,
+        model_delivery: f11Deliv, private_delivery: priv.delivery, unknown_delivery: recovery.unknown[0],
+        publication_id: f11WithdrawnPub, delivery_version: modelRow.version, entitlement_id: modelRow.entitlement_id,
+        entitlement_version: modelRow.entitlement_version, receipt_id: f11Receipt, event_id: f11ReceiptEvent,
         correction_id: correction?.id,
+        ...(f11Fix ? { corrected_publication_id: f11Pub } : {}),
       };
       if (!correction || original.state !== "withdrawn") {
         ctx.setNotRun("已分查送達、受理及未知原件，尚缺同筆更正與撤回依據", ["原交付的更正連結及撤回紀錄"]);
@@ -3807,35 +3814,40 @@ async function runCross(ctx) {
   const { standard, upgrade, model, private: priv, finance, draft, sales } = ctx.records;
   switch (ctx.item.id) {
     case "X1": {
+      const x1Fix = ctx.records.dev10?.x1_multi_model?.available ? ctx.records.dev10.x1_multi_model : null;
+      const x1Pub = x1Fix?.publication_id ?? model.publication;
+      const x1Delivery = x1Fix?.primary_delivery_id ?? model.delivery;
+      const x1Decision = x1Fix?.decision_id ?? model.decision;
+      const x1Content = x1Fix?.content_sha256 ?? model.content;
       const pubData = await observeJson(
         ctx,
-        `/api/v1/publications/${model.publication}`,
-        () => ctx.visit("service-agent", `/publications/${model.publication}`),
+        `/api/v1/publications/${x1Pub}`,
+        () => ctx.visit("service-agent", `/publications/${x1Pub}`),
       );
       void pubData;
       const delivList = await observeJson(
         ctx,
         "/api/v1/deliveries",
-        () => ctx.visit("delivery-operator", `/deliveries?publication=${model.publication}`),
+        () => ctx.visit("delivery-operator", `/deliveries?publication=${x1Pub}`),
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "x1_model_delivery_visible", ctx.page.locator("#main"), model.delivery);
+      await textIncludes(ctx, "x1_model_delivery_visible", ctx.page.locator("#main"), x1Delivery);
       const reloadBtn = ctx.page.getByRole("button", { name: /重新整理|查詢/ }).first();
       if (await reloadBtn.count() > 0) {
         await reloadBtn.click();
         ctx.interact("click", "重新整理交付列表");
         await waitNotLoading(ctx.page);
       }
-      const samePub = (delivList?.items || []).filter(r => r.publication_id === model.publication);
-      const x1Res = verifyX1MultiRecipientDeliveries(samePub, model.publication, model.content);
+      const samePub = (delivList?.items || []).filter(r => r.publication_id === x1Pub);
+      const x1Res = verifyX1MultiRecipientDeliveries(samePub, x1Pub, x1Content);
       ctx.item.original_ids = {
-        decision_id: model.decision,
-        publication_id: model.publication,
-        delivery_id: model.delivery,
+        decision_id: x1Decision,
+        publication_id: x1Pub,
+        delivery_id: x1Delivery,
         recipient_count: x1Res.recipientCount,
-        content_sha256: model.content,
-        version: samePub.find(row => row.id === model.delivery)?.version,
+        content_sha256: x1Content,
+        version: samePub.find(row => row.id === x1Delivery)?.version,
       };
       if (x1Res.outcome === "failed") {
         throw new Error(`X1 verification failed: ${x1Res.reason}`);
@@ -3931,16 +3943,19 @@ async function runCross(ctx) {
       break;
     }
     case "X3": {
-      await ctx.visit("suitability-reviewer", `/suitability/assessments/${upgrade.assessment}`);
+      const nmFix = ctx.records.dev10?.no_match;
+      const x3Assessment = nmFix?.assessment_id ?? upgrade.assessment;
+      const x3Customer = nmFix?.customer_id ?? standard.customer_id;
+      await ctx.visit("suitability-reviewer", `/suitability/assessments/${x3Assessment}`);
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "x3_assessment_visible", ctx.page.locator("#main"), "適合度詳情");
       const section = ctx.page.locator("section[aria-labelledby='matching-title']");
-      await section.getByLabel("客戶 ID").fill(standard.customer_id);
-      const matching = await observeJson(ctx, `/api/v1/customers/${standard.customer_id}/portfolio-matching`,
+      await section.getByLabel("客戶 ID").fill(x3Customer);
+      const matching = await observeJson(ctx, `/api/v1/customers/${x3Customer}/portfolio-matching`,
         () => section.getByRole("button", { name: "查詢", exact: true }).click());
-      ctx.interact("click", "查詢目前客戶的匹配結果", standard.customer_id);
-      ctx.item.original_ids = { customer_id: standard.customer_id, assessment_id: upgrade.assessment, version: matching.version };
+      ctx.interact("click", "查詢目前客戶的匹配結果", x3Customer);
+      ctx.item.original_ids = { customer_id: x3Customer, assessment_id: x3Assessment, version: matching.version };
       if (matching.state !== "no_match") {
         await ctx.after();
         ctx.setNotRun(
@@ -3950,7 +3965,7 @@ async function runCross(ctx) {
         break;
       }
       assert.deepEqual(matching.candidates, []);
-      assert.equal(matching.assessment_ref, upgrade.assessment);
+      assert.equal(matching.assessment_ref, x3Assessment);
       await textEq(ctx, "x3_no_match_empty_candidates", section.locator("h4").first(), "無匹配");
       same(ctx, "x3_no_choices", await section.locator("tbody tr, input[type=checkbox], button:enabled").filter({ hasText: /選擇|申辦|成交/ }).count(), 0, "dom");
       same(ctx, "x3_empty_table", await section.locator("tbody tr").count(), 0, "dom");
@@ -4278,27 +4293,30 @@ async function runCross(ctx) {
       break;
     }
     case "X7": {
+      const x7Fix = ctx.records.dev10?.x1_multi_model?.available ? ctx.records.dev10.x1_multi_model : null;
+      const x7Pub = x7Fix?.publication_id ?? model.publication;
+      const x7Primary = x7Fix?.primary_delivery_id ?? model.delivery;
       const delivData = await observeJson(
         ctx,
         "/api/v1/deliveries",
-        () => ctx.visit("delivery-operator", `/deliveries?delivery=${model.delivery}`),
+        () => ctx.visit("delivery-operator", `/deliveries?delivery=${x7Primary}`),
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "x7_delivery_visible", ctx.page.locator("#main"), model.delivery);
-      const samePub = (delivData?.items || []).filter(r => r.publication_id === model.publication);
-      const memberARow = samePub.find(r => r.id === model.delivery) ?? null;
+      await textIncludes(ctx, "x7_delivery_visible", ctx.page.locator("#main"), x7Primary);
+      const samePub = (delivData?.items || []).filter(r => r.publication_id === x7Pub);
+      const memberARow = samePub.find(r => r.id === x7Primary) ?? null;
       const memberBDelivery = samePub.find(r =>
-        r.id !== model.delivery && (!memberARow?.customer_id || r.customer_id !== memberARow.customer_id),
+        r.id !== x7Primary && (!memberARow?.customer_id || r.customer_id !== memberARow.customer_id),
       )?.id ?? null;
       const distinctRecipients = new Set(samePub.map(r => r.customer_id));
       const revokeBtn = ctx.page.getByRole("button", { name: /撤除單戶權益|撤回單戶/ });
       ctx.item.original_ids = {
-        model_delivery: model.delivery,
+        model_delivery: x7Primary,
         member_b_delivery: memberBDelivery,
         before_version: memberARow?.version,
         private_delivery: priv.delivery,
-        model_publication: model.publication,
+        model_publication: x7Pub,
         recipient_count: distinctRecipients.size,
         version: memberARow?.version,
       };
@@ -4444,6 +4462,9 @@ async function runCross(ctx) {
         refund_version: impact?.refund?.version,
       };
       if ((await replayBtn.count()) === 0) {
+        if (ctx.records.dev10?.x8_replay) {
+          ctx.item.original_ids.synthetic_webhook_replay = ctx.records.dev10.x8_replay;
+        }
         await ctx.after();
         ctx.setNotRun(
           "已完成 pending 同鍵查原、禁重送與原案單一分錄核對；惟管理端無重放 PSP 退款回調入口（同鍵回調重放另驗 qa/test_ux_v4_finance.py）",
@@ -7287,6 +7308,11 @@ async function runUc21(ctx) {
 
 async function runFlowControl(ctx) {
   const { standard, finance, material, audit } = ctx.records;
+  const fcFix = ctx.records.dev10?.flow_control_earned_refund?.available
+    ? ctx.records.dev10.flow_control_earned_refund
+    : null;
+  const fcRefundId = fcFix?.refund_id ?? finance.refund_id;
+  const fcJournalId = fcFix?.journal_id ?? finance.journal;
   const planId = resolveAuditPlanId(audit);
   await ctx.visit("finance-operator", "/finance/reconciliation");
   await waitNotLoading(ctx.page);
@@ -7307,19 +7333,19 @@ async function runFlowControl(ctx) {
 
   const impact = await observeJson(
     ctx,
-    `/api/v1/finance/refunds/${finance.refund_id}/impact`,
-    () => ctx.visit("finance-operator", `/finance/refunds/${finance.refund_id}`),
+    `/api/v1/finance/refunds/${fcRefundId}/impact`,
+    () => ctx.visit("finance-operator", `/finance/refunds/${fcRefundId}`),
   );
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "flow_control_refund", ctx.page.locator("#main"), finance.journal);
+  await textIncludes(ctx, "flow_control_refund", ctx.page.locator("#main"), fcJournalId);
 
   await ctx.visit("finance-operator", "/commissions");
   await waitNotLoading(ctx.page);
   const refundLookup = ctx.page.getByLabel("已確認退款 ID");
-  await refundLookup.fill(finance.refund_id);
+  await refundLookup.fill(fcRefundId);
   const commTrace = await observeJson(
     ctx,
-    `/api/v1/commissions/refunds/${finance.refund_id}/trace`,
+    `/api/v1/commissions/refunds/${fcRefundId}/trace`,
     () => refundLookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click(),
   );
   ctx.interact("click", "查詢退款與原獎金批次");
@@ -7391,13 +7417,13 @@ async function runFlowControl(ctx) {
 
   const mat = (matList?.items || []).find(m => m.id === material);
   const fcCheck = verifyFlowControlCommissionAndAudit({
-    commTrace, refundId: finance.refund_id, planData, planId, impact, paymentId: standard.payment_id,
+    commTrace, refundId: fcRefundId, planData, planId, impact, paymentId: standard.payment_id,
   });
   ctx.item.original_ids = {
     payment_id: standard.payment_id,
-    refund_id: finance.refund_id,
+    refund_id: fcRefundId,
     refund_version: impact?.refund?.version,
-    journal_id: finance.journal,
+    journal_id: fcJournalId,
     commission_entry_id: fcCheck.commissionEntryId ?? null,
     commission_run_id: fcCheck.commissionRunId ?? null,
     commission_recipient_id: fcCheck.commissionRecipientId ?? null,

@@ -559,7 +559,7 @@ test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous ma
   assert.match(source, /finalizeItemOutcome\(item,/);
   assert.match(source, /\["S02", "S03", "S04", "S05", "S06", "S07", "S01"\]/);
   assert.doesNotMatch(source, /analytics_visible.*指標口徑/);
-  assert.match(source, /verifyX1MultiRecipientDeliveries\(samePub, model\.publication, model\.content\)/);
+  assert.match(source, /verifyX1MultiRecipientDeliveries\(samePub, x1Pub, x1Content\)/);
   assert.doesNotMatch(source, /planData\?\.evidence_pack\?\.sha256 \?\? "SHA-256"/);
   assert.match(source, /if \(await submittedDetails\.count\(\) === 0\)/);
   assert.match(source, /if \(await returnedAssign\.count\(\) === 0\)/);
@@ -3515,4 +3515,329 @@ test("PR625-R3 B6 KPIs and A4 F21 fail when bound sources, unavailable label, or
   await assert.rejects(() => runKpiTest("F21", { ...f21Opts, unavailLabel: "0" }), /F21_unavailable_metric/);
   await assert.rejects(() => runKpiTest("F21", { ...f21Opts, beforeTotal: "999" }), /F21_midnight_before_total/);
   await assert.rejects(() => runKpiTest("F21", { ...f21Opts, afterTotal: "999" }), /F21_midnight_after_total/);
+});
+
+test("DEV-10 remaining pure verifiers reject wrong tenant, missing event, single recipient, and missing reversal", () => {
+  // X1: single recipient must remain not_run, distinct 2 recipients pass, mismatched content fails
+  const x1One = verifyX1MultiRecipientDeliveries(
+    [{ id: "d1", publication_id: "pub-1", customer_id: "c1", content_sha256: "a".repeat(64), acceptance_id: "acc-1" }],
+    "pub-1",
+    "a".repeat(64),
+  );
+  assert.equal(x1One.outcome, "not_run");
+  const x1Two = verifyX1MultiRecipientDeliveries(
+    [
+      { id: "d1", publication_id: "pub-1", customer_id: "c1", content_sha256: "a".repeat(64), acceptance_id: "acc-1" },
+      { id: "d2", publication_id: "pub-1", customer_id: "c2", content_sha256: "a".repeat(64), acceptance_id: "acc-2" },
+    ],
+    "pub-1",
+    "a".repeat(64),
+  );
+  assert.equal(x1Two.outcome, "passed");
+  assert.equal(x1Two.recipientCount, 2);
+  const x1BadSha = verifyX1MultiRecipientDeliveries(
+    [
+      { id: "d1", publication_id: "pub-1", customer_id: "c1", content_sha256: "a".repeat(64), acceptance_id: "acc-1" },
+      { id: "d2", publication_id: "pub-1", customer_id: "c2", content_sha256: "b".repeat(64), acceptance_id: "acc-2" },
+    ],
+    "pub-1",
+    "a".repeat(64),
+  );
+  assert.equal(x1BadSha.outcome, "failed");
+
+  // X7: post-revocation must deny member A and keep member B readable
+  assert.equal(
+    verifyX7PostRevocation({
+      revokeStatus: 200,
+      revokePath: "/api/v1/entitlements/e1/revoke",
+      memberADetailStatus: 403,
+      memberAFeedItems: [],
+      memberBDetailStatus: 200,
+      memberBFeedItems: [{ id: "d2", publication_id: "pub-1" }],
+      publicationId: "pub-1",
+      memberADeliveryId: "d1",
+      memberBDeliveryId: "d2",
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyX7PostRevocation({
+      revokeStatus: 200,
+      revokePath: "/api/v1/entitlements/e1/revoke",
+      memberADetailStatus: 200,
+      memberAFeedItems: [{ id: "d1", publication_id: "pub-1" }],
+      memberBDetailStatus: 200,
+      memberBFeedItems: [{ id: "d2", publication_id: "pub-1" }],
+      publicationId: "pub-1",
+      memberADeliveryId: "d1",
+      memberBDeliveryId: "d2",
+    }).ok,
+    false,
+  );
+
+  // X8: replay must preserve single submission & single posting journal
+  assert.equal(
+    verifyX8SingleSubmissionAndPosting({
+      replayStatus: 202,
+      beforeImpact: { refund: { state: "accounting_adjusted" }, journal: { id: "j1" }, journals: [{ id: "j1" }], executions: ["k1"] },
+      afterImpact: { refund: { state: "accounting_adjusted" }, journal: { id: "j1" }, journals: [{ id: "j1" }], executions: ["k1"] },
+      expectedJournalId: "j1",
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyX8SingleSubmissionAndPosting({
+      replayStatus: 202,
+      beforeImpact: { refund: { state: "accounting_adjusted" }, journal: { id: "j1" }, journals: [{ id: "j1" }], executions: ["k1"] },
+      afterImpact: { refund: { state: "accounting_adjusted" }, journal: { id: "j2" }, journals: [{ id: "j1" }, { id: "j2" }], executions: ["k1", "k2"] },
+      expectedJournalId: "j1",
+    }).ok,
+    false,
+  );
+
+  // X9: wrong tenant (HTTP 200 or leaked case ID) MUST fail
+  assert.equal(
+    verifyX9CrossTenantIsolation({
+      salesCaseStatus: 403,
+      salesVisibleText: "無權限檢視此資料",
+      restrictedMarkers: ["case-secret-1"],
+      crossTenantCaseStatus: 404,
+      crossTenantBody: '{"code":"not_found"}',
+      crossTenantVisibleText: "找不到資料",
+      caseId: "case-secret-1",
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyX9CrossTenantIsolation({
+      salesCaseStatus: 403,
+      salesVisibleText: "無權限檢視此資料",
+      restrictedMarkers: ["case-secret-1"],
+      crossTenantCaseStatus: 200,
+      crossTenantBody: '{"id":"case-secret-1"}',
+      crossTenantVisibleText: "case-secret-1",
+      caseId: "case-secret-1",
+    }).ok,
+    false,
+  );
+
+  // X10: missing mature v2 denominator must stay not_run
+  const x10Immature = verifyX10DualVersionMatureCohorts({
+    baselineRuleVersion: "v1",
+    v2RuleVersion: "v2",
+    cohorts: [
+      { rule_number: 1, denominator: 6, success_rate: 0.5 },
+      { rule_number: 2, denominator: 0, success_rate: null },
+    ],
+  });
+  assert.equal(x10Immature.outcome, "not_run");
+
+  // flow-control: refund with no commission adjustment must stay not_run
+  const fcMissing = verifyFlowControlCommissionAndAudit({
+    commTrace: { refund_id: "ref-1", items: [] },
+    refundId: "ref-1",
+    planData: { id: "plan-1", version: 1, evidence_pack: { sha256: "a".repeat(64) } },
+    planId: "plan-1",
+    impact: { refund: { state: "accounting_adjusted" }, journal: { id: "j1" } },
+    paymentId: "pay-1",
+  });
+  assert.equal(fcMissing.outcome, "not_run");
+
+  // flow-sales: immature cohort / missing denominators must stay not_run
+  const fsMissing = verifyFlowSalesMetrics({
+    cohortsDoc: { source: "S01", cohorts: [{ denominator: 0, success_rate: null }] },
+    metricsDoc: {
+      metrics: [
+        { id: "same_source_upgrade_rate", state: "unavailable", denominator_label: "成熟升級" },
+        { id: "renewal_rate", state: "unavailable", denominator_label: "到期續約" },
+      ],
+    },
+    economicsDoc: { state: "unavailable" },
+    expectedSource: "S01",
+  });
+  assert.equal(fsMissing.outcome, "not_run");
+});
+
+test("DEV-10 X8 keeps honest not_run when UI lacks replay button and records synthetic replay evidence", async () => {
+  const refundId = "00000000-0000-4000-8000-000000000081";
+  const pendingId = "00000000-0000-4000-8000-000000000082";
+  const journalId = "00000000-0000-4000-8000-000000000083";
+  const receiptId = "00000000-0000-4000-8000-000000000084";
+  const fakeResponse = (path, body, { role = "finance-operator", status = 200, etag = '"1"' } = {}) => ({
+    url: () => `http://127.0.0.1:12345${path}`,
+    status: () => status,
+    headers: () => (etag ? { etag } : {}),
+    request: () => ({ method: () => "GET", headers: () => ({ authorization: `Bearer synthetic-${role}` }) }),
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  });
+  const simpleLoc = (txt = "", cnt = 1) => ({
+    waitFor: async () => {},
+    click: async () => {},
+    count: async () => cnt,
+    first() { return this; },
+    locator() { return this; },
+    filter() { return this; },
+    getByRole() { return this; },
+    getByText() { return this; },
+    evaluate: async () => "key-sha-1",
+    innerText: async () => txt,
+  });
+  const page = {
+    waitForFunction: async () => {},
+    locator(sel) {
+      if (sel.includes("recovery-facts")) {
+        return {
+          waitFor: async () => {},
+          evaluate: async () => ({ "原查詢鍵指紋": "key-sha-1" }),
+        };
+      }
+      if (sel === "#main") return simpleLoc(`外部結果未知，待查原單 ${journalId}`);
+      return simpleLoc("", sel.includes("recovery-refund-") ? 1 : 0);
+    },
+    getByRole(_role, opts) {
+      if (opts?.name instanceof RegExp && opts.name.test("重放回調")) return simpleLoc("", 0);
+      if (opts?.name === "向 PSP 送出已核准退款") return simpleLoc("", 0);
+      return simpleLoc(opts?.name ?? "", 1);
+    },
+    waitForResponse: async pred => {
+      const candidates = [
+        fakeResponse(`/api/v1/operations/recovery/${pendingId}`, { id: pendingId, version: 1 }),
+        {
+          url: () => `http://127.0.0.1:12345/api/v1/operations/recovery/${pendingId}/actions`,
+          status: () => 200,
+          headers: () => ({ etag: '"2"' }),
+          request: () => ({ method: () => "POST", headers: () => ({ authorization: "Bearer synthetic-finance-operator" }) }),
+          json: async () => ({ id: pendingId, version: 2, state: "unknown" }),
+        },
+        fakeResponse(`/api/v1/finance/refunds/${refundId}/impact`, {
+          refund: { id: refundId, version: 3, state: "accounting_adjusted" },
+          journal: { id: journalId },
+          provider_receipt_asset_id: receiptId,
+        }),
+      ];
+      for (const c of candidates) if (pred(c)) return c;
+      throw new Error("unexpected X8 response predicate");
+    },
+  };
+  const ctx = makeR2Ctx("X8", {
+    records: {
+      finance: { pending: pendingId, refund_id: refundId, journal: journalId, receipt: receiptId },
+      dev10: {
+        x8_replay: {
+          available: true,
+          refund_id: refundId,
+          duplicate_status: "duplicate",
+          quarantined_status: "quarantined",
+          submit_count: 1,
+          ui_replay_button_missing: true,
+        },
+      },
+    },
+    page,
+  });
+  await dispatchItem(ctx);
+  assert.ok(ctx.notRun && /PSP 退款回調入口/.test(ctx.notRun.reason));
+  assert.equal(ctx.item.original_ids.synthetic_webhook_replay.duplicate_status, "duplicate");
+  assert.equal(ctx.item.original_ids.synthetic_webhook_replay.submit_count, 1);
+});
+
+test("DEV-10 F11 reads separate withdrawn_publication_id and fails closed to not_run when state is not withdrawn", async () => {
+  const f11Pub = "00000000-0000-4000-8000-000000000f11";
+  const f11WithdrawnPub = "00000000-0000-4000-8000-000000000f12";
+  const f11Deliv = "00000000-0000-4000-8000-000000000d11";
+  const corrDeliv = "00000000-0000-4000-8000-000000000d12";
+  const privDeliv = "00000000-0000-4000-8000-000000000d21";
+  const unkDeliv = "00000000-0000-4000-8000-000000000d31";
+  const entId = "00000000-0000-4000-8000-000000000e11";
+  const receiptId = "00000000-0000-4000-8000-000000000a11";
+  const receiptEvent = "00000000-0000-4000-8000-000000000a12";
+
+  const runF11 = async ({ pubState = "withdrawn", includeCorrection = true, withDev10 = true } = {}) => {
+    const visited = [];
+    const targetPub = withDev10 ? f11WithdrawnPub : f11Pub;
+    const deliveries = [
+      { id: f11Deliv, version: 2, entitlement_id: entId, entitlement_version: 1, replaces_delivery_id: null },
+      { id: privDeliv, version: 1, entitlement_id: entId, entitlement_version: 1, replaces_delivery_id: null },
+      { id: unkDeliv, version: 1, entitlement_id: entId, entitlement_version: 1, replaces_delivery_id: null },
+      ...(includeCorrection ? [{ id: corrDeliv, version: 1, entitlement_id: entId, entitlement_version: 1, replaces_delivery_id: f11Deliv }] : []),
+    ];
+    let currentDeliv = f11Deliv;
+    const headerLoc = {
+      waitFor: async () => {},
+      filter: opts => simpleLoc(opts?.hasText ?? currentDeliv),
+      locator: () => ({ filter: () => simpleLoc(`權益 ${entId} · 快照版本 1`) }),
+      innerText: async () => `目前狀態：${currentDeliv === privDeliv ? "accepted" : currentDeliv === unkDeliv ? "unknown" : "delivered"} 結果未明，僅查詢原交付，不重送。 更正原交付 ${f11Deliv}`,
+    };
+    const page = {
+      waitForFunction: async () => {},
+      getByText: txt => simpleLoc(String(txt)),
+      locator: sel => {
+        if (sel === "#main") return simpleLoc(`${f11Deliv} ${targetPub}`);
+        if (sel === "#main h1") return { filter: () => simpleLoc(`原發布 ${targetPub}`) };
+        if (sel === 'article[aria-labelledby="original-heading"]') {
+          return { getByText: txt => simpleLoc(String(txt)) };
+        }
+        if (sel.includes("header.m09-panel")) return { filter: () => headerLoc };
+        if (sel === ".m09-table-scroll tbody tr") {
+          return {
+            filter: opts => {
+              const id = opts?.hasText;
+              return {
+                getByRole: () => ({
+                  click: async () => { currentDeliv = id; },
+                  waitFor: async () => {},
+                }),
+              };
+            },
+          };
+        }
+        return simpleLoc("", { count: 1 });
+      },
+      waitForResponse: async pred => {
+        const dResp = fakeResponse("/api/v1/deliveries", { items: deliveries }, { role: "delivery-operator" });
+        const pResp = fakeResponse(`/api/v1/publications/${targetPub}`, { id: targetPub, state: pubState }, { role: "service-agent" });
+        for (const r of [dResp, pResp]) if (pred(r)) return r;
+        throw new Error("unexpected F11 response predicate");
+      },
+    };
+    const ctx = makeR2Ctx("F11", {
+      records: {
+        model: { publication: f11Pub, delivery: f11Deliv, receipt: receiptId, receipt_event: receiptEvent },
+        private: { delivery: privDeliv },
+        recovery: { unknown: [unkDeliv] },
+        ...(withDev10 ? {
+          dev10: {
+            f11_correction: {
+              available: true,
+              publication_id: f11Pub,
+              corrected_state: "corrected",
+              withdrawn_publication_id: f11WithdrawnPub,
+              withdrawn_state: "withdrawn",
+              delivery_id: f11Deliv,
+              receipt_id: receiptId,
+              receipt_event: receiptEvent,
+            },
+          },
+        } : {}),
+      },
+      page,
+    });
+    ctx.visit = async (_role, path) => { visited.push(path); };
+    await dispatchItem(ctx);
+    return { ctx, visited };
+  };
+
+  const ok = await runF11();
+  assert.equal(ok.ctx.notRun, null);
+  assert.equal(ok.ctx.item.original_ids.publication_id, f11WithdrawnPub);
+  assert.equal(ok.ctx.item.original_ids.corrected_publication_id, f11Pub);
+  assert.ok(ok.visited.includes(`/publications/${f11WithdrawnPub}`));
+
+  const notWithdrawn = await runF11({ pubState: "corrected" });
+  assert.ok(notWithdrawn.ctx.notRun);
+
+  const missingDev10 = await runF11({ withDev10: false, pubState: "published" });
+  assert.ok(missingDev10.ctx.notRun);
+  assert.equal(missingDev10.ctx.item.original_ids.publication_id, f11Pub);
 });
