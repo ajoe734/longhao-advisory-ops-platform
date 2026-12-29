@@ -295,26 +295,33 @@ def missing(row):
 
 
 def accounting(money):
+    from datetime import datetime
     from decimal import Decimal
     require(money["state"] == "complete" and money["contribution"] is not None
             and money["entries"] and money["allocations"] and money["policy_state"] in ("TBD", "approved"),
             "incomplete accounting")
-    for row in money["entries"] + money["allocations"]:
-        source = row["source"]
-        require(source["module"] == "M14" and all(source.get(k) for k in ("id", "resource", "version")),
-                "wrong accounting source")
+    cutoff = datetime.fromisoformat(money["period"]["as_of"])
+    for field in ("entries", "allocations"):
+        for row in money[field]:
+            source = row["source"]
+            require(all(isinstance(source.get(k), str) and source[k].strip()
+                        for k in ("module", "id", "resource", "version", "at"))
+                    and source["module"] != "MOCK" and (field == "allocations" or source["module"] == "M14"),
+                    "wrong accounting source")
+            at = datetime.fromisoformat(source["at"])
+            require(at.tzinfo and at <= cutoff, "late accounting source")
     require(Decimal(money["consolidated"]["recognized"]) - Decimal(money["total_cost"])
             == Decimal(money["contribution"]), "wrong contribution")
 
 
 def validate_row(root, row, trace, world):
     name = row["id"]
-    if row["result"] == "not_run":
-        return
-    images = {"png": name}
     after = name in ("replenished", "N01-2", "N01-5")
     expected_phase = "after" if after else "early" if name == "E01" else "mature"
     require(trace["phase"] == expected_phase, "wrong step snapshot")
+    if row["result"] == "not_run":
+        return
+    images = {"png": name}
     extra = "snapshot" if after else "heading" if name == "N01-3" else None
     if extra and (extra in row or row["result"] == "passed"):
         images[extra] = name + "-" + extra
@@ -444,7 +451,9 @@ def verify(root, expected, fingerprint):
 def pair(left, right):
     a, b = left["binding"], right["binding"]
     require(a["channel"] == "chrome" and b == dict(a, channel="msedge"), "cross-run pair")
-    require(not set(left["outcomes"]).intersection(right["outcomes"]), "reused world")
+    left_ids = set(left["outcomes"]).union(left["observation_ids"])
+    right_ids = set(right["outcomes"]).union(right["observation_ids"])
+    require(left_ids.isdisjoint(right_ids), "reused world")
     require(sorted(left["outcomes"].values()) == sorted(right["outcomes"].values()), "different populations")
 
 

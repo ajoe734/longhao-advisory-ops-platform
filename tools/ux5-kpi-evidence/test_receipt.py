@@ -61,10 +61,10 @@ class Receipt(unittest.TestCase):
             k.originals(self.root, manifest)
 
     def test_pair(self):
-        a = dict(binding=self.binding, outcomes={"a": "declined"})
-        b = dict(binding=dict(self.binding, channel="msedge"), outcomes={"b": "declined"})
+        a = dict(binding=self.binding, outcomes={"a": "declined"}, observation_ids=["c"])
+        b = dict(binding=dict(self.binding, channel="msedge"), outcomes={"b": "declined"}, observation_ids=["d"])
         k.pair(a, b)
-        for other in (a, dict(b, outcomes=a["outcomes"]), dict(b, binding=dict(b["binding"], round="123-2"))):
+        for other in (a, dict(b, outcomes=a["outcomes"]), dict(b, observation_ids=["a"]), dict(b, binding=dict(b["binding"], round="123-2"))):
             with self.assertRaises(ValueError):
                 k.pair(a, other)
 
@@ -209,3 +209,195 @@ class Record(unittest.TestCase):
         for bad in ["", log + "\n" + log, log.replace("failed", "passed"), log.replace("1"*64, "3"*64)]:
             with self.assertRaises(ValueError):
                 k.check_log(bad, entry)
+
+
+class CompleteReceipt(unittest.TestCase):
+    """Only verifier fixtures. Image headers stand in for files, never browser evidence."""
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.binding = k.binding("chrome", "123-1", "a"*40)
+        self.api = "/api/v1/analytics/"
+        self.traces = {phase: dict(phase=phase, clock=clock, binding=self.binding, platform="linux",
+            headed=False, errors=[], browser=dict(viewport=[1440, 900], locale="zh-TW", zone="Asia/Taipei",
+            brands=[dict(brand="Google Chrome", version="1.2.3.4")]), http=[], rows=[])
+            for phase, clock in k.CLOCKS.items()}
+        outcomes = dict(zip("abcdef", ["refunded", "declined", "unreachable", "application_failed",
+                                      "uncontacted", "contacted"]))
+        self.world = dict(binding=self.binding, outcomes=outcomes, observation_ids=list("ghijkl"))
+        for phase in k.CLOCKS:
+            self.world[phase] = self.snapshot(phase, outcomes)
+        self.world["after"]["observation"] = self.snapshot("after", self.world["observation_ids"], True)
+        rows = self.world["mature"]["records"]["records"]
+        self.world["mature"]["extended_service_only"] = dict(
+            records=dict(metric_version=k.EXTENDED, records=[dict(r, outcome=outcomes[r["id"]]) for r in rows]),
+            before_refund=dict(metric_version=k.EXTENDED, records=[
+                dict(r, outcome="converted" if r["id"] == "a" else outcomes[r["id"]]) for r in rows]),
+            economics=dict(metric_version=k.EXTENDED, customer_results=dict(value=None, sources=[], state="unavailable")))
+        self.posts = {}
+        for name in k.PLAN:
+            self.step(name)
+
+    def snapshot(self, phase, ids, observation=False):
+        early = phase == "early"
+        start, end = ("2026-12-19", "2026-12-20") if observation else ("2026-12-10", "2026-12-11")
+        env = dict(period=dict(start=start, end=end, timezone="Asia/Taipei", as_of=k.CLOCKS[phase]),
+                   metric_version="ux4-kpi-v2", mode="module_data")
+        source = "m10-source-generation-v1"
+        group = dict(key=k.GROUP, observations=6, pending=6 if early else 0, state="complete",
+                     value=None if early else "0", numerator="0", denominator="6")
+        metric = dict(id=k.METRIC, groups=[group], source_version=source, unit="ratio")
+        rows = [dict(id=i, at=start+"T04:00:00Z", group=k.GROUP, numerator="0", denominator="1", sources=[
+            dict(module="M10", resource="source_generation", id=start, version="S01@1.1"),
+            dict(module="M10", resource="source_assignment", id=i, version="offer-2026.11")]) for i in ids]
+        money = dict(env, contribution=None, state="unavailable", gaps=["missing costs"])
+        if phase == "after":
+            money.update(state="complete", contribution="9", total_cost="1", consolidated=dict(recognized="10"),
+                         gaps=[], policy_state="TBD", currency="TWD", customer_results=dict(value=None),
+                         entries=[dict(source=dict(module="M14", at=start+"T04:00:00Z", id=start, resource="posted_revenue", version="1"))],
+                         allocations=[dict(source=dict(module="M14", at=start+"T04:00:00Z", id=start+"-cost", resource="cost", version="1"))])
+        return dict(summary=dict(env, metrics=[metric]), economics=money,
+                    records=dict(env, records=rows, source_version=source, metric=k.METRIC, total=6))
+
+    def step(self, name):
+        phase = "early" if name == "E01" else "after" if name in ("replenished","N01-2","N01-5") else "mature"
+        trace = self.traces[phase]
+        data = self.world[phase]
+        sales, finance = "sales-supervisor", "finance-operator"
+        controls = [[key, "", val, False] for key, val in zip(("source","offer","rule"), k.GROUP.split("／"))]
+        row = dict(id=name, binding=self.binding, result="passed", assertions=k.PLAN[name],
+                   text=" ".join(k.PLAN[name]), missing=[], controls=controls, before=dict(outbox=[]), after=dict(outbox=[]))
+        trace["rows"].append(row)
+
+        def image(key, suffix):
+            path = self.root / (name+suffix+".png")
+            path.write_bytes(bytes.fromhex("89504e470d0a1a0a0000000d49484452000005a000000384")+name.encode())
+            row[key] = k.digest(path)
+
+        def get(response, actor=sales, path="metrics", mock=False, status=200, **params):
+            query = dict(period_start="2026-12-10", period_end="2026-12-11", mode="module_data", **params)
+            if mock:
+                query.update(period_start="2026-12-01", period_end="2027-01-01", mode="mock_reconciliation")
+            if path != "metrics":
+                query["as_of"] = k.CLOCKS[phase]
+            trace["http"].append(dict(step=name, actor=actor, path=self.api+path, method="GET", query=query,
+                correlation=str(len(trace["http"])), status=status, response=copy.deepcopy(response)))
+
+        image("png", "")
+        if phase == "after":
+            image("snapshot", "-snapshot")
+        if name in ("E01","N01-1","N01-3","N01-5"):
+            get(data["summary"])
+        if name == "N01-3":
+            image("heading", "-heading")
+            get(data["records"], sales, "metrics/rule_conversion_rate/records", group=k.GROUP, offset="0")
+            for record in data["records"]["records"]:
+                for ref in record["sources"]:
+                    row["text"] += " "+ref["id"]+" "+ref["version"]
+        elif name in ("E02","replenished","N01-2"):
+            get(data["economics"], finance, "service-economics")
+        elif name == "control":
+            mock = dict(source=dict(module="MOCK"))
+            get(dict(total_cost="800.01", contribution="4999.99", entries=[mock], allocations=[mock]*5,
+                     consolidated=dict(recognized="5800", collected="10200", refunded="300")),
+                finance, "service-economics", True)
+        elif name == "cost-drill":
+            ids = ["model-1","model-2","shared-study-1","ai-invoice-1","data-license-1","platform-invoice-1"]
+            row["text"] += " ".join(ids)
+            get(dict(records=[dict(numerator="248.35", denominator="2", sources=[dict(module="MOCK", id=i) for i in ids])]),
+                finance, "metrics/service_cost_per_customer/records", True, group="online_model", offset="0")
+        elif name == "restricted":
+            get(dict(can_view_economics=False, metrics=[dict(id="service_cost_per_customer", can_drill=False)]),
+                "service-agent", mock=True)
+        elif name == "denied":
+            for _ in range(2):
+                get(dict(code="ANALYTICS_ACCESS_DENIED"), "sales", status=403)
+        elif name in ("N01-4","conflict","unknown","recover","dispatch","N01-5"):
+            key = "unknown" if name == "recover" else name
+            version = 2 if key == "unknown" else 1
+            path = "improvements/submit"
+            payload = dict(proposal(), expected_version=version, idempotency_key=key)
+            result = dict(state="confirmed", work_id="work-"+key)
+            if name == "dispatch":
+                path = "data-gaps/dispatch"
+                payload = dict(k.BASE, scope="economics", module="M14", owner_id="owner",
+                               gap_summary="補同期成本清冊", expected_version=1, idempotency_key=key)
+            if name == "N01-5":
+                path = "improvements/compare"
+                payload = dict(work_id="work-N01-4", as_of=k.CLOCKS["after"])
+                result = dict(payload, state="comparable", comparable=True, metric=k.METRIC, unit="ratio",
+                              baseline_value="0", followup_value="0", delta="0", reasons=[])
+                row["comparison"] = row["text"] = "可比較 · 基期 0 → 觀察期 0 留存 客訴 退款 貢獻"
+            if name in ("dispatch","N01-4","unknown"):
+                row["after"]["outbox"].append(key)
+            if name == "conflict":
+                result = dict(code="CONFLICT")
+            elif name != "unknown":
+                row["text"] += " "+result["work_id"]
+            self.posts[name] = dict(step=name, method="POST", path=self.api+path, actor=finance if name=="dispatch" else sales,
+                key=key, match=f'"{version}"', body=json.dumps(payload), status=409 if name=="conflict" else 200,
+                lost=name=="unknown", response=result)
+            trace["http"].append(self.posts[name])
+
+    def verify(self):
+        k.save(self.root/"world.json", self.world)
+        for phase, trace in self.traces.items():
+            k.save(self.root/(phase+".json"), trace)
+        path = self.root/"receipt.json"
+        k.save(path, dict(binding=self.binding, files=k.files(self.root),
+                          rows=[row for trace in self.traces.values() for row in trace["rows"]]))
+        return k.verify(self.root, self.binding, k.digest(path))[1]
+
+    def test_complete(self):
+        self.assertEqual(len(k.PLAN), 16)
+        self.assertIs(self.verify(), True)
+
+    def reject(self, obj, **changes):
+        original = obj.copy()
+        with self.subTest(change=changes):
+            try:
+                obj.update(changes)
+                with self.assertRaises(ValueError):
+                    self.verify()
+            finally:
+                obj.clear()
+                obj.update(original)
+
+    def test_write_scopes(self):
+        for step in ("dispatch","N01-4"):
+            post = self.posts[step]
+            body = json.loads(post["body"])
+            for key in k.BASE:
+                changed = copy.deepcopy(body)
+                (changed if step == "dispatch" else changed["selection"])[key] = k.BASE[key].replace("2026","2025")
+                self.reject(post, body=json.dumps(changed))
+        for key, value in (("metric","renewal_rate"), ("group","S05"), ("record_id","g")):
+            self.reject(post, body=json.dumps(dict(body, selection=dict(body["selection"], **{key:value}))))
+        for key in ("module","observe_from","observe_until"):
+            self.reject(post, body=json.dumps(dict(body, **{key:"M13" if key=="module" else "2026-12-26"})))
+
+    def test_comparison(self):
+        post = self.posts["N01-5"]
+        self.reject(post, actor="finance-operator")
+        created = self.posts["N01-4"]
+        wrong = json.loads(created["body"])
+        wrong["selection"].update(metric="renewal_rate", group="S05")
+        post["response"]["metric"] = "renewal_rate"
+        self.reject(created, body=json.dumps(wrong))
+        post["response"]["metric"] = k.METRIC
+        old = dict(json.loads(post["body"]), as_of=k.CLOCKS["mature"])
+        self.reject(post, body=json.dumps(old), response=dict(post["response"], **old))
+        for key, value in (("metric","renewal_rate"), ("unit","TWD"), ("as_of",k.CLOCKS["mature"]),
+                           ("work_id","other"), ("followup_value","1"), ("policy_state","approved")):
+            self.reject(post["response"], **{key:value})
+        obs = self.world["after"]["observation"]
+        self.reject(obs["records"], metric_version="other")
+        self.reject(obs["records"], source_version="other")
+        self.reject(obs["records"]["records"][0], id="a")
+        self.reject(obs["records"]["records"][0]["sources"][0], version="S01@2.1")
+        self.reject(obs["economics"], policy_state="approved")
+        for key in ("entries","allocations"):
+            self.reject(obs["economics"][key][0]["source"], module="MOCK")
+            self.reject(obs["economics"][key][0]["source"], version="")
+            self.reject(obs["economics"][key][0]["source"], at="2027-01-01T00:00:00Z")
