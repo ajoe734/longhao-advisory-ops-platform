@@ -955,10 +955,12 @@ class ReportSignatureService:
             if request.provider_transaction_id is None:
                 # A callback may precede create_session's return. Keep the assertion,
                 # but only the create result or a request-specific lookup may bind it.
-                if verification_result == "verified":
-                    return hold_success("signature_session_unconfirmed")
-                raise DependencyUnavailableError(
+                pending = DependencyUnavailableError(
                     "the signing request has no confirmed provider session yet", code="signature_session_unconfirmed")
+                if verification_result != "verified":
+                    raise pending
+                hold_success(pending.code)
+                return _Outcome({}, 503, "signature_request", request.id, request.version, pending)
 
             def quarantine(reason_code: str, *, isolate: bool = True) -> _Outcome:
                 if isolate:
@@ -1390,6 +1392,11 @@ class ReportSignatureService:
                         )
                 return prior, True
             outcome = mutate(state)
+            if (operation == "receive_analyst_signature" and outcome.error
+                    and outcome.error.code == "signature_session_unconfirmed"):
+                # Commit the observation and its rejection audit. The callback itself
+                # has not completed, so the adapter can retry with the same key.
+                return outcome, False
             self._record_audit(
                 state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
                 correlation_id, outcome.error.code if outcome.error else "succeeded", outcome.error.code if outcome.error else None,

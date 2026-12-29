@@ -2850,10 +2850,10 @@ def test_review_early_success(desk, monkeypatch, lost, case):
         early.update(id=kw["signature_request_id"], provider_session_ref=ref)
         with monkeypatch.context() as patch:
             patch.setattr(desk, "client", other)
-            try:
-                assert desk.answer(version, early, **({"bundle_manifest_sha256": "f"*64} if case == "digest" else {})) == "quarantined"
-            except AssertionError as exc:
-                assert "signature_session_unconfirmed" in str(exc)
+            with pytest.raises(AssertionError, match="signature_session_unconfirmed"):
+                desk.answer(version, early, **({"bundle_manifest_sha256": "f" * 64} if case == "digest" else {}))
+            pending, = desk.world.modules["M07"].repository.snapshot().signature_requests.values()
+            assert pending.provider_transaction_id is None
         if lost:
             from modules.report_signature.domain import DependencyUnavailableError
             raise DependencyUnavailableError("lost")

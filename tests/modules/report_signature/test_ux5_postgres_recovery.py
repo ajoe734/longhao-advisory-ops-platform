@@ -1761,8 +1761,12 @@ def test_callback_after_crash_never_reopens_signing_for_a_second_session(pg):
     with pytest.raises(ConflictError):
         restarted.sign(version, "sign-after-crash", expected=5)
     state = restarted.repository.snapshot()
-    assert state.signature_requests == {(TENANT, original.id): original}
+    pending, = state.signature_requests.values()
+    assert pending.id == original.id and pending.status == "pending" and pending.provider_transaction_id is None
+    assert pending.version == original.version + 1
     assert state.versions[TENANT, version["id"]].status == "signature_pending"
+    for table in ("core.idempotency_record", "report.command_response"):
+        before[table] += 1  # One pending provider assertion, no final callback receipt.
     assert restarted.provider.opened == [] and _counts(pg) == before
 
     # The abandoned reservation ends in manual reconciliation; the callback cannot close it afterwards.
@@ -1888,7 +1892,9 @@ def test_pending_success_survives_restart(pg, monkeypatch, case):
         handle = make(**fields)
         wire = {"id": fields["signature_request_id"], "provider_session_ref": handle.provider_transaction_id}
         changes = {"bundle_manifest_sha256": "f" * 64} if case == "early_digest" else {}
-        assert first.callback(wire, version, **changes).data["status"] == "quarantined"
+        with pytest.raises(DependencyUnavailableError) as pending:
+            first.callback(wire, version, **changes)
+        assert pending.value.code == "signature_session_unconfirmed"
         return handle
 
     def offline(*args):
