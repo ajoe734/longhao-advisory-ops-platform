@@ -184,6 +184,51 @@ def check_request(request):
             request["response_sha256"], "result digest")
 
 
+def check_research(row, name, sample):
+    request = row["request"]
+    result = request["result"]
+    visible = row["visible"]
+    if name == "researchDenied":
+        require(request["status"] == 403 and result["code"] == "DECISION_ACCESS_DENIED"
+                and result["correlation_id"] in visible and "請洽授權人員接手" in visible
+                and not any(sample[k] in visible + json.dumps(result) for k in ("snapshot", "decision", "customer")),
+                "research access denial")
+        return
+    require(result["id"] == sample["case"] and result["event"]["event_id"] == sample["decision"]
+            and result["member_binding"]["customer_id"] == sample["customer"]
+            and result["member_binding"]["profile_version"] == sample["profile"], "decision identity")
+    if name in ("snapshot", "supported"):
+        require(result["member_binding"]["source_snapshot_id"] == sample["snapshot"], "decision snapshot")
+    if name == "supported":
+        require(any(r["report_version_id"] == sample["shared_report"] and r["support"]["direction"] == "long"
+                    for r in result["formal_research"]), "shared research")
+    if name in ("unsupported", "changed"):
+        query = row["source"]
+        check_request(query)
+        status = query["result"]
+        require(query["path"] == request["path"] + "/source-status" and query["method"] == "GET"
+                and query["status"] == 200 and status["decision_case_id"] == sample["case"]
+                and status["case_version"] == result["version"], "source query")
+        if name == "unsupported":
+            require(not result["formal_research"] and "supplement" in result["allowed_actions"]
+                    and "方向與本次決策相反" in visible
+                    and any(r["report_version_id"] == sample["shared_report"] and "方向與本次決策相反" in r["reasons"]
+                            for r in status["excluded_research"]), "excluded research")
+        else:
+            labels = dict(changed="來源綁定已變更", expired="來源已過期", withdrawn="來源已撤銷")
+            state = status["source"]["state"]
+            require(state in labels and labels[state] in visible
+                    and not {"supplement", "link_research"}.intersection(result["allowed_actions"]), "stale source")
+    if name == "revision":
+        base, revised = sample["revision_base"], sample["revision_result"]
+        require(sample["revision_origin"] == "synthetic_servant_input" and result["review_case_id"] == sample["review"]
+                and result["candidate_id"] == base["external_id"]
+                and revised["external_id"] == "synthetic-" + sample["revision"]
+                and revised["checksum_sha256"] != base["checksum_sha256"] and len(sample["diff_summary"]) == 2
+                and all(value and value in visible for value in
+                        (base["external_id"], revised["external_id"], *sample["diff_summary"])), "revision comparison")
+
+
 def check_step(folder, b, case, step, sample):
     key = case + "." + step.name
     row = read(folder / (key + ".json"))
@@ -197,7 +242,7 @@ def check_step(folder, b, case, step, sample):
     request = row["request"]
     check_request(request)
     require(request["method"] == step.method and request["path"] == step.path.format(**sample)
-            and request["status"] in ((403, 404) if step.name == "researchDenied" else (200,)), key)
+            and request["status"] == (403 if step.name == "researchDenied" else 200), key)
     before, after = row["before"], row["after"]
     require(type(before) is int and before > 0 and type(after) is int, "workspace version")
     result = request["result"]
@@ -208,6 +253,15 @@ def check_step(folder, b, case, step, sample):
                 and result["verified_execution"] is None and result["net_profit_minor"] is None, key)
     if step.name in ("noService", "denied"):
         require(result["items"] == [], key)
+    if step.name == "noService":
+        require(f'契約 {sample["contract"]} · 授權第 {sample["authorization_version"]} 版' in row["withdrawal"], key)
+    if step.name == "active" and "09-A-" in case:
+        require(result["portfolio"]["agent_ref"] == sample["agent_ref"], "confirmed agent")
+    if step.name == "private" and case.endswith("10-A-N01"):
+        require(result["portfolio"]["source_snapshot_id"] == sample["snapshot"] and len(result["decisions"]) == 1
+                and all(result["decisions"][0][field] == sample[key] for field, key in
+                        (("decision_id", "decision"), ("report_version_id", "report"), ("publication_id", "publication"))),
+                "private delivery")
     if step.screen != R and step.name not in ("noService", "denied"):
         initial = row["initial"]
         check_request(initial)
@@ -215,10 +269,8 @@ def check_step(folder, b, case, step, sample):
                 and initial["status"] == 200 and initial["result"]["version"] == before
                 and initial["result"]["contract_id"] == sample["contract"]
                 and initial["result"]["customer_id"] == sample["customer"], key)
-    if step.screen == R and step.name != "researchDenied":
-        require(result["id"] == sample["case"] and result["event"]["event_id"] == sample["decision"], key)
-        if step.name == "snapshot":
-            require(result["member_binding"]["source_snapshot_id"] == sample["snapshot"], key)
+    if step.screen == R:
+        check_research(row, step.name, sample)
     if step.method == "POST":
         check_request(row["readback"])
         require(result["contract_id"] == sample["contract"] and result["version"] == after
@@ -249,7 +301,13 @@ def check_case(folder, b, case):
                 and sample["request"], "reference recovery")
     if "UC-10-" in case:
         require(all(sample[k] for k in ("case", "decision", "snapshot")), "empty decision")
-    if case.endswith("10-B-N01"):
+    if case.endswith(("10-A-N01", "10-A-E01")):
+        require(sample["research_origin"] == "synthetic_research_input" and sample["shared_report"], "research input")
+    if case.endswith("10-A-N01"):
+        require(sample["origin"] == "synthetic_member_input" and sample["access_origin"] == "synthetic_report_eligibility"
+                and sample["report"] and sample["report"] != sample["shared_report"] and sample["publication"]
+                and sample["linked_report"] == sample["shared_report"], "private research input")
+    if case.endswith(("10-A-N01", "10-B-N01")):
         require(sample["consumer"] is True, "missing publication consumer")
     require(row["effects"] == {"signatures": 0, "publications": 0, "sent": 0} and not row["failures"], case)
     version = sample["version"]

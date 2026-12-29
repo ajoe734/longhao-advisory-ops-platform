@@ -113,7 +113,7 @@ export function privateRow(data, s) {
   return row;
 }
 
-export async function inspectEmpty(panel, name, s) {
+export async function inspectEmpty(panel, name, s, current) {
   const empty = panel.getByText("目前沒有可檢視的親帶契約。", { exact: true });
   await empty.waitFor();
   const withdrawal = 'section[aria-labelledby="member-withdrawal-heading"]';
@@ -121,6 +121,7 @@ export async function inspectEmpty(panel, name, s) {
     const retained = panel.locator(withdrawal + " li p")
       .filter({ hasText: `契約 ${s.contract} · 授權第 ${s.authorization_version} 版` });
     await retained.waitFor();
+    current.withdrawal = await retained.innerText();
     const revoke = panel.locator(withdrawal + " li button").filter({ hasText: "撤回這筆授權" });
     await revoke.waitFor();
     assert.ok(await revoke.isEnabled());
@@ -142,6 +143,12 @@ export async function sourceLabel(page, state) {
     .filter({ hasText: labels[state] });
   await target.waitFor();
   return target;
+}
+
+export function checkComparison(shown, s) {
+  for (const value of [s.revision_base.external_id, s.revision_result.external_id,
+    "修訂狀態：completed", "重大差異，待人工接受", ...s.diff_summary])
+    assert.ok(shown.includes(value), "missing original, revision or diff");
 }
 
 export async function inspectResearch(page, name, s, current) {
@@ -191,10 +198,7 @@ export async function inspectResearch(page, name, s, current) {
     // S10.1 must actually surface the M06 comparison for this decision.
     const compare = page.locator('.decision-detail [aria-labelledby="revision-compare-title"]');
     await compare.waitFor();
-    const shown = await compare.innerText();
-    for (const value of [s.revision_base.external_id, s.revision_result.external_id,
-      "修訂狀態：completed", "重大差異，待人工接受", ...s.diff_summary])
-      assert.ok(shown.includes(value), "missing original, revision or diff");
+    checkComparison(await compare.innerText(), s);
     return compare;
   }
   assert.equal(data.member_binding.source_snapshot_id, s.snapshot);
@@ -511,7 +515,7 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
         assert.equal(data.status, "service_inactive");
         assert.ok(!data.allowed_actions.includes("bind_member_portfolio_source"));
         return panel.getByText(/沒有專屬服務：/);
-      case "denied": case "noService": return inspectEmpty(panel, name, s);
+      case "denied": case "noService": return inspectEmpty(panel, name, s, current);
       case "wrongRecipient":
         assert.deepEqual(data.decisions, []);
         assert.ok(!(await panel.innerText()).includes(s.wrong));

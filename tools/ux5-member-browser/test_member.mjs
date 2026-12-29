@@ -93,7 +93,33 @@ test("cost gaps, new versions and a reversal are checked against actual result f
 if (process.argv.includes("--dom")) {
   const { readFileSync } = await import("node:fs");
   const { matchingWindow, script, until, button } = await import("../../apps/admin/tests/matching-host.mjs");
-  const { inspectEmpty, inspectResearch, inspectSupported, sourceLabel } = await import("./member.mjs");
+  const { checkComparison, inspectEmpty, inspectResearch, inspectSupported, sourceLabel } = await import("./member.mjs");
+
+  // The M06 component has a projection contract, but the base S10.1 route does
+  // not mount it. Render it in isolation. Never insert this into the tested app.
+  async function isolatedComparison(win, request, sample) {
+    const { createRequire } = await import("node:module");
+    const { fileURLToPath } = await import("node:url");
+    const admin = new URL("../../apps/admin/", import.meta.url);
+    const load = createRequire(new URL("package.json", admin));
+    const [bundle] = await load("vite").build({
+      root: fileURLToPath(admin), logLevel: "error",
+      define: { "process.env.NODE_ENV": JSON.stringify("production") },
+      build: { write: false, sourcemap: false, lib: {
+        entry: "src/features/agora_review/RevisionCompare.tsx", formats: ["iife"], name: "Comparison",
+      } },
+    });
+    const { RevisionCompare } = win.eval(bundle.output.find(item => item.type === "chunk").code + "\nComparison");
+    const value = { ...request, state: "completed", significant_diff: true, diff_summary: sample.diff_summary,
+      result_artifact_ref: sample.revision_result, result_content_sha256: sample.revision_result.checksum_sha256 };
+    const markup = load("react-dom/server").renderToStaticMarkup(
+      load("react").createElement(RevisionCompare, { state: { kind: "ready", value } }));
+    const root = win.document.createElement("div");
+    root.innerHTML = markup;
+    const shown = root.querySelector('[aria-labelledby="revision-compare-title"]').textContent;
+    checkComparison(shown, sample);
+    assert.throws(() => checkComparison(shown.replace(sample.diff_summary[1], ""), sample));
+  }
 
   // The small subset used by the shared observations. Resolve against the live React
   // tree on every access, including after a select changes the available controls.
@@ -112,7 +138,10 @@ if (process.argv.includes("--dom")) {
         assert.equal(node.value, value);
       }
       return {
-        waitFor: async () => { await until(() => query().length); one(); },
+        waitFor: async () => {
+          await until(() => query().length).catch(() => assert.fail("missing " + description));
+          one();
+        },
         filter: ({ hasText }) => locate(() => query().filter(node => node.textContent.includes(hasText)), hasText),
         innerText: () => one().textContent, count: () => query().length,
         isEnabled: () => !one().matches(":disabled"),
@@ -132,7 +161,7 @@ if (process.argv.includes("--dom")) {
     };
   }
 
-  for (const { name, role, sample, responses, path } of JSON.parse(readFileSync(0, "utf8"))) {
+  for (const { name, role, sample, responses, path, request } of JSON.parse(readFileSync(0, "utf8"))) {
     test("compiled admin with FastAPI " + name, async t => {
       const empty = name === "noService" || name === "denied";
       const hash = empty ? "/entitlements" : "/research/candidates/decision-inbox?case=" + sample.case;
@@ -172,11 +201,17 @@ if (process.argv.includes("--dom")) {
       }
       const panel = doc.querySelector("#ux4-12");
       const observe = async () => {
-        const target = empty ? await inspectEmpty(scope(panel), name, sample)
+        const target = empty ? await inspectEmpty(scope(panel), name, sample, current)
           : await inspectResearch(scope(doc), name, sample, current);
         await target.waitFor();
       };
-      if (name === "supported") {
+      if (name === "revision") {
+        assert.equal(request.id, sample.revision);
+        assert.equal(request.review_case_id, sample.review);
+        if (doc.querySelector('.decision-detail [aria-labelledby="revision-compare-title"]')) await observe();
+        else await assert.rejects(observe(), /missing .*revision-compare-title/);
+        await isolatedComparison(win, request, sample);
+      } else if (name === "supported") {
         if (!current.request.result.member_binding.source_snapshot_id) {
           await assert.rejects(observe(), { code: "ERR_ASSERTION" });
           await (await inspectSupported(scope(doc), sample, current.request.result)).waitFor();
