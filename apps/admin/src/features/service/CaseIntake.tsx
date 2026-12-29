@@ -43,7 +43,6 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
   const original = pending?.command;
   const [category, setCategory] = useState<CaseCategory>(original?.category ?? "billing");
   const [origin, setOrigin] = useState<ServiceOrigin | "">(original?.origin ?? "");
-  const [activity, setActivity] = useState(original?.body.activity_id ?? "");
   const [error, setError] = useState("");
   const locked = !!pending;
   const busy = pending?.phase === "sending";
@@ -59,7 +58,6 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
         setRevision(value => value + 1);
         setCategory("billing");
         setOrigin("");
-        setActivity("");
       }
     }
     session.listeners.add(receive);
@@ -74,7 +72,7 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
     session.listeners.forEach(receive => receive(created));
   }
   const advisory = !!origin;
-  const contractRequired = origin === "contract_service" || origin === "annual_review";
+  const contractRequired = origin === "contract_service";
   return <details className="panel">
     <summary>受理新案件</summary>
     <form key={revision} className="ux-service-form" onSubmit={async (event) => {
@@ -91,8 +89,8 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
           ...(contractRequired || origin === "professional_request" || (!advisory && value("contract")) ? { contract_id: value("contract") || null } : {}),
           ...(origin === "consented_event_followup" ? {
             contact_consent_id: value("consent"),
-            ...(value("activity") ? { activity_id: value("activity") } : {}),
-            ...(value("source") || !value("activity") ? { original_content_asset_id: value("source") } : {}),
+            activity_id: value("activity"),
+            ...(value("source") ? { original_content_asset_id: value("source") } : {}),
           } : {}),
           ...(!advisory && value("delivery") ? { delivery_id: value("delivery") } : {}),
           ...(!advisory && value("payment") ? { payment_id: value("payment") } : {}),
@@ -126,7 +124,7 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
     }}>
       <label>來源<select disabled={locked} value={origin} onChange={(event) => setOrigin(event.target.value as ServiceOrigin | "")}>
         <option value="">行政客服</option>
-        {Object.entries(SERVICE_ORIGINS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        {Object.entries(SERVICE_ORIGINS).filter(([key]) => key !== "annual_review").map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
       {!advisory && <label>客服分類<select disabled={locked} value={category} onChange={(event) => setCategory(event.target.value as CaseCategory)}>
         {SUPPORT_CATEGORIES.map(key => <option key={key} value={key}>{CATEGORY[key]}</option>)}
@@ -141,8 +139,8 @@ function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Sessi
       {(contractRequired || origin === "professional_request" || !advisory) && <label>契約 ID<input name="contract" disabled={locked} defaultValue={original?.body.contract_id ?? undefined} required={contractRequired} /></label>}
       {origin === "consented_event_followup" && <>
         <label>聯絡同意記錄 ID<input name="consent" disabled={locked} defaultValue={original?.body.contact_consent_id ?? undefined} required /></label>
-        <label>會員活動 ID<input name="activity" value={activity} onChange={event => setActivity(event.target.value)} disabled={locked} /></label>
-        <label>活動來源證據 ID<input name="source" disabled={locked} defaultValue={original?.body.original_content_asset_id ?? undefined} required={!activity.trim()} /></label>
+        <label>會員活動 ID<input name="activity" defaultValue={original?.body.activity_id ?? undefined} required disabled={locked} /></label>
+        <label>活動來源證據 ID（選填）<input name="source" disabled={locked} defaultValue={original?.body.original_content_asset_id ?? undefined} /></label>
       </>}
       {!advisory && <>
         <label>原交付 ID（選填）<input name="delivery" disabled={locked} defaultValue={original?.body.delivery_id ?? undefined} /></label>

@@ -179,15 +179,19 @@ test("queue remount restores consent evidence only for the original API without 
   const ui = await mount(t, http);
   const origin = ui.host.querySelector("select");
   await act(async () => {
+    assert.equal(origin.querySelector('option[value="annual_review"]'), null);
     origin.value = "consented_event_followup";
     origin.dispatchEvent(new window.Event("change", { bubbles: true }));
   });
   const fields = {
     customer: "00000000-0000-4000-8000-000000000002",
     consent: "00000000-0000-4000-8000-000000000003",
+    activity: "00000000-0000-4000-8000-000000000005",
     source: "00000000-0000-4000-8000-000000000004",
     priority: "urgent", channel: "phone",
   };
+  assert.ok(ui.field("activity").validity.valueMissing);
+  assert.equal(ui.field("source").required, false);
   for (const [name, value] of Object.entries(fields)) ui.field(name).value = value;
   await ui.submit();
   await ui.render(null);
@@ -208,6 +212,7 @@ test("queue remount restores consent evidence only for the original API without 
   assert.equal(http.posts.length, 2);
   assert.deepEqual(http.posts[1], http.posts[0]);
   const body = JSON.parse(http.posts[1].body);
+  assert.equal(body.activity_id, fields.activity);
   assert.equal(body.contact_consent_id, fields.consent);
   assert.equal(body.original_content_asset_id, fields.source);
   assert.equal(body.customer_id, fields.customer);
