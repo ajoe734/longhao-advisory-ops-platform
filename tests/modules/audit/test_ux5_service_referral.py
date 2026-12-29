@@ -3460,3 +3460,57 @@ def test_cross_batch_target_queue_mutation_conflicts_consistently_with_batch_and
         )
     assert (c4_err.value.status, c4_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
     assert plan.store_snapshot() == snap_before_c4
+
+
+@with_m13
+@pytest.mark.parametrize("action", ["escalated", "reopened"])
+def test_referral_reads_preserve_service_metrics(action):
+    from modules.analytics.domain import Period
+    from modules.analytics.module_facts import ModuleFacts, _reconstruct_m13_case_at_cutoff
+
+    m13 = RealM13Fixture()
+    case = m13.create_case()
+    cid = case["id"]
+    current, _ = m13.escalate_complaint(cid, case["version"])
+    if action == "reopened":
+        current, _ = m13.resolve_and_reopen(cid)
+    referrals = ReferralPlan(M13ServiceCaseQueryAdapter(m13.service)).referrals
+    period = Period(m13.now.date() - timedelta(days=1), m13.now.date() + timedelta(days=2), m13.now)
+
+    def metrics():
+        state = m13.m13_snapshot()
+        item = state.cases[m13.tenant, cid]
+        history = _reconstruct_m13_case_at_cutoff(state, m13.tenant, item, period.as_of)
+        return (history, ModuleFacts._complaints(state, m13.tenant, period),
+                ModuleFacts._first_contact_resolution(state, m13.tenant, period))
+
+    baseline = metrics()
+    version = current["version"]
+    status = "assigned" if action == "escalated" else "reopened"
+    assert baseline[0] == (version, version, status, "complaint")
+    complaint, = baseline[1].samples
+    assert (complaint.state, complaint.outcome) == ("observed", "complaint")
+    if action == "reopened":
+        resolution, = baseline[2].samples
+        assert resolution.context["case_state"] == status
+        assert resolution.context["category"] == "complaint"
+
+    def verify_read(offset):
+        reads = m13.m13_snapshot().audit_events[offset:]
+        assert any(row.action == "m13.get_audit_referral_events" and row.result == "succeeded"
+                   and row.aggregate_id == cid and row.aggregate_version == version
+                   and row.actor_id == str(DUAL_ROLE_LEAD.actor_id) for row in reads)
+        assert metrics() == baseline
+
+    offset = len(m13.m13_snapshot().audit_events)
+    inspection = referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    verify_read(offset)
+    candidate, = [row for row in inspection["candidates"] if row["action"] == action]
+    for replayed in (False, True):
+        offset = len(m13.m13_snapshot().audit_events)
+        result = referrals.receive_referral(
+            DUAL_ROLE_LEAD, case_id=cid, source_event_id=candidate["source_event_id"],
+            idempotency_key="metrics-receive-001",
+        )
+        assert result.replayed is replayed
+        verify_read(offset)

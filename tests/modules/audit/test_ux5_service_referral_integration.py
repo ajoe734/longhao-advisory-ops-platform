@@ -51,6 +51,8 @@ if not PATCHED:
                        env=env, cwd=checkout, check=True)
         cases = {row.attrib["name"]: row for row in ElementTree.parse(checkout / "referrals.xml").iter("testcase")}
         required = ["test_mounted_routes", "test_failures_and_recovery", "test_notice_consumers",
+                    "test_referral_reads_preserve_service_metrics[escalated]",
+                    "test_referral_reads_preserve_service_metrics[reopened]",
                     "test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests"]
         if os.environ.get("GITHUB_ACTIONS") == "true":
             required.extend(["test_referral_migration", "test_postgres_restart"])

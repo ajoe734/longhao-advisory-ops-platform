@@ -2842,3 +2842,11 @@ index 0000000000000000000000000000000000000000..b2026cc0a3d8ff8e05278da9982ef30e
 +        or payload["case_id"] != envelope["aggregate_id"]
 +    ):
 +        raise error("support notice identity mismatch", code="event_schema_invalid")
+diff --git a/apps/api/src/modules/analytics/module_facts.py b/apps/api/src/modules/analytics/module_facts.py
+index 9fad0762..113cce74 100644
+--- a/apps/api/src/modules/analytics/module_facts.py
++++ b/apps/api/src/modules/analytics/module_facts.py
+@@ -59,2 +59,3 @@ M13_READ_ONLY_AUDIT_ACTIONS = frozenset({
+     "get_service_case",
++    "get_audit_referral_events",
+     "list_service_cases",
