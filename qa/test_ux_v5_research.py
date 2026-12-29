@@ -1713,7 +1713,8 @@ def test_retry_readability_rejects_changed_digest(desk, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("failure", [1, 2], ids=["prepare", "send"])
-@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked", "bundle", "source", "missing", "linked_missing", "asset", "linked_asset", "digest_gap", "linked_digest_gap", "evidence_gap"])
+@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked", "bundle", "source", "missing", "linked_missing", "asset", "linked_asset",
+                                    "digest_gap", "linked_digest_gap", "evidence_gap", "scope_recheck_gap"])
 def test_dispatch_dependency_retry(desk, monkeypatch, failure, method):
     _check_readability_fault(desk, monkeypatch, failure, timeout=True, method=method)
 
@@ -1804,9 +1805,20 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
             jobs_at_fault.extend(jobs)
             if fault.endswith("_gap"):
                 assets = desk.world.service("M07", "service").assets
-                key = target.evidence_snapshot_asset_ids[-1] if fault == "evidence_gap" else target.report_asset_id
+                key = target.report_asset_id if fault in {"digest_gap", "linked_digest_gap"} else target.evidence_snapshot_asset_ids[-1]
+                original_digest = assets.sha256_of
+                checks = 0
+
+                def intermittent_digest(tenant, asset_id):
+                    nonlocal checks
+                    if (tenant, asset_id) == (target.tenant_id, key):
+                        checks += 1
+                        if checks == (2 if fault == "scope_recheck_gap" else 1):
+                            return None
+                    return original_digest(tenant, asset_id)
+
                 with monkeypatch.context() as outage:
-                    outage.delitem(assets._assets, (target.tenant_id, key))
+                    outage.setattr(assets, "sha256_of", intermittent_digest)
                     return read(*args)
             if fault in {"asset", "linked_asset"}:
                 with monkeypatch.context() as outage:
