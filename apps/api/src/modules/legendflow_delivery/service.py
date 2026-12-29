@@ -1350,6 +1350,15 @@ class LegendflowDeliveryService:
                     return None
                 if unavailable:
                     dead = self._fail_job(job, unavailable, checked_at)
+                    if dead:
+                        # No send was started. Surface exhaustion to S07.2 and the
+                        # existing supervised redrive without inventing a provider attempt.
+                        message = state.deliveries[tenant_id, job.message_id]
+                        message.status = "failed"
+                        message.last_error_code = unavailable
+                        message.version += 1
+                        message.updated_at = checked_at
+                        self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=checked_at)
                     return JobOutcome(job.id, job.message_id, "dead_letter" if dead else "unknown")
                 if reason or entitlement.valid_until <= checked_at:
                     message = state.deliveries[tenant_id, job.message_id]
