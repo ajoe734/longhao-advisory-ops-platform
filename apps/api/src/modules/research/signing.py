@@ -21,7 +21,7 @@ from modules.report_signature.domain import ActorContext, DomainError, canonical
 from modules.report_signature.signing import SigningDesk, unresolved_conflict
 
 from .artifacts import metadata
-from .service import PUBLICATION_SCOPE, ResearchWorkbench
+from .service import PUBLICATION_SCOPE, ResearchWorkbench, matches_advice
 
 # M08 job results in words a person can act on, and who acts.
 PUBLISH_BLOCKS = {
@@ -359,8 +359,11 @@ class ReplacedPackageGuard:
 
     def verify(self, tenant_id: str, report_version_id: str, recommendation_version_id: str, expected_content_sha256: str):
         version = self._world.modules["M07"].repository.read(lambda state: state.versions.get((tenant_id, report_version_id)))
-        published = self._world.modules["M08"].repository.read(
-            lambda state: (tenant_id, recommendation_version_id) in state.publications_by_version)
+        published, advice = self._world.modules["M08"].repository.read(lambda state: (
+            (tenant_id, recommendation_version_id) in state.publications_by_version,
+            state.versions.get((tenant_id, recommendation_version_id))))
+        if version is not None and not matches_advice(self._world, version, advice):
+            raise PublicationNotFound("advice differs from the signed scope")
         if version is not None and not published and (
                 replaced_package(self._world, version) or decision_stop(self._world, version)):
             raise PublicationNotFound("the signed package is no longer eligible for publication")
@@ -373,7 +376,8 @@ def bundle_ready(world: SyntheticWorld, version) -> bool:
         return False
     bundles, tenant = world.service("M08", "report_bundles"), version.tenant_id
     content = world.modules["M08"].repository.read(lambda state: {
-        key: state.versions[tenant, key].content_sha256 for key in version.recommendation_version_ids if (tenant, key) in state.versions})
+        key: row.content_sha256 for key in version.recommendation_version_ids
+        if (row := state.versions.get((tenant, key))) and matches_advice(world, version, row)})
     if bundles is None or not content or set(content) != set(version.recommendation_version_ids):
         return False
     try:

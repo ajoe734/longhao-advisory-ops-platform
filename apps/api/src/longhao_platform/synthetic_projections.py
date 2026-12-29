@@ -506,6 +506,7 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
     from modules.decision.research_port import DecisionResearchPort
     from modules.publication.audience import resolve_signed_audience
     from modules.report_signature.domain import canonical_hash
+    from modules.research.service import matches_advice
 
     payload = envelope["payload"]
     bundles = world.service("M08", "report_bundles")
@@ -536,6 +537,8 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
         and report_id in v.supporting_report_version_ids and report.source_candidate_id == v.source_candidate_id
     ])
     for version, series in versions:
+        if not matches_advice(world, report, version):
+            continue
         if report.decision_scope and series.strategy_scope_ref != f"{audience.kind}:{audience.portfolio_ref}":
             continue
         if not any(text["channel"] == "legendflow" and version.id in text["recommendation_version_ids"]

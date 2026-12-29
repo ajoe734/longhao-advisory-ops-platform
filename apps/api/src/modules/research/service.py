@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from threading import RLock
@@ -94,6 +94,34 @@ class MemberAssets:
                                                      separators=(",", ":"), default=str),
         )
         return manifest.asset_id, manifest.sha256
+
+
+def matches_advice(world: SyntheticWorld, report, advice) -> bool:
+    """Compare the synthetic M08 record with the scope stored for the formal version."""
+    if (not advice or advice.tenant_id != report.tenant_id or advice.id not in report.recommendation_version_ids
+            or advice.source_candidate_id != report.source_candidate_id or report.id not in advice.supporting_report_version_ids
+            or report.evidence_snapshot_asset_ids != report.bundle_manifest.get("evidence_snapshot_asset_ids")):
+        return False
+    scopes = [asset for key in report.evidence_snapshot_asset_ids
+              if (asset := world.assets.get(key)) and asset.label == PUBLICATION_SCOPE]
+    if not scopes:
+        return not report.supersedes_version_id  # Legacy direct M07 reports have no intake draft.
+    if len(scopes) != 1:
+        return False
+    asset = scopes[0]
+    assets = world.service("M07", "service").assets
+    if not assets.sha256_of(report.tenant_id, asset.asset_id) == asset.sha256 == sha256(asset.content.encode()).hexdigest():
+        return False
+    try:
+        terms = json.loads(asset.content)
+        return (terms["draft_report_version_id"] == report.supersedes_version_id
+                and terms["draft_report_content_sha256"] == report.report_content_sha256
+                and terms["recommendation_action"] == advice.action
+                and datetime.fromisoformat(terms["valid_from"]) == report.valid_from == advice.valid_from
+                and datetime.fromisoformat(terms["valid_until"]) == report.valid_until == advice.valid_until
+                and canonical_hash({"tenant_id": report.tenant_id, "content": terms["rationale"]}) == advice.content_sha256)
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 class ResearchWorkbench:
@@ -327,7 +355,7 @@ class ResearchWorkbench:
             return all(
                 (row := state.versions.get((version.tenant_id, key))) is not None
                 and (row.tenant_id, row.id, row.source_candidate_id) == (version.tenant_id, key, version.source_candidate_id)
-                and version.id in row.supporting_report_version_ids
+                and matches_advice(self.world, version, row)
                 for key in ids
             )
 

@@ -1713,7 +1713,7 @@ def test_retry_readability_rejects_changed_digest(desk, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("failure", [1, 2], ids=["prepare", "send"])
-@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked"])
+@pytest.mark.parametrize("method", ["get", "permits", "current", "report_readable", "grant", "linked", "bundle", "source", "missing", "linked_missing"])
 def test_dispatch_dependency_retry(desk, monkeypatch, failure, method):
     _check_readability_fault(desk, monkeypatch, failure, timeout=True, method=method)
 
@@ -1727,7 +1727,8 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
     service = desk.world.service("M09", "service")
     publications = service.publications
     linked = None
-    if method == "linked":
+    fault = method
+    if method in {"linked", "linked_missing"}:
         from qa.test_ux_v5_decision import SERVICE_CODE
 
         # A previously signed, independently readable report supports the new signal.
@@ -1752,7 +1753,15 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
     send = channel.send
     sends = []
     jobs_at_fault = []
-    if method == "grant":
+    if method == "bundle":
+        port = desk.world.service("M08", "service").report_bundles
+        method = "verify"
+    elif method == "source":
+        port = desk.world.service("M05", "delivery_decisions").intake.source_authority
+        method = "condition"
+    elif method == "missing":
+        port, method = access, "content_sha256"
+    elif method == "grant":
         port = desk.world.service("M07", "common_report_authority")
         method = "current"
     elif method == "current":
@@ -1778,6 +1787,8 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
 
     def intermittent(*args):
         nonlocal calls
+        if fault in {"source", "bundle"} and not checking:
+            return read(*args)
         if linked and args[1] != linked:
             return read(*args)
         state = repository.snapshot()
@@ -1788,6 +1799,11 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
         calls += 1
         if calls == 1:
             jobs_at_fault.extend(jobs)
+            if fault in {"missing", "linked_missing"}:
+                return None
+            if fault == "bundle":
+                from modules.publication.domain import DependencyUnavailableError
+                raise DependencyUnavailableError("synthetic bundle outage")
             if timeout:
                 raise TimeoutError()
             return "0" * 64
@@ -1795,7 +1811,20 @@ def _check_readability_fault(desk, monkeypatch, failure, *, timeout, changed_on_
             return "0" * 64
         return read(*args)
 
+    checking = False
+    check = publications.report_readable
+
+    def during_guard(*args):
+        nonlocal checking
+        checking = True
+        try:
+            return check(*args)
+        finally:
+            checking = False
+
     with monkeypatch.context() as patch:
+        if fault in {"source", "bundle"}:
+            patch.setattr(publications, "report_readable", during_guard)
         patch.setattr(channel, "send", observe_send)
         patch.setattr(delivery.consumer, "consume", observe_consume)
         patch.setattr(port, method, intermittent)
@@ -2144,3 +2173,52 @@ def test_receipts_during_read_outage(desk, monkeypatch):
     assert outcome["reading"]["state"] == "blocked" and outcome["blocker"]["open"] == "decision"
     assert outcome["delivery"]["items"][0]["state"] == "delivered"
     desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403)
+
+
+@pytest.mark.parametrize("phase", ["prepare", "send", "dead", "future"])
+def test_dispatch_rechecks_basis(desk, monkeypatch, phase):
+    from unittest.mock import Mock
+    from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _MutableClock, _pause_m09_dispatch
+    from tests.modules.legendflow_delivery.test_ux5_redrive_preflight import _redrive
+    from workers.tasks.legendflow_delivery.tasks import DispatchWorker
+
+    extra = {"valid_from": iso(utc_now() + timedelta(minutes=5))} if phase == "future" else {}
+    path, version, access, request = _subscribed_request(desk, **extra)
+    world = desk.world
+    service = world.service("M09", "service")
+    send = Mock(wraps=service.channel_send.send)
+    monkeypatch.setattr(service.channel_send, "send", send)
+    clock = _MutableClock()
+    if phase in {"prepare", "future"}:
+        with monkeypatch.context() as patch:
+            if phase == "prepare":
+                patch.setattr(access, "content_sha256", Mock(side_effect=TimeoutError()))
+            assert desk.answer(version, request) == "accepted"
+            if phase == "prepare":
+                assert upload(desk.client, path, workspace(desk.client, path), "改寫合成風險。", base=version["id"]).status_code == 201
+    else:
+        with _pause_m09_dispatch(world):
+            assert desk.answer(version, request) == "accepted"
+        clock = _MutableClock()
+        monkeypatch.setattr(service, "_clock", clock)
+        worker = DispatchWorker(service)
+        with monkeypatch.context() as patch:
+            patch.setattr(access, "content_sha256", Mock(side_effect=TimeoutError()))
+            for delay in ((0, 2, 4, 8, 16) if phase == "dead" else (0,)):
+                clock.advance(delay)
+                assert worker.run_once("dispatch", world.tenant_id).leased == 1
+            assert upload(desk.client, path, workspace(desk.client, path), "改寫合成風險。", base=version["id"]).status_code == 201
+        if phase == "dead":
+            job, = service.repository.snapshot().jobs.values()
+            assert job.status == "dead_letter"
+            assert _redrive(desk.seed, job, "replaced-package").status_code == 409
+    send.assert_not_called()
+    clock.advance(310)
+    monkeypatch.setattr(service, "_clock", clock)
+    for _ in range(6):
+        world.tick()
+    assert desk.count() == (1, 1, 1)
+    if phase == "future":
+        send.assert_called_once()
+    else:
+        send.assert_not_called()
