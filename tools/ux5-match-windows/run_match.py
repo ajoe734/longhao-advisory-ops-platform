@@ -26,8 +26,8 @@ import xml.etree.ElementTree as ET
 import zlib
 
 HERE = Path(__file__).resolve().parent
-PRODUCT_SHA = "991d0cf8cdb4fe0717008e928b6dc0a28cfb1599"
-CATALOG_SHA = "313f3a1fdd0eb69b8635773cbe96caff33ff767c"
+PRODUCT_SHA = "2a030e36f08a5d74f531d3a3b5dbe49d29c6cc85"
+CATALOG_SHA = PRODUCT_SHA
 TENANT_ID = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 VIEWPORT = (1440, 900)
 VALID_STATUSES = ("passed", "failed", "not_run")
@@ -62,18 +62,19 @@ ROWS = [
 ROW_SPECS: dict[str, dict[str, object]] = {
     "S03.1-eligible": {
         "phase": "phase_1_eligible",
-        "assertions": ("符合資格", "模型組合比較"),
+        "assertions": ("符合資格", "模型組合比較", "尚無新資料、新規則或核定重評事件，暫不需重新評估。"),
         "drawer_assertions": frozenset(),
     },
     "UC-03-A-N01": {
         "phase": "phase_1_eligible",
         "assertions": (
-            "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。",
+            "僅列出符合資格且目前可訂閱的組合。最終選擇由會員在網站決定，選擇時會再次驗證。",
             "符合資格 · 符合該次評估規則",
+            "適合度釐清與重大變動處理",
             "有可申辦的既有組合",
             "最終選擇由會員在網站決定，業務不能解除限制。",
         ),
-        "drawer_assertions": frozenset({"符合資格 · 符合該次評估規則"}),
+        "drawer_assertions": frozenset({"符合資格 · 符合該次評估規則", "適合度釐清與重大變動處理"}),
     },
     "AUTH-DENIED": {
         "phase": "phase_1_eligible",
@@ -81,14 +82,14 @@ ROW_SPECS: dict[str, dict[str, object]] = {
         "drawer_assertions": frozenset(),
     },
     "S03.1-stale": {
-        "phase": "phase_1_eligible",
+        "phase": "phase_5_impact",
         "assertions": ("結果已過期", "此結果不可供新申辦，請先核對目前評估。"),
         "drawer_assertions": frozenset(),
     },
     "UC-03-A-E01": {
         "phase": "phase_1_eligible",
-        "assertions": ("已排除 · 型錄未開放新訂閱", "model-b", "符合資格 · 符合該次評估規則"),
-        "drawer_assertions": frozenset({"已排除 · 型錄未開放新訂閱", "model-b", "符合資格 · 符合該次評估規則"}),
+        "assertions": ("目前不可訂閱", "平衡模型", "model-b", "符合資格 · 符合該次評估規則"),
+        "drawer_assertions": frozenset({"model-b", "符合資格 · 符合該次評估規則"}),
     },
     "S03.2-clarifiable": {
         "phase": "phase_2_missing_data",
@@ -180,7 +181,7 @@ ROW_SPECS: dict[str, dict[str, object]] = {
 }
 
 EXPECTED_PHASE_WRITES_FULL: dict[str, tuple[tuple[str, str, int | str], ...]] = {
-    "phase_1_eligible": (("/evaluations", "evaluate", 200), ("/evaluations", "evaluate", 200)),
+    "phase_1_eligible": (("/evaluations", "evaluate", 200),),
     "phase_2_missing_data": (("/evaluations", "request_clarification", 200), ("/evaluations", "evaluate", 200)),
     "phase_3_no_match": (
         ("/clarification", "explain", 200),
@@ -215,9 +216,9 @@ PHASES = [
 
 KNOWN_LIMITATIONS = [
     {
-        "id": "reevaluate_without_new_data",
+        "id": "policy_pending_approval",
         "status": "known_limitation_not_passed",
-        "summary": "沒有新資料仍可按「重新評估」（重按僅留稽核、不產生新評估，與設計「有新資料／新規則／核定事件才啟用」尚有差距）。",
+        "summary": "門檻、重評週期與人工覆核範圍待具名業務核定。",
     },
     {
         "id": "product_restrictions_no_source",
@@ -258,7 +259,36 @@ CATALOG_JUNCTION_GROUP_NAMES = [
 REQUIRED_CATALOG_PAUSE_TESTS = [
     "test_catalog_pause_prevents_new_subscription_after_selection",
     "test_catalog_pause_after_checkout_blocks_starting_signature",
+    "test_catalog_pause_preserves_active_addon_and_checks_the_next_period_again",
 ]
+
+
+REQUIRED_CASES = {
+    "matching": {"test_staff_reads_and_replays_check_sale_without_changing_the_evaluation"},
+    "matching_a_e01": {"test_a_e01_a_pause_during_evaluation_keeps_the_other_model_and_voids_the_old_choice"},
+    "catalog_sales": set(REQUIRED_CATALOG_PAUSE_TESTS),
+    "matching_pg16_zero_skip": {
+        "test_rebuilt_postgres_repository_and_service_reach_the_same_conclusion",
+        "test_configured_postgres_host_serves_the_route_without_new_revisions",
+        "test_seeded_numbered_upgrade_preserves_history_and_receipts[template0]",
+        "test_existing_store_refused_without_changing_originals[dev12]",
+        "test_existing_store_refused_without_changing_originals[reinstall]",
+        "test_forced_tenant_isolation_and_append_only_grants",
+        "test_service_suspension_reasons_proposal_rls_and_grants",
+        "test_restart_preserves_exact_receipts_and_historical_handoff",
+        "test_first_write_competition[True]",
+        "test_first_write_competition[False]",
+        "test_rollback_after_audit_and_outbox[before_insert]",
+        "test_rollback_after_audit_and_outbox[commit]",
+        "test_denied_replays_and_cross_tenant_routes",
+        "test_database_scope_protection_and_host_guards",
+        "test_kyc_and_workers_use_same_tenant_store",
+    },
+}
+
+
+def missing_cases(group, details):
+    return sorted(REQUIRED_CASES.get(group, set()) - {c["name"] for c in details if c["outcome"] == "passed"})
 
 
 def require(condition: bool, reason: str) -> None:
@@ -901,11 +931,17 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 result["non_contract_operator_handling_items"] = non_contract_operator_handling_items
 
             elif action == "pause_model_a":
-                cur = inputs.read(world.tenant_id, customer_id)
-                inputs.set_catalog(
-                    [replace(row, state="paused") if row.portfolio_ref == "model-a" else row for row in cur.listings],
-                    cur.offers,
-                )
+                # Synthetic M05 sale restriction only. Changing the evaluated listing
+                # itself would invalidate the assessment and exercise a different path.
+                original = inputs.blocked_for_sale
+
+                def block_sale(tenant, versions):
+                    blocked = original(tenant, versions)
+                    if tenant == world.tenant_id and "model-a" in versions:
+                        return blocked | frozenset({"model-a"})
+                    return blocked
+
+                inputs.blocked_for_sale = block_sale
                 result["paused"] = "model-a"
 
             elif action == "provide_horizon":
@@ -1373,6 +1409,7 @@ def verify_shot(output: Path, shot: dict[str, object], width: int = 1440, height
     data = path.read_bytes()
     require(sha256_bytes(data) == shot.get("sha256"), f"screenshot sha256 mismatch: {file_name}")
     png_check(data, width, height)
+    require(shot.get("lang") == "zh-Hant", f"wrong document language: {file_name}")
     require(shot.get("visible") is True, f"target not visible: {file_name}")
     require(shot.get("horizontal_overflow") is False, f"horizontal overflow in {file_name}")
     require(shot.get("viewport") == [width, height], f"wrong viewport metadata: {file_name}")
@@ -1607,6 +1644,36 @@ def verify_requests_for_phase(
 
     non_get_indices = [i for i, r in enumerate(reqs) if r.get("method") != "GET"]
     pid = str(phase["id"])
+    if pid == "phase_1_eligible":
+        require(phase.get("unchanged_disabled") is True, "unchanged evaluation must be disabled")
+    if scope == "full" and pid in {"phase_1_eligible", "phase_5_impact"}:
+        pause = pid == "phase_1_eligible"
+        proof = phase.get("pause" if pause else "history") or {}
+        version = proof.get("version")
+        require(type(version) is int and version > 0, "missing historical version")
+        require(SHA64_RE.fullmatch(str(proof.get("before"))) and proof["before"] == proof.get("after"),
+                "historical evidence changed or missing")
+        reads = [i for i, r in enumerate(reqs) if r["method"] == "GET" and r.get("status") == 200
+                 and r["url"] == f"{staff_url}?evaluation_version={version}"]
+        if pause:
+            require(len(reads) == 2 and any(r["url"] == staff_url and r.get("status") == 200
+                    and r["method"] == "GET" for r in reqs[reads[0]+1:reads[1]]), "missing pause reread")
+            require(phase.get("filtered") == ["model-a", "model-b"] and proof.get("filtered") == ["model-b"]
+                    and proof.get("stale") is False, "incorrect sale filter or stale result")
+            scroll = phase.get("drawer_scroll") or {}
+            start, end = scroll.get("start", {}), scroll.get("end", {})
+            require(_is_exact_int(start.get("scroll"), 0) and type(end.get("scroll")) in (int, float)
+                    and end["scroll"] > 0 and all(type(point.get("gap")) in (int, float)
+                    and abs(point["gap"]) <= 1 for point in (start, end)), "drawer header scroll missing or clipped")
+        else:
+            check = phase.get("before_refresh") or {}
+            index = check.get("request_index")
+            require(check.get("disabled") is True and _is_exact_int(check.get("writes"), 0)
+                    and type(index) is int and 0 < index < non_get_indices[0]
+                    and any(r["url"] == staff_url and r.get("status") == 200 for r in reqs[:index])
+                    and any(r["url"] == staff_url and r.get("status") == 200 for r in reqs[index:non_get_indices[0]]),
+                    "missing risk refresh before first write")
+            require(len(reads) == 1 and reads[0] > non_get_indices[-1], "missing post-proposal history")
     if pid == "phase_1_eligible" and scope == "full":
         require(
             any(
@@ -1866,11 +1933,7 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
 
 def verify_limitations(items: object) -> None:
     require(isinstance(items, list), "known_limitations must be list")
-    expected_ids = [item["id"] for item in KNOWN_LIMITATIONS]
-    actual_ids = [item.get("id") for item in items if isinstance(item, dict)]
-    require(actual_ids == expected_ids, f"known_limitations mismatch: {actual_ids}")
-    for item in items:
-        require(item.get("status") == "known_limitation_not_passed", f"known limitation cannot be passed: {item}")
+    require(items == KNOWN_LIMITATIONS, "known_limitations mismatch")
 
 
 def read_bound_receipt(
@@ -1885,7 +1948,7 @@ def read_bound_receipt(
     scope: str = "full",
 ) -> tuple[dict[str, object], dict[str, object]]:
     require(channel in VALID_CHANNELS, f"unsupported channel: {channel}")
-    require(bool(SHA40_RE.match(product_sha)), "invalid product_sha")
+    require(product_sha == PRODUCT_SHA, "wrong product SHA")
     require(bool(SHA40_RE.match(tool_sha)), "invalid tool_sha")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
     require(bool(SHA64_RE.match(digest)), "invalid receipt sha256")
@@ -2022,12 +2085,6 @@ def write_summary_md(output: Path, trace: dict[str, object]) -> None:
     lines.extend(["", "## 已知限制（未列為通過）", ""])
     for item in trace["known_limitations"]:
         lines.append(f"- `{item['id']}`（`{item['status']}`）：{item['summary']}")
-    lines.extend([
-        "",
-        "## 已知畫面缺口（交原卡 UX5-MATCH，不在本卡修）",
-        "",
-        "- S03.2 抽屜（`ClarificationDrawer.tsx`）捲動時，內容會從固定標題列（`position: sticky; top: 0`）上方露出並被切字，Chrome 與 Edge 兩瀏覽器皆重現（例 `phase_3_no_match-S03.2-rule_conflict-*.png`）。不得寫成排版無問題。",
-    ])
     (output / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -2159,7 +2216,8 @@ def _run_pytest_groups(
             junit_sha = ""
         ok = (
             proc.returncode == 0
-            and counts["total"] > 0
+            and not missing_cases(name, details)
+            and counts["passed"] > 0
             and counts["failed"] == 0
             and counts["errors"] == 0
             and (not zero_skip or counts["skipped"] == 0)
@@ -2178,6 +2236,8 @@ def _run_pytest_groups(
             "zero_skip_required": zero_skip,
             "returncode": proc.returncode,
             "duration_seconds": duration,
+            "missing_required": missing_cases(name, details),
+            "skipped_cases": [c["name"] for c in details if c["outcome"] == "skipped"],
             "counts": counts,
             "status": status,
             "junit_file": f"junit/{name}.xml",
@@ -2279,6 +2339,7 @@ def verify_operational_receipt(
     digest: str,
     allow_failures: bool = False,
 ) -> dict[str, object]:
+    require(product_sha == PRODUCT_SHA, "wrong product SHA")
     require(bool(SHA40_RE.match(product_sha)) and bool(SHA40_RE.match(tool_sha)), "invalid SHA")
     require(product_sha != tool_sha, "tool_sha must differ from product_sha")
     raw = (output / "operational-receipt.json").read_bytes()
@@ -2290,7 +2351,8 @@ def verify_operational_receipt(
     require(data.get("run_id") == run_id and str(data.get("attempt")) == str(attempt), "run mismatch")
     pg_versions = data.get("pg_versions") or []
     require(
-        len(pg_versions) >= 2 and all("server_version_num=16" in line for line in pg_versions),
+        len(pg_versions) == 2 and all(re.match(rf"^{role} server_version_num=16[0-9]{{4}} version=PostgreSQL 16\.", line)
+                                      for role, line in zip(("service", "initdb"), pg_versions)),
         f"PostgreSQL 16 versions not verified: {pg_versions}",
     )
     groups = data.get("groups") or []
@@ -2300,7 +2362,12 @@ def verify_operational_receipt(
         log_path = output / g["log_file"]
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
         require(log_path.is_file() and sha256_file(log_path) == g["log_sha256"], f"log digest mismatch: {g['name']}")
-        counts, _ = parse_junit(xml_path)
+        counts, details = parse_junit(xml_path)
+        if not allow_failures:
+            missing = missing_cases(g["name"], details)
+            require(not missing, f"missing required cases: {missing}")
+            require(g["returncode"] == 0 and counts["passed"] > 0
+                    and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
         if g["name"] == "matching_pg16_zero_skip":
             require(g.get("zero_skip_required") is True, "PG16 group must enforce zero skip")
@@ -2315,14 +2382,6 @@ def verify_operational_receipt(
 def catalog_junction_cmd(args: argparse.Namespace) -> int:
     catalog_dir = args.catalog_dir.resolve()
     output = args.output.resolve()
-    check = subprocess.run(
-        ["git", "-C", str(catalog_dir), "merge-base", "--is-ancestor", args.product_sha, args.catalog_sha],
-        check=False,
-    )
-    is_ancestor = check.returncode == 0
-    if not is_ancestor:
-        raise ValueError(f"{args.product_sha} is not an ancestor of {args.catalog_sha}")
-
     groups = [
         ("catalog_sales", ["tests/modules/catalog/test_ux5_catalog_sales.py"], ["--import-mode=importlib", "--rootdir=."], False),
         ("catalog_subflow", ["tests/modules/catalog/test_ux5_catalog_subflow_behavior.py"], ["--import-mode=importlib", "--rootdir=."], False),
@@ -2339,7 +2398,6 @@ def catalog_junction_cmd(args: argparse.Namespace) -> int:
         "kind": "catalog_junction",
         "base_match_product_sha": args.product_sha,
         "catalog_product_sha": args.catalog_sha,
-        "is_ancestor": is_ancestor,
         "tool_sha": args.tool_sha,
         "run_id": args.run_id,
         "attempt": str(args.attempt),
@@ -2353,7 +2411,6 @@ def catalog_junction_cmd(args: argparse.Namespace) -> int:
         "",
         f"- Base Match Product SHA: `{args.product_sha}`",
         f"- Catalog Junction Product SHA: `{args.catalog_sha}`",
-        f"- `merge-base --is-ancestor`: `{is_ancestor}`",
         f"- Tool SHA: `{args.tool_sha}`",
         f"- Run / Attempt: `{args.run_id}` / `{args.attempt}`",
         "",
@@ -2387,6 +2444,7 @@ def verify_catalog_junction_receipt(
     digest: str,
     allow_failures: bool = False,
 ) -> dict[str, object]:
+    require(product_sha == catalog_sha == PRODUCT_SHA, "wrong junction SHA")
     for val in (product_sha, catalog_sha, tool_sha):
         require(bool(SHA40_RE.match(val)), "invalid SHA")
     require(tool_sha not in {product_sha, catalog_sha}, "tool_sha must differ from product SHAs")
@@ -2396,7 +2454,6 @@ def verify_catalog_junction_receipt(
     require(data.get("kind") == "catalog_junction", "wrong receipt kind")
     require(data.get("base_match_product_sha") == product_sha, "base_match_product_sha mismatch")
     require(data.get("catalog_product_sha") == catalog_sha, "catalog_product_sha mismatch")
-    require(data.get("is_ancestor") is True, "catalog_sha must contain product_sha")
     require(data.get("tool_sha") == tool_sha, "tool_sha mismatch")
     require(data.get("run_id") == run_id and str(data.get("attempt")) == str(attempt), "run mismatch")
     groups = data.get("groups") or []
@@ -2408,6 +2465,11 @@ def verify_catalog_junction_receipt(
         require(xml_path.is_file() and sha256_file(xml_path) == g["junit_sha256"], f"junit digest mismatch: {g['name']}")
         require(log_path.is_file() and sha256_file(log_path) == g["log_sha256"], f"log digest mismatch: {g['name']}")
         counts, details = parse_junit(xml_path)
+        if not allow_failures:
+            missing = missing_cases(g["name"], details)
+            require(not missing, f"missing required cases: {missing}")
+            require(g["returncode"] == 0 and counts["passed"] > 0
+                    and not counts["failed"] and not counts["errors"], f"failed or empty group: {g['name']}")
         require(counts == g["counts"], f"junit count mismatch: {g['name']}")
         all_cases[g["name"]] = details
     pause_outcomes = {
@@ -2496,6 +2558,9 @@ def main(argv: list[str] | None = None) -> int:
     p_vcat.add_argument("--allow-failures", action="store_true")
 
     args = parser.parse_args(argv)
+    if hasattr(args, "product_sha"):
+        require(args.product_sha == getattr(args, "catalog_sha", PRODUCT_SHA) == PRODUCT_SHA, "wrong product SHA")
+        require(SHA40_RE.fullmatch(args.tool_sha) and args.tool_sha != PRODUCT_SHA, "wrong tool SHA")
     if args.cmd == "collect":
         return collect_cmd(args)
     if args.cmd == "verify":
