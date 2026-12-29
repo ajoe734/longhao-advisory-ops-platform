@@ -1216,3 +1216,15 @@ FAILED qa/test_ux_v5_research.py::test_retry_readability_rejects_changed_digest[
 |---|---|
 | operational_acceptance_sha | 待 Codex 獨立複核、完整 CI、合併及 merge SHA 營運驗收。 |
 | ux_v5_acceptance_report | 待同版 hosted 畫面原件與合併後流程結果，交由既有驗收流程登錄。 |
+
+## #681 第八輪 Codex 退修，3202377aa381229683406b06936c8a2c23025b6c
+
+base eae02b94f4511613b7f58ab04f462a0bb86a3b3a，承接 ea1cbc626c2333f6785e9893ab1a78694493c6b2 與上表。沿用本文第 21 行差異表、966 行函式、合成身分及 TestClient。827a62b2 僅加測試，產品碼仍為退修版。以下為修正前定位及限制，未改外部系統。
+
+| 項 | 重現（退出 1） | 呼叫與修正邊界 |
+|---|---|---|
+| 1 UC-06-D | run_research_tests qa/test_ux_v5_research.py -k 'recorded_interruption or invalidates_old_actions or scope_committed' 8 敗 2 過。adopt_version 更正理由後舊頁 upload、review 仍 201，can_freeze 仍 true | research/service.py 的 _etag 遺漏 M05 已採用換版，_review_types 與 _signing 未比對 _source_changes。僅重新讀取比較後能重建新稿，重審。 |
+| 2 UC-07-C，前輪 3 | 同組原件、證據暫缺 cancelled。初次 query_source 探針被 HTTP 自動 tick 先取走，延長 _pause_m09_dispatch 至主管記錄待查，以下重跑亦 cancelled | legendflow_delivery/plugin.py 的 guard_delivery → _resolve → _scope、_decision_current 把已存 DECISION_SOURCE_QUERY_UNKNOWN 及缺件轉成確定拒絕。僅出單主附屬件可暫緩，原事件或工作重驗，不放行錯摘要、改版或撤權。 |
+| 3 UC-06→07，前輪 8 | 初次 disconnect 500、dependency 503。放寬首次狀態以看清重送，run_research_tests qa/test_ux_v5_research.py -k 'recorded_interruption and query or scope_committed and disconnect' 2 敗。兩類重送均 412 | research/service.py 的 set_publication_scope 僅 TimeoutError 留 _pending_views。須檢查 M07 提交收據、原租戶本人原鍵指紋，異鍵 412 異文 409，未提交可重試。 |
+| 4 UC-06-A/C-E01 | node --test --test-name-pattern='before adopting' tests/modules/research/ux5-research-page.test.mjs 一敗，無對應問題 | ResearchPanels.tsx 的 IssueList 限已有報告，CaseChoices 未送 IssueFields.open。僅列分析師自己提出的未解題，以原 ID 退回。 |
+| 5 UC-06-C | run_research_tests tests/modules/research/test_ux5_review_subflow_behavior.py -k unrelated_supplement 一敗，仍 analyst | IssueFields、research/http.py 及 api/build_contracts.py 允許 research_ops。issues.raised 已記錄，fold 漏採 returned 的責任，須保留原回合與重播。 |
