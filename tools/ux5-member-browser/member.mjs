@@ -369,6 +369,7 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
       await page.locator('a[href*="' + s.report + '"]').waitFor();
       return page.getByText(/引用不代表已簽署本次決策/);
     }
+    if (name === "restricted") await button("檢視／限制資料使用").click();
     if (step.screen === "S09.2") await showDrawer();
     switch (name) {
       case "contract":
@@ -446,6 +447,13 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
       case "recovered":
         assert.equal(privateRow(data, s).adoption_status, "adopted");
         return text("已採納・執行狀態未知", card);
+      case "deliveryUnknown": {
+        const row = privateRow(data, s);
+        assert.equal(row.delivery_state, "unknown");
+        assert.ok(row.delivery_id && !row.delivered_at && !row.read_at);
+        await card.getByText(/請洽交付作業員查詢原交付，請勿重送/).waitFor();
+        return text("已送達：交付結果未知（待查原交付）", card);
+      }
       case "stages": case "unread": case "read": {
         const row = privateRow(data, s);
         assert.ok(row.delivery_state && row.delivery_id && row.accepted_at && row.delivered_at);
@@ -502,6 +510,9 @@ async function journey(page, origin, folder, { binding, case_id, steps, sample: 
 
 async function main(origin, folder) {
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal(process.env.GITHUB_ACTIONS, "true");
+  assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+  assert.equal(process.env.GITHUB_EVENT_NAME, "workflow_dispatch");
   const input = JSON.parse(readFileSync(0, "utf8"));
   for (let i = 0; i < 60; i++) {
     const status = await fetch(origin + "/health/ready", { redirect: "error", signal: AbortSignal.timeout(2000) })

@@ -66,7 +66,7 @@ PLAN = {
                  Step("private", T, MEMBER)],
     "10-A-E01": [Step("unsupported", R, "analyst", RESEARCH), Step("revision", R, "analyst", RESEARCH)],
     "10-A-E02": [Step("changed", R, "analyst", RESEARCH), Step("researchDenied", R, OTHER, RESEARCH)],
-    "10-B-N01": [Step("stages", T, MEMBER), adopt, Step("unknown", T, MEMBER, OUTCOME),
+    "10-B-N01": [Step("deliveryUnknown", T, ADVISOR), Step("stages", T, MEMBER), adopt, Step("unknown", T, MEMBER, OUTCOME),
                  Step("denied", T, OTHER, WORK.rsplit("/", 1)[0]), Step("recovered", T, MEMBER)],
     "10-B-E01": [Step("wrongRecipient", T, MEMBER), Step("denied", T, OTHER, WORK.rsplit("/", 1)[0]),
                  Step("private", T, MEMBER)],
@@ -82,6 +82,19 @@ PLAN = {
     "10-C-E03": [Step("original", T, ADVISOR, OUTCOME), Step("corrected", T, ADVISOR, OUTCOME)],
 }
 PLAN = {"UX5-UC-" + key: value for key, value in PLAN.items()}
+
+
+# Every named screen state has its own required observation in the work packet.
+STATES = {
+    W: {"運作中": "active", "沒有專屬服務": "terminated", "來源不完整": "sourceNeeded",
+        "資料撤回或過期": "stale", "映射待查": "lost"},
+    D: {"尚未申請參照": "unmapped", "可啟用": "create", "授權不足": "insufficient",
+        "建立結果未知": "pending", "撤回待處理": "withdrawn"},
+    R: {"可覆核": "supported", "研究支持不足": "unsupported", "客戶資料已更新": "changed",
+        "外部編修回傳": "revision", "權限／資格不足": "researchDenied"},
+    T: {"送達未讀": "unread", "會員未提供執行資料": "unknown", "本人自述已採納": "adopt",
+        "資料不完整／來源異常": "incomplete", "私人建議權限不符": "denied"},
+}
 
 
 def require(condition, why):
@@ -235,6 +248,8 @@ def check_case(folder, b, case):
                 and sample["request"], "reference recovery")
     if "UC-10-" in case:
         require(all(sample[k] for k in ("case", "decision", "snapshot")), "empty decision")
+    if case.endswith("10-B-N01"):
+        require(sample["consumer"] is True, "missing publication consumer")
     require(row["effects"] == {"signatures": 0, "publications": 0, "sent": 0} and not row["failures"], case)
     version = sample["version"]
     keys = set()
@@ -287,10 +302,16 @@ def report(folder, b, product_status):
         return {key: dict(status="passed" if set(states.values()) == {"passed"} else "not_passed",
                           items=states) for key, states in items.items()}
 
+    screen_report = group(screens)
+    for screen, states in STATES.items():
+        screen_report[screen]["states"] = group({
+            state: {key: result for key, result in screens[screen].items() if key.endswith("." + step)}
+            for state, step in states.items()
+        })
     passed = product_status == "passed" and all(x["status"] == "passed" for x in rows.values())
     return dict(binding=b, task="UX5-MEMBER", environment="test", provider="synthetic",
                 product_status=product_status, result="passed" if passed else "not_passed",
-                flows=group(flows), screens=group(screens), cases=rows, originals=index(folder))
+                flows=group(flows), screens=screen_report, cases=rows, originals=index(folder))
 
 
 def check_product_log(folder):
@@ -306,6 +327,12 @@ def verify(folder, expected):
     require(receipt["binding"] == expected and receipt["result"] == "passed", "not a successful run")
     require(receipt["originals"] == index(folder) and all(p.is_file() and not p.is_symlink()
             for p in folder.iterdir()), "changed originals")
+    files = {"binding.json", "product.xml", "product.log", "build.log"}
+    for case, steps in PLAN.items():
+        files.add(case + ".json")
+        files.update(f"{case}.{step.name}.{ext}" for step in steps for ext in ("json", "png"))
+    require(set(receipt["originals"]) == files and all((folder / f).stat().st_size for f in files),
+            "missing or foreign originals")
     check_product_log(folder)
     require(receipt == report(folder, expected, "passed"), "incomplete browser or product evidence")
     return receipt

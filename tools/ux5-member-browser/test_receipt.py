@@ -244,6 +244,9 @@ def advice(p, case, s, show):
             revise_statement(service, provider, case)
         show()
         return
+    if case == "10-B-N01":
+        s["consumer"] = p.world.service("M02", "member_portfolio_consumer") is not None
+        before = p.get(MEMBER, path)
     if case in ("10-B-N01", "10-B-E02"):
         s["delivered"] = wire_time(utc_now())
         # Supply the fake channel's read-only input only at an already wired delivery port.
@@ -257,6 +260,11 @@ def advice(p, case, s, show):
                 return None
 
             p.patch.setattr(service.delivery_stages, "stage_for", stage_for)
+            if case == "10-B-N01":
+                delivered = stage
+                stage = replace(stage, state="unknown", accepted_at=None, delivered_at=None, version=1)
+                show("deliveryUnknown")
+                stage = delivered
             if case == "10-B-E02":
                 show("unread")
                 stage = replace(stage, state="read", read_at=wire_time(utc_now()), version=3)
@@ -270,6 +278,8 @@ def advice(p, case, s, show):
     show()
     if case == "10-B-N01":
         assert p.world.service("M02", "member_portfolio_consumer") is not None
+        assert before["unavailable"] == "access_denied"
+        assert before["verified_execution"] is before["member_return_bps"] is None
         assert view["decisions"][0]["delivery_state"]
         assert "report_member_portfolio_adoption" in view["allowed_actions"]
         outcome = p.get(MEMBER, path)
@@ -375,6 +385,12 @@ def test_inventory_matches_member_ledgers():
                          for row in [f["normal_case"], *f["exception_cases"]]}
     assert {s.screen for steps in PLAN.values() for s in steps} == {
         entry["screen_id"] for entry in screens if entry["owner_task_id"] == "UX5-MEMBER"}
+    for screen in screens:
+        if screen["owner_task_id"] == "UX5-MEMBER":
+            key = screen["screen_id"]
+            states = runner.STATES[key]
+            assert set(states) == {state["state"] for state in screen["specific_states"]}
+            assert set(states.values()) <= {s.name for steps in PLAN.values() for s in steps if s.screen == key}
     assert len(PLAN) == 20 and all(steps and len({s.name for s in steps}) == len(steps) for steps in PLAN.values())
 
 
@@ -430,13 +446,15 @@ def originals(tmp_path_factory):
     b = dict(repository=runner.REPO, product_sha="a" * 40, tool_sha="b" * 40, product_tree="c" * 40,
              tool_tree="d" * 40, run="712", attempt="3")
     save(folder / "binding.json", b)
+    for log in ("build.log", "product.log"):
+        (folder / log).write_text("format only")
     image = png()
     xml = []
     for case, steps in PLAN.items():
         xml.append(f'<testcase name="test_product[{case}]" />')
         version = 1
         sample = dict(contract=case, customer="synthetic", version=version, decision="test-decision",
-                      snapshot="test-source", case="test-case", request="req", creates=1, lookups=int(case.endswith("E02")))
+                      snapshot="test-source", case="test-case", request="req", consumer=True, creates=1, lookups=int(case.endswith("E02")))
         base = runner.WORK.format(**sample)
         for step in steps:
             key = case + "." + step.name
@@ -486,7 +504,7 @@ def test_complete_format_and_external_binding(originals):
 @pytest.mark.parametrize("change", [
     "run", "attempt", "product_sha", "tool_tree", "case", "role", "api", "empty", "skip", "missing",
     "version", "request", "image", "hash", "product", "sample", "outcome", "response", "effect", "failed_log",
-    "skip_log", "empty_log",
+    "skip_log", "empty_log", "consumer", "foreign", "build",
 ])
 def test_reject_preserves_originals(originals, tmp_path, change):
     import shutil
@@ -520,6 +538,12 @@ def test_reject_preserves_originals(originals, tmp_path, change):
         item["sha256"] = "0" * 64
     elif change == "product":
         api["status"] = "failed"
+    elif change == "consumer":
+        api["sample"]["consumer"] = False
+    elif change == "foreign":
+        save(folder / "other-case.json", api)
+    elif change == "build":
+        (folder / "build.log").unlink()
     elif change == "sample":
         api["sample"] = {}
     elif change in ("outcome", "response"):
