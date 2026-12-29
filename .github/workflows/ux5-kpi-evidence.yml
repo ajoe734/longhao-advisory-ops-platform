@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   ux5-kpi-evidence:
@@ -42,7 +43,7 @@ jobs:
         with:
           ref: ${{ env.TOOL_SHA }}
           path: tool
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Check out pinned product revision
@@ -88,31 +89,39 @@ jobs:
         run: |
           node --test test_kpi.mjs
           python -B -m unittest test_receipt
-      - run: python -m pip install -r product/requirements-dev.txt -e product/apps/api time-machine==2.19.0
-      - working-directory: product/apps/admin
+      - name: Check README against original hosted jobs
+        id: record
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B tool/tools/ux5-kpi-evidence/run_kpi.py --decide "$TOOL_SHA"
+      - if: steps.record.outputs.record_only != 'true'
+        run: python -m pip install -r product/requirements-dev.txt -e product/apps/api time-machine==2.19.0
+      - if: steps.record.outputs.record_only != 'true'
+        working-directory: product/apps/admin
         run: |
           npm install --ignore-scripts --no-package-lock --no-audit --no-fund
           npm run build
       - name: Verify Traditional Chinese fonts for Chrome screenshots
-        if: runner.os == 'Linux'
+        if: steps.record.outputs.record_only != 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-cjk
           fc-list :lang=zh-tw family | grep -F "Noto Sans CJK TC"
       - name: Collect
+        if: steps.record.outputs.record_only != 'true'
         run: |
           set -o pipefail
           cd product
           python -X utf8 -B ../tool/tools/ux5-kpi-evidence/run_kpi.py --collect ${{ matrix.channel }} "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$TOOL_SHA" 2>&1 | tee ../console.txt
       - name: Verify against console digest
-        if: always()
+        if: always() && steps.record.outputs.record_only != 'true'
         run: |
           digest=$(sed -n 's/^Receipt SHA256 \([a-f0-9]\{64\}\)\r\{0,1\}$/\1/p' console.txt)
           test -n "$digest"
           cd product
           python -X utf8 -B ../tool/tools/ux5-kpi-evidence/run_kpi.py --verify ${{ matrix.channel }} "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$TOOL_SHA" "$digest"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: always() && steps.record.outputs.record_only != 'true'
         with:
           name: kpi-${{ matrix.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |

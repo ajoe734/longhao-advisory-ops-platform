@@ -71,3 +71,11 @@ python3 -B -m pytest -q tests/modules/crm --tb=short
 ```
 
 新工具候選由 PR head 與當輪 receipt 綁定。逐張獨審須取新輪兩份原件。舊輪、合成對照與 G14 通過均不能補足產品或治理缺件。
+
+## PR #701 收證提交 A 與紀錄提交 B
+
+歷史重現。從 effa855a 到 `189a21000aa8b76f1198bb466e2b303ed1d25a5e` 僅改本 README，仍觸發 [52402420922/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52402420922/attempts/1)。Chrome 162093964289、Windows Edge 162093964693 各 8 passed、5 failed、3 not_run，共 26 張圖，兩端 Verify against console digest 失敗。這批僅留歷史，不能用作新 A。
+
+A 的兩份原件各經 verify 核對後，日誌會先輸出 KPI_RECORD，再以完整流程結果決定退出碼。任何 failed 或 not_run 仍退出 1 並上傳原件。B 只在本檔附一個語言為 kpi-record 的 Markdown 圍欄，依 chrome、msedge 順序逐行貼上兩份 KPI_RECORD 後的完整 JSON。不得只貼統計。B 的兩個 job 都先跑離線測試。run_kpi.py 的 followup 查完整祖先及區間變更，parse_record 核對兩份固定欄位及 PLAN 順序。hosted 用當次 GitHub 內建唯讀權限比對原 workflow、同庫 head、run/attempt、兩個 job 結論與日誌逐列原文。未能核實即重新採集。紀錄模式列出原失敗及未執行項，不構成產品通過。獨審仍須核 A 原件、B 完整差異及兩者間變更。
+
+回歸提交 2acedc62 的 test_receipt.Record 在舊工具缺三個入口，新增後 Python 9 項及 Node 2 項通過，退出 0。涵蓋錯版、跨輪、缺列、重複、未知欄位、竄改結果與摘要、額外檔案改後還原。未改產品斷言、共用 CI 或資料結構。

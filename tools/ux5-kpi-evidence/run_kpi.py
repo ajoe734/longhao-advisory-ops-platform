@@ -41,7 +41,7 @@ def require(condition, message):
 
 
 def binding(channel, run, tool):
-    require(channel in ("chrome", "msedge") and re.fullmatch(r"[1-9]\d*-[1-9]\d*", run)
+    require(channel in ("chrome", "msedge") and re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run)
             and re.fullmatch("[a-f0-9]{40}", tool) and tool != PRODUCT, "invalid execution identity")
     return dict(channel=channel, round=run, product=PRODUCT, tool=tool)
 
@@ -343,11 +343,119 @@ def collect(root, expected, offline):
                 sock.close()
 
 
+README = "tools/ux5-kpi-evidence/README.md"
+PREFIX = "KPI_RECORD "
+
+
+def record_line(entry):
+    return PREFIX + json.dumps(entry, separators=(",", ":"))
+
+
+def parse_record(body):
+    def unique(items):
+        require(len(dict(items)) == len(items), "duplicate field")
+        return dict(items)
+
+    lines = body.splitlines()
+    require(len(lines) == 2, "expected two browser records")
+    entries = [json.loads(line, object_pairs_hook=unique) for line in lines]
+    for channel, entry in zip(("chrome", "msedge"), entries):
+        require(isinstance(entry, dict) and set(entry) == {"channel", "round", "tool", "product", "receipt", "rows"}
+                and all(isinstance(v, str) for key, v in entry.items() if key != "rows"), "record schema")
+        rows = entry["rows"]
+        require(isinstance(rows, list) and len(rows) == len(PLAN), "step count")
+        for name, row in zip(PLAN, rows):
+            require(isinstance(row, list) and len(row) == 2 and row[0] == name
+                    and row[1] in ("passed", "failed", "not_run"), "step mismatch")
+        expected = binding(channel, entries[0]["round"], entries[0]["tool"])
+        require(entry == dict(expected, receipt=entry["receipt"], rows=rows)
+                and re.fullmatch("[a-f0-9]{64}", entry["receipt"]), "record binding")
+    require(entries[0]["receipt"] != entries[1]["receipt"], "duplicate receipt")
+    return entries
+
+
+def followup(repo, head):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo).decode().strip()
+
+    require(git("rev-parse", "HEAD") == head, "wrong checkout")
+    body = git("show", f"{head}:{README}")
+    blocks = re.findall(r"^```kpi-record\n(.*?)\n```$", body, re.M | re.S)
+    require(len(blocks) == body.count("```kpi-record") == 1, "expected one record block")
+    entries = parse_record(blocks[0])
+    base = entries[0]["tool"]
+    require(base != head and subprocess.run(["git", "merge-base", "--is-ancestor", base, head],
+                                           cwd=repo).returncode == 0, "not a strict ancestor")
+    require(git("diff", "--name-only", base, head) == README
+            and git("log", "-m", "--format=", "--name-only", f"{base}..{head}", "--", ".",
+                    f":(exclude){README}") == "", "changes outside README or empty diff")
+    return entries
+
+
+def check_log(log, entry):
+    lines = [line.split(" ", 1)[1] for line in log.splitlines()
+             if re.match(r"^\S+Z KPI_RECORD ", line)]
+    require(lines == [record_line(entry)], "hosted record mismatch")
+
+
+def hosted(entries):
+    from urllib.request import Request, urlopen
+    repo = os.environ["GITHUB_REPOSITORY"]
+
+    def api(path):
+        request = Request(f"https://api.github.com/repos/{repo}/actions/{path}")
+        request.add_unredirected_header("Authorization", "Bearer " + os.environ["GH_TOKEN"])
+        with urlopen(request, timeout=30) as response:
+            return response.read().decode("utf8", "replace")
+
+    run, attempt = entries[0]["round"].split("-")
+    path = f"runs/{run}/attempts/{attempt}"
+    meta = json.loads(api(path))
+    tool = entries[0]["tool"]
+    require(meta["head_sha"] == tool and meta["head_repository"]["full_name"] == repo
+            and meta["path"] == ".github/workflows/ux5-kpi-evidence.yml" and meta["event"] == "pull_request"
+            and meta["status"] == "completed" and str(meta["id"]) == run
+            and str(meta["run_attempt"]) == attempt, "wrong hosted run")
+    jobs = json.loads(api(path + "/jobs"))["jobs"]
+    require(len(jobs) == 2, "missing hosted jobs")
+    for os_name, entry in zip(("ubuntu", "windows"), entries):
+        name = f"ux5-kpi-evidence ({os_name}-latest, {entry['channel']})"
+        job, = [j for j in jobs if j["name"] == name and j["head_sha"] == tool]
+        failed = [step["name"] for step in job["steps"] if step["conclusion"] == "failure"]
+        incomplete = any(result != "passed" for _, result in entry["rows"])
+        require(failed == (["Verify against console digest"] if incomplete else [])
+                and job["conclusion"] == ("failure" if incomplete else "success"), "unexpected job result")
+        check_log(api(f"jobs/{job['id']}/logs"), entry)
+
+
+def decide(head):
+    try:
+        entries = followup(HERE.parents[1], head)
+        hosted(entries)
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+        print("Full collection required:", error)
+        return
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
+        print(f"### README only. No product pass. Original tool {entries[0]['tool']} "
+              f"run-attempt {entries[0]['round']}", file=summary)
+        for entry in entries:
+            for status in ("passed", "failed", "not_run"):
+                names = [name for name, result in entry["rows"] if result == status]
+                print(f"- {entry['channel']} {status} ({len(names)}): {', '.join(names)}", file=summary)
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as output:
+        print("record_only=true", file=output)
+
+
 def main():
     mode, *args = sys.argv[1:]
     root = Path("evidence").resolve()
+    if mode == "--decide":
+        return decide(*args)
     if mode == "--verify":
         _, complete = verify(root, binding(*args[:3]), args[3])
+        rows = read(root / "receipt.json")["rows"]
+        print(record_line(dict(binding(*args[:3]), receipt=args[3],
+                               rows=[[r["id"], r["result"]] for r in rows])), flush=True)
         return require(complete, "incomplete UC-21-H")
     if mode == "--pair":
         run, tool, chrome, first, edge, second = args
