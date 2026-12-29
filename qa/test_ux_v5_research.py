@@ -1629,8 +1629,8 @@ def test_revision_reverify_after_takeover(desk, monkeypatch, lost):
     assert sum(row["result"] == "accepted" for row in signature["attempts"][0]["receipts"]) == 1
 
 
-@pytest.mark.parametrize("revoked", [False, True])
-def test_revision_restore_reading(desk, monkeypatch, revoked):
+@pytest.mark.parametrize("stop", [None, "revoked", "replaced", "damaged"])
+def test_revision_restore_reading(desk, monkeypatch, stop):
     from qa.test_ux_v4_decision import event_from
     from qa.test_ux_v5_decision import SERVICE_CODE, handed_off, onboard_customer, seed_configuration, subscribe
 
@@ -1639,7 +1639,7 @@ def test_revision_restore_reading(desk, monkeypatch, revoked):
     customer = onboard_customer(desk.seed, seed_configuration(desk.seed), "member-a", "合成會員甲", "+886900008720")
     subscribe(world, desk.seed, customer, event["portfolio"]["portfolio_ref"])
     _, assigned = handed_off(client, world, event)
-    _, version = desk.ready(assigned.json(), audience_policy={
+    path, version = desk.ready(assigned.json(), audience_policy={
         "policy_id": str(uuid4()), "policy_version": "v5-audience-1", "service_codes": [SERVICE_CODE],
         "restriction_policy_version": "v5-restriction-1"})
     access = world.service("M09", "report_access")
@@ -1656,7 +1656,15 @@ def test_revision_restore_reading(desk, monkeypatch, revoked):
         outcome = desk.outcome(version)
         assert outcome["blocker"]["code"] == "report_not_readable"
         assert outcome["delivery"]["waiting_count"] == 1
-        if revoked:
+        if stop == "replaced":
+            newer = upload(client, path, workspace(client, path), "登錄中斷期間更新風險結論。", base=version["id"])
+            assert newer.status_code == 201, newer.text
+        elif stop == "damaged":
+            from dataclasses import replace
+
+            asset = world.assets[version["report_asset_id"]]
+            world.assets[asset.asset_id] = replace(asset, content="損毀的合成檔案")
+        elif stop == "revoked":
             signature_id = outcome["signature"]["evidence"]["signature_id"]
             response = desk.post(f"/signatures/{signature_id}/revocation", {
                 "reason_code": "synthetic_revocation", "evidence_asset_id": world.register_asset("revocation").asset_id,
@@ -1665,6 +1673,6 @@ def test_revision_restore_reading(desk, monkeypatch, revoked):
     for _ in range(3):
         world.tick()
     assert desk.count() == (1, 1, 1)
-    desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403 if revoked else 200)
-    assert desk.outcome(version)["delivery"]["items"][0]["delivered"] == (0 if revoked else 1)
-    assert access.content_sha256(world.tenant_id, version["id"]) == (None if revoked else version["report_content_sha256"])
+    desk.get(f"/member/reports/{version['id']}/access", "member-a", status=403 if stop else 200)
+    assert desk.outcome(version)["delivery"]["items"][0]["delivered"] == (0 if stop else 1)
+    assert access.content_sha256(world.tenant_id, version["id"]) == (None if stop else version["report_content_sha256"])
