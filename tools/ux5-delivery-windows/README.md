@@ -33,6 +33,19 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 
 **略過不算通過。** 摘要會列出 A 的退出碼、收據摘要及全部失敗與未執行項目。語法與離線測試在 B 仍會執行。區塊摘要只能發現誤改，不能證明來源。整塊重造的紀錄須由審查者以 A 的 Actions 日誌、收據 SHA-256 及 record 輸出比對才能發現。
 
+## 重複畫面的契約
+
+每個階段先拍頁頂，再逐句捲動加拍。只有首屏以下的明細改變時，後一階段的頁頂圖與前一階段逐位元組相同。這是同一畫面在兩個時點的紀錄，不是偽造，兩張都保留。收集與讀取遵守同一組規則：
+
+- 後一張以 `same` 指向同列最早的同摘要圖。沒標、標錯或多標都不可信。
+- 兩張圖列出的可見文字，兩個階段的頁面文字都要有。兩階段都要求的句子須同時可見或同時不可見。因此重複的圖不能證明只屬於一個階段的文字，例如清單圖不能充當明細，查詢前不能充當查詢後，正式畫面不能充當標明合成的畫面。
+- 通過或 not_run 的列，每階段至少有一張該階段才首次出現的圖，同一階段內不得重複。
+- 不同列各有自己的紀錄 ID，圖不得相同。唯一例外是兩列都已中斷且圖上沒有任何要求的文字，例如兩張空白頁。
+- failed 或 error 列中斷時補拍的最後一張可以與同階段前一張相同，結果仍是紅色，退出 1。
+- 截圖前後各量一次可見文字，不一致就重拍，連續不穩定記 error，不留圖。
+
+送出次數、階段順序、按鈕狀態與檔案摘要照舊逐張核對。Python 端沒有另一套圖片規則，verify 一律呼叫 delivery.mjs 讀取器，再比對紅列名單。
+
 ## 逐項核對
 
 | 核對項目 | 實際入口與原件 | 判讀 |
@@ -45,7 +58,7 @@ collect 與 verify 都先印逐項表：平台、項目、結果、停止位置�
 | S08.2 | #/publications 的修訂待簽、撤回完成，及 #/deliveries 的通知部分失敗、舊連結權益不足，另有「修訂待簽-無更正權」與「修訂待簽-無讀取權」兩列 | 角色與動作對照固定版 rbac-matrix.csv。更正頁須顯示原發布 ID、受眾快照與簽章。通知的成功與失敗件同批，各自指到同會員的已送達原交付與回執。修訂待簽、舊連結沒有正式入口，先拍正式畫面證明缺件，再拍檔名帶「-合成」且圖上有「合成畫面，缺正式入口，不計通過」的畫面，結果一律 not_run |
 | 逐項歸因 | receipt.report.items。matrix 分 failed（測試本文的斷言不成立）與 error（seed 或 helper 的斷言、pytest.fail、其他例外、fixture 失敗、逾時）。browser.json samples 量測原測試樣本 | 見下節。verify 由原件重算，刪列、改結果或改歸因都算原件不可信 |
 | 原測試 | delivery.log 兩組 Windows 都跑原 delivery.mjs，layout.log 另跑原 Edge delivery-monitor-layout.mjs，dom.log 跑兩模組既有 Node 測試 | 保留原 TAP。delivery.mjs 舊資料欠缺 recoveryAction 所需欄位，若失敗仍阻擋。八狀態另驗 |
-| 反例 | test_receipt.py、test_delivery.mjs | 缺列、重複、錯 SHA、跨輪、刪斷言、換圖、文字不在圖內、空樣本、略過、拒絕碼、錯鍵、多送、例外冒充斷言失敗、錯行或錯訊息冒充已知缺口、紅色分組沒有失敗列及收證中斷均有離線檢查 |
+| 反例 | test_receipt.py、test_delivery.mjs | 缺列、重複、錯 SHA、跨輪、刪斷言、換圖、以重複畫面冒充另一階段或另一列、文字不在圖內、空樣本、略過、拒絕碼、錯鍵、多送、例外冒充斷言失敗、錯行或錯訊息冒充已知缺口、紅色分組沒有失敗列及收證中斷均有離線檢查 |
 | 略過判斷反例 | test_receipt.py 的 ReadmeOnly，用真實的暫存 git 庫 | 工具檔、workflow 或其他檔有變、缺紀錄、重複或混輪、欄位遭改、把 failed 改成 passed（含重算摘要後再改計數）、A 非祖先或不存在、淺層 checkout、workflow_dispatch 與 push 均重新收證 |
 
 工具開發驗證只含上述語法、離線測試及模擬 HTTPX 觀測。正式結果以同候選 Actions 原件為準。母卡以各組 checkout 與原件判讀 operational_acceptance_sha，將逐案與畫面證據接回 ux_v5_acceptance_report。正式研究來源、SUBSCRIPTION 復權、CRM 授權、真實 broker 與通路回執、固定 LegendFlow provider contract、具名歷史閱讀政策及正式復原演練均待接回。receipt.acceptance 保持 not_run。
@@ -103,6 +116,30 @@ PR #695 初版 `9221eec4e2300a50b1cb21b66e5bbe66ce4a5958`、[run 52273915291](ht
 | F8 紀錄與歸因 | 本檔紀錄區塊、固定版 UI 測試 | M09:pg 改成一筆略過、dom 改零樣本仍被接受。seed.py 的 AssertionError 與 pytest.fail 算 failed | 比對畫面 ID、父子計數、名單與樣本表。只有測試本文的斷言算 failed。更正本檔 :64、:67 與 layout 欄位說明。`test_edited_records_are_refused`、`test_only_an_assertion_in_the_test_counts_as_failed` |
 
 推送前在本機以固定產品實跑 UC-08 十四個測試（退出 0）、G 探針十一項（五過六敗，退出 1）與 G18 四項（退出 0），STEPS、敘述覆蓋及六條歸因全部相符。另以 jsdom 掛載固定版 App 走完十二個畫面項目，請求、文字與按鈕狀態全部相符。jsdom 沒有版面，也不是 Chrome 或 Edge，原圖與版面只能由代管收證證明。
+
+### 同畫面重複收集
+
+`474d7603e74ca595eeed42ab5770df71be20e7ec`、[run 52441873857](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52441873857) attempt 1。Chrome 與 Edge 的 collect 都退出 2，Linux 退出 1。資料來自連接器的日誌摘錄。原件 18111981942（Chrome）、18112255824（Edge）、18112221400（Linux）尚未下載，沒有逐張核圖。服務端 ZIP 摘要依序為 `154f8a773b6624078e549804a1b8c1b5e294615610980f37c9f24a4d1b9f9e45`、`1b04057fb0acc06233863880173abe1b877a580405c70d5e2e756827252030df`、`32a72750da3ed17d4ed40227d81d8da958db49d6a3f8d65d36e96942ffd14b45`，未在本機比對。
+
+| 項目 | 內容 |
+|---|---|
+| 日誌 | Chrome：S08.2-通知部分失敗-6.png repeats -4.png。Edge 另有 S08.1-全部成功-2.png repeats 首圖 |
+| 判斷 | 收集規則每階段必拍頁頂，讀取規則卻要求整輪摘要唯一，兩者矛盾。依據是 delivery.mjs `capture` 與產品版面（明細在表格下方），以及 run 52412804503 原件中「全部成功」清單三句都在頁頂一張內。這是推定，須以新一輪原件確認 |
+| 最小重現 | test_delivery.mjs 的 `browserOf` 模擬一個上清單、下明細的頁面，由正式 `capture` 收集、正式 `validate` 讀取。模擬的只有瀏覽器。以 474d7603 的 delivery.mjs 執行，得到同一句 `S08.1-全部成功-2.png repeats S08.1-全部成功.png`。通知部分失敗、部分未知及一個 failed 列也同樣被拒。修正版四例都可讀 |
+| 同類檢查 | 紅列的收尾補拍、兩列都停在空白頁，原本會把退出 1 誤成 2，一併修正。其餘唯一性檢查（紀錄 ID、測試 node、三個平台的收據摘要）沒有合法重複，不變 |
+| 反例 | `a view that returns in a later phase is recorded as the same picture` 含十七種換圖與改標記，檔案、摘要及 `same` 都配合改好仍須拒絕。`a row that broke keeps its last look and stays red, not untrusted`。`test_pictures_are_judged_by_the_reader_itself` 不替換任何部分，由 run_delivery.py judge 讀真正的圖，合法輪退出 1，漏標與換圖退出 2 |
+
+F1–F8 在本次修改後的複核。本機離線測試 Node 12 項、Python 33 項全部通過，「首輪獨審退修 F1–F8」表列的反例都在其中。
+
+| 項目 | 本次影響 | 尚未證明 |
+|---|---|---|
+| F1、F2 | 資料、角色、正式與合成投影未改。合成圖仍須有標示，正式圖不得代替 | 新一輪兩瀏覽器原圖 |
+| F3 | 請求重算、階段順序、版本、原鍵與送出次數未改。重複畫面另受上述契約限制 | 同上 |
+| F4、F5 | run_delivery.py 未改，STEPS、FIXED、逐列身分與 TAP 檢查照舊 | 新一輪 Linux 原件 |
+| F6 | 紅列仍先驗原件。收尾補拍與空白頁不再誤成退出 2 | 同上 |
+| F7、F8 | 未改 | 同上 |
+
+產品仍固定在 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。產品失敗、三個缺入口的 not_run 及母卡驗收都保留。474d7603 的紀錄不得當作修正後的證據。
 
 ### 前一輪收證
 

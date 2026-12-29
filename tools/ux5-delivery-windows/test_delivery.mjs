@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { crc32, deflateSync } from "node:zlib";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { BANNER, DELIVERY, PUBLICATION, brief, fixture, names, refs, sample, server, specs, statusOf, validate } from "./delivery.mjs";
+import { BANNER, DELIVERY, PUBLICATION, brief, capture, fixture, names, refs, sample, server, specs, statusOf, validate } from "./delivery.mjs";
 
 const PIN = "b922c77ee17be4fad2eca39dbaf1cd60c9a6e480";
 const here = fileURLToPath(new URL(".", import.meta.url)), product = join(here, "../../../product");
@@ -83,13 +83,81 @@ function png(index) {
     return Buffer.concat([uint(bytes.length), data, uint(crc32(data))]);
   }
   const data = Buffer.alloc(900 * (1 + 1440 * 3));
-  data[1] = index + 1;
+  data.writeUInt32BE(index + 1, 1);
   return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"),
     chunk("IHDR", Buffer.concat([uint(1440), uint(900), Buffer.from([8, 2, 0, 0, 0])])),
     chunk("IDAT", deflateSync(data)), chunk("IEND", Buffer.alloc(0))]);
 }
 
-const identity = { lane: "chrome", run: "7", attempt: "1" }, version = "139.0.12.0";
+// test_receipt.py asks for one round of its own identity in its own directory.
+const given = JSON.parse(process.env.ROUND ?? "null");
+const identity = given?.identity ?? { lane: "chrome", run: "7", attempt: "1" }, version = "139.0.12.0";
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * A page of two views for the real collector: the list on top, the detail of the opened delivery below
+ * the fold. Each click opens the next phase. A picture depends on nothing but the text in view.
+ */
+function browserOf(name, { blank = false, flicker = false, controls: wrong } = {}) {
+  const { phases, roles } = specs[name], order = Object.keys(phases), wide = "合成測試（" + roles.join(", ") + "）";
+  return { version: () => version, async newPage() {
+    let handle, seen, clicks = phases[order[0]].act ? -1 : 0, lowered = false, key;
+    const list = () => phases[order[0]].phrases(seen).slice(0, name === names[0] ? 3 : 1);
+    const detail = () => clicks < 0 || order[clicks] === "list" ? [] :
+      phases[order[clicks]].phrases(seen, key).filter(phrase => !list().includes(phrase));
+    const view = () => blank ? [] : lowered ? detail() : [wide, ...list()];
+    const send = (method, path, headers = {}, body = null) => handle({ abort() {}, fulfill() {}, request: () => ({
+      url: () => "https://synthetic.invalid" + path, method: () => method, headers: () => headers, postDataJSON: () => body }) });
+    const reload = () => send("GET", "/api/v1/deliveries?limit=50");
+    const offered = () => blank ? {} : wrong?.[order[clicks]] ?? phases[order[clicks]]?.controls ?? {};
+    const button = label => ({ first: () => button(label), count: async () => Number(label in offered()),
+      isEnabled: async () => offered()[label], async click() {
+        if (blank) throw new Error("Timeout 8000ms exceeded.");
+        clicks++;
+        if (label !== "查詢供應商並對帳") return;
+        key = KEY;
+        await send("POST", `/api/v1/deliveries/${seen.deliveries[0].id}/reconciliation`,
+          { "idempotency-key": KEY, "if-match": '"4"' }, { reason_code: "check_original" });
+        await reload();
+      } });
+    return { setDefaultTimeout() {}, on() {}, close: async () => {}, waitForTimeout: async () => {},
+      route: async (_, handler) => { handle = handler; },
+      async goto() {
+        for (const path of ["/internal/platform/dev-identities", "/health/ready"]) await send("GET", path);
+        await reload();
+      },
+      async evaluate(run, arg) {
+        if (Array.isArray(arg)) {
+          if (arg[1]) lowered = detail().includes(arg[0]);
+          return view().includes(arg[0]);
+        }
+        if (String(run).includes("navigator.language")) return "zh-TW";
+        assert.match(String(run), /scrollTo/);
+        lowered = false;
+      },
+      getByRole: (_, { name: label }) => button(label),
+      getByText: () => ({ first: () => ({ async waitFor() { if (blank) throw new Error("Timeout 8000ms exceeded."); } }) }),
+      locator: at => at === "tr" ? { filter: () => ({ getByRole: (_, { name: label }) => button(label) }) }
+        : { fill: async () => {}, innerText: async () => blank ? "" : [wide, ...list(), ...detail()].join(" ") },
+      screenshot: async () => {
+        if (flicker) lowered = !lowered;
+        return png(parseInt(digest(view().join("\n")).slice(0, 7), 16));
+      },
+      open: data => { seen = data; },
+    };
+  } };
+}
+
+/** The real collector on that page. The page reads the data the collector made through its first answer. */
+async function captured(name, dir, options) {
+  const browser = browserOf(name, options), { newPage } = browser, make = specs[name].data;
+  let data;
+  browser.newPage = async () => { const page = await newPage(); page.open(data); return page; };
+  specs[name].data = () => data = make();
+  try {
+    return JSON.parse(JSON.stringify(await capture(browser, name, identity, "dist", dir)));
+  } finally { specs[name].data = make; }
+}
 
 /** The record of a session in which every step went as specified. */
 function session(name, dir, next) {
@@ -116,16 +184,16 @@ function session(name, dir, next) {
       const file = name + (phase === "synthetic" ? "-合成" : "") + (n ? "-" + (n + 1) : "") + ".png";
       writeFileSync(join(dir, file), image);
       r.shots.push({ file, phase, visible: part, controls, sent: r.requests.filter(x => x.method === "POST").length,
-        digest: createHash("sha256").update(image).digest("hex") });
+        digest: digest(image) });
     }
   }
   r.counts = { lookups: r.requests.filter(x => x.method === "POST").length, redrives: 0 };
   return JSON.parse(JSON.stringify(r));
 }
 
-function round(t) {
-  const dir = mkdtempSync(join(tmpdir(), "offline-"));
-  t.after(() => rmSync(dir, { recursive: true }));
+function round(t, kept) {
+  const dir = kept ?? mkdtempSync(join(tmpdir(), "offline-"));
+  if (!kept) t.after(() => rmSync(dir, { recursive: true }));
   let index = 0;
   const rows = names.map(name => session(name, dir, () => index++));
   const samples = [false, true].flatMap(complete => refs.map(([name]) => ({ name, complete, identity, version, errors: [],
@@ -205,6 +273,91 @@ test("every change of a recorded row is refused", t => {
   validate(record, identity, dir);
   writeFileSync(join(dir, names[0] + ".png"), png(200));
   assert.throws(() => validate(record, identity, dir));
+});
+
+/** Replace rows of a whole round by what the collector itself records. */
+async function recapture(dir, record, rows) {
+  for (const [i, options] of rows) {
+    for (const shot of record.rows[i].shots) rmSync(join(dir, shot.file));
+    record.rows[i] = await captured(names[i], dir, options);
+  }
+}
+
+test("a view that returns in a later phase is recorded as the same picture", async t => {
+  const { dir, record } = round(t, given?.dir), { rows } = record;
+  await recapture(dir, record, [[0], [unknown], [notice]]);
+  const file = (i, n) => names[i] + (n ? "-" + (n + 1) : "") + ".png";
+  assert.deepEqual([0, unknown, notice].map(i => rows[i].shots.map(s => [s.phase, s.same, s.visible.length > 0, s.sent])), [
+    [["list", undefined, true, 0], ["detail", file(0, 0), false, 0], ["detail", undefined, true, 0]],
+    [["before", undefined, true, 0], ["before", undefined, true, 0], ["after", file(unknown, 0), false, 1], ["after", undefined, true, 1]],
+    [["failed", undefined, true, 0], ["failed", undefined, true, 0], ["arrived", file(notice, 0), false, 0],
+      ["arrived", undefined, true, 0], ["original", file(notice, 0), false, 0], ["original", undefined, true, 0]]]);
+  assert.deepEqual(validate(record, identity, dir), missing);
+  writeFileSync(join(dir, "browser.json"), JSON.stringify(record));
+  if (given) return;
+
+  // Put another picture in place of one, with every file, digest and link in agreement.
+  const bytes = new Map(rows.flatMap(r => r.shots.map(s => [s.file, readFileSync(join(dir, s.file))])));
+  const put = (r, n, from) => {
+    writeFileSync(join(dir, r.shots[n].file), bytes.get(from.file));
+    r.shots[n].digest = from.digest;
+    r.shots.forEach((shot, k) => {
+      const same = r.shots.slice(0, k).find(s => s.digest === shot.digest)?.file;
+      if (same) shot.same = same; else delete shot.same;
+    });
+  };
+  const forged = [
+    // The link itself.
+    [rs => delete rs[0].shots[1].same, /earlier picture/], [rs => rs[0].shots[2].same = file(0, 0), /earlier picture/],
+    [rs => rs[notice].shots[4].same = file(notice, 2), /earlier picture/],
+    // A detail shown by the list, a list shown by a detail, the state before the query as the one after it and back.
+    [rs => put(rs[0], 2, rs[0].shots[0]), /list has no 交付/], [rs => put(rs[0], 0, rs[0].shots[2]), /list has no 交付/],
+    [rs => put(rs[unknown], 3, rs[unknown].shots[1]), /before has no|after has no/],
+    [rs => put(rs[unknown], 1, rs[unknown].shots[3]), /before has no|after has no/],
+    [rs => put(rs[notice], 5, rs[notice].shots[3]), /has no/], [rs => put(rs[notice], 3, rs[notice].shots[1]), /has no/],
+    [rs => rs[0].shots[1].visible = [rs[0].shots[2].visible[0]], /list has no 交付/],
+    // Even a text that lists everything at once leaves the phase without a picture of its own.
+    [rs => { put(rs[0], 2, rs[0].shots[0]); rs[0].texts.list += " " + rs[0].texts.detail; }, /same phase/],
+    [rs => {
+      put(rs[0], 2, rs[0].shots[0]);
+      rmSync(join(dir, rs[0].shots.pop().file));
+      rs[0].shots[1].visible = specs[names[0]].phases.detail.phrases(rs[0].data);
+      rs[0].texts.list += " " + rs[0].texts.detail;
+    }, /no picture of its own for detail/],
+    // The same moment twice, another session, a formal page as the marked one, and the count of what was sent.
+    [rs => put(rs[notice], 1, rs[notice].shots[0]), /same phase/], [rs => put(rs[0], 1, rs[notice].shots[0]), /repeats/],
+    [rs => put(rs[link], 2, rs[link].shots[0]), /has no 合成畫面|but not 交付/], [rs => rs[unknown].shots[2].sent = 0, /sent before/],
+    [rs => put(rs[unknown], 2, rs[stale].shots[0]), /repeats/],
+  ];
+  for (const [change, message] of forged) {
+    const copy = structuredClone(record);
+    change(copy.rows);
+    assert.throws(() => validate(copy, identity, dir), message);
+    for (const [name, image] of bytes) writeFileSync(join(dir, name), image);
+  }
+  assert.deepEqual(validate(record, identity, dir), missing);
+});
+
+test("a row that broke keeps its last look and stays red, not untrusted", async t => {
+  const { dir, record } = round(t), { rows } = record;
+  await recapture(dir, record, [[0, { controls: { detail: {} } }], [unknown, { blank: true }], [notice, { blank: true }]]);
+  assert.deepEqual([0, unknown, notice].map(i => rows[i].status), ["failed", "error", "error"]);
+  assert.equal(rows[0].shots.at(-1).same, rows[0].shots.at(-2).file);
+  assert.equal(rows[unknown].shots[0].digest, rows[notice].shots[0].digest);
+  assert.deepEqual(validate(record, identity, dir), names.filter((name, i) => [0, unknown, notice].includes(i) || specs[name].missing));
+  for (const [change, message] of [
+    [rs => rs[0].shots.at(-1).visible.pop(), /but not/], [rs => Object.assign(rs[0], { status: "passed", errors: [] }), /same phase/],
+    [rs => rs[notice].shots[0].visible = ["通知失敗 1 筆"], /repeats/], [rs => rs[notice].status = "passed", /repeats/],
+  ]) {
+    const copy = structuredClone(record);
+    change(copy.rows);
+    assert.throws(() => validate(copy, identity, dir), message);
+  }
+  // A page that never settles leaves neither a picture nor a pass.
+  await recapture(dir, record, [[0, { flicker: true }]]);
+  assert.deepEqual([rows[0].status, rows[0].shots.length], ["error", 0]);
+  assert.match(rows[0].errors[0], /does not settle/);
+  assert.ok(validate(record, identity, dir).includes(names[0]));
 });
 
 test("a red row is still read in full, and hides no fault of another", t => {

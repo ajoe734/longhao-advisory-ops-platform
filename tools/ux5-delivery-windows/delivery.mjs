@@ -348,6 +348,31 @@ export function validate(record, identity, dir) {
   return record.rows.filter(r => r.status !== "passed").map(r => r.name);
 }
 
+const isRed = r => ["failed", "error"].includes(r.status);
+
+/**
+ * The top of the page looks the same as long as only the detail below the fold changes, so one session
+ * may take the same picture in two phases. It must say so, and it proves nothing that tells them apart.
+ */
+function checkRepeats(r, n, images, key) {
+  const shot = r.shots[n], repeats = r.shots.slice(0, n).filter(s => s.digest === shot.digest);
+  assert.equal(shot.same, repeats[0]?.file, shot.file + " and its earlier picture");
+  // Sessions have their own records. Only two that both broke before showing anything look alike.
+  const other = images.get(shot.digest);
+  assert.ok(!other || other.r === r || [other, { r, shot }].every(x => isRed(x.r) && !x.shot.visible.length),
+    shot.file + " repeats " + other?.shot.file);
+  if (!other) images.set(shot.digest, { r, shot });
+  for (const first of repeats) {
+    const at = `${shot.file} repeats ${first.file}: `;
+    // Within a phase a further picture shows something new, except the last look at a row that broke.
+    assert.ok(first.phase !== shot.phase || isRed(r) && n === r.shots.length - 1, at + "same phase");
+    for (const phrase of [...first.visible, ...shot.visible]) for (const { phase, visible } of [first, shot]) {
+      assert.ok(r.texts[phase].includes(phrase), at + `${phase} has no ${phrase}`);
+      assert.ok(visible.includes(phrase) || !phrasesOf(r.name, phase, r.data, key).includes(phrase), at + "but not " + phrase);
+    }
+  }
+}
+
 function checkRow(r, record, dir, images) {
   const spec = specs[r.name], { missing } = spec;
   assert.deepEqual(r.identity, record.identity);
@@ -380,8 +405,6 @@ function checkRow(r, record, dir, images) {
     const png = readFileSync(join(dir, shot.file));
     assert.equal(sha(png), shot.digest, shot.file);
     checkPng(png);
-    assert.ok(!images.has(shot.digest), shot.file + " repeats " + images.get(shot.digest));
-    images.set(shot.digest, shot.file);
     assert.ok(order.includes(shot.phase), "phase");
     assert.ok(n === 0 || order.indexOf(shot.phase) >= order.indexOf(r.shots[n - 1].phase), "order of the pictures");
     const phrases = phrasesOf(r.name, shot.phase, r.data, key);
@@ -389,9 +412,10 @@ function checkRow(r, record, dir, images) {
     // What had been sent when the picture was taken.
     assert.equal(shot.sent, writes.filter(x => order.indexOf(x.phase) <= order.indexOf(shot.phase)).length, "sent before " + shot.file);
     assert.ok(shot.phase !== "synthetic" || shot.visible.includes(BANNER), "unmarked synthetic picture");
+    checkRepeats(r, n, images, key);
   });
 
-  if (["failed", "error"].includes(r.status)) {
+  if (isRed(r)) {
     assert.ok(r.errors.length > 0, "a red row needs its error");
     return;
   }
@@ -416,7 +440,7 @@ function checkRow(r, record, dir, images) {
     for (const phrase of phrases) assert.ok(text.includes(phrase), phrase);
     for (const phrase of [...absent, ...n === 0 && missing ? missing.looked : []]) assert.ok(!text.includes(phrase), "unexpected " + phrase);
     const shots = r.shots.filter(shot => shot.phase === phase);
-    assert.ok(shots.length > 0, "no picture of " + phase);
+    assert.ok(shots.some(shot => !shot.same), "no picture of its own for " + phase);
     for (const shot of shots) assert.deepEqual(shot.controls, controls, shot.file);
     assert.deepEqual([...new Set(shots.flatMap(shot => shot.visible))].sort(), phrases.toSorted(), "phrases outside every picture");
   });
@@ -511,13 +535,27 @@ export async function capture(browser, name, identity, dist, dir) {
   const page = await openPage(browser, dist, server(name, data), r);
   const phrases = () => phrasesOf(name, r.phase, data, r.requests.find(x => x.method === "POST")?.key);
   async function shoot() {
-    const visible = [], controls = {};
-    for (const phrase of phrases()) if (await page.evaluate(phraseInView, [phrase, false])) visible.push(phrase);
+    const controls = {}, file = shotName(name, r.shots.length, r.phase);
+    const inView = async () => {
+      const found = [];
+      for (const phrase of phrases()) if (await page.evaluate(phraseInView, [phrase, false])) found.push(phrase);
+      return found;
+    };
     for (const label of [LOOKUP, REDRIVE, CHECK, CORRECT, "建立更正"])
       if (await button(page, label).count()) controls[label] = await button(page, label).first().isEnabled();
-    const file = shotName(name, r.shots.length, r.phase);
-    r.shots.push({ file, phase: r.phase, visible, controls, sent: r.requests.filter(x => x.method !== "GET").length,
-      digest: sha(await page.screenshot({ path: join(dir, file) })) });
+    const sent = r.requests.filter(x => x.method !== "GET").length;
+    // The text in view must be the same before and after the picture, or it belongs to another moment.
+    let visible = await inView(), png;
+    for (let i = 0; ; i++) {
+      png = await page.screenshot();
+      const after = await inView();
+      if (JSON.stringify(after) === JSON.stringify(visible)) break;
+      if (i === 5) throw new Error("the page does not settle: " + file);
+      visible = after;
+    }
+    writeFileSync(join(dir, file), png);
+    const digest = sha(png), same = r.shots.find(shot => shot.digest === digest)?.file;
+    r.shots.push({ file, phase: r.phase, visible, controls, sent, digest, ...same && { same } });
   }
   const body = async () => (await page.locator("body").innerText()).replace(/\s+/g, " ");
   let expected = 2; // the identity and the readiness of the shell

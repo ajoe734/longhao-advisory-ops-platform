@@ -6,8 +6,10 @@ import functools
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -729,13 +731,42 @@ class Integrity(unittest.TestCase):
                         d.verify(self.dir, meta)
 
 
-def windows_round(directory, meta):
-    """The recorded shape of a red browser lane. The pictures are checked by test_delivery.mjs."""
+    def test_pictures_are_judged_by_the_reader_itself(self):
+        """Nothing replaced here: verify runs the reader on pictures the collector took of a page that repeats."""
+        meta = {**self.meta, "lane": "chrome"}
+        name = "a view that returns in a later phase"
+        subprocess.run(["node", "--test", "--test-name-pattern=" + name, "test_delivery.mjs"], cwd=d.HERE, check=True,
+                       stdout=subprocess.DEVNULL, env=dict(os.environ, ROUND=json.dumps(dict(dir=str(self.dir), identity=meta))))
+        record = d.read(self.dir / "browser.json")
+
+        def judge(data):
+            for path in self.dir.glob("*.log"):
+                path.unlink()
+            windows_round(self.dir, meta, data)
+            return self.judge(["chrome"])
+        code, out, err = judge(record)
+        self.assertEqual((code, "UNTRUSTED" in err), (1, False), err)
+        self.assertEqual(re.findall("browser:(.*): not_run", err), d.NO_ENTRY)
+        shots = record["rows"][0]["shots"]
+        self.assertEqual([s.get("same") for s in shots], [None, shots[0]["file"], None])
+        unmarked, copied = copy.deepcopy(record), copy.deepcopy(record)
+        del unmarked["rows"][0]["shots"][1]["same"]
+        copied["rows"][0]["shots"][2].update(digest=shots[0]["digest"], same=shots[0]["file"])
+        self.assertIn("its earlier picture", judge(unmarked)[2])
+        shutil.copyfile(self.dir / shots[0]["file"], self.dir / shots[2]["file"])
+        code, out, err = judge(copied)
+        self.assertEqual(code, 2)
+        self.assertIn("UNTRUSTED ValueError: browser evidence", err)
+        self.assertIn("list has no 交付", err)
+
+
+def windows_round(directory, meta, record=None):
+    """The recorded shape of a red browser lane. Without a record its pictures are left to test_delivery.mjs."""
     gap = dict(looked=["檢查時點"], owner="UX5-DELIVERY", reason="沒有入口")
     rows = [dict(name=n, status="not_run", missing=gap) if n in d.NO_ENTRY else dict(name=n, status="passed") for n in d.BROWSER]
     samples = [dict(name=n, complete=c, errors=[], client=1122, content=1391, left=269, reason=c, query=c)
                for c in (False, True) for n in d.SAMPLES]
-    d.write(directory / "browser.json", dict(identity=meta, rows=rows, samples=samples))
+    d.write(directory / "browser.json", record or dict(identity=meta, rows=rows, samples=samples))
     jobs = {g: dict(exit=1, command=[g]) for g in d.GROUPS[meta["lane"]]}
     log(directory, meta, "browser", "")
     for group, names in TAPS.items():
