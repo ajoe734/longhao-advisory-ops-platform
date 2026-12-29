@@ -49,7 +49,7 @@
 | UC-07-B 4 重新確認 | 需修改 | 回 S07.1 重讀整包，保留失敗紀錄；S07.2 只供查看，不能勾選或簽署 | E2E `only_a_confirmed_failure`；SIGN 47、53 至 58 |
 | UC-07-B-E01 摘要不符 | 需修改：已隔離，沒有畫面 | 顯示核驗不符與處理人，不提供改為成功的操作 | E2E `uc07_b_e01`；SIGN 50 |
 | UC-07-C 1–2 阻塞與階段 | 缺 | 原件、發布件、連結、受眾授權分列，並指出原因與處理人 | E2E `uc07_c_n01`；SIGN 49 |
-| UC-07-C 3–4 修復後恢復 | 缺：修復後不會補發 | 以原簽署包自動發布一次 | E2E `uc07_c_n01` 兩例 |
+| UC-07-C 3–4 修復後恢復 | 缺：修復後不會補發 | 以原簽署包自動發布一次。建單前依賴中斷重試原事件，送前重試原工作，重新讀取快照與摘要。五次失敗後由主管重驗原件 | E2E `uc07_c_n01`、`retry_readability`、`dispatch_dependency_retry`、`dispatch_definitive_denial`；`test_ux5_dispatch_retry.py` |
 | UC-07-C-E01 須改內容 | 已符合 | 補驗證：舊依賴修復後也不恢復 | E2E `uc07_c_e01` |
 | UC-07-D 1–4 批次 | 缺 | 逐項檢視、選取、排除並註明理由；固定清單；各項獨立簽署；批次只認自己送出的請求；首次收到、查回與每個重新讀取入口都一起更新單筆、版本與原批次 | E2E `uc07_d_n01`、`uc07_d_a_batch_never_takes`、`uc07_d_a_timed_out_item`、`uc07_d_an_answered_item`；SIGN 5、7 至 43、45；PG |
 | UC-07-D-E01 其中一項改變 | 缺 | 整批不送出，只有變動項失去確認 | E2E `uc07_d_n01`；SIGN 6 |
@@ -81,7 +81,10 @@
 | S07.1 | 本人驗證失敗 | 已符合 | 重新查詢時保留已選批次 | QUAL |
 | S07.1 | 版本已變更 | 已符合 | 批次項目另標示變動項 | QUAL；SIGN 6 |
 | S07.1 | 資格／必要覆核不足 | 需修改 | 逐項列缺項與處理人，沒有勾選可略過 | SIGN 2、3 |
-| S07.2 | 簽署成功、未知、明確失敗／取消、發布阻塞 | 缺 | 新畫面，沒有人工發布按鈕；先前紀錄唯讀 | SIGN 9 至 59；1440 |
+| S07.2 | 簽署成功 | 缺 | 保留簽署證據，分列報告可讀與交付。accepted、sent 均為交付中，delivered 才是送達 | SIGN 9 至 59；E2E `_check_receipts` |
+| S07.2 | 簽署未知 | 缺 | 只查原筆，禁止重簽 | E2E `uc07_b_n01_a_lost_answer`；SIGN 46 |
+| S07.2 | 明確失敗／取消 | 缺 | 歷史唯讀，確認失敗後回 S07.1 | E2E `only_a_confirmed_failure`；SIGN 47、53 至 58 |
+| S07.2 | 發布阻塞 | 缺 | 已簽未可讀等待依據。無人工發布按鈕。送前重驗達上限後，即使原件恢復可讀也顯示交付失敗，待主管處理 | E2E `revision_restore_reading`；`test_exhausted_preflight_is_visible_and_only_original_can_be_redriven`；SIGN 49 |
 
 共用狀態：S06.1 掛上他人已修改、退回問題、終態與拒絕存取；S07.2 掛上載入中、載入失敗、需要授權、外部處理中與結果未知。
 
@@ -1052,3 +1055,83 @@ run_research_tests qa/test_ux_v5_research.py -k 'retry_evidence or retry_assignm
 `run_research_tests qa/test_ux_v5_research.py -k 'retry_readability or digest_mismatch_stays_suppressed'` 執行 26.88 秒，exit 1，2 過、4 敗、90 未選，一則 Starlette 棄用警告。直接摘要不符兩例過。逾時後內容正確兩例仍被 suppressed。新兩例雖零送出，但跨退避後讀取總次數仍各為 1、2，均停在逾時那次，未重驗變動摘要。修復須同時通過六例。
 
 M09 service.py 的 _check_original_link 已將 DomainError 轉為 unavailable，重新傳送檢核亦捕捉 DomainError 並停止。prepare_dispatch 與送前 mark_sending 仍需區分相依服務逾時與確定拒絕。origin/dev eae02b94f4511613b7f58ab04f462a0bb86a3b3a 自共同基底未變更 M09，UX5-DELIVERY-DEV-20 的可寫範圍未含上述兩檔。待 Supervisor 依 §0.7 核對並擴原卡範圍。本輪僅測試及證據，未改產品、介面、契約或 migration。未執行瀏覽器、PG 或外部供應商驗收。兩項 required_acceptance 仍待同版驗證。
+
+## PR #681 第六輪續修與 UC-07-C 依賴中斷
+
+Codex 獨審來源為 e78edf5db84789285b70775c9b23d8252ee0fe82，續作起點 cdbfea28cc42b171880b2421df3056c44def8484。普通合併 dev eae02b94f4511613b7f58ab04f462a0bb86a3b3a 至 2c7b57b2abd2e690e9fca2ced713d50de21dae5a。下列變更以該合併點為基準，產品與測試止於 63dc5a332c7a39112eb15c30d241d16756b96051。最終候選以 PR head 和 handoff 的完整 SHA 為準。
+
+### 建單、送前、死信與拒絕的分界
+
+- M09 `apps/api/src/modules/legendflow_delivery/plugin.py` 的 `SyntheticReportEligibility.guard_delivery.readable` 每次重新取得快照、簽署證據、會員權益及主／附屬報告摘要。OSError（含逾時與斷線）轉為 DependencyUnavailableError，既有同型錯誤直接外拋。無共讀政策時依原受眾驗證。若有共讀回執卻與簽署包不符，`_common_grant` 以 ValueError 拒絕，不能降級為無政策或重試。
+- 同目錄 `service.py` 的 `prepare_dispatch` 在本地交易前完成可交付者的權益、許可及可讀檢查。中斷由 `workers/tasks/legendflow_delivery/consumer.py` 的 `M09EventConsumer.consume` 回 retry，無部分投影、訊息、工作或 applied 收據。M08 凍結的排除名單沒有即時權益投影，直接保留原拒絕原因。
+- `process_job.mark_sending` 於外部讀取後再跑 prepare，重驗租約、收據、撤回、撤權與原工作。中斷時以 `_fail_job` 在同一工作退避 2、4、8、16 秒，第五次 dead_letter。無 provider_pending、供應商嘗試或查詢。確知尚未送出而耗盡重試時，訊息與狀態事件同步記為 failed，使 S07.2 顯示異常且既有主管重送可以重驗原件。既有未知送出只查原鍵，未改其處理。
+- `_check_original_link` 仍回 unavailable。重送時可讀檢查中斷回 409 report_not_readable，工作、訊息、嘗試、收據、待送與 outbox 不變。成功重送使用新命令鍵，原交付只送一次。
+- E2E 使用掛載路由、正式事件消費者與工作程序，合成身分、簽署與通路。附屬案例在合成 M09 快照加入另一份已簽可讀報告，兩份各有獨立簽署與發布，故總數從 1/1/1 到 2/2/2。本次新增的請求、簽章、發布各一筆。未證明外部供應商互通。
+
+### 最小重現與修復紀錄
+
+沿用本文 `run_research_tests` 與 `PYTHONPATH=.:apps/api/src`。以下結果分次執行，重疊案例不加總。M09 原測試一律只讀。
+
+| 觸發與位置 | 版本、命令與結果 |
+|---|---|
+| 1 建單／送前逾時與摘要改變 | cdbfea28 原始輸出保留於執行機 `/tmp/ux5-cdbfea28-before.log`，SHA-256 `b24dd1d666b4485d685c8632f255a7e8e2313a9ae440b4916ca489a936fdfb00`。下附去識別副本。修前與 abd1f403f7e8ceeb5a1c547feb90aea6fa0d898a 同跑 `run_research_tests qa/test_ux_v5_research.py -k 'retry_readability or digest_mismatch_stays_suppressed'`，2 過 4 敗 exit 1 → 6 過 0 敗 exit 0，各 0 略過、90 未選。 |
+| 同類依賴與確定拒絕 | 507d9f3799f3eeb7d39d89938f8409d6c478d59d 以 `-k 'dispatch_dependency_retry or retry_readability or digest_mismatch_stays_suppressed'` 16 過、90 未選。f682935bb94e06be928e97a6d726b551fd600198 加上共讀查詢及拒絕，`-k 'dispatch_definitive_denial or linked or grant'` 11 過、103 未選。皆 E2E、0 敗、0 略過、exit 0。 |
+| M09 凍結排除拖住合格者 | e185c7c557ca897f711bcb226c1062ed443fe41d 的 `run_research_tests tests/modules/research/test_ux5_dispatch_retry.py -k already_excluded` 在 current 缺少已排除者權益時 1 敗、12 未選、exit 1。5749a2f14d3f5b15811a5049d00bb157b27d7874 同檔 13 過、exit 0，合格者 accepted，排除者保留 contract_terminated。 |
+| 五次中斷後卡在 queued | ceb2dbabaf9472e62ae5834b3a8e1ebceac59d3d 同檔 `-k exhausted` 重送實得 delivery_not_failed，1 敗、13 未選、exit 1。63dc5a33 同檔 14 過、0 敗、0 略過、exit 0，包含五次後 409、恢復後 202、單次送出與簽章回執，另驗同批隔離、租約過期、並行收據、撤回／撤權與快照變更。初建測試時未載入 M09 的 isolated_journal，8 例共用舊鍵導致失敗，改用原 fixture 後 8 過。該次環境錯誤不計為產品重現。 |
+
+<details><summary>cdbfea28 的修前 pytest 輸出（隱去本機帳號並移除行尾空白）</summary>
+
+```text
+FF..FF                                                                   [100%]
+=================================== FAILURES ===================================
+__________________________ test_retry_readability[1] ___________________________
+qa/test_ux_v5_research.py:1669: in test_retry_readability
+    _check_readability_fault(desk, monkeypatch, failure, timeout=True)
+qa/test_ux_v5_research.py:1737: in _check_readability_fault
+    _check_receipts(desk, version)
+qa/test_ux_v5_research.py:1642: in _check_receipts
+    assert row.status == status and bool(row.delivered_at) == delivered
+E   AssertionError: assert ('suppressed' == 'accepted'
+E
+E     - accepted
+E     + suppressed)
+__________________________ test_retry_readability[2] ___________________________
+qa/test_ux_v5_research.py:1669: in test_retry_readability
+    _check_readability_fault(desk, monkeypatch, failure, timeout=True)
+qa/test_ux_v5_research.py:1737: in _check_readability_fault
+    _check_receipts(desk, version)
+qa/test_ux_v5_research.py:1642: in _check_receipts
+    assert row.status == status and bool(row.delivered_at) == delivered
+E   AssertionError: assert ('suppressed' == 'accepted'
+E
+E     - accepted
+E     + suppressed)
+_______________ test_retry_readability_rejects_changed_digest[1] _______________
+qa/test_ux_v5_research.py:1679: in test_retry_readability_rejects_changed_digest
+    _check_readability_fault(desk, monkeypatch, failure, timeout=True, changed_on_retry=True)
+qa/test_ux_v5_research.py:1734: in _check_readability_fault
+    assert calls > failure, "timeout was treated as final without checking the changed digest"
+E   AssertionError: timeout was treated as final without checking the changed digest
+E   assert 1 > 1
+_______________ test_retry_readability_rejects_changed_digest[2] _______________
+qa/test_ux_v5_research.py:1679: in test_retry_readability_rejects_changed_digest
+    _check_readability_fault(desk, monkeypatch, failure, timeout=True, changed_on_retry=True)
+qa/test_ux_v5_research.py:1734: in _check_readability_fault
+    assert calls > failure, "timeout was treated as final without checking the changed digest"
+E   AssertionError: timeout was treated as final without checking the changed digest
+E   assert 2 > 2
+=============================== warnings summary ===============================
+../../../../../../.local/lib/python3.12/site-packages/fastapi/testclient.py:1
+  ~/.local/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED qa/test_ux_v5_research.py::test_retry_readability[1] - AssertionError:...
+FAILED qa/test_ux_v5_research.py::test_retry_readability[2] - AssertionError:...
+FAILED qa/test_ux_v5_research.py::test_retry_readability_rejects_changed_digest[1]
+FAILED qa/test_ux_v5_research.py::test_retry_readability_rejects_changed_digest[2]
+4 failed, 2 passed, 90 deselected, 1 warning in 29.21s
+```
+
+</details>
