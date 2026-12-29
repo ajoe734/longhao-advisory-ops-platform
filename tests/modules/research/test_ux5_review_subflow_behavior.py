@@ -395,12 +395,17 @@ def test_uc06_c_e01_unrelated_supplement_stays_blocked_across_rounds(platform):
 
     # Reviewer returns the same issue again; no parallel report, case or issue is created and scope/freeze remain blocked.
     returned_v2 = judge(client, path, v2, "return", key="uc06-c-e01-r2", issues=[{
-        "issue_id": issue["id"], "category": "source", "description": "補回內容與現金流依據無關", "responsible_role": "analyst"}])
+        "issue_id": issue["id"], "category": "source", "description": "補回內容與現金流依據無關", "responsible_role": "research_ops"}])
     assert returned_v2.status_code == 201, returned_v2.text
     v2_state = returned_v2.json()["versions"][0]
     assert v2_state["state"] == "changes_requested"
     assert len(world.modules["M07"].repository.snapshot().reports) == 1
     same, = returned_v2.json()["open_issues"]
+    assert same["responsible_role"] == "research_ops"
+    assert workspace(client, path).json()["open_issues"] == [same]
+    request = returned_v2.request
+    replay = client.post(request.url, headers=request.headers, content=request.content)
+    assert replay.headers["Idempotency-Replayed"] == "true" and replay.json()["open_issues"] == [same]
     assert same["id"] == issue["id"] and [row["kind"] for row in same["rounds"]] == ["raised", "returned"]
 
     scope_blocked = client.post(

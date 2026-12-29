@@ -339,3 +339,19 @@ test("UC-06-C historical preview cannot change the current case, even with stale
   await click(button("要求補充"));
   assert.deepEqual(server.posts.map(p => p.url), ["/review-cases/case/return-to-source"]);
 });
+
+test("UC-06-C returns the same unanswered concern before adopting a source", async t => {
+  const own = issue("營收", { raised_as: "analyst", state: "answered", version_id: null, version_number: null });
+  const server = await mount(t, workspace({ report: null, versions: [], selected_version_id: null,
+    stage: "source_insufficient", allowed_upload: true, allowed_actions: ["resolve_issues", "return_to_source"],
+    open_issues: [own, issue("他人", { state: "answered" })] }));
+  const choices = labelled("對應問題");
+  assert.deepEqual([...choices.options].map(option => option.value), ["", "營收"]);
+  await type(choices, "營收");
+  await type(labelled("負責對象"), "research_ops");
+  await type(labelled("須補充或修正的內容"), "補件與營收無關");
+  await click(button("要求補充"));
+  assert.equal(server.posts[0].url, "/review-cases/case/return-to-source");
+  assert.deepEqual(server.posts[0].body.issues, [{ issue_id: "營收", category: "source",
+    description: "補件與營收無關", responsible_role: "research_ops" }]);
+});

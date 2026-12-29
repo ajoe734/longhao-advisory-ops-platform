@@ -2079,7 +2079,7 @@ def test_returning_author_must_confirm_current_assignment(desk, pending):
         assert desk.answer(version, desk.sign(version).json()) == "accepted"
 
 
-@pytest.mark.parametrize("fault", ["reply", "read"])
+@pytest.mark.parametrize("fault", ["reply", "read", "disconnect", "dependency"])
 def test_scope_committed_retry(desk, monkeypatch, fault):
     path, *_ = make_case(desk.client, desk.world)
     before = workspace(desk.client, path)
@@ -2091,6 +2091,11 @@ def test_scope_committed_retry(desk, monkeypatch, fault):
 
     def interrupted(*args, **kwargs):
         result = create(*args, **kwargs)
+        if fault == "disconnect":
+            raise ConnectionError()
+        if fault == "dependency":
+            from modules.report_signature.domain import DependencyUnavailableError
+            raise DependencyUnavailableError("reply lost")
         if fault == "reply":
             raise TimeoutError()
         read = service.repository.read
@@ -2227,3 +2232,81 @@ def test_dispatch_rechecks_basis(desk, monkeypatch, phase):
         send.assert_called_once()
     else:
         send.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["upload", "review", "freeze"])
+def test_decision_revision_invalidates_old_actions(desk, mode):
+    from qa.test_ux_v4_decision import event_from
+    from qa.test_ux_v5_decision import SUPERVISOR, commit, confirm, handed_off, isolate, read, review_path
+
+    client, world = desk.client, desk.world
+    event = event_from(client, "model")
+    accepted, assigned = handed_off(client, world, event)
+    path = review_path(assigned)
+    if mode == "freeze":
+        desk.ready(assigned.json(), freeze=False)
+    else:
+        assert upload(client, path, workspace(client, path), "初版合成研究。",
+                      instrument=event["instrument"]["instrument_code"]).status_code == 201
+    before = workspace(client, path)
+    draft = before.json()["versions"][0]
+    newer = {**event, "event_version": 2, "rationale": "更正後的合成理由"}
+    confirm(world, newer)
+    isolate(client, world, newer)
+    commit(client, world, read(client, accepted["decision_case_id"], SUPERVISOR), "adopt_version", SUPERVISOR, reason="確認新版")
+    after = workspace(client, path)
+    assert after.json()["stage"] == "source_changed"
+    if mode == "upload":
+        assert upload(client, path, before, "依舊版撰寫。", base=draft["id"]).status_code == 412
+        assert after.headers["etag"] != before.headers["etag"]
+        new = upload(client, path, after, "重新比對後撰寫。", base=draft["id"], key="rechecked-draft")
+        assert new.status_code == 201 and new.json()["stage"] == "review_required"
+    elif mode == "review":
+        assert review(client, path, draft, "approve").status_code == 409
+        assert workspace(client, path, actor="analyst-reviewer").json()["allowed_reviews"] == []
+    else:
+        assert before.json()["signing"]["can_freeze"]
+        assert not after.json()["signing"]["can_freeze"]
+
+
+@pytest.mark.parametrize("fault", ["query", "asset", "evidence"])
+def test_dispatch_recorded_interruption(desk, monkeypatch, fault):
+    from unittest.mock import Mock
+    from qa.test_ux_v5_decision import SUPERVISOR, authority_of, commit, read, unanswered
+    from tests.modules.legendflow_delivery.test_ux5_delivery_subflow_behavior import _MutableClock, _pause_m09_dispatch
+    from workers.tasks.legendflow_delivery.tasks import DispatchWorker
+
+    _, version, _, request = _subscribed_request(desk)
+    world = desk.world
+    service = world.service("M09", "service")
+    send = Mock(wraps=service.channel_send.send)
+    monkeypatch.setattr(service.channel_send, "send", send)
+    with _pause_m09_dispatch(world):
+        assert desk.answer(version, request) == "accepted"
+    original, = service.repository.snapshot().jobs.values()
+    assert original.status == "pending"
+    report = world.modules["M07"].repository.snapshot().versions[world.tenant_id, version["id"]]
+    with monkeypatch.context() as patch:
+        if fault == "query":
+            patch.setattr(authority_of(world), "condition", unanswered)
+            record = read(desk.client, report.decision_scope["decision_case_id"], SUPERVISOR)
+            asked = commit(desk.client, world, record, "query_source", SUPERVISOR)
+            assert asked.json()["source_block"]["reason_code"] == "DECISION_SOURCE_QUERY_UNKNOWN"
+        else:
+            patch.delitem(world.assets, report.report_asset_id if fault == "asset" else report.evidence_snapshot_asset_ids[0])
+        assert DispatchWorker(service).run_once("dispatch", world.tenant_id).leased == 1
+        send.assert_not_called()
+        job, = service.repository.snapshot().jobs.values()
+        assert job.status == "retry"
+    if fault == "query":
+        restored = commit(desk.client, world, asked, "query_source", SUPERVISOR)
+        assert restored.json()["source_block"]["resolved_at"]
+    desk.get(f"/member/reports/{version['id']}/access", "member-a")
+    clock = _MutableClock()
+    monkeypatch.setattr(service, "_clock", clock)
+    clock.advance(60)
+    for _ in range(6):
+        world.tick()
+    send.assert_called_once()
+    current, = service.repository.snapshot().jobs.values()
+    assert current.id == original.id and desk.count() == (1, 1, 1)
