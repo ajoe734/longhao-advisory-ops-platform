@@ -815,3 +815,23 @@ def test_m10_widened_column_values_and_refund_replay(pg):
     with pytest.raises(d.DependencyUnavailableError):
         bad = replace(item, id=uid(), kind="unknown")
         repo.atomic(lambda s: s.opportunities.update({(SEEDED, bad.id): bad}))
+
+
+def test_gap_retries_same_inbox_receipt_after_predecessor(pg):
+    app = uid()
+    common = dict(event_type="application.company_decided", tenant_id=TENANT, producer="M02",
+                  aggregate_type="application", aggregate_id=app)
+    late = upstream(pg, make_envelope(**common, sequence_no=2, aggregate_version=7, payload={
+        "application_id": app, "acceptance_id": uid(), "decision": "accept", "contract_id": uid()}))
+    first = upstream(pg, make_envelope(**common, sequence_no=1, aggregate_version=3, payload={
+        "application_id": app, "acceptance_id": uid(), "decision": "request_changes", "contract_id": None}))
+    with host(pg) as s:
+        assert s.world.modules["M10"].consumer.consume(late).status == "retry"
+    query = "SELECT id,status,aggregate_version FROM core.inbox WHERE event_id=%s"
+    (receipt, status, version), = pg.admin(query, (late["event_id"],))
+    assert (status, version) == ("retry", 7)
+    with host(pg, injected=True) as s:
+        consume = s.world.modules["M10"].consumer.consume
+        assert [consume(event).status for event in (first, late, late)] == ["applied", "applied", "duplicate"]
+    assert pg.admin(query, (late["event_id"],)) == [(receipt, "applied", 7)]
+    assert len(pg.repo.for_tenant(TENANT).snapshot().audit_events) == 2
