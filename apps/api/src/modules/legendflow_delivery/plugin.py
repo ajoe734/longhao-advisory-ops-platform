@@ -162,12 +162,7 @@ class SyntheticReportEligibility:
         authority: CommonReportAuthority | None = self.world.service("M07", "common_report_authority")
         if authority is None:
             return None
-        try:
-            grant = authority.current(report.tenant_id, report.id)
-        except (LookupError, AttributeError, TypeError, ValueError):
-            raise
-        except Exception as exc:
-            raise DependencyUnavailableError("report authority unavailable") from exc
+        grant = authority.current(report.tenant_id, report.id)
         if grant is None:
             return None
         if (not isinstance(grant, CommonReportGrant)

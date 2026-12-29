@@ -1078,6 +1078,10 @@ class LegendflowDeliveryService:
             now = self._clock()
             checks = []
             for recipient in recipient_rows:
+                # Frozen exclusions have no live entitlement projection to retry.
+                if not recipient.eligible:
+                    checks.append((recipient, False, None, False))
+                    continue
                 right = self.entitlements.current(tenant_id, recipient.entitlement_id)
                 entitled = (
                     right.entitlement_id == recipient.entitlement_id and right.customer_id == recipient.customer_id
@@ -1085,7 +1089,7 @@ class LegendflowDeliveryService:
                     and self.publications.permits(tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id)
                 )
                 decision_id = right.decision_id
-                readable = recipient.eligible and entitled and self.publications.report_readable(
+                readable = entitled and self.publications.report_readable(
                     tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id, now,
                 )
                 checks.append((recipient, entitled, decision_id, readable))
