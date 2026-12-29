@@ -298,6 +298,7 @@ export function ConfirmContent({ api, snapshot, onChanged }: Panel) {
   const missing = value.review_requirement?.missing ?? [];
   if (current.state === "ready_to_sign" && missing.length > 0) return <section className="panel">
     <h3>簽署暫停</h3>
+    {signing.blocker && signing.blocker.code !== "research_reviewer_unavailable" && <p role="alert">{signing.blocker.detail}</p>}
     <p role="alert">v{current.version_number} 尚缺{missing.map((kind) => reviewLabels[kind]).join("、")}。
       請由法遵主管核對覆核人資格與利益衝突，處理後重新載入。原覆核紀錄已保留。</p>
     <button type="button" onClick={() => onChanged("")}>重新載入覆核狀態</button>

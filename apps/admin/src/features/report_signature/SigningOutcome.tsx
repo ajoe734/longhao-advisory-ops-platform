@@ -121,7 +121,9 @@ export function SigningOutcome({ api, reportVersionId, revision, onState, onRetr
     {signature.state === "verified" && reading.state === "readable" && <p role="status">報告已自動發布且可讀，建議依受眾交付，沒有另外的人工發布步驟。</p>}
     {blocker && <section className="panel error" role="alert"><h3>{reading.state === "blocked" ? "發布阻塞" : "已隔離"}</h3>
       <p>{blocker.detail}</p><p>處理人：{ownerLabels[blocker.owner_role] ?? blocker.owner_role}。
-        {reading.state === "blocked" && blocker.code !== "package_replaced" && "簽署保留有效，修復後由系統以原簽署包自動發布一次，同一內容不需重簽。須修改研究內容時，請回研究頁建立新版並重新簽署。"}</p></section>}
+        {reading.state === "blocked" && (["source_changed", "package_replaced", "decision_version_changed", "decision_ended"].includes(blocker.code)
+          ? "保留原簽署紀錄。請回原研究核對來源與授權。來源已被取代時，須重新覆核新版並確認建議範圍後簽署，舊版不再用於交付。"
+          : "簽署保留有效，修復後由系統以原簽署包自動發布一次，同一內容不需重簽。須修改研究內容時，請回研究頁建立新版並重新簽署。")}</p></section>}
     <p role="status">{message}</p>
     <div className="m07-actions">
       {signature.can_query && last && <button type="button" disabled={querying} aria-busy={querying} onClick={() => void query(last.signature_request_id)}>查詢原簽署</button>}
